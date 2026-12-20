@@ -1,4 +1,7 @@
 use std::env;
+
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;

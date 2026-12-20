@@ -1,4 +1,20 @@
 use parking_lot::RwLock;
+
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
+#[expect(
+    unsafe_code,
+    reason = "mimalloc mi_collect purges abandoned build-thread arenas to the OS"
+)]
+fn purge_allocator() {
+    extern "C" {
+        fn mi_collect(force: bool);
+    }
+    unsafe {
+        mi_collect(true);
+    }
+}
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 use std::env;
@@ -69,6 +85,7 @@ impl IndexRegistry {
             Some(jp) => {
                 let (e, _) =
                     TalonEngine::build_and_open_with_schema(jp, &dir, schema, threads.max(1))?;
+                purge_allocator();
                 Arc::new(e)
             }
             None => Arc::new(TalonEngine::create_empty(&dir, schema)?),
@@ -315,6 +332,7 @@ fn dispatch_http(
             };
             match eng.compact(4) {
                 Ok(meta) => {
+                    purge_allocator();
                     ("200 OK", serde_json::to_string(&MetaResp { ok: true, meta }).unwrap())
                 }
                 Err(e) => json_err("500 Internal Server Error", e),

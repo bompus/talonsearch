@@ -1,25 +1,29 @@
 use crate::schema::IndexSchema;
 use bitpacking::{BitPacker, BitPacker4x};
 use std::cell::RefCell;
-use std::fmt;
-use zstd::dict::{DecoderDictionary, EncoderDictionary};
+use zstd::dict::DecoderDictionary;
 
 pub const BLOCK_LEN: usize = BitPacker4x::BLOCK_LEN; // 128
-pub const BLOCK_HEADER_BYTES: usize = 32;
+pub const BLOCK_HEADER_BYTES: usize = 16;
 pub const VARINT_MODE: u8 = 255;
+pub const TF_VARINT_NIBBLE: u8 = 15;
 pub const COLD_ZSTD_LEVEL: i32 = 9;
 
-/// Top 2 bits of `BlockHeader::pos_byte_len` tag the position block encoding.
+/// Top 2 bits of `BlockHeader::pos_byte_len` tag the Segment v2 position block encoding.
 pub const POS_TAG_SHIFT: u32 = 30;
 pub const POS_LEN_MASK: u32 = (1u32 << POS_TAG_SHIFT) - 1;
-pub const POS_TAG_RAW: u32 = 0 << POS_TAG_SHIFT;
-pub const POS_TAG_ZSTD: u32 = 1 << POS_TAG_SHIFT;
-pub const POS_TAG_ZSTD_DICT: u32 = 2 << POS_TAG_SHIFT;
+/// Body-only PFOR-BP128 positions (no `<< 2` field shift, `field == 2` implied).
+pub const POS_TAG_BODY_PFOR: u32 = 0 << POS_TAG_SHIFT;
+/// Mixed-field PFOR-BP128 positions (`(pos << 2) | field_id`).
+pub const POS_TAG_MIXED_PFOR: u32 = 1 << POS_TAG_SHIFT;
 
 pub const BM25_K1: f32 = 1.2;
 pub const B_TITLE: f32 = 0.50;
 pub const B_CODE: f32 = 0.30;
 pub const B_BODY: f32 = 0.75;
+
+const TF_FLAG_HAS_TITLE_CODE: u8 = 0x10;
+const TF_FLAG_HAS_TITLE: u8 = 0x20;
 
 thread_local! {
     static ZSTD_DCTX: RefCell<zstd::zstd_safe::DCtx<'static>> =
@@ -27,7 +31,7 @@ thread_local! {
 }
 
 /// Zero-allocation-context zstd decompression into `out`, reusing a thread-local `ZSTD_DCtx`
-/// and optional pre-parsed `ZSTD_DDict`.
+/// and optional pre-parsed `ZSTD_DDict` (used for compressed `docstore.bin`).
 pub fn zstd_decompress_into(
     src: &[u8],
     ddict: Option<&DecoderDictionary<'static>>,
@@ -62,19 +66,19 @@ pub fn zstd_decompress_into(
     })
 }
 
-/// Precomputed BM25F TF-saturation table for 7-bit log-quantized pseudo-TF (indices 0..128).
-pub const TF_SAT_LUT: [f32; 128] = build_tf_lut();
+/// Precomputed BM25F TF-saturation table for 6-bit log-quantized pseudo-TF (indices 0..64).
+pub const TF_SAT_LUT: [f32; 64] = build_tf_lut();
 
-const fn build_tf_lut() -> [f32; 128] {
-    let mut lut = [0.0f32; 128];
+const fn build_tf_lut() -> [f32; 64] {
+    let mut lut = [0.0f32; 64];
     let mut i = 1usize;
-    while i < 128 {
-        let tf = if i <= 32 {
+    while i < 64 {
+        let tf = if i <= 24 {
             (i as f32) * 0.125
-        } else if i <= 80 {
-            4.0 + ((i - 32) as f32) * 0.25
+        } else if i <= 48 {
+            3.0 + ((i - 24) as f32) * 0.5
         } else {
-            16.0 + ((i - 80) as f32) * 2.0
+            15.0 + ((i - 48) as f32) * 2.0
         };
         lut[i] = (tf * (BM25_K1 + 1.0)) / (tf + BM25_K1);
         i += 1;
@@ -89,25 +93,26 @@ pub fn idf(doc_count: u32, df: u32) -> f32 {
     ((n - d + 0.5) / (d + 0.5) + 1.0).ln()
 }
 
-/// Fast table-lookup BM25F score from 8-bit packed TF `(quant7 << 1) | in_title_code`.
+/// Fast table-lookup BM25F score from packed TF `(quant6 << 2) | (in_title << 1) | in_title_code`.
 #[inline]
 pub fn bm25f_score_from_qtf(term_idf: f32, packed_tf: u32) -> f32 {
-    let idx = ((packed_tf >> 1) as usize).min(127);
+    let idx = ((packed_tf >> 2) as usize).min(63);
     term_idf * TF_SAT_LUT[idx]
 }
 
 #[inline]
 pub fn quantize_pseudo_tf(pseudo: f32) -> u32 {
     let p = pseudo.max(0.125);
-    if p <= 4.0 {
-        (p * 8.0).round().clamp(1.0, 32.0) as u32
-    } else if p <= 16.0 {
-        (32.0 + (p - 4.0) * 4.0).round().clamp(33.0, 80.0) as u32
+    if p <= 3.0 {
+        (p * 8.0).round().clamp(1.0, 24.0) as u32
+    } else if p <= 15.0 {
+        (24.0 + (p - 3.0) * 2.0).round().clamp(25.0, 48.0) as u32
     } else {
-        (80.0 + (p - 16.0) * 0.5).round().clamp(81.0, 127.0) as u32
+        (48.0 + (p - 15.0) * 0.5).round().clamp(49.0, 63.0) as u32
     }
 }
 
+/// Packs BM25F quantized TF + exact field flags: `(quant6 << 2) | (in_title << 1) | in_title_code`.
 #[inline]
 #[expect(clippy::too_many_arguments, reason = "hot-path BM25F scorer takes per-field stats inline")]
 pub fn pack_bm25f_tf(
@@ -136,37 +141,84 @@ pub fn pack_bm25f_tf(
         pseudo += schema.weight_body * (tf_body as f32) / norm.max(0.1);
     }
     let q = quantize_pseudo_tf(pseudo);
+    let in_title = u32::from(tf_title > 0);
     let in_title_code = u32::from(tf_title > 0 || tf_code > 0);
-    (q << 1) | in_title_code
+    (q << 2) | (in_title << 1) | in_title_code
 }
 
+/// Compact 16-byte Segment v2 posting block header (half the v1 size, with exact `has_title` bit).
 #[derive(Debug, Default, Clone, Copy)]
 pub struct BlockHeader {
     pub first_doc: u32,
     pub last_doc: u32,
-    pub count: u16,
-    pub doc_bits: u8,
-    pub tf_bits: u8,
-    pub block_max_score: f32,
-    pub doc_byte_len: u16,
-    pub tf_byte_len: u16,
-    pub pos_offset: u64,
     pub pos_byte_len: u32,
+    pub count_m1: u8,
+    pub doc_bits: u8,
+    pub tf_meta: u8,
+    pub max_qtf: u8,
 }
 
 impl BlockHeader {
     #[inline]
+    pub const fn new_pulsed(doc: u32, packed_tf: u32) -> Self {
+        let mut flags = 0u8;
+        if (packed_tf & 1) != 0 {
+            flags |= TF_FLAG_HAS_TITLE_CODE;
+        }
+        if (packed_tf & 2) != 0 {
+            flags |= TF_FLAG_HAS_TITLE;
+        }
+        let q6 = packed_tf >> 2;
+        Self {
+            first_doc: doc,
+            last_doc: doc,
+            pos_byte_len: 0,
+            count_m1: 0,
+            doc_bits: 0,
+            tf_meta: flags,
+            max_qtf: if q6 > 63 { 63 } else { q6 as u8 },
+        }
+    }
+
+    #[inline]
+    pub const fn count(&self) -> usize {
+        self.count_m1 as usize + 1
+    }
+
+    #[inline]
+    pub const fn tf_bits(&self) -> u8 {
+        self.tf_meta & 0x0f
+    }
+
+    #[inline]
+    pub const fn has_title_code(&self) -> bool {
+        (self.tf_meta & TF_FLAG_HAS_TITLE_CODE) != 0
+    }
+
+    #[inline]
+    pub const fn has_title(&self) -> bool {
+        (self.tf_meta & TF_FLAG_HAS_TITLE) != 0
+    }
+
+    #[inline]
+    pub const fn pos_payload_len(&self) -> usize {
+        (self.pos_byte_len & POS_LEN_MASK) as usize
+    }
+
+    #[inline]
+    pub fn block_max_score(&self, term_idf: f32) -> f32 {
+        term_idf * TF_SAT_LUT[(self.max_qtf as usize).min(63)]
+    }
+
+    #[inline]
     pub fn write_to(&self, out: &mut Vec<u8>) {
         out.extend_from_slice(&self.first_doc.to_le_bytes());
         out.extend_from_slice(&self.last_doc.to_le_bytes());
-        out.extend_from_slice(&self.count.to_le_bytes());
-        out.push(self.doc_bits);
-        out.push(self.tf_bits);
-        out.extend_from_slice(&self.block_max_score.to_le_bytes());
-        out.extend_from_slice(&self.doc_byte_len.to_le_bytes());
-        out.extend_from_slice(&self.tf_byte_len.to_le_bytes());
-        out.extend_from_slice(&self.pos_offset.to_le_bytes());
         out.extend_from_slice(&self.pos_byte_len.to_le_bytes());
+        out.push(self.count_m1);
+        out.push(self.doc_bits);
+        out.push(self.tf_meta);
+        out.push(self.max_qtf);
     }
 
     #[inline]
@@ -174,35 +226,28 @@ impl BlockHeader {
         Self {
             first_doc: u32::from_le_bytes(buf[0..4].try_into().unwrap()),
             last_doc: u32::from_le_bytes(buf[4..8].try_into().unwrap()),
-            count: u16::from_le_bytes(buf[8..10].try_into().unwrap()),
-            doc_bits: buf[10],
-            tf_bits: buf[11],
-            block_max_score: f32::from_le_bytes(buf[12..16].try_into().unwrap()),
-            doc_byte_len: u16::from_le_bytes(buf[16..18].try_into().unwrap()),
-            tf_byte_len: u16::from_le_bytes(buf[18..20].try_into().unwrap()),
-            pos_offset: u64::from_le_bytes(buf[20..28].try_into().unwrap()),
-            pos_byte_len: u32::from_le_bytes(buf[28..32].try_into().unwrap()),
+            pos_byte_len: u32::from_le_bytes(buf[8..12].try_into().unwrap()),
+            count_m1: buf[12],
+            doc_bits: buf[13],
+            tf_meta: buf[14],
+            max_qtf: buf[15],
         }
     }
 
-    /// Adds `pos_delta` to the serialized `pos_offset` at `block_start` and returns total block bytes.
+    /// Total bytes occupied by this block (header + payload) in `postings.bin`.
     #[inline]
-    pub fn patch_pos_offset(buf: &mut [u8], block_start: usize, pos_delta: u64) -> usize {
-        let doc_len =
-            u16::from_le_bytes(buf[block_start + 16..block_start + 18].try_into().unwrap())
-                as usize;
-        let tf_len = u16::from_le_bytes(buf[block_start + 18..block_start + 20].try_into().unwrap())
-            as usize;
-        let old_pos =
-            u64::from_le_bytes(buf[block_start + 20..block_start + 28].try_into().unwrap());
-        buf[block_start + 20..block_start + 28]
-            .copy_from_slice(&(old_pos + pos_delta).to_le_bytes());
-        BLOCK_HEADER_BYTES + doc_len + tf_len
-    }
-
-    #[inline]
-    pub fn total_bytes(&self) -> usize {
-        BLOCK_HEADER_BYTES + self.doc_byte_len as usize + self.tf_byte_len as usize
+    pub fn total_bytes(&self, payload: &[u8]) -> usize {
+        if self.doc_bits == VARINT_MODE {
+            let doc_len = u16::from_le_bytes(payload[0..2].try_into().unwrap()) as usize;
+            let tf_len = u16::from_le_bytes(payload[2..4].try_into().unwrap()) as usize;
+            BLOCK_HEADER_BYTES + 4 + doc_len + tf_len
+        } else {
+            // Full 128-doc BP128 block: doc_bits*16 + 1B min_tf + tf_bits*16
+            BLOCK_HEADER_BYTES
+                + usize::from(self.doc_bits) * 16
+                + 1
+                + usize::from(self.tf_bits()) * 16
+        }
     }
 }
 
@@ -230,74 +275,122 @@ pub fn read_varint(buf: &[u8], cursor: &mut usize) -> u32 {
     }
 }
 
-pub fn encode_raw_pos_block(pos_ranges: &[(u32, u32)], pos_arena: &[u32], out: &mut Vec<u8>) {
-    out.clear();
-    for &(pstart, plen) in pos_ranges {
-        write_varint(plen, out);
+/// Encodes a 128-value slice with PFOR-BP128 (bit-width chosen to minimize `bits*16 + exc*3`).
+fn encode_pfor_chunk(bp: BitPacker4x, vals: &[u32; BLOCK_LEN], out: &mut Vec<u8>) {
+    let max_bits = bp.num_bits(vals);
+    if max_bits == 0 {
+        out.push(0);
+        out.push(0);
+        return;
+    }
+
+    let mut best_bits = max_bits;
+    let mut best_cost = usize::from(max_bits) * 16;
+    let lo = max_bits.saturating_sub(8);
+    for b in lo..max_bits {
+        let limit = 1u32 << b;
+        let mut exc = 0usize;
+        for &v in vals {
+            if v >= limit {
+                exc += 1;
+            }
+        }
+        if exc <= 24 {
+            let cost = usize::from(b) * 16 + exc * 3;
+            if cost < best_cost {
+                best_cost = cost;
+                best_bits = b;
+            }
+        }
+    }
+
+    let mask = if best_bits == 32 { u32::MAX } else { (1u32 << best_bits) - 1 };
+    let mut lows = [0u32; BLOCK_LEN];
+    let mut excs: Vec<(u8, u32)> = Vec::new();
+    for (i, &v) in vals.iter().enumerate() {
+        lows[i] = v & mask;
+        if best_bits < 32 && v > mask {
+            excs.push((i as u8, v >> best_bits));
+        }
+    }
+
+    out.push(best_bits);
+    out.push(excs.len() as u8);
+    if best_bits > 0 {
+        let mut cbuf = [0u8; 4 * BLOCK_LEN];
+        let written = bp.compress(&lows, &mut cbuf, best_bits);
+        out.extend_from_slice(&cbuf[..written]);
+    }
+    for (idx, hi) in excs {
+        out.push(idx);
+        write_varint(hi, out);
+    }
+}
+
+/// Encodes one posting block's positions using a 1-bit `multi_pos` bitmap + unshifted body deltas
+/// (when `!has_title_code`) + PFOR-BP128 chunks (zero Zstd latency, tiny disk footprint).
+pub fn encode_pfor_pos_block(
+    bp: BitPacker4x,
+    has_title_code: bool,
+    pos_ranges: &[(u32, u32)],
+    pos_arena: &[u32],
+    deltas_scratch: &mut Vec<u32>,
+    positions_out: &mut Vec<u8>,
+) -> u32 {
+    let start_len = positions_out.len();
+    let cnt = pos_ranges.len();
+    let bm_bytes = cnt.div_ceil(8);
+    let mut bitmap = [0u8; BLOCK_LEN / 8];
+    let mut multi_lens: Vec<u32> = Vec::new();
+    deltas_scratch.clear();
+
+    for (i, &(pstart, plen)) in pos_ranges.iter().enumerate() {
+        if plen > 1 {
+            bitmap[i >> 3] |= 1u8 << (i & 7);
+            multi_lens.push(plen - 2);
+        }
         let slice = &pos_arena[pstart as usize..(pstart + plen) as usize];
-        let mut prev = 0u32;
-        for &p in slice {
-            write_varint(p - prev, out);
-            prev = p;
-        }
-    }
-}
-
-/// Reusable encoder state per shard thread for `ZstdDict3` position blocks (window capped at 16 KiB).
-pub struct PosBlockEncoder<'a> {
-    cctx: zstd::zstd_safe::CCtx<'static>,
-    cdict: Option<&'a EncoderDictionary<'static>>,
-    comp_scratch: Vec<u8>,
-}
-
-impl fmt::Debug for PosBlockEncoder<'_> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("PosBlockEncoder").finish_non_exhaustive()
-    }
-}
-
-impl<'a> PosBlockEncoder<'a> {
-    pub fn new(cdict: Option<&'a EncoderDictionary<'static>>) -> Self {
-        let mut cctx = zstd::zstd_safe::CCtx::create();
-        let _ = cctx.set_parameter(zstd::zstd_safe::CParameter::CompressionLevel(3));
-        let _ = cctx.set_parameter(zstd::zstd_safe::CParameter::WindowLog(14));
-        Self { cctx, cdict, comp_scratch: Vec::with_capacity(4096) }
-    }
-
-    pub fn encode_block(
-        &mut self,
-        pos_ranges: &[(u32, u32)],
-        pos_arena: &[u32],
-        raw_pos_block: &mut Vec<u8>,
-        positions_out: &mut Vec<u8>,
-    ) -> u32 {
-        encode_raw_pos_block(pos_ranges, pos_arena, raw_pos_block);
-        if raw_pos_block.len() >= 48 {
-            self.comp_scratch.clear();
-            let bound = zstd::zstd_safe::compress_bound(raw_pos_block.len());
-            if self.comp_scratch.capacity() < bound {
-                self.comp_scratch.reserve(bound - self.comp_scratch.len());
+        if has_title_code {
+            let mut prev = 0u32;
+            for (k, &ep) in slice.iter().enumerate() {
+                let delta = if k == 0 { ep } else { ep - prev - 1 };
+                deltas_scratch.push(delta);
+                prev = ep;
             }
-            let res = match self.cdict {
-                Some(cd) => self.cctx.compress_using_cdict(
-                    &mut self.comp_scratch,
-                    raw_pos_block,
-                    cd.as_cdict(),
-                ),
-                None => self.cctx.compress2(&mut self.comp_scratch, raw_pos_block),
-            };
-            if res.is_ok() && self.comp_scratch.len() + 6 < raw_pos_block.len() {
-                positions_out.extend_from_slice(&self.comp_scratch);
-                let tag = if self.cdict.is_some() { POS_TAG_ZSTD_DICT } else { POS_TAG_ZSTD };
-                return (self.comp_scratch.len() as u32) | tag;
+        } else {
+            // Every position in this block is in body (field == 2): strip `| 2` and `>> 2`!
+            let mut prev = 0u32;
+            for (k, &ep) in slice.iter().enumerate() {
+                let raw_p = ep >> 2;
+                let delta = if k == 0 { raw_p } else { raw_p - prev - 1 };
+                deltas_scratch.push(delta);
+                prev = raw_p;
             }
         }
-        positions_out.extend_from_slice(raw_pos_block);
-        (raw_pos_block.len() as u32) | POS_TAG_RAW
     }
+
+    positions_out.extend_from_slice(&bitmap[..bm_bytes]);
+    for ml in multi_lens {
+        write_varint(ml, positions_out);
+    }
+
+    let total = deltas_scratch.len();
+    let mut i = 0usize;
+    while i + BLOCK_LEN <= total {
+        let chunk: &[u32; BLOCK_LEN] = deltas_scratch[i..i + BLOCK_LEN].try_into().unwrap();
+        encode_pfor_chunk(bp, chunk, positions_out);
+        i += BLOCK_LEN;
+    }
+    while i < total {
+        write_varint(deltas_scratch[i], positions_out);
+        i += 1;
+    }
+
+    let written = (positions_out.len() - start_len) as u32;
+    let tag = if has_title_code { POS_TAG_MIXED_PFOR } else { POS_TAG_BODY_PFOR };
+    written | tag
 }
 
-#[expect(clippy::too_many_arguments, reason = "flat buffer encoder avoids wrapper struct overhead")]
 pub fn encode_posting_list_flat(
     term_idf: f32,
     doc_ids: &[u32],
@@ -306,15 +399,15 @@ pub fn encode_posting_list_flat(
     pos_arena: &[u32],
     postings_out: &mut Vec<u8>,
     positions_out: &mut Vec<u8>,
-    pos_base_offset: u64,
-    pos_encoder: &mut PosBlockEncoder<'_>,
 ) -> (u32, f32) {
     let bp = BitPacker4x::new();
     let mut doc_comp_buf = [0u8; 4 * BLOCK_LEN];
     let mut tf_comp_buf = [0u8; 4 * BLOCK_LEN];
+    let mut gap_docs = [0u32; BLOCK_LEN];
+    let mut compact_tfs = [0u32; BLOCK_LEN];
     let mut scratch_varint = Vec::with_capacity(512);
     let mut scratch_tf_varint = Vec::with_capacity(512);
-    let mut raw_pos_block = Vec::with_capacity(1024);
+    let mut deltas_scratch = Vec::with_capacity(512);
 
     let mut idx = 0usize;
     let total = doc_ids.len();
@@ -329,66 +422,101 @@ pub fn encode_posting_list_flat(
 
         let first_doc = docs_slice[0];
         let last_doc = docs_slice[cnt - 1];
-        let max_tf_packed = tfs_slice.iter().copied().max().unwrap_or(2);
-        let block_max_score = bm25f_score_from_qtf(term_idf, max_tf_packed);
+        let mut max_q6 = 1u32;
+        let mut has_title_code = false;
+        let mut has_title = false;
+        for &tf in tfs_slice {
+            max_q6 = max_q6.max(tf >> 2);
+            if (tf & 1) != 0 {
+                has_title_code = true;
+            }
+            if (tf & 2) != 0 {
+                has_title = true;
+            }
+        }
+        let block_max_score = term_idf * TF_SAT_LUT[(max_q6 as usize).min(63)];
         if block_max_score > term_max_score {
             term_max_score = block_max_score;
         }
 
-        let pos_offset = pos_base_offset + positions_out.len() as u64;
-        let pos_byte_len = pos_encoder.encode_block(
+        let pos_byte_len = encode_pfor_pos_block(
+            bp,
+            has_title_code,
             &pos_ranges[idx..idx + cnt],
             pos_arena,
-            &mut raw_pos_block,
+            &mut deltas_scratch,
             positions_out,
         );
 
+        let flags = (u8::from(has_title_code) * TF_FLAG_HAS_TITLE_CODE)
+            | (u8::from(has_title) * TF_FLAG_HAS_TITLE);
+
         if cnt == BLOCK_LEN {
-            let doc_bits = bp.num_bits_sorted(first_doc, docs_slice);
+            // Encode strictly increasing `gap - 1`: `docs[i] - first_doc - i`
+            let mut prev = first_doc;
+            gap_docs[0] = 0;
+            for i in 1..BLOCK_LEN {
+                gap_docs[i] = docs_slice[i] - prev - 1;
+                prev = docs_slice[i];
+            }
+            let doc_bits = bp.num_bits(&gap_docs);
             let doc_written =
-                bp.compress_sorted(first_doc, docs_slice, &mut doc_comp_buf, doc_bits);
-            let tf_bits = bp.num_bits(tfs_slice);
-            let tf_written = bp.compress(tfs_slice, &mut tf_comp_buf, tf_bits);
+                if doc_bits > 0 { bp.compress(&gap_docs, &mut doc_comp_buf, doc_bits) } else { 0 };
+
+            // Pack TF as `q6` (body-only: 6 bits max) or full 8-bit `(q6<<2)|(in_title<<1)|in_tc`, minus min!
+            let mut min_tf = u32::MAX;
+            for i in 0..BLOCK_LEN {
+                let v = if has_title_code { tfs_slice[i] } else { tfs_slice[i] >> 2 };
+                compact_tfs[i] = v;
+                if v < min_tf {
+                    min_tf = v;
+                }
+            }
+            for slot in &mut compact_tfs {
+                *slot -= min_tf;
+            }
+            let tf_bits = bp.num_bits(&compact_tfs);
+            let tf_written =
+                if tf_bits > 0 { bp.compress(&compact_tfs, &mut tf_comp_buf, tf_bits) } else { 0 };
 
             let hdr = BlockHeader {
                 first_doc,
                 last_doc,
-                count: cnt as u16,
-                doc_bits,
-                tf_bits,
-                block_max_score,
-                doc_byte_len: doc_written as u16,
-                tf_byte_len: tf_written as u16,
-                pos_offset,
                 pos_byte_len,
+                count_m1: (cnt - 1) as u8,
+                doc_bits,
+                tf_meta: flags | tf_bits,
+                max_qtf: max_q6 as u8,
             };
             hdr.write_to(postings_out);
             postings_out.extend_from_slice(&doc_comp_buf[..doc_written]);
+            postings_out.push(min_tf as u8);
             postings_out.extend_from_slice(&tf_comp_buf[..tf_written]);
         } else {
             scratch_varint.clear();
             scratch_tf_varint.clear();
             let mut prev = first_doc;
-            for &d in docs_slice {
-                write_varint(d - prev, &mut scratch_varint);
+            for (k, &d) in docs_slice.iter().enumerate() {
+                let delta = if k == 0 { 0 } else { d - prev - 1 };
+                write_varint(delta, &mut scratch_varint);
                 prev = d;
             }
             for &tf in tfs_slice {
-                write_varint(tf, &mut scratch_tf_varint);
+                let v = if has_title_code { tf } else { tf >> 2 };
+                write_varint(v, &mut scratch_tf_varint);
             }
             let hdr = BlockHeader {
                 first_doc,
                 last_doc,
-                count: cnt as u16,
-                doc_bits: VARINT_MODE,
-                tf_bits: VARINT_MODE,
-                block_max_score,
-                doc_byte_len: scratch_varint.len() as u16,
-                tf_byte_len: scratch_tf_varint.len() as u16,
-                pos_offset,
                 pos_byte_len,
+                count_m1: (cnt - 1) as u8,
+                doc_bits: VARINT_MODE,
+                tf_meta: flags | TF_VARINT_NIBBLE,
+                max_qtf: max_q6 as u8,
             };
             hdr.write_to(postings_out);
+            postings_out.extend_from_slice(&(scratch_varint.len() as u16).to_le_bytes());
+            postings_out.extend_from_slice(&(scratch_tf_varint.len() as u16).to_le_bytes());
             postings_out.extend_from_slice(&scratch_varint);
             postings_out.extend_from_slice(&scratch_tf_varint);
         }
@@ -407,16 +535,34 @@ pub fn decode_block_docs(
     block_payload: &[u8],
     out_docs: &mut [u32; BLOCK_LEN],
 ) {
-    let doc_bytes = &block_payload[..hdr.doc_byte_len as usize];
     if hdr.doc_bits == VARINT_MODE {
+        let doc_len = u16::from_le_bytes(block_payload[0..2].try_into().unwrap()) as usize;
+        let doc_bytes = &block_payload[4..4 + doc_len];
         let mut c = 0usize;
         let mut prev = hdr.first_doc;
-        for slot in out_docs.iter_mut().take(hdr.count as usize) {
-            prev += read_varint(doc_bytes, &mut c);
-            *slot = prev;
+        for (k, slot) in out_docs.iter_mut().take(hdr.count()).enumerate() {
+            let d = read_varint(doc_bytes, &mut c);
+            if k == 0 {
+                *slot = prev;
+            } else {
+                prev += d + 1;
+                *slot = prev;
+            }
+        }
+    } else if hdr.doc_bits == 0 {
+        // Consecutive doc IDs (`gap - 1 == 0`) — zero memory traffic!
+        let base = hdr.first_doc;
+        for (i, slot) in out_docs.iter_mut().enumerate() {
+            *slot = base + i as u32;
         }
     } else {
-        bp.decompress_sorted(hdr.first_doc, doc_bytes, out_docs, hdr.doc_bits);
+        bp.decompress(block_payload, out_docs, hdr.doc_bits);
+        let mut prev = hdr.first_doc;
+        out_docs[0] = prev;
+        for slot in out_docs.iter_mut().skip(1) {
+            prev += *slot + 1;
+            *slot = prev;
+        }
     }
 }
 
@@ -427,35 +573,63 @@ pub fn decode_block_tfs(
     block_payload: &[u8],
     out_tfs: &mut [u32; BLOCK_LEN],
 ) {
-    let tf_bytes = &block_payload
-        [hdr.doc_byte_len as usize..hdr.doc_byte_len as usize + hdr.tf_byte_len as usize];
-    if hdr.tf_bits == VARINT_MODE {
+    let has_tc = hdr.has_title_code();
+    if hdr.doc_bits == VARINT_MODE {
+        let doc_len = u16::from_le_bytes(block_payload[0..2].try_into().unwrap()) as usize;
+        let tf_len = u16::from_le_bytes(block_payload[2..4].try_into().unwrap()) as usize;
+        let tf_bytes = &block_payload[4 + doc_len..4 + doc_len + tf_len];
         let mut c = 0usize;
-        for slot in out_tfs.iter_mut().take(hdr.count as usize) {
-            *slot = read_varint(tf_bytes, &mut c);
+        for slot in out_tfs.iter_mut().take(hdr.count()) {
+            let v = read_varint(tf_bytes, &mut c);
+            *slot = if has_tc { v } else { v << 2 };
         }
     } else {
-        bp.decompress(tf_bytes, out_tfs, hdr.tf_bits);
+        let doc_bytes_len = usize::from(hdr.doc_bits) * 16;
+        let min_tf = u32::from(block_payload[doc_bytes_len]);
+        let tf_bits = hdr.tf_bits();
+        if tf_bits == 0 {
+            let v = if has_tc { min_tf } else { min_tf << 2 };
+            out_tfs.fill(v);
+        } else {
+            bp.decompress(&block_payload[doc_bytes_len + 1..], out_tfs, tf_bits);
+            if has_tc {
+                for slot in out_tfs.iter_mut() {
+                    *slot += min_tf;
+                }
+            } else {
+                for slot in out_tfs.iter_mut() {
+                    *slot = (*slot + min_tf) << 2;
+                }
+            }
+        }
     }
 }
 
-/// Decoded position block with O(1) per-document byte-offset index (`doc_offsets`).
+/// Decoded PFOR-BP128 position block with O(1) per-doc offsets and zero Zstd overhead.
 #[derive(Debug)]
 pub struct DecodedPosBlock {
-    pub raw_varint: Vec<u8>,
+    pub body_only: bool,
     pub doc_offsets: [u32; BLOCK_LEN],
+    pub doc_counts: [u32; BLOCK_LEN],
     pub doc_count: usize,
+    pub deltas: Vec<u32>,
 }
 
 impl Default for DecodedPosBlock {
     fn default() -> Self {
-        Self { raw_varint: Vec::new(), doc_offsets: [0u32; BLOCK_LEN], doc_count: 0 }
+        Self {
+            body_only: true,
+            doc_offsets: [0u32; BLOCK_LEN],
+            doc_counts: [0u32; BLOCK_LEN],
+            doc_count: 0,
+            deltas: Vec::new(),
+        }
     }
 }
 
 pub fn decode_block_positions(
+    bp: BitPacker4x,
     positions_mmap: &[u8],
-    pos_ddict: Option<&DecoderDictionary<'static>>,
     pos_offset: u64,
     pos_byte_len: u32,
     doc_count: usize,
@@ -464,34 +638,57 @@ pub fn decode_block_positions(
     let tag = pos_byte_len & !POS_LEN_MASK;
     let blen = (pos_byte_len & POS_LEN_MASK) as usize;
     let slice = &positions_mmap[pos_offset as usize..pos_offset as usize + blen];
+    cache.body_only = tag == POS_TAG_BODY_PFOR;
+    cache.deltas.clear();
 
-    match tag {
-        POS_TAG_ZSTD => {
-            zstd_decompress_into(slice, None, &mut cache.raw_varint);
-        }
-        POS_TAG_ZSTD_DICT => {
-            zstd_decompress_into(slice, pos_ddict, &mut cache.raw_varint);
-        }
-        _ => {
-            cache.raw_varint.clear();
-            cache.raw_varint.extend_from_slice(slice);
-        }
-    }
-
-    // Build O(1) per-doc byte offsets once per decoded block
-    let raw = &cache.raw_varint;
     let n = doc_count.min(BLOCK_LEN);
-    let mut c = 0usize;
-    let mut indexed = 0usize;
-    while indexed < n && c < raw.len() {
-        cache.doc_offsets[indexed] = c as u32;
-        let count = read_varint(raw, &mut c) as usize;
-        for _ in 0..count {
-            let _ = read_varint(raw, &mut c);
-        }
-        indexed += 1;
+    cache.doc_count = n;
+    if slice.is_empty() || n == 0 {
+        return;
     }
-    cache.doc_count = indexed;
+
+    let bm_bytes = n.div_ceil(8);
+    let bitmap = &slice[..bm_bytes];
+    let mut c = bm_bytes;
+    let mut total_pos = 0u32;
+    for i in 0..n {
+        let plen = if (bitmap[i >> 3] & (1u8 << (i & 7))) != 0 {
+            read_varint(slice, &mut c) + 2
+        } else {
+            1
+        };
+        cache.doc_offsets[i] = total_pos;
+        cache.doc_counts[i] = plen;
+        total_pos += plen;
+    }
+
+    let total = total_pos as usize;
+    cache.deltas.reserve(total);
+    let mut tmp = [0u32; BLOCK_LEN];
+    let mut decoded = 0usize;
+    while decoded + BLOCK_LEN <= total {
+        let bits = slice[c];
+        let n_exc = slice[c + 1] as usize;
+        c += 2;
+        if bits == 0 {
+            tmp.fill(0);
+        } else {
+            let consumed = bp.decompress(&slice[c..], &mut tmp, bits);
+            c += consumed;
+        }
+        for _ in 0..n_exc {
+            let idx = slice[c] as usize;
+            c += 1;
+            let hi = read_varint(slice, &mut c);
+            tmp[idx] |= hi << bits;
+        }
+        cache.deltas.extend_from_slice(&tmp);
+        decoded += BLOCK_LEN;
+    }
+    while decoded < total {
+        cache.deltas.push(read_varint(slice, &mut c));
+        decoded += 1;
+    }
 }
 
 #[inline]
@@ -500,13 +697,131 @@ pub fn extract_doc_positions(cache: &DecodedPosBlock, local_idx: usize, out: &mu
     if local_idx >= cache.doc_count {
         return;
     }
-    let raw = &cache.raw_varint;
-    let mut c = cache.doc_offsets[local_idx] as usize;
-    let count = read_varint(raw, &mut c) as usize;
+    let start = cache.doc_offsets[local_idx] as usize;
+    let count = cache.doc_counts[local_idx] as usize;
     out.reserve(count);
-    let mut prev = 0u32;
-    for _ in 0..count {
-        prev += read_varint(raw, &mut c);
-        out.push(prev);
+    let slice = &cache.deltas[start..start + count];
+    if cache.body_only {
+        let mut prev = 0u32;
+        for (k, &d) in slice.iter().enumerate() {
+            let p = if k == 0 { d } else { prev + d + 1 };
+            out.push((p << 2) | 2);
+            prev = p;
+        }
+    } else {
+        let mut prev = 0u32;
+        for (k, &d) in slice.iter().enumerate() {
+            let ep = if k == 0 { d } else { prev + d + 1 };
+            out.push(ep);
+            prev = ep;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn segment_v2_roundtrip_body_and_mixed_pfor_blocks() {
+        let bp = BitPacker4x::new();
+        let term_idf = idf(10_000, 300);
+
+        // Block 0 (128 docs): consecutive doc IDs, body-only (`has_title_code == false`), multi-pos + outliers
+        // Block 1 (128 docs): gapped doc IDs, mixed title/code/body (`has_title == true`)
+        // Block 2 (19 docs): tail varint block
+        let total_docs = 2 * BLOCK_LEN + 19;
+        let mut doc_ids = Vec::with_capacity(total_docs);
+        let mut packed_tfs = Vec::with_capacity(total_docs);
+        let mut pos_ranges = Vec::with_capacity(total_docs);
+        let mut pos_arena = Vec::new();
+
+        for i in 0..total_docs {
+            let doc_id = if i < BLOCK_LEN { 100 + i as u32 } else { 500 + (i as u32) * 3 };
+            doc_ids.push(doc_id);
+            let is_blk1 = (BLOCK_LEN..2 * BLOCK_LEN).contains(&i);
+            let q6 = ((i % 20) + 1) as u32;
+            let tf = if is_blk1 && i % 7 == 0 {
+                (q6 << 2) | 3
+            } else if is_blk1 && i % 5 == 0 {
+                (q6 << 2) | 1
+            } else {
+                q6 << 2
+            };
+            packed_tfs.push(tf);
+
+            let start = pos_arena.len() as u32;
+            if is_blk1 && i % 7 == 0 {
+                pos_arena.push(0); // title pos 0
+                pos_arena.push((4 << 2) | 2); // body pos 4
+            } else if is_blk1 && i % 5 == 0 {
+                pos_arena.push((2 << 2) | 1); // code pos 2
+            } else if i % 9 == 0 {
+                pos_arena.push(((i as u32) << 2) | 2);
+                pos_arena.push(((i as u32 + 500) << 2) | 2); // outlier delta for PFOR exceptions
+            } else {
+                pos_arena.push(((i as u32 % 40) << 2) | 2);
+            }
+            pos_ranges.push((start, pos_arena.len() as u32 - start));
+        }
+
+        let mut postings = Vec::new();
+        let mut positions = Vec::new();
+        let (block_count, _) = encode_posting_list_flat(
+            term_idf,
+            &doc_ids,
+            &packed_tfs,
+            &pos_ranges,
+            &pos_arena,
+            &mut postings,
+            &mut positions,
+        );
+        assert_eq!(block_count, 3);
+
+        let mut off = 0usize;
+        let mut pos_off = 0u64;
+        let mut doc_idx = 0usize;
+        let mut docs_buf = [0u32; BLOCK_LEN];
+        let mut tfs_buf = [0u32; BLOCK_LEN];
+        let mut pos_cache = DecodedPosBlock::default();
+        let mut pos_out = Vec::new();
+
+        for b in 0..block_count {
+            let hdr = BlockHeader::read_from(&postings[off..off + BLOCK_HEADER_BYTES]);
+            let payload = &postings[off + BLOCK_HEADER_BYTES..];
+            if b == 0 {
+                assert_eq!(hdr.doc_bits, 0, "consecutive doc IDs must pack to 0 bits");
+                assert!(!hdr.has_title_code());
+                assert!(!hdr.has_title());
+            } else if b == 1 {
+                assert!(hdr.has_title_code());
+                assert!(hdr.has_title());
+            }
+
+            decode_block_docs(bp, &hdr, payload, &mut docs_buf);
+            decode_block_tfs(bp, &hdr, payload, &mut tfs_buf);
+            decode_block_positions(
+                bp,
+                &positions,
+                pos_off,
+                hdr.pos_byte_len,
+                hdr.count(),
+                &mut pos_cache,
+            );
+
+            for slot in 0..hdr.count() {
+                assert_eq!(docs_buf[slot], doc_ids[doc_idx]);
+                assert_eq!(tfs_buf[slot], packed_tfs[doc_idx]);
+                extract_doc_positions(&pos_cache, slot, &mut pos_out);
+                let (ps, pl) = pos_ranges[doc_idx];
+                assert_eq!(pos_out.as_slice(), &pos_arena[ps as usize..(ps + pl) as usize]);
+                doc_idx += 1;
+            }
+            pos_off += hdr.pos_payload_len() as u64;
+            off += hdr.total_bytes(payload);
+        }
+        assert_eq!(doc_idx, total_docs);
+        assert_eq!(off, postings.len());
+        assert_eq!(pos_off as usize, positions.len());
     }
 }

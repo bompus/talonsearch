@@ -18,7 +18,6 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
-use zstd::dict::DecoderDictionary;
 
 #[derive(Debug, Clone, Copy)]
 struct ScoredDoc {
@@ -52,6 +51,7 @@ struct PostingCursor<'a> {
     block_count: u32,
     block_idx: u32,
     block_offset: usize,
+    pos_offset: u64,
     hdr: BlockHeader,
     docs: [u32; BLOCK_LEN],
     tfs: [u32; BLOCK_LEN],
@@ -69,41 +69,32 @@ struct PostingCursor<'a> {
 impl<'a> PostingCursor<'a> {
     fn new(postings_mmap: &'a [u8], meta: TermMeta, total_docs: u32) -> Self {
         let term_idf = idf(total_docs, meta.df);
-        let (postings_slice, block_count, hdr, cur_doc, exhausted, pulsed, pulsed_tf, pulsed_pos) =
-            if meta.is_pulsed() {
-                let d = meta.pulsed_doc();
-                (
-                    &[][..],
-                    0,
-                    BlockHeader {
-                        first_doc: d,
-                        last_doc: d,
-                        count: 1,
-                        block_max_score: meta.max_score,
-                        ..BlockHeader::default()
-                    },
-                    d,
-                    false,
-                    true,
-                    meta.pulsed_tf(),
-                    meta.pulsed_pos(),
-                )
+        let (
+            postings_slice,
+            block_count,
+            pos_offset,
+            hdr,
+            cur_doc,
+            exhausted,
+            pulsed,
+            pulsed_tf,
+            pulsed_pos,
+        ) = if meta.is_pulsed() {
+            let d = meta.pulsed_doc();
+            let qtf = meta.pulsed_tf();
+            (&[][..], 0, 0, BlockHeader::new_pulsed(d, qtf), d, false, true, qtf, meta.pulsed_pos())
+        } else {
+            let slice = &postings_mmap[meta.postings_offset as usize
+                ..meta.postings_offset as usize + meta.postings_len as usize];
+            let ex = meta.block_count == 0;
+            let h = if ex {
+                BlockHeader { first_doc: u32::MAX, last_doc: u32::MAX, ..BlockHeader::default() }
             } else {
-                let slice = &postings_mmap[meta.postings_offset as usize
-                    ..meta.postings_offset as usize + meta.postings_len as usize];
-                let ex = meta.block_count == 0;
-                let h = if ex {
-                    BlockHeader {
-                        first_doc: u32::MAX,
-                        last_doc: u32::MAX,
-                        ..BlockHeader::default()
-                    }
-                } else {
-                    BlockHeader::read_from(&slice[0..BLOCK_HEADER_BYTES])
-                };
-                let cd = if ex { u32::MAX } else { h.first_doc };
-                (slice, meta.block_count, h, cd, ex, false, 0, 0)
+                BlockHeader::read_from(&slice[0..BLOCK_HEADER_BYTES])
             };
+            let cd = if ex { u32::MAX } else { h.first_doc };
+            (slice, meta.block_count, meta.positions_offset, h, cd, ex, false, 0, 0)
+        };
 
         Self {
             postings_slice,
@@ -112,6 +103,7 @@ impl<'a> PostingCursor<'a> {
             block_count,
             block_idx: 0,
             block_offset: 0,
+            pos_offset,
             hdr,
             docs: [0; BLOCK_LEN],
             tfs: [0; BLOCK_LEN],
@@ -168,8 +160,8 @@ impl<'a> PostingCursor<'a> {
     #[inline]
     fn current_positions(
         &mut self,
+        bp: BitPacker4x,
         positions_mmap: &[u8],
-        pos_ddict: Option<&DecoderDictionary<'static>>,
         pos_cache: &mut DecodedPosBlock,
         out: &mut Vec<u32>,
     ) {
@@ -180,11 +172,11 @@ impl<'a> PostingCursor<'a> {
         }
         if self.cached_pos_block != self.block_idx {
             decode_block_positions(
+                bp,
                 positions_mmap,
-                pos_ddict,
-                self.hdr.pos_offset,
+                self.pos_offset,
                 self.hdr.pos_byte_len,
-                self.hdr.count as usize,
+                self.hdr.count(),
                 pos_cache,
             );
             self.cached_pos_block = self.block_idx;
@@ -199,7 +191,9 @@ impl<'a> PostingCursor<'a> {
             self.cur_doc = u32::MAX;
             return false;
         }
-        self.block_offset += self.hdr.total_bytes();
+        self.pos_offset += self.hdr.pos_payload_len() as u64;
+        self.block_offset +=
+            self.hdr.total_bytes(&self.postings_slice[self.block_offset + BLOCK_HEADER_BYTES..]);
         self.block_idx += 1;
         self.hdr = BlockHeader::read_from(
             &self.postings_slice[self.block_offset..self.block_offset + BLOCK_HEADER_BYTES],
@@ -222,7 +216,7 @@ impl<'a> PostingCursor<'a> {
             return u32::MAX;
         }
         self.pos_in_block += 1;
-        if self.pos_in_block >= self.hdr.count as usize {
+        if self.pos_in_block >= self.hdr.count() {
             if !self.advance_block() {
                 return u32::MAX;
             }
@@ -253,7 +247,7 @@ impl<'a> PostingCursor<'a> {
             return self.cur_doc;
         }
         self.ensure_docs(bp);
-        let cnt = self.hdr.count as usize;
+        let cnt = self.hdr.count();
         let slice = &self.docs[self.pos_in_block..cnt];
         match slice.binary_search(&target) {
             Ok(off) => {
@@ -294,11 +288,38 @@ impl<'a> PostingCursor<'a> {
             if idx + 1 >= self.block_count {
                 return (0.0, u32::MAX);
             }
-            off += hdr.total_bytes();
+            off += hdr.total_bytes(&self.postings_slice[off + BLOCK_HEADER_BYTES..]);
             idx += 1;
             hdr = BlockHeader::read_from(&self.postings_slice[off..off + BLOCK_HEADER_BYTES]);
         }
-        (hdr.block_max_score, hdr.last_doc)
+        (hdr.block_max_score(self.term_idf), hdr.last_doc)
+    }
+
+    /// Shallow block-level seek for pre-decode phrase WAND: returns `(first_doc, last_doc, block_max, has_title)`.
+    #[inline]
+    fn shallow_seek_block_phrase(&mut self, target_doc: u32) -> Option<(u32, u32, f32, bool)> {
+        if self.exhausted {
+            return None;
+        }
+        if self.pulsed {
+            return (target_doc <= self.cur_doc).then_some((
+                self.cur_doc,
+                self.cur_doc,
+                self.term_max_score,
+                self.hdr.has_title(),
+            ));
+        }
+        while self.hdr.last_doc < target_doc {
+            if !self.advance_block() {
+                return None;
+            }
+        }
+        Some((
+            self.hdr.first_doc,
+            self.hdr.last_doc,
+            self.hdr.block_max_score(self.term_idf),
+            self.hdr.has_title(),
+        ))
     }
 }
 
@@ -565,15 +586,16 @@ pub fn execute_search(
             if seg.dict.lookup_term(&stem_exact).is_some() {
                 candidate_stems.insert(stem_exact);
             }
+            let infix = seg.infix();
             let min_l = lower.len().saturating_sub(*max_dist as usize).min(64);
             let max_l = (lower.len() + *max_dist as usize).min(64);
             let mut surf_cache = FrontCodedBlockCache::default();
             let mut term_buf = Vec::with_capacity(64);
             for l in min_l..=max_l {
-                for &sid in &seg.dict.surfaces_by_len[l] {
-                    let surf = surf_cache.get(&seg.dict.surfaces, sid);
+                for &sid in &infix.surfaces_by_len[l] {
+                    let surf = surf_cache.get(&infix.surfaces, sid);
                     if damerau_levenshtein_bounded(&lower, surf, *max_dist).is_some() {
-                        let tid = seg.dict.surface_term_id(sid);
+                        let tid = infix.surface_term_id(sid);
                         candidate_stems
                             .insert(seg.dict.term_str_into(tid, &mut term_buf).to_owned());
                     }
@@ -651,14 +673,14 @@ fn resolve_infix_stems(
         return out;
     }
 
-    if field_mask == FieldMask::TitleAndCode && needle.is_ascii() && !seg.dict.gram_keys.is_empty()
-    {
+    let infix = seg.infix();
+    if field_mask == FieldMask::TitleAndCode && needle.is_ascii() && !infix.gram_keys.is_empty() {
         let nb = needle.as_bytes();
         let w = if nb.len() >= 3 { 3 } else { 2 };
         let mut lists: Vec<&[u32]> = Vec::new();
         for start in 0..=nb.len() - w {
             let gk = pack_gram_key(&nb[start..start + w]);
-            if let Some(ids) = seg.dict.lookup_gram(gk) {
+            if let Some(ids) = infix.lookup_gram(gk) {
                 lists.push(ids);
             } else {
                 return out;
@@ -675,20 +697,20 @@ fn resolve_infix_stems(
         let mut surf_cache = FrontCodedBlockCache::default();
         let mut term_buf = Vec::with_capacity(64);
         for sid in cands {
-            if surf_cache.get(&seg.dict.surfaces, sid).contains(needle) {
-                let tid = seg.dict.surface_term_id(sid);
+            if surf_cache.get(&infix.surfaces, sid).contains(needle) {
+                let tid = infix.surface_term_id(sid);
                 out.insert(seg.dict.term_str_into(tid, &mut term_buf).to_owned());
             }
         }
     } else {
         let mut surf_cache = FrontCodedBlockCache::default();
         let mut term_buf = Vec::with_capacity(64);
-        for sid in 0..seg.dict.surface_meta.len() as u32 {
-            if field_mask == FieldMask::TitleAndCode && !seg.dict.surface_in_title_code(sid) {
+        for sid in 0..infix.surface_meta.len() as u32 {
+            if field_mask == FieldMask::TitleAndCode && !infix.surface_in_title_code(sid) {
                 continue;
             }
-            if surf_cache.get(&seg.dict.surfaces, sid).contains(needle) {
-                let tid = seg.dict.surface_term_id(sid);
+            if surf_cache.get(&infix.surfaces, sid).contains(needle) {
+                let tid = infix.surface_term_id(sid);
                 out.insert(seg.dict.term_str_into(tid, &mut term_buf).to_owned());
             }
         }
@@ -794,8 +816,8 @@ fn search_l1_terms(
                     break;
                 }
                 c.current_positions(
+                    bp,
                     &seg.positions_mmap,
-                    seg.pos_ddict.as_ref(),
                     &mut pos_caches[i],
                     &mut pos_scratch[i],
                 );
@@ -917,9 +939,12 @@ fn search_single_term(
     for _ in 0..meta.block_count {
         let hdr = BlockHeader::read_from(&slice[off..off + BLOCK_HEADER_BYTES]);
         let payload = &slice[off + BLOCK_HEADER_BYTES..];
-        off += hdr.total_bytes();
+        off += hdr.total_bytes(payload);
 
-        if can_skip_by_score && heap.len() == limit && hdr.block_max_score <= threshold {
+        if can_skip_by_score && heap.len() == limit && hdr.block_max_score(term_idf) <= threshold {
+            continue;
+        }
+        if field_mask == FieldMask::TitleAndCode && !hdr.has_title_code() {
             continue;
         }
         if let Some(fbm) = filter_bm {
@@ -928,7 +953,7 @@ fn search_single_term(
             }
         }
 
-        let cnt = hdr.count as usize;
+        let cnt = hdr.count();
         decode_block_docs(bp, &hdr, payload, &mut docs_buf);
         decode_block_tfs(bp, &hdr, payload, &mut tfs_buf);
 
@@ -1105,14 +1130,17 @@ fn search_or_exact(
         for _ in 0..meta.block_count {
             let hdr = BlockHeader::read_from(&slice[off..off + BLOCK_HEADER_BYTES]);
             let payload = &slice[off + BLOCK_HEADER_BYTES..];
-            off += hdr.total_bytes();
+            off += hdr.total_bytes(payload);
+            if field_mask == FieldMask::TitleAndCode && !hdr.has_title_code() {
+                continue;
+            }
             if let Some(fbm) = filter_bm {
                 if fbm.range_cardinality(hdr.first_doc..=hdr.last_doc) == 0 {
                     continue;
                 }
             }
 
-            let cnt = hdr.count as usize;
+            let cnt = hdr.count();
             decode_block_docs(bp, &hdr, payload, &mut docs_buf);
             decode_block_tfs(bp, &hdr, payload, &mut tfs_buf);
             for i in 0..cnt {
@@ -1222,7 +1250,7 @@ fn search_and(
         }
 
         if !need_exact_total && facet_acc.is_none() && heap.len() == limit {
-            let max_sum: f32 = cursors.iter().map(|c| c.hdr.block_max_score).sum();
+            let max_sum: f32 = cursors.iter().map(|c| c.hdr.block_max_score(c.term_idf)).sum();
             if max_sum <= threshold {
                 let min_end = cursors.iter().map(|c| c.hdr.last_doc).min().unwrap_or(target);
                 cursors[0].advance_to(bp, min_end.saturating_add(1));
@@ -1282,6 +1310,43 @@ fn search_l1_phrase(
         if target == u32::MAX {
             break;
         }
+
+        // Pre-decode Block-Max WAND phrase pruning: skip entire body-only blocks without decoding docs, TFs, or positions!
+        if !need_exact_total && heap.len() == limit {
+            let mut max_first = target;
+            let mut min_end = u32::MAX;
+            let mut max_sum = 0.0f32;
+            let mut all_have_title = true;
+            let mut any_exhausted = false;
+            for c in &mut cursors {
+                if let Some((fdoc, ldoc, bmax, has_title)) = c.shallow_seek_block_phrase(target) {
+                    if fdoc > max_first {
+                        max_first = fdoc;
+                    }
+                    if ldoc < min_end {
+                        min_end = ldoc;
+                    }
+                    max_sum += bmax;
+                    all_have_title &= has_title;
+                } else {
+                    any_exhausted = true;
+                    break;
+                }
+            }
+            if any_exhausted {
+                break;
+            }
+            if max_first > target {
+                cursors[rarest_idx].advance_to(bp, max_first);
+                continue;
+            }
+            let block_upper = if all_have_title { max_sum * 2.5 } else { max_sum };
+            if block_upper <= threshold {
+                cursors[rarest_idx].advance_to(bp, min_end.saturating_add(1));
+                continue;
+            }
+        }
+
         let mut aligned = true;
         for &i in &df_order[1..] {
             let d = cursors[i].advance_to(bp, target);
@@ -1302,37 +1367,37 @@ fn search_l1_phrase(
             continue;
         }
 
-        // Exact doc-level title-boost upper bound: 2.5x is ONLY possible if ALL terms appear in title/code!
+        // Exact doc-level title-boost upper bound: 2.5x is ONLY possible if ALL terms appear in title (`qtf & 2 != 0`)!
         let mut score = 0.0f32;
-        let mut all_in_title_code = true;
+        let mut all_in_title = true;
         for c in &mut cursors {
             let qtf = c.current_packed_tf(bp);
-            if (qtf & 1) == 0 {
-                all_in_title_code = false;
+            if (qtf & 2) == 0 {
+                all_in_title = false;
             }
             score += bm25f_score_from_qtf(c.term_idf, qtf);
         }
-        let doc_upper = if all_in_title_code { score * 2.5 } else { score };
+        let doc_upper = if all_in_title { score * 2.5 } else { score };
 
         let passes_filter = filter_bm.is_none_or(|bm| bm.contains(target))
             && (!has_tombstones || !is_tombstoned(seg, target, tombstones));
         let competitive = need_exact_total || heap.len() < limit || doc_upper > threshold;
 
         if passes_filter && competitive {
-            // Lazy rarest-first pairwise pruning before decompressing remaining terms!
+            // Lazy rarest-first pairwise pruning before decoding remaining terms!
             let mut pair_ok = true;
             if df_order.len() >= 2 {
                 let a = df_order[0];
                 let b = df_order[1];
                 cursors[a].current_positions(
+                    bp,
                     &seg.positions_mmap,
-                    seg.pos_ddict.as_ref(),
                     &mut pos_caches[a],
                     &mut pos_scratch[a],
                 );
                 cursors[b].current_positions(
+                    bp,
                     &seg.positions_mmap,
-                    seg.pos_ddict.as_ref(),
                     &mut pos_caches[b],
                     &mut pos_scratch[b],
                 );
@@ -1341,8 +1406,8 @@ fn search_l1_phrase(
                 if pair_ok {
                     for &k in &df_order[2..] {
                         cursors[k].current_positions(
+                            bp,
                             &seg.positions_mmap,
-                            seg.pos_ddict.as_ref(),
                             &mut pos_caches[k],
                             &mut pos_scratch[k],
                         );
@@ -1350,8 +1415,8 @@ fn search_l1_phrase(
                 }
             } else {
                 cursors[0].current_positions(
+                    bp,
                     &seg.positions_mmap,
-                    seg.pos_ddict.as_ref(),
                     &mut pos_caches[0],
                     &mut pos_scratch[0],
                 );
@@ -1371,15 +1436,6 @@ fn search_l1_phrase(
                         first_body_pos,
                     );
                 }
-            }
-        }
-
-        if !need_exact_total && heap.len() == limit {
-            let max_sum: f32 = cursors.iter().map(|c| c.hdr.block_max_score).sum();
-            if (max_sum * 2.5) <= threshold {
-                let min_end = cursors.iter().map(|c| c.hdr.last_doc).min().unwrap_or(target);
-                cursors[rarest_idx].advance_to(bp, min_end.saturating_add(1));
-                continue;
             }
         }
 

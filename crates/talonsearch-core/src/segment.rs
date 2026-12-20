@@ -1,9 +1,9 @@
 use crate::analyzer::Analyzer;
 use crate::codec::{
-    bm25f_score_from_qtf, encode_posting_list_flat, encode_raw_pos_block, idf, pack_bm25f_tf,
-    zstd_decompress_into, BlockHeader, PosBlockEncoder, BLOCK_LEN, COLD_ZSTD_LEVEL,
+    bm25f_score_from_qtf, encode_posting_list_flat, idf, pack_bm25f_tf, zstd_decompress_into,
+    BLOCK_LEN, COLD_ZSTD_LEVEL,
 };
-use crate::dict::{CompactDict, TermMeta};
+use crate::dict::{build_dicts, InfixDict, TermDict, TermMeta};
 use crate::doc::DocInput;
 use crate::schema::IndexSchema;
 use bitpacking::{BitPacker, BitPacker4x};
@@ -17,7 +17,8 @@ use std::fmt;
 use std::fs::{self, File};
 use std::hash::{BuildHasher, Hash};
 use std::io::{self, BufWriter, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use zstd::dict::{DecoderDictionary, EncoderDictionary};
 
 pub const DOC_STORE_BLOCK_SIZE: usize = 16;
@@ -226,72 +227,6 @@ impl TermSource<'_> {
             }
         }
     }
-
-    fn train_pos_dict(&self) -> Vec<u8> {
-        let mut samples: Vec<Vec<u8>> = Vec::with_capacity(400);
-        let mut pos_ranges: Vec<(u32, u32)> = Vec::with_capacity(BLOCK_LEN);
-        let mut pos_flat: Vec<u32> = Vec::with_capacity(1024);
-        let mut raw = Vec::with_capacity(1024);
-
-        match self {
-            Self::Chunks { chunks, .. } => {
-                'outer: for ch in *chunks {
-                    for plist in &ch.postings {
-                        if plist.len() < 32 {
-                            continue;
-                        }
-                        pos_ranges.clear();
-                        for p in plist.iter().take(BLOCK_LEN) {
-                            pos_ranges.push((p.pos_start, u32::from(p.pos_len)));
-                        }
-                        encode_raw_pos_block(&pos_ranges, &ch.pos_arena, &mut raw);
-                        if raw.len() >= 48 {
-                            samples.push(raw.clone());
-                            if samples.len() >= 400 {
-                                break 'outer;
-                            }
-                        }
-                    }
-                }
-            }
-            Self::Spills { spills, .. } => {
-                if let Some(sp) = spills.first() {
-                    for &(off, cnt) in sp.term_index.values() {
-                        if cnt < 32 {
-                            continue;
-                        }
-                        let buf = &sp.mmap;
-                        let mut c = off as usize;
-                        pos_ranges.clear();
-                        pos_flat.clear();
-                        for _ in 0..(cnt as usize).min(BLOCK_LEN) {
-                            let plen = u16::from_le_bytes(buf[c + 10..c + 12].try_into().unwrap())
-                                as usize;
-                            c += 12;
-                            let dst = pos_flat.len() as u32;
-                            for _ in 0..plen {
-                                pos_flat
-                                    .push(u32::from_le_bytes(buf[c..c + 4].try_into().unwrap()));
-                                c += 4;
-                            }
-                            pos_ranges.push((dst, plen as u32));
-                        }
-                        encode_raw_pos_block(&pos_ranges, &pos_flat, &mut raw);
-                        if raw.len() >= 48 {
-                            samples.push(raw.clone());
-                            if samples.len() >= 400 {
-                                break;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        if samples.len() < 16 {
-            return Vec::new();
-        }
-        zstd::dict::from_samples(&samples, 32 * 1024).unwrap_or_default()
-    }
 }
 
 struct DocIdBlockWriter {
@@ -414,8 +349,9 @@ pub fn build_empty_segment(index_dir: &Path, schema: &IndexSchema) -> io::Result
         &mut FxHashMap::default(),
         &mut FxHashMap::default(),
     )?;
-    let dict = CompactDict::build(&[], &[], schema.min_infix_len);
-    fs::write(index_dir.join("dict.zst"), dict.serialize_zstd()?)?;
+    let (term_dict, infix_dict) = build_dicts(&[], &[], schema.min_infix_len);
+    fs::write(index_dir.join("dict.zst"), term_dict.serialize_zstd()?)?;
+    fs::write(index_dir.join("infix.zst"), infix_dict.serialize_zstd()?)?;
     let meta = SegmentMeta {
         doc_count: 0,
         avgdl_title: 6.0,
@@ -641,23 +577,25 @@ pub fn build_segment_from_jsonl(
         all_surfaces.into_iter().map(|(surf, (stem, in_tc))| (surf, stem, in_tc)).collect();
     sorted_surfaces.sort_unstable_by(|a, b| a.0.cmp(&b.0));
 
-    let compact_dict = CompactDict::build(&all_terms, &sorted_surfaces, schema.min_infix_len);
-    fs::write(index_dir.join("dict.zst"), compact_dict.serialize_zstd()?)?;
+    let (term_dict, infix_dict) = build_dicts(&all_terms, &sorted_surfaces, schema.min_infix_len);
+    fs::write(index_dir.join("dict.zst"), term_dict.serialize_zstd()?)?;
+    fs::write(index_dir.join("infix.zst"), infix_dict.serialize_zstd()?)?;
 
     let meta = SegmentMeta {
         doc_count: global_docs,
         avgdl_title,
         avgdl_code,
         avgdl_body,
-        unique_stems: compact_dict.num_terms() as u32,
-        unique_surfaces: compact_dict.surface_meta.len() as u32,
+        unique_stems: term_dict.num_terms() as u32,
+        unique_surfaces: infix_dict.surface_meta.len() as u32,
     };
     fs::write(
         index_dir.join("meta.json"),
         serde_json::to_vec_pretty(&meta).map_err(io::Error::other)?,
     )?;
 
-    drop(compact_dict);
+    drop(term_dict);
+    drop(infix_dict);
     drop(pool);
     drop(mmap);
     trim_allocator();
@@ -787,12 +725,6 @@ fn encode_final_sharded(
     avgdl_body: f32,
     index_dir: &Path,
 ) -> io::Result<Vec<(String, TermMeta)>> {
-    let pos_dict = source.train_pos_dict();
-    if !pos_dict.is_empty() {
-        fs::write(index_dir.join("positions.dict"), &pos_dict)?;
-    }
-    let pos_cdict = (!pos_dict.is_empty()).then(|| EncoderDictionary::copy(&pos_dict, 3));
-
     let num_shards = threads.max(1);
     let shard_terms = source.collect_sharded_terms(num_shards);
 
@@ -806,7 +738,6 @@ fn encode_final_sharded(
                 let mut local_metas = Vec::with_capacity(sorted_terms.len());
                 let mut local_postings = Vec::with_capacity(1 << 18);
                 let mut local_positions = Vec::with_capacity(1 << 18);
-                let mut pos_encoder = PosBlockEncoder::new(pos_cdict.as_ref());
 
                 let mut doc_ids_buf = Vec::with_capacity(2048);
                 let mut packed_tfs_buf = Vec::with_capacity(2048);
@@ -838,6 +769,7 @@ fn encode_final_sharded(
                     }
 
                     let p_off = local_postings.len() as u64;
+                    let pos_off = local_positions.len() as u64;
                     let (block_count, max_score) = encode_posting_list_flat(
                         term_idf,
                         &doc_ids_buf,
@@ -846,8 +778,6 @@ fn encode_final_sharded(
                         &pos_flat_buf,
                         &mut local_postings,
                         &mut local_positions,
-                        0,
-                        &mut pos_encoder,
                     );
                     let p_len = (local_postings.len() as u64 - p_off) as u32;
                     local_metas.push((
@@ -855,6 +785,7 @@ fn encode_final_sharded(
                         TermMeta {
                             df,
                             postings_offset: p_off,
+                            positions_offset: pos_off,
                             postings_len: p_len,
                             block_count,
                             max_score,
@@ -881,22 +812,11 @@ fn stream_shards_to_disk(
     let mut pos_base = 0u64;
     let mut all_terms: Vec<(String, TermMeta)> = Vec::new();
 
-    for (metas, mut p_bytes, pos_bytes) in shard_results {
-        if pos_base > 0 {
-            for (_, meta) in &metas {
-                if meta.is_pulsed() {
-                    continue;
-                }
-                let mut c = meta.postings_offset as usize;
-                for _ in 0..meta.block_count {
-                    c += BlockHeader::patch_pos_offset(&mut p_bytes, c, pos_base);
-                }
-            }
-        }
-
+    for (metas, p_bytes, pos_bytes) in shard_results {
         for (term, mut meta) in metas {
             if !meta.is_pulsed() {
                 meta.postings_offset += p_base;
+                meta.positions_offset += pos_base;
             }
             all_terms.push((term, meta));
         }
@@ -1374,7 +1294,7 @@ fn read_roaring_binary(
     Ok((tenants, statuses, categories, years))
 }
 
-/// Immutable memory-mapped TalonSearch segment.
+/// Immutable memory-mapped TalonSearch segment (Segment Format v2).
 pub struct MmapSegment {
     pub meta: SegmentMeta,
     pub postings_mmap: Mmap,
@@ -1382,14 +1302,15 @@ pub struct MmapSegment {
     pub docstore_mmap: Mmap,
     pub docids_mmap: Mmap,
     docids_payload_start: usize,
-    pub dict: CompactDict,
+    pub dict: TermDict,
+    infix_path: PathBuf,
+    infix_lazy: OnceLock<InfixDict>,
     pub tenants: FxHashMap<u32, RoaringBitmap>,
     pub statuses: FxHashMap<String, RoaringBitmap>,
     pub categories: FxHashMap<String, RoaringBitmap>,
     pub years: FxHashMap<u32, RoaringBitmap>,
     pub docstore_blocks: Vec<(u64, u32)>,
     pub docstore_ddict: Option<DecoderDictionary<'static>>,
-    pub pos_ddict: Option<DecoderDictionary<'static>>,
 }
 
 impl fmt::Debug for MmapSegment {
@@ -1423,16 +1344,17 @@ impl MmapSegment {
         let docids_num_blocks = u32::from_le_bytes(docids_mmap[8..12].try_into().unwrap()) as usize;
         let docids_payload_start = 12 + docids_num_blocks * DOCID_HDR_BYTES;
 
-        let dict = CompactDict::deserialize_zstd(&fs::read(index_dir.join("dict.zst"))?)?;
+        let dict = TermDict::deserialize_zstd(&fs::read(index_dir.join("dict.zst"))?)?;
+        let infix_path = index_dir.join("infix.zst");
+        if !infix_path.exists() {
+            return Err(io::Error::new(io::ErrorKind::NotFound, "missing infix.zst"));
+        }
         let (tenants, statuses, categories, years) =
             read_roaring_binary(&index_dir.join("roaring.bin"))?;
         let docstore_blocks = read_docstore_index(&index_dir.join("docstore.idx"))?;
         let docstore_dict_bytes = fs::read(index_dir.join("docstore.dict")).unwrap_or_default();
         let docstore_ddict = (!docstore_dict_bytes.is_empty())
             .then(|| DecoderDictionary::copy(&docstore_dict_bytes));
-        let pos_dict_bytes = fs::read(index_dir.join("positions.dict")).unwrap_or_default();
-        let pos_ddict =
-            (!pos_dict_bytes.is_empty()).then(|| DecoderDictionary::copy(&pos_dict_bytes));
 
         Ok(Self {
             meta,
@@ -1442,13 +1364,25 @@ impl MmapSegment {
             docids_mmap,
             docids_payload_start,
             dict,
+            infix_path,
+            infix_lazy: OnceLock::new(),
             tenants,
             statuses,
             categories,
             years,
             docstore_blocks,
             docstore_ddict,
-            pos_ddict,
+        })
+    }
+
+    /// Lazily loads `infix.zst` (surfaces + n-gram table) on first infix/fuzzy query.
+    #[inline]
+    pub fn infix(&self) -> &InfixDict {
+        self.infix_lazy.get_or_init(|| {
+            fs::read(&self.infix_path)
+                .ok()
+                .and_then(|b| InfixDict::deserialize_zstd(&b).ok())
+                .unwrap_or_else(InfixDict::empty)
         })
     }
 

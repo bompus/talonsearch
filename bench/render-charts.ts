@@ -84,13 +84,13 @@ function esc(s: string): string {
 function makeBanner(theme: "dark" | "light"): string {
   const p = PALETTES[theme];
   const talon = shootout.engines.find((e) => e.id === "talonsearch_embedded");
-  const kwUs = ((talon?.p50Ms["Q1_common"] ?? 0.0027) * 1000).toFixed(1);
-  const buildSec = (talon?.buildSec ?? 0.75).toFixed(2);
-  const diskMB = (talon?.indexDiskMB ?? 40.05).toFixed(2);
+  const kwUs = ((talon?.p50Ms["Q1_common"] ?? 0.0018) * 1000).toFixed(1);
+  const buildSec = (talon?.buildSec ?? 0.487).toFixed(2);
+  const diskMB = (talon?.indexDiskMB ?? 34.55).toFixed(2);
 
   return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 180" width="880" height="180" role="img" aria-labelledby="t d">
   <title id="t">TalonSearch — Microsecond search in Rust. Tiny on disk. Live from Postgres.</title>
-  <desc id="d">TalonSearch banner showing 2.7 microsecond embedded keyword p50, 0.75 second 200k-doc build, 40.05 MB disk index, 10 of 10 search capabilities, MIT licensed.</desc>
+  <desc id="d">TalonSearch banner showing ${kwUs} microsecond embedded keyword p50, ${buildSec} second 200k-doc build, ${diskMB} MB disk index, 10 of 10 search capabilities, MIT licensed.</desc>
   <rect width="880" height="180" rx="14" fill="${p.panel}" stroke="${p.border}"/>
   <g transform="translate(44,44)">
     <polygon points="0,46 28,6 56,46 28,34" fill="${p.accent}"/>
@@ -237,13 +237,17 @@ const assetsDir = path.join(docsDir, "assets");
 fs.mkdirSync(assetsDir, { recursive: true });
 
 // Deduplicate TalonSearch in disk/build comparisons (show Daemon row for single clean bar vs competitors)
+const talonDaemon = shootout.engines.find((e) => e.id === "talonsearch_daemon");
+const talonDiskMB = talonDaemon?.indexDiskMB ?? 34.55;
+const talonBuildSec = talonDaemon?.buildSec ?? 0.487;
+
 const diskEngines = shootout.engines
   .filter((e) => e.id !== "talonsearch_embedded")
   .map((e) => ({
     label: e.id === "talonsearch_daemon" ? "TalonSearch 0.1.0" : e.label,
     value: e.indexDiskMB,
     highlight: e.highlight,
-    note: e.highlight ? "(#1 smallest)" : `(${(e.indexDiskMB / 40.05).toFixed(1)}×)`,
+    note: e.highlight ? "(#1 smallest)" : `(${(e.indexDiskMB / talonDiskMB).toFixed(1)}×)`,
   }))
   .sort((a, b) => a.value - b.value);
 
@@ -253,7 +257,7 @@ const buildEngines = shootout.engines
     label: e.id === "talonsearch_daemon" ? "TalonSearch 0.1.0" : e.label,
     value: e.buildSec,
     highlight: e.highlight,
-    note: e.highlight ? "(#1 fastest)" : `(${(e.buildSec / 0.748).toFixed(1)}×)`,
+    note: e.highlight ? "(#1 fastest)" : `(${(e.buildSec / talonBuildSec).toFixed(1)}×)`,
   }))
   .sort((a, b) => a.value - b.value);
 

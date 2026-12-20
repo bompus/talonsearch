@@ -5,18 +5,19 @@ use std::io;
 
 pub const FC_BLOCK: usize = 32;
 
-/// Compact on-disk & in-memory term metadata (24 bytes packed).
+/// Compact on-disk & in-memory term metadata (32 bytes packed, holding contiguous `positions_offset`).
 #[derive(Debug, Clone, Copy)]
 pub struct TermMeta {
     pub df: u32,
     pub postings_offset: u64,
+    pub positions_offset: u64,
     pub postings_len: u32,
     pub block_count: u32,
     pub max_score: f32,
 }
 
 impl TermMeta {
-    pub const BYTES: usize = 24;
+    pub const BYTES: usize = 32;
 
     #[inline]
     pub fn is_pulsed(&self) -> bool {
@@ -28,6 +29,7 @@ impl TermMeta {
         Self {
             df: 1,
             postings_offset: u64::from(doc_id) | (u64::from(packed_tf) << 32),
+            positions_offset: 0,
             postings_len: first_pos,
             block_count: 0,
             max_score,
@@ -53,6 +55,7 @@ impl TermMeta {
     pub fn write_to(&self, out: &mut Vec<u8>) {
         out.extend_from_slice(&self.df.to_le_bytes());
         out.extend_from_slice(&self.postings_offset.to_le_bytes());
+        out.extend_from_slice(&self.positions_offset.to_le_bytes());
         out.extend_from_slice(&self.postings_len.to_le_bytes());
         out.extend_from_slice(&self.block_count.to_le_bytes());
         out.extend_from_slice(&self.max_score.to_le_bytes());
@@ -63,9 +66,10 @@ impl TermMeta {
         Self {
             df: u32::from_le_bytes(b[0..4].try_into().unwrap()),
             postings_offset: u64::from_le_bytes(b[4..12].try_into().unwrap()),
-            postings_len: u32::from_le_bytes(b[12..16].try_into().unwrap()),
-            block_count: u32::from_le_bytes(b[16..20].try_into().unwrap()),
-            max_score: f32::from_le_bytes(b[20..24].try_into().unwrap()),
+            positions_offset: u64::from_le_bytes(b[12..20].try_into().unwrap()),
+            postings_len: u32::from_le_bytes(b[20..24].try_into().unwrap()),
+            block_count: u32::from_le_bytes(b[24..28].try_into().unwrap()),
+            max_score: f32::from_le_bytes(b[28..32].try_into().unwrap()),
         }
     }
 }
@@ -332,10 +336,58 @@ pub fn pack_gram_key(s: &[u8]) -> u32 {
     }
 }
 
+const TERM_DICT_MAGIC: u32 = 0x544C_4E34;
+const INFIX_DICT_MAGIC: u32 = 0x544C_4934;
+
+fn write_fc(buf: &mut Vec<u8>, fc: &FrontCodedStrings) {
+    buf.extend_from_slice(&fc.count.to_le_bytes());
+    buf.extend_from_slice(&(fc.block_offsets.len() as u32).to_le_bytes());
+    let mut prev = 0u32;
+    for &off in &fc.block_offsets {
+        write_varint(off - prev, buf);
+        prev = off;
+    }
+    buf.extend_from_slice(&(fc.data.len() as u32).to_le_bytes());
+    buf.extend_from_slice(&fc.data);
+}
+
+fn read_u32_checked(buf: &[u8], cur: &mut usize) -> io::Result<u32> {
+    if *cur + 4 > buf.len() {
+        return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "dict truncated"));
+    }
+    let v = u32::from_le_bytes(buf[*cur..*cur + 4].try_into().unwrap());
+    *cur += 4;
+    Ok(v)
+}
+
+fn read_fc(buf: &[u8], cur: &mut usize) -> io::Result<FrontCodedStrings> {
+    let count = read_u32_checked(buf, cur)?;
+    let n_off = read_u32_checked(buf, cur)? as usize;
+    let mut block_offsets = Vec::with_capacity(n_off);
+    let mut acc = 0u32;
+    for _ in 0..n_off {
+        acc += read_varint(buf, cur);
+        block_offsets.push(acc);
+    }
+    let dlen = read_u32_checked(buf, cur)? as usize;
+    if *cur + dlen > buf.len() {
+        return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "fc data truncated"));
+    }
+    let data = buf[*cur..*cur + dlen].to_vec();
+    *cur += dlen;
+    Ok(FrontCodedStrings { count, block_offsets, data })
+}
+
+/// Core stem dictionary loaded eagerly on segment open (`dict.zst`).
 #[derive(Debug)]
-pub struct CompactDict {
+pub struct TermDict {
     pub terms: FrontCodedStrings,
     pub term_metas: Vec<TermMeta>,
+}
+
+/// Surface forms and n-gram infix index loaded lazily on first infix/fuzzy query (`infix.zst`).
+#[derive(Debug)]
+pub struct InfixDict {
     pub surfaces: FrontCodedStrings,
     pub surface_meta: Vec<u32>,
     pub surfaces_by_len: Vec<Vec<u32>>,
@@ -344,92 +396,92 @@ pub struct CompactDict {
     pub gram_postings: Vec<u32>,
 }
 
-impl CompactDict {
-    pub fn build(
-        sorted_terms: &[(String, TermMeta)],
-        sorted_surfaces: &[(String, String, bool)],
-        min_infix_len: Option<u8>,
-    ) -> Self {
-        let num_terms = sorted_terms.len();
-        let mut term_metas = Vec::with_capacity(num_terms);
-        let mut stem_to_id: FxHashMap<&str, u32> =
-            FxHashMap::with_capacity_and_hasher(num_terms, FxBuildHasher);
+/// Builds the split `TermDict` (stems + posting/position offsets) and `InfixDict` (surfaces + grams).
+pub fn build_dicts(
+    sorted_terms: &[(String, TermMeta)],
+    sorted_surfaces: &[(String, String, bool)],
+    min_infix_len: Option<u8>,
+) -> (TermDict, InfixDict) {
+    let num_terms = sorted_terms.len();
+    let mut term_metas = Vec::with_capacity(num_terms);
+    let mut stem_to_id: FxHashMap<&str, u32> =
+        FxHashMap::with_capacity_and_hasher(num_terms, FxBuildHasher);
 
-        for (i, (t, m)) in sorted_terms.iter().enumerate() {
-            term_metas.push(*m);
-            stem_to_id.insert(t.as_str(), i as u32);
-        }
-        let terms = FrontCodedStrings::build_from_sorted(
-            sorted_terms.iter().map(|(s, _)| s.as_str()),
-            num_terms,
-        );
+    for (i, (t, m)) in sorted_terms.iter().enumerate() {
+        term_metas.push(*m);
+        stem_to_id.insert(t.as_str(), i as u32);
+    }
+    let terms = FrontCodedStrings::build_from_sorted(
+        sorted_terms.iter().map(|(s, _)| s.as_str()),
+        num_terms,
+    );
 
-        let num_surfaces = sorted_surfaces.len();
-        let mut kept_surfaces: Vec<&str> = Vec::with_capacity(num_surfaces);
-        let mut surface_meta = Vec::with_capacity(num_surfaces);
-        let mut surfaces_by_len: Vec<Vec<u32>> = vec![Vec::new(); 65];
+    let num_surfaces = sorted_surfaces.len();
+    let mut kept_surfaces: Vec<&str> = Vec::with_capacity(num_surfaces);
+    let mut surface_meta = Vec::with_capacity(num_surfaces);
+    let mut surfaces_by_len: Vec<Vec<u32>> = vec![Vec::new(); 65];
 
-        let build_grams = min_infix_len.is_some();
-        let min_w = min_infix_len.unwrap_or(2).clamp(2, 3) as usize;
-        let mut gram_map: FxHashMap<u32, Vec<u32>> = FxHashMap::with_capacity_and_hasher(
-            if build_grams { 16_384 } else { 0 },
-            FxBuildHasher,
-        );
-        let mut seen_grams: FxHashSet<u32> = FxHashSet::default();
+    let build_grams = min_infix_len.is_some();
+    let min_w = min_infix_len.unwrap_or(2).clamp(2, 3) as usize;
+    let mut gram_map: FxHashMap<u32, Vec<u32>> =
+        FxHashMap::with_capacity_and_hasher(if build_grams { 16_384 } else { 0 }, FxBuildHasher);
+    let mut seen_grams: FxHashSet<u32> = FxHashSet::default();
 
-        for (surf, stem, in_tc) in sorted_surfaces {
-            let Some(&tid) = stem_to_id.get(stem.as_str()) else {
-                continue;
-            };
-            let sid = surface_meta.len() as u32;
-            kept_surfaces.push(surf.as_str());
-            surface_meta.push((tid << 1) | u32::from(*in_tc));
-            surfaces_by_len[surf.len().min(64)].push(sid);
+    for (surf, stem, in_tc) in sorted_surfaces {
+        let Some(&tid) = stem_to_id.get(stem.as_str()) else {
+            continue;
+        };
+        let sid = surface_meta.len() as u32;
+        kept_surfaces.push(surf.as_str());
+        surface_meta.push((tid << 1) | u32::from(*in_tc));
+        surfaces_by_len[surf.len().min(64)].push(sid);
 
-            if build_grams && *in_tc && surf.len() >= min_w && surf.is_ascii() {
-                let b = surf.as_bytes();
-                seen_grams.clear();
-                for w in min_w..=3usize {
-                    if b.len() >= w {
-                        for st in 0..=b.len() - w {
-                            let gk = pack_gram_key(&b[st..st + w]);
-                            if seen_grams.insert(gk) {
-                                gram_map.entry(gk).or_default().push(sid);
-                            }
+        if build_grams && *in_tc && surf.len() >= min_w && surf.is_ascii() {
+            let b = surf.as_bytes();
+            seen_grams.clear();
+            for w in min_w..=3usize {
+                if b.len() >= w {
+                    for st in 0..=b.len() - w {
+                        let gk = pack_gram_key(&b[st..st + w]);
+                        if seen_grams.insert(gk) {
+                            gram_map.entry(gk).or_default().push(sid);
                         }
                     }
                 }
             }
         }
-        let surfaces = FrontCodedStrings::build_from_sorted(kept_surfaces, surface_meta.len());
+    }
+    let surfaces = FrontCodedStrings::build_from_sorted(kept_surfaces, surface_meta.len());
 
-        let mut gram_entries: Vec<(u32, Vec<u32>)> = gram_map.into_iter().collect();
-        gram_entries.sort_unstable_by_key(|(k, _)| *k);
+    let mut gram_entries: Vec<(u32, Vec<u32>)> = gram_map.into_iter().collect();
+    gram_entries.sort_unstable_by_key(|(k, _)| *k);
 
-        let total_gram_postings: usize = gram_entries.iter().map(|(_, v)| v.len()).sum();
-        let mut gram_keys = Vec::with_capacity(gram_entries.len());
-        let mut gram_offsets = Vec::with_capacity(gram_entries.len() + 1);
-        let mut gram_postings = Vec::with_capacity(total_gram_postings);
+    let total_gram_postings: usize = gram_entries.iter().map(|(_, v)| v.len()).sum();
+    let mut gram_keys = Vec::with_capacity(gram_entries.len());
+    let mut gram_offsets = Vec::with_capacity(gram_entries.len() + 1);
+    let mut gram_postings = Vec::with_capacity(total_gram_postings);
 
-        for (k, v) in gram_entries {
-            gram_keys.push(k);
-            gram_offsets.push(gram_postings.len() as u32);
-            gram_postings.extend_from_slice(&v);
-        }
+    for (k, v) in gram_entries {
+        gram_keys.push(k);
         gram_offsets.push(gram_postings.len() as u32);
+        gram_postings.extend_from_slice(&v);
+    }
+    gram_offsets.push(gram_postings.len() as u32);
 
-        Self {
-            terms,
-            term_metas,
+    (
+        TermDict { terms, term_metas },
+        InfixDict {
             surfaces,
             surface_meta,
             surfaces_by_len,
             gram_keys,
             gram_offsets,
             gram_postings,
-        }
-    }
+        },
+    )
+}
 
+impl TermDict {
     #[inline]
     pub fn num_terms(&self) -> usize {
         self.term_metas.len()
@@ -444,6 +496,54 @@ impl CompactDict {
     pub fn lookup_term(&self, key: &str) -> Option<(u32, TermMeta)> {
         let tid = self.terms.lookup(key.as_bytes())?;
         Some((tid, self.term_metas[tid as usize]))
+    }
+
+    pub fn serialize_zstd(&self) -> io::Result<Vec<u8>> {
+        let mut raw = Vec::with_capacity(
+            32 + self.terms.data.len()
+                + self.terms.block_offsets.len() * 2
+                + self.term_metas.len() * TermMeta::BYTES,
+        );
+        raw.extend_from_slice(&TERM_DICT_MAGIC.to_le_bytes());
+        write_fc(&mut raw, &self.terms);
+        raw.extend_from_slice(&(self.term_metas.len() as u32).to_le_bytes());
+        for m in &self.term_metas {
+            m.write_to(&mut raw);
+        }
+        zstd::encode_all(raw.as_slice(), COLD_ZSTD_LEVEL)
+    }
+
+    pub fn deserialize_zstd(bytes: &[u8]) -> io::Result<Self> {
+        let raw = zstd::decode_all(bytes)?;
+        let mut c = 0usize;
+        let magic = read_u32_checked(&raw, &mut c)?;
+        if magic != TERM_DICT_MAGIC {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "bad dict.zst magic"));
+        }
+        let terms = read_fc(&raw, &mut c)?;
+        let tm_len = read_u32_checked(&raw, &mut c)? as usize;
+        if c + tm_len * TermMeta::BYTES > raw.len() {
+            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "term_metas truncated"));
+        }
+        let mut term_metas = Vec::with_capacity(tm_len);
+        for _ in 0..tm_len {
+            term_metas.push(TermMeta::read_from(&raw[c..c + TermMeta::BYTES]));
+            c += TermMeta::BYTES;
+        }
+        Ok(Self { terms, term_metas })
+    }
+}
+
+impl InfixDict {
+    pub fn empty() -> Self {
+        Self {
+            surfaces: FrontCodedStrings { count: 0, block_offsets: vec![0], data: Vec::new() },
+            surface_meta: Vec::new(),
+            surfaces_by_len: vec![Vec::new(); 65],
+            gram_keys: Vec::new(),
+            gram_offsets: vec![0],
+            gram_postings: Vec::new(),
+        }
     }
 
     #[inline]
@@ -466,39 +566,15 @@ impl CompactDict {
 
     pub fn serialize_zstd(&self) -> io::Result<Vec<u8>> {
         let mut raw = Vec::with_capacity(
-            64 + self.terms.data.len()
-                + self.terms.block_offsets.len() * 2
-                + self.term_metas.len() * TermMeta::BYTES
-                + self.surfaces.data.len()
+            32 + self.surfaces.data.len()
                 + self.surfaces.block_offsets.len() * 2
                 + self.surface_meta.len() * 4
                 + self.gram_keys.len() * 8
                 + self.gram_postings.len() * 2,
         );
-
-        let push_u32 = |buf: &mut Vec<u8>, v: u32| buf.extend_from_slice(&v.to_le_bytes());
-
-        let write_fc = |buf: &mut Vec<u8>, fc: &FrontCodedStrings| {
-            push_u32(buf, fc.count);
-            push_u32(buf, fc.block_offsets.len() as u32);
-            let mut prev = 0u32;
-            for &off in &fc.block_offsets {
-                write_varint(off - prev, buf);
-                prev = off;
-            }
-            push_u32(buf, fc.data.len() as u32);
-            buf.extend_from_slice(&fc.data);
-        };
-
-        push_u32(&mut raw, 0x544C_4E33);
-        write_fc(&mut raw, &self.terms);
-        push_u32(&mut raw, self.term_metas.len() as u32);
-        for m in &self.term_metas {
-            m.write_to(&mut raw);
-        }
-
+        raw.extend_from_slice(&INFIX_DICT_MAGIC.to_le_bytes());
         write_fc(&mut raw, &self.surfaces);
-        push_u32(&mut raw, self.surface_meta.len() as u32);
+        raw.extend_from_slice(&(self.surface_meta.len() as u32).to_le_bytes());
         let mut prev_sm = 0i64;
         for &sm in &self.surface_meta {
             let delta = i64::from(sm) - prev_sm;
@@ -511,13 +587,13 @@ impl CompactDict {
             prev_sm = i64::from(sm);
         }
 
-        push_u32(&mut raw, self.gram_keys.len() as u32);
+        raw.extend_from_slice(&(self.gram_keys.len() as u32).to_le_bytes());
         let mut prev_gk = 0u32;
         for &gk in &self.gram_keys {
             write_varint(gk - prev_gk, &mut raw);
             prev_gk = gk;
         }
-        push_u32(&mut raw, self.gram_postings.len() as u32);
+        raw.extend_from_slice(&(self.gram_postings.len() as u32).to_le_bytes());
         for i in 0..self.gram_keys.len() {
             let s = self.gram_offsets[i] as usize;
             let e = self.gram_offsets[i + 1] as usize;
@@ -528,55 +604,18 @@ impl CompactDict {
                 prev_sid = sid;
             }
         }
-
         zstd::encode_all(raw.as_slice(), COLD_ZSTD_LEVEL)
     }
 
     pub fn deserialize_zstd(bytes: &[u8]) -> io::Result<Self> {
         let raw = zstd::decode_all(bytes)?;
         let mut c = 0usize;
-        let read_u32 = |buf: &[u8], cur: &mut usize| -> io::Result<u32> {
-            if *cur + 4 > buf.len() {
-                return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "dict truncated"));
-            }
-            let v = u32::from_le_bytes(buf[*cur..*cur + 4].try_into().unwrap());
-            *cur += 4;
-            Ok(v)
-        };
-
-        let read_fc = |buf: &[u8], cur: &mut usize| -> io::Result<FrontCodedStrings> {
-            let count = read_u32(buf, cur)?;
-            let n_off = read_u32(buf, cur)? as usize;
-            let mut block_offsets = Vec::with_capacity(n_off);
-            let mut acc = 0u32;
-            for _ in 0..n_off {
-                acc += read_varint(buf, cur);
-                block_offsets.push(acc);
-            }
-            let dlen = read_u32(buf, cur)? as usize;
-            if *cur + dlen > buf.len() {
-                return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "fc data truncated"));
-            }
-            let data = buf[*cur..*cur + dlen].to_vec();
-            *cur += dlen;
-            Ok(FrontCodedStrings { count, block_offsets, data })
-        };
-
-        let magic = read_u32(&raw, &mut c)?;
-        if magic != 0x544C_4E33 {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "bad dict magic"));
+        let magic = read_u32_checked(&raw, &mut c)?;
+        if magic != INFIX_DICT_MAGIC {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "bad infix.zst magic"));
         }
-
-        let terms = read_fc(&raw, &mut c)?;
-        let tm_len = read_u32(&raw, &mut c)? as usize;
-        let mut term_metas = Vec::with_capacity(tm_len);
-        for _ in 0..tm_len {
-            term_metas.push(TermMeta::read_from(&raw[c..c + TermMeta::BYTES]));
-            c += TermMeta::BYTES;
-        }
-
         let surfaces = read_fc(&raw, &mut c)?;
-        let sm_len = read_u32(&raw, &mut c)? as usize;
+        let sm_len = read_u32_checked(&raw, &mut c)? as usize;
         let mut surface_meta = Vec::with_capacity(sm_len);
         let mut acc_sm = 0i64;
         for _ in 0..sm_len {
@@ -596,14 +635,14 @@ impl CompactDict {
             surface_meta.push(acc_sm as u32);
         }
 
-        let n_grams = read_u32(&raw, &mut c)? as usize;
+        let n_grams = read_u32_checked(&raw, &mut c)? as usize;
         let mut gram_keys = Vec::with_capacity(n_grams);
         let mut acc_gk = 0u32;
         for _ in 0..n_grams {
             acc_gk += read_varint(&raw, &mut c);
             gram_keys.push(acc_gk);
         }
-        let total_gp = read_u32(&raw, &mut c)? as usize;
+        let total_gp = read_u32_checked(&raw, &mut c)? as usize;
         let mut gram_offsets = Vec::with_capacity(n_grams + 1);
         let mut gram_postings = Vec::with_capacity(total_gp);
         for _ in 0..n_grams {
@@ -619,15 +658,6 @@ impl CompactDict {
 
         let surfaces_by_len = surfaces.build_length_buckets();
 
-        Ok(Self {
-            terms,
-            term_metas,
-            surfaces,
-            surface_meta,
-            surfaces_by_len,
-            gram_keys,
-            gram_offsets,
-            gram_postings,
-        })
+        Ok(Self { surfaces, surface_meta, surfaces_by_len, gram_keys, gram_offsets, gram_postings })
     }
 }

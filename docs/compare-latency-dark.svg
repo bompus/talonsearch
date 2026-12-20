@@ -13,20 +13,20 @@
   <text x="696" y="68" text-anchor="middle" font-size="11.5" font-weight="700" fill="#9198a1">Live Sync</text>
   <rect x="10" y="78" width="740" height="28" rx="5" fill="#161b22" stroke="#3fb950" stroke-opacity="0.45"/>
   <text x="18" y="97" font-size="12" font-weight="700" fill="#e6edf3">TalonSearch (Embedded FFI)</text>
-  <text x="256" y="97" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,monospace" font-size="11.5" font-weight="700" fill="#3fb950">2.7 µs</text>
-  <text x="344" y="97" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,monospace" font-size="11.5" font-weight="700" fill="#3fb950">20.1 µs</text>
-  <text x="432" y="97" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,monospace" font-size="11.5" font-weight="700" fill="#3fb950">0.38 ms</text>
-  <text x="520" y="97" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,monospace" font-size="11.5" font-weight="700" fill="#3fb950">55.3 µs</text>
-  <text x="608" y="97" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,monospace" font-size="11.5" font-weight="700" fill="#3fb950">4.6 µs</text>
-  <text x="696" y="97" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,monospace" font-size="11.5" font-weight="700" fill="#3fb950">11.3 µs</text>
+  <text x="256" y="97" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,monospace" font-size="11.5" font-weight="700" fill="#3fb950">1.8 µs</text>
+  <text x="344" y="97" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,monospace" font-size="11.5" font-weight="700" fill="#3fb950">49.5 µs</text>
+  <text x="432" y="97" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,monospace" font-size="11.5" font-weight="700" fill="#3fb950">50.4 µs</text>
+  <text x="520" y="97" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,monospace" font-size="11.5" font-weight="700" fill="#3fb950">70.3 µs</text>
+  <text x="608" y="97" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,monospace" font-size="11.5" font-weight="700" fill="#3fb950">11.5 µs</text>
+  <text x="696" y="97" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,monospace" font-size="11.5" font-weight="700" fill="#3fb950">9.1 µs</text>
   <rect x="10" y="108" width="740" height="28" rx="5" fill="#161b22" stroke="#3fb950" stroke-opacity="0.45"/>
-  <text x="18" y="127" font-size="12" font-weight="700" fill="#e6edf3">TalonSearch (Daemon IPC)</text>
-  <text x="256" y="127" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,monospace" font-size="11.5" font-weight="700" fill="#3fb950">9.4 µs</text>
-  <text x="344" y="127" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,monospace" font-size="11.5" font-weight="700" fill="#3fb950">27.7 µs</text>
-  <text x="432" y="127" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,monospace" font-size="11.5" font-weight="700" fill="#3fb950">0.49 ms</text>
-  <text x="520" y="127" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,monospace" font-size="11.5" font-weight="700" fill="#3fb950">62.9 µs</text>
-  <text x="608" y="127" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,monospace" font-size="11.5" font-weight="700" fill="#3fb950">11.6 µs</text>
-  <text x="696" y="127" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,monospace" font-size="11.5" font-weight="700" fill="#3fb950">18.1 µs</text>
+  <text x="18" y="127" font-size="12" font-weight="700" fill="#e6edf3">TalonSearch (Daemon HTTP/UDS)</text>
+  <text x="256" y="127" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,monospace" font-size="11.5" font-weight="700" fill="#3fb950">16.8 µs</text>
+  <text x="344" y="127" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,monospace" font-size="11.5" font-weight="700" fill="#3fb950">85.6 µs</text>
+  <text x="432" y="127" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,monospace" font-size="11.5" font-weight="700" fill="#3fb950">67.5 µs</text>
+  <text x="520" y="127" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,monospace" font-size="11.5" font-weight="700" fill="#3fb950">83.4 µs</text>
+  <text x="608" y="127" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,monospace" font-size="11.5" font-weight="700" fill="#3fb950">25.0 µs</text>
+  <text x="696" y="127" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,monospace" font-size="11.5" font-weight="700" fill="#3fb950">31.5 µs</text>
   <text x="18" y="157" font-size="12" font-weight="500" fill="#9198a1">ParadeDB pg_search</text>
   <text x="256" y="157" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,monospace" font-size="11.5" font-weight="500" fill="#e6edf3">0.71 ms</text>
   <text x="344" y="157" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,monospace" font-size="11.5" font-weight="500" fill="#e6edf3">0.97 ms</text>

@@ -10,13 +10,13 @@
     {
       "id": "talonsearch_embedded",
       "label": "TalonSearch (Embedded FFI)",
-      "version": "0.1.0 (zstd_dict3_cold9)",
+      "version": "0.1.0 (segment-v2)",
       "license": "MIT",
       "highlight": true,
       "caps": 10,
-      "buildSec": 0.75,
-      "indexDiskMB": 40.05,
-      "steadyRssMB": 238.2,
+      "buildSec": 0.487,
+      "indexDiskMB": 34.55,
+      "steadyRssMB": 61.7,
       "deterministic": true,
       "features": {
         "stemming": true,
@@ -29,28 +29,28 @@
         "pgCdc": true
       },
       "p50Ms": {
-        "Q1_common": 0.0027,
-        "Q2_stem": 0.006,
-        "Q3_or": 0.0201,
-        "Q4_phrase": 0.3782,
-        "Q5_infix": 0.0093,
-        "Q6_rare": 0.002,
-        "Q7_acl": 0.0553,
-        "Q8_fuzzy": 0.0046,
-        "Q9_snippet": 0.3819,
-        "Q10_freshness": 0.0113
+        "Q1_common": 0.0018,
+        "Q2_stem": 0.0046,
+        "Q3_or": 0.0495,
+        "Q4_phrase": 0.0504,
+        "Q5_infix": 0.009,
+        "Q6_rare": 0.0013,
+        "Q7_acl": 0.0703,
+        "Q8_fuzzy": 0.0115,
+        "Q9_snippet": 0.0517,
+        "Q10_freshness": 0.0091
       }
     },
     {
       "id": "talonsearch_daemon",
-      "label": "TalonSearch (Daemon IPC)",
-      "version": "0.1.0 (zstd_dict3_cold9)",
+      "label": "TalonSearch (Daemon HTTP/UDS)",
+      "version": "0.1.0 (segment-v2)",
       "license": "MIT",
       "highlight": true,
       "caps": 10,
-      "buildSec": 0.748,
-      "indexDiskMB": 40.05,
-      "steadyRssMB": 148.6,
+      "buildSec": 0.487,
+      "indexDiskMB": 34.55,
+      "steadyRssMB": 53.1,
       "deterministic": true,
       "features": {
         "stemming": true,
@@ -63,16 +63,16 @@
         "pgCdc": true
       },
       "p50Ms": {
-        "Q1_common": 0.0094,
-        "Q2_stem": 0.0171,
-        "Q3_or": 0.0277,
-        "Q4_phrase": 0.4898,
-        "Q5_infix": 0.016,
-        "Q6_rare": 0.0086,
-        "Q7_acl": 0.0629,
-        "Q8_fuzzy": 0.0116,
-        "Q9_snippet": 0.3849,
-        "Q10_freshness": 0.0181
+        "Q1_common": 0.0168,
+        "Q2_stem": 0.0217,
+        "Q3_or": 0.0856,
+        "Q4_phrase": 0.0675,
+        "Q5_infix": 0.0222,
+        "Q6_rare": 0.0163,
+        "Q7_acl": 0.0834,
+        "Q8_fuzzy": 0.025,
+        "Q9_snippet": 0.0659,
+        "Q10_freshness": 0.0315
       }
     },
     {

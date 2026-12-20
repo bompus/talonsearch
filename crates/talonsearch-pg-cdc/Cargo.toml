@@ -12,6 +12,7 @@ workspace = true
 
 [dependencies]
 base64 = "0.22"
+mimalloc.workspace = true
 rustc-hash.workspace = true
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 serde.workspace = true
