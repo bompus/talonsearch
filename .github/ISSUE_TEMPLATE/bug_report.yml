@@ -1,0 +1,25 @@
+name: Bug report
+description: Report incorrect search results, crash recovery issues, or performance regressions
+labels: ["bug"]
+body:
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Describe the unexpected behavior and what you expected instead.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Minimal reproduction
+      description: Minimal JSONL documents, IndexSchema settings, and query or WAL/pgoutput input.
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Version and environment
+      placeholder: e.g. talonsearch 0.1.0, Rust 1.88, Bun 1.5, Linux x86_64
+    validations:
+      required: true

@@ -1,0 +1,130 @@
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DocInput {
+    pub id: u64,
+    #[serde(default)]
+    pub tenant_id: u32,
+    #[serde(default)]
+    pub category: String,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub year: u32,
+    #[serde(default)]
+    pub code: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub body: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FieldMask {
+    #[default]
+    All,
+    TitleAndCode,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct FilterSpec {
+    #[serde(default)]
+    pub tenant_id: Option<u32>,
+    #[serde(default)]
+    pub status: Option<String>,
+    #[serde(default)]
+    pub category: Option<String>,
+    #[serde(default)]
+    pub year_min: Option<u32>,
+    #[serde(default)]
+    pub year_max: Option<u32>,
+}
+
+impl FilterSpec {
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.tenant_id.is_none()
+            && self.status.is_none()
+            && self.category.is_none()
+            && self.year_min.is_none()
+            && self.year_max.is_none()
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum QueryKind {
+    Terms {
+        terms: Vec<String>,
+        #[serde(default)]
+        require_all: bool,
+        #[serde(default)]
+        field_mask: FieldMask,
+    },
+    Phrase {
+        terms: Vec<String>,
+        #[serde(default)]
+        highlight_body: bool,
+    },
+    Infix {
+        needle: String,
+        #[serde(default)]
+        field_mask: FieldMask,
+    },
+    Fuzzy {
+        term: String,
+        #[serde(default = "default_max_dist")]
+        max_dist: u8,
+    },
+}
+
+const fn default_max_dist() -> u8 {
+    1
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SearchRequest {
+    pub query: QueryKind,
+    #[serde(default)]
+    pub filter: FilterSpec,
+    #[serde(default = "default_limit")]
+    pub limit: usize,
+    #[serde(default)]
+    pub need_exact_total: bool,
+    #[serde(default)]
+    pub need_facets: bool,
+    #[serde(default = "default_proximity_boost")]
+    pub enable_proximity_boost: bool,
+}
+
+const fn default_limit() -> usize {
+    20
+}
+const fn default_proximity_boost() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SearchHit {
+    pub id: u64,
+    pub score: f32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub snippet: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct FacetCounts {
+    pub tenants: Vec<(u32, u64)>,
+    pub statuses: Vec<(String, u64)>,
+    pub categories: Vec<(String, u64)>,
+    pub years: Vec<(u32, u64)>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SearchResponse {
+    pub hits: Vec<SearchHit>,
+    pub total_hits: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub facets: Option<FacetCounts>,
+}

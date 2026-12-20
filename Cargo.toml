@@ -1,0 +1,57 @@
+[workspace]
+resolver = "2"
+members = [
+  "crates/talonsearch-core",
+  "crates/talonsearch-ffi",
+  "crates/talonsearchd",
+  "crates/talonsearch-pg-cdc",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/bompus/talonsearch"
+authors = ["bompus <bompus@users.noreply.github.com>"]
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+missing_debug_implementations = "warn"
+unreachable_pub = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+module_name_repetitions = "allow"
+cast_possible_truncation = "allow"
+cast_precision_loss = "allow"
+cast_sign_loss = "allow"
+cast_possible_wrap = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+must_use_candidate = "allow"
+similar_names = "allow"
+too_many_lines = "allow"
+struct_excessive_bools = "allow"
+doc_markdown = "allow"
+needless_pass_by_value = "allow"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+debug = false
+
+[workspace.dependencies]
+arc-swap = "1.7"
+bitpacking = "0.9"
+crc32fast = "1.4"
+memmap2 = "0.9"
+parking_lot = "0.12"
+rayon = "1.10"
+roaring = "0.12"
+rust-stemmers = "1.2"
+rustc-hash = "2.1"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+zstd = "0.13"

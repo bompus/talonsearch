@@ -1,0 +1,13 @@
+# Shared ignore lines; a repository adds its own lines after these.
+node_modules
+__pycache__/
+.DS_Store
+.codegraph/
+
+# TalonSearch build and runtime artifacts
+/target
+Cargo.rs.bk
+*.profraw
+*.profdata
+/tmp
+/packages/talonsearch/dist

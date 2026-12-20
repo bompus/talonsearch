@@ -1,0 +1,25 @@
+{
+  "date": "2026-12-20",
+  "docs": 200000,
+  "rawMB": 233.06,
+  "threads": 12,
+  "buildSec": 1.688,
+  "diskMB": 89.12,
+  "nativeQueries": {
+    "keyword_common_ms": 0.0206,
+    "stemming_ms": 0.0127,
+    "boolean_or_ms": 0.215,
+    "phrase_ms": 0.0664,
+    "infix_admin_ms": 0.0035,
+    "rare_term_ms": 0.0031,
+    "filtered_acl_ms": 0.1965,
+    "fuzzy_typo_ms": 0.0638,
+    "snippet_ms": 0.5748
+  },
+  "transportP50Ms": {
+    "native_embedded_ms": 0.0206,
+    "hybrid_live_reader_ms": 0.0204,
+    "ipc_unix_ms": 0.0302,
+    "http_unix_ms": 0.0444
+  }
+}

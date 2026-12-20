@@ -1,0 +1,20 @@
+[package]
+name = "talonsearch-ffi"
+description = "C-ABI shared library bindings for TalonSearch (embedded and read_only_live shared-index modes)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true
+
+[lib]
+name = "talonsearch_ffi"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+talonsearch-core = { path = "../talonsearch-core" }

@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 740 234" width="740" height="234" role="img" aria-labelledby="t d">
+  <title id="t">TalonSearch Transport Latency (p50, ms)</title>
+  <desc id="d">Same index queried via embedded FFI, hybrid read_only_live (state.shm), IPC UDS, and HTTP UDS</desc>
+  <rect width="740" height="234" rx="10" fill="#0d1117" stroke="#30363d"/>
+  <text x="20" y="30" font-family="ui-sans-serif,system-ui,sans-serif" font-size="15" font-weight="700" fill="#e6edf3">TalonSearch Transport Latency (p50, ms)</text>
+  <text x="20" y="50" font-family="ui-sans-serif,system-ui,sans-serif" font-size="12" fill="#9198a1">Same index queried via embedded FFI, hybrid read_only_live (state.shm), IPC UDS, and HTTP UDS</text>
+  <g font-family="ui-sans-serif,system-ui,sans-serif">
+  <text x="190" y="87" text-anchor="end" font-size="12.5" font-weight="700" fill="#e6edf3">Native FFI (embedded)</text>
+  <rect x="202" y="74" width="420" height="18" rx="4" fill="#21262d"/>
+  <rect x="202" y="74" width="169.4" height="18" rx="4" fill="#3fb950"/>
+  <text x="634" y="87" font-family="ui-monospace,SFMono-Regular,monospace" font-size="12" font-weight="700" fill="#3fb950">0.0206 ms</text>
+  <text x="190" y="119" text-anchor="end" font-size="12.5" font-weight="700" fill="#e6edf3">Hybrid read_only_live</text>
+  <rect x="202" y="106" width="420" height="18" rx="4" fill="#21262d"/>
+  <rect x="202" y="106" width="167.8" height="18" rx="4" fill="#3fb950"/>
+  <text x="634" y="119" font-family="ui-monospace,SFMono-Regular,monospace" font-size="12" font-weight="700" fill="#3fb950">0.0204 ms</text>
+  <text x="190" y="151" text-anchor="end" font-size="12.5" font-weight="500" fill="#9198a1">Daemon IPC (Unix sock)</text>
+  <rect x="202" y="138" width="420" height="18" rx="4" fill="#21262d"/>
+  <rect x="202" y="138" width="248.4" height="18" rx="4" fill="#58a6ff"/>
+  <text x="634" y="151" font-family="ui-monospace,SFMono-Regular,monospace" font-size="12" font-weight="500" fill="#e6edf3">0.0302 ms</text>
+  <text x="190" y="183" text-anchor="end" font-size="12.5" font-weight="500" fill="#9198a1">Daemon HTTP (Unix sock)</text>
+  <rect x="202" y="170" width="420" height="18" rx="4" fill="#21262d"/>
+  <rect x="202" y="170" width="365.2" height="18" rx="4" fill="#58a6ff"/>
+  <text x="634" y="183" font-family="ui-monospace,SFMono-Regular,monospace" font-size="12" font-weight="500" fill="#e6edf3">0.0444 ms</text>
+  </g>
+  <text x="20" y="222" font-family="ui-sans-serif,system-ui,sans-serif" font-size="11" fill="#9198a1">Measured 2026-12-20 on 200,000 docs · lower is better · source: bench/results/latest.json</text>
+</svg>
