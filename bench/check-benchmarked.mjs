@@ -21,15 +21,28 @@ function gitTree(dir) {
 const cratesTree = gitTree("crates");
 const packagesTree = gitTree("packages");
 const latest = JSON.parse(readFileSync(latestFile, "utf8"));
+const shootout = JSON.parse(
+  readFileSync(new URL("./results/shootout-200k.json", import.meta.url), "utf8"),
+);
 
-// Verify README.md contains the exact headline diskMB & buildSec from latest.json
+// Verify README.md contains the exact headline figures from latest.json and shootout-200k.json
 function checkReadmeNumbers() {
   const readme = readFileSync(new URL("../README.md", import.meta.url), "utf8");
   const expectedDisk = `${Number(latest.diskMB).toFixed(2)} MB`;
   const expectedBuild = `${Number(latest.buildSec).toFixed(2)} s`;
-  if (!readme.includes(expectedDisk) || !readme.includes(expectedBuild)) {
+  const talon = shootout.engines.find(
+    (/** @type {{ id: string }} */ e) => e.id === "talonsearch_embedded",
+  );
+  const expectedShootoutDisk = `${Number(talon.indexDiskMB).toFixed(2)} MB`;
+  const expectedShootoutBuild = `${Number(talon.buildSec).toFixed(2)} s`;
+  if (
+    !readme.includes(expectedDisk) ||
+    !readme.includes(expectedBuild) ||
+    !readme.includes(expectedShootoutDisk) ||
+    !readme.includes(expectedShootoutBuild)
+  ) {
     console.error(
-      `README.md headline figures drifted from bench/results/latest.json (expected "${expectedDisk}" and "${expectedBuild}")`,
+      `README.md headline figures drifted (expected "${expectedDisk}", "${expectedBuild}", "${expectedShootoutDisk}", "${expectedShootoutBuild}")`,
     );
     process.exit(1);
   }

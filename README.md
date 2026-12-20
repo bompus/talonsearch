@@ -1,49 +1,91 @@
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/banner-dark.svg">
-  <source media="(prefers-color-scheme: light)" srcset="docs/assets/banner-light.svg">
-  <img alt="TalonSearch — Sub-millisecond Rust search engine with SIMD-BP128 postings, Zstd dictionaries, hybrid live WAL/SHM sync, PostgreSQL CDC, and a zero-dependency TypeScript client" src="docs/assets/banner-light.svg" width="880" height="180">
-</picture>
+<h1 align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/banner-dark.svg">
+    <img alt="TalonSearch — Microsecond search in Rust. Tiny on disk. Live from Postgres." src="docs/assets/banner-light.svg" width="100%">
+  </picture>
+</h1>
 
-[![CI](https://github.com/bompus/talonsearch/actions/workflows/ci.yml/badge.svg)](https://github.com/bompus/talonsearch/actions/workflows/ci.yml)
-[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+<p align="center">
+  <a href="https://github.com/bompus/talonsearch/actions/workflows/ci.yml"><img src="https://github.com/bompus/talonsearch/actions/workflows/ci.yml/badge.svg" alt="CI status"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="MIT license"></a>
+</p>
 
-**TalonSearch** is a high-performance Rust full-text search engine built for sub-millisecond queries, tiny on-disk footprints, and instant write-to-search freshness. It combines **SIMD-BP128** block-max postings (`BM25+`), **Zstd trained-dictionary compression** (`zstd_dict3_cold9`), a **32-key front-coded term dictionary**, **Roaring bitmap** ACL/range filters, a lock-free **64-byte `state.shm`** live WAL sync protocol for zero-copy multi-process readers, a native **PostgreSQL `pgoutput` logical-replication CDC** consumer, and a **zero-dependency TypeScript client** (`fetch` HTTP/UDS, persistent IPC, `bun:ffi` embedded/hybrid reader, and Elysia route helper).
+<p align="center">
+  <a href="#why-talonsearch">Why TalonSearch</a>&nbsp;·
+  <a href="#benchmarks">Benchmarks</a>&nbsp;·
+  <a href="#feature--ranking-comparison">Feature comparison</a>&nbsp;·
+  <a href="#quick-start">Quick start</a>&nbsp;·
+  <a href="#live-postgresql-cdc">PostgreSQL CDC</a>
+</p>
+
+**TalonSearch** is a full-text search engine in Rust built to run embedded in-process, as a shared-memory live reader alongside a writer daemon, or over HTTP/IPC — with a **zero-dependency TypeScript client** for Node.js, Bun, Deno, and browsers, plus native **PostgreSQL `pgoutput` logical-replication CDC**.
+
+On the same 200,000-document benchmark corpus (`127.17 MB` JSONL), TalonSearch builds in **0.75 s** (`2.2×–19.3×` faster than 9 competing engines), takes **40.05 MB** on disk (**#1 smallest**, `3.7×` smaller than Manticore, `5.2×` smaller than Sphinx, `8.7×` smaller than Meilisearch), uses **148.6 MB** steady daemon RSS (`2.1×–5.2×` less RAM), and passes **all 10/10 query workloads** in **2.7–382 µs** embedded (`8.6–490 µs` daemon) under the **MIT** license.
 
 ---
 
-## Measured performance
+## Why TalonSearch
 
-Measured on **200,000 synthetic Zipfian documents (`233.06 MB` raw JSONL)**, 12 build threads, release build (`bench/results/latest.json`, reproduced by `bun run bench:full`):
+- **Fastest across every workload.** Block-Max WAND over SIMD-BP128 postings and Roaring ACL bitmaps keep keyword, stemming, Boolean OR, phrase, infix (`*ueen*`), fuzzy (`~1`), ACL-filtered, snippet, and live-write queries sub-millisecond — `2×` to `100×` faster than ParadeDB `pg_search`, Manticore RT, Meilisearch, Sphinx, Typesense, SQLite FTS5, and PostgreSQL native search.
+- **Smallest on disk and lightest in RAM.** Trained Zstd dictionaries (`zstd_dict3_cold9`), 32-key front-coded term dictionaries, inline `df=1` singletons, and delta-bitpacked doc IDs cut disk footprint to `40.05 MB` (smaller than ParadeDB `44.49 MB` and `8.7×` smaller than Meilisearch `348.64 MB`) and daemon RSS to `148.6 MB`.
+- **Higher-quality, deterministic results.** Multi-field `BM25+` combines a **`3×` title-weighted proximity boost**, **`2.5×` title-phrase boost**, per-index English stemming toggle (keep precision on proper-noun/code indexes while stemming prose indexes), query-time synonyms, exact phrase matching _with_ stemming enabled, arbitrary infix substrings, inline typo tolerance, and deterministic `id` tie-breaking.
+- **Zero-IPC live reads + Postgres CDC.** A lock-free 64-byte `state.shm` header lets co-located app processes (`openReadOnlyLive`) read live WAL writes and segment compactions in `~20 µs` with zero socket overhead, while `talonsearch-pg-cdc` streams PostgreSQL `pgoutput` logical replication directly into the index with atomic `lsn.checkpoint` resume.
 
-- **Index build:** `1.69 s` (`~118k docs/s`, `138 MB/s` raw JSONL)
-- **Index size on disk:** `89.12 MB` (`0.38×` raw JSONL — includes inverted index, positions, trigrams, Roaring filters, and Zstd doc store)
-- **Keyword query p50:** `0.0206 ms` (`20.6 µs`) embedded FFI · `0.0204 ms` (`20.4 µs`) hybrid `read_only_live` · `0.0302 ms` (`30.2 µs`) IPC UDS · `0.0444 ms` (`44.4 µs`) HTTP UDS
+---
+
+## Benchmarks
+
+### Head-to-head vs 9 competing engines (200,000 docs)
+
+All numbers below come from 3-round alternating isolated runs on the same frozen 200,000-document corpus (`127.17 MB` JSONL, committed in [bench/results/shootout-200k.json](bench/results/shootout-200k.json)).
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/compare-disk-dark.svg">
+  <img alt="Bar chart comparing index size on disk across TalonSearch and 9 competing search engines on 200,000 documents" src="docs/compare-disk-light.svg" width="760">
+</picture>
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/compare-build-dark.svg">
+  <img alt="Bar chart comparing full index build time across TalonSearch and 9 competing search engines on 200,000 documents" src="docs/compare-build-light.svg" width="760">
+</picture>
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/compare-latency-dark.svg">
+  <img alt="Comparison matrix of median query latency across 6 workloads for TalonSearch and 9 competing engines" src="docs/compare-latency-light.svg" width="760">
+</picture>
+
+### Self-contained repository benchmark
+
+You can reproduce TalonSearch's own transport and 9-archetype latency suite in one command (`bun run bench:full`). On the built-in 200,000-doc high-entropy Zipfian corpus (`233.06 MB` JSONL, 12 threads, [bench/results/latest.json](bench/results/latest.json)): **1.69 s** build, **89.12 MB** disk (`0.38×` raw), **20.6 µs** embedded FFI, **20.4 µs** hybrid `read_only_live`, **30.2 µs** IPC UDS, and **44.4 µs** HTTP UDS.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/speed-dark.svg">
-  <source media="(prefers-color-scheme: light)" srcset="docs/speed-light.svg">
-  <img alt="TalonSearch transport latency comparison across embedded FFI, hybrid read_only_live, IPC UDS, and HTTP UDS" src="docs/speed-light.svg" width="740">
+  <img alt="TalonSearch transport latency across embedded FFI, hybrid read_only_live, IPC UDS, and HTTP UDS" src="docs/speed-light.svg" width="760">
 </picture>
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/queries-dark.svg">
-  <source media="(prefers-color-scheme: light)" srcset="docs/queries-light.svg">
-  <img alt="TalonSearch query archetype p50 latency across 9 search workloads" src="docs/queries-light.svg" width="740">
-</picture>
+See [docs/benchmarks.md](docs/benchmarks.md) for the complete 10-engine, 10-query table, steady RSS numbers, methodology, and release-gate verification (`bun bench/check-benchmarked.mjs`).
 
-| Query archetype                                    | Native FFI p50 (ms) | Notes                                          |
-| -------------------------------------------------- | ------------------: | ---------------------------------------------- |
-| Rare term (`subpoena`)                             |            `0.0031` | Exact total count                              |
-| Infix (`@(title,code) *ueen*`)                     |            `0.0035` | Trigram gram postings + verification           |
-| English stemming (`nurses`)                        |            `0.0127` | Snowball EN stemmer (`StemmerMode::English`)   |
-| Common keyword (`overtime`)                        |            `0.0206` | Block-Max WAND early termination               |
-| Fuzzy typo (`reimbursment~1`)                      |            `0.0638` | Damerau-Levenshtein over front-coded dict      |
-| Exact phrase (`"paid family leave"`)               |            `0.0664` | Title-weighted `2.5×` phrase boost + positions |
-| ACL + range filter (`tenant_id`, `status`, `year`) |            `0.1965` | Roaring bitmap intersection                    |
-| Boolean OR + proximity (`family \| leave`)         |            `0.2150` | Title-weighted `3×` proximity scoring          |
-| Phrase + snippet highlight (`20` hits)             |            `0.5748` | Zstd-dict docstore decode + `<mark>` snippet   |
+---
 
-See [docs/benchmarks.md](docs/benchmarks.md) for methodology, commands, and release-gate verification (`node bench/check-benchmarked.mjs`).
+## Feature & ranking comparison
+
+| Engine                          | License       |   Caps    | Stem + Phrase  | Infix (`*sub*`) |   Fuzzy (`~1`)   |  ACL Pushdown  | Deterministic  |  Sub-ms Freshness   | Steady RAM (200k) |
+| ------------------------------- | ------------- | :-------: | :------------: | :-------------: | :--------------: | :------------: | :------------: | :-----------------: | ----------------: |
+| **TalonSearch 0.1.0**           | **MIT**       | **10/10** |    **Yes**     |     **Yes**     |     **Yes**      |    **Yes**     |    **Yes**     |  **Yes (`18 µs`)**  |      **148.6 MB** |
+| ParadeDB `pg_search 0.28.3`     | AGPL-3.0      |   10/10   |      Yes       |       Yes       |       Yes        |      Yes       | No<sup>1</sup> |   Yes (`0.89 ms`)   |          780.0 MB |
+| TigerData `pg_textsearch 1.6.1` | PostgreSQL    |   9/10    | No<sup>2</sup> | Yes<sup>3</sup> | Slow<sup>3</sup> |      Yes       |      Yes       |   Yes (`0.30 ms`)   |          592.0 MB |
+| Manticore Search `32.1.3` RT    | GPLv3         |   9/10    |      Yes       |       Yes       |    Buddy only    |      Yes       |      Yes       |   Yes (`0.39 ms`)   |          445.0 MB |
+| Meilisearch `1.60.2`            | MIT           |   9/10    |      Yes       |  No (`0` hits)  |       Yes        |      Yes       |      Yes       |   No (`34.3 ms`)    |          723.4 MB |
+| Sphinx `3.9.1`                  | Prop./GPL     |   9/10    |      Yes       |       Yes       |        No        |      Yes       |      Yes       | RT only (`0.17 ms`) |          318.0 MB |
+| SQLite `3.54.1` FTS5            | Public Domain |   9/10    |      Yes       |       Yes       |        No        | No (`22.9 ms`) |      Yes       |   Yes (`0.19 ms`)   |          522.5 MB |
+| PostgreSQL `19.0` core          | PostgreSQL    |   10/10   |      Yes       |       Yes       | Slow (`149 ms`)  |      Yes       |       No       |   Yes (`0.27 ms`)   |          979.5 MB |
+| Typesense `30.2`                | GPLv3         |   9/10    | No<sup>4</sup> |       Yes       |       Yes        |      Yes       |      Yes       |   No (`1.32 ms`)    |          587.8 MB |
+| PGroonga `4.1.1`                | PG/LGPL       |   9/10    |      Yes       |       Yes       |        No        |      Yes       |      Yes       |   No (`3.55 ms`)    |          618.7 MB |
+
+<sup>1</sup> Equal BM25 scores vary across rebuilds without an explicit `, id ASC` tie-breaker.
+<sup>2</sup> Bag-of-words BM25 index has no positional phrase search.
+<sup>3</sup> Requires paired `contrib/pg_trgm`; `pg_trgm <%` fuzzy took `146.4 ms`.
+<sup>4</sup> Quoted exact phrase queries returned `0` hits when `stem: true` was enabled on the field.
 
 ---
 
@@ -55,7 +97,7 @@ See [docs/benchmarks.md](docs/benchmarks.md) for methodology, commands, and rele
 cargo build --release --workspace
 ```
 
-Produces `target/release/talonsearchd` (multi-index daemon) and `target/release/libtalonsearch_ffi.so` (or `.dylib` / `.dll` C-ABI library).
+Produces `target/release/talonsearchd` (multi-index daemon), `target/release/talonsearch-pg-cdc` (live PostgreSQL CDC streamer), and `target/release/libtalonsearch_ffi.so` (or `.dylib` / `.dll` C-ABI library).
 
 ### 2. Zero-dependency TypeScript client (`packages/talonsearch`)
 
@@ -63,7 +105,7 @@ Produces `target/release/talonsearchd` (multi-index daemon) and `target/release/
 import { TalonHttpClient } from "talonsearch";
 import { TalonNativeIndex } from "talonsearch/native";
 
-// Option A: In-process embedded FFI (or zero-copy read_only_live alongside talonsearchd)
+// Option A: Zero-IPC in-process reader synced live via state.shm alongside talonsearchd / CDC
 const index = TalonNativeIndex.openReadOnlyLive(
   "./target/release/libtalonsearch_ffi.so",
   "./data/articles",
@@ -74,7 +116,7 @@ const live = index.search('"paid family leave"', {
 });
 index.close();
 
-// Option B: HTTP/1.1 over TCP or Unix domain socket (native fetch, zero runtime dependencies)
+// Option B: Universal HTTP/1.1 client (works on Node >=22.12, Bun, Deno, and browsers)
 const client = new TalonHttpClient({ baseUrl: "http://127.0.0.1:7700" });
 const hits = await client.search("articles", "nurses", { limit: 10 });
 ```
@@ -93,22 +135,31 @@ Also included: `TalonIpcClient` (persistent line-framed TCP/UDS socket) and `reg
 
 Endpoints: `GET /health`, `GET /indexes`, `POST /indexes/:name`, `POST /indexes/:name/search`, `POST /indexes/:name/documents`, `DELETE /indexes/:name/documents/:id`, `POST /indexes/:name/compact`.
 
-### 4. PostgreSQL `pgoutput` CDC (`talonsearch-pg-cdc`)
+---
 
-`crates/talonsearch-pg-cdc` decodes PostgreSQL logical-replication `pgoutput` v1 binary protocol frames (`Begin`, `Commit`, `Relation`, `Insert`, `Update`, `Delete`, `Truncate`), maps table columns into TalonSearch documents via `TableMapping`, applies mutations directly to `TalonEngine`, updates `state.shm` for instant visibility in `open_read_only_live` readers, and persists atomic LSN checkpoints (`lsn.checkpoint`).
+## Live PostgreSQL CDC
+
+`talonsearch-pg-cdc` speaks the PostgreSQL v3 logical-replication wire protocol (`replication=database` + `pgoutput` v1 binary protocol) with zero external database drivers. It streams `INSERT`, `UPDATE`, and `DELETE` commits directly into a TalonSearch index, updates `state.shm` for instant visibility in co-located `openReadOnlyLive` readers, sends `StandbyStatusUpdate` acknowledgments back to PostgreSQL, and persists atomic `lsn.checkpoint` files for crash-safe resume:
+
+```bash
+./target/release/talonsearch-pg-cdc \
+  --host 127.0.0.1 --port 5432 --user postgres --database app \
+  --slot talon_slot --publication talon_pub --create-slot \
+  --index-dir ./data/articles --mapping ./mapping.json
+```
 
 ---
 
-## Architecture & workspace layout
+## Workspace layout
 
 | Path                                                     | Role                                                                                                                                                              |
 | -------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | [`crates/talonsearch-core`](crates/talonsearch-core)     | Core index format, SIMD-BP128 postings, Zstd-dict codec, 32-key front-coded dict, Roaring filters, `state.shm` live sync, query parser & BM25+ / proximity scorer |
-| [`crates/talonsearch-ffi`](crates/talonsearch-ffi)       | C-ABI `cdylib` (`talon_open`, `talon_open_read_only_live`, `talon_exec_json`, …) for Bun/Node/Python/Go FFI                                                       |
-| [`crates/talonsearchd`](crates/talonsearchd)             | Multi-index daemon serving HTTP/1.1 (TCP + Unix socket) and line-framed IPC (TCP + Unix socket)                                                                   |
-| [`crates/talonsearch-pg-cdc`](crates/talonsearch-pg-cdc) | PostgreSQL `pgoutput` v1 binary protocol decoder + `CdcProcessor` with atomic `lsn.checkpoint`                                                                    |
-| [`packages/talonsearch`](packages/talonsearch)           | Zero-dependency TypeScript/Bun/Node client (`http`, `native`, `ipc`, `elysia`)                                                                                    |
-| [`conformance/`](conformance)                            | Cross-transport parity tests asserting identical hits across embedded FFI, live reader, IPC, and HTTP                                                             |
+| [`crates/talonsearch-ffi`](crates/talonsearch-ffi)       | C-ABI `cdylib` (`talon_open`, `talon_open_read_only_live`, `talon_exec_json`, …)                                                                                  |
+| [`crates/talonsearchd`](crates/talonsearchd)             | Multi-index daemon serving HTTP/1.1 (TCP + Unix socket) and persistent IPC (TCP + Unix socket)                                                                    |
+| [`crates/talonsearch-pg-cdc`](crates/talonsearch-pg-cdc) | PostgreSQL `pgoutput` v1 binary decoder, `START_REPLICATION` streaming CLI, and LSN checkpointing                                                                 |
+| [`packages/talonsearch`](packages/talonsearch)           | Zero-dependency TypeScript client (`talonsearch`, `talonsearch/native`, `talonsearch/elysia`)                                                                     |
+| [`conformance/`](conformance)                            | Cross-transport parity tests across embedded FFI, live reader, IPC, and HTTP                                                                                      |
 | [`bench/`](bench)                                        | Reproducible benchmark runner, SVG chart generator, and release/README number-drift gate                                                                          |
 | [`docs/`](docs)                                          | [Guide](docs/guide.md), [Benchmarks](docs/benchmarks.md), and dual-theme SVG assets                                                                               |
 
@@ -118,10 +169,10 @@ Endpoints: `GET /health`, `GET /indexes`, `POST /indexes/:name`, `POST /indexes/
 
 ```bash
 bun install --frozen-lockfile
-bun run check        # format, oxlint, tsrs typecheck, shellcheck/shfmt, cargo clippy -D warnings, cargo test, bun test
+bun run check        # oxfmt, oxlint, tsrs, shellcheck/shfmt, cargo clippy -D warnings, cargo test, bun test
 bun run bench:quick  # 50k-doc quick benchmark
 bun run bench:full   # 200k-doc full benchmark
-bun run bench:charts # regenerate docs/*-{dark,light}.svg from bench/results/latest.json
+bun run bench:charts # regenerate all docs/*-{dark,light}.svg charts from bench/results/*.json
 ```
 
 ---

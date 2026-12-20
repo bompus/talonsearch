@@ -1,26 +1,26 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 740 234" width="740" height="234" role="img" aria-labelledby="t d">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 224" width="760" height="224" role="img" aria-labelledby="t d">
   <title id="t">TalonSearch Transport Latency (p50, ms)</title>
   <desc id="d">Same index queried via embedded FFI, hybrid read_only_live (state.shm), IPC UDS, and HTTP UDS</desc>
-  <rect width="740" height="234" rx="10" fill="#ffffff" stroke="#d0d7de"/>
+  <rect width="760" height="224" rx="10" fill="#ffffff" stroke="#d0d7de"/>
   <text x="20" y="30" font-family="ui-sans-serif,system-ui,sans-serif" font-size="15" font-weight="700" fill="#1f2328">TalonSearch Transport Latency (p50, ms)</text>
-  <text x="20" y="50" font-family="ui-sans-serif,system-ui,sans-serif" font-size="12" fill="#59636e">Same index queried via embedded FFI, hybrid read_only_live (state.shm), IPC UDS, and HTTP UDS</text>
+  <text x="20" y="49" font-family="ui-sans-serif,system-ui,sans-serif" font-size="12" fill="#59636e">Same index queried via embedded FFI, hybrid read_only_live (state.shm), IPC UDS, and HTTP UDS</text>
   <g font-family="ui-sans-serif,system-ui,sans-serif">
-  <text x="190" y="87" text-anchor="end" font-size="12.5" font-weight="700" fill="#1f2328">Native FFI (embedded)</text>
-  <rect x="202" y="74" width="420" height="18" rx="4" fill="#eaeef2"/>
-  <rect x="202" y="74" width="169.4" height="18" rx="4" fill="#1a7f37"/>
-  <text x="634" y="87" font-family="ui-monospace,SFMono-Regular,monospace" font-size="12" font-weight="700" fill="#1a7f37">0.0206 ms</text>
-  <text x="190" y="119" text-anchor="end" font-size="12.5" font-weight="700" fill="#1f2328">Hybrid read_only_live</text>
-  <rect x="202" y="106" width="420" height="18" rx="4" fill="#eaeef2"/>
-  <rect x="202" y="106" width="167.8" height="18" rx="4" fill="#1a7f37"/>
-  <text x="634" y="119" font-family="ui-monospace,SFMono-Regular,monospace" font-size="12" font-weight="700" fill="#1a7f37">0.0204 ms</text>
-  <text x="190" y="151" text-anchor="end" font-size="12.5" font-weight="500" fill="#59636e">Daemon IPC (Unix sock)</text>
-  <rect x="202" y="138" width="420" height="18" rx="4" fill="#eaeef2"/>
-  <rect x="202" y="138" width="248.4" height="18" rx="4" fill="#0969da"/>
-  <text x="634" y="151" font-family="ui-monospace,SFMono-Regular,monospace" font-size="12" font-weight="500" fill="#1f2328">0.0302 ms</text>
-  <text x="190" y="183" text-anchor="end" font-size="12.5" font-weight="500" fill="#59636e">Daemon HTTP (Unix sock)</text>
-  <rect x="202" y="170" width="420" height="18" rx="4" fill="#eaeef2"/>
-  <rect x="202" y="170" width="365.2" height="18" rx="4" fill="#0969da"/>
-  <text x="634" y="183" font-family="ui-monospace,SFMono-Regular,monospace" font-size="12" font-weight="500" fill="#1f2328">0.0444 ms</text>
+  <text x="200" y="85" text-anchor="end" font-size="12" font-weight="700" fill="#1f2328">Native FFI (embedded)</text>
+  <rect x="212" y="72" width="370" height="17" rx="4" fill="#eaeef2"/>
+  <rect x="212" y="72" width="153.3" height="17" rx="4" fill="#1a7f37"/>
+  <text x="592" y="85" font-family="ui-monospace,SFMono-Regular,monospace" font-size="11.5" font-weight="700" fill="#1a7f37">0.0206 ms</text>
+  <text x="200" y="115" text-anchor="end" font-size="12" font-weight="700" fill="#1f2328">Hybrid read_only_live</text>
+  <rect x="212" y="102" width="370" height="17" rx="4" fill="#eaeef2"/>
+  <rect x="212" y="102" width="151.8" height="17" rx="4" fill="#1a7f37"/>
+  <text x="592" y="115" font-family="ui-monospace,SFMono-Regular,monospace" font-size="11.5" font-weight="700" fill="#1a7f37">0.0204 ms</text>
+  <text x="200" y="145" text-anchor="end" font-size="12" font-weight="500" fill="#59636e">Daemon IPC (Unix sock)</text>
+  <rect x="212" y="132" width="370" height="17" rx="4" fill="#eaeef2"/>
+  <rect x="212" y="132" width="224.7" height="17" rx="4" fill="#0969da"/>
+  <text x="592" y="145" font-family="ui-monospace,SFMono-Regular,monospace" font-size="11.5" font-weight="500" fill="#1f2328">0.0302 ms</text>
+  <text x="200" y="175" text-anchor="end" font-size="12" font-weight="500" fill="#59636e">Daemon HTTP (Unix sock)</text>
+  <rect x="212" y="162" width="370" height="17" rx="4" fill="#eaeef2"/>
+  <rect x="212" y="162" width="330.4" height="17" rx="4" fill="#0969da"/>
+  <text x="592" y="175" font-family="ui-monospace,SFMono-Regular,monospace" font-size="11.5" font-weight="500" fill="#1f2328">0.0444 ms</text>
   </g>
-  <text x="20" y="222" font-family="ui-sans-serif,system-ui,sans-serif" font-size="11" fill="#59636e">Measured 2026-12-20 on 200,000 docs · lower is better · source: bench/results/latest.json</text>
+  <text x="20" y="212" font-family="ui-sans-serif,system-ui,sans-serif" font-size="11" fill="#59636e">Measured 2026-12-20 on 200,000 synthetic Zipfian docs · lower is better · source: bench/results/latest.json</text>
 </svg>

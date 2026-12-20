@@ -1,4 +1,5 @@
 pub mod pgoutput;
+pub mod wire;
 
 use crate::pgoutput::{decode_pgoutput, format_lsn, parse_lsn, ColumnDef, PgOutputMsg, TupleValue};
 use rustc_hash::FxHashMap;
