@@ -72,12 +72,12 @@ function makeBanner(theme: "dark" | "light"): string {
   <g font-family="ui-monospace,SFMono-Regular,monospace" font-size="12.5" font-weight="600">
     <rect x="126" y="130" width="168" height="26" rx="6" fill="${p.bg}" stroke="${p.border}"/>
     <text x="210" y="147" text-anchor="middle" fill="${p.accent}">${kwUs.toFixed(1)} µs embedded p50</text>
-    <rect x="306" y="130" width="176" height="26" rx="6" fill="${p.bg}" stroke="${p.border}"/>
-    <text x="394" y="147" text-anchor="middle" fill="${p.accent2}">${latest.buildSec.toFixed(2)} s build (${(latest.docs / 1000).toFixed(0)}k docs)</text>
-    <rect x="494" y="130" width="146" height="26" rx="6" fill="${p.bg}" stroke="${p.border}"/>
-    <text x="567" y="147" text-anchor="middle" fill="${p.text}">${latest.diskMB.toFixed(2)} MB on disk</text>
-    <rect x="652" y="130" width="168" height="26" rx="6" fill="${p.bg}" stroke="${p.border}"/>
-    <text x="736" y="147" text-anchor="middle" fill="${p.muted}">0 runtime npm deps</text>
+    <rect x="304" y="130" width="204" height="26" rx="6" fill="${p.bg}" stroke="${p.border}"/>
+    <text x="406" y="147" text-anchor="middle" fill="${p.accent2}">${latest.buildSec.toFixed(2)} s build (${(latest.docs / 1000).toFixed(0)}k docs)</text>
+    <rect x="518" y="130" width="148" height="26" rx="6" fill="${p.bg}" stroke="${p.border}"/>
+    <text x="592" y="147" text-anchor="middle" fill="${p.text}">${latest.diskMB.toFixed(2)} MB on disk</text>
+    <rect x="676" y="130" width="168" height="26" rx="6" fill="${p.bg}" stroke="${p.border}"/>
+    <text x="760" y="147" text-anchor="middle" fill="${p.muted}">0 runtime npm deps</text>
   </g>
 </svg>
 `;
