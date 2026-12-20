@@ -1,6 +1,8 @@
 name: Publish
 
-# Runs on version tags `v*`. Uses npm OIDC trusted publishing (no stored npm token).
+# Runs on version tags `v*`. Cross-compiles native FFI libraries and standalone binaries across
+# 5 targets, publishes `@talonsearch/*` + `talonsearch` via npm OIDC trusted publishing, and
+# attaches release binaries + SHA256SUMS.txt to the GitHub Release.
 on:
   push:
     tags: ["v*"]
@@ -9,13 +11,9 @@ permissions:
   contents: read
 
 jobs:
-  publish-npm:
+  verify:
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    environment: npm
-    permissions:
-      contents: read
-      id-token: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -24,7 +22,6 @@ jobs:
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: "26"
-          registry-url: https://registry.npmjs.org
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
           bun-version: 1.5.0
@@ -41,11 +38,113 @@ jobs:
             *) echo "::error::first CHANGELOG.md heading is '$first', expected '## $version - YYYY-MM-DD'"; exit 1 ;;
           esac
       - name: Benchmarks and README numbers are current
-        run: node bench/check-benchmarked.mjs
+        run: bun bench/check-benchmarked.mjs
       - run: bun install --frozen-lockfile
-      - run: cargo build --release --locked -p talonsearch-ffi -p talonsearchd
+      - run: cargo build --release --locked --workspace
       - run: bun run check
-      - name: Publish packages/talonsearch to npm
+
+  build-native:
+    needs: verify
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            os: linux
+            cpu: x64
+            lib: libtalonsearch_ffi.so
+            ext: ""
+          - runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            os: linux
+            cpu: arm64
+            lib: libtalonsearch_ffi.so
+            ext: ""
+          - runner: macos-15
+            target: aarch64-apple-darwin
+            os: darwin
+            cpu: arm64
+            lib: libtalonsearch_ffi.dylib
+            ext: ""
+          - runner: macos-15-intel
+            target: x86_64-apple-darwin
+            os: darwin
+            cpu: x64
+            lib: libtalonsearch_ffi.dylib
+            ext: ""
+          - runner: windows-latest
+            target: x86_64-pc-windows-msvc
+            os: win32
+            cpu: x64
+            lib: talonsearch_ffi.dll
+            ext: ".exe"
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.5.0
+      - name: Build release binaries
+        run: cargo build --release --locked --target ${{ matrix.target }} -p talonsearch-ffi -p talonsearchd -p talonsearch-pg-cdc
+      - name: Stage @talonsearch/${{ matrix.os }}-${{ matrix.cpu }} package
+        run: >
+          bun scripts/stage-native-pkg.ts
+          --os ${{ matrix.os }}
+          --cpu ${{ matrix.cpu }}
+          --lib target/${{ matrix.target }}/release/${{ matrix.lib }}
+          --out dist/npm/${{ matrix.os }}-${{ matrix.cpu }}
+      - name: Archive standalone binaries
+        shell: bash
+        run: |
+          mkdir -p dist/release
+          bin_dir="target/${{ matrix.target }}/release"
+          tar -czf "dist/release/talonsearch-${GITHUB_REF_NAME}-${{ matrix.os }}-${{ matrix.cpu }}.tar.gz" \
+            -C "$bin_dir" \
+            "talonsearchd${{ matrix.ext }}" \
+            "talonsearch-pg-cdc${{ matrix.ext }}" \
+            "${{ matrix.lib }}"
+      - uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
+        with:
+          name: dist-${{ matrix.os }}-${{ matrix.cpu }}
+          path: dist/
+
+  publish-npm-and-release:
+    needs: build-native
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: npm
+    permissions:
+      contents: write
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "26"
+          registry-url: https://registry.npmjs.org
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          pattern: dist-*
+          merge-multiple: true
+          path: dist/
+      - name: Publish @talonsearch/* native packages
+        run: |
+          for pkg_dir in dist/npm/*; do
+            name=$(node -p "require('./$pkg_dir/package.json').name")
+            version=$(node -p "require('./$pkg_dir/package.json').version")
+            if npm view "$name@$version" version --fetch-timeout=10000 --fetch-retries=0 >/dev/null 2>&1; then
+              echo "skip $name@$version (already published)"
+            else
+              (cd "$pkg_dir" && npm publish --provenance --access public)
+            fi
+          done
+      - name: Publish talonsearch meta package
         working-directory: packages/talonsearch
         run: |
           name=$(node -p "require('./package.json').name")
@@ -55,18 +154,10 @@ jobs:
           else
             npm publish --provenance --access public
           fi
-      - name: Verify published version on npm
-        working-directory: packages/talonsearch
+      - name: Create GitHub Release with SHA256SUMS
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          name=$(node -p "require('./package.json').name")
-          version=$(node -p "require('./package.json').version")
-          for i in $(seq 1 30); do
-            if npm view "$name@$version" version --fetch-timeout=10000 --fetch-retries=0 >/dev/null 2>&1; then
-              echo "verified $name@$version"
-              exit 0
-            fi
-            echo "waiting for $name@$version ($i of 30)"
-            sleep 10
-          done
-          echo "::error::$name@$version did not appear on npm"
-          exit 1
+          cd dist/release
+          sha256sum *.tar.gz > SHA256SUMS.txt
+          gh release create "$GITHUB_REF_NAME" *.tar.gz SHA256SUMS.txt --title "$GITHUB_REF_NAME" --generate-notes

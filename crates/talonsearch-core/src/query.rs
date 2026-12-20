@@ -1,4 +1,6 @@
-use crate::analyzer::{damerau_levenshtein_bounded, highlight_snippet, Analyzer};
+use crate::analyzer::{
+    damerau_levenshtein_bounded, highlight_snippet, highlight_snippet_at_pos, Analyzer,
+};
 use crate::codec::{
     bm25f_score_from_qtf, decode_block_docs, decode_block_positions, decode_block_tfs,
     extract_doc_positions, idf, BlockHeader, DecodedPosBlock, BLOCK_HEADER_BYTES, BLOCK_LEN,
@@ -7,14 +9,13 @@ use crate::dict::{pack_gram_key, FrontCodedBlockCache, TermMeta};
 use crate::doc::{
     FacetCounts, FieldMask, FilterSpec, QueryKind, SearchHit, SearchRequest, SearchResponse,
 };
-use crate::memtable::{
-    best_weighted_proximity, has_exact_phrase, has_exact_phrase_in_field, L0Memtable,
-};
+use crate::memtable::{best_weighted_proximity, has_pair_at_delta, match_exact_phrase, L0Memtable};
 use crate::schema::IndexSchema;
 use crate::segment::MmapSegment;
 use bitpacking::{BitPacker, BitPacker4x};
 use roaring::RoaringBitmap;
 use rustc_hash::{FxHashMap, FxHashSet};
+use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 use zstd::dict::DecoderDictionary;
@@ -23,6 +24,7 @@ use zstd::dict::DecoderDictionary;
 struct ScoredDoc {
     doc_id: u32,
     score: f32,
+    body_pos: Option<u32>,
 }
 
 impl PartialEq for ScoredDoc {
@@ -62,88 +64,66 @@ struct PostingCursor<'a> {
     pulsed_tf: u32,
     pulsed_pos: u32,
     cached_pos_block: u32,
-    pos_cache: DecodedPosBlock,
 }
 
 impl<'a> PostingCursor<'a> {
     fn new(postings_mmap: &'a [u8], meta: TermMeta, total_docs: u32) -> Self {
         let term_idf = idf(total_docs, meta.df);
-        if meta.is_pulsed() {
-            let d = meta.pulsed_doc();
-            return Self {
-                postings_slice: &[],
-                term_idf,
-                term_max_score: meta.max_score,
-                block_count: 0,
-                block_idx: 0,
-                block_offset: 0,
-                hdr: BlockHeader {
-                    first_doc: d,
-                    last_doc: d,
-                    count: 1,
-                    doc_bits: 0,
-                    tf_bits: 0,
-                    block_max_score: meta.max_score,
-                    doc_byte_len: 0,
-                    tf_byte_len: 0,
-                    pos_offset: 0,
-                    pos_byte_len: 0,
-                },
-                docs: [0; BLOCK_LEN],
-                tfs: [0; BLOCK_LEN],
-                docs_decoded: true,
-                tfs_decoded: true,
-                pos_in_block: 0,
-                cur_doc: d,
-                exhausted: false,
-                pulsed: true,
-                pulsed_tf: meta.pulsed_tf(),
-                pulsed_pos: meta.pulsed_pos(),
-                cached_pos_block: u32::MAX,
-                pos_cache: DecodedPosBlock::default(),
+        let (postings_slice, block_count, hdr, cur_doc, exhausted, pulsed, pulsed_tf, pulsed_pos) =
+            if meta.is_pulsed() {
+                let d = meta.pulsed_doc();
+                (
+                    &[][..],
+                    0,
+                    BlockHeader {
+                        first_doc: d,
+                        last_doc: d,
+                        count: 1,
+                        block_max_score: meta.max_score,
+                        ..BlockHeader::default()
+                    },
+                    d,
+                    false,
+                    true,
+                    meta.pulsed_tf(),
+                    meta.pulsed_pos(),
+                )
+            } else {
+                let slice = &postings_mmap[meta.postings_offset as usize
+                    ..meta.postings_offset as usize + meta.postings_len as usize];
+                let ex = meta.block_count == 0;
+                let h = if ex {
+                    BlockHeader {
+                        first_doc: u32::MAX,
+                        last_doc: u32::MAX,
+                        ..BlockHeader::default()
+                    }
+                } else {
+                    BlockHeader::read_from(&slice[0..BLOCK_HEADER_BYTES])
+                };
+                let cd = if ex { u32::MAX } else { h.first_doc };
+                (slice, meta.block_count, h, cd, ex, false, 0, 0)
             };
-        }
 
-        let slice = &postings_mmap[meta.postings_offset as usize
-            ..meta.postings_offset as usize + meta.postings_len as usize];
-        let exhausted = meta.block_count == 0;
-        let hdr = if exhausted {
-            BlockHeader {
-                first_doc: u32::MAX,
-                last_doc: u32::MAX,
-                count: 0,
-                doc_bits: 0,
-                tf_bits: 0,
-                block_max_score: 0.0,
-                doc_byte_len: 0,
-                tf_byte_len: 0,
-                pos_offset: 0,
-                pos_byte_len: 0,
-            }
-        } else {
-            BlockHeader::read_from(&slice[0..BLOCK_HEADER_BYTES])
-        };
-        let cur_doc = if exhausted { u32::MAX } else { hdr.first_doc };
         Self {
-            postings_slice: slice,
+            postings_slice,
             term_idf,
             term_max_score: meta.max_score,
-            block_count: meta.block_count,
+            block_count,
             block_idx: 0,
             block_offset: 0,
             hdr,
             docs: [0; BLOCK_LEN],
             tfs: [0; BLOCK_LEN],
-            docs_decoded: false,
-            tfs_decoded: false,
+            docs_decoded: pulsed,
+            tfs_decoded: pulsed,
             pos_in_block: 0,
             cur_doc,
             exhausted,
-            pulsed: false,
-            pulsed_tf: 0,
-            pulsed_pos: 0,
+            pulsed,
+            pulsed_tf,
+            pulsed_pos,
             cached_pos_block: u32::MAX,
-            pos_cache: DecodedPosBlock::default(),
         }
     }
 
@@ -188,9 +168,9 @@ impl<'a> PostingCursor<'a> {
     #[inline]
     fn current_positions(
         &mut self,
-        bp: BitPacker4x,
         positions_mmap: &[u8],
         pos_ddict: Option<&DecoderDictionary<'static>>,
+        pos_cache: &mut DecodedPosBlock,
         out: &mut Vec<u32>,
     ) {
         if self.pulsed {
@@ -200,16 +180,16 @@ impl<'a> PostingCursor<'a> {
         }
         if self.cached_pos_block != self.block_idx {
             decode_block_positions(
-                bp,
                 positions_mmap,
                 pos_ddict,
                 self.hdr.pos_offset,
                 self.hdr.pos_byte_len,
-                &mut self.pos_cache,
+                self.hdr.count as usize,
+                pos_cache,
             );
             self.cached_pos_block = self.block_idx;
         }
-        extract_doc_positions(&self.pos_cache, self.pos_in_block, out);
+        extract_doc_positions(pos_cache, self.pos_in_block, out);
     }
 
     #[inline]
@@ -330,47 +310,132 @@ fn is_tombstoned(seg: &MmapSegment, internal_doc: u32, tombstones: &RoaringBitma
     u32::try_from(seg.external_id(internal_doc)).is_ok_and(|id32| tombstones.contains(id32))
 }
 
-pub fn build_filter_bitmap(seg: &MmapSegment, filter: &FilterSpec) -> Option<RoaringBitmap> {
+/// Zero-clone (when single filter) / smallest-bitmap-first filter intersection.
+pub fn build_filter_bitmap<'a>(
+    seg: &'a MmapSegment,
+    filter: &FilterSpec,
+) -> Option<Cow<'a, RoaringBitmap>> {
     if filter.is_empty() {
         return None;
     }
-    let mut acc: Option<RoaringBitmap> = None;
-    let intersect = |acc: &mut Option<RoaringBitmap>, bm: &RoaringBitmap| match acc {
-        None => *acc = Some(bm.clone()),
-        Some(existing) => *existing &= bm,
-    };
-
+    let mut borrowed: Vec<&'a RoaringBitmap> = Vec::with_capacity(3);
     if let Some(t) = filter.tenant_id {
         match seg.tenants.get(&t) {
-            Some(bm) => intersect(&mut acc, bm),
-            None => return Some(RoaringBitmap::new()),
+            Some(bm) => borrowed.push(bm),
+            None => return Some(Cow::Owned(RoaringBitmap::new())),
         }
     }
     if let Some(ref s) = filter.status {
         match seg.statuses.get(s) {
-            Some(bm) => intersect(&mut acc, bm),
-            None => return Some(RoaringBitmap::new()),
+            Some(bm) => borrowed.push(bm),
+            None => return Some(Cow::Owned(RoaringBitmap::new())),
         }
     }
     if let Some(ref c) = filter.category {
         match seg.categories.get(c) {
-            Some(bm) => intersect(&mut acc, bm),
-            None => return Some(RoaringBitmap::new()),
+            Some(bm) => borrowed.push(bm),
+            None => return Some(Cow::Owned(RoaringBitmap::new())),
         }
-    }
-    if filter.year_min.is_some() || filter.year_max.is_some() {
-        let ymin = filter.year_min.unwrap_or(0);
-        let ymax = filter.year_max.unwrap_or(u32::MAX);
-        let mut year_union = RoaringBitmap::new();
-        for (&y, bm) in &seg.years {
-            if y >= ymin && y <= ymax {
-                year_union |= bm;
-            }
-        }
-        intersect(&mut acc, &year_union);
     }
 
-    acc
+    let year_union = if filter.year_min.is_some() || filter.year_max.is_some() {
+        let ymin = filter.year_min.unwrap_or(0);
+        let ymax = filter.year_max.unwrap_or(u32::MAX);
+        let mut acc = RoaringBitmap::new();
+        for (&y, bm) in &seg.years {
+            if y >= ymin && y <= ymax {
+                acc |= bm;
+            }
+        }
+        Some(acc)
+    } else {
+        None
+    };
+
+    if borrowed.is_empty() {
+        return year_union.map(Cow::Owned);
+    }
+    if borrowed.len() == 1 && year_union.is_none() {
+        return Some(Cow::Borrowed(borrowed[0]));
+    }
+
+    // Clone the smallest bitmap first so intersections do minimal work
+    borrowed.sort_unstable_by_key(|bm| bm.len());
+    let acc = if let Some(yu) = year_union {
+        if yu.len() < borrowed[0].len() {
+            let mut a = yu;
+            for bm in borrowed {
+                a &= bm;
+            }
+            a
+        } else {
+            let mut a = borrowed[0].clone();
+            for bm in &borrowed[1..] {
+                a &= *bm;
+            }
+            a &= &yu;
+            a
+        }
+    } else {
+        let mut a = borrowed[0].clone();
+        for bm in &borrowed[1..] {
+            a &= *bm;
+        }
+        a
+    };
+    Some(Cow::Owned(acc))
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    clippy::fn_params_excessive_bools,
+    reason = "internal L1+L0 stem execution helper"
+)]
+fn execute_stem_search(
+    seg: &MmapSegment,
+    l0: &L0Memtable,
+    tombstones: &RoaringBitmap,
+    bp: BitPacker4x,
+    stems: &[String],
+    require_all: bool,
+    field_mask: FieldMask,
+    filter: &FilterSpec,
+    filter_bm: Option<&RoaringBitmap>,
+    filter_empty: bool,
+    limit: usize,
+    total_corpus_docs: u32,
+    need_exact_total: bool,
+    enable_proximity_boost: bool,
+    facet_bm_out: Option<&mut Option<RoaringBitmap>>,
+) -> (Vec<SearchHit>, u64) {
+    let (mut hits, mut total) = if filter_empty || stems.is_empty() || seg.meta.doc_count == 0 {
+        (Vec::new(), 0u64)
+    } else {
+        search_l1_terms(
+            seg,
+            bp,
+            stems,
+            require_all,
+            field_mask,
+            filter_bm,
+            tombstones,
+            limit,
+            need_exact_total,
+            enable_proximity_boost,
+            facet_bm_out,
+        )
+    };
+
+    if !l0.is_empty() && !stems.is_empty() {
+        let l0_hits = l0.search_terms(stems, require_all, field_mask, filter, total_corpus_docs);
+        total += l0_hits.len() as u64;
+        for (ext_id, sc) in l0_hits {
+            hits.push(SearchHit { id: ext_id, score: sc, snippet: None });
+        }
+        hits.sort_by(|a, b| b.score.total_cmp(&a.score).then_with(|| a.id.cmp(&b.id)));
+        hits.truncate(limit);
+    }
+    (hits, total)
 }
 
 pub fn execute_search(
@@ -384,7 +449,8 @@ pub fn execute_search(
     let limit = req.limit.max(1);
     let analyzer = Analyzer::new(schema.stemmer);
     let filter_bm = build_filter_bitmap(seg, &req.filter);
-    let filter_empty = filter_bm.as_ref().is_some_and(RoaringBitmap::is_empty);
+    let filter_ref = filter_bm.as_deref();
+    let filter_empty = filter_ref.is_some_and(RoaringBitmap::is_empty);
     let total_corpus_docs = seg.meta.doc_count + l0.len() as u32;
 
     let mut matched_bitmap_for_facets: Option<RoaringBitmap> = None;
@@ -406,42 +472,23 @@ pub fn execute_search(
                     }
                 }
             }
-            let effective_require_all = *require_all && !has_synonym_expansion;
-            let (mut l1_hits, mut total) =
-                if filter_empty || stems.is_empty() || seg.meta.doc_count == 0 {
-                    (Vec::new(), 0u64)
-                } else {
-                    search_l1_terms(
-                        seg,
-                        bp,
-                        &stems,
-                        effective_require_all,
-                        *field_mask,
-                        filter_bm.as_ref(),
-                        tombstones,
-                        limit,
-                        req.need_exact_total,
-                        req.enable_proximity_boost && !has_synonym_expansion,
-                        if req.need_facets { Some(&mut matched_bitmap_for_facets) } else { None },
-                    )
-                };
-
-            if !l0.is_empty() {
-                let l0_hits = l0.search_terms(
-                    &stems,
-                    effective_require_all,
-                    *field_mask,
-                    &req.filter,
-                    total_corpus_docs,
-                );
-                total += l0_hits.len() as u64;
-                for (ext_id, sc, _) in l0_hits {
-                    l1_hits.push(SearchHit { id: ext_id, score: sc, snippet: None });
-                }
-                l1_hits.sort_by(|a, b| b.score.total_cmp(&a.score).then_with(|| a.id.cmp(&b.id)));
-                l1_hits.truncate(limit);
-            }
-            (l1_hits, total)
+            execute_stem_search(
+                seg,
+                l0,
+                tombstones,
+                bp,
+                &stems,
+                *require_all && !has_synonym_expansion,
+                *field_mask,
+                &req.filter,
+                filter_ref,
+                filter_empty,
+                limit,
+                total_corpus_docs,
+                req.need_exact_total,
+                req.enable_proximity_boost && !has_synonym_expansion,
+                req.need_facets.then_some(&mut matched_bitmap_for_facets),
+            )
         }
 
         QueryKind::Phrase { terms, highlight_body } => {
@@ -455,7 +502,7 @@ pub fn execute_search(
                         bp,
                         &stems,
                         schema,
-                        filter_bm.as_ref(),
+                        filter_ref,
                         tombstones,
                         limit,
                         *highlight_body,
@@ -466,9 +513,15 @@ pub fn execute_search(
             if !l0.is_empty() {
                 let l0_hits = l0.search_phrase(&stems, &req.filter, total_corpus_docs);
                 total += l0_hits.len() as u64;
-                for (ext_id, sc, body) in l0_hits {
+                for (ext_id, sc, body, body_pos) in l0_hits {
                     let snip = if *highlight_body {
-                        Some(highlight_snippet(&body, &stems, true, schema.stemmer))
+                        Some(
+                            body_pos
+                                .and_then(|pos| highlight_snippet_at_pos(&body, pos, stems.len()))
+                                .unwrap_or_else(|| {
+                                    highlight_snippet(&body, &stems, true, schema.stemmer)
+                                }),
+                        )
                     } else {
                         None
                     };
@@ -485,37 +538,23 @@ pub fn execute_search(
             let mut matched_stems = resolve_infix_stems(seg, &lower, *field_mask);
             l0.collect_infix_stems(&lower, *field_mask, &mut matched_stems);
             let stems: Vec<String> = matched_stems.into_iter().collect();
-
-            let (mut hits, mut total) =
-                if filter_empty || stems.is_empty() || seg.meta.doc_count == 0 {
-                    (Vec::new(), 0u64)
-                } else {
-                    search_l1_terms(
-                        seg,
-                        bp,
-                        &stems,
-                        false,
-                        *field_mask,
-                        filter_bm.as_ref(),
-                        tombstones,
-                        limit,
-                        req.need_exact_total,
-                        false,
-                        if req.need_facets { Some(&mut matched_bitmap_for_facets) } else { None },
-                    )
-                };
-
-            if !l0.is_empty() && !stems.is_empty() {
-                let l0_hits =
-                    l0.search_terms(&stems, false, *field_mask, &req.filter, total_corpus_docs);
-                total += l0_hits.len() as u64;
-                for (ext_id, sc, _) in l0_hits {
-                    hits.push(SearchHit { id: ext_id, score: sc, snippet: None });
-                }
-                hits.sort_by(|a, b| b.score.total_cmp(&a.score).then_with(|| a.id.cmp(&b.id)));
-                hits.truncate(limit);
-            }
-            (hits, total)
+            execute_stem_search(
+                seg,
+                l0,
+                tombstones,
+                bp,
+                &stems,
+                false,
+                *field_mask,
+                &req.filter,
+                filter_ref,
+                filter_empty,
+                limit,
+                total_corpus_docs,
+                req.need_exact_total,
+                false,
+                req.need_facets.then_some(&mut matched_bitmap_for_facets),
+            )
         }
 
         QueryKind::Fuzzy { term, max_dist } => {
@@ -541,37 +580,23 @@ pub fn execute_search(
                 }
             }
             let stems: Vec<String> = candidate_stems.into_iter().collect();
-
-            let (mut hits, mut total) =
-                if filter_empty || stems.is_empty() || seg.meta.doc_count == 0 {
-                    (Vec::new(), 0u64)
-                } else {
-                    search_l1_terms(
-                        seg,
-                        bp,
-                        &stems,
-                        false,
-                        FieldMask::All,
-                        filter_bm.as_ref(),
-                        tombstones,
-                        limit,
-                        req.need_exact_total,
-                        false,
-                        if req.need_facets { Some(&mut matched_bitmap_for_facets) } else { None },
-                    )
-                };
-
-            if !l0.is_empty() && !stems.is_empty() {
-                let l0_hits =
-                    l0.search_terms(&stems, false, FieldMask::All, &req.filter, total_corpus_docs);
-                total += l0_hits.len() as u64;
-                for (ext_id, sc, _) in l0_hits {
-                    hits.push(SearchHit { id: ext_id, score: sc, snippet: None });
-                }
-                hits.sort_by(|a, b| b.score.total_cmp(&a.score).then_with(|| a.id.cmp(&b.id)));
-                hits.truncate(limit);
-            }
-            (hits, total)
+            execute_stem_search(
+                seg,
+                l0,
+                tombstones,
+                bp,
+                &stems,
+                false,
+                FieldMask::All,
+                &req.filter,
+                filter_ref,
+                filter_empty,
+                limit,
+                total_corpus_docs,
+                req.need_exact_total,
+                false,
+                req.need_facets.then_some(&mut matched_bitmap_for_facets),
+            )
         }
     };
 
@@ -592,48 +617,28 @@ pub fn execute_search(
     SearchResponse { hits, total_hits, facets }
 }
 
+fn count_facet<K: Clone + Ord>(
+    map: &FxHashMap<K, RoaringBitmap>,
+    matched: &RoaringBitmap,
+) -> Vec<(K, u64)> {
+    let mut out: Vec<(K, u64)> = map
+        .iter()
+        .filter_map(|(k, bm)| {
+            let c = bm.intersection_len(matched);
+            (c > 0).then(|| (k.clone(), c))
+        })
+        .collect();
+    out.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    out
+}
+
 fn compute_facets(seg: &MmapSegment, matched: &RoaringBitmap) -> FacetCounts {
-    let mut tenants: Vec<(u32, u64)> = seg
-        .tenants
-        .iter()
-        .filter_map(|(&k, bm)| {
-            let c = bm.intersection_len(matched);
-            (c > 0).then_some((k, c))
-        })
-        .collect();
-    tenants.sort_unstable_by_key(|&(k, _)| k);
-
-    let mut statuses: Vec<(String, u64)> = seg
-        .statuses
-        .iter()
-        .filter_map(|(k, bm)| {
-            let c = bm.intersection_len(matched);
-            (c > 0).then_some((k.clone(), c))
-        })
-        .collect();
-    statuses.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-
-    let mut categories: Vec<(String, u64)> = seg
-        .categories
-        .iter()
-        .filter_map(|(k, bm)| {
-            let c = bm.intersection_len(matched);
-            (c > 0).then_some((k.clone(), c))
-        })
-        .collect();
-    categories.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-
-    let mut years: Vec<(u32, u64)> = seg
-        .years
-        .iter()
-        .filter_map(|(&k, bm)| {
-            let c = bm.intersection_len(matched);
-            (c > 0).then_some((k, c))
-        })
-        .collect();
-    years.sort_unstable_by_key(|&(k, _)| k);
-
-    FacetCounts { tenants, statuses, categories, years }
+    FacetCounts {
+        tenants: count_facet(&seg.tenants, matched),
+        statuses: count_facet(&seg.statuses, matched),
+        categories: count_facet(&seg.categories, matched),
+        years: count_facet(&seg.years, matched),
+    }
 }
 
 fn resolve_infix_stems(
@@ -735,7 +740,6 @@ fn search_l1_terms(
     } else if !require_all {
         if need_exact_total
             || field_mask == FieldMask::TitleAndCode
-            || filter_bm.is_some()
             || !tombstones.is_empty()
             || facet_bm_out.is_some()
         {
@@ -750,7 +754,7 @@ fn search_l1_terms(
                 &mut facet_bm_out,
             )
         } else {
-            search_or_bmw(seg, bp, &metas, collect_limit)
+            search_or_bmw(seg, bp, &metas, filter_bm, collect_limit)
         }
     } else {
         search_and(
@@ -766,23 +770,40 @@ fn search_l1_terms(
         )
     };
 
-    // Title-weighted proximity boost (title 3x, code 2x, body 1x) on top-64 candidates!
+    // Title-weighted proximity boost (title 3x, code 2x, body 1x) via sorted lockstep cursors!
     if enable_proximity_boost && metas.len() >= 2 && !scored_docs.is_empty() {
         let idf_sum: f32 = metas.iter().map(|m| idf(seg.meta.doc_count, m.df)).sum();
+        let mut by_doc: Vec<(u32, usize)> =
+            scored_docs.iter().enumerate().map(|(i, sd)| (sd.doc_id, i)).collect();
+        by_doc.sort_unstable_by_key(|&(doc_id, _)| doc_id);
+
+        let mut cursors: Vec<PostingCursor<'_>> = metas
+            .iter()
+            .map(|&m| PostingCursor::new(&seg.postings_mmap, m, seg.meta.doc_count))
+            .collect();
+        let mut pos_caches: Vec<DecodedPosBlock> =
+            (0..metas.len()).map(|_| DecodedPosBlock::default()).collect();
         let mut pos_scratch: Vec<Vec<u32>> =
             (0..metas.len()).map(|_| Vec::with_capacity(8)).collect();
-        for sd in &mut scored_docs {
+
+        for (doc_id, sd_idx) in by_doc {
             let mut all_have = true;
-            for (i, &m) in metas.iter().enumerate() {
-                if !seg.fetch_positions_for_doc(m, sd.doc_id, &mut pos_scratch[i]) {
+            for (i, c) in cursors.iter_mut().enumerate() {
+                if c.advance_to(bp, doc_id) != doc_id {
                     all_have = false;
                     break;
                 }
+                c.current_positions(
+                    &seg.positions_mmap,
+                    seg.pos_ddict.as_ref(),
+                    &mut pos_caches[i],
+                    &mut pos_scratch[i],
+                );
             }
             if all_have {
                 let slices: Vec<&[u32]> = pos_scratch.iter().map(Vec::as_slice).collect();
                 if let Some(weighted_factor) = best_weighted_proximity(&slices) {
-                    sd.score += 0.85 * idf_sum * weighted_factor;
+                    scored_docs[sd_idx].score += 0.85 * idf_sum * weighted_factor;
                 }
             }
         }
@@ -826,8 +847,14 @@ fn search_single_term(
             bm.insert(d);
             *slot = Some(bm);
         }
-        let sc = bm25f_score_from_qtf(term_idf, qtf);
-        return (vec![ScoredDoc { doc_id: d, score: sc }], 1);
+        return (
+            vec![ScoredDoc {
+                doc_id: d,
+                score: bm25f_score_from_qtf(term_idf, qtf),
+                body_pos: None,
+            }],
+            1,
+        );
     }
 
     let slice = &seg.postings_mmap
@@ -837,10 +864,7 @@ fn search_single_term(
     let mut threshold = 0.0f32;
     let mut docs_buf = [0u32; BLOCK_LEN];
     let mut tfs_buf = [0u32; BLOCK_LEN];
-    let mut facet_acc = if facet_bm_out.is_some() { Some(RoaringBitmap::new()) } else { None };
-
-    let filter_vec: Option<Vec<u32>> = filter_bm.map(|bm| bm.iter().collect());
-    let mut fi = 0usize;
+    let mut facet_acc = facet_bm_out.is_some().then(RoaringBitmap::new);
     let has_tombstones = !tombstones.is_empty();
 
     let can_skip_by_score = field_mask == FieldMask::All
@@ -853,6 +877,41 @@ fn search_single_term(
         } else {
             0u64
         };
+    let count_each = field_mask == FieldMask::TitleAndCode || filter_bm.is_some() || has_tombstones;
+
+    // Fast path: when filter_bm is smaller than df, drive cursor directly from the Roaring bitmap!
+    if let Some(fbm) = filter_bm {
+        if fbm.len() * 2 < u64::from(meta.df) {
+            let mut cursor = PostingCursor::new(&seg.postings_mmap, meta, seg.meta.doc_count);
+            for fd in fbm {
+                if cursor.advance_to(bp, fd) == fd {
+                    let qtf = cursor.current_packed_tf(bp);
+                    if (field_mask == FieldMask::All || (qtf & 1) != 0)
+                        && (!has_tombstones || !is_tombstoned(seg, fd, tombstones))
+                    {
+                        matched_count += 1;
+                        if let Some(ref mut acc) = facet_acc {
+                            acc.insert(fd);
+                        }
+                        push_top_k(
+                            &mut heap,
+                            &mut threshold,
+                            limit,
+                            fd,
+                            bm25f_score_from_qtf(term_idf, qtf),
+                            None,
+                        );
+                    }
+                } else if cursor.exhausted {
+                    break;
+                }
+            }
+            if let (Some(slot), Some(bm)) = (facet_bm_out.as_deref_mut(), facet_acc) {
+                *slot = Some(bm);
+            }
+            return (drain_heap_sorted(heap), matched_count);
+        }
+    }
 
     let mut off = 0usize;
     for _ in 0..meta.block_count {
@@ -860,72 +919,45 @@ fn search_single_term(
         let payload = &slice[off + BLOCK_HEADER_BYTES..];
         off += hdr.total_bytes();
 
-        if let Some(ref fdocs) = filter_vec {
-            while fi < fdocs.len() && fdocs[fi] < hdr.first_doc {
-                fi += 1;
-            }
-            if fi >= fdocs.len() {
-                break;
-            }
-            if fdocs[fi] > hdr.last_doc {
-                continue;
-            }
-        }
-
         if can_skip_by_score && heap.len() == limit && hdr.block_max_score <= threshold {
             continue;
+        }
+        if let Some(fbm) = filter_bm {
+            if fbm.range_cardinality(hdr.first_doc..=hdr.last_doc) == 0 {
+                continue;
+            }
         }
 
         let cnt = hdr.count as usize;
         decode_block_docs(bp, &hdr, payload, &mut docs_buf);
         decode_block_tfs(bp, &hdr, payload, &mut tfs_buf);
 
-        if let Some(ref fdocs) = filter_vec {
-            let mut di = 0;
-            let mut local_fi = fi;
-            while di < cnt && local_fi < fdocs.len() {
-                let d = docs_buf[di];
-                let fd = fdocs[local_fi];
-                match d.cmp(&fd) {
-                    Ordering::Equal => {
-                        let qtf = tfs_buf[di];
-                        if (field_mask == FieldMask::All || (qtf & 1) != 0)
-                            && (!has_tombstones || !is_tombstoned(seg, d, tombstones))
-                        {
-                            matched_count += 1;
-                            if let Some(ref mut fbm) = facet_acc {
-                                fbm.insert(d);
-                            }
-                            let sc = bm25f_score_from_qtf(term_idf, qtf);
-                            push_top_k(&mut heap, &mut threshold, limit, d, sc);
-                        }
-                        di += 1;
-                        local_fi += 1;
-                    }
-                    Ordering::Less => di += 1,
-                    Ordering::Greater => local_fi += 1,
-                }
+        for i in 0..cnt {
+            let d = docs_buf[i];
+            if filter_bm.is_some_and(|bm| !bm.contains(d)) {
+                continue;
             }
-            fi = local_fi;
-        } else {
-            for i in 0..cnt {
-                let qtf = tfs_buf[i];
-                if field_mask == FieldMask::TitleAndCode && (qtf & 1) == 0 {
-                    continue;
-                }
-                let d = docs_buf[i];
-                if has_tombstones && is_tombstoned(seg, d, tombstones) {
-                    continue;
-                }
-                if field_mask == FieldMask::TitleAndCode || has_tombstones {
-                    matched_count += 1;
-                }
-                if let Some(ref mut fbm) = facet_acc {
-                    fbm.insert(d);
-                }
-                let sc = bm25f_score_from_qtf(term_idf, qtf);
-                push_top_k(&mut heap, &mut threshold, limit, d, sc);
+            let qtf = tfs_buf[i];
+            if field_mask == FieldMask::TitleAndCode && (qtf & 1) == 0 {
+                continue;
             }
+            if has_tombstones && is_tombstoned(seg, d, tombstones) {
+                continue;
+            }
+            if count_each {
+                matched_count += 1;
+            }
+            if let Some(ref mut fbm) = facet_acc {
+                fbm.insert(d);
+            }
+            push_top_k(
+                &mut heap,
+                &mut threshold,
+                limit,
+                d,
+                bm25f_score_from_qtf(term_idf, qtf),
+                None,
+            );
         }
     }
 
@@ -940,6 +972,7 @@ fn search_or_bmw(
     seg: &MmapSegment,
     bp: BitPacker4x,
     metas: &[TermMeta],
+    filter_bm: Option<&RoaringBitmap>,
     limit: usize,
 ) -> (Vec<ScoredDoc>, u64) {
     let mut cursors: Vec<PostingCursor<'_>> = metas
@@ -950,47 +983,48 @@ fn search_or_bmw(
     if cursors.is_empty() {
         return (Vec::new(), 0);
     }
+    let mut order: Vec<usize> = (0..cursors.len()).collect();
 
     let mut heap: BinaryHeap<ScoredDoc> = BinaryHeap::with_capacity(limit + 1);
     let mut threshold = 0.0f32;
     let mut eval_count = 0u64;
 
     loop {
-        cursors.sort_unstable_by_key(PostingCursor::current_doc);
-        while cursors.last().is_some_and(|c| c.exhausted) {
-            cursors.pop();
+        order.sort_unstable_by_key(|&i| cursors[i].current_doc());
+        while order.last().is_some_and(|&i| cursors[i].exhausted) {
+            order.pop();
         }
-        if cursors.is_empty() {
+        if order.is_empty() {
             break;
         }
 
         let mut upper = 0.0f32;
-        let mut pivot_idx = None;
-        for (i, c) in cursors.iter().enumerate() {
-            upper += c.term_max_score;
+        let mut pivot_pos = None;
+        for (pos, &ci) in order.iter().enumerate() {
+            upper += cursors[ci].term_max_score;
             if upper > threshold || heap.len() < limit {
-                pivot_idx = Some(i);
+                pivot_pos = Some(pos);
                 break;
             }
         }
-        let Some(p) = pivot_idx else {
+        let Some(p) = pivot_pos else {
             break;
         };
 
-        let pivot_doc = cursors[p].current_doc();
+        let pivot_doc = cursors[order[p]].current_doc();
         if pivot_doc == u32::MAX {
             break;
         }
 
         let mut p_end = p;
-        while p_end + 1 < cursors.len() && cursors[p_end + 1].current_doc() == pivot_doc {
+        while p_end + 1 < order.len() && cursors[order[p_end + 1]].current_doc() == pivot_doc {
             p_end += 1;
         }
 
         let mut block_max_sum = 0.0f32;
         let mut min_block_end = u32::MAX;
-        for c in &cursors[..=p_end] {
-            let (bmax, bend) = c.shallow_seek_block_max(pivot_doc);
+        for &ci in &order[..=p_end] {
+            let (bmax, bend) = cursors[ci].shallow_seek_block_max(pivot_doc);
             block_max_sum += bmax;
             if bend < min_block_end {
                 min_block_end = bend;
@@ -998,30 +1032,36 @@ fn search_or_bmw(
         }
 
         if heap.len() == limit && block_max_sum <= threshold {
-            let next_target = if p_end + 1 < cursors.len() {
-                (min_block_end.saturating_add(1)).min(cursors[p_end + 1].current_doc())
+            let next_target = if p_end + 1 < order.len() {
+                (min_block_end.saturating_add(1)).min(cursors[order[p_end + 1]].current_doc())
             } else {
                 min_block_end.saturating_add(1)
             };
             let target = next_target.max(pivot_doc.saturating_add(1));
-            for c in &mut cursors[..=p_end] {
-                c.advance_to(bp, target);
+            for &ci in &order[..=p_end] {
+                cursors[ci].advance_to(bp, target);
             }
             continue;
         }
 
-        if cursors[0].current_doc() == pivot_doc {
+        if cursors[order[0]].current_doc() == pivot_doc {
+            let passes = filter_bm.is_none_or(|bm| bm.contains(pivot_doc));
             let mut score = 0.0f32;
-            for c in &mut cursors[..=p_end] {
+            for &ci in &order[..=p_end] {
+                let c = &mut cursors[ci];
                 if c.current_doc() == pivot_doc {
-                    score += c.current_score(bp);
+                    if passes {
+                        score += c.current_score(bp);
+                    }
                     c.next_doc(bp);
                 }
             }
-            eval_count += 1;
-            push_top_k(&mut heap, &mut threshold, limit, pivot_doc, score);
+            if passes {
+                eval_count += 1;
+                push_top_k(&mut heap, &mut threshold, limit, pivot_doc, score, None);
+            }
         } else {
-            cursors[0].advance_to(bp, pivot_doc);
+            cursors[order[0]].advance_to(bp, pivot_doc);
         }
     }
 
@@ -1066,26 +1106,28 @@ fn search_or_exact(
             let hdr = BlockHeader::read_from(&slice[off..off + BLOCK_HEADER_BYTES]);
             let payload = &slice[off + BLOCK_HEADER_BYTES..];
             off += hdr.total_bytes();
+            if let Some(fbm) = filter_bm {
+                if fbm.range_cardinality(hdr.first_doc..=hdr.last_doc) == 0 {
+                    continue;
+                }
+            }
 
             let cnt = hdr.count as usize;
             decode_block_docs(bp, &hdr, payload, &mut docs_buf);
             decode_block_tfs(bp, &hdr, payload, &mut tfs_buf);
             for i in 0..cnt {
+                let d = docs_buf[i];
+                if filter_bm.is_some_and(|bm| !bm.contains(d)) {
+                    continue;
+                }
                 let qtf = tfs_buf[i];
                 if field_mask == FieldMask::TitleAndCode && (qtf & 1) == 0 {
                     continue;
                 }
-                let d = docs_buf[i];
-                if let Some(bm) = filter_bm {
-                    if !bm.contains(d) {
-                        continue;
-                    }
-                }
                 if has_tombstones && is_tombstoned(seg, d, tombstones) {
                     continue;
                 }
-                let sc = bm25f_score_from_qtf(term_idf, qtf);
-                *scores.entry(d).or_insert(0.0) += sc;
+                *scores.entry(d).or_insert(0.0) += bm25f_score_from_qtf(term_idf, qtf);
             }
         }
     }
@@ -1102,7 +1144,7 @@ fn search_or_exact(
     let mut heap: BinaryHeap<ScoredDoc> = BinaryHeap::with_capacity(limit + 1);
     let mut threshold = 0.0f32;
     for (d, sc) in scores {
-        push_top_k(&mut heap, &mut threshold, limit, d, sc);
+        push_top_k(&mut heap, &mut threshold, limit, d, sc, None);
     }
     (drain_heap_sorted(heap), total_hits)
 }
@@ -1130,7 +1172,7 @@ fn search_and(
     let mut threshold = 0.0f32;
     let mut total_hits = 0u64;
     let has_tombstones = !tombstones.is_empty();
-    let mut facet_acc = if facet_bm_out.is_some() { Some(RoaringBitmap::new()) } else { None };
+    let mut facet_acc = facet_bm_out.is_some().then(RoaringBitmap::new);
 
     loop {
         let mut target = cursors[0].current_doc();
@@ -1175,7 +1217,7 @@ fn search_and(
                 if let Some(ref mut fbm) = facet_acc {
                     fbm.insert(target);
                 }
-                push_top_k(&mut heap, &mut threshold, limit, target, score);
+                push_top_k(&mut heap, &mut threshold, limit, target, score, None);
             }
         }
 
@@ -1217,14 +1259,19 @@ fn search_l1_phrase(
         }
     }
 
-    let rarest_idx = metas.iter().enumerate().min_by_key(|(_, m)| m.df).map_or(0, |(i, _)| i);
+    // Order cursors rarest-first for intersection & lazy pairwise position pruning
+    let mut df_order: Vec<usize> = (0..metas.len()).collect();
+    df_order.sort_unstable_by_key(|&i| metas[i].df);
+    let rarest_idx = df_order[0];
 
     let mut cursors: Vec<PostingCursor<'_>> = metas
         .iter()
         .map(|&m| PostingCursor::new(&seg.postings_mmap, m, seg.meta.doc_count))
         .collect();
-
+    let mut pos_caches: Vec<DecodedPosBlock> =
+        (0..stems.len()).map(|_| DecodedPosBlock::default()).collect();
     let mut pos_scratch: Vec<Vec<u32>> = (0..stems.len()).map(|_| Vec::with_capacity(8)).collect();
+
     let mut heap: BinaryHeap<ScoredDoc> = BinaryHeap::with_capacity(limit + 1);
     let mut threshold = 0.0f32;
     let mut total_hits = 0u64;
@@ -1236,11 +1283,8 @@ fn search_l1_phrase(
             break;
         }
         let mut aligned = true;
-        for (i, c) in cursors.iter_mut().enumerate() {
-            if i == rarest_idx {
-                continue;
-            }
-            let d = c.advance_to(bp, target);
+        for &i in &df_order[1..] {
+            let d = cursors[i].advance_to(bp, target);
             if d == u32::MAX {
                 break;
             }
@@ -1258,31 +1302,75 @@ fn search_l1_phrase(
             continue;
         }
 
+        // Exact doc-level title-boost upper bound: 2.5x is ONLY possible if ALL terms appear in title/code!
         let mut score = 0.0f32;
+        let mut all_in_title_code = true;
         for c in &mut cursors {
-            score += c.current_score(bp);
+            let qtf = c.current_packed_tf(bp);
+            if (qtf & 1) == 0 {
+                all_in_title_code = false;
+            }
+            score += bm25f_score_from_qtf(c.term_idf, qtf);
         }
+        let doc_upper = if all_in_title_code { score * 2.5 } else { score };
 
         let passes_filter = filter_bm.is_none_or(|bm| bm.contains(target))
             && (!has_tombstones || !is_tombstoned(seg, target, tombstones));
-        // Account for up to 2.5x title-phrase boost when checking competitiveness
-        let competitive = need_exact_total || heap.len() < limit || (score * 2.5) > threshold;
+        let competitive = need_exact_total || heap.len() < limit || doc_upper > threshold;
 
         if passes_filter && competitive {
-            for (i, c) in cursors.iter_mut().enumerate() {
-                c.current_positions(
-                    bp,
+            // Lazy rarest-first pairwise pruning before decompressing remaining terms!
+            let mut pair_ok = true;
+            if df_order.len() >= 2 {
+                let a = df_order[0];
+                let b = df_order[1];
+                cursors[a].current_positions(
                     &seg.positions_mmap,
                     seg.pos_ddict.as_ref(),
-                    &mut pos_scratch[i],
+                    &mut pos_caches[a],
+                    &mut pos_scratch[a],
+                );
+                cursors[b].current_positions(
+                    &seg.positions_mmap,
+                    seg.pos_ddict.as_ref(),
+                    &mut pos_caches[b],
+                    &mut pos_scratch[b],
+                );
+                let delta = (b as i32) - (a as i32);
+                pair_ok = has_pair_at_delta(&pos_scratch[a], &pos_scratch[b], delta);
+                if pair_ok {
+                    for &k in &df_order[2..] {
+                        cursors[k].current_positions(
+                            &seg.positions_mmap,
+                            seg.pos_ddict.as_ref(),
+                            &mut pos_caches[k],
+                            &mut pos_scratch[k],
+                        );
+                    }
+                }
+            } else {
+                cursors[0].current_positions(
+                    &seg.positions_mmap,
+                    seg.pos_ddict.as_ref(),
+                    &mut pos_caches[0],
+                    &mut pos_scratch[0],
                 );
             }
-            let slices: Vec<&[u32]> = pos_scratch.iter().map(Vec::as_slice).collect();
-            if has_exact_phrase(&slices) {
-                total_hits += 1;
-                let final_score =
-                    if has_exact_phrase_in_field(&slices, 0) { score * 2.5 } else { score };
-                push_top_k(&mut heap, &mut threshold, limit, target, final_score);
+
+            if pair_ok {
+                let slices: Vec<&[u32]> = pos_scratch.iter().map(Vec::as_slice).collect();
+                if let Some((in_title, first_body_pos)) = match_exact_phrase(&slices) {
+                    total_hits += 1;
+                    let final_score = if in_title { score * 2.5 } else { score };
+                    push_top_k(
+                        &mut heap,
+                        &mut threshold,
+                        limit,
+                        target,
+                        final_score,
+                        first_body_pos,
+                    );
+                }
             }
         }
 
@@ -1303,8 +1391,11 @@ fn search_l1_phrase(
         .into_iter()
         .map(|sd| {
             let snippet = if highlight_body {
-                seg.fetch_stored_doc(sd.doc_id)
-                    .map(|doc| highlight_snippet(&doc.body, stems, true, schema.stemmer))
+                seg.fetch_stored_body_with(sd.doc_id, |body| {
+                    sd.body_pos
+                        .and_then(|pos| highlight_snippet_at_pos(body, pos, stems.len()))
+                        .unwrap_or_else(|| highlight_snippet(body, stems, true, schema.stemmer))
+                })
             } else {
                 None
             };
@@ -1322,15 +1413,16 @@ fn push_top_k(
     limit: usize,
     doc_id: u32,
     score: f32,
+    body_pos: Option<u32>,
 ) {
     if heap.len() < limit {
-        heap.push(ScoredDoc { doc_id, score });
+        heap.push(ScoredDoc { doc_id, score, body_pos });
         if heap.len() == limit {
             *threshold = heap.peek().unwrap().score;
         }
     } else if score > *threshold {
         heap.pop();
-        heap.push(ScoredDoc { doc_id, score });
+        heap.push(ScoredDoc { doc_id, score, body_pos });
         *threshold = heap.peek().unwrap().score;
     }
 }

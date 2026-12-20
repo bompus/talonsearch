@@ -6,16 +6,9 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { TalonHttpClient } from "../packages/talonsearch/src/http.ts";
-import { TalonIpcClient } from "../packages/talonsearch/src/ipc.ts";
 import { TalonNativeIndex } from "../packages/talonsearch/src/native.ts";
 
 const REPO_ROOT = path.resolve(import.meta.dir, "..");
-const LIB_PATH = path.join(
-  REPO_ROOT,
-  process.platform === "darwin"
-    ? "target/release/libtalonsearch_ffi.dylib"
-    : "target/release/libtalonsearch_ffi.so",
-);
 const DAEMON_BIN = path.join(REPO_ROOT, "target/release/talonsearchd");
 
 const docsArgIdx = process.argv.indexOf("--docs");
@@ -297,7 +290,7 @@ async function run(): Promise<void> {
     const dataDir = path.join(tmp, "data");
     const idxDir = path.join(dataDir, "bench");
     const t0 = performance.now();
-    const native = TalonNativeIndex.buildAndOpen(LIB_PATH, jsonl, idxDir, { threads });
+    const native = TalonNativeIndex.buildAndOpen(jsonl, idxDir, { threads });
     const buildSec = Number(((performance.now() - t0) / 1000).toFixed(3));
     const diskMB = Number((dirSizeBytes(idxDir) / 1048576).toFixed(2));
 
@@ -324,14 +317,11 @@ async function run(): Promise<void> {
     };
     native.close();
 
-    // Start daemon against built index and measure HTTP/UDS, IPC/UDS, and Hybrid read_only_live
+    // Start daemon against built index and measure HTTP/UDS and Hybrid read_only_live
     const httpUnix = path.join(tmp, "http.sock");
-    const ipcUnix = path.join(tmp, "ipc.sock");
-    daemon = spawn(
-      DAEMON_BIN,
-      ["--data-dir", dataDir, "--http", "none", "--http-unix", httpUnix, "--ipc-unix", ipcUnix],
-      { stdio: ["ignore", "pipe", "pipe"] },
-    );
+    daemon = spawn(DAEMON_BIN, ["--data-dir", dataDir, "--http", "none", "--http-unix", httpUnix], {
+      stdio: ["ignore", "pipe", "pipe"],
+    });
     await new Promise<void>((resolve, reject) => {
       const timer = setTimeout(() => reject(new Error("daemon timeout")), 5000);
       let buf = "";
@@ -344,19 +334,16 @@ async function run(): Promise<void> {
       });
     });
 
-    const liveReader = TalonNativeIndex.openReadOnlyLive(LIB_PATH, idxDir);
-    const ipc = await TalonIpcClient.connect({ path: ipcUnix });
+    const liveReader = TalonNativeIndex.openReadOnlyLive(idxDir);
     const http = new TalonHttpClient({ baseUrl: "http://localhost", unix: httpUnix });
 
     const transportP50Ms = {
       native_embedded_ms: nativeQueries.keyword_common_ms,
       hybrid_live_reader_ms: measureP50Ms(() => liveReader.search("overtime")),
-      ipc_unix_ms: await measureAsyncP50Ms(() => ipc.search("bench", "overtime")),
       http_unix_ms: await measureAsyncP50Ms(() => http.search("bench", "overtime")),
     };
 
     liveReader.close();
-    ipc.close();
 
     const result = {
       date: new Date().toISOString().slice(0, 10),

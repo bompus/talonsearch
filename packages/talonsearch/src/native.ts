@@ -1,7 +1,11 @@
 import { CString, FFIType, dlopen, ptr, type Pointer } from "bun:ffi";
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 import type {
   DocInput,
   IndexSchema,
+  SearchHit,
   SearchRequest,
   SearchResponse,
   SegmentMeta,
@@ -24,6 +28,23 @@ const FFI_SPEC = {
   },
   talon_open: { args: [FFIType.cstring], returns: FFIType.ptr },
   talon_open_read_only_live: { args: [FFIType.cstring], returns: FFIType.ptr },
+  talon_search_fast: {
+    args: [
+      FFIType.ptr,
+      FFIType.cstring,
+      FFIType.u32,
+      FFIType.u32,
+      FFIType.u32,
+      FFIType.u32,
+      FFIType.u32,
+      FFIType.ptr,
+      FFIType.ptr,
+      FFIType.ptr,
+      FFIType.ptr,
+      FFIType.ptr,
+    ],
+    returns: FFIType.u32,
+  },
   talon_exec_json: { args: [FFIType.ptr, FFIType.cstring], returns: FFIType.ptr },
   talon_free_str: { args: [FFIType.ptr], returns: FFIType.void },
   talon_close: { args: [FFIType.ptr], returns: FFIType.void },
@@ -31,12 +52,61 @@ const FFI_SPEC = {
 
 type TalonLib = ReturnType<typeof dlopen<typeof FFI_SPEC>>;
 const libCache = new Map<string, TalonLib>();
+const FAST_MAX_LIMIT = 256;
 
-function loadLib(libPath: string): TalonLib {
-  let cached = libCache.get(libPath);
+function nativeLibFilename(platform = process.platform): string {
+  if (platform === "darwin") {
+    return "libtalonsearch_ffi.dylib";
+  }
+  if (platform === "win32") {
+    return "talonsearch_ffi.dll";
+  }
+  return "libtalonsearch_ffi.so";
+}
+
+/**
+ * Resolves the native `talonsearch_ffi` shared library in order:
+ * 1. Explicit `libPath` argument
+ * 2. `TALONSEARCH_LIB_PATH` environment variable
+ * 3. Precompiled `@talonsearch/<platform>-<arch>` optionalDependency
+ * 4. Local workspace build (`target/release/libtalonsearch_ffi.{so,dylib,dll}`)
+ */
+export function resolveNativeLibraryPath(explicitPath?: string): string {
+  if (explicitPath) {
+    return explicitPath;
+  }
+  const envPath = process.env["TALONSEARCH_LIB_PATH"];
+  if (envPath && fs.existsSync(envPath)) {
+    return envPath;
+  }
+
+  const file = nativeLibFilename();
+  const pkgName = `@talonsearch/${process.platform}-${process.arch}`;
+  try {
+    const resolved = import.meta.resolve(`${pkgName}/${file}`);
+    const candidate = resolved.startsWith("file://") ? fileURLToPath(resolved) : resolved;
+    if (fs.existsSync(candidate)) {
+      return candidate;
+    }
+  } catch {
+    // Optional platform package not installed; fall through to local workspace build.
+  }
+
+  const localRelease = path.resolve(import.meta.dir, "../../../target/release", file);
+  if (fs.existsSync(localRelease)) {
+    return localRelease;
+  }
+  throw new Error(
+    `Could not locate TalonSearch native library (${file}). Install ${pkgName}, set TALONSEARCH_LIB_PATH, or run \`cargo build --release -p talonsearch-ffi\`.`,
+  );
+}
+
+function loadLib(libPath?: string): TalonLib {
+  const resolved = resolveNativeLibraryPath(libPath);
+  let cached = libCache.get(resolved);
   if (!cached) {
-    cached = dlopen(libPath, FFI_SPEC);
-    libCache.set(libPath, cached);
+    cached = dlopen(resolved, FFI_SPEC);
+    libCache.set(resolved, cached);
   }
   return cached;
 }
@@ -45,70 +115,76 @@ function cstr(s: string): Buffer {
   return Buffer.from(`${s}\0`, "utf8");
 }
 
+function openHandle(
+  libPath: string | undefined,
+  label: string,
+  fn: (lib: TalonLib) => Pointer | bigint | null,
+): TalonNativeIndex {
+  const lib = loadLib(libPath);
+  const h = fn(lib);
+  if (!h) {
+    throw new Error(`${label} failed`);
+  }
+  return new TalonNativeIndex(lib, h);
+}
+
 /**
  * Ultra-low-latency in-process `bun:ffi` client for TalonSearch.
- * Supports both standalone read-write embedded mode and hybrid `openReadOnlyLive` shared-index mode
- * (zero-IPC reads synced automatically via `state.shm` against a co-located `talonsearchd` writer).
+ * Uses a zero-JSON binary fast path (`talon_search_fast`) for standard queries and supports
+ * both standalone read-write mode and hybrid `openReadOnlyLive` shared-memory mode (`state.shm`).
  */
 export class TalonNativeIndex {
   private readonly lib: TalonLib;
   private handle: Pointer | bigint | null;
+  private readonly fastIds = new BigUint64Array(FAST_MAX_LIMIT);
+  private readonly fastScores = new Float32Array(FAST_MAX_LIMIT);
+  private readonly fastTotal = new BigUint64Array(1);
 
-  private constructor(lib: TalonLib, handle: Pointer | bigint) {
+  constructor(lib: TalonLib, handle: Pointer | bigint) {
     this.lib = lib;
     this.handle = handle;
   }
 
-  static createEmpty(libPath: string, indexDir: string, schema?: IndexSchema): TalonNativeIndex {
-    const lib = loadLib(libPath);
+  static createEmpty(
+    indexDir: string,
+    opts?: { schema?: IndexSchema; libPath?: string },
+  ): TalonNativeIndex {
     const dBuf = cstr(indexDir);
-    const sBuf = cstr(schema ? JSON.stringify(schema) : "");
-    const h = lib.symbols.talon_create_empty(ptr(dBuf), ptr(sBuf));
-    if (!h) {
-      throw new Error(`talon_create_empty failed for ${indexDir}`);
-    }
-    return new TalonNativeIndex(lib, h);
+    const sBuf = cstr(opts?.schema ? JSON.stringify(opts.schema) : "");
+    return openHandle(opts?.libPath, `talon_create_empty(${indexDir})`, (lib) =>
+      lib.symbols.talon_create_empty(ptr(dBuf), ptr(sBuf)),
+    );
   }
 
   static buildAndOpen(
-    libPath: string,
     jsonlPath: string,
     indexDir: string,
-    opts?: { schema?: IndexSchema; threads?: number },
+    opts?: { schema?: IndexSchema; threads?: number; libPath?: string },
   ): TalonNativeIndex {
-    const lib = loadLib(libPath);
     const jBuf = cstr(jsonlPath);
     const dBuf = cstr(indexDir);
     const sBuf = cstr(opts?.schema ? JSON.stringify(opts.schema) : "");
-    const h = lib.symbols.talon_build_and_open(ptr(jBuf), ptr(dBuf), ptr(sBuf), opts?.threads ?? 4);
-    if (!h) {
-      throw new Error(`talon_build_and_open failed for ${indexDir}`);
-    }
-    return new TalonNativeIndex(lib, h);
+    return openHandle(opts?.libPath, `talon_build_and_open(${indexDir})`, (lib) =>
+      lib.symbols.talon_build_and_open(ptr(jBuf), ptr(dBuf), ptr(sBuf), opts?.threads ?? 4),
+    );
   }
 
-  static open(libPath: string, indexDir: string): TalonNativeIndex {
-    const lib = loadLib(libPath);
+  static open(indexDir: string, opts?: { libPath?: string }): TalonNativeIndex {
     const dBuf = cstr(indexDir);
-    const h = lib.symbols.talon_open(ptr(dBuf));
-    if (!h) {
-      throw new Error(`talon_open failed for ${indexDir}`);
-    }
-    return new TalonNativeIndex(lib, h);
+    return openHandle(opts?.libPath, `talon_open(${indexDir})`, (lib) =>
+      lib.symbols.talon_open(ptr(dBuf)),
+    );
   }
 
   /**
    * Open a writer's index directory in zero-IPC `read_only_live` mode.
    * Automatically reflects live L0 WAL writes and L1 compactions via `state.shm` (~1 ns check).
    */
-  static openReadOnlyLive(libPath: string, indexDir: string): TalonNativeIndex {
-    const lib = loadLib(libPath);
+  static openReadOnlyLive(indexDir: string, opts?: { libPath?: string }): TalonNativeIndex {
     const dBuf = cstr(indexDir);
-    const h = lib.symbols.talon_open_read_only_live(ptr(dBuf));
-    if (!h) {
-      throw new Error(`talon_open_read_only_live failed for ${indexDir}`);
-    }
-    return new TalonNativeIndex(lib, h);
+    return openHandle(opts?.libPath, `talon_open_read_only_live(${indexDir})`, (lib) =>
+      lib.symbols.talon_open_read_only_live(ptr(dBuf)),
+    );
   }
 
   private exec(payload: unknown): FfiResponse {
@@ -130,7 +206,64 @@ export class TalonNativeIndex {
   }
 
   search(query: string, opts?: SimpleSearchOptions): SearchResponse {
-    const r = this.exec({ op: "search_parsed", query, ...opts });
+    const limit = opts?.limit ?? 20;
+    if (!opts?.need_facets && limit <= FAST_MAX_LIMIT && this.handle) {
+      const f = opts?.filter;
+      let flags = 0;
+      if (opts?.need_exact_total) {
+        flags |= 1;
+      }
+      if (opts?.enable_proximity_boost ?? true) {
+        flags |= 2;
+      }
+      if (f?.tenant_id !== undefined) {
+        flags |= 4;
+      }
+      if (f?.year_min !== undefined) {
+        flags |= 8;
+      }
+      if (f?.year_max !== undefined) {
+        flags |= 16;
+      }
+
+      const qBuf = cstr(query);
+      const stBuf = f?.status ? cstr(f.status) : null;
+      const catBuf = f?.category ? cstr(f.category) : null;
+
+      const count = this.lib.symbols.talon_search_fast(
+        this.handle,
+        ptr(qBuf),
+        limit,
+        flags,
+        f?.tenant_id ?? 0,
+        f?.year_min ?? 0,
+        f?.year_max ?? 0,
+        stBuf ? ptr(stBuf) : null,
+        catBuf ? ptr(catBuf) : null,
+        ptr(this.fastIds),
+        ptr(this.fastScores),
+        ptr(this.fastTotal),
+      );
+
+      const hits: SearchHit[] = [];
+      for (let i = 0; i < count; i++) {
+        hits.push({
+          id: Number(this.fastIds[i]),
+          score: this.fastScores[i] ?? 0,
+        });
+      }
+      return { hits, total_hits: Number(this.fastTotal[0]) };
+    }
+
+    const r = this.exec({
+      op: "search_parsed",
+      query,
+      limit,
+      filter: opts?.filter ?? {},
+      need_exact_total: opts?.need_exact_total ?? false,
+      need_facets: opts?.need_facets ?? false,
+      enable_proximity_boost: opts?.enable_proximity_boost ?? true,
+    });
     return r.search ?? { hits: [], total_hits: 0 };
   }
 
@@ -144,8 +277,7 @@ export class TalonNativeIndex {
   }
 
   upsertBatch(docs: DocInput[]): number {
-    const r = this.exec({ op: "upsert_batch", docs });
-    return r.count ?? docs.length;
+    return this.exec({ op: "upsert_batch", docs }).count ?? 0;
   }
 
   delete(id: number): void {
@@ -155,7 +287,7 @@ export class TalonNativeIndex {
   compact(threads = 4): SegmentMeta {
     const r = this.exec({ op: "compact", threads });
     if (!r.meta) {
-      throw new Error("compact returned no segment metadata");
+      throw new Error("compact returned no metadata");
     }
     return r.meta;
   }
@@ -163,7 +295,7 @@ export class TalonNativeIndex {
   stats(): SegmentMeta {
     const r = this.exec({ op: "stats" });
     if (!r.meta) {
-      throw new Error("stats returned no segment metadata");
+      throw new Error("stats returned no metadata");
     }
     return r.meta;
   }

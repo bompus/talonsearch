@@ -1,7 +1,7 @@
 {
   "name": "talonsearch",
   "version": "0.1.0",
-  "description": "Zero-dependency TypeScript client for TalonSearch supporting universal HTTP/UDS fetch, persistent IPC, and ultra-fast bun:ffi embedded / live-reader modes",
+  "description": "Zero-dependency TypeScript client for TalonSearch supporting universal HTTP/UDS fetch and ultra-fast bun:ffi embedded / live-reader modes",
   "keywords": [
     "bm25",
     "bun",
@@ -31,18 +31,17 @@
       "types": "./src/http.ts",
       "default": "./src/http.ts"
     },
-    "./ipc": {
-      "types": "./src/ipc.ts",
-      "default": "./src/ipc.ts"
-    },
     "./native": {
       "types": "./src/native.ts",
       "default": "./src/native.ts"
-    },
-    "./elysia": {
-      "types": "./src/elysia.ts",
-      "default": "./src/elysia.ts"
     }
+  },
+  "optionalDependencies": {
+    "@talonsearch/darwin-arm64": "0.1.0",
+    "@talonsearch/darwin-x64": "0.1.0",
+    "@talonsearch/linux-arm64": "0.1.0",
+    "@talonsearch/linux-x64": "0.1.0",
+    "@talonsearch/win32-x64": "0.1.0"
   },
   "engines": {
     "bun": ">=1.4.4",

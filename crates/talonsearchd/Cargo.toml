@@ -1,6 +1,6 @@
 [package]
 name = "talonsearchd"
-description = "Standalone multi-index TalonSearch daemon with HTTP/1.1 (TCP & Unix socket) REST/NDJSON API and low-latency persistent IPC"
+description = "Standalone multi-index TalonSearch daemon serving HTTP/1.1 over TCP and Unix domain sockets"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -16,4 +16,3 @@ rustc-hash.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 talonsearch-core = { path = "../talonsearch-core" }
-talonsearch-ffi = { path = "../talonsearch-ffi" }

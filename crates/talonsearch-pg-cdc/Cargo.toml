@@ -1,6 +1,6 @@
 [package]
 name = "talonsearch-pg-cdc"
-description = "PostgreSQL pgoutput logical-replication binary decoder and LSN-checkpointed CDC sync connector for TalonSearch"
+description = "PostgreSQL pgoutput logical-replication binary decoder, SCRAM-SHA-256/TLS streamer, and snapshot-backfill CDC connector for TalonSearch"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -11,7 +11,11 @@ authors.workspace = true
 workspace = true
 
 [dependencies]
+base64 = "0.22"
 rustc-hash.workspace = true
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 serde.workspace = true
 serde_json.workspace = true
+sha2 = "0.10"
 talonsearch-core = { path = "../talonsearch-core" }
+webpki-roots = "0.26"

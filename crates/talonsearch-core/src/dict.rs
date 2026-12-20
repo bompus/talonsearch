@@ -1,4 +1,4 @@
-use crate::codec::{cold_zstd_level_from_env, read_varint, write_varint};
+use crate::codec::{read_varint, write_varint, COLD_ZSTD_LEVEL};
 use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
 use std::cmp::Ordering;
 use std::io;
@@ -529,8 +529,7 @@ impl CompactDict {
             }
         }
 
-        let level = cold_zstd_level_from_env();
-        zstd::encode_all(raw.as_slice(), level)
+        zstd::encode_all(raw.as_slice(), COLD_ZSTD_LEVEL)
     }
 
     pub fn deserialize_zstd(bytes: &[u8]) -> io::Result<Self> {

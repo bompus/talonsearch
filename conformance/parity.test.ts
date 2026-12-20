@@ -4,14 +4,6 @@ import os from "node:os";
 import path from "node:path";
 import { TalonNativeIndex } from "../packages/talonsearch/src/native.ts";
 
-const REPO_ROOT = path.resolve(import.meta.dir, "..");
-const LIB_PATH = path.join(
-  REPO_ROOT,
-  process.platform === "darwin"
-    ? "target/release/libtalonsearch_ffi.dylib"
-    : "target/release/libtalonsearch_ffi.so",
-);
-
 describe("TalonSearch conformance suite", () => {
   test("stemming toggle, title-weighted proximity, infix, fuzzy, ACL, facets, and snippets", () => {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "talon_conf_"));
@@ -52,7 +44,7 @@ describe("TalonSearch conformance suite", () => {
       fs.writeFileSync(jsonl, `${docs.map((d) => JSON.stringify(d)).join("\n")}\n`);
 
       // 1. Stemmed content index
-      const eng = TalonNativeIndex.buildAndOpen(LIB_PATH, jsonl, path.join(tmp, "stemmed"), {
+      const eng = TalonNativeIndex.buildAndOpen(jsonl, path.join(tmp, "stemmed"), {
         schema: { stemmer: "english", min_infix_len: 2 },
         threads: 2,
       });
@@ -96,7 +88,7 @@ describe("TalonSearch conformance suite", () => {
       }
 
       // 2. Non-stemmed exact index (`stemmer: "none"`)
-      const exact = TalonNativeIndex.buildAndOpen(LIB_PATH, jsonl, path.join(tmp, "exact"), {
+      const exact = TalonNativeIndex.buildAndOpen(jsonl, path.join(tmp, "exact"), {
         schema: { stemmer: "none", min_infix_len: 2 },
         threads: 2,
       });

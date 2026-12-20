@@ -2,16 +2,14 @@
 
 ## Transports & Deployment Patterns
 
-TalonSearch exposes one consistent typed API across three transports:
+TalonSearch exposes one consistent typed API across two transports and three deployment modes:
 
 1. **Universal HTTP / Unix Domain Socket (`TalonHttpClient`, zero native deps):**
-   Connects to `talonsearchd` via standard `fetch` (`http://127.0.0.1:7700` or `{ baseUrl: "http://localhost", unix: "/run/talonsearch.sock" }` on Bun). Works from Node.js, Bun, Deno, browsers, Edge workers, Python, PHP, Go, and `curl`.
-2. **Ultra-low-latency native FFI (`TalonNativeIndex` via `bun:ffi`):**
-   Loads `libtalonsearch_ffi` in-process for ~2–6 µs searches with zero network or HTTP framing overhead.
+   Connects to `talonsearchd` via standard `fetch` (`http://127.0.0.1:7700` or `{ baseUrl: "http://localhost", unix: "/run/talonsearch.sock" }` on Bun). Works from Node.js >=22.12, Bun, Deno, browsers, Edge workers, Python, PHP, Go, and `curl`.
+2. **Embedded native FFI (`TalonNativeIndex` via `talonsearch/native`):**
+   Auto-resolves precompiled `@talonsearch/<os>-<arch>` binaries (or `TALONSEARCH_LIB_PATH` / local `target/release/`) and executes standard queries over the zero-JSON binary fast path (`talon_search_fast`).
 3. **Hybrid single-writer / multi-reader live sync (`openReadOnlyLive` + `state.shm`):**
-   Run one writer (`talonsearchd` or a dedicated `talonsearch-pg-cdc` worker) owning writes, `l0.wal`, and compactions. Co-located application workers open the same directory with `TalonNativeIndex.openReadOnlyLive(...)` — sharing the OS page cache with zero duplicate RAM and checking `state.shm` in ~1 ns per query to auto-tail new WAL writes or swap compacted segments atomically.
-4. **Persistent line-framed IPC (`TalonIpcClient`):**
-   Connects to `talonsearchd --ipc-unix` or `--ipc-addr` over a persistent socket when multiple processes share one daemon without HTTP header overhead.
+   Run one writer (`talonsearchd` or `talonsearch-pg-cdc`) owning writes, `l0.wal`, and compactions. Co-located application workers open the same directory with `TalonNativeIndex.openReadOnlyLive("./data/articles")` — sharing the OS page cache with zero duplicate RAM and checking `state.shm` in ~1 ns per query to auto-tail new WAL writes or swap compacted segments atomically.
 
 ## Per-Index Schema (`IndexSchema`)
 
@@ -39,20 +37,31 @@ Each index persists its configuration in `schema.json`:
 - Substring infix (2/3-gram dictionary index): `@(title,code) *ueen*`
 - Bounded Damerau-Levenshtein fuzzy typo search: `reimbursment~1`
 
-## Bun / Elysia Integration
+## Bun / Elysia Example
 
 ```ts
-import { TalonNativeIndex } from "talonsearch";
-import { registerTalonRoutes } from "talonsearch/elysia";
+import { Elysia } from "elysia";
+import { TalonNativeIndex } from "talonsearch/native";
 
-const reader = TalonNativeIndex.openReadOnlyLive(libPath, "./data/articles");
-registerTalonRoutes(app, reader, "/api/search");
+const reader = TalonNativeIndex.openReadOnlyLive("./data/articles");
+const app = new Elysia().get("/api/search", ({ query }) =>
+  reader.search(query.q ?? "", { limit: Number(query.limit ?? 20) }),
+);
 ```
 
 ## PostgreSQL `pgoutput` Logical-Replication CDC
 
-`crates/talonsearch-pg-cdc` decodes PostgreSQL `pgoutput` v1 binary WAL frames (`Begin`, `Relation`, `Insert`, `Update`, `Delete`, `Commit`, `Truncate`), maps table columns via `TableMapping` into `TalonEngine::upsert_live` / `delete_live`, and atomically persists `lsn.checkpoint` on every `Commit`.
+`talonsearch-pg-cdc` speaks the PostgreSQL v3 logical-replication wire protocol (`replication=database`, `pgoutput` v1 binary protocol, `SCRAM-SHA-256` auth, and `rustls` TLS) with zero external drivers:
 
 1. Enable `wal_level = logical` in PostgreSQL.
 2. Create a publication: `CREATE PUBLICATION talon_pub FOR TABLE public.articles;`
-3. Map table columns with `TableMapping` and feed incoming `XLogData` payloads into `CdcProcessor::apply_raw_message`.
+3. Write a JSON `TableMapping` mapping table columns to TalonSearch fields.
+4. Run with `--create-slot --backfill` on first launch to stream a snapshot-consistent `COPY ... TO STDOUT` backfill before seamlessly switching to live WAL streaming and crash-safe `lsn.checkpoint` resume:
+
+```bash
+PGPASSWORD=... ./target/release/talonsearch-pg-cdc \
+  --host 127.0.0.1 --port 5432 --user cdc_user --database app \
+  --sslmode prefer --slot talon_slot --publication talon_pub \
+  --create-slot --backfill \
+  --index-dir ./data/articles --mapping ./mapping.json
+```

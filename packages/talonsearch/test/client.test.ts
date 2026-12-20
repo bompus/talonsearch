@@ -3,45 +3,26 @@ import { spawn, type ChildProcess } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { registerTalonRoutes } from "../src/elysia.ts";
 import { TalonHttpClient } from "../src/http.ts";
-import { TalonIpcClient } from "../src/ipc.ts";
 import { TalonNativeIndex } from "../src/native.ts";
 
 const REPO_ROOT = path.resolve(import.meta.dir, "../../..");
 const DAEMON_BIN = path.join(REPO_ROOT, "target/release/talonsearchd");
-const LIB_PATH = path.join(
-  REPO_ROOT,
-  process.platform === "darwin"
-    ? "target/release/libtalonsearch_ffi.dylib"
-    : "target/release/libtalonsearch_ffi.so",
-);
 
 let tmpDir = "";
 let daemon: ChildProcess | null = null;
 let httpPort = 0;
 let httpUnix = "";
-let ipcUnix = "";
 
 async function startDaemon(): Promise<void> {
   tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "talon_ts_test_"));
   httpPort = 18700 + (process.pid % 1000);
   httpUnix = path.join(tmpDir, "http.sock");
-  ipcUnix = path.join(tmpDir, "ipc.sock");
   const dataDir = path.join(tmpDir, "data");
 
   daemon = spawn(
     DAEMON_BIN,
-    [
-      "--data-dir",
-      dataDir,
-      "--http",
-      `127.0.0.1:${httpPort}`,
-      "--http-unix",
-      httpUnix,
-      "--ipc-unix",
-      ipcUnix,
-    ],
+    ["--data-dir", dataDir, "--http", `127.0.0.1:${httpPort}`, "--http-unix", httpUnix],
     { stdio: ["ignore", "pipe", "pipe"] },
   );
 
@@ -75,7 +56,7 @@ describe("talonsearch client transports + hybrid state.shm sync", () => {
     }
   });
 
-  test("HTTP TCP, HTTP Unix socket, persistent IPC, and hybrid read_only_live native sync", async () => {
+  test("HTTP TCP, HTTP Unix socket, and zero-JSON hybrid read_only_live native sync", async () => {
     const http = new TalonHttpClient({ baseUrl: `http://127.0.0.1:${httpPort}` });
     const httpUds = new TalonHttpClient({ baseUrl: "http://localhost", unix: httpUnix });
 
@@ -90,13 +71,12 @@ describe("talonsearch client transports + hybrid state.shm sync", () => {
       },
     });
 
-    // Hybrid zero-IPC native reader opens the daemon's exact index directory via state.shm!
+    // Hybrid zero-IPC native reader auto-resolves libtalonsearch_ffi and syncs via state.shm!
     const indexDir = path.join(tmpDir, "data/articles");
-    const liveReader = TalonNativeIndex.openReadOnlyLive(LIB_PATH, indexDir);
-    const ipc = await TalonIpcClient.connect({ path: ipcUnix });
+    const liveReader = TalonNativeIndex.openReadOnlyLive(indexDir);
 
     try {
-      // 1. Upsert batch via HTTP TCP
+      // 1. Batch upsert via HTTP TCP
       const up = await http.upsert("articles", [
         {
           id: 1,
@@ -121,20 +101,24 @@ describe("talonsearch client transports + hybrid state.shm sync", () => {
       ]);
       expect(up.count).toBe(2);
 
-      // 2. Hybrid native reader sees live HTTP writes immediately with zero IPC!
-      const nativeHit = liveReader.search("family | leave");
+      // 2. Hybrid native reader sees live HTTP writes immediately via zero-JSON talon_search_fast!
+      const nativeHit = liveReader.search("family | leave", {
+        filter: { tenant_id: 7, status: "active", year_min: 2024 },
+        need_exact_total: true,
+      });
       expect(nativeHit.hits.length).toBe(1);
       expect(nativeHit.hits[0]?.id).toBe(1);
+      expect(nativeHit.total_hits).toBe(1);
 
       // 3. Synonym match over HTTP Unix Domain Socket
       const udsHit = await httpUds.search("articles", "writeup");
       expect(udsHit.hits.length).toBe(1);
       expect(udsHit.hits[0]?.id).toBe(2);
 
-      // 4. Infix match over persistent IPC socket
-      const ipcHit = await ipc.search("articles", "@(title,code) *ueen*");
-      expect(ipcHit.hits.length).toBe(1);
-      expect(ipcHit.hits[0]?.id).toBe(2);
+      // 4. Infix match via zero-JSON native reader
+      const infixHit = liveReader.search("@(title,code) *ueen*");
+      expect(infixHit.hits.length).toBe(1);
+      expect(infixHit.hits[0]?.id).toBe(2);
 
       // 5. Compact via HTTP -> live native reader atomically swaps to seg_2 via state.shm!
       const comp = await http.compact("articles");
@@ -145,38 +129,8 @@ describe("talonsearch client transports + hybrid state.shm sync", () => {
       // 6. Delete via HTTP -> live native reader immediately stops returning doc 2!
       await http.delete("articles", 2);
       expect(liveReader.search("disciplinary").hits.length).toBe(0);
-
-      // 7. Elysia route helper smoke test (structural typing, zero runtime elysia dependency)
-      const routes = new Map<
-        string,
-        (ctx: { query: Record<string, string | undefined> }) => unknown
-      >();
-      const postRoutes = new Map<string, (ctx: { body: unknown }) => unknown>();
-      const fakeElysia = {
-        get(
-          route: string,
-          handler: (ctx: { query: Record<string, string | undefined> }) => unknown,
-        ) {
-          routes.set(`GET ${route}`, handler);
-          return fakeElysia;
-        },
-        post(route: string, handler: (ctx: { body: unknown }) => unknown) {
-          postRoutes.set(`POST ${route}`, handler);
-          return fakeElysia;
-        },
-      };
-      registerTalonRoutes(fakeElysia, liveReader, "/api/search");
-      const handler = routes.get("GET /api/search");
-      expect(handler).toBeDefined();
-      const elysiaRes = (await handler?.({ query: { q: "leave", tenant_id: "7" } })) as {
-        hits: { id: number }[];
-      };
-      expect(elysiaRes.hits[0]?.id).toBe(1);
-      const postHandler = postRoutes.get("POST /api/search/documents");
-      expect(postHandler).toBeDefined();
     } finally {
       liveReader.close();
-      ipc.close();
     }
   });
 });

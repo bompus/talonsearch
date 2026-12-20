@@ -1,7 +1,7 @@
 pub mod pgoutput;
 pub mod wire;
 
-use crate::pgoutput::{decode_pgoutput, format_lsn, parse_lsn, ColumnDef, PgOutputMsg, TupleValue};
+use crate::pgoutput::{decode_pgoutput, format_lsn, parse_lsn, PgOutputMsg, TupleValue};
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -32,10 +32,17 @@ pub struct TableMapping {
     pub year_col: Option<String>,
 }
 
-#[derive(Debug, Clone)]
-struct RelationMeta {
-    qualified_name: String,
-    columns: Vec<ColumnDef>,
+/// Pre-resolved O(1) column indices for a mapped PostgreSQL relation.
+#[derive(Debug, Clone, Copy)]
+struct ResolvedRelation {
+    id: usize,
+    title: usize,
+    code: Option<usize>,
+    body: Option<usize>,
+    tenant_id: Option<usize>,
+    category: Option<usize>,
+    status: Option<usize>,
+    year: Option<usize>,
 }
 
 #[derive(Debug, Default)]
@@ -44,6 +51,7 @@ pub struct CdcStats {
     pub updates: u64,
     pub deletes: u64,
     pub commits: u64,
+    pub backfilled: u64,
     pub last_lsn: u64,
 }
 
@@ -53,7 +61,8 @@ pub struct CdcStats {
 pub struct CdcProcessor {
     engine: Arc<TalonEngine>,
     mappings: FxHashMap<String, TableMapping>,
-    relations: FxHashMap<u32, RelationMeta>,
+    mapping_list: Vec<TableMapping>,
+    relations: FxHashMap<u32, ResolvedRelation>,
     checkpoint_path: Option<PathBuf>,
     pub stats: CdcStats,
 }
@@ -65,9 +74,8 @@ impl CdcProcessor {
         checkpoint_path: Option<PathBuf>,
     ) -> io::Result<Self> {
         let mut map = FxHashMap::default();
-        for m in mappings {
-            let key = format!("{}.{}", m.schema, m.table);
-            map.insert(key, m);
+        for m in &mappings {
+            map.insert(format!("{}.{}", m.schema, m.table), m.clone());
         }
         let last_lsn = if let Some(ref p) = checkpoint_path {
             if p.exists() {
@@ -81,14 +89,33 @@ impl CdcProcessor {
         Ok(Self {
             engine,
             mappings: map,
+            mapping_list: mappings,
             relations: FxHashMap::default(),
             checkpoint_path,
             stats: CdcStats { last_lsn, ..CdcStats::default() },
         })
     }
 
-    pub fn last_lsn(&self) -> u64 {
+    pub const fn last_lsn(&self) -> u64 {
         self.stats.last_lsn
+    }
+
+    pub fn engine(&self) -> &Arc<TalonEngine> {
+        &self.engine
+    }
+
+    pub fn mappings(&self) -> &[TableMapping] {
+        &self.mapping_list
+    }
+
+    pub fn record_checkpoint(&mut self, lsn: u64) -> io::Result<()> {
+        if lsn > self.stats.last_lsn {
+            self.stats.last_lsn = lsn;
+            if let Some(ref p) = self.checkpoint_path {
+                write_lsn_atomic(p, lsn)?;
+            }
+        }
+        Ok(())
     }
 
     /// Process one raw `pgoutput` binary message payload.
@@ -101,8 +128,25 @@ impl CdcProcessor {
     pub fn apply_message(&mut self, msg: PgOutputMsg) -> io::Result<()> {
         match msg {
             PgOutputMsg::Relation { rel_id, namespace, name, columns, .. } => {
-                let qualified_name = format!("{namespace}.{name}");
-                self.relations.insert(rel_id, RelationMeta { qualified_name, columns });
+                let key = format!("{namespace}.{name}");
+                if let Some(map) = self.mappings.get(&key) {
+                    let find = |col: &str| columns.iter().position(|c| c.name == col);
+                    if let (Some(id), Some(title)) = (find(&map.id_col), find(&map.title_col)) {
+                        self.relations.insert(
+                            rel_id,
+                            ResolvedRelation {
+                                id,
+                                title,
+                                code: map.code_col.as_deref().and_then(find),
+                                body: map.body_col.as_deref().and_then(find),
+                                tenant_id: map.tenant_id_col.as_deref().and_then(find),
+                                category: map.category_col.as_deref().and_then(find),
+                                status: map.status_col.as_deref().and_then(find),
+                                year: map.year_col.as_deref().and_then(find),
+                            },
+                        );
+                    }
+                }
             }
             PgOutputMsg::Insert { rel_id, tuple } => {
                 if let Some(doc) = self.tuple_to_doc(rel_id, &tuple) {
@@ -111,7 +155,6 @@ impl CdcProcessor {
                 }
             }
             PgOutputMsg::Update { rel_id, old_tuple, new_tuple } => {
-                // If primary key changed, delete old key first
                 if let Some(ref old) = old_tuple {
                     if let (Some(old_id), Some(new_id)) =
                         (self.extract_id(rel_id, old), self.extract_id(rel_id, &new_tuple))
@@ -134,12 +177,7 @@ impl CdcProcessor {
             }
             PgOutputMsg::Commit { end_lsn, .. } => {
                 self.stats.commits += 1;
-                if end_lsn > self.stats.last_lsn {
-                    self.stats.last_lsn = end_lsn;
-                    if let Some(ref p) = self.checkpoint_path {
-                        write_lsn_atomic(p, end_lsn)?;
-                    }
-                }
+                self.record_checkpoint(end_lsn)?;
             }
             PgOutputMsg::Begin { .. } | PgOutputMsg::Truncate { .. } | PgOutputMsg::Other(_) => {}
         }
@@ -148,9 +186,7 @@ impl CdcProcessor {
 
     fn extract_id(&self, rel_id: u32, tuple: &[TupleValue]) -> Option<u64> {
         let rel = self.relations.get(&rel_id)?;
-        let map = self.mappings.get(&rel.qualified_name)?;
-        let idx = rel.columns.iter().position(|c| c.name == map.id_col)?;
-        match tuple.get(idx)? {
+        match tuple.get(rel.id)? {
             TupleValue::Text(s) => s.parse::<u64>().ok(),
             _ => None,
         }
@@ -158,29 +194,20 @@ impl CdcProcessor {
 
     fn tuple_to_doc(&self, rel_id: u32, tuple: &[TupleValue]) -> Option<DocInput> {
         let rel = self.relations.get(&rel_id)?;
-        let map = self.mappings.get(&rel.qualified_name)?;
-        let col_str = |col_name: &str| -> String {
-            rel.columns
-                .iter()
-                .position(|c| c.name == col_name)
-                .and_then(|i| tuple.get(i))
-                .and_then(|v| match v {
-                    TupleValue::Text(s) => Some(s.clone()),
-                    TupleValue::Null | TupleValue::UnchangedToast => None,
-                })
-                .unwrap_or_default()
+        let text_at = |idx: usize| -> String {
+            match tuple.get(idx) {
+                Some(TupleValue::Text(s)) => s.clone(),
+                _ => String::new(),
+            }
         };
-
-        let id = col_str(&map.id_col).parse::<u64>().ok()?;
-        let title = col_str(&map.title_col);
-        let code = map.code_col.as_deref().map_or_else(String::new, col_str);
-        let body = map.body_col.as_deref().map_or_else(String::new, col_str);
-        let tenant_id =
-            map.tenant_id_col.as_deref().and_then(|c| col_str(c).parse::<u32>().ok()).unwrap_or(0);
-        let category = map.category_col.as_deref().map_or_else(String::new, col_str);
-        let status = map.status_col.as_deref().map_or_else(String::new, col_str);
-        let year =
-            map.year_col.as_deref().and_then(|c| col_str(c).parse::<u32>().ok()).unwrap_or(0);
+        let id = text_at(rel.id).parse::<u64>().ok()?;
+        let title = text_at(rel.title);
+        let code = rel.code.map_or_else(String::new, text_at);
+        let body = rel.body.map_or_else(String::new, text_at);
+        let tenant_id = rel.tenant_id.and_then(|i| text_at(i).parse::<u32>().ok()).unwrap_or(0);
+        let category = rel.category.map_or_else(String::new, text_at);
+        let status = rel.status.map_or_else(String::new, text_at);
+        let year = rel.year.and_then(|i| text_at(i).parse::<u32>().ok()).unwrap_or(0);
 
         Some(DocInput { id, tenant_id, category, status, year, code, title, body })
     }
@@ -242,23 +269,21 @@ mod tests {
         let mut proc =
             CdcProcessor::new(Arc::clone(&engine), vec![mapping], Some(ckpt.clone())).unwrap();
 
-        // 1. Relation ('R') binary frame for public.articles (rel_id = 16384)
         let mut rel = vec![b'R'];
         rel.extend_from_slice(&16384u32.to_be_bytes());
         encode_cstr(&mut rel, "public");
         encode_cstr(&mut rel, "articles");
-        rel.push(b'd'); // default replica identity
+        rel.push(b'd');
         let cols = ["id", "title", "slug", "body", "tenant_id", "category", "status", "year"];
         rel.extend_from_slice(&(cols.len() as u16).to_be_bytes());
         for col in cols {
             rel.push(0);
             encode_cstr(&mut rel, col);
-            rel.extend_from_slice(&25u32.to_be_bytes()); // text OID
+            rel.extend_from_slice(&25u32.to_be_bytes());
             rel.extend_from_slice(&(-1i32).to_be_bytes());
         }
         proc.apply_raw_message(&rel).unwrap();
 
-        // 2. Insert ('I') binary frame
         let mut ins = vec![b'I'];
         ins.extend_from_slice(&16384u32.to_be_bytes());
         ins.push(b'N');
@@ -279,7 +304,6 @@ mod tests {
         );
         proc.apply_raw_message(&ins).unwrap();
 
-        // 3. Commit ('C') binary frame with end_lsn = 0/16B3748
         let target_lsn = parse_lsn("0/16B3748").unwrap();
         let mut commit = vec![b'C', 0u8];
         commit.extend_from_slice(&target_lsn.to_be_bytes());
@@ -287,14 +311,12 @@ mod tests {
         commit.extend_from_slice(&0i64.to_be_bytes());
         proc.apply_raw_message(&commit).unwrap();
 
-        // Live read_only_live reader MUST see doc 42 immediately via state.shm!
         let r1 = reader.search_parsed("replication", 5);
         assert_eq!(r1.hits.len(), 1);
         assert_eq!(r1.hits[0].id, 42);
         assert_eq!(proc.last_lsn(), target_lsn);
         assert_eq!(fs::read_to_string(&ckpt).unwrap(), "0/16B3748");
 
-        // 4. Update ('U') binary frame changing title & body
         let mut upd = vec![b'U'];
         upd.extend_from_slice(&16384u32.to_be_bytes());
         upd.push(b'N');
@@ -315,7 +337,6 @@ mod tests {
         assert_eq!(reader.search_parsed("dictionary", 5).hits[0].id, 42);
         assert!(reader.search_parsed("freshness", 5).hits.is_empty());
 
-        // 5. Delete ('D') binary frame removing doc 42
         let mut del = vec![b'D'];
         del.extend_from_slice(&16384u32.to_be_bytes());
         del.push(b'K');

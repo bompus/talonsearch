@@ -7,6 +7,7 @@ use zstd::dict::{DecoderDictionary, EncoderDictionary};
 pub const BLOCK_LEN: usize = BitPacker4x::BLOCK_LEN; // 128
 pub const BLOCK_HEADER_BYTES: usize = 32;
 pub const VARINT_MODE: u8 = 255;
+pub const COLD_ZSTD_LEVEL: i32 = 9;
 
 /// Top 2 bits of `BlockHeader::pos_byte_len` tag the position block encoding.
 pub const POS_TAG_SHIFT: u32 = 30;
@@ -14,39 +15,11 @@ pub const POS_LEN_MASK: u32 = (1u32 << POS_TAG_SHIFT) - 1;
 pub const POS_TAG_RAW: u32 = 0 << POS_TAG_SHIFT;
 pub const POS_TAG_ZSTD: u32 = 1 << POS_TAG_SHIFT;
 pub const POS_TAG_ZSTD_DICT: u32 = 2 << POS_TAG_SHIFT;
-pub const POS_TAG_BP128: u32 = 3 << POS_TAG_SHIFT;
 
 pub const BM25_K1: f32 = 1.2;
 pub const B_TITLE: f32 = 0.50;
 pub const B_CODE: f32 = 0.30;
 pub const B_BODY: f32 = 0.75;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PosCodecMode {
-    /// Zstd level 1 per 128-doc position block (reused thread-local ZSTD_DCtx).
-    Zstd1,
-    /// Zstd level 3 with trained 32 KiB segment position dictionary (default; smallest & fast).
-    ZstdDict3,
-    /// Pure SIMD-BP128 packed position deltas + varint doc counts (zero zstd on positions).
-    Bp128,
-}
-
-impl PosCodecMode {
-    pub fn from_env() -> Self {
-        match std::env::var("TALON_POS_CODEC").ok().as_deref() {
-            Some("zstd1") => Self::Zstd1,
-            Some("bp128" | "simd") => Self::Bp128,
-            _ => Self::ZstdDict3,
-        }
-    }
-}
-
-pub fn cold_zstd_level_from_env() -> i32 {
-    std::env::var("TALON_COLD_ZSTD_LEVEL")
-        .ok()
-        .and_then(|s| s.parse::<i32>().ok())
-        .map_or(9, |l| l.clamp(1, 19))
-}
 
 thread_local! {
     static ZSTD_DCTX: RefCell<zstd::zstd_safe::DCtx<'static>> =
@@ -82,11 +55,10 @@ pub fn zstd_decompress_into(
         if out.capacity() < bigger {
             out.reserve(bigger - out.len());
         }
-        let res2 = match ddict {
-            Some(dd) => dctx.decompress_using_ddict(out, src, dd.as_ddict()),
-            None => dctx.decompress(out, src),
-        };
-        res2.is_ok()
+        match ddict {
+            Some(dd) => dctx.decompress_using_ddict(out, src, dd.as_ddict()).is_ok(),
+            None => dctx.decompress(out, src).is_ok(),
+        }
     })
 }
 
@@ -168,7 +140,7 @@ pub fn pack_bm25f_tf(
     (q << 1) | in_title_code
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Default, Clone, Copy)]
 pub struct BlockHeader {
     pub first_doc: u32,
     pub last_doc: u32,
@@ -211,6 +183,21 @@ impl BlockHeader {
             pos_offset: u64::from_le_bytes(buf[20..28].try_into().unwrap()),
             pos_byte_len: u32::from_le_bytes(buf[28..32].try_into().unwrap()),
         }
+    }
+
+    /// Adds `pos_delta` to the serialized `pos_offset` at `block_start` and returns total block bytes.
+    #[inline]
+    pub fn patch_pos_offset(buf: &mut [u8], block_start: usize, pos_delta: u64) -> usize {
+        let doc_len =
+            u16::from_le_bytes(buf[block_start + 16..block_start + 18].try_into().unwrap())
+                as usize;
+        let tf_len = u16::from_le_bytes(buf[block_start + 18..block_start + 20].try_into().unwrap())
+            as usize;
+        let old_pos =
+            u64::from_le_bytes(buf[block_start + 20..block_start + 28].try_into().unwrap());
+        buf[block_start + 20..block_start + 28]
+            .copy_from_slice(&(old_pos + pos_delta).to_le_bytes());
+        BLOCK_HEADER_BYTES + doc_len + tf_len
     }
 
     #[inline]
@@ -256,143 +243,57 @@ pub fn encode_raw_pos_block(pos_ranges: &[(u32, u32)], pos_arena: &[u32], out: &
     }
 }
 
-fn encode_bp128_pos_block(
-    bp: BitPacker4x,
-    pos_ranges: &[(u32, u32)],
-    pos_arena: &[u32],
-    deltas_scratch: &mut Vec<u32>,
-    out: &mut Vec<u8>,
-) {
-    out.clear();
-    deltas_scratch.clear();
-    out.push(pos_ranges.len() as u8);
-    for &(pstart, plen) in pos_ranges {
-        write_varint(plen, out);
-        let slice = &pos_arena[pstart as usize..(pstart + plen) as usize];
-        let mut prev = 0u32;
-        for &p in slice {
-            deltas_scratch.push(p - prev);
-            prev = p;
-        }
-    }
-    let total_pos = deltas_scratch.len();
-    write_varint(total_pos as u32, out);
-
-    let mut comp_buf = [0u8; 4 * BLOCK_LEN];
-    let mut i = 0usize;
-    while i + BLOCK_LEN <= total_pos {
-        let chunk = &deltas_scratch[i..i + BLOCK_LEN];
-        let bits = bp.num_bits(chunk);
-        out.push(bits);
-        if bits > 0 {
-            let written = bp.compress(chunk, &mut comp_buf, bits);
-            out.extend_from_slice(&comp_buf[..written]);
-        }
-        i += BLOCK_LEN;
-    }
-    while i < total_pos {
-        write_varint(deltas_scratch[i], out);
-        i += 1;
-    }
-}
-
-/// Reusable encoder state per shard thread for position blocks.
+/// Reusable encoder state per shard thread for `ZstdDict3` position blocks (window capped at 16 KiB).
 pub struct PosBlockEncoder<'a> {
-    mode: PosCodecMode,
     cctx: zstd::zstd_safe::CCtx<'static>,
     cdict: Option<&'a EncoderDictionary<'static>>,
     comp_scratch: Vec<u8>,
-    deltas_scratch: Vec<u32>,
 }
 
 impl fmt::Debug for PosBlockEncoder<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("PosBlockEncoder").field("mode", &self.mode).finish_non_exhaustive()
+        f.debug_struct("PosBlockEncoder").finish_non_exhaustive()
     }
 }
 
 impl<'a> PosBlockEncoder<'a> {
-    pub fn new(mode: PosCodecMode, cdict: Option<&'a EncoderDictionary<'static>>) -> Self {
+    pub fn new(cdict: Option<&'a EncoderDictionary<'static>>) -> Self {
         let mut cctx = zstd::zstd_safe::CCtx::create();
-        let level = match mode {
-            PosCodecMode::Zstd1 | PosCodecMode::Bp128 => 1,
-            PosCodecMode::ZstdDict3 => 3,
-        };
-        let _ = cctx.set_parameter(zstd::zstd_safe::CParameter::CompressionLevel(level));
-        Self {
-            mode,
-            cctx,
-            cdict,
-            comp_scratch: Vec::with_capacity(4096),
-            deltas_scratch: Vec::with_capacity(512),
-        }
+        let _ = cctx.set_parameter(zstd::zstd_safe::CParameter::CompressionLevel(3));
+        let _ = cctx.set_parameter(zstd::zstd_safe::CParameter::WindowLog(14));
+        Self { cctx, cdict, comp_scratch: Vec::with_capacity(4096) }
     }
 
     pub fn encode_block(
         &mut self,
-        bp: BitPacker4x,
         pos_ranges: &[(u32, u32)],
         pos_arena: &[u32],
         raw_pos_block: &mut Vec<u8>,
         positions_out: &mut Vec<u8>,
     ) -> u32 {
-        match self.mode {
-            PosCodecMode::Bp128 => {
-                encode_bp128_pos_block(
-                    bp,
-                    pos_ranges,
-                    pos_arena,
-                    &mut self.deltas_scratch,
+        encode_raw_pos_block(pos_ranges, pos_arena, raw_pos_block);
+        if raw_pos_block.len() >= 48 {
+            self.comp_scratch.clear();
+            let bound = zstd::zstd_safe::compress_bound(raw_pos_block.len());
+            if self.comp_scratch.capacity() < bound {
+                self.comp_scratch.reserve(bound - self.comp_scratch.len());
+            }
+            let res = match self.cdict {
+                Some(cd) => self.cctx.compress_using_cdict(
+                    &mut self.comp_scratch,
                     raw_pos_block,
-                );
-                positions_out.extend_from_slice(raw_pos_block);
-                (raw_pos_block.len() as u32) | POS_TAG_BP128
-            }
-            PosCodecMode::Zstd1 => {
-                encode_raw_pos_block(pos_ranges, pos_arena, raw_pos_block);
-                if raw_pos_block.len() >= 64 {
-                    self.comp_scratch.clear();
-                    let bound = zstd::zstd_safe::compress_bound(raw_pos_block.len());
-                    if self.comp_scratch.capacity() < bound {
-                        self.comp_scratch.reserve(bound - self.comp_scratch.len());
-                    }
-                    if self.cctx.compress2(&mut self.comp_scratch, raw_pos_block).is_ok()
-                        && self.comp_scratch.len() + 8 < raw_pos_block.len()
-                    {
-                        positions_out.extend_from_slice(&self.comp_scratch);
-                        return (self.comp_scratch.len() as u32) | POS_TAG_ZSTD;
-                    }
-                }
-                positions_out.extend_from_slice(raw_pos_block);
-                (raw_pos_block.len() as u32) | POS_TAG_RAW
-            }
-            PosCodecMode::ZstdDict3 => {
-                encode_raw_pos_block(pos_ranges, pos_arena, raw_pos_block);
-                if raw_pos_block.len() >= 48 {
-                    self.comp_scratch.clear();
-                    let bound = zstd::zstd_safe::compress_bound(raw_pos_block.len());
-                    if self.comp_scratch.capacity() < bound {
-                        self.comp_scratch.reserve(bound - self.comp_scratch.len());
-                    }
-                    let res = match self.cdict {
-                        Some(cd) => self.cctx.compress_using_cdict(
-                            &mut self.comp_scratch,
-                            raw_pos_block,
-                            cd.as_cdict(),
-                        ),
-                        None => self.cctx.compress2(&mut self.comp_scratch, raw_pos_block),
-                    };
-                    if res.is_ok() && self.comp_scratch.len() + 6 < raw_pos_block.len() {
-                        positions_out.extend_from_slice(&self.comp_scratch);
-                        let tag =
-                            if self.cdict.is_some() { POS_TAG_ZSTD_DICT } else { POS_TAG_ZSTD };
-                        return (self.comp_scratch.len() as u32) | tag;
-                    }
-                }
-                positions_out.extend_from_slice(raw_pos_block);
-                (raw_pos_block.len() as u32) | POS_TAG_RAW
+                    cd.as_cdict(),
+                ),
+                None => self.cctx.compress2(&mut self.comp_scratch, raw_pos_block),
+            };
+            if res.is_ok() && self.comp_scratch.len() + 6 < raw_pos_block.len() {
+                positions_out.extend_from_slice(&self.comp_scratch);
+                let tag = if self.cdict.is_some() { POS_TAG_ZSTD_DICT } else { POS_TAG_ZSTD };
+                return (self.comp_scratch.len() as u32) | tag;
             }
         }
+        positions_out.extend_from_slice(raw_pos_block);
+        (raw_pos_block.len() as u32) | POS_TAG_RAW
     }
 }
 
@@ -436,7 +337,6 @@ pub fn encode_posting_list_flat(
 
         let pos_offset = pos_base_offset + positions_out.len() as u64;
         let pos_byte_len = pos_encoder.encode_block(
-            bp,
             &pos_ranges[idx..idx + cnt],
             pos_arena,
             &mut raw_pos_block,
@@ -539,78 +439,32 @@ pub fn decode_block_tfs(
     }
 }
 
+/// Decoded position block with O(1) per-document byte-offset index (`doc_offsets`).
 #[derive(Debug)]
 pub struct DecodedPosBlock {
-    pub is_bp128: bool,
     pub raw_varint: Vec<u8>,
-    pub bp_counts: [u32; BLOCK_LEN],
-    pub bp_offsets: [u32; BLOCK_LEN],
-    pub bp_deltas: Vec<u32>,
+    pub doc_offsets: [u32; BLOCK_LEN],
+    pub doc_count: usize,
 }
 
 impl Default for DecodedPosBlock {
     fn default() -> Self {
-        Self {
-            is_bp128: false,
-            raw_varint: Vec::new(),
-            bp_counts: [0u32; BLOCK_LEN],
-            bp_offsets: [0u32; BLOCK_LEN],
-            bp_deltas: Vec::new(),
-        }
+        Self { raw_varint: Vec::new(), doc_offsets: [0u32; BLOCK_LEN], doc_count: 0 }
     }
 }
 
 pub fn decode_block_positions(
-    bp: BitPacker4x,
     positions_mmap: &[u8],
     pos_ddict: Option<&DecoderDictionary<'static>>,
     pos_offset: u64,
     pos_byte_len: u32,
+    doc_count: usize,
     cache: &mut DecodedPosBlock,
 ) {
     let tag = pos_byte_len & !POS_LEN_MASK;
     let blen = (pos_byte_len & POS_LEN_MASK) as usize;
     let slice = &positions_mmap[pos_offset as usize..pos_offset as usize + blen];
 
-    if tag == POS_TAG_BP128 {
-        cache.is_bp128 = true;
-        cache.bp_deltas.clear();
-        if slice.is_empty() {
-            return;
-        }
-        let doc_cnt = slice[0] as usize;
-        let mut c = 1usize;
-        let mut running = 0u32;
-        for i in 0..doc_cnt {
-            let cnt = read_varint(slice, &mut c);
-            cache.bp_counts[i] = cnt;
-            cache.bp_offsets[i] = running;
-            running += cnt;
-        }
-        let total_pos = read_varint(slice, &mut c) as usize;
-        cache.bp_deltas.reserve(total_pos);
-        let mut tmp = [0u32; BLOCK_LEN];
-        let mut decoded = 0usize;
-        while decoded + BLOCK_LEN <= total_pos {
-            let bits = slice[c];
-            c += 1;
-            if bits == 0 {
-                cache.bp_deltas.resize(cache.bp_deltas.len() + BLOCK_LEN, 0);
-            } else {
-                let consumed = bp.decompress(&slice[c..], &mut tmp, bits);
-                c += consumed;
-                cache.bp_deltas.extend_from_slice(&tmp);
-            }
-            decoded += BLOCK_LEN;
-        }
-        while decoded < total_pos {
-            cache.bp_deltas.push(read_varint(slice, &mut c));
-            decoded += 1;
-        }
-        return;
-    }
-
-    cache.is_bp128 = false;
     match tag {
         POS_TAG_ZSTD => {
             zstd_decompress_into(slice, None, &mut cache.raw_varint);
@@ -623,37 +477,36 @@ pub fn decode_block_positions(
             cache.raw_varint.extend_from_slice(slice);
         }
     }
+
+    // Build O(1) per-doc byte offsets once per decoded block
+    let raw = &cache.raw_varint;
+    let n = doc_count.min(BLOCK_LEN);
+    let mut c = 0usize;
+    let mut indexed = 0usize;
+    while indexed < n && c < raw.len() {
+        cache.doc_offsets[indexed] = c as u32;
+        let count = read_varint(raw, &mut c) as usize;
+        for _ in 0..count {
+            let _ = read_varint(raw, &mut c);
+        }
+        indexed += 1;
+    }
+    cache.doc_count = indexed;
 }
 
+#[inline]
 pub fn extract_doc_positions(cache: &DecodedPosBlock, local_idx: usize, out: &mut Vec<u32>) {
     out.clear();
-    if cache.is_bp128 {
-        let start = cache.bp_offsets[local_idx] as usize;
-        let count = cache.bp_counts[local_idx] as usize;
-        out.reserve(count);
-        let mut prev = 0u32;
-        for &delta in &cache.bp_deltas[start..start + count] {
-            prev += delta;
-            out.push(prev);
-        }
+    if local_idx >= cache.doc_count {
         return;
     }
-
-    let raw_block = &cache.raw_varint;
-    let mut c = 0usize;
-    for i in 0..=local_idx {
-        let count = read_varint(raw_block, &mut c) as usize;
-        if i == local_idx {
-            out.reserve(count);
-            let mut prev = 0u32;
-            for _ in 0..count {
-                prev += read_varint(raw_block, &mut c);
-                out.push(prev);
-            }
-            return;
-        }
-        for _ in 0..count {
-            let _ = read_varint(raw_block, &mut c);
-        }
+    let raw = &cache.raw_varint;
+    let mut c = cache.doc_offsets[local_idx] as usize;
+    let count = read_varint(raw, &mut c) as usize;
+    out.reserve(count);
+    let mut prev = 0u32;
+    for _ in 0..count {
+        prev += read_varint(raw, &mut c);
+        out.push(prev);
     }
 }

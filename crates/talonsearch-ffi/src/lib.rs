@@ -2,7 +2,9 @@ use serde::{Deserialize, Serialize};
 use std::ffi::{CStr, CString};
 use std::os::raw::c_char;
 use std::path::Path;
-use talonsearch_core::doc::{DocInput, FilterSpec, SearchRequest, SearchResponse};
+use talonsearch_core::doc::{
+    DocInput, FilterSpec, ParsedSearchRequest, SearchRequest, SearchResponse,
+};
 use talonsearch_core::parser::parse_query;
 use talonsearch_core::schema::IndexSchema;
 use talonsearch_core::segment::SegmentMeta;
@@ -15,17 +17,8 @@ pub enum FfiCommand {
         request: SearchRequest,
     },
     SearchParsed {
-        query: String,
-        #[serde(default = "default_limit")]
-        limit: usize,
-        #[serde(default)]
-        filter: FilterSpec,
-        #[serde(default)]
-        need_exact_total: bool,
-        #[serde(default)]
-        need_facets: bool,
-        #[serde(default = "default_true")]
-        enable_proximity_boost: bool,
+        #[serde(flatten)]
+        req: ParsedSearchRequest,
     },
     Upsert {
         doc: DocInput,
@@ -43,12 +36,6 @@ pub enum FfiCommand {
     Stats,
 }
 
-const fn default_limit() -> usize {
-    20
-}
-const fn default_true() -> bool {
-    true
-}
 const fn default_threads() -> usize {
     4
 }
@@ -66,121 +53,85 @@ pub struct FfiResponse {
     pub error: Option<String>,
 }
 
-pub fn execute_ffi_command(engine: &TalonEngine, cmd: FfiCommand) -> FfiResponse {
-    match cmd {
-        FfiCommand::Search { request } => {
-            let resp = engine.search(&request);
-            FfiResponse { ok: true, search: Some(resp), meta: None, count: None, error: None }
-        }
-        FfiCommand::SearchParsed {
-            query,
-            limit,
-            filter,
-            need_exact_total,
-            need_facets,
-            enable_proximity_boost,
-        } => {
-            let mut req = parse_query(&query, limit);
-            req.filter = filter;
-            req.need_exact_total = need_exact_total;
-            req.need_facets = need_facets;
-            req.enable_proximity_boost = enable_proximity_boost;
-            let resp = engine.search(&req);
-            FfiResponse { ok: true, search: Some(resp), meta: None, count: None, error: None }
-        }
-        FfiCommand::Upsert { doc } => match engine.upsert_live(doc) {
-            Ok(()) => {
-                FfiResponse { ok: true, search: None, meta: None, count: Some(1), error: None }
-            }
-            Err(e) => FfiResponse {
-                ok: false,
-                search: None,
-                meta: None,
-                count: None,
-                error: Some(e.to_string()),
-            },
-        },
-        FfiCommand::UpsertBatch { docs } => {
-            let n = docs.len();
-            for d in docs {
-                if let Err(e) = engine.upsert_live(d) {
-                    return FfiResponse {
-                        ok: false,
-                        search: None,
-                        meta: None,
-                        count: None,
-                        error: Some(e.to_string()),
-                    };
-                }
-            }
-            FfiResponse { ok: true, search: None, meta: None, count: Some(n), error: None }
-        }
-        FfiCommand::Delete { id } => match engine.delete_live(id) {
-            Ok(()) => {
-                FfiResponse { ok: true, search: None, meta: None, count: Some(1), error: None }
-            }
-            Err(e) => FfiResponse {
-                ok: false,
-                search: None,
-                meta: None,
-                count: None,
-                error: Some(e.to_string()),
-            },
-        },
-        FfiCommand::Compact { threads } => match engine.compact(threads.max(1)) {
-            Ok(meta) => {
-                FfiResponse { ok: true, search: None, meta: Some(meta), count: None, error: None }
-            }
-            Err(e) => FfiResponse {
-                ok: false,
-                search: None,
-                meta: None,
-                count: None,
-                error: Some(e.to_string()),
-            },
-        },
-        FfiCommand::Stats => FfiResponse {
-            ok: true,
-            search: None,
-            meta: Some(engine.meta()),
-            count: None,
-            error: None,
-        },
+impl FfiResponse {
+    const fn ok_search(search: SearchResponse) -> Self {
+        Self { ok: true, search: Some(search), meta: None, count: None, error: None }
+    }
+    const fn ok_meta(meta: SegmentMeta) -> Self {
+        Self { ok: true, search: None, meta: Some(meta), count: None, error: None }
+    }
+    const fn ok_count(count: usize) -> Self {
+        Self { ok: true, search: None, meta: None, count: Some(count), error: None }
+    }
+    fn err(msg: impl ToString) -> Self {
+        Self { ok: false, search: None, meta: None, count: None, error: Some(msg.to_string()) }
     }
 }
 
-fn parse_optional_schema(schema_json: *const c_char) -> IndexSchema {
-    if schema_json.is_null() {
-        return IndexSchema::default();
+pub fn execute_ffi_command(engine: &TalonEngine, cmd: FfiCommand) -> FfiResponse {
+    match cmd {
+        FfiCommand::Search { request } => FfiResponse::ok_search(engine.search(&request)),
+        FfiCommand::SearchParsed { req } => {
+            FfiResponse::ok_search(engine.search(&req.into_search_request()))
+        }
+        FfiCommand::Upsert { doc } => match engine.upsert_live(doc) {
+            Ok(()) => FfiResponse::ok_count(1),
+            Err(e) => FfiResponse::err(e),
+        },
+        FfiCommand::UpsertBatch { docs } => match engine.upsert_batch_live(docs) {
+            Ok(n) => FfiResponse::ok_count(n),
+            Err(e) => FfiResponse::err(e),
+        },
+        FfiCommand::Delete { id } => match engine.delete_live(id) {
+            Ok(()) => FfiResponse::ok_count(1),
+            Err(e) => FfiResponse::err(e),
+        },
+        FfiCommand::Compact { threads } => match engine.compact(threads.max(1)) {
+            Ok(meta) => FfiResponse::ok_meta(meta),
+            Err(e) => FfiResponse::err(e),
+        },
+        FfiCommand::Stats => FfiResponse::ok_meta(engine.meta()),
     }
-    #[expect(unsafe_code, reason = "C-ABI caller supplies valid NUL-terminated UTF-8 string")]
-    let raw = unsafe { CStr::from_ptr(schema_json) }.to_string_lossy();
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return IndexSchema::default();
+}
+
+#[expect(unsafe_code, reason = "C-ABI helper converting nullable NUL-terminated UTF-8 pointer")]
+unsafe fn cstr_opt<'a>(p: *const c_char) -> Option<&'a str> {
+    if p.is_null() {
+        return None;
     }
-    serde_json::from_str(trimmed).unwrap_or_default()
+    CStr::from_ptr(p).to_str().ok().filter(|s| !s.is_empty())
+}
+
+#[expect(unsafe_code, reason = "C-ABI helper parsing optional schema JSON")]
+unsafe fn parse_optional_schema(schema_json: *const c_char) -> IndexSchema {
+    cstr_opt(schema_json)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|s| serde_json::from_str(s).ok())
+        .unwrap_or_default()
+}
+
+fn box_or_null(res: std::io::Result<TalonEngine>) -> *mut TalonEngine {
+    match res {
+        Ok(eng) => Box::into_raw(Box::new(eng)),
+        Err(_) => std::ptr::null_mut(),
+    }
 }
 
 /// Create a brand-new empty index at `index_dir`.
 ///
 /// # Safety
-/// `index_dir` must be a valid NUL-terminated UTF-8 string; `schema_json` may be null or valid NUL-terminated UTF-8.
+/// `index_dir` must be a valid NUL-terminated UTF-8 string; `schema_json` may be null or valid UTF-8.
 #[no_mangle]
 #[expect(unsafe_code, reason = "C-ABI FFI entry point")]
 pub unsafe extern "C" fn talon_create_empty(
     index_dir: *const c_char,
     schema_json: *const c_char,
 ) -> *mut TalonEngine {
-    if index_dir.is_null() {
+    let Some(dir) = cstr_opt(index_dir) else {
         return std::ptr::null_mut();
-    }
-    let dir = CStr::from_ptr(index_dir).to_string_lossy();
-    let schema = parse_optional_schema(schema_json);
-    match TalonEngine::create_empty(Path::new(dir.as_ref()), schema) {
-        Ok(eng) => Box::into_raw(Box::new(eng)),
-        Err(_) => std::ptr::null_mut(),
-    }
+    };
+    box_or_null(TalonEngine::create_empty(Path::new(dir), parse_optional_schema(schema_json)))
 }
 
 /// Build a segment from `jsonl_path` into `index_dir` and return an open read-write handle.
@@ -195,21 +146,18 @@ pub unsafe extern "C" fn talon_build_and_open(
     schema_json: *const c_char,
     threads: u32,
 ) -> *mut TalonEngine {
-    if jsonl_path.is_null() || index_dir.is_null() {
+    let (Some(jsonl), Some(dir)) = (cstr_opt(jsonl_path), cstr_opt(index_dir)) else {
         return std::ptr::null_mut();
-    }
-    let jsonl = CStr::from_ptr(jsonl_path).to_string_lossy();
-    let dir = CStr::from_ptr(index_dir).to_string_lossy();
-    let schema = parse_optional_schema(schema_json);
-    match TalonEngine::build_and_open_with_schema(
-        Path::new(jsonl.as_ref()),
-        Path::new(dir.as_ref()),
-        schema,
-        (threads as usize).max(1),
-    ) {
-        Ok((eng, _)) => Box::into_raw(Box::new(eng)),
-        Err(_) => std::ptr::null_mut(),
-    }
+    };
+    box_or_null(
+        TalonEngine::build_and_open_with_schema(
+            Path::new(jsonl),
+            Path::new(dir),
+            parse_optional_schema(schema_json),
+            (threads as usize).max(1),
+        )
+        .map(|(eng, _)| eng),
+    )
 }
 
 /// Open an existing index at `index_dir` in single-writer read-write mode.
@@ -219,14 +167,10 @@ pub unsafe extern "C" fn talon_build_and_open(
 #[no_mangle]
 #[expect(unsafe_code, reason = "C-ABI FFI entry point")]
 pub unsafe extern "C" fn talon_open(index_dir: *const c_char) -> *mut TalonEngine {
-    if index_dir.is_null() {
+    let Some(dir) = cstr_opt(index_dir) else {
         return std::ptr::null_mut();
-    }
-    let dir = CStr::from_ptr(index_dir).to_string_lossy();
-    match TalonEngine::open(Path::new(dir.as_ref())) {
-        Ok(eng) => Box::into_raw(Box::new(eng)),
-        Err(_) => std::ptr::null_mut(),
-    }
+    };
+    box_or_null(TalonEngine::open(Path::new(dir)))
 }
 
 /// Open an existing index at `index_dir` in zero-IPC `read_only_live` shared-memory mode.
@@ -236,14 +180,75 @@ pub unsafe extern "C" fn talon_open(index_dir: *const c_char) -> *mut TalonEngin
 #[no_mangle]
 #[expect(unsafe_code, reason = "C-ABI FFI entry point")]
 pub unsafe extern "C" fn talon_open_read_only_live(index_dir: *const c_char) -> *mut TalonEngine {
-    if index_dir.is_null() {
+    let Some(dir) = cstr_opt(index_dir) else {
         return std::ptr::null_mut();
+    };
+    box_or_null(TalonEngine::open_read_only_live(Path::new(dir)))
+}
+
+/// Zero-JSON binary search fast path writing top-K `(id, score)` directly into caller-owned
+/// buffers (`out_ids`, `out_scores`, `out_total`). Returns hit count written (up to `limit`).
+///
+/// Bit flags in `flags`:
+/// - bit 0 (`1`): `need_exact_total`
+/// - bit 1 (`2`): `enable_proximity_boost`
+/// - bit 2 (`4`): `has_tenant_id`
+/// - bit 3 (`8`): `has_year_min`
+/// - bit 4 (`16`): `has_year_max`
+///
+/// # Safety
+/// `handle` must be live; `query` must be valid NUL-terminated UTF-8; `status`/`category` may be null
+/// or valid NUL-terminated UTF-8; `out_ids` and `out_scores` must have capacity >= `limit`; `out_total`
+/// must be valid for writing one `u64`.
+#[no_mangle]
+#[expect(unsafe_code, reason = "zero-JSON C-ABI fast path writes directly to caller typed arrays")]
+pub unsafe extern "C" fn talon_search_fast(
+    handle: *mut TalonEngine,
+    query: *const c_char,
+    limit: u32,
+    flags: u32,
+    tenant_id: u32,
+    year_min: u32,
+    year_max: u32,
+    status: *const c_char,
+    category: *const c_char,
+    out_ids: *mut u64,
+    out_scores: *mut f32,
+    out_total: *mut u64,
+) -> u32 {
+    if handle.is_null()
+        || query.is_null()
+        || out_ids.is_null()
+        || out_scores.is_null()
+        || out_total.is_null()
+    {
+        return 0;
     }
-    let dir = CStr::from_ptr(index_dir).to_string_lossy();
-    match TalonEngine::open_read_only_live(Path::new(dir.as_ref())) {
-        Ok(eng) => Box::into_raw(Box::new(eng)),
-        Err(_) => std::ptr::null_mut(),
+    let Some(q_str) = cstr_opt(query) else {
+        *out_total = 0;
+        return 0;
+    };
+    let engine = &*handle;
+    let lim = (limit as usize).max(1);
+    let mut req = parse_query(q_str, lim);
+    req.need_exact_total = (flags & 1) != 0;
+    req.enable_proximity_boost = (flags & 2) != 0;
+    req.filter = FilterSpec {
+        tenant_id: ((flags & 4) != 0).then_some(tenant_id),
+        year_min: ((flags & 8) != 0).then_some(year_min),
+        year_max: ((flags & 16) != 0).then_some(year_max),
+        status: cstr_opt(status).map(ToOwned::to_owned),
+        category: cstr_opt(category).map(ToOwned::to_owned),
+    };
+
+    let resp = engine.search(&req);
+    *out_total = resp.total_hits;
+    let n = resp.hits.len().min(lim);
+    for (i, hit) in resp.hits.iter().take(n).enumerate() {
+        *out_ids.add(i) = hit.id;
+        *out_scores.add(i) = hit.score;
     }
+    n as u32
 }
 
 /// Execute a JSON `FfiCommand` against `handle` and return a heap-allocated NUL-terminated JSON string.
@@ -264,13 +269,7 @@ pub unsafe extern "C" fn talon_exec_json(
     let raw = CStr::from_ptr(cmd_json).to_string_lossy();
     let resp = match serde_json::from_str::<FfiCommand>(&raw) {
         Ok(cmd) => execute_ffi_command(engine, cmd),
-        Err(e) => FfiResponse {
-            ok: false,
-            search: None,
-            meta: None,
-            count: None,
-            error: Some(e.to_string()),
-        },
+        Err(e) => FfiResponse::err(e),
     };
     let s = serde_json::to_string(&resp).unwrap_or_else(|_| "{\"ok\":false}".to_owned());
     CString::new(s).unwrap_or_else(|_| CString::new("{\"ok\":false}").unwrap()).into_raw()

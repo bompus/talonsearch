@@ -2,7 +2,6 @@ use crate::analyzer::Analyzer;
 use crate::codec::{bm25f_score_from_qtf, idf, pack_bm25f_tf};
 use crate::doc::{DocInput, FieldMask, FilterSpec};
 use crate::schema::IndexSchema;
-use crate::segment::StoredDoc;
 use crc32fast::Hasher as Crc32;
 use parking_lot::RwLock;
 use roaring::RoaringBitmap;
@@ -25,12 +24,7 @@ pub struct L0Posting {
 
 #[derive(Debug)]
 pub struct L0Doc {
-    pub doc_id: u64,
-    pub tenant_id: u32,
-    pub category: String,
-    pub status: String,
-    pub year: u32,
-    pub stored: StoredDoc,
+    pub doc: DocInput,
     pub live: bool,
 }
 
@@ -59,7 +53,6 @@ impl fmt::Debug for L0Memtable {
 impl L0Memtable {
     /// Open or create an L0 memtable. When `writable` is `false`, replays any existing WAL
     /// without opening a write handle (used by `read_only_live` shared-index readers).
-    /// Returns `(memtable, tombstones, committed_wal_offset)`.
     pub fn open_with_mode(
         wal_path: Option<&Path>,
         writable: bool,
@@ -175,7 +168,11 @@ impl L0Memtable {
         self.count.load(Ordering::Acquire)
     }
 
-    fn write_wal_frame(wal: &mut BufWriter<File>, tag: u8, payload: &[u8]) -> std::io::Result<u64> {
+    fn write_wal_frame_unflushed(
+        wal: &mut BufWriter<File>,
+        tag: u8,
+        payload: &[u8],
+    ) -> std::io::Result<u64> {
         let mut h = Crc32::new();
         h.update(&[tag]);
         h.update(payload);
@@ -184,8 +181,38 @@ impl L0Memtable {
         wal.write_all(&crc.to_le_bytes())?;
         wal.write_all(&[tag])?;
         wal.write_all(payload)?;
-        wal.flush()?;
         Ok(9 + payload.len() as u64)
+    }
+
+    /// Append a batch of CRC32-framed Upserts with a single WAL flush, making all docs immediately searchable.
+    pub fn insert_batch(
+        &self,
+        docs: Vec<DocInput>,
+        schema: &IndexSchema,
+        avgdl_title: f32,
+        avgdl_code: f32,
+        avgdl_body: f32,
+    ) -> std::io::Result<u64> {
+        let mut payloads = Vec::with_capacity(docs.len());
+        for d in &docs {
+            payloads.push(serde_json::to_vec(d).map_err(std::io::Error::other)?);
+        }
+        let new_offset = {
+            let mut guard = self.inner.write();
+            if let Some(wal) = guard.wal.as_mut() {
+                let mut total = 0u64;
+                for payload in &payloads {
+                    total += Self::write_wal_frame_unflushed(wal, WAL_TAG_UPSERT, payload)?;
+                }
+                wal.flush()?;
+                guard.wal_bytes_written += total;
+            }
+            guard.wal_bytes_written
+        };
+        for doc in docs {
+            self.apply_upsert_in_mem(doc, schema, avgdl_title, avgdl_code, avgdl_body);
+        }
+        Ok(new_offset)
     }
 
     /// Append CRC32-framed Upsert to WAL, make doc immediately searchable, and return new WAL offset.
@@ -197,17 +224,7 @@ impl L0Memtable {
         avgdl_code: f32,
         avgdl_body: f32,
     ) -> std::io::Result<u64> {
-        let payload = serde_json::to_vec(&doc).map_err(std::io::Error::other)?;
-        let new_offset = {
-            let mut guard = self.inner.write();
-            if let Some(wal) = guard.wal.as_mut() {
-                let written = Self::write_wal_frame(wal, WAL_TAG_UPSERT, &payload)?;
-                guard.wal_bytes_written += written;
-            }
-            guard.wal_bytes_written
-        };
-        self.apply_upsert_in_mem(doc, schema, avgdl_title, avgdl_code, avgdl_body);
-        Ok(new_offset)
+        self.insert_batch(vec![doc], schema, avgdl_title, avgdl_code, avgdl_body)
     }
 
     /// Append CRC32-framed Delete to WAL, mark any L0 copy dead, and return new WAL offset.
@@ -216,7 +233,8 @@ impl L0Memtable {
         let new_offset = {
             let mut guard = self.inner.write();
             if let Some(wal) = guard.wal.as_mut() {
-                let written = Self::write_wal_frame(wal, WAL_TAG_DELETE, &payload)?;
+                let written = Self::write_wal_frame_unflushed(wal, WAL_TAG_DELETE, &payload)?;
+                wal.flush()?;
                 guard.wal_bytes_written += written;
             }
             guard.wal_bytes_written
@@ -241,77 +259,46 @@ impl L0Memtable {
         avgdl_body: f32,
     ) {
         let analyzer = Analyzer::new(schema.stemmer);
-        let mut doc_terms: FxHashMap<String, (u16, u16, u16, Vec<u32>)> = FxHashMap::default();
+        let mut doc_terms: FxHashMap<String, ([u16; 3], Vec<u32>)> = FxHashMap::default();
         let mut new_surfaces: Vec<(String, String, bool)> = Vec::new();
+        let mut field_lens = [0u16; 3];
 
-        let mut t_len = 0u16;
-        analyzer.tokenize_for_each(&doc.title, |surf, stem, p| {
-            t_len = t_len.saturating_add(1);
-            new_surfaces.push((surf.to_owned(), stem.to_owned(), true));
-            let e = doc_terms.entry(stem.to_owned()).or_insert_with(|| (0, 0, 0, Vec::new()));
-            e.0 = e.0.saturating_add(1);
-            e.3.push(p << 2);
-        });
-
-        let mut c_len = 0u16;
-        analyzer.tokenize_for_each(&doc.code, |surf, stem, p| {
-            c_len = c_len.saturating_add(1);
-            new_surfaces.push((surf.to_owned(), stem.to_owned(), true));
-            let e = doc_terms.entry(stem.to_owned()).or_insert_with(|| (0, 0, 0, Vec::new()));
-            e.1 = e.1.saturating_add(1);
-            e.3.push((p << 2) | 1);
-        });
-
-        let mut b_len = 0u16;
-        analyzer.tokenize_for_each(&doc.body, |surf, stem, p| {
-            b_len = b_len.saturating_add(1);
-            new_surfaces.push((surf.to_owned(), stem.to_owned(), false));
-            let e = doc_terms.entry(stem.to_owned()).or_insert_with(|| (0, 0, 0, Vec::new()));
-            e.2 = e.2.saturating_add(1);
-            e.3.push((p << 2) | 2);
-        });
+        for (field_idx, (text, in_tc)) in
+            [(&doc.title, true), (&doc.code, true), (&doc.body, false)].into_iter().enumerate()
+        {
+            analyzer.tokenize_for_each(text, |surf, stem, p| {
+                field_lens[field_idx] = field_lens[field_idx].saturating_add(1);
+                new_surfaces.push((surf.to_owned(), stem.to_owned(), in_tc));
+                let e = doc_terms.entry(stem.to_owned()).or_insert_with(|| ([0; 3], Vec::new()));
+                e.0[field_idx] = e.0[field_idx].saturating_add(1);
+                e.1.push((p << 2) | (field_idx as u32));
+            });
+        }
 
         let mut guard = self.inner.write();
-        if let Some(prev_idx) = guard.id_to_local.get(&doc.id).copied() {
+        let doc_id = doc.id;
+        if let Some(prev_idx) = guard.id_to_local.get(&doc_id).copied() {
             guard.docs[prev_idx as usize].live = false;
         }
 
         let local_idx = guard.docs.len() as u32;
-        let doc_id = doc.id;
         guard.id_to_local.insert(doc_id, local_idx);
-        guard.docs.push(L0Doc {
-            doc_id,
-            tenant_id: doc.tenant_id,
-            category: doc.category.clone(),
-            status: doc.status.clone(),
-            year: doc.year,
-            stored: StoredDoc {
-                id: doc_id,
-                tenant_id: doc.tenant_id,
-                category: doc.category,
-                status: doc.status,
-                year: doc.year,
-                title: doc.title,
-                code: doc.code,
-                body: doc.body,
-            },
-            live: true,
-        });
+        guard.docs.push(L0Doc { doc, live: true });
 
         for (surf, stem, in_tc) in new_surfaces {
             guard.surfaces.entry(surf).and_modify(|e| e.1 |= in_tc).or_insert((stem, in_tc));
         }
 
-        for (stem, (tf_t, tf_c, tf_b, mut positions)) in doc_terms {
+        for (stem, (tfs, mut positions)) in doc_terms {
             positions.sort_unstable();
             let packed_tf = pack_bm25f_tf(
                 schema,
-                u32::from(tf_t),
-                u32::from(tf_c),
-                u32::from(tf_b),
-                f32::from(t_len),
-                f32::from(c_len),
-                f32::from(b_len),
+                u32::from(tfs[0]),
+                u32::from(tfs[1]),
+                u32::from(tfs[2]),
+                f32::from(field_lens[0]),
+                f32::from(field_lens[1]),
+                f32::from(field_lens[2]),
                 avgdl_title,
                 avgdl_code,
                 avgdl_body,
@@ -328,27 +315,14 @@ impl L0Memtable {
 
     pub fn snapshot_live_docs(&self) -> Vec<DocInput> {
         let guard = self.inner.read();
-        guard
-            .docs
-            .iter()
-            .filter(|d| d.live)
-            .map(|d| DocInput {
-                id: d.doc_id,
-                tenant_id: d.tenant_id,
-                category: d.category.clone(),
-                status: d.status.clone(),
-                year: d.year,
-                code: d.stored.code.clone(),
-                title: d.stored.title.clone(),
-                body: d.stored.body.clone(),
-            })
-            .collect()
+        guard.docs.iter().filter(|d| d.live).map(|d| d.doc.clone()).collect()
     }
 
-    pub fn matches_filter(doc: &L0Doc, filter: &FilterSpec) -> bool {
-        if !doc.live {
+    pub fn matches_filter(entry: &L0Doc, filter: &FilterSpec) -> bool {
+        if !entry.live {
             return false;
         }
+        let doc = &entry.doc;
         if let Some(t) = filter.tenant_id {
             if doc.tenant_id != t {
                 return false;
@@ -384,7 +358,7 @@ impl L0Memtable {
         field_mask: FieldMask,
         filter: &FilterSpec,
         total_corpus_docs: u32,
-    ) -> Vec<(u64, f32, Option<String>)> {
+    ) -> Vec<(u64, f32)> {
         if self.is_empty() || stems.is_empty() {
             return Vec::new();
         }
@@ -397,8 +371,8 @@ impl L0Memtable {
                     if field_mask == FieldMask::TitleAndCode && (p.packed_tf & 1) == 0 {
                         continue;
                     }
-                    let doc = &guard.docs[p.local_idx as usize];
-                    if !Self::matches_filter(doc, filter) {
+                    let entry = &guard.docs[p.local_idx as usize];
+                    if !Self::matches_filter(entry, filter) {
                         continue;
                     }
                     let sc = bm25f_score_from_qtf(term_idf, p.packed_tf);
@@ -415,8 +389,7 @@ impl L0Memtable {
         let mut out = Vec::new();
         for (idx, (sc, matched)) in doc_scores {
             if !require_all || matched == stems.len() {
-                let doc = &guard.docs[idx as usize];
-                out.push((doc.doc_id, sc, Some(doc.stored.body.clone())));
+                out.push((guard.docs[idx as usize].doc.id, sc));
             }
         }
         out
@@ -427,7 +400,7 @@ impl L0Memtable {
         stems: &[String],
         filter: &FilterSpec,
         total_corpus_docs: u32,
-    ) -> Vec<(u64, f32, String)> {
+    ) -> Vec<(u64, f32, String, Option<u32>)> {
         if self.is_empty() || stems.is_empty() {
             return Vec::new();
         }
@@ -437,8 +410,8 @@ impl L0Memtable {
         };
         let mut out = Vec::new();
         for p0 in first_list {
-            let doc = &guard.docs[p0.local_idx as usize];
-            if !Self::matches_filter(doc, filter) {
+            let entry = &guard.docs[p0.local_idx as usize];
+            if !Self::matches_filter(entry, filter) {
                 continue;
             }
             let mut matched = true;
@@ -465,9 +438,11 @@ impl L0Memtable {
                     break;
                 }
             }
-            if matched && has_exact_phrase(&term_pos) {
-                let boost = if has_exact_phrase_in_field(&term_pos, 0) { 2.5 } else { 1.5 };
-                out.push((doc.doc_id, score * boost, doc.stored.body.clone()));
+            if matched {
+                if let Some((in_title, first_body_pos)) = match_exact_phrase(&term_pos) {
+                    let boost = if in_title { 2.5 } else { 1.5 };
+                    out.push((entry.doc.id, score * boost, entry.doc.body.clone(), first_body_pos));
+                }
             }
         }
         out
@@ -494,16 +469,41 @@ impl L0Memtable {
     }
 }
 
-/// Checks whether positions arrays `(pos << 2) | field_id` contain an exact consecutive phrase in any field.
-pub fn has_exact_phrase(term_positions: &[&[u32]]) -> bool {
+/// Single-pass exact consecutive phrase matcher over `(pos << 2) | field_id` arrays.
+/// Returns `Some((matched_in_title, first_body_token_pos))` if an exact phrase occurs in any field.
+#[inline]
+pub fn match_exact_phrase(term_positions: &[&[u32]]) -> Option<(bool, Option<u32>)> {
     if term_positions.is_empty() {
-        return false;
+        return None;
     }
     if term_positions.len() == 1 {
-        return !term_positions[0].is_empty();
+        let mut any = false;
+        let mut in_title = false;
+        let mut first_body = None;
+        for &p0 in term_positions[0] {
+            any = true;
+            match p0 & 3 {
+                0 => in_title = true,
+                2 if first_body.is_none() => first_body = Some(p0 >> 2),
+                _ => {}
+            }
+            if in_title && first_body.is_some() {
+                break;
+            }
+        }
+        return any.then_some((in_title, first_body));
     }
+
+    let mut matched = false;
+    let mut in_title = false;
+    let mut first_body = None;
     for &p0 in term_positions[0] {
         let field = p0 & 3;
+        if matched
+            && ((field == 0 && in_title) || (field == 2 && first_body.is_some()) || field == 1)
+        {
+            continue;
+        }
         let base_pos = p0 >> 2;
         let mut ok = true;
         for (offset, pos_list) in term_positions.iter().enumerate().skip(1) {
@@ -514,41 +514,49 @@ pub fn has_exact_phrase(term_positions: &[&[u32]]) -> bool {
             }
         }
         if ok {
-            return true;
-        }
-    }
-    false
-}
-
-/// Checks whether an exact consecutive phrase occurs inside a specific field (`0=title`, `1=code`, `2=body`).
-pub fn has_exact_phrase_in_field(term_positions: &[&[u32]], target_field: u32) -> bool {
-    if term_positions.is_empty() {
-        return false;
-    }
-    for &p0 in term_positions[0] {
-        if (p0 & 3) != target_field {
-            continue;
-        }
-        let base_pos = p0 >> 2;
-        let mut ok = true;
-        for (offset, pos_list) in term_positions.iter().enumerate().skip(1) {
-            let target = ((base_pos + offset as u32) << 2) | target_field;
-            if pos_list.binary_search(&target).is_err() {
-                ok = false;
+            matched = true;
+            if field == 0 {
+                in_title = true;
+            } else if field == 2 && first_body.is_none() {
+                first_body = Some(base_pos);
+            }
+            if in_title && first_body.is_some() {
                 break;
             }
         }
-        if ok {
+    }
+    matched.then_some((in_title, first_body))
+}
+
+/// Fast pairwise adjacency check (`pos_a + delta == pos_b` in the same field) used to prune
+/// non-adjacent phrase candidates before decompressing remaining terms' position blocks.
+#[inline]
+pub fn has_pair_at_delta(pos_a: &[u32], pos_b: &[u32], delta: i32) -> bool {
+    for &pa in pos_a {
+        let field = pa & 3;
+        let p = pa >> 2;
+        let target_p = if delta >= 0 {
+            p.saturating_add(delta as u32)
+        } else {
+            let sub = delta.unsigned_abs();
+            if p < sub {
+                continue;
+            }
+            p - sub
+        };
+        let target = (target_p << 2) | field;
+        if pos_b.binary_search(&target).is_ok() {
             return true;
         }
     }
     false
 }
 
-/// Compute the best field-weighted proximity score across title (`3.0x`), code (`2.0x`), and body (`1.0x`).
-/// Returns `Some(weighted_factor)` where exact title adjacency returns `3.0` vs body adjacency `1.0`.
+/// Compute the best field-weighted proximity score across title (`3.0x`), code (`2.0x`), and body (`1.0x`),
+/// using zero-allocation direct scanning over `(pos << 2) | field_id` slices.
 pub fn best_weighted_proximity(term_positions: &[&[u32]]) -> Option<f32> {
-    if term_positions.len() < 2 {
+    let n = term_positions.len();
+    if !(2..=16).contains(&n) {
         return None;
     }
     let field_weights = [3.0f32, 2.0f32, 1.0f32];
@@ -556,35 +564,33 @@ pub fn best_weighted_proximity(term_positions: &[&[u32]]) -> Option<f32> {
 
     for (field_idx, &fw) in field_weights.iter().enumerate() {
         let field = field_idx as u32;
-        let mut per_term: Vec<Vec<u32>> = Vec::with_capacity(term_positions.len());
+        let mut ptrs = [0usize; 16];
         let mut all_present = true;
-        for &pl in term_positions {
-            let mut v = Vec::new();
-            for &ep in pl {
-                if (ep & 3) == field {
-                    v.push(ep >> 2);
-                }
+        for (i, &pl) in term_positions.iter().enumerate() {
+            let mut p = 0usize;
+            while p < pl.len() && (pl[p] & 3) != field {
+                p += 1;
             }
-            if v.is_empty() {
+            if p >= pl.len() {
                 all_present = false;
                 break;
             }
-            per_term.push(v);
+            ptrs[i] = p;
         }
         if !all_present {
             continue;
         }
+
         let mut min_span = u32::MAX;
-        let mut ptrs = vec![0usize; per_term.len()];
         loop {
             let mut min_val = u32::MAX;
             let mut max_val = 0u32;
-            let mut min_idx = 0usize;
-            for (i, v) in per_term.iter().enumerate() {
-                let val = v[ptrs[i]];
+            let mut min_i = 0usize;
+            for (i, &pl) in term_positions.iter().enumerate() {
+                let val = pl[ptrs[i]] >> 2;
                 if val < min_val {
                     min_val = val;
-                    min_idx = i;
+                    min_i = i;
                 }
                 if val > max_val {
                     max_val = val;
@@ -593,17 +599,23 @@ pub fn best_weighted_proximity(term_positions: &[&[u32]]) -> Option<f32> {
             let span = max_val - min_val + 1;
             if span < min_span {
                 min_span = span;
-                if min_span == term_positions.len() as u32 {
+                if min_span == n as u32 {
                     break;
                 }
             }
-            ptrs[min_idx] += 1;
-            if ptrs[min_idx] >= per_term[min_idx].len() {
+            let pl = term_positions[min_i];
+            let mut next_p = ptrs[min_i] + 1;
+            while next_p < pl.len() && (pl[next_p] & 3) != field {
+                next_p += 1;
+            }
+            if next_p >= pl.len() {
                 break;
             }
+            ptrs[min_i] = next_p;
         }
+
         if min_span < u32::MAX {
-            let slop = min_span.saturating_sub(term_positions.len() as u32);
+            let slop = min_span.saturating_sub(n as u32);
             let factor = fw / (1.0 + slop as f32);
             if factor > best_factor {
                 best_factor = factor;

@@ -4,14 +4,15 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use talonsearch_core::schema::IndexSchema;
 use talonsearch_core::TalonEngine;
-use talonsearch_pg_cdc::wire::{run_replication_stream, PgReplConfig};
+use talonsearch_pg_cdc::wire::{run_replication_stream, PgReplConfig, SslMode};
 use talonsearch_pg_cdc::{CdcProcessor, TableMapping};
 
 fn print_usage() {
     eprintln!(
         "talonsearch-pg-cdc \\\n  \
          --host 127.0.0.1 --port 5432 --user postgres [--password <pw>] --database <db> \\\n  \
-         --slot <slot_name> --publication <pub_name> [--create-slot] \\\n  \
+         [--sslmode disable|prefer|require] \\\n  \
+         --slot <slot_name> --publication <pub_name> [--create-slot] [--backfill] \\\n  \
          --index-dir <dir> --mapping <mapping.json> \\\n  \
          [--checkpoint <lsn.checkpoint>] [--max-commits <n>] [--print-ready]"
     );
@@ -24,9 +25,11 @@ fn main() -> std::io::Result<()> {
     let mut user = "postgres".to_owned();
     let mut password: Option<String> = env::var("PGPASSWORD").ok();
     let mut database = "postgres".to_owned();
+    let mut ssl_mode = SslMode::Prefer;
     let mut slot = String::new();
     let mut publication = String::new();
     let mut create_slot = false;
+    let mut backfill = false;
     let mut index_dir: Option<PathBuf> = None;
     let mut mapping_path: Option<PathBuf> = None;
     let mut checkpoint_path: Option<PathBuf> = None;
@@ -55,9 +58,11 @@ fn main() -> std::io::Result<()> {
             "--user" => user = next_arg(&args, &mut i, "--user"),
             "--password" => password = Some(next_arg(&args, &mut i, "--password")),
             "--database" => database = next_arg(&args, &mut i, "--database"),
+            "--sslmode" => ssl_mode = SslMode::parse(&next_arg(&args, &mut i, "--sslmode"))?,
             "--slot" => slot = next_arg(&args, &mut i, "--slot"),
             "--publication" => publication = next_arg(&args, &mut i, "--publication"),
             "--create-slot" => create_slot = true,
+            "--backfill" => backfill = true,
             "--index-dir" => {
                 index_dir = Some(PathBuf::from(next_arg(&args, &mut i, "--index-dir")));
             }
@@ -125,7 +130,9 @@ fn main() -> std::io::Result<()> {
         database,
         slot,
         publication,
+        ssl_mode,
         create_slot,
+        backfill,
         max_commits,
         print_ready,
     };

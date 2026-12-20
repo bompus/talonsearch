@@ -3,18 +3,19 @@ use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 use std::env;
 use std::fs;
-use std::io::{BufRead, BufReader, BufWriter, Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
 #[cfg(unix)]
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::thread;
-use talonsearch_core::doc::{DocInput, FilterSpec, SearchRequest};
-use talonsearch_core::parser::parse_query;
+use talonsearch_core::doc::{DocInput, ParsedSearchRequest, SearchRequest};
 use talonsearch_core::schema::IndexSchema;
+use talonsearch_core::segment::SegmentMeta;
 use talonsearch_core::TalonEngine;
-use talonsearch_ffi::{execute_ffi_command, FfiCommand, FfiResponse};
+
+const MAX_HTTP_BODY_BYTES: usize = 64 * 1024 * 1024;
 
 struct IndexRegistry {
     data_dir: PathBuf,
@@ -101,33 +102,7 @@ const fn default_threads() -> usize {
 #[serde(untagged)]
 enum HttpSearchBody {
     Structured(SearchRequest),
-    Simple {
-        q: String,
-        #[serde(default = "default_limit")]
-        limit: usize,
-        #[serde(default)]
-        filter: FilterSpec,
-        #[serde(default)]
-        need_exact_total: bool,
-        #[serde(default)]
-        need_facets: bool,
-        #[serde(default = "default_true")]
-        enable_proximity_boost: bool,
-    },
-}
-
-const fn default_limit() -> usize {
-    20
-}
-const fn default_true() -> bool {
-    true
-}
-
-#[derive(Debug, Deserialize)]
-struct IpcEnvelope {
-    index: String,
-    #[serde(flatten)]
-    cmd: FfiCommand,
+    Simple(ParsedSearchRequest),
 }
 
 #[derive(Debug, Serialize)]
@@ -137,21 +112,34 @@ struct HealthResp<'a> {
     indexes: Vec<String>,
 }
 
-const MAX_HTTP_BODY_BYTES: usize = 64 * 1024 * 1024;
+#[derive(Debug, Serialize)]
+struct MetaResp {
+    ok: bool,
+    meta: SegmentMeta,
+}
+
+fn json_err(status: &'static str, msg: impl ToString) -> (&'static str, String) {
+    let escaped = serde_json::to_string(&msg.to_string()).unwrap_or_else(|_| "\"error\"".into());
+    (status, format!("{{\"ok\":false,\"error\":{escaped}}}"))
+}
 
 fn handle_http_stream<S: Read + Write>(stream: S, reg: Arc<IndexRegistry>) {
     let mut reader = BufReader::with_capacity(64 * 1024, stream);
+    let mut req_line = String::with_capacity(256);
+    let mut hline = String::with_capacity(256);
+    let mut body: Vec<u8> = Vec::with_capacity(4096);
+
     loop {
-        let mut req_line = String::new();
+        req_line.clear();
         match reader.read_line(&mut req_line) {
             Ok(0) | Err(_) => return,
             Ok(_) => {}
         }
-        let req_line = req_line.trim_end_matches(['\r', '\n']);
-        if req_line.is_empty() {
+        let line = req_line.trim_end_matches(['\r', '\n']);
+        if line.is_empty() {
             continue;
         }
-        let mut parts = req_line.split_whitespace();
+        let mut parts = line.split_whitespace();
         let method = parts.next().unwrap_or("");
         let path = parts.next().unwrap_or("/");
         let path_only = path.split('?').next().unwrap_or(path);
@@ -159,7 +147,7 @@ fn handle_http_stream<S: Read + Write>(stream: S, reg: Arc<IndexRegistry>) {
         let mut content_length = 0usize;
         let mut close_conn = false;
         loop {
-            let mut hline = String::new();
+            hline.clear();
             match reader.read_line(&mut hline) {
                 Ok(0) | Err(_) => return,
                 Ok(_) => {}
@@ -191,7 +179,7 @@ fn handle_http_stream<S: Read + Write>(stream: S, reg: Arc<IndexRegistry>) {
             let _ = out.flush();
             return;
         }
-        let mut body = vec![0u8; content_length];
+        body.resize(content_length, 0);
         if content_length > 0 && reader.read_exact(&mut body).is_err() {
             return;
         }
@@ -231,7 +219,7 @@ fn dispatch_http(
 
     let segs: Vec<&str> = path.trim_start_matches('/').split('/').collect();
     if segs.first().copied() != Some("indexes") || segs.len() < 2 {
-        return ("404 Not Found", "{\"ok\":false,\"error\":\"not found\"}".to_owned());
+        return json_err("404 Not Found", "not found");
     }
     let idx_name = segs[1];
 
@@ -242,22 +230,13 @@ fn dispatch_http(
             } else {
                 match serde_json::from_slice(body) {
                     Ok(c) => c,
-                    Err(e) => {
-                        return (
-                            "400 Bad Request",
-                            format!(
-                                "{{\"ok\":false,\"error\":{}}}",
-                                serde_json::to_string(&e.to_string()).unwrap()
-                            ),
-                        );
-                    }
+                    Err(e) => return json_err("400 Bad Request", e),
                 }
             };
             if cfg.jsonl_path.is_some() && !reg.allow_local_import {
-                return (
+                return json_err(
                     "403 Forbidden",
-                    "{\"ok\":false,\"error\":\"local jsonl_path import requires --allow-local-import\"}"
-                        .to_owned(),
+                    "local jsonl_path import requires --allow-local-import",
                 );
             }
             match reg.create_or_build(
@@ -268,81 +247,31 @@ fn dispatch_http(
             ) {
                 Ok(eng) => (
                     "201 Created",
-                    serde_json::to_string(&FfiResponse {
-                        ok: true,
-                        search: None,
-                        meta: Some(eng.meta()),
-                        count: None,
-                        error: None,
-                    })
-                    .unwrap(),
+                    serde_json::to_string(&MetaResp { ok: true, meta: eng.meta() }).unwrap(),
                 ),
-                Err(e) => (
-                    "400 Bad Request",
-                    format!(
-                        "{{\"ok\":false,\"error\":{}}}",
-                        serde_json::to_string(&e.to_string()).unwrap()
-                    ),
-                ),
+                Err(e) => json_err("400 Bad Request", e),
             }
         }
         ("POST", ["indexes", _, "search"]) => {
             let Some(eng) = reg.get(idx_name) else {
-                return (
-                    "404 Not Found",
-                    "{\"ok\":false,\"error\":\"index not found\"}".to_owned(),
-                );
+                return json_err("404 Not Found", "index not found");
             };
             let req = match serde_json::from_slice::<HttpSearchBody>(body) {
                 Ok(HttpSearchBody::Structured(r)) => r,
-                Ok(HttpSearchBody::Simple {
-                    q,
-                    limit,
-                    filter,
-                    need_exact_total,
-                    need_facets,
-                    enable_proximity_boost,
-                }) => {
-                    let mut r = parse_query(&q, limit);
-                    r.filter = filter;
-                    r.need_exact_total = need_exact_total;
-                    r.need_facets = need_facets;
-                    r.enable_proximity_boost = enable_proximity_boost;
-                    r
-                }
-                Err(e) => {
-                    return (
-                        "400 Bad Request",
-                        format!(
-                            "{{\"ok\":false,\"error\":{}}}",
-                            serde_json::to_string(&e.to_string()).unwrap()
-                        ),
-                    );
-                }
+                Ok(HttpSearchBody::Simple(p)) => p.into_search_request(),
+                Err(e) => return json_err("400 Bad Request", e),
             };
-            let resp = eng.search(&req);
-            ("200 OK", serde_json::to_string(&resp).unwrap())
+            ("200 OK", serde_json::to_string(&eng.search(&req)).unwrap())
         }
         ("POST", ["indexes", _, "documents"]) => {
             let Some(eng) = reg.get(idx_name) else {
-                return (
-                    "404 Not Found",
-                    "{\"ok\":false,\"error\":\"index not found\"}".to_owned(),
-                );
+                return json_err("404 Not Found", "index not found");
             };
             let trimmed = body.trim_ascii();
             let docs: Vec<DocInput> = if trimmed.starts_with(b"[") {
                 match serde_json::from_slice(trimmed) {
                     Ok(v) => v,
-                    Err(e) => {
-                        return (
-                            "400 Bad Request",
-                            format!(
-                                "{{\"ok\":false,\"error\":{}}}",
-                                serde_json::to_string(&e.to_string()).unwrap()
-                            ),
-                        );
-                    }
+                    Err(e) => return json_err("400 Bad Request", e),
                 }
             } else if trimmed.contains(&b'\n') {
                 let mut out = Vec::new();
@@ -353,140 +282,45 @@ fn dispatch_http(
                     }
                     match serde_json::from_slice::<DocInput>(l) {
                         Ok(d) => out.push(d),
-                        Err(e) => {
-                            return (
-                                "400 Bad Request",
-                                format!(
-                                    "{{\"ok\":false,\"error\":{}}}",
-                                    serde_json::to_string(&e.to_string()).unwrap()
-                                ),
-                            );
-                        }
+                        Err(e) => return json_err("400 Bad Request", e),
                     }
                 }
                 out
             } else {
                 match serde_json::from_slice::<DocInput>(trimmed) {
                     Ok(d) => vec![d],
-                    Err(e) => {
-                        return (
-                            "400 Bad Request",
-                            format!(
-                                "{{\"ok\":false,\"error\":{}}}",
-                                serde_json::to_string(&e.to_string()).unwrap()
-                            ),
-                        );
-                    }
+                    Err(e) => return json_err("400 Bad Request", e),
                 }
             };
-            let n = docs.len();
-            for d in docs {
-                if let Err(e) = eng.upsert_live(d) {
-                    return (
-                        "500 Internal Server Error",
-                        format!(
-                            "{{\"ok\":false,\"error\":{}}}",
-                            serde_json::to_string(&e.to_string()).unwrap()
-                        ),
-                    );
-                }
+            match eng.upsert_batch_live(docs) {
+                Ok(n) => ("200 OK", format!("{{\"ok\":true,\"count\":{n}}}")),
+                Err(e) => json_err("500 Internal Server Error", e),
             }
-            ("200 OK", format!("{{\"ok\":true,\"count\":{n}}}"))
         }
         ("DELETE", ["indexes", _, "documents", id_str]) => {
             let Some(eng) = reg.get(idx_name) else {
-                return (
-                    "404 Not Found",
-                    "{\"ok\":false,\"error\":\"index not found\"}".to_owned(),
-                );
+                return json_err("404 Not Found", "index not found");
             };
             let Ok(id) = id_str.parse::<u64>() else {
-                return ("400 Bad Request", "{\"ok\":false,\"error\":\"invalid id\"}".to_owned());
+                return json_err("400 Bad Request", "invalid id");
             };
             match eng.delete_live(id) {
                 Ok(()) => ("200 OK", "{\"ok\":true}".to_owned()),
-                Err(e) => (
-                    "500 Internal Server Error",
-                    format!(
-                        "{{\"ok\":false,\"error\":{}}}",
-                        serde_json::to_string(&e.to_string()).unwrap()
-                    ),
-                ),
+                Err(e) => json_err("500 Internal Server Error", e),
             }
         }
         ("POST", ["indexes", _, "compact"]) => {
             let Some(eng) = reg.get(idx_name) else {
-                return (
-                    "404 Not Found",
-                    "{\"ok\":false,\"error\":\"index not found\"}".to_owned(),
-                );
+                return json_err("404 Not Found", "index not found");
             };
             match eng.compact(4) {
-                Ok(meta) => (
-                    "200 OK",
-                    serde_json::to_string(&FfiResponse {
-                        ok: true,
-                        search: None,
-                        meta: Some(meta),
-                        count: None,
-                        error: None,
-                    })
-                    .unwrap(),
-                ),
-                Err(e) => (
-                    "500 Internal Server Error",
-                    format!(
-                        "{{\"ok\":false,\"error\":{}}}",
-                        serde_json::to_string(&e.to_string()).unwrap()
-                    ),
-                ),
+                Ok(meta) => {
+                    ("200 OK", serde_json::to_string(&MetaResp { ok: true, meta }).unwrap())
+                }
+                Err(e) => json_err("500 Internal Server Error", e),
             }
         }
-        _ => ("404 Not Found", "{\"ok\":false,\"error\":\"route not found\"}".to_owned()),
-    }
-}
-
-fn handle_ipc_stream<R: Read, W: Write>(reader_io: R, writer_io: W, reg: Arc<IndexRegistry>) {
-    let mut reader = BufReader::with_capacity(64 * 1024, reader_io);
-    let mut writer = BufWriter::with_capacity(64 * 1024, writer_io);
-    let mut line = String::new();
-
-    loop {
-        line.clear();
-        match reader.read_line(&mut line) {
-            Ok(0) | Err(_) => return,
-            Ok(_) => {}
-        }
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let resp = match serde_json::from_str::<IpcEnvelope>(trimmed) {
-            Ok(env) => match reg.get(&env.index) {
-                Some(eng) => execute_ffi_command(&eng, env.cmd),
-                None => FfiResponse {
-                    ok: false,
-                    search: None,
-                    meta: None,
-                    count: None,
-                    error: Some(format!("index not found: {}", env.index)),
-                },
-            },
-            Err(e) => FfiResponse {
-                ok: false,
-                search: None,
-                meta: None,
-                count: None,
-                error: Some(e.to_string()),
-            },
-        };
-        let out = serde_json::to_string(&resp).unwrap();
-        if writer.write_all(out.as_bytes()).is_err()
-            || writer.write_all(b"\n").is_err()
-            || writer.flush().is_err()
-        {
-            return;
-        }
+        _ => json_err("404 Not Found", "route not found"),
     }
 }
 
@@ -495,8 +329,6 @@ fn main() -> std::io::Result<()> {
     let mut data_dir = PathBuf::from("./talonsearch-data");
     let mut http_addr: Option<String> = Some("127.0.0.1:7700".to_owned());
     let mut http_unix: Option<PathBuf> = None;
-    let mut ipc_addr: Option<String> = None;
-    let mut ipc_unix: Option<PathBuf> = None;
     let mut allow_local_import = false;
 
     let next_arg = |args: &[String], idx: &mut usize, flag: &str| -> String {
@@ -518,12 +350,10 @@ fn main() -> std::io::Result<()> {
             "--http-unix" => {
                 http_unix = Some(PathBuf::from(next_arg(&args, &mut i, "--http-unix")));
             }
-            "--ipc-addr" => ipc_addr = Some(next_arg(&args, &mut i, "--ipc-addr")),
-            "--ipc-unix" => ipc_unix = Some(PathBuf::from(next_arg(&args, &mut i, "--ipc-unix"))),
             "--allow-local-import" => allow_local_import = true,
             "--help" | "-h" => {
                 eprintln!(
-                    "talonsearchd --data-dir <dir> [--http 127.0.0.1:7700|none] [--http-unix <path>] [--ipc-addr 127.0.0.1:7701] [--ipc-unix <path>] [--allow-local-import]"
+                    "talonsearchd --data-dir <dir> [--http 127.0.0.1:7700|none] [--http-unix <path>] [--allow-local-import]"
                 );
                 return Ok(());
             }
@@ -559,35 +389,6 @@ fn main() -> std::io::Result<()> {
             for stream in listener.incoming().flatten() {
                 let r = Arc::clone(&reg_c);
                 thread::spawn(move || handle_http_stream(stream, r));
-            }
-        }));
-    }
-
-    if let Some(addr) = ipc_addr {
-        let listener = TcpListener::bind(&addr)?;
-        let reg_c = Arc::clone(&reg);
-        joins.push(thread::spawn(move || {
-            for stream in listener.incoming().flatten() {
-                let _ = stream.set_nodelay(true);
-                if let Ok(r_clone) = stream.try_clone() {
-                    let reg_t = Arc::clone(&reg_c);
-                    thread::spawn(move || handle_ipc_stream(r_clone, stream, reg_t));
-                }
-            }
-        }));
-    }
-
-    #[cfg(unix)]
-    if let Some(sock_path) = ipc_unix {
-        let _ = fs::remove_file(&sock_path);
-        let listener = UnixListener::bind(&sock_path)?;
-        let reg_c = Arc::clone(&reg);
-        joins.push(thread::spawn(move || {
-            for stream in listener.incoming().flatten() {
-                if let Ok(r_clone) = stream.try_clone() {
-                    let reg_t = Arc::clone(&reg_c);
-                    thread::spawn(move || handle_ipc_stream(r_clone, stream, reg_t));
-                }
             }
         }));
     }

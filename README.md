@@ -56,11 +56,11 @@ All numbers below come from 3-round alternating isolated runs on the same frozen
 
 ### Self-contained repository benchmark
 
-You can reproduce TalonSearch's own transport and 9-archetype latency suite in one command (`bun run bench:full`). On the built-in 200,000-doc high-entropy Zipfian corpus (`233.06 MB` JSONL, 12 threads, [bench/results/latest.json](bench/results/latest.json)): **1.69 s** build, **89.12 MB** disk (`0.38×` raw), **20.6 µs** embedded FFI, **20.4 µs** hybrid `read_only_live`, **30.2 µs** IPC UDS, and **44.4 µs** HTTP UDS.
+You can reproduce TalonSearch's own transport and 9-archetype latency suite in one command (`bun run bench:full`). On the built-in 200,000-doc high-entropy Zipfian corpus (`233.06 MB` JSONL, 12 threads, [bench/results/latest.json](bench/results/latest.json)): **1.16 s** build, **89.18 MB** disk (`0.38×` raw), **1.9–23.1 µs** embedded FFI, **22.7 µs** hybrid `read_only_live`, and **48.8 µs** HTTP UDS (`0.116 ms` Boolean OR + proximity, `0.276 ms` phrase + 20 snippets).
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/speed-dark.svg">
-  <img alt="TalonSearch transport latency across embedded FFI, hybrid read_only_live, IPC UDS, and HTTP UDS" src="docs/speed-light.svg" width="760">
+  <img alt="TalonSearch transport latency across embedded FFI, hybrid read_only_live, and HTTP UDS" src="docs/speed-light.svg" width="760">
 </picture>
 
 See [docs/benchmarks.md](docs/benchmarks.md) for the complete 10-engine, 10-query table, steady RSS numbers, methodology, and release-gate verification (`bun bench/check-benchmarked.mjs`).
@@ -105,11 +105,8 @@ Produces `target/release/talonsearchd` (multi-index daemon), `target/release/tal
 import { TalonHttpClient } from "talonsearch";
 import { TalonNativeIndex } from "talonsearch/native";
 
-// Option A: Zero-IPC in-process reader synced live via state.shm alongside talonsearchd / CDC
-const index = TalonNativeIndex.openReadOnlyLive(
-  "./target/release/libtalonsearch_ffi.so",
-  "./data/articles",
-);
+// Option A: Zero-IPC in-process reader synced live via state.shm (auto-resolves @talonsearch/<os>-<arch>)
+const index = TalonNativeIndex.openReadOnlyLive("./data/articles");
 const live = index.search('"paid family leave"', {
   limit: 20,
   filter: { tenant_id: 7, status: "active", year_min: 2023 },
@@ -121,16 +118,13 @@ const client = new TalonHttpClient({ baseUrl: "http://127.0.0.1:7700" });
 const hits = await client.search("articles", "nurses", { limit: 10 });
 ```
 
-Also included: `TalonIpcClient` (persistent line-framed TCP/UDS socket) and `registerTalonRoutes` (drop-in Elysia router helper).
-
 ### 3. Multi-index daemon (`talonsearchd`)
 
 ```bash
 ./target/release/talonsearchd \
   --data-dir ./data \
   --http 127.0.0.1:7700 \
-  --http-unix /tmp/talonsearch-http.sock \
-  --ipc-unix /tmp/talonsearch-ipc.sock
+  --http-unix /tmp/talonsearch-http.sock
 ```
 
 Endpoints: `GET /health`, `GET /indexes`, `POST /indexes/:name`, `POST /indexes/:name/search`, `POST /indexes/:name/documents`, `DELETE /indexes/:name/documents/:id`, `POST /indexes/:name/compact`.
@@ -139,12 +133,13 @@ Endpoints: `GET /health`, `GET /indexes`, `POST /indexes/:name`, `POST /indexes/
 
 ## Live PostgreSQL CDC
 
-`talonsearch-pg-cdc` speaks the PostgreSQL v3 logical-replication wire protocol (`replication=database` + `pgoutput` v1 binary protocol) with zero external database drivers. It streams `INSERT`, `UPDATE`, and `DELETE` commits directly into a TalonSearch index, updates `state.shm` for instant visibility in co-located `openReadOnlyLive` readers, sends `StandbyStatusUpdate` acknowledgments back to PostgreSQL, and persists atomic `lsn.checkpoint` files for crash-safe resume:
+`talonsearch-pg-cdc` speaks the PostgreSQL v3 logical-replication wire protocol (`replication=database`, `pgoutput` v1 binary protocol, `SCRAM-SHA-256` auth, and `rustls` TLS) with zero external database drivers. Pass `--backfill` on first run to stream a snapshot-consistent `COPY ... TO STDOUT` initial load before switching seamlessly to live WAL streaming (`INSERT`/`UPDATE`/`DELETE`), `StandbyStatusUpdate` acks, `state.shm` live visibility, and crash-safe `lsn.checkpoint` resume:
 
 ```bash
-./target/release/talonsearch-pg-cdc \
-  --host 127.0.0.1 --port 5432 --user postgres --database app \
-  --slot talon_slot --publication talon_pub --create-slot \
+PGPASSWORD=... ./target/release/talonsearch-pg-cdc \
+  --host 127.0.0.1 --port 5432 --user cdc_user --database app \
+  --sslmode prefer --slot talon_slot --publication talon_pub \
+  --create-slot --backfill \
   --index-dir ./data/articles --mapping ./mapping.json
 ```
 
@@ -156,9 +151,9 @@ Endpoints: `GET /health`, `GET /indexes`, `POST /indexes/:name`, `POST /indexes/
 | -------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | [`crates/talonsearch-core`](crates/talonsearch-core)     | Core index format, SIMD-BP128 postings, Zstd-dict codec, 32-key front-coded dict, Roaring filters, `state.shm` live sync, query parser & BM25+ / proximity scorer |
 | [`crates/talonsearch-ffi`](crates/talonsearch-ffi)       | C-ABI `cdylib` (`talon_open`, `talon_open_read_only_live`, `talon_exec_json`, …)                                                                                  |
-| [`crates/talonsearchd`](crates/talonsearchd)             | Multi-index daemon serving HTTP/1.1 (TCP + Unix socket) and persistent IPC (TCP + Unix socket)                                                                    |
-| [`crates/talonsearch-pg-cdc`](crates/talonsearch-pg-cdc) | PostgreSQL `pgoutput` v1 binary decoder, `START_REPLICATION` streaming CLI, and LSN checkpointing                                                                 |
-| [`packages/talonsearch`](packages/talonsearch)           | Zero-dependency TypeScript client (`talonsearch`, `talonsearch/native`, `talonsearch/elysia`)                                                                     |
+| [`crates/talonsearchd`](crates/talonsearchd)             | Multi-index daemon serving HTTP/1.1 over TCP and Unix domain sockets                                                                                              |
+| [`crates/talonsearch-pg-cdc`](crates/talonsearch-pg-cdc) | PostgreSQL `pgoutput` v1 decoder, `SCRAM-SHA-256`/TLS `START_REPLICATION` CLI, snapshot `COPY` backfill, and LSN checkpointing                                    |
+| [`packages/talonsearch`](packages/talonsearch)           | Zero-dependency TypeScript client (`talonsearch` HTTP + `talonsearch/native` FFI with `@talonsearch/*` precompiled binaries)                                      |
 | [`conformance/`](conformance)                            | Cross-transport parity tests across embedded FFI, live reader, IPC, and HTTP                                                                                      |
 | [`bench/`](bench)                                        | Reproducible benchmark runner, SVG chart generator, and release/README number-drift gate                                                                          |
 | [`docs/`](docs)                                          | [Guide](docs/guide.md), [Benchmarks](docs/benchmarks.md), and dual-theme SVG assets                                                                               |

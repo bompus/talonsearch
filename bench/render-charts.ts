@@ -293,7 +293,7 @@ for (const theme of ["dark", "light"] as const) {
     makeBarChart(
       theme,
       "TalonSearch Transport Latency (p50, ms)",
-      "Same index queried via embedded FFI, hybrid read_only_live (state.shm), IPC UDS, and HTTP UDS",
+      "Same index queried via zero-JSON embedded FFI, hybrid read_only_live (state.shm), and HTTP UDS",
       "ms",
       [
         {
@@ -306,7 +306,6 @@ for (const theme of ["dark", "light"] as const) {
           value: latest.transportP50Ms["hybrid_live_reader_ms"] ?? 0,
           highlight: true,
         },
-        { label: "Daemon IPC (Unix sock)", value: latest.transportP50Ms["ipc_unix_ms"] ?? 0 },
         { label: "Daemon HTTP (Unix sock)", value: latest.transportP50Ms["http_unix_ms"] ?? 0 },
       ],
       selfFooter,

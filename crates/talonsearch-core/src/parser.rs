@@ -81,10 +81,10 @@ pub fn parse_query(input: &str, limit: usize) -> SearchRequest {
             continue;
         }
         for sub in raw_tok.split('|') {
-            let cleaned: String =
-                sub.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect();
-            if !cleaned.is_empty() {
-                terms.push(cleaned);
+            for part in sub.split(|c: char| !c.is_alphanumeric()) {
+                if !part.is_empty() {
+                    terms.push(part.to_lowercase());
+                }
             }
         }
         if raw_tok.contains('|') {

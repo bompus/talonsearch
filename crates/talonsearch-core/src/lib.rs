@@ -44,7 +44,7 @@ struct EngineSnapshot {
 }
 
 /// TalonSearch core engine: immutable mmap L1 segment + CRC32-WAL L0 memtable + lock-free
-/// `ArcSwap` snapshots + optional `state.shm` live single-writer / multi-reader synchronization.
+/// `ArcSwap` snapshots + `state.shm` live single-writer / multi-reader synchronization.
 pub struct TalonEngine {
     root_dir: PathBuf,
     schema: IndexSchema,
@@ -65,26 +65,29 @@ impl fmt::Debug for TalonEngine {
 }
 
 impl TalonEngine {
-    /// Create a brand-new empty index with the given schema (ready for live writes / HTTP / CDC).
-    pub fn create_empty(root_dir: &Path, schema: IndexSchema) -> std::io::Result<Self> {
+    fn init_and_open<F>(
+        root_dir: &Path,
+        schema: IndexSchema,
+        build_fn: F,
+    ) -> std::io::Result<(Self, SegmentMeta)>
+    where
+        F: FnOnce(&Path, &IndexSchema) -> std::io::Result<SegmentMeta>,
+    {
         fs::create_dir_all(root_dir)?;
         Self::write_schema(root_dir, &schema)?;
         let seg_name = "seg_1".to_owned();
-        let seg_dir = root_dir.join(&seg_name);
-        build_empty_segment(&seg_dir, &schema)?;
+        let meta = build_fn(&root_dir.join(&seg_name), &schema)?;
         Self::write_manifest_atomic(
             root_dir,
             &EngineManifest { generation: 1, active_segment: seg_name },
         )?;
-        Self::open(root_dir)
+        Ok((Self::open(root_dir)?, meta))
     }
 
-    pub fn build_and_open(
-        jsonl_path: &Path,
-        root_dir: &Path,
-        num_threads: usize,
-    ) -> std::io::Result<(Self, SegmentMeta)> {
-        Self::build_and_open_with_schema(jsonl_path, root_dir, IndexSchema::default(), num_threads)
+    /// Create a brand-new empty index with the given schema (ready for live writes / HTTP / CDC).
+    pub fn create_empty(root_dir: &Path, schema: IndexSchema) -> std::io::Result<Self> {
+        let (eng, _) = Self::init_and_open(root_dir, schema, build_empty_segment)?;
+        Ok(eng)
     }
 
     pub fn build_and_open_with_schema(
@@ -93,17 +96,9 @@ impl TalonEngine {
         schema: IndexSchema,
         num_threads: usize,
     ) -> std::io::Result<(Self, SegmentMeta)> {
-        fs::create_dir_all(root_dir)?;
-        Self::write_schema(root_dir, &schema)?;
-        let seg_name = "seg_1".to_owned();
-        let seg_dir = root_dir.join(&seg_name);
-        let meta = build_segment_from_jsonl(jsonl_path, &seg_dir, &schema, num_threads)?;
-        Self::write_manifest_atomic(
-            root_dir,
-            &EngineManifest { generation: 1, active_segment: seg_name },
-        )?;
-        let engine = Self::open(root_dir)?;
-        Ok((engine, meta))
+        Self::init_and_open(root_dir, schema, |seg_dir, sc| {
+            build_segment_from_jsonl(jsonl_path, seg_dir, sc, num_threads)
+        })
     }
 
     pub fn build_from_docs_with_schema(
@@ -112,85 +107,56 @@ impl TalonEngine {
         schema: IndexSchema,
         num_threads: usize,
     ) -> std::io::Result<(Self, SegmentMeta)> {
-        fs::create_dir_all(root_dir)?;
-        Self::write_schema(root_dir, &schema)?;
-        let seg_name = "seg_1".to_owned();
-        let seg_dir = root_dir.join(&seg_name);
-        let meta = build_segment_from_docs(docs, &seg_dir, &schema, num_threads)?;
-        Self::write_manifest_atomic(
-            root_dir,
-            &EngineManifest { generation: 1, active_segment: seg_name },
+        Self::init_and_open(root_dir, schema, |seg_dir, sc| {
+            build_segment_from_docs(docs, seg_dir, sc, num_threads)
+        })
+    }
+
+    fn open_with_mode(root_dir: &Path, writable: bool) -> std::io::Result<Self> {
+        let schema = Self::read_schema(root_dir)?;
+        let (generation, seg_dir) = Self::read_manifest(root_dir)?;
+        let segment = Arc::new(MmapSegment::open(&seg_dir)?);
+        let wal_path = root_dir.join("l0.wal");
+        let (l0, tombstones, wal_offset) = L0Memtable::open_with_mode(
+            Some(&wal_path),
+            writable,
+            &schema,
+            segment.meta.avgdl_title,
+            segment.meta.avgdl_code,
+            segment.meta.avgdl_body,
         )?;
-        let engine = Self::open(root_dir)?;
-        Ok((engine, meta))
+        let shm_path = root_dir.join("state.shm");
+        let (shm_writer, shm_reader) = if writable {
+            (Some(ShmWriter::open_or_create(&shm_path, generation, wal_offset)?), None)
+        } else {
+            (None, Some(ShmReader::open(&shm_path)?))
+        };
+
+        Ok(Self {
+            root_dir: root_dir.to_path_buf(),
+            schema,
+            snap: ArcSwap::from_pointee(EngineSnapshot {
+                generation,
+                wal_offset,
+                segment_dir: seg_dir,
+                segment,
+                l0: Arc::new(l0),
+                tombstones: Arc::new(tombstones),
+            }),
+            write_lock: Mutex::new(()),
+            shm_writer,
+            shm_reader,
+        })
     }
 
     /// Open an existing index in read-write mode (single writer), publishing atomic versions to `state.shm`.
     pub fn open(root_dir: &Path) -> std::io::Result<Self> {
-        let schema = Self::read_schema(root_dir)?;
-        let (generation, seg_dir) = Self::read_manifest(root_dir)?;
-        let segment = Arc::new(MmapSegment::open(&seg_dir)?);
-        let wal_path = root_dir.join("l0.wal");
-        let (l0, tombstones, wal_offset) = L0Memtable::open_with_mode(
-            Some(&wal_path),
-            true,
-            &schema,
-            segment.meta.avgdl_title,
-            segment.meta.avgdl_code,
-            segment.meta.avgdl_body,
-        )?;
-        let shm_writer =
-            ShmWriter::open_or_create(&root_dir.join("state.shm"), generation, wal_offset)?;
-
-        Ok(Self {
-            root_dir: root_dir.to_path_buf(),
-            schema,
-            snap: ArcSwap::from_pointee(EngineSnapshot {
-                generation,
-                wal_offset,
-                segment_dir: seg_dir,
-                segment,
-                l0: Arc::new(l0),
-                tombstones: Arc::new(tombstones),
-            }),
-            write_lock: Mutex::new(()),
-            shm_writer: Some(shm_writer),
-            shm_reader: None,
-        })
+        Self::open_with_mode(root_dir, true)
     }
 
     /// Open an existing index in zero-IPC `read_only_live` mode (co-located reader sharing a writer's directory).
-    /// Checks `state.shm` in ~1 ns per search and automatically tails new `l0.wal` frames or swaps compacted segments.
     pub fn open_read_only_live(root_dir: &Path) -> std::io::Result<Self> {
-        let schema = Self::read_schema(root_dir)?;
-        let (generation, seg_dir) = Self::read_manifest(root_dir)?;
-        let segment = Arc::new(MmapSegment::open(&seg_dir)?);
-        let wal_path = root_dir.join("l0.wal");
-        let (l0, tombstones, wal_offset) = L0Memtable::open_with_mode(
-            Some(&wal_path),
-            false,
-            &schema,
-            segment.meta.avgdl_title,
-            segment.meta.avgdl_code,
-            segment.meta.avgdl_body,
-        )?;
-        let shm_reader = ShmReader::open(&root_dir.join("state.shm"))?;
-
-        Ok(Self {
-            root_dir: root_dir.to_path_buf(),
-            schema,
-            snap: ArcSwap::from_pointee(EngineSnapshot {
-                generation,
-                wal_offset,
-                segment_dir: seg_dir,
-                segment,
-                l0: Arc::new(l0),
-                tombstones: Arc::new(tombstones),
-            }),
-            write_lock: Mutex::new(()),
-            shm_writer: None,
-            shm_reader: Some(shm_reader),
-        })
+        Self::open_with_mode(root_dir, false)
     }
 
     fn write_schema(root_dir: &Path, schema: &IndexSchema) -> std::io::Result<()> {
@@ -259,7 +225,6 @@ impl TalonEngine {
 
         let wal_path = self.root_dir.join("l0.wal");
         if shm_gen != cur.generation {
-            // Writer swapped to a newer compacted generation: reload manifest + segment + fresh WAL
             if let Ok((new_gen, new_seg_dir)) = Self::read_manifest(&self.root_dir) {
                 if let Ok(new_seg) = MmapSegment::open(&new_seg_dir) {
                     let seg_arc = Arc::new(new_seg);
@@ -283,7 +248,6 @@ impl TalonEngine {
                 }
             }
         } else if shm_wal > cur.wal_offset {
-            // Incremental tail of newly committed WAL frames only!
             if let Ok((new_off, ts_ids)) = cur.l0.tail_wal_from_offset(
                 &wal_path,
                 cur.wal_offset,
@@ -320,68 +284,23 @@ impl TalonEngine {
         Ok(())
     }
 
-    pub fn upsert_live(&self, doc: DocInput) -> std::io::Result<()> {
-        self.ensure_writable()?;
-        let _w = self.write_lock.lock();
-        let cur = self.snap.load();
-        let doc_id = doc.id;
-        let new_off = cur.l0.insert(
-            doc,
-            &self.schema,
-            cur.segment.meta.avgdl_title,
-            cur.segment.meta.avgdl_code,
-            cur.segment.meta.avgdl_body,
-        )?;
-        let next_ts = if let Ok(id32) = u32::try_from(doc_id) {
-            if cur.tombstones.contains(id32) {
-                Arc::clone(&cur.tombstones)
-            } else {
-                let mut ts = (*cur.tombstones).clone();
-                ts.insert(id32);
-                Arc::new(ts)
+    fn publish_wal_mutation(&self, cur: &EngineSnapshot, new_off: u64, tombstone_ids: &[u64]) {
+        let mut needs_clone = false;
+        for &id in tombstone_ids {
+            if let Ok(id32) = u32::try_from(id) {
+                if !cur.tombstones.contains(id32) {
+                    needs_clone = true;
+                    break;
+                }
             }
-        } else {
-            Arc::clone(&cur.tombstones)
-        };
-        self.snap.store(Arc::new(EngineSnapshot {
-            generation: cur.generation,
-            wal_offset: new_off,
-            segment_dir: cur.segment_dir.clone(),
-            segment: Arc::clone(&cur.segment),
-            l0: Arc::clone(&cur.l0),
-            tombstones: next_ts,
-        }));
-        if let Some(ref shm) = self.shm_writer {
-            shm.publish_wal_offset(new_off);
         }
-        Ok(())
-    }
-
-    pub fn insert_live(&self, doc: DocInput) -> std::io::Result<()> {
-        self.ensure_writable()?;
-        let _w = self.write_lock.lock();
-        let cur = self.snap.load();
-        let new_off = cur.l0.insert(
-            doc,
-            &self.schema,
-            cur.segment.meta.avgdl_title,
-            cur.segment.meta.avgdl_code,
-            cur.segment.meta.avgdl_body,
-        )?;
-        if let Some(ref shm) = self.shm_writer {
-            shm.publish_wal_offset(new_off);
-        }
-        Ok(())
-    }
-
-    pub fn delete_live(&self, doc_id: u64) -> std::io::Result<()> {
-        self.ensure_writable()?;
-        let _w = self.write_lock.lock();
-        let cur = self.snap.load();
-        let new_off = cur.l0.delete(doc_id)?;
-        let next_ts = if let Ok(id32) = u32::try_from(doc_id) {
+        let next_ts = if needs_clone {
             let mut ts = (*cur.tombstones).clone();
-            ts.insert(id32);
+            for &id in tombstone_ids {
+                if let Ok(id32) = u32::try_from(id) {
+                    ts.insert(id32);
+                }
+            }
             Arc::new(ts)
         } else {
             Arc::clone(&cur.tombstones)
@@ -397,6 +316,39 @@ impl TalonEngine {
         if let Some(ref shm) = self.shm_writer {
             shm.publish_wal_offset(new_off);
         }
+    }
+
+    pub fn upsert_live(&self, doc: DocInput) -> std::io::Result<()> {
+        self.upsert_batch_live(vec![doc]).map(|_| ())
+    }
+
+    /// Atomically append a batch of upserts under one lock and one WAL/SHM publish.
+    pub fn upsert_batch_live(&self, docs: Vec<DocInput>) -> std::io::Result<usize> {
+        self.ensure_writable()?;
+        if docs.is_empty() {
+            return Ok(0);
+        }
+        let _w = self.write_lock.lock();
+        let cur = self.snap.load();
+        let ids: Vec<u64> = docs.iter().map(|d| d.id).collect();
+        let count = docs.len();
+        let new_off = cur.l0.insert_batch(
+            docs,
+            &self.schema,
+            cur.segment.meta.avgdl_title,
+            cur.segment.meta.avgdl_code,
+            cur.segment.meta.avgdl_body,
+        )?;
+        self.publish_wal_mutation(&cur, new_off, &ids);
+        Ok(count)
+    }
+
+    pub fn delete_live(&self, doc_id: u64) -> std::io::Result<()> {
+        self.ensure_writable()?;
+        let _w = self.write_lock.lock();
+        let cur = self.snap.load();
+        let new_off = cur.l0.delete(doc_id)?;
+        self.publish_wal_mutation(&cur, new_off, &[doc_id]);
         Ok(())
     }
 
@@ -477,7 +429,6 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("talon_core_v1_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
 
-        // 1. Title-weighted proximity: "Paid Family Leave" must beat "Family Military Leave"
         let docs = vec![
             DocInput {
                 id: 1,
@@ -525,17 +476,14 @@ mod tests {
         let r_phr = writer.search_parsed("\"family leave\"", 5);
         assert_eq!(r_phr.hits[0].id, 2, "Paid Family Leave exact title phrase must rank #1");
 
-        // Synonym expansion: "writeup" finds "Employee Disciplinary Warning"
         let r_syn = writer.search_parsed("writeup", 5);
         assert_eq!(r_syn.hits.len(), 1);
         assert_eq!(r_syn.hits[0].id, 3);
 
-        // 2. Hybrid single-writer + read_only_live reader over shared state.shm!
         let reader = TalonEngine::open_read_only_live(&idx_dir).unwrap();
         assert!(reader.is_read_only());
         assert!(reader.upsert_live(docs[0].clone()).is_err());
 
-        // Writer inserts a brand-new live doc -> reader MUST see it immediately via state.shm!
         writer
             .upsert_live(DocInput {
                 id: 99,
@@ -552,19 +500,16 @@ mod tests {
         assert_eq!(r_live.hits.len(), 1);
         assert_eq!(r_live.hits[0].id, 99);
 
-        // Writer deletes doc 3 -> reader MUST stop returning doc 3!
         writer.delete_live(3).unwrap();
         let r_del = reader.search_parsed("disciplinary", 5);
         assert!(r_del.hits.is_empty());
 
-        // Writer compacts L0 -> seg_2 -> reader MUST atomically swap to seg_2 and still see doc 99!
         let cmeta = writer.compact(2).unwrap();
         assert_eq!(cmeta.doc_count, 3);
         let r_comp = reader.search_parsed("zqxj9942", 5);
         assert_eq!(r_comp.hits.len(), 1);
         assert_eq!(r_comp.hits[0].id, 99);
 
-        // 3. Per-index StemmerMode::None exact infix (fixes non-stemmed admin index parity)
         let exact_dir = dir.join("exact_admin");
         let admin_docs = vec![
             DocInput {
@@ -608,17 +553,13 @@ mod tests {
             need_facets: false,
             enable_proximity_boost: false,
         });
-        assert_eq!(
-            r_exact.total_hits, 1,
-            "StemmerMode::None must not merge 'handbooks' into 'handbook'"
-        );
+        assert_eq!(r_exact.total_hits, 1);
         assert_eq!(r_exact.hits[0].id, 10);
 
         let r_inf = exact_eng.search_parsed("@(title,code) *ueen*", 10);
         assert_eq!(r_inf.total_hits, 1);
         assert_eq!(r_inf.hits[0].id, 10);
 
-        // 4. Torn WAL trailing frame crash recovery
         drop(reader);
         drop(writer);
         {

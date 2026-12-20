@@ -1,38 +1,47 @@
 use crate::schema::StemmerMode;
 use rust_stemmers::{Algorithm, Stemmer};
 use std::borrow::Cow;
-use std::fmt;
+use std::cell::RefCell;
 
+thread_local! {
+    static EN_STEMMER: RefCell<Stemmer> = RefCell::new(Stemmer::create(Algorithm::English));
+}
+
+/// Zero-allocation handle to the thread-local stemmer (or no-op in `StemmerMode::None`).
+#[derive(Debug, Clone, Copy, Default)]
 pub struct Analyzer {
     mode: StemmerMode,
-    stemmer: Option<Stemmer>,
-}
-
-impl fmt::Debug for Analyzer {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Analyzer").field("mode", &self.mode).finish_non_exhaustive()
-    }
-}
-
-impl Default for Analyzer {
-    fn default() -> Self {
-        Self::new(StemmerMode::English)
-    }
 }
 
 impl Analyzer {
-    pub fn new(mode: StemmerMode) -> Self {
-        let stemmer = match mode {
-            StemmerMode::English => Some(Stemmer::create(Algorithm::English)),
-            StemmerMode::None => None,
-        };
-        Self { mode, stemmer }
+    #[inline]
+    pub const fn new(mode: StemmerMode) -> Self {
+        Self { mode }
+    }
+
+    #[inline]
+    pub fn with_stem_lower<R>(&self, lower: &str, f: impl FnOnce(&str) -> R) -> R {
+        match self.mode {
+            StemmerMode::English if lower.len() >= 3 => EN_STEMMER.with(|cell| {
+                let st = cell.borrow();
+                let stemmed = st.stem(lower);
+                f(stemmed.as_ref())
+            }),
+            _ => f(lower),
+        }
     }
 
     #[inline]
     pub fn stem_lower<'a>(&self, lower: &'a str) -> Cow<'a, str> {
-        match &self.stemmer {
-            Some(st) if lower.len() >= 3 => st.stem(lower),
+        match self.mode {
+            StemmerMode::English if lower.len() >= 3 => EN_STEMMER.with(|cell| {
+                let st = cell.borrow();
+                match st.stem(lower) {
+                    Cow::Borrowed(s) if s.len() == lower.len() => Cow::Borrowed(lower),
+                    Cow::Borrowed(s) => Cow::Owned(s.to_owned()),
+                    Cow::Owned(o) => Cow::Owned(o),
+                }
+            }),
             _ => Cow::Borrowed(lower),
         }
     }
@@ -43,11 +52,12 @@ impl Analyzer {
         self.stem_lower(&lower).into_owned()
     }
 
-    /// Zero-allocation ASCII fast-path tokenizer; falls back to Unicode `char::is_alphanumeric`.
+    /// Zero-allocation ASCII fast-path tokenizer yielding lowercased surface tokens and positions
+    /// without invoking the stemmer (enables surface->stem caching during index builds).
     #[inline]
-    pub fn tokenize_for_each<F>(&self, text: &str, mut cb: F)
+    pub fn tokenize_raw_lower<F>(text: &str, mut cb: F)
     where
-        F: FnMut(&str, &str, u32),
+        F: FnMut(&str, u32),
     {
         if text.is_ascii() {
             let bytes = text.as_bytes();
@@ -78,15 +88,13 @@ impl Analyzer {
                         reason = "input slice verified ASCII so lowercased bytes are valid UTF-8"
                     )]
                     let lower = unsafe { std::str::from_utf8_unchecked(&buf[..tok_len]) };
-                    let stemmed = self.stem_lower(lower);
-                    cb(lower, stemmed.as_ref(), pos);
+                    cb(lower, pos);
                 } else {
                     long_buf.clear();
                     for &src in &bytes[start..i] {
                         long_buf.push(src.to_ascii_lowercase() as char);
                     }
-                    let stemmed = self.stem_lower(&long_buf);
-                    cb(&long_buf, stemmed.as_ref(), pos);
+                    cb(&long_buf, pos);
                 }
                 pos += 1;
             }
@@ -105,10 +113,20 @@ impl Analyzer {
                     lower.push(lc);
                 }
             }
-            let stemmed = self.stem_lower(&lower);
-            cb(&lower, stemmed.as_ref(), pos);
+            cb(&lower, pos);
             pos += 1;
         }
+    }
+
+    /// Tokenize and yield `(surface_lower, stem, position)`.
+    #[inline]
+    pub fn tokenize_for_each<F>(&self, text: &str, mut cb: F)
+    where
+        F: FnMut(&str, &str, u32),
+    {
+        Self::tokenize_raw_lower(text, |lower, pos| {
+            self.with_stem_lower(lower, |stem| cb(lower, stem, pos));
+        });
     }
 }
 
@@ -157,72 +175,10 @@ pub fn damerau_levenshtein_bounded(a: &str, b: &str, max_dist: u8) -> Option<u8>
         prev1[..=blen].copy_from_slice(&curr[..=blen]);
     }
     let d = prev1[blen];
-    if d <= max_dist {
-        Some(d)
-    } else {
-        None
-    }
+    (d <= max_dist).then_some(d)
 }
 
-/// Highlight matched phrase or terms in a ~180-char window with `<mark>...</mark>`.
-pub fn highlight_snippet(
-    body: &str,
-    query_stems: &[String],
-    is_phrase: bool,
-    mode: StemmerMode,
-) -> String {
-    if body.is_empty() || query_stems.is_empty() {
-        return body.chars().take(180).collect();
-    }
-    let analyzer = Analyzer::new(mode);
-    let mut spans: Vec<(usize, usize, String)> = Vec::new();
-    let bytes = body.as_bytes();
-    let len = bytes.len();
-    let mut i = 0usize;
-    while i < len {
-        while i < len && !bytes[i].is_ascii_alphanumeric() {
-            i += 1;
-        }
-        if i >= len {
-            break;
-        }
-        let s = i;
-        while i < len && bytes[i].is_ascii_alphanumeric() {
-            i += 1;
-        }
-        let stem = analyzer.stem_owned(&body[s..i]);
-        spans.push((s, i, stem));
-    }
-
-    let mut match_byte_range: Option<(usize, usize)> = None;
-    if is_phrase && query_stems.len() >= 2 && spans.len() >= query_stems.len() {
-        let qlen = query_stems.len();
-        for idx in 0..=spans.len() - qlen {
-            let mut ok = true;
-            for k in 0..qlen {
-                if spans[idx + k].2 != query_stems[k] {
-                    ok = false;
-                    break;
-                }
-            }
-            if ok {
-                match_byte_range = Some((spans[idx].0, spans[idx + qlen - 1].1));
-                break;
-            }
-        }
-    }
-    if match_byte_range.is_none() {
-        for &(s, e, ref st) in &spans {
-            if query_stems.iter().any(|q| q == st) {
-                match_byte_range = Some((s, e));
-                break;
-            }
-        }
-    }
-
-    let Some((ms, me)) = match_byte_range else {
-        return body.chars().take(180).collect();
-    };
+fn format_window(body: &str, ms: usize, me: usize) -> String {
     let mut win_start = ms.saturating_sub(60);
     while win_start > 0 && !body.is_char_boundary(win_start) {
         win_start -= 1;
@@ -244,4 +200,174 @@ pub fn highlight_snippet(
         out.push_str("...");
     }
     out
+}
+
+/// Zero-stemming, zero-allocation direct snippet highlighter when the exact body token position
+/// is already known from positional phrase matching.
+pub fn highlight_snippet_at_pos(
+    body: &str,
+    start_tok_pos: u32,
+    phrase_len: usize,
+) -> Option<String> {
+    if body.is_empty() || phrase_len == 0 {
+        return None;
+    }
+    let target_start = start_tok_pos as usize;
+    let target_end = target_start + phrase_len - 1;
+    let mut ms = None;
+    let mut me = None;
+
+    if body.is_ascii() {
+        let bytes = body.as_bytes();
+        let len = bytes.len();
+        let mut i = 0usize;
+        let mut tok_idx = 0usize;
+        while i < len {
+            while i < len && !bytes[i].is_ascii_alphanumeric() {
+                i += 1;
+            }
+            if i >= len {
+                break;
+            }
+            let s = i;
+            while i < len && bytes[i].is_ascii_alphanumeric() {
+                i += 1;
+            }
+            if tok_idx == target_start {
+                ms = Some(s);
+            }
+            if tok_idx == target_end {
+                me = Some(i);
+                break;
+            }
+            tok_idx += 1;
+        }
+    } else {
+        let mut tok_idx = 0usize;
+        let mut in_tok = false;
+        let mut s = 0usize;
+        for (bi, ch) in body.char_indices() {
+            if ch.is_alphanumeric() {
+                if !in_tok {
+                    s = bi;
+                    in_tok = true;
+                }
+            } else if in_tok {
+                if tok_idx == target_start {
+                    ms = Some(s);
+                }
+                if tok_idx == target_end {
+                    me = Some(bi);
+                    break;
+                }
+                tok_idx += 1;
+                in_tok = false;
+            }
+        }
+        if in_tok && me.is_none() {
+            if tok_idx == target_start {
+                ms = Some(s);
+            }
+            if tok_idx == target_end {
+                me = Some(body.len());
+            }
+        }
+    }
+
+    match (ms, me) {
+        (Some(s), Some(e)) => Some(format_window(body, s, e)),
+        _ => None,
+    }
+}
+
+/// Streaming fallback highlighter (reuses thread-local stemmer, zero whole-doc `String` Vec).
+pub fn highlight_snippet(
+    body: &str,
+    query_stems: &[String],
+    is_phrase: bool,
+    mode: StemmerMode,
+) -> String {
+    if body.is_empty() || query_stems.is_empty() {
+        return body.chars().take(180).collect();
+    }
+    let analyzer = Analyzer::new(mode);
+    let qlen = query_stems.len();
+    let bytes = body.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut buf = [0u8; 64];
+    let mut first_single: Option<(usize, usize)> = None;
+    let mut phrase_start_byte = 0usize;
+    let mut matched_prefix = 0usize;
+
+    while i < len {
+        while i < len && !bytes[i].is_ascii_alphanumeric() {
+            i += 1;
+        }
+        if i >= len {
+            break;
+        }
+        let s = i;
+        while i < len && bytes[i].is_ascii_alphanumeric() {
+            i += 1;
+        }
+        let tok_len = i - s;
+        let check_stem = |stem: &str,
+                          first_single: &mut Option<(usize, usize)>,
+                          phrase_start: &mut usize,
+                          matched_prefix: &mut usize|
+         -> Option<(usize, usize)> {
+            if first_single.is_none() && query_stems.iter().any(|q| q == stem) {
+                *first_single = Some((s, i));
+                if !is_phrase || qlen < 2 {
+                    return Some((s, i));
+                }
+            }
+            if is_phrase && qlen >= 2 {
+                if stem == query_stems[*matched_prefix] {
+                    if *matched_prefix == 0 {
+                        *phrase_start = s;
+                    }
+                    *matched_prefix += 1;
+                    if *matched_prefix == qlen {
+                        return Some((*phrase_start, i));
+                    }
+                } else if stem == query_stems[0] {
+                    *phrase_start = s;
+                    *matched_prefix = 1;
+                } else {
+                    *matched_prefix = 0;
+                }
+            }
+            None
+        };
+
+        let found = if tok_len <= buf.len() {
+            for (dst, &src) in buf[..tok_len].iter_mut().zip(&bytes[s..i]) {
+                *dst = src.to_ascii_lowercase();
+            }
+            #[expect(
+                unsafe_code,
+                reason = "ASCII alphanumeric token lowercased into stack buffer is valid UTF-8"
+            )]
+            let lower = unsafe { std::str::from_utf8_unchecked(&buf[..tok_len]) };
+            analyzer.with_stem_lower(lower, |st| {
+                check_stem(st, &mut first_single, &mut phrase_start_byte, &mut matched_prefix)
+            })
+        } else {
+            let lower = body[s..i].to_ascii_lowercase();
+            analyzer.with_stem_lower(&lower, |st| {
+                check_stem(st, &mut first_single, &mut phrase_start_byte, &mut matched_prefix)
+            })
+        };
+
+        if let Some((ms, me)) = found {
+            return format_window(body, ms, me);
+        }
+    }
+
+    match first_single {
+        Some((ms, me)) => format_window(body, ms, me),
+        None => body.chars().take(180).collect(),
+    }
 }

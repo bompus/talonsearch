@@ -98,6 +98,34 @@ pub struct SearchRequest {
     pub enable_proximity_boost: bool,
 }
 
+/// String-query request shared across FFI and HTTP endpoints (`query` or `q`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ParsedSearchRequest {
+    #[serde(alias = "q")]
+    pub query: String,
+    #[serde(default = "default_limit")]
+    pub limit: usize,
+    #[serde(default)]
+    pub filter: FilterSpec,
+    #[serde(default)]
+    pub need_exact_total: bool,
+    #[serde(default)]
+    pub need_facets: bool,
+    #[serde(default = "default_proximity_boost")]
+    pub enable_proximity_boost: bool,
+}
+
+impl ParsedSearchRequest {
+    pub fn into_search_request(self) -> SearchRequest {
+        let mut req = crate::parser::parse_query(&self.query, self.limit);
+        req.filter = self.filter;
+        req.need_exact_total = self.need_exact_total;
+        req.need_facets = self.need_facets;
+        req.enable_proximity_boost = self.enable_proximity_boost;
+        req
+    }
+}
+
 const fn default_limit() -> usize {
     20
 }
