@@ -87,3 +87,26 @@ jobs:
       - run: bun run build:native
       - run: bun run build:pkg
       - run: node scripts/test-node-napi.mjs
+
+  language-clients:
+    name: Language clients (PHP, Python, Go)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: cargo build --release --locked -p talonsearch-ffi -p talonsearchd
+      - name: Test PHP client (ext-curl + ext-ffi)
+        run: |
+          php --version
+          for f in packages/php/src/*.php packages/php/tests/*.php; do php -l "$f"; done
+          php -d ffi.enable=true packages/php/tests/run.php
+      - name: Test Python client (http.client + ctypes)
+        run: |
+          python3 --version
+          python3 -m unittest discover -s packages/python/tests -v
+      - name: Test Go client (TCP + Unix socket)
+        run: |
+          go version
+          cd packages/go && go test -v -race ./...

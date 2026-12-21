@@ -6,6 +6,10 @@
 - `talonsearch` (`TalonHttpClient`, `TalonHttpError`): universal HTTP/UDS `fetch` client for `talonsearchd`. Works on Node >=22.12, Bun, Deno, Workers, browsers (`unix` socket option requires Bun or a custom `fetch`).
 - `talonsearch/handler` (`createTalonHandler`, `createTalonNodeHandler`): Web Fetch handler (Hono, Elysia, `Bun.serve`, Deno, Workers, Next.js, SvelteKit, Remix, Astro, Nitro) and Node `(req, res)` wrapper (Express, Fastify, Koa, `node:http`) with server-side `authorize(req, ctx)` ACL injection.
 - `talonsearch/native` (`TalonNativeIndex`): in-process native client working on **both Bun (`bun:ffi`) and Node.js (zero-dep Node-API `process.dlopen`)** using the same `@talonsearch/<os>-<arch>` shared library. Supports `openOrCreate`, `createEmpty`, `buildAndOpen`, `open`, `openReadOnlyLive` (`state.shm` atomic generation check alongside `talonsearchd` or `talonsearch-pg-cdc`), `search`, `searchStructured`, `msearch`, `getDoc`, `getDocs`, `upsertBatch`, `ingestSegment`, `delete`, `deleteBatch`, `flush`, `compact`, and `stats`. Implements `[Symbol.dispose]()`.
+- **Other zero-dependency language clients** (all reusing `libtalonsearch_ffi` C-ABI and/or `talonsearchd` HTTP/UDS):
+  - `packages/php` (`TalonSearch\TalonHttpClient` over `ext-curl` TCP/UDS + `TalonSearch\TalonNativeIndex` over `ext-ffi` with `openReadOnlyLive` `state.shm` sync).
+  - `packages/python` (`talonsearch.TalonHttpClient` over stdlib TCP/UDS + `talonsearch.TalonNativeIndex` over `ctypes` with `open_read_only_live` `state.shm` sync).
+  - `packages/go` (`github.com/bompus/talonsearch/packages/go`, pure-Go zero-CGO `net/http` client supporting TCP and `WithUnixSocket`).
 
 ## Fixed Document Schema (`DocInput`)
 Every document uses these 8 fields (`id` required `u64`; all other fields optional and accept `null`):

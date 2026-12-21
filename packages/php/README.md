@@ -1,0 +1,40 @@
+# TalonSearch for PHP (`talonsearch/talonsearch`)
+
+Zero-dependency PHP 8.1+ client for [TalonSearch](https://github.com/bompus/talonsearch) with two transports:
+
+- **`TalonHttpClient`** (`ext-curl`) — persistent keep-alive HTTP/1.1 client supporting both TCP and Unix domain sockets (`CURLOPT_UNIX_SOCKET_PATH`), ideal for PHP-FPM or shared hosts where `ext-ffi` is disabled.
+- **`TalonNativeIndex`** (`ext-ffi`) — in-process search and zero-IPC `openReadOnlyLive` (`state.shm`) reader calling `libtalonsearch_ffi` directly via preallocated zero-JSON C buffers (`talon_search_fast`), ideal for FrankenPHP, Laravel Octane, Swoole, or CLI workers.
+
+## Quick start
+
+### HTTP / Unix socket (`ext-curl`)
+
+```php
+use TalonSearch\TalonHttpClient;
+
+$client = new TalonHttpClient(
+    baseUrl: 'http://localhost',
+    unixSocket: '/tmp/talonsearch.sock', // omit for TCP http://127.0.0.1:7700
+);
+
+$client->createIndex('articles', ['schema' => ['stemmer' => 'english', 'min_infix_len' => 2]]);
+$client->upsert('articles', [
+    ['id' => 1, 'tenant_id' => 7, 'status' => 'active', 'year' => 2026, 'title' => 'Paid Family Leave', 'body' => '...'],
+]);
+$res = $client->search('articles', '"paid family leave"', [
+    'limit' => 20,
+    'filter' => ['tenant_id' => 7, 'status' => 'active'],
+    'highlight_body' => true,
+]);
+```
+
+### In-process & zero-IPC live reader (`ext-ffi`)
+
+```php
+use TalonSearch\TalonNativeIndex;
+
+$idx = TalonNativeIndex::openReadOnlyLive('./data/articles');
+$res = $idx->search('family | leave', ['limit' => 20, 'filter' => ['tenant_id' => 7]]);
+$doc = $idx->getDoc(1);
+$idx->close();
+```

@@ -1,0 +1,441 @@
+<?php
+
+declare(strict_types=1);
+
+namespace TalonSearch;
+
+use FFI;
+use FFI\CData;
+use InvalidArgumentException;
+use RuntimeException;
+
+/**
+ * Zero-dependency in-process & zero-IPC shared-memory (`openReadOnlyLive`) native client
+ * powered by PHP's built-in `ext-ffi` against `libtalonsearch_ffi`.
+ */
+final class TalonNativeIndex
+{
+    private const FAST_MAX_LIMIT = 256;
+    private const FLAG_EXACT_TOTAL = 1;
+    private const FLAG_PROXIMITY = 2;
+    private const FLAG_HAS_TENANT = 4;
+    private const FLAG_HAS_YEAR_MIN = 8;
+    private const FLAG_HAS_YEAR_MAX = 16;
+    private const ALLOWED_FILTER_KEYS = ['tenant_id', 'status', 'category', 'year_min', 'year_max'];
+
+    private const CDEF = <<<'C'
+        typedef struct TalonEngine TalonEngine;
+        TalonEngine* talon_create_empty(const char* index_dir, const char* schema_json);
+        TalonEngine* talon_open_or_create(const char* index_dir, const char* schema_json);
+        TalonEngine* talon_build_and_open(const char* jsonl_path, const char* index_dir, const char* schema_json, uint32_t threads);
+        TalonEngine* talon_open(const char* index_dir);
+        TalonEngine* talon_open_read_only_live(const char* index_dir);
+        uint32_t talon_search_fast(
+            TalonEngine* handle,
+            const char* query,
+            uint32_t limit,
+            uint32_t flags,
+            uint32_t tenant_id,
+            uint32_t year_min,
+            uint32_t year_max,
+            const char* status,
+            const char* category,
+            uint64_t* out_ids,
+            float* out_scores,
+            uint64_t* out_total
+        );
+        void* talon_exec_json(TalonEngine* handle, const char* cmd_json);
+        void talon_free_str(void* ptr);
+        void talon_close(TalonEngine* handle);
+        const char* talon_last_error(void);
+    C;
+
+    /** @var array<string, FFI> */
+    private static array $libs = [];
+
+    private FFI $ffi;
+    private ?CData $handle;
+    private CData $fastIds;
+    private CData $fastScores;
+    private CData $fastTotal;
+
+    private function __construct(FFI $ffi, CData $handle)
+    {
+        $this->ffi = $ffi;
+        $this->handle = $handle;
+        $this->fastIds = $ffi->new('uint64_t[' . self::FAST_MAX_LIMIT . ']');
+        $this->fastScores = $ffi->new('float[' . self::FAST_MAX_LIMIT . ']');
+        $this->fastTotal = $ffi->new('uint64_t[1]');
+    }
+
+    public function __destruct()
+    {
+        $this->close();
+    }
+
+    /**
+     * @param array<string, mixed>|null $schema
+     */
+    public static function createEmpty(string $indexDir, ?array $schema = null, ?string $libPath = null): self
+    {
+        $ffi = self::loadLibrary($libPath);
+        $schemaJson = $schema !== null ? json_encode($schema, JSON_THROW_ON_ERROR) : null;
+        $handle = $ffi->talon_create_empty($indexDir, $schemaJson);
+        return self::fromHandle($ffi, $handle, "createEmpty('{$indexDir}')");
+    }
+
+    /**
+     * @param array<string, mixed>|null $schema
+     */
+    public static function openOrCreate(string $indexDir, ?array $schema = null, ?string $libPath = null): self
+    {
+        $ffi = self::loadLibrary($libPath);
+        $schemaJson = $schema !== null ? json_encode($schema, JSON_THROW_ON_ERROR) : null;
+        $handle = $ffi->talon_open_or_create($indexDir, $schemaJson);
+        return self::fromHandle($ffi, $handle, "openOrCreate('{$indexDir}')");
+    }
+
+    /**
+     * @param array<string, mixed>|null $schema
+     */
+    public static function buildAndOpen(
+        string $jsonlPath,
+        string $indexDir,
+        ?array $schema = null,
+        int $threads = 0,
+        ?string $libPath = null,
+    ): self {
+        $ffi = self::loadLibrary($libPath);
+        $schemaJson = $schema !== null ? json_encode($schema, JSON_THROW_ON_ERROR) : null;
+        $handle = $ffi->talon_build_and_open($jsonlPath, $indexDir, $schemaJson, max(0, $threads));
+        return self::fromHandle($ffi, $handle, "buildAndOpen('{$jsonlPath}')");
+    }
+
+    public static function open(string $indexDir, ?string $libPath = null): self
+    {
+        $ffi = self::loadLibrary($libPath);
+        $handle = $ffi->talon_open($indexDir);
+        return self::fromHandle($ffi, $handle, "open('{$indexDir}')");
+    }
+
+    /**
+     * Open a zero-IPC read-only handle synced live via `state.shm` alongside a writer process.
+     */
+    public static function openReadOnlyLive(string $indexDir, ?string $libPath = null): self
+    {
+        $ffi = self::loadLibrary($libPath);
+        $handle = $ffi->talon_open_read_only_live($indexDir);
+        return self::fromHandle($ffi, $handle, "openReadOnlyLive('{$indexDir}')");
+    }
+
+    public function close(): void
+    {
+        if ($this->handle !== null) {
+            $h = $this->handle;
+            $this->handle = null;
+            $this->ffi->talon_close($h);
+        }
+    }
+
+    /**
+     * @param array<string, mixed> $options limit, offset, filter, need_exact_total, need_facets, enable_proximity_boost, highlight_body, include_docs
+     * @return array{hits: list<array<string, mixed>>, total_hits: int, facets?: array<string, mixed>|null}
+     */
+    public function search(string $query, array $options = []): array
+    {
+        $h = $this->requireHandle();
+        $limit = max(1, (int) ($options['limit'] ?? 20));
+        $offset = max(0, (int) ($options['offset'] ?? 0));
+        /** @var array<string, mixed> $filter */
+        $filter = is_array($options['filter'] ?? null) ? $options['filter'] : [];
+        foreach (array_keys($filter) as $fk) {
+            if (!in_array($fk, self::ALLOWED_FILTER_KEYS, true)) {
+                throw new InvalidArgumentException("Unknown filter key '{$fk}'");
+            }
+        }
+        $needExact = (bool) ($options['need_exact_total'] ?? false);
+        $needFacets = (bool) ($options['need_facets'] ?? false);
+        $proximity = (bool) ($options['enable_proximity_boost'] ?? true);
+        $highlight = (bool) ($options['highlight_body'] ?? false);
+        $includeDocs = (bool) ($options['include_docs'] ?? false);
+
+        if ($limit <= self::FAST_MAX_LIMIT && $offset === 0 && !$needFacets && !$highlight && !$includeDocs) {
+            $hasTenant = array_key_exists('tenant_id', $filter) && $filter['tenant_id'] !== null;
+            $hasYearMin = array_key_exists('year_min', $filter) && $filter['year_min'] !== null;
+            $hasYearMax = array_key_exists('year_max', $filter) && $filter['year_max'] !== null;
+            $flags = ($needExact ? self::FLAG_EXACT_TOTAL : 0)
+                | ($proximity ? self::FLAG_PROXIMITY : 0)
+                | ($hasTenant ? self::FLAG_HAS_TENANT : 0)
+                | ($hasYearMin ? self::FLAG_HAS_YEAR_MIN : 0)
+                | ($hasYearMax ? self::FLAG_HAS_YEAR_MAX : 0);
+            $tenantId = $hasTenant ? (int) $filter['tenant_id'] : 0;
+            $yearMin = $hasYearMin ? (int) $filter['year_min'] : 0;
+            $yearMax = $hasYearMax ? (int) $filter['year_max'] : 0;
+            $status = isset($filter['status']) && $filter['status'] !== '' ? (string) $filter['status'] : null;
+            $category = isset($filter['category']) && $filter['category'] !== '' ? (string) $filter['category'] : null;
+
+            $n = (int) $this->ffi->talon_search_fast(
+                $h,
+                $query,
+                $limit,
+                $flags,
+                $tenantId,
+                $yearMin,
+                $yearMax,
+                $status,
+                $category,
+                $this->fastIds,
+                $this->fastScores,
+                $this->fastTotal,
+            );
+            $hits = [];
+            for ($i = 0; $i < $n; $i++) {
+                $hits[] = [
+                    'id' => (int) $this->fastIds[$i],
+                    'score' => (float) $this->fastScores[$i],
+                ];
+            }
+            return [
+                'hits' => $hits,
+                'total_hits' => (int) $this->fastTotal[0],
+            ];
+        }
+
+        $cmd = [
+            'op' => 'search_parsed',
+            'q' => $query,
+            'limit' => $limit,
+            'offset' => $offset,
+            'need_exact_total' => $needExact,
+            'need_facets' => $needFacets,
+            'enable_proximity_boost' => $proximity,
+            'highlight_body' => $highlight,
+            'include_docs' => $includeDocs,
+        ];
+        if ($filter !== []) {
+            $cmd['filter'] = $filter;
+        }
+        /** @var array{hits: list<array<string, mixed>>, total_hits: int, facets?: array<string, mixed>|null} */
+        return $this->execJson($cmd)['search'];
+    }
+
+    /**
+     * @param array<string, mixed> $request
+     * @return array<string, mixed>
+     */
+    public function searchStructured(array $request): array
+    {
+        return $this->execJson(['op' => 'search', 'request' => $request])['search'];
+    }
+
+    /**
+     * @param list<array<string, mixed>> $requests
+     * @return array<string, mixed>
+     */
+    public function msearch(array $requests): array
+    {
+        $results = [];
+        foreach ($requests as $item) {
+            if (isset($item['query']) && is_array($item['query'])) {
+                $results[] = $this->searchStructured($item);
+            } else {
+                $q = (string) ($item['q'] ?? ($item['query'] ?? ''));
+                $opts = $item;
+                unset($opts['q'], $opts['query']);
+                $results[] = $this->search($q, $opts);
+            }
+        }
+        return ['results' => $results];
+    }
+
+    /** @param array<string, mixed> $doc */
+    public function upsert(array $doc): void
+    {
+        $this->execJson(['op' => 'upsert', 'doc' => $doc]);
+    }
+
+    /** @param list<array<string, mixed>> $docs */
+    public function upsertBatch(array $docs): int
+    {
+        $res = $this->execJson(['op' => 'upsert_batch', 'docs' => array_values($docs)]);
+        return (int) ($res['count'] ?? count($docs));
+    }
+
+    /**
+     * @param list<array<string, mixed>> $docs
+     * @return array<string, mixed>
+     */
+    public function ingestSegment(array $docs, int $threads = 0): array
+    {
+        $cmd = ['op' => 'ingest_segment', 'docs' => array_values($docs)];
+        if ($threads > 0) {
+            $cmd['threads'] = $threads;
+        }
+        return $this->execJson($cmd)['meta'];
+    }
+
+    /** @return array<string, mixed>|null */
+    public function getDoc(int $id): ?array
+    {
+        if ($id < 0) {
+            throw new InvalidArgumentException('Document id must be a non-negative integer');
+        }
+        $doc = $this->execJson(['op' => 'get_doc', 'id' => $id])['doc'] ?? null;
+        /** @var array<string, mixed>|null */
+        return is_array($doc) ? $doc : null;
+    }
+
+    /**
+     * @param list<int> $ids
+     * @return list<array<string, mixed>|null>
+     */
+    public function getDocs(array $ids): array
+    {
+        foreach ($ids as $id) {
+            if ($id < 0) {
+                throw new InvalidArgumentException('Document id must be a non-negative integer');
+            }
+        }
+        /** @var list<array<string, mixed>|null> */
+        return $this->execJson(['op' => 'get_docs', 'ids' => array_values($ids)])['docs'];
+    }
+
+    public function delete(int $id): void
+    {
+        if ($id < 0) {
+            throw new InvalidArgumentException('Document id must be a non-negative integer');
+        }
+        $this->execJson(['op' => 'delete', 'id' => $id]);
+    }
+
+    /** @param list<int> $ids */
+    public function deleteBatch(array $ids): int
+    {
+        foreach ($ids as $id) {
+            if ($id < 0) {
+                throw new InvalidArgumentException('Document id must be a non-negative integer');
+            }
+        }
+        $res = $this->execJson(['op' => 'delete_batch', 'ids' => array_values($ids)]);
+        return (int) ($res['count'] ?? count($ids));
+    }
+
+    /** @return array<string, mixed>|null */
+    public function flush(int $threads = 0): ?array
+    {
+        $cmd = ['op' => 'flush_l0'];
+        if ($threads > 0) {
+            $cmd['threads'] = $threads;
+        }
+        $meta = $this->execJson($cmd)['meta'] ?? null;
+        /** @var array<string, mixed>|null */
+        return is_array($meta) ? $meta : null;
+    }
+
+    /** @return array<string, mixed> */
+    public function compact(int $threads = 0): array
+    {
+        $cmd = ['op' => 'compact'];
+        if ($threads > 0) {
+            $cmd['threads'] = $threads;
+        }
+        return $this->execJson($cmd)['meta'];
+    }
+
+    /** @return array<string, mixed> */
+    public function stats(): array
+    {
+        $res = $this->execJson(['op' => 'stats']);
+        return [
+            'schema' => $res['schema'] ?? null,
+            'meta' => $res['meta'] ?? null,
+            'l0_docs' => (int) ($res['l0_docs'] ?? 0),
+            'segment_count' => (int) ($res['segment_count'] ?? 0),
+        ];
+    }
+
+    /**
+     * @param array<string, mixed> $cmd
+     * @return array<string, mixed>
+     */
+    private function execJson(array $cmd): array
+    {
+        $h = $this->requireHandle();
+        $ptr = $this->ffi->talon_exec_json($h, json_encode($cmd, JSON_THROW_ON_ERROR));
+        if ($ptr === null || FFI::isNull($ptr)) {
+            throw new RuntimeException('talon_exec_json returned null');
+        }
+        try {
+            $raw = FFI::string($this->ffi->cast('char*', $ptr));
+        } finally {
+            $this->ffi->talon_free_str($ptr);
+        }
+        /** @var array<string, mixed> $decoded */
+        $decoded = json_decode($raw, true, 512, JSON_THROW_ON_ERROR);
+        if (!($decoded['ok'] ?? false)) {
+            $err = is_string($decoded['error'] ?? null) ? $decoded['error'] : 'unknown TalonSearch error';
+            throw new RuntimeException($err);
+        }
+        return $decoded;
+    }
+
+    private function requireHandle(): CData
+    {
+        if ($this->handle === null) {
+            throw new RuntimeException('TalonNativeIndex has been closed');
+        }
+        return $this->handle;
+    }
+
+    private static function fromHandle(FFI $ffi, ?CData $handle, string $op): self
+    {
+        if ($handle === null || FFI::isNull($handle)) {
+            $err = $ffi->talon_last_error();
+            $msg = is_string($err) && $err !== '' ? $err : 'unknown native error';
+            throw new RuntimeException("TalonNativeIndex::{$op} failed: {$msg}");
+        }
+        return new self($ffi, $handle);
+    }
+
+    private static function loadLibrary(?string $explicitPath): FFI
+    {
+        if (!extension_loaded('ffi')) {
+            throw new RuntimeException(
+                'TalonNativeIndex requires PHP ext-ffi (enable ffi.enable=true or preload in php.ini, or use TalonHttpClient)',
+            );
+        }
+        $resolved = self::resolveLibraryPath($explicitPath);
+        if (!isset(self::$libs[$resolved])) {
+            self::$libs[$resolved] = FFI::cdef(self::CDEF, $resolved);
+        }
+        return self::$libs[$resolved];
+    }
+
+    private static function resolveLibraryPath(?string $explicitPath): string
+    {
+        if ($explicitPath !== null && $explicitPath !== '') {
+            return $explicitPath;
+        }
+        $env = getenv('TALONSEARCH_LIB_PATH');
+        if (is_string($env) && $env !== '' && is_file($env)) {
+            return $env;
+        }
+        $fileName = match (PHP_OS_FAMILY) {
+            'Darwin' => 'libtalonsearch_ffi.dylib',
+            'Windows' => 'talonsearch_ffi.dll',
+            default => 'libtalonsearch_ffi.so',
+        };
+        $candidates = [
+            dirname(__DIR__, 3) . '/target/release/' . $fileName,
+            dirname(__DIR__, 3) . '/target/debug/' . $fileName,
+            '/usr/local/lib/' . $fileName,
+            '/usr/lib/' . $fileName,
+        ];
+        foreach ($candidates as $path) {
+            if (is_file($path)) {
+                return $path;
+            }
+        }
+        return $fileName;
+    }
+}

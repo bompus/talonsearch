@@ -1,0 +1,27 @@
+{
+  "name": "talonsearch/talonsearch",
+  "description": "Zero-dependency PHP client (ext-curl TCP/Unix socket + ext-ffi in-process & state.shm live reader) for TalonSearch.",
+  "type": "library",
+  "license": "MIT",
+  "keywords": [
+    "search",
+    "full-text-search",
+    "bm25",
+    "ffi",
+    "talonsearch"
+  ],
+  "homepage": "https://github.com/bompus/talonsearch",
+  "require": {
+    "php": ">=8.1",
+    "ext-json": "*"
+  },
+  "suggest": {
+    "ext-curl": "Required for TalonHttpClient (persistent HTTP/1.1 over TCP or Unix domain socket)",
+    "ext-ffi": "Required for TalonNativeIndex (in-process search and zero-IPC state.shm live reader)"
+  },
+  "autoload": {
+    "psr-4": {
+      "TalonSearch\\": "src/"
+    }
+  }
+}

@@ -14,3 +14,4 @@ Initial release.
 - Native C-ABI and zero-dependency Node-API library (`talonsearch-ffi`) serving both Bun (`bun:ffi`) and Node.js (`process.dlopen`) from one shared binary.
 - Pure-Rust PostgreSQL `pgoutput` logical-replication CDC streamer (`talonsearch-pg-cdc`) with `SCRAM-SHA-256`, TLS, streaming `COPY` backfill, and durable LSN checkpoint resume.
 - Zero-dependency TypeScript package (`talonsearch`, `talonsearch/handler`, `talonsearch/native`) with typed `TalonHttpError` and Fetch/Node framework handlers.
+- Zero-dependency PHP (`ext-ffi` + `ext-curl` TCP/UDS), Python (`ctypes` + stdlib TCP/UDS), and pure-Go (TCP/UDS) client libraries.
