@@ -585,6 +585,15 @@ unsafe extern "C" fn cb_version(env: NapiEnv, _info: NapiCallbackInfo) -> NapiVa
     })
 }
 
+unsafe extern "C" fn cb_build_info(env: NapiEnv, _info: NapiCallbackInfo) -> NapiValue {
+    guard_napi(env, || {
+        let v = talonsearch_core::BUILD_INFO_JSON;
+        let mut out = ptr::null_mut();
+        let _ = (fns().create_string_utf8)(env, v.as_ptr().cast::<c_char>(), v.len(), &mut out);
+        out
+    })
+}
+
 /// Node-API v8 module registration symbol invoked automatically by Node.js `process.dlopen`.
 ///
 /// # Safety
@@ -594,8 +603,9 @@ pub unsafe extern "C" fn napi_register_module_v1(env: NapiEnv, exports: NapiValu
     let Some(f) = init_napi_fns() else {
         return ptr::null_mut();
     };
-    let methods: [(&CStr, NapiCallback); 10] = [
+    let methods: [(&CStr, NapiCallback); 11] = [
         (c"version", cb_version),
+        (c"buildInfo", cb_build_info),
         (c"createEmpty", cb_create_empty),
         (c"openOrCreate", cb_open_or_create),
         (c"buildAndOpen", cb_build_and_open),

@@ -23,6 +23,8 @@ const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "talon_node_napi_"));
 try {
   const dir = path.join(tmp, "idx");
   assert.match(TalonNativeIndex.version(libPath), /^\d+\.\d+\.\d+\+.+$/);
+  const info = TalonNativeIndex.buildInfo(libPath);
+  assert.equal(info.build_version, `${info.version}+${info.git_sha}`);
   const idx = TalonNativeIndex.openOrCreate(dir, { libPath });
   const reader = TalonNativeIndex.openReadOnlyLive(dir, { libPath });
 

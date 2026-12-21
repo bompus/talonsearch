@@ -1,5 +1,5 @@
-// Verifies that target/release native binaries (libtalonsearch_ffi + talonsearchd) match
-// the current `crates/` git tree + dirty diff stamp, rebuilding automatically if stale.
+// Verifies that target/release native binaries (libtalonsearch_ffi + talonsearchd + talonsearch-pg-cdc)
+// match the current `crates/` git tree + dirty diff stamp, rebuilding automatically if stale.
 // Usage:
 //   bun scripts/ensure-native.mjs           # accept matching release or quick build; else build release
 //   bun scripts/ensure-native.mjs --quick   # build with [profile.quick] (fast edit-test loop; never benchmark)
@@ -30,10 +30,12 @@ const libName =
       ? "talonsearch_ffi.dll"
       : "libtalonsearch_ffi.so";
 const daemonName = process.platform === "win32" ? "talonsearchd.exe" : "talonsearchd";
+const cdcName = process.platform === "win32" ? "talonsearch-pg-cdc.exe" : "talonsearch-pg-cdc";
 
 const releaseDir = path.join(root, "target", "release");
 const libPath = path.join(releaseDir, libName);
 const daemonPath = path.join(releaseDir, daemonName);
+const cdcPath = path.join(releaseDir, cdcName);
 const stampFile = path.join(releaseDir, ".talonsearch-native.stamp");
 
 /** @param {string[]} args */
@@ -127,7 +129,7 @@ function findCargo() {
 }
 
 const wantStamp = cratesSourceStamp();
-const haveBins = existsSync(libPath) && existsSync(daemonPath);
+const haveBins = existsSync(libPath) && existsSync(daemonPath) && existsSync(cdcPath);
 
 if (haveBins && wantStamp !== null) {
   let haveStamp = "";
@@ -170,10 +172,33 @@ if (!cargo) {
 
 const profile = wantQuick ? "quick" : "release";
 const cargoArgs = wantQuick
-  ? ["build", "--profile", "quick", "--locked", "-p", "talonsearch-ffi", "-p", "talonsearchd"]
-  : ["build", "--release", "--locked", "-p", "talonsearch-ffi", "-p", "talonsearchd"];
+  ? [
+      "build",
+      "--profile",
+      "quick",
+      "--locked",
+      "-p",
+      "talonsearch-ffi",
+      "-p",
+      "talonsearchd",
+      "-p",
+      "talonsearch-pg-cdc",
+    ]
+  : [
+      "build",
+      "--release",
+      "--locked",
+      "-p",
+      "talonsearch-ffi",
+      "-p",
+      "talonsearchd",
+      "-p",
+      "talonsearch-pg-cdc",
+    ];
 
-console.log(`[ensure-native] building talonsearch-ffi + talonsearchd (${profile})...`);
+console.log(
+  `[ensure-native] building talonsearch-ffi + talonsearchd + talonsearch-pg-cdc (${profile})...`,
+);
 const build = spawnSync(cargo, cargoArgs, { cwd: root, stdio: "inherit" });
 if (build.status !== 0) {
   process.exit(build.status ?? 1);
@@ -184,6 +209,7 @@ if (wantQuick) {
   mkdirSync(releaseDir, { recursive: true });
   copyFileSync(path.join(quickDir, libName), libPath);
   copyFileSync(path.join(quickDir, daemonName), daemonPath);
+  copyFileSync(path.join(quickDir, cdcName), cdcPath);
 }
 
 if (wantStamp !== null) {

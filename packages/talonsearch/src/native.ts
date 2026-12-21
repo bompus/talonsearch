@@ -101,8 +101,15 @@ type FastSearchInvoker = (
   category: string | null,
 ) => number;
 
+export interface NativeBuildInfo {
+  version: string;
+  git_sha: string;
+  build_version: string;
+}
+
 interface NativeBackend {
   version(): string;
+  buildInfo(): NativeBuildInfo;
   createEmpty(indexDir: string, schemaJson: string): unknown;
   openOrCreate(indexDir: string, schemaJson: string): unknown;
   buildAndOpen(jsonlPath: string, indexDir: string, schemaJson: string, threads: number): unknown;
@@ -122,6 +129,7 @@ interface NativeBackend {
 
 interface NapiAddon {
   version(): string;
+  buildInfo?: () => string;
   createEmpty(indexDir: string, schemaJson: string): unknown;
   openOrCreate(indexDir: string, schemaJson: string): unknown;
   buildAndOpen(jsonlPath: string, indexDir: string, schemaJson: string, threads: number): unknown;
@@ -155,6 +163,7 @@ interface BunFfiModule {
   ) => {
     symbols: {
       talon_version(): unknown;
+      talon_build_info(): unknown;
       talon_last_error(): unknown;
       talon_create_empty(dir: unknown, schema: unknown): unknown;
       talon_open_or_create(dir: unknown, schema: unknown): unknown;
@@ -261,6 +270,7 @@ function loadBunBackend(resolvedPath: string): NativeBackend {
   const { CString, FFIType, dlopen, ptr } = ffi;
   const lib = dlopen(resolvedPath, {
     talon_version: { args: [], returns: FFIType.ptr },
+    talon_build_info: { args: [], returns: FFIType.ptr },
     talon_last_error: { args: [], returns: FFIType.ptr },
     talon_create_empty: { args: [FFIType.cstring, FFIType.cstring], returns: FFIType.ptr },
     talon_open_or_create: { args: [FFIType.cstring, FFIType.cstring], returns: FFIType.ptr },
@@ -298,6 +308,15 @@ function loadBunBackend(resolvedPath: string): NativeBackend {
     version() {
       const p = syms.talon_version();
       return p ? new CString(p).toString() : "unknown";
+    },
+    buildInfo() {
+      const p = syms.talon_build_info();
+      if (p) {
+        return JSON.parse(new CString(p).toString()) as NativeBuildInfo;
+      }
+      const v = this.version();
+      const [ver = "unknown", sha = "unknown"] = v.split("+");
+      return { version: ver, git_sha: sha, build_version: v };
     },
     createEmpty(indexDir, schemaJson) {
       const d = cstr(indexDir);
@@ -396,6 +415,14 @@ function loadNapiBackend(resolvedPath: string): NativeBackend {
   }
   return {
     version: () => (typeof addon.version === "function" ? addon.version() : "unknown"),
+    buildInfo: () => {
+      if (typeof addon.buildInfo === "function") {
+        return JSON.parse(addon.buildInfo()) as NativeBuildInfo;
+      }
+      const v = typeof addon.version === "function" ? addon.version() : "unknown";
+      const [ver = "unknown", sha = "unknown"] = v.split("+");
+      return { version: ver, git_sha: sha, build_version: v };
+    },
     createEmpty: (indexDir, schemaJson) => addon.createEmpty(indexDir, schemaJson) ?? null,
     openOrCreate: (indexDir, schemaJson) => addon.openOrCreate(indexDir, schemaJson) ?? null,
     buildAndOpen: (jsonlPath, indexDir, schemaJson, threads) =>
@@ -475,6 +502,11 @@ export class TalonNativeIndex {
   /** Return the embedded native library build version (`"<semver>+<git_sha>"`). */
   static version(libPath?: string): string {
     return loadBackend(libPath).version();
+  }
+
+  /** Return structured native library build provenance (`{ version, git_sha, build_version }`). */
+  static buildInfo(libPath?: string): NativeBuildInfo {
+    return loadBackend(libPath).buildInfo();
   }
 
   /** Create a brand-new empty index (throws if `indexDir` already contains an index). */

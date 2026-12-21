@@ -9,6 +9,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use talonsearch_core::doc::DocInput;
+use talonsearch_core::schema::IndexSchema;
 use talonsearch_core::TalonEngine;
 
 /// Column mapping from one PostgreSQL table (`schema.table`) to TalonSearch `DocInput` fields.
@@ -31,11 +32,28 @@ pub struct TableMapping {
     pub status_col: Option<String>,
     #[serde(default)]
     pub year_col: Option<String>,
+    /// Optional per-table index directory (relative to `--index-dir` or absolute) so independent
+    /// table primary keys never collide inside one TalonSearch index.
+    #[serde(default)]
+    pub index_dir: Option<String>,
+    /// Optional per-table `IndexSchema` used when creating a new per-table index directory.
+    #[serde(default)]
+    pub index_schema: Option<IndexSchema>,
+    /// Optional SQL predicate appended as `WHERE (<expr>)` to `COPY` backfill queries.
+    #[serde(default)]
+    pub backfill_where: Option<String>,
+    /// Optional soft-delete flag column: skipped on backfill/insert, emits `Delete` on update.
+    #[serde(default)]
+    pub soft_delete_col: Option<String>,
+    /// Column text value indicating a soft-deleted row (defaults to `"t"` for PG booleans).
+    #[serde(default)]
+    pub soft_delete_value: Option<String>,
 }
 
-/// Pre-resolved O(1) column indices for a mapped PostgreSQL relation.
-#[derive(Debug, Clone, Copy)]
+/// Pre-resolved O(1) column indices and target engine index for a mapped PostgreSQL relation.
+#[derive(Debug, Clone)]
 struct ResolvedRelation {
+    engine_idx: usize,
     id: usize,
     title: usize,
     code: Option<usize>,
@@ -44,6 +62,8 @@ struct ResolvedRelation {
     category: Option<usize>,
     status: Option<usize>,
     year: Option<usize>,
+    soft_delete: Option<usize>,
+    soft_delete_value: String,
 }
 
 #[derive(Debug, Default)]
@@ -57,30 +77,37 @@ pub struct CdcStats {
     pub last_lsn: u64,
 }
 
-enum PendingOp {
+enum DocOp {
     Upsert(DocInput),
     Delete(u64),
 }
 
-/// Stateful `pgoutput` logical-replication consumer that maps committed WAL rows into `TalonEngine`,
-/// batches writes per transaction, preserves unchanged TOAST columns, and atomically persists LSNs.
+struct PendingOp {
+    engine_idx: usize,
+    op: DocOp,
+}
+
+/// Stateful `pgoutput` logical-replication consumer that maps committed WAL rows into one or more
+/// `TalonEngine` instances (one per table when `index_dir` is set), batches writes per transaction,
+/// handles soft-deletes, preserves unchanged TOAST columns, and atomically persists LSNs.
 pub struct CdcProcessor {
-    engine: Arc<TalonEngine>,
-    mappings: FxHashMap<String, TableMapping>,
+    engines: Vec<Arc<TalonEngine>>,
+    mappings: FxHashMap<String, (TableMapping, usize)>,
     mapping_list: Vec<TableMapping>,
     relations: FxHashMap<u32, ResolvedRelation>,
     checkpoint_path: Option<PathBuf>,
     in_tx: bool,
     pending: Vec<PendingOp>,
-    /// Maps `doc_id -> last index in `pending`` for O(1) TOAST lookups inside large transactions.
-    pending_idx: FxHashMap<u64, usize>,
-    wal_dirty: bool,
+    /// Maps `(engine_idx, doc_id) -> last index in `pending`` for O(1) TOAST lookups inside large transactions.
+    pending_idx: FxHashMap<(usize, u64), usize>,
+    wal_dirty: Vec<bool>,
     pub stats: CdcStats,
 }
 
 impl std::fmt::Debug for CdcProcessor {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("CdcProcessor")
+            .field("engines", &self.engines.len())
             .field("in_tx", &self.in_tx)
             .field("pending", &self.pending.len())
             .field("stats", &self.stats)
@@ -89,14 +116,47 @@ impl std::fmt::Debug for CdcProcessor {
 }
 
 impl CdcProcessor {
+    /// Creates a processor routing all `mappings` to a single shared `TalonEngine`.
     pub fn new(
         engine: Arc<TalonEngine>,
         mappings: Vec<TableMapping>,
         checkpoint_path: Option<PathBuf>,
     ) -> io::Result<Self> {
+        let pairs: Vec<(TableMapping, Arc<TalonEngine>)> =
+            mappings.into_iter().map(|m| (m, Arc::clone(&engine))).collect();
+        Self::new_multi_with_default(Some(engine), pairs, checkpoint_path)
+    }
+
+    /// Creates a multi-table processor where each `TableMapping` routes to its own `TalonEngine`
+    /// (sharing engines automatically when two entries point to the same `Arc<TalonEngine>`).
+    pub fn new_multi(
+        entries: Vec<(TableMapping, Arc<TalonEngine>)>,
+        checkpoint_path: Option<PathBuf>,
+    ) -> io::Result<Self> {
+        Self::new_multi_with_default(None, entries, checkpoint_path)
+    }
+
+    fn new_multi_with_default(
+        default_engine: Option<Arc<TalonEngine>>,
+        entries: Vec<(TableMapping, Arc<TalonEngine>)>,
+        checkpoint_path: Option<PathBuf>,
+    ) -> io::Result<Self> {
+        let mut engines: Vec<Arc<TalonEngine>> = Vec::new();
+        if let Some(def) = default_engine {
+            engines.push(def);
+        }
         let mut map = FxHashMap::default();
-        for m in &mappings {
-            map.insert(format!("{}.{}", m.schema, m.table), m.clone());
+        let mut mapping_list = Vec::with_capacity(entries.len());
+        for (m, eng) in entries {
+            let engine_idx = if let Some(idx) = engines.iter().position(|e| Arc::ptr_eq(e, &eng)) {
+                idx
+            } else {
+                let idx = engines.len();
+                engines.push(eng);
+                idx
+            };
+            map.insert(format!("{}.{}", m.schema, m.table), (m.clone(), engine_idx));
+            mapping_list.push(m);
         }
         let last_lsn = if let Some(ref p) = checkpoint_path {
             if p.exists() {
@@ -113,16 +173,17 @@ impl CdcProcessor {
         } else {
             0
         };
+        let wal_dirty = vec![false; engines.len()];
         Ok(Self {
-            engine,
+            engines,
             mappings: map,
-            mapping_list: mappings,
+            mapping_list,
             relations: FxHashMap::default(),
             checkpoint_path,
             in_tx: false,
             pending: Vec::new(),
             pending_idx: FxHashMap::default(),
-            wal_dirty: false,
+            wal_dirty,
             stats: CdcStats { last_lsn, ..CdcStats::default() },
         })
     }
@@ -135,20 +196,49 @@ impl CdcProcessor {
         !self.in_tx && self.pending.is_empty()
     }
 
+    /// Returns the primary engine (the first configured engine).
     pub fn engine(&self) -> &Arc<TalonEngine> {
-        &self.engine
+        &self.engines[0]
+    }
+
+    /// Returns the target engine for a mapped `schema.table`.
+    pub fn engine_for_table(&self, schema: &str, table: &str) -> Option<&Arc<TalonEngine>> {
+        let key = format!("{schema}.{table}");
+        self.mappings.get(&key).map(|(_, idx)| &self.engines[*idx])
+    }
+
+    pub fn engines(&self) -> &[Arc<TalonEngine>] {
+        &self.engines
     }
 
     pub fn mappings(&self) -> &[TableMapping] {
         &self.mapping_list
     }
 
+    pub fn compact_all(&self, threads: usize) -> io::Result<()> {
+        for eng in &self.engines {
+            if eng.segment_count() > 1 {
+                eng.compact(threads)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn compact_all_tiered(&self, threads: usize) -> io::Result<()> {
+        for eng in &self.engines {
+            let _ = eng.compact_tiered(threads)?;
+        }
+        Ok(())
+    }
+
     pub fn record_checkpoint(&mut self, lsn: u64) -> io::Result<()> {
         if lsn > self.stats.last_lsn {
-            // Only fsync engine WAL when mapped writes were applied since the last checkpoint.
-            if self.wal_dirty {
-                self.engine.sync_wal()?;
-                self.wal_dirty = false;
+            // Fsync WAL on EVERY engine with uncommitted mapped writes before advancing checkpoint.
+            for (idx, dirty) in self.wal_dirty.iter_mut().enumerate() {
+                if *dirty {
+                    self.engines[idx].sync_wal()?;
+                    *dirty = false;
+                }
             }
             self.stats.last_lsn = lsn;
             if let Some(ref p) = self.checkpoint_path {
@@ -170,51 +260,77 @@ impl CdcProcessor {
             return Ok(());
         }
         self.pending_idx.clear();
+        let mut cur_eng: Option<usize> = None;
         let mut upserts: Vec<DocInput> = Vec::new();
         let mut deletes: Vec<u64> = Vec::new();
-        for op in self.pending.drain(..) {
+        let flush_run = |eng_idx: usize,
+                         engines: &[Arc<TalonEngine>],
+                         wal_dirty: &mut [bool],
+                         upserts: &mut Vec<DocInput>,
+                         deletes: &mut Vec<u64>|
+         -> io::Result<()> {
+            if !deletes.is_empty() {
+                engines[eng_idx].delete_batch_live(deletes)?;
+                deletes.clear();
+                wal_dirty[eng_idx] = true;
+            }
+            if !upserts.is_empty() {
+                engines[eng_idx].upsert_batch_live(std::mem::take(upserts))?;
+                wal_dirty[eng_idx] = true;
+            }
+            Ok(())
+        };
+        for PendingOp { engine_idx, op } in self.pending.drain(..) {
+            if cur_eng.is_some_and(|prev| prev != engine_idx) {
+                flush_run(
+                    cur_eng.unwrap(),
+                    &self.engines,
+                    &mut self.wal_dirty,
+                    &mut upserts,
+                    &mut deletes,
+                )?;
+            }
+            cur_eng = Some(engine_idx);
             match op {
-                PendingOp::Upsert(doc) => {
+                DocOp::Upsert(doc) => {
                     if !deletes.is_empty() {
-                        self.engine.delete_batch_live(&deletes)?;
+                        self.engines[engine_idx].delete_batch_live(&deletes)?;
                         deletes.clear();
+                        self.wal_dirty[engine_idx] = true;
                     }
                     upserts.push(doc);
                 }
-                PendingOp::Delete(id) => {
+                DocOp::Delete(id) => {
                     if !upserts.is_empty() {
-                        self.engine.upsert_batch_live(std::mem::take(&mut upserts))?;
+                        self.engines[engine_idx].upsert_batch_live(std::mem::take(&mut upserts))?;
+                        self.wal_dirty[engine_idx] = true;
                     }
                     deletes.push(id);
                 }
             }
         }
-        if !deletes.is_empty() {
-            self.engine.delete_batch_live(&deletes)?;
+        if let Some(eng_idx) = cur_eng {
+            flush_run(eng_idx, &self.engines, &mut self.wal_dirty, &mut upserts, &mut deletes)?;
         }
-        if !upserts.is_empty() {
-            self.engine.upsert_batch_live(upserts)?;
-        }
-        self.wal_dirty = true;
         Ok(())
     }
 
-    fn apply_or_queue(&mut self, op: PendingOp) -> io::Result<()> {
+    fn apply_or_queue(&mut self, engine_idx: usize, op: DocOp) -> io::Result<()> {
         if self.in_tx {
             let doc_id = match &op {
-                PendingOp::Upsert(doc) => doc.id,
-                PendingOp::Delete(id) => *id,
+                DocOp::Upsert(doc) => doc.id,
+                DocOp::Delete(id) => *id,
             };
             let idx = self.pending.len();
-            self.pending.push(op);
-            self.pending_idx.insert(doc_id, idx);
+            self.pending.push(PendingOp { engine_idx, op });
+            self.pending_idx.insert((engine_idx, doc_id), idx);
             return Ok(());
         }
         match op {
-            PendingOp::Upsert(doc) => self.engine.upsert_live(doc)?,
-            PendingOp::Delete(id) => self.engine.delete_live(id)?,
+            DocOp::Upsert(doc) => self.engines[engine_idx].upsert_live(doc)?,
+            DocOp::Delete(id) => self.engines[engine_idx].delete_live(id)?,
         }
-        self.wal_dirty = true;
+        self.wal_dirty[engine_idx] = true;
         Ok(())
     }
 
@@ -227,7 +343,8 @@ impl CdcProcessor {
             }
             PgOutputMsg::Relation { rel_id, namespace, name, columns, .. } => {
                 let key = format!("{namespace}.{name}");
-                if let Some(map) = self.mappings.get(&key) {
+                if let Some((map, engine_idx)) = self.mappings.get(&key) {
+                    let engine_idx = *engine_idx;
                     let find = |col: &str| columns.iter().position(|c| c.name == col);
                     let id = find(&map.id_col).ok_or_else(|| {
                         io::Error::new(
@@ -259,6 +376,7 @@ impl CdcProcessor {
                     self.relations.insert(
                         rel_id,
                         ResolvedRelation {
+                            engine_idx,
                             id,
                             title,
                             code: resolve_opt(&map.code_col, "code_col")?,
@@ -267,42 +385,70 @@ impl CdcProcessor {
                             category: resolve_opt(&map.category_col, "category_col")?,
                             status: resolve_opt(&map.status_col, "status_col")?,
                             year: resolve_opt(&map.year_col, "year_col")?,
+                            soft_delete: resolve_opt(&map.soft_delete_col, "soft_delete_col")?,
+                            soft_delete_value: map
+                                .soft_delete_value
+                                .clone()
+                                .unwrap_or_else(|| "t".to_owned()),
                         },
                     );
                 }
             }
             PgOutputMsg::Insert { rel_id, tuple } => {
-                if let Some(doc) = self.tuple_to_doc(rel_id, &tuple, None, None)? {
-                    self.apply_or_queue(PendingOp::Upsert(doc))?;
-                    self.stats.inserts += 1;
+                if let Some((engine_idx, id, is_deleted)) =
+                    self.check_soft_delete(rel_id, &tuple, None)?
+                {
+                    if is_deleted {
+                        let _ = (engine_idx, id);
+                    } else if let Some(doc) = self.tuple_to_doc(rel_id, &tuple, None, None)? {
+                        self.apply_or_queue(engine_idx, DocOp::Upsert(doc))?;
+                        self.stats.inserts += 1;
+                    }
                 }
             }
             PgOutputMsg::Update { rel_id, old_tuple, new_tuple } => {
                 let mut changed_old_id = None;
                 if let Some(ref old) = old_tuple {
-                    if let (Some(old_id), Some(new_id)) =
-                        (self.extract_id(rel_id, old)?, self.extract_id(rel_id, &new_tuple)?)
-                    {
+                    if let (Some((_, old_id)), Some((_, new_id))) = (
+                        self.extract_engine_and_id(rel_id, old)?,
+                        self.extract_engine_and_id(rel_id, &new_tuple)?,
+                    ) {
                         if old_id != new_id {
                             changed_old_id = Some(old_id);
                         }
                     }
                 }
-                // Build the replacement doc BEFORE deleting `old_id` so unchanged TOAST columns
-                // resolve cleanly against the previous row even across primary-key updates.
-                let new_doc =
-                    self.tuple_to_doc(rel_id, &new_tuple, old_tuple.as_deref(), changed_old_id)?;
-                if let Some(old_id) = changed_old_id {
-                    self.apply_or_queue(PendingOp::Delete(old_id))?;
-                }
-                if let Some(doc) = new_doc {
-                    self.apply_or_queue(PendingOp::Upsert(doc))?;
-                    self.stats.updates += 1;
+                if let Some((engine_idx, new_id, is_deleted)) =
+                    self.check_soft_delete(rel_id, &new_tuple, old_tuple.as_deref())?
+                {
+                    if is_deleted {
+                        if let Some(old_id) = changed_old_id {
+                            self.apply_or_queue(engine_idx, DocOp::Delete(old_id))?;
+                        }
+                        self.apply_or_queue(engine_idx, DocOp::Delete(new_id))?;
+                        self.stats.deletes += 1;
+                    } else {
+                        // Build the replacement doc BEFORE deleting `old_id` so unchanged TOAST
+                        // columns resolve cleanly against the previous row even across PK updates.
+                        let new_doc = self.tuple_to_doc(
+                            rel_id,
+                            &new_tuple,
+                            old_tuple.as_deref(),
+                            changed_old_id,
+                        )?;
+                        if let Some(old_id) = changed_old_id {
+                            self.apply_or_queue(engine_idx, DocOp::Delete(old_id))?;
+                        }
+                        if let Some(doc) = new_doc {
+                            self.apply_or_queue(engine_idx, DocOp::Upsert(doc))?;
+                            self.stats.updates += 1;
+                        }
+                    }
                 }
             }
             PgOutputMsg::Delete { rel_id, key_tuple } => {
-                if let Some(id) = self.extract_id(rel_id, &key_tuple)? {
-                    self.apply_or_queue(PendingOp::Delete(id))?;
+                if let Some((engine_idx, id)) = self.extract_engine_and_id(rel_id, &key_tuple)? {
+                    self.apply_or_queue(engine_idx, DocOp::Delete(id))?;
                     self.stats.deletes += 1;
                 }
             }
@@ -324,12 +470,16 @@ impl CdcProcessor {
         Ok(())
     }
 
-    fn extract_id(&self, rel_id: u32, tuple: &[TupleValue]) -> io::Result<Option<u64>> {
+    fn extract_engine_and_id(
+        &self,
+        rel_id: u32,
+        tuple: &[TupleValue],
+    ) -> io::Result<Option<(usize, u64)>> {
         let Some(rel) = self.relations.get(&rel_id) else {
             return Ok(None);
         };
         match tuple.get(rel.id) {
-            Some(TupleValue::Text(s)) => s.parse::<u64>().map(Some).map_err(|_| {
+            Some(TupleValue::Text(s)) => s.parse::<u64>().map(|id| Some((rel.engine_idx, id))).map_err(|_| {
                 io::Error::new(
                     io::ErrorKind::InvalidData,
                     format!("mapped id_col value {s:?} is not an unsigned 64-bit integer (UUID/string PKs are not supported)"),
@@ -342,14 +492,42 @@ impl CdcProcessor {
         }
     }
 
-    fn lookup_existing_for_toast(&self, id: u64) -> Option<DocInput> {
-        if let Some(&idx) = self.pending_idx.get(&id) {
-            return match &self.pending[idx] {
-                PendingOp::Upsert(d) => Some(d.clone()),
-                PendingOp::Delete(_) => None,
+    fn check_soft_delete(
+        &self,
+        rel_id: u32,
+        tuple: &[TupleValue],
+        old_tuple: Option<&[TupleValue]>,
+    ) -> io::Result<Option<(usize, u64, bool)>> {
+        let Some((engine_idx, id)) = self.extract_engine_and_id(rel_id, tuple)? else {
+            return Ok(None);
+        };
+        let Some(rel) = self.relations.get(&rel_id) else {
+            return Ok(None);
+        };
+        let is_deleted = match rel.soft_delete {
+            None => false,
+            Some(sd_idx) => match tuple.get(sd_idx) {
+                Some(TupleValue::Text(s)) => s == &rel.soft_delete_value,
+                Some(TupleValue::UnchangedToast) => {
+                    matches!(
+                        old_tuple.and_then(|t| t.get(sd_idx)),
+                        Some(TupleValue::Text(s)) if s == &rel.soft_delete_value
+                    )
+                }
+                _ => false,
+            },
+        };
+        Ok(Some((engine_idx, id, is_deleted)))
+    }
+
+    fn lookup_existing_for_toast(&self, engine_idx: usize, id: u64) -> Option<DocInput> {
+        if let Some(&idx) = self.pending_idx.get(&(engine_idx, id)) {
+            return match &self.pending[idx].op {
+                DocOp::Upsert(d) => Some(d.clone()),
+                DocOp::Delete(_) => None,
             };
         }
-        self.engine.get_doc(id)
+        self.engines[engine_idx].get_doc(id)
     }
 
     fn tuple_to_doc(
@@ -362,12 +540,12 @@ impl CdcProcessor {
         let Some(rel) = self.relations.get(&rel_id) else {
             return Ok(None);
         };
-        let Some(id) = self.extract_id(rel_id, tuple)? else {
+        let Some((engine_idx, id)) = self.extract_engine_and_id(rel_id, tuple)? else {
             return Ok(None);
         };
         let has_toast = tuple.iter().any(|v| matches!(v, TupleValue::UnchangedToast));
         let prev_doc = if has_toast {
-            self.lookup_existing_for_toast(toast_lookup_id.unwrap_or(id))
+            self.lookup_existing_for_toast(engine_idx, toast_lookup_id.unwrap_or(id))
         } else {
             None
         };
@@ -521,6 +699,11 @@ mod tests {
             category_col: Some("category".into()),
             status_col: Some("status".into()),
             year_col: Some("year".into()),
+            index_dir: None,
+            index_schema: None,
+            backfill_where: None,
+            soft_delete_col: None,
+            soft_delete_value: None,
         };
 
         let mut proc =
@@ -691,6 +874,144 @@ mod tests {
             ],
         });
         assert!(bad_toast.is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn multi_table_isolation_and_soft_delete_rules() {
+        let dir = std::env::temp_dir().join(format!("talon_pg_cdc_multi_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let pages_dir = dir.join("pages");
+        let users_dir = dir.join("users");
+        let ckpt = dir.join("lsn.checkpoint");
+
+        let pages_eng =
+            Arc::new(TalonEngine::create_empty(&pages_dir, IndexSchema::default()).unwrap());
+        let users_eng =
+            Arc::new(TalonEngine::create_empty(&users_dir, IndexSchema::default()).unwrap());
+        let pages_reader = TalonEngine::open_read_only_live(&pages_dir).unwrap();
+        let users_reader = TalonEngine::open_read_only_live(&users_dir).unwrap();
+
+        let pages_map = TableMapping {
+            schema: "public".into(),
+            table: "pages".into(),
+            id_col: "id".into(),
+            title_col: "title".into(),
+            code_col: None,
+            body_col: None,
+            tenant_id_col: None,
+            category_col: None,
+            status_col: None,
+            year_col: None,
+            index_dir: Some("pages".into()),
+            index_schema: None,
+            backfill_where: Some("del = false".into()),
+            soft_delete_col: Some("del".into()),
+            soft_delete_value: None,
+        };
+        let users_map = TableMapping {
+            schema: "public".into(),
+            table: "users".into(),
+            id_col: "id".into(),
+            title_col: "title".into(),
+            code_col: None,
+            body_col: None,
+            tenant_id_col: None,
+            category_col: None,
+            status_col: None,
+            year_col: None,
+            index_dir: Some("users".into()),
+            index_schema: None,
+            backfill_where: Some("del = false".into()),
+            soft_delete_col: Some("del".into()),
+            soft_delete_value: Some("t".into()),
+        };
+
+        let mut proc = CdcProcessor::new_multi(
+            vec![(pages_map, Arc::clone(&pages_eng)), (users_map, Arc::clone(&users_eng))],
+            Some(ckpt.clone()),
+        )
+        .unwrap();
+
+        let make_rel = |rel_id: u32, name: &str| {
+            let mut rel = vec![b'R'];
+            rel.extend_from_slice(&rel_id.to_be_bytes());
+            encode_cstr(&mut rel, "public");
+            encode_cstr(&mut rel, name);
+            rel.push(b'd');
+            let cols = ["id", "title", "del"];
+            rel.extend_from_slice(&(cols.len() as u16).to_be_bytes());
+            for col in cols {
+                rel.push(0);
+                encode_cstr(&mut rel, col);
+                rel.extend_from_slice(&25u32.to_be_bytes());
+                rel.extend_from_slice(&(-1i32).to_be_bytes());
+            }
+            rel
+        };
+        proc.apply_raw_message(&make_rel(100, "pages")).unwrap();
+        proc.apply_raw_message(&make_rel(200, "users")).unwrap();
+
+        // Insert colliding PK id=1 in BOTH tables in one transaction, plus a soft-deleted row id=2.
+        proc.apply_message(PgOutputMsg::Begin { final_lsn: 0, commit_ts_us: 0, xid: 1 }).unwrap();
+        proc.apply_message(PgOutputMsg::Insert {
+            rel_id: 100,
+            tuple: vec![
+                TupleValue::Text("1".into()),
+                TupleValue::Text("About Campus Page".into()),
+                TupleValue::Text("f".into()),
+            ],
+        })
+        .unwrap();
+        proc.apply_message(PgOutputMsg::Insert {
+            rel_id: 100,
+            tuple: vec![
+                TupleValue::Text("2".into()),
+                TupleValue::Text("Deleted Draft Page".into()),
+                TupleValue::Text("t".into()),
+            ],
+        })
+        .unwrap();
+        proc.apply_message(PgOutputMsg::Insert {
+            rel_id: 200,
+            tuple: vec![
+                TupleValue::Text("1".into()),
+                TupleValue::Text("Alicia Vanderbilt".into()),
+                TupleValue::Text("f".into()),
+            ],
+        })
+        .unwrap();
+        let lsn1 = parse_lsn("0/2000100").unwrap();
+        proc.apply_message(PgOutputMsg::Commit {
+            flags: 0,
+            commit_lsn: lsn1,
+            end_lsn: lsn1,
+            commit_ts_us: 0,
+        })
+        .unwrap();
+
+        // Both indexes hold independent id=1 docs; soft-deleted id=2 was never indexed.
+        assert_eq!(pages_reader.search_parsed("campus", 5).hits.len(), 1);
+        assert!(pages_reader.search_parsed("deleted", 5).hits.is_empty());
+        assert!(pages_reader.search_parsed("vanderbilt", 5).hits.is_empty());
+        assert_eq!(users_reader.search_parsed("vanderbilt", 5).hits.len(), 1);
+        assert!(users_reader.search_parsed("campus", 5).hits.is_empty());
+        assert_eq!(fs::read_to_string(&ckpt).unwrap(), "0/2000100");
+
+        // Flip pages.id=1 to del='t' via UPDATE -> must emit Delete(1) in pages without touching users.id=1.
+        proc.apply_message(PgOutputMsg::Update {
+            rel_id: 100,
+            old_tuple: None,
+            new_tuple: vec![
+                TupleValue::Text("1".into()),
+                TupleValue::Text("About Campus Page".into()),
+                TupleValue::Text("t".into()),
+            ],
+        })
+        .unwrap();
+        assert!(pages_reader.search_parsed("campus", 5).hits.is_empty());
+        assert_eq!(users_reader.search_parsed("vanderbilt", 5).hits.len(), 1);
 
         let _ = fs::remove_dir_all(&dir);
     }

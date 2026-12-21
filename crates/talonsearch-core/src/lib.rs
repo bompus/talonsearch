@@ -38,6 +38,30 @@ pub const BUILD_VERSION: &str =
 /// NUL-terminated static build version string for zero-allocation C-ABI FFI exposure.
 pub const BUILD_VERSION_Z: &str =
     concat!(env!("CARGO_PKG_VERSION"), "+", env!("TALONSEARCH_GIT_SHA"), "\0");
+/// NUL-terminated static JSON build info for zero-allocation C-ABI / Node-API provenance checks.
+pub const BUILD_INFO_JSON: &str = concat!(
+    "{\"version\":\"",
+    env!("CARGO_PKG_VERSION"),
+    "\",\"git_sha\":\"",
+    env!("TALONSEARCH_GIT_SHA"),
+    "\",\"build_version\":\"",
+    env!("CARGO_PKG_VERSION"),
+    "+",
+    env!("TALONSEARCH_GIT_SHA"),
+    "\"}"
+);
+/// NUL-terminated `BUILD_INFO_JSON` for C-ABI `talon_build_info()`.
+pub const BUILD_INFO_JSON_Z: &str = concat!(
+    "{\"version\":\"",
+    env!("CARGO_PKG_VERSION"),
+    "\",\"git_sha\":\"",
+    env!("TALONSEARCH_GIT_SHA"),
+    "\",\"build_version\":\"",
+    env!("CARGO_PKG_VERSION"),
+    "+",
+    env!("TALONSEARCH_GIT_SHA"),
+    "\"}\0"
+);
 
 pub use crate::doc::{
     DocInput, FacetCounts, FieldMask, FieldWeights, FilterSpec, ParsedSearchRequest, QueryKind,

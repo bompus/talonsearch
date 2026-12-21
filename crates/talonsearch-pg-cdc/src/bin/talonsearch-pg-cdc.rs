@@ -1,6 +1,7 @@
+use std::collections::HashMap;
 use std::env;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use talonsearch_core::schema::IndexSchema;
 use talonsearch_core::{default_threads, TalonEngine};
@@ -30,10 +31,13 @@ fn print_usage() {
            --slot <name>            Logical replication slot name (required)\n  \
            --publication <name>     PostgreSQL publication name (required)\n  \
            --create-slot            Create logical slot if missing\n  \
+           --failover-slot          Add PG 17+ (FAILOVER) when creating a logical slot\n  \
            --backfill               Snapshot-consistent COPY backfill before WAL streaming\n  \
+           --reconnect-max-ms <ms>  Max backoff between transient reconnects (default: 30000)\n  \
+           --max-reconnects <n>     Max reconnect attempts (default: unlimited; 0 disables)\n  \
            --compact-every <n>      Flush/compact tiered segments every N committed transactions\n  \
            --threads <n>            Parallel builder threads (default: host vCPUs)\n  \
-           --index-dir <dir>        TalonSearch index directory (required)\n  \
+           --index-dir <dir>        TalonSearch index root directory (required)\n  \
            --mapping <file.json>    TableMapping JSON file (single object or array, required)\n  \
            --schema <file.json>     Optional IndexSchema JSON used when creating a new index\n  \
            --checkpoint <file>      LSN checkpoint file (default: <index-dir>/lsn.checkpoint)\n  \
@@ -180,7 +184,10 @@ fn main() -> std::io::Result<()> {
     let mut slot = String::new();
     let mut publication = String::new();
     let mut create_slot = false;
+    let mut failover_slot = false;
     let mut backfill = false;
+    let mut reconnect_max_ms: u64 = 30_000;
+    let mut max_reconnects: Option<u32> = None;
     let mut compact_every: Option<u64> = None;
     let mut threads: usize = default_threads();
     let mut index_dir: Option<PathBuf> = None;
@@ -235,7 +242,22 @@ fn main() -> std::io::Result<()> {
             "--slot" => slot = take_val("--slot"),
             "--publication" => publication = take_val("--publication"),
             "--create-slot" => create_slot = parse_bool_flag(inline_val, "--create-slot"),
+            "--failover-slot" => failover_slot = parse_bool_flag(inline_val, "--failover-slot"),
             "--backfill" => backfill = parse_bool_flag(inline_val, "--backfill"),
+            "--reconnect-max-ms" => {
+                let v = take_val("--reconnect-max-ms");
+                reconnect_max_ms = v.parse::<u64>().unwrap_or_else(|_| {
+                    eprintln!("invalid --reconnect-max-ms: {v}");
+                    std::process::exit(2);
+                });
+            }
+            "--max-reconnects" => {
+                let v = take_val("--max-reconnects");
+                max_reconnects = Some(v.parse::<u32>().unwrap_or_else(|_| {
+                    eprintln!("invalid --max-reconnects: {v}");
+                    std::process::exit(2);
+                }));
+            }
             "--compact-every" => {
                 let v = take_val("--compact-every");
                 compact_every = Some(v.parse::<u64>().unwrap_or_else(|_| {
@@ -293,25 +315,52 @@ fn main() -> std::io::Result<()> {
         vec![single]
     };
 
-    let engine = if idx_dir.join("manifest.json").exists() {
-        if schema_path.is_some() {
-            eprintln!(
-                "talonsearch-pg-cdc: WARNING — --schema is ignored because index '{}' already exists",
-                idx_dir.display()
-            );
-        }
-        Arc::new(TalonEngine::open(&idx_dir)?)
-    } else {
-        let schema = match schema_path {
-            Some(p) => serde_json::from_str(&fs::read_to_string(&p)?)
-                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?,
-            None => IndexSchema::default(),
-        };
-        Arc::new(TalonEngine::create_empty(&idx_dir, schema)?)
+    let default_schema: IndexSchema = match schema_path.as_ref() {
+        Some(p) => serde_json::from_str(&fs::read_to_string(p)?)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?,
+        None => IndexSchema::default(),
     };
 
+    fs::create_dir_all(&idx_dir)?;
+    let mut opened_engines: HashMap<PathBuf, Arc<TalonEngine>> = HashMap::new();
+    let mut table_engines: Vec<(TableMapping, Arc<TalonEngine>)> =
+        Vec::with_capacity(mappings.len());
+
+    for m in mappings {
+        let target_dir = match m.index_dir.as_deref() {
+            Some(rel) if !rel.is_empty() => {
+                let p = Path::new(rel);
+                if p.is_absolute() {
+                    p.to_path_buf()
+                } else {
+                    idx_dir.join(p)
+                }
+            }
+            _ => idx_dir.clone(),
+        };
+        let eng = if let Some(existing) = opened_engines.get(&target_dir) {
+            Arc::clone(existing)
+        } else {
+            let e = if target_dir.join("manifest.json").exists() {
+                if schema_path.is_some() || m.index_schema.is_some() {
+                    eprintln!(
+                        "talonsearch-pg-cdc: WARNING — schema config is ignored because index '{}' already exists",
+                        target_dir.display()
+                    );
+                }
+                Arc::new(TalonEngine::open(&target_dir)?)
+            } else {
+                let sc = m.index_schema.clone().unwrap_or_else(|| default_schema.clone());
+                Arc::new(TalonEngine::create_empty(&target_dir, sc)?)
+            };
+            opened_engines.insert(target_dir, Arc::clone(&e));
+            e
+        };
+        table_engines.push((m, eng));
+    }
+
     let ckpt = checkpoint_path.unwrap_or_else(|| idx_dir.join("lsn.checkpoint"));
-    let mut processor = CdcProcessor::new(engine, mappings, Some(ckpt))?;
+    let mut processor = CdcProcessor::new_multi(table_engines, Some(ckpt))?;
     let cfg = PgReplConfig {
         host,
         port,
@@ -323,11 +372,14 @@ fn main() -> std::io::Result<()> {
         ssl_mode,
         ssl_root_cert,
         create_slot,
+        failover_slot,
         backfill,
         compact_every,
         threads: threads.max(1),
         max_commits,
         print_ready,
+        reconnect_max_ms,
+        max_reconnects,
     };
 
     run_replication_stream(&cfg, &mut processor)

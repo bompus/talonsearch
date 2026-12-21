@@ -47,6 +47,14 @@ pub extern "C" fn talon_version() -> *const c_char {
     talonsearch_core::BUILD_VERSION_Z.as_ptr().cast::<c_char>()
 }
 
+/// Returns a static NUL-terminated JSON object (`{"version","git_sha","build_version"}`).
+/// The returned pointer is valid for the lifetime of the library and must NOT be freed.
+#[no_mangle]
+#[expect(unsafe_code, reason = "C-ABI FFI entry point")]
+pub extern "C" fn talon_build_info() -> *const c_char {
+    talonsearch_core::BUILD_INFO_JSON_Z.as_ptr().cast::<c_char>()
+}
+
 /// Returns a pointer to the last FFI error string on the current thread, or null if none.
 /// The pointer stays valid until the next `talon_*` call on the same thread.
 #[no_mangle]
