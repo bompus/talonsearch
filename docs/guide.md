@@ -133,15 +133,15 @@ String syntax (`q`):
 - Boolean AND & exclusion: `overtime AND california`, `family -overtime`, `policy NOT draft`
 - Field scope prefix: `@title ...`, `@code ...`, `@body ...`, `@(title,code) ...`
 - Exact & slop phrase: `"paid family leave"`, `"family leave"~3`
-- Prefix wildcard: `pol*` or `@title pol*`
-- Substring infix (`len >= 2`): `*ueen*` or `@(title,code) *ueen*`
+- Prefix wildcard: `pol*` or `@title pol*` (supports `highlight_body: true`)
+- Substring infix (`len >= 2`): `*ueen*`, `@(title,code) *ueen*`, multi-term infix OR (`*overtime*|*wage*` / `*a* OR *b*`), and multi-term infix AND (`*health* *care*` / `*a* AND *b*`) with optional `-exclude`
 - Fuzzy edit distance (1–2): `atendance~1` or `~atendance`
 - Match-all (filter / facet / sort only): `""` or `*`
 - Query-time options: `field_weights: { title, code, body }` (uses unnormalized weighted TF saturation over decoded positions rather than index-time length-normalized packed TFs, so it runs slower than default packed scoring), `sort_by: "relevance" | "year_desc" | "year_asc" | "id_asc" | "id_desc"`, richer `filter` (`tenant_ids`, `statuses`, `exclude_statuses`, `categories`, `exclude_categories`), `highlight_pre`/`highlight_post`/`snippet_chars`, and `explain: true`.
 - Limits and semantics: `total_hits` defaults to early-terminated counts unless `need_exact_total: true`; prefix expansion caps at `4,096` surfaces per segment; fuzzy edit distance caps at `2` (UTF-8 byte distance, max 63 bytes) and phrase slop caps at `32`; empty inclusion arrays (`tenant_ids: []`, `statuses: []`, `categories: []`) fail closed with `0` hits; `tenant_id: 0`, `year: 0`, and `status: ""` / `category: ""` match literally in filters and sorts while being omitted from facet buckets; nested parentheses and compound mixed clauses (e.g. `"phrase" AND term`) are not supported; non-alphanumeric punctuation is stripped into token separators.
-- Snippets (`highlight_body: true`): highlights matched terms/phrases with `<mark>...</mark>` by default (customizable via `highlight_pre`, `highlight_post`, `snippet_chars`; falls back to `title`/`code` when `body` has no match). Escape or sanitize snippets before rendering as raw HTML in web UIs.
+- Snippets (`highlight_body: true`): highlights matched terms (centering on the densest multi-term cluster and wrapping all matched terms), phrases, and prefix queries (`worktree*`) with `<mark>...</mark>` by default (customizable via `highlight_pre`, `highlight_post`, `snippet_chars`; falls back to `title`/`code` when `body` has no match). Escape or sanitize snippets before rendering as raw HTML in web UIs.
 
-Structured JSON (`query.kind` is lowercase `"terms" | "phrase" | "prefix" | "infix" | "fuzzy" | "match_all"`):
+Structured JSON (`query.kind` is lowercase `"terms" | "phrase" | "prefix" | "infix" | "infix_terms" | "fuzzy" | "match_all"`):
 
 ```json
 {
@@ -174,7 +174,7 @@ Example `mapping.json`:
 }
 ```
 
-Run with `--create-slot --backfill` on first launch (`DATABASE_URL`, `PGHOST`, `PGPORT`, `PGUSER`, `PGPASSWORD`, `PGDATABASE`, `PGSSLMODE`, and `PGSSLROOTCERT` env vars supported):
+Run with `--create-slot --backfill` on first launch (`--failover-slot` for PG 17+ Patroni HA slots; optional per-table `index_dir`, `index_schema`, `backfill_where`, `soft_delete_col`/`soft_delete_value` in `mapping.json`; `DATABASE_URL` and `PG*` env vars supported):
 
 ```bash
 ./target/release/talonsearch-pg-cdc \
@@ -182,5 +182,28 @@ Run with `--create-slot --backfill` on first launch (`DATABASE_URL`, `PGHOST`, `
   --sslmode require --sslrootcert /etc/ssl/certs/rds-ca.pem \
   --slot talon_slot --publication talon_pub \
   --create-slot --backfill --compact-every 1000 \
-  --index-dir ./data/articles --mapping ./mapping.json
+  --index-dir ./data --mapping ./mapping.json
+```
+
+## MySQL / MariaDB Binlog v4 CDC (`talonsearch-mysql-cdc`)
+
+`talonsearch-mysql-cdc` streams MySQL 5.7/8.x and MariaDB 10.x/11.x row-based binlogs (`binlog_format = ROW`, `binlog_row_image = FULL`) in pure Rust with `mysql_native_password` + `caching_sha2_password` auth, `rustls` TLS, automatic `INFORMATION_SCHEMA` column and `ENUM` label introspection, consistent-snapshot `--backfill`, per-table `index_dir` isolation, soft-delete rules, bounded reconnect backoff, and WAL-synced `binlog.checkpoint` resume (`MYSQL_URL` and `MYSQL_*` env vars supported):
+
+```bash
+./target/release/talonsearch-mysql-cdc \
+  --url "mysql://cdc_user:secret@127.0.0.1:3306/app?sslmode=prefer" \
+  --backfill --compact-every 1000 \
+  --index-dir ./data --mapping ./mapping.json
+```
+
+## SQLite Loadable Virtual-Table Extension (`talonsearch-sqlite`)
+
+`libtalonsearch_sqlite.{so,dylib,dll}` embeds TalonSearch directly inside SQLite (`sqlite3`, Python `sqlite3`, `bun:sqlite`) with zero runtime dependencies. Supports FTS5-style `WHERE <table> MATCH '...'`, `score`, lazy `snippet`, pushed-down Roaring filters (`tenant_id`, `category`, `status`, `year`, `filter` JSON, `sort_by`), `rowid` point lookups, two-phase transactional `INSERT`/`UPDATE`/`DELETE`, relational `JOIN`s, `talonsearch_version()`, and `mode='ro_live'` `state.shm` sync alongside a writer:
+
+```sql
+.load ./target/release/libtalonsearch_sqlite
+CREATE VIRTUAL TABLE docs USING talonsearch(path='./data/articles', stemmer='english', min_infix_len=2);
+INSERT INTO docs(rowid, tenant_id, category, status, year, code, title, body)
+  VALUES (1, 7, 'law', 'active', 2026, 'LAW-1', 'Paid Family Leave', 'Employees qualify for paid family leave.');
+SELECT rowid, score, title, snippet FROM docs WHERE docs MATCH 'family leave' AND tenant_id = 7 LIMIT 10;
 ```

@@ -1,6 +1,6 @@
 # TalonSearch — Compact Agent & Developer Reference
 
-> Microsecond full-text search engine in Rust with tiny disk/RAM footprint, zero-dependency TypeScript client & handlers, zero-IPC shared-memory live reads on Bun and Node.js, and native PostgreSQL `pgoutput` CDC.
+> Microsecond full-text search engine in Rust with tiny disk/RAM footprint, zero-dependency TypeScript/PHP/Python/Go clients, zero-IPC shared-memory live reads, loadable SQLite virtual-table extension, and native PostgreSQL `pgoutput` + MySQL/MariaDB Binlog v4 CDC.
 
 ## Entrypoints (npm package `talonsearch`, zero dependencies)
 - `talonsearch` (`TalonHttpClient`, `TalonHttpError`): universal HTTP/UDS `fetch` client for `talonsearchd`. Works on Node >=22.12, Bun, Deno, Workers, browsers (`unix` socket option requires Bun or a custom `fetch`).
@@ -50,16 +50,17 @@ String syntax (`q`):
 - Explicit AND / exclusion: `overtime AND california`, `family -overtime`, `policy NOT draft`
 - Field scope prefix: `@title ...`, `@code ...`, `@body ...`, `@(title,code) ...`
 - Exact & slop phrases: `"paid family leave"`, `"family leave"~3` (max slop `32`)
-- Prefix wildcard: `pol*` (or `@title pol*`)
-- Substring infix: `*ueen*` or `@(title,code) *ueen*`
+- Prefix wildcard: `pol*` (or `@title pol*`; supports `highlight_body: true`)
+- Substring infix: `*ueen*`, `@(title,code) *ueen*`, multi-term infix OR (`*overtime*|*wage*` / `*a* OR *b*`), and multi-term infix AND (`*health* *care*` / `*a* AND *b*`) with optional `-exclude`
 - Fuzzy (edit distance 1–2): `reimbursment~1` or `~reimbursment`
 - Match-all (filter / facet / sort only): `""` or `*`
 
 Structured `QueryKind` (`kind` is lowercase, NOT `type`):
 - `{ "kind": "terms", "terms": ["family", "leave"], "require_all": false, "field_mask": "all" | "title_and_code" | "title" | "code" | "body", "highlight_body": false }`
 - `{ "kind": "phrase", "terms": ["paid", "family", "leave"], "slop": 0, "highlight_body": true }`
-- `{ "kind": "prefix", "prefix": "pol", "field_mask": "all" | "title_and_code" | "title" | "code" | "body" }`
+- `{ "kind": "prefix", "prefix": "pol", "field_mask": "all" | "title_and_code" | "title" | "code" | "body", "highlight_body": false }`
 - `{ "kind": "infix", "needle": "ueen", "field_mask": "title_and_code" }`
+- `{ "kind": "infix_terms", "needles": ["health", "care"], "require_all": true, "field_mask": "all" }`
 - `{ "kind": "fuzzy", "term": "reimbursment", "max_dist": 1 }`
 - `{ "kind": "match_all" }`
 
@@ -117,22 +118,19 @@ All error JSON responses include `{"ok":false,"code":"<machine_code>","error":"<
 - **Fast-path vs JSON fallback:** `TalonNativeIndex.search` uses the zero-JSON binary fast path (`talon_search_fast`) when `limit <= 256`, `offset === 0`, and `need_facets`/`highlight_body`/`include_docs` are false; otherwise it transparently uses `talon_exec_json`.
 - **Daemon network boundary:** `talonsearchd` has no built-in authentication and defaults to loopback (`127.0.0.1:7700`). Put `talonsearch/handler` (with `authorize`) or a reverse proxy in front before exposing to browsers or untrusted networks.
 
-## PostgreSQL CDC CLI (`talonsearch-pg-cdc`)
-Reads `DATABASE_URL` and `PGHOST`/`PGPORT`/`PGUSER`/`PGPASSWORD`/`PGDATABASE`/`PGSSLMODE`/`PGSSLROOTCERT`.
-`mapping.json` (object or array): `{ schema, table, id_col, title_col, code_col?, body_col?, tenant_id_col?, category_col?, status_col?, year_col? }`.
-```bash
-talonsearch-pg-cdc --url "$DATABASE_URL" --slot talon_slot --publication talon_pub --create-slot --backfill --compact-every 1000 --index-dir ./data/articles --mapping ./mapping.json
-```
+## PostgreSQL & MySQL/MariaDB CDC CLIs + SQLite Extension
+- **`talonsearch-pg-cdc`:** Reads `DATABASE_URL` and `PG*` env vars; `mapping.json` (object or array): `{ schema, table, id_col, title_col, code_col?, body_col?, tenant_id_col?, category_col?, status_col?, year_col?, index_dir?, index_schema?, backfill_where?, soft_delete_col?, soft_delete_value? }`. Supports `--create-slot`, `--failover-slot` (PG 17+), `--backfill`, `--reconnect-max-ms`, `--max-reconnects`.
+- **`talonsearch-mysql-cdc`:** Pure-Rust MySQL 5.7/8.x & MariaDB 10.x/11.x Binlog v4 RBR streamer (`MYSQL_URL` / `MYSQL_*`, `mysql_native_password` + `caching_sha2_password`, `rustls` TLS, `INFORMATION_SCHEMA` column + `ENUM` introspection, consistent-snapshot `--backfill`, per-table `index_dir`, soft-delete rules, durable `binlog.checkpoint` resume).
+- **`talonsearch-sqlite`:** Loadable SQLite virtual-table extension (`libtalonsearch_sqlite.{so,dylib,dll}`): `CREATE VIRTUAL TABLE docs USING talonsearch(path='./idx', stemmer='english', mode='rw|ro_live')`, `WHERE docs MATCH '...'`, `score`, `snippet`, pushed-down filters, `rowid` point lookup, transactional `INSERT`/`UPDATE`/`DELETE`, and `talonsearch_version()`.
 
 ## Common Pitfalls to Avoid
 - `need_exact_total` defaults to `false` across all transports (Block-Max WAND early-terminates for speed; pass `need_exact_total: true` for exact pagination counts).
-- Multi-term unquoted queries default to OR with proximity boost; write uppercase `a AND b` or `require_all: true` for strict intersection, and `-term` or `NOT term` for exclusion. Nested parentheses and compound mixed clauses (`"phrase" AND term`) are not supported.
-- Snippets (`highlight_body: true`) wrap matches in unescaped `<mark>...</mark>` by default (customizable via `highlight_pre`, `highlight_post`, `snippet_chars`; falls back to `title`/`code` when `body` has no match); sanitize or escape before inserting as raw HTML.
+- Multi-term unquoted queries default to OR with proximity boost; write uppercase `a AND b` or `require_all: true` for strict intersection, and `-term` or `NOT term` for exclusion. Space-separated multi-infix (`*health* *care*`) defaults to AND; use `*a*|*b*` or `*a* OR *b*` for multi-infix OR. Nested parentheses and compound mixed clauses (`"phrase" AND term`) are not supported.
+- Snippets (`highlight_body: true`) highlight `terms` (centered on the densest multi-term cluster wrapping all matched terms), `phrase`, and `prefix` (`worktree*`) queries with unescaped `<mark>...</mark>` by default; `infix`, `fuzzy`, and `match_all` return hits without snippets. Sanitize or escape before inserting as raw HTML.
 - `POST /indexes/:name` with `jsonl_path` requires starting `talonsearchd` with `--allow-local-import`; recreating an existing index returns `409 Conflict`.
 - Unknown filter keys, unknown POST search keys, and unknown GET query parameters return `400 Bad Request` (fail-closed) instead of silently running unfiltered.
-- `highlight_body` applies to `terms` and `phrase` queries only; `prefix`, `infix`, `fuzzy`, and `match_all` return hits without snippets.
-- Contiguous-range ACL pushdown depends on the segment clustering prefix `(tenant_id, status, year DESC, id)`; filters off that prefix automatically use cached Roaring bitmaps with conjunction pushdown.
-- PostgreSQL CDC requires `wal_level = logical`, `CREATE PUBLICATION`, `REPLICATION` role, and unsigned integer PKs (`u64`); `--backfill` requires `--create-slot` on a fresh index; `--sslmode require` verifies certificates via `rustls` (use `--sslrootcert` or `--sslmode no-verify` for self-signed certs). Run `talonsearchd --read-only-live` or `openReadOnlyLive` to read a CDC-owned index.
+- Contiguous-range ACL pushdown depends on the segment clustering prefix `(tenant_id, status, year DESC, id)`; filters off that prefix automatically use cached Roaring bitmaps with conjunction pushdown (and pure exclusions fold zero-copy into segment tombstones).
+- PostgreSQL CDC requires `wal_level = logical`, `CREATE PUBLICATION`, `REPLICATION` role, and unsigned integer PKs (`u64`); MySQL/MariaDB CDC requires `binlog_format = ROW`, `binlog_row_image = FULL`, and `REPLICATION SLAVE, REPLICATION CLIENT, SELECT`. Use `--sslrootcert` or `--sslmode no-verify` for self-signed certs. Run `talonsearchd --read-only-live` or `openReadOnlyLive` to read a CDC-owned index.
 
 ## Full Docs
 - [README.md](README.md) — overview and 12-engine benchmarks

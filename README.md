@@ -15,10 +15,10 @@
   <a href="#benchmarks">Benchmarks</a>&nbsp;·
   <a href="#feature--ranking-comparison">Feature comparison</a>&nbsp;·
   <a href="#quick-start">Quick start</a>&nbsp;·
-  <a href="#live-postgresql-cdc">PostgreSQL CDC</a>
+  <a href="#live-cdc-and-sqlite-extension">CDC &amp; SQLite</a>
 </p>
 
-**TalonSearch** is a full-text search engine in Rust built to run embedded in-process, as a shared-memory live reader alongside a writer daemon, or over HTTP (TCP / Unix socket) — with **zero-dependency clients** for **TypeScript / JS** (`talonsearch`, `talonsearch/handler`, Bun + Node.js `talonsearch/native`), **PHP** (`ext-ffi` + `ext-curl` TCP/UDS), **Python** (`ctypes` + `http.client` TCP/UDS), and **Go** (pure-Go TCP/UDS + runtime-loaded `NativeIndex` FFI), plus native **PostgreSQL `pgoutput` logical-replication CDC**. Documents use a fixed, typed schema (`id: u64`, `tenant_id: u32`, `category`, `status`, `year: u32`, `code`, `title`, `body`) designed for multi-tenant application and SaaS search.
+**TalonSearch** is a full-text search engine in Rust built to run embedded in-process, as a shared-memory live reader alongside a writer daemon, inside SQLite as a loadable virtual-table extension (`USING talonsearch(...)`), or over HTTP (TCP / Unix socket) — with **zero-dependency clients** for **TypeScript / JS** (`talonsearch`, `talonsearch/handler`, Bun + Node.js `talonsearch/native`), **PHP** (`ext-ffi` + `ext-curl` TCP/UDS), **Python** (`ctypes` + `http.client` TCP/UDS), and **Go** (pure-Go TCP/UDS + runtime-loaded `NativeIndex` FFI), plus native **PostgreSQL `pgoutput`** and **MySQL / MariaDB Binlog v4** CDC streamers. Documents use a fixed, typed schema (`id: u64`, `tenant_id: u32`, `category`, `status`, `year: u32`, `code`, `title`, `body`) designed for multi-tenant application and SaaS search.
 
 On the same 200,000-document benchmark corpus (`127.17 MB` JSONL), TalonSearch builds in **0.24 s** (`6.2×–59.8×` faster than 11 competing engines including Elasticsearch 9.6 and Apache Solr 9.11), takes **32.99 MB** on disk (**#1 smallest**, `1.35×` smaller than ParadeDB/Solr, `1.43×` smaller than Elasticsearch, `4.5×` smaller than Manticore, `6.4×` smaller than Sphinx, `10.6×` smaller than Meilisearch), uses **33.4 MB** steady daemon RSS after all Q1–Q10 queries (`9.5×–46.9×` less RAM than competitors), and passes **all 10/10 query workloads** in **1.7–38.7 µs** embedded (**7.9–44.7 µs** daemon HTTP/UDS) under the **MIT** license. At **10,000,000 documents** (`6,544.8 MiB` / `6.39 GiB` raw JSONL), TalonSearch builds in **18.2 s** (`549k docs/sec`, `359 MB/s`), takes **2,099.6 MiB** (`2.05 GiB`) on disk (`220 B/doc`), uses **559.8 MB** steady daemon RAM, and answers rare terms in `7.5 µs`, stemmed queries in `24.7 µs`, Boolean OR + proximity in `25.7 µs`, exact phrases in `36.5 µs`, common keywords in `53.3 µs` (`80.2 µs` daemon), random `getDoc` in `5.8 µs`, and live write-to-search in `7.5 µs`.
 
@@ -28,8 +28,8 @@ On the same 200,000-document benchmark corpus (`127.17 MB` JSONL), TalonSearch b
 
 - **Fastest across all 10 benchmarked Q1–Q10 workloads.** Index-time DocID clustering (`(tenant_id, status, year DESC, id)`), stride-level `max_qtf` & title/code skip tables, compact title-only posting/position streams, exact title-first Block-Max WAND with inline proximity over adaptive PFOR-BP128 postings, zero-Zstd positions, Rayon parallel multi-segment fan-out, and cached Roaring ACL bitmaps keep keyword (`2.2 µs`), stemming (`3.9 µs`), Boolean OR + proximity (`16.1 µs`), phrase (`19.9 µs`), infix (`7.9 µs`), ACL-filtered (`5.3 µs`), fuzzy (`5.3 µs`), phrase + 20 snippets (`38.7 µs`), and live-write (`5.6 µs`) queries in single- to low-double-digit microseconds embedded (**7.9–44.7 µs** over pooled HTTP/1.1 Unix sockets).
 - **Smallest on disk and lightest in RAM.** 16-byte `TermMeta` (`-50%` dictionary RAM), varint-delta block headers, adaptive PFOR-BP128 postings & flipped mixed TFs, all-single & adaptive sparse/bitmap PFOR positions, shared-wave streaming Zstd dictionaries, columnar Zstd level-9 8-doc docstore blocks (configurable `4 | 8 | 16`), inline `df=1` singletons, flat byte-arena parallel builds, tiered multi-segment `O(N_L0)` flushes (`12.6 ms` for 1,000 docs), non-contiguous wave-bounded compaction, and `mimalloc` arena purging keep disk footprint at `32.99 MB` (`26%` of raw JSONL) and steady daemon RSS at `33.4 MB` post-query (`559.8 MB` at 10,000,000 docs), while the `epoll`/`poll` idle keep-alive multiplexer holds up to 10,000 concurrent idle keep-alive sockets cleanly.
-- **Full-featured, deterministic ranking.** Multi-field `BM25F` with index-time and **query-time `field_weights`**, **`3×` title-weighted proximity**, **`2.5×` title-phrase boost**, global cross-segment IDF parity, **18 Snowball stemmer languages** + exact `"none"` mode, query-time synonyms, exact & slop phrases (`"a b"~3`), prefix (`pol*`), arbitrary infix (`*sub*`), inline fuzzy (`~1`/`~2`), boolean exclusion (`-term`/`NOT`), single-field scopes (`@title`/`@code`/`@body`), richer `IN`/`NOT IN` filters + match-all (`q=""`), custom `sort_by` (`year_desc`/`year_asc`/`id_asc`/`id_desc`), customizable snippets, `explain: true` score breakdowns, and deterministic composite tie-breaking (`(tenant_id, status, year DESC, id)`, which reduces to `id ASC` within any tenant/status/year group).
-- **Zero-IPC live reads (Bun + Node.js) + Postgres CDC.** A lock-free 64-byte `state.shm` header lets co-located Bun (`bun:ffi`) and Node.js (zero-dep Node-API `process.dlopen`, `2.3 µs` on 200k docs — `132×` faster than Node HTTP) processes read live WAL writes, flushes, and compactions with zero socket overhead, while `talonsearch-pg-cdc` streams PostgreSQL `pgoutput` logical replication directly into sorted segments with durable `lsn.checkpoint` resume.
+- **Full-featured, deterministic ranking.** Multi-field `BM25F` with index-time and **query-time `field_weights`**, **`3×` title-weighted proximity**, **`2.5×` title-phrase boost**, global cross-segment IDF parity, **18 Snowball stemmer languages** + exact `"none"` mode, query-time synonyms, exact & slop phrases (`"a b"~3`), prefix (`pol*`) with snippets, single and multi-term infix (`*sub*`, `*a*|*b*`, `*a* *b*`), inline fuzzy (`~1`/`~2`), boolean exclusion (`-term`/`NOT`), single-field scopes (`@title`/`@code`/`@body`), richer `IN`/`NOT IN` filters + match-all (`q=""`), custom `sort_by` (`year_desc`/`year_asc`/`id_asc`/`id_desc`), multi-term cluster snippets, `explain: true` score breakdowns, and deterministic composite tie-breaking (`(tenant_id, status, year DESC, id)`, which reduces to `id ASC` within any tenant/status/year group).
+- **Zero-IPC live reads (Bun + Node.js), SQLite virtual table & database CDC.** A lock-free 64-byte `state.shm` header lets co-located Bun (`bun:ffi`), Node.js (zero-dep Node-API `process.dlopen`, `2.3 µs` on 200k docs — `132×` faster than Node HTTP), PHP, Python, Go, and SQLite (`libtalonsearch_sqlite`) processes read live WAL writes, flushes, and compactions with zero socket overhead, while `talonsearch-pg-cdc` (PostgreSQL `pgoutput`) and `talonsearch-mysql-cdc` (MySQL / MariaDB Binlog v4) stream live database changes directly into isolated per-table indexes with durable checkpoint resume.
 
 ---
 
@@ -108,7 +108,7 @@ See [docs/benchmarks.md](docs/benchmarks.md) for the complete 12-engine, 10-quer
 cargo build --release --workspace
 ```
 
-Produces `target/release/talonsearchd` (multi-index daemon), `target/release/talonsearch-pg-cdc` (live PostgreSQL CDC streamer), and `target/release/libtalonsearch_ffi.so` (or `.dylib` / `.dll` C-ABI library).
+Produces `target/release/talonsearchd` (multi-index daemon), `target/release/talonsearch-pg-cdc` (PostgreSQL CDC streamer), `target/release/talonsearch-mysql-cdc` (MySQL/MariaDB binlog CDC streamer), `target/release/libtalonsearch_ffi.{so,dylib,dll}` (C-ABI + Node-API library), and `target/release/libtalonsearch_sqlite.{so,dylib,dll}` (loadable SQLite virtual-table extension).
 
 ### 2. Zero-dependency TypeScript package (`packages/talonsearch`)
 
@@ -152,35 +152,56 @@ For AI coding assistants and LLM tooling, see [llms.txt](llms.txt) for a compact
 
 ---
 
-## Live PostgreSQL CDC
+## Live CDC and SQLite extension
 
-`talonsearch-pg-cdc` speaks the PostgreSQL v3 logical-replication wire protocol (`replication=database`, `pgoutput` v1 binary protocol, `SCRAM-SHA-256` auth, and `rustls` TLS) with zero external database drivers. Pass `--backfill` on first run to stream a snapshot-consistent `COPY ... TO STDOUT` initial load before switching seamlessly to live WAL streaming (`INSERT`/`UPDATE`/`DELETE`), `StandbyStatusUpdate` acks, `state.shm` live visibility, and crash-safe `lsn.checkpoint` resume:
+### PostgreSQL (`talonsearch-pg-cdc`) and MySQL / MariaDB (`talonsearch-mysql-cdc`)
+
+Both CDC connectors speak their native wire protocols in pure Rust (`rustls` TLS, zero C database drivers), support per-table `index_dir`/`index_schema` isolation, `backfill_where` + `soft_delete_col`/`soft_delete_value` rules, bounded reconnect backoff, `state.shm` live visibility, and crash-safe WAL-synced checkpoints:
 
 ```bash
+# PostgreSQL pgoutput logical replication (--failover-slot supported on PG 17+)
 PGPASSWORD=... ./target/release/talonsearch-pg-cdc \
   --host 127.0.0.1 --port 5432 --user cdc_user --database app \
   --sslmode prefer --slot talon_slot --publication talon_pub \
   --create-slot --backfill \
-  --index-dir ./data/articles --mapping ./mapping.json
+  --index-dir ./data --mapping ./mapping.json
+
+# MySQL 5.7/8.x & MariaDB 10.x/11.x Binlog v4 row-based replication
+MYSQL_PWD=... ./target/release/talonsearch-mysql-cdc \
+  --host 127.0.0.1 --port 3306 --user cdc_user --database app \
+  --sslmode prefer --backfill \
+  --index-dir ./data --mapping ./mapping.json
+```
+
+### Loadable SQLite virtual-table extension (`talonsearch-sqlite`)
+
+Load `libtalonsearch_sqlite.{so,dylib,dll}` into `sqlite3`, Python `sqlite3`, or `bun:sqlite` for FTS5-style `MATCH` queries, BM25F scoring, multi-term/prefix snippets, pushed-down Roaring filters, transactional `INSERT`/`UPDATE`/`DELETE`, and `mode='ro_live'` `state.shm` sync alongside a writer:
+
+```sql
+.load ./target/release/libtalonsearch_sqlite
+CREATE VIRTUAL TABLE docs USING talonsearch(path='./data/articles', stemmer='english', min_infix_len=2);
+SELECT rowid, score, title, snippet FROM docs WHERE docs MATCH 'family leave' AND tenant_id = 7 LIMIT 10;
 ```
 
 ---
 
 ## Workspace layout
 
-| Path                                                     | Role                                                                                                                                                                                                                                                                           |
-| -------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| [`crates/talonsearch-core`](crates/talonsearch-core)     | Core Segment v2.2 format, 16-byte `TermMeta`, compact title-only index, adaptive PFOR-BP128 postings & positions, columnar 8-doc Zstd docstore, streaming `dict.zst`/delta-varint `infix.zst`, Roaring filters, `state.shm` live sync, query parser & BM25F / proximity scorer |
-| [`crates/talonsearch-ffi`](crates/talonsearch-ffi)       | C-ABI & zero-dependency Node-API `cdylib` (`talon_open`, `talon_open_or_create`, `talon_open_read_only_live`, `talon_search_fast`, `talon_exec_json`, …)                                                                                                                       |
-| [`crates/talonsearchd`](crates/talonsearchd)             | Multi-index daemon (`mimalloc`) serving HTTP/1.1 over TCP and Unix domain sockets                                                                                                                                                                                              |
-| [`crates/talonsearch-pg-cdc`](crates/talonsearch-pg-cdc) | PostgreSQL `pgoutput` v1 decoder, `SCRAM-SHA-256`/TLS `START_REPLICATION` CLI, snapshot `COPY` backfill, and LSN checkpointing                                                                                                                                                 |
-| [`packages/talonsearch`](packages/talonsearch)           | Zero-dependency TypeScript package (`talonsearch` HTTP client, `talonsearch/handler` Fetch + Node adapters, and Bun + Node.js `talonsearch/native` FFI/Node-API)                                                                                                               |
-| [`packages/php`](packages/php)                           | Zero-dependency PHP 8.1+ client (`TalonHttpClient` over `ext-curl` TCP/Unix socket + `TalonNativeIndex` over `ext-ffi` with `state.shm` live sync)                                                                                                                             |
-| [`packages/python`](packages/python)                     | Zero-dependency Python 3.10+ client (`TalonHttpClient` over stdlib TCP/Unix socket + `TalonNativeIndex` over `ctypes` with `state.shm` live sync)                                                                                                                              |
-| [`packages/go`](packages/go)                             | Zero-dependency Go 1.22+ client (`Client` pure-Go TCP/Unix socket + runtime-loaded `NativeIndex` FFI with `OpenReadOnlyLive` `state.shm` sync)                                                                                                                                 |
-| [`conformance/`](conformance)                            | Cross-transport parity tests across embedded FFI, live reader, and HTTP TCP/UDS                                                                                                                                                                                                |
-| [`bench/`](bench)                                        | Reproducible benchmark runner, SVG chart generator, and release/README number-drift gate                                                                                                                                                                                       |
-| [`docs/`](docs)                                          | [Guide](docs/guide.md), [Benchmarks](docs/benchmarks.md), and dual-theme SVG assets                                                                                                                                                                                            |
+| Path                                                           | Role                                                                                                                                                                                                                                                                           |
+| -------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| [`crates/talonsearch-core`](crates/talonsearch-core)           | Core Segment v2.2 format, 16-byte `TermMeta`, compact title-only index, adaptive PFOR-BP128 postings & positions, columnar 8-doc Zstd docstore, streaming `dict.zst`/delta-varint `infix.zst`, Roaring filters, `state.shm` live sync, query parser & BM25F / proximity scorer |
+| [`crates/talonsearch-ffi`](crates/talonsearch-ffi)             | C-ABI & zero-dependency Node-API `cdylib` (`talon_open`, `talon_open_or_create`, `talon_open_read_only_live`, `talon_search_fast`, `talon_exec_json`, `talon_version`, `talon_build_info`, …)                                                                                  |
+| [`crates/talonsearch-sqlite`](crates/talonsearch-sqlite)       | Zero-dependency loadable SQLite virtual-table extension (`USING talonsearch(...)`, `MATCH`, `score`, `snippet`, pushed-down filters, `ro_live` `state.shm` sync)                                                                                                               |
+| [`crates/talonsearchd`](crates/talonsearchd)                   | Multi-index daemon (`mimalloc`) serving HTTP/1.1 over TCP and Unix domain sockets                                                                                                                                                                                              |
+| [`crates/talonsearch-pg-cdc`](crates/talonsearch-pg-cdc)       | PostgreSQL `pgoutput` v1 decoder, `SCRAM-SHA-256`/TLS `START_REPLICATION` CLI, snapshot `COPY` backfill, per-table isolation, soft-delete rules, PG 17+ failover slots, and LSN checkpointing                                                                                  |
+| [`crates/talonsearch-mysql-cdc`](crates/talonsearch-mysql-cdc) | Pure-Rust MySQL 5.7/8.x & MariaDB 10.x/11.x Binlog v4 row-based CDC decoder, TLS/auth streamer, `INFORMATION_SCHEMA` introspection, consistent-snapshot backfill, and durable binlog checkpointing                                                                             |
+| [`packages/talonsearch`](packages/talonsearch)                 | Zero-dependency TypeScript package (`talonsearch` HTTP client, `talonsearch/handler` Fetch + Node adapters, and Bun + Node.js `talonsearch/native` FFI/Node-API)                                                                                                               |
+| [`packages/php`](packages/php)                                 | Zero-dependency PHP 8.1+ client (`TalonHttpClient` over `ext-curl` TCP/Unix socket + `TalonNativeIndex` over `ext-ffi` with `state.shm` live sync)                                                                                                                             |
+| [`packages/python`](packages/python)                           | Zero-dependency Python 3.10+ client (`TalonHttpClient` over stdlib TCP/Unix socket + `TalonNativeIndex` over `ctypes` with `state.shm` live sync)                                                                                                                              |
+| [`packages/go`](packages/go)                                   | Zero-dependency Go 1.22+ client (`Client` pure-Go TCP/Unix socket + runtime-loaded `NativeIndex` FFI with `OpenReadOnlyLive` `state.shm` sync)                                                                                                                                 |
+| [`conformance/`](conformance)                                  | Cross-transport parity tests across embedded FFI, live reader, and HTTP TCP/UDS                                                                                                                                                                                                |
+| [`bench/`](bench)                                              | Reproducible benchmark runner, SVG chart generator, and release/README number-drift gate                                                                                                                                                                                       |
+| [`docs/`](docs)                                                | [Guide](docs/guide.md), [Benchmarks](docs/benchmarks.md), and dual-theme SVG assets                                                                                                                                                                                            |
 
 ---
 
@@ -190,7 +211,9 @@ PGPASSWORD=... ./target/release/talonsearch-pg-cdc \
 bun install --frozen-lockfile
 bun run check        # bun fmt, oxlint, bun --check, shellcheck/shfmt, cargo clippy -D warnings, cargo test, bun test
 bun run test:node    # Node.js Node-API + state.shm + writer.lock verification
+bun run test:sqlite  # SQLite loadable virtual-table extension end-to-end tests
 bun run test:php     # PHP ext-curl + ext-ffi tests (also test:python, test:go)
+bun run install:local && bun run install:check  # atomic versioned install into ~/.local/share/talonsearch/current
 bun run bench:quick  # 50k-doc quick benchmark
 bun run bench:full   # 200k-doc full benchmark
 bun run bench:charts # regenerate all docs/*-{dark,light}.svg charts from bench/results/*.json

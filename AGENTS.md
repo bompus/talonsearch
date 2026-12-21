@@ -49,7 +49,7 @@ maintainer's go.
 - Do not add `panic = "abort"` or `-C target-cpu=native` to `Cargo.toml`
   release profiles so prebuilt shared libraries stay portable and panic-safe.
 - Keep `crates/talonsearch-core` free of HTTP/async runtime bloat; network I/O
-  belongs in `talonsearchd` and `talonsearch-pg-cdc`.
+  belongs in `talonsearchd`, `talonsearch-pg-cdc`, and `talonsearch-mysql-cdc`.
 
 ## Public repository
 

@@ -145,6 +145,8 @@ pub struct TableMapInfo {
     pub column_names: Option<Vec<String>>,
     /// Per-column unsigned hint (from `TABLE_MAP` optional metadata or external `INFORMATION_SCHEMA`).
     pub unsigned_flags: Vec<bool>,
+    /// Optional 1-based ENUM value labels per column (populated from `INFORMATION_SCHEMA.COLUMNS`).
+    pub enum_labels: Vec<Option<Vec<String>>>,
 }
 
 #[derive(Debug, Clone)]
@@ -272,6 +274,8 @@ pub struct BinlogDecoder {
     pub table_maps: FxHashMap<u64, TableMapInfo>,
     /// Optional external unsigned flags per `schema.table` (populated from `INFORMATION_SCHEMA`).
     pub table_unsigned: FxHashMap<String, Vec<bool>>,
+    /// Optional external ENUM value labels per `schema.table` (populated from `INFORMATION_SCHEMA`).
+    pub table_enums: FxHashMap<String, Vec<Option<Vec<String>>>>,
 }
 
 impl BinlogDecoder {
@@ -282,6 +286,11 @@ impl BinlogDecoder {
     /// Registers column unsigned flags for `schema.table` (e.g. from `INFORMATION_SCHEMA.COLUMNS`).
     pub fn set_table_unsigned(&mut self, schema: &str, table: &str, unsigned: Vec<bool>) {
         self.table_unsigned.insert(format!("{schema}.{table}"), unsigned);
+    }
+
+    /// Registers 1-based ENUM value labels per column for `schema.table`.
+    pub fn set_table_enums(&mut self, schema: &str, table: &str, enums: Vec<Option<Vec<String>>>) {
+        self.table_enums.insert(format!("{schema}.{table}"), enums);
     }
 
     /// Decodes one complete Binlog v4 event frame (starting at the 19-byte header).
@@ -314,10 +323,31 @@ impl BinlogDecoder {
             return Ok((header, ev));
         }
 
-        // Artificial ROTATE_EVENT (timestamp == 0, next_position == 0) sent at stream start has no CRC32.
+        // Artificial ROTATE_EVENT (timestamp == 0, next_position == 0) sent at stream start and
+        // after FLUSH LOGS: MariaDB 10.2+ and MySQL 8+ append a 4-byte CRC32 even on artificial
+        // rotates (including before FORMAT_DESCRIPTION_EVENT arrives), whereas MySQL 5.6 omits it.
+        // Self-verify the trailing CRC32 so both server behaviors strip cleanly without corrupting
+        // the binlog filename.
         let is_artificial_rotate =
             header.event_type == EVENT_ROTATE && header.timestamp == 0 && header.next_position == 0;
-        let payload = if self.checksum == ChecksumAlg::Crc32 && !is_artificial_rotate {
+        let payload = if is_artificial_rotate {
+            if raw_event.len() >= EVENT_HEADER_LEN + 8 + 4 {
+                let body_end = raw_event.len() - 4;
+                let expected = u32::from_le_bytes([
+                    raw_event[body_end],
+                    raw_event[body_end + 1],
+                    raw_event[body_end + 2],
+                    raw_event[body_end + 3],
+                ]);
+                if crc32fast::hash(&raw_event[..body_end]) == expected {
+                    &raw_event[EVENT_HEADER_LEN..body_end]
+                } else {
+                    &raw_event[EVENT_HEADER_LEN..]
+                }
+            } else {
+                &raw_event[EVENT_HEADER_LEN..]
+            }
+        } else if self.checksum == ChecksumAlg::Crc32 {
             if raw_event.len() < EVENT_HEADER_LEN + 4 {
                 return Err(DecodeError("binlog event too short for CRC32 trailer".to_owned()));
             }
@@ -352,6 +382,11 @@ impl BinlogDecoder {
                 if let Some(ext_u) = self.table_unsigned.get(&key) {
                     if ext_u.len() == tm.column_types.len() {
                         tm.unsigned_flags.clone_from(ext_u);
+                    }
+                }
+                if let Some(ext_e) = self.table_enums.get(&key) {
+                    if ext_e.len() == tm.column_types.len() {
+                        tm.enum_labels.clone_from(ext_e);
                     }
                 }
                 self.table_maps.insert(tm.table_id, tm.clone());
@@ -608,6 +643,7 @@ fn decode_table_map(payload: &[u8]) -> Result<TableMapInfo, DecodeError> {
         column_meta,
         column_names,
         unsigned_flags,
+        enum_labels: vec![None; col_count],
     })
 }
 
@@ -661,7 +697,8 @@ fn decode_single_row(
         let ct = tm.column_types[i];
         let meta = tm.column_meta[i];
         let unsigned = tm.unsigned_flags.get(i).copied().unwrap_or(false);
-        vals.push(decode_field_value(r, ct, meta, unsigned)?);
+        let enum_lbls = tm.enum_labels.get(i).and_then(|o| o.as_deref());
+        vals.push(decode_field_value(r, ct, meta, unsigned, enum_lbls)?);
     }
     Ok(vals)
 }
@@ -671,6 +708,7 @@ fn decode_field_value(
     col_type: u8,
     meta: u16,
     unsigned: bool,
+    enum_labels: Option<&[String]>,
 ) -> Result<RowValue, DecodeError> {
     match col_type {
         MYSQL_TYPE_NULL => Ok(RowValue::Null),
@@ -793,7 +831,13 @@ fn decode_field_value(
                         2 => u64::from(r.read_u16_le()?),
                         _ => return Err(DecodeError(format!("unsupported ENUM len {max_len}"))),
                     };
-                    Ok(RowValue::Uint(v))
+                    if let Some(label) = enum_labels
+                        .and_then(|l| v.checked_sub(1).and_then(|idx| l.get(idx as usize)))
+                    {
+                        Ok(RowValue::Text(label.clone()))
+                    } else {
+                        Ok(RowValue::Uint(v))
+                    }
                 }
                 MYSQL_TYPE_SET => {
                     let b = r.read_bytes(max_len)?;

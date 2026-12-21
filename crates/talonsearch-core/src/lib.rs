@@ -2585,7 +2585,7 @@ mod tests {
         let mut docs = Vec::with_capacity(400);
         for i in 1u64..=400 {
             let status = if i % 2 == 0 { "injected" } else { "other" };
-            let category = if i % 3 == 0 { "claude" } else { "codex" };
+            let category = if i % 3 == 0 { "docs" } else { "code" };
             let rare = if matches!(i, 5 | 200 | 395) { " bluelake" } else { "" };
             docs.push(DocInput {
                 id: i,
@@ -2634,10 +2634,10 @@ mod tests {
 
         // 4. Positive broad filter + rare term (tests sparse-block `fbm.contains` crossover).
         let mut q_pos = parse_query("bluelake", 10);
-        q_pos.filter.category = Some("codex".into());
+        q_pos.filter.category = Some("code".into());
         q_pos.need_exact_total = true;
         let r_pos = eng.search(&q_pos);
-        // i=5 deleted; i=200 (200%3==2 codex), i=395 (395%3==2 codex)
+        // i=5 deleted; i=200 (200%3==2 code), i=395 (395%3==2 code)
         assert_eq!(r_pos.total_hits, 2);
 
         drop(eng);

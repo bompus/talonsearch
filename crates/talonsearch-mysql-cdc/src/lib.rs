@@ -240,16 +240,18 @@ impl MysqlCdcProcessor {
         &self.mapping_list
     }
 
-    /// Registers ordered column names and unsigned flags for `schema.table` (e.g. from `INFORMATION_SCHEMA`).
+    /// Registers ordered column names, unsigned flags, and optional ENUM labels for `schema.table`.
     pub fn set_table_metadata(
         &mut self,
         schema: &str,
         table: &str,
         columns: Vec<String>,
         unsigned_flags: Vec<bool>,
+        enum_labels: Vec<Option<Vec<String>>>,
     ) {
         self.table_columns.insert(format!("{schema}.{table}"), columns);
         self.decoder.set_table_unsigned(schema, table, unsigned_flags);
+        self.decoder.set_table_enums(schema, table, enum_labels);
     }
 
     pub fn compact_all(&self, threads: usize) -> io::Result<()> {
@@ -931,6 +933,21 @@ mod tests {
         .unwrap();
         assert_eq!(reloaded.checkpoint().file, "mysql-bin.000001");
         assert_eq!(reloaded.checkpoint().pos, 831);
+
+        // Artificial ROTATE_EVENT with trailing CRC32 (MariaDB 10.2+ / MySQL 8+ on FLUSH LOGS)
+        // must strip the 4-byte checksum cleanly instead of appending binary garbage to filename.
+        let mut rot_payload = Vec::new();
+        rot_payload.extend_from_slice(&4u64.to_le_bytes());
+        rot_payload.extend_from_slice(b"mariadb-bin.000002");
+        let artificial_crc_rot = make_frame(EVENT_ROTATE, 0, 0, &rot_payload, true);
+        let (_, ev) = proc.decoder.decode_event(&artificial_crc_rot).unwrap();
+        match ev {
+            BinlogEvent::Rotate { next_position, next_file } => {
+                assert_eq!(next_position, 4);
+                assert_eq!(next_file, "mariadb-bin.000002");
+            }
+            other => panic!("expected Rotate, got {other:?}"),
+        }
 
         drop((reloaded, proc, laws_reader, guides_reader, laws_eng, guides_eng));
         let _ = fs::remove_dir_all(&root);

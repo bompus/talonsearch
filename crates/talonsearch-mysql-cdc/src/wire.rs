@@ -971,6 +971,48 @@ fn validate_backfill_where(expr: &str) -> io::Result<()> {
     Ok(())
 }
 
+fn parse_enum_labels(column_type: &str) -> Option<Vec<String>> {
+    let trimmed = column_type.trim();
+    if trimmed.len() < 7 || !trimmed[..5].eq_ignore_ascii_case("enum(") || !trimmed.ends_with(')') {
+        return None;
+    }
+    let inner = &trimmed[5..trimmed.len() - 1];
+    let bytes = inner.as_bytes();
+    let mut labels = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        while i < bytes.len() && (bytes[i] == b' ' || bytes[i] == b',') {
+            i += 1;
+        }
+        if i >= bytes.len() || bytes[i] != b'\'' {
+            break;
+        }
+        i += 1;
+        let mut val = String::new();
+        while i < bytes.len() {
+            if bytes[i] == b'\'' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                    val.push('\'');
+                    i += 2;
+                    continue;
+                }
+                i += 1;
+                break;
+            }
+            if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                val.push(bytes[i + 1] as char);
+                i += 2;
+                continue;
+            }
+            let ch = inner[i..].chars().next().unwrap();
+            val.push(ch);
+            i += ch.len_utf8();
+        }
+        labels.push(val);
+    }
+    (!labels.is_empty()).then_some(labels)
+}
+
 fn introspect_table_columns(
     conn: &mut MysqlConn,
     processor: &mut MysqlCdcProcessor,
@@ -989,14 +1031,16 @@ fn introspect_table_columns(
             if !rows.is_empty() {
                 let mut cols = Vec::with_capacity(rows.len());
                 let mut unsigned = Vec::with_capacity(rows.len());
+                let mut enums = Vec::with_capacity(rows.len());
                 for r in rows {
                     let cname = r.first().and_then(Clone::clone).unwrap_or_default();
-                    let ctype =
-                        r.get(1).and_then(|o| o.as_deref()).unwrap_or("").to_ascii_lowercase();
+                    let raw_type = r.get(1).and_then(|o| o.as_deref()).unwrap_or("");
+                    let ctype_low = raw_type.to_ascii_lowercase();
                     cols.push(cname);
-                    unsigned.push(ctype.contains("unsigned"));
+                    unsigned.push(ctype_low.contains("unsigned"));
+                    enums.push(parse_enum_labels(raw_type));
                 }
-                processor.set_table_metadata(&schema, &table, cols, unsigned);
+                processor.set_table_metadata(&schema, &table, cols, unsigned, enums);
             }
         }
     }
