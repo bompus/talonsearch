@@ -4,6 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { TalonHttpClient } from "../src/http.ts";
+import { TalonNativeIndex as BunNativeIndex } from "../src/native-bun.ts";
 import { TalonNativeIndex } from "../src/native.ts";
 
 const REPO_ROOT = path.resolve(import.meta.dir, "../../..");
@@ -277,6 +278,18 @@ describe("talonsearch client transports + hybrid state.shm sync", () => {
 
       // Safe-integer ID guard rejects > 2^53 - 1
       expect(() => liveReader.getDoc(Number.MAX_SAFE_INTEGER + 1)).toThrow(RangeError);
+
+      // Static Bun export condition (`native-bun.ts`) matches `native.ts` behavior identically
+      expect(BunNativeIndex.version()).toBe(TalonNativeIndex.version());
+      expect(BunNativeIndex.buildInfo()).toEqual(TalonNativeIndex.buildInfo());
+      const bunReader = BunNativeIndex.openReadOnlyLive(path.join(tmpDir, "data", "articles"));
+      try {
+        const bunRes = bunReader.search("family", { limit: 5, need_exact_total: true });
+        expect(bunRes.total_hits).toBe(1);
+        expect(bunRes.hits[0]?.id).toBe(1);
+      } finally {
+        bunReader.close();
+      }
     } finally {
       liveReader.close();
     }

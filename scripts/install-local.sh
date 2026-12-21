@@ -94,6 +94,7 @@ if [[ "$MODE" == "check" ]]; then
     "$LIB_DIR/$LIB_NAME" \
     "$LIB_DIR/$SQLITE_LIB_NAME" \
     "$CURRENT_LINK/sdk/dist/native.js" \
+    "$CURRENT_LINK/sdk/dist/native-bun.js" \
     "$BUILD_INFO"; do
     if [[ ! -e "$target_file" ]]; then
       echo "missing installed artifact: $target_file" >&2
@@ -231,7 +232,8 @@ cat >"$STAGE_DIR/build-info.json" <<EOF
   "prefix": "${PREFIX}",
   "release_dir": "${RELEASE_DIR}",
   "lib_path": "${CURRENT_LINK}/lib/${LIB_NAME}",
-  "sdk_path": "${CURRENT_LINK}/sdk/dist/native.js"
+  "sdk_path": "${CURRENT_LINK}/sdk/dist/native.js",
+  "sdk_bun_path": "${CURRENT_LINK}/sdk/dist/native-bun.js"
 }
 EOF
 chmod 0644 "$STAGE_DIR/build-info.json"

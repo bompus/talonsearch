@@ -38,8 +38,16 @@
       "default": "./dist/handler.js"
     },
     "./native": {
+      "bun": {
+        "types": "./dist/native-bun.d.ts",
+        "default": "./dist/native-bun.js"
+      },
       "types": "./dist/native.d.ts",
       "default": "./dist/native.js"
+    },
+    "./native/bun": {
+      "types": "./dist/native-bun.d.ts",
+      "default": "./dist/native-bun.js"
     }
   },
   "scripts": {
