@@ -56,6 +56,7 @@ const MAX_CONCURRENT_CONNS: usize = 10_000;
 #[cfg(not(unix))]
 const MAX_CONCURRENT_CONNS: usize = 1024;
 const IDLE_READ_TIMEOUT: Duration = Duration::from_secs(60);
+const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 #[cfg(unix)]
 const HOT_KEEPALIVE_TIMEOUT: Duration = Duration::from_millis(2);
 const CONN_BUF_CAP: usize = 4 * 1024;
@@ -335,6 +336,9 @@ const fn default_proximity() -> bool {
 
 impl FlatSearchBody {
     fn into_search_request(self) -> Result<SearchRequest, String> {
+        if let Some(ref fw) = self.field_weights {
+            fw.validate().map_err(str::to_owned)?;
+        }
         let limit = self.limit.clamp(1, MAX_SEARCH_LIMIT);
         let offset = self.offset.min(MAX_SEARCH_OFFSET);
         let text_q = match (self.q, self.query) {
@@ -745,6 +749,18 @@ impl ConnStream {
         }
     }
 
+    fn set_write_timeout(&self, dur: Option<Duration>) {
+        match self {
+            Self::Tcp(s) => {
+                let _ = s.set_write_timeout(dur);
+            }
+            #[cfg(unix)]
+            Self::Unix(s) => {
+                let _ = s.set_write_timeout(dur);
+            }
+        }
+    }
+
     #[cfg(unix)]
     fn raw_fd(&self) -> RawFd {
         match self {
@@ -882,6 +898,7 @@ impl ServerRuntime {
     }
 
     fn accept_stream(&self, mut stream: ConnStream) {
+        stream.set_write_timeout(Some(WRITE_TIMEOUT));
         let prev = self.reg.active_conns.fetch_add(1, Ordering::AcqRel);
         if prev >= MAX_CONCURRENT_CONNS {
             self.reg.active_conns.fetch_sub(1, Ordering::AcqRel);
@@ -957,6 +974,7 @@ impl ServerRuntime {
     }
 
     fn accept_stream(&self, mut stream: ConnStream) {
+        stream.set_write_timeout(Some(WRITE_TIMEOUT));
         let prev = self.reg.active_conns.fetch_add(1, Ordering::AcqRel);
         if prev >= MAX_CONCURRENT_CONNS {
             self.reg.active_conns.fetch_sub(1, Ordering::AcqRel);
@@ -1035,15 +1053,25 @@ impl ServerRuntime {
     fn poller_loop(&self, wake_rd: RawFd) {
         // O(ready) Linux epoll poller for up to 10,000 idle keep-alive sockets (eliminates O(C)
         // `poll(2)` array rebuilds on every park/wake).
+        const WAKE_TOKEN: u64 = u64::MAX;
         #[expect(unsafe_code, reason = "Linux epoll_create1 for O(ready) idle socket polling")]
         let epfd = unsafe { libc::epoll_create1(libc::EPOLL_CLOEXEC) };
         if epfd < 0 {
             self.poller_loop_poll(wake_rd);
             return;
         }
-        let mut wake_ev = libc::epoll_event { events: libc::EPOLLIN as u32, u64: 0 };
+        let mut wake_ev = libc::epoll_event { events: libc::EPOLLIN as u32, u64: WAKE_TOKEN };
         #[expect(unsafe_code, reason = "register wakeup pipe fd on epoll instance")]
-        let _ = unsafe { libc::epoll_ctl(epfd, libc::EPOLL_CTL_ADD, wake_rd, &raw mut wake_ev) };
+        let wake_rc =
+            unsafe { libc::epoll_ctl(epfd, libc::EPOLL_CTL_ADD, wake_rd, &raw mut wake_ev) };
+        if wake_rc < 0 {
+            #[expect(unsafe_code, reason = "close epoll fd before falling back to poll(2)")]
+            unsafe {
+                libc::close(epfd);
+            }
+            self.poller_loop_poll(wake_rd);
+            return;
+        }
 
         let mut idle: std::collections::HashMap<RawFd, ManagedConn> =
             std::collections::HashMap::with_capacity(256);
@@ -1072,9 +1100,15 @@ impl ServerRuntime {
             let n = unsafe {
                 libc::epoll_wait(epfd, events.as_mut_ptr(), events.len() as i32, timeout_ms)
             };
+            if n < 0 {
+                if std::io::Error::last_os_error().kind() != ErrorKind::Interrupted {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                continue;
+            }
             if n > 0 {
                 for ev in &events[..n as usize] {
-                    if ev.u64 == 0 {
+                    if ev.u64 == WAKE_TOKEN {
                         let mut drain = [0u8; 64];
                         #[expect(unsafe_code, reason = "drain non-blocking wakeup pipe")]
                         while unsafe { libc::read(wake_rd, drain.as_mut_ptr().cast(), drain.len()) }
@@ -1179,15 +1213,26 @@ enum LineRead {
 const MAX_HTTP_TOTAL_HEADER_BYTES: usize = 64 * 1024;
 
 /// Zero-allocation bounded line reader: reuses `out` across every HTTP request line and header.
-fn read_bounded_line<R: BufRead>(r: &mut R, out: &mut Vec<u8>, max_bytes: usize) -> LineRead {
+/// When a 2 ms hot keep-alive timeout fires mid-line or while reading headers, `upgrade_timeout`
+/// widens the socket read timeout to `IDLE_READ_TIMEOUT` and resumes instead of dropping split packets.
+fn read_bounded_line<R: BufRead>(
+    r: &mut R,
+    out: &mut Vec<u8>,
+    max_bytes: usize,
+    allow_idle_before_first_byte: bool,
+    mut upgrade_timeout: impl FnMut(&mut R) -> bool,
+) -> LineRead {
     out.clear();
     loop {
         let buf = match r.fill_buf() {
             Ok(b) => b,
-            Err(e)
-                if out.is_empty()
-                    && matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) =>
-            {
+            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                if allow_idle_before_first_byte && out.is_empty() {
+                    return LineRead::IdleTimeout;
+                }
+                if upgrade_timeout(r) {
+                    continue;
+                }
                 return LineRead::IdleTimeout;
             }
             Err(_) => return LineRead::Eof,
@@ -1260,11 +1305,25 @@ fn serve_one_http_request(
         #[cfg(not(unix))]
         let _ = use_hot_timeout;
 
-        match read_bounded_line(reader, &mut s.req_line, MAX_HTTP_HEADER_BYTES) {
+        let req_line_res = {
+            #[cfg(unix)]
+            let upgrade = |r: &mut BufReader<ConnStream>| -> bool {
+                if *timeout_state == 1 {
+                    ensure_read_timeout(r.get_ref(), timeout_state, false);
+                    true
+                } else {
+                    false
+                }
+            };
+            #[cfg(not(unix))]
+            let upgrade = |_r: &mut BufReader<ConnStream>| -> bool { false };
+            read_bounded_line(reader, &mut s.req_line, MAX_HTTP_HEADER_BYTES, true, upgrade)
+        };
+        match req_line_res {
             LineRead::Eof => return ServeOutcome::Close,
             LineRead::IdleTimeout => {
                 #[cfg(unix)]
-                if use_hot_timeout {
+                if use_hot_timeout && *timeout_state == 1 {
                     return ServeOutcome::ParkIdle;
                 }
                 return ServeOutcome::Close;
@@ -1299,6 +1358,7 @@ fn serve_one_http_request(
         if line.is_empty() {
             continue;
         }
+        let header_deadline = Instant::now() + IDLE_READ_TIMEOUT;
         // Only switch to the full idle read timeout if remaining headers didn't arrive in the
         // same packet (eliminates 2 setsockopt syscalls on 99.9%+ of hot keep-alive requests).
         #[cfg(unix)]
@@ -1320,7 +1380,24 @@ fn serve_one_http_request(
         let mut total_hdr_bytes = s.req_line.len();
 
         loop {
-            match read_bounded_line(reader, &mut s.hline, MAX_HTTP_HEADER_BYTES) {
+            if Instant::now() > header_deadline {
+                return ServeOutcome::Close;
+            }
+            let hdr_res = {
+                #[cfg(unix)]
+                let upgrade = |r: &mut BufReader<ConnStream>| -> bool {
+                    if *timeout_state == 1 {
+                        ensure_read_timeout(r.get_ref(), timeout_state, false);
+                        true
+                    } else {
+                        false
+                    }
+                };
+                #[cfg(not(unix))]
+                let upgrade = |_r: &mut BufReader<ConnStream>| -> bool { false };
+                read_bounded_line(reader, &mut s.hline, MAX_HTTP_HEADER_BYTES, false, upgrade)
+            };
+            match hdr_res {
                 LineRead::Eof | LineRead::IdleTimeout => return ServeOutcome::Close,
                 LineRead::TooLong => {
                     send_err_close(

@@ -1,6 +1,6 @@
 // Flags associative-array keys that `shfmt -w` would change. shfmt parses an unquoted
 // subscript as arithmetic, so `declare -A M=([a-b]=x)`, `M[a-b]=x` and `${M[a-b]}` come
-// out as `a - b`, and bash then stores or reads the key `a - b` (guidance/code-quality-tooling.md).
+// out as `a - b`, and bash then stores or reads the key `a - b`.
 // A key passes when it is quoted (`["a-b"]`) or holds no binary arithmetic operator (- + * / % ** << == += ...)
 // outside quotes and `${...}` expansions, and no unary operator (`-1`, `-a`, `!a`); a bare `N[a-b]` inside a key
 // counts too, since it is key text.

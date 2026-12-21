@@ -263,8 +263,55 @@ impl TalonEngine {
         fs::create_dir_all(root_dir)?;
         let _ = fs::remove_file(root_dir.join("l0.wal"));
         let built = build_segments_from_jsonl(jsonl_path, root_dir, 1, &schema, num_threads)?;
-        let names = built.into_iter().map(|(name, _)| name).collect();
-        let eng = Self::bootstrap_and_open(root_dir, schema, names)?;
+        let names: Vec<String> = built.into_iter().map(|(name, _)| name).collect();
+        if names.len() <= 1 {
+            let eng = Self::bootstrap_and_open(root_dir, schema, names)?;
+            let meta = eng.meta();
+            return Ok((eng, meta));
+        }
+        // If multi-wave JSONL inputs contain overlapping external IDs across waves, tombstone
+        // superseded earlier-wave copies (last-write-wins). Disjoint waves skip in O(waves^2).
+        let opened: Vec<MmapSegment> = names
+            .iter()
+            .map(|n| MmapSegment::open(&root_dir.join(n)))
+            .collect::<std::io::Result<_>>()?;
+        let mut manifest_segs = Vec::with_capacity(names.len());
+        for (i, name) in names.iter().enumerate() {
+            let older = &opened[i];
+            let mut tomb = RoaringBitmap::new();
+            if older.meta.doc_count > 0 {
+                for newer in &opened[i + 1..] {
+                    if newer.meta.doc_count > 0
+                        && newer.min_ext_id <= older.max_ext_id
+                        && newer.max_ext_id >= older.min_ext_id
+                    {
+                        for d in 0..newer.meta.doc_count {
+                            if let Some(old_internal) =
+                                older.find_internal_id_by_ext_id(newer.external_id(d))
+                            {
+                                tomb.insert(old_internal);
+                            }
+                        }
+                    }
+                }
+            }
+            let tombstone_file = if tomb.is_empty() {
+                None
+            } else {
+                let tf = format!("tomb_1_{name}.roar");
+                write_tombstone_file(root_dir, &tf, &tomb)?;
+                Some(tf)
+            };
+            manifest_segs.push(ManifestSegment { name: name.clone(), tombstone_file });
+        }
+        drop(opened);
+        let next_seg_id = 1 + manifest_segs.len() as u64;
+        Self::write_schema(root_dir, &schema)?;
+        Self::write_manifest_atomic(
+            root_dir,
+            &EngineManifest { generation: 1, segments: manifest_segs, next_seg_id },
+        )?;
+        let eng = Self::open(root_dir)?;
         let meta = eng.meta();
         Ok((eng, meta))
     }
@@ -610,7 +657,7 @@ impl TalonEngine {
             || cur.l0.total_slots() >= L0_AUTO_FLUSH_DOCS
             || new_off >= L0_AUTO_FLUSH_WAL_BYTES
         {
-            let _ = self.compact_tiered_locked(default_threads());
+            self.compact_tiered_locked(default_threads())?;
         }
         Ok(count)
     }
@@ -999,11 +1046,31 @@ impl TalonEngine {
         let mut new_tombstones = Vec::with_capacity(keep_indices.len() + opened_new.len());
         let mut obsolete_files = Vec::new();
         let mut obsolete_dirs = Vec::new();
+        let mut new_tomb_files = Vec::new();
+
+        let cleanup_emitted = |root: &Path, emitted: &[(String, SegmentMeta)], tombs: &[String]| {
+            for (name, _) in emitted {
+                let _ = fs::remove_dir_all(root.join(name));
+            }
+            for tf in tombs {
+                let _ = fs::remove_file(root.join(tf));
+            }
+        };
 
         for &i in keep_indices {
             let entry = &cur.manifest_segments[i];
             let ts = &cur.tombstones[i];
-            let next_tf = self.persist_kept_tombstone(next_gen, entry, ts, &mut obsolete_files)?;
+            let next_tf =
+                match self.persist_kept_tombstone(next_gen, entry, ts, &mut obsolete_files) {
+                    Ok(tf) => tf,
+                    Err(e) => {
+                        cleanup_emitted(&self.root_dir, &emitted, &new_tomb_files);
+                        return Err(e);
+                    }
+                };
+            if let Some(ref tf) = next_tf {
+                new_tomb_files.push(tf.clone());
+            }
             new_entries.push(ManifestSegment { name: entry.name.clone(), tombstone_file: next_tf });
             new_segments.push(Arc::clone(&cur.segments[i]));
             new_tombstones.push(ts.clone());
@@ -1021,7 +1088,7 @@ impl TalonEngine {
             new_tombstones.push(SegmentTombstones::empty());
         }
 
-        let agg = self.commit_generation_locked(
+        let agg = match self.commit_generation_locked(
             next_gen,
             next_seg_id,
             new_entries,
@@ -1031,19 +1098,14 @@ impl TalonEngine {
             cur,
             obsolete_files,
             obsolete_dirs,
-        )?;
+        ) {
+            Ok(agg) => agg,
+            Err(e) => {
+                cleanup_emitted(&self.root_dir, &emitted, &new_tomb_files);
+                return Err(e);
+            }
+        };
         Ok(agg)
-    }
-
-    fn compact_tail_locked(
-        &self,
-        cur: &EngineSnapshot,
-        start_idx: usize,
-        num_threads: usize,
-    ) -> std::io::Result<SegmentMeta> {
-        let keep_indices: Vec<usize> = (0..start_idx).collect();
-        let compact_indices: Vec<usize> = (start_idx..cur.segments.len()).collect();
-        self.compact_selected_locked(cur, &keep_indices, &compact_indices, num_threads)
     }
 
     fn compact_all_locked(
@@ -1051,7 +1113,8 @@ impl TalonEngine {
         cur: &EngineSnapshot,
         num_threads: usize,
     ) -> std::io::Result<SegmentMeta> {
-        self.compact_tail_locked(cur, 0, num_threads)
+        let compact_indices: Vec<usize> = (0..cur.segments.len()).collect();
+        self.compact_selected_locked(cur, &[], &compact_indices, num_threads)
     }
 
     pub fn compact(&self, num_threads: usize) -> std::io::Result<SegmentMeta> {
@@ -2161,6 +2224,196 @@ mod tests {
         assert_eq!(es_res.hits.iter().map(|h| h.id).collect::<Vec<_>>(), vec![100]);
 
         drop(es_eng);
+        drop(eng);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn panel_5adf04c_parity_dedup_tiebreak_and_cliffs() {
+        let dir = std::env::temp_dir().join(format!("talon_panel_5adf04c_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+
+        // 1. Duplicate IDs in bulk segment build/ingest deduplicate last-write-wins (no ghost copy).
+        let docs_dup = vec![
+            DocInput {
+                id: 1,
+                tenant_id: 2,
+                status: "active".into(),
+                year: 2024,
+                title: "alpha".into(),
+                body: "oldcopy".into(),
+                ..DocInput::default()
+            },
+            DocInput {
+                id: 1,
+                tenant_id: 2,
+                status: "active".into(),
+                year: 2024,
+                title: "alpha".into(),
+                body: "newcopy".into(),
+                ..DocInput::default()
+            },
+            // Equal score to id=1, placed earlier in clustered internal order (tenant=1 < tenant=2)!
+            DocInput {
+                id: 2,
+                tenant_id: 1,
+                status: "active".into(),
+                year: 2024,
+                title: "alpha".into(),
+                body: "newcopy".into(),
+                ..DocInput::default()
+            },
+            DocInput {
+                id: 3,
+                tenant_id: 0,
+                status: String::new(),
+                category: String::new(),
+                year: 0,
+                title: "zerodoc".into(),
+                body: "alpha".into(),
+                ..DocInput::default()
+            },
+        ];
+        let schema = IndexSchema {
+            synonyms: vec![vec!["warning".into(), "writeup".into()]],
+            ..IndexSchema::default()
+        };
+        let (eng, _) =
+            TalonEngine::build_from_docs_with_schema(&docs_dup, &dir, schema, 2).unwrap();
+        assert_eq!(eng.meta().doc_count, 3, "duplicate id=1 must be deduplicated");
+        assert!(eng.search_parsed("oldcopy", 5).hits.is_empty());
+
+        // 2. Deterministic composite cluster-key tie-breaking across single-segment, multi-segment
+        //    and pagination (`(tenant_id, status, year DESC, id)` -> tenant=1 id=2 before tenant=2 id=1).
+        let r_tie = eng.search_parsed("newcopy", 1);
+        assert_eq!(
+            r_tie.hits.iter().map(|h| h.id).collect::<Vec<_>>(),
+            vec![2],
+            "cluster-key tie-break puts tenant=1 id=2 before tenant=2 id=1 consistently"
+        );
+        let mut p2 = parse_query("newcopy", 1);
+        p2.offset = 1;
+        assert_eq!(eng.search(&p2).hits.iter().map(|h| h.id).collect::<Vec<_>>(), vec![1]);
+
+        // Verify multi-segment cross-segment tie-breaking matches single-segment cluster-key order!
+        eng.upsert_batch_live(vec![DocInput {
+            id: 4,
+            tenant_id: 1,
+            status: "active".into(),
+            year: 2024,
+            title: "alpha".into(),
+            body: "newcopy".into(),
+            ..DocInput::default()
+        }])
+        .unwrap();
+        eng.flush_l0(2).unwrap();
+        let multi_tie = eng.search_parsed("newcopy", 3);
+        assert_eq!(
+            multi_tie.hits.iter().map(|h| h.id).collect::<Vec<_>>(),
+            vec![2, 4, 1],
+            "multi-segment cluster-key tie-break puts tenant=1 (id=2, id=4) before tenant=2 (id=1)"
+        );
+        eng.delete_live(4).unwrap();
+        eng.flush_l0(2).unwrap();
+
+        // Deleting id=1 must leave zero ghost copies.
+        eng.delete_live(1).unwrap();
+        eng.flush_l0(2).unwrap();
+        assert!(eng.get_doc(1).is_none());
+        assert_eq!(
+            eng.search_parsed("newcopy", 5).hits.iter().map(|h| h.id).collect::<Vec<_>>(),
+            vec![2]
+        );
+
+        // 3. year==0, tenant_id==0, status=="" filter & YearAsc/YearDesc parity across L0 and L1.
+        let mut f_zero = parse_query("*", 10);
+        f_zero.filter.tenant_id = Some(0);
+        f_zero.filter.status = Some(String::new());
+        assert_eq!(eng.search(&f_zero).hits.iter().map(|h| h.id).collect::<Vec<_>>(), vec![3]);
+        let mut f_yr = parse_query("*", 10);
+        f_yr.filter.year_min = Some(2023);
+        assert_eq!(eng.search(&f_yr).hits.iter().map(|h| h.id).collect::<Vec<_>>(), vec![2]);
+        let mut yr_asc = parse_query("*", 10);
+        yr_asc.sort_by = SortBy::YearAsc;
+        assert_eq!(eng.search(&yr_asc).hits.iter().map(|h| h.id).collect::<Vec<_>>(), vec![3, 2]);
+
+        // 4. Synonym AND must NOT degenerate to OR in L0 OR with field_weights/single-field mask!
+        eng.upsert_batch_live(vec![
+            DocInput {
+                id: 10,
+                tenant_id: 1,
+                year: 2025,
+                title: "warning".into(),
+                body: "leave".into(),
+                ..DocInput::default()
+            },
+            DocInput {
+                id: 11,
+                tenant_id: 1,
+                year: 2025,
+                title: "other".into(),
+                body: "leave".into(),
+                ..DocInput::default()
+            },
+        ])
+        .unwrap();
+        let mut syn_l0 = parse_query("writeup AND leave", 10);
+        syn_l0.field_weights = Some(FieldWeights { title: 4.0, code: 1.0, body: 1.0 });
+        assert_eq!(eng.search(&syn_l0).hits.iter().map(|h| h.id).collect::<Vec<_>>(), vec![10]);
+        eng.flush_l0(2).unwrap();
+        assert_eq!(eng.search(&syn_l0).hits.iter().map(|h| h.id).collect::<Vec<_>>(), vec![10]);
+
+        // 5. Prefix/Fuzzy global IDF parity before vs after compaction across multiple segments!
+        // Put "sharedterm" in two separate clean segments (seg_2 and seg_3) and verify prefix scores
+        // use global DF = 2 before compaction, identical to single-segment DF = 2 after compaction.
+        eng.upsert_batch_live(vec![DocInput {
+            id: 20,
+            tenant_id: 1,
+            year: 2025,
+            title: "sharedterm".into(),
+            body: "sharedterm".into(),
+            ..DocInput::default()
+        }])
+        .unwrap();
+        eng.flush_l0(2).unwrap();
+        eng.upsert_batch_live(vec![DocInput {
+            id: 21,
+            tenant_id: 1,
+            year: 2025,
+            title: "sharedterm".into(),
+            body: "sharedterm".into(),
+            ..DocInput::default()
+        }])
+        .unwrap();
+        eng.flush_l0(2).unwrap();
+        let pre_pref = eng.search_parsed("sharedt*", 10);
+        assert_eq!(pre_pref.hits.len(), 2);
+        eng.compact(2).unwrap();
+        let post_pref = eng.search_parsed("sharedt*", 10);
+        assert_eq!(pre_pref.hits.len(), post_pref.hits.len());
+        assert!(
+            (pre_pref.hits[0].score - post_pref.hits[0].score).abs() < 1e-4,
+            "prefix global IDF parity: pre={} post={}",
+            pre_pref.hits[0].score,
+            post_pref.hits[0].score
+        );
+
+        // 6. Single-term explain decomposition: base_score == total_score, boost == 0.0.
+        let mut exp_single = parse_query("newcopy", 5);
+        exp_single.explain = true;
+        let r_ex = eng.search(&exp_single);
+        let ex = r_ex.hits[0].explanation.as_ref().unwrap();
+        assert!((ex.total_score - ex.base_score).abs() < 1e-5, "explain mismatch: {ex:?}");
+        assert_eq!(ex.proximity_or_phrase_boost, 0.0);
+
+        // 7. SegmentTombstones::with_union_bitmap exact len() with overlapping delta.
+        let ts = SegmentTombstones::empty().with_added(&[1, 2, 3]).unwrap();
+        let mut extra = RoaringBitmap::new();
+        extra.insert(2);
+        extra.insert(4);
+        let merged = ts.with_union_bitmap(&extra);
+        assert_eq!(merged.len(), 4);
+
         drop(eng);
         let _ = fs::remove_dir_all(&dir);
     }

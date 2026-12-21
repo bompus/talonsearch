@@ -202,6 +202,30 @@ try {
             assertTrue($lockBlocked, 'FFI writer.lock blocks second writer');
             $emb->upsert(['id' => 10, 'title' => 'Embedded PHP', 'body' => 'Zero IPC native search']);
             assertTrue(($emb->search('embedded')['hits'][0]['id'] ?? 0) === 10, 'embedded upsert+search');
+
+            // Clone must be prohibited (prevents double-free), non-array filter must fail closed, NUL rejected
+            $cloneBlocked = false;
+            try {
+                $_ = clone $emb;
+            } catch (BadMethodCallException) {
+                $cloneBlocked = true;
+            }
+            assertTrue($cloneBlocked, 'FFI prohibits cloning');
+            $badFilterType = false;
+            try {
+                $emb->search('embedded', ['filter' => 'tenant=7']);
+            } catch (InvalidArgumentException) {
+                $badFilterType = true;
+            }
+            assertTrue($badFilterType, 'FFI rejects non-array filter');
+            $nulBlocked = false;
+            try {
+                $emb->search("emb\0edded");
+            } catch (InvalidArgumentException) {
+                $nulBlocked = true;
+            }
+            assertTrue($nulBlocked, 'FFI rejects embedded NUL');
+
             $emb->close();
             $emb->close(); // idempotent double-close
         } finally {

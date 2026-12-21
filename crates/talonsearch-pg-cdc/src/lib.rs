@@ -131,6 +131,10 @@ impl CdcProcessor {
         self.stats.last_lsn
     }
 
+    pub const fn is_idle(&self) -> bool {
+        !self.in_tx && self.pending.is_empty()
+    }
+
     pub fn engine(&self) -> &Arc<TalonEngine> {
         &self.engine
     }
@@ -368,41 +372,89 @@ impl CdcProcessor {
             None
         };
 
-        let field_str = |idx: usize, fallback: fn(&DocInput) -> &str| -> String {
+        let field_str = |idx: usize,
+                         col_name: &str,
+                         fallback: fn(&DocInput) -> &str|
+         -> io::Result<String> {
             match tuple.get(idx) {
-                Some(TupleValue::Text(s)) => s.clone(),
+                Some(TupleValue::Text(s)) => Ok(s.clone()),
                 Some(TupleValue::UnchangedToast) => {
                     if let Some(Some(TupleValue::Text(old_s))) = old_tuple.map(|t| t.get(idx)) {
-                        old_s.clone()
+                        Ok(old_s.clone())
                     } else if let Some(ref prev) = prev_doc {
-                        fallback(prev).to_owned()
+                        Ok(fallback(prev).to_owned())
                     } else {
-                        String::new()
+                        Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                format!(
+                                    "unchanged TOAST value in column '{col_name}' for doc id={id} cannot be recovered (doc not in index and old tuple absent; use REPLICA IDENTITY FULL or backfill first)"
+                                ),
+                            ))
                     }
                 }
-                _ => String::new(),
+                _ => Ok(String::new()),
             }
         };
 
-        let title = field_str(rel.title, |d| &d.title);
-        let code = rel.code.map_or_else(String::new, |i| field_str(i, |d| &d.code));
-        let body = rel.body.map_or_else(String::new, |i| field_str(i, |d| &d.body));
-        let category = rel.category.map_or_else(String::new, |i| field_str(i, |d| &d.category));
-        let status = rel.status.map_or_else(String::new, |i| field_str(i, |d| &d.status));
-        let tenant_id = rel
-            .tenant_id
-            .and_then(|i| match tuple.get(i) {
-                Some(TupleValue::Text(s)) => s.parse::<u32>().ok(),
-                _ => None,
-            })
-            .unwrap_or(0);
-        let year = rel
-            .year
-            .and_then(|i| match tuple.get(i) {
-                Some(TupleValue::Text(s)) => s.parse::<u32>().ok(),
-                _ => None,
-            })
-            .unwrap_or(0);
+        let parse_opt_u32 = |opt_idx: Option<usize>, col_name: &str| -> io::Result<u32> {
+            let Some(i) = opt_idx else {
+                return Ok(0);
+            };
+            match tuple.get(i) {
+                None | Some(TupleValue::Null) => Ok(0),
+                Some(TupleValue::Text(s)) if s.is_empty() => Ok(0),
+                Some(TupleValue::Text(s)) => s.parse::<u32>().map_err(|_| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("mapped {col_name} value {s:?} for doc id={id} is not a valid u32"),
+                    )
+                }),
+                Some(TupleValue::UnchangedToast) => {
+                    if let Some(Some(TupleValue::Text(old_s))) = old_tuple.map(|t| t.get(i)) {
+                        if old_s.is_empty() {
+                            return Ok(0);
+                        }
+                        old_s.parse::<u32>().map_err(|_| {
+                            io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                format!(
+                                    "mapped {col_name} old value {old_s:?} for doc id={id} is not a valid u32"
+                                ),
+                            )
+                        })
+                    } else if let Some(ref prev) = prev_doc {
+                        Ok(if col_name == "tenant_id" { prev.tenant_id } else { prev.year })
+                    } else {
+                        Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!(
+                                "unchanged TOAST value in column '{col_name}' for doc id={id} cannot be recovered"
+                            ),
+                        ))
+                    }
+                }
+            }
+        };
+
+        let title = field_str(rel.title, "title", |d| &d.title)?;
+        let code = match rel.code {
+            Some(i) => field_str(i, "code", |d| &d.code)?,
+            None => String::new(),
+        };
+        let body = match rel.body {
+            Some(i) => field_str(i, "body", |d| &d.body)?,
+            None => String::new(),
+        };
+        let category = match rel.category {
+            Some(i) => field_str(i, "category", |d| &d.category)?,
+            None => String::new(),
+        };
+        let status = match rel.status {
+            Some(i) => field_str(i, "status", |d| &d.status)?,
+            None => String::new(),
+        };
+        let tenant_id = parse_opt_u32(rel.tenant_id, "tenant_id")?;
+        let year = parse_opt_u32(rel.year, "year")?;
 
         Ok(Some(DocInput { id, tenant_id, category, status, year, code, title, body }))
     }
@@ -606,6 +658,39 @@ mod tests {
         })
         .unwrap();
         assert_eq!(reader.search_parsed("xylophone99", 5).hits[0].id, 99);
+
+        // Malformed tenant_id/year must fail loudly instead of coercing to tenant 0!
+        let bad_tenant = proc.apply_message(PgOutputMsg::Insert {
+            rel_id: 16384,
+            tuple: vec![
+                TupleValue::Text("101".into()),
+                TupleValue::Text("Bad Tenant".into()),
+                TupleValue::Text("c".into()),
+                TupleValue::Text("b".into()),
+                TupleValue::Text("not-a-number".into()),
+                TupleValue::Text("guide".into()),
+                TupleValue::Text("active".into()),
+                TupleValue::Text("2026".into()),
+            ],
+        });
+        assert!(bad_tenant.is_err());
+
+        // Unrecoverable UnchangedToast (unknown doc id + no old_tuple) must fail loudly!
+        let bad_toast = proc.apply_message(PgOutputMsg::Update {
+            rel_id: 16384,
+            old_tuple: None,
+            new_tuple: vec![
+                TupleValue::Text("99999".into()),
+                TupleValue::Text("Missing Toast".into()),
+                TupleValue::Text("c".into()),
+                TupleValue::UnchangedToast,
+                TupleValue::Text("7".into()),
+                TupleValue::Text("guide".into()),
+                TupleValue::Text("active".into()),
+                TupleValue::Text("2026".into()),
+            ],
+        });
+        assert!(bad_toast.is_err());
 
         let _ = fs::remove_dir_all(&dir);
     }

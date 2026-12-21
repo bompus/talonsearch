@@ -2,10 +2,11 @@ import { describe, expect, test } from "bun:test";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { createTalonHandler } from "../packages/talonsearch/src/handler.ts";
 import { TalonNativeIndex } from "../packages/talonsearch/src/native.ts";
 
 describe("TalonSearch conformance suite", () => {
-  test("stemming toggle, title-weighted proximity, infix, fuzzy, ACL, facets, and snippets", () => {
+  test("stemming toggle, title-weighted proximity, infix, fuzzy, ACL, facets, and snippets", async () => {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "talon_conf_"));
     try {
       const jsonl = path.join(tmp, "docs.jsonl");
@@ -130,6 +131,45 @@ describe("TalonSearch conformance suite", () => {
           limit: 5,
         });
         expect(slopClamped.hits.map((h) => h.id)).toContain(1);
+
+        // Empty-string status filter must match consistently (0 hits here) across fast & structured paths
+        expect(eng.search("family", { filter: { status: "" } }).total_hits).toBe(0);
+        expect(() => eng.search("fam\0ily")).toThrow();
+
+        // Handler hardening: streaming chunked maxBodyBytes 413, undefined authorize override preservation,
+        // strict integer limit and strict offset <= 10000
+        const handler = createTalonHandler(eng, {
+          maxBodyBytes: 1024,
+          authorize: () => ({ tenant_id: undefined }),
+        });
+        const streamBody = new ReadableStream({
+          start(ctrl) {
+            ctrl.enqueue(new TextEncoder().encode(`{"q":"${"a".repeat(1500)}"}`));
+            ctrl.close();
+          },
+        });
+        const bigResp = await handler(
+          new Request("http://localhost/search", { method: "POST", body: streamBody }),
+        );
+        expect(bigResp.status).toBe(413);
+
+        const floatLimResp = await handler(
+          new Request("http://localhost/search?q=family&limit=1.5"),
+        );
+        expect(floatLimResp.status).toBe(400);
+
+        const hugeOffResp = await handler(
+          new Request("http://localhost/search?q=family&offset=10001"),
+        );
+        expect(hugeOffResp.status).toBe(400);
+
+        // Passing `{ tenant_id: undefined }` from authorize must NOT wipe out client tenant_id
+        const preservedResp = await handler(
+          new Request("http://localhost/search?q=family&tenant_id=999"),
+        );
+        expect(preservedResp.status).toBe(200);
+        const preservedJson = (await preservedResp.json()) as { total_hits: number };
+        expect(preservedJson.total_hits).toBe(0);
       } finally {
         eng.close();
       }

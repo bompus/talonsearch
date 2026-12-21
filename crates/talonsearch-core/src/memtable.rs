@@ -2,6 +2,7 @@ use crate::analyzer::{damerau_levenshtein_bounded, Analyzer};
 use crate::codec::{bm25f_score_from_qtf, idf, pack_bm25f_tf};
 use crate::doc::{DocInput, FacetCounts, FieldMask, FieldWeights, FilterSpec, SortBy};
 use crate::schema::IndexSchema;
+use crate::segment::pack_status_key;
 use crc32fast::Hasher as Crc32;
 use parking_lot::RwLock;
 use rayon::prelude::*;
@@ -245,13 +246,27 @@ impl L0Memtable {
         };
 
         let mut guard = self.inner.write();
+        let prev_off = guard.wal_bytes_written;
         if let Some(wal) = guard.wal.as_mut() {
-            let mut total = 0u64;
-            for payload in &payloads {
-                total += Self::write_wal_frame_unflushed(wal, WAL_TAG_UPSERT, payload)?;
+            let write_res: std::io::Result<u64> = (|| {
+                let mut total = 0u64;
+                for payload in &payloads {
+                    total += Self::write_wal_frame_unflushed(wal, WAL_TAG_UPSERT, payload)?;
+                }
+                wal.flush()?;
+                Ok(total)
+            })();
+            match write_res {
+                Ok(total) => guard.wal_bytes_written += total,
+                Err(e) => {
+                    if let Ok(mut f) = wal.get_ref().try_clone() {
+                        let _ = f.set_len(prev_off);
+                        let _ = f.seek(SeekFrom::Start(prev_off));
+                        *wal = BufWriter::with_capacity(64 * 1024, f);
+                    }
+                    return Err(e);
+                }
             }
-            wal.flush()?;
-            guard.wal_bytes_written += total;
         }
         let new_offset = guard.wal_bytes_written;
         let mut delta_live: usize = 0;
@@ -269,14 +284,28 @@ impl L0Memtable {
     /// Append a batch of CRC32-framed Deletes under one WAL flush and one memtable lock.
     pub fn delete_batch(&self, doc_ids: &[u64]) -> std::io::Result<u64> {
         let mut guard = self.inner.write();
+        let prev_off = guard.wal_bytes_written;
         if let Some(wal) = guard.wal.as_mut() {
-            let mut total = 0u64;
-            for &doc_id in doc_ids {
-                let payload = doc_id.to_le_bytes();
-                total += Self::write_wal_frame_unflushed(wal, WAL_TAG_DELETE, &payload)?;
+            let write_res: std::io::Result<u64> = (|| {
+                let mut total = 0u64;
+                for &doc_id in doc_ids {
+                    let payload = doc_id.to_le_bytes();
+                    total += Self::write_wal_frame_unflushed(wal, WAL_TAG_DELETE, &payload)?;
+                }
+                wal.flush()?;
+                Ok(total)
+            })();
+            match write_res {
+                Ok(total) => guard.wal_bytes_written += total,
+                Err(e) => {
+                    if let Ok(mut f) = wal.get_ref().try_clone() {
+                        let _ = f.set_len(prev_off);
+                        let _ = f.seek(SeekFrom::Start(prev_off));
+                        *wal = BufWriter::with_capacity(64 * 1024, f);
+                    }
+                    return Err(e);
+                }
             }
-            wal.flush()?;
-            guard.wal_bytes_written += total;
         }
         let new_offset = guard.wal_bytes_written;
         let mut removed = 0usize;
@@ -456,6 +485,7 @@ impl L0Memtable {
                         continue;
                     }
                     let sc = if let Some(fw) = field_weights {
+                        let fw = fw.sanitized();
                         let (tf_t, tf_c, tf_b) = count_field_tfs(&p.positions);
                         let s = bm25f_weighted_score(term_idf, tf_t, tf_c, tf_b, fw);
                         if s <= 0.0 {
@@ -484,14 +514,124 @@ impl L0Memtable {
                 if let Some(ref mut fc) = facets_out {
                     accumulate_doc_facets(fc, doc);
                 }
-                out.push((doc.id, sc, doc.year));
+                let ck = (doc.tenant_id, pack_status_key(&doc.status), u32::MAX - doc.year, doc.id);
+                out.push((doc.id, sc, doc.year, ck));
             }
         }
         if out.len() > limit {
-            out.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            out.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.3.cmp(&b.3)));
             out.truncate(limit);
         }
-        (out, total)
+        (out.into_iter().map(|(id, sc, yr, _)| (id, sc, yr)).collect(), total)
+    }
+
+    /// Strict AND across synonym groups on L0: every group must match at least one stem.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "L0 synonym-group AND scorer matching L1 semantics"
+    )]
+    pub fn search_synonym_and(
+        &self,
+        groups: &[Vec<String>],
+        flat_stems: &[String],
+        term_idfs: Option<&[f32]>,
+        field_mask: FieldMask,
+        filter: &FilterSpec,
+        exclude_stems: &[String],
+        field_weights: Option<FieldWeights>,
+        total_corpus_docs: u32,
+        limit: usize,
+        mut facets_out: Option<&mut FacetCounts>,
+    ) -> (Vec<(u64, f32, u32)>, u64) {
+        if self.is_empty() || groups.is_empty() {
+            return (Vec::new(), 0);
+        }
+        let guard = self.inner.read();
+        let excluded = if exclude_stems.is_empty() {
+            FxHashSet::default()
+        } else {
+            Self::build_excluded_locals(&guard, exclude_stems)
+        };
+        let fw_sanitized = field_weights.map(FieldWeights::sanitized);
+        let mut group_scores: Vec<FxHashMap<u32, f32>> = Vec::with_capacity(groups.len());
+
+        for g in groups {
+            let mut gmap: FxHashMap<u32, f32> = FxHashMap::default();
+            for stem in g {
+                let Some(plist) = guard.postings.get(stem) else {
+                    continue;
+                };
+                let term_idf = flat_stems
+                    .iter()
+                    .position(|s| s == stem)
+                    .and_then(|si| term_idfs.and_then(|s| s.get(si).copied()))
+                    .unwrap_or_else(|| idf(total_corpus_docs.max(1), plist.len() as u32));
+                for p in plist {
+                    if !excluded.is_empty() && excluded.contains(&p.local_idx) {
+                        continue;
+                    }
+                    let pass_mask = match field_mask {
+                        FieldMask::All => true,
+                        FieldMask::TitleAndCode => (p.packed_tf & 1) != 0,
+                        FieldMask::Title => (p.packed_tf & 2) != 0,
+                        FieldMask::Code => p.positions.iter().any(|&ep| (ep & 3) == 1),
+                        FieldMask::Body => p.positions.iter().any(|&ep| (ep & 3) == 2),
+                    };
+                    if !pass_mask {
+                        continue;
+                    }
+                    let entry = &guard.docs[p.local_idx as usize];
+                    if !Self::matches_filter(entry, filter) {
+                        continue;
+                    }
+                    let sc = if let Some(fw) = fw_sanitized {
+                        let (tf_t, tf_c, tf_b) = count_field_tfs(&p.positions);
+                        let s = bm25f_weighted_score(term_idf, tf_t, tf_c, tf_b, fw);
+                        if s <= 0.0 {
+                            continue;
+                        }
+                        s
+                    } else {
+                        bm25f_score_from_qtf(term_idf, p.packed_tf)
+                    };
+                    gmap.entry(p.local_idx).and_modify(|e| *e = e.max(sc)).or_insert(sc);
+                }
+            }
+            if gmap.is_empty() {
+                return (Vec::new(), 0);
+            }
+            group_scores.push(gmap);
+        }
+
+        group_scores.sort_unstable_by_key(FxHashMap::len);
+        let mut total = 0u64;
+        let mut out = Vec::with_capacity(group_scores[0].len().min(limit.max(1)));
+        for (&idx, &sc0) in &group_scores[0] {
+            let mut total_sc = sc0;
+            let mut ok = true;
+            for gm in &group_scores[1..] {
+                if let Some(&sc) = gm.get(&idx) {
+                    total_sc += sc;
+                } else {
+                    ok = false;
+                    break;
+                }
+            }
+            if ok {
+                total += 1;
+                let doc = &guard.docs[idx as usize].doc;
+                if let Some(ref mut fc) = facets_out {
+                    accumulate_doc_facets(fc, doc);
+                }
+                let ck = (doc.tenant_id, pack_status_key(&doc.status), u32::MAX - doc.year, doc.id);
+                out.push((doc.id, total_sc, doc.year, ck));
+            }
+        }
+        if out.len() > limit {
+            out.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.3.cmp(&b.3)));
+            out.truncate(limit);
+        }
+        (out.into_iter().map(|(id, sc, yr, _)| (id, sc, yr)).collect(), total)
     }
 
     #[expect(

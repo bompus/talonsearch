@@ -76,6 +76,7 @@ impl PartialOrd for ScoredDoc {
     }
 }
 
+#[derive(Clone, Copy)]
 pub(super) struct InternalHit {
     pub(super) ext_id: u64,
     pub(super) score: f32,
@@ -733,6 +734,9 @@ pub(super) fn push_top_k_flags(
     all_terms_matched: bool,
     field_flags: u8,
 ) {
+    if limit == 0 {
+        return;
+    }
     if heap.len() < limit {
         if *threshold > 0.0 && score <= *threshold {
             return;

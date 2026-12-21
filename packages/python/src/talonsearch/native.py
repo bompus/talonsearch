@@ -6,6 +6,7 @@ import ctypes
 import json
 import os
 import sys
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -151,9 +152,16 @@ class TalonNativeIndex:
     def __init__(self, lib: ctypes.CDLL, handle: int) -> None:
         self._lib = lib
         self._handle: int | None = handle
+        self._lock = threading.RLock()
         self._fast_ids = (ctypes.c_uint64 * _FAST_MAX_LIMIT)()
         self._fast_scores = (ctypes.c_float * _FAST_MAX_LIMIT)()
         self._fast_total = ctypes.c_uint64(0)
+
+    def __copy__(self) -> TalonNativeIndex:
+        raise TypeError("TalonNativeIndex cannot be copied")
+
+    def __deepcopy__(self, _memo: Any) -> TalonNativeIndex:
+        raise TypeError("TalonNativeIndex cannot be deep-copied")
 
     def __enter__(self) -> TalonNativeIndex:
         return self
@@ -227,10 +235,14 @@ class TalonNativeIndex:
         return cls._from_handle(lib, h, f"open_read_only_live({index_dir!r})")
 
     def close(self) -> None:
-        h = getattr(self, "_handle", None)
-        if h:
-            self._handle = None
-            self._lib.talon_close(h)
+        lock = getattr(self, "_lock", None)
+        if lock is None:
+            return
+        with lock:
+            h = getattr(self, "_handle", None)
+            if h:
+                self._handle = None
+                self._lib.talon_close(h)
 
     def search(
         self,
@@ -295,25 +307,38 @@ class TalonNativeIndex:
                 raise TypeError("filter.status must be a string")
             if cat is not None and not isinstance(cat, str):
                 raise TypeError("filter.category must be a string")
-            n = self._lib.talon_search_fast(
-                h,
-                query.encode("utf-8"),
-                lim,
-                flags,
-                tenant_id,
-                year_min,
-                year_max,
-                st.encode("utf-8") if st else None,
-                cat.encode("utf-8") if cat else None,
-                self._fast_ids,
-                self._fast_scores,
-                ctypes.byref(self._fast_total),
-            )
-            hits = [
-                {"id": int(self._fast_ids[i]), "score": float(self._fast_scores[i])}
-                for i in range(n)
-            ]
-            return {"hits": hits, "total_hits": int(self._fast_total.value)}
+            if "\x00" in query:
+                raise ValueError("query must not contain NUL bytes")
+            if st is not None and "\x00" in st:
+                raise ValueError("filter.status must not contain NUL bytes")
+            if cat is not None and "\x00" in cat:
+                raise ValueError("filter.category must not contain NUL bytes")
+            with self._lock:
+                h = self._require_handle()
+                n = self._lib.talon_search_fast(
+                    h,
+                    query.encode("utf-8"),
+                    lim,
+                    flags,
+                    tenant_id,
+                    year_min,
+                    year_max,
+                    st.encode("utf-8") if st is not None else None,
+                    cat.encode("utf-8") if cat is not None else None,
+                    self._fast_ids,
+                    self._fast_scores,
+                    ctypes.byref(self._fast_total),
+                )
+                if n == 0:
+                    err = self._lib.talon_last_error()
+                    if err:
+                        raise RuntimeError(f"talon_search_fast failed: {err.decode('utf-8', errors='replace')}")
+                hits = [
+                    {"id": int(self._fast_ids[i]), "score": float(self._fast_scores[i])}
+                    for i in range(n)
+                ]
+                total = int(self._fast_total.value)
+            return {"hits": hits, "total_hits": total}
 
         cmd: dict[str, Any] = {
             "op": "search_parsed",
@@ -409,15 +434,18 @@ class TalonNativeIndex:
         }
 
     def _exec_json(self, cmd: dict[str, Any]) -> dict[str, Any]:
-        h = self._require_handle()
         payload = json.dumps(cmd, separators=(",", ":")).encode("utf-8")
-        ptr = self._lib.talon_exec_json(h, payload)
-        if not ptr:
-            raise RuntimeError("talon_exec_json returned null")
-        try:
-            raw = ctypes.string_at(ptr).decode("utf-8")
-        finally:
-            self._lib.talon_free_str(ptr)
+        with self._lock:
+            h = self._require_handle()
+            ptr = self._lib.talon_exec_json(h, payload)
+            if not ptr:
+                err = self._lib.talon_last_error()
+                msg = err.decode("utf-8", errors="replace") if err else "talon_exec_json returned null"
+                raise RuntimeError(msg)
+            try:
+                raw = ctypes.string_at(ptr).decode("utf-8")
+            finally:
+                self._lib.talon_free_str(ptr)
         decoded = json.loads(raw)
         if not decoded.get("ok"):
             raise RuntimeError(decoded.get("error") or "unknown TalonSearch error")

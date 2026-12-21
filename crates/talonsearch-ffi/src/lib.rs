@@ -187,8 +187,20 @@ impl FfiResponse {
 
 pub fn execute_ffi_command(engine: &TalonEngine, cmd: FfiCommand) -> FfiResponse {
     match cmd {
-        FfiCommand::Search { request } => FfiResponse::ok_search(engine.search(&request)),
+        FfiCommand::Search { request } => {
+            if let Some(ref fw) = request.field_weights {
+                if let Err(msg) = fw.validate() {
+                    return FfiResponse::err_code("invalid_field_weights", msg);
+                }
+            }
+            FfiResponse::ok_search(engine.search(&request))
+        }
         FfiCommand::SearchParsed { req } => {
+            if let Some(ref fw) = req.field_weights {
+                if let Err(msg) = fw.validate() {
+                    return FfiResponse::err_code("invalid_field_weights", msg);
+                }
+            }
             FfiResponse::ok_search(engine.search(&req.into_search_request()))
         }
         FfiCommand::MultiSearch { requests } => {
@@ -197,6 +209,13 @@ pub fn execute_ffi_command(engine: &TalonEngine, cmd: FfiCommand) -> FfiResponse
                     "invalid_request",
                     format!("msearch batch exceeds maximum of {MAX_MSEARCH_BATCH} requests"),
                 );
+            }
+            for r in &requests {
+                if let Some(ref fw) = r.field_weights {
+                    if let Err(msg) = fw.validate() {
+                        return FfiResponse::err_code("invalid_field_weights", msg);
+                    }
+                }
             }
             let out = requests.iter().map(|r| engine.search(r)).collect();
             FfiResponse::ok_results(out)
@@ -290,8 +309,8 @@ pub(crate) fn run_search_fast(
         tenant_id: ((flags & FLAG_HAS_TENANT) != 0).then_some(tenant_id),
         year_min: ((flags & FLAG_HAS_YEAR_MIN) != 0).then_some(year_min),
         year_max: ((flags & FLAG_HAS_YEAR_MAX) != 0).then_some(year_max),
-        status: status.filter(|s| !s.is_empty()).map(ToOwned::to_owned),
-        category: category.filter(|s| !s.is_empty()).map(ToOwned::to_owned),
+        status: status.map(ToOwned::to_owned),
+        category: category.map(ToOwned::to_owned),
         ..FilterSpec::default()
     };
 
@@ -501,6 +520,9 @@ pub unsafe extern "C" fn talon_search_fast(
     out_scores: *mut f32,
     out_total: *mut u64,
 ) -> u32 {
+    if !out_total.is_null() {
+        *out_total = 0;
+    }
     if handle.is_null()
         || query.is_null()
         || out_ids.is_null()
@@ -511,19 +533,18 @@ pub unsafe extern "C" fn talon_search_fast(
         return 0;
     }
     if limit == 0 {
-        *out_total = 0;
+        clear_last_error();
         return 0;
     }
     if let Ok(n) = catch_unwind(AssertUnwindSafe(|| {
         let q_str = match cstr_strict(query) {
             Ok(Some(s)) => s,
             Ok(None) => {
-                *out_total = 0;
+                clear_last_error();
                 return 0;
             }
             Err(e) => {
                 set_last_error(e);
-                *out_total = 0;
                 return 0;
             }
         };
@@ -531,7 +552,6 @@ pub unsafe extern "C" fn talon_search_fast(
             Ok(s) => s,
             Err(e) => {
                 set_last_error(e);
-                *out_total = 0;
                 return 0;
             }
         };
@@ -539,13 +559,13 @@ pub unsafe extern "C" fn talon_search_fast(
             Ok(s) => s,
             Err(e) => {
                 set_last_error(e);
-                *out_total = 0;
                 return 0;
             }
         };
         let lim = (limit as usize).clamp(1, FAST_MAX_LIMIT);
         let ids_slice = std::slice::from_raw_parts_mut(out_ids, lim);
         let scores_slice = std::slice::from_raw_parts_mut(out_scores, lim);
+        clear_last_error();
         run_search_fast(
             &*handle,
             q_str,
@@ -563,6 +583,7 @@ pub unsafe extern "C" fn talon_search_fast(
     })) {
         n
     } else {
+        *out_total = 0;
         set_last_error("internal panic inside talon_search_fast");
         0
     }
@@ -580,6 +601,7 @@ pub unsafe extern "C" fn talon_exec_json(
     cmd_json: *const c_char,
 ) -> *mut c_char {
     if handle.is_null() || cmd_json.is_null() {
+        set_last_error("null pointer passed to talon_exec_json");
         return std::ptr::null_mut();
     }
     let s = match catch_unwind(AssertUnwindSafe(|| match cstr_strict(cmd_json) {

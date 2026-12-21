@@ -27,12 +27,11 @@ pub(super) fn search_l1_match_all(
     facet_bm_out: Option<&mut Option<RoaringBitmap>>,
 ) -> (Vec<ScoredDoc>, u64) {
     let effective_sort = if sort_by == SortBy::Relevance { SortBy::IdAsc } else { sort_by };
-    // Zero-bitmap fast path for IdAsc/IdDesc when facets are not requested and filter is absent or
-    // contiguous: avoids allocating a full `0..doc_count` RoaringBitmap (166 MB -> <1 KB at 10M).
-    if facet_bm_out.is_none()
-        && filter_bm.is_none()
-        && matches!(effective_sort, SortBy::IdAsc | SortBy::IdDesc)
-    {
+    // Zero-bitmap fast path when facets are not requested and filter is absent or contiguous:
+    // avoids allocating a full `0..doc_count` RoaringBitmap (166 MB -> <1 KB at 10M) for both
+    // IdAsc/IdDesc AND YearDesc/YearAsc, with O(limit) early exit when docids are monotonic or
+    // an ext-ID permutation is already resident.
+    if facet_bm_out.is_none() && filter_bm.is_none() {
         let (lo, hi_excl) = match filter_range {
             Some((lo, hi)) => (lo, hi.saturating_add(1).min(seg.meta.doc_count)),
             None => (0, seg.meta.doc_count),
@@ -51,27 +50,143 @@ pub(super) fn search_l1_match_all(
             });
         }
         let total = u64::from(hi_excl.saturating_sub(lo)).saturating_sub(dead_in_range);
-        if total == 0 {
-            return (Vec::new(), 0);
+        if total == 0 || limit == 0 {
+            return (Vec::new(), total);
         }
-        let asc = effective_sort == SortBy::IdAsc;
-        let pairs = top_k_by_ext_id(
-            seg,
-            (lo..hi_excl).filter(|&d| !has_ts || !tombstones.contains(d)),
-            limit,
-            asc,
-        );
-        let out = pairs
-            .into_iter()
-            .map(|(_, d)| ScoredDoc {
-                doc_id: d,
-                score: 1.0,
-                body_pos: None,
-                all_terms_matched: true,
-                field_flags: 0,
-            })
-            .collect();
-        return (out, total);
+        match effective_sort {
+            SortBy::IdAsc | SortBy::IdDesc => {
+                let asc = effective_sort == SortBy::IdAsc;
+                let mut out = Vec::with_capacity(limit.min(total as usize));
+                if seg.docids_monotonic() {
+                    if asc {
+                        for d in lo..hi_excl {
+                            if !has_ts || !tombstones.contains(d) {
+                                out.push(ScoredDoc {
+                                    doc_id: d,
+                                    score: 1.0,
+                                    body_pos: None,
+                                    all_terms_matched: true,
+                                    field_flags: 0,
+                                });
+                                if out.len() >= limit {
+                                    break;
+                                }
+                            }
+                        }
+                    } else {
+                        for d in (lo..hi_excl).rev() {
+                            if !has_ts || !tombstones.contains(d) {
+                                out.push(ScoredDoc {
+                                    doc_id: d,
+                                    score: 1.0,
+                                    body_pos: None,
+                                    all_terms_matched: true,
+                                    field_flags: 0,
+                                });
+                                if out.len() >= limit {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    return (out, total);
+                }
+                if let Some(perm) = seg.ext_id_perm_if_loaded() {
+                    if asc {
+                        for &d in perm {
+                            if d >= lo && d < hi_excl && (!has_ts || !tombstones.contains(d)) {
+                                out.push(ScoredDoc {
+                                    doc_id: d,
+                                    score: 1.0,
+                                    body_pos: None,
+                                    all_terms_matched: true,
+                                    field_flags: 0,
+                                });
+                                if out.len() >= limit {
+                                    break;
+                                }
+                            }
+                        }
+                    } else {
+                        for &d in perm.iter().rev() {
+                            if d >= lo && d < hi_excl && (!has_ts || !tombstones.contains(d)) {
+                                out.push(ScoredDoc {
+                                    doc_id: d,
+                                    score: 1.0,
+                                    body_pos: None,
+                                    all_terms_matched: true,
+                                    field_flags: 0,
+                                });
+                                if out.len() >= limit {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    return (out, total);
+                }
+                let pairs = top_k_by_ext_id(
+                    seg,
+                    (lo..hi_excl).filter(|&d| !has_ts || !tombstones.contains(d)),
+                    limit,
+                    asc,
+                );
+                for (_, d) in pairs {
+                    out.push(ScoredDoc {
+                        doc_id: d,
+                        score: 1.0,
+                        body_pos: None,
+                        all_terms_matched: true,
+                        field_flags: 0,
+                    });
+                }
+                return (out, total);
+            }
+            SortBy::YearDesc | SortBy::YearAsc => {
+                let mut years: Vec<u32> = seg.years.keys().copied().collect();
+                if effective_sort == SortBy::YearDesc {
+                    years.sort_unstable_by(|a, b| b.cmp(a));
+                } else {
+                    years.sort_unstable();
+                }
+                let mut out = Vec::with_capacity(limit.min(total as usize));
+                let mono = seg.docids_monotonic();
+                for y in years {
+                    if out.len() >= limit {
+                        break;
+                    }
+                    let Some(ybm) = seg.years.get(&y) else {
+                        continue;
+                    };
+                    let rem = limit - out.len();
+                    let range_iter =
+                        ybm.range(lo..hi_excl).filter(|&d| !has_ts || !tombstones.contains(d));
+                    if mono {
+                        for d in range_iter.take(rem) {
+                            out.push(ScoredDoc {
+                                doc_id: d,
+                                score: 1.0,
+                                body_pos: None,
+                                all_terms_matched: true,
+                                field_flags: 0,
+                            });
+                        }
+                    } else {
+                        for (_, d) in top_k_by_ext_id(seg, range_iter, rem, true) {
+                            out.push(ScoredDoc {
+                                doc_id: d,
+                                score: 1.0,
+                                body_pos: None,
+                                all_terms_matched: true,
+                                field_flags: 0,
+                            });
+                        }
+                    }
+                }
+                return (out, total);
+            }
+            SortBy::Relevance => {}
+        }
     }
 
     let mut matched = if let Some(bm) = filter_bm {
@@ -82,10 +197,8 @@ pub(super) fn search_l1_match_all(
         RoaringBitmap::from_sorted_iter(0..seg.meta.doc_count).unwrap_or_default()
     };
     if !tombstones.is_empty() {
-        tombstones.for_each_sorted(|td| {
-            matched.remove(td);
-            true
-        });
+        let base_bm = tombstones.to_roaring();
+        matched -= base_bm.as_ref();
     }
     let total = matched.len();
     let out = select_sorted_docs(seg, &matched, None, effective_sort, limit);
@@ -97,7 +210,7 @@ pub(super) fn search_l1_match_all(
 
 /// General exact scorer supporting single-field masks (`Title`/`Code`/`Body`), query-time
 /// `FieldWeights`, and custom `SortBy` with rare-first AND pushdown, block-level title/code skips,
-/// and zero-position-decode fast paths on body-only blocks.
+/// and weighted upper-bound pruning before position decodes.
 #[expect(
     clippy::too_many_arguments,
     reason = "general exact scorer for field_weights, single-field masks and custom sort"
@@ -114,17 +227,20 @@ pub(super) fn search_l1_terms_general(
     filter_range: Option<(u32, u32)>,
     tombstones: &SegmentTombstones,
     limit: usize,
+    initial_threshold: f32,
+    need_exact_total: bool,
     enable_proximity: bool,
     facet_bm_out: Option<&mut Option<RoaringBitmap>>,
 ) -> (Vec<ScoredDoc>, u64) {
     if metas.is_empty() {
         return (Vec::new(), 0);
     }
+    let field_weights = field_weights.map(FieldWeights::sanitized);
     let has_tombstones = !tombstones.is_empty();
     let bounds = filter_doc_bounds(filter_bm, filter_range);
     let hi_bound = bounds.map_or(u32::MAX, |(_, hi)| hi);
     let use_title_index = field_mask == FieldMask::Title && field_weights.is_none();
-    let body_weight_zero = field_weights.is_some_and(|fw| !fw.body.is_finite() || fw.body <= 0.0);
+    let body_weight_zero = field_weights.is_some_and(|fw| fw.body <= 0.0);
     let need_tc_block = matches!(field_mask, FieldMask::TitleAndCode | FieldMask::Code)
         || (body_weight_zero && field_mask != FieldMask::Body);
 
@@ -142,17 +258,12 @@ pub(super) fn search_l1_terms_general(
         if !quick_ok {
             return None;
         }
-        // Body-only fast path: `(qtf & 1) == 0` guarantees `tf_t == 0 && tf_c == 0`.
+        // Body-only fast path when no custom `field_weights` are active.
         if (qtf & 1) == 0 {
             if body_weight_zero {
                 return None;
             }
-            if let Some(fw) = field_weights {
-                // `field_weights` needs exact `tf_b` unless `fw.body == 1.0` (which matches default packed TF).
-                if (fw.body - 1.0).abs() <= f32::EPSILON {
-                    return Some(bm25f_score_from_qtf(cursor.term_idf, qtf));
-                }
-            } else {
+            if field_weights.is_none() {
                 return Some(bm25f_score_from_qtf(cursor.term_idf, qtf));
             }
         }
@@ -183,9 +294,10 @@ pub(super) fn search_l1_terms_general(
 
     let need_cnt = metas.len();
     let mut matched_bm = RoaringBitmap::new();
-    let mut scores_map: FxHashMap<u32, f32> = FxHashMap::default();
     let mut heap: BinaryHeap<ScoredDoc> = BinaryHeap::with_capacity(limit + 1);
-    let mut threshold = 0.0f32;
+    let can_prune = sort_by == SortBy::Relevance && !need_exact_total && facet_bm_out.is_none();
+    let mut threshold =
+        if can_prune && !(enable_proximity && need_cnt >= 2) { initial_threshold } else { 0.0f32 };
     let mut total = 0u64;
     let need_bm = sort_by != SortBy::Relevance || facet_bm_out.is_some();
     let collect_limit = if sort_by == SortBy::Relevance && enable_proximity && need_cnt >= 2 {
@@ -193,9 +305,17 @@ pub(super) fn search_l1_terms_general(
     } else {
         limit
     };
+    let max_term_ub = |sm: ScoredMeta| -> f32 {
+        if field_weights.is_some() {
+            // `bm25f_weighted_score` strictly saturates below `idf * (K1 + 1.0)` = `idf * 2.2`.
+            sm.term_idf * 2.200_1
+        } else {
+            sm.max_score
+        }
+    };
 
     // Rare-first AND conjunction pushdown: intersects cursors with `advance_to` and decodes
-    // positions ONLY for docs that survive all terms + filter + tombstones (100x-1,000x faster).
+    // positions ONLY for docs that survive all terms + filter + tombstones + upper-bound pruning.
     if require_all && need_cnt >= 2 {
         let mut resolved_metas: Vec<(&[u8], &[u8], ScoredMeta)> = Vec::with_capacity(need_cnt);
         for &sm in metas {
@@ -213,6 +333,15 @@ pub(super) fn search_l1_terms_general(
             }
         }
         resolved_metas.sort_unstable_by_key(|(_, _, sm)| sm.meta.df);
+        let mut rem_ub: Vec<f32> = vec![0.0; need_cnt];
+        let mut acc_ub = 0.0f32;
+        for i in (0..need_cnt).rev() {
+            rem_ub[i] = acc_ub;
+            acc_ub += max_term_ub(resolved_metas[i].2);
+        }
+        if can_prune && threshold > 0.0 && acc_ub <= threshold {
+            return (Vec::new(), 0);
+        }
         let mut cursors: Vec<PostingCursor<'_>> = resolved_metas
             .iter()
             .map(|&(p_ref, _, sm)| {
@@ -254,6 +383,10 @@ pub(super) fn search_l1_terms_general(
                 continue;
             }
             if doc_passes_filter(target, filter_bm, filter_range, has_tombstones, tombstones) {
+                let prune_active = can_prune
+                    && threshold > 0.0
+                    && (heap.len() == collect_limit
+                        || (!enable_proximity && initial_threshold > 0.0));
                 let mut total_sc = 0.0f32;
                 let mut all_ok = true;
                 for (i, c) in cursors.iter_mut().enumerate() {
@@ -261,6 +394,10 @@ pub(super) fn search_l1_terms_general(
                         eval_term_doc(c, resolved_metas[i].1, &mut pos_caches[i], &mut pos_vec)
                     {
                         total_sc += sc;
+                        if prune_active && total_sc + rem_ub[i] <= threshold {
+                            all_ok = false;
+                            break;
+                        }
                     } else {
                         all_ok = false;
                         break;
@@ -281,8 +418,6 @@ pub(super) fn search_l1_terms_general(
                             None,
                             true,
                         );
-                    } else {
-                        scores_map.insert(target, total_sc);
                     }
                 }
             }
@@ -348,8 +483,10 @@ pub(super) fn search_l1_terms_general(
                                     None,
                                     true,
                                 );
-                            } else {
-                                scores_map.insert(d, sc);
+                            }
+                        } else if sort_by != SortBy::Relevance {
+                            if matched_bm.insert(d) {
+                                total += 1;
                             }
                         } else {
                             acc.entry(d)
@@ -365,25 +502,13 @@ pub(super) fn search_l1_terms_general(
             }
         }
 
-        if !single_term {
+        if !single_term && sort_by == SortBy::Relevance {
             for (d, (sc, cnt)) in acc {
                 total += 1;
                 if need_bm {
                     matched_bm.insert(d);
                 }
-                if sort_by == SortBy::Relevance {
-                    push_top_k(
-                        &mut heap,
-                        &mut threshold,
-                        collect_limit,
-                        d,
-                        sc,
-                        None,
-                        cnt == need_cnt,
-                    );
-                } else {
-                    scores_map.insert(d, sc);
-                }
+                push_top_k(&mut heap, &mut threshold, collect_limit, d, sc, None, cnt == need_cnt);
             }
         }
     }
@@ -424,7 +549,7 @@ pub(super) fn search_l1_terms_general(
         }
         docs
     } else {
-        select_sorted_docs(seg, &matched_bm, Some(&scores_map), sort_by, limit)
+        select_sorted_docs(seg, &matched_bm, None, sort_by, limit)
     };
 
     if let Some(slot) = facet_bm_out {
@@ -434,6 +559,7 @@ pub(super) fn search_l1_terms_general(
 }
 
 /// Strict AND across synonym groups: every group must match at least one of its stems.
+/// Supports all `FieldMask` variants, query-time `FieldWeights`, and custom `SortBy`.
 #[expect(clippy::too_many_arguments, reason = "synonym-group AND scorer")]
 pub(super) fn search_l1_synonym_and(
     seg: &MmapSegment,
@@ -442,75 +568,87 @@ pub(super) fn search_l1_synonym_and(
     flat_stems: &[String],
     global_idfs: &[f32],
     field_mask: FieldMask,
+    field_weights: Option<FieldWeights>,
+    sort_by: SortBy,
     filter_bm: Option<&RoaringBitmap>,
     filter_range: Option<(u32, u32)>,
     tombstones: &SegmentTombstones,
     limit: usize,
     facet_bm_out: Option<&mut Option<RoaringBitmap>>,
 ) -> (Vec<ScoredDoc>, u64) {
+    let fw_sanitized = field_weights.map(FieldWeights::sanitized);
+    let body_weight_zero = fw_sanitized.is_some_and(|fw| fw.body <= 0.0);
+    let need_pos =
+        fw_sanitized.is_some() || matches!(field_mask, FieldMask::Code | FieldMask::Body);
     let has_tombstones = !tombstones.is_empty();
     let mut group_scores: Vec<FxHashMap<u32, f32>> = Vec::with_capacity(groups.len());
     let bounds = filter_doc_bounds(filter_bm, filter_range);
-    let mut docs_buf = [0u32; BLOCK_LEN];
-    let mut tfs_buf = [0u32; BLOCK_LEN];
+    let hi_bound = bounds.map_or(u32::MAX, |(_, hi)| hi);
+    let mut pos_cache = DecodedPosBlock::default();
+    let mut pos_vec: Vec<u32> = Vec::with_capacity(16);
 
     for g in groups {
         let mut gmap: FxHashMap<u32, f32> = FxHashMap::default();
         for st in g {
-            let Some((_, meta)) = seg.dict.lookup_term(st) else {
+            let Some((tid, meta)) = seg.dict.lookup_term(st) else {
                 continue;
             };
             let gidf = flat_stems
                 .iter()
                 .position(|s| s == st)
                 .map_or_else(|| idf(seg.meta.doc_count.max(1), meta.df), |i| global_idfs[i]);
-            if meta.is_pulsed() {
-                let d = meta.pulsed_doc();
-                let qtf = meta.pulsed_tf();
-                if (field_mask == FieldMask::TitleAndCode && (qtf & 1) == 0)
-                    || !doc_passes_filter(d, filter_bm, filter_range, has_tombstones, tombstones)
-                {
-                    continue;
-                }
-                let sc = bm25f_score_from_qtf(gidf, qtf);
-                gmap.entry(d).and_modify(|e| *e = e.max(sc)).or_insert(sc);
-                continue;
+            let mut cursor = PostingCursor::new(
+                &seg.postings_mmap,
+                ScoredMeta::with_global_idf(tid, meta, gidf),
+            );
+            if let Some((lo, _)) = bounds {
+                cursor.advance_to(bp, lo);
             }
-            let slice = &seg.postings_mmap[meta.postings_offset as usize
-                ..meta.postings_offset as usize + meta.postings_len() as usize];
-            let mut off = 0usize;
-            let mut prev_last = 0u32;
-            for blk_i in 0..meta.block_count() {
-                let hdr = BlockHeader::read_from(&slice[off..], prev_last, blk_i == 0);
-                prev_last = hdr.last_doc;
-                let payload = &slice[off + hdr.header_bytes()..];
-                off += hdr.total_bytes(payload);
-                if let Some((lo, hi)) = bounds {
-                    if hdr.last_doc < lo {
-                        continue;
-                    }
-                    if hdr.first_doc > hi {
-                        break;
+            while !cursor.exhausted {
+                let d = cursor.current_doc();
+                if d > hi_bound {
+                    break;
+                }
+                if doc_passes_filter(d, filter_bm, filter_range, has_tombstones, tombstones) {
+                    let qtf = cursor.current_packed_tf(bp);
+                    let quick_ok = match field_mask {
+                        FieldMask::All | FieldMask::Body => true,
+                        FieldMask::TitleAndCode | FieldMask::Code => (qtf & 1) != 0,
+                        FieldMask::Title => (qtf & 2) != 0,
+                    };
+                    if quick_ok && !((qtf & 1) == 0 && body_weight_zero) {
+                        let sc_opt = if need_pos {
+                            cursor.current_positions(
+                                bp,
+                                &seg.positions_mmap,
+                                &mut pos_cache,
+                                &mut pos_vec,
+                            );
+                            let (tf_t, tf_c, tf_b) = count_field_tfs(&pos_vec);
+                            let mask_ok = match field_mask {
+                                FieldMask::All => true,
+                                FieldMask::TitleAndCode => tf_t > 0 || tf_c > 0,
+                                FieldMask::Title => tf_t > 0,
+                                FieldMask::Code => tf_c > 0,
+                                FieldMask::Body => tf_b > 0,
+                            };
+                            if !mask_ok {
+                                None
+                            } else if let Some(fw) = fw_sanitized {
+                                let s = bm25f_weighted_score(gidf, tf_t, tf_c, tf_b, fw);
+                                (s > 0.0).then_some(s)
+                            } else {
+                                Some(bm25f_score_from_qtf(gidf, qtf))
+                            }
+                        } else {
+                            Some(bm25f_score_from_qtf(gidf, qtf))
+                        };
+                        if let Some(sc) = sc_opt {
+                            gmap.entry(d).and_modify(|e| *e = e.max(sc)).or_insert(sc);
+                        }
                     }
                 }
-                if field_mask == FieldMask::TitleAndCode && !hdr.has_title_code() {
-                    continue;
-                }
-                let cnt = hdr.count();
-                decode_block_docs(bp, &hdr, payload, &mut docs_buf);
-                decode_block_tfs(bp, &hdr, payload, &mut tfs_buf);
-                for i in 0..cnt {
-                    let d = docs_buf[i];
-                    if !doc_passes_filter(d, filter_bm, filter_range, has_tombstones, tombstones) {
-                        continue;
-                    }
-                    let qtf = tfs_buf[i];
-                    if field_mask == FieldMask::TitleAndCode && (qtf & 1) == 0 {
-                        continue;
-                    }
-                    let sc = bm25f_score_from_qtf(gidf, qtf);
-                    gmap.entry(d).and_modify(|e| *e = e.max(sc)).or_insert(sc);
-                }
+                cursor.next_doc(bp);
             }
         }
         if gmap.is_empty() {
@@ -523,7 +661,8 @@ pub(super) fn search_l1_synonym_and(
     let mut heap: BinaryHeap<ScoredDoc> = BinaryHeap::with_capacity(limit + 1);
     let mut threshold = 0.0f32;
     let mut total_hits = 0u64;
-    let mut facet_acc = facet_bm_out.is_some().then(RoaringBitmap::new);
+    let need_bm = sort_by != SortBy::Relevance || facet_bm_out.is_some();
+    let mut facet_acc = need_bm.then(RoaringBitmap::new);
 
     for (&d, &sc0) in &group_scores[0] {
         let mut total_sc = sc0;
@@ -541,13 +680,20 @@ pub(super) fn search_l1_synonym_and(
             if let Some(ref mut acc) = facet_acc {
                 acc.insert(d);
             }
-            push_top_k(&mut heap, &mut threshold, limit, d, total_sc, None, true);
+            if sort_by == SortBy::Relevance {
+                push_top_k(&mut heap, &mut threshold, limit, d, total_sc, None, true);
+            }
         }
     }
+    let out = if sort_by == SortBy::Relevance {
+        drain_heap_sorted(heap)
+    } else {
+        select_sorted_docs(seg, facet_acc.as_ref().unwrap(), None, sort_by, limit)
+    };
     if let (Some(slot), Some(bm)) = (facet_bm_out, facet_acc) {
         *slot = Some(bm);
     }
-    (drain_heap_sorted(heap), total_hits)
+    (out, total_hits)
 }
 
 #[expect(clippy::too_many_arguments, reason = "internal query execution helper")]

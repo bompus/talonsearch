@@ -99,8 +99,13 @@ static void* call_open_ro_live(talon_api_t* api, const char* dir, char** err_out
 static uint32_t call_search_fast(
 	talon_api_t* api, void* h, const char* q, uint32_t lim, uint32_t flags,
 	uint32_t tenant, uint32_t ymin, uint32_t ymax, const char* st, const char* cat,
-	uint64_t* out_ids, float* out_scores, uint64_t* out_total) {
-	return api->search_fast(h, q, lim, flags, tenant, ymin, ymax, st, cat, out_ids, out_scores, out_total);
+	uint64_t* out_ids, float* out_scores, uint64_t* out_total, char** err_out) {
+	uint32_t n = api->search_fast(h, q, lim, flags, tenant, ymin, ymax, st, cat, out_ids, out_scores, out_total);
+	if (n == 0 && err_out) {
+		const char* e = api->last_error();
+		if (e && e[0] != '\0') *err_out = talon_strdup(e);
+	}
+	return n;
 }
 static char* call_exec_json(talon_api_t* api, void* h, const char* cmd) {
 	return api->exec_json(h, cmd);
@@ -121,6 +126,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"sync"
 	"unsafe"
 )
@@ -428,19 +434,29 @@ func (idx *NativeIndex) Search(query string, opts *SearchOptions) (*SearchRespon
 				ymax = *o.Filter.YearMax
 			}
 			if o.Filter.Status != "" {
+				if strings.IndexByte(o.Filter.Status, 0) >= 0 {
+					return nil, errors.New("filter.status must not contain NUL bytes")
+				}
 				cStatus = C.CString(o.Filter.Status)
 				defer C.free(unsafe.Pointer(cStatus))
 			}
 			if o.Filter.Category != "" {
+				if strings.IndexByte(o.Filter.Category, 0) >= 0 {
+					return nil, errors.New("filter.category must not contain NUL bytes")
+				}
 				cCat = C.CString(o.Filter.Category)
 				defer C.free(unsafe.Pointer(cCat))
 			}
+		}
+		if strings.IndexByte(query, 0) >= 0 {
+			return nil, errors.New("query must not contain NUL bytes")
 		}
 		cQ := C.CString(query)
 		defer C.free(unsafe.Pointer(cQ))
 		buf := fastScratchPool.Get().(*fastScratch)
 		defer fastScratchPool.Put(buf)
 		var total C.uint64_t
+		var cErr *C.char
 		n := int(C.call_search_fast(
 			idx.api,
 			idx.handle,
@@ -455,7 +471,13 @@ func (idx *NativeIndex) Search(query string, opts *SearchOptions) (*SearchRespon
 			(*C.uint64_t)(unsafe.Pointer(&buf.ids[0])),
 			(*C.float)(unsafe.Pointer(&buf.scores[0])),
 			&total,
+			&cErr,
 		))
+		if cErr != nil {
+			msg := C.GoString(cErr)
+			C.free(unsafe.Pointer(cErr))
+			return nil, fmt.Errorf("talon_search_fast failed: %s", msg)
+		}
 		hits := make([]SearchHit, n)
 		for i := 0; i < n; i++ {
 			hits[i] = SearchHit{ID: buf.ids[i], Score: buf.scores[i]}

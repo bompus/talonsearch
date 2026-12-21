@@ -5,6 +5,7 @@ use super::cursor::{
 use super::filter::{doc_passes_filter, filter_doc_bounds, select_sorted_docs};
 use super::scorers::TitlePass1Outcome;
 use crate::codec::{bm25f_score_from_qtf, DecodedPosBlock};
+use crate::dict::TermMeta;
 use crate::doc::SortBy;
 use crate::memtable::{has_pair_at_delta, match_exact_phrase, match_phrase_with_slop};
 use crate::segment::{MmapSegment, SegmentTombstones};
@@ -21,6 +22,7 @@ pub(super) fn search_l1_phrase_scored(
     seg: &MmapSegment,
     bp: BitPacker4x,
     stems: &[String],
+    cached_metas: Option<&[Option<(u32, TermMeta)>]>,
     slop: u32,
     sort_by: SortBy,
     global_idfs: Option<&[f32]>,
@@ -34,7 +36,11 @@ pub(super) fn search_l1_phrase_scored(
 ) -> (Vec<ScoredDoc>, u64) {
     let mut metas = Vec::with_capacity(stems.len());
     for (i, st) in stems.iter().enumerate() {
-        match seg.dict.lookup_term(st) {
+        let found = match cached_metas {
+            Some(cm) => cm[i],
+            None => seg.dict.lookup_term(st),
+        };
+        match found {
             Some((tid, m)) => {
                 let sm = match global_idfs {
                     Some(gidfs) => ScoredMeta::with_global_idf(tid, m, gidfs[i]),

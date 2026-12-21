@@ -20,39 +20,64 @@ use crate::analyzer::{
     highlight_phrase_exact_opts, highlight_snippet_at_pos_opts, highlight_snippet_opts, Analyzer,
     SnippetOpts,
 };
-use crate::codec::idf;
-use crate::dict::TermMeta;
+use crate::codec::{bm25f_score_from_qtf, idf, pack_bm25f_tf};
+use crate::dict::{FrontCodedBlockCache, TermMeta};
 use crate::doc::{
     DocInput, FacetCounts, FieldMask, FieldWeights, FilterSpec, QueryKind, ScoreExplain, SearchHit,
     SearchRequest, SearchResponse, SortBy, TermExplain,
 };
 use crate::memtable::{bm25f_weighted_score, L0Memtable};
 use crate::schema::IndexSchema;
-use crate::segment::{CachedFilter, MmapSegment, SegmentTombstones};
+use crate::segment::{pack_status_key, CachedFilter, MmapSegment, SegmentTombstones};
 use bitpacking::{BitPacker, BitPacker4x};
 use rayon::prelude::*;
 use roaring::RoaringBitmap;
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashMap, FxHashSet};
 use std::borrow::Cow;
 use std::sync::atomic::{AtomicU32, Ordering as AtomicOrdering};
 use std::sync::Arc;
 
-/// Computes a tie-safe lower bound (1 ULP below the `k`-th highest score) across hits collected
-/// from earlier segments, or `0.0` until at least `k` hits exist. Exact score ties stay strictly
-/// above this bound so cross-segment `ext_id ASC` tie-breaking remains identical.
-#[inline]
-fn cross_segment_threshold(all_hits: &[InternalHit], k: usize) -> f32 {
-    if k == 0 || all_hits.len() < k {
-        return 0.0;
+/// Maintains a running tie-safe lower bound (1 ULP below the `k`-th highest score) incrementally
+/// in O(log k) per hit instead of re-selecting over all accumulated hits on every segment.
+struct RunningThreshold {
+    k: usize,
+    heap: std::collections::BinaryHeap<std::cmp::Reverse<u32>>,
+}
+
+impl RunningThreshold {
+    fn new(k: usize) -> Self {
+        Self { k, heap: std::collections::BinaryHeap::with_capacity(k.saturating_add(1)) }
     }
-    let mut scores: Vec<f32> = all_hits.iter().map(|h| h.score).collect();
-    let idx = k - 1;
-    scores.select_nth_unstable_by(idx, |a, b| b.total_cmp(a));
-    let kth = scores[idx];
-    if kth > 0.0 {
-        f32::from_bits(kth.to_bits().saturating_sub(1))
-    } else {
-        0.0
+
+    #[inline]
+    fn push_hits(&mut self, hits: &[InternalHit]) {
+        if self.k == 0 {
+            return;
+        }
+        for h in hits {
+            let bits = h.score.to_bits();
+            if self.heap.len() < self.k {
+                self.heap.push(std::cmp::Reverse(bits));
+            } else if let Some(&std::cmp::Reverse(min_b)) = self.heap.peek() {
+                if h.score > f32::from_bits(min_b) {
+                    self.heap.pop();
+                    self.heap.push(std::cmp::Reverse(bits));
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn lower_bound(&self) -> f32 {
+        if self.k == 0 || self.heap.len() < self.k {
+            return 0.0;
+        }
+        let kth = f32::from_bits(self.heap.peek().unwrap().0);
+        if kth > 0.0 {
+            f32::from_bits(kth.to_bits().saturating_sub(1))
+        } else {
+            0.0
+        }
     }
 }
 
@@ -145,47 +170,17 @@ fn run_segments_scored<F>(
         (seg_hits, seg_total, seg_facets)
     };
 
-    // Seed exact `(kth_score, kth_max_ext)` from segment 0 when running serially (e.g. single-term
-    // unfiltered queries where seg 0 takes ~5 us and lets all remaining segments skip in O(1)).
-    // When `prefer_parallel` is true (e.g. multi-term OR / phrase / filtered across 26 waves),
-    // launch ALL segments in parallel immediately so seg 0 never sits on the critical path.
-    let mut seed_kth_score = 0.0f32;
-    let mut seed_kth_max_ext = u64::MAX;
-    let start_idx =
-        if !prefer_parallel && can_share_threshold && segments.len() >= 2 && fetch_limit > 0 {
-            let (mut h0, t0, f0) = run_one(0, &segments[0], &tombstones[0], 0.0);
-            *total_hits += t0;
-            if h0.len() >= fetch_limit {
-                seed_kth_score = h0[fetch_limit - 1].score;
-                seed_kth_max_ext =
-                    h0.iter().take(fetch_limit).map(|h| h.ext_id).max().unwrap_or(u64::MAX);
-            }
-            all_hits.append(&mut h0);
-            if let Some(fc) = f0 {
-                merge_into_opt_facets(merged_facets, fc);
-            }
-            1usize
-        } else {
-            0usize
-        };
-
-    if prefer_parallel && segments.len() - start_idx >= PARALLEL_SEG_THRESHOLD {
-        let seed_safe_bits =
-            if seed_kth_score > 0.0 { seed_kth_score.to_bits().saturating_sub(1) } else { 0 };
-        let shared_thr = AtomicU32::new(seed_safe_bits);
-        let per_seg: Vec<(Vec<InternalHit>, u64, Option<FacetCounts>)> = segments[start_idx..]
+    // When `prefer_parallel` is true and there are enough segments, fan out across all segments
+    // immediately with lock-free `AtomicU32` threshold propagation (zero serial critical path).
+    if prefer_parallel && segments.len() >= PARALLEL_SEG_THRESHOLD {
+        let shared_thr = AtomicU32::new(0);
+        let per_seg: Vec<(Vec<InternalHit>, u64, Option<FacetCounts>)> = segments
             .par_iter()
-            .zip(tombstones[start_idx..].par_iter())
+            .zip(tombstones.par_iter())
             .enumerate()
-            .map(|(rel_idx, (seg, ts))| {
-                let seg_idx = start_idx + rel_idx;
+            .map(|(seg_idx, (seg, ts))| {
                 let seg_threshold = if can_share_threshold {
-                    let dyn_thr = f32::from_bits(shared_thr.load(AtomicOrdering::Relaxed));
-                    if seed_kth_score > 0.0 && seg.min_ext_id > seed_kth_max_ext {
-                        seed_kth_score.max(dyn_thr)
-                    } else {
-                        dyn_thr
-                    }
+                    f32::from_bits(shared_thr.load(AtomicOrdering::Relaxed))
                 } else {
                     0.0
                 };
@@ -210,12 +205,39 @@ fn run_segments_scored<F>(
         return;
     }
 
+    // Seed exact `(kth_score, kth_max_ext)` from segment 0 when running serially (e.g. single-term
+    // unfiltered queries where seg 0 takes ~5 us and lets all remaining segments skip in O(1)).
+    let mut seed_kth_score = 0.0f32;
+    let mut seed_kth_max_ext = u64::MAX;
+    let mut running_thr = RunningThreshold::new(if can_share_threshold { fetch_limit } else { 0 });
+    let start_idx = if can_share_threshold && segments.len() >= 2 && fetch_limit > 0 {
+        let (mut h0, t0, f0) = run_one(0, &segments[0], &tombstones[0], 0.0);
+        *total_hits += t0;
+        if h0.len() >= fetch_limit {
+            seed_kth_score = h0[fetch_limit - 1].score;
+            seed_kth_max_ext =
+                h0.iter().take(fetch_limit).map(|h| h.ext_id).max().unwrap_or(u64::MAX);
+        }
+        running_thr.push_hits(&h0);
+        all_hits.append(&mut h0);
+        if let Some(fc) = f0 {
+            merge_into_opt_facets(merged_facets, fc);
+        }
+        1usize
+    } else {
+        0usize
+    };
+
     for seg_idx in start_idx..segments.len() {
         let seg = &segments[seg_idx];
         let ts = &tombstones[seg_idx];
         let seg_threshold = if seg_idx > 0 && can_share_threshold {
-            let dyn_thr = cross_segment_threshold(all_hits, fetch_limit);
-            if seed_kth_score > 0.0 && seg.min_ext_id > seed_kth_max_ext {
+            let dyn_thr = running_thr.lower_bound();
+            if seed_kth_score > 0.0
+                && segments[0].docids_monotonic()
+                && seg.docids_monotonic()
+                && seg.min_ext_id > seed_kth_max_ext
+            {
                 seed_kth_score.max(dyn_thr)
             } else {
                 dyn_thr
@@ -225,6 +247,9 @@ fn run_segments_scored<F>(
         };
         let (mut seg_hits, seg_total, seg_facets) = run_one(seg_idx, seg, ts, seg_threshold);
         *total_hits += seg_total;
+        if can_share_threshold {
+            running_thr.push_hits(&seg_hits);
+        }
         all_hits.append(&mut seg_hits);
         if let Some(fc) = seg_facets {
             merge_into_opt_facets(merged_facets, fc);
@@ -263,24 +288,6 @@ fn lookup_terms_across_segments(
         idfs.push(idf(n, gdf.min(n).max(1)));
     }
     (idfs, per_seg, total_df)
-}
-
-/// Computes global IDF for a stem across all segments and L0 so multi-segment scores stay
-/// identical before and after flushes or compaction.
-fn global_idf_for_stem(
-    segments: &[Arc<MmapSegment>],
-    l0: &L0Memtable,
-    total_corpus_docs: u32,
-    stem: &str,
-) -> f32 {
-    let mut gdf = l0.term_df(stem);
-    for seg in segments {
-        if let Some((_, m)) = seg.dict.lookup_term(stem) {
-            gdf = gdf.saturating_add(m.df);
-        }
-    }
-    let n = total_corpus_docs.max(1);
-    idf(n, gdf.min(n).max(1))
 }
 
 pub fn execute_search_multi(
@@ -428,7 +435,7 @@ pub fn execute_search_multi(
                 &mut total_hits,
                 &mut merged_facets,
                 |seg_idx, seg, ts, filter_bm, filter_range, seg_threshold, facet_bm_out| {
-                    if *require_all && has_syn && groups.len() >= 2 && !use_general {
+                    if *require_all && has_syn && groups.len() >= 2 {
                         let local_idfs: Vec<f32>;
                         let idfs = if single_clean {
                             local_idfs = flat_stems
@@ -449,6 +456,8 @@ pub fn execute_search_multi(
                             &flat_stems,
                             idfs,
                             *field_mask,
+                            req.field_weights,
+                            req.sort_by,
                             filter_bm,
                             filter_range,
                             ts,
@@ -490,6 +499,8 @@ pub fn execute_search_multi(
                                 filter_range,
                                 ts,
                                 fetch_limit,
+                                seg_threshold,
+                                req.need_exact_total,
                                 req.enable_proximity_boost && !has_syn,
                                 facet_bm_out,
                             )
@@ -517,18 +528,33 @@ pub fn execute_search_multi(
             if !l0_empty && !flat_stems.is_empty() {
                 let mut l0_fc = req.need_facets.then(FacetCounts::default);
                 let l0_lim = if custom_sort { usize::MAX } else { fetch_limit };
-                let (l0_hits, l0_total) = l0.search_terms(
-                    &flat_stems,
-                    Some(&global_idfs),
-                    *require_all && !has_syn,
-                    *field_mask,
-                    &req.filter,
-                    &exclude_stems,
-                    req.field_weights,
-                    total_corpus_docs,
-                    l0_lim,
-                    l0_fc.as_mut(),
-                );
+                let (l0_hits, l0_total) = if *require_all && has_syn && groups.len() >= 2 {
+                    l0.search_synonym_and(
+                        &groups,
+                        &flat_stems,
+                        Some(&global_idfs),
+                        *field_mask,
+                        &req.filter,
+                        &exclude_stems,
+                        req.field_weights,
+                        total_corpus_docs,
+                        l0_lim,
+                        l0_fc.as_mut(),
+                    )
+                } else {
+                    l0.search_terms(
+                        &flat_stems,
+                        Some(&global_idfs),
+                        *require_all && !has_syn,
+                        *field_mask,
+                        &req.filter,
+                        &exclude_stems,
+                        req.field_weights,
+                        total_corpus_docs,
+                        l0_lim,
+                        l0_fc.as_mut(),
+                    )
+                };
                 total_hits += l0_total;
                 for (ext_id, score, yr) in l0_hits {
                     all_hits.push(InternalHit {
@@ -549,15 +575,12 @@ pub fn execute_search_multi(
 
         QueryKind::Phrase { terms, slop, highlight_body } => {
             let stems: Vec<String> = terms.iter().map(|t| analyzer.stem_owned(t)).collect();
-            let global_idfs: Option<Vec<f32>> = if single_clean {
-                None
+            let (global_idfs, cached_seg_metas) = if single_clean || stems.is_empty() {
+                (None, Vec::new())
             } else {
-                Some(
-                    stems
-                        .iter()
-                        .map(|st| global_idf_for_stem(segments, l0, total_corpus_docs, st))
-                        .collect(),
-                )
+                let (idfs, per_seg, _) =
+                    lookup_terms_across_segments(segments, l0, total_corpus_docs, &stems);
+                (Some(idfs), per_seg)
             };
 
             if !stems.is_empty() {
@@ -575,11 +598,13 @@ pub fn execute_search_multi(
                     &mut all_hits,
                     &mut total_hits,
                     &mut merged_facets,
-                    |_seg_idx, seg, ts, filter_bm, filter_range, seg_threshold, facet_bm_out| {
+                    |seg_idx, seg, ts, filter_bm, filter_range, seg_threshold, facet_bm_out| {
+                        let cm = (!single_clean).then(|| cached_seg_metas[seg_idx].as_slice());
                         search_l1_phrase_scored(
                             seg,
                             bp,
                             &stems,
+                            cm,
                             *slop,
                             req.sort_by,
                             global_idfs.as_deref(),
@@ -761,9 +786,59 @@ pub fn execute_search_multi(
     if !single_clean || custom_sort {
         match req.sort_by {
             SortBy::Relevance => {
+                // Sort descending by score; if equal-score hits span multiple segments/L0, break
+                // ties by the exact canonical clustering key `(tenant_id, status_key, year_rev, id)`
+                // so multi-segment / L0 / pagination order matches single-segment internal order 100%.
                 all_hits.sort_by(|a, b| {
-                    b.score.total_cmp(&a.score).then_with(|| a.ext_id.cmp(&b.ext_id))
+                    b.score
+                        .total_cmp(&a.score)
+                        .then_with(|| a.seg_idx.cmp(&b.seg_idx))
+                        .then_with(|| a.internal_doc.cmp(&b.internal_doc))
+                        .then_with(|| a.ext_id.cmp(&b.ext_id))
                 });
+                let has_cross_seg_tie = all_hits.windows(2).any(|w| {
+                    w[0].score.to_bits() == w[1].score.to_bits() && w[0].seg_idx != w[1].seg_idx
+                });
+                if has_cross_seg_tie {
+                    let cluster_key = |h: &InternalHit| -> (u32, u64, u32, u64) {
+                        let doc_opt = if h.seg_idx == usize::MAX {
+                            l0.get_doc(h.ext_id)
+                        } else {
+                            segments[h.seg_idx].get_doc_by_internal_id(h.internal_doc)
+                        };
+                        match doc_opt {
+                            Some(d) => {
+                                (d.tenant_id, pack_status_key(&d.status), u32::MAX - d.year, d.id)
+                            }
+                            None => (u32::MAX, u64::MAX, u32::MAX, h.ext_id),
+                        }
+                    };
+                    let mut i = 0usize;
+                    while i < all_hits.len() {
+                        let bits = all_hits[i].score.to_bits();
+                        let mut j = i + 1;
+                        while j < all_hits.len() && all_hits[j].score.to_bits() == bits {
+                            j += 1;
+                        }
+                        if j - i > 1
+                            && all_hits[i..j].windows(2).any(|w| w[0].seg_idx != w[1].seg_idx)
+                        {
+                            let mut keyed: Vec<((u32, u64, u32, u64), usize)> =
+                                (i..j).map(|idx| (cluster_key(&all_hits[idx]), idx)).collect();
+                            keyed.sort_unstable_by_key(|&(k, _)| k);
+                            let mut reordered: Vec<InternalHit> = Vec::with_capacity(j - i);
+                            let mut slots: Vec<Option<InternalHit>> =
+                                all_hits[i..j].iter().map(|h| Some(InternalHit { ..*h })).collect();
+                            for (_, orig_idx) in keyed {
+                                reordered.push(slots[orig_idx - i].take().unwrap());
+                            }
+                            for (off, h) in reordered.into_iter().enumerate() {
+                                all_hits[i + off] = h;
+                            }
+                        }
+                        i = j;
+                    }
+                }
             }
             SortBy::YearDesc => {
                 all_hits.sort_by(|a, b| {
@@ -815,17 +890,18 @@ pub fn execute_search_multi(
     };
 
     // Deferred post-merge highlighting, doc hydration & explanation: touches ONLY the final
-    // `<= limit` hits. Uses parallel Rayon hydration when multi-segment hits scatter across
-    // distinct Zstd blocks (4-6x faster 10M Q9), and cache-sorted serial decode on 1 segment.
+    // `<= limit` hits using cache-sorted serial decode to maximize per-thread Zstd block reuse.
     if (want_highlight || req.include_docs || req.explain) && !page.is_empty() {
         let explain_idfs: Vec<(String, f32)> = if req.explain && !highlight_stems.is_empty() {
-            highlight_stems
-                .iter()
-                .map(|st| (st.clone(), global_idf_for_stem(segments, l0, total_corpus_docs, st)))
-                .collect()
+            let (idfs, _, _) =
+                lookup_terms_across_segments(segments, l0, total_corpus_docs, &highlight_stems);
+            highlight_stems.iter().cloned().zip(idfs).collect()
         } else {
             Vec::new()
         };
+        let (l0_avg_t, l0_avg_c, l0_avg_b) = segments.first().map_or((6.0, 3.0, 40.0), |s| {
+            (s.meta.avgdl_title, s.meta.avgdl_code, s.meta.avgdl_body)
+        });
         let hydrate_one =
             |h: &InternalHit| -> (Option<String>, Option<DocInput>, Option<ScoreExplain>) {
                 let mut snippet = None;
@@ -852,6 +928,7 @@ pub fn execute_search_multi(
                                 &explain_idfs,
                                 schema,
                                 req.field_weights,
+                                (l0_avg_t, l0_avg_c, l0_avg_b),
                                 analyzer,
                             ));
                         }
@@ -882,6 +959,11 @@ pub fn execute_search_multi(
                                     &explain_idfs,
                                     schema,
                                     req.field_weights,
+                                    (
+                                        seg.meta.avgdl_title,
+                                        seg.meta.avgdl_code,
+                                        seg.meta.avgdl_body,
+                                    ),
                                     analyzer,
                                 ));
                             }
@@ -939,19 +1021,17 @@ fn build_hit_explanation(
     term_idfs: &[(String, f32)],
     schema: &IndexSchema,
     field_weights: Option<FieldWeights>,
+    (avgdl_title, avgdl_code, avgdl_body): (f32, f32, f32),
     analyzer: Analyzer,
 ) -> ScoreExplain {
-    let fw = field_weights.unwrap_or(FieldWeights {
-        title: schema.weight_title,
-        code: schema.weight_code,
-        body: schema.weight_body,
-    });
     let mut counts: Vec<(u32, u32, u32)> = vec![(0, 0, 0); term_idfs.len()];
+    let mut field_lens = [0u16; 3];
     let mut matched_t = false;
     let mut matched_c = false;
     let mut matched_b = false;
     for (field_idx, text) in [&doc.title, &doc.code, &doc.body].into_iter().enumerate() {
         analyzer.tokenize_for_each(text, |_surf, stem, _pos| {
+            field_lens[field_idx] = field_lens[field_idx].saturating_add(1);
             for (ti, (qst, _)) in term_idfs.iter().enumerate() {
                 if stem == qst {
                     match field_idx {
@@ -975,7 +1055,25 @@ fn build_hit_explanation(
     let mut terms = Vec::with_capacity(term_idfs.len());
     let mut base_score = 0.0f32;
     for ((term, term_idf), (tf_t, tf_c, tf_b)) in term_idfs.iter().zip(counts) {
-        let sc = bm25f_weighted_score(*term_idf, tf_t, tf_c, tf_b, fw);
+        let sc = if let Some(custom_fw) = field_weights {
+            bm25f_weighted_score(*term_idf, tf_t, tf_c, tf_b, custom_fw.sanitized())
+        } else if tf_t > 0 || tf_c > 0 || tf_b > 0 {
+            let qtf = pack_bm25f_tf(
+                schema,
+                tf_t,
+                tf_c,
+                tf_b,
+                f32::from(field_lens[0]),
+                f32::from(field_lens[1]),
+                f32::from(field_lens[2]),
+                avgdl_title,
+                avgdl_code,
+                avgdl_body,
+            );
+            bm25f_score_from_qtf(*term_idf, qtf)
+        } else {
+            0.0
+        };
         base_score += sc;
         terms.push(TermExplain {
             term: term.clone(),
@@ -1180,6 +1278,81 @@ fn execute_expanded_multi<FSeg, FL0>(
         || custom_sort
         || matches!(field_mask, FieldMask::Title | FieldMask::Code | FieldMask::Body);
     let can_share_thr = !need_exact_total && !need_facets && !custom_sort;
+    let single_clean = segments.len() == 1 && l0.is_empty();
+
+    // Multi-segment / non-empty-L0 global IDF parity for Prefix/Infix/Fuzzy: resolve expanded tids
+    // across every segment once, sum exact global DF across all segments + L0, then score using
+    // identical global IDFs before and after flushes or compaction.
+    let mut l0_stems_vec: Vec<String> = Vec::new();
+    let mut l0_global_idfs: Vec<f32> = Vec::new();
+    let pre_resolved: Option<Vec<Vec<ScoredMeta>>> = if single_clean {
+        None
+    } else {
+        let per_seg_tids: Vec<Vec<u32>> = if segments.len() >= PARALLEL_SEG_THRESHOLD {
+            segments.par_iter().map(|seg| resolve_seg_tids(seg)).collect()
+        } else {
+            segments.iter().map(|seg| resolve_seg_tids(seg)).collect()
+        };
+        let mut l0_stems_set = FxHashSet::default();
+        if !l0.is_empty() {
+            collect_l0_stems(l0, &mut l0_stems_set);
+        }
+        let mut global_df: FxHashMap<String, u32> = FxHashMap::default();
+        for (seg, tids) in segments.iter().zip(&per_seg_tids) {
+            let mut fc_cache = FrontCodedBlockCache::default();
+            for &tid in tids {
+                let stem = fc_cache.get(&seg.dict.terms, tid);
+                let df = seg.dict.term_metas[tid as usize].df;
+                if let Some(slot) = global_df.get_mut(stem) {
+                    *slot = slot.saturating_add(df);
+                } else {
+                    global_df.insert(stem.to_owned(), df);
+                }
+            }
+        }
+        if !l0.is_empty() {
+            for (stem, slot) in &mut global_df {
+                *slot = slot.saturating_add(l0.term_df(stem));
+            }
+            for st in l0_stems_set {
+                if !global_df.contains_key(&st) {
+                    let mut gdf = l0.term_df(&st);
+                    for seg in segments {
+                        if let Some((_, m)) = seg.dict.lookup_term(&st) {
+                            gdf = gdf.saturating_add(m.df);
+                        }
+                    }
+                    global_df.insert(st.clone(), gdf);
+                }
+                l0_stems_vec.push(st);
+            }
+        }
+        let n = total_corpus_docs.max(1);
+        let seg_metas: Vec<Vec<ScoredMeta>> = segments
+            .iter()
+            .zip(&per_seg_tids)
+            .map(|(seg, tids)| {
+                let mut fc_cache = FrontCodedBlockCache::default();
+                tids.iter()
+                    .map(|&tid| {
+                        let m = seg.dict.term_metas[tid as usize];
+                        let stem = fc_cache.get(&seg.dict.terms, tid);
+                        let gdf = global_df.get(stem).copied().unwrap_or(m.df).min(n).max(1);
+                        ScoredMeta::with_global_idf(tid, m, idf(n, gdf))
+                    })
+                    .collect()
+            })
+            .collect();
+        l0_global_idfs = l0_stems_vec
+            .iter()
+            .map(|st| {
+                let gdf = global_df.get(st).copied().unwrap_or(1).min(n).max(1);
+                idf(n, gdf)
+            })
+            .collect();
+        Some(seg_metas)
+    };
+
     run_segments_scored(
         segments,
         tombstones,
@@ -1193,24 +1366,33 @@ fn execute_expanded_multi<FSeg, FL0>(
         all_hits,
         total_hits,
         merged_facets,
-        |_seg_idx, seg, ts, filter_bm, filter_range, seg_threshold, facet_bm_out| {
-            let tids = resolve_seg_tids(seg);
-            if tids.is_empty() {
+        |seg_idx, seg, ts, filter_bm, filter_range, seg_threshold, facet_bm_out| {
+            let local_metas: Vec<ScoredMeta>;
+            let metas: &[ScoredMeta] = if let Some(ref pre) = pre_resolved {
+                &pre[seg_idx]
+            } else {
+                let tids = resolve_seg_tids(seg);
+                if tids.is_empty() {
+                    return (Vec::new(), 0);
+                }
+                local_metas = tids
+                    .iter()
+                    .map(|&tid| {
+                        let m = seg.dict.term_metas[tid as usize];
+                        let gidf = idf(total_corpus_docs.max(1), m.df.max(1));
+                        ScoredMeta::with_global_idf(tid, m, gidf)
+                    })
+                    .collect();
+                &local_metas
+            };
+            if metas.is_empty() {
                 return (Vec::new(), 0);
             }
-            let metas: Vec<ScoredMeta> = tids
-                .iter()
-                .map(|&tid| {
-                    let m = seg.dict.term_metas[tid as usize];
-                    let gidf = idf(total_corpus_docs.max(1), m.df.max(1));
-                    ScoredMeta::with_global_idf(tid, m, gidf)
-                })
-                .collect();
             if use_general {
                 search_l1_terms_general(
                     seg,
                     bp,
-                    &metas,
+                    metas,
                     false,
                     field_mask,
                     field_weights,
@@ -1219,6 +1401,8 @@ fn execute_expanded_multi<FSeg, FL0>(
                     filter_range,
                     ts,
                     fetch_limit,
+                    seg_threshold,
+                    need_exact_total,
                     false,
                     facet_bm_out,
                 )
@@ -1226,7 +1410,7 @@ fn execute_expanded_multi<FSeg, FL0>(
                 search_l1_metas_scored(
                     seg,
                     bp,
-                    &metas,
+                    metas,
                     false,
                     field_mask,
                     filter_bm,
@@ -1242,39 +1426,34 @@ fn execute_expanded_multi<FSeg, FL0>(
         },
     );
 
-    if !l0.is_empty() {
-        let mut l0_stems = FxHashSet::default();
-        collect_l0_stems(l0, &mut l0_stems);
-        if !l0_stems.is_empty() {
-            let stems_vec: Vec<String> = l0_stems.into_iter().collect();
-            let mut l0_fc = need_facets.then(FacetCounts::default);
-            let l0_lim = if custom_sort { usize::MAX } else { fetch_limit };
-            let (l0_hits, l0_total) = l0.search_terms(
-                &stems_vec,
-                None,
-                false,
-                field_mask,
-                filter,
-                exclude_stems,
-                field_weights,
-                total_corpus_docs,
-                l0_lim,
-                l0_fc.as_mut(),
-            );
-            *total_hits += l0_total;
-            for (ext_id, score, yr) in l0_hits {
-                all_hits.push(InternalHit {
-                    ext_id,
-                    score,
-                    seg_idx: usize::MAX,
-                    internal_doc: 0,
-                    body_pos: None,
-                    sort_year: yr,
-                });
-            }
-            if let Some(fc) = l0_fc {
-                merge_into_opt_facets(merged_facets, fc);
-            }
+    if !l0.is_empty() && !l0_stems_vec.is_empty() {
+        let mut l0_fc = need_facets.then(FacetCounts::default);
+        let l0_lim = if custom_sort { usize::MAX } else { fetch_limit };
+        let (l0_hits, l0_total) = l0.search_terms(
+            &l0_stems_vec,
+            Some(&l0_global_idfs),
+            false,
+            field_mask,
+            filter,
+            exclude_stems,
+            field_weights,
+            total_corpus_docs,
+            l0_lim,
+            l0_fc.as_mut(),
+        );
+        *total_hits += l0_total;
+        for (ext_id, score, yr) in l0_hits {
+            all_hits.push(InternalHit {
+                ext_id,
+                score,
+                seg_idx: usize::MAX,
+                internal_doc: 0,
+                body_pos: None,
+                sort_year: yr,
+            });
+        }
+        if let Some(fc) = l0_fc {
+            merge_into_opt_facets(merged_facets, fc);
         }
     }
 }

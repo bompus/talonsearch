@@ -941,10 +941,30 @@ fn backfill_table(
         let title = next_s(&mut cols)?;
         let code = next_s(&mut cols)?;
         let body = next_s(&mut cols)?;
-        let tenant_id = next_s(&mut cols)?.parse::<u32>().unwrap_or(0);
+        let tenant_raw = next_s(&mut cols)?;
+        let tenant_id = if tenant_raw.is_empty() {
+            0
+        } else {
+            tenant_raw.parse::<u32>().map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("COPY backfill row {row_num} has invalid u32 tenant_id {tenant_raw:?}"),
+                )
+            })?
+        };
         let category = next_s(&mut cols)?;
         let status = next_s(&mut cols)?;
-        let year = next_s(&mut cols)?.parse::<u32>().unwrap_or(0);
+        let year_raw = next_s(&mut cols)?;
+        let year = if year_raw.is_empty() {
+            0
+        } else {
+            year_raw.parse::<u32>().map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("COPY backfill row {row_num} has invalid u32 year {year_raw:?}"),
+                )
+            })?
+        };
         batch.push(DocInput { id, title, code, body, tenant_id, category, status, year });
         if batch.len() >= BACKFILL_SEGMENT_BATCH {
             let n = batch.len() as u64;
@@ -1188,7 +1208,13 @@ pub fn run_replication_stream(cfg: &PgReplConfig, processor: &mut CdcProcessor) 
                         }
                         let wal_end =
                             u64::from_be_bytes(payload[1..9].try_into().expect("8-byte slice"));
-                        written_lsn = written_lsn.max(wal_end);
+                        // When no transaction is open and no ops are buffered, advance the durable
+                        // checkpoint to `wal_end` so PostgreSQL can recycle WAL even while mapped
+                        // tables are idle on a busy primary.
+                        if processor.is_idle() && wal_end > processor.last_lsn() {
+                            processor.record_checkpoint(wal_end)?;
+                        }
+                        written_lsn = written_lsn.max(processor.last_lsn());
                         if payload[17] != 0 {
                             send_standby_ack(&mut stream, written_lsn, processor.last_lsn())?;
                         }

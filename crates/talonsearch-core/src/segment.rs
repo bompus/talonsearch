@@ -74,8 +74,11 @@ impl SegmentTombstones {
             return Self::from_bitmap(extra.clone());
         }
         let mut combined = (*self.base).clone();
+        if !self.delta.is_empty() {
+            combined.extend(self.delta.iter().copied());
+        }
         combined |= extra;
-        Self { base: Arc::new(combined), delta: Arc::clone(&self.delta) }
+        Self { base: Arc::new(combined), delta: Arc::new(Vec::new()) }
     }
 
     #[inline]
@@ -569,6 +572,48 @@ fn new_docstore_cctx() -> zstd::zstd_safe::CCtx<'static> {
     cctx
 }
 
+const SEGMENT_FILES: &[&str] = &[
+    "postings.bin",
+    "positions.bin",
+    "title_postings.bin",
+    "title_positions.bin",
+    "docstore.bin",
+    "docstore.idx",
+    "docstore.dict",
+    "docids.bin",
+    "roaring.bin",
+    "dict.zst",
+    "infix.zst",
+    "meta.json",
+];
+
+fn sync_one_file(path: &Path) -> io::Result<()> {
+    if !path.exists() {
+        return Ok(());
+    }
+    let f =
+        fs::OpenOptions::new().read(true).write(true).open(path).or_else(|_| File::open(path))?;
+    f.sync_data()
+}
+
+/// Persists all emitted segment files and the segment directory entry before manifest publication.
+fn sync_segment_dir(index_dir: &Path, pool: Option<&rayon::ThreadPool>) -> io::Result<()> {
+    if let Some(p) = pool {
+        p.install(|| {
+            SEGMENT_FILES.par_iter().try_for_each(|name| sync_one_file(&index_dir.join(name)))
+        })?;
+    } else {
+        for name in SEGMENT_FILES {
+            sync_one_file(&index_dir.join(name))?;
+        }
+    }
+    #[cfg(unix)]
+    if let Ok(d) = File::open(index_dir) {
+        let _ = d.sync_all();
+    }
+    Ok(())
+}
+
 /// Build an empty immutable segment (0 documents) so an index can start empty and accept live writes / CDC.
 pub fn build_empty_segment(index_dir: &Path, schema: &IndexSchema) -> io::Result<SegmentMeta> {
     fs::create_dir_all(index_dir)?;
@@ -602,6 +647,7 @@ pub fn build_empty_segment(index_dir: &Path, schema: &IndexSchema) -> io::Result
         index_dir.join("meta.json"),
         serde_json::to_vec_pretty(&meta).map_err(io::Error::other)?,
     )?;
+    sync_segment_dir(index_dir, None)?;
     Ok(meta)
 }
 
@@ -748,6 +794,30 @@ fn build_segment_from_jsonl_slice(
     let mut all_keys: Vec<SortLineKey> = Vec::with_capacity(total_k);
     for v in validated {
         all_keys.extend(v);
+    }
+    // Deduplicate duplicate external IDs within the wave (last-write-wins by file order) so
+    // every segment contains at most one internal ordinal per external ID.
+    let mut seen_ids =
+        rustc_hash::FxHashSet::with_capacity_and_hasher(all_keys.len(), FxBuildHasher);
+    let mut keep = vec![false; all_keys.len()];
+    let mut dup_count = 0usize;
+    for i in (0..all_keys.len()).rev() {
+        if seen_ids.insert(all_keys[i].ext_id) {
+            keep[i] = true;
+        } else {
+            dup_count += 1;
+        }
+    }
+    drop(seen_ids);
+    if dup_count > 0 {
+        let mut wi = 0usize;
+        for ri in 0..all_keys.len() {
+            if keep[ri] {
+                all_keys[wi] = all_keys[ri];
+                wi += 1;
+            }
+        }
+        all_keys.truncate(wi);
     }
     pool.install(|| {
         all_keys.par_sort_unstable_by_key(|k| (k.tenant_id, k.status_key, k.year_rev, k.ext_id));
@@ -1003,6 +1073,7 @@ fn finalize_chunks_to_segment(
         index_dir.join("meta.json"),
         serde_json::to_vec_pretty(&meta).map_err(io::Error::other)?,
     )?;
+    sync_segment_dir(index_dir, Some(pool))?;
 
     Ok(meta)
 }
@@ -1034,11 +1105,14 @@ pub fn build_segment_from_docs_with_fallback_dict(
     let pool =
         rayon::ThreadPoolBuilder::new().num_threads(threads).build().map_err(io::Error::other)?;
 
-    let mut order: Vec<(u32, u64, u32, u64, usize)> = docs
-        .iter()
-        .enumerate()
-        .map(|(idx, d)| (d.tenant_id, pack_status_key(&d.status), u32::MAX - d.year, d.id, idx))
-        .collect();
+    let mut seen_ids = rustc_hash::FxHashSet::with_capacity_and_hasher(docs.len(), FxBuildHasher);
+    let mut order: Vec<(u32, u64, u32, u64, usize)> = Vec::with_capacity(docs.len());
+    for (idx, d) in docs.iter().enumerate().rev() {
+        if seen_ids.insert(d.id) {
+            order.push((d.tenant_id, pack_status_key(&d.status), u32::MAX - d.year, d.id, idx));
+        }
+    }
+    drop(seen_ids);
     pool.install(|| {
         order.par_sort_unstable_by_key(|&(t, st, yr, id, _)| (t, st, yr, id));
     });
@@ -1801,7 +1875,7 @@ struct SortKeyBorrowed<'a> {
 }
 
 #[inline]
-fn pack_status_key(s: &str) -> u64 {
+pub fn pack_status_key(s: &str) -> u64 {
     let b = s.as_bytes();
     if b.len() <= 8 {
         let mut buf = [0u8; 8];
@@ -2094,26 +2168,18 @@ where
 
         let local_doc = doc_ids.len() as u32;
         doc_ids.push(doc.id);
-        if doc.tenant_id != 0 {
-            tenants.entry(doc.tenant_id).or_default().push(local_doc);
+        tenants.entry(doc.tenant_id).or_default().push(local_doc);
+        if let Some(v) = statuses.get_mut(doc.status.as_ref()) {
+            v.push(local_doc);
+        } else {
+            statuses.insert(doc.status.as_ref().to_owned(), vec![local_doc]);
         }
-        if !doc.status.is_empty() {
-            if let Some(v) = statuses.get_mut(doc.status.as_ref()) {
-                v.push(local_doc);
-            } else {
-                statuses.insert(doc.status.as_ref().to_owned(), vec![local_doc]);
-            }
+        if let Some(v) = categories.get_mut(doc.category.as_ref()) {
+            v.push(local_doc);
+        } else {
+            categories.insert(doc.category.as_ref().to_owned(), vec![local_doc]);
         }
-        if !doc.category.is_empty() {
-            if let Some(v) = categories.get_mut(doc.category.as_ref()) {
-                v.push(local_doc);
-            } else {
-                categories.insert(doc.category.as_ref().to_owned(), vec![local_doc]);
-            }
-        }
-        if doc.year != 0 {
-            years.entry(doc.year).or_default().push(local_doc);
-        }
+        years.entry(doc.year).or_default().push(local_doc);
 
         doc_term_entries.clear();
         let mut field_lens = [0u16; 3];
@@ -2709,9 +2775,61 @@ fn read_roaring_binary(
 }
 
 struct FilterMapCache {
-    map: FxHashMap<FilterSpec, (CachedFilter, usize)>,
-    order: VecDeque<FilterSpec>,
+    map: FxHashMap<Arc<FilterSpec>, (CachedFilter, usize)>,
+    order: VecDeque<Arc<FilterSpec>>,
     total_bytes: usize,
+}
+
+fn filter_spec_approx_bytes(f: &FilterSpec) -> usize {
+    let mut b = std::mem::size_of::<FilterSpec>() + 64;
+    if let Some(ref s) = f.status {
+        b += s.len();
+    }
+    if let Some(ref c) = f.category {
+        b += c.len();
+    }
+    if let Some(ref v) = f.tenant_ids {
+        b += v.len() * std::mem::size_of::<u32>();
+    }
+    for v in [&f.statuses, &f.exclude_statuses, &f.categories, &f.exclude_categories]
+        .into_iter()
+        .flatten()
+    {
+        b += v.len() * std::mem::size_of::<String>();
+        for s in v {
+            b += s.len();
+        }
+    }
+    b
+}
+
+fn canonicalize_filter_key(filter: &FilterSpec) -> Cow<'_, FilterSpec> {
+    let needs_u32 = filter.tenant_ids.as_ref().is_some_and(|v| !v.is_sorted());
+    let needs_str = [
+        &filter.statuses,
+        &filter.exclude_statuses,
+        &filter.categories,
+        &filter.exclude_categories,
+    ]
+    .into_iter()
+    .any(|opt| opt.as_ref().is_some_and(|v| !v.is_sorted()));
+    if !needs_u32 && !needs_str {
+        return Cow::Borrowed(filter);
+    }
+    let mut c = filter.clone();
+    if let Some(ref mut v) = c.tenant_ids {
+        v.sort_unstable();
+        v.dedup();
+    }
+    for v in
+        [&mut c.statuses, &mut c.exclude_statuses, &mut c.categories, &mut c.exclude_categories]
+            .into_iter()
+            .flatten()
+    {
+        v.sort_unstable();
+        v.dedup();
+    }
+    Cow::Owned(c)
 }
 
 /// Immutable memory-mapped TalonSearch segment (Segment Format v2.2).
@@ -2809,7 +2927,11 @@ impl MmapSegment {
             read_roaring_binary(&index_dir.join("roaring.bin"))?;
 
         let docstore_blocks = read_docstore_index(&index_dir.join("docstore.idx"))?;
-        let docstore_dict_bytes = fs::read(index_dir.join("docstore.dict")).unwrap_or_default();
+        let docstore_dict_bytes = match fs::read(index_dir.join("docstore.dict")) {
+            Ok(b) => b,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
+            Err(e) => return Err(e),
+        };
         let docstore_ddict = (!docstore_dict_bytes.is_empty())
             .then(|| DecoderDictionary::copy(&docstore_dict_bytes));
 
@@ -2847,20 +2969,25 @@ impl MmapSegment {
     /// Looks up a previously resolved filter in this segment's O(1) read-shared bounded cache.
     #[inline]
     pub fn get_cached_filter(&self, filter: &FilterSpec) -> Option<CachedFilter> {
-        self.filter_cache.read().map.get(filter).map(|(v, _)| v.clone())
+        let key = canonicalize_filter_key(filter);
+        self.filter_cache.read().map.get(key.as_ref()).map(|(v, _)| v.clone())
     }
 
     /// Inserts a resolved filter into this segment's entry- and byte-bounded FIFO cache.
     pub fn put_cached_filter(&self, filter: FilterSpec, entry: CachedFilter) {
-        let approx_bytes = match &entry {
+        let key_cow = canonicalize_filter_key(&filter);
+        let key_bytes = filter_spec_approx_bytes(key_cow.as_ref());
+        let val_bytes = match &entry {
             CachedFilter::Empty | CachedFilter::Range(_, _) => 0,
             CachedFilter::Bitmap(bm) => bm.serialized_size(),
         };
-        if approx_bytes > FILTER_CACHE_MAX_BYTES {
+        let approx_bytes = key_bytes.saturating_add(val_bytes);
+        if approx_bytes > FILTER_CACHE_MAX_BYTES / 4 {
             return;
         }
+        let key = Arc::new(key_cow.into_owned());
         let mut guard = self.filter_cache.write();
-        if guard.map.contains_key(&filter) {
+        if guard.map.contains_key(&key) {
             return;
         }
         while !guard.order.is_empty()
@@ -2874,8 +3001,18 @@ impl MmapSegment {
             }
         }
         guard.total_bytes += approx_bytes;
-        guard.order.push_back(filter.clone());
-        guard.map.insert(filter, (entry, approx_bytes));
+        guard.order.push_back(Arc::clone(&key));
+        guard.map.insert(key, (entry, approx_bytes));
+    }
+
+    #[inline]
+    pub const fn docids_monotonic(&self) -> bool {
+        self.docids_monotonic
+    }
+
+    #[inline]
+    pub fn ext_id_perm_if_loaded(&self) -> Option<&[u32]> {
+        self.ext_id_perm.get().map(Vec::as_slice)
     }
 
     #[inline]
@@ -2887,13 +3024,19 @@ impl MmapSegment {
     #[inline]
     pub fn infix(&self) -> &InfixDict {
         self.infix_lazy.get_or_init(|| {
-            self.infix_file
-                .try_clone()
-                .and_then(|mut f| {
-                    f.seek(SeekFrom::Start(0))?;
-                    InfixDict::deserialize_zstd_reader(f)
-                })
-                .unwrap_or_else(|_| InfixDict::empty())
+            match self.infix_file.try_clone().and_then(|mut f| {
+                f.seek(SeekFrom::Start(0))?;
+                InfixDict::deserialize_zstd_reader(f)
+            }) {
+                Ok(d) => d,
+                Err(e) => {
+                    eprintln!(
+                        "talonsearch: failed to load infix.zst for segment {}: {e}",
+                        self.seg_id
+                    );
+                    InfixDict::empty()
+                }
+            }
         })
     }
 

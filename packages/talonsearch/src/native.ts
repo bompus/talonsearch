@@ -322,12 +322,12 @@ function loadBunBackend(resolvedPath: string): NativeBackend {
         const qBuf = encodeCStringInto(query, queryScratch);
         const qPtr = qBuf === queryScratch ? queryScratchPtr : ptr(qBuf);
         let stPtr: unknown = null;
-        if (status) {
+        if (status !== null) {
           const stBuf = encodeCStringInto(status, statusScratch);
           stPtr = stBuf === statusScratch ? statusScratchPtr : ptr(stBuf);
         }
         let catPtr: unknown = null;
-        if (category) {
+        if (category !== null) {
           const catBuf = encodeCStringInto(category, categoryScratch);
           catPtr = catBuf === categoryScratch ? categoryScratchPtr : ptr(catBuf);
         }
@@ -524,6 +524,9 @@ export class TalonNativeIndex {
     if (!this.handle || !this.fastSearch) {
       throw new Error("TalonNativeIndex handle is closed");
     }
+    if (query.includes("\0")) {
+      throw new RangeError("query must not contain NUL bytes");
+    }
     if (opts === undefined) {
       const count = this.fastSearch(query, 20, FLAG_PROXIMITY_BOOST, 0, 0, 0, null, null);
       const hits: SearchHit[] = new Array<SearchHit>(count);
@@ -591,6 +594,12 @@ export class TalonNativeIndex {
       if (f?.category !== undefined && typeof f.category !== "string") {
         throw new TypeError("filter.category must be a string");
       }
+      if (f?.status?.includes("\0")) {
+        throw new RangeError("filter.status must not contain NUL bytes");
+      }
+      if (f?.category?.includes("\0")) {
+        throw new RangeError("filter.category must not contain NUL bytes");
+      }
 
       const count = this.fastSearch(
         query,
@@ -599,8 +608,8 @@ export class TalonNativeIndex {
         tenantId,
         yearMin,
         yearMax,
-        f?.status || null,
-        f?.category || null,
+        f?.status ?? null,
+        f?.category ?? null,
       );
 
       const hits: SearchHit[] = new Array<SearchHit>(count);

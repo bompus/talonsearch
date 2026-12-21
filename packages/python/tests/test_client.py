@@ -169,6 +169,20 @@ class TalonPythonClientTest(unittest.TestCase):
                             {"id": 10, "title": "Embedded Python", "body": "Zero IPC native search"}
                         )
                         self.assertEqual(emb.search("embedded")["hits"][0]["id"], 10)
+                        # Copy prohibition + NUL rejection + concurrent thread-safety
+                        import concurrent.futures
+                        import copy as _copy
+
+                        with self.assertRaises(TypeError):
+                            _copy.copy(emb)
+                        with self.assertRaises(ValueError):
+                            emb.search("emb\x00edded")
+                        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
+                            futs = [
+                                ex.submit(emb.search, "embedded", limit=5) for _ in range(32)
+                            ]
+                            for f in futs:
+                                self.assertEqual(f.result()["hits"][0]["id"], 10)
 
                     http.delete_index("articles")
                     self.assertEqual(http.list_indexes(), [])

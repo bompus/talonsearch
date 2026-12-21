@@ -67,8 +67,9 @@ talonsearchd \
   --cors-origin https://app.example.com
 ```
 
+- **No built-in authentication:** `talonsearchd` binds `127.0.0.1` by default and exposes index/document write routes without authentication. Bind only to loopback (`127.0.0.1`) or a local Unix socket (`--http-unix`), or place it behind an authenticated reverse proxy (`SECURITY.md`).
 - Start with `--read-only-live` (`TALONSEARCH_READ_ONLY_LIVE=1`) when serving an index directory written by `talonsearch-pg-cdc` (avoids `writer.lock` conflict and syncs live via `state.shm`).
-- HTTP limits: `64 MiB` max request body, `64 KiB` max total headers, `10,000` concurrent keep-alive connections on Unix (`1,024` on Windows); `Transfer-Encoding: chunked` returns `501` (send `Content-Length`). Error responses return `{"ok":false,"code":"<machine_code>","error":"<message>"}`.
+- HTTP limits: `64 MiB` max request body, `64 KiB` max total headers, `60 s` total header/read deadline, `30 s` write timeout, up to `10,000` concurrent idle keep-alive connections on Unix (`1,024` on Windows); `Transfer-Encoding: chunked` returns `501` (send `Content-Length`). Error responses return `{"ok":false,"code":"<machine_code>","error":"<message>"}`.
 
 | Method & Route                             | Purpose                                                                                                                                                                                                                                                                                                                        |
 | ------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
@@ -87,7 +88,7 @@ talonsearchd \
 | `GET /indexes/:name/documents/:id`         | Fetch a single stored document by unsigned 64-bit `id` (`404` if missing or deleted)                                                                                                                                                                                                                                           |
 | `DELETE /indexes/:name/documents/:id`      | Delete document by unsigned 64-bit `id`                                                                                                                                                                                                                                                                                        |
 | `POST /indexes/:name/flush`                | Flush L0 memtable into a new immutable sorted segment in `O(N_L0)` time (optional `{ "threads": N }`)                                                                                                                                                                                                                          |
-| `POST /indexes/:name/compact`              | Collapse all segments + L0 WAL into one optimal compacted segment (optional `{ "threads": N }`)                                                                                                                                                                                                                                |
+| `POST /indexes/:name/compact`              | Compact all segments + L0 WAL into wave-bounded segments (one segment up to `400,000` docs, multiple `400,000`-doc waves above that; optional `{ "threads": N }`)                                                                                                                                                              |
 
 ## Document, Schema & Structured Query JSON
 
@@ -136,8 +137,8 @@ String syntax (`q`):
 - Substring infix (`len >= 2`): `*ueen*` or `@(title,code) *ueen*`
 - Fuzzy edit distance (1–2): `atendance~1` or `~atendance`
 - Match-all (filter / facet / sort only): `""` or `*`
-- Query-time options: `field_weights: { title, code, body }`, `sort_by: "relevance" | "year_desc" | "year_asc" | "id_asc" | "id_desc"`, richer `filter` (`tenant_ids`, `statuses`, `exclude_statuses`, `categories`, `exclude_categories`), `highlight_pre`/`highlight_post`/`snippet_chars`, and `explain: true`.
-- Limitations: nested parentheses and compound mixed clauses (e.g. `"phrase" AND term`) are not supported; non-alphanumeric punctuation is stripped into token separators.
+- Query-time options: `field_weights: { title, code, body }` (uses unnormalized weighted TF saturation over decoded positions rather than index-time length-normalized packed TFs, so it runs slower than default packed scoring), `sort_by: "relevance" | "year_desc" | "year_asc" | "id_asc" | "id_desc"`, richer `filter` (`tenant_ids`, `statuses`, `exclude_statuses`, `categories`, `exclude_categories`), `highlight_pre`/`highlight_post`/`snippet_chars`, and `explain: true`.
+- Limits and semantics: `total_hits` defaults to early-terminated counts unless `need_exact_total: true`; prefix expansion caps at `4,096` surfaces per segment; fuzzy edit distance caps at `2` (UTF-8 byte distance, max 63 bytes) and phrase slop caps at `32`; empty inclusion arrays (`tenant_ids: []`, `statuses: []`, `categories: []`) fail closed with `0` hits; `tenant_id: 0`, `year: 0`, and `status: ""` / `category: ""` match literally in filters and sorts while being omitted from facet buckets; nested parentheses and compound mixed clauses (e.g. `"phrase" AND term`) are not supported; non-alphanumeric punctuation is stripped into token separators.
 - Snippets (`highlight_body: true`): highlights matched terms/phrases with `<mark>...</mark>` by default (customizable via `highlight_pre`, `highlight_post`, `snippet_chars`; falls back to `title`/`code` when `body` has no match). Escape or sanitize snippets before rendering as raw HTML in web UIs.
 
 Structured JSON (`query.kind` is lowercase `"terms" | "phrase" | "prefix" | "infix" | "fuzzy" | "match_all"`):
@@ -154,7 +155,7 @@ Structured JSON (`query.kind` is lowercase `"terms" | "phrase" | "prefix" | "inf
 
 `talonsearch-pg-cdc` speaks PostgreSQL v3 logical replication (`pgoutput` v1, `SCRAM-SHA-256`, `rustls` TLS) with zero database driver dependencies, per-transaction batching, and `UnchangedToast` preservation.
 
-Prerequisites on PostgreSQL: `wal_level = logical`, a `REPLICATION` role with `SELECT` on the mapped table(s), `CREATE PUBLICATION <pub> FOR TABLE <schema.table>`, and an unsigned integer (`BIGINT`/`INT >= 0`) primary key (UUID/string PKs and automatic `TRUNCATE` mirroring are not supported). `--sslmode require` enforces TLS certificate verification via `rustls` (pass `--sslrootcert <ca.pem>` for custom CAs or `--sslmode no-verify` for self-signed dev servers). To serve a CDC-owned index over HTTP, run `talonsearchd --read-only-live` or use `openReadOnlyLive` in-process.
+Prerequisites on PostgreSQL: `wal_level = logical`, a `REPLICATION` role with `SELECT` on the mapped table(s), `CREATE PUBLICATION <pub> FOR TABLE <schema.table>`, and an unsigned integer (`BIGINT`/`INT >= 0`) primary key that is globally unique across all tables mapped into the same index (UUID/string PKs and automatic `TRUNCATE` mirroring are not supported; unparseable `tenant_id`/`year` columns and unrecoverable `UnchangedToast` columns fail loudly rather than coercing to `0`/empty). `--sslmode require` enforces TLS certificate verification via `rustls` (pass `--sslrootcert <ca.pem>` for custom CAs or `--sslmode no-verify` for self-signed dev servers). To serve a CDC-owned index over HTTP, run `talonsearchd --read-only-live` or use `openReadOnlyLive` in-process.
 
 Example `mapping.json`:
 

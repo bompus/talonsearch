@@ -91,6 +91,12 @@ final class TalonNativeIndex
         $this->close();
     }
 
+    public function __clone(): void
+    {
+        $this->handle = null;
+        throw new \BadMethodCallException('TalonNativeIndex cannot be cloned');
+    }
+
     private static function encodeOptionalSchema(?array $schema): ?string
     {
         if ($schema === null) {
@@ -169,8 +175,12 @@ final class TalonNativeIndex
         $h = $this->requireHandle();
         $limit = max(1, (int) ($options['limit'] ?? 20));
         $offset = max(0, (int) ($options['offset'] ?? 0));
+        $rawFilter = $options['filter'] ?? null;
+        if ($rawFilter !== null && !is_array($rawFilter)) {
+            throw new InvalidArgumentException('filter must be an associative array');
+        }
         /** @var array<string, mixed> $filter */
-        $filter = is_array($options['filter'] ?? null) ? $options['filter'] : [];
+        $filter = $rawFilter ?? [];
         foreach (array_keys($filter) as $fk) {
             if (!in_array($fk, self::ALLOWED_FILTER_KEYS, true)) {
                 throw new InvalidArgumentException("Unknown filter key '{$fk}'");
@@ -205,8 +215,17 @@ final class TalonNativeIndex
             $tenantId = $hasTenant ? self::assertU32('tenant_id', $filter['tenant_id']) : 0;
             $yearMin = $hasYearMin ? self::assertU32('year_min', $filter['year_min']) : 0;
             $yearMax = $hasYearMax ? self::assertU32('year_max', $filter['year_max']) : 0;
-            $status = isset($filter['status']) && $filter['status'] !== '' ? (string) $filter['status'] : null;
-            $category = isset($filter['category']) && $filter['category'] !== '' ? (string) $filter['category'] : null;
+            $status = array_key_exists('status', $filter) && $filter['status'] !== null ? (string) $filter['status'] : null;
+            $category = array_key_exists('category', $filter) && $filter['category'] !== null ? (string) $filter['category'] : null;
+            if (str_contains($query, "\0")) {
+                throw new InvalidArgumentException('query must not contain NUL bytes');
+            }
+            if ($status !== null && str_contains($status, "\0")) {
+                throw new InvalidArgumentException('filter.status must not contain NUL bytes');
+            }
+            if ($category !== null && str_contains($category, "\0")) {
+                throw new InvalidArgumentException('filter.category must not contain NUL bytes');
+            }
 
             $n = (int) $this->ffi->talon_search_fast(
                 $h,
@@ -222,6 +241,12 @@ final class TalonNativeIndex
                 $this->fastScores,
                 $this->fastTotal,
             );
+            if ($n === 0) {
+                $err = $this->ffi->talon_last_error();
+                if ($err !== null && $err !== '') {
+                    throw new RuntimeException("talon_search_fast failed: {$err}");
+                }
+            }
             $hits = [];
             for ($i = 0; $i < $n; $i++) {
                 $hits[] = [

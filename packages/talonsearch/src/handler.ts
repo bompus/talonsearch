@@ -138,10 +138,10 @@ function clampLimit(raw: unknown, defaultLimit: number, maxLimit: number): numbe
     return Math.min(defaultLimit, maxLimit);
   }
   const n = typeof raw === "number" ? raw : typeof raw === "string" ? Number(raw) : Number.NaN;
-  if (!Number.isFinite(n) || n < 1) {
+  if (!Number.isFinite(n) || !Number.isInteger(n) || n < 1) {
     throw new BadRequestError("invalid_limit", "invalid `limit`: expected integer >= 1");
   }
-  return Math.min(Math.floor(n), maxLimit);
+  return Math.min(n, maxLimit);
 }
 
 function clampOffset(raw: unknown): number {
@@ -149,10 +149,10 @@ function clampOffset(raw: unknown): number {
     return 0;
   }
   const n = typeof raw === "number" ? raw : typeof raw === "string" ? Number(raw) : Number.NaN;
-  if (!Number.isFinite(n) || !Number.isInteger(n) || n < 0) {
-    throw new BadRequestError("invalid_offset", "invalid `offset`: expected non-negative integer");
+  if (!Number.isFinite(n) || !Number.isInteger(n) || n < 0 || n > 10_000) {
+    throw new BadRequestError("invalid_offset", "invalid `offset`: expected integer in 0..=10000");
   }
-  return Math.min(n, 10_000);
+  return n;
 }
 
 const ALLOWED_FILTER_KEYS = new Set([
@@ -312,9 +312,7 @@ function parseStrictFilterObject(raw: unknown): FilterSpec {
     if (typeof val !== "string") {
       throw new BadRequestError("invalid_filter", `filter.${key} must be a string`);
     }
-    if (val.length > 0) {
-      out[key] = val;
-    }
+    out[key] = val;
   }
   if (obj["tenant_ids"] !== undefined && obj["tenant_ids"] !== null) {
     if (!Array.isArray(obj["tenant_ids"])) {
@@ -340,26 +338,65 @@ function parseStrictFilterObject(raw: unknown): FilterSpec {
   return out;
 }
 
+function pickOverride<K extends keyof FilterSpec>(
+  base: FilterSpec,
+  override: FilterSpec,
+  key: K,
+): FilterSpec[K] {
+  return Object.hasOwn(override, key) && override[key] !== undefined ? override[key] : base[key];
+}
+
 function mergeFilter(base: FilterSpec, override?: FilterSpec): FilterSpec {
   if (!override) {
     return base;
   }
   return {
-    tenant_id: Object.hasOwn(override, "tenant_id") ? override.tenant_id : base.tenant_id,
-    tenant_ids: Object.hasOwn(override, "tenant_ids") ? override.tenant_ids : base.tenant_ids,
-    status: Object.hasOwn(override, "status") ? override.status : base.status,
-    statuses: Object.hasOwn(override, "statuses") ? override.statuses : base.statuses,
-    exclude_statuses: Object.hasOwn(override, "exclude_statuses")
-      ? override.exclude_statuses
-      : base.exclude_statuses,
-    category: Object.hasOwn(override, "category") ? override.category : base.category,
-    categories: Object.hasOwn(override, "categories") ? override.categories : base.categories,
-    exclude_categories: Object.hasOwn(override, "exclude_categories")
-      ? override.exclude_categories
-      : base.exclude_categories,
-    year_min: Object.hasOwn(override, "year_min") ? override.year_min : base.year_min,
-    year_max: Object.hasOwn(override, "year_max") ? override.year_max : base.year_max,
+    tenant_id: pickOverride(base, override, "tenant_id"),
+    tenant_ids: pickOverride(base, override, "tenant_ids"),
+    status: pickOverride(base, override, "status"),
+    statuses: pickOverride(base, override, "statuses"),
+    exclude_statuses: pickOverride(base, override, "exclude_statuses"),
+    category: pickOverride(base, override, "category"),
+    categories: pickOverride(base, override, "categories"),
+    exclude_categories: pickOverride(base, override, "exclude_categories"),
+    year_min: pickOverride(base, override, "year_min"),
+    year_max: pickOverride(base, override, "year_max"),
   };
+}
+
+async function readBoundedText(req: Request, maxBodyBytes: number): Promise<string | null> {
+  if (!req.body) {
+    const text = await req.text();
+    return TEXT_ENCODER.encode(text).byteLength > maxBodyBytes ? null : text;
+  }
+  const reader = req.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) {
+        break;
+      }
+      if (value && value.byteLength > 0) {
+        total += value.byteLength;
+        if (total > maxBodyBytes) {
+          await reader.cancel().catch(() => {});
+          return null;
+        }
+        chunks.push(value);
+      }
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  const merged = new Uint8Array(total);
+  let off = 0;
+  for (const c of chunks) {
+    merged.set(c, off);
+    off += c.byteLength;
+  }
+  return new TextDecoder().decode(merged);
 }
 
 function makeHeaders(corsOrigin?: string, extra?: Record<string, string>): Headers {
@@ -524,8 +561,8 @@ export function createTalonHandler(
             corsOrigin,
           );
         }
-        const rawText = await req.text();
-        if (TEXT_ENCODER.encode(rawText).byteLength > maxBodyBytes) {
+        const rawText = await readBoundedText(req, maxBodyBytes);
+        if (rawText === null) {
           return jsonResponse(
             413,
             {

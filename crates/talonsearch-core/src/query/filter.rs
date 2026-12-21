@@ -1,5 +1,5 @@
-use super::cursor::{drain_heap_sorted, push_top_k, ScoredDoc};
-use crate::codec::{decode_block_docs, skip_table_bytes, BlockHeader, BLOCK_LEN};
+use super::cursor::{drain_heap_sorted, push_top_k, PostingCursor, ScoredDoc, ScoredMeta};
+use crate::codec::{decode_block_docs, BLOCK_LEN};
 use crate::doc::{FacetCounts, FilterSpec, SortBy};
 use crate::segment::{CachedFilter, MmapSegment, SegmentTombstones};
 use bitpacking::{BitPacker, BitPacker4x};
@@ -205,7 +205,7 @@ pub(super) fn build_excluded_bitmap(
     let bp = BitPacker4x::new();
     let mut docs_buf = [0u32; BLOCK_LEN];
     for st in exclude_stems {
-        let Some((_tid, meta)) = seg.dict.lookup_term(st) else {
+        let Some((tid, meta)) = seg.dict.lookup_term(st) else {
             continue;
         };
         if meta.is_pulsed() {
@@ -215,40 +215,35 @@ pub(super) fn build_excluded_bitmap(
             }
             continue;
         }
-        let bcnt = meta.block_count();
-        let full = &seg.postings_mmap[meta.postings_offset as usize
-            ..meta.postings_offset as usize + meta.postings_len() as usize];
-        let split = full.len().saturating_sub(skip_table_bytes(bcnt));
-        let slice = &full[..split];
-        let mut off = 0usize;
-        let mut prev_last = 0u32;
-        for blk_i in 0..bcnt {
-            let hdr = BlockHeader::read_from(&slice[off..], prev_last, blk_i == 0);
-            prev_last = hdr.last_doc;
-            let payload = &slice[off + hdr.header_bytes()..];
-            off += hdr.total_bytes(payload);
-            if hdr.last_doc < lo_bound {
-                continue;
-            }
+        let mut cursor =
+            PostingCursor::new(&seg.postings_mmap, ScoredMeta::with_global_idf(tid, meta, 1.0));
+        if lo_bound > 0 && !cursor.seek_block(lo_bound) {
+            continue;
+        }
+        loop {
+            let hdr = cursor.hdr;
             if hdr.first_doc > hi_bound {
                 break;
             }
-            if let Some(fbm) = filter_bm {
-                if fbm.range_cardinality(hdr.first_doc..=hdr.last_doc) == 0 {
-                    continue;
+            let skip_block = filter_bm
+                .is_some_and(|fbm| fbm.range_cardinality(hdr.first_doc..=hdr.last_doc) == 0);
+            if !skip_block {
+                let payload = &cursor.postings_slice[cursor.block_offset + hdr.header_bytes()..];
+                decode_block_docs(bp, &hdr, payload, &mut docs_buf);
+                for &d in &docs_buf[..hdr.count()] {
+                    if d < lo_bound {
+                        continue;
+                    }
+                    if d > hi_bound {
+                        break;
+                    }
+                    if filter_bm.is_none_or(|bm| bm.contains(d)) {
+                        excl.insert(d);
+                    }
                 }
             }
-            decode_block_docs(bp, &hdr, payload, &mut docs_buf);
-            for &d in &docs_buf[..hdr.count()] {
-                if d < lo_bound {
-                    continue;
-                }
-                if d > hi_bound {
-                    break;
-                }
-                if filter_bm.is_none_or(|bm| bm.contains(d)) {
-                    excl.insert(d);
-                }
+            if hdr.last_doc >= hi_bound || !cursor.advance_block() {
+                break;
             }
         }
     }
@@ -468,13 +463,17 @@ pub(super) fn merge_facets(dst: &mut FacetCounts, src: FacetCounts) {
     merge_facet_vec(&mut dst.years, src.years);
 }
 
-pub(super) fn count_facet<K: Clone + Ord>(
+pub(super) fn count_facet_filtered<K: Clone + Ord>(
     map: &FxHashMap<K, RoaringBitmap>,
     matched: &RoaringBitmap,
+    include_key: impl Fn(&K) -> bool,
 ) -> Vec<(K, u64)> {
     let mut out: Vec<(K, u64)> = map
         .iter()
         .filter_map(|(k, bm)| {
+            if !include_key(k) {
+                return None;
+            }
             let c = bm.intersection_len(matched);
             (c > 0).then(|| (k.clone(), c))
         })
@@ -493,20 +492,29 @@ pub(super) fn compute_facets(
         return FacetCounts::default();
     }
     let tenants = match filter.tenant_id {
-        Some(t) => vec![(t, mlen)],
-        None => count_facet(&seg.tenants, matched),
+        Some(t) if t != 0 => vec![(t, mlen)],
+        Some(_) => Vec::new(),
+        None => count_facet_filtered(&seg.tenants, matched, |&k| k != 0),
     };
     let statuses = match &filter.status {
-        Some(s) => vec![(s.clone(), mlen)],
-        None => count_facet(&seg.statuses, matched),
+        Some(s) if !s.is_empty() => vec![(s.clone(), mlen)],
+        Some(_) => Vec::new(),
+        None => count_facet_filtered(&seg.statuses, matched, |k| !k.is_empty()),
     };
     let categories = match &filter.category {
-        Some(c) => vec![(c.clone(), mlen)],
-        None => count_facet(&seg.categories, matched),
+        Some(c) if !c.is_empty() => vec![(c.clone(), mlen)],
+        Some(_) => Vec::new(),
+        None => count_facet_filtered(&seg.categories, matched, |k| !k.is_empty()),
     };
     let years = match (filter.year_min, filter.year_max) {
-        (Some(lo), Some(hi)) if lo == hi => vec![(lo, mlen)],
-        _ => count_facet(&seg.years, matched),
+        (Some(lo), Some(hi)) if lo == hi => {
+            if lo != 0 {
+                vec![(lo, mlen)]
+            } else {
+                Vec::new()
+            }
+        }
+        _ => count_facet_filtered(&seg.years, matched, |&k| k != 0),
     };
     FacetCounts { tenants, statuses, categories, years }
 }

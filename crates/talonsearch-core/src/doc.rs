@@ -80,6 +80,28 @@ impl Default for FieldWeights {
     }
 }
 
+impl FieldWeights {
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if !self.title.is_finite() || self.title < 0.0 {
+            return Err("field_weights.title must be a finite non-negative number");
+        }
+        if !self.code.is_finite() || self.code < 0.0 {
+            return Err("field_weights.code must be a finite non-negative number");
+        }
+        if !self.body.is_finite() || self.body < 0.0 {
+            return Err("field_weights.body must be a finite non-negative number");
+        }
+        Ok(())
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn sanitized(self) -> Self {
+        let clean = |v: f32| if v.is_finite() && v > 0.0 { v } else { 0.0 };
+        Self { title: clean(self.title), code: clean(self.code), body: clean(self.body) }
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FilterSpec {
