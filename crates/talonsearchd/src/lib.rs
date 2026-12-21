@@ -30,7 +30,9 @@ use talonsearch_core::doc::{
 };
 use talonsearch_core::schema::IndexSchema;
 use talonsearch_core::segment::SegmentMeta;
-use talonsearch_core::{default_threads, DocMapper, DocPatch, Mapped, SyncReport, TalonEngine};
+use talonsearch_core::{
+    default_threads, DocMapper, DocPatch, DocRef, Mapped, SyncReport, TalonEngine,
+};
 
 #[expect(
     unsafe_code,
@@ -1682,7 +1684,7 @@ fn write_sync_report(json_buf: &mut Vec<u8>, report: SyncReport) -> HttpReply {
     ("200 OK", None)
 }
 
-fn parse_ids_body(mapper: &DocMapper, body: &[u8]) -> Result<Vec<u64>, String> {
+fn parse_ids_body(mapper: &DocMapper, body: &[u8]) -> Result<Vec<DocRef>, String> {
     let v: Value = serde_json::from_slice(body)
         .map_err(|e| format!("invalid JSON: {e}. Expected {{\"ids\":[...]}}"))?;
     let ids = match v {
@@ -1694,9 +1696,9 @@ fn parse_ids_body(mapper: &DocMapper, body: &[u8]) -> Result<Vec<u64>, String> {
     mapper.parse_ids(&ids)
 }
 
-fn path_id(mapper: &DocMapper, raw: &str) -> Result<u64, String> {
+fn path_id(mapper: &DocMapper, raw: &str) -> Result<DocRef, String> {
     // `+` is a literal in a path, unlike in a query string.
-    mapper.parse_id_text(&percent_decode(&raw.replace('+', "%2B"))?)
+    mapper.parse_ref(&Value::String(percent_decode(&raw.replace('+', "%2B"))?))
 }
 
 /// Reads a partial document whose ID comes from the URL.
@@ -1901,12 +1903,9 @@ fn dispatch_http(
             "method not allowed; use POST or DELETE /indexes/:name/sync/:id",
             "Allow: POST, DELETE, OPTIONS",
         )),
-        (Some("documents"), Some("get")) if method != "POST" => Some((
-            "method not allowed; use POST /indexes/:name/documents/get",
-            "Allow: POST, OPTIONS",
-        )),
         (Some("documents"), Some(id))
-            if id != "get" && !matches!(method, "GET" | "PATCH" | "DELETE") =>
+            if !matches!(method, "GET" | "PATCH" | "DELETE")
+                && (id != "get" || method != "POST") =>
         {
             Some((
                 "method not allowed; use GET, PATCH or DELETE /indexes/:name/documents/:id",
@@ -1937,7 +1936,7 @@ fn dispatch_http(
     };
 
     let writes = match s2 {
-        Some("documents") => method != "GET" && s3 != Some("get"),
+        Some("documents") => method != "GET" && (method != "POST" || s3 != Some("get")),
         Some("sync") => true,
         _ => false,
     };
@@ -2245,7 +2244,7 @@ fn dispatch_http(
                     return ("400 Bad Request", None);
                 }
             };
-            match eng.delete_batch_live(&ids) {
+            match eng.delete_refs(&ids) {
                 Ok(n) => {
                     let _ = write!(json_buf, "{{\"ok\":true,\"count\":{n}}}");
                     ("200 OK", None)
@@ -2263,7 +2262,7 @@ fn dispatch_http(
             };
             let resp = DocsResp {
                 ok: true,
-                docs: Mapped { mapper: Arc::clone(eng.mapper()), inner: eng.get_docs(&ids) },
+                docs: Mapped { mapper: Arc::clone(eng.mapper()), inner: eng.get_refs(&ids) },
             };
             let _ = serde_json::to_writer(&mut *json_buf, &resp);
             ("200 OK", None)
@@ -2276,7 +2275,7 @@ fn dispatch_http(
                     return ("400 Bad Request", None);
                 }
             };
-            if let Some(doc) = eng.get_doc(id) {
+            if let Some(doc) = eng.get_refs(&[id]).remove(0) {
                 let _ = serde_json::to_writer(
                     &mut *json_buf,
                     &Mapped { mapper: Arc::clone(eng.mapper()), inner: doc },
@@ -2299,8 +2298,8 @@ fn dispatch_http(
                     return ("400 Bad Request", None);
                 }
             };
-            match eng.delete_live(id) {
-                Ok(()) => {
+            match eng.delete_refs(&[id]) {
+                Ok(_) => {
                     json_buf.extend_from_slice(b"{\"ok\":true}");
                     ("200 OK", None)
                 }

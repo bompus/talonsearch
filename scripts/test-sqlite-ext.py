@@ -220,6 +220,31 @@ def main() -> int:
         con2.close()
         con.close()
 
+        # An index that maps its own field names is read-only here: every kind of write is refused.
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "packages/python/src"))
+        from talonsearch import TalonNativeIndex
+
+        mapped = Path(tmp) / "mapped"
+        with TalonNativeIndex.open_or_create(mapped, schema={"fields": {"title": "name"}}) as idx:
+            idx.upsert({"id": 1, "name": "Mug"})
+        con3 = sqlite3.connect(":memory:", isolation_level=None)
+        con3.enable_load_extension(True)
+        con3.load_extension(str(lib))
+        con3.execute(f"CREATE VIRTUAL TABLE m USING talonsearch(path='{mapped}')")
+        for sql in (
+            "DELETE FROM m WHERE rowid = 1",
+            "UPDATE m SET title = 'x' WHERE rowid = 1",
+            "INSERT INTO m(rowid, title) VALUES (2, 'x')",
+        ):
+            try:
+                con3.execute(sql)
+            except sqlite3.Error:
+                pass
+            else:
+                raise AssertionError(f"expected a mapped index to refuse: {sql}")
+        assert con3.execute("SELECT title FROM m WHERE rowid = 1").fetchall() == [("Mug",)]
+        con3.close()
+
     print(f"SQLite extension tests passed ({ver})")
     return 0
 

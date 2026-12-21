@@ -58,6 +58,8 @@ products.search("@name mug", { filter: { account_id: 7, state: ["active", "new"]
 - **Text identifiers for customers:** `tenant_id` holds whole numbers. If your account IDs are text, map them to `category` or `status`.
 - **Loose types:** digit strings are accepted for numbers, and numbers or booleans for text, because database drivers return both.
 
+- **Clear names:** a filter field cannot read a name the engine uses for a different filter, such as `category` from `tenant_id`. Creating that index is an error.
+
 These settings are fixed when an index is created. Opening it with different ones is an error, so rebuild the index to change them.
 
 ### Filtering
@@ -71,7 +73,7 @@ Filter with your field name, or with the engine's:
 | `{ "state": { "not": ["draft", "archived"] } }`  | Anything else               |
 | `{ "created_at": { "min": 2024, "max": 2026 } }` | A range of years, inclusive |
 
-An empty list matches nothing. Setting the same field twice, through its two names, is an error, and so is a `null` value for your own field name, so a missing session value cannot turn into an unfiltered search.
+An empty list matches nothing. Setting the same field twice, through its two names, is an error, and so is a `null` value for your own field name. In `authorize`, a missing value for any field is an error too, so a missing session value cannot turn into an unfiltered search.
 
 ### `IndexSchema` (`schema.json`)
 
@@ -116,7 +118,8 @@ const report = await products.sync(allRows()); // { written: 12, unchanged: 4821
 - Nothing is deleted until every document has arrived. If the source fails partway, the old documents stay.
 - An empty source is refused unless you pass `allowEmpty`, because it usually means a broken query.
 - `filter` limits what may be deleted: `sync(rows, { filter: { account_id: 7 } })` replaces one customer's documents. Every document sent must match the filter.
-- Documents that something else writes during a sync are kept.
+- If something else writes or deletes a document during a sync, that newer version wins.
+- A sync limited by `filter` cannot replace a document that belongs outside it.
 
 Over plain HTTP, small sets fit in one `PUT` (up to 64 MiB). For more, open a session: `POST /indexes/:name/sync`, then `POST /indexes/:name/sync/:id` for each batch, then `POST /indexes/:name/sync/:id/commit`. An index has one open session; starting another replaces it.
 
@@ -167,12 +170,12 @@ Results are JSON on stdout and messages go to stderr. A command that fails exits
 | `table`               | Follows the table: each commit reaches the index as it happens                               |
 | `query`               | Any `SELECT`, for joins and computed columns. Run again every 15 minutes, or as `every` says |
 | `every`               | `30s`, `15m`, `6h` or `1d`. With `table`, re-reads it on a timer instead of following it     |
-| `soft_delete`         | A column marking deleted rows: any value except NULL, `0` and `false`                        |
+| `soft_delete`         | A column marking deleted rows: any value except NULL, empty, `0`, `false` or `no`            |
 | `slot`, `publication` | PostgreSQL names to use, both `talonsearch` by default. Give each server its own `slot`      |
 
 Following a table needs logical replication. On PostgreSQL that is `wal_level = logical` and a role with `REPLICATION`; `serve` creates the slot and the publication. A slot makes PostgreSQL keep changes until they are read, so drop it (`SELECT pg_drop_replication_slot('talonsearch')`) if you stop using it. On MySQL and MariaDB it is `binlog_format = ROW`, `binlog_row_image = FULL`, and `REPLICATION SLAVE` and `REPLICATION CLIENT` rights. With neither, set `every`.
 
-`serve` refuses HTTP writes to an index that has a `source`, because the database would overwrite them. If a source it follows fails for good, `serve` exits with an error instead of serving old results; run it under a supervisor that restarts it. A timed source that fails keeps its last good copy and tries again.
+`serve` refuses HTTP writes to an index that has a `source`, because the database would overwrite them. If a source it follows fails for good, `serve` exits with an error instead of serving old results; run it under a supervisor that restarts it. A timed source that fails partway changes nothing and tries again. (An index's first fill, and a round that changes more than 512 MB of documents, write as they read.) Database sessions that read a source are read-only.
 
 **Opening an index from the file in your process:**
 

@@ -154,7 +154,7 @@ impl MysqlCdcProcessor {
             if let Some(ref cols) = m.columns {
                 table_columns.insert(key.clone(), cols.clone());
             }
-            let reader = Arc::new(RowReader::for_table(&m, &engines[engine_idx])?);
+            let reader = Arc::new(RowReader::for_table(&m, &engines[engine_idx], "1")?);
             map.insert(key, (reader, engine_idx));
             mapping_list.push(m);
         }

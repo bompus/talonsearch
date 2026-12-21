@@ -70,7 +70,7 @@ pub use crate::doc::{
     ScoreExplain, SearchHit, SearchRequest, SearchResponse, SortBy, TermExplain,
 };
 pub use crate::ingest::{SyncReport, UpdateReport};
-pub use crate::mapping::{DocMapper, DocPatch, Mapped};
+pub use crate::mapping::{DocMapper, DocPatch, DocRef, Mapped};
 pub use crate::schema::{FieldMap, IdType, IndexSchema, Sources, StemmerMode, UnknownFields};
 pub use crate::segment::SegmentMeta;
 

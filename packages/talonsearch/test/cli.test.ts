@@ -123,6 +123,25 @@ describe("talonsearch command", () => {
   });
 });
 
+describe("rebuild", () => {
+  test("puts the old index back after an interrupted rebuild, and never adopts other files", () => {
+    const dir = project("recover", { indexes: { a: {}, b: {} } });
+    fs.writeFileSync(path.join(dir, "a.jsonl"), '{"id":1,"title":"kept"}\n');
+    expect(run(dir, ["import", "a", "a.jsonl"]).code).toBe(0);
+    const data = path.join(dir, "talonsearch-data");
+    fs.renameSync(path.join(data, "a"), path.join(data, ".a.previous"));
+    fs.writeFileSync(path.join(dir, "a.jsonl"), '{"id":2,"title":"added"}\n');
+    const r = run(dir, ["import", "a", "a.jsonl"]);
+    expect(r.err).toContain("restored `a`");
+    expect(run(dir, ["search", "a", "kept"]).json.total_hits).toBe(1);
+
+    fs.mkdirSync(path.join(data, "b"));
+    fs.writeFileSync(path.join(data, "b", "letters.txt"), "mine");
+    expect(run(dir, ["import", "b", "a.jsonl"]).err).toContain("not a TalonSearch index");
+    expect(fs.readFileSync(path.join(data, "b", "letters.txt"), "utf8")).toBe("mine");
+  });
+});
+
 interface Sql {
   url: string;
   exec(sql: string): void;
@@ -227,6 +246,30 @@ function databaseSuite(label: string, start: (dir: string) => Promise<Sql>, stop
       expect(run(dir, ["sync", "makers", "--rebuild"], env).json.indexes[0].written).toBe(1);
       expect(run(dir, ["search", "makers", "pottery"]).json.total_hits).toBe(1);
 
+      // `check` cannot write to the database, whatever the query says.
+      const sneaky = project(`sneaky-${label}`, {
+        indexes: {
+          x: {
+            source: {
+              url: "$DATABASE_URL",
+              query: pg
+                ? "UPDATE makers SET title = 'hacked' RETURNING id, title"
+                : "UPDATE makers SET title = 'hacked'",
+            },
+          },
+        },
+      });
+      expect(run(sneaky, ["check"], env).json.indexes[0].error).toMatch(/read.only/i);
+      expect(run(dir, ["sync", "makers"], env).json.indexes[0].unchanged).toBe(1);
+
+      // An empty source never empties an index, even through a rebuild.
+      db.exec("DELETE FROM makers");
+      for (const extra of [[], ["--rebuild"]]) {
+        expect(run(dir, ["sync", "makers", ...extra], env).err).toMatch(/allow.empty/);
+      }
+      expect(run(dir, ["search", "makers", "pottery"]).json.total_hits).toBe(1);
+      db.exec("INSERT INTO makers VALUES (1, 'Acme Pottery')");
+
       const client = new TalonHttpClient({ baseUrl: `http://127.0.0.1:${port}` });
       const products = client.index<Record<string, unknown>, string>("products");
       let log = "";
@@ -288,9 +331,33 @@ function databaseSuite(label: string, start: (dir: string) => Promise<Sql>, stop
       await until("serve to stop", async () => serve?.exitCode !== null || serve.signalCode);
       db.exec(`INSERT INTO products (id, name) VALUES ('${uuid(5)}', 'Offline Ladle')`);
       db.exec(`DELETE FROM products WHERE id = '${uuid(4)}'`);
+      // The marker says an earlier fill was cut short, so this start must fill again.
+      fs.writeFileSync(path.join(dir, "talonsearch-data", ".products.filling"), "");
       await startServe();
       await until("offline insert", async () => (await products.getDoc(uuid(5))) !== null);
       await until("offline delete", async () => (await products.getDoc(uuid(4))) === null);
+      expect(log).toContain("`products` filled from");
+      expect(fs.existsSync(path.join(dir, "talonsearch-data", ".products.filling"))).toBe(false);
+
+      if (pg) {
+        // A slot recreated under the same name has lost the changes made in between.
+        serve?.kill("SIGTERM");
+        await until("second stop", async () => serve?.exitCode !== null || serve.signalCode);
+        await until("slot release", async () => {
+          db.exec("SELECT pg_drop_replication_slot('talonsearch')");
+          return true;
+        });
+        db.exec(`INSERT INTO products (id, name) VALUES ('${uuid(6)}', 'Gap Goblet')`);
+        db.exec("SELECT pg_create_logical_replication_slot('talonsearch', 'pgoutput')");
+        await startServe();
+        expect((await products.getDoc(uuid(6)))?.["name"]).toBe("Gap Goblet");
+      }
+
+      config.indexes.again = config.indexes.products;
+      fs.writeFileSync(file, JSON.stringify(config));
+      serve?.kill("SIGTERM");
+      await until("final stop", async () => serve?.exitCode !== null || serve.signalCode);
+      expect(run(dir, ["serve"], env).err).toContain("give one of them its own `slot`");
     }, 60_000);
   });
 }

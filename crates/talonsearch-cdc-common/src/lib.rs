@@ -149,7 +149,7 @@ pub fn parse_db_url(
                 parsed.port = Some(port_s.parse::<u16>().map_err(|_| {
                     io::Error::new(
                         io::ErrorKind::InvalidInput,
-                        format!("invalid port in URL: {port_s}"),
+                        "invalid port in URL (percent-encode `/`, `@` and `:` in the password)",
                     )
                 })?);
             }
@@ -159,7 +159,10 @@ pub fn parse_db_url(
             }
             if !p.is_empty() {
                 parsed.port = Some(p.parse::<u16>().map_err(|_| {
-                    io::Error::new(io::ErrorKind::InvalidInput, format!("invalid port in URL: {p}"))
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "invalid port in URL (percent-encode `/`, `@` and `:` in the password)",
+                    )
                 })?);
             }
         } else {

@@ -99,15 +99,19 @@ pub(crate) fn binary_json(b: &[u8]) -> Option<Value> {
     if b.is_empty() {
         return Some(Value::Null);
     }
-    json_value(b[0], &b[1..], 0)
+    // Every value, key and string takes up bytes of its own, so a valid document never decodes to
+    // more than it holds. A malformed one can point many entries at the same bytes.
+    let mut budget = b.len();
+    json_value(b[0], &b[1..], 0, &mut budget)
 }
 
-fn json_value(kind: u8, b: &[u8], depth: usize) -> Option<Value> {
+fn json_value(kind: u8, b: &[u8], depth: usize, budget: &mut usize) -> Option<Value> {
+    *budget = budget.checked_sub(1)?;
     if depth > 100 {
         return None;
     }
     Some(match kind {
-        0x00..=0x03 => json_container(kind, b, depth)?,
+        0x00..=0x03 => json_container(kind, b, depth, budget)?,
         0x04 => json_literal(*b.first()?)?,
         0x05 => json!(le(b, 0, 2)? as u16 as i16),
         0x06 => json!(le(b, 0, 2)?),
@@ -118,6 +122,7 @@ fn json_value(kind: u8, b: &[u8], depth: usize) -> Option<Value> {
         0x0B => json!(f64::from_bits(le(b, 0, 8)?)),
         0x0C => {
             let (len, at) = var_len(b, 0)?;
+            *budget = budget.checked_sub(len)?;
             json!(String::from_utf8_lossy(b.get(at..at + len)?))
         }
         // Opaque: a MySQL column type, then its bytes. Decimals are the common case.
@@ -145,7 +150,7 @@ const fn json_literal(v: u8) -> Option<Value> {
 }
 
 /// Reads an object or array. Its entries hold offsets from the start of the container.
-fn json_container(kind: u8, b: &[u8], depth: usize) -> Option<Value> {
+fn json_container(kind: u8, b: &[u8], depth: usize, budget: &mut usize) -> Option<Value> {
     let is_object = matches!(kind, 0x00 | 0x01);
     let w = if matches!(kind, 0x01 | 0x03) { 4 } else { 2 };
     let count = le(b, 0, w)? as usize;
@@ -154,25 +159,26 @@ fn json_container(kind: u8, b: &[u8], depth: usize) -> Option<Value> {
     if vals_at.checked_add(count.checked_mul(1 + w)?)? > b.len() {
         return None;
     }
-    let value = |i: usize| -> Option<Value> {
+    let value = |i: usize, budget: &mut usize| -> Option<Value> {
         let at = vals_at + i * (1 + w);
         let t = b[at];
         // Small numbers and literals sit in the entry itself instead of behind an offset.
         let inline = matches!(t, 0x04..=0x06) || (w == 4 && matches!(t, 0x07 | 0x08));
         if inline {
-            return json_value(t, &b[at + 1..], depth + 1);
+            return json_value(t, &b[at + 1..], depth + 1, budget);
         }
-        json_value(t, b.get(le(b, at + 1, w)? as usize..)?, depth + 1)
+        json_value(t, b.get(le(b, at + 1, w)? as usize..)?, depth + 1, budget)
     };
     if !is_object {
-        return (0..count).map(value).collect::<Option<Vec<_>>>().map(Value::Array);
+        return (0..count).map(|i| value(i, budget)).collect::<Option<Vec<_>>>().map(Value::Array);
     }
     let mut out = Map::new();
     for i in 0..count {
         let at = keys_at + i * (w + 2);
         let (off, len) = (le(b, at, w)? as usize, le(b, at + w, 2)? as usize);
         let key = String::from_utf8_lossy(b.get(off..off + len)?).into_owned();
-        out.insert(key, value(i)?);
+        *budget = budget.checked_sub(len)?;
+        out.insert(key, value(i, budget)?);
     }
     Some(Value::Object(out))
 }
@@ -216,5 +222,15 @@ mod tests {
         assert_eq!(binary_json(&arr).unwrap(), json!([true, null, -2]));
         assert!(binary_json(&obj[..12]).is_none());
         assert!(binary_json(&[0x02, 255, 255, 0, 0]).is_none());
+        // 16 levels of arrays whose 8 entries all point at the same child: 8^16 values if followed.
+        let mut bomb = vec![0x02u8];
+        for _ in 0..16 {
+            bomb.extend([8, 0, 28, 0]);
+            for _ in 0..8 {
+                bomb.extend([0x02, 28, 0]);
+            }
+        }
+        bomb.extend([0, 0, 4, 0]);
+        assert!(binary_json(&bomb).is_none());
     }
 }

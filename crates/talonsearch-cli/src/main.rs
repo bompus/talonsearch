@@ -334,7 +334,9 @@ fn cmd_sync(args: &Args, cfg: &Config, names: &[String]) -> io::Result<()> {
             .ok_or_else(|| fail(format!("index `{}` has no `source` to sync from", idx.name)))?;
         let db = Database::connect_info(&src.resolved_url()?)?;
         let r = if args.rebuild {
-            rebuild(cfg, idx, |eng| db::sync_index(&db, src, eng, args.allow_empty))
+            rebuild(cfg, idx, args.allow_empty, |eng| {
+                db::sync_index(&db, src, eng, args.allow_empty)
+            })
         } else {
             cfg.open(idx).and_then(|eng| db::sync_index(&db, src, &eng, args.allow_empty))
         };
@@ -348,29 +350,39 @@ fn cmd_sync(args: &Args, cfg: &Config, names: &[String]) -> io::Result<()> {
 fn rebuild(
     cfg: &Config,
     idx: &IndexConfig,
+    allow_empty: bool,
     fill: impl FnOnce(&TalonEngine) -> io::Result<SyncReport>,
 ) -> io::Result<SyncReport> {
     let dir = cfg.dir_of(idx);
     // Hold the old index open so that no server is writing to it while it is replaced.
+    cfg.recover(idx)?;
     let old =
         if dir.join("manifest.json").exists() { Some(TalonEngine::open(&dir)?) } else { None };
+    let had = old.as_ref().map_or(0, |e| e.meta().doc_count as usize + e.l0_len());
     let next = cfg.data_dir.join(format!(".{}.rebuild", idx.name));
-    let prev = cfg.data_dir.join(format!(".{}.previous", idx.name));
-    for d in [&next, &prev] {
-        if d.exists() {
-            fs::remove_dir_all(d)?;
-        }
+    let prev = cfg.previous_of(idx);
+    if next.exists() {
+        fs::remove_dir_all(&next)?;
     }
     let eng = TalonEngine::create_empty(&next, idx.schema.clone())?;
-    let report = fill(&eng).inspect_err(|_| {
+    let filled = fill(&eng).and_then(|r| {
+        if had > 0 && r.written == 0 && !allow_empty {
+            return Err(fail(format!(
+                "the source returned no documents, and the index holds {had}; pass --allow-empty if that is intended"
+            )));
+        }
+        eng.compact(default_threads())?;
+        Ok(r)
+    });
+    drop(eng);
+    let report = filled.inspect_err(|_| {
         let _ = fs::remove_dir_all(&next);
     })?;
-    eng.compact(default_threads())?;
-    drop(eng);
     drop(old);
     if dir.exists() {
         fs::rename(&dir, &prev)?;
     }
+    // Stopping here leaves the old index in `prev`, and `recover` puts it back.
     if let Err(e) = fs::rename(&next, &dir) {
         let _ = fs::rename(&prev, &dir);
         return Err(e);
@@ -434,14 +446,14 @@ fn cmd_serve(cfg: &Config) -> io::Result<()> {
     // Any source thread that cannot continue ends the process, so stale results are never served
     // quietly. A supervisor can then restart it.
     let (stop, stopped) = mpsc::channel::<io::Error>();
-    for group in live.into_values() {
+    for (key, group) in live {
         let db = Database::connect_info(&group[0].source.resolved_url()?)?;
         let dir = cfg.data_dir.clone();
         let stop = stop.clone();
         thread::spawn(move || {
             let names: Vec<String> = group.iter().map(|l| l.name.clone()).collect();
             let names = names.join(", ");
-            let res = db::follow(db, &group, &dir, || {
+            let res = db::follow(db, &key, &group, &dir, || {
                 eprintln!("talonsearch: following changes for {names}");
             });
             let e = res.err().unwrap_or_else(|| io::Error::other("the change stream ended"));

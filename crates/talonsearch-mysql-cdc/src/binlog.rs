@@ -834,12 +834,16 @@ fn decode_field_value(
             )))
         }
         MYSQL_TYPE_TIME2 => {
-            let b = r.read_bytes(3)?;
-            let raw = i64::from(u32::from_be_bytes([0, b[0], b[1], b[2]])) - 0x0080_0000;
-            let _ = r.read_bytes(fsp_byte_len(meta as u8))?;
+            // The time and its fraction form one big-endian number, offset so negatives sort first.
+            let frac_len = fsp_byte_len(meta as u8);
+            let b = r.read_bytes(3 + frac_len)?;
+            let bits = 8 * frac_len;
+            let raw = b.iter().fold(0i64, |v, x| (v << 8) | i64::from(*x)) - (0x0080_0000 << bits);
             let (sign, v) = (if raw < 0 { "-" } else { "" }, raw.unsigned_abs());
+            let frac = fraction(&v.to_be_bytes()[8 - frac_len..], meta as u8);
+            let v = v >> bits;
             Ok(RowValue::Text(format!(
-                "{sign}{:02}:{:02}:{:02}",
+                "{sign}{:02}:{:02}:{:02}{frac}",
                 (v >> 12) & 0x3FF,
                 (v >> 6) & 0x3F,
                 v & 0x3F

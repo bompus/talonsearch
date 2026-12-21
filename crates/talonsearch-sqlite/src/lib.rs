@@ -1194,6 +1194,14 @@ unsafe extern "C" fn x_update(
             return SQLITE_READONLY;
         }
 
+        if !vt.engine.mapper().is_plain() {
+            set_vtab_err(
+                a,
+                vtab,
+                "this index maps its own field names; write to it over HTTP or with a client library",
+            );
+            return SQLITE_CONSTRAINT;
+        }
         // DELETE: argc == 1, argv[0] is rowid to delete
         if argc == 1 {
             let old_id = (a.value_int64)(*argv);
@@ -1210,14 +1218,6 @@ unsafe extern "C" fn x_update(
         }
 
         // INSERT or UPDATE: argv[0] = old rowid (NULL on INSERT), argv[1] = new rowid, argv[2..] = columns
-        if !vt.engine.mapper().is_plain() {
-            set_vtab_err(
-                a,
-                vtab,
-                "this index maps its own field names; write to it over HTTP or with a client library",
-            );
-            return SQLITE_CONSTRAINT;
-        }
         let old_is_null = (a.value_type)(*argv) == SQLITE_NULL;
         let new_id_val = *argv.add(1);
         if (a.value_type)(new_id_val) == SQLITE_NULL {

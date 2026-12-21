@@ -1,3 +1,4 @@
+use crate::mapping::FILTER_KEYS;
 use serde::{Deserialize, Serialize};
 
 /// Per-index stemming configuration (18 Snowball languages + `none`).
@@ -223,6 +224,27 @@ impl IndexSchema {
             if src.0.len() > 1 {
                 return Err(format!(
                     "`fields.{slot}` takes one source field; only title, code and body can join several"
+                ));
+            }
+        }
+        // A filter name must mean one thing, or a tenant filter could land on another field.
+        let filters = [
+            ("tenant_id", &f.tenant_id),
+            ("category", &f.category),
+            ("status", &f.status),
+            ("year", &f.year),
+        ];
+        for (slot, src) in filters {
+            let Some(name) = src.0.first() else { continue };
+            let taken = FILTER_KEYS.contains(&name.as_str())
+                || filters.iter().any(|(other, other_src)| {
+                    *other != slot
+                        && other == name
+                        && other_src.0.first().is_some_and(|s| s != name)
+                });
+            if taken {
+                return Err(format!(
+                    "`fields.{slot}` reads `{name}`, which already names another filter; rename that field in your data"
                 ));
             }
         }

@@ -163,13 +163,12 @@ describe("TalonSearch conformance suite", () => {
         );
         expect(hugeOffResp.status).toBe(400);
 
-        // Passing `{ tenant_id: undefined }` from authorize must NOT wipe out client tenant_id
-        const preservedResp = await handler(
+        // `{ tenant_id: undefined }` from authorize is a missing session value: refuse, never fall
+        // back to the tenant the caller asked for
+        const refusedResp = await handler(
           new Request("http://localhost/search?q=family&tenant_id=999"),
         );
-        expect(preservedResp.status).toBe(200);
-        const preservedJson = (await preservedResp.json()) as { total_hits: number };
-        expect(preservedJson.total_hits).toBe(0);
+        expect(refusedResp.status).toBe(500);
       } finally {
         eng.close();
       }

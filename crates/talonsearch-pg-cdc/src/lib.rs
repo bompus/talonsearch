@@ -135,7 +135,7 @@ impl CdcProcessor {
                 engines.push(eng);
                 idx
             };
-            let reader = Arc::new(RowReader::for_table(&m, &engines[engine_idx])?);
+            let reader = Arc::new(RowReader::for_table(&m, &engines[engine_idx], "t")?);
             map.insert(format!("{}.{}", m.schema, m.table), (reader, engine_idx));
             mapping_list.push(m);
         }

@@ -51,7 +51,8 @@ pub struct TableMapping {
     /// Column marking a deleted row. Such rows are skipped, and removed when they change.
     #[serde(default)]
     pub soft_delete_col: Option<String>,
-    /// Value that means deleted. By default, any value except NULL, empty, `0`, `f` and `false`.
+    /// Value that means deleted. With `*_col` names the default is the database's own "true"
+    /// (`t` or `1`); otherwise any value except NULL, empty, and the usual ways to write "no".
     #[serde(default)]
     pub soft_delete_value: Option<String>,
 }
@@ -131,7 +132,8 @@ impl RowReader {
         }
     }
 
-    pub fn for_table(m: &TableMapping, engine: &TalonEngine) -> io::Result<Self> {
+    /// `true_text` is how this database prints a true boolean.
+    pub fn for_table(m: &TableMapping, engine: &TalonEngine, true_text: &str) -> io::Result<Self> {
         let source = |c: &Option<String>| Sources(c.iter().cloned().collect());
         let fields = FieldMap {
             id: source(&m.id_col),
@@ -176,6 +178,7 @@ impl RowReader {
         reader.mapper = Arc::new(DocMapper::new(&schema));
         reader.wanted = wanted;
         reader.text_only = true;
+        reader.soft_delete_value.get_or_insert_with(|| true_text.to_owned());
         Ok(reader)
     }
 
@@ -220,7 +223,9 @@ impl RowReader {
         for (name, required) in &self.wanted {
             match find(name) {
                 Some(i) => {
-                    let kind = if self.text_only { ColumnKind::Text } else { have[i].kind };
+                    // An ID keeps its exact text, which deletes and updates arrive with.
+                    let as_text = self.text_only || name == self.mapper.id_name();
+                    let kind = if as_text { ColumnKind::Text } else { have[i].kind };
                     cols.push((i, Column { name: name.clone(), kind }));
                 }
                 None if *required => return Err(missing(name)),
@@ -245,7 +250,10 @@ impl RowReader {
             return false;
         };
         self.soft_delete_value.as_ref().map_or_else(
-            || !matches!(v.as_ref(), "" | "0" | "f" | "false" | "0000-00-00 00:00:00"),
+            || {
+                let no = ["", "0", "f", "n", "no", "false"];
+                !no.iter().any(|w| v.eq_ignore_ascii_case(w)) && !v.starts_with("0000-00-00")
+            },
             |want| v == want.as_str(),
         )
     }

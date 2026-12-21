@@ -192,9 +192,50 @@ impl Config {
         self.data_dir.join(&idx.name)
     }
 
+    /// Where a rebuild keeps the old index while it moves the new one in.
+    pub(crate) fn previous_of(&self, idx: &IndexConfig) -> PathBuf {
+        self.data_dir.join(format!(".{}.previous", idx.name))
+    }
+
+    /// Finishes or undoes a rebuild that was stopped halfway, and refuses a directory that holds
+    /// something other than an index.
+    pub(crate) fn recover(&self, idx: &IndexConfig) -> io::Result<()> {
+        let (dir, prev) = (self.dir_of(idx), self.previous_of(idx));
+        if dir.join("manifest.json").exists() {
+            // The new index is in place, so only the cleanup was missed.
+            if prev.join("manifest.json").exists() {
+                fs::remove_dir_all(&prev)?;
+            }
+            return Ok(());
+        }
+        // An index whose creation was cut short holds only the engine's own files.
+        let ours = |n: &str| {
+            n.starts_with("seg_")
+                || matches!(n, "writer.lock" | "schema.json" | "l0.wal" | "state.shm")
+                || n.ends_with(".tmp")
+        };
+        let foreign = fs::read_dir(&dir)
+            .is_ok_and(|d| d.flatten().any(|e| !e.file_name().to_str().is_some_and(ours)));
+        if foreign {
+            return Err(fail(format!(
+                "{} holds files that are not a TalonSearch index; move them, or change `data_dir`",
+                dir.display()
+            )));
+        }
+        if prev.join("manifest.json").exists() {
+            if dir.exists() {
+                fs::remove_dir_all(&dir)?;
+            }
+            fs::rename(&prev, &dir)?;
+            eprintln!("talonsearch: restored `{}` after an interrupted rebuild", idx.name);
+        }
+        Ok(())
+    }
+
     /// Opens an index for writing, creating it on first use. An existing index must have been
     /// built with the settings the config has now.
     pub(crate) fn open(&self, idx: &IndexConfig) -> io::Result<TalonEngine> {
+        self.recover(idx)?;
         let dir = self.dir_of(idx);
         let fresh = !dir.join("manifest.json").exists();
         let eng = if fresh {

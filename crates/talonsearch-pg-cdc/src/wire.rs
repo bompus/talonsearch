@@ -676,15 +676,25 @@ fn query_table_columns(stream: &mut PgStream, m: &TableMapping) -> io::Result<Ve
         .collect())
 }
 
-/// Runs one SQL query and passes each row to `on_row` as it arrives.
+/// Runs one SQL query and passes each row to `on_row` as it arrives. The session can only read
+/// unless `writable`.
 pub fn query_rows(
     cfg: &PgReplConfig,
     sql: &str,
+    writable: bool,
     mut on_row: impl FnMut(&[Column], Vec<Option<String>>) -> io::Result<()>,
 ) -> io::Result<()> {
     let mut stream = connect_pg(cfg, false)?;
     // A query may think for longer than the replication read timeout before its first row.
     stream.set_read_timeout(None)?;
+    if !writable {
+        write_simple_query(&mut stream, "SET default_transaction_read_only = on")?;
+        if let (_, Some((code, msg))) = wait_for_query_rows(&mut stream)? {
+            return Err(io::Error::other(format!(
+                "cannot open a read-only session ({code}): {msg}"
+            )));
+        }
+    }
     write_simple_query(&mut stream, sql)?;
     let mut cols: Vec<Column> = Vec::new();
     loop {
@@ -724,7 +734,7 @@ fn fetch_row(
         id.replace('\'', "''")
     );
     let mut out = None;
-    query_rows(cfg, &sql, |cols, row| {
+    query_rows(cfg, &sql, false, |cols, row| {
         let layout = reader.layout(&m.table, cols, false)?;
         let cell = |i: usize| row.get(i).and_then(|v| v.as_deref()).map(Cow::Borrowed);
         if !reader.is_deleted(&layout, cell) {
@@ -1012,6 +1022,24 @@ pub fn run_replication_stream(cfg: &PgReplConfig, processor: &mut CdcProcessor) 
             }
         }
     }
+}
+
+/// How far the replication slot has been acknowledged, or `None` when there is no such slot.
+pub fn slot_position(cfg: &PgReplConfig) -> io::Result<Option<u64>> {
+    validate_pg_ident(&cfg.slot, "slot")?;
+    let sql = format!(
+        "SELECT COALESCE(confirmed_flush_lsn, '0/0')::text FROM pg_replication_slots WHERE slot_name = '{}'",
+        cfg.slot
+    );
+    let mut out = None;
+    query_rows(cfg, &sql, false, |_, row| {
+        let text = row.into_iter().next().flatten().unwrap_or_default();
+        let lsn = parse_lsn(&text)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+        out = Some(lsn);
+        Ok(())
+    })?;
+    Ok(out)
 }
 
 fn run_replication_session(

@@ -11,7 +11,8 @@ All notable changes to TalonSearch are documented in this file.
 - `talonsearch.json` and the `talonsearch` command (`init`, `check`, `import`, `sync`, `serve`, `search`). `serve` fills indexes from PostgreSQL, MySQL or MariaDB, follows their changes or re-runs a query on a timer, and serves HTTP from one process.
 - `client.index(name)` in TypeScript, and `fromConfig` in every client to open an index from `talonsearch.json`.
 - `filterFields` in `talonsearch/handler`, to let callers filter on your own field names.
-- The database sync programs accept text primary keys, joined columns and stored columns, and rows whose soft-delete column holds a timestamp.
+- The database sync programs accept text primary keys, joined columns and stored columns, and empty an index when its table is truncated.
+- `scripts/install-local.sh` keeps any release a project has pinned.
 
 ### Changed
 
@@ -19,10 +20,13 @@ All notable changes to TalonSearch are documented in this file.
 - `upsert` picks the write path from the batch size, so callers no longer need `ingestSegment`, `flush` or `compact`.
 - A rejected document is named by position and ID, with the likely field when a name is misspelled.
 - `talonsearch-mysql-cdc` stops on a `tenant_id` or `year` it cannot read instead of indexing 0.
+- `authorize()` in `talonsearch/handler` must return a value for every filter field it names. A missing one is now an error; it used to fall back to the caller's own value. Mixing filter fields with `limit` in one object is an error too, because the fields were ignored.
 - PHP installs without Composer must also load `src/JsonBatches.php`.
 
 ### Fixed
 
+- `talonsearch-pg-cdc` stopped when a change left out a large value the index did not hold.
+- A malformed database URL no longer shows part of the password in the error.
 - `talonsearch-mysql-cdc` indexed `DECIMAL`, binary `JSON`, `TIME` and `TIMESTAMP` columns as unreadable or empty values when a row changed after the first copy.
 
 ## 0.1.0 - 2026-12-21

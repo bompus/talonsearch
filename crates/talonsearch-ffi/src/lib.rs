@@ -15,7 +15,9 @@ use talonsearch_core::doc::{
 use talonsearch_core::parser::parse_query;
 use talonsearch_core::schema::IndexSchema;
 use talonsearch_core::segment::SegmentMeta;
-use talonsearch_core::{default_threads, DocMapper, DocPatch, Mapped, SyncReport, TalonEngine};
+use talonsearch_core::{
+    default_threads, DocMapper, DocPatch, DocRef, Mapped, SyncReport, TalonEngine,
+};
 
 pub(crate) const FAST_MAX_LIMIT: usize = 256;
 const MAX_MSEARCH_BATCH: usize = 128;
@@ -120,15 +122,15 @@ pub enum FfiCommand {
     /// One `id`, or many in `ids`.
     Delete {
         #[serde(default)]
-        id: Option<u64>,
+        id: Option<DocRef>,
         #[serde(default)]
-        ids: Option<Vec<u64>>,
+        ids: Option<Vec<DocRef>>,
     },
     GetDoc {
-        id: u64,
+        id: DocRef,
     },
     GetDocs {
-        ids: Vec<u64>,
+        ids: Vec<DocRef>,
     },
     FlushL0 {
         #[serde(default = "default_ffi_threads")]
@@ -289,11 +291,11 @@ fn read_mapped_command(mapper: &DocMapper, mut v: Value) -> Result<FfiCommand, S
         "delete" => {
             let ids = match take("ids") {
                 Ok(ids) => mapper.parse_ids(&ids)?,
-                Err(_) => vec![mapper.parse_id(&take("id")?)?.0],
+                Err(_) => vec![mapper.parse_ref(&take("id")?)?],
             };
             Ok(FfiCommand::Delete { id: None, ids: Some(ids) })
         }
-        "get_doc" => Ok(FfiCommand::GetDoc { id: mapper.parse_id(&take("id")?)?.0 }),
+        "get_doc" => Ok(FfiCommand::GetDoc { id: mapper.parse_ref(&take("id")?)? }),
         "get_docs" => Ok(FfiCommand::GetDocs { ids: mapper.parse_ids(&take("ids")?)? }),
         "search_parsed" => {
             mapper.rewrite_search(&mut v)?;
@@ -395,15 +397,15 @@ pub fn execute_ffi_command(engine: &TalonEngine, cmd: FfiCommand) -> FfiResponse
             let Some(ids) = ids.or_else(|| id.map(|i| vec![i])) else {
                 return FfiResponse::err("command `delete` needs `id` or `ids`");
             };
-            match engine.delete_batch_live(&ids) {
+            match engine.delete_refs(&ids) {
                 Ok(n) => FfiResponse::ok_count(n),
                 Err(e) => FfiResponse::err(e),
             }
         }
         FfiCommand::GetDoc { id } => {
-            FfiResponse::ok_doc(engine.get_doc(id).map(|d| mapped(engine, d)))
+            FfiResponse::ok_doc(engine.get_refs(&[id]).remove(0).map(|d| mapped(engine, d)))
         }
-        FfiCommand::GetDocs { ids } => FfiResponse::ok_docs(mapped(engine, engine.get_docs(&ids))),
+        FfiCommand::GetDocs { ids } => FfiResponse::ok_docs(mapped(engine, engine.get_refs(&ids))),
         FfiCommand::FlushL0 { threads } => match engine.flush_l0(threads.max(1)) {
             Ok(_) => FfiResponse::ok_meta(engine.meta()),
             Err(e) => FfiResponse::err(e),

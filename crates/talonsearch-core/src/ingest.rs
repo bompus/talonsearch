@@ -1,7 +1,7 @@
 //! Write operations that pick the storage path themselves: upsert, partial update, and sync.
 
 use crate::doc::{DocInput, FilterSpec, QueryKind, SearchRequest, SortBy};
-use crate::mapping::DocPatch;
+use crate::mapping::{DocPatch, DocRef};
 use crate::{default_threads, invalid_input, EngineSnapshot, SegmentMeta, TalonEngine};
 use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -16,6 +16,8 @@ const DIRECT_SEGMENT_MERGE_AT: usize = 12;
 const IMPORT_BATCH_DOCS: usize = 200_000;
 const IMPORT_BATCH_BYTES: usize = 128 * 1024 * 1024;
 const DELETE_CHUNK: usize = 50_000;
+/// Changes a held sync keeps in memory before it starts writing them.
+const HELD_MAX_BYTES: usize = 512 * 1024 * 1024;
 
 static NEXT_SYNC: AtomicU64 = AtomicU64::new(1);
 
@@ -25,6 +27,13 @@ pub(crate) struct SyncState {
     token: String,
     scope: FilterSpec,
     keep: FxHashSet<u64>,
+    /// IDs someone else wrote or deleted since the sync began. Their version is newer, so it wins.
+    touched: FxHashSet<u64>,
+    /// Set while this sync writes, so its own writes are not taken for someone else's.
+    writing: bool,
+    /// Changed documents waiting for commit, when the sync was started with `sync_begin_held`.
+    held: Option<Vec<DocInput>>,
+    held_bytes: usize,
     received: usize,
     report: SyncReport,
 }
@@ -118,7 +127,13 @@ impl TalonEngine {
         let mut report = UpdateReport::default();
         for (i, p) in patches.iter().enumerate() {
             let doc = match docs.entry(p.id) {
-                std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+                std::collections::hash_map::Entry::Occupied(e) if e.get().key == p.key => {
+                    e.into_mut()
+                }
+                std::collections::hash_map::Entry::Occupied(_) => {
+                    report.missing.push(i);
+                    continue;
+                }
                 std::collections::hash_map::Entry::Vacant(e) => {
                     match Self::get_doc_in_snap(&snap, p.id) {
                         Some(d) if d.key == p.key => {
@@ -149,6 +164,16 @@ impl TalonEngine {
     /// written by others in the meantime. `scope` limits which documents may be deleted. Starting
     /// a sync replaces an unfinished one.
     pub fn sync_begin(&self, scope: FilterSpec) -> io::Result<String> {
+        self.sync_open(scope, None)
+    }
+
+    /// Like `sync_begin`, but keeps changes in memory and writes them on commit, so a source that
+    /// fails partway leaves the index as it was. Past 512 MiB of changes it writes as it goes.
+    pub fn sync_begin_held(&self, scope: FilterSpec) -> io::Result<String> {
+        self.sync_open(scope, Some(Vec::new()))
+    }
+
+    fn sync_open(&self, scope: FilterSpec, held: Option<Vec<DocInput>>) -> io::Result<String> {
         self.ensure_writable()?;
         let token =
             format!("{:x}-{:x}", std::process::id(), NEXT_SYNC.fetch_add(1, Ordering::Relaxed));
@@ -157,6 +182,10 @@ impl TalonEngine {
             token: token.clone(),
             scope,
             keep: FxHashSet::default(),
+            touched: FxHashSet::default(),
+            writing: false,
+            held,
+            held_bytes: 0,
             received: 0,
             report: SyncReport::default(),
         });
@@ -191,24 +220,57 @@ impl TalonEngine {
             docs.into_iter().rev().filter(|d| seen.insert(d.id)).collect();
         last.reverse();
         let total = last.len();
-        let differs = |d: &DocInput| Self::get_doc_in_snap(&snap, d.id).as_ref() != Some(d);
+        self.with_sync(token, |s| last.retain(|d| !s.touched.contains(&d.id)))?;
+        // `None` when unchanged. A document outside the scope belongs to someone else.
+        let compare = |d: DocInput| -> Option<io::Result<DocInput>> {
+            match Self::get_doc_in_snap(&snap, d.id) {
+                Some(cur) if cur == d => None,
+                Some(cur) if !scope.matches_doc(&cur) => Some(Err(invalid_input(format!(
+                    "document {} already exists outside this sync's scope",
+                    if d.key.is_empty() { d.id.to_string() } else { d.key }
+                )))),
+                _ => Some(Ok(d)),
+            }
+        };
         let changed: Vec<DocInput> = if total >= 256 {
-            last.into_par_iter().filter(differs).collect()
+            last.into_par_iter().filter_map(compare).collect::<io::Result<_>>()?
         } else {
-            last.into_iter().filter(|d| differs(d)).collect()
+            last.into_iter().filter_map(compare).collect::<io::Result<_>>()?
         };
         drop(snap);
         let written = changed.len();
-        if written > 0 {
-            self.upsert_locked(changed, default_threads())?;
-        }
-        self.with_sync(token, |s| {
+        let ready = self.with_sync(token, |s| {
             s.received += ids.len();
             s.keep.extend(ids);
             s.report.written += written;
             s.report.unchanged += total - written;
-            s.report
-        })
+            let Some(held) = s.held.as_mut() else {
+                return changed;
+            };
+            s.held_bytes += changed
+                .iter()
+                .map(|d| d.title.len() + d.body.len() + d.code.len() + d.extra.len() + 256)
+                .sum::<usize>();
+            held.extend(changed);
+            if s.held_bytes > HELD_MAX_BYTES {
+                s.held.take().unwrap_or_default()
+            } else {
+                Vec::new()
+            }
+        })?;
+        self.sync_write(token, ready)?;
+        self.with_sync(token, |s| s.report)
+    }
+
+    /// Writes a sync's own documents. The caller holds `write_lock`.
+    fn sync_write(&self, token: &str, docs: Vec<DocInput>) -> io::Result<()> {
+        if docs.is_empty() {
+            return Ok(());
+        }
+        self.with_sync(token, |s| s.writing = true)?;
+        let res = self.upsert_locked(docs, default_threads());
+        self.with_sync(token, |s| s.writing = false)?;
+        res.map(|_| ())
     }
 
     /// Finishes a sync by deleting documents in scope that were not sent. An empty sync is refused
@@ -228,6 +290,12 @@ impl TalonEngine {
             let stale: Vec<u64> = live.iter().copied().filter(|id| !s.keep.contains(id)).collect();
             Ok((stale, s.report))
         })??;
+        let held = self.with_sync(token, |s| {
+            let mut held = s.held.take().unwrap_or_default();
+            held.retain(|d| !s.touched.contains(&d.id));
+            held
+        })?;
+        self.sync_write(token, held)?;
         for chunk in stale.chunks(DELETE_CHUNK) {
             self.delete_batch_locked(chunk)?;
         }
@@ -235,6 +303,39 @@ impl TalonEngine {
         self.snap.load().l0.sync_wal()?;
         *self.sync.lock() = None;
         Ok(report)
+    }
+
+    /// Fetches documents by reference, checking the original ID on string-ID indexes.
+    pub fn get_refs(&self, refs: &[DocRef]) -> Vec<Option<DocInput>> {
+        let ids: Vec<u64> = refs.iter().map(|r| r.id).collect();
+        let mut docs = self.get_docs(&ids);
+        for (doc, r) in docs.iter_mut().zip(refs) {
+            if doc.as_ref().is_some_and(|d| !r.names(d)) {
+                *doc = None;
+            }
+        }
+        docs
+    }
+
+    /// Deletes documents by reference and returns how many references were accepted.
+    pub fn delete_refs(&self, refs: &[DocRef]) -> io::Result<usize> {
+        self.ensure_writable()?;
+        if refs.is_empty() {
+            return Ok(0);
+        }
+        let _w = self.write_lock.lock();
+        let snap = self.snap.load();
+        let ids: Vec<u64> = refs
+            .iter()
+            .filter(|r| {
+                r.key.is_empty() || Self::get_doc_in_snap(&snap, r.id).is_none_or(|d| r.names(&d))
+            })
+            .map(|r| r.id)
+            .collect();
+        drop(snap);
+        self.delete_batch_locked(&ids)?;
+        self.sync_note_deleted(&ids);
+        Ok(refs.len())
     }
 
     /// Deletes every document.
@@ -251,14 +352,19 @@ impl TalonEngine {
 
     /// Drops an open sync without deleting anything. Documents already sent stay written.
     pub fn sync_abort(&self, token: &str) -> io::Result<()> {
+        // Waits for a commit in progress, which then leaves nothing to abort.
+        let _w = self.write_lock.lock();
         self.with_sync(token, |_| ())?;
         *self.sync.lock() = None;
         Ok(())
     }
 
     pub(crate) fn sync_note_written<'a>(&self, ids: impl IntoIterator<Item = &'a u64>) {
-        if let Some(s) = self.sync.lock().as_mut() {
-            s.keep.extend(ids);
+        if let Some(s) = self.sync.lock().as_mut().filter(|s| !s.writing) {
+            for id in ids {
+                s.keep.insert(*id);
+                s.touched.insert(*id);
+            }
         }
     }
 
@@ -266,6 +372,7 @@ impl TalonEngine {
         if let Some(s) = self.sync.lock().as_mut() {
             for id in ids {
                 s.keep.remove(id);
+                s.touched.insert(*id);
             }
         }
     }
@@ -295,7 +402,8 @@ impl TalonEngine {
 
     /// Reads NDJSON documents in the caller's field names and writes them in large segments.
     /// Returns the number of lines imported.
-    pub fn import_jsonl(&self, mut src: impl BufRead, threads: usize) -> io::Result<usize> {
+    pub(crate) fn import_jsonl(&self, mut src: impl BufRead, threads: usize) -> io::Result<usize> {
+        self.ensure_writable()?;
         let mut total = 0usize;
         let mut line_no = 0usize;
         let mut line = String::new();

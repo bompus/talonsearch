@@ -3,6 +3,7 @@ package talonsearch
 import (
 	"bufio"
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"os"
@@ -284,5 +285,21 @@ func exerciseMapped(t *testing.T, idx mappedIndex) {
 	must(idx.delete("p-2", "p-9"))
 	if ok, err := idx.getInto("p-2", &got); ok || err != nil {
 		t.Fatalf("deleted document: %v %v", ok, err)
+	}
+}
+
+func TestSearchHitKeepsItsJSONShape(t *testing.T) {
+	for _, in := range []string{
+		`{"id":7,"score":1.5,"doc":{"id":7,"title":"x"}}`,
+		`{"id":"a-1","score":2,"snippet":"s"}`,
+	} {
+		var h SearchHit
+		if err := json.Unmarshal([]byte(in), &h); err != nil {
+			t.Fatal(err)
+		}
+		out, err := json.Marshal(h)
+		if err != nil || string(out) != in {
+			t.Fatalf("got %s err=%v, want %s", out, err, in)
+		}
 	}
 }

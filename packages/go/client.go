@@ -229,6 +229,26 @@ func (h *SearchHit) UnmarshalJSON(b []byte) error {
 	return nil
 }
 
+// MarshalJSON writes the hit in the shape the server sends.
+func (h SearchHit) MarshalJSON() ([]byte, error) {
+	w := struct {
+		ID          any             `json:"id"`
+		Score       float32         `json:"score"`
+		Snippet     string          `json:"snippet,omitempty"`
+		Doc         any             `json:"doc,omitempty"`
+		Explanation json.RawMessage `json:"explanation,omitempty"`
+	}{ID: h.ID, Score: h.Score, Snippet: h.Snippet, Explanation: h.Explanation}
+	if h.Key != "" {
+		w.ID = h.Key
+	}
+	if len(h.RawDoc) > 0 {
+		w.Doc = h.RawDoc
+	} else if h.Doc != nil {
+		w.Doc = h.Doc
+	}
+	return json.Marshal(w)
+}
+
 // DecodeDoc reads the hit's document into your own struct or map. It needs IncludeDocs.
 func (h *SearchHit) DecodeDoc(out any) error {
 	if len(h.RawDoc) == 0 {

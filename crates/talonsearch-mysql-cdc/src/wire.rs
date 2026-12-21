@@ -773,7 +773,7 @@ pub fn quote_mysql_ident(name: &str) -> String {
     format!("`{}`", name.replace('`', "``"))
 }
 
-/// Runs one SQL query and passes each row to `on_row` as it arrives.
+/// Runs one SQL query in a read-only session and passes each row to `on_row` as it arrives.
 pub fn query_rows(
     cfg: &MysqlReplConfig,
     sql: &str,
@@ -787,6 +787,7 @@ pub fn query_rows(
         Transport::Closed => {}
     }
     conn.exec_cmd(SQL_UTC)?;
+    conn.exec_cmd("SET SESSION TRANSACTION READ ONLY")?;
     conn.query_text_stream(sql, on_row).map(|_| ())
 }
 

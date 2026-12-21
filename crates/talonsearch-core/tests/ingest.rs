@@ -349,3 +349,80 @@ fn mapped_jsonl_build_matches_live_writes() {
         .unwrap_err();
     assert!(e.to_string().starts_with("line 2: "), "{e}");
 }
+
+fn doc(id: u64, tenant_id: u32, title: &str) -> DocInput {
+    DocInput { id, tenant_id, title: title.into(), ..DocInput::default() }
+}
+
+#[test]
+fn a_sync_never_overwrites_someone_elses_newer_write() {
+    let dir = TempDir::new("touched");
+    let eng = TalonEngine::open_or_create(&dir.0, IndexSchema::default()).unwrap();
+    eng.upsert(vec![doc(1, 1, "v1"), doc(2, 1, "v1"), doc(3, 1, "v1")]).unwrap();
+    for held in [false, true] {
+        let begin = if held { TalonEngine::sync_begin_held } else { TalonEngine::sync_begin };
+        let t = begin(&eng, FilterSpec::default()).unwrap();
+        eng.upsert(vec![doc(1, 1, "newer")]).unwrap();
+        eng.delete_batch_live(&[2]).unwrap();
+        eng.sync_put(&t, vec![doc(1, 1, "stale"), doc(2, 1, "stale"), doc(3, 1, "v2")]).unwrap();
+        eng.upsert(vec![doc(3, 1, "newest")]).unwrap();
+        eng.sync_commit(&t, false).unwrap();
+        assert_eq!(eng.get_doc(1).unwrap().title, "newer");
+        assert!(eng.get_doc(2).is_none());
+        assert_eq!(eng.get_doc(3).unwrap().title, "newest");
+    }
+}
+
+#[test]
+fn a_held_sync_changes_nothing_until_commit() {
+    let dir = TempDir::new("held");
+    let eng = TalonEngine::open_or_create(&dir.0, IndexSchema::default()).unwrap();
+    eng.upsert(vec![doc(1, 1, "old"), doc(2, 1, "old")]).unwrap();
+    let t = eng.sync_begin_held(FilterSpec::default()).unwrap();
+    eng.sync_put(&t, vec![doc(1, 1, "new"), doc(3, 1, "new")]).unwrap();
+    assert_eq!(eng.get_doc(1).unwrap().title, "old");
+    eng.sync_abort(&t).unwrap();
+    assert!(eng.get_doc(3).is_none());
+
+    let t = eng.sync_begin_held(FilterSpec::default()).unwrap();
+    eng.sync_put(&t, vec![doc(1, 1, "new"), doc(3, 1, "new")]).unwrap();
+    let r = eng.sync_commit(&t, false).unwrap();
+    assert_eq!((r.written, r.deleted), (2, 1));
+    assert_eq!(eng.get_doc(1).unwrap().title, "new");
+    assert!(eng.get_doc(2).is_none() && eng.get_doc(3).is_some());
+}
+
+#[test]
+fn a_scoped_sync_cannot_take_another_tenants_document() {
+    let dir = TempDir::new("takeover");
+    let eng = TalonEngine::open_or_create(&dir.0, IndexSchema::default()).unwrap();
+    eng.upsert(vec![doc(3, 8, "theirs")]).unwrap();
+    let t = eng.sync_begin(FilterSpec { tenant_id: Some(7), ..FilterSpec::default() }).unwrap();
+    let e = eng.sync_put(&t, vec![doc(4, 7, "mine"), doc(3, 7, "mine")]).unwrap_err();
+    assert!(e.to_string().contains("outside this sync's scope"), "{e}");
+    assert_eq!(eng.get_doc(3).unwrap().title, "theirs");
+    assert!(eng.get_doc(4).is_none(), "a refused batch writes nothing");
+}
+
+#[test]
+fn a_filter_name_cannot_mean_two_fields() {
+    let check = |fields: Value| {
+        serde_json::from_value::<IndexSchema>(json!({ "fields": fields })).unwrap().validate()
+    };
+    let e = check(json!({"tenant_id": "account_id", "category": "tenant_id"})).unwrap_err();
+    assert!(e.contains("already names another filter"), "{e}");
+    assert!(check(json!({"category": "statuses"})).is_err());
+    assert!(check(json!({"category": "status"})).is_ok());
+    assert!(check(json!({"code": "tenant_id", "title": "status"})).is_ok());
+}
+
+#[test]
+fn loose_values_do_not_change_a_plain_index() {
+    let dir = TempDir::new("plain_loose");
+    let eng = TalonEngine::open_or_create(&dir.0, IndexSchema::default()).unwrap();
+    upsert(&eng, &json!({"id": 1, "title": "t", "year": "2026-01-01"})).unwrap();
+    let d = eng.get_doc(1).unwrap();
+    assert_eq!((d.year, d.extra.as_str()), (2026, ""));
+    let f = eng.mapper().read_filter(json!({"year_min": "2020", "tenant_ids": ["7"]})).unwrap();
+    assert_eq!((f.year_min, f.tenant_ids), (Some(2020), Some(vec![7])));
+}

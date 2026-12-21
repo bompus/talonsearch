@@ -5,13 +5,14 @@ use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fs;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use talonsearch_cdc_common::{default_cdc_threads, Column, RowLayout, RowReader, TableMapping};
 use talonsearch_core::mapping::xxh64;
 use talonsearch_core::{DocInput, DocMapper, FilterSpec, SyncReport, TalonEngine};
 use talonsearch_mysql_cdc::wire::{self as mysql, MysqlReplConfig, SslMode};
 use talonsearch_mysql_cdc::MysqlCdcProcessor;
+use talonsearch_pg_cdc::pgoutput::parse_lsn;
 use talonsearch_pg_cdc::wire::{self as pg, PgReplConfig};
 use talonsearch_pg_cdc::CdcProcessor;
 
@@ -97,7 +98,7 @@ impl Database {
         on_row: impl FnMut(&[Column], Row) -> io::Result<()>,
     ) -> io::Result<()> {
         match self {
-            Self::Pg(c) => pg::query_rows(c, sql, on_row),
+            Self::Pg(c) => pg::query_rows(c, sql, false, on_row),
             Self::Mysql(c) => mysql::query_rows(c, sql, on_row),
         }
     }
@@ -109,6 +110,24 @@ impl Database {
             Ok(())
         })?;
         Ok(out)
+    }
+
+    /// Runs a statement that changes the database's replication setup.
+    fn setup(&self, sql: &str) -> io::Result<()> {
+        match self {
+            Self::Pg(c) => pg::query_rows(c, sql, true, |_, _| Ok(())),
+            Self::Mysql(_) => Err(fail("MySQL needs no setup statements")),
+        }
+    }
+
+    /// Identifies the server and database, without credentials.
+    pub(crate) fn identity(&self) -> String {
+        match self {
+            Self::Pg(c) => format!("pg://{}:{}/{}", c.host, c.port, c.database),
+            Self::Mysql(c) => {
+                format!("mysql://{}:{}/{}", c.host, c.port, c.database.as_deref().unwrap_or(""))
+            }
+        }
     }
 
     /// Splits `schema.table`, filling in the connection's default schema.
@@ -239,7 +258,13 @@ pub(crate) fn sync_index(
     eng: &TalonEngine,
     allow_empty: bool,
 ) -> io::Result<SyncReport> {
-    let id = eng.sync_begin(FilterSpec::default())?;
+    // The first fill has nothing to protect, so it writes as it reads. Later ones wait until the
+    // whole source has been read, so a failure leaves the last good copy in place.
+    let id = if is_empty(eng) {
+        eng.sync_begin(FilterSpec::default())?
+    } else {
+        eng.sync_begin_held(FilterSpec::default())?
+    };
     let run = || {
         let mut batch: Vec<DocInput> = Vec::new();
         db.read_docs(src, eng.mapper(), None, |d| {
@@ -277,7 +302,18 @@ fn table_entry(db: &Database, l: &LiveIndex) -> io::Result<(TableMapping, Arc<Ta
     Ok((m, Arc::clone(&l.engine)))
 }
 
-fn fill(db: &Database, l: &LiveIndex) -> io::Result<()> {
+/// Marks an index whose first fill has not finished, so an interrupted one is not taken for whole.
+fn filling_marker(data_dir: &Path, name: &str) -> PathBuf {
+    data_dir.join(format!(".{name}.filling"))
+}
+
+fn needs_fill(data_dir: &Path, l: &LiveIndex) -> bool {
+    is_empty(&l.engine) || filling_marker(data_dir, &l.name).exists()
+}
+
+fn fill(db: &Database, l: &LiveIndex, data_dir: &Path) -> io::Result<()> {
+    let marker = filling_marker(data_dir, &l.name);
+    fs::write(&marker, b"")?;
     let r = sync_index(db, &l.source, &l.engine, false)
         .map_err(|e| io::Error::new(e.kind(), format!("index `{}`: {e}", l.name)))?;
     eprintln!(
@@ -288,7 +324,7 @@ fn fill(db: &Database, l: &LiveIndex) -> io::Result<()> {
         r.unchanged,
         r.deleted
     );
-    Ok(())
+    fs::remove_file(&marker)
 }
 
 fn is_empty(e: &TalonEngine) -> bool {
@@ -299,12 +335,23 @@ fn is_empty(e: &TalonEngine) -> bool {
 /// `ready` runs once every index is filled.
 pub(crate) fn follow(
     mut db: Database,
+    group: &str,
     live: &[LiveIndex],
     data_dir: &Path,
     ready: impl FnOnce(),
 ) -> io::Result<()> {
     let first = live.first().ok_or_else(|| fail("no live tables"))?;
     let entries = live.iter().map(|l| table_entry(&db, l)).collect::<io::Result<Vec<_>>>()?;
+    for (i, (m, _)) in entries.iter().enumerate() {
+        if let Some(j) =
+            entries[..i].iter().position(|(o, _)| o.schema == m.schema && o.table == m.table)
+        {
+            return Err(fail(format!(
+                "indexes `{}` and `{}` both follow table {}; give one of them its own `slot`, or set `every` on it",
+                live[j].name, live[i].name, m.table
+            )));
+        }
+    }
     let tables: Vec<(String, String)> =
         entries.iter().map(|(m, _)| (m.schema.clone(), m.table.clone())).collect();
     if let Database::Pg(cfg) = &mut db {
@@ -314,27 +361,37 @@ pub(crate) fn follow(
         pg::validate_pg_ident(&cfg.slot, "slot")?;
         pg::validate_pg_ident(&cfg.publication, "publication")?;
     }
+    let key = format!("{:016x}", xxh64(group.as_bytes()));
     match &db {
         Database::Pg(cfg) => {
-            let ckpt = data_dir.join(format!(".pg-{}.checkpoint", cfg.slot));
+            // Named after the server too, since every server's slot has the same default name.
+            let ckpt = data_dir.join(format!(".pg-{key}.checkpoint"));
             prepare_publication(&db, &cfg.publication, &tables)?;
-            let slot = quote_literal(&cfg.slot);
-            let have_slot = !db
-                .rows(&format!("SELECT 1 FROM pg_replication_slots WHERE slot_name = {slot}"))?
-                .is_empty();
-            if !have_slot {
-                // Changes since the old slot was dropped are lost, so every index is filled again.
-                let _ = fs::remove_file(&ckpt);
-                db.rows(&format!("SELECT pg_create_logical_replication_slot({slot}, 'pgoutput')"))
-                    .map_err(|e| {
+            let saved = fs::read_to_string(&ckpt).ok().and_then(|t| parse_lsn(&t).ok());
+            let resume = match (pg::slot_position(cfg)?, saved) {
+                // The server is only ever told of positions already saved here. A slot further
+                // ahead is a new one under the old name, and changes before it are lost.
+                (Some(slot), Some(saved)) => slot <= saved,
+                (Some(_), None) => false,
+                (None, _) => {
+                    let sql = format!(
+                        "SELECT pg_create_logical_replication_slot({}, 'pgoutput')",
+                        quote_literal(&cfg.slot)
+                    );
+                    db.setup(&sql).map_err(|e| {
                         fail(format!(
-                            "cannot create replication slot {slot}: {e}. Live sync needs wal_level=logical and a role with REPLICATION; set `every` on the source to poll instead"
+                            "cannot create replication slot {}: {e}. Live sync needs wal_level=logical and a role with REPLICATION; set `every` on the source to poll instead",
+                            cfg.slot
                         ))
                     })?;
+                    false
+                }
+            };
+            if !resume && ckpt.exists() {
+                fs::remove_file(&ckpt)?;
             }
-            let resume = ckpt.exists();
-            for l in live.iter().filter(|l| !resume || is_empty(&l.engine)) {
-                fill(&db, l)?;
+            for l in live.iter().filter(|l| !resume || needs_fill(data_dir, l)) {
+                fill(&db, l, data_dir)?;
             }
             ready();
             let mut p = CdcProcessor::new_multi(entries, Some(ckpt))?;
@@ -343,17 +400,16 @@ pub(crate) fn follow(
         Database::Mysql(cfg) => {
             let mut cfg = cfg.clone();
             // Replicas of one server must differ in ID, so derive it from this data directory.
-            let seed = format!("{}:{}", data_dir.display(), std::process::id());
+            let seed = format!("{}:{group}:{}", data_dir.display(), std::process::id());
             cfg.server_id = 0x5400_0000 | (xxh64(seed.as_bytes()) as u32 & 0x00FF_FFFF);
-            let host = format!("{}:{}", cfg.host, cfg.port);
-            let ckpt = data_dir.join(format!(".mysql-{:016x}.checkpoint", xxh64(host.as_bytes())));
+            let ckpt = data_dir.join(format!(".mysql-{key}.checkpoint"));
             let mut ready = Some(ready);
             loop {
                 let resume = ckpt.exists();
                 // Read the position before the rows, so changes made meanwhile are replayed.
                 let start = if resume { None } else { Some(mysql::current_position(&cfg)?) };
-                for l in live.iter().filter(|l| !resume || is_empty(&l.engine)) {
-                    fill(&db, l)?;
+                for l in live.iter().filter(|l| !resume || needs_fill(data_dir, l)) {
+                    fill(&db, l, data_dir)?;
                 }
                 if let Some(pos) = start {
                     talonsearch_mysql_cdc::write_checkpoint_atomic(&ckpt, &pos)?;
@@ -408,8 +464,7 @@ fn prepare_publication(
         db.quote(publication),
         missing.join(", ")
     );
-    db.rows(&sql)
-        .map(|_| ())
+    db.setup(&sql)
         .map_err(|e| fail(format!("{e}. Run this as the table owner, then start again: {sql}")))
 }
 
@@ -418,6 +473,6 @@ pub(crate) fn group_key(src: &Source) -> io::Result<Option<String>> {
     if src.mode()? != Mode::Live {
         return Ok(None);
     }
-    let slot = src.slot.as_deref().unwrap_or("");
-    Ok(Some(format!("{}\n{slot}", src.resolved_url()?)))
+    let db = Database::connect_info(&src.resolved_url()?)?;
+    Ok(Some(format!("{}#{}", db.identity(), src.slot.as_deref().unwrap_or("talonsearch"))))
 }

@@ -382,13 +382,12 @@ function mergeFilter(base: FilterSpec, override?: FilterSpec | AnyDoc): FilterSp
   }
   const own: AnyDoc = {};
   for (const [key, value] of Object.entries(override)) {
-    if (ALLOWED_FILTER_KEYS.has(key)) {
-      continue;
-    }
     if (value === undefined || value === null) {
       throw new Error(`authorize() returned no value for filter field \`${key}\``);
     }
-    own[key] = value;
+    if (!ALLOWED_FILTER_KEYS.has(key)) {
+      own[key] = value;
+    }
   }
   const engine = override as FilterSpec;
   return {
@@ -468,7 +467,14 @@ function jsonResponse(
 function isFilterOverrideWrapper(
   value: Exclude<TalonAuthorizeResult, Response | undefined | void>,
 ): value is { filter?: FilterSpec | AnyDoc; limit?: number } {
-  return "filter" in value || "limit" in value;
+  const keys = Object.keys(value);
+  const wrapperKeys = keys.filter((k) => k === "filter" || k === "limit").length;
+  if (wrapperKeys > 0 && wrapperKeys < keys.length) {
+    throw new Error(
+      "authorize() mixed filter fields with `filter` or `limit`; return { filter: {...}, limit }",
+    );
+  }
+  return wrapperKeys > 0;
 }
 
 /**

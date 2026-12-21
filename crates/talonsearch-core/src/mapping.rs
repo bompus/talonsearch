@@ -8,7 +8,7 @@ use crate::doc::{DocInput, FilterSpec, SearchHit, SearchResponse};
 use crate::schema::{IdType, IndexSchema, UnknownFields};
 use rayon::prelude::*;
 use serde::ser::{SerializeMap, SerializeSeq};
-use serde::{Serialize, Serializer};
+use serde::{Deserialize, Serialize, Serializer};
 use serde_json::{Map, Value};
 use std::borrow::Cow;
 use std::sync::Arc;
@@ -75,6 +75,38 @@ impl SlotMap {
 
 /// A parsed document with the label used for it in errors.
 type LabeledDoc = (String, Map<String, Value>);
+
+/// A document named by a caller: the engine's ID and, on string-ID indexes, the original one.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(from = "u64")]
+pub struct DocRef {
+    pub id: u64,
+    pub key: String,
+}
+
+impl From<u64> for DocRef {
+    fn from(id: u64) -> Self {
+        Self { id, key: String::new() }
+    }
+}
+
+impl DocRef {
+    /// `false` when `doc` only shares this reference's hash.
+    pub fn names(&self, doc: &DocInput) -> bool {
+        self.key.is_empty() || doc.key == self.key
+    }
+}
+
+/// Filter keys that are not themselves fields.
+pub(crate) const FILTER_KEYS: [&str; 7] = [
+    "tenant_ids",
+    "statuses",
+    "exclude_statuses",
+    "categories",
+    "exclude_categories",
+    "year_min",
+    "year_max",
+];
 
 /// Reads and writes documents, filters and queries in the caller's field names.
 #[derive(Debug, Clone)]
@@ -384,12 +416,16 @@ impl DocMapper {
         self.parse_id(&Value::String(s.to_owned())).map(|(id, _)| id)
     }
 
+    pub fn parse_ref(&self, v: &Value) -> Result<DocRef, String> {
+        self.parse_id(v).map(|(id, key)| DocRef { id, key })
+    }
+
     /// Parses an array of IDs.
-    pub fn parse_ids(&self, v: &Value) -> Result<Vec<u64>, String> {
+    pub fn parse_ids(&self, v: &Value) -> Result<Vec<DocRef>, String> {
         let Value::Array(items) = v else {
             return Err(format!("expected an array of IDs, got {}", kind_of(v)));
         };
-        items.iter().map(|i| self.parse_id(i).map(|(id, _)| id)).collect()
+        items.iter().map(|i| self.parse_ref(i)).collect()
     }
 
     fn set_slot(doc: &mut DocInput, slot: Slot, name: &str, v: &Value) -> Result<(), String> {
@@ -438,7 +474,7 @@ impl DocMapper {
             if let Some(name) = m.single() {
                 if let Some(v) = src.get(name) {
                     Self::set_slot(&mut doc, m.slot, name, v)?;
-                    if m.slot == Slot::Year && iso_year(v).is_some() {
+                    if m.slot == Slot::Year && !self.plain && iso_year(v).is_some() {
                         extra.insert(name.to_owned(), v.clone());
                     }
                 }
@@ -476,7 +512,7 @@ impl DocMapper {
                 if let Some(v) = patch.get(name) {
                     Self::set_slot(doc, m.slot, name, v)?;
                     if m.slot == Slot::Year {
-                        if iso_year(v).is_some() {
+                        if !self.plain && iso_year(v).is_some() {
                             extra.insert(name.to_owned(), v.clone());
                         } else if !self.keeps(name) {
                             extra.remove(name);
@@ -665,15 +701,6 @@ impl DocMapper {
     }
 
     fn filter_entry(&self, out: &mut Map<String, Value>, k: &str, v: Value) -> Result<(), String> {
-        const ENGINE_KEYS: [&str; 7] = [
-            "tenant_ids",
-            "statuses",
-            "exclude_statuses",
-            "categories",
-            "exclude_categories",
-            "year_min",
-            "year_max",
-        ];
         let mut put = |key: &str, v: Value| match out.insert(key.to_owned(), v) {
             Some(_) => Err(format!("filter sets `{key}` twice (once through `{k}`)")),
             None => Ok(()),
@@ -682,10 +709,19 @@ impl DocMapper {
         let field = self
             .slots
             .iter()
-            .find(|m| m.slot.filterable() && m.sources[0] == k)
+            .find(|m| m.slot.filterable() && m.sources[0] == k && m.slot.name() == k)
+            .or_else(|| self.slots.iter().find(|m| m.slot.filterable() && m.sources[0] == k))
             .or_else(|| self.slots.iter().find(|m| m.slot.filterable() && m.slot.name() == k));
         let Some(m) = field else {
-            if ENGINE_KEYS.contains(&k) {
+            if FILTER_KEYS.contains(&k) {
+                // Query strings and loosely typed callers send numbers as text.
+                let v = match (k, v) {
+                    ("year_min" | "year_max", v) if !v.is_null() => year_of(k, &v)?.into(),
+                    ("tenant_ids", Value::Array(a)) => {
+                        a.iter().map(|t| u32_of(k, t)).collect::<Result<Vec<_>, _>>()?.into()
+                    }
+                    (_, v) => v,
+                };
                 return put(k, v);
             }
             let names: Vec<&str> = self
@@ -698,7 +734,7 @@ impl DocMapper {
             return Err(if known.contains(&k) {
                 format!("cannot filter on `{k}`; filterable fields are {}", names.join(", "))
             } else {
-                let hint = closest(k, names.iter().copied().chain(ENGINE_KEYS))
+                let hint = closest(k, names.iter().copied().chain(FILTER_KEYS))
                     .map_or_else(String::new, |c| format!("; did you mean `{c}`?"));
                 format!(
                     "unknown filter field `{k}`{hint} Filterable fields are {}",

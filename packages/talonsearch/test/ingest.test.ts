@@ -175,6 +175,20 @@ describe("mapped documents, update and sync", () => {
     expect(await http.upsert("stream", rows())).toBe(2);
   });
 
+  test("an ID called `get` and text year bounds work over HTTP", async () => {
+    await http.createIndex("odd", {
+      schema: { id_type: "string", fields: { year: "made" }, stored: ["price"] },
+    });
+    const odd = http.index<{ id: string; title: string; made?: string }, string>("odd");
+    await odd.upsert({ id: "get", title: "Mug", made: "2024-05-01" });
+    expect((await odd.getDoc("get"))?.title).toBe("Mug");
+    expect((await odd.update("get", { title: "Cup" })).count).toBe(1);
+    const r = await fetch(
+      `http://127.0.0.1:${PORT}/indexes/odd/search?q=cup&year_min=2024&year_max=2024`,
+    );
+    expect(((await r.json()) as { total_hits: number }).total_hits).toBe(1);
+  });
+
   test("raw HTTP: PUT replaces, PATCH updates, GET filters by mapped name", async () => {
     const base = `http://127.0.0.1:${PORT}/indexes/raw`;
     const call = async (method: string, route: string, body?: unknown) => {
@@ -222,5 +236,15 @@ describe("mapped documents, update and sync", () => {
     expect((await get("&tenant_id=8"))[0]).toBe(400);
     session = undefined;
     expect((await get(""))[0]).toBe(500);
+
+    // The engine's own names fail closed the same way, and a restriction beside `limit` is refused
+    // rather than dropped.
+    for (const decision of [{ tenant_id: undefined }, { tenant_id: 7, limit: 10 }]) {
+      const strict = createTalonHandler(
+        { client: http, index: "acl" },
+        { authorize: () => decision },
+      );
+      expect((await strict(new Request("http://x/?q=mug&tenant_id=8"))).status).toBe(500);
+    }
   });
 });
