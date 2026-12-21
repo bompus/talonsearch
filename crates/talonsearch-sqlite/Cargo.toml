@@ -1,0 +1,19 @@
+[package]
+name = "talonsearch-sqlite"
+description = "Zero-dependency loadable SQLite virtual-table extension (`USING talonsearch(...)`) backed by TalonSearch"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true
+
+[lib]
+name = "talonsearch_sqlite"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+serde_json.workspace = true
+talonsearch-core = { path = "../talonsearch-core" }

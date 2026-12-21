@@ -51,12 +51,15 @@ done
 case "$(uname -s)" in
   Darwin)
     LIB_NAME="libtalonsearch_ffi.dylib"
+    SQLITE_LIB_NAME="libtalonsearch_sqlite.dylib"
     ;;
   MINGW* | MSYS* | CYGWIN*)
     LIB_NAME="talonsearch_ffi.dll"
+    SQLITE_LIB_NAME="talonsearch_sqlite.dll"
     ;;
   *)
     LIB_NAME="libtalonsearch_ffi.so"
+    SQLITE_LIB_NAME="libtalonsearch_sqlite.so"
     ;;
 esac
 
@@ -88,6 +91,7 @@ if [[ "$MODE" == "check" ]]; then
     "$BIN_DIR/talonsearchd" \
     "$BIN_DIR/talonsearch-pg-cdc" \
     "$LIB_DIR/$LIB_NAME" \
+    "$LIB_DIR/$SQLITE_LIB_NAME" \
     "$CURRENT_LINK/sdk/dist/native.js" \
     "$BUILD_INFO"; do
     if [[ ! -e "$target_file" ]]; then
@@ -199,7 +203,8 @@ mkdir -p "$STAGE_DIR/bin" "$STAGE_DIR/lib" "$STAGE_DIR/sdk"
 cp -f "$REPO_ROOT/target/release/talonsearchd" "$STAGE_DIR/bin/talonsearchd"
 cp -f "$REPO_ROOT/target/release/talonsearch-pg-cdc" "$STAGE_DIR/bin/talonsearch-pg-cdc"
 cp -f "$REPO_ROOT/target/release/$LIB_NAME" "$STAGE_DIR/lib/$LIB_NAME"
-chmod 0755 "$STAGE_DIR/bin/talonsearchd" "$STAGE_DIR/bin/talonsearch-pg-cdc" "$STAGE_DIR/lib/$LIB_NAME"
+cp -f "$REPO_ROOT/target/release/$SQLITE_LIB_NAME" "$STAGE_DIR/lib/$SQLITE_LIB_NAME"
+chmod 0755 "$STAGE_DIR/bin/talonsearchd" "$STAGE_DIR/bin/talonsearch-pg-cdc" "$STAGE_DIR/lib/$LIB_NAME" "$STAGE_DIR/lib/$SQLITE_LIB_NAME"
 
 cp -R "$REPO_ROOT/packages/talonsearch/dist" "$STAGE_DIR/sdk/dist"
 cp -f "$REPO_ROOT/packages/talonsearch/package.json" "$STAGE_DIR/sdk/package.json"
@@ -249,6 +254,7 @@ atomic_symlink() {
 atomic_symlink "$CURRENT_LINK/bin/talonsearchd" "$BIN_DIR/talonsearchd"
 atomic_symlink "$CURRENT_LINK/bin/talonsearch-pg-cdc" "$BIN_DIR/talonsearch-pg-cdc"
 atomic_symlink "$CURRENT_LINK/lib/$LIB_NAME" "$LIB_DIR/$LIB_NAME"
+atomic_symlink "$CURRENT_LINK/lib/$SQLITE_LIB_NAME" "$LIB_DIR/$SQLITE_LIB_NAME"
 atomic_symlink "$CURRENT_LINK/build-info.json" "$SHARE_DIR/build-info.json"
 
 # Keep the active release plus 1 prior release (last 2 total) so in-flight consumers finish cleanly.

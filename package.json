@@ -14,6 +14,7 @@
     "test:node": "bun run build:pkg && bun scripts/ensure-native.mjs && node scripts/test-node-napi.mjs",
     "test:php": "bun scripts/ensure-native.mjs && php -d ffi.enable=true packages/php/tests/run.php",
     "test:python": "bun scripts/ensure-native.mjs && python3 -m unittest discover -s packages/python/tests -v",
+    "test:sqlite": "cargo build --release --locked -p talonsearch-sqlite && python3 scripts/test-sqlite-ext.py",
     "test:go": "cd packages/go && go test -v -race ./... && CGO_ENABLED=0 go build ./...",
     "bench:quick": "bun bench/run.ts --docs 50000",
     "bench:full": "bun bench/run.ts --docs 200000",

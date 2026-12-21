@@ -578,6 +578,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "talonsearch-sqlite"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "talonsearch-core",
+]
+
+[[package]]
 name = "talonsearchd"
 version = "0.1.0"
 dependencies = [
