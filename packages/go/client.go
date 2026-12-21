@@ -43,41 +43,62 @@ type Doc struct {
 
 // Schema configures stemming, infix n-grams, field weights, and query-time synonyms.
 type Schema struct {
-	Stemmer     string     `json:"stemmer,omitempty"`
-	MinInfixLen *uint8     `json:"min_infix_len,omitempty"`
-	WeightTitle float32    `json:"weight_title,omitempty"`
-	WeightCode  float32    `json:"weight_code,omitempty"`
-	WeightBody  float32    `json:"weight_body,omitempty"`
-	Synonyms    [][]string `json:"synonyms,omitempty"`
+	Stemmer           string     `json:"stemmer,omitempty"`
+	MinInfixLen       *uint8     `json:"min_infix_len,omitempty"`
+	WeightTitle       float32    `json:"weight_title,omitempty"`
+	WeightCode        float32    `json:"weight_code,omitempty"`
+	WeightBody        float32    `json:"weight_body,omitempty"`
+	DocstoreBlockSize uint16     `json:"docstore_block_size,omitempty"`
+	Synonyms          [][]string `json:"synonyms,omitempty"`
+}
+
+// FieldWeights overrides index-time per-field BM25F weights at query time.
+type FieldWeights struct {
+	Title float32 `json:"title"`
+	Code  float32 `json:"code"`
+	Body  float32 `json:"body"`
 }
 
 // FilterSpec narrows searches by tenant, status, category, and/or year range.
 type FilterSpec struct {
-	TenantID *uint32 `json:"tenant_id,omitempty"`
-	Status   string  `json:"status,omitempty"`
-	Category string  `json:"category,omitempty"`
-	YearMin  *uint32 `json:"year_min,omitempty"`
-	YearMax  *uint32 `json:"year_max,omitempty"`
+	TenantID          *uint32  `json:"tenant_id,omitempty"`
+	TenantIDs         []uint32 `json:"tenant_ids,omitempty"`
+	Status            string   `json:"status,omitempty"`
+	Statuses          []string `json:"statuses,omitempty"`
+	ExcludeStatuses   []string `json:"exclude_statuses,omitempty"`
+	Category          string   `json:"category,omitempty"`
+	Categories        []string `json:"categories,omitempty"`
+	ExcludeCategories []string `json:"exclude_categories,omitempty"`
+	YearMin           *uint32  `json:"year_min,omitempty"`
+	YearMax           *uint32  `json:"year_max,omitempty"`
 }
 
 // SearchOptions controls query ranking, filtering, pagination, snippets, and hydration.
 type SearchOptions struct {
-	Limit                int         `json:"limit,omitempty"`
-	Offset               int         `json:"offset,omitempty"`
-	Filter               *FilterSpec `json:"filter,omitempty"`
-	NeedExactTotal       bool        `json:"need_exact_total,omitempty"`
-	NeedFacets           bool        `json:"need_facets,omitempty"`
-	EnableProximityBoost *bool       `json:"enable_proximity_boost,omitempty"`
-	HighlightBody        bool        `json:"highlight_body,omitempty"`
-	IncludeDocs          bool        `json:"include_docs,omitempty"`
+	Limit                int           `json:"limit,omitempty"`
+	Offset               int           `json:"offset,omitempty"`
+	Filter               *FilterSpec   `json:"filter,omitempty"`
+	ExcludeTerms         []string      `json:"exclude_terms,omitempty"`
+	FieldWeights         *FieldWeights `json:"field_weights,omitempty"`
+	SortBy               string        `json:"sort_by,omitempty"`
+	NeedExactTotal       bool          `json:"need_exact_total,omitempty"`
+	NeedFacets           bool          `json:"need_facets,omitempty"`
+	EnableProximityBoost *bool         `json:"enable_proximity_boost,omitempty"`
+	HighlightBody        bool          `json:"highlight_body,omitempty"`
+	IncludeDocs          bool          `json:"include_docs,omitempty"`
+	HighlightPre         string        `json:"highlight_pre,omitempty"`
+	HighlightPost        string        `json:"highlight_post,omitempty"`
+	SnippetChars         int           `json:"snippet_chars,omitempty"`
+	Explain              bool          `json:"explain,omitempty"`
 }
 
 // SearchHit is one ranked result returned by Search or MultiSearch.
 type SearchHit struct {
-	ID      uint64  `json:"id"`
-	Score   float32 `json:"score"`
-	Snippet string  `json:"snippet,omitempty"`
-	Doc     *Doc    `json:"doc,omitempty"`
+	ID          uint64          `json:"id"`
+	Score       float32         `json:"score"`
+	Snippet     string          `json:"snippet,omitempty"`
+	Doc         *Doc            `json:"doc,omitempty"`
+	Explanation json.RawMessage `json:"explanation,omitempty"`
 }
 
 // SearchResponse is returned by Search and MultiSearch items.

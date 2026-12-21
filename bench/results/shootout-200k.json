@@ -10,13 +10,13 @@
     {
       "id": "talonsearch_embedded",
       "label": "TalonSearch (Embedded FFI)",
-      "version": "0.1.0 (segment-v2.1)",
+      "version": "0.1.0 (segment-v2.2)",
       "license": "MIT",
       "highlight": true,
       "caps": 10,
-      "buildSec": 0.275,
-      "indexDiskMB": 29.78,
-      "steadyRssMB": 54.7,
+      "buildSec": 0.254,
+      "indexDiskMB": 32.99,
+      "steadyRssMB": 52.2,
       "deterministic": true,
       "features": {
         "stemming": true,
@@ -29,28 +29,28 @@
         "pgCdc": true
       },
       "p50Ms": {
-        "Q1_common": 0.0013,
-        "Q2_stem": 0.0023,
-        "Q3_or": 0.0191,
-        "Q4_phrase": 0.0219,
-        "Q5_infix": 0.0052,
-        "Q6_rare": 0.0012,
-        "Q7_acl": 0.0035,
-        "Q8_fuzzy": 0.004,
-        "Q9_snippet": 0.0298,
-        "Q10_freshness": 0.0044
+        "Q1_common": 0.0023,
+        "Q2_stem": 0.0038,
+        "Q3_or": 0.016,
+        "Q4_phrase": 0.0196,
+        "Q5_infix": 0.0077,
+        "Q6_rare": 0.0016,
+        "Q7_acl": 0.0057,
+        "Q8_fuzzy": 0.0053,
+        "Q9_snippet": 0.0387,
+        "Q10_freshness": 0.0056
       }
     },
     {
       "id": "talonsearch_daemon",
       "label": "TalonSearch (Daemon HTTP/UDS)",
-      "version": "0.1.0 (segment-v2.1)",
+      "version": "0.1.0 (segment-v2.2)",
       "license": "MIT",
       "highlight": true,
       "caps": 10,
-      "buildSec": 0.275,
-      "indexDiskMB": 29.78,
-      "steadyRssMB": 38.2,
+      "buildSec": 0.254,
+      "indexDiskMB": 32.99,
+      "steadyRssMB": 36.3,
       "deterministic": true,
       "features": {
         "stemming": true,
@@ -63,16 +63,82 @@
         "pgCdc": true
       },
       "p50Ms": {
-        "Q1_common": 0.0169,
-        "Q2_stem": 0.0179,
-        "Q3_or": 0.04,
-        "Q4_phrase": 0.0426,
-        "Q5_infix": 0.0206,
-        "Q6_rare": 0.0168,
-        "Q7_acl": 0.0195,
-        "Q8_fuzzy": 0.0205,
-        "Q9_snippet": 0.0557,
-        "Q10_freshness": 0.058
+        "Q1_common": 0.0104,
+        "Q2_stem": 0.0104,
+        "Q3_or": 0.0186,
+        "Q4_phrase": 0.0222,
+        "Q5_infix": 0.0128,
+        "Q6_rare": 0.0086,
+        "Q7_acl": 0.0112,
+        "Q8_fuzzy": 0.0111,
+        "Q9_snippet": 0.0461,
+        "Q10_freshness": 0.0388
+      }
+    },
+    {
+      "id": "elasticsearch",
+      "label": "Elasticsearch",
+      "version": "9.6.0 (-Xms512m -Xmx1g)",
+      "license": "ELv2/AGPL",
+      "caps": 10,
+      "buildSec": 1.497,
+      "indexDiskMB": 47.15,
+      "steadyRssMB": 1488.0,
+      "deterministic": true,
+      "features": {
+        "stemming": true,
+        "phraseWithStem": true,
+        "infix": true,
+        "fuzzy": true,
+        "aclPushdown": true,
+        "snippets": true,
+        "liveSubMs": false,
+        "pgCdc": false
+      },
+      "p50Ms": {
+        "Q1_common": 2.535,
+        "Q2_stem": 2.301,
+        "Q3_or": 4.45,
+        "Q4_phrase": 2.671,
+        "Q5_infix": 3.139,
+        "Q6_rare": 1.135,
+        "Q7_acl": 2.859,
+        "Q8_fuzzy": 1.714,
+        "Q9_snippet": 3.704,
+        "Q10_freshness": 7.56
+      }
+    },
+    {
+      "id": "solr",
+      "label": "Apache Solr",
+      "version": "9.11.0 (-m 1g, uncached)",
+      "license": "Apache-2.0",
+      "caps": 10,
+      "buildSec": 4.353,
+      "indexDiskMB": 44.71,
+      "steadyRssMB": 1567.1,
+      "deterministic": true,
+      "features": {
+        "stemming": true,
+        "phraseWithStem": true,
+        "infix": true,
+        "fuzzy": true,
+        "aclPushdown": true,
+        "snippets": true,
+        "liveSubMs": false,
+        "pgCdc": false
+      },
+      "p50Ms": {
+        "Q1_common": 2.034,
+        "Q2_stem": 2.368,
+        "Q3_or": 7.585,
+        "Q4_phrase": 3.544,
+        "Q5_infix": 3.944,
+        "Q6_rare": 0.504,
+        "Q7_acl": 1.097,
+        "Q8_fuzzy": 0.815,
+        "Q9_snippet": 4.501,
+        "Q10_freshness": 6.991
       }
     },
     {

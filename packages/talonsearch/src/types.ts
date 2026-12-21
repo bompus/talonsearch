@@ -21,10 +21,32 @@ export interface DocInput {
   body?: string | null;
 }
 
+/** Supported Snowball stemmers (`"none"` disables stemming). */
+export type StemmerMode =
+  | "english"
+  | "none"
+  | "arabic"
+  | "danish"
+  | "dutch"
+  | "finnish"
+  | "french"
+  | "german"
+  | "greek"
+  | "hungarian"
+  | "italian"
+  | "norwegian"
+  | "portuguese"
+  | "romanian"
+  | "russian"
+  | "spanish"
+  | "swedish"
+  | "tamil"
+  | "turkish";
+
 /** Per-index schema persisted in `schema.json`. */
 export interface IndexSchema {
-  /** `"english"` enables Snowball English stemming; `"none"` keeps exact surface tokens. */
-  stemmer?: "english" | "none";
+  /** Snowball stemmer language (default `"english"`; `"none"` keeps exact surface tokens). */
+  stemmer?: StemmerMode;
   /** Minimum substring length (`2` or `3`) for `*infix*` lookups, or `null` to disable. */
   min_infix_len?: number | null;
   /** BM25F title boost weight (default `3.0`). */
@@ -33,21 +55,38 @@ export interface IndexSchema {
   weight_code?: number;
   /** BM25F body weight (default `1.0`). */
   weight_body?: number;
+  /** Docs compressed per Zstd docstore block (`4`, `8`, or `16`; default `8`). */
+  docstore_block_size?: 4 | 8 | 16;
   /** Bidirectional single-word synonym groups expanded at query time. */
   synonyms?: string[][];
 }
 
+/** Query-time per-field BM25F weights overriding index defaults. */
+export interface FieldWeights {
+  title?: number;
+  code?: number;
+  body?: number;
+}
+
+/** Sort order for search results. */
+export type SortBy = "relevance" | "year_desc" | "year_asc" | "id_asc" | "id_desc";
+
 /** Roaring-bitmap metadata filter pushed down before scoring. */
 export interface FilterSpec {
   tenant_id?: number;
+  tenant_ids?: number[];
   status?: string;
+  statuses?: string[];
+  exclude_statuses?: string[];
   category?: string;
+  categories?: string[];
+  exclude_categories?: string[];
   year_min?: number;
   year_max?: number;
 }
 
-/** Field scope restriction for term and infix queries. */
-export type FieldMask = "all" | "title_and_code";
+/** Field scope restriction for term, prefix, and infix queries. */
+export type FieldMask = "all" | "title_and_code" | "title" | "code" | "body";
 
 /** Tagged structured query discriminated by `kind`. */
 export type QueryKind =
@@ -58,20 +97,29 @@ export type QueryKind =
       field_mask?: FieldMask;
       highlight_body?: boolean;
     }
-  | { kind: "phrase"; terms: string[]; highlight_body?: boolean }
+  | { kind: "phrase"; terms: string[]; slop?: number; highlight_body?: boolean }
+  | { kind: "prefix"; prefix: string; field_mask?: FieldMask }
   | { kind: "infix"; needle: string; field_mask?: FieldMask }
-  | { kind: "fuzzy"; term: string; max_dist?: number };
+  | { kind: "fuzzy"; term: string; max_dist?: number }
+  | { kind: "match_all" };
 
 /** Structured search request accepted by `searchStructured` and `POST /indexes/:name/search`. */
 export interface SearchRequest {
   query: QueryKind;
   filter?: FilterSpec;
+  exclude_terms?: string[];
+  field_weights?: FieldWeights;
+  sort_by?: SortBy;
   limit?: number;
   offset?: number;
   need_exact_total?: boolean;
   need_facets?: boolean;
   enable_proximity_boost?: boolean;
   include_docs?: boolean;
+  highlight_pre?: string;
+  highlight_post?: string;
+  snippet_chars?: number;
+  explain?: boolean;
 }
 
 /** Options for string-parsed queries (`search(q, opts)`). */
@@ -79,11 +127,37 @@ export interface SimpleSearchOptions {
   limit?: number;
   offset?: number;
   filter?: FilterSpec;
+  exclude_terms?: string[];
+  field_weights?: FieldWeights;
+  sort_by?: SortBy;
   need_exact_total?: boolean;
   need_facets?: boolean;
   enable_proximity_boost?: boolean;
   highlight_body?: boolean;
   include_docs?: boolean;
+  highlight_pre?: string;
+  highlight_post?: string;
+  snippet_chars?: number;
+  explain?: boolean;
+}
+
+/** Per-term breakdown returned when `explain: true`. */
+export interface TermExplain {
+  term: string;
+  idf: number;
+  tf_title: number;
+  tf_code: number;
+  tf_body: number;
+  score: number;
+}
+
+/** Ranking explanation returned on each hit when `explain: true`. */
+export interface ScoreExplain {
+  total_score: number;
+  base_score: number;
+  proximity_or_phrase_boost: number;
+  matched_fields: string[];
+  terms: TermExplain[];
 }
 
 /** Single ranked search result hit. */
@@ -94,6 +168,8 @@ export interface SearchHit {
   snippet?: string;
   /** Populated when `include_docs: true` is requested. */
   doc?: DocInput;
+  /** Populated when `explain: true` is requested. */
+  explanation?: ScoreExplain;
 }
 
 /** Per-facet hit counts returned when `need_facets: true`. */

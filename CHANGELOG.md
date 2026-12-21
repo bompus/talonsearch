@@ -8,7 +8,7 @@ Initial release.
 
 ### Added
 
-- Core Rust search engine (`talonsearch-core`) with BM25F ranking, title-weighted proximity, exact phrases, infix substrings, fuzzy matching, Roaring ACL filters, facets, snippets, synonyms, pagination (`offset`, `include_docs`), single-writer locking, auto-flush, tiered compaction, and durable WAL updates.
+- Core Rust search engine (`talonsearch-core`) with BM25F ranking, index- and query-time field weights, title-weighted proximity, exact and slop phrases, prefix/infix/fuzzy matching, boolean exclusion, single-field scopes, Roaring IN/NOT-IN ACL filters, custom sorting, facets, customizable snippets, score explanations, 18 Snowball stemmers, synonyms, pagination (`offset`, `include_docs`), single-writer locking, auto-flush, tiered compaction, and durable WAL updates.
 - Shared-memory live reader mode (`open_read_only_live`) for zero-IPC reads alongside a single writer.
 - Multi-index HTTP/1.1 daemon (`talonsearchd`) over TCP and Unix sockets with search, parallel `/msearch` batching, bulk segment ingest, batch document fetch/delete, flush, compaction, and index stats.
 - Native C-ABI and zero-dependency Node-API library (`talonsearch-ffi`) serving both Bun (`bun:ffi`) and Node.js (`process.dlopen`) from one shared binary.

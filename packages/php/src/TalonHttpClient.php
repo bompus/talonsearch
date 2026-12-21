@@ -100,11 +100,18 @@ final class TalonHttpClient
                 'limit',
                 'offset',
                 'filter',
+                'exclude_terms',
+                'field_weights',
+                'sort_by',
                 'need_exact_total',
                 'need_facets',
                 'enable_proximity_boost',
                 'highlight_body',
                 'include_docs',
+                'highlight_pre',
+                'highlight_post',
+                'snippet_chars',
+                'explain',
             ] as $key
         ) {
             if (array_key_exists($key, $options) && $options[$key] !== null) {

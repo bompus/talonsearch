@@ -29,8 +29,8 @@ pub mod segment;
 pub mod shm;
 
 pub use crate::doc::{
-    DocInput, FacetCounts, FieldMask, FilterSpec, ParsedSearchRequest, QueryKind, SearchHit,
-    SearchRequest, SearchResponse,
+    DocInput, FacetCounts, FieldMask, FieldWeights, FilterSpec, ParsedSearchRequest, QueryKind,
+    ScoreExplain, SearchHit, SearchRequest, SearchResponse, SortBy, TermExplain,
 };
 pub use crate::schema::{IndexSchema, StemmerMode};
 pub use crate::segment::SegmentMeta;
@@ -148,6 +148,9 @@ fn aggregate_meta(segments: &[Arc<MmapSegment>], tombstones: &[SegmentTombstones
         avgdl_body: if raw_total > 0.0 { (sum_b / denom) as f32 } else { 40.0 },
         unique_stems,
         unique_surfaces,
+        docstore_block_size: segments
+            .first()
+            .map_or(segment::DOC_STORE_BLOCK_SIZE as u16, |s| s.meta.docstore_block_size),
     }
 }
 
@@ -1052,7 +1055,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("talon_core_v1_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
 
-        let docs = vec![
+        let docs = [
             DocInput {
                 id: 1,
                 tenant_id: 7,
@@ -1171,13 +1174,10 @@ mod tests {
                 field_mask: FieldMask::All,
                 highlight_body: false,
             },
-            filter: FilterSpec::default(),
             limit: 10,
-            offset: 0,
             need_exact_total: true,
-            need_facets: false,
             enable_proximity_boost: false,
-            include_docs: false,
+            ..SearchRequest::default()
         });
         assert_eq!(r_exact.total_hits, 1);
         assert_eq!(r_exact.hits[0].id, 10);
@@ -1267,16 +1267,14 @@ mod tests {
             filter: FilterSpec {
                 tenant_id: Some(3),
                 status: Some("active".into()),
-                category: None,
                 year_min: Some(2023),
-                year_max: None,
+                ..FilterSpec::default()
             },
             limit: 20,
-            offset: 0,
             need_exact_total: true,
             need_facets: true,
             enable_proximity_boost: false,
-            include_docs: false,
+            ..SearchRequest::default()
         };
         let r_acl = writer.search(&acl_req);
         assert_eq!(r_acl.total_hits, expected_acl);
@@ -1475,13 +1473,11 @@ mod tests {
                 field_mask: FieldMask::All,
                 highlight_body: false,
             },
-            filter: FilterSpec::default(),
             limit: 2,
             offset: 2,
             need_exact_total: true,
-            need_facets: false,
-            enable_proximity_boost: true,
             include_docs: true,
+            ..SearchRequest::default()
         });
         assert_eq!(page2.hits.len(), 2);
         assert!(page2.hits.iter().all(|h| h.doc.is_some()));
@@ -1671,9 +1667,8 @@ mod tests {
             q7_req.filter = FilterSpec {
                 tenant_id: Some(7),
                 status: Some("active".into()),
-                category: None,
                 year_min: Some(2023),
-                year_max: None,
+                ..FilterSpec::default()
             };
             q7_req.need_facets = true;
             let q7 = eng.search(&q7_req);
@@ -1694,15 +1689,12 @@ mod tests {
             let q9 = eng.search(&SearchRequest {
                 query: QueryKind::Phrase {
                     terms: vec!["registered".into(), "nurse".into()],
+                    slop: 0,
                     highlight_body: true,
                 },
-                filter: FilterSpec::default(),
                 limit: 5,
-                offset: 0,
                 need_exact_total: true,
-                need_facets: false,
-                enable_proximity_boost: true,
-                include_docs: false,
+                ..SearchRequest::default()
             });
             assert_eq!(q9.total_hits, 3, "{stage}: Q9 total");
             assert_eq!(ids(&q9)[0], 12, "{stage}: Q9 title phrase #1");
@@ -1814,15 +1806,12 @@ mod tests {
         let pr_res = eng.search(&SearchRequest {
             query: QueryKind::Phrase {
                 terms: vec!["pull".into(), "request".into()],
+                slop: 0,
                 highlight_body: true,
             },
-            filter: FilterSpec::default(),
             limit: 5,
-            offset: 0,
             need_exact_total: true,
-            need_facets: false,
-            enable_proximity_boost: true,
-            include_docs: false,
+            ..SearchRequest::default()
         });
         assert_eq!(pr_res.total_hits, 1);
         assert_eq!(pr_res.hits[0].id, 9001);
@@ -1837,13 +1826,10 @@ mod tests {
                 field_mask: FieldMask::All,
                 highlight_body: true,
             },
-            filter: FilterSpec::default(),
             limit: 5,
-            offset: 0,
             need_exact_total: true,
-            need_facets: false,
             enable_proximity_boost: false,
-            include_docs: false,
+            ..SearchRequest::default()
         });
         assert_eq!(code_res.total_hits, 1);
         assert_eq!(code_res.hits[0].id, 9002);
@@ -1978,6 +1964,173 @@ mod tests {
             post_fam.hits.iter().map(|h| h.id).collect::<Vec<_>>()
         );
 
+        drop(eng);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn competitor_parity_features_end_to_end() {
+        let dir =
+            std::env::temp_dir().join(format!("talon_core_parity_features_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let idx_dir = dir.join("en");
+
+        let docs = [
+            DocInput {
+                id: 1,
+                tenant_id: 1,
+                category: "policy".into(),
+                status: "active".into(),
+                year: 2026,
+                code: "POL-ALPHA".into(),
+                title: "Family Medical Policy".into(),
+                body: "Employees receive paid time off and general benefits.".into(),
+            },
+            DocInput {
+                id: 2,
+                tenant_id: 2,
+                category: "guide".into(),
+                status: "active".into(),
+                year: 2024,
+                code: "GDE-BETA".into(),
+                title: "Annual Leave Summary".into(),
+                body: "Family medical leave policy policy policy details for staff.".into(),
+            },
+            DocInput {
+                id: 3,
+                tenant_id: 3,
+                category: "memo".into(),
+                status: "draft".into(),
+                year: 2025,
+                code: "MEM-GAMMA".into(),
+                title: "Policy Draft Notice".into(),
+                body: "Family approved extended leave guidelines without overtime.".into(),
+            },
+            DocInput {
+                id: 4,
+                tenant_id: 1,
+                category: "archive".into(),
+                status: "archived".into(),
+                year: 2021,
+                code: "ARC-DELTA".into(),
+                title: "Legacy Policy".into(),
+                body: "Family overtime schedule and deprecated rules.".into(),
+            },
+        ];
+
+        let (eng, _) = TalonEngine::build_from_docs_with_schema(
+            &docs[..3],
+            &idx_dir,
+            IndexSchema::default(),
+            2,
+        )
+        .unwrap();
+        // Add doc 4 live into L0 to prove L0 + L1 parity for every new feature!
+        eng.upsert_live(docs[3].clone()).unwrap();
+
+        // 1. Query-time field_weights: body-heavy flips ranking over title-heavy!
+        let mut fw_title = parse_query("policy", 10);
+        fw_title.field_weights = Some(FieldWeights { title: 10.0, code: 0.0, body: 0.1 });
+        let r_t = eng.search(&fw_title);
+        assert!(r_t.hits[0].id == 1 || r_t.hits[0].id == 3 || r_t.hits[0].id == 4);
+
+        let mut fw_body_only = parse_query("policy", 10);
+        fw_body_only.field_weights = Some(FieldWeights { title: 0.0, code: 0.0, body: 5.0 });
+        let r_b = eng.search(&fw_body_only);
+        assert_eq!(r_b.hits.iter().map(|h| h.id).collect::<Vec<_>>(), vec![2]);
+
+        // 2. Prefix query (`pol*`) matches `policy` & `pol` across L1 + L0
+        let r_pfx = eng.search_parsed("pol*", 10);
+        assert_eq!(r_pfx.hits.len(), 4);
+
+        // 3. Boolean exclusion (`-term` and `NOT term`)
+        let r_not1 = eng.search_parsed("family -overtime", 10);
+        let not1_ids: Vec<u64> = r_not1.hits.iter().map(|h| h.id).collect();
+        assert!(not1_ids.contains(&1) && not1_ids.contains(&2));
+        assert!(!not1_ids.contains(&3) && !not1_ids.contains(&4));
+
+        let r_not2 = eng.search_parsed("policy NOT draft", 10);
+        assert!(!r_not2.hits.iter().any(|h| h.id == 3));
+
+        // 4. Single-field scoping (@title, @code, @body)
+        let r_ft = eng.search_parsed("@title policy", 10);
+        assert!(!r_ft.hits.iter().any(|h| h.id == 2), "doc 2 only has policy in body");
+        assert!(r_ft.hits.iter().any(|h| h.id == 1));
+        assert!(r_ft.hits.iter().any(|h| h.id == 4));
+
+        let r_fc = eng.search_parsed("@code alpha", 10);
+        assert_eq!(r_fc.hits.iter().map(|h| h.id).collect::<Vec<_>>(), vec![1]);
+
+        let r_fb = eng.search_parsed("@body policy", 10);
+        assert_eq!(r_fb.hits.iter().map(|h| h.id).collect::<Vec<_>>(), vec![2]);
+
+        // 5. Phrase slop ("family leave"~2 matches doc 2 ("family medical leave", slop 1) & doc 3 ("family approved extended leave", slop 2))
+        let r_exact_p = eng.search_parsed("\"family leave\"", 10);
+        assert!(r_exact_p.hits.is_empty());
+        let r_slop_1 = eng.search_parsed("\"family leave\"~1", 10);
+        assert_eq!(r_slop_1.hits.iter().map(|h| h.id).collect::<Vec<_>>(), vec![2]);
+        let r_slop_2 = eng.search_parsed("\"family leave\"~2", 10);
+        let slop2_ids: Vec<u64> = r_slop_2.hits.iter().map(|h| h.id).collect();
+        assert!(slop2_ids.contains(&2) && slop2_ids.contains(&3));
+
+        // 6. Richer filters (IN / NOT IN) + MatchAll (q="") + sort_by
+        let mut ma_req = parse_query("", 10);
+        ma_req.filter = FilterSpec {
+            tenant_ids: Some(vec![1, 2]),
+            exclude_statuses: Some(vec!["archived".into()]),
+            ..FilterSpec::default()
+        };
+        ma_req.sort_by = SortBy::YearDesc;
+        let r_ma = eng.search(&ma_req);
+        assert_eq!(r_ma.total_hits, 2);
+        assert_eq!(r_ma.hits.iter().map(|h| h.id).collect::<Vec<_>>(), vec![1, 2]);
+
+        ma_req.sort_by = SortBy::YearAsc;
+        let r_ma_asc = eng.search(&ma_req);
+        assert_eq!(r_ma_asc.hits.iter().map(|h| h.id).collect::<Vec<_>>(), vec![2, 1]);
+
+        let mut sort_all = parse_query("*", 10);
+        sort_all.sort_by = SortBy::IdDesc;
+        let r_id_desc = eng.search(&sort_all);
+        assert_eq!(r_id_desc.hits.iter().map(|h| h.id).collect::<Vec<_>>(), vec![4, 3, 2, 1]);
+
+        // 7. Custom snippet tags & explain: true
+        let mut exp_req = parse_query("family leave", 5);
+        exp_req.explain = true;
+        exp_req.highlight_pre = Some("<b>".into());
+        exp_req.highlight_post = Some("</b>".into());
+        exp_req.snippet_chars = Some(80);
+        if let QueryKind::Terms { ref mut highlight_body, .. } = exp_req.query {
+            *highlight_body = true;
+        }
+        let r_exp = eng.search(&exp_req);
+        assert!(!r_exp.hits.is_empty());
+        let h0 = &r_exp.hits[0];
+        let sn = h0.snippet.as_deref().unwrap_or("");
+        assert!(sn.contains("<b>") && sn.contains("</b>"), "custom tags missing: {sn:?}");
+        let ex = h0.explanation.as_ref().expect("explanation present");
+        assert_eq!(ex.terms.len(), 2);
+        assert!(ex.matched_fields.iter().any(|f| f == "title" || f == "body"));
+
+        // 8. Multi-language Snowball stemmer (Spanish: "trabajadores" / "trabajador")
+        let es_dir = dir.join("es");
+        let es_schema = IndexSchema { stemmer: StemmerMode::Spanish, ..IndexSchema::default() };
+        let (es_eng, _) = TalonEngine::build_from_docs_with_schema(
+            &[DocInput {
+                id: 100,
+                title: "Derechos de los trabajadores".into(),
+                body: "Protección laboral y licencias médicas.".into(),
+                ..DocInput::default()
+            }],
+            &es_dir,
+            es_schema,
+            1,
+        )
+        .unwrap();
+        let es_res = es_eng.search_parsed("trabajador", 5);
+        assert_eq!(es_res.hits.iter().map(|h| h.id).collect::<Vec<_>>(), vec![100]);
+
+        drop(es_eng);
         drop(eng);
         let _ = fs::remove_dir_all(&dir);
     }

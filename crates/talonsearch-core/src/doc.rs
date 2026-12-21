@@ -36,6 +36,48 @@ pub enum FieldMask {
     #[default]
     All,
     TitleAndCode,
+    Title,
+    Code,
+    Body,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SortBy {
+    #[default]
+    Relevance,
+    YearDesc,
+    YearAsc,
+    IdAsc,
+    IdDesc,
+}
+
+/// Optional query-time per-field BM25F weights overriding index-time defaults (Sphinx/ES-style).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FieldWeights {
+    #[serde(default = "default_fw_title")]
+    pub title: f32,
+    #[serde(default = "default_fw_code")]
+    pub code: f32,
+    #[serde(default = "default_fw_body")]
+    pub body: f32,
+}
+
+const fn default_fw_title() -> f32 {
+    3.0
+}
+const fn default_fw_code() -> f32 {
+    2.5
+}
+const fn default_fw_body() -> f32 {
+    1.0
+}
+
+impl Default for FieldWeights {
+    fn default() -> Self {
+        Self { title: 3.0, code: 2.5, body: 1.0 }
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -44,9 +86,19 @@ pub struct FilterSpec {
     #[serde(default)]
     pub tenant_id: Option<u32>,
     #[serde(default)]
+    pub tenant_ids: Option<Vec<u32>>,
+    #[serde(default)]
     pub status: Option<String>,
     #[serde(default)]
+    pub statuses: Option<Vec<String>>,
+    #[serde(default)]
+    pub exclude_statuses: Option<Vec<String>>,
+    #[serde(default)]
     pub category: Option<String>,
+    #[serde(default)]
+    pub categories: Option<Vec<String>>,
+    #[serde(default)]
+    pub exclude_categories: Option<Vec<String>>,
     #[serde(default)]
     pub year_min: Option<u32>,
     #[serde(default)]
@@ -57,8 +109,13 @@ impl FilterSpec {
     #[inline]
     pub fn is_empty(&self) -> bool {
         self.tenant_id.is_none()
+            && self.tenant_ids.is_none()
             && self.status.is_none()
+            && self.statuses.is_none()
+            && self.exclude_statuses.is_none()
             && self.category.is_none()
+            && self.categories.is_none()
+            && self.exclude_categories.is_none()
             && self.year_min.is_none()
             && self.year_max.is_none()
     }
@@ -79,7 +136,14 @@ pub enum QueryKind {
     Phrase {
         terms: Vec<String>,
         #[serde(default)]
+        slop: u32,
+        #[serde(default)]
         highlight_body: bool,
+    },
+    Prefix {
+        prefix: String,
+        #[serde(default)]
+        field_mask: FieldMask,
     },
     Infix {
         needle: String,
@@ -91,6 +155,7 @@ pub enum QueryKind {
         #[serde(default = "default_max_dist")]
         max_dist: u8,
     },
+    MatchAll,
 }
 
 const fn default_max_dist() -> u8 {
@@ -103,6 +168,12 @@ pub struct SearchRequest {
     pub query: QueryKind,
     #[serde(default)]
     pub filter: FilterSpec,
+    #[serde(default)]
+    pub exclude_terms: Vec<String>,
+    #[serde(default)]
+    pub field_weights: Option<FieldWeights>,
+    #[serde(default)]
+    pub sort_by: SortBy,
     #[serde(default = "default_limit")]
     pub limit: usize,
     #[serde(default)]
@@ -115,6 +186,14 @@ pub struct SearchRequest {
     pub enable_proximity_boost: bool,
     #[serde(default)]
     pub include_docs: bool,
+    #[serde(default)]
+    pub highlight_pre: Option<String>,
+    #[serde(default)]
+    pub highlight_post: Option<String>,
+    #[serde(default)]
+    pub snippet_chars: Option<usize>,
+    #[serde(default)]
+    pub explain: bool,
 }
 
 impl Default for SearchRequest {
@@ -127,12 +206,19 @@ impl Default for SearchRequest {
                 highlight_body: false,
             },
             filter: FilterSpec::default(),
+            exclude_terms: Vec::new(),
+            field_weights: None,
+            sort_by: SortBy::Relevance,
             limit: default_limit(),
             offset: 0,
             need_exact_total: false,
             need_facets: false,
             enable_proximity_boost: default_proximity_boost(),
             include_docs: false,
+            highlight_pre: None,
+            highlight_post: None,
+            snippet_chars: None,
+            explain: false,
         }
     }
 }
@@ -153,7 +239,7 @@ impl SearchRequest {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ParsedSearchRequest {
-    #[serde(alias = "q")]
+    #[serde(alias = "q", default)]
     pub query: String,
     #[serde(default = "default_limit")]
     pub limit: usize,
@@ -161,6 +247,12 @@ pub struct ParsedSearchRequest {
     pub offset: usize,
     #[serde(default)]
     pub filter: FilterSpec,
+    #[serde(default)]
+    pub exclude_terms: Vec<String>,
+    #[serde(default)]
+    pub field_weights: Option<FieldWeights>,
+    #[serde(default)]
+    pub sort_by: SortBy,
     #[serde(default)]
     pub need_exact_total: bool,
     #[serde(default)]
@@ -171,6 +263,14 @@ pub struct ParsedSearchRequest {
     pub highlight_body: bool,
     #[serde(default)]
     pub include_docs: bool,
+    #[serde(default)]
+    pub highlight_pre: Option<String>,
+    #[serde(default)]
+    pub highlight_post: Option<String>,
+    #[serde(default)]
+    pub snippet_chars: Option<usize>,
+    #[serde(default)]
+    pub explain: bool,
 }
 
 impl Default for ParsedSearchRequest {
@@ -180,11 +280,18 @@ impl Default for ParsedSearchRequest {
             limit: default_limit(),
             offset: 0,
             filter: FilterSpec::default(),
+            exclude_terms: Vec::new(),
+            field_weights: None,
+            sort_by: SortBy::Relevance,
             need_exact_total: false,
             need_facets: false,
             enable_proximity_boost: default_proximity_boost(),
             highlight_body: false,
             include_docs: false,
+            highlight_pre: None,
+            highlight_post: None,
+            snippet_chars: None,
+            explain: false,
         }
     }
 }
@@ -195,17 +302,32 @@ impl ParsedSearchRequest {
             crate::parser::parse_query(&self.query, self.limit.clamp(1, MAX_SEARCH_LIMIT));
         req.offset = self.offset.min(MAX_SEARCH_OFFSET);
         req.filter = self.filter;
+        for t in self.exclude_terms {
+            let low = t.trim().to_lowercase();
+            if !low.is_empty() && !req.exclude_terms.contains(&low) {
+                req.exclude_terms.push(low);
+            }
+        }
+        req.field_weights = self.field_weights;
+        req.sort_by = self.sort_by;
         req.need_exact_total = self.need_exact_total;
         req.need_facets = self.need_facets;
         req.enable_proximity_boost = self.enable_proximity_boost;
         req.include_docs = self.include_docs;
+        req.highlight_pre = self.highlight_pre;
+        req.highlight_post = self.highlight_post;
+        req.snippet_chars = self.snippet_chars;
+        req.explain = self.explain;
         if self.highlight_body {
             match &mut req.query {
                 QueryKind::Terms { highlight_body, .. }
                 | QueryKind::Phrase { highlight_body, .. } => {
                     *highlight_body = true;
                 }
-                QueryKind::Infix { .. } | QueryKind::Fuzzy { .. } => {}
+                QueryKind::Prefix { .. }
+                | QueryKind::Infix { .. }
+                | QueryKind::Fuzzy { .. }
+                | QueryKind::MatchAll => {}
             }
         }
         req
@@ -220,6 +342,25 @@ const fn default_proximity_boost() -> bool {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TermExplain {
+    pub term: String,
+    pub idf: f32,
+    pub tf_title: u32,
+    pub tf_code: u32,
+    pub tf_body: u32,
+    pub score: f32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ScoreExplain {
+    pub total_score: f32,
+    pub base_score: f32,
+    pub proximity_or_phrase_boost: f32,
+    pub matched_fields: Vec<String>,
+    pub terms: Vec<TermExplain>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SearchHit {
     pub id: u64,
     pub score: f32,
@@ -227,6 +368,8 @@ pub struct SearchHit {
     pub snippet: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub doc: Option<DocInput>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub explanation: Option<ScoreExplain>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

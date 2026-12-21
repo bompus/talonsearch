@@ -25,8 +25,8 @@ use std::time::Duration;
 #[cfg(unix)]
 use std::time::Instant;
 use talonsearch_core::doc::{
-    DocInput, FilterSpec, ParsedSearchRequest, QueryKind, SearchRequest, MAX_SEARCH_LIMIT,
-    MAX_SEARCH_OFFSET,
+    DocInput, FieldWeights, FilterSpec, ParsedSearchRequest, QueryKind, SearchRequest, SortBy,
+    MAX_SEARCH_LIMIT, MAX_SEARCH_OFFSET,
 };
 use talonsearch_core::schema::IndexSchema;
 use talonsearch_core::segment::SegmentMeta;
@@ -294,6 +294,12 @@ struct FlatSearchBody {
     #[serde(default)]
     filter: FilterSpec,
     #[serde(default)]
+    exclude_terms: Vec<String>,
+    #[serde(default)]
+    field_weights: Option<FieldWeights>,
+    #[serde(default)]
+    sort_by: SortBy,
+    #[serde(default)]
     need_exact_total: bool,
     #[serde(default)]
     need_facets: bool,
@@ -303,6 +309,14 @@ struct FlatSearchBody {
     highlight_body: bool,
     #[serde(default)]
     include_docs: bool,
+    #[serde(default)]
+    highlight_pre: Option<String>,
+    #[serde(default)]
+    highlight_post: Option<String>,
+    #[serde(default)]
+    snippet_chars: Option<usize>,
+    #[serde(default)]
+    explain: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -330,25 +344,35 @@ impl FlatSearchBody {
                     match &mut kind {
                         QueryKind::Terms { highlight_body, .. }
                         | QueryKind::Phrase { highlight_body, .. } => *highlight_body = true,
-                        QueryKind::Infix { .. } | QueryKind::Fuzzy { .. } => {}
+                        QueryKind::Prefix { .. }
+                        | QueryKind::Infix { .. }
+                        | QueryKind::Fuzzy { .. }
+                        | QueryKind::MatchAll => {}
                     }
                 }
                 return Ok(SearchRequest {
                     query: kind,
                     filter: self.filter,
+                    exclude_terms: self.exclude_terms,
+                    field_weights: self.field_weights,
+                    sort_by: self.sort_by,
                     limit,
                     offset,
                     need_exact_total: self.need_exact_total,
                     need_facets: self.need_facets,
                     enable_proximity_boost: self.enable_proximity_boost,
                     include_docs: self.include_docs,
+                    highlight_pre: self.highlight_pre,
+                    highlight_post: self.highlight_post,
+                    snippet_chars: self.snippet_chars,
+                    explain: self.explain,
                 });
             }
             (None, None) => None,
         };
         let Some(q) = text_q else {
             return Err(
-                "search body must include `\"q\": \"<query>\"` or `\"query\": { \"kind\": \"terms\"|\"phrase\"|\"infix\"|\"fuzzy\", ... }`"
+                "search body must include `\"q\": \"<query>\"` or `\"query\": { \"kind\": \"terms\"|\"phrase\"|\"prefix\"|\"infix\"|\"fuzzy\"|\"match_all\", ... }`"
                     .to_owned(),
             );
         };
@@ -357,11 +381,18 @@ impl FlatSearchBody {
             limit,
             offset,
             filter: self.filter,
+            exclude_terms: self.exclude_terms,
+            field_weights: self.field_weights,
+            sort_by: self.sort_by,
             need_exact_total: self.need_exact_total,
             need_facets: self.need_facets,
             enable_proximity_boost: self.enable_proximity_boost,
             highlight_body: self.highlight_body,
             include_docs: self.include_docs,
+            highlight_pre: self.highlight_pre,
+            highlight_post: self.highlight_post,
+            snippet_chars: self.snippet_chars,
+            explain: self.explain,
         }
         .into_search_request())
     }
@@ -430,11 +461,19 @@ fn parse_get_search_query(qs: &str) -> Result<SearchRequest, String> {
     let mut limit = 20usize;
     let mut offset = 0usize;
     let mut filter = FilterSpec::default();
+    let mut sort_by = SortBy::Relevance;
     let mut need_exact_total = false;
     let mut need_facets = false;
     let mut enable_proximity_boost = true;
     let mut highlight_body = false;
     let mut include_docs = false;
+    let mut explain = false;
+    let mut highlight_pre: Option<String> = None;
+    let mut highlight_post: Option<String> = None;
+    let mut snippet_chars: Option<usize> = None;
+    let mut w_title: Option<f32> = None;
+    let mut w_code: Option<f32> = None;
+    let mut w_body: Option<f32> = None;
 
     for pair in qs.split('&').filter(|s| !s.is_empty()) {
         let (raw_k, raw_v) = pair.split_once('=').unwrap_or((pair, ""));
@@ -469,6 +508,20 @@ fn parse_get_search_query(qs: &str) -> Result<SearchRequest, String> {
             "year_max" if !val.is_empty() => {
                 filter.year_max = Some(parse_u32_param("year_max", &val)?);
             }
+            "sort_by" if !val.is_empty() => {
+                sort_by = match val.as_str() {
+                    "relevance" => SortBy::Relevance,
+                    "year_desc" | "year:desc" => SortBy::YearDesc,
+                    "year_asc" | "year:asc" => SortBy::YearAsc,
+                    "id_asc" | "id:asc" => SortBy::IdAsc,
+                    "id_desc" | "id:desc" => SortBy::IdDesc,
+                    _ => {
+                        return Err(format!(
+                            "invalid `sort_by` query parameter {val:?}: expected relevance|year_desc|year_asc|id_asc|id_desc"
+                        ));
+                    }
+                };
+            }
             "exact_total" | "need_exact_total" if !val.is_empty() => {
                 need_exact_total = parse_bool_param(raw_k, &val)?;
             }
@@ -484,6 +537,49 @@ fn parse_get_search_query(qs: &str) -> Result<SearchRequest, String> {
             "include_docs" if !val.is_empty() => {
                 include_docs = parse_bool_param(raw_k, &val)?;
             }
+            "explain" if !val.is_empty() => {
+                explain = parse_bool_param(raw_k, &val)?;
+            }
+            "highlight_pre" if !val.is_empty() => highlight_pre = Some(val),
+            "highlight_post" if !val.is_empty() => highlight_post = Some(val),
+            "snippet_chars" if !val.is_empty() => {
+                snippet_chars = Some(val.parse::<usize>().map_err(|_| {
+                    format!("invalid `snippet_chars` query parameter {val:?}: expected unsigned integer")
+                })?);
+            }
+            "w_title" if !val.is_empty() => {
+                let parsed = val.parse::<f32>().map_err(|_| {
+                    format!("invalid `w_title` query parameter {val:?}: expected float")
+                })?;
+                if !parsed.is_finite() || parsed < 0.0 {
+                    return Err(format!(
+                        "invalid `w_title` query parameter {val:?}: expected finite non-negative float"
+                    ));
+                }
+                w_title = Some(parsed);
+            }
+            "w_code" if !val.is_empty() => {
+                let parsed = val.parse::<f32>().map_err(|_| {
+                    format!("invalid `w_code` query parameter {val:?}: expected float")
+                })?;
+                if !parsed.is_finite() || parsed < 0.0 {
+                    return Err(format!(
+                        "invalid `w_code` query parameter {val:?}: expected finite non-negative float"
+                    ));
+                }
+                w_code = Some(parsed);
+            }
+            "w_body" if !val.is_empty() => {
+                let parsed = val.parse::<f32>().map_err(|_| {
+                    format!("invalid `w_body` query parameter {val:?}: expected float")
+                })?;
+                if !parsed.is_finite() || parsed < 0.0 {
+                    return Err(format!(
+                        "invalid `w_body` query parameter {val:?}: expected finite non-negative float"
+                    ));
+                }
+                w_body = Some(parsed);
+            }
             "limit"
             | "offset"
             | "tenant_id"
@@ -491,6 +587,7 @@ fn parse_get_search_query(qs: &str) -> Result<SearchRequest, String> {
             | "category"
             | "year_min"
             | "year_max"
+            | "sort_by"
             | "exact_total"
             | "need_exact_total"
             | "facets"
@@ -499,28 +596,51 @@ fn parse_get_search_query(qs: &str) -> Result<SearchRequest, String> {
             | "enable_proximity_boost"
             | "highlight_body"
             | "snippets"
-            | "include_docs" => {}
+            | "include_docs"
+            | "explain"
+            | "highlight_pre"
+            | "highlight_post"
+            | "snippet_chars"
+            | "w_title"
+            | "w_code"
+            | "w_body" => {}
             other => {
                 return Err(format!(
-                    "unknown query parameter `{other}` (use tenant_id, status, category, year_min, year_max, limit, offset, exact_total, facets, proximity, highlight_body, include_docs)"
+                    "unknown query parameter `{other}` (use tenant_id, status, category, year_min, year_max, sort_by, limit, offset, exact_total, facets, proximity, highlight_body, highlight_pre, highlight_post, snippet_chars, include_docs, explain, w_title, w_code, w_body)"
                 ));
             }
         }
     }
-    let query_str = q.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()).ok_or_else(|| {
+    let query_str = q.map(|s| s.trim().to_owned()).ok_or_else(|| {
         "missing required query parameter `q` (example: GET /indexes/<name>/search?q=overtime&limit=20)"
             .to_owned()
     })?;
+    let field_weights = if w_title.is_some() || w_code.is_some() || w_body.is_some() {
+        Some(FieldWeights {
+            title: w_title.unwrap_or(3.0),
+            code: w_code.unwrap_or(2.5),
+            body: w_body.unwrap_or(1.0),
+        })
+    } else {
+        None
+    };
     Ok(ParsedSearchRequest {
         query: query_str,
         limit,
         offset,
         filter,
+        exclude_terms: Vec::new(),
+        field_weights,
+        sort_by,
         need_exact_total,
         need_facets,
         enable_proximity_boost,
         highlight_body,
         include_docs,
+        highlight_pre,
+        highlight_post,
+        snippet_chars,
+        explain,
     }
     .into_search_request())
 }
@@ -532,6 +652,50 @@ fn write_json_err(buf: &mut Vec<u8>, code: &str, msg: &str) {
     buf.extend_from_slice(b",\"error\":");
     let _ = serde_json::to_writer(&mut *buf, msg);
     buf.push(b'}');
+}
+
+#[inline]
+fn push_u64_ascii(out: &mut Vec<u8>, mut n: u64) {
+    let mut digits = [0u8; 20];
+    let mut p = digits.len();
+    loop {
+        p -= 1;
+        digits[p] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    out.extend_from_slice(&digits[p..]);
+}
+
+/// Fast zero-visitor JSON writer for plain `SearchResponse` (no snippets, docs, or facets —
+/// ~90% of search traffic); falls back to `serde_json::to_writer` when extra fields are present.
+#[inline]
+fn write_search_response_json(out: &mut Vec<u8>, resp: &talonsearch_core::SearchResponse) {
+    if resp.facets.is_some()
+        || resp
+            .hits
+            .iter()
+            .any(|h| h.snippet.is_some() || h.doc.is_some() || h.explanation.is_some())
+    {
+        let _ = serde_json::to_writer(&mut *out, resp);
+        return;
+    }
+    out.extend_from_slice(b"{\"hits\":[");
+    for (i, h) in resp.hits.iter().enumerate() {
+        if i > 0 {
+            out.push(b',');
+        }
+        out.extend_from_slice(b"{\"id\":");
+        push_u64_ascii(out, h.id);
+        out.extend_from_slice(b",\"score\":");
+        let _ = serde_json::to_writer(&mut *out, &h.score);
+        out.push(b'}');
+    }
+    out.extend_from_slice(b"],\"total_hits\":");
+    push_u64_ascii(out, resp.total_hits);
+    out.push(b'}');
 }
 
 fn write_http_response<W: Write>(
@@ -1469,7 +1633,7 @@ fn dispatch_http(
         }
         ("GET", Some("search"), None) => match parse_get_search_query(query_str) {
             Ok(req) => {
-                let _ = serde_json::to_writer(&mut *json_buf, &eng.search(&req));
+                write_search_response_json(json_buf, &eng.search(&req));
                 ("200 OK", None)
             }
             Err(msg) => {
@@ -1479,7 +1643,7 @@ fn dispatch_http(
         },
         ("POST", Some("search"), None) => match parse_http_search_body(body) {
             Ok(req) => {
-                let _ = serde_json::to_writer(&mut *json_buf, &eng.search(&req));
+                write_search_response_json(json_buf, &eng.search(&req));
                 ("200 OK", None)
             }
             Err(msg) => {

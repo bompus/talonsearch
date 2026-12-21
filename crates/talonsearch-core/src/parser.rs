@@ -1,50 +1,155 @@
 use crate::doc::{FieldMask, QueryKind, SearchRequest, MAX_SEARCH_LIMIT};
 
+fn parse_field_spec(spec: &str) -> FieldMask {
+    let mut has_title = false;
+    let mut has_code = false;
+    let mut has_body = false;
+    for part in spec.split([',', ' ']).filter(|s| !s.is_empty()) {
+        match part.to_ascii_lowercase().as_str() {
+            "title" => has_title = true,
+            "code" => has_code = true,
+            "body" => has_body = true,
+            _ => {}
+        }
+    }
+    match (has_title, has_code, has_body) {
+        (true, false, false) => FieldMask::Title,
+        (false, true, false) => FieldMask::Code,
+        (false, false, true) => FieldMask::Body,
+        (true, true, false) => FieldMask::TitleAndCode,
+        _ => FieldMask::All,
+    }
+}
+
 /// Parse a user/Sphinx-like query string into a structured `SearchRequest`.
 ///
 /// Supported syntax:
-/// - `@(title,code) ...` field scope prefix
-/// - `"exact phrase"` quoted phrase query
+/// - `@title ...`, `@code ...`, `@body ...`, `@(title,code) ...` field scope prefix
+/// - `""` or `*` match-all (filter/sort/facet only)
+/// - `"exact phrase"` and `"slop phrase"~3` quoted phrase queries
+/// - `prefix*` prefix wildcard query
 /// - `*infix*` substring wildcard query
-/// - `term~1` / `term~2` fuzzy edit-distance query
+/// - `term~1` / `term~2` / `~term` fuzzy edit-distance query
+/// - `-term` / `NOT term` boolean exclusion
 /// - `term1 OR term2` / `term1 | term2` boolean OR
 /// - `term1 AND term2` boolean AND (default for multi-term unquoted queries: OR with proximity boost)
 pub fn parse_query(input: &str, limit: usize) -> SearchRequest {
     let limit = limit.clamp(1, MAX_SEARCH_LIMIT);
     let mut rest = input.trim();
     let mut field_mask = FieldMask::All;
-    let make_req = |query: QueryKind, enable_proximity_boost: bool| SearchRequest {
-        query,
-        limit,
-        enable_proximity_boost,
-        ..SearchRequest::default()
+    let make_req = |query: QueryKind, exclude_terms: Vec<String>, enable_proximity_boost: bool| {
+        SearchRequest {
+            query,
+            exclude_terms,
+            limit,
+            enable_proximity_boost,
+            ..SearchRequest::default()
+        }
     };
+
+    if rest.is_empty() || rest == "*" {
+        return make_req(QueryKind::MatchAll, Vec::new(), false);
+    }
 
     if let Some(after_at) = rest.strip_prefix("@(") {
         if let Some(close) = after_at.find(')') {
-            let fields = after_at[..close].to_ascii_lowercase();
-            if (fields.contains("title") || fields.contains("code")) && !fields.contains("body") {
-                field_mask = FieldMask::TitleAndCode;
-            }
+            field_mask = parse_field_spec(&after_at[..close]);
             rest = after_at[close + 1..].trim();
+        }
+    } else if let Some(after_at) = rest.strip_prefix('@') {
+        let split_at = after_at.find(char::is_whitespace).unwrap_or(after_at.len());
+        let fname = &after_at[..split_at];
+        if matches!(
+            fname.to_ascii_lowercase().as_str(),
+            "title" | "code" | "body" | "title_and_code"
+        ) {
+            field_mask = if fname.eq_ignore_ascii_case("title_and_code") {
+                FieldMask::TitleAndCode
+            } else {
+                parse_field_spec(fname)
+            };
+            rest = after_at[split_at..].trim();
         }
     }
 
-    if rest.starts_with('"') && rest.ends_with('"') && rest.len() >= 2 {
-        let inner = &rest[1..rest.len() - 1];
-        if !inner.contains('"') {
-            let terms: Vec<String> = inner
-                .split(|c: char| !c.is_alphanumeric())
-                .filter(|s| !s.is_empty())
-                .map(str::to_lowercase)
-                .collect();
-            return make_req(QueryKind::Phrase { terms, highlight_body: false }, false);
+    if rest.is_empty() || rest == "*" {
+        return make_req(QueryKind::MatchAll, Vec::new(), false);
+    }
+
+    // Quoted phrase with optional `~slop` suffix and optional trailing `-term` / `NOT term`.
+    if let Some(after_open) = rest.strip_prefix('"') {
+        if let Some(close_idx) = after_open.find('"') {
+            let inner = &after_open[..close_idx];
+            let mut tail = after_open[close_idx + 1..].trim();
+            let mut slop = 0u32;
+            if let Some(after_tilde) = tail.strip_prefix('~') {
+                let end_num =
+                    after_tilde.find(|c: char| !c.is_ascii_digit()).unwrap_or(after_tilde.len());
+                if end_num > 0 {
+                    slop = after_tilde[..end_num].parse::<u32>().unwrap_or(0).min(32);
+                    tail = after_tilde[end_num..].trim();
+                }
+            }
+            let mut exclude_terms = Vec::new();
+            let mut tail_ok = true;
+            let mut expect_not = false;
+            for tok in tail.split_whitespace() {
+                if tok == "NOT" {
+                    expect_not = true;
+                } else if expect_not {
+                    expect_not = false;
+                    let clean: String = tok
+                        .chars()
+                        .filter(|c| c.is_alphanumeric())
+                        .flat_map(char::to_lowercase)
+                        .collect();
+                    if !clean.is_empty() {
+                        exclude_terms.push(clean);
+                    }
+                } else if let Some(ex) = tok.strip_prefix('-') {
+                    let clean: String = ex
+                        .chars()
+                        .filter(|c| c.is_alphanumeric())
+                        .flat_map(char::to_lowercase)
+                        .collect();
+                    if !clean.is_empty() {
+                        exclude_terms.push(clean);
+                    }
+                } else {
+                    tail_ok = false;
+                    break;
+                }
+            }
+            if tail_ok {
+                let terms: Vec<String> = inner
+                    .split(|c: char| !c.is_alphanumeric())
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_lowercase)
+                    .collect();
+                return make_req(
+                    QueryKind::Phrase { terms, slop, highlight_body: false },
+                    exclude_terms,
+                    false,
+                );
+            }
         }
     }
 
     if rest.starts_with('*') && rest.ends_with('*') && rest.len() >= 4 && !rest.contains(' ') {
         let needle = rest[1..rest.len() - 1].to_lowercase();
-        return make_req(QueryKind::Infix { needle, field_mask }, false);
+        return make_req(QueryKind::Infix { needle, field_mask }, Vec::new(), false);
+    }
+
+    if !rest.contains(' ')
+        && !rest.starts_with('*')
+        && !rest.starts_with('-')
+        && rest.ends_with('*')
+        && rest.len() >= 2
+    {
+        let pfx = rest[..rest.len() - 1].to_lowercase();
+        if !pfx.is_empty() && pfx.chars().all(char::is_alphanumeric) {
+            return make_req(QueryKind::Prefix { prefix: pfx, field_mask }, Vec::new(), false);
+        }
     }
 
     if !rest.contains(' ') {
@@ -52,6 +157,7 @@ pub fn parse_query(input: &str, limit: usize) -> SearchRequest {
             if !word.is_empty() && !word.contains('~') {
                 return make_req(
                     QueryKind::Fuzzy { term: word.to_lowercase(), max_dist: 1 },
+                    Vec::new(),
                     false,
                 );
             }
@@ -59,22 +165,53 @@ pub fn parse_query(input: &str, limit: usize) -> SearchRequest {
         if let Some((word, dist_str)) = rest.split_once('~') {
             if !word.is_empty() {
                 let max_dist = dist_str.parse::<u8>().unwrap_or(1).clamp(1, 2);
-                return make_req(QueryKind::Fuzzy { term: word.to_lowercase(), max_dist }, false);
+                return make_req(
+                    QueryKind::Fuzzy { term: word.to_lowercase(), max_dist },
+                    Vec::new(),
+                    false,
+                );
             }
         }
     }
 
     let mut require_all = false;
     let mut explicit_or = false;
+    let mut expect_not = false;
     let mut terms = Vec::new();
+    let mut exclude_terms = Vec::new();
     for raw_tok in rest.split_whitespace() {
         if raw_tok == "OR" || raw_tok == "|" {
             explicit_or = true;
+            expect_not = false;
             continue;
         }
         if raw_tok == "AND" {
             require_all = true;
+            expect_not = false;
             continue;
+        }
+        if raw_tok == "NOT" {
+            expect_not = true;
+            continue;
+        }
+        if expect_not {
+            expect_not = false;
+            for part in raw_tok.split(|c: char| !c.is_alphanumeric()) {
+                if !part.is_empty() {
+                    exclude_terms.push(part.to_lowercase());
+                }
+            }
+            continue;
+        }
+        if let Some(ex) = raw_tok.strip_prefix('-') {
+            if !ex.is_empty() {
+                for part in ex.split(|c: char| !c.is_alphanumeric()) {
+                    if !part.is_empty() {
+                        exclude_terms.push(part.to_lowercase());
+                    }
+                }
+                continue;
+            }
         }
         for sub in raw_tok.split('|') {
             for part in sub.split(|c: char| !c.is_alphanumeric()) {
@@ -91,5 +228,13 @@ pub fn parse_query(input: &str, limit: usize) -> SearchRequest {
         require_all = false;
     }
 
-    make_req(QueryKind::Terms { terms, require_all, field_mask, highlight_body: false }, true)
+    if terms.is_empty() && !exclude_terms.is_empty() {
+        return make_req(QueryKind::MatchAll, exclude_terms, false);
+    }
+
+    make_req(
+        QueryKind::Terms { terms, require_all, field_mask, highlight_body: false },
+        exclude_terms,
+        true,
+    )
 }

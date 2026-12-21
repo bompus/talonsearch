@@ -83,6 +83,36 @@ describe("TalonSearch conformance suite", () => {
         });
         expect(acl.total_hits).toBe(2);
         expect(acl.facets?.statuses).toEqual([["active", 2]]);
+
+        // Query-time field_weights, prefix, exclusion, single-field scope, phrase slop, IN/NOT-IN, sort_by, custom snippets, explain
+        const pfx = eng.search("reimb*");
+        expect(pfx.hits[0]?.id).toBe(3);
+
+        const excl = eng.search("leave -military");
+        expect(excl.hits.map((h) => h.id)).toEqual([2]);
+
+        const fieldCode = eng.search("@code mcqueen");
+        expect(fieldCode.hits.map((h) => h.id)).toEqual([3]);
+
+        const slop = eng.search('"family leave"~1');
+        expect(slop.hits.map((h) => h.id)).toContain(1);
+
+        const bodyHeavy = eng.search("leave", {
+          field_weights: { title: 0, code: 0, body: 10 },
+          explain: true,
+          highlight_body: true,
+          highlight_pre: "[[",
+          highlight_post: "]]",
+        });
+        expect(bodyHeavy.hits.length).toBeGreaterThan(0);
+        expect(bodyHeavy.hits[0]?.snippet).toContain("[[");
+        expect(bodyHeavy.hits[0]?.explanation?.terms.length).toBe(1);
+
+        const sortedAll = eng.search("", {
+          filter: { tenant_ids: [3, 7], exclude_statuses: ["archived"] },
+          sort_by: "id_desc",
+        });
+        expect(sortedAll.hits.map((h) => h.id)).toEqual([2, 1]);
       } finally {
         eng.close();
       }

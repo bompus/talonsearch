@@ -1,4 +1,4 @@
-use crate::codec::{read_varint, write_varint};
+use crate::codec::{read_varint, write_varint, BLOCK_LEN, TF_SAT_LUT};
 use rayon::prelude::*;
 use rustc_hash::{FxBuildHasher, FxHashMap};
 use std::cmp::Ordering;
@@ -8,50 +8,102 @@ use std::sync::OnceLock;
 pub const FC_BLOCK: usize = 32;
 const DICT_ZSTD_LEVEL: i32 = 3;
 
-/// Compact on-disk & in-memory term metadata (32 bytes packed, holding contiguous `positions_offset`).
+/// Compact on-disk & in-memory term metadata (16 bytes packed — 50% lower `TermDict` RAM).
+///
+/// Bit layout of `len_and_qtf`:
+/// - Bit 31 (`PULSED_BIT`): `1` for singleton pulsed terms (`df == 1`, `pos_len == 1`); low bits
+///   store `packed_tf`, `postings_offset` stores `doc_id`, `positions_offset` stores `first_pos`.
+/// - Bit 31 == `0`: non-pulsed term; bits `25..31` store `max_q6` (`0..=63`) and bits `0..25`
+///   store `postings_len` (up to 32 MiB per term inside a wave-bounded segment).
 #[derive(Debug, Clone, Copy)]
 pub struct TermMeta {
     pub df: u32,
-    pub postings_offset: u64,
-    pub positions_offset: u64,
-    pub postings_len: u32,
-    pub block_count: u32,
-    pub max_score: f32,
+    pub postings_offset: u32,
+    pub positions_offset: u32,
+    pub len_and_qtf: u32,
 }
 
 impl TermMeta {
-    pub const BYTES: usize = 32;
+    pub const BYTES: usize = 16;
+    const PULSED_BIT: u32 = 1 << 31;
+    const MAX_Q6_SHIFT: u32 = 25;
+    pub const MAX_POSTINGS_LEN: u32 = (1 << 25) - 1;
 
     #[inline]
-    pub fn is_pulsed(&self) -> bool {
-        self.df == 1 && self.block_count == 0
-    }
-
-    #[inline]
-    pub fn new_pulsed(doc_id: u32, packed_tf: u32, first_pos: u32, max_score: f32) -> Self {
+    pub fn new(
+        df: u32,
+        postings_offset: u32,
+        positions_offset: u32,
+        postings_len: u32,
+        max_q6: u8,
+    ) -> Self {
+        debug_assert!(postings_len <= Self::MAX_POSTINGS_LEN);
+        let q6 = u32::from(max_q6.min(63));
         Self {
-            df: 1,
-            postings_offset: u64::from(doc_id) | (u64::from(packed_tf) << 32),
-            positions_offset: 0,
-            postings_len: first_pos,
-            block_count: 0,
-            max_score,
+            df,
+            postings_offset,
+            positions_offset,
+            len_and_qtf: (q6 << Self::MAX_Q6_SHIFT) | (postings_len & Self::MAX_POSTINGS_LEN),
         }
     }
 
     #[inline]
+    pub fn is_pulsed(&self) -> bool {
+        (self.len_and_qtf & Self::PULSED_BIT) != 0
+    }
+
+    #[inline]
+    pub fn new_pulsed(doc_id: u32, packed_tf: u32, first_pos: u32) -> Self {
+        Self {
+            df: 1,
+            postings_offset: doc_id,
+            positions_offset: first_pos,
+            len_and_qtf: Self::PULSED_BIT | (packed_tf & !Self::PULSED_BIT),
+        }
+    }
+
+    #[inline]
+    pub fn postings_len(&self) -> u32 {
+        debug_assert!(!self.is_pulsed());
+        self.len_and_qtf & Self::MAX_POSTINGS_LEN
+    }
+
+    #[inline]
+    pub fn block_count(&self) -> u32 {
+        if self.is_pulsed() {
+            0
+        } else {
+            self.df.div_ceil(BLOCK_LEN as u32)
+        }
+    }
+
+    #[inline]
+    pub fn max_q6(&self) -> u8 {
+        if self.is_pulsed() {
+            ((self.pulsed_tf() >> 2) as u8).min(63)
+        } else {
+            ((self.len_and_qtf >> Self::MAX_Q6_SHIFT) & 63) as u8
+        }
+    }
+
+    #[inline]
+    pub fn max_score(&self, term_idf: f32) -> f32 {
+        term_idf * TF_SAT_LUT[self.max_q6() as usize]
+    }
+
+    #[inline]
     pub fn pulsed_doc(&self) -> u32 {
-        self.postings_offset as u32
+        self.postings_offset
     }
 
     #[inline]
     pub fn pulsed_tf(&self) -> u32 {
-        (self.postings_offset >> 32) as u32
+        self.len_and_qtf & !Self::PULSED_BIT
     }
 
     #[inline]
     pub fn pulsed_pos(&self) -> u32 {
-        self.postings_len
+        self.positions_offset
     }
 
     #[inline]
@@ -59,20 +111,16 @@ impl TermMeta {
         out.extend_from_slice(&self.df.to_le_bytes());
         out.extend_from_slice(&self.postings_offset.to_le_bytes());
         out.extend_from_slice(&self.positions_offset.to_le_bytes());
-        out.extend_from_slice(&self.postings_len.to_le_bytes());
-        out.extend_from_slice(&self.block_count.to_le_bytes());
-        out.extend_from_slice(&self.max_score.to_le_bytes());
+        out.extend_from_slice(&self.len_and_qtf.to_le_bytes());
     }
 
     #[inline]
     pub fn read_from(b: &[u8]) -> Self {
         Self {
             df: u32::from_le_bytes(b[0..4].try_into().unwrap()),
-            postings_offset: u64::from_le_bytes(b[4..12].try_into().unwrap()),
-            positions_offset: u64::from_le_bytes(b[12..20].try_into().unwrap()),
-            postings_len: u32::from_le_bytes(b[20..24].try_into().unwrap()),
-            block_count: u32::from_le_bytes(b[24..28].try_into().unwrap()),
-            max_score: f32::from_le_bytes(b[28..32].try_into().unwrap()),
+            postings_offset: u32::from_le_bytes(b[4..8].try_into().unwrap()),
+            positions_offset: u32::from_le_bytes(b[8..12].try_into().unwrap()),
+            len_and_qtf: u32::from_le_bytes(b[12..16].try_into().unwrap()),
         }
     }
 }
@@ -514,6 +562,82 @@ impl FrontCodedStrings {
         }
     }
 
+    /// Collects up to `max_ids` sorted string IDs whose key starts with `prefix` in O(log B + M).
+    pub fn collect_prefix_ids(&self, prefix: &[u8], max_ids: usize, out: &mut Vec<u32>) {
+        out.clear();
+        let nb = self.num_blocks();
+        if nb == 0 || prefix.is_empty() || max_ids == 0 {
+            return;
+        }
+        let pfx_u64 = pack_prefix_u64(prefix);
+        let b = prefix[0] as usize;
+        let (s, e) = self.first_byte_blocks[b];
+        if s >= e {
+            return;
+        }
+        let mut lo = s as usize;
+        let mut hi = e as usize;
+        while lo < hi {
+            let mid = lo + ((hi - lo) >> 1);
+            let ord = match self.first_key_u64[mid].cmp(&pfx_u64) {
+                Ordering::Equal => self.first_key(mid).cmp(prefix),
+                other => other,
+            };
+            if ord == Ordering::Less {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        let start_blk = lo.saturating_sub(1).max(s as usize);
+        let mut stack_buf = [0u8; 256];
+        let mut heap_buf: Vec<u8> = Vec::new();
+        for blk in start_blk..e as usize {
+            let base_id = blk * FC_BLOCK;
+            let blk_cnt = (self.count as usize - base_id).min(FC_BLOCK);
+            let mut c = self.block_offsets[blk] as usize;
+            let len0 = read_varint(&self.data, &mut c) as usize;
+            let mut use_heap = len0 > stack_buf.len();
+            if use_heap {
+                heap_buf.clear();
+                heap_buf.extend_from_slice(&self.data[c..c + len0]);
+            } else {
+                stack_buf[..len0].copy_from_slice(&self.data[c..c + len0]);
+            }
+            c += len0;
+            let mut cur_len = len0;
+            for slot in 0..blk_cnt {
+                if slot > 0 {
+                    let shared = read_varint(&self.data, &mut c) as usize;
+                    let slen = read_varint(&self.data, &mut c) as usize;
+                    let full_len = shared + slen;
+                    if !use_heap && full_len <= stack_buf.len() {
+                        stack_buf[shared..full_len].copy_from_slice(&self.data[c..c + slen]);
+                    } else {
+                        if !use_heap {
+                            heap_buf.clear();
+                            heap_buf.extend_from_slice(&stack_buf[..cur_len]);
+                            use_heap = true;
+                        }
+                        heap_buf.truncate(shared);
+                        heap_buf.extend_from_slice(&self.data[c..c + slen]);
+                    }
+                    cur_len = full_len;
+                    c += slen;
+                }
+                let bytes = if use_heap { heap_buf.as_slice() } else { &stack_buf[..cur_len] };
+                if bytes.starts_with(prefix) {
+                    out.push((base_id + slot) as u32);
+                    if out.len() >= max_ids {
+                        return;
+                    }
+                } else if bytes > prefix {
+                    return;
+                }
+            }
+        }
+    }
+
     /// Returns the half-open block range `[lo, hi)` that may contain keys starting with `first_byte`.
     #[inline]
     pub fn block_range_for_first_byte(&self, first_byte: u8) -> (usize, usize) {
@@ -588,7 +712,7 @@ impl BodyBlockTrigrams {
     }
 }
 
-const TERM_DICT_MAGIC: u32 = 0x544C_4E34;
+const TERM_DICT_MAGIC: u32 = 0x544C_4E35;
 const INFIX_DICT_MAGIC: u32 = 0x544C_4935;
 
 fn write_fc(buf: &mut Vec<u8>, fc: &FrontCodedStrings) {
@@ -649,6 +773,8 @@ fn read_fc_stream<R: Read>(r: &mut R) -> io::Result<FrontCodedStrings> {
 pub struct TermDict {
     pub terms: FrontCodedStrings,
     pub term_metas: Vec<TermMeta>,
+    /// Sorted `(tid, title_meta)` pairs for non-pulsed terms occurring in `title` (`title_postings.bin`).
+    pub title_metas: Vec<(u32, TermMeta)>,
 }
 
 /// Surface forms and delta-varint n-gram infix index loaded lazily on first infix/fuzzy query (`infix.zst`).
@@ -670,6 +796,7 @@ pub struct InfixDict {
 /// in parallel without allocating a global `stem -> tid` HashMap, `gram_map`, or query-time block indexes.
 pub fn build_dicts(
     sorted_terms: &[(String, TermMeta)],
+    sorted_title_terms: &[(String, TermMeta)],
     sorted_surfaces: &[(String, Option<String>, bool)],
     min_infix_len: Option<u8>,
 ) -> (TermDict, InfixDict) {
@@ -679,11 +806,22 @@ pub fn build_dicts(
         for (_, m) in sorted_terms {
             term_metas.push(*m);
         }
+        let mut title_metas = Vec::with_capacity(sorted_title_terms.len());
+        let mut cur = 0usize;
+        for (tname, tmeta) in sorted_title_terms {
+            while cur < num_terms && sorted_terms[cur].0.as_str() < tname.as_str() {
+                cur += 1;
+            }
+            if cur < num_terms && sorted_terms[cur].0.as_str() == tname.as_str() {
+                title_metas.push((cur as u32, *tmeta));
+                cur += 1;
+            }
+        }
         let terms = FrontCodedStrings::build_from_sorted_for_serialize(
             sorted_terms.iter().map(|(s, _)| s.as_str()),
             num_terms,
         );
-        TermDict { terms, term_metas }
+        TermDict { terms, term_metas, title_metas }
     };
 
     let build_infix = || {
@@ -825,16 +963,31 @@ impl TermDict {
         Some((tid, self.term_metas[tid as usize]))
     }
 
+    #[inline]
+    pub fn lookup_title_meta(&self, tid: u32) -> Option<TermMeta> {
+        self.title_metas
+            .binary_search_by_key(&tid, |&(id, _)| id)
+            .ok()
+            .map(|i| self.title_metas[i].1)
+    }
+
     pub fn serialize_zstd(&self) -> io::Result<Vec<u8>> {
         let mut raw = Vec::with_capacity(
-            32 + self.terms.data.len()
+            48 + self.terms.data.len()
                 + self.terms.block_offsets.len() * 2
-                + self.term_metas.len() * TermMeta::BYTES,
+                + (self.term_metas.len() + self.title_metas.len()) * TermMeta::BYTES,
         );
         raw.extend_from_slice(&TERM_DICT_MAGIC.to_le_bytes());
         write_fc(&mut raw, &self.terms);
         raw.extend_from_slice(&(self.term_metas.len() as u32).to_le_bytes());
         for m in &self.term_metas {
+            m.write_to(&mut raw);
+        }
+        raw.extend_from_slice(&(self.title_metas.len() as u32).to_le_bytes());
+        let mut prev_tid = 0u32;
+        for &(tid, m) in &self.title_metas {
+            write_varint(tid - prev_tid, &mut raw);
+            prev_tid = tid;
             m.write_to(&mut raw);
         }
         zstd::encode_all(raw.as_slice(), DICT_ZSTD_LEVEL)
@@ -854,7 +1007,17 @@ impl TermDict {
             r.read_exact(&mut mbuf)?;
             term_metas.push(TermMeta::read_from(&mbuf));
         }
-        Ok(Self { terms, term_metas })
+        let title_len = read_u32_stream(&mut r)? as usize;
+        let mut title_metas = Vec::with_capacity(title_len);
+        let mut acc_tid = 0u32;
+        for _ in 0..title_len {
+            acc_tid = acc_tid
+                .checked_add(read_varint_stream(&mut r)?)
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "title tid overflow"))?;
+            r.read_exact(&mut mbuf)?;
+            title_metas.push((acc_tid, TermMeta::read_from(&mbuf)));
+        }
+        Ok(Self { terms, term_metas, title_metas })
     }
 }
 

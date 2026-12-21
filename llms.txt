@@ -36,30 +36,38 @@ Every document uses these 8 fields (`id` required `u64`; all other fields option
   "weight_title": 3.0,
   "weight_code": 2.5,
   "weight_body": 1.0,
+  "docstore_block_size": 8,
   "synonyms": [["writeup", "warning", "disciplinary"]]
 }
 ```
-- `"stemmer"`: `"english"` (Snowball) or `"none"` (exact tokens for SKU/admin indexes).
+- `"stemmer"`: `"english"` (default), `"none"`, or any of 18 Snowball languages (`arabic`, `danish`, `dutch`, `finnish`, `french`, `german`, `greek`, `hungarian`, `italian`, `norwegian`, `portuguese`, `romanian`, `russian`, `spanish`, `swedish`, `tamil`, `turkish`).
 - `"min_infix_len"`: `2`, `3`, or `null` (disable infix tables).
+- `"docstore_block_size"`: `4`, `8` (default), or `16` docs compressed per Zstd block.
 
 ## Query Syntax, `QueryKind`, and `FilterSpec`
 String syntax (`q`):
 - Multi-term default is **OR with title-weighted proximity boost**: `family leave` or `family | leave`
-- Explicit AND: `overtime AND california`
-- Exact phrase: `"paid family leave"`
+- Explicit AND / exclusion: `overtime AND california`, `family -overtime`, `policy NOT draft`
+- Field scope prefix: `@title ...`, `@code ...`, `@body ...`, `@(title,code) ...`
+- Exact & slop phrases: `"paid family leave"`, `"family leave"~3` (max slop `32`)
+- Prefix wildcard: `pol*` (or `@title pol*`)
 - Substring infix: `*ueen*` or `@(title,code) *ueen*`
 - Fuzzy (edit distance 1–2): `reimbursment~1` or `~reimbursment`
+- Match-all (filter / facet / sort only): `""` or `*`
 
 Structured `QueryKind` (`kind` is lowercase, NOT `type`):
-- `{ "kind": "terms", "terms": ["family", "leave"], "require_all": false, "field_mask": "all" | "title_and_code", "highlight_body": false }`
-- `{ "kind": "phrase", "terms": ["paid", "family", "leave"], "highlight_body": true }`
+- `{ "kind": "terms", "terms": ["family", "leave"], "require_all": false, "field_mask": "all" | "title_and_code" | "title" | "code" | "body", "highlight_body": false }`
+- `{ "kind": "phrase", "terms": ["paid", "family", "leave"], "slop": 0, "highlight_body": true }`
+- `{ "kind": "prefix", "prefix": "pol", "field_mask": "all" | "title_and_code" | "title" | "code" | "body" }`
 - `{ "kind": "infix", "needle": "ueen", "field_mask": "title_and_code" }`
 - `{ "kind": "fuzzy", "term": "reimbursment", "max_dist": 1 }`
+- `{ "kind": "match_all" }`
 
-`FilterSpec`: `{ tenant_id?: number, status?: string, category?: string, year_min?: number, year_max?: number }` (unknown keys rejected with `400`).
-`SimpleSearchOptions`: `{ limit?, offset?, filter?, need_exact_total?, need_facets?, enable_proximity_boost?, highlight_body?, include_docs? }`.
+`FilterSpec`: `{ tenant_id?, tenant_ids?, status?, statuses?, exclude_statuses?, category?, categories?, exclude_categories?, year_min?, year_max? }` (unknown keys rejected with `400`).
+`SimpleSearchOptions`: `{ limit?, offset?, filter?, exclude_terms?, field_weights?: { title, code, body }, sort_by?: "relevance" | "year_desc" | "year_asc" | "id_asc" | "id_desc", need_exact_total?, need_facets?, enable_proximity_boost?, highlight_body?, highlight_pre?, highlight_post?, snippet_chars?, include_docs?, explain? }`.
 - `offset` skips the first `offset` ranked hits (clamped `0..10_000`; `limit` clamped `1..1000`).
 - `include_docs: true` attaches the stored `DocInput` onto each `SearchHit.doc` in one round-trip.
+- `explain: true` attaches per-term IDF/field-TF breakdowns onto `SearchHit.explanation`.
 
 ## Minimal Snippets
 
@@ -118,8 +126,8 @@ talonsearch-pg-cdc --url "$DATABASE_URL" --slot talon_slot --publication talon_p
 
 ## Common Pitfalls to Avoid
 - `need_exact_total` defaults to `false` across all transports (Block-Max WAND early-terminates for speed; pass `need_exact_total: true` for exact pagination counts).
-- Multi-term unquoted queries default to OR with proximity boost; write uppercase `a AND b` or `require_all: true` for strict intersection. `NOT`, `-term`, parentheses, and compound mixed clauses (`"phrase" AND term`) are not supported.
-- Snippets (`highlight_body: true`) wrap matches in unescaped `<mark>...</mark>` (falling back to `title`/`code` when `body` has no match); sanitize or escape before inserting as raw HTML.
+- Multi-term unquoted queries default to OR with proximity boost; write uppercase `a AND b` or `require_all: true` for strict intersection, and `-term` or `NOT term` for exclusion. Nested parentheses and compound mixed clauses (`"phrase" AND term`) are not supported.
+- Snippets (`highlight_body: true`) wrap matches in unescaped `<mark>...</mark>` by default (customizable via `highlight_pre`, `highlight_post`, `snippet_chars`; falls back to `title`/`code` when `body` has no match); sanitize or escape before inserting as raw HTML.
 - `POST /indexes/:name` with `jsonl_path` requires starting `talonsearchd` with `--allow-local-import`; recreating an existing index returns `409 Conflict`.
 - Unknown filter keys, unknown POST search keys, and unknown GET query parameters return `400 Bad Request` (fail-closed) instead of silently running unfiltered.
 - `highlight_body` applies to `terms` and `phrase` queries only; `infix` and `fuzzy` return hits without snippets.
@@ -127,6 +135,6 @@ talonsearch-pg-cdc --url "$DATABASE_URL" --slot talon_slot --publication talon_p
 - PostgreSQL CDC requires `wal_level = logical`, `CREATE PUBLICATION`, `REPLICATION` role, and unsigned integer PKs (`u64`); `--backfill` requires `--create-slot` on a fresh index; `--sslmode require` verifies certificates via `rustls` (use `--sslrootcert` or `--sslmode no-verify` for self-signed certs). Run `talonsearchd --read-only-live` or `openReadOnlyLive` to read a CDC-owned index.
 
 ## Full Docs
-- [README.md](README.md) — overview and 10-engine benchmarks
+- [README.md](README.md) — overview and 12-engine benchmarks
 - [docs/guide.md](docs/guide.md) — full HTTP API, JSON schemas, framework handlers, and Postgres CDC
-- [docs/benchmarks.md](docs/benchmarks.md) — complete 10-engine, 10-query latency and RSS tables
+- [docs/benchmarks.md](docs/benchmarks.md) — complete 12-engine, 10-query latency and RSS tables

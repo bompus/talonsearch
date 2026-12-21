@@ -676,9 +676,7 @@ pub fn encode_pfor_pos_block(
     written | tag
 }
 
-#[expect(clippy::too_many_arguments, reason = "hot flat encoder takes reusable scratch inline")]
 pub fn encode_posting_list_flat(
-    term_idf: f32,
     doc_ids: &[u32],
     packed_tfs: &[u32],
     pos_ranges: &[(u32, u32)],
@@ -686,7 +684,7 @@ pub fn encode_posting_list_flat(
     postings_out: &mut Vec<u8>,
     positions_out: &mut Vec<u8>,
     scratch: &mut EncodeScratch,
-) -> (u32, f32) {
+) -> (u32, u8) {
     let bp = BitPacker4x::new();
 
     let list_p_start = postings_out.len();
@@ -697,7 +695,7 @@ pub fn encode_posting_list_flat(
     let mut idx = 0usize;
     let total = doc_ids.len();
     let mut block_count = 0u32;
-    let mut term_max_score = 0.0f32;
+    let mut term_max_q6 = 0u8;
     let mut prev_last_doc = 0u32;
 
     while idx < total {
@@ -739,9 +737,9 @@ pub fn encode_posting_list_flat(
                 | (u8::from(has_title) * STRIDE_HAS_TITLE);
             *smq = q | flags;
         }
-        let block_max_score = term_idf * TF_SAT_LUT[(max_q6 as usize).min(63)];
-        if block_max_score > term_max_score {
-            term_max_score = block_max_score;
+        let q6_u8 = max_q6.min(63) as u8;
+        if q6_u8 > term_max_q6 {
+            term_max_q6 = q6_u8;
         }
 
         let pos_byte_len = encode_pfor_pos_block(
@@ -857,7 +855,7 @@ pub fn encode_posting_list_flat(
         postings_out.extend_from_slice(&scratch.stride_max_qtfs);
     }
 
-    (block_count, term_max_score)
+    (block_count, term_max_q6)
 }
 
 #[inline]
@@ -1212,7 +1210,6 @@ mod tests {
     #[test]
     fn segment_v2_roundtrip_body_and_mixed_pfor_blocks() {
         let bp = BitPacker4x::new();
-        let term_idf = idf(10_000, 300);
 
         // Block 0 (128 docs): consecutive doc IDs, body-only (`has_title_code == false`), multi-pos + outliers
         // Block 1 (128 docs): gapped doc IDs, mixed title/code/body (`has_title == true`)
@@ -1256,7 +1253,6 @@ mod tests {
         let mut positions = Vec::new();
         let mut scratch = EncodeScratch::default();
         let (block_count, _) = encode_posting_list_flat(
-            term_idf,
             &doc_ids,
             &packed_tfs,
             &pos_ranges,

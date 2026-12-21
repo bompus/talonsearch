@@ -115,26 +115,32 @@ talonsearchd \
   "weight_title": 3.0,
   "weight_code": 2.5,
   "weight_body": 1.0,
+  "docstore_block_size": 8,
   "synonyms": [["writeup", "warning", "disciplinary"]]
 }
 ```
 
-- Use `"stemmer": "none"` on admin/SKU/username indexes for exact surface matching.
+- Use `"stemmer": "none"` on admin/SKU/username indexes for exact surface matching, or choose from 18 Snowball languages (`arabic`, `danish`, `dutch`, `english`, `finnish`, `french`, `german`, `greek`, `hungarian`, `italian`, `norwegian`, `portuguese`, `romanian`, `russian`, `spanish`, `swedish`, `tamil`, `turkish`).
 - Use `"min_infix_len": null` to omit 2/3-gram infix tables when `*substring*` search is unused.
+- Use `"docstore_block_size": 4 | 8 | 16` (default `8`) to tune snippet/`getDoc` decode latency vs docstore disk footprint.
 
 ### Query Syntax & Structured `QueryKind`
 
 String syntax (`q`):
 
 - Keyword / OR (with title-weighted proximity boost): `family | leave` or `family OR leave`
-- Boolean AND: `overtime AND california` (`AND`/`OR` are uppercase; mixing both falls back to OR)
-- Exact phrase (single clause): `"paid family leave"`
-- Substring infix (single clause, `len >= 2`): `*ueen*` or `@(title,code) *ueen*`
-- Fuzzy edit distance (single clause, 1–2): `atendance~1` or `~atendance`
-- Limitations: `NOT`, `-term`, parentheses, and compound mixed clauses (e.g. `"phrase" AND term`) are not supported; non-alphanumeric punctuation is stripped into token separators.
-- Snippets (`highlight_body: true`): highlights matched terms/phrases with raw `<mark>...</mark>` tags (falling back to `title`/`code` when `body` has no match). Escape or sanitize snippets before rendering as raw HTML in web UIs.
+- Boolean AND & exclusion: `overtime AND california`, `family -overtime`, `policy NOT draft`
+- Field scope prefix: `@title ...`, `@code ...`, `@body ...`, `@(title,code) ...`
+- Exact & slop phrase: `"paid family leave"`, `"family leave"~3`
+- Prefix wildcard: `pol*` or `@title pol*`
+- Substring infix (`len >= 2`): `*ueen*` or `@(title,code) *ueen*`
+- Fuzzy edit distance (1–2): `atendance~1` or `~atendance`
+- Match-all (filter / facet / sort only): `""` or `*`
+- Query-time options: `field_weights: { title, code, body }`, `sort_by: "relevance" | "year_desc" | "year_asc" | "id_asc" | "id_desc"`, richer `filter` (`tenant_ids`, `statuses`, `exclude_statuses`, `categories`, `exclude_categories`), `highlight_pre`/`highlight_post`/`snippet_chars`, and `explain: true`.
+- Limitations: nested parentheses and compound mixed clauses (e.g. `"phrase" AND term`) are not supported; non-alphanumeric punctuation is stripped into token separators.
+- Snippets (`highlight_body: true`): highlights matched terms/phrases with `<mark>...</mark>` by default (customizable via `highlight_pre`, `highlight_post`, `snippet_chars`; falls back to `title`/`code` when `body` has no match). Escape or sanitize snippets before rendering as raw HTML in web UIs.
 
-Structured JSON (`query.kind` is lowercase `"terms" | "phrase" | "infix" | "fuzzy"`):
+Structured JSON (`query.kind` is lowercase `"terms" | "phrase" | "prefix" | "infix" | "fuzzy" | "match_all"`):
 
 ```json
 {

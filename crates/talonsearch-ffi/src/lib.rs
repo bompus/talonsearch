@@ -292,6 +292,7 @@ pub(crate) fn run_search_fast(
         year_max: ((flags & FLAG_HAS_YEAR_MAX) != 0).then_some(year_max),
         status: status.filter(|s| !s.is_empty()).map(ToOwned::to_owned),
         category: category.filter(|s| !s.is_empty()).map(ToOwned::to_owned),
+        ..FilterSpec::default()
     };
 
     let resp = engine.search(&req);

@@ -21,7 +21,25 @@ final class TalonNativeIndex
     private const FLAG_HAS_TENANT = 4;
     private const FLAG_HAS_YEAR_MIN = 8;
     private const FLAG_HAS_YEAR_MAX = 16;
-    private const ALLOWED_FILTER_KEYS = ['tenant_id', 'status', 'category', 'year_min', 'year_max'];
+    private const ALLOWED_FILTER_KEYS = [
+        'tenant_id',
+        'tenant_ids',
+        'status',
+        'statuses',
+        'exclude_statuses',
+        'category',
+        'categories',
+        'exclude_categories',
+        'year_min',
+        'year_max',
+    ];
+    private const EXTENDED_FILTER_KEYS = [
+        'tenant_ids',
+        'statuses',
+        'exclude_statuses',
+        'categories',
+        'exclude_categories',
+    ];
 
     private const CDEF = <<<'C'
         typedef struct TalonEngine TalonEngine;
@@ -163,8 +181,19 @@ final class TalonNativeIndex
         $proximity = (bool) ($options['enable_proximity_boost'] ?? true);
         $highlight = (bool) ($options['highlight_body'] ?? false);
         $includeDocs = (bool) ($options['include_docs'] ?? false);
+        $explain = (bool) ($options['explain'] ?? false);
+        $sortBy = isset($options['sort_by']) ? (string) $options['sort_by'] : null;
+        $hasExtendedFilter = array_intersect(array_keys($filter), self::EXTENDED_FILTER_KEYS) !== [];
+        $hasExtendedOpts = $explain
+            || isset($options['field_weights'])
+            || ($sortBy !== null && $sortBy !== 'relevance')
+            || !empty($options['exclude_terms'])
+            || isset($options['highlight_pre'])
+            || isset($options['highlight_post'])
+            || isset($options['snippet_chars'])
+            || $hasExtendedFilter;
 
-        if ($limit <= self::FAST_MAX_LIMIT && $offset === 0 && !$needFacets && !$highlight && !$includeDocs) {
+        if ($limit <= self::FAST_MAX_LIMIT && $offset === 0 && !$needFacets && !$highlight && !$includeDocs && !$hasExtendedOpts) {
             $hasTenant = array_key_exists('tenant_id', $filter) && $filter['tenant_id'] !== null;
             $hasYearMin = array_key_exists('year_min', $filter) && $filter['year_min'] !== null;
             $hasYearMax = array_key_exists('year_max', $filter) && $filter['year_max'] !== null;
@@ -216,9 +245,15 @@ final class TalonNativeIndex
             'enable_proximity_boost' => $proximity,
             'highlight_body' => $highlight,
             'include_docs' => $includeDocs,
+            'explain' => $explain,
         ];
         if ($filter !== []) {
             $cmd['filter'] = $filter;
+        }
+        foreach (['exclude_terms', 'field_weights', 'sort_by', 'highlight_pre', 'highlight_post', 'snippet_chars'] as $optKey) {
+            if (array_key_exists($optKey, $options) && $options[$optKey] !== null) {
+                $cmd[$optKey] = $options[$optKey];
+            }
         }
         /** @var array{hits: list<array<string, mixed>>, total_hits: int, facets?: array<string, mixed>|null} */
         return $this->execJson($cmd)['search'];

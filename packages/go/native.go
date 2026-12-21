@@ -397,7 +397,9 @@ func (idx *NativeIndex) Search(query string, opts *SearchOptions) (*SearchRespon
 		prox = *o.EnableProximityBoost
 	}
 
-	if lim <= fastMaxLimit && off == 0 && !o.NeedFacets && !o.HighlightBody && !o.IncludeDocs {
+	hasExtendedFilter := o.Filter != nil && (len(o.Filter.TenantIDs) > 0 || len(o.Filter.Statuses) > 0 || len(o.Filter.ExcludeStatuses) > 0 || len(o.Filter.Categories) > 0 || len(o.Filter.ExcludeCategories) > 0)
+	hasExtendedOpts := o.Explain || o.FieldWeights != nil || (o.SortBy != "" && o.SortBy != "relevance") || len(o.ExcludeTerms) > 0 || o.HighlightPre != "" || o.HighlightPost != "" || o.SnippetChars > 0 || hasExtendedFilter
+	if lim <= fastMaxLimit && off == 0 && !o.NeedFacets && !o.HighlightBody && !o.IncludeDocs && !hasExtendedOpts {
 		idx.mu.RLock()
 		defer idx.mu.RUnlock()
 		if idx.handle == nil {
@@ -471,9 +473,28 @@ func (idx *NativeIndex) Search(query string, opts *SearchOptions) (*SearchRespon
 		"enable_proximity_boost": prox,
 		"highlight_body":         o.HighlightBody,
 		"include_docs":           o.IncludeDocs,
+		"explain":                o.Explain,
 	}
 	if o.Filter != nil {
 		cmd["filter"] = o.Filter
+	}
+	if len(o.ExcludeTerms) > 0 {
+		cmd["exclude_terms"] = o.ExcludeTerms
+	}
+	if o.FieldWeights != nil {
+		cmd["field_weights"] = o.FieldWeights
+	}
+	if o.SortBy != "" {
+		cmd["sort_by"] = o.SortBy
+	}
+	if o.HighlightPre != "" {
+		cmd["highlight_pre"] = o.HighlightPre
+	}
+	if o.HighlightPost != "" {
+		cmd["highlight_post"] = o.HighlightPost
+	}
+	if o.SnippetChars > 0 {
+		cmd["snippet_chars"] = o.SnippetChars
 	}
 	resp, err := idx.execJSON(cmd)
 	if err != nil {

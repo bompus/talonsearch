@@ -41,6 +41,298 @@ interface BunFetchInit extends RequestInit {
   unix?: string;
 }
 
+interface BunSocketLike {
+  write(data: string | Uint8Array): number;
+  end(): void;
+  unref?: () => void;
+  ref?: () => void;
+}
+
+interface BunGlobalLike {
+  connect(opts: {
+    unix: string;
+    socket: {
+      data(socket: BunSocketLike, chunk: Uint8Array): void;
+      close(socket: BunSocketLike): void;
+      error(socket: BunSocketLike, err: Error): void;
+    };
+  }): Promise<BunSocketLike>;
+}
+
+const TEXT_DECODER = new TextDecoder();
+const MAX_POOLED_BODY_BYTES = 60 * 1024;
+
+interface PendingUnixReq {
+  resolve: (res: { status: number; statusText: string; body: string }) => void;
+  reject: (err: Error) => void;
+  timer: ReturnType<typeof setTimeout> | undefined;
+}
+
+interface PooledUnixConn {
+  socket: BunSocketLike;
+  buf: Uint8Array;
+  bufLen: number;
+  headerEnd: number;
+  contentLength: number;
+  status: number;
+  statusText: string;
+  shouldClose: boolean;
+  closed: boolean;
+  pending: PendingUnixReq | null;
+}
+
+function findHeaderEnd(buf: Uint8Array, len: number): number {
+  for (let i = 0; i + 3 < len; i++) {
+    if (buf[i] === 13 && buf[i + 1] === 10 && buf[i + 2] === 13 && buf[i + 3] === 10) {
+      return i + 4;
+    }
+  }
+  return -1;
+}
+
+/**
+ * Lightweight pooled HTTP/1.1 keep-alive client over `Bun.connect({ unix })`.
+ * Bypasses Web Fetch `Request`/`Response` overhead on local Unix sockets while speaking
+ * standard HTTP/1.1; idle sockets are `unref()`'d so they never block process exit.
+ */
+class BunUnixHttpPool {
+  private readonly unixPath: string;
+  private readonly extraHeaderBlock: string;
+  private readonly idle: PooledUnixConn[] = [];
+  private readonly bunApi: BunGlobalLike;
+  private readonly maxIdle = 8;
+
+  constructor(
+    unixPath: string,
+    extraHeaders: Record<string, string> | undefined,
+    bunApi: BunGlobalLike,
+  ) {
+    this.unixPath = unixPath;
+    let block = "";
+    if (extraHeaders) {
+      for (const [k, v] of Object.entries(extraHeaders)) {
+        if (/[\r\n]/.test(k) || /[\r\n]/.test(v)) {
+          throw new Error(`Invalid HTTP header containing CR/LF: ${JSON.stringify(k)}`);
+        }
+        block += `${k}: ${v}\r\n`;
+      }
+    }
+    this.extraHeaderBlock = block;
+    this.bunApi = bunApi;
+  }
+
+  private createConn(): Promise<PooledUnixConn> {
+    let connRef: PooledUnixConn | null = null;
+    const onData = (_sock: BunSocketLike, chunk: Uint8Array) => {
+      const c = connRef;
+      if (!c) {
+        return;
+      }
+      const need = c.bufLen + chunk.byteLength;
+      if (need > c.buf.byteLength) {
+        let cap = c.buf.byteLength * 2;
+        while (cap < need) {
+          cap *= 2;
+        }
+        const next = new Uint8Array(cap);
+        next.set(c.buf.subarray(0, c.bufLen));
+        c.buf = next;
+      }
+      c.buf.set(chunk, c.bufLen);
+      c.bufLen = need;
+
+      if (c.headerEnd < 0) {
+        const hend = findHeaderEnd(c.buf, c.bufLen);
+        if (hend < 0) {
+          return;
+        }
+        c.headerEnd = hend;
+        const hdrText = TEXT_DECODER.decode(c.buf.subarray(0, hend - 4));
+        const firstNl = hdrText.indexOf("\r\n");
+        const statusLine = firstNl >= 0 ? hdrText.slice(0, firstNl) : hdrText;
+        const sp1 = statusLine.indexOf(" ");
+        const sp2 = sp1 >= 0 ? statusLine.indexOf(" ", sp1 + 1) : -1;
+        c.status = sp1 >= 0 ? Number(statusLine.slice(sp1 + 1, sp2 >= 0 ? sp2 : undefined)) : 500;
+        c.statusText = sp2 >= 0 ? statusLine.slice(sp2 + 1) : "";
+        c.contentLength = 0;
+        c.shouldClose = false;
+        if (firstNl >= 0) {
+          let pos = firstNl + 2;
+          while (pos < hdrText.length) {
+            const nextNl = hdrText.indexOf("\r\n", pos);
+            const line = nextNl >= 0 ? hdrText.slice(pos, nextNl) : hdrText.slice(pos);
+            const colon = line.indexOf(":");
+            if (colon > 0) {
+              const name = line.slice(0, colon).trim().toLowerCase();
+              const val = line.slice(colon + 1).trim();
+              if (name === "content-length") {
+                c.contentLength = Number(val) || 0;
+              } else if (name === "connection" && val.toLowerCase() === "close") {
+                c.shouldClose = true;
+              }
+            }
+            if (nextNl < 0) {
+              break;
+            }
+            pos = nextNl + 2;
+          }
+        }
+      }
+
+      const totalNeeded = c.headerEnd + c.contentLength;
+      if (c.bufLen >= totalNeeded && c.pending) {
+        const body = TEXT_DECODER.decode(c.buf.subarray(c.headerEnd, totalNeeded));
+        const status = c.status;
+        const statusText = c.statusText;
+        const req = c.pending;
+        c.pending = null;
+        if (req.timer !== undefined) {
+          clearTimeout(req.timer);
+        }
+
+        const rem = c.bufLen - totalNeeded;
+        if (rem > 0) {
+          c.buf.copyWithin(0, totalNeeded, c.bufLen);
+        }
+        c.bufLen = rem;
+        c.headerEnd = -1;
+        c.contentLength = 0;
+
+        if (c.shouldClose || c.closed || this.idle.length >= this.maxIdle) {
+          c.closed = true;
+          c.socket.end();
+        } else {
+          c.socket.unref?.();
+          this.idle.push(c);
+        }
+        req.resolve({ status, statusText, body });
+      }
+    };
+
+    const failConn = (err: Error) => {
+      const c = connRef;
+      if (!c) {
+        return;
+      }
+      c.closed = true;
+      const idx = this.idle.indexOf(c);
+      if (idx >= 0) {
+        this.idle.splice(idx, 1);
+      }
+      if (c.pending) {
+        const req = c.pending;
+        c.pending = null;
+        if (req.timer !== undefined) {
+          clearTimeout(req.timer);
+        }
+        req.reject(err);
+      }
+    };
+
+    return this.bunApi
+      .connect({
+        unix: this.unixPath,
+        socket: {
+          data: onData,
+          close() {
+            failConn(new Error("talonsearch unix socket closed"));
+          },
+          error(_s, err) {
+            failConn(err);
+          },
+        },
+      })
+      .then((socket) => {
+        const conn: PooledUnixConn = {
+          socket,
+          buf: new Uint8Array(8192),
+          bufLen: 0,
+          headerEnd: -1,
+          contentLength: 0,
+          status: 0,
+          statusText: "",
+          shouldClose: false,
+          closed: false,
+          pending: null,
+        };
+        connRef = conn;
+        return conn;
+      });
+  }
+
+  async request(
+    method: string,
+    route: string,
+    bodyStr: string | undefined,
+    timeoutMs: number | undefined,
+    canRetry: boolean,
+  ): Promise<{ status: number; statusText: string; body: string }> {
+    const bodyLen = bodyStr !== undefined ? Buffer.byteLength(bodyStr, "utf8") : 0;
+    const payload =
+      bodyStr !== undefined
+        ? `${method} ${route} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: ${bodyLen}\r\n${this.extraHeaderBlock}\r\n${bodyStr}`
+        : `${method} ${route} HTTP/1.1\r\nHost: localhost\r\n${this.extraHeaderBlock}\r\n`;
+
+    const sendOn = async (
+      conn: PooledUnixConn,
+    ): Promise<{ status: number; statusText: string; body: string }> =>
+      new Promise((resolve, reject) => {
+        conn.socket.ref?.();
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        if (timeoutMs !== undefined) {
+          timer = setTimeout(() => {
+            if (conn.pending) {
+              conn.pending = null;
+              conn.closed = true;
+              conn.socket.end();
+              reject(new Error(`talonsearch unix request timed out after ${timeoutMs}ms`));
+            }
+          }, timeoutMs);
+        }
+        conn.pending = { resolve, reject, timer };
+        try {
+          const written = conn.socket.write(payload);
+          const expected = Buffer.byteLength(payload, "utf8");
+          if (written < expected) {
+            throw new Error(`talonsearch unix short write (${written}/${expected})`);
+          }
+        } catch (err) {
+          conn.pending = null;
+          if (timer !== undefined) {
+            clearTimeout(timer);
+          }
+          conn.closed = true;
+          conn.socket.end();
+          reject(err instanceof Error ? err : new Error(String(err)));
+        }
+      });
+
+    let reused = false;
+    let conn: PooledUnixConn | undefined;
+    while (this.idle.length > 0) {
+      const candidate = this.idle.pop()!;
+      if (!candidate.closed) {
+        conn = candidate;
+        reused = true;
+        break;
+      }
+    }
+    if (!conn) {
+      conn = await this.createConn();
+    }
+
+    try {
+      return await sendOn(conn);
+    } catch (err) {
+      if (reused && canRetry) {
+        const fresh = await this.createConn();
+        return await sendOn(fresh);
+      }
+      throw err;
+    }
+  }
+}
+
 function assertSafeDocId(id: number): void {
   if (!Number.isSafeInteger(id) || id < 0) {
     throw new RangeError(
@@ -56,23 +348,25 @@ function assertSafeDocId(id: number): void {
 export class TalonHttpClient {
   private readonly baseUrl: string;
   private readonly unix: string | undefined;
+  private readonly unixPool: BunUnixHttpPool | undefined;
   private readonly getHeaders: Record<string, string> | undefined;
   private readonly jsonHeaders: Record<string, string>;
   private readonly timeoutMs: number | undefined;
   private readonly fetchImpl: typeof fetch;
 
   constructor(options: HttpClientOptions = {}) {
-    if (
-      options.unix &&
-      !options.fetch &&
-      typeof (globalThis as { Bun?: unknown }).Bun === "undefined"
-    ) {
+    const bunGlobal = (globalThis as { Bun?: BunGlobalLike }).Bun;
+    if (options.unix && !options.fetch && !bunGlobal) {
       throw new Error(
         "TalonHttpClient `unix` socket transport requires Bun (or a custom `fetch` implementation). On Node.js, use TCP `baseUrl` or `talonsearch/native` (`openReadOnlyLive`).",
       );
     }
     this.baseUrl = (options.baseUrl ?? "http://127.0.0.1:7700").replace(/\/+$/, "");
     this.unix = options.unix;
+    this.unixPool =
+      options.unix && !options.fetch && bunGlobal && typeof bunGlobal.connect === "function"
+        ? new BunUnixHttpPool(options.unix, options.headers, bunGlobal)
+        : undefined;
     this.getHeaders =
       options.headers && Object.keys(options.headers).length > 0
         ? { ...options.headers }
@@ -84,10 +378,33 @@ export class TalonHttpClient {
 
   private async requestJson<T>(method: string, route: string, body?: unknown): Promise<T> {
     const hasBody = body !== undefined;
+    const bodyStr = hasBody ? JSON.stringify(body) : undefined;
+    if (this.unixPool && (bodyStr === undefined || bodyStr.length <= MAX_POOLED_BODY_BYTES)) {
+      const canRetry = method === "GET" || route.endsWith("/search") || route.endsWith("/msearch");
+      const res = await this.unixPool.request(method, route, bodyStr, this.timeoutMs, canRetry);
+      if (res.status >= 200 && res.status < 300) {
+        try {
+          return JSON.parse(res.body) as T;
+        } catch {
+          throw new TalonHttpError(res.status, "expected JSON response", "invalid_response");
+        }
+      }
+      let errMsg: string | undefined;
+      let errCode: string | undefined;
+      try {
+        const parsed = JSON.parse(res.body) as { error?: string; code?: string };
+        errMsg = parsed.error;
+        errCode = parsed.code;
+      } catch {
+        errMsg = res.body.trim().slice(0, 1000) || undefined;
+      }
+      throw new TalonHttpError(res.status, errMsg ?? res.statusText, errCode);
+    }
+
     const init: BunFetchInit = {
       method,
       headers: hasBody ? this.jsonHeaders : this.getHeaders,
-      body: hasBody ? JSON.stringify(body) : undefined,
+      body: bodyStr,
       signal: this.timeoutMs !== undefined ? AbortSignal.timeout(this.timeoutMs) : undefined,
     };
     if (this.unix) {

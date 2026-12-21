@@ -15,7 +15,23 @@ _FLAG_PROXIMITY = 2
 _FLAG_HAS_TENANT = 4
 _FLAG_HAS_YEAR_MIN = 8
 _FLAG_HAS_YEAR_MAX = 16
-_ALLOWED_FILTER_KEYS = frozenset({"tenant_id", "status", "category", "year_min", "year_max"})
+_ALLOWED_FILTER_KEYS = frozenset(
+    {
+        "tenant_id",
+        "tenant_ids",
+        "status",
+        "statuses",
+        "exclude_statuses",
+        "category",
+        "categories",
+        "exclude_categories",
+        "year_min",
+        "year_max",
+    }
+)
+_EXTENDED_FILTER_KEYS = frozenset(
+    {"tenant_ids", "statuses", "exclude_statuses", "categories", "exclude_categories"}
+)
 
 _LIB_CACHE: dict[str, ctypes.CDLL] = {}
 
@@ -223,11 +239,18 @@ class TalonNativeIndex:
         limit: int = 20,
         offset: int = 0,
         filter: dict[str, Any] | None = None,
+        exclude_terms: list[str] | None = None,
+        field_weights: dict[str, float] | None = None,
+        sort_by: str | None = None,
         need_exact_total: bool = False,
         need_facets: bool = False,
         enable_proximity_boost: bool = True,
         highlight_body: bool = False,
         include_docs: bool = False,
+        highlight_pre: str | None = None,
+        highlight_post: str | None = None,
+        snippet_chars: int | None = None,
+        explain: bool = False,
     ) -> dict[str, Any]:
         h = self._require_handle()
         lim = max(1, int(limit))
@@ -237,12 +260,21 @@ class TalonNativeIndex:
         if unknown_keys:
             raise ValueError(f"Unknown filter keys: {sorted(unknown_keys)}")
 
+        has_extended_filter = bool(set(flt.keys()) & _EXTENDED_FILTER_KEYS)
         if (
             lim <= _FAST_MAX_LIMIT
             and off == 0
             and not need_facets
             and not highlight_body
             and not include_docs
+            and not explain
+            and not exclude_terms
+            and field_weights is None
+            and (sort_by is None or sort_by == "relevance")
+            and highlight_pre is None
+            and highlight_post is None
+            and snippet_chars is None
+            and not has_extended_filter
         ):
             has_tenant = flt.get("tenant_id") is not None
             has_year_min = flt.get("year_min") is not None
@@ -289,9 +321,22 @@ class TalonNativeIndex:
             "enable_proximity_boost": enable_proximity_boost,
             "highlight_body": highlight_body,
             "include_docs": include_docs,
+            "explain": explain,
         }
         if flt:
             cmd["filter"] = flt
+        if exclude_terms:
+            cmd["exclude_terms"] = exclude_terms
+        if field_weights is not None:
+            cmd["field_weights"] = field_weights
+        if sort_by is not None:
+            cmd["sort_by"] = sort_by
+        if highlight_pre is not None:
+            cmd["highlight_pre"] = highlight_pre
+        if highlight_post is not None:
+            cmd["highlight_post"] = highlight_post
+        if snippet_chars is not None:
+            cmd["snippet_chars"] = snippet_chars
         return self._exec_json(cmd)["search"]
 
     def search_structured(self, request: dict[str, Any]) -> dict[str, Any]:

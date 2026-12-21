@@ -1,6 +1,6 @@
 use crate::analyzer::{damerau_levenshtein_bounded, Analyzer};
 use crate::codec::{bm25f_score_from_qtf, idf, pack_bm25f_tf};
-use crate::doc::{DocInput, FacetCounts, FieldMask, FilterSpec};
+use crate::doc::{DocInput, FacetCounts, FieldMask, FieldWeights, FilterSpec, SortBy};
 use crate::schema::IndexSchema;
 use crc32fast::Hasher as Crc32;
 use parking_lot::RwLock;
@@ -323,6 +323,19 @@ impl L0Memtable {
         entry.live.then(|| entry.doc.clone())
     }
 
+    pub fn doc_year(&self, doc_id: u64) -> u32 {
+        if self.is_empty() {
+            return 0;
+        }
+        let guard = self.inner.read();
+        guard
+            .id_to_local
+            .get(&doc_id)
+            .and_then(|&idx| guard.docs.get(idx as usize))
+            .filter(|e| e.live)
+            .map_or(0, |e| e.doc.year)
+    }
+
     pub fn snapshot_live_docs(&self) -> Vec<DocInput> {
         let guard = self.inner.read();
         guard.docs.iter().filter(|d| d.live).map(|d| d.doc.clone()).collect()
@@ -338,13 +351,38 @@ impl L0Memtable {
                 return false;
             }
         }
+        if let Some(ref ts) = filter.tenant_ids {
+            if !ts.contains(&doc.tenant_id) {
+                return false;
+            }
+        }
         if let Some(ref s) = filter.status {
             if doc.status != *s {
                 return false;
             }
         }
+        if let Some(ref ss) = filter.statuses {
+            if !ss.iter().any(|x| x == &doc.status) {
+                return false;
+            }
+        }
+        if let Some(ref ex) = filter.exclude_statuses {
+            if ex.iter().any(|x| x == &doc.status) {
+                return false;
+            }
+        }
         if let Some(ref c) = filter.category {
             if doc.category != *c {
+                return false;
+            }
+        }
+        if let Some(ref cs) = filter.categories {
+            if !cs.iter().any(|x| x == &doc.category) {
+                return false;
+            }
+        }
+        if let Some(ref ex) = filter.exclude_categories {
+            if ex.iter().any(|x| x == &doc.category) {
                 return false;
             }
         }
@@ -361,9 +399,21 @@ impl L0Memtable {
         true
     }
 
+    fn build_excluded_locals(guard: &L0Inner, exclude_stems: &[String]) -> FxHashSet<u32> {
+        let mut excluded = FxHashSet::default();
+        for st in exclude_stems {
+            if let Some(plist) = guard.postings.get(st) {
+                for p in plist {
+                    excluded.insert(p.local_idx);
+                }
+            }
+        }
+        excluded
+    }
+
     #[expect(
         clippy::too_many_arguments,
-        reason = "L0 term scorer with global IDFs and optional facets"
+        reason = "L0 term scorer with global IDFs, field weights, exclusions and optional facets"
     )]
     pub fn search_terms(
         &self,
@@ -372,14 +422,21 @@ impl L0Memtable {
         require_all: bool,
         field_mask: FieldMask,
         filter: &FilterSpec,
+        exclude_stems: &[String],
+        field_weights: Option<FieldWeights>,
         total_corpus_docs: u32,
         limit: usize,
         mut facets_out: Option<&mut FacetCounts>,
-    ) -> (Vec<(u64, f32)>, u64) {
+    ) -> (Vec<(u64, f32, u32)>, u64) {
         if self.is_empty() || stems.is_empty() {
             return (Vec::new(), 0);
         }
         let guard = self.inner.read();
+        let excluded = if exclude_stems.is_empty() {
+            FxHashSet::default()
+        } else {
+            Self::build_excluded_locals(&guard, exclude_stems)
+        };
         let mut doc_scores: FxHashMap<u32, (f32, usize)> = FxHashMap::default();
         for (si, stem) in stems.iter().enumerate() {
             if let Some(plist) = guard.postings.get(stem) {
@@ -387,14 +444,33 @@ impl L0Memtable {
                     .and_then(|s| s.get(si).copied())
                     .unwrap_or_else(|| idf(total_corpus_docs.max(1), plist.len() as u32));
                 for p in plist {
-                    if field_mask == FieldMask::TitleAndCode && (p.packed_tf & 1) == 0 {
+                    if !excluded.is_empty() && excluded.contains(&p.local_idx) {
+                        continue;
+                    }
+                    let pass_mask = match field_mask {
+                        FieldMask::All => true,
+                        FieldMask::TitleAndCode => (p.packed_tf & 1) != 0,
+                        FieldMask::Title => (p.packed_tf & 2) != 0,
+                        FieldMask::Code => p.positions.iter().any(|&ep| (ep & 3) == 1),
+                        FieldMask::Body => p.positions.iter().any(|&ep| (ep & 3) == 2),
+                    };
+                    if !pass_mask {
                         continue;
                     }
                     let entry = &guard.docs[p.local_idx as usize];
                     if !Self::matches_filter(entry, filter) {
                         continue;
                     }
-                    let sc = bm25f_score_from_qtf(term_idf, p.packed_tf);
+                    let sc = if let Some(fw) = field_weights {
+                        let (tf_t, tf_c, tf_b) = count_field_tfs(&p.positions);
+                        let s = bm25f_weighted_score(term_idf, tf_t, tf_c, tf_b, fw);
+                        if s <= 0.0 {
+                            continue;
+                        }
+                        s
+                    } else {
+                        bm25f_score_from_qtf(term_idf, p.packed_tf)
+                    };
                     doc_scores
                         .entry(p.local_idx)
                         .and_modify(|e| {
@@ -414,7 +490,7 @@ impl L0Memtable {
                 if let Some(ref mut fc) = facets_out {
                     accumulate_doc_facets(fc, doc);
                 }
-                out.push((doc.id, sc));
+                out.push((doc.id, sc, doc.year));
             }
         }
         if out.len() > limit {
@@ -424,19 +500,31 @@ impl L0Memtable {
         (out, total)
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        clippy::type_complexity,
+        reason = "L0 phrase scorer with slop and exclusions"
+    )]
     pub fn search_phrase(
         &self,
         stems: &[String],
+        slop: u32,
         term_idfs: Option<&[f32]>,
         filter: &FilterSpec,
+        exclude_stems: &[String],
         total_corpus_docs: u32,
         limit: usize,
         mut facets_out: Option<&mut FacetCounts>,
-    ) -> (Vec<(u64, f32, Option<u32>)>, u64) {
+    ) -> (Vec<(u64, f32, Option<u32>, u32)>, u64) {
         if self.is_empty() || stems.is_empty() {
             return (Vec::new(), 0);
         }
         let guard = self.inner.read();
+        let excluded = if exclude_stems.is_empty() {
+            FxHashSet::default()
+        } else {
+            Self::build_excluded_locals(&guard, exclude_stems)
+        };
         let mut lists: Vec<&[L0Posting]> = Vec::with_capacity(stems.len());
         let mut idfs: Vec<f32> = Vec::with_capacity(stems.len());
         let n_docs = total_corpus_docs.max(1);
@@ -457,6 +545,9 @@ impl L0Memtable {
 
         for p0 in lists[0] {
             let target = p0.local_idx;
+            if !excluded.is_empty() && excluded.contains(&target) {
+                continue;
+            }
             let entry = &guard.docs[target as usize];
             if !Self::matches_filter(entry, filter) {
                 continue;
@@ -481,13 +572,13 @@ impl L0Memtable {
                 }
             }
             if matched {
-                if let Some((in_title, first_body_pos)) = match_exact_phrase(&term_pos) {
+                if let Some((in_title, first_body_pos)) = match_phrase_with_slop(&term_pos, slop) {
                     total += 1;
                     if let Some(ref mut fc) = facets_out {
                         accumulate_doc_facets(fc, &entry.doc);
                     }
                     let boost = if in_title { 2.5 } else { 1.0 };
-                    out.push((entry.doc.id, score * boost, first_body_pos));
+                    out.push((entry.doc.id, score * boost, first_body_pos, entry.doc.year));
                 }
             }
         }
@@ -496,6 +587,70 @@ impl L0Memtable {
             out.truncate(limit);
         }
         (out, total)
+    }
+
+    pub fn search_match_all(
+        &self,
+        filter: &FilterSpec,
+        exclude_stems: &[String],
+        sort_by: SortBy,
+        limit: usize,
+        mut facets_out: Option<&mut FacetCounts>,
+    ) -> (Vec<(u64, f32, u32)>, u64) {
+        if self.is_empty() {
+            return (Vec::new(), 0);
+        }
+        let guard = self.inner.read();
+        let excluded = if exclude_stems.is_empty() {
+            FxHashSet::default()
+        } else {
+            Self::build_excluded_locals(&guard, exclude_stems)
+        };
+        let mut total = 0u64;
+        let mut out = Vec::new();
+        for (idx, entry) in guard.docs.iter().enumerate() {
+            if !excluded.is_empty() && excluded.contains(&(idx as u32)) {
+                continue;
+            }
+            if !Self::matches_filter(entry, filter) {
+                continue;
+            }
+            total += 1;
+            if let Some(ref mut fc) = facets_out {
+                accumulate_doc_facets(fc, &entry.doc);
+            }
+            out.push((entry.doc.id, 1.0f32, entry.doc.year));
+        }
+        match sort_by {
+            SortBy::YearDesc => out.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0))),
+            SortBy::YearAsc => out.sort_by(|a, b| a.2.cmp(&b.2).then_with(|| a.0.cmp(&b.0))),
+            SortBy::IdDesc => out.sort_by_key(|a| std::cmp::Reverse(a.0)),
+            SortBy::Relevance | SortBy::IdAsc => out.sort_by_key(|a| a.0),
+        }
+        out.truncate(limit);
+        (out, total)
+    }
+
+    pub fn collect_prefix_stems(
+        &self,
+        prefix: &str,
+        field_mask: FieldMask,
+        out: &mut FxHashSet<String>,
+    ) {
+        if self.is_empty() || prefix.is_empty() {
+            return;
+        }
+        let guard = self.inner.read();
+        for (surf, (stem, in_tc)) in &guard.surfaces {
+            if matches!(field_mask, FieldMask::TitleAndCode | FieldMask::Title | FieldMask::Code)
+                && !*in_tc
+            {
+                continue;
+            }
+            if surf.starts_with(prefix) {
+                out.insert(stem.clone());
+            }
+        }
     }
 
     pub fn collect_infix_stems(
@@ -509,7 +664,9 @@ impl L0Memtable {
         }
         let guard = self.inner.read();
         for (surf, (stem, in_tc)) in &guard.surfaces {
-            if field_mask == FieldMask::TitleAndCode && !*in_tc {
+            if matches!(field_mask, FieldMask::TitleAndCode | FieldMask::Title | FieldMask::Code)
+                && !*in_tc
+            {
                 continue;
             }
             if surf.contains(needle) {
@@ -616,6 +773,121 @@ fn apply_prepared_locked(
         guard.postings.entry(stem).or_default().push(L0Posting { local_idx, packed_tf, positions });
     }
     !was_live
+}
+
+/// Counts `(tf_title, tf_code, tf_body)` directly from `(pos << 2) | field` positions.
+#[inline]
+pub fn count_field_tfs(positions: &[u32]) -> (u32, u32, u32) {
+    let mut t = 0u32;
+    let mut c = 0u32;
+    let mut b = 0u32;
+    for &ep in positions {
+        match ep & 3 {
+            0 => t += 1,
+            1 => c += 1,
+            _ => b += 1,
+        }
+    }
+    (t, c, b)
+}
+
+/// Computes BM25F score with query-time per-field weights `fw`.
+#[inline]
+pub fn bm25f_weighted_score(
+    term_idf: f32,
+    tf_t: u32,
+    tf_c: u32,
+    tf_b: u32,
+    fw: FieldWeights,
+) -> f32 {
+    let wt = if fw.title.is_finite() && fw.title > 0.0 { fw.title } else { 0.0 };
+    let wc = if fw.code.is_finite() && fw.code > 0.0 { fw.code } else { 0.0 };
+    let wb = if fw.body.is_finite() && fw.body > 0.0 { fw.body } else { 0.0 };
+    let wtf = wt * (tf_t as f32) + wc * (tf_c as f32) + wb * (tf_b as f32);
+    if !wtf.is_finite() || wtf <= 0.0 {
+        0.0
+    } else {
+        term_idf * ((2.2 * wtf) / (1.2 + wtf))
+    }
+}
+
+/// Phrase matcher supporting optional ordered token slop (`max_slop == 0` delegates directly to
+/// `match_exact_phrase` with zero overhead). Returns `Some((matched_in_title, first_body_pos))`.
+#[inline]
+pub fn match_phrase_with_slop(
+    term_positions: &[&[u32]],
+    max_slop: u32,
+) -> Option<(bool, Option<u32>)> {
+    if max_slop == 0 || term_positions.len() <= 1 {
+        return match_exact_phrase(term_positions);
+    }
+    let n = term_positions.len() as u32;
+    let mut matched = false;
+    let mut in_title = false;
+    let mut first_body = None;
+
+    for &p0_enc in term_positions[0] {
+        let field = p0_enc & 3;
+        if matched
+            && ((field == 0 && in_title) || (field == 2 && first_body.is_some()) || field == 1)
+        {
+            continue;
+        }
+        let start_pos = p0_enc >> 2;
+        let max_end_pos = start_pos.saturating_add(n - 1).saturating_add(max_slop);
+        let mut prev_pos = start_pos;
+        let mut ok = true;
+        for &plist in &term_positions[1..] {
+            let min_target = ((prev_pos + 1) << 2) | field;
+            let idx = plist.partition_point(|&v| v < min_target);
+            if idx >= plist.len() {
+                ok = false;
+                break;
+            }
+            let cand = plist[idx];
+            if (cand & 3) == field {
+                let np = cand >> 2;
+                if np > max_end_pos {
+                    ok = false;
+                    break;
+                }
+                prev_pos = np;
+            } else {
+                // Other fields are interleaved in sorted `(pos << 2) | field` order; scan ahead
+                // within the tiny `[prev_pos + 1 ..= max_end_pos]` window for matching `field`.
+                let mut found = None;
+                let max_enc = (max_end_pos << 2) | 3;
+                for &v in &plist[idx..] {
+                    if v > max_enc {
+                        break;
+                    }
+                    if (v & 3) == field && (v >> 2) > prev_pos {
+                        found = Some(v >> 2);
+                        break;
+                    }
+                }
+                match found {
+                    Some(np) if np <= max_end_pos => prev_pos = np,
+                    _ => {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+        }
+        if ok {
+            matched = true;
+            if field == 0 {
+                in_title = true;
+            } else if field == 2 && first_body.is_none() {
+                first_body = Some(start_pos);
+            }
+            if in_title && first_body.is_some() {
+                break;
+            }
+        }
+    }
+    matched.then_some((in_title, first_body))
 }
 
 /// Single-pass exact consecutive phrase matcher over `(pos << 2) | field_id` arrays.

@@ -114,22 +114,36 @@ class TalonHttpClient:
         limit: int | None = None,
         offset: int | None = None,
         filter: dict[str, Any] | None = None,
+        exclude_terms: list[str] | None = None,
+        field_weights: dict[str, float] | None = None,
+        sort_by: str | None = None,
         need_exact_total: bool | None = None,
         need_facets: bool | None = None,
         enable_proximity_boost: bool | None = None,
         highlight_body: bool | None = None,
         include_docs: bool | None = None,
+        highlight_pre: str | None = None,
+        highlight_post: str | None = None,
+        snippet_chars: int | None = None,
+        explain: bool | None = None,
     ) -> dict[str, Any]:
         payload: dict[str, Any] = {"q": query}
         opts = {
             "limit": limit,
             "offset": offset,
             "filter": filter,
+            "exclude_terms": exclude_terms,
+            "field_weights": field_weights,
+            "sort_by": sort_by,
             "need_exact_total": need_exact_total,
             "need_facets": need_facets,
             "enable_proximity_boost": enable_proximity_boost,
             "highlight_body": highlight_body,
             "include_docs": include_docs,
+            "highlight_pre": highlight_pre,
+            "highlight_post": highlight_post,
+            "snippet_chars": snippet_chars,
+            "explain": explain,
         }
         for k, v in opts.items():
             if v is not None:

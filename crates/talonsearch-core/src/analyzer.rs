@@ -5,6 +5,31 @@ use std::cell::RefCell;
 
 thread_local! {
     static EN_STEMMER: RefCell<Stemmer> = RefCell::new(Stemmer::create(Algorithm::English));
+    static EXTRA_STEMMER: RefCell<Option<(StemmerMode, Stemmer)>> = const { RefCell::new(None) };
+}
+
+fn snowball_algorithm(mode: StemmerMode) -> Option<Algorithm> {
+    match mode {
+        StemmerMode::English => Some(Algorithm::English),
+        StemmerMode::None => None,
+        StemmerMode::Arabic => Some(Algorithm::Arabic),
+        StemmerMode::Danish => Some(Algorithm::Danish),
+        StemmerMode::Dutch => Some(Algorithm::Dutch),
+        StemmerMode::Finnish => Some(Algorithm::Finnish),
+        StemmerMode::French => Some(Algorithm::French),
+        StemmerMode::German => Some(Algorithm::German),
+        StemmerMode::Greek => Some(Algorithm::Greek),
+        StemmerMode::Hungarian => Some(Algorithm::Hungarian),
+        StemmerMode::Italian => Some(Algorithm::Italian),
+        StemmerMode::Norwegian => Some(Algorithm::Norwegian),
+        StemmerMode::Portuguese => Some(Algorithm::Portuguese),
+        StemmerMode::Romanian => Some(Algorithm::Romanian),
+        StemmerMode::Russian => Some(Algorithm::Russian),
+        StemmerMode::Spanish => Some(Algorithm::Spanish),
+        StemmerMode::Swedish => Some(Algorithm::Swedish),
+        StemmerMode::Tamil => Some(Algorithm::Tamil),
+        StemmerMode::Turkish => Some(Algorithm::Turkish),
+    }
 }
 
 /// Zero-allocation handle to the thread-local stemmer (or no-op in `StemmerMode::None`).
@@ -21,29 +46,58 @@ impl Analyzer {
 
     #[inline]
     pub fn with_stem_lower<R>(&self, lower: &str, f: impl FnOnce(&str) -> R) -> R {
-        match self.mode {
-            StemmerMode::English if lower.len() >= 3 => EN_STEMMER.with(|cell| {
+        if lower.len() < 3 || self.mode == StemmerMode::None {
+            return f(lower);
+        }
+        if self.mode == StemmerMode::English {
+            return EN_STEMMER.with(|cell| {
                 let st = cell.borrow();
                 let stemmed = st.stem(lower);
                 f(stemmed.as_ref())
-            }),
-            _ => f(lower),
+            });
         }
+        let Some(alg) = snowball_algorithm(self.mode) else {
+            return f(lower);
+        };
+        EXTRA_STEMMER.with(|cell| {
+            let mut slot = cell.borrow_mut();
+            if slot.as_ref().is_none_or(|(m, _)| *m != self.mode) {
+                *slot = Some((self.mode, Stemmer::create(alg)));
+            }
+            let stemmed = slot.as_ref().unwrap().1.stem(lower);
+            f(stemmed.as_ref())
+        })
     }
 
     #[inline]
     pub fn stem_lower<'a>(&self, lower: &'a str) -> Cow<'a, str> {
-        match self.mode {
-            StemmerMode::English if lower.len() >= 3 => EN_STEMMER.with(|cell| {
+        if lower.len() < 3 || self.mode == StemmerMode::None {
+            return Cow::Borrowed(lower);
+        }
+        if self.mode == StemmerMode::English {
+            return EN_STEMMER.with(|cell| {
                 let st = cell.borrow();
                 match st.stem(lower) {
                     Cow::Borrowed(s) if s.len() == lower.len() => Cow::Borrowed(lower),
                     Cow::Borrowed(s) => Cow::Owned(s.to_owned()),
                     Cow::Owned(o) => Cow::Owned(o),
                 }
-            }),
-            _ => Cow::Borrowed(lower),
+            });
         }
+        let Some(alg) = snowball_algorithm(self.mode) else {
+            return Cow::Borrowed(lower);
+        };
+        EXTRA_STEMMER.with(|cell| {
+            let mut slot = cell.borrow_mut();
+            if slot.as_ref().is_none_or(|(m, _)| *m != self.mode) {
+                *slot = Some((self.mode, Stemmer::create(alg)));
+            }
+            match slot.as_ref().unwrap().1.stem(lower) {
+                Cow::Borrowed(s) if s.len() == lower.len() => Cow::Borrowed(lower),
+                Cow::Borrowed(s) => Cow::Owned(s.to_owned()),
+                Cow::Owned(o) => Cow::Owned(o),
+            }
+        })
     }
 
     #[inline]
@@ -255,23 +309,40 @@ pub fn damerau_levenshtein_bounded(a: &str, b: &str, max_dist: u8) -> Option<u8>
     (d <= max_dist).then_some(d)
 }
 
-fn format_window(body: &str, ms: usize, me: usize) -> String {
-    let mut win_start = ms.saturating_sub(60);
+/// Customizable snippet tag and window sizing options.
+#[derive(Debug, Clone, Copy)]
+pub struct SnippetOpts<'a> {
+    pub pre: &'a str,
+    pub post: &'a str,
+    pub max_chars: usize,
+}
+
+impl Default for SnippetOpts<'static> {
+    fn default() -> Self {
+        Self { pre: "<mark>", post: "</mark>", max_chars: 180 }
+    }
+}
+
+fn format_window_opts(body: &str, ms: usize, me: usize, opts: SnippetOpts<'_>) -> String {
+    let max_c = opts.max_chars.clamp(24, 4096);
+    let pre_ctx = (max_c / 3).min(256);
+    let post_ctx = max_c.saturating_sub(pre_ctx);
+    let mut win_start = ms.saturating_sub(pre_ctx);
     while win_start > 0 && !body.is_char_boundary(win_start) {
         win_start -= 1;
     }
-    let mut win_end = (me + 100).min(body.len());
+    let mut win_end = (me + post_ctx).min(body.len());
     while win_end < body.len() && !body.is_char_boundary(win_end) {
         win_end += 1;
     }
-    let mut out = String::with_capacity(win_end - win_start + 24);
+    let mut out = String::with_capacity(win_end - win_start + opts.pre.len() + opts.post.len() + 8);
     if win_start > 0 {
         out.push_str("...");
     }
     out.push_str(&body[win_start..ms]);
-    out.push_str("<mark>");
+    out.push_str(opts.pre);
     out.push_str(&body[ms..me]);
-    out.push_str("</mark>");
+    out.push_str(opts.post);
     out.push_str(&body[me..win_end]);
     if win_end < body.len() {
         out.push_str("...");
@@ -334,6 +405,15 @@ pub fn highlight_snippet_at_pos(
     start_tok_pos: u32,
     phrase_len: usize,
 ) -> Option<String> {
+    highlight_snippet_at_pos_opts(body, start_tok_pos, phrase_len, SnippetOpts::default())
+}
+
+pub fn highlight_snippet_at_pos_opts(
+    body: &str,
+    start_tok_pos: u32,
+    phrase_len: usize,
+    opts: SnippetOpts<'_>,
+) -> Option<String> {
     if body.is_empty() || phrase_len == 0 {
         return None;
     }
@@ -352,7 +432,7 @@ pub fn highlight_snippet_at_pos(
         true
     });
     match (ms, me) {
-        (Some(s), Some(e)) => Some(format_window(body, s, e)),
+        (Some(s), Some(e)) => Some(format_window_opts(body, s, e, opts)),
         _ => None,
     }
 }
@@ -364,6 +444,16 @@ pub fn highlight_snippet_opt(
     query_stems: &[String],
     is_phrase: bool,
     mode: StemmerMode,
+) -> Option<String> {
+    highlight_snippet_opts(text, query_stems, is_phrase, mode, SnippetOpts::default())
+}
+
+pub fn highlight_snippet_opts(
+    text: &str,
+    query_stems: &[String],
+    is_phrase: bool,
+    mode: StemmerMode,
+    opts: SnippetOpts<'_>,
 ) -> Option<String> {
     if text.is_empty() || query_stems.is_empty() {
         return None;
@@ -426,5 +516,91 @@ pub fn highlight_snippet_opt(
         true
     });
 
-    found_match.or(first_single).map(|(ms, me)| format_window(text, ms, me))
+    found_match.or(first_single).map(|(ms, me)| format_window_opts(text, ms, me, opts))
+}
+
+/// Fast exact-phrase-only highlighter with first-byte ASCII pre-filtering (skips ~95% of tokens
+/// without lowercasing or stemming). Returns `None` when the exact phrase does not occur in `text`.
+pub fn highlight_phrase_exact_opt(
+    text: &str,
+    query_stems: &[String],
+    mode: StemmerMode,
+) -> Option<String> {
+    highlight_phrase_exact_opts(text, query_stems, mode, SnippetOpts::default())
+}
+
+pub fn highlight_phrase_exact_opts(
+    text: &str,
+    query_stems: &[String],
+    mode: StemmerMode,
+    opts: SnippetOpts<'_>,
+) -> Option<String> {
+    if text.is_empty() || query_stems.is_empty() {
+        return None;
+    }
+    let qlen = query_stems.len();
+    let ascii_fast = text.is_ascii()
+        && matches!(mode, StemmerMode::English | StemmerMode::None)
+        && query_stems.iter().all(|s| !s.is_empty() && s.is_ascii());
+    let first_b0 = if ascii_fast { query_stems[0].as_bytes()[0] } else { 0 };
+    let analyzer = Analyzer::new(mode);
+    let mut buf = [0u8; 64];
+    let mut phrase_start_byte = 0usize;
+    let mut matched_prefix = 0usize;
+    let mut found_match: Option<(usize, usize)> = None;
+
+    for_each_token_span(text, |_tok_idx, s, i| {
+        let tok_slice = &text[s..i];
+        if ascii_fast {
+            let b0 = tok_slice.as_bytes()[0].to_ascii_lowercase();
+            let want = query_stems[matched_prefix].as_bytes()[0];
+            if b0 != want && b0 != first_b0 {
+                matched_prefix = 0;
+                return true;
+            }
+        }
+        let mut check_stem = |stem: &str| -> Option<(usize, usize)> {
+            if stem == query_stems[matched_prefix] {
+                if matched_prefix == 0 {
+                    phrase_start_byte = s;
+                }
+                matched_prefix += 1;
+                if matched_prefix == qlen {
+                    return Some((phrase_start_byte, i));
+                }
+            } else if stem == query_stems[0] {
+                phrase_start_byte = s;
+                matched_prefix = 1;
+                if qlen == 1 {
+                    return Some((s, i));
+                }
+            } else {
+                matched_prefix = 0;
+            }
+            None
+        };
+
+        let hit = if tok_slice.is_ascii() && tok_slice.len() <= buf.len() {
+            let bytes = tok_slice.as_bytes();
+            for (dst, &src) in buf[..bytes.len()].iter_mut().zip(bytes) {
+                *dst = src.to_ascii_lowercase();
+            }
+            #[expect(
+                unsafe_code,
+                reason = "ASCII alphanumeric token lowercased into stack buffer is valid UTF-8"
+            )]
+            let lower = unsafe { std::str::from_utf8_unchecked(&buf[..bytes.len()]) };
+            analyzer.with_stem_lower(lower, &mut check_stem)
+        } else {
+            let lower = tok_slice.to_lowercase();
+            analyzer.with_stem_lower(&lower, &mut check_stem)
+        };
+        if let Some(m) = hit {
+            found_match = Some(m);
+            return false;
+        }
+        true
+    });
+
+    found_match.map(|(ms, me)| format_window_opts(text, ms, me, opts))
 }

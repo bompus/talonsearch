@@ -35,7 +35,18 @@ const FLAG_HAS_TENANT = 4;
 const FLAG_HAS_YEAR_MIN = 8;
 const FLAG_HAS_YEAR_MAX = 16;
 const MAX_U32 = 0xffff_ffff;
-const ALLOWED_FILTER_KEYS = new Set(["tenant_id", "status", "category", "year_min", "year_max"]);
+const ALLOWED_FILTER_KEYS = new Set([
+  "tenant_id",
+  "tenant_ids",
+  "status",
+  "statuses",
+  "exclude_statuses",
+  "category",
+  "categories",
+  "exclude_categories",
+  "year_min",
+  "year_max",
+]);
 const MAX_SAFE_BIGINT = BigInt(Number.MAX_SAFE_INTEGER);
 const textEncoder = new TextEncoder();
 
@@ -513,24 +524,50 @@ export class TalonNativeIndex {
     if (!this.handle || !this.fastSearch) {
       throw new Error("TalonNativeIndex handle is closed");
     }
-    const rawLimit = opts?.limit ?? 20;
+    if (opts === undefined) {
+      const count = this.fastSearch(query, 20, FLAG_PROXIMITY_BOOST, 0, 0, 0, null, null);
+      const hits: SearchHit[] = new Array<SearchHit>(count);
+      for (let i = 0; i < count; i++) {
+        hits[i] = {
+          id: safeBigIntToNumber(this.fastIds[i] ?? 0n, "hit.id"),
+          score: this.fastScores[i] ?? 0,
+        };
+      }
+      return { hits, total_hits: safeBigIntToNumber(this.fastTotal[0] ?? 0n, "total_hits") };
+    }
+    const rawLimit = opts.limit ?? 20;
     const limit = Number.isFinite(rawLimit) ? Math.max(1, Math.trunc(rawLimit)) : 20;
     const offset =
-      opts?.offset && Number.isFinite(opts.offset) ? Math.max(0, Math.trunc(opts.offset)) : 0;
+      opts.offset && Number.isFinite(opts.offset) ? Math.max(0, Math.trunc(opts.offset)) : 0;
+    const f = opts.filter;
+    const hasExtendedFilter =
+      f !== undefined &&
+      (f.tenant_ids !== undefined ||
+        f.statuses !== undefined ||
+        f.exclude_statuses !== undefined ||
+        f.categories !== undefined ||
+        f.exclude_categories !== undefined);
     if (
-      !opts?.need_facets &&
-      !opts?.highlight_body &&
-      !opts?.include_docs &&
+      !opts.need_facets &&
+      !opts.highlight_body &&
+      !opts.include_docs &&
+      !opts.explain &&
+      !opts.field_weights &&
+      (!opts.sort_by || opts.sort_by === "relevance") &&
+      (!opts.exclude_terms || opts.exclude_terms.length === 0) &&
+      !opts.highlight_pre &&
+      !opts.highlight_post &&
+      opts.snippet_chars === undefined &&
+      !hasExtendedFilter &&
       offset === 0 &&
       limit <= FAST_MAX_LIMIT
     ) {
-      const f = opts?.filter;
       validateFilterObject(f);
       let flags = 0;
-      if (opts?.need_exact_total) {
+      if (opts.need_exact_total) {
         flags |= FLAG_EXACT_TOTAL;
       }
-      if (opts?.enable_proximity_boost ?? true) {
+      if (opts.enable_proximity_boost ?? true) {
         flags |= FLAG_PROXIMITY_BOOST;
       }
       let tenantId = 0;
@@ -581,12 +618,19 @@ export class TalonNativeIndex {
       query,
       limit,
       offset,
-      filter: opts?.filter ?? {},
-      need_exact_total: opts?.need_exact_total ?? false,
-      need_facets: opts?.need_facets ?? false,
-      enable_proximity_boost: opts?.enable_proximity_boost ?? true,
-      highlight_body: opts?.highlight_body ?? false,
-      include_docs: opts?.include_docs ?? false,
+      filter: opts.filter ?? {},
+      ...(opts.exclude_terms ? { exclude_terms: opts.exclude_terms } : {}),
+      ...(opts.field_weights ? { field_weights: opts.field_weights } : {}),
+      ...(opts.sort_by ? { sort_by: opts.sort_by } : {}),
+      need_exact_total: opts.need_exact_total ?? false,
+      need_facets: opts.need_facets ?? false,
+      enable_proximity_boost: opts.enable_proximity_boost ?? true,
+      highlight_body: opts.highlight_body ?? false,
+      include_docs: opts.include_docs ?? false,
+      ...(opts.highlight_pre !== undefined ? { highlight_pre: opts.highlight_pre } : {}),
+      ...(opts.highlight_post !== undefined ? { highlight_post: opts.highlight_post } : {}),
+      ...(opts.snippet_chars !== undefined ? { snippet_chars: opts.snippet_chars } : {}),
+      explain: opts.explain ?? false,
     });
     return r.search ?? { hits: [], total_hits: 0 };
   }

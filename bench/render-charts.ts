@@ -237,7 +237,7 @@ function makeCompareLatencySvg(theme: "dark" | "light"): string {
 
   return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 ${height}" width="760" height="${height}" role="img" aria-labelledby="t d">
   <title id="t">Head-to-Head Query Latency (200,000 docs, p50)</title>
-  <desc id="d">Median query latency across 6 core workloads comparing TalonSearch against 9 competing search engines and PostgreSQL extensions.</desc>
+  <desc id="d">Median query latency across 6 core workloads comparing TalonSearch against 11 competing search engines and PostgreSQL extensions.</desc>
   <rect width="760" height="${height}" rx="10" fill="${p.bg}" stroke="${p.border}"/>
   <text x="18" y="28" font-family="ui-sans-serif,system-ui,sans-serif" font-size="15" font-weight="700" fill="${p.text}">Head-to-Head Query Latency (200,000 docs, p50)</text>
   <text x="18" y="47" font-family="ui-sans-serif,system-ui,sans-serif" font-size="12" fill="${p.muted}">Same frozen 200k corpus · 3-round isolated medians · lower is better · N/A = unsupported or broken</text>
