@@ -1,0 +1,22 @@
+[package]
+name = "talonsearch-mysql-cdc"
+description = "Pure-Rust MySQL and MariaDB binlog v4 row-based CDC decoder, TLS/auth streamer, and snapshot-backfill connector for TalonSearch"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+crc32fast.workspace = true
+mimalloc.workspace = true
+rustc-hash.workspace = true
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+serde.workspace = true
+serde_json.workspace = true
+sha2 = "0.10"
+talonsearch-core = { path = "../talonsearch-core" }
+webpki-roots = "0.26"

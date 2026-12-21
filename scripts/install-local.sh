@@ -90,6 +90,7 @@ if [[ "$MODE" == "check" ]]; then
     "$CURRENT_LINK" \
     "$BIN_DIR/talonsearchd" \
     "$BIN_DIR/talonsearch-pg-cdc" \
+    "$BIN_DIR/talonsearch-mysql-cdc" \
     "$LIB_DIR/$LIB_NAME" \
     "$LIB_DIR/$SQLITE_LIB_NAME" \
     "$CURRENT_LINK/sdk/dist/native.js" \
@@ -105,8 +106,10 @@ if [[ "$MODE" == "check" ]]; then
 
   daemon_ver="$("$BIN_DIR/talonsearchd" --version 2>/dev/null || true)"
   cdc_ver="$("$BIN_DIR/talonsearch-pg-cdc" --version 2>/dev/null || true)"
+  mysql_cdc_ver="$("$BIN_DIR/talonsearch-mysql-cdc" --version 2>/dev/null || true)"
   expected_daemon="talonsearchd ${PKG_VERSION} (${GIT_SHA})"
   expected_cdc="talonsearch-pg-cdc ${PKG_VERSION} (${GIT_SHA})"
+  expected_mysql_cdc="talonsearch-mysql-cdc ${PKG_VERSION} (${GIT_SHA})"
 
   stale=0
   if [[ "$daemon_ver" != "$expected_daemon" ]]; then
@@ -115,6 +118,10 @@ if [[ "$MODE" == "check" ]]; then
   fi
   if [[ "$cdc_ver" != "$expected_cdc" ]]; then
     echo "stale talonsearch-pg-cdc: installed='$cdc_ver' expected='$expected_cdc'" >&2
+    stale=1
+  fi
+  if [[ "$mysql_cdc_ver" != "$expected_mysql_cdc" ]]; then
+    echo "stale talonsearch-mysql-cdc: installed='$mysql_cdc_ver' expected='$expected_mysql_cdc'" >&2
     stale=1
   fi
   if ! grep -Fq "\"git_sha\": \"${GIT_SHA}\"" "$BUILD_INFO"; then
@@ -202,9 +209,10 @@ mkdir -p "$STAGE_DIR/bin" "$STAGE_DIR/lib" "$STAGE_DIR/sdk"
 
 cp -f "$REPO_ROOT/target/release/talonsearchd" "$STAGE_DIR/bin/talonsearchd"
 cp -f "$REPO_ROOT/target/release/talonsearch-pg-cdc" "$STAGE_DIR/bin/talonsearch-pg-cdc"
+cp -f "$REPO_ROOT/target/release/talonsearch-mysql-cdc" "$STAGE_DIR/bin/talonsearch-mysql-cdc"
 cp -f "$REPO_ROOT/target/release/$LIB_NAME" "$STAGE_DIR/lib/$LIB_NAME"
 cp -f "$REPO_ROOT/target/release/$SQLITE_LIB_NAME" "$STAGE_DIR/lib/$SQLITE_LIB_NAME"
-chmod 0755 "$STAGE_DIR/bin/talonsearchd" "$STAGE_DIR/bin/talonsearch-pg-cdc" "$STAGE_DIR/lib/$LIB_NAME" "$STAGE_DIR/lib/$SQLITE_LIB_NAME"
+chmod 0755 "$STAGE_DIR/bin/talonsearchd" "$STAGE_DIR/bin/talonsearch-pg-cdc" "$STAGE_DIR/bin/talonsearch-mysql-cdc" "$STAGE_DIR/lib/$LIB_NAME" "$STAGE_DIR/lib/$SQLITE_LIB_NAME"
 
 cp -R "$REPO_ROOT/packages/talonsearch/dist" "$STAGE_DIR/sdk/dist"
 cp -f "$REPO_ROOT/packages/talonsearch/package.json" "$STAGE_DIR/sdk/package.json"
@@ -253,6 +261,7 @@ atomic_symlink() {
 
 atomic_symlink "$CURRENT_LINK/bin/talonsearchd" "$BIN_DIR/talonsearchd"
 atomic_symlink "$CURRENT_LINK/bin/talonsearch-pg-cdc" "$BIN_DIR/talonsearch-pg-cdc"
+atomic_symlink "$CURRENT_LINK/bin/talonsearch-mysql-cdc" "$BIN_DIR/talonsearch-mysql-cdc"
 atomic_symlink "$CURRENT_LINK/lib/$LIB_NAME" "$LIB_DIR/$LIB_NAME"
 atomic_symlink "$CURRENT_LINK/lib/$SQLITE_LIB_NAME" "$LIB_DIR/$SQLITE_LIB_NAME"
 atomic_symlink "$CURRENT_LINK/build-info.json" "$SHARE_DIR/build-info.json"
@@ -275,3 +284,4 @@ done < <(find "$RELEASES_DIR" -mindepth 1 -maxdepth 1 -type d -printf '%T@ %p\n'
 echo "installed talonsearch ${EXPECTED_BUILD_VERSION} -> ${RELEASE_DIR}"
 "$BIN_DIR/talonsearchd" --version
 "$BIN_DIR/talonsearch-pg-cdc" --version
+"$BIN_DIR/talonsearch-mysql-cdc" --version

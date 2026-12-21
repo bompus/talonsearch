@@ -1,0 +1,938 @@
+pub mod binlog;
+pub mod wire;
+
+use crate::binlog::{BinlogDecoder, BinlogEvent, EventHeader, RowValue, TableMapInfo};
+use rustc_hash::FxHashMap;
+use serde::{Deserialize, Serialize};
+use std::fs::{self, File};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use talonsearch_core::doc::DocInput;
+use talonsearch_core::schema::IndexSchema;
+use talonsearch_core::TalonEngine;
+
+/// Column mapping from one MySQL/MariaDB table (`schema.table`) to TalonSearch `DocInput` fields.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TableMapping {
+    pub schema: String,
+    pub table: String,
+    pub id_col: String,
+    pub title_col: String,
+    #[serde(default)]
+    pub code_col: Option<String>,
+    #[serde(default)]
+    pub body_col: Option<String>,
+    #[serde(default)]
+    pub tenant_id_col: Option<String>,
+    #[serde(default)]
+    pub category_col: Option<String>,
+    #[serde(default)]
+    pub status_col: Option<String>,
+    #[serde(default)]
+    pub year_col: Option<String>,
+    /// Optional explicit ordered column list (fallback when neither `INFORMATION_SCHEMA` nor
+    /// MySQL 8.0 `binlog_row_metadata=FULL` supplies column names).
+    #[serde(default)]
+    pub columns: Option<Vec<String>>,
+    /// Optional per-table index directory (relative to `--index-dir` or absolute) so independent
+    /// table primary keys never collide inside one TalonSearch index.
+    #[serde(default)]
+    pub index_dir: Option<String>,
+    /// Optional per-table `IndexSchema` used when creating a new per-table index directory.
+    #[serde(default)]
+    pub index_schema: Option<IndexSchema>,
+    /// Optional SQL predicate appended as `WHERE (<expr>)` to initial `SELECT` backfill queries.
+    #[serde(default)]
+    pub backfill_where: Option<String>,
+    /// Optional soft-delete flag column: skipped on backfill/insert, emits `Delete` on update.
+    #[serde(default)]
+    pub soft_delete_col: Option<String>,
+    /// Column text value indicating a soft-deleted row (defaults to `"1"` for MySQL TINYINT(1)).
+    #[serde(default)]
+    pub soft_delete_value: Option<String>,
+}
+
+/// Durable binlog replication checkpoint persisted atomically after WAL fsync.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BinlogCheckpoint {
+    pub file: String,
+    pub pos: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gtid: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+struct ResolvedTable {
+    engine_idx: usize,
+    id: usize,
+    title: usize,
+    code: Option<usize>,
+    body: Option<usize>,
+    tenant_id: Option<usize>,
+    category: Option<usize>,
+    status: Option<usize>,
+    year: Option<usize>,
+    soft_delete: Option<usize>,
+    soft_delete_value: String,
+}
+
+#[derive(Debug, Default)]
+pub struct CdcStats {
+    pub inserts: u64,
+    pub updates: u64,
+    pub deletes: u64,
+    pub commits: u64,
+    pub backfilled: u64,
+    pub truncates: u64,
+    pub rotates: u64,
+}
+
+enum DocOp {
+    Upsert(DocInput),
+    Delete(u64),
+}
+
+struct PendingOp {
+    engine_idx: usize,
+    op: DocOp,
+}
+
+/// Stateful MySQL/MariaDB Binlog v4 consumer routing committed row events into one or more
+/// `TalonEngine` instances, with per-transaction batching, soft-delete handling, and atomic
+/// WAL-synced binlog checkpoint persistence.
+pub struct MysqlCdcProcessor {
+    engines: Vec<Arc<TalonEngine>>,
+    mappings: FxHashMap<String, (TableMapping, usize)>,
+    mapping_list: Vec<TableMapping>,
+    /// External column lists (`schema.table` -> ordered column names) populated from `INFORMATION_SCHEMA`.
+    table_columns: FxHashMap<String, Vec<String>>,
+    resolved: FxHashMap<u64, ResolvedTable>,
+    pub decoder: BinlogDecoder,
+    checkpoint_path: Option<PathBuf>,
+    checkpoint: BinlogCheckpoint,
+    current_file: String,
+    current_gtid: Option<String>,
+    in_tx: bool,
+    pending: Vec<PendingOp>,
+    wal_dirty: Vec<bool>,
+    pub stats: CdcStats,
+}
+
+impl std::fmt::Debug for MysqlCdcProcessor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MysqlCdcProcessor")
+            .field("engines", &self.engines.len())
+            .field("checkpoint", &self.checkpoint)
+            .field("in_tx", &self.in_tx)
+            .field("pending", &self.pending.len())
+            .field("stats", &self.stats)
+            .finish_non_exhaustive()
+    }
+}
+
+impl MysqlCdcProcessor {
+    /// Creates a processor routing all `mappings` to a single shared `TalonEngine`.
+    pub fn new(
+        engine: Arc<TalonEngine>,
+        mappings: Vec<TableMapping>,
+        checkpoint_path: Option<PathBuf>,
+    ) -> io::Result<Self> {
+        let pairs: Vec<(TableMapping, Arc<TalonEngine>)> =
+            mappings.into_iter().map(|m| (m, Arc::clone(&engine))).collect();
+        Self::new_multi_with_default(Some(engine), pairs, checkpoint_path)
+    }
+
+    /// Creates a multi-table processor where each `TableMapping` routes to its own `TalonEngine`.
+    pub fn new_multi(
+        entries: Vec<(TableMapping, Arc<TalonEngine>)>,
+        checkpoint_path: Option<PathBuf>,
+    ) -> io::Result<Self> {
+        Self::new_multi_with_default(None, entries, checkpoint_path)
+    }
+
+    fn new_multi_with_default(
+        default_engine: Option<Arc<TalonEngine>>,
+        entries: Vec<(TableMapping, Arc<TalonEngine>)>,
+        checkpoint_path: Option<PathBuf>,
+    ) -> io::Result<Self> {
+        let mut engines: Vec<Arc<TalonEngine>> = Vec::new();
+        if let Some(def) = default_engine {
+            engines.push(def);
+        }
+        let mut map = FxHashMap::default();
+        let mut mapping_list = Vec::with_capacity(entries.len());
+        let mut table_columns = FxHashMap::default();
+        for (m, eng) in entries {
+            let engine_idx = if let Some(idx) = engines.iter().position(|e| Arc::ptr_eq(e, &eng)) {
+                idx
+            } else {
+                let idx = engines.len();
+                engines.push(eng);
+                idx
+            };
+            let key = format!("{}.{}", m.schema, m.table);
+            if let Some(ref cols) = m.columns {
+                table_columns.insert(key.clone(), cols.clone());
+            }
+            map.insert(key, (m.clone(), engine_idx));
+            mapping_list.push(m);
+        }
+        let checkpoint = if let Some(ref p) = checkpoint_path {
+            if p.exists() {
+                let raw = fs::read_to_string(p)?;
+                serde_json::from_str::<BinlogCheckpoint>(&raw).map_err(|e| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("corrupt binlog checkpoint in {}: {e}", p.display()),
+                    )
+                })?
+            } else {
+                BinlogCheckpoint::default()
+            }
+        } else {
+            BinlogCheckpoint::default()
+        };
+        let current_file = checkpoint.file.clone();
+        let current_gtid = checkpoint.gtid.clone();
+        let wal_dirty = vec![false; engines.len()];
+        Ok(Self {
+            engines,
+            mappings: map,
+            mapping_list,
+            table_columns,
+            resolved: FxHashMap::default(),
+            decoder: BinlogDecoder::new(),
+            checkpoint_path,
+            checkpoint,
+            current_file,
+            current_gtid,
+            in_tx: false,
+            pending: Vec::new(),
+            wal_dirty,
+            stats: CdcStats::default(),
+        })
+    }
+
+    pub fn checkpoint(&self) -> &BinlogCheckpoint {
+        &self.checkpoint
+    }
+
+    pub const fn is_idle(&self) -> bool {
+        !self.in_tx && self.pending.is_empty()
+    }
+
+    pub fn engine(&self) -> &Arc<TalonEngine> {
+        &self.engines[0]
+    }
+
+    pub fn engine_for_table(&self, schema: &str, table: &str) -> Option<&Arc<TalonEngine>> {
+        let key = format!("{schema}.{table}");
+        self.mappings.get(&key).map(|(_, idx)| &self.engines[*idx])
+    }
+
+    pub fn engines(&self) -> &[Arc<TalonEngine>] {
+        &self.engines
+    }
+
+    pub fn mappings(&self) -> &[TableMapping] {
+        &self.mapping_list
+    }
+
+    /// Registers ordered column names and unsigned flags for `schema.table` (e.g. from `INFORMATION_SCHEMA`).
+    pub fn set_table_metadata(
+        &mut self,
+        schema: &str,
+        table: &str,
+        columns: Vec<String>,
+        unsigned_flags: Vec<bool>,
+    ) {
+        self.table_columns.insert(format!("{schema}.{table}"), columns);
+        self.decoder.set_table_unsigned(schema, table, unsigned_flags);
+    }
+
+    pub fn compact_all(&self, threads: usize) -> io::Result<()> {
+        for eng in &self.engines {
+            if eng.segment_count() > 1 {
+                eng.compact(threads)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn compact_all_tiered(&self, threads: usize) -> io::Result<()> {
+        for eng in &self.engines {
+            let _ = eng.compact_tiered(threads)?;
+        }
+        Ok(())
+    }
+
+    /// Fsyncs every dirty engine's WAL before atomically persisting the new binlog checkpoint.
+    pub fn record_checkpoint(&mut self, ckpt: BinlogCheckpoint) -> io::Result<()> {
+        if ckpt.file.is_empty() || ckpt.pos == 0 {
+            return Ok(());
+        }
+        for (idx, dirty) in self.wal_dirty.iter_mut().enumerate() {
+            if *dirty {
+                self.engines[idx].sync_wal()?;
+                *dirty = false;
+            }
+        }
+        self.current_file.clone_from(&ckpt.file);
+        self.current_gtid.clone_from(&ckpt.gtid);
+        self.checkpoint = ckpt;
+        if let Some(ref p) = self.checkpoint_path {
+            write_checkpoint_atomic(p, &self.checkpoint)?;
+        }
+        Ok(())
+    }
+
+    /// Decodes and applies one raw Binlog v4 event frame (starting at the 19-byte event header).
+    pub fn apply_raw_event(&mut self, frame: &[u8]) -> io::Result<()> {
+        let (header, ev) = self
+            .decoder
+            .decode_event(frame)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+        self.apply_event(&header, ev)
+    }
+
+    pub fn apply_event(&mut self, header: &EventHeader, ev: BinlogEvent) -> io::Result<()> {
+        match ev {
+            BinlogEvent::FormatDescription { .. } | BinlogEvent::Ignored { .. } => {}
+            BinlogEvent::Rotate { next_position, next_file } => {
+                if !next_file.is_empty() {
+                    self.current_file.clone_from(&next_file);
+                    self.stats.rotates += 1;
+                    // Real rotation (non-zero timestamp) outside an active transaction advances checkpoint.
+                    if header.timestamp != 0 && self.is_idle() && next_position > 0 {
+                        let ckpt = BinlogCheckpoint {
+                            file: next_file,
+                            pos: next_position,
+                            gtid: self.current_gtid.clone(),
+                        };
+                        self.record_checkpoint(ckpt)?;
+                    }
+                }
+            }
+            BinlogEvent::Gtid { gtid } => {
+                self.current_gtid = Some(gtid);
+            }
+            BinlogEvent::Query { schema, query } => {
+                let trimmed = query.trim();
+                if trimmed.eq_ignore_ascii_case("BEGIN") {
+                    self.in_tx = true;
+                    self.pending.clear();
+                } else if trimmed.eq_ignore_ascii_case("COMMIT") {
+                    self.commit_tx(u64::from(header.next_position))?;
+                } else if trimmed.eq_ignore_ascii_case("ROLLBACK") {
+                    self.in_tx = false;
+                    self.pending.clear();
+                } else if trimmed.len() >= 8 && trimmed[..8].eq_ignore_ascii_case("TRUNCATE") {
+                    self.stats.truncates += 1;
+                    eprintln!(
+                        "talonsearch-mysql-cdc: TRUNCATE on schema '{schema}' is not mirrored ({trimmed}); rebuild affected index if needed"
+                    );
+                }
+            }
+            BinlogEvent::Xid { .. } => {
+                self.commit_tx(u64::from(header.next_position))?;
+            }
+            BinlogEvent::TableMap(tm) => {
+                self.resolve_table_map(&tm)?;
+            }
+            BinlogEvent::WriteRows { table_id, rows } => {
+                for row in &rows {
+                    if let Some((engine_idx, is_del)) = self.check_soft_delete(table_id, row) {
+                        if !is_del {
+                            if let Some(doc) = self.row_to_doc(table_id, row)? {
+                                self.apply_or_queue(engine_idx, DocOp::Upsert(doc))?;
+                                self.stats.inserts += 1;
+                            }
+                        }
+                    }
+                }
+                if !self.in_tx && header.next_position > 0 && !self.current_file.is_empty() {
+                    self.record_checkpoint(BinlogCheckpoint {
+                        file: self.current_file.clone(),
+                        pos: u64::from(header.next_position),
+                        gtid: self.current_gtid.clone(),
+                    })?;
+                }
+            }
+            BinlogEvent::UpdateRows { table_id, rows } => {
+                for (before, after) in &rows {
+                    let old_id = self.extract_engine_and_id(table_id, before)?.map(|(_, id)| id);
+                    let new_pair = self.extract_engine_and_id(table_id, after)?;
+                    if let Some((engine_idx, new_id)) = new_pair {
+                        let pk_changed = old_id.is_some_and(|oid| oid != new_id);
+                        let is_del =
+                            self.check_soft_delete(table_id, after).is_some_and(|(_, d)| d);
+                        if is_del {
+                            if pk_changed {
+                                self.apply_or_queue(engine_idx, DocOp::Delete(old_id.unwrap()))?;
+                            }
+                            self.apply_or_queue(engine_idx, DocOp::Delete(new_id))?;
+                            self.stats.deletes += 1;
+                        } else {
+                            if pk_changed {
+                                self.apply_or_queue(engine_idx, DocOp::Delete(old_id.unwrap()))?;
+                            }
+                            if let Some(doc) = self.row_to_doc(table_id, after)? {
+                                self.apply_or_queue(engine_idx, DocOp::Upsert(doc))?;
+                                self.stats.updates += 1;
+                            }
+                        }
+                    }
+                }
+                if !self.in_tx && header.next_position > 0 && !self.current_file.is_empty() {
+                    self.record_checkpoint(BinlogCheckpoint {
+                        file: self.current_file.clone(),
+                        pos: u64::from(header.next_position),
+                        gtid: self.current_gtid.clone(),
+                    })?;
+                }
+            }
+            BinlogEvent::DeleteRows { table_id, rows } => {
+                for row in &rows {
+                    if let Some((engine_idx, id)) = self.extract_engine_and_id(table_id, row)? {
+                        self.apply_or_queue(engine_idx, DocOp::Delete(id))?;
+                        self.stats.deletes += 1;
+                    }
+                }
+                if !self.in_tx && header.next_position > 0 && !self.current_file.is_empty() {
+                    self.record_checkpoint(BinlogCheckpoint {
+                        file: self.current_file.clone(),
+                        pos: u64::from(header.next_position),
+                        gtid: self.current_gtid.clone(),
+                    })?;
+                }
+            }
+            BinlogEvent::Heartbeat => {
+                if self.is_idle() && header.next_position > 0 && !self.current_file.is_empty() {
+                    self.record_checkpoint(BinlogCheckpoint {
+                        file: self.current_file.clone(),
+                        pos: u64::from(header.next_position),
+                        gtid: self.current_gtid.clone(),
+                    })?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn commit_tx(&mut self, next_pos: u64) -> io::Result<()> {
+        self.flush_pending()?;
+        self.in_tx = false;
+        self.stats.commits += 1;
+        if next_pos > 0 && !self.current_file.is_empty() {
+            let ckpt = BinlogCheckpoint {
+                file: self.current_file.clone(),
+                pos: next_pos,
+                gtid: self.current_gtid.clone(),
+            };
+            self.record_checkpoint(ckpt)?;
+        }
+        Ok(())
+    }
+
+    fn resolve_table_map(&mut self, tm: &TableMapInfo) -> io::Result<()> {
+        let key = format!("{}.{}", tm.schema, tm.table);
+        let Some((map, engine_idx)) = self.mappings.get(&key) else {
+            return Ok(());
+        };
+        let engine_idx = *engine_idx;
+        let cols_slice: &[String] = if let Some(ref names) = tm.column_names {
+            names.as_slice()
+        } else if let Some(names) = self.table_columns.get(&key) {
+            names.as_slice()
+        } else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "table {key} has no column metadata (enable binlog_row_metadata=FULL, connect via wire backfill/introspection, or provide `columns` in TableMapping)"
+                ),
+            ));
+        };
+        let find = |col: &str| cols_slice.iter().position(|c| c.eq_ignore_ascii_case(col));
+        let id = find(&map.id_col).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("table {key} is missing mapped id_col '{}'", map.id_col),
+            )
+        })?;
+        let title = find(&map.title_col).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("table {key} is missing mapped title_col '{}'", map.title_col),
+            )
+        })?;
+        let resolve_opt = |opt: &Option<String>, label: &str| -> io::Result<Option<usize>> {
+            let Some(col) = opt.as_deref() else {
+                return Ok(None);
+            };
+            find(col).map(Some).ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("table {key} is missing mapped {label} '{col}'"),
+                )
+            })
+        };
+        self.resolved.insert(
+            tm.table_id,
+            ResolvedTable {
+                engine_idx,
+                id,
+                title,
+                code: resolve_opt(&map.code_col, "code_col")?,
+                body: resolve_opt(&map.body_col, "body_col")?,
+                tenant_id: resolve_opt(&map.tenant_id_col, "tenant_id_col")?,
+                category: resolve_opt(&map.category_col, "category_col")?,
+                status: resolve_opt(&map.status_col, "status_col")?,
+                year: resolve_opt(&map.year_col, "year_col")?,
+                soft_delete: resolve_opt(&map.soft_delete_col, "soft_delete_col")?,
+                soft_delete_value: map.soft_delete_value.clone().unwrap_or_else(|| "1".to_owned()),
+            },
+        );
+        Ok(())
+    }
+
+    fn flush_pending(&mut self) -> io::Result<()> {
+        if self.pending.is_empty() {
+            return Ok(());
+        }
+        let mut cur_eng: Option<usize> = None;
+        let mut upserts: Vec<DocInput> = Vec::new();
+        let mut deletes: Vec<u64> = Vec::new();
+        let flush_run = |eng_idx: usize,
+                         engines: &[Arc<TalonEngine>],
+                         wal_dirty: &mut [bool],
+                         upserts: &mut Vec<DocInput>,
+                         deletes: &mut Vec<u64>|
+         -> io::Result<()> {
+            if !deletes.is_empty() {
+                engines[eng_idx].delete_batch_live(deletes)?;
+                deletes.clear();
+                wal_dirty[eng_idx] = true;
+            }
+            if !upserts.is_empty() {
+                engines[eng_idx].upsert_batch_live(std::mem::take(upserts))?;
+                wal_dirty[eng_idx] = true;
+            }
+            Ok(())
+        };
+        for PendingOp { engine_idx, op } in self.pending.drain(..) {
+            if cur_eng.is_some_and(|prev| prev != engine_idx) {
+                flush_run(
+                    cur_eng.unwrap(),
+                    &self.engines,
+                    &mut self.wal_dirty,
+                    &mut upserts,
+                    &mut deletes,
+                )?;
+            }
+            cur_eng = Some(engine_idx);
+            match op {
+                DocOp::Upsert(doc) => {
+                    if !deletes.is_empty() {
+                        self.engines[engine_idx].delete_batch_live(&deletes)?;
+                        deletes.clear();
+                        self.wal_dirty[engine_idx] = true;
+                    }
+                    upserts.push(doc);
+                }
+                DocOp::Delete(id) => {
+                    if !upserts.is_empty() {
+                        self.engines[engine_idx].upsert_batch_live(std::mem::take(&mut upserts))?;
+                        self.wal_dirty[engine_idx] = true;
+                    }
+                    deletes.push(id);
+                }
+            }
+        }
+        if let Some(eng_idx) = cur_eng {
+            flush_run(eng_idx, &self.engines, &mut self.wal_dirty, &mut upserts, &mut deletes)?;
+        }
+        Ok(())
+    }
+
+    fn apply_or_queue(&mut self, engine_idx: usize, op: DocOp) -> io::Result<()> {
+        if self.in_tx {
+            self.pending.push(PendingOp { engine_idx, op });
+            return Ok(());
+        }
+        match op {
+            DocOp::Upsert(doc) => self.engines[engine_idx].upsert_live(doc)?,
+            DocOp::Delete(id) => self.engines[engine_idx].delete_live(id)?,
+        }
+        self.wal_dirty[engine_idx] = true;
+        Ok(())
+    }
+
+    fn check_soft_delete(&self, table_id: u64, row: &[RowValue]) -> Option<(usize, bool)> {
+        let rel = self.resolved.get(&table_id)?;
+        let is_del = rel.soft_delete.is_some_and(|idx| {
+            row.get(idx)
+                .and_then(RowValue::as_text)
+                .is_some_and(|v| v.as_ref() == rel.soft_delete_value)
+        });
+        Some((rel.engine_idx, is_del))
+    }
+
+    fn extract_engine_and_id(
+        &self,
+        table_id: u64,
+        row: &[RowValue],
+    ) -> io::Result<Option<(usize, u64)>> {
+        let Some(rel) = self.resolved.get(&table_id) else {
+            return Ok(None);
+        };
+        let id = row.get(rel.id).and_then(RowValue::as_u64).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("non-integer or missing id column at index {}", rel.id),
+            )
+        })?;
+        Ok(Some((rel.engine_idx, id)))
+    }
+
+    fn row_to_doc(&self, table_id: u64, row: &[RowValue]) -> io::Result<Option<DocInput>> {
+        let Some(rel) = self.resolved.get(&table_id) else {
+            return Ok(None);
+        };
+        let id = row.get(rel.id).and_then(RowValue::as_u64).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("non-integer or missing id column at index {}", rel.id),
+            )
+        })?;
+        let text_at = |idx: usize| -> String {
+            row.get(idx)
+                .and_then(RowValue::as_text)
+                .map_or_else(String::new, std::borrow::Cow::into_owned)
+        };
+        let opt_text = |opt: Option<usize>| -> String { opt.map_or_else(String::new, text_at) };
+        let opt_u32 = |opt: Option<usize>| -> u32 {
+            opt.and_then(|idx| row.get(idx).and_then(RowValue::as_u32)).unwrap_or(0)
+        };
+        Ok(Some(DocInput {
+            id,
+            title: text_at(rel.title),
+            code: opt_text(rel.code),
+            body: opt_text(rel.body),
+            tenant_id: opt_u32(rel.tenant_id),
+            category: opt_text(rel.category),
+            status: opt_text(rel.status),
+            year: opt_u32(rel.year),
+        }))
+    }
+}
+
+fn write_checkpoint_atomic(path: &Path, ckpt: &BinlogCheckpoint) -> io::Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let tmp = path.with_extension("checkpoint.tmp");
+    let json = serde_json::to_string_pretty(ckpt)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    {
+        let mut f = File::create(&tmp)?;
+        f.write_all(json.as_bytes())?;
+        f.write_all(b"\n")?;
+        f.sync_all()?;
+    }
+    fs::rename(&tmp, path)?;
+    if let Some(parent) = path.parent() {
+        if let Ok(dir) = File::open(parent) {
+            let _ = dir.sync_all();
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::binlog::{
+        EVENT_DELETE_ROWS_V2, EVENT_FORMAT_DESC, EVENT_QUERY, EVENT_ROTATE, EVENT_TABLE_MAP,
+        EVENT_UPDATE_ROWS_V2, EVENT_WRITE_ROWS_V2, EVENT_XID, MYSQL_TYPE_LONG, MYSQL_TYPE_TINY,
+        MYSQL_TYPE_VARCHAR,
+    };
+    use talonsearch_core::parser::parse_query;
+
+    fn make_frame(
+        event_type: u8,
+        timestamp: u32,
+        next_pos: u32,
+        payload: &[u8],
+        with_crc32: bool,
+    ) -> Vec<u8> {
+        let total = 19 + payload.len() + if with_crc32 { 4 } else { 0 };
+        let mut out = Vec::with_capacity(total);
+        out.extend_from_slice(&timestamp.to_le_bytes());
+        out.push(event_type);
+        out.extend_from_slice(&1u32.to_le_bytes()); // server_id
+        out.extend_from_slice(&(total as u32).to_le_bytes());
+        out.extend_from_slice(&next_pos.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes()); // flags
+        out.extend_from_slice(payload);
+        if with_crc32 {
+            let crc = crc32fast::hash(&out);
+            out.extend_from_slice(&crc.to_le_bytes());
+        }
+        out
+    }
+
+    fn fde_crc32_frame() -> Vec<u8> {
+        let mut p = Vec::new();
+        p.extend_from_slice(&4u16.to_le_bytes());
+        let mut sv = [0u8; 50];
+        let label = b"11.4.2-MariaDB-log";
+        sv[..label.len()].copy_from_slice(label);
+        p.extend_from_slice(&sv);
+        p.extend_from_slice(&1_700_000_000u32.to_le_bytes());
+        p.push(19u8); // header_len
+        p.extend_from_slice(&[0u8; 38]); // post-header lengths
+        p.push(1u8); // CRC32 alg
+        make_frame(EVENT_FORMAT_DESC, 1_700_000_000, 120, &p, true)
+    }
+
+    fn rotate_frame(file: &str, pos: u64, ts: u32) -> Vec<u8> {
+        let mut p = Vec::new();
+        p.extend_from_slice(&pos.to_le_bytes());
+        p.extend_from_slice(file.as_bytes());
+        make_frame(EVENT_ROTATE, ts, if ts == 0 { 0 } else { 150 }, &p, ts != 0)
+    }
+
+    fn query_frame(schema: &str, sql: &str, next_pos: u32) -> Vec<u8> {
+        let mut p = Vec::new();
+        p.extend_from_slice(&1u32.to_le_bytes()); // thread_id
+        p.extend_from_slice(&0u32.to_le_bytes()); // exec_time
+        p.push(schema.len() as u8);
+        p.extend_from_slice(&0u16.to_le_bytes()); // err_code
+        p.extend_from_slice(&0u16.to_le_bytes()); // status_vars_len
+        p.extend_from_slice(schema.as_bytes());
+        p.push(0);
+        p.extend_from_slice(sql.as_bytes());
+        make_frame(EVENT_QUERY, 1_700_000_001, next_pos, &p, true)
+    }
+
+    fn table_map_frame(
+        table_id: u64,
+        schema: &str,
+        table: &str,
+        col_names: &[&str],
+        next_pos: u32,
+    ) -> Vec<u8> {
+        // Schema: (id LONG, title VARCHAR(200), body VARCHAR(200), tenant_id LONG, del TINY)
+        let mut p = Vec::new();
+        p.extend_from_slice(&table_id.to_le_bytes()[..6]);
+        p.extend_from_slice(&1u16.to_le_bytes());
+        p.push(schema.len() as u8);
+        p.extend_from_slice(schema.as_bytes());
+        p.push(0);
+        p.push(table.len() as u8);
+        p.extend_from_slice(table.as_bytes());
+        p.push(0);
+        p.push(5); // 5 cols
+        p.extend_from_slice(&[
+            MYSQL_TYPE_LONG,
+            MYSQL_TYPE_VARCHAR,
+            MYSQL_TYPE_VARCHAR,
+            MYSQL_TYPE_LONG,
+            MYSQL_TYPE_TINY,
+        ]);
+        // Metadata: 2 bytes LE for each VARCHAR (200 < 256 -> 1-byte len prefix)
+        let mut meta = Vec::new();
+        meta.extend_from_slice(&200u16.to_le_bytes());
+        meta.extend_from_slice(&200u16.to_le_bytes());
+        p.push(meta.len() as u8);
+        p.extend_from_slice(&meta);
+        p.push(0b0001_1111); // null bitmap (5 cols -> 1 byte)
+
+        // Optional metadata: COLUMN_NAME (0x04)
+        let mut name_buf = Vec::new();
+        for &n in col_names {
+            name_buf.push(n.len() as u8);
+            name_buf.extend_from_slice(n.as_bytes());
+        }
+        p.push(0x04);
+        p.push(name_buf.len() as u8);
+        p.extend_from_slice(&name_buf);
+
+        make_frame(EVENT_TABLE_MAP, 1_700_000_001, next_pos, &p, true)
+    }
+
+    fn encode_row(id: i32, title: &str, body: &str, tenant_id: i32, del: i8) -> Vec<u8> {
+        let mut r = Vec::new();
+        r.push(0u8); // null bitmap: none null
+        r.extend_from_slice(&id.to_le_bytes());
+        r.push(title.len() as u8);
+        r.extend_from_slice(title.as_bytes());
+        r.push(body.len() as u8);
+        r.extend_from_slice(body.as_bytes());
+        r.extend_from_slice(&tenant_id.to_le_bytes());
+        r.push(del as u8);
+        r
+    }
+
+    fn write_rows_frame(table_id: u64, rows: &[Vec<u8>], next_pos: u32) -> Vec<u8> {
+        let mut p = Vec::new();
+        p.extend_from_slice(&table_id.to_le_bytes()[..6]);
+        p.extend_from_slice(&1u16.to_le_bytes()); // flags
+        p.extend_from_slice(&2u16.to_le_bytes()); // v2 extra_data_len = 2 (empty)
+        p.push(5); // col_count
+        p.push(0b0001_1111); // present bitmap
+        for r in rows {
+            p.extend_from_slice(r);
+        }
+        make_frame(EVENT_WRITE_ROWS_V2, 1_700_000_001, next_pos, &p, true)
+    }
+
+    fn update_rows_frame(table_id: u64, pairs: &[(Vec<u8>, Vec<u8>)], next_pos: u32) -> Vec<u8> {
+        let mut p = Vec::new();
+        p.extend_from_slice(&table_id.to_le_bytes()[..6]);
+        p.extend_from_slice(&1u16.to_le_bytes());
+        p.extend_from_slice(&2u16.to_le_bytes());
+        p.push(5);
+        p.push(0b0001_1111);
+        p.push(0b0001_1111);
+        for (b, a) in pairs {
+            p.extend_from_slice(b);
+            p.extend_from_slice(a);
+        }
+        make_frame(EVENT_UPDATE_ROWS_V2, 1_700_000_002, next_pos, &p, true)
+    }
+
+    fn delete_rows_frame(table_id: u64, rows: &[Vec<u8>], next_pos: u32) -> Vec<u8> {
+        let mut p = Vec::new();
+        p.extend_from_slice(&table_id.to_le_bytes()[..6]);
+        p.extend_from_slice(&1u16.to_le_bytes());
+        p.extend_from_slice(&2u16.to_le_bytes());
+        p.push(5);
+        p.push(0b0001_1111);
+        for r in rows {
+            p.extend_from_slice(r);
+        }
+        make_frame(EVENT_DELETE_ROWS_V2, 1_700_000_003, next_pos, &p, true)
+    }
+
+    fn xid_frame(xid: u64, next_pos: u32) -> Vec<u8> {
+        make_frame(EVENT_XID, 1_700_000_003, next_pos, &xid.to_le_bytes(), true)
+    }
+
+    #[test]
+    fn binlog_v4_multi_table_soft_delete_and_live_shm_sync() {
+        let root = std::env::temp_dir().join(format!("talon_mysql_cdc_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let laws_dir = root.join("laws");
+        let guides_dir = root.join("guides");
+        let ckpt = root.join("binlog.checkpoint");
+
+        let laws_eng =
+            Arc::new(TalonEngine::create_empty(&laws_dir, IndexSchema::default()).unwrap());
+        let guides_eng =
+            Arc::new(TalonEngine::create_empty(&guides_dir, IndexSchema::default()).unwrap());
+        let laws_reader = TalonEngine::open_read_only_live(&laws_dir).unwrap();
+        let guides_reader = TalonEngine::open_read_only_live(&guides_dir).unwrap();
+
+        let make_map = |table: &str, dir: &str| TableMapping {
+            schema: "app".into(),
+            table: table.into(),
+            id_col: "id".into(),
+            title_col: "title".into(),
+            code_col: None,
+            body_col: Some("body".into()),
+            tenant_id_col: Some("tenant_id".into()),
+            category_col: None,
+            status_col: None,
+            year_col: None,
+            columns: None,
+            index_dir: Some(dir.into()),
+            index_schema: None,
+            backfill_where: Some("del = 0".into()),
+            soft_delete_col: Some("del".into()),
+            soft_delete_value: Some("1".into()),
+        };
+
+        let mut proc = MysqlCdcProcessor::new_multi(
+            vec![
+                (make_map("laws", "laws"), Arc::clone(&laws_eng)),
+                (make_map("guides", "guides"), Arc::clone(&guides_eng)),
+            ],
+            Some(ckpt.clone()),
+        )
+        .unwrap();
+
+        let cols = ["id", "title", "body", "tenant_id", "del"];
+        proc.apply_raw_event(&rotate_frame("mysql-bin.000001", 4, 0)).unwrap();
+        proc.apply_raw_event(&fde_crc32_frame()).unwrap();
+
+        // Tx 1: Insert id=1 into both laws and guides (no collision!), plus soft-deleted id=2 skipped.
+        proc.apply_raw_event(&query_frame("app", "BEGIN", 200)).unwrap();
+        proc.apply_raw_event(&table_map_frame(101, "app", "laws", &cols, 260)).unwrap();
+        proc.apply_raw_event(&write_rows_frame(
+            101,
+            &[
+                encode_row(1, "Overtime Pay Law", "Overtime applies after 40 hours", 7, 0),
+                encode_row(2, "Deleted Draft Law", "Should never be indexed", 7, 1),
+            ],
+            360,
+        ))
+        .unwrap();
+        proc.apply_raw_event(&table_map_frame(102, "app", "guides", &cols, 420)).unwrap();
+        proc.apply_raw_event(&write_rows_frame(
+            102,
+            &[encode_row(1, "Onboarding Guide", "New hire checklist", 7, 0)],
+            500,
+        ))
+        .unwrap();
+        // Before XID commit, live readers must not see uncommitted rows.
+        assert!(laws_reader.search(&parse_query("overtime", 5)).hits.is_empty());
+        proc.apply_raw_event(&xid_frame(42, 531)).unwrap();
+
+        // After XID commit, both live readers see isolated id=1 docs and checkpoint is persisted!
+        assert_eq!(laws_reader.search(&parse_query("overtime", 5)).hits.len(), 1);
+        assert!(laws_reader.get_doc(2).is_none());
+        assert_eq!(guides_reader.search(&parse_query("onboarding", 5)).hits.len(), 1);
+        assert_eq!(proc.checkpoint().file, "mysql-bin.000001");
+        assert_eq!(proc.checkpoint().pos, 531);
+
+        // Tx 2: Soft-delete laws id=1 via UPDATE (del: 0 -> 1) and hard-delete guides id=1.
+        proc.apply_raw_event(&query_frame("app", "BEGIN", 600)).unwrap();
+        proc.apply_raw_event(&update_rows_frame(
+            101,
+            &[(
+                encode_row(1, "Overtime Pay Law", "Overtime applies after 40 hours", 7, 0),
+                encode_row(1, "Overtime Pay Law", "Overtime applies after 40 hours", 7, 1),
+            )],
+            720,
+        ))
+        .unwrap();
+        proc.apply_raw_event(&delete_rows_frame(
+            102,
+            &[encode_row(1, "Onboarding Guide", "New hire checklist", 7, 0)],
+            800,
+        ))
+        .unwrap();
+        proc.apply_raw_event(&xid_frame(43, 831)).unwrap();
+
+        assert!(laws_reader.search(&parse_query("overtime", 5)).hits.is_empty());
+        assert!(guides_reader.search(&parse_query("onboarding", 5)).hits.is_empty());
+        assert_eq!(proc.stats.inserts, 2);
+        assert_eq!(proc.stats.deletes, 2);
+        assert_eq!(proc.stats.commits, 2);
+
+        // Reload checkpoint from disk to verify atomic persistence.
+        let reloaded = MysqlCdcProcessor::new_multi(
+            vec![(make_map("laws", "laws"), Arc::clone(&laws_eng))],
+            Some(ckpt),
+        )
+        .unwrap();
+        assert_eq!(reloaded.checkpoint().file, "mysql-bin.000001");
+        assert_eq!(reloaded.checkpoint().pos, 831);
+
+        drop((reloaded, proc, laws_reader, guides_reader, laws_eng, guides_eng));
+        let _ = fs::remove_dir_all(&root);
+    }
+}

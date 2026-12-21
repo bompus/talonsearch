@@ -562,6 +562,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "talonsearch-mysql-cdc"
+version = "0.1.0"
+dependencies = [
+ "crc32fast",
+ "mimalloc",
+ "rustc-hash",
+ "rustls",
+ "serde",
+ "serde_json",
+ "sha2",
+ "talonsearch-core",
+ "webpki-roots 0.26.11",
+]
+
+[[package]]
 name = "talonsearch-pg-cdc"
 version = "0.1.0"
 dependencies = [
