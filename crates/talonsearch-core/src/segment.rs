@@ -1685,6 +1685,65 @@ fn borrow_body_from_raw(raw: &[u8], target_idx: usize) -> Option<&str> {
     None
 }
 
+fn borrow_single_col_str<'a>(
+    raw: &'a [u8],
+    c: &mut usize,
+    count: usize,
+    target_idx: usize,
+) -> Option<&'a str> {
+    let mut chosen = None;
+    for i in 0..count {
+        if *c >= raw.len() {
+            return None;
+        }
+        let slen = read_varint(raw, c) as usize;
+        let bytes = raw.get(*c..*c + slen)?;
+        *c += slen;
+        if i == target_idx {
+            chosen = std::str::from_utf8(bytes).ok();
+        }
+    }
+    chosen
+}
+
+/// Zero-allocation lookup for `(title, code)` inside an already-decompressed columnar block, used
+/// only when a query hit had no match in `body` so snippet highlighting falls back to title/code.
+fn borrow_title_and_code_from_raw(raw: &[u8], target_idx: usize) -> Option<(&str, &str)> {
+    if raw.len() < 5 || (raw[0] & 0x80) == 0 {
+        return None;
+    }
+    let count = (raw[0] & 0x7f) as usize;
+    if target_idx >= count {
+        return None;
+    }
+    let mut c = 5usize;
+    for _ in 0..count {
+        if c >= raw.len() {
+            return None;
+        }
+        let _ = read_varint(raw, &mut c); // tenant_id
+    }
+    for _ in 0..count {
+        if c >= raw.len() {
+            return None;
+        }
+        let _ = read_varint(raw, &mut c); // year
+    }
+    for _ in 0..2 {
+        // skip category, status columns
+        for _ in 0..count {
+            if c >= raw.len() {
+                return None;
+            }
+            let slen = read_varint(raw, &mut c) as usize;
+            c = c.checked_add(slen)?;
+        }
+    }
+    let title = borrow_single_col_str(raw, &mut c, count, target_idx)?;
+    let code = borrow_single_col_str(raw, &mut c, count, target_idx)?;
+    Some((title, code))
+}
+
 fn read_single_col_string(
     raw: &[u8],
     c: &mut usize,
@@ -2179,6 +2238,28 @@ impl MmapSegment {
         let offset_in_block = (internal_doc as usize) % DOC_STORE_BLOCK_SIZE;
         self.with_docstore_block_raw(block_idx, |raw| {
             borrow_body_from_raw(raw, offset_in_block).map(f)
+        })
+    }
+
+    /// Zero-allocation snippet helper: tries `try_body(body)` in O(1) first; only when `body`
+    /// contains no match (a title/code-only hit) does it borrow `(title, code)` from the same
+    /// cached decompressed block without re-decompressing.
+    pub fn fetch_stored_snippet_with<R>(
+        &self,
+        internal_doc: u32,
+        try_body: impl FnOnce(&str) -> Option<R>,
+        fallback_tc: impl FnOnce(&str, &str, &str) -> R,
+    ) -> Option<R> {
+        let block_idx = (internal_doc as usize) / DOC_STORE_BLOCK_SIZE;
+        let offset_in_block = (internal_doc as usize) % DOC_STORE_BLOCK_SIZE;
+        self.with_docstore_block_raw(block_idx, |raw| {
+            let body = borrow_body_from_raw(raw, offset_in_block)?;
+            if let Some(res) = try_body(body) {
+                return Some(res);
+            }
+            let (title, code) =
+                borrow_title_and_code_from_raw(raw, offset_in_block).unwrap_or(("", ""));
+            Some(fallback_tc(title, code, body))
         })
     }
 }

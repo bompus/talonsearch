@@ -2,6 +2,7 @@ use crate::codec::{read_varint, write_varint};
 use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
 use std::cmp::Ordering;
 use std::io::{self, BufReader, Read};
+use std::sync::OnceLock;
 
 pub const FC_BLOCK: usize = 32;
 const DICT_ZSTD_LEVEL: i32 = 3;
@@ -446,6 +447,31 @@ pub fn pack_gram_key(s: &[u8]) -> u32 {
     }
 }
 
+#[inline]
+fn gram_bloom_bit(gk: u32) -> (usize, u64) {
+    let h = gk.wrapping_mul(0x9E37_79B9) >> 23;
+    ((h >> 6) as usize, 1u64 << (h & 63))
+}
+
+/// Computes a 512-bit 2-gram + 3-gram Bloom mask for a substring query (`needle`).
+#[inline]
+pub fn needle_bloom_mask(needle: &[u8]) -> [u64; 8] {
+    let mut mask = [0u64; 8];
+    if needle.len() >= 2 {
+        for w in needle.windows(2) {
+            let (word, bit) = gram_bloom_bit(pack_gram_key(w));
+            mask[word] |= bit;
+        }
+    }
+    if needle.len() >= 3 {
+        for w in needle.windows(3) {
+            let (word, bit) = gram_bloom_bit(pack_gram_key(w));
+            mask[word] |= bit;
+        }
+    }
+    mask
+}
+
 const TERM_DICT_MAGIC: u32 = 0x544C_4E34;
 const INFIX_DICT_MAGIC: u32 = 0x544C_4935;
 
@@ -519,6 +545,9 @@ pub struct InfixDict {
     pub gram_offsets: Vec<u32>,
     /// Delta-varint encoded sorted surface IDs per gram (3–4× lower RSS than `Vec<u32>`).
     pub gram_postings: Vec<u8>,
+    /// Lazy per-block 512-bit 2-gram+3-gram Bloom filter over all surfaces (zero disk cost;
+    /// built once on the first `FieldMask::All` infix query to skip >99% of surface blocks).
+    body_block_blooms: OnceLock<Vec<[u64; 8]>>,
 }
 
 /// Builds the split `TermDict` (stems + posting/position offsets) and `InfixDict` (surfaces + grams).
@@ -597,7 +626,14 @@ pub fn build_dicts(
 
     (
         TermDict { terms, term_metas },
-        InfixDict { surfaces, surface_meta, gram_keys, gram_offsets, gram_postings },
+        InfixDict {
+            surfaces,
+            surface_meta,
+            gram_keys,
+            gram_offsets,
+            gram_postings,
+            body_block_blooms: OnceLock::new(),
+        },
     )
 }
 
@@ -658,7 +694,73 @@ impl InfixDict {
             gram_keys: Vec::new(),
             gram_offsets: vec![0],
             gram_postings: Vec::new(),
+            body_block_blooms: OnceLock::new(),
         }
+    }
+
+    /// Lazily builds and caches one 512-bit 2-gram + 3-gram Bloom filter per `FC_BLOCK` of
+    /// `self.surfaces` (2 bytes/surface RAM only if body-infix queries run; 0 bytes on disk).
+    pub fn body_block_blooms(&self) -> &[[u64; 8]] {
+        self.body_block_blooms.get_or_init(|| {
+            let nb = self.surfaces.block_count();
+            let mut blooms = vec![[0u64; 8]; nb];
+            let mut stack_buf = [0u8; 256];
+            let mut heap_buf: Vec<u8> = Vec::new();
+            let add_bytes = |bloom: &mut [u64; 8], bytes: &[u8]| {
+                if bytes.len() >= 2 {
+                    for w in bytes.windows(2) {
+                        let (word, bit) = gram_bloom_bit(pack_gram_key(w));
+                        bloom[word] |= bit;
+                    }
+                }
+                if bytes.len() >= 3 {
+                    for w in bytes.windows(3) {
+                        let (word, bit) = gram_bloom_bit(pack_gram_key(w));
+                        bloom[word] |= bit;
+                    }
+                }
+            };
+            for (blk, bloom) in blooms.iter_mut().enumerate() {
+                let base_id = blk * FC_BLOCK;
+                let blk_cnt = (self.surfaces.count as usize - base_id).min(FC_BLOCK);
+                let mut c = self.surfaces.block_offsets[blk] as usize;
+                let len0 = read_varint(&self.surfaces.data, &mut c) as usize;
+                let mut use_heap = len0 > stack_buf.len();
+                if use_heap {
+                    heap_buf.clear();
+                    heap_buf.extend_from_slice(&self.surfaces.data[c..c + len0]);
+                    add_bytes(bloom, &heap_buf);
+                } else {
+                    stack_buf[..len0].copy_from_slice(&self.surfaces.data[c..c + len0]);
+                    add_bytes(bloom, &stack_buf[..len0]);
+                }
+                c += len0;
+                let mut cur_len = len0;
+                for _ in 1..blk_cnt {
+                    let shared = read_varint(&self.surfaces.data, &mut c) as usize;
+                    let slen = read_varint(&self.surfaces.data, &mut c) as usize;
+                    let full_len = shared + slen;
+                    if !use_heap && full_len <= stack_buf.len() {
+                        stack_buf[shared..full_len]
+                            .copy_from_slice(&self.surfaces.data[c..c + slen]);
+                        cur_len = full_len;
+                        add_bytes(bloom, &stack_buf[..full_len]);
+                    } else {
+                        if !use_heap {
+                            heap_buf.clear();
+                            heap_buf.extend_from_slice(&stack_buf[..cur_len]);
+                            use_heap = true;
+                        }
+                        heap_buf.truncate(shared);
+                        heap_buf.extend_from_slice(&self.surfaces.data[c..c + slen]);
+                        cur_len = full_len;
+                        add_bytes(bloom, &heap_buf);
+                    }
+                    c += slen;
+                }
+            }
+            blooms
+        })
     }
 
     #[inline]
@@ -788,6 +890,13 @@ impl InfixDict {
         let mut gram_postings = vec![0u8; gp_len];
         r.read_exact(&mut gram_postings)?;
 
-        Ok(Self { surfaces, surface_meta, gram_keys, gram_offsets, gram_postings })
+        Ok(Self {
+            surfaces,
+            surface_meta,
+            gram_keys,
+            gram_offsets,
+            gram_postings,
+            body_block_blooms: OnceLock::new(),
+        })
     }
 }

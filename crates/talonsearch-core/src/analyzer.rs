@@ -357,16 +357,16 @@ pub fn highlight_snippet_at_pos(
     }
 }
 
-/// Streaming fallback highlighter (reuses thread-local stemmer, zero whole-doc `String` Vec,
-/// supports both ASCII and Unicode text).
-pub fn highlight_snippet(
-    body: &str,
+/// Streaming highlighter returning `Some(window)` when at least one query stem or phrase matches
+/// `text`, or `None` when `text` contains no match (allowing callers to fall back to `title`/`code`).
+pub fn highlight_snippet_opt(
+    text: &str,
     query_stems: &[String],
     is_phrase: bool,
     mode: StemmerMode,
-) -> String {
-    if body.is_empty() || query_stems.is_empty() {
-        return body.chars().take(180).collect();
+) -> Option<String> {
+    if text.is_empty() || query_stems.is_empty() {
+        return None;
     }
     let analyzer = Analyzer::new(mode);
     let qlen = query_stems.len();
@@ -376,8 +376,8 @@ pub fn highlight_snippet(
     let mut matched_prefix = 0usize;
     let mut found_match: Option<(usize, usize)> = None;
 
-    for_each_token_span(body, |_tok_idx, s, i| {
-        let tok_slice = &body[s..i];
+    for_each_token_span(text, |_tok_idx, s, i| {
+        let tok_slice = &text[s..i];
         let mut check_stem = |stem: &str| -> Option<(usize, usize)> {
             if first_single.is_none() && query_stems.iter().any(|q| q == stem) {
                 first_single = Some((s, i));
@@ -426,8 +426,17 @@ pub fn highlight_snippet(
         true
     });
 
-    match found_match.or(first_single) {
-        Some((ms, me)) => format_window(body, ms, me),
-        None => body.chars().take(180).collect(),
-    }
+    found_match.or(first_single).map(|(ms, me)| format_window(text, ms, me))
+}
+
+/// Streaming fallback highlighter (reuses thread-local stemmer, zero whole-doc `String` Vec,
+/// supports both ASCII and Unicode text).
+pub fn highlight_snippet(
+    body: &str,
+    query_stems: &[String],
+    is_phrase: bool,
+    mode: StemmerMode,
+) -> String {
+    highlight_snippet_opt(body, query_stems, is_phrase, mode)
+        .unwrap_or_else(|| body.chars().take(180).collect())
 }

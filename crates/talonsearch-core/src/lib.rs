@@ -1685,4 +1685,115 @@ mod tests {
         drop(multi);
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn body_infix_bloom_heap_or_and_title_snippet_fallback() {
+        let dir = std::env::temp_dir().join(format!("talon_core_soakfix_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let idx_dir = dir.join("idx");
+
+        // Create >2,500 unique body surfaces (>64 front-coded blocks) to exercise the lazy
+        // 512-bit block Bloom filter, >12 matching infix terms for K>8 heap merge in
+        // `search_or_exact`, non-ASCII tokens with ASCII infixes, and title/code-only snippets.
+        let mut docs = Vec::with_capacity(260);
+        for i in 0..250u64 {
+            let mut words = Vec::with_capacity(14);
+            for j in 0..12 {
+                words.push(format!("tok{i}x{j}alpha"));
+            }
+            if i < 16 {
+                words.push(format!("fastmmap{i:02}buf"));
+            }
+            if i == 20 {
+                words.push("café_mmap_utf8".into());
+            }
+            docs.push(DocInput {
+                id: i + 1,
+                tenant_id: 1,
+                category: "log".into(),
+                status: "active".into(),
+                year: 2026,
+                code: format!("LOG-{i:04}"),
+                title: format!("Entry {i}"),
+                body: words.join(" "),
+            });
+        }
+        // Title-only phrase match (body has neither "pull" nor "request")
+        docs.push(DocInput {
+            id: 9001,
+            tenant_id: 1,
+            category: "pr".into(),
+            status: "active".into(),
+            year: 2026,
+            code: "PR-9001".into(),
+            title: "Review pull request workflow".into(),
+            body: "Merged cleanly with all checks passing.".into(),
+        });
+        // Code-only term match (title and body have neither "zephyr")
+        docs.push(DocInput {
+            id: 9002,
+            tenant_id: 1,
+            category: "src".into(),
+            status: "active".into(),
+            year: 2026,
+            code: "src/zephyr_bridge.rs".into(),
+            title: "Module index".into(),
+            body: "Exports helper utilities.".into(),
+        });
+
+        let (eng, meta) =
+            TalonEngine::build_from_docs_with_schema(&docs, &idx_dir, IndexSchema::default(), 2)
+                .unwrap();
+        assert!(meta.unique_surfaces >= 2_500, "must cross 64-block bloom threshold");
+
+        // 1. Body infix `*mmap*` exercises Bloom block skip + K>8 heap merge in `search_or_exact`
+        let mut inf_req = parse_query("*mmap*", 50);
+        inf_req.need_exact_total = true;
+        let inf_res = eng.search(&inf_req);
+        assert_eq!(inf_res.total_hits, 17, "16 ASCII fastmmap + 1 UTF-8 café_mmap_utf8");
+        assert!(inf_res.hits.iter().any(|h| h.id == 21), "UTF-8 token containing ASCII infix");
+
+        // 2. Title-only phrase hit must still produce a highlighted <mark> snippet
+        let pr_res = eng.search(&SearchRequest {
+            query: QueryKind::Phrase {
+                terms: vec!["pull".into(), "request".into()],
+                highlight_body: true,
+            },
+            filter: FilterSpec::default(),
+            limit: 5,
+            offset: 0,
+            need_exact_total: true,
+            need_facets: false,
+            enable_proximity_boost: true,
+            include_docs: false,
+        });
+        assert_eq!(pr_res.total_hits, 1);
+        assert_eq!(pr_res.hits[0].id, 9001);
+        let sn = pr_res.hits[0].snippet.as_deref().unwrap_or("");
+        assert!(sn.contains("<mark>pull request</mark>"), "got snippet: {sn:?}");
+
+        // 3. Code-only term hit must also fall back to highlighted `code` snippet
+        let code_res = eng.search(&SearchRequest {
+            query: QueryKind::Terms {
+                terms: vec!["zephyr".into()],
+                require_all: false,
+                field_mask: FieldMask::All,
+                highlight_body: true,
+            },
+            filter: FilterSpec::default(),
+            limit: 5,
+            offset: 0,
+            need_exact_total: true,
+            need_facets: false,
+            enable_proximity_boost: false,
+            include_docs: false,
+        });
+        assert_eq!(code_res.total_hits, 1);
+        assert_eq!(code_res.hits[0].id, 9002);
+        let csn = code_res.hits[0].snippet.as_deref().unwrap_or("");
+        assert!(csn.contains("<mark>zephyr</mark>"), "got snippet: {csn:?}");
+
+        drop(eng);
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

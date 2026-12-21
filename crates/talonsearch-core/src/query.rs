@@ -1,12 +1,12 @@
 use crate::analyzer::{
-    damerau_levenshtein_bounded, highlight_snippet, highlight_snippet_at_pos, Analyzer,
+    damerau_levenshtein_bounded, highlight_snippet_at_pos, highlight_snippet_opt, Analyzer,
 };
 use crate::codec::{
     bm25f_score_from_qtf, decode_block_docs, decode_block_tfs, extract_doc_positions, idf,
     prepare_block_positions, skip_table_bytes, BlockHeader, DecodedPosBlock, BLOCK_LEN,
     SKIP_ENTRY_BYTES, SKIP_STRIDE,
 };
-use crate::dict::{pack_gram_key, FrontCodedBlockCache, InfixDict, TermMeta};
+use crate::dict::{needle_bloom_mask, pack_gram_key, FrontCodedBlockCache, InfixDict, TermMeta};
 use crate::doc::{
     FacetCounts, FieldMask, FilterSpec, QueryKind, SearchHit, SearchRequest, SearchResponse,
 };
@@ -1025,7 +1025,9 @@ pub fn execute_search_multi(
             if h.seg_idx == usize::MAX {
                 if let Some(doc) = l0.get_doc(h.ext_id) {
                     if want_highlight && !highlight_stems.is_empty() {
-                        hits[i].snippet = Some(render_snippet(
+                        hits[i].snippet = Some(render_snippet_fields(
+                            &doc.title,
+                            &doc.code,
                             &doc.body,
                             h.body_pos,
                             &highlight_stems,
@@ -1042,7 +1044,9 @@ pub fn execute_search_multi(
                 if req.include_docs {
                     if let Some(doc) = seg.get_doc_by_internal_id(h.internal_doc) {
                         if want_highlight && !highlight_stems.is_empty() {
-                            hits[i].snippet = Some(render_snippet(
+                            hits[i].snippet = Some(render_snippet_fields(
+                                &doc.title,
+                                &doc.code,
                                 &doc.body,
                                 h.body_pos,
                                 &highlight_stems,
@@ -1053,15 +1057,28 @@ pub fn execute_search_multi(
                         hits[i].doc = Some(doc);
                     }
                 } else if want_highlight && !highlight_stems.is_empty() {
-                    hits[i].snippet = seg.fetch_stored_body_with(h.internal_doc, |body| {
-                        render_snippet(
-                            body,
-                            h.body_pos,
-                            &highlight_stems,
-                            highlight_is_phrase,
-                            schema.stemmer,
-                        )
-                    });
+                    hits[i].snippet = seg.fetch_stored_snippet_with(
+                        h.internal_doc,
+                        |body| {
+                            render_snippet_body_opt(
+                                body,
+                                h.body_pos,
+                                &highlight_stems,
+                                highlight_is_phrase,
+                                schema.stemmer,
+                            )
+                        },
+                        |title, code, body| {
+                            render_snippet_fallback(
+                                title,
+                                code,
+                                body,
+                                &highlight_stems,
+                                highlight_is_phrase,
+                                schema.stemmer,
+                            )
+                        },
+                    );
                 }
             }
         }
@@ -1072,20 +1089,58 @@ pub fn execute_search_multi(
 }
 
 #[inline]
-fn render_snippet(
+fn render_snippet_body_opt(
+    body: &str,
+    body_pos: Option<u32>,
+    stems: &[String],
+    is_phrase: bool,
+    stemmer: crate::schema::StemmerMode,
+) -> Option<String> {
+    if is_phrase {
+        // Phrase queries carry exact `body_pos` whenever the phrase occurs in `body`. When `None`,
+        // the phrase matched in `title`/`code`, so let the fallback highlight the exact phrase there
+        // instead of settling for a single-term match in `body`.
+        return body_pos.and_then(|pos| highlight_snippet_at_pos(body, pos, stems.len()));
+    }
+    highlight_snippet_opt(body, stems, false, stemmer)
+}
+
+#[inline]
+fn render_snippet_fallback(
+    title: &str,
+    code: &str,
+    body: &str,
+    stems: &[String],
+    is_phrase: bool,
+    stemmer: crate::schema::StemmerMode,
+) -> String {
+    if let Some(s) = highlight_snippet_opt(title, stems, is_phrase, stemmer) {
+        return s;
+    }
+    if let Some(s) = highlight_snippet_opt(code, stems, is_phrase, stemmer) {
+        return s;
+    }
+    if is_phrase {
+        if let Some(s) = highlight_snippet_opt(body, stems, true, stemmer) {
+            return s;
+        }
+    }
+    let src = if body.is_empty() { title } else { body };
+    src.chars().take(180).collect()
+}
+
+#[inline]
+fn render_snippet_fields(
+    title: &str,
+    code: &str,
     body: &str,
     body_pos: Option<u32>,
     stems: &[String],
     is_phrase: bool,
     stemmer: crate::schema::StemmerMode,
 ) -> String {
-    if is_phrase {
-        body_pos
-            .and_then(|pos| highlight_snippet_at_pos(body, pos, stems.len()))
-            .unwrap_or_else(|| highlight_snippet(body, stems, true, stemmer))
-    } else {
-        highlight_snippet(body, stems, false, stemmer)
-    }
+    render_snippet_body_opt(body, body_pos, stems, is_phrase, stemmer)
+        .unwrap_or_else(|| render_snippet_fallback(title, code, body, stems, is_phrase, stemmer))
 }
 
 /// Zero-overhead fast path when there is 1 immutable segment, empty L0, `offset == 0`, and `!include_docs`.
@@ -1249,9 +1304,20 @@ fn execute_single_segment_fast(
                     let mut fetch_order: Vec<usize> = (0..scored.len()).collect();
                     fetch_order.sort_unstable_by_key(|&i| scored[i].doc_id);
                     for i in fetch_order {
-                        hits[i].snippet = seg.fetch_stored_body_with(scored[i].doc_id, |body| {
-                            highlight_snippet(body, &stems, false, schema.stemmer)
-                        });
+                        hits[i].snippet = seg.fetch_stored_snippet_with(
+                            scored[i].doc_id,
+                            |body| highlight_snippet_opt(body, &stems, false, schema.stemmer),
+                            |title, code, body| {
+                                render_snippet_fallback(
+                                    title,
+                                    code,
+                                    body,
+                                    &stems,
+                                    false,
+                                    schema.stemmer,
+                                )
+                            },
+                        );
                     }
                 }
                 (hits, total)
@@ -1289,9 +1355,28 @@ fn execute_single_segment_fast(
                     fetch_order.sort_unstable_by_key(|&i| scored[i].doc_id);
                     for i in fetch_order {
                         let sd = scored[i];
-                        hits[i].snippet = seg.fetch_stored_body_with(sd.doc_id, |body| {
-                            render_snippet(body, sd.body_pos, &stems, true, schema.stemmer)
-                        });
+                        hits[i].snippet = seg.fetch_stored_snippet_with(
+                            sd.doc_id,
+                            |body| {
+                                render_snippet_body_opt(
+                                    body,
+                                    sd.body_pos,
+                                    &stems,
+                                    true,
+                                    schema.stemmer,
+                                )
+                            },
+                            |title, code, body| {
+                                render_snippet_fallback(
+                                    title,
+                                    code,
+                                    body,
+                                    &stems,
+                                    true,
+                                    schema.stemmer,
+                                )
+                            },
+                        );
                     }
                 }
                 (hits, total)
@@ -1588,6 +1673,31 @@ fn resolve_infix_tids(seg: &MmapSegment, needle: &str, field_mask: FieldMask) ->
                     tids.push(infix.surface_term_id(sid));
                 }
             }
+        }
+    } else if needle.is_ascii() && infix.surfaces.block_count() >= 64 {
+        let nb_len = needle.len();
+        let mask = needle_bloom_mask(needle.as_bytes());
+        let blooms = infix.body_block_blooms();
+        for (blk, bloom) in blooms.iter().enumerate() {
+            if (bloom[0] & mask[0]) != mask[0]
+                || (bloom[1] & mask[1]) != mask[1]
+                || (bloom[2] & mask[2]) != mask[2]
+                || (bloom[3] & mask[3]) != mask[3]
+                || (bloom[4] & mask[4]) != mask[4]
+                || (bloom[5] & mask[5]) != mask[5]
+                || (bloom[6] & mask[6]) != mask[6]
+                || (bloom[7] & mask[7]) != mask[7]
+            {
+                continue;
+            }
+            infix.surfaces.for_each_in_blocks(blk, blk + 1, nb_len, 256, |sid, s| {
+                if field_mask == FieldMask::TitleAndCode && !infix.surface_in_title_code(sid) {
+                    return;
+                }
+                if s.contains(needle) {
+                    tids.push(infix.surface_term_id(sid));
+                }
+            });
         }
     } else {
         let nb_len = needle.len();
@@ -2645,48 +2755,108 @@ fn search_or_exact(
     let mut total_hits = 0u64;
     let mut facet_acc = facet_bm_out.is_some().then(RoaringBitmap::new);
 
-    loop {
-        let mut min_doc = u32::MAX;
-        for c in &cursors {
-            let d = c.current_doc();
-            if d < min_doc {
-                min_doc = d;
+    if cursors.len() > 8 {
+        // O(M log K) k-way heap merge prevents O(M * K) slowdown on broad infix/fuzzy expansions.
+        let mut cursor_heap: BinaryHeap<std::cmp::Reverse<(u32, usize)>> =
+            BinaryHeap::with_capacity(cursors.len());
+        for (idx, c) in cursors.iter().enumerate() {
+            cursor_heap.push(std::cmp::Reverse((c.current_doc(), idx)));
+        }
+        while let Some(std::cmp::Reverse((min_doc, first_idx))) = cursor_heap.pop() {
+            if min_doc == u32::MAX || min_doc > hi_bound {
+                break;
             }
-        }
-        if min_doc == u32::MAX || min_doc > hi_bound {
-            break;
-        }
+            let passes =
+                doc_passes_filter(min_doc, filter_bm, filter_range, has_tombstones, tombstones);
+            let mut score = 0.0f32;
+            let mut matched_terms = 0usize;
 
-        let passes =
-            doc_passes_filter(min_doc, filter_bm, filter_range, has_tombstones, tombstones);
-        let mut score = 0.0f32;
-        let mut matched_terms = 0usize;
-        for c in &mut cursors {
-            if c.current_doc() == min_doc {
-                if passes {
-                    let qtf = c.current_packed_tf(bp);
-                    if field_mask == FieldMask::All || (qtf & 1) != 0 {
-                        score += bm25f_score_from_qtf(c.term_idf, qtf);
-                        matched_terms += 1;
+            let mut process =
+                |idx: usize,
+                 cursors: &mut [PostingCursor<'_>],
+                 cursor_heap: &mut BinaryHeap<std::cmp::Reverse<(u32, usize)>>| {
+                    let c = &mut cursors[idx];
+                    if passes {
+                        let qtf = c.current_packed_tf(bp);
+                        if field_mask == FieldMask::All || (qtf & 1) != 0 {
+                            score += bm25f_score_from_qtf(c.term_idf, qtf);
+                            matched_terms += 1;
+                        }
                     }
+                    let next_d = c.next_doc(bp);
+                    if next_d != u32::MAX && next_d <= hi_bound {
+                        cursor_heap.push(std::cmp::Reverse((next_d, idx)));
+                    }
+                };
+            process(first_idx, &mut cursors, &mut cursor_heap);
+            while let Some(&std::cmp::Reverse((d, _))) = cursor_heap.peek() {
+                if d != min_doc {
+                    break;
                 }
-                c.next_doc(bp);
+                let std::cmp::Reverse((_, idx)) = cursor_heap.pop().unwrap();
+                process(idx, &mut cursors, &mut cursor_heap);
+            }
+
+            if passes && matched_terms > 0 {
+                total_hits += 1;
+                if let Some(ref mut acc) = facet_acc {
+                    acc.insert(min_doc);
+                }
+                push_top_k(
+                    &mut heap,
+                    &mut threshold,
+                    limit,
+                    min_doc,
+                    score,
+                    None,
+                    matched_terms == total_terms,
+                );
             }
         }
-        if passes && matched_terms > 0 {
-            total_hits += 1;
-            if let Some(ref mut acc) = facet_acc {
-                acc.insert(min_doc);
+    } else {
+        loop {
+            let mut min_doc = u32::MAX;
+            for c in &cursors {
+                let d = c.current_doc();
+                if d < min_doc {
+                    min_doc = d;
+                }
             }
-            push_top_k(
-                &mut heap,
-                &mut threshold,
-                limit,
-                min_doc,
-                score,
-                None,
-                matched_terms == total_terms,
-            );
+            if min_doc == u32::MAX || min_doc > hi_bound {
+                break;
+            }
+
+            let passes =
+                doc_passes_filter(min_doc, filter_bm, filter_range, has_tombstones, tombstones);
+            let mut score = 0.0f32;
+            let mut matched_terms = 0usize;
+            for c in &mut cursors {
+                if c.current_doc() == min_doc {
+                    if passes {
+                        let qtf = c.current_packed_tf(bp);
+                        if field_mask == FieldMask::All || (qtf & 1) != 0 {
+                            score += bm25f_score_from_qtf(c.term_idf, qtf);
+                            matched_terms += 1;
+                        }
+                    }
+                    c.next_doc(bp);
+                }
+            }
+            if passes && matched_terms > 0 {
+                total_hits += 1;
+                if let Some(ref mut acc) = facet_acc {
+                    acc.insert(min_doc);
+                }
+                push_top_k(
+                    &mut heap,
+                    &mut threshold,
+                    limit,
+                    min_doc,
+                    score,
+                    None,
+                    matched_terms == total_terms,
+                );
+            }
         }
     }
 
