@@ -49,7 +49,7 @@ products.search("mugs", { filter: { account_id: 7 }, include_docs: true });
 
 **Not a fit**
 
-- One index split across several machines, or automatic failover between them. Elasticsearch and Typesense do that.
+- One index split across several machines, or automatic failover for data your app writes straight to TalonSearch. Elasticsearch and Typesense do that. (Fed from a database, [each server keeps its own copy](docs/guide.md#several-search-servers).)
 - Vector or semantic search.
 - Chinese, Japanese or Korean text, which it does not split into words.
 
