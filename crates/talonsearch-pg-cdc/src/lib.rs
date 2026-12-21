@@ -4,10 +4,11 @@ pub mod wire;
 use crate::pgoutput::{decode_pgoutput, format_lsn, parse_lsn, PgOutputMsg, TupleValue};
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
-use std::fs::{self, File};
-use std::io::{self, Write};
+use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use talonsearch_cdc_common::write_atomic_file;
 use talonsearch_core::doc::DocInput;
 use talonsearch_core::schema::IndexSchema;
 use talonsearch_core::TalonEngine;
@@ -639,19 +640,7 @@ impl CdcProcessor {
 }
 
 fn write_lsn_atomic(path: &Path, lsn: u64) -> io::Result<()> {
-    let tmp = path.with_extension("checkpoint.tmp");
-    {
-        let mut f = File::create(&tmp)?;
-        f.write_all(format_lsn(lsn).as_bytes())?;
-        f.sync_data()?;
-    }
-    fs::rename(&tmp, path)?;
-    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        if let Ok(d) = File::open(parent) {
-            let _ = d.sync_all();
-        }
-    }
-    Ok(())
+    write_atomic_file(path, format_lsn(lsn).as_bytes())
 }
 
 #[cfg(test)]

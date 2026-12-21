@@ -15,10 +15,10 @@ workspace = true
 base64 = "0.22"
 getrandom = "0.4"
 mimalloc.workspace = true
+ring = "0.17"
 rustc-hash.workspace = true
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 serde.workspace = true
 serde_json.workspace = true
-sha2 = "0.10"
+talonsearch-cdc-common = { path = "../talonsearch-cdc-common" }
 talonsearch-core = { path = "../talonsearch-core" }
-webpki-roots = "1.0"

@@ -442,13 +442,7 @@ pub(super) fn select_sorted_docs(
                     let rem = limit - out.len();
                     for (_, d) in top_k_by_ext_id(seg, inter.iter(), rem, true) {
                         seen.insert(d);
-                        out.push(ScoredDoc {
-                            doc_id: d,
-                            score: score_of(d),
-                            body_pos: None,
-                            all_terms_matched: true,
-                            field_flags: 0,
-                        });
+                        out.push(ScoredDoc::with_score(d, score_of(d)));
                     }
                 }
             }
@@ -456,13 +450,7 @@ pub(super) fn select_sorted_docs(
                 let rem = limit - out.len();
                 let diff = matched - &seen;
                 for (_, d) in top_k_by_ext_id(seg, diff.iter(), rem, true) {
-                    out.push(ScoredDoc {
-                        doc_id: d,
-                        score: score_of(d),
-                        body_pos: None,
-                        all_terms_matched: true,
-                        field_flags: 0,
-                    });
+                    out.push(ScoredDoc::with_score(d, score_of(d)));
                 }
             }
             out
@@ -471,13 +459,7 @@ pub(super) fn select_sorted_docs(
             let asc = sort_by == SortBy::IdAsc;
             top_k_by_ext_id(seg, matched.iter(), limit, asc)
                 .into_iter()
-                .map(|(_, d)| ScoredDoc {
-                    doc_id: d,
-                    score: score_of(d),
-                    body_pos: None,
-                    all_terms_matched: true,
-                    field_flags: 0,
-                })
+                .map(|(_, d)| ScoredDoc::with_score(d, score_of(d)))
                 .collect()
         }
         SortBy::Relevance => {

@@ -6,172 +6,26 @@ use crate::pgoutput::{format_lsn, parse_lsn};
 use crate::{CdcProcessor, TableMapping};
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
-use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
-use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
-use rustls::{
-    ClientConfig, ClientConnection, DigitallySignedStruct, RootCertStore, SignatureScheme,
-    StreamOwned,
-};
-use sha2::{Digest, Sha256};
-use std::fs;
+use ring::{digest, hmac, pbkdf2};
+use rustls::pki_types::ServerName;
+use rustls::{ClientConnection, StreamOwned};
 use std::io::{self, BufReader, Read, Write};
 use std::net::TcpStream;
-use std::path::{Path, PathBuf};
+use std::num::NonZeroU32;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use talonsearch_cdc_common::{build_tls_config, parse_db_url};
+pub use talonsearch_cdc_common::{ParsedDbUrl as ParsedPgUrl, SslMode};
 use talonsearch_core::doc::DocInput;
 
 const PG_EPOCH_UNIX_SECS: i64 = 946_684_800;
 const PG_SSL_REQUEST: [u8; 8] = [0, 0, 0, 8, 0x04, 0xd2, 0x16, 0x2f];
 const BACKFILL_SEGMENT_BATCH: usize = 65_536;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum SslMode {
-    Disable,
-    #[default]
-    Prefer,
-    Require,
-    /// Encrypt TLS without verifying the server certificate (explicit opt-in for self-signed dev servers).
-    NoVerify,
-}
-
-impl SslMode {
-    pub fn parse(s: &str) -> io::Result<Self> {
-        match s {
-            "disable" => Ok(Self::Disable),
-            "prefer" => Ok(Self::Prefer),
-            "require" | "verify-ca" | "verify-full" => Ok(Self::Require),
-            "no-verify" => Ok(Self::NoVerify),
-            _ => Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!(
-                    "invalid --sslmode {s:?} (expected: disable, prefer, require, verify-ca, verify-full, no-verify)"
-                ),
-            )),
-        }
-    }
-}
-
-/// Parsed fields extracted from a `postgres://` / `postgresql://` connection URL.
-#[derive(Debug, Default, PartialEq, Eq)]
-pub struct ParsedPgUrl {
-    pub host: Option<String>,
-    pub port: Option<u16>,
-    pub user: Option<String>,
-    pub password: Option<String>,
-    pub database: Option<String>,
-    pub ssl_mode: Option<SslMode>,
-    pub ssl_root_cert: Option<PathBuf>,
-}
-
-fn percent_decode(s: &str) -> String {
-    let bytes = s.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
-                if let Ok(val) = u8::from_str_radix(hex, 16) {
-                    out.push(val);
-                    i += 3;
-                    continue;
-                }
-            }
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
 /// Parses a `postgres://` or `postgresql://` connection URI without external URL crates.
 pub fn parse_pg_url(url: &str) -> io::Result<ParsedPgUrl> {
-    let rest = url
-        .strip_prefix("postgres://")
-        .or_else(|| url.strip_prefix("postgresql://"))
-        .ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "invalid PostgreSQL URL: expected postgres:// or postgresql:// scheme",
-            )
-        })?;
-
-    let (before_query, query) = match rest.split_once('?') {
-        Some((a, q)) => (a, Some(q)),
-        None => (rest, None),
-    };
-    let (authority, path) = match before_query.split_once('/') {
-        Some((a, p)) => (a, Some(p)),
-        None => (before_query, None),
-    };
-    let (userinfo, hostport) = match authority.rsplit_once('@') {
-        Some((u, h)) => (Some(u), h),
-        None => (None, authority),
-    };
-
-    let mut parsed = ParsedPgUrl::default();
-    if let Some(ui) = userinfo {
-        match ui.split_once(':') {
-            Some((u, p)) => {
-                if !u.is_empty() {
-                    parsed.user = Some(percent_decode(u));
-                }
-                parsed.password = Some(percent_decode(p));
-            }
-            None => {
-                if !ui.is_empty() {
-                    parsed.user = Some(percent_decode(ui));
-                }
-            }
-        }
-    }
-
-    if !hostport.is_empty() {
-        if let Some(bracket_end) = hostport.strip_prefix('[').and_then(|s| s.find(']')) {
-            parsed.host = Some(hostport[1..=bracket_end].to_owned());
-            if let Some(port_s) = hostport[bracket_end + 2..].strip_prefix(':') {
-                parsed.port = Some(port_s.parse::<u16>().map_err(|_| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        format!("invalid port in URL: {port_s}"),
-                    )
-                })?);
-            }
-        } else if let Some((h, p)) = hostport.rsplit_once(':') {
-            if !h.is_empty() {
-                parsed.host = Some(percent_decode(h));
-            }
-            if !p.is_empty() {
-                parsed.port = Some(p.parse::<u16>().map_err(|_| {
-                    io::Error::new(io::ErrorKind::InvalidInput, format!("invalid port in URL: {p}"))
-                })?);
-            }
-        } else {
-            parsed.host = Some(percent_decode(hostport));
-        }
-    }
-
-    if let Some(db) = path {
-        let db = db.trim_matches('/');
-        if !db.is_empty() {
-            parsed.database = Some(percent_decode(db));
-        }
-    }
-
-    if let Some(q) = query {
-        for pair in q.split('&') {
-            let Some((k, v)) = pair.split_once('=') else {
-                continue;
-            };
-            let val = percent_decode(v);
-            match k {
-                "sslmode" if !val.is_empty() => parsed.ssl_mode = Some(SslMode::parse(&val)?),
-                "sslrootcert" if !val.is_empty() => parsed.ssl_root_cert = Some(PathBuf::from(val)),
-                _ => {}
-            }
-        }
-    }
-    Ok(parsed)
+    parse_db_url(url, &["postgres://", "postgresql://"], &["sslmode"], &["sslrootcert"])
 }
 
 /// Connection parameters for a PostgreSQL logical-replication stream.
@@ -474,46 +328,18 @@ fn wait_for_query_rows(stream: &mut PgStream) -> io::Result<PgQueryResult> {
     }
 }
 
-// --- Pure-Rust SCRAM-SHA-256 (RFC 5802 / 7677) using sha2 ---
+// --- Pure-Rust SCRAM-SHA-256 (RFC 5802 / 7677) using ring ---
 
 fn hmac_sha256(key: &[u8], msg: &[u8]) -> [u8; 32] {
-    let mut k_block = [0u8; 64];
-    if key.len() > 64 {
-        let digest = Sha256::digest(key);
-        k_block[..32].copy_from_slice(&digest);
-    } else {
-        k_block[..key.len()].copy_from_slice(key);
-    }
-    let mut ipad = [0x36u8; 64];
-    let mut opad = [0x5cu8; 64];
-    for i in 0..64 {
-        ipad[i] ^= k_block[i];
-        opad[i] ^= k_block[i];
-    }
-    let mut inner = Sha256::new();
-    inner.update(ipad);
-    inner.update(msg);
-    let inner_hash = inner.finalize();
-
-    let mut outer = Sha256::new();
-    outer.update(opad);
-    outer.update(inner_hash);
-    outer.finalize().into()
+    let k = hmac::Key::new(hmac::HMAC_SHA256, key);
+    hmac::sign(&k, msg).as_ref().try_into().expect("HMAC-SHA256 tag is 32 bytes")
 }
 
 fn pbkdf2_hmac_sha256(password: &[u8], salt: &[u8], iterations: u32) -> [u8; 32] {
-    let mut salt_1 = Vec::with_capacity(salt.len() + 4);
-    salt_1.extend_from_slice(salt);
-    salt_1.extend_from_slice(&1u32.to_be_bytes());
-    let mut u = hmac_sha256(password, &salt_1);
-    let mut acc = u;
-    for _ in 1..iterations {
-        u = hmac_sha256(password, &u);
-        for (a, b) in acc.iter_mut().zip(u.iter()) {
-            *a ^= *b;
-        }
-    }
-    acc
+    let mut out = [0u8; 32];
+    let iters = NonZeroU32::new(iterations.max(1)).expect("non-zero iterations");
+    pbkdf2::derive(pbkdf2::PBKDF2_HMAC_SHA256, iters, salt, password, &mut out);
+    out
 }
 
 fn generate_client_nonce() -> io::Result<String> {
@@ -595,7 +421,10 @@ fn scram_sha256_auth(stream: &mut PgStream, password: &str, mechanisms: &[u8]) -
 
     let salted_pw = pbkdf2_hmac_sha256(password.as_bytes(), &salt, iters);
     let client_key = hmac_sha256(&salted_pw, b"Client Key");
-    let stored_key: [u8; 32] = Sha256::digest(client_key).into();
+    let stored_key: [u8; 32] = digest::digest(&digest::SHA256, &client_key)
+        .as_ref()
+        .try_into()
+        .expect("SHA-256 digest is 32 bytes");
     let server_key = hmac_sha256(&salted_pw, b"Server Key");
 
     let client_final_no_proof = format!("c=biws,r={combined_nonce}");
@@ -638,100 +467,6 @@ fn scram_sha256_auth(stream: &mut PgStream, password: &str, mechanisms: &[u8]) -
     Ok(())
 }
 
-#[derive(Debug)]
-struct NoCertVerifier;
-
-impl ServerCertVerifier for NoCertVerifier {
-    fn verify_server_cert(
-        &self,
-        _end_entity: &CertificateDer<'_>,
-        _intermediates: &[CertificateDer<'_>],
-        _server_name: &ServerName<'_>,
-        _ocsp_response: &[u8],
-        _now: UnixTime,
-    ) -> Result<ServerCertVerified, rustls::Error> {
-        Ok(ServerCertVerified::assertion())
-    }
-
-    fn verify_tls12_signature(
-        &self,
-        _message: &[u8],
-        _cert: &CertificateDer<'_>,
-        _dss: &DigitallySignedStruct,
-    ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        Ok(HandshakeSignatureValid::assertion())
-    }
-
-    fn verify_tls13_signature(
-        &self,
-        _message: &[u8],
-        _cert: &CertificateDer<'_>,
-        _dss: &DigitallySignedStruct,
-    ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        Ok(HandshakeSignatureValid::assertion())
-    }
-
-    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        vec![
-            SignatureScheme::RSA_PKCS1_SHA256,
-            SignatureScheme::RSA_PKCS1_SHA384,
-            SignatureScheme::RSA_PKCS1_SHA512,
-            SignatureScheme::ECDSA_NISTP256_SHA256,
-            SignatureScheme::ECDSA_NISTP384_SHA384,
-            SignatureScheme::ECDSA_NISTP521_SHA512,
-            SignatureScheme::RSA_PSS_SHA256,
-            SignatureScheme::RSA_PSS_SHA384,
-            SignatureScheme::RSA_PSS_SHA512,
-            SignatureScheme::ED25519,
-        ]
-    }
-}
-
-fn parse_pem_certificates(pem_text: &str) -> io::Result<Vec<CertificateDer<'static>>> {
-    let mut certs = Vec::new();
-    let mut in_cert = false;
-    let mut b64 = String::new();
-    for line in pem_text.lines() {
-        let trimmed = line.trim();
-        if trimmed == "-----BEGIN CERTIFICATE-----" {
-            in_cert = true;
-            b64.clear();
-        } else if trimmed == "-----END CERTIFICATE-----" && in_cert {
-            let der = B64.decode(&b64).map_err(|e| {
-                io::Error::new(io::ErrorKind::InvalidData, format!("invalid PEM cert base64: {e}"))
-            })?;
-            certs.push(CertificateDer::from(der));
-            in_cert = false;
-            b64.clear();
-        } else if in_cert {
-            b64.push_str(trimmed);
-        }
-    }
-    if certs.is_empty() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "no PEM CERTIFICATE blocks found in --sslrootcert file",
-        ));
-    }
-    Ok(certs)
-}
-
-fn load_root_certs(root_cert_path: Option<&Path>) -> io::Result<RootCertStore> {
-    let mut roots = RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    if let Some(p) = root_cert_path {
-        let pem = fs::read_to_string(p)?;
-        for cert in parse_pem_certificates(&pem)? {
-            roots.add(cert).map_err(|e| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("invalid CA cert in {}: {e}", p.display()),
-                )
-            })?;
-        }
-    }
-    Ok(roots)
-}
-
 fn connect_pg(cfg: &PgReplConfig, replication: bool) -> io::Result<PgStream> {
     let tcp = TcpStream::connect(format!("{}:{}", cfg.host, cfg.port))?;
     tcp.set_nodelay(true)?;
@@ -746,28 +481,11 @@ fn connect_pg(cfg: &PgReplConfig, replication: bool) -> io::Result<PgStream> {
             let mut resp = [0u8; 1];
             tcp.read_exact(&mut resp)?;
             if resp[0] == b'S' {
-                #[expect(
-                    deprecated,
-                    reason = "ring provider keeps cross-compilation free of CMake/C build toolchains"
-                )]
-                let provider = rustls::crypto::ring::default_provider();
-                let builder = ClientConfig::builder_with_provider(Arc::new(provider))
-                    .with_safe_default_protocol_versions()
-                    .map_err(io::Error::other)?;
-                let tls_cfg = if cfg.ssl_mode == SslMode::NoVerify {
-                    builder
-                        .dangerous()
-                        .with_custom_certificate_verifier(Arc::new(NoCertVerifier))
-                        .with_no_client_auth()
-                } else {
-                    let roots = load_root_certs(cfg.ssl_root_cert.as_deref())?;
-                    builder.with_root_certificates(roots).with_no_client_auth()
-                };
+                let tls_cfg = build_tls_config(cfg.ssl_mode, cfg.ssl_root_cert.as_deref())?;
                 let server_name = ServerName::try_from(cfg.host.clone()).map_err(|e| {
                     io::Error::new(io::ErrorKind::InvalidInput, format!("invalid TLS host: {e}"))
                 })?;
-                let conn = ClientConnection::new(Arc::new(tls_cfg), server_name)
-                    .map_err(io::Error::other)?;
+                let conn = ClientConnection::new(tls_cfg, server_name).map_err(io::Error::other)?;
                 PgStream::new(PgTransport::Tls(Box::new(StreamOwned::new(conn, tcp))))
             } else if matches!(cfg.ssl_mode, SslMode::Require | SslMode::NoVerify) {
                 return Err(io::Error::new(
@@ -1410,6 +1128,7 @@ fn run_replication_session(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::Path;
 
     #[test]
     fn wire_encoding_scram_csv_and_ident_validation() {
@@ -1476,7 +1195,8 @@ mod tests {
         let salt = B64.decode("W22ZaJ0SNY7soEsUEjb6gQ==").unwrap();
         let dk = pbkdf2_hmac_sha256(b"pencil", &salt, 4096);
         let client_key = hmac_sha256(&dk, b"Client Key");
-        let stored_key: [u8; 32] = Sha256::digest(client_key).into();
+        let stored_key: [u8; 32] =
+            digest::digest(&digest::SHA256, &client_key).as_ref().try_into().unwrap();
         let auth_msg = "n=user,r=rOprNGfwEbeRWgbNEkqO,r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096,c=biws,r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0";
         let client_sig = hmac_sha256(&stored_key, auth_msg.as_bytes());
         let mut proof = [0u8; 32];

@@ -1,10 +1,9 @@
-use std::collections::HashMap;
 use std::env;
 use std::fs;
-use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::path::PathBuf;
+use talonsearch_cdc_common::{open_mapped_engines, parse_bool_flag};
+use talonsearch_core::default_threads;
 use talonsearch_core::schema::IndexSchema;
-use talonsearch_core::{default_threads, TalonEngine};
 use talonsearch_mysql_cdc::wire::{
     parse_mysql_url, run_replication_stream, MysqlReplConfig, ParsedMysqlUrl, SslMode,
 };
@@ -79,18 +78,6 @@ fn apply_mysql_url(
     }
     if let Some(rc) = u.ssl_root_cert {
         *ssl_root_cert = Some(rc);
-    }
-}
-
-fn parse_bool_flag(inline_val: Option<&str>, flag_name: &str) -> bool {
-    match inline_val {
-        None => true,
-        Some(v) if v.eq_ignore_ascii_case("true") || v == "1" => true,
-        Some(v) if v.eq_ignore_ascii_case("false") || v == "0" => false,
-        Some(other) => {
-            eprintln!("invalid boolean value for {flag_name}: {other}");
-            std::process::exit(2);
-        }
     }
 }
 
@@ -319,43 +306,15 @@ fn main() -> std::io::Result<()> {
         None => IndexSchema::default(),
     };
 
-    fs::create_dir_all(&idx_dir)?;
-    let mut opened_engines: HashMap<PathBuf, Arc<TalonEngine>> = HashMap::new();
-    let mut table_engines: Vec<(TableMapping, Arc<TalonEngine>)> =
-        Vec::with_capacity(mappings.len());
-
-    for m in mappings {
-        let target_dir = match m.index_dir.as_deref() {
-            Some(rel) if !rel.is_empty() => {
-                let p = Path::new(rel);
-                if p.is_absolute() {
-                    p.to_path_buf()
-                } else {
-                    idx_dir.join(p)
-                }
-            }
-            _ => idx_dir.clone(),
-        };
-        let eng = if let Some(existing) = opened_engines.get(&target_dir) {
-            Arc::clone(existing)
-        } else {
-            let e = if target_dir.join("manifest.json").exists() {
-                if schema_path.is_some() || m.index_schema.is_some() {
-                    eprintln!(
-                        "talonsearch-mysql-cdc: WARNING — schema config is ignored because index '{}' already exists",
-                        target_dir.display()
-                    );
-                }
-                Arc::new(TalonEngine::open(&target_dir)?)
-            } else {
-                let sc = m.index_schema.clone().unwrap_or_else(|| default_schema.clone());
-                Arc::new(TalonEngine::create_empty(&target_dir, sc)?)
-            };
-            opened_engines.insert(target_dir, Arc::clone(&e));
-            e
-        };
-        table_engines.push((m, eng));
-    }
+    let table_engines = open_mapped_engines(
+        "talonsearch-mysql-cdc",
+        &idx_dir,
+        &default_schema,
+        schema_path.is_some(),
+        mappings,
+        |m| m.index_dir.as_deref(),
+        |m| m.index_schema.as_ref(),
+    )?;
 
     let ckpt = checkpoint_path.unwrap_or_else(|| idx_dir.join("binlog.checkpoint"));
     let mut processor = MysqlCdcProcessor::new_multi(table_engines, Some(ckpt))?;

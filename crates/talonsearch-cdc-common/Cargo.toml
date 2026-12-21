@@ -1,0 +1,19 @@
+[package]
+name = "talonsearch-cdc-common"
+description = "Shared TLS, URL, atomic checkpoint, and multi-table engine bootstrap helpers for TalonSearch CDC connectors"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+serde.workspace = true
+serde_json.workspace = true
+talonsearch-core = { path = "../talonsearch-core" }
+webpki-roots = "1.0"

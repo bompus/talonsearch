@@ -4,10 +4,11 @@ pub mod wire;
 use crate::binlog::{BinlogDecoder, BinlogEvent, EventHeader, RowValue, TableMapInfo};
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
-use std::fs::{self, File};
-use std::io::{self, Write};
+use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use talonsearch_cdc_common::write_atomic_file;
 use talonsearch_core::doc::DocInput;
 use talonsearch_core::schema::IndexSchema;
 use talonsearch_core::TalonEngine;
@@ -650,25 +651,10 @@ impl MysqlCdcProcessor {
 }
 
 fn write_checkpoint_atomic(path: &Path, ckpt: &BinlogCheckpoint) -> io::Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let tmp = path.with_extension("checkpoint.tmp");
-    let json = serde_json::to_string_pretty(ckpt)
+    let mut json = serde_json::to_vec_pretty(ckpt)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-    {
-        let mut f = File::create(&tmp)?;
-        f.write_all(json.as_bytes())?;
-        f.write_all(b"\n")?;
-        f.sync_all()?;
-    }
-    fs::rename(&tmp, path)?;
-    if let Some(parent) = path.parent() {
-        if let Ok(dir) = File::open(parent) {
-            let _ = dir.sync_all();
-        }
-    }
-    Ok(())
+    json.push(b'\n');
+    write_atomic_file(path, &json)
 }
 
 #[cfg(test)]

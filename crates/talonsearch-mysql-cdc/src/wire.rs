@@ -4,19 +4,16 @@
 //! `COM_REGISTER_SLAVE` + `COM_BINLOG_DUMP` row-based CDC streaming.
 
 use crate::{BinlogCheckpoint, MysqlCdcProcessor, TableMapping};
-use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
-use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
-use rustls::{
-    ClientConfig, ClientConnection, DigitallySignedStruct, RootCertStore, SignatureScheme,
-    StreamOwned,
-};
-use sha2::{Digest, Sha256};
-use std::fs;
+use ring::digest;
+use rustls::pki_types::ServerName;
+use rustls::{ClientConnection, StreamOwned};
 use std::io::{self, BufReader, Read, Write};
 use std::net::TcpStream;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
+use talonsearch_cdc_common::{build_tls_config, parse_db_url};
+pub use talonsearch_cdc_common::{ParsedDbUrl as ParsedMysqlUrl, SslMode};
 use talonsearch_core::doc::DocInput;
 
 const BACKFILL_SEGMENT_BATCH: usize = 65_536;
@@ -38,156 +35,14 @@ const COM_QUERY: u8 = 0x03;
 const COM_BINLOG_DUMP: u8 = 0x12;
 const COM_REGISTER_SLAVE: u8 = 0x15;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum SslMode {
-    Disable,
-    #[default]
-    Prefer,
-    Require,
-    /// Encrypt TLS without verifying the server certificate (explicit opt-in for self-signed dev servers).
-    NoVerify,
-}
-
-impl SslMode {
-    pub fn parse(s: &str) -> io::Result<Self> {
-        match s {
-            "disable" => Ok(Self::Disable),
-            "prefer" => Ok(Self::Prefer),
-            "require" | "verify-ca" | "verify-full" => Ok(Self::Require),
-            "no-verify" => Ok(Self::NoVerify),
-            _ => Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!(
-                    "invalid --sslmode {s:?} (expected: disable, prefer, require, verify-ca, verify-full, no-verify)"
-                ),
-            )),
-        }
-    }
-}
-
-/// Parsed fields extracted from a `mysql://` or `mariadb://` connection URL.
-#[derive(Debug, Default, PartialEq, Eq)]
-pub struct ParsedMysqlUrl {
-    pub host: Option<String>,
-    pub port: Option<u16>,
-    pub user: Option<String>,
-    pub password: Option<String>,
-    pub database: Option<String>,
-    pub ssl_mode: Option<SslMode>,
-    pub ssl_root_cert: Option<PathBuf>,
-}
-
-fn percent_decode(s: &str) -> String {
-    let bytes = s.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
-                if let Ok(val) = u8::from_str_radix(hex, 16) {
-                    out.push(val);
-                    i += 3;
-                    continue;
-                }
-            }
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
 /// Parses a `mysql://` or `mariadb://` connection URI without external URL crates.
 pub fn parse_mysql_url(url: &str) -> io::Result<ParsedMysqlUrl> {
-    let rest = url.strip_prefix("mysql://").or_else(|| url.strip_prefix("mariadb://")).ok_or_else(
-        || {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "invalid MySQL URL: expected mysql:// or mariadb:// scheme",
-            )
-        },
-    )?;
-
-    let (before_query, query) = match rest.split_once('?') {
-        Some((a, q)) => (a, Some(q)),
-        None => (rest, None),
-    };
-    let (authority, path) = match before_query.split_once('/') {
-        Some((a, p)) => (a, Some(p)),
-        None => (before_query, None),
-    };
-    let (userinfo, hostport) = match authority.rsplit_once('@') {
-        Some((u, h)) => (Some(u), h),
-        None => (None, authority),
-    };
-
-    let mut parsed = ParsedMysqlUrl::default();
-    if let Some(ui) = userinfo {
-        match ui.split_once(':') {
-            Some((u, p)) => {
-                if !u.is_empty() {
-                    parsed.user = Some(percent_decode(u));
-                }
-                parsed.password = Some(percent_decode(p));
-            }
-            None => {
-                if !ui.is_empty() {
-                    parsed.user = Some(percent_decode(ui));
-                }
-            }
-        }
-    }
-
-    if !hostport.is_empty() {
-        if let Some(bracket_end) = hostport.strip_prefix('[').and_then(|s| s.find(']')) {
-            parsed.host = Some(hostport[1..=bracket_end].to_owned());
-            if let Some(port_s) = hostport[bracket_end + 2..].strip_prefix(':') {
-                parsed.port = Some(port_s.parse::<u16>().map_err(|_| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        format!("invalid port in URL: {port_s}"),
-                    )
-                })?);
-            }
-        } else if let Some((h, p)) = hostport.rsplit_once(':') {
-            if !h.is_empty() {
-                parsed.host = Some(percent_decode(h));
-            }
-            if !p.is_empty() {
-                parsed.port = Some(p.parse::<u16>().map_err(|_| {
-                    io::Error::new(io::ErrorKind::InvalidInput, format!("invalid port in URL: {p}"))
-                })?);
-            }
-        } else {
-            parsed.host = Some(percent_decode(hostport));
-        }
-    }
-
-    if let Some(db) = path {
-        let db = db.trim_matches('/');
-        if !db.is_empty() {
-            parsed.database = Some(percent_decode(db));
-        }
-    }
-
-    if let Some(q) = query {
-        for pair in q.split('&') {
-            let Some((k, v)) = pair.split_once('=') else {
-                continue;
-            };
-            let val = percent_decode(v);
-            match k {
-                "sslmode" | "ssl-mode" if !val.is_empty() => {
-                    parsed.ssl_mode = Some(SslMode::parse(&val)?);
-                }
-                "sslrootcert" | "ssl-ca" if !val.is_empty() => {
-                    parsed.ssl_root_cert = Some(PathBuf::from(val));
-                }
-                _ => {}
-            }
-        }
-    }
-    Ok(parsed)
+    parse_db_url(
+        url,
+        &["mysql://", "mariadb://"],
+        &["sslmode", "ssl-mode"],
+        &["sslrootcert", "ssl-ca"],
+    )
 }
 
 /// Connection parameters for a MySQL / MariaDB binlog CDC stream.
@@ -212,63 +67,10 @@ pub struct MysqlReplConfig {
     pub max_reconnects: Option<u32>,
 }
 
-/// Minimal FIPS 180-4 SHA-1 implementation for `mysql_native_password` challenge-response auth
-/// (avoids adding an external `sha1` crate to the workspace).
-#[expect(clippy::many_single_char_names, reason = "standard FIPS 180-4 SHA-1 variable names")]
+/// Computes SHA-1 digest via `ring` for `mysql_native_password` challenge-response auth.
 pub fn sha1_digest(data: &[u8]) -> [u8; 20] {
-    let mut h0: u32 = 0x6745_2301;
-    let mut h1: u32 = 0xEFCD_AB89;
-    let mut h2: u32 = 0x98BA_DCFE;
-    let mut h3: u32 = 0x1032_5476;
-    let mut h4: u32 = 0xC3D2_E1F0;
-
-    let bit_len = (data.len() as u64) * 8;
-    let mut msg = Vec::with_capacity(data.len() + 72);
-    msg.extend_from_slice(data);
-    msg.push(0x80);
-    while (msg.len() % 64) != 56 {
-        msg.push(0);
-    }
-    msg.extend_from_slice(&bit_len.to_be_bytes());
-
-    let mut w = [0u32; 80];
-    for chunk in msg.as_chunks::<64>().0 {
-        for (i, word) in chunk.as_chunks::<4>().0.iter().enumerate() {
-            w[i] = u32::from_be_bytes(*word);
-        }
-        for i in 16..80 {
-            w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
-        }
-        let (mut a, mut b, mut c, mut d, mut e) = (h0, h1, h2, h3, h4);
-        for (i, &wi) in w.iter().enumerate() {
-            let (f, k) = match i {
-                0..=19 => ((b & c) | ((!b) & d), 0x5A82_7999u32),
-                20..=39 => (b ^ c ^ d, 0x6ED9_EBA1u32),
-                40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1B_BCDC),
-                _ => (b ^ c ^ d, 0xCA62_C1D6),
-            };
-            let temp =
-                a.rotate_left(5).wrapping_add(f).wrapping_add(e).wrapping_add(k).wrapping_add(wi);
-            e = d;
-            d = c;
-            c = b.rotate_left(30);
-            b = a;
-            a = temp;
-        }
-        h0 = h0.wrapping_add(a);
-        h1 = h1.wrapping_add(b);
-        h2 = h2.wrapping_add(c);
-        h3 = h3.wrapping_add(d);
-        h4 = h4.wrapping_add(e);
-    }
-
-    let mut out = [0u8; 20];
-    out[0..4].copy_from_slice(&h0.to_be_bytes());
-    out[4..8].copy_from_slice(&h1.to_be_bytes());
-    out[8..12].copy_from_slice(&h2.to_be_bytes());
-    out[12..16].copy_from_slice(&h3.to_be_bytes());
-    out[16..20].copy_from_slice(&h4.to_be_bytes());
-    out
+    let d = digest::digest(&digest::SHA1_FOR_LEGACY_USE_ONLY, data);
+    d.as_ref().try_into().expect("SHA-1 digest is 20 bytes")
 }
 
 /// Computes `mysql_native_password` token: `SHA1(pw) XOR SHA1(scramble || SHA1(SHA1(pw)))`.
@@ -278,15 +80,11 @@ pub fn mysql_native_password_token(password: &str, scramble: &[u8]) -> Vec<u8> {
     }
     let stage1 = sha1_digest(password.as_bytes());
     let stage2 = sha1_digest(&stage1);
-    let mut combined = Vec::with_capacity(scramble.len() + 20);
-    combined.extend_from_slice(scramble);
-    combined.extend_from_slice(&stage2);
-    let mask = sha1_digest(&combined);
-    let mut out = vec![0u8; 20];
-    for i in 0..20 {
-        out[i] = stage1[i] ^ mask[i];
-    }
-    out
+    let mut ctx = digest::Context::new(&digest::SHA1_FOR_LEGACY_USE_ONLY);
+    ctx.update(scramble);
+    ctx.update(&stage2);
+    let mask = ctx.finish();
+    stage1.iter().zip(mask.as_ref()).map(|(&a, &b)| a ^ b).collect()
 }
 
 /// Computes `caching_sha2_password` fast-auth token: `SHA256(pw) XOR SHA256(SHA256(SHA256(pw)) || scramble)`.
@@ -294,147 +92,13 @@ pub fn caching_sha2_password_token(password: &str, scramble: &[u8]) -> Vec<u8> {
     if password.is_empty() {
         return Vec::new();
     }
-    let stage1 = Sha256::digest(password.as_bytes());
-    let stage2 = Sha256::digest(stage1);
-    let mut hasher = Sha256::new();
-    hasher.update(stage2);
-    hasher.update(scramble);
-    let mask = hasher.finalize();
-    let mut out = vec![0u8; 32];
-    for i in 0..32 {
-        out[i] = stage1[i] ^ mask[i];
-    }
-    out
-}
-
-#[derive(Debug)]
-struct NoCertVerifier;
-
-impl ServerCertVerifier for NoCertVerifier {
-    fn verify_server_cert(
-        &self,
-        _end_entity: &CertificateDer<'_>,
-        _intermediates: &[CertificateDer<'_>],
-        _server_name: &ServerName<'_>,
-        _ocsp_response: &[u8],
-        _now: UnixTime,
-    ) -> Result<ServerCertVerified, rustls::Error> {
-        Ok(ServerCertVerified::assertion())
-    }
-
-    fn verify_tls12_signature(
-        &self,
-        _message: &[u8],
-        _cert: &CertificateDer<'_>,
-        _dss: &DigitallySignedStruct,
-    ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        Ok(HandshakeSignatureValid::assertion())
-    }
-
-    fn verify_tls13_signature(
-        &self,
-        _message: &[u8],
-        _cert: &CertificateDer<'_>,
-        _dss: &DigitallySignedStruct,
-    ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        Ok(HandshakeSignatureValid::assertion())
-    }
-
-    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        vec![
-            SignatureScheme::RSA_PKCS1_SHA256,
-            SignatureScheme::RSA_PKCS1_SHA384,
-            SignatureScheme::RSA_PKCS1_SHA512,
-            SignatureScheme::ECDSA_NISTP256_SHA256,
-            SignatureScheme::ECDSA_NISTP384_SHA384,
-            SignatureScheme::RSA_PSS_SHA256,
-            SignatureScheme::RSA_PSS_SHA384,
-            SignatureScheme::RSA_PSS_SHA512,
-            SignatureScheme::ED25519,
-        ]
-    }
-}
-
-fn load_pem_certs(path: &Path) -> io::Result<Vec<CertificateDer<'static>>> {
-    let raw = fs::read_to_string(path)?;
-    let mut certs = Vec::new();
-    let mut in_cert = false;
-    let mut b64 = String::new();
-    for line in raw.lines() {
-        let t = line.trim();
-        if t == "-----BEGIN CERTIFICATE-----" {
-            in_cert = true;
-            b64.clear();
-        } else if t == "-----END CERTIFICATE-----" {
-            in_cert = false;
-            let der = decode_base64_simple(&b64)?;
-            certs.push(CertificateDer::from(der));
-        } else if in_cert {
-            b64.push_str(t);
-        }
-    }
-    if certs.is_empty() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("no PEM certificates found in {}", path.display()),
-        ));
-    }
-    Ok(certs)
-}
-
-fn decode_base64_simple(input: &str) -> io::Result<Vec<u8>> {
-    let mut out = Vec::with_capacity((input.len() * 3) / 4);
-    let mut buf = 0u32;
-    let mut bits = 0u8;
-    for &b in input.as_bytes() {
-        let val = match b {
-            b'A'..=b'Z' => b - b'A',
-            b'a'..=b'z' => b - b'a' + 26,
-            b'0'..=b'9' => b - b'0' + 52,
-            b'+' => 62,
-            b'/' => 63,
-            b'=' | b'\r' | b'\n' | b' ' | b'\t' => continue,
-            _ => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "invalid base64 byte in PEM certificate",
-                ));
-            }
-        };
-        buf = (buf << 6) | u32::from(val);
-        bits += 6;
-        if bits >= 8 {
-            bits -= 8;
-            out.push(((buf >> bits) & 0xFF) as u8);
-        }
-    }
-    Ok(out)
-}
-
-#[expect(deprecated, reason = "ring provider keeps pure-Rust build without aws-lc-sys")]
-fn build_tls_config(ssl_mode: SslMode, root_cert: Option<&Path>) -> io::Result<Arc<ClientConfig>> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let builder = ClientConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .map_err(|e| io::Error::other(e.to_string()))?;
-    if ssl_mode == SslMode::NoVerify {
-        let cfg = builder
-            .dangerous()
-            .with_custom_certificate_verifier(Arc::new(NoCertVerifier))
-            .with_no_client_auth();
-        return Ok(Arc::new(cfg));
-    }
-    let mut roots = RootCertStore::empty();
-    if let Some(pem) = root_cert {
-        for cert in load_pem_certs(pem)? {
-            roots
-                .add(cert)
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
-        }
-    } else {
-        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    }
-    Ok(Arc::new(builder.with_root_certificates(roots).with_no_client_auth()))
+    let stage1 = digest::digest(&digest::SHA256, password.as_bytes());
+    let stage2 = digest::digest(&digest::SHA256, stage1.as_ref());
+    let mut ctx = digest::Context::new(&digest::SHA256);
+    ctx.update(stage2.as_ref());
+    ctx.update(scramble);
+    let mask = ctx.finish();
+    stage1.as_ref().iter().zip(mask.as_ref()).map(|(&a, &b)| a ^ b).collect()
 }
 
 enum Transport {
@@ -1368,6 +1032,7 @@ mod tests {
         EVENT_FORMAT_DESC, EVENT_QUERY, EVENT_ROTATE, EVENT_TABLE_MAP, EVENT_WRITE_ROWS_V2,
         EVENT_XID, MYSQL_TYPE_LONG, MYSQL_TYPE_VARCHAR,
     };
+    use std::fs;
     use std::net::TcpListener;
     use talonsearch_core::parser::parse_query;
     use talonsearch_core::schema::IndexSchema;

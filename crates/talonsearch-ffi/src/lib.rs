@@ -408,6 +408,12 @@ pub unsafe extern "C" fn talon_create_empty(
     })
 }
 
+#[expect(unsafe_code, reason = "validates raw C-ABI schema JSON string")]
+unsafe fn parse_c_schema(schema_json: *const c_char) -> Result<IndexSchema, String> {
+    let raw = cstr_strict(schema_json)?;
+    parse_schema_str(raw)
+}
+
 /// Open an existing index at `index_dir` or create a new empty one if absent.
 ///
 /// # Safety
@@ -423,14 +429,7 @@ pub unsafe extern "C" fn talon_open_or_create(
             set_last_error("index_dir must be a non-empty UTF-8 string");
             return std::ptr::null_mut();
         };
-        let raw_schema = match cstr_strict(schema_json) {
-            Ok(s) => s,
-            Err(e) => {
-                set_last_error(e);
-                return std::ptr::null_mut();
-            }
-        };
-        let schema = match parse_schema_str(raw_schema) {
+        let schema = match parse_c_schema(schema_json) {
             Ok(s) => s,
             Err(e) => {
                 set_last_error(e);
@@ -459,14 +458,7 @@ pub unsafe extern "C" fn talon_build_and_open(
             set_last_error("jsonl_path and index_dir must be non-empty UTF-8 strings");
             return std::ptr::null_mut();
         };
-        let raw_schema = match cstr_strict(schema_json) {
-            Ok(s) => s,
-            Err(e) => {
-                set_last_error(e);
-                return std::ptr::null_mut();
-            }
-        };
-        let schema = match parse_schema_str(raw_schema) {
+        let schema = match parse_c_schema(schema_json) {
             Ok(s) => s,
             Err(e) => {
                 set_last_error(e);

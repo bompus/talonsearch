@@ -59,6 +59,18 @@ pub(super) struct ScoredDoc {
     pub(super) field_flags: u8,
 }
 
+impl ScoredDoc {
+    #[inline]
+    pub(super) const fn unscored(doc_id: u32) -> Self {
+        Self::with_score(doc_id, 1.0)
+    }
+
+    #[inline]
+    pub(super) const fn with_score(doc_id: u32, score: f32) -> Self {
+        Self { doc_id, score, body_pos: None, all_terms_matched: true, field_flags: 0 }
+    }
+}
+
 impl PartialEq for ScoredDoc {
     fn eq(&self, other: &Self) -> bool {
         self.doc_id == other.doc_id && self.score.to_bits() == other.score.to_bits()

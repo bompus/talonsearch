@@ -66,13 +66,7 @@ pub(super) fn search_l1_match_all(
                     if asc {
                         for d in lo..hi_excl {
                             if !has_ts || !tombstones.contains(d) {
-                                out.push(ScoredDoc {
-                                    doc_id: d,
-                                    score: 1.0,
-                                    body_pos: None,
-                                    all_terms_matched: true,
-                                    field_flags: 0,
-                                });
+                                out.push(ScoredDoc::unscored(d));
                                 if out.len() >= limit {
                                     break;
                                 }
@@ -81,13 +75,7 @@ pub(super) fn search_l1_match_all(
                     } else {
                         for d in (lo..hi_excl).rev() {
                             if !has_ts || !tombstones.contains(d) {
-                                out.push(ScoredDoc {
-                                    doc_id: d,
-                                    score: 1.0,
-                                    body_pos: None,
-                                    all_terms_matched: true,
-                                    field_flags: 0,
-                                });
+                                out.push(ScoredDoc::unscored(d));
                                 if out.len() >= limit {
                                     break;
                                 }
@@ -103,13 +91,7 @@ pub(super) fn search_l1_match_all(
                         for rank in 0..n {
                             let d = seg.mmap_ext_id_perm_at(rank);
                             if d >= lo && d < hi_excl && (!has_ts || !tombstones.contains(d)) {
-                                out.push(ScoredDoc {
-                                    doc_id: d,
-                                    score: 1.0,
-                                    body_pos: None,
-                                    all_terms_matched: true,
-                                    field_flags: 0,
-                                });
+                                out.push(ScoredDoc::unscored(d));
                                 if out.len() >= limit {
                                     break;
                                 }
@@ -119,13 +101,7 @@ pub(super) fn search_l1_match_all(
                         for rank in (0..n).rev() {
                             let d = seg.mmap_ext_id_perm_at(rank);
                             if d >= lo && d < hi_excl && (!has_ts || !tombstones.contains(d)) {
-                                out.push(ScoredDoc {
-                                    doc_id: d,
-                                    score: 1.0,
-                                    body_pos: None,
-                                    all_terms_matched: true,
-                                    field_flags: 0,
-                                });
+                                out.push(ScoredDoc::unscored(d));
                                 if out.len() >= limit {
                                     break;
                                 }
@@ -139,13 +115,7 @@ pub(super) fn search_l1_match_all(
                         if asc {
                             for &d in perm {
                                 if d >= lo && d < hi_excl && (!has_ts || !tombstones.contains(d)) {
-                                    out.push(ScoredDoc {
-                                        doc_id: d,
-                                        score: 1.0,
-                                        body_pos: None,
-                                        all_terms_matched: true,
-                                        field_flags: 0,
-                                    });
+                                    out.push(ScoredDoc::unscored(d));
                                     if out.len() >= limit {
                                         break;
                                     }
@@ -154,13 +124,7 @@ pub(super) fn search_l1_match_all(
                         } else {
                             for &d in perm.iter().rev() {
                                 if d >= lo && d < hi_excl && (!has_ts || !tombstones.contains(d)) {
-                                    out.push(ScoredDoc {
-                                        doc_id: d,
-                                        score: 1.0,
-                                        body_pos: None,
-                                        all_terms_matched: true,
-                                        field_flags: 0,
-                                    });
+                                    out.push(ScoredDoc::unscored(d));
                                     if out.len() >= limit {
                                         break;
                                     }
@@ -177,13 +141,7 @@ pub(super) fn search_l1_match_all(
                     asc,
                 );
                 for (_, d) in pairs {
-                    out.push(ScoredDoc {
-                        doc_id: d,
-                        score: 1.0,
-                        body_pos: None,
-                        all_terms_matched: true,
-                        field_flags: 0,
-                    });
+                    out.push(ScoredDoc::unscored(d));
                 }
                 return (out, total);
             }
@@ -208,23 +166,11 @@ pub(super) fn search_l1_match_all(
                         ybm.range(lo..hi_excl).filter(|&d| !has_ts || !tombstones.contains(d));
                     if mono {
                         for d in range_iter.take(rem) {
-                            out.push(ScoredDoc {
-                                doc_id: d,
-                                score: 1.0,
-                                body_pos: None,
-                                all_terms_matched: true,
-                                field_flags: 0,
-                            });
+                            out.push(ScoredDoc::unscored(d));
                         }
                     } else {
                         for (_, d) in top_k_by_ext_id(seg, range_iter, rem, true) {
-                            out.push(ScoredDoc {
-                                doc_id: d,
-                                score: 1.0,
-                                body_pos: None,
-                                all_terms_matched: true,
-                                field_flags: 0,
-                            });
+                            out.push(ScoredDoc::unscored(d));
                         }
                     }
                 }
