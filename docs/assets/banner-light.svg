@@ -1,21 +1,21 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 180" width="880" height="180" role="img" aria-labelledby="t d">
-  <title id="t">TalonSearch — Microsecond search in Rust. Tiny on disk. Live from Postgres.</title>
-  <desc id="d">TalonSearch banner showing 2.6 microsecond embedded keyword p50, 0.36 second 200k-doc build, 29.51 MB disk index, 10 of 10 search capabilities, MIT licensed.</desc>
+  <title id="t">TalonSearch — Full-text search in Rust. Embedded, HTTP, and live PostgreSQL CDC.</title>
+  <desc id="d">TalonSearch banner highlighting Rust core with zero-dependency TypeScript client, embedded and HTTP transports, PostgreSQL CDC, and MIT license.</desc>
   <rect width="880" height="180" rx="14" fill="#f6f8fa" stroke="#d0d7de"/>
   <g transform="translate(44,44)">
     <polygon points="0,46 28,6 56,46 28,34" fill="#1a7f37"/>
     <polygon points="10,74 28,44 46,74 28,64" fill="#0969da"/>
   </g>
   <text x="124" y="82" font-family="ui-sans-serif,system-ui,-apple-system,sans-serif" font-size="38" font-weight="800" fill="#1f2328">TalonSearch</text>
-  <text x="126" y="112" font-family="ui-sans-serif,system-ui,-apple-system,sans-serif" font-size="17" font-weight="500" fill="#59636e">Microsecond search in Rust. Tiny on disk. Live from Postgres.</text>
+  <text x="126" y="112" font-family="ui-sans-serif,system-ui,-apple-system,sans-serif" font-size="17" font-weight="500" fill="#59636e">Full-text search in Rust. Embedded, HTTP, and live from Postgres.</text>
   <g font-family="ui-monospace,SFMono-Regular,monospace" font-size="12.5" font-weight="600">
-    <rect x="126" y="130" width="168" height="26" rx="6" fill="#ffffff" stroke="#d0d7de"/>
-    <text x="210" y="147" text-anchor="middle" fill="#1a7f37">2.6 µs keyword p50</text>
-    <rect x="304" y="130" width="194" height="26" rx="6" fill="#ffffff" stroke="#d0d7de"/>
-    <text x="401" y="147" text-anchor="middle" fill="#0969da">0.36 s build (200k)</text>
-    <rect x="508" y="130" width="154" height="26" rx="6" fill="#ffffff" stroke="#d0d7de"/>
-    <text x="585" y="147" text-anchor="middle" fill="#1f2328">29.51 MB on disk</text>
-    <rect x="672" y="130" width="174" height="26" rx="6" fill="#ffffff" stroke="#d0d7de"/>
-    <text x="759" y="147" text-anchor="middle" fill="#59636e">10/10 features · MIT</text>
+    <rect x="126" y="130" width="176" height="26" rx="6" fill="#ffffff" stroke="#d0d7de"/>
+    <text x="214" y="147" text-anchor="middle" fill="#1a7f37">Rust + Zero-Dep TS</text>
+    <rect x="312" y="130" width="194" height="26" rx="6" fill="#ffffff" stroke="#d0d7de"/>
+    <text x="409" y="147" text-anchor="middle" fill="#0969da">Embedded · UDS · HTTP</text>
+    <rect x="516" y="130" width="152" height="26" rx="6" fill="#ffffff" stroke="#d0d7de"/>
+    <text x="592" y="147" text-anchor="middle" fill="#1f2328">PostgreSQL CDC</text>
+    <rect x="678" y="130" width="132" height="26" rx="6" fill="#ffffff" stroke="#d0d7de"/>
+    <text x="744" y="147" text-anchor="middle" fill="#59636e">MIT Licensed</text>
   </g>
 </svg>

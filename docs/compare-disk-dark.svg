@@ -7,8 +7,8 @@
   <g font-family="ui-sans-serif,system-ui,sans-serif">
   <text x="200" y="85" text-anchor="end" font-size="12" font-weight="700" fill="#e6edf3">TalonSearch 0.1.0</text>
   <rect x="212" y="72" width="370" height="17" rx="4" fill="#21262d"/>
-  <rect x="212" y="72" width="20.5" height="17" rx="4" fill="#3fb950"/>
-  <text x="592" y="85" font-family="ui-monospace,SFMono-Regular,monospace" font-size="11.5" font-weight="700" fill="#3fb950">29.5 MB  (#1 smallest)</text>
+  <rect x="212" y="72" width="20.4" height="17" rx="4" fill="#3fb950"/>
+  <text x="592" y="85" font-family="ui-monospace,SFMono-Regular,monospace" font-size="11.5" font-weight="700" fill="#3fb950">29.4 MB  (#1 smallest)</text>
   <text x="200" y="115" text-anchor="end" font-size="12" font-weight="500" fill="#9198a1">ParadeDB pg_search</text>
   <rect x="212" y="102" width="370" height="17" rx="4" fill="#21262d"/>
   <rect x="212" y="102" width="30.8" height="17" rx="4" fill="#58a6ff"/>
@@ -28,7 +28,7 @@
   <text x="200" y="235" text-anchor="end" font-size="12" font-weight="500" fill="#9198a1">Manticore Search RT</text>
   <rect x="212" y="222" width="370" height="17" rx="4" fill="#21262d"/>
   <rect x="212" y="222" width="103.2" height="17" rx="4" fill="#58a6ff"/>
-  <text x="592" y="235" font-family="ui-monospace,SFMono-Regular,monospace" font-size="11.5" font-weight="500" fill="#e6edf3">149.0 MB  (5.0×)</text>
+  <text x="592" y="235" font-family="ui-monospace,SFMono-Regular,monospace" font-size="11.5" font-weight="500" fill="#e6edf3">149.0 MB  (5.1×)</text>
   <text x="200" y="265" text-anchor="end" font-size="12" font-weight="500" fill="#9198a1">Sphinx Search</text>
   <rect x="212" y="252" width="370" height="17" rx="4" fill="#21262d"/>
   <rect x="212" y="252" width="145.2" height="17" rx="4" fill="#58a6ff"/>
@@ -36,11 +36,11 @@
   <text x="200" y="295" text-anchor="end" font-size="12" font-weight="500" fill="#9198a1">Typesense</text>
   <rect x="212" y="282" width="370" height="17" rx="4" fill="#21262d"/>
   <rect x="212" y="282" width="184.6" height="17" rx="4" fill="#58a6ff"/>
-  <text x="592" y="295" font-family="ui-monospace,SFMono-Regular,monospace" font-size="11.5" font-weight="500" fill="#e6edf3">266.3 MB  (9.0×)</text>
+  <text x="592" y="295" font-family="ui-monospace,SFMono-Regular,monospace" font-size="11.5" font-weight="500" fill="#e6edf3">266.3 MB  (9.1×)</text>
   <text x="200" y="325" text-anchor="end" font-size="12" font-weight="500" fill="#9198a1">Meilisearch</text>
   <rect x="212" y="312" width="370" height="17" rx="4" fill="#21262d"/>
   <rect x="212" y="312" width="241.6" height="17" rx="4" fill="#58a6ff"/>
-  <text x="592" y="325" font-family="ui-monospace,SFMono-Regular,monospace" font-size="11.5" font-weight="500" fill="#e6edf3">348.6 MB  (11.8×)</text>
+  <text x="592" y="325" font-family="ui-monospace,SFMono-Regular,monospace" font-size="11.5" font-weight="500" fill="#e6edf3">348.6 MB  (11.9×)</text>
   <text x="200" y="355" text-anchor="end" font-size="12" font-weight="500" fill="#9198a1">PGroonga</text>
   <rect x="212" y="342" width="370" height="17" rx="4" fill="#21262d"/>
   <rect x="212" y="342" width="330.4" height="17" rx="4" fill="#58a6ff"/>

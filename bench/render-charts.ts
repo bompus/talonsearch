@@ -83,30 +83,26 @@ function esc(s: string): string {
 
 function makeBanner(theme: "dark" | "light"): string {
   const p = PALETTES[theme];
-  const talon = shootout.engines.find((e) => e.id === "talonsearch_embedded");
-  const kwUs = ((talon?.p50Ms["Q1_common"] ?? 0.0018) * 1000).toFixed(1);
-  const buildSec = (talon?.buildSec ?? 0.487).toFixed(2);
-  const diskMB = (talon?.indexDiskMB ?? 34.55).toFixed(2);
 
   return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 180" width="880" height="180" role="img" aria-labelledby="t d">
-  <title id="t">TalonSearch — Microsecond search in Rust. Tiny on disk. Live from Postgres.</title>
-  <desc id="d">TalonSearch banner showing ${kwUs} microsecond embedded keyword p50, ${buildSec} second 200k-doc build, ${diskMB} MB disk index, 10 of 10 search capabilities, MIT licensed.</desc>
+  <title id="t">TalonSearch — Full-text search in Rust. Embedded, HTTP, and live PostgreSQL CDC.</title>
+  <desc id="d">TalonSearch banner highlighting Rust core with zero-dependency TypeScript client, embedded and HTTP transports, PostgreSQL CDC, and MIT license.</desc>
   <rect width="880" height="180" rx="14" fill="${p.panel}" stroke="${p.border}"/>
   <g transform="translate(44,44)">
     <polygon points="0,46 28,6 56,46 28,34" fill="${p.accent}"/>
     <polygon points="10,74 28,44 46,74 28,64" fill="${p.accent2}"/>
   </g>
   <text x="124" y="82" font-family="ui-sans-serif,system-ui,-apple-system,sans-serif" font-size="38" font-weight="800" fill="${p.text}">TalonSearch</text>
-  <text x="126" y="112" font-family="ui-sans-serif,system-ui,-apple-system,sans-serif" font-size="17" font-weight="500" fill="${p.muted}">Microsecond search in Rust. Tiny on disk. Live from Postgres.</text>
+  <text x="126" y="112" font-family="ui-sans-serif,system-ui,-apple-system,sans-serif" font-size="17" font-weight="500" fill="${p.muted}">Full-text search in Rust. Embedded, HTTP, and live from Postgres.</text>
   <g font-family="ui-monospace,SFMono-Regular,monospace" font-size="12.5" font-weight="600">
-    <rect x="126" y="130" width="168" height="26" rx="6" fill="${p.bg}" stroke="${p.border}"/>
-    <text x="210" y="147" text-anchor="middle" fill="${p.accent}">${kwUs} µs keyword p50</text>
-    <rect x="304" y="130" width="194" height="26" rx="6" fill="${p.bg}" stroke="${p.border}"/>
-    <text x="401" y="147" text-anchor="middle" fill="${p.accent2}">${buildSec} s build (200k)</text>
-    <rect x="508" y="130" width="154" height="26" rx="6" fill="${p.bg}" stroke="${p.border}"/>
-    <text x="585" y="147" text-anchor="middle" fill="${p.text}">${diskMB} MB on disk</text>
-    <rect x="672" y="130" width="174" height="26" rx="6" fill="${p.bg}" stroke="${p.border}"/>
-    <text x="759" y="147" text-anchor="middle" fill="${p.muted}">10/10 features · MIT</text>
+    <rect x="126" y="130" width="176" height="26" rx="6" fill="${p.bg}" stroke="${p.border}"/>
+    <text x="214" y="147" text-anchor="middle" fill="${p.accent}">Rust + Zero-Dep TS</text>
+    <rect x="312" y="130" width="194" height="26" rx="6" fill="${p.bg}" stroke="${p.border}"/>
+    <text x="409" y="147" text-anchor="middle" fill="${p.accent2}">Embedded · UDS · HTTP</text>
+    <rect x="516" y="130" width="152" height="26" rx="6" fill="${p.bg}" stroke="${p.border}"/>
+    <text x="592" y="147" text-anchor="middle" fill="${p.text}">PostgreSQL CDC</text>
+    <rect x="678" y="130" width="132" height="26" rx="6" fill="${p.bg}" stroke="${p.border}"/>
+    <text x="744" y="147" text-anchor="middle" fill="${p.muted}">MIT Licensed</text>
   </g>
 </svg>
 `;
