@@ -21,6 +21,7 @@ All notable changes to TalonSearch are documented in this file.
 - A rejected document is named by position and ID, with the likely field when a name is misspelled.
 - `talonsearch-mysql-cdc` stops on a `tenant_id` or `year` it cannot read instead of indexing 0.
 - `authorize()` in `talonsearch/handler` must return a value for every filter field it names. A missing one is now an error; it used to fall back to the caller's own value. Mixing filter fields with `limit` in one object is an error too, because the fields were ignored.
+- `talonsearch-pg-cdc` stops when its replication slot was dropped or recreated after its saved position. It used to continue and silently skip the changes made in between.
 - PHP installs without Composer must also load `src/JsonBatches.php`.
 
 ### Fixed
