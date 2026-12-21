@@ -27,6 +27,14 @@ bun run check
 6. `scripts/ensure-native.mjs` (verifies `target/release` binaries match current `crates/` source stamp before TS tests)
 7. `bun test packages/talonsearch/test/ conformance/` (TypeScript client, hybrid sync, and conformance tests)
 
+These run separately:
+
+```sh
+bun run test:node    # Node-API ESM test
+bun run test:sqlite  # SQLite loadable extension tests
+bun run bench:full   # repeatable 200,000-document benchmark
+```
+
 ## Fast native edit-test builds & profiling
 
 - **Fast local rebuilds:** Run `bun run build:native:quick` (uses `[profile.quick]` with `lto = false`, `codegen-units = 16`, `incremental = true`) for fast edit-and-test loops. Never measure performance with a `quick` build; run `bun run build:native` (`--release`) before benchmarking.

@@ -11,12 +11,11 @@
 </p>
 
 <p align="center">
-  <a href="#benchmarks">Benchmarks</a>&nbsp;·
   <a href="#quick-start">Quick start</a>&nbsp;·
-  <a href="#adding-and-changing-documents">Documents</a>&nbsp;·
-  <a href="#languages">Languages</a>&nbsp;·
-  <a href="docs/guide.md">Guide</a>&nbsp;·
-  <a href="docs/architecture.md">Architecture</a>
+  <a href="#adding-and-changing-documents">Load your data</a>&nbsp;·
+  <a href="#languages">Pick a language</a>&nbsp;·
+  <a href="#benchmarks">Compare speed</a>&nbsp;·
+  <a href="docs/guide.md">Read the guide</a>
 </p>
 
 **TalonSearch is a fast full-text search engine for any stack.** Use it from TypeScript and JavaScript (Bun, Node.js, Deno, browsers), PHP, Python, Go, SQLite or Rust, or call it over HTTP from anything else. It gives you ranked keyword search, phrases, typo tolerance, substring matching, highlighted snippets and per-customer filters, in an index smaller than a third of your raw data.
@@ -42,9 +41,17 @@ products.search("mugs", { filter: { account_id: 7 }, include_docs: true });
 // finds "Enamel mug": "mugs" matches "mug"
 ```
 
-**Good fit:** searching articles, tickets, products, handbooks or records in an app with many customers. Tested from 200,000 to 10,000,000 documents on one machine.
+**Good fit**
 
-**Not a fit:** clusters of machines, vector or semantic search, or splitting Chinese, Japanese and Korean text into words.
+- Searching articles, tickets, products, handbooks or records, from a few up to 10,000,000 documents on one machine.
+- Apps with many customers, where each may see only their own documents.
+- Data in PostgreSQL, MySQL or MariaDB that should be searchable moments after it changes.
+
+**Not a fit**
+
+- One index split across several machines, or automatic failover between them. Elasticsearch and Typesense do that.
+- Vector or semantic search.
+- Chinese, Japanese or Korean text, which it does not split into words.
 
 ## Benchmarks
 
@@ -57,33 +64,7 @@ TalonSearch is fastest on 9 of the 10 query types tested, and about 22 times as 
 
 At **10,000,000 documents** (6 GB of JSON) TalonSearch builds in **13.7 s**, takes **1.66 GiB** on disk, runs in **162.8 MB** of memory, and answers a common word in 0.05 ms.
 
-<details>
-<summary><b>What each engine can do</b></summary>
-
-TalonSearch first, then alphabetical.
-
-<!-- engines:start -->
-
-| Engine                  | License       | Query types | Gaps                                                    | Finds a new document in |
-| ----------------------- | ------------- | :---------: | ------------------------------------------------------- | ----------------------: |
-| **TalonSearch**         | **MIT**       |  **10/10**  | **None**                                                |             **0.03 ms** |
-| Apache Solr             | Apache-2.0    |    10/10    | None                                                    |                 6.99 ms |
-| Elasticsearch           | ELv2/AGPL     |    10/10    | None                                                    |                 7.56 ms |
-| Manticore Search RT     | GPLv3         |    9/10     | Typo matching needs its Buddy helper                    |                 0.39 ms |
-| Meilisearch             | MIT           |    9/10     | No substring search                                     |                34.30 ms |
-| ParadeDB pg_search      | AGPL-3.0      |    10/10    | Ties can change order between runs                      |                 0.89 ms |
-| PGroonga                | PG/LGPL       |    9/10     | No typo matching                                        |                 3.55 ms |
-| PostgreSQL 19 Core      | PostgreSQL    |    10/10    | Slow typo matching; ties can change order between runs  |                 0.27 ms |
-| Sphinx Search           | Prop./GPL     |    9/10     | No typo matching; live updates need a second index type |                 0.17 ms |
-| SQLite FTS5             | Public Domain |    9/10     | No typo matching; filters run after the search          |                 0.19 ms |
-| TigerData pg_textsearch | PostgreSQL    |    9/10     | No phrases; slow typo matching                          |                 0.30 ms |
-| Typesense               | GPLv3         |    9/10     | No phrases with word forms                              |                 1.32 ms |
-
-<!-- engines:end -->
-
-</details>
-
-[docs/benchmarks.md](docs/benchmarks.md) has every query for every engine, the versions and settings used, and how to repeat the runs.
+Measured on 2026-12-21, with TalonSearch as a server. [The benchmarks page](docs/benchmarks.md) has every query for every engine, [what each engine can do](docs/benchmarks.md#what-each-engine-can-do), the versions and settings used, and how to repeat the runs.
 
 ## Quick start
 
@@ -176,16 +157,7 @@ The same calls work in every language, over HTTP and in process:
 
 ### Your fields
 
-Every index has three searched fields (`title`, `code`, `body`), four filters (`tenant_id`, `category`, `status`, `year`) and an `id`. `fields` maps yours onto them, and searches, filters and results then use your names.
-
-| Setting          | Example                                          | Effect                                                      |
-| ---------------- | ------------------------------------------------ | ----------------------------------------------------------- |
-| `fields`         | `{ "title": "name", "body": ["intro", "text"] }` | Map your names. `title`, `code` and `body` can join several |
-| `stored`         | `["price", "url"]`                               | Keep extra fields and return them with results              |
-| `id_type`        | `"string"`                                       | Use UUIDs or other text IDs instead of integers             |
-| `unknown_fields` | `"ignore"` or `"store"`                          | Accept fields you did not map (the default is an error)     |
-
-Matches in `title` count most, then `code`, then `body`. [The guide](docs/guide.md) covers every setting.
+Every index has three searched fields (`title`, `code`, `body`), four filters (`tenant_id`, `category`, `status`, `year`) and an `id`. The `fields` setting maps yours onto them, and searches, filters and results then use your names. `stored` keeps extra fields to return with results, and `"id_type": "string"` accepts UUIDs. [The guide](docs/guide.md#your-fields) covers every setting.
 
 ## Ways to run it
 
@@ -208,13 +180,13 @@ Matches in `title` count most, then `code`, then `body`. [The guide](docs/guide.
 
 ## Search features
 
-- **Ranked multi-field search:** BM25F scoring with index-time and query-time `field_weights`, `3×` title-weighted proximity, and `2.5×` title-phrase boosts.
-- **Query operators:** default OR with proximity, explicit `AND`, exclusion (`-term` / `NOT`), field scopes (`@title`, `@code`, `@body`, `@(title,code)`), and match-all (`""` / `*`).
-- **Phrases, prefixes, substrings, and typos:** exact and slop phrases (`"a b"~3`), prefix (`pol*`), single and multi-term infix (`*sub*`, `*a*|*b*`, `*a* *b*`), and edit-distance 1–2 fuzzy (`term~1`).
-- **18 stemmer languages + synonyms:** Snowball stemmers for European, Arabic, Tamil, and Turkish languages, plus `"none"` for exact SKU/admin matching and query-time synonyms.
-- **Fast filters, facets, and sorting:** `tenant_id` / `tenant_ids`, `status` / `statuses` / `exclude_statuses`, `category` / `categories` / `exclude_categories`, `year_min` / `year_max`, facet counts, and `relevance` / `year_*` / `id_*` sorting.
-- **Snippets, hydration, and explanations:** multi-term cluster snippets (`highlight_body: true`), one-round-trip `include_docs: true`, pagination (`offset`, `need_exact_total`), and `explain: true` score breakdowns.
-- **Live durability:** single-writer `writer.lock`, WAL updates with auto-flush, tiered compaction, and zero-IPC shared-memory live reads.
+- Ranking that weighs title, code and body, and favors words that appear close together
+- `AND`, exclusions, exact and loose phrases, prefixes, substrings and typo matching
+- Word forms in 18 languages, and synonyms
+- Filters, facet counts and sorting
+- Highlighted snippets and score explanations
+
+[The guide](docs/guide.md#search-features) has the details and the [query syntax](docs/guide.md#query-syntax--structured-json).
 
 ## Security
 
@@ -222,15 +194,7 @@ Matches in `title` count most, then `code`, then `body`. [The guide](docs/guide.
 
 ## Development
 
-```bash
-bun install --frozen-lockfile
-bun run check        # Rust fmt/clippy/tests, oxlint, typecheck, shellcheck, benchmark docs, conformance
-bun run test:node    # Node-API ESM test
-bun run test:sqlite  # SQLite loadable extension tests
-bun run bench:full   # Reproducible 200,000-doc benchmark
-```
-
-See [CONTRIBUTING.md](CONTRIBUTING.md) and [docs/architecture.md](docs/architecture.md) for workspace layout and storage internals.
+[CONTRIBUTING.md](CONTRIBUTING.md) has the build, test and check commands. [docs/architecture.md](docs/architecture.md) explains the code layout and storage format.
 
 ## Sponsoring
 

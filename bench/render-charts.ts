@@ -342,7 +342,7 @@ function emitTable(file: string, marker: string, table: string): void {
 for (const theme of ["dark", "light"] as const) {
   emit(path.join(docsDir, `scorecard-${theme}.svg`), makeScorecardSvg(theme));
 }
-emitTable("README.md", "engines", featureTable());
+emitTable("docs/benchmarks.md", "engines", featureTable());
 emitTable("docs/benchmarks.md", "build", buildTable());
 emitTable("docs/benchmarks.md", "latency", latencyTable());
 emitTable("docs/benchmarks.md", "scaling", scalingTable());

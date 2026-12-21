@@ -66,6 +66,29 @@ TalonSearch is fastest on **9 of 10** queries. SQLite FTS5 wins substring search
   <img alt="Four bar charts of index size, server memory, build time and common-word search latency for 12 engines" src="scorecard-light.svg" width="100%">
 </picture>
 
+### What each engine can do
+
+TalonSearch first, then alphabetical.
+
+<!-- engines:start -->
+
+| Engine                  | License       | Query types | Gaps                                                    | Finds a new document in |
+| ----------------------- | ------------- | :---------: | ------------------------------------------------------- | ----------------------: |
+| **TalonSearch**         | **MIT**       |  **10/10**  | **None**                                                |             **0.03 ms** |
+| Apache Solr             | Apache-2.0    |    10/10    | None                                                    |                 6.99 ms |
+| Elasticsearch           | ELv2/AGPL     |    10/10    | None                                                    |                 7.56 ms |
+| Manticore Search RT     | GPLv3         |    9/10     | Typo matching needs its Buddy helper                    |                 0.39 ms |
+| Meilisearch             | MIT           |    9/10     | No substring search                                     |                34.30 ms |
+| ParadeDB pg_search      | AGPL-3.0      |    10/10    | Ties can change order between runs                      |                 0.89 ms |
+| PGroonga                | PG/LGPL       |    9/10     | No typo matching                                        |                 3.55 ms |
+| PostgreSQL 19 Core      | PostgreSQL    |    10/10    | Slow typo matching; ties can change order between runs  |                 0.27 ms |
+| Sphinx Search           | Prop./GPL     |    9/10     | No typo matching; live updates need a second index type |                 0.17 ms |
+| SQLite FTS5             | Public Domain |    9/10     | No typo matching; filters run after the search          |                 0.19 ms |
+| TigerData pg_textsearch | PostgreSQL    |    9/10     | No phrases; slow typo matching                          |                 0.30 ms |
+| Typesense               | GPLv3         |    9/10     | No phrases with word forms                              |                 1.32 ms |
+
+<!-- engines:end -->
+
 ## Multi-million-document scaling (200K → 10M docs)
 
 Measured directly with `bun bench/scaling.ts` on the exact same Protocol v2 corpus generator (`~666 B/doc`, seed `20261220`, 12 build threads, `256 MiB` bounded-RAM waves, [bench/results/scaling-10m.json](../bench/results/scaling-10m.json)).
