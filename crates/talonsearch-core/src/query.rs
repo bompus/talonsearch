@@ -3,7 +3,8 @@ use crate::analyzer::{
 };
 use crate::codec::{
     bm25f_score_from_qtf, decode_block_docs, decode_block_tfs, extract_doc_positions, idf,
-    prepare_block_positions, BlockHeader, DecodedPosBlock, BLOCK_LEN,
+    prepare_block_positions, skip_table_bytes, BlockHeader, DecodedPosBlock, BLOCK_LEN,
+    SKIP_ENTRY_BYTES, SKIP_STRIDE,
 };
 use crate::dict::{pack_gram_key, FrontCodedBlockCache, InfixDict, TermMeta};
 use crate::doc::{
@@ -13,13 +14,14 @@ use crate::memtable::{
     best_weighted_proximity_masked, has_pair_at_delta, match_exact_phrase, L0Memtable,
 };
 use crate::schema::IndexSchema;
-use crate::segment::MmapSegment;
+use crate::segment::{CachedFilter, MmapSegment};
 use bitpacking::{BitPacker, BitPacker4x};
 use roaring::RoaringBitmap;
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
+use std::sync::Arc;
 
 #[derive(Debug, Clone, Copy)]
 struct ScoredDoc {
@@ -49,11 +51,13 @@ impl PartialOrd for ScoredDoc {
 
 struct PostingCursor<'a> {
     postings_slice: &'a [u8],
+    skip_table: &'a [u8],
     term_idf: f32,
     term_max_score: f32,
     block_count: u32,
     block_idx: u32,
     block_offset: usize,
+    base_pos_offset: u64,
     pos_offset: u64,
     hdr: BlockHeader,
     docs: [u32; BLOCK_LEN],
@@ -77,6 +81,7 @@ impl<'a> PostingCursor<'a> {
         let term_idf = idf(total_docs, meta.df);
         let (
             postings_slice,
+            skip_table,
             block_count,
             pos_offset,
             hdr,
@@ -88,10 +93,25 @@ impl<'a> PostingCursor<'a> {
         ) = if meta.is_pulsed() {
             let d = meta.pulsed_doc();
             let qtf = meta.pulsed_tf();
-            (&[][..], 0, 0, BlockHeader::new_pulsed(d, qtf), d, false, true, qtf, meta.pulsed_pos())
+            (
+                &[][..],
+                &[][..],
+                0,
+                0,
+                BlockHeader::new_pulsed(d, qtf),
+                d,
+                false,
+                true,
+                qtf,
+                meta.pulsed_pos(),
+            )
         } else {
-            let slice = &postings_mmap[meta.postings_offset as usize
+            let full = &postings_mmap[meta.postings_offset as usize
                 ..meta.postings_offset as usize + meta.postings_len as usize];
+            let sbytes = skip_table_bytes(meta.block_count);
+            let split = full.len().saturating_sub(sbytes);
+            let slice = &full[..split];
+            let skips = &full[split..];
             let ex = meta.block_count == 0;
             let h = if ex {
                 BlockHeader { first_doc: u32::MAX, last_doc: u32::MAX, ..BlockHeader::default() }
@@ -99,16 +119,18 @@ impl<'a> PostingCursor<'a> {
                 BlockHeader::read_from(slice, 0, true)
             };
             let cd = if ex { u32::MAX } else { h.first_doc };
-            (slice, meta.block_count, meta.positions_offset, h, cd, ex, false, 0, 0)
+            (slice, skips, meta.block_count, meta.positions_offset, h, cd, ex, false, 0, 0)
         };
 
         Self {
             postings_slice,
+            skip_table,
             term_idf,
             term_max_score: meta.max_score,
             block_count,
             block_idx: 0,
             block_offset: 0,
+            base_pos_offset: pos_offset,
             pos_offset,
             hdr,
             docs: [0; BLOCK_LEN],
@@ -126,6 +148,38 @@ impl<'a> PostingCursor<'a> {
             shallow_off: 0,
             shallow_hdr: hdr,
         }
+    }
+
+    /// Binary-searches the 2-level skip table (`SKIP_STRIDE = 32` blocks) to jump directly to the
+    /// highest skip checkpoint `<= target` in O(log(blocks/32)).
+    #[inline]
+    fn skip_table_seek(&self, target: u32) -> Option<(u32, u32, usize, u64)> {
+        let n = self.skip_table.len() / SKIP_ENTRY_BYTES;
+        if n == 0 {
+            return None;
+        }
+        let mut lo = 0usize;
+        let mut hi = n;
+        while lo < hi {
+            let mid = lo + ((hi - lo) >> 1);
+            let off = mid * SKIP_ENTRY_BYTES;
+            let fdoc = u32::from_le_bytes(self.skip_table[off + 4..off + 8].try_into().unwrap());
+            if fdoc <= target {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        if lo == 0 {
+            return None;
+        }
+        let idx = lo - 1;
+        let off = idx * SKIP_ENTRY_BYTES;
+        let prev_ld = u32::from_le_bytes(self.skip_table[off..off + 4].try_into().unwrap());
+        let rel_boff = u32::from_le_bytes(self.skip_table[off + 8..off + 12].try_into().unwrap());
+        let rel_poff = u32::from_le_bytes(self.skip_table[off + 12..off + 16].try_into().unwrap());
+        let blk = ((idx as u32) + 1) * SKIP_STRIDE;
+        Some((blk, prev_ld, rel_boff as usize, self.base_pos_offset + u64::from(rel_poff)))
     }
 
     #[inline]
@@ -246,9 +300,23 @@ impl<'a> PostingCursor<'a> {
             self.cur_doc = u32::MAX;
             return u32::MAX;
         }
-        while self.hdr.last_doc < target {
-            if !self.advance_block() {
-                return u32::MAX;
+        if self.hdr.last_doc < target {
+            if let Some((blk, prev_ld, boff, poff)) = self.skip_table_seek(target) {
+                if blk > self.block_idx {
+                    self.block_idx = blk;
+                    self.block_offset = boff;
+                    self.pos_offset = poff;
+                    self.hdr = BlockHeader::read_from(&self.postings_slice[boff..], prev_ld, false);
+                    self.docs_decoded = false;
+                    self.tfs_decoded = false;
+                    self.pos_in_block = 0;
+                    self.cur_doc = self.hdr.first_doc;
+                }
+            }
+            while self.hdr.last_doc < target {
+                if !self.advance_block() {
+                    return u32::MAX;
+                }
             }
         }
         if target <= self.hdr.first_doc && self.pos_in_block == 0 {
@@ -310,17 +378,30 @@ impl<'a> PostingCursor<'a> {
             self.shallow_off = self.block_offset;
             self.shallow_hdr = self.hdr;
         }
-        while self.shallow_hdr.last_doc < target_doc {
-            if self.shallow_idx + 1 >= self.block_count {
-                return (0.0, u32::MAX);
+        if self.shallow_hdr.last_doc < target_doc {
+            if let Some((blk, prev_ld, boff, _)) = self.skip_table_seek(target_doc) {
+                if blk > self.shallow_idx {
+                    self.shallow_idx = blk;
+                    self.shallow_off = boff;
+                    self.shallow_hdr =
+                        BlockHeader::read_from(&self.postings_slice[boff..], prev_ld, false);
+                }
             }
-            let prev_last = self.shallow_hdr.last_doc;
-            self.shallow_off += self.shallow_hdr.total_bytes(
-                &self.postings_slice[self.shallow_off + self.shallow_hdr.header_bytes()..],
-            );
-            self.shallow_idx += 1;
-            self.shallow_hdr =
-                BlockHeader::read_from(&self.postings_slice[self.shallow_off..], prev_last, false);
+            while self.shallow_hdr.last_doc < target_doc {
+                if self.shallow_idx + 1 >= self.block_count {
+                    return (0.0, u32::MAX);
+                }
+                let prev_last = self.shallow_hdr.last_doc;
+                self.shallow_off += self.shallow_hdr.total_bytes(
+                    &self.postings_slice[self.shallow_off + self.shallow_hdr.header_bytes()..],
+                );
+                self.shallow_idx += 1;
+                self.shallow_hdr = BlockHeader::read_from(
+                    &self.postings_slice[self.shallow_off..],
+                    prev_last,
+                    false,
+                );
+            }
         }
         (self.shallow_hdr.block_max_score(self.term_idf), self.shallow_hdr.last_doc)
     }
@@ -339,9 +420,23 @@ impl<'a> PostingCursor<'a> {
                 self.hdr.has_title(),
             ));
         }
-        while self.hdr.last_doc < target_doc {
-            if !self.advance_block() {
-                return None;
+        if self.hdr.last_doc < target_doc {
+            if let Some((blk, prev_ld, boff, poff)) = self.skip_table_seek(target_doc) {
+                if blk > self.block_idx {
+                    self.block_idx = blk;
+                    self.block_offset = boff;
+                    self.pos_offset = poff;
+                    self.hdr = BlockHeader::read_from(&self.postings_slice[boff..], prev_ld, false);
+                    self.docs_decoded = false;
+                    self.tfs_decoded = false;
+                    self.pos_in_block = 0;
+                    self.cur_doc = self.hdr.first_doc;
+                }
+            }
+            while self.hdr.last_doc < target_doc {
+                if !self.advance_block() {
+                    return None;
+                }
             }
         }
         Some((
@@ -520,6 +615,25 @@ fn merge_l0_scored_hits(
     hits.truncate(limit);
 }
 
+/// Resolves a filter bitmap using the segment-scoped LRU cache and detects whether it is a single
+/// contiguous docID range `[lo, hi]` (enabled by index-time DocID sorting).
+fn resolve_filter_cached(seg: &MmapSegment, filter: &FilterSpec) -> Option<CachedFilter> {
+    if filter.is_empty() {
+        return None;
+    }
+    if let Some(hit) = seg.get_cached_filter(filter) {
+        return Some(hit);
+    }
+    let bm = build_filter_bitmap(seg, filter)?;
+    let range = match (bm.min(), bm.max()) {
+        (Some(lo), Some(hi)) if u64::from(hi - lo) + 1 == bm.len() => Some((lo, hi)),
+        _ => None,
+    };
+    let arc = Arc::new(bm.into_owned());
+    seg.put_cached_filter(filter.clone(), Arc::clone(&arc), range);
+    Some((arc, range))
+}
+
 #[expect(
     clippy::too_many_arguments,
     clippy::fn_params_excessive_bools,
@@ -535,6 +649,7 @@ fn execute_stem_search(
     field_mask: FieldMask,
     filter: &FilterSpec,
     filter_bm: Option<&RoaringBitmap>,
+    filter_range: Option<(u32, u32)>,
     filter_empty: bool,
     limit: usize,
     total_corpus_docs: u32,
@@ -563,6 +678,7 @@ fn execute_stem_search(
             require_all,
             field_mask,
             filter_bm,
+            filter_range,
             tombstones,
             limit,
             need_exact_total,
@@ -588,8 +704,9 @@ pub fn execute_search(
     let bp = BitPacker4x::new();
     let limit = req.limit.max(1);
     let analyzer = Analyzer::new(schema.stemmer);
-    let filter_bm = build_filter_bitmap(seg, &req.filter);
-    let filter_ref = filter_bm.as_deref();
+    let resolved_filter = resolve_filter_cached(seg, &req.filter);
+    let filter_ref = resolved_filter.as_ref().map(|(bm, _)| bm.as_ref());
+    let filter_range = resolved_filter.as_ref().and_then(|(_, r)| *r);
     let filter_empty = filter_ref.is_some_and(RoaringBitmap::is_empty);
     let total_corpus_docs = seg.meta.doc_count + l0.len() as u32;
 
@@ -617,6 +734,7 @@ pub fn execute_search(
                             *require_all,
                             *field_mask,
                             filter_ref,
+                            filter_range,
                             tombstones,
                             limit,
                             req.need_exact_total,
@@ -660,6 +778,7 @@ pub fn execute_search(
                     *field_mask,
                     &req.filter,
                     filter_ref,
+                    filter_range,
                     filter_empty,
                     limit,
                     total_corpus_docs,
@@ -729,6 +848,7 @@ pub fn execute_search(
                         false,
                         *field_mask,
                         filter_ref,
+                        filter_range,
                         tombstones,
                         limit,
                         req.need_exact_total,
@@ -771,6 +891,7 @@ pub fn execute_search(
                         false,
                         FieldMask::All,
                         filter_ref,
+                        filter_range,
                         tombstones,
                         limit,
                         req.need_exact_total,
@@ -1002,6 +1123,7 @@ fn search_l1_metas(
     require_all: bool,
     field_mask: FieldMask,
     filter_bm: Option<&RoaringBitmap>,
+    filter_range: Option<(u32, u32)>,
     tombstones: &RoaringBitmap,
     limit: usize,
     need_exact_total: bool,
@@ -1022,6 +1144,7 @@ fn search_l1_metas(
             metas[0],
             field_mask,
             filter_bm,
+            filter_range,
             tombstones,
             collect_limit,
             need_exact_total,
@@ -1156,6 +1279,7 @@ fn search_single_term(
     meta: TermMeta,
     field_mask: FieldMask,
     filter_bm: Option<&RoaringBitmap>,
+    filter_range: Option<(u32, u32)>,
     tombstones: &RoaringBitmap,
     limit: usize,
     need_exact_total: bool,
@@ -1233,6 +1357,90 @@ fn search_single_term(
     };
     let count_each = fast_tomb_total.is_none()
         && (field_mask == FieldMask::TitleAndCode || filter_bm.is_some() || has_tombstones);
+
+    // Ultra-fast contiguous-range ACL path (enabled by index-time DocID sorting): jump straight
+    // to `lo` via the 2-level skip table and scan ONLY blocks overlapping `[lo, hi]`, skipping
+    // doc/TF decompression completely on non-competitive interior blocks!
+    if let Some((lo, hi)) = filter_range {
+        let mut cursor = PostingCursor::new(&seg.postings_mmap, meta, seg.meta.doc_count);
+        if cursor.advance_to(bp, lo) <= hi {
+            loop {
+                let hdr = cursor.hdr;
+                if hdr.first_doc > hi {
+                    break;
+                }
+                if field_mask == FieldMask::TitleAndCode && !hdr.has_title_code() {
+                    if hdr.last_doc >= hi || !cursor.advance_block() {
+                        break;
+                    }
+                    continue;
+                }
+                let fully_inside = hdr.first_doc >= lo && hdr.last_doc <= hi;
+                let non_competitive =
+                    heap.len() == limit && hdr.block_max_score(term_idf) <= threshold;
+                if fully_inside
+                    && non_competitive
+                    && field_mask == FieldMask::All
+                    && !has_tombstones
+                    && facet_acc.is_none()
+                {
+                    if count_each {
+                        matched_count += hdr.count() as u64;
+                    }
+                    if hdr.last_doc >= hi || !cursor.advance_block() {
+                        break;
+                    }
+                    continue;
+                }
+                let cnt = hdr.count();
+                let payload = &cursor.postings_slice[cursor.block_offset + hdr.header_bytes()..];
+                decode_block_docs(bp, &hdr, payload, &mut docs_buf);
+                let need_score = !(non_competitive && field_mask == FieldMask::All);
+                if need_score {
+                    decode_block_tfs(bp, &hdr, payload, &mut tfs_buf);
+                }
+                let start_i =
+                    if fully_inside { 0 } else { docs_buf[..cnt].partition_point(|&d| d < lo) };
+                for i in start_i..cnt {
+                    let d = docs_buf[i];
+                    if !fully_inside && d > hi {
+                        break;
+                    }
+                    if need_score && field_mask == FieldMask::TitleAndCode && (tfs_buf[i] & 1) == 0
+                    {
+                        continue;
+                    }
+                    if has_tombstones && tombstones.contains(d) {
+                        continue;
+                    }
+                    if count_each {
+                        matched_count += 1;
+                    }
+                    if let Some(ref mut acc) = facet_acc {
+                        acc.insert(d);
+                    }
+                    if need_score {
+                        push_top_k(
+                            &mut heap,
+                            &mut threshold,
+                            limit,
+                            d,
+                            bm25f_score_from_qtf(term_idf, tfs_buf[i]),
+                            None,
+                            true,
+                        );
+                    }
+                }
+                if hdr.last_doc >= hi || !cursor.advance_block() {
+                    break;
+                }
+            }
+        }
+        if let (Some(slot), Some(bm)) = (facet_bm_out.as_deref_mut(), facet_acc) {
+            *slot = Some(bm);
+        }
+        return (drain_heap_sorted(heap), matched_count);
+    }
 
     if let Some(fbm) = filter_bm {
         // Drive directly from the filter bitmap when selective (`fbm.len() * 2 < df`), skipping

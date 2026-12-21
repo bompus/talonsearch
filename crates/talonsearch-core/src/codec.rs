@@ -4,9 +4,21 @@ use std::cell::RefCell;
 use zstd::dict::DecoderDictionary;
 
 pub const BLOCK_LEN: usize = BitPacker4x::BLOCK_LEN; // 128
+pub const SKIP_STRIDE: u32 = 32;
+pub const SKIP_ENTRY_BYTES: usize = 16;
 pub const VARINT_MODE: u8 = 255;
 pub const TF_VARINT_NIBBLE: u8 = 15;
 pub const COLD_ZSTD_LEVEL: i32 = 9;
+
+/// Trailing 2-level skip-table byte length appended to `postings.bin` for lists with `> SKIP_STRIDE` blocks.
+#[inline]
+pub const fn skip_table_bytes(block_count: u32) -> usize {
+    if block_count <= SKIP_STRIDE {
+        0
+    } else {
+        (((block_count - 1) / SKIP_STRIDE) as usize) * SKIP_ENTRY_BYTES
+    }
+}
 
 /// Top 2 bits of `BlockHeader::pos_byte_len` tag the Segment v2.1 position block encoding.
 pub const POS_TAG_SHIFT: u32 = 30;
@@ -365,6 +377,7 @@ pub struct EncodeScratch {
     pub scratch_tf_varint: Vec<u8>,
     pub deltas_scratch: Vec<u32>,
     pub multi_lens: Vec<u32>,
+    pub skip_entries: Vec<(u32, u32, u32, u32)>,
 }
 
 impl Default for EncodeScratch {
@@ -378,6 +391,7 @@ impl Default for EncodeScratch {
             scratch_tf_varint: Vec::with_capacity(512),
             deltas_scratch: Vec::with_capacity(512),
             multi_lens: Vec::with_capacity(BLOCK_LEN),
+            skip_entries: Vec::with_capacity(64),
         }
     }
 }
@@ -670,6 +684,10 @@ pub fn encode_posting_list_flat(
 ) -> (u32, f32) {
     let bp = BitPacker4x::new();
 
+    let list_p_start = postings_out.len();
+    let list_pos_start = positions_out.len();
+    scratch.skip_entries.clear();
+
     let mut idx = 0usize;
     let total = doc_ids.len();
     let mut block_count = 0u32;
@@ -684,6 +702,14 @@ pub fn encode_posting_list_flat(
 
         let first_doc = docs_slice[0];
         let last_doc = docs_slice[cnt - 1];
+        if block_count > 0 && block_count.is_multiple_of(SKIP_STRIDE) {
+            scratch.skip_entries.push((
+                prev_last_doc,
+                first_doc,
+                (postings_out.len() - list_p_start) as u32,
+                (positions_out.len() - list_pos_start) as u32,
+            ));
+        }
         let mut max_q6 = 1u32;
         let mut has_title_code = false;
         let mut has_title = false;
@@ -800,6 +826,15 @@ pub fn encode_posting_list_flat(
         prev_last_doc = last_doc;
         idx += cnt;
         block_count += 1;
+    }
+
+    // Append trailing 2-level skip table (`(prev_last_doc, first_doc, rel_block_off, rel_pos_off)`)
+    // for lists with `> SKIP_STRIDE` blocks so `advance_to` jumps directly in O(log(blocks/32)).
+    for &(prev_ld, fdoc, rel_boff, rel_poff) in &scratch.skip_entries {
+        postings_out.extend_from_slice(&prev_ld.to_le_bytes());
+        postings_out.extend_from_slice(&fdoc.to_le_bytes());
+        postings_out.extend_from_slice(&rel_boff.to_le_bytes());
+        postings_out.extend_from_slice(&rel_poff.to_le_bytes());
     }
 
     (block_count, term_max_score)

@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct DocInput {
     pub id: u64,
     #[serde(default)]
@@ -27,7 +27,7 @@ pub enum FieldMask {
     TitleAndCode,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FilterSpec {
     #[serde(default)]
     pub tenant_id: Option<u32>,
