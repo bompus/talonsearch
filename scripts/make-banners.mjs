@@ -10,8 +10,8 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 const FONT = `system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif`;
 
 const NAME = "talonsearch";
-const TAGLINE = "Full-text search in Rust. Embedded, HTTP, SQLite, and live CDC.";
-const FACTS = "Zero-dep TS, PHP, Python, Go · Embedded, HTTP, SQLite, CDC · MIT";
+const TAGLINE = "Fast full-text search for TypeScript, PHP, Python, Go and SQLite";
+const FACTS = "Written in Rust · In your process or over HTTP · MIT";
 const URL_TEXT = "github.com/bompus/talonsearch";
 
 const THEMES = {
@@ -62,7 +62,7 @@ const THEMES = {
 /** @typedef {typeof THEMES.dark} BannerTheme */
 
 const PILLS = [
-  { label: "Rust + Zero-Dep SDKs", width: 196 },
+  { label: "Zero-Dep SDKs", width: 142 },
   { label: "Embedded · UDS · HTTP", width: 212 },
   { label: "SQLite Extension", width: 162 },
   { label: "Postgres & MySQL CDC", width: 204 },

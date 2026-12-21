@@ -1,7 +1,7 @@
 <h1 align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/banner-dark.svg?v=1">
-    <img alt="talonsearch: Full-text search in Rust. Embedded, HTTP, SQLite, and live CDC." src="docs/assets/banner-light.svg?v=1" width="100%">
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/banner-dark.svg?v=2">
+    <img alt="talonsearch: Fast full-text search for TypeScript, PHP, Python, Go and SQLite" src="docs/assets/banner-light.svg?v=2" width="100%">
   </picture>
 </h1>
 
@@ -19,9 +19,9 @@
   <a href="docs/architecture.md">Architecture</a>
 </p>
 
-**TalonSearch is a full-text search engine you can embed in your app or run as a small server.** It gives you ranked keyword search, phrases, typo tolerance, substring matching, highlighted snippets and per-customer filters, in an index smaller than a third of your raw data.
+**TalonSearch is a fast full-text search engine for any stack.** Use it from TypeScript and JavaScript (Bun, Node.js, Deno, browsers), PHP, Python, Go, SQLite or Rust, or call it over HTTP from anything else. It gives you ranked keyword search, phrases, typo tolerance, substring matching, highlighted snippets and per-customer filters, in an index smaller than a third of your raw data.
 
-It is written in Rust, with zero-dependency clients for TypeScript (Bun and Node.js), Python, PHP and Go. It can also load into SQLite, or fill itself from PostgreSQL, MySQL or MariaDB and follow their changes.
+Run it inside your app or as a small server. It can fill itself from PostgreSQL, MySQL or MariaDB and follow their changes. The engine is written in Rust, but you don't need Rust to use it, and the clients have no dependencies.
 
 ```ts
 import { TalonNativeIndex } from "talonsearch/native"; // Bun or Node.js
@@ -87,11 +87,37 @@ TalonSearch first, then alphabetical.
 
 ## Quick start
 
-Build it (needs Rust 1.89 or later). The programs land in `target/release`:
+Releases come with prebuilt packages and programs, so you won't need Rust. The first release is not out yet; until then, [build from source](#build-from-source).
 
-```bash
-cargo build --release --workspace
+### Inside your app
+
+The example at the top is TypeScript. The other languages work the same way:
+
+```python
+from talonsearch import TalonNativeIndex
+
+with TalonNativeIndex.open_or_create("./products") as index:
+    index.upsert({"id": 1, "title": "Enamel mug", "body": "For camping"})
+    index.search("mugs", include_docs=True)
 ```
+
+```php
+$index = TalonSearch\TalonNativeIndex::openOrCreate('./products');
+$index->upsert(['id' => 1, 'title' => 'Enamel mug', 'body' => 'For camping']);
+$index->search('mugs', ['include_docs' => true]);
+```
+
+```go
+index, err := talonsearch.OpenOrCreateNative("./products", nil)
+index.Upsert(talonsearch.Doc{ID: 1, Title: "Enamel mug", Body: "For camping"})
+index.Search("mugs", &talonsearch.SearchOptions{IncludeDocs: true})
+```
+
+```sql
+CREATE VIRTUAL TABLE products USING talonsearch(path='./products'); -- in SQLite
+```
+
+### As a server, filled from your database
 
 Describe your indexes in `talonsearch.json`. `talonsearch init` drafts one from your database when `DATABASE_URL` is set.
 
@@ -112,7 +138,7 @@ talonsearch check   # show sample rows as they would be indexed; writes nothing
 talonsearch serve   # fill the index, follow changes, answer searches on 127.0.0.1:7700
 ```
 
-Search it from any language:
+Search it from any language, or with a plain HTTP request:
 
 ```ts
 import { TalonHttpClient } from "talonsearch";
@@ -121,7 +147,19 @@ const products = new TalonHttpClient().index("products");
 await products.search("enamel mug", { filter: { account_id: 7 }, include_docs: true });
 ```
 
+```bash
+curl "http://127.0.0.1:7700/indexes/products/search?q=enamel+mug&account_id=7"
+```
+
 No database? Leave out `source`, then load a file with `talonsearch import products products.csv`, or write from your app as below.
+
+### Build from source
+
+Needs Rust 1.89 or later. The programs and libraries land in `target/release`:
+
+```bash
+cargo build --release --workspace
+```
 
 ## Adding and changing documents
 

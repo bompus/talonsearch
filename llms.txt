@@ -1,6 +1,6 @@
 # TalonSearch — Compact Agent & Developer Reference
 
-> Microsecond full-text search engine in Rust with tiny disk/RAM footprint, zero-dependency TypeScript/PHP/Python/Go clients, zero-IPC shared-memory live reads, loadable SQLite virtual-table extension, and native PostgreSQL `pgoutput` + MySQL/MariaDB Binlog v4 CDC.
+> Fast full-text search engine for any stack, written in Rust (not needed to use it). Zero-dependency TypeScript/JavaScript, PHP, Python and Go clients, SQLite extension, HTTP/Unix-socket server, live shared-memory readers, and PostgreSQL + MySQL/MariaDB change following (CDC). Small on disk and in memory.
 
 ## Entrypoints (npm package `talonsearch`, zero dependencies)
 - `talonsearch` (`TalonHttpClient`, `TalonHttpError`): universal HTTP/UDS `fetch` client for `talonsearchd`. Works on Node >=22.12, Bun, Deno, Workers, browsers (`unix` socket option requires Bun or a custom `fetch`).

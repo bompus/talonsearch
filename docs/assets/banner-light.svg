@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1280" height="320" viewBox="0 0 1280 320" role="img" aria-labelledby="talonsearch-banner-light-title talonsearch-banner-light-desc" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif">
-  <title id="talonsearch-banner-light-title">talonsearch: Full-text search in Rust. Embedded, HTTP, SQLite, and live CDC.</title>
-  <desc id="talonsearch-banner-light-desc">talonsearch banner: Full-text search in Rust. Embedded, HTTP, SQLite, and live CDC. — Rust + Zero-Dep SDKs, Embedded · UDS · HTTP, SQLite Extension, Postgres &amp; MySQL CDC.</desc>
+  <title id="talonsearch-banner-light-title">talonsearch: Fast full-text search for TypeScript, PHP, Python, Go and SQLite</title>
+  <desc id="talonsearch-banner-light-desc">talonsearch banner: Fast full-text search for TypeScript, PHP, Python, Go and SQLite — Zero-Dep SDKs, Embedded · UDS · HTTP, SQLite Extension, Postgres &amp; MySQL CDC.</desc>
   <defs>
     <linearGradient id="talonsearch-banner-light-bg" x1="0%" y1="0%" x2="100%" y2="100%">
       <stop offset="0%" stop-color="#f8fafc"/>
@@ -40,16 +40,16 @@
     </g>
     <g transform="translate(172, 0)">
       <text x="0" y="72" font-size="74" font-weight="800" letter-spacing="-2" fill="url(#talonsearch-banner-light-brand)">talonsearch</text>
-      <text x="2" y="114" font-size="25" font-weight="400" fill="#334155">Full-text search in Rust. Embedded, HTTP, SQLite, and live CDC.</text>
+      <text x="2" y="114" font-size="25" font-weight="400" fill="#334155">Fast full-text search for TypeScript, PHP, Python, Go and SQLite</text>
       <g transform="translate(0, 140)">
-      <rect x="0" y="0" width="196" height="34" rx="17" fill="rgba(255, 255, 255, 0.72)" stroke="#334155" stroke-opacity="0.55" stroke-width="1.4"/>
-      <text x="98" y="22" font-size="15.5" font-weight="600" fill="#0f172a" text-anchor="middle">Rust + Zero-Dep SDKs</text>
-      <rect x="208" y="0" width="212" height="34" rx="17" fill="rgba(255, 255, 255, 0.72)" stroke="#334155" stroke-opacity="0.55" stroke-width="1.4"/>
-      <text x="314" y="22" font-size="15.5" font-weight="600" fill="#0f172a" text-anchor="middle">Embedded · UDS · HTTP</text>
-      <rect x="432" y="0" width="162" height="34" rx="17" fill="rgba(255, 255, 255, 0.72)" stroke="#334155" stroke-opacity="0.55" stroke-width="1.4"/>
-      <text x="513" y="22" font-size="15.5" font-weight="600" fill="#0f172a" text-anchor="middle">SQLite Extension</text>
-      <rect x="606" y="0" width="204" height="34" rx="17" fill="rgba(255, 255, 255, 0.72)" stroke="#334155" stroke-opacity="0.55" stroke-width="1.4"/>
-      <text x="708" y="22" font-size="15.5" font-weight="600" fill="#0f172a" text-anchor="middle">Postgres &amp; MySQL CDC</text>
+      <rect x="0" y="0" width="142" height="34" rx="17" fill="rgba(255, 255, 255, 0.72)" stroke="#334155" stroke-opacity="0.55" stroke-width="1.4"/>
+      <text x="71" y="22" font-size="15.5" font-weight="600" fill="#0f172a" text-anchor="middle">Zero-Dep SDKs</text>
+      <rect x="154" y="0" width="212" height="34" rx="17" fill="rgba(255, 255, 255, 0.72)" stroke="#334155" stroke-opacity="0.55" stroke-width="1.4"/>
+      <text x="260" y="22" font-size="15.5" font-weight="600" fill="#0f172a" text-anchor="middle">Embedded · UDS · HTTP</text>
+      <rect x="378" y="0" width="162" height="34" rx="17" fill="rgba(255, 255, 255, 0.72)" stroke="#334155" stroke-opacity="0.55" stroke-width="1.4"/>
+      <text x="459" y="22" font-size="15.5" font-weight="600" fill="#0f172a" text-anchor="middle">SQLite Extension</text>
+      <rect x="552" y="0" width="204" height="34" rx="17" fill="rgba(255, 255, 255, 0.72)" stroke="#334155" stroke-opacity="0.55" stroke-width="1.4"/>
+      <text x="654" y="22" font-size="15.5" font-weight="600" fill="#0f172a" text-anchor="middle">Postgres &amp; MySQL CDC</text>
       </g>
     </g>
   </g>
