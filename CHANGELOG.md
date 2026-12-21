@@ -6,11 +6,11 @@ All notable changes to TalonSearch are documented in this file.
 
 ### Added
 
-- `talonsearch-core`: immutable memory-mapped search segments with SIMD-BP128 postings, inline pulsed singletons (`df == 1`), 8-bit LUT BM25F scoring, zstd level-3 dictionary-trained 128-doc position blocks, zstd level-9 dictionary-trained 16-doc docstore blocks, WiredTiger-inspired 32-key front-coded term/surface dictionaries, delta-bitpacked `docids.bin`, Roaring bitmap ACL filters and facets, CRC32-framed `l0.wal` crash recovery, and atomic `ArcSwap` segment compaction.
-- Per-index `IndexSchema` configuration (`stemmer`: `english` or `none`, configurable `min_infix_len`, configurable field weights, title-weighted proximity boost, and query-time synonyms).
-- Hybrid single-writer / multi-reader live synchronization via `state.shm` atomic generation + WAL offset tracking (`open_read_only_live`).
-- `talonsearchd`: standalone daemon supporting HTTP/1.1 + Unix Domain Socket (`--unix`) REST/NDJSON endpoints and persistent low-latency line-framed IPC (`--ipc-port` / `--ipc-unix`).
-- `talonsearch-ffi`: C-ABI shared library (`libtalonsearch`) for zero-IPC embedded and `read_only_live` shared-index access.
-- `talonsearch-pg-cdc`: PostgreSQL `pgoutput` logical-replication binary protocol decoder, table-to-index mapper, and LSN-checkpointed streaming sync connector.
-- `packages/talonsearch`: zero-dependency TypeScript client supporting `fetch` (HTTP & Unix socket), `bun:ffi` native embedded / live-reader mode, persistent TCP/UDS IPC, and an Elysia plugin helper.
-- `conformance/` parity test suite, `bench/` 4-entrypoint benchmark/chart/drift pipeline, and pinned-SHA GitHub Actions CI & publish workflows.
+- `talonsearch-core`: Segment Format v2 with 16-byte `BlockHeader` (exact `has_title` and `has_title_code` flags), `gap - 1` SIMD-BP128 postings, inline pulsed `df == 1` singletons, 6-bit quantized BM25F scoring, zero-Zstd PFOR-BP128 unshifted body positions with lazy chunk decompression, zstd level-9 dictionary-trained 16-doc docstore blocks, split 32-key front-coded `dict.zst` + lazy `infix.zst` (open-fd safe across compaction), delta-bitpacked `docids.bin`, Roaring bitmap ACL filters and facets, CRC32-framed `l0.wal` with torn-tail truncation, full `u64` document ID tombstones, and atomic `ArcSwap` compaction.
+- Per-index `IndexSchema` (`stemmer`: `english` or `none`, configurable `min_infix_len`, field weights, title-weighted proximity boost, and query-time synonyms).
+- Hybrid single-writer / multi-reader live synchronization via 64-byte `state.shm` atomic generation + WAL offset tracking (`open_read_only_live`).
+- `talonsearchd`: standalone multi-index HTTP/1.1 daemon (`mimalloc` with post-build/compaction arena purging) over TCP and Unix domain sockets (`--http`, `--http-unix`, `--cors-origin`), serving `/health`, `/indexes`, `/indexes/:name`, `/indexes/:name/stats`, `GET|POST /indexes/:name/search`, `/indexes/:name/documents`, and `/indexes/:name/compact`.
+- `talonsearch-ffi`: C-ABI shared library (`libtalonsearch_ffi`) with zero-JSON binary fast path (`talon_search_fast`) and thread-local `talon_last_error()`.
+- `talonsearch-pg-cdc`: pure-Rust PostgreSQL `pgoutput` logical-replication CDC streamer with `SCRAM-SHA-256`, `rustls` TLS, snapshot-consistent `COPY` backfill, per-transaction batching, `UnchangedToast` column preservation, and atomic `lsn.checkpoint` resume.
+- `packages/talonsearch`: zero-dependency compiled ESM TypeScript client (`talonsearch` universal HTTP/UDS client, `talonsearch/handler` Fetch + Node.js HTTP handlers with server-enforced `authorize` ACL hook, and `talonsearch/native` Bun FFI client with 5-platform `@talonsearch/*` precompiled binaries).
+- `conformance/` parity test suite, `bench/` benchmark/chart/drift gate pipeline, `llms.txt`, and pinned-SHA GitHub Actions CI & publish workflows.

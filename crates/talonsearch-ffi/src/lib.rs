@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::cell::RefCell;
 use std::ffi::{CStr, CString};
 use std::os::raw::c_char;
 use std::path::Path;
@@ -9,6 +10,36 @@ use talonsearch_core::parser::parse_query;
 use talonsearch_core::schema::IndexSchema;
 use talonsearch_core::segment::SegmentMeta;
 use talonsearch_core::TalonEngine;
+
+const FAST_MAX_LIMIT: usize = 256;
+
+thread_local! {
+    static LAST_ERROR: RefCell<Option<CString>> = const { RefCell::new(None) };
+}
+
+fn set_last_error(msg: impl ToString) {
+    let clean = msg.to_string().replace('\0', " ");
+    LAST_ERROR.with(|cell| {
+        *cell.borrow_mut() = CString::new(clean).ok();
+    });
+}
+
+fn clear_last_error() {
+    LAST_ERROR.with(|cell| {
+        *cell.borrow_mut() = None;
+    });
+}
+
+/// Returns a pointer to the last FFI error string on the current thread, or null if none.
+/// The pointer stays valid until the next `talon_*` call on the same thread.
+#[no_mangle]
+#[expect(unsafe_code, reason = "C-ABI FFI entry point")]
+pub extern "C" fn talon_last_error() -> *const c_char {
+    LAST_ERROR.with(|cell| match cell.borrow().as_ref() {
+        Some(cstr) => cstr.as_ptr(),
+        None => std::ptr::null(),
+    })
+}
 
 #[derive(Debug, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
@@ -103,18 +134,23 @@ unsafe fn cstr_opt<'a>(p: *const c_char) -> Option<&'a str> {
 }
 
 #[expect(unsafe_code, reason = "C-ABI helper parsing optional schema JSON")]
-unsafe fn parse_optional_schema(schema_json: *const c_char) -> IndexSchema {
-    cstr_opt(schema_json)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .and_then(|s| serde_json::from_str(s).ok())
-        .unwrap_or_default()
+unsafe fn parse_optional_schema(schema_json: *const c_char) -> Result<IndexSchema, String> {
+    let Some(raw) = cstr_opt(schema_json).map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(IndexSchema::default());
+    };
+    serde_json::from_str(raw).map_err(|e| format!("invalid schema JSON: {e}"))
 }
 
 fn box_or_null(res: std::io::Result<TalonEngine>) -> *mut TalonEngine {
     match res {
-        Ok(eng) => Box::into_raw(Box::new(eng)),
-        Err(_) => std::ptr::null_mut(),
+        Ok(eng) => {
+            clear_last_error();
+            Box::into_raw(Box::new(eng))
+        }
+        Err(e) => {
+            set_last_error(e);
+            std::ptr::null_mut()
+        }
     }
 }
 
@@ -129,9 +165,17 @@ pub unsafe extern "C" fn talon_create_empty(
     schema_json: *const c_char,
 ) -> *mut TalonEngine {
     let Some(dir) = cstr_opt(index_dir) else {
+        set_last_error("index_dir must be a non-empty UTF-8 string");
         return std::ptr::null_mut();
     };
-    box_or_null(TalonEngine::create_empty(Path::new(dir), parse_optional_schema(schema_json)))
+    let schema = match parse_optional_schema(schema_json) {
+        Ok(s) => s,
+        Err(e) => {
+            set_last_error(e);
+            return std::ptr::null_mut();
+        }
+    };
+    box_or_null(TalonEngine::create_empty(Path::new(dir), schema))
 }
 
 /// Build a segment from `jsonl_path` into `index_dir` and return an open read-write handle.
@@ -147,13 +191,21 @@ pub unsafe extern "C" fn talon_build_and_open(
     threads: u32,
 ) -> *mut TalonEngine {
     let (Some(jsonl), Some(dir)) = (cstr_opt(jsonl_path), cstr_opt(index_dir)) else {
+        set_last_error("jsonl_path and index_dir must be non-empty UTF-8 strings");
         return std::ptr::null_mut();
+    };
+    let schema = match parse_optional_schema(schema_json) {
+        Ok(s) => s,
+        Err(e) => {
+            set_last_error(e);
+            return std::ptr::null_mut();
+        }
     };
     box_or_null(
         TalonEngine::build_and_open_with_schema(
             Path::new(jsonl),
             Path::new(dir),
-            parse_optional_schema(schema_json),
+            schema,
             (threads as usize).max(1),
         )
         .map(|(eng, _)| eng),
@@ -168,6 +220,7 @@ pub unsafe extern "C" fn talon_build_and_open(
 #[expect(unsafe_code, reason = "C-ABI FFI entry point")]
 pub unsafe extern "C" fn talon_open(index_dir: *const c_char) -> *mut TalonEngine {
     let Some(dir) = cstr_opt(index_dir) else {
+        set_last_error("index_dir must be a non-empty UTF-8 string");
         return std::ptr::null_mut();
     };
     box_or_null(TalonEngine::open(Path::new(dir)))
@@ -181,6 +234,7 @@ pub unsafe extern "C" fn talon_open(index_dir: *const c_char) -> *mut TalonEngin
 #[expect(unsafe_code, reason = "C-ABI FFI entry point")]
 pub unsafe extern "C" fn talon_open_read_only_live(index_dir: *const c_char) -> *mut TalonEngine {
     let Some(dir) = cstr_opt(index_dir) else {
+        set_last_error("index_dir must be a non-empty UTF-8 string");
         return std::ptr::null_mut();
     };
     box_or_null(TalonEngine::open_read_only_live(Path::new(dir)))
@@ -229,7 +283,7 @@ pub unsafe extern "C" fn talon_search_fast(
         return 0;
     };
     let engine = &*handle;
-    let lim = (limit as usize).max(1);
+    let lim = (limit as usize).clamp(1, FAST_MAX_LIMIT);
     let mut req = parse_query(q_str, lim);
     req.need_exact_total = (flags & 1) != 0;
     req.enable_proximity_boost = (flags & 2) != 0;

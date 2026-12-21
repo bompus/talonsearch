@@ -55,16 +55,32 @@ pub struct CdcStats {
     pub last_lsn: u64,
 }
 
-/// Stateful `pgoutput` logical-replication consumer that maps committed WAL rows into `TalonEngine`
-/// and atomically persists the committed LSN checkpoint on every `Commit`.
-#[derive(Debug)]
+enum PendingOp {
+    Upsert(DocInput),
+    Delete(u64),
+}
+
+/// Stateful `pgoutput` logical-replication consumer that maps committed WAL rows into `TalonEngine`,
+/// batches writes per transaction, preserves unchanged TOAST columns, and atomically persists LSNs.
 pub struct CdcProcessor {
     engine: Arc<TalonEngine>,
     mappings: FxHashMap<String, TableMapping>,
     mapping_list: Vec<TableMapping>,
     relations: FxHashMap<u32, ResolvedRelation>,
     checkpoint_path: Option<PathBuf>,
+    in_tx: bool,
+    pending: Vec<PendingOp>,
     pub stats: CdcStats,
+}
+
+impl std::fmt::Debug for CdcProcessor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CdcProcessor")
+            .field("in_tx", &self.in_tx)
+            .field("pending", &self.pending.len())
+            .field("stats", &self.stats)
+            .finish_non_exhaustive()
+    }
 }
 
 impl CdcProcessor {
@@ -79,7 +95,13 @@ impl CdcProcessor {
         }
         let last_lsn = if let Some(ref p) = checkpoint_path {
             if p.exists() {
-                parse_lsn(&fs::read_to_string(p)?).unwrap_or(0)
+                let raw = fs::read_to_string(p)?;
+                parse_lsn(&raw).map_err(|e| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("corrupt checkpoint LSN in {}: {e}", p.display()),
+                    )
+                })?
             } else {
                 0
             }
@@ -92,6 +114,8 @@ impl CdcProcessor {
             mapping_list: mappings,
             relations: FxHashMap::default(),
             checkpoint_path,
+            in_tx: false,
+            pending: Vec::new(),
             stats: CdcStats { last_lsn, ..CdcStats::default() },
         })
     }
@@ -125,8 +149,34 @@ impl CdcProcessor {
         self.apply_message(msg)
     }
 
+    fn flush_pending(&mut self) -> io::Result<()> {
+        if self.pending.is_empty() {
+            return Ok(());
+        }
+        let mut batch: Vec<DocInput> = Vec::new();
+        for op in self.pending.drain(..) {
+            match op {
+                PendingOp::Upsert(doc) => batch.push(doc),
+                PendingOp::Delete(id) => {
+                    if !batch.is_empty() {
+                        self.engine.upsert_batch_live(std::mem::take(&mut batch))?;
+                    }
+                    self.engine.delete_live(id)?;
+                }
+            }
+        }
+        if !batch.is_empty() {
+            self.engine.upsert_batch_live(batch)?;
+        }
+        Ok(())
+    }
+
     pub fn apply_message(&mut self, msg: PgOutputMsg) -> io::Result<()> {
         match msg {
+            PgOutputMsg::Begin { .. } => {
+                self.in_tx = true;
+                self.pending.clear();
+            }
             PgOutputMsg::Relation { rel_id, namespace, name, columns, .. } => {
                 let key = format!("{namespace}.{name}");
                 if let Some(map) = self.mappings.get(&key) {
@@ -145,12 +195,21 @@ impl CdcProcessor {
                                 year: map.year_col.as_deref().and_then(find),
                             },
                         );
+                    } else {
+                        eprintln!(
+                            "talonsearch-pg-cdc: relation {key} is missing mapped id_col '{}' or title_col '{}'",
+                            map.id_col, map.title_col
+                        );
                     }
                 }
             }
             PgOutputMsg::Insert { rel_id, tuple } => {
-                if let Some(doc) = self.tuple_to_doc(rel_id, &tuple) {
-                    self.engine.upsert_live(doc)?;
+                if let Some(doc) = self.tuple_to_doc(rel_id, &tuple, None) {
+                    if self.in_tx {
+                        self.pending.push(PendingOp::Upsert(doc));
+                    } else {
+                        self.engine.upsert_live(doc)?;
+                    }
                     self.stats.inserts += 1;
                 }
             }
@@ -160,26 +219,45 @@ impl CdcProcessor {
                         (self.extract_id(rel_id, old), self.extract_id(rel_id, &new_tuple))
                     {
                         if old_id != new_id {
-                            self.engine.delete_live(old_id)?;
+                            if self.in_tx {
+                                self.pending.push(PendingOp::Delete(old_id));
+                            } else {
+                                self.engine.delete_live(old_id)?;
+                            }
                         }
                     }
                 }
-                if let Some(doc) = self.tuple_to_doc(rel_id, &new_tuple) {
-                    self.engine.upsert_live(doc)?;
+                if let Some(doc) = self.tuple_to_doc(rel_id, &new_tuple, old_tuple.as_deref()) {
+                    if self.in_tx {
+                        self.pending.push(PendingOp::Upsert(doc));
+                    } else {
+                        self.engine.upsert_live(doc)?;
+                    }
                     self.stats.updates += 1;
                 }
             }
             PgOutputMsg::Delete { rel_id, key_tuple } => {
                 if let Some(id) = self.extract_id(rel_id, &key_tuple) {
-                    self.engine.delete_live(id)?;
+                    if self.in_tx {
+                        self.pending.push(PendingOp::Delete(id));
+                    } else {
+                        self.engine.delete_live(id)?;
+                    }
                     self.stats.deletes += 1;
                 }
             }
             PgOutputMsg::Commit { end_lsn, .. } => {
+                self.flush_pending()?;
+                self.in_tx = false;
                 self.stats.commits += 1;
                 self.record_checkpoint(end_lsn)?;
             }
-            PgOutputMsg::Begin { .. } | PgOutputMsg::Truncate { .. } | PgOutputMsg::Other(_) => {}
+            PgOutputMsg::Truncate { rel_ids } => {
+                eprintln!(
+                    "talonsearch-pg-cdc: TRUNCATE on relation IDs {rel_ids:?} is not mirrored automatically; rebuild or re-backfill the index"
+                );
+            }
+            PgOutputMsg::Other(_) => {}
         }
         Ok(())
     }
@@ -192,22 +270,67 @@ impl CdcProcessor {
         }
     }
 
-    fn tuple_to_doc(&self, rel_id: u32, tuple: &[TupleValue]) -> Option<DocInput> {
+    fn lookup_existing_for_toast(&self, id: u64) -> Option<DocInput> {
+        // Check pending ops in current tx first (latest wins), then fall back to TalonEngine.
+        for op in self.pending.iter().rev() {
+            match op {
+                PendingOp::Upsert(d) if d.id == id => return Some(d.clone()),
+                PendingOp::Delete(del_id) if *del_id == id => return None,
+                _ => {}
+            }
+        }
+        self.engine.get_doc(id)
+    }
+
+    fn tuple_to_doc(
+        &self,
+        rel_id: u32,
+        tuple: &[TupleValue],
+        old_tuple: Option<&[TupleValue]>,
+    ) -> Option<DocInput> {
         let rel = self.relations.get(&rel_id)?;
-        let text_at = |idx: usize| -> String {
+        let id = match tuple.get(rel.id) {
+            Some(TupleValue::Text(s)) => s.parse::<u64>().ok()?,
+            _ => return None,
+        };
+        let has_toast = tuple.iter().any(|v| matches!(v, TupleValue::UnchangedToast));
+        let prev_doc = if has_toast { self.lookup_existing_for_toast(id) } else { None };
+
+        let field_str = |idx: usize, fallback: fn(&DocInput) -> &str| -> String {
             match tuple.get(idx) {
                 Some(TupleValue::Text(s)) => s.clone(),
+                Some(TupleValue::UnchangedToast) => {
+                    if let Some(Some(TupleValue::Text(old_s))) = old_tuple.map(|t| t.get(idx)) {
+                        old_s.clone()
+                    } else if let Some(ref prev) = prev_doc {
+                        fallback(prev).to_owned()
+                    } else {
+                        String::new()
+                    }
+                }
                 _ => String::new(),
             }
         };
-        let id = text_at(rel.id).parse::<u64>().ok()?;
-        let title = text_at(rel.title);
-        let code = rel.code.map_or_else(String::new, text_at);
-        let body = rel.body.map_or_else(String::new, text_at);
-        let tenant_id = rel.tenant_id.and_then(|i| text_at(i).parse::<u32>().ok()).unwrap_or(0);
-        let category = rel.category.map_or_else(String::new, text_at);
-        let status = rel.status.map_or_else(String::new, text_at);
-        let year = rel.year.and_then(|i| text_at(i).parse::<u32>().ok()).unwrap_or(0);
+
+        let title = field_str(rel.title, |d| &d.title);
+        let code = rel.code.map_or_else(String::new, |i| field_str(i, |d| &d.code));
+        let body = rel.body.map_or_else(String::new, |i| field_str(i, |d| &d.body));
+        let category = rel.category.map_or_else(String::new, |i| field_str(i, |d| &d.category));
+        let status = rel.status.map_or_else(String::new, |i| field_str(i, |d| &d.status));
+        let tenant_id = rel
+            .tenant_id
+            .and_then(|i| match tuple.get(i) {
+                Some(TupleValue::Text(s)) => s.parse::<u32>().ok(),
+                _ => None,
+            })
+            .unwrap_or(0);
+        let year = rel
+            .year
+            .and_then(|i| match tuple.get(i) {
+                Some(TupleValue::Text(s)) => s.parse::<u32>().ok(),
+                _ => None,
+            })
+            .unwrap_or(0);
 
         Some(DocInput { id, tenant_id, category, status, year, code, title, body })
     }
@@ -348,6 +471,59 @@ mod tests {
         assert_eq!(proc.stats.updates, 1);
         assert_eq!(proc.stats.deletes, 1);
         assert_eq!(proc.stats.commits, 1);
+
+        // Verify Begin..Commit batching + UnchangedToast preservation on UPDATE!
+        let mut begin = vec![b'B'];
+        begin.extend_from_slice(&0u64.to_be_bytes());
+        begin.extend_from_slice(&0i64.to_be_bytes());
+        begin.extend_from_slice(&1u32.to_be_bytes());
+        proc.apply_raw_message(&begin).unwrap();
+
+        let mut ins2 = vec![b'I'];
+        ins2.extend_from_slice(&16384u32.to_be_bytes());
+        ins2.push(b'N');
+        encode_text_tuple(
+            &mut ins2,
+            &[
+                Some("99"),
+                Some("Original Toast Title"),
+                Some("toast-99"),
+                Some("Preserved toasted body keyword xylophone99."),
+                Some("7"),
+                Some("guide"),
+                Some("draft"),
+                Some("2026"),
+            ],
+        );
+        proc.apply_raw_message(&ins2).unwrap();
+        // Not visible before Commit!
+        assert!(reader.search_parsed("xylophone99", 5).hits.is_empty());
+
+        let commit2_lsn = parse_lsn("0/16B3800").unwrap();
+        let mut c2 = vec![b'C', 0u8];
+        c2.extend_from_slice(&commit2_lsn.to_be_bytes());
+        c2.extend_from_slice(&commit2_lsn.to_be_bytes());
+        c2.extend_from_slice(&0i64.to_be_bytes());
+        proc.apply_raw_message(&c2).unwrap();
+        assert_eq!(reader.search_parsed("xylophone99", 5).hits[0].id, 99);
+
+        // Now send UPDATE with UnchangedToast ('u') on body column!
+        proc.apply_message(PgOutputMsg::Update {
+            rel_id: 16384,
+            old_tuple: None,
+            new_tuple: vec![
+                TupleValue::Text("99".into()),
+                TupleValue::Text("Updated Toast Title".into()),
+                TupleValue::Text("toast-99".into()),
+                TupleValue::UnchangedToast,
+                TupleValue::Text("7".into()),
+                TupleValue::Text("guide".into()),
+                TupleValue::Text("published".into()),
+                TupleValue::Text("2026".into()),
+            ],
+        })
+        .unwrap();
+        assert_eq!(reader.search_parsed("xylophone99", 5).hits[0].id, 99);
 
         let _ = fs::remove_dir_all(&dir);
     }

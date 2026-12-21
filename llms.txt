@@ -1,0 +1,57 @@
+# TalonSearch — Compact Agent & Developer Reference
+
+> Microsecond full-text search engine in Rust with tiny disk/RAM footprint, zero-dependency TypeScript client & handlers, zero-IPC shared-memory live reads, and native PostgreSQL `pgoutput` CDC.
+
+## Entrypoints (npm package `talonsearch`)
+- `talonsearch` (`TalonHttpClient`): zero-dep HTTP/UDS `fetch` client. Works on Node >=22.12, Bun, Deno, Workers, browsers.
+- `talonsearch/handler` (`createTalonHandler`, `createTalonNodeHandler`): zero-dep Web Fetch handler (Hono, Elysia, Bun.serve, Next.js, SvelteKit, Remix, Astro, Workers) and Node `(req, res)` wrapper (Express, Fastify, Koa, `node:http`) with server-side `authorize(req, ctx)` ACL injection.
+- `talonsearch/native` (`TalonNativeIndex`): **Bun only** (`bun:ffi`). Supports `createEmpty`, `buildAndOpen`, `open`, and `openReadOnlyLive` (`state.shm` ~1 ns live sync alongside `talonsearchd` or `talonsearch-pg-cdc`). Implements `[Symbol.dispose]()`.
+
+## Minimal Snippets
+
+### Universal HTTP client (Node / Bun / Deno / Workers / browser)
+```ts
+import { TalonHttpClient } from "talonsearch";
+const client = new TalonHttpClient({ baseUrl: "http://127.0.0.1:7700" });
+await client.createIndex("articles", { schema: { stemmer: "english", min_infix_len: 2 } });
+await client.upsert("articles", [{ id: 1, tenant_id: 7, status: "active", year: 2026, title: "Paid Family Leave", body: "..." }]);
+const res = await client.search("articles", '"paid family leave"', { limit: 20, filter: { tenant_id: 7 } });
+```
+
+### Framework handler with multi-tenant ACL enforcement
+```ts
+import { createTalonHandler } from "talonsearch/handler";
+export const GET = createTalonHandler({ client, index: "articles" }, { authorize: () => ({ tenant_id: 7 }) });
+```
+
+### Bun hybrid zero-IPC live reader
+```ts
+import { TalonNativeIndex } from "talonsearch/native";
+using idx = TalonNativeIndex.openReadOnlyLive("./data/articles");
+const res = idx.search("family | leave", { limit: 20, filter: { tenant_id: 7 } });
+```
+
+## Daemon CLI (`talonsearchd`)
+Flags accept `--flag value` or `--flag=value`; env fallbacks `TALONSEARCH_DATA_DIR`, `TALONSEARCH_HTTP`, `TALONSEARCH_HTTP_UNIX`, `TALONSEARCH_CORS_ORIGIN`.
+```bash
+talonsearchd --data-dir ./data --http 127.0.0.1:7700 --http-unix /tmp/talonsearch.sock --cors-origin "*"
+```
+Routes: `GET /health`, `GET /indexes`, `POST|DELETE /indexes/:name`, `GET /indexes/:name/stats`, `GET|POST /indexes/:name/search`, `POST /indexes/:name/documents`, `DELETE /indexes/:name/documents/:id`, `POST /indexes/:name/compact`.
+
+## PostgreSQL CDC CLI (`talonsearch-pg-cdc`)
+Reads `PGHOST`, `PGPORT`, `PGUSER`, `PGPASSWORD`, `PGDATABASE`, `PGSSLMODE`.
+```bash
+talonsearch-pg-cdc --slot talon_slot --publication talon_pub --create-slot --backfill --index-dir ./data/articles --mapping ./mapping.json
+```
+
+## Common Pitfalls to Avoid
+- Structured `QueryKind` uses lowercase `"kind": "terms" | "phrase" | "infix" | "fuzzy"` (NOT `type`).
+- Fuzzy query string syntax is `term~1` (or `~term` for dist=1); infix is `*sub*` or `@(title,code) *sub*`.
+- `talonsearch/native` requires Bun (`bun:ffi`); use `talonsearch` + `talonsearch/handler` on Node.js.
+- `POST /indexes/:name` returns `409 Conflict` if the index already exists (`DELETE /indexes/:name` first).
+- Document `id` must be an unsigned integer (`u64`); `body`/`title`/`code`/`category`/`status` are strings.
+
+## Full Docs
+- [README.md](README.md) — overview and 10-engine benchmarks
+- [docs/guide.md](docs/guide.md) — full HTTP API, JSON schemas, framework handlers, and Postgres CDC
+- [docs/benchmarks.md](docs/benchmarks.md) — complete 10-engine, 10-query latency and RSS tables

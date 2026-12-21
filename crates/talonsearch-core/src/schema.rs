@@ -24,7 +24,7 @@ pub struct IndexSchema {
     pub weight_code: f32,
     #[serde(default = "default_w_body")]
     pub weight_body: f32,
-    /// Optional bidirectional synonym groups expanded at query time (e.g. `[["write", "warning", "disciplinary"]]`).
+    /// Optional bidirectional synonym groups expanded at query time (e.g. `[["writeup", "warning", "disciplinary"]]`).
     #[serde(default)]
     pub synonyms: Vec<Vec<String>>,
 }

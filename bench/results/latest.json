@@ -1,24 +1,24 @@
 {
-  "date": "2026-12-20",
+  "date": "2026-12-21",
   "docs": 200000,
   "rawMB": 233.06,
   "threads": 12,
-  "buildSec": 1.087,
-  "diskMB": 80.28,
+  "buildSec": 1.058,
+  "diskMB": 80.18,
   "nativeQueries": {
-    "keyword_common_ms": 0.0235,
-    "stemming_ms": 0.0152,
-    "boolean_or_ms": 0.0748,
-    "phrase_ms": 0.0209,
-    "infix_admin_ms": 0.0024,
-    "rare_term_ms": 0.0019,
-    "filtered_acl_ms": 0.1747,
-    "fuzzy_typo_ms": 0.0675,
-    "snippet_ms": 0.2191
+    "keyword_common_ms": 0.0248,
+    "stemming_ms": 0.016,
+    "boolean_or_ms": 0.0915,
+    "phrase_ms": 0.0208,
+    "infix_admin_ms": 0.0021,
+    "rare_term_ms": 0.0021,
+    "filtered_acl_ms": 0.1149,
+    "fuzzy_typo_ms": 0.037,
+    "snippet_ms": 0.217
   },
   "transportP50Ms": {
-    "native_embedded_ms": 0.0235,
-    "hybrid_live_reader_ms": 0.0232,
-    "http_unix_ms": 0.0496
+    "native_embedded_ms": 0.0248,
+    "hybrid_live_reader_ms": 0.0239,
+    "http_unix_ms": 0.0518
   }
 }

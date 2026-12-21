@@ -6,6 +6,7 @@
     "check": "bun scripts/git-env.ts bun run check:steps",
     "check:steps": "bun fmt --no-script --check && oxlint --deny-warnings . && bun --check --tsconfig-override tsconfig.json && git ls-files -z '*.sh' '*.bash' | xargs -0 -r bun scripts/check-shell-keys.ts && git ls-files -z '*.sh' '*.bash' | xargs -0 -r shfmt -i 2 -bn -ci -d && git ls-files -z '*.sh' '*.bash' | xargs -0 -r shellcheck && bash scripts/check-rust.sh && bun test packages/talonsearch/test/ conformance/",
     "fmt": "bun fmt --no-script",
+    "build:pkg": "tsc -p packages/talonsearch/tsconfig.build.json",
     "bench:quick": "bun bench/run.ts --docs 50000",
     "bench:full": "bun bench/run.ts --docs 200000",
     "bench:charts": "bun bench/render-charts.ts"

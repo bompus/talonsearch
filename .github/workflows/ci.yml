@@ -49,5 +49,12 @@ jobs:
           echo "$bin" >> "$GITHUB_PATH"
       - run: bun install --frozen-lockfile
       - run: cargo build --release --locked -p talonsearch-ffi -p talonsearchd
+      - run: bun run build:pkg
       - run: bun run check
+      - name: Node.js ESM smoke test on compiled dist
+        run: >
+          node -e 'import("./packages/talonsearch/dist/index.js").then(async (m) => {
+          const h = await import("./packages/talonsearch/dist/handler.js");
+          if (typeof m.TalonHttpClient !== "function" || typeof h.createTalonNodeHandler !== "function") process.exit(1);
+          })'
       - run: npm pack --dry-run ./packages/talonsearch

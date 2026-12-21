@@ -1,10 +1,9 @@
-use crate::analyzer::Analyzer;
+use crate::analyzer::{damerau_levenshtein_bounded, Analyzer};
 use crate::codec::{bm25f_score_from_qtf, idf, pack_bm25f_tf};
 use crate::doc::{DocInput, FieldMask, FilterSpec};
 use crate::schema::IndexSchema;
 use crc32fast::Hasher as Crc32;
 use parking_lot::RwLock;
-use roaring::RoaringBitmap;
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::fmt;
 use std::fs::{File, OpenOptions};
@@ -60,8 +59,8 @@ impl L0Memtable {
         avgdl_title: f32,
         avgdl_code: f32,
         avgdl_body: f32,
-    ) -> std::io::Result<(Self, RoaringBitmap, u64)> {
-        let mut tombstones = RoaringBitmap::new();
+    ) -> std::io::Result<(Self, FxHashSet<u64>, u64)> {
+        let mut tombstones = FxHashSet::default();
         let mem = Self {
             count: AtomicUsize::new(0),
             inner: RwLock::new(L0Inner {
@@ -81,17 +80,20 @@ impl L0Memtable {
                     mem.tail_wal_from_offset(p, 0, schema, avgdl_title, avgdl_code, avgdl_body)?;
                 committed_offset = new_off;
                 for id in ts_ids {
-                    if let Ok(id32) = u32::try_from(id) {
-                        tombstones.insert(id32);
-                    }
+                    tombstones.insert(id);
                 }
             }
             if writable {
-                let f = OpenOptions::new().create(true).append(true).open(p)?;
+                let mut f = OpenOptions::new().create(true).write(true).truncate(false).open(p)?;
+                let file_len = f.metadata()?.len();
+                if file_len > committed_offset {
+                    // Truncate torn trailing bytes so subsequent writes remain readable after restart.
+                    f.set_len(committed_offset)?;
+                }
+                f.seek(SeekFrom::Start(committed_offset))?;
                 let mut g = mem.inner.write();
-                g.wal_bytes_written = f.metadata()?.len();
+                g.wal_bytes_written = committed_offset;
                 g.wal = Some(BufWriter::with_capacity(64 * 1024, f));
-                committed_offset = g.wal_bytes_written;
             }
         }
 
@@ -184,7 +186,7 @@ impl L0Memtable {
         Ok(9 + payload.len() as u64)
     }
 
-    /// Append a batch of CRC32-framed Upserts with a single WAL flush, making all docs immediately searchable.
+    /// Append a batch of CRC32-framed Upserts with a single WAL flush and single memtable lock.
     pub fn insert_batch(
         &self,
         docs: Vec<DocInput>,
@@ -197,56 +199,59 @@ impl L0Memtable {
         for d in &docs {
             payloads.push(serde_json::to_vec(d).map_err(std::io::Error::other)?);
         }
-        let new_offset = {
-            let mut guard = self.inner.write();
-            if let Some(wal) = guard.wal.as_mut() {
-                let mut total = 0u64;
-                for payload in &payloads {
-                    total += Self::write_wal_frame_unflushed(wal, WAL_TAG_UPSERT, payload)?;
-                }
-                wal.flush()?;
-                guard.wal_bytes_written += total;
+        let prepared: Vec<_> = docs
+            .into_iter()
+            .map(|doc| prepare_l0_doc(doc, schema, avgdl_title, avgdl_code, avgdl_body))
+            .collect();
+
+        let mut guard = self.inner.write();
+        if let Some(wal) = guard.wal.as_mut() {
+            let mut total = 0u64;
+            for payload in &payloads {
+                total += Self::write_wal_frame_unflushed(wal, WAL_TAG_UPSERT, payload)?;
             }
-            guard.wal_bytes_written
-        };
-        for doc in docs {
-            self.apply_upsert_in_mem(doc, schema, avgdl_title, avgdl_code, avgdl_body);
+            wal.flush()?;
+            guard.wal_bytes_written += total;
+        }
+        let new_offset = guard.wal_bytes_written;
+        let mut delta_live: usize = 0;
+        for (doc, surfaces, postings) in prepared {
+            if apply_prepared_locked(&mut guard, doc, surfaces, postings) {
+                delta_live += 1;
+            }
+        }
+        if delta_live > 0 {
+            self.count.fetch_add(delta_live, Ordering::Release);
         }
         Ok(new_offset)
-    }
-
-    /// Append CRC32-framed Upsert to WAL, make doc immediately searchable, and return new WAL offset.
-    pub fn insert(
-        &self,
-        doc: DocInput,
-        schema: &IndexSchema,
-        avgdl_title: f32,
-        avgdl_code: f32,
-        avgdl_body: f32,
-    ) -> std::io::Result<u64> {
-        self.insert_batch(vec![doc], schema, avgdl_title, avgdl_code, avgdl_body)
     }
 
     /// Append CRC32-framed Delete to WAL, mark any L0 copy dead, and return new WAL offset.
     pub fn delete(&self, doc_id: u64) -> std::io::Result<u64> {
         let payload = doc_id.to_le_bytes();
-        let new_offset = {
-            let mut guard = self.inner.write();
-            if let Some(wal) = guard.wal.as_mut() {
-                let written = Self::write_wal_frame_unflushed(wal, WAL_TAG_DELETE, &payload)?;
-                wal.flush()?;
-                guard.wal_bytes_written += written;
+        let mut guard = self.inner.write();
+        if let Some(wal) = guard.wal.as_mut() {
+            let written = Self::write_wal_frame_unflushed(wal, WAL_TAG_DELETE, &payload)?;
+            wal.flush()?;
+            guard.wal_bytes_written += written;
+        }
+        let new_offset = guard.wal_bytes_written;
+        if let Some(prev_idx) = guard.id_to_local.remove(&doc_id) {
+            if guard.docs[prev_idx as usize].live {
+                guard.docs[prev_idx as usize].live = false;
+                self.count.fetch_sub(1, Ordering::Release);
             }
-            guard.wal_bytes_written
-        };
-        self.apply_delete_in_mem(doc_id);
+        }
         Ok(new_offset)
     }
 
     fn apply_delete_in_mem(&self, doc_id: u64) {
         let mut guard = self.inner.write();
         if let Some(prev_idx) = guard.id_to_local.remove(&doc_id) {
-            guard.docs[prev_idx as usize].live = false;
+            if guard.docs[prev_idx as usize].live {
+                guard.docs[prev_idx as usize].live = false;
+                self.count.fetch_sub(1, Ordering::Release);
+            }
         }
     }
 
@@ -258,59 +263,22 @@ impl L0Memtable {
         avgdl_code: f32,
         avgdl_body: f32,
     ) {
-        let analyzer = Analyzer::new(schema.stemmer);
-        let mut doc_terms: FxHashMap<String, ([u16; 3], Vec<u32>)> = FxHashMap::default();
-        let mut new_surfaces: Vec<(String, String, bool)> = Vec::new();
-        let mut field_lens = [0u16; 3];
-
-        for (field_idx, (text, in_tc)) in
-            [(&doc.title, true), (&doc.code, true), (&doc.body, false)].into_iter().enumerate()
-        {
-            analyzer.tokenize_for_each(text, |surf, stem, p| {
-                field_lens[field_idx] = field_lens[field_idx].saturating_add(1);
-                new_surfaces.push((surf.to_owned(), stem.to_owned(), in_tc));
-                let e = doc_terms.entry(stem.to_owned()).or_insert_with(|| ([0; 3], Vec::new()));
-                e.0[field_idx] = e.0[field_idx].saturating_add(1);
-                e.1.push((p << 2) | (field_idx as u32));
-            });
-        }
-
+        let (doc, surfaces, postings) =
+            prepare_l0_doc(doc, schema, avgdl_title, avgdl_code, avgdl_body);
         let mut guard = self.inner.write();
-        let doc_id = doc.id;
-        if let Some(prev_idx) = guard.id_to_local.get(&doc_id).copied() {
-            guard.docs[prev_idx as usize].live = false;
+        if apply_prepared_locked(&mut guard, doc, surfaces, postings) {
+            self.count.fetch_add(1, Ordering::Release);
         }
+    }
 
-        let local_idx = guard.docs.len() as u32;
-        guard.id_to_local.insert(doc_id, local_idx);
-        guard.docs.push(L0Doc { doc, live: true });
-
-        for (surf, stem, in_tc) in new_surfaces {
-            guard.surfaces.entry(surf).and_modify(|e| e.1 |= in_tc).or_insert((stem, in_tc));
+    pub fn get_doc(&self, doc_id: u64) -> Option<DocInput> {
+        if self.is_empty() {
+            return None;
         }
-
-        for (stem, (tfs, mut positions)) in doc_terms {
-            positions.sort_unstable();
-            let packed_tf = pack_bm25f_tf(
-                schema,
-                u32::from(tfs[0]),
-                u32::from(tfs[1]),
-                u32::from(tfs[2]),
-                f32::from(field_lens[0]),
-                f32::from(field_lens[1]),
-                f32::from(field_lens[2]),
-                avgdl_title,
-                avgdl_code,
-                avgdl_body,
-            );
-            guard.postings.entry(stem).or_default().push(L0Posting {
-                local_idx,
-                packed_tf,
-                positions,
-            });
-        }
-
-        self.count.fetch_add(1, Ordering::Release);
+        let guard = self.inner.read();
+        let &idx = guard.id_to_local.get(&doc_id)?;
+        let entry = &guard.docs[idx as usize];
+        entry.live.then(|| entry.doc.clone())
     }
 
     pub fn snapshot_live_docs(&self) -> Vec<DocInput> {
@@ -440,7 +408,7 @@ impl L0Memtable {
             }
             if matched {
                 if let Some((in_title, first_body_pos)) = match_exact_phrase(&term_pos) {
-                    let boost = if in_title { 2.5 } else { 1.5 };
+                    let boost = if in_title { 2.5 } else { 1.0 };
                     out.push((entry.doc.id, score * boost, entry.doc.body.clone(), first_body_pos));
                 }
             }
@@ -467,6 +435,105 @@ impl L0Memtable {
             }
         }
     }
+
+    pub fn collect_fuzzy_stems(&self, lower: &str, max_dist: u8, out: &mut FxHashSet<String>) {
+        if self.is_empty() {
+            return;
+        }
+        let guard = self.inner.read();
+        for (surf, (stem, _)) in &guard.surfaces {
+            if damerau_levenshtein_bounded(lower, surf, max_dist).is_some() {
+                out.insert(stem.clone());
+            }
+        }
+    }
+}
+
+type PreparedL0Doc = (DocInput, FxHashMap<String, (String, bool)>, Vec<(String, u32, Vec<u32>)>);
+
+fn prepare_l0_doc(
+    doc: DocInput,
+    schema: &IndexSchema,
+    avgdl_title: f32,
+    avgdl_code: f32,
+    avgdl_body: f32,
+) -> PreparedL0Doc {
+    let analyzer = Analyzer::new(schema.stemmer);
+    let mut doc_terms: FxHashMap<String, ([u16; 3], Vec<u32>)> = FxHashMap::default();
+    let mut new_surfaces: FxHashMap<String, (String, bool)> = FxHashMap::default();
+    let mut field_lens = [0u16; 3];
+
+    for (field_idx, (text, in_tc)) in
+        [(&doc.title, true), (&doc.code, true), (&doc.body, false)].into_iter().enumerate()
+    {
+        analyzer.tokenize_for_each(text, |surf, stem, p| {
+            field_lens[field_idx] = field_lens[field_idx].saturating_add(1);
+            if let Some(entry) = new_surfaces.get_mut(surf) {
+                entry.1 |= in_tc;
+            } else {
+                new_surfaces.insert(surf.to_owned(), (stem.to_owned(), in_tc));
+            }
+            if let Some(e) = doc_terms.get_mut(stem) {
+                e.0[field_idx] = e.0[field_idx].saturating_add(1);
+                e.1.push((p << 2) | (field_idx as u32));
+            } else {
+                let mut tfs = [0u16; 3];
+                tfs[field_idx] = 1;
+                doc_terms.insert(stem.to_owned(), (tfs, vec![(p << 2) | (field_idx as u32)]));
+            }
+        });
+    }
+
+    let postings: Vec<(String, u32, Vec<u32>)> = doc_terms
+        .into_iter()
+        .map(|(stem, (tfs, mut positions))| {
+            positions.sort_unstable();
+            let packed_tf = pack_bm25f_tf(
+                schema,
+                u32::from(tfs[0]),
+                u32::from(tfs[1]),
+                u32::from(tfs[2]),
+                f32::from(field_lens[0]),
+                f32::from(field_lens[1]),
+                f32::from(field_lens[2]),
+                avgdl_title,
+                avgdl_code,
+                avgdl_body,
+            );
+            (stem, packed_tf, positions)
+        })
+        .collect();
+
+    (doc, new_surfaces, postings)
+}
+
+/// Inserts a prepared doc under `L0Inner` lock; returns `true` iff live doc count increased by 1.
+fn apply_prepared_locked(
+    guard: &mut L0Inner,
+    doc: DocInput,
+    new_surfaces: FxHashMap<String, (String, bool)>,
+    postings: Vec<(String, u32, Vec<u32>)>,
+) -> bool {
+    let doc_id = doc.id;
+    let was_live = if let Some(prev_idx) = guard.id_to_local.get(&doc_id).copied() {
+        let prev = guard.docs[prev_idx as usize].live;
+        guard.docs[prev_idx as usize].live = false;
+        prev
+    } else {
+        false
+    };
+
+    let local_idx = guard.docs.len() as u32;
+    guard.id_to_local.insert(doc_id, local_idx);
+    guard.docs.push(L0Doc { doc, live: true });
+
+    for (surf, (stem, in_tc)) in new_surfaces {
+        guard.surfaces.entry(surf).and_modify(|e| e.1 |= in_tc).or_insert((stem, in_tc));
+    }
+    for (stem, packed_tf, positions) in postings {
+        guard.postings.entry(stem).or_default().push(L0Posting { local_idx, packed_tf, positions });
+    }
+    !was_live
 }
 
 /// Single-pass exact consecutive phrase matcher over `(pos << 2) | field_id` arrays.
@@ -494,19 +561,40 @@ pub fn match_exact_phrase(term_positions: &[&[u32]]) -> Option<(bool, Option<u32
         return any.then_some((in_title, first_body));
     }
 
+    // Drive matching from the shortest position list to minimize binary searches.
+    let mut drive_idx = 0usize;
+    let mut min_len = term_positions[0].len();
+    for (i, &pl) in term_positions.iter().enumerate().skip(1) {
+        if pl.len() < min_len {
+            min_len = pl.len();
+            drive_idx = i;
+        }
+    }
+    if min_len == 0 {
+        return None;
+    }
+
     let mut matched = false;
     let mut in_title = false;
     let mut first_body = None;
-    for &p0 in term_positions[0] {
-        let field = p0 & 3;
+    let drive_off = drive_idx as u32;
+    for &pd in term_positions[drive_idx] {
+        let field = pd & 3;
         if matched
             && ((field == 0 && in_title) || (field == 2 && first_body.is_some()) || field == 1)
         {
             continue;
         }
-        let base_pos = p0 >> 2;
+        let pos_d = pd >> 2;
+        if pos_d < drive_off {
+            continue;
+        }
+        let base_pos = pos_d - drive_off;
         let mut ok = true;
-        for (offset, pos_list) in term_positions.iter().enumerate().skip(1) {
+        for (offset, pos_list) in term_positions.iter().enumerate() {
+            if offset == drive_idx {
+                continue;
+            }
             let target = ((base_pos + offset as u32) << 2) | field;
             if pos_list.binary_search(&target).is_err() {
                 ok = false;

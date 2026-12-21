@@ -1,0 +1,138 @@
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import fs from "node:fs";
+import http from "node:http";
+import os from "node:os";
+import path from "node:path";
+import { createTalonHandler, createTalonNodeHandler } from "../src/handler.ts";
+import { TalonNativeIndex } from "../src/native.ts";
+import type { SearchResponse } from "../src/types.ts";
+
+let tmpDir = "";
+let index: TalonNativeIndex;
+
+describe("talonsearch/handler (Fetch + Node adapters)", () => {
+  beforeAll(() => {
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "talon_handler_test_"));
+    index = TalonNativeIndex.createEmpty(path.join(tmpDir, "docs"));
+    index.upsertBatch([
+      {
+        id: 1,
+        tenant_id: 7,
+        category: "law",
+        status: "active",
+        year: 2025,
+        code: "LAW-001",
+        title: "Paid Family Leave",
+        body: "Tenant 7 paid family leave benefit.",
+      },
+      {
+        id: 2,
+        tenant_id: 99,
+        category: "law",
+        status: "active",
+        year: 2025,
+        code: "LAW-002",
+        title: "Paid Family Leave",
+        body: "Tenant 99 confidential paid family leave memo.",
+      },
+    ]);
+  });
+
+  afterAll(() => {
+    index.close();
+    if (tmpDir) {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  test("GET, POST simple/structured, maxLimit, CORS, and server-enforced authorize ACL", async () => {
+    const handler = createTalonHandler(index, {
+      maxLimit: 10,
+      corsOrigin: "https://app.example.com",
+      authorize(req) {
+        const auth = req.headers.get("authorization");
+        if (auth === "Bearer deny") {
+          return new Response(JSON.stringify({ ok: false, error: "forbidden" }), {
+            status: 403,
+            headers: { "content-type": "application/json" },
+          });
+        }
+        // Always force tenant_id = 7 regardless of what client passed!
+        return { tenant_id: 7 };
+      },
+    });
+
+    // 1. CORS preflight
+    const preflight = await handler(new Request("http://localhost/search", { method: "OPTIONS" }));
+    expect(preflight.status).toBe(204);
+    expect(preflight.headers.get("access-control-allow-origin")).toBe("https://app.example.com");
+
+    // 2. GET with spoofed tenant_id=99 -> overridden to tenant_id=7 by authorize()
+    const getResp = await handler(
+      new Request("http://localhost/search?q=family+leave&tenant_id=99&limit=50"),
+    );
+    expect(getResp.status).toBe(200);
+    const getData = (await getResp.json()) as SearchResponse;
+    expect(getData.hits.map((h) => h.id)).toEqual([1]);
+
+    // 3. Authorize rejection returns custom 403 Response
+    const denied = await handler(
+      new Request("http://localhost/search?q=leave", {
+        headers: { authorization: "Bearer deny" },
+      }),
+    );
+    expect(denied.status).toBe(403);
+
+    // 4. POST structured phrase with highlight_body
+    const postResp = await handler(
+      new Request("http://localhost/search", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          query: { kind: "phrase", terms: ["family", "leave"], highlight_body: true },
+          filter: { tenant_id: 99 },
+          limit: 5,
+        }),
+      }),
+    );
+    expect(postResp.status).toBe(200);
+    const postData = (await postResp.json()) as SearchResponse;
+    expect(postData.hits.length).toBe(1);
+    expect(postData.hits[0]?.id).toBe(1);
+    expect(postData.hits[0]?.snippet).toContain("<mark>family leave</mark>");
+
+    // 5. Missing q -> 400 with actionable hint
+    const badGet = await handler(new Request("http://localhost/search"));
+    expect(badGet.status).toBe(400);
+  });
+
+  test("createTalonNodeHandler works over real node:http server", async () => {
+    const nodeHandler = createTalonNodeHandler(index, {
+      authorize: () => ({ tenant_id: 7 }),
+    });
+    const server = http.createServer((req, res) => {
+      void nodeHandler(req, res);
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const addr = server.address();
+    const port = typeof addr === "object" && addr ? addr.port : 0;
+
+    try {
+      const r1 = await fetch(`http://127.0.0.1:${port}/search?q=paid+family+leave`);
+      expect(r1.status).toBe(200);
+      const d1 = (await r1.json()) as SearchResponse;
+      expect(d1.hits.map((h) => h.id)).toEqual([1]);
+
+      const r2 = await fetch(`http://127.0.0.1:${port}/search`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ q: '"paid family leave"', filter: { tenant_id: 99 } }),
+      });
+      expect(r2.status).toBe(200);
+      const d2 = (await r2.json()) as SearchResponse;
+      expect(d2.hits.map((h) => h.id)).toEqual([1]);
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+});

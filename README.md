@@ -18,16 +18,16 @@
   <a href="#live-postgresql-cdc">PostgreSQL CDC</a>
 </p>
 
-**TalonSearch** is a full-text search engine in Rust built to run embedded in-process, as a shared-memory live reader alongside a writer daemon, or over HTTP (TCP / Unix socket) — with a **zero-dependency TypeScript client** for Node.js, Bun, Deno, and browsers, plus native **PostgreSQL `pgoutput` logical-replication CDC**.
+**TalonSearch** is a full-text search engine in Rust built to run embedded in-process, as a shared-memory live reader alongside a writer daemon, or over HTTP (TCP / Unix socket) — with a **zero-dependency TypeScript package** (`talonsearch`, `talonsearch/handler`, and Bun-only `talonsearch/native`) for Node.js, Bun, Deno, and browsers, plus native **PostgreSQL `pgoutput` logical-replication CDC**.
 
-On the same 200,000-document benchmark corpus (`127.17 MB` JSONL), TalonSearch builds in **0.49 s** (`3.4×–29.7×` faster than 9 competing engines), takes **34.55 MB** on disk (**#1 smallest**, `1.3×` smaller than ParadeDB, `4.3×` smaller than Manticore, `6.1×` smaller than Sphinx, `10.1×` smaller than Meilisearch), uses **53.1 MB** steady daemon RSS post-build (`41.6 MB` fresh-open, `6.0×–18.4×` less RAM), and passes **all 10/10 query workloads** in **1.3–70.3 µs** embedded (`16.3–85.6 µs` daemon HTTP/UDS) under the **MIT** license.
+On the same 200,000-document benchmark corpus (`127.17 MB` JSONL), TalonSearch builds in **0.40 s** (`4.1×–36.2×` faster than 9 competing engines), takes **34.48 MB** on disk (**#1 smallest**, `1.3×` smaller than ParadeDB, `4.3×` smaller than Manticore, `6.1×` smaller than Sphinx, `10.1×` smaller than Meilisearch), uses **47.9 MB** steady daemon RSS after all Q1–Q10 queries (`33.5 MB` post-build / `26.5 MB` fresh open, `6.6×–20.4×` less RAM), and passes **all 10/10 query workloads** in **1.2–78.6 µs** embedded (`16.0–114.6 µs` daemon HTTP/UDS) under the **MIT** license.
 
 ---
 
 ## Why TalonSearch
 
-- **Fastest across every workload.** Pre-decode Block-Max WAND over SIMD-BP128 postings, zero-Zstd PFOR-BP128 unshifted positions, and Roaring ACL bitmaps keep keyword, stemming, Boolean OR + proximity, phrase (`50 µs`), infix (`*ueen*`), fuzzy (`~1`), ACL-filtered, phrase + 20 snippets (`52 µs`), and live-write queries under `100 µs` — `4×` to `390×` faster than ParadeDB `pg_search`, Manticore RT, Meilisearch, Sphinx, Typesense, SQLite FTS5, and PostgreSQL native search.
-- **Smallest on disk and lightest in RAM.** Compact 16-byte block headers, `gap-1` BP128 postings, unshifted body-only PFOR positions, lazy `infix.zst` surface/n-gram loading, inline `df=1` singletons, trained Zstd level-9 docstore blocks, and `mimalloc` arena purging cut disk footprint to `34.55 MB` (`27%` of raw JSONL) and steady daemon RSS to `53.1 MB` (`29.2 MB` on open).
+- **Fastest across every workload.** Pre-decode Block-Max WAND over SIMD-BP128 postings, zero-Zstd PFOR-BP128 unshifted positions, and Roaring ACL bitmaps keep keyword, stemming, Boolean OR + proximity, phrase (`49 µs`), infix (`*ueen*`), fuzzy (`~1`), ACL-filtered, phrase + 20 snippets (`51 µs`), and live-write queries under `80 µs` embedded (`16–115 µs` daemon HTTP/UDS) — `2.5×` to `415×` faster than ParadeDB `pg_search`, Manticore RT, Meilisearch, Sphinx, Typesense, SQLite FTS5, and PostgreSQL native search.
+- **Smallest on disk and lightest in RAM.** Compact 16-byte block headers, `gap-1` BP128 postings, unshifted body-only PFOR positions, lazy `infix.zst` surface/n-gram loading, inline `df=1` singletons, trained Zstd level-9 docstore blocks, and `mimalloc` arena purging cut disk footprint to `34.48 MB` (`27%` of raw JSONL) and steady daemon RSS to `47.9 MB` post-query (`33.5 MB` post-build / `26.5 MB` fresh open).
 - **Higher-quality, deterministic results.** Multi-field `BM25+` combines a **`3×` title-weighted proximity boost**, **`2.5×` title-phrase boost**, per-index English stemming toggle (keep precision on proper-noun/code indexes while stemming prose indexes), query-time synonyms, exact phrase matching _with_ stemming enabled, arbitrary infix substrings, inline typo tolerance, and deterministic `id` tie-breaking.
 - **Zero-IPC live reads + Postgres CDC.** A lock-free 64-byte `state.shm` header lets co-located app processes (`openReadOnlyLive`) read live WAL writes and segment compactions in `~20 µs` with zero socket overhead, while `talonsearch-pg-cdc` streams PostgreSQL `pgoutput` logical replication directly into the index with atomic `lsn.checkpoint` resume.
 
@@ -56,7 +56,7 @@ All numbers below come from 3-round alternating isolated runs on the same frozen
 
 ### Self-contained repository benchmark
 
-You can reproduce TalonSearch's own transport and 9-archetype latency suite in one command (`bun run bench:full`). On the built-in 200,000-doc high-entropy Zipfian corpus (`233.06 MB` JSONL, 12 threads, [bench/results/latest.json](bench/results/latest.json)): **1.09 s** build, **80.28 MB** disk (`0.34×` raw), **1.9–23.5 µs** embedded FFI, **23.2 µs** hybrid `read_only_live`, and **49.6 µs** HTTP UDS (`0.021 ms` exact phrase, `0.075 ms` Boolean OR + proximity, `0.219 ms` phrase + 20 snippets).
+You can reproduce TalonSearch's own transport and 9-archetype latency suite in one command (`bun run bench:full`). On the built-in 200,000-doc high-entropy Zipfian corpus (`233.06 MB` JSONL, 12 threads, [bench/results/latest.json](bench/results/latest.json)): **1.06 s** build, **80.18 MB** disk (`0.34×` raw), **2.1–24.8 µs** embedded FFI, **23.9 µs** hybrid `read_only_live`, and **51.8 µs** HTTP UDS (`0.021 ms` exact phrase, `0.037 ms` fuzzy `~1`, `0.092 ms` Boolean OR + proximity, `0.115 ms` ACL filtered, `0.217 ms` phrase + 20 snippets).
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/speed-dark.svg">
@@ -69,18 +69,18 @@ See [docs/benchmarks.md](docs/benchmarks.md) for the complete 10-engine, 10-quer
 
 ## Feature & ranking comparison
 
-| Engine                          | License       |   Caps    | Stem + Phrase  | Infix (`*sub*`) |   Fuzzy (`~1`)   |  ACL Pushdown  | Deterministic  |  Sub-ms Freshness   | Steady RAM (200k) |
-| ------------------------------- | ------------- | :-------: | :------------: | :-------------: | :--------------: | :------------: | :------------: | :-----------------: | ----------------: |
-| **TalonSearch 0.1.0**           | **MIT**       | **10/10** |    **Yes**     |     **Yes**     |     **Yes**      |    **Yes**     |    **Yes**     | **Yes (`9–32 µs`)** |       **53.1 MB** |
-| ParadeDB `pg_search 0.28.3`     | AGPL-3.0      |   10/10   |      Yes       |       Yes       |       Yes        |      Yes       | No<sup>1</sup> |   Yes (`0.89 ms`)   |          780.0 MB |
-| TigerData `pg_textsearch 1.6.1` | PostgreSQL    |   9/10    | No<sup>2</sup> | Yes<sup>3</sup> | Slow<sup>3</sup> |      Yes       |      Yes       |   Yes (`0.30 ms`)   |          592.0 MB |
-| Manticore Search `32.1.3` RT    | GPLv3         |   9/10    |      Yes       |       Yes       |    Buddy only    |      Yes       |      Yes       |   Yes (`0.39 ms`)   |          445.0 MB |
-| Meilisearch `1.60.2`            | MIT           |   9/10    |      Yes       |  No (`0` hits)  |       Yes        |      Yes       |      Yes       |   No (`34.3 ms`)    |          723.4 MB |
-| Sphinx `3.9.1`                  | Prop./GPL     |   9/10    |      Yes       |       Yes       |        No        |      Yes       |      Yes       | RT only (`0.17 ms`) |          318.0 MB |
-| SQLite `3.54.1` FTS5            | Public Domain |   9/10    |      Yes       |       Yes       |        No        | No (`22.9 ms`) |      Yes       |   Yes (`0.19 ms`)   |          522.5 MB |
-| PostgreSQL `19.0` core          | PostgreSQL    |   10/10   |      Yes       |       Yes       | Slow (`149 ms`)  |      Yes       |       No       |   Yes (`0.27 ms`)   |          979.5 MB |
-| Typesense `30.2`                | GPLv3         |   9/10    | No<sup>4</sup> |       Yes       |       Yes        |      Yes       |      Yes       |   No (`1.32 ms`)    |          587.8 MB |
-| PGroonga `4.1.1`                | PG/LGPL       |   9/10    |      Yes       |       Yes       |        No        |      Yes       |      Yes       |   No (`3.55 ms`)    |          618.7 MB |
+| Engine                          | License       |   Caps    | Stem + Phrase  | Infix (`*sub*`) |   Fuzzy (`~1`)   |  ACL Pushdown  | Deterministic  |   Sub-ms Freshness   | Steady RAM (200k) |
+| ------------------------------- | ------------- | :-------: | :------------: | :-------------: | :--------------: | :------------: | :------------: | :------------------: | ----------------: |
+| **TalonSearch 0.1.0**           | **MIT**       | **10/10** |    **Yes**     |     **Yes**     |     **Yes**      |    **Yes**     |    **Yes**     | **Yes (`10–37 µs`)** |       **47.9 MB** |
+| ParadeDB `pg_search 0.28.3`     | AGPL-3.0      |   10/10   |      Yes       |       Yes       |       Yes        |      Yes       | No<sup>1</sup> |   Yes (`0.89 ms`)    |          780.0 MB |
+| TigerData `pg_textsearch 1.6.1` | PostgreSQL    |   9/10    | No<sup>2</sup> | Yes<sup>3</sup> | Slow<sup>3</sup> |      Yes       |      Yes       |   Yes (`0.30 ms`)    |          592.0 MB |
+| Manticore Search `32.1.3` RT    | GPLv3         |   9/10    |      Yes       |       Yes       |    Buddy only    |      Yes       |      Yes       |   Yes (`0.39 ms`)    |          445.0 MB |
+| Meilisearch `1.60.2`            | MIT           |   9/10    |      Yes       |  No (`0` hits)  |       Yes        |      Yes       |      Yes       |    No (`34.3 ms`)    |          723.4 MB |
+| Sphinx `3.9.1`                  | Prop./GPL     |   9/10    |      Yes       |       Yes       |        No        |      Yes       |      Yes       | RT only (`0.17 ms`)  |          318.0 MB |
+| SQLite `3.54.1` FTS5            | Public Domain |   9/10    |      Yes       |       Yes       |        No        | No (`22.9 ms`) |      Yes       |   Yes (`0.19 ms`)    |          522.5 MB |
+| PostgreSQL `19.0` core          | PostgreSQL    |   10/10   |      Yes       |       Yes       | Slow (`149 ms`)  |      Yes       |       No       |   Yes (`0.27 ms`)    |          979.5 MB |
+| Typesense `30.2`                | GPLv3         |   9/10    | No<sup>4</sup> |       Yes       |       Yes        |      Yes       |      Yes       |    No (`1.32 ms`)    |          587.8 MB |
+| PGroonga `4.1.1`                | PG/LGPL       |   9/10    |      Yes       |       Yes       |        No        |      Yes       |      Yes       |    No (`3.55 ms`)    |          618.7 MB |
 
 <sup>1</sup> Equal BM25 scores vary across rebuilds without an explicit `, id ASC` tie-breaker.
 <sup>2</sup> Bag-of-words BM25 index has no positional phrase search.
@@ -99,13 +99,14 @@ cargo build --release --workspace
 
 Produces `target/release/talonsearchd` (multi-index daemon), `target/release/talonsearch-pg-cdc` (live PostgreSQL CDC streamer), and `target/release/libtalonsearch_ffi.so` (or `.dylib` / `.dll` C-ABI library).
 
-### 2. Zero-dependency TypeScript client (`packages/talonsearch`)
+### 2. Zero-dependency TypeScript package (`packages/talonsearch`)
 
 ```ts
 import { TalonHttpClient } from "talonsearch";
-import { TalonNativeIndex } from "talonsearch/native";
+import { createTalonHandler } from "talonsearch/handler";
+import { TalonNativeIndex } from "talonsearch/native"; // Bun-only (bun:ffi)
 
-// Option A: Zero-IPC in-process reader synced live via state.shm (auto-resolves @talonsearch/<os>-<arch>)
+// Option A: Zero-IPC in-process reader synced live via state.shm (Bun; auto-resolves @talonsearch/<os>-<arch>)
 const index = TalonNativeIndex.openReadOnlyLive("./data/articles");
 const live = index.search('"paid family leave"', {
   limit: 20,
@@ -116,6 +117,14 @@ index.close();
 // Option B: Universal HTTP/1.1 client (works on Node >=22.12, Bun, Deno, and browsers)
 const client = new TalonHttpClient({ baseUrl: "http://127.0.0.1:7700" });
 const hits = await client.search("articles", "nurses", { limit: 10 });
+
+// Option C: Drop-in Web Fetch / Node http.Server handler with server-enforced ACLs
+export const GET = createTalonHandler(
+  { client, index: "articles" },
+  {
+    authorize: async (req) => ({ filter: { tenant_id: getTenantFromSession(req) } }),
+  },
+);
 ```
 
 ### 3. Multi-index daemon (`talonsearchd`)
@@ -127,7 +136,9 @@ const hits = await client.search("articles", "nurses", { limit: 10 });
   --http-unix /tmp/talonsearch-http.sock
 ```
 
-Endpoints: `GET /health`, `GET /indexes`, `POST /indexes/:name`, `POST /indexes/:name/search`, `POST /indexes/:name/documents`, `DELETE /indexes/:name/documents/:id`, `POST /indexes/:name/compact`.
+Endpoints: `GET /health`, `GET /indexes`, `POST /indexes/:name`, `DELETE /indexes/:name`, `GET /indexes/:name/stats`, `GET /indexes/:name/search?q=...`, `POST /indexes/:name/search`, `POST /indexes/:name/documents`, `DELETE /indexes/:name/documents/:id`, `POST /indexes/:name/compact`.
+
+For AI coding assistants and LLM tooling, see [llms.txt](llms.txt) for a compact architecture and API map.
 
 ---
 
@@ -153,7 +164,7 @@ PGPASSWORD=... ./target/release/talonsearch-pg-cdc \
 | [`crates/talonsearch-ffi`](crates/talonsearch-ffi)       | C-ABI `cdylib` (`talon_open`, `talon_open_read_only_live`, `talon_search_fast`, `talon_exec_json`, …)                                                                                           |
 | [`crates/talonsearchd`](crates/talonsearchd)             | Multi-index daemon (`mimalloc`) serving HTTP/1.1 over TCP and Unix domain sockets                                                                                                               |
 | [`crates/talonsearch-pg-cdc`](crates/talonsearch-pg-cdc) | PostgreSQL `pgoutput` v1 decoder, `SCRAM-SHA-256`/TLS `START_REPLICATION` CLI, snapshot `COPY` backfill, and LSN checkpointing                                                                  |
-| [`packages/talonsearch`](packages/talonsearch)           | Zero-dependency TypeScript client (`talonsearch` HTTP + `talonsearch/native` FFI with `@talonsearch/*` precompiled binaries)                                                                    |
+| [`packages/talonsearch`](packages/talonsearch)           | Zero-dependency TypeScript package (`talonsearch` HTTP client, `talonsearch/handler` Fetch + Node adapters, and Bun-only `talonsearch/native` FFI)                                              |
 | [`conformance/`](conformance)                            | Cross-transport parity tests across embedded FFI, live reader, and HTTP TCP/UDS                                                                                                                 |
 | [`bench/`](bench)                                        | Reproducible benchmark runner, SVG chart generator, and release/README number-drift gate                                                                                                        |
 | [`docs/`](docs)                                          | [Guide](docs/guide.md), [Benchmarks](docs/benchmarks.md), and dual-theme SVG assets                                                                                                             |

@@ -1,4 +1,4 @@
-use crate::codec::{read_varint, write_varint, COLD_ZSTD_LEVEL};
+use crate::codec::{read_varint, read_varint_checked, write_varint, COLD_ZSTD_LEVEL};
 use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
 use std::cmp::Ordering;
 use std::io;
@@ -260,35 +260,118 @@ impl FrontCodedStrings {
             let slen = read_varint(&self.data, &mut c) as usize;
             let prev_start = out_offsets[slot - 1] as usize;
             out_bytes.reserve(shared + slen);
-            for j in 0..shared {
-                let b = out_bytes[prev_start + j];
-                out_bytes.push(b);
-            }
+            out_bytes.extend_from_within(prev_start..prev_start + shared);
             out_bytes.extend_from_slice(&self.data[c..c + slen]);
             c += slen;
             out_offsets.push(out_bytes.len() as u32);
         }
     }
 
-    pub fn build_length_buckets(&self) -> Vec<Vec<u32>> {
-        let mut buckets: Vec<Vec<u32>> = vec![Vec::new(); 65];
-        let nb = self.num_blocks();
-        for blk in 0..nb {
-            let blk_start = blk * FC_BLOCK;
-            let blk_cnt = (self.count as usize - blk_start).min(FC_BLOCK);
+    /// Scans blocks sequentially in `[blk_start..blk_end)` with a stack buffer, invoking
+    /// `cb(id, key)` for every key whose byte length falls in `[min_len..=max_len]`.
+    pub fn for_each_in_blocks<F>(
+        &self,
+        blk_start: usize,
+        blk_end: usize,
+        min_len: usize,
+        max_len: usize,
+        mut cb: F,
+    ) where
+        F: FnMut(u32, &str),
+    {
+        let mut stack_buf = [0u8; 256];
+        let mut heap_buf: Vec<u8> = Vec::new();
+        for blk in blk_start..blk_end.min(self.num_blocks()) {
+            let base_id = blk * FC_BLOCK;
+            let blk_cnt = (self.count as usize - base_id).min(FC_BLOCK);
             let mut c = self.block_offsets[blk] as usize;
             let len0 = read_varint(&self.data, &mut c) as usize;
+            let mut use_heap = len0 > stack_buf.len();
+            if use_heap {
+                heap_buf.clear();
+                heap_buf.extend_from_slice(&self.data[c..c + len0]);
+            } else {
+                stack_buf[..len0].copy_from_slice(&self.data[c..c + len0]);
+            }
             c += len0;
-            buckets[len0.min(64)].push(blk_start as u32);
+            if (min_len..=max_len).contains(&len0) {
+                let bytes = if use_heap { heap_buf.as_slice() } else { &stack_buf[..len0] };
+                #[expect(unsafe_code, reason = "front-coded dictionary stores only valid UTF-8")]
+                let s = unsafe { std::str::from_utf8_unchecked(bytes) };
+                cb(base_id as u32, s);
+            }
+            let mut cur_len = len0;
             for slot in 1..blk_cnt {
                 let shared = read_varint(&self.data, &mut c) as usize;
                 let slen = read_varint(&self.data, &mut c) as usize;
-                c += slen;
                 let full_len = shared + slen;
-                buckets[full_len.min(64)].push((blk_start + slot) as u32);
+                if !use_heap && full_len <= stack_buf.len() {
+                    stack_buf[shared..full_len].copy_from_slice(&self.data[c..c + slen]);
+                    cur_len = full_len;
+                } else {
+                    if !use_heap {
+                        heap_buf.clear();
+                        heap_buf.extend_from_slice(&stack_buf[..cur_len]);
+                        use_heap = true;
+                    }
+                    heap_buf.truncate(shared);
+                    heap_buf.extend_from_slice(&self.data[c..c + slen]);
+                    cur_len = full_len;
+                }
+                c += slen;
+                if (min_len..=max_len).contains(&full_len) {
+                    let bytes = if use_heap { heap_buf.as_slice() } else { &stack_buf[..full_len] };
+                    #[expect(
+                        unsafe_code,
+                        reason = "front-coded dictionary stores only valid UTF-8"
+                    )]
+                    let s = unsafe { std::str::from_utf8_unchecked(bytes) };
+                    cb((base_id + slot) as u32, s);
+                }
             }
         }
-        buckets
+    }
+
+    /// Returns the half-open block range `[lo, hi)` that may contain keys starting with `first_byte`.
+    pub fn block_range_for_first_byte(&self, first_byte: u8) -> (usize, usize) {
+        let nb = self.num_blocks();
+        if nb == 0 {
+            return (0, 0);
+        }
+        let target_lo = [first_byte];
+        let mut lo = 0usize;
+        let mut hi = nb;
+        while lo < hi {
+            let mid = lo + ((hi - lo) >> 1);
+            if self.first_key(mid) < &target_lo[..] {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        let start_blk = lo.saturating_sub(1);
+        let end_blk = if first_byte == u8::MAX {
+            nb
+        } else {
+            let target_hi = [first_byte + 1];
+            let mut lo2 = start_blk;
+            let mut hi2 = nb;
+            while lo2 < hi2 {
+                let mid = lo2 + ((hi2 - lo2) >> 1);
+                if self.first_key(mid) < &target_hi[..] {
+                    lo2 = mid + 1;
+                } else {
+                    hi2 = mid;
+                }
+            }
+            lo2
+        };
+        (start_blk, end_blk)
+    }
+
+    #[inline]
+    pub fn block_count(&self) -> usize {
+        self.num_blocks()
     }
 }
 
@@ -366,7 +449,9 @@ fn read_fc(buf: &[u8], cur: &mut usize) -> io::Result<FrontCodedStrings> {
     let mut block_offsets = Vec::with_capacity(n_off);
     let mut acc = 0u32;
     for _ in 0..n_off {
-        acc += read_varint(buf, cur);
+        acc = acc
+            .checked_add(read_varint_checked(buf, cur)?)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "fc offset overflow"))?;
         block_offsets.push(acc);
     }
     let dlen = read_u32_checked(buf, cur)? as usize;
@@ -390,7 +475,6 @@ pub struct TermDict {
 pub struct InfixDict {
     pub surfaces: FrontCodedStrings,
     pub surface_meta: Vec<u32>,
-    pub surfaces_by_len: Vec<Vec<u32>>,
     pub gram_keys: Vec<u32>,
     pub gram_offsets: Vec<u32>,
     pub gram_postings: Vec<u32>,
@@ -419,7 +503,6 @@ pub fn build_dicts(
     let num_surfaces = sorted_surfaces.len();
     let mut kept_surfaces: Vec<&str> = Vec::with_capacity(num_surfaces);
     let mut surface_meta = Vec::with_capacity(num_surfaces);
-    let mut surfaces_by_len: Vec<Vec<u32>> = vec![Vec::new(); 65];
 
     let build_grams = min_infix_len.is_some();
     let min_w = min_infix_len.unwrap_or(2).clamp(2, 3) as usize;
@@ -434,7 +517,6 @@ pub fn build_dicts(
         let sid = surface_meta.len() as u32;
         kept_surfaces.push(surf.as_str());
         surface_meta.push((tid << 1) | u32::from(*in_tc));
-        surfaces_by_len[surf.len().min(64)].push(sid);
 
         if build_grams && *in_tc && surf.len() >= min_w && surf.is_ascii() {
             let b = surf.as_bytes();
@@ -470,14 +552,7 @@ pub fn build_dicts(
 
     (
         TermDict { terms, term_metas },
-        InfixDict {
-            surfaces,
-            surface_meta,
-            surfaces_by_len,
-            gram_keys,
-            gram_offsets,
-            gram_postings,
-        },
+        InfixDict { surfaces, surface_meta, gram_keys, gram_offsets, gram_postings },
     )
 }
 
@@ -539,7 +614,6 @@ impl InfixDict {
         Self {
             surfaces: FrontCodedStrings { count: 0, block_offsets: vec![0], data: Vec::new() },
             surface_meta: Vec::new(),
-            surfaces_by_len: vec![Vec::new(); 65],
             gram_keys: Vec::new(),
             gram_offsets: vec![0],
             gram_postings: Vec::new(),
@@ -622,8 +696,13 @@ impl InfixDict {
             let mut zz = 0u64;
             let mut shift = 0u32;
             loop {
-                let b = raw[c];
+                let &b = raw.get(c).ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::UnexpectedEof, "surface_meta truncated")
+                })?;
                 c += 1;
+                if shift >= 64 {
+                    return Err(io::Error::new(io::ErrorKind::InvalidData, "zigzag overflow"));
+                }
                 zz |= u64::from(b & 0x7f) << shift;
                 if b < 0x80 {
                     break;
@@ -639,7 +718,9 @@ impl InfixDict {
         let mut gram_keys = Vec::with_capacity(n_grams);
         let mut acc_gk = 0u32;
         for _ in 0..n_grams {
-            acc_gk += read_varint(&raw, &mut c);
+            acc_gk = acc_gk
+                .checked_add(read_varint_checked(&raw, &mut c)?)
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "gram key overflow"))?;
             gram_keys.push(acc_gk);
         }
         let total_gp = read_u32_checked(&raw, &mut c)? as usize;
@@ -647,17 +728,18 @@ impl InfixDict {
         let mut gram_postings = Vec::with_capacity(total_gp);
         for _ in 0..n_grams {
             gram_offsets.push(gram_postings.len() as u32);
-            let glen = read_varint(&raw, &mut c) as usize;
+            let glen = read_varint_checked(&raw, &mut c)? as usize;
             let mut acc_sid = 0u32;
             for _ in 0..glen {
-                acc_sid += read_varint(&raw, &mut c);
+                acc_sid =
+                    acc_sid.checked_add(read_varint_checked(&raw, &mut c)?).ok_or_else(|| {
+                        io::Error::new(io::ErrorKind::InvalidData, "gram posting overflow")
+                    })?;
                 gram_postings.push(acc_sid);
             }
         }
         gram_offsets.push(gram_postings.len() as u32);
 
-        let surfaces_by_len = surfaces.build_length_buckets();
-
-        Ok(Self { surfaces, surface_meta, surfaces_by_len, gram_keys, gram_offsets, gram_postings })
+        Ok(Self { surfaces, surface_meta, gram_keys, gram_offsets, gram_postings })
     }
 }

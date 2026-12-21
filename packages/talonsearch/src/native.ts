@@ -21,6 +21,7 @@ interface FfiResponse {
 }
 
 const FFI_SPEC = {
+  talon_last_error: { args: [], returns: FFIType.ptr },
   talon_create_empty: { args: [FFIType.cstring, FFIType.cstring], returns: FFIType.ptr },
   talon_build_and_open: {
     args: [FFIType.cstring, FFIType.cstring, FFIType.cstring, FFIType.u32],
@@ -123,13 +124,25 @@ function openHandle(
   const lib = loadLib(libPath);
   const h = fn(lib);
   if (!h) {
-    throw new Error(`${label} failed`);
+    const errPtr = lib.symbols.talon_last_error();
+    const detail = errPtr ? `: ${new CString(errPtr).toString()}` : "";
+    throw new Error(`${label} failed${detail}`);
   }
   return new TalonNativeIndex(lib, h);
 }
 
+const textEncoder = new TextEncoder();
+
+function encodeCStringInto(input: string, scratch: Uint8Array): Uint8Array {
+  const maxBytes = input.length * 3 + 1;
+  const buf = maxBytes <= scratch.byteLength ? scratch : new Uint8Array(maxBytes);
+  const { written } = textEncoder.encodeInto(input, buf);
+  buf[written] = 0;
+  return buf;
+}
+
 /**
- * Ultra-low-latency in-process `bun:ffi` client for TalonSearch.
+ * Ultra-low-latency in-process `bun:ffi` client for TalonSearch (Bun only).
  * Uses a zero-JSON binary fast path (`talon_search_fast`) for standard queries and supports
  * both standalone read-write mode and hybrid `openReadOnlyLive` shared-memory mode (`state.shm`).
  */
@@ -139,10 +152,19 @@ export class TalonNativeIndex {
   private readonly fastIds = new BigUint64Array(FAST_MAX_LIMIT);
   private readonly fastScores = new Float32Array(FAST_MAX_LIMIT);
   private readonly fastTotal = new BigUint64Array(1);
+  private readonly fastIdsPtr: Pointer;
+  private readonly fastScoresPtr: Pointer;
+  private readonly fastTotalPtr: Pointer;
+  private readonly queryScratch = new Uint8Array(512);
+  private readonly statusScratch = new Uint8Array(128);
+  private readonly categoryScratch = new Uint8Array(128);
 
   constructor(lib: TalonLib, handle: Pointer | bigint) {
     this.lib = lib;
     this.handle = handle;
+    this.fastIdsPtr = ptr(this.fastIds);
+    this.fastScoresPtr = ptr(this.fastScores);
+    this.fastTotalPtr = ptr(this.fastTotal);
   }
 
   static createEmpty(
@@ -206,7 +228,8 @@ export class TalonNativeIndex {
   }
 
   search(query: string, opts?: SimpleSearchOptions): SearchResponse {
-    const limit = opts?.limit ?? 20;
+    const rawLimit = opts?.limit ?? 20;
+    const limit = Number.isFinite(rawLimit) ? Math.max(1, Math.trunc(rawLimit)) : 20;
     if (!opts?.need_facets && limit <= FAST_MAX_LIMIT && this.handle) {
       const f = opts?.filter;
       let flags = 0;
@@ -226,9 +249,9 @@ export class TalonNativeIndex {
         flags |= 16;
       }
 
-      const qBuf = cstr(query);
-      const stBuf = f?.status ? cstr(f.status) : null;
-      const catBuf = f?.category ? cstr(f.category) : null;
+      const qBuf = encodeCStringInto(query, this.queryScratch);
+      const stBuf = f?.status ? encodeCStringInto(f.status, this.statusScratch) : null;
+      const catBuf = f?.category ? encodeCStringInto(f.category, this.categoryScratch) : null;
 
       const count = this.lib.symbols.talon_search_fast(
         this.handle,
@@ -240,9 +263,9 @@ export class TalonNativeIndex {
         f?.year_max ?? 0,
         stBuf ? ptr(stBuf) : null,
         catBuf ? ptr(catBuf) : null,
-        ptr(this.fastIds),
-        ptr(this.fastScores),
-        ptr(this.fastTotal),
+        this.fastIdsPtr,
+        this.fastScoresPtr,
+        this.fastTotalPtr,
       );
 
       const hits: SearchHit[] = [];
@@ -305,5 +328,9 @@ export class TalonNativeIndex {
       this.lib.symbols.talon_close(this.handle);
       this.handle = null;
     }
+  }
+
+  [Symbol.dispose](): void {
+    this.close();
   }
 }

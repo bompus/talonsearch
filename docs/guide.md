@@ -2,18 +2,102 @@
 
 ## Transports & Deployment Patterns
 
-TalonSearch exposes one consistent typed API across two transports and three deployment modes:
+TalonSearch exposes one consistent typed API across three entrypoints:
 
-1. **Universal HTTP / Unix Domain Socket (`TalonHttpClient`, zero native deps):**
-   Connects to `talonsearchd` via standard `fetch` (`http://127.0.0.1:7700` or `{ baseUrl: "http://localhost", unix: "/run/talonsearch.sock" }` on Bun). Works from Node.js >=22.12, Bun, Deno, browsers, Edge workers, Python, PHP, Go, and `curl`.
-2. **Embedded native FFI (`TalonNativeIndex` via `talonsearch/native`):**
-   Auto-resolves precompiled `@talonsearch/<os>-<arch>` binaries (or `TALONSEARCH_LIB_PATH` / local `target/release/`) and executes standard queries over the zero-JSON binary fast path (`talon_search_fast`).
-3. **Hybrid single-writer / multi-reader live sync (`openReadOnlyLive` + `state.shm`):**
-   Run one writer (`talonsearchd` or `talonsearch-pg-cdc`) owning writes, `l0.wal`, and compactions. Co-located application workers open the same directory with `TalonNativeIndex.openReadOnlyLive("./data/articles")` — sharing the OS page cache with zero duplicate RAM and checking `state.shm` in ~1 ns per query to auto-tail new WAL writes or swap compacted segments atomically.
+1. **Universal HTTP / Unix Domain Socket (`talonsearch`, zero native deps):**
+   Connects to `talonsearchd` via standard `fetch` (`http://127.0.0.1:7700` or `{ baseUrl: "http://localhost", unix: "/run/talonsearch.sock" }` on Bun). Works on Node.js >=22.12, Bun, Deno, Cloudflare Workers, and browsers.
+2. **Framework HTTP Handlers (`talonsearch/handler`, zero deps):**
+   - `createTalonHandler(backend, opts?)` → standard Web Fetch `(req: Request) => Promise<Response>` for Hono, Elysia, `Bun.serve`, Deno, Workers, Next.js App Router, SvelteKit, Remix / React Router, Astro, and Nitro.
+   - `createTalonNodeHandler(backend, opts?)` → Node `(req, res)` wrapper for Express, Fastify, Koa, and `node:http`.
+   - Both accept either a `TalonNativeIndex` or `{ client: TalonHttpClient, index: "articles" }` and support an `authorize(req, ctx)` hook that injects/overrides server-side ACL filters (e.g. `tenant_id`).
+3. **Embedded & Hybrid Live Reader (`talonsearch/native`, Bun only):**
+   Auto-resolves precompiled `@talonsearch/<os>-<arch>` binaries (or `TALONSEARCH_LIB_PATH` / local `target/release/`) and runs standard queries over the zero-JSON binary fast path (`talon_search_fast`). Use `TalonNativeIndex.openReadOnlyLive("./data/articles")` alongside a single writer (`talonsearchd` or `talonsearch-pg-cdc`) for ~1 ns `state.shm` live sync with zero socket overhead.
 
-## Per-Index Schema (`IndexSchema`)
+## Framework Handler Examples
 
-Each index persists its configuration in `schema.json`:
+### Hono / Elysia / Bun.serve / Next.js App Router (Web Fetch)
+
+```ts
+import { createTalonHandler } from "talonsearch/handler";
+import { TalonHttpClient } from "talonsearch";
+
+const client = new TalonHttpClient({ baseUrl: "http://127.0.0.1:7700" });
+
+export const searchHandler = createTalonHandler(
+  { client, index: "articles" },
+  {
+    maxLimit: 50,
+    authorize(req) {
+      const tenantId = Number(req.headers.get("x-tenant-id"));
+      if (!tenantId) {
+        return new Response(JSON.stringify({ ok: false, error: "unauthorized" }), { status: 401 });
+      }
+      return { tenant_id: tenantId, status: "active" };
+    },
+  },
+);
+// Hono:    app.all("/api/search", (c) => searchHandler(c.req.raw));
+// Elysia:  app.all("/api/search", ({ request }) => searchHandler(request));
+// Next.js: export const GET = searchHandler; export const POST = searchHandler;
+```
+
+### Express / Fastify / `node:http`
+
+```ts
+import http from "node:http";
+import { TalonHttpClient } from "talonsearch";
+import { createTalonNodeHandler } from "talonsearch/handler";
+
+const client = new TalonHttpClient({ baseUrl: "http://127.0.0.1:7700" });
+const handler = createTalonNodeHandler(
+  { client, index: "articles" },
+  { authorize: () => ({ tenant_id: 7 }) },
+);
+
+http.createServer((req, res) => void handler(req, res)).listen(3000);
+```
+
+## HTTP API (`talonsearchd`)
+
+```bash
+talonsearchd \
+  --data-dir ./data \
+  --http 127.0.0.1:7700 \
+  --http-unix /tmp/talonsearch.sock \
+  --cors-origin https://app.example.com
+```
+
+| Method & Route                             | Purpose                                                                                                               |
+| ------------------------------------------ | --------------------------------------------------------------------------------------------------------------------- |
+| `GET /health`                              | Version and loaded index list                                                                                         |
+| `GET /indexes`                             | Sorted list of index names                                                                                            |
+| `POST /indexes/:name`                      | Create empty index or build from `jsonl_path` (`409` if exists)                                                       |
+| `DELETE /indexes/:name`                    | Unload and remove an index directory                                                                                  |
+| `GET /indexes/:name/stats`                 | Schema, L1 `SegmentMeta`, and live `l0_docs` count                                                                    |
+| `GET /indexes/:name/search?q=...&limit=20` | Query-string search (`tenant_id`, `status`, `category`, `year_min`, `year_max`, `exact_total`, `facets`, `proximity`) |
+| `POST /indexes/:name/search`               | JSON search (`{ "q": "..." }` or structured `{ "query": { "kind": "..." } }`)                                         |
+| `POST /indexes/:name/documents`            | Upsert single JSON object, JSON array, or NDJSON batch                                                                |
+| `DELETE /indexes/:name/documents/:id`      | Delete document by unsigned 64-bit `id`                                                                               |
+| `POST /indexes/:name/compact`              | Merge L0 WAL + L1 segment into a new generation                                                                       |
+
+## Document, Schema & Structured Query JSON
+
+### `DocInput`
+
+```json
+{
+  "id": 1001,
+  "tenant_id": 7,
+  "category": "law",
+  "status": "active",
+  "year": 2026,
+  "code": "LAW-1001",
+  "title": "Paid Family Leave",
+  "body": "Full document body stored for highlighted snippets."
+}
+```
+
+### `IndexSchema` (`schema.json`)
 
 ```json
 {
@@ -26,37 +110,51 @@ Each index persists its configuration in `schema.json`:
 }
 ```
 
-- Set `"stemmer": "none"` on admin, user, SKU, or identifier indexes to prevent plural/morphological merging on exact substring lookups.
-- Set `"min_infix_len": null` on pure full-text indexes that do not need `*substring*` queries to save dictionary space.
+- Use `"stemmer": "none"` on admin/SKU/username indexes for exact surface matching.
+- Use `"min_infix_len": null` to omit 2/3-gram infix tables when `*substring*` search is unused.
 
-## Query Syntax
+### Query Syntax & Structured `QueryKind`
+
+String syntax (`q`):
 
 - Keyword / OR (with title-weighted proximity boost): `family | leave` or `family OR leave`
 - Boolean AND: `overtime AND california`
 - Exact phrase: `"paid family leave"`
-- Substring infix (2/3-gram dictionary index): `@(title,code) *ueen*`
-- Bounded Damerau-Levenshtein fuzzy typo search: `reimbursment~1`
+- Substring infix: `@(title,code) *ueen*`
+- Fuzzy edit distance (1–2): `atendance~1` or `~atendance`
 
-## Bun / Elysia Example
+Structured JSON (`query.kind` is lowercase `"terms" | "phrase" | "infix" | "fuzzy"`):
 
-```ts
-import { Elysia } from "elysia";
-import { TalonNativeIndex } from "talonsearch/native";
-
-const reader = TalonNativeIndex.openReadOnlyLive("./data/articles");
-const app = new Elysia().get("/api/search", ({ query }) =>
-  reader.search(query.q ?? "", { limit: Number(query.limit ?? 20) }),
-);
+```json
+{
+  "query": { "kind": "phrase", "terms": ["registered", "nurse"], "highlight_body": true },
+  "filter": { "tenant_id": 7, "status": "active", "year_min": 2023 },
+  "limit": 20
+}
 ```
 
 ## PostgreSQL `pgoutput` Logical-Replication CDC
 
-`talonsearch-pg-cdc` speaks the PostgreSQL v3 logical-replication wire protocol (`replication=database`, `pgoutput` v1 binary protocol, `SCRAM-SHA-256` auth, and `rustls` TLS) with zero external drivers:
+`talonsearch-pg-cdc` speaks PostgreSQL v3 logical replication (`pgoutput` v1, `SCRAM-SHA-256`, `rustls` TLS) with zero database driver dependencies, per-transaction batching, and `UnchangedToast` preservation.
 
-1. Enable `wal_level = logical` in PostgreSQL.
-2. Create a publication: `CREATE PUBLICATION talon_pub FOR TABLE public.articles;`
-3. Write a JSON `TableMapping` mapping table columns to TalonSearch fields.
-4. Run with `--create-slot --backfill` on first launch to stream a snapshot-consistent `COPY ... TO STDOUT` backfill before seamlessly switching to live WAL streaming and crash-safe `lsn.checkpoint` resume:
+Example `mapping.json`:
+
+```json
+{
+  "schema": "public",
+  "table": "articles",
+  "id_col": "id",
+  "title_col": "title",
+  "code_col": "slug",
+  "body_col": "body",
+  "tenant_id_col": "tenant_id",
+  "category_col": "category",
+  "status_col": "status",
+  "year_col": "year"
+}
+```
+
+Run with `--create-slot --backfill` on first launch (standard `PGHOST`, `PGPORT`, `PGUSER`, `PGPASSWORD`, `PGDATABASE`, `PGSSLMODE` env vars supported):
 
 ```bash
 PGPASSWORD=... ./target/release/talonsearch-pg-cdc \

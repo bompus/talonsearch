@@ -9,19 +9,24 @@ pub mod schema;
 pub mod segment;
 pub mod shm;
 
-use crate::doc::{DocInput, SearchRequest, SearchResponse};
+pub use crate::doc::{
+    DocInput, FacetCounts, FieldMask, FilterSpec, ParsedSearchRequest, QueryKind, SearchHit,
+    SearchRequest, SearchResponse,
+};
+pub use crate::schema::{IndexSchema, StemmerMode};
+pub use crate::segment::SegmentMeta;
+
 use crate::memtable::L0Memtable;
 use crate::parser::parse_query;
 use crate::query::execute_search;
-use crate::schema::IndexSchema;
 use crate::segment::{
     build_empty_segment, build_segment_from_docs, build_segment_from_jsonl,
-    compact_segments_and_l0, MmapSegment, SegmentMeta,
+    compact_segments_and_l0, MmapSegment,
 };
 use crate::shm::{ShmReader, ShmWriter};
 use arc_swap::ArcSwap;
 use parking_lot::Mutex;
-use roaring::RoaringBitmap;
+use rustc_hash::FxHashSet;
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::fs;
@@ -40,7 +45,7 @@ struct EngineSnapshot {
     segment_dir: PathBuf,
     segment: Arc<MmapSegment>,
     l0: Arc<L0Memtable>,
-    tombstones: Arc<RoaringBitmap>,
+    tombstones: Arc<FxHashSet<u64>>,
 }
 
 /// TalonSearch core engine: immutable mmap L1 segment + CRC32-WAL L0 memtable + lock-free
@@ -74,6 +79,7 @@ impl TalonEngine {
         F: FnOnce(&Path, &IndexSchema) -> std::io::Result<SegmentMeta>,
     {
         fs::create_dir_all(root_dir)?;
+        let _ = fs::remove_file(root_dir.join("l0.wal"));
         Self::write_schema(root_dir, &schema)?;
         let seg_name = "seg_1".to_owned();
         let meta = build_fn(&root_dir.join(&seg_name), &schema)?;
@@ -202,6 +208,24 @@ impl TalonEngine {
         self.snap.load().segment.meta.clone()
     }
 
+    pub fn l0_len(&self) -> usize {
+        self.maybe_refresh_reader();
+        self.snap.load().l0.len()
+    }
+
+    /// Fetch a stored document by external `u64` ID (checking L0 first, then L1 if not tombstoned).
+    pub fn get_doc(&self, id: u64) -> Option<DocInput> {
+        self.maybe_refresh_reader();
+        let s = self.snap.load();
+        if let Some(doc) = s.l0.get_doc(id) {
+            return Some(doc);
+        }
+        if s.tombstones.contains(&id) {
+            return None;
+        }
+        s.segment.get_doc_by_ext_id(id)
+    }
+
     pub fn is_read_only(&self) -> bool {
         self.shm_reader.is_some()
     }
@@ -258,8 +282,8 @@ impl TalonEngine {
             ) {
                 let mut next_ts = (*cur.tombstones).clone();
                 for id in ts_ids {
-                    if let Ok(id32) = u32::try_from(id) {
-                        next_ts.insert(id32);
+                    if cur.segment.may_contain_ext_id(id) {
+                        next_ts.insert(id);
                     }
                 }
                 self.snap.store(Arc::new(EngineSnapshot {
@@ -287,18 +311,16 @@ impl TalonEngine {
     fn publish_wal_mutation(&self, cur: &EngineSnapshot, new_off: u64, tombstone_ids: &[u64]) {
         let mut needs_clone = false;
         for &id in tombstone_ids {
-            if let Ok(id32) = u32::try_from(id) {
-                if !cur.tombstones.contains(id32) {
-                    needs_clone = true;
-                    break;
-                }
+            if cur.segment.may_contain_ext_id(id) && !cur.tombstones.contains(&id) {
+                needs_clone = true;
+                break;
             }
         }
         let next_ts = if needs_clone {
             let mut ts = (*cur.tombstones).clone();
             for &id in tombstone_ids {
-                if let Ok(id32) = u32::try_from(id) {
-                    ts.insert(id32);
+                if cur.segment.may_contain_ext_id(id) {
+                    ts.insert(id);
                 }
             }
             Arc::new(ts)
@@ -393,7 +415,7 @@ impl TalonEngine {
             segment_dir: next_seg_dir,
             segment: new_seg,
             l0: Arc::new(fresh_l0),
-            tombstones: Arc::new(RoaringBitmap::new()),
+            tombstones: Arc::new(FxHashSet::default()),
         }));
         if let Some(ref shm) = self.shm_writer {
             shm.publish(next_gen, new_wal_off);
@@ -568,6 +590,30 @@ mod tests {
         }
         let reopened = TalonEngine::open(&idx_dir).unwrap();
         assert_eq!(reopened.search_parsed("zqxj9942", 5).hits.len(), 1);
+
+        // Verify torn WAL was truncated so new writes survive another restart!
+        let big_id = u64::from(u32::MAX) + 77;
+        reopened
+            .upsert_live(DocInput {
+                id: big_id,
+                tenant_id: 7,
+                category: "law".into(),
+                status: "active".into(),
+                year: 2026,
+                code: "BIG-64".into(),
+                title: "Snowflake Compliance Notice".into(),
+                body: "Attendance verification after torn WAL recovery.".into(),
+            })
+            .unwrap();
+        assert_eq!(reopened.search_parsed("atendance~1", 5).hits[0].id, big_id);
+        drop(reopened);
+
+        let reopened2 = TalonEngine::open(&idx_dir).unwrap();
+        assert_eq!(reopened2.get_doc(big_id).unwrap().code, "BIG-64");
+        assert_eq!(reopened2.compact(2).unwrap().doc_count, 4);
+        reopened2.delete_live(big_id).unwrap();
+        assert!(reopened2.search_parsed("snowflake", 5).hits.is_empty());
+        assert_eq!(reopened2.compact(2).unwrap().doc_count, 3);
 
         let _ = fs::remove_dir_all(&dir);
     }

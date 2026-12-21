@@ -18,23 +18,32 @@
     "directory": "packages/talonsearch"
   },
   "files": [
-    "src",
+    "dist",
     "README.md"
   ],
   "type": "module",
+  "sideEffects": false,
   "exports": {
     ".": {
-      "types": "./src/index.ts",
-      "default": "./src/index.ts"
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
     },
     "./http": {
-      "types": "./src/http.ts",
-      "default": "./src/http.ts"
+      "types": "./dist/http.d.ts",
+      "default": "./dist/http.js"
+    },
+    "./handler": {
+      "types": "./dist/handler.d.ts",
+      "default": "./dist/handler.js"
     },
     "./native": {
-      "types": "./src/native.ts",
-      "default": "./src/native.ts"
+      "types": "./dist/native.d.ts",
+      "default": "./dist/native.js"
     }
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "prepack": "npm run build"
   },
   "optionalDependencies": {
     "@talonsearch/darwin-arm64": "0.1.0",

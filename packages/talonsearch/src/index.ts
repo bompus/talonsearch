@@ -5,6 +5,7 @@ export type {
   FieldMask,
   FilterSpec,
   IndexSchema,
+  IndexStatsResponse,
   QueryKind,
   SearchHit,
   SearchRequest,

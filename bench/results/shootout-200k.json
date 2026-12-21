@@ -1,5 +1,5 @@
 {
-  "date": "2026-12-20",
+  "date": "2026-12-21",
   "corpus": {
     "docs": 200000,
     "rawJsonlMB": 127.17,
@@ -14,9 +14,9 @@
       "license": "MIT",
       "highlight": true,
       "caps": 10,
-      "buildSec": 0.487,
-      "indexDiskMB": 34.55,
-      "steadyRssMB": 61.7,
+      "buildSec": 0.4,
+      "indexDiskMB": 34.48,
+      "steadyRssMB": 78.2,
       "deterministic": true,
       "features": {
         "stemming": true,
@@ -29,16 +29,16 @@
         "pgCdc": true
       },
       "p50Ms": {
-        "Q1_common": 0.0018,
-        "Q2_stem": 0.0046,
-        "Q3_or": 0.0495,
-        "Q4_phrase": 0.0504,
-        "Q5_infix": 0.009,
-        "Q6_rare": 0.0013,
-        "Q7_acl": 0.0703,
-        "Q8_fuzzy": 0.0115,
-        "Q9_snippet": 0.0517,
-        "Q10_freshness": 0.0091
+        "Q1_common": 0.0017,
+        "Q2_stem": 0.0047,
+        "Q3_or": 0.0602,
+        "Q4_phrase": 0.049,
+        "Q5_infix": 0.0093,
+        "Q6_rare": 0.0012,
+        "Q7_acl": 0.0786,
+        "Q8_fuzzy": 0.0156,
+        "Q9_snippet": 0.051,
+        "Q10_freshness": 0.0095
       }
     },
     {
@@ -48,9 +48,9 @@
       "license": "MIT",
       "highlight": true,
       "caps": 10,
-      "buildSec": 0.487,
-      "indexDiskMB": 34.55,
-      "steadyRssMB": 53.1,
+      "buildSec": 0.4,
+      "indexDiskMB": 34.48,
+      "steadyRssMB": 47.9,
       "deterministic": true,
       "features": {
         "stemming": true,
@@ -63,16 +63,16 @@
         "pgCdc": true
       },
       "p50Ms": {
-        "Q1_common": 0.0168,
-        "Q2_stem": 0.0217,
-        "Q3_or": 0.0856,
-        "Q4_phrase": 0.0675,
-        "Q5_infix": 0.0222,
-        "Q6_rare": 0.0163,
-        "Q7_acl": 0.0834,
-        "Q8_fuzzy": 0.025,
-        "Q9_snippet": 0.0659,
-        "Q10_freshness": 0.0315
+        "Q1_common": 0.0181,
+        "Q2_stem": 0.0216,
+        "Q3_or": 0.0775,
+        "Q4_phrase": 0.0634,
+        "Q5_infix": 0.0258,
+        "Q6_rare": 0.016,
+        "Q7_acl": 0.1146,
+        "Q8_fuzzy": 0.0328,
+        "Q9_snippet": 0.0859,
+        "Q10_freshness": 0.0368
       }
     },
     {

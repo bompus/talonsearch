@@ -129,8 +129,33 @@ describe("talonsearch client transports + hybrid state.shm sync", () => {
       // 6. Delete via HTTP -> live native reader immediately stops returning doc 2!
       await http.delete("articles", 2);
       expect(liveReader.search("disciplinary").hits.length).toBe(0);
+
+      // 7. Introspection (/stats), GET /search, 409 Conflict on recreate, negative limit clamp!
+      const stats = await http.stats("articles");
+      expect(stats.ok).toBe(true);
+      expect(stats.name).toBe("articles");
+      expect(stats.meta.doc_count).toBe(2);
+
+      const getRes = await fetch(`http://127.0.0.1:${httpPort}/indexes/articles/search?q=family`);
+      expect(getRes.status).toBe(200);
+      expect(((await getRes.json()) as { hits: { id: number }[] }).hits[0]?.id).toBe(1);
+
+      const dupRes = await fetch(`http://127.0.0.1:${httpPort}/indexes/articles`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: "{}",
+      });
+      expect(dupRes.status).toBe(409);
+
+      // Negative limit must safely clamp to 1 instead of wrapping u32!
+      expect(liveReader.search("family", { limit: -5 }).hits.length).toBe(1);
     } finally {
       liveReader.close();
     }
+
+    // 8. Delete index cleanly
+    const delIdx = await http.deleteIndex("articles");
+    expect(delIdx.ok).toBe(true);
+    expect(await http.listIndexes()).toEqual([]);
   });
 });
