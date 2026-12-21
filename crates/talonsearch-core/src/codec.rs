@@ -106,8 +106,8 @@ const fn build_tf_lut() -> [f32; 64] {
 
 #[inline]
 pub fn idf(doc_count: u32, df: u32) -> f32 {
-    let n = doc_count as f32;
-    let d = df as f32;
+    let n = doc_count.max(1) as f32;
+    let d = df.min(doc_count.max(1)) as f32;
     ((n - d + 0.5) / (d + 0.5) + 1.0).ln()
 }
 

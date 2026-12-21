@@ -582,6 +582,7 @@ name = "talonsearchd"
 version = "0.1.0"
 dependencies = [
  "arc-swap",
+ "libc",
  "mimalloc",
  "parking_lot",
  "rayon",

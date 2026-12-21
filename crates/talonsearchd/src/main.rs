@@ -1,21 +1,29 @@
 use arc_swap::ArcSwap;
+#[cfg(unix)]
+use parking_lot::Condvar;
 use parking_lot::Mutex;
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
+#[cfg(unix)]
+use std::collections::VecDeque;
 use std::env;
 use std::fs;
-use std::io::{BufRead, BufReader, Read, Write};
-use std::net::TcpListener;
+use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
+use std::net::{TcpListener, TcpStream};
+#[cfg(unix)]
+use std::os::fd::{AsRawFd, RawFd};
 #[cfg(unix)]
 use std::os::unix::fs::FileTypeExt;
 #[cfg(unix)]
-use std::os::unix::net::UnixListener;
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
+#[cfg(unix)]
+use std::time::Instant;
 use talonsearch_core::doc::{
     DocInput, FilterSpec, ParsedSearchRequest, QueryKind, SearchRequest, MAX_SEARCH_LIMIT,
     MAX_SEARCH_OFFSET,
@@ -43,8 +51,14 @@ fn purge_allocator() {
 const MAX_HTTP_BODY_BYTES: usize = 64 * 1024 * 1024;
 const MAX_HTTP_HEADER_BYTES: usize = 16 * 1024;
 const MAX_MSEARCH_BATCH: usize = 128;
-const MAX_CONCURRENT_CONNS: usize = 512;
+#[cfg(unix)]
+const MAX_CONCURRENT_CONNS: usize = 10_000;
+#[cfg(not(unix))]
+const MAX_CONCURRENT_CONNS: usize = 1024;
 const IDLE_READ_TIMEOUT: Duration = Duration::from_secs(60);
+#[cfg(unix)]
+const HOT_KEEPALIVE_TIMEOUT: Duration = Duration::from_millis(2);
+const CONN_BUF_CAP: usize = 4 * 1024;
 
 struct ConnGuard(Arc<AtomicUsize>);
 impl Drop for ConnGuard {
@@ -551,34 +565,362 @@ fn write_http_response<W: Write>(
     out.write_all(resp_buf)
 }
 
-fn spawn_conn_handler<S: Read + Write + Send + 'static>(mut stream: S, reg: Arc<IndexRegistry>) {
-    let prev = reg.active_conns.fetch_add(1, Ordering::AcqRel);
-    if prev >= MAX_CONCURRENT_CONNS {
-        reg.active_conns.fetch_sub(1, Ordering::AcqRel);
-        let mut resp_buf = Vec::with_capacity(256);
-        let body =
-            b"{\"ok\":false,\"code\":\"server_busy\",\"error\":\"too many concurrent connections\"}";
-        let _ = write_http_response(
-            &mut stream,
-            &mut resp_buf,
-            "503 Service Unavailable",
-            body,
-            true,
-            reg.cors_origin.as_deref(),
-            None,
-        );
-        return;
+enum ConnStream {
+    Tcp(TcpStream),
+    #[cfg(unix)]
+    Unix(UnixStream),
+}
+
+impl ConnStream {
+    fn set_read_timeout(&self, dur: Option<Duration>) {
+        match self {
+            Self::Tcp(s) => {
+                let _ = s.set_read_timeout(dur);
+            }
+            #[cfg(unix)]
+            Self::Unix(s) => {
+                let _ = s.set_read_timeout(dur);
+            }
+        }
     }
-    let guard = ConnGuard(Arc::clone(&reg.active_conns));
-    thread::spawn(move || {
-        let _guard = guard;
-        handle_http_stream(stream, reg);
-    });
+
+    #[cfg(unix)]
+    fn raw_fd(&self) -> RawFd {
+        match self {
+            Self::Tcp(s) => s.as_raw_fd(),
+            Self::Unix(s) => s.as_raw_fd(),
+        }
+    }
+}
+
+impl Read for ConnStream {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            Self::Tcp(s) => s.read(buf),
+            #[cfg(unix)]
+            Self::Unix(s) => s.read(buf),
+        }
+    }
+}
+
+impl Write for ConnStream {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        match self {
+            Self::Tcp(s) => s.write(buf),
+            #[cfg(unix)]
+            Self::Unix(s) => s.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        match self {
+            Self::Tcp(s) => s.flush(),
+            #[cfg(unix)]
+            Self::Unix(s) => s.flush(),
+        }
+    }
+}
+
+#[cfg(unix)]
+struct ManagedConn {
+    reader: BufReader<ConnStream>,
+    _guard: ConnGuard,
+    last_active: Instant,
+    /// True when dispatched from `IdlePoller` (data already readable) so we read immediately.
+    from_poller: bool,
+}
+
+struct WorkerScratch {
+    req_line: String,
+    hline: String,
+    body: Vec<u8>,
+    json_buf: Vec<u8>,
+    resp_buf: Vec<u8>,
+}
+
+impl WorkerScratch {
+    fn new() -> Self {
+        Self {
+            req_line: String::with_capacity(256),
+            hline: String::with_capacity(256),
+            body: Vec::with_capacity(4096),
+            json_buf: Vec::with_capacity(4096),
+            resp_buf: Vec::with_capacity(4352),
+        }
+    }
+}
+
+/// Fixed-size worker pool + Unix `poll(2)` idle keep-alive multiplexer.
+/// Active hot clients stay pinned on a worker thread for up to 2 ms between requests (zero poll
+/// overhead); idle sockets park in one `poll(2)` thread so `talonsearchd` serves 10,000+
+/// concurrent keep-alive connections without per-connection thread spawns or async-runtime bloat.
+#[cfg(unix)]
+struct ServerRuntime {
+    reg: Arc<IndexRegistry>,
+    worker_count: usize,
+    busy_workers: AtomicUsize,
+    work_queue: Mutex<VecDeque<ManagedConn>>,
+    work_cv: Condvar,
+    park_queue: Mutex<Vec<ManagedConn>>,
+    wake_wr: RawFd,
+}
+
+#[cfg(not(unix))]
+struct ServerRuntime {
+    reg: Arc<IndexRegistry>,
+}
+
+#[cfg(unix)]
+#[expect(
+    unsafe_code,
+    reason = "POSIX self-pipe for waking the single poll(2) idle keep-alive multiplexer"
+)]
+fn create_nonblocking_pipe() -> std::io::Result<(RawFd, RawFd)> {
+    let mut fds = [0 as libc::c_int; 2];
+    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    for fd in fds {
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        if flags >= 0 {
+            let _ = unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) };
+        }
+        let fd_flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+        if fd_flags >= 0 {
+            let _ = unsafe { libc::fcntl(fd, libc::F_SETFD, fd_flags | libc::FD_CLOEXEC) };
+        }
+    }
+    Ok((fds[0], fds[1]))
+}
+
+#[cfg(unix)]
+#[expect(unsafe_code, reason = "write 1 wake byte to non-blocking self-pipe")]
+fn wake_pipe(fd: RawFd) {
+    let byte: u8 = 1;
+    let _ = unsafe { libc::write(fd, (&raw const byte).cast(), 1) };
+}
+
+#[cfg(unix)]
+#[expect(unsafe_code, reason = "drain non-blocking self-pipe and run libc::poll")]
+fn poll_fds_and_drain(fds: &mut [libc::pollfd], wake_rd: RawFd, timeout_ms: i32) -> i32 {
+    let rc = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout_ms) };
+    if rc > 0 && (fds[0].revents & libc::POLLIN) != 0 {
+        let mut sink = [0u8; 64];
+        while unsafe { libc::read(wake_rd, sink.as_mut_ptr().cast(), sink.len()) } > 0 {}
+    }
+    rc
+}
+
+#[cfg(not(unix))]
+impl ServerRuntime {
+    fn start(reg: Arc<IndexRegistry>) -> std::io::Result<Arc<Self>> {
+        Ok(Arc::new(Self { reg }))
+    }
+
+    fn accept_stream(&self, mut stream: ConnStream) {
+        let prev = self.reg.active_conns.fetch_add(1, Ordering::AcqRel);
+        if prev >= MAX_CONCURRENT_CONNS {
+            self.reg.active_conns.fetch_sub(1, Ordering::AcqRel);
+            let mut resp_buf = Vec::with_capacity(256);
+            let body =
+                b"{\"ok\":false,\"code\":\"server_busy\",\"error\":\"too many concurrent connections\"}";
+            let _ = write_http_response(
+                &mut stream,
+                &mut resp_buf,
+                "503 Service Unavailable",
+                body,
+                true,
+                self.reg.cors_origin.as_deref(),
+                None,
+            );
+            return;
+        }
+        let guard = ConnGuard(Arc::clone(&self.reg.active_conns));
+        stream.set_read_timeout(Some(IDLE_READ_TIMEOUT));
+        let reg = Arc::clone(&self.reg);
+        thread::spawn(move || {
+            let _guard = guard;
+            let mut reader = BufReader::with_capacity(CONN_BUF_CAP, stream);
+            let mut scratch = WorkerScratch::new();
+            while serve_one_http_request(&mut reader, &reg, &mut scratch, false)
+                == ServeOutcome::KeepHot
+            {}
+        });
+    }
+}
+
+#[cfg(unix)]
+impl ServerRuntime {
+    fn start(reg: Arc<IndexRegistry>) -> std::io::Result<Arc<Self>> {
+        let worker_count = default_threads().clamp(8, 32);
+        let (wake_rd, wake_wr) = create_nonblocking_pipe()?;
+        let rt = Arc::new(Self {
+            reg,
+            worker_count,
+            busy_workers: AtomicUsize::new(0),
+            work_queue: Mutex::new(VecDeque::with_capacity(256)),
+            work_cv: Condvar::new(),
+            park_queue: Mutex::new(Vec::with_capacity(256)),
+            wake_wr,
+        });
+
+        for _ in 0..worker_count {
+            let rt_w = Arc::clone(&rt);
+            thread::spawn(move || rt_w.worker_loop());
+        }
+
+        let rt_p = Arc::clone(&rt);
+        thread::spawn(move || rt_p.poller_loop(wake_rd));
+
+        Ok(rt)
+    }
+
+    fn should_stay_hot(&self) -> bool {
+        let hot_cap = self.worker_count.saturating_sub(4).max(1);
+        self.busy_workers.load(Ordering::Relaxed) < hot_cap && self.work_queue.lock().is_empty()
+    }
+
+    fn enqueue_work(&self, conn: ManagedConn) {
+        self.work_queue.lock().push_back(conn);
+        self.work_cv.notify_one();
+    }
+
+    fn park_idle(&self, mut conn: ManagedConn) {
+        conn.last_active = Instant::now();
+        conn.from_poller = false;
+        self.park_queue.lock().push(conn);
+        wake_pipe(self.wake_wr);
+    }
+
+    fn accept_stream(&self, mut stream: ConnStream) {
+        let prev = self.reg.active_conns.fetch_add(1, Ordering::AcqRel);
+        if prev >= MAX_CONCURRENT_CONNS {
+            self.reg.active_conns.fetch_sub(1, Ordering::AcqRel);
+            let mut resp_buf = Vec::with_capacity(256);
+            let body =
+                b"{\"ok\":false,\"code\":\"server_busy\",\"error\":\"too many concurrent connections\"}";
+            let _ = write_http_response(
+                &mut stream,
+                &mut resp_buf,
+                "503 Service Unavailable",
+                body,
+                true,
+                self.reg.cors_origin.as_deref(),
+                None,
+            );
+            return;
+        }
+        let guard = ConnGuard(Arc::clone(&self.reg.active_conns));
+        let conn = ManagedConn {
+            reader: BufReader::with_capacity(CONN_BUF_CAP, stream),
+            _guard: guard,
+            last_active: Instant::now(),
+            from_poller: false,
+        };
+        if self.should_stay_hot() {
+            self.enqueue_work(conn);
+        } else {
+            // Under high concurrency, park newly accepted sockets straight into `poll(2)` so
+            // thousands of idle keep-alive connections never stall the fixed worker pool.
+            self.park_idle(conn);
+        }
+    }
+
+    fn worker_loop(&self) {
+        let mut scratch = WorkerScratch::new();
+        loop {
+            let mut conn = {
+                let mut q = self.work_queue.lock();
+                while q.is_empty() {
+                    self.work_cv.wait(&mut q);
+                }
+                q.pop_front().unwrap()
+            };
+            self.busy_workers.fetch_add(1, Ordering::AcqRel);
+            let mut first_from_poller = conn.from_poller;
+            loop {
+                let use_hot_timeout = !first_from_poller && conn.reader.buffer().is_empty();
+                first_from_poller = false;
+
+                if use_hot_timeout && !self.should_stay_hot() {
+                    self.park_idle(conn);
+                    break;
+                }
+
+                match serve_one_http_request(
+                    &mut conn.reader,
+                    &self.reg,
+                    &mut scratch,
+                    use_hot_timeout,
+                ) {
+                    ServeOutcome::KeepHot => {}
+                    ServeOutcome::ParkIdle => {
+                        self.park_idle(conn);
+                        break;
+                    }
+                    ServeOutcome::Close => break,
+                }
+            }
+            self.busy_workers.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+
+    fn poller_loop(&self, wake_rd: RawFd) {
+        let mut idle: Vec<ManagedConn> = Vec::with_capacity(256);
+        let mut pfds: Vec<libc::pollfd> = Vec::with_capacity(257);
+        loop {
+            {
+                let mut incoming = self.park_queue.lock();
+                if !incoming.is_empty() {
+                    idle.append(&mut *incoming);
+                }
+            }
+            pfds.clear();
+            pfds.push(libc::pollfd { fd: wake_rd, events: libc::POLLIN, revents: 0 });
+            for c in &idle {
+                pfds.push(libc::pollfd {
+                    fd: c.reader.get_ref().raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                });
+            }
+            let timeout_ms = if idle.is_empty() { -1 } else { 1000 };
+            let rc = poll_fds_and_drain(&mut pfds, wake_rd, timeout_ms);
+            if rc < 0 {
+                continue;
+            }
+            let now = Instant::now();
+            let mut i = 0usize;
+            while i < idle.len() {
+                let rev = pfds[i + 1].revents;
+                if rev != 0 {
+                    let mut c = idle.swap_remove(i);
+                    pfds.swap_remove(i + 1);
+                    c.from_poller = true;
+                    self.enqueue_work(c);
+                } else if now.duration_since(idle[i].last_active) >= IDLE_READ_TIMEOUT {
+                    idle.swap_remove(i);
+                    pfds.swap_remove(i + 1);
+                } else {
+                    i += 1;
+                }
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ServeOutcome {
+    KeepHot,
+    #[cfg(unix)]
+    ParkIdle,
+    Close,
 }
 
 enum LineRead {
     Ok,
     Eof,
+    IdleTimeout,
     TooLong,
     InvalidUtf8,
 }
@@ -589,8 +931,15 @@ fn read_bounded_line<R: BufRead>(r: &mut R, out: &mut String, max_bytes: usize) 
     out.clear();
     let mut raw = Vec::new();
     loop {
-        let Ok(buf) = r.fill_buf() else {
-            return LineRead::Eof;
+        let buf = match r.fill_buf() {
+            Ok(b) => b,
+            Err(e)
+                if raw.is_empty()
+                    && matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) =>
+            {
+                return LineRead::IdleTimeout;
+            }
+            Err(_) => return LineRead::Eof,
         };
         if buf.is_empty() {
             if raw.is_empty() {
@@ -637,48 +986,70 @@ fn send_err_close<W: Write>(
     let _ = write_http_response(w, resp_buf, status, json_buf, true, cors, None);
 }
 
-fn handle_http_stream<S: Read + Write>(stream: S, reg: Arc<IndexRegistry>) {
-    let mut reader = BufReader::with_capacity(64 * 1024, stream);
-    let mut req_line = String::with_capacity(256);
-    let mut hline = String::with_capacity(256);
-    let mut body: Vec<u8> = Vec::with_capacity(4096);
-    let mut json_buf: Vec<u8> = Vec::with_capacity(4096);
-    let mut resp_buf: Vec<u8> = Vec::with_capacity(4352);
+fn serve_one_http_request(
+    reader: &mut BufReader<ConnStream>,
+    reg: &IndexRegistry,
+    s: &mut WorkerScratch,
+    use_hot_timeout: bool,
+) -> ServeOutcome {
     let cors = reg.cors_origin.as_deref();
 
     loop {
-        match read_bounded_line(&mut reader, &mut req_line, MAX_HTTP_HEADER_BYTES) {
-            LineRead::Eof => return,
+        #[cfg(unix)]
+        if use_hot_timeout {
+            reader.get_ref().set_read_timeout(Some(HOT_KEEPALIVE_TIMEOUT));
+        } else {
+            reader.get_ref().set_read_timeout(Some(IDLE_READ_TIMEOUT));
+        }
+        #[cfg(not(unix))]
+        let _ = use_hot_timeout;
+
+        match read_bounded_line(reader, &mut s.req_line, MAX_HTTP_HEADER_BYTES) {
+            LineRead::Eof => return ServeOutcome::Close,
+            LineRead::IdleTimeout => {
+                #[cfg(unix)]
+                if use_hot_timeout {
+                    return ServeOutcome::ParkIdle;
+                }
+                return ServeOutcome::Close;
+            }
             LineRead::TooLong => {
                 send_err_close(
                     reader.get_mut(),
-                    &mut json_buf,
-                    &mut resp_buf,
+                    &mut s.json_buf,
+                    &mut s.resp_buf,
                     cors,
                     "431 Request Header Fields Too Large",
                     "header_too_large",
                     "request line exceeds 16 KiB",
                 );
-                return;
+                return ServeOutcome::Close;
             }
             LineRead::InvalidUtf8 => {
                 send_err_close(
                     reader.get_mut(),
-                    &mut json_buf,
-                    &mut resp_buf,
+                    &mut s.json_buf,
+                    &mut s.resp_buf,
                     cors,
                     "400 Bad Request",
                     "invalid_request_line",
                     "request line is not valid UTF-8",
                 );
-                return;
+                return ServeOutcome::Close;
             }
             LineRead::Ok => {}
         }
-        let line = req_line.trim_end_matches(['\r', '\n']);
+        let line = s.req_line.trim_end_matches(['\r', '\n']);
         if line.is_empty() {
             continue;
         }
+        // Once the first line of an active request has arrived, allow the full read timeout for
+        // remaining headers and large POST bodies.
+        #[cfg(unix)]
+        if use_hot_timeout {
+            reader.get_ref().set_read_timeout(Some(IDLE_READ_TIMEOUT));
+        }
+
         let mut parts = line.split_whitespace();
         let method = parts.next().unwrap_or("");
         let target = parts.next().unwrap_or("/");
@@ -690,51 +1061,51 @@ fn handle_http_stream<S: Read + Write>(stream: S, reg: Arc<IndexRegistry>) {
         let mut is_chunked = false;
         let mut expect_continue = false;
         let mut close_conn = version.eq_ignore_ascii_case("HTTP/1.0");
-        let mut total_hdr_bytes = req_line.len();
+        let mut total_hdr_bytes = s.req_line.len();
 
         loop {
-            match read_bounded_line(&mut reader, &mut hline, MAX_HTTP_HEADER_BYTES) {
-                LineRead::Eof => return,
+            match read_bounded_line(reader, &mut s.hline, MAX_HTTP_HEADER_BYTES) {
+                LineRead::Eof | LineRead::IdleTimeout => return ServeOutcome::Close,
                 LineRead::TooLong => {
                     send_err_close(
                         reader.get_mut(),
-                        &mut json_buf,
-                        &mut resp_buf,
+                        &mut s.json_buf,
+                        &mut s.resp_buf,
                         cors,
                         "431 Request Header Fields Too Large",
                         "header_too_large",
                         "HTTP header exceeds 16 KiB",
                     );
-                    return;
+                    return ServeOutcome::Close;
                 }
                 LineRead::InvalidUtf8 => {
                     send_err_close(
                         reader.get_mut(),
-                        &mut json_buf,
-                        &mut resp_buf,
+                        &mut s.json_buf,
+                        &mut s.resp_buf,
                         cors,
                         "400 Bad Request",
                         "invalid_header",
                         "HTTP header is not valid UTF-8",
                     );
-                    return;
+                    return ServeOutcome::Close;
                 }
                 LineRead::Ok => {}
             }
-            total_hdr_bytes += hline.len();
+            total_hdr_bytes += s.hline.len();
             if total_hdr_bytes > MAX_HTTP_TOTAL_HEADER_BYTES {
                 send_err_close(
                     reader.get_mut(),
-                    &mut json_buf,
-                    &mut resp_buf,
+                    &mut s.json_buf,
+                    &mut s.resp_buf,
                     cors,
                     "431 Request Header Fields Too Large",
                     "header_too_large",
                     "total HTTP headers exceed 64 KiB",
                 );
-                return;
+                return ServeOutcome::Close;
             }
-            let h = hline.trim_end_matches(['\r', '\n']);
+            let h = s.hline.trim_end_matches(['\r', '\n']);
             if h.is_empty() {
                 break;
             }
@@ -772,79 +1143,80 @@ fn handle_http_stream<S: Read + Write>(stream: S, reg: Arc<IndexRegistry>) {
         if bad_content_length {
             send_err_close(
                 reader.get_mut(),
-                &mut json_buf,
-                &mut resp_buf,
+                &mut s.json_buf,
+                &mut s.resp_buf,
                 cors,
                 "400 Bad Request",
                 "invalid_content_length",
                 "invalid or conflicting Content-Length header",
             );
-            return;
+            return ServeOutcome::Close;
         }
         if is_chunked {
             send_err_close(
                 reader.get_mut(),
-                &mut json_buf,
-                &mut resp_buf,
+                &mut s.json_buf,
+                &mut s.resp_buf,
                 cors,
                 "501 Not Implemented",
                 "unsupported_transfer_encoding",
                 "Transfer-Encoding: chunked is not supported; send a Content-Length header",
             );
-            return;
+            return ServeOutcome::Close;
         }
         let content_length = content_length.unwrap_or(0);
         if content_length > MAX_HTTP_BODY_BYTES {
             send_err_close(
                 reader.get_mut(),
-                &mut json_buf,
-                &mut resp_buf,
+                &mut s.json_buf,
+                &mut s.resp_buf,
                 cors,
                 "413 Payload Too Large",
                 "payload_too_large",
                 "payload exceeds 64 MiB limit",
             );
-            return;
+            return ServeOutcome::Close;
         }
         if expect_continue
             && content_length > 0
             && reader.get_mut().write_all(b"HTTP/1.1 100 Continue\r\n\r\n").is_err()
         {
-            return;
+            return ServeOutcome::Close;
         }
 
-        body.resize(content_length, 0);
-        if content_length > 0 && reader.read_exact(&mut body).is_err() {
-            return;
+        s.body.resize(content_length, 0);
+        if content_length > 0 && reader.read_exact(&mut s.body).is_err() {
+            return ServeOutcome::Close;
         }
 
         let (status, extra_hdr) =
-            dispatch_http(method, path_only, query_str, &body, &reg, &mut json_buf);
+            dispatch_http(method, path_only, query_str, &s.body, reg, &mut s.json_buf);
         if write_http_response(
             reader.get_mut(),
-            &mut resp_buf,
+            &mut s.resp_buf,
             status,
-            &json_buf,
+            &s.json_buf,
             close_conn,
             reg.cors_origin.as_deref(),
             extra_hdr,
         )
         .is_err()
         {
-            return;
+            return ServeOutcome::Close;
         }
         if close_conn {
-            return;
+            return ServeOutcome::Close;
         }
-        if body.capacity() > 64 * 1024 {
-            body = Vec::with_capacity(4096);
+        if s.body.capacity() > 64 * 1024 {
+            s.body = Vec::with_capacity(4096);
         }
-        if json_buf.capacity() > 64 * 1024 {
-            json_buf = Vec::with_capacity(4096);
+        if s.json_buf.capacity() > 64 * 1024 {
+            s.json_buf = Vec::with_capacity(4096);
         }
-        if resp_buf.capacity() > 64 * 1024 {
-            resp_buf = Vec::with_capacity(4352);
+        if s.resp_buf.capacity() > 64 * 1024 {
+            s.resp_buf = Vec::with_capacity(4352);
         }
+        return ServeOutcome::KeepHot;
     }
 }
 
@@ -1542,18 +1914,18 @@ fn main() -> std::io::Result<()> {
         read_only_live,
         cors_origin,
     )?);
+    let runtime = ServerRuntime::start(Arc::clone(&reg))?;
     let mut joins = Vec::new();
     let mut listeners_desc = Vec::new();
 
     if let Some(addr) = http_addr {
         let listener = TcpListener::bind(&addr)?;
         listeners_desc.push(format!("http://{addr}"));
-        let reg_c = Arc::clone(&reg);
+        let rt_c = Arc::clone(&runtime);
         joins.push(thread::spawn(move || {
             for stream in listener.incoming().flatten() {
                 let _ = stream.set_nodelay(true);
-                let _ = stream.set_read_timeout(Some(IDLE_READ_TIMEOUT));
-                spawn_conn_handler(stream, Arc::clone(&reg_c));
+                rt_c.accept_stream(ConnStream::Tcp(stream));
             }
         }));
     }
@@ -1574,11 +1946,10 @@ fn main() -> std::io::Result<()> {
         }
         let listener = UnixListener::bind(&sock_path)?;
         listeners_desc.push(format!("unix://{}", sock_path.display()));
-        let reg_c = Arc::clone(&reg);
+        let rt_c = Arc::clone(&runtime);
         joins.push(thread::spawn(move || {
             for stream in listener.incoming().flatten() {
-                let _ = stream.set_read_timeout(Some(IDLE_READ_TIMEOUT));
-                spawn_conn_handler(stream, Arc::clone(&reg_c));
+                rt_c.accept_stream(ConnStream::Unix(stream));
             }
         }));
     }

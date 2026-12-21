@@ -26,7 +26,154 @@ use std::sync::{Arc, OnceLock};
 use zstd::dict::{DecoderDictionary, EncoderDictionary};
 
 pub const DOC_STORE_BLOCK_SIZE: usize = 16;
+/// Maximum live docs packed into one compacted segment wave (~256 MiB raw / ~400K docs).
+/// Keeps compaction peak RAM strictly bounded at O(1 wave) even on 10M+ document indexes,
+/// while compacting <= 400K-doc indexes into a single optimal segment.
+pub const COMPACT_WAVE_MAX_DOCS: usize = 400_000;
 const WAVE_TARGET_BYTES: usize = 256 * 1024 * 1024;
+const TOMBSTONE_DELTA_LIMIT: usize = 256;
+
+/// Copy-on-write per-segment tombstone set: an immutable base `RoaringBitmap` plus a small
+/// sorted unique delta overlay (`<= 256` internal doc IDs). Turns sustained single-row live
+/// overwrites/deletes from O(T²) full-bitmap clones into O(1) amortized writes with zero overhead
+/// on clean segments (`delta.is_empty()`).
+#[derive(Debug, Clone)]
+pub struct SegmentTombstones {
+    base: Arc<RoaringBitmap>,
+    delta: Arc<Vec<u32>>,
+}
+
+impl Default for SegmentTombstones {
+    fn default() -> Self {
+        Self::empty()
+    }
+}
+
+impl SegmentTombstones {
+    pub fn empty() -> Self {
+        Self { base: Arc::new(RoaringBitmap::new()), delta: Arc::new(Vec::new()) }
+    }
+
+    pub fn from_bitmap(bm: RoaringBitmap) -> Self {
+        Self { base: Arc::new(bm), delta: Arc::new(Vec::new()) }
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.base.is_empty() && self.delta.is_empty()
+    }
+
+    #[inline]
+    pub fn len(&self) -> u64 {
+        self.base.len() + self.delta.len() as u64
+    }
+
+    #[inline]
+    pub fn contains(&self, doc: u32) -> bool {
+        (!self.base.is_empty() && self.base.contains(doc))
+            || (!self.delta.is_empty() && self.delta.binary_search(&doc).is_ok())
+    }
+
+    /// Returns a new tombstone snapshot with `added` internal doc IDs inserted, or `None` if all
+    /// were already present. Appends into the small delta slice until `TOMBSTONE_DELTA_LIMIT`,
+    /// amortizing `RoaringBitmap` merges across 256+ writes.
+    pub fn with_added(&self, added: &[u32]) -> Option<Self> {
+        let mut fresh: Vec<u32> = Vec::new();
+        for &d in added {
+            if !self.contains(d) {
+                fresh.push(d);
+            }
+        }
+        if fresh.is_empty() {
+            return None;
+        }
+        fresh.sort_unstable();
+        fresh.dedup();
+        if self.delta.len() + fresh.len() <= TOMBSTONE_DELTA_LIMIT {
+            let mut next_delta = Vec::with_capacity(self.delta.len() + fresh.len());
+            next_delta.extend_from_slice(&self.delta);
+            next_delta.extend_from_slice(&fresh);
+            next_delta.sort_unstable();
+            next_delta.dedup();
+            Some(Self { base: Arc::clone(&self.base), delta: Arc::new(next_delta) })
+        } else {
+            let mut merged = (*self.base).clone();
+            merged.extend(self.delta.iter().copied());
+            merged.extend(fresh);
+            Some(Self { base: Arc::new(merged), delta: Arc::new(Vec::new()) })
+        }
+    }
+
+    /// Materializes a single `RoaringBitmap` for durable persistence (zero-copy when `delta` is empty).
+    pub fn to_roaring(&self) -> Cow<'_, RoaringBitmap> {
+        if self.delta.is_empty() {
+            Cow::Borrowed(&self.base)
+        } else {
+            let mut bm = (*self.base).clone();
+            bm.extend(self.delta.iter().copied());
+            Cow::Owned(bm)
+        }
+    }
+
+    /// Visits all tombstoned internal doc IDs in strictly ascending order; stops if `f` returns `false`.
+    pub fn for_each_sorted(&self, mut f: impl FnMut(u32) -> bool) {
+        if self.delta.is_empty() {
+            for d in self.base.iter() {
+                if !f(d) {
+                    break;
+                }
+            }
+            return;
+        }
+        if self.base.is_empty() {
+            for &d in self.delta.iter() {
+                if !f(d) {
+                    break;
+                }
+            }
+            return;
+        }
+        let mut bi = self.base.iter().peekable();
+        let mut di = self.delta.iter().copied().peekable();
+        loop {
+            match (bi.peek().copied(), di.peek().copied()) {
+                (Some(b), Some(d)) => {
+                    let next = match b.cmp(&d) {
+                        std::cmp::Ordering::Less => {
+                            bi.next();
+                            b
+                        }
+                        std::cmp::Ordering::Greater => {
+                            di.next();
+                            d
+                        }
+                        std::cmp::Ordering::Equal => {
+                            bi.next();
+                            di.next();
+                            b
+                        }
+                    };
+                    if !f(next) {
+                        break;
+                    }
+                }
+                (Some(b), None) => {
+                    bi.next();
+                    if !f(b) {
+                        break;
+                    }
+                }
+                (None, Some(d)) => {
+                    di.next();
+                    if !f(d) {
+                        break;
+                    }
+                }
+                (None, None) => break,
+            }
+        }
+    }
+}
 const DOCID_MAGIC: u32 = 0x544C_4432; // "TLD2"
 const DOCID_FILE_HDR: usize = 32;
 const DOCID_MODE_CONSECUTIVE: u8 = 0;
@@ -629,6 +776,18 @@ pub fn build_segment_from_docs(
     schema: &IndexSchema,
     num_threads: usize,
 ) -> io::Result<SegmentMeta> {
+    build_segment_from_docs_with_fallback_dict(docs, index_dir, schema, num_threads, None)
+}
+
+/// Parallel segment builder that optionally inherits an existing segment's `docstore.dict` via
+/// zero-copy hard link when `docs` has fewer than 8 blocks (`< 128` docs) to train its own dict.
+pub fn build_segment_from_docs_with_fallback_dict(
+    docs: &[DocInput],
+    index_dir: &Path,
+    schema: &IndexSchema,
+    num_threads: usize,
+    fallback_dict_path: Option<&Path>,
+) -> io::Result<SegmentMeta> {
     fs::create_dir_all(index_dir)?;
     if docs.is_empty() {
         return build_empty_segment(index_dir, schema);
@@ -647,8 +806,27 @@ pub fn build_segment_from_docs(
     });
     let indices: Vec<usize> = order.into_iter().map(|(_, _, _, _, idx)| idx).collect();
 
-    let zstd_dict = train_docstore_dict_from_docs(docs, &indices);
-    fs::write(index_dir.join("docstore.dict"), &zstd_dict)?;
+    let dict_dst = index_dir.join("docstore.dict");
+    let mut zstd_dict = train_docstore_dict_from_docs(docs, &indices);
+    if !zstd_dict.is_empty() {
+        fs::write(&dict_dst, &zstd_dict)?;
+    } else if let Some(src_path) = fallback_dict_path {
+        if let Ok(inherited) = fs::read(src_path) {
+            if inherited.is_empty() {
+                fs::write(&dict_dst, [])?;
+            } else {
+                let _ = fs::remove_file(&dict_dst);
+                if fs::hard_link(src_path, &dict_dst).is_err() {
+                    fs::write(&dict_dst, &inherited)?;
+                }
+                zstd_dict = inherited;
+            }
+        } else {
+            fs::write(&dict_dst, [])?;
+        }
+    } else {
+        fs::write(&dict_dst, [])?;
+    }
     let docstore_cdict =
         (!zstd_dict.is_empty()).then(|| EncoderDictionary::copy(&zstd_dict, COLD_ZSTD_LEVEL));
 
@@ -685,9 +863,165 @@ pub fn build_segment_from_docs(
     Ok(meta)
 }
 
+#[inline]
+fn est_doc_raw_bytes(d: &DocInput) -> usize {
+    d.title.len() + d.code.len() + d.body.len() + d.status.len() + d.category.len() + 64
+}
+
+fn decode_live_block_batch(
+    pool: &rayon::ThreadPool,
+    seg: &MmapSegment,
+    dead: Option<&SegmentTombstones>,
+    start_blk: usize,
+    end_blk: usize,
+) -> io::Result<Vec<DocInput>> {
+    let batch_results: Vec<io::Result<Vec<DocInput>>> = pool.install(|| {
+        (start_blk..end_blk)
+            .into_par_iter()
+            .map(|blk_idx| {
+                let base = (blk_idx * DOC_STORE_BLOCK_SIZE) as u32;
+                let docs_in_blk = seg.decode_stored_block(blk_idx).ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("corrupt docstore block {blk_idx} during compaction"),
+                    )
+                })?;
+                if dead.is_none_or(SegmentTombstones::is_empty) {
+                    return Ok(docs_in_blk);
+                }
+                let mut live = Vec::with_capacity(docs_in_blk.len());
+                for (slot, d) in docs_in_blk.into_iter().enumerate() {
+                    if dead.is_none_or(|ts| !ts.contains(base + slot as u32)) {
+                        live.push(d);
+                    }
+                }
+                Ok(live)
+            })
+            .collect()
+    });
+    let mut out = Vec::with_capacity((end_blk - start_blk) * DOC_STORE_BLOCK_SIZE);
+    for res in batch_results {
+        out.extend(res?);
+    }
+    Ok(out)
+}
+
+/// Streaming wave-bounded compaction: decodes docstore blocks in parallel batches and flushes each
+/// compacted segment once a wave reaches `COMPACT_WAVE_MAX_DOCS` (~400K docs) or `WAVE_TARGET_BYTES`
+/// (256 MiB raw). Keeps peak compaction RAM bounded at O(1 wave) even at 10M+ docs, while
+/// compacting <= 400K-doc indexes into a single optimal segment.
+#[expect(clippy::too_many_arguments, reason = "streaming wave-bounded compaction entry point")]
+pub fn compact_segments_into_waves(
+    segments: &[Arc<MmapSegment>],
+    tombstones: &[SegmentTombstones],
+    l0_docs: &[DocInput],
+    root_dir: &Path,
+    next_seg_id: &mut u64,
+    schema: &IndexSchema,
+    num_threads: usize,
+    fallback_dict_path: Option<&Path>,
+) -> io::Result<Vec<(String, SegmentMeta)>> {
+    const DECODE_BATCH_BLOCKS: usize = 256;
+
+    let est_total: usize = segments
+        .iter()
+        .enumerate()
+        .map(|(i, s)| {
+            let dead = tombstones.get(i).map_or(0, |ts| ts.len() as usize);
+            (s.meta.doc_count as usize).saturating_sub(dead)
+        })
+        .sum::<usize>()
+        + l0_docs.len();
+
+    if est_total == 0 {
+        let seg_name = format!("seg_{}", *next_seg_id);
+        *next_seg_id += 1;
+        let meta = build_empty_segment(&root_dir.join(&seg_name), schema)?;
+        return Ok(vec![(seg_name, meta)]);
+    }
+
+    let decode_threads = num_threads.clamp(1, 16);
+    let decode_pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(decode_threads)
+        .build()
+        .map_err(io::Error::other)?;
+
+    let mut wave: Vec<DocInput> = Vec::with_capacity(est_total.min(COMPACT_WAVE_MAX_DOCS));
+    let mut wave_bytes = 0usize;
+    let mut emitted: Vec<(String, SegmentMeta)> = Vec::new();
+
+    let flush_wave = |wave: &mut Vec<DocInput>,
+                      wave_bytes: &mut usize,
+                      next_seg_id: &mut u64,
+                      emitted: &mut Vec<(String, SegmentMeta)>|
+     -> io::Result<()> {
+        if wave.is_empty() {
+            return Ok(());
+        }
+        let seg_name = format!("seg_{}", *next_seg_id);
+        *next_seg_id += 1;
+        let seg_dir = root_dir.join(&seg_name);
+        let meta = build_segment_from_docs_with_fallback_dict(
+            wave,
+            &seg_dir,
+            schema,
+            num_threads,
+            fallback_dict_path,
+        )?;
+        emitted.push((seg_name, meta));
+        wave.clear();
+        wave.shrink_to(0);
+        *wave_bytes = 0;
+        Ok(())
+    };
+
+    let run = (|| -> io::Result<()> {
+        for (seg_idx, seg) in segments.iter().enumerate() {
+            let dead = tombstones.get(seg_idx);
+            let total_blks = seg.docstore_blocks.len();
+            let mut b = 0usize;
+            while b < total_blks {
+                let end_b = (b + DECODE_BATCH_BLOCKS).min(total_blks);
+                let live_batch = decode_live_block_batch(&decode_pool, seg, dead, b, end_b)?;
+                for d in live_batch {
+                    wave_bytes += est_doc_raw_bytes(&d);
+                    wave.push(d);
+                    if wave.len() >= COMPACT_WAVE_MAX_DOCS || wave_bytes >= WAVE_TARGET_BYTES {
+                        flush_wave(&mut wave, &mut wave_bytes, next_seg_id, &mut emitted)?;
+                    }
+                }
+                b = end_b;
+            }
+        }
+        for d in l0_docs {
+            wave_bytes += est_doc_raw_bytes(d);
+            wave.push(d.clone());
+            if wave.len() >= COMPACT_WAVE_MAX_DOCS || wave_bytes >= WAVE_TARGET_BYTES {
+                flush_wave(&mut wave, &mut wave_bytes, next_seg_id, &mut emitted)?;
+            }
+        }
+        flush_wave(&mut wave, &mut wave_bytes, next_seg_id, &mut emitted)?;
+        Ok(())
+    })();
+
+    if let Err(e) = run {
+        for (name, _) in emitted {
+            let _ = fs::remove_dir_all(root_dir.join(name));
+        }
+        return Err(e);
+    }
+    if emitted.is_empty() {
+        let seg_name = format!("seg_{}", *next_seg_id);
+        *next_seg_id += 1;
+        let meta = build_empty_segment(&root_dir.join(&seg_name), schema)?;
+        emitted.push((seg_name, meta));
+    }
+    Ok(emitted)
+}
+
 pub fn compact_segments_and_l0(
     segments: &[Arc<MmapSegment>],
-    tombstones: &[Arc<RoaringBitmap>],
+    tombstones: &[SegmentTombstones],
     l0_docs: &[DocInput],
     out_dir: &Path,
     schema: &IndexSchema,
@@ -697,27 +1031,24 @@ pub fn compact_segments_and_l0(
         .iter()
         .enumerate()
         .map(|(i, s)| {
-            let dead = tombstones.get(i).map_or(0, |bm| bm.len() as usize);
+            let dead = tombstones.get(i).map_or(0, |ts| ts.len() as usize);
             (s.meta.doc_count as usize).saturating_sub(dead)
         })
         .sum::<usize>()
         + l0_docs.len();
+    let decode_pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(num_threads.clamp(1, 16))
+        .build()
+        .map_err(io::Error::other)?;
     let mut merged = Vec::with_capacity(est_total);
     for (seg_idx, seg) in segments.iter().enumerate() {
         let dead = tombstones.get(seg_idx);
-        for blk_idx in 0..seg.docstore_blocks.len() {
-            let base = (blk_idx * DOC_STORE_BLOCK_SIZE) as u32;
-            let docs_in_blk = seg.decode_stored_block(blk_idx).ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("corrupt docstore block {blk_idx} during compaction"),
-                )
-            })?;
-            for (slot, d) in docs_in_blk.into_iter().enumerate() {
-                if dead.is_none_or(|bm| bm.is_empty() || !bm.contains(base + slot as u32)) {
-                    merged.push(d);
-                }
-            }
+        let total_blks = seg.docstore_blocks.len();
+        let mut b = 0usize;
+        while b < total_blks {
+            let end_b = (b + 256).min(total_blks);
+            merged.extend(decode_live_block_batch(&decode_pool, seg, dead, b, end_b)?);
+            b = end_b;
         }
     }
     merged.extend(l0_docs.iter().cloned());

@@ -39,8 +39,9 @@ use crate::memtable::L0Memtable;
 use crate::parser::parse_query;
 use crate::query::execute_search_multi;
 use crate::segment::{
-    build_empty_segment, build_segment_from_docs, build_segments_from_jsonl,
-    compact_segments_and_l0, MmapSegment,
+    build_empty_segment, build_segment_from_docs, build_segment_from_docs_with_fallback_dict,
+    build_segments_from_jsonl, compact_segments_into_waves, MmapSegment, SegmentTombstones,
+    COMPACT_WAVE_MAX_DOCS,
 };
 use crate::shm::{ShmReader, ShmWriter};
 use arc_swap::ArcSwap;
@@ -112,14 +113,14 @@ struct EngineSnapshot {
     /// Ordered oldest -> newest immutable L1 segments.
     segments: Vec<Arc<MmapSegment>>,
     /// Parallel to `segments`: internal doc ordinals deleted or superseded by newer segments/L0.
-    tombstones: Vec<Arc<RoaringBitmap>>,
+    tombstones: Vec<SegmentTombstones>,
     l0: Arc<L0Memtable>,
     /// Aggregated metadata across all immutable segments.
     meta: SegmentMeta,
 }
 
-fn aggregate_meta(segments: &[Arc<MmapSegment>], tombstones: &[Arc<RoaringBitmap>]) -> SegmentMeta {
-    if segments.len() == 1 && tombstones.first().is_none_or(|b| b.is_empty()) {
+fn aggregate_meta(segments: &[Arc<MmapSegment>], tombstones: &[SegmentTombstones]) -> SegmentMeta {
+    if segments.len() == 1 && tombstones.first().is_none_or(SegmentTombstones::is_empty) {
         return segments[0].meta.clone();
     }
     let mut doc_count = 0u32;
@@ -317,9 +318,9 @@ impl TalonEngine {
         let next_seg_id = manifest.effective_next_seg_id();
         let (manifest_segments, segments, mut base_ts) =
             Self::load_manifest_segments(root_dir, &manifest, prev)?;
-        let init_ts_arcs: Vec<Arc<RoaringBitmap>> =
-            base_ts.iter().map(|b| Arc::new(b.clone())).collect();
-        let init_meta = aggregate_meta(&segments, &init_ts_arcs);
+        let init_ts: Vec<SegmentTombstones> =
+            base_ts.iter().map(|b| SegmentTombstones::from_bitmap(b.clone())).collect();
+        let init_meta = aggregate_meta(&segments, &init_ts);
 
         let wal_path = root_dir.join("l0.wal");
         let (l0, ext_tombstones, wal_offset) = L0Memtable::open_with_mode(
@@ -331,7 +332,8 @@ impl TalonEngine {
             init_meta.avgdl_body,
         )?;
         apply_ext_tombstones(&segments, &mut base_ts, ext_tombstones);
-        let tombstones: Vec<Arc<RoaringBitmap>> = base_ts.into_iter().map(Arc::new).collect();
+        let tombstones: Vec<SegmentTombstones> =
+            base_ts.into_iter().map(SegmentTombstones::from_bitmap).collect();
         let meta = aggregate_meta(&segments, &tombstones);
         Ok(EngineSnapshot {
             generation,
@@ -529,7 +531,7 @@ impl TalonEngine {
     }
 
     fn store_wal_snapshot(&self, cur: &EngineSnapshot, new_off: u64, tombstone_ids: &[u64]) {
-        let mut next_ts: Vec<Arc<RoaringBitmap>> = Vec::with_capacity(cur.tombstones.len());
+        let mut next_ts: Vec<SegmentTombstones> = Vec::with_capacity(cur.tombstones.len());
         let mut any_changed = false;
         for (seg, existing) in cur.segments.iter().zip(&cur.tombstones) {
             let mut added: Vec<u32> = Vec::new();
@@ -540,15 +542,11 @@ impl TalonEngine {
                     }
                 }
             }
-            if added.is_empty() {
-                next_ts.push(Arc::clone(existing));
-            } else {
+            if let Some(updated) = existing.with_added(&added) {
                 any_changed = true;
-                let mut bm = (**existing).clone();
-                for internal in added {
-                    bm.insert(internal);
-                }
-                next_ts.push(Arc::new(bm));
+                next_ts.push(updated);
+            } else {
+                next_ts.push(existing.clone());
             }
         }
         let next_meta =
@@ -635,7 +633,7 @@ impl TalonEngine {
         next_seg_id: u64,
         new_entries: Vec<ManifestSegment>,
         new_segments: Vec<Arc<MmapSegment>>,
-        new_tombstones: Vec<Arc<RoaringBitmap>>,
+        new_tombstones: Vec<SegmentTombstones>,
         reset_wal: bool,
         cur: &EngineSnapshot,
         obsolete_files: Vec<PathBuf>,
@@ -693,11 +691,21 @@ impl TalonEngine {
         self.flush_l0_locked(num_threads)
     }
 
+    fn newest_docstore_dict_path(&self, cur: &EngineSnapshot) -> Option<PathBuf> {
+        for entry in cur.manifest_segments.iter().rev() {
+            let p = self.root_dir.join(&entry.name).join("docstore.dict");
+            if fs::metadata(&p).is_ok_and(|m| m.len() > 0) {
+                return Some(p);
+            }
+        }
+        None
+    }
+
     fn persist_kept_tombstone(
         &self,
         next_gen: u64,
         entry: &ManifestSegment,
-        ts: &RoaringBitmap,
+        ts: &SegmentTombstones,
         obsolete_files: &mut Vec<PathBuf>,
     ) -> std::io::Result<Option<String>> {
         if let Some(ref old_tf) = entry.tombstone_file {
@@ -707,7 +715,8 @@ impl TalonEngine {
             return Ok(None);
         }
         let tf_name = format!("tomb_{next_gen}_{}.roar", entry.name);
-        write_tombstone_file(&self.root_dir, &tf_name, ts)?;
+        let bm = ts.to_roaring();
+        write_tombstone_file(&self.root_dir, &tf_name, &bm)?;
         Ok(Some(tf_name))
     }
 
@@ -718,6 +727,7 @@ impl TalonEngine {
             return Ok(None);
         }
 
+        let fallback_dict = self.newest_docstore_dict_path(&cur);
         let next_gen = cur.generation + 1;
         let mut next_seg_id = cur.next_seg_id;
         let mut new_entries = Vec::with_capacity(cur.segments.len() + 1);
@@ -741,7 +751,7 @@ impl TalonEngine {
             let next_tf = self.persist_kept_tombstone(next_gen, entry, ts, &mut obsolete_files)?;
             new_entries.push(ManifestSegment { name: entry.name.clone(), tombstone_file: next_tf });
             new_segments.push(Arc::clone(seg));
-            new_tombstones.push(Arc::clone(ts));
+            new_tombstones.push(ts.clone());
         }
 
         let flushed_meta = if l0_docs.is_empty() {
@@ -750,11 +760,17 @@ impl TalonEngine {
             let seg_name = format!("seg_{next_seg_id}");
             next_seg_id += 1;
             let seg_dir = self.root_dir.join(&seg_name);
-            let meta = build_segment_from_docs(&l0_docs, &seg_dir, &self.schema, num_threads)?;
+            let meta = build_segment_from_docs_with_fallback_dict(
+                &l0_docs,
+                &seg_dir,
+                &self.schema,
+                num_threads,
+                fallback_dict.as_deref(),
+            )?;
             let new_seg = Arc::new(MmapSegment::open(&seg_dir)?);
             new_entries.push(ManifestSegment { name: seg_name, tombstone_file: None });
             new_segments.push(new_seg);
-            new_tombstones.push(Arc::new(RoaringBitmap::new()));
+            new_tombstones.push(SegmentTombstones::empty());
             Some(meta)
         };
 
@@ -788,11 +804,18 @@ impl TalonEngine {
             self.flush_l0_locked(num_threads)?;
         }
         let cur = self.snap.load();
+        let fallback_dict = self.newest_docstore_dict_path(&cur);
         let next_gen = cur.generation + 1;
         let seg_name = format!("seg_{}", cur.next_seg_id);
         let next_seg_id = cur.next_seg_id + 1;
         let seg_dir = self.root_dir.join(&seg_name);
-        let meta = build_segment_from_docs(docs, &seg_dir, &self.schema, num_threads)?;
+        let meta = build_segment_from_docs_with_fallback_dict(
+            docs,
+            &seg_dir,
+            &self.schema,
+            num_threads,
+            fallback_dict.as_deref(),
+        )?;
         let new_seg = Arc::new(MmapSegment::open(&seg_dir)?);
 
         let batch_min = docs.iter().map(|d| d.id).min().unwrap_or(u64::MAX);
@@ -819,8 +842,11 @@ impl TalonEngine {
                 && batch_min <= seg.max_ext_id
                 && batch_max >= seg.min_ext_id;
             let mut changed = false;
-            let mut bm =
-                if ranges_overlap { (**existing_ts).clone() } else { RoaringBitmap::new() };
+            let mut bm = if ranges_overlap {
+                existing_ts.to_roaring().into_owned()
+            } else {
+                RoaringBitmap::new()
+            };
             if ranges_overlap {
                 for d in docs {
                     if let Some(internal) = seg.find_internal_id_by_ext_id(d.id) {
@@ -830,28 +856,28 @@ impl TalonEngine {
                     }
                 }
             }
-            let (ts_arc, tf_name) = if !ranges_overlap {
-                (Arc::clone(existing_ts), entry.tombstone_file.clone())
+            let (ts_next, tf_name) = if !ranges_overlap {
+                (existing_ts.clone(), entry.tombstone_file.clone())
             } else if bm.is_empty() {
-                (Arc::clone(existing_ts), None)
+                (existing_ts.clone(), None)
             } else if changed || entry.tombstone_file.is_none() {
                 let tf = format!("tomb_{next_gen}_{}.roar", entry.name);
                 write_tombstone_file(&self.root_dir, &tf, &bm)?;
                 if let Some(ref old_tf) = entry.tombstone_file {
                     obsolete_files.push(self.root_dir.join(old_tf));
                 }
-                (Arc::new(bm), Some(tf))
+                (SegmentTombstones::from_bitmap(bm), Some(tf))
             } else {
-                (Arc::clone(existing_ts), entry.tombstone_file.clone())
+                (existing_ts.clone(), entry.tombstone_file.clone())
             };
             new_entries.push(ManifestSegment { name: entry.name.clone(), tombstone_file: tf_name });
             new_segments.push(Arc::clone(seg));
-            new_tombstones.push(ts_arc);
+            new_tombstones.push(ts_next);
         }
 
         new_entries.push(ManifestSegment { name: seg_name, tombstone_file: None });
         new_segments.push(new_seg);
-        new_tombstones.push(Arc::new(RoaringBitmap::new()));
+        new_tombstones.push(SegmentTombstones::empty());
 
         self.commit_generation_locked(
             next_gen,
@@ -886,21 +912,28 @@ impl TalonEngine {
         let mut suffix_docs: u64 =
             cur.segments.iter().map(|s| u64::from(s.meta.doc_count)).sum::<u64>()
                 + cur.l0.len() as u64;
+        let full_wave_floor = (COMPACT_WAVE_MAX_DOCS as u64) / 2;
         let mut keep_prefix = 0usize;
-        // Keep leading large segments as long as at least 2 tail segments remain to merge.
-        for i in 0..cur.segments.len().saturating_sub(2) {
+        // Preserve leading clean segments that are either already full wave-sized (>= 200K docs,
+        // avoiding full rewrites on 10M+ multi-wave indexes) or >= 4x the remaining tail.
+        for i in 0..cur.segments.len() {
             let seg_docs = u64::from(cur.segments[i].meta.doc_count);
             let seg_dead = cur.tombstones[i].len();
             let tail_after = suffix_docs.saturating_sub(seg_docs);
-            if seg_docs > 0
-                && seg_docs >= tail_after.saturating_mul(4)
-                && seg_dead.saturating_mul(5) < seg_docs
+            let clean = seg_docs > 0 && seg_dead.saturating_mul(5) < seg_docs;
+            if clean
+                && (seg_docs >= full_wave_floor
+                    || (i + 2 < cur.segments.len() && seg_docs >= tail_after.saturating_mul(4)))
             {
                 keep_prefix = i + 1;
                 suffix_docs = tail_after;
             } else {
                 break;
             }
+        }
+        // If fewer than 4 tail segments remain after preserved full wave segments, just flush L0!
+        if keep_prefix > 0 && cur.segments.len().saturating_sub(keep_prefix) < 4 {
+            return self.flush_l0_locked(num_threads);
         }
         self.compact_tail_locked(&cur, keep_prefix, num_threads).map(Some)
     }
@@ -912,24 +945,37 @@ impl TalonEngine {
         num_threads: usize,
     ) -> std::io::Result<SegmentMeta> {
         let next_gen = cur.generation + 1;
-        let next_seg_name = format!("seg_{}", cur.next_seg_id);
-        let next_seg_id = cur.next_seg_id + 1;
-        let next_seg_dir = self.root_dir.join(&next_seg_name);
+        let mut next_seg_id = cur.next_seg_id;
         let l0_docs = cur.l0.snapshot_live_docs();
+        let fallback_dict = self.newest_docstore_dict_path(cur);
 
-        let meta = compact_segments_and_l0(
+        let emitted = compact_segments_into_waves(
             &cur.segments[start_idx..],
             &cur.tombstones[start_idx..],
             &l0_docs,
-            &next_seg_dir,
+            &self.root_dir,
+            &mut next_seg_id,
             &self.schema,
             num_threads,
+            fallback_dict.as_deref(),
         )?;
-        let merged_seg = Arc::new(MmapSegment::open(&next_seg_dir)?);
 
-        let mut new_entries = Vec::with_capacity(start_idx + 1);
-        let mut new_segments = Vec::with_capacity(start_idx + 1);
-        let mut new_tombstones = Vec::with_capacity(start_idx + 1);
+        let mut opened_new: Vec<(String, Arc<MmapSegment>)> = Vec::with_capacity(emitted.len());
+        for (seg_name, _) in &emitted {
+            match MmapSegment::open(&self.root_dir.join(seg_name)) {
+                Ok(seg) => opened_new.push((seg_name.clone(), Arc::new(seg))),
+                Err(e) => {
+                    for (name, _) in &emitted {
+                        let _ = fs::remove_dir_all(self.root_dir.join(name));
+                    }
+                    return Err(e);
+                }
+            }
+        }
+
+        let mut new_entries = Vec::with_capacity(start_idx + opened_new.len());
+        let mut new_segments = Vec::with_capacity(start_idx + opened_new.len());
+        let mut new_tombstones = Vec::with_capacity(start_idx + opened_new.len());
         let mut obsolete_files = Vec::new();
         let mut obsolete_dirs = Vec::new();
 
@@ -939,7 +985,7 @@ impl TalonEngine {
             let next_tf = self.persist_kept_tombstone(next_gen, entry, ts, &mut obsolete_files)?;
             new_entries.push(ManifestSegment { name: entry.name.clone(), tombstone_file: next_tf });
             new_segments.push(Arc::clone(&cur.segments[i]));
-            new_tombstones.push(Arc::clone(ts));
+            new_tombstones.push(ts.clone());
         }
         for entry in &cur.manifest_segments[start_idx..] {
             obsolete_dirs.push(self.root_dir.join(&entry.name));
@@ -947,11 +993,13 @@ impl TalonEngine {
                 obsolete_files.push(self.root_dir.join(tf));
             }
         }
-        new_entries.push(ManifestSegment { name: next_seg_name, tombstone_file: None });
-        new_segments.push(merged_seg);
-        new_tombstones.push(Arc::new(RoaringBitmap::new()));
+        for (seg_name, seg) in opened_new {
+            new_entries.push(ManifestSegment { name: seg_name, tombstone_file: None });
+            new_segments.push(seg);
+            new_tombstones.push(SegmentTombstones::empty());
+        }
 
-        self.commit_generation_locked(
+        let agg = self.commit_generation_locked(
             next_gen,
             next_seg_id,
             new_entries,
@@ -962,7 +1010,7 @@ impl TalonEngine {
             obsolete_files,
             obsolete_dirs,
         )?;
-        Ok(meta)
+        Ok(agg)
     }
 
     fn compact_all_locked(
@@ -1801,6 +1849,134 @@ mod tests {
         assert_eq!(code_res.hits[0].id, 9002);
         let csn = code_res.hits[0].snippet.as_deref().unwrap_or("");
         assert!(csn.contains("<mark>zephyr</mark>"), "got snippet: {csn:?}");
+
+        drop(eng);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn delta_tombstones_small_flush_dict_inheritance_and_cross_segment_threshold_parity() {
+        // 1. Unit-check SegmentTombstones across the 256-entry delta compaction threshold.
+        let mut ts = SegmentTombstones::empty();
+        let mut expected = RoaringBitmap::new();
+        for i in (0..600u32).step_by(2).rev() {
+            ts = ts.with_added(&[i]).expect("new tombstone");
+            expected.insert(i);
+            assert!(ts.contains(i));
+            assert!(!ts.contains(i + 1));
+        }
+        assert!(ts.with_added(&[0, 100, 200]).is_none(), "duplicate adds must be no-op");
+        assert_eq!(ts.len(), expected.len());
+        assert_eq!(ts.to_roaring().as_ref(), &expected);
+        let mut visited = Vec::new();
+        ts.for_each_sorted(|d| {
+            visited.push(d);
+            true
+        });
+        assert_eq!(visited, expected.iter().collect::<Vec<u32>>());
+
+        // 2. Small-flush dict inheritance + 4-segment vs compacted cross-segment threshold parity.
+        let dir = std::env::temp_dir().join(format!("talon_wave2ab_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let idx_dir = dir.join("idx");
+
+        // Build base segment with 256 docs (16 blocks >= 8 -> trains a non-empty docstore.dict).
+        let make_doc = |id: u64, seg_tag: usize| {
+            DocInput {
+            id,
+            tenant_id: (id % 4) as u32,
+            category: format!("cat_{}", id % 3),
+            status: "active".into(),
+            year: 2020 + (id % 7) as u32,
+            code: format!("POL-{seg_tag}-{id}"),
+            title: if id.is_multiple_of(9) {
+                "Family Medical Leave Policy Handbook".into()
+            } else {
+                format!("Employee Benefits Schedule {id}")
+            },
+            body: format!(
+                "Standard eligibility policy for family medical leave reimbursement and overtime compliance section {id} wave {seg_tag}."
+            ),
+        }
+        };
+        let base_docs: Vec<DocInput> = (1..=256).map(|id| make_doc(id, 0)).collect();
+        let (eng, _) = TalonEngine::build_from_docs_with_schema(
+            &base_docs,
+            &idx_dir,
+            IndexSchema::default(),
+            2,
+        )
+        .unwrap();
+        let base_dict_len = fs::metadata(idx_dir.join("seg_1/docstore.dict")).unwrap().len();
+        assert!(base_dict_len > 0, "base segment must train docstore.dict");
+
+        // Flush 3 small segments (< 128 docs each) -> each must inherit base docstore.dict!
+        for w in 1..=3usize {
+            let start = 256 + ((w - 1) * 32) as u64 + 1;
+            for id in start..start + 32 {
+                eng.upsert_live(make_doc(id, w)).unwrap();
+            }
+            // Also overwrite 10 base docs per wave to exercise live delta tombstones across flushes.
+            for ov in 1..=10u64 {
+                let target_id = ((w - 1) * 10) as u64 + ov;
+                let mut d = make_doc(target_id, w + 10);
+                d.body.push_str(" updated override clause");
+                eng.upsert_live(d).unwrap();
+            }
+            eng.flush_l0(2).unwrap();
+        }
+        assert_eq!(eng.segment_count(), 4);
+        let small_dict_len = fs::metadata(idx_dir.join("seg_2/docstore.dict")).unwrap().len();
+        assert_eq!(small_dict_len, base_dict_len, "small flush must inherit base docstore.dict");
+        assert!(eng.get_doc(260).unwrap().body.contains("section 260"));
+
+        // Verify 100% exact bit-for-bit parity between cross-segment threshold pruning
+        // (`need_exact_total: false`) and exhaustive multi-segment search (`need_exact_total: true`)
+        // across all 6 query shapes (single term, OR+prox, AND, phrase, infix, fuzzy), including
+        // exact tie-breaking!
+        let queries = [
+            "family",
+            "family | leave",
+            "family leave",
+            "\"family medical leave\"",
+            "*reimburs*",
+            "reimbursment~1",
+        ];
+        for q in queries {
+            let mut pruned_req = parse_query(q, 10);
+            pruned_req.need_exact_total = false;
+            let mut exact_req = parse_query(q, 10);
+            exact_req.need_exact_total = true;
+            let pruned_r = eng.search(&pruned_req);
+            let exact_r = eng.search(&exact_req);
+            let p_pairs: Vec<(u64, u32)> =
+                pruned_r.hits.iter().map(|h| (h.id, h.score.to_bits())).collect();
+            let e_pairs: Vec<(u64, u32)> =
+                exact_r.hits.iter().map(|h| (h.id, h.score.to_bits())).collect();
+            assert_eq!(
+                p_pairs, e_pairs,
+                "seeded cross-segment threshold mismatch vs exhaustive for query {q:?}"
+            );
+            assert!(
+                !pruned_r.hits.is_empty() && pruned_r.hits[0].score > 0.0,
+                "expected positive scores for query {q:?}"
+            );
+        }
+
+        // Compact to 1 segment and verify all live docs survived and title-match ranking holds!
+        let pre_live = eng.meta().doc_count;
+        eng.compact(2).unwrap();
+        assert_eq!(eng.segment_count(), 1);
+        assert_eq!(eng.meta().doc_count, pre_live);
+        assert!(eng.get_doc(260).unwrap().body.contains("section 260"));
+        assert!(eng.get_doc(1).unwrap().body.contains("updated override clause"));
+        let post_fam = eng.search_parsed("family", 10);
+        assert_eq!(post_fam.hits.len(), 10);
+        assert!(
+            post_fam.hits.iter().all(|h| h.id.is_multiple_of(9)),
+            "all top-10 family hits after compaction must be title matches: {:?}",
+            post_fam.hits.iter().map(|h| h.id).collect::<Vec<_>>()
+        );
 
         drop(eng);
         let _ = fs::remove_dir_all(&dir);

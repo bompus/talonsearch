@@ -419,46 +419,6 @@ impl FrontCodedStrings {
         (lo as usize, hi as usize)
     }
 
-    /// Returns the half-open block range `[lo, hi)` that may contain keys starting with `prefix`.
-    /// O(log B) binary search over block first-keys (used for 2/3-byte fuzzy prefix pruning).
-    #[inline]
-    pub fn block_range_for_prefix(&self, prefix: &[u8]) -> (usize, usize) {
-        let nb = self.num_blocks();
-        if nb == 0 || prefix.is_empty() {
-            return (0, nb);
-        }
-        let (b_lo, b_hi) = self.block_range_for_first_byte(prefix[0]);
-        if prefix.len() == 1 || b_lo >= b_hi {
-            return (b_lo, b_hi);
-        }
-        // Lower bound: first block whose `first_key >= prefix`, minus 1 (a matching key can sit in
-        // the tail of the preceding block).
-        let mut lo = b_lo;
-        let mut hi = b_hi;
-        while lo < hi {
-            let mid = lo + ((hi - lo) >> 1);
-            if self.first_key(mid) < prefix {
-                lo = mid + 1;
-            } else {
-                hi = mid;
-            }
-        }
-        let start = lo.saturating_sub(1).max(b_lo);
-        // Upper bound: first block whose `first_key` is strictly greater than all strings with `prefix`.
-        let mut lo2 = start;
-        let mut hi2 = b_hi;
-        while lo2 < hi2 {
-            let mid = lo2 + ((hi2 - lo2) >> 1);
-            let fk = self.first_key(mid);
-            if fk.starts_with(prefix) || fk < prefix {
-                lo2 = mid + 1;
-            } else {
-                hi2 = mid;
-            }
-        }
-        (start, lo2)
-    }
-
     #[inline]
     pub fn block_count(&self) -> usize {
         self.num_blocks()

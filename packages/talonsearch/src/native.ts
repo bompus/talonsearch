@@ -55,7 +55,7 @@ function validateFilterObject(filter: unknown): void {
   if (!filter || typeof filter !== "object" || Array.isArray(filter)) {
     throw new TypeError("filter must be a plain object");
   }
-  for (const key of Object.keys(filter)) {
+  for (const key in filter) {
     if (!ALLOWED_FILTER_KEYS.has(key)) {
       throw new TypeError(`unknown filter key '${key}'`);
     }
