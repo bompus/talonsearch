@@ -2,8 +2,22 @@
 
 Zero-dependency TypeScript client and framework handlers for [TalonSearch](https://github.com/bompus/talonsearch):
 
-- **`TalonHttpClient`** (`talonsearch`) — universal `fetch` over HTTP/1.1 or Bun Unix Domain Sockets (`search`, `msearch`, `getDoc`, `getDocs`, `upsert`, `ingestSegment`, `delete`, `deleteBatch`, `flush`, `compact`, `stats`, typed `TalonHttpError`) with zero native dependencies
+- **`TalonHttpClient`** (`talonsearch`) — universal `fetch` over HTTP/1.1 or Bun Unix Domain Sockets (`search`, `msearch`, `getDoc`, `getDocs`, `upsert`, `update`, `sync`, `delete`, `stats`, and `index(name)` to bind one index, typed `TalonHttpError`) with zero native dependencies
 - **`createTalonHandler` / `createTalonNodeHandler`** (`talonsearch/handler`) — zero-dependency standard Web Fetch handler (Hono, Elysia, `Bun.serve`, Deno, Workers, Next.js, SvelteKit, Remix, Astro, Nitro) and Node.js HTTP wrapper (Express, Fastify, Koa, `node:http`) with server-enforced multi-tenant `authorize` ACL injection
-- **`TalonNativeIndex`** (`talonsearch/native`, **Bun + Node.js**) — in-process embedded mode and hybrid zero-IPC `openReadOnlyLive` shared-memory mode (`state.shm`) running over `bun:ffi` on Bun and zero-dependency Node-API (`process.dlopen`) on Node.js (`openOrCreate`, `createEmpty`, `buildAndOpen`, `open`, `openReadOnlyLive`, `search`, `msearch`, `getDoc`, `getDocs`, `upsertBatch`, `ingestSegment`, `delete`, `deleteBatch`, `flush`, `compact`), auto-resolving precompiled `@talonsearch/<os>-<arch>` binaries
+- **`TalonNativeIndex`** (`talonsearch/native`, **Bun + Node.js**) — in-process embedded mode and hybrid zero-IPC `openReadOnlyLive` shared-memory mode (`state.shm`) running over `bun:ffi` on Bun and zero-dependency Node-API (`process.dlopen`) on Node.js (`openOrCreate`, `createEmpty`, `buildAndOpen`, `open`, `openReadOnlyLive`, `search`, `msearch`, `getDoc`, `getDocs`, `upsert`, `update`, `sync`, `delete`, `fromConfig`), auto-resolving precompiled `@talonsearch/<os>-<arch>` binaries
+
+```ts
+import { TalonHttpClient } from "talonsearch";
+
+type Product = { id: number; name: string; price: number };
+const products = new TalonHttpClient().index<Product>("products");
+
+await products.upsert(rows); // one, a list, or an (async) iterable
+await products.update(1, { price: 9 }); // only the price changes
+await products.sync(allRows); // the index now matches exactly
+await products.delete([4, 5]);
+```
+
+Create the index with [`fields`](https://github.com/bompus/talonsearch/blob/main/docs/guide.md#your-fields) to use your own field names.
 
 See the [repository README](https://github.com/bompus/talonsearch#readme), [guide](https://github.com/bompus/talonsearch/blob/main/docs/guide.md), and [llms.txt](https://github.com/bompus/talonsearch/blob/main/llms.txt) for full documentation.

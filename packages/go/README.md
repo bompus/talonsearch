@@ -38,3 +38,16 @@ func main() {
 	fmt.Println(len(res.Hits), res.TotalHits)
 }
 ```
+
+## Adding and changing documents
+
+Both clients have the same calls. The HTTP client takes a context and the index name first. Documents can be your own structs or maps.
+
+```go
+n, err := client.Upsert(ctx, "products", rows)
+found, err := client.Update(ctx, "products", 1, map[string]any{"price": 9}) // only the price changes
+report, err := client.Sync(ctx, "products", allRows, nil)                    // the index now matches exactly
+err = client.Delete(ctx, "products", 4, 5)
+```
+
+`BeginSync` streams documents from a cursor. Create the index with [`Schema.Fields`](https://github.com/bompus/talonsearch/blob/main/docs/guide.md#your-fields) to use your own field names, then read documents with `GetInto` and `SearchHit.DecodeDoc`.

@@ -10,7 +10,8 @@ This document describes TalonSearch's workspace layout, on-disk `segment-v2.2` /
 | `crates/talonsearchd`           | Multi-index HTTP/1.1 daemon (TCP + Unix socket, `epoll`/`poll` idle keep-alive pool)                         |
 | `crates/talonsearch-ffi`        | Shared library (`libtalonsearch_ffi`) exporting both C-ABI and zero-dep Node-API                             |
 | `crates/talonsearch-sqlite`     | Zero-dep loadable SQLite virtual-table extension (`USING talonsearch(...)`)                                  |
-| `crates/talonsearch-cdc-common` | Shared TLS, URL parser, atomic checkpoint writer, allocator purge, engine bootstrap                          |
+| `crates/talonsearch-cdc-common` | Shared row-to-document mapping, TLS, URL parser, checkpoint writer, engine bootstrap                         |
+| `crates/talonsearch-cli`        | The `talonsearch` command: `talonsearch.json`, imports, database sources, and `serve`                        |
 | `crates/talonsearch-pg-cdc`     | Pure-Rust PostgreSQL `pgoutput` logical-replication CDC streamer                                             |
 | `crates/talonsearch-mysql-cdc`  | Pure-Rust MySQL / MariaDB Binlog v4 row-based CDC streamer                                                   |
 | `packages/talonsearch`          | Zero-dep TypeScript SDK (`talonsearch`, `talonsearch/handler`, `talonsearch/native` + static `"bun"` export) |
@@ -28,11 +29,15 @@ Each immutable segment directory holds mmap-backed files read without copying in
 - **`postings.bin` & `title_postings.bin`:** 128-doc blocks with varint-delta block headers, adaptive PFOR-BP128 doc deltas and flipped mixed TFs with SIMD prefix-sum decoding, and stride-32 skip tables storing per-stride `max_qtf` and title/code bitmasks. Documents are clustered at build time by `(tenant_id, status, year DESC, id)` so common multi-tenant ACL filters collapse to contiguous doc-ID ranges.
 - **`positions.bin` & `title_positions.bin`:** Zero-Zstd adaptive PFOR-BP128 unshifted positions with all-single-position and sparse/bitmap tags for fast phrase and proximity checks.
 - **`docids.bin` & `ext_id_perm.bin`:** Flat 4 B/doc `O(1)` internal-to-external ID lookup plus a mmap-backed sorted external-ID permutation for `O(log N)` point lookups (`getDoc`, updates, deletes) without loading into heap RAM.
-- **`docstore.bin`, `docstore.idx`, `docstore.dict`:** Columnar Zstd level-9 docstore in configurable `4 | 8 | 16`-doc blocks (default `8`) with a shared wave-trained dictionary (`docstore.dict`, loaded lazily on first doc fetch/snippet) and zero-alloc mmap block index (`docstore.idx`).
+- **`docstore.bin`, `docstore.idx`, `docstore.dict`:** Columnar Zstd level-9 docstore in configurable `4 | 8 | 16`-doc blocks (default `8`) with a shared wave-trained dictionary (`docstore.dict`, loaded lazily on first doc fetch/snippet) and zero-alloc mmap block index (`docstore.idx`). Blocks with string IDs or stored fields append two columns, `key` and `extra` (a JSON object); other indexes are byte-identical to before.
 - **`roaring.bin`:** Zstd-compressed Roaring bitmaps for `tenant_id`, `status`, `category`, and `year`, mmap'd and decoded lazily on first filtered, faceted, or year-sorted query.
 - **`infix.zst`:** Front-coded surface forms + delta-varint 2/3-gram title/code postings, decoded lazily on first infix or fuzzy query, plus an on-demand in-memory block-level 3-gram index for full-body infix queries.
 
 ## Write path, LSM tiers, and `state.shm`
+
+- **Field mapping:** `mapping.rs` is the one translator between a caller's names and the engine's. HTTP, the C ABI, the command and database sync all use it. A string ID is stored under its XXH64 hash with the original kept beside it, and a write whose hash belongs to a different ID is refused.
+- **Choosing a path:** batches of 4,096 or more documents become a segment directly; smaller ones go through the WAL. Segments merge once 12 have built up.
+- **Sync:** the engine records the IDs a sync sends, plus any others written meanwhile, and deletes the rest on commit.
 
 - **Single-writer OS lock:** Opening a writable `TalonEngine` acquires an exclusive non-blocking flock on `writer.lock`.
 - **Live L0 WAL + auto-flush:** Writes append to `l0.wal` and update the in-memory `L0Memtable` (immediately searchable with global cross-segment IDF and proximity parity). L0 auto-flushes to a new immutable sorted segment at `65,536` live docs or `64 MiB` WAL in `O(N_L0)` time.

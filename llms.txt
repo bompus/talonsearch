@@ -5,14 +5,26 @@
 ## Entrypoints (npm package `talonsearch`, zero dependencies)
 - `talonsearch` (`TalonHttpClient`, `TalonHttpError`): universal HTTP/UDS `fetch` client for `talonsearchd`. Works on Node >=22.12, Bun, Deno, Workers, browsers (`unix` socket option requires Bun or a custom `fetch`).
 - `talonsearch/handler` (`createTalonHandler`, `createTalonNodeHandler`): Web Fetch handler (Hono, Elysia, `Bun.serve`, Deno, Workers, Next.js, SvelteKit, Remix, Astro, Nitro) and Node `(req, res)` wrapper (Express, Fastify, Koa, `node:http`) with server-side `authorize(req, ctx)` ACL injection.
-- `talonsearch/native` (`TalonNativeIndex`): in-process native client working on **both Bun (`bun:ffi`) and Node.js (zero-dep Node-API `process.dlopen`)** using the same `@talonsearch/<os>-<arch>` shared library. Supports `openOrCreate`, `createEmpty`, `buildAndOpen`, `open`, `openReadOnlyLive` (`state.shm` atomic generation check alongside `talonsearchd` or `talonsearch-pg-cdc`), `search`, `searchStructured`, `msearch`, `getDoc`, `getDocs`, `upsertBatch`, `ingestSegment`, `delete`, `deleteBatch`, `flush`, `compact`, and `stats`. Implements `[Symbol.dispose]()`.
+- `talonsearch/native` (`TalonNativeIndex`): in-process native client working on **both Bun (`bun:ffi`) and Node.js (zero-dep Node-API `process.dlopen`)** using the same `@talonsearch/<os>-<arch>` shared library. Supports `openOrCreate`, `createEmpty`, `buildAndOpen`, `open`, `openReadOnlyLive` (`state.shm` atomic generation check alongside `talonsearchd` or `talonsearch-pg-cdc`), `search`, `searchStructured`, `msearch`, `getDoc`, `getDocs`, `upsert`, `update`, `sync`, `delete`, `fromConfig`, `ingestSegment`, `flush`, `compact`, and `stats`. Implements `[Symbol.dispose]()`.
 - **Other zero-dependency language clients** (all reusing `libtalonsearch_ffi` C-ABI and/or `talonsearchd` HTTP/UDS):
   - `packages/php` (`TalonSearch\TalonHttpClient` over `ext-curl` TCP/UDS + `TalonSearch\TalonNativeIndex` over `ext-ffi` with `openReadOnlyLive` `state.shm` sync).
   - `packages/python` (`talonsearch.TalonHttpClient` over stdlib TCP/UDS + `talonsearch.TalonNativeIndex` over `ctypes` with `open_read_only_live` `state.shm` sync).
   - `packages/go` (`github.com/bompus/talonsearch/packages/go`, zero-dep pure-Go `net/http` TCP/`WithUnixSocket` client + runtime-`dlopen` `NativeIndex` `OpenReadOnlyLive` `state.shm` reader).
 
-## Fixed Document Schema (`DocInput`)
-Every document uses these 8 fields (`id` required `u64`; all other fields optional and accept `null`; unknown fields are rejected with `400` / deserialization error):
+## Writing Documents (same verbs in every client, HTTP and native)
+- `upsert(docs)` replaces whole documents. **Use `update(id, changes)` to change some fields**; a partial `upsert` clears the rest.
+- `sync(docs, { filter?, allowEmpty? })` makes the index match exactly and returns `{ written, unchanged, deleted }`. Do not hand-write stale-ID deletion.
+- `delete(idOrIds)`. Pass lists or iterables; clients batch, and the engine picks the write path.
+- HTTP: `POST` (upsert), `PATCH` (update), `PUT` (replace all) on `/indexes/:name/documents`; sync sessions at `/indexes/:name/sync`.
+
+## Your Field Names
+Index schema settings: `"fields": {"title": "name", "body": ["summary", "notes"], "tenant_id": "account_id"}`, `"stored": ["price"]` (returned, not searched), `"id_type": "string"` (UUIDs), `"unknown_fields": "error" | "ignore" | "store"`. Filters, `@name` queries and returned docs then use your names. Filter forms: value, array, `{"not": ...}`, `{"min": .., "max": ..}` (year).
+
+## `talonsearch.json` + `talonsearch` CLI
+`{"data_dir", "http", "http_unix", "cors_origin", "indexes": {"<name>": {<schema settings>, "source": {"url": "$DATABASE_URL", "table" | "query", "every"?, "soft_delete"?, "slot"?, "publication"?}}}}`. Commands: `init [--url]`, `check`, `import <index> <file> [--replace]`, `sync [--rebuild]`, `serve`, `search`. JSON on stdout, messages on stderr, exit 1 on failure. `table` follows changes live; `query` or `every` polls.
+
+## Engine Fields (`DocInput`)
+Without `fields`, documents use these names (`id` required; all others optional and accept `null`; unknown fields are rejected with `400`):
 ```json
 {
   "id": 1001,
@@ -107,7 +119,7 @@ talonsearchd --data-dir ./data --http 127.0.0.1:7700 --http-unix /tmp/talonsearc
 # Co-located HTTP reader alongside talonsearch-pg-cdc (no writer.lock conflict):
 talonsearchd --data-dir ./data --http 127.0.0.1:7700 --read-only-live
 ```
-Routes: `GET /`, `GET /health`, `GET /indexes`, `POST|DELETE /indexes/:name`, `GET /indexes/:name/stats`, `GET|POST /indexes/:name/search`, `POST /indexes/:name/msearch` (max 128 items, parallelized via Rayon when `>= 4`), `POST /indexes/:name/documents` (append `?mode=segment` for direct immutable segment ingest), `POST /indexes/:name/documents/get` (batch `{ "ids": [...] }`), `DELETE /indexes/:name/documents` (batch `{ "ids": [...] }`), `GET|DELETE /indexes/:name/documents/:id`, `POST /indexes/:name/flush` (optional `{ "threads": N }`), `POST /indexes/:name/compact` (optional `{ "threads": N }`).
+Routes: `GET /`, `GET /health`, `GET /indexes`, `POST|DELETE /indexes/:name`, `GET /indexes/:name/stats`, `GET|POST /indexes/:name/search`, `POST /indexes/:name/msearch` (max 128 items, parallelized via Rayon when `>= 4`), `POST|PATCH|PUT /indexes/:name/documents`, `PATCH /indexes/:name/documents/:id`, `POST /indexes/:name/sync`, `POST|DELETE /indexes/:name/sync/:id`, `POST /indexes/:name/sync/:id/commit`, `POST /indexes/:name/documents/get` (batch `{ "ids": [...] }`), `DELETE /indexes/:name/documents` (batch `{ "ids": [...] }`), `GET|DELETE /indexes/:name/documents/:id`, `POST /indexes/:name/flush` (optional `{ "threads": N }`), `POST /indexes/:name/compact` (optional `{ "threads": N }`).
 All error JSON responses include `{"ok":false,"code":"<machine_code>","error":"<message>"}`.
 
 ## Limits, Durability & Semantics
@@ -130,7 +142,7 @@ All error JSON responses include `{"ok":false,"code":"<machine_code>","error":"<
 - `POST /indexes/:name` with `jsonl_path` requires starting `talonsearchd` with `--allow-local-import`; recreating an existing index returns `409 Conflict`.
 - Unknown filter keys, unknown POST search keys, and unknown GET query parameters return `400 Bad Request` (fail-closed) instead of silently running unfiltered.
 - Contiguous-range ACL pushdown depends on the segment clustering prefix `(tenant_id, status, year DESC, id)`; filters off that prefix automatically use cached Roaring bitmaps with conjunction pushdown (and pure exclusions fold zero-copy into segment tombstones).
-- PostgreSQL CDC requires `wal_level = logical`, `CREATE PUBLICATION`, `REPLICATION` role, and unsigned integer PKs (`u64`); MySQL/MariaDB CDC requires `binlog_format = ROW`, `binlog_row_image = FULL`, and `REPLICATION SLAVE, REPLICATION CLIENT, SELECT`. Use `--sslrootcert` or `--sslmode no-verify` for self-signed certs. Run `talonsearchd --read-only-live` or `openReadOnlyLive` to read a CDC-owned index.
+- PostgreSQL CDC requires `wal_level = logical`, `CREATE PUBLICATION`, `REPLICATION` role, and integer PKs (or text PKs with `id_type: "string"`); MySQL/MariaDB CDC requires `binlog_format = ROW`, `binlog_row_image = FULL`, and `REPLICATION SLAVE, REPLICATION CLIENT, SELECT`. Use `--sslrootcert` or `--sslmode no-verify` for self-signed certs. Run `talonsearchd --read-only-live` or `openReadOnlyLive` to read a CDC-owned index.
 
 ## Full Docs
 - [README.md](README.md) — overview, quick start, and headline benchmarks

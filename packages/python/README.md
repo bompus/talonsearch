@@ -21,3 +21,16 @@ with TalonHttpClient("http://127.0.0.1:7700") as client:
     client.upsert("articles", [{"id": 1, "title": "Paid Family Leave", "body": "..."}])
     hits = client.search("articles", '"paid family leave"', highlight_body=True)
 ```
+
+## Adding and changing documents
+
+Both clients have the same calls. The HTTP client takes the index name first.
+
+```python
+client.upsert("products", rows)            # one dict, a list, or a generator
+client.update("products", 1, {"price": 9})  # only the price changes
+client.sync("products", all_rows)          # the index now matches exactly
+client.delete("products", [4, 5])
+```
+
+Create the index with [`fields`](https://github.com/bompus/talonsearch/blob/main/docs/guide.md#your-fields) to use your own field names.

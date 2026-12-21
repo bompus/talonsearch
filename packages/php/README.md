@@ -38,3 +38,16 @@ $res = $idx->search('family | leave', ['limit' => 20, 'filter' => ['tenant_id' =
 $doc = $idx->getDoc(1);
 $idx->close();
 ```
+
+## Adding and changing documents
+
+Both clients have the same calls. The HTTP client takes the index name first.
+
+```php
+$client->upsert('products', $rows);               // one document, a list, or a generator
+$client->update('products', 1, ['price' => 9]);   // only the price changes
+$client->sync('products', $allRows);              // the index now matches exactly
+$client->delete('products', [4, 5]);
+```
+
+Create the index with [`fields`](https://github.com/bompus/talonsearch/blob/main/docs/guide.md#your-fields) to use your own field names. Without Composer, load every file in `src/`.

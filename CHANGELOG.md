@@ -2,6 +2,29 @@
 
 All notable changes to TalonSearch are documented in this file.
 
+## Unreleased
+
+### Added
+
+- Index settings `fields`, `stored`, `id_type` and `unknown_fields`: map your own field names, keep and return extra fields, and use UUIDs or other text IDs. Searches, filters and results use your names in every client. Existing indexes need no rebuild.
+- `update` changes only the fields you send, and `sync` makes an index match its source, over HTTP (`PATCH`, `PUT` and `/sync` routes) and in process, in TypeScript, Python, PHP and Go.
+- `talonsearch.json` and the `talonsearch` command (`init`, `check`, `import`, `sync`, `serve`, `search`). `serve` fills indexes from PostgreSQL, MySQL or MariaDB, follows their changes or re-runs a query on a timer, and serves HTTP from one process.
+- `client.index(name)` in TypeScript, and `fromConfig` in every client to open an index from `talonsearch.json`.
+- `filterFields` in `talonsearch/handler`, to let callers filter on your own field names.
+- The database sync programs accept text primary keys, joined columns and stored columns, and rows whose soft-delete column holds a timestamp.
+
+### Changed
+
+- `upsert` and `delete` take one document or many in every client and return a count. They replace `upsertBatch`, `deleteBatch`, `upsert_batch`, `delete_batch`, `UpsertBatch` and `DeleteBatch`. Go's `Upsert` and `Delete` accept your own structs and string IDs.
+- `upsert` picks the write path from the batch size, so callers no longer need `ingestSegment`, `flush` or `compact`.
+- A rejected document is named by position and ID, with the likely field when a name is misspelled.
+- `talonsearch-mysql-cdc` stops on a `tenant_id` or `year` it cannot read instead of indexing 0.
+- PHP installs without Composer must also load `src/JsonBatches.php`.
+
+### Fixed
+
+- `talonsearch-mysql-cdc` indexed `DECIMAL`, binary `JSON`, `TIME` and `TIMESTAMP` columns as unreadable or empty values when a row changed after the first copy.
+
 ## 0.1.0 - 2026-12-21
 
 Initial release.

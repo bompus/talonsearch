@@ -1,6 +1,8 @@
 # TalonSearch Guide
 
-- [Your first index & schema mapping](#your-first-index--schema-mapping)
+- [Your fields](#your-fields)
+- [Adding and changing documents](#adding-and-changing-documents)
+- [`talonsearch.json` and the `talonsearch` command](#talonsearchjson-and-the-talonsearch-command)
 - [Transports & deployment patterns](#transports--deployment-patterns)
 - [Framework handlers](#framework-handlers)
 - [HTTP API (`talonsearchd`)](#http-api-talonsearchd)
@@ -9,24 +11,67 @@
 - [MySQL / MariaDB Binlog v4 CDC](#mysql--mariadb-binlog-v4-cdc-talonsearch-mysql-cdc)
 - [SQLite loadable virtual-table extension](#sqlite-loadable-virtual-table-extension-talonsearch-sqlite)
 
-## Your first index & schema mapping
+## Your fields
 
-Every TalonSearch document uses the same eight fixed fields (`id` is required `u64`; all other fields are optional and accept `null`; unknown JSON keys return an error instead of being dropped silently):
+An index searches three text fields, filters on four, and identifies documents by `id`:
+
+| Engine field | Type                | Role                                                        |
+| ------------ | ------------------- | ----------------------------------------------------------- |
+| `id`         | integer or string   | Required and unique. Strings need `"id_type": "string"`     |
+| `title`      | text                | Searched, counts most (`3.0×`)                              |
+| `code`       | text                | Searched (`2.5×`): a SKU, slug or email                     |
+| `body`       | text                | Searched (`1.0×`), source of highlighted snippets           |
+| `tenant_id`  | integer, 0 to 2³²−1 | Filter and facet: customer, account or workspace            |
+| `category`   | text                | Filter and facet: record type                               |
+| `status`     | text                | Filter and facet: lifecycle state                           |
+| `year`       | integer or ISO date | Range filter, facet and sort. A date is indexed by its year |
+
+Without a mapping, documents use these names directly, and only `id` is required.
+
+### Mapping your names
+
+`fields` maps your names onto the engine's. Searches, filters and returned documents then use yours:
 
 ```json
 {
-  "id": 1001,
-  "tenant_id": 7,
-  "category": "law",
-  "status": "active",
-  "year": 2026,
-  "code": "LAW-1001",
-  "title": "Paid Family Leave",
-  "body": "Full document body stored for highlighted snippets."
+  "fields": {
+    "id": "uuid",
+    "title": "name",
+    "body": ["summary", "description"],
+    "tenant_id": "account_id",
+    "status": "state",
+    "year": "created_at"
+  },
+  "stored": ["price", "summary", "description"],
+  "id_type": "string"
 }
 ```
 
-**Mapping your own data:** map your primary key to `id` (integer `<= 2^53 - 1` if reading from JS/TS), customer/workspace ID to `tenant_id`, record type to `category`, lifecycle state to `status`, year or numeric bucket to `year`, SKU/slug/identifier to `code`, display name/heading to `title`, and searchable content to `body`. Keep any additional columns (prices, URLs, avatars, JSON blobs) in your primary database and hydrate them by `id`.
+```ts
+products.search("@name mug", { filter: { account_id: 7, state: ["active", "new"] } });
+```
+
+- **Joining fields:** `title`, `code` and `body` accept a list. The joined text is one field for searching. Results return it as `body` unless every part is also in `stored`; then they return the parts.
+- **`stored`:** extra fields, of any JSON type, kept with the document and returned with it. They are not searched or filtered.
+- **`unknown_fields`:** what happens to a field you neither mapped nor stored. `"error"` (the default) rejects the document, `"ignore"` drops the field, `"store"` keeps it.
+- **`id_type: "string"`:** IDs up to 512 bytes. The index keeps a 64-bit hash of each and checks for clashes; two different IDs with the same hash are refused, never mixed up. Sorting by `id_asc` or `id_desc` is not meaningful for these.
+- **Text identifiers for customers:** `tenant_id` holds whole numbers. If your account IDs are text, map them to `category` or `status`.
+- **Loose types:** digit strings are accepted for numbers, and numbers or booleans for text, because database drivers return both.
+
+These settings are fixed when an index is created. Opening it with different ones is an error, so rebuild the index to change them.
+
+### Filtering
+
+Filter with your field name, or with the engine's:
+
+| Filter                                           | Matches                     |
+| ------------------------------------------------ | --------------------------- |
+| `{ "account_id": 7 }`                            | One value                   |
+| `{ "account_id": [7, 8] }`                       | Any of several              |
+| `{ "state": { "not": ["draft", "archived"] } }`  | Anything else               |
+| `{ "created_at": { "min": 2024, "max": 2026 } }` | A range of years, inclusive |
+
+An empty list matches nothing. Setting the same field twice, through its two names, is an error, and so is a `null` value for your own field name, so a missing session value cannot turn into an unfiltered search.
 
 ### `IndexSchema` (`schema.json`)
 
@@ -42,9 +87,103 @@ Every TalonSearch document uses the same eight fixed fields (`id` is required `u
 }
 ```
 
+- `fields`, `stored`, `id_type`, `unknown_fields`: see [Your fields](#your-fields).
 - `"stemmer"`: `"english"` (default), `"none"` (recommended for exact SKU/username/admin indexes), or any of 18 Snowball languages (`arabic`, `danish`, `dutch`, `english`, `finnish`, `french`, `german`, `greek`, `hungarian`, `italian`, `norwegian`, `portuguese`, `romanian`, `russian`, `spanish`, `swedish`, `tamil`, `turkish`).
 - `"min_infix_len"`: `2`, `3`, or `null` to omit 2/3-gram infix tables when `*substring*` search is unused.
 - `"docstore_block_size"`: `4`, `8` (default), or `16` docs per compressed Zstd block to trade snippet/`getDoc` decode latency against disk size.
+
+## Adding and changing documents
+
+| Call                  | HTTP                                         | Notes                                               |
+| --------------------- | -------------------------------------------- | --------------------------------------------------- |
+| `upsert(docs)`        | `POST /indexes/:name/documents`              | Replaces the whole document                         |
+| `update(id, changes)` | `PATCH /indexes/:name/documents/:id`         | Changes only what you send; `null` clears a field   |
+| `update(docs)`        | `PATCH /indexes/:name/documents`             | Each document carries its ID; returns `missing` IDs |
+| `delete(ids)`         | `DELETE /indexes/:name/documents`            | Ignores IDs that are not stored                     |
+| `sync(docs)`          | `PUT /indexes/:name/documents`, or a session | Afterwards the index holds exactly these documents  |
+
+- **Many documents:** pass a list or anything you can loop over, such as a generator over a database cursor. TypeScript over HTTP also takes async iterables; Go takes slices, and `BeginSync` for streaming. Large inputs are sent in batches. Each batch is written completely or not at all.
+- **You don't choose a write path:** small batches go through the write-ahead log and large ones become an index segment directly. `flush`, `compact` and `ingestSegment` exist for benchmarks and special cases.
+- **Updating a joined field:** to change one part, send every part, or list the parts in `stored` so the engine can rebuild the text.
+
+### Making an index match its source
+
+```ts
+const report = await products.sync(allRows()); // { written: 12, unchanged: 48210, deleted: 3 }
+```
+
+- Unchanged documents are skipped, so running it often is cheap.
+- Nothing is deleted until every document has arrived. If the source fails partway, the old documents stay.
+- An empty source is refused unless you pass `allowEmpty`, because it usually means a broken query.
+- `filter` limits what may be deleted: `sync(rows, { filter: { account_id: 7 } })` replaces one customer's documents. Every document sent must match the filter.
+- Documents that something else writes during a sync are kept.
+
+Over plain HTTP, small sets fit in one `PUT` (up to 64 MiB). For more, open a session: `POST /indexes/:name/sync`, then `POST /indexes/:name/sync/:id` for each batch, then `POST /indexes/:name/sync/:id/commit`. An index has one open session; starting another replaces it.
+
+## `talonsearch.json` and the `talonsearch` command
+
+One file describes every index, and each client can open it too.
+
+```json
+{
+  "data_dir": "./talonsearch-data",
+  "http": "127.0.0.1:7700",
+  "indexes": {
+    "products": {
+      "fields": { "title": "name", "body": ["summary", "description"] },
+      "stored": ["price"],
+      "source": { "url": "$DATABASE_URL", "table": "products", "soft_delete": "deleted_at" }
+    },
+    "orders": {
+      "fields": { "title": "customer_name", "code": "reference" },
+      "source": {
+        "url": "$DATABASE_URL",
+        "query": "SELECT o.id, o.reference, c.name AS customer_name FROM orders o JOIN customers c ON c.id = o.customer_id",
+        "every": "5m"
+      }
+    }
+  }
+}
+```
+
+| Command                              | What it does                                                                         |
+| ------------------------------------ | ------------------------------------------------------------------------------------ |
+| `talonsearch init [table...]`        | Drafts the file, from the database in `--url` or `$DATABASE_URL` when there is one   |
+| `talonsearch check [index...]`       | Shows three rows from each source as they would be indexed. Writes nothing           |
+| `talonsearch import <index> <file>`  | Loads `.jsonl`, `.json` or `.csv`. `--replace` also deletes documents the file lacks |
+| `talonsearch sync [index...]`        | Makes indexes match their sources once. `--rebuild` applies changed settings         |
+| `talonsearch serve`                  | Creates the indexes, keeps sources in sync, and serves HTTP                          |
+| `talonsearch search <index> <query>` | Runs one search                                                                      |
+
+Results are JSON on stdout and messages go to stderr. A command that fails exits with status 1.
+
+**Settings:** `data_dir` (relative to the file), `http` (`"none"` for no TCP), `http_unix`, `cors_origin` and `indexes`. Each index takes any [schema setting](#indexschema-schemajson) and an optional `source`. A value starting with `$` is read from the environment, so passwords stay out of the file.
+
+**Sources:**
+
+| Setting               | Meaning                                                                                      |
+| --------------------- | -------------------------------------------------------------------------------------------- |
+| `url`                 | `postgres://`, `mysql://` or `mariadb://`                                                    |
+| `table`               | Follows the table: each commit reaches the index as it happens                               |
+| `query`               | Any `SELECT`, for joins and computed columns. Run again every 15 minutes, or as `every` says |
+| `every`               | `30s`, `15m`, `6h` or `1d`. With `table`, re-reads it on a timer instead of following it     |
+| `soft_delete`         | A column marking deleted rows: any value except NULL, `0` and `false`                        |
+| `slot`, `publication` | PostgreSQL names to use, both `talonsearch` by default. Give each server its own `slot`      |
+
+Following a table needs logical replication. On PostgreSQL that is `wal_level = logical` and a role with `REPLICATION`; `serve` creates the slot and the publication. A slot makes PostgreSQL keep changes until they are read, so drop it (`SELECT pg_drop_replication_slot('talonsearch')`) if you stop using it. On MySQL and MariaDB it is `binlog_format = ROW`, `binlog_row_image = FULL`, and `REPLICATION SLAVE` and `REPLICATION CLIENT` rights. With neither, set `every`.
+
+`serve` refuses HTTP writes to an index that has a `source`, because the database would overwrite them. If a source it follows fails for good, `serve` exits with an error instead of serving old results; run it under a supervisor that restarts it. A timed source that fails keeps its last good copy and tries again.
+
+**Opening an index from the file in your process:**
+
+| Language   | Call                                                         |
+| ---------- | ------------------------------------------------------------ |
+| TypeScript | `TalonNativeIndex.fromConfig("products")`                    |
+| Python     | `TalonNativeIndex.from_config("products")`                   |
+| PHP        | `TalonNativeIndex::fromConfig('products')`                   |
+| Go         | `talonsearch.OpenFromConfig("products", "talonsearch.json")` |
+
+One process writes to an index at a time. Beside a running `serve`, open it read-only (`readOnly: true`, `read_only=True`, or Go's `OpenReadOnlyFromConfig`).
 
 ## Transports & deployment patterns
 
@@ -55,7 +194,8 @@ TalonSearch exposes one consistent typed API across three TypeScript entrypoints
 2. **Framework HTTP Handlers (`talonsearch/handler`, zero deps):**
    - `createTalonHandler(backend, opts?)` → standard Web Fetch `(req: Request) => Promise<Response>` for Hono, Elysia, `Bun.serve`, Deno, Workers, Next.js App Router, SvelteKit, Remix / React Router, Astro, and Nitro.
    - `createTalonNodeHandler(backend, opts?)` → Node `(req, res)` wrapper for Express, Fastify, Koa, and `node:http`.
-   - Both accept either a `TalonNativeIndex` or `{ client: TalonHttpClient, index: "articles" }` and support an `authorize(req, ctx)` hook that injects/overrides server-side ACL filters (e.g. `tenant_id`).
+   - Callers can filter on the engine's field names. List your own in `filterFields` to allow them too.
+   - Both accept either a `TalonNativeIndex` or `{ client: TalonHttpClient, index: "articles" }` and support an `authorize(req, ctx)` hook that injects/overrides server-side ACL filters (e.g. `tenant_id`, or your own field name).
 3. **Embedded & Hybrid Live Reader (`talonsearch/native`, Bun + Node.js):**
    Uses a static `"bun"` export condition (`bun:ffi`, zero dynamic `require()` so Bun `--compile --trim` bundles cleanly) on Bun and zero-dependency Node-API (`process.dlopen`) on Node.js. Standard queries (`limit <= 256`, `offset === 0`, no facets/snippets/`include_docs`) run over the zero-JSON binary fast path (`talon_search_fast`). Use `TalonNativeIndex.openReadOnlyLive("./data/articles")` alongside a single writer (`talonsearchd` or CDC, enforced by `writer.lock`) for atomic `state.shm` live sync with zero sockets.
 
@@ -128,11 +268,18 @@ talonsearchd \
 | `GET /indexes/:name/search?q=...&limit=20` | Query-string search (`offset`, `tenant_id`, `status`, `category`, `year_min`, `year_max`, `sort_by`, `exact_total`, `facets`, `proximity`, `highlight_body`, `highlight_pre`, `highlight_post`, `snippet_chars`, `include_docs`, `explain`, `w_title`, `w_code`, `w_body`)                                                     |
 | `POST /indexes/:name/search`               | JSON search (`{ "q": "..." }` or structured `{ "query": { "kind": "..." } }`, supports `filter`, `exclude_terms`, `field_weights`, `sort_by`, `limit`, `offset`, `need_exact_total`, `need_facets`, `enable_proximity_boost`, `include_docs`, `highlight_body`, `highlight_pre`, `highlight_post`, `snippet_chars`, `explain`) |
 | `POST /indexes/:name/msearch`              | Batch up to 128 searches in one round-trip (`{ "requests": [...] }` or bare JSON array; parallelized via Rayon when `>= 4`)                                                                                                                                                                                                    |
-| `POST /indexes/:name/documents`            | Upsert single JSON object, JSON array, or NDJSON batch (`?mode=segment` builds and commits an immutable segment directly)                                                                                                                                                                                                      |
+| `POST /indexes/:name/documents`            | Add or replace: one JSON object, a JSON array, or NDJSON                                                                                                                                                                                                                                                                       |
+| `PATCH /indexes/:name/documents`           | Change only the fields sent, for one or many documents. Returns `missing` IDs                                                                                                                                                                                                                                                  |
+| `PATCH /indexes/:name/documents/:id`       | The same for one document (`404` if missing)                                                                                                                                                                                                                                                                                   |
+| `PUT /indexes/:name/documents`             | Make the index hold exactly these documents (`?allow_empty=true` to clear it)                                                                                                                                                                                                                                                  |
+| `POST /indexes/:name/sync`                 | Start a sync session (optional `{ "filter": {...} }`); returns `sync_id`                                                                                                                                                                                                                                                       |
+| `POST /indexes/:name/sync/:id`             | Send a batch of documents to the session                                                                                                                                                                                                                                                                                       |
+| `POST /indexes/:name/sync/:id/commit`      | Delete what was not sent and finish (optional `{ "allow_empty": true }`)                                                                                                                                                                                                                                                       |
+| `DELETE /indexes/:name/sync/:id`           | Abandon the session; nothing is deleted                                                                                                                                                                                                                                                                                        |
 | `POST /indexes/:name/documents/get`        | Batch fetch stored documents (`{ "ids": [1, 2] }` or bare array)                                                                                                                                                                                                                                                               |
 | `DELETE /indexes/:name/documents`          | Batch delete documents by ID (`{ "ids": [1, 2] }` or bare array)                                                                                                                                                                                                                                                               |
-| `GET /indexes/:name/documents/:id`         | Fetch a single stored document by unsigned 64-bit `id` (`404` if missing or deleted)                                                                                                                                                                                                                                           |
-| `DELETE /indexes/:name/documents/:id`      | Delete document by unsigned 64-bit `id`                                                                                                                                                                                                                                                                                        |
+| `GET /indexes/:name/documents/:id`         | Fetch one stored document by ID (`404` if missing or deleted)                                                                                                                                                                                                                                                                  |
+| `DELETE /indexes/:name/documents/:id`      | Delete one document by ID                                                                                                                                                                                                                                                                                                      |
 | `POST /indexes/:name/flush`                | Flush L0 memtable into a new immutable sorted segment in `O(N_L0)` time (optional `{ "threads": N }`)                                                                                                                                                                                                                          |
 | `POST /indexes/:name/compact`              | Compact all segments + L0 WAL into wave-bounded segments (one segment up to `400,000` docs, multiple `400,000`-doc waves above that; optional `{ "threads": N }`)                                                                                                                                                              |
 
@@ -170,13 +317,15 @@ Structured JSON (`query.kind` is lowercase `"terms" | "phrase" | "prefix" | "inf
 
 ## PostgreSQL `pgoutput` logical-replication CDC
 
+`talonsearch serve` with a `source` is the simpler way to do this. Use the separate program when replication runs in its own process or needs a pre-created or failover slot.
+
 `talonsearch-pg-cdc` speaks PostgreSQL v3 logical replication (`pgoutput` v1, `SCRAM-SHA-256`, `rustls` TLS) with zero database driver dependencies, per-transaction batching, and `UnchangedToast` preservation.
 
-Prerequisites: `wal_level = logical`, a `REPLICATION` role with `SELECT` on the mapped table(s), `CREATE PUBLICATION <pub> FOR TABLE <schema.table>`, and an unsigned integer (`BIGINT`/`INT >= 0`) primary key unique per target index (UUID/string PKs and automatic `TRUNCATE` mirroring are not supported; unparseable `tenant_id`/`year` columns and unrecoverable `UnchangedToast` columns fail loudly).
+Prerequisites: `wal_level = logical`, a `REPLICATION` role with `SELECT` on the mapped table(s), `CREATE PUBLICATION <pub> FOR TABLE <schema.table>`, and a primary key unique per target index (integers, or any text type on an index with `"id_type": "string"`; `TRUNCATE` is not mirrored; unparseable `tenant_id`/`year` columns and unrecoverable `UnchangedToast` columns fail loudly).
 
 `--sslmode require` enforces TLS certificate verification via `rustls` (pass `--sslrootcert <ca.pem>` for custom CAs or `--sslmode no-verify` for self-signed dev servers). Worker threads default to `min(vCPUs, 2)` with `mimalloc` arena purging after backfill/compaction to keep steady RSS low; pass `--threads N` to scale backfill faster. To serve a CDC-owned index over HTTP, run `talonsearchd --read-only-live` or use `openReadOnlyLive` in-process.
 
-Example `mapping.json` (single object or array; optional per-table `index_dir`, `index_schema`, `backfill_where`, `soft_delete_col`/`soft_delete_value`):
+Example `mapping.json` (single object or array; leave out every `*_col` to use the `fields` and `stored` of `index_schema` instead; optional per-table `index_dir`, `index_schema`, `backfill_where`, `soft_delete_col`/`soft_delete_value`):
 
 ```json
 {
@@ -204,6 +353,8 @@ Example `mapping.json` (single object or array; optional per-table `index_dir`, 
 
 ## MySQL / MariaDB Binlog v4 CDC (`talonsearch-mysql-cdc`)
 
+Like the PostgreSQL program above, this is what `talonsearch serve` does for you, as a separate process with the same `mapping.json`.
+
 `talonsearch-mysql-cdc` streams MySQL 5.7/8.x and MariaDB 10.x/11.x row-based binlogs (`binlog_format = ROW`, `binlog_row_image = FULL`) in pure Rust with `mysql_native_password` + `caching_sha2_password` auth, `rustls` TLS, automatic `INFORMATION_SCHEMA` column and `ENUM` label introspection, consistent-snapshot `--backfill`, per-table `index_dir` isolation, soft-delete rules, bounded reconnect backoff, `min(vCPUs, 2)` default threads, and WAL-synced `binlog.checkpoint` resume (`MYSQL_URL` and `MYSQL_*` env vars supported):
 
 ```bash
@@ -216,6 +367,8 @@ Example `mapping.json` (single object or array; optional per-table `index_dir`, 
 ## SQLite loadable virtual-table extension (`talonsearch-sqlite`)
 
 `libtalonsearch_sqlite.{so,dylib,dll}` embeds TalonSearch directly inside SQLite (`sqlite3`, Python `sqlite3`, `bun:sqlite`) with zero runtime dependencies. Supports FTS5-style `WHERE <table> MATCH '...'`, `score`, lazy `snippet`, pushed-down Roaring filters (`tenant_id`, `category`, `status`, `year`, `filter` JSON, `sort_by`), `rowid` point lookups, two-phase transactional `INSERT`/`UPDATE`/`DELETE`, relational `JOIN`s, `talonsearch_version()`, and `mode='ro_live'` `state.shm` sync alongside a writer:
+
+It works on any index with integer IDs. An index that maps its own field names is read-only here and shows the engine's names.
 
 ```sql
 .load ./target/release/libtalonsearch_sqlite
