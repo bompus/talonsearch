@@ -143,9 +143,11 @@ export function encodeCStringInto(input: string, scratch: Uint8Array): Uint8Arra
 export class TalonNativeIndexBase<D extends object = DocInput, Id extends DocId = number> {
   private readonly backend: NativeBackend;
   private handle: unknown;
-  private readonly fastIds = new BigUint64Array(FAST_MAX_LIMIT);
-  private readonly fastScores = new Float32Array(FAST_MAX_LIMIT);
-  private readonly fastTotal = new BigUint64Array(1);
+  // Over their own ArrayBuffers, because the engine keeps their addresses and Bun may otherwise
+  // move the memory of a small typed array.
+  private readonly fastIds = new BigUint64Array(new ArrayBuffer(FAST_MAX_LIMIT * 8));
+  private readonly fastScores = new Float32Array(new ArrayBuffer(FAST_MAX_LIMIT * 4));
+  private readonly fastTotal = new BigUint64Array(new ArrayBuffer(8));
   private fastSearch: FastSearchInvoker | null;
   /** The binary fast path returns integer IDs, so string-ID indexes always use JSON. */
   private readonly stringIds: boolean;

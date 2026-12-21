@@ -232,9 +232,10 @@ function loadBunBackend(resolvedPath: string): NativeBackend {
       const idsPtr = ptr(outIds);
       const scoresPtr = ptr(outScores);
       const totalPtr = ptr(outTotal);
-      const queryScratch = new Uint8Array(512);
-      const statusScratch = new Uint8Array(128);
-      const categoryScratch = new Uint8Array(128);
+      // Over their own ArrayBuffers so that they never move; see `native-bun.ts`.
+      const queryScratch = new Uint8Array(new ArrayBuffer(512));
+      const statusScratch = new Uint8Array(new ArrayBuffer(128));
+      const categoryScratch = new Uint8Array(new ArrayBuffer(128));
       const queryScratchPtr = ptr(queryScratch);
       const statusScratchPtr = ptr(statusScratch);
       const categoryScratchPtr = ptr(categoryScratch);

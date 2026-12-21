@@ -160,9 +160,11 @@ function loadBunBackend(resolvedPath: string): NativeBackend {
       const idsPtr = ptr(outIds);
       const scoresPtr = ptr(outScores);
       const totalPtr = ptr(outTotal);
-      const queryScratch = new Uint8Array(512);
-      const statusScratch = new Uint8Array(128);
-      const categoryScratch = new Uint8Array(128);
+      // Their addresses are taken once, so they must never move. Bun may move the memory of a small
+      // typed array, but not of one made over its own ArrayBuffer.
+      const queryScratch = new Uint8Array(new ArrayBuffer(512));
+      const statusScratch = new Uint8Array(new ArrayBuffer(128));
+      const categoryScratch = new Uint8Array(new ArrayBuffer(128));
       const queryScratchPtr = ptr(queryScratch);
       const statusScratchPtr = ptr(statusScratch);
       const categoryScratchPtr = ptr(categoryScratch);
