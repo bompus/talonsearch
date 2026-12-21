@@ -457,23 +457,12 @@ fn select_pfor_bits(vals: &[u32; BLOCK_LEN], pfor_header_overhead: usize) -> (u8
     (best_bits, best_pfor, max_bits)
 }
 
-/// Encodes a 128-value slice with PFOR-BP128 using exact varint exception byte accounting.
-fn encode_pfor_chunk(bp: BitPacker4x, vals: &[u32; BLOCK_LEN], out: &mut Vec<u8>) {
-    let (best_bits, use_pfor, max_bits) = select_pfor_bits(vals, 0);
-    if max_bits == 0 {
-        out.push(0);
-        out.push(0);
-        return;
-    }
-    if !use_pfor {
-        out.push(max_bits);
-        out.push(0);
-        let mut cbuf = [0u8; 4 * BLOCK_LEN];
-        let written = bp.compress(vals, &mut cbuf, max_bits);
-        out.extend_from_slice(&cbuf[..written]);
-        return;
-    }
-
+/// Splits a 128-value slice into `best_bits`-wide `lows` and up to `MAX_PFOR_EXC` high-bit exceptions.
+#[inline]
+fn split_pfor_lows_and_excs(
+    vals: &[u32; BLOCK_LEN],
+    best_bits: u8,
+) -> ([u32; BLOCK_LEN], [(u8, u32); MAX_PFOR_EXC], usize) {
     let mask = if best_bits == 32 { u32::MAX } else { (1u32 << best_bits) - 1 };
     let mut lows = [0u32; BLOCK_LEN];
     let mut excs = [(0u8, 0u32); MAX_PFOR_EXC];
@@ -485,11 +474,30 @@ fn encode_pfor_chunk(bp: BitPacker4x, vals: &[u32; BLOCK_LEN], out: &mut Vec<u8>
             n_exc += 1;
         }
     }
+    (lows, excs, n_exc)
+}
 
+/// Encodes a 128-value slice with PFOR-BP128 using exact varint exception byte accounting.
+fn encode_pfor_chunk(bp: BitPacker4x, vals: &[u32; BLOCK_LEN], out: &mut Vec<u8>) {
+    let (best_bits, use_pfor, max_bits) = select_pfor_bits(vals, 0);
+    if max_bits == 0 {
+        out.push(0);
+        out.push(0);
+        return;
+    }
+    let mut cbuf = [0u8; 4 * BLOCK_LEN];
+    if !use_pfor {
+        out.push(max_bits);
+        out.push(0);
+        let written = bp.compress(vals, &mut cbuf, max_bits);
+        out.extend_from_slice(&cbuf[..written]);
+        return;
+    }
+
+    let (lows, excs, n_exc) = split_pfor_lows_and_excs(vals, best_bits);
     out.push(best_bits);
     out.push(n_exc as u8);
     if best_bits > 0 {
-        let mut cbuf = [0u8; 4 * BLOCK_LEN];
         let written = bp.compress(&lows, &mut cbuf, best_bits);
         out.extend_from_slice(&cbuf[..written]);
     }
@@ -516,18 +524,7 @@ fn encode_adaptive_bp128_into(
         return (max_bits, false);
     }
 
-    let mask = if best_bits == 32 { u32::MAX } else { (1u32 << best_bits) - 1 };
-    let mut lows = [0u32; BLOCK_LEN];
-    let mut excs = [(0u8, 0u32); MAX_PFOR_EXC];
-    let mut n_exc = 0usize;
-    for (i, &v) in vals.iter().enumerate() {
-        lows[i] = v & mask;
-        if best_bits < 32 && v > mask {
-            excs[n_exc] = (i as u8, v >> best_bits);
-            n_exc += 1;
-        }
-    }
-
+    let (lows, excs, n_exc) = split_pfor_lows_and_excs(vals, best_bits);
     let hdr_pos = out.len();
     out.push(0); // exc_byte_len placeholder
     out.push(n_exc as u8);
@@ -542,6 +539,31 @@ fn encode_adaptive_bp128_into(
     }
     out[hdr_pos] = (out.len() - exc_start) as u8;
     (best_bits, true)
+}
+
+/// Decodes one PFOR-BP128 128-value chunk (`bits`-wide packed lows + `n_exc` varint high patches)
+/// into `out`, returning the number of bytes consumed from `data`.
+#[inline]
+fn decode_pfor_chunk_into(
+    bp: BitPacker4x,
+    data: &[u8],
+    bits: u8,
+    n_exc: usize,
+    out: &mut [u32; BLOCK_LEN],
+) -> usize {
+    let mut c = if bits == 0 {
+        out.fill(0);
+        0
+    } else {
+        bp.decompress(data, out, bits)
+    };
+    for _ in 0..n_exc {
+        let idx = data[c] as usize;
+        c += 1;
+        let hi = read_varint(data, &mut c);
+        out[idx] |= hi << bits;
+    }
+    c
 }
 
 fn encode_pfor_stream(bp: BitPacker4x, deltas: &[u32], out: &mut Vec<u8>) {
@@ -834,20 +856,7 @@ pub fn decode_block_docs(
         }
     } else if hdr.has_doc_pfor() {
         let n_exc = block_payload[1] as usize;
-        let bits = hdr.doc_bits;
-        let packed_len = usize::from(bits) * 16;
-        if bits == 0 {
-            out_docs.fill(0);
-        } else {
-            bp.decompress(&block_payload[2..], out_docs, bits);
-        }
-        let mut c = 2 + packed_len;
-        for _ in 0..n_exc {
-            let idx = block_payload[c] as usize;
-            c += 1;
-            let hi = read_varint(block_payload, &mut c);
-            out_docs[idx] |= hi << bits;
-        }
+        decode_pfor_chunk_into(bp, &block_payload[2..], hdr.doc_bits, n_exc, out_docs);
         let mut prev = hdr.first_doc;
         out_docs[0] = prev;
         for slot in out_docs.iter_mut().skip(1) {
@@ -888,19 +897,13 @@ pub fn decode_block_tfs(
         let tf_bits = hdr.tf_bits();
         if hdr.has_tf_pfor() {
             let n_exc = block_payload[doc_bytes_len + 2] as usize;
-            let packed_start = doc_bytes_len + 3;
-            if tf_bits == 0 {
-                out_tfs.fill(0);
-            } else {
-                bp.decompress(&block_payload[packed_start..], out_tfs, tf_bits);
-            }
-            let mut c = packed_start + usize::from(tf_bits) * 16;
-            for _ in 0..n_exc {
-                let idx = block_payload[c] as usize;
-                c += 1;
-                let hi = read_varint(block_payload, &mut c);
-                out_tfs[idx] |= hi << tf_bits;
-            }
+            decode_pfor_chunk_into(
+                bp,
+                &block_payload[doc_bytes_len + 3..],
+                tf_bits,
+                n_exc,
+                out_tfs,
+            );
             if has_tc {
                 for slot in out_tfs.iter_mut() {
                     let v = *slot + min_tf;
@@ -1120,28 +1123,10 @@ fn ensure_deltas_decoded(
         let bits = slice[c];
         let n_exc = slice[c + 1] as usize;
         c += 2;
-        if bits == 0 {
-            if n_exc == 0 {
-                cache.deltas.resize(decoded + BLOCK_LEN, 0);
-            } else {
-                tmp.fill(0);
-                for _ in 0..n_exc {
-                    let idx = slice[c] as usize;
-                    c += 1;
-                    let hi = read_varint(slice, &mut c);
-                    tmp[idx] |= hi;
-                }
-                cache.deltas.extend_from_slice(&tmp);
-            }
+        if bits == 0 && n_exc == 0 {
+            cache.deltas.resize(decoded + BLOCK_LEN, 0);
         } else {
-            let consumed = bp.decompress(&slice[c..], &mut tmp, bits);
-            c += consumed;
-            for _ in 0..n_exc {
-                let idx = slice[c] as usize;
-                c += 1;
-                let hi = read_varint(slice, &mut c);
-                tmp[idx] |= hi << bits;
-            }
+            c += decode_pfor_chunk_into(bp, &slice[c..], bits, n_exc, &mut tmp);
             cache.deltas.extend_from_slice(&tmp);
         }
         decoded += BLOCK_LEN;

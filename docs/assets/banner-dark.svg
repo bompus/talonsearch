@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 180" width="880" height="180" role="img" aria-labelledby="t d">
   <title id="t">TalonSearch — Microsecond search in Rust. Tiny on disk. Live from Postgres.</title>
-  <desc id="d">TalonSearch banner showing 2.4 microsecond embedded keyword p50, 0.38 second 200k-doc build, 29.50 MB disk index, 10 of 10 search capabilities, MIT licensed.</desc>
+  <desc id="d">TalonSearch banner showing 2.6 microsecond embedded keyword p50, 0.36 second 200k-doc build, 29.51 MB disk index, 10 of 10 search capabilities, MIT licensed.</desc>
   <rect width="880" height="180" rx="14" fill="#161b22" stroke="#30363d"/>
   <g transform="translate(44,44)">
     <polygon points="0,46 28,6 56,46 28,34" fill="#3fb950"/>
@@ -10,11 +10,11 @@
   <text x="126" y="112" font-family="ui-sans-serif,system-ui,-apple-system,sans-serif" font-size="17" font-weight="500" fill="#9198a1">Microsecond search in Rust. Tiny on disk. Live from Postgres.</text>
   <g font-family="ui-monospace,SFMono-Regular,monospace" font-size="12.5" font-weight="600">
     <rect x="126" y="130" width="168" height="26" rx="6" fill="#0d1117" stroke="#30363d"/>
-    <text x="210" y="147" text-anchor="middle" fill="#3fb950">2.4 µs keyword p50</text>
+    <text x="210" y="147" text-anchor="middle" fill="#3fb950">2.6 µs keyword p50</text>
     <rect x="304" y="130" width="194" height="26" rx="6" fill="#0d1117" stroke="#30363d"/>
-    <text x="401" y="147" text-anchor="middle" fill="#58a6ff">0.38 s build (200k)</text>
+    <text x="401" y="147" text-anchor="middle" fill="#58a6ff">0.36 s build (200k)</text>
     <rect x="508" y="130" width="154" height="26" rx="6" fill="#0d1117" stroke="#30363d"/>
-    <text x="585" y="147" text-anchor="middle" fill="#e6edf3">29.50 MB on disk</text>
+    <text x="585" y="147" text-anchor="middle" fill="#e6edf3">29.51 MB on disk</text>
     <rect x="672" y="130" width="174" height="26" rx="6" fill="#0d1117" stroke="#30363d"/>
     <text x="759" y="147" text-anchor="middle" fill="#9198a1">10/10 features · MIT</text>
   </g>

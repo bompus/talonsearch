@@ -9,7 +9,9 @@ use crate::dict::{pack_gram_key, FrontCodedBlockCache, InfixDict, TermMeta};
 use crate::doc::{
     FacetCounts, FieldMask, FilterSpec, QueryKind, SearchHit, SearchRequest, SearchResponse,
 };
-use crate::memtable::{best_weighted_proximity, has_pair_at_delta, match_exact_phrase, L0Memtable};
+use crate::memtable::{
+    best_weighted_proximity_masked, has_pair_at_delta, match_exact_phrase, L0Memtable,
+};
 use crate::schema::IndexSchema;
 use crate::segment::MmapSegment;
 use bitpacking::{BitPacker, BitPacker4x};
@@ -407,10 +409,30 @@ pub fn build_filter_bitmap<'a>(
                 }
                 year_handled = true;
             }
+            (Some(ymin), Some(ymax)) if ymin > ymax => {
+                return Some(Cow::Owned(RoaringBitmap::new()));
+            }
             (Some(ymin), Some(ymax)) if ymin == ymax => {
                 match seg.years.get(&ymin) {
                     Some(bm) => borrowed.push(bm),
                     None => return Some(Cow::Owned(RoaringBitmap::new())),
+                }
+                year_handled = true;
+            }
+            (Some(ymin), Some(ymax)) => {
+                let lo = seg.years_sorted.partition_point(|&y| y < ymin);
+                let hi = seg.years_sorted.partition_point(|&y| y <= ymax);
+                if lo >= hi {
+                    return Some(Cow::Owned(RoaringBitmap::new()));
+                }
+                if lo > 0 {
+                    borrowed.push(&seg.years_ge[lo]);
+                }
+                if hi < seg.years_sorted.len() {
+                    borrowed.push(&seg.years_le[hi - 1]);
+                }
+                if lo == 0 && hi == seg.years_sorted.len() && borrowed.is_empty() {
+                    return Some(Cow::Borrowed(&seg.years_ge[0]));
                 }
                 year_handled = true;
             }
@@ -1077,12 +1099,14 @@ fn search_l1_metas(
                     if c0.advance_to(bp, doc_id) != doc_id || c1.advance_to(bp, doc_id) != doc_id {
                         continue;
                     }
+                    let q0 = c0.current_packed_tf(bp);
+                    let q1 = c1.current_packed_tf(bp);
+                    let both_title = (q0 & q1 & 2) != 0;
+                    let both_tc = (q0 & q1 & 1) != 0;
                     if kth_base > 0.0 {
-                        let q0 = c0.current_packed_tf(bp);
-                        let q1 = c1.current_packed_tf(bp);
-                        let max_w = if (q0 & q1 & 2) != 0 {
+                        let max_w = if both_title {
                             3.0
-                        } else if (q0 & q1 & 1) != 0 {
+                        } else if both_tc {
                             2.0
                         } else {
                             1.0
@@ -1091,9 +1115,13 @@ fn search_l1_metas(
                             continue;
                         }
                     }
+                    let allowed_fields = u8::from(both_title) | (u8::from(both_tc) << 1) | 0b100;
                     c0.current_positions(bp, &seg.positions_mmap, &mut p0, &mut s0);
                     c1.current_positions(bp, &seg.positions_mmap, &mut p1, &mut s1);
-                    if let Some(wf) = best_weighted_proximity(&[s0.as_slice(), s1.as_slice()]) {
+                    if let Some(wf) = best_weighted_proximity_masked(
+                        &[s0.as_slice(), s1.as_slice()],
+                        allowed_fields,
+                    ) {
                         scored_docs[sd_idx].score += 0.85 * idf_sum * wf;
                     }
                 }
@@ -1120,18 +1148,18 @@ fn search_l1_metas(
                     if !all_have {
                         continue;
                     }
-                    if kth_base > 0.0 {
-                        let mut all_title = true;
-                        let mut all_tc = true;
-                        for c in &mut cursors {
-                            let qtf = c.current_packed_tf(bp);
-                            if (qtf & 2) == 0 {
-                                all_title = false;
-                            }
-                            if (qtf & 1) == 0 {
-                                all_tc = false;
-                            }
+                    let mut all_title = true;
+                    let mut all_tc = true;
+                    for c in &mut cursors {
+                        let qtf = c.current_packed_tf(bp);
+                        if (qtf & 2) == 0 {
+                            all_title = false;
                         }
+                        if (qtf & 1) == 0 {
+                            all_tc = false;
+                        }
+                    }
+                    if kth_base > 0.0 {
                         let max_w = if all_title {
                             3.0
                         } else if all_tc {
@@ -1143,6 +1171,7 @@ fn search_l1_metas(
                             continue;
                         }
                     }
+                    let allowed_fields = u8::from(all_title) | (u8::from(all_tc) << 1) | 0b100;
                     for i in 0..metas.len() {
                         cursors[i].current_positions(
                             bp,
@@ -1155,7 +1184,9 @@ fn search_l1_metas(
                     for i in 0..metas.len() {
                         slices[i] = pos_scratch[i].as_slice();
                     }
-                    if let Some(weighted_factor) = best_weighted_proximity(&slices[..metas.len()]) {
+                    if let Some(weighted_factor) =
+                        best_weighted_proximity_masked(&slices[..metas.len()], allowed_fields)
+                    {
                         scored_docs[sd_idx].score += 0.85 * idf_sum * weighted_factor;
                     }
                 }

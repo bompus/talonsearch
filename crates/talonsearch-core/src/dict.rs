@@ -1,9 +1,10 @@
-use crate::codec::{read_varint, write_varint, COLD_ZSTD_LEVEL};
+use crate::codec::{read_varint, write_varint};
 use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
 use std::cmp::Ordering;
 use std::io::{self, BufReader, Read};
 
 pub const FC_BLOCK: usize = 32;
+const DICT_ZSTD_LEVEL: i32 = 3;
 
 /// Compact on-disk & in-memory term metadata (32 bytes packed, holding contiguous `positions_offset`).
 #[derive(Debug, Clone, Copy)]
@@ -689,7 +690,7 @@ impl TermDict {
         for m in &self.term_metas {
             m.write_to(&mut raw);
         }
-        zstd::encode_all(raw.as_slice(), COLD_ZSTD_LEVEL)
+        zstd::encode_all(raw.as_slice(), DICT_ZSTD_LEVEL)
     }
 
     pub fn deserialize_zstd(bytes: &[u8]) -> io::Result<Self> {
@@ -788,7 +789,7 @@ impl InfixDict {
         }
         raw.extend_from_slice(&(self.gram_postings.len() as u32).to_le_bytes());
         raw.extend_from_slice(&self.gram_postings);
-        zstd::encode_all(raw.as_slice(), COLD_ZSTD_LEVEL)
+        zstd::encode_all(raw.as_slice(), DICT_ZSTD_LEVEL)
     }
 
     pub fn deserialize_zstd(bytes: &[u8]) -> io::Result<Self> {

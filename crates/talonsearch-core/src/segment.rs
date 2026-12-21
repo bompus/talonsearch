@@ -473,7 +473,8 @@ pub fn build_segment_from_jsonl(
     let mut categories_bm: FxHashMap<String, RoaringBitmap> = FxHashMap::default();
     let mut years_bm: FxHashMap<u32, RoaringBitmap> = FxHashMap::default();
     let mut all_surfaces: FxHashMap<String, (String, bool)> =
-        FxHashMap::with_capacity_and_hasher(16_384, FxBuildHasher);
+        FxHashMap::with_capacity_and_hasher(if use_waves { 16_384 } else { 0 }, FxBuildHasher);
+    let mut single_wave_surfaces: Vec<(String, String, bool)> = Vec::new();
 
     let mut dl_title_all: Vec<u16> = Vec::new();
     let mut dl_code_all: Vec<u16> = Vec::new();
@@ -561,12 +562,51 @@ pub fn build_segment_from_jsonl(
             });
         });
 
+        // Parallel surface deduplication: hash-shard across workers when single-wave, avoiding a
+        // 200k-entry serial FxHashMap insert on the main thread.
+        if !use_waves {
+            let num_s = threads.max(1);
+            let mut surf_shards: Vec<Vec<(String, String, bool)>> =
+                (0..num_s).map(|_| Vec::new()).collect();
+            for ch in &mut chunks {
+                for (surf, (lid, in_tc)) in ch.surfaces.drain() {
+                    let h = (FxBuildHasher.hash_one(surf.as_str()) as usize) % num_s;
+                    surf_shards[h].push((surf, ch.local_terms[lid as usize].clone(), in_tc));
+                }
+            }
+            let deduped: Vec<Vec<(String, String, bool)>> = pool.install(|| {
+                surf_shards
+                    .into_par_iter()
+                    .map(|mut items| {
+                        items.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+                        let mut out: Vec<(String, String, bool)> = Vec::with_capacity(items.len());
+                        for (surf, stem, in_tc) in items {
+                            if let Some(last) = out.last_mut() {
+                                if last.0 == surf {
+                                    last.2 |= in_tc;
+                                    continue;
+                                }
+                            }
+                            out.push((surf, stem, in_tc));
+                        }
+                        out
+                    })
+                    .collect()
+            });
+            let total_deduped: usize = deduped.iter().map(Vec::len).sum();
+            single_wave_surfaces.reserve(total_deduped);
+            for shard in deduped {
+                single_wave_surfaces.extend(shard);
+            }
+        }
         for ch in &mut chunks {
-            for (surf, (lid, in_tc)) in ch.surfaces.drain() {
-                all_surfaces
-                    .entry(surf)
-                    .and_modify(|e| e.1 |= in_tc)
-                    .or_insert_with(|| (ch.local_terms[lid as usize].clone(), in_tc));
+            if use_waves {
+                for (surf, (lid, in_tc)) in ch.surfaces.drain() {
+                    all_surfaces
+                        .entry(surf)
+                        .and_modify(|e| e.1 |= in_tc)
+                        .or_insert_with(|| (ch.local_terms[lid as usize].clone(), in_tc));
+                }
             }
             // Stream pre-compressed aligned 16-doc blocks straight to disk (zero extra pass!).
             if docstore_tail.is_empty() && !ch.docstore_blocks.is_empty() {
@@ -679,9 +719,12 @@ pub fn build_segment_from_jsonl(
     drop(dl_code_all);
     drop(dl_body_all);
 
-    let mut sorted_surfaces: Vec<(String, String, bool)> =
-        all_surfaces.into_iter().map(|(surf, (stem, in_tc))| (surf, stem, in_tc)).collect();
-    sorted_surfaces.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    let mut sorted_surfaces: Vec<(String, String, bool)> = if single_wave_surfaces.is_empty() {
+        all_surfaces.into_iter().map(|(surf, (stem, in_tc))| (surf, stem, in_tc)).collect()
+    } else {
+        single_wave_surfaces
+    };
+    pool.install(|| sorted_surfaces.par_sort_unstable_by(|a, b| a.0.cmp(&b.0)));
 
     let (term_dict, infix_dict) = build_dicts(&all_terms, &sorted_surfaces, schema.min_infix_len);
     let (dict_zst, infix_zst) =
@@ -985,7 +1028,7 @@ fn encode_final_sharded(
                 })
                 .collect()
         });
-        return stream_shards_to_disk(shard_results, index_dir);
+        return stream_shards_to_disk(pool, shard_results, index_dir);
     }
 
     let shard_terms = source.collect_sharded_terms(num_shards);
@@ -1061,10 +1104,11 @@ fn encode_final_sharded(
             .collect()
     });
 
-    stream_shards_to_disk(shard_results, index_dir)
+    stream_shards_to_disk(pool, shard_results, index_dir)
 }
 
 fn stream_shards_to_disk(
+    pool: &rayon::ThreadPool,
     shard_results: Vec<ShardResult>,
     index_dir: &Path,
 ) -> io::Result<Vec<(String, TermMeta)>> {
@@ -1074,7 +1118,8 @@ fn stream_shards_to_disk(
         BufWriter::with_capacity(256 * 1024, File::create(index_dir.join("positions.bin"))?);
     let mut p_base = 0u64;
     let mut pos_base = 0u64;
-    let mut all_terms: Vec<(String, TermMeta)> = Vec::new();
+    let total_terms: usize = shard_results.iter().map(|(m, _, _)| m.len()).sum();
+    let mut all_terms: Vec<(String, TermMeta)> = Vec::with_capacity(total_terms);
 
     for (metas, p_bytes, pos_bytes) in shard_results {
         for (term, mut meta) in metas {
@@ -1091,7 +1136,7 @@ fn stream_shards_to_disk(
     }
     postings_writer.flush()?;
     positions_writer.flush()?;
-    all_terms.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    pool.install(|| all_terms.par_sort_unstable_by(|a, b| a.0.cmp(&b.0)));
     Ok(all_terms)
 }
 
@@ -1112,9 +1157,10 @@ fn split_aligned_byte_ranges(
     let mut non_empty = 0usize;
     while pos < total {
         let line_start = pos;
-        while pos < total && data[pos] != b'\n' {
-            pos += 1;
-        }
+        pos = match data[pos..].iter().position(|&b| b == b'\n') {
+            Some(off) => pos + off,
+            None => total,
+        };
         let has_content = pos > line_start && data[line_start..pos].iter().any(|&b| b > b' ');
         if pos < total {
             pos += 1;
@@ -1351,19 +1397,18 @@ fn train_docstore_dict_from_jsonl(data: &[u8]) -> Vec<u8> {
     while next_anchor < len && samples.len() < TARGET_SAMPLES {
         let mut pos = next_anchor;
         if pos > 0 {
-            while pos < len && data[pos] != b'\n' {
-                pos += 1;
-            }
-            if pos < len {
-                pos += 1;
+            if let Some(off) = data[pos..].iter().position(|&b| b == b'\n') {
+                pos += off + 1;
+            } else {
+                pos = len;
             }
         }
         batch.clear();
         while pos < len && batch.len() < DOC_STORE_BLOCK_SIZE {
-            let mut end = pos;
-            while end < len && data[end] != b'\n' {
-                end += 1;
-            }
+            let end = match data[pos..].iter().position(|&b| b == b'\n') {
+                Some(off) => pos + off,
+                None => len,
+            };
             let line = &data[pos..end];
             pos = if end < len { end + 1 } else { len };
             if line.is_empty() {

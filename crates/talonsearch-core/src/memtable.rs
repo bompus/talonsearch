@@ -651,6 +651,15 @@ pub fn has_pair_at_delta(pos_a: &[u32], pos_b: &[u32], delta: i32) -> bool {
 /// Compute the best field-weighted proximity score across title (`3.0x`), code (`2.0x`), and body (`1.0x`),
 /// using zero-allocation direct scanning over `(pos << 2) | field_id` slices.
 pub fn best_weighted_proximity(term_positions: &[&[u32]]) -> Option<f32> {
+    best_weighted_proximity_masked(term_positions, 0b111)
+}
+
+/// Internal field-masked proximity scorer (`bit 0 = title`, `bit 1 = code`, `bit 2 = body`) that
+/// skips fields ruled out by packed-TF flags and exits early on the maximum `3.0` title factor.
+pub fn best_weighted_proximity_masked(
+    term_positions: &[&[u32]],
+    allowed_fields: u8,
+) -> Option<f32> {
     let n = term_positions.len();
     if !(2..=16).contains(&n) {
         return None;
@@ -659,6 +668,9 @@ pub fn best_weighted_proximity(term_positions: &[&[u32]]) -> Option<f32> {
     let mut best_factor = 0.0f32;
 
     for (field_idx, &fw) in field_weights.iter().enumerate() {
+        if (allowed_fields & (1u8 << field_idx)) == 0 || fw <= best_factor {
+            continue;
+        }
         let field = field_idx as u32;
         let mut ptrs = [0usize; 16];
         let mut all_present = true;
@@ -715,6 +727,9 @@ pub fn best_weighted_proximity(term_positions: &[&[u32]]) -> Option<f32> {
             let factor = fw / (1.0 + slop as f32);
             if factor > best_factor {
                 best_factor = factor;
+                if best_factor >= 3.0 {
+                    break;
+                }
             }
         }
     }
