@@ -580,6 +580,7 @@ dependencies = [
 name = "talonsearchd"
 version = "0.1.0"
 dependencies = [
+ "arc-swap",
  "mimalloc",
  "parking_lot",
  "rustc-hash",

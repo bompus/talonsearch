@@ -10,8 +10,8 @@ TalonSearch exposes one consistent typed API across three entrypoints:
    - `createTalonHandler(backend, opts?)` → standard Web Fetch `(req: Request) => Promise<Response>` for Hono, Elysia, `Bun.serve`, Deno, Workers, Next.js App Router, SvelteKit, Remix / React Router, Astro, and Nitro.
    - `createTalonNodeHandler(backend, opts?)` → Node `(req, res)` wrapper for Express, Fastify, Koa, and `node:http`.
    - Both accept either a `TalonNativeIndex` or `{ client: TalonHttpClient, index: "articles" }` and support an `authorize(req, ctx)` hook that injects/overrides server-side ACL filters (e.g. `tenant_id`).
-3. **Embedded & Hybrid Live Reader (`talonsearch/native`, Bun only):**
-   Auto-resolves precompiled `@talonsearch/<os>-<arch>` binaries (or `TALONSEARCH_LIB_PATH` / local `target/release/`) and runs standard queries over the zero-JSON binary fast path (`talon_search_fast`). Use `TalonNativeIndex.openReadOnlyLive("./data/articles")` alongside a single writer (`talonsearchd` or `talonsearch-pg-cdc`) for ~1 ns `state.shm` live sync with zero socket overhead.
+3. **Embedded & Hybrid Live Reader (`talonsearch/native`, Bun + Node.js):**
+   Auto-resolves precompiled `@talonsearch/<os>-<arch>` binaries (or `TALONSEARCH_LIB_PATH` / local `target/release/`) via `bun:ffi` on Bun and zero-dependency Node-API (`process.dlopen`) on Node.js. Standard queries run over the zero-JSON binary fast path (`talon_search_fast`). Use `TalonNativeIndex.openReadOnlyLive("./data/articles")` alongside a single writer (`talonsearchd` or `talonsearch-pg-cdc`) for ~1 ns `state.shm` live sync with zero socket overhead.
 
 ## Framework Handler Examples
 
@@ -67,18 +67,21 @@ talonsearchd \
   --cors-origin https://app.example.com
 ```
 
-| Method & Route                             | Purpose                                                                                                               |
-| ------------------------------------------ | --------------------------------------------------------------------------------------------------------------------- |
-| `GET /health`                              | Version and loaded index list                                                                                         |
-| `GET /indexes`                             | Sorted list of index names                                                                                            |
-| `POST /indexes/:name`                      | Create empty index or build from `jsonl_path` (`409` if exists)                                                       |
-| `DELETE /indexes/:name`                    | Unload and remove an index directory                                                                                  |
-| `GET /indexes/:name/stats`                 | Schema, L1 `SegmentMeta`, and live `l0_docs` count                                                                    |
-| `GET /indexes/:name/search?q=...&limit=20` | Query-string search (`tenant_id`, `status`, `category`, `year_min`, `year_max`, `exact_total`, `facets`, `proximity`) |
-| `POST /indexes/:name/search`               | JSON search (`{ "q": "..." }` or structured `{ "query": { "kind": "..." } }`)                                         |
-| `POST /indexes/:name/documents`            | Upsert single JSON object, JSON array, or NDJSON batch                                                                |
-| `DELETE /indexes/:name/documents/:id`      | Delete document by unsigned 64-bit `id`                                                                               |
-| `POST /indexes/:name/compact`              | Merge L0 WAL + L1 segment into a new generation                                                                       |
+| Method & Route                             | Purpose                                                                                                                                 |
+| ------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------- |
+| `GET /health`                              | Version and loaded index list                                                                                                           |
+| `GET /indexes`                             | Sorted list of index names                                                                                                              |
+| `POST /indexes/:name`                      | Create empty index or build from `jsonl_path` (`409` if exists)                                                                         |
+| `DELETE /indexes/:name`                    | Unload and remove an index directory                                                                                                    |
+| `GET /indexes/:name/stats`                 | Schema, L1 `SegmentMeta`, `segment_count`, and live `l0_docs` count                                                                     |
+| `GET /indexes/:name/search?q=...&limit=20` | Query-string search (`tenant_id`, `status`, `category`, `year_min`, `year_max`, `exact_total`, `facets`, `proximity`, `highlight_body`) |
+| `POST /indexes/:name/search`               | JSON search (`{ "q": "..." }` or structured `{ "query": { "kind": "..." } }`)                                                           |
+| `POST /indexes/:name/msearch`              | Batch multiple searches in one round-trip (`{ "requests": [...] }` or bare JSON array)                                                  |
+| `POST /indexes/:name/documents`            | Upsert single JSON object (compact or pretty-printed), JSON array, or NDJSON batch                                                      |
+| `GET /indexes/:name/documents/:id`         | Fetch a single stored document by unsigned 64-bit `id` (`404` if missing or deleted)                                                    |
+| `DELETE /indexes/:name/documents/:id`      | Delete document by unsigned 64-bit `id`                                                                                                 |
+| `POST /indexes/:name/flush`                | Flush L0 memtable into a new immutable sorted segment in `O(N_L0)` time                                                                 |
+| `POST /indexes/:name/compact`              | Collapse all segments + L0 WAL into one optimal compacted segment                                                                       |
 
 ## Document, Schema & Structured Query JSON
 
@@ -154,12 +157,13 @@ Example `mapping.json`:
 }
 ```
 
-Run with `--create-slot --backfill` on first launch (standard `PGHOST`, `PGPORT`, `PGUSER`, `PGPASSWORD`, `PGDATABASE`, `PGSSLMODE` env vars supported):
+Run with `--create-slot --backfill` on first launch (`DATABASE_URL`, `PGHOST`, `PGPORT`, `PGUSER`, `PGPASSWORD`, `PGDATABASE`, `PGSSLMODE`, and `PGSSLROOTCERT` env vars supported):
 
 ```bash
-PGPASSWORD=... ./target/release/talonsearch-pg-cdc \
-  --host 127.0.0.1 --port 5432 --user cdc_user --database app \
-  --sslmode prefer --slot talon_slot --publication talon_pub \
-  --create-slot --backfill \
+./target/release/talonsearch-pg-cdc \
+  --url "$DATABASE_URL" \
+  --sslmode require --sslrootcert /etc/ssl/certs/rds-ca.pem \
+  --slot talon_slot --publication talon_pub \
+  --create-slot --backfill --compact-every 1000 \
   --index-dir ./data/articles --mapping ./mapping.json
 ```

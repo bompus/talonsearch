@@ -48,7 +48,13 @@ export type FieldMask = "all" | "title_and_code";
 
 /** Tagged structured query discriminated by `kind`. */
 export type QueryKind =
-  | { kind: "terms"; terms: string[]; require_all?: boolean; field_mask?: FieldMask }
+  | {
+      kind: "terms";
+      terms: string[];
+      require_all?: boolean;
+      field_mask?: FieldMask;
+      highlight_body?: boolean;
+    }
   | { kind: "phrase"; terms: string[]; highlight_body?: boolean }
   | { kind: "infix"; needle: string; field_mask?: FieldMask }
   | { kind: "fuzzy"; term: string; max_dist?: number };
@@ -70,6 +76,7 @@ export interface SimpleSearchOptions {
   need_exact_total?: boolean;
   need_facets?: boolean;
   enable_proximity_boost?: boolean;
+  highlight_body?: boolean;
 }
 
 /** Single ranked search result hit. */
@@ -111,4 +118,16 @@ export interface IndexStatsResponse {
   schema: IndexSchema;
   meta: SegmentMeta;
   l0_docs: number;
+  segment_count?: number;
 }
+
+/** Stats returned by `TalonNativeIndex.stats()`. */
+export interface NativeStatsResponse {
+  schema: IndexSchema;
+  meta: SegmentMeta;
+  l0_docs: number;
+  segment_count: number;
+}
+
+/** Single entry in a `POST /indexes/:name/msearch` batch. */
+export type MultiSearchItem = ({ q: string } & SimpleSearchOptions) | SearchRequest;

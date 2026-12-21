@@ -4,7 +4,7 @@ use crate::codec::{
     zstd_decompress_into, EncodeScratch, BLOCK_LEN, COLD_ZSTD_LEVEL,
 };
 use crate::dict::{build_dicts, InfixDict, TermDict, TermMeta};
-use crate::doc::{DocInput, FilterSpec};
+use crate::doc::{deserialize_null_default, DocInput, FilterSpec};
 use crate::schema::IndexSchema;
 use bitpacking::{BitPacker, BitPacker4x};
 use memmap2::{Advice, Mmap};
@@ -95,19 +95,19 @@ impl ChunkPosting {
 #[derive(Deserialize)]
 struct DocInputBorrowed<'a> {
     id: u64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     tenant_id: u32,
-    #[serde(default, borrow)]
+    #[serde(default, borrow, deserialize_with = "deserialize_null_default")]
     category: Cow<'a, str>,
-    #[serde(default, borrow)]
+    #[serde(default, borrow, deserialize_with = "deserialize_null_default")]
     status: Cow<'a, str>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     year: u32,
-    #[serde(default, borrow)]
+    #[serde(default, borrow, deserialize_with = "deserialize_null_default")]
     code: Cow<'a, str>,
-    #[serde(default, borrow)]
+    #[serde(default, borrow, deserialize_with = "deserialize_null_default")]
     title: Cow<'a, str>,
-    #[serde(default, borrow)]
+    #[serde(default, borrow, deserialize_with = "deserialize_null_default")]
     body: Cow<'a, str>,
 }
 
@@ -998,11 +998,11 @@ struct SortLineKey {
 #[derive(Deserialize)]
 struct SortKeyBorrowed<'a> {
     id: u64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     tenant_id: u32,
-    #[serde(default)]
+    #[serde(default, borrow, deserialize_with = "deserialize_null_default")]
     status: Cow<'a, str>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     year: u32,
 }
 
@@ -1138,7 +1138,9 @@ where
 
         let local_doc = doc_ids.len() as u32;
         doc_ids.push(doc.id);
-        tenants.entry(doc.tenant_id).or_default().push(local_doc);
+        if doc.tenant_id != 0 {
+            tenants.entry(doc.tenant_id).or_default().push(local_doc);
+        }
         if !doc.status.is_empty() {
             if let Some(v) = statuses.get_mut(doc.status.as_ref()) {
                 v.push(local_doc);
@@ -1153,7 +1155,9 @@ where
                 categories.insert(doc.category.as_ref().to_owned(), vec![local_doc]);
             }
         }
-        years.entry(doc.year).or_default().push(local_doc);
+        if doc.year != 0 {
+            years.entry(doc.year).or_default().push(local_doc);
+        }
 
         doc_term_entries.clear();
         let mut field_lens = [0u16; 3];

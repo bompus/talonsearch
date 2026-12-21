@@ -110,7 +110,7 @@ pub fn parse_query(input: &str, limit: usize) -> SearchRequest {
     }
 
     SearchRequest {
-        query: QueryKind::Terms { terms, require_all, field_mask },
+        query: QueryKind::Terms { terms, require_all, field_mask, highlight_body: false },
         filter: FilterSpec::default(),
         limit,
         need_exact_total: false,

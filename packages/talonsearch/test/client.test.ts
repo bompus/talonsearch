@@ -130,15 +130,69 @@ describe("talonsearch client transports + hybrid state.shm sync", () => {
       await http.delete("articles", 2);
       expect(liveReader.search("disciplinary").hits.length).toBe(0);
 
-      // 7. Introspection (/stats), GET /search, 409 Conflict on recreate, negative limit clamp!
+      // 7. Introspection (/stats), GET /documents/:id, /msearch, /flush, snippets, pretty JSON, 400/409!
       const stats = await http.stats("articles");
       expect(stats.ok).toBe(true);
       expect(stats.name).toBe("articles");
       expect(stats.meta.doc_count).toBe(1);
+      expect(stats.segment_count).toBe(1);
 
-      const getRes = await fetch(`http://127.0.0.1:${httpPort}/indexes/articles/search?q=family`);
+      const nStats = liveReader.stats();
+      expect(nStats.meta.doc_count).toBe(1);
+      expect(nStats.l0_docs).toBe(0);
+      expect(nStats.segment_count).toBe(1);
+
+      const doc1Http = await http.getDoc("articles", 1);
+      expect(doc1Http?.code).toBe("LAW-001");
+      expect(await http.getDoc("articles", 999999)).toBeNull();
+      expect(liveReader.getDoc(1)?.code).toBe("LAW-001");
+      expect(liveReader.getDoc(999999)).toBeNull();
+
+      // Pretty-printed single JSON document with explicit null optional fields
+      const prettyRes = await fetch(`http://127.0.0.1:${httpPort}/indexes/articles/documents`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(
+          {
+            id: 3,
+            tenant_id: null,
+            category: null,
+            status: "active",
+            year: null,
+            code: null,
+            title: "Pretty Printed Doc",
+            body: "Null optional fields deserialize cleanly.",
+          },
+          null,
+          2,
+        ),
+      });
+      expect(prettyRes.status).toBe(200);
+      await http.flush("articles");
+      expect(liveReader.getDoc(3)?.title).toBe("Pretty Printed Doc");
+
+      // Multi-search batch (/msearch) and term highlight_body snippets
+      const ms = await http.msearch("articles", [
+        { q: "family", highlight_body: true },
+        { q: "pretty", limit: 5 },
+      ]);
+      expect(ms.results.length).toBe(2);
+      expect(ms.results[0]?.hits[0]?.snippet).toContain("<mark>family</mark>");
+      expect(ms.results[1]?.hits[0]?.id).toBe(3);
+
+      const getRes = await fetch(
+        `http://127.0.0.1:${httpPort}/indexes/articles/search?q=family&highlight_body=true`,
+      );
       expect(getRes.status).toBe(200);
-      expect(((await getRes.json()) as { hits: { id: number }[] }).hits[0]?.id).toBe(1);
+      const getJson = (await getRes.json()) as { hits: { id: number; snippet?: string }[] };
+      expect(getJson.hits[0]?.id).toBe(1);
+      expect(getJson.hits[0]?.snippet).toContain("<mark>family</mark>");
+
+      // Invalid numeric filter returns 400 (never silently drops filter!)
+      const badFilter = await fetch(
+        `http://127.0.0.1:${httpPort}/indexes/articles/search?q=family&tenant_id=abc`,
+      );
+      expect(badFilter.status).toBe(400);
 
       const dupRes = await fetch(`http://127.0.0.1:${httpPort}/indexes/articles`, {
         method: "POST",

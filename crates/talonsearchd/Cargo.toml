@@ -11,6 +11,7 @@ authors.workspace = true
 workspace = true
 
 [dependencies]
+arc-swap.workspace = true
 mimalloc.workspace = true
 parking_lot.workspace = true
 rustc-hash.workspace = true

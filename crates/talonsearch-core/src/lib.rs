@@ -987,6 +987,7 @@ mod tests {
                 terms: vec!["handbook".into()],
                 require_all: false,
                 field_mask: FieldMask::All,
+                highlight_body: false,
             },
             filter: FilterSpec::default(),
             limit: 10,
@@ -1077,6 +1078,7 @@ mod tests {
                 terms: vec!["handbook".into()],
                 require_all: false,
                 field_mask: FieldMask::All,
+                highlight_body: false,
             },
             filter: FilterSpec {
                 tenant_id: Some(3),

@@ -1,4 +1,4 @@
-export { TalonHttpClient, type HttpClientOptions } from "./http.ts";
+export { TalonHttpClient, TalonHttpError, type HttpClientOptions } from "./http.ts";
 export type {
   DocInput,
   FacetCounts,
@@ -6,6 +6,8 @@ export type {
   FilterSpec,
   IndexSchema,
   IndexStatsResponse,
+  MultiSearchItem,
+  NativeStatsResponse,
   QueryKind,
   SearchHit,
   SearchRequest,

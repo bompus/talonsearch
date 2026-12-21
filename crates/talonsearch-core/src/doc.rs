@@ -1,21 +1,29 @@
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
+
+pub fn deserialize_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    T: Default + Deserialize<'de>,
+    D: Deserializer<'de>,
+{
+    Ok(Option::deserialize(deserializer)?.unwrap_or_default())
+}
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct DocInput {
     pub id: u64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub tenant_id: u32,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub category: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub status: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub year: u32,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub code: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub title: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub body: String,
 }
 
@@ -61,6 +69,8 @@ pub enum QueryKind {
         require_all: bool,
         #[serde(default)]
         field_mask: FieldMask,
+        #[serde(default)]
+        highlight_body: bool,
     },
     Phrase {
         terms: Vec<String>,
@@ -113,6 +123,8 @@ pub struct ParsedSearchRequest {
     pub need_facets: bool,
     #[serde(default = "default_proximity_boost")]
     pub enable_proximity_boost: bool,
+    #[serde(default)]
+    pub highlight_body: bool,
 }
 
 impl ParsedSearchRequest {
@@ -122,6 +134,15 @@ impl ParsedSearchRequest {
         req.need_exact_total = self.need_exact_total;
         req.need_facets = self.need_facets;
         req.enable_proximity_boost = self.enable_proximity_boost;
+        if self.highlight_body {
+            match &mut req.query {
+                QueryKind::Terms { highlight_body, .. }
+                | QueryKind::Phrase { highlight_body, .. } => {
+                    *highlight_body = true;
+                }
+                QueryKind::Infix { .. } | QueryKind::Fuzzy { .. } => {}
+            }
+        }
         req
     }
 }

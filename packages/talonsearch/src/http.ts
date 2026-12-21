@@ -2,6 +2,7 @@ import type {
   DocInput,
   IndexSchema,
   IndexStatsResponse,
+  MultiSearchItem,
   SearchRequest,
   SearchResponse,
   SegmentMeta,
@@ -11,7 +12,7 @@ import type {
 export interface HttpClientOptions {
   /** Base URL of `talonsearchd`, e.g. `http://127.0.0.1:7700`. */
   baseUrl?: string;
-  /** Optional Unix Domain Socket path (uses Bun's `fetch({ unix })` when running on Bun). */
+  /** Optional Unix Domain Socket path (uses Bun's `fetch({ unix })`; throws on Node.js without a custom `fetch`). */
   unix?: string;
   /** Optional default headers sent on every request (e.g. `Authorization` behind a proxy). */
   headers?: Record<string, string>;
@@ -19,6 +20,21 @@ export interface HttpClientOptions {
   timeoutMs?: number;
   /** Optional custom `fetch` implementation. */
   fetch?: typeof fetch;
+}
+
+/** Typed HTTP error thrown by `TalonHttpClient` with status code and machine-readable `code`. */
+export class TalonHttpError extends Error {
+  readonly status: number;
+  readonly code: string | undefined;
+  readonly detail: string;
+
+  constructor(status: number, detail: string, code?: string) {
+    super(`talonsearch HTTP ${status}: ${detail}`);
+    this.name = "TalonHttpError";
+    this.status = status;
+    this.code = code;
+    this.detail = detail;
+  }
 }
 
 interface BunFetchInit extends RequestInit {
@@ -37,6 +53,15 @@ export class TalonHttpClient {
   private readonly fetchImpl: typeof fetch;
 
   constructor(options: HttpClientOptions = {}) {
+    if (
+      options.unix &&
+      !options.fetch &&
+      typeof (globalThis as { Bun?: unknown }).Bun === "undefined"
+    ) {
+      throw new Error(
+        "TalonHttpClient `unix` socket transport requires Bun (or a custom `fetch` implementation). On Node.js, use TCP `baseUrl` or `talonsearch/native` (`openReadOnlyLive`).",
+      );
+    }
     this.baseUrl = (options.baseUrl ?? "http://127.0.0.1:7700").replace(/\/+$/, "");
     this.unix = options.unix;
     this.defaultHeaders = options.headers;
@@ -63,17 +88,20 @@ export class TalonHttpClient {
       try {
         return (await resp.json()) as T;
       } catch {
-        throw new Error(`talonsearch HTTP ${resp.status}: expected JSON response`);
+        throw new TalonHttpError(resp.status, "expected JSON response", "invalid_response");
       }
     }
     const raw = await resp.text();
     let errMsg: string | undefined;
+    let errCode: string | undefined;
     try {
-      errMsg = (JSON.parse(raw) as { error?: string }).error;
+      const parsed = JSON.parse(raw) as { error?: string; code?: string };
+      errMsg = parsed.error;
+      errCode = parsed.code;
     } catch {
       errMsg = raw.trim().slice(0, 200) || undefined;
     }
-    throw new Error(`talonsearch HTTP ${resp.status}: ${errMsg ?? resp.statusText}`);
+    throw new TalonHttpError(resp.status, errMsg ?? resp.statusText, errCode);
   }
 
   async health(): Promise<{ ok: boolean; version: string; indexes: string[] }> {
@@ -106,8 +134,30 @@ export class TalonHttpClient {
     return this.requestJson("POST", `/indexes/${encodeURIComponent(index)}/documents`, docs);
   }
 
+  async getDoc(index: string, id: number): Promise<DocInput | null> {
+    try {
+      return await this.requestJson<DocInput>(
+        "GET",
+        `/indexes/${encodeURIComponent(index)}/documents/${id}`,
+      );
+    } catch (err) {
+      if (
+        err instanceof TalonHttpError &&
+        err.status === 404 &&
+        err.code === "document_not_found"
+      ) {
+        return null;
+      }
+      throw err;
+    }
+  }
+
   async delete(index: string, id: number): Promise<{ ok: boolean }> {
     return this.requestJson("DELETE", `/indexes/${encodeURIComponent(index)}/documents/${id}`);
+  }
+
+  async flush(index: string): Promise<{ ok: boolean; meta: SegmentMeta }> {
+    return this.requestJson("POST", `/indexes/${encodeURIComponent(index)}/flush`, {});
   }
 
   async compact(index: string): Promise<{ ok: boolean; meta: SegmentMeta }> {
@@ -123,5 +173,12 @@ export class TalonHttpClient {
 
   async searchStructured(index: string, req: SearchRequest): Promise<SearchResponse> {
     return this.requestJson("POST", `/indexes/${encodeURIComponent(index)}/search`, req);
+  }
+
+  async msearch(
+    index: string,
+    requests: MultiSearchItem[],
+  ): Promise<{ results: SearchResponse[] }> {
+    return this.requestJson("POST", `/indexes/${encodeURIComponent(index)}/msearch`, { requests });
   }
 }

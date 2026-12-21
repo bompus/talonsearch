@@ -1,55 +1,111 @@
 # TalonSearch — Compact Agent & Developer Reference
 
-> Microsecond full-text search engine in Rust with tiny disk/RAM footprint, zero-dependency TypeScript client & handlers, zero-IPC shared-memory live reads, and native PostgreSQL `pgoutput` CDC.
+> Microsecond full-text search engine in Rust with tiny disk/RAM footprint, zero-dependency TypeScript client & handlers, zero-IPC shared-memory live reads on Bun and Node.js, and native PostgreSQL `pgoutput` CDC.
 
-## Entrypoints (npm package `talonsearch`)
-- `talonsearch` (`TalonHttpClient`): zero-dep HTTP/UDS `fetch` client. Works on Node >=22.12, Bun, Deno, Workers, browsers.
-- `talonsearch/handler` (`createTalonHandler`, `createTalonNodeHandler`): zero-dep Web Fetch handler (Hono, Elysia, Bun.serve, Next.js, SvelteKit, Remix, Astro, Workers) and Node `(req, res)` wrapper (Express, Fastify, Koa, `node:http`) with server-side `authorize(req, ctx)` ACL injection.
-- `talonsearch/native` (`TalonNativeIndex`): **Bun only** (`bun:ffi`). Supports `createEmpty`, `buildAndOpen`, `open`, and `openReadOnlyLive` (`state.shm` ~1 ns live sync alongside `talonsearchd` or `talonsearch-pg-cdc`). Implements `[Symbol.dispose]()`.
+## Entrypoints (npm package `talonsearch`, zero dependencies)
+- `talonsearch` (`TalonHttpClient`, `TalonHttpError`): universal HTTP/UDS `fetch` client for `talonsearchd`. Works on Node >=22.12, Bun, Deno, Workers, browsers (`unix` socket option requires Bun or a custom `fetch`).
+- `talonsearch/handler` (`createTalonHandler`, `createTalonNodeHandler`): Web Fetch handler (Hono, Elysia, `Bun.serve`, Deno, Workers, Next.js, SvelteKit, Remix, Astro, Nitro) and Node `(req, res)` wrapper (Express, Fastify, Koa, `node:http`) with server-side `authorize(req, ctx)` ACL injection.
+- `talonsearch/native` (`TalonNativeIndex`): in-process native client working on **both Bun (`bun:ffi`) and Node.js (zero-dep Node-API `process.dlopen`)** using the same `@talonsearch/<os>-<arch>` shared library. Supports `createEmpty`, `buildAndOpen`, `open`, and `openReadOnlyLive` (`state.shm` ~1 ns live sync alongside `talonsearchd` or `talonsearch-pg-cdc`). Implements `[Symbol.dispose]()`.
+
+## Fixed Document Schema (`DocInput`)
+Every document uses these 8 fields (`id` required `u64`; all other fields optional and accept `null`):
+```json
+{
+  "id": 1001,
+  "tenant_id": 7,
+  "category": "law",
+  "status": "active",
+  "year": 2026,
+  "code": "LAW-1001",
+  "title": "Paid Family Leave",
+  "body": "Full body text indexed at 1.0x and stored for highlighted snippets."
+}
+```
+- Omitting `tenant_id` or `year` (or passing `0`/`null`) leaves them out of facet buckets.
+- Index-time DocID clustering orders segments by `(tenant_id, status, year DESC, id)` so multi-tenant ACL filters resolve in single contiguous ranges.
+
+## Index Schema (`IndexSchema`, persisted in `schema.json`)
+```json
+{
+  "stemmer": "english",
+  "min_infix_len": 2,
+  "weight_title": 3.0,
+  "weight_code": 2.5,
+  "weight_body": 1.0,
+  "synonyms": [["writeup", "warning", "disciplinary"]]
+}
+```
+- `"stemmer"`: `"english"` (Snowball) or `"none"` (exact tokens for SKU/admin indexes).
+- `"min_infix_len"`: `2`, `3`, or `null` (disable infix tables).
+
+## Query Syntax, `QueryKind`, and `FilterSpec`
+String syntax (`q`):
+- Multi-term default is **OR with title-weighted proximity boost**: `family leave` or `family | leave`
+- Explicit AND: `overtime AND california`
+- Exact phrase: `"paid family leave"`
+- Substring infix: `*ueen*` or `@(title,code) *ueen*`
+- Fuzzy (edit distance 1–2): `reimbursment~1` or `~reimbursment`
+
+Structured `QueryKind` (`kind` is lowercase, NOT `type`):
+- `{ "kind": "terms", "terms": ["family", "leave"], "require_all": false, "field_mask": "all" | "title_and_code", "highlight_body": false }`
+- `{ "kind": "phrase", "terms": ["paid", "family", "leave"], "highlight_body": true }`
+- `{ "kind": "infix", "needle": "ueen", "field_mask": "title_and_code" }`
+- `{ "kind": "fuzzy", "term": "reimbursment", "max_dist": 1 }`
+
+`FilterSpec`: `{ tenant_id?: number, status?: string, category?: string, year_min?: number, year_max?: number }`.
+`SimpleSearchOptions`: `{ limit?, filter?, need_exact_total?, need_facets?, enable_proximity_boost?, highlight_body? }`.
 
 ## Minimal Snippets
 
-### Universal HTTP client (Node / Bun / Deno / Workers / browser)
+### Universal HTTP client
 ```ts
 import { TalonHttpClient } from "talonsearch";
 const client = new TalonHttpClient({ baseUrl: "http://127.0.0.1:7700" });
 await client.createIndex("articles", { schema: { stemmer: "english", min_infix_len: 2 } });
 await client.upsert("articles", [{ id: 1, tenant_id: 7, status: "active", year: 2026, title: "Paid Family Leave", body: "..." }]);
-const res = await client.search("articles", '"paid family leave"', { limit: 20, filter: { tenant_id: 7 } });
+const res = await client.search("articles", '"paid family leave"', { limit: 20, filter: { tenant_id: 7 }, highlight_body: true });
+const doc = await client.getDoc("articles", 1);
+const batch = await client.msearch("articles", [{ q: "family" }, { q: "overtime", limit: 5 }]);
 ```
 
 ### Framework handler with multi-tenant ACL enforcement
 ```ts
 import { createTalonHandler } from "talonsearch/handler";
-export const GET = createTalonHandler({ client, index: "articles" }, { authorize: () => ({ tenant_id: 7 }) });
+export const searchHandler = createTalonHandler(
+  { client, index: "articles" },
+  { maxLimit: 50, authorize: () => ({ tenant_id: 7, status: "active" }) },
+);
 ```
 
-### Bun hybrid zero-IPC live reader
+### Hybrid zero-IPC live reader (Bun AND Node.js)
 ```ts
 import { TalonNativeIndex } from "talonsearch/native";
 using idx = TalonNativeIndex.openReadOnlyLive("./data/articles");
 const res = idx.search("family | leave", { limit: 20, filter: { tenant_id: 7 } });
+const doc = idx.getDoc(1);
 ```
 
 ## Daemon CLI (`talonsearchd`)
 Flags accept `--flag value` or `--flag=value`; env fallbacks `TALONSEARCH_DATA_DIR`, `TALONSEARCH_HTTP`, `TALONSEARCH_HTTP_UNIX`, `TALONSEARCH_CORS_ORIGIN`.
 ```bash
-talonsearchd --data-dir ./data --http 127.0.0.1:7700 --http-unix /tmp/talonsearch.sock --cors-origin "*"
+talonsearchd --data-dir ./data --http 127.0.0.1:7700 --http-unix /tmp/talonsearch.sock --cors-origin "*" --allow-local-import
 ```
-Routes: `GET /health`, `GET /indexes`, `POST|DELETE /indexes/:name`, `GET /indexes/:name/stats`, `GET|POST /indexes/:name/search`, `POST /indexes/:name/documents`, `DELETE /indexes/:name/documents/:id`, `POST /indexes/:name/compact`.
+Routes: `GET /health`, `GET /indexes`, `POST|DELETE /indexes/:name`, `GET /indexes/:name/stats`, `GET|POST /indexes/:name/search`, `POST /indexes/:name/msearch`, `POST /indexes/:name/documents`, `GET|DELETE /indexes/:name/documents/:id`, `POST /indexes/:name/flush`, `POST /indexes/:name/compact`.
+All error JSON responses include `{"ok":false,"code":"<machine_code>","error":"<message>"}`.
 
 ## PostgreSQL CDC CLI (`talonsearch-pg-cdc`)
-Reads `PGHOST`, `PGPORT`, `PGUSER`, `PGPASSWORD`, `PGDATABASE`, `PGSSLMODE`.
+Reads `DATABASE_URL` and `PGHOST`/`PGPORT`/`PGUSER`/`PGPASSWORD`/`PGDATABASE`/`PGSSLMODE`/`PGSSLROOTCERT`.
+`mapping.json` (object or array): `{ schema, table, id_col, title_col, code_col?, body_col?, tenant_id_col?, category_col?, status_col?, year_col? }`.
 ```bash
-talonsearch-pg-cdc --slot talon_slot --publication talon_pub --create-slot --backfill --index-dir ./data/articles --mapping ./mapping.json
+talonsearch-pg-cdc --url "$DATABASE_URL" --slot talon_slot --publication talon_pub --create-slot --backfill --compact-every 1000 --index-dir ./data/articles --mapping ./mapping.json
 ```
 
 ## Common Pitfalls to Avoid
-- Structured `QueryKind` uses lowercase `"kind": "terms" | "phrase" | "infix" | "fuzzy"` (NOT `type`).
-- Fuzzy query string syntax is `term~1` (or `~term` for dist=1); infix is `*sub*` or `@(title,code) *sub*`.
-- `talonsearch/native` requires Bun (`bun:ffi`); use `talonsearch` + `talonsearch/handler` on Node.js.
-- `POST /indexes/:name` returns `409 Conflict` if the index already exists (`DELETE /indexes/:name` first).
-- Document `id` must be an unsigned integer (`u64`); `body`/`title`/`code`/`category`/`status` are strings.
+- `need_exact_total` defaults to `false` (Block-Max WAND early-terminates for speed; pass `need_exact_total: true` for exact pagination counts).
+- Multi-term unquoted queries default to OR with proximity boost; write `a AND b` or `require_all: true` for strict intersection.
+- `POST /indexes/:name` with `jsonl_path` requires starting `talonsearchd` with `--allow-local-import`; recreating an existing index returns `409 Conflict`.
+- Invalid numeric filters (`?tenant_id=abc`, `filter.tenant_id: "7"`) return `400 Bad Request` instead of silently running unfiltered.
+- `--backfill` requires `--create-slot` on a fresh index so PostgreSQL exports a snapshot.
 
 ## Full Docs
 - [README.md](README.md) — overview and 10-engine benchmarks

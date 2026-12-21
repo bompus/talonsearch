@@ -1,4 +1,4 @@
-import type { TalonHttpClient } from "./http.ts";
+import { TalonHttpError, type TalonHttpClient } from "./http.ts";
 import type { FilterSpec, SearchRequest, SearchResponse, SimpleSearchOptions } from "./types.ts";
 
 /** Direct search backend satisfied natively by `TalonNativeIndex` (embedded or `openReadOnlyLive`). */
@@ -68,6 +68,14 @@ interface ResolvedBackend {
   searchStructured(request: SearchRequest): Promise<SearchResponse>;
 }
 
+class BadRequestError extends Error {
+  readonly code: string;
+  constructor(code: string, message: string) {
+    super(message);
+    this.code = code;
+  }
+}
+
 function resolveBackend(backend: TalonHandlerBackend): ResolvedBackend {
   if ("client" in backend) {
     return {
@@ -79,19 +87,28 @@ function resolveBackend(backend: TalonHandlerBackend): ResolvedBackend {
     search: async (q, opts) => backend.search(q, opts),
     searchStructured: async (req) => {
       if (!backend.searchStructured) {
-        throw new Error("configured TalonSearch backend does not support structured search");
+        throw new BadRequestError(
+          "unsupported_structured_search",
+          "configured TalonSearch backend does not support structured search",
+        );
       }
       return backend.searchStructured(req);
     },
   };
 }
 
-function parseOptionalUint(raw: string | null): number | undefined {
+function parseStrictUintParam(name: string, raw: string | null): number | undefined {
   if (raw === null || raw === "") {
     return undefined;
   }
   const n = Number(raw);
-  return Number.isInteger(n) && n >= 0 ? n : undefined;
+  if (!Number.isInteger(n) || n < 0 || n > 0xffff_ffff) {
+    throw new BadRequestError(
+      "invalid_filter",
+      `invalid \`${name}\` query parameter "${raw}": expected non-negative 32-bit integer`,
+    );
+  }
+  return n;
 }
 
 function parseBoolParam(raw: string | null, defaultValue: boolean): boolean {
@@ -109,70 +126,67 @@ function parseBoolParam(raw: string | null, defaultValue: boolean): boolean {
 }
 
 function clampLimit(raw: unknown, defaultLimit: number, maxLimit: number): number {
-  const n = typeof raw === "number" ? raw : typeof raw === "string" ? Number(raw) : defaultLimit;
-  if (!Number.isFinite(n) || n < 1) {
+  if (raw === undefined || raw === null || raw === "") {
+    return Math.min(defaultLimit, maxLimit);
+  }
+  const n = typeof raw === "number" ? raw : typeof raw === "string" ? Number(raw) : Number.NaN;
+  if (!Number.isFinite(n)) {
+    throw new BadRequestError("invalid_limit", "invalid `limit`: expected finite number");
+  }
+  if (n < 1) {
     return Math.min(defaultLimit, maxLimit);
   }
   return Math.min(Math.floor(n), maxLimit);
+}
+
+function parseStrictFilterObject(raw: unknown): FilterSpec {
+  if (raw === undefined || raw === null) {
+    return {};
+  }
+  if (typeof raw !== "object" || Array.isArray(raw)) {
+    throw new BadRequestError("invalid_filter", "`filter` must be a JSON object");
+  }
+  const obj = raw as Record<string, unknown>;
+  const out: FilterSpec = {};
+  for (const key of ["tenant_id", "year_min", "year_max"] as const) {
+    const val = obj[key];
+    if (val === undefined || val === null) {
+      continue;
+    }
+    if (typeof val !== "number" || !Number.isInteger(val) || val < 0 || val > 0xffff_ffff) {
+      throw new BadRequestError(
+        "invalid_filter",
+        `filter.${key} must be a non-negative 32-bit integer`,
+      );
+    }
+    out[key] = val;
+  }
+  for (const key of ["status", "category"] as const) {
+    const val = obj[key];
+    if (val === undefined || val === null) {
+      continue;
+    }
+    if (typeof val !== "string") {
+      throw new BadRequestError("invalid_filter", `filter.${key} must be a string`);
+    }
+    if (val.length > 0) {
+      out[key] = val;
+    }
+  }
+  return out;
 }
 
 function mergeFilter(base: FilterSpec, override?: FilterSpec): FilterSpec {
   if (!override) {
     return base;
   }
-  const merged: FilterSpec = { ...base };
-  if (override.tenant_id !== undefined) {
-    merged.tenant_id = override.tenant_id;
-  }
-  if (override.status !== undefined) {
-    merged.status = override.status;
-  }
-  if (override.category !== undefined) {
-    merged.category = override.category;
-  }
-  if (override.year_min !== undefined) {
-    merged.year_min = override.year_min;
-  }
-  if (override.year_max !== undefined) {
-    merged.year_max = override.year_max;
-  }
-  return merged;
-}
-
-function sanitizeFilter(raw: unknown): FilterSpec {
-  if (!raw || typeof raw !== "object") {
-    return {};
-  }
-  const obj = raw as Record<string, unknown>;
-  const out: FilterSpec = {};
-  if (
-    typeof obj["tenant_id"] === "number" &&
-    Number.isInteger(obj["tenant_id"]) &&
-    obj["tenant_id"] >= 0
-  ) {
-    out.tenant_id = obj["tenant_id"];
-  }
-  if (typeof obj["status"] === "string" && obj["status"].length > 0) {
-    out.status = obj["status"];
-  }
-  if (typeof obj["category"] === "string" && obj["category"].length > 0) {
-    out.category = obj["category"];
-  }
-  if (
-    typeof obj["year_min"] === "number" &&
-    Number.isInteger(obj["year_min"]) &&
-    obj["year_min"] >= 0
-  ) {
-    out.year_min = obj["year_min"];
-  }
-  if (
-    typeof obj["year_max"] === "number" &&
-    Number.isInteger(obj["year_max"]) &&
-    obj["year_max"] >= 0
-  ) {
-    out.year_max = obj["year_max"];
-  }
-  return out;
+  return {
+    tenant_id: override.tenant_id ?? base.tenant_id,
+    status: override.status ?? base.status,
+    category: override.category ?? base.category,
+    year_min: override.year_min ?? base.year_min,
+    year_max: override.year_max ?? base.year_max,
+  };
 }
 
 function makeHeaders(corsOrigin?: string, extra?: Record<string, string>): Headers {
@@ -228,137 +242,157 @@ export function createTalonHandler(
     if (method !== "GET" && method !== "POST") {
       return jsonResponse(
         405,
-        { ok: false, error: `method ${method} not allowed; use GET ?q=... or POST JSON` },
+        {
+          ok: false,
+          code: "method_not_allowed",
+          error: `method ${method} not allowed; use GET ?q=... or POST JSON`,
+        },
         corsOrigin,
         { allow: "GET, POST, OPTIONS" },
       );
     }
 
-    let simpleQuery: string | undefined;
-    let structuredReq: SearchRequest | undefined;
-    let filter: FilterSpec;
-    let limit: number;
-    let needExactTotal: boolean;
-    let needFacets: boolean;
-    let enableProximityBoost: boolean;
+    try {
+      let simpleQuery: string | undefined;
+      let structuredReq: SearchRequest | undefined;
+      let filter: FilterSpec;
+      let limit: number;
+      let needExactTotal: boolean;
+      let needFacets: boolean;
+      let enableProximityBoost: boolean;
+      let highlightBody: boolean;
 
-    if (method === "GET") {
-      const url = new URL(req.url, "http://localhost");
-      const q = url.searchParams.get("q")?.trim() ?? "";
-      if (!q) {
-        return jsonResponse(
-          400,
-          {
-            ok: false,
-            error: "missing required query parameter `q` (example: ?q=family+leave&limit=20)",
-          },
-          corsOrigin,
-        );
-      }
-      simpleQuery = q;
-      limit = clampLimit(url.searchParams.get("limit"), defaultLimit, maxLimit);
-      filter = {
-        tenant_id: parseOptionalUint(url.searchParams.get("tenant_id")),
-        status: url.searchParams.get("status") || undefined,
-        category: url.searchParams.get("category") || undefined,
-        year_min: parseOptionalUint(url.searchParams.get("year_min")),
-        year_max: parseOptionalUint(url.searchParams.get("year_max")),
-      };
-      needExactTotal = parseBoolParam(url.searchParams.get("exact_total"), false);
-      needFacets = parseBoolParam(url.searchParams.get("facets"), false);
-      enableProximityBoost = parseBoolParam(url.searchParams.get("proximity"), true);
-    } else {
-      const contentLen = Number(req.headers.get("content-length") ?? "0");
-      if (Number.isFinite(contentLen) && contentLen > maxBodyBytes) {
-        return jsonResponse(
-          413,
-          { ok: false, error: `request body exceeds maxBodyBytes (${maxBodyBytes})` },
-          corsOrigin,
-        );
-      }
-      const rawText = await req.text();
-      if (new TextEncoder().encode(rawText).byteLength > maxBodyBytes) {
-        return jsonResponse(
-          413,
-          { ok: false, error: `request body exceeds maxBodyBytes (${maxBodyBytes})` },
-          corsOrigin,
-        );
-      }
-      let parsed: unknown;
-      try {
-        parsed = JSON.parse(rawText);
-      } catch {
-        return jsonResponse(400, { ok: false, error: "invalid JSON body" }, corsOrigin);
-      }
-      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-        return jsonResponse(400, { ok: false, error: "JSON body must be an object" }, corsOrigin);
-      }
-      const body = parsed as Record<string, unknown>;
-      limit = clampLimit(body["limit"], defaultLimit, maxLimit);
-      filter = sanitizeFilter(body["filter"]);
-      needExactTotal = body["need_exact_total"] === true;
-      needFacets = body["need_facets"] === true;
-      enableProximityBoost = body["enable_proximity_boost"] !== false;
-
-      if (typeof body["q"] === "string") {
-        const q = body["q"].trim();
+      if (method === "GET") {
+        const params = new URL(req.url, "http://localhost").searchParams;
+        const q = (params.get("q") ?? params.get("query"))?.trim() ?? "";
         if (!q) {
-          return jsonResponse(
-            400,
-            { ok: false, error: "query field `q` must be a non-empty string" },
-            corsOrigin,
+          throw new BadRequestError(
+            "missing_query",
+            "missing required query parameter `q` (example: ?q=family+leave&limit=20)",
           );
         }
         simpleQuery = q;
-      } else if (
-        body["query"] &&
-        typeof body["query"] === "object" &&
-        !Array.isArray(body["query"])
-      ) {
-        structuredReq = {
-          query: body["query"] as SearchRequest["query"],
-          filter,
-          limit,
-          need_exact_total: needExactTotal,
-          need_facets: needFacets,
-          enable_proximity_boost: enableProximityBoost,
+        limit = clampLimit(params.get("limit"), defaultLimit, maxLimit);
+        filter = {
+          tenant_id: parseStrictUintParam("tenant_id", params.get("tenant_id")),
+          status: params.get("status") || undefined,
+          category: params.get("category") || undefined,
+          year_min: parseStrictUintParam("year_min", params.get("year_min")),
+          year_max: parseStrictUintParam("year_max", params.get("year_max")),
         };
-      } else {
-        return jsonResponse(
-          400,
-          {
-            ok: false,
-            error:
-              'POST body must include either `"q": "<query>"` or `"query": { "kind": "terms"|"phrase"|"infix"|"fuzzy", ... }`',
-          },
-          corsOrigin,
+        needExactTotal = parseBoolParam(
+          params.get("need_exact_total") ?? params.get("exact_total"),
+          false,
         );
-      }
-    }
+        needFacets = parseBoolParam(params.get("need_facets") ?? params.get("facets"), false);
+        enableProximityBoost = parseBoolParam(
+          params.get("enable_proximity_boost") ?? params.get("proximity"),
+          true,
+        );
+        highlightBody = parseBoolParam(
+          params.get("highlight_body") ?? params.get("snippets"),
+          false,
+        );
+      } else {
+        const contentLen = Number(req.headers.get("content-length") ?? "0");
+        if (Number.isFinite(contentLen) && contentLen > maxBodyBytes) {
+          return jsonResponse(
+            413,
+            {
+              ok: false,
+              code: "payload_too_large",
+              error: `request body exceeds maxBodyBytes (${maxBodyBytes})`,
+            },
+            corsOrigin,
+          );
+        }
+        const rawText = await req.text();
+        if (new TextEncoder().encode(rawText).byteLength > maxBodyBytes) {
+          return jsonResponse(
+            413,
+            {
+              ok: false,
+              code: "payload_too_large",
+              error: `request body exceeds maxBodyBytes (${maxBodyBytes})`,
+            },
+            corsOrigin,
+          );
+        }
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse(rawText);
+        } catch {
+          throw new BadRequestError("invalid_json", "invalid JSON body");
+        }
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+          throw new BadRequestError("invalid_json", "JSON body must be an object");
+        }
+        const body = parsed as Record<string, unknown>;
+        limit = clampLimit(body["limit"], defaultLimit, maxLimit);
+        filter = parseStrictFilterObject(body["filter"]);
+        needExactTotal = body["need_exact_total"] === true;
+        needFacets = body["need_facets"] === true;
+        enableProximityBoost = body["enable_proximity_boost"] !== false;
+        highlightBody = body["highlight_body"] === true;
 
-    if (options.authorize) {
-      const decision = await options.authorize(req, {
-        query: simpleQuery,
-        request: structuredReq,
-        filter,
-        limit,
-      });
-      if (decision instanceof Response) {
-        return decision;
-      }
-      if (decision) {
-        if (isFilterOverrideWrapper(decision)) {
-          filter = mergeFilter(filter, decision.filter);
-          if (decision.limit !== undefined) {
-            limit = clampLimit(decision.limit, defaultLimit, maxLimit);
+        const textQ =
+          typeof body["q"] === "string"
+            ? body["q"]
+            : typeof body["query"] === "string"
+              ? body["query"]
+              : undefined;
+        if (textQ !== undefined) {
+          const q = textQ.trim();
+          if (!q) {
+            throw new BadRequestError(
+              "missing_query",
+              "query field `q` must be a non-empty string",
+            );
           }
+          simpleQuery = q;
+        } else if (
+          body["query"] &&
+          typeof body["query"] === "object" &&
+          !Array.isArray(body["query"])
+        ) {
+          structuredReq = {
+            query: body["query"] as SearchRequest["query"],
+            filter,
+            limit,
+            need_exact_total: needExactTotal,
+            need_facets: needFacets,
+            enable_proximity_boost: enableProximityBoost,
+          };
         } else {
-          filter = mergeFilter(filter, decision);
+          throw new BadRequestError(
+            "missing_query",
+            'POST body must include either `"q": "<query>"` or `"query": { "kind": "terms"|"phrase"|"infix"|"fuzzy", ... }`',
+          );
         }
       }
-    }
 
-    try {
+      if (options.authorize) {
+        const decision = await options.authorize(req, {
+          query: simpleQuery,
+          request: structuredReq,
+          filter,
+          limit,
+        });
+        if (decision instanceof Response) {
+          return decision;
+        }
+        if (decision) {
+          if (isFilterOverrideWrapper(decision)) {
+            filter = mergeFilter(filter, decision.filter);
+            if (decision.limit !== undefined) {
+              limit = clampLimit(decision.limit, defaultLimit, maxLimit);
+            }
+          } else {
+            filter = mergeFilter(filter, decision);
+          }
+        }
+      }
+
       const result =
         structuredReq !== undefined
           ? await resolved.searchStructured({ ...structuredReq, filter, limit })
@@ -368,11 +402,25 @@ export function createTalonHandler(
               need_exact_total: needExactTotal,
               need_facets: needFacets,
               enable_proximity_boost: enableProximityBoost,
+              highlight_body: highlightBody,
             });
       return jsonResponse(200, result, corsOrigin);
     } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
-      return jsonResponse(500, { ok: false, error: message }, corsOrigin);
+      if (err instanceof BadRequestError) {
+        return jsonResponse(400, { ok: false, code: err.code, error: err.message }, corsOrigin);
+      }
+      if (err instanceof TalonHttpError && err.status >= 400 && err.status < 500) {
+        return jsonResponse(
+          err.status,
+          { ok: false, code: err.code ?? "bad_request", error: err.detail },
+          corsOrigin,
+        );
+      }
+      return jsonResponse(
+        500,
+        { ok: false, code: "internal_error", error: "search backend request failed" },
+        corsOrigin,
+      );
     }
   };
 }
@@ -386,6 +434,7 @@ export function createTalonNodeHandler(
 ): (req: NodeIncomingMessageLike, res: NodeServerResponseLike) => Promise<void> {
   const webHandler = createTalonHandler(backend, options);
   const maxBodyBytes = Math.max(1024, Math.floor(options.maxBodyBytes ?? 65_536));
+  const corsOrigin = options.corsOrigin;
 
   return async (req: NodeIncomingMessageLike, res: NodeServerResponseLike): Promise<void> => {
     const method = (req.method ?? "GET").toUpperCase();
@@ -413,10 +462,15 @@ export function createTalonNodeHandler(
         total += bytes.byteLength;
         if (total > maxBodyBytes) {
           res.statusCode = 413;
-          res.setHeader("content-type", "application/json; charset=utf-8");
+          makeHeaders(corsOrigin, { "content-type": "application/json; charset=utf-8" }).forEach(
+            (value, key) => {
+              res.setHeader(key, value);
+            },
+          );
           res.end(
             JSON.stringify({
               ok: false,
+              code: "payload_too_large",
               error: `request body exceeds maxBodyBytes (${maxBodyBytes})`,
             }),
           );

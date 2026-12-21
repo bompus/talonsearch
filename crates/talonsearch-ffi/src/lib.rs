@@ -1,3 +1,6 @@
+mod napi;
+pub use napi::napi_register_module_v1;
+
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
 use std::ffi::{CStr, CString};
@@ -60,6 +63,13 @@ pub enum FfiCommand {
     Delete {
         id: u64,
     },
+    GetDoc {
+        id: u64,
+    },
+    FlushL0 {
+        #[serde(default = "default_threads")]
+        threads: usize,
+    },
     Compact {
         #[serde(default = "default_threads")]
         threads: usize,
@@ -77,7 +87,15 @@ pub struct FfiResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub search: Option<SearchResponse>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub doc: Option<DocInput>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub schema: Option<IndexSchema>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub meta: Option<SegmentMeta>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub l0_docs: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub segment_count: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub count: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -85,17 +103,47 @@ pub struct FfiResponse {
 }
 
 impl FfiResponse {
-    const fn ok_search(search: SearchResponse) -> Self {
-        Self { ok: true, search: Some(search), meta: None, count: None, error: None }
+    fn empty_ok() -> Self {
+        Self {
+            ok: true,
+            search: None,
+            doc: None,
+            schema: None,
+            meta: None,
+            l0_docs: None,
+            segment_count: None,
+            count: None,
+            error: None,
+        }
     }
-    const fn ok_meta(meta: SegmentMeta) -> Self {
-        Self { ok: true, search: None, meta: Some(meta), count: None, error: None }
+    fn ok_search(search: SearchResponse) -> Self {
+        Self { search: Some(search), ..Self::empty_ok() }
     }
-    const fn ok_count(count: usize) -> Self {
-        Self { ok: true, search: None, meta: None, count: Some(count), error: None }
+    fn ok_doc(doc: Option<DocInput>) -> Self {
+        Self { doc, ..Self::empty_ok() }
+    }
+    fn ok_meta(meta: SegmentMeta) -> Self {
+        Self { meta: Some(meta), ..Self::empty_ok() }
+    }
+    fn ok_stats(
+        schema: IndexSchema,
+        meta: SegmentMeta,
+        l0_docs: usize,
+        segment_count: usize,
+    ) -> Self {
+        Self {
+            schema: Some(schema),
+            meta: Some(meta),
+            l0_docs: Some(l0_docs),
+            segment_count: Some(segment_count),
+            ..Self::empty_ok()
+        }
+    }
+    fn ok_count(count: usize) -> Self {
+        Self { count: Some(count), ..Self::empty_ok() }
     }
     fn err(msg: impl ToString) -> Self {
-        Self { ok: false, search: None, meta: None, count: None, error: Some(msg.to_string()) }
+        Self { ok: false, error: Some(msg.to_string()), ..Self::empty_ok() }
     }
 }
 
@@ -117,11 +165,21 @@ pub fn execute_ffi_command(engine: &TalonEngine, cmd: FfiCommand) -> FfiResponse
             Ok(()) => FfiResponse::ok_count(1),
             Err(e) => FfiResponse::err(e),
         },
+        FfiCommand::GetDoc { id } => FfiResponse::ok_doc(engine.get_doc(id)),
+        FfiCommand::FlushL0 { threads } => match engine.flush_l0(threads.max(1)) {
+            Ok(_) => FfiResponse::ok_meta(engine.meta()),
+            Err(e) => FfiResponse::err(e),
+        },
         FfiCommand::Compact { threads } => match engine.compact(threads.max(1)) {
             Ok(meta) => FfiResponse::ok_meta(meta),
             Err(e) => FfiResponse::err(e),
         },
-        FfiCommand::Stats => FfiResponse::ok_meta(engine.meta()),
+        FfiCommand::Stats => FfiResponse::ok_stats(
+            engine.schema().clone(),
+            engine.meta(),
+            engine.l0_len(),
+            engine.segment_count(),
+        ),
     }
 }
 

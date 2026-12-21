@@ -1,4 +1,5 @@
-use parking_lot::RwLock;
+use arc_swap::ArcSwap;
+use parking_lot::Mutex;
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 use std::env;
@@ -8,11 +9,11 @@ use std::net::TcpListener;
 #[cfg(unix)]
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 use talonsearch_core::doc::{DocInput, FilterSpec, ParsedSearchRequest, QueryKind, SearchRequest};
-use talonsearch_core::parser::parse_query;
 use talonsearch_core::schema::IndexSchema;
 use talonsearch_core::segment::SegmentMeta;
 use talonsearch_core::TalonEngine;
@@ -33,14 +34,68 @@ fn purge_allocator() {
     }
 }
 
+#[cfg(unix)]
+mod unix_signal {
+    use std::ffi::CString;
+    use std::os::raw::{c_char, c_int};
+    use std::path::Path;
+    use std::sync::atomic::{AtomicPtr, Ordering};
+
+    static SOCK_PATH: AtomicPtr<c_char> = AtomicPtr::new(std::ptr::null_mut());
+
+    extern "C" {
+        fn signal(sig: c_int, handler: extern "C" fn(c_int)) -> usize;
+        fn unlink(path: *const c_char) -> c_int;
+        fn _exit(status: c_int) -> !;
+    }
+
+    #[expect(unsafe_code, reason = "async-signal-safe POSIX unlink and _exit on SIGINT/SIGTERM")]
+    extern "C" fn handle_term(_sig: c_int) {
+        let p = SOCK_PATH.load(Ordering::Relaxed);
+        if !p.is_null() {
+            unsafe {
+                unlink(p);
+            }
+        }
+        unsafe {
+            _exit(0);
+        }
+    }
+
+    #[expect(unsafe_code, reason = "registers async-signal-safe SIGINT/SIGTERM cleanup handler")]
+    pub(crate) fn register_socket_cleanup(path: &Path) {
+        const SIGINT: c_int = 2;
+        const SIGTERM: c_int = 15;
+        if let Some(s) = path.to_str() {
+            if let Ok(c) = CString::new(s) {
+                SOCK_PATH.store(c.into_raw(), Ordering::Release);
+            }
+        }
+        unsafe {
+            let _ = signal(SIGINT, handle_term);
+            let _ = signal(SIGTERM, handle_term);
+        }
+    }
+}
+
 const MAX_HTTP_BODY_BYTES: usize = 64 * 1024 * 1024;
+const MAX_CONCURRENT_CONNS: usize = 512;
 const IDLE_READ_TIMEOUT: Duration = Duration::from_secs(60);
+
+struct ConnGuard(Arc<AtomicUsize>);
+impl Drop for ConnGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
 
 struct IndexRegistry {
     data_dir: PathBuf,
     allow_local_import: bool,
     cors_origin: Option<String>,
-    indexes: RwLock<FxHashMap<String, Arc<TalonEngine>>>,
+    indexes: ArcSwap<FxHashMap<String, Arc<TalonEngine>>>,
+    mutate_lock: Mutex<()>,
+    active_conns: Arc<AtomicUsize>,
 }
 
 impl IndexRegistry {
@@ -68,17 +123,24 @@ impl IndexRegistry {
             }
         }
         purge_allocator();
-        Ok(Self { data_dir, allow_local_import, cors_origin, indexes: RwLock::new(map) })
+        Ok(Self {
+            data_dir,
+            allow_local_import,
+            cors_origin,
+            indexes: ArcSwap::from_pointee(map),
+            mutate_lock: Mutex::new(()),
+            active_conns: Arc::new(AtomicUsize::new(0)),
+        })
     }
 
     fn list(&self) -> Vec<String> {
-        let mut names: Vec<String> = self.indexes.read().keys().cloned().collect();
+        let mut names: Vec<String> = self.indexes.load().keys().cloned().collect();
         names.sort_unstable();
         names
     }
 
     fn get(&self, name: &str) -> Option<Arc<TalonEngine>> {
-        self.indexes.read().get(name).cloned()
+        self.indexes.load().get(name).cloned()
     }
 
     fn create_or_build(
@@ -87,16 +149,18 @@ impl IndexRegistry {
         schema: IndexSchema,
         jsonl_path: Option<&Path>,
         threads: usize,
-    ) -> Result<Arc<TalonEngine>, (&'static str, String)> {
+    ) -> Result<Arc<TalonEngine>, (&'static str, &'static str, String)> {
         if !is_valid_index_name(name) {
             return Err((
                 "400 Bad Request",
+                "invalid_index_name",
                 "invalid index name (allowed: 1-64 ASCII letters, digits, '-', '_')".to_owned(),
             ));
         }
-        if self.indexes.read().contains_key(name) {
+        if self.indexes.load().contains_key(name) {
             return Err((
                 "409 Conflict",
+                "index_exists",
                 format!(
                     "index '{name}' already exists; DELETE /indexes/{name} before recreating it"
                 ),
@@ -107,28 +171,42 @@ impl IndexRegistry {
             Some(jp) => {
                 let (e, _) =
                     TalonEngine::build_and_open_with_schema(jp, &dir, schema, threads.max(1))
-                        .map_err(|e| ("400 Bad Request", e.to_string()))?;
+                        .map_err(|e| ("400 Bad Request", "build_failed", e.to_string()))?;
                 purge_allocator();
                 Arc::new(e)
             }
             None => Arc::new(
                 TalonEngine::create_empty(&dir, schema)
-                    .map_err(|e| ("500 Internal Server Error", e.to_string()))?,
+                    .map_err(|e| ("500 Internal Server Error", "create_failed", e.to_string()))?,
             ),
         };
-        let mut w = self.indexes.write();
-        if w.contains_key(name) {
-            return Err(("409 Conflict", format!("index '{name}' was created concurrently")));
+        let _guard = self.mutate_lock.lock();
+        let cur = self.indexes.load();
+        if cur.contains_key(name) {
+            return Err((
+                "409 Conflict",
+                "index_exists",
+                format!("index '{name}' was created concurrently"),
+            ));
         }
-        w.insert(name.to_owned(), Arc::clone(&eng));
+        let mut next = (**cur).clone();
+        next.insert(name.to_owned(), Arc::clone(&eng));
+        self.indexes.store(Arc::new(next));
         Ok(eng)
     }
 
     fn delete(&self, name: &str) -> Result<bool, std::io::Error> {
-        let removed = self.indexes.write().remove(name);
-        if removed.is_none() {
-            return Ok(false);
-        }
+        let removed = {
+            let _guard = self.mutate_lock.lock();
+            let cur = self.indexes.load();
+            if !cur.contains_key(name) {
+                return Ok(false);
+            }
+            let mut next = (**cur).clone();
+            let old = next.remove(name);
+            self.indexes.store(Arc::new(next));
+            old
+        };
         drop(removed);
         let dir = self.data_dir.join(name);
         if dir.exists() {
@@ -173,15 +251,21 @@ struct MetaResp {
 }
 
 #[derive(Debug, Serialize)]
+struct MultiSearchResp {
+    results: Vec<talonsearch_core::SearchResponse>,
+}
+
+#[derive(Debug, Serialize)]
 struct StatsResp<'a> {
     ok: bool,
     name: &'a str,
     schema: &'a IndexSchema,
     meta: SegmentMeta,
     l0_docs: usize,
+    segment_count: usize,
 }
 
-/// Fast single-pass search body parser with actionable schema errors (no `#[serde(untagged)]` DOM).
+/// Fast single-pass search body parser with actionable schema errors.
 #[derive(Debug, Deserialize)]
 #[serde(untagged)]
 enum RawQueryField {
@@ -205,6 +289,15 @@ struct FlatSearchBody {
     need_facets: bool,
     #[serde(default = "default_proximity")]
     enable_proximity_boost: bool,
+    #[serde(default)]
+    highlight_body: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum MultiSearchBody {
+    Wrapped { requests: Vec<FlatSearchBody> },
+    Bare(Vec<FlatSearchBody>),
 }
 
 const fn default_limit() -> usize {
@@ -214,48 +307,63 @@ const fn default_proximity() -> bool {
     true
 }
 
+impl FlatSearchBody {
+    fn into_search_request(self) -> Result<SearchRequest, String> {
+        if let Some(q) = self.q {
+            return Ok(ParsedSearchRequest {
+                query: q,
+                limit: self.limit,
+                filter: self.filter,
+                need_exact_total: self.need_exact_total,
+                need_facets: self.need_facets,
+                enable_proximity_boost: self.enable_proximity_boost,
+                highlight_body: self.highlight_body,
+            }
+            .into_search_request());
+        }
+        match self.query {
+            Some(RawQueryField::Text(q)) => Ok(ParsedSearchRequest {
+                query: q,
+                limit: self.limit,
+                filter: self.filter,
+                need_exact_total: self.need_exact_total,
+                need_facets: self.need_facets,
+                enable_proximity_boost: self.enable_proximity_boost,
+                highlight_body: self.highlight_body,
+            }
+            .into_search_request()),
+            Some(RawQueryField::Structured(mut kind)) => {
+                if self.highlight_body {
+                    match &mut kind {
+                        QueryKind::Terms { highlight_body, .. }
+                        | QueryKind::Phrase { highlight_body, .. } => *highlight_body = true,
+                        QueryKind::Infix { .. } | QueryKind::Fuzzy { .. } => {}
+                    }
+                }
+                Ok(SearchRequest {
+                    query: kind,
+                    filter: self.filter,
+                    limit: self.limit,
+                    need_exact_total: self.need_exact_total,
+                    need_facets: self.need_facets,
+                    enable_proximity_boost: self.enable_proximity_boost,
+                })
+            }
+            None => Err(
+                "search body must include `\"q\": \"<query>\"` or `\"query\": { \"kind\": \"terms\"|\"phrase\"|\"infix\"|\"fuzzy\", ... }`"
+                    .to_owned(),
+            ),
+        }
+    }
+}
+
 fn parse_http_search_body(body: &[u8]) -> Result<SearchRequest, String> {
     let flat: FlatSearchBody = serde_json::from_slice(body).map_err(|e| {
         format!(
             "invalid search JSON: {e}. Expected {{\"q\":\"...\",\"limit\":20}} or {{\"query\":{{\"kind\":\"terms\"|\"phrase\"|\"infix\"|\"fuzzy\",...}}}}"
         )
     })?;
-
-    if let Some(q) = flat.q {
-        return Ok(ParsedSearchRequest {
-            query: q,
-            limit: flat.limit,
-            filter: flat.filter,
-            need_exact_total: flat.need_exact_total,
-            need_facets: flat.need_facets,
-            enable_proximity_boost: flat.enable_proximity_boost,
-        }
-        .into_search_request());
-    }
-
-    match flat.query {
-        Some(RawQueryField::Text(q)) => Ok(ParsedSearchRequest {
-            query: q,
-            limit: flat.limit,
-            filter: flat.filter,
-            need_exact_total: flat.need_exact_total,
-            need_facets: flat.need_facets,
-            enable_proximity_boost: flat.enable_proximity_boost,
-        }
-        .into_search_request()),
-        Some(RawQueryField::Structured(kind)) => Ok(SearchRequest {
-            query: kind,
-            filter: flat.filter,
-            limit: flat.limit,
-            need_exact_total: flat.need_exact_total,
-            need_facets: flat.need_facets,
-            enable_proximity_boost: flat.enable_proximity_boost,
-        }),
-        None => Err(
-            "search body must include `\"q\": \"<query>\"` or `\"query\": { \"kind\": \"terms\"|\"phrase\"|\"infix\"|\"fuzzy\", ... }`"
-                .to_owned(),
-        ),
-    }
+    flat.into_search_request()
 }
 
 fn percent_decode(input: &str) -> String {
@@ -292,6 +400,11 @@ fn percent_decode(input: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+fn parse_u32_param(name: &str, val: &str) -> Result<u32, String> {
+    val.parse::<u32>()
+        .map_err(|_| format!("invalid `{name}` query parameter {val:?}: expected unsigned integer"))
+}
+
 fn parse_get_search_query(qs: &str) -> Result<SearchRequest, String> {
     let mut q: Option<String> = None;
     let mut limit = 20usize;
@@ -299,20 +412,30 @@ fn parse_get_search_query(qs: &str) -> Result<SearchRequest, String> {
     let mut need_exact_total = false;
     let mut need_facets = false;
     let mut enable_proximity_boost = true;
+    let mut highlight_body = false;
 
     for pair in qs.split('&').filter(|s| !s.is_empty()) {
         let (raw_k, raw_v) = pair.split_once('=').unwrap_or((pair, ""));
         let val = percent_decode(raw_v);
         match raw_k {
             "q" | "query" => q = Some(val),
-            "limit" => {
-                limit = val.parse::<usize>().unwrap_or(20).clamp(1, 1000);
+            "limit" if !val.is_empty() => {
+                let parsed = val.parse::<isize>().map_err(|_| {
+                    format!("invalid `limit` query parameter {val:?}: expected integer")
+                })?;
+                limit = parsed.clamp(1, 1000) as usize;
             }
-            "tenant_id" => filter.tenant_id = val.parse::<u32>().ok(),
+            "tenant_id" if !val.is_empty() => {
+                filter.tenant_id = Some(parse_u32_param("tenant_id", &val)?);
+            }
             "status" if !val.is_empty() => filter.status = Some(val),
             "category" if !val.is_empty() => filter.category = Some(val),
-            "year_min" => filter.year_min = val.parse::<u32>().ok(),
-            "year_max" => filter.year_max = val.parse::<u32>().ok(),
+            "year_min" if !val.is_empty() => {
+                filter.year_min = Some(parse_u32_param("year_min", &val)?);
+            }
+            "year_max" if !val.is_empty() => {
+                filter.year_max = Some(parse_u32_param("year_max", &val)?);
+            }
             "exact_total" | "need_exact_total" => {
                 need_exact_total = val == "1" || val.eq_ignore_ascii_case("true");
             }
@@ -322,6 +445,9 @@ fn parse_get_search_query(qs: &str) -> Result<SearchRequest, String> {
             "proximity" | "enable_proximity_boost" => {
                 enable_proximity_boost = !(val == "0" || val.eq_ignore_ascii_case("false"));
             }
+            "highlight_body" | "snippets" => {
+                highlight_body = val == "1" || val.eq_ignore_ascii_case("true");
+            }
             _ => {}
         }
     }
@@ -329,17 +455,23 @@ fn parse_get_search_query(qs: &str) -> Result<SearchRequest, String> {
         "missing required query parameter `q` (example: GET /indexes/<name>/search?q=overtime&limit=20)"
             .to_owned()
     })?;
-    let mut req = parse_query(&query_str, limit);
-    req.filter = filter;
-    req.need_exact_total = need_exact_total;
-    req.need_facets = need_facets;
-    req.enable_proximity_boost = enable_proximity_boost;
-    Ok(req)
+    Ok(ParsedSearchRequest {
+        query: query_str,
+        limit,
+        filter,
+        need_exact_total,
+        need_facets,
+        enable_proximity_boost,
+        highlight_body,
+    }
+    .into_search_request())
 }
 
-fn write_json_err(buf: &mut Vec<u8>, msg: &str) {
+fn write_json_err(buf: &mut Vec<u8>, code: &str, msg: &str) {
     buf.clear();
-    buf.extend_from_slice(b"{\"ok\":false,\"error\":");
+    buf.extend_from_slice(b"{\"ok\":false,\"code\":");
+    let _ = serde_json::to_writer(&mut *buf, code);
+    buf.extend_from_slice(b",\"error\":");
     let _ = serde_json::to_writer(&mut *buf, msg);
     buf.push(b'}');
 }
@@ -373,6 +505,31 @@ fn write_http_response<W: Write>(
     resp_buf.extend_from_slice(b"\r\n");
     resp_buf.extend_from_slice(body);
     out.write_all(resp_buf)
+}
+
+fn spawn_conn_handler<S: Read + Write + Send + 'static>(mut stream: S, reg: Arc<IndexRegistry>) {
+    let prev = reg.active_conns.fetch_add(1, Ordering::AcqRel);
+    if prev >= MAX_CONCURRENT_CONNS {
+        reg.active_conns.fetch_sub(1, Ordering::AcqRel);
+        let mut resp_buf = Vec::with_capacity(256);
+        let body =
+            b"{\"ok\":false,\"code\":\"server_busy\",\"error\":\"too many concurrent connections\"}";
+        let _ = write_http_response(
+            &mut stream,
+            &mut resp_buf,
+            "503 Service Unavailable",
+            body,
+            true,
+            reg.cors_origin.as_deref(),
+            None,
+        );
+        return;
+    }
+    let guard = ConnGuard(Arc::clone(&reg.active_conns));
+    thread::spawn(move || {
+        let _guard = guard;
+        handle_http_stream(stream, reg);
+    });
 }
 
 fn handle_http_stream<S: Read + Write>(stream: S, reg: Arc<IndexRegistry>) {
@@ -437,7 +594,11 @@ fn handle_http_stream<S: Read + Write>(stream: S, reg: Arc<IndexRegistry>) {
         }
 
         if bad_content_length {
-            write_json_err(&mut json_buf, "invalid Content-Length header");
+            write_json_err(
+                &mut json_buf,
+                "invalid_content_length",
+                "invalid Content-Length header",
+            );
             let _ = write_http_response(
                 reader.get_mut(),
                 &mut resp_buf,
@@ -452,6 +613,7 @@ fn handle_http_stream<S: Read + Write>(stream: S, reg: Arc<IndexRegistry>) {
         if is_chunked {
             write_json_err(
                 &mut json_buf,
+                "unsupported_transfer_encoding",
                 "Transfer-Encoding: chunked is not supported; send a Content-Length header",
             );
             let _ = write_http_response(
@@ -466,7 +628,7 @@ fn handle_http_stream<S: Read + Write>(stream: S, reg: Arc<IndexRegistry>) {
             return;
         }
         if content_length > MAX_HTTP_BODY_BYTES {
-            write_json_err(&mut json_buf, "payload exceeds 64 MiB limit");
+            write_json_err(&mut json_buf, "payload_too_large", "payload exceeds 64 MiB limit");
             let _ = write_http_response(
                 reader.get_mut(),
                 &mut resp_buf,
@@ -508,7 +670,6 @@ fn handle_http_stream<S: Read + Write>(stream: S, reg: Arc<IndexRegistry>) {
         if close_conn {
             return;
         }
-        // Release oversized connection scratch buffers after bulk document imports.
         if body.capacity() > 64 * 1024 {
             body = Vec::with_capacity(4096);
         }
@@ -535,7 +696,7 @@ fn dispatch_http(
     }
     if path == "/health" {
         if method != "GET" {
-            write_json_err(json_buf, "method not allowed; use GET /health");
+            write_json_err(json_buf, "method_not_allowed", "method not allowed; use GET /health");
             return ("405 Method Not Allowed", Some("Allow: GET, OPTIONS"));
         }
         let resp = HealthResp { ok: true, version: env!("CARGO_PKG_VERSION"), indexes: reg.list() };
@@ -544,7 +705,7 @@ fn dispatch_http(
     }
     if path == "/indexes" {
         if method != "GET" {
-            write_json_err(json_buf, "method not allowed; use GET /indexes");
+            write_json_err(json_buf, "method_not_allowed", "method not allowed; use GET /indexes");
             return ("405 Method Not Allowed", Some("Allow: GET, OPTIONS"));
         }
         let _ = serde_json::to_writer(&mut *json_buf, &reg.list());
@@ -562,144 +723,250 @@ fn dispatch_http(
     if s0 != Some("indexes") || s1.is_none_or(str::is_empty) || s4.is_some() {
         write_json_err(
             json_buf,
-            "route not found; valid routes: GET /health, GET /indexes, POST|DELETE /indexes/:name, GET /indexes/:name/stats, GET|POST /indexes/:name/search, POST /indexes/:name/documents, DELETE /indexes/:name/documents/:id, POST /indexes/:name/compact",
+            "not_found",
+            "route not found; valid routes: GET /health, GET /indexes, POST|DELETE /indexes/:name, GET /indexes/:name/stats, GET|POST /indexes/:name/search, POST /indexes/:name/msearch, POST /indexes/:name/documents, GET|DELETE /indexes/:name/documents/:id, POST /indexes/:name/flush, POST /indexes/:name/compact",
         );
         return ("404 Not Found", None);
     }
     let idx_name = s1.unwrap();
 
-    match (method, s2, s3) {
-        ("POST", None, None) => {
-            let cfg: CreateIndexBody = if body.is_empty() {
-                CreateIndexBody { schema: IndexSchema::default(), jsonl_path: None, threads: 4 }
-            } else {
-                match serde_json::from_slice(body) {
-                    Ok(c) => c,
-                    Err(e) => {
-                        write_json_err(json_buf, &format!("invalid create-index body: {e}"));
-                        return ("400 Bad Request", None);
+    // Index lifecycle routes (do not require an already-open engine)
+    if s2.is_none() && s3.is_none() {
+        return match method {
+            "POST" => {
+                let cfg: CreateIndexBody = if body.is_empty() {
+                    CreateIndexBody { schema: IndexSchema::default(), jsonl_path: None, threads: 4 }
+                } else {
+                    match serde_json::from_slice(body) {
+                        Ok(c) => c,
+                        Err(e) => {
+                            write_json_err(
+                                json_buf,
+                                "invalid_body",
+                                &format!("invalid create-index body: {e}"),
+                            );
+                            return ("400 Bad Request", None);
+                        }
+                    }
+                };
+                if cfg.jsonl_path.is_some() && !reg.allow_local_import {
+                    write_json_err(
+                        json_buf,
+                        "local_import_disabled",
+                        "local jsonl_path import requires starting talonsearchd with --allow-local-import",
+                    );
+                    return ("403 Forbidden", None);
+                }
+                match reg.create_or_build(
+                    idx_name,
+                    cfg.schema,
+                    cfg.jsonl_path.as_deref().map(Path::new),
+                    cfg.threads,
+                ) {
+                    Ok(eng) => {
+                        let _ = serde_json::to_writer(
+                            &mut *json_buf,
+                            &MetaResp { ok: true, meta: eng.meta() },
+                        );
+                        ("201 Created", None)
+                    }
+                    Err((status, code, msg)) => {
+                        write_json_err(json_buf, code, &msg);
+                        (status, None)
                     }
                 }
-            };
-            if cfg.jsonl_path.is_some() && !reg.allow_local_import {
-                write_json_err(
-                    json_buf,
-                    "local jsonl_path import requires starting talonsearchd with --allow-local-import",
-                );
-                return ("403 Forbidden", None);
             }
-            match reg.create_or_build(
-                idx_name,
-                cfg.schema,
-                cfg.jsonl_path.as_deref().map(Path::new),
-                cfg.threads,
-            ) {
-                Ok(eng) => {
-                    let _ = serde_json::to_writer(
-                        &mut *json_buf,
-                        &MetaResp { ok: true, meta: eng.meta() },
+            "DELETE" => match reg.delete(idx_name) {
+                Ok(true) => {
+                    json_buf.extend_from_slice(b"{\"ok\":true}");
+                    ("200 OK", None)
+                }
+                Ok(false) => {
+                    write_json_err(
+                        json_buf,
+                        "index_not_found",
+                        &format!("index '{idx_name}' not found"),
                     );
-                    ("201 Created", None)
+                    ("404 Not Found", None)
                 }
-                Err((status, msg)) => {
-                    write_json_err(json_buf, &msg);
-                    (status, None)
+                Err(e) => {
+                    write_json_err(json_buf, "delete_failed", &e.to_string());
+                    ("500 Internal Server Error", None)
                 }
-            }
-        }
-        ("DELETE", None, None) => match reg.delete(idx_name) {
-            Ok(true) => {
-                json_buf.extend_from_slice(b"{\"ok\":true}");
-                ("200 OK", None)
-            }
-            Ok(false) => {
-                write_json_err(json_buf, &format!("index '{idx_name}' not found"));
-                ("404 Not Found", None)
-            }
-            Err(e) => {
-                write_json_err(json_buf, &e.to_string());
-                ("500 Internal Server Error", None)
-            }
-        },
-        ("GET", Some("stats"), None) => {
-            let Some(eng) = reg.get(idx_name) else {
+            },
+            _ => {
                 write_json_err(
                     json_buf,
-                    &format!(
-                        "index '{idx_name}' not found; create it via POST /indexes/{idx_name}"
-                    ),
+                    "method_not_allowed",
+                    "method not allowed; use POST or DELETE /indexes/:name",
                 );
-                return ("404 Not Found", None);
-            };
+                ("405 Method Not Allowed", Some("Allow: POST, DELETE, OPTIONS"))
+            }
+        };
+    }
+
+    // Validate method + route shape before engine lookup for clean 405s.
+    match (method, s2, s3) {
+        ("GET", Some("stats"), None)
+        | ("GET" | "POST", Some("search"), None)
+        | ("POST", Some("msearch" | "documents" | "flush" | "compact"), None)
+        | ("GET" | "DELETE", Some("documents"), Some(_)) => {}
+        (_, Some("search"), None) => {
+            write_json_err(
+                json_buf,
+                "method_not_allowed",
+                "method not allowed; use GET or POST /indexes/:name/search",
+            );
+            return ("405 Method Not Allowed", Some("Allow: GET, POST, OPTIONS"));
+        }
+        (_, Some("msearch"), None) => {
+            write_json_err(
+                json_buf,
+                "method_not_allowed",
+                "method not allowed; use POST /indexes/:name/msearch",
+            );
+            return ("405 Method Not Allowed", Some("Allow: POST, OPTIONS"));
+        }
+        (_, Some("stats"), None) => {
+            write_json_err(
+                json_buf,
+                "method_not_allowed",
+                "method not allowed; use GET /indexes/:name/stats",
+            );
+            return ("405 Method Not Allowed", Some("Allow: GET, OPTIONS"));
+        }
+        (_, Some("documents"), None) => {
+            write_json_err(
+                json_buf,
+                "method_not_allowed",
+                "method not allowed; use POST /indexes/:name/documents",
+            );
+            return ("405 Method Not Allowed", Some("Allow: POST, OPTIONS"));
+        }
+        (_, Some("documents"), Some(_)) => {
+            write_json_err(
+                json_buf,
+                "method_not_allowed",
+                "method not allowed; use GET or DELETE /indexes/:name/documents/:id",
+            );
+            return ("405 Method Not Allowed", Some("Allow: GET, DELETE, OPTIONS"));
+        }
+        (_, Some("flush"), None) => {
+            write_json_err(
+                json_buf,
+                "method_not_allowed",
+                "method not allowed; use POST /indexes/:name/flush",
+            );
+            return ("405 Method Not Allowed", Some("Allow: POST, OPTIONS"));
+        }
+        (_, Some("compact"), None) => {
+            write_json_err(
+                json_buf,
+                "method_not_allowed",
+                "method not allowed; use POST /indexes/:name/compact",
+            );
+            return ("405 Method Not Allowed", Some("Allow: POST, OPTIONS"));
+        }
+        _ => {
+            write_json_err(json_buf, "not_found", "route not found");
+            return ("404 Not Found", None);
+        }
+    }
+
+    let Some(eng) = reg.get(idx_name) else {
+        write_json_err(
+            json_buf,
+            "index_not_found",
+            &format!("index '{idx_name}' not found; create it via POST /indexes/{idx_name}"),
+        );
+        return ("404 Not Found", None);
+    };
+
+    match (method, s2, s3) {
+        ("GET", Some("stats"), None) => {
             let resp = StatsResp {
                 ok: true,
                 name: idx_name,
                 schema: eng.schema(),
                 meta: eng.meta(),
                 l0_docs: eng.l0_len(),
+                segment_count: eng.segment_count(),
             };
             let _ = serde_json::to_writer(&mut *json_buf, &resp);
             ("200 OK", None)
         }
-        ("GET", Some("search"), None) => {
-            let Some(eng) = reg.get(idx_name) else {
-                write_json_err(
-                    json_buf,
-                    &format!(
-                        "index '{idx_name}' not found; create it via POST /indexes/{idx_name}"
-                    ),
-                );
-                return ("404 Not Found", None);
-            };
-            let req = match parse_get_search_query(query_str) {
-                Ok(r) => r,
-                Err(msg) => {
-                    write_json_err(json_buf, &msg);
+        ("GET", Some("search"), None) => match parse_get_search_query(query_str) {
+            Ok(req) => {
+                let _ = serde_json::to_writer(&mut *json_buf, &eng.search(&req));
+                ("200 OK", None)
+            }
+            Err(msg) => {
+                write_json_err(json_buf, "invalid_query", &msg);
+                ("400 Bad Request", None)
+            }
+        },
+        ("POST", Some("search"), None) => match parse_http_search_body(body) {
+            Ok(req) => {
+                let _ = serde_json::to_writer(&mut *json_buf, &eng.search(&req));
+                ("200 OK", None)
+            }
+            Err(msg) => {
+                write_json_err(json_buf, "invalid_query", &msg);
+                ("400 Bad Request", None)
+            }
+        },
+        ("POST", Some("msearch"), None) => {
+            let parsed: MultiSearchBody = match serde_json::from_slice(body) {
+                Ok(m) => m,
+                Err(e) => {
+                    write_json_err(
+                        json_buf,
+                        "invalid_query",
+                        &format!(
+                            "invalid msearch JSON: {e}. Expected {{\"requests\":[...]}} or a JSON array"
+                        ),
+                    );
                     return ("400 Bad Request", None);
                 }
             };
-            let _ = serde_json::to_writer(&mut *json_buf, &eng.search(&req));
-            ("200 OK", None)
-        }
-        ("POST", Some("search"), None) => {
-            let Some(eng) = reg.get(idx_name) else {
-                write_json_err(
-                    json_buf,
-                    &format!(
-                        "index '{idx_name}' not found; create it via POST /indexes/{idx_name}"
-                    ),
-                );
-                return ("404 Not Found", None);
+            let raw_reqs = match parsed {
+                MultiSearchBody::Wrapped { requests } | MultiSearchBody::Bare(requests) => requests,
             };
-            let req = match parse_http_search_body(body) {
-                Ok(r) => r,
-                Err(msg) => {
-                    write_json_err(json_buf, &msg);
-                    return ("400 Bad Request", None);
-                }
-            };
-            let _ = serde_json::to_writer(&mut *json_buf, &eng.search(&req));
+            let mut results = Vec::with_capacity(raw_reqs.len());
+            for (idx, item) in raw_reqs.into_iter().enumerate() {
+                let req = match item.into_search_request() {
+                    Ok(r) => r,
+                    Err(msg) => {
+                        write_json_err(
+                            json_buf,
+                            "invalid_query",
+                            &format!("msearch requests[{idx}]: {msg}"),
+                        );
+                        return ("400 Bad Request", None);
+                    }
+                };
+                results.push(eng.search(&req));
+            }
+            let _ = serde_json::to_writer(&mut *json_buf, &MultiSearchResp { results });
             ("200 OK", None)
         }
         ("POST", Some("documents"), None) => {
-            let Some(eng) = reg.get(idx_name) else {
-                write_json_err(
-                    json_buf,
-                    &format!(
-                        "index '{idx_name}' not found; create it via POST /indexes/{idx_name}"
-                    ),
-                );
-                return ("404 Not Found", None);
-            };
             let trimmed = body.trim_ascii();
             let docs: Vec<DocInput> = if trimmed.starts_with(b"[") {
                 match serde_json::from_slice(trimmed) {
                     Ok(v) => v,
                     Err(e) => {
-                        write_json_err(json_buf, &format!("invalid document array JSON: {e}"));
+                        write_json_err(
+                            json_buf,
+                            "invalid_document",
+                            &format!("invalid document array JSON: {e}"),
+                        );
                         return ("400 Bad Request", None);
                     }
                 }
+            } else if let Ok(single) = serde_json::from_slice::<DocInput>(trimmed) {
+                // Accepts compact OR pretty-printed single JSON document objects.
+                vec![single]
             } else if trimmed.contains(&b'\n') {
                 let mut out = Vec::new();
                 for line in trimmed.split(|&b| b == b'\n') {
@@ -710,7 +977,11 @@ fn dispatch_http(
                     match serde_json::from_slice::<DocInput>(l) {
                         Ok(d) => out.push(d),
                         Err(e) => {
-                            write_json_err(json_buf, &format!("invalid JSONL document: {e}"));
+                            write_json_err(
+                                json_buf,
+                                "invalid_document",
+                                &format!("invalid JSONL document: {e}"),
+                            );
                             return ("400 Bad Request", None);
                         }
                     }
@@ -720,7 +991,11 @@ fn dispatch_http(
                 match serde_json::from_slice::<DocInput>(trimmed) {
                     Ok(d) => vec![d],
                     Err(e) => {
-                        write_json_err(json_buf, &format!("invalid document JSON: {e}"));
+                        write_json_err(
+                            json_buf,
+                            "invalid_document",
+                            &format!("invalid document JSON: {e}"),
+                        );
                         return ("400 Bad Request", None);
                     }
                 }
@@ -731,18 +1006,39 @@ fn dispatch_http(
                     ("200 OK", None)
                 }
                 Err(e) => {
-                    write_json_err(json_buf, &e.to_string());
+                    write_json_err(json_buf, "write_failed", &e.to_string());
                     ("500 Internal Server Error", None)
                 }
             }
         }
-        ("DELETE", Some("documents"), Some(id_str)) => {
-            let Some(eng) = reg.get(idx_name) else {
-                write_json_err(json_buf, &format!("index '{idx_name}' not found"));
-                return ("404 Not Found", None);
-            };
+        ("GET", Some("documents"), Some(id_str)) => {
             let Ok(id) = id_str.parse::<u64>() else {
-                write_json_err(json_buf, "invalid document id (expected unsigned 64-bit integer)");
+                write_json_err(
+                    json_buf,
+                    "invalid_id",
+                    "invalid document id (expected unsigned 64-bit integer)",
+                );
+                return ("400 Bad Request", None);
+            };
+            if let Some(doc) = eng.get_doc(id) {
+                let _ = serde_json::to_writer(&mut *json_buf, &doc);
+                ("200 OK", None)
+            } else {
+                write_json_err(
+                    json_buf,
+                    "document_not_found",
+                    &format!("document {id} not found in index '{idx_name}'"),
+                );
+                ("404 Not Found", None)
+            }
+        }
+        ("DELETE", Some("documents"), Some(id_str)) => {
+            let Ok(id) = id_str.parse::<u64>() else {
+                write_json_err(
+                    json_buf,
+                    "invalid_id",
+                    "invalid document id (expected unsigned 64-bit integer)",
+                );
                 return ("400 Bad Request", None);
             };
             match eng.delete_live(id) {
@@ -751,50 +1047,35 @@ fn dispatch_http(
                     ("200 OK", None)
                 }
                 Err(e) => {
-                    write_json_err(json_buf, &e.to_string());
+                    write_json_err(json_buf, "delete_failed", &e.to_string());
                     ("500 Internal Server Error", None)
                 }
             }
         }
-        ("POST", Some("compact"), None) => {
-            let Some(eng) = reg.get(idx_name) else {
-                write_json_err(json_buf, &format!("index '{idx_name}' not found"));
-                return ("404 Not Found", None);
-            };
-            match eng.compact(4) {
-                Ok(meta) => {
-                    purge_allocator();
-                    let _ = serde_json::to_writer(&mut *json_buf, &MetaResp { ok: true, meta });
-                    ("200 OK", None)
-                }
-                Err(e) => {
-                    write_json_err(json_buf, &e.to_string());
-                    ("500 Internal Server Error", None)
-                }
+        ("POST", Some("flush"), None) => match eng.flush_l0(4) {
+            Ok(_) => {
+                let _ =
+                    serde_json::to_writer(&mut *json_buf, &MetaResp { ok: true, meta: eng.meta() });
+                ("200 OK", None)
             }
-        }
-        (_, None, None) => {
-            write_json_err(json_buf, "method not allowed; use POST or DELETE /indexes/:name");
-            ("405 Method Not Allowed", Some("Allow: POST, DELETE, OPTIONS"))
-        }
-        (_, Some("search"), None) => {
-            write_json_err(json_buf, "method not allowed; use GET or POST /indexes/:name/search");
-            ("405 Method Not Allowed", Some("Allow: GET, POST, OPTIONS"))
-        }
-        (_, Some("stats"), None) => {
-            write_json_err(json_buf, "method not allowed; use GET /indexes/:name/stats");
-            ("405 Method Not Allowed", Some("Allow: GET, OPTIONS"))
-        }
-        (_, Some("documents"), None) => {
-            write_json_err(json_buf, "method not allowed; use POST /indexes/:name/documents");
-            ("405 Method Not Allowed", Some("Allow: POST, OPTIONS"))
-        }
-        (_, Some("compact"), None) => {
-            write_json_err(json_buf, "method not allowed; use POST /indexes/:name/compact");
-            ("405 Method Not Allowed", Some("Allow: POST, OPTIONS"))
-        }
+            Err(e) => {
+                write_json_err(json_buf, "flush_failed", &e.to_string());
+                ("500 Internal Server Error", None)
+            }
+        },
+        ("POST", Some("compact"), None) => match eng.compact(4) {
+            Ok(meta) => {
+                purge_allocator();
+                let _ = serde_json::to_writer(&mut *json_buf, &MetaResp { ok: true, meta });
+                ("200 OK", None)
+            }
+            Err(e) => {
+                write_json_err(json_buf, "compact_failed", &e.to_string());
+                ("500 Internal Server Error", None)
+            }
+        },
         _ => {
-            write_json_err(json_buf, "route not found");
+            write_json_err(json_buf, "not_found", "route not found");
             ("404 Not Found", None)
         }
     }
@@ -821,8 +1102,11 @@ fn print_help() {
            GET    /indexes/:name/stats\n  \
            GET    /indexes/:name/search?q=<query>&limit=20\n  \
            POST   /indexes/:name/search\n  \
+           POST   /indexes/:name/msearch\n  \
            POST   /indexes/:name/documents\n  \
+           GET    /indexes/:name/documents/:id\n  \
            DELETE /indexes/:name/documents/:id\n  \
+           POST   /indexes/:name/flush\n  \
            POST   /indexes/:name/compact",
         env!("CARGO_PKG_VERSION")
     );
@@ -888,18 +1172,26 @@ fn main() -> std::io::Result<()> {
         i += 1;
     }
 
-    let reg = Arc::new(IndexRegistry::open(data_dir, allow_local_import, cors_origin)?);
+    if http_addr.is_none() && http_unix.is_none() {
+        eprintln!(
+            "talonsearchd: no listener configured (specify --http <addr> or --http-unix <path>)"
+        );
+        std::process::exit(2);
+    }
+
+    let reg = Arc::new(IndexRegistry::open(data_dir.clone(), allow_local_import, cors_origin)?);
     let mut joins = Vec::new();
+    let mut listeners_desc = Vec::new();
 
     if let Some(addr) = http_addr {
         let listener = TcpListener::bind(&addr)?;
+        listeners_desc.push(format!("http://{addr}"));
         let reg_c = Arc::clone(&reg);
         joins.push(thread::spawn(move || {
             for stream in listener.incoming().flatten() {
                 let _ = stream.set_nodelay(true);
                 let _ = stream.set_read_timeout(Some(IDLE_READ_TIMEOUT));
-                let r = Arc::clone(&reg_c);
-                thread::spawn(move || handle_http_stream(stream, r));
+                spawn_conn_handler(stream, Arc::clone(&reg_c));
             }
         }));
     }
@@ -908,17 +1200,27 @@ fn main() -> std::io::Result<()> {
     if let Some(sock_path) = http_unix {
         let _ = fs::remove_file(&sock_path);
         let listener = UnixListener::bind(&sock_path)?;
+        unix_signal::register_socket_cleanup(&sock_path);
+        listeners_desc.push(format!("unix://{}", sock_path.display()));
         let reg_c = Arc::clone(&reg);
         joins.push(thread::spawn(move || {
             for stream in listener.incoming().flatten() {
                 let _ = stream.set_read_timeout(Some(IDLE_READ_TIMEOUT));
-                let r = Arc::clone(&reg_c);
-                thread::spawn(move || handle_http_stream(stream, r));
+                spawn_conn_handler(stream, Arc::clone(&reg_c));
             }
         }));
     }
 
+    eprintln!(
+        "talonsearchd {} listening on {} (data-dir={}, indexes={})",
+        env!("CARGO_PKG_VERSION"),
+        listeners_desc.join(", "),
+        data_dir.display(),
+        reg.list().len()
+    );
     println!("READY");
+    let _ = std::io::stdout().flush();
+
     for j in joins {
         let _ = j.join();
     }

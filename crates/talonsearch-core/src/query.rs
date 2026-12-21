@@ -775,9 +775,13 @@ fn execute_search_one(
     let mut matched_bitmap_for_facets: Option<RoaringBitmap> = None;
 
     let (mut hits, mut total_hits) = match &req.query {
-        QueryKind::Terms { terms, require_all, field_mask } => {
-            // Zero-allocation fast path for single-term queries when no synonyms & empty L0.
-            if schema.synonyms.is_empty() && terms.len() == 1 && l0_empty {
+        QueryKind::Terms { terms, require_all, field_mask, highlight_body } => {
+            // Zero-allocation fast path for single-term queries when no synonyms, no snippets & empty L0.
+            let (mut hits, total) = if schema.synonyms.is_empty()
+                && terms.len() == 1
+                && l0_empty
+                && !highlight_body
+            {
                 if filter_empty || seg.meta.doc_count == 0 {
                     (Vec::new(), 0u64)
                 } else {
@@ -830,7 +834,7 @@ fn execute_search_one(
                         }
                     }
                 }
-                execute_stem_search(
+                let (mut hits, total) = execute_stem_search(
                     seg,
                     l0,
                     tombstones,
@@ -847,8 +851,23 @@ fn execute_search_one(
                     req.need_exact_total,
                     req.enable_proximity_boost && !has_synonym_expansion,
                     req.need_facets.then_some(&mut matched_bitmap_for_facets),
-                )
-            }
+                );
+                if *highlight_body && !stems.is_empty() {
+                    for hit in &mut hits {
+                        if let Some(doc) = l0.and_then(|m| m.get_doc(hit.id)) {
+                            hit.snippet =
+                                Some(highlight_snippet(&doc.body, &stems, false, schema.stemmer));
+                        } else if let Some(internal) = seg.find_internal_id_by_ext_id(hit.id) {
+                            hit.snippet = seg.fetch_stored_body_with(internal, |body| {
+                                highlight_snippet(body, &stems, false, schema.stemmer)
+                            });
+                        }
+                    }
+                }
+                (hits, total)
+            };
+            let _ = &mut hits;
+            (hits, total)
         }
 
         QueryKind::Phrase { terms, highlight_body } => {

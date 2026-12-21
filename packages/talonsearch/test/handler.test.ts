@@ -104,6 +104,28 @@ describe("talonsearch/handler (Fetch + Node adapters)", () => {
     // 5. Missing q -> 400 with actionable hint
     const badGet = await handler(new Request("http://localhost/search"));
     expect(badGet.status).toBe(400);
+
+    // 6. Invalid filter type returns 400 instead of silently running unfiltered
+    const badGetFilter = await handler(
+      new Request("http://localhost/search?q=leave&tenant_id=notanumber"),
+    );
+    expect(badGetFilter.status).toBe(400);
+    const badPostFilter = await handler(
+      new Request("http://localhost/search", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ q: "leave", filter: { tenant_id: "7" } }),
+      }),
+    );
+    expect(badPostFilter.status).toBe(400);
+
+    // 7. GET ?highlight_body=true returns highlighted term snippets
+    const snipGet = await handler(
+      new Request("http://localhost/search?query=family&highlight_body=true"),
+    );
+    expect(snipGet.status).toBe(200);
+    const snipData = (await snipGet.json()) as SearchResponse;
+    expect(snipData.hits[0]?.snippet).toContain("<mark>family</mark>");
   });
 
   test("createTalonNodeHandler works over real node:http server", async () => {
