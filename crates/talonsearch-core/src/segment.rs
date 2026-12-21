@@ -46,6 +46,7 @@ const TOMBSTONE_DELTA_LIMIT: usize = 256;
 pub struct SegmentTombstones {
     base: Arc<RoaringBitmap>,
     delta: Arc<Vec<u32>>,
+    dirty: bool,
 }
 
 impl Default for SegmentTombstones {
@@ -56,17 +57,23 @@ impl Default for SegmentTombstones {
 
 impl SegmentTombstones {
     pub fn empty() -> Self {
-        Self { base: Arc::new(RoaringBitmap::new()), delta: Arc::new(Vec::new()) }
+        Self { base: Arc::new(RoaringBitmap::new()), delta: Arc::new(Vec::new()), dirty: false }
     }
 
     pub fn from_bitmap(bm: RoaringBitmap) -> Self {
-        Self { base: Arc::new(bm), delta: Arc::new(Vec::new()) }
+        Self { base: Arc::new(bm), delta: Arc::new(Vec::new()), dirty: false }
     }
 
     /// Zero-copy constructor from an existing shared `Arc<RoaringBitmap>` (e.g. cached pure
     /// `exclude_statuses` / `exclude_categories` bitmaps on clean segments).
     pub fn from_arc(base: Arc<RoaringBitmap>) -> Self {
-        Self { base, delta: Arc::new(Vec::new()) }
+        Self { base, delta: Arc::new(Vec::new()), dirty: false }
+    }
+
+    /// Returns `true` if tombstones were added in memory since the last on-disk snapshot.
+    #[inline]
+    pub const fn is_dirty(&self) -> bool {
+        self.dirty
     }
 
     /// Returns a new tombstone set combining `self` with a shared excluded-doc bitmap.
@@ -97,7 +104,7 @@ impl SegmentTombstones {
             combined.extend(self.delta.iter().copied());
         }
         combined |= extra;
-        Self { base: Arc::new(combined), delta: Arc::new(Vec::new()) }
+        Self { base: Arc::new(combined), delta: Arc::new(Vec::new()), dirty: self.dirty }
     }
 
     #[inline]
@@ -137,12 +144,12 @@ impl SegmentTombstones {
             next_delta.extend_from_slice(&fresh);
             next_delta.sort_unstable();
             next_delta.dedup();
-            Some(Self { base: Arc::clone(&self.base), delta: Arc::new(next_delta) })
+            Some(Self { base: Arc::clone(&self.base), delta: Arc::new(next_delta), dirty: true })
         } else {
             let mut merged = (*self.base).clone();
             merged.extend(self.delta.iter().copied());
             merged.extend(fresh);
-            Some(Self { base: Arc::new(merged), delta: Arc::new(Vec::new()) })
+            Some(Self { base: Arc::new(merged), delta: Arc::new(Vec::new()), dirty: true })
         }
     }
 

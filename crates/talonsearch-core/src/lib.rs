@@ -806,6 +806,13 @@ impl TalonEngine {
         ts: &SegmentTombstones,
         obsolete_files: &mut Vec<PathBuf>,
     ) -> std::io::Result<Option<String>> {
+        if !ts.is_dirty() {
+            if let Some(ref existing) = entry.tombstone_file {
+                if !ts.is_empty() {
+                    return Ok(Some(existing.clone()));
+                }
+            }
+        }
         if let Some(ref old_tf) = entry.tombstone_file {
             obsolete_files.push(self.root_dir.join(old_tf));
         }
@@ -1158,6 +1165,14 @@ impl TalonEngine {
         cur: &EngineSnapshot,
         num_threads: usize,
     ) -> std::io::Result<SegmentMeta> {
+        // Clean no-op when already 1 compacted segment with zero L0/WAL docs and zero tombstones.
+        if cur.segments.len() <= 1
+            && cur.l0.is_empty()
+            && cur.wal_offset == 0
+            && cur.tombstones.iter().all(SegmentTombstones::is_empty)
+        {
+            return Ok(cur.meta.clone());
+        }
         let compact_indices: Vec<usize> = (0..cur.segments.len()).collect();
         self.compact_selected_locked(cur, &[], &compact_indices, num_threads)
     }
@@ -2843,6 +2858,124 @@ mod tests {
         );
         assert!(blocked.is_err(), "expected writer.lock to refuse concurrent build");
         assert!(eng.get_doc(1).is_some() && eng.get_doc(99).is_none());
+
+        drop(eng);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wave1b_cliffs_infix_snippets_l0_proximity_and_clean_compact() {
+        let dir = std::env::temp_dir().join(format!("talon_wave1b_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let schema = IndexSchema { min_infix_len: Some(2), ..IndexSchema::default() };
+        let eng = TalonEngine::create_empty(&dir, schema).unwrap();
+
+        // 1. L0 proximity boost: adjacent title terms must outrank distant body terms BEFORE flush.
+        eng.upsert_batch_live(vec![
+            DocInput {
+                id: 10,
+                tenant_id: 1,
+                category: "policy".into(),
+                status: "active".into(),
+                year: 2026,
+                title: "Policy Overview".into(),
+                body: "family benefits alpha beta gamma delta epsilon zeta eta theta leave rules"
+                    .into(),
+                ..DocInput::default()
+            },
+            DocInput {
+                id: 11,
+                tenant_id: 1,
+                category: "policy".into(),
+                status: "active".into(),
+                year: 2026,
+                title: "Family Leave".into(),
+                body: "family leave overview".into(),
+                ..DocInput::default()
+            },
+        ])
+        .unwrap();
+        let l0_prox = eng.search(&parse_query("family leave", 5));
+        assert_eq!(
+            l0_prox.hits[0].id, 11,
+            "adjacent title L0 doc must rank #1 via proximity boost"
+        );
+        assert!(l0_prox.hits[0].score > l0_prox.hits[1].score);
+
+        // 2. Multi-segment MatchAll tie-breaking parity + clean compact() no-op + infix snippets.
+        let seg1_docs: Vec<DocInput> = (100..180)
+            .map(|i| DocInput {
+                id: i,
+                tenant_id: (i % 3) as u32,
+                category: "law".into(),
+                status: "active".into(),
+                year: 2025 + (i % 2) as u32,
+                title: format!("Overtime Rule {i}"),
+                body: format!("broadterm{i} wages and overtime compliance section {i}"),
+                ..DocInput::default()
+            })
+            .collect();
+        eng.ingest_segment_from_docs(&seg1_docs, 1).unwrap();
+        let seg2_docs: Vec<DocInput> = (200..280)
+            .map(|i| DocInput {
+                id: i,
+                tenant_id: (i % 3) as u32,
+                category: "law".into(),
+                status: "active".into(),
+                year: 2025 + (i % 2) as u32,
+                title: format!("Wage Guide {i}"),
+                body: format!("broadterm{i} overtime wage rules section {i}"),
+                ..DocInput::default()
+            })
+            .collect();
+        eng.ingest_segment_from_docs(&seg2_docs, 1).unwrap();
+        eng.flush_l0(1).unwrap();
+
+        // Multi-segment MatchAll order must match post-compaction single-segment order identically.
+        let before_compact_ids: Vec<u64> =
+            eng.search(&parse_query("*", 25)).hits.into_iter().map(|h| h.id).collect();
+        assert_eq!(before_compact_ids.len(), 25);
+
+        // Broad infix OR (>64 distinct terms matching *broadterm*) hits search_or_exact O(N log K) path.
+        let mut broad_req = parse_query("*broadterm*", 10);
+        if let QueryKind::Infix { ref mut highlight_body, .. } = broad_req.query {
+            *highlight_body = true;
+        }
+        let broad_res = eng.search(&broad_req);
+        assert_eq!(broad_res.hits.len(), 10);
+        assert!(
+            broad_res.hits[0].snippet.as_deref().is_some_and(|s| s.contains("<mark>broadterm")),
+            "Infix highlight_body must emit <mark> snippet: {:?}",
+            broad_res.hits[0].snippet
+        );
+
+        // Multi-term infix OR & AND snippets (`highlight_body: true`).
+        let mut infix_or = parse_query("*overtime*|*wage*", 5);
+        if let QueryKind::InfixTerms { ref mut highlight_body, .. } = infix_or.query {
+            *highlight_body = true;
+        }
+        let ior_res = eng.search(&infix_or);
+        assert_eq!(ior_res.hits.len(), 5);
+        assert!(
+            ior_res.hits.iter().all(|h| h.snippet.as_deref().is_some_and(|s| s.contains("<mark>"))),
+            "InfixTerms highlight_body must return snippets for every hit"
+        );
+
+        // Compact down to 1 segment and confirm exact MatchAll parity + clean no-op second compact.
+        eng.compact(1).unwrap();
+        let after_compact_ids: Vec<u64> =
+            eng.search(&parse_query("*", 25)).hits.into_iter().map(|h| h.id).collect();
+        assert_eq!(
+            before_compact_ids, after_compact_ids,
+            "k-way multi-segment MatchAll merge must match single-segment canonical order"
+        );
+        let gen_before = eng.snap.load().generation;
+        eng.compact(1).unwrap();
+        let gen_after = eng.snap.load().generation;
+        assert_eq!(
+            gen_before, gen_after,
+            "compact() on already clean 1-segment index must be a no-op"
+        );
 
         drop(eng);
         let _ = fs::remove_dir_all(&dir);

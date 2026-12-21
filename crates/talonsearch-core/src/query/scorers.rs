@@ -802,6 +802,7 @@ pub(super) fn search_l1_groups_and(
     order.sort_unstable_by_key(|&gi| groups[gi].iter().map(|m| u64::from(m.meta.df)).sum::<u64>());
 
     let mut acc: FxHashMap<u32, f32> = FxHashMap::default();
+    let mut acc_docs: Vec<u32> = Vec::new();
     let mut min_acc = u32::MAX;
     let mut max_acc = 0u32;
 
@@ -825,59 +826,81 @@ pub(super) fn search_l1_groups_and(
         for &sm in &groups[gi] {
             let gidf = sm.term_idf;
             let mut cursor = PostingCursor::new(&seg.postings_mmap, sm);
-            if let Some(lo) = lo_bound {
-                cursor.advance_to(bp, lo);
-            }
-            while !cursor.exhausted {
-                let d = cursor.current_doc();
-                if d > hi_bound {
-                    break;
-                }
-                let candidate_ok = if step == 0 {
-                    doc_passes_filter(d, filter_bm, filter_range, has_tombstones, tombstones)
-                } else {
-                    acc.contains_key(&d)
+            let mut score_current = |cursor: &mut PostingCursor<'_>, d: u32| {
+                let qtf = cursor.current_packed_tf(bp);
+                let quick_ok = match field_mask {
+                    FieldMask::All | FieldMask::Body => true,
+                    FieldMask::TitleAndCode | FieldMask::Code => (qtf & 1) != 0,
+                    FieldMask::Title => (qtf & 2) != 0,
                 };
-                if candidate_ok {
-                    let qtf = cursor.current_packed_tf(bp);
-                    let quick_ok = match field_mask {
-                        FieldMask::All | FieldMask::Body => true,
-                        FieldMask::TitleAndCode | FieldMask::Code => (qtf & 1) != 0,
-                        FieldMask::Title => (qtf & 2) != 0,
-                    };
-                    if quick_ok && !((qtf & 1) == 0 && body_weight_zero) {
-                        let sc_opt = if need_pos {
-                            cursor.current_positions(
-                                bp,
-                                &seg.positions_mmap,
-                                &mut pos_cache,
-                                &mut pos_vec,
-                            );
-                            let (tf_t, tf_c, tf_b) = count_field_tfs(&pos_vec);
-                            let mask_ok = match field_mask {
-                                FieldMask::All => true,
-                                FieldMask::TitleAndCode => tf_t > 0 || tf_c > 0,
-                                FieldMask::Title => tf_t > 0,
-                                FieldMask::Code => tf_c > 0,
-                                FieldMask::Body => tf_b > 0,
-                            };
-                            if !mask_ok {
-                                None
-                            } else if let Some(fw) = fw_sanitized {
-                                let s = bm25f_weighted_score(gidf, tf_t, tf_c, tf_b, fw);
-                                (s > 0.0).then_some(s)
-                            } else {
-                                Some(bm25f_score_from_qtf(gidf, qtf))
-                            }
+                if quick_ok && !((qtf & 1) == 0 && body_weight_zero) {
+                    let sc_opt = if need_pos {
+                        cursor.current_positions(
+                            bp,
+                            &seg.positions_mmap,
+                            &mut pos_cache,
+                            &mut pos_vec,
+                        );
+                        let (tf_t, tf_c, tf_b) = count_field_tfs(&pos_vec);
+                        let mask_ok = match field_mask {
+                            FieldMask::All => true,
+                            FieldMask::TitleAndCode => tf_t > 0 || tf_c > 0,
+                            FieldMask::Title => tf_t > 0,
+                            FieldMask::Code => tf_c > 0,
+                            FieldMask::Body => tf_b > 0,
+                        };
+                        if !mask_ok {
+                            None
+                        } else if let Some(fw) = fw_sanitized {
+                            let s = bm25f_weighted_score(gidf, tf_t, tf_c, tf_b, fw);
+                            (s > 0.0).then_some(s)
                         } else {
                             Some(bm25f_score_from_qtf(gidf, qtf))
-                        };
-                        if let Some(sc) = sc_opt {
-                            gmap.entry(d).and_modify(|e| *e = e.max(sc)).or_insert(sc);
                         }
+                    } else {
+                        Some(bm25f_score_from_qtf(gidf, qtf))
+                    };
+                    if let Some(sc) = sc_opt {
+                        gmap.entry(d).and_modify(|e| *e = e.max(sc)).or_insert(sc);
                     }
                 }
-                cursor.next_doc(bp);
+            };
+
+            // Sparse-seed fast path: when surviving candidates are much sparser than this term's
+            // posting list, seek directly to each sorted candidate doc via skip tables instead of
+            // linearly scanning the entire posting list.
+            if step > 0 && acc_docs.len().saturating_mul(8) < sm.meta.df as usize {
+                for &target in &acc_docs {
+                    if target > hi_bound {
+                        break;
+                    }
+                    let landed = cursor.advance_to(bp, target);
+                    if landed == u32::MAX {
+                        break;
+                    }
+                    if landed == target {
+                        score_current(&mut cursor, target);
+                    }
+                }
+            } else {
+                if let Some(lo) = lo_bound {
+                    cursor.advance_to(bp, lo);
+                }
+                while !cursor.exhausted {
+                    let d = cursor.current_doc();
+                    if d > hi_bound {
+                        break;
+                    }
+                    let candidate_ok = if step == 0 {
+                        doc_passes_filter(d, filter_bm, filter_range, has_tombstones, tombstones)
+                    } else {
+                        acc.contains_key(&d)
+                    };
+                    if candidate_ok {
+                        score_current(&mut cursor, d);
+                    }
+                    cursor.next_doc(bp);
+                }
             }
         }
 
@@ -885,19 +908,21 @@ pub(super) fn search_l1_groups_and(
             return (Vec::new(), 0);
         }
         if step == 0 {
+            acc_docs.clear();
+            acc_docs.reserve(gmap.len());
             for &d in gmap.keys() {
-                min_acc = min_acc.min(d);
-                max_acc = max_acc.max(d);
+                acc_docs.push(d);
             }
+            acc_docs.sort_unstable();
+            min_acc = acc_docs[0];
+            max_acc = *acc_docs.last().unwrap();
             acc = gmap;
         } else {
-            min_acc = u32::MAX;
-            max_acc = 0;
+            acc_docs.clear();
             acc.retain(|&d, total_sc| {
                 if let Some(&gsc) = gmap.get(&d) {
                     *total_sc += gsc;
-                    min_acc = min_acc.min(d);
-                    max_acc = max_acc.max(d);
+                    acc_docs.push(d);
                     true
                 } else {
                     false
@@ -906,6 +931,9 @@ pub(super) fn search_l1_groups_and(
             if acc.is_empty() {
                 return (Vec::new(), 0);
             }
+            acc_docs.sort_unstable();
+            min_acc = acc_docs[0];
+            max_acc = *acc_docs.last().unwrap();
         }
     }
 
@@ -1044,7 +1072,13 @@ pub(super) fn search_l1_metas_scored(
             &mut facet_bm_out,
         )
     } else if !require_all {
-        if need_exact_total || field_mask == FieldMask::TitleAndCode || facet_bm_out.is_some() {
+        // Broad OR expansions (`> 64` terms, e.g. `*ab*` or `a*`) use the binary-heap DAAT
+        // merger (`O(N log K)`) instead of BMW's linear cursor array (`O(N * K)`).
+        if need_exact_total
+            || field_mask == FieldMask::TitleAndCode
+            || facet_bm_out.is_some()
+            || metas.len() > 64
+        {
             search_or_exact(
                 seg,
                 bp,
@@ -2319,17 +2353,22 @@ pub(super) fn search_or_bmw(
     let mut heap: BinaryHeap<ScoredDoc> = BinaryHeap::with_capacity(limit + 1);
     let mut threshold = initial_threshold;
     let mut eval_count = 0u64;
+    // Track how many prefix slots in `order` were modified on the previous iteration so we
+    // re-insert only those slots into the already-sorted tail instead of scanning all K slots.
+    let mut dirty_prefix = 0usize;
 
     loop {
-        // Insertion-sort maintains sorted `order` in O(K) over contiguous 8-byte `(doc, idx)` pairs.
-        for idx in 1..order.len() {
-            let key = order[idx];
-            let mut j = idx;
-            while j > 0 && order[j - 1].0 > key.0 {
-                order[j] = order[j - 1];
-                j -= 1;
+        if dirty_prefix > 0 {
+            let cap = dirty_prefix.min(order.len());
+            for idx in (0..cap).rev() {
+                let key = order[idx];
+                let mut j = idx;
+                while j + 1 < order.len() && order[j + 1].0 < key.0 {
+                    order[j] = order[j + 1];
+                    j += 1;
+                }
+                order[j] = key;
             }
-            order[j] = key;
         }
         while order.last().is_some_and(|&(d, _)| d == u32::MAX || d > hi_bound) {
             order.pop();
@@ -2388,6 +2427,7 @@ pub(super) fn search_or_bmw(
                 let ci = slot.1 as usize;
                 slot.0 = cursors[ci].advance_to(bp, target);
             }
+            dirty_prefix = p_end + 1;
             continue;
         }
 
@@ -2410,6 +2450,7 @@ pub(super) fn search_or_bmw(
                     slot.0 = c.current_doc();
                 }
             }
+            dirty_prefix = p_end + 1;
             if passes {
                 eval_count += 1;
                 push_top_k_flags(
@@ -2426,6 +2467,7 @@ pub(super) fn search_or_bmw(
         } else {
             let ci = order[0].1 as usize;
             order[0].0 = cursors[ci].advance_to(bp, pivot_doc);
+            dirty_prefix = 1;
         }
     }
 

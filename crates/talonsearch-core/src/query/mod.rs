@@ -18,8 +18,8 @@ use self::scorers::{
     search_l1_terms_general,
 };
 use crate::analyzer::{
-    highlight_phrase_exact_opts, highlight_prefix_snippet_opts, highlight_snippet_at_pos_opts,
-    highlight_snippet_opts, Analyzer, SnippetOpts,
+    highlight_infix_snippet_opts, highlight_phrase_exact_opts, highlight_prefix_snippet_opts,
+    highlight_snippet_at_pos_opts, highlight_snippet_opts, Analyzer, SnippetOpts,
 };
 use crate::codec::{bm25f_score_from_qtf, idf, pack_bm25f_tf};
 use crate::dict::{FrontCodedBlockCache, TermMeta};
@@ -579,6 +579,7 @@ fn execute_search_multi_inner(
                         &req.filter,
                         &exclude_stems,
                         req.field_weights,
+                        req.enable_proximity_boost && !has_syn,
                         total_corpus_docs,
                         l0_lim,
                         l0_fc.as_mut(),
@@ -705,7 +706,7 @@ fn execute_search_multi_inner(
             (vec![lower], HighlightMode::Prefix, *highlight_body)
         }
 
-        QueryKind::Infix { needle, field_mask } => {
+        QueryKind::Infix { needle, field_mask, highlight_body } => {
             let lower = needle.to_lowercase();
             execute_expanded_multi(
                 segments,
@@ -727,10 +728,10 @@ fn execute_search_multi_inner(
                 &mut total_hits,
                 &mut merged_facets,
             );
-            (Vec::new(), HighlightMode::Terms, false)
+            (vec![lower], HighlightMode::Infix, *highlight_body)
         }
 
-        QueryKind::InfixTerms { needles, require_all, field_mask } => {
+        QueryKind::InfixTerms { needles, require_all, field_mask, highlight_body } => {
             let lowered: Vec<String> = needles.iter().map(|n| n.to_lowercase()).collect();
             if !lowered.is_empty() && (!*require_all || lowered.iter().all(|n| n.len() >= 2)) {
                 if !*require_all || lowered.len() == 1 {
@@ -787,7 +788,7 @@ fn execute_search_multi_inner(
                     );
                 }
             }
-            (Vec::new(), HighlightMode::Terms, false)
+            (lowered, HighlightMode::Infix, *highlight_body)
         }
 
         QueryKind::Fuzzy { term, max_dist } => {
@@ -872,8 +873,14 @@ fn execute_search_multi_inner(
         }
     };
 
+    let effective_sort =
+        if matches!(req.query, QueryKind::MatchAll) && req.sort_by == SortBy::Relevance {
+            SortBy::IdAsc
+        } else {
+            req.sort_by
+        };
     if !single_clean || custom_sort {
-        match req.sort_by {
+        match effective_sort {
             SortBy::Relevance => {
                 // Sort descending by score; if equal-score hits span multiple segments/L0, break
                 // ties by the exact canonical clustering key `(tenant_id, status_key, year_rev, id)`
@@ -885,7 +892,8 @@ fn execute_search_multi_inner(
                         .then_with(|| a.internal_doc.cmp(&b.internal_doc))
                         .then_with(|| a.ext_id.cmp(&b.ext_id))
                 });
-                let has_cross_seg_tie = all_hits.windows(2).any(|w| {
+                let check_len = all_hits.len().min(fetch_limit.saturating_add(1));
+                let has_cross_seg_tie = all_hits[..check_len].windows(2).any(|w| {
                     w[0].score.to_bits() == w[1].score.to_bits() && w[0].seg_idx != w[1].seg_idx
                 });
                 if has_cross_seg_tie {
@@ -903,7 +911,7 @@ fn execute_search_multi_inner(
                         }
                     };
                     let mut i = 0usize;
-                    while i < all_hits.len() {
+                    while i < all_hits.len() && i < fetch_limit {
                         let bits = all_hits[i].score.to_bits();
                         let mut j = i + 1;
                         while j < all_hits.len() && all_hits[j].score.to_bits() == bits {
@@ -912,17 +920,57 @@ fn execute_search_multi_inner(
                         if j - i > 1
                             && all_hits[i..j].windows(2).any(|w| w[0].seg_idx != w[1].seg_idx)
                         {
-                            let mut keyed: Vec<((u32, u64, u32, u64), usize)> =
-                                (i..j).map(|idx| (cluster_key(&all_hits[idx]), idx)).collect();
-                            keyed.sort_unstable_by_key(|&(k, _)| k);
-                            let mut reordered: Vec<InternalHit> = Vec::with_capacity(j - i);
-                            let mut slots: Vec<Option<InternalHit>> =
-                                all_hits[i..j].iter().map(|h| Some(InternalHit { ..*h })).collect();
-                            for (_, orig_idx) in keyed {
-                                reordered.push(slots[orig_idx - i].take().unwrap());
+                            // Each L1 segment's contiguous run is already sorted by canonical
+                            // cluster key (internal_doc order). K-way merge only the `need`
+                            // winners inside `fetch_limit`, decoding at most `runs + need - 1`
+                            // docs instead of all `j - i` tied candidates.
+                            let need = (fetch_limit - i).min(j - i);
+                            let mut runs: Vec<Vec<InternalHit>> = Vec::new();
+                            let mut pos = i;
+                            while pos < j {
+                                let sidx = all_hits[pos].seg_idx;
+                                let start = pos;
+                                while pos < j && all_hits[pos].seg_idx == sidx {
+                                    pos += 1;
+                                }
+                                let mut run: Vec<InternalHit> = all_hits[start..pos]
+                                    .iter()
+                                    .map(|h| InternalHit { ..*h })
+                                    .collect();
+                                if sidx == usize::MAX && run.len() > 1 {
+                                    let mut keyed: Vec<((u32, u64, u32, u64), usize)> = run
+                                        .iter()
+                                        .enumerate()
+                                        .map(|(ri, h)| (cluster_key(h), ri))
+                                        .collect();
+                                    keyed.sort_unstable_by_key(|&(k, _)| k);
+                                    let mut slots: Vec<Option<InternalHit>> =
+                                        run.into_iter().map(Some).collect();
+                                    run = keyed
+                                        .into_iter()
+                                        .map(|(_, ri)| slots[ri].take().unwrap())
+                                        .collect();
+                                }
+                                runs.push(run);
                             }
-                            for (off, h) in reordered.into_iter().enumerate() {
-                                all_hits[i + off] = h;
+                            let mut heads = Vec::with_capacity(runs.len());
+                            for (ri, run) in runs.iter().enumerate() {
+                                heads.push((cluster_key(&run[0]), ri, 0usize));
+                            }
+                            let mut written = 0usize;
+                            while written < need && !heads.is_empty() {
+                                let best_hi =
+                                    (0..heads.len()).min_by_key(|&hi| heads[hi].0).unwrap();
+                                let (_, ri, off) = heads[best_hi];
+                                all_hits[i + written] = InternalHit { ..runs[ri][off] };
+                                written += 1;
+                                let next_off = off + 1;
+                                if next_off < runs[ri].len() && written < need {
+                                    heads[best_hi] =
+                                        (cluster_key(&runs[ri][next_off]), ri, next_off);
+                                } else {
+                                    heads.swap_remove(best_hi);
+                                }
                             }
                         }
                         i = j;
@@ -1198,6 +1246,7 @@ enum HighlightMode {
     Terms,
     Phrase,
     Prefix,
+    Infix,
 }
 
 #[inline]
@@ -1221,6 +1270,7 @@ fn render_snippet_body_opt(
         HighlightMode::Prefix => {
             stems.first().and_then(|pfx| highlight_prefix_snippet_opts(body, pfx, opts))
         }
+        HighlightMode::Infix => highlight_infix_snippet_opts(body, stems, opts),
         HighlightMode::Terms => highlight_snippet_opts(body, stems, false, stemmer, opts),
     }
 }
@@ -1244,6 +1294,14 @@ fn render_snippet_fallback(
                 if let Some(s) = highlight_prefix_snippet_opts(code, pfx, opts) {
                     return s;
                 }
+            }
+        }
+        HighlightMode::Infix => {
+            if let Some(s) = highlight_infix_snippet_opts(title, stems, opts) {
+                return s;
+            }
+            if let Some(s) = highlight_infix_snippet_opts(code, stems, opts) {
+                return s;
             }
         }
         HighlightMode::Phrase | HighlightMode::Terms => {
@@ -1557,6 +1615,7 @@ fn execute_expanded_multi<FSeg, FL0>(
             filter,
             exclude_stems,
             field_weights,
+            false,
             total_corpus_docs,
             l0_lim,
             l0_fc.as_mut(),
@@ -1650,9 +1709,14 @@ fn execute_infix_and_multi(
             }
         }
 
+        // Sum exact global DF directly from the already-resolved TIDs in every matching segment,
+        // falling back to `lookup_term` ONLY on segments where `seg_grps` was empty (because one
+        // needle missed in that segment while another needle may still have matching terms there).
         let mut global_df: FxHashMap<String, u32> = FxHashMap::default();
-        for (seg, seg_grps) in segments.iter().zip(&per_seg_groups) {
+        let mut empty_seg_indices: Vec<usize> = Vec::new();
+        for (si, (seg, seg_grps)) in segments.iter().zip(&per_seg_groups).enumerate() {
             if seg_grps.is_empty() {
+                empty_seg_indices.push(si);
                 continue;
             }
             let mut seg_unique_tids: FxHashSet<u32> = FxHashSet::default();
@@ -1663,9 +1727,12 @@ fn execute_infix_and_multi(
             sorted_tids.sort_unstable();
             let mut fc_cache = FrontCodedBlockCache::default();
             for tid in sorted_tids {
+                let mdf = seg.dict.term_metas[tid as usize].df;
                 let stem = fc_cache.get(&seg.dict.terms, tid);
-                if !global_df.contains_key(stem) {
-                    global_df.insert(stem.to_owned(), 0);
+                if let Some(slot) = global_df.get_mut(stem) {
+                    *slot = slot.saturating_add(mdf);
+                } else {
+                    global_df.insert(stem.to_owned(), mdf);
                 }
             }
         }
@@ -1673,16 +1740,17 @@ fn execute_infix_and_multi(
             global_df.entry(st.clone()).or_insert(0);
             l0_flat_stems.push(st);
         }
-        // Sum exact global DF across every segment and L0 so scores stay identical before and
-        // after compaction even when some segments match only a subset of the required needles.
-        for (stem, slot) in &mut global_df {
-            let mut gdf = l0.term_df(stem);
-            for seg in segments {
-                if let Some((_, m)) = seg.dict.lookup_term(stem) {
-                    gdf = gdf.saturating_add(m.df);
+        if !l0.is_empty() || !empty_seg_indices.is_empty() {
+            for (stem, slot) in &mut global_df {
+                if !l0.is_empty() {
+                    *slot = slot.saturating_add(l0.term_df(stem));
+                }
+                for &si in &empty_seg_indices {
+                    if let Some((_, m)) = segments[si].dict.lookup_term(stem) {
+                        *slot = slot.saturating_add(m.df);
+                    }
                 }
             }
-            *slot = gdf;
         }
         if !l0_flat_stems.is_empty() {
             l0_global_idfs = l0_flat_stems

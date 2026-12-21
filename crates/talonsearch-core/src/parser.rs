@@ -312,9 +312,12 @@ fn try_parse_infix_query(rest: &str, field_mask: FieldMask) -> Option<(QueryKind
     }
     if needles.len() == 1 {
         return Some((
-            QueryKind::Infix { needle: needles.pop().unwrap(), field_mask },
+            QueryKind::Infix { needle: needles.pop().unwrap(), field_mask, highlight_body: false },
             exclude_terms,
         ));
     }
-    Some((QueryKind::InfixTerms { needles, require_all: !saw_or, field_mask }, exclude_terms))
+    Some((
+        QueryKind::InfixTerms { needles, require_all: !saw_or, field_mask, highlight_body: false },
+        exclude_terms,
+    ))
 }

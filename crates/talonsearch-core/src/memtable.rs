@@ -382,7 +382,7 @@ impl L0Memtable {
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "L0 term scorer with global IDFs, field weights, exclusions and optional facets"
+        reason = "L0 term scorer with global IDFs, field weights, proximity boost, exclusions and optional facets"
     )]
     pub fn search_terms(
         &self,
@@ -393,6 +393,7 @@ impl L0Memtable {
         filter: &FilterSpec,
         exclude_stems: &[String],
         field_weights: Option<FieldWeights>,
+        enable_proximity_boost: bool,
         total_corpus_docs: u32,
         limit: usize,
         mut facets_out: Option<&mut FacetCounts>,
@@ -406,12 +407,24 @@ impl L0Memtable {
         } else {
             Self::build_excluded_locals(&guard, exclude_stems)
         };
+        let do_prox = enable_proximity_boost
+            && stems.len() >= 2
+            && stems.len() <= 16
+            && field_weights.is_none()
+            && field_mask == FieldMask::All;
+        let mut idf_sum = 0.0f32;
         let mut doc_scores: FxHashMap<u32, (f32, usize)> = FxHashMap::default();
+        let mut matched_lists: Vec<&[L0Posting]> =
+            Vec::with_capacity(if do_prox { stems.len() } else { 0 });
         for (si, stem) in stems.iter().enumerate() {
             if let Some(plist) = guard.postings.get(stem) {
                 let term_idf = term_idfs
                     .and_then(|s| s.get(si).copied())
                     .unwrap_or_else(|| idf(total_corpus_docs.max(1), plist.len() as u32));
+                idf_sum += term_idf;
+                if do_prox {
+                    matched_lists.push(plist.as_slice());
+                }
                 for p in plist {
                     if !excluded.is_empty() && excluded.contains(&p.local_idx) {
                         continue;
@@ -451,11 +464,27 @@ impl L0Memtable {
                 }
             }
         }
+        let can_prox = do_prox && matched_lists.len() == stems.len();
+        let mut pos_slices: Vec<&[u32]> =
+            Vec::with_capacity(if can_prox { stems.len() } else { 0 });
         let mut total = 0u64;
         let mut out = Vec::with_capacity(doc_scores.len().min(limit.max(1)));
-        for (idx, (sc, matched)) in doc_scores {
+        for (idx, (mut sc, matched)) in doc_scores {
             if !require_all || matched == stems.len() {
                 total += 1;
+                if can_prox && matched == stems.len() {
+                    pos_slices.clear();
+                    for pl in &matched_lists {
+                        if let Ok(pi) = pl.binary_search_by_key(&idx, |p| p.local_idx) {
+                            pos_slices.push(&pl[pi].positions);
+                        }
+                    }
+                    if pos_slices.len() == stems.len() {
+                        if let Some(wf) = best_weighted_proximity_masked(&pos_slices, 0b111) {
+                            sc += 0.85 * idf_sum * wf;
+                        }
+                    }
+                }
                 let doc = &guard.docs[idx as usize].doc;
                 if let Some(ref mut fc) = facets_out {
                     accumulate_doc_facets(fc, doc);
@@ -464,10 +493,15 @@ impl L0Memtable {
                 out.push((doc.id, sc, doc.year, ck));
             }
         }
+        let cmp = |a: &(u64, f32, u32, (u32, u64, u32, u64)),
+                   b: &(u64, f32, u32, (u32, u64, u32, u64))| {
+            b.1.total_cmp(&a.1).then_with(|| a.3.cmp(&b.3))
+        };
         if out.len() > limit {
-            out.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.3.cmp(&b.3)));
+            out.select_nth_unstable_by(limit, cmp);
             out.truncate(limit);
         }
+        out.sort_by(cmp);
         (out.into_iter().map(|(id, sc, yr, _)| (id, sc, yr)).collect(), total)
     }
 
@@ -573,10 +607,15 @@ impl L0Memtable {
                 out.push((doc.id, total_sc, doc.year, ck));
             }
         }
+        let cmp = |a: &(u64, f32, u32, (u32, u64, u32, u64)),
+                   b: &(u64, f32, u32, (u32, u64, u32, u64))| {
+            b.1.total_cmp(&a.1).then_with(|| a.3.cmp(&b.3))
+        };
         if out.len() > limit {
-            out.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.3.cmp(&b.3)));
+            out.select_nth_unstable_by(limit, cmp);
             out.truncate(limit);
         }
+        out.sort_by(cmp);
         (out.into_iter().map(|(id, sc, yr, _)| (id, sc, yr)).collect(), total)
     }
 
@@ -662,10 +701,14 @@ impl L0Memtable {
                 }
             }
         }
+        let cmp = |a: &(u64, f32, Option<u32>, u32), b: &(u64, f32, Option<u32>, u32)| {
+            b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0))
+        };
         if out.len() > limit {
-            out.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            out.select_nth_unstable_by(limit, cmp);
             out.truncate(limit);
         }
+        out.sort_by(cmp);
         (out, total)
     }
 
@@ -701,13 +744,17 @@ impl L0Memtable {
             }
             out.push((entry.doc.id, 1.0f32, entry.doc.year));
         }
-        match sort_by {
-            SortBy::YearDesc => out.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0))),
-            SortBy::YearAsc => out.sort_by(|a, b| a.2.cmp(&b.2).then_with(|| a.0.cmp(&b.0))),
-            SortBy::IdDesc => out.sort_by_key(|a| std::cmp::Reverse(a.0)),
-            SortBy::Relevance | SortBy::IdAsc => out.sort_by_key(|a| a.0),
+        let cmp = |a: &(u64, f32, u32), b: &(u64, f32, u32)| match sort_by {
+            SortBy::YearDesc => b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)),
+            SortBy::YearAsc => a.2.cmp(&b.2).then_with(|| a.0.cmp(&b.0)),
+            SortBy::IdDesc => b.0.cmp(&a.0),
+            SortBy::Relevance | SortBy::IdAsc => a.0.cmp(&b.0),
+        };
+        if out.len() > limit {
+            out.select_nth_unstable_by(limit, cmp);
+            out.truncate(limit);
         }
-        out.truncate(limit);
+        out.sort_by(cmp);
         (out, total)
     }
 

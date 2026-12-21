@@ -347,11 +347,10 @@ impl FlatSearchBody {
                     match &mut kind {
                         QueryKind::Terms { highlight_body, .. }
                         | QueryKind::Phrase { highlight_body, .. }
-                        | QueryKind::Prefix { highlight_body, .. } => *highlight_body = true,
-                        QueryKind::Infix { .. }
-                        | QueryKind::InfixTerms { .. }
-                        | QueryKind::Fuzzy { .. }
-                        | QueryKind::MatchAll => {}
+                        | QueryKind::Prefix { highlight_body, .. }
+                        | QueryKind::Infix { highlight_body, .. }
+                        | QueryKind::InfixTerms { highlight_body, .. } => *highlight_body = true,
+                        QueryKind::Fuzzy { .. } | QueryKind::MatchAll => {}
                     }
                 }
                 return Ok(SearchRequest {

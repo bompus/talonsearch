@@ -643,6 +643,46 @@ pub fn highlight_prefix_snippet_opts(
     Some(format_window_multi_opts(text, &matches, 1, opts))
 }
 
+/// Infix snippet highlighter: highlights every token whose lowercased surface contains any
+/// needle in `needles_lower`, centered on the densest multi-needle window.
+pub fn highlight_infix_snippet_opts(
+    text: &str,
+    needles_lower: &[String],
+    opts: SnippetOpts<'_>,
+) -> Option<String> {
+    if text.is_empty() || needles_lower.is_empty() {
+        return None;
+    }
+    let mut buf = [0u8; 64];
+    let mut matches: Vec<(usize, usize, usize)> = Vec::new();
+    for_each_token_span(text, |_tok_idx, s, i| {
+        let tok_slice = &text[s..i];
+        let matched_idx = if tok_slice.is_ascii() && tok_slice.len() <= buf.len() {
+            let bytes = tok_slice.as_bytes();
+            for (dst, &src) in buf[..bytes.len()].iter_mut().zip(bytes) {
+                *dst = src.to_ascii_lowercase();
+            }
+            #[expect(
+                unsafe_code,
+                reason = "ASCII alphanumeric token lowercased into stack buffer is valid UTF-8"
+            )]
+            let lower = unsafe { std::str::from_utf8_unchecked(&buf[..bytes.len()]) };
+            needles_lower.iter().position(|n| !n.is_empty() && lower.contains(n.as_str()))
+        } else {
+            let lower = tok_slice.to_lowercase();
+            needles_lower.iter().position(|n| !n.is_empty() && lower.contains(n.as_str()))
+        };
+        if let Some(ni) = matched_idx {
+            matches.push((s, i, ni));
+        }
+        true
+    });
+    if matches.is_empty() {
+        return None;
+    }
+    Some(format_window_multi_opts(text, &matches, needles_lower.len(), opts))
+}
+
 /// Fast exact-phrase-only highlighter with first-byte ASCII pre-filtering (skips ~95% of tokens
 /// without lowercasing or stemming). Returns `None` when the exact phrase does not occur in `text`.
 pub fn highlight_phrase_exact_opts(

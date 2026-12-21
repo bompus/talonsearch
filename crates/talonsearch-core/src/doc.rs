@@ -228,6 +228,8 @@ pub enum QueryKind {
         needle: String,
         #[serde(default)]
         field_mask: FieldMask,
+        #[serde(default)]
+        highlight_body: bool,
     },
     InfixTerms {
         needles: Vec<String>,
@@ -235,6 +237,8 @@ pub enum QueryKind {
         require_all: bool,
         #[serde(default)]
         field_mask: FieldMask,
+        #[serde(default)]
+        highlight_body: bool,
     },
     Fuzzy {
         term: String,
@@ -408,13 +412,12 @@ impl ParsedSearchRequest {
             match &mut req.query {
                 QueryKind::Terms { highlight_body, .. }
                 | QueryKind::Phrase { highlight_body, .. }
-                | QueryKind::Prefix { highlight_body, .. } => {
+                | QueryKind::Prefix { highlight_body, .. }
+                | QueryKind::Infix { highlight_body, .. }
+                | QueryKind::InfixTerms { highlight_body, .. } => {
                     *highlight_body = true;
                 }
-                QueryKind::Infix { .. }
-                | QueryKind::InfixTerms { .. }
-                | QueryKind::Fuzzy { .. }
-                | QueryKind::MatchAll => {}
+                QueryKind::Fuzzy { .. } | QueryKind::MatchAll => {}
             }
         }
         req
