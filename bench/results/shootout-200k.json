@@ -10,13 +10,13 @@
     {
       "id": "talonsearch_embedded",
       "label": "TalonSearch (Embedded FFI)",
-      "version": "0.1.0 (segment-v2)",
+      "version": "0.1.0 (segment-v2.1)",
       "license": "MIT",
       "highlight": true,
       "caps": 10,
-      "buildSec": 0.4,
-      "indexDiskMB": 34.48,
-      "steadyRssMB": 78.2,
+      "buildSec": 0.379,
+      "indexDiskMB": 29.5,
+      "steadyRssMB": 65.0,
       "deterministic": true,
       "features": {
         "stemming": true,
@@ -29,28 +29,28 @@
         "pgCdc": true
       },
       "p50Ms": {
-        "Q1_common": 0.0017,
-        "Q2_stem": 0.0047,
-        "Q3_or": 0.0602,
-        "Q4_phrase": 0.049,
+        "Q1_common": 0.0024,
+        "Q2_stem": 0.0056,
+        "Q3_or": 0.0545,
+        "Q4_phrase": 0.0523,
         "Q5_infix": 0.0093,
-        "Q6_rare": 0.0012,
-        "Q7_acl": 0.0786,
-        "Q8_fuzzy": 0.0156,
-        "Q9_snippet": 0.051,
-        "Q10_freshness": 0.0095
+        "Q6_rare": 0.0013,
+        "Q7_acl": 0.0765,
+        "Q8_fuzzy": 0.0148,
+        "Q9_snippet": 0.0518,
+        "Q10_freshness": 0.0099
       }
     },
     {
       "id": "talonsearch_daemon",
       "label": "TalonSearch (Daemon HTTP/UDS)",
-      "version": "0.1.0 (segment-v2)",
+      "version": "0.1.0 (segment-v2.1)",
       "license": "MIT",
       "highlight": true,
       "caps": 10,
-      "buildSec": 0.4,
-      "indexDiskMB": 34.48,
-      "steadyRssMB": 47.9,
+      "buildSec": 0.379,
+      "indexDiskMB": 29.5,
+      "steadyRssMB": 39.7,
       "deterministic": true,
       "features": {
         "stemming": true,
@@ -63,16 +63,16 @@
         "pgCdc": true
       },
       "p50Ms": {
-        "Q1_common": 0.0181,
-        "Q2_stem": 0.0216,
-        "Q3_or": 0.0775,
-        "Q4_phrase": 0.0634,
+        "Q1_common": 0.0177,
+        "Q2_stem": 0.0225,
+        "Q3_or": 0.0845,
+        "Q4_phrase": 0.0832,
         "Q5_infix": 0.0258,
         "Q6_rare": 0.016,
-        "Q7_acl": 0.1146,
-        "Q8_fuzzy": 0.0328,
-        "Q9_snippet": 0.0859,
-        "Q10_freshness": 0.0368
+        "Q7_acl": 0.0999,
+        "Q8_fuzzy": 0.0329,
+        "Q9_snippet": 0.0804,
+        "Q10_freshness": 0.0364
       }
     },
     {

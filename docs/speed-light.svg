@@ -7,16 +7,16 @@
   <g font-family="ui-sans-serif,system-ui,sans-serif">
   <text x="200" y="85" text-anchor="end" font-size="12" font-weight="700" fill="#1f2328">Native FFI (embedded)</text>
   <rect x="212" y="72" width="370" height="17" rx="4" fill="#eaeef2"/>
-  <rect x="212" y="72" width="158.2" height="17" rx="4" fill="#1a7f37"/>
-  <text x="592" y="85" font-family="ui-monospace,SFMono-Regular,monospace" font-size="11.5" font-weight="700" fill="#1a7f37">0.0248 ms</text>
+  <rect x="212" y="72" width="223.6" height="17" rx="4" fill="#1a7f37"/>
+  <text x="592" y="85" font-family="ui-monospace,SFMono-Regular,monospace" font-size="11.5" font-weight="700" fill="#1a7f37">0.0268 ms</text>
   <text x="200" y="115" text-anchor="end" font-size="12" font-weight="700" fill="#1f2328">Hybrid read_only_live</text>
   <rect x="212" y="102" width="370" height="17" rx="4" fill="#eaeef2"/>
-  <rect x="212" y="102" width="152.4" height="17" rx="4" fill="#1a7f37"/>
-  <text x="592" y="115" font-family="ui-monospace,SFMono-Regular,monospace" font-size="11.5" font-weight="700" fill="#1a7f37">0.0239 ms</text>
+  <rect x="212" y="102" width="219.4" height="17" rx="4" fill="#1a7f37"/>
+  <text x="592" y="115" font-family="ui-monospace,SFMono-Regular,monospace" font-size="11.5" font-weight="700" fill="#1a7f37">0.0263 ms</text>
   <text x="200" y="145" text-anchor="end" font-size="12" font-weight="500" fill="#59636e">Daemon HTTP (Unix sock)</text>
   <rect x="212" y="132" width="370" height="17" rx="4" fill="#eaeef2"/>
   <rect x="212" y="132" width="330.4" height="17" rx="4" fill="#0969da"/>
-  <text x="592" y="145" font-family="ui-monospace,SFMono-Regular,monospace" font-size="11.5" font-weight="500" fill="#1f2328">0.0518 ms</text>
+  <text x="592" y="145" font-family="ui-monospace,SFMono-Regular,monospace" font-size="11.5" font-weight="500" fill="#1f2328">0.0396 ms</text>
   </g>
   <text x="20" y="182" font-family="ui-sans-serif,system-ui,sans-serif" font-size="11" fill="#59636e">Measured 2026-12-21 on 200,000 synthetic Zipfian docs · lower is better · source: bench/results/latest.json</text>
 </svg>

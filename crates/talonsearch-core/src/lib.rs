@@ -26,7 +26,7 @@ use crate::segment::{
 use crate::shm::{ShmReader, ShmWriter};
 use arc_swap::ArcSwap;
 use parking_lot::Mutex;
-use rustc_hash::FxHashSet;
+use roaring::RoaringBitmap;
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::fs;
@@ -45,7 +45,21 @@ struct EngineSnapshot {
     segment_dir: PathBuf,
     segment: Arc<MmapSegment>,
     l0: Arc<L0Memtable>,
-    tombstones: Arc<FxHashSet<u64>>,
+    /// Internal L1 document ordinals superseded or deleted in L0.
+    tombstones: Arc<RoaringBitmap>,
+}
+
+fn resolve_internal_tombstones(
+    seg: &MmapSegment,
+    ext_ids: impl IntoIterator<Item = u64>,
+) -> RoaringBitmap {
+    let mut bm = RoaringBitmap::new();
+    for id in ext_ids {
+        if let Some(internal) = seg.find_internal_id_by_ext_id(id) {
+            bm.insert(internal);
+        }
+    }
+    bm
 }
 
 /// TalonSearch core engine: immutable mmap L1 segment + CRC32-WAL L0 memtable + lock-free
@@ -123,7 +137,7 @@ impl TalonEngine {
         let (generation, seg_dir) = Self::read_manifest(root_dir)?;
         let segment = Arc::new(MmapSegment::open(&seg_dir)?);
         let wal_path = root_dir.join("l0.wal");
-        let (l0, tombstones, wal_offset) = L0Memtable::open_with_mode(
+        let (l0, ext_tombstones, wal_offset) = L0Memtable::open_with_mode(
             Some(&wal_path),
             writable,
             &schema,
@@ -131,6 +145,7 @@ impl TalonEngine {
             segment.meta.avgdl_code,
             segment.meta.avgdl_body,
         )?;
+        let tombstones = resolve_internal_tombstones(&segment, ext_tombstones);
         let shm_path = root_dir.join("state.shm");
         let (shm_writer, shm_reader) = if writable {
             (Some(ShmWriter::open_or_create(&shm_path, generation, wal_offset)?), None)
@@ -220,10 +235,11 @@ impl TalonEngine {
         if let Some(doc) = s.l0.get_doc(id) {
             return Some(doc);
         }
-        if s.tombstones.contains(&id) {
+        let internal = s.segment.find_internal_id_by_ext_id(id)?;
+        if s.tombstones.contains(internal) {
             return None;
         }
-        s.segment.get_doc_by_ext_id(id)
+        s.segment.get_doc_by_internal_id(internal)
     }
 
     pub fn is_read_only(&self) -> bool {
@@ -252,7 +268,7 @@ impl TalonEngine {
             if let Ok((new_gen, new_seg_dir)) = Self::read_manifest(&self.root_dir) {
                 if let Ok(new_seg) = MmapSegment::open(&new_seg_dir) {
                     let seg_arc = Arc::new(new_seg);
-                    if let Ok((new_l0, new_ts, new_off)) = L0Memtable::open_with_mode(
+                    if let Ok((new_l0, new_ext_ts, new_off)) = L0Memtable::open_with_mode(
                         Some(&wal_path),
                         false,
                         &self.schema,
@@ -260,6 +276,7 @@ impl TalonEngine {
                         seg_arc.meta.avgdl_code,
                         seg_arc.meta.avgdl_body,
                     ) {
+                        let new_ts = resolve_internal_tombstones(&seg_arc, new_ext_ts);
                         self.snap.store(Arc::new(EngineSnapshot {
                             generation: new_gen,
                             wal_offset: new_off,
@@ -280,19 +297,30 @@ impl TalonEngine {
                 cur.segment.meta.avgdl_code,
                 cur.segment.meta.avgdl_body,
             ) {
-                let mut next_ts = (*cur.tombstones).clone();
+                let mut added: Vec<u32> = Vec::new();
                 for id in ts_ids {
-                    if cur.segment.may_contain_ext_id(id) {
-                        next_ts.insert(id);
+                    if let Some(internal) = cur.segment.find_internal_id_by_ext_id(id) {
+                        if !cur.tombstones.contains(internal) {
+                            added.push(internal);
+                        }
                     }
                 }
+                let next_ts = if added.is_empty() {
+                    Arc::clone(&cur.tombstones)
+                } else {
+                    let mut bm = (*cur.tombstones).clone();
+                    for internal in added {
+                        bm.insert(internal);
+                    }
+                    Arc::new(bm)
+                };
                 self.snap.store(Arc::new(EngineSnapshot {
                     generation: cur.generation,
                     wal_offset: new_off,
                     segment_dir: cur.segment_dir.clone(),
                     segment: Arc::clone(&cur.segment),
                     l0: Arc::clone(&cur.l0),
-                    tombstones: Arc::new(next_ts),
+                    tombstones: next_ts,
                 }));
             }
         }
@@ -309,23 +337,22 @@ impl TalonEngine {
     }
 
     fn publish_wal_mutation(&self, cur: &EngineSnapshot, new_off: u64, tombstone_ids: &[u64]) {
-        let mut needs_clone = false;
+        let mut added: Vec<u32> = Vec::new();
         for &id in tombstone_ids {
-            if cur.segment.may_contain_ext_id(id) && !cur.tombstones.contains(&id) {
-                needs_clone = true;
-                break;
-            }
-        }
-        let next_ts = if needs_clone {
-            let mut ts = (*cur.tombstones).clone();
-            for &id in tombstone_ids {
-                if cur.segment.may_contain_ext_id(id) {
-                    ts.insert(id);
+            if let Some(internal) = cur.segment.find_internal_id_by_ext_id(id) {
+                if !cur.tombstones.contains(internal) {
+                    added.push(internal);
                 }
             }
-            Arc::new(ts)
-        } else {
+        }
+        let next_ts = if added.is_empty() {
             Arc::clone(&cur.tombstones)
+        } else {
+            let mut bm = (*cur.tombstones).clone();
+            for internal in added {
+                bm.insert(internal);
+            }
+            Arc::new(bm)
         };
         self.snap.store(Arc::new(EngineSnapshot {
             generation: cur.generation,
@@ -415,7 +442,7 @@ impl TalonEngine {
             segment_dir: next_seg_dir,
             segment: new_seg,
             l0: Arc::new(fresh_l0),
-            tombstones: Arc::new(FxHashSet::default()),
+            tombstones: Arc::new(RoaringBitmap::new()),
         }));
         if let Some(ref shm) = self.shm_writer {
             shm.publish(next_gen, new_wal_off);

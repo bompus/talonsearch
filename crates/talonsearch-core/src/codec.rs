@@ -5,18 +5,21 @@ use std::io;
 use zstd::dict::DecoderDictionary;
 
 pub const BLOCK_LEN: usize = BitPacker4x::BLOCK_LEN; // 128
-pub const BLOCK_HEADER_BYTES: usize = 16;
 pub const VARINT_MODE: u8 = 255;
 pub const TF_VARINT_NIBBLE: u8 = 15;
 pub const COLD_ZSTD_LEVEL: i32 = 9;
 
-/// Top 2 bits of `BlockHeader::pos_byte_len` tag the Segment v2 position block encoding.
+/// Top 2 bits of `BlockHeader::pos_byte_len` tag the Segment v2.1 position block encoding.
 pub const POS_TAG_SHIFT: u32 = 30;
 pub const POS_LEN_MASK: u32 = (1u32 << POS_TAG_SHIFT) - 1;
-/// Body-only PFOR-BP128 positions (no `<< 2` field shift, `field == 2` implied).
+/// Body-only PFOR-BP128 positions with `multi_pos` bitmap (unshifted, `field == 2` implied).
 pub const POS_TAG_BODY_PFOR: u32 = 0 << POS_TAG_SHIFT;
-/// Mixed-field PFOR-BP128 positions (`(pos << 2) | field_id`).
+/// Mixed-field PFOR-BP128 positions with `multi_pos` bitmap (`(pos << 2) | field_id`).
 pub const POS_TAG_MIXED_PFOR: u32 = 1 << POS_TAG_SHIFT;
+/// Body-only PFOR-BP128 positions where every doc in the block has `plen == 1` (no bitmap).
+pub const POS_TAG_BODY_SINGLE: u32 = 2 << POS_TAG_SHIFT;
+/// Mixed-field PFOR-BP128 positions where every doc in the block has `plen == 1` (no bitmap).
+pub const POS_TAG_MIXED_SINGLE: u32 = 3 << POS_TAG_SHIFT;
 
 pub const BM25_K1: f32 = 1.2;
 pub const B_TITLE: f32 = 0.50;
@@ -25,6 +28,9 @@ pub const B_BODY: f32 = 0.75;
 
 const TF_FLAG_HAS_TITLE_CODE: u8 = 0x10;
 const TF_FLAG_HAS_TITLE: u8 = 0x20;
+const TF_FLAG_DOC_PFOR: u8 = 0x40;
+const TF_FLAG_TF_PFOR: u8 = 0x80;
+const MAX_PFOR_EXC: usize = 32;
 
 thread_local! {
     static ZSTD_DCTX: RefCell<zstd::zstd_safe::DCtx<'static>> =
@@ -147,7 +153,9 @@ pub fn pack_bm25f_tf(
     (q << 2) | (in_title << 1) | in_title_code
 }
 
-/// Compact 16-byte Segment v2 posting block header (half the v1 size, with exact `has_title` bit).
+/// Compact Segment v2.1 varint-delta posting block header (~6–7 bytes for typical full blocks):
+/// `varint(first_doc_delta)`, `varint(span)`, `varint((pos_len << 2) | pos_tag)`,
+/// `doc_bits: u8`, `tf_meta: u8`, `max_qtf: u8`, plus tail-only `count_m1: u8`.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct BlockHeader {
     pub first_doc: u32,
@@ -157,6 +165,7 @@ pub struct BlockHeader {
     pub doc_bits: u8,
     pub tf_meta: u8,
     pub max_qtf: u8,
+    pub hdr_len: u8,
 }
 
 impl BlockHeader {
@@ -178,7 +187,13 @@ impl BlockHeader {
             doc_bits: 0,
             tf_meta: flags,
             max_qtf: if q6 > 63 { 63 } else { q6 as u8 },
+            hdr_len: 0,
         }
+    }
+
+    #[inline]
+    pub const fn header_bytes(&self) -> usize {
+        self.hdr_len as usize
     }
 
     #[inline]
@@ -202,6 +217,31 @@ impl BlockHeader {
     }
 
     #[inline]
+    pub const fn has_doc_pfor(&self) -> bool {
+        (self.tf_meta & TF_FLAG_DOC_PFOR) != 0
+    }
+
+    #[inline]
+    pub const fn has_tf_pfor(&self) -> bool {
+        (self.tf_meta & TF_FLAG_TF_PFOR) != 0
+    }
+
+    /// True iff this full 128-doc block has strictly consecutive doc IDs (`first_doc + i`).
+    #[inline]
+    pub const fn is_consecutive(&self) -> bool {
+        self.doc_bits == 0 && !self.has_doc_pfor()
+    }
+
+    #[inline]
+    pub fn doc_payload_bytes(&self, payload: &[u8]) -> usize {
+        if self.has_doc_pfor() {
+            2 + usize::from(self.doc_bits) * 16 + payload[0] as usize
+        } else {
+            usize::from(self.doc_bits) * 16
+        }
+    }
+
+    #[inline]
     pub const fn pos_payload_len(&self) -> usize {
         (self.pos_byte_len & POS_LEN_MASK) as usize
     }
@@ -212,42 +252,70 @@ impl BlockHeader {
     }
 
     #[inline]
-    pub fn write_to(&self, out: &mut Vec<u8>) {
-        out.extend_from_slice(&self.first_doc.to_le_bytes());
-        out.extend_from_slice(&self.last_doc.to_le_bytes());
-        out.extend_from_slice(&self.pos_byte_len.to_le_bytes());
-        out.push(self.count_m1);
+    pub fn write_to(&self, prev_last_doc: u32, is_first: bool, out: &mut Vec<u8>) {
+        let doc_delta = if is_first { self.first_doc } else { self.first_doc - prev_last_doc - 1 };
+        write_varint(doc_delta, out);
+        write_varint(self.last_doc - self.first_doc, out);
+        let tag2 = self.pos_byte_len >> POS_TAG_SHIFT;
+        let plen = self.pos_byte_len & POS_LEN_MASK;
+        write_varint((plen << 2) | tag2, out);
         out.push(self.doc_bits);
         out.push(self.tf_meta);
         out.push(self.max_qtf);
-    }
-
-    #[inline]
-    pub fn read_from(buf: &[u8]) -> Self {
-        Self {
-            first_doc: u32::from_le_bytes(buf[0..4].try_into().unwrap()),
-            last_doc: u32::from_le_bytes(buf[4..8].try_into().unwrap()),
-            pos_byte_len: u32::from_le_bytes(buf[8..12].try_into().unwrap()),
-            count_m1: buf[12],
-            doc_bits: buf[13],
-            tf_meta: buf[14],
-            max_qtf: buf[15],
+        if self.doc_bits == VARINT_MODE {
+            out.push(self.count_m1);
         }
     }
 
-    /// Total bytes occupied by this block (header + payload) in `postings.bin`.
+    #[inline]
+    pub fn read_from(buf: &[u8], prev_last_doc: u32, is_first: bool) -> Self {
+        let mut c = 0usize;
+        let doc_delta = read_varint(buf, &mut c);
+        let first_doc = if is_first { doc_delta } else { prev_last_doc + 1 + doc_delta };
+        let span = read_varint(buf, &mut c);
+        let last_doc = first_doc + span;
+        let pos_tagged = read_varint(buf, &mut c);
+        let pos_byte_len = ((pos_tagged & 3) << POS_TAG_SHIFT) | (pos_tagged >> 2);
+        let doc_bits = buf[c];
+        let tf_meta = buf[c + 1];
+        let max_qtf = buf[c + 2];
+        c += 3;
+        let count_m1 = if doc_bits == VARINT_MODE {
+            let v = buf[c];
+            c += 1;
+            v
+        } else {
+            (BLOCK_LEN - 1) as u8
+        };
+        Self {
+            first_doc,
+            last_doc,
+            pos_byte_len,
+            count_m1,
+            doc_bits,
+            tf_meta,
+            max_qtf,
+            hdr_len: c as u8,
+        }
+    }
+
+    /// Total bytes occupied by this block (header + payload) in `postings.bin` in O(1).
     #[inline]
     pub fn total_bytes(&self, payload: &[u8]) -> usize {
+        let hlen = usize::from(self.hdr_len);
         if self.doc_bits == VARINT_MODE {
             let doc_len = u16::from_le_bytes(payload[0..2].try_into().unwrap()) as usize;
             let tf_len = u16::from_le_bytes(payload[2..4].try_into().unwrap()) as usize;
-            BLOCK_HEADER_BYTES + 4 + doc_len + tf_len
+            hlen + 4 + doc_len + tf_len
         } else {
-            // Full 128-doc BP128 block: doc_bits*16 + 1B min_tf + tf_bits*16
-            BLOCK_HEADER_BYTES
-                + usize::from(self.doc_bits) * 16
-                + 1
-                + usize::from(self.tf_bits()) * 16
+            let doc_bytes = self.doc_payload_bytes(payload);
+            let tf_payload = &payload[doc_bytes..];
+            let tf_bytes = if self.has_tf_pfor() {
+                3 + usize::from(self.tf_bits()) * 16 + tf_payload[1] as usize
+            } else {
+                1 + usize::from(self.tf_bits()) * 16
+            };
+            hlen + doc_bytes + tf_bytes
         }
     }
 }
@@ -263,8 +331,19 @@ pub fn write_varint(mut v: u32, out: &mut Vec<u8>) {
 
 #[inline]
 pub fn read_varint(buf: &[u8], cursor: &mut usize) -> u32 {
-    let mut result = 0u32;
-    let mut shift = 0u32;
+    let b0 = buf[*cursor];
+    *cursor += 1;
+    if b0 < 0x80 {
+        return u32::from(b0);
+    }
+    read_varint_slow(buf, cursor, b0)
+}
+
+#[cold]
+#[inline(never)]
+fn read_varint_slow(buf: &[u8], cursor: &mut usize, b0: u8) -> u32 {
+    let mut result = u32::from(b0 & 0x7f);
+    let mut shift = 7u32;
     loop {
         let b = buf[*cursor];
         *cursor += 1;
@@ -325,8 +404,10 @@ impl Default for EncodeScratch {
     }
 }
 
-/// Encodes a 128-value slice with PFOR-BP128 using a 1-pass bit-width histogram and stack exceptions.
-fn encode_pfor_chunk(bp: BitPacker4x, vals: &[u32; BLOCK_LEN], out: &mut Vec<u8>) {
+/// Chooses the exact minimum-byte `(bits, use_pfor, max_bits)` for a 128-value slice using a
+/// single-pass bit-width histogram and exact varint exception byte accounting.
+#[inline]
+fn select_pfor_bits(vals: &[u32; BLOCK_LEN], pfor_header_overhead: usize) -> (u8, bool, u8) {
     let mut hist = [0u8; 33];
     let mut max_bits = 0u8;
     for &v in vals {
@@ -337,30 +418,65 @@ fn encode_pfor_chunk(bp: BitPacker4x, vals: &[u32; BLOCK_LEN], out: &mut Vec<u8>
         }
     }
     if max_bits == 0 {
+        return (0, false, 0);
+    }
+
+    let raw_cost = usize::from(max_bits) * 16;
+    let mut best_bits = max_bits;
+    let mut best_cost = raw_cost;
+    let mut best_pfor = false;
+    let mut exc_count = 0usize;
+    let lo = max_bits.saturating_sub(10);
+
+    for b in (lo..max_bits).rev() {
+        exc_count += usize::from(hist[b as usize + 1]);
+        if exc_count > MAX_PFOR_EXC {
+            break;
+        }
+        // Exact exception stream size: 1B slot index + exact LEB128 varint length of `v >> b`.
+        let mut exc_bytes = 0usize;
+        for bw in (b + 1)..=max_bits {
+            let cnt = usize::from(hist[bw as usize]);
+            if cnt > 0 {
+                let hi_bits = usize::from(bw - b);
+                let vlen = (hi_bits - 1) / 7 + 1;
+                exc_bytes += cnt * (1 + vlen);
+            }
+        }
+        if exc_bytes > 255 {
+            continue;
+        }
+        let cost = usize::from(b) * 16 + pfor_header_overhead + exc_bytes;
+        if cost < best_cost {
+            best_cost = cost;
+            best_bits = b;
+            best_pfor = true;
+        }
+    }
+
+    (best_bits, best_pfor, max_bits)
+}
+
+/// Encodes a 128-value slice with PFOR-BP128 using exact varint exception byte accounting.
+fn encode_pfor_chunk(bp: BitPacker4x, vals: &[u32; BLOCK_LEN], out: &mut Vec<u8>) {
+    let (best_bits, use_pfor, max_bits) = select_pfor_bits(vals, 0);
+    if max_bits == 0 {
         out.push(0);
         out.push(0);
         return;
     }
-
-    let mut best_bits = max_bits;
-    let mut best_cost = usize::from(max_bits) * 16;
-    let mut exc_count = 0usize;
-    let lo = max_bits.saturating_sub(8);
-    for b in (lo..max_bits).rev() {
-        exc_count += usize::from(hist[b as usize + 1]);
-        if exc_count > 24 {
-            break;
-        }
-        let cost = usize::from(b) * 16 + exc_count * 3;
-        if cost < best_cost {
-            best_cost = cost;
-            best_bits = b;
-        }
+    if !use_pfor {
+        out.push(max_bits);
+        out.push(0);
+        let mut cbuf = [0u8; 4 * BLOCK_LEN];
+        let written = bp.compress(vals, &mut cbuf, max_bits);
+        out.extend_from_slice(&cbuf[..written]);
+        return;
     }
 
     let mask = if best_bits == 32 { u32::MAX } else { (1u32 << best_bits) - 1 };
     let mut lows = [0u32; BLOCK_LEN];
-    let mut excs = [(0u8, 0u32); 24];
+    let mut excs = [(0u8, 0u32); MAX_PFOR_EXC];
     let mut n_exc = 0usize;
     for (i, &v) in vals.iter().enumerate() {
         lows[i] = v & mask;
@@ -383,8 +499,69 @@ fn encode_pfor_chunk(bp: BitPacker4x, vals: &[u32; BLOCK_LEN], out: &mut Vec<u8>
     }
 }
 
-/// Encodes one posting block's positions using a 1-bit `multi_pos` bitmap + unshifted body deltas
-/// (when `!has_title_code`) + PFOR-BP128 chunks (zero Zstd latency, tiny disk footprint).
+/// Encodes a 128-value posting/TF array using either plain BP128 or PFOR-BP128 with a 2-byte
+/// `[exc_byte_len: u8, n_exc: u8]` prefix (for O(1) block skipping). Returns `(bits, is_pfor)`.
+fn encode_adaptive_bp128_into(
+    bp: BitPacker4x,
+    vals: &[u32; BLOCK_LEN],
+    comp_buf: &mut [u8; 4 * BLOCK_LEN],
+    out: &mut Vec<u8>,
+) -> (u8, bool) {
+    let (best_bits, use_pfor, max_bits) = select_pfor_bits(vals, 2);
+    if !use_pfor {
+        if max_bits > 0 {
+            let written = bp.compress(vals, comp_buf, max_bits);
+            out.extend_from_slice(&comp_buf[..written]);
+        }
+        return (max_bits, false);
+    }
+
+    let mask = if best_bits == 32 { u32::MAX } else { (1u32 << best_bits) - 1 };
+    let mut lows = [0u32; BLOCK_LEN];
+    let mut excs = [(0u8, 0u32); MAX_PFOR_EXC];
+    let mut n_exc = 0usize;
+    for (i, &v) in vals.iter().enumerate() {
+        lows[i] = v & mask;
+        if best_bits < 32 && v > mask {
+            excs[n_exc] = (i as u8, v >> best_bits);
+            n_exc += 1;
+        }
+    }
+
+    let hdr_pos = out.len();
+    out.push(0); // exc_byte_len placeholder
+    out.push(n_exc as u8);
+    if best_bits > 0 {
+        let written = bp.compress(&lows, comp_buf, best_bits);
+        out.extend_from_slice(&comp_buf[..written]);
+    }
+    let exc_start = out.len();
+    for &(idx, hi) in &excs[..n_exc] {
+        out.push(idx);
+        write_varint(hi, out);
+    }
+    out[hdr_pos] = (out.len() - exc_start) as u8;
+    (best_bits, true)
+}
+
+fn encode_pfor_stream(bp: BitPacker4x, deltas: &[u32], out: &mut Vec<u8>) {
+    let total = deltas.len();
+    let mut i = 0usize;
+    while i + BLOCK_LEN <= total {
+        let chunk: &[u32; BLOCK_LEN] = deltas[i..i + BLOCK_LEN].try_into().unwrap();
+        encode_pfor_chunk(bp, chunk, out);
+        i += BLOCK_LEN;
+    }
+    while i < total {
+        write_varint(deltas[i], out);
+        i += 1;
+    }
+}
+
+/// Encodes one posting block's positions using a unified PFOR-BP128 stream:
+/// - `all_single` tags omit multiplicity metadata completely (0 header bytes)
+/// - multi-pos blocks use adaptive multiplicity (sparse/bitmap × all-doubles/general) followed
+///   by a single unified PFOR-BP128 stream with zero heap allocation per block.
 pub fn encode_pfor_pos_block(
     bp: BitPacker4x,
     has_title_code: bool,
@@ -398,52 +575,85 @@ pub fn encode_pfor_pos_block(
     let cnt = pos_ranges.len();
     let bm_bytes = cnt.div_ceil(8);
     let mut bitmap = [0u8; BLOCK_LEN / 8];
+    let mut multi_slots = [0u8; BLOCK_LEN];
+    let mut multi_cnt = 0usize;
+    let mut all_doubles = true;
     multi_lens.clear();
     deltas_scratch.clear();
+    let shift = if has_title_code { 0u32 } else { 2u32 };
 
     for (i, &(pstart, plen)) in pos_ranges.iter().enumerate() {
+        let slice = &pos_arena[pstart as usize..(pstart + plen) as usize];
+        let mut prev = slice[0] >> shift;
+        deltas_scratch.push(prev);
         if plen > 1 {
             bitmap[i >> 3] |= 1u8 << (i & 7);
+            multi_slots[multi_cnt] = i as u8;
+            multi_cnt += 1;
+            if plen > 2 {
+                all_doubles = false;
+            }
             multi_lens.push(plen - 2);
+            for &ep in &slice[1..] {
+                let v = ep >> shift;
+                deltas_scratch.push(v - prev - 1);
+                prev = v;
+            }
         }
-        let slice = &pos_arena[pstart as usize..(pstart + plen) as usize];
-        if has_title_code {
-            let mut prev = 0u32;
-            for (k, &ep) in slice.iter().enumerate() {
-                let delta = if k == 0 { ep } else { ep - prev - 1 };
-                deltas_scratch.push(delta);
-                prev = ep;
+    }
+
+    let all_single = multi_cnt == 0;
+    if !all_single {
+        if all_doubles {
+            if 2 + multi_cnt < 1 + bm_bytes {
+                // Mode 0: sparse all-doubles `[0, k, slot_0..slot_{k-1}]`
+                positions_out.push(0);
+                positions_out.push(multi_cnt as u8);
+                positions_out.extend_from_slice(&multi_slots[..multi_cnt]);
+            } else {
+                // Mode 2: bitmap all-doubles `[2, bitmap]`
+                positions_out.push(2);
+                positions_out.extend_from_slice(&bitmap[..bm_bytes]);
             }
         } else {
-            let mut prev = 0u32;
-            for (k, &ep) in slice.iter().enumerate() {
-                let raw_p = ep >> 2;
-                let delta = if k == 0 { raw_p } else { raw_p - prev - 1 };
-                deltas_scratch.push(delta);
-                prev = raw_p;
+            let mut lens_varint_bytes = 0usize;
+            for &ml in multi_lens.iter() {
+                lens_varint_bytes += if ml < 0x80 {
+                    1
+                } else if ml < 0x4000 {
+                    2
+                } else {
+                    3
+                };
+            }
+            if 2 + multi_cnt + lens_varint_bytes < 1 + bm_bytes + lens_varint_bytes {
+                // Mode 1: sparse general `[1, k, slot_0, varint(plen-2), ...]`
+                positions_out.push(1);
+                positions_out.push(multi_cnt as u8);
+                for j in 0..multi_cnt {
+                    positions_out.push(multi_slots[j]);
+                    write_varint(multi_lens[j], positions_out);
+                }
+            } else {
+                // Mode 3: bitmap general `[3, bitmap, varints(plen-2)]`
+                positions_out.push(3);
+                positions_out.extend_from_slice(&bitmap[..bm_bytes]);
+                for &ml in multi_lens.iter() {
+                    write_varint(ml, positions_out);
+                }
             }
         }
     }
 
-    positions_out.extend_from_slice(&bitmap[..bm_bytes]);
-    for &ml in multi_lens.iter() {
-        write_varint(ml, positions_out);
-    }
-
-    let total = deltas_scratch.len();
-    let mut i = 0usize;
-    while i + BLOCK_LEN <= total {
-        let chunk: &[u32; BLOCK_LEN] = deltas_scratch[i..i + BLOCK_LEN].try_into().unwrap();
-        encode_pfor_chunk(bp, chunk, positions_out);
-        i += BLOCK_LEN;
-    }
-    while i < total {
-        write_varint(deltas_scratch[i], positions_out);
-        i += 1;
-    }
+    encode_pfor_stream(bp, deltas_scratch, positions_out);
 
     let written = (positions_out.len() - start_len) as u32;
-    let tag = if has_title_code { POS_TAG_MIXED_PFOR } else { POS_TAG_BODY_PFOR };
+    let tag = match (has_title_code, all_single) {
+        (false, false) => POS_TAG_BODY_PFOR,
+        (true, false) => POS_TAG_MIXED_PFOR,
+        (false, true) => POS_TAG_BODY_SINGLE,
+        (true, true) => POS_TAG_MIXED_SINGLE,
+    };
     written | tag
 }
 
@@ -464,6 +674,7 @@ pub fn encode_posting_list_flat(
     let total = doc_ids.len();
     let mut block_count = 0u32;
     let mut term_max_score = 0.0f32;
+    let mut prev_last_doc = 0u32;
 
     while idx < total {
         let rem = total - idx;
@@ -510,16 +721,13 @@ pub fn encode_posting_list_flat(
                 scratch.gap_docs[i] = docs_slice[i] - prev - 1;
                 prev = docs_slice[i];
             }
-            let doc_bits = bp.num_bits(&scratch.gap_docs);
-            let doc_written = if doc_bits > 0 {
-                bp.compress(&scratch.gap_docs, &mut scratch.doc_comp_buf, doc_bits)
-            } else {
-                0
-            };
 
+            // For mixed blocks, flip `(q6 << 2) | flags` -> `q6 | (flags << 6)` so the ~95%
+            // body-only docs keep tiny values (2-4 bits) and rare title/code docs become PFOR exceptions.
             let mut min_tf = u32::MAX;
             for i in 0..BLOCK_LEN {
-                let v = if has_title_code { tfs_slice[i] } else { tfs_slice[i] >> 2 };
+                let tf = tfs_slice[i];
+                let v = if has_title_code { (tf >> 2) | ((tf & 3) << 6) } else { tf >> 2 };
                 scratch.compact_tfs[i] = v;
                 if v < min_tf {
                     min_tf = v;
@@ -528,26 +736,37 @@ pub fn encode_posting_list_flat(
             for slot in &mut scratch.compact_tfs {
                 *slot -= min_tf;
             }
-            let tf_bits = bp.num_bits(&scratch.compact_tfs);
-            let tf_written = if tf_bits > 0 {
-                bp.compress(&scratch.compact_tfs, &mut scratch.tf_comp_buf, tf_bits)
-            } else {
-                0
-            };
 
-            let hdr = BlockHeader {
-                first_doc,
-                last_doc,
-                pos_byte_len,
-                count_m1: (cnt - 1) as u8,
-                doc_bits,
-                tf_meta: flags | tf_bits,
-                max_qtf: max_q6 as u8,
-            };
-            hdr.write_to(postings_out);
-            postings_out.extend_from_slice(&scratch.doc_comp_buf[..doc_written]);
+            let is_first = block_count == 0;
+            let doc_delta = if is_first { first_doc } else { first_doc - prev_last_doc - 1 };
+            write_varint(doc_delta, postings_out);
+            write_varint(last_doc - first_doc, postings_out);
+            let tag2 = pos_byte_len >> POS_TAG_SHIFT;
+            let plen = pos_byte_len & POS_LEN_MASK;
+            write_varint((plen << 2) | tag2, postings_out);
+            let fixed_pos = postings_out.len();
+            postings_out.extend_from_slice(&[0, 0, max_q6 as u8]);
+
+            let (doc_bits, doc_pfor) = encode_adaptive_bp128_into(
+                bp,
+                &scratch.gap_docs,
+                &mut scratch.doc_comp_buf,
+                postings_out,
+            );
             postings_out.push(min_tf as u8);
-            postings_out.extend_from_slice(&scratch.tf_comp_buf[..tf_written]);
+            let (tf_bits, tf_pfor) = encode_adaptive_bp128_into(
+                bp,
+                &scratch.compact_tfs,
+                &mut scratch.tf_comp_buf,
+                postings_out,
+            );
+
+            let tf_meta = flags
+                | tf_bits
+                | (u8::from(doc_pfor) * TF_FLAG_DOC_PFOR)
+                | (u8::from(tf_pfor) * TF_FLAG_TF_PFOR);
+            postings_out[fixed_pos] = doc_bits;
+            postings_out[fixed_pos + 1] = tf_meta;
         } else {
             scratch.scratch_varint.clear();
             scratch.scratch_tf_varint.clear();
@@ -569,14 +788,16 @@ pub fn encode_posting_list_flat(
                 doc_bits: VARINT_MODE,
                 tf_meta: flags | TF_VARINT_NIBBLE,
                 max_qtf: max_q6 as u8,
+                hdr_len: 0,
             };
-            hdr.write_to(postings_out);
+            hdr.write_to(prev_last_doc, block_count == 0, postings_out);
             postings_out.extend_from_slice(&(scratch.scratch_varint.len() as u16).to_le_bytes());
             postings_out.extend_from_slice(&(scratch.scratch_tf_varint.len() as u16).to_le_bytes());
             postings_out.extend_from_slice(&scratch.scratch_varint);
             postings_out.extend_from_slice(&scratch.scratch_tf_varint);
         }
 
+        prev_last_doc = last_doc;
         idx += cnt;
         block_count += 1;
     }
@@ -605,11 +826,33 @@ pub fn decode_block_docs(
                 *slot = prev;
             }
         }
-    } else if hdr.doc_bits == 0 {
+    } else if hdr.is_consecutive() {
         // Consecutive doc IDs (`gap - 1 == 0`) — zero memory traffic!
         let base = hdr.first_doc;
         for (i, slot) in out_docs.iter_mut().enumerate() {
             *slot = base + i as u32;
+        }
+    } else if hdr.has_doc_pfor() {
+        let n_exc = block_payload[1] as usize;
+        let bits = hdr.doc_bits;
+        let packed_len = usize::from(bits) * 16;
+        if bits == 0 {
+            out_docs.fill(0);
+        } else {
+            bp.decompress(&block_payload[2..], out_docs, bits);
+        }
+        let mut c = 2 + packed_len;
+        for _ in 0..n_exc {
+            let idx = block_payload[c] as usize;
+            c += 1;
+            let hi = read_varint(block_payload, &mut c);
+            out_docs[idx] |= hi << bits;
+        }
+        let mut prev = hdr.first_doc;
+        out_docs[0] = prev;
+        for slot in out_docs.iter_mut().skip(1) {
+            prev += *slot + 1;
+            *slot = prev;
         }
     } else {
         bp.decompress(block_payload, out_docs, hdr.doc_bits);
@@ -640,17 +883,43 @@ pub fn decode_block_tfs(
             *slot = if has_tc { v } else { v << 2 };
         }
     } else {
-        let doc_bytes_len = usize::from(hdr.doc_bits) * 16;
+        let doc_bytes_len = hdr.doc_payload_bytes(block_payload);
         let min_tf = u32::from(block_payload[doc_bytes_len]);
         let tf_bits = hdr.tf_bits();
-        if tf_bits == 0 {
-            let v = if has_tc { min_tf } else { min_tf << 2 };
+        if hdr.has_tf_pfor() {
+            let n_exc = block_payload[doc_bytes_len + 2] as usize;
+            let packed_start = doc_bytes_len + 3;
+            if tf_bits == 0 {
+                out_tfs.fill(0);
+            } else {
+                bp.decompress(&block_payload[packed_start..], out_tfs, tf_bits);
+            }
+            let mut c = packed_start + usize::from(tf_bits) * 16;
+            for _ in 0..n_exc {
+                let idx = block_payload[c] as usize;
+                c += 1;
+                let hi = read_varint(block_payload, &mut c);
+                out_tfs[idx] |= hi << tf_bits;
+            }
+            if has_tc {
+                for slot in out_tfs.iter_mut() {
+                    let v = *slot + min_tf;
+                    *slot = ((v & 63) << 2) | (v >> 6);
+                }
+            } else {
+                for slot in out_tfs.iter_mut() {
+                    *slot = (*slot + min_tf) << 2;
+                }
+            }
+        } else if tf_bits == 0 {
+            let v = if has_tc { ((min_tf & 63) << 2) | (min_tf >> 6) } else { min_tf << 2 };
             out_tfs.fill(v);
         } else {
             bp.decompress(&block_payload[doc_bytes_len + 1..], out_tfs, tf_bits);
             if has_tc {
                 for slot in out_tfs.iter_mut() {
-                    *slot += min_tf;
+                    let v = *slot + min_tf;
+                    *slot = ((v & 63) << 2) | (v >> 6);
                 }
             } else {
                 for slot in out_tfs.iter_mut() {
@@ -661,17 +930,16 @@ pub fn decode_block_tfs(
     }
 }
 
-/// Lazily decoded PFOR-BP128 position block: decodes only the 128-value chunks needed for accessed docs.
+/// Lazily decoded unified PFOR-BP128 position block (`all_single` skips multiplicity & offsets).
 #[derive(Debug)]
 pub struct DecodedPosBlock {
     pub body_only: bool,
-    pub doc_offsets: [u32; BLOCK_LEN],
-    pub doc_counts: [u32; BLOCK_LEN],
+    pub all_single: bool,
     pub doc_count: usize,
-    pub total_pos: usize,
-    pub block_start: usize,
+    pub doc_offsets: [u32; BLOCK_LEN + 1],
+    pub total_positions: usize,
+    pub stream_cursor: usize,
     pub block_end: usize,
-    pub byte_cursor: usize,
     pub deltas: Vec<u32>,
 }
 
@@ -679,20 +947,19 @@ impl Default for DecodedPosBlock {
     fn default() -> Self {
         Self {
             body_only: true,
-            doc_offsets: [0u32; BLOCK_LEN],
-            doc_counts: [0u32; BLOCK_LEN],
+            all_single: false,
             doc_count: 0,
-            total_pos: 0,
-            block_start: 0,
+            doc_offsets: [0u32; BLOCK_LEN + 1],
+            total_positions: 0,
+            stream_cursor: 0,
             block_end: 0,
-            byte_cursor: 0,
             deltas: Vec::new(),
         }
     }
 }
 
-/// Parses the 1-bit `multi_pos` bitmap and per-doc counts for a position block, deferring PFOR
-/// chunk decompression until `extract_doc_positions` actually accesses a doc's range.
+/// Parses Segment v2.1 position block metadata in O(1) for `all_single` blocks (or from adaptive
+/// sparse/bitmap multiplicity otherwise), deferring PFOR chunk decoding until `extract_doc_positions`.
 pub fn prepare_block_positions(
     positions_mmap: &[u8],
     pos_offset: u64,
@@ -705,56 +972,134 @@ pub fn prepare_block_positions(
     let start = pos_offset as usize;
     let end = start + blen;
     let slice = &positions_mmap[start..end];
-    cache.body_only = tag == POS_TAG_BODY_PFOR;
+    cache.body_only = tag == POS_TAG_BODY_PFOR || tag == POS_TAG_BODY_SINGLE;
+    cache.all_single = tag == POS_TAG_BODY_SINGLE || tag == POS_TAG_MIXED_SINGLE;
     cache.deltas.clear();
-    cache.block_start = start;
     cache.block_end = end;
 
     let n = doc_count.min(BLOCK_LEN);
     cache.doc_count = n;
     if slice.is_empty() || n == 0 {
-        cache.total_pos = 0;
-        cache.byte_cursor = end;
+        cache.total_positions = 0;
+        cache.stream_cursor = end;
         return;
     }
 
-    let bm_bytes = n.div_ceil(8);
-    let bitmap = &slice[..bm_bytes];
-    let mut c = bm_bytes;
-    let mut total_pos = 0u32;
-    let mut i = 0usize;
-    while i < n {
-        let byte_idx = i >> 3;
-        let bm = bitmap[byte_idx];
-        if bm == 0 && i + 8 <= n {
-            for k in 0..8 {
-                cache.doc_offsets[i + k] = total_pos + k as u32;
-                cache.doc_counts[i + k] = 1;
-            }
-            total_pos += 8;
-            i += 8;
-            continue;
-        }
-        let end_chunk = (i + 8).min(n);
-        for slot in i..end_chunk {
-            let plen =
-                if (bm & (1u8 << (slot & 7))) != 0 { read_varint(slice, &mut c) + 2 } else { 1 };
-            cache.doc_offsets[slot] = total_pos;
-            cache.doc_counts[slot] = plen;
-            total_pos += plen;
-        }
-        i = end_chunk;
+    if cache.all_single {
+        cache.total_positions = n;
+        cache.stream_cursor = start;
+        cache.deltas.reserve(n);
+        return;
     }
 
-    let total = total_pos as usize;
-    cache.total_pos = total;
-    cache.byte_cursor = start + c;
-    if cache.deltas.capacity() < total {
-        cache.deltas.reserve(total - cache.deltas.capacity());
-    }
+    let mut c = 0usize;
+    let mode = slice[c];
+    c += 1;
+    let total_pos = match mode {
+        0 => {
+            // Sparse all-doubles
+            let k = slice[c] as usize;
+            c += 1;
+            let mut extra = [0u32; BLOCK_LEN];
+            for &slot in &slice[c..c + k] {
+                extra[slot as usize] = 1;
+            }
+            c += k;
+            let mut acc = 0u32;
+            for i in 0..n {
+                cache.doc_offsets[i] = acc;
+                acc += 1 + extra[i];
+            }
+            cache.doc_offsets[n] = acc;
+            acc
+        }
+        1 => {
+            // Sparse general
+            let k = slice[c] as usize;
+            c += 1;
+            let mut extra = [0u32; BLOCK_LEN];
+            for _ in 0..k {
+                let slot = slice[c] as usize;
+                c += 1;
+                extra[slot] = read_varint(slice, &mut c) + 1;
+            }
+            let mut acc = 0u32;
+            for i in 0..n {
+                cache.doc_offsets[i] = acc;
+                acc += 1 + extra[i];
+            }
+            cache.doc_offsets[n] = acc;
+            acc
+        }
+        2 => {
+            // Bitmap all-doubles
+            let bm_bytes = n.div_ceil(8);
+            let bitmap = &slice[c..c + bm_bytes];
+            c += bm_bytes;
+            let mut acc = 0u32;
+            let mut i = 0usize;
+            while i < n {
+                let bm = bitmap[i >> 3];
+                if bm == 0 && i + 8 <= n {
+                    for k in 0..8 {
+                        cache.doc_offsets[i + k] = acc + k as u32;
+                    }
+                    acc += 8;
+                    i += 8;
+                    continue;
+                }
+                let end_chunk = (i + 8).min(n);
+                for (slot, dst) in cache.doc_offsets.iter_mut().enumerate().take(end_chunk).skip(i)
+                {
+                    *dst = acc;
+                    acc += 1 + u32::from((bm & (1u8 << (slot & 7))) != 0);
+                }
+                i = end_chunk;
+            }
+            cache.doc_offsets[n] = acc;
+            acc
+        }
+        _ => {
+            // Mode 3: bitmap general
+            let bm_bytes = n.div_ceil(8);
+            let bitmap = &slice[c..c + bm_bytes];
+            c += bm_bytes;
+            let mut acc = 0u32;
+            let mut i = 0usize;
+            while i < n {
+                let bm = bitmap[i >> 3];
+                if bm == 0 && i + 8 <= n {
+                    for k in 0..8 {
+                        cache.doc_offsets[i + k] = acc + k as u32;
+                    }
+                    acc += 8;
+                    i += 8;
+                    continue;
+                }
+                let end_chunk = (i + 8).min(n);
+                for (slot, dst) in cache.doc_offsets.iter_mut().enumerate().take(end_chunk).skip(i)
+                {
+                    *dst = acc;
+                    let cnt = if (bm & (1u8 << (slot & 7))) != 0 {
+                        read_varint(slice, &mut c) + 2
+                    } else {
+                        1
+                    };
+                    acc += cnt;
+                }
+                i = end_chunk;
+            }
+            cache.doc_offsets[n] = acc;
+            acc
+        }
+    };
+
+    cache.total_positions = total_pos as usize;
+    cache.stream_cursor = start + c;
+    cache.deltas.reserve(cache.total_positions);
 }
 
-/// Ensures `cache.deltas` is decoded through `needed_end`, decoding only needed 128-value PFOR chunks.
+/// Ensures `cache.deltas` is decoded through `needed_end`, decoding only needed chunks/varints.
 #[inline]
 fn ensure_deltas_decoded(
     bp: BitPacker4x,
@@ -766,11 +1111,12 @@ fn ensure_deltas_decoded(
         return;
     }
     let slice = &positions_mmap[..cache.block_end];
-    let total = cache.total_pos;
-    let mut c = cache.byte_cursor;
+    let total = cache.total_positions;
+    let target = needed_end.min(total);
+    let mut c = cache.stream_cursor;
     let mut decoded = cache.deltas.len();
     let mut tmp = [0u32; BLOCK_LEN];
-    while decoded < needed_end && decoded + BLOCK_LEN <= total {
+    while decoded < target && decoded + BLOCK_LEN <= total {
         let bits = slice[c];
         let n_exc = slice[c + 1] as usize;
         c += 2;
@@ -800,13 +1146,11 @@ fn ensure_deltas_decoded(
         }
         decoded += BLOCK_LEN;
     }
-    if decoded < needed_end && decoded < total {
-        while decoded < total {
-            cache.deltas.push(read_varint(slice, &mut c));
-            decoded += 1;
-        }
+    while decoded < target {
+        cache.deltas.push(read_varint(slice, &mut c));
+        decoded += 1;
     }
-    cache.byte_cursor = c;
+    cache.stream_cursor = c;
 }
 
 #[inline]
@@ -821,24 +1165,28 @@ pub fn extract_doc_positions(
     if local_idx >= cache.doc_count {
         return;
     }
-    let start = cache.doc_offsets[local_idx] as usize;
-    let count = cache.doc_counts[local_idx] as usize;
-    ensure_deltas_decoded(bp, positions_mmap, cache, start + count);
-    out.reserve(count);
-    let slice = &cache.deltas[start..start + count];
+    let (s, e) = if cache.all_single {
+        (local_idx, local_idx + 1)
+    } else {
+        (cache.doc_offsets[local_idx] as usize, cache.doc_offsets[local_idx + 1] as usize)
+    };
+    if s >= e {
+        return;
+    }
+    ensure_deltas_decoded(bp, positions_mmap, cache, e);
+    out.reserve(e - s);
+    let mut prev = cache.deltas[s];
     if cache.body_only {
-        let mut prev = 0u32;
-        for (k, &d) in slice.iter().enumerate() {
-            let p = if k == 0 { d } else { prev + d + 1 };
-            out.push((p << 2) | 2);
-            prev = p;
+        out.push((prev << 2) | 2);
+        for &d in &cache.deltas[s + 1..e] {
+            prev += d + 1;
+            out.push((prev << 2) | 2);
         }
     } else {
-        let mut prev = 0u32;
-        for (k, &d) in slice.iter().enumerate() {
-            let ep = if k == 0 { d } else { prev + d + 1 };
-            out.push(ep);
-            prev = ep;
+        out.push(prev);
+        for &d in &cache.deltas[s + 1..e] {
+            prev += d + 1;
+            out.push(prev);
         }
     }
 }
@@ -913,9 +1261,11 @@ mod tests {
         let mut pos_cache = DecodedPosBlock::default();
         let mut pos_out = Vec::new();
 
+        let mut prev_last = 0u32;
         for b in 0..block_count {
-            let hdr = BlockHeader::read_from(&postings[off..off + BLOCK_HEADER_BYTES]);
-            let payload = &postings[off + BLOCK_HEADER_BYTES..];
+            let hdr = BlockHeader::read_from(&postings[off..], prev_last, b == 0);
+            prev_last = hdr.last_doc;
+            let payload = &postings[off + hdr.header_bytes()..];
             if b == 0 {
                 assert_eq!(hdr.doc_bits, 0, "consecutive doc IDs must pack to 0 bits");
                 assert!(!hdr.has_title_code());

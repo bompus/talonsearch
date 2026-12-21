@@ -1,7 +1,7 @@
 use crate::analyzer::Analyzer;
 use crate::codec::{
-    bm25f_score_from_qtf, encode_posting_list_flat, idf, pack_bm25f_tf, zstd_decompress_into,
-    EncodeScratch, BLOCK_LEN, COLD_ZSTD_LEVEL,
+    bm25f_score_from_qtf, encode_posting_list_flat, idf, pack_bm25f_tf, read_varint, write_varint,
+    zstd_decompress_into, EncodeScratch, BLOCK_LEN, COLD_ZSTD_LEVEL,
 };
 use crate::dict::{build_dicts, InfixDict, TermDict, TermMeta};
 use crate::doc::DocInput;
@@ -25,6 +25,7 @@ use zstd::dict::{DecoderDictionary, EncoderDictionary};
 pub const DOC_STORE_BLOCK_SIZE: usize = 16;
 const WAVE_TARGET_BYTES: usize = 256 * 1024 * 1024;
 const DOCID_MAGIC: u32 = 0x544C_4449;
+const DOCSTORE_IDX_V2_MAGIC: u32 = 0x5444_5832; // "TDX2"
 const DOCID_HDR_BYTES: usize = 20;
 const DOCID_MODE_CONSECUTIVE: u8 = 0;
 const DOCID_MODE_DELTA_BP128: u8 = 1;
@@ -103,7 +104,20 @@ struct DocInputBorrowed<'a> {
     body: Cow<'a, str>,
 }
 
-impl DocInputBorrowed<'_> {
+impl<'a> DocInputBorrowed<'a> {
+    fn from_doc(d: &'a DocInput) -> Self {
+        Self {
+            id: d.id,
+            tenant_id: d.tenant_id,
+            category: Cow::Borrowed(&d.category),
+            status: Cow::Borrowed(&d.status),
+            year: d.year,
+            code: Cow::Borrowed(&d.code),
+            title: Cow::Borrowed(&d.title),
+            body: Cow::Borrowed(&d.body),
+        }
+    }
+
     fn into_owned(self) -> DocInput {
         DocInput {
             id: self.id,
@@ -130,7 +144,7 @@ struct ChunkOutput {
     local_terms: Vec<String>,
     postings: Vec<Vec<ChunkPosting>>,
     pos_arena: Vec<u32>,
-    surfaces: FxHashMap<String, (String, bool)>,
+    surfaces: FxHashMap<String, (u32, bool)>,
     tenants: FxHashMap<u32, Vec<u32>>,
     statuses: FxHashMap<String, Vec<u32>>,
     categories: FxHashMap<String, Vec<u32>>,
@@ -432,7 +446,11 @@ pub fn build_segment_from_jsonl(
     let docstore_cdict =
         (!zstd_dict.is_empty()).then(|| EncoderDictionary::copy(&zstd_dict, COLD_ZSTD_LEVEL));
 
-    let wave_ranges = split_aligned_byte_ranges(data, WAVE_TARGET_BYTES, DOC_STORE_BLOCK_SIZE);
+    let wave_ranges = if data.len() <= WAVE_TARGET_BYTES {
+        vec![(0, data.len())]
+    } else {
+        split_aligned_byte_ranges(data, WAVE_TARGET_BYTES, DOC_STORE_BLOCK_SIZE)
+    };
     let use_waves = wave_ranges.len() > 1;
 
     let pool =
@@ -544,8 +562,11 @@ pub fn build_segment_from_jsonl(
         });
 
         for ch in &mut chunks {
-            for (surf, (stem, in_tc)) in ch.surfaces.drain() {
-                all_surfaces.entry(surf).and_modify(|e| e.1 |= in_tc).or_insert((stem, in_tc));
+            for (surf, (lid, in_tc)) in ch.surfaces.drain() {
+                all_surfaces
+                    .entry(surf)
+                    .and_modify(|e| e.1 |= in_tc)
+                    .or_insert_with(|| (ch.local_terms[lid as usize].clone(), in_tc));
             }
             // Stream pre-compressed aligned 16-doc blocks straight to disk (zero extra pass!).
             if docstore_tail.is_empty() && !ch.docstore_blocks.is_empty() {
@@ -577,12 +598,25 @@ pub fn build_segment_from_jsonl(
     if !docstore_tail.is_empty() {
         let mut cctx = new_docstore_cctx();
         let mut raw_buf = Vec::with_capacity(DOC_STORE_BLOCK_SIZE * 512);
+        let mut comp_scratch = Vec::with_capacity(DOC_STORE_BLOCK_SIZE * 512);
+        let mut block_out = Vec::with_capacity(DOC_STORE_BLOCK_SIZE * 256);
+        let mut borrowed_slice: Vec<DocInputBorrowed<'_>> =
+            Vec::with_capacity(DOC_STORE_BLOCK_SIZE);
         for slice in docstore_tail.chunks(DOC_STORE_BLOCK_SIZE) {
-            let cb =
-                encode_doc_block_owned(&mut cctx, docstore_cdict.as_ref(), slice, &mut raw_buf);
-            docstore_blocks.push((docstore_offset, cb.len() as u32));
-            docstore_writer.write_all(&cb)?;
-            docstore_offset += cb.len() as u64;
+            borrowed_slice.clear();
+            borrowed_slice.extend(slice.iter().map(DocInputBorrowed::from_doc));
+            block_out.clear();
+            encode_doc_block_borrowed_into(
+                &mut cctx,
+                docstore_cdict.as_ref(),
+                &borrowed_slice,
+                &mut raw_buf,
+                &mut comp_scratch,
+                &mut block_out,
+            );
+            docstore_blocks.push((docstore_offset, block_out.len() as u32));
+            docstore_writer.write_all(&block_out)?;
+            docstore_offset += block_out.len() as u64;
         }
         docstore_tail.clear();
     }
@@ -713,20 +747,26 @@ pub fn build_segment_from_docs(
     build_segment_from_doc_iter(docs.iter().cloned(), index_dir, schema, num_threads)
 }
 
-#[expect(clippy::implicit_hasher, reason = "internal engine always uses FxHashSet")]
 pub fn compact_segments_and_l0(
     segments: &[std::sync::Arc<MmapSegment>],
     l0_docs: &[DocInput],
-    tombstones: &FxHashSet<u64>,
+    tombstones: &RoaringBitmap,
     out_dir: &Path,
     schema: &IndexSchema,
     num_threads: usize,
 ) -> io::Result<SegmentMeta> {
     let seg_iter = segments.iter().flat_map(|seg| {
-        (0..seg.docstore_blocks.len())
-            .filter_map(|blk_idx| seg.decode_stored_block(blk_idx))
-            .flatten()
-            .filter(|d| tombstones.is_empty() || !tombstones.contains(&d.id))
+        (0..seg.docstore_blocks.len()).flat_map(move |blk_idx| {
+            let base = (blk_idx * DOC_STORE_BLOCK_SIZE) as u32;
+            seg.decode_stored_block(blk_idx)
+                .unwrap_or_default()
+                .into_iter()
+                .enumerate()
+                .filter(move |(slot, _)| {
+                    tombstones.is_empty() || !tombstones.contains(base + *slot as u32)
+                })
+                .map(|(_, d)| d)
+        })
     });
     build_segment_from_doc_iter(
         seg_iter.chain(l0_docs.iter().cloned()),
@@ -798,6 +838,156 @@ fn encode_final_sharded(
     index_dir: &Path,
 ) -> io::Result<Vec<(String, TermMeta)>> {
     let num_shards = threads.max(1);
+
+    // Fast path for single-wave builds: hash-partition `(term, chunk_idx, local_id)` directly into
+    // `num_shards` flat Vecs (zero per-term heap Vecs, zero global FxHashMap) and sort/group in parallel.
+    if let TermSource::Chunks { chunks, offsets } = source {
+        let total_entries: usize = chunks.iter().map(|c| c.local_terms.len()).sum();
+        let per_shard_cap = (total_entries / num_shards) + 64;
+        let mut sharded: Vec<Vec<(&str, u16, u32)>> =
+            (0..num_shards).map(|_| Vec::with_capacity(per_shard_cap)).collect();
+        for (ci, ch) in chunks.iter().enumerate() {
+            let ci16 = ci as u16;
+            for (lid, term) in ch.local_terms.iter().enumerate() {
+                let h = (FxBuildHasher.hash_one(term.as_str()) as usize) % num_shards;
+                sharded[h].push((term.as_str(), ci16, lid as u32));
+            }
+        }
+
+        let shard_results: Vec<ShardResult> = pool.install(|| {
+            sharded
+                .into_par_iter()
+                .map(|mut items| {
+                    items.sort_unstable_by(|a, b| a.0.cmp(b.0).then_with(|| a.1.cmp(&b.1)));
+
+                    let mut local_metas = Vec::with_capacity(items.len());
+                    let mut local_postings = Vec::with_capacity(1 << 18);
+                    let mut local_positions = Vec::with_capacity(1 << 18);
+                    let mut enc_scratch = EncodeScratch::default();
+
+                    let mut doc_ids_buf = Vec::with_capacity(2048);
+                    let mut packed_tfs_buf = Vec::with_capacity(2048);
+                    let mut pos_ranges_buf: Vec<(u32, u32)> = Vec::with_capacity(2048);
+                    let mut pos_flat_buf: Vec<u32> = Vec::with_capacity(8192);
+
+                    let mut idx = 0usize;
+                    let n = items.len();
+                    while idx < n {
+                        let term = items[idx].0;
+                        let start = idx;
+                        idx += 1;
+                        while idx < n && items[idx].0 == term {
+                            idx += 1;
+                        }
+
+                        // Ultra-fast zero-copy path for singleton `df == 1, pos_len == 1` terms.
+                        if idx - start == 1 {
+                            let (_, ci, lid) = items[start];
+                            let ch = &chunks[ci as usize];
+                            let plist = &ch.postings[lid as usize];
+                            if plist.len() == 1 && plist[0].pos_len == 1 {
+                                let p = &plist[0];
+                                let li = p.local_doc as usize;
+                                let qtf = pack_bm25f_tf(
+                                    schema,
+                                    u32::from(p.tf_title),
+                                    u32::from(p.tf_code),
+                                    u32::from(p.tf_body()),
+                                    f32::from(ch.dl_title[li]),
+                                    f32::from(ch.dl_code[li]),
+                                    f32::from(ch.dl_body[li]),
+                                    avgdl_title,
+                                    avgdl_code,
+                                    avgdl_body,
+                                );
+                                let d = offsets[ci as usize] + p.local_doc;
+                                let pos0 = ch.pos_arena[p.pos_start as usize];
+                                let sc = bm25f_score_from_qtf(idf(total_docs, 1), qtf);
+                                local_metas.push((
+                                    term.to_owned(),
+                                    TermMeta::new_pulsed(d, qtf, pos0, sc),
+                                ));
+                                continue;
+                            }
+                        }
+
+                        doc_ids_buf.clear();
+                        packed_tfs_buf.clear();
+                        pos_ranges_buf.clear();
+                        pos_flat_buf.clear();
+                        for &(_, ci, lid) in &items[start..idx] {
+                            let ch = &chunks[ci as usize];
+                            let base = offsets[ci as usize];
+                            for p in &ch.postings[lid as usize] {
+                                let li = p.local_doc as usize;
+                                let qtf = pack_bm25f_tf(
+                                    schema,
+                                    u32::from(p.tf_title),
+                                    u32::from(p.tf_code),
+                                    u32::from(p.tf_body()),
+                                    f32::from(ch.dl_title[li]),
+                                    f32::from(ch.dl_code[li]),
+                                    f32::from(ch.dl_body[li]),
+                                    avgdl_title,
+                                    avgdl_code,
+                                    avgdl_body,
+                                );
+                                doc_ids_buf.push(base + p.local_doc);
+                                packed_tfs_buf.push(qtf);
+                                let dst_start = pos_flat_buf.len() as u32;
+                                let plen = u32::from(p.pos_len);
+                                pos_flat_buf.extend_from_slice(
+                                    &ch.pos_arena
+                                        [p.pos_start as usize..(p.pos_start + plen) as usize],
+                                );
+                                pos_ranges_buf.push((dst_start, plen));
+                            }
+                        }
+
+                        let df = doc_ids_buf.len() as u32;
+                        let term_idf = idf(total_docs, df);
+                        if df == 1 && pos_ranges_buf[0].1 == 1 {
+                            let d = doc_ids_buf[0];
+                            let qtf = packed_tfs_buf[0];
+                            let pos0 = pos_flat_buf[pos_ranges_buf[0].0 as usize];
+                            let sc = bm25f_score_from_qtf(term_idf, qtf);
+                            local_metas
+                                .push((term.to_owned(), TermMeta::new_pulsed(d, qtf, pos0, sc)));
+                            continue;
+                        }
+
+                        let p_off = local_postings.len() as u64;
+                        let pos_off = local_positions.len() as u64;
+                        let (block_count, max_score) = encode_posting_list_flat(
+                            term_idf,
+                            &doc_ids_buf,
+                            &packed_tfs_buf,
+                            &pos_ranges_buf,
+                            &pos_flat_buf,
+                            &mut local_postings,
+                            &mut local_positions,
+                            &mut enc_scratch,
+                        );
+                        let p_len = (local_postings.len() as u64 - p_off) as u32;
+                        local_metas.push((
+                            term.to_owned(),
+                            TermMeta {
+                                df,
+                                postings_offset: p_off,
+                                positions_offset: pos_off,
+                                postings_len: p_len,
+                                block_count,
+                                max_score,
+                            },
+                        ));
+                    }
+                    (local_metas, local_postings, local_positions)
+                })
+                .collect()
+        });
+        return stream_shards_to_disk(shard_results, index_dir);
+    }
+
     let shard_terms = source.collect_sharded_terms(num_shards);
 
     let shard_results: Vec<ShardResult> = pool.install(|| {
@@ -1124,10 +1314,6 @@ fn process_chunk_jsonl(
     }
 
     let tail_docs: Vec<DocInput> = batch.into_iter().map(DocInputBorrowed::into_owned).collect();
-    let surfaces: FxHashMap<String, (String, bool)> = surface_cache
-        .into_iter()
-        .map(|(surf, (tid, in_tc))| (surf, (local_terms[tid as usize].clone(), in_tc)))
-        .collect();
 
     Ok(ChunkOutput {
         doc_ids,
@@ -1141,7 +1327,7 @@ fn process_chunk_jsonl(
         local_terms,
         postings,
         pos_arena,
-        surfaces,
+        surfaces: surface_cache,
         tenants,
         statuses,
         categories,
@@ -1199,37 +1385,46 @@ fn train_docstore_dict_from_jsonl(data: &[u8]) -> Vec<u8> {
     zstd::dict::from_samples(&samples, 32 * 1024).unwrap_or_default()
 }
 
+/// Packs a docstore block column-wise (omitting redundant `u64 id` stored in `docids.bin`) with an
+/// O(1) `bodies_offset` jump header at bytes `1..5` so snippet extraction skips metadata completely.
 fn pack_doc_block_borrowed(slice: &[DocInputBorrowed<'_>], raw: &mut Vec<u8>) {
     raw.clear();
-    raw.extend_from_slice(&(slice.len() as u32).to_le_bytes());
+    let cnt = slice.len();
+    debug_assert!(cnt <= 127);
+    raw.push(0x80 | (cnt as u8));
+    raw.extend_from_slice(&0u32.to_le_bytes()); // bodies_offset placeholder
     for d in slice {
-        raw.extend_from_slice(&d.id.to_le_bytes());
-        raw.extend_from_slice(&d.tenant_id.to_le_bytes());
-        raw.extend_from_slice(&d.year.to_le_bytes());
-        for s in [
-            d.category.as_ref(),
-            d.status.as_ref(),
-            d.title.as_ref(),
-            d.code.as_ref(),
-            d.body.as_ref(),
-        ] {
-            raw.extend_from_slice(&(s.len() as u32).to_le_bytes());
-            raw.extend_from_slice(s.as_bytes());
-        }
+        write_varint(d.tenant_id, raw);
     }
-}
-
-fn pack_doc_block_owned(slice: &[DocInput], raw: &mut Vec<u8>) {
-    raw.clear();
-    raw.extend_from_slice(&(slice.len() as u32).to_le_bytes());
     for d in slice {
-        raw.extend_from_slice(&d.id.to_le_bytes());
-        raw.extend_from_slice(&d.tenant_id.to_le_bytes());
-        raw.extend_from_slice(&d.year.to_le_bytes());
-        for s in [&d.category, &d.status, &d.title, &d.code, &d.body] {
-            raw.extend_from_slice(&(s.len() as u32).to_le_bytes());
-            raw.extend_from_slice(s.as_bytes());
-        }
+        write_varint(d.year, raw);
+    }
+    for d in slice {
+        let s = d.category.as_bytes();
+        write_varint(s.len() as u32, raw);
+        raw.extend_from_slice(s);
+    }
+    for d in slice {
+        let s = d.status.as_bytes();
+        write_varint(s.len() as u32, raw);
+        raw.extend_from_slice(s);
+    }
+    for d in slice {
+        let s = d.title.as_bytes();
+        write_varint(s.len() as u32, raw);
+        raw.extend_from_slice(s);
+    }
+    for d in slice {
+        let s = d.code.as_bytes();
+        write_varint(s.len() as u32, raw);
+        raw.extend_from_slice(s);
+    }
+    let bodies_off = raw.len() as u32;
+    raw[1..5].copy_from_slice(&bodies_off.to_le_bytes());
+    for d in slice {
+        let s = d.body.as_bytes();
+        write_varint(s.len() as u32, raw);
+        raw.extend_from_slice(s);
     }
 }
 
@@ -1242,9 +1437,7 @@ fn compress_raw_block_into(
 ) {
     let bound = zstd::zstd_safe::compress_bound(raw.len());
     comp_scratch.clear();
-    if comp_scratch.capacity() < bound {
-        comp_scratch.reserve(bound - comp_scratch.capacity());
-    }
+    comp_scratch.reserve(bound);
     let res = match cdict {
         Some(cd) => cctx.compress_using_cdict(comp_scratch, raw, cd.as_cdict()),
         None => cctx.compress2(comp_scratch, raw),
@@ -1269,87 +1462,97 @@ fn encode_doc_block_borrowed_into(
     compress_raw_block_into(cctx, cdict, raw_buf, comp_scratch, out);
 }
 
-fn encode_doc_block_owned(
-    cctx: &mut zstd::zstd_safe::CCtx<'static>,
-    cdict: Option<&EncoderDictionary<'static>>,
-    slice: &[DocInput],
-    raw_buf: &mut Vec<u8>,
-) -> Vec<u8> {
-    pack_doc_block_owned(slice, raw_buf);
-    let mut comp = Vec::new();
-    let mut out = Vec::new();
-    compress_raw_block_into(cctx, cdict, raw_buf, &mut comp, &mut out);
-    out
-}
-
-fn decode_doc_record(raw: &[u8], c: &mut usize) -> Option<DocInput> {
-    if *c + 16 > raw.len() {
-        return None;
-    }
-    let id = u64::from_le_bytes(raw[*c..*c + 8].try_into().ok()?);
-    let tenant_id = u32::from_le_bytes(raw[*c + 8..*c + 12].try_into().ok()?);
-    let year = u32::from_le_bytes(raw[*c + 12..*c + 16].try_into().ok()?);
-    *c += 16;
-    let mut strs = [String::new(), String::new(), String::new(), String::new(), String::new()];
-    for slot in &mut strs {
-        if *c + 4 > raw.len() {
-            return None;
-        }
-        let slen = u32::from_le_bytes(raw[*c..*c + 4].try_into().ok()?) as usize;
-        *c += 4;
-        if *c + slen > raw.len() {
-            return None;
-        }
-        *slot = String::from_utf8_lossy(&raw[*c..*c + slen]).into_owned();
-        *c += slen;
-    }
-    let [category, status, title, code, body] = strs;
-    Some(DocInput { id, tenant_id, category, status, year, code, title, body })
-}
-
-fn decode_all_docs_from_raw(raw: &[u8]) -> Option<Vec<DocInput>> {
-    if raw.len() < 4 {
-        return None;
-    }
-    let count = u32::from_le_bytes(raw[0..4].try_into().ok()?) as usize;
+fn read_col_strings(raw: &[u8], c: &mut usize, count: usize) -> Option<Vec<String>> {
     let mut out = Vec::with_capacity(count);
-    let mut c = 4usize;
     for _ in 0..count {
-        out.push(decode_doc_record(raw, &mut c)?);
+        if *c >= raw.len() {
+            return None;
+        }
+        let slen = read_varint(raw, c) as usize;
+        let bytes = raw.get(*c..*c + slen)?;
+        *c += slen;
+        out.push(String::from_utf8_lossy(bytes).into_owned());
     }
     Some(out)
 }
 
-/// Zero-allocation slice lookup for one document's `body` field inside a decompressed docstore block.
-fn borrow_body_from_raw(raw: &[u8], target_idx: usize) -> Option<&str> {
-    if raw.len() < 4 {
+fn decode_all_docs_from_raw(raw: &[u8], base_doc: u32, seg: &MmapSegment) -> Option<Vec<DocInput>> {
+    if raw.len() < 5 || (raw[0] & 0x80) == 0 {
         return None;
     }
-    let count = u32::from_le_bytes(raw[0..4].try_into().ok()?) as usize;
+    let count = (raw[0] & 0x7f) as usize;
+    let mut c = 5usize;
+    let mut tenants = Vec::with_capacity(count);
+    for _ in 0..count {
+        tenants.push(read_varint(raw, &mut c));
+    }
+    let mut years = Vec::with_capacity(count);
+    for _ in 0..count {
+        years.push(read_varint(raw, &mut c));
+    }
+    let categories = read_col_strings(raw, &mut c, count)?;
+    let statuses = read_col_strings(raw, &mut c, count)?;
+    let titles = read_col_strings(raw, &mut c, count)?;
+    let codes = read_col_strings(raw, &mut c, count)?;
+    let bodies = read_col_strings(raw, &mut c, count)?;
+
+    let mut out = Vec::with_capacity(count);
+    for ((((category, status), title), code), (i, body)) in categories
+        .into_iter()
+        .zip(statuses)
+        .zip(titles)
+        .zip(codes)
+        .zip(bodies.into_iter().enumerate())
+    {
+        out.push(DocInput {
+            id: seg.external_id(base_doc + i as u32),
+            tenant_id: tenants[i],
+            category,
+            status,
+            year: years[i],
+            code,
+            title,
+            body,
+        });
+    }
+    Some(out)
+}
+
+/// Zero-allocation O(1) column-jump lookup for one document's `body` inside a decompressed block.
+fn borrow_body_from_raw(raw: &[u8], target_idx: usize) -> Option<&str> {
+    if raw.len() < 5 || (raw[0] & 0x80) == 0 {
+        return None;
+    }
+    let count = (raw[0] & 0x7f) as usize;
     if target_idx >= count {
         return None;
     }
-    let mut c = 4usize;
+    let mut c = u32::from_le_bytes(raw[1..5].try_into().ok()?) as usize;
     for i in 0..=target_idx {
-        c += 16; // id + tenant_id + year
+        if c >= raw.len() {
+            return None;
+        }
+        let blen = read_varint(raw, &mut c) as usize;
         if i == target_idx {
-            for _ in 0..4 {
-                let slen = u32::from_le_bytes(raw.get(c..c + 4)?.try_into().ok()?) as usize;
-                c += 4 + slen;
-            }
-            let blen = u32::from_le_bytes(raw.get(c..c + 4)?.try_into().ok()?) as usize;
-            c += 4;
             return std::str::from_utf8(raw.get(c..c + blen)?).ok();
         }
-        for _ in 0..5 {
-            let slen = u32::from_le_bytes(raw.get(c..c + 4)?.try_into().ok()?) as usize;
-            c += 4 + slen;
-        }
+        c += blen;
     }
     None
 }
 
 fn write_docstore_index(path: &Path, blocks: &[(u64, u32)]) -> io::Result<()> {
+    let end_off = blocks.last().map_or(0u64, |&(off, len)| off + u64::from(len));
+    if u32::try_from(end_off).is_ok() {
+        let mut out = Vec::with_capacity(8 + (blocks.len() + 1) * 4);
+        out.extend_from_slice(&DOCSTORE_IDX_V2_MAGIC.to_le_bytes());
+        out.extend_from_slice(&(blocks.len() as u32).to_le_bytes());
+        for &(off, _) in blocks {
+            out.extend_from_slice(&(off as u32).to_le_bytes());
+        }
+        out.extend_from_slice(&(end_off as u32).to_le_bytes());
+        return fs::write(path, &out);
+    }
     let mut out = Vec::with_capacity(4 + blocks.len() * 12);
     out.extend_from_slice(&(blocks.len() as u32).to_le_bytes());
     for &(off, len) in blocks {
@@ -1364,7 +1567,20 @@ fn read_docstore_index(path: &Path) -> io::Result<Vec<(u64, u32)>> {
     if raw.len() < 4 {
         return Ok(Vec::new());
     }
-    let n = u32::from_le_bytes(raw[0..4].try_into().unwrap()) as usize;
+    let first = u32::from_le_bytes(raw[0..4].try_into().unwrap());
+    if first == DOCSTORE_IDX_V2_MAGIC && raw.len() >= 8 {
+        let n = u32::from_le_bytes(raw[4..8].try_into().unwrap()) as usize;
+        let mut out = Vec::with_capacity(n);
+        let mut prev = u32::from_le_bytes(raw[8..12].try_into().unwrap());
+        for i in 0..n {
+            let p = 12 + i * 4;
+            let next = u32::from_le_bytes(raw[p..p + 4].try_into().unwrap());
+            out.push((u64::from(prev), next - prev));
+            prev = next;
+        }
+        return Ok(out);
+    }
+    let n = first as usize;
     let mut out = Vec::with_capacity(n);
     let mut c = 4usize;
     for _ in 0..n {
@@ -1447,6 +1663,8 @@ fn read_roaring_map<K: RoaringKey>(
     Ok(m)
 }
 
+const ROARING_ZSTD_MAGIC: u32 = 0x5452_4232; // "TRB2"
+
 fn write_roaring_binary(
     path: &Path,
     tenants: &mut FxHashMap<u32, RoaringBitmap>,
@@ -1454,11 +1672,15 @@ fn write_roaring_binary(
     categories: &mut FxHashMap<String, RoaringBitmap>,
     years: &mut FxHashMap<u32, RoaringBitmap>,
 ) -> io::Result<()> {
-    let mut out = Vec::with_capacity(64 * 1024);
-    write_roaring_map(&mut out, tenants)?;
-    write_roaring_map(&mut out, statuses)?;
-    write_roaring_map(&mut out, categories)?;
-    write_roaring_map(&mut out, years)?;
+    let mut raw = Vec::with_capacity(64 * 1024);
+    write_roaring_map(&mut raw, tenants)?;
+    write_roaring_map(&mut raw, statuses)?;
+    write_roaring_map(&mut raw, categories)?;
+    write_roaring_map(&mut raw, years)?;
+    let comp = zstd::encode_all(raw.as_slice(), 3)?;
+    let mut out = Vec::with_capacity(4 + comp.len());
+    out.extend_from_slice(&ROARING_ZSTD_MAGIC.to_le_bytes());
+    out.extend_from_slice(&comp);
     fs::write(path, &out)
 }
 
@@ -1471,7 +1693,14 @@ fn read_roaring_binary(
     FxHashMap<String, RoaringBitmap>,
     FxHashMap<u32, RoaringBitmap>,
 )> {
-    let raw = fs::read(path)?;
+    let file_bytes = fs::read(path)?;
+    let raw = if file_bytes.len() >= 4
+        && u32::from_le_bytes(file_bytes[0..4].try_into().unwrap()) == ROARING_ZSTD_MAGIC
+    {
+        zstd::decode_all(&file_bytes[4..])?
+    } else {
+        file_bytes
+    };
     let mut c = 0usize;
     let tenants = read_roaring_map(&raw, &mut c)?;
     let statuses = read_roaring_map(&raw, &mut c)?;
@@ -1480,7 +1709,7 @@ fn read_roaring_binary(
     Ok((tenants, statuses, categories, years))
 }
 
-/// Immutable memory-mapped TalonSearch segment (Segment Format v2).
+/// Immutable memory-mapped TalonSearch segment (Segment Format v2.1).
 pub struct MmapSegment {
     pub meta: SegmentMeta,
     pub postings_mmap: Mmap,
@@ -1489,6 +1718,7 @@ pub struct MmapSegment {
     pub docids_mmap: Mmap,
     docids_num_blocks: usize,
     docids_payload_start: usize,
+    docids_monotonic: bool,
     pub min_ext_id: u64,
     pub max_ext_id: u64,
     pub dict: TermDict,
@@ -1498,6 +1728,9 @@ pub struct MmapSegment {
     pub statuses: FxHashMap<String, RoaringBitmap>,
     pub categories: FxHashMap<String, RoaringBitmap>,
     pub years: FxHashMap<u32, RoaringBitmap>,
+    pub years_sorted: Vec<u32>,
+    pub years_ge: Vec<RoaringBitmap>,
+    pub years_le: Vec<RoaringBitmap>,
     pub docstore_blocks: Vec<(u64, u32)>,
     pub docstore_ddict: Option<DecoderDictionary<'static>>,
 }
@@ -1533,9 +1766,11 @@ impl MmapSegment {
         let docids_num_blocks = u32::from_le_bytes(docids_mmap[8..12].try_into().unwrap()) as usize;
         let docids_payload_start = 12 + docids_num_blocks * DOCID_HDR_BYTES;
 
-        // Compute external ID bounds once from docids.bin so out-of-range live inserts skip tombstones.
+        // Compute external ID bounds & monotonicity once from docids.bin.
         let mut min_ext_id = u64::MAX;
         let mut max_ext_id = 0u64;
+        let mut docids_monotonic = true;
+        let mut prev_blk_max: Option<u64> = None;
         for blk in 0..docids_num_blocks {
             let hoff = 12 + blk * DOCID_HDR_BYTES;
             let first_id = u64::from_le_bytes(docids_mmap[hoff..hoff + 8].try_into().unwrap());
@@ -1544,29 +1779,41 @@ impl MmapSegment {
             if cnt == 0 {
                 continue;
             }
-            if mode == DOCID_MODE_CONSECUTIVE {
-                min_ext_id = min_ext_id.min(first_id);
-                max_ext_id = max_ext_id.max(first_id.wrapping_add(cnt as u64 - 1));
+            let (blk_min, blk_max) = if mode == DOCID_MODE_CONSECUTIVE {
+                (first_id, first_id.wrapping_add(cnt as u64 - 1))
             } else {
                 let payload_off =
                     u64::from_le_bytes(docids_mmap[hoff + 8..hoff + 16].try_into().unwrap())
                         as usize;
                 let base = docids_payload_start + payload_off;
                 if mode == DOCID_MODE_RAW_U64 {
+                    let mut bmin = u64::MAX;
+                    let mut bmax = 0u64;
+                    let mut prev = 0u64;
                     for slot in 0..cnt {
                         let p = base + slot * 8;
                         let id = u64::from_le_bytes(docids_mmap[p..p + 8].try_into().unwrap());
-                        min_ext_id = min_ext_id.min(id);
-                        max_ext_id = max_ext_id.max(id);
+                        if slot > 0 && id <= prev {
+                            docids_monotonic = false;
+                        }
+                        prev = id;
+                        bmin = bmin.min(id);
+                        bmax = bmax.max(id);
                     }
+                    (bmin, bmax)
                 } else {
                     let bits = docids_mmap[hoff + 17];
                     let mut rel = [0u32; BLOCK_LEN];
                     BitPacker4x::new().decompress_sorted(0, &docids_mmap[base..], &mut rel, bits);
-                    min_ext_id = min_ext_id.min(first_id + u64::from(rel[0]));
-                    max_ext_id = max_ext_id.max(first_id + u64::from(rel[cnt - 1]));
+                    (first_id + u64::from(rel[0]), first_id + u64::from(rel[cnt - 1]))
                 }
+            };
+            if prev_blk_max.is_some_and(|pm| blk_min <= pm) {
+                docids_monotonic = false;
             }
+            prev_blk_max = Some(blk_max);
+            min_ext_id = min_ext_id.min(blk_min);
+            max_ext_id = max_ext_id.max(blk_max);
         }
 
         let dict = TermDict::deserialize_zstd(&fs::read(index_dir.join("dict.zst"))?)?;
@@ -1574,6 +1821,28 @@ impl MmapSegment {
         let infix_file = File::open(index_dir.join("infix.zst"))?;
         let (tenants, statuses, categories, years) =
             read_roaring_binary(&index_dir.join("roaring.bin"))?;
+
+        // Precompute O(1) prefix/suffix Roaring bitmaps for small year cardinality (`<= 32` years).
+        let (years_sorted, years_ge, years_le) = if years.len() <= 32 && !years.is_empty() {
+            let mut ys: Vec<u32> = years.keys().copied().collect();
+            ys.sort_unstable();
+            let mut le = Vec::with_capacity(ys.len());
+            let mut acc_le = RoaringBitmap::new();
+            for &y in &ys {
+                acc_le |= &years[&y];
+                le.push(acc_le.clone());
+            }
+            let mut ge = vec![RoaringBitmap::new(); ys.len()];
+            let mut acc_ge = RoaringBitmap::new();
+            for i in (0..ys.len()).rev() {
+                acc_ge |= &years[&ys[i]];
+                ge[i].clone_from(&acc_ge);
+            }
+            (ys, ge, le)
+        } else {
+            (Vec::new(), Vec::new(), Vec::new())
+        };
+
         let docstore_blocks = read_docstore_index(&index_dir.join("docstore.idx"))?;
         let docstore_dict_bytes = fs::read(index_dir.join("docstore.dict")).unwrap_or_default();
         let docstore_ddict = (!docstore_dict_bytes.is_empty())
@@ -1587,6 +1856,7 @@ impl MmapSegment {
             docids_mmap,
             docids_num_blocks,
             docids_payload_start,
+            docids_monotonic,
             min_ext_id,
             max_ext_id,
             dict,
@@ -1596,6 +1866,9 @@ impl MmapSegment {
             statuses,
             categories,
             years,
+            years_sorted,
+            years_ge,
+            years_le,
             docstore_blocks,
             docstore_ddict,
         })
@@ -1650,58 +1923,88 @@ impl MmapSegment {
         first_id + u64::from(rel[slot])
     }
 
-    /// Looks up a stored document in L1 by external `u64` ID via `docids.bin` block headers.
-    pub fn get_doc_by_ext_id(&self, ext_id: u64) -> Option<DocInput> {
-        if !self.may_contain_ext_id(ext_id) {
+    fn find_in_docid_block(&self, blk: usize, ext_id: u64) -> Option<u32> {
+        let hoff = 12 + blk * DOCID_HDR_BYTES;
+        let first_id = u64::from_le_bytes(self.docids_mmap[hoff..hoff + 8].try_into().unwrap());
+        let mode = self.docids_mmap[hoff + 16];
+        let cnt = usize::from(self.docids_mmap[hoff + 18]);
+        if cnt == 0 {
             return None;
         }
-        let mut internal_doc: Option<u32> = None;
-        for blk in 0..self.docids_num_blocks {
-            let hoff = 12 + blk * DOCID_HDR_BYTES;
-            let first_id = u64::from_le_bytes(self.docids_mmap[hoff..hoff + 8].try_into().unwrap());
-            let mode = self.docids_mmap[hoff + 16];
-            let cnt = usize::from(self.docids_mmap[hoff + 18]);
-            if cnt == 0 {
-                continue;
+        if mode == DOCID_MODE_CONSECUTIVE {
+            if ext_id >= first_id && ext_id - first_id < cnt as u64 {
+                return Some((blk * BLOCK_LEN) as u32 + (ext_id - first_id) as u32);
             }
-            if mode == DOCID_MODE_CONSECUTIVE {
-                if ext_id >= first_id && ext_id - first_id < cnt as u64 {
-                    internal_doc = Some((blk * BLOCK_LEN) as u32 + (ext_id - first_id) as u32);
-                    break;
+            return None;
+        }
+        let payload_off =
+            u64::from_le_bytes(self.docids_mmap[hoff + 8..hoff + 16].try_into().unwrap()) as usize;
+        let base = self.docids_payload_start + payload_off;
+        if mode == DOCID_MODE_RAW_U64 {
+            for slot in 0..cnt {
+                let p = base + slot * 8;
+                if u64::from_le_bytes(self.docids_mmap[p..p + 8].try_into().unwrap()) == ext_id {
+                    return Some((blk * BLOCK_LEN + slot) as u32);
                 }
-                continue;
             }
-            let payload_off =
-                u64::from_le_bytes(self.docids_mmap[hoff + 8..hoff + 16].try_into().unwrap())
-                    as usize;
-            let base = self.docids_payload_start + payload_off;
-            if mode == DOCID_MODE_RAW_U64 {
-                for slot in 0..cnt {
-                    let p = base + slot * 8;
-                    if u64::from_le_bytes(self.docids_mmap[p..p + 8].try_into().unwrap()) == ext_id
-                    {
-                        internal_doc = Some((blk * BLOCK_LEN + slot) as u32);
-                        break;
-                    }
-                }
-                if internal_doc.is_some() {
-                    break;
-                }
-            } else if ext_id >= first_id && u32::try_from(ext_id - first_id).is_ok() {
-                let bits = self.docids_mmap[hoff + 17];
-                let mut rel = [0u32; BLOCK_LEN];
-                BitPacker4x::new().decompress_sorted(0, &self.docids_mmap[base..], &mut rel, bits);
-                let target_rel = (ext_id - first_id) as u32;
-                if let Ok(slot) = rel[..cnt].binary_search(&target_rel) {
-                    internal_doc = Some((blk * BLOCK_LEN + slot) as u32);
-                    break;
-                }
+            return None;
+        }
+        if ext_id >= first_id && u32::try_from(ext_id - first_id).is_ok() {
+            let bits = self.docids_mmap[hoff + 17];
+            let mut rel = [0u32; BLOCK_LEN];
+            BitPacker4x::new().decompress_sorted(0, &self.docids_mmap[base..], &mut rel, bits);
+            let target_rel = (ext_id - first_id) as u32;
+            if let Ok(slot) = rel[..cnt].binary_search(&target_rel) {
+                return Some((blk * BLOCK_LEN + slot) as u32);
             }
         }
-        let doc_idx = internal_doc? as usize;
+        None
+    }
+
+    /// Resolves an external `u64` ID to its L1 internal doc ordinal in O(log N) when monotonic.
+    pub fn find_internal_id_by_ext_id(&self, ext_id: u64) -> Option<u32> {
+        if !self.may_contain_ext_id(ext_id) || self.docids_num_blocks == 0 {
+            return None;
+        }
+        if self.docids_monotonic {
+            let mut lo = 0usize;
+            let mut hi = self.docids_num_blocks;
+            while lo < hi {
+                let mid = lo + ((hi - lo) >> 1);
+                let hoff = 12 + mid * DOCID_HDR_BYTES;
+                let first_id =
+                    u64::from_le_bytes(self.docids_mmap[hoff..hoff + 8].try_into().unwrap());
+                if first_id <= ext_id {
+                    lo = mid + 1;
+                } else {
+                    hi = mid;
+                }
+            }
+            if lo == 0 {
+                return None;
+            }
+            return self.find_in_docid_block(lo - 1, ext_id);
+        }
+        for blk in 0..self.docids_num_blocks {
+            if let Some(id) = self.find_in_docid_block(blk, ext_id) {
+                return Some(id);
+            }
+        }
+        None
+    }
+
+    /// Fetches a stored document in L1 by internal doc ordinal.
+    pub fn get_doc_by_internal_id(&self, internal_doc: u32) -> Option<DocInput> {
+        let doc_idx = internal_doc as usize;
         let block_idx = doc_idx / DOC_STORE_BLOCK_SIZE;
         let slot = doc_idx % DOC_STORE_BLOCK_SIZE;
         self.decode_stored_block(block_idx)?.into_iter().nth(slot)
+    }
+
+    /// Looks up a stored document in L1 by external `u64` ID via `docids.bin` block headers.
+    pub fn get_doc_by_ext_id(&self, ext_id: u64) -> Option<DocInput> {
+        let internal_doc = self.find_internal_id_by_ext_id(ext_id)?;
+        self.get_doc_by_internal_id(internal_doc)
     }
 
     fn with_docstore_block_raw<R>(
@@ -1727,7 +2030,8 @@ impl MmapSegment {
     }
 
     pub fn decode_stored_block(&self, block_idx: usize) -> Option<Vec<DocInput>> {
-        self.with_docstore_block_raw(block_idx, decode_all_docs_from_raw)
+        let base_doc = (block_idx * DOC_STORE_BLOCK_SIZE) as u32;
+        self.with_docstore_block_raw(block_idx, |raw| decode_all_docs_from_raw(raw, base_doc, self))
     }
 
     /// Zero-allocation borrowed access to a stored document's `body` string, reusing a thread-local

@@ -422,7 +422,7 @@ fn handle_http_stream<S: Read + Write>(stream: S, reg: Arc<IndexRegistry>) {
                         Err(_) => bad_content_length = true,
                     }
                 } else if k.eq_ignore_ascii_case("transfer-encoding")
-                    && val.to_ascii_lowercase().contains("chunked")
+                    && val.as_bytes().windows(7).any(|w| w.eq_ignore_ascii_case(b"chunked"))
                 {
                     is_chunked = true;
                 } else if k.eq_ignore_ascii_case("expect")
@@ -507,6 +507,16 @@ fn handle_http_stream<S: Read + Write>(stream: S, reg: Arc<IndexRegistry>) {
         }
         if close_conn {
             return;
+        }
+        // Release oversized connection scratch buffers after bulk document imports.
+        if body.capacity() > 64 * 1024 {
+            body = Vec::with_capacity(4096);
+        }
+        if json_buf.capacity() > 64 * 1024 {
+            json_buf = Vec::with_capacity(4096);
+        }
+        if resp_buf.capacity() > 64 * 1024 {
+            resp_buf = Vec::with_capacity(4352);
         }
     }
 }

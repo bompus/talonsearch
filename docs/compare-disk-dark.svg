@@ -7,44 +7,44 @@
   <g font-family="ui-sans-serif,system-ui,sans-serif">
   <text x="200" y="85" text-anchor="end" font-size="12" font-weight="700" fill="#e6edf3">TalonSearch 0.1.0</text>
   <rect x="212" y="72" width="370" height="17" rx="4" fill="#21262d"/>
-  <rect x="212" y="72" width="23.9" height="17" rx="4" fill="#3fb950"/>
-  <text x="592" y="85" font-family="ui-monospace,SFMono-Regular,monospace" font-size="11.5" font-weight="700" fill="#3fb950">34.5 MB  (#1 smallest)</text>
+  <rect x="212" y="72" width="20.4" height="17" rx="4" fill="#3fb950"/>
+  <text x="592" y="85" font-family="ui-monospace,SFMono-Regular,monospace" font-size="11.5" font-weight="700" fill="#3fb950">29.5 MB  (#1 smallest)</text>
   <text x="200" y="115" text-anchor="end" font-size="12" font-weight="500" fill="#9198a1">ParadeDB pg_search</text>
   <rect x="212" y="102" width="370" height="17" rx="4" fill="#21262d"/>
   <rect x="212" y="102" width="30.8" height="17" rx="4" fill="#58a6ff"/>
-  <text x="592" y="115" font-family="ui-monospace,SFMono-Regular,monospace" font-size="11.5" font-weight="500" fill="#e6edf3">44.5 MB  (1.3×)</text>
+  <text x="592" y="115" font-family="ui-monospace,SFMono-Regular,monospace" font-size="11.5" font-weight="500" fill="#e6edf3">44.5 MB  (1.5×)</text>
   <text x="200" y="145" text-anchor="end" font-size="12" font-weight="500" fill="#9198a1">PostgreSQL 19 Core</text>
   <rect x="212" y="132" width="370" height="17" rx="4" fill="#21262d"/>
   <rect x="212" y="132" width="53.2" height="17" rx="4" fill="#58a6ff"/>
-  <text x="592" y="145" font-family="ui-monospace,SFMono-Regular,monospace" font-size="11.5" font-weight="500" fill="#e6edf3">76.7 MB  (2.2×)</text>
+  <text x="592" y="145" font-family="ui-monospace,SFMono-Regular,monospace" font-size="11.5" font-weight="500" fill="#e6edf3">76.7 MB  (2.6×)</text>
   <text x="200" y="175" text-anchor="end" font-size="12" font-weight="500" fill="#9198a1">TigerData pg_textsearch</text>
   <rect x="212" y="162" width="370" height="17" rx="4" fill="#21262d"/>
   <rect x="212" y="162" width="62.4" height="17" rx="4" fill="#58a6ff"/>
-  <text x="592" y="175" font-family="ui-monospace,SFMono-Regular,monospace" font-size="11.5" font-weight="500" fill="#e6edf3">90.1 MB  (2.6×)</text>
+  <text x="592" y="175" font-family="ui-monospace,SFMono-Regular,monospace" font-size="11.5" font-weight="500" fill="#e6edf3">90.1 MB  (3.1×)</text>
   <text x="200" y="205" text-anchor="end" font-size="12" font-weight="500" fill="#9198a1">SQLite FTS5</text>
   <rect x="212" y="192" width="370" height="17" rx="4" fill="#21262d"/>
   <rect x="212" y="192" width="82.3" height="17" rx="4" fill="#58a6ff"/>
-  <text x="592" y="205" font-family="ui-monospace,SFMono-Regular,monospace" font-size="11.5" font-weight="500" fill="#e6edf3">118.7 MB  (3.4×)</text>
+  <text x="592" y="205" font-family="ui-monospace,SFMono-Regular,monospace" font-size="11.5" font-weight="500" fill="#e6edf3">118.7 MB  (4.0×)</text>
   <text x="200" y="235" text-anchor="end" font-size="12" font-weight="500" fill="#9198a1">Manticore Search RT</text>
   <rect x="212" y="222" width="370" height="17" rx="4" fill="#21262d"/>
   <rect x="212" y="222" width="103.2" height="17" rx="4" fill="#58a6ff"/>
-  <text x="592" y="235" font-family="ui-monospace,SFMono-Regular,monospace" font-size="11.5" font-weight="500" fill="#e6edf3">149.0 MB  (4.3×)</text>
+  <text x="592" y="235" font-family="ui-monospace,SFMono-Regular,monospace" font-size="11.5" font-weight="500" fill="#e6edf3">149.0 MB  (5.0×)</text>
   <text x="200" y="265" text-anchor="end" font-size="12" font-weight="500" fill="#9198a1">Sphinx Search</text>
   <rect x="212" y="252" width="370" height="17" rx="4" fill="#21262d"/>
   <rect x="212" y="252" width="145.2" height="17" rx="4" fill="#58a6ff"/>
-  <text x="592" y="265" font-family="ui-monospace,SFMono-Regular,monospace" font-size="11.5" font-weight="500" fill="#e6edf3">209.5 MB  (6.1×)</text>
+  <text x="592" y="265" font-family="ui-monospace,SFMono-Regular,monospace" font-size="11.5" font-weight="500" fill="#e6edf3">209.5 MB  (7.1×)</text>
   <text x="200" y="295" text-anchor="end" font-size="12" font-weight="500" fill="#9198a1">Typesense</text>
   <rect x="212" y="282" width="370" height="17" rx="4" fill="#21262d"/>
   <rect x="212" y="282" width="184.6" height="17" rx="4" fill="#58a6ff"/>
-  <text x="592" y="295" font-family="ui-monospace,SFMono-Regular,monospace" font-size="11.5" font-weight="500" fill="#e6edf3">266.3 MB  (7.7×)</text>
+  <text x="592" y="295" font-family="ui-monospace,SFMono-Regular,monospace" font-size="11.5" font-weight="500" fill="#e6edf3">266.3 MB  (9.0×)</text>
   <text x="200" y="325" text-anchor="end" font-size="12" font-weight="500" fill="#9198a1">Meilisearch</text>
   <rect x="212" y="312" width="370" height="17" rx="4" fill="#21262d"/>
   <rect x="212" y="312" width="241.6" height="17" rx="4" fill="#58a6ff"/>
-  <text x="592" y="325" font-family="ui-monospace,SFMono-Regular,monospace" font-size="11.5" font-weight="500" fill="#e6edf3">348.6 MB  (10.1×)</text>
+  <text x="592" y="325" font-family="ui-monospace,SFMono-Regular,monospace" font-size="11.5" font-weight="500" fill="#e6edf3">348.6 MB  (11.8×)</text>
   <text x="200" y="355" text-anchor="end" font-size="12" font-weight="500" fill="#9198a1">PGroonga</text>
   <rect x="212" y="342" width="370" height="17" rx="4" fill="#21262d"/>
   <rect x="212" y="342" width="330.4" height="17" rx="4" fill="#58a6ff"/>
-  <text x="592" y="355" font-family="ui-monospace,SFMono-Regular,monospace" font-size="11.5" font-weight="500" fill="#e6edf3">476.7 MB  (13.8×)</text>
+  <text x="592" y="355" font-family="ui-monospace,SFMono-Regular,monospace" font-size="11.5" font-weight="500" fill="#e6edf3">476.7 MB  (16.2×)</text>
   </g>
   <text x="20" y="392" font-family="ui-sans-serif,system-ui,sans-serif" font-size="11" fill="#9198a1">Measured 2026-12-21 on 200,000 docs (127.17 MB JSONL) · lower is better · source: bench/results/shootout-200k.json</text>
 </svg>

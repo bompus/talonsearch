@@ -368,39 +368,46 @@ impl L0Memtable {
         stems: &[String],
         filter: &FilterSpec,
         total_corpus_docs: u32,
+        need_body: bool,
     ) -> Vec<(u64, f32, String, Option<u32>)> {
         if self.is_empty() || stems.is_empty() {
             return Vec::new();
         }
         let guard = self.inner.read();
-        let Some(first_list) = guard.postings.get(&stems[0]) else {
-            return Vec::new();
-        };
+        let mut lists: Vec<&[L0Posting]> = Vec::with_capacity(stems.len());
+        let mut idfs: Vec<f32> = Vec::with_capacity(stems.len());
+        let n_docs = total_corpus_docs.max(1);
+        for st in stems {
+            let Some(pl) = guard.postings.get(st) else {
+                return Vec::new();
+            };
+            lists.push(pl.as_slice());
+            idfs.push(idf(n_docs, pl.len() as u32));
+        }
+        let mut cursors = vec![0usize; lists.len()];
+        let mut term_pos: Vec<&[u32]> = Vec::with_capacity(stems.len());
         let mut out = Vec::new();
-        for p0 in first_list {
-            let entry = &guard.docs[p0.local_idx as usize];
+
+        for p0 in lists[0] {
+            let target = p0.local_idx;
+            let entry = &guard.docs[target as usize];
             if !Self::matches_filter(entry, filter) {
                 continue;
             }
             let mut matched = true;
-            let mut score = bm25f_score_from_qtf(
-                idf(total_corpus_docs.max(1), first_list.len() as u32),
-                p0.packed_tf,
-            );
-            let mut term_pos: Vec<&[u32]> = Vec::with_capacity(stems.len());
+            let mut score = bm25f_score_from_qtf(idfs[0], p0.packed_tf);
+            term_pos.clear();
             term_pos.push(&p0.positions);
-            for st in &stems[1..] {
-                if let Some(pl) = guard.postings.get(st) {
-                    if let Some(found) = pl.iter().find(|x| x.local_idx == p0.local_idx) {
-                        score += bm25f_score_from_qtf(
-                            idf(total_corpus_docs.max(1), pl.len() as u32),
-                            found.packed_tf,
-                        );
-                        term_pos.push(&found.positions);
-                    } else {
-                        matched = false;
-                        break;
-                    }
+
+            for i in 1..lists.len() {
+                let pl = lists[i];
+                let c = &mut cursors[i];
+                while *c < pl.len() && pl[*c].local_idx < target {
+                    *c += 1;
+                }
+                if *c < pl.len() && pl[*c].local_idx == target {
+                    score += bm25f_score_from_qtf(idfs[i], pl[*c].packed_tf);
+                    term_pos.push(&pl[*c].positions);
                 } else {
                     matched = false;
                     break;
@@ -409,7 +416,8 @@ impl L0Memtable {
             if matched {
                 if let Some((in_title, first_body_pos)) = match_exact_phrase(&term_pos) {
                     let boost = if in_title { 2.5 } else { 1.0 };
-                    out.push((entry.doc.id, score * boost, entry.doc.body.clone(), first_body_pos));
+                    let body = if need_body { entry.doc.body.clone() } else { String::new() };
+                    out.push((entry.doc.id, score * boost, body, first_body_pos));
                 }
             }
         }

@@ -59,21 +59,21 @@ export class TalonHttpClient {
       init.unix = this.unix;
     }
     const resp = await this.fetchImpl(`${this.baseUrl}${route}`, init);
-    const raw = await resp.text();
-    let data: (T & { ok?: boolean; error?: string }) | undefined;
-    try {
-      data = JSON.parse(raw) as T & { ok?: boolean; error?: string };
-    } catch {
-      if (!resp.ok) {
-        const snippet = raw.trim().slice(0, 200);
-        throw new Error(`talonsearch HTTP ${resp.status}: ${snippet || resp.statusText}`);
+    if (resp.ok) {
+      try {
+        return (await resp.json()) as T;
+      } catch {
+        throw new Error(`talonsearch HTTP ${resp.status}: expected JSON response`);
       }
-      throw new Error(`talonsearch HTTP ${resp.status}: expected JSON response`);
     }
-    if (!resp.ok) {
-      throw new Error(`talonsearch HTTP ${resp.status}: ${data.error ?? resp.statusText}`);
+    const raw = await resp.text();
+    let errMsg: string | undefined;
+    try {
+      errMsg = (JSON.parse(raw) as { error?: string }).error;
+    } catch {
+      errMsg = raw.trim().slice(0, 200) || undefined;
     }
-    return data;
+    throw new Error(`talonsearch HTTP ${resp.status}: ${errMsg ?? resp.statusText}`);
   }
 
   async health(): Promise<{ ok: boolean; version: string; indexes: string[] }> {
