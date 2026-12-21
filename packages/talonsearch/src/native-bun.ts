@@ -9,7 +9,7 @@ import {
   type NativeBackend,
   type NativeBuildInfo,
 } from "./native-core.ts";
-import type { IndexSchema } from "./types.ts";
+import type { DocId, DocInput, IndexSchema } from "./types.ts";
 
 export type { NativeBuildInfo } from "./native-core.ts";
 
@@ -228,15 +228,18 @@ function loadBackend(libPath?: string): NativeBackend {
  * Ultra-low-latency in-process native client for TalonSearch using static `bun:ffi` imports
  * (zero `createRequire`, zero `import.meta.url` — fully compatible with Bun `--compile --trim`).
  */
-export class TalonNativeIndex extends TalonNativeIndexBase {
-  private static openWith(
+export class TalonNativeIndex<
+  D extends object = DocInput,
+  Id extends DocId = number,
+> extends TalonNativeIndexBase<D, Id> {
+  private static openWith<D extends object, Id extends DocId>(
     libPath: string | undefined,
     label: string,
     fn: (b: NativeBackend) => unknown,
-  ): TalonNativeIndex {
+  ): TalonNativeIndex<D, Id> {
     const backend = loadBackend(libPath);
     const handle = TalonNativeIndexBase.requireHandle(backend, label, fn);
-    return new TalonNativeIndex(backend, handle);
+    return new TalonNativeIndex<D, Id>(backend, handle);
   }
 
   /** Return the embedded native library build version (`"<semver>+<git_sha>"`). */
@@ -250,40 +253,47 @@ export class TalonNativeIndex extends TalonNativeIndexBase {
   }
 
   /** Create a brand-new empty index (throws if `indexDir` already contains an index). */
-  static createEmpty(
+  static createEmpty<D extends object = DocInput, Id extends DocId = number>(
     indexDir: string,
     opts?: { schema?: IndexSchema; libPath?: string },
-  ): TalonNativeIndex {
+  ): TalonNativeIndex<D, Id> {
     const schemaJson = opts?.schema ? JSON.stringify(opts.schema) : "";
-    return TalonNativeIndex.openWith(opts?.libPath, `talon_create_empty(${indexDir})`, (b) =>
+    return TalonNativeIndex.openWith<D, Id>(opts?.libPath, `talon_create_empty(${indexDir})`, (b) =>
       b.createEmpty(indexDir, schemaJson),
     );
   }
 
   /** Open an existing index in read-write mode, or create a new empty one if absent. */
-  static openOrCreate(
+  static openOrCreate<D extends object = DocInput, Id extends DocId = number>(
     indexDir: string,
     opts?: { schema?: IndexSchema; libPath?: string },
-  ): TalonNativeIndex {
+  ): TalonNativeIndex<D, Id> {
     const schemaJson = opts?.schema ? JSON.stringify(opts.schema) : "";
-    return TalonNativeIndex.openWith(opts?.libPath, `talon_open_or_create(${indexDir})`, (b) =>
-      b.openOrCreate(indexDir, schemaJson),
+    return TalonNativeIndex.openWith<D, Id>(
+      opts?.libPath,
+      `talon_open_or_create(${indexDir})`,
+      (b) => b.openOrCreate(indexDir, schemaJson),
     );
   }
 
-  static buildAndOpen(
+  static buildAndOpen<D extends object = DocInput, Id extends DocId = number>(
     jsonlPath: string,
     indexDir: string,
     opts?: { schema?: IndexSchema; threads?: number; libPath?: string },
-  ): TalonNativeIndex {
+  ): TalonNativeIndex<D, Id> {
     const schemaJson = opts?.schema ? JSON.stringify(opts.schema) : "";
-    return TalonNativeIndex.openWith(opts?.libPath, `talon_build_and_open(${indexDir})`, (b) =>
-      b.buildAndOpen(jsonlPath, indexDir, schemaJson, opts?.threads ?? 0),
+    return TalonNativeIndex.openWith<D, Id>(
+      opts?.libPath,
+      `talon_build_and_open(${indexDir})`,
+      (b) => b.buildAndOpen(jsonlPath, indexDir, schemaJson, opts?.threads ?? 0),
     );
   }
 
-  static open(indexDir: string, opts?: { libPath?: string }): TalonNativeIndex {
-    return TalonNativeIndex.openWith(opts?.libPath, `talon_open(${indexDir})`, (b) =>
+  static open<D extends object = DocInput, Id extends DocId = number>(
+    indexDir: string,
+    opts?: { libPath?: string },
+  ): TalonNativeIndex<D, Id> {
+    return TalonNativeIndex.openWith<D, Id>(opts?.libPath, `talon_open(${indexDir})`, (b) =>
       b.open(indexDir),
     );
   }
@@ -292,9 +302,14 @@ export class TalonNativeIndex extends TalonNativeIndexBase {
    * Open a writer's index directory in zero-IPC `read_only_live` mode.
    * Automatically reflects live L0 WAL writes, flushes, and L1 compactions via `state.shm`.
    */
-  static openReadOnlyLive(indexDir: string, opts?: { libPath?: string }): TalonNativeIndex {
-    return TalonNativeIndex.openWith(opts?.libPath, `talon_open_read_only_live(${indexDir})`, (b) =>
-      b.openReadOnlyLive(indexDir),
+  static openReadOnlyLive<D extends object = DocInput, Id extends DocId = number>(
+    indexDir: string,
+    opts?: { libPath?: string },
+  ): TalonNativeIndex<D, Id> {
+    return TalonNativeIndex.openWith<D, Id>(
+      opts?.libPath,
+      `talon_open_read_only_live(${indexDir})`,
+      (b) => b.openReadOnlyLive(indexDir),
     );
   }
 }

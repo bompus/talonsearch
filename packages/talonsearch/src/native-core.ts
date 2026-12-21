@@ -1,5 +1,8 @@
+import { assertDocId, takeBatches } from "./batch.ts";
 import type {
+  DocId,
   DocInput,
+  FilterSpec,
   IndexSchema,
   MultiSearchItem,
   NativeStatsResponse,
@@ -8,19 +11,24 @@ import type {
   SearchResponse,
   SegmentMeta,
   SimpleSearchOptions,
+  SyncOptions,
+  SyncReport,
+  UpdateReport,
 } from "./types.ts";
 
 interface FfiResponse {
   ok: boolean;
-  search?: SearchResponse;
-  results?: SearchResponse[];
-  doc?: DocInput;
-  docs?: (DocInput | null)[];
+  search?: unknown;
+  doc?: unknown;
+  docs?: unknown;
   schema?: IndexSchema;
   meta?: SegmentMeta;
   l0_docs?: number;
   segment_count?: number;
   count?: number;
+  missing?: DocId[];
+  sync_id?: string;
+  sync?: SyncReport;
   error?: string;
 }
 
@@ -31,18 +39,7 @@ const FLAG_HAS_TENANT = 4;
 const FLAG_HAS_YEAR_MIN = 8;
 const FLAG_HAS_YEAR_MAX = 16;
 const MAX_U32 = 0xffff_ffff;
-const ALLOWED_FILTER_KEYS = new Set([
-  "tenant_id",
-  "tenant_ids",
-  "status",
-  "statuses",
-  "exclude_statuses",
-  "category",
-  "categories",
-  "exclude_categories",
-  "year_min",
-  "year_max",
-]);
+const FAST_FILTER_KEYS = new Set(["tenant_id", "status", "category", "year_min", "year_max"]);
 const MAX_SAFE_BIGINT = BigInt(Number.MAX_SAFE_INTEGER);
 const textEncoder = new TextEncoder();
 
@@ -55,26 +52,20 @@ function assertU32Filter(name: string, val: unknown): number {
   return val;
 }
 
-function validateFilterObject(filter: unknown): void {
+/** The binary fast path takes only these keys; the engine reads (and checks) any other filter. */
+function isFastFilter(filter: unknown): boolean {
   if (filter === undefined) {
-    return;
+    return true;
   }
   if (!filter || typeof filter !== "object" || Array.isArray(filter)) {
     throw new TypeError("filter must be a plain object");
   }
   for (const key in filter) {
-    if (!ALLOWED_FILTER_KEYS.has(key)) {
-      throw new TypeError(`unknown filter key '${key}'`);
+    if (!FAST_FILTER_KEYS.has(key) && (filter as Record<string, unknown>)[key] !== undefined) {
+      return false;
     }
   }
-}
-
-function assertSafeDocId(id: number): void {
-  if (!Number.isSafeInteger(id) || id < 0) {
-    throw new RangeError(
-      `document id ${String(id)} must be a non-negative safe integer (<= ${Number.MAX_SAFE_INTEGER})`,
-    );
-  }
+  return true;
 }
 
 function safeBigIntToNumber(val: bigint, label: string): number {
@@ -149,18 +140,21 @@ export function encodeCStringInto(input: string, scratch: Uint8Array): Uint8Arra
  * Shared in-process native client core used by both the universal (`talonsearch/native` default)
  * and zero-dynamic-require Bun AOT (`talonsearch/native` `"bun"` condition) entry points.
  */
-export class TalonNativeIndexBase {
+export class TalonNativeIndexBase<D extends object = DocInput, Id extends DocId = number> {
   private readonly backend: NativeBackend;
   private handle: unknown;
   private readonly fastIds = new BigUint64Array(FAST_MAX_LIMIT);
   private readonly fastScores = new Float32Array(FAST_MAX_LIMIT);
   private readonly fastTotal = new BigUint64Array(1);
   private fastSearch: FastSearchInvoker | null;
+  /** The binary fast path returns integer IDs, so string-ID indexes always use JSON. */
+  private readonly stringIds: boolean;
 
   protected constructor(backend: NativeBackend, handle: unknown) {
     this.backend = backend;
     this.handle = handle;
     this.fastSearch = backend.bindFastSearch(handle, this.fastIds, this.fastScores, this.fastTotal);
+    this.stringIds = this.exec({ op: "stats" }).schema?.id_type === "string";
   }
 
   protected static requireHandle(
@@ -177,10 +171,14 @@ export class TalonNativeIndexBase {
   }
 
   private exec(payload: unknown): FfiResponse {
+    return this.execRaw(JSON.stringify(payload));
+  }
+
+  private execRaw(json: string): FfiResponse {
     if (!this.handle) {
       throw new Error("TalonNativeIndex handle is closed");
     }
-    const raw = this.backend.execJson(this.handle, JSON.stringify(payload));
+    const raw = this.backend.execJson(this.handle, json);
     if (!raw) {
       throw new Error("talon_exec_json returned null");
     }
@@ -191,36 +189,30 @@ export class TalonNativeIndexBase {
     return parsed;
   }
 
-  search(query: string, opts?: SimpleSearchOptions): SearchResponse {
+  search(query: string, opts?: SimpleSearchOptions): SearchResponse<D, Id> {
     if (!this.handle || !this.fastSearch) {
       throw new Error("TalonNativeIndex handle is closed");
     }
     if (query.includes("\0")) {
       throw new RangeError("query must not contain NUL bytes");
     }
-    if (opts === undefined) {
+    if (opts === undefined && !this.stringIds) {
       const count = this.fastSearch(query, 20, FLAG_PROXIMITY_BOOST, 0, 0, 0, null, null);
-      const hits: SearchHit[] = new Array<SearchHit>(count);
+      const hits = new Array<SearchHit<D, Id>>(count);
       for (let i = 0; i < count; i++) {
         hits[i] = {
-          id: safeBigIntToNumber(this.fastIds[i] ?? 0n, "hit.id"),
+          id: safeBigIntToNumber(this.fastIds[i] ?? 0n, "hit.id") as Id,
           score: this.fastScores[i] ?? 0,
         };
       }
       return { hits, total_hits: safeBigIntToNumber(this.fastTotal[0] ?? 0n, "total_hits") };
     }
+    opts ??= {};
     const rawLimit = opts.limit ?? 20;
     const limit = Number.isFinite(rawLimit) ? Math.max(1, Math.trunc(rawLimit)) : 20;
     const offset =
       opts.offset && Number.isFinite(opts.offset) ? Math.max(0, Math.trunc(opts.offset)) : 0;
-    const f = opts.filter;
-    const hasExtendedFilter =
-      f !== undefined &&
-      (f.tenant_ids !== undefined ||
-        f.statuses !== undefined ||
-        f.exclude_statuses !== undefined ||
-        f.categories !== undefined ||
-        f.exclude_categories !== undefined);
+    const f = opts.filter as FilterSpec | undefined;
     if (
       !opts.need_facets &&
       !opts.highlight_body &&
@@ -232,11 +224,11 @@ export class TalonNativeIndexBase {
       !opts.highlight_pre &&
       !opts.highlight_post &&
       opts.snippet_chars === undefined &&
-      !hasExtendedFilter &&
+      !this.stringIds &&
+      isFastFilter(f) &&
       offset === 0 &&
       limit <= FAST_MAX_LIMIT
     ) {
-      validateFilterObject(f);
       let flags = 0;
       if (opts.need_exact_total) {
         flags |= FLAG_EXACT_TOTAL;
@@ -283,10 +275,10 @@ export class TalonNativeIndexBase {
         f?.category ?? null,
       );
 
-      const hits: SearchHit[] = new Array<SearchHit>(count);
+      const hits = new Array<SearchHit<D, Id>>(count);
       for (let i = 0; i < count; i++) {
         hits[i] = {
-          id: safeBigIntToNumber(this.fastIds[i] ?? 0n, "hit.id"),
+          id: safeBigIntToNumber(this.fastIds[i] ?? 0n, "hit.id") as Id,
           score: this.fastScores[i] ?? 0,
         };
       }
@@ -312,15 +304,15 @@ export class TalonNativeIndexBase {
       ...(opts.snippet_chars !== undefined ? { snippet_chars: opts.snippet_chars } : {}),
       explain: opts.explain ?? false,
     });
-    return r.search ?? { hits: [], total_hits: 0 };
+    return (r.search as SearchResponse<D, Id> | undefined) ?? { hits: [], total_hits: 0 };
   }
 
-  searchStructured(request: SearchRequest): SearchResponse {
+  searchStructured(request: SearchRequest): SearchResponse<D, Id> {
     const r = this.exec({ op: "search", request });
-    return r.search ?? { hits: [], total_hits: 0 };
+    return (r.search as SearchResponse<D, Id> | undefined) ?? { hits: [], total_hits: 0 };
   }
 
-  msearch(requests: MultiSearchItem[]): { results: SearchResponse[] } {
+  msearch(requests: MultiSearchItem[]): { results: SearchResponse<D, Id>[] } {
     const results = requests.map((item) => {
       if ("q" in item) {
         const { q, ...opts } = item;
@@ -331,25 +323,86 @@ export class TalonNativeIndexBase {
     return { results };
   }
 
-  upsert(docs: DocInput | DocInput[]): number {
-    if (Array.isArray(docs)) {
-      return this.upsertBatch(docs);
+  private execBatches(docs: object, send: (docsJson: string) => void): void {
+    const batches = takeBatches();
+    const source = (Symbol.iterator in docs ? docs : [docs]) as Iterable<object>;
+    for (const doc of source) {
+      assertDocId((doc as { id?: unknown }).id);
+      const full = batches.add(doc);
+      if (full !== undefined) {
+        send(full);
+      }
     }
-    assertSafeDocId(docs.id);
-    return this.exec({ op: "upsert", doc: docs }).count ?? 1;
+    const rest = batches.rest();
+    if (rest !== undefined) {
+      send(rest);
+    }
   }
 
-  upsertBatch(docs: DocInput[]): number {
-    for (const d of docs) {
-      assertSafeDocId(d.id);
+  /**
+   * Adds or replaces documents: one, many, or any iterable. Returns how many were written. Large
+   * inputs are written in batches, so an error partway leaves the earlier batches written.
+   */
+  upsert(docs: D | Iterable<D>): number {
+    let count = 0;
+    this.execBatches(docs, (json) => {
+      count += this.execRaw(`{"op":"upsert","docs":${json}}`).count ?? 0;
+    });
+    return count;
+  }
+
+  /**
+   * Changes only the fields you pass. Takes an ID and its changes, or documents carrying their
+   * ID. IDs that are not stored come back in `missing`.
+   */
+  update(id: Id, changes: Partial<D>): UpdateReport;
+  update(docs: Partial<D> | Iterable<Partial<D>>): UpdateReport;
+  update(idOrDocs: Id | Partial<D> | Iterable<Partial<D>>, changes?: Partial<D>): UpdateReport {
+    if (typeof idOrDocs !== "object") {
+      assertDocId(idOrDocs);
+      const r = this.exec({ op: "update", id: idOrDocs, changes });
+      return { count: r.count ?? 0, missing: r.missing ?? [] };
     }
-    return this.exec({ op: "upsert_batch", docs }).count ?? 0;
+    const out: UpdateReport = { count: 0, missing: [] };
+    this.execBatches(idOrDocs, (json) => {
+      const r = this.execRaw(`{"op":"update","docs":${json}}`);
+      out.count += r.count ?? 0;
+      out.missing.push(...(r.missing ?? []));
+    });
+    return out;
+  }
+
+  /**
+   * Makes the index match `docs` exactly: writes what changed and deletes what is missing.
+   * Nothing is deleted unless every document arrives, and an empty input is refused unless
+   * `allowEmpty`. Pass `filter` to limit which documents may be deleted.
+   */
+  sync(docs: Iterable<D>, opts: SyncOptions = {}): SyncReport {
+    const id = JSON.stringify(this.exec({ op: "sync_begin", filter: opts.filter ?? {} }).sync_id);
+    try {
+      this.execBatches(docs, (json) => {
+        this.execRaw(`{"op":"sync_put","sync_id":${id},"docs":${json}}`);
+      });
+      const allowEmpty = opts.allowEmpty ?? false;
+      const r = this.execRaw(`{"op":"sync_commit","sync_id":${id},"allow_empty":${allowEmpty}}`);
+      if (!r.sync) {
+        throw new Error("sync returned no report");
+      }
+      return r.sync;
+    } catch (err) {
+      try {
+        this.execRaw(`{"op":"sync_abort","sync_id":${id}}`);
+      } catch {
+        // The original error matters more, and an abandoned sync deletes nothing.
+      }
+      throw err;
+    }
   }
 
   /** Bulk-ingest a batch directly into an immutable sorted L1 segment (bypasses L0 WAL). */
-  ingestSegment(docs: DocInput[], threads?: number): SegmentMeta {
+  ingestSegment(docs: D[], threads?: number): SegmentMeta {
     for (const d of docs) {
-      assertSafeDocId(d.id);
+      assertDocId((d as { id?: unknown }).id);
     }
     const payload =
       threads !== undefined
@@ -362,28 +415,21 @@ export class TalonNativeIndexBase {
     return r.meta;
   }
 
-  getDoc(id: number): DocInput | null {
-    assertSafeDocId(id);
-    return this.exec({ op: "get_doc", id }).doc ?? null;
+  getDoc(id: Id): D | null {
+    assertDocId(id);
+    return (this.exec({ op: "get_doc", id }).doc as D | undefined) ?? null;
   }
 
-  getDocs(ids: number[]): (DocInput | null)[] {
-    for (const id of ids) {
-      assertSafeDocId(id);
-    }
-    return this.exec({ op: "get_docs", ids }).docs ?? [];
+  getDocs(ids: Id[]): (D | null)[] {
+    ids.forEach(assertDocId);
+    return (this.exec({ op: "get_docs", ids }).docs as (D | null)[] | undefined) ?? [];
   }
 
-  delete(id: number): void {
-    assertSafeDocId(id);
-    this.exec({ op: "delete", id });
-  }
-
-  deleteBatch(ids: number[]): number {
-    for (const id of ids) {
-      assertSafeDocId(id);
-    }
-    return this.exec({ op: "delete_batch", ids }).count ?? 0;
+  /** Deletes one document or many. IDs that are not stored are ignored. */
+  delete(ids: Id | Id[]): number {
+    const list = Array.isArray(ids) ? ids : [ids];
+    list.forEach(assertDocId);
+    return this.exec({ op: "delete", ids: list }).count ?? 0;
   }
 
   flush(threads?: number): SegmentMeta {

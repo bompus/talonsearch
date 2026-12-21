@@ -119,7 +119,6 @@ impl FieldMap {
     }
 }
 
-#[expect(clippy::trivially_copy_pass_by_ref, reason = "serde skip_serializing_if signature")]
 fn is_default<T: Default + PartialEq>(v: &T) -> bool {
     *v == T::default()
 }

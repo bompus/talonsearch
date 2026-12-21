@@ -73,6 +73,9 @@ impl SlotMap {
     }
 }
 
+/// A parsed document with the label used for it in errors.
+type LabeledDoc = (String, Map<String, Value>);
+
 /// Reads and writes documents, filters and queries in the caller's field names.
 #[derive(Debug, Clone)]
 pub struct DocMapper {
@@ -93,17 +96,12 @@ pub fn xxh64(data: &[u8]) -> u64 {
     const P5: u64 = 0x27D4_EB2F_1656_67C5;
     let round =
         |acc: u64, v: u64| acc.wrapping_add(v.wrapping_mul(P2)).rotate_left(31).wrapping_mul(P1);
-    let word = |b: &[u8]| {
-        let mut w = [0u8; 8];
-        w[..b.len()].copy_from_slice(b);
-        u64::from_le_bytes(w)
-    };
-    let mut stripes = data.chunks_exact(32);
+    let (stripes, rest) = data.as_chunks::<32>();
     let mut h = if data.len() >= 32 {
         let mut v = [P1.wrapping_add(P2), P2, 0, 0u64.wrapping_sub(P1)];
-        for stripe in stripes.by_ref() {
-            for (acc, lane) in v.iter_mut().zip(stripe.chunks_exact(8)) {
-                *acc = round(*acc, word(lane));
+        for stripe in stripes {
+            for (acc, lane) in v.iter_mut().zip(stripe.as_chunks::<8>().0) {
+                *acc = round(*acc, u64::from_le_bytes(*lane));
             }
         }
         let mut h = v[0]
@@ -119,17 +117,19 @@ pub fn xxh64(data: &[u8]) -> u64 {
         P5
     };
     h = h.wrapping_add(data.len() as u64);
-    let mut words = stripes.remainder().chunks_exact(8);
-    for w in words.by_ref() {
-        h = (h ^ round(0, word(w))).rotate_left(27).wrapping_mul(P1).wrapping_add(P4);
+    let (words, mut tail) = rest.as_chunks::<8>();
+    for w in words {
+        h = (h ^ round(0, u64::from_le_bytes(*w)))
+            .rotate_left(27)
+            .wrapping_mul(P1)
+            .wrapping_add(P4);
     }
-    let mut tail = words.remainder();
-    if tail.len() >= 4 {
-        h = (h ^ word(&tail[..4]).wrapping_mul(P1))
+    if let Some((w, more)) = tail.split_first_chunk::<4>() {
+        h = (h ^ u64::from(u32::from_le_bytes(*w)).wrapping_mul(P1))
             .rotate_left(23)
             .wrapping_mul(P2)
             .wrapping_add(P3);
-        tail = &tail[4..];
+        tail = more;
     }
     for &b in tail {
         h = (h ^ u64::from(b).wrapping_mul(P5)).rotate_left(11).wrapping_mul(P1);
@@ -495,7 +495,7 @@ impl DocMapper {
     }
 
     /// Splits a JSON object, JSON array or NDJSON payload into objects with a label for errors.
-    fn split_payload(raw: &[u8]) -> Result<Vec<(String, Map<String, Value>)>, String> {
+    fn split_payload(raw: &[u8]) -> Result<Vec<LabeledDoc>, String> {
         let trimmed = raw.trim_ascii();
         let object = |label: String, v: Value| match v {
             Value::Object(m) => Ok((label, m)),
@@ -540,9 +540,8 @@ impl DocMapper {
                 return Ok(docs);
             }
         }
-        let read = |(label, m): &(String, Map<String, Value>)| {
-            self.read_doc(m).map_err(|e| self.locate(label, m, &e))
-        };
+        let read =
+            |(label, m): &LabeledDoc| self.read_doc(m).map_err(|e| self.locate(label, m, &e));
         let items = Self::split_payload(raw)?;
         if items.len() >= 256 {
             items.par_iter().map(read).collect()

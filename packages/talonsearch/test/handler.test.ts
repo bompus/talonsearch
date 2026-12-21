@@ -14,7 +14,7 @@ describe("talonsearch/handler (Fetch + Node adapters)", () => {
   beforeAll(() => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "talon_handler_test_"));
     index = TalonNativeIndex.createEmpty(path.join(tmpDir, "docs"));
-    index.upsertBatch([
+    index.upsert([
       {
         id: 1,
         tenant_id: 7,

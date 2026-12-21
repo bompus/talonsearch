@@ -31,7 +31,7 @@ try {
   // Single-writer OS lock prevents opening a second writable handle on the same directory
   assert.throws(() => TalonNativeIndex.open(dir, { libPath }));
 
-  idx.upsertBatch([
+  idx.upsert([
     {
       id: 1,
       tenant_id: 7,
@@ -67,13 +67,13 @@ try {
     [1, 2, null],
   );
 
-  idx.deleteBatch([2]);
+  idx.delete([2]);
   assert.equal(reader.getDoc(2), null);
 
   // Multi-byte UTF-8 JSON payloads spanning the 512-byte Node-API stack boundary must never truncate
   for (let pad = 0; pad < 6; pad++) {
     const body = `${"a".repeat(380 + pad)}${"é".repeat(40)} multiutf8_ok`;
-    idx.upsertBatch([
+    idx.upsert([
       {
         id: 100 + pad,
         tenant_id: 7,

@@ -1,10 +1,19 @@
 import { TalonHttpError, type TalonHttpClient } from "./http.ts";
-import type { FilterSpec, SearchRequest, SearchResponse, SimpleSearchOptions } from "./types.ts";
+import type {
+  AnyDoc,
+  DocId,
+  FilterSpec,
+  SearchRequest,
+  SearchResponse,
+  SimpleSearchOptions,
+} from "./types.ts";
+
+type AnySearchResponse = SearchResponse<object, DocId>;
 
 /** Direct search backend satisfied natively by `TalonNativeIndex` (embedded or `openReadOnlyLive`). */
 export interface TalonDirectBackend {
-  search(query: string, opts?: SimpleSearchOptions): SearchResponse | Promise<SearchResponse>;
-  searchStructured?(request: SearchRequest): SearchResponse | Promise<SearchResponse>;
+  search(query: string, opts?: SimpleSearchOptions): AnySearchResponse | Promise<AnySearchResponse>;
+  searchStructured?(request: SearchRequest): AnySearchResponse | Promise<AnySearchResponse>;
 }
 
 /** Remote `talonsearchd` HTTP backend binding a `TalonHttpClient` to one index name. */
@@ -25,7 +34,8 @@ export interface TalonAuthorizeInput {
 export type TalonAuthorizeResult =
   | Response
   | FilterSpec
-  | { filter?: FilterSpec; limit?: number }
+  | AnyDoc
+  | { filter?: FilterSpec | AnyDoc; limit?: number }
   | undefined
   | void;
 
@@ -34,6 +44,11 @@ export interface TalonHandlerOptions {
   maxLimit?: number;
   /** Default `limit` when omitted by callers (default `20`). */
   defaultLimit?: number;
+  /**
+   * Your own field names that callers may filter on, for indexes created with `fields`. Callers
+   * can always use the engine's names (`tenant_id`, `status`, ...).
+   */
+  filterFields?: string[];
   /** Maximum POST JSON body size in bytes (default `65536`). */
   maxBodyBytes?: number;
   /** Optional `Access-Control-Allow-Origin` header value; also enables `OPTIONS` preflight. */
@@ -45,7 +60,9 @@ export interface TalonHandlerOptions {
   allowIncludeDocs?: boolean;
   /**
    * Server-side auth / multi-tenant ACL hook. Return a `Response` to reject (e.g. 401/403),
-   * or return a `FilterSpec` / `{ filter, limit }` whose fields override any client-supplied values.
+   * or return a filter / `{ filter, limit }` whose fields override any client-supplied values. Your
+   * own field names work here too. A field returned as `undefined` or `null` is an error, so a
+   * missing session value cannot turn into an unfiltered search.
    */
   authorize?: (
     req: Request,
@@ -69,8 +86,8 @@ export interface NodeServerResponseLike {
 }
 
 interface ResolvedBackend {
-  search(query: string, opts: SimpleSearchOptions): Promise<SearchResponse>;
-  searchStructured(request: SearchRequest): Promise<SearchResponse>;
+  search(query: string, opts: SimpleSearchOptions): Promise<AnySearchResponse>;
+  searchStructured(request: SearchRequest): Promise<AnySearchResponse>;
 }
 
 class BadRequestError extends Error {
@@ -282,7 +299,7 @@ function parseStrictBoolField(name: string, raw: unknown, fallback: boolean): bo
   return raw;
 }
 
-function parseStrictFilterObject(raw: unknown): FilterSpec {
+function parseStrictFilterObject(raw: unknown, filterFields: ReadonlySet<string>): FilterSpec {
   if (raw === undefined || raw === null) {
     return {};
   }
@@ -291,14 +308,19 @@ function parseStrictFilterObject(raw: unknown): FilterSpec {
   }
   const obj = raw as Record<string, unknown>;
   for (const key of Object.keys(obj)) {
-    if (!ALLOWED_FILTER_KEYS.has(key)) {
+    if (!ALLOWED_FILTER_KEYS.has(key) && !filterFields.has(key)) {
       throw new BadRequestError(
         "invalid_filter",
         `unknown filter field \`${key}\` (allowed: tenant_id, tenant_ids, status, statuses, exclude_statuses, category, categories, exclude_categories, year_min, year_max)`,
       );
     }
   }
-  const out: FilterSpec = {};
+  const out: FilterSpec & AnyDoc = {};
+  for (const key of filterFields) {
+    if (!ALLOWED_FILTER_KEYS.has(key) && obj[key] !== undefined && obj[key] !== null) {
+      out[key] = obj[key];
+    }
+  }
   for (const key of ["tenant_id", "year_min", "year_max"] as const) {
     const val = obj[key];
     if (val === undefined || val === null) {
@@ -354,21 +376,34 @@ function pickOverride<K extends keyof FilterSpec>(
   return Object.hasOwn(override, key) && override[key] !== undefined ? override[key] : base[key];
 }
 
-function mergeFilter(base: FilterSpec, override?: FilterSpec): FilterSpec {
+function mergeFilter(base: FilterSpec, override?: FilterSpec | AnyDoc): FilterSpec {
   if (!override) {
     return base;
   }
+  const own: AnyDoc = {};
+  for (const [key, value] of Object.entries(override)) {
+    if (ALLOWED_FILTER_KEYS.has(key)) {
+      continue;
+    }
+    if (value === undefined || value === null) {
+      throw new Error(`authorize() returned no value for filter field \`${key}\``);
+    }
+    own[key] = value;
+  }
+  const engine = override as FilterSpec;
   return {
-    tenant_id: pickOverride(base, override, "tenant_id"),
-    tenant_ids: pickOverride(base, override, "tenant_ids"),
-    status: pickOverride(base, override, "status"),
-    statuses: pickOverride(base, override, "statuses"),
-    exclude_statuses: pickOverride(base, override, "exclude_statuses"),
-    category: pickOverride(base, override, "category"),
-    categories: pickOverride(base, override, "categories"),
-    exclude_categories: pickOverride(base, override, "exclude_categories"),
-    year_min: pickOverride(base, override, "year_min"),
-    year_max: pickOverride(base, override, "year_max"),
+    ...base,
+    ...own,
+    tenant_id: pickOverride(base, engine, "tenant_id"),
+    tenant_ids: pickOverride(base, engine, "tenant_ids"),
+    status: pickOverride(base, engine, "status"),
+    statuses: pickOverride(base, engine, "statuses"),
+    exclude_statuses: pickOverride(base, engine, "exclude_statuses"),
+    category: pickOverride(base, engine, "category"),
+    categories: pickOverride(base, engine, "categories"),
+    exclude_categories: pickOverride(base, engine, "exclude_categories"),
+    year_min: pickOverride(base, engine, "year_min"),
+    year_max: pickOverride(base, engine, "year_max"),
   };
 }
 
@@ -432,7 +467,7 @@ function jsonResponse(
 
 function isFilterOverrideWrapper(
   value: Exclude<TalonAuthorizeResult, Response | undefined | void>,
-): value is { filter?: FilterSpec; limit?: number } {
+): value is { filter?: FilterSpec | AnyDoc; limit?: number } {
   return "filter" in value || "limit" in value;
 }
 
@@ -452,6 +487,7 @@ export function createTalonHandler(
   const maxBodyBytes = Math.max(1024, Math.floor(options.maxBodyBytes ?? 65_536));
   const corsOrigin = options.corsOrigin;
   const allowIncludeDocs = options.allowIncludeDocs === true;
+  const filterFields = new Set(options.filterFields);
 
   return async (req: Request): Promise<Response> => {
     const method = req.method.toUpperCase();
@@ -493,7 +529,7 @@ export function createTalonHandler(
       if (method === "GET") {
         const params = new URL(req.url, "http://localhost").searchParams;
         for (const key of params.keys()) {
-          if (!ALLOWED_GET_PARAMS.has(key)) {
+          if (!ALLOWED_GET_PARAMS.has(key) && !filterFields.has(key)) {
             throw new BadRequestError("invalid_param", `unknown query parameter \`${key}\``);
           }
         }
@@ -513,6 +549,11 @@ export function createTalonHandler(
           category: params.get("category") || undefined,
           year_min: parseStrictUintParam("year_min", params.get("year_min")),
           year_max: parseStrictUintParam("year_max", params.get("year_max")),
+          ...Object.fromEntries(
+            [...filterFields]
+              .filter((k) => !ALLOWED_GET_PARAMS.has(k) && params.get(k))
+              .map((k) => [k, params.get(k)]),
+          ),
         };
         sortBy = parseStrictSortBy(params.get("sort_by"));
         const rawPre = params.get("highlight_pre");
@@ -598,7 +639,7 @@ export function createTalonHandler(
         }
         limit = clampLimit(body["limit"], defaultLimit, maxLimit);
         offset = clampOffset(body["offset"]);
-        filter = parseStrictFilterObject(body["filter"]);
+        filter = parseStrictFilterObject(body["filter"], filterFields);
         needExactTotal = parseStrictBoolField("need_exact_total", body["need_exact_total"], false);
         needFacets = parseStrictBoolField("need_facets", body["need_facets"], false);
         enableProximityBoost = parseStrictBoolField(

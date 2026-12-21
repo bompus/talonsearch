@@ -28,7 +28,10 @@ struct WalExtDoc<D> {
     extra: String,
 }
 
-fn encode_wal_doc(doc: &DocInput) -> std::io::Result<(u8, Vec<u8>)> {
+/// WAL tag and payload of one document.
+type WalFrame = (u8, Vec<u8>);
+
+fn encode_wal_doc(doc: &DocInput) -> std::io::Result<WalFrame> {
     let (tag, bytes) = if doc.key.is_empty() && doc.extra.is_empty() {
         (WAL_TAG_UPSERT, serde_json::to_vec(doc))
     } else {
@@ -253,8 +256,8 @@ impl L0Memtable {
         avgdl_code: f32,
         avgdl_body: f32,
     ) -> std::io::Result<u64> {
-        let (payloads, prepared): (Vec<(u8, Vec<u8>)>, Vec<PreparedL0Doc>) = if docs.len() >= 64 {
-            let encoded: std::io::Result<Vec<((u8, Vec<u8>), PreparedL0Doc)>> = docs
+        let (payloads, prepared): (Vec<WalFrame>, Vec<PreparedL0Doc>) = if docs.len() >= 64 {
+            let encoded: std::io::Result<Vec<(WalFrame, PreparedL0Doc)>> = docs
                 .into_par_iter()
                 .map(|doc| {
                     let payload = encode_wal_doc(&doc)?;

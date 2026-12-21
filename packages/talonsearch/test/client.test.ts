@@ -260,7 +260,7 @@ describe("talonsearch client transports + hybrid state.shm sync", () => {
       expect(nativeBatch.results[0]?.hits[0]?.doc).toBeDefined();
       expect(nativeBatch.results[1]?.hits[0]?.id).toBe(3);
 
-      await http.deleteBatch("articles", [10, 11]);
+      await http.delete("articles", [10, 11]);
       expect(liveReader.getDoc(10)).toBeNull();
       expect(liveReader.getDoc(11)).toBeNull();
 

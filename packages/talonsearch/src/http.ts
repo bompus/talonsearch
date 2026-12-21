@@ -1,4 +1,6 @@
+import { assertDocId, takeBatches } from "./batch.ts";
 import type {
+  DocId,
   DocInput,
   IndexSchema,
   IndexStatsResponse,
@@ -7,6 +9,9 @@ import type {
   SearchResponse,
   SegmentMeta,
   SimpleSearchOptions,
+  SyncOptions,
+  SyncReport,
+  UpdateReport,
 } from "./types.ts";
 
 export interface HttpClientOptions {
@@ -333,14 +338,6 @@ class BunUnixHttpPool {
   }
 }
 
-function assertSafeDocId(id: number): void {
-  if (!Number.isSafeInteger(id) || id < 0) {
-    throw new RangeError(
-      `document id ${String(id)} must be a non-negative safe integer (<= ${Number.MAX_SAFE_INTEGER})`,
-    );
-  }
-}
-
 /**
  * Zero-dependency universal HTTP / Unix Domain Socket client for `talonsearchd`.
  * Works on Bun, Node.js >=22.12, Deno, Cloudflare Workers, and browsers.
@@ -376,9 +373,12 @@ export class TalonHttpClient {
     this.fetchImpl = options.fetch ?? globalThis.fetch;
   }
 
-  private async requestJson<T>(method: string, route: string, body?: unknown): Promise<T> {
-    const hasBody = body !== undefined;
-    const bodyStr = hasBody ? JSON.stringify(body) : undefined;
+  private requestJson<T>(method: string, route: string, body?: unknown): Promise<T> {
+    return this.requestRaw(method, route, body === undefined ? undefined : JSON.stringify(body));
+  }
+
+  private async requestRaw<T>(method: string, route: string, bodyStr?: string): Promise<T> {
+    const hasBody = bodyStr !== undefined;
     if (this.unixPool && (bodyStr === undefined || bodyStr.length <= MAX_POOLED_BODY_BYTES)) {
       const canRetry = method === "GET" || route.endsWith("/search") || route.endsWith("/msearch");
       const res = await this.unixPool.request(method, route, bodyStr, this.timeoutMs, canRetry);
@@ -454,28 +454,108 @@ export class TalonHttpClient {
     return this.requestJson("DELETE", `/indexes/${encodeURIComponent(name)}`);
   }
 
-  async upsert(
+  /** Binds this client to one index, so calls read `products.upsert(rows)`. */
+  index<D extends object = DocInput, Id extends DocId = number>(name: string): TalonIndex<D, Id> {
+    return new TalonIndex<D, Id>(this, name);
+  }
+
+  /**
+   * Adds or replaces documents: one, many, or any (async) iterable. Large inputs are sent in
+   * batches, so an error partway leaves the earlier batches written.
+   */
+  async upsert<D extends object = DocInput>(
     index: string,
-    docs: DocInput | DocInput[],
+    docs: D | Iterable<D> | AsyncIterable<D>,
   ): Promise<{ ok: boolean; count: number }> {
-    if (Array.isArray(docs)) {
-      for (const d of docs) {
-        assertSafeDocId(d.id);
-      }
-    } else {
-      assertSafeDocId(docs.id);
+    const route = `/indexes/${encodeURIComponent(index)}/documents`;
+    let count = 0;
+    for await (const batch of jsonBatches(docs)) {
+      count += (await this.requestRaw<{ count: number }>("POST", route, batch)).count;
     }
-    return this.requestJson("POST", `/indexes/${encodeURIComponent(index)}/documents`, docs);
+    return { ok: true, count };
+  }
+
+  /**
+   * Changes only the fields you pass. Takes an ID and its changes, or documents carrying their
+   * ID. IDs that are not stored come back in `missing`.
+   */
+  async update(index: string, id: DocId, changes: object): Promise<UpdateReport>;
+  async update(index: string, docs: object | Iterable<object>): Promise<UpdateReport>;
+  async update(
+    index: string,
+    idOrDocs: DocId | object | Iterable<object>,
+    changes?: object,
+  ): Promise<UpdateReport> {
+    const route = `/indexes/${encodeURIComponent(index)}/documents`;
+    if (typeof idOrDocs === "number" || typeof idOrDocs === "string") {
+      assertDocId(idOrDocs);
+      if (changes === undefined) {
+        throw new TypeError("update(index, id, changes) needs the fields to change");
+      }
+      try {
+        const r = await this.requestJson<{ count: number }>(
+          "PATCH",
+          `${route}/${encodeURIComponent(String(idOrDocs))}`,
+          changes,
+        );
+        return { count: r.count, missing: [] };
+      } catch (err) {
+        if (err instanceof TalonHttpError && err.code === "document_not_found") {
+          return { count: 0, missing: [idOrDocs] };
+        }
+        throw err;
+      }
+    }
+    const out: UpdateReport = { count: 0, missing: [] };
+    for await (const batch of jsonBatches(idOrDocs)) {
+      const r = await this.requestRaw<UpdateReport>("PATCH", route, batch);
+      out.count += r.count;
+      out.missing.push(...r.missing);
+    }
+    return out;
+  }
+
+  /**
+   * Makes the index match `docs` exactly: writes what changed and deletes what is missing.
+   * Nothing is deleted unless every document arrives, and an empty input is refused unless
+   * `allowEmpty`. Pass `filter` to limit which documents may be deleted.
+   */
+  async sync<D extends object = DocInput>(
+    index: string,
+    docs: Iterable<D> | AsyncIterable<D>,
+    opts: SyncOptions = {},
+  ): Promise<SyncReport> {
+    const base = `/indexes/${encodeURIComponent(index)}/sync`;
+    const { sync_id } = await this.requestJson<{ sync_id: string }>(
+      "POST",
+      base,
+      opts.filter ? { filter: opts.filter } : {},
+    );
+    const route = `${base}/${sync_id}`;
+    try {
+      for await (const batch of jsonBatches(docs)) {
+        await this.requestRaw("POST", route, batch);
+      }
+      const { written, unchanged, deleted } = await this.requestJson<SyncReport>(
+        "POST",
+        `${route}/commit`,
+        { allow_empty: opts.allowEmpty ?? false },
+      );
+      return { written, unchanged, deleted };
+    } catch (err) {
+      await this.requestJson("DELETE", route).catch(() => {});
+      throw err;
+    }
   }
 
   /** Bulk-ingest a batch directly as a sorted immutable L1 segment (bypasses L0 WAL). */
-  async ingestSegment(
+  async ingestSegment<D extends object = DocInput>(
     index: string,
-    docs: DocInput[],
+    docs: D[],
     opts?: { threads?: number },
   ): Promise<{ ok: boolean; count: number }> {
     for (const d of docs) {
-      assertSafeDocId(d.id);
+      assertDocId((d as { id?: unknown }).id);
     }
     const qs = opts?.threads
       ? `?mode=segment&threads=${Math.max(1, Math.trunc(opts.threads))}`
@@ -483,12 +563,12 @@ export class TalonHttpClient {
     return this.requestJson("POST", `/indexes/${encodeURIComponent(index)}/documents${qs}`, docs);
   }
 
-  async getDoc(index: string, id: number): Promise<DocInput | null> {
-    assertSafeDocId(id);
+  async getDoc<D extends object = DocInput>(index: string, id: DocId): Promise<D | null> {
+    assertDocId(id);
     try {
-      return await this.requestJson<DocInput>(
+      return await this.requestJson<D>(
         "GET",
-        `/indexes/${encodeURIComponent(index)}/documents/${id}`,
+        `/indexes/${encodeURIComponent(index)}/documents/${encodeURIComponent(String(id))}`,
       );
     } catch (err) {
       if (
@@ -502,11 +582,9 @@ export class TalonHttpClient {
     }
   }
 
-  async getDocs(index: string, ids: number[]): Promise<(DocInput | null)[]> {
-    for (const id of ids) {
-      assertSafeDocId(id);
-    }
-    const resp = await this.requestJson<{ ok: boolean; docs: (DocInput | null)[] }>(
+  async getDocs<D extends object = DocInput>(index: string, ids: DocId[]): Promise<(D | null)[]> {
+    ids.forEach(assertDocId);
+    const resp = await this.requestJson<{ ok: boolean; docs: (D | null)[] }>(
       "POST",
       `/indexes/${encodeURIComponent(index)}/documents/get`,
       { ids },
@@ -514,16 +592,13 @@ export class TalonHttpClient {
     return resp.docs;
   }
 
-  async delete(index: string, id: number): Promise<{ ok: boolean }> {
-    assertSafeDocId(id);
-    return this.requestJson("DELETE", `/indexes/${encodeURIComponent(index)}/documents/${id}`);
-  }
-
-  async deleteBatch(index: string, ids: number[]): Promise<{ ok: boolean; count: number }> {
-    for (const id of ids) {
-      assertSafeDocId(id);
-    }
-    return this.requestJson("DELETE", `/indexes/${encodeURIComponent(index)}/documents`, { ids });
+  /** Deletes one document or many. IDs that are not stored are ignored. */
+  async delete(index: string, ids: DocId | DocId[]): Promise<{ ok: boolean; count: number }> {
+    const list = Array.isArray(ids) ? ids : [ids];
+    list.forEach(assertDocId);
+    return this.requestJson("DELETE", `/indexes/${encodeURIComponent(index)}/documents`, {
+      ids: list,
+    });
   }
 
   async flush(
@@ -540,21 +615,106 @@ export class TalonHttpClient {
     return this.requestJson("POST", `/indexes/${encodeURIComponent(index)}/compact`, opts ?? {});
   }
 
-  async search(index: string, query: string, opts?: SimpleSearchOptions): Promise<SearchResponse> {
+  async search<D = DocInput, Id extends DocId = number>(
+    index: string,
+    query: string,
+    opts?: SimpleSearchOptions,
+  ): Promise<SearchResponse<D, Id>> {
     return this.requestJson("POST", `/indexes/${encodeURIComponent(index)}/search`, {
       q: query,
       ...opts,
     });
   }
 
-  async searchStructured(index: string, req: SearchRequest): Promise<SearchResponse> {
+  async searchStructured<D = DocInput, Id extends DocId = number>(
+    index: string,
+    req: SearchRequest,
+  ): Promise<SearchResponse<D, Id>> {
     return this.requestJson("POST", `/indexes/${encodeURIComponent(index)}/search`, req);
   }
 
-  async msearch(
+  async msearch<D = DocInput, Id extends DocId = number>(
     index: string,
     requests: MultiSearchItem[],
-  ): Promise<{ results: SearchResponse[] }> {
+  ): Promise<{ results: SearchResponse<D, Id>[] }> {
     return this.requestJson("POST", `/indexes/${encodeURIComponent(index)}/msearch`, { requests });
+  }
+}
+
+async function* jsonBatches(docs: object): AsyncGenerator<string> {
+  const batches = takeBatches();
+  const isIterable = Symbol.iterator in docs || Symbol.asyncIterator in docs;
+  const source = (isIterable ? docs : [docs]) as Iterable<object> | AsyncIterable<object>;
+  for await (const doc of source) {
+    assertDocId((doc as { id?: unknown }).id);
+    const full = batches.add(doc);
+    if (full !== undefined) {
+      yield full;
+    }
+  }
+  const rest = batches.rest();
+  if (rest !== undefined) {
+    yield rest;
+  }
+}
+
+/** One index on a `TalonHttpClient`, typed by your document. Create it with `client.index(name)`. */
+export class TalonIndex<D extends object = DocInput, Id extends DocId = number> {
+  readonly client: TalonHttpClient;
+  readonly name: string;
+
+  constructor(client: TalonHttpClient, name: string) {
+    this.client = client;
+    this.name = name;
+  }
+
+  /** Adds or replaces documents: one, many, or any (async) iterable. */
+  upsert(docs: D | Iterable<D> | AsyncIterable<D>): Promise<{ ok: boolean; count: number }> {
+    return this.client.upsert(this.name, docs);
+  }
+
+  /** Changes only the fields you pass, by ID or as documents carrying their ID. */
+  update(id: Id, changes: Partial<D>): Promise<UpdateReport>;
+  update(docs: Partial<D> | Iterable<Partial<D>>): Promise<UpdateReport>;
+  update(
+    idOrDocs: Id | Partial<D> | Iterable<Partial<D>>,
+    changes?: Partial<D>,
+  ): Promise<UpdateReport> {
+    return typeof idOrDocs === "object"
+      ? this.client.update(this.name, idOrDocs)
+      : this.client.update(this.name, idOrDocs, changes as object);
+  }
+
+  /** Makes the index match `docs` exactly. See `TalonHttpClient.sync`. */
+  sync(docs: Iterable<D> | AsyncIterable<D>, opts?: SyncOptions): Promise<SyncReport> {
+    return this.client.sync(this.name, docs, opts);
+  }
+
+  delete(ids: Id | Id[]): Promise<{ ok: boolean; count: number }> {
+    return this.client.delete(this.name, ids);
+  }
+
+  getDoc(id: Id): Promise<D | null> {
+    return this.client.getDoc<D>(this.name, id);
+  }
+
+  getDocs(ids: Id[]): Promise<(D | null)[]> {
+    return this.client.getDocs<D>(this.name, ids);
+  }
+
+  search(query: string, opts?: SimpleSearchOptions): Promise<SearchResponse<D, Id>> {
+    return this.client.search<D, Id>(this.name, query, opts);
+  }
+
+  searchStructured(req: SearchRequest): Promise<SearchResponse<D, Id>> {
+    return this.client.searchStructured<D, Id>(this.name, req);
+  }
+
+  msearch(requests: MultiSearchItem[]): Promise<{ results: SearchResponse<D, Id>[] }> {
+    return this.client.msearch<D, Id>(this.name, requests);
+  }
+
+  stats(): Promise<IndexStatsResponse> {
+    return this.client.stats(this.name);
   }
 }

@@ -2,18 +2,20 @@ mod napi;
 pub use napi::napi_register_module_v1;
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::cell::RefCell;
 use std::ffi::{CStr, CString};
 use std::os::raw::c_char;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::Path;
+use std::sync::Arc;
 use talonsearch_core::doc::{
     DocInput, FilterSpec, ParsedSearchRequest, SearchRequest, SearchResponse,
 };
 use talonsearch_core::parser::parse_query;
 use talonsearch_core::schema::IndexSchema;
 use talonsearch_core::segment::SegmentMeta;
-use talonsearch_core::{default_threads, TalonEngine};
+use talonsearch_core::{default_threads, DocMapper, DocPatch, Mapped, SyncReport, TalonEngine};
 
 pub(crate) const FAST_MAX_LIMIT: usize = 256;
 const MAX_MSEARCH_BATCH: usize = 128;
@@ -83,22 +85,44 @@ pub enum FfiCommand {
     MultiSearch {
         requests: Vec<SearchRequest>,
     },
+    /// One `doc`, or many in `docs`. The engine picks the write path for the batch size.
     Upsert {
-        doc: DocInput,
-    },
-    UpsertBatch {
-        docs: Vec<DocInput>,
+        #[serde(default)]
+        doc: Option<DocInput>,
+        #[serde(default)]
+        docs: Option<Vec<DocInput>>,
     },
     IngestSegment {
         docs: Vec<DocInput>,
         #[serde(default = "default_ffi_threads")]
         threads: usize,
     },
-    Delete {
-        id: u64,
+    #[serde(skip)]
+    Update {
+        patches: Vec<DocPatch>,
     },
-    DeleteBatch {
-        ids: Vec<u64>,
+    #[serde(skip)]
+    SyncBegin {
+        scope: FilterSpec,
+    },
+    SyncPut {
+        sync_id: String,
+        docs: Vec<DocInput>,
+    },
+    SyncCommit {
+        sync_id: String,
+        #[serde(default)]
+        allow_empty: bool,
+    },
+    SyncAbort {
+        sync_id: String,
+    },
+    /// One `id`, or many in `ids`.
+    Delete {
+        #[serde(default)]
+        id: Option<u64>,
+        #[serde(default)]
+        ids: Option<Vec<u64>>,
     },
     GetDoc {
         id: u64,
@@ -121,13 +145,13 @@ pub enum FfiCommand {
 pub struct FfiResponse {
     pub ok: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub search: Option<SearchResponse>,
+    pub search: Option<Mapped<SearchResponse>>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub results: Option<Vec<SearchResponse>>,
+    pub results: Option<Vec<Mapped<SearchResponse>>>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub doc: Option<DocInput>,
+    pub doc: Option<Mapped<DocInput>>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub docs: Option<Vec<Option<DocInput>>>,
+    pub docs: Option<Mapped<Vec<Option<DocInput>>>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub schema: Option<IndexSchema>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -138,6 +162,13 @@ pub struct FfiResponse {
     pub segment_count: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub count: Option<usize>,
+    /// IDs an update did not find.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub missing: Option<Vec<Value>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sync_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sync: Option<SyncReport>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub code: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -157,20 +188,23 @@ impl FfiResponse {
             l0_docs: None,
             segment_count: None,
             count: None,
+            missing: None,
+            sync_id: None,
+            sync: None,
             code: None,
             error: None,
         }
     }
-    fn ok_search(search: SearchResponse) -> Self {
+    fn ok_search(search: Mapped<SearchResponse>) -> Self {
         Self { search: Some(search), ..Self::empty_ok() }
     }
-    fn ok_results(results: Vec<SearchResponse>) -> Self {
+    fn ok_results(results: Vec<Mapped<SearchResponse>>) -> Self {
         Self { results: Some(results), ..Self::empty_ok() }
     }
-    fn ok_doc(doc: Option<DocInput>) -> Self {
+    fn ok_doc(doc: Option<Mapped<DocInput>>) -> Self {
         Self { doc, ..Self::empty_ok() }
     }
-    fn ok_docs(docs: Vec<Option<DocInput>>) -> Self {
+    fn ok_docs(docs: Mapped<Vec<Option<DocInput>>>) -> Self {
         Self { docs: Some(docs), ..Self::empty_ok() }
     }
     fn ok_meta(meta: SegmentMeta) -> Self {
@@ -201,6 +235,86 @@ impl FfiResponse {
     }
 }
 
+fn mapped<T>(engine: &TalonEngine, inner: T) -> Mapped<T> {
+    Mapped { mapper: Arc::clone(engine.mapper()), inner }
+}
+
+fn ok_sync(report: SyncReport) -> FfiResponse {
+    FfiResponse { sync: Some(report), ..FfiResponse::empty_ok() }
+}
+
+/// Reads a command whose documents, IDs or filters need translating (or explaining).
+fn read_mapped_command(mapper: &DocMapper, mut v: Value) -> Result<FfiCommand, String> {
+    let op = v.get("op").and_then(Value::as_str).unwrap_or("").to_owned();
+    let mut take = |k: &str| {
+        v.as_object_mut()
+            .and_then(|o| o.remove(k))
+            .ok_or_else(|| format!("command `{op}` is missing `{k}`"))
+    };
+    let typed = |v: Value| serde_json::from_value(v).map_err(|e| e.to_string());
+    match op.as_str() {
+        "upsert" => {
+            let docs = take("docs").or_else(|_| take("doc"))?;
+            Ok(FfiCommand::Upsert { doc: None, docs: Some(mapper.docs_from_value(docs)?) })
+        }
+        "ingest_segment" => {
+            let docs = mapper.docs_from_value(take("docs")?)?;
+            let threads = take("threads")
+                .ok()
+                .and_then(|t| t.as_u64())
+                .map_or_else(default_ffi_threads, |t| t as usize);
+            Ok(FfiCommand::IngestSegment { docs, threads })
+        }
+        "update" => {
+            let docs = if let Ok(id) = take("id") {
+                let mut changes = take("changes")?;
+                let o = changes
+                    .as_object_mut()
+                    .ok_or_else(|| "`changes` must be an object of fields".to_owned())?;
+                o.insert(mapper.id_name().to_owned(), id);
+                changes
+            } else {
+                take("docs")?
+            };
+            let raw = serde_json::to_vec(&docs).map_err(|e| e.to_string())?;
+            Ok(FfiCommand::Update { patches: mapper.parse_patches(&raw)? })
+        }
+        "sync_begin" => Ok(FfiCommand::SyncBegin {
+            scope: mapper.read_filter(take("filter").unwrap_or(Value::Null))?,
+        }),
+        "sync_put" => {
+            let docs = mapper.docs_from_value(take("docs")?)?;
+            Ok(FfiCommand::SyncPut { sync_id: typed(take("sync_id")?).map(|s: String| s)?, docs })
+        }
+        "delete" => {
+            let ids = match take("ids") {
+                Ok(ids) => mapper.parse_ids(&ids)?,
+                Err(_) => vec![mapper.parse_id(&take("id")?)?.0],
+            };
+            Ok(FfiCommand::Delete { id: None, ids: Some(ids) })
+        }
+        "get_doc" => Ok(FfiCommand::GetDoc { id: mapper.parse_id(&take("id")?)?.0 }),
+        "get_docs" => Ok(FfiCommand::GetDocs { ids: mapper.parse_ids(&take("ids")?)? }),
+        "search_parsed" => {
+            mapper.rewrite_search(&mut v)?;
+            serde_json::from_value(v).map_err(|e| e.to_string())
+        }
+        "search" => {
+            if let Some(r) = v.get_mut("request") {
+                mapper.rewrite_search(r)?;
+            }
+            serde_json::from_value(v).map_err(|e| e.to_string())
+        }
+        "multi_search" => {
+            for r in v.get_mut("requests").and_then(Value::as_array_mut).into_iter().flatten() {
+                mapper.rewrite_search(r)?;
+            }
+            serde_json::from_value(v).map_err(|e| e.to_string())
+        }
+        _ => serde_json::from_value(v).map_err(|e| e.to_string()),
+    }
+}
+
 pub fn execute_ffi_command(engine: &TalonEngine, cmd: FfiCommand) -> FfiResponse {
     match cmd {
         FfiCommand::Search { request } => {
@@ -209,7 +323,7 @@ pub fn execute_ffi_command(engine: &TalonEngine, cmd: FfiCommand) -> FfiResponse
                     return FfiResponse::err_code("invalid_field_weights", msg);
                 }
             }
-            FfiResponse::ok_search(engine.search(&request))
+            FfiResponse::ok_search(mapped(engine, engine.search(&request)))
         }
         FfiCommand::SearchParsed { req } => {
             if let Some(ref fw) = req.field_weights {
@@ -217,7 +331,7 @@ pub fn execute_ffi_command(engine: &TalonEngine, cmd: FfiCommand) -> FfiResponse
                     return FfiResponse::err_code("invalid_field_weights", msg);
                 }
             }
-            FfiResponse::ok_search(engine.search(&req.into_search_request()))
+            FfiResponse::ok_search(mapped(engine, engine.search(&req.into_search_request())))
         }
         FfiCommand::MultiSearch { requests } => {
             if requests.len() > MAX_MSEARCH_BATCH {
@@ -233,33 +347,63 @@ pub fn execute_ffi_command(engine: &TalonEngine, cmd: FfiCommand) -> FfiResponse
                     }
                 }
             }
-            let out = requests.iter().map(|r| engine.search(r)).collect();
+            let out = requests.iter().map(|r| mapped(engine, engine.search(r))).collect();
             FfiResponse::ok_results(out)
         }
-        FfiCommand::Upsert { doc } => match engine.upsert_live(doc) {
-            Ok(()) => FfiResponse::ok_count(1),
-            Err(e) => FfiResponse::err(e),
-        },
-        FfiCommand::UpsertBatch { docs } => match engine.upsert_batch_live(docs) {
-            Ok(n) => FfiResponse::ok_count(n),
-            Err(e) => FfiResponse::err(e),
-        },
+        FfiCommand::Upsert { doc, docs } => {
+            let Some(docs) = docs.or_else(|| doc.map(|d| vec![d])) else {
+                return FfiResponse::err("command `upsert` needs `doc` or `docs`");
+            };
+            match engine.upsert(docs) {
+                Ok(n) => FfiResponse::ok_count(n),
+                Err(e) => FfiResponse::err(e),
+            }
+        }
         FfiCommand::IngestSegment { docs, threads } => {
             match engine.ingest_segment_from_docs(&docs, threads.max(1)) {
                 Ok(meta) => FfiResponse::ok_meta(meta),
                 Err(e) => FfiResponse::err(e),
             }
         }
-        FfiCommand::Delete { id } => match engine.delete_live(id) {
-            Ok(()) => FfiResponse::ok_count(1),
+        FfiCommand::Update { patches } => match engine.update(&patches) {
+            Ok(r) => {
+                let id_name = engine.mapper().id_name();
+                let missing = r
+                    .missing
+                    .iter()
+                    .filter_map(|&i| patches[i].fields.get(id_name).cloned())
+                    .collect();
+                FfiResponse { missing: Some(missing), ..FfiResponse::ok_count(r.updated) }
+            }
             Err(e) => FfiResponse::err(e),
         },
-        FfiCommand::DeleteBatch { ids } => match engine.delete_batch_live(&ids) {
-            Ok(n) => FfiResponse::ok_count(n),
+        FfiCommand::SyncBegin { scope } => match engine.sync_begin(scope) {
+            Ok(id) => FfiResponse { sync_id: Some(id), ..FfiResponse::empty_ok() },
             Err(e) => FfiResponse::err(e),
         },
-        FfiCommand::GetDoc { id } => FfiResponse::ok_doc(engine.get_doc(id)),
-        FfiCommand::GetDocs { ids } => FfiResponse::ok_docs(engine.get_docs(&ids)),
+        FfiCommand::SyncPut { sync_id, docs } => {
+            engine.sync_put(&sync_id, docs).map_or_else(FfiResponse::err, ok_sync)
+        }
+        FfiCommand::SyncCommit { sync_id, allow_empty } => {
+            engine.sync_commit(&sync_id, allow_empty).map_or_else(FfiResponse::err, ok_sync)
+        }
+        FfiCommand::SyncAbort { sync_id } => match engine.sync_abort(&sync_id) {
+            Ok(()) => FfiResponse::empty_ok(),
+            Err(e) => FfiResponse::err(e),
+        },
+        FfiCommand::Delete { id, ids } => {
+            let Some(ids) = ids.or_else(|| id.map(|i| vec![i])) else {
+                return FfiResponse::err("command `delete` needs `id` or `ids`");
+            };
+            match engine.delete_batch_live(&ids) {
+                Ok(n) => FfiResponse::ok_count(n),
+                Err(e) => FfiResponse::err(e),
+            }
+        }
+        FfiCommand::GetDoc { id } => {
+            FfiResponse::ok_doc(engine.get_doc(id).map(|d| mapped(engine, d)))
+        }
+        FfiCommand::GetDocs { ids } => FfiResponse::ok_docs(mapped(engine, engine.get_docs(&ids))),
         FfiCommand::FlushL0 { threads } => match engine.flush_l0(threads.max(1)) {
             Ok(_) => FfiResponse::ok_meta(engine.meta()),
             Err(e) => FfiResponse::err(e),
@@ -278,7 +422,17 @@ pub fn execute_ffi_command(engine: &TalonEngine, cmd: FfiCommand) -> FfiResponse
 }
 
 pub(crate) fn exec_json_str(engine: &TalonEngine, raw: &str) -> String {
-    let resp = match serde_json::from_str::<FfiCommand>(raw) {
+    let mapper = engine.mapper();
+    let typed = if mapper.is_plain() { serde_json::from_str::<FfiCommand>(raw).ok() } else { None };
+    let cmd = typed.map_or_else(
+        || {
+            serde_json::from_str::<Value>(raw)
+                .map_err(|e| e.to_string())
+                .and_then(|v| read_mapped_command(mapper, v))
+        },
+        Ok,
+    );
+    let resp = match cmd {
         Ok(cmd) => execute_ffi_command(engine, cmd),
         Err(e) => FfiResponse::err(e),
     };
@@ -318,7 +472,7 @@ pub(crate) fn run_search_fast(
         return 0;
     }
     let lim = (limit as usize).clamp(1, FAST_MAX_LIMIT).min(out_ids.len()).min(out_scores.len());
-    let mut req = parse_query(q_str, lim);
+    let mut req = parse_query(&engine.mapper().rewrite_query(q_str), lim);
     req.need_exact_total = (flags & FLAG_EXACT_TOTAL) != 0;
     req.enable_proximity_boost = (flags & FLAG_PROXIMITY_BOOST) != 0;
     req.filter = FilterSpec {

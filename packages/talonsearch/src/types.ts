@@ -21,6 +21,54 @@ export interface DocInput {
   body?: string | null;
 }
 
+/** Document ID: an integer, or a string on indexes created with `id_type: "string"`. */
+export type DocId = number | string;
+
+/** Shape-agnostic document, for indexes that map their own field names. */
+export type AnyDoc = Record<string, unknown>;
+
+/**
+ * Maps your field names onto the engine's fields. `title`, `code` and `body` can join several.
+ * An engine field left out keeps reading its own name.
+ */
+export interface FieldMap {
+  id?: string;
+  title?: string | string[];
+  code?: string | string[];
+  body?: string | string[];
+  /** Whole numbers from 0 to 4294967295. Map text identifiers to `category` or `status`. */
+  tenant_id?: string;
+  category?: string;
+  status?: string;
+  /** A year, or an ISO date whose year is indexed. */
+  year?: string;
+}
+
+/** Outcome of a `sync`. */
+export interface SyncReport {
+  /** Documents added or changed. */
+  written: number;
+  /** Documents already stored with the same content. */
+  unchanged: number;
+  /** Documents removed because the sync did not include them. */
+  deleted: number;
+}
+
+/** Outcome of an `update`. */
+export interface UpdateReport {
+  /** Documents changed. */
+  count: number;
+  /** IDs with no stored document. `update` never creates one. */
+  missing: DocId[];
+}
+
+export interface SyncOptions {
+  /** Limits which documents may be deleted, for example `{ tenant_id: 7 }`. */
+  filter?: FilterSpec | AnyDoc;
+  /** Allow a sync that received no documents to delete everything in scope. */
+  allowEmpty?: boolean;
+}
+
 /** Supported Snowball stemmers (`"none"` disables stemming). */
 export type StemmerMode =
   | "english"
@@ -59,6 +107,14 @@ export interface IndexSchema {
   docstore_block_size?: 4 | 8 | 16;
   /** Bidirectional single-word synonym groups expanded at query time. */
   synonyms?: string[][];
+  /** Your field names mapped onto the engine's fields. */
+  fields?: FieldMap;
+  /** Extra fields kept with each document and returned with it, but not searched or filtered. */
+  stored?: string[];
+  /** `"string"` accepts UUIDs and other text IDs (default `"integer"`). */
+  id_type?: "integer" | "string";
+  /** What to do with a field that is neither mapped nor stored (default `"error"`). */
+  unknown_fields?: "error" | "ignore" | "store";
 }
 
 /** Query-time per-field BM25F weights overriding index defaults. */
@@ -107,7 +163,7 @@ export type QueryKind =
 /** Structured search request accepted by `searchStructured` and `POST /indexes/:name/search`. */
 export interface SearchRequest {
   query: QueryKind;
-  filter?: FilterSpec;
+  filter?: FilterSpec | AnyDoc;
   exclude_terms?: string[];
   field_weights?: FieldWeights;
   sort_by?: SortBy;
@@ -127,7 +183,7 @@ export interface SearchRequest {
 export interface SimpleSearchOptions {
   limit?: number;
   offset?: number;
-  filter?: FilterSpec;
+  filter?: FilterSpec | AnyDoc;
   exclude_terms?: string[];
   field_weights?: FieldWeights;
   sort_by?: SortBy;
@@ -161,14 +217,13 @@ export interface ScoreExplain {
   terms: TermExplain[];
 }
 
-/** Single ranked search result hit. */
-export interface SearchHit {
-  /** Document ID (`0 <= id <= Number.MAX_SAFE_INTEGER`). */
-  id: number;
+/** Single ranked search result hit. `D` is your document type and `Id` its ID type. */
+export interface SearchHit<D = DocInput, Id extends DocId = number> {
+  id: Id;
   score: number;
   snippet?: string;
   /** Populated when `include_docs: true` is requested. */
-  doc?: DocInput;
+  doc?: D;
   /** Populated when `explain: true` is requested. */
   explanation?: ScoreExplain;
 }
@@ -182,8 +237,8 @@ export interface FacetCounts {
 }
 
 /** Search response returned by all transports and `talonsearch/handler`. */
-export interface SearchResponse {
-  hits: SearchHit[];
+export interface SearchResponse<D = DocInput, Id extends DocId = number> {
+  hits: SearchHit<D, Id>[];
   total_hits: number;
   facets?: FacetCounts;
 }

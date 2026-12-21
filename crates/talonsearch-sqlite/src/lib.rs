@@ -530,6 +530,10 @@ unsafe fn connect_or_create(
             return SQLITE_ERROR;
         }
     };
+    if engine.mapper().has_string_ids() {
+        set_err(a, pz_err, "SQLite rowids are integers; this index uses `id_type: \"string\"`");
+        return SQLITE_ERROR;
+    }
 
     let table_name = if argc >= 3 && !(*argv.add(2)).is_null() {
         CStr::from_ptr(*argv.add(2)).to_string_lossy().into_owned()
@@ -992,6 +996,7 @@ unsafe extern "C" fn x_filter(
                     if filter.matches_doc(&doc) {
                         cur.hits.push(SearchHit {
                             id,
+                            key: None,
                             score: 1.0,
                             snippet: None,
                             doc: Some(doc),
@@ -1015,7 +1020,11 @@ unsafe extern "C" fn x_filter(
         let need_snippet = (idx_num & IDX_NEED_SNIPPET) != 0;
         let max_rows = pushed_limit.map(|l| l.saturating_add(pushed_offset));
         let parsed = ParsedSearchRequest {
-            query: if query.trim().is_empty() { "*".to_owned() } else { query },
+            query: if query.trim().is_empty() {
+                "*".to_owned()
+            } else {
+                vt.engine.mapper().rewrite_query(&query).into_owned()
+            },
             filter,
             sort_by,
             limit: 20,
@@ -1201,6 +1210,14 @@ unsafe extern "C" fn x_update(
         }
 
         // INSERT or UPDATE: argv[0] = old rowid (NULL on INSERT), argv[1] = new rowid, argv[2..] = columns
+        if !vt.engine.mapper().is_plain() {
+            set_vtab_err(
+                a,
+                vtab,
+                "this index maps its own field names; write to it over HTTP or with a client library",
+            );
+            return SQLITE_CONSTRAINT;
+        }
         let old_is_null = (a.value_type)(*argv) == SQLITE_NULL;
         let new_id_val = *argv.add(1);
         if (a.value_type)(new_id_val) == SQLITE_NULL {

@@ -1,8 +1,11 @@
-export { TalonHttpClient, TalonHttpError, type HttpClientOptions } from "./http.ts";
+export { TalonHttpClient, TalonHttpError, TalonIndex, type HttpClientOptions } from "./http.ts";
 export { MAX_SAFE_DOC_ID } from "./types.ts";
 export type {
+  AnyDoc,
+  DocId,
   DocInput,
   FacetCounts,
+  FieldMap,
   FieldMask,
   FieldWeights,
   FilterSpec,
@@ -19,5 +22,8 @@ export type {
   SimpleSearchOptions,
   SortBy,
   StemmerMode,
+  SyncOptions,
+  SyncReport,
   TermExplain,
+  UpdateReport,
 } from "./types.ts";
