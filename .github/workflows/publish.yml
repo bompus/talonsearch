@@ -25,6 +25,19 @@ jobs:
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
           bun-version: 1.5.0
+      - name: Install ShellCheck and shfmt
+        run: |
+          set -euo pipefail
+          bin="$RUNNER_TEMP/bin"
+          mkdir -p "$bin"
+          cd "$RUNNER_TEMP"
+          curl -fsSL -o shellcheck.tar.gz https://github.com/koalaman/shellcheck/releases/download/v0.11.0/shellcheck-v0.11.0.linux.x86_64.tar.gz
+          echo 'b7af85e41cc99489dcc21d66c6d5f3685138f06d34651e6d34b42ec6d54fe6f6  shellcheck.tar.gz' | sha256sum -c
+          tar -xzf shellcheck.tar.gz --strip-components=1 -C "$bin" shellcheck-v0.11.0/shellcheck
+          curl -fsSL -o "$bin/shfmt" https://github.com/mvdan/sh/releases/download/v3.15.0/shfmt_v3.15.0_linux_amd64
+          echo "f2492d84c0608cccadabf7b1f94f0b669352f17c5d19ecac5f1418b6835f5e41  $bin/shfmt" | sha256sum -c
+          chmod +x "$bin/shfmt"
+          echo "$bin" >> "$GITHUB_PATH"
       - name: Tag matches package version
         run: test "v$(node -p "require('./packages/talonsearch/package.json').version")" = "$GITHUB_REF_NAME"
       - name: Tag commit is on main
@@ -88,6 +101,19 @@ jobs:
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
           bun-version: 1.5.0
+      - name: Install ShellCheck and shfmt
+        run: |
+          set -euo pipefail
+          bin="$RUNNER_TEMP/bin"
+          mkdir -p "$bin"
+          cd "$RUNNER_TEMP"
+          curl -fsSL -o shellcheck.tar.gz https://github.com/koalaman/shellcheck/releases/download/v0.11.0/shellcheck-v0.11.0.linux.x86_64.tar.gz
+          echo 'b7af85e41cc99489dcc21d66c6d5f3685138f06d34651e6d34b42ec6d54fe6f6  shellcheck.tar.gz' | sha256sum -c
+          tar -xzf shellcheck.tar.gz --strip-components=1 -C "$bin" shellcheck-v0.11.0/shellcheck
+          curl -fsSL -o "$bin/shfmt" https://github.com/mvdan/sh/releases/download/v3.15.0/shfmt_v3.15.0_linux_amd64
+          echo "f2492d84c0608cccadabf7b1f94f0b669352f17c5d19ecac5f1418b6835f5e41  $bin/shfmt" | sha256sum -c
+          chmod +x "$bin/shfmt"
+          echo "$bin" >> "$GITHUB_PATH"
       - name: Build release binaries
         run: cargo build --release --locked --target ${{ matrix.target }} -p talonsearch-ffi -p talonsearchd -p talonsearch-pg-cdc
       - name: Stage @talonsearch/${{ matrix.os }}-${{ matrix.cpu }} package
@@ -115,7 +141,7 @@ jobs:
   publish-npm-and-release:
     needs: build-native
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 45
     environment: npm
     permissions:
       contents: write
@@ -128,6 +154,9 @@ jobs:
         with:
           node-version: "26"
           registry-url: https://registry.npmjs.org
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.5.0
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
           pattern: dist-*
@@ -135,26 +164,58 @@ jobs:
           path: dist/
       - name: Publish @talonsearch/* native packages
         run: |
+          set -euo pipefail
+          published=()
           for pkg_dir in dist/npm/*; do
             name=$(node -p "require('./$pkg_dir/package.json').name")
             version=$(node -p "require('./$pkg_dir/package.json').version")
-            if npm view "$name@$version" version --fetch-timeout=10000 --fetch-retries=0 >/dev/null 2>&1; then
+            if npm view "$name@$version" version --fetch-timeout=5000 --fetch-retries=0 >/dev/null 2>&1; then
               echo "skip $name@$version (already published)"
             else
               (cd "$pkg_dir" && npm publish --provenance --access public)
+              published+=("$name@$version")
+            fi
+          done
+          deadline=$(( $(date +%s) + 1800 ))
+          for spec in "${published[@]}"; do
+            while [ "$(date +%s)" -lt "$deadline" ]; do
+              if npm view "$spec" version --fetch-retries=0 --fetch-timeout=5000 >/dev/null 2>&1; then
+                echo "verified $spec"
+                break
+              fi
+              echo "waiting for $spec to appear ($(( deadline - $(date +%s) ))s left)"
+              sleep 15
+            done
+            if ! npm view "$spec" version --fetch-retries=0 --fetch-timeout=5000 >/dev/null 2>&1; then
+              echo "::error::$spec never appeared on the registry"
+              exit 1
             fi
           done
       - name: Publish talonsearch meta package
         run: |
+          set -euo pipefail
           bun install --frozen-lockfile
           bun run build:pkg
           cd packages/talonsearch
           name=$(node -p "require('./package.json').name")
           version=$(node -p "require('./package.json').version")
-          if npm view "$name@$version" version --fetch-timeout=10000 --fetch-retries=0 >/dev/null 2>&1; then
+          if npm view "$name@$version" version --fetch-timeout=5000 --fetch-retries=0 >/dev/null 2>&1; then
             echo "skip $name@$version (already published)"
           else
             npm publish --provenance --access public
+            deadline=$(( $(date +%s) + 1800 ))
+            while [ "$(date +%s)" -lt "$deadline" ]; do
+              if npm view "$name@$version" version --fetch-retries=0 --fetch-timeout=5000 >/dev/null 2>&1; then
+                echo "verified $name@$version"
+                break
+              fi
+              echo "waiting for $name@$version to appear ($(( deadline - $(date +%s) ))s left)"
+              sleep 15
+            done
+            if ! npm view "$name@$version" version --fetch-retries=0 --fetch-timeout=5000 >/dev/null 2>&1; then
+              echo "::error::$name@$version never appeared on the registry"
+              exit 1
+            fi
           fi
       - name: Create GitHub Release with SHA256SUMS
         env:
