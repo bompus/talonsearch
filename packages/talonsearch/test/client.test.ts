@@ -106,7 +106,7 @@ describe("talonsearch client transports + hybrid state.shm sync", () => {
           body: "Formal coaching and disciplinary documentation.",
         },
       ]);
-      expect(up.count).toBe(2);
+      expect(up).toBe(2);
 
       // 2. Hybrid native reader sees live HTTP writes immediately via zero-JSON talon_search_fast!
       const nativeHit = liveReader.search("family | leave", {

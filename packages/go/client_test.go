@@ -154,8 +154,24 @@ func TestClientTCPAndUnixSocket(t *testing.T) {
 	}, 1); err != nil {
 		t.Fatalf("IngestSegment failed: %v", err)
 	}
-	if _, err := tcp.DeleteBatch(ctx, "articles", []uint64{2, 3}); err != nil {
-		t.Fatalf("DeleteBatch failed: %v", err)
+	if _, err := tcp.CreateIndex(ctx, "products", &CreateIndexOptions{Schema: productSchema}); err != nil {
+		t.Fatal(err)
+	}
+	exerciseMapped(t, mappedIndex{
+		upsert:     func(d any) (int, error) { return tcp.Upsert(ctx, "products", d) },
+		update:     func(id, c any) (bool, error) { return tcp.Update(ctx, "products", id, c) },
+		updateMany: func(d any) (*UpdateReport, error) { return tcp.UpdateMany(ctx, "products", d) },
+		sync: func(d any, o *SyncOptions) (*SyncReport, error) {
+			return tcp.Sync(ctx, "products", d, o)
+		},
+		getInto: func(id, out any) (bool, error) { return tcp.GetInto(ctx, "products", id, out) },
+		search: func(q string, o *SearchOptions) (*SearchResponse, error) {
+			return tcp.Search(ctx, "products", q, o)
+		},
+		delete: func(ids ...any) error { return tcp.Delete(ctx, "products", ids...) },
+	})
+	if err := tcp.Delete(ctx, "articles", 2, 3); err != nil {
+		t.Fatalf("Delete failed: %v", err)
 	}
 	if _, err := tcp.Compact(ctx, "articles", 1); err != nil {
 		t.Fatalf("Compact failed: %v", err)
@@ -174,5 +190,99 @@ func TestClientTCPAndUnixSocket(t *testing.T) {
 
 	if err := tcp.DeleteIndex(ctx, "articles"); err != nil {
 		t.Fatalf("DeleteIndex failed: %v", err)
+	}
+}
+
+type product struct {
+	UUID    string  `json:"uuid"`
+	Name    string  `json:"name"`
+	Summary string  `json:"summary,omitempty"`
+	Details string  `json:"details,omitempty"`
+	Account uint32  `json:"account_id,omitempty"`
+	State   string  `json:"state,omitempty"`
+	Price   float64 `json:"price,omitempty"`
+}
+
+var productSchema = &Schema{
+	Fields: &FieldMap{
+		ID: "uuid", Title: Sources{"name"}, Body: Sources{"summary", "details"},
+		TenantID: "account_id", Status: "state",
+	},
+	Stored: []string{"price", "summary", "details"},
+	IDType: "string",
+}
+
+// mappedIndex is the call shape shared by both clients, so they run the same assertions.
+type mappedIndex struct {
+	upsert     func(docs any) (int, error)
+	update     func(id, changes any) (bool, error)
+	updateMany func(docs any) (*UpdateReport, error)
+	sync       func(docs any, opts *SyncOptions) (*SyncReport, error)
+	getInto    func(id, out any) (bool, error)
+	search     func(q string, opts *SearchOptions) (*SearchResponse, error)
+	delete     func(ids ...any) error
+}
+
+func exerciseMapped(t *testing.T, idx mappedIndex) {
+	t.Helper()
+	mug := product{"0198c7a2/7e5b+7c31", "Enamel Mug", "Camping mug", "Holds 350 ml", 7, "active", 12.5}
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	n, err := idx.upsert(mug)
+	must(err)
+	m, err := idx.upsert([]product{{UUID: "p-1", Name: "Item 1"}, {UUID: "p-2", Name: "Item 2"}, {UUID: "p-3", Name: "Item 3"}})
+	must(err)
+	if n != 1 || m != 3 {
+		t.Fatalf("upsert counts %d %d", n, m)
+	}
+	var got product
+	if ok, err := idx.getInto(mug.UUID, &got); !ok || err != nil || got != mug {
+		t.Fatalf("round trip: %v %v %+v", ok, err, got)
+	}
+	res, err := idx.search("@name mug", &SearchOptions{IncludeDocs: true, Filter: &FilterSpec{Fields: map[string]any{"account_id": 7}}})
+	must(err)
+	got = product{}
+	must(res.Hits[0].DecodeDoc(&got))
+	if res.Hits[0].Key != mug.UUID || got != mug {
+		t.Fatalf("mapped search: %+v %+v", res.Hits[0], got)
+	}
+	if res, err = idx.search("mug", nil); err != nil || res.Hits[0].Key != mug.UUID {
+		t.Fatalf("default search must return the string ID: %+v %v", res, err)
+	}
+	if _, err := idx.search("mug", &SearchOptions{Filter: &FilterSpec{Fields: map[string]any{"account_id": nil}}}); err == nil {
+		t.Fatal("a nil filter value must fail closed")
+	}
+	if ok, err := idx.update(mug.UUID, map[string]any{"state": "sold"}); !ok || err != nil {
+		t.Fatalf("update: %v %v", ok, err)
+	}
+	mug.State = "sold"
+	got = product{}
+	if _, err := idx.getInto(mug.UUID, &got); err != nil || got != mug {
+		t.Fatalf("update must keep other fields: %+v %v", got, err)
+	}
+	if ok, err := idx.update("none", map[string]any{"price": 1}); ok || err != nil {
+		t.Fatalf("update of a missing document: %v %v", ok, err)
+	}
+	rep, err := idx.updateMany([]map[string]any{{"uuid": "p-1", "price": 2}, {"uuid": "none", "price": 1}})
+	if err != nil || rep.Count != 1 || len(rep.Missing) != 1 || rep.Missing[0] != "none" {
+		t.Fatalf("updateMany: %+v %v", rep, err)
+	}
+	sr, err := idx.sync([]product{mug, {UUID: "p-2", Name: "Item 2"}, {UUID: "p-9", Name: "Item 9"}}, nil)
+	if err != nil || *sr != (SyncReport{Written: 1, Unchanged: 2, Deleted: 2}) {
+		t.Fatalf("sync: %+v %v", sr, err)
+	}
+	if _, err := idx.sync([]product{}, nil); err == nil || !strings.Contains(err.Error(), "allow_empty") {
+		t.Fatalf("empty sync must be refused: %v", err)
+	}
+	if _, err := idx.upsert(map[string]any{"uuid": "x", "nmae": "typo"}); err == nil || !strings.Contains(err.Error(), "did you mean `name`") {
+		t.Fatalf("typo hint: %v", err)
+	}
+	must(idx.delete("p-2", "p-9"))
+	if ok, err := idx.getInto("p-2", &got); ok || err != nil {
+		t.Fatalf("deleted document: %v %v", ok, err)
 	}
 }

@@ -12,7 +12,80 @@ sys.path.insert(0, str(REPO_ROOT / "packages" / "python" / "src"))
 from talonsearch import TalonHttpClient, TalonHttpError, TalonNativeIndex  # noqa: E402
 
 
+PRODUCTS = {
+    "fields": {
+        "id": "uuid",
+        "title": "name",
+        "body": ["summary", "details"],
+        "tenant_id": "account_id",
+        "status": "state",
+    },
+    "stored": ["price", "summary", "details"],
+    "id_type": "string",
+}
+MUG = {
+    "uuid": "0198c7a2/7e5b+7c31",
+    "name": "Enamel Mug",
+    "summary": "Camping mug",
+    "details": "Holds 350 ml",
+    "account_id": 7,
+    "state": "active",
+    "price": 12.5,
+}
+
+
+class _HttpIndex:
+    """Gives one HTTP index the native client's call shape, so both run the same assertions."""
+
+    def __init__(self, client: TalonHttpClient, name: str) -> None:
+        self._client, self._name = client, name
+
+    def __getattr__(self, method: str):
+        return lambda *a, **kw: getattr(self._client, method)(self._name, *a, **kw)
+
+
 class TalonPythonClientTest(unittest.TestCase):
+    def exercise_mapped(self, idx) -> None:
+        self.assertEqual(idx.upsert(MUG), 1)
+        self.assertEqual(idx.upsert({"uuid": f"p-{i}", "name": f"Item {i}"} for i in range(5)), 5)
+        self.assertEqual(idx.get_doc(MUG["uuid"]), MUG)
+        hit = idx.search("@name mug", filter={"account_id": 7}, include_docs=True)["hits"][0]
+        self.assertEqual((hit["id"], hit["doc"]["price"]), (MUG["uuid"], 12.5))
+        self.assertEqual(idx.search("mug")["hits"][0]["id"], MUG["uuid"])
+        self.assertEqual(idx.search("mug", filter={"account_id": 8})["hits"], [])
+        with self.assertRaises(RuntimeError):
+            idx.search("mug", filter={"account_id": None})
+
+        self.assertEqual(idx.update(MUG["uuid"], {"state": "sold"}), {"count": 1, "missing": []})
+        self.assertEqual(idx.get_doc(MUG["uuid"]), {**MUG, "state": "sold"})
+        self.assertEqual(idx.update("none", {"price": 1}), {"count": 0, "missing": ["none"]})
+        self.assertEqual(
+            idx.update([{"uuid": "p-1", "price": 2}, {"uuid": "none", "price": 1}]),
+            {"count": 1, "missing": ["none"]},
+        )
+        report = idx.sync([MUG, {"uuid": "p-2", "name": "Item 2"}])
+        self.assertEqual(report, {"written": 1, "unchanged": 1, "deleted": 4})
+
+        def broken():
+            yield MUG
+            raise OSError("source failed")
+
+        with self.assertRaisesRegex(OSError, "source failed"):
+            idx.sync(broken())
+        with self.assertRaisesRegex(RuntimeError, "allow_empty"):
+            idx.sync([])
+        with self.assertRaisesRegex(RuntimeError, "did you mean `name`"):
+            idx.upsert({"uuid": "x", "nmae": "typo"})
+        self.assertEqual(idx.delete("p-2"), 1)
+        self.assertEqual(idx.get_docs(["p-2", MUG["uuid"]]), [None, MUG])
+
+    def test_mapped_native(self) -> None:
+        with (
+            tempfile.TemporaryDirectory(prefix="talon_py_map_") as tmp,
+            TalonNativeIndex.open_or_create(Path(tmp) / "idx", schema=PRODUCTS) as idx,
+        ):
+            self.exercise_mapped(idx)
+
     def test_http_uds_and_ctypes_live_sync(self) -> None:
         daemon_bin = REPO_ROOT / "target" / "release" / (
             "talonsearchd.exe" if sys.platform == "win32" else "talonsearchd"
@@ -64,6 +137,9 @@ class TalonPythonClientTest(unittest.TestCase):
                         },
                     )
                     self.assertEqual(http.list_indexes(), ["articles"])
+                    http.create_index("products", schema=PRODUCTS)
+                    self.exercise_mapped(_HttpIndex(http, "products"))
+                    http.delete_index("products")
 
                     up = http.upsert(
                         "articles",
@@ -90,7 +166,7 @@ class TalonPythonClientTest(unittest.TestCase):
                             },
                         ],
                     )
-                    self.assertEqual(up["count"], 2)
+                    self.assertEqual(up, 2)
 
                     syn = uds.search("articles", "writeup", highlight_body=True)
                     self.assertEqual(syn["hits"][0]["id"], 2)
@@ -147,13 +223,13 @@ class TalonPythonClientTest(unittest.TestCase):
                         )
                         self.assertEqual(other_tenant["total_hits"], 0)
                         self.assertEqual(other_tenant["hits"], [])
-                        with self.assertRaises(ValueError):
+                        with self.assertRaises(RuntimeError):
                             live.search("family", filter={"tenant": 7})
 
                         infix = live.search("@(title,code) *ueen*")
                         self.assertEqual(infix["hits"][0]["id"], 2)
 
-                        http.delete_batch("articles", [2, 3])
+                        http.delete("articles", [2, 3])
                         self.assertIsNone(live.get_doc(2))
                         self.assertIsNone(live.get_doc(3))
 

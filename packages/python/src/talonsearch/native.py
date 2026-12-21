@@ -7,8 +7,11 @@ import json
 import os
 import sys
 import threading
+from collections.abc import Iterable, Mapping
 from pathlib import Path
 from typing import Any
+
+from ._batch import Doc, DocId, id_list, json_batches, validate_doc_id
 
 _FAST_MAX_LIMIT = 256
 _FLAG_EXACT_TOTAL = 1
@@ -16,23 +19,7 @@ _FLAG_PROXIMITY = 2
 _FLAG_HAS_TENANT = 4
 _FLAG_HAS_YEAR_MIN = 8
 _FLAG_HAS_YEAR_MAX = 16
-_ALLOWED_FILTER_KEYS = frozenset(
-    {
-        "tenant_id",
-        "tenant_ids",
-        "status",
-        "statuses",
-        "exclude_statuses",
-        "category",
-        "categories",
-        "exclude_categories",
-        "year_min",
-        "year_max",
-    }
-)
-_EXTENDED_FILTER_KEYS = frozenset(
-    {"tenant_ids", "statuses", "exclude_statuses", "categories", "exclude_categories"}
-)
+_FAST_FILTER_KEYS = frozenset({"tenant_id", "status", "category", "year_min", "year_max"})
 
 _LIB_CACHE: dict[str, ctypes.CDLL] = {}
 
@@ -149,12 +136,6 @@ def _validate_u32(name: str, val: Any) -> int:
     return val
 
 
-def _validate_doc_id(doc_id: int) -> int:
-    if isinstance(doc_id, bool) or not isinstance(doc_id, int) or doc_id < 0:
-        raise ValueError(f"Document id must be a non-negative integer, got {doc_id!r}")
-    return doc_id
-
-
 class TalonNativeIndex:
     """In-process & zero-IPC shared-memory (`open_read_only_live`) index via `libtalonsearch_ffi`."""
 
@@ -165,6 +146,8 @@ class TalonNativeIndex:
         self._fast_ids = (ctypes.c_uint64 * _FAST_MAX_LIMIT)()
         self._fast_scores = (ctypes.c_float * _FAST_MAX_LIMIT)()
         self._fast_total = ctypes.c_uint64(0)
+        schema = self._exec_json({"op": "stats"}).get("schema") or {}
+        self._string_ids = schema.get("id_type") == "string"
 
     def __copy__(self) -> TalonNativeIndex:
         raise TypeError("TalonNativeIndex cannot be copied")
@@ -284,11 +267,9 @@ class TalonNativeIndex:
         lim = max(1, int(limit))
         off = max(0, int(offset))
         flt = filter or {}
-        unknown_keys = set(flt.keys()) - _ALLOWED_FILTER_KEYS
-        if unknown_keys:
-            raise ValueError(f"Unknown filter keys: {sorted(unknown_keys)}")
-
-        has_extended_filter = bool(set(flt.keys()) & _EXTENDED_FILTER_KEYS)
+        # The binary fast path takes only these keys and returns only integer IDs; the engine
+        # reads (and checks) every other filter.
+        fast = not self._string_ids and _FAST_FILTER_KEYS.issuperset(flt)
         if (
             lim <= _FAST_MAX_LIMIT
             and off == 0
@@ -302,7 +283,7 @@ class TalonNativeIndex:
             and highlight_pre is None
             and highlight_post is None
             and snippet_chars is None
-            and not has_extended_filter
+            and fast
         ):
             has_tenant = flt.get("tenant_id") is not None
             has_year_min = flt.get("year_min") is not None
@@ -398,35 +379,80 @@ class TalonNativeIndex:
                 results.append(self.search(q, **opts))
         return {"results": results}
 
-    def upsert(self, doc: dict[str, Any]) -> None:
-        self._exec_json({"op": "upsert", "doc": doc})
+    def upsert(self, docs: Doc | Iterable[Doc]) -> int:
+        """Add or replace documents: one dict, a list, or any iterable. Returns how many.
 
-    def upsert_batch(self, docs: list[dict[str, Any]]) -> int:
-        res = self._exec_json({"op": "upsert_batch", "docs": list(docs)})
-        return int(res.get("count", len(docs)))
+        Large inputs are written in batches, so an error partway leaves earlier batches written.
+        """
+        return sum(
+            self._exec_raw(f'{{"op":"upsert","docs":{b}}}')["count"] for b in json_batches(docs)
+        )
+
+    def update(
+        self,
+        id_or_docs: DocId | Doc | Iterable[Doc],
+        changes: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Change only the fields you pass: ``update(id, {...})`` or documents with IDs.
+
+        Returns ``{"count": n, "missing": [...]}``; IDs that are not stored are never created.
+        """
+        if isinstance(id_or_docs, (int, str)):
+            validate_doc_id(id_or_docs)
+            if changes is None:
+                raise TypeError("update(id, changes) needs the fields to change")
+            res = self._exec_json({"op": "update", "id": id_or_docs, "changes": dict(changes)})
+            return {"count": res["count"], "missing": res["missing"]}
+        out: dict[str, Any] = {"count": 0, "missing": []}
+        for batch in json_batches(id_or_docs):
+            res = self._exec_raw(f'{{"op":"update","docs":{batch}}}')
+            out["count"] += res["count"]
+            out["missing"] += res["missing"]
+        return out
+
+    def sync(
+        self,
+        docs: Iterable[Doc],
+        *,
+        filter: dict[str, Any] | None = None,
+        allow_empty: bool = False,
+    ) -> dict[str, int]:
+        """Make the index match ``docs`` exactly: write what changed, delete what is missing.
+
+        Nothing is deleted unless every document arrives, and an empty input is refused unless
+        ``allow_empty``. ``filter`` limits which documents may be deleted. Returns
+        ``{"written": n, "unchanged": n, "deleted": n}``.
+        """
+        sync_id = self._exec_json({"op": "sync_begin", "filter": filter or {}})["sync_id"]
+        try:
+            for batch in json_batches(docs):
+                self._exec_raw(f'{{"op":"sync_put","sync_id":"{sync_id}","docs":{batch}}}')
+            return self._exec_json(
+                {"op": "sync_commit", "sync_id": sync_id, "allow_empty": allow_empty}
+            )["sync"]
+        except BaseException:
+            try:
+                self._exec_json({"op": "sync_abort", "sync_id": sync_id})
+            except Exception:  # noqa: BLE001 - the original error matters more
+                pass
+            raise
 
     def ingest_segment(self, docs: list[dict[str, Any]], *, threads: int = 0) -> dict[str, Any]:
+        """Write one batch directly as a segment. ``upsert`` does this itself for large batches."""
         cmd: dict[str, Any] = {"op": "ingest_segment", "docs": list(docs)}
         if threads > 0:
             cmd["threads"] = int(threads)
         return self._exec_json(cmd)["meta"]
 
-    def get_doc(self, doc_id: int) -> dict[str, Any] | None:
-        _validate_doc_id(doc_id)
-        return self._exec_json({"op": "get_doc", "id": doc_id}).get("doc")
+    def get_doc(self, doc_id: DocId) -> dict[str, Any] | None:
+        return self._exec_json({"op": "get_doc", "id": validate_doc_id(doc_id)}).get("doc")
 
-    def get_docs(self, ids: list[int]) -> list[dict[str, Any] | None]:
-        clean = [_validate_doc_id(i) for i in ids]
-        return self._exec_json({"op": "get_docs", "ids": clean})["docs"]
+    def get_docs(self, ids: Iterable[DocId]) -> list[dict[str, Any] | None]:
+        return self._exec_json({"op": "get_docs", "ids": id_list(ids)})["docs"]
 
-    def delete(self, doc_id: int) -> None:
-        _validate_doc_id(doc_id)
-        self._exec_json({"op": "delete", "id": doc_id})
-
-    def delete_batch(self, ids: list[int]) -> int:
-        clean = [_validate_doc_id(i) for i in ids]
-        res = self._exec_json({"op": "delete_batch", "ids": clean})
-        return int(res.get("count", len(clean)))
+    def delete(self, ids: DocId | Iterable[DocId]) -> int:
+        """Delete one document or many. IDs that are not stored are ignored."""
+        return int(self._exec_json({"op": "delete", "ids": id_list(ids)})["count"])
 
     def flush(self, *, threads: int = 0) -> dict[str, Any] | None:
         cmd: dict[str, Any] = {"op": "flush_l0"}
@@ -450,7 +476,10 @@ class TalonNativeIndex:
         }
 
     def _exec_json(self, cmd: dict[str, Any]) -> dict[str, Any]:
-        payload = json.dumps(cmd, separators=(",", ":")).encode("utf-8")
+        return self._exec_raw(json.dumps(cmd, default=str, separators=(",", ":")))
+
+    def _exec_raw(self, cmd_json: str) -> dict[str, Any]:
+        payload = cmd_json.encode("utf-8")
         with self._lock:
             h = self._require_handle()
             ptr = self._lib.talon_exec_json(h, payload)

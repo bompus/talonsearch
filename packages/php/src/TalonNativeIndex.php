@@ -21,25 +21,7 @@ final class TalonNativeIndex
     private const FLAG_HAS_TENANT = 4;
     private const FLAG_HAS_YEAR_MIN = 8;
     private const FLAG_HAS_YEAR_MAX = 16;
-    private const ALLOWED_FILTER_KEYS = [
-        'tenant_id',
-        'tenant_ids',
-        'status',
-        'statuses',
-        'exclude_statuses',
-        'category',
-        'categories',
-        'exclude_categories',
-        'year_min',
-        'year_max',
-    ];
-    private const EXTENDED_FILTER_KEYS = [
-        'tenant_ids',
-        'statuses',
-        'exclude_statuses',
-        'categories',
-        'exclude_categories',
-    ];
+    private const FAST_FILTER_KEYS = ['tenant_id', 'status', 'category', 'year_min', 'year_max'];
 
     private const CDEF = <<<'C'
         typedef struct TalonEngine TalonEngine;
@@ -78,6 +60,7 @@ final class TalonNativeIndex
     private CData $fastIds;
     private CData $fastScores;
     private CData $fastTotal;
+    private bool $stringIds;
 
     private function __construct(FFI $ffi, CData $handle)
     {
@@ -86,6 +69,7 @@ final class TalonNativeIndex
         $this->fastIds = $ffi->new('uint64_t[' . self::FAST_MAX_LIMIT . ']');
         $this->fastScores = $ffi->new('float[' . self::FAST_MAX_LIMIT . ']');
         $this->fastTotal = $ffi->new('uint64_t[1]');
+        $this->stringIds = ($this->stats()['schema']['id_type'] ?? null) === 'string';
     }
 
     public function __destruct()
@@ -210,11 +194,6 @@ final class TalonNativeIndex
         }
         /** @var array<string, mixed> $filter */
         $filter = $rawFilter ?? [];
-        foreach (array_keys($filter) as $fk) {
-            if (!in_array($fk, self::ALLOWED_FILTER_KEYS, true)) {
-                throw new InvalidArgumentException("Unknown filter key '{$fk}'");
-            }
-        }
         $needExact = (bool) ($options['need_exact_total'] ?? false);
         $needFacets = (bool) ($options['need_facets'] ?? false);
         $proximity = (bool) ($options['enable_proximity_boost'] ?? true);
@@ -222,7 +201,9 @@ final class TalonNativeIndex
         $includeDocs = (bool) ($options['include_docs'] ?? false);
         $explain = (bool) ($options['explain'] ?? false);
         $sortBy = isset($options['sort_by']) ? (string) $options['sort_by'] : null;
-        $hasExtendedFilter = array_intersect(array_keys($filter), self::EXTENDED_FILTER_KEYS) !== [];
+        // The binary fast path takes only these keys and returns only integer IDs; the engine reads
+        // (and checks) every other filter.
+        $hasExtendedFilter = $this->stringIds || array_diff(array_keys($filter), self::FAST_FILTER_KEYS) !== [];
         $hasExtendedOpts = $explain
             || isset($options['field_weights'])
             || ($sortBy !== null && $sortBy !== 'relevance')
@@ -342,20 +323,79 @@ final class TalonNativeIndex
         return ['results' => $results];
     }
 
-    /** @param array<string, mixed> $doc */
-    public function upsert(array $doc): void
+    /**
+     * Adds or replaces documents: one array with string keys, a list, or any iterable such as a
+     * generator. Large inputs are written in batches, so an error partway leaves earlier batches
+     * written. Returns how many were written.
+     *
+     * @param iterable<mixed> $docs
+     */
+    public function upsert(iterable $docs): int
     {
-        $this->execJson(['op' => 'upsert', 'doc' => $doc]);
-    }
-
-    /** @param list<array<string, mixed>> $docs */
-    public function upsertBatch(array $docs): int
-    {
-        $res = $this->execJson(['op' => 'upsert_batch', 'docs' => array_values($docs)]);
-        return (int) ($res['count'] ?? count($docs));
+        $count = 0;
+        foreach (JsonBatches::of($docs) as $json) {
+            $count += (int) $this->execRaw('{"op":"upsert","docs":' . $json . '}')['count'];
+        }
+        return $count;
     }
 
     /**
+     * Changes only the fields you pass: an ID and its changes, or documents carrying their ID.
+     * IDs that are not stored come back in `missing`; they are never created.
+     *
+     * @param int|string|iterable<mixed> $idOrDocs
+     * @param array<string, mixed>|null $changes
+     * @return array{count: int, missing: list<int|string>}
+     */
+    public function update(int|string|iterable $idOrDocs, ?array $changes = null): array
+    {
+        if (!is_iterable($idOrDocs)) {
+            if ($changes === null) {
+                throw new InvalidArgumentException('update($id, $changes) needs the fields to change');
+            }
+            [$id] = JsonBatches::ids($idOrDocs);
+            $res = $this->execJson(['op' => 'update', 'id' => $id, 'changes' => (object) $changes]);
+            return ['count' => (int) $res['count'], 'missing' => $res['missing']];
+        }
+        $out = ['count' => 0, 'missing' => []];
+        foreach (JsonBatches::of($idOrDocs) as $json) {
+            $res = $this->execRaw('{"op":"update","docs":' . $json . '}');
+            $out['count'] += (int) $res['count'];
+            array_push($out['missing'], ...$res['missing']);
+        }
+        return $out;
+    }
+
+    /**
+     * Makes the index match `$docs` exactly: writes what changed and deletes what is missing.
+     * Nothing is deleted unless every document arrives, and an empty input is refused unless
+     * `$allowEmpty`. `$filter` limits which documents may be deleted.
+     *
+     * @param iterable<mixed> $docs
+     * @param array<string, mixed> $filter
+     * @return array{written: int, unchanged: int, deleted: int}
+     */
+    public function sync(iterable $docs, array $filter = [], bool $allowEmpty = false): array
+    {
+        $id = $this->execJson(['op' => 'sync_begin', 'filter' => (object) $filter])['sync_id'];
+        try {
+            foreach (JsonBatches::of($docs) as $json) {
+                $this->execRaw('{"op":"sync_put","sync_id":"' . $id . '","docs":' . $json . '}');
+            }
+            return $this->execJson(['op' => 'sync_commit', 'sync_id' => $id, 'allow_empty' => $allowEmpty])['sync'];
+        } catch (\Throwable $e) {
+            try {
+                $this->execJson(['op' => 'sync_abort', 'sync_id' => $id]);
+            } catch (\Throwable) {
+                // The original error matters more, and an abandoned sync deletes nothing.
+            }
+            throw $e;
+        }
+    }
+
+    /**
+     * Writes one batch directly as a segment. `upsert` does this itself for large batches.
+     *
      * @param list<array<string, mixed>> $docs
      * @return array<string, mixed>
      */
@@ -369,49 +409,32 @@ final class TalonNativeIndex
     }
 
     /** @return array<string, mixed>|null */
-    public function getDoc(int $id): ?array
+    public function getDoc(int|string $id): ?array
     {
-        if ($id < 0) {
-            throw new InvalidArgumentException('Document id must be a non-negative integer');
-        }
+        [$id] = JsonBatches::ids($id);
         $doc = $this->execJson(['op' => 'get_doc', 'id' => $id])['doc'] ?? null;
         /** @var array<string, mixed>|null */
         return is_array($doc) ? $doc : null;
     }
 
     /**
-     * @param list<int> $ids
+     * @param iterable<int|string> $ids
      * @return list<array<string, mixed>|null>
      */
-    public function getDocs(array $ids): array
+    public function getDocs(iterable $ids): array
     {
-        foreach ($ids as $id) {
-            if ($id < 0) {
-                throw new InvalidArgumentException('Document id must be a non-negative integer');
-            }
-        }
         /** @var list<array<string, mixed>|null> */
-        return $this->execJson(['op' => 'get_docs', 'ids' => array_values($ids)])['docs'];
+        return $this->execJson(['op' => 'get_docs', 'ids' => JsonBatches::ids($ids)])['docs'];
     }
 
-    public function delete(int $id): void
+    /**
+     * Deletes one document or many. IDs that are not stored are ignored.
+     *
+     * @param int|string|iterable<int|string> $ids
+     */
+    public function delete(int|string|iterable $ids): int
     {
-        if ($id < 0) {
-            throw new InvalidArgumentException('Document id must be a non-negative integer');
-        }
-        $this->execJson(['op' => 'delete', 'id' => $id]);
-    }
-
-    /** @param list<int> $ids */
-    public function deleteBatch(array $ids): int
-    {
-        foreach ($ids as $id) {
-            if ($id < 0) {
-                throw new InvalidArgumentException('Document id must be a non-negative integer');
-            }
-        }
-        $res = $this->execJson(['op' => 'delete_batch', 'ids' => array_values($ids)]);
-        return (int) ($res['count'] ?? count($ids));
+        return (int) $this->execJson(['op' => 'delete', 'ids' => JsonBatches::ids($ids)])['count'];
     }
 
     /** @return array<string, mixed>|null */
@@ -454,8 +477,14 @@ final class TalonNativeIndex
      */
     private function execJson(array $cmd): array
     {
+        return $this->execRaw(json_encode($cmd, JSON_THROW_ON_ERROR));
+    }
+
+    /** @return array<string, mixed> */
+    private function execRaw(string $json): array
+    {
         $h = $this->requireHandle();
-        $ptr = $this->ffi->talon_exec_json($h, json_encode($cmd, JSON_THROW_ON_ERROR));
+        $ptr = $this->ffi->talon_exec_json($h, $json);
         if ($ptr === null || FFI::isNull($ptr)) {
             throw new RuntimeException('talon_exec_json returned null');
         }

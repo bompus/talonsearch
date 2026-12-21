@@ -156,7 +156,7 @@ describe("mapped documents, update and sync", () => {
       yield { id: 1, title: "one" };
       yield { id: 2, title: "two" };
     }
-    expect(await http.upsert("stream", rows())).toEqual({ ok: true, count: 2 });
+    expect(await http.upsert("stream", rows())).toBe(2);
   });
 
   test("raw HTTP: PUT replaces, PATCH updates, GET filters by mapped name", async () => {

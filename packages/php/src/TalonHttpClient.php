@@ -158,22 +158,91 @@ final class TalonHttpClient
     }
 
     /**
-     * Upsert a single document object or a list of document objects.
+     * Adds or replaces documents: one array with string keys, a list, or any iterable such as a
+     * generator. Large inputs are written in batches, so an error partway leaves earlier batches
+     * written. Returns how many were written.
      *
-     * @param array<int|string, mixed> $docOrDocs
-     * @return array<string, mixed>
+     * @param iterable<mixed> $docs
      */
-    public function upsert(string $index, array $docOrDocs): array
+    public function upsert(string $index, iterable $docs): int
     {
-        return $this->requestJson(
-            'POST',
-            '/indexes/' . rawurlencode($index) . '/documents',
-            json_encode($docOrDocs, JSON_THROW_ON_ERROR),
-        );
+        $count = 0;
+        foreach (JsonBatches::of($docs) as $json) {
+            $count += (int) $this->requestJson('POST', self::route($index, 'documents'), $json)['count'];
+        }
+        return $count;
     }
 
     /**
-     * Build and commit a batch directly as a new immutable sorted segment (zero WAL/L0 overhead).
+     * Changes only the fields you pass: an ID and its changes, or documents carrying their ID.
+     * IDs that are not stored come back in `missing`; they are never created.
+     *
+     * @param int|string|iterable<mixed> $idOrDocs
+     * @param array<string, mixed>|null $changes
+     * @return array{count: int, missing: list<int|string>}
+     */
+    public function update(string $index, int|string|iterable $idOrDocs, ?array $changes = null): array
+    {
+        $out = ['count' => 0, 'missing' => []];
+        if (!is_iterable($idOrDocs)) {
+            if ($changes === null) {
+                throw new \InvalidArgumentException('update($index, $id, $changes) needs the fields to change');
+            }
+            [$id] = JsonBatches::ids($idOrDocs);
+            try {
+                $res = $this->requestJson(
+                    'PATCH',
+                    self::route($index, 'documents/' . rawurlencode((string) $id)),
+                    json_encode((object) $changes, JSON_THROW_ON_ERROR),
+                );
+                $out['count'] = (int) $res['count'];
+            } catch (TalonHttpException $e) {
+                if ($e->errorCode !== 'document_not_found') {
+                    throw $e;
+                }
+                $out['missing'] = [$id];
+            }
+            return $out;
+        }
+        foreach (JsonBatches::of($idOrDocs) as $json) {
+            $res = $this->requestJson('PATCH', self::route($index, 'documents'), $json);
+            $out['count'] += (int) $res['count'];
+            array_push($out['missing'], ...$res['missing']);
+        }
+        return $out;
+    }
+
+    /**
+     * Makes the index match `$docs` exactly: writes what changed and deletes what is missing.
+     * Nothing is deleted unless every document arrives, and an empty input is refused unless
+     * `$allowEmpty`. `$filter` limits which documents may be deleted.
+     *
+     * @param iterable<mixed> $docs
+     * @param array<string, mixed> $filter
+     * @return array{written: int, unchanged: int, deleted: int}
+     */
+    public function sync(string $index, iterable $docs, array $filter = [], bool $allowEmpty = false): array
+    {
+        $body = json_encode(['filter' => (object) $filter], JSON_THROW_ON_ERROR);
+        $route = self::route($index, 'sync/' . $this->requestJson('POST', self::route($index, 'sync'), $body)['sync_id']);
+        try {
+            foreach (JsonBatches::of($docs) as $json) {
+                $this->requestJson('POST', $route, $json);
+            }
+            $res = $this->requestJson('POST', $route . '/commit', json_encode(['allow_empty' => $allowEmpty], JSON_THROW_ON_ERROR));
+        } catch (\Throwable $e) {
+            try {
+                $this->requestJson('DELETE', $route);
+            } catch (\Throwable) {
+                // The original error matters more, and an abandoned sync deletes nothing.
+            }
+            throw $e;
+        }
+        return ['written' => (int) $res['written'], 'unchanged' => (int) $res['unchanged'], 'deleted' => (int) $res['deleted']];
+    }
+
+    /**
+     * Writes one batch directly as a segment. `upsert` does this itself for large batches.
      *
      * @param list<array<string, mixed>> $docs
      * @return array<string, mixed>
@@ -183,19 +252,17 @@ final class TalonHttpClient
         $qs = 'mode=segment' . ($threads !== null ? '&threads=' . max(1, $threads) : '');
         return $this->requestJson(
             'POST',
-            '/indexes/' . rawurlencode($index) . '/documents?' . $qs,
+            self::route($index, 'documents?' . $qs),
             json_encode(array_values($docs), JSON_THROW_ON_ERROR),
         );
     }
 
     /** @return array<string, mixed>|null */
-    public function getDoc(string $index, int $id): ?array
+    public function getDoc(string $index, int|string $id): ?array
     {
-        if ($id < 0) {
-            throw new \InvalidArgumentException('Document id must be a non-negative integer');
-        }
+        [$id] = JsonBatches::ids($id);
         try {
-            return $this->requestJson('GET', '/indexes/' . rawurlencode($index) . '/documents/' . $id);
+            return $this->requestJson('GET', self::route($index, 'documents/' . rawurlencode((string) $id)));
         } catch (TalonHttpException $e) {
             if ($e->status === 404 && $e->errorCode === 'document_not_found') {
                 return null;
@@ -205,50 +272,30 @@ final class TalonHttpClient
     }
 
     /**
-     * @param list<int> $ids
+     * @param iterable<int|string> $ids
      * @return list<array<string, mixed>|null>
      */
-    public function getDocs(string $index, array $ids): array
+    public function getDocs(string $index, iterable $ids): array
     {
-        foreach ($ids as $id) {
-            if ($id < 0) {
-                throw new \InvalidArgumentException('Document id must be a non-negative integer');
-            }
-        }
-        $res = $this->requestJson(
-            'POST',
-            '/indexes/' . rawurlencode($index) . '/documents/get',
-            json_encode(['ids' => array_values($ids)], JSON_THROW_ON_ERROR),
-        );
+        $body = json_encode(['ids' => JsonBatches::ids($ids)], JSON_THROW_ON_ERROR);
         /** @var list<array<string, mixed>|null> */
-        return $res['docs'] ?? [];
-    }
-
-    /** @return array<string, mixed> */
-    public function delete(string $index, int $id): array
-    {
-        if ($id < 0) {
-            throw new \InvalidArgumentException('Document id must be a non-negative integer');
-        }
-        return $this->requestJson('DELETE', '/indexes/' . rawurlencode($index) . '/documents/' . $id);
+        return $this->requestJson('POST', self::route($index, 'documents/get'), $body)['docs'] ?? [];
     }
 
     /**
-     * @param list<int> $ids
-     * @return array<string, mixed>
+     * Deletes one document or many. IDs that are not stored are ignored.
+     *
+     * @param int|string|iterable<int|string> $ids
      */
-    public function deleteBatch(string $index, array $ids): array
+    public function delete(string $index, int|string|iterable $ids): int
     {
-        foreach ($ids as $id) {
-            if ($id < 0) {
-                throw new \InvalidArgumentException('Document id must be a non-negative integer');
-            }
-        }
-        return $this->requestJson(
-            'DELETE',
-            '/indexes/' . rawurlencode($index) . '/documents',
-            json_encode(['ids' => array_values($ids)], JSON_THROW_ON_ERROR),
-        );
+        $body = json_encode(['ids' => JsonBatches::ids($ids)], JSON_THROW_ON_ERROR);
+        return (int) $this->requestJson('DELETE', self::route($index, 'documents'), $body)['count'];
+    }
+
+    private static function route(string $index, string $rest): string
+    {
+        return '/indexes/' . rawurlencode($index) . '/' . $rest;
     }
 
     /** @return array<string, mixed> */

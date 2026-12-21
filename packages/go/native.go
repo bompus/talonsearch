@@ -165,15 +165,19 @@ var fastScratchPool = sync.Pool{
 // dynamically loaded from `libtalonsearch_ffi` with zero link-time or third-party Go dependencies.
 // Safe for concurrent multi-goroutine reads via RWMutex + pooled scratch buffers.
 type NativeIndex struct {
-	mu     sync.RWMutex
-	api    *C.talon_api_t
-	handle unsafe.Pointer
+	mu        sync.RWMutex
+	api       *C.talon_api_t
+	handle    unsafe.Pointer
+	stringIDs bool
 }
 
 type ffiResponse struct {
 	OK           bool            `json:"ok"`
 	Search       *SearchResponse `json:"search"`
-	Doc          *Doc            `json:"doc"`
+	Missing      []any           `json:"missing"`
+	SyncID       string          `json:"sync_id"`
+	Sync         *SyncReport     `json:"sync"`
+	Doc          json.RawMessage `json:"doc"`
 	Docs         []*Doc          `json:"docs"`
 	Schema       Schema          `json:"schema"`
 	Meta         *SegmentMeta    `json:"meta"`
@@ -275,7 +279,15 @@ func wrapNativeHandle(api *C.talon_api_t, h unsafe.Pointer, errPtr *C.char, op s
 		}
 		return nil, fmt.Errorf("talonsearch.%s failed: %s", op, msg)
 	}
-	return &NativeIndex{api: api, handle: h}, nil
+	idx := &NativeIndex{api: api, handle: h}
+	stats, err := idx.Stats()
+	if err != nil {
+		idx.Close()
+		return nil, err
+	}
+	// The binary fast path returns integer IDs, so string-ID indexes always use JSON.
+	idx.stringIDs = stats.Schema.IDType == "string"
+	return idx, nil
 }
 
 func CreateEmptyNative(indexDir string, opts *NativeOptions) (*NativeIndex, error) {
@@ -417,8 +429,8 @@ func (idx *NativeIndex) Search(query string, opts *SearchOptions) (*SearchRespon
 		prox = *o.EnableProximityBoost
 	}
 
-	hasExtendedFilter := o.Filter != nil && (o.Filter.TenantIDs != nil || o.Filter.Statuses != nil || o.Filter.ExcludeStatuses != nil || o.Filter.Categories != nil || o.Filter.ExcludeCategories != nil)
-	hasExtendedOpts := o.Explain || o.FieldWeights != nil || (o.SortBy != "" && o.SortBy != "relevance") || len(o.ExcludeTerms) > 0 || o.HighlightPre != "" || o.HighlightPost != "" || o.SnippetChars > 0 || hasExtendedFilter
+	hasExtendedFilter := o.Filter != nil && (o.Filter.TenantIDs != nil || o.Filter.Statuses != nil || o.Filter.ExcludeStatuses != nil || o.Filter.Categories != nil || o.Filter.ExcludeCategories != nil || len(o.Filter.Fields) > 0)
+	hasExtendedOpts := o.Explain || o.FieldWeights != nil || (o.SortBy != "" && o.SortBy != "relevance") || len(o.ExcludeTerms) > 0 || o.HighlightPre != "" || o.HighlightPost != "" || o.SnippetChars > 0 || hasExtendedFilter || idx.stringIDs
 	if lim <= fastMaxLimit && off == 0 && !o.NeedFacets && !o.HighlightBody && !o.IncludeDocs && !hasExtendedOpts {
 		idx.mu.RLock()
 		defer idx.mu.RUnlock()
@@ -561,26 +573,110 @@ func (idx *NativeIndex) MultiSearch(items []MultiSearchItem) (*MultiSearchRespon
 	return &MultiSearchResponse{Results: results}, nil
 }
 
-func (idx *NativeIndex) Upsert(doc Doc) error {
-	_, err := idx.execJSON(map[string]any{"op": "upsert", "doc": doc})
+// Upsert adds or replaces documents: one struct or map, or a slice of them. It returns how many
+// were written. Large slices are written in batches, so an error partway leaves earlier batches written.
+func (idx *NativeIndex) Upsert(docs any) (int, error) {
+	total := 0
+	err := eachBatch(docs, func(batch json.RawMessage) error {
+		resp, err := idx.execJSON(map[string]any{"op": "upsert", "docs": batch})
+		if err == nil {
+			total += resp.Count
+		}
+		return err
+	})
+	return total, err
+}
+
+// Update changes only the given fields of one document. It reports false when the document does
+// not exist. changes is a map or a struct whose unset fields are omitted from its JSON.
+func (idx *NativeIndex) Update(id, changes any) (bool, error) {
+	if _, err := idList([]any{id}); err != nil {
+		return false, err
+	}
+	resp, err := idx.execJSON(map[string]any{"op": "update", "id": id, "changes": changes})
+	return err == nil && resp.Count > 0, err
+}
+
+// UpdateMany changes only the fields present in each document. Every document carries its ID.
+func (idx *NativeIndex) UpdateMany(docs any) (*UpdateReport, error) {
+	total := &UpdateReport{}
+	err := eachBatch(docs, func(batch json.RawMessage) error {
+		resp, err := idx.execJSON(map[string]any{"op": "update", "docs": batch})
+		if err == nil {
+			total.Count += resp.Count
+			total.Missing = append(total.Missing, resp.Missing...)
+		}
+		return err
+	})
+	return total, err
+}
+
+// Sync makes the index match docs exactly: it writes what changed and deletes what is missing.
+// Nothing is deleted unless every document arrives, and an empty input is refused unless
+// AllowEmpty. Use BeginSync to stream documents from a cursor.
+func (idx *NativeIndex) Sync(docs any, opts *SyncOptions) (*SyncReport, error) {
+	if opts == nil {
+		opts = &SyncOptions{}
+	}
+	s, err := idx.BeginSync(opts.Filter)
+	if err != nil {
+		return nil, err
+	}
+	if err := s.Put(docs); err != nil {
+		_ = s.Abort()
+		return nil, err
+	}
+	report, err := s.Commit(opts.AllowEmpty)
+	if err != nil {
+		_ = s.Abort()
+	}
+	return report, err
+}
+
+// NativeSyncSession is an open sync: call Put as often as needed, then Commit.
+type NativeSyncSession struct {
+	idx *NativeIndex
+	id  string
+}
+
+// BeginSync starts a sync. filter, when set, limits which documents may be deleted.
+func (idx *NativeIndex) BeginSync(filter *FilterSpec) (*NativeSyncSession, error) {
+	cmd := map[string]any{"op": "sync_begin"}
+	if filter != nil {
+		cmd["filter"] = filter
+	}
+	resp, err := idx.execJSON(cmd)
+	if err != nil {
+		return nil, err
+	}
+	return &NativeSyncSession{idx: idx, id: resp.SyncID}, nil
+}
+
+// Put adds documents to the sync.
+func (s *NativeSyncSession) Put(docs any) error {
+	return eachBatch(docs, func(batch json.RawMessage) error {
+		_, err := s.idx.execJSON(map[string]any{"op": "sync_put", "sync_id": s.id, "docs": batch})
+		return err
+	})
+}
+
+// Commit deletes the documents that were not sent and closes the sync.
+func (s *NativeSyncSession) Commit(allowEmpty bool) (*SyncReport, error) {
+	resp, err := s.idx.execJSON(map[string]any{"op": "sync_commit", "sync_id": s.id, "allow_empty": allowEmpty})
+	if err != nil {
+		return nil, err
+	}
+	return resp.Sync, nil
+}
+
+// Abort closes the sync without deleting anything. Documents already sent stay written.
+func (s *NativeSyncSession) Abort() error {
+	_, err := s.idx.execJSON(map[string]any{"op": "sync_abort", "sync_id": s.id})
 	return err
 }
 
-func (idx *NativeIndex) UpsertBatch(docs []Doc) (int, error) {
-	if docs == nil {
-		docs = []Doc{}
-	}
-	resp, err := idx.execJSON(map[string]any{"op": "upsert_batch", "docs": docs})
-	if err != nil {
-		return 0, err
-	}
-	return resp.Count, nil
-}
-
-func (idx *NativeIndex) IngestSegment(docs []Doc, threads int) (*SegmentMeta, error) {
-	if docs == nil {
-		docs = []Doc{}
-	}
+// IngestSegment writes one batch directly as a segment. Upsert does this itself for large batches.
+func (idx *NativeIndex) IngestSegment(docs any, threads int) (*SegmentMeta, error) {
 	cmd := map[string]any{"op": "ingest_segment", "docs": docs}
 	if threads > 0 {
 		cmd["threads"] = threads
@@ -592,14 +688,30 @@ func (idx *NativeIndex) IngestSegment(docs []Doc, threads int) (*SegmentMeta, er
 	return resp.Meta, nil
 }
 
+// GetDoc returns (nil, nil) when the document does not exist or has been deleted.
 func (idx *NativeIndex) GetDoc(id uint64) (*Doc, error) {
-	resp, err := idx.execJSON(map[string]any{"op": "get_doc", "id": id})
-	if err != nil {
+	var out Doc
+	found, err := idx.GetInto(id, &out)
+	if !found {
 		return nil, err
 	}
-	return resp.Doc, nil
+	return &out, nil
 }
 
+// GetInto reads a document into your own struct or map. It reports false when there is none.
+func (idx *NativeIndex) GetInto(id, out any) (bool, error) {
+	if _, err := idList([]any{id}); err != nil {
+		return false, err
+	}
+	resp, err := idx.execJSON(map[string]any{"op": "get_doc", "id": id})
+	if err != nil || len(resp.Doc) == 0 {
+		return false, err
+	}
+	err = json.Unmarshal(resp.Doc, out)
+	return err == nil, err
+}
+
+// GetDocs returns one entry per ID, nil where there is no document.
 func (idx *NativeIndex) GetDocs(ids []uint64) ([]*Doc, error) {
 	if ids == nil {
 		ids = []uint64{}
@@ -611,20 +723,14 @@ func (idx *NativeIndex) GetDocs(ids []uint64) ([]*Doc, error) {
 	return resp.Docs, nil
 }
 
-func (idx *NativeIndex) Delete(id uint64) error {
-	_, err := idx.execJSON(map[string]any{"op": "delete", "id": id})
-	return err
-}
-
-func (idx *NativeIndex) DeleteBatch(ids []uint64) (int, error) {
-	if ids == nil {
-		ids = []uint64{}
-	}
-	resp, err := idx.execJSON(map[string]any{"op": "delete_batch", "ids": ids})
+// Delete removes documents by ID (integers or strings) and ignores IDs that are not stored.
+func (idx *NativeIndex) Delete(ids ...any) error {
+	list, err := idList(ids)
 	if err != nil {
-		return 0, err
+		return err
 	}
-	return resp.Count, nil
+	_, err = idx.execJSON(map[string]any{"op": "delete", "ids": list})
+	return err
 }
 
 func (idx *NativeIndex) Flush(threads int) (*SegmentMeta, error) {

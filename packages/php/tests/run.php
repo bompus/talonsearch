@@ -2,6 +2,7 @@
 
 declare(strict_types=1);
 
+require_once __DIR__ . '/../src/JsonBatches.php';
 require_once __DIR__ . '/../src/TalonHttpException.php';
 require_once __DIR__ . '/../src/TalonHttpClient.php';
 require_once __DIR__ . '/../src/TalonNativeIndex.php';
@@ -17,6 +18,59 @@ function assertTrue(bool $cond, string $msg): void
         exit(1);
     }
 }
+
+/** Runs the same assertions against either client; `$call` invokes one index method. */
+function exerciseMapped(callable $call, string $label): void
+{
+    $mug = [
+        'uuid' => '0198c7a2/7e5b+7c31', 'name' => 'Enamel Mug', 'summary' => 'Camping mug',
+        'details' => 'Holds 350 ml', 'account_id' => 7, 'state' => 'active', 'price' => 12.5,
+    ];
+    $rows = static function (): Generator {
+        for ($i = 0; $i < 5; $i++) {
+            yield ['uuid' => "p-{$i}", 'name' => "Item {$i}"];
+        }
+    };
+    $message = static function (callable $f): string {
+        try {
+            $f();
+        } catch (Throwable $e) {
+            return $e->getMessage();
+        }
+        return '';
+    };
+    assertTrue($call('upsert', $mug) === 1 && $call('upsert', $rows()) === 5, "{$label}: upsert one and a generator");
+    assertTrue($call('getDoc', $mug['uuid']) == $mug, "{$label}: mapped document round trip");
+    $hit = $call('search', '@name mug', ['filter' => ['account_id' => 7], 'include_docs' => true])['hits'][0];
+    assertTrue($hit['id'] === $mug['uuid'] && $hit['doc']['price'] === 12.5, "{$label}: mapped search");
+    assertTrue($call('search', 'mug')['hits'][0]['id'] === $mug['uuid'], "{$label}: default search returns string ID");
+    assertTrue($call('search', 'mug', ['filter' => ['account_id' => 8]])['hits'] === [], "{$label}: mapped filter");
+    assertTrue(str_contains($message(fn() => $call('search', 'mug', ['filter' => ['account_id' => null]])), 'null'), "{$label}: null filter fails closed");
+    assertTrue($call('update', $mug['uuid'], ['state' => 'sold']) === ['count' => 1, 'missing' => []], "{$label}: update one");
+    assertTrue($call('getDoc', $mug['uuid']) == ['state' => 'sold'] + $mug, "{$label}: update keeps other fields");
+    assertTrue($call('update', 'none', ['price' => 1]) === ['count' => 0, 'missing' => ['none']], "{$label}: update missing");
+    $many = $call('update', [['uuid' => 'p-1', 'price' => 2], ['uuid' => 'none', 'price' => 1]]);
+    assertTrue($many === ['count' => 1, 'missing' => ['none']], "{$label}: update many");
+    $report = $call('sync', [$mug, ['uuid' => 'p-2', 'name' => 'Item 2']]);
+    assertTrue($report === ['written' => 1, 'unchanged' => 1, 'deleted' => 4], "{$label}: sync");
+    $broken = static function () use ($mug): Generator {
+        yield $mug;
+        throw new RuntimeException('source failed');
+    };
+    assertTrue($message(fn() => $call('sync', $broken())) === 'source failed', "{$label}: broken sync rethrows");
+    assertTrue(str_contains($message(fn() => $call('sync', [])), 'allow_empty'), "{$label}: empty sync refused");
+    assertTrue(str_contains($message(fn() => $call('upsert', ['uuid' => 'x', 'nmae' => 'typo'])), 'did you mean `name`'), "{$label}: typo hint");
+    assertTrue($call('delete', 'p-2') === 1 && $call('getDocs', ['p-2', $mug['uuid']]) == [null, $mug], "{$label}: delete");
+}
+
+const PRODUCTS = [
+    'fields' => [
+        'id' => 'uuid', 'title' => 'name', 'body' => ['summary', 'details'],
+        'tenant_id' => 'account_id', 'status' => 'state',
+    ],
+    'stored' => ['price', 'summary', 'details'],
+    'id_type' => 'string',
+];
 
 $repoRoot = dirname(__DIR__, 3);
 $daemonBin = $repoRoot . '/target/release/talonsearchd' . (PHP_OS_FAMILY === 'Windows' ? '.exe' : '');
@@ -120,7 +174,7 @@ try {
             'body' => 'Formal coaching and disciplinary documentation.',
         ],
     ]);
-    assertTrue(($up['count'] ?? 0) === 2, 'upsert 2 docs');
+    assertTrue($up === 2, 'upsert 2 docs');
 
     $synHit = $uds->search('articles', 'writeup', ['highlight_body' => true]);
     assertTrue(($synHit['hits'][0]['id'] ?? 0) === 2, 'UDS synonym match');
@@ -160,6 +214,9 @@ try {
     }
     assertTrue($got400, 'unknown filter key throws 400 TalonHttpException');
 
+    $http->createIndex('products', ['schema' => PRODUCTS]);
+    exerciseMapped(fn(string $m, mixed ...$a): mixed => $http->{$m}('products', ...$a), 'HTTP');
+
     // 2. Native ext-ffi live reader synced via state.shm + embedded standalone index
     if (extension_loaded('ffi')) {
         $live = TalonNativeIndex::openReadOnlyLive($dataDir . '/articles');
@@ -183,7 +240,7 @@ try {
             $badFilterRejected = false;
             try {
                 $live->search('family', ['filter' => ['tenant' => 7]]);
-            } catch (InvalidArgumentException) {
+            } catch (RuntimeException) {
                 $badFilterRejected = true;
             }
             assertTrue($badFilterRejected, 'FFI rejects unknown filter key');
@@ -196,8 +253,8 @@ try {
             $infixAnd = $live->search('*fami* *leav*');
             assertTrue(($infixAnd['hits'][0]['id'] ?? 0) === 1 && count($infixAnd['hits']) === 1, 'FFI multi-term infix AND');
 
-            $http->deleteBatch('articles', [2, 3]);
-            assertTrue($live->getDoc(2) === null && $live->getDoc(3) === null, 'FFI state.shm sees deleteBatch');
+            $http->delete('articles', [2, 3]);
+            assertTrue($live->getDoc(2) === null && $live->getDoc(3) === null, 'FFI state.shm sees delete');
 
             $http->compact('articles');
             $after = $live->search('"paid family leave"', ['highlight_body' => true, 'include_docs' => true]);
@@ -240,6 +297,10 @@ try {
                 $nulBlocked = true;
             }
             assertTrue($nulBlocked, 'FFI rejects embedded NUL');
+
+            $products = TalonNativeIndex::openOrCreate($tmpDir . '/products', PRODUCTS);
+            exerciseMapped(fn(string $m, mixed ...$a): mixed => $products->{$m}(...$a), 'FFI');
+            $products->close();
 
             $emb->close();
             $emb->close(); // idempotent double-close

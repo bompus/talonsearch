@@ -12,6 +12,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"reflect"
 	"strconv"
 	"strings"
 	"time"
@@ -29,7 +30,8 @@ func (e *HTTPError) Error() string {
 	return fmt.Sprintf("TalonSearch HTTP %d (%s): %s", e.Status, e.Code, e.Msg)
 }
 
-// Doc represents a TalonSearch document (8-field fixed schema).
+// Doc is a document in the engine's own fields. On an index created with Schema.Fields, pass your
+// own structs or maps instead, and read results with GetInto and SearchHit.DecodeDoc.
 type Doc struct {
 	ID       uint64 `json:"id"`
 	TenantID uint32 `json:"tenant_id,omitempty"`
@@ -50,6 +52,40 @@ type Schema struct {
 	WeightBody        float32    `json:"weight_body,omitempty"`
 	DocstoreBlockSize uint16     `json:"docstore_block_size,omitempty"`
 	Synonyms          [][]string `json:"synonyms,omitempty"`
+	// Fields maps your field names onto the engine's fields.
+	Fields *FieldMap `json:"fields,omitempty"`
+	// Stored lists extra fields kept with each document but not searched or filtered.
+	Stored []string `json:"stored,omitempty"`
+	// IDType is "integer" (default) or "string", which accepts UUIDs and other text IDs.
+	IDType string `json:"id_type,omitempty"`
+	// UnknownFields is "error" (default), "ignore" or "store".
+	UnknownFields string `json:"unknown_fields,omitempty"`
+}
+
+// Sources names the fields feeding one engine field.
+type Sources []string
+
+// UnmarshalJSON accepts a single name or an array of names.
+func (s *Sources) UnmarshalJSON(b []byte) error {
+	var one string
+	if json.Unmarshal(b, &one) == nil {
+		*s = Sources{one}
+		return nil
+	}
+	return json.Unmarshal(b, (*[]string)(s))
+}
+
+// FieldMap maps your field names onto the engine's fields. Title, Code and Body can join several.
+// An engine field left out keeps reading its own name.
+type FieldMap struct {
+	ID       string  `json:"id,omitempty"`
+	Title    Sources `json:"title,omitempty"`
+	Code     Sources `json:"code,omitempty"`
+	Body     Sources `json:"body,omitempty"`
+	TenantID string  `json:"tenant_id,omitempty"`
+	Category string  `json:"category,omitempty"`
+	Status   string  `json:"status,omitempty"`
+	Year     string  `json:"year,omitempty"`
 }
 
 // FieldWeights overrides index-time per-field BM25F weights at query time.
@@ -73,6 +109,9 @@ type FilterSpec struct {
 	ExcludeCategories []string `json:"exclude_categories,omitempty"`
 	YearMin           *uint32  `json:"year_min,omitempty"`
 	YearMax           *uint32  `json:"year_max,omitempty"`
+	// Fields filters on your own field names: a value, a slice of values, map[string]any{"not": v},
+	// or map[string]any{"min": a, "max": b} for years. The server rejects a nil value.
+	Fields map[string]any `json:"-"`
 }
 
 // MarshalJSON preserves non-nil empty slices as JSON [] (fail-closed ACL) while omitting nil slices.
@@ -111,7 +150,21 @@ func (f FilterSpec) MarshalJSON() ([]byte, error) {
 	if f.ExcludeCategories != nil {
 		w.ExcludeCategories = &f.ExcludeCategories
 	}
-	return json.Marshal(w)
+	raw, err := json.Marshal(w)
+	if err != nil || len(f.Fields) == 0 {
+		return raw, err
+	}
+	merged := map[string]any{}
+	if err := json.Unmarshal(raw, &merged); err != nil {
+		return nil, err
+	}
+	for k, v := range f.Fields {
+		if _, dup := merged[k]; dup {
+			return nil, fmt.Errorf("filter sets %q twice", k)
+		}
+		merged[k] = v
+	}
+	return json.Marshal(merged)
 }
 
 // SearchOptions controls query ranking, filtering, pagination, snippets, and hydration.
@@ -135,11 +188,147 @@ type SearchOptions struct {
 
 // SearchHit is one ranked result returned by Search or MultiSearch.
 type SearchHit struct {
-	ID          uint64          `json:"id"`
-	Score       float32         `json:"score"`
-	Snippet     string          `json:"snippet,omitempty"`
-	Doc         *Doc            `json:"doc,omitempty"`
-	Explanation json.RawMessage `json:"explanation,omitempty"`
+	// ID is the document's integer ID, or 0 on an index with string IDs.
+	ID uint64
+	// Key is the document's ID on an index with string IDs.
+	Key     string
+	Score   float32
+	Snippet string
+	// Doc is set with IncludeDocs. Fields you mapped to other names are only in RawDoc.
+	Doc         *Doc
+	RawDoc      json.RawMessage
+	Explanation json.RawMessage
+}
+
+// UnmarshalJSON accepts integer and string IDs.
+func (h *SearchHit) UnmarshalJSON(b []byte) error {
+	var w struct {
+		ID          json.RawMessage `json:"id"`
+		Score       float32         `json:"score"`
+		Snippet     string          `json:"snippet"`
+		Doc         json.RawMessage `json:"doc"`
+		Explanation json.RawMessage `json:"explanation"`
+	}
+	if err := json.Unmarshal(b, &w); err != nil {
+		return err
+	}
+	*h = SearchHit{Score: w.Score, Snippet: w.Snippet, RawDoc: w.Doc, Explanation: w.Explanation}
+	if len(w.ID) > 0 && w.ID[0] == '"' {
+		if err := json.Unmarshal(w.ID, &h.Key); err != nil {
+			return err
+		}
+	} else if err := json.Unmarshal(w.ID, &h.ID); err != nil {
+		return err
+	}
+	if len(w.Doc) > 0 {
+		var d Doc
+		if json.Unmarshal(w.Doc, &d) == nil {
+			h.Doc = &d
+		}
+	}
+	return nil
+}
+
+// DecodeDoc reads the hit's document into your own struct or map. It needs IncludeDocs.
+func (h *SearchHit) DecodeDoc(out any) error {
+	if len(h.RawDoc) == 0 {
+		return errors.New("hit has no document; search with IncludeDocs")
+	}
+	return json.Unmarshal(h.RawDoc, out)
+}
+
+// SyncReport is the outcome of a sync.
+type SyncReport struct {
+	// Written counts documents added or changed.
+	Written int `json:"written"`
+	// Unchanged counts documents already stored with the same content.
+	Unchanged int `json:"unchanged"`
+	// Deleted counts documents removed because the sync did not include them.
+	Deleted int `json:"deleted"`
+}
+
+// UpdateReport is the outcome of an update.
+type UpdateReport struct {
+	Count int `json:"count"`
+	// Missing holds IDs with no stored document; an update never creates one.
+	Missing []any `json:"missing"`
+}
+
+// SyncOptions configures Sync.
+type SyncOptions struct {
+	// Filter limits which documents may be deleted.
+	Filter *FilterSpec
+	// AllowEmpty lets a sync that received no documents delete everything in scope.
+	AllowEmpty bool
+}
+
+const (
+	maxBatchDocs  = 20_000
+	maxBatchBytes = 16 * 1024 * 1024
+)
+
+// eachBatch marshals docs (one document, or a slice) into JSON arrays small enough for one request.
+func eachBatch(docs any, send func(json.RawMessage) error) error {
+	v := reflect.ValueOf(docs)
+	for v.IsValid() && v.Kind() == reflect.Pointer && !v.IsNil() && v.Elem().Kind() == reflect.Slice {
+		v = v.Elem()
+	}
+	if !v.IsValid() {
+		return nil
+	}
+	n, at := 1, func(int) any { return docs }
+	if v.Kind() == reflect.Slice || v.Kind() == reflect.Array {
+		n, at = v.Len(), func(i int) any { return v.Index(i).Interface() }
+	}
+	var buf bytes.Buffer
+	count := 0
+	flush := func() error {
+		if count == 0 {
+			return nil
+		}
+		buf.WriteByte(']')
+		err := send(append(json.RawMessage(nil), buf.Bytes()...))
+		buf.Reset()
+		count = 0
+		return err
+	}
+	for i := 0; i < n; i++ {
+		raw, err := json.Marshal(at(i))
+		if err != nil {
+			return err
+		}
+		if count >= maxBatchDocs || (count > 0 && buf.Len()+len(raw) > maxBatchBytes) {
+			if err := flush(); err != nil {
+				return err
+			}
+		}
+		if count == 0 {
+			buf.WriteByte('[')
+		} else {
+			buf.WriteByte(',')
+		}
+		buf.Write(raw)
+		count++
+	}
+	return flush()
+}
+
+func idList(ids []any) ([]any, error) {
+	for _, id := range ids {
+		switch v := reflect.ValueOf(id); v.Kind() {
+		case reflect.String, reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
+		case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+			if v.Int() < 0 {
+				return nil, fmt.Errorf("document ID %d is negative", v.Int())
+			}
+		default:
+			return nil, fmt.Errorf("document ID must be an integer or a string, got %T", id)
+		}
+	}
+	if ids == nil {
+		ids = []any{}
+	}
+	return ids, nil
 }
 
 // SearchResponse is returned by Search and MultiSearch items.
@@ -362,31 +551,126 @@ func (c *Client) MultiSearch(ctx context.Context, index string, items []MultiSea
 	return &out, nil
 }
 
-func (c *Client) Upsert(ctx context.Context, index string, docs []Doc) (int, error) {
-	if docs == nil {
-		docs = []Doc{}
-	}
-	var out struct {
-		OK    bool `json:"ok"`
-		Count int  `json:"count"`
-	}
-	if err := c.doJSON(ctx, http.MethodPost, "/indexes/"+url.PathEscape(index)+"/documents", docs, &out); err != nil {
-		return 0, err
-	}
-	return out.Count, nil
+func indexRoute(index, rest string) string {
+	return "/indexes/" + url.PathEscape(index) + "/" + rest
 }
 
-func (c *Client) IngestSegment(ctx context.Context, index string, docs []Doc, threads int) (int, error) {
-	if docs == nil {
-		docs = []Doc{}
+// Upsert adds or replaces documents: one struct or map, or a slice of them. It returns how many
+// were written. Large slices are sent in batches, so an error partway leaves earlier batches written.
+func (c *Client) Upsert(ctx context.Context, index string, docs any) (int, error) {
+	total := 0
+	err := eachBatch(docs, func(batch json.RawMessage) error {
+		var out struct {
+			Count int `json:"count"`
+		}
+		err := c.doJSON(ctx, http.MethodPost, indexRoute(index, "documents"), batch, &out)
+		total += out.Count
+		return err
+	})
+	return total, err
+}
+
+// Update changes only the given fields of one document. It reports false when the document does
+// not exist. changes is a map or a struct whose unset fields are omitted from its JSON.
+func (c *Client) Update(ctx context.Context, index string, id, changes any) (bool, error) {
+	if _, err := idList([]any{id}); err != nil {
+		return false, err
 	}
-	route := "/indexes/" + url.PathEscape(index) + "/documents?mode=segment"
+	route := indexRoute(index, "documents/"+url.PathEscape(fmt.Sprint(id)))
+	err := c.doJSON(ctx, http.MethodPatch, route, changes, nil)
+	var he *HTTPError
+	if errors.As(err, &he) && he.Code == "document_not_found" {
+		return false, nil
+	}
+	return err == nil, err
+}
+
+// UpdateMany changes only the fields present in each document. Every document carries its ID.
+func (c *Client) UpdateMany(ctx context.Context, index string, docs any) (*UpdateReport, error) {
+	total := &UpdateReport{}
+	err := eachBatch(docs, func(batch json.RawMessage) error {
+		var out UpdateReport
+		err := c.doJSON(ctx, http.MethodPatch, indexRoute(index, "documents"), batch, &out)
+		total.Count += out.Count
+		total.Missing = append(total.Missing, out.Missing...)
+		return err
+	})
+	return total, err
+}
+
+// Sync makes the index match docs exactly: it writes what changed and deletes what is missing.
+// Nothing is deleted unless every document arrives, and an empty input is refused unless
+// AllowEmpty. Use BeginSync to stream documents from a cursor.
+func (c *Client) Sync(ctx context.Context, index string, docs any, opts *SyncOptions) (*SyncReport, error) {
+	if opts == nil {
+		opts = &SyncOptions{}
+	}
+	s, err := c.BeginSync(ctx, index, opts.Filter)
+	if err != nil {
+		return nil, err
+	}
+	if err := s.Put(ctx, docs); err != nil {
+		_ = s.Abort(context.WithoutCancel(ctx))
+		return nil, err
+	}
+	report, err := s.Commit(ctx, opts.AllowEmpty)
+	if err != nil {
+		_ = s.Abort(context.WithoutCancel(ctx))
+	}
+	return report, err
+}
+
+// SyncSession is an open sync: call Put as often as needed, then Commit.
+type SyncSession struct {
+	client *Client
+	route  string
+}
+
+// BeginSync starts a sync. filter, when set, limits which documents may be deleted.
+func (c *Client) BeginSync(ctx context.Context, index string, filter *FilterSpec) (*SyncSession, error) {
+	var out struct {
+		SyncID string `json:"sync_id"`
+	}
+	body := map[string]any{}
+	if filter != nil {
+		body["filter"] = filter
+	}
+	if err := c.doJSON(ctx, http.MethodPost, indexRoute(index, "sync"), body, &out); err != nil {
+		return nil, err
+	}
+	return &SyncSession{client: c, route: indexRoute(index, "sync/"+out.SyncID)}, nil
+}
+
+// Put adds documents to the sync.
+func (s *SyncSession) Put(ctx context.Context, docs any) error {
+	return eachBatch(docs, func(batch json.RawMessage) error {
+		return s.client.doJSON(ctx, http.MethodPost, s.route, batch, nil)
+	})
+}
+
+// Commit deletes the documents that were not sent and closes the sync.
+func (s *SyncSession) Commit(ctx context.Context, allowEmpty bool) (*SyncReport, error) {
+	var out SyncReport
+	body := map[string]any{"allow_empty": allowEmpty}
+	if err := s.client.doJSON(ctx, http.MethodPost, s.route+"/commit", body, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// Abort closes the sync without deleting anything. Documents already sent stay written.
+func (s *SyncSession) Abort(ctx context.Context) error {
+	return s.client.doJSON(ctx, http.MethodDelete, s.route, nil, nil)
+}
+
+// IngestSegment writes one batch directly as a segment. Upsert does this itself for large batches.
+func (c *Client) IngestSegment(ctx context.Context, index string, docs any, threads int) (int, error) {
+	route := indexRoute(index, "documents?mode=segment")
 	if threads > 0 {
 		route += "&threads=" + strconv.Itoa(threads)
 	}
 	var out struct {
-		OK    bool `json:"ok"`
-		Count int  `json:"count"`
+		Count int `json:"count"`
 	}
 	if err := c.doJSON(ctx, http.MethodPost, route, docs, &out); err != nil {
 		return 0, err
@@ -397,53 +681,49 @@ func (c *Client) IngestSegment(ctx context.Context, index string, docs []Doc, th
 // GetDoc returns (nil, nil) when the document does not exist or has been deleted.
 func (c *Client) GetDoc(ctx context.Context, index string, id uint64) (*Doc, error) {
 	var out Doc
-	err := c.doJSON(ctx, http.MethodGet, "/indexes/"+url.PathEscape(index)+"/documents/"+strconv.FormatUint(id, 10), nil, &out)
-	if err != nil {
-		var he *HTTPError
-		if errors.As(err, &he) && he.Status == http.StatusNotFound && he.Code == "document_not_found" {
-			return nil, nil
-		}
+	found, err := c.GetInto(ctx, index, id, &out)
+	if !found {
 		return nil, err
 	}
 	return &out, nil
 }
 
+// GetInto reads a document into your own struct or map. It reports false when there is none.
+func (c *Client) GetInto(ctx context.Context, index string, id, out any) (bool, error) {
+	if _, err := idList([]any{id}); err != nil {
+		return false, err
+	}
+	route := indexRoute(index, "documents/"+url.PathEscape(fmt.Sprint(id)))
+	err := c.doJSON(ctx, http.MethodGet, route, nil, out)
+	var he *HTTPError
+	if errors.As(err, &he) && he.Status == http.StatusNotFound && he.Code == "document_not_found" {
+		return false, nil
+	}
+	return err == nil, err
+}
+
+// GetDocs returns one entry per ID, nil where there is no document.
 func (c *Client) GetDocs(ctx context.Context, index string, ids []uint64) ([]*Doc, error) {
 	if ids == nil {
 		ids = []uint64{}
 	}
-	payload := struct {
-		IDs []uint64 `json:"ids"`
-	}{IDs: ids}
 	var out struct {
-		OK   bool   `json:"ok"`
 		Docs []*Doc `json:"docs"`
 	}
-	if err := c.doJSON(ctx, http.MethodPost, "/indexes/"+url.PathEscape(index)+"/documents/get", payload, &out); err != nil {
+	body := map[string]any{"ids": ids}
+	if err := c.doJSON(ctx, http.MethodPost, indexRoute(index, "documents/get"), body, &out); err != nil {
 		return nil, err
 	}
 	return out.Docs, nil
 }
 
-func (c *Client) Delete(ctx context.Context, index string, id uint64) error {
-	return c.doJSON(ctx, http.MethodDelete, "/indexes/"+url.PathEscape(index)+"/documents/"+strconv.FormatUint(id, 10), nil, nil)
-}
-
-func (c *Client) DeleteBatch(ctx context.Context, index string, ids []uint64) (int, error) {
-	if ids == nil {
-		ids = []uint64{}
+// Delete removes documents by ID (integers or strings) and ignores IDs that are not stored.
+func (c *Client) Delete(ctx context.Context, index string, ids ...any) error {
+	list, err := idList(ids)
+	if err != nil {
+		return err
 	}
-	payload := struct {
-		IDs []uint64 `json:"ids"`
-	}{IDs: ids}
-	var out struct {
-		OK    bool `json:"ok"`
-		Count int  `json:"count"`
-	}
-	if err := c.doJSON(ctx, http.MethodDelete, "/indexes/"+url.PathEscape(index)+"/documents", payload, &out); err != nil {
-		return 0, err
-	}
-	return out.Count, nil
+	return c.doJSON(ctx, http.MethodDelete, indexRoute(index, "documents"), map[string]any{"ids": list}, nil)
 }
 
 func (c *Client) Flush(ctx context.Context, index string, threads int) (*SegmentMeta, error) {

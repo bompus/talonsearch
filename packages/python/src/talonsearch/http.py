@@ -7,7 +7,10 @@ import json
 import socket
 import threading
 import urllib.parse
+from collections.abc import Iterable, Mapping
 from typing import Any
+
+from ._batch import Doc, DocId, id_list, json_batches, validate_doc_id
 
 
 class TalonHttpError(RuntimeError):
@@ -30,12 +33,6 @@ class _UnixHTTPConnection(http.client.HTTPConnection):
         sock.settimeout(self.timeout)
         sock.connect(self._socket_path)
         self.sock = sock
-
-
-def _validate_doc_id(doc_id: int) -> int:
-    if isinstance(doc_id, bool) or not isinstance(doc_id, int) or doc_id < 0:
-        raise ValueError(f"Document id must be a non-negative integer, got {doc_id!r}")
-    return doc_id
 
 
 class TalonHttpClient:
@@ -164,52 +161,100 @@ class TalonHttpClient:
             {"requests": list(requests)},
         )
 
-    def upsert(self, index: str, docs: dict[str, Any] | list[dict[str, Any]]) -> dict[str, Any]:
-        return self._request_json(
-            "POST", f"/indexes/{urllib.parse.quote(index, safe='')}/documents", docs
-        )
+    def _index_route(self, index: str, rest: str) -> str:
+        return f"/indexes/{urllib.parse.quote(index, safe='')}/{rest}"
+
+    def upsert(self, index: str, docs: Doc | Iterable[Doc]) -> int:
+        """Add or replace documents: one dict, a list, or any iterable. Returns how many.
+
+        Large inputs are sent in batches, so an error partway leaves earlier batches written.
+        """
+        route = self._index_route(index, "documents")
+        return sum(self._request_raw("POST", route, b)["count"] for b in json_batches(docs))
+
+    def update(
+        self,
+        index: str,
+        id_or_docs: DocId | Doc | Iterable[Doc],
+        changes: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Change only the fields you pass: ``update(index, id, {...})`` or documents with IDs.
+
+        Returns ``{"count": n, "missing": [...]}``; IDs that are not stored are never created.
+        """
+        route = self._index_route(index, "documents")
+        if isinstance(id_or_docs, (int, str)):
+            validate_doc_id(id_or_docs)
+            if changes is None:
+                raise TypeError("update(index, id, changes) needs the fields to change")
+            path = f"{route}/{urllib.parse.quote(str(id_or_docs), safe='')}"
+            body = json.dumps(dict(changes), default=str, separators=(",", ":"))
+            try:
+                return {"count": self._request_raw("PATCH", path, body)["count"], "missing": []}
+            except TalonHttpError as exc:
+                if exc.code == "document_not_found":
+                    return {"count": 0, "missing": [id_or_docs]}
+                raise
+        out: dict[str, Any] = {"count": 0, "missing": []}
+        for batch in json_batches(id_or_docs):
+            res = self._request_raw("PATCH", route, batch)
+            out["count"] += res["count"]
+            out["missing"] += res["missing"]
+        return out
+
+    def sync(
+        self,
+        index: str,
+        docs: Iterable[Doc],
+        *,
+        filter: dict[str, Any] | None = None,
+        allow_empty: bool = False,
+    ) -> dict[str, int]:
+        """Make the index match ``docs`` exactly: write what changed, delete what is missing.
+
+        Nothing is deleted unless every document arrives, and an empty input is refused unless
+        ``allow_empty``. ``filter`` limits which documents may be deleted. Returns
+        ``{"written": n, "unchanged": n, "deleted": n}``.
+        """
+        body = {"filter": filter} if filter else {}
+        sync_id = self._request_json("POST", self._index_route(index, "sync"), body)["sync_id"]
+        route = self._index_route(index, f"sync/{sync_id}")
+        try:
+            for batch in json_batches(docs):
+                self._request_raw("POST", route, batch)
+            res = self._request_json("POST", f"{route}/commit", {"allow_empty": allow_empty})
+        except BaseException:
+            try:
+                self._request_json("DELETE", route)
+            except Exception:  # noqa: BLE001 - the original error matters more
+                pass
+            raise
+        return {k: res[k] for k in ("written", "unchanged", "deleted")}
 
     def ingest_segment(
         self, index: str, docs: list[dict[str, Any]], *, threads: int | None = None
     ) -> dict[str, Any]:
+        """Write one batch directly as a segment. ``upsert`` does this itself for large batches."""
         qs = "mode=segment" + (f"&threads={max(1, int(threads))}" if threads is not None else "")
-        return self._request_json(
-            "POST", f"/indexes/{urllib.parse.quote(index, safe='')}/documents?{qs}", list(docs)
-        )
+        return self._request_json("POST", self._index_route(index, f"documents?{qs}"), list(docs))
 
-    def get_doc(self, index: str, doc_id: int) -> dict[str, Any] | None:
-        _validate_doc_id(doc_id)
+    def get_doc(self, index: str, doc_id: DocId) -> dict[str, Any] | None:
+        path = urllib.parse.quote(str(validate_doc_id(doc_id)), safe="")
         try:
-            return self._request_json(
-                "GET", f"/indexes/{urllib.parse.quote(index, safe='')}/documents/{doc_id}"
-            )
+            return self._request_json("GET", self._index_route(index, f"documents/{path}"))
         except TalonHttpError as exc:
             if exc.status == 404 and exc.code == "document_not_found":
                 return None
             raise
 
-    def get_docs(self, index: str, ids: list[int]) -> list[dict[str, Any] | None]:
-        clean = [_validate_doc_id(i) for i in ids]
-        resp = self._request_json(
-            "POST",
-            f"/indexes/{urllib.parse.quote(index, safe='')}/documents/get",
-            {"ids": clean},
-        )
-        return resp["docs"]
+    def get_docs(self, index: str, ids: Iterable[DocId]) -> list[dict[str, Any] | None]:
+        route = self._index_route(index, "documents/get")
+        return self._request_json("POST", route, {"ids": id_list(ids)})["docs"]
 
-    def delete(self, index: str, doc_id: int) -> dict[str, Any]:
-        _validate_doc_id(doc_id)
-        return self._request_json(
-            "DELETE", f"/indexes/{urllib.parse.quote(index, safe='')}/documents/{doc_id}"
-        )
-
-    def delete_batch(self, index: str, ids: list[int]) -> dict[str, Any]:
-        clean = [_validate_doc_id(i) for i in ids]
-        return self._request_json(
-            "DELETE",
-            f"/indexes/{urllib.parse.quote(index, safe='')}/documents",
-            {"ids": clean},
-        )
+    def delete(self, index: str, ids: DocId | Iterable[DocId]) -> int:
+        """Delete one document or many. IDs that are not stored are ignored."""
+        body = {"ids": id_list(ids)}
+        return self._request_json("DELETE", self._index_route(index, "documents"), body)["count"]
 
     def flush(self, index: str, *, threads: int | None = None) -> dict[str, Any]:
         body = {"threads": max(1, int(threads))} if threads is not None else {}
@@ -238,11 +283,15 @@ class TalonHttpClient:
         return self._conn
 
     def _request_json(self, method: str, route: str, body: Any = None) -> Any:
+        text = None if body is None else json.dumps(body, default=str, separators=(",", ":"))
+        return self._request_raw(method, route, text)
+
+    def _request_raw(self, method: str, route: str, body: str | None = None) -> Any:
         headers = {"Accept": "application/json", **self._headers}
         raw_body: bytes | None = None
         if body is not None:
             headers["Content-Type"] = "application/json"
-            raw_body = json.dumps(body, separators=(",", ":")).encode("utf-8")
+            raw_body = body.encode("utf-8")
 
         target = f"{self._prefix}{route}"
         can_retry = method == "GET" or route.endswith("/search") or route.endswith("/msearch")

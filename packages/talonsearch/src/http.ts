@@ -461,18 +461,19 @@ export class TalonHttpClient {
 
   /**
    * Adds or replaces documents: one, many, or any (async) iterable. Large inputs are sent in
-   * batches, so an error partway leaves the earlier batches written.
+   * batches, so an error partway leaves the earlier batches written. Resolves to how many were
+   * written.
    */
   async upsert<D extends object = DocInput>(
     index: string,
     docs: D | Iterable<D> | AsyncIterable<D>,
-  ): Promise<{ ok: boolean; count: number }> {
+  ): Promise<number> {
     const route = `/indexes/${encodeURIComponent(index)}/documents`;
     let count = 0;
     for await (const batch of jsonBatches(docs)) {
       count += (await this.requestRaw<{ count: number }>("POST", route, batch)).count;
     }
-    return { ok: true, count };
+    return count;
   }
 
   /**
@@ -593,12 +594,11 @@ export class TalonHttpClient {
   }
 
   /** Deletes one document or many. IDs that are not stored are ignored. */
-  async delete(index: string, ids: DocId | DocId[]): Promise<{ ok: boolean; count: number }> {
+  async delete(index: string, ids: DocId | DocId[]): Promise<number> {
     const list = Array.isArray(ids) ? ids : [ids];
     list.forEach(assertDocId);
-    return this.requestJson("DELETE", `/indexes/${encodeURIComponent(index)}/documents`, {
-      ids: list,
-    });
+    const route = `/indexes/${encodeURIComponent(index)}/documents`;
+    return (await this.requestJson<{ count: number }>("DELETE", route, { ids: list })).count;
   }
 
   async flush(
@@ -669,7 +669,7 @@ export class TalonIndex<D extends object = DocInput, Id extends DocId = number> 
   }
 
   /** Adds or replaces documents: one, many, or any (async) iterable. */
-  upsert(docs: D | Iterable<D> | AsyncIterable<D>): Promise<{ ok: boolean; count: number }> {
+  upsert(docs: D | Iterable<D> | AsyncIterable<D>): Promise<number> {
     return this.client.upsert(this.name, docs);
   }
 
@@ -690,7 +690,7 @@ export class TalonIndex<D extends object = DocInput, Id extends DocId = number> 
     return this.client.sync(this.name, docs, opts);
   }
 
-  delete(ids: Id | Id[]): Promise<{ ok: boolean; count: number }> {
+  delete(ids: Id | Id[]): Promise<number> {
     return this.client.delete(this.name, ids);
   }
 

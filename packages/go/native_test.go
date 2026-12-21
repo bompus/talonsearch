@@ -35,12 +35,12 @@ func TestNativeIndexAndLiveShmSync(t *testing.T) {
 	}
 	defer live.Close()
 
-	n, err := writer.UpsertBatch([]Doc{
+	n, err := writer.Upsert([]Doc{
 		{ID: 1, TenantID: 7, Category: "law", Status: "active", Year: 2026, Code: "LAW-001", Title: "Paid Family Leave", Body: "Registered nurses qualify for paid family leave."},
 		{ID: 2, TenantID: 7, Category: "form", Status: "active", Year: 2025, Code: "MCQUEEN-02", Title: "Disciplinary Warning Form", Body: "Formal coaching and disciplinary documentation."},
 	})
 	if err != nil || n != 2 {
-		t.Fatalf("UpsertBatch got n=%d err=%v", n, err)
+		t.Fatalf("Upsert got n=%d err=%v", n, err)
 	}
 
 	tenant7 := uint32(7)
@@ -76,8 +76,8 @@ func TestNativeIndexAndLiveShmSync(t *testing.T) {
 		t.Fatalf("post-compact live Search unexpected: %+v err=%v", after, err)
 	}
 
-	if _, err := writer.DeleteBatch([]uint64{2}); err != nil {
-		t.Fatalf("DeleteBatch failed: %v", err)
+	if err := writer.Delete(2); err != nil {
+		t.Fatalf("Delete failed: %v", err)
 	}
 	doc2, err := live.GetDoc(2)
 	if err != nil || doc2 != nil {
@@ -95,4 +95,16 @@ func TestNativeIndexAndLiveShmSync(t *testing.T) {
 	// Idempotent double-close
 	live.Close()
 	live.Close()
+}
+
+func TestNativeMappedDocuments(t *testing.T) {
+	idx, err := OpenOrCreateNative(filepath.Join(t.TempDir(), "products"), &NativeOptions{Schema: productSchema})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer idx.Close()
+	exerciseMapped(t, mappedIndex{
+		upsert: idx.Upsert, update: idx.Update, updateMany: idx.UpdateMany, sync: idx.Sync,
+		getInto: idx.GetInto, search: idx.Search, delete: idx.Delete,
+	})
 }
