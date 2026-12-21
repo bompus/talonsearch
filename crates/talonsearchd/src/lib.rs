@@ -69,7 +69,7 @@ struct IndexRegistry {
     data_dir: PathBuf,
     allow_local_import: bool,
     read_only_live: bool,
-    read_only_indexes: Vec<String>,
+    managed_names: Vec<String>,
     cors_origin: Option<String>,
     indexes: ArcSwap<FxHashMap<String, Arc<TalonEngine>>>,
     mutate_lock: Mutex<()>,
@@ -81,17 +81,21 @@ impl IndexRegistry {
         data_dir: PathBuf,
         allow_local_import: bool,
         read_only_live: bool,
-        read_only_indexes: Vec<String>,
+        managed: Vec<(String, Arc<TalonEngine>)>,
         cors_origin: Option<String>,
     ) -> std::io::Result<Self> {
+        let managed_names: Vec<String> = managed.iter().map(|(n, _)| n.clone()).collect();
         fs::create_dir_all(&data_dir)?;
-        let mut map = FxHashMap::default();
+        let mut map: FxHashMap<String, Arc<TalonEngine>> = managed.into_iter().collect();
         for entry in fs::read_dir(&data_dir)? {
             let entry = entry?;
             let path = entry.path();
             if path.is_dir() && path.join("manifest.json").exists() {
                 if let Some(name) = path.file_name().and_then(|s| s.to_str()) {
-                    let res = if read_only_live || read_only_indexes.iter().any(|n| n == name) {
+                    if map.contains_key(name) || !is_valid_index_name(name) {
+                        continue;
+                    }
+                    let res = if read_only_live {
                         TalonEngine::open_read_only_live(&path)
                     } else {
                         TalonEngine::open(&path)
@@ -112,12 +116,16 @@ impl IndexRegistry {
             data_dir,
             allow_local_import,
             read_only_live,
-            read_only_indexes,
+            managed_names,
             cors_origin,
             indexes: ArcSwap::from_pointee(map),
             mutate_lock: Mutex::new(()),
             active_conns: Arc::new(AtomicUsize::new(0)),
         })
+    }
+
+    fn is_managed(&self, name: &str) -> bool {
+        self.managed_names.iter().any(|n| n == name)
     }
 
     fn list(&self) -> Vec<String> {
@@ -188,7 +196,7 @@ impl IndexRegistry {
     }
 
     fn delete(&self, name: &str) -> Result<bool, std::io::Error> {
-        if self.read_only_live || self.read_only_indexes.iter().any(|n| n == name) {
+        if self.read_only_live || self.is_managed(name) {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::PermissionDenied,
                 "this index is read-only here; delete it through the process that writes it",
@@ -212,7 +220,8 @@ impl IndexRegistry {
     }
 }
 
-fn is_valid_index_name(name: &str) -> bool {
+/// Index names are 1-64 ASCII letters, digits, `-` or `_`.
+pub fn is_valid_index_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 64
         && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
@@ -1927,6 +1936,20 @@ fn dispatch_http(
         return ("404 Not Found", None);
     };
 
+    let writes = match s2 {
+        Some("documents") => method != "GET" && s3 != Some("get"),
+        Some("sync") => true,
+        _ => false,
+    };
+    if writes && reg.is_managed(idx_name) {
+        write_json_err(
+            json_buf,
+            "read_only",
+            &format!("index '{idx_name}' is filled from its database; change the data there"),
+        );
+        return ("403 Forbidden", None);
+    }
+
     match (method, s2, s3) {
         ("GET", Some("stats"), None) => {
             let resp = StatsResp {
@@ -2361,8 +2384,9 @@ pub struct ServerOptions {
     pub allow_local_import: bool,
     /// Serve every index read-only, following another process's writes.
     pub read_only_live: bool,
-    /// Indexes another writer owns; these follow its writes and refuse their own.
-    pub read_only_indexes: Vec<String>,
+    /// Already-open indexes the caller keeps in step with a database. HTTP writes to them are
+    /// refused, because the next change from the database would overwrite them.
+    pub managed: Vec<(String, Arc<TalonEngine>)>,
 }
 
 impl Default for ServerOptions {
@@ -2374,7 +2398,7 @@ impl Default for ServerOptions {
             cors_origin: None,
             allow_local_import: false,
             read_only_live: false,
-            read_only_indexes: Vec::new(),
+            managed: Vec::new(),
         }
     }
 }
@@ -2389,7 +2413,7 @@ pub fn serve(opts: ServerOptions) -> std::io::Result<()> {
         cors_origin,
         allow_local_import,
         read_only_live,
-        read_only_indexes,
+        managed,
     } = opts;
     if http_addr.is_none() && http_unix.is_none() {
         return Err(std::io::Error::new(
@@ -2401,7 +2425,7 @@ pub fn serve(opts: ServerOptions) -> std::io::Result<()> {
         data_dir.clone(),
         allow_local_import,
         read_only_live,
-        read_only_indexes,
+        managed,
         cors_origin,
     )?);
     let runtime = ServerRuntime::start(Arc::clone(&reg))?;

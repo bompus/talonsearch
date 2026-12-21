@@ -4,56 +4,16 @@ pub mod wire;
 use crate::binlog::{BinlogDecoder, BinlogEvent, EventHeader, RowValue, TableMapInfo};
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use talonsearch_cdc_common::write_atomic_file;
+pub use talonsearch_cdc_common::TableMapping;
+use talonsearch_cdc_common::{Column, ColumnKind, RowLayout, RowReader};
 use talonsearch_core::doc::DocInput;
-use talonsearch_core::schema::IndexSchema;
 use talonsearch_core::TalonEngine;
-
-/// Column mapping from one MySQL/MariaDB table (`schema.table`) to TalonSearch `DocInput` fields.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct TableMapping {
-    pub schema: String,
-    pub table: String,
-    pub id_col: String,
-    pub title_col: String,
-    #[serde(default)]
-    pub code_col: Option<String>,
-    #[serde(default)]
-    pub body_col: Option<String>,
-    #[serde(default)]
-    pub tenant_id_col: Option<String>,
-    #[serde(default)]
-    pub category_col: Option<String>,
-    #[serde(default)]
-    pub status_col: Option<String>,
-    #[serde(default)]
-    pub year_col: Option<String>,
-    /// Optional explicit ordered column list (fallback when neither `INFORMATION_SCHEMA` nor
-    /// MySQL 8.0 `binlog_row_metadata=FULL` supplies column names).
-    #[serde(default)]
-    pub columns: Option<Vec<String>>,
-    /// Optional per-table index directory (relative to `--index-dir` or absolute) so independent
-    /// table primary keys never collide inside one TalonSearch index.
-    #[serde(default)]
-    pub index_dir: Option<String>,
-    /// Optional per-table `IndexSchema` used when creating a new per-table index directory.
-    #[serde(default)]
-    pub index_schema: Option<IndexSchema>,
-    /// Optional SQL predicate appended as `WHERE (<expr>)` to initial `SELECT` backfill queries.
-    #[serde(default)]
-    pub backfill_where: Option<String>,
-    /// Optional soft-delete flag column: skipped on backfill/insert, emits `Delete` on update.
-    #[serde(default)]
-    pub soft_delete_col: Option<String>,
-    /// Column text value indicating a soft-deleted row (defaults to `"1"` for MySQL TINYINT(1)).
-    #[serde(default)]
-    pub soft_delete_value: Option<String>,
-}
 
 /// Durable binlog replication checkpoint persisted atomically after WAL fsync.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -64,19 +24,35 @@ pub struct BinlogCheckpoint {
     pub gtid: Option<String>,
 }
 
+/// A mapped table: where its rows go and how to read them.
 #[derive(Debug, Clone)]
 struct ResolvedTable {
     engine_idx: usize,
-    id: usize,
-    title: usize,
-    code: Option<usize>,
-    body: Option<usize>,
-    tenant_id: Option<usize>,
-    category: Option<usize>,
-    status: Option<usize>,
-    year: Option<usize>,
-    soft_delete: Option<usize>,
-    soft_delete_value: String,
+    reader: Arc<RowReader>,
+    layout: RowLayout,
+}
+
+/// JSON kind of a MySQL column type byte.
+pub(crate) const fn mysql_kind(type_byte: u8) -> ColumnKind {
+    match type_byte {
+        0..=5 | 8 | 9 | 13 | 246 => ColumnKind::Number,
+        245 => ColumnKind::Json,
+        _ => ColumnKind::Text,
+    }
+}
+
+/// JSON kind of a column from its `INFORMATION_SCHEMA` `DATA_TYPE`.
+pub fn mysql_kind_by_name(data_type: &str) -> ColumnKind {
+    match data_type.to_ascii_lowercase().as_str() {
+        "tinyint" | "smallint" | "mediumint" | "int" | "bigint" | "decimal" | "float"
+        | "double" | "year" => ColumnKind::Number,
+        "json" => ColumnKind::Json,
+        _ => ColumnKind::Text,
+    }
+}
+
+fn cell(row: &[RowValue], i: usize) -> Option<Cow<'_, str>> {
+    row.get(i).and_then(RowValue::as_text)
 }
 
 #[derive(Debug, Default)]
@@ -105,7 +81,7 @@ struct PendingOp {
 /// WAL-synced binlog checkpoint persistence.
 pub struct MysqlCdcProcessor {
     engines: Vec<Arc<TalonEngine>>,
-    mappings: FxHashMap<String, (TableMapping, usize)>,
+    mappings: FxHashMap<String, (Arc<RowReader>, usize)>,
     mapping_list: Vec<TableMapping>,
     /// External column lists (`schema.table` -> ordered column names) populated from `INFORMATION_SCHEMA`.
     table_columns: FxHashMap<String, Vec<String>>,
@@ -177,7 +153,8 @@ impl MysqlCdcProcessor {
             if let Some(ref cols) = m.columns {
                 table_columns.insert(key.clone(), cols.clone());
             }
-            map.insert(key, (m.clone(), engine_idx));
+            let reader = Arc::new(RowReader::for_table(&m, &engines[engine_idx])?);
+            map.insert(key, (reader, engine_idx));
             mapping_list.push(m);
         }
         let checkpoint = if let Some(ref p) = checkpoint_path {
@@ -234,6 +211,15 @@ impl MysqlCdcProcessor {
     pub fn engine_for_table(&self, schema: &str, table: &str) -> Option<&Arc<TalonEngine>> {
         let key = format!("{schema}.{table}");
         self.mappings.get(&key).map(|(_, idx)| &self.engines[*idx])
+    }
+
+    pub(crate) fn reader_for_table(&self, schema: &str, table: &str) -> Option<Arc<RowReader>> {
+        self.mappings.get(&format!("{schema}.{table}")).map(|(r, _)| Arc::clone(r))
+    }
+
+    /// Column names of a table, once read from the server or given in its mapping.
+    pub(crate) fn columns_of(&self, schema: &str, table: &str) -> Option<&[String]> {
+        self.table_columns.get(&format!("{schema}.{table}")).map(Vec::as_slice)
     }
 
     pub fn engines(&self) -> &[Arc<TalonEngine>] {
@@ -450,7 +436,7 @@ impl MysqlCdcProcessor {
         // Always drop any stale resolution for a reused table_id before checking mappings.
         self.resolved.remove(&tm.table_id);
         let key = format!("{}.{}", tm.schema, tm.table);
-        let Some((map, engine_idx)) = self.mappings.get(&key) else {
+        let Some((reader, engine_idx)) = self.mappings.get(&key) else {
             return Ok(());
         };
         let engine_idx = *engine_idx;
@@ -476,46 +462,17 @@ impl MysqlCdcProcessor {
                 ),
             ));
         };
-        let find = |col: &str| cols_slice.iter().position(|c| c.eq_ignore_ascii_case(col));
-        let id = find(&map.id_col).ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("table {key} is missing mapped id_col '{}'", map.id_col),
-            )
-        })?;
-        let title = find(&map.title_col).ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("table {key} is missing mapped title_col '{}'", map.title_col),
-            )
-        })?;
-        let resolve_opt = |opt: &Option<String>, label: &str| -> io::Result<Option<usize>> {
-            let Some(col) = opt.as_deref() else {
-                return Ok(None);
-            };
-            find(col).map(Some).ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("table {key} is missing mapped {label} '{col}'"),
-                )
+        let have: Vec<Column> = cols_slice
+            .iter()
+            .enumerate()
+            .map(|(i, name)| Column {
+                name: name.clone(),
+                kind: tm.column_types.get(i).map_or(ColumnKind::Text, |t| mysql_kind(*t)),
             })
-        };
-        self.resolved.insert(
-            tm.table_id,
-            ResolvedTable {
-                engine_idx,
-                id,
-                title,
-                code: resolve_opt(&map.code_col, "code_col")?,
-                body: resolve_opt(&map.body_col, "body_col")?,
-                tenant_id: resolve_opt(&map.tenant_id_col, "tenant_id_col")?,
-                category: resolve_opt(&map.category_col, "category_col")?,
-                status: resolve_opt(&map.status_col, "status_col")?,
-                year: resolve_opt(&map.year_col, "year_col")?,
-                soft_delete: resolve_opt(&map.soft_delete_col, "soft_delete_col")?,
-                soft_delete_value: map.soft_delete_value.clone().unwrap_or_else(|| "1".to_owned()),
-            },
-        );
+            .collect();
+        let layout = reader.layout(&format!("table {key}"), &have, true)?;
+        self.resolved
+            .insert(tm.table_id, ResolvedTable { engine_idx, reader: Arc::clone(reader), layout });
         Ok(())
     }
 
@@ -592,13 +549,8 @@ impl MysqlCdcProcessor {
     }
 
     fn check_soft_delete(&self, table_id: u64, row: &[RowValue]) -> Option<(usize, bool)> {
-        let rel = self.resolved.get(&table_id)?;
-        let is_del = rel.soft_delete.is_some_and(|idx| {
-            row.get(idx)
-                .and_then(RowValue::as_text)
-                .is_some_and(|v| v.as_ref() == rel.soft_delete_value)
-        });
-        Some((rel.engine_idx, is_del))
+        let t = self.resolved.get(&table_id)?;
+        Some((t.engine_idx, t.reader.is_deleted(&t.layout, |i| cell(row, i))))
     }
 
     fn extract_engine_and_id(
@@ -606,52 +558,22 @@ impl MysqlCdcProcessor {
         table_id: u64,
         row: &[RowValue],
     ) -> io::Result<Option<(usize, u64)>> {
-        let Some(rel) = self.resolved.get(&table_id) else {
+        let Some(t) = self.resolved.get(&table_id) else {
             return Ok(None);
         };
-        let id = row.get(rel.id).and_then(RowValue::as_u64).ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("non-integer or missing id column at index {}", rel.id),
-            )
-        })?;
-        Ok(Some((rel.engine_idx, id)))
+        t.reader.read_id(&t.layout, |i| cell(row, i)).map(|id| Some((t.engine_idx, id)))
     }
 
     fn row_to_doc(&self, table_id: u64, row: &[RowValue]) -> io::Result<Option<DocInput>> {
-        let Some(rel) = self.resolved.get(&table_id) else {
+        let Some(t) = self.resolved.get(&table_id) else {
             return Ok(None);
         };
-        let id = row.get(rel.id).and_then(RowValue::as_u64).ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("non-integer or missing id column at index {}", rel.id),
-            )
-        })?;
-        let text_at = |idx: usize| -> String {
-            row.get(idx)
-                .and_then(RowValue::as_text)
-                .map_or_else(String::new, std::borrow::Cow::into_owned)
-        };
-        let opt_text = |opt: Option<usize>| -> String { opt.map_or_else(String::new, text_at) };
-        let opt_u32 = |opt: Option<usize>| -> u32 {
-            opt.and_then(|idx| row.get(idx).and_then(RowValue::as_u32)).unwrap_or(0)
-        };
-        Ok(Some(DocInput {
-            id,
-            title: text_at(rel.title),
-            code: opt_text(rel.code),
-            body: opt_text(rel.body),
-            tenant_id: opt_u32(rel.tenant_id),
-            category: opt_text(rel.category),
-            status: opt_text(rel.status),
-            year: opt_u32(rel.year),
-            ..DocInput::default()
-        }))
+        t.reader.read_doc(&t.layout, |i| cell(row, i)).map(Some)
     }
 }
 
-fn write_checkpoint_atomic(path: &Path, ckpt: &BinlogCheckpoint) -> io::Result<()> {
+/// Saves a checkpoint so that a stream resumes from it.
+pub fn write_checkpoint_atomic(path: &Path, ckpt: &BinlogCheckpoint) -> io::Result<()> {
     let mut json = serde_json::to_vec_pretty(ckpt)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     json.push(b'\n');
@@ -667,6 +589,7 @@ mod tests {
         MYSQL_TYPE_VARCHAR,
     };
     use talonsearch_core::parser::parse_query;
+    use talonsearch_core::schema::IndexSchema;
 
     fn make_frame(
         event_type: u8,
@@ -847,8 +770,8 @@ mod tests {
         let make_map = |table: &str, dir: &str| TableMapping {
             schema: "app".into(),
             table: table.into(),
-            id_col: "id".into(),
-            title_col: "title".into(),
+            id_col: Some("id".into()),
+            title_col: Some("title".into()),
             code_col: None,
             body_col: Some("body".into()),
             tenant_id_col: Some("tenant_id".into()),

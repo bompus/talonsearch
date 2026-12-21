@@ -147,6 +147,6 @@ fn main() -> std::io::Result<()> {
         cors_origin,
         allow_local_import,
         read_only_live,
-        read_only_indexes: Vec::new(),
+        managed: Vec::new(),
     })
 }

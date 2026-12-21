@@ -1,6 +1,10 @@
 //! Shared TLS, URL parsing, atomic checkpoint persistence, and multi-table `TalonEngine`
 //! bootstrap helpers used by both `talonsearch-pg-cdc` and `talonsearch-mysql-cdc`.
 
+pub mod rows;
+
+pub use crate::rows::{Column, ColumnKind, RowLayout, RowReader, TableMapping};
+
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{ClientConfig, DigitallySignedStruct, RootCertStore, SignatureScheme};

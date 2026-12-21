@@ -1,0 +1,26 @@
+[package]
+name = "talonsearch-cli"
+description = "The talonsearch command: build, sync and serve indexes from one talonsearch.json"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[[bin]]
+name = "talonsearch"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+mimalloc.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+talonsearch-cdc-common = { path = "../talonsearch-cdc-common" }
+talonsearch-core = { path = "../talonsearch-core" }
+talonsearch-mysql-cdc = { path = "../talonsearch-mysql-cdc" }
+talonsearch-pg-cdc = { path = "../talonsearch-pg-cdc" }
+talonsearchd = { path = "../talonsearchd" }

@@ -3,16 +3,17 @@
 //! `INFORMATION_SCHEMA` column introspection, consistent-snapshot `SELECT` backfill, and
 //! `COM_REGISTER_SLAVE` + `COM_BINLOG_DUMP` row-based CDC streaming.
 
-use crate::{BinlogCheckpoint, MysqlCdcProcessor, TableMapping};
+use crate::{mysql_kind, BinlogCheckpoint, MysqlCdcProcessor, TableMapping};
 use ring::digest;
 use rustls::pki_types::ServerName;
 use rustls::{ClientConnection, StreamOwned};
+use std::borrow::Cow;
 use std::io::{self, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
-use talonsearch_cdc_common::{build_tls_config, parse_db_url};
+use talonsearch_cdc_common::{build_tls_config, parse_db_url, Column, ColumnKind, RowLayout};
 pub use talonsearch_cdc_common::{ParsedDbUrl as ParsedMysqlUrl, SslMode};
 use talonsearch_core::doc::DocInput;
 
@@ -485,9 +486,9 @@ impl MysqlConn {
 
     /// Executes a `COM_QUERY` text-protocol SELECT/SHOW and streams each row to `on_row`
     /// without materializing the full result set in memory.
-    fn query_text_stream<F>(&mut self, sql: &str, mut on_row: F) -> io::Result<Vec<String>>
+    fn query_text_stream<F>(&mut self, sql: &str, mut on_row: F) -> io::Result<Vec<Column>>
     where
-        F: FnMut(Vec<Option<String>>) -> io::Result<()>,
+        F: FnMut(&[Column], Vec<Option<String>>) -> io::Result<()>,
     {
         let mut payload = Vec::with_capacity(1 + sql.len());
         payload.push(COM_QUERY);
@@ -509,7 +510,7 @@ impl MysqlConn {
         let mut cols = Vec::with_capacity(col_count);
         for _ in 0..col_count {
             let (col_pkt, _) = self.read_packet()?;
-            cols.push(parse_column_def_name(&col_pkt)?);
+            cols.push(parse_column_def(&col_pkt)?);
         }
         if !self.deprecate_eof {
             let (eof, _) = self.read_packet()?;
@@ -529,7 +530,7 @@ impl MysqlConn {
             if rpkt[0] == 0xFE && rpkt.len() < 9 {
                 break;
             }
-            on_row(parse_text_row(&rpkt, col_count)?)?;
+            on_row(&cols, parse_text_row(&rpkt, col_count)?)?;
         }
         Ok(cols)
     }
@@ -538,11 +539,11 @@ impl MysqlConn {
     #[expect(clippy::type_complexity, reason = "returns column headers and nullable text cells")]
     fn query_text(&mut self, sql: &str) -> io::Result<(Vec<String>, Vec<Vec<Option<String>>>)> {
         let mut rows = Vec::new();
-        let cols = self.query_text_stream(sql, |row| {
+        let cols = self.query_text_stream(sql, |_, row| {
             rows.push(row);
             Ok(())
         })?;
-        Ok((cols, rows))
+        Ok((cols.into_iter().map(|c| c.name).collect(), rows))
     }
 
     fn verify_binlog_settings(&mut self) -> io::Result<()> {
@@ -646,7 +647,7 @@ fn read_lenenc_slice(buf: &[u8]) -> io::Result<(u64, usize)> {
     }
 }
 
-fn parse_column_def_name(pkt: &[u8]) -> io::Result<String> {
+fn parse_column_def(pkt: &[u8]) -> io::Result<Column> {
     // ColumnDefinition41: catalog, schema, table, org_table, name (5th lenenc string).
     let mut pos = 0usize;
     let mut name = String::new();
@@ -662,7 +663,10 @@ fn parse_column_def_name(pkt: &[u8]) -> io::Result<String> {
         }
         pos += len;
     }
-    Ok(name)
+    // org_name (lenenc), then 0x0c, charset (2), length (4) and the type byte.
+    let (len, consumed) = read_lenenc_slice(&pkt[pos..])?;
+    let type_byte = pkt.get(pos + consumed + len as usize + 7).copied().unwrap_or(253);
+    Ok(Column { name, kind: mysql_kind(type_byte) })
 }
 
 fn parse_text_row(pkt: &[u8], col_count: usize) -> io::Result<Vec<Option<String>>> {
@@ -757,6 +761,32 @@ fn parse_enum_labels(column_type: &str) -> Option<Vec<String>> {
     (!labels.is_empty()).then_some(labels)
 }
 
+/// The server's current binlog position.
+pub fn current_position(cfg: &MysqlReplConfig) -> io::Result<BinlogCheckpoint> {
+    MysqlConn::connect(cfg)?.show_master_status()
+}
+
+/// Quotes any identifier for use in SQL.
+pub fn quote_mysql_ident(name: &str) -> String {
+    format!("`{}`", name.replace('`', "``"))
+}
+
+/// Runs one SQL query and passes each row to `on_row` as it arrives.
+pub fn query_rows(
+    cfg: &MysqlReplConfig,
+    sql: &str,
+    on_row: impl FnMut(&[Column], Vec<Option<String>>) -> io::Result<()>,
+) -> io::Result<()> {
+    let mut conn = MysqlConn::connect(cfg)?;
+    // A query may think for longer than the replication read timeout before its first row.
+    match conn.reader.get_ref() {
+        Transport::Plain(s) => s.set_read_timeout(None)?,
+        Transport::Tls(s) => s.get_ref().set_read_timeout(None)?,
+        Transport::Closed => {}
+    }
+    conn.query_text_stream(sql, on_row).map(|_| ())
+}
+
 fn introspect_table_columns(
     conn: &mut MysqlConn,
     processor: &mut MysqlCdcProcessor,
@@ -807,30 +837,27 @@ fn run_consistent_backfill(
     for m in &mappings {
         validate_sql_ident(&m.schema, "schema")?;
         validate_sql_ident(&m.table, "table")?;
-        validate_sql_ident(&m.id_col, "id_col")?;
-        validate_sql_ident(&m.title_col, "title_col")?;
-        let mut select_cols = vec![format!("`{}`", m.id_col), format!("`{}`", m.title_col)];
-        let push_opt = |cols: &mut Vec<String>,
-                        opt: &Option<String>,
-                        label: &str|
-         -> io::Result<Option<usize>> {
-            if let Some(c) = opt.as_deref() {
-                validate_sql_ident(c, label)?;
-                let idx = cols.len();
-                cols.push(format!("`{c}`"));
-                Ok(Some(idx))
-            } else {
-                Ok(None)
-            }
-        };
-        let code_i = push_opt(&mut select_cols, &m.code_col, "code_col")?;
-        let body_i = push_opt(&mut select_cols, &m.body_col, "body_col")?;
-        let tenant_i = push_opt(&mut select_cols, &m.tenant_id_col, "tenant_id_col")?;
-        let cat_i = push_opt(&mut select_cols, &m.category_col, "category_col")?;
-        let status_i = push_opt(&mut select_cols, &m.status_col, "status_col")?;
-        let year_i = push_opt(&mut select_cols, &m.year_col, "year_col")?;
-        let soft_i = push_opt(&mut select_cols, &m.soft_delete_col, "soft_delete_col")?;
-        let soft_val = m.soft_delete_value.as_deref().unwrap_or("1");
+        let label = format!("{}.{}", m.schema, m.table);
+        let reader = processor.reader_for_table(&m.schema, &m.table).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("no mapping registered for {label}"),
+            )
+        })?;
+        let have: Vec<Column> = processor
+            .columns_of(&m.schema, &m.table)
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!(
+                        "cannot read the columns of {label}; check that it exists and is readable"
+                    ),
+                )
+            })?
+            .iter()
+            .map(|n| Column { name: n.clone(), kind: ColumnKind::Text })
+            .collect();
+        let select = reader.select_list(&label, &have, true)?;
 
         let where_sql = if let Some(ref expr) = m.backfill_where {
             validate_backfill_where(expr)?;
@@ -838,12 +865,9 @@ fn run_consistent_backfill(
         } else {
             String::new()
         };
-        let sql = format!(
-            "SELECT {} FROM `{}`.`{}`{where_sql}",
-            select_cols.join(", "),
-            m.schema,
-            m.table
-        );
+        let names: Vec<String> = select.iter().map(|c| quote_mysql_ident(&c.name)).collect();
+        let sql =
+            format!("SELECT {} FROM `{}`.`{}`{where_sql}", names.join(", "), m.schema, m.table);
         let target_eng = processor
             .engine_for_table(&m.schema, &m.table)
             .cloned()
@@ -851,39 +875,17 @@ fn run_consistent_backfill(
 
         let mut batch: Vec<DocInput> = Vec::with_capacity(BACKFILL_SEGMENT_BATCH);
         let mut backfilled_here: u64 = 0;
-        let _ = conn.query_text_stream(&sql, |row| {
-            if let Some(si) = soft_i {
-                if row.get(si).and_then(|o| o.as_deref()) == Some(soft_val) {
-                    return Ok(());
-                }
-            }
-            let Some(id) =
-                row.first().and_then(|o| o.as_deref()).and_then(|s| s.parse::<u64>().ok())
-            else {
+        let mut layout: Option<RowLayout> = None;
+        let _ = conn.query_text_stream(&sql, |cols, row| {
+            let layout = match &layout {
+                Some(l) => l,
+                None => layout.insert(reader.layout(&label, cols, true)?),
+            };
+            let cell = |i: usize| row.get(i).and_then(|v| v.as_deref()).map(Cow::Borrowed);
+            if reader.is_deleted(layout, cell) {
                 return Ok(());
-            };
-            let cell = |opt_i: Option<usize>| -> String {
-                opt_i.and_then(|i| row.get(i)).and_then(Clone::clone).unwrap_or_default()
-            };
-            let cell_u32 = |opt_i: Option<usize>| -> u32 {
-                let s = cell(opt_i);
-                let t = s.trim();
-                t.parse::<u32>()
-                    .ok()
-                    .or_else(|| t.get(..4).and_then(|p| p.parse::<u32>().ok()))
-                    .unwrap_or(0)
-            };
-            batch.push(DocInput {
-                id,
-                title: row.get(1).and_then(Clone::clone).unwrap_or_default(),
-                code: cell(code_i),
-                body: cell(body_i),
-                tenant_id: cell_u32(tenant_i),
-                category: cell(cat_i),
-                status: cell(status_i),
-                year: cell_u32(year_i),
-                ..DocInput::default()
-            });
+            }
+            batch.push(reader.read_doc(layout, cell)?);
             backfilled_here += 1;
             if batch.len() >= BACKFILL_SEGMENT_BATCH {
                 target_eng.ingest_segment_from_docs(&batch, threads)?;
@@ -1262,8 +1264,8 @@ mod tests {
         let map = TableMapping {
             schema: "app".into(),
             table: "docs".into(),
-            id_col: "id".into(),
-            title_col: "title".into(),
+            id_col: Some("id".into()),
+            title_col: Some("title".into()),
             code_col: None,
             body_col: None,
             tenant_id_col: None,

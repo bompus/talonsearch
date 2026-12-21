@@ -487,6 +487,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "talonsearch-cli"
+version = "0.1.0"
+dependencies = [
+ "mimalloc",
+ "serde",
+ "serde_json",
+ "talonsearch-cdc-common",
+ "talonsearch-core",
+ "talonsearch-mysql-cdc",
+ "talonsearch-pg-cdc",
+ "talonsearchd",
+]
+
+[[package]]
 name = "talonsearch-core"
 version = "0.1.0"
 dependencies = [

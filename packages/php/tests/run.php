@@ -216,6 +216,7 @@ try {
 
     $http->createIndex('products', ['schema' => PRODUCTS]);
     exerciseMapped(fn(string $m, mixed ...$a): mixed => $http->{$m}('products', ...$a), 'HTTP');
+    $http->deleteIndex('products');
 
     // 2. Native ext-ffi live reader synced via state.shm + embedded standalone index
     if (extension_loaded('ffi')) {

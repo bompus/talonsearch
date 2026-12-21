@@ -3,68 +3,40 @@ pub mod wire;
 
 use crate::pgoutput::{decode_pgoutput, format_lsn, parse_lsn, PgOutputMsg, TupleValue};
 use rustc_hash::FxHashMap;
-use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use talonsearch_cdc_common::write_atomic_file;
+pub use talonsearch_cdc_common::TableMapping;
+use talonsearch_cdc_common::{Column, ColumnKind, RowLayout, RowReader};
 use talonsearch_core::doc::DocInput;
-use talonsearch_core::schema::IndexSchema;
 use talonsearch_core::TalonEngine;
 
-/// Column mapping from one PostgreSQL table (`schema.table`) to TalonSearch `DocInput` fields.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct TableMapping {
-    pub schema: String,
-    pub table: String,
-    pub id_col: String,
-    pub title_col: String,
-    #[serde(default)]
-    pub code_col: Option<String>,
-    #[serde(default)]
-    pub body_col: Option<String>,
-    #[serde(default)]
-    pub tenant_id_col: Option<String>,
-    #[serde(default)]
-    pub category_col: Option<String>,
-    #[serde(default)]
-    pub status_col: Option<String>,
-    #[serde(default)]
-    pub year_col: Option<String>,
-    /// Optional per-table index directory (relative to `--index-dir` or absolute) so independent
-    /// table primary keys never collide inside one TalonSearch index.
-    #[serde(default)]
-    pub index_dir: Option<String>,
-    /// Optional per-table `IndexSchema` used when creating a new per-table index directory.
-    #[serde(default)]
-    pub index_schema: Option<IndexSchema>,
-    /// Optional SQL predicate appended as `WHERE (<expr>)` to `COPY` backfill queries.
-    #[serde(default)]
-    pub backfill_where: Option<String>,
-    /// Optional soft-delete flag column: skipped on backfill/insert, emits `Delete` on update.
-    #[serde(default)]
-    pub soft_delete_col: Option<String>,
-    /// Column text value indicating a soft-deleted row (defaults to `"t"` for PG booleans).
-    #[serde(default)]
-    pub soft_delete_value: Option<String>,
-}
-
-/// Pre-resolved O(1) column indices and target engine index for a mapped PostgreSQL relation.
+/// A mapped relation: where its rows go and how to read them.
 #[derive(Debug, Clone)]
 struct ResolvedRelation {
     engine_idx: usize,
-    id: usize,
-    title: usize,
-    code: Option<usize>,
-    body: Option<usize>,
-    tenant_id: Option<usize>,
-    category: Option<usize>,
-    status: Option<usize>,
-    year: Option<usize>,
-    soft_delete: Option<usize>,
-    soft_delete_value: String,
+    reader: Arc<RowReader>,
+    layout: RowLayout,
+}
+
+/// JSON kind of a PostgreSQL type OID.
+pub const fn pg_kind(oid: u32) -> ColumnKind {
+    match oid {
+        16 => ColumnKind::Bool,
+        20 | 21 | 23 | 26 | 700 | 701 | 1700 => ColumnKind::Number,
+        114 | 3802 => ColumnKind::Json,
+        _ => ColumnKind::Text,
+    }
+}
+
+fn cell(tuple: &[TupleValue], i: usize) -> Option<Cow<'_, str>> {
+    match tuple.get(i) {
+        Some(TupleValue::Text(s)) => Some(Cow::Borrowed(s)),
+        _ => None,
+    }
 }
 
 #[derive(Debug, Default)]
@@ -93,7 +65,7 @@ struct PendingOp {
 /// handles soft-deletes, preserves unchanged TOAST columns, and atomically persists LSNs.
 pub struct CdcProcessor {
     engines: Vec<Arc<TalonEngine>>,
-    mappings: FxHashMap<String, (TableMapping, usize)>,
+    mappings: FxHashMap<String, (Arc<RowReader>, usize)>,
     mapping_list: Vec<TableMapping>,
     relations: FxHashMap<u32, ResolvedRelation>,
     checkpoint_path: Option<PathBuf>,
@@ -156,7 +128,8 @@ impl CdcProcessor {
                 engines.push(eng);
                 idx
             };
-            map.insert(format!("{}.{}", m.schema, m.table), (m.clone(), engine_idx));
+            let reader = Arc::new(RowReader::for_table(&m, &engines[engine_idx])?);
+            map.insert(format!("{}.{}", m.schema, m.table), (reader, engine_idx));
             mapping_list.push(m);
         }
         let last_lsn = if let Some(ref p) = checkpoint_path {
@@ -206,6 +179,10 @@ impl CdcProcessor {
     pub fn engine_for_table(&self, schema: &str, table: &str) -> Option<&Arc<TalonEngine>> {
         let key = format!("{schema}.{table}");
         self.mappings.get(&key).map(|(_, idx)| &self.engines[*idx])
+    }
+
+    pub(crate) fn reader_for_table(&self, schema: &str, table: &str) -> Option<Arc<RowReader>> {
+        self.mappings.get(&format!("{schema}.{table}")).map(|(r, _)| Arc::clone(r))
     }
 
     pub fn engines(&self) -> &[Arc<TalonEngine>] {
@@ -344,53 +321,18 @@ impl CdcProcessor {
             }
             PgOutputMsg::Relation { rel_id, namespace, name, columns, .. } => {
                 let key = format!("{namespace}.{name}");
-                if let Some((map, engine_idx)) = self.mappings.get(&key) {
-                    let engine_idx = *engine_idx;
-                    let find = |col: &str| columns.iter().position(|c| c.name == col);
-                    let id = find(&map.id_col).ok_or_else(|| {
-                        io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            format!("relation {key} is missing mapped id_col '{}'", map.id_col),
-                        )
-                    })?;
-                    let title = find(&map.title_col).ok_or_else(|| {
-                        io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            format!(
-                                "relation {key} is missing mapped title_col '{}'",
-                                map.title_col
-                            ),
-                        )
-                    })?;
-                    let resolve_opt =
-                        |opt: &Option<String>, label: &str| -> io::Result<Option<usize>> {
-                            let Some(col) = opt.as_deref() else {
-                                return Ok(None);
-                            };
-                            find(col).map(Some).ok_or_else(|| {
-                                io::Error::new(
-                                    io::ErrorKind::InvalidData,
-                                    format!("relation {key} is missing mapped {label} '{col}'"),
-                                )
-                            })
-                        };
+                if let Some((reader, engine_idx)) = self.mappings.get(&key) {
+                    let have: Vec<Column> = columns
+                        .iter()
+                        .map(|c| Column { name: c.name.clone(), kind: pg_kind(c.type_oid) })
+                        .collect();
+                    let layout = reader.layout(&format!("relation {key}"), &have, false)?;
                     self.relations.insert(
                         rel_id,
                         ResolvedRelation {
-                            engine_idx,
-                            id,
-                            title,
-                            code: resolve_opt(&map.code_col, "code_col")?,
-                            body: resolve_opt(&map.body_col, "body_col")?,
-                            tenant_id: resolve_opt(&map.tenant_id_col, "tenant_id_col")?,
-                            category: resolve_opt(&map.category_col, "category_col")?,
-                            status: resolve_opt(&map.status_col, "status_col")?,
-                            year: resolve_opt(&map.year_col, "year_col")?,
-                            soft_delete: resolve_opt(&map.soft_delete_col, "soft_delete_col")?,
-                            soft_delete_value: map
-                                .soft_delete_value
-                                .clone()
-                                .unwrap_or_else(|| "t".to_owned()),
+                            engine_idx: *engine_idx,
+                            reader: Arc::clone(reader),
+                            layout,
                         },
                     );
                 }
@@ -479,18 +421,7 @@ impl CdcProcessor {
         let Some(rel) = self.relations.get(&rel_id) else {
             return Ok(None);
         };
-        match tuple.get(rel.id) {
-            Some(TupleValue::Text(s)) => s.parse::<u64>().map(|id| Some((rel.engine_idx, id))).map_err(|_| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("mapped id_col value {s:?} is not an unsigned 64-bit integer (UUID/string PKs are not supported)"),
-                )
-            }),
-            other => Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("mapped id_col missing or non-text value ({other:?})"),
-            )),
-        }
+        rel.reader.read_id(&rel.layout, |i| cell(tuple, i)).map(|id| Some((rel.engine_idx, id)))
     }
 
     fn check_soft_delete(
@@ -505,20 +436,8 @@ impl CdcProcessor {
         let Some(rel) = self.relations.get(&rel_id) else {
             return Ok(None);
         };
-        let is_deleted = match rel.soft_delete {
-            None => false,
-            Some(sd_idx) => match tuple.get(sd_idx) {
-                Some(TupleValue::Text(s)) => s == &rel.soft_delete_value,
-                Some(TupleValue::UnchangedToast) => {
-                    matches!(
-                        old_tuple.and_then(|t| t.get(sd_idx)),
-                        Some(TupleValue::Text(s)) if s == &rel.soft_delete_value
-                    )
-                }
-                _ => false,
-            },
-        };
-        Ok(Some((engine_idx, id, is_deleted)))
+        let deleted = rel.reader.is_deleted(&rel.layout, |i| current_cell(tuple, old_tuple, i));
+        Ok(Some((engine_idx, id, deleted)))
     }
 
     fn lookup_existing_for_toast(&self, engine_idx: usize, id: u64) -> Option<DocInput> {
@@ -544,109 +463,39 @@ impl CdcProcessor {
         let Some((engine_idx, id)) = self.extract_engine_and_id(rel_id, tuple)? else {
             return Ok(None);
         };
-        let has_toast = tuple.iter().any(|v| matches!(v, TupleValue::UnchangedToast));
-        let prev_doc = if has_toast {
-            self.lookup_existing_for_toast(engine_idx, toast_lookup_id.unwrap_or(id))
-        } else {
-            None
+        // PostgreSQL omits large values that did not change, unless the old row was logged in full.
+        let unchanged = |i: usize| {
+            matches!(tuple.get(i), Some(TupleValue::UnchangedToast))
+                && !matches!(old_tuple.and_then(|t| t.get(i)), Some(TupleValue::Text(_)))
         };
-
-        let field_str = |idx: usize,
-                         col_name: &str,
-                         fallback: fn(&DocInput) -> &str|
-         -> io::Result<String> {
-            match tuple.get(idx) {
-                Some(TupleValue::Text(s)) => Ok(s.clone()),
-                Some(TupleValue::UnchangedToast) => {
-                    if let Some(Some(TupleValue::Text(old_s))) = old_tuple.map(|t| t.get(idx)) {
-                        Ok(old_s.clone())
-                    } else if let Some(ref prev) = prev_doc {
-                        Ok(fallback(prev).to_owned())
-                    } else {
-                        Err(io::Error::new(
-                                io::ErrorKind::InvalidData,
-                                format!(
-                                    "unchanged TOAST value in column '{col_name}' for doc id={id} cannot be recovered (doc not in index and old tuple absent; use REPLICA IDENTITY FULL or backfill first)"
-                                ),
-                            ))
-                    }
-                }
-                _ => Ok(String::new()),
-            }
-        };
-
-        let parse_opt_u32 = |opt_idx: Option<usize>, col_name: &str| -> io::Result<u32> {
-            let Some(i) = opt_idx else {
-                return Ok(0);
-            };
-            match tuple.get(i) {
-                None | Some(TupleValue::Null) => Ok(0),
-                Some(TupleValue::Text(s)) if s.is_empty() => Ok(0),
-                Some(TupleValue::Text(s)) => s.parse::<u32>().map_err(|_| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        format!("mapped {col_name} value {s:?} for doc id={id} is not a valid u32"),
-                    )
-                }),
-                Some(TupleValue::UnchangedToast) => {
-                    if let Some(Some(TupleValue::Text(old_s))) = old_tuple.map(|t| t.get(i)) {
-                        if old_s.is_empty() {
-                            return Ok(0);
-                        }
-                        old_s.parse::<u32>().map_err(|_| {
-                            io::Error::new(
-                                io::ErrorKind::InvalidData,
-                                format!(
-                                    "mapped {col_name} old value {old_s:?} for doc id={id} is not a valid u32"
-                                ),
-                            )
-                        })
-                    } else if let Some(ref prev) = prev_doc {
-                        Ok(if col_name == "tenant_id" { prev.tenant_id } else { prev.year })
-                    } else {
-                        Err(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            format!(
-                                "unchanged TOAST value in column '{col_name}' for doc id={id} cannot be recovered"
-                            ),
-                        ))
-                    }
-                }
-            }
-        };
-
-        let title = field_str(rel.title, "title", |d| &d.title)?;
-        let code = match rel.code {
-            Some(i) => field_str(i, "code", |d| &d.code)?,
-            None => String::new(),
-        };
-        let body = match rel.body {
-            Some(i) => field_str(i, "body", |d| &d.body)?,
-            None => String::new(),
-        };
-        let category = match rel.category {
-            Some(i) => field_str(i, "category", |d| &d.category)?,
-            None => String::new(),
-        };
-        let status = match rel.status {
-            Some(i) => field_str(i, "status", |d| &d.status)?,
-            None => String::new(),
-        };
-        let tenant_id = parse_opt_u32(rel.tenant_id, "tenant_id")?;
-        let year = parse_opt_u32(rel.year, "year")?;
-
-        Ok(Some(DocInput {
-            id,
-            tenant_id,
-            category,
-            status,
-            year,
-            code,
-            title,
-            body,
-            ..DocInput::default()
-        }))
+        let value = |i: usize| current_cell(tuple, old_tuple, i);
+        if !rel.reader.any_column(&rel.layout, unchanged) {
+            return rel.reader.read_doc(&rel.layout, value).map(Some);
+        }
+        let prev = self
+            .lookup_existing_for_toast(engine_idx, toast_lookup_id.unwrap_or(id))
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "doc id={id} has an unchanged TOAST value that cannot be recovered (doc not in index and old tuple absent; use REPLICA IDENTITY FULL or backfill first)"
+                    ),
+                )
+            })?;
+        rel.reader.read_partial(&rel.layout, value, unchanged, &prev).map(Some)
     }
+}
+
+/// A column's new value, or its logged old one when the new row marks it unchanged.
+fn current_cell<'a>(
+    tuple: &'a [TupleValue],
+    old_tuple: Option<&'a [TupleValue]>,
+    i: usize,
+) -> Option<Cow<'a, str>> {
+    if matches!(tuple.get(i), Some(TupleValue::UnchangedToast)) {
+        return old_tuple.and_then(|t| cell(t, i));
+    }
+    cell(tuple, i)
 }
 
 fn write_lsn_atomic(path: &Path, lsn: u64) -> io::Result<()> {
@@ -690,8 +539,8 @@ mod tests {
         let mapping = TableMapping {
             schema: "public".into(),
             table: "articles".into(),
-            id_col: "id".into(),
-            title_col: "title".into(),
+            id_col: Some("id".into()),
+            title_col: Some("title".into()),
             code_col: Some("slug".into()),
             body_col: Some("body".into()),
             tenant_id_col: Some("tenant_id".into()),
@@ -703,6 +552,7 @@ mod tests {
             backfill_where: None,
             soft_delete_col: None,
             soft_delete_value: None,
+            columns: None,
         };
 
         let mut proc =
@@ -895,8 +745,8 @@ mod tests {
         let pages_map = TableMapping {
             schema: "public".into(),
             table: "pages".into(),
-            id_col: "id".into(),
-            title_col: "title".into(),
+            id_col: Some("id".into()),
+            title_col: Some("title".into()),
             code_col: None,
             body_col: None,
             tenant_id_col: None,
@@ -908,12 +758,13 @@ mod tests {
             backfill_where: Some("del = false".into()),
             soft_delete_col: Some("del".into()),
             soft_delete_value: None,
+            columns: None,
         };
         let users_map = TableMapping {
             schema: "public".into(),
             table: "users".into(),
-            id_col: "id".into(),
-            title_col: "title".into(),
+            id_col: Some("id".into()),
+            title_col: Some("title".into()),
             code_col: None,
             body_col: None,
             tenant_id_col: None,
@@ -925,6 +776,7 @@ mod tests {
             backfill_where: Some("del = false".into()),
             soft_delete_col: Some("del".into()),
             soft_delete_value: Some("t".into()),
+            columns: None,
         };
 
         let mut proc = CdcProcessor::new_multi(

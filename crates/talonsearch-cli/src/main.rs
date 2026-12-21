@@ -1,0 +1,483 @@
+//! `talonsearch`: build, sync and serve indexes from one `talonsearch.json`.
+//!
+//! Results go to stdout as JSON. Progress and errors go to stderr.
+
+mod config;
+mod csv;
+mod db;
+mod init;
+
+use crate::config::{fail, Config, IndexConfig, Mode};
+use crate::db::{Database, LiveIndex};
+use serde_json::{json, Value};
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::sync::{mpsc, Arc};
+use std::thread;
+use talonsearch_core::{
+    default_threads, DocInput, DocMapper, Mapped, ParsedSearchRequest, SyncReport, TalonEngine,
+};
+use talonsearchd::ServerOptions;
+
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
+const HELP: &str = "\
+talonsearch: build, sync and serve search indexes from one talonsearch.json
+
+USAGE:
+  talonsearch <command> [options]
+
+COMMANDS:
+  init [table...]            Write a talonsearch.json, drafted from the database in --url or
+                             $DATABASE_URL when there is one
+  check [index...]           Check the config and show three rows from each source as they would
+                             be indexed. Writes nothing
+  import <index> <file>      Add documents from .jsonl, .json or .csv ('-' reads JSONL from stdin)
+  sync [index...]            Make indexes match their database source once
+  serve                      Create the indexes, keep sources in sync, and serve HTTP
+  search <index> <query>     Run one search and print the result
+
+OPTIONS:
+  --config <file>            Config file (default: ./talonsearch.json)
+  --url <url>                init: database to read tables from
+  --force                    init: replace an existing config file
+  --replace                  import: also delete documents the file does not contain
+  --rebuild                  sync: build a new index and swap it in, for changed settings
+  --allow-empty              sync, import --replace: accept a source with no rows
+  --limit <n>                search: number of results (default 10)
+  -V, --version              Print the version
+  -h, --help                 Print this help
+";
+
+#[derive(Default)]
+struct Args {
+    words: Vec<String>,
+    config: Option<PathBuf>,
+    url: Option<String>,
+    limit: Option<usize>,
+    force: bool,
+    replace: bool,
+    rebuild: bool,
+    allow_empty: bool,
+}
+
+fn parse_args() -> io::Result<Args> {
+    let mut out = Args::default();
+    let mut it = std::env::args().skip(1);
+    while let Some(raw) = it.next() {
+        if !raw.starts_with('-') || raw == "-" {
+            out.words.push(raw);
+            continue;
+        }
+        let (flag, inline) = match raw.split_once('=') {
+            Some((f, v)) => (f.to_owned(), Some(v.to_owned())),
+            None => (raw, None),
+        };
+        let mut value = || {
+            inline
+                .clone()
+                .or_else(|| it.next())
+                .ok_or_else(|| fail(format!("{flag} needs a value")))
+        };
+        match flag.as_str() {
+            "--config" => out.config = Some(PathBuf::from(value()?)),
+            "--url" => out.url = Some(value()?),
+            "--limit" => {
+                out.limit =
+                    Some(value()?.parse().map_err(|_| fail("--limit needs a whole number"))?);
+            }
+            "--force" => out.force = true,
+            "--replace" => out.replace = true,
+            "--rebuild" => out.rebuild = true,
+            "--allow-empty" => out.allow_empty = true,
+            "--version" | "-V" => out.words.insert(0, "version".to_owned()),
+            "--help" | "-h" => out.words.insert(0, "help".to_owned()),
+            other => return Err(fail(format!("unknown option {other}; see `talonsearch --help`"))),
+        }
+    }
+    Ok(out)
+}
+
+fn print_json(v: &Value) {
+    let mut out = io::stdout().lock();
+    let _ = serde_json::to_writer_pretty(&mut out, v);
+    let _ = writeln!(out);
+}
+
+fn main() -> ExitCode {
+    let run = || {
+        let args = parse_args()?;
+        let path = args.config.clone().unwrap_or_else(|| PathBuf::from("talonsearch.json"));
+        let rest = args.words.get(1..).unwrap_or(&[]);
+        match args.words.first().map(String::as_str) {
+            None | Some("help") => {
+                print!("{HELP}");
+                Ok(())
+            }
+            Some("version") => {
+                println!(
+                    "talonsearch {} ({})",
+                    talonsearch_core::VERSION,
+                    talonsearch_core::GIT_SHA
+                );
+                Ok(())
+            }
+            Some("init") => cmd_init(&args, &path, rest),
+            Some("check") => cmd_check(&Config::load(&path)?, rest),
+            Some("import") => cmd_import(&args, &Config::load(&path)?, rest),
+            Some("sync") => cmd_sync(&args, &Config::load(&path)?, rest),
+            Some("serve") => cmd_serve(&Config::load(&path)?),
+            Some("search") => cmd_search(&args, &Config::load(&path)?, rest),
+            Some(other) => {
+                Err(fail(format!("unknown command `{other}`; see `talonsearch --help`")))
+            }
+        }
+    };
+    match run() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("talonsearch: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn cmd_init(args: &Args, path: &Path, tables: &[String]) -> io::Result<()> {
+    if path.exists() && !args.force {
+        return Err(fail(format!("{} already exists; use --force to replace it", path.display())));
+    }
+    let url = args.url.clone().or_else(|| std::env::var("DATABASE_URL").ok());
+    let db = url.filter(|u| !u.is_empty()).map(|u| Database::connect_info(&u)).transpose()?;
+    if db.is_none() && !tables.is_empty() {
+        return Err(fail("naming tables needs --url or $DATABASE_URL"));
+    }
+    let draft = init::draft(db.as_ref(), tables)?;
+    let mut text = serde_json::to_string_pretty(&draft).map_err(io::Error::other)?;
+    text.push('\n');
+    fs::write(path, text)?;
+    let names: Vec<&String> =
+        draft["indexes"].as_object().into_iter().flat_map(|m| m.keys()).collect();
+    print_json(&json!({"config": path.display().to_string(), "indexes": names}));
+    eprintln!("Next: edit {}, then run `talonsearch check`", path.display());
+    Ok(())
+}
+
+/// The named indexes, or every index with a source when none is named.
+fn selected<'a>(cfg: &'a Config, names: &[String]) -> io::Result<Vec<&'a IndexConfig>> {
+    if names.is_empty() {
+        return Ok(cfg.indexes.iter().filter(|i| i.source.is_some()).collect());
+    }
+    names.iter().map(|n| cfg.index(n)).collect()
+}
+
+fn at(idx: &IndexConfig, e: &io::Error) -> io::Error {
+    io::Error::new(e.kind(), format!("index `{}`: {e}", idx.name))
+}
+
+fn cmd_check(cfg: &Config, names: &[String]) -> io::Result<()> {
+    let list: Vec<&IndexConfig> =
+        if names.is_empty() { cfg.indexes.iter().collect() } else { selected(cfg, names)? };
+    let mut out = Vec::with_capacity(list.len());
+    let mut failed = 0usize;
+    for idx in list {
+        let mapper = Arc::new(DocMapper::new(&idx.schema));
+        let Some(src) = &idx.source else {
+            out.push(json!({"index": idx.name, "source": null, "fields": mapper.known_fields()}));
+            continue;
+        };
+        let mode = match src.mode()? {
+            Mode::Live => "live".to_owned(),
+            Mode::Poll(d) => format!("every {}s", d.as_secs()),
+        };
+        let mut sample: Vec<DocInput> = Vec::new();
+        let read = src.resolved_url().and_then(|u| Database::connect_info(&u)).and_then(|db| {
+            db.read_docs(src, &mapper, Some(3), |d| {
+                sample.push(d);
+                Ok(())
+            })
+        });
+        let mut entry = json!({"index": idx.name, "source": src.describe(), "mode": mode});
+        match read {
+            Ok(()) => {
+                // Engine field names show where each column goes; `returned` is what a search gives.
+                entry["indexed"] = serde_json::to_value(&sample).map_err(io::Error::other)?;
+                let docs: Vec<Mapped<DocInput>> = sample
+                    .into_iter()
+                    .map(|inner| Mapped { mapper: Arc::clone(&mapper), inner })
+                    .collect();
+                entry["returned"] = serde_json::to_value(&docs).map_err(io::Error::other)?;
+            }
+            Err(e) => {
+                failed += 1;
+                entry["error"] = json!(e.to_string());
+            }
+        }
+        out.push(entry);
+    }
+    print_json(&json!({"ok": failed == 0, "indexes": out}));
+    if failed > 0 {
+        return Err(fail(format!("{failed} source(s) cannot be read; see `error` above")));
+    }
+    Ok(())
+}
+
+fn report_json(idx: &IndexConfig, r: SyncReport) -> Value {
+    json!({"index": idx.name, "written": r.written, "unchanged": r.unchanged, "deleted": r.deleted})
+}
+
+/// Feeds a file's documents to `on_batch` in batches.
+fn read_file(
+    file: &str,
+    mapper: &DocMapper,
+    mut on_batch: impl FnMut(Vec<DocInput>) -> io::Result<()>,
+) -> io::Result<()> {
+    const BATCH: usize = 50_000;
+    let ext = Path::new(file).extension().and_then(|e| e.to_str()).unwrap_or("");
+    let ext = ext.to_ascii_lowercase();
+    let open = || fs::File::open(file).map_err(|e| fail(format!("cannot read {file}: {e}")));
+    let mut batch: Vec<DocInput> = Vec::new();
+    let mut push = |d: Vec<DocInput>, flush: bool| {
+        batch.extend(d);
+        if batch.len() >= BATCH || (flush && !batch.is_empty()) {
+            return on_batch(std::mem::take(&mut batch));
+        }
+        Ok(())
+    };
+    match ext.as_str() {
+        "csv" => {
+            let mut rows = csv::Reader::new(BufReader::new(open()?));
+            let header = rows.next_row()?.ok_or_else(|| fail(format!("{file} is empty")))?;
+            while let Some(row) = rows.next_row()? {
+                let line = rows.line();
+                if row.len() != header.len() {
+                    return Err(fail(format!(
+                        "{file} line {line}: {} values for {} columns",
+                        row.len(),
+                        header.len()
+                    )));
+                }
+                let doc = mapper
+                    .read_text_row(
+                        header.iter().map(String::as_str),
+                        row.iter().map(|v| (!v.is_empty()).then_some(v.as_str())),
+                    )
+                    .map_err(|e| fail(format!("{file} line {line}: {e}")))?;
+                push(vec![doc], false)?;
+            }
+        }
+        "json" => {
+            let mut raw = Vec::new();
+            open()?.read_to_end(&mut raw)?;
+            push(mapper.parse_docs(&raw).map_err(|e| fail(format!("{file}: {e}")))?, false)?;
+        }
+        "jsonl" | "ndjson" | "" => {
+            let input: Box<dyn BufRead> = if file == "-" {
+                Box::new(BufReader::new(io::stdin()))
+            } else {
+                Box::new(BufReader::new(open()?))
+            };
+            for (i, line) in input.lines().enumerate() {
+                let line = line?;
+                if line.trim().is_empty() {
+                    continue;
+                }
+                let docs = mapper
+                    .parse_docs(line.as_bytes())
+                    .map_err(|e| fail(format!("{file} line {}: {e}", i + 1)))?;
+                push(docs, false)?;
+            }
+        }
+        other => {
+            return Err(fail(format!("cannot import .{other} files; use .jsonl, .json or .csv")))
+        }
+    }
+    push(Vec::new(), true)
+}
+
+fn cmd_import(args: &Args, cfg: &Config, words: &[String]) -> io::Result<()> {
+    let [name, file] = words else {
+        return Err(fail("usage: talonsearch import <index> <file>"));
+    };
+    let idx = cfg.index(name)?;
+    let eng = cfg.open(idx)?;
+    if args.replace {
+        let id = eng.sync_begin(talonsearch_core::FilterSpec::default())?;
+        read_file(file, eng.mapper(), |b| eng.sync_put(&id, b).map(|_| ()))?;
+        let r = eng.sync_commit(&id, args.allow_empty)?;
+        print_json(&report_json(idx, r));
+        return Ok(());
+    }
+    let mut n = 0usize;
+    read_file(file, eng.mapper(), |b| {
+        n += eng.upsert(b)?;
+        Ok(())
+    })?;
+    eng.sync_wal()?;
+    print_json(&json!({"index": idx.name, "written": n}));
+    Ok(())
+}
+
+fn cmd_sync(args: &Args, cfg: &Config, names: &[String]) -> io::Result<()> {
+    let list = selected(cfg, names)?;
+    if list.is_empty() {
+        return Err(fail("no index in the config has a `source`"));
+    }
+    let mut out = Vec::with_capacity(list.len());
+    for idx in list {
+        let src = idx
+            .source
+            .as_ref()
+            .ok_or_else(|| fail(format!("index `{}` has no `source` to sync from", idx.name)))?;
+        let db = Database::connect_info(&src.resolved_url()?)?;
+        let r = if args.rebuild {
+            rebuild(cfg, idx, |eng| db::sync_index(&db, src, eng, args.allow_empty))
+        } else {
+            cfg.open(idx).and_then(|eng| db::sync_index(&db, src, &eng, args.allow_empty))
+        };
+        out.push(report_json(idx, r.map_err(|e| at(idx, &e))?));
+    }
+    print_json(&json!({"indexes": out}));
+    Ok(())
+}
+
+/// Builds a new index beside the old one and swaps it in only when it is complete.
+fn rebuild(
+    cfg: &Config,
+    idx: &IndexConfig,
+    fill: impl FnOnce(&TalonEngine) -> io::Result<SyncReport>,
+) -> io::Result<SyncReport> {
+    let dir = cfg.dir_of(idx);
+    // Hold the old index open so that no server is writing to it while it is replaced.
+    let old =
+        if dir.join("manifest.json").exists() { Some(TalonEngine::open(&dir)?) } else { None };
+    let next = cfg.data_dir.join(format!(".{}.rebuild", idx.name));
+    let prev = cfg.data_dir.join(format!(".{}.previous", idx.name));
+    for d in [&next, &prev] {
+        if d.exists() {
+            fs::remove_dir_all(d)?;
+        }
+    }
+    let eng = TalonEngine::create_empty(&next, idx.schema.clone())?;
+    let report = fill(&eng).inspect_err(|_| {
+        let _ = fs::remove_dir_all(&next);
+    })?;
+    eng.compact(default_threads())?;
+    drop(eng);
+    drop(old);
+    if dir.exists() {
+        fs::rename(&dir, &prev)?;
+    }
+    if let Err(e) = fs::rename(&next, &dir) {
+        let _ = fs::rename(&prev, &dir);
+        return Err(e);
+    }
+    if prev.exists() {
+        fs::remove_dir_all(&prev)?;
+    }
+    Ok(report)
+}
+
+fn cmd_search(args: &Args, cfg: &Config, words: &[String]) -> io::Result<()> {
+    let [name, query] = words else {
+        return Err(fail("usage: talonsearch search <index> <query>"));
+    };
+    let idx = cfg.index(name)?;
+    let dir = cfg.dir_of(idx);
+    if !dir.join("manifest.json").exists() {
+        return Err(fail(format!(
+            "index `{name}` has not been built; run `talonsearch sync` or `import`"
+        )));
+    }
+    // A live reader works whether or not a server has the index open.
+    let eng = TalonEngine::open_read_only_live(&dir)?;
+    let req = ParsedSearchRequest {
+        query: eng.mapper().rewrite_query(query).into_owned(),
+        limit: args.limit.unwrap_or(10),
+        include_docs: true,
+        need_exact_total: true,
+        ..ParsedSearchRequest::default()
+    };
+    let inner = eng.search(&req.into_search_request());
+    let out = Mapped { mapper: Arc::clone(eng.mapper()), inner };
+    print_json(&serde_json::to_value(&out).map_err(io::Error::other)?);
+    Ok(())
+}
+
+fn cmd_serve(cfg: &Config) -> io::Result<()> {
+    fs::create_dir_all(&cfg.data_dir)?;
+    let mut managed: Vec<(String, Arc<TalonEngine>)> = Vec::new();
+    let mut live: BTreeMap<String, Vec<LiveIndex>> = BTreeMap::new();
+    let mut polled = Vec::new();
+    for idx in &cfg.indexes {
+        let eng = cfg.open(idx)?;
+        let Some(src) = &idx.source else {
+            drop(eng); // The server opens it again as an ordinary writable index.
+            continue;
+        };
+        let eng = Arc::new(eng);
+        managed.push((idx.name.clone(), Arc::clone(&eng)));
+        let item = LiveIndex { name: idx.name.clone(), source: src.clone(), engine: eng };
+        match (db::group_key(src).map_err(|e| at(idx, &e))?, src.mode()?) {
+            (Some(key), _) => live.entry(key).or_default().push(item),
+            (None, Mode::Poll(every)) => {
+                let db = Database::connect_info(&src.resolved_url()?).map_err(|e| at(idx, &e))?;
+                polled.push((item, db, every));
+            }
+            (None, Mode::Live) => {}
+        }
+    }
+
+    // Any source thread that cannot continue ends the process, so stale results are never served
+    // quietly. A supervisor can then restart it.
+    let (stop, stopped) = mpsc::channel::<io::Error>();
+    for group in live.into_values() {
+        let db = Database::connect_info(&group[0].source.resolved_url()?)?;
+        let dir = cfg.data_dir.clone();
+        let stop = stop.clone();
+        thread::spawn(move || {
+            let names: Vec<String> = group.iter().map(|l| l.name.clone()).collect();
+            let names = names.join(", ");
+            let res = db::follow(db, &group, &dir, || {
+                eprintln!("talonsearch: following changes for {names}");
+            });
+            let e = res.err().unwrap_or_else(|| io::Error::other("the change stream ended"));
+            let _ = stop.send(io::Error::new(e.kind(), format!("live sync for {names}: {e}")));
+        });
+    }
+    for (item, db, every) in polled {
+        thread::spawn(move || loop {
+            match db::sync_index(&db, &item.source, &item.engine, false) {
+                Ok(r) if r.written + r.deleted > 0 => eprintln!(
+                    "talonsearch: `{}` synced: {} written, {} unchanged, {} deleted",
+                    item.name, r.written, r.unchanged, r.deleted
+                ),
+                Ok(_) => {}
+                // The last good copy stays in place and the next round tries again.
+                Err(e) => eprintln!(
+                    "talonsearch: `{}` could not sync: {e}; trying again in {}s",
+                    item.name,
+                    every.as_secs()
+                ),
+            }
+            thread::sleep(every);
+        });
+    }
+
+    let opts = ServerOptions {
+        data_dir: cfg.data_dir.clone(),
+        http_addr: cfg.http.clone(),
+        http_unix: cfg.http_unix.clone(),
+        cors_origin: cfg.cors_origin.clone(),
+        managed,
+        ..ServerOptions::default()
+    };
+    thread::spawn(move || {
+        let e = talonsearchd::serve(opts).err();
+        let _ = stop.send(e.unwrap_or_else(|| io::Error::other("the server stopped")));
+    });
+    Err(stopped.recv().unwrap_or_else(|_| io::Error::other("the server stopped")))
+}

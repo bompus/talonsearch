@@ -3,19 +3,20 @@
 //! `replication=database` logical streaming (`pgoutput` v1).
 
 use crate::pgoutput::{format_lsn, parse_lsn};
-use crate::{CdcProcessor, TableMapping};
+use crate::{pg_kind, CdcProcessor, TableMapping};
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
 use ring::{digest, hmac, pbkdf2};
 use rustls::pki_types::ServerName;
 use rustls::{ClientConnection, StreamOwned};
+use std::borrow::Cow;
 use std::io::{self, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::num::NonZeroU32;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use talonsearch_cdc_common::{build_tls_config, parse_db_url};
+use talonsearch_cdc_common::{build_tls_config, parse_db_url, Column};
 pub use talonsearch_cdc_common::{ParsedDbUrl as ParsedPgUrl, SslMode};
 use talonsearch_core::doc::DocInput;
 
@@ -87,6 +88,13 @@ struct PgStream(BufReader<PgTransport>);
 impl PgStream {
     fn new(transport: PgTransport) -> Self {
         Self(BufReader::with_capacity(64 * 1024, transport))
+    }
+
+    fn set_read_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
+        match self.0.get_ref() {
+            PgTransport::Plain(s) => s.set_read_timeout(timeout),
+            PgTransport::Tls(s) => s.get_ref().set_read_timeout(timeout),
+        }
     }
 }
 
@@ -621,52 +629,100 @@ fn validate_backfill_where(expr: &str) -> io::Result<()> {
     Ok(())
 }
 
-fn build_backfill_copy_sql(m: &TableMapping) -> io::Result<(String, bool)> {
+fn build_backfill_copy_sql(m: &TableMapping, select: &[Column]) -> io::Result<String> {
     validate_pg_ident(&m.schema, "schema")?;
     validate_pg_ident(&m.table, "table")?;
-    validate_pg_ident(&m.id_col, "id_col")?;
-    validate_pg_ident(&m.title_col, "title_col")?;
-
-    let mut select_exprs = vec![format!("\"{}\"", m.id_col), format!("\"{}\"", m.title_col)];
-    for (opt, label) in [
-        (&m.code_col, "code_col"),
-        (&m.body_col, "body_col"),
-        (&m.tenant_id_col, "tenant_id_col"),
-        (&m.category_col, "category_col"),
-        (&m.status_col, "status_col"),
-        (&m.year_col, "year_col"),
-    ] {
-        if let Some(col) = opt {
-            validate_pg_ident(col, label)?;
-            select_exprs.push(format!("\"{col}\""));
-        } else {
-            select_exprs.push("NULL".to_owned());
-        }
-    }
-
-    let has_soft_delete = if let Some(ref sd_col) = m.soft_delete_col {
-        validate_pg_ident(sd_col, "soft_delete_col")?;
-        select_exprs.push(format!("\"{sd_col}\""));
-        true
-    } else {
-        false
-    };
-
     let where_clause = if let Some(ref expr) = m.backfill_where {
         validate_backfill_where(expr)?;
         format!(" WHERE ({})", expr.trim())
     } else {
         String::new()
     };
-
-    let sql = format!(
+    let cols: Vec<String> = select.iter().map(|c| quote_pg_ident(&c.name)).collect();
+    Ok(format!(
         "COPY (SELECT {} FROM \"{}\".\"{}\"{}) TO STDOUT (FORMAT csv, HEADER false, NULL '\\N')",
-        select_exprs.join(", "),
+        cols.join(", "),
         m.schema,
         m.table,
         where_clause
+    ))
+}
+
+/// Quotes any identifier for use in SQL.
+pub fn quote_pg_ident(name: &str) -> String {
+    format!("\"{}\"", name.replace('"', "\"\""))
+}
+
+fn query_table_columns(stream: &mut PgStream, m: &TableMapping) -> io::Result<Vec<Column>> {
+    validate_pg_ident(&m.schema, "schema")?;
+    validate_pg_ident(&m.table, "table")?;
+    let sql = format!(
+        "SELECT attname, atttypid::int8 FROM pg_attribute WHERE attrelid = '\"{}\".\"{}\"'::regclass AND attnum > 0 AND NOT attisdropped ORDER BY attnum",
+        m.schema, m.table
     );
-    Ok((sql, has_soft_delete))
+    write_simple_query(stream, &sql)?;
+    let (rows, err) = wait_for_query_rows(stream)?;
+    if let Some((c, msg)) = err {
+        return Err(io::Error::other(format!("cannot read table columns ({c}): {msg}")));
+    }
+    Ok(rows
+        .into_iter()
+        .filter_map(|r| {
+            let mut it = r.into_iter();
+            let name = it.next()??;
+            let oid = it.next()??.parse().ok()?;
+            Some(Column { name, kind: pg_kind(oid) })
+        })
+        .collect())
+}
+
+/// Runs one SQL query and passes each row to `on_row` as it arrives.
+pub fn query_rows(
+    cfg: &PgReplConfig,
+    sql: &str,
+    mut on_row: impl FnMut(&[Column], Vec<Option<String>>) -> io::Result<()>,
+) -> io::Result<()> {
+    let mut stream = connect_pg(cfg, false)?;
+    // A query may think for longer than the replication read timeout before its first row.
+    stream.set_read_timeout(None)?;
+    write_simple_query(&mut stream, sql)?;
+    let mut cols: Vec<Column> = Vec::new();
+    loop {
+        let (tag, payload) = read_pg_frame(&mut stream)?;
+        match tag {
+            b'T' => cols = parse_row_description(&payload),
+            b'D' => {
+                if let Some(row) = parse_data_row(&payload) {
+                    on_row(&cols, row)?;
+                }
+            }
+            b'E' => {
+                let (code, msg) = parse_error_response(&payload);
+                return Err(io::Error::other(format!("query failed ({code}): {msg}")));
+            }
+            b'Z' => break,
+            _ => {}
+        }
+    }
+    let _ = stream.write_all(&[b'X', 0, 0, 0, 4]);
+    let _ = stream.flush();
+    Ok(())
+}
+
+fn parse_row_description(payload: &[u8]) -> Vec<Column> {
+    let mut out = Vec::new();
+    let mut rest = payload.get(2..).unwrap_or(&[]);
+    while let Some(end) = rest.iter().position(|&b| b == 0) {
+        // name, table OID (4), column number (2), type OID (4), size (2), modifier (4), format (2)
+        let Some(meta) = rest.get(end + 1..end + 19) else {
+            break;
+        };
+        let oid = u32::from_be_bytes([meta[6], meta[7], meta[8], meta[9]]);
+        let name = String::from_utf8_lossy(&rest[..end]).into_owned();
+        out.push(Column { name, kind: pg_kind(oid) });
+        rest = &rest[end + 19..];
+    }
+    out
 }
 
 fn build_create_slot_sql(slot: &str, failover: bool) -> String {
@@ -725,8 +781,14 @@ fn backfill_table(
     threads: usize,
     processor: &mut CdcProcessor,
 ) -> io::Result<u64> {
-    let (copy_sql, has_soft_delete) = build_backfill_copy_sql(m)?;
-    let sd_val = m.soft_delete_value.as_deref().unwrap_or("t");
+    let label = format!("{}.{}", m.schema, m.table);
+    let reader = processor.reader_for_table(&m.schema, &m.table).ok_or_else(|| {
+        io::Error::new(io::ErrorKind::InvalidInput, format!("no mapping registered for {label}"))
+    })?;
+    let have = query_table_columns(sql_stream, m)?;
+    let select = reader.select_list(&label, &have, false)?;
+    let layout = reader.layout(&label, &select, false)?;
+    let copy_sql = build_backfill_copy_sql(m, &select)?;
     let target_engine =
         Arc::clone(processor.engine_for_table(&m.schema, &m.table).ok_or_else(|| {
             io::Error::new(
@@ -760,73 +822,18 @@ fn backfill_table(
                 format!("COPY backfill row {row_num} contains invalid UTF-8: {e}"),
             )
         })?;
-        let mut cols = parse_pg_csv_row(line).into_iter();
-        let expected_cols = if has_soft_delete { 9 } else { 8 };
-        let next_s = |it: &mut std::vec::IntoIter<Option<String>>| -> io::Result<String> {
-            it.next()
-                .ok_or_else(|| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        format!(
-                            "COPY backfill row {row_num} has fewer than {expected_cols} columns"
-                        ),
-                    )
-                })
-                .map(Option::unwrap_or_default)
-        };
-        let id_str = next_s(&mut cols)?;
-        let id = id_str.parse::<u64>().map_err(|_| {
-            io::Error::new(
+        let row = parse_pg_csv_row(line);
+        if row.len() < select.len() {
+            return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                format!(
-                    "COPY backfill row {row_num} has non-u64 id {id_str:?} (UUID/string PKs are not supported)"
-                ),
-            )
-        })?;
-        let title = next_s(&mut cols)?;
-        let code = next_s(&mut cols)?;
-        let body = next_s(&mut cols)?;
-        let tenant_raw = next_s(&mut cols)?;
-        let tenant_id = if tenant_raw.is_empty() {
-            0
-        } else {
-            tenant_raw.parse::<u32>().map_err(|_| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("COPY backfill row {row_num} has invalid u32 tenant_id {tenant_raw:?}"),
-                )
-            })?
-        };
-        let category = next_s(&mut cols)?;
-        let status = next_s(&mut cols)?;
-        let year_raw = next_s(&mut cols)?;
-        let year = if year_raw.is_empty() {
-            0
-        } else {
-            year_raw.parse::<u32>().map_err(|_| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("COPY backfill row {row_num} has invalid u32 year {year_raw:?}"),
-                )
-            })?
-        };
-        if has_soft_delete {
-            let sd_raw = next_s(&mut cols)?;
-            if sd_raw == sd_val {
-                return Ok(());
-            }
+                format!("COPY backfill row {row_num} has fewer than {} columns", select.len()),
+            ));
         }
-        batch.push(DocInput {
-            id,
-            title,
-            code,
-            body,
-            tenant_id,
-            category,
-            status,
-            year,
-            ..DocInput::default()
-        });
+        let cell = |i: usize| row.get(i).and_then(|v| v.as_deref()).map(Cow::Borrowed);
+        if reader.is_deleted(&layout, cell) {
+            return Ok(());
+        }
+        batch.push(reader.read_doc(&layout, cell)?);
         if batch.len() >= BACKFILL_SEGMENT_BATCH {
             let n = batch.len() as u64;
             target_engine.ingest_segment_from_docs(batch, threads)?;
@@ -1172,8 +1179,8 @@ mod tests {
         let sample_map = TableMapping {
             schema: "public".into(),
             table: "pages".into(),
-            id_col: "id".into(),
-            title_col: "title".into(),
+            id_col: Some("id".into()),
+            title_col: Some("title".into()),
             code_col: Some("full_path".into()),
             body_col: None,
             tenant_id_col: None,
@@ -1185,9 +1192,12 @@ mod tests {
             backfill_where: Some("del = false".into()),
             soft_delete_col: Some("del".into()),
             soft_delete_value: Some("t".into()),
+            columns: None,
         };
-        let (copy_sql, has_sd) = build_backfill_copy_sql(&sample_map).unwrap();
-        assert!(has_sd);
+        let select = ["id", "ti\"tle", "del"]
+            .map(|n| Column { name: n.into(), kind: talonsearch_cdc_common::ColumnKind::Text });
+        let copy_sql = build_backfill_copy_sql(&sample_map, &select).unwrap();
+        assert!(copy_sql.contains("\"ti\"\"tle\""));
         assert!(copy_sql.contains("\"del\""));
         assert!(copy_sql.contains("WHERE (del = false)"));
         assert!(validate_backfill_where("del = false; DROP TABLE pages").is_err());

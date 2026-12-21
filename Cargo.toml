@@ -5,6 +5,7 @@ members = [
   "crates/talonsearch-ffi",
   "crates/talonsearchd",
   "crates/talonsearch-cdc-common",
+  "crates/talonsearch-cli",
   "crates/talonsearch-pg-cdc",
   "crates/talonsearch-mysql-cdc",
   "crates/talonsearch-sqlite",

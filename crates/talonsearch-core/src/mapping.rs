@@ -317,6 +317,24 @@ impl DocMapper {
         out
     }
 
+    /// Fields to read from a table: `(name, required)`. Names the schema mentions are required;
+    /// engine names it leaves out are read only when the table has them.
+    pub fn source_columns(&self) -> Vec<(String, bool)> {
+        let mut out: Vec<(String, bool)> = Vec::new();
+        let mentioned = self
+            .slots
+            .iter()
+            .flat_map(|m| m.sources.iter().map(|s| (s, m.mapped || m.slot == Slot::Id)))
+            .chain(self.stored.iter().map(|s| (s, true)));
+        for (name, required) in mentioned {
+            match out.iter_mut().find(|(n, _)| n == name) {
+                Some(have) => have.1 |= required,
+                None => out.push((name.clone(), required)),
+            }
+        }
+        out
+    }
+
     fn check_known(&self, doc: &Map<String, Value>) -> Result<(), String> {
         if self.unknown != UnknownFields::Error {
             return Ok(());
