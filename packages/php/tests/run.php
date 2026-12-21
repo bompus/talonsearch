@@ -84,6 +84,11 @@ try {
         TalonNativeIndex::version() === (($health['version'] ?? '') . '+' . ($health['git_sha'] ?? '')),
         'native version matches daemon health version+git_sha',
     );
+    $bi = TalonNativeIndex::buildInfo();
+    assertTrue(
+        $bi['version'] === ($health['version'] ?? '') && $bi['git_sha'] === ($health['git_sha'] ?? ''),
+        'native buildInfo matches daemon health',
+    );
     $http->createIndex('articles', [
         'schema' => [
             'stemmer' => 'english',
@@ -185,6 +190,11 @@ try {
 
             $infix = $live->search('@(title,code) *ueen*');
             assertTrue(($infix['hits'][0]['id'] ?? 0) === 2, 'FFI infix');
+
+            $infixOr = $live->search('*fami*|*ueen*');
+            assertTrue(count($infixOr['hits']) >= 2, 'FFI multi-term infix OR');
+            $infixAnd = $live->search('*fami* *leav*');
+            assertTrue(($infixAnd['hits'][0]['id'] ?? 0) === 1 && count($infixAnd['hits']) === 1, 'FFI multi-term infix AND');
 
             $http->deleteBatch('articles', [2, 3]);
             assertTrue($live->getDoc(2) === null && $live->getDoc(3) === null, 'FFI state.shm sees deleteBatch');

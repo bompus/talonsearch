@@ -98,8 +98,9 @@ export type QueryKind =
       highlight_body?: boolean;
     }
   | { kind: "phrase"; terms: string[]; slop?: number; highlight_body?: boolean }
-  | { kind: "prefix"; prefix: string; field_mask?: FieldMask }
+  | { kind: "prefix"; prefix: string; field_mask?: FieldMask; highlight_body?: boolean }
   | { kind: "infix"; needle: string; field_mask?: FieldMask }
+  | { kind: "infix_terms"; needles: string[]; require_all?: boolean; field_mask?: FieldMask }
   | { kind: "fuzzy"; term: string; max_dist?: number }
   | { kind: "match_all" };
 

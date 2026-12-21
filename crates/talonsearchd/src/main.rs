@@ -346,9 +346,10 @@ impl FlatSearchBody {
                 if self.highlight_body {
                     match &mut kind {
                         QueryKind::Terms { highlight_body, .. }
-                        | QueryKind::Phrase { highlight_body, .. } => *highlight_body = true,
-                        QueryKind::Prefix { .. }
-                        | QueryKind::Infix { .. }
+                        | QueryKind::Phrase { highlight_body, .. }
+                        | QueryKind::Prefix { highlight_body, .. } => *highlight_body = true,
+                        QueryKind::Infix { .. }
+                        | QueryKind::InfixTerms { .. }
                         | QueryKind::Fuzzy { .. }
                         | QueryKind::MatchAll => {}
                     }

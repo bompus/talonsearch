@@ -174,6 +174,13 @@ pub enum QueryKind {
         #[serde(default)]
         field_mask: FieldMask,
     },
+    InfixTerms {
+        needles: Vec<String>,
+        #[serde(default)]
+        require_all: bool,
+        #[serde(default)]
+        field_mask: FieldMask,
+    },
     Fuzzy {
         term: String,
         #[serde(default = "default_max_dist")]
@@ -349,7 +356,10 @@ impl ParsedSearchRequest {
                 | QueryKind::Prefix { highlight_body, .. } => {
                     *highlight_body = true;
                 }
-                QueryKind::Infix { .. } | QueryKind::Fuzzy { .. } | QueryKind::MatchAll => {}
+                QueryKind::Infix { .. }
+                | QueryKind::InfixTerms { .. }
+                | QueryKind::Fuzzy { .. }
+                | QueryKind::MatchAll => {}
             }
         }
         req

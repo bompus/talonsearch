@@ -767,15 +767,15 @@ pub(super) fn search_l1_terms_general(
     (out, total)
 }
 
-/// Strict AND across synonym groups: every group must match at least one of its stems.
-/// Supports all `FieldMask` variants, query-time `FieldWeights`, and custom `SortBy`.
-#[expect(clippy::too_many_arguments, reason = "synonym-group AND scorer")]
-pub(super) fn search_l1_synonym_and(
+/// Strict AND across pre-resolved `ScoredMeta` OR-groups (used by both synonym-AND and multi-term
+/// infix-AND): every group must match at least one of its terms, taking `max(score)` within each
+/// group and summing across groups. Processes the smallest-DF group first and progressively prunes
+/// subsequent groups to already-surviving candidate docs + their `[min_doc, max_doc]` range.
+#[expect(clippy::too_many_arguments, reason = "group-AND scorer supporting all filters and sorts")]
+pub(super) fn search_l1_groups_and(
     seg: &MmapSegment,
     bp: BitPacker4x,
-    groups: &[Vec<String>],
-    flat_stems: &[String],
-    global_idfs: &[f32],
+    groups: &[Vec<ScoredMeta>],
     field_mask: FieldMask,
     field_weights: Option<FieldWeights>,
     sort_by: SortBy,
@@ -785,32 +785,47 @@ pub(super) fn search_l1_synonym_and(
     limit: usize,
     facet_bm_out: Option<&mut Option<RoaringBitmap>>,
 ) -> (Vec<ScoredDoc>, u64) {
+    if groups.is_empty() || groups.iter().any(Vec::is_empty) {
+        return (Vec::new(), 0);
+    }
     let fw_sanitized = field_weights.map(FieldWeights::sanitized);
     let body_weight_zero = fw_sanitized.is_some_and(|fw| fw.body <= 0.0);
     let need_pos =
         fw_sanitized.is_some() || matches!(field_mask, FieldMask::Code | FieldMask::Body);
     let has_tombstones = !tombstones.is_empty();
-    let mut group_scores: Vec<FxHashMap<u32, f32>> = Vec::with_capacity(groups.len());
     let bounds = filter_doc_bounds(filter_bm, filter_range);
-    let hi_bound = bounds.map_or(u32::MAX, |(_, hi)| hi);
     let mut pos_cache = DecodedPosBlock::default();
     let mut pos_vec: Vec<u32> = Vec::with_capacity(16);
 
-    for g in groups {
-        let mut gmap: FxHashMap<u32, f32> = FxHashMap::default();
-        for st in g {
-            let Some((tid, meta)) = seg.dict.lookup_term(st) else {
-                continue;
-            };
-            let gidf = flat_stems
-                .iter()
-                .position(|s| s == st)
-                .map_or_else(|| idf(seg.meta.doc_count.max(1), meta.df), |i| global_idfs[i]);
-            let mut cursor = PostingCursor::new(
-                &seg.postings_mmap,
-                ScoredMeta::with_global_idf(tid, meta, gidf),
-            );
-            if let Some((lo, _)) = bounds {
+    // Order groups by total estimated DF ascending so the rarest group seeds `acc`.
+    let mut order: Vec<usize> = (0..groups.len()).collect();
+    order.sort_unstable_by_key(|&gi| groups[gi].iter().map(|m| u64::from(m.meta.df)).sum::<u64>());
+
+    let mut acc: FxHashMap<u32, f32> = FxHashMap::default();
+    let mut min_acc = u32::MAX;
+    let mut max_acc = 0u32;
+
+    for (step, &gi) in order.iter().enumerate() {
+        let lo_bound = if step == 0 {
+            bounds.map(|(lo, _)| lo)
+        } else {
+            Some(bounds.map_or(min_acc, |(lo, _)| lo.max(min_acc)))
+        };
+        let hi_bound = if step == 0 {
+            bounds.map_or(u32::MAX, |(_, hi)| hi)
+        } else {
+            bounds.map_or(max_acc, |(_, hi)| hi.min(max_acc))
+        };
+        let mut gmap: FxHashMap<u32, f32> = if step == 0 {
+            FxHashMap::default()
+        } else {
+            FxHashMap::with_capacity_and_hasher(acc.len().min(256), rustc_hash::FxBuildHasher)
+        };
+
+        for &sm in &groups[gi] {
+            let gidf = sm.term_idf;
+            let mut cursor = PostingCursor::new(&seg.postings_mmap, sm);
+            if let Some(lo) = lo_bound {
                 cursor.advance_to(bp, lo);
             }
             while !cursor.exhausted {
@@ -818,7 +833,12 @@ pub(super) fn search_l1_synonym_and(
                 if d > hi_bound {
                     break;
                 }
-                if doc_passes_filter(d, filter_bm, filter_range, has_tombstones, tombstones) {
+                let candidate_ok = if step == 0 {
+                    doc_passes_filter(d, filter_bm, filter_range, has_tombstones, tombstones)
+                } else {
+                    acc.contains_key(&d)
+                };
+                if candidate_ok {
                     let qtf = cursor.current_packed_tf(bp);
                     let quick_ok = match field_mask {
                         FieldMask::All | FieldMask::Body => true,
@@ -860,38 +880,47 @@ pub(super) fn search_l1_synonym_and(
                 cursor.next_doc(bp);
             }
         }
+
         if gmap.is_empty() {
             return (Vec::new(), 0);
         }
-        group_scores.push(gmap);
+        if step == 0 {
+            for &d in gmap.keys() {
+                min_acc = min_acc.min(d);
+                max_acc = max_acc.max(d);
+            }
+            acc = gmap;
+        } else {
+            min_acc = u32::MAX;
+            max_acc = 0;
+            acc.retain(|&d, total_sc| {
+                if let Some(&gsc) = gmap.get(&d) {
+                    *total_sc += gsc;
+                    min_acc = min_acc.min(d);
+                    max_acc = max_acc.max(d);
+                    true
+                } else {
+                    false
+                }
+            });
+            if acc.is_empty() {
+                return (Vec::new(), 0);
+            }
+        }
     }
 
-    group_scores.sort_unstable_by_key(FxHashMap::len);
     let mut heap: BinaryHeap<ScoredDoc> = BinaryHeap::with_capacity(limit + 1);
     let mut threshold = 0.0f32;
-    let mut total_hits = 0u64;
+    let total_hits = acc.len() as u64;
     let need_bm = sort_by != SortBy::Relevance || facet_bm_out.is_some();
     let mut facet_acc = need_bm.then(RoaringBitmap::new);
 
-    for (&d, &sc0) in &group_scores[0] {
-        let mut total_sc = sc0;
-        let mut ok = true;
-        for gm in &group_scores[1..] {
-            if let Some(&sc) = gm.get(&d) {
-                total_sc += sc;
-            } else {
-                ok = false;
-                break;
-            }
+    for (&d, &total_sc) in &acc {
+        if let Some(ref mut fbm) = facet_acc {
+            fbm.insert(d);
         }
-        if ok {
-            total_hits += 1;
-            if let Some(ref mut acc) = facet_acc {
-                acc.insert(d);
-            }
-            if sort_by == SortBy::Relevance {
-                push_top_k(&mut heap, &mut threshold, limit, d, total_sc, None, true);
-            }
+        if sort_by == SortBy::Relevance {
+            push_top_k(&mut heap, &mut threshold, limit, d, total_sc, None, true);
         }
     }
     let out = if sort_by == SortBy::Relevance {
@@ -903,6 +932,57 @@ pub(super) fn search_l1_synonym_and(
         *slot = Some(bm);
     }
     (out, total_hits)
+}
+
+/// Strict AND across synonym groups: every group must match at least one of its stems.
+/// Supports all `FieldMask` variants, query-time `FieldWeights`, and custom `SortBy`.
+#[expect(clippy::too_many_arguments, reason = "synonym-group AND scorer")]
+pub(super) fn search_l1_synonym_and(
+    seg: &MmapSegment,
+    bp: BitPacker4x,
+    groups: &[Vec<String>],
+    flat_stems: &[String],
+    global_idfs: &[f32],
+    field_mask: FieldMask,
+    field_weights: Option<FieldWeights>,
+    sort_by: SortBy,
+    filter_bm: Option<&RoaringBitmap>,
+    filter_range: Option<(u32, u32)>,
+    tombstones: &SegmentTombstones,
+    limit: usize,
+    facet_bm_out: Option<&mut Option<RoaringBitmap>>,
+) -> (Vec<ScoredDoc>, u64) {
+    let mut resolved_groups: Vec<Vec<ScoredMeta>> = Vec::with_capacity(groups.len());
+    for g in groups {
+        let mut gms = Vec::with_capacity(g.len());
+        for st in g {
+            let Some((tid, meta)) = seg.dict.lookup_term(st) else {
+                continue;
+            };
+            let gidf = flat_stems
+                .iter()
+                .position(|s| s == st)
+                .map_or_else(|| idf(seg.meta.doc_count.max(1), meta.df), |i| global_idfs[i]);
+            gms.push(ScoredMeta::with_global_idf(tid, meta, gidf));
+        }
+        if gms.is_empty() {
+            return (Vec::new(), 0);
+        }
+        resolved_groups.push(gms);
+    }
+    search_l1_groups_and(
+        seg,
+        bp,
+        &resolved_groups,
+        field_mask,
+        field_weights,
+        sort_by,
+        filter_bm,
+        filter_range,
+        tombstones,
+        limit,
+        facet_bm_out,
+    )
 }
 
 #[expect(clippy::too_many_arguments, reason = "internal query execution helper")]

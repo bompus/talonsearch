@@ -2700,4 +2700,118 @@ mod tests {
         drop(eng);
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn multi_term_infix_and_or_partial_substrings_and_field_masks() {
+        let dir = std::env::temp_dir().join(format!("talon_multi_infix_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+
+        let docs = vec![
+            DocInput {
+                id: 1,
+                title: "Acme Healthcare Group".into(),
+                code: "ACCT-1".into(),
+                body: "Admin contact Aaron Queen manages overtime policy".into(),
+                ..DocInput::default()
+            },
+            DocInput {
+                id: 2,
+                title: "Summit Health Partners".into(),
+                code: "ACCT-2".into(),
+                body: "Regional minimum wage schedule".into(),
+                ..DocInput::default()
+            },
+            DocInput {
+                id: 3,
+                title: "Northstar Care Services".into(),
+                code: "ACCT-3".into(),
+                body: "Aaron Smith handles benefits".into(),
+                ..DocInput::default()
+            },
+            DocInput {
+                id: 4,
+                title: "Apex Health Care Clinic".into(),
+                code: "HEALTHCARE-4".into(),
+                body: "Inactive archive entry".into(),
+                ..DocInput::default()
+            },
+        ];
+        let (eng, _) = TalonEngine::build_from_docs_with_schema(
+            &docs,
+            &dir,
+            IndexSchema {
+                stemmer: StemmerMode::None,
+                min_infix_len: Some(2),
+                ..IndexSchema::default()
+            },
+            1,
+        )
+        .unwrap();
+
+        // 1. Multi-term infix OR (`*overtime*|*wage*` and `*overtime* OR *wage*`)
+        for q_str in ["*overtime*|*wage*", "*overtime* | *wage*", "*overtime* OR *wage*"] {
+            let r = eng.search(&parse_query(q_str, 10));
+            let mut ids: Vec<u64> = r.hits.iter().map(|h| h.id).collect();
+            ids.sort_unstable();
+            assert_eq!(ids, vec![1, 2], "query `{q_str}` expected [1, 2], got {ids:?}");
+        }
+
+        // 2. Multi-term infix AND (`*health* *care*` and `*health* AND *care*`)
+        for q_str in ["*health* *care*", "*health* AND *care*"] {
+            let r = eng.search(&parse_query(q_str, 10));
+            let mut ids: Vec<u64> = r.hits.iter().map(|h| h.id).collect();
+            ids.sort_unstable();
+            assert_eq!(ids, vec![1, 4], "query `{q_str}` expected [1, 4], got {ids:?}");
+        }
+
+        // 3. Partial substrings (`*ealth* *car*` and `*aron* *ueen*`)
+        let r_partial = eng.search(&parse_query("*ealth* *car*", 10));
+        let mut partial_ids: Vec<u64> = r_partial.hits.iter().map(|h| h.id).collect();
+        partial_ids.sort_unstable();
+        assert_eq!(partial_ids, vec![1, 4]);
+
+        let r_name = eng.search(&parse_query("*aron* *ueen*", 10));
+        assert_eq!(r_name.hits.iter().map(|h| h.id).collect::<Vec<_>>(), vec![1]);
+
+        // 4. Field mask (`@title *ealth* *car*`, `@(title,code) *aron* *ueen*`)
+        let r_title = eng.search(&parse_query("@title *ealth* *car*", 10));
+        let mut title_ids: Vec<u64> = r_title.hits.iter().map(|h| h.id).collect();
+        title_ids.sort_unstable();
+        assert_eq!(title_ids, vec![1, 4]);
+        let r_tc_miss = eng.search(&parse_query("@(title,code) *aron* *ueen*", 10));
+        assert!(r_tc_miss.hits.is_empty(), "aaron/queen only appear in body");
+
+        // 5. Exclusion (`*health* *care* -inactive`)
+        let r_excl = eng.search(&parse_query("*health* *care* -inactive", 10));
+        assert_eq!(r_excl.hits.iter().map(|h| h.id).collect::<Vec<_>>(), vec![1]);
+
+        // 6. Live L0 upsert + multi-segment parity for both infix OR and infix AND
+        eng.upsert_live(DocInput {
+            id: 5,
+            title: "Bright Healthcare Clinic".into(),
+            code: "ACCT-5".into(),
+            body: "Live L0 overtime review".into(),
+            ..DocInput::default()
+        })
+        .unwrap();
+        let r_l0_and = eng.search(&parse_query("*ealth* *car*", 10));
+        let mut l0_and_ids: Vec<u64> = r_l0_and.hits.iter().map(|h| h.id).collect();
+        l0_and_ids.sort_unstable();
+        assert_eq!(l0_and_ids, vec![1, 4, 5]);
+
+        let r_l0_or = eng.search(&parse_query("*overtime*|*wage*", 10));
+        let mut l0_or_ids: Vec<u64> = r_l0_or.hits.iter().map(|h| h.id).collect();
+        l0_or_ids.sort_unstable();
+        assert_eq!(l0_or_ids, vec![1, 2, 5]);
+
+        // Flush L0 -> 2 segments and verify identical results across segments
+        eng.flush_l0(1).unwrap();
+        let r_multi_seg = eng.search(&parse_query("*ealth* *car*", 10));
+        let mut ms_ids: Vec<u64> = r_multi_seg.hits.iter().map(|h| h.id).collect();
+        ms_ids.sort_unstable();
+        assert_eq!(ms_ids, vec![1, 4, 5]);
+
+        drop(eng);
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

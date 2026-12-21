@@ -14,7 +14,8 @@ use self::filter::{
 };
 use self::phrase::search_l1_phrase_scored;
 use self::scorers::{
-    search_l1_match_all, search_l1_metas_scored, search_l1_synonym_and, search_l1_terms_general,
+    search_l1_groups_and, search_l1_match_all, search_l1_metas_scored, search_l1_synonym_and,
+    search_l1_terms_general,
 };
 use crate::analyzer::{
     highlight_phrase_exact_opts, highlight_prefix_snippet_opts, highlight_snippet_at_pos_opts,
@@ -703,6 +704,66 @@ pub fn execute_search_multi(
                 &mut total_hits,
                 &mut merged_facets,
             );
+            (Vec::new(), HighlightMode::Terms, false)
+        }
+
+        QueryKind::InfixTerms { needles, require_all, field_mask } => {
+            let lowered: Vec<String> = needles.iter().map(|n| n.to_lowercase()).collect();
+            if !lowered.is_empty() && (!*require_all || lowered.iter().all(|n| n.len() >= 2)) {
+                if !*require_all || lowered.len() == 1 {
+                    execute_expanded_multi(
+                        segments,
+                        tombstones,
+                        l0,
+                        bp,
+                        *field_mask,
+                        &req.filter,
+                        &exclude_stems,
+                        req.field_weights,
+                        req.sort_by,
+                        fetch_limit,
+                        total_corpus_docs,
+                        req.need_exact_total,
+                        req.need_facets,
+                        |seg| {
+                            let mut tids = Vec::new();
+                            for n in &lowered {
+                                tids.extend(resolve_infix_tids(seg, n, *field_mask));
+                            }
+                            tids.sort_unstable();
+                            tids.dedup();
+                            tids
+                        },
+                        |l0_ref, out| {
+                            for n in &lowered {
+                                l0_ref.collect_infix_stems(n, *field_mask, out);
+                            }
+                        },
+                        &mut all_hits,
+                        &mut total_hits,
+                        &mut merged_facets,
+                    );
+                } else {
+                    execute_infix_and_multi(
+                        segments,
+                        tombstones,
+                        l0,
+                        bp,
+                        &lowered,
+                        *field_mask,
+                        &req.filter,
+                        &exclude_stems,
+                        req.field_weights,
+                        req.sort_by,
+                        fetch_limit,
+                        total_corpus_docs,
+                        req.need_facets,
+                        &mut all_hits,
+                        &mut total_hits,
+                        &mut merged_facets,
+                    );
+                }
+            }
             (Vec::new(), HighlightMode::Terms, false)
         }
 
@@ -1469,6 +1530,233 @@ fn execute_expanded_multi<FSeg, FL0>(
             &l0_stems_vec,
             Some(&l0_global_idfs),
             false,
+            field_mask,
+            filter,
+            exclude_stems,
+            field_weights,
+            total_corpus_docs,
+            l0_lim,
+            l0_fc.as_mut(),
+        );
+        *total_hits += l0_total;
+        for (ext_id, score, yr) in l0_hits {
+            all_hits.push(InternalHit {
+                ext_id,
+                score,
+                seg_idx: usize::MAX,
+                internal_doc: 0,
+                body_pos: None,
+                sort_year: yr,
+            });
+        }
+        if let Some(fc) = l0_fc {
+            merge_into_opt_facets(merged_facets, fc);
+        }
+    }
+}
+
+/// Multi-segment + L0 strict AND across multiple infix needles (`*a* *b*` / `*a* AND *b*`),
+/// maintaining exact global IDF parity across segments and L0.
+#[expect(clippy::too_many_arguments, reason = "multi-segment infix-AND execution helper")]
+fn execute_infix_and_multi(
+    segments: &[Arc<MmapSegment>],
+    tombstones: &[SegmentTombstones],
+    l0: &L0Memtable,
+    bp: BitPacker4x,
+    needles: &[String],
+    field_mask: FieldMask,
+    filter: &FilterSpec,
+    exclude_stems: &[String],
+    field_weights: Option<FieldWeights>,
+    sort_by: SortBy,
+    fetch_limit: usize,
+    total_corpus_docs: u32,
+    need_facets: bool,
+    all_hits: &mut Vec<InternalHit>,
+    total_hits: &mut u64,
+    merged_facets: &mut Option<FacetCounts>,
+) {
+    let custom_sort = sort_by != SortBy::Relevance;
+    let need_sort_year = matches!(sort_by, SortBy::YearDesc | SortBy::YearAsc);
+    let single_clean = segments.len() == 1 && l0.is_empty();
+    let n = total_corpus_docs.max(1);
+
+    let mut l0_groups: Vec<Vec<String>> = Vec::new();
+    let mut l0_flat_stems: Vec<String> = Vec::new();
+    let mut l0_global_idfs: Vec<f32> = Vec::new();
+    let pre_resolved: Option<Vec<Vec<Vec<ScoredMeta>>>> = if single_clean {
+        None
+    } else {
+        let resolve_seg_groups = |seg: &MmapSegment| -> Vec<Vec<u32>> {
+            let mut groups = Vec::with_capacity(needles.len());
+            for needle in needles {
+                let tids = resolve_infix_tids(seg, needle, field_mask);
+                if tids.is_empty() {
+                    return Vec::new();
+                }
+                groups.push(tids);
+            }
+            groups
+        };
+        let per_seg_groups: Vec<Vec<Vec<u32>>> = if segments.len() >= PARALLEL_SEG_THRESHOLD {
+            segments.par_iter().map(|seg| resolve_seg_groups(seg)).collect()
+        } else {
+            segments.iter().map(|seg| resolve_seg_groups(seg)).collect()
+        };
+
+        let mut l0_stems_seen: FxHashSet<String> = FxHashSet::default();
+        if !l0.is_empty() {
+            let mut l0_possible = true;
+            for needle in needles {
+                let mut gset = FxHashSet::default();
+                l0.collect_infix_stems(needle, field_mask, &mut gset);
+                if gset.is_empty() {
+                    l0_possible = false;
+                    break;
+                }
+                let mut gvec: Vec<String> = gset.into_iter().collect();
+                gvec.sort_unstable();
+                for st in &gvec {
+                    l0_stems_seen.insert(st.clone());
+                }
+                l0_groups.push(gvec);
+            }
+            if !l0_possible {
+                l0_groups.clear();
+                l0_stems_seen.clear();
+            }
+        }
+
+        let mut global_df: FxHashMap<String, u32> = FxHashMap::default();
+        for (seg, seg_grps) in segments.iter().zip(&per_seg_groups) {
+            if seg_grps.is_empty() {
+                continue;
+            }
+            let mut seg_unique_tids: FxHashSet<u32> = FxHashSet::default();
+            for g in seg_grps {
+                seg_unique_tids.extend(g.iter().copied());
+            }
+            let mut sorted_tids: Vec<u32> = seg_unique_tids.into_iter().collect();
+            sorted_tids.sort_unstable();
+            let mut fc_cache = FrontCodedBlockCache::default();
+            for tid in sorted_tids {
+                let stem = fc_cache.get(&seg.dict.terms, tid);
+                if !global_df.contains_key(stem) {
+                    global_df.insert(stem.to_owned(), 0);
+                }
+            }
+        }
+        for st in l0_stems_seen {
+            global_df.entry(st.clone()).or_insert(0);
+            l0_flat_stems.push(st);
+        }
+        // Sum exact global DF across every segment and L0 so scores stay identical before and
+        // after compaction even when some segments match only a subset of the required needles.
+        for (stem, slot) in &mut global_df {
+            let mut gdf = l0.term_df(stem);
+            for seg in segments {
+                if let Some((_, m)) = seg.dict.lookup_term(stem) {
+                    gdf = gdf.saturating_add(m.df);
+                }
+            }
+            *slot = gdf;
+        }
+        if !l0_flat_stems.is_empty() {
+            l0_global_idfs = l0_flat_stems
+                .iter()
+                .map(|st| {
+                    let gdf = global_df.get(st).copied().unwrap_or(1).min(n).max(1);
+                    idf(n, gdf)
+                })
+                .collect();
+        }
+
+        let seg_metas: Vec<Vec<Vec<ScoredMeta>>> = segments
+            .iter()
+            .zip(&per_seg_groups)
+            .map(|(seg, seg_grps)| {
+                let mut fc_cache = FrontCodedBlockCache::default();
+                seg_grps
+                    .iter()
+                    .map(|tids| {
+                        tids.iter()
+                            .map(|&tid| {
+                                let m = seg.dict.term_metas[tid as usize];
+                                let stem = fc_cache.get(&seg.dict.terms, tid);
+                                let gdf =
+                                    global_df.get(stem).copied().unwrap_or(m.df).min(n).max(1);
+                                ScoredMeta::with_global_idf(tid, m, idf(n, gdf))
+                            })
+                            .collect()
+                    })
+                    .collect()
+            })
+            .collect();
+        Some(seg_metas)
+    };
+
+    run_segments_scored(
+        segments,
+        tombstones,
+        filter,
+        exclude_stems,
+        fetch_limit,
+        false,
+        need_facets,
+        need_sort_year,
+        true,
+        all_hits,
+        total_hits,
+        merged_facets,
+        |seg_idx, seg, ts, filter_bm, filter_range, _thr, facet_bm_out| {
+            let local_groups: Vec<Vec<ScoredMeta>>;
+            let groups: &[Vec<ScoredMeta>] = if let Some(ref pre) = pre_resolved {
+                &pre[seg_idx]
+            } else {
+                let mut built = Vec::with_capacity(needles.len());
+                for needle in needles {
+                    let tids = resolve_infix_tids(seg, needle, field_mask);
+                    if tids.is_empty() {
+                        return (Vec::new(), 0);
+                    }
+                    built.push(
+                        tids.into_iter()
+                            .map(|tid| {
+                                let m = seg.dict.term_metas[tid as usize];
+                                ScoredMeta::with_global_idf(tid, m, idf(n, m.df.max(1)))
+                            })
+                            .collect(),
+                    );
+                }
+                local_groups = built;
+                &local_groups
+            };
+            if groups.is_empty() {
+                return (Vec::new(), 0);
+            }
+            search_l1_groups_and(
+                seg,
+                bp,
+                groups,
+                field_mask,
+                field_weights,
+                sort_by,
+                filter_bm,
+                filter_range,
+                ts,
+                fetch_limit,
+                facet_bm_out,
+            )
+        },
+    );
+
+    if !l0.is_empty() && !l0_groups.is_empty() {
+        let mut l0_fc = need_facets.then(FacetCounts::default);
+        let l0_lim = if custom_sort { usize::MAX } else { fetch_limit };
+        let (l0_hits, l0_total) = l0.search_synonym_and(
+            &l0_groups,
+            &l0_flat_stems,
+            Some(&l0_global_idfs),
             field_mask,
             filter,
             exclude_stems,

@@ -67,6 +67,7 @@ final class TalonNativeIndex
         void talon_close(TalonEngine* handle);
         const char* talon_last_error(void);
         const char* talon_version(void);
+        const char* talon_build_info(void);
     C;
 
     /** @var array<string, FFI> */
@@ -114,6 +115,23 @@ final class TalonNativeIndex
         $ffi = self::loadLibrary($libPath);
         $raw = $ffi->talon_version();
         return is_string($raw) && $raw !== '' ? $raw : 'unknown';
+    }
+
+    /**
+     * Return structured native library build metadata (`version`, `git_sha`, `build_version`).
+     *
+     * @return array{version: string, git_sha: string, build_version: string}
+     */
+    public static function buildInfo(?string $libPath = null): array
+    {
+        $ffi = self::loadLibrary($libPath);
+        $raw = $ffi->talon_build_info();
+        if (is_string($raw) && $raw !== '') {
+            /** @var array{version: string, git_sha: string, build_version: string} */
+            return json_decode($raw, true, 16, JSON_THROW_ON_ERROR);
+        }
+        $v = self::version($libPath);
+        return ['version' => $v, 'git_sha' => 'unknown', 'build_version' => $v];
     }
 
     /**
@@ -518,12 +536,22 @@ final class TalonNativeIndex
             'Windows' => 'talonsearch_ffi.dll',
             default => 'libtalonsearch_ffi.so',
         };
-        $candidates = [
-            dirname(__DIR__, 3) . '/target/release/' . $fileName,
-            dirname(__DIR__, 3) . '/target/debug/' . $fileName,
-        ];
+        $candidates = [];
+        $releaseSibling = dirname(__DIR__, 2) . '/lib/' . $fileName;
+        if (is_file($releaseSibling) && is_file(dirname(__DIR__, 2) . '/build-info.json')) {
+            $candidates[] = $releaseSibling;
+        }
         $home = getenv('HOME');
+        $workspaceRelease = dirname(__DIR__, 3) . '/target/release/' . $fileName;
+        $workspaceDebug = dirname(__DIR__, 3) . '/target/debug/' . $fileName;
+        if (is_file($workspaceRelease)) {
+            $candidates[] = $workspaceRelease;
+        }
+        if (is_file($workspaceDebug)) {
+            $candidates[] = $workspaceDebug;
+        }
         if (is_string($home) && $home !== '') {
+            $candidates[] = rtrim($home, '/') . '/.local/share/talonsearch/current/lib/' . $fileName;
             $candidates[] = rtrim($home, '/') . '/.local/lib/' . $fileName;
         }
         $candidates[] = '/usr/local/lib/' . $fileName;

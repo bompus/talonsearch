@@ -28,7 +28,7 @@ fn parse_field_spec(spec: &str) -> FieldMask {
 /// - `""` or `*` match-all (filter/sort/facet only)
 /// - `"exact phrase"` and `"slop phrase"~3` quoted phrase queries
 /// - `prefix*` prefix wildcard query
-/// - `*infix*` substring wildcard query
+/// - `*infix*` substring wildcard query (`*a*|*b*` / `*a* OR *b*` multi-infix OR; `*a* *b*` / `*a* AND *b*` multi-infix AND)
 /// - `term~1` / `term~2` / `~term` fuzzy edit-distance query
 /// - `-term` / `NOT term` boolean exclusion
 /// - `term1 OR term2` / `term1 | term2` boolean OR
@@ -135,9 +135,8 @@ pub fn parse_query(input: &str, limit: usize) -> SearchRequest {
         }
     }
 
-    if rest.starts_with('*') && rest.ends_with('*') && rest.len() >= 4 && !rest.contains(' ') {
-        let needle = rest[1..rest.len() - 1].to_lowercase();
-        return make_req(QueryKind::Infix { needle, field_mask }, Vec::new(), false);
+    if let Some((infix_kind, exclude_terms)) = try_parse_infix_query(rest, field_mask) {
+        return make_req(infix_kind, exclude_terms, false);
     }
 
     if !rest.contains(' ')
@@ -241,4 +240,81 @@ pub fn parse_query(input: &str, limit: usize) -> SearchRequest {
         exclude_terms,
         true,
     )
+}
+
+/// Parses single-infix (`*needle*`) and multi-term infix (`*a*|*b*` OR, `*a* *b*` / `*a* AND *b*`
+/// AND) queries with optional `-term` / `NOT term` exclusions. Returns `None` if any positive
+/// token is not a valid `*needle*` wildcard (`len >= 2`, no internal `*`).
+fn try_parse_infix_query(rest: &str, field_mask: FieldMask) -> Option<(QueryKind, Vec<String>)> {
+    if !rest.contains('*') {
+        return None;
+    }
+    let mut needles: Vec<String> = Vec::new();
+    let mut exclude_terms: Vec<String> = Vec::new();
+    let mut saw_or = false;
+    let mut expect_not = false;
+
+    for raw_tok in rest.split_whitespace() {
+        if raw_tok == "OR" || raw_tok == "|" {
+            saw_or = true;
+            expect_not = false;
+            continue;
+        }
+        if raw_tok == "AND" {
+            expect_not = false;
+            continue;
+        }
+        if raw_tok == "NOT" {
+            expect_not = true;
+            continue;
+        }
+        if expect_not {
+            expect_not = false;
+            for part in raw_tok.split(|c: char| !c.is_alphanumeric()) {
+                if !part.is_empty() {
+                    exclude_terms.push(part.to_lowercase());
+                }
+            }
+            continue;
+        }
+        if let Some(ex) = raw_tok.strip_prefix('-') {
+            if !ex.is_empty() {
+                for part in ex.split(|c: char| !c.is_alphanumeric()) {
+                    if !part.is_empty() {
+                        exclude_terms.push(part.to_lowercase());
+                    }
+                }
+                continue;
+            }
+        }
+        if raw_tok.contains('|') {
+            saw_or = true;
+        }
+        let mut matched_any = false;
+        for sub in raw_tok.split('|').filter(|s| !s.is_empty()) {
+            let inner = sub.strip_prefix('*').and_then(|s| s.strip_suffix('*'))?;
+            if inner.len() < 2 || inner.contains('*') {
+                return None;
+            }
+            let low = inner.to_lowercase();
+            if !needles.contains(&low) {
+                needles.push(low);
+            }
+            matched_any = true;
+        }
+        if !matched_any {
+            return None;
+        }
+    }
+
+    if needles.is_empty() {
+        return None;
+    }
+    if needles.len() == 1 {
+        return Some((
+            QueryKind::Infix { needle: needles.pop().unwrap(), field_mask },
+            exclude_terms,
+        ));
+    }
+    Some((QueryKind::InfixTerms { needles, require_all: !saw_or, field_mask }, exclude_terms))
 }
