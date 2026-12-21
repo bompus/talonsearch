@@ -14,7 +14,7 @@ use rustls::{
 };
 use sha2::{Digest, Sha256};
 use std::fs;
-use std::io::{self, Read, Write};
+use std::io::{self, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -199,12 +199,12 @@ pub struct PgReplConfig {
     pub max_reconnects: Option<u32>,
 }
 
-enum PgStream {
+enum PgTransport {
     Plain(TcpStream),
     Tls(Box<StreamOwned<ClientConnection, TcpStream>>),
 }
 
-impl Read for PgStream {
+impl Read for PgTransport {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         match self {
             Self::Plain(s) => s.read(buf),
@@ -213,7 +213,7 @@ impl Read for PgStream {
     }
 }
 
-impl Write for PgStream {
+impl Write for PgTransport {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         match self {
             Self::Plain(s) => s.write(buf),
@@ -225,6 +225,29 @@ impl Write for PgStream {
             Self::Plain(s) => s.flush(),
             Self::Tls(s) => s.flush(),
         }
+    }
+}
+
+struct PgStream(BufReader<PgTransport>);
+
+impl PgStream {
+    fn new(transport: PgTransport) -> Self {
+        Self(BufReader::with_capacity(64 * 1024, transport))
+    }
+}
+
+impl Read for PgStream {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.0.read(buf)
+    }
+}
+
+impl Write for PgStream {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0.get_mut().write(buf)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.0.get_mut().flush()
     }
 }
 
@@ -715,7 +738,7 @@ fn connect_pg(cfg: &PgReplConfig, replication: bool) -> io::Result<PgStream> {
     tcp.set_read_timeout(Some(Duration::from_secs(30)))?;
 
     let mut stream = match cfg.ssl_mode {
-        SslMode::Disable => PgStream::Plain(tcp),
+        SslMode::Disable => PgStream::new(PgTransport::Plain(tcp)),
         SslMode::Prefer | SslMode::Require | SslMode::NoVerify => {
             let mut tcp = tcp;
             tcp.write_all(&PG_SSL_REQUEST)?;
@@ -745,14 +768,14 @@ fn connect_pg(cfg: &PgReplConfig, replication: bool) -> io::Result<PgStream> {
                 })?;
                 let conn = ClientConnection::new(Arc::new(tls_cfg), server_name)
                     .map_err(io::Error::other)?;
-                PgStream::Tls(Box::new(StreamOwned::new(conn, tcp)))
+                PgStream::new(PgTransport::Tls(Box::new(StreamOwned::new(conn, tcp))))
             } else if matches!(cfg.ssl_mode, SslMode::Require | SslMode::NoVerify) {
                 return Err(io::Error::new(
                     io::ErrorKind::ConnectionRefused,
                     "PostgreSQL server rejected TLS",
                 ));
             } else {
-                PgStream::Plain(tcp)
+                PgStream::new(PgTransport::Plain(tcp))
             }
         }
     };

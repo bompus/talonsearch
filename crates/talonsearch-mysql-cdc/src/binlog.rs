@@ -10,7 +10,7 @@
 //! - `WRITE_ROWS_EVENTv1/v2` (`23`/`30`), `UPDATE_ROWS_EVENTv1/v2` (`24`/`31`), `DELETE_ROWS_EVENTv1/v2` (`25`/`32`)
 //! - `HEARTBEAT_EVENT` (`27`/`41`)
 
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use std::fmt;
 
 pub const EVENT_HEADER_LEN: usize = 19;
@@ -29,8 +29,18 @@ pub const EVENT_WRITE_ROWS_V2: u8 = 30;
 pub const EVENT_UPDATE_ROWS_V2: u8 = 31;
 pub const EVENT_DELETE_ROWS_V2: u8 = 32;
 pub const EVENT_GTID: u8 = 33;
+pub const EVENT_PARTIAL_UPDATE_ROWS_V2: u8 = 39;
+pub const EVENT_TRANSACTION_PAYLOAD: u8 = 40;
 pub const EVENT_HEARTBEAT_V2: u8 = 41;
 pub const EVENT_MARIADB_GTID: u8 = 162;
+pub const EVENT_MARIADB_START_ENCRYPTION: u8 = 164;
+pub const EVENT_MARIADB_QUERY_COMPRESSED: u8 = 165;
+pub const EVENT_MARIADB_WRITE_ROWS_COMPRESSED_V1: u8 = 166;
+pub const EVENT_MARIADB_UPDATE_ROWS_COMPRESSED_V1: u8 = 167;
+pub const EVENT_MARIADB_DELETE_ROWS_COMPRESSED_V1: u8 = 168;
+pub const EVENT_MARIADB_WRITE_ROWS_COMPRESSED_V2: u8 = 169;
+pub const EVENT_MARIADB_UPDATE_ROWS_COMPRESSED_V2: u8 = 170;
+pub const EVENT_MARIADB_DELETE_ROWS_COMPRESSED_V2: u8 = 171;
 
 // MySQL field type codes (protocol / binlog)
 pub const MYSQL_TYPE_DECIMAL: u8 = 0;
@@ -109,25 +119,11 @@ impl RowValue {
             Self::Int(v) => u32::try_from(*v).ok(),
             Self::Text(s) => {
                 let t = s.trim();
-                if let Ok(v) = t.parse::<u32>() {
-                    return Some(v);
-                }
-                if t.len() >= 4 {
-                    if let Ok(y) = t[..4].parse::<u32>() {
-                        return Some(y);
-                    }
-                }
-                None
+                t.parse::<u32>().ok().or_else(|| t.get(..4).and_then(|p| p.parse::<u32>().ok()))
             }
             Self::Bytes(b) => {
                 let s = std::str::from_utf8(b).ok()?.trim();
-                s.parse::<u32>().ok().or_else(|| {
-                    if s.len() >= 4 {
-                        s[..4].parse::<u32>().ok()
-                    } else {
-                        None
-                    }
-                })
+                s.parse::<u32>().ok().or_else(|| s.get(..4).and_then(|p| p.parse::<u32>().ok()))
             }
             Self::Null | Self::Float(_) => None,
         }
@@ -165,7 +161,7 @@ pub enum BinlogEvent {
     Rotate { next_position: u64, next_file: String },
     Query { schema: String, query: String },
     Xid { xid: u64 },
-    Gtid { gtid: String },
+    Gtid { gtid: String, starts_tx: bool },
     TableMap(TableMapInfo),
     WriteRows { table_id: u64, rows: Vec<Vec<RowValue>> },
     UpdateRows { table_id: u64, rows: Vec<(Vec<RowValue>, Vec<RowValue>)> },
@@ -272,6 +268,8 @@ impl<'a> Reader<'a> {
 pub struct BinlogDecoder {
     pub checksum: ChecksumAlg,
     pub table_maps: FxHashMap<u64, TableMapInfo>,
+    /// Optional set of tracked `schema.table` keys; unmapped tables skip row decoding completely.
+    pub tracked_tables: Option<FxHashSet<String>>,
     /// Optional external unsigned flags per `schema.table` (populated from `INFORMATION_SCHEMA`).
     pub table_unsigned: FxHashMap<String, Vec<bool>>,
     /// Optional external ENUM value labels per `schema.table` (populated from `INFORMATION_SCHEMA`).
@@ -281,6 +279,11 @@ pub struct BinlogDecoder {
 impl BinlogDecoder {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Restricts row decoding to the listed `schema.table` keys (unmapped tables are skipped in O(1)).
+    pub fn set_tracked_tables(&mut self, tables: FxHashSet<String>) {
+        self.tracked_tables = Some(tables);
     }
 
     /// Registers column unsigned flags for `schema.table` (e.g. from `INFORMATION_SCHEMA.COLUMNS`).
@@ -379,17 +382,23 @@ impl BinlogDecoder {
             EVENT_TABLE_MAP => {
                 let mut tm = decode_table_map(payload)?;
                 let key = format!("{}.{}", tm.schema, tm.table);
-                if let Some(ext_u) = self.table_unsigned.get(&key) {
-                    if ext_u.len() == tm.column_types.len() {
-                        tm.unsigned_flags.clone_from(ext_u);
+                // Always evict any previous mapping for this reused table_id.
+                self.table_maps.remove(&tm.table_id);
+                let is_tracked =
+                    self.tracked_tables.as_ref().is_none_or(|tracked| tracked.contains(&key));
+                if is_tracked {
+                    if let Some(ext_u) = self.table_unsigned.get(&key) {
+                        if ext_u.len() == tm.column_types.len() {
+                            tm.unsigned_flags.clone_from(ext_u);
+                        }
                     }
-                }
-                if let Some(ext_e) = self.table_enums.get(&key) {
-                    if ext_e.len() == tm.column_types.len() {
-                        tm.enum_labels.clone_from(ext_e);
+                    if let Some(ext_e) = self.table_enums.get(&key) {
+                        if ext_e.len() == tm.column_types.len() {
+                            tm.enum_labels.clone_from(ext_e);
+                        }
                     }
+                    self.table_maps.insert(tm.table_id, tm.clone());
                 }
-                self.table_maps.insert(tm.table_id, tm.clone());
                 BinlogEvent::TableMap(tm)
             }
             EVENT_WRITE_ROWS_V1 | EVENT_WRITE_ROWS_V2 => {
@@ -406,6 +415,36 @@ impl BinlogDecoder {
                 let is_v2 = header.event_type == EVENT_UPDATE_ROWS_V2;
                 let (table_id, rows) = self.decode_update_rows(payload, is_v2)?;
                 BinlogEvent::UpdateRows { table_id, rows }
+            }
+            EVENT_PARTIAL_UPDATE_ROWS_V2 => {
+                return Err(DecodeError(
+                    "unsupported MySQL PARTIAL_UPDATE_ROWS_EVENT (39): disable binlog_row_value_options=PARTIAL_JSON"
+                        .to_owned(),
+                ));
+            }
+            EVENT_TRANSACTION_PAYLOAD => {
+                return Err(DecodeError(
+                    "unsupported MySQL TRANSACTION_PAYLOAD_EVENT (40): disable binlog_transaction_compression=ON"
+                        .to_owned(),
+                ));
+            }
+            EVENT_MARIADB_START_ENCRYPTION => {
+                return Err(DecodeError(
+                    "unsupported MariaDB START_ENCRYPTION_EVENT (164): encrypted binlog streams are not supported"
+                        .to_owned(),
+                ));
+            }
+            EVENT_MARIADB_QUERY_COMPRESSED
+            | EVENT_MARIADB_WRITE_ROWS_COMPRESSED_V1
+            | EVENT_MARIADB_UPDATE_ROWS_COMPRESSED_V1
+            | EVENT_MARIADB_DELETE_ROWS_COMPRESSED_V1
+            | EVENT_MARIADB_WRITE_ROWS_COMPRESSED_V2
+            | EVENT_MARIADB_UPDATE_ROWS_COMPRESSED_V2
+            | EVENT_MARIADB_DELETE_ROWS_COMPRESSED_V2 => {
+                return Err(DecodeError(format!(
+                    "unsupported MariaDB compressed binlog event ({}): disable log_bin_compress=ON",
+                    header.event_type
+                )));
             }
             EVENT_HEARTBEAT | EVENT_HEARTBEAT_V2 => BinlogEvent::Heartbeat,
             other => BinlogEvent::Ignored { event_type: other },
@@ -547,14 +586,20 @@ fn decode_mysql_gtid(payload: &[u8]) -> Result<BinlogEvent, DecodeError> {
         sid[8], sid[9],
         sid[10], sid[11], sid[12], sid[13], sid[14], sid[15]
     );
-    Ok(BinlogEvent::Gtid { gtid: uuid })
+    Ok(BinlogEvent::Gtid { gtid: uuid, starts_tx: false })
 }
 
 fn decode_mariadb_gtid(payload: &[u8], server_id: u32) -> Result<BinlogEvent, DecodeError> {
     let mut r = Reader::new(payload);
     let seq_no = r.read_u64_le()?;
     let domain_id = r.read_u32_le()?;
-    Ok(BinlogEvent::Gtid { gtid: format!("{domain_id}-{server_id}-{seq_no}") })
+    let flags = r.read_u8()?;
+    // FL_STANDALONE = 0x01: standalone statement (not a multi-event transaction group).
+    // When FL_STANDALONE is clear, MariaDB starts a transaction group without emitting QUERY("BEGIN").
+    Ok(BinlogEvent::Gtid {
+        gtid: format!("{domain_id}-{server_id}-{seq_no}"),
+        starts_tx: (flags & 0x01) == 0,
+    })
 }
 
 fn decode_table_map(payload: &[u8]) -> Result<TableMapInfo, DecodeError> {

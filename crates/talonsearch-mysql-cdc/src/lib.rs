@@ -2,7 +2,7 @@ pub mod binlog;
 pub mod wire;
 
 use crate::binlog::{BinlogDecoder, BinlogEvent, EventHeader, RowValue, TableMapInfo};
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File};
 use std::io::{self, Write};
@@ -197,13 +197,16 @@ impl MysqlCdcProcessor {
         let current_file = checkpoint.file.clone();
         let current_gtid = checkpoint.gtid.clone();
         let wal_dirty = vec![false; engines.len()];
+        let mut decoder = BinlogDecoder::new();
+        let tracked: FxHashSet<String> = map.keys().cloned().collect();
+        decoder.set_tracked_tables(tracked);
         Ok(Self {
             engines,
             mappings: map,
             mapping_list,
             table_columns,
             resolved: FxHashMap::default(),
-            decoder: BinlogDecoder::new(),
+            decoder,
             checkpoint_path,
             checkpoint,
             current_file,
@@ -317,8 +320,12 @@ impl MysqlCdcProcessor {
                     }
                 }
             }
-            BinlogEvent::Gtid { gtid } => {
+            BinlogEvent::Gtid { gtid, starts_tx } => {
                 self.current_gtid = Some(gtid);
+                if starts_tx {
+                    self.in_tx = true;
+                    self.pending.clear();
+                }
             }
             BinlogEvent::Query { schema, query } => {
                 let trimmed = query.trim();
@@ -330,7 +337,7 @@ impl MysqlCdcProcessor {
                 } else if trimmed.eq_ignore_ascii_case("ROLLBACK") {
                     self.in_tx = false;
                     self.pending.clear();
-                } else if trimmed.len() >= 8 && trimmed[..8].eq_ignore_ascii_case("TRUNCATE") {
+                } else if trimmed.get(..8).is_some_and(|p| p.eq_ignore_ascii_case("TRUNCATE")) {
                     self.stats.truncates += 1;
                     eprintln!(
                         "talonsearch-mysql-cdc: TRUNCATE on schema '{schema}' is not mirrored ({trimmed}); rebuild affected index if needed"
@@ -439,6 +446,8 @@ impl MysqlCdcProcessor {
     }
 
     fn resolve_table_map(&mut self, tm: &TableMapInfo) -> io::Result<()> {
+        // Always drop any stale resolution for a reused table_id before checking mappings.
+        self.resolved.remove(&tm.table_id);
         let key = format!("{}.{}", tm.schema, tm.table);
         let Some((map, engine_idx)) = self.mappings.get(&key) else {
             return Ok(());
@@ -447,6 +456,16 @@ impl MysqlCdcProcessor {
         let cols_slice: &[String] = if let Some(ref names) = tm.column_names {
             names.as_slice()
         } else if let Some(names) = self.table_columns.get(&key) {
+            if names.len() != tm.column_types.len() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "schema drift detected on {key}: binlog TABLE_MAP has {} columns but cached metadata has {} (restart CDC after ALTER TABLE)",
+                        tm.column_types.len(),
+                        names.len()
+                    ),
+                ));
+            }
             names.as_slice()
         } else {
             return Err(io::Error::new(
@@ -933,6 +952,51 @@ mod tests {
         .unwrap();
         assert_eq!(reloaded.checkpoint().file, "mysql-bin.000001");
         assert_eq!(reloaded.checkpoint().pos, 831);
+
+        // MariaDB GTID event with FL_STANDALONE=0 must open a transaction without QUERY("BEGIN"),
+        // buffer writes until XID, and reject compressed/partial binlog events & reused table_ids.
+        let mut gtid_payload = Vec::new();
+        gtid_payload.extend_from_slice(&7u64.to_le_bytes()); // seq_no
+        gtid_payload.extend_from_slice(&0u32.to_le_bytes()); // domain_id
+        gtid_payload.push(0x00); // flags: FL_STANDALONE clear -> opens tx!
+        let gtid_frame =
+            make_frame(crate::binlog::EVENT_MARIADB_GTID, 1_700_000_002, 860, &gtid_payload, true);
+        proc.apply_raw_event(&gtid_frame).unwrap();
+        assert!(!proc.is_idle(), "MARIADB_GTID_EVENT with FL_STANDALONE=0 must open tx");
+        proc.apply_raw_event(&write_rows_frame(
+            101,
+            &[encode_row(50, "MariaDB GTID Tx Doc", "Buffered until XID", 7, 0)],
+            920,
+        ))
+        .unwrap();
+        assert!(laws_reader.get_doc(50).is_none(), "uncommitted GTID tx row must stay buffered");
+        proc.apply_raw_event(&xid_frame(44, 951)).unwrap();
+        assert!(laws_reader.get_doc(50).is_some(), "XID must commit GTID tx row");
+        assert_eq!(proc.checkpoint().pos, 951);
+
+        // Table-ID reuse by an unmapped table must clear stale resolved mapping and skip rows.
+        proc.apply_raw_event(&table_map_frame(101, "app", "unmapped_audit", &cols, 990)).unwrap();
+        proc.apply_raw_event(&write_rows_frame(
+            101,
+            &[encode_row(999, "Unmapped Row", "Must never enter laws", 7, 0)],
+            1040,
+        ))
+        .unwrap();
+        assert!(laws_reader.get_doc(999).is_none());
+
+        // Multi-byte UTF-8 QUERY must not panic on prefix checks.
+        proc.apply_raw_event(&query_frame("app", "日本語のコメント付きクエリ", 1080)).unwrap();
+
+        // Fail closed on compressed / partial binlog events.
+        for bad_type in [
+            crate::binlog::EVENT_PARTIAL_UPDATE_ROWS_V2,
+            crate::binlog::EVENT_TRANSACTION_PAYLOAD,
+            crate::binlog::EVENT_MARIADB_WRITE_ROWS_COMPRESSED_V2,
+        ] {
+            let bad_frame = make_frame(bad_type, 1_700_000_003, 1100, &[0u8; 8], true);
+            let err = proc.apply_raw_event(&bad_frame).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        }
 
         // Artificial ROTATE_EVENT with trailing CRC32 (MariaDB 10.2+ / MySQL 8+ on FLUSH LOGS)
         // must strip the 4-byte checksum cleanly instead of appending binary garbage to filename.

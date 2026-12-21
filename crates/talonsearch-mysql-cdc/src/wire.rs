@@ -12,7 +12,7 @@ use rustls::{
 };
 use sha2::{Digest, Sha256};
 use std::fs;
-use std::io::{self, Read, Write};
+use std::io::{self, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -562,7 +562,7 @@ fn parse_err_packet(pkt: &[u8]) -> io::Error {
 }
 
 struct MysqlConn {
-    stream: Transport,
+    reader: BufReader<Transport>,
     is_tls: bool,
     deprecate_eof: bool,
     server_version: String,
@@ -576,7 +576,7 @@ impl MysqlConn {
         tcp.set_write_timeout(Some(Duration::from_secs(30)))?;
 
         let mut conn = Self {
-            stream: Transport::Plain(tcp),
+            reader: BufReader::with_capacity(64 * 1024, Transport::Plain(tcp)),
             is_tls: false,
             deprecate_eof: false,
             server_version: String::new(),
@@ -632,13 +632,16 @@ impl MysqlConn {
                     format!("invalid TLS host {}", cfg.host),
                 )
             })?;
-            let plain = match std::mem::replace(&mut conn.stream, Transport::Closed) {
+            let plain = match std::mem::replace(conn.reader.get_mut(), Transport::Closed) {
                 Transport::Plain(s) => s,
                 Transport::Tls(_) | Transport::Closed => unreachable!(),
             };
             let client_conn = ClientConnection::new(tls_cfg, server_name)
                 .map_err(|e| io::Error::other(e.to_string()))?;
-            conn.stream = Transport::Tls(Box::new(StreamOwned::new(client_conn, plain)));
+            conn.reader = BufReader::with_capacity(
+                64 * 1024,
+                Transport::Tls(Box::new(StreamOwned::new(client_conn, plain))),
+            );
             conn.is_tls = true;
         }
 
@@ -723,29 +726,63 @@ impl MysqlConn {
         Ok(conn)
     }
 
-    fn read_packet(&mut self) -> io::Result<(Vec<u8>, u8)> {
+    /// Reads one MySQL packet. If `allow_idle_timeout` is true, `WouldBlock`/`TimedOut` on byte 0
+    /// of the first 4-byte header returns `Ok(None)` safely; any timeout mid-packet is returned
+    /// as an error to prevent stream desynchronization.
+    fn read_packet_opt(&mut self, allow_idle_timeout: bool) -> io::Result<Option<(Vec<u8>, u8)>> {
         let mut assembled = Vec::new();
         let mut last_seq;
+        let mut first_chunk = true;
         loop {
             let mut hdr = [0u8; 4];
-            self.stream.read_exact(&mut hdr)?;
+            if first_chunk && allow_idle_timeout {
+                loop {
+                    match self.reader.read(&mut hdr[..1]) {
+                        Ok(0) => {
+                            return Err(io::Error::new(
+                                io::ErrorKind::UnexpectedEof,
+                                "MySQL connection closed",
+                            ));
+                        }
+                        Ok(_) => break,
+                        Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                        Err(e)
+                            if e.kind() == io::ErrorKind::WouldBlock
+                                || e.kind() == io::ErrorKind::TimedOut =>
+                        {
+                            return Ok(None);
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
+                self.reader.read_exact(&mut hdr[1..])?;
+            } else {
+                self.reader.read_exact(&mut hdr)?;
+            }
+            first_chunk = false;
             let len =
                 usize::from(hdr[0]) | (usize::from(hdr[1]) << 8) | (usize::from(hdr[2]) << 16);
             last_seq = hdr[3];
             let start = assembled.len();
             assembled.resize(start + len, 0);
             if len > 0 {
-                self.stream.read_exact(&mut assembled[start..])?;
+                self.reader.read_exact(&mut assembled[start..])?;
             }
             if len < MAX_PACKET_PAYLOAD {
                 break;
             }
         }
-        Ok((assembled, last_seq))
+        Ok(Some((assembled, last_seq)))
+    }
+
+    fn read_packet(&mut self) -> io::Result<(Vec<u8>, u8)> {
+        self.read_packet_opt(false)?
+            .ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "empty MySQL packet"))
     }
 
     fn write_packet(&mut self, mut seq: u8, payload: &[u8]) -> io::Result<()> {
         let mut offset = 0usize;
+        let stream = self.reader.get_mut();
         loop {
             let chunk_len = (payload.len() - offset).min(MAX_PACKET_PAYLOAD);
             let hdr = [
@@ -754,9 +791,9 @@ impl MysqlConn {
                 ((chunk_len >> 16) & 0xFF) as u8,
                 seq,
             ];
-            self.stream.write_all(&hdr)?;
+            stream.write_all(&hdr)?;
             if chunk_len > 0 {
-                self.stream.write_all(&payload[offset..offset + chunk_len])?;
+                stream.write_all(&payload[offset..offset + chunk_len])?;
             }
             offset += chunk_len;
             seq = seq.wrapping_add(1);
@@ -764,7 +801,7 @@ impl MysqlConn {
                 break;
             }
         }
-        self.stream.flush()
+        stream.flush()
     }
 
     fn exec_cmd(&mut self, sql: &str) -> io::Result<()> {
@@ -782,9 +819,12 @@ impl MysqlConn {
         Ok(())
     }
 
-    /// Executes a `COM_QUERY` text-protocol SELECT/SHOW and returns `(column_names, rows)`.
-    #[expect(clippy::type_complexity, reason = "returns column headers and nullable text cells")]
-    fn query_text(&mut self, sql: &str) -> io::Result<(Vec<String>, Vec<Vec<Option<String>>>)> {
+    /// Executes a `COM_QUERY` text-protocol SELECT/SHOW and streams each row to `on_row`
+    /// without materializing the full result set in memory.
+    fn query_text_stream<F>(&mut self, sql: &str, mut on_row: F) -> io::Result<Vec<String>>
+    where
+        F: FnMut(Vec<Option<String>>) -> io::Result<()>,
+    {
         let mut payload = Vec::with_capacity(1 + sql.len());
         payload.push(COM_QUERY);
         payload.extend_from_slice(sql.as_bytes());
@@ -798,7 +838,7 @@ impl MysqlConn {
             return Err(parse_err_packet(&first));
         }
         if first[0] == 0x00 {
-            return Ok((Vec::new(), Vec::new()));
+            return Ok(Vec::new());
         }
         let (col_count, _) = read_lenenc_slice(&first)?;
         let col_count = col_count as usize;
@@ -814,7 +854,6 @@ impl MysqlConn {
             }
         }
 
-        let mut rows = Vec::new();
         loop {
             let (rpkt, _) = self.read_packet()?;
             if rpkt.is_empty() {
@@ -826,9 +865,47 @@ impl MysqlConn {
             if rpkt[0] == 0xFE && rpkt.len() < 9 {
                 break;
             }
-            rows.push(parse_text_row(&rpkt, col_count)?);
+            on_row(parse_text_row(&rpkt, col_count)?)?;
         }
+        Ok(cols)
+    }
+
+    /// Executes a `COM_QUERY` text-protocol SELECT/SHOW and returns `(column_names, rows)`.
+    #[expect(clippy::type_complexity, reason = "returns column headers and nullable text cells")]
+    fn query_text(&mut self, sql: &str) -> io::Result<(Vec<String>, Vec<Vec<Option<String>>>)> {
+        let mut rows = Vec::new();
+        let cols = self.query_text_stream(sql, |row| {
+            rows.push(row);
+            Ok(())
+        })?;
         Ok((cols, rows))
+    }
+
+    fn verify_binlog_settings(&mut self) -> io::Result<()> {
+        let (_, rows) =
+            self.query_text("SELECT @@global.binlog_format, @@global.binlog_row_image")?;
+        let Some(row) = rows.first() else {
+            return Ok(());
+        };
+        let fmt = row.first().and_then(|o| o.as_deref()).unwrap_or("");
+        let img = row.get(1).and_then(|o| o.as_deref()).unwrap_or("");
+        if !fmt.eq_ignore_ascii_case("ROW") {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "MySQL/MariaDB server has binlog_format={fmt:?}; talonsearch-mysql-cdc requires binlog_format=ROW"
+                ),
+            ));
+        }
+        if !img.eq_ignore_ascii_case("FULL") {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "MySQL/MariaDB server has binlog_row_image={img:?}; talonsearch-mysql-cdc requires binlog_row_image=FULL"
+                ),
+            ));
+        }
+        Ok(())
     }
 
     fn register_slave(&mut self, server_id: u32) -> io::Result<()> {
@@ -973,7 +1050,10 @@ fn validate_backfill_where(expr: &str) -> io::Result<()> {
 
 fn parse_enum_labels(column_type: &str) -> Option<Vec<String>> {
     let trimmed = column_type.trim();
-    if trimmed.len() < 7 || !trimmed[..5].eq_ignore_ascii_case("enum(") || !trimmed.ends_with(')') {
+    if trimmed.len() < 7
+        || !trimmed.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("enum("))
+        || !trimmed.ends_with(')')
+    {
         return None;
     }
     let inner = &trimmed[5..trimmed.len() - 1];
@@ -1052,9 +1132,12 @@ fn run_consistent_backfill(
     processor: &mut MysqlCdcProcessor,
     threads: usize,
 ) -> io::Result<BinlogCheckpoint> {
+    // Capture binlog position BEFORE starting the REPEATABLE READ snapshot so any concurrent
+    // commits between capture and snapshot start are replayed idempotently (at-least-once)
+    // instead of being silently skipped.
+    let snap_ckpt = conn.show_master_status()?;
     conn.exec_cmd("SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ")?;
     conn.exec_cmd("START TRANSACTION WITH CONSISTENT SNAPSHOT")?;
-    let snap_ckpt = conn.show_master_status()?;
 
     let mappings: Vec<TableMapping> = processor.mappings().to_vec();
     for m in &mappings {
@@ -1097,23 +1180,23 @@ fn run_consistent_backfill(
             m.schema,
             m.table
         );
-        let (_, rows) = conn.query_text(&sql)?;
         let target_eng = processor
             .engine_for_table(&m.schema, &m.table)
             .cloned()
             .unwrap_or_else(|| Arc::clone(processor.engine()));
 
-        let mut batch: Vec<DocInput> = Vec::with_capacity(BACKFILL_SEGMENT_BATCH.min(rows.len()));
-        for row in rows {
+        let mut batch: Vec<DocInput> = Vec::with_capacity(BACKFILL_SEGMENT_BATCH);
+        let mut backfilled_here: u64 = 0;
+        let _ = conn.query_text_stream(&sql, |row| {
             if let Some(si) = soft_i {
                 if row.get(si).and_then(|o| o.as_deref()) == Some(soft_val) {
-                    continue;
+                    return Ok(());
                 }
             }
             let Some(id) =
                 row.first().and_then(|o| o.as_deref()).and_then(|s| s.parse::<u64>().ok())
             else {
-                continue;
+                return Ok(());
             };
             let cell = |opt_i: Option<usize>| -> String {
                 opt_i.and_then(|i| row.get(i)).and_then(Clone::clone).unwrap_or_default()
@@ -1123,7 +1206,7 @@ fn run_consistent_backfill(
                 let t = s.trim();
                 t.parse::<u32>()
                     .ok()
-                    .or_else(|| if t.len() >= 4 { t[..4].parse::<u32>().ok() } else { None })
+                    .or_else(|| t.get(..4).and_then(|p| p.parse::<u32>().ok()))
                     .unwrap_or(0)
             };
             batch.push(DocInput {
@@ -1136,12 +1219,14 @@ fn run_consistent_backfill(
                 status: cell(status_i),
                 year: cell_u32(year_i),
             });
-            processor.stats.backfilled += 1;
+            backfilled_here += 1;
             if batch.len() >= BACKFILL_SEGMENT_BATCH {
                 target_eng.ingest_segment_from_docs(&batch, threads)?;
                 batch.clear();
             }
-        }
+            Ok(())
+        })?;
+        processor.stats.backfilled += backfilled_here;
         if !batch.is_empty() {
             target_eng.ingest_segment_from_docs(&batch, threads)?;
         }
@@ -1160,6 +1245,7 @@ fn run_replication_session(
     printed_ready: &mut bool,
 ) -> io::Result<()> {
     let mut conn = MysqlConn::connect(cfg)?;
+    conn.verify_binlog_settings()?;
     introspect_table_columns(&mut conn, processor)?;
 
     if cfg.backfill && !*did_backfill && processor.checkpoint().file.is_empty() {
@@ -1198,14 +1284,8 @@ fn run_replication_session(
                 return Ok(());
             }
         }
-        let (pkt, _) = match conn.read_packet() {
-            Ok(p) => p,
-            Err(e)
-                if e.kind() == io::ErrorKind::WouldBlock || e.kind() == io::ErrorKind::TimedOut =>
-            {
-                continue;
-            }
-            Err(e) => return Err(e),
+        let Some((pkt, _)) = conn.read_packet_opt(true)? else {
+            continue;
         };
         if pkt.is_empty() {
             return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "empty binlog packet"));
@@ -1397,7 +1477,27 @@ mod tests {
                 match cmd[0] {
                     COM_QUERY => {
                         let sql = std::str::from_utf8(&cmd[1..]).unwrap_or("");
-                        if sql.contains("INFORMATION_SCHEMA.COLUMNS") {
+                        if sql.contains("binlog_format") {
+                            write_pkt(&mut sock, 1, &[2]);
+                            let col_def = |name: &str| {
+                                let mut c = Vec::new();
+                                for s in ["def", "", "", "", name] {
+                                    c.push(s.len() as u8);
+                                    c.extend_from_slice(s.as_bytes());
+                                }
+                                c.push(0);
+                                c
+                            };
+                            write_pkt(&mut sock, 2, &col_def("binlog_format"));
+                            write_pkt(&mut sock, 3, &col_def("binlog_row_image"));
+                            let mut r = Vec::new();
+                            r.push(3);
+                            r.extend_from_slice(b"ROW");
+                            r.push(4);
+                            r.extend_from_slice(b"FULL");
+                            write_pkt(&mut sock, 4, &r);
+                            write_pkt(&mut sock, 5, &[0xFE, 0, 0, 2, 0, 0, 0]);
+                        } else if sql.contains("INFORMATION_SCHEMA.COLUMNS") {
                             // 2-column resultset: (COLUMN_NAME, COLUMN_TYPE)
                             write_pkt(&mut sock, 1, &[2]);
                             let col_def = |name: &str| {
