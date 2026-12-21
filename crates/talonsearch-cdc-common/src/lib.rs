@@ -10,7 +10,28 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use talonsearch_core::schema::IndexSchema;
-use talonsearch_core::TalonEngine;
+use talonsearch_core::{default_threads, TalonEngine};
+
+/// Bounded default worker thread count for long-lived CDC daemons (`min(vCPUs, 2)`).
+/// Keeps steady RSS low on multi-core hosts and small VPSs; pass `--threads N` to override.
+pub fn default_cdc_threads() -> usize {
+    default_threads().clamp(1, 2)
+}
+
+/// Releases abandoned build/compaction thread arenas back to the OS via `mimalloc`'s `mi_collect`.
+#[expect(
+    unsafe_code,
+    reason = "mimalloc mi_collect purges abandoned backfill/compaction thread arenas to the OS"
+)]
+pub fn purge_allocator() {
+    extern "C" {
+        fn mi_collect(force: bool);
+    }
+    let _ = std::hint::black_box(&mimalloc::MiMalloc);
+    unsafe {
+        mi_collect(true);
+    }
+}
 
 /// TLS verification mode shared by PostgreSQL and MySQL/MariaDB CDC connectors.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

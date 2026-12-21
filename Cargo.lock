@@ -478,6 +478,7 @@ dependencies = [
 name = "talonsearch-cdc-common"
 version = "0.1.0"
 dependencies = [
+ "mimalloc",
  "rustls",
  "serde",
  "serde_json",

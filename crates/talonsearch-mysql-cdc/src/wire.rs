@@ -898,6 +898,7 @@ fn run_consistent_backfill(
 
     conn.exec_cmd("COMMIT")?;
     processor.compact_all(threads)?;
+    talonsearch_cdc_common::purge_allocator();
     processor.record_checkpoint(snap_ckpt.clone())?;
     Ok(snap_ckpt)
 }
@@ -963,6 +964,7 @@ fn run_replication_session(
                         && processor.stats.commits.is_multiple_of(every)
                     {
                         processor.compact_all_tiered(cfg.threads)?;
+                        talonsearch_cdc_common::purge_allocator();
                         last_compacted_commit = processor.stats.commits;
                     }
                 }

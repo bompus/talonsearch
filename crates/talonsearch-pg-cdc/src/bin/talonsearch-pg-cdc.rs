@@ -1,8 +1,7 @@
 use std::env;
 use std::fs;
 use std::path::PathBuf;
-use talonsearch_cdc_common::{open_mapped_engines, parse_bool_flag};
-use talonsearch_core::default_threads;
+use talonsearch_cdc_common::{default_cdc_threads, open_mapped_engines, parse_bool_flag};
 use talonsearch_core::schema::IndexSchema;
 use talonsearch_pg_cdc::wire::{
     parse_pg_url, run_replication_stream, ParsedPgUrl, PgReplConfig, SslMode,
@@ -35,7 +34,7 @@ fn print_usage() {
            --reconnect-max-ms <ms>  Max backoff between transient reconnects (default: 30000)\n  \
            --max-reconnects <n>     Max reconnect attempts (default: unlimited; 0 disables)\n  \
            --compact-every <n>      Flush/compact tiered segments every N committed transactions\n  \
-           --threads <n>            Parallel builder threads (default: host vCPUs)\n  \
+           --threads <n>            Parallel builder threads (default: min(vCPUs, 2))\n  \
            --index-dir <dir>        TalonSearch index root directory (required)\n  \
            --mapping <file.json>    TableMapping JSON file (single object or array, required)\n  \
            --schema <file.json>     Optional IndexSchema JSON used when creating a new index\n  \
@@ -176,7 +175,7 @@ fn main() -> std::io::Result<()> {
     let mut reconnect_max_ms: u64 = 30_000;
     let mut max_reconnects: Option<u32> = None;
     let mut compact_every: Option<u64> = None;
-    let mut threads: usize = default_threads();
+    let mut threads: usize = default_cdc_threads();
     let mut index_dir: Option<PathBuf> = None;
     let mut mapping_path: Option<PathBuf> = None;
     let mut schema_path: Option<PathBuf> = None;
