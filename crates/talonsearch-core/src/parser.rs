@@ -1,4 +1,4 @@
-use crate::doc::{FieldMask, FilterSpec, QueryKind, SearchRequest};
+use crate::doc::{FieldMask, FilterSpec, QueryKind, SearchRequest, MAX_SEARCH_LIMIT};
 
 /// Parse a user/Sphinx-like query string into a structured `SearchRequest`.
 ///
@@ -10,6 +10,7 @@ use crate::doc::{FieldMask, FilterSpec, QueryKind, SearchRequest};
 /// - `term1 OR term2` / `term1 | term2` boolean OR
 /// - `term1 AND term2` boolean AND (default for multi-term unquoted queries: OR with proximity boost)
 pub fn parse_query(input: &str, limit: usize) -> SearchRequest {
+    let limit = limit.clamp(1, MAX_SEARCH_LIMIT);
     let mut rest = input.trim();
     let mut field_mask = FieldMask::All;
 
@@ -35,9 +36,11 @@ pub fn parse_query(input: &str, limit: usize) -> SearchRequest {
                 query: QueryKind::Phrase { terms, highlight_body: false },
                 filter: FilterSpec::default(),
                 limit,
+                offset: 0,
                 need_exact_total: false,
                 need_facets: false,
                 enable_proximity_boost: false,
+                include_docs: false,
             };
         }
     }
@@ -48,9 +51,11 @@ pub fn parse_query(input: &str, limit: usize) -> SearchRequest {
             query: QueryKind::Infix { needle, field_mask },
             filter: FilterSpec::default(),
             limit,
+            offset: 0,
             need_exact_total: true,
             need_facets: false,
             enable_proximity_boost: false,
+            include_docs: false,
         };
     }
 
@@ -61,9 +66,11 @@ pub fn parse_query(input: &str, limit: usize) -> SearchRequest {
                     query: QueryKind::Fuzzy { term: word.to_lowercase(), max_dist: 1 },
                     filter: FilterSpec::default(),
                     limit,
+                    offset: 0,
                     need_exact_total: false,
                     need_facets: false,
                     enable_proximity_boost: false,
+                    include_docs: false,
                 };
             }
         }
@@ -74,9 +81,11 @@ pub fn parse_query(input: &str, limit: usize) -> SearchRequest {
                     query: QueryKind::Fuzzy { term: word.to_lowercase(), max_dist },
                     filter: FilterSpec::default(),
                     limit,
+                    offset: 0,
                     need_exact_total: false,
                     need_facets: false,
                     enable_proximity_boost: false,
+                    include_docs: false,
                 };
             }
         }
@@ -113,8 +122,10 @@ pub fn parse_query(input: &str, limit: usize) -> SearchRequest {
         query: QueryKind::Terms { terms, require_all, field_mask, highlight_body: false },
         filter: FilterSpec::default(),
         limit,
+        offset: 0,
         need_exact_total: false,
         need_facets: false,
         enable_proximity_boost: true,
+        include_docs: false,
     }
 }

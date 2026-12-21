@@ -41,6 +41,14 @@ interface BunFetchInit extends RequestInit {
   unix?: string;
 }
 
+function assertSafeDocId(id: number): void {
+  if (!Number.isSafeInteger(id) || id < 0) {
+    throw new RangeError(
+      `document id ${String(id)} must be a non-negative safe integer (<= ${Number.MAX_SAFE_INTEGER})`,
+    );
+  }
+}
+
 /**
  * Zero-dependency universal HTTP / Unix Domain Socket client for `talonsearchd`.
  * Works on Bun, Node.js >=22.12, Deno, Cloudflare Workers, and browsers.
@@ -99,7 +107,7 @@ export class TalonHttpClient {
       errMsg = parsed.error;
       errCode = parsed.code;
     } catch {
-      errMsg = raw.trim().slice(0, 200) || undefined;
+      errMsg = raw.trim().slice(0, 1000) || undefined;
     }
     throw new TalonHttpError(resp.status, errMsg ?? resp.statusText, errCode);
   }
@@ -131,10 +139,33 @@ export class TalonHttpClient {
     index: string,
     docs: DocInput | DocInput[],
   ): Promise<{ ok: boolean; count: number }> {
+    if (Array.isArray(docs)) {
+      for (const d of docs) {
+        assertSafeDocId(d.id);
+      }
+    } else {
+      assertSafeDocId(docs.id);
+    }
     return this.requestJson("POST", `/indexes/${encodeURIComponent(index)}/documents`, docs);
   }
 
+  /** Bulk-ingest a batch directly as a sorted immutable L1 segment (bypasses L0 WAL). */
+  async ingestSegment(
+    index: string,
+    docs: DocInput[],
+    opts?: { threads?: number },
+  ): Promise<{ ok: boolean; count: number }> {
+    for (const d of docs) {
+      assertSafeDocId(d.id);
+    }
+    const qs = opts?.threads
+      ? `?mode=segment&threads=${Math.max(1, Math.trunc(opts.threads))}`
+      : "?mode=segment";
+    return this.requestJson("POST", `/indexes/${encodeURIComponent(index)}/documents${qs}`, docs);
+  }
+
   async getDoc(index: string, id: number): Promise<DocInput | null> {
+    assertSafeDocId(id);
     try {
       return await this.requestJson<DocInput>(
         "GET",
@@ -152,16 +183,42 @@ export class TalonHttpClient {
     }
   }
 
+  async getDocs(index: string, ids: number[]): Promise<(DocInput | null)[]> {
+    for (const id of ids) {
+      assertSafeDocId(id);
+    }
+    const resp = await this.requestJson<{ ok: boolean; docs: (DocInput | null)[] }>(
+      "POST",
+      `/indexes/${encodeURIComponent(index)}/documents/get`,
+      { ids },
+    );
+    return resp.docs;
+  }
+
   async delete(index: string, id: number): Promise<{ ok: boolean }> {
+    assertSafeDocId(id);
     return this.requestJson("DELETE", `/indexes/${encodeURIComponent(index)}/documents/${id}`);
   }
 
-  async flush(index: string): Promise<{ ok: boolean; meta: SegmentMeta }> {
-    return this.requestJson("POST", `/indexes/${encodeURIComponent(index)}/flush`, {});
+  async deleteBatch(index: string, ids: number[]): Promise<{ ok: boolean; count: number }> {
+    for (const id of ids) {
+      assertSafeDocId(id);
+    }
+    return this.requestJson("DELETE", `/indexes/${encodeURIComponent(index)}/documents`, { ids });
   }
 
-  async compact(index: string): Promise<{ ok: boolean; meta: SegmentMeta }> {
-    return this.requestJson("POST", `/indexes/${encodeURIComponent(index)}/compact`, {});
+  async flush(
+    index: string,
+    opts?: { threads?: number },
+  ): Promise<{ ok: boolean; meta: SegmentMeta }> {
+    return this.requestJson("POST", `/indexes/${encodeURIComponent(index)}/flush`, opts ?? {});
+  }
+
+  async compact(
+    index: string,
+    opts?: { threads?: number },
+  ): Promise<{ ok: boolean; meta: SegmentMeta }> {
+    return this.requestJson("POST", `/indexes/${encodeURIComponent(index)}/compact`, opts ?? {});
   }
 
   async search(index: string, query: string, opts?: SimpleSearchOptions): Promise<SearchResponse> {

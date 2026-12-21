@@ -1,9 +1,10 @@
 use crate::analyzer::{damerau_levenshtein_bounded, Analyzer};
 use crate::codec::{bm25f_score_from_qtf, idf, pack_bm25f_tf};
-use crate::doc::{DocInput, FieldMask, FilterSpec};
+use crate::doc::{DocInput, FacetCounts, FieldMask, FilterSpec};
 use crate::schema::IndexSchema;
 use crc32fast::Hasher as Crc32;
 use parking_lot::RwLock;
+use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::fmt;
 use std::fs::{File, OpenOptions};
@@ -170,6 +171,29 @@ impl L0Memtable {
         self.count.load(Ordering::Acquire)
     }
 
+    #[inline]
+    pub fn wal_bytes(&self) -> u64 {
+        self.inner.read().wal_bytes_written
+    }
+
+    #[inline]
+    pub fn term_df(&self, stem: &str) -> u32 {
+        if self.is_empty() {
+            return 0;
+        }
+        self.inner.read().postings.get(stem).map_or(0, |v| v.len() as u32)
+    }
+
+    /// Flush & fsync the L0 WAL to durable storage (used by CDC before advancing checkpoints).
+    pub fn sync_wal(&self) -> std::io::Result<()> {
+        let mut guard = self.inner.write();
+        if let Some(wal) = guard.wal.as_mut() {
+            wal.flush()?;
+            wal.get_ref().sync_data()?;
+        }
+        Ok(())
+    }
+
     fn write_wal_frame_unflushed(
         wal: &mut BufWriter<File>,
         tag: u8,
@@ -187,6 +211,7 @@ impl L0Memtable {
     }
 
     /// Append a batch of CRC32-framed Upserts with a single WAL flush and single memtable lock.
+    /// Batches of `>= 64` documents tokenize and serialize in parallel while preserving input order.
     pub fn insert_batch(
         &self,
         docs: Vec<DocInput>,
@@ -195,14 +220,27 @@ impl L0Memtable {
         avgdl_code: f32,
         avgdl_body: f32,
     ) -> std::io::Result<u64> {
-        let mut payloads = Vec::with_capacity(docs.len());
-        for d in &docs {
-            payloads.push(serde_json::to_vec(d).map_err(std::io::Error::other)?);
-        }
-        let prepared: Vec<_> = docs
-            .into_iter()
-            .map(|doc| prepare_l0_doc(doc, schema, avgdl_title, avgdl_code, avgdl_body))
-            .collect();
+        let (payloads, prepared): (Vec<Vec<u8>>, Vec<PreparedL0Doc>) = if docs.len() >= 64 {
+            let encoded: std::io::Result<Vec<(Vec<u8>, PreparedL0Doc)>> = docs
+                .into_par_iter()
+                .map(|doc| {
+                    let payload = serde_json::to_vec(&doc).map_err(std::io::Error::other)?;
+                    let prep = prepare_l0_doc(doc, schema, avgdl_title, avgdl_code, avgdl_body);
+                    Ok((payload, prep))
+                })
+                .collect();
+            encoded?.into_iter().unzip()
+        } else {
+            let mut payloads = Vec::with_capacity(docs.len());
+            for d in &docs {
+                payloads.push(serde_json::to_vec(d).map_err(std::io::Error::other)?);
+            }
+            let prepared = docs
+                .into_iter()
+                .map(|doc| prepare_l0_doc(doc, schema, avgdl_title, avgdl_code, avgdl_body))
+                .collect();
+            (payloads, prepared)
+        };
 
         let mut guard = self.inner.write();
         if let Some(wal) = guard.wal.as_mut() {
@@ -226,23 +264,37 @@ impl L0Memtable {
         Ok(new_offset)
     }
 
-    /// Append CRC32-framed Delete to WAL, mark any L0 copy dead, and return new WAL offset.
-    pub fn delete(&self, doc_id: u64) -> std::io::Result<u64> {
-        let payload = doc_id.to_le_bytes();
+    /// Append a batch of CRC32-framed Deletes under one WAL flush and one memtable lock.
+    pub fn delete_batch(&self, doc_ids: &[u64]) -> std::io::Result<u64> {
         let mut guard = self.inner.write();
         if let Some(wal) = guard.wal.as_mut() {
-            let written = Self::write_wal_frame_unflushed(wal, WAL_TAG_DELETE, &payload)?;
+            let mut total = 0u64;
+            for &doc_id in doc_ids {
+                let payload = doc_id.to_le_bytes();
+                total += Self::write_wal_frame_unflushed(wal, WAL_TAG_DELETE, &payload)?;
+            }
             wal.flush()?;
-            guard.wal_bytes_written += written;
+            guard.wal_bytes_written += total;
         }
         let new_offset = guard.wal_bytes_written;
-        if let Some(prev_idx) = guard.id_to_local.remove(&doc_id) {
-            if guard.docs[prev_idx as usize].live {
-                guard.docs[prev_idx as usize].live = false;
-                self.count.fetch_sub(1, Ordering::Release);
+        let mut removed = 0usize;
+        for &doc_id in doc_ids {
+            if let Some(prev_idx) = guard.id_to_local.remove(&doc_id) {
+                if guard.docs[prev_idx as usize].live {
+                    guard.docs[prev_idx as usize].live = false;
+                    removed += 1;
+                }
             }
         }
+        if removed > 0 {
+            self.count.fetch_sub(removed, Ordering::Release);
+        }
         Ok(new_offset)
+    }
+
+    /// Append CRC32-framed Delete to WAL, mark any L0 copy dead, and return new WAL offset.
+    pub fn delete(&self, doc_id: u64) -> std::io::Result<u64> {
+        self.delete_batch(&[doc_id])
     }
 
     fn apply_delete_in_mem(&self, doc_id: u64) {
@@ -319,22 +371,31 @@ impl L0Memtable {
         true
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "L0 term scorer with global IDFs and optional facets"
+    )]
     pub fn search_terms(
         &self,
         stems: &[String],
+        term_idfs: Option<&[f32]>,
         require_all: bool,
         field_mask: FieldMask,
         filter: &FilterSpec,
         total_corpus_docs: u32,
-    ) -> Vec<(u64, f32)> {
+        limit: usize,
+        mut facets_out: Option<&mut FacetCounts>,
+    ) -> (Vec<(u64, f32)>, u64) {
         if self.is_empty() || stems.is_empty() {
-            return Vec::new();
+            return (Vec::new(), 0);
         }
         let guard = self.inner.read();
         let mut doc_scores: FxHashMap<u32, (f32, usize)> = FxHashMap::default();
-        for stem in stems {
+        for (si, stem) in stems.iter().enumerate() {
             if let Some(plist) = guard.postings.get(stem) {
-                let term_idf = idf(total_corpus_docs.max(1), plist.len() as u32);
+                let term_idf = term_idfs
+                    .and_then(|s| s.get(si).copied())
+                    .unwrap_or_else(|| idf(total_corpus_docs.max(1), plist.len() as u32));
                 for p in plist {
                     if field_mask == FieldMask::TitleAndCode && (p.packed_tf & 1) == 0 {
                         continue;
@@ -354,39 +415,55 @@ impl L0Memtable {
                 }
             }
         }
-        let mut out = Vec::new();
+        let mut total = 0u64;
+        let mut out = Vec::with_capacity(doc_scores.len().min(limit.max(1)));
         for (idx, (sc, matched)) in doc_scores {
             if !require_all || matched == stems.len() {
-                out.push((guard.docs[idx as usize].doc.id, sc));
+                total += 1;
+                let doc = &guard.docs[idx as usize].doc;
+                if let Some(ref mut fc) = facets_out {
+                    accumulate_doc_facets(fc, doc);
+                }
+                out.push((doc.id, sc));
             }
         }
-        out
+        if out.len() > limit {
+            out.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            out.truncate(limit);
+        }
+        (out, total)
     }
 
     pub fn search_phrase(
         &self,
         stems: &[String],
+        term_idfs: Option<&[f32]>,
         filter: &FilterSpec,
         total_corpus_docs: u32,
-        need_body: bool,
-    ) -> Vec<(u64, f32, String, Option<u32>)> {
+        limit: usize,
+        mut facets_out: Option<&mut FacetCounts>,
+    ) -> (Vec<(u64, f32, Option<u32>)>, u64) {
         if self.is_empty() || stems.is_empty() {
-            return Vec::new();
+            return (Vec::new(), 0);
         }
         let guard = self.inner.read();
         let mut lists: Vec<&[L0Posting]> = Vec::with_capacity(stems.len());
         let mut idfs: Vec<f32> = Vec::with_capacity(stems.len());
         let n_docs = total_corpus_docs.max(1);
-        for st in stems {
+        for (si, st) in stems.iter().enumerate() {
             let Some(pl) = guard.postings.get(st) else {
-                return Vec::new();
+                return (Vec::new(), 0);
             };
             lists.push(pl.as_slice());
-            idfs.push(idf(n_docs, pl.len() as u32));
+            let tidf = term_idfs
+                .and_then(|s| s.get(si).copied())
+                .unwrap_or_else(|| idf(n_docs, pl.len() as u32));
+            idfs.push(tidf);
         }
         let mut cursors = vec![0usize; lists.len()];
         let mut term_pos: Vec<&[u32]> = Vec::with_capacity(stems.len());
         let mut out = Vec::new();
+        let mut total = 0u64;
 
         for p0 in lists[0] {
             let target = p0.local_idx;
@@ -415,13 +492,20 @@ impl L0Memtable {
             }
             if matched {
                 if let Some((in_title, first_body_pos)) = match_exact_phrase(&term_pos) {
+                    total += 1;
+                    if let Some(ref mut fc) = facets_out {
+                        accumulate_doc_facets(fc, &entry.doc);
+                    }
                     let boost = if in_title { 2.5 } else { 1.0 };
-                    let body = if need_body { entry.doc.body.clone() } else { String::new() };
-                    out.push((entry.doc.id, score * boost, body, first_body_pos));
+                    out.push((entry.doc.id, score * boost, first_body_pos));
                 }
             }
         }
-        out
+        if out.len() > limit {
+            out.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            out.truncate(limit);
+        }
+        (out, total)
     }
 
     pub fn collect_infix_stems(
@@ -648,10 +732,26 @@ pub fn has_pair_at_delta(pos_a: &[u32], pos_b: &[u32], delta: i32) -> bool {
     false
 }
 
-/// Compute the best field-weighted proximity score across title (`3.0x`), code (`2.0x`), and body (`1.0x`),
-/// using zero-allocation direct scanning over `(pos << 2) | field_id` slices.
-pub fn best_weighted_proximity(term_positions: &[&[u32]]) -> Option<f32> {
-    best_weighted_proximity_masked(term_positions, 0b111)
+fn inc_facet<K: Ord>(vec: &mut Vec<(K, u64)>, key: K) {
+    match vec.binary_search_by(|(k, _)| k.cmp(&key)) {
+        Ok(idx) => vec[idx].1 += 1,
+        Err(idx) => vec.insert(idx, (key, 1)),
+    }
+}
+
+fn accumulate_doc_facets(fc: &mut FacetCounts, doc: &DocInput) {
+    if doc.tenant_id != 0 {
+        inc_facet(&mut fc.tenants, doc.tenant_id);
+    }
+    if !doc.status.is_empty() {
+        inc_facet(&mut fc.statuses, doc.status.clone());
+    }
+    if !doc.category.is_empty() {
+        inc_facet(&mut fc.categories, doc.category.clone());
+    }
+    if doc.year != 0 {
+        inc_facet(&mut fc.years, doc.year);
+    }
 }
 
 /// Internal field-masked proximity scorer (`bit 0 = title`, `bit 1 = code`, `bit 2 = body`) that

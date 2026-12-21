@@ -1,12 +1,11 @@
 use crate::analyzer::Analyzer;
 use crate::codec::{
     bm25f_score_from_qtf, encode_posting_list_flat, idf, pack_bm25f_tf, read_varint, write_varint,
-    zstd_decompress_into, EncodeScratch, BLOCK_LEN, COLD_ZSTD_LEVEL,
+    zstd_decompress_into, EncodeScratch, COLD_ZSTD_LEVEL,
 };
 use crate::dict::{build_dicts, InfixDict, TermDict, TermMeta};
 use crate::doc::{deserialize_null_default, DocInput, FilterSpec};
 use crate::schema::IndexSchema;
-use bitpacking::{BitPacker, BitPacker4x};
 use memmap2::{Advice, Mmap};
 use parking_lot::Mutex;
 use rayon::prelude::*;
@@ -18,25 +17,72 @@ use std::cell::RefCell;
 use std::fmt;
 use std::fs::{self, File};
 use std::hash::{BuildHasher, Hash};
-use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
+use std::io::{self, BufWriter, Seek, SeekFrom, Write};
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use zstd::dict::{DecoderDictionary, EncoderDictionary};
 
 pub const DOC_STORE_BLOCK_SIZE: usize = 16;
 const WAVE_TARGET_BYTES: usize = 256 * 1024 * 1024;
-const DOCID_MAGIC: u32 = 0x544C_444B; // "TLDK"
+const DOCID_MAGIC: u32 = 0x544C_4432; // "TLD2"
 const DOCID_FILE_HDR: usize = 32;
-const DOCSTORE_IDX_V2_MAGIC: u32 = 0x5444_5832; // "TDX2"
-const DOCID_HDR_BYTES: usize = 28;
 const DOCID_MODE_CONSECUTIVE: u8 = 0;
-const DOCID_MODE_DELTA_BP128: u8 = 1;
+const DOCID_MODE_U32_OFFSET: u8 = 1;
 const DOCID_MODE_RAW_U64: u8 = 2;
-const DOCID_MODE_BP128_OFFSET: u8 = 3;
+const DOCSTORE_IDX_V2_MAGIC: u32 = 0x5444_5832; // "TDX2"
+const DOCSTORE_IDX_V2_U64_MAGIC: u32 = 0x5444_5833; // "TDX3"
 const FILTER_CACHE_CAP: usize = 64;
+const FILTER_CACHE_MAX_BYTES: usize = 4 * 1024 * 1024;
 
-/// Cached filter resolution: intersected Roaring bitmap + optional contiguous `[lo, hi]` span.
-pub type CachedFilter = (Arc<RoaringBitmap>, Option<(u32, u32)>);
+static NEXT_SEGMENT_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Cached filter resolution: empty, contiguous `[lo, hi]` docID span (8 B), or Roaring bitmap.
+#[derive(Debug, Clone)]
+pub enum CachedFilter {
+    Empty,
+    Range(u32, u32),
+    Bitmap(Arc<RoaringBitmap>),
+}
+
+/// Compact in-memory `docstore.idx` representation: `Vec<u32>` (`4 B/block`) for `< 4 GiB`
+/// docstore files, or `Vec<u64>` cumulative offsets for larger segments.
+#[derive(Debug)]
+pub enum DocstoreIndex {
+    U32(Vec<u32>),
+    U64(Vec<u64>),
+}
+
+impl DocstoreIndex {
+    #[inline]
+    pub fn len(&self) -> usize {
+        match self {
+            Self::U32(v) => v.len().saturating_sub(1),
+            Self::U64(v) => v.len().saturating_sub(1),
+        }
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    #[inline]
+    pub fn get(&self, idx: usize) -> Option<(u64, u32)> {
+        match self {
+            Self::U32(v) => {
+                let s = *v.get(idx)?;
+                let e = *v.get(idx + 1)?;
+                Some((u64::from(s), e - s))
+            }
+            Self::U64(v) => {
+                let s = *v.get(idx)?;
+                let e = *v.get(idx + 1)?;
+                Some((s, (e - s) as u32))
+            }
+        }
+    }
+}
 
 #[cfg(target_env = "gnu")]
 #[expect(unsafe_code, reason = "glibc malloc_trim returns temporary build arenas to the OS")]
@@ -53,14 +99,14 @@ fn trim_allocator() {
 fn trim_allocator() {}
 
 struct DocBlockCache {
-    seg_ptr: usize,
+    seg_id: u64,
     block_idx: usize,
     raw: Vec<u8>,
 }
 
 thread_local! {
     static DOC_DECODE_CACHE: RefCell<DocBlockCache> = RefCell::new(DocBlockCache {
-        seg_ptr: 0,
+        seg_id: 0,
         block_idx: usize::MAX,
         raw: Vec::with_capacity(32 * 1024),
     });
@@ -159,127 +205,78 @@ struct ChunkOutput {
 
 type ShardResult = (Vec<(String, TermMeta)>, Vec<u8>, Vec<u8>);
 
-struct DocIdBlockWriter {
-    doc_count: u32,
+/// Flat O(1) `docids.bin` writer: stores zero payload bytes when consecutive, `[u32]` offsets
+/// relative to `min_ext_id` when span fits in `u32`, or raw `[u64]` otherwise.
+struct DocIdWriter {
+    ids: Vec<u64>,
     min_ext_id: u64,
     max_ext_id: u64,
     prev_ext_id: Option<u64>,
     monotonic: bool,
-    headers: Vec<[u8; DOCID_HDR_BYTES]>,
-    payload: Vec<u8>,
-    tail: Vec<u64>,
-    bp: BitPacker4x,
+    consecutive: bool,
 }
 
-impl DocIdBlockWriter {
+impl DocIdWriter {
     fn new() -> Self {
         Self {
-            doc_count: 0,
+            ids: Vec::new(),
             min_ext_id: u64::MAX,
             max_ext_id: 0,
             prev_ext_id: None,
             monotonic: true,
-            headers: Vec::with_capacity(2048),
-            payload: Vec::new(),
-            tail: Vec::with_capacity(BLOCK_LEN),
-            bp: BitPacker4x::new(),
+            consecutive: true,
         }
     }
 
     fn push_slice(&mut self, ids: &[u64]) {
+        self.ids.reserve(ids.len());
         for &id in ids {
             self.min_ext_id = self.min_ext_id.min(id);
             self.max_ext_id = self.max_ext_id.max(id);
-            if self.prev_ext_id.is_some_and(|prev| id <= prev) {
-                self.monotonic = false;
+            if let Some(prev) = self.prev_ext_id {
+                if id <= prev {
+                    self.monotonic = false;
+                }
+                if id != prev.wrapping_add(1) {
+                    self.consecutive = false;
+                }
             }
             self.prev_ext_id = Some(id);
-            self.tail.push(id);
-            self.doc_count += 1;
-            if self.tail.len() == BLOCK_LEN {
-                self.flush_block();
-            }
+            self.ids.push(id);
         }
     }
 
-    fn flush_block(&mut self) {
-        if self.tail.is_empty() {
-            return;
-        }
-        let cnt = self.tail.len();
-        let first_id = self.tail[0];
-        let payload_off = self.payload.len() as u64;
-
-        let mut is_consecutive = true;
-        let mut is_mono_u32 = cnt == BLOCK_LEN;
-        let mut min_id = first_id;
-        let mut max_id = first_id;
-        for i in 1..cnt {
-            let cur = self.tail[i];
-            min_id = min_id.min(cur);
-            max_id = max_id.max(cur);
-            if cur != first_id.wrapping_add(i as u64) {
-                is_consecutive = false;
-            }
-            if is_mono_u32 && (cur < self.tail[i - 1] || cur - first_id > u64::from(u32::MAX)) {
-                is_mono_u32 = false;
-            }
-        }
-
-        let (base_id, mode, bits) = if is_consecutive {
-            (first_id, DOCID_MODE_CONSECUTIVE, 0u8)
-        } else if is_mono_u32 {
-            let mut rel = [0u32; BLOCK_LEN];
-            for i in 0..BLOCK_LEN {
-                rel[i] = (self.tail[i] - first_id) as u32;
-            }
-            let b = self.bp.num_bits_sorted(0, &rel);
-            let mut cbuf = [0u8; 4 * BLOCK_LEN];
-            let written = self.bp.compress_sorted(0, &rel, &mut cbuf, b);
-            self.payload.extend_from_slice(&cbuf[..written]);
-            (first_id, DOCID_MODE_DELTA_BP128, b)
-        } else if cnt == BLOCK_LEN && u32::try_from(max_id - min_id).is_ok() {
-            let mut rel = [0u32; BLOCK_LEN];
-            for i in 0..BLOCK_LEN {
-                rel[i] = (self.tail[i] - min_id) as u32;
-            }
-            let b = self.bp.num_bits(&rel);
-            let mut cbuf = [0u8; 4 * BLOCK_LEN];
-            let written = self.bp.compress(&rel, &mut cbuf, b);
-            self.payload.extend_from_slice(&cbuf[..written]);
-            (min_id, DOCID_MODE_BP128_OFFSET, b)
+    fn write_to_file(self, path: &Path) -> io::Result<()> {
+        let doc_count = self.ids.len() as u32;
+        let (min_id, max_id) =
+            if doc_count == 0 { (0, 0) } else { (self.min_ext_id, self.max_ext_id) };
+        let mode = if doc_count == 0 || self.consecutive {
+            DOCID_MODE_CONSECUTIVE
+        } else if u32::try_from(max_id - min_id).is_ok() {
+            DOCID_MODE_U32_OFFSET
         } else {
-            for &id in &self.tail {
-                self.payload.extend_from_slice(&id.to_le_bytes());
-            }
-            (min_id, DOCID_MODE_RAW_U64, 0u8)
+            DOCID_MODE_RAW_U64
         };
-
-        let mut hdr = [0u8; DOCID_HDR_BYTES];
-        hdr[0..8].copy_from_slice(&base_id.to_le_bytes());
-        hdr[8..16].copy_from_slice(&max_id.to_le_bytes());
-        hdr[16..24].copy_from_slice(&payload_off.to_le_bytes());
-        hdr[24] = mode;
-        hdr[25] = bits;
-        hdr[26] = cnt as u8;
-        hdr[27] = 0;
-        self.headers.push(hdr);
-        self.tail.clear();
-    }
-
-    fn write_to_file(mut self, path: &Path) -> io::Result<()> {
-        self.flush_block();
         let mut w = BufWriter::with_capacity(256 * 1024, File::create(path)?);
         w.write_all(&DOCID_MAGIC.to_le_bytes())?;
-        w.write_all(&self.doc_count.to_le_bytes())?;
-        w.write_all(&(self.headers.len() as u32).to_le_bytes())?;
-        w.write_all(&self.min_ext_id.to_le_bytes())?;
-        w.write_all(&self.max_ext_id.to_le_bytes())?;
-        w.write_all(&[u8::from(self.monotonic), 0, 0, 0])?;
-        for h in &self.headers {
-            w.write_all(h)?;
+        w.write_all(&doc_count.to_le_bytes())?;
+        w.write_all(&[mode, u8::from(self.monotonic), 0, 0])?;
+        w.write_all(&min_id.to_le_bytes())?;
+        w.write_all(&max_id.to_le_bytes())?;
+        w.write_all(&0u32.to_le_bytes())?;
+        match mode {
+            DOCID_MODE_CONSECUTIVE => {}
+            DOCID_MODE_U32_OFFSET => {
+                for &id in &self.ids {
+                    w.write_all(&((id - min_id) as u32).to_le_bytes())?;
+                }
+            }
+            _ => {
+                for &id in &self.ids {
+                    w.write_all(&id.to_le_bytes())?;
+                }
+            }
         }
-        w.write_all(&self.payload)?;
         w.flush()
     }
 }
@@ -300,7 +297,7 @@ pub fn build_empty_segment(index_dir: &Path, schema: &IndexSchema) -> io::Result
     File::create(index_dir.join("postings.bin"))?;
     File::create(index_dir.join("positions.bin"))?;
     File::create(index_dir.join("docstore.bin"))?;
-    DocIdBlockWriter::new().write_to_file(&index_dir.join("docids.bin"))?;
+    DocIdWriter::new().write_to_file(&index_dir.join("docids.bin"))?;
     write_docstore_index(&index_dir.join("docstore.idx"), &[])?;
     write_roaring_binary(
         &index_dir.join("roaring.bin"),
@@ -324,26 +321,6 @@ pub fn build_empty_segment(index_dir: &Path, schema: &IndexSchema) -> io::Result
         index_dir.join("meta.json"),
         serde_json::to_vec_pretty(&meta).map_err(io::Error::other)?,
     )?;
-    Ok(meta)
-}
-
-/// Parallel builder from a JSONL file into a single compacted `MmapSegment`.
-pub fn build_segment_from_jsonl(
-    jsonl_path: &Path,
-    index_dir: &Path,
-    schema: &IndexSchema,
-    num_threads: usize,
-) -> io::Result<SegmentMeta> {
-    fs::create_dir_all(index_dir)?;
-    let file = File::open(jsonl_path)?;
-    if file.metadata()?.len() == 0 {
-        return build_empty_segment(index_dir, schema);
-    }
-    #[expect(unsafe_code, reason = "read-only mmap of immutable input JSONL file during build")]
-    let mmap = unsafe { Mmap::map(&file)? };
-    let meta = build_segment_from_jsonl_slice(&mmap, index_dir, schema, num_threads)?;
-    drop(mmap);
-    trim_allocator();
     Ok(meta)
 }
 
@@ -396,27 +373,43 @@ fn build_segment_from_jsonl_slice(
 ) -> io::Result<SegmentMeta> {
     fs::create_dir_all(index_dir)?;
     let threads = num_threads.max(1);
-    let zstd_dict = train_docstore_dict_from_jsonl(data);
+    let pool =
+        rayon::ThreadPoolBuilder::new().num_threads(threads).build().map_err(io::Error::other)?;
+
+    // Overlap Zstd dictionary training with Pass-1 sort-key extraction in parallel.
+    let raw_slices = split_aligned_byte_ranges_count(data, threads, 1);
+    let (zstd_dict, per_slice_keys): (Vec<u8>, Vec<io::Result<Vec<SortLineKey>>>) =
+        pool.install(|| {
+            rayon::join(
+                || train_docstore_dict_from_jsonl(data),
+                || {
+                    raw_slices
+                        .par_iter()
+                        .map(|&(s, e)| extract_sort_keys_slice(data, s, e))
+                        .collect()
+                },
+            )
+        });
+
+    // Propagate every parse error BEFORE checking emptiness so malformed JSONL never builds empty.
+    let mut validated: Vec<Vec<SortLineKey>> = Vec::with_capacity(per_slice_keys.len());
+    let mut total_k = 0usize;
+    for r in per_slice_keys {
+        let v = r?;
+        total_k += v.len();
+        validated.push(v);
+    }
+    if total_k == 0 {
+        return build_empty_segment(index_dir, schema);
+    }
+
     fs::write(index_dir.join("docstore.dict"), &zstd_dict)?;
     let docstore_cdict =
         (!zstd_dict.is_empty()).then(|| EncoderDictionary::copy(&zstd_dict, COLD_ZSTD_LEVEL));
 
-    let pool =
-        rayon::ThreadPoolBuilder::new().num_threads(threads).build().map_err(io::Error::other)?;
-
-    // Index-time DocID clustering by `(tenant_id, status, year DESC, id)` collapses ACL
-    // filters into single contiguous docID ranges and shrinks roaring.bin + docstore.bin.
-    let raw_slices = split_aligned_byte_ranges_count(data, threads, 1);
-    let per_slice_keys: Vec<io::Result<Vec<SortLineKey>>> = pool.install(|| {
-        raw_slices.par_iter().map(|&(s, e)| extract_sort_keys_slice(data, s, e)).collect()
-    });
-    let total_k: usize = per_slice_keys.iter().filter_map(|r| r.as_ref().ok()).map(Vec::len).sum();
-    if total_k == 0 {
-        return build_empty_segment(index_dir, schema);
-    }
     let mut all_keys: Vec<SortLineKey> = Vec::with_capacity(total_k);
-    for r in per_slice_keys {
-        all_keys.extend(r?);
+    for v in validated {
+        all_keys.extend(v);
     }
     pool.install(|| {
         all_keys.par_sort_unstable_by_key(|k| (k.tenant_id, k.status_key, k.year_rev, k.ext_id));
@@ -445,7 +438,7 @@ fn finalize_chunks_to_segment(
     index_dir: &Path,
     schema: &IndexSchema,
 ) -> io::Result<SegmentMeta> {
-    let mut docids_builder = DocIdBlockWriter::new();
+    let mut docids_builder = DocIdWriter::new();
     let mut docstore_writer =
         BufWriter::with_capacity(512 * 1024, File::create(index_dir.join("docstore.bin"))?);
     let mut docstore_offset = 0u64;
@@ -730,9 +723,13 @@ pub fn compact_segments_and_l0(
         let dead = tombstones.get(seg_idx);
         for blk_idx in 0..seg.docstore_blocks.len() {
             let base = (blk_idx * DOC_STORE_BLOCK_SIZE) as u32;
-            for (slot, d) in
-                seg.decode_stored_block(blk_idx).unwrap_or_default().into_iter().enumerate()
-            {
+            let docs_in_blk = seg.decode_stored_block(blk_idx).ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("corrupt docstore block {blk_idx} during compaction"),
+                )
+            })?;
+            for (slot, d) in docs_in_blk.into_iter().enumerate() {
                 if dead.is_none_or(|bm| bm.is_empty() || !bm.contains(base + slot as u32)) {
                     merged.push(d);
                 }
@@ -967,15 +964,44 @@ fn split_aligned_byte_ranges(
 }
 
 /// Splits `data` into up to `count` ranges aligned to multiples of `align_lines` non-empty lines.
+/// Uses an O(`count`) byte-offset jump when `align_lines == 1`, avoiding a serial full-file scan.
 fn split_aligned_byte_ranges_count(
     data: &[u8],
     count: usize,
     align_lines: usize,
 ) -> Vec<(usize, usize)> {
+    let total = data.len();
+    if total == 0 {
+        return Vec::new();
+    }
     let n = count.max(1);
-    let target = (data.len() / n).max(1);
+    if align_lines <= 1 {
+        let mut ranges = Vec::with_capacity(n);
+        let mut start = 0usize;
+        for i in 1..n {
+            let approx = (total * i) / n;
+            if approx <= start {
+                continue;
+            }
+            if approx >= total {
+                break;
+            }
+            let next_nl = match data[approx..].iter().position(|&b| b == b'\n') {
+                Some(off) => approx + off + 1,
+                None => total,
+            };
+            if next_nl > start {
+                ranges.push((start, next_nl));
+                start = next_nl;
+            }
+        }
+        if start < total {
+            ranges.push((start, total));
+        }
+        return ranges;
+    }
+    let target = (total / n).max(1);
     let mut ranges = split_aligned_byte_ranges(data, target, align_lines);
-    // Merge any tiny extra tail slice into the final range so we stay within `n` chunks.
     while ranges.len() > n {
         let last = ranges.pop().unwrap();
         if let Some(prev) = ranges.last_mut() {
@@ -1018,6 +1044,163 @@ fn pack_status_key(s: &str) -> u64 {
     }
 }
 
+/// Fast zero-allocation ASCII JSON prefix scanner for `(ext_id, tenant_id, status_key, year)`.
+/// Stops immediately once all 4 sort keys are found (skipping ~85% of each line's `body` text).
+/// Returns `None` on escaped strings, nested structures, or missing keys so the caller falls back
+/// to full `serde_json::from_slice::<SortKeyBorrowed>`.
+#[inline]
+fn fast_extract_sort_key(line: &[u8]) -> Option<(u64, u32, u64, u32)> {
+    let n = line.len();
+    let mut i = 0usize;
+    while i < n && line[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    if i >= n || line[i] != b'{' {
+        return None;
+    }
+    i += 1;
+    let mut id: Option<u64> = None;
+    let mut tenant_id: Option<u32> = None;
+    let mut status_key: Option<u64> = None;
+    let mut year: Option<u32> = None;
+
+    while i < n {
+        while i < n && (line[i].is_ascii_whitespace() || line[i] == b',') {
+            i += 1;
+        }
+        if i >= n || line[i] == b'}' {
+            break;
+        }
+        if line[i] != b'"' {
+            return None;
+        }
+        i += 1;
+        let kstart = i;
+        while i < n && line[i] != b'"' {
+            if line[i] == b'\\' {
+                return None;
+            }
+            i += 1;
+        }
+        if i >= n {
+            return None;
+        }
+        let key = &line[kstart..i];
+        i += 1;
+        while i < n && line[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= n || line[i] != b':' {
+            return None;
+        }
+        i += 1;
+        while i < n && line[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= n {
+            return None;
+        }
+        match key {
+            b"id" => {
+                let mut v = 0u64;
+                let dstart = i;
+                while i < n && line[i].is_ascii_digit() {
+                    v = v.checked_mul(10)?.checked_add(u64::from(line[i] - b'0'))?;
+                    i += 1;
+                }
+                if i == dstart {
+                    return None;
+                }
+                id = Some(v);
+            }
+            b"tenant_id" => {
+                if line[i..].starts_with(b"null") {
+                    i += 4;
+                    tenant_id = Some(0);
+                } else {
+                    let mut v = 0u32;
+                    let dstart = i;
+                    while i < n && line[i].is_ascii_digit() {
+                        v = v.checked_mul(10)?.checked_add(u32::from(line[i] - b'0'))?;
+                        i += 1;
+                    }
+                    if i == dstart {
+                        return None;
+                    }
+                    tenant_id = Some(v);
+                }
+            }
+            b"year" => {
+                if line[i..].starts_with(b"null") {
+                    i += 4;
+                    year = Some(0);
+                } else {
+                    let mut v = 0u32;
+                    let dstart = i;
+                    while i < n && line[i].is_ascii_digit() {
+                        v = v.checked_mul(10)?.checked_add(u32::from(line[i] - b'0'))?;
+                        i += 1;
+                    }
+                    if i == dstart {
+                        return None;
+                    }
+                    year = Some(v);
+                }
+            }
+            b"status" => {
+                if line[i..].starts_with(b"null") {
+                    i += 4;
+                    status_key = Some(0);
+                } else if line[i] == b'"' {
+                    i += 1;
+                    let vstart = i;
+                    while i < n && line[i] != b'"' {
+                        if line[i] == b'\\' {
+                            return None;
+                        }
+                        i += 1;
+                    }
+                    if i >= n {
+                        return None;
+                    }
+                    let s = std::str::from_utf8(&line[vstart..i]).ok()?;
+                    status_key = Some(pack_status_key(s));
+                    i += 1;
+                } else {
+                    return None;
+                }
+            }
+            _ => {
+                // Skip simple string / number / literal values; bail to serde on nested objects/arrays.
+                if line[i] == b'"' {
+                    i += 1;
+                    while i < n && line[i] != b'"' {
+                        if line[i] == b'\\' {
+                            i += 2;
+                            continue;
+                        }
+                        i += 1;
+                    }
+                    if i >= n {
+                        return None;
+                    }
+                    i += 1;
+                } else if line[i] == b'{' || line[i] == b'[' {
+                    return None;
+                } else {
+                    while i < n && line[i] != b',' && line[i] != b'}' {
+                        i += 1;
+                    }
+                }
+            }
+        }
+        if let (Some(ext_id), Some(t), Some(sk), Some(y)) = (id, tenant_id, status_key, year) {
+            return Some((ext_id, t, sk, y));
+        }
+    }
+    None
+}
+
 fn extract_sort_keys_slice(data: &[u8], start: usize, end: usize) -> io::Result<Vec<SortLineKey>> {
     let mut keys = Vec::with_capacity(((end - start) / 420).max(64));
     let mut pos = start;
@@ -1029,19 +1212,25 @@ fn extract_sort_keys_slice(data: &[u8], start: usize, end: usize) -> io::Result<
         let line = &data[pos..line_end];
         let next_pos = if line_end < end { line_end + 1 } else { end };
         if !line.is_empty() && !line.iter().all(|&b| b <= b' ') {
-            let sk: SortKeyBorrowed<'_> = serde_json::from_slice(line).map_err(|e| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!(
-                        "invalid JSONL document (expected numeric `id` and string fields): {e}"
-                    ),
-                )
-            })?;
+            let (ext_id, tenant_id, status_key, year) =
+                if let Some(fast) = fast_extract_sort_key(line) {
+                    fast
+                } else {
+                    let sk: SortKeyBorrowed<'_> = serde_json::from_slice(line).map_err(|e| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!(
+                            "invalid JSONL document (expected numeric `id` and string fields): {e}"
+                        ),
+                        )
+                    })?;
+                    (sk.id, sk.tenant_id, pack_status_key(sk.status.as_ref()), sk.year)
+                };
             keys.push(SortLineKey {
-                tenant_id: sk.tenant_id,
-                status_key: pack_status_key(sk.status.as_ref()),
-                year_rev: u32::MAX - sk.year,
-                ext_id: sk.id,
+                tenant_id,
+                status_key,
+                year_rev: u32::MAX - year,
+                ext_id,
                 start: pos,
                 end: line_end,
             });
@@ -1493,6 +1682,60 @@ fn borrow_body_from_raw(raw: &[u8], target_idx: usize) -> Option<&str> {
     None
 }
 
+fn read_single_col_string(
+    raw: &[u8],
+    c: &mut usize,
+    count: usize,
+    target_idx: usize,
+) -> Option<String> {
+    let mut chosen = None;
+    for i in 0..count {
+        if *c >= raw.len() {
+            return None;
+        }
+        let slen = read_varint(raw, c) as usize;
+        let bytes = raw.get(*c..*c + slen)?;
+        *c += slen;
+        if i == target_idx {
+            chosen = Some(String::from_utf8_lossy(bytes).into_owned());
+        }
+    }
+    chosen
+}
+
+/// Decodes only the single `target_idx` document inside a columnar docstore block (avoids
+/// allocating 75 unnecessary `String`s for the other 15 documents in the block).
+fn decode_single_doc_from_raw(raw: &[u8], target_idx: usize, ext_id: u64) -> Option<DocInput> {
+    if raw.len() < 5 || (raw[0] & 0x80) == 0 {
+        return None;
+    }
+    let count = (raw[0] & 0x7f) as usize;
+    if target_idx >= count {
+        return None;
+    }
+    let mut c = 5usize;
+    let mut tenant_id = 0u32;
+    for i in 0..count {
+        let v = read_varint(raw, &mut c);
+        if i == target_idx {
+            tenant_id = v;
+        }
+    }
+    let mut year = 0u32;
+    for i in 0..count {
+        let v = read_varint(raw, &mut c);
+        if i == target_idx {
+            year = v;
+        }
+    }
+    let category = read_single_col_string(raw, &mut c, count, target_idx)?;
+    let status = read_single_col_string(raw, &mut c, count, target_idx)?;
+    let title = read_single_col_string(raw, &mut c, count, target_idx)?;
+    let code = read_single_col_string(raw, &mut c, count, target_idx)?;
+    let body = read_single_col_string(raw, &mut c, count, target_idx)?;
+    Some(DocInput { id: ext_id, tenant_id, category, status, year, code, title, body })
+}
+
 fn write_docstore_index(path: &Path, blocks: &[(u64, u32)]) -> io::Result<()> {
     let end_off = blocks.last().map_or(0u64, |&(off, len)| off + u64::from(len));
     if u32::try_from(end_off).is_ok() {
@@ -1505,43 +1748,48 @@ fn write_docstore_index(path: &Path, blocks: &[(u64, u32)]) -> io::Result<()> {
         out.extend_from_slice(&(end_off as u32).to_le_bytes());
         return fs::write(path, &out);
     }
-    let mut out = Vec::with_capacity(4 + blocks.len() * 12);
+    let mut out = Vec::with_capacity(8 + (blocks.len() + 1) * 8);
+    out.extend_from_slice(&DOCSTORE_IDX_V2_U64_MAGIC.to_le_bytes());
     out.extend_from_slice(&(blocks.len() as u32).to_le_bytes());
-    for &(off, len) in blocks {
+    for &(off, _) in blocks {
         out.extend_from_slice(&off.to_le_bytes());
-        out.extend_from_slice(&len.to_le_bytes());
     }
+    out.extend_from_slice(&end_off.to_le_bytes());
     fs::write(path, &out)
 }
 
-fn read_docstore_index(path: &Path) -> io::Result<Vec<(u64, u32)>> {
+fn read_docstore_index(path: &Path) -> io::Result<DocstoreIndex> {
     let raw = fs::read(path)?;
-    if raw.len() < 4 {
-        return Ok(Vec::new());
+    if raw.len() < 8 {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "truncated docstore.idx"));
     }
-    let first = u32::from_le_bytes(raw[0..4].try_into().unwrap());
-    if first == DOCSTORE_IDX_V2_MAGIC && raw.len() >= 8 {
-        let n = u32::from_le_bytes(raw[4..8].try_into().unwrap()) as usize;
-        let mut out = Vec::with_capacity(n);
-        let mut prev = u32::from_le_bytes(raw[8..12].try_into().unwrap());
-        for i in 0..n {
-            let p = 12 + i * 4;
-            let next = u32::from_le_bytes(raw[p..p + 4].try_into().unwrap());
-            out.push((u64::from(prev), next - prev));
-            prev = next;
+    let magic = u32::from_le_bytes(raw[0..4].try_into().unwrap());
+    let n = u32::from_le_bytes(raw[4..8].try_into().unwrap()) as usize;
+    if magic == DOCSTORE_IDX_V2_MAGIC {
+        let expected = 8 + (n + 1) * 4;
+        if raw.len() < expected {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "truncated docstore.idx v2"));
         }
-        return Ok(out);
+        let mut offs = Vec::with_capacity(n + 1);
+        for i in 0..=n {
+            let p = 8 + i * 4;
+            offs.push(u32::from_le_bytes(raw[p..p + 4].try_into().unwrap()));
+        }
+        return Ok(DocstoreIndex::U32(offs));
     }
-    let n = first as usize;
-    let mut out = Vec::with_capacity(n);
-    let mut c = 4usize;
-    for _ in 0..n {
-        let off = u64::from_le_bytes(raw[c..c + 8].try_into().unwrap());
-        let len = u32::from_le_bytes(raw[c + 8..c + 12].try_into().unwrap());
-        c += 12;
-        out.push((off, len));
+    if magic == DOCSTORE_IDX_V2_U64_MAGIC {
+        let expected = 8 + (n + 1) * 8;
+        if raw.len() < expected {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "truncated docstore.idx v3"));
+        }
+        let mut offs = Vec::with_capacity(n + 1);
+        for i in 0..=n {
+            let p = 8 + i * 8;
+            offs.push(u64::from_le_bytes(raw[p..p + 8].try_into().unwrap()));
+        }
+        return Ok(DocstoreIndex::U64(offs));
     }
-    Ok(out)
+    Err(io::Error::new(io::ErrorKind::InvalidData, "bad docstore.idx magic"))
 }
 
 trait RoaringKey: Eq + Hash + Sized {
@@ -1646,13 +1894,12 @@ fn read_roaring_binary(
     FxHashMap<u32, RoaringBitmap>,
 )> {
     let file_bytes = fs::read(path)?;
-    let raw = if file_bytes.len() >= 4
-        && u32::from_le_bytes(file_bytes[0..4].try_into().unwrap()) == ROARING_ZSTD_MAGIC
+    if file_bytes.len() < 4
+        || u32::from_le_bytes(file_bytes[0..4].try_into().unwrap()) != ROARING_ZSTD_MAGIC
     {
-        zstd::decode_all(&file_bytes[4..])?
-    } else {
-        file_bytes
-    };
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "bad roaring.bin magic"));
+    }
+    let raw = zstd::decode_all(&file_bytes[4..])?;
     let mut c = 0usize;
     let tenants = read_roaring_map(&raw, &mut c)?;
     let statuses = read_roaring_map(&raw, &mut c)?;
@@ -1661,18 +1908,26 @@ fn read_roaring_binary(
     Ok((tenants, statuses, categories, years))
 }
 
+struct FilterFifoCache {
+    entries: Vec<(FilterSpec, CachedFilter, usize)>,
+    total_bytes: usize,
+}
+
 /// Immutable memory-mapped TalonSearch segment (Segment Format v2.1).
 pub struct MmapSegment {
+    seg_id: u64,
     pub meta: SegmentMeta,
     pub postings_mmap: Mmap,
     pub positions_mmap: Mmap,
     pub docstore_mmap: Mmap,
     pub docids_mmap: Mmap,
-    docids_num_blocks: usize,
-    docids_payload_start: usize,
+    docids_mode: u8,
     docids_monotonic: bool,
     pub min_ext_id: u64,
     pub max_ext_id: u64,
+    /// Lazily constructed sorted permutation (`4 B/doc`, 0 disk) for O(log N) reverse lookup on
+    /// clustered (non-monotonic) segments. Never allocated for read-only search queries.
+    ext_id_perm: OnceLock<Vec<u32>>,
     pub dict: TermDict,
     infix_file: File,
     infix_lazy: OnceLock<InfixDict>,
@@ -1680,12 +1935,9 @@ pub struct MmapSegment {
     pub statuses: FxHashMap<String, RoaringBitmap>,
     pub categories: FxHashMap<String, RoaringBitmap>,
     pub years: FxHashMap<u32, RoaringBitmap>,
-    pub years_sorted: Vec<u32>,
-    pub years_ge: Vec<RoaringBitmap>,
-    pub years_le: Vec<RoaringBitmap>,
-    pub docstore_blocks: Vec<(u64, u32)>,
+    pub docstore_blocks: DocstoreIndex,
     pub docstore_ddict: Option<DecoderDictionary<'static>>,
-    filter_cache: Mutex<Vec<(FilterSpec, CachedFilter)>>,
+    filter_cache: Mutex<FilterFifoCache>,
 }
 
 impl fmt::Debug for MmapSegment {
@@ -1708,19 +1960,30 @@ impl MmapSegment {
                 Mmap::map(&File::open(index_dir.join("docids.bin"))?)?,
             )
         };
+        let _ = postings_mmap.advise(Advice::Random);
         let _ = positions_mmap.advise(Advice::Random);
         let _ = docstore_mmap.advise(Advice::Random);
+        let _ = docids_mmap.advise(Advice::Random);
 
         if docids_mmap.len() < DOCID_FILE_HDR
             || u32::from_le_bytes(docids_mmap[0..4].try_into().unwrap()) != DOCID_MAGIC
         {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "bad docids.bin magic"));
         }
-        let docids_num_blocks = u32::from_le_bytes(docids_mmap[8..12].try_into().unwrap()) as usize;
-        let docids_payload_start = DOCID_FILE_HDR + docids_num_blocks * DOCID_HDR_BYTES;
+        let docids_count = u32::from_le_bytes(docids_mmap[4..8].try_into().unwrap()) as usize;
+        let docids_mode = docids_mmap[8];
+        let docids_monotonic = docids_mmap[9] != 0;
         let min_ext_id = u64::from_le_bytes(docids_mmap[12..20].try_into().unwrap());
         let max_ext_id = u64::from_le_bytes(docids_mmap[20..28].try_into().unwrap());
-        let docids_monotonic = docids_mmap[28] != 0;
+        let needed_docids_len = match docids_mode {
+            DOCID_MODE_CONSECUTIVE => DOCID_FILE_HDR,
+            DOCID_MODE_U32_OFFSET => DOCID_FILE_HDR + docids_count * 4,
+            DOCID_MODE_RAW_U64 => DOCID_FILE_HDR + docids_count * 8,
+            _ => return Err(io::Error::new(io::ErrorKind::InvalidData, "bad docids.bin mode")),
+        };
+        if docids_mmap.len() < needed_docids_len || docids_count != meta.doc_count as usize {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "truncated docids.bin"));
+        }
 
         let dict = TermDict::deserialize_zstd(&fs::read(index_dir.join("dict.zst"))?)?;
         // Keep an open fd to `infix.zst` so live readers survive compaction unlinking the old dir.
@@ -1728,43 +1991,23 @@ impl MmapSegment {
         let (tenants, statuses, categories, years) =
             read_roaring_binary(&index_dir.join("roaring.bin"))?;
 
-        // Precompute O(1) prefix/suffix Roaring bitmaps for small year cardinality (`<= 32` years).
-        let (years_sorted, years_ge, years_le) = if years.len() <= 32 && !years.is_empty() {
-            let mut ys: Vec<u32> = years.keys().copied().collect();
-            ys.sort_unstable();
-            let mut le = Vec::with_capacity(ys.len());
-            let mut acc_le = RoaringBitmap::new();
-            for &y in &ys {
-                acc_le |= &years[&y];
-                le.push(acc_le.clone());
-            }
-            let mut ge = vec![RoaringBitmap::new(); ys.len()];
-            let mut acc_ge = RoaringBitmap::new();
-            for i in (0..ys.len()).rev() {
-                acc_ge |= &years[&ys[i]];
-                ge[i].clone_from(&acc_ge);
-            }
-            (ys, ge, le)
-        } else {
-            (Vec::new(), Vec::new(), Vec::new())
-        };
-
         let docstore_blocks = read_docstore_index(&index_dir.join("docstore.idx"))?;
         let docstore_dict_bytes = fs::read(index_dir.join("docstore.dict")).unwrap_or_default();
         let docstore_ddict = (!docstore_dict_bytes.is_empty())
             .then(|| DecoderDictionary::copy(&docstore_dict_bytes));
 
         Ok(Self {
+            seg_id: NEXT_SEGMENT_ID.fetch_add(1, Ordering::Relaxed),
             meta,
             postings_mmap,
             positions_mmap,
             docstore_mmap,
             docids_mmap,
-            docids_num_blocks,
-            docids_payload_start,
+            docids_mode,
             docids_monotonic,
             min_ext_id,
             max_ext_id,
+            ext_id_perm: OnceLock::new(),
             dict,
             infix_file,
             infix_lazy: OnceLock::new(),
@@ -1772,37 +2015,44 @@ impl MmapSegment {
             statuses,
             categories,
             years,
-            years_sorted,
-            years_ge,
-            years_le,
             docstore_blocks,
             docstore_ddict,
-            filter_cache: Mutex::new(Vec::with_capacity(FILTER_CACHE_CAP)),
+            filter_cache: Mutex::new(FilterFifoCache {
+                entries: Vec::with_capacity(FILTER_CACHE_CAP),
+                total_bytes: 0,
+            }),
         })
     }
 
-    /// Looks up a previously resolved filter bitmap + optional contiguous `[lo, hi]` docID span.
+    /// Looks up a previously resolved filter in this segment's bounded FIFO cache.
     #[inline]
     pub fn get_cached_filter(&self, filter: &FilterSpec) -> Option<CachedFilter> {
         let guard = self.filter_cache.lock();
-        guard.iter().find(|(k, _)| k == filter).map(|(_, (bm, r))| (Arc::clone(bm), *r))
+        guard.entries.iter().find(|(k, _, _)| k == filter).map(|(_, v, _)| v.clone())
     }
 
-    /// Inserts a resolved filter bitmap into this segment's bounded cache (dropped on compaction).
-    pub fn put_cached_filter(
-        &self,
-        filter: FilterSpec,
-        bm: Arc<RoaringBitmap>,
-        range: Option<(u32, u32)>,
-    ) {
-        let mut guard = self.filter_cache.lock();
-        if guard.iter().any(|(k, _)| k == &filter) {
+    /// Inserts a resolved filter into this segment's entry- and byte-bounded FIFO cache.
+    pub fn put_cached_filter(&self, filter: FilterSpec, entry: CachedFilter) {
+        let approx_bytes = match &entry {
+            CachedFilter::Empty | CachedFilter::Range(_, _) => 0,
+            CachedFilter::Bitmap(bm) => bm.serialized_size(),
+        };
+        if approx_bytes > FILTER_CACHE_MAX_BYTES {
             return;
         }
-        if guard.len() >= FILTER_CACHE_CAP {
-            guard.remove(0);
+        let mut guard = self.filter_cache.lock();
+        if guard.entries.iter().any(|(k, _, _)| k == &filter) {
+            return;
         }
-        guard.push((filter, (bm, range)));
+        while !guard.entries.is_empty()
+            && (guard.entries.len() >= FILTER_CACHE_CAP
+                || guard.total_bytes + approx_bytes > FILTER_CACHE_MAX_BYTES)
+        {
+            let (_, _, evicted) = guard.entries.remove(0);
+            guard.total_bytes = guard.total_bytes.saturating_sub(evicted);
+        }
+        guard.total_bytes += approx_bytes;
+        guard.entries.push((filter, entry, approx_bytes));
     }
 
     #[inline]
@@ -1810,139 +2060,79 @@ impl MmapSegment {
         self.meta.doc_count > 0 && id >= self.min_ext_id && id <= self.max_ext_id
     }
 
-    /// Lazily loads `infix.zst` (surfaces + n-gram table) on first infix/fuzzy query via open fd.
+    /// Lazily streams `infix.zst` (surfaces + n-gram table) on first infix/fuzzy query via open fd.
     #[inline]
     pub fn infix(&self) -> &InfixDict {
         self.infix_lazy.get_or_init(|| {
-            let mut raw = Vec::new();
-            let ok = self
-                .infix_file
+            self.infix_file
                 .try_clone()
                 .and_then(|mut f| {
                     f.seek(SeekFrom::Start(0))?;
-                    f.read_to_end(&mut raw)
+                    InfixDict::deserialize_zstd_reader(f)
                 })
-                .is_ok();
-            if ok {
-                InfixDict::deserialize_zstd(&raw).unwrap_or_else(|_| InfixDict::empty())
-            } else {
-                InfixDict::empty()
-            }
+                .unwrap_or_else(|_| InfixDict::empty())
         })
     }
 
+    /// O(1) (~1 ns) external ID lookup directly from mmap with zero decompression.
     #[inline]
     pub fn external_id(&self, internal_doc: u32) -> u64 {
-        let blk = (internal_doc as usize) / BLOCK_LEN;
-        let slot = (internal_doc as usize) % BLOCK_LEN;
-        let hoff = DOCID_FILE_HDR + blk * DOCID_HDR_BYTES;
-        let base_id = u64::from_le_bytes(self.docids_mmap[hoff..hoff + 8].try_into().unwrap());
-        let mode = self.docids_mmap[hoff + 24];
-        if mode == DOCID_MODE_CONSECUTIVE {
-            return base_id.wrapping_add(slot as u64);
+        match self.docids_mode {
+            DOCID_MODE_CONSECUTIVE => self.min_ext_id.wrapping_add(u64::from(internal_doc)),
+            DOCID_MODE_U32_OFFSET => {
+                let p = DOCID_FILE_HDR + (internal_doc as usize) * 4;
+                let rel = u32::from_le_bytes(self.docids_mmap[p..p + 4].try_into().unwrap());
+                self.min_ext_id + u64::from(rel)
+            }
+            _ => {
+                let p = DOCID_FILE_HDR + (internal_doc as usize) * 8;
+                u64::from_le_bytes(self.docids_mmap[p..p + 8].try_into().unwrap())
+            }
         }
-        let payload_off =
-            u64::from_le_bytes(self.docids_mmap[hoff + 16..hoff + 24].try_into().unwrap()) as usize;
-        let base = self.docids_payload_start + payload_off;
-        if mode == DOCID_MODE_RAW_U64 {
-            let p = base + slot * 8;
-            return u64::from_le_bytes(self.docids_mmap[p..p + 8].try_into().unwrap());
-        }
-        let bits = self.docids_mmap[hoff + 25];
-        let mut rel = [0u32; BLOCK_LEN];
-        if mode == DOCID_MODE_DELTA_BP128 {
-            BitPacker4x::new().decompress_sorted(0, &self.docids_mmap[base..], &mut rel, bits);
-        } else {
-            BitPacker4x::new().decompress(&self.docids_mmap[base..], &mut rel, bits);
-        }
-        base_id + u64::from(rel[slot])
     }
 
-    fn find_in_docid_block(&self, blk: usize, ext_id: u64) -> Option<u32> {
-        let hoff = DOCID_FILE_HDR + blk * DOCID_HDR_BYTES;
-        let base_id = u64::from_le_bytes(self.docids_mmap[hoff..hoff + 8].try_into().unwrap());
-        let max_id = u64::from_le_bytes(self.docids_mmap[hoff + 8..hoff + 16].try_into().unwrap());
-        let mode = self.docids_mmap[hoff + 24];
-        let cnt = usize::from(self.docids_mmap[hoff + 26]);
-        if cnt == 0 || ext_id < base_id || ext_id > max_id {
-            return None;
-        }
-        if mode == DOCID_MODE_CONSECUTIVE {
-            return Some((blk * BLOCK_LEN) as u32 + (ext_id - base_id) as u32);
-        }
-        let payload_off =
-            u64::from_le_bytes(self.docids_mmap[hoff + 16..hoff + 24].try_into().unwrap()) as usize;
-        let base = self.docids_payload_start + payload_off;
-        if mode == DOCID_MODE_RAW_U64 {
-            for slot in 0..cnt {
-                let p = base + slot * 8;
-                if u64::from_le_bytes(self.docids_mmap[p..p + 8].try_into().unwrap()) == ext_id {
-                    return Some((blk * BLOCK_LEN + slot) as u32);
-                }
-            }
-            return None;
-        }
-        let bits = self.docids_mmap[hoff + 25];
-        let mut rel = [0u32; BLOCK_LEN];
-        let target_rel = (ext_id - base_id) as u32;
-        if mode == DOCID_MODE_DELTA_BP128 {
-            BitPacker4x::new().decompress_sorted(0, &self.docids_mmap[base..], &mut rel, bits);
-            if let Ok(slot) = rel[..cnt].binary_search(&target_rel) {
-                return Some((blk * BLOCK_LEN + slot) as u32);
-            }
-        } else {
-            BitPacker4x::new().decompress(&self.docids_mmap[base..], &mut rel, bits);
-            if let Some(slot) = rel[..cnt].iter().position(|&v| v == target_rel) {
-                return Some((blk * BLOCK_LEN + slot) as u32);
-            }
-        }
-        None
-    }
-
-    /// Resolves an external `u64` ID to its L1 internal doc ordinal in O(log N) when monotonic.
+    /// Resolves an external `u64` ID to its L1 internal doc ordinal in O(1) when consecutive or
+    /// O(log N) via direct binary search (monotonic) / lazy 4 B/doc sorted permutation (clustered).
     pub fn find_internal_id_by_ext_id(&self, ext_id: u64) -> Option<u32> {
-        if !self.may_contain_ext_id(ext_id) || self.docids_num_blocks == 0 {
+        if !self.may_contain_ext_id(ext_id) {
             return None;
         }
+        if self.docids_mode == DOCID_MODE_CONSECUTIVE {
+            let off = ext_id - self.min_ext_id;
+            return (off < u64::from(self.meta.doc_count)).then_some(off as u32);
+        }
+        let n = self.meta.doc_count as usize;
         if self.docids_monotonic {
             let mut lo = 0usize;
-            let mut hi = self.docids_num_blocks;
+            let mut hi = n;
             while lo < hi {
                 let mid = lo + ((hi - lo) >> 1);
-                let hoff = DOCID_FILE_HDR + mid * DOCID_HDR_BYTES;
-                let first_id =
-                    u64::from_le_bytes(self.docids_mmap[hoff..hoff + 8].try_into().unwrap());
-                if first_id <= ext_id {
-                    lo = mid + 1;
-                } else {
-                    hi = mid;
+                let v = self.external_id(mid as u32);
+                match v.cmp(&ext_id) {
+                    std::cmp::Ordering::Less => lo = mid + 1,
+                    std::cmp::Ordering::Greater => hi = mid,
+                    std::cmp::Ordering::Equal => return Some(mid as u32),
                 }
             }
-            if lo == 0 {
-                return None;
-            }
-            return self.find_in_docid_block(lo - 1, ext_id);
+            return None;
         }
-        for blk in 0..self.docids_num_blocks {
-            if let Some(id) = self.find_in_docid_block(blk, ext_id) {
-                return Some(id);
-            }
-        }
-        None
+        let perm = self.ext_id_perm.get_or_init(|| {
+            let mut p: Vec<u32> = (0..self.meta.doc_count).collect();
+            p.sort_unstable_by_key(|&internal| self.external_id(internal));
+            p
+        });
+        perm.binary_search_by_key(&ext_id, |&internal| self.external_id(internal))
+            .ok()
+            .map(|idx| perm[idx])
     }
 
-    /// Fetches a stored document in L1 by internal doc ordinal.
+    /// Fetches a stored document in L1 by internal doc ordinal (decoding only the target slot).
     pub fn get_doc_by_internal_id(&self, internal_doc: u32) -> Option<DocInput> {
         let doc_idx = internal_doc as usize;
         let block_idx = doc_idx / DOC_STORE_BLOCK_SIZE;
         let slot = doc_idx % DOC_STORE_BLOCK_SIZE;
-        self.decode_stored_block(block_idx)?.into_iter().nth(slot)
-    }
-
-    /// Looks up a stored document in L1 by external `u64` ID via `docids.bin` block headers.
-    pub fn get_doc_by_ext_id(&self, ext_id: u64) -> Option<DocInput> {
-        let internal_doc = self.find_internal_id_by_ext_id(ext_id)?;
-        self.get_doc_by_internal_id(internal_doc)
+        let ext_id = self.external_id(internal_doc);
+        self.with_docstore_block_raw(block_idx, |raw| decode_single_doc_from_raw(raw, slot, ext_id))
     }
 
     fn with_docstore_block_raw<R>(
@@ -1950,17 +2140,17 @@ impl MmapSegment {
         block_idx: usize,
         f: impl FnOnce(&[u8]) -> Option<R>,
     ) -> Option<R> {
-        let &(off, len) = self.docstore_blocks.get(block_idx)?;
+        let (off, len) = self.docstore_blocks.get(block_idx)?;
         let comp = &self.docstore_mmap[off as usize..off as usize + len as usize];
-        let seg_ptr = std::ptr::from_ref(self) as usize;
+        let seg_id = self.seg_id;
         DOC_DECODE_CACHE.with(|cell| {
             let mut cache = cell.borrow_mut();
-            if cache.seg_ptr != seg_ptr || cache.block_idx != block_idx {
+            if cache.seg_id != seg_id || cache.block_idx != block_idx {
                 if !zstd_decompress_into(comp, self.docstore_ddict.as_ref(), &mut cache.raw) {
                     cache.block_idx = usize::MAX;
                     return None;
                 }
-                cache.seg_ptr = seg_ptr;
+                cache.seg_id = seg_id;
                 cache.block_idx = block_idx;
             }
             f(&cache.raw)

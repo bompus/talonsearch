@@ -1,5 +1,6 @@
 use arc_swap::ArcSwap;
 use parking_lot::Mutex;
+use rayon::prelude::*;
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 use std::env;
@@ -7,16 +8,21 @@ use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
 #[cfg(unix)]
+use std::os::unix::fs::FileTypeExt;
+#[cfg(unix)]
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
-use talonsearch_core::doc::{DocInput, FilterSpec, ParsedSearchRequest, QueryKind, SearchRequest};
+use talonsearch_core::doc::{
+    DocInput, FilterSpec, ParsedSearchRequest, QueryKind, SearchRequest, MAX_SEARCH_LIMIT,
+    MAX_SEARCH_OFFSET,
+};
 use talonsearch_core::schema::IndexSchema;
 use talonsearch_core::segment::SegmentMeta;
-use talonsearch_core::TalonEngine;
+use talonsearch_core::{default_threads, TalonEngine};
 
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
@@ -34,51 +40,9 @@ fn purge_allocator() {
     }
 }
 
-#[cfg(unix)]
-mod unix_signal {
-    use std::ffi::CString;
-    use std::os::raw::{c_char, c_int};
-    use std::path::Path;
-    use std::sync::atomic::{AtomicPtr, Ordering};
-
-    static SOCK_PATH: AtomicPtr<c_char> = AtomicPtr::new(std::ptr::null_mut());
-
-    extern "C" {
-        fn signal(sig: c_int, handler: extern "C" fn(c_int)) -> usize;
-        fn unlink(path: *const c_char) -> c_int;
-        fn _exit(status: c_int) -> !;
-    }
-
-    #[expect(unsafe_code, reason = "async-signal-safe POSIX unlink and _exit on SIGINT/SIGTERM")]
-    extern "C" fn handle_term(_sig: c_int) {
-        let p = SOCK_PATH.load(Ordering::Relaxed);
-        if !p.is_null() {
-            unsafe {
-                unlink(p);
-            }
-        }
-        unsafe {
-            _exit(0);
-        }
-    }
-
-    #[expect(unsafe_code, reason = "registers async-signal-safe SIGINT/SIGTERM cleanup handler")]
-    pub(crate) fn register_socket_cleanup(path: &Path) {
-        const SIGINT: c_int = 2;
-        const SIGTERM: c_int = 15;
-        if let Some(s) = path.to_str() {
-            if let Ok(c) = CString::new(s) {
-                SOCK_PATH.store(c.into_raw(), Ordering::Release);
-            }
-        }
-        unsafe {
-            let _ = signal(SIGINT, handle_term);
-            let _ = signal(SIGTERM, handle_term);
-        }
-    }
-}
-
 const MAX_HTTP_BODY_BYTES: usize = 64 * 1024 * 1024;
+const MAX_HTTP_HEADER_BYTES: usize = 16 * 1024;
+const MAX_MSEARCH_BATCH: usize = 128;
 const MAX_CONCURRENT_CONNS: usize = 512;
 const IDLE_READ_TIMEOUT: Duration = Duration::from_secs(60);
 
@@ -224,6 +188,7 @@ fn is_valid_index_name(name: &str) -> bool {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct CreateIndexBody {
     #[serde(default)]
     schema: IndexSchema,
@@ -233,8 +198,24 @@ struct CreateIndexBody {
     threads: usize,
 }
 
-const fn default_threads() -> usize {
-    4
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MaintenanceBody {
+    #[serde(default = "default_threads")]
+    threads: usize,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum IdsBody {
+    Wrapped { ids: Vec<u64> },
+    Bare(Vec<u64>),
+}
+
+#[derive(Debug, Serialize)]
+struct DocsResp {
+    ok: bool,
+    docs: Vec<Option<DocInput>>,
 }
 
 #[derive(Debug, Serialize)]
@@ -274,6 +255,7 @@ enum RawQueryField {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct FlatSearchBody {
     #[serde(default)]
     q: Option<String>,
@@ -281,6 +263,8 @@ struct FlatSearchBody {
     query: Option<RawQueryField>,
     #[serde(default = "default_limit")]
     limit: usize,
+    #[serde(default)]
+    offset: usize,
     #[serde(default)]
     filter: FilterSpec,
     #[serde(default)]
@@ -291,6 +275,8 @@ struct FlatSearchBody {
     enable_proximity_boost: bool,
     #[serde(default)]
     highlight_body: bool,
+    #[serde(default)]
+    include_docs: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -309,30 +295,11 @@ const fn default_proximity() -> bool {
 
 impl FlatSearchBody {
     fn into_search_request(self) -> Result<SearchRequest, String> {
-        if let Some(q) = self.q {
-            return Ok(ParsedSearchRequest {
-                query: q,
-                limit: self.limit,
-                filter: self.filter,
-                need_exact_total: self.need_exact_total,
-                need_facets: self.need_facets,
-                enable_proximity_boost: self.enable_proximity_boost,
-                highlight_body: self.highlight_body,
-            }
-            .into_search_request());
-        }
-        match self.query {
-            Some(RawQueryField::Text(q)) => Ok(ParsedSearchRequest {
-                query: q,
-                limit: self.limit,
-                filter: self.filter,
-                need_exact_total: self.need_exact_total,
-                need_facets: self.need_facets,
-                enable_proximity_boost: self.enable_proximity_boost,
-                highlight_body: self.highlight_body,
-            }
-            .into_search_request()),
-            Some(RawQueryField::Structured(mut kind)) => {
+        let limit = self.limit.clamp(1, MAX_SEARCH_LIMIT);
+        let offset = self.offset.min(MAX_SEARCH_OFFSET);
+        let text_q = match (self.q, self.query) {
+            (Some(q), _) | (None, Some(RawQueryField::Text(q))) => Some(q),
+            (None, Some(RawQueryField::Structured(mut kind))) => {
                 if self.highlight_body {
                     match &mut kind {
                         QueryKind::Terms { highlight_body, .. }
@@ -340,20 +307,37 @@ impl FlatSearchBody {
                         QueryKind::Infix { .. } | QueryKind::Fuzzy { .. } => {}
                     }
                 }
-                Ok(SearchRequest {
+                return Ok(SearchRequest {
                     query: kind,
                     filter: self.filter,
-                    limit: self.limit,
+                    limit,
+                    offset,
                     need_exact_total: self.need_exact_total,
                     need_facets: self.need_facets,
                     enable_proximity_boost: self.enable_proximity_boost,
-                })
+                    include_docs: self.include_docs,
+                });
             }
-            None => Err(
+            (None, None) => None,
+        };
+        let Some(q) = text_q else {
+            return Err(
                 "search body must include `\"q\": \"<query>\"` or `\"query\": { \"kind\": \"terms\"|\"phrase\"|\"infix\"|\"fuzzy\", ... }`"
                     .to_owned(),
-            ),
+            );
+        };
+        Ok(ParsedSearchRequest {
+            query: q,
+            limit,
+            offset,
+            filter: self.filter,
+            need_exact_total: self.need_exact_total,
+            need_facets: self.need_facets,
+            enable_proximity_boost: self.enable_proximity_boost,
+            highlight_body: self.highlight_body,
+            include_docs: self.include_docs,
         }
+        .into_search_request())
     }
 }
 
@@ -366,7 +350,7 @@ fn parse_http_search_body(body: &[u8]) -> Result<SearchRequest, String> {
     flat.into_search_request()
 }
 
-fn percent_decode(input: &str) -> String {
+fn percent_decode(input: &str) -> Result<String, String> {
     let bytes = input.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
@@ -387,17 +371,17 @@ fn percent_decode(input: &str) -> String {
                     out.push((hi << 4) | lo);
                     i += 3;
                 } else {
-                    out.push(b'%');
-                    i += 1;
+                    return Err(format!("invalid percent-encoding in {input:?}"));
                 }
             }
+            b'%' => return Err(format!("truncated percent-encoding in {input:?}")),
             b => {
                 out.push(b);
                 i += 1;
             }
         }
     }
-    String::from_utf8_lossy(&out).into_owned()
+    String::from_utf8(out).map_err(|_| format!("invalid UTF-8 in query parameter {input:?}"))
 }
 
 fn parse_u32_param(name: &str, val: &str) -> Result<u32, String> {
@@ -405,25 +389,48 @@ fn parse_u32_param(name: &str, val: &str) -> Result<u32, String> {
         .map_err(|_| format!("invalid `{name}` query parameter {val:?}: expected unsigned integer"))
 }
 
+fn parse_bool_param(name: &str, val: &str) -> Result<bool, String> {
+    if val == "1" || val.eq_ignore_ascii_case("true") {
+        Ok(true)
+    } else if val == "0" || val.eq_ignore_ascii_case("false") {
+        Ok(false)
+    } else {
+        Err(format!("invalid `{name}` query parameter {val:?}: expected true|false|1|0"))
+    }
+}
+
 fn parse_get_search_query(qs: &str) -> Result<SearchRequest, String> {
     let mut q: Option<String> = None;
     let mut limit = 20usize;
+    let mut offset = 0usize;
     let mut filter = FilterSpec::default();
     let mut need_exact_total = false;
     let mut need_facets = false;
     let mut enable_proximity_boost = true;
     let mut highlight_body = false;
+    let mut include_docs = false;
 
     for pair in qs.split('&').filter(|s| !s.is_empty()) {
         let (raw_k, raw_v) = pair.split_once('=').unwrap_or((pair, ""));
-        let val = percent_decode(raw_v);
+        let val = percent_decode(raw_v)?;
         match raw_k {
             "q" | "query" => q = Some(val),
             "limit" if !val.is_empty() => {
-                let parsed = val.parse::<isize>().map_err(|_| {
-                    format!("invalid `limit` query parameter {val:?}: expected integer")
+                let parsed = val.parse::<usize>().map_err(|_| {
+                    format!("invalid `limit` query parameter {val:?}: expected positive integer")
                 })?;
-                limit = parsed.clamp(1, 1000) as usize;
+                if parsed == 0 {
+                    return Err("invalid `limit` query parameter: must be >= 1".to_owned());
+                }
+                limit = parsed.clamp(1, MAX_SEARCH_LIMIT);
+            }
+            "offset" if !val.is_empty() => {
+                let parsed = val.parse::<usize>().map_err(|_| {
+                    format!(
+                        "invalid `offset` query parameter {val:?}: expected non-negative integer"
+                    )
+                })?;
+                offset = parsed.min(MAX_SEARCH_OFFSET);
             }
             "tenant_id" if !val.is_empty() => {
                 filter.tenant_id = Some(parse_u32_param("tenant_id", &val)?);
@@ -436,19 +443,42 @@ fn parse_get_search_query(qs: &str) -> Result<SearchRequest, String> {
             "year_max" if !val.is_empty() => {
                 filter.year_max = Some(parse_u32_param("year_max", &val)?);
             }
-            "exact_total" | "need_exact_total" => {
-                need_exact_total = val == "1" || val.eq_ignore_ascii_case("true");
+            "exact_total" | "need_exact_total" if !val.is_empty() => {
+                need_exact_total = parse_bool_param(raw_k, &val)?;
             }
-            "facets" | "need_facets" => {
-                need_facets = val == "1" || val.eq_ignore_ascii_case("true");
+            "facets" | "need_facets" if !val.is_empty() => {
+                need_facets = parse_bool_param(raw_k, &val)?;
             }
-            "proximity" | "enable_proximity_boost" => {
-                enable_proximity_boost = !(val == "0" || val.eq_ignore_ascii_case("false"));
+            "proximity" | "enable_proximity_boost" if !val.is_empty() => {
+                enable_proximity_boost = parse_bool_param(raw_k, &val)?;
             }
-            "highlight_body" | "snippets" => {
-                highlight_body = val == "1" || val.eq_ignore_ascii_case("true");
+            "highlight_body" | "snippets" if !val.is_empty() => {
+                highlight_body = parse_bool_param(raw_k, &val)?;
             }
-            _ => {}
+            "include_docs" if !val.is_empty() => {
+                include_docs = parse_bool_param(raw_k, &val)?;
+            }
+            "limit"
+            | "offset"
+            | "tenant_id"
+            | "status"
+            | "category"
+            | "year_min"
+            | "year_max"
+            | "exact_total"
+            | "need_exact_total"
+            | "facets"
+            | "need_facets"
+            | "proximity"
+            | "enable_proximity_boost"
+            | "highlight_body"
+            | "snippets"
+            | "include_docs" => {}
+            other => {
+                return Err(format!(
+                    "unknown query parameter `{other}` (use tenant_id, status, category, year_min, year_max, limit, offset, exact_total, facets, proximity, highlight_body, include_docs)"
+                ));
+            }
         }
     }
     let query_str = q.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()).ok_or_else(|| {
@@ -458,11 +488,13 @@ fn parse_get_search_query(qs: &str) -> Result<SearchRequest, String> {
     Ok(ParsedSearchRequest {
         query: query_str,
         limit,
+        offset,
         filter,
         need_exact_total,
         need_facets,
         enable_proximity_boost,
         highlight_body,
+        include_docs,
     }
     .into_search_request())
 }
@@ -532,6 +564,51 @@ fn spawn_conn_handler<S: Read + Write + Send + 'static>(mut stream: S, reg: Arc<
     });
 }
 
+enum LineRead {
+    Ok,
+    Eof,
+    TooLong,
+}
+
+fn read_bounded_line<R: BufRead>(r: &mut R, out: &mut String, max_bytes: usize) -> LineRead {
+    out.clear();
+    let mut raw = Vec::new();
+    loop {
+        let Ok(buf) = r.fill_buf() else {
+            return LineRead::Eof;
+        };
+        if buf.is_empty() {
+            if raw.is_empty() {
+                return LineRead::Eof;
+            }
+            break;
+        }
+        if let Some(pos) = buf.iter().position(|&b| b == b'\n') {
+            if raw.len() + pos + 1 > max_bytes {
+                r.consume(pos + 1);
+                return LineRead::TooLong;
+            }
+            raw.extend_from_slice(&buf[..=pos]);
+            r.consume(pos + 1);
+            break;
+        }
+        let n = buf.len();
+        if raw.len() + n > max_bytes {
+            r.consume(n);
+            return LineRead::TooLong;
+        }
+        raw.extend_from_slice(buf);
+        r.consume(n);
+    }
+    match String::from_utf8(raw) {
+        Ok(s) => {
+            *out = s;
+            LineRead::Ok
+        }
+        Err(_) => LineRead::TooLong,
+    }
+}
+
 fn handle_http_stream<S: Read + Write>(stream: S, reg: Arc<IndexRegistry>) {
     let mut reader = BufReader::with_capacity(64 * 1024, stream);
     let mut req_line = String::with_capacity(256);
@@ -541,10 +618,22 @@ fn handle_http_stream<S: Read + Write>(stream: S, reg: Arc<IndexRegistry>) {
     let mut resp_buf: Vec<u8> = Vec::with_capacity(4352);
 
     loop {
-        req_line.clear();
-        match reader.read_line(&mut req_line) {
-            Ok(0) | Err(_) => return,
-            Ok(_) => {}
+        match read_bounded_line(&mut reader, &mut req_line, MAX_HTTP_HEADER_BYTES) {
+            LineRead::Eof => return,
+            LineRead::TooLong => {
+                write_json_err(&mut json_buf, "header_too_large", "request line exceeds 16 KiB");
+                let _ = write_http_response(
+                    reader.get_mut(),
+                    &mut resp_buf,
+                    "431 Request Header Fields Too Large",
+                    &json_buf,
+                    true,
+                    reg.cors_origin.as_deref(),
+                    None,
+                );
+                return;
+            }
+            LineRead::Ok => {}
         }
         let line = req_line.trim_end_matches(['\r', '\n']);
         if line.is_empty() {
@@ -562,10 +651,22 @@ fn handle_http_stream<S: Read + Write>(stream: S, reg: Arc<IndexRegistry>) {
         let mut close_conn = false;
 
         loop {
-            hline.clear();
-            match reader.read_line(&mut hline) {
-                Ok(0) | Err(_) => return,
-                Ok(_) => {}
+            match read_bounded_line(&mut reader, &mut hline, MAX_HTTP_HEADER_BYTES) {
+                LineRead::Eof => return,
+                LineRead::TooLong => {
+                    write_json_err(&mut json_buf, "header_too_large", "HTTP header exceeds 16 KiB");
+                    let _ = write_http_response(
+                        reader.get_mut(),
+                        &mut resp_buf,
+                        "431 Request Header Fields Too Large",
+                        &json_buf,
+                        true,
+                        reg.cors_origin.as_deref(),
+                        None,
+                    );
+                    return;
+                }
+                LineRead::Ok => {}
             }
             let h = hline.trim_end_matches(['\r', '\n']);
             if h.is_empty() {
@@ -682,6 +783,15 @@ fn handle_http_stream<S: Read + Write>(stream: S, reg: Arc<IndexRegistry>) {
     }
 }
 
+fn method_not_allowed(
+    json_buf: &mut Vec<u8>,
+    msg: &str,
+    allow: &'static str,
+) -> (&'static str, Option<&'static str>) {
+    write_json_err(json_buf, "method_not_allowed", msg);
+    ("405 Method Not Allowed", Some(allow))
+}
+
 fn dispatch_http(
     method: &str,
     path: &str,
@@ -694,10 +804,28 @@ fn dispatch_http(
     if method == "OPTIONS" {
         return ("204 No Content", None);
     }
+    if path == "/" {
+        if method != "GET" {
+            return method_not_allowed(
+                json_buf,
+                "method not allowed; use GET /",
+                "Allow: GET, OPTIONS",
+            );
+        }
+        let _ = write!(
+            json_buf,
+            "{{\"ok\":true,\"service\":\"talonsearchd\",\"version\":\"{}\",\"routes\":[\"GET /health\",\"GET /indexes\",\"POST|DELETE /indexes/:name\",\"GET /indexes/:name/stats\",\"GET|POST /indexes/:name/search\",\"POST /indexes/:name/msearch\",\"POST|DELETE /indexes/:name/documents\",\"POST /indexes/:name/documents/get\",\"GET|DELETE /indexes/:name/documents/:id\",\"POST /indexes/:name/flush\",\"POST /indexes/:name/compact\"]}}",
+            env!("CARGO_PKG_VERSION")
+        );
+        return ("200 OK", None);
+    }
     if path == "/health" {
         if method != "GET" {
-            write_json_err(json_buf, "method_not_allowed", "method not allowed; use GET /health");
-            return ("405 Method Not Allowed", Some("Allow: GET, OPTIONS"));
+            return method_not_allowed(
+                json_buf,
+                "method not allowed; use GET /health",
+                "Allow: GET, OPTIONS",
+            );
         }
         let resp = HealthResp { ok: true, version: env!("CARGO_PKG_VERSION"), indexes: reg.list() };
         let _ = serde_json::to_writer(&mut *json_buf, &resp);
@@ -705,14 +833,16 @@ fn dispatch_http(
     }
     if path == "/indexes" {
         if method != "GET" {
-            write_json_err(json_buf, "method_not_allowed", "method not allowed; use GET /indexes");
-            return ("405 Method Not Allowed", Some("Allow: GET, OPTIONS"));
+            return method_not_allowed(
+                json_buf,
+                "method not allowed; use GET /indexes",
+                "Allow: GET, OPTIONS",
+            );
         }
         let _ = serde_json::to_writer(&mut *json_buf, &reg.list());
         return ("200 OK", None);
     }
 
-    // Zero-allocation stack path split for `/indexes/:name[/action[/id]]`.
     let mut seg_iter = path.trim_start_matches('/').split('/');
     let s0 = seg_iter.next();
     let s1 = seg_iter.next();
@@ -724,18 +854,21 @@ fn dispatch_http(
         write_json_err(
             json_buf,
             "not_found",
-            "route not found; valid routes: GET /health, GET /indexes, POST|DELETE /indexes/:name, GET /indexes/:name/stats, GET|POST /indexes/:name/search, POST /indexes/:name/msearch, POST /indexes/:name/documents, GET|DELETE /indexes/:name/documents/:id, POST /indexes/:name/flush, POST /indexes/:name/compact",
+            "route not found; call GET / for the full route list",
         );
         return ("404 Not Found", None);
     }
     let idx_name = s1.unwrap();
 
-    // Index lifecycle routes (do not require an already-open engine)
     if s2.is_none() && s3.is_none() {
         return match method {
             "POST" => {
                 let cfg: CreateIndexBody = if body.is_empty() {
-                    CreateIndexBody { schema: IndexSchema::default(), jsonl_path: None, threads: 4 }
+                    CreateIndexBody {
+                        schema: IndexSchema::default(),
+                        jsonl_path: None,
+                        threads: default_threads(),
+                    }
                 } else {
                     match serde_json::from_slice(body) {
                         Ok(c) => c,
@@ -761,7 +894,7 @@ fn dispatch_http(
                     idx_name,
                     cfg.schema,
                     cfg.jsonl_path.as_deref().map(Path::new),
-                    cfg.threads,
+                    cfg.threads.max(1),
                 ) {
                     Ok(eng) => {
                         let _ = serde_json::to_writer(
@@ -794,83 +927,49 @@ fn dispatch_http(
                     ("500 Internal Server Error", None)
                 }
             },
-            _ => {
-                write_json_err(
-                    json_buf,
-                    "method_not_allowed",
-                    "method not allowed; use POST or DELETE /indexes/:name",
-                );
-                ("405 Method Not Allowed", Some("Allow: POST, DELETE, OPTIONS"))
-            }
+            _ => method_not_allowed(
+                json_buf,
+                "method not allowed; use POST or DELETE /indexes/:name",
+                "Allow: POST, DELETE, OPTIONS",
+            ),
         };
     }
 
-    // Validate method + route shape before engine lookup for clean 405s.
-    match (method, s2, s3) {
-        ("GET", Some("stats"), None)
-        | ("GET" | "POST", Some("search"), None)
-        | ("POST", Some("msearch" | "documents" | "flush" | "compact"), None)
-        | ("GET" | "DELETE", Some("documents"), Some(_)) => {}
-        (_, Some("search"), None) => {
-            write_json_err(
-                json_buf,
-                "method_not_allowed",
-                "method not allowed; use GET or POST /indexes/:name/search",
-            );
-            return ("405 Method Not Allowed", Some("Allow: GET, POST, OPTIONS"));
+    // Single route table validates method before engine lookup, then dispatches.
+    let allowed: Option<(&str, &'static str)> = match (s2, s3) {
+        (Some("stats"), None) if method != "GET" => {
+            Some(("method not allowed; use GET /indexes/:name/stats", "Allow: GET, OPTIONS"))
         }
-        (_, Some("msearch"), None) => {
-            write_json_err(
-                json_buf,
-                "method_not_allowed",
-                "method not allowed; use POST /indexes/:name/msearch",
-            );
-            return ("405 Method Not Allowed", Some("Allow: POST, OPTIONS"));
+        (Some("search"), None) if !matches!(method, "GET" | "POST") => Some((
+            "method not allowed; use GET or POST /indexes/:name/search",
+            "Allow: GET, POST, OPTIONS",
+        )),
+        (Some("msearch" | "flush" | "compact"), None) if method != "POST" => {
+            Some(("method not allowed; use POST", "Allow: POST, OPTIONS"))
         }
-        (_, Some("stats"), None) => {
-            write_json_err(
-                json_buf,
-                "method_not_allowed",
-                "method not allowed; use GET /indexes/:name/stats",
-            );
-            return ("405 Method Not Allowed", Some("Allow: GET, OPTIONS"));
-        }
-        (_, Some("documents"), None) => {
-            write_json_err(
-                json_buf,
-                "method_not_allowed",
-                "method not allowed; use POST /indexes/:name/documents",
-            );
-            return ("405 Method Not Allowed", Some("Allow: POST, OPTIONS"));
-        }
-        (_, Some("documents"), Some(_)) => {
-            write_json_err(
-                json_buf,
-                "method_not_allowed",
+        (Some("documents"), None) if !matches!(method, "POST" | "DELETE") => Some((
+            "method not allowed; use POST or DELETE /indexes/:name/documents",
+            "Allow: POST, DELETE, OPTIONS",
+        )),
+        (Some("documents"), Some("get")) if method != "POST" => Some((
+            "method not allowed; use POST /indexes/:name/documents/get",
+            "Allow: POST, OPTIONS",
+        )),
+        (Some("documents"), Some(id)) if id != "get" && !matches!(method, "GET" | "DELETE") => {
+            Some((
                 "method not allowed; use GET or DELETE /indexes/:name/documents/:id",
-            );
-            return ("405 Method Not Allowed", Some("Allow: GET, DELETE, OPTIONS"));
+                "Allow: GET, DELETE, OPTIONS",
+            ))
         }
-        (_, Some("flush"), None) => {
-            write_json_err(
-                json_buf,
-                "method_not_allowed",
-                "method not allowed; use POST /indexes/:name/flush",
-            );
-            return ("405 Method Not Allowed", Some("Allow: POST, OPTIONS"));
-        }
-        (_, Some("compact"), None) => {
-            write_json_err(
-                json_buf,
-                "method_not_allowed",
-                "method not allowed; use POST /indexes/:name/compact",
-            );
-            return ("405 Method Not Allowed", Some("Allow: POST, OPTIONS"));
-        }
+        (Some("stats" | "search" | "msearch" | "documents" | "flush" | "compact"), None)
+        | (Some("documents"), Some(_)) => None,
         _ => {
             write_json_err(json_buf, "not_found", "route not found");
             return ("404 Not Found", None);
         }
+    };
+    if let Some((msg, allow)) = allowed {
+        return method_not_allowed(json_buf, msg, allow);
     }
 
     let Some(eng) = reg.get(idx_name) else {
@@ -932,10 +1031,18 @@ fn dispatch_http(
             let raw_reqs = match parsed {
                 MultiSearchBody::Wrapped { requests } | MultiSearchBody::Bare(requests) => requests,
             };
-            let mut results = Vec::with_capacity(raw_reqs.len());
+            if raw_reqs.len() > MAX_MSEARCH_BATCH {
+                write_json_err(
+                    json_buf,
+                    "batch_too_large",
+                    &format!("msearch batch exceeds maximum of {MAX_MSEARCH_BATCH} requests"),
+                );
+                return ("400 Bad Request", None);
+            }
+            let mut reqs = Vec::with_capacity(raw_reqs.len());
             for (idx, item) in raw_reqs.into_iter().enumerate() {
-                let req = match item.into_search_request() {
-                    Ok(r) => r,
+                match item.into_search_request() {
+                    Ok(r) => reqs.push(r),
                     Err(msg) => {
                         write_json_err(
                             json_buf,
@@ -944,9 +1051,13 @@ fn dispatch_http(
                         );
                         return ("400 Bad Request", None);
                     }
-                };
-                results.push(eng.search(&req));
+                }
             }
+            let results: Vec<_> = if reqs.len() >= 4 {
+                reqs.par_iter().map(|r| eng.search(r)).collect()
+            } else {
+                reqs.iter().map(|r| eng.search(r)).collect()
+            };
             let _ = serde_json::to_writer(&mut *json_buf, &MultiSearchResp { results });
             ("200 OK", None)
         }
@@ -964,29 +1075,44 @@ fn dispatch_http(
                         return ("400 Bad Request", None);
                     }
                 }
-            } else if let Ok(single) = serde_json::from_slice::<DocInput>(trimmed) {
-                // Accepts compact OR pretty-printed single JSON document objects.
-                vec![single]
             } else if trimmed.contains(&b'\n') {
-                let mut out = Vec::new();
-                for line in trimmed.split(|&b| b == b'\n') {
-                    let l = line.trim_ascii();
-                    if l.is_empty() {
-                        continue;
+                // Fast check: try single-object parse first only when the first line is NOT a
+                // complete JSON object (i.e. pretty-printed single doc), otherwise parse NDJSON.
+                let first_line =
+                    trimmed.split(|&b| b == b'\n').next().unwrap_or(trimmed).trim_ascii();
+                if first_line.starts_with(b"{") && first_line.ends_with(b"}") {
+                    let mut out = Vec::new();
+                    for (line_no, line) in trimmed.split(|&b| b == b'\n').enumerate() {
+                        let l = line.trim_ascii();
+                        if l.is_empty() {
+                            continue;
+                        }
+                        match serde_json::from_slice::<DocInput>(l) {
+                            Ok(d) => out.push(d),
+                            Err(e) => {
+                                write_json_err(
+                                    json_buf,
+                                    "invalid_document",
+                                    &format!("invalid JSONL document at line {}: {e}", line_no + 1),
+                                );
+                                return ("400 Bad Request", None);
+                            }
+                        }
                     }
-                    match serde_json::from_slice::<DocInput>(l) {
-                        Ok(d) => out.push(d),
+                    out
+                } else {
+                    match serde_json::from_slice::<DocInput>(trimmed) {
+                        Ok(d) => vec![d],
                         Err(e) => {
                             write_json_err(
                                 json_buf,
                                 "invalid_document",
-                                &format!("invalid JSONL document: {e}"),
+                                &format!("invalid document JSON: {e}"),
                             );
                             return ("400 Bad Request", None);
                         }
                     }
                 }
-                out
             } else {
                 match serde_json::from_slice::<DocInput>(trimmed) {
                     Ok(d) => vec![d],
@@ -1000,16 +1126,120 @@ fn dispatch_http(
                     }
                 }
             };
-            match eng.upsert_batch_live(docs) {
+
+            let mut segment_mode = false;
+            let mut ingest_threads = default_threads();
+            for pair in query_str.split('&').filter(|s| !s.is_empty()) {
+                let Some((k, v)) = pair.split_once('=') else {
+                    write_json_err(
+                        json_buf,
+                        "invalid_param",
+                        &format!("unknown query parameter `{pair}`"),
+                    );
+                    return ("400 Bad Request", None);
+                };
+                match k {
+                    "mode" if v == "segment" => segment_mode = true,
+                    "mode" if v == "wal" => segment_mode = false,
+                    "mode" => {
+                        write_json_err(
+                            json_buf,
+                            "invalid_param",
+                            "invalid `mode` parameter: expected `wal` or `segment`",
+                        );
+                        return ("400 Bad Request", None);
+                    }
+                    "threads" => match v.parse::<usize>() {
+                        Ok(t) if t >= 1 => ingest_threads = t,
+                        _ => {
+                            write_json_err(
+                                json_buf,
+                                "invalid_param",
+                                "invalid `threads` parameter: expected positive integer",
+                            );
+                            return ("400 Bad Request", None);
+                        }
+                    },
+                    _ => {
+                        write_json_err(
+                            json_buf,
+                            "invalid_param",
+                            &format!("unknown query parameter `{k}`"),
+                        );
+                        return ("400 Bad Request", None);
+                    }
+                }
+            }
+            if segment_mode {
+                let n = docs.len();
+                match eng.ingest_segment_from_docs(&docs, ingest_threads) {
+                    Ok(_) => {
+                        purge_allocator();
+                        let _ = write!(json_buf, "{{\"ok\":true,\"count\":{n}}}");
+                        ("200 OK", None)
+                    }
+                    Err(e) => {
+                        write_json_err(json_buf, "write_failed", &e.to_string());
+                        ("500 Internal Server Error", None)
+                    }
+                }
+            } else {
+                match eng.upsert_batch_live(docs) {
+                    Ok(n) => {
+                        let _ = write!(json_buf, "{{\"ok\":true,\"count\":{n}}}");
+                        ("200 OK", None)
+                    }
+                    Err(e) => {
+                        write_json_err(json_buf, "write_failed", &e.to_string());
+                        ("500 Internal Server Error", None)
+                    }
+                }
+            }
+        }
+        ("DELETE", Some("documents"), None) => {
+            let parsed: IdsBody = match serde_json::from_slice(body) {
+                Ok(b) => b,
+                Err(e) => {
+                    write_json_err(
+                        json_buf,
+                        "invalid_body",
+                        &format!("invalid batch delete JSON: {e}. Expected {{\"ids\":[...]}}"),
+                    );
+                    return ("400 Bad Request", None);
+                }
+            };
+            let ids = match parsed {
+                IdsBody::Wrapped { ids } | IdsBody::Bare(ids) => ids,
+            };
+            match eng.delete_batch_live(&ids) {
                 Ok(n) => {
                     let _ = write!(json_buf, "{{\"ok\":true,\"count\":{n}}}");
                     ("200 OK", None)
                 }
                 Err(e) => {
-                    write_json_err(json_buf, "write_failed", &e.to_string());
+                    write_json_err(json_buf, "delete_failed", &e.to_string());
                     ("500 Internal Server Error", None)
                 }
             }
+        }
+        ("POST", Some("documents"), Some("get")) => {
+            let parsed: IdsBody = match serde_json::from_slice(body) {
+                Ok(b) => b,
+                Err(e) => {
+                    write_json_err(
+                        json_buf,
+                        "invalid_body",
+                        &format!("invalid batch get JSON: {e}. Expected {{\"ids\":[...]}}"),
+                    );
+                    return ("400 Bad Request", None);
+                }
+            };
+            let ids = match parsed {
+                IdsBody::Wrapped { ids } | IdsBody::Bare(ids) => ids,
+            };
+            let resp = DocsResp { ok: true, docs: eng.get_docs(&ids) };
+            let _ = serde_json::to_writer(&mut *json_buf, &resp);
+            ("200 OK", None)
         }
         ("GET", Some("documents"), Some(id_str)) => {
             let Ok(id) = id_str.parse::<u64>() else {
@@ -1052,28 +1282,65 @@ fn dispatch_http(
                 }
             }
         }
-        ("POST", Some("flush"), None) => match eng.flush_l0(4) {
-            Ok(_) => {
-                let _ =
-                    serde_json::to_writer(&mut *json_buf, &MetaResp { ok: true, meta: eng.meta() });
-                ("200 OK", None)
+        ("POST", Some("flush"), None) => {
+            let threads = if body.is_empty() {
+                default_threads()
+            } else {
+                match serde_json::from_slice::<MaintenanceBody>(body) {
+                    Ok(m) => m.threads.max(1),
+                    Err(e) => {
+                        write_json_err(
+                            json_buf,
+                            "invalid_body",
+                            &format!("invalid flush body: {e}"),
+                        );
+                        return ("400 Bad Request", None);
+                    }
+                }
+            };
+            match eng.flush_l0(threads) {
+                Ok(_) => {
+                    purge_allocator();
+                    let _ = serde_json::to_writer(
+                        &mut *json_buf,
+                        &MetaResp { ok: true, meta: eng.meta() },
+                    );
+                    ("200 OK", None)
+                }
+                Err(e) => {
+                    write_json_err(json_buf, "flush_failed", &e.to_string());
+                    ("500 Internal Server Error", None)
+                }
             }
-            Err(e) => {
-                write_json_err(json_buf, "flush_failed", &e.to_string());
-                ("500 Internal Server Error", None)
+        }
+        ("POST", Some("compact"), None) => {
+            let threads = if body.is_empty() {
+                default_threads()
+            } else {
+                match serde_json::from_slice::<MaintenanceBody>(body) {
+                    Ok(m) => m.threads.max(1),
+                    Err(e) => {
+                        write_json_err(
+                            json_buf,
+                            "invalid_body",
+                            &format!("invalid compact body: {e}"),
+                        );
+                        return ("400 Bad Request", None);
+                    }
+                }
+            };
+            match eng.compact(threads) {
+                Ok(meta) => {
+                    purge_allocator();
+                    let _ = serde_json::to_writer(&mut *json_buf, &MetaResp { ok: true, meta });
+                    ("200 OK", None)
+                }
+                Err(e) => {
+                    write_json_err(json_buf, "compact_failed", &e.to_string());
+                    ("500 Internal Server Error", None)
+                }
             }
-        },
-        ("POST", Some("compact"), None) => match eng.compact(4) {
-            Ok(meta) => {
-                purge_allocator();
-                let _ = serde_json::to_writer(&mut *json_buf, &MetaResp { ok: true, meta });
-                ("200 OK", None)
-            }
-            Err(e) => {
-                write_json_err(json_buf, "compact_failed", &e.to_string());
-                ("500 Internal Server Error", None)
-            }
-        },
+        }
         _ => {
             write_json_err(json_buf, "not_found", "route not found");
             ("404 Not Found", None)
@@ -1155,7 +1422,16 @@ fn main() -> std::io::Result<()> {
                 http_unix = Some(PathBuf::from(take_val(flag)));
             }
             "--cors-origin" => cors_origin = Some(take_val("--cors-origin")),
-            "--allow-local-import" => allow_local_import = true,
+            "--allow-local-import" => match inline_val {
+                None | Some("true" | "1") => allow_local_import = true,
+                Some("false" | "0") => allow_local_import = false,
+                Some(other) => {
+                    eprintln!(
+                        "invalid value for --allow-local-import: {other} (expected true|false)"
+                    );
+                    std::process::exit(2);
+                }
+            },
             "--version" | "-V" => {
                 println!("talonsearchd {}", env!("CARGO_PKG_VERSION"));
                 return Ok(());
@@ -1198,9 +1474,19 @@ fn main() -> std::io::Result<()> {
 
     #[cfg(unix)]
     if let Some(sock_path) = http_unix {
-        let _ = fs::remove_file(&sock_path);
+        if let Ok(meta) = fs::symlink_metadata(&sock_path) {
+            if !meta.file_type().is_socket() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::AlreadyExists,
+                    format!(
+                        "refusing to overwrite non-socket path '{}' for --http-unix",
+                        sock_path.display()
+                    ),
+                ));
+            }
+            let _ = fs::remove_file(&sock_path);
+        }
         let listener = UnixListener::bind(&sock_path)?;
-        unix_signal::register_socket_cleanup(&sock_path);
         listeners_desc.push(format!("unix://{}", sock_path.display()));
         let reg_c = Arc::clone(&reg);
         joins.push(thread::spawn(move || {

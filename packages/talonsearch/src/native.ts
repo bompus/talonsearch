@@ -5,6 +5,7 @@ import { fileURLToPath } from "node:url";
 import type {
   DocInput,
   IndexSchema,
+  MultiSearchItem,
   NativeStatsResponse,
   SearchHit,
   SearchRequest,
@@ -16,7 +17,9 @@ import type {
 interface FfiResponse {
   ok: boolean;
   search?: SearchResponse;
+  results?: SearchResponse[];
   doc?: DocInput;
+  docs?: (DocInput | null)[];
   schema?: IndexSchema;
   meta?: SegmentMeta;
   l0_docs?: number;
@@ -26,10 +29,58 @@ interface FfiResponse {
 }
 
 const FAST_MAX_LIMIT = 256;
+const MAX_SAFE_BIGINT = BigInt(Number.MAX_SAFE_INTEGER);
 const textEncoder = new TextEncoder();
+
+function assertSafeDocId(id: number): void {
+  if (!Number.isSafeInteger(id) || id < 0) {
+    throw new RangeError(
+      `document id ${String(id)} must be a non-negative safe integer (<= ${Number.MAX_SAFE_INTEGER})`,
+    );
+  }
+}
+
+function safeBigIntToNumber(val: bigint, label: string): number {
+  if (val > MAX_SAFE_BIGINT) {
+    throw new RangeError(
+      `${label} ${val.toString()} exceeds Number.MAX_SAFE_INTEGER (${Number.MAX_SAFE_INTEGER})`,
+    );
+  }
+  return Number(val);
+}
+
+type FastSearchInvoker = (
+  query: string,
+  limit: number,
+  flags: number,
+  tenantId: number,
+  yearMin: number,
+  yearMax: number,
+  status: string | null,
+  category: string | null,
+) => number;
 
 interface NativeBackend {
   createEmpty(indexDir: string, schemaJson: string): unknown;
+  openOrCreate(indexDir: string, schemaJson: string): unknown;
+  buildAndOpen(jsonlPath: string, indexDir: string, schemaJson: string, threads: number): unknown;
+  open(indexDir: string): unknown;
+  openReadOnlyLive(indexDir: string): unknown;
+  /** Prebinds handle + typed-array pointers once per instance so hot queries do zero WeakMap lookups. */
+  bindFastSearch(
+    handle: unknown,
+    outIds: BigUint64Array,
+    outScores: Float32Array,
+    outTotal: BigUint64Array,
+  ): FastSearchInvoker;
+  execJson(handle: unknown, cmdJson: string): string | null;
+  close(handle: unknown): void;
+  lastError(): string | null;
+}
+
+interface NapiAddon {
+  createEmpty(indexDir: string, schemaJson: string): unknown;
+  openOrCreate(indexDir: string, schemaJson: string): unknown;
   buildAndOpen(jsonlPath: string, indexDir: string, schemaJson: string, threads: number): unknown;
   open(indexDir: string): unknown;
   openReadOnlyLive(indexDir: string): unknown;
@@ -46,36 +97,9 @@ interface NativeBackend {
     outIds: BigUint64Array,
     outScores: Float32Array,
     outTotal: BigUint64Array,
-    queryScratch: Uint8Array,
-    statusScratch: Uint8Array,
-    categoryScratch: Uint8Array,
   ): number;
   execJson(handle: unknown, cmdJson: string): string | null;
   close(handle: unknown): void;
-  lastError(): string | null;
-}
-
-interface NapiAddon {
-  createEmpty(indexDir: string, schemaJson: string): bigint;
-  buildAndOpen(jsonlPath: string, indexDir: string, schemaJson: string, threads: number): bigint;
-  open(indexDir: string): bigint;
-  openReadOnlyLive(indexDir: string): bigint;
-  searchFast(
-    handle: bigint,
-    query: string,
-    limit: number,
-    flags: number,
-    tenantId: number,
-    yearMin: number,
-    yearMax: number,
-    status: string | null,
-    category: string | null,
-    outIds: BigUint64Array,
-    outScores: Float32Array,
-    outTotal: BigUint64Array,
-  ): number;
-  execJson(handle: bigint, cmdJson: string): string | null;
-  close(handle: bigint): void;
   lastError(): string | null;
 }
 
@@ -89,6 +113,7 @@ interface BunFfiModule {
     symbols: {
       talon_last_error(): unknown;
       talon_create_empty(dir: unknown, schema: unknown): unknown;
+      talon_open_or_create(dir: unknown, schema: unknown): unknown;
       talon_build_and_open(jsonl: unknown, dir: unknown, schema: unknown, threads: number): unknown;
       talon_open(dir: unknown): unknown;
       talon_open_read_only_live(dir: unknown): unknown;
@@ -186,6 +211,7 @@ function loadBunBackend(resolvedPath: string): NativeBackend {
   const lib = dlopen(resolvedPath, {
     talon_last_error: { args: [], returns: FFIType.ptr },
     talon_create_empty: { args: [FFIType.cstring, FFIType.cstring], returns: FFIType.ptr },
+    talon_open_or_create: { args: [FFIType.cstring, FFIType.cstring], returns: FFIType.ptr },
     talon_build_and_open: {
       args: [FFIType.cstring, FFIType.cstring, FFIType.cstring, FFIType.u32],
       returns: FFIType.ptr,
@@ -214,86 +240,87 @@ function loadBunBackend(resolvedPath: string): NativeBackend {
     talon_close: { args: [FFIType.ptr], returns: FFIType.void },
   });
 
-  const ptrCache = new WeakMap<ArrayBufferView, unknown>();
-  const getPtr = (buf: ArrayBufferView): unknown => {
-    let p = ptrCache.get(buf);
-    if (p === undefined) {
-      p = ptr(buf);
-      ptrCache.set(buf, p);
-    }
-    return p;
-  };
+  const syms = lib.symbols;
 
   return {
     createEmpty(indexDir, schemaJson) {
       const d = cstr(indexDir);
       const s = cstr(schemaJson);
-      return lib.symbols.talon_create_empty(ptr(d), ptr(s));
+      return syms.talon_create_empty(ptr(d), ptr(s));
+    },
+    openOrCreate(indexDir, schemaJson) {
+      const d = cstr(indexDir);
+      const s = cstr(schemaJson);
+      return syms.talon_open_or_create(ptr(d), ptr(s));
     },
     buildAndOpen(jsonlPath, indexDir, schemaJson, threads) {
       const j = cstr(jsonlPath);
       const d = cstr(indexDir);
       const s = cstr(schemaJson);
-      return lib.symbols.talon_build_and_open(ptr(j), ptr(d), ptr(s), threads);
+      return syms.talon_build_and_open(ptr(j), ptr(d), ptr(s), threads);
     },
     open(indexDir) {
       const d = cstr(indexDir);
-      return lib.symbols.talon_open(ptr(d));
+      return syms.talon_open(ptr(d));
     },
     openReadOnlyLive(indexDir) {
       const d = cstr(indexDir);
-      return lib.symbols.talon_open_read_only_live(ptr(d));
+      return syms.talon_open_read_only_live(ptr(d));
     },
-    searchFast(
-      handle,
-      query,
-      limit,
-      flags,
-      tenantId,
-      yearMin,
-      yearMax,
-      status,
-      category,
-      outIds,
-      outScores,
-      outTotal,
-      queryScratch,
-      statusScratch,
-      categoryScratch,
-    ) {
-      const qBuf = encodeCStringInto(query, queryScratch);
-      const stBuf = status ? encodeCStringInto(status, statusScratch) : null;
-      const catBuf = category ? encodeCStringInto(category, categoryScratch) : null;
-      return lib.symbols.talon_search_fast(
-        handle,
-        ptr(qBuf),
-        limit,
-        flags,
-        tenantId,
-        yearMin,
-        yearMax,
-        stBuf ? ptr(stBuf) : null,
-        catBuf ? ptr(catBuf) : null,
-        getPtr(outIds),
-        getPtr(outScores),
-        getPtr(outTotal),
-      );
+    bindFastSearch(handle, outIds, outScores, outTotal) {
+      const idsPtr = ptr(outIds);
+      const scoresPtr = ptr(outScores);
+      const totalPtr = ptr(outTotal);
+      const queryScratch = new Uint8Array(512);
+      const statusScratch = new Uint8Array(128);
+      const categoryScratch = new Uint8Array(128);
+      const queryScratchPtr = ptr(queryScratch);
+      const statusScratchPtr = ptr(statusScratch);
+      const categoryScratchPtr = ptr(categoryScratch);
+      return (query, limit, flags, tenantId, yearMin, yearMax, status, category) => {
+        const qBuf = encodeCStringInto(query, queryScratch);
+        const qPtr = qBuf === queryScratch ? queryScratchPtr : ptr(qBuf);
+        let stPtr: unknown = null;
+        if (status) {
+          const stBuf = encodeCStringInto(status, statusScratch);
+          stPtr = stBuf === statusScratch ? statusScratchPtr : ptr(stBuf);
+        }
+        let catPtr: unknown = null;
+        if (category) {
+          const catBuf = encodeCStringInto(category, categoryScratch);
+          catPtr = catBuf === categoryScratch ? categoryScratchPtr : ptr(catBuf);
+        }
+        return syms.talon_search_fast(
+          handle,
+          qPtr,
+          limit,
+          flags,
+          tenantId,
+          yearMin,
+          yearMax,
+          stPtr,
+          catPtr,
+          idsPtr,
+          scoresPtr,
+          totalPtr,
+        );
+      };
     },
     execJson(handle, cmdJson) {
       const pBuf = cstr(cmdJson);
-      const resPtr = lib.symbols.talon_exec_json(handle, ptr(pBuf));
+      const resPtr = syms.talon_exec_json(handle, ptr(pBuf));
       if (!resPtr) {
         return null;
       }
       const raw = new CString(resPtr).toString();
-      lib.symbols.talon_free_str(resPtr);
+      syms.talon_free_str(resPtr);
       return raw;
     },
     close(handle) {
-      lib.symbols.talon_close(handle);
+      syms.talon_close(handle);
     },
     lastError() {
-      const errPtr = lib.symbols.talon_last_error();
+      const errPtr = syms.talon_last_error();
       return errPtr ? new CString(errPtr).toString() : null;
     },
   };
@@ -312,52 +339,31 @@ function loadNapiBackend(resolvedPath: string): NativeBackend {
     );
   }
   return {
-    createEmpty: (indexDir, schemaJson) => {
-      const h = addon.createEmpty(indexDir, schemaJson);
-      return h === 0n ? null : h;
-    },
-    buildAndOpen: (jsonlPath, indexDir, schemaJson, threads) => {
-      const h = addon.buildAndOpen(jsonlPath, indexDir, schemaJson, threads);
-      return h === 0n ? null : h;
-    },
-    open: (indexDir) => {
-      const h = addon.open(indexDir);
-      return h === 0n ? null : h;
-    },
-    openReadOnlyLive: (indexDir) => {
-      const h = addon.openReadOnlyLive(indexDir);
-      return h === 0n ? null : h;
-    },
-    searchFast: (
-      handle,
-      query,
-      limit,
-      flags,
-      tenantId,
-      yearMin,
-      yearMax,
-      status,
-      category,
-      outIds,
-      outScores,
-      outTotal,
-    ) =>
-      addon.searchFast(
-        handle as bigint,
-        query,
-        limit,
-        flags,
-        tenantId,
-        yearMin,
-        yearMax,
-        status,
-        category,
-        outIds,
-        outScores,
-        outTotal,
-      ),
-    execJson: (handle, cmdJson) => addon.execJson(handle as bigint, cmdJson),
-    close: (handle) => addon.close(handle as bigint),
+    createEmpty: (indexDir, schemaJson) => addon.createEmpty(indexDir, schemaJson) ?? null,
+    openOrCreate: (indexDir, schemaJson) => addon.openOrCreate(indexDir, schemaJson) ?? null,
+    buildAndOpen: (jsonlPath, indexDir, schemaJson, threads) =>
+      addon.buildAndOpen(jsonlPath, indexDir, schemaJson, threads) ?? null,
+    open: (indexDir) => addon.open(indexDir) ?? null,
+    openReadOnlyLive: (indexDir) => addon.openReadOnlyLive(indexDir) ?? null,
+    bindFastSearch:
+      (handle, outIds, outScores, outTotal) =>
+      (query, limit, flags, tenantId, yearMin, yearMax, status, category) =>
+        addon.searchFast(
+          handle,
+          query,
+          limit,
+          flags,
+          tenantId,
+          yearMin,
+          yearMax,
+          status,
+          category,
+          outIds,
+          outScores,
+          outTotal,
+        ),
+    execJson: (handle, cmdJson) => addon.execJson(handle, cmdJson),
+    close: (handle) => addon.close(handle),
     lastError: () => addon.lastError(),
   };
 }
@@ -377,8 +383,9 @@ function loadBackend(libPath?: string): NativeBackend {
  * Ultra-low-latency in-process native client for TalonSearch (works on BOTH Bun via `bun:ffi`
  * and Node.js via zero-dependency Node-API `process.dlopen`).
  *
- * Uses a zero-JSON binary fast path (`talon_search_fast`) for standard queries and supports both
- * standalone read-write mode and hybrid `openReadOnlyLive` shared-memory mode (`state.shm`).
+ * Uses a zero-JSON binary fast path (`talon_search_fast`) for standard queries (`limit <= 256`,
+ * `offset == 0`, no facets/snippets/docs) and supports both single-writer read-write mode and
+ * hybrid `openReadOnlyLive` shared-memory mode (`state.shm`).
  */
 export class TalonNativeIndex {
   private readonly backend: NativeBackend;
@@ -386,13 +393,12 @@ export class TalonNativeIndex {
   private readonly fastIds = new BigUint64Array(FAST_MAX_LIMIT);
   private readonly fastScores = new Float32Array(FAST_MAX_LIMIT);
   private readonly fastTotal = new BigUint64Array(1);
-  private readonly queryScratch = new Uint8Array(512);
-  private readonly statusScratch = new Uint8Array(128);
-  private readonly categoryScratch = new Uint8Array(128);
+  private fastSearch: FastSearchInvoker | null;
 
   private constructor(backend: NativeBackend, handle: unknown) {
     this.backend = backend;
     this.handle = handle;
+    this.fastSearch = backend.bindFastSearch(handle, this.fastIds, this.fastScores, this.fastTotal);
   }
 
   private static openWith(
@@ -409,6 +415,7 @@ export class TalonNativeIndex {
     return new TalonNativeIndex(backend, h);
   }
 
+  /** Create a brand-new empty index (throws if `indexDir` already contains an index). */
   static createEmpty(
     indexDir: string,
     opts?: { schema?: IndexSchema; libPath?: string },
@@ -419,6 +426,17 @@ export class TalonNativeIndex {
     );
   }
 
+  /** Open an existing index in read-write mode, or create a new empty one if absent. */
+  static openOrCreate(
+    indexDir: string,
+    opts?: { schema?: IndexSchema; libPath?: string },
+  ): TalonNativeIndex {
+    const schemaJson = opts?.schema ? JSON.stringify(opts.schema) : "";
+    return TalonNativeIndex.openWith(opts?.libPath, `talon_open_or_create(${indexDir})`, (b) =>
+      b.openOrCreate(indexDir, schemaJson),
+    );
+  }
+
   static buildAndOpen(
     jsonlPath: string,
     indexDir: string,
@@ -426,7 +444,7 @@ export class TalonNativeIndex {
   ): TalonNativeIndex {
     const schemaJson = opts?.schema ? JSON.stringify(opts.schema) : "";
     return TalonNativeIndex.openWith(opts?.libPath, `talon_build_and_open(${indexDir})`, (b) =>
-      b.buildAndOpen(jsonlPath, indexDir, schemaJson, opts?.threads ?? 4),
+      b.buildAndOpen(jsonlPath, indexDir, schemaJson, opts?.threads ?? 0),
     );
   }
 
@@ -438,7 +456,7 @@ export class TalonNativeIndex {
 
   /**
    * Open a writer's index directory in zero-IPC `read_only_live` mode.
-   * Automatically reflects live L0 WAL writes, flushes, and L1 compactions via `state.shm` (~1 ns check).
+   * Automatically reflects live L0 WAL writes, flushes, and L1 compactions via `state.shm`.
    */
   static openReadOnlyLive(indexDir: string, opts?: { libPath?: string }): TalonNativeIndex {
     return TalonNativeIndex.openWith(opts?.libPath, `talon_open_read_only_live(${indexDir})`, (b) =>
@@ -462,9 +480,20 @@ export class TalonNativeIndex {
   }
 
   search(query: string, opts?: SimpleSearchOptions): SearchResponse {
+    if (!this.handle || !this.fastSearch) {
+      throw new Error("TalonNativeIndex handle is closed");
+    }
     const rawLimit = opts?.limit ?? 20;
     const limit = Number.isFinite(rawLimit) ? Math.max(1, Math.trunc(rawLimit)) : 20;
-    if (!opts?.need_facets && !opts?.highlight_body && limit <= FAST_MAX_LIMIT && this.handle) {
+    const offset =
+      opts?.offset && Number.isFinite(opts.offset) ? Math.max(0, Math.trunc(opts.offset)) : 0;
+    if (
+      !opts?.need_facets &&
+      !opts?.highlight_body &&
+      !opts?.include_docs &&
+      offset === 0 &&
+      limit <= FAST_MAX_LIMIT
+    ) {
       const f = opts?.filter;
       let flags = 0;
       if (opts?.need_exact_total) {
@@ -483,8 +512,7 @@ export class TalonNativeIndex {
         flags |= 16;
       }
 
-      const count = this.backend.searchFast(
-        this.handle,
+      const count = this.fastSearch(
         query,
         limit,
         flags,
@@ -493,33 +521,29 @@ export class TalonNativeIndex {
         f?.year_max ?? 0,
         f?.status ?? null,
         f?.category ?? null,
-        this.fastIds,
-        this.fastScores,
-        this.fastTotal,
-        this.queryScratch,
-        this.statusScratch,
-        this.categoryScratch,
       );
 
-      const hits: SearchHit[] = [];
+      const hits: SearchHit[] = new Array<SearchHit>(count);
       for (let i = 0; i < count; i++) {
-        hits.push({
-          id: Number(this.fastIds[i]),
+        hits[i] = {
+          id: safeBigIntToNumber(this.fastIds[i] ?? 0n, "hit.id"),
           score: this.fastScores[i] ?? 0,
-        });
+        };
       }
-      return { hits, total_hits: Number(this.fastTotal[0]) };
+      return { hits, total_hits: safeBigIntToNumber(this.fastTotal[0] ?? 0n, "total_hits") };
     }
 
     const r = this.exec({
       op: "search_parsed",
       query,
       limit,
+      offset,
       filter: opts?.filter ?? {},
       need_exact_total: opts?.need_exact_total ?? false,
       need_facets: opts?.need_facets ?? false,
       enable_proximity_boost: opts?.enable_proximity_boost ?? true,
       highlight_body: opts?.highlight_body ?? false,
+      include_docs: opts?.include_docs ?? false,
     });
     return r.search ?? { hits: [], total_hits: 0 };
   }
@@ -529,35 +553,84 @@ export class TalonNativeIndex {
     return r.search ?? { hits: [], total_hits: 0 };
   }
 
+  msearch(requests: MultiSearchItem[]): { results: SearchResponse[] } {
+    const results = requests.map((item) => {
+      if ("q" in item) {
+        const { q, ...opts } = item;
+        return this.search(q, opts);
+      }
+      return this.searchStructured(item);
+    });
+    return { results };
+  }
+
   upsert(docs: DocInput | DocInput[]): number {
     if (Array.isArray(docs)) {
       return this.upsertBatch(docs);
     }
+    assertSafeDocId(docs.id);
     return this.exec({ op: "upsert", doc: docs }).count ?? 1;
   }
 
   upsertBatch(docs: DocInput[]): number {
+    for (const d of docs) {
+      assertSafeDocId(d.id);
+    }
     return this.exec({ op: "upsert_batch", docs }).count ?? 0;
   }
 
+  /** Bulk-ingest a batch directly into an immutable sorted L1 segment (bypasses L0 WAL). */
+  ingestSegment(docs: DocInput[], threads?: number): SegmentMeta {
+    for (const d of docs) {
+      assertSafeDocId(d.id);
+    }
+    const payload =
+      threads !== undefined
+        ? { op: "ingest_segment", docs, threads }
+        : { op: "ingest_segment", docs };
+    const r = this.exec(payload);
+    if (!r.meta) {
+      throw new Error("ingestSegment returned no metadata");
+    }
+    return r.meta;
+  }
+
   getDoc(id: number): DocInput | null {
+    assertSafeDocId(id);
     return this.exec({ op: "get_doc", id }).doc ?? null;
   }
 
+  getDocs(ids: number[]): (DocInput | null)[] {
+    for (const id of ids) {
+      assertSafeDocId(id);
+    }
+    return this.exec({ op: "get_docs", ids }).docs ?? [];
+  }
+
   delete(id: number): void {
+    assertSafeDocId(id);
     this.exec({ op: "delete", id });
   }
 
-  flush(threads = 4): SegmentMeta {
-    const r = this.exec({ op: "flush_l0", threads });
+  deleteBatch(ids: number[]): number {
+    for (const id of ids) {
+      assertSafeDocId(id);
+    }
+    return this.exec({ op: "delete_batch", ids }).count ?? 0;
+  }
+
+  flush(threads?: number): SegmentMeta {
+    const payload = threads !== undefined ? { op: "flush_l0", threads } : { op: "flush_l0" };
+    const r = this.exec(payload);
     if (!r.meta) {
       throw new Error("flush returned no metadata");
     }
     return r.meta;
   }
 
-  compact(threads = 4): SegmentMeta {
-    const r = this.exec({ op: "compact", threads });
+  compact(threads?: number): SegmentMeta {
+    const payload = threads !== undefined ? { op: "compact", threads } : { op: "compact" };
+    const r = this.exec(payload);
     if (!r.meta) {
       throw new Error("compact returned no metadata");
     }
@@ -581,6 +654,7 @@ export class TalonNativeIndex {
     if (this.handle) {
       this.backend.close(this.handle);
       this.handle = null;
+      this.fastSearch = null;
     }
   }
 

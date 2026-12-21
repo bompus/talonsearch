@@ -4,8 +4,8 @@ pub mod wire;
 use crate::pgoutput::{decode_pgoutput, format_lsn, parse_lsn, PgOutputMsg, TupleValue};
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
-use std::fs;
-use std::io;
+use std::fs::{self, File};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use talonsearch_core::doc::DocInput;
@@ -52,6 +52,7 @@ pub struct CdcStats {
     pub deletes: u64,
     pub commits: u64,
     pub backfilled: u64,
+    pub truncates: u64,
     pub last_lsn: u64,
 }
 
@@ -134,6 +135,8 @@ impl CdcProcessor {
 
     pub fn record_checkpoint(&mut self, lsn: u64) -> io::Result<()> {
         if lsn > self.stats.last_lsn {
+            // Ensure engine WAL writes are durable on disk before advancing the LSN checkpoint.
+            self.engine.sync_wal()?;
             self.stats.last_lsn = lsn;
             if let Some(ref p) = self.checkpoint_path {
                 write_lsn_atomic(p, lsn)?;
@@ -153,20 +156,30 @@ impl CdcProcessor {
         if self.pending.is_empty() {
             return Ok(());
         }
-        let mut batch: Vec<DocInput> = Vec::new();
+        let mut upserts: Vec<DocInput> = Vec::new();
+        let mut deletes: Vec<u64> = Vec::new();
         for op in self.pending.drain(..) {
             match op {
-                PendingOp::Upsert(doc) => batch.push(doc),
-                PendingOp::Delete(id) => {
-                    if !batch.is_empty() {
-                        self.engine.upsert_batch_live(std::mem::take(&mut batch))?;
+                PendingOp::Upsert(doc) => {
+                    if !deletes.is_empty() {
+                        self.engine.delete_batch_live(&deletes)?;
+                        deletes.clear();
                     }
-                    self.engine.delete_live(id)?;
+                    upserts.push(doc);
+                }
+                PendingOp::Delete(id) => {
+                    if !upserts.is_empty() {
+                        self.engine.upsert_batch_live(std::mem::take(&mut upserts))?;
+                    }
+                    deletes.push(id);
                 }
             }
         }
-        if !batch.is_empty() {
-            self.engine.upsert_batch_live(batch)?;
+        if !deletes.is_empty() {
+            self.engine.delete_batch_live(&deletes)?;
+        }
+        if !upserts.is_empty() {
+            self.engine.upsert_batch_live(upserts)?;
         }
         Ok(())
     }
@@ -207,23 +220,35 @@ impl CdcProcessor {
                             ),
                         )
                     })?;
+                    let resolve_opt =
+                        |opt: &Option<String>, label: &str| -> io::Result<Option<usize>> {
+                            let Some(col) = opt.as_deref() else {
+                                return Ok(None);
+                            };
+                            find(col).map(Some).ok_or_else(|| {
+                                io::Error::new(
+                                    io::ErrorKind::InvalidData,
+                                    format!("relation {key} is missing mapped {label} '{col}'"),
+                                )
+                            })
+                        };
                     self.relations.insert(
                         rel_id,
                         ResolvedRelation {
                             id,
                             title,
-                            code: map.code_col.as_deref().and_then(find),
-                            body: map.body_col.as_deref().and_then(find),
-                            tenant_id: map.tenant_id_col.as_deref().and_then(find),
-                            category: map.category_col.as_deref().and_then(find),
-                            status: map.status_col.as_deref().and_then(find),
-                            year: map.year_col.as_deref().and_then(find),
+                            code: resolve_opt(&map.code_col, "code_col")?,
+                            body: resolve_opt(&map.body_col, "body_col")?,
+                            tenant_id: resolve_opt(&map.tenant_id_col, "tenant_id_col")?,
+                            category: resolve_opt(&map.category_col, "category_col")?,
+                            status: resolve_opt(&map.status_col, "status_col")?,
+                            year: resolve_opt(&map.year_col, "year_col")?,
                         },
                     );
                 }
             }
             PgOutputMsg::Insert { rel_id, tuple } => {
-                if let Some(doc) = self.tuple_to_doc(rel_id, &tuple, None) {
+                if let Some(doc) = self.tuple_to_doc(rel_id, &tuple, None)? {
                     self.apply_or_queue(PendingOp::Upsert(doc))?;
                     self.stats.inserts += 1;
                 }
@@ -231,20 +256,20 @@ impl CdcProcessor {
             PgOutputMsg::Update { rel_id, old_tuple, new_tuple } => {
                 if let Some(ref old) = old_tuple {
                     if let (Some(old_id), Some(new_id)) =
-                        (self.extract_id(rel_id, old), self.extract_id(rel_id, &new_tuple))
+                        (self.extract_id(rel_id, old)?, self.extract_id(rel_id, &new_tuple)?)
                     {
                         if old_id != new_id {
                             self.apply_or_queue(PendingOp::Delete(old_id))?;
                         }
                     }
                 }
-                if let Some(doc) = self.tuple_to_doc(rel_id, &new_tuple, old_tuple.as_deref()) {
+                if let Some(doc) = self.tuple_to_doc(rel_id, &new_tuple, old_tuple.as_deref())? {
                     self.apply_or_queue(PendingOp::Upsert(doc))?;
                     self.stats.updates += 1;
                 }
             }
             PgOutputMsg::Delete { rel_id, key_tuple } => {
-                if let Some(id) = self.extract_id(rel_id, &key_tuple) {
+                if let Some(id) = self.extract_id(rel_id, &key_tuple)? {
                     self.apply_or_queue(PendingOp::Delete(id))?;
                     self.stats.deletes += 1;
                 }
@@ -256,8 +281,10 @@ impl CdcProcessor {
                 self.record_checkpoint(end_lsn)?;
             }
             PgOutputMsg::Truncate { rel_ids } => {
+                self.stats.truncates += 1;
                 eprintln!(
-                    "talonsearch-pg-cdc: TRUNCATE on relation IDs {rel_ids:?} is not mirrored automatically; rebuild or re-backfill the index"
+                    "talonsearch-pg-cdc: WARNING — TRUNCATE on relation IDs {rel_ids:?} is not mirrored automatically (truncates={}); rebuild or re-backfill the index",
+                    self.stats.truncates
                 );
             }
             PgOutputMsg::Other(_) => {}
@@ -265,16 +292,25 @@ impl CdcProcessor {
         Ok(())
     }
 
-    fn extract_id(&self, rel_id: u32, tuple: &[TupleValue]) -> Option<u64> {
-        let rel = self.relations.get(&rel_id)?;
-        match tuple.get(rel.id)? {
-            TupleValue::Text(s) => s.parse::<u64>().ok(),
-            _ => None,
+    fn extract_id(&self, rel_id: u32, tuple: &[TupleValue]) -> io::Result<Option<u64>> {
+        let Some(rel) = self.relations.get(&rel_id) else {
+            return Ok(None);
+        };
+        match tuple.get(rel.id) {
+            Some(TupleValue::Text(s)) => s.parse::<u64>().map(Some).map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("mapped id_col value {s:?} is not an unsigned 64-bit integer (UUID/string PKs are not supported)"),
+                )
+            }),
+            other => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("mapped id_col missing or non-text value ({other:?})"),
+            )),
         }
     }
 
     fn lookup_existing_for_toast(&self, id: u64) -> Option<DocInput> {
-        // Check pending ops in current tx first (latest wins), then fall back to TalonEngine.
         for op in self.pending.iter().rev() {
             match op {
                 PendingOp::Upsert(d) if d.id == id => return Some(d.clone()),
@@ -290,11 +326,12 @@ impl CdcProcessor {
         rel_id: u32,
         tuple: &[TupleValue],
         old_tuple: Option<&[TupleValue]>,
-    ) -> Option<DocInput> {
-        let rel = self.relations.get(&rel_id)?;
-        let id = match tuple.get(rel.id) {
-            Some(TupleValue::Text(s)) => s.parse::<u64>().ok()?,
-            _ => return None,
+    ) -> io::Result<Option<DocInput>> {
+        let Some(rel) = self.relations.get(&rel_id) else {
+            return Ok(None);
+        };
+        let Some(id) = self.extract_id(rel_id, tuple)? else {
+            return Ok(None);
         };
         let has_toast = tuple.iter().any(|v| matches!(v, TupleValue::UnchangedToast));
         let prev_doc = if has_toast { self.lookup_existing_for_toast(id) } else { None };
@@ -335,14 +372,24 @@ impl CdcProcessor {
             })
             .unwrap_or(0);
 
-        Some(DocInput { id, tenant_id, category, status, year, code, title, body })
+        Ok(Some(DocInput { id, tenant_id, category, status, year, code, title, body }))
     }
 }
 
 fn write_lsn_atomic(path: &Path, lsn: u64) -> io::Result<()> {
     let tmp = path.with_extension("checkpoint.tmp");
-    fs::write(&tmp, format_lsn(lsn))?;
-    fs::rename(&tmp, path)
+    {
+        let mut f = File::create(&tmp)?;
+        f.write_all(format_lsn(lsn).as_bytes())?;
+        f.sync_data()?;
+    }
+    fs::rename(&tmp, path)?;
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        if let Ok(d) = File::open(parent) {
+            let _ = d.sync_all();
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

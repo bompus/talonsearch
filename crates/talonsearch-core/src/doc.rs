@@ -1,5 +1,8 @@
 use serde::{Deserialize, Deserializer, Serialize};
 
+pub const MAX_SEARCH_LIMIT: usize = 1000;
+pub const MAX_SEARCH_OFFSET: usize = 10_000;
+
 pub fn deserialize_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
 where
     T: Default + Deserialize<'de>,
@@ -36,6 +39,7 @@ pub enum FieldMask {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct FilterSpec {
     #[serde(default)]
     pub tenant_id: Option<u32>,
@@ -94,6 +98,7 @@ const fn default_max_dist() -> u8 {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SearchRequest {
     pub query: QueryKind,
     #[serde(default)]
@@ -101,20 +106,39 @@ pub struct SearchRequest {
     #[serde(default = "default_limit")]
     pub limit: usize,
     #[serde(default)]
+    pub offset: usize,
+    #[serde(default)]
     pub need_exact_total: bool,
     #[serde(default)]
     pub need_facets: bool,
     #[serde(default = "default_proximity_boost")]
     pub enable_proximity_boost: bool,
+    #[serde(default)]
+    pub include_docs: bool,
+}
+
+impl SearchRequest {
+    #[inline]
+    pub fn effective_limit(&self) -> usize {
+        self.limit.clamp(1, MAX_SEARCH_LIMIT)
+    }
+
+    #[inline]
+    pub fn effective_offset(&self) -> usize {
+        self.offset.min(MAX_SEARCH_OFFSET)
+    }
 }
 
 /// String-query request shared across FFI and HTTP endpoints (`query` or `q`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ParsedSearchRequest {
     #[serde(alias = "q")]
     pub query: String,
     #[serde(default = "default_limit")]
     pub limit: usize,
+    #[serde(default)]
+    pub offset: usize,
     #[serde(default)]
     pub filter: FilterSpec,
     #[serde(default)]
@@ -125,15 +149,20 @@ pub struct ParsedSearchRequest {
     pub enable_proximity_boost: bool,
     #[serde(default)]
     pub highlight_body: bool,
+    #[serde(default)]
+    pub include_docs: bool,
 }
 
 impl ParsedSearchRequest {
     pub fn into_search_request(self) -> SearchRequest {
-        let mut req = crate::parser::parse_query(&self.query, self.limit);
+        let mut req =
+            crate::parser::parse_query(&self.query, self.limit.clamp(1, MAX_SEARCH_LIMIT));
+        req.offset = self.offset.min(MAX_SEARCH_OFFSET);
         req.filter = self.filter;
         req.need_exact_total = self.need_exact_total;
         req.need_facets = self.need_facets;
         req.enable_proximity_boost = self.enable_proximity_boost;
+        req.include_docs = self.include_docs;
         if self.highlight_body {
             match &mut req.query {
                 QueryKind::Terms { highlight_body, .. }
@@ -160,6 +189,8 @@ pub struct SearchHit {
     pub score: f32,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub snippet: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub doc: Option<DocInput>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

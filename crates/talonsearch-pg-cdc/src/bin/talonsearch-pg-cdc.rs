@@ -3,8 +3,10 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
 use talonsearch_core::schema::IndexSchema;
-use talonsearch_core::TalonEngine;
-use talonsearch_pg_cdc::wire::{parse_pg_url, run_replication_stream, PgReplConfig, SslMode};
+use talonsearch_core::{default_threads, TalonEngine};
+use talonsearch_pg_cdc::wire::{
+    parse_pg_url, run_replication_stream, ParsedPgUrl, PgReplConfig, SslMode,
+};
 use talonsearch_pg_cdc::{CdcProcessor, TableMapping};
 
 #[global_allocator]
@@ -30,7 +32,7 @@ fn print_usage() {
            --create-slot            Create logical slot if missing\n  \
            --backfill               Snapshot-consistent COPY backfill before WAL streaming\n  \
            --compact-every <n>      Flush/compact tiered segments every N committed transactions\n  \
-           --threads <n>            Parallel builder threads for backfill/compaction (default: 4)\n  \\
+           --threads <n>            Parallel builder threads (default: host vCPUs)\n  \
            --index-dir <dir>        TalonSearch index directory (required)\n  \
            --mapping <file.json>    TableMapping JSON file (single object or array, required)\n  \
            --schema <file.json>     Optional IndexSchema JSON used when creating a new index\n  \
@@ -43,51 +45,121 @@ fn print_usage() {
     );
 }
 
+#[expect(clippy::too_many_arguments, reason = "applies parsed URL fields to connection options")]
+fn apply_pg_url(
+    u: ParsedPgUrl,
+    host: &mut String,
+    port: &mut u16,
+    user: &mut String,
+    password: &mut Option<String>,
+    database: &mut String,
+    ssl_mode: &mut SslMode,
+    ssl_root_cert: &mut Option<PathBuf>,
+) {
+    if let Some(h) = u.host {
+        *host = h;
+    }
+    if let Some(p) = u.port {
+        *port = p;
+    }
+    if let Some(usr) = u.user {
+        *user = usr;
+    }
+    if let Some(pw) = u.password {
+        *password = Some(pw);
+    }
+    if let Some(db) = u.database {
+        *database = db;
+    }
+    if let Some(sm) = u.ssl_mode {
+        *ssl_mode = sm;
+    }
+    if let Some(rc) = u.ssl_root_cert {
+        *ssl_root_cert = Some(rc);
+    }
+}
+
 fn main() -> std::io::Result<()> {
     let args: Vec<String> = env::args().collect();
-    let mut host = env::var("PGHOST").unwrap_or_else(|_| "127.0.0.1".to_owned());
-    let mut port: u16 = env::var("PGPORT").ok().and_then(|v| v.parse::<u16>().ok()).unwrap_or(5432);
-    let mut user = env::var("PGUSER").unwrap_or_else(|_| "postgres".to_owned());
-    let mut password: Option<String> = env::var("PGPASSWORD").ok();
-    let mut database = env::var("PGDATABASE").unwrap_or_else(|_| "postgres".to_owned());
-    let mut ssl_mode = match env::var("PGSSLMODE") {
-        Ok(v) if !v.is_empty() => SslMode::parse(&v)?,
-        _ => SslMode::Prefer,
-    };
-    let mut ssl_root_cert: Option<PathBuf> =
-        env::var("PGSSLROOTCERT").ok().filter(|v| !v.is_empty()).map(PathBuf::from);
-    if let Ok(db_url) = env::var("DATABASE_URL") {
-        if !db_url.is_empty() {
-            let u = parse_pg_url(&db_url)?;
-            if let Some(h) = u.host {
-                host = h;
+
+    // Handle --help / --version before inspecting environment variables so broken DATABASE_URL/PGSSLMODE never block help.
+    for arg in &args[1..] {
+        match arg.as_str() {
+            "--version" | "-V" => {
+                println!("talonsearch-pg-cdc {}", env!("CARGO_PKG_VERSION"));
+                return Ok(());
             }
-            if let Some(p) = u.port {
-                port = p;
+            "--help" | "-h" => {
+                print_usage();
+                return Ok(());
             }
-            if let Some(usr) = u.user {
-                user = usr;
-            }
-            if let Some(pw) = u.password {
-                password = Some(pw);
-            }
-            if let Some(db) = u.database {
-                database = db;
-            }
-            if let Some(sm) = u.ssl_mode {
-                ssl_mode = sm;
-            }
-            if let Some(rc) = u.ssl_root_cert {
-                ssl_root_cert = Some(rc);
-            }
+            _ => {}
         }
     }
+
+    let mut host = "127.0.0.1".to_owned();
+    let mut port: u16 = 5432;
+    let mut user = "postgres".to_owned();
+    let mut password: Option<String> = None;
+    let mut database = "postgres".to_owned();
+    let mut ssl_mode = SslMode::Prefer;
+    let mut ssl_root_cert: Option<PathBuf> = None;
+
+    // Precedence: defaults < DATABASE_URL < explicit PG* env vars < CLI flags.
+    if let Ok(db_url) = env::var("DATABASE_URL") {
+        if !db_url.is_empty() {
+            apply_pg_url(
+                parse_pg_url(&db_url)?,
+                &mut host,
+                &mut port,
+                &mut user,
+                &mut password,
+                &mut database,
+                &mut ssl_mode,
+                &mut ssl_root_cert,
+            );
+        }
+    }
+    if let Ok(v) = env::var("PGHOST") {
+        if !v.is_empty() {
+            host = v;
+        }
+    }
+    if let Ok(v) = env::var("PGPORT") {
+        if let Ok(p) = v.parse::<u16>() {
+            port = p;
+        }
+    }
+    if let Ok(v) = env::var("PGUSER") {
+        if !v.is_empty() {
+            user = v;
+        }
+    }
+    if let Ok(v) = env::var("PGPASSWORD") {
+        password = Some(v);
+    }
+    if let Ok(v) = env::var("PGDATABASE") {
+        if !v.is_empty() {
+            database = v;
+        }
+    }
+    if let Ok(v) = env::var("PGSSLMODE") {
+        if !v.is_empty() {
+            ssl_mode = SslMode::parse(&v)?;
+        }
+    }
+    if let Ok(v) = env::var("PGSSLROOTCERT") {
+        if !v.is_empty() {
+            ssl_root_cert = Some(PathBuf::from(v));
+        }
+    }
+
     let mut slot = String::new();
     let mut publication = String::new();
     let mut create_slot = false;
     let mut backfill = false;
     let mut compact_every: Option<u64> = None;
-    let mut threads: usize = 4;
+    let mut threads: usize = default_threads();
     let mut index_dir: Option<PathBuf> = None;
     let mut mapping_path: Option<PathBuf> = None;
     let mut schema_path: Option<PathBuf> = None;
@@ -114,30 +186,16 @@ fn main() -> std::io::Result<()> {
         };
 
         match flag {
-            "--url" => {
-                let u = parse_pg_url(&take_val("--url"))?;
-                if let Some(h) = u.host {
-                    host = h;
-                }
-                if let Some(p) = u.port {
-                    port = p;
-                }
-                if let Some(usr) = u.user {
-                    user = usr;
-                }
-                if let Some(pw) = u.password {
-                    password = Some(pw);
-                }
-                if let Some(db) = u.database {
-                    database = db;
-                }
-                if let Some(sm) = u.ssl_mode {
-                    ssl_mode = sm;
-                }
-                if let Some(rc) = u.ssl_root_cert {
-                    ssl_root_cert = Some(rc);
-                }
-            }
+            "--url" => apply_pg_url(
+                parse_pg_url(&take_val("--url"))?,
+                &mut host,
+                &mut port,
+                &mut user,
+                &mut password,
+                &mut database,
+                &mut ssl_mode,
+                &mut ssl_root_cert,
+            ),
             "--host" => host = take_val("--host"),
             "--port" => {
                 let v = take_val("--port");
@@ -181,14 +239,6 @@ fn main() -> std::io::Result<()> {
                 }));
             }
             "--print-ready" => print_ready = true,
-            "--version" | "-V" => {
-                println!("talonsearch-pg-cdc {}", env!("CARGO_PKG_VERSION"));
-                return Ok(());
-            }
-            "--help" | "-h" => {
-                print_usage();
-                return Ok(());
-            }
             other => {
                 eprintln!("unknown argument: {other}\nRun `talonsearch-pg-cdc --help` for usage.");
                 std::process::exit(2);
@@ -220,15 +270,20 @@ fn main() -> std::io::Result<()> {
         vec![single]
     };
 
-    let schema = match schema_path {
-        Some(p) => serde_json::from_str(&fs::read_to_string(&p)?)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?,
-        None => IndexSchema::default(),
-    };
-
     let engine = if idx_dir.join("manifest.json").exists() {
+        if schema_path.is_some() {
+            eprintln!(
+                "talonsearch-pg-cdc: WARNING — --schema is ignored because index '{}' already exists",
+                idx_dir.display()
+            );
+        }
         Arc::new(TalonEngine::open(&idx_dir)?)
     } else {
+        let schema = match schema_path {
+            Some(p) => serde_json::from_str(&fs::read_to_string(&p)?)
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?,
+            None => IndexSchema::default(),
+        };
         Arc::new(TalonEngine::create_empty(&idx_dir, schema)?)
     };
 
@@ -247,7 +302,7 @@ fn main() -> std::io::Result<()> {
         create_slot,
         backfill,
         compact_every,
-        threads,
+        threads: threads.max(1),
         max_commits,
         print_ready,
     };

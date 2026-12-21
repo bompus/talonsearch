@@ -75,13 +75,14 @@ describe("talonsearch/handler (Fetch + Node adapters)", () => {
     const getData = (await getResp.json()) as SearchResponse;
     expect(getData.hits.map((h) => h.id)).toEqual([1]);
 
-    // 3. Authorize rejection returns custom 403 Response
+    // 3. Authorize rejection returns custom 403 Response WITH CORS headers attached
     const denied = await handler(
       new Request("http://localhost/search?q=leave", {
         headers: { authorization: "Bearer deny" },
       }),
     );
     expect(denied.status).toBe(403);
+    expect(denied.headers.get("access-control-allow-origin")).toBe("https://app.example.com");
 
     // 4. POST structured phrase with highlight_body
     const postResp = await handler(
@@ -126,6 +127,36 @@ describe("talonsearch/handler (Fetch + Node adapters)", () => {
     expect(snipGet.status).toBe(200);
     const snipData = (await snipGet.json()) as SearchResponse;
     expect(snipData.hits[0]?.snippet).toContain("<mark>family</mark>");
+
+    // 8. Fail-closed unknown GET param, unknown filter key, limit < 1, and include_docs
+    const badUnknownParam = await handler(new Request("http://localhost/search?q=family&tenant=7"));
+    expect(badUnknownParam.status).toBe(400);
+    const badUnknownFilter = await handler(
+      new Request("http://localhost/search", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ q: "family", filter: { tenant: 7 } }),
+      }),
+    );
+    expect(badUnknownFilter.status).toBe(400);
+    const badLimit = await handler(new Request("http://localhost/search?q=family&limit=0"));
+    expect(badLimit.status).toBe(400);
+    // include_docs is denied by default on public handlers to prevent accidental body exposure
+    const deniedDocs = await handler(
+      new Request("http://localhost/search?q=family&include_docs=true"),
+    );
+    expect(deniedDocs.status).toBe(403);
+    // Opt-in allowIncludeDocs: true enables returning stored docs (still ACL-scoped by authorize)
+    const docsHandler = createTalonHandler(index, {
+      allowIncludeDocs: true,
+      authorize: () => ({ tenant_id: 7 }),
+    });
+    const withDoc = await docsHandler(
+      new Request("http://localhost/search?q=family&include_docs=true"),
+    );
+    expect(withDoc.status).toBe(200);
+    const withDocData = (await withDoc.json()) as SearchResponse;
+    expect(withDocData.hits[0]?.doc?.id).toBe(1);
   });
 
   test("createTalonNodeHandler works over real node:http server", async () => {

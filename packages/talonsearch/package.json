@@ -1,7 +1,7 @@
 {
   "name": "talonsearch",
   "version": "0.1.0",
-  "description": "Zero-dependency TypeScript client for TalonSearch supporting universal HTTP/UDS fetch and ultra-fast bun:ffi embedded / live-reader modes",
+  "description": "Zero-dependency TypeScript client for TalonSearch supporting universal HTTP/UDS fetch, Web/Node search handlers, and native embedded/live-reader bindings for Bun and Node.js",
   "keywords": [
     "bm25",
     "bun",

@@ -855,37 +855,85 @@ fn backfill_table(
     write_simple_query(sql_stream, &copy_sql)?;
 
     // Stream directly into immutable sorted L1 segments (zero WAL write, zero L0 memtable, zero JSONL).
+    // Buffer `CopyData` bytes across frames until a complete CSV record (outside quotes) ends at `\n`.
     let mut batch: Vec<DocInput> = Vec::with_capacity(BACKFILL_SEGMENT_BATCH);
+    let mut row_buf: Vec<u8> = Vec::with_capacity(1024);
+    let mut in_quotes = false;
     let mut loaded = 0u64;
+    let mut row_num = 0u64;
     let mut err: Option<(String, String)> = None;
+
+    let push_csv_record = |raw_row: &[u8],
+                           batch: &mut Vec<DocInput>,
+                           loaded: &mut u64,
+                           row_num: &mut u64|
+     -> io::Result<()> {
+        if raw_row.is_empty() {
+            return Ok(());
+        }
+        *row_num += 1;
+        let line = std::str::from_utf8(raw_row).map_err(|e| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("COPY backfill row {row_num} contains invalid UTF-8: {e}"),
+            )
+        })?;
+        let mut cols = parse_pg_csv_row(line).into_iter();
+        let next_s = |it: &mut std::vec::IntoIter<Option<String>>| -> io::Result<String> {
+            it.next()
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("COPY backfill row {row_num} has fewer than 8 columns"),
+                    )
+                })
+                .map(Option::unwrap_or_default)
+        };
+        let id_str = next_s(&mut cols)?;
+        let id = id_str.parse::<u64>().map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "COPY backfill row {row_num} has non-u64 id {id_str:?} (UUID/string PKs are not supported)"
+                ),
+            )
+        })?;
+        let title = next_s(&mut cols)?;
+        let code = next_s(&mut cols)?;
+        let body = next_s(&mut cols)?;
+        let tenant_id = next_s(&mut cols)?.parse::<u32>().unwrap_or(0);
+        let category = next_s(&mut cols)?;
+        let status = next_s(&mut cols)?;
+        let year = next_s(&mut cols)?.parse::<u32>().unwrap_or(0);
+        batch.push(DocInput { id, title, code, body, tenant_id, category, status, year });
+        if batch.len() >= BACKFILL_SEGMENT_BATCH {
+            let n = batch.len() as u64;
+            processor.engine().ingest_segment_from_docs(batch, threads)?;
+            batch.clear();
+            *loaded += n;
+        }
+        Ok(())
+    };
 
     loop {
         let (tag, payload) = read_pg_frame(sql_stream)?;
         match tag {
             b'd' => {
-                if let Ok(line) = std::str::from_utf8(&payload) {
-                    let cols = parse_pg_csv_row(line);
-                    if cols.len() >= 8 {
-                        let get_s = |idx: usize| cols[idx].clone().unwrap_or_default();
-                        if let Ok(id) = get_s(0).parse::<u64>() {
-                            batch.push(DocInput {
-                                id,
-                                title: get_s(1),
-                                code: get_s(2),
-                                body: get_s(3),
-                                tenant_id: get_s(4).parse::<u32>().unwrap_or(0),
-                                category: get_s(5),
-                                status: get_s(6),
-                                year: get_s(7).parse::<u32>().unwrap_or(0),
-                            });
-                            if batch.len() >= BACKFILL_SEGMENT_BATCH {
-                                let n = batch.len() as u64;
-                                processor.engine().ingest_segment_from_docs(&batch, threads)?;
-                                batch.clear();
-                                loaded += n;
-                            }
-                        }
+                for &b in &payload {
+                    if b == b'"' {
+                        in_quotes = !in_quotes;
                     }
+                    row_buf.push(b);
+                    if b == b'\n' && !in_quotes {
+                        push_csv_record(&row_buf, &mut batch, &mut loaded, &mut row_num)?;
+                        row_buf.clear();
+                    }
+                }
+            }
+            b'c' => {
+                if !row_buf.is_empty() {
+                    push_csv_record(&row_buf, &mut batch, &mut loaded, &mut row_num)?;
+                    row_buf.clear();
                 }
             }
             b'E' => err = Some(parse_error_response(&payload)),

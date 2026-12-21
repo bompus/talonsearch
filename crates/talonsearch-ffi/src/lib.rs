@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
 use std::ffi::{CStr, CString};
 use std::os::raw::c_char;
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::Path;
 use talonsearch_core::doc::{
     DocInput, FilterSpec, ParsedSearchRequest, SearchRequest, SearchResponse,
@@ -12,25 +13,30 @@ use talonsearch_core::doc::{
 use talonsearch_core::parser::parse_query;
 use talonsearch_core::schema::IndexSchema;
 use talonsearch_core::segment::SegmentMeta;
-use talonsearch_core::TalonEngine;
+use talonsearch_core::{default_threads, TalonEngine};
 
-const FAST_MAX_LIMIT: usize = 256;
+pub(crate) const FAST_MAX_LIMIT: usize = 256;
+const MAX_MSEARCH_BATCH: usize = 128;
 
 thread_local! {
     static LAST_ERROR: RefCell<Option<CString>> = const { RefCell::new(None) };
 }
 
-fn set_last_error(msg: impl ToString) {
+pub(crate) fn set_last_error(msg: impl ToString) {
     let clean = msg.to_string().replace('\0', " ");
     LAST_ERROR.with(|cell| {
         *cell.borrow_mut() = CString::new(clean).ok();
     });
 }
 
-fn clear_last_error() {
+pub(crate) fn clear_last_error() {
     LAST_ERROR.with(|cell| {
         *cell.borrow_mut() = None;
     });
+}
+
+pub(crate) fn take_last_error_string() -> Option<String> {
+    LAST_ERROR.with(|cell| cell.borrow().as_ref().map(|c| c.to_string_lossy().into_owned()))
 }
 
 /// Returns a pointer to the last FFI error string on the current thread, or null if none.
@@ -44,6 +50,10 @@ pub extern "C" fn talon_last_error() -> *const c_char {
     })
 }
 
+fn default_ffi_threads() -> usize {
+    default_threads()
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum FfiCommand {
@@ -54,31 +64,41 @@ pub enum FfiCommand {
         #[serde(flatten)]
         req: ParsedSearchRequest,
     },
+    MultiSearch {
+        requests: Vec<SearchRequest>,
+    },
     Upsert {
         doc: DocInput,
     },
     UpsertBatch {
         docs: Vec<DocInput>,
     },
+    IngestSegment {
+        docs: Vec<DocInput>,
+        #[serde(default = "default_ffi_threads")]
+        threads: usize,
+    },
     Delete {
         id: u64,
+    },
+    DeleteBatch {
+        ids: Vec<u64>,
     },
     GetDoc {
         id: u64,
     },
+    GetDocs {
+        ids: Vec<u64>,
+    },
     FlushL0 {
-        #[serde(default = "default_threads")]
+        #[serde(default = "default_ffi_threads")]
         threads: usize,
     },
     Compact {
-        #[serde(default = "default_threads")]
+        #[serde(default = "default_ffi_threads")]
         threads: usize,
     },
     Stats,
-}
-
-const fn default_threads() -> usize {
-    4
 }
 
 #[derive(Debug, Serialize)]
@@ -87,7 +107,11 @@ pub struct FfiResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub search: Option<SearchResponse>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub results: Option<Vec<SearchResponse>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub doc: Option<DocInput>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub docs: Option<Vec<Option<DocInput>>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub schema: Option<IndexSchema>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -107,7 +131,9 @@ impl FfiResponse {
         Self {
             ok: true,
             search: None,
+            results: None,
             doc: None,
+            docs: None,
             schema: None,
             meta: None,
             l0_docs: None,
@@ -119,8 +145,14 @@ impl FfiResponse {
     fn ok_search(search: SearchResponse) -> Self {
         Self { search: Some(search), ..Self::empty_ok() }
     }
+    fn ok_results(results: Vec<SearchResponse>) -> Self {
+        Self { results: Some(results), ..Self::empty_ok() }
+    }
     fn ok_doc(doc: Option<DocInput>) -> Self {
         Self { doc, ..Self::empty_ok() }
+    }
+    fn ok_docs(docs: Vec<Option<DocInput>>) -> Self {
+        Self { docs: Some(docs), ..Self::empty_ok() }
     }
     fn ok_meta(meta: SegmentMeta) -> Self {
         Self { meta: Some(meta), ..Self::empty_ok() }
@@ -142,7 +174,7 @@ impl FfiResponse {
     fn ok_count(count: usize) -> Self {
         Self { count: Some(count), ..Self::empty_ok() }
     }
-    fn err(msg: impl ToString) -> Self {
+    pub(crate) fn err(msg: impl ToString) -> Self {
         Self { ok: false, error: Some(msg.to_string()), ..Self::empty_ok() }
     }
 }
@@ -153,6 +185,15 @@ pub fn execute_ffi_command(engine: &TalonEngine, cmd: FfiCommand) -> FfiResponse
         FfiCommand::SearchParsed { req } => {
             FfiResponse::ok_search(engine.search(&req.into_search_request()))
         }
+        FfiCommand::MultiSearch { requests } => {
+            if requests.len() > MAX_MSEARCH_BATCH {
+                return FfiResponse::err(format!(
+                    "msearch batch exceeds maximum of {MAX_MSEARCH_BATCH} requests"
+                ));
+            }
+            let out = requests.iter().map(|r| engine.search(r)).collect();
+            FfiResponse::ok_results(out)
+        }
         FfiCommand::Upsert { doc } => match engine.upsert_live(doc) {
             Ok(()) => FfiResponse::ok_count(1),
             Err(e) => FfiResponse::err(e),
@@ -161,11 +202,22 @@ pub fn execute_ffi_command(engine: &TalonEngine, cmd: FfiCommand) -> FfiResponse
             Ok(n) => FfiResponse::ok_count(n),
             Err(e) => FfiResponse::err(e),
         },
+        FfiCommand::IngestSegment { docs, threads } => {
+            match engine.ingest_segment_from_docs(&docs, threads.max(1)) {
+                Ok(meta) => FfiResponse::ok_meta(meta),
+                Err(e) => FfiResponse::err(e),
+            }
+        }
         FfiCommand::Delete { id } => match engine.delete_live(id) {
             Ok(()) => FfiResponse::ok_count(1),
             Err(e) => FfiResponse::err(e),
         },
+        FfiCommand::DeleteBatch { ids } => match engine.delete_batch_live(&ids) {
+            Ok(n) => FfiResponse::ok_count(n),
+            Err(e) => FfiResponse::err(e),
+        },
         FfiCommand::GetDoc { id } => FfiResponse::ok_doc(engine.get_doc(id)),
+        FfiCommand::GetDocs { ids } => FfiResponse::ok_docs(engine.get_docs(&ids)),
         FfiCommand::FlushL0 { threads } => match engine.flush_l0(threads.max(1)) {
             Ok(_) => FfiResponse::ok_meta(engine.meta()),
             Err(e) => FfiResponse::err(e),
@@ -183,20 +235,69 @@ pub fn execute_ffi_command(engine: &TalonEngine, cmd: FfiCommand) -> FfiResponse
     }
 }
 
-#[expect(unsafe_code, reason = "C-ABI helper converting nullable NUL-terminated UTF-8 pointer")]
-unsafe fn cstr_opt<'a>(p: *const c_char) -> Option<&'a str> {
-    if p.is_null() {
-        return None;
-    }
-    CStr::from_ptr(p).to_str().ok().filter(|s| !s.is_empty())
+pub(crate) fn exec_json_str(engine: &TalonEngine, raw: &str) -> String {
+    let resp = match serde_json::from_str::<FfiCommand>(raw) {
+        Ok(cmd) => execute_ffi_command(engine, cmd),
+        Err(e) => FfiResponse::err(e),
+    };
+    serde_json::to_string(&resp).unwrap_or_else(|_| "{\"ok\":false}".to_owned())
 }
 
-#[expect(unsafe_code, reason = "C-ABI helper parsing optional schema JSON")]
-unsafe fn parse_optional_schema(schema_json: *const c_char) -> Result<IndexSchema, String> {
-    let Some(raw) = cstr_opt(schema_json).map(str::trim).filter(|s| !s.is_empty()) else {
+pub(crate) fn parse_schema_str(raw: Option<&str>) -> Result<IndexSchema, String> {
+    let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
         return Ok(IndexSchema::default());
     };
-    serde_json::from_str(raw).map_err(|e| format!("invalid schema JSON: {e}"))
+    serde_json::from_str(s).map_err(|e| format!("invalid schema JSON: {e}"))
+}
+
+#[expect(clippy::too_many_arguments, reason = "shared zero-JSON search helper for C-ABI and N-API")]
+pub(crate) fn run_search_fast(
+    engine: &TalonEngine,
+    q_str: &str,
+    limit: u32,
+    flags: u32,
+    tenant_id: u32,
+    year_min: u32,
+    year_max: u32,
+    status: Option<&str>,
+    category: Option<&str>,
+    out_ids: &mut [u64],
+    out_scores: &mut [f32],
+    out_total: &mut u64,
+) -> u32 {
+    let lim = (limit as usize).clamp(1, FAST_MAX_LIMIT).min(out_ids.len()).min(out_scores.len());
+    let mut req = parse_query(q_str, lim);
+    req.need_exact_total = (flags & 1) != 0;
+    req.enable_proximity_boost = (flags & 2) != 0;
+    req.filter = FilterSpec {
+        tenant_id: ((flags & 4) != 0).then_some(tenant_id),
+        year_min: ((flags & 8) != 0).then_some(year_min),
+        year_max: ((flags & 16) != 0).then_some(year_max),
+        status: status.filter(|s| !s.is_empty()).map(ToOwned::to_owned),
+        category: category.filter(|s| !s.is_empty()).map(ToOwned::to_owned),
+    };
+
+    let resp = engine.search(&req);
+    *out_total = resp.total_hits;
+    let n = resp.hits.len().min(lim);
+    for (i, hit) in resp.hits.iter().take(n).enumerate() {
+        out_ids[i] = hit.id;
+        out_scores[i] = hit.score;
+    }
+    n as u32
+}
+
+#[expect(unsafe_code, reason = "C-ABI helper converting nullable NUL-terminated UTF-8 pointer")]
+unsafe fn cstr_strict<'a>(p: *const c_char) -> Result<Option<&'a str>, &'static str> {
+    if p.is_null() {
+        return Ok(None);
+    }
+    CStr::from_ptr(p).to_str().map(Some).map_err(|_| "invalid UTF-8 string")
+}
+
+#[expect(unsafe_code, reason = "C-ABI helper converting required NUL-terminated UTF-8 pointer")]
+unsafe fn cstr_non_empty<'a>(p: *const c_char) -> Option<&'a str> {
+    cstr_strict(p).ok().flatten().filter(|s| !s.is_empty())
 }
 
 fn box_or_null(res: std::io::Result<TalonEngine>) -> *mut TalonEngine {
@@ -212,7 +313,16 @@ fn box_or_null(res: std::io::Result<TalonEngine>) -> *mut TalonEngine {
     }
 }
 
-/// Create a brand-new empty index at `index_dir`.
+fn catch_ptr(f: impl FnOnce() -> *mut TalonEngine) -> *mut TalonEngine {
+    if let Ok(ptr) = catch_unwind(AssertUnwindSafe(f)) {
+        ptr
+    } else {
+        set_last_error("internal panic inside talonsearch-ffi");
+        std::ptr::null_mut()
+    }
+}
+
+/// Create a brand-new empty index at `index_dir` (fails if one already exists).
 ///
 /// # Safety
 /// `index_dir` must be a valid NUL-terminated UTF-8 string; `schema_json` may be null or valid UTF-8.
@@ -222,18 +332,60 @@ pub unsafe extern "C" fn talon_create_empty(
     index_dir: *const c_char,
     schema_json: *const c_char,
 ) -> *mut TalonEngine {
-    let Some(dir) = cstr_opt(index_dir) else {
-        set_last_error("index_dir must be a non-empty UTF-8 string");
-        return std::ptr::null_mut();
-    };
-    let schema = match parse_optional_schema(schema_json) {
-        Ok(s) => s,
-        Err(e) => {
-            set_last_error(e);
+    catch_ptr(|| {
+        let Some(dir) = cstr_non_empty(index_dir) else {
+            set_last_error("index_dir must be a non-empty UTF-8 string");
             return std::ptr::null_mut();
-        }
-    };
-    box_or_null(TalonEngine::create_empty(Path::new(dir), schema))
+        };
+        let raw_schema = match cstr_strict(schema_json) {
+            Ok(s) => s,
+            Err(e) => {
+                set_last_error(e);
+                return std::ptr::null_mut();
+            }
+        };
+        let schema = match parse_schema_str(raw_schema) {
+            Ok(s) => s,
+            Err(e) => {
+                set_last_error(e);
+                return std::ptr::null_mut();
+            }
+        };
+        box_or_null(TalonEngine::create_empty(Path::new(dir), schema))
+    })
+}
+
+/// Open an existing index at `index_dir` or create a new empty one if absent.
+///
+/// # Safety
+/// `index_dir` must be a valid NUL-terminated UTF-8 string; `schema_json` may be null or valid UTF-8.
+#[no_mangle]
+#[expect(unsafe_code, reason = "C-ABI FFI entry point")]
+pub unsafe extern "C" fn talon_open_or_create(
+    index_dir: *const c_char,
+    schema_json: *const c_char,
+) -> *mut TalonEngine {
+    catch_ptr(|| {
+        let Some(dir) = cstr_non_empty(index_dir) else {
+            set_last_error("index_dir must be a non-empty UTF-8 string");
+            return std::ptr::null_mut();
+        };
+        let raw_schema = match cstr_strict(schema_json) {
+            Ok(s) => s,
+            Err(e) => {
+                set_last_error(e);
+                return std::ptr::null_mut();
+            }
+        };
+        let schema = match parse_schema_str(raw_schema) {
+            Ok(s) => s,
+            Err(e) => {
+                set_last_error(e);
+                return std::ptr::null_mut();
+            }
+        };
+        box_or_null(TalonEngine::open_or_create(Path::new(dir), schema))
+    })
 }
 
 /// Build a segment from `jsonl_path` into `index_dir` and return an open read-write handle.
@@ -248,26 +400,32 @@ pub unsafe extern "C" fn talon_build_and_open(
     schema_json: *const c_char,
     threads: u32,
 ) -> *mut TalonEngine {
-    let (Some(jsonl), Some(dir)) = (cstr_opt(jsonl_path), cstr_opt(index_dir)) else {
-        set_last_error("jsonl_path and index_dir must be non-empty UTF-8 strings");
-        return std::ptr::null_mut();
-    };
-    let schema = match parse_optional_schema(schema_json) {
-        Ok(s) => s,
-        Err(e) => {
-            set_last_error(e);
+    catch_ptr(|| {
+        let (Some(jsonl), Some(dir)) = (cstr_non_empty(jsonl_path), cstr_non_empty(index_dir))
+        else {
+            set_last_error("jsonl_path and index_dir must be non-empty UTF-8 strings");
             return std::ptr::null_mut();
-        }
-    };
-    box_or_null(
-        TalonEngine::build_and_open_with_schema(
-            Path::new(jsonl),
-            Path::new(dir),
-            schema,
-            (threads as usize).max(1),
+        };
+        let raw_schema = match cstr_strict(schema_json) {
+            Ok(s) => s,
+            Err(e) => {
+                set_last_error(e);
+                return std::ptr::null_mut();
+            }
+        };
+        let schema = match parse_schema_str(raw_schema) {
+            Ok(s) => s,
+            Err(e) => {
+                set_last_error(e);
+                return std::ptr::null_mut();
+            }
+        };
+        let t = if threads == 0 { default_threads() } else { threads as usize };
+        box_or_null(
+            TalonEngine::build_and_open_with_schema(Path::new(jsonl), Path::new(dir), schema, t)
+                .map(|(eng, _)| eng),
         )
-        .map(|(eng, _)| eng),
-    )
+    })
 }
 
 /// Open an existing index at `index_dir` in single-writer read-write mode.
@@ -277,11 +435,13 @@ pub unsafe extern "C" fn talon_build_and_open(
 #[no_mangle]
 #[expect(unsafe_code, reason = "C-ABI FFI entry point")]
 pub unsafe extern "C" fn talon_open(index_dir: *const c_char) -> *mut TalonEngine {
-    let Some(dir) = cstr_opt(index_dir) else {
-        set_last_error("index_dir must be a non-empty UTF-8 string");
-        return std::ptr::null_mut();
-    };
-    box_or_null(TalonEngine::open(Path::new(dir)))
+    catch_ptr(|| {
+        let Some(dir) = cstr_non_empty(index_dir) else {
+            set_last_error("index_dir must be a non-empty UTF-8 string");
+            return std::ptr::null_mut();
+        };
+        box_or_null(TalonEngine::open(Path::new(dir)))
+    })
 }
 
 /// Open an existing index at `index_dir` in zero-IPC `read_only_live` shared-memory mode.
@@ -291,22 +451,17 @@ pub unsafe extern "C" fn talon_open(index_dir: *const c_char) -> *mut TalonEngin
 #[no_mangle]
 #[expect(unsafe_code, reason = "C-ABI FFI entry point")]
 pub unsafe extern "C" fn talon_open_read_only_live(index_dir: *const c_char) -> *mut TalonEngine {
-    let Some(dir) = cstr_opt(index_dir) else {
-        set_last_error("index_dir must be a non-empty UTF-8 string");
-        return std::ptr::null_mut();
-    };
-    box_or_null(TalonEngine::open_read_only_live(Path::new(dir)))
+    catch_ptr(|| {
+        let Some(dir) = cstr_non_empty(index_dir) else {
+            set_last_error("index_dir must be a non-empty UTF-8 string");
+            return std::ptr::null_mut();
+        };
+        box_or_null(TalonEngine::open_read_only_live(Path::new(dir)))
+    })
 }
 
 /// Zero-JSON binary search fast path writing top-K `(id, score)` directly into caller-owned
 /// buffers (`out_ids`, `out_scores`, `out_total`). Returns hit count written (up to `limit`).
-///
-/// Bit flags in `flags`:
-/// - bit 0 (`1`): `need_exact_total`
-/// - bit 1 (`2`): `enable_proximity_boost`
-/// - bit 2 (`4`): `has_tenant_id`
-/// - bit 3 (`8`): `has_year_min`
-/// - bit 4 (`16`): `has_year_max`
 ///
 /// # Safety
 /// `handle` must be live; `query` must be valid NUL-terminated UTF-8; `status`/`category` may be null
@@ -334,33 +489,53 @@ pub unsafe extern "C" fn talon_search_fast(
         || out_scores.is_null()
         || out_total.is_null()
     {
+        set_last_error("null pointer passed to talon_search_fast");
         return 0;
     }
-    let Some(q_str) = cstr_opt(query) else {
-        *out_total = 0;
-        return 0;
-    };
-    let engine = &*handle;
-    let lim = (limit as usize).clamp(1, FAST_MAX_LIMIT);
-    let mut req = parse_query(q_str, lim);
-    req.need_exact_total = (flags & 1) != 0;
-    req.enable_proximity_boost = (flags & 2) != 0;
-    req.filter = FilterSpec {
-        tenant_id: ((flags & 4) != 0).then_some(tenant_id),
-        year_min: ((flags & 8) != 0).then_some(year_min),
-        year_max: ((flags & 16) != 0).then_some(year_max),
-        status: cstr_opt(status).map(ToOwned::to_owned),
-        category: cstr_opt(category).map(ToOwned::to_owned),
-    };
-
-    let resp = engine.search(&req);
-    *out_total = resp.total_hits;
-    let n = resp.hits.len().min(lim);
-    for (i, hit) in resp.hits.iter().take(n).enumerate() {
-        *out_ids.add(i) = hit.id;
-        *out_scores.add(i) = hit.score;
+    if let Ok(n) = catch_unwind(AssertUnwindSafe(|| {
+        let Some(q_str) = cstr_non_empty(query) else {
+            *out_total = 0;
+            return 0;
+        };
+        let st = match cstr_strict(status) {
+            Ok(s) => s,
+            Err(e) => {
+                set_last_error(e);
+                *out_total = 0;
+                return 0;
+            }
+        };
+        let cat = match cstr_strict(category) {
+            Ok(s) => s,
+            Err(e) => {
+                set_last_error(e);
+                *out_total = 0;
+                return 0;
+            }
+        };
+        let lim = (limit as usize).clamp(1, FAST_MAX_LIMIT);
+        let ids_slice = std::slice::from_raw_parts_mut(out_ids, lim);
+        let scores_slice = std::slice::from_raw_parts_mut(out_scores, lim);
+        run_search_fast(
+            &*handle,
+            q_str,
+            limit,
+            flags,
+            tenant_id,
+            year_min,
+            year_max,
+            st,
+            cat,
+            ids_slice,
+            scores_slice,
+            &mut *out_total,
+        )
+    })) {
+        n
+    } else {
+        set_last_error("internal panic inside talon_search_fast");
+        0
     }
-    n as u32
 }
 
 /// Execute a JSON `FfiCommand` against `handle` and return a heap-allocated NUL-terminated JSON string.
@@ -377,13 +552,16 @@ pub unsafe extern "C" fn talon_exec_json(
     if handle.is_null() || cmd_json.is_null() {
         return std::ptr::null_mut();
     }
-    let engine = &*handle;
-    let raw = CStr::from_ptr(cmd_json).to_string_lossy();
-    let resp = match serde_json::from_str::<FfiCommand>(&raw) {
-        Ok(cmd) => execute_ffi_command(engine, cmd),
-        Err(e) => FfiResponse::err(e),
+    let s = match catch_unwind(AssertUnwindSafe(|| match cstr_strict(cmd_json) {
+        Ok(Some(raw)) => exec_json_str(&*handle, raw),
+        Ok(None) => serde_json::to_string(&FfiResponse::err("empty command JSON"))
+            .unwrap_or_else(|_| "{\"ok\":false}".to_owned()),
+        Err(e) => serde_json::to_string(&FfiResponse::err(e))
+            .unwrap_or_else(|_| "{\"ok\":false}".to_owned()),
+    })) {
+        Ok(s) => s,
+        Err(_) => "{\"ok\":false,\"error\":\"internal panic inside talon_exec_json\"}".to_owned(),
     };
-    let s = serde_json::to_string(&resp).unwrap_or_else(|_| "{\"ok\":false}".to_owned());
     CString::new(s).unwrap_or_else(|_| CString::new("{\"ok\":false}").unwrap()).into_raw()
 }
 
@@ -407,6 +585,8 @@ pub unsafe extern "C" fn talon_free_str(ptr: *mut c_char) {
 #[expect(unsafe_code, reason = "C-ABI FFI handle close")]
 pub unsafe extern "C" fn talon_close(handle: *mut TalonEngine) {
     if !handle.is_null() {
-        drop(Box::from_raw(handle));
+        let _ = catch_unwind(AssertUnwindSafe(|| {
+            drop(Box::from_raw(handle));
+        }));
     }
 }

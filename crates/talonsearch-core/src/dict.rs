@@ -359,9 +359,9 @@ impl FrontCodedStrings {
             c += len0;
             if (min_len..=max_len).contains(&len0) {
                 let bytes = if use_heap { heap_buf.as_slice() } else { &stack_buf[..len0] };
-                #[expect(unsafe_code, reason = "front-coded dictionary stores only valid UTF-8")]
-                let s = unsafe { std::str::from_utf8_unchecked(bytes) };
-                cb(base_id as u32, s);
+                if let Ok(s) = std::str::from_utf8(bytes) {
+                    cb(base_id as u32, s);
+                }
             }
             let mut cur_len = len0;
             for slot in 1..blk_cnt {
@@ -384,12 +384,9 @@ impl FrontCodedStrings {
                 c += slen;
                 if (min_len..=max_len).contains(&full_len) {
                     let bytes = if use_heap { heap_buf.as_slice() } else { &stack_buf[..full_len] };
-                    #[expect(
-                        unsafe_code,
-                        reason = "front-coded dictionary stores only valid UTF-8"
-                    )]
-                    let s = unsafe { std::str::from_utf8_unchecked(bytes) };
-                    cb((base_id + slot) as u32, s);
+                    if let Ok(s) = std::str::from_utf8(bytes) {
+                        cb((base_id + slot) as u32, s);
+                    }
                 }
             }
         }
@@ -436,10 +433,7 @@ impl FrontCodedBlockCache {
         }
         let s = self.offsets[slot] as usize;
         let e = self.offsets[slot + 1] as usize;
-        #[expect(unsafe_code, reason = "front-coded dictionary stores only valid UTF-8 terms")]
-        unsafe {
-            std::str::from_utf8_unchecked(&self.bytes[s..e])
-        }
+        std::str::from_utf8(&self.bytes[s..e]).unwrap_or("")
     }
 }
 
@@ -635,7 +629,11 @@ impl TermDict {
     }
 
     pub fn deserialize_zstd(bytes: &[u8]) -> io::Result<Self> {
-        let mut r = BufReader::with_capacity(64 * 1024, zstd::stream::read::Decoder::new(bytes)?);
+        Self::deserialize_zstd_reader(bytes)
+    }
+
+    pub fn deserialize_zstd_reader<R: Read>(reader: R) -> io::Result<Self> {
+        let mut r = BufReader::with_capacity(64 * 1024, zstd::stream::read::Decoder::new(reader)?);
         let magic = read_u32_stream(&mut r)?;
         if magic != TERM_DICT_MAGIC {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "bad dict.zst magic"));
@@ -734,7 +732,11 @@ impl InfixDict {
     }
 
     pub fn deserialize_zstd(bytes: &[u8]) -> io::Result<Self> {
-        let mut r = BufReader::with_capacity(64 * 1024, zstd::stream::read::Decoder::new(bytes)?);
+        Self::deserialize_zstd_reader(bytes)
+    }
+
+    pub fn deserialize_zstd_reader<R: Read>(reader: R) -> io::Result<Self> {
+        let mut r = BufReader::with_capacity(64 * 1024, zstd::stream::read::Decoder::new(reader)?);
         let magic = read_u32_stream(&mut r)?;
         if magic != INFIX_DICT_MAGIC {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "bad infix.zst magic"));

@@ -203,11 +203,79 @@ describe("talonsearch client transports + hybrid state.shm sync", () => {
 
       // Negative limit must safely clamp to 1 instead of wrapping u32!
       expect(liveReader.search("family", { limit: -5 }).hits.length).toBe(1);
+
+      // 8. New APIs: GET /, offset, include_docs, getDocs, deleteBatch, ingestSegment, native msearch, fail-closed 400s
+      const rootInfo = await fetch(`http://127.0.0.1:${httpPort}/`);
+      expect(rootInfo.status).toBe(200);
+
+      await http.ingestSegment("articles", [
+        {
+          id: 10,
+          tenant_id: 7,
+          category: "law",
+          status: "active",
+          year: 2026,
+          code: "SEG-10",
+          title: "Family Medical Act",
+          body: "Ingested segment doc ten.",
+        },
+        {
+          id: 11,
+          tenant_id: 7,
+          category: "law",
+          status: "active",
+          year: 2026,
+          code: "SEG-11",
+          title: "Family Leave Addendum",
+          body: "Ingested segment doc eleven.",
+        },
+      ]);
+
+      const withDocs = await http.search("articles", "family", {
+        limit: 2,
+        offset: 1,
+        include_docs: true,
+        need_exact_total: true,
+      });
+      expect(withDocs.total_hits).toBe(3);
+      expect(withDocs.hits.length).toBe(2);
+      expect(withDocs.hits[0]?.doc?.id).toBe(withDocs.hits[0]?.id);
+
+      const batchDocs = await http.getDocs("articles", [1, 10, 999_999]);
+      expect(batchDocs.map((d) => d?.id ?? null)).toEqual([1, 10, null]);
+      expect(liveReader.getDocs([1, 10, 999_999]).map((d) => d?.id ?? null)).toEqual([1, 10, null]);
+
+      const nativeBatch = liveReader.msearch([
+        { q: "family", limit: 2, offset: 1, include_docs: true },
+        { q: "pretty", limit: 2 },
+      ]);
+      expect(nativeBatch.results.length).toBe(2);
+      expect(nativeBatch.results[0]?.hits[0]?.doc).toBeDefined();
+      expect(nativeBatch.results[1]?.hits[0]?.id).toBe(3);
+
+      await http.deleteBatch("articles", [10, 11]);
+      expect(liveReader.getDoc(10)).toBeNull();
+      expect(liveReader.getDoc(11)).toBeNull();
+
+      // Fail-closed unknown GET query param & unknown JSON filter key
+      const unknownParam = await fetch(
+        `http://127.0.0.1:${httpPort}/indexes/articles/search?q=family&tenant=7`,
+      );
+      expect(unknownParam.status).toBe(400);
+      const unknownFilterKey = await fetch(`http://127.0.0.1:${httpPort}/indexes/articles/search`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ q: "family", filter: { tenant: 7 } }),
+      });
+      expect(unknownFilterKey.status).toBe(400);
+
+      // Safe-integer ID guard rejects > 2^53 - 1
+      expect(() => liveReader.getDoc(Number.MAX_SAFE_INTEGER + 1)).toThrow(RangeError);
     } finally {
       liveReader.close();
     }
 
-    // 8. Delete index cleanly
+    // 9. Delete index cleanly
     const delIdx = await http.deleteIndex("articles");
     expect(delIdx.ok).toBe(true);
     expect(await http.listIndexes()).toEqual([]);

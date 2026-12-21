@@ -555,6 +555,7 @@ dependencies = [
 name = "talonsearch-ffi"
 version = "0.1.0"
 dependencies = [
+ "parking_lot",
  "serde",
  "serde_json",
  "talonsearch-core",
@@ -583,6 +584,7 @@ dependencies = [
  "arc-swap",
  "mimalloc",
  "parking_lot",
+ "rayon",
  "rustc-hash",
  "serde",
  "serde_json",

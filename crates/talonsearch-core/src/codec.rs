@@ -629,32 +629,20 @@ pub fn encode_pfor_pos_block(
                 positions_out.push(2);
                 positions_out.extend_from_slice(&bitmap[..bm_bytes]);
             }
-        } else {
-            let mut lens_varint_bytes = 0usize;
-            for &ml in multi_lens.iter() {
-                lens_varint_bytes += if ml < 0x80 {
-                    1
-                } else if ml < 0x4000 {
-                    2
-                } else {
-                    3
-                };
+        } else if 1 + multi_cnt < bm_bytes {
+            // Mode 1: sparse general `[1, k, slot_0, varint(plen-2), ...]`
+            positions_out.push(1);
+            positions_out.push(multi_cnt as u8);
+            for j in 0..multi_cnt {
+                positions_out.push(multi_slots[j]);
+                write_varint(multi_lens[j], positions_out);
             }
-            if 2 + multi_cnt + lens_varint_bytes < 1 + bm_bytes + lens_varint_bytes {
-                // Mode 1: sparse general `[1, k, slot_0, varint(plen-2), ...]`
-                positions_out.push(1);
-                positions_out.push(multi_cnt as u8);
-                for j in 0..multi_cnt {
-                    positions_out.push(multi_slots[j]);
-                    write_varint(multi_lens[j], positions_out);
-                }
-            } else {
-                // Mode 3: bitmap general `[3, bitmap, varints(plen-2)]`
-                positions_out.push(3);
-                positions_out.extend_from_slice(&bitmap[..bm_bytes]);
-                for &ml in multi_lens.iter() {
-                    write_varint(ml, positions_out);
-                }
+        } else {
+            // Mode 3: bitmap general `[3, bitmap, varints(plen-2)]`
+            positions_out.push(3);
+            positions_out.extend_from_slice(&bitmap[..bm_bytes]);
+            for &ml in multi_lens.iter() {
+                write_varint(ml, positions_out);
             }
         }
     }

@@ -1,21 +1,24 @@
-/** Document payload accepted by `upsert`, `upsertBatch`, JSONL builds, and PostgreSQL CDC. */
+/** Maximum safe integer ID supported losslessly in JavaScript (`2^53 - 1`). */
+export const MAX_SAFE_DOC_ID = Number.MAX_SAFE_INTEGER;
+
+/** Document payload accepted by `upsert`, JSONL builds, and PostgreSQL CDC. */
 export interface DocInput {
-  /** Unsigned integer document ID (unique per index). */
+  /** Unsigned integer document ID (unique per index; JS clients enforce `0 <= id <= 2^53 - 1`). */
   id: number;
-  /** Optional tenant partition ID for multi-tenant ACL filtering. */
-  tenant_id?: number;
+  /** Optional tenant partition ID for multi-tenant ACL filtering (`0` or `null` = unset). */
+  tenant_id?: number | null;
   /** Optional categorical facet / filter string. */
-  category?: string;
+  category?: string | null;
   /** Optional lifecycle status string (e.g. `"active"`, `"archived"`). */
-  status?: string;
-  /** Optional numeric year for range filtering (`year_min` / `year_max`). */
-  year?: number;
+  status?: string | null;
+  /** Optional numeric year for range filtering (`year_min` / `year_max`; `0` or `null` = unset). */
+  year?: number | null;
   /** Optional short identifier / SKU / slug indexed at `weight_code` (default `2.5x`). */
-  code?: string;
+  code?: string | null;
   /** Document title indexed at `weight_title` (default `3.0x`). */
-  title?: string;
+  title?: string | null;
   /** Full body text indexed at `weight_body` (default `1.0x`) and stored for snippets. */
-  body?: string;
+  body?: string | null;
 }
 
 /** Per-index schema persisted in `schema.json`. */
@@ -64,26 +67,33 @@ export interface SearchRequest {
   query: QueryKind;
   filter?: FilterSpec;
   limit?: number;
+  offset?: number;
   need_exact_total?: boolean;
   need_facets?: boolean;
   enable_proximity_boost?: boolean;
+  include_docs?: boolean;
 }
 
 /** Options for string-parsed queries (`search(q, opts)`). */
 export interface SimpleSearchOptions {
   limit?: number;
+  offset?: number;
   filter?: FilterSpec;
   need_exact_total?: boolean;
   need_facets?: boolean;
   enable_proximity_boost?: boolean;
   highlight_body?: boolean;
+  include_docs?: boolean;
 }
 
 /** Single ranked search result hit. */
 export interface SearchHit {
+  /** Document ID (`0 <= id <= Number.MAX_SAFE_INTEGER`). */
   id: number;
   score: number;
   snippet?: string;
+  /** Populated when `include_docs: true` is requested. */
+  doc?: DocInput;
 }
 
 /** Per-facet hit counts returned when `need_facets: true`. */
@@ -118,7 +128,7 @@ export interface IndexStatsResponse {
   schema: IndexSchema;
   meta: SegmentMeta;
   l0_docs: number;
-  segment_count?: number;
+  segment_count: number;
 }
 
 /** Stats returned by `TalonNativeIndex.stats()`. */
@@ -129,5 +139,5 @@ export interface NativeStatsResponse {
   segment_count: number;
 }
 
-/** Single entry in a `POST /indexes/:name/msearch` batch. */
+/** Single entry in a `POST /indexes/:name/msearch` or native `msearch` batch. */
 export type MultiSearchItem = ({ q: string } & SimpleSearchOptions) | SearchRequest;
