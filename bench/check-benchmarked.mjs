@@ -1,9 +1,10 @@
 // Release & docs gate:
-// 1. Verifies README.md, docs/benchmarks.md, and docs/scaling-*.svg match bench/results/*.json.
+// 1. Verifies README.md and docs/benchmarks.md match bench/results/*.json. (Generated charts and tables
+//    are checked by `bun bench/render-charts.ts --check`.)
 // 2. Unless `--docs` is passed, verifies crates/ and packages/ git tree hashes match bench/results/benchmarked.json.
 // Usage: bun bench/check-benchmarked.mjs [--docs | --record]
 import { execFileSync } from "node:child_process";
-import { readFileSync, writeFileSync } from "node:fs";
+import { readdirSync, readFileSync, writeFileSync } from "node:fs";
 
 const root = new URL("..", import.meta.url);
 const benchFile = new URL("./results/benchmarked.json", import.meta.url);
@@ -29,8 +30,6 @@ const scaling = JSON.parse(
 function checkDocsAndCharts() {
   const readme = readFileSync(new URL("../README.md", import.meta.url), "utf8");
   const benchDoc = readFileSync(new URL("../docs/benchmarks.md", import.meta.url), "utf8");
-  const scalingDark = readFileSync(new URL("../docs/scaling-dark.svg", import.meta.url), "utf8");
-  const scalingLight = readFileSync(new URL("../docs/scaling-light.svg", import.meta.url), "utf8");
 
   const expectedDisk = `${Number(latest.diskMB).toFixed(2)} MB`;
   const expectedBuild = `${Number(latest.buildSec).toFixed(2)} s`;
@@ -40,13 +39,7 @@ function checkDocsAndCharts() {
   const tenM = scaling.tiers.find((/** @type {{ docs: number }} */ p) => p.docs === 10_000_000);
   const expected10mBuild = `${Number(tenM.buildSec).toFixed(1)} s`;
   const expected10mRss = `${Number(tenM.daemonRssMB).toFixed(1)} MB`;
-  const expected10mDiskMiB = `${Number(tenM.diskMB).toLocaleString("en-US", {
-    minimumFractionDigits: 1,
-    maximumFractionDigits: 1,
-  })} MiB`;
   const expected10mDiskGib = `${(Number(tenM.diskMB) / 1024).toFixed(2)} GiB`;
-  const expected10mDiskGb = `${(Number(tenM.diskMB) / 1024).toFixed(2)} GB`;
-  const expected10mSubtitle = `10M docs in ${expected10mBuild}, ${expected10mDiskGb} disk, ${Number(tenM.daemonRssMB).toFixed(0)} MB daemon RAM`;
 
   const requiredReadme = [
     `${Math.round(Number(talon.indexDiskMB))} MB index`,
@@ -55,6 +48,21 @@ function checkDocsAndCharts() {
     expected10mRss,
     expected10mDiskGib,
   ];
+  const charts = readdirSync(new URL("../docs/", import.meta.url)).filter((f) =>
+    f.endsWith(".svg"),
+  );
+  for (const file of [
+    "README.md",
+    "llms.txt",
+    "docs/benchmarks.md",
+    "docs/guide.md",
+    ...charts.map((f) => `docs/${f}`),
+  ]) {
+    if (/\d\s*µs|microsecond/i.test(readFileSync(new URL(`../${file}`, import.meta.url), "utf8"))) {
+      console.error(`${file} shows microseconds; write ms with two decimals, or "under 0.01 ms"`);
+      process.exit(1);
+    }
+  }
   const missingReadme = requiredReadme.filter((s) => !readme.includes(s));
   if (missingReadme.length > 0) {
     console.error(
@@ -63,21 +71,11 @@ function checkDocsAndCharts() {
     process.exit(1);
   }
 
-  const requiredBenchDoc = [expectedDisk, expectedBuild, expected10mDiskMiB, expected10mRss];
+  const requiredBenchDoc = [expectedDisk, expectedBuild];
   const missingBenchDoc = requiredBenchDoc.filter((s) => !benchDoc.includes(s));
   if (missingBenchDoc.length > 0) {
     console.error(`docs/benchmarks.md figures drifted; missing: ${missingBenchDoc.join(", ")}`);
     process.exit(1);
-  }
-
-  for (const [name, svg] of [
-    ["docs/scaling-dark.svg", scalingDark],
-    ["docs/scaling-light.svg", scalingLight],
-  ]) {
-    if (!svg?.includes(expected10mSubtitle)) {
-      console.error(`${name} subtitle drifted; expected "${expected10mSubtitle}"`);
-      process.exit(1);
-    }
   }
 }
 

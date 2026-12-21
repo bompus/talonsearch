@@ -12,82 +12,79 @@ Measured on the frozen 200,000-document JSONL corpus (`127.17 MB` / `121.28 MiB`
 - **How each engine was called:**
   - **In-process:** TalonSearch Embedded (`bun:ffi`), SQLite FTS5 (`bun:sqlite`).
   - **Local HTTP / UDS:** TalonSearch Daemon (HTTP/1.1 Unix socket), Elasticsearch `9.6.0` (HTTP loopback, `-Xms512m -Xmx1g`, single shard, `refresh_interval=-1` during bulk ingest), Apache Solr `9.11.0` (HTTP loopback, `-m 1g`, `queryResultCache` disabled while retaining `filterCache` and `documentCache`), Meilisearch `1.60.2` (HTTP loopback), Typesense `30.2` (HTTP loopback).
-  - **Database / Sphinx wire protocol over loopback:** ParadeDB `pg_search 0.28.3`, TigerData `pg_textsearch 1.6.1` + `pg_trgm`, PostgreSQL `19.0` core (`tsvector` + `pg_trgm`), PGroonga `4.1.1` (PostgreSQL wire protocol), Manticore Search `32.1.3` RT and Sphinx `3.9.1` (SphinxQL / MySQL protocol).
-  - When comparing server engines over a socket, compare against the **TalonSearch (Daemon)** row rather than the in-process Embedded row.
+  - **Database / Sphinx wire protocol over loopback:** ParadeDB pg_search `0.28.3`, TigerData pg_textsearch `1.6.1` + `pg_trgm`, PostgreSQL 19 Core (`tsvector` + `pg_trgm`), PGroonga `4.1.1` (PostgreSQL wire protocol), Manticore Search RT `32.1.3` and Sphinx Search `3.9.1` (SphinxQL / MySQL protocol).
+  - When comparing server engines over a socket, compare against the **TalonSearch (server)** column rather than the in-process one.
 
 ### Build, disk, and steady RAM
 
-Sorted by build time, fastest first.
+TalonSearch first, then by build time, fastest first. TalonSearch is measured as a server; in process it uses 52.2 MB of memory with the same index and build time.
 
-| Engine                           | License       |   Caps    | Build (s) | Index disk (MB) | Steady RSS (MB) |
-| -------------------------------- | ------------- | :-------: | --------: | --------------: | --------------: |
-| **TalonSearch 0.1.0 (Daemon)**   | **MIT**       | **10/10** | **0.242** |       **32.99** |        **33.4** |
-| **TalonSearch 0.1.0 (Embedded)** | **MIT**       | **10/10** | **0.242** |       **32.99** |            52.2 |
-| Elasticsearch `9.6.0`            | ELv2/AGPL     |   10/10   |     1.497 |           47.15 |         1,488.0 |
-| ParadeDB `pg_search 0.28.3`      | AGPL-3.0      |   10/10   |     1.648 |           44.49 |           780.0 |
-| Meilisearch `1.60.2`             | MIT           |   9/10    |     2.349 |          348.64 |           723.4 |
-| Sphinx `3.9.1`                   | Prop./GPL     |   9/10    |     2.678 |          209.53 |           318.0 |
-| SQLite `3.54.1` FTS5             | Public Domain |   9/10    |     2.710 |          118.71 |           522.5 |
-| Apache Solr `9.11.0`             | Apache-2.0    |   10/10   |     4.353 |           44.71 |         1,567.1 |
-| TigerData `pg_textsearch 1.6.1`  | PostgreSQL    |   9/10    |     5.257 |           90.08 |           592.0 |
-| PGroonga `4.1.1`                 | PG/LGPL       |   9/10    |     8.260 |          476.67 |           618.7 |
-| Manticore Search `32.1.3` RT     | GPLv3         |   9/10    |     8.460 |          148.97 |           445.0 |
-| PostgreSQL `19.0` core           | PostgreSQL    |   10/10   |     8.764 |           76.73 |           979.5 |
-| Typesense `30.2`                 | GPLv3         |   9/10    |    14.464 |          266.32 |           587.8 |
+<!-- build:start -->
 
-### All 10 query archetypes (p50 ms)
+| Engine                  | Version                   | License       | Query types | Build (s) ↓ | Index on disk (MB) ↓ | Server memory (MB) ↓ |
+| ----------------------- | ------------------------- | ------------- | :---------: | ----------: | -------------------: | -------------------: |
+| **TalonSearch**         | **0.1.0 (segment-v2.2)**  | **MIT**       |  **10/10**  |    **0.24** |            **32.99** |             **33.4** |
+| Elasticsearch           | 9.6.0 (-Xms512m -Xmx1g)   | ELv2/AGPL     |    10/10    |        1.50 |                47.15 |               1488.0 |
+| ParadeDB pg_search      | 0.28.3 (PG 19.0)          | AGPL-3.0      |    10/10    |        1.65 |                44.49 |                780.0 |
+| Meilisearch             | 1.60.2                    | MIT           |    9/10     |        2.35 |               348.64 |                723.4 |
+| Sphinx Search           | 3.9.1 (plain + RT Q10)    | Prop./GPL     |    9/10     |        2.68 |               209.53 |                318.0 |
+| SQLite FTS5             | 3.54.1 (bun:sqlite)       | Public Domain |    9/10     |        2.71 |               118.71 |                522.5 |
+| Apache Solr             | 9.11.0 (-m 1g, uncached)  | Apache-2.0    |    10/10    |        4.35 |                44.71 |               1567.1 |
+| TigerData pg_textsearch | 1.6.1 + pg_trgm (PG 19.0) | PostgreSQL    |    9/10     |        5.26 |                90.08 |                592.0 |
+| PGroonga                | 4.1.1 / Groonga 16.0.0    | PG/LGPL       |    9/10     |        8.26 |               476.67 |                618.7 |
+| Manticore Search RT     | 32.1.3                    | GPLv3         |    9/10     |        8.46 |               148.97 |                445.0 |
+| PostgreSQL 19 Core      | 19.0 (tsvector + pg_trgm) | PostgreSQL    |    10/10    |        8.76 |                76.73 |                979.5 |
+| Typesense               | 30.2                      | GPLv3         |    9/10     |       14.46 |               266.32 |                587.8 |
+
+<!-- build:end -->
+
+### All 10 query archetypes (median)
 
 TalonSearch first, then alphabetical. The fastest time in each row is bold.
 
 <!-- latency:start -->
 
-| Query ↓                                | **TalonSearch (in process)** | **TalonSearch (server)** | Apache Solr | Elasticsearch | Manticore Search RT | Meilisearch | ParadeDB pg_search | PGroonga | PostgreSQL 19 Core | Sphinx Search | SQLite FTS5 | TigerData pg_textsearch | Typesense |
+| Query (ms, ↓)                          | **TalonSearch (in process)** | **TalonSearch (server)** | Apache Solr | Elasticsearch | Manticore Search RT | Meilisearch | ParadeDB pg_search | PGroonga | PostgreSQL 19 Core | Sphinx Search | SQLite FTS5 | TigerData pg_textsearch | Typesense |
 | -------------------------------------- | ---------------------------: | -----------------------: | ----------: | ------------: | ------------------: | ----------: | -----------------: | -------: | -----------------: | ------------: | ----------: | ----------------------: | --------: |
-| **Q1** Common (`overtime`)             |                   **0.0022** |                   0.0084 |       2.034 |         2.535 |               0.273 |       0.639 |              0.707 |   16.917 |              15.46 |         1.539 |       5.924 |                   0.184 |     5.386 |
-| **Q2** Stem (`nurses`, 41,807 hits)    |                   **0.0039** |                   0.0091 |       2.368 |         2.301 |               0.307 |       0.722 |              0.906 |   20.391 |             35.285 |         1.998 |      10.228 |                   0.284 |     7.176 |
-| **Q3** Boolean OR (`family \| leave`)  |                   **0.0161** |                   0.0185 |       7.585 |          4.45 |               0.427 |       1.134 |               0.97 |   22.484 |             50.514 |        10.966 |      13.134 |                   0.783 |     32.95 |
-| **Q4** Phrase (`"paid family leave"`)  |                   **0.0199** |                   0.0221 |       3.544 |         2.671 |               1.953 |       0.993 |              1.748 |   18.166 |             61.606 |        17.283 |       9.056 |                     N/A |       N/A |
-| **Q5** Infix (`*ueen*`, 488 hits)      |                       0.0079 |                   0.0121 |       3.944 |         3.139 |               0.187 |         N/A |              1.415 |    0.684 |              0.053 |         0.075 |   **0.003** |                   0.053 |     3.096 |
-| **Q6** Rare (`subpoena`, 393 hits)     |                   **0.0017** |                   0.0079 |       0.504 |         1.135 |               0.184 |       0.725 |              0.203 |    0.323 |              0.199 |          0.08 |       0.111 |                   0.031 |     1.856 |
-| **Q7** ACL (`handbook` + 3 filters)    |                   **0.0053** |                   0.0109 |       1.097 |         2.859 |               0.281 |       1.025 |              1.088 |    4.176 |              2.975 |         2.333 |      22.906 |                   1.985 |     9.276 |
-| **Q8** Fuzzy (`reimbursment~1`)        |                   **0.0053** |                   0.0109 |       0.815 |         1.714 |                 N/A |       0.655 |              0.677 |      N/A |            149.158 |           N/A |         N/A |                 146.377 |     7.104 |
-| **Q9** Snippet (`"registered nurse"`)  |                   **0.0387** |                   0.0447 |       4.501 |         3.704 |               1.756 |        2.08 |              0.717 |  117.138 |             42.519 |         9.066 |       8.397 |                   1.045 |     8.564 |
-| **Q10** Live freshness (write + query) |                   **0.0056** |                   0.0347 |       6.991 |          7.56 |               0.385 |      34.304 |              0.885 |    3.549 |              0.265 |          0.17 |       0.187 |                   0.297 |     1.319 |
+| **Q1** Common (`overtime`)             |                    **<0.01** |                     0.01 |        2.03 |          2.54 |                0.27 |        0.64 |               0.71 |    16.92 |              15.46 |          1.54 |        5.92 |                    0.18 |      5.39 |
+| **Q2** Stem (`nurses`, 41,807 hits)    |                    **<0.01** |                     0.01 |        2.37 |          2.30 |                0.31 |        0.72 |               0.91 |    20.39 |              35.28 |          2.00 |       10.23 |                    0.28 |      7.18 |
+| **Q3** Boolean OR (`family \| leave`)  |                     **0.02** |                     0.02 |        7.58 |          4.45 |                0.43 |        1.13 |               0.97 |    22.48 |              50.51 |         10.97 |       13.13 |                    0.78 |     32.95 |
+| **Q4** Phrase (`"paid family leave"`)  |                     **0.02** |                     0.02 |        3.54 |          2.67 |                1.95 |        0.99 |               1.75 |    18.17 |              61.61 |         17.28 |        9.06 |                     N/A |       N/A |
+| **Q5** Infix (`*ueen*`, 488 hits)      |                         0.01 |                     0.01 |        3.94 |          3.14 |                0.19 |         N/A |               1.42 |     0.68 |               0.05 |          0.07 |   **<0.01** |                    0.05 |      3.10 |
+| **Q6** Rare (`subpoena`, 393 hits)     |                    **<0.01** |                     0.01 |        0.50 |          1.14 |                0.18 |        0.72 |               0.20 |     0.32 |               0.20 |          0.08 |        0.11 |                    0.03 |      1.86 |
+| **Q7** ACL (`handbook` + 3 filters)    |                     **0.01** |                     0.01 |        1.10 |          2.86 |                0.28 |        1.02 |               1.09 |     4.18 |               2.98 |          2.33 |       22.91 |                    1.99 |      9.28 |
+| **Q8** Fuzzy (`reimbursment~1`)        |                     **0.01** |                     0.01 |        0.81 |          1.71 |                 N/A |        0.66 |               0.68 |      N/A |             149.16 |           N/A |         N/A |                  146.38 |      7.10 |
+| **Q9** Snippet (`"registered nurse"`)  |                     **0.04** |                     0.04 |        4.50 |          3.70 |                1.76 |        2.08 |               0.72 |   117.14 |              42.52 |          9.07 |        8.40 |                    1.04 |      8.56 |
+| **Q10** Live freshness (write + query) |                     **0.01** |                     0.03 |        6.99 |          7.56 |                0.39 |       34.30 |               0.89 |     3.55 |               0.27 |          0.17 |        0.19 |                    0.30 |      1.32 |
 
 <!-- latency:end -->
 
-TalonSearch is fastest on **9 of 10** queries; SQLite FTS5 wins Q5 substring search (`0.003 ms` vs `0.0079 ms` embedded / `0.0121 ms` daemon).
+TalonSearch is fastest on **9 of 10** queries. SQLite FTS5 wins substring search, at 0.003 ms against 0.008 ms in process and 0.012 ms as a server.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="scorecard-dark.svg">
   <img alt="Four bar charts of index size, server memory, build time and common-word search latency for 12 engines" src="scorecard-light.svg" width="100%">
 </picture>
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="compare-latency-dark.svg">
-  <img alt="Comparison matrix of median query latency across 6 workloads" src="compare-latency-light.svg" width="760">
-</picture>
-
 ## Multi-million-document scaling (200K → 10M docs)
 
 Measured directly with `bun bench/scaling.ts` on the exact same Protocol v2 corpus generator (`~666 B/doc`, seed `20261220`, 12 build threads, `256 MiB` bounded-RAM waves, [bench/results/scaling-10m.json](../bench/results/scaling-10m.json)).
 
-Note on 200K disk and RSS: the scaling sweep and self-contained benchmark below run on current `v7` lazy-dictionary segments (`33.87 MiB` disk, `29.2 MB` steady daemon RSS) versus `32.99 MB` / `33.4 MB` in the earlier v6 12-engine shootout run; query latencies match (`Q1=2.2 µs`, `Q2=3.9 µs`, `Q3=16.1 µs`, `Q4=19.9 µs`, `Q5=7.9 µs`, `Q6=1.7 µs`).
+The 200,000-document row differs slightly from the 12-engine run above (33.9 MiB and 29.2 MB of memory, against 32.99 MB and 33.4 MB), because that run used an earlier dictionary format. Search times match.
 
-|    Docs |       Raw JSONL |   Segs | Build (s) | Throughput |      Index Disk | Bytes/Doc |   Daemon RSS |   Q1 Common |    Q4 Phrase |  Q3 Bool OR |      Q7 ACL |     Q5 Infix |   `getDoc` |   Q10 Live |
-| ------: | --------------: | -----: | --------: | ---------: | --------------: | --------: | -----------: | ----------: | -----------: | ----------: | ----------: | -----------: | ---------: | ---------: |
-|    200K |       121.3 MiB |      1 |      0.27 |     755k/s |        33.9 MiB |     178 B |      29.2 MB |      2.2 µs |      19.9 µs |     16.1 µs |      6.0 µs |       7.9 µs |     1.7 µs |     9.0 µs |
-|      1M |       606.8 MiB |      3 |      1.21 |     826k/s |       169.3 MiB |     178 B |      54.6 MB |     25.5 µs |      55.1 µs |     46.2 µs |     26.4 µs |      52.7 µs |     1.1 µs |     5.5 µs |
-|    2.5M |     1,520.1 MiB |      6 |      3.10 |     806k/s |       423.8 MiB |     178 B |     130.8 MB |     30.4 µs |      63.7 µs |     45.7 µs |     56.6 µs |     145.6 µs |     1.4 µs |     8.7 µs |
-|      5M |     3,042.2 MiB |     12 |      6.44 |     776k/s |       848.1 MiB |     178 B |     119.7 MB |     42.7 µs |      82.3 µs |     67.2 µs |     59.6 µs |     112.6 µs |     1.4 µs |     9.1 µs |
-| **10M** | **6,086.3 MiB** | **24** | **13.66** | **732k/s** | **1,696.6 MiB** | **178 B** | **162.8 MB** | **51.5 µs** | **104.3 µs** | **86.9 µs** | **82.1 µs** | **156.2 µs** | **1.1 µs** | **9.3 µs** |
+<!-- scaling:start -->
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="scaling-dark.svg">
-  <img alt="Scaling matrix for TalonSearch from 200,000 to 10,000,000 documents" src="scaling-light.svg" width="760">
-</picture>
+| Documents | Raw JSON (MiB) | Build (s) | Documents per second | Index on disk (MiB) | Server memory (MB) | Common word (ms) | Boolean OR (ms) | Phrase (ms) | Substring (ms) | Filtered (ms) | Write, then find (ms) |
+| --------: | -------------: | --------: | -------------------: | ------------------: | -----------------: | ---------------: | --------------: | ----------: | -------------: | ------------: | --------------------: |
+| 200K docs |         121.28 |      0.27 |              754,717 |               33.87 |               29.2 |            <0.01 |            0.02 |        0.02 |           0.01 |          0.01 |                  0.01 |
+|   1M docs |         606.82 |      1.21 |              825,764 |              169.33 |               54.6 |             0.03 |            0.05 |        0.06 |           0.05 |          0.03 |                  0.01 |
+| 2.5M docs |       1,520.08 |      3.10 |              806,452 |              423.78 |              130.8 |             0.03 |            0.05 |        0.06 |           0.15 |          0.06 |                  0.01 |
+|   5M docs |       3,042.17 |      6.44 |              776,277 |              848.06 |              119.7 |             0.04 |            0.07 |        0.08 |           0.11 |          0.06 |                  0.01 |
+|  10M docs |       6,086.34 |     13.66 |              732,064 |            1,696.62 |              162.8 |             0.05 |            0.09 |        0.10 |           0.16 |          0.08 |                  0.01 |
 
-At 10M documents (24 segments), daemon HTTP/UDS medians stay at `60.7 µs` (Q1 common), `115.4 µs` (Q3 OR), `129.6 µs` (Q4 phrase), `95.0 µs` (Q7 ACL), and `148.9 µs` (Q9 20 snippets), while random `getDoc` (`1.1 µs`) and live write-to-search freshness (`9.3 µs`) stay flat across 50× growth.
+<!-- scaling:end -->
+
+The searches above ran in process. At 10,000,000 documents, the server answers a common word in 0.06 ms, a Boolean OR in 0.12 ms, a phrase in 0.13 ms, a filtered search in 0.10 ms, and 20 highlighted snippets in 0.15 ms. Fetching one document and finding a new one stay at or under 0.01 ms at every size.
 
 ## Self-contained repository benchmark
 
@@ -99,15 +96,7 @@ bun run bench:full    # 200k Protocol v2 corpus (121.28 MiB / 127.17 MB JSONL)
 bun run bench:charts  # regenerate all dual-theme SVGs
 ```
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="speed-dark.svg">
-  <img alt="Bar chart comparing TalonSearch transport p50 latency across native FFI, hybrid live reader, and HTTP Unix socket" src="speed-light.svg" width="760">
-</picture>
-
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="queries-dark.svg">
-  <img alt="Bar chart of TalonSearch native FFI p50 latency across all nine query archetypes" src="queries-light.svg" width="760">
-</picture>
+In this run, most in-process searches take under 0.01 ms. Boolean OR and phrases take 0.01 ms, 20 highlighted snippets take 0.03 ms, and a search over a Unix socket takes 0.01 ms.
 
 ## Notes & limits
 

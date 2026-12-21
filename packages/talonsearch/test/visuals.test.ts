@@ -56,7 +56,7 @@ describe("visual assets and README brand alignment", () => {
       .map((f) => join(docsDir, f));
 
     expect(bannerSvgs.length).toBeGreaterThanOrEqual(3);
-    expect(chartSvgs.length).toBeGreaterThanOrEqual(8);
+    expect(chartSvgs.length).toBeGreaterThanOrEqual(2);
 
     const seenBannerIds = new Set<string>();
     for (const file of [...bannerSvgs, ...chartSvgs]) {

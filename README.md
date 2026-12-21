@@ -50,12 +50,12 @@ products.search("mugs", { filter: { account_id: 7 }, include_docs: true });
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/scorecard-dark.svg?v=1">
-  <img alt="Four bar charts comparing 12 search engines on the same 200,000 documents: index size on disk, server memory, build time and common-word search latency. TalonSearch is first in all four, with a 33 MB index, 33 MB of memory, a 0.24 second build and an 8.4 microsecond search." src="docs/scorecard-light.svg?v=1" width="100%">
+  <img alt="Four bar charts comparing 12 search engines on the same 200,000 documents: index size on disk, server memory, build time and common-word search latency. TalonSearch is first in all four, with a 33 MB index, 33 MB of memory, a 0.24 second build and a 0.01 ms search." src="docs/scorecard-light.svg?v=1" width="100%">
 </picture>
 
-TalonSearch is fastest on 9 of the 10 query types tested. SQLite FTS5 wins substring search, at 3 µs against 7.9 µs.
+TalonSearch is fastest on 9 of the 10 query types tested, and about 22 times as fast as the next engine on a common word. SQLite FTS5 wins substring search, at 0.003 ms against 0.008 ms, both in process.
 
-At **10,000,000 documents** (6 GB of JSON) TalonSearch builds in **13.7 s**, takes **1.66 GiB** on disk, runs in **162.8 MB** of memory, and answers a common word in 52 µs.
+At **10,000,000 documents** (6 GB of JSON) TalonSearch builds in **13.7 s**, takes **1.66 GiB** on disk, runs in **162.8 MB** of memory, and answers a common word in 0.05 ms.
 
 <details>
 <summary><b>What each engine can do</b></summary>
@@ -66,18 +66,18 @@ TalonSearch first, then alphabetical.
 
 | Engine                  | License       | Query types | Gaps                                                    | Finds a new document in |
 | ----------------------- | ------------- | :---------: | ------------------------------------------------------- | ----------------------: |
-| **TalonSearch**         | **MIT**       |  **10/10**  | **None**                                                |               **35 µs** |
-| Apache Solr             | Apache-2.0    |    10/10    | None                                                    |                  7.0 ms |
-| Elasticsearch           | ELv2/AGPL     |    10/10    | None                                                    |                  7.6 ms |
+| **TalonSearch**         | **MIT**       |  **10/10**  | **None**                                                |             **0.03 ms** |
+| Apache Solr             | Apache-2.0    |    10/10    | None                                                    |                 6.99 ms |
+| Elasticsearch           | ELv2/AGPL     |    10/10    | None                                                    |                 7.56 ms |
 | Manticore Search RT     | GPLv3         |    9/10     | Typo matching needs its Buddy helper                    |                 0.39 ms |
-| Meilisearch             | MIT           |    9/10     | No substring search                                     |                   34 ms |
+| Meilisearch             | MIT           |    9/10     | No substring search                                     |                34.30 ms |
 | ParadeDB pg_search      | AGPL-3.0      |    10/10    | Ties can change order between runs                      |                 0.89 ms |
-| PGroonga                | PG/LGPL       |    9/10     | No typo matching                                        |                  3.5 ms |
+| PGroonga                | PG/LGPL       |    9/10     | No typo matching                                        |                 3.55 ms |
 | PostgreSQL 19 Core      | PostgreSQL    |    10/10    | Slow typo matching; ties can change order between runs  |                 0.27 ms |
 | Sphinx Search           | Prop./GPL     |    9/10     | No typo matching; live updates need a second index type |                 0.17 ms |
 | SQLite FTS5             | Public Domain |    9/10     | No typo matching; filters run after the search          |                 0.19 ms |
 | TigerData pg_textsearch | PostgreSQL    |    9/10     | No phrases; slow typo matching                          |                 0.30 ms |
-| Typesense               | GPLv3         |    9/10     | No phrases with word forms                              |                  1.3 ms |
+| Typesense               | GPLv3         |    9/10     | No phrases with word forms                              |                 1.32 ms |
 
 <!-- engines:end -->
 
