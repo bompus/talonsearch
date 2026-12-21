@@ -11,165 +11,153 @@
 </p>
 
 <p align="center">
-  <a href="#quick-start">Quick start</a>&nbsp;·
-  <a href="#ways-to-run-it">Ways to run</a>&nbsp;·
-  <a href="#languages">Languages</a>&nbsp;·
   <a href="#benchmarks">Benchmarks</a>&nbsp;·
+  <a href="#quick-start">Quick start</a>&nbsp;·
+  <a href="#adding-and-changing-documents">Documents</a>&nbsp;·
+  <a href="#languages">Languages</a>&nbsp;·
   <a href="docs/guide.md">Guide</a>&nbsp;·
   <a href="docs/architecture.md">Architecture</a>
 </p>
 
-**TalonSearch is a full-text search engine you can embed inside your app or run as a small server.** It gives you ranked keyword search, exact and slop phrases, typo tolerance, substring matching, highlighted snippets, and multi-tenant filters on one machine.
+**TalonSearch is a full-text search engine you can embed in your app or run as a small server.** It gives you ranked keyword search, phrases, typo tolerance, substring matching, highlighted snippets and per-customer filters, in an index smaller than a third of your raw data.
 
-It is written in Rust, with zero-dependency clients for TypeScript (Bun and Node.js), Python, PHP, and Go. It can also load directly into SQLite, or follow a PostgreSQL or MySQL/MariaDB database and keep the index in sync automatically.
+It is written in Rust, with zero-dependency clients for TypeScript (Bun and Node.js), Python, PHP and Go. It can also load into SQLite, or fill itself from PostgreSQL, MySQL or MariaDB and follow their changes.
 
 ```ts
 import { TalonNativeIndex } from "talonsearch/native"; // Bun or Node.js
 
-using index = TalonNativeIndex.openOrCreate("./articles");
+using products = TalonNativeIndex.openOrCreate("./products", {
+  schema: {
+    fields: { title: "name", body: "description", tenant_id: "account_id" },
+    stored: ["price"],
+  },
+});
 
-index.upsertBatch([
-  { id: 1, tenant_id: 7, title: "Paid family leave", body: "Employees qualify after 12 months." },
+products.upsert([
+  { id: 1, name: "Enamel mug", description: "For camping", account_id: 7, price: 12.5 },
 ]);
+products.update(1, { price: 9 }); // changes only the price
 
-const res = index.search("family leaves", { filter: { tenant_id: 7 }, include_docs: true });
-// finds document 1: "leaves" matches "leave"
+products.search("mugs", { filter: { account_id: 7 }, include_docs: true });
+// finds "Enamel mug": "mugs" matches "mug"
 ```
 
-**Good fit:** searching articles, tickets, products, handbooks, or records in an app with many customers. Tested from 200,000 up to 10,000,000 documents on one machine.
+**Good fit:** searching articles, tickets, products, handbooks or records in an app with many customers. Tested from 200,000 to 10,000,000 documents on one machine.
 
-**Not a fit:** arbitrary custom document schemas (every document uses the same [eight fields](#documents)), distributed clusters, vector/semantic search, or Chinese, Japanese, and Korean tokenization.
+**Not a fit:** clusters of machines, vector or semantic search, or splitting Chinese, Japanese and Korean text into words.
 
 ## Benchmarks
 
-On the same 200,000-document benchmark corpus (`127.17 MB` / `121.28 MiB` JSONL, seed `20261220`), TalonSearch is the smallest on disk, lightest in RAM, fastest to build, and fastest on **9 of 10** query workloads (SQLite FTS5 is faster on Q5 substring search at `3 µs` vs TalonSearch `7.9 µs` embedded / `12.1 µs` daemon):
-
-| 200,000 documents (Protocol v2) | TalonSearch 0.1.0 | Closest of 11 other engines |
-| ------------------------------- | ----------------: | --------------------------: |
-| Build the index                 |        **0.24 s** |      1.50 s (Elasticsearch) |
-| Index on disk                   |      **32.99 MB** |         44.49 MB (ParadeDB) |
-| Server memory after all queries |       **33.4 MB** |           318.0 MB (Sphinx) |
-| Common-word search (HTTP / UDS) |        **8.4 µs** |      184 µs (pg_textsearch) |
-
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/compare-latency-dark.svg?v=1">
-  <img alt="Comparison matrix of median query latency across 6 workloads for TalonSearch and 11 competing engines" src="docs/compare-latency-light.svg?v=1" width="100%">
+  <source media="(prefers-color-scheme: dark)" srcset="docs/scorecard-dark.svg?v=1">
+  <img alt="Four bar charts comparing 12 search engines on the same 200,000 documents: index size on disk, server memory, build time and common-word search latency. TalonSearch is first in all four, with a 33 MB index, 33 MB of memory, a 0.24 second build and an 8.4 microsecond search." src="docs/scorecard-light.svg?v=1" width="100%">
 </picture>
 
-At **10,000,000 documents** on the exact same corpus generator (`6,086.3 MiB` raw JSONL), TalonSearch builds in **13.7 s** (**732,064 docs/sec**), uses **1,696.6 MiB** (`1.66 GiB`) on disk (`178 B/doc`) and **162.8 MB** steady daemon RAM, and answers common terms in `51.5 µs` (`60.7 µs` daemon), exact phrases in `104.3 µs`, and 20 highlighted snippets in `109.1 µs`. Reproduce the 200,000-doc benchmark locally with `bun run bench:full` (**0.25 s** build, **33.87 MB** disk, `1.2–14.8 µs` embedded Q1–Q8, `28.5 µs` 20 snippets, `9.4 µs` HTTP UDS).
+TalonSearch is fastest on 9 of the 10 query types tested. SQLite FTS5 wins substring search, at 3 µs against 7.9 µs.
 
-### Feature & ranking comparison
+At **10,000,000 documents** (6 GB of JSON) TalonSearch builds in **13.7 s**, takes **1.66 GiB** on disk, runs in **162.8 MB** of memory, and answers a common word in 52 µs.
 
-| Engine                | License       | Capabilities (10 workloads)       |   Freshness | RAM (200K) |
-| --------------------- | ------------- | --------------------------------- | ----------: | ---------: |
-| **TalonSearch 0.1.0** | **MIT**       | **10/10** (all features, det.)    | **6–35 µs** |  **33 MB** |
-| Elasticsearch `9.6`   | ELv2/AGPL     | 10/10                             |     7.56 ms |   1,488 MB |
-| Apache Solr `9.11`    | Apache-2.0    | 10/10                             |     6.99 ms |   1,567 MB |
-| ParadeDB `0.28`       | AGPL-3.0      | 10/10 (non-det. ties)             |     0.89 ms |     780 MB |
-| pg_textsearch `1.6`   | PostgreSQL    | 9/10 (no phrases; slow fuzzy)     |     0.30 ms |     592 MB |
-| Manticore RT `32.1`   | GPLv3         | 9/10 (fuzzy via Buddy)            |     0.39 ms |     445 MB |
-| Meilisearch `1.60`    | MIT           | 9/10 (no `*infix*`)               |     34.3 ms |     723 MB |
-| Sphinx `3.9`          | Prop./GPL     | 9/10 (no fuzzy; RT only live)     |     0.17 ms |     318 MB |
-| SQLite FTS5 `3.54`    | Public Domain | 9/10 (no fuzzy; no ACL pushdown)  |     0.19 ms |     523 MB |
-| PostgreSQL `19` core  | PostgreSQL    | 10/10 (slow fuzzy; non-det. ties) |     0.27 ms |     980 MB |
-| Typesense `30.2`      | GPLv3         | 9/10 (no stemmed phrases)         |     1.32 ms |     588 MB |
-| PGroonga `4.1`        | PG/LGPL       | 9/10 (no fuzzy)                   |     3.55 ms |     619 MB |
+<details>
+<summary><b>What each engine can do</b></summary>
 
-See [docs/benchmarks.md](docs/benchmarks.md) for the full 12-engine, 10-query latency table, 200K–10M scaling table, charts, and methodology.
+TalonSearch first, then alphabetical.
+
+<!-- engines:start -->
+
+| Engine                  | License       | Query types | Gaps                                                    | Finds a new document in |
+| ----------------------- | ------------- | :---------: | ------------------------------------------------------- | ----------------------: |
+| **TalonSearch**         | **MIT**       |  **10/10**  | **None**                                                |               **35 µs** |
+| Apache Solr             | Apache-2.0    |    10/10    | None                                                    |                  7.0 ms |
+| Elasticsearch           | ELv2/AGPL     |    10/10    | None                                                    |                  7.6 ms |
+| Manticore Search RT     | GPLv3         |    9/10     | Typo matching needs its Buddy helper                    |                 0.39 ms |
+| Meilisearch             | MIT           |    9/10     | No substring search                                     |                   34 ms |
+| ParadeDB pg_search      | AGPL-3.0      |    10/10    | Ties can change order between runs                      |                 0.89 ms |
+| PGroonga                | PG/LGPL       |    9/10     | No typo matching                                        |                  3.5 ms |
+| PostgreSQL 19 Core      | PostgreSQL    |    10/10    | Slow typo matching; ties can change order between runs  |                 0.27 ms |
+| Sphinx Search           | Prop./GPL     |    9/10     | No typo matching; live updates need a second index type |                 0.17 ms |
+| SQLite FTS5             | Public Domain |    9/10     | No typo matching; filters run after the search          |                 0.19 ms |
+| TigerData pg_textsearch | PostgreSQL    |    9/10     | No phrases; slow typo matching                          |                 0.30 ms |
+| Typesense               | GPLv3         |    9/10     | No phrases with word forms                              |                  1.3 ms |
+
+<!-- engines:end -->
+
+</details>
+
+[docs/benchmarks.md](docs/benchmarks.md) has every query for every engine, the versions and settings used, and how to repeat the runs.
 
 ## Quick start
 
-### 1. Build from source
-
-Requires Rust `1.89+` (and Bun `1.4.4+` or Node.js `22.12+` for the TypeScript SDK):
+Build it (needs Rust 1.89 or later). The programs land in `target/release`:
 
 ```bash
 cargo build --release --workspace
 ```
 
-### 2. Embedded in TypeScript (Bun or Node.js)
+Describe your indexes in `talonsearch.json`. `talonsearch init` drafts one from your database when `DATABASE_URL` is set.
 
-```ts
-import { TalonNativeIndex } from "./packages/talonsearch/src/native.ts";
-
-using index = TalonNativeIndex.openOrCreate("./data/articles", {
-  schema: { stemmer: "english", min_infix_len: 2 },
-});
-
-index.upsertBatch([
-  {
-    id: 1,
-    tenant_id: 7,
-    category: "policy",
-    status: "active",
-    year: 2026,
-    code: "POL-1",
-    title: "Paid Family Leave",
-    body: "Eligible employees qualify for paid family leave after 12 months.",
-  },
-]);
-
-const res = index.search('"paid family leave"', {
-  filter: { tenant_id: 7, status: "active" },
-  highlight_body: true,
-  include_docs: true,
-});
+```json
+{
+  "indexes": {
+    "products": {
+      "fields": { "title": "name", "body": ["summary", "description"], "tenant_id": "account_id" },
+      "stored": ["price"],
+      "source": { "url": "$DATABASE_URL", "table": "products", "soft_delete": "deleted_at" }
+    }
+  }
+}
 ```
-
-### 3. As an HTTP / Unix-socket server
-
-Start the daemon:
 
 ```bash
-./target/release/talonsearchd --data-dir ./data --http 127.0.0.1:7700 --http-unix /tmp/talonsearch.sock
+talonsearch check   # show sample rows as they would be indexed; writes nothing
+talonsearch serve   # fill the index, follow changes, answer searches on 127.0.0.1:7700
 ```
 
-Create an index, add a document, and search:
+Search it from any language:
 
 ```ts
-import { TalonHttpClient } from "./packages/talonsearch/src/http.ts";
+import { TalonHttpClient } from "talonsearch";
 
-const client = new TalonHttpClient({ baseUrl: "http://127.0.0.1:7700" });
-await client.createIndex("articles", { schema: { stemmer: "english", min_infix_len: 2 } });
-await client.upsert("articles", {
-  id: 1,
-  tenant_id: 7,
-  status: "active",
-  year: 2026,
-  title: "Paid Family Leave",
-  body: "Employees qualify after 12 months.",
-});
-const res = await client.search("articles", "family leave", { filter: { tenant_id: 7 } });
+const products = new TalonHttpClient().index("products");
+await products.search("enamel mug", { filter: { account_id: 7 }, include_docs: true });
 ```
 
-See [docs/guide.md](docs/guide.md) for framework handlers (Hono, Elysia, Next.js, Express, Fastify), HTTP routes, SQLite virtual tables, and PostgreSQL / MySQL CDC setup.
+No database? Leave out `source`, then load a file with `talonsearch import products products.csv`, or write from your app as below.
+
+## Adding and changing documents
+
+The same calls work in every language, over HTTP and in process:
+
+| Call                  | What it does                                                             |
+| --------------------- | ------------------------------------------------------------------------ |
+| `upsert(docs)`        | Add or replace: one document or many                                     |
+| `update(id, changes)` | Change only the fields you pass                                          |
+| `delete(ids)`         | Remove one or many                                                       |
+| `sync(docs)`          | Make the index match exactly: write what changed, delete what is missing |
+
+`sync` skips unchanged documents, deletes nothing until every document has arrived, and refuses an empty list unless you allow it. A rejected document names itself: ``document 37 (id 912): unknown field `titel`; did you mean `title`?``
+
+### Your fields
+
+Every index has three searched fields (`title`, `code`, `body`), four filters (`tenant_id`, `category`, `status`, `year`) and an `id`. `fields` maps yours onto them, and searches, filters and results then use your names.
+
+| Setting          | Example                                          | Effect                                                      |
+| ---------------- | ------------------------------------------------ | ----------------------------------------------------------- |
+| `fields`         | `{ "title": "name", "body": ["intro", "text"] }` | Map your names. `title`, `code` and `body` can join several |
+| `stored`         | `["price", "url"]`                               | Keep extra fields and return them with results              |
+| `id_type`        | `"string"`                                       | Use UUIDs or other text IDs instead of integers             |
+| `unknown_fields` | `"ignore"` or `"store"`                          | Accept fields you did not map (the default is an error)     |
+
+Matches in `title` count most, then `code`, then `body`. [The guide](docs/guide.md) covers every setting.
 
 ## Ways to run it
 
-| Mode                          | Best for                                                  | Notes                                                                 |
-| ----------------------------- | --------------------------------------------------------- | --------------------------------------------------------------------- |
-| **Embedded in-process**       | Single-process apps, CLIs, desktop tools                  | Zero network hops via `libtalonsearch_ffi` (`bun:ffi`, Node-API, FFI) |
-| **HTTP / UDS server**         | Web apps, multiple services, polyglot clients             | `talonsearchd` over TCP or Unix sockets, up to 10k idle connections   |
-| **Live shared-memory reader** | Multi-worker app processes reading alongside one writer   | `openReadOnlyLive` tracks WAL writes and compactions via `state.shm`  |
-| **Inside SQLite**             | Apps already using SQLite that want faster FTS + ACLs     | Loadable `libtalonsearch_sqlite` virtual table (`USING talonsearch`)  |
-| **Database CDC sync**         | Keeping search in sync with PostgreSQL, MySQL, or MariaDB | `talonsearch-pg-cdc` and `talonsearch-mysql-cdc` stream commits live  |
-
-## Documents
-
-Every document uses eight fixed fields (`id` is required; all other fields are optional, and unknown JSON keys are rejected with `400` so typos never vanish silently):
-
-| Field       | Type     | Role                                                               |
-| ----------- | -------- | ------------------------------------------------------------------ |
-| `id`        | `u64`    | Unique document ID (kept `<= 2^53 - 1` in JS/TS for safe `Number`) |
-| `tenant_id` | `u32`    | Account / workspace ID for fast multi-tenant isolation and facets  |
-| `category`  | `string` | Record type or bucket filter and facet                             |
-| `status`    | `string` | Lifecycle filter and facet (for example `active`, `draft`)         |
-| `year`      | `u32`    | Numeric range filter, facet, and `year_desc` / `year_asc` sorting  |
-| `code`      | `string` | High-weight identifier (`2.5×` default), such as a SKU or slug     |
-| `title`     | `string` | Highest-weight text (`3.0×` default + title-weighted proximity)    |
-| `body`      | `string` | Full body text (`1.0×` default), stored compressed for snippets    |
-
-Map your domain fields onto these eight columns (for example SKU → `code`, product name → `title`, account → `tenant_id`) and keep extra metadata in your primary database, looking it up by `id`.
+| Mode                       | Best for                                       | How                                                                  |
+| -------------------------- | ---------------------------------------------- | -------------------------------------------------------------------- |
+| **In your process**        | One app, a command-line tool, a desktop app    | `TalonNativeIndex` in TypeScript, Python or PHP; `NativeIndex` in Go |
+| **HTTP server**            | Several services or languages                  | `talonsearch serve`, over TCP or a Unix socket                       |
+| **Filled from a database** | Data that already lives in PostgreSQL or MySQL | A `source` in the config: follow a table, or re-run a query          |
+| **Live reader**            | Many app processes reading beside one writer   | `openReadOnlyLive`: sees new writes with no network call             |
+| **Inside SQLite**          | Apps already on SQLite                         | `CREATE VIRTUAL TABLE docs USING talonsearch(path='./docs')`         |
 
 ## Languages
 

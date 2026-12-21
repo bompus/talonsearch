@@ -17,6 +17,8 @@ Measured on the frozen 200,000-document JSONL corpus (`127.17 MB` / `121.28 MiB`
 
 ### Build, disk, and steady RAM
 
+Sorted by build time, fastest first.
+
 | Engine                           | License       |   Caps    | Build (s) | Index disk (MB) | Steady RSS (MB) |
 | -------------------------------- | ------------- | :-------: | --------: | --------------: | --------------: |
 | **TalonSearch 0.1.0 (Daemon)**   | **MIT**       | **10/10** | **0.242** |       **32.99** |        **33.4** |
@@ -35,29 +37,30 @@ Measured on the frozen 200,000-document JSONL corpus (`127.17 MB` / `121.28 MiB`
 
 ### All 10 query archetypes (p50 ms)
 
-| Query                                  | Talon (Emb.) | Talon (Daemon) | Elasticsearch |  Solr | `pg_search` | `pg_textsearch` | Manticore RT | Meilisearch | Sphinx | SQLite FTS5 | PG 19 Core | Typesense | PGroonga |
-| -------------------------------------- | -----------: | -------------: | ------------: | ----: | ----------: | --------------: | -----------: | ----------: | -----: | ----------: | ---------: | --------: | -------: |
-| **Q1** Common (`overtime`)             |   **0.0022** |         0.0084 |         2.535 | 2.034 |       0.707 |           0.184 |        0.273 |       0.639 |  1.539 |       5.924 |     15.460 |     5.386 |   16.917 |
-| **Q2** Stem (`nurses`, 41,807 hits)    |   **0.0039** |         0.0091 |         2.301 | 2.368 |       0.906 |           0.284 |        0.307 |       0.722 |  1.998 |      10.228 |     35.285 |     7.176 |   20.391 |
-| **Q3** Boolean OR (`family \| leave`)  |   **0.0161** |         0.0185 |         4.450 | 7.585 |       0.970 |           0.783 |        0.427 |       1.134 | 10.966 |      13.134 |     50.514 |    32.950 |   22.484 |
-| **Q4** Phrase (`"paid family leave"`)  |   **0.0199** |         0.0221 |         2.671 | 3.544 |       1.748 |             N/A |        1.953 |       0.993 | 17.283 |       9.056 |     61.606 |       N/A |   18.166 |
-| **Q5** Infix (`*ueen*`, 488 hits)      |       0.0079 |         0.0121 |         3.139 | 3.944 |       1.415 |           0.053 |        0.187 |         N/A |  0.075 |   **0.003** |      0.053 |     3.096 |    0.684 |
-| **Q6** Rare (`subpoena`, 393 hits)     |   **0.0017** |         0.0079 |         1.135 | 0.504 |       0.203 |           0.031 |        0.184 |       0.725 |  0.080 |       0.111 |      0.199 |     1.856 |    0.323 |
-| **Q7** ACL (`handbook` + 3 filters)    |   **0.0053** |         0.0109 |         2.859 | 1.097 |       1.088 |           1.985 |        0.281 |       1.025 |  2.333 |      22.906 |      2.975 |     9.276 |    4.176 |
-| **Q8** Fuzzy (`reimbursment~1`)        |   **0.0053** |         0.0109 |         1.714 | 0.815 |       0.677 |         146.377 |          N/A |       0.655 |    N/A |         N/A |    149.158 |     7.104 |      N/A |
-| **Q9** Snippet (`"registered nurse"`)  |   **0.0387** |         0.0447 |         3.704 | 4.501 |       0.717 |           1.045 |        1.756 |       2.080 |  9.066 |       8.397 |     42.519 |     8.564 |  117.138 |
-| **Q10** Live freshness (write + query) |   **0.0056** |         0.0347 |         7.560 | 6.991 |       0.885 |           0.297 |        0.385 |      34.304 |  0.170 |       0.187 |      0.265 |     1.319 |    3.549 |
+TalonSearch first, then alphabetical. The fastest time in each row is bold.
+
+<!-- latency:start -->
+
+| Query ↓                                | **TalonSearch (in process)** | **TalonSearch (server)** | Apache Solr | Elasticsearch | Manticore Search RT | Meilisearch | ParadeDB pg_search | PGroonga | PostgreSQL 19 Core | Sphinx Search | SQLite FTS5 | TigerData pg_textsearch | Typesense |
+| -------------------------------------- | ---------------------------: | -----------------------: | ----------: | ------------: | ------------------: | ----------: | -----------------: | -------: | -----------------: | ------------: | ----------: | ----------------------: | --------: |
+| **Q1** Common (`overtime`)             |                   **0.0022** |                   0.0084 |       2.034 |         2.535 |               0.273 |       0.639 |              0.707 |   16.917 |              15.46 |         1.539 |       5.924 |                   0.184 |     5.386 |
+| **Q2** Stem (`nurses`, 41,807 hits)    |                   **0.0039** |                   0.0091 |       2.368 |         2.301 |               0.307 |       0.722 |              0.906 |   20.391 |             35.285 |         1.998 |      10.228 |                   0.284 |     7.176 |
+| **Q3** Boolean OR (`family \| leave`)  |                   **0.0161** |                   0.0185 |       7.585 |          4.45 |               0.427 |       1.134 |               0.97 |   22.484 |             50.514 |        10.966 |      13.134 |                   0.783 |     32.95 |
+| **Q4** Phrase (`"paid family leave"`)  |                   **0.0199** |                   0.0221 |       3.544 |         2.671 |               1.953 |       0.993 |              1.748 |   18.166 |             61.606 |        17.283 |       9.056 |                     N/A |       N/A |
+| **Q5** Infix (`*ueen*`, 488 hits)      |                       0.0079 |                   0.0121 |       3.944 |         3.139 |               0.187 |         N/A |              1.415 |    0.684 |              0.053 |         0.075 |   **0.003** |                   0.053 |     3.096 |
+| **Q6** Rare (`subpoena`, 393 hits)     |                   **0.0017** |                   0.0079 |       0.504 |         1.135 |               0.184 |       0.725 |              0.203 |    0.323 |              0.199 |          0.08 |       0.111 |                   0.031 |     1.856 |
+| **Q7** ACL (`handbook` + 3 filters)    |                   **0.0053** |                   0.0109 |       1.097 |         2.859 |               0.281 |       1.025 |              1.088 |    4.176 |              2.975 |         2.333 |      22.906 |                   1.985 |     9.276 |
+| **Q8** Fuzzy (`reimbursment~1`)        |                   **0.0053** |                   0.0109 |       0.815 |         1.714 |                 N/A |       0.655 |              0.677 |      N/A |            149.158 |           N/A |         N/A |                 146.377 |     7.104 |
+| **Q9** Snippet (`"registered nurse"`)  |                   **0.0387** |                   0.0447 |       4.501 |         3.704 |               1.756 |        2.08 |              0.717 |  117.138 |             42.519 |         9.066 |       8.397 |                   1.045 |     8.564 |
+| **Q10** Live freshness (write + query) |                   **0.0056** |                   0.0347 |       6.991 |          7.56 |               0.385 |      34.304 |              0.885 |    3.549 |              0.265 |          0.17 |       0.187 |                   0.297 |     1.319 |
+
+<!-- latency:end -->
 
 TalonSearch is fastest on **9 of 10** queries; SQLite FTS5 wins Q5 substring search (`0.003 ms` vs `0.0079 ms` embedded / `0.0121 ms` daemon).
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="compare-disk-dark.svg">
-  <img alt="Bar chart comparing index size on disk across TalonSearch and 11 competing engines" src="compare-disk-light.svg" width="760">
-</picture>
-
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="compare-build-dark.svg">
-  <img alt="Bar chart comparing full build time across TalonSearch and 11 competing engines" src="compare-build-light.svg" width="760">
+  <source media="(prefers-color-scheme: dark)" srcset="scorecard-dark.svg">
+  <img alt="Four bar charts of index size, server memory, build time and common-word search latency for 12 engines" src="scorecard-light.svg" width="100%">
 </picture>
 
 <picture>

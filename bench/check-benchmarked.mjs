@@ -37,28 +37,23 @@ function checkDocsAndCharts() {
   const talon = shootout.engines.find(
     (/** @type {{ id: string }} */ e) => e.id === "talonsearch_embedded",
   );
-  const expectedShootoutDisk = `${Number(talon.indexDiskMB).toFixed(2)} MB`;
-  const expectedShootoutBuild = `${Number(talon.buildSec).toFixed(2)} s`;
   const tenM = scaling.tiers.find((/** @type {{ docs: number }} */ p) => p.docs === 10_000_000);
   const expected10mBuild = `${Number(tenM.buildSec).toFixed(1)} s`;
-  const expected10mDocsPerSec = `${Number(tenM.docsPerSec).toLocaleString("en-US")} docs/sec`;
   const expected10mRss = `${Number(tenM.daemonRssMB).toFixed(1)} MB`;
   const expected10mDiskMiB = `${Number(tenM.diskMB).toLocaleString("en-US", {
     minimumFractionDigits: 1,
     maximumFractionDigits: 1,
   })} MiB`;
+  const expected10mDiskGib = `${(Number(tenM.diskMB) / 1024).toFixed(2)} GiB`;
   const expected10mDiskGb = `${(Number(tenM.diskMB) / 1024).toFixed(2)} GB`;
   const expected10mSubtitle = `10M docs in ${expected10mBuild}, ${expected10mDiskGb} disk, ${Number(tenM.daemonRssMB).toFixed(0)} MB daemon RAM`;
 
   const requiredReadme = [
-    expectedDisk,
-    expectedBuild,
-    expectedShootoutDisk,
-    expectedShootoutBuild,
+    `${Math.round(Number(talon.indexDiskMB))} MB index`,
+    `${Number(talon.buildSec).toFixed(2)} second build`,
     expected10mBuild,
-    expected10mDocsPerSec,
     expected10mRss,
-    expected10mDiskMiB,
+    expected10mDiskGib,
   ];
   const missingReadme = requiredReadme.filter((s) => !readme.includes(s));
   if (missingReadme.length > 0) {
