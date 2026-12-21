@@ -565,6 +565,7 @@ name = "talonsearch-pg-cdc"
 version = "0.1.0"
 dependencies = [
  "base64",
+ "getrandom 0.4.4",
  "mimalloc",
  "rustc-hash",
  "rustls",

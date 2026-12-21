@@ -279,6 +279,54 @@ fn format_window(body: &str, ms: usize, me: usize) -> String {
     out
 }
 
+/// Walks alphanumeric token byte spans `(tok_idx, start_byte, end_byte)` in `text` (fast ASCII
+/// path + Unicode fallback), stopping early if `cb` returns `false`.
+#[inline]
+fn for_each_token_span(text: &str, mut cb: impl FnMut(usize, usize, usize) -> bool) {
+    let mut tok_idx = 0usize;
+    if text.is_ascii() {
+        let bytes = text.as_bytes();
+        let len = bytes.len();
+        let mut i = 0usize;
+        while i < len {
+            while i < len && !bytes[i].is_ascii_alphanumeric() {
+                i += 1;
+            }
+            if i >= len {
+                break;
+            }
+            let s = i;
+            while i < len && bytes[i].is_ascii_alphanumeric() {
+                i += 1;
+            }
+            if !cb(tok_idx, s, i) {
+                return;
+            }
+            tok_idx += 1;
+        }
+    } else {
+        let mut in_tok = false;
+        let mut s = 0usize;
+        for (bi, ch) in text.char_indices() {
+            if ch.is_alphanumeric() {
+                if !in_tok {
+                    s = bi;
+                    in_tok = true;
+                }
+            } else if in_tok {
+                if !cb(tok_idx, s, bi) {
+                    return;
+                }
+                tok_idx += 1;
+                in_tok = false;
+            }
+        }
+        if in_tok {
+            let _ = cb(tok_idx, s, text.len());
+        }
+    }
+}
+
 /// Zero-stemming, zero-allocation direct snippet highlighter when the exact body token position
 /// is already known from positional phrase matching.
 pub fn highlight_snippet_at_pos(
@@ -293,71 +341,24 @@ pub fn highlight_snippet_at_pos(
     let target_end = target_start + phrase_len - 1;
     let mut ms = None;
     let mut me = None;
-
-    if body.is_ascii() {
-        let bytes = body.as_bytes();
-        let len = bytes.len();
-        let mut i = 0usize;
-        let mut tok_idx = 0usize;
-        while i < len {
-            while i < len && !bytes[i].is_ascii_alphanumeric() {
-                i += 1;
-            }
-            if i >= len {
-                break;
-            }
-            let s = i;
-            while i < len && bytes[i].is_ascii_alphanumeric() {
-                i += 1;
-            }
-            if tok_idx == target_start {
-                ms = Some(s);
-            }
-            if tok_idx == target_end {
-                me = Some(i);
-                break;
-            }
-            tok_idx += 1;
+    for_each_token_span(body, |tok_idx, s, e| {
+        if tok_idx == target_start {
+            ms = Some(s);
         }
-    } else {
-        let mut tok_idx = 0usize;
-        let mut in_tok = false;
-        let mut s = 0usize;
-        for (bi, ch) in body.char_indices() {
-            if ch.is_alphanumeric() {
-                if !in_tok {
-                    s = bi;
-                    in_tok = true;
-                }
-            } else if in_tok {
-                if tok_idx == target_start {
-                    ms = Some(s);
-                }
-                if tok_idx == target_end {
-                    me = Some(bi);
-                    break;
-                }
-                tok_idx += 1;
-                in_tok = false;
-            }
+        if tok_idx == target_end {
+            me = Some(e);
+            return false;
         }
-        if in_tok && me.is_none() {
-            if tok_idx == target_start {
-                ms = Some(s);
-            }
-            if tok_idx == target_end {
-                me = Some(body.len());
-            }
-        }
-    }
-
+        true
+    });
     match (ms, me) {
         (Some(s), Some(e)) => Some(format_window(body, s, e)),
         _ => None,
     }
 }
 
-/// Streaming fallback highlighter (reuses thread-local stemmer, zero whole-doc `String` Vec).
+/// Streaming fallback highlighter (reuses thread-local stemmer, zero whole-doc `String` Vec,
+/// supports both ASCII and Unicode text).
 pub fn highlight_snippet(
     body: &str,
     query_stems: &[String],
@@ -369,81 +370,63 @@ pub fn highlight_snippet(
     }
     let analyzer = Analyzer::new(mode);
     let qlen = query_stems.len();
-    let bytes = body.as_bytes();
-    let len = bytes.len();
-    let mut i = 0usize;
     let mut buf = [0u8; 64];
     let mut first_single: Option<(usize, usize)> = None;
     let mut phrase_start_byte = 0usize;
     let mut matched_prefix = 0usize;
+    let mut found_match: Option<(usize, usize)> = None;
 
-    while i < len {
-        while i < len && !bytes[i].is_ascii_alphanumeric() {
-            i += 1;
-        }
-        if i >= len {
-            break;
-        }
-        let s = i;
-        while i < len && bytes[i].is_ascii_alphanumeric() {
-            i += 1;
-        }
-        let tok_len = i - s;
-        let check_stem = |stem: &str,
-                          first_single: &mut Option<(usize, usize)>,
-                          phrase_start: &mut usize,
-                          matched_prefix: &mut usize|
-         -> Option<(usize, usize)> {
+    for_each_token_span(body, |_tok_idx, s, i| {
+        let tok_slice = &body[s..i];
+        let mut check_stem = |stem: &str| -> Option<(usize, usize)> {
             if first_single.is_none() && query_stems.iter().any(|q| q == stem) {
-                *first_single = Some((s, i));
+                first_single = Some((s, i));
                 if !is_phrase || qlen < 2 {
                     return Some((s, i));
                 }
             }
             if is_phrase && qlen >= 2 {
-                if stem == query_stems[*matched_prefix] {
-                    if *matched_prefix == 0 {
-                        *phrase_start = s;
+                if stem == query_stems[matched_prefix] {
+                    if matched_prefix == 0 {
+                        phrase_start_byte = s;
                     }
-                    *matched_prefix += 1;
-                    if *matched_prefix == qlen {
-                        return Some((*phrase_start, i));
+                    matched_prefix += 1;
+                    if matched_prefix == qlen {
+                        return Some((phrase_start_byte, i));
                     }
                 } else if stem == query_stems[0] {
-                    *phrase_start = s;
-                    *matched_prefix = 1;
+                    phrase_start_byte = s;
+                    matched_prefix = 1;
                 } else {
-                    *matched_prefix = 0;
+                    matched_prefix = 0;
                 }
             }
             None
         };
 
-        let found = if tok_len <= buf.len() {
-            for (dst, &src) in buf[..tok_len].iter_mut().zip(&bytes[s..i]) {
+        let hit = if tok_slice.is_ascii() && tok_slice.len() <= buf.len() {
+            let bytes = tok_slice.as_bytes();
+            for (dst, &src) in buf[..bytes.len()].iter_mut().zip(bytes) {
                 *dst = src.to_ascii_lowercase();
             }
             #[expect(
                 unsafe_code,
                 reason = "ASCII alphanumeric token lowercased into stack buffer is valid UTF-8"
             )]
-            let lower = unsafe { std::str::from_utf8_unchecked(&buf[..tok_len]) };
-            analyzer.with_stem_lower(lower, |st| {
-                check_stem(st, &mut first_single, &mut phrase_start_byte, &mut matched_prefix)
-            })
+            let lower = unsafe { std::str::from_utf8_unchecked(&buf[..bytes.len()]) };
+            analyzer.with_stem_lower(lower, &mut check_stem)
         } else {
-            let lower = body[s..i].to_ascii_lowercase();
-            analyzer.with_stem_lower(&lower, |st| {
-                check_stem(st, &mut first_single, &mut phrase_start_byte, &mut matched_prefix)
-            })
+            let lower = tok_slice.to_lowercase();
+            analyzer.with_stem_lower(&lower, &mut check_stem)
         };
-
-        if let Some((ms, me)) = found {
-            return format_window(body, ms, me);
+        if let Some(m) = hit {
+            found_match = Some(m);
+            return false;
         }
-    }
+        true
+    });
 
-    match first_single {
+    match found_match.or(first_single) {
         Some((ms, me)) => format_window(body, ms, me),
         None => body.chars().take(180).collect(),
     }

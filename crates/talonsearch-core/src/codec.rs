@@ -1,7 +1,6 @@
 use crate::schema::IndexSchema;
 use bitpacking::{BitPacker, BitPacker4x};
 use std::cell::RefCell;
-use std::io;
 use zstd::dict::DecoderDictionary;
 
 pub const BLOCK_LEN: usize = BitPacker4x::BLOCK_LEN; // 128
@@ -350,27 +349,6 @@ fn read_varint_slow(buf: &[u8], cursor: &mut usize, b0: u8) -> u32 {
         result |= u32::from(b & 0x7f) << shift;
         if b < 0x80 {
             return result;
-        }
-        shift += 7;
-    }
-}
-
-/// Bounds-checked LEB128 varint reader for on-disk metadata deserialization.
-#[inline]
-pub fn read_varint_checked(buf: &[u8], cursor: &mut usize) -> io::Result<u32> {
-    let mut result = 0u32;
-    let mut shift = 0u32;
-    loop {
-        let &b = buf
-            .get(*cursor)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "varint truncated"))?;
-        *cursor += 1;
-        if shift >= 35 {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "varint overflow"));
-        }
-        result |= u32::from(b & 0x7f) << shift;
-        if b < 0x80 {
-            return Ok(result);
         }
         shift += 7;
     }
@@ -854,17 +832,13 @@ pub fn decode_block_docs(
         for (i, slot) in out_docs.iter_mut().enumerate() {
             *slot = base + i as u32;
         }
-    } else if hdr.has_doc_pfor() {
-        let n_exc = block_payload[1] as usize;
-        decode_pfor_chunk_into(bp, &block_payload[2..], hdr.doc_bits, n_exc, out_docs);
-        let mut prev = hdr.first_doc;
-        out_docs[0] = prev;
-        for slot in out_docs.iter_mut().skip(1) {
-            prev += *slot + 1;
-            *slot = prev;
-        }
     } else {
-        bp.decompress(block_payload, out_docs, hdr.doc_bits);
+        if hdr.has_doc_pfor() {
+            let n_exc = block_payload[1] as usize;
+            decode_pfor_chunk_into(bp, &block_payload[2..], hdr.doc_bits, n_exc, out_docs);
+        } else {
+            bp.decompress(block_payload, out_docs, hdr.doc_bits);
+        }
         let mut prev = hdr.first_doc;
         out_docs[0] = prev;
         for slot in out_docs.iter_mut().skip(1) {
@@ -891,44 +865,30 @@ pub fn decode_block_tfs(
             let v = read_varint(tf_bytes, &mut c);
             *slot = if has_tc { v } else { v << 2 };
         }
+        return;
+    }
+    let doc_bytes_len = hdr.doc_payload_bytes(block_payload);
+    let min_tf = u32::from(block_payload[doc_bytes_len]);
+    let tf_bits = hdr.tf_bits();
+    if !hdr.has_tf_pfor() && tf_bits == 0 {
+        let v = if has_tc { ((min_tf & 63) << 2) | (min_tf >> 6) } else { min_tf << 2 };
+        out_tfs.fill(v);
+        return;
+    }
+    if hdr.has_tf_pfor() {
+        let n_exc = block_payload[doc_bytes_len + 2] as usize;
+        decode_pfor_chunk_into(bp, &block_payload[doc_bytes_len + 3..], tf_bits, n_exc, out_tfs);
     } else {
-        let doc_bytes_len = hdr.doc_payload_bytes(block_payload);
-        let min_tf = u32::from(block_payload[doc_bytes_len]);
-        let tf_bits = hdr.tf_bits();
-        if hdr.has_tf_pfor() {
-            let n_exc = block_payload[doc_bytes_len + 2] as usize;
-            decode_pfor_chunk_into(
-                bp,
-                &block_payload[doc_bytes_len + 3..],
-                tf_bits,
-                n_exc,
-                out_tfs,
-            );
-            if has_tc {
-                for slot in out_tfs.iter_mut() {
-                    let v = *slot + min_tf;
-                    *slot = ((v & 63) << 2) | (v >> 6);
-                }
-            } else {
-                for slot in out_tfs.iter_mut() {
-                    *slot = (*slot + min_tf) << 2;
-                }
-            }
-        } else if tf_bits == 0 {
-            let v = if has_tc { ((min_tf & 63) << 2) | (min_tf >> 6) } else { min_tf << 2 };
-            out_tfs.fill(v);
-        } else {
-            bp.decompress(&block_payload[doc_bytes_len + 1..], out_tfs, tf_bits);
-            if has_tc {
-                for slot in out_tfs.iter_mut() {
-                    let v = *slot + min_tf;
-                    *slot = ((v & 63) << 2) | (v >> 6);
-                }
-            } else {
-                for slot in out_tfs.iter_mut() {
-                    *slot = (*slot + min_tf) << 2;
-                }
-            }
+        bp.decompress(&block_payload[doc_bytes_len + 1..], out_tfs, tf_bits);
+    }
+    if has_tc {
+        for slot in out_tfs.iter_mut() {
+            let v = *slot + min_tf;
+            *slot = ((v & 63) << 2) | (v >> 6);
+        }
+    } else {
+        for slot in out_tfs.iter_mut() {
+            *slot = (*slot + min_tf) << 2;
         }
     }
 }

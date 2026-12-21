@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
-use talonsearch_core::doc::{DocInput, FilterSpec, ParsedSearchRequest, SearchRequest};
+use talonsearch_core::doc::{DocInput, FilterSpec, ParsedSearchRequest, QueryKind, SearchRequest};
 use talonsearch_core::parser::parse_query;
 use talonsearch_core::schema::IndexSchema;
 use talonsearch_core::segment::SegmentMeta;
@@ -183,11 +183,18 @@ struct StatsResp<'a> {
 
 /// Fast single-pass search body parser with actionable schema errors (no `#[serde(untagged)]` DOM).
 #[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum RawQueryField {
+    Text(String),
+    Structured(QueryKind),
+}
+
+#[derive(Debug, Deserialize)]
 struct FlatSearchBody {
     #[serde(default)]
     q: Option<String>,
     #[serde(default)]
-    query: Option<serde_json::Value>,
+    query: Option<RawQueryField>,
     #[serde(default = "default_limit")]
     limit: usize,
     #[serde(default)]
@@ -227,7 +234,7 @@ fn parse_http_search_body(body: &[u8]) -> Result<SearchRequest, String> {
     }
 
     match flat.query {
-        Some(serde_json::Value::String(q)) => Ok(ParsedSearchRequest {
+        Some(RawQueryField::Text(q)) => Ok(ParsedSearchRequest {
             query: q,
             limit: flat.limit,
             filter: flat.filter,
@@ -236,22 +243,15 @@ fn parse_http_search_body(body: &[u8]) -> Result<SearchRequest, String> {
             enable_proximity_boost: flat.enable_proximity_boost,
         }
         .into_search_request()),
-        Some(obj @ serde_json::Value::Object(_)) => {
-            let kind = serde_json::from_value(obj).map_err(|e| {
-                format!(
-                    "invalid structured `query`: {e}. Valid `query.kind` values: \"terms\", \"phrase\", \"infix\", \"fuzzy\""
-                )
-            })?;
-            Ok(SearchRequest {
-                query: kind,
-                filter: flat.filter,
-                limit: flat.limit,
-                need_exact_total: flat.need_exact_total,
-                need_facets: flat.need_facets,
-                enable_proximity_boost: flat.enable_proximity_boost,
-            })
-        }
-        _ => Err(
+        Some(RawQueryField::Structured(kind)) => Ok(SearchRequest {
+            query: kind,
+            filter: flat.filter,
+            limit: flat.limit,
+            need_exact_total: flat.need_exact_total,
+            need_facets: flat.need_facets,
+            enable_proximity_boost: flat.enable_proximity_boost,
+        }),
+        None => Err(
             "search body must include `\"q\": \"<query>\"` or `\"query\": { \"kind\": \"terms\"|\"phrase\"|\"infix\"|\"fuzzy\", ... }`"
                 .to_owned(),
         ),

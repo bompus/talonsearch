@@ -24,7 +24,8 @@ use zstd::dict::{DecoderDictionary, EncoderDictionary};
 
 pub const DOC_STORE_BLOCK_SIZE: usize = 16;
 const WAVE_TARGET_BYTES: usize = 256 * 1024 * 1024;
-const DOCID_MAGIC: u32 = 0x544C_4449;
+const DOCID_MAGIC: u32 = 0x544C_444A; // "TLDJ"
+const DOCID_FILE_HDR: usize = 32;
 const DOCSTORE_IDX_V2_MAGIC: u32 = 0x5444_5832; // "TDX2"
 const DOCID_HDR_BYTES: usize = 20;
 const DOCID_MODE_CONSECUTIVE: u8 = 0;
@@ -140,7 +141,6 @@ struct ChunkOutput {
     docstore_bytes: Vec<u8>,
     docstore_blocks: Vec<(u64, u32)>,
     tail_docs: Vec<DocInput>,
-    term_to_local: FxHashMap<String, u32>,
     local_terms: Vec<String>,
     postings: Vec<Vec<ChunkPosting>>,
     pos_arena: Vec<u32>,
@@ -168,24 +168,12 @@ impl TermSource<'_> {
     fn collect_sharded_terms(&self, num_shards: usize) -> Vec<FxHashSet<String>> {
         let mut shards: Vec<FxHashSet<String>> =
             (0..num_shards).map(|_| FxHashSet::default()).collect();
-        let mut insert = |term: &str| {
-            let h = (FxBuildHasher.hash_one(term) as usize) % num_shards;
-            if !shards[h].contains(term) {
-                shards[h].insert(term.to_owned());
-            }
-        };
-        match self {
-            Self::Chunks { chunks, .. } => {
-                for ch in *chunks {
-                    for term in &ch.local_terms {
-                        insert(term);
-                    }
-                }
-            }
-            Self::Spills { spills, .. } => {
-                for sp in *spills {
-                    for term in sp.term_index.keys() {
-                        insert(term);
+        if let Self::Spills { spills, .. } = self {
+            for sp in *spills {
+                for term in sp.term_index.keys() {
+                    let h = (FxBuildHasher.hash_one(term.as_str()) as usize) % num_shards;
+                    if !shards[h].contains(term) {
+                        shards[h].insert(term.clone());
                     }
                 }
             }
@@ -211,74 +199,42 @@ impl TermSource<'_> {
         pos_ranges_out.clear();
         pos_flat_out.clear();
 
-        match self {
-            Self::Chunks { chunks, offsets } => {
-                for (ci, ch) in chunks.iter().enumerate() {
-                    if let Some(&lid) = ch.term_to_local.get(term) {
-                        let base = offsets[ci];
-                        for p in &ch.postings[lid as usize] {
-                            let li = p.local_doc as usize;
-                            let qtf = pack_bm25f_tf(
-                                schema,
-                                u32::from(p.tf_title),
-                                u32::from(p.tf_code),
-                                u32::from(p.tf_body()),
-                                f32::from(ch.dl_title[li]),
-                                f32::from(ch.dl_code[li]),
-                                f32::from(ch.dl_body[li]),
-                                avgdl_t,
-                                avgdl_c,
-                                avgdl_b,
-                            );
-                            doc_ids_out.push(base + p.local_doc);
-                            packed_tfs_out.push(qtf);
-                            let dst_start = pos_flat_out.len() as u32;
-                            let plen = u32::from(p.pos_len);
-                            pos_flat_out.extend_from_slice(
-                                &ch.pos_arena[p.pos_start as usize..(p.pos_start + plen) as usize],
-                            );
-                            pos_ranges_out.push((dst_start, plen));
-                        }
-                    }
-                }
-            }
-            Self::Spills { spills, dl_t, dl_c, dl_b } => {
-                for sp in *spills {
-                    if let Some(&(off, cnt)) = sp.term_index.get(term) {
-                        let buf = &sp.mmap;
-                        let mut c = off as usize;
-                        for _ in 0..cnt {
-                            let gdoc = u32::from_le_bytes(buf[c..c + 4].try_into().unwrap());
-                            let tf_t = u16::from_le_bytes(buf[c + 4..c + 6].try_into().unwrap());
-                            let tf_c = u16::from_le_bytes(buf[c + 6..c + 8].try_into().unwrap());
-                            let tf_b = u16::from_le_bytes(buf[c + 8..c + 10].try_into().unwrap());
-                            let plen = u16::from_le_bytes(buf[c + 10..c + 12].try_into().unwrap())
-                                as usize;
-                            c += 12;
+        if let Self::Spills { spills, dl_t, dl_c, dl_b } = self {
+            for sp in *spills {
+                if let Some(&(off, cnt)) = sp.term_index.get(term) {
+                    let buf = &sp.mmap;
+                    let mut c = off as usize;
+                    for _ in 0..cnt {
+                        let gdoc = u32::from_le_bytes(buf[c..c + 4].try_into().unwrap());
+                        let tf_t = u16::from_le_bytes(buf[c + 4..c + 6].try_into().unwrap());
+                        let tf_c = u16::from_le_bytes(buf[c + 6..c + 8].try_into().unwrap());
+                        let tf_b = u16::from_le_bytes(buf[c + 8..c + 10].try_into().unwrap());
+                        let plen =
+                            u16::from_le_bytes(buf[c + 10..c + 12].try_into().unwrap()) as usize;
+                        c += 12;
 
-                            let gi = gdoc as usize;
-                            let qtf = pack_bm25f_tf(
-                                schema,
-                                u32::from(tf_t),
-                                u32::from(tf_c),
-                                u32::from(tf_b),
-                                f32::from(dl_t[gi]),
-                                f32::from(dl_c[gi]),
-                                f32::from(dl_b[gi]),
-                                avgdl_t,
-                                avgdl_c,
-                                avgdl_b,
-                            );
-                            doc_ids_out.push(gdoc);
-                            packed_tfs_out.push(qtf);
-                            let dst_start = pos_flat_out.len() as u32;
-                            for _ in 0..plen {
-                                pos_flat_out
-                                    .push(u32::from_le_bytes(buf[c..c + 4].try_into().unwrap()));
-                                c += 4;
-                            }
-                            pos_ranges_out.push((dst_start, plen as u32));
+                        let gi = gdoc as usize;
+                        let qtf = pack_bm25f_tf(
+                            schema,
+                            u32::from(tf_t),
+                            u32::from(tf_c),
+                            u32::from(tf_b),
+                            f32::from(dl_t[gi]),
+                            f32::from(dl_c[gi]),
+                            f32::from(dl_b[gi]),
+                            avgdl_t,
+                            avgdl_c,
+                            avgdl_b,
+                        );
+                        doc_ids_out.push(gdoc);
+                        packed_tfs_out.push(qtf);
+                        let dst_start = pos_flat_out.len() as u32;
+                        for _ in 0..plen {
+                            pos_flat_out
+                                .push(u32::from_le_bytes(buf[c..c + 4].try_into().unwrap()));
+                            c += 4;
                         }
+                        pos_ranges_out.push((dst_start, plen as u32));
                     }
                 }
             }
@@ -288,6 +244,10 @@ impl TermSource<'_> {
 
 struct DocIdBlockWriter {
     doc_count: u32,
+    min_ext_id: u64,
+    max_ext_id: u64,
+    prev_ext_id: Option<u64>,
+    monotonic: bool,
     headers: Vec<[u8; DOCID_HDR_BYTES]>,
     payload: Vec<u8>,
     tail: Vec<u64>,
@@ -298,6 +258,10 @@ impl DocIdBlockWriter {
     fn new() -> Self {
         Self {
             doc_count: 0,
+            min_ext_id: u64::MAX,
+            max_ext_id: 0,
+            prev_ext_id: None,
+            monotonic: true,
             headers: Vec::with_capacity(2048),
             payload: Vec::new(),
             tail: Vec::with_capacity(BLOCK_LEN),
@@ -307,6 +271,12 @@ impl DocIdBlockWriter {
 
     fn push_slice(&mut self, ids: &[u64]) {
         for &id in ids {
+            self.min_ext_id = self.min_ext_id.min(id);
+            self.max_ext_id = self.max_ext_id.max(id);
+            if self.prev_ext_id.is_some_and(|prev| id <= prev) {
+                self.monotonic = false;
+            }
+            self.prev_ext_id = Some(id);
             self.tail.push(id);
             self.doc_count += 1;
             if self.tail.len() == BLOCK_LEN {
@@ -373,6 +343,9 @@ impl DocIdBlockWriter {
         w.write_all(&DOCID_MAGIC.to_le_bytes())?;
         w.write_all(&self.doc_count.to_le_bytes())?;
         w.write_all(&(self.headers.len() as u32).to_le_bytes())?;
+        w.write_all(&self.min_ext_id.to_le_bytes())?;
+        w.write_all(&self.max_ext_id.to_le_bytes())?;
+        w.write_all(&[u8::from(self.monotonic), 0, 0, 0])?;
         for h in &self.headers {
             w.write_all(h)?;
         }
@@ -989,16 +962,6 @@ fn encode_final_sharded(
 
                         let df = doc_ids_buf.len() as u32;
                         let term_idf = idf(total_docs, df);
-                        if df == 1 && pos_ranges_buf[0].1 == 1 {
-                            let d = doc_ids_buf[0];
-                            let qtf = packed_tfs_buf[0];
-                            let pos0 = pos_flat_buf[pos_ranges_buf[0].0 as usize];
-                            let sc = bm25f_score_from_qtf(term_idf, qtf);
-                            local_metas
-                                .push((term.to_owned(), TermMeta::new_pulsed(d, qtf, pos0, sc)));
-                            continue;
-                        }
-
                         let p_off = local_postings.len() as u64;
                         let pos_off = local_positions.len() as u64;
                         let (block_count, max_score) = encode_posting_list_flat(
@@ -1369,7 +1332,6 @@ fn process_chunk_jsonl(
         docstore_bytes,
         docstore_blocks,
         tail_docs,
-        term_to_local,
         local_terms,
         postings,
         pos_arena,
@@ -1803,63 +1765,16 @@ impl MmapSegment {
         let _ = positions_mmap.advise(Advice::Random);
         let _ = docstore_mmap.advise(Advice::Random);
 
-        if docids_mmap.len() < 12
+        if docids_mmap.len() < DOCID_FILE_HDR
             || u32::from_le_bytes(docids_mmap[0..4].try_into().unwrap()) != DOCID_MAGIC
         {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "bad docids.bin magic"));
         }
         let docids_num_blocks = u32::from_le_bytes(docids_mmap[8..12].try_into().unwrap()) as usize;
-        let docids_payload_start = 12 + docids_num_blocks * DOCID_HDR_BYTES;
-
-        // Compute external ID bounds & monotonicity once from docids.bin.
-        let mut min_ext_id = u64::MAX;
-        let mut max_ext_id = 0u64;
-        let mut docids_monotonic = true;
-        let mut prev_blk_max: Option<u64> = None;
-        for blk in 0..docids_num_blocks {
-            let hoff = 12 + blk * DOCID_HDR_BYTES;
-            let first_id = u64::from_le_bytes(docids_mmap[hoff..hoff + 8].try_into().unwrap());
-            let mode = docids_mmap[hoff + 16];
-            let cnt = usize::from(docids_mmap[hoff + 18]);
-            if cnt == 0 {
-                continue;
-            }
-            let (blk_min, blk_max) = if mode == DOCID_MODE_CONSECUTIVE {
-                (first_id, first_id.wrapping_add(cnt as u64 - 1))
-            } else {
-                let payload_off =
-                    u64::from_le_bytes(docids_mmap[hoff + 8..hoff + 16].try_into().unwrap())
-                        as usize;
-                let base = docids_payload_start + payload_off;
-                if mode == DOCID_MODE_RAW_U64 {
-                    let mut bmin = u64::MAX;
-                    let mut bmax = 0u64;
-                    let mut prev = 0u64;
-                    for slot in 0..cnt {
-                        let p = base + slot * 8;
-                        let id = u64::from_le_bytes(docids_mmap[p..p + 8].try_into().unwrap());
-                        if slot > 0 && id <= prev {
-                            docids_monotonic = false;
-                        }
-                        prev = id;
-                        bmin = bmin.min(id);
-                        bmax = bmax.max(id);
-                    }
-                    (bmin, bmax)
-                } else {
-                    let bits = docids_mmap[hoff + 17];
-                    let mut rel = [0u32; BLOCK_LEN];
-                    BitPacker4x::new().decompress_sorted(0, &docids_mmap[base..], &mut rel, bits);
-                    (first_id + u64::from(rel[0]), first_id + u64::from(rel[cnt - 1]))
-                }
-            };
-            if prev_blk_max.is_some_and(|pm| blk_min <= pm) {
-                docids_monotonic = false;
-            }
-            prev_blk_max = Some(blk_max);
-            min_ext_id = min_ext_id.min(blk_min);
-            max_ext_id = max_ext_id.max(blk_max);
-        }
+        let docids_payload_start = DOCID_FILE_HDR + docids_num_blocks * DOCID_HDR_BYTES;
+        let min_ext_id = u64::from_le_bytes(docids_mmap[12..20].try_into().unwrap());
+        let max_ext_id = u64::from_le_bytes(docids_mmap[20..28].try_into().unwrap());
+        let docids_monotonic = docids_mmap[28] != 0;
 
         let dict = TermDict::deserialize_zstd(&fs::read(index_dir.join("dict.zst"))?)?;
         // Keep an open fd to `infix.zst` so live readers survive compaction unlinking the old dir.
@@ -1949,7 +1864,7 @@ impl MmapSegment {
     pub fn external_id(&self, internal_doc: u32) -> u64 {
         let blk = (internal_doc as usize) / BLOCK_LEN;
         let slot = (internal_doc as usize) % BLOCK_LEN;
-        let hoff = 12 + blk * DOCID_HDR_BYTES;
+        let hoff = DOCID_FILE_HDR + blk * DOCID_HDR_BYTES;
         let first_id = u64::from_le_bytes(self.docids_mmap[hoff..hoff + 8].try_into().unwrap());
         let mode = self.docids_mmap[hoff + 16];
         if mode == DOCID_MODE_CONSECUTIVE {
@@ -1969,7 +1884,7 @@ impl MmapSegment {
     }
 
     fn find_in_docid_block(&self, blk: usize, ext_id: u64) -> Option<u32> {
-        let hoff = 12 + blk * DOCID_HDR_BYTES;
+        let hoff = DOCID_FILE_HDR + blk * DOCID_HDR_BYTES;
         let first_id = u64::from_le_bytes(self.docids_mmap[hoff..hoff + 8].try_into().unwrap());
         let mode = self.docids_mmap[hoff + 16];
         let cnt = usize::from(self.docids_mmap[hoff + 18]);
@@ -2016,7 +1931,7 @@ impl MmapSegment {
             let mut hi = self.docids_num_blocks;
             while lo < hi {
                 let mid = lo + ((hi - lo) >> 1);
-                let hoff = 12 + mid * DOCID_HDR_BYTES;
+                let hoff = DOCID_FILE_HDR + mid * DOCID_HDR_BYTES;
                 let first_id =
                     u64::from_le_bytes(self.docids_mmap[hoff..hoff + 8].try_into().unwrap());
                 if first_id <= ext_id {

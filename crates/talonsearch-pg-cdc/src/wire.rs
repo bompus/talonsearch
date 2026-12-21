@@ -306,14 +306,11 @@ fn pbkdf2_hmac_sha256(password: &[u8], salt: &[u8], iterations: u32) -> [u8; 32]
     acc
 }
 
-fn generate_client_nonce() -> String {
-    let t = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
-    let pid = std::process::id();
-    let mut h = Sha256::new();
-    h.update(t.to_le_bytes());
-    h.update(pid.to_le_bytes());
-    let digest = h.finalize();
-    B64.encode(&digest[..18])
+fn generate_client_nonce() -> io::Result<String> {
+    let mut raw = [0u8; 18];
+    getrandom::fill(&mut raw)
+        .map_err(|e| io::Error::other(format!("OS CSPRNG failed for SCRAM nonce: {e}")))?;
+    Ok(B64.encode(raw))
 }
 
 fn scram_sha256_auth(stream: &mut PgStream, password: &str, mechanisms: &[u8]) -> io::Result<()> {
@@ -325,7 +322,7 @@ fn scram_sha256_auth(stream: &mut PgStream, password: &str, mechanisms: &[u8]) -
         ));
     }
 
-    let c_nonce = generate_client_nonce();
+    let c_nonce = generate_client_nonce()?;
     let client_first_bare = format!("n=,r={c_nonce}");
     let client_first_msg = format!("n,,{client_first_bare}");
 

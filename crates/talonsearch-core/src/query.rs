@@ -942,9 +942,9 @@ fn resolve_fuzzy_tids(
             }
         }
         let has_digit = bytes.iter().any(u8::is_ascii_digit);
-        for c in b'a'..=b'z' {
+        let mut probe_char = |c: u8| {
             if c == bytes[0] {
-                continue;
+                return;
             }
             probe.clear();
             probe.push(c);
@@ -958,24 +958,13 @@ fn resolve_fuzzy_tids(
             if let Some(sid) = infix.surfaces.lookup(&probe) {
                 tids.push(infix.surface_term_id(sid));
             }
+        };
+        for c in b'a'..=b'z' {
+            probe_char(c);
         }
         if has_digit {
             for c in b'0'..=b'9' {
-                if c == bytes[0] {
-                    continue;
-                }
-                probe.clear();
-                probe.push(c);
-                probe.extend_from_slice(&bytes[1..]);
-                if let Some(sid) = infix.surfaces.lookup(&probe) {
-                    tids.push(infix.surface_term_id(sid));
-                }
-                probe.clear();
-                probe.push(c);
-                probe.extend_from_slice(bytes);
-                if let Some(sid) = infix.surfaces.lookup(&probe) {
-                    tids.push(infix.surface_term_id(sid));
-                }
+                probe_char(c);
             }
         }
     } else {
@@ -1050,8 +1039,6 @@ fn search_l1_metas(
                 collect_limit,
                 &mut facet_bm_out,
             )
-        } else if metas.len() == 2 {
-            search_or_bmw_2(seg, bp, metas[0], metas[1], filter_bm, tombstones, collect_limit)
         } else {
             search_or_bmw(seg, bp, metas, filter_bm, tombstones, collect_limit)
         }
@@ -1082,113 +1069,71 @@ fn search_l1_metas(
             .collect();
         if !by_doc.is_empty() {
             by_doc.sort_unstable_by_key(|&(doc_id, _)| doc_id);
-            if metas.len() == 2 {
-                // Zero-heap-cursor fast path for 2-term queries (`family | leave`).
-                let (m0, m1) = if metas[0].df <= metas[1].df {
-                    (metas[0], metas[1])
-                } else {
-                    (metas[1], metas[0])
-                };
-                let mut c0 = PostingCursor::new(&seg.postings_mmap, m0, seg.meta.doc_count);
-                let mut c1 = PostingCursor::new(&seg.postings_mmap, m1, seg.meta.doc_count);
-                let mut p0 = DecodedPosBlock::default();
-                let mut p1 = DecodedPosBlock::default();
-                let mut s0 = Vec::with_capacity(8);
-                let mut s1 = Vec::with_capacity(8);
-                for (doc_id, sd_idx) in by_doc {
-                    if c0.advance_to(bp, doc_id) != doc_id || c1.advance_to(bp, doc_id) != doc_id {
-                        continue;
-                    }
-                    let q0 = c0.current_packed_tf(bp);
-                    let q1 = c1.current_packed_tf(bp);
-                    let both_title = (q0 & q1 & 2) != 0;
-                    let both_tc = (q0 & q1 & 1) != 0;
-                    if kth_base > 0.0 {
-                        let max_w = if both_title {
-                            3.0
-                        } else if both_tc {
-                            2.0
-                        } else {
-                            1.0
-                        };
-                        if scored_docs[sd_idx].score + 0.85 * idf_sum * max_w < kth_base {
-                            continue;
-                        }
-                    }
-                    let allowed_fields = u8::from(both_title) | (u8::from(both_tc) << 1) | 0b100;
-                    c0.current_positions(bp, &seg.positions_mmap, &mut p0, &mut s0);
-                    c1.current_positions(bp, &seg.positions_mmap, &mut p1, &mut s1);
-                    if let Some(wf) = best_weighted_proximity_masked(
-                        &[s0.as_slice(), s1.as_slice()],
-                        allowed_fields,
-                    ) {
-                        scored_docs[sd_idx].score += 0.85 * idf_sum * wf;
+            let mut df_order = [0usize; 16];
+            for (i, slot) in df_order.iter_mut().enumerate().take(metas.len()) {
+                *slot = i;
+            }
+            df_order[..metas.len()].sort_unstable_by_key(|&i| metas[i].df);
+            let mut cursors: Vec<PostingCursor<'_>> = metas
+                .iter()
+                .map(|&m| PostingCursor::new(&seg.postings_mmap, m, seg.meta.doc_count))
+                .collect();
+            let mut pos_caches: Vec<DecodedPosBlock> =
+                (0..metas.len()).map(|_| DecodedPosBlock::default()).collect();
+            let mut pos_scratch: Vec<Vec<u32>> =
+                (0..metas.len()).map(|_| Vec::with_capacity(8)).collect();
+
+            for (doc_id, sd_idx) in by_doc {
+                let mut all_have = true;
+                for &i in &df_order[..metas.len()] {
+                    if cursors[i].advance_to(bp, doc_id) != doc_id {
+                        all_have = false;
+                        break;
                     }
                 }
-            } else {
-                let mut df_order: Vec<usize> = (0..metas.len()).collect();
-                df_order.sort_unstable_by_key(|&i| metas[i].df);
-                let mut cursors: Vec<PostingCursor<'_>> = metas
-                    .iter()
-                    .map(|&m| PostingCursor::new(&seg.postings_mmap, m, seg.meta.doc_count))
-                    .collect();
-                let mut pos_caches: Vec<DecodedPosBlock> =
-                    (0..metas.len()).map(|_| DecodedPosBlock::default()).collect();
-                let mut pos_scratch: Vec<Vec<u32>> =
-                    (0..metas.len()).map(|_| Vec::with_capacity(8)).collect();
-
-                for (doc_id, sd_idx) in by_doc {
-                    let mut all_have = true;
-                    for &i in &df_order {
-                        if cursors[i].advance_to(bp, doc_id) != doc_id {
-                            all_have = false;
-                            break;
-                        }
+                if !all_have {
+                    continue;
+                }
+                let mut all_title = true;
+                let mut all_tc = true;
+                for c in &mut cursors {
+                    let qtf = c.current_packed_tf(bp);
+                    if (qtf & 2) == 0 {
+                        all_title = false;
                     }
-                    if !all_have {
+                    if (qtf & 1) == 0 {
+                        all_tc = false;
+                    }
+                }
+                if kth_base > 0.0 {
+                    let max_w = if all_title {
+                        3.0
+                    } else if all_tc {
+                        2.0
+                    } else {
+                        1.0
+                    };
+                    if scored_docs[sd_idx].score + 0.85 * idf_sum * max_w < kth_base {
                         continue;
                     }
-                    let mut all_title = true;
-                    let mut all_tc = true;
-                    for c in &mut cursors {
-                        let qtf = c.current_packed_tf(bp);
-                        if (qtf & 2) == 0 {
-                            all_title = false;
-                        }
-                        if (qtf & 1) == 0 {
-                            all_tc = false;
-                        }
-                    }
-                    if kth_base > 0.0 {
-                        let max_w = if all_title {
-                            3.0
-                        } else if all_tc {
-                            2.0
-                        } else {
-                            1.0
-                        };
-                        if scored_docs[sd_idx].score + 0.85 * idf_sum * max_w < kth_base {
-                            continue;
-                        }
-                    }
-                    let allowed_fields = u8::from(all_title) | (u8::from(all_tc) << 1) | 0b100;
-                    for i in 0..metas.len() {
-                        cursors[i].current_positions(
-                            bp,
-                            &seg.positions_mmap,
-                            &mut pos_caches[i],
-                            &mut pos_scratch[i],
-                        );
-                    }
-                    let mut slices = [&[][..]; 16];
-                    for i in 0..metas.len() {
-                        slices[i] = pos_scratch[i].as_slice();
-                    }
-                    if let Some(weighted_factor) =
-                        best_weighted_proximity_masked(&slices[..metas.len()], allowed_fields)
-                    {
-                        scored_docs[sd_idx].score += 0.85 * idf_sum * weighted_factor;
-                    }
+                }
+                let allowed_fields = u8::from(all_title) | (u8::from(all_tc) << 1) | 0b100;
+                for i in 0..metas.len() {
+                    cursors[i].current_positions(
+                        bp,
+                        &seg.positions_mmap,
+                        &mut pos_caches[i],
+                        &mut pos_scratch[i],
+                    );
+                }
+                let mut slices = [&[][..]; 16];
+                for i in 0..metas.len() {
+                    slices[i] = pos_scratch[i].as_slice();
+                }
+                if let Some(weighted_factor) =
+                    best_weighted_proximity_masked(&slices[..metas.len()], allowed_fields)
+                {
+                    scored_docs[sd_idx].score += 0.85 * idf_sum * weighted_factor;
                 }
             }
             scored_docs
@@ -1368,33 +1313,11 @@ fn search_single_term(
 
             let cnt = hdr.count();
             decode_block_docs(bp, &hdr, payload, &mut docs_buf);
-            // Branchless two-pointer merge over `fbm.range(first_doc..=last_doc)` vs sorted `docs_buf`
-            // — zero per-doc Roaring container binary searches!
-            if non_competitive && field_mask == FieldMask::All {
-                let mut p = 0usize;
-                for fd in fbm.range(hdr.first_doc..=hdr.last_doc) {
-                    while p < cnt && docs_buf[p] < fd {
-                        p += 1;
-                    }
-                    if p >= cnt {
-                        break;
-                    }
-                    if docs_buf[p] == fd {
-                        if !has_tombstones || !tombstones.contains(fd) {
-                            if count_each {
-                                matched_count += 1;
-                            }
-                            if let Some(ref mut acc) = facet_acc {
-                                acc.insert(fd);
-                            }
-                        }
-                        p += 1;
-                    }
-                }
-                continue;
+            let need_score = !(non_competitive && field_mask == FieldMask::All);
+            if need_score {
+                decode_block_tfs(bp, &hdr, payload, &mut tfs_buf);
             }
-
-            decode_block_tfs(bp, &hdr, payload, &mut tfs_buf);
+            // Branchless two-pointer merge over `fbm.range(first_doc..=last_doc)` vs sorted `docs_buf`.
             let mut p = 0usize;
             for fd in fbm.range(hdr.first_doc..=hdr.last_doc) {
                 while p < cnt && docs_buf[p] < fd {
@@ -1404,9 +1327,12 @@ fn search_single_term(
                     break;
                 }
                 if docs_buf[p] == fd {
-                    let qtf = tfs_buf[p];
+                    let slot = p;
                     p += 1;
-                    if field_mask == FieldMask::TitleAndCode && (qtf & 1) == 0 {
+                    if need_score
+                        && field_mask == FieldMask::TitleAndCode
+                        && (tfs_buf[slot] & 1) == 0
+                    {
                         continue;
                     }
                     if has_tombstones && tombstones.contains(fd) {
@@ -1418,15 +1344,17 @@ fn search_single_term(
                     if let Some(ref mut acc) = facet_acc {
                         acc.insert(fd);
                     }
-                    push_top_k(
-                        &mut heap,
-                        &mut threshold,
-                        limit,
-                        fd,
-                        bm25f_score_from_qtf(term_idf, qtf),
-                        None,
-                        true,
-                    );
+                    if need_score {
+                        push_top_k(
+                            &mut heap,
+                            &mut threshold,
+                            limit,
+                            fd,
+                            bm25f_score_from_qtf(term_idf, tfs_buf[slot]),
+                            None,
+                            true,
+                        );
+                    }
                 }
             }
             continue;
@@ -1434,26 +1362,13 @@ fn search_single_term(
 
         let cnt = hdr.count();
         decode_block_docs(bp, &hdr, payload, &mut docs_buf);
-        if non_competitive && field_mask == FieldMask::All {
-            for &d in &docs_buf[..cnt] {
-                if has_tombstones && tombstones.contains(d) {
-                    continue;
-                }
-                if count_each {
-                    matched_count += 1;
-                }
-                if let Some(ref mut fbm) = facet_acc {
-                    fbm.insert(d);
-                }
-            }
-            continue;
+        let need_score = !(non_competitive && field_mask == FieldMask::All);
+        if need_score {
+            decode_block_tfs(bp, &hdr, payload, &mut tfs_buf);
         }
-
-        decode_block_tfs(bp, &hdr, payload, &mut tfs_buf);
         for i in 0..cnt {
             let d = docs_buf[i];
-            let qtf = tfs_buf[i];
-            if field_mask == FieldMask::TitleAndCode && (qtf & 1) == 0 {
+            if need_score && field_mask == FieldMask::TitleAndCode && (tfs_buf[i] & 1) == 0 {
                 continue;
             }
             if has_tombstones && tombstones.contains(d) {
@@ -1465,15 +1380,17 @@ fn search_single_term(
             if let Some(ref mut fbm) = facet_acc {
                 fbm.insert(d);
             }
-            push_top_k(
-                &mut heap,
-                &mut threshold,
-                limit,
-                d,
-                bm25f_score_from_qtf(term_idf, qtf),
-                None,
-                true,
-            );
+            if need_score {
+                push_top_k(
+                    &mut heap,
+                    &mut threshold,
+                    limit,
+                    d,
+                    bm25f_score_from_qtf(term_idf, tfs_buf[i]),
+                    None,
+                    true,
+                );
+            }
         }
     }
 
@@ -1482,90 +1399,6 @@ fn search_single_term(
     }
 
     (drain_heap_sorted(heap), matched_count)
-}
-
-/// Zero-allocation stack-cursor Block-Max WAND for the common 2-term OR (`family | leave`).
-fn search_or_bmw_2(
-    seg: &MmapSegment,
-    bp: BitPacker4x,
-    m0: TermMeta,
-    m1: TermMeta,
-    filter_bm: Option<&RoaringBitmap>,
-    tombstones: &RoaringBitmap,
-    limit: usize,
-) -> (Vec<ScoredDoc>, u64) {
-    let has_tombstones = !tombstones.is_empty();
-    let mut c0 = PostingCursor::new(&seg.postings_mmap, m0, seg.meta.doc_count);
-    let mut c1 = PostingCursor::new(&seg.postings_mmap, m1, seg.meta.doc_count);
-    let mut heap: BinaryHeap<ScoredDoc> = BinaryHeap::with_capacity(limit + 1);
-    let mut threshold = 0.0f32;
-    let mut eval_count = 0u64;
-
-    loop {
-        let d0 = c0.current_doc();
-        let d1 = c1.current_doc();
-        if d0 == u32::MAX && d1 == u32::MAX {
-            break;
-        }
-        let (a, b) = if d0 <= d1 { (&mut c0, &mut c1) } else { (&mut c1, &mut c0) };
-        let da = a.current_doc();
-        let db = b.current_doc();
-
-        if da == db {
-            let max_pair = a.term_max_score + b.term_max_score;
-            if heap.len() == limit && max_pair <= threshold {
-                break;
-            }
-            let (bm_a, end_a) = a.shallow_seek_block_max(da);
-            let (bm_b, end_b) = b.shallow_seek_block_max(da);
-            if heap.len() == limit && bm_a + bm_b <= threshold {
-                let target = end_a.min(end_b).saturating_add(1).max(da.saturating_add(1));
-                a.advance_to(bp, target);
-                b.advance_to(bp, target);
-                continue;
-            }
-            let passes = filter_bm.is_none_or(|bm| bm.contains(da))
-                && (!has_tombstones || !tombstones.contains(da));
-            if passes {
-                let sc = a.current_score(bp) + b.current_score(bp);
-                eval_count += 1;
-                push_top_k(&mut heap, &mut threshold, limit, da, sc, None, true);
-            }
-            a.next_doc(bp);
-            b.next_doc(bp);
-        } else if heap.len() < limit || a.term_max_score > threshold {
-            let (bm_a, end_a) = a.shallow_seek_block_max(da);
-            if heap.len() == limit && bm_a <= threshold {
-                let target = end_a.saturating_add(1).min(db).max(da.saturating_add(1));
-                a.advance_to(bp, target);
-                continue;
-            }
-            let passes = filter_bm.is_none_or(|bm| bm.contains(da))
-                && (!has_tombstones || !tombstones.contains(da));
-            if passes {
-                let sc = a.current_score(bp);
-                eval_count += 1;
-                push_top_k(&mut heap, &mut threshold, limit, da, sc, None, false);
-            }
-            a.next_doc(bp);
-        } else {
-            // `a` alone cannot beat `threshold`: must match `b` (pivot is `db`)!
-            if db == u32::MAX || a.term_max_score + b.term_max_score <= threshold {
-                break;
-            }
-            let (bm_a, end_a) = a.shallow_seek_block_max(db);
-            let (bm_b, end_b) = b.shallow_seek_block_max(db);
-            if bm_a + bm_b <= threshold {
-                let target = end_a.min(end_b).saturating_add(1).max(db.saturating_add(1));
-                a.advance_to(bp, target);
-                b.advance_to(bp, target);
-                continue;
-            }
-            a.advance_to(bp, db);
-        }
-    }
-
-    (drain_heap_sorted(heap), eval_count)
 }
 
 fn search_or_bmw(

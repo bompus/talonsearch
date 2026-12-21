@@ -195,14 +195,9 @@ impl TalonEngine {
     }
 
     fn read_manifest(root_dir: &Path) -> std::io::Result<(u64, PathBuf)> {
-        let manifest_path = root_dir.join("manifest.json");
-        if manifest_path.exists() {
-            let m: EngineManifest = serde_json::from_slice(&fs::read(&manifest_path)?)
-                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-            Ok((m.generation, root_dir.join(m.active_segment)))
-        } else {
-            Ok((0, root_dir.to_path_buf()))
-        }
+        let m: EngineManifest = serde_json::from_slice(&fs::read(root_dir.join("manifest.json"))?)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        Ok((m.generation, root_dir.join(m.active_segment)))
     }
 
     fn write_manifest_atomic(root_dir: &Path, manifest: &EngineManifest) -> std::io::Result<()> {
@@ -297,46 +292,12 @@ impl TalonEngine {
                 cur.segment.meta.avgdl_code,
                 cur.segment.meta.avgdl_body,
             ) {
-                let mut added: Vec<u32> = Vec::new();
-                for id in ts_ids {
-                    if let Some(internal) = cur.segment.find_internal_id_by_ext_id(id) {
-                        if !cur.tombstones.contains(internal) {
-                            added.push(internal);
-                        }
-                    }
-                }
-                let next_ts = if added.is_empty() {
-                    Arc::clone(&cur.tombstones)
-                } else {
-                    let mut bm = (*cur.tombstones).clone();
-                    for internal in added {
-                        bm.insert(internal);
-                    }
-                    Arc::new(bm)
-                };
-                self.snap.store(Arc::new(EngineSnapshot {
-                    generation: cur.generation,
-                    wal_offset: new_off,
-                    segment_dir: cur.segment_dir.clone(),
-                    segment: Arc::clone(&cur.segment),
-                    l0: Arc::clone(&cur.l0),
-                    tombstones: next_ts,
-                }));
+                self.store_wal_snapshot(&cur, new_off, &ts_ids);
             }
         }
     }
 
-    fn ensure_writable(&self) -> std::io::Result<()> {
-        if self.shm_reader.is_some() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
-                "cannot write to a read_only_live TalonEngine handle; send writes to the writer/daemon",
-            ));
-        }
-        Ok(())
-    }
-
-    fn publish_wal_mutation(&self, cur: &EngineSnapshot, new_off: u64, tombstone_ids: &[u64]) {
+    fn store_wal_snapshot(&self, cur: &EngineSnapshot, new_off: u64, tombstone_ids: &[u64]) {
         let mut added: Vec<u32> = Vec::new();
         for &id in tombstone_ids {
             if let Some(internal) = cur.segment.find_internal_id_by_ext_id(id) {
@@ -362,6 +323,20 @@ impl TalonEngine {
             l0: Arc::clone(&cur.l0),
             tombstones: next_ts,
         }));
+    }
+
+    fn ensure_writable(&self) -> std::io::Result<()> {
+        if self.shm_reader.is_some() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "cannot write to a read_only_live TalonEngine handle; send writes to the writer/daemon",
+            ));
+        }
+        Ok(())
+    }
+
+    fn publish_wal_mutation(&self, cur: &EngineSnapshot, new_off: u64, tombstone_ids: &[u64]) {
+        self.store_wal_snapshot(cur, new_off, tombstone_ids);
         if let Some(ref shm) = self.shm_writer {
             shm.publish_wal_offset(new_off);
         }

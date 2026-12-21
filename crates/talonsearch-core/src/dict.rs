@@ -110,11 +110,20 @@ impl FrontCodedStrings {
             return;
         }
 
+        // Single linear pass: compute per-block `(min_len, max_len)` and exact `[lo, hi)` block
+        // spans per first byte (`first_byte_blocks`) without 512 binary searches.
+        let mut first_ge = [nb as u32; 256];
+        let mut next_byte = 0usize;
         for blk in 0..nb {
             let base_id = blk * FC_BLOCK;
             let blk_cnt = (self.count as usize - base_id).min(FC_BLOCK);
             let mut c = self.block_offsets[blk] as usize;
             let len0 = read_varint(&self.data, &mut c) as usize;
+            let fb = if len0 > 0 { self.data[c] as usize } else { 0 };
+            while next_byte <= fb {
+                first_ge[next_byte] = blk as u32;
+                next_byte += 1;
+            }
             let mut min_l = len0.min(255) as u8;
             let mut max_l = len0.min(255) as u8;
             c += len0;
@@ -122,49 +131,17 @@ impl FrontCodedStrings {
                 let shared = read_varint(&self.data, &mut c) as usize;
                 let slen = read_varint(&self.data, &mut c) as usize;
                 let full_len = (shared + slen).min(255) as u8;
-                if full_len < min_l {
-                    min_l = full_len;
-                }
-                if full_len > max_l {
-                    max_l = full_len;
-                }
+                min_l = min_l.min(full_len);
+                max_l = max_l.max(full_len);
                 c += slen;
             }
             self.block_min_len.push(min_l);
             self.block_max_len.push(max_l);
         }
-
-        // Compute exact `[lo, hi)` block span that may contain keys starting with each byte `b`.
         for b in 0..=255usize {
-            let target_lo = [b as u8];
-            let mut lo = 0usize;
-            let mut hi = nb;
-            while lo < hi {
-                let mid = lo + ((hi - lo) >> 1);
-                if self.first_key(mid) < &target_lo[..] {
-                    lo = mid + 1;
-                } else {
-                    hi = mid;
-                }
-            }
-            let start_blk = lo.saturating_sub(1);
-            let end_blk = if b == 255 {
-                nb
-            } else {
-                let target_hi = [(b + 1) as u8];
-                let mut lo2 = start_blk;
-                let mut hi2 = nb;
-                while lo2 < hi2 {
-                    let mid = lo2 + ((hi2 - lo2) >> 1);
-                    if self.first_key(mid) < &target_hi[..] {
-                        lo2 = mid + 1;
-                    } else {
-                        hi2 = mid;
-                    }
-                }
-                lo2
-            };
-            self.first_byte_blocks[b] = (start_blk as u32, end_blk as u32);
+            let start_blk = first_ge[b].saturating_sub(1);
+            let end_blk = if b == 255 { nb as u32 } else { first_ge[b + 1] };
+            self.first_byte_blocks[b] = (start_blk, end_blk);
         }
     }
 
@@ -243,7 +220,6 @@ impl FrontCodedStrings {
         if lo >= hi {
             return None;
         }
-        let range_lo = lo;
         while lo < hi {
             let mid = lo + ((hi - lo) >> 1);
             match self.first_key(mid).cmp(key) {
@@ -252,16 +228,8 @@ impl FrontCodedStrings {
                 Ordering::Greater => hi = mid,
             }
         }
-        if lo == range_lo {
-            if lo == 0 {
-                return None;
-            }
-            let blk = lo - 1;
-            let klen = key.len().min(255) as u8;
-            if klen < self.block_min_len[blk] || klen > self.block_max_len[blk] {
-                return None;
-            }
-            return self.lookup_in_block(blk, key);
+        if lo == 0 {
+            return None;
         }
         let blk = lo - 1;
         let klen = key.len().min(255) as u8;
@@ -326,28 +294,6 @@ impl FrontCodedStrings {
             }
         }
         None
-    }
-
-    #[inline]
-    pub fn get_into<'a>(&self, id: u32, buf: &'a mut Vec<u8>) -> &'a str {
-        let blk = (id as usize) / FC_BLOCK;
-        let target_slot = (id as usize) % FC_BLOCK;
-        let mut c = self.block_offsets[blk] as usize;
-        let len0 = read_varint(&self.data, &mut c) as usize;
-        buf.clear();
-        buf.extend_from_slice(&self.data[c..c + len0]);
-        c += len0;
-        for _ in 1..=target_slot {
-            let shared = read_varint(&self.data, &mut c) as usize;
-            let slen = read_varint(&self.data, &mut c) as usize;
-            buf.truncate(shared);
-            buf.extend_from_slice(&self.data[c..c + slen]);
-            c += slen;
-        }
-        #[expect(unsafe_code, reason = "front-coded dictionary stores only valid UTF-8 terms")]
-        unsafe {
-            std::str::from_utf8_unchecked(buf.as_slice())
-        }
     }
 
     pub fn decode_block(&self, blk: usize, out_bytes: &mut Vec<u8>, out_offsets: &mut Vec<u32>) {
@@ -665,11 +611,6 @@ impl TermDict {
     #[inline]
     pub fn num_terms(&self) -> usize {
         self.term_metas.len()
-    }
-
-    #[inline]
-    pub fn term_str_into<'a>(&self, tid: u32, buf: &'a mut Vec<u8>) -> &'a str {
-        self.terms.get_into(tid, buf)
     }
 
     #[inline]
