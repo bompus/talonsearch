@@ -146,6 +146,9 @@ function databaseSuite(label: string, start: (dir: string) => Promise<Sql>, stop
         password_hash text)`);
       db.exec(`CREATE TABLE makers (id int PRIMARY KEY, title varchar(100))`);
       db.exec(`CREATE TABLE notes (id int PRIMARY KEY, title varchar(100), maker_id int)`);
+      db.exec(
+        `CREATE TABLE notes_big (id int PRIMARY KEY, title varchar(100), intro text, body ${pg ? "text" : "mediumtext"}, deleted_at timestamp NULL)`,
+      );
       db.exec(`INSERT INTO products VALUES
         ('${uuid(1)}', 'Enamel Mug', 'Camping', 'Holds 350 ml', 7, 'active', 12.5, '{"colour":"red"}', ${pg ? "true" : "1"}, '2026-03-01 09:00:00', NULL, 'secret'),
         ('${uuid(2)}', 'Old Mug', NULL, NULL, 7, 'active', 1, NULL, NULL, NULL, '2026-01-01 00:00:00', 'secret'),
@@ -162,7 +165,7 @@ function databaseSuite(label: string, start: (dir: string) => Promise<Sql>, stop
       const dir = project(`src-${label}`);
       const env = { DATABASE_URL: db.url };
       const drafted = run(dir, ["init"], env);
-      expect(drafted.json.indexes.toSorted()).toEqual(["makers", "notes", "products"]);
+      expect(drafted.json.indexes.toSorted()).toEqual(["makers", "notes", "notes_big", "products"]);
       expect(drafted.err).toContain("password_hash");
       const file = path.join(dir, "talonsearch.json");
       const config = JSON.parse(fs.readFileSync(file, "utf8"));
@@ -179,6 +182,7 @@ function databaseSuite(label: string, start: (dir: string) => Promise<Sql>, stop
       config.http = `127.0.0.1:${port}`;
       config.indexes.products.stored = ["price", "attrs", "in_stock", "summary", "description"];
       delete config.indexes.notes;
+      config.indexes.notes_big.fields.body = ["intro", "body"];
       config.indexes.notes_by_maker = {
         fields: { body: "maker" },
         source: {
@@ -204,6 +208,7 @@ function databaseSuite(label: string, start: (dir: string) => Promise<Sql>, stop
 
       expect(run(dir, ["sync"], env).json.indexes).toEqual([
         { index: "makers", written: 1, unchanged: 0, deleted: 0 },
+        { index: "notes_big", written: 0, unchanged: 0, deleted: 0 },
         { index: "notes_by_maker", written: 1, unchanged: 0, deleted: 0 },
         { index: "products", written: 2, unchanged: 0, deleted: 0 },
       ]);
@@ -248,6 +253,25 @@ function databaseSuite(label: string, start: (dir: string) => Promise<Sql>, stop
       await until("live soft delete", async () => (await products.getDoc(uuid(1))) === null);
       db.exec(`DELETE FROM products WHERE id = '${uuid(3)}'`);
       await until("live delete", async () => (await products.getDoc(uuid(3))) === null);
+
+      // PostgreSQL leaves large unchanged values out of a change. Neither half of a joined field
+      // nor a row the index does not hold may stop the stream.
+      const big = Array.from({ length: 4000 }, () => Math.random().toString(36)).join(" ");
+      db.exec(
+        `INSERT INTO notes_big VALUES (1, 'Long read', 'intro', '${big} zymurgy', NULL), (2, 'Hidden read', 'x', '${big} quokka', '2026-01-01 00:00:00')`,
+      );
+      const found = async (q: string) => (await client.search("notes_big", q)).total_hits;
+      await until("large insert", async () => (await found("zymurgy")) === 1);
+      db.exec(`UPDATE notes_big SET intro = 'preamble' WHERE id = 1`);
+      await until(
+        "joined update beside a large value",
+        async () => (await found("preamble")) === 1,
+      );
+      expect(await found("zymurgy")).toBe(1);
+      db.exec(`UPDATE notes_big SET deleted_at = NULL WHERE id = 2`);
+      await until("undelete with a large value", async () => (await found("quokka")) === 1);
+      db.exec(`TRUNCATE TABLE notes_big`);
+      await until("truncate", async () => (await found("")) === 0);
 
       // The polled query notices a change on the joined table.
       db.exec(`UPDATE makers SET title = 'Zenith Kilns' WHERE id = 1`);

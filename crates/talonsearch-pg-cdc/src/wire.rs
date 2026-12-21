@@ -16,7 +16,7 @@ use std::num::NonZeroU32;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use talonsearch_cdc_common::{build_tls_config, parse_db_url, Column};
+use talonsearch_cdc_common::{build_tls_config, parse_db_url, Column, RowReader};
 pub use talonsearch_cdc_common::{ParsedDbUrl as ParsedPgUrl, SslMode};
 use talonsearch_core::doc::DocInput;
 
@@ -709,6 +709,32 @@ pub fn query_rows(
     Ok(())
 }
 
+/// Reads one row by primary key, for changes that leave out a value the index does not hold.
+fn fetch_row(
+    cfg: &PgReplConfig,
+    m: &TableMapping,
+    reader: &RowReader,
+    id: &str,
+) -> io::Result<Option<DocInput>> {
+    let sql = format!(
+        "SELECT * FROM {}.{} WHERE {}::text = '{}'",
+        quote_pg_ident(&m.schema),
+        quote_pg_ident(&m.table),
+        quote_pg_ident(reader.id_name()),
+        id.replace('\'', "''")
+    );
+    let mut out = None;
+    query_rows(cfg, &sql, |cols, row| {
+        let layout = reader.layout(&m.table, cols, false)?;
+        let cell = |i: usize| row.get(i).and_then(|v| v.as_deref()).map(Cow::Borrowed);
+        if !reader.is_deleted(&layout, cell) {
+            out = Some(reader.read_doc(&layout, cell)?);
+        }
+        Ok(())
+    })?;
+    Ok(out)
+}
+
 fn parse_row_description(payload: &[u8]) -> Vec<Column> {
     let mut out = Vec::new();
     let mut rest = payload.get(2..).unwrap_or(&[]);
@@ -948,6 +974,9 @@ fn run_snapshot_backfill(
 pub fn run_replication_stream(cfg: &PgReplConfig, processor: &mut CdcProcessor) -> io::Result<()> {
     validate_pg_ident(&cfg.slot, "slot")?;
     validate_pg_ident(&cfg.publication, "publication")?;
+
+    let row_cfg = cfg.clone();
+    processor.set_fetch_row(Arc::new(move |m, reader, id| fetch_row(&row_cfg, m, reader, id)));
 
     let mut backfill_done = processor.last_lsn() > 0;
     let mut commits_total = 0u64;

@@ -237,6 +237,18 @@ impl TalonEngine {
         Ok(report)
     }
 
+    /// Deletes every document.
+    pub fn clear(&self) -> io::Result<usize> {
+        self.ensure_writable()?;
+        let _w = self.write_lock.lock();
+        let live = self.live_ids(&FilterSpec::default());
+        for chunk in live.chunks(DELETE_CHUNK) {
+            self.delete_batch_locked(chunk)?;
+        }
+        self.sync_note_deleted(&live);
+        Ok(live.len())
+    }
+
     /// Drops an open sync without deleting anything. Documents already sent stay written.
     pub fn sync_abort(&self, token: &str) -> io::Result<()> {
         self.with_sync(token, |_| ())?;

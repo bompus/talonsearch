@@ -112,6 +112,13 @@ pub struct RowLayout {
     soft_delete: Option<usize>,
 }
 
+impl RowLayout {
+    /// Position of the ID column.
+    pub const fn id_index(&self) -> usize {
+        self.id
+    }
+}
+
 impl RowReader {
     /// Reads rows in the shape described by the index's own schema.
     pub fn for_index(mapper: &Arc<DocMapper>, soft_delete_col: Option<String>) -> Self {
@@ -187,6 +194,11 @@ impl RowReader {
             }
         }
         Ok(out)
+    }
+
+    /// Name of the ID column.
+    pub fn id_name(&self) -> &str {
+        self.mapper.id_name()
     }
 
     /// Finds this reader's columns in a row layout. `label` names the table or query in errors.

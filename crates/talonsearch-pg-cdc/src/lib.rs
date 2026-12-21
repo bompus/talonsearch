@@ -14,9 +14,15 @@ use talonsearch_cdc_common::{Column, ColumnKind, RowLayout, RowReader};
 use talonsearch_core::doc::DocInput;
 use talonsearch_core::TalonEngine;
 
+/// Reads one row's current document from the database, or `None` when the row is gone.
+pub type FetchRow =
+    Arc<dyn Fn(&TableMapping, &RowReader, &str) -> io::Result<Option<DocInput>> + Send + Sync>;
+
 /// A mapped relation: where its rows go and how to read them.
 #[derive(Debug, Clone)]
 struct ResolvedRelation {
+    /// Position in `mapping_list`.
+    mapping: usize,
     engine_idx: usize,
     reader: Arc<RowReader>,
     layout: RowLayout,
@@ -74,6 +80,7 @@ pub struct CdcProcessor {
     /// Maps `(engine_idx, doc_id) -> last index in `pending`` for O(1) TOAST lookups inside large transactions.
     pending_idx: FxHashMap<(usize, u64), usize>,
     wal_dirty: Vec<bool>,
+    fetch_row: Option<FetchRow>,
     pub stats: CdcStats,
 }
 
@@ -158,8 +165,14 @@ impl CdcProcessor {
             pending: Vec::new(),
             pending_idx: FxHashMap::default(),
             wal_dirty,
+            fetch_row: None,
             stats: CdcStats { last_lsn, ..CdcStats::default() },
         })
+    }
+
+    /// Sets how to read a row when a change leaves out a large value this index does not hold.
+    pub fn set_fetch_row(&mut self, f: FetchRow) {
+        self.fetch_row = Some(f);
     }
 
     pub const fn last_lsn(&self) -> u64 {
@@ -330,6 +343,11 @@ impl CdcProcessor {
                     self.relations.insert(
                         rel_id,
                         ResolvedRelation {
+                            mapping: self
+                                .mapping_list
+                                .iter()
+                                .position(|m| m.schema == namespace && m.table == name)
+                                .unwrap_or(0),
                             engine_idx: *engine_idx,
                             reader: Arc::clone(reader),
                             layout,
@@ -403,10 +421,20 @@ impl CdcProcessor {
             }
             PgOutputMsg::Truncate { rel_ids } => {
                 self.stats.truncates += 1;
-                eprintln!(
-                    "talonsearch-pg-cdc: WARNING — TRUNCATE on relation IDs {rel_ids:?} is not mirrored automatically (truncates={}); rebuild or re-backfill the index",
-                    self.stats.truncates
-                );
+                for rel_id in rel_ids {
+                    let Some(engine_idx) = self.relations.get(&rel_id).map(|r| r.engine_idx) else {
+                        continue;
+                    };
+                    if self.mappings.values().filter(|(_, e)| *e == engine_idx).count() > 1 {
+                        eprintln!(
+                            "talonsearch-pg-cdc: WARNING — TRUNCATE on relation {rel_id} is not mirrored, because its index also holds other tables; rebuild the index"
+                        );
+                        continue;
+                    }
+                    self.flush_pending()?;
+                    self.engines[engine_idx].clear()?;
+                    self.wal_dirty[engine_idx] = true;
+                }
             }
             PgOutputMsg::Other(_) => {}
         }
@@ -472,7 +500,7 @@ impl CdcProcessor {
         if !rel.reader.any_column(&rel.layout, unchanged) {
             return rel.reader.read_doc(&rel.layout, value).map(Some);
         }
-        let prev = self
+        let kept = self
             .lookup_existing_for_toast(engine_idx, toast_lookup_id.unwrap_or(id))
             .ok_or_else(|| {
                 io::Error::new(
@@ -481,8 +509,18 @@ impl CdcProcessor {
                         "doc id={id} has an unchanged TOAST value that cannot be recovered (doc not in index and old tuple absent; use REPLICA IDENTITY FULL or backfill first)"
                     ),
                 )
-            })?;
-        rel.reader.read_partial(&rel.layout, value, unchanged, &prev).map(Some)
+            })
+            .and_then(|prev| rel.reader.read_partial(&rel.layout, value, unchanged, &prev));
+        match (kept, &self.fetch_row) {
+            (Ok(doc), _) => Ok(Some(doc)),
+            // The index never held the value, or holds it only as part of a joined field. The
+            // row's current state is at least as new as this change.
+            (Err(_), Some(fetch)) => {
+                let key = value(rel.layout.id_index()).unwrap_or_default();
+                fetch(&self.mapping_list[rel.mapping], &rel.reader, &key)
+            }
+            (Err(e), None) => Err(e),
+        }
     }
 }
 

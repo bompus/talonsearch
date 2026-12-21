@@ -321,7 +321,7 @@ Structured JSON (`query.kind` is lowercase `"terms" | "phrase" | "prefix" | "inf
 
 `talonsearch-pg-cdc` speaks PostgreSQL v3 logical replication (`pgoutput` v1, `SCRAM-SHA-256`, `rustls` TLS) with zero database driver dependencies, per-transaction batching, and `UnchangedToast` preservation.
 
-Prerequisites: `wal_level = logical`, a `REPLICATION` role with `SELECT` on the mapped table(s), `CREATE PUBLICATION <pub> FOR TABLE <schema.table>`, and a primary key unique per target index (integers, or any text type on an index with `"id_type": "string"`; `TRUNCATE` is not mirrored; unparseable `tenant_id`/`year` columns and unrecoverable `UnchangedToast` columns fail loudly).
+Prerequisites: `wal_level = logical`, a `REPLICATION` role with `SELECT` on the mapped table(s), `CREATE PUBLICATION <pub> FOR TABLE <schema.table>`, and a primary key unique per target index (integers, or any text type on an index with `"id_type": "string"`; `TRUNCATE` empties the index, unless other tables share it; unparseable `tenant_id`/`year` columns and unrecoverable `UnchangedToast` columns fail loudly).
 
 `--sslmode require` enforces TLS certificate verification via `rustls` (pass `--sslrootcert <ca.pem>` for custom CAs or `--sslmode no-verify` for self-signed dev servers). Worker threads default to `min(vCPUs, 2)` with `mimalloc` arena purging after backfill/compaction to keep steady RSS low; pass `--threads N` to scale backfill faster. To serve a CDC-owned index over HTTP, run `talonsearchd --read-only-live` or use `openReadOnlyLive` in-process.
 

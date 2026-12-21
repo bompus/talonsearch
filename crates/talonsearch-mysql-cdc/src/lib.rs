@@ -327,9 +327,7 @@ impl MysqlCdcProcessor {
                     self.pending.clear();
                 } else if trimmed.get(..8).is_some_and(|p| p.eq_ignore_ascii_case("TRUNCATE")) {
                     self.stats.truncates += 1;
-                    eprintln!(
-                        "talonsearch-mysql-cdc: TRUNCATE on schema '{schema}' is not mirrored ({trimmed}); rebuild affected index if needed"
-                    );
+                    self.apply_truncate(&schema, trimmed)?;
                 }
             }
             BinlogEvent::Xid { .. } => {
@@ -415,6 +413,25 @@ impl MysqlCdcProcessor {
                 }
             }
         }
+        Ok(())
+    }
+
+    fn apply_truncate(&mut self, schema: &str, sql: &str) -> io::Result<()> {
+        let target = sql.split_whitespace().skip(1).find(|w| !w.eq_ignore_ascii_case("TABLE"));
+        let name = target.unwrap_or("").trim_end_matches(';').replace('`', "");
+        let key = if name.contains('.') { name } else { format!("{schema}.{name}") };
+        let Some(engine_idx) = self.mappings.get(&key).map(|(_, e)| *e) else {
+            return Ok(());
+        };
+        if self.mappings.values().filter(|(_, e)| *e == engine_idx).count() > 1 {
+            eprintln!(
+                "talonsearch-mysql-cdc: TRUNCATE on {key} is not mirrored, because its index also holds other tables; rebuild the index"
+            );
+            return Ok(());
+        }
+        self.flush_pending()?;
+        self.engines[engine_idx].clear()?;
+        self.wal_dirty[engine_idx] = true;
         Ok(())
     }
 
