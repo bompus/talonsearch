@@ -14,9 +14,9 @@
       "license": "MIT",
       "highlight": true,
       "caps": 10,
-      "buildSec": 0.325,
+      "buildSec": 0.275,
       "indexDiskMB": 29.78,
-      "steadyRssMB": 56.6,
+      "steadyRssMB": 54.7,
       "deterministic": true,
       "features": {
         "stemming": true,
@@ -29,16 +29,16 @@
         "pgCdc": true
       },
       "p50Ms": {
-        "Q1_common": 0.002,
-        "Q2_stem": 0.0045,
-        "Q3_or": 0.0494,
-        "Q4_phrase": 0.0286,
-        "Q5_infix": 0.0056,
-        "Q6_rare": 0.0013,
+        "Q1_common": 0.0013,
+        "Q2_stem": 0.0023,
+        "Q3_or": 0.0191,
+        "Q4_phrase": 0.0219,
+        "Q5_infix": 0.0052,
+        "Q6_rare": 0.0012,
         "Q7_acl": 0.0035,
-        "Q8_fuzzy": 0.0153,
-        "Q9_snippet": 0.0357,
-        "Q10_freshness": 0.0049
+        "Q8_fuzzy": 0.004,
+        "Q9_snippet": 0.0298,
+        "Q10_freshness": 0.0044
       }
     },
     {
@@ -48,9 +48,9 @@
       "license": "MIT",
       "highlight": true,
       "caps": 10,
-      "buildSec": 0.325,
+      "buildSec": 0.275,
       "indexDiskMB": 29.78,
-      "steadyRssMB": 38.4,
+      "steadyRssMB": 38.2,
       "deterministic": true,
       "features": {
         "stemming": true,
@@ -63,16 +63,16 @@
         "pgCdc": true
       },
       "p50Ms": {
-        "Q1_common": 0.0155,
-        "Q2_stem": 0.0187,
-        "Q3_or": 0.0751,
-        "Q4_phrase": 0.0497,
-        "Q5_infix": 0.0205,
-        "Q6_rare": 0.0157,
-        "Q7_acl": 0.019,
-        "Q8_fuzzy": 0.0315,
-        "Q9_snippet": 0.0566,
-        "Q10_freshness": 0.0563
+        "Q1_common": 0.0169,
+        "Q2_stem": 0.0179,
+        "Q3_or": 0.04,
+        "Q4_phrase": 0.0426,
+        "Q5_infix": 0.0206,
+        "Q6_rare": 0.0168,
+        "Q7_acl": 0.0195,
+        "Q8_fuzzy": 0.0205,
+        "Q9_snippet": 0.0557,
+        "Q10_freshness": 0.058
       }
     },
     {

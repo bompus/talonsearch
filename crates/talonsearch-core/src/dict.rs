@@ -1,5 +1,6 @@
 use crate::codec::{read_varint, write_varint};
-use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
+use rayon::prelude::*;
+use rustc_hash::{FxBuildHasher, FxHashMap};
 use std::cmp::Ordering;
 use std::io::{self, BufReader, Read};
 use std::sync::OnceLock;
@@ -76,15 +77,27 @@ impl TermMeta {
     }
 }
 
+#[inline]
+fn pack_prefix_u64(b: &[u8]) -> u64 {
+    let mut buf = [0u8; 8];
+    let n = b.len().min(8);
+    buf[..n].copy_from_slice(&b[..n]);
+    u64::from_be_bytes(buf)
+}
+
 /// Prefix-compressed (front-coded) sorted string table in 32-key restart blocks.
 #[derive(Debug)]
 pub struct FrontCodedStrings {
     pub count: u32,
     pub block_offsets: Vec<u32>,
     pub data: Vec<u8>,
+    pub first_key_u64: Vec<u64>,
+    pub last_key_u64: Vec<u64>,
     pub block_min_len: Vec<u8>,
     pub block_max_len: Vec<u8>,
     pub first_byte_blocks: [(u32, u32); 256],
+    pub first_byte_min_u64: [u64; 256],
+    pub first_byte_max_u64: [u64; 256],
 }
 
 impl FrontCodedStrings {
@@ -93,34 +106,56 @@ impl FrontCodedStrings {
             count,
             block_offsets,
             data,
+            first_key_u64: Vec::new(),
+            last_key_u64: Vec::new(),
             block_min_len: Vec::new(),
             block_max_len: Vec::new(),
             first_byte_blocks: [(0, 0); 256],
+            first_byte_min_u64: [u64::MAX; 256],
+            first_byte_max_u64: [0; 256],
         };
         fc.rebuild_block_index();
         fc
     }
 
-    /// Computes per-block `(min_len, max_len)` and 256-entry `first_byte_blocks` in one linear pass.
+    /// Computes per-block `first_key_u64`, `last_key_u64`, `(min_len, max_len)`, and exact
+    /// 256-entry `first_byte_blocks` + `[min_u64, max_u64]` bounds in one linear pass.
     fn rebuild_block_index(&mut self) {
         let nb = self.num_blocks();
+        self.first_key_u64 = Vec::with_capacity(nb);
+        self.last_key_u64 = Vec::with_capacity(nb);
         self.block_min_len = Vec::with_capacity(nb);
         self.block_max_len = Vec::with_capacity(nb);
         self.first_byte_blocks = [(0, 0); 256];
+        self.first_byte_min_u64 = [u64::MAX; 256];
+        self.first_byte_max_u64 = [0; 256];
         if nb == 0 {
             return;
         }
 
-        // Single linear pass: compute per-block `(min_len, max_len)` and exact `[lo, hi)` block
-        // spans per first byte (`first_byte_blocks`) without 512 binary searches.
         let mut first_ge = [nb as u32; 256];
+        let mut seen_fb = [false; 256];
         let mut next_byte = 0usize;
         for blk in 0..nb {
             let base_id = blk * FC_BLOCK;
             let blk_cnt = (self.count as usize - base_id).min(FC_BLOCK);
             let mut c = self.block_offsets[blk] as usize;
             let len0 = read_varint(&self.data, &mut c) as usize;
-            let fb = if len0 > 0 { self.data[c] as usize } else { 0 };
+            let k0 = &self.data[c..c + len0];
+            let p0 = pack_prefix_u64(k0);
+            self.first_key_u64.push(p0);
+            let mut cur_prefix = [0u8; 8];
+            let n0 = len0.min(8);
+            cur_prefix[..n0].copy_from_slice(&k0[..n0]);
+            let fb = if len0 > 0 {
+                let b0 = k0[0] as usize;
+                seen_fb[b0] = true;
+                self.first_byte_min_u64[b0] = self.first_byte_min_u64[b0].min(p0);
+                self.first_byte_max_u64[b0] = self.first_byte_max_u64[b0].max(p0);
+                b0
+            } else {
+                0
+            };
             while next_byte <= fb {
                 first_ge[next_byte] = blk as u32;
                 next_byte += 1;
@@ -131,22 +166,72 @@ impl FrontCodedStrings {
             for _ in 1..blk_cnt {
                 let shared = read_varint(&self.data, &mut c) as usize;
                 let slen = read_varint(&self.data, &mut c) as usize;
-                let full_len = (shared + slen).min(255) as u8;
+                let suffix = &self.data[c..c + slen];
+                if shared < 8 {
+                    let end = (shared + slen).min(8);
+                    cur_prefix[shared..end].copy_from_slice(&suffix[..end - shared]);
+                    cur_prefix[end..8].fill(0);
+                }
+                let pk = u64::from_be_bytes(cur_prefix);
+                let cur_len = shared + slen;
+                if cur_len > 0 {
+                    let b0 = cur_prefix[0] as usize;
+                    seen_fb[b0] = true;
+                    self.first_byte_min_u64[b0] = self.first_byte_min_u64[b0].min(pk);
+                    self.first_byte_max_u64[b0] = self.first_byte_max_u64[b0].max(pk);
+                }
+                let full_len = cur_len.min(255) as u8;
                 min_l = min_l.min(full_len);
                 max_l = max_l.max(full_len);
                 c += slen;
             }
+            self.last_key_u64.push(u64::from_be_bytes(cur_prefix));
             self.block_min_len.push(min_l);
             self.block_max_len.push(max_l);
         }
         for b in 0..=255usize {
+            if !seen_fb[b] {
+                self.first_byte_blocks[b] = (0, 0);
+                continue;
+            }
             let start_blk = first_ge[b].saturating_sub(1);
             let end_blk = if b == 255 { nb as u32 } else { first_ge[b + 1] };
             self.first_byte_blocks[b] = (start_blk, end_blk);
         }
     }
 
+    /// Fast builder for serialization-only paths (skips `rebuild_block_index()` since the table
+    /// is written immediately to `dict.zst` / `infix.zst` and never queried during segment build).
+    pub fn build_from_sorted_for_serialize<I, S>(iter: I, count_hint: usize) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        let (count, block_offsets, data) = Self::encode_sorted(iter, count_hint);
+        Self {
+            count,
+            block_offsets,
+            data,
+            first_key_u64: Vec::new(),
+            last_key_u64: Vec::new(),
+            block_min_len: Vec::new(),
+            block_max_len: Vec::new(),
+            first_byte_blocks: [(0, 0); 256],
+            first_byte_min_u64: [u64::MAX; 256],
+            first_byte_max_u64: [0; 256],
+        }
+    }
+
     pub fn build_from_sorted<I, S>(iter: I, count_hint: usize) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        let (count, block_offsets, data) = Self::encode_sorted(iter, count_hint);
+        Self::from_raw(count, block_offsets, data)
+    }
+
+    fn encode_sorted<I, S>(iter: I, count_hint: usize) -> (u32, Vec<u32>, Vec<u8>)
     where
         I: IntoIterator<Item = S>,
         S: AsRef<str>,
@@ -180,8 +265,7 @@ impl FrontCodedStrings {
             count += 1;
         }
         block_offsets.push(data.len() as u32);
-
-        Self::from_raw(count, block_offsets, data)
+        (count, block_offsets, data)
     }
 
     #[inline]
@@ -206,23 +290,29 @@ impl FrontCodedStrings {
         &self.data[c..c + len]
     }
 
-    /// Returns the longest byte prefix guaranteed to be shared by every key in `blk`.
-    /// Because keys are sorted lexicographically, every key in `blk` lies in
-    /// `[first_key(blk), first_key(blk + 1))`, so the common prefix of those two boundaries
-    /// is an exact prefix of all keys in `blk` (empty for the final block).
+    /// Returns up to the first 8 bytes of the longest prefix guaranteed to be shared by every key
+    /// in `blk` without touching `self.data` (pure register/L2 `first_key_u64` XOR + `leading_zeros`).
     #[inline]
-    pub fn block_common_prefix(&self, blk: usize) -> &[u8] {
-        if blk + 1 >= self.num_blocks() {
-            return &[];
+    pub fn block_common_prefix_fast(&self, blk: usize) -> ([u8; 8], usize) {
+        if blk + 1 >= self.first_key_u64.len() {
+            return ([0u8; 8], 0);
         }
-        let a = self.first_key(blk);
-        let b = self.first_key(blk + 1);
-        let max_len = a.len().min(b.len());
-        let mut i = 0usize;
-        while i < max_len && a[i] == b[i] {
-            i += 1;
+        let a = self.first_key_u64[blk];
+        let b = self.first_key_u64[blk + 1];
+        let mut cp_len = ((a ^ b).leading_zeros() / 8) as usize;
+        let bytes = a.to_be_bytes();
+        while cp_len > 0 && bytes[cp_len - 1] == 0 {
+            cp_len -= 1;
         }
-        &a[..i]
+        (bytes, cp_len)
+    }
+
+    /// True if block `blk` contains at least one key whose length lies in `[min_l, max_l]`.
+    #[inline]
+    pub fn block_len_overlaps(&self, blk: usize, min_l: usize, max_l: usize) -> bool {
+        let min_u = min_l.min(255) as u8;
+        let max_u = max_l.min(255) as u8;
+        max_u >= self.block_min_len[blk] && min_u <= self.block_max_len[blk]
     }
 
     #[inline]
@@ -231,18 +321,27 @@ impl FrontCodedStrings {
         if nb == 0 {
             return None;
         }
+        let key_u64 = pack_prefix_u64(key);
         let (mut lo, mut hi) = if let Some(&fb) = key.first() {
-            let (s, e) = self.first_byte_blocks[fb as usize];
+            let b = fb as usize;
+            let (s, e) = self.first_byte_blocks[b];
+            if s >= e
+                || key_u64 < self.first_byte_min_u64[b]
+                || key_u64 > self.first_byte_max_u64[b]
+            {
+                return None;
+            }
             (s as usize, e as usize)
         } else {
             (0usize, nb)
         };
-        if lo >= hi {
-            return None;
-        }
         while lo < hi {
             let mid = lo + ((hi - lo) >> 1);
-            match self.first_key(mid).cmp(key) {
+            let ord = match self.first_key_u64[mid].cmp(&key_u64) {
+                Ordering::Equal => self.first_key(mid).cmp(key),
+                other => other,
+            };
+            match ord {
                 Ordering::Less => lo = mid + 1,
                 Ordering::Equal => return Some((mid * FC_BLOCK) as u32),
                 Ordering::Greater => hi = mid,
@@ -252,6 +351,9 @@ impl FrontCodedStrings {
             return None;
         }
         let blk = lo - 1;
+        if key_u64 > self.last_key_u64[blk] {
+            return None;
+        }
         let klen = key.len().min(255) as u8;
         if klen < self.block_min_len[blk] || klen > self.block_max_len[blk] {
             return None;
@@ -564,82 +666,140 @@ pub struct InfixDict {
     body_block_trigrams: OnceLock<BodyBlockTrigrams>,
 }
 
-/// Builds the split `TermDict` (stems + posting/position offsets) and `InfixDict` (surfaces + grams).
+/// Builds the split `TermDict` (stems + posting/position offsets) and `InfixDict` (surfaces + grams)
+/// in parallel without allocating a global `stem -> tid` HashMap, `gram_map`, or query-time block indexes.
 pub fn build_dicts(
     sorted_terms: &[(String, TermMeta)],
-    sorted_surfaces: &[(String, String, bool)],
+    sorted_surfaces: &[(String, Option<String>, bool)],
     min_infix_len: Option<u8>,
 ) -> (TermDict, InfixDict) {
-    let num_terms = sorted_terms.len();
-    let mut term_metas = Vec::with_capacity(num_terms);
-    let mut stem_to_id: FxHashMap<&str, u32> =
-        FxHashMap::with_capacity_and_hasher(num_terms, FxBuildHasher);
+    let build_term = || {
+        let num_terms = sorted_terms.len();
+        let mut term_metas = Vec::with_capacity(num_terms);
+        for (_, m) in sorted_terms {
+            term_metas.push(*m);
+        }
+        let terms = FrontCodedStrings::build_from_sorted_for_serialize(
+            sorted_terms.iter().map(|(s, _)| s.as_str()),
+            num_terms,
+        );
+        TermDict { terms, term_metas }
+    };
 
-    for (i, (t, m)) in sorted_terms.iter().enumerate() {
-        term_metas.push(*m);
-        stem_to_id.insert(t.as_str(), i as u32);
-    }
-    let terms = FrontCodedStrings::build_from_sorted(
-        sorted_terms.iter().map(|(s, _)| s.as_str()),
-        num_terms,
-    );
+    let build_infix = || {
+        let num_surfaces = sorted_surfaces.len();
+        let mut kept_surfaces: Vec<&str> = Vec::with_capacity(num_surfaces);
+        let mut surface_meta: Vec<u32> = Vec::with_capacity(num_surfaces);
+        let mut term_cur = 0usize;
+        let n_terms = sorted_terms.len();
 
-    let num_surfaces = sorted_surfaces.len();
-    let mut kept_surfaces: Vec<&str> = Vec::with_capacity(num_surfaces);
-    let mut surface_meta = Vec::with_capacity(num_surfaces);
-
-    let build_grams = min_infix_len.is_some();
-    let min_w = min_infix_len.unwrap_or(2).clamp(2, 3) as usize;
-    let mut gram_map: FxHashMap<u32, Vec<u32>> =
-        FxHashMap::with_capacity_and_hasher(if build_grams { 16_384 } else { 0 }, FxBuildHasher);
-    let mut seen_grams: FxHashSet<u32> = FxHashSet::default();
-
-    for (surf, stem, in_tc) in sorted_surfaces {
-        let Some(&tid) = stem_to_id.get(stem.as_str()) else {
-            continue;
-        };
-        let sid = surface_meta.len() as u32;
-        kept_surfaces.push(surf.as_str());
-        surface_meta.push((tid << 1) | u32::from(*in_tc));
-
-        if build_grams && *in_tc && surf.len() >= min_w && surf.is_ascii() {
-            let b = surf.as_bytes();
-            seen_grams.clear();
-            for w in min_w..=3usize {
-                if b.len() >= w {
-                    for st in 0..=b.len() - w {
-                        let gk = pack_gram_key(&b[st..st + w]);
-                        if seen_grams.insert(gk) {
-                            gram_map.entry(gk).or_default().push(sid);
-                        }
+        for (surf, stem_opt, in_tc) in sorted_surfaces {
+            // Fast O(1) merge-advance when `stem_opt` is `None` (`surf == stem`, ~99% of tokens),
+            // falling back to binary search only for stemmed surfaces (`Some(stem)`).
+            let tid = match stem_opt {
+                None => {
+                    while term_cur < n_terms && sorted_terms[term_cur].0.as_str() < surf.as_str() {
+                        term_cur += 1;
+                    }
+                    if term_cur < n_terms && sorted_terms[term_cur].0.as_str() == surf.as_str() {
+                        let id = term_cur as u32;
+                        term_cur += 1;
+                        id
+                    } else {
+                        continue;
                     }
                 }
+                Some(stem) => {
+                    if let Ok(idx) =
+                        sorted_terms.binary_search_by(|(t, _)| t.as_str().cmp(stem.as_str()))
+                    {
+                        idx as u32
+                    } else {
+                        continue;
+                    }
+                }
+            };
+            kept_surfaces.push(surf.as_str());
+            surface_meta.push((tid << 1) | u32::from(*in_tc));
+        }
+
+        let build_grams = min_infix_len.is_some();
+        let min_w = min_infix_len.unwrap_or(2).clamp(2, 3) as usize;
+
+        let build_fc = || {
+            FrontCodedStrings::build_from_sorted_for_serialize(
+                kept_surfaces.iter().copied(),
+                kept_surfaces.len(),
+            )
+        };
+        let build_gram_index = || {
+            const CHUNK: usize = 4096;
+            if !build_grams || kept_surfaces.is_empty() {
+                return (Vec::new(), vec![0u32], Vec::new());
             }
-        }
-    }
-    let surfaces = FrontCodedStrings::build_from_sorted(kept_surfaces, surface_meta.len());
+            // Extract packed `(gram_key << 32) | sid` pairs in parallel, sort once with
+            // `par_sort_unstable`, and delta-varint encode directly (zero HashMap / HashSet).
+            let chunks: Vec<Vec<u64>> = kept_surfaces
+                .par_chunks(CHUNK)
+                .enumerate()
+                .map(|(ci, slice)| {
+                    let base_sid = ci * CHUNK;
+                    let mut out = Vec::with_capacity(slice.len() * 6);
+                    for (j, &surf) in slice.iter().enumerate() {
+                        let sid = base_sid + j;
+                        if (surface_meta[sid] & 1) == 0 || surf.len() < min_w || !surf.is_ascii() {
+                            continue;
+                        }
+                        let b = surf.as_bytes();
+                        let sid64 = sid as u64;
+                        for w in min_w..=3usize {
+                            if b.len() >= w {
+                                for st in 0..=b.len() - w {
+                                    let gk = pack_gram_key(&b[st..st + w]);
+                                    out.push((u64::from(gk) << 32) | sid64);
+                                }
+                            }
+                        }
+                    }
+                    out
+                })
+                .collect();
+            let total_pairs: usize = chunks.iter().map(Vec::len).sum();
+            let mut pairs = Vec::with_capacity(total_pairs);
+            for ch in chunks {
+                pairs.extend_from_slice(&ch);
+            }
+            pairs.par_sort_unstable();
 
-    let mut gram_entries: Vec<(u32, Vec<u32>)> = gram_map.into_iter().collect();
-    gram_entries.sort_unstable_by_key(|(k, _)| *k);
+            let mut gram_keys = Vec::with_capacity(16_384);
+            let mut gram_offsets = Vec::with_capacity(16_385);
+            let mut gram_postings = Vec::with_capacity(total_pairs * 2);
+            let mut idx = 0usize;
+            let n = pairs.len();
+            while idx < n {
+                let gk = (pairs[idx] >> 32) as u32;
+                gram_keys.push(gk);
+                gram_offsets.push(gram_postings.len() as u32);
+                let mut prev_sid = 0u32;
+                let mut has_prev = false;
+                while idx < n && ((pairs[idx] >> 32) as u32) == gk {
+                    let sid = pairs[idx] as u32;
+                    idx += 1;
+                    if has_prev && sid == prev_sid {
+                        continue;
+                    }
+                    write_varint(sid - prev_sid, &mut gram_postings);
+                    prev_sid = sid;
+                    has_prev = true;
+                }
+            }
+            gram_offsets.push(gram_postings.len() as u32);
+            (gram_keys, gram_offsets, gram_postings)
+        };
 
-    let total_gram_postings: usize = gram_entries.iter().map(|(_, v)| v.len()).sum();
-    let mut gram_keys = Vec::with_capacity(gram_entries.len());
-    let mut gram_offsets = Vec::with_capacity(gram_entries.len() + 1);
-    let mut gram_postings = Vec::with_capacity(total_gram_postings * 2);
+        let (surfaces, (gram_keys, gram_offsets, gram_postings)) =
+            rayon::join(build_fc, build_gram_index);
 
-    for (k, v) in gram_entries {
-        gram_keys.push(k);
-        gram_offsets.push(gram_postings.len() as u32);
-        let mut prev_sid = 0u32;
-        for sid in v {
-            write_varint(sid - prev_sid, &mut gram_postings);
-            prev_sid = sid;
-        }
-    }
-    gram_offsets.push(gram_postings.len() as u32);
-
-    (
-        TermDict { terms, term_metas },
         InfixDict {
             surfaces,
             surface_meta,
@@ -647,8 +807,10 @@ pub fn build_dicts(
             gram_offsets,
             gram_postings,
             body_block_trigrams: OnceLock::new(),
-        },
-    )
+        }
+    };
+
+    rayon::join(build_term, build_infix)
 }
 
 impl TermDict {

@@ -42,6 +42,7 @@ opt-level = 3
 lto = "thin"
 codegen-units = 1
 debug = false
+strip = true
 
 # Fast edit-and-test native build profile (`bun run build:native:quick`). Never measure performance with it.
 [profile.quick]

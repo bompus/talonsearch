@@ -544,6 +544,26 @@ fn write_http_response<W: Write>(
     extra_header: Option<&str>,
 ) -> std::io::Result<()> {
     resp_buf.clear();
+    if !close_conn && cors_origin.is_none() && extra_header.is_none() && status == "200 OK" {
+        resp_buf.extend_from_slice(
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ",
+        );
+        let mut n = body.len();
+        let mut digits = [0u8; 20];
+        let mut p = digits.len();
+        loop {
+            p -= 1;
+            digits[p] = b'0' + (n % 10) as u8;
+            n /= 10;
+            if n == 0 {
+                break;
+            }
+        }
+        resp_buf.extend_from_slice(&digits[p..]);
+        resp_buf.extend_from_slice(b"\r\nConnection: keep-alive\r\n\r\n");
+        resp_buf.extend_from_slice(body);
+        return out.write_all(resp_buf);
+    }
     let conn = if close_conn { "close" } else { "keep-alive" };
     let _ = write!(
         resp_buf,
@@ -628,11 +648,14 @@ struct ManagedConn {
     last_active: Instant,
     /// True when dispatched from `IdlePoller` (data already readable) so we read immediately.
     from_poller: bool,
+    /// Cached `SO_RCVTIMEO` state (`0 = unset`, `1 = hot 2ms`, `2 = idle 30s`) to avoid redundant
+    /// `setsockopt` syscalls on every hot keep-alive request.
+    timeout_state: u8,
 }
 
 struct WorkerScratch {
-    req_line: String,
-    hline: String,
+    req_line: Vec<u8>,
+    hline: Vec<u8>,
     body: Vec<u8>,
     json_buf: Vec<u8>,
     resp_buf: Vec<u8>,
@@ -641,8 +664,8 @@ struct WorkerScratch {
 impl WorkerScratch {
     fn new() -> Self {
         Self {
-            req_line: String::with_capacity(256),
-            hline: String::with_capacity(256),
+            req_line: Vec::with_capacity(256),
+            hline: Vec::with_capacity(256),
             body: Vec::with_capacity(4096),
             json_buf: Vec::with_capacity(4096),
             resp_buf: Vec::with_capacity(4352),
@@ -816,6 +839,7 @@ impl ServerRuntime {
             _guard: guard,
             last_active: Instant::now(),
             from_poller: false,
+            timeout_state: 0,
         };
         if self.should_stay_hot() {
             self.enqueue_work(conn);
@@ -852,6 +876,7 @@ impl ServerRuntime {
                     &self.reg,
                     &mut scratch,
                     use_hot_timeout,
+                    &mut conn.timeout_state,
                 ) {
                     ServeOutcome::KeepHot => {}
                     ServeOutcome::ParkIdle => {
@@ -927,14 +952,14 @@ enum LineRead {
 
 const MAX_HTTP_TOTAL_HEADER_BYTES: usize = 64 * 1024;
 
-fn read_bounded_line<R: BufRead>(r: &mut R, out: &mut String, max_bytes: usize) -> LineRead {
+/// Zero-allocation bounded line reader: reuses `out` across every HTTP request line and header.
+fn read_bounded_line<R: BufRead>(r: &mut R, out: &mut Vec<u8>, max_bytes: usize) -> LineRead {
     out.clear();
-    let mut raw = Vec::new();
     loop {
         let buf = match r.fill_buf() {
             Ok(b) => b,
             Err(e)
-                if raw.is_empty()
+                if out.is_empty()
                     && matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) =>
             {
                 return LineRead::IdleTimeout;
@@ -942,34 +967,32 @@ fn read_bounded_line<R: BufRead>(r: &mut R, out: &mut String, max_bytes: usize) 
             Err(_) => return LineRead::Eof,
         };
         if buf.is_empty() {
-            if raw.is_empty() {
+            if out.is_empty() {
                 return LineRead::Eof;
             }
             break;
         }
         if let Some(pos) = buf.iter().position(|&b| b == b'\n') {
-            if raw.len() + pos + 1 > max_bytes {
+            if out.len() + pos + 1 > max_bytes {
                 r.consume(pos + 1);
                 return LineRead::TooLong;
             }
-            raw.extend_from_slice(&buf[..=pos]);
+            out.extend_from_slice(&buf[..=pos]);
             r.consume(pos + 1);
             break;
         }
         let n = buf.len();
-        if raw.len() + n > max_bytes {
+        if out.len() + n > max_bytes {
             r.consume(n);
             return LineRead::TooLong;
         }
-        raw.extend_from_slice(buf);
+        out.extend_from_slice(buf);
         r.consume(n);
     }
-    match String::from_utf8(raw) {
-        Ok(s) => {
-            *out = s;
-            LineRead::Ok
-        }
-        Err(_) => LineRead::InvalidUtf8,
+    if std::str::from_utf8(out).is_ok() {
+        LineRead::Ok
+    } else {
+        LineRead::InvalidUtf8
     }
 }
 
@@ -986,21 +1009,28 @@ fn send_err_close<W: Write>(
     let _ = write_http_response(w, resp_buf, status, json_buf, true, cors, None);
 }
 
+#[cfg(unix)]
+#[inline]
+fn ensure_read_timeout(stream: &ConnStream, state: &mut u8, hot: bool) {
+    let want = if hot { 1 } else { 2 };
+    if *state != want {
+        stream.set_read_timeout(Some(if hot { HOT_KEEPALIVE_TIMEOUT } else { IDLE_READ_TIMEOUT }));
+        *state = want;
+    }
+}
+
 fn serve_one_http_request(
     reader: &mut BufReader<ConnStream>,
     reg: &IndexRegistry,
     s: &mut WorkerScratch,
     use_hot_timeout: bool,
+    #[cfg(unix)] timeout_state: &mut u8,
 ) -> ServeOutcome {
     let cors = reg.cors_origin.as_deref();
 
     loop {
         #[cfg(unix)]
-        if use_hot_timeout {
-            reader.get_ref().set_read_timeout(Some(HOT_KEEPALIVE_TIMEOUT));
-        } else {
-            reader.get_ref().set_read_timeout(Some(IDLE_READ_TIMEOUT));
-        }
+        ensure_read_timeout(reader.get_ref(), timeout_state, use_hot_timeout);
         #[cfg(not(unix))]
         let _ = use_hot_timeout;
 
@@ -1039,15 +1069,15 @@ fn serve_one_http_request(
             }
             LineRead::Ok => {}
         }
-        let line = s.req_line.trim_end_matches(['\r', '\n']);
+        let line = std::str::from_utf8(&s.req_line).unwrap_or("").trim_end_matches(['\r', '\n']);
         if line.is_empty() {
             continue;
         }
-        // Once the first line of an active request has arrived, allow the full read timeout for
-        // remaining headers and large POST bodies.
+        // Only switch to the full idle read timeout if remaining headers didn't arrive in the
+        // same packet (eliminates 2 setsockopt syscalls on 99.9%+ of hot keep-alive requests).
         #[cfg(unix)]
-        if use_hot_timeout {
-            reader.get_ref().set_read_timeout(Some(IDLE_READ_TIMEOUT));
+        if use_hot_timeout && reader.buffer().is_empty() {
+            ensure_read_timeout(reader.get_ref(), timeout_state, false);
         }
 
         let mut parts = line.split_whitespace();
@@ -1105,7 +1135,7 @@ fn serve_one_http_request(
                 );
                 return ServeOutcome::Close;
             }
-            let h = s.hline.trim_end_matches(['\r', '\n']);
+            let h = std::str::from_utf8(&s.hline).unwrap_or("").trim_end_matches(['\r', '\n']);
             if h.is_empty() {
                 break;
             }
@@ -1185,8 +1215,14 @@ fn serve_one_http_request(
         }
 
         s.body.resize(content_length, 0);
-        if content_length > 0 && reader.read_exact(&mut s.body).is_err() {
-            return ServeOutcome::Close;
+        if content_length > 0 {
+            #[cfg(unix)]
+            if content_length > reader.buffer().len() {
+                ensure_read_timeout(reader.get_ref(), timeout_state, false);
+            }
+            if reader.read_exact(&mut s.body).is_err() {
+                return ServeOutcome::Close;
+            }
         }
 
         let (status, extra_hdr) =

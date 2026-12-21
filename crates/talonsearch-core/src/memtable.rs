@@ -678,7 +678,7 @@ pub fn match_exact_phrase(term_positions: &[&[u32]]) -> Option<(bool, Option<u32
                 continue;
             }
             let target = ((base_pos + offset as u32) << 2) | field;
-            if pos_list.binary_search(&target).is_err() {
+            if !contains_sorted(pos_list, target) {
                 ok = false;
                 break;
             }
@@ -698,6 +698,22 @@ pub fn match_exact_phrase(term_positions: &[&[u32]]) -> Option<(bool, Option<u32
     matched.then_some((in_title, first_body))
 }
 
+/// Fast membership check in a sorted position list (linear scan avoids binary-search branch
+/// misprediction on the ~95% of posting position lists with `<= 8` entries).
+#[inline]
+fn contains_sorted(slice: &[u32], target: u32) -> bool {
+    if slice.len() <= 8 {
+        for &v in slice {
+            if v >= target {
+                return v == target;
+            }
+        }
+        false
+    } else {
+        slice.binary_search(&target).is_ok()
+    }
+}
+
 /// Fast pairwise adjacency check (`pos_a + delta == pos_b` in the same field) used to prune
 /// non-adjacent phrase candidates before decompressing remaining terms' position blocks.
 #[inline]
@@ -715,7 +731,7 @@ pub fn has_pair_at_delta(pos_a: &[u32], pos_b: &[u32], delta: i32) -> bool {
             p - sub
         };
         let target = (target_p << 2) | field;
-        if pos_b.binary_search(&target).is_ok() {
+        if contains_sorted(pos_b, target) {
             return true;
         }
     }
@@ -744,6 +760,73 @@ fn accumulate_doc_facets(fc: &mut FacetCounts, doc: &DocInput) {
     }
 }
 
+/// Register-only 2-term proximity merge (zero stack arrays; hot path for 2-term OR and AND).
+#[inline]
+fn best_weighted_proximity_2(a: &[u32], b: &[u32], allowed_fields: u8) -> Option<f32> {
+    let field_weights = [3.0f32, 2.0f32, 1.0f32];
+    let mut best_factor = 0.0f32;
+    for (field_idx, &fw) in field_weights.iter().enumerate() {
+        if (allowed_fields & (1u8 << field_idx)) == 0 || fw <= best_factor {
+            continue;
+        }
+        let field = field_idx as u32;
+        let mut ia = 0usize;
+        while ia < a.len() && (a[ia] & 3) != field {
+            ia += 1;
+        }
+        if ia >= a.len() {
+            continue;
+        }
+        let mut ib = 0usize;
+        while ib < b.len() && (b[ib] & 3) != field {
+            ib += 1;
+        }
+        if ib >= b.len() {
+            continue;
+        }
+        let mut min_span = u32::MAX;
+        loop {
+            let va = a[ia] >> 2;
+            let vb = b[ib] >> 2;
+            let span = va.abs_diff(vb) + 1;
+            if span < min_span {
+                min_span = span;
+                if min_span <= 2 {
+                    break;
+                }
+            }
+            if va <= vb {
+                ia += 1;
+                while ia < a.len() && (a[ia] & 3) != field {
+                    ia += 1;
+                }
+                if ia >= a.len() {
+                    break;
+                }
+            } else {
+                ib += 1;
+                while ib < b.len() && (b[ib] & 3) != field {
+                    ib += 1;
+                }
+                if ib >= b.len() {
+                    break;
+                }
+            }
+        }
+        if min_span < u32::MAX {
+            let slop = min_span.saturating_sub(2);
+            let factor = fw / (1.0 + slop as f32);
+            if factor > best_factor {
+                best_factor = factor;
+                if best_factor >= 3.0 {
+                    break;
+                }
+            }
+        }
+    }
+    (best_factor > 0.0).then_some(best_factor)
+}
+
 /// Internal field-masked proximity scorer (`bit 0 = title`, `bit 1 = code`, `bit 2 = body`) that
 /// skips fields ruled out by packed-TF flags and exits early on the maximum `3.0` title factor.
 pub fn best_weighted_proximity_masked(
@@ -751,6 +834,9 @@ pub fn best_weighted_proximity_masked(
     allowed_fields: u8,
 ) -> Option<f32> {
     let n = term_positions.len();
+    if n == 2 {
+        return best_weighted_proximity_2(term_positions[0], term_positions[1], allowed_fields);
+    }
     if !(2..=16).contains(&n) {
         return None;
     }

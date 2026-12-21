@@ -597,18 +597,12 @@ fn merge_filter_map<K: Eq + Hash + Clone>(
 fn finalize_chunks_to_segment(
     pool: &rayon::ThreadPool,
     threads: usize,
-    mut chunks: Vec<ChunkOutput>,
+    chunks: Vec<ChunkOutput>,
     docstore_cdict: Option<&EncoderDictionary<'static>>,
     index_dir: &Path,
     schema: &IndexSchema,
 ) -> io::Result<SegmentMeta> {
     let mut docids_builder = DocIdWriter::new();
-    let mut docstore_writer =
-        BufWriter::with_capacity(512 * 1024, File::create(index_dir.join("docstore.bin"))?);
-    let mut docstore_offset = 0u64;
-    let mut docstore_blocks: Vec<(u64, u32)> = Vec::new();
-    let mut docstore_tail: Vec<DocInput> = Vec::with_capacity(DOC_STORE_BLOCK_SIZE);
-
     let mut global_docs = 0u32;
     let mut sum_t = 0u64;
     let mut sum_c = 0u64;
@@ -624,132 +618,185 @@ fn finalize_chunks_to_segment(
         docids_builder.push_slice(&ch.doc_ids);
     }
 
-    let mut tenants_bm: FxHashMap<u32, RoaringBitmap> = FxHashMap::default();
-    let mut statuses_bm: FxHashMap<String, RoaringBitmap> = FxHashMap::default();
-    let mut categories_bm: FxHashMap<String, RoaringBitmap> = FxHashMap::default();
-    let mut years_bm: FxHashMap<u32, RoaringBitmap> = FxHashMap::default();
-
-    // Merge the 4 Roaring filter maps in parallel (chunks are strictly sorted by doc_id).
-    pool.scope(|s| {
-        let (cr, or) = (&chunks, &chunk_offsets);
-        let (t_bm, st_bm, cat_bm, y_bm) =
-            (&mut tenants_bm, &mut statuses_bm, &mut categories_bm, &mut years_bm);
-        s.spawn(move |_| merge_filter_map(cr, or, |ch| &ch.tenants, t_bm));
-        s.spawn(move |_| merge_filter_map(cr, or, |ch| &ch.statuses, st_bm));
-        s.spawn(move |_| merge_filter_map(cr, or, |ch| &ch.categories, cat_bm));
-        s.spawn(move |_| merge_filter_map(cr, or, |ch| &ch.years, y_bm));
-    });
-
-    // Parallel surface deduplication across workers.
-    let num_s = threads.max(1);
-    let mut surf_shards: Vec<Vec<(String, String, bool)>> =
-        (0..num_s).map(|_| Vec::new()).collect();
-    for ch in &mut chunks {
-        for (surf, (lid, in_tc)) in ch.surfaces.drain() {
-            let h = (FxBuildHasher.hash_one(surf.as_str()) as usize) % num_s;
-            surf_shards[h].push((surf, ch.local_terms[lid as usize].clone(), in_tc));
-        }
-    }
-    let deduped: Vec<Vec<(String, String, bool)>> = pool.install(|| {
-        surf_shards
-            .into_par_iter()
-            .map(|mut items| {
-                items.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-                let mut out: Vec<(String, String, bool)> = Vec::with_capacity(items.len());
-                for (surf, stem, in_tc) in items {
-                    if let Some(last) = out.last_mut() {
-                        if last.0 == surf {
-                            last.2 |= in_tc;
-                            continue;
-                        }
-                    }
-                    out.push((surf, stem, in_tc));
-                }
-                out
-            })
-            .collect()
-    });
-    let total_deduped: usize = deduped.iter().map(Vec::len).sum();
-    let mut sorted_surfaces: Vec<(String, String, bool)> = Vec::with_capacity(total_deduped);
-    for shard in deduped {
-        sorted_surfaces.extend(shard);
-    }
-
-    for ch in &mut chunks {
-        if docstore_tail.is_empty() && !ch.docstore_blocks.is_empty() {
-            for &(rel_off, blen) in &ch.docstore_blocks {
-                docstore_blocks.push((docstore_offset + rel_off, blen));
-            }
-            docstore_writer.write_all(&ch.docstore_bytes)?;
-            docstore_offset += ch.docstore_bytes.len() as u64;
-        }
-        docstore_tail.append(&mut ch.tail_docs);
-        ch.docstore_bytes = Vec::new();
-        ch.docstore_blocks = Vec::new();
-        ch.tenants = FxHashMap::default();
-        ch.statuses = FxHashMap::default();
-        ch.categories = FxHashMap::default();
-        ch.years = FxHashMap::default();
-    }
-
-    if !docstore_tail.is_empty() {
-        let mut cctx = new_docstore_cctx();
-        let mut raw_buf = Vec::with_capacity(DOC_STORE_BLOCK_SIZE * 512);
-        let mut comp_scratch = Vec::with_capacity(DOC_STORE_BLOCK_SIZE * 512);
-        let mut block_out = Vec::with_capacity(DOC_STORE_BLOCK_SIZE * 256);
-        let mut borrowed_slice: Vec<DocInputBorrowed<'_>> =
-            Vec::with_capacity(DOC_STORE_BLOCK_SIZE);
-        for slice in docstore_tail.chunks(DOC_STORE_BLOCK_SIZE) {
-            borrowed_slice.clear();
-            borrowed_slice.extend(slice.iter().map(DocInputBorrowed::from_doc));
-            block_out.clear();
-            encode_doc_block_borrowed_into(
-                &mut cctx,
-                docstore_cdict,
-                &borrowed_slice,
-                &mut raw_buf,
-                &mut comp_scratch,
-                &mut block_out,
-            );
-            docstore_blocks.push((docstore_offset, block_out.len() as u32));
-            docstore_writer.write_all(&block_out)?;
-            docstore_offset += block_out.len() as u64;
-        }
-        docstore_tail.clear();
-    }
-    docids_builder.write_to_file(&index_dir.join("docids.bin"))?;
-    docstore_writer.flush()?;
-    write_docstore_index(&index_dir.join("docstore.idx"), &docstore_blocks)?;
-    write_roaring_binary(
-        &index_dir.join("roaring.bin"),
-        &mut tenants_bm,
-        &mut statuses_bm,
-        &mut categories_bm,
-        &mut years_bm,
-    )?;
-
     let avgdl_title = (sum_t as f32) / (global_docs.max(1) as f32);
     let avgdl_code = (sum_c as f32) / (global_docs.max(1) as f32);
     let avgdl_body = (sum_b as f32) / (global_docs.max(1) as f32);
 
-    let all_terms = encode_final_sharded(
-        pool,
-        threads,
-        &chunks,
-        &chunk_offsets,
-        schema,
-        global_docs,
-        avgdl_title,
-        avgdl_code,
-        avgdl_body,
-        index_dir,
-    )?;
+    // Run 3 completely independent finalization tracks concurrently on `pool`:
+    // Track A: Roaring filter merge + `docids.bin` + `docstore.bin`/`.idx` + `roaring.bin` I/O
+    // Track B: Parallel surface hash-partition, dedup, and sort (zero serial string clones)
+    // Track C: Parallel sharded postings/positions encoding (`postings.bin`, `positions.bin`)
+    let num_s = (threads * 2).clamp(16, 64);
+    let mut io_res: io::Result<()> = Ok(());
+    let mut terms_res: io::Result<Vec<(String, TermMeta)>> = Ok(Vec::new());
+    let mut sorted_surfaces: Vec<(String, Option<String>, bool)> = Vec::new();
 
-    pool.install(|| sorted_surfaces.par_sort_unstable_by(|a, b| a.0.cmp(&b.0)));
+    pool.scope(|s| {
+        let chunks_ref = &chunks;
+        let offsets_ref = &chunk_offsets;
+        let io_slot = &mut io_res;
+        let terms_slot = &mut terms_res;
+        let surf_slot = &mut sorted_surfaces;
 
-    let (term_dict, infix_dict) = build_dicts(&all_terms, &sorted_surfaces, schema.min_infix_len);
-    let (dict_zst, infix_zst) =
-        pool.join(|| term_dict.serialize_zstd(), || infix_dict.serialize_zstd());
+        // Track A: Filter maps + docids + docstore + roaring writes
+        s.spawn(move |_| {
+            let mut tenants_bm: FxHashMap<u32, RoaringBitmap> = FxHashMap::default();
+            let mut statuses_bm: FxHashMap<String, RoaringBitmap> = FxHashMap::default();
+            let mut categories_bm: FxHashMap<String, RoaringBitmap> = FxHashMap::default();
+            let mut years_bm: FxHashMap<u32, RoaringBitmap> = FxHashMap::default();
+
+            rayon::scope(|rs| {
+                let (t_bm, st_bm, cat_bm, y_bm) =
+                    (&mut tenants_bm, &mut statuses_bm, &mut categories_bm, &mut years_bm);
+                rs.spawn(move |_| {
+                    merge_filter_map(chunks_ref, offsets_ref, |ch| &ch.tenants, t_bm);
+                });
+                rs.spawn(move |_| {
+                    merge_filter_map(chunks_ref, offsets_ref, |ch| &ch.statuses, st_bm);
+                });
+                rs.spawn(move |_| {
+                    merge_filter_map(chunks_ref, offsets_ref, |ch| &ch.categories, cat_bm);
+                });
+                rs.spawn(move |_| merge_filter_map(chunks_ref, offsets_ref, |ch| &ch.years, y_bm));
+            });
+
+            *io_slot = (|| -> io::Result<()> {
+                let mut docstore_writer = BufWriter::with_capacity(
+                    512 * 1024,
+                    File::create(index_dir.join("docstore.bin"))?,
+                );
+                let mut docstore_offset = 0u64;
+                let mut docstore_blocks: Vec<(u64, u32)> = Vec::new();
+                let mut docstore_tail: Vec<&DocInput> = Vec::with_capacity(DOC_STORE_BLOCK_SIZE);
+
+                for ch in chunks_ref {
+                    if docstore_tail.is_empty() && !ch.docstore_blocks.is_empty() {
+                        for &(rel_off, blen) in &ch.docstore_blocks {
+                            docstore_blocks.push((docstore_offset + rel_off, blen));
+                        }
+                        docstore_writer.write_all(&ch.docstore_bytes)?;
+                        docstore_offset += ch.docstore_bytes.len() as u64;
+                    }
+                    docstore_tail.extend(ch.tail_docs.iter());
+                }
+                if !docstore_tail.is_empty() {
+                    let mut cctx = new_docstore_cctx();
+                    let mut raw_buf = Vec::with_capacity(DOC_STORE_BLOCK_SIZE * 512);
+                    let mut comp_scratch = Vec::with_capacity(DOC_STORE_BLOCK_SIZE * 512);
+                    let mut block_out = Vec::with_capacity(DOC_STORE_BLOCK_SIZE * 256);
+                    let mut borrowed_slice: Vec<DocInputBorrowed<'_>> =
+                        Vec::with_capacity(DOC_STORE_BLOCK_SIZE);
+                    for slice in docstore_tail.chunks(DOC_STORE_BLOCK_SIZE) {
+                        borrowed_slice.clear();
+                        borrowed_slice.extend(slice.iter().map(|d| DocInputBorrowed::from_doc(d)));
+                        block_out.clear();
+                        encode_doc_block_borrowed_into(
+                            &mut cctx,
+                            docstore_cdict,
+                            &borrowed_slice,
+                            &mut raw_buf,
+                            &mut comp_scratch,
+                            &mut block_out,
+                        );
+                        docstore_blocks.push((docstore_offset, block_out.len() as u32));
+                        docstore_writer.write_all(&block_out)?;
+                        docstore_offset += block_out.len() as u64;
+                    }
+                }
+                docids_builder.write_to_file(&index_dir.join("docids.bin"))?;
+                docstore_writer.flush()?;
+                write_docstore_index(&index_dir.join("docstore.idx"), &docstore_blocks)?;
+                write_roaring_binary(
+                    &index_dir.join("roaring.bin"),
+                    &mut tenants_bm,
+                    &mut statuses_bm,
+                    &mut categories_bm,
+                    &mut years_bm,
+                )
+            })();
+        });
+
+        // Track B: Fully parallel surface partition + dedup + sort (borrows `&str` until deduped!)
+        s.spawn(move |_| {
+            type SurfaceBucket<'a> = Vec<(&'a str, &'a str, bool)>;
+            let per_chunk_buckets: Vec<Vec<SurfaceBucket<'_>>> = chunks_ref
+                .par_iter()
+                .map(|ch| {
+                    let mut b: Vec<SurfaceBucket<'_>> = (0..num_s).map(|_| Vec::new()).collect();
+                    for (surf, &(lid, in_tc)) in &ch.surfaces {
+                        let h = (FxBuildHasher.hash_one(surf.as_str()) as usize) % num_s;
+                        b[h].push((surf.as_str(), ch.local_terms[lid as usize].as_str(), in_tc));
+                    }
+                    b
+                })
+                .collect();
+
+            let deduped: Vec<Vec<(String, Option<String>, bool)>> = (0..num_s)
+                .into_par_iter()
+                .map(|shard_i| {
+                    let total_in: usize =
+                        per_chunk_buckets.iter().map(|cb| cb[shard_i].len()).sum();
+                    let mut items: Vec<(&str, &str, bool)> = Vec::with_capacity(total_in);
+                    for cb in &per_chunk_buckets {
+                        items.extend_from_slice(&cb[shard_i]);
+                    }
+                    items.sort_unstable_by(|a, b| a.0.cmp(b.0));
+                    let mut out: Vec<(String, Option<String>, bool)> =
+                        Vec::with_capacity(items.len());
+                    for (surf, stem, in_tc) in items {
+                        if let Some(last) = out.last_mut() {
+                            if last.0 == surf {
+                                last.2 |= in_tc;
+                                continue;
+                            }
+                        }
+                        let stem_opt = (stem != surf).then(|| stem.to_owned());
+                        out.push((surf.to_owned(), stem_opt, in_tc));
+                    }
+                    out
+                })
+                .collect();
+
+            let total_deduped: usize = deduped.iter().map(Vec::len).sum();
+            let mut merged = Vec::with_capacity(total_deduped);
+            for shard in deduped {
+                merged.extend(shard);
+            }
+            merged.par_sort_unstable_by(|a, b| a.0.cmp(&b.0));
+            *surf_slot = merged;
+        });
+
+        // Track C: Parallel sharded postings/positions encoding
+        s.spawn(move |_| {
+            *terms_slot = encode_final_sharded(
+                threads,
+                chunks_ref,
+                offsets_ref,
+                schema,
+                global_docs,
+                avgdl_title,
+                avgdl_code,
+                avgdl_body,
+                index_dir,
+            );
+        });
+    });
+
+    io_res?;
+    let all_terms = terms_res?;
+
+    // Overlap parallel deallocation of `chunks` with `build_dicts` + `serialize_zstd` (~20 ms saved).
+    let ((), (dict_zst, infix_zst, (unique_stems, unique_surfaces))) = pool.join(
+        || chunks.into_par_iter().for_each(drop),
+        || {
+            let (term_dict, infix_dict) =
+                build_dicts(&all_terms, &sorted_surfaces, schema.min_infix_len);
+            let counts = (term_dict.num_terms() as u32, infix_dict.surface_meta.len() as u32);
+            let (dz, iz) =
+                rayon::join(|| term_dict.serialize_zstd(), || infix_dict.serialize_zstd());
+            (dz, iz, counts)
+        },
+    );
     fs::write(index_dir.join("dict.zst"), dict_zst?)?;
     fs::write(index_dir.join("infix.zst"), infix_zst?)?;
 
@@ -758,8 +805,8 @@ fn finalize_chunks_to_segment(
         avgdl_title,
         avgdl_code,
         avgdl_body,
-        unique_stems: term_dict.num_terms() as u32,
-        unique_surfaces: infix_dict.surface_meta.len() as u32,
+        unique_stems,
+        unique_surfaces,
     };
     fs::write(
         index_dir.join("meta.json"),
@@ -1057,7 +1104,6 @@ pub fn compact_segments_and_l0(
 
 #[expect(clippy::too_many_arguments, reason = "unified sharded encoder pipeline")]
 fn encode_final_sharded(
-    pool: &rayon::ThreadPool,
     threads: usize,
     chunks: &[ChunkOutput],
     offsets: &[u32],
@@ -1068,173 +1114,222 @@ fn encode_final_sharded(
     avgdl_body: f32,
     index_dir: &Path,
 ) -> io::Result<Vec<(String, TermMeta)>> {
-    let num_shards = threads.max(1);
+    type TermShardBucket<'a> = Vec<(&'a str, u16, u32)>;
+    // Fine-grained sharding (4× threads, 64..=128) eliminates Zipfian tail-straggler shards where
+    // several top-frequency terms collide onto a single core.
+    let num_shards = (threads * 4).clamp(64, 128);
 
-    // Hash-partition `(term, chunk_idx, local_id)` directly into `num_shards` flat Vecs
-    // (zero per-term heap Vecs, zero global FxHashMap) and sort/group in parallel.
-    let total_entries: usize = chunks.iter().map(|c| c.local_terms.len()).sum();
-    let per_shard_cap = (total_entries / num_shards) + 64;
-    let mut sharded: Vec<Vec<(&str, u16, u32)>> =
-        (0..num_shards).map(|_| Vec::with_capacity(per_shard_cap)).collect();
-    for (ci, ch) in chunks.iter().enumerate() {
-        let ci16 = ci as u16;
-        for (lid, term) in ch.local_terms.iter().enumerate() {
-            let h = (FxBuildHasher.hash_one(term.as_str()) as usize) % num_shards;
-            sharded[h].push((term.as_str(), ci16, lid as u32));
-        }
-    }
+    // Fully parallel hash-partition of `(term, chunk_idx, local_id)` across chunks -> shards.
+    let per_chunk_shards: Vec<Vec<TermShardBucket<'_>>> = chunks
+        .par_iter()
+        .enumerate()
+        .map(|(ci, ch)| {
+            let ci16 = ci as u16;
+            let mut b: Vec<TermShardBucket<'_>> = (0..num_shards).map(|_| Vec::new()).collect();
+            for (lid, term) in ch.local_terms.iter().enumerate() {
+                let h = (FxBuildHasher.hash_one(term.as_str()) as usize) % num_shards;
+                b[h].push((term.as_str(), ci16, lid as u32));
+            }
+            b
+        })
+        .collect();
 
-    let shard_results: Vec<ShardResult> = pool.install(|| {
-        sharded
-            .into_par_iter()
-            .map(|mut items| {
-                items.sort_unstable_by(|a, b| a.0.cmp(b.0).then_with(|| a.1.cmp(&b.1)));
+    let shard_results: Vec<ShardResult> = (0..num_shards)
+        .into_par_iter()
+        .map(|shard_i| {
+            let cap: usize = per_chunk_shards.iter().map(|cb| cb[shard_i].len()).sum();
+            let mut items: Vec<(&str, u16, u32)> = Vec::with_capacity(cap);
+            for cb in &per_chunk_shards {
+                items.extend_from_slice(&cb[shard_i]);
+            }
+            items.sort_unstable_by(|a, b| a.0.cmp(b.0).then_with(|| a.1.cmp(&b.1)));
 
-                let mut local_metas = Vec::with_capacity(items.len());
-                let mut local_postings = Vec::with_capacity(1 << 18);
-                let mut local_positions = Vec::with_capacity(1 << 18);
-                let mut enc_scratch = EncodeScratch::default();
+            let mut local_metas = Vec::with_capacity(items.len());
+            let mut local_postings = Vec::with_capacity(1 << 18);
+            let mut local_positions = Vec::with_capacity(1 << 18);
+            let mut enc_scratch = EncodeScratch::default();
 
-                let mut doc_ids_buf = Vec::with_capacity(2048);
-                let mut packed_tfs_buf = Vec::with_capacity(2048);
-                let mut pos_ranges_buf: Vec<(u32, u32)> = Vec::with_capacity(2048);
-                let mut pos_flat_buf: Vec<u32> = Vec::with_capacity(8192);
+            let mut doc_ids_buf = Vec::with_capacity(2048);
+            let mut packed_tfs_buf = Vec::with_capacity(2048);
+            let mut pos_ranges_buf: Vec<(u32, u32)> = Vec::with_capacity(2048);
+            let mut pos_flat_buf: Vec<u32> = Vec::with_capacity(8192);
 
-                let mut idx = 0usize;
-                let n = items.len();
-                while idx < n {
-                    let term = items[idx].0;
-                    let start = idx;
+            let mut idx = 0usize;
+            let n = items.len();
+            while idx < n {
+                let term = items[idx].0;
+                let start = idx;
+                idx += 1;
+                while idx < n && items[idx].0 == term {
                     idx += 1;
-                    while idx < n && items[idx].0 == term {
-                        idx += 1;
-                    }
-
-                    // Ultra-fast zero-copy path for singleton `df == 1, pos_len == 1` terms.
-                    if idx - start == 1 {
-                        let (_, ci, lid) = items[start];
-                        let ch = &chunks[ci as usize];
-                        let plist = &ch.postings[lid as usize];
-                        if plist.len() == 1 && plist[0].pos_len == 1 {
-                            let p = &plist[0];
-                            let li = p.local_doc as usize;
-                            let qtf = pack_bm25f_tf(
-                                schema,
-                                u32::from(p.tf_title),
-                                u32::from(p.tf_code),
-                                u32::from(p.tf_body()),
-                                f32::from(ch.dl_title[li]),
-                                f32::from(ch.dl_code[li]),
-                                f32::from(ch.dl_body[li]),
-                                avgdl_title,
-                                avgdl_code,
-                                avgdl_body,
-                            );
-                            let d = offsets[ci as usize] + p.local_doc;
-                            let pos0 = ch.pos_arena[p.pos_start as usize];
-                            let sc = bm25f_score_from_qtf(idf(total_docs, 1), qtf);
-                            local_metas
-                                .push((term.to_owned(), TermMeta::new_pulsed(d, qtf, pos0, sc)));
-                            continue;
-                        }
-                    }
-
-                    doc_ids_buf.clear();
-                    packed_tfs_buf.clear();
-                    pos_ranges_buf.clear();
-                    pos_flat_buf.clear();
-                    for &(_, ci, lid) in &items[start..idx] {
-                        let ch = &chunks[ci as usize];
-                        let base = offsets[ci as usize];
-                        for p in &ch.postings[lid as usize] {
-                            let li = p.local_doc as usize;
-                            let qtf = pack_bm25f_tf(
-                                schema,
-                                u32::from(p.tf_title),
-                                u32::from(p.tf_code),
-                                u32::from(p.tf_body()),
-                                f32::from(ch.dl_title[li]),
-                                f32::from(ch.dl_code[li]),
-                                f32::from(ch.dl_body[li]),
-                                avgdl_title,
-                                avgdl_code,
-                                avgdl_body,
-                            );
-                            doc_ids_buf.push(base + p.local_doc);
-                            packed_tfs_buf.push(qtf);
-                            let dst_start = pos_flat_buf.len() as u32;
-                            let plen = u32::from(p.pos_len);
-                            pos_flat_buf.extend_from_slice(
-                                &ch.pos_arena[p.pos_start as usize..(p.pos_start + plen) as usize],
-                            );
-                            pos_ranges_buf.push((dst_start, plen));
-                        }
-                    }
-
-                    let df = doc_ids_buf.len() as u32;
-                    let term_idf = idf(total_docs, df);
-                    let p_off = local_postings.len() as u64;
-                    let pos_off = local_positions.len() as u64;
-                    let (block_count, max_score) = encode_posting_list_flat(
-                        term_idf,
-                        &doc_ids_buf,
-                        &packed_tfs_buf,
-                        &pos_ranges_buf,
-                        &pos_flat_buf,
-                        &mut local_postings,
-                        &mut local_positions,
-                        &mut enc_scratch,
-                    );
-                    let p_len = (local_postings.len() as u64 - p_off) as u32;
-                    local_metas.push((
-                        term.to_owned(),
-                        TermMeta {
-                            df,
-                            postings_offset: p_off,
-                            positions_offset: pos_off,
-                            postings_len: p_len,
-                            block_count,
-                            max_score,
-                        },
-                    ));
                 }
-                (local_metas, local_postings, local_positions)
-            })
-            .collect()
-    });
-    stream_shards_to_disk(pool, shard_results, index_dir)
+
+                // Ultra-fast zero-copy path for singleton `df == 1, pos_len == 1` terms.
+                if idx - start == 1 {
+                    let (_, ci, lid) = items[start];
+                    let ch = &chunks[ci as usize];
+                    let plist = &ch.postings[lid as usize];
+                    if plist.len() == 1 && plist[0].pos_len == 1 {
+                        let p = &plist[0];
+                        let li = p.local_doc as usize;
+                        let qtf = pack_bm25f_tf(
+                            schema,
+                            u32::from(p.tf_title),
+                            u32::from(p.tf_code),
+                            u32::from(p.tf_body()),
+                            f32::from(ch.dl_title[li]),
+                            f32::from(ch.dl_code[li]),
+                            f32::from(ch.dl_body[li]),
+                            avgdl_title,
+                            avgdl_code,
+                            avgdl_body,
+                        );
+                        let d = offsets[ci as usize] + p.local_doc;
+                        let pos0 = ch.pos_arena[p.pos_start as usize];
+                        let sc = bm25f_score_from_qtf(idf(total_docs, 1), qtf);
+                        local_metas.push((term.to_owned(), TermMeta::new_pulsed(d, qtf, pos0, sc)));
+                        continue;
+                    }
+                }
+
+                doc_ids_buf.clear();
+                packed_tfs_buf.clear();
+                pos_ranges_buf.clear();
+                pos_flat_buf.clear();
+                for &(_, ci, lid) in &items[start..idx] {
+                    let ch = &chunks[ci as usize];
+                    let base = offsets[ci as usize];
+                    for p in &ch.postings[lid as usize] {
+                        let li = p.local_doc as usize;
+                        let qtf = pack_bm25f_tf(
+                            schema,
+                            u32::from(p.tf_title),
+                            u32::from(p.tf_code),
+                            u32::from(p.tf_body()),
+                            f32::from(ch.dl_title[li]),
+                            f32::from(ch.dl_code[li]),
+                            f32::from(ch.dl_body[li]),
+                            avgdl_title,
+                            avgdl_code,
+                            avgdl_body,
+                        );
+                        doc_ids_buf.push(base + p.local_doc);
+                        packed_tfs_buf.push(qtf);
+                        let dst_start = pos_flat_buf.len() as u32;
+                        let plen = u32::from(p.pos_len);
+                        pos_flat_buf.extend_from_slice(
+                            &ch.pos_arena[p.pos_start as usize..(p.pos_start + plen) as usize],
+                        );
+                        pos_ranges_buf.push((dst_start, plen));
+                    }
+                }
+
+                let df = doc_ids_buf.len() as u32;
+                let term_idf = idf(total_docs, df);
+                let p_off = local_postings.len() as u64;
+                let pos_off = local_positions.len() as u64;
+                let (block_count, max_score) = encode_posting_list_flat(
+                    term_idf,
+                    &doc_ids_buf,
+                    &packed_tfs_buf,
+                    &pos_ranges_buf,
+                    &pos_flat_buf,
+                    &mut local_postings,
+                    &mut local_positions,
+                    &mut enc_scratch,
+                );
+                let p_len = (local_postings.len() as u64 - p_off) as u32;
+                local_metas.push((
+                    term.to_owned(),
+                    TermMeta {
+                        df,
+                        postings_offset: p_off,
+                        positions_offset: pos_off,
+                        postings_len: p_len,
+                        block_count,
+                        max_score,
+                    },
+                ));
+            }
+            (local_metas, local_postings, local_positions)
+        })
+        .collect();
+    stream_shards_to_disk(shard_results, index_dir)
 }
 
 fn stream_shards_to_disk(
-    pool: &rayon::ThreadPool,
-    shard_results: Vec<ShardResult>,
+    mut shard_results: Vec<ShardResult>,
     index_dir: &Path,
 ) -> io::Result<Vec<(String, TermMeta)>> {
-    let mut postings_writer =
-        BufWriter::with_capacity(256 * 1024, File::create(index_dir.join("postings.bin"))?);
-    let mut positions_writer =
-        BufWriter::with_capacity(256 * 1024, File::create(index_dir.join("positions.bin"))?);
+    let mut p_bases = Vec::with_capacity(shard_results.len());
+    let mut pos_bases = Vec::with_capacity(shard_results.len());
     let mut p_base = 0u64;
     let mut pos_base = 0u64;
-    let total_terms: usize = shard_results.iter().map(|(m, _, _)| m.len()).sum();
-    let mut all_terms: Vec<(String, TermMeta)> = Vec::with_capacity(total_terms);
-
-    for (metas, p_bytes, pos_bytes) in shard_results {
-        for (term, mut meta) in metas {
-            if !meta.is_pulsed() {
-                meta.postings_offset += p_base;
-                meta.positions_offset += pos_base;
-            }
-            all_terms.push((term, meta));
-        }
-        postings_writer.write_all(&p_bytes)?;
-        positions_writer.write_all(&pos_bytes)?;
+    let mut total_terms = 0usize;
+    for (metas, p_bytes, pos_bytes) in &shard_results {
+        p_bases.push(p_base);
+        pos_bases.push(pos_base);
         p_base += p_bytes.len() as u64;
         pos_base += pos_bytes.len() as u64;
+        total_terms += metas.len();
     }
-    postings_writer.flush()?;
-    positions_writer.flush()?;
-    pool.install(|| all_terms.par_sort_unstable_by(|a, b| a.0.cmp(&b.0)));
+
+    // Overlap `postings.bin` write, `positions.bin` write, and `all_terms` merge+sort concurrently.
+    let mut all_terms: Vec<(String, TermMeta)> = Vec::with_capacity(total_terms);
+    let mut p_res: io::Result<()> = Ok(());
+    let mut pos_res: io::Result<()> = Ok(());
+
+    let metas_list: Vec<Vec<(String, TermMeta)>> =
+        shard_results.iter_mut().map(|(m, _, _)| std::mem::take(m)).collect();
+
+    rayon::scope(|s| {
+        let sr = &shard_results;
+        let p_slot = &mut p_res;
+        let pos_slot = &mut pos_res;
+        let terms_slot = &mut all_terms;
+
+        s.spawn(move |_| {
+            *p_slot = (|| -> io::Result<()> {
+                let mut w = BufWriter::with_capacity(
+                    512 * 1024,
+                    File::create(index_dir.join("postings.bin"))?,
+                );
+                for (_, p_bytes, _) in sr {
+                    w.write_all(p_bytes)?;
+                }
+                w.flush()
+            })();
+        });
+        s.spawn(move |_| {
+            *pos_slot = (|| -> io::Result<()> {
+                let mut w = BufWriter::with_capacity(
+                    512 * 1024,
+                    File::create(index_dir.join("positions.bin"))?,
+                );
+                for (_, _, pos_bytes) in sr {
+                    w.write_all(pos_bytes)?;
+                }
+                w.flush()
+            })();
+        });
+        s.spawn(move |_| {
+            for (idx, metas) in metas_list.into_iter().enumerate() {
+                let pb = p_bases[idx];
+                let posb = pos_bases[idx];
+                for (term, mut meta) in metas {
+                    if !meta.is_pulsed() {
+                        meta.postings_offset += pb;
+                        meta.positions_offset += posb;
+                    }
+                    terms_slot.push((term, meta));
+                }
+            }
+            terms_slot.par_sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        });
+    });
+
+    p_res?;
+    pos_res?;
     Ok(all_terms)
 }
 
@@ -1572,6 +1667,185 @@ fn partition_count(total: usize, threads: usize, align: usize) -> Vec<(usize, us
     out
 }
 
+#[inline]
+fn fast_parse_json_str<'a>(line: &'a [u8], i: &mut usize) -> Option<Cow<'a, str>> {
+    if *i >= line.len() {
+        return None;
+    }
+    if line[*i..].starts_with(b"null") {
+        *i += 4;
+        return Some(Cow::Borrowed(""));
+    }
+    if line[*i] != b'"' {
+        return None;
+    }
+    *i += 1;
+    let start = *i;
+    while *i < line.len() {
+        let b = line[*i];
+        if b == b'"' {
+            let s = std::str::from_utf8(&line[start..*i]).ok()?;
+            *i += 1;
+            return Some(Cow::Borrowed(s));
+        }
+        if b == b'\\' || b < 0x20 {
+            return None;
+        }
+        *i += 1;
+    }
+    None
+}
+
+/// Fast zero-copy JSONL parser for flat unescaped `DocInputBorrowed` objects (skips `serde_json`
+/// state-machine overhead on ~95%+ of flat JSONL records; bails cleanly to `serde_json` on any
+/// escape sequence, nested value, or syntax edge case).
+#[inline]
+fn fast_parse_doc_line(line: &[u8]) -> Option<DocInputBorrowed<'_>> {
+    let n = line.len();
+    let mut i = 0usize;
+    while i < n && line[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    if i >= n || line[i] != b'{' {
+        return None;
+    }
+    i += 1;
+    let mut id: Option<u64> = None;
+    let mut tenant_id = 0u32;
+    let mut category: Cow<'_, str> = Cow::Borrowed("");
+    let mut status: Cow<'_, str> = Cow::Borrowed("");
+    let mut year = 0u32;
+    let mut code: Cow<'_, str> = Cow::Borrowed("");
+    let mut title: Cow<'_, str> = Cow::Borrowed("");
+    let mut body: Cow<'_, str> = Cow::Borrowed("");
+    let mut first_field = true;
+
+    while i < n {
+        while i < n && line[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= n {
+            return None;
+        }
+        if line[i] == b'}' {
+            i += 1;
+            while i < n && line[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i != n {
+                return None;
+            }
+            return Some(DocInputBorrowed {
+                id: id?,
+                tenant_id,
+                category,
+                status,
+                year,
+                code,
+                title,
+                body,
+            });
+        }
+        if !first_field {
+            if line[i] != b',' {
+                return None;
+            }
+            i += 1;
+            while i < n && line[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i >= n {
+                return None;
+            }
+        }
+        first_field = false;
+        if line[i] != b'"' {
+            return None;
+        }
+        i += 1;
+        let ks = i;
+        while i < n && line[i] != b'"' {
+            if line[i] == b'\\' {
+                return None;
+            }
+            i += 1;
+        }
+        if i >= n {
+            return None;
+        }
+        let key = &line[ks..i];
+        i += 1;
+        while i < n && line[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= n || line[i] != b':' {
+            return None;
+        }
+        i += 1;
+        while i < n && line[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= n {
+            return None;
+        }
+        match key {
+            b"id" => {
+                let mut v = 0u64;
+                let ds = i;
+                while i < n && line[i].is_ascii_digit() {
+                    v = v.checked_mul(10)?.checked_add(u64::from(line[i] - b'0'))?;
+                    i += 1;
+                }
+                if i == ds {
+                    return None;
+                }
+                id = Some(v);
+            }
+            b"tenant_id" => {
+                if line[i..].starts_with(b"null") {
+                    i += 4;
+                    tenant_id = 0;
+                } else {
+                    let mut v = 0u32;
+                    let ds = i;
+                    while i < n && line[i].is_ascii_digit() {
+                        v = v.checked_mul(10)?.checked_add(u32::from(line[i] - b'0'))?;
+                        i += 1;
+                    }
+                    if i == ds {
+                        return None;
+                    }
+                    tenant_id = v;
+                }
+            }
+            b"year" => {
+                if line[i..].starts_with(b"null") {
+                    i += 4;
+                    year = 0;
+                } else {
+                    let mut v = 0u32;
+                    let ds = i;
+                    while i < n && line[i].is_ascii_digit() {
+                        v = v.checked_mul(10)?.checked_add(u32::from(line[i] - b'0'))?;
+                        i += 1;
+                    }
+                    if i == ds {
+                        return None;
+                    }
+                    year = v;
+                }
+            }
+            b"category" => category = fast_parse_json_str(line, &mut i)?,
+            b"status" => status = fast_parse_json_str(line, &mut i)?,
+            b"code" => code = fast_parse_json_str(line, &mut i)?,
+            b"title" => title = fast_parse_json_str(line, &mut i)?,
+            b"body" => body = fast_parse_json_str(line, &mut i)?,
+            _ => return None,
+        }
+    }
+    None
+}
+
 fn process_chunk_sorted_lines(
     data: &[u8],
     keys: &[SortLineKey],
@@ -1581,14 +1855,19 @@ fn process_chunk_sorted_lines(
     process_chunk_docs(
         keys.len(),
         keys.iter().map(|k| {
-            serde_json::from_slice::<DocInputBorrowed<'_>>(&data[k.start..k.end]).map_err(|e| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!(
-                        "invalid JSONL document (expected numeric `id` and string fields): {e}"
-                    ),
-                )
-            })
+            let line = &data[k.start..k.end];
+            if let Some(doc) = fast_parse_doc_line(line) {
+                Ok(doc)
+            } else {
+                serde_json::from_slice::<DocInputBorrowed<'_>>(line).map_err(|e| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "invalid JSONL document (expected numeric `id` and string fields): {e}"
+                        ),
+                    )
+                })
+            }
         }),
         schema,
         docstore_cdict,

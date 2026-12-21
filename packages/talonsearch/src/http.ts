@@ -56,7 +56,8 @@ function assertSafeDocId(id: number): void {
 export class TalonHttpClient {
   private readonly baseUrl: string;
   private readonly unix: string | undefined;
-  private readonly defaultHeaders: Record<string, string> | undefined;
+  private readonly getHeaders: Record<string, string> | undefined;
+  private readonly jsonHeaders: Record<string, string>;
   private readonly timeoutMs: number | undefined;
   private readonly fetchImpl: typeof fetch;
 
@@ -72,20 +73,21 @@ export class TalonHttpClient {
     }
     this.baseUrl = (options.baseUrl ?? "http://127.0.0.1:7700").replace(/\/+$/, "");
     this.unix = options.unix;
-    this.defaultHeaders = options.headers;
+    this.getHeaders =
+      options.headers && Object.keys(options.headers).length > 0
+        ? { ...options.headers }
+        : undefined;
+    this.jsonHeaders = { ...options.headers, "content-type": "application/json" };
     this.timeoutMs = options.timeoutMs;
     this.fetchImpl = options.fetch ?? globalThis.fetch;
   }
 
   private async requestJson<T>(method: string, route: string, body?: unknown): Promise<T> {
-    const headers: Record<string, string> = { ...this.defaultHeaders };
-    if (body !== undefined) {
-      headers["content-type"] = "application/json";
-    }
+    const hasBody = body !== undefined;
     const init: BunFetchInit = {
       method,
-      headers: Object.keys(headers).length > 0 ? headers : undefined,
-      body: body !== undefined ? JSON.stringify(body) : undefined,
+      headers: hasBody ? this.jsonHeaders : this.getHeaders,
+      body: hasBody ? JSON.stringify(body) : undefined,
       signal: this.timeoutMs !== undefined ? AbortSignal.timeout(this.timeoutMs) : undefined,
     };
     if (this.unix) {

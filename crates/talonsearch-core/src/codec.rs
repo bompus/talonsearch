@@ -6,17 +6,32 @@ use zstd::dict::DecoderDictionary;
 pub const BLOCK_LEN: usize = BitPacker4x::BLOCK_LEN; // 128
 pub const SKIP_STRIDE: u32 = 32;
 pub const SKIP_ENTRY_BYTES: usize = 16;
+pub const STRIDE_MAX_QTF_MASK: u8 = 0x3f;
+pub const STRIDE_HAS_TITLE_CODE: u8 = 0x40;
+pub const STRIDE_HAS_TITLE: u8 = 0x80;
 pub const VARINT_MODE: u8 = 255;
 pub const TF_VARINT_NIBBLE: u8 = 15;
 pub const COLD_ZSTD_LEVEL: i32 = 9;
 
-/// Trailing 2-level skip-table byte length appended to `postings.bin` for lists with `> SKIP_STRIDE` blocks.
+/// Number of 16-byte skip checkpoints appended for lists with `> SKIP_STRIDE` blocks.
 #[inline]
-pub const fn skip_table_bytes(block_count: u32) -> usize {
+pub const fn skip_entries_count(block_count: u32) -> usize {
     if block_count <= SKIP_STRIDE {
         0
     } else {
-        (((block_count - 1) / SKIP_STRIDE) as usize) * SKIP_ENTRY_BYTES
+        ((block_count - 1) / SKIP_STRIDE) as usize
+    }
+}
+
+/// Trailing skip-table byte length appended to `postings.bin` for lists with `> SKIP_STRIDE` blocks:
+/// `num_skips * 16` checkpoint bytes followed by `num_skips + 1` per-stride `max_qtf` bytes.
+#[inline]
+pub const fn skip_table_bytes(block_count: u32) -> usize {
+    let n = skip_entries_count(block_count);
+    if n == 0 {
+        0
+    } else {
+        n * SKIP_ENTRY_BYTES + (n + 1)
     }
 }
 
@@ -378,6 +393,7 @@ pub struct EncodeScratch {
     pub deltas_scratch: Vec<u32>,
     pub multi_lens: Vec<u32>,
     pub skip_entries: Vec<(u32, u32, u32, u32)>,
+    pub stride_max_qtfs: Vec<u8>,
 }
 
 impl Default for EncodeScratch {
@@ -392,6 +408,7 @@ impl Default for EncodeScratch {
             deltas_scratch: Vec::with_capacity(512),
             multi_lens: Vec::with_capacity(BLOCK_LEN),
             skip_entries: Vec::with_capacity(64),
+            stride_max_qtfs: Vec::with_capacity(65),
         }
     }
 }
@@ -675,6 +692,7 @@ pub fn encode_posting_list_flat(
     let list_p_start = postings_out.len();
     let list_pos_start = positions_out.len();
     scratch.skip_entries.clear();
+    scratch.stride_max_qtfs.clear();
 
     let mut idx = 0usize;
     let total = doc_ids.len();
@@ -690,13 +708,16 @@ pub fn encode_posting_list_flat(
 
         let first_doc = docs_slice[0];
         let last_doc = docs_slice[cnt - 1];
-        if block_count > 0 && block_count.is_multiple_of(SKIP_STRIDE) {
-            scratch.skip_entries.push((
-                prev_last_doc,
-                first_doc,
-                (postings_out.len() - list_p_start) as u32,
-                (positions_out.len() - list_pos_start) as u32,
-            ));
+        if block_count.is_multiple_of(SKIP_STRIDE) {
+            if block_count > 0 {
+                scratch.skip_entries.push((
+                    prev_last_doc,
+                    first_doc,
+                    (postings_out.len() - list_p_start) as u32,
+                    (positions_out.len() - list_pos_start) as u32,
+                ));
+            }
+            scratch.stride_max_qtfs.push(0);
         }
         let mut max_q6 = 1u32;
         let mut has_title_code = false;
@@ -709,6 +730,14 @@ pub fn encode_posting_list_flat(
             if (tf & 2) != 0 {
                 has_title = true;
             }
+        }
+        if let Some(smq) = scratch.stride_max_qtfs.last_mut() {
+            let cur_q = *smq & STRIDE_MAX_QTF_MASK;
+            let q = (max_q6.min(63) as u8).max(cur_q);
+            let flags = (*smq & !STRIDE_MAX_QTF_MASK)
+                | (u8::from(has_title_code) * STRIDE_HAS_TITLE_CODE)
+                | (u8::from(has_title) * STRIDE_HAS_TITLE);
+            *smq = q | flags;
         }
         let block_max_score = term_idf * TF_SAT_LUT[(max_q6 as usize).min(63)];
         if block_max_score > term_max_score {
@@ -816,13 +845,16 @@ pub fn encode_posting_list_flat(
         block_count += 1;
     }
 
-    // Append trailing 2-level skip table (`(prev_last_doc, first_doc, rel_block_off, rel_pos_off)`)
-    // for lists with `> SKIP_STRIDE` blocks so `advance_to` jumps directly in O(log(blocks/32)).
-    for &(prev_ld, fdoc, rel_boff, rel_poff) in &scratch.skip_entries {
-        postings_out.extend_from_slice(&prev_ld.to_le_bytes());
-        postings_out.extend_from_slice(&fdoc.to_le_bytes());
-        postings_out.extend_from_slice(&rel_boff.to_le_bytes());
-        postings_out.extend_from_slice(&rel_poff.to_le_bytes());
+    // Append trailing skip table: `num_skips * 16` checkpoint bytes followed by `num_skips + 1`
+    // per-stride `max_qtf` bytes (so single-term top-K skips 32-block strides in 1 byte compare).
+    if !scratch.skip_entries.is_empty() {
+        for &(prev_ld, fdoc, rel_boff, rel_poff) in &scratch.skip_entries {
+            postings_out.extend_from_slice(&prev_ld.to_le_bytes());
+            postings_out.extend_from_slice(&fdoc.to_le_bytes());
+            postings_out.extend_from_slice(&rel_boff.to_le_bytes());
+            postings_out.extend_from_slice(&rel_poff.to_le_bytes());
+        }
+        postings_out.extend_from_slice(&scratch.stride_max_qtfs);
     }
 
     (block_count, term_max_score)
@@ -855,15 +887,30 @@ pub fn decode_block_docs(
         for (i, slot) in out_docs.iter_mut().enumerate() {
             *slot = base + i as u32;
         }
-    } else {
-        if hdr.has_doc_pfor() {
-            let n_exc = block_payload[1] as usize;
-            decode_pfor_chunk_into(bp, &block_payload[2..], hdr.doc_bits, n_exc, out_docs);
-        } else {
-            bp.decompress(block_payload, out_docs, hdr.doc_bits);
-        }
+    } else if hdr.has_doc_pfor() {
+        let n_exc = block_payload[1] as usize;
+        decode_pfor_chunk_into(bp, &block_payload[2..], hdr.doc_bits, n_exc, out_docs);
         let mut prev = hdr.first_doc;
         out_docs[0] = prev;
+        for slot in out_docs.iter_mut().skip(1) {
+            prev += *slot + 1;
+            *slot = prev;
+        }
+    } else if hdr.first_doc > 0 {
+        // Pure BP128: fused SIMD bit-unpack + strictly-sorted delta prefix-sum (zero scalar chain).
+        // `gap_docs[0] == 0`, so `initial = Some(first_doc - 1)` yields `out[0] = first_doc` and
+        // `out[i] = out[i - 1] + 1 + gap_docs[i]`.
+        bp.decompress_strictly_sorted(
+            Some(hdr.first_doc - 1),
+            block_payload,
+            out_docs,
+            hdr.doc_bits,
+        );
+    } else {
+        // `first_doc == 0` with `gap_docs[0] == 0`: `None` starts at 0 with +1 between slots.
+        bp.decompress(block_payload, out_docs, hdr.doc_bits);
+        let mut prev = 0u32;
+        out_docs[0] = 0;
         for slot in out_docs.iter_mut().skip(1) {
             prev += *slot + 1;
             *slot = prev;
@@ -1101,16 +1148,15 @@ fn ensure_deltas_decoded(
     let target = needed_end.min(total);
     let mut c = cache.stream_cursor;
     let mut decoded = cache.deltas.len();
-    let mut tmp = [0u32; BLOCK_LEN];
     while decoded < target && decoded + BLOCK_LEN <= total {
         let bits = slice[c];
         let n_exc = slice[c + 1] as usize;
         c += 2;
-        if bits == 0 && n_exc == 0 {
-            cache.deltas.resize(decoded + BLOCK_LEN, 0);
-        } else {
-            c += decode_pfor_chunk_into(bp, &slice[c..], bits, n_exc, &mut tmp);
-            cache.deltas.extend_from_slice(&tmp);
+        cache.deltas.resize(decoded + BLOCK_LEN, 0);
+        if bits != 0 || n_exc != 0 {
+            let dst: &mut [u32; BLOCK_LEN] =
+                (&mut cache.deltas[decoded..decoded + BLOCK_LEN]).try_into().unwrap();
+            c += decode_pfor_chunk_into(bp, &slice[c..], bits, n_exc, dst);
         }
         decoded += BLOCK_LEN;
     }

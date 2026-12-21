@@ -3,8 +3,9 @@ use crate::analyzer::{
 };
 use crate::codec::{
     bm25f_score_from_qtf, decode_block_docs, decode_block_tfs, extract_doc_positions, idf,
-    prepare_block_positions, skip_table_bytes, BlockHeader, DecodedPosBlock, BLOCK_LEN,
-    SKIP_ENTRY_BYTES, SKIP_STRIDE,
+    prepare_block_positions, skip_entries_count, skip_table_bytes, BlockHeader, DecodedPosBlock,
+    BLOCK_LEN, SKIP_ENTRY_BYTES, SKIP_STRIDE, STRIDE_HAS_TITLE, STRIDE_HAS_TITLE_CODE,
+    STRIDE_MAX_QTF_MASK, TF_SAT_LUT,
 };
 use crate::dict::{pack_gram_key, FrontCodedBlockCache, InfixDict, TermMeta};
 use crate::doc::{
@@ -19,9 +20,28 @@ use bitpacking::{BitPacker, BitPacker4x};
 use roaring::RoaringBitmap;
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::borrow::Cow;
+use std::cell::RefCell;
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 use std::sync::Arc;
+
+struct PosScratchPool {
+    caches: [DecodedPosBlock; 4],
+    vecs: [Vec<u32>; 4],
+}
+
+impl PosScratchPool {
+    fn new() -> Self {
+        Self {
+            caches: std::array::from_fn(|_| DecodedPosBlock::default()),
+            vecs: std::array::from_fn(|_| Vec::with_capacity(16)),
+        }
+    }
+}
+
+thread_local! {
+    static POS_SCRATCH: RefCell<PosScratchPool> = RefCell::new(PosScratchPool::new());
+}
 
 #[derive(Debug, Clone, Copy)]
 struct ScoredMeta {
@@ -54,6 +74,8 @@ struct ScoredDoc {
     score: f32,
     body_pos: Option<u32>,
     all_terms_matched: bool,
+    /// Bitwise AND of matched terms' `(in_title << 1) | in_title_code` flags (0..=3).
+    field_flags: u8,
 }
 
 impl PartialEq for ScoredDoc {
@@ -86,6 +108,7 @@ struct InternalHit {
 struct PostingCursor<'a> {
     postings_slice: &'a [u8],
     skip_table: &'a [u8],
+    stride_meta: &'a [u8],
     num_skips: usize,
     next_skip_doc: u32,
     shallow_next_skip_doc: u32,
@@ -129,6 +152,7 @@ impl<'a> PostingCursor<'a> {
         let (
             postings_slice,
             skip_table,
+            stride_meta,
             block_count,
             pos_offset,
             hdr,
@@ -141,6 +165,7 @@ impl<'a> PostingCursor<'a> {
             let d = meta.pulsed_doc();
             let qtf = meta.pulsed_tf();
             (
+                &[][..],
                 &[][..],
                 &[][..],
                 0,
@@ -158,7 +183,9 @@ impl<'a> PostingCursor<'a> {
             let sbytes = skip_table_bytes(meta.block_count);
             let split = full.len().saturating_sub(sbytes);
             let slice = &full[..split];
-            let skips = &full[split..];
+            let n_skips = skip_entries_count(meta.block_count);
+            let skips = &full[split..split + n_skips * SKIP_ENTRY_BYTES];
+            let smeta = &full[split + n_skips * SKIP_ENTRY_BYTES..];
             let ex = meta.block_count == 0;
             let h = if ex {
                 BlockHeader { first_doc: u32::MAX, last_doc: u32::MAX, ..BlockHeader::default() }
@@ -166,7 +193,7 @@ impl<'a> PostingCursor<'a> {
                 BlockHeader::read_from(slice, 0, true)
             };
             let cd = if ex { u32::MAX } else { h.first_doc };
-            (slice, skips, meta.block_count, meta.positions_offset, h, cd, ex, false, 0, 0)
+            (slice, skips, smeta, meta.block_count, meta.positions_offset, h, cd, ex, false, 0, 0)
         };
         let num_skips = skip_table.len() / SKIP_ENTRY_BYTES;
         let first_skip = skip_fdoc_at(skip_table, num_skips, 0);
@@ -174,6 +201,7 @@ impl<'a> PostingCursor<'a> {
         Self {
             postings_slice,
             skip_table,
+            stride_meta,
             num_skips,
             next_skip_doc: first_skip,
             shallow_next_skip_doc: first_skip,
@@ -351,6 +379,97 @@ impl<'a> PostingCursor<'a> {
             self.next_skip_doc = skip_fdoc_at(self.skip_table, self.num_skips, self.block_idx);
         }
         true
+    }
+
+    /// Advances the cursor to the next block containing at least one title hit whose `max_qtf > min_q6`,
+    /// skipping entire 32-block strides in O(1) via `stride_meta` without decoding docs or TFs.
+    #[inline]
+    fn advance_to_title_block(&mut self, min_q6: u8) -> bool {
+        while !self.exhausted {
+            if self.hdr.has_title() && self.hdr.max_qtf > min_q6 {
+                return true;
+            }
+            if self.pulsed {
+                self.exhausted = true;
+                self.cur_doc = u32::MAX;
+                return false;
+            }
+            if !self.stride_meta.is_empty() {
+                let mut stride = (self.block_idx / SKIP_STRIDE) as usize;
+                let stride_skip =
+                    |sm: u8| (sm & STRIDE_HAS_TITLE) == 0 || (sm & STRIDE_MAX_QTF_MASK) <= min_q6;
+                if stride_skip(self.stride_meta[stride]) {
+                    stride += 1;
+                    while stride < self.stride_meta.len() && stride_skip(self.stride_meta[stride]) {
+                        stride += 1;
+                    }
+                    if stride >= self.stride_meta.len() {
+                        self.exhausted = true;
+                        self.cur_doc = u32::MAX;
+                        return false;
+                    }
+                    let idx = stride - 1;
+                    let off = idx * SKIP_ENTRY_BYTES;
+                    let prev_ld =
+                        u32::from_le_bytes(self.skip_table[off..off + 4].try_into().unwrap());
+                    let rel_boff =
+                        u32::from_le_bytes(self.skip_table[off + 8..off + 12].try_into().unwrap())
+                            as usize;
+                    let rel_poff =
+                        u32::from_le_bytes(self.skip_table[off + 12..off + 16].try_into().unwrap());
+                    let blk = (stride as u32) * SKIP_STRIDE;
+                    self.block_idx = blk;
+                    self.block_offset = rel_boff;
+                    self.pos_offset = self.base_pos_offset + u64::from(rel_poff);
+                    self.hdr =
+                        BlockHeader::read_from(&self.postings_slice[rel_boff..], prev_ld, false);
+                    self.docs_decoded = false;
+                    self.tfs_decoded = false;
+                    self.pos_in_block = 0;
+                    self.cur_doc = self.hdr.first_doc;
+                    self.next_skip_doc = skip_fdoc_at(self.skip_table, self.num_skips, blk);
+                    continue;
+                }
+            }
+            if !self.advance_block() {
+                return false;
+            }
+        }
+        false
+    }
+
+    /// Advances to the next doc at or after `pos_in_block` that has `(qtf & 2) != 0` and
+    /// `(qtf >> 2) > min_q6`, skipping non-competitive strides, blocks, and slots without
+    /// decoding `docs` until a competitive title slot is found.
+    #[inline]
+    fn advance_to_next_title_doc(&mut self, bp: BitPacker4x, min_q6: u8) -> u32 {
+        let min_q = u32::from(min_q6);
+        loop {
+            if !self.advance_to_title_block(min_q6) {
+                return u32::MAX;
+            }
+            if self.pulsed {
+                return self.cur_doc;
+            }
+            self.ensure_tfs(bp);
+            let cnt = self.hdr.count();
+            while self.pos_in_block < cnt {
+                let qtf = self.tfs[self.pos_in_block];
+                if (qtf & 2) != 0 && (qtf >> 2) > min_q {
+                    self.cur_doc = if self.hdr.is_consecutive() {
+                        self.hdr.first_doc + self.pos_in_block as u32
+                    } else {
+                        self.ensure_docs(bp);
+                        self.docs[self.pos_in_block]
+                    };
+                    return self.cur_doc;
+                }
+                self.pos_in_block += 1;
+            }
+            if !self.advance_block() {
+                return u32::MAX;
+            }
+        }
     }
 
     #[inline]
@@ -1648,13 +1767,16 @@ fn resolve_fuzzy_tids(
     let bytes = lower.as_bytes();
 
     if max_dist == 1 && !bytes.is_empty() && lower.is_ascii() && infix.surfaces.len() >= 1024 {
-        // Exact first-byte bucket with per-block common-prefix OSA pruning: skips ~98% of blocks
-        // inside bytes[0]'s bucket in nanoseconds (fast on both 50k and 500k+ vocabularies) and
-        // only needs k=0 first-char probes for edits at byte 0.
+        // Exact first-byte bucket with L2-resident 8-byte common-prefix OSA pruning (zero
+        // `self.data` dereferences on skipped blocks) + stack-allocated byte-0 probes skipping
+        // absent first bytes in O(1).
         let (b_lo, b_hi) = infix.surfaces.block_range_for_first_byte(bytes[0]);
         for blk in b_lo..b_hi {
-            let cp = infix.surfaces.block_common_prefix(blk);
-            if cp.len() >= 2 && !prefix_within_osa(cp, bytes, 1) {
+            if !infix.surfaces.block_len_overlaps(blk, min_l, max_l) {
+                continue;
+            }
+            let (cp_buf, cp_len) = infix.surfaces.block_common_prefix_fast(blk);
+            if cp_len >= 2 && !prefix_within_osa(&cp_buf[..cp_len], bytes, 1) {
                 continue;
             }
             infix.surfaces.for_each_in_blocks(blk, blk + 1, min_l, max_l, |sid, surf| {
@@ -1664,35 +1786,78 @@ fn resolve_fuzzy_tids(
             });
         }
 
-        let mut probe = Vec::with_capacity(bytes.len() + 1);
-        if bytes.len() >= 2 {
-            if let Some(sid) = infix.surfaces.lookup(&bytes[1..]) {
-                tids.push(infix.surface_term_id(sid));
+        if bytes.len() <= 63 {
+            let mut sub_buf = [0u8; 64];
+            let mut ins_buf = [0u8; 64];
+            let blen = bytes.len();
+            if blen >= 2 {
+                if let Some(sid) = infix.surfaces.lookup(&bytes[1..]) {
+                    tids.push(infix.surface_term_id(sid));
+                }
+                if bytes[0] != bytes[1] {
+                    sub_buf[0] = bytes[1];
+                    sub_buf[1] = bytes[0];
+                    sub_buf[2..blen].copy_from_slice(&bytes[2..]);
+                    if let Some(sid) = infix.surfaces.lookup(&sub_buf[..blen]) {
+                        tids.push(infix.surface_term_id(sid));
+                    }
+                }
             }
-            if bytes[0] != bytes[1] {
-                probe.clear();
-                probe.push(bytes[1]);
-                probe.push(bytes[0]);
-                probe.extend_from_slice(&bytes[2..]);
-                if let Some(sid) = infix.surfaces.lookup(&probe) {
+            sub_buf[1..blen].copy_from_slice(&bytes[1..]);
+            ins_buf[1..=blen].copy_from_slice(bytes);
+            let fb = &infix.surfaces.first_byte_blocks;
+            for c in (b'a'..=b'z').chain(b'0'..=b'9') {
+                let (s, e) = fb[c as usize];
+                if s >= e {
+                    continue;
+                }
+                if c != bytes[0] {
+                    sub_buf[0] = c;
+                    if let Some(sid) = infix.surfaces.lookup(&sub_buf[..blen]) {
+                        tids.push(infix.surface_term_id(sid));
+                    }
+                }
+                ins_buf[0] = c;
+                if let Some(sid) = infix.surfaces.lookup(&ins_buf[..=blen]) {
                     tids.push(infix.surface_term_id(sid));
                 }
             }
-        }
-        for c in (b'a'..=b'z').chain(b'0'..=b'9') {
-            if c != bytes[0] {
+        } else {
+            let mut probe = Vec::with_capacity(bytes.len() + 1);
+            if bytes.len() >= 2 {
+                if let Some(sid) = infix.surfaces.lookup(&bytes[1..]) {
+                    tids.push(infix.surface_term_id(sid));
+                }
+                if bytes[0] != bytes[1] {
+                    probe.clear();
+                    probe.push(bytes[1]);
+                    probe.push(bytes[0]);
+                    probe.extend_from_slice(&bytes[2..]);
+                    if let Some(sid) = infix.surfaces.lookup(&probe) {
+                        tids.push(infix.surface_term_id(sid));
+                    }
+                }
+            }
+            let fb = &infix.surfaces.first_byte_blocks;
+            for c in (b'a'..=b'z').chain(b'0'..=b'9') {
+                let (s, e) = fb[c as usize];
+                if s >= e {
+                    continue;
+                }
+                if c != bytes[0] {
+                    probe.clear();
+                    probe.push(c);
+                    probe.extend_from_slice(&bytes[1..]);
+                    if let Some(sid) = infix.surfaces.lookup(&probe) {
+                        tids.push(infix.surface_term_id(sid));
+                    }
+                }
                 probe.clear();
                 probe.push(c);
-                probe.extend_from_slice(&bytes[1..]);
+                probe.extend_from_slice(bytes);
                 if let Some(sid) = infix.surfaces.lookup(&probe) {
                     tids.push(infix.surface_term_id(sid));
                 }
-            }
-            probe.clear();
-            probe.push(c);
-            probe.extend_from_slice(bytes);
-            if let Some(sid) = infix.surfaces.lookup(&probe) {
-                tids.push(infix.surface_term_id(sid));
             }
         }
     } else if lower.is_ascii() && infix.surfaces.block_count() >= 64 {
@@ -1701,8 +1866,11 @@ fn resolve_fuzzy_tids(
         let md = max_dist as usize;
         let nb = infix.surfaces.block_count();
         for blk in 0..nb {
-            let cp = infix.surfaces.block_common_prefix(blk);
-            if !cp.is_empty() && !prefix_within_osa(cp, bytes, md) {
+            if !infix.surfaces.block_len_overlaps(blk, min_l, max_l) {
+                continue;
+            }
+            let (cp_buf, cp_len) = infix.surfaces.block_common_prefix_fast(blk);
+            if cp_len > 0 && !prefix_within_osa(&cp_buf[..cp_len], bytes, md) {
                 continue;
             }
             infix.surfaces.for_each_in_blocks(blk, blk + 1, min_l, max_l, |sid, surf| {
@@ -1866,11 +2034,24 @@ fn search_l1_metas_scored(
         return (Vec::new(), 0);
     }
 
-    let collect_limit =
-        if enable_proximity_boost && metas.len() >= 2 { limit.max(64) } else { limit };
+    let inline_2_prox = enable_proximity_boost
+        && metas.len() == 2
+        && !need_exact_total
+        && field_mask != FieldMask::TitleAndCode
+        && facet_bm_out.is_none();
+    let collect_limit = if enable_proximity_boost && metas.len() >= 2 && !inline_2_prox {
+        limit.max(64)
+    } else {
+        limit
+    };
     // Proximity boost can add up to `0.85 * idf_sum * 3.0` to any all-terms hit, so subtract
-    // that upper bound before seeding base BMW/AND pruning.
-    let base_threshold = if enable_proximity_boost && metas.len() >= 2 && initial_threshold > 0.0 {
+    // that upper bound before seeding base BMW/AND pruning (except inline 2-term OR/AND, which
+    // computes exact proximity scores inline against the full `initial_threshold`).
+    let base_threshold = if enable_proximity_boost
+        && metas.len() >= 2
+        && !inline_2_prox
+        && initial_threshold > 0.0
+    {
         let idf_sum: f32 = metas.iter().map(|sm| sm.term_idf).sum();
         (initial_threshold - 0.85 * idf_sum * 3.0).max(0.0)
     } else {
@@ -1905,7 +2086,8 @@ fn search_l1_metas_scored(
                 &mut facet_bm_out,
             )
         } else if metas.len() == 2 {
-            // Specialized zero-allocation 2-term BMW fast path (load-bearing for Q3 latency).
+            // Specialized zero-allocation 2-term BMW fast path with exact inline proximity
+            // scoring (single cursor pass, heap size `limit`, exact early exit on Q3).
             search_or_bmw_2(
                 seg,
                 bp,
@@ -1916,6 +2098,7 @@ fn search_l1_metas_scored(
                 tombstones,
                 collect_limit,
                 base_threshold,
+                inline_2_prox,
             )
         } else {
             search_or_bmw(
@@ -1929,6 +2112,23 @@ fn search_l1_metas_scored(
                 base_threshold,
             )
         }
+    } else if metas.len() == 2
+        && !need_exact_total
+        && field_mask != FieldMask::TitleAndCode
+        && facet_bm_out.is_none()
+    {
+        search_and_2(
+            seg,
+            bp,
+            metas[0],
+            metas[1],
+            filter_bm,
+            filter_range,
+            tombstones,
+            collect_limit,
+            base_threshold,
+            inline_2_prox,
+        )
     } else {
         search_and(
             seg,
@@ -1945,145 +2145,182 @@ fn search_l1_metas_scored(
         )
     };
 
-    // Exact title-weighted proximity boost with zero-heap 2-term fast path & dynamic top-K pruning.
-    if enable_proximity_boost && metas.len() >= 2 && metas.len() <= 16 && !scored_docs.is_empty() {
+    // Exact title-weighted proximity boost with two-pass title-first priority, precomputed
+    // `field_flags` pruning (zero TF re-decodes), and thread-local reusable position buffers.
+    if enable_proximity_boost
+        && !inline_2_prox
+        && metas.len() >= 2
+        && metas.len() <= 16
+        && !scored_docs.is_empty()
+    {
         let mut kth_cutoff = if scored_docs.len() >= limit {
             scored_docs[limit - 1].score.max(initial_threshold)
         } else {
             initial_threshold
         };
         let idf_sum: f32 = metas.iter().map(|sm| sm.term_idf).sum();
-        let max_title_boost = 0.85 * idf_sum * 3.0;
-        let mut by_doc: Vec<(u32, usize)> = scored_docs
-            .iter()
-            .enumerate()
-            .filter(|(_, sd)| sd.all_terms_matched && sd.score + max_title_boost >= kth_cutoff)
-            .map(|(i, sd)| (sd.doc_id, i))
-            .collect();
-        if !by_doc.is_empty() {
-            // Track the exact running `limit`-th best post-boost score via a tiny min-heap so
-            // low-base body candidates skip position decompression as soon as title matches raise it!
+        let field_max_w = |flags: u8| -> f32 {
+            if (flags & 2) != 0 {
+                3.0
+            } else if (flags & 1) != 0 {
+                2.0
+            } else {
+                1.0
+            }
+        };
+        let mut title_docs: Vec<(u32, usize)> = Vec::new();
+        let mut other_docs: Vec<(u32, usize)> = Vec::new();
+        for (i, sd) in scored_docs.iter().enumerate() {
+            if !sd.all_terms_matched {
+                continue;
+            }
+            let max_w = field_max_w(sd.field_flags);
+            if sd.score + 0.85 * idf_sum * max_w < kth_cutoff {
+                continue;
+            }
+            if (sd.field_flags & 2) != 0 {
+                title_docs.push((sd.doc_id, i));
+            } else {
+                other_docs.push((sd.doc_id, i));
+            }
+        }
+        if !title_docs.is_empty() || !other_docs.is_empty() {
             let mut top_scores: BinaryHeap<std::cmp::Reverse<u32>> =
                 BinaryHeap::with_capacity(limit + 1);
             for sd in scored_docs.iter().take(limit) {
                 top_scores.push(std::cmp::Reverse(sd.score.to_bits()));
             }
+            title_docs.sort_unstable_by_key(|&(doc_id, _)| doc_id);
+            other_docs.sort_unstable_by_key(|&(doc_id, _)| doc_id);
 
-            by_doc.sort_unstable_by_key(|&(doc_id, _)| doc_id);
             if metas.len() == 2 {
                 let (m0, m1) = if metas[0].meta.df <= metas[1].meta.df {
                     (metas[0], metas[1])
                 } else {
                     (metas[1], metas[0])
                 };
-                let mut c0 = PostingCursor::new(&seg.postings_mmap, m0);
-                let mut c1 = PostingCursor::new(&seg.postings_mmap, m1);
-                let mut p0 = DecodedPosBlock::default();
-                let mut p1 = DecodedPosBlock::default();
-                let mut s0 = Vec::with_capacity(8);
-                let mut s1 = Vec::with_capacity(8);
-                for (doc_id, sd_idx) in by_doc {
-                    let base_sc = scored_docs[sd_idx].score;
-                    if kth_cutoff > 0.0 && base_sc + max_title_boost < kth_cutoff {
-                        continue;
-                    }
-                    if c0.advance_to(bp, doc_id) != doc_id || c1.advance_to(bp, doc_id) != doc_id {
-                        continue;
-                    }
-                    let q0 = c0.current_packed_tf(bp);
-                    let q1 = c1.current_packed_tf(bp);
-                    let both_title = (q0 & q1 & 2) != 0;
-                    let both_tc = (q0 & q1 & 1) != 0;
-                    if kth_cutoff > 0.0 {
-                        let max_w = if both_title {
-                            3.0
-                        } else if both_tc {
-                            2.0
-                        } else {
-                            1.0
-                        };
-                        if base_sc + 0.85 * idf_sum * max_w < kth_cutoff {
+                POS_SCRATCH.with(|cell| {
+                    let mut pool = cell.borrow_mut();
+                    let PosScratchPool { caches, vecs } = &mut *pool;
+                    let (caches_l, caches_r) = caches.split_at_mut(1);
+                    let (vecs_l, vecs_r) = vecs.split_at_mut(1);
+                    let (p0, p1) = (&mut caches_l[0], &mut caches_r[0]);
+                    let (s0, s1) = (&mut vecs_l[0], &mut vecs_r[0]);
+                    // Pass 1: score title-match candidates first so `kth_cutoff` rises immediately.
+                    // Pass 2: skip all body/code candidates when none can beat the raised cutoff.
+                    for docs in [&title_docs, &other_docs] {
+                        let any_live = docs.iter().any(|&(_, sd_idx)| {
+                            let sd = scored_docs[sd_idx];
+                            sd.score + 0.85 * idf_sum * field_max_w(sd.field_flags) >= kth_cutoff
+                        });
+                        if !any_live {
                             continue;
                         }
+                        let mut c0 = PostingCursor::new(&seg.postings_mmap, m0);
+                        let mut c1 = PostingCursor::new(&seg.postings_mmap, m1);
+                        for &(doc_id, sd_idx) in docs {
+                            let sd = scored_docs[sd_idx];
+                            let base_sc = sd.score;
+                            let max_w = field_max_w(sd.field_flags);
+                            if kth_cutoff > 0.0 && base_sc + 0.85 * idf_sum * max_w < kth_cutoff {
+                                continue;
+                            }
+                            if c0.advance_to(bp, doc_id) != doc_id
+                                || c1.advance_to(bp, doc_id) != doc_id
+                            {
+                                continue;
+                            }
+                            let both_title = (sd.field_flags & 2) != 0;
+                            let both_tc = (sd.field_flags & 1) != 0;
+                            let allowed_fields =
+                                u8::from(both_title) | (u8::from(both_tc) << 1) | 0b100;
+                            c0.current_positions(bp, &seg.positions_mmap, p0, s0);
+                            c1.current_positions(bp, &seg.positions_mmap, p1, s1);
+                            if let Some(wf) = best_weighted_proximity_masked(
+                                &[s0.as_slice(), s1.as_slice()],
+                                allowed_fields,
+                            ) {
+                                let new_sc = base_sc + 0.85 * idf_sum * wf;
+                                scored_docs[sd_idx].score = new_sc;
+                                update_kth_cutoff(
+                                    &mut top_scores,
+                                    &mut kth_cutoff,
+                                    limit,
+                                    new_sc,
+                                    base_sc,
+                                );
+                            }
+                        }
                     }
-                    let allowed_fields = u8::from(both_title) | (u8::from(both_tc) << 1) | 0b100;
-                    c0.current_positions(bp, &seg.positions_mmap, &mut p0, &mut s0);
-                    c1.current_positions(bp, &seg.positions_mmap, &mut p1, &mut s1);
-                    if let Some(wf) = best_weighted_proximity_masked(
-                        &[s0.as_slice(), s1.as_slice()],
-                        allowed_fields,
-                    ) {
-                        let new_sc = base_sc + 0.85 * idf_sum * wf;
-                        scored_docs[sd_idx].score = new_sc;
-                        update_kth_cutoff(&mut top_scores, &mut kth_cutoff, limit, new_sc, base_sc);
-                    }
-                }
+                });
             } else {
                 let mut df_order = [0usize; 16];
                 for (i, slot) in df_order.iter_mut().enumerate().take(metas.len()) {
                     *slot = i;
                 }
                 df_order[..metas.len()].sort_unstable_by_key(|&i| metas[i].meta.df);
-                let mut cursors: Vec<PostingCursor<'_>> =
-                    metas.iter().map(|&sm| PostingCursor::new(&seg.postings_mmap, sm)).collect();
                 let mut pos_caches: Vec<DecodedPosBlock> =
                     (0..metas.len()).map(|_| DecodedPosBlock::default()).collect();
                 let mut pos_scratch: Vec<Vec<u32>> =
                     (0..metas.len()).map(|_| Vec::with_capacity(8)).collect();
 
-                for (doc_id, sd_idx) in by_doc {
-                    let base_sc = scored_docs[sd_idx].score;
-                    if kth_cutoff > 0.0 && base_sc + max_title_boost < kth_cutoff {
+                for docs in [&title_docs, &other_docs] {
+                    let any_live = docs.iter().any(|&(_, sd_idx)| {
+                        let sd = scored_docs[sd_idx];
+                        sd.score + 0.85 * idf_sum * field_max_w(sd.field_flags) >= kth_cutoff
+                    });
+                    if !any_live {
                         continue;
                     }
-                    let mut all_have = true;
-                    for &i in &df_order[..metas.len()] {
-                        if cursors[i].advance_to(bp, doc_id) != doc_id {
-                            all_have = false;
-                            break;
-                        }
-                    }
-                    if !all_have {
-                        continue;
-                    }
-                    let mut all_title = true;
-                    let mut all_tc = true;
-                    for &i in &df_order[..metas.len()] {
-                        let q = cursors[i].current_packed_tf(bp);
-                        all_title &= (q & 2) != 0;
-                        all_tc &= (q & 1) != 0;
-                    }
-                    if kth_cutoff > 0.0 {
-                        let max_w = if all_title {
-                            3.0
-                        } else if all_tc {
-                            2.0
-                        } else {
-                            1.0
-                        };
-                        if base_sc + 0.85 * idf_sum * max_w < kth_cutoff {
+                    let mut cursors: Vec<PostingCursor<'_>> = metas
+                        .iter()
+                        .map(|&sm| PostingCursor::new(&seg.postings_mmap, sm))
+                        .collect();
+                    for &(doc_id, sd_idx) in docs {
+                        let sd = scored_docs[sd_idx];
+                        let base_sc = sd.score;
+                        let max_w = field_max_w(sd.field_flags);
+                        if kth_cutoff > 0.0 && base_sc + 0.85 * idf_sum * max_w < kth_cutoff {
                             continue;
                         }
-                    }
-                    let allowed_fields = u8::from(all_title) | (u8::from(all_tc) << 1) | 0b100;
-                    for &i in &df_order[..metas.len()] {
-                        cursors[i].current_positions(
-                            bp,
-                            &seg.positions_mmap,
-                            &mut pos_caches[i],
-                            &mut pos_scratch[i],
-                        );
-                    }
-                    let mut slices = [&[][..]; 16];
-                    for (i, v) in pos_scratch.iter().enumerate() {
-                        slices[i] = v.as_slice();
-                    }
-                    if let Some(wf) =
-                        best_weighted_proximity_masked(&slices[..metas.len()], allowed_fields)
-                    {
-                        let new_sc = base_sc + 0.85 * idf_sum * wf;
-                        scored_docs[sd_idx].score = new_sc;
-                        update_kth_cutoff(&mut top_scores, &mut kth_cutoff, limit, new_sc, base_sc);
+                        let mut all_have = true;
+                        for &i in &df_order[..metas.len()] {
+                            if cursors[i].advance_to(bp, doc_id) != doc_id {
+                                all_have = false;
+                                break;
+                            }
+                        }
+                        if !all_have {
+                            continue;
+                        }
+                        let all_title = (sd.field_flags & 2) != 0;
+                        let all_tc = (sd.field_flags & 1) != 0;
+                        let allowed_fields = u8::from(all_title) | (u8::from(all_tc) << 1) | 0b100;
+                        for &i in &df_order[..metas.len()] {
+                            cursors[i].current_positions(
+                                bp,
+                                &seg.positions_mmap,
+                                &mut pos_caches[i],
+                                &mut pos_scratch[i],
+                            );
+                        }
+                        let mut slices = [&[][..]; 16];
+                        for (i, v) in pos_scratch.iter().enumerate() {
+                            slices[i] = v.as_slice();
+                        }
+                        if let Some(wf) =
+                            best_weighted_proximity_masked(&slices[..metas.len()], allowed_fields)
+                        {
+                            let new_sc = base_sc + 0.85 * idf_sum * wf;
+                            scored_docs[sd_idx].score = new_sc;
+                            update_kth_cutoff(
+                                &mut top_scores,
+                                &mut kth_cutoff,
+                                limit,
+                                new_sc,
+                                base_sc,
+                            );
+                        }
                     }
                 }
             }
@@ -2136,16 +2373,29 @@ fn search_single_term(
             *slot = Some(bm);
         }
         return (
-            vec![ScoredDoc { doc_id: d, score: sc, body_pos: None, all_terms_matched: true }],
+            vec![ScoredDoc {
+                doc_id: d,
+                score: sc,
+                body_pos: None,
+                all_terms_matched: true,
+                field_flags: (qtf & 3) as u8,
+            }],
             1,
         );
     }
 
-    let slice = &seg.postings_mmap
+    let full_slice = &seg.postings_mmap
         [meta.postings_offset as usize..meta.postings_offset as usize + meta.postings_len as usize];
+    let sbytes = skip_table_bytes(meta.block_count);
+    let split = full_slice.len().saturating_sub(sbytes);
+    let slice = &full_slice[..split];
+    let num_skips = skip_entries_count(meta.block_count);
+    let skip_table = &full_slice[split..split + num_skips * SKIP_ENTRY_BYTES];
+    let stride_max_qtfs = &full_slice[split + num_skips * SKIP_ENTRY_BYTES..];
 
     let mut heap: BinaryHeap<ScoredDoc> = BinaryHeap::with_capacity(limit + 1);
     let mut threshold = initial_threshold;
+    let mut threshold_q6 = threshold_max_noncompetitive_q6(term_idf, threshold);
     let seeded = initial_threshold > 0.0;
     let mut docs_buf = [0u32; BLOCK_LEN];
     let mut tfs_buf = [0u32; BLOCK_LEN];
@@ -2322,22 +2572,98 @@ fn search_single_term(
 
     let mut off = 0usize;
     let mut prev_last = 0u32;
-    for blk_i in 0..meta.block_count {
+    let mut blk_i = 0u32;
+    let unfiltered_fast = filter_bm.is_none()
+        && field_mask == FieldMask::All
+        && !has_tombstones
+        && !count_each
+        && facet_acc.is_none();
+    while blk_i < meta.block_count {
+        let has_cutoff = seeded || heap.len() == limit;
         // Exact early exit: once `limit` hits reach `sm.max_score`, no later ascending doc can win.
-        if can_skip_by_score && (seeded || heap.len() == limit) && sm.max_score <= threshold {
+        if can_skip_by_score && has_cutoff && sm.max_score <= threshold {
             break;
+        }
+        // Stride-level Block-Max & Title/Code skipping: jump 32 blocks at a time in 1 byte compare
+        // whenever no block in the stride can match or beat `threshold_q6`.
+        if num_skips > 0
+            && blk_i.is_multiple_of(SKIP_STRIDE)
+            && ((can_skip_by_score && has_cutoff) || field_mask == FieldMask::TitleAndCode)
+        {
+            let cur_stride = (blk_i / SKIP_STRIDE) as usize;
+            let mut next_stride = cur_stride;
+            while next_stride < stride_max_qtfs.len() {
+                let sm = stride_max_qtfs[next_stride];
+                let skip_tc =
+                    field_mask == FieldMask::TitleAndCode && (sm & STRIDE_HAS_TITLE_CODE) == 0;
+                let skip_sc =
+                    can_skip_by_score && has_cutoff && (sm & STRIDE_MAX_QTF_MASK) <= threshold_q6;
+                if skip_tc || skip_sc {
+                    next_stride += 1;
+                } else {
+                    break;
+                }
+            }
+            if next_stride >= stride_max_qtfs.len() {
+                break;
+            }
+            if next_stride > cur_stride {
+                let s_off = (next_stride - 1) * SKIP_ENTRY_BYTES;
+                prev_last = u32::from_le_bytes(skip_table[s_off..s_off + 4].try_into().unwrap());
+                off = u32::from_le_bytes(skip_table[s_off + 8..s_off + 12].try_into().unwrap())
+                    as usize;
+                blk_i = (next_stride as u32) * SKIP_STRIDE;
+            }
         }
         let hdr = BlockHeader::read_from(&slice[off..], prev_last, blk_i == 0);
         prev_last = hdr.last_doc;
         let payload = &slice[off + hdr.header_bytes()..];
         off += hdr.total_bytes(payload);
+        blk_i += 1;
 
         if field_mask == FieldMask::TitleAndCode && !hdr.has_title_code() {
             continue;
         }
-        let non_competitive =
-            (seeded || heap.len() == limit) && hdr.block_max_score(term_idf) <= threshold;
+        let non_competitive = has_cutoff && hdr.max_qtf <= threshold_q6;
         if can_skip_by_score && non_competitive {
+            continue;
+        }
+        if unfiltered_fast {
+            let cnt = hdr.count();
+            decode_block_tfs(bp, &hdr, payload, &mut tfs_buf);
+            let mut docs_ready = false;
+            let is_consec = hdr.is_consecutive();
+            let prev_thr = threshold;
+            let mut cutoff = has_cutoff;
+            for (i, &qtf) in tfs_buf.iter().enumerate().take(cnt) {
+                if cutoff && (qtf >> 2) <= u32::from(threshold_q6) {
+                    continue;
+                }
+                let d = if is_consec {
+                    hdr.first_doc + i as u32
+                } else {
+                    if !docs_ready {
+                        decode_block_docs(bp, &hdr, payload, &mut docs_buf);
+                        docs_ready = true;
+                    }
+                    docs_buf[i]
+                };
+                push_top_k(
+                    &mut heap,
+                    &mut threshold,
+                    limit,
+                    d,
+                    bm25f_score_from_qtf(term_idf, qtf),
+                    None,
+                    true,
+                );
+                if !cutoff && heap.len() == limit {
+                    cutoff = true;
+                    threshold_q6 = threshold_max_noncompetitive_q6(term_idf, threshold);
+                } else if threshold.to_bits() != prev_thr.to_bits() {
+                    threshold_q6 = threshold_max_noncompetitive_q6(term_idf, threshold);
+                }
+            }
             continue;
         }
         if let Some(fbm) = filter_bm {
@@ -2388,6 +2714,7 @@ fn search_single_term(
                         acc.insert(fd);
                     }
                     if need_score {
+                        let prev_thr = threshold;
                         push_top_k(
                             &mut heap,
                             &mut threshold,
@@ -2397,6 +2724,9 @@ fn search_single_term(
                             None,
                             true,
                         );
+                        if threshold.to_bits() != prev_thr.to_bits() {
+                            threshold_q6 = threshold_max_noncompetitive_q6(term_idf, threshold);
+                        }
                     }
                 }
             }
@@ -2424,6 +2754,7 @@ fn search_single_term(
                 fbm.insert(d);
             }
             if need_score {
+                let prev_thr = threshold;
                 push_top_k(
                     &mut heap,
                     &mut threshold,
@@ -2433,6 +2764,9 @@ fn search_single_term(
                     None,
                     true,
                 );
+                if threshold.to_bits() != prev_thr.to_bits() {
+                    threshold_q6 = threshold_max_noncompetitive_q6(term_idf, threshold);
+                }
             }
         }
     }
@@ -2444,7 +2778,225 @@ fn search_single_term(
     (drain_heap_sorted(heap), matched_count)
 }
 
-/// Zero-allocation stack-cursor Block-Max WAND for 2-term OR (`family | leave`) with ACL range pushdown.
+/// Small-vector stack buffer for posting cursors: avoids `Vec<PostingCursor>` heap allocation
+/// (`2–3 KiB` alloc+free per query) on the common 2-term and 3-term phrase/conjunction paths.
+#[expect(
+    clippy::large_enum_variant,
+    reason = "intentional stack storage for hot 2- and 3-term queries"
+)]
+enum CursorBuf<'a> {
+    Two([PostingCursor<'a>; 2]),
+    Three([PostingCursor<'a>; 3]),
+    Many(Vec<PostingCursor<'a>>),
+}
+
+impl<'a> CursorBuf<'a> {
+    fn from_metas(
+        postings_mmap: &'a [u8],
+        metas: &[ScoredMeta],
+        bounds: Option<(u32, u32)>,
+        bp: BitPacker4x,
+    ) -> Self {
+        let mk = |sm: ScoredMeta| {
+            let mut c = PostingCursor::new(postings_mmap, sm);
+            if let Some((lo, _)) = bounds {
+                c.advance_to(bp, lo);
+            }
+            c
+        };
+        match metas {
+            [m0, m1] => Self::Two([mk(*m0), mk(*m1)]),
+            [m0, m1, m2] => Self::Three([mk(*m0), mk(*m1), mk(*m2)]),
+            _ => Self::Many(metas.iter().map(|&sm| mk(sm)).collect()),
+        }
+    }
+
+    #[inline]
+    fn as_mut_slice(&mut self) -> &mut [PostingCursor<'a>] {
+        match self {
+            Self::Two(arr) => arr,
+            Self::Three(arr) => arr,
+            Self::Many(vec) => vec,
+        }
+    }
+}
+
+/// Largest quantized TF `q6` in `0..=63` for which `eval_upper(term_idf * TF_SAT_LUT[q6]) <= threshold`.
+#[inline]
+fn max_noncompetitive_q6_with(
+    term_idf: f32,
+    threshold: f32,
+    eval_upper: impl Fn(f32) -> f32,
+) -> u8 {
+    if threshold <= 0.0 || term_idf <= 0.0 {
+        return 0;
+    }
+    let mut lo = 0usize;
+    let mut hi = 64usize;
+    while lo < hi {
+        let mid = usize::midpoint(lo, hi);
+        if eval_upper(term_idf * TF_SAT_LUT[mid]) <= threshold {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    lo.saturating_sub(1) as u8
+}
+
+/// Largest quantized TF `q6` in `0..=63` whose score `term_idf * TF_SAT_LUT[q6] <= threshold`.
+#[inline]
+fn threshold_max_noncompetitive_q6(term_idf: f32, threshold: f32) -> u8 {
+    max_noncompetitive_q6_with(term_idf, threshold, |s| s)
+}
+
+/// Exact title-first Pass 1 for 2-term inline-proximity OR/AND: skips body-only strides, blocks,
+/// and non-title slots to evaluate all `both_title` co-occurrences first. Returns `true` when
+/// `threshold > non_title_max`, proving no body/code or single-term doc can enter top-`limit`.
+#[expect(clippy::too_many_arguments, reason = "shared title-first pass for 2-term OR and AND")]
+fn run_title_pair_pass1(
+    seg: &MmapSegment,
+    bp: BitPacker4x,
+    m0: ScoredMeta,
+    m1: ScoredMeta,
+    filter_bm: Option<&RoaringBitmap>,
+    filter_range: Option<(u32, u32)>,
+    tombstones: &SegmentTombstones,
+    limit: usize,
+    seeded: bool,
+    prox_unit: f32,
+    max_prox_3: f32,
+    p0: &mut DecodedPosBlock,
+    p1: &mut DecodedPosBlock,
+    s0: &mut Vec<u32>,
+    s1: &mut Vec<u32>,
+    heap: &mut BinaryHeap<ScoredDoc>,
+    threshold: &mut f32,
+    eval_count: &mut u64,
+) -> bool {
+    let (rare, common) = if m0.meta.df <= m1.meta.df { (m0, m1) } else { (m1, m0) };
+    let bounds = filter_doc_bounds(filter_bm, filter_range);
+    let hi_bound = bounds.map_or(u32::MAX, |(_, hi)| hi);
+    let mut c0 = PostingCursor::new(&seg.postings_mmap, rare);
+    let mut c1 = PostingCursor::new(&seg.postings_mmap, common);
+    if let Some((lo, _)) = bounds {
+        c0.advance_to(bp, lo);
+        c1.advance_to(bp, lo);
+    }
+    let has_tombstones = !tombstones.is_empty();
+    let max_pair = c0.term_max_score + c1.term_max_score + max_prox_3;
+    let non_title_max = c0.term_max_score + c1.term_max_score + prox_unit * 2.0;
+    let mut min_q0 = if seeded {
+        max_noncompetitive_q6_with(c0.term_idf, *threshold, |s| s + c1.term_max_score + max_prox_3)
+    } else {
+        0
+    };
+    let mut min_q1 = if seeded {
+        max_noncompetitive_q6_with(c1.term_idf, *threshold, |s| c0.term_max_score + s + max_prox_3)
+    } else {
+        0
+    };
+
+    loop {
+        let has_cutoff = seeded || heap.len() == limit;
+        if has_cutoff && max_pair <= *threshold {
+            break;
+        }
+        let target = c0.advance_to_next_title_doc(bp, min_q0);
+        if target == u32::MAX || target > hi_bound {
+            break;
+        }
+        if let Some(fbm) = filter_bm {
+            if !fbm.contains(target) {
+                match fbm.range(target..=hi_bound).next() {
+                    Some(next_f) => {
+                        c0.advance_to(bp, next_f);
+                        continue;
+                    }
+                    None => break,
+                }
+            }
+        }
+        if has_cutoff {
+            let (bm1, end1) = c1.shallow_seek_block_max(target);
+            if end1 == u32::MAX {
+                break;
+            }
+            let bm0 = c0.hdr.block_max_score(c0.term_idf);
+            if bm0 + bm1 + max_prox_3 <= *threshold {
+                let jump = c0.hdr.last_doc.min(end1).saturating_add(1);
+                c0.advance_to(bp, jump);
+                continue;
+            }
+        }
+        let mut d1 = c1.advance_to(bp, target);
+        if d1 == u32::MAX || d1 > hi_bound {
+            break;
+        }
+        if !c1.hdr.has_title() || c1.hdr.max_qtf <= min_q1 {
+            if !c1.advance_to_title_block(min_q1) {
+                break;
+            }
+            d1 = c1.current_doc();
+            if d1 == u32::MAX || d1 > hi_bound {
+                break;
+            }
+        }
+        if d1 > target {
+            c0.advance_to(bp, d1);
+            continue;
+        }
+        let q1 = c1.current_packed_tf(bp);
+        if (q1 & 2) != 0
+            && (q1 >> 2) > u32::from(min_q1)
+            && doc_passes_filter(target, filter_bm, filter_range, has_tombstones, tombstones)
+        {
+            let q0 = c0.current_packed_tf(bp);
+            let base_sc =
+                bm25f_score_from_qtf(c0.term_idf, q0) + bm25f_score_from_qtf(c1.term_idf, q1);
+            *eval_count += 1;
+            if !has_cutoff || base_sc + max_prox_3 > *threshold {
+                c0.current_positions(bp, &seg.positions_mmap, p0, s0);
+                c1.current_positions(bp, &seg.positions_mmap, p1, s1);
+                let sc = if let Some(wf) =
+                    best_weighted_proximity_masked(&[s0.as_slice(), s1.as_slice()], 0b111)
+                {
+                    base_sc + prox_unit * wf
+                } else {
+                    base_sc
+                };
+                let prev_thr = *threshold;
+                let prev_full = heap.len() == limit;
+                push_top_k_flags(
+                    heap,
+                    threshold,
+                    limit,
+                    target,
+                    sc,
+                    None,
+                    true,
+                    ((q0 & q1) & 3) as u8,
+                );
+                if (!prev_full && heap.len() == limit) || threshold.to_bits() != prev_thr.to_bits()
+                {
+                    min_q0 = max_noncompetitive_q6_with(c0.term_idf, *threshold, |s| {
+                        s + c1.term_max_score + max_prox_3
+                    });
+                    min_q1 = max_noncompetitive_q6_with(c1.term_idf, *threshold, |s| {
+                        c0.term_max_score + s + max_prox_3
+                    });
+                }
+            }
+        }
+        c0.next_doc(bp);
+    }
+
+    (seeded || heap.len() == limit) && *threshold > non_title_max
+}
+
+/// Zero-allocation stack-cursor Block-Max WAND for 2-term OR (`family | leave`) with ACL range
+/// pushdown and optional exact inline title-weighted proximity scoring (eliminates the 64-doc
+/// candidate over-collection and second cursor pass).
 #[expect(clippy::too_many_arguments, reason = "hot 2-term BMW specialization")]
 fn search_or_bmw_2(
     seg: &MmapSegment,
@@ -2456,86 +3008,188 @@ fn search_or_bmw_2(
     tombstones: &SegmentTombstones,
     limit: usize,
     initial_threshold: f32,
+    inline_proximity: bool,
 ) -> (Vec<ScoredDoc>, u64) {
     let seeded = initial_threshold > 0.0;
-    if seeded && m0.max_score + m1.max_score <= initial_threshold {
+    let idf_sum = m0.term_idf + m1.term_idf;
+    let prox_unit = if inline_proximity { 0.85 * idf_sum } else { 0.0 };
+    let max_prox_3 = prox_unit * 3.0;
+    if seeded && m0.max_score + m1.max_score + max_prox_3 <= initial_threshold {
         return (Vec::new(), 0);
     }
     let has_tombstones = !tombstones.is_empty();
-    let mut c0 = PostingCursor::new(&seg.postings_mmap, m0);
-    let mut c1 = PostingCursor::new(&seg.postings_mmap, m1);
-    let hi_bound = if let Some((lo, hi)) = filter_doc_bounds(filter_bm, filter_range) {
-        c0.advance_to(bp, lo);
-        c1.advance_to(bp, lo);
-        hi
-    } else {
-        u32::MAX
-    };
-
     let mut heap: BinaryHeap<ScoredDoc> = BinaryHeap::with_capacity(limit + 1);
     let mut threshold = initial_threshold;
     let mut eval_count = 0u64;
 
-    loop {
-        let d0 = c0.current_doc();
-        let d1 = c1.current_doc();
-        let min_d = d0.min(d1);
-        if min_d == u32::MAX || min_d > hi_bound {
-            break;
-        }
-        let (a, b) = if d0 <= d1 { (&mut c0, &mut c1) } else { (&mut c1, &mut c0) };
-        let da = a.current_doc();
-        let db = b.current_doc();
-        let has_cutoff = seeded || heap.len() == limit;
-
-        if da == db {
-            let max_pair = a.term_max_score + b.term_max_score;
-            if has_cutoff && max_pair <= threshold {
-                break;
-            }
-            let (bm_a, end_a) = (a.hdr.block_max_score(a.term_idf), a.hdr.last_doc);
-            let (bm_b, end_b) = (b.hdr.block_max_score(b.term_idf), b.hdr.last_doc);
-            if has_cutoff && bm_a + bm_b <= threshold {
-                let target = end_a.min(end_b).saturating_add(1).max(da.saturating_add(1));
-                a.advance_to(bp, target);
-                b.advance_to(bp, target);
-                continue;
-            }
-            if doc_passes_filter(da, filter_bm, filter_range, has_tombstones, tombstones) {
-                let sc = a.current_score(bp) + b.current_score(bp);
-                eval_count += 1;
-                push_top_k(&mut heap, &mut threshold, limit, da, sc, None, true);
-            }
-            a.next_doc(bp);
-            b.next_doc(bp);
-        } else if !has_cutoff || a.term_max_score > threshold {
-            let (bm_a, end_a) = (a.hdr.block_max_score(a.term_idf), a.hdr.last_doc);
-            if has_cutoff && bm_a <= threshold {
-                let target = end_a.saturating_add(1).min(db).max(da.saturating_add(1));
-                a.advance_to(bp, target);
-                continue;
-            }
-            if doc_passes_filter(da, filter_bm, filter_range, has_tombstones, tombstones) {
-                let sc = a.current_score(bp);
-                eval_count += 1;
-                push_top_k(&mut heap, &mut threshold, limit, da, sc, None, false);
-            }
-            a.next_doc(bp);
+    let block_prox_bound = |ha: &BlockHeader, hb: &BlockHeader| -> f32 {
+        if !inline_proximity {
+            0.0
+        } else if ha.has_title_code() && hb.has_title_code() {
+            prox_unit * 2.0
         } else {
-            if db == u32::MAX || db > hi_bound || a.term_max_score + b.term_max_score <= threshold {
+            prox_unit
+        }
+    };
+
+    POS_SCRATCH.with(|cell| {
+        let mut pool = cell.borrow_mut();
+        let PosScratchPool { caches, vecs } = &mut *pool;
+        let (caches_l, caches_r) = caches.split_at_mut(1);
+        let (vecs_l, vecs_r) = vecs.split_at_mut(1);
+        let (p0, p1) = (&mut caches_l[0], &mut caches_r[0]);
+        let (s0, s1) = (&mut vecs_l[0], &mut vecs_r[0]);
+
+        if inline_proximity
+            && run_title_pair_pass1(
+                seg,
+                bp,
+                m0,
+                m1,
+                filter_bm,
+                filter_range,
+                tombstones,
+                limit,
+                seeded,
+                prox_unit,
+                max_prox_3,
+                p0,
+                p1,
+                s0,
+                s1,
+                &mut heap,
+                &mut threshold,
+                &mut eval_count,
+            )
+        {
+            return;
+        }
+
+        let mut c0 = PostingCursor::new(&seg.postings_mmap, m0);
+        let mut c1 = PostingCursor::new(&seg.postings_mmap, m1);
+        let hi_bound = if let Some((lo, hi)) = filter_doc_bounds(filter_bm, filter_range) {
+            c0.advance_to(bp, lo);
+            c1.advance_to(bp, lo);
+            hi
+        } else {
+            u32::MAX
+        };
+        let pass2_max_prox = if inline_proximity { prox_unit * 2.0 } else { 0.0 };
+
+        loop {
+            let d0 = c0.current_doc();
+            let d1 = c1.current_doc();
+            let min_d = d0.min(d1);
+            if min_d == u32::MAX || min_d > hi_bound {
                 break;
             }
-            let (bm_a, end_a) = a.shallow_seek_block_max(db);
-            let (bm_b, end_b) = (b.hdr.block_max_score(b.term_idf), b.hdr.last_doc);
-            if bm_a + bm_b <= threshold {
-                let target = end_a.min(end_b).saturating_add(1).max(db.saturating_add(1));
-                a.advance_to(bp, target);
-                b.advance_to(bp, target);
-                continue;
+            let (a, b, pa, pb, sa, sb) = if d0 <= d1 {
+                (&mut c0, &mut c1, &mut *p0, &mut *p1, &mut *s0, &mut *s1)
+            } else {
+                (&mut c1, &mut c0, &mut *p1, &mut *p0, &mut *s1, &mut *s0)
+            };
+            let da = a.current_doc();
+            let db = b.current_doc();
+            let has_cutoff = seeded || heap.len() == limit;
+
+            if da == db {
+                let max_pair = a.term_max_score + b.term_max_score + pass2_max_prox;
+                if has_cutoff && max_pair <= threshold {
+                    break;
+                }
+                let (bm_a, end_a) = (a.hdr.block_max_score(a.term_idf), a.hdr.last_doc);
+                let (bm_b, end_b) = (b.hdr.block_max_score(b.term_idf), b.hdr.last_doc);
+                let b_prox = block_prox_bound(&a.hdr, &b.hdr);
+                if has_cutoff && bm_a + bm_b + b_prox <= threshold {
+                    let target = end_a.min(end_b).saturating_add(1).max(da.saturating_add(1));
+                    a.advance_to(bp, target);
+                    b.advance_to(bp, target);
+                    continue;
+                }
+                if doc_passes_filter(da, filter_bm, filter_range, has_tombstones, tombstones) {
+                    let q0 = a.current_packed_tf(bp);
+                    let q1 = b.current_packed_tf(bp);
+                    let fflags = ((q0 & q1) & 3) as u8;
+                    // `both_title` docs were already scored in exact Pass 1 when `inline_proximity`.
+                    if !(inline_proximity && (fflags & 2) != 0) {
+                        let base_sc = bm25f_score_from_qtf(a.term_idf, q0)
+                            + bm25f_score_from_qtf(b.term_idf, q1);
+                        eval_count += 1;
+                        if inline_proximity {
+                            let both_tc = (fflags & 1) != 0;
+                            let doc_max_prox = if both_tc { prox_unit * 2.0 } else { prox_unit };
+                            if !has_cutoff || base_sc + doc_max_prox > threshold {
+                                let allowed_fields = (u8::from(both_tc) << 1) | 0b100;
+                                a.current_positions(bp, &seg.positions_mmap, pa, sa);
+                                b.current_positions(bp, &seg.positions_mmap, pb, sb);
+                                let sc = if let Some(wf) = best_weighted_proximity_masked(
+                                    &[sa.as_slice(), sb.as_slice()],
+                                    allowed_fields,
+                                ) {
+                                    base_sc + prox_unit * wf
+                                } else {
+                                    base_sc
+                                };
+                                push_top_k_flags(
+                                    &mut heap,
+                                    &mut threshold,
+                                    limit,
+                                    da,
+                                    sc,
+                                    None,
+                                    true,
+                                    fflags,
+                                );
+                            }
+                        } else {
+                            push_top_k_flags(
+                                &mut heap,
+                                &mut threshold,
+                                limit,
+                                da,
+                                base_sc,
+                                None,
+                                true,
+                                fflags,
+                            );
+                        }
+                    }
+                }
+                a.next_doc(bp);
+                b.next_doc(bp);
+            } else if !has_cutoff || a.term_max_score > threshold {
+                let (bm_a, end_a) = (a.hdr.block_max_score(a.term_idf), a.hdr.last_doc);
+                if has_cutoff && bm_a <= threshold {
+                    let target = end_a.saturating_add(1).min(db).max(da.saturating_add(1));
+                    a.advance_to(bp, target);
+                    continue;
+                }
+                if doc_passes_filter(da, filter_bm, filter_range, has_tombstones, tombstones) {
+                    let sc = a.current_score(bp);
+                    eval_count += 1;
+                    push_top_k(&mut heap, &mut threshold, limit, da, sc, None, false);
+                }
+                a.next_doc(bp);
+            } else {
+                if db == u32::MAX
+                    || db > hi_bound
+                    || a.term_max_score + b.term_max_score + pass2_max_prox <= threshold
+                {
+                    break;
+                }
+                let (bm_a, end_a) = a.shallow_seek_block_max(db);
+                let (bm_b, end_b) = (b.hdr.block_max_score(b.term_idf), b.hdr.last_doc);
+                let b_prox = block_prox_bound(&a.shallow_hdr, &b.hdr);
+                if bm_a + bm_b + b_prox <= threshold {
+                    let target = end_a.min(end_b).saturating_add(1).max(db.saturating_add(1));
+                    a.advance_to(bp, target);
+                    b.advance_to(bp, target);
+                    continue;
+                }
+                a.advance_to(bp, db);
             }
-            a.advance_to(bp, db);
         }
-    }
+    });
 
     (drain_heap_sorted(heap), eval_count)
 }
@@ -2659,11 +3313,14 @@ fn search_or_bmw(
                 doc_passes_filter(pivot_doc, filter_bm, filter_range, has_tombstones, tombstones);
             let mut score = 0.0f32;
             let mut matched_terms = 0usize;
+            let mut fflags = 3u32;
             for &ci in &order[..=p_end] {
                 let c = &mut cursors[ci];
                 if c.current_doc() == pivot_doc {
                     if passes {
-                        score += c.current_score(bp);
+                        let qtf = c.current_packed_tf(bp);
+                        score += bm25f_score_from_qtf(c.term_idf, qtf);
+                        fflags &= qtf & 3;
                         matched_terms += 1;
                     }
                     c.next_doc(bp);
@@ -2671,7 +3328,7 @@ fn search_or_bmw(
             }
             if passes {
                 eval_count += 1;
-                push_top_k(
+                push_top_k_flags(
                     &mut heap,
                     &mut threshold,
                     limit,
@@ -2679,6 +3336,7 @@ fn search_or_bmw(
                     score,
                     None,
                     matched_terms == total_terms,
+                    if matched_terms == total_terms { fflags as u8 } else { 0 },
                 );
             }
         } else {
@@ -2742,6 +3400,7 @@ fn search_or_exact(
                 doc_passes_filter(min_doc, filter_bm, filter_range, has_tombstones, tombstones);
             let mut score = 0.0f32;
             let mut matched_terms = 0usize;
+            let mut fflags = 3u32;
 
             let mut process =
                 |idx: usize,
@@ -2752,6 +3411,7 @@ fn search_or_exact(
                         let qtf = c.current_packed_tf(bp);
                         if field_mask == FieldMask::All || (qtf & 1) != 0 {
                             score += bm25f_score_from_qtf(c.term_idf, qtf);
+                            fflags &= qtf & 3;
                             matched_terms += 1;
                         }
                     }
@@ -2774,7 +3434,7 @@ fn search_or_exact(
                 if let Some(ref mut acc) = facet_acc {
                     acc.insert(min_doc);
                 }
-                push_top_k(
+                push_top_k_flags(
                     &mut heap,
                     &mut threshold,
                     limit,
@@ -2782,6 +3442,7 @@ fn search_or_exact(
                     score,
                     None,
                     matched_terms == total_terms,
+                    if matched_terms == total_terms { fflags as u8 } else { 0 },
                 );
             }
         }
@@ -2802,12 +3463,14 @@ fn search_or_exact(
                 doc_passes_filter(min_doc, filter_bm, filter_range, has_tombstones, tombstones);
             let mut score = 0.0f32;
             let mut matched_terms = 0usize;
+            let mut fflags = 3u32;
             for c in &mut cursors {
                 if c.current_doc() == min_doc {
                     if passes {
                         let qtf = c.current_packed_tf(bp);
                         if field_mask == FieldMask::All || (qtf & 1) != 0 {
                             score += bm25f_score_from_qtf(c.term_idf, qtf);
+                            fflags &= qtf & 3;
                             matched_terms += 1;
                         }
                     }
@@ -2819,7 +3482,7 @@ fn search_or_exact(
                 if let Some(ref mut acc) = facet_acc {
                     acc.insert(min_doc);
                 }
-                push_top_k(
+                push_top_k_flags(
                     &mut heap,
                     &mut threshold,
                     limit,
@@ -2827,6 +3490,7 @@ fn search_or_exact(
                     score,
                     None,
                     matched_terms == total_terms,
+                    if matched_terms == total_terms { fflags as u8 } else { 0 },
                 );
             }
         }
@@ -2835,6 +3499,190 @@ fn search_or_exact(
     if let (Some(slot), Some(bm)) = (facet_bm_out.as_deref_mut(), facet_acc) {
         *slot = Some(bm);
     }
+    (drain_heap_sorted(heap), total_hits)
+}
+
+/// Zero-allocation stack-cursor 2-term AND scorer with ACL range pushdown and exact inline
+/// title-weighted proximity scoring (eliminates 64-doc over-collection and second cursor pass).
+#[expect(clippy::too_many_arguments, reason = "hot 2-term AND specialization")]
+fn search_and_2(
+    seg: &MmapSegment,
+    bp: BitPacker4x,
+    m0: ScoredMeta,
+    m1: ScoredMeta,
+    filter_bm: Option<&RoaringBitmap>,
+    filter_range: Option<(u32, u32)>,
+    tombstones: &SegmentTombstones,
+    limit: usize,
+    initial_threshold: f32,
+    inline_proximity: bool,
+) -> (Vec<ScoredDoc>, u64) {
+    let seeded = initial_threshold > 0.0;
+    let idf_sum = m0.term_idf + m1.term_idf;
+    let prox_unit = if inline_proximity { 0.85 * idf_sum } else { 0.0 };
+    let max_prox_3 = prox_unit * 3.0;
+    if seeded && m0.max_score + m1.max_score + max_prox_3 <= initial_threshold {
+        return (Vec::new(), 0);
+    }
+    let mut heap: BinaryHeap<ScoredDoc> = BinaryHeap::with_capacity(limit + 1);
+    let mut threshold = initial_threshold;
+    let mut total_hits = 0u64;
+    let has_tombstones = !tombstones.is_empty();
+
+    let block_prox_bound = |ha: &BlockHeader, hb: &BlockHeader| -> f32 {
+        if !inline_proximity {
+            0.0
+        } else if ha.has_title_code() && hb.has_title_code() {
+            prox_unit * 2.0
+        } else {
+            prox_unit
+        }
+    };
+
+    POS_SCRATCH.with(|cell| {
+        let mut pool = cell.borrow_mut();
+        let PosScratchPool { caches, vecs } = &mut *pool;
+        let (caches_l, caches_r) = caches.split_at_mut(1);
+        let (vecs_l, vecs_r) = vecs.split_at_mut(1);
+        let (p0, p1) = (&mut caches_l[0], &mut caches_r[0]);
+        let (s0, s1) = (&mut vecs_l[0], &mut vecs_r[0]);
+
+        if inline_proximity
+            && run_title_pair_pass1(
+                seg,
+                bp,
+                m0,
+                m1,
+                filter_bm,
+                filter_range,
+                tombstones,
+                limit,
+                seeded,
+                prox_unit,
+                max_prox_3,
+                p0,
+                p1,
+                s0,
+                s1,
+                &mut heap,
+                &mut threshold,
+                &mut total_hits,
+            )
+        {
+            return;
+        }
+
+        let (rare, common) = if m0.meta.df <= m1.meta.df { (m0, m1) } else { (m1, m0) };
+        let bounds = filter_doc_bounds(filter_bm, filter_range);
+        let hi_bound = bounds.map_or(u32::MAX, |(_, hi)| hi);
+        let mut c0 = PostingCursor::new(&seg.postings_mmap, rare);
+        let mut c1 = PostingCursor::new(&seg.postings_mmap, common);
+        if let Some((lo, _)) = bounds {
+            c0.advance_to(bp, lo);
+            c1.advance_to(bp, lo);
+        }
+        if c0.exhausted
+            || c1.exhausted
+            || c0.current_doc() > hi_bound
+            || c1.current_doc() > hi_bound
+        {
+            return;
+        }
+        let pass2_max_prox = if inline_proximity { prox_unit * 2.0 } else { 0.0 };
+
+        loop {
+            let target = c0.current_doc();
+            if target == u32::MAX || target > hi_bound {
+                break;
+            }
+            if let Some(fbm) = filter_bm {
+                if !fbm.contains(target) {
+                    match fbm.range(target..=hi_bound).next() {
+                        Some(next_f) => {
+                            c0.advance_to(bp, next_f);
+                            continue;
+                        }
+                        None => break,
+                    }
+                }
+            }
+            let has_cutoff = seeded || heap.len() == limit;
+            if has_cutoff {
+                if c0.term_max_score + c1.term_max_score + pass2_max_prox <= threshold {
+                    break;
+                }
+                let (bm1, end1) = c1.shallow_seek_block_max(target);
+                if end1 == u32::MAX {
+                    break;
+                }
+                let bm0 = c0.hdr.block_max_score(c0.term_idf);
+                let b_prox = block_prox_bound(&c0.hdr, &c1.shallow_hdr);
+                if bm0 + bm1 + b_prox <= threshold {
+                    let jump = c0.hdr.last_doc.min(end1).saturating_add(1);
+                    c0.advance_to(bp, jump);
+                    continue;
+                }
+            }
+            let d1 = c1.advance_to(bp, target);
+            if d1 == u32::MAX || d1 > hi_bound {
+                break;
+            }
+            if d1 > target {
+                c0.advance_to(bp, d1);
+                continue;
+            }
+            if doc_passes_filter(target, filter_bm, filter_range, has_tombstones, tombstones) {
+                let q0 = c0.current_packed_tf(bp);
+                let q1 = c1.current_packed_tf(bp);
+                let fflags = ((q0 & q1) & 3) as u8;
+                if !(inline_proximity && (fflags & 2) != 0) {
+                    let base_sc = bm25f_score_from_qtf(c0.term_idf, q0)
+                        + bm25f_score_from_qtf(c1.term_idf, q1);
+                    total_hits += 1;
+                    if inline_proximity {
+                        let both_tc = (fflags & 1) != 0;
+                        let doc_max_prox = if both_tc { prox_unit * 2.0 } else { prox_unit };
+                        if !has_cutoff || base_sc + doc_max_prox > threshold {
+                            let allowed_fields = (u8::from(both_tc) << 1) | 0b100;
+                            c0.current_positions(bp, &seg.positions_mmap, p0, s0);
+                            c1.current_positions(bp, &seg.positions_mmap, p1, s1);
+                            let sc = if let Some(wf) = best_weighted_proximity_masked(
+                                &[s0.as_slice(), s1.as_slice()],
+                                allowed_fields,
+                            ) {
+                                base_sc + prox_unit * wf
+                            } else {
+                                base_sc
+                            };
+                            push_top_k_flags(
+                                &mut heap,
+                                &mut threshold,
+                                limit,
+                                target,
+                                sc,
+                                None,
+                                true,
+                                fflags,
+                            );
+                        }
+                    } else {
+                        push_top_k_flags(
+                            &mut heap,
+                            &mut threshold,
+                            limit,
+                            target,
+                            base_sc,
+                            None,
+                            true,
+                            fflags,
+                        );
+                    }
+                }
+            }
+            c0.next_doc(bp);
+        }
+    });
+
     (drain_heap_sorted(heap), total_hits)
 }
 
@@ -2938,12 +3786,14 @@ fn search_and(
         if doc_passes_filter(target, filter_bm, filter_range, has_tombstones, tombstones) {
             let mut field_ok = true;
             let mut score = 0.0f32;
+            let mut fflags = 3u32;
             for c in &mut cursors {
                 let qtf = c.current_packed_tf(bp);
                 if field_mask == FieldMask::TitleAndCode && (qtf & 1) == 0 {
                     field_ok = false;
                     break;
                 }
+                fflags &= qtf & 3;
                 score += bm25f_score_from_qtf(c.term_idf, qtf);
             }
             if field_ok {
@@ -2951,7 +3801,16 @@ fn search_and(
                 if let Some(ref mut fbm) = facet_acc {
                     fbm.insert(target);
                 }
-                push_top_k(&mut heap, &mut threshold, limit, target, score, None, true);
+                push_top_k_flags(
+                    &mut heap,
+                    &mut threshold,
+                    limit,
+                    target,
+                    score,
+                    None,
+                    true,
+                    fflags as u8,
+                );
             }
         }
 
@@ -2996,211 +3855,298 @@ fn search_l1_phrase_scored(
     }
 
     let need_all_matches = need_exact_total || facet_bm_out.is_some();
-    let max_possible_score: f32 = metas.iter().map(|sm| sm.max_score).sum::<f32>() * 2.5;
+    let non_title_max: f32 = metas.iter().map(|sm| sm.max_score).sum();
+    let max_possible_score: f32 = non_title_max * 2.5;
     let seeded = !need_all_matches && initial_threshold > 0.0;
     if seeded && max_possible_score <= initial_threshold {
         return (Vec::new(), 0);
     }
 
-    let mut df_order: Vec<usize> = (0..metas.len()).collect();
+    let mut df_order_arr = [0usize; 16];
+    let mut df_order_heap: Vec<usize>;
+    let df_order: &mut [usize] = if metas.len() <= 16 {
+        for (i, slot) in df_order_arr.iter_mut().enumerate().take(metas.len()) {
+            *slot = i;
+        }
+        &mut df_order_arr[..metas.len()]
+    } else {
+        df_order_heap = (0..metas.len()).collect();
+        &mut df_order_heap
+    };
     df_order.sort_unstable_by_key(|&i| metas[i].meta.df);
     let rarest_idx = df_order[0];
 
     let bounds = filter_doc_bounds(filter_bm, filter_range);
     let hi_bound = bounds.map_or(u32::MAX, |(_, hi)| hi);
-    let mut cursors: Vec<PostingCursor<'_>> = metas
-        .iter()
-        .map(|&sm| {
-            let mut c = PostingCursor::new(&seg.postings_mmap, sm);
-            if let Some((lo, _)) = bounds {
-                c.advance_to(bp, lo);
-            }
-            c
-        })
-        .collect();
-    if cursors.iter().any(|c| c.exhausted || c.current_doc() > hi_bound) {
-        return (Vec::new(), 0);
-    }
 
-    let mut pos_caches: Vec<DecodedPosBlock> =
-        (0..stems.len()).map(|_| DecodedPosBlock::default()).collect();
-    let mut pos_scratch: Vec<Vec<u32>> = (0..stems.len()).map(|_| Vec::with_capacity(8)).collect();
+    let mut pos_caches_heap: Vec<DecodedPosBlock> = Vec::new();
+    let mut pos_scratch_heap: Vec<Vec<u32>> = Vec::new();
+    if stems.len() > 4 {
+        pos_caches_heap = (0..stems.len()).map(|_| DecodedPosBlock::default()).collect();
+        pos_scratch_heap = (0..stems.len()).map(|_| Vec::with_capacity(8)).collect();
+    }
 
     let mut heap: BinaryHeap<ScoredDoc> = BinaryHeap::with_capacity(limit + 1);
     let mut threshold = if seeded { initial_threshold } else { 0.0f32 };
     let mut total_hits = 0u64;
     let has_tombstones = !tombstones.is_empty();
     let mut facet_acc = facet_bm_out.is_some().then(RoaringBitmap::new);
-    let mut checked_block_end = 0u32;
-    let mut has_checked_block = false;
 
-    'outer: loop {
-        let has_cutoff = seeded || heap.len() == limit;
-        if !need_all_matches && has_cutoff && threshold >= max_possible_score {
-            break;
+    let mut run_phrase_pass = |title_only: bool,
+                               skip_all_title: bool,
+                               pos_caches: &mut [DecodedPosBlock],
+                               pos_scratch: &mut [Vec<u32>]| {
+        let mut cursor_buf = CursorBuf::from_metas(&seg.postings_mmap, &metas, bounds, bp);
+        let cursors = cursor_buf.as_mut_slice();
+        if cursors.iter().any(|c| c.exhausted || c.current_doc() > hi_bound) {
+            return false;
         }
-        let mut target = cursors[rarest_idx].current_doc();
-        if target == u32::MAX || target > hi_bound {
-            break;
-        }
-        if let Some(fbm) = filter_bm {
-            if !fbm.contains(target) {
-                match fbm.range(target..=hi_bound).next() {
-                    Some(next_f) => {
-                        cursors[rarest_idx].advance_to(bp, next_f);
-                        continue;
-                    }
-                    None => break,
-                }
+        let mut checked_block_end = 0u32;
+        let mut has_checked_block = false;
+        let pass_max_score = if skip_all_title { non_title_max } else { max_possible_score };
+        let mut min_q_terms = [0u8; 16];
+        if title_only && seeded {
+            for (ti, c) in cursors.iter().enumerate().take(16) {
+                let other_max = non_title_max - c.term_max_score;
+                min_q_terms[ti] =
+                    max_noncompetitive_q6_with(c.term_idf, threshold, |s| (s + other_max) * 2.5);
             }
         }
 
-        if !need_all_matches && has_cutoff && (!has_checked_block || target > checked_block_end) {
-            let mut max_first = target;
-            let mut min_end = u32::MAX;
-            let mut max_sum = 0.0f32;
-            let mut all_have_title = true;
-            for c in &mut cursors {
-                let Some((fdoc, ldoc, bmax, has_title)) = c.shallow_seek_block_phrase(target)
-                else {
-                    break 'outer;
-                };
-                if fdoc > max_first {
-                    max_first = fdoc;
-                }
-                if ldoc < min_end {
-                    min_end = ldoc;
-                }
-                max_sum += bmax;
-                all_have_title &= has_title;
-            }
-            if max_first > hi_bound {
+        'outer: loop {
+            let has_cutoff = seeded || heap.len() == limit;
+            if !need_all_matches && has_cutoff && threshold >= pass_max_score {
                 break;
             }
-            if max_first > target {
-                cursors[rarest_idx].advance_to(bp, max_first);
-                continue;
+            let mut target = if title_only {
+                let mq = if rarest_idx < 16 { min_q_terms[rarest_idx] } else { 0 };
+                cursors[rarest_idx].advance_to_next_title_doc(bp, mq)
+            } else {
+                cursors[rarest_idx].current_doc()
+            };
+            if target == u32::MAX || target > hi_bound {
+                break;
             }
-            let block_upper = if all_have_title { max_sum * 2.5 } else { max_sum };
-            if block_upper <= threshold {
-                if cursors[rarest_idx]
-                    .shallow_seek_block_phrase(min_end.saturating_add(1))
-                    .is_none()
-                {
+            if let Some(fbm) = filter_bm {
+                if !fbm.contains(target) {
+                    match fbm.range(target..=hi_bound).next() {
+                        Some(next_f) => {
+                            cursors[rarest_idx].advance_to(bp, next_f);
+                            continue;
+                        }
+                        None => break,
+                    }
+                }
+            }
+
+            if !need_all_matches && has_cutoff && (!has_checked_block || target > checked_block_end)
+            {
+                let mut max_first = target;
+                let mut min_end = u32::MAX;
+                let mut max_sum = 0.0f32;
+                let mut all_have_title = !skip_all_title;
+                for c in cursors.iter_mut() {
+                    let Some((fdoc, ldoc, bmax, has_title)) = c.shallow_seek_block_phrase(target)
+                    else {
+                        break 'outer;
+                    };
+                    if fdoc > max_first {
+                        max_first = fdoc;
+                    }
+                    if ldoc < min_end {
+                        min_end = ldoc;
+                    }
+                    max_sum += bmax;
+                    all_have_title &= has_title;
+                }
+                if max_first > hi_bound {
                     break;
                 }
-                if cursors[rarest_idx].current_doc() <= min_end {
-                    cursors[rarest_idx].advance_to(bp, min_end.saturating_add(1));
+                if max_first > target {
+                    cursors[rarest_idx].advance_to(bp, max_first);
+                    continue;
                 }
-                has_checked_block = false;
+                let block_upper = if title_only && !all_have_title {
+                    0.0
+                } else if all_have_title {
+                    max_sum * 2.5
+                } else {
+                    max_sum
+                };
+                if block_upper <= threshold {
+                    if cursors[rarest_idx]
+                        .shallow_seek_block_phrase(min_end.saturating_add(1))
+                        .is_none()
+                    {
+                        break;
+                    }
+                    if cursors[rarest_idx].current_doc() <= min_end {
+                        cursors[rarest_idx].advance_to(bp, min_end.saturating_add(1));
+                    }
+                    has_checked_block = false;
+                    continue;
+                }
+                checked_block_end = min_end;
+                has_checked_block = true;
+            }
+
+            let mut aligned = true;
+            for &i in &df_order[1..] {
+                let mut d = cursors[i].advance_to(bp, target);
+                if d == u32::MAX || d > hi_bound {
+                    break 'outer;
+                }
+                if title_only {
+                    let mq = if i < 16 { min_q_terms[i] } else { 0 };
+                    if !cursors[i].hdr.has_title() || cursors[i].hdr.max_qtf <= mq {
+                        if !cursors[i].advance_to_title_block(mq) {
+                            break 'outer;
+                        }
+                        d = cursors[i].current_doc();
+                        if d == u32::MAX || d > hi_bound {
+                            break 'outer;
+                        }
+                    }
+                }
+                if d > target {
+                    target = d;
+                    aligned = false;
+                    break;
+                }
+            }
+            if !aligned {
+                cursors[rarest_idx].advance_to(bp, target);
                 continue;
             }
-            checked_block_end = min_end;
-            has_checked_block = true;
-        }
 
-        let mut aligned = true;
-        for &i in &df_order[1..] {
-            let d = cursors[i].advance_to(bp, target);
-            if d == u32::MAX || d > hi_bound {
-                break 'outer;
-            }
-            if d > target {
-                target = d;
-                aligned = false;
-                break;
-            }
-        }
-        if !aligned {
-            cursors[rarest_idx].advance_to(bp, target);
-            continue;
-        }
-
-        if doc_passes_filter(target, filter_bm, filter_range, has_tombstones, tombstones) {
-            let mut score = 0.0f32;
-            let mut all_in_title = true;
-            for c in &mut cursors {
-                let qtf = c.current_packed_tf(bp);
-                if (qtf & 2) == 0 {
-                    all_in_title = false;
+            if doc_passes_filter(target, filter_bm, filter_range, has_tombstones, tombstones) {
+                let mut score = 0.0f32;
+                let mut all_in_title = true;
+                for c in cursors.iter_mut() {
+                    let qtf = c.current_packed_tf(bp);
+                    if (qtf & 2) == 0 {
+                        all_in_title = false;
+                        if title_only {
+                            break;
+                        }
+                    }
+                    score += bm25f_score_from_qtf(c.term_idf, qtf);
                 }
-                score += bm25f_score_from_qtf(c.term_idf, qtf);
-            }
-            let doc_upper = if all_in_title { score * 2.5 } else { score };
-            let competitive = need_all_matches || !has_cutoff || doc_upper > threshold;
+                let eligible =
+                    if title_only { all_in_title } else { !(skip_all_title && all_in_title) };
+                if eligible {
+                    let doc_upper = if all_in_title { score * 2.5 } else { score };
+                    let competitive = need_all_matches || !has_cutoff || doc_upper > threshold;
 
-            if competitive {
-                let mut pair_ok = true;
-                if df_order.len() >= 3 {
-                    let a = df_order[0];
-                    let b = df_order[1];
-                    cursors[a].current_positions(
-                        bp,
-                        &seg.positions_mmap,
-                        &mut pos_caches[a],
-                        &mut pos_scratch[a],
-                    );
-                    cursors[b].current_positions(
-                        bp,
-                        &seg.positions_mmap,
-                        &mut pos_caches[b],
-                        &mut pos_scratch[b],
-                    );
-                    let delta = (b as i32) - (a as i32);
-                    pair_ok = has_pair_at_delta(&pos_scratch[a], &pos_scratch[b], delta);
-                    if pair_ok {
-                        for &k in &df_order[2..] {
-                            cursors[k].current_positions(
+                    if competitive {
+                        let mut pair_ok = true;
+                        if df_order.len() >= 3 {
+                            let a = df_order[0];
+                            let b = df_order[1];
+                            cursors[a].current_positions(
                                 bp,
                                 &seg.positions_mmap,
-                                &mut pos_caches[k],
-                                &mut pos_scratch[k],
+                                &mut pos_caches[a],
+                                &mut pos_scratch[a],
                             );
+                            cursors[b].current_positions(
+                                bp,
+                                &seg.positions_mmap,
+                                &mut pos_caches[b],
+                                &mut pos_scratch[b],
+                            );
+                            let delta = (b as i32) - (a as i32);
+                            pair_ok = has_pair_at_delta(&pos_scratch[a], &pos_scratch[b], delta);
+                            if pair_ok {
+                                for &k in &df_order[2..] {
+                                    cursors[k].current_positions(
+                                        bp,
+                                        &seg.positions_mmap,
+                                        &mut pos_caches[k],
+                                        &mut pos_scratch[k],
+                                    );
+                                }
+                            }
+                        } else {
+                            for &k in df_order.iter() {
+                                cursors[k].current_positions(
+                                    bp,
+                                    &seg.positions_mmap,
+                                    &mut pos_caches[k],
+                                    &mut pos_scratch[k],
+                                );
+                            }
                         }
-                    }
-                } else {
-                    for &k in &df_order {
-                        cursors[k].current_positions(
-                            bp,
-                            &seg.positions_mmap,
-                            &mut pos_caches[k],
-                            &mut pos_scratch[k],
-                        );
-                    }
-                }
 
-                if pair_ok {
-                    let matched = if stems.len() <= 16 {
-                        let mut slices = [&[][..]; 16];
-                        for i in 0..stems.len() {
-                            slices[i] = pos_scratch[i].as_slice();
+                        if pair_ok {
+                            let matched = if stems.len() <= 16 {
+                                let mut slices = [&[][..]; 16];
+                                for i in 0..stems.len() {
+                                    slices[i] = pos_scratch[i].as_slice();
+                                }
+                                match_exact_phrase(&slices[..stems.len()])
+                            } else {
+                                let slices: Vec<&[u32]> =
+                                    pos_scratch[..stems.len()].iter().map(Vec::as_slice).collect();
+                                match_exact_phrase(&slices)
+                            };
+                            if let Some((in_title, first_body_pos)) = matched {
+                                total_hits += 1;
+                                if let Some(ref mut acc) = facet_acc {
+                                    acc.insert(target);
+                                }
+                                let final_score = if in_title { score * 2.5 } else { score };
+                                let prev_thr = threshold;
+                                let prev_full = heap.len() == limit;
+                                push_top_k(
+                                    &mut heap,
+                                    &mut threshold,
+                                    limit,
+                                    target,
+                                    final_score,
+                                    first_body_pos,
+                                    true,
+                                );
+                                if title_only
+                                    && ((!prev_full && heap.len() == limit)
+                                        || threshold.to_bits() != prev_thr.to_bits())
+                                {
+                                    for (ti, c) in cursors.iter().enumerate().take(16) {
+                                        let other_max = non_title_max - c.term_max_score;
+                                        min_q_terms[ti] = max_noncompetitive_q6_with(
+                                            c.term_idf,
+                                            threshold,
+                                            |s| (s + other_max) * 2.5,
+                                        );
+                                    }
+                                }
+                            }
                         }
-                        match_exact_phrase(&slices[..stems.len()])
-                    } else {
-                        let slices: Vec<&[u32]> = pos_scratch.iter().map(Vec::as_slice).collect();
-                        match_exact_phrase(&slices)
-                    };
-                    if let Some((in_title, first_body_pos)) = matched {
-                        total_hits += 1;
-                        if let Some(ref mut acc) = facet_acc {
-                            acc.insert(target);
-                        }
-                        let final_score = if in_title { score * 2.5 } else { score };
-                        push_top_k(
-                            &mut heap,
-                            &mut threshold,
-                            limit,
-                            target,
-                            final_score,
-                            first_body_pos,
-                            true,
-                        );
                     }
                 }
             }
-        }
 
-        cursors[rarest_idx].next_doc(bp);
+            cursors[rarest_idx].next_doc(bp);
+        }
+        (seeded || heap.len() == limit) && threshold > non_title_max
+    };
+
+    let mut run_phrase_both = |pos_caches: &mut [DecodedPosBlock], pos_scratch: &mut [Vec<u32>]| {
+        if need_all_matches {
+            run_phrase_pass(false, false, pos_caches, pos_scratch);
+        } else if !run_phrase_pass(true, false, pos_caches, pos_scratch) {
+            run_phrase_pass(false, true, pos_caches, pos_scratch);
+        }
+    };
+
+    if stems.len() <= 4 {
+        POS_SCRATCH.with(|cell| {
+            let mut pool = cell.borrow_mut();
+            let PosScratchPool { caches, vecs } = &mut *pool;
+            run_phrase_both(&mut caches[..stems.len()], &mut vecs[..stems.len()]);
+        });
+    } else {
+        run_phrase_both(&mut pos_caches_heap, &mut pos_scratch_heap);
     }
 
     if let (Some(slot), Some(bm)) = (facet_bm_out, facet_acc) {
@@ -3240,11 +4186,26 @@ fn push_top_k(
     body_pos: Option<u32>,
     all_terms_matched: bool,
 ) {
+    push_top_k_flags(heap, threshold, limit, doc_id, score, body_pos, all_terms_matched, 0);
+}
+
+#[inline]
+#[expect(clippy::too_many_arguments, reason = "hot top-K min-heap insertion with field flags")]
+fn push_top_k_flags(
+    heap: &mut BinaryHeap<ScoredDoc>,
+    threshold: &mut f32,
+    limit: usize,
+    doc_id: u32,
+    score: f32,
+    body_pos: Option<u32>,
+    all_terms_matched: bool,
+    field_flags: u8,
+) {
     if heap.len() < limit {
         if *threshold > 0.0 && score <= *threshold {
             return;
         }
-        heap.push(ScoredDoc { doc_id, score, body_pos, all_terms_matched });
+        heap.push(ScoredDoc { doc_id, score, body_pos, all_terms_matched, field_flags });
         if heap.len() == limit {
             *threshold = threshold.max(heap.peek().unwrap().score);
         }
@@ -3253,7 +4214,7 @@ fn push_top_k(
         if let Some(mut top) = heap.peek_mut() {
             if score > top.score || (score.to_bits() == top.score.to_bits() && doc_id < top.doc_id)
             {
-                *top = ScoredDoc { doc_id, score, body_pos, all_terms_matched };
+                *top = ScoredDoc { doc_id, score, body_pos, all_terms_matched, field_flags };
                 replaced = true;
             }
         }
