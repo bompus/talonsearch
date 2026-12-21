@@ -212,7 +212,7 @@ impl Config {
         let ours = |n: &str| {
             n.starts_with("seg_")
                 || matches!(n, "writer.lock" | "schema.json" | "l0.wal" | "state.shm")
-                || n.ends_with(".tmp")
+                || Path::new(n).extension().is_some_and(|e| e == "tmp")
         };
         let foreign = fs::read_dir(&dir)
             .is_ok_and(|d| d.flatten().any(|e| !e.file_name().to_str().is_some_and(ours)));
