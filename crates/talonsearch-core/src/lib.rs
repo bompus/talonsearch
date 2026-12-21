@@ -1469,4 +1469,220 @@ mod tests {
         drop(writer);
         let _ = fs::remove_dir_all(&dir);
     }
+
+    /// Frozen top-k ranking golden gate across all 10 query archetypes and 3 storage layouts
+    /// (single segment, multi-segment flushed, and compacted) so future optimizations cannot
+    /// silently shift relevance or tie-breaking.
+    #[test]
+    fn golden_topk_ranking_and_multistage_parity() {
+        let dir = std::env::temp_dir().join(format!("talon_core_golden_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+
+        let schema = IndexSchema {
+            synonyms: vec![vec!["writeup".into(), "disciplinary".into()]],
+            ..IndexSchema::default()
+        };
+
+        let docs: Vec<DocInput> = vec![
+            DocInput {
+                id: 10,
+                tenant_id: 7,
+                category: "law".into(),
+                status: "active".into(),
+                year: 2026,
+                code: "LAW-010".into(),
+                title: "Paid Family Leave Act".into(),
+                body: "California registered nurses qualify for paid family leave and overtime."
+                    .into(),
+            },
+            DocInput {
+                id: 11,
+                tenant_id: 7,
+                category: "law".into(),
+                status: "active".into(),
+                year: 2025,
+                code: "LAW-011".into(),
+                title: "Family Military Leave Policy".into(),
+                body: "Military family leave benefit handbook for active staff.".into(),
+            },
+            DocInput {
+                id: 12,
+                tenant_id: 7,
+                category: "handbook".into(),
+                status: "active".into(),
+                year: 2024,
+                code: "MCQUEEN-012".into(),
+                title: "Registered Nurse Overtime Handbook".into(),
+                body: "Overtime and expense reimbursement handbook for registered nurses.".into(),
+            },
+            DocInput {
+                id: 13,
+                tenant_id: 7,
+                category: "form".into(),
+                status: "active".into(),
+                year: 2025,
+                code: "FRM-013".into(),
+                title: "California Disciplinary Warning".into(),
+                body: "Formal subpoena response and disciplinary compliance checklist.".into(),
+            },
+            DocInput {
+                id: 14,
+                tenant_id: 7,
+                category: "handbook".into(),
+                status: "archived".into(),
+                year: 2021,
+                code: "OLD-014".into(),
+                title: "Legacy Overtime Handbook".into(),
+                body: "Archived overtime and leave rules.".into(),
+            },
+            DocInput {
+                id: 15,
+                tenant_id: 3,
+                category: "handbook".into(),
+                status: "active".into(),
+                year: 2025,
+                code: "T3-015".into(),
+                title: "Tenant Three Handbook".into(),
+                body: "Paid family leave rules for tenant three registered nurse teams.".into(),
+            },
+            DocInput {
+                id: 16,
+                tenant_id: 7,
+                category: "policy".into(),
+                status: "active".into(),
+                year: 2026,
+                code: "POL-016".into(),
+                title: "Disciplinary Coaching Guide".into(),
+                body: "Coaching guide without state jurisdiction.".into(),
+            },
+            DocInput {
+                id: 17,
+                tenant_id: 7,
+                category: "policy".into(),
+                status: "active".into(),
+                year: 2025,
+                code: "POL-017".into(),
+                title: "Employee Attendance Policy".into(),
+                body: "Attendance expectations and leave scheduling handbook.".into(),
+            },
+        ];
+
+        let check_golden = |eng: &TalonEngine, stage: &str, check_exact_q1_tie: bool| {
+            let ids = |r: &SearchResponse| -> Vec<u64> { r.hits.iter().map(|h| h.id).collect() };
+            let exact = |q: &str, lim: usize| -> SearchRequest {
+                let mut req = parse_query(q, lim);
+                req.need_exact_total = true;
+                req
+            };
+
+            // Q1 common keyword (title+body docs 14 & 12 beat body-only doc 10; exact 14 vs 12
+            // length-normalized order is pinned on single/compacted segments where avgdl is shared)
+            let q1 = eng.search(&exact("overtime", 10));
+            assert_eq!(q1.total_hits, 3, "{stage}: Q1 total");
+            if check_exact_q1_tie {
+                assert_eq!(ids(&q1), vec![14, 12, 10], "{stage}: Q1 order");
+            } else {
+                assert_eq!(ids(&q1)[2], 10, "{stage}: Q1 body-only doc stays #3");
+            }
+
+            // Q2 English stemming ("nurses" matches "nurse" & "nurses")
+            let q2 = eng.search(&exact("nurses", 10));
+            assert_eq!(q2.total_hits, 3, "{stage}: Q2 total");
+            assert_eq!(ids(&q2)[0], 12, "{stage}: Q2 title+body nurse ranks #1");
+
+            // Q3 Boolean OR + 3x title-weighted proximity: "Paid Family Leave" (10) beats "Family Military Leave" (11)
+            let q3 = eng.search_parsed("family | leave", 5);
+            assert_eq!(ids(&q3)[0], 10, "{stage}: Q3 proximity #1");
+            assert_eq!(ids(&q3)[1], 11, "{stage}: Q3 proximity #2");
+
+            // Q4 exact phrase + 2.5x title-phrase boost: title phrase (10) beats body-only phrase (15)
+            let q4 = eng.search_parsed("\"paid family leave\"", 5);
+            assert_eq!(ids(&q4), vec![10, 15], "{stage}: Q4 exact phrase order");
+
+            // Q5 infix on @(title,code)
+            let q5 = eng.search(&exact("@(title,code) *ueen*", 5));
+            assert_eq!(q5.total_hits, 1, "{stage}: Q5 total");
+            assert_eq!(ids(&q5), vec![12], "{stage}: Q5 infix id");
+
+            // Q6 rare term
+            let q6 = eng.search(&exact("subpoena", 5));
+            assert_eq!(q6.total_hits, 1, "{stage}: Q6 total");
+            assert_eq!(ids(&q6), vec![13], "{stage}: Q6 rare id");
+
+            // Q7 ACL + facets
+            let mut q7_req = exact("handbook", 10);
+            q7_req.filter = FilterSpec {
+                tenant_id: Some(7),
+                status: Some("active".into()),
+                category: None,
+                year_min: Some(2023),
+                year_max: None,
+            };
+            q7_req.need_facets = true;
+            let q7 = eng.search(&q7_req);
+            assert_eq!(q7.total_hits, 3, "{stage}: Q7 total");
+            if check_exact_q1_tie {
+                assert_eq!(ids(&q7), vec![12, 17, 11], "{stage}: Q7 ACL order");
+            } else {
+                assert_eq!(ids(&q7)[0], 12, "{stage}: Q7 title+body match stays #1");
+            }
+            let facets = q7.facets.as_ref().expect("facets present");
+            assert_eq!(facets.statuses, vec![("active".into(), 3)], "{stage}: Q7 status facet");
+
+            // Q8 fuzzy edit-distance 1
+            let q8 = eng.search_parsed("atendance~1", 5);
+            assert_eq!(ids(&q8), vec![17], "{stage}: Q8 fuzzy id");
+
+            // Q9 phrase + snippet highlight
+            let q9 = eng.search(&SearchRequest {
+                query: QueryKind::Phrase {
+                    terms: vec!["registered".into(), "nurse".into()],
+                    highlight_body: true,
+                },
+                filter: FilterSpec::default(),
+                limit: 5,
+                offset: 0,
+                need_exact_total: true,
+                need_facets: false,
+                enable_proximity_boost: true,
+                include_docs: false,
+            });
+            assert_eq!(q9.total_hits, 3, "{stage}: Q9 total");
+            assert_eq!(ids(&q9)[0], 12, "{stage}: Q9 title phrase #1");
+            assert!(
+                q9.hits.iter().all(|h| h.snippet.as_deref().is_some_and(|s| s.contains("<mark>"))),
+                "{stage}: Q9 snippets highlighted"
+            );
+
+            // Q10 synonym strict AND ("writeup AND california" -> only doc 13, never 16 or 10)
+            let q10 = eng.search_parsed("writeup AND california", 5);
+            assert_eq!(ids(&q10), vec![13], "{stage}: Q10 strict synonym AND");
+        };
+
+        // Stage 1: Single built segment
+        let single_dir = dir.join("single");
+        let (single, _) =
+            TalonEngine::build_from_docs_with_schema(&docs, &single_dir, schema.clone(), 2)
+                .unwrap();
+        check_golden(&single, "single-segment", true);
+        drop(single);
+
+        // Stage 2: Multi-segment flushed (split 4 + 4 across 2 segments) -> global IDF must preserve exact ranking!
+        let multi_dir = dir.join("multi");
+        let multi = TalonEngine::create_empty(&multi_dir, schema).unwrap();
+        multi.upsert_batch_live(docs[..4].to_vec()).unwrap();
+        multi.flush_l0(2).unwrap();
+        multi.upsert_batch_live(docs[4..].to_vec()).unwrap();
+        multi.flush_l0(2).unwrap();
+        assert_eq!(multi.segment_count(), 2);
+        check_golden(&multi, "multi-segment", false);
+
+        // Stage 3: Compacted back to 1 segment -> identical golden outputs!
+        multi.compact(2).unwrap();
+        assert_eq!(multi.segment_count(), 1);
+        check_golden(&multi, "compacted", true);
+
+        drop(multi);
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

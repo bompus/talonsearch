@@ -1,0 +1,147 @@
+// Cross-platform Node.js smoke & safety test for zero-dep Node-API (`process.dlopen`),
+// `state.shm` live reader sync, `writer.lock` single-writer enforcement, and TypedArray/handle guards.
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+
+const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const { TalonNativeIndex } = await import(
+  pathToFileURL(path.join(root, "packages/talonsearch/dist/native.js")).href
+);
+
+const libName =
+  process.platform === "darwin"
+    ? "libtalonsearch_ffi.dylib"
+    : process.platform === "win32"
+      ? "talonsearch_ffi.dll"
+      : "libtalonsearch_ffi.so";
+const libPath = path.join(root, "target", "release", libName);
+
+const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "talon_node_napi_"));
+try {
+  const dir = path.join(tmp, "idx");
+  const idx = TalonNativeIndex.openOrCreate(dir, { libPath });
+  const reader = TalonNativeIndex.openReadOnlyLive(dir, { libPath });
+
+  // Single-writer OS lock prevents opening a second writable handle on the same directory
+  assert.throws(() => TalonNativeIndex.open(dir, { libPath }));
+
+  idx.upsertBatch([
+    {
+      id: 1,
+      tenant_id: 7,
+      status: "active",
+      year: 2026,
+      code: "LAW-1",
+      title: "Paid Family Leave",
+      body: "Registered nurses qualify for paid family leave.",
+    },
+    {
+      id: 2,
+      tenant_id: 7,
+      status: "active",
+      year: 2026,
+      code: "POL-2",
+      title: "Overtime Policy",
+      body: "California overtime rules and schedules.",
+    },
+  ]);
+
+  // Live reader observes writer WAL updates immediately via state.shm
+  const liveRes = reader.search("family", { limit: 5, filter: { tenant_id: 7 } });
+  assert.equal(liveRes.hits.length, 1);
+  assert.equal(liveRes.hits[0]?.id, 1);
+
+  const ms = idx.msearch([{ q: "family", include_docs: true }, { q: "overtime" }]);
+  assert.equal(ms.results.length, 2);
+  assert.equal(ms.results[0]?.hits[0]?.doc?.title, "Paid Family Leave");
+
+  const docs = idx.getDocs([1, 2, 999]);
+  assert.deepEqual(
+    docs.map((/** @type {{ id: number } | null} */ d) => d?.id ?? null),
+    [1, 2, null],
+  );
+
+  idx.deleteBatch([2]);
+  assert.equal(reader.getDoc(2), null);
+
+  // Direct low-level Node-API safety checks (wrong TypedArray, forged handle, double-close)
+  /** @type {{ exports: Record<string, (...args: unknown[]) => unknown> }} */
+  const mod = { exports: {} };
+  process.dlopen(mod, libPath);
+  const addon = /** @type {{
+    openOrCreate: (dir: string, schema: string) => unknown;
+    searchFast: (...args: unknown[]) => number;
+    execJson: (handle: unknown, cmd: string) => string | null;
+    close: (handle: unknown) => void;
+  }} */ (mod.exports);
+  assert.throws(() => addon.execJson(123n, "{}"), TypeError);
+  assert.throws(() => addon.execJson({}, "{}"), TypeError);
+  const ext = addon.openOrCreate(path.join(tmp, "idx2"), "{}");
+  const totalBuf = new BigUint64Array(1);
+  assert.throws(
+    () =>
+      addon.searchFast(
+        ext,
+        "family",
+        5,
+        0,
+        0,
+        0,
+        0,
+        "",
+        "",
+        new Uint8Array(64),
+        new Float32Array(5),
+        totalBuf,
+      ),
+    TypeError,
+  );
+  assert.throws(
+    () =>
+      addon.searchFast(
+        ext,
+        "family",
+        5,
+        0,
+        0,
+        0,
+        0,
+        "",
+        "",
+        new BigUint64Array(5),
+        new Uint8Array(64),
+        totalBuf,
+      ),
+    TypeError,
+  );
+  assert.throws(
+    () =>
+      addon.searchFast(
+        ext,
+        "family",
+        5,
+        0,
+        0,
+        0,
+        0,
+        "",
+        "",
+        new BigUint64Array(5),
+        new Float32Array(5),
+        new Uint8Array(8),
+      ),
+    TypeError,
+  );
+  addon.close(ext);
+  addon.close(ext); // idempotent double-close
+  assert.throws(() => addon.execJson(ext, '{"op":"Stats"}'), /closed/i);
+
+  reader.close();
+  idx.close();
+  console.log(`Node-API + state.shm + writer.lock verified on ${process.platform}-${process.arch}`);
+} finally {
+  fs.rmSync(tmp, { recursive: true, force: true });
+}

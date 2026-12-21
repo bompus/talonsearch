@@ -37,10 +37,18 @@ doc_markdown = "allow"
 needless_pass_by_value = "allow"
 
 [profile.release]
+# Never set `panic = "abort"`: talonsearch-ffi uses `catch_unwind` across C-ABI and Node-API boundaries.
 opt-level = 3
 lto = "thin"
 codegen-units = 1
 debug = false
+
+# Fast edit-and-test native build profile (`bun run build:native:quick`). Never measure performance with it.
+[profile.quick]
+inherits = "release"
+lto = false
+codegen-units = 16
+incremental = true
 
 [workspace.dependencies]
 arc-swap = "1.7"

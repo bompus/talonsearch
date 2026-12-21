@@ -24,7 +24,17 @@ bun run check
 3. `bun --check --tsconfig-override tsconfig.json` (strict TypeScript type check)
 4. Shell key check, `shfmt -i 2 -bn -ci -d`, and `shellcheck` on tracked shell scripts
 5. `scripts/check-rust.sh` (`cargo fmt --check`, `cargo clippy --all-targets --locked -- -D warnings`, `cargo test --locked`)
-6. `bun test packages/talonsearch/test/ conformance/` (TypeScript client, hybrid sync, and conformance tests)
+6. `scripts/ensure-native.mjs` (verifies `target/release` binaries match current `crates/` source stamp before TS tests)
+7. `bun test packages/talonsearch/test/ conformance/` (TypeScript client, hybrid sync, and conformance tests)
+
+## Fast native edit-test builds & profiling
+
+- **Fast local rebuilds:** Run `bun run build:native:quick` (uses `[profile.quick]` with `lto = false`, `codegen-units = 16`, `incremental = true`) for fast edit-and-test loops. Never measure performance with a `quick` build; run `bun run build:native` (`--release`) before benchmarking.
+- **CPU profiling without editing `Cargo.toml`:** Keep line tables and symbols via Cargo env overrides:
+  ```sh
+  CARGO_PROFILE_RELEASE_DEBUG=line-tables-only CARGO_PROFILE_RELEASE_STRIP=none cargo build --release --workspace
+  ```
+  When inspecting `perf.data`, pass `perf report --stdio --no-children --no-inline -g none --sort dso,sym` to avoid inline-expansion stalls on large binaries. When load-testing `talonsearchd` with `oha`, pass `--latency-correction -q <rate>` to prevent coordinated omission.
 
 ## Pull requests
 

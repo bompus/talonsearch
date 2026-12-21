@@ -372,7 +372,8 @@ fn build_segment_from_jsonl_slice(
     num_threads: usize,
 ) -> io::Result<SegmentMeta> {
     fs::create_dir_all(index_dir)?;
-    let threads = num_threads.max(1);
+    // Scale worker pool to input byte size so small builds do not spawn full thread/Zstd pools.
+    let threads = (data.len() / (256 * 1024)).clamp(1, num_threads.max(1));
     let pool =
         rayon::ThreadPoolBuilder::new().num_threads(threads).build().map_err(io::Error::other)?;
 
@@ -649,7 +650,7 @@ pub fn build_segment_from_docs(
     if docs.is_empty() {
         return build_empty_segment(index_dir, schema);
     }
-    let threads = (docs.len() / 256).clamp(1, num_threads.max(1));
+    let threads = (docs.len() / 512).clamp(1, num_threads.max(1));
     let pool =
         rayon::ThreadPoolBuilder::new().num_threads(threads).build().map_err(io::Error::other)?;
 
