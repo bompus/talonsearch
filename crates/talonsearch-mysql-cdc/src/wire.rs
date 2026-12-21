@@ -18,6 +18,8 @@ pub use talonsearch_cdc_common::{ParsedDbUrl as ParsedMysqlUrl, SslMode};
 use talonsearch_core::doc::DocInput;
 
 const BACKFILL_SEGMENT_BATCH: usize = 65_536;
+/// The binlog stores `TIMESTAMP` in UTC, so copied rows must show it in UTC too.
+const SQL_UTC: &str = "SET SESSION time_zone = '+00:00'";
 const MAX_PACKET_PAYLOAD: usize = 0x00FF_FFFF;
 
 // Client capability flags (MySQL / MariaDB Protocol v10)
@@ -784,6 +786,7 @@ pub fn query_rows(
         Transport::Tls(s) => s.get_ref().set_read_timeout(None)?,
         Transport::Closed => {}
     }
+    conn.exec_cmd(SQL_UTC)?;
     conn.query_text_stream(sql, on_row).map(|_| ())
 }
 
@@ -830,6 +833,7 @@ fn run_consistent_backfill(
     // commits between capture and snapshot start are replayed idempotently (at-least-once)
     // instead of being silently skipped.
     let snap_ckpt = conn.show_master_status()?;
+    conn.exec_cmd(SQL_UTC)?;
     conn.exec_cmd("SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ")?;
     conn.exec_cmd("START TRANSACTION WITH CONSISTENT SNAPSHOT")?;
 

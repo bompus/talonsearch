@@ -110,7 +110,9 @@ pub(crate) fn draft(db: Option<&Database>, only: &[String]) -> io::Result<Value>
             if !only.is_empty() && !only.iter().any(wanted) {
                 continue;
             }
-            let shown = if schema == "public" { table.clone() } else { full };
+            // The connection's own schema is implied, so leave it out.
+            let implied = matches!(db, Database::Mysql(_)) || schema == "public";
+            let shown = if implied { table.clone() } else { full };
             let Some((index, unused)) = suggest(&shown, &cols) else {
                 eprintln!(
                     "skipped {shown}: it needs a one-column primary key and a title or name column"

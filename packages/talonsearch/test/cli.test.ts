@@ -1,0 +1,360 @@
+// Tests the `talonsearch` command. The database tests run when TALONSEARCH_TEST_PG_BIN or
+// TALONSEARCH_TEST_MARIADB_DIR names an installation; each starts its own throwaway server.
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { spawn, spawnSync, type ChildProcess } from "node:child_process";
+import fs from "node:fs";
+import net from "node:net";
+import os from "node:os";
+import path from "node:path";
+import { TalonHttpClient } from "../src/http.ts";
+
+const REPO_ROOT = path.resolve(import.meta.dir, "../../..");
+const exe = process.platform === "win32" ? ".exe" : "";
+const BIN = path.join(REPO_ROOT, `target/release/talonsearch${exe}`);
+const PG_BIN = process.env["TALONSEARCH_TEST_PG_BIN"];
+const MARIADB_DIR = process.env["TALONSEARCH_TEST_MARIADB_DIR"];
+
+let tmpDir = "";
+
+beforeAll(() => {
+  tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "talon_cli_test_"));
+});
+afterAll(() => {
+  fs.rmSync(tmpDir, { recursive: true, force: true });
+});
+
+function project(name: string, config?: unknown): string {
+  const dir = path.join(tmpDir, name);
+  fs.mkdirSync(dir, { recursive: true });
+  if (config) {
+    fs.writeFileSync(path.join(dir, "talonsearch.json"), JSON.stringify(config));
+  }
+  return dir;
+}
+
+function run(cwd: string, args: string[], env: Record<string, string> = {}) {
+  const r = spawnSync(BIN, args, {
+    cwd,
+    encoding: "utf8",
+    env: { ...process.env, DATABASE_URL: "", ...env },
+  });
+  return {
+    code: r.status,
+    err: r.stderr,
+    json: r.stdout.startsWith("{") ? JSON.parse(r.stdout) : undefined,
+  };
+}
+
+async function freePort(): Promise<number> {
+  return new Promise((resolve) => {
+    const s = net.createServer().listen(0, "127.0.0.1", () => {
+      const { port } = s.address() as net.AddressInfo;
+      s.close(() => resolve(port));
+    });
+  });
+}
+
+async function until<T>(label: string, fn: () => Promise<T | undefined | false>): Promise<T> {
+  const deadline = Date.now() + 20_000;
+  for (;;) {
+    const v = await fn().catch(() => undefined);
+    if (v !== undefined && v !== false) {
+      return v;
+    }
+    if (Date.now() > deadline) {
+      throw new Error(`timed out waiting for ${label}`);
+    }
+    await Bun.sleep(25);
+  }
+}
+
+describe("talonsearch command", () => {
+  test("init, import, search and check without a database", () => {
+    const dir = project("files");
+    expect(run(dir, ["init"]).json.indexes).toEqual(["articles"]);
+    expect(run(dir, ["init"]).err).toContain("already exists");
+    fs.writeFileSync(
+      path.join(dir, "talonsearch.json"),
+      JSON.stringify({
+        indexes: {
+          products: {
+            fields: { id: "sku", title: "name", body: ["summary", "notes"] },
+            stored: ["price"],
+            id_type: "string",
+          },
+        },
+      }),
+    );
+    fs.writeFileSync(
+      path.join(dir, "p.csv"),
+      'sku,name,summary,notes,price\nm-1,Enamel Mug,"Camping, outdoors",,12.50\np-1,Tin Plate,Flat,"two\nlines",3\n',
+    );
+    expect(run(dir, ["import", "products", "p.csv"]).json).toEqual({
+      index: "products",
+      written: 2,
+    });
+    const hit = run(dir, ["search", "products", "@summary camping"]).json.hits[0];
+    expect(hit.id).toBe("m-1");
+    expect(hit.doc.price).toBe("12.50");
+
+    fs.writeFileSync(path.join(dir, "p.jsonl"), '{"sku":"m-1","name":"Enamel Mug XL"}\n');
+    expect(run(dir, ["import", "products", "p.jsonl", "--replace"]).json).toEqual({
+      index: "products",
+      written: 1,
+      unchanged: 0,
+      deleted: 1,
+    });
+    fs.writeFileSync(path.join(dir, "bad.jsonl"), '{"sku":"a"}\n{"sku":"b","nam":"x"}\n');
+    const bad = run(dir, ["import", "products", "bad.jsonl"]);
+    expect(bad.code).toBe(1);
+    expect(bad.err).toContain("bad.jsonl line 2: document");
+    expect(bad.err).toContain("did you mean `name`");
+    expect(run(dir, ["check"]).json.ok).toBe(true);
+    expect(run(dir, ["sync"]).err).toContain("no index in the config has a `source`");
+    expect(run(dir, ["search", "nope", "x"]).err).toContain("no index `nope`");
+  });
+
+  test("refuses to run on settings the index was not built with", () => {
+    const dir = project("changed", { indexes: { a: {} } });
+    fs.writeFileSync(path.join(dir, "a.jsonl"), '{"id":1,"title":"x"}\n');
+    expect(run(dir, ["import", "a", "a.jsonl"]).code).toBe(0);
+    project("changed", { indexes: { a: { stemmer: "none" } } });
+    expect(run(dir, ["import", "a", "a.jsonl"]).err).toContain("built with a different stemmer");
+  });
+});
+
+interface Sql {
+  url: string;
+  exec(sql: string): void;
+}
+
+/** Runs the same source scenario against either database. */
+function databaseSuite(label: string, start: (dir: string) => Promise<Sql>, stop: () => void) {
+  describe(label, () => {
+    let db: Sql;
+    let serve: ChildProcess | null = null;
+    const pg = label === "PostgreSQL";
+    const uuid = (n: number) => `0198c7a2-7e5b-7c31-9f64-0000000000${String(n).padStart(2, "0")}`;
+
+    beforeAll(async () => {
+      db = await start(path.join(tmpDir, `db-${label}`));
+      const json = pg ? "jsonb" : "longtext";
+      db.exec(`CREATE TABLE products (
+        id ${pg ? "uuid" : "varchar(36)"} PRIMARY KEY, name text NOT NULL, summary text, description text,
+        account_id int, state varchar(20), price ${pg ? "numeric" : "decimal(10,2)"}, attrs ${json},
+        in_stock ${pg ? "boolean" : "tinyint(1)"}, created_at timestamp NULL, deleted_at timestamp NULL,
+        password_hash text)`);
+      db.exec(`CREATE TABLE makers (id int PRIMARY KEY, title varchar(100))`);
+      db.exec(`CREATE TABLE notes (id int PRIMARY KEY, title varchar(100), maker_id int)`);
+      db.exec(`INSERT INTO products VALUES
+        ('${uuid(1)}', 'Enamel Mug', 'Camping', 'Holds 350 ml', 7, 'active', 12.5, '{"colour":"red"}', ${pg ? "true" : "1"}, '2026-03-01 09:00:00', NULL, 'secret'),
+        ('${uuid(2)}', 'Old Mug', NULL, NULL, 7, 'active', 1, NULL, NULL, NULL, '2026-01-01 00:00:00', 'secret'),
+        ('${uuid(3)}', 'Tin Plate', NULL, 'Flat', 8, 'draft', NULL, NULL, ${pg ? "false" : "0"}, NULL, NULL, 'secret')`);
+      db.exec(`INSERT INTO makers VALUES (1, 'Acme Pottery')`);
+      db.exec(`INSERT INTO notes VALUES (1, 'Glaze recipe', 1)`);
+    });
+    afterAll(() => {
+      serve?.kill("SIGKILL");
+      stop();
+    });
+
+    test("drafts, checks, syncs and follows", async () => {
+      const dir = project(`src-${label}`);
+      const env = { DATABASE_URL: db.url };
+      const drafted = run(dir, ["init"], env);
+      expect(drafted.json.indexes.toSorted()).toEqual(["makers", "notes", "products"]);
+      expect(drafted.err).toContain("password_hash");
+      const file = path.join(dir, "talonsearch.json");
+      const config = JSON.parse(fs.readFileSync(file, "utf8"));
+      expect(config.indexes.products.id_type).toBe("string");
+      expect(config.indexes.products.fields.body).toEqual(["description", "summary"]);
+      expect(config.indexes.products.source).toEqual({
+        url: "$DATABASE_URL",
+        table: "products",
+        soft_delete: "deleted_at",
+      });
+      expect(fs.readFileSync(file, "utf8")).not.toContain(db.url);
+
+      const port = await freePort();
+      config.http = `127.0.0.1:${port}`;
+      config.indexes.products.stored = ["price", "attrs", "in_stock", "summary", "description"];
+      delete config.indexes.notes;
+      config.indexes.notes_by_maker = {
+        fields: { body: "maker" },
+        source: {
+          url: "$DATABASE_URL",
+          query:
+            "SELECT n.id, n.title, m.title AS maker FROM notes n JOIN makers m ON m.id = n.maker_id",
+          every: "1s",
+        },
+      };
+      fs.writeFileSync(file, JSON.stringify(config));
+
+      expect(run(dir, ["check"], {}).err).toContain("source(s) cannot be read");
+      const check = run(dir, ["check", "products"], env).json.indexes[0];
+      expect(check.mode).toBe("live");
+      expect(check.returned).toHaveLength(2);
+      expect(check.returned[0]).toMatchObject({
+        name: "Enamel Mug",
+        price: 12.5,
+        account_id: 7,
+        in_stock: pg ? true : 1,
+      });
+      expect(JSON.stringify(check)).not.toContain("secret");
+
+      expect(run(dir, ["sync"], env).json.indexes).toEqual([
+        { index: "makers", written: 1, unchanged: 0, deleted: 0 },
+        { index: "notes_by_maker", written: 1, unchanged: 0, deleted: 0 },
+        { index: "products", written: 2, unchanged: 0, deleted: 0 },
+      ]);
+      db.exec(`UPDATE products SET name = 'Steel Mug' WHERE id = '${uuid(1)}'`);
+      expect(run(dir, ["sync", "products"], env).json.indexes[0]).toEqual({
+        index: "products",
+        written: 1,
+        unchanged: 1,
+        deleted: 0,
+      });
+
+      // A changed setting needs a rebuild, which swaps in a complete new index.
+      config.indexes.makers.stemmer = "none";
+      fs.writeFileSync(file, JSON.stringify(config));
+      expect(run(dir, ["sync", "makers"], env).err).toContain("--rebuild");
+      expect(run(dir, ["sync", "makers", "--rebuild"], env).json.indexes[0].written).toBe(1);
+      expect(run(dir, ["search", "makers", "pottery"]).json.total_hits).toBe(1);
+
+      const client = new TalonHttpClient({ baseUrl: `http://127.0.0.1:${port}` });
+      const products = client.index<Record<string, unknown>, string>("products");
+      let log = "";
+      const startServe = async () => {
+        serve = spawn(BIN, ["serve"], { cwd: dir, env: { ...process.env, ...env } });
+        serve.stderr?.on("data", (c) => (log += String(c)));
+        log = "";
+        await until(`serve to follow (${log})`, async () => log.includes("following changes"));
+      };
+      await startServe();
+
+      db.exec(
+        `INSERT INTO products (id, name, description, account_id, price) VALUES ('${uuid(4)}', 'Copper Kettle', 'Boils fast', 7, 40)`,
+      );
+      const kettle = await until("live insert", () =>
+        products.getDoc(uuid(4)).then((d) => d ?? undefined),
+      );
+      expect(kettle).toMatchObject({ name: "Copper Kettle", price: 40, account_id: 7 });
+      // Only one column changes; the others must survive, including joined text.
+      db.exec(`UPDATE products SET price = 41.5 WHERE id = '${uuid(4)}'`);
+      await until("live update", async () => (await products.getDoc(uuid(4)))?.["price"] === 41.5);
+      expect((await products.search("boils")).hits.map((h) => h.id)).toEqual([uuid(4)]);
+      db.exec(`UPDATE products SET deleted_at = '2026-05-05 00:00:00' WHERE id = '${uuid(1)}'`);
+      await until("live soft delete", async () => (await products.getDoc(uuid(1))) === null);
+      db.exec(`DELETE FROM products WHERE id = '${uuid(3)}'`);
+      await until("live delete", async () => (await products.getDoc(uuid(3))) === null);
+
+      // The polled query notices a change on the joined table.
+      db.exec(`UPDATE makers SET title = 'Zenith Kilns' WHERE id = 1`);
+      await until(
+        "polled join",
+        async () => (await client.search("notes_by_maker", "zenith")).total_hits === 1,
+      );
+      await expect(products.upsert({ id: "x", name: "y" })).rejects.toThrow(
+        "filled from its database",
+      );
+
+      // Changes made while the server is down are applied when it returns.
+      serve?.kill("SIGTERM");
+      await until("serve to stop", async () => serve?.exitCode !== null || serve?.signalCode);
+      db.exec(`INSERT INTO products (id, name) VALUES ('${uuid(5)}', 'Offline Ladle')`);
+      db.exec(`DELETE FROM products WHERE id = '${uuid(4)}'`);
+      await startServe();
+      await until("offline insert", async () => (await products.getDoc(uuid(5))) !== null);
+      await until("offline delete", async () => (await products.getDoc(uuid(4))) === null);
+    }, 60_000);
+  });
+}
+
+if (PG_BIN) {
+  let dir = "";
+  databaseSuite(
+    "PostgreSQL",
+    async (d) => {
+      dir = d;
+      const port = await freePort();
+      const bin = (name: string, args: string[]) => {
+        const r = spawnSync(path.join(PG_BIN, name), args, { encoding: "utf8", stdio: "pipe" });
+        if (r.status !== 0) {
+          throw new Error(`${name}: ${r.stderr}`);
+        }
+        return r.stdout;
+      };
+      bin("initdb", ["-D", dir, "-U", "app", "--auth=trust", "--encoding=UTF8", "--no-sync"]);
+      fs.appendFileSync(
+        path.join(dir, "postgresql.conf"),
+        `listen_addresses='127.0.0.1'\nport=${port}\nunix_socket_directories=''\nwal_level=logical\nfsync=off\n`,
+      );
+      spawnSync(path.join(PG_BIN, "pg_ctl"), ["-D", dir, "-l", `${dir}.log`, "-w", "start"], {
+        stdio: "ignore",
+      });
+      bin("createdb", ["-h", "127.0.0.1", "-p", String(port), "-U", "app", "shop"]);
+      const url = `postgres://app@127.0.0.1:${port}/shop`;
+      return { url, exec: (sql) => void bin("psql", [url, "-qv", "ON_ERROR_STOP=1", "-c", sql]) };
+    },
+    () => spawnSync(path.join(PG_BIN, "pg_ctl"), ["-D", dir, "-m", "immediate", "stop"]),
+  );
+}
+
+if (MARIADB_DIR) {
+  let server: ChildProcess | null = null;
+  databaseSuite(
+    "MariaDB",
+    async (dir) => {
+      const port = await freePort();
+      const sock = `${dir}.sock`;
+      const install = spawnSync(
+        path.join(MARIADB_DIR, "scripts/mariadb-install-db"),
+        [
+          "--no-defaults",
+          `--basedir=${MARIADB_DIR}`,
+          `--datadir=${dir}`,
+          "--auth-root-authentication-method=normal",
+        ],
+        { encoding: "utf8" },
+      );
+      if (install.status !== 0) {
+        throw new Error(install.stderr);
+      }
+      server = spawn(
+        path.join(MARIADB_DIR, "bin/mariadbd"),
+        [
+          "--no-defaults",
+          `--basedir=${MARIADB_DIR}`,
+          `--datadir=${dir}`,
+          `--port=${port}`,
+          `--socket=${sock}`,
+          "--bind-address=127.0.0.1",
+          "--log-bin=bin",
+          "--binlog-format=ROW",
+          "--server-id=1",
+        ],
+        { stdio: "ignore" },
+      );
+      const sql = (text: string, db: string[] = ["shop"]) => {
+        const r = spawnSync(
+          path.join(MARIADB_DIR, "bin/mariadb"),
+          ["--no-defaults", "-uroot", `--socket=${sock}`, ...db, "-e", text],
+          { encoding: "utf8" },
+        );
+        if (r.status !== 0) {
+          throw new Error(r.stderr);
+        }
+      };
+      await until("mariadbd", async () => {
+        sql(
+          "CREATE DATABASE IF NOT EXISTS shop; CREATE USER IF NOT EXISTS app@'127.0.0.1' IDENTIFIED BY 'pw'; GRANT ALL ON *.* TO app@'127.0.0.1';",
+          [],
+        );
+        return true;
+      });
+      return { url: `mysql://app:pw@127.0.0.1:${port}/shop?sslmode=disable`, exec: (t) => sql(t) };
+    },
+    () => server?.kill("SIGKILL"),
+  );
+}

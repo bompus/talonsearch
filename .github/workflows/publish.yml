@@ -138,7 +138,7 @@ jobs:
         with:
           bun-version: 1.5.0
       - name: Build release binaries
-        run: cargo build --release --locked --target ${{ matrix.target }} -p talonsearch-ffi -p talonsearch-sqlite -p talonsearchd -p talonsearch-pg-cdc -p talonsearch-mysql-cdc
+        run: cargo build --release --locked --target ${{ matrix.target }} -p talonsearch-ffi -p talonsearch-sqlite -p talonsearchd -p talonsearch-pg-cdc -p talonsearch-mysql-cdc -p talonsearch-cli
       - name: Stage @talonsearch/${{ matrix.os }}-${{ matrix.cpu }} package
         run: >
           bun scripts/stage-native-pkg.ts
@@ -153,6 +153,7 @@ jobs:
           bin_dir="target/${{ matrix.target }}/release"
           tar -czf "dist/release/talonsearch-${GITHUB_REF_NAME}-${{ matrix.os }}-${{ matrix.cpu }}.tar.gz" \
             -C "$bin_dir" \
+            "talonsearch${{ matrix.ext }}" \
             "talonsearchd${{ matrix.ext }}" \
             "talonsearch-pg-cdc${{ matrix.ext }}" \
             "talonsearch-mysql-cdc${{ matrix.ext }}" \

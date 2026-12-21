@@ -40,12 +40,15 @@ const cdcName = process.platform === "win32" ? "talonsearch-pg-cdc.exe" : "talon
 const mysqlCdcName =
   process.platform === "win32" ? "talonsearch-mysql-cdc.exe" : "talonsearch-mysql-cdc";
 
+const cliName = process.platform === "win32" ? "talonsearch.exe" : "talonsearch";
+
 const releaseDir = path.join(root, "target", "release");
 const libPath = path.join(releaseDir, libName);
 const sqliteLibPath = path.join(releaseDir, sqliteLibName);
 const daemonPath = path.join(releaseDir, daemonName);
 const cdcPath = path.join(releaseDir, cdcName);
 const mysqlCdcPath = path.join(releaseDir, mysqlCdcName);
+const cliPath = path.join(releaseDir, cliName);
 const stampFile = path.join(releaseDir, ".talonsearch-native.stamp");
 
 /** @param {string[]} args */
@@ -145,7 +148,8 @@ const haveBins =
   existsSync(sqliteLibPath) &&
   existsSync(daemonPath) &&
   existsSync(cdcPath) &&
-  existsSync(mysqlCdcPath);
+  existsSync(mysqlCdcPath) &&
+  existsSync(cliPath);
 
 if (haveBins && wantStamp !== null) {
   let haveStamp = "";
@@ -198,13 +202,15 @@ const pkgArgs = [
   "talonsearch-pg-cdc",
   "-p",
   "talonsearch-mysql-cdc",
+  "-p",
+  "talonsearch-cli",
 ];
 const cargoArgs = wantQuick
   ? ["build", "--profile", "quick", "--locked", ...pkgArgs]
   : ["build", "--release", "--locked", ...pkgArgs];
 
 console.log(
-  `[ensure-native] building talonsearch-ffi + talonsearch-sqlite + talonsearchd + talonsearch-pg-cdc + talonsearch-mysql-cdc (${profile})...`,
+  `[ensure-native] building talonsearch-ffi + talonsearch-sqlite + talonsearchd + talonsearch-pg-cdc + talonsearch-mysql-cdc + talonsearch (${profile})...`,
 );
 const build = spawnSync(cargo, cargoArgs, { cwd: root, stdio: "inherit" });
 if (build.status !== 0) {
@@ -219,6 +225,7 @@ if (wantQuick) {
   copyFileSync(path.join(quickDir, daemonName), daemonPath);
   copyFileSync(path.join(quickDir, cdcName), cdcPath);
   copyFileSync(path.join(quickDir, mysqlCdcName), mysqlCdcPath);
+  copyFileSync(path.join(quickDir, cliName), cliPath);
 }
 
 if (wantStamp !== null) {

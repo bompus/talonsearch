@@ -1,4 +1,5 @@
 pub mod binlog;
+mod values;
 pub mod wire;
 
 use crate::binlog::{BinlogDecoder, BinlogEvent, EventHeader, RowValue, TableMapInfo};

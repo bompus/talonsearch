@@ -624,6 +624,7 @@ impl DocMapper {
             let v: Value = match m.slot {
                 Slot::Id => continue,
                 Slot::Tenant => doc.tenant_id.into(),
+                Slot::Year if doc.year == 0 && !self.plain => Value::Null,
                 Slot::Year => doc.year.into(),
                 Slot::Category => doc.category.clone().into(),
                 Slot::Status => doc.status.clone().into(),
@@ -631,7 +632,7 @@ impl DocMapper {
                 Slot::Title => doc.title.clone().into(),
                 Slot::Body => doc.body.clone().into(),
             };
-            if !m.mapped && !self.plain && (v == 0 || v == "") {
+            if !m.mapped && !self.plain && (v == 0 || v == "" || v.is_null()) {
                 continue;
             }
             if let Some(name) = m.single() {

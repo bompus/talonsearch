@@ -29,11 +29,11 @@ for arg in "$@"; do
       cat <<'EOF'
 Usage: scripts/install-local.sh [--check]
 
-Builds release talonsearchd, talonsearch-pg-cdc, libtalonsearch_ffi, and the
-TypeScript SDK, stages them into:
+Builds release talonsearch, talonsearchd, talonsearch-pg-cdc, talonsearch-mysql-cdc,
+libtalonsearch_ffi, and the TypeScript SDK, stages them into:
   ${TALONSEARCH_PREFIX:-$HOME/.local}/share/talonsearch/releases/<git_sha>/
-flips the atomic `current` symlink, keeps the last 2 releases, and symlinks
-bin/{talonsearchd,talonsearch-pg-cdc} and lib/libtalonsearch_ffi.* through it.
+flips the atomic `current` symlink, keeps the last 5 releases, and symlinks
+bin/{talonsearch,talonsearchd,talonsearch-pg-cdc,talonsearch-mysql-cdc} and lib/libtalonsearch_ffi.* through it.
 
 Options:
   --check   Exit 0 iff installed binaries, SDK, lib_sha256, and runtime FFI
@@ -88,6 +88,7 @@ if [[ "$MODE" == "check" ]]; then
   missing=0
   for target_file in \
     "$CURRENT_LINK" \
+    "$BIN_DIR/talonsearch" \
     "$BIN_DIR/talonsearchd" \
     "$BIN_DIR/talonsearch-pg-cdc" \
     "$BIN_DIR/talonsearch-mysql-cdc" \
@@ -106,15 +107,21 @@ if [[ "$MODE" == "check" ]]; then
   fi
 
   daemon_ver="$("$BIN_DIR/talonsearchd" --version 2>/dev/null || true)"
+  cli_ver="$("$BIN_DIR/talonsearch" --version 2>/dev/null || true)"
   cdc_ver="$("$BIN_DIR/talonsearch-pg-cdc" --version 2>/dev/null || true)"
   mysql_cdc_ver="$("$BIN_DIR/talonsearch-mysql-cdc" --version 2>/dev/null || true)"
   expected_daemon="talonsearchd ${PKG_VERSION} (${GIT_SHA})"
+  expected_cli="talonsearch ${PKG_VERSION} (${GIT_SHA})"
   expected_cdc="talonsearch-pg-cdc ${PKG_VERSION} (${GIT_SHA})"
   expected_mysql_cdc="talonsearch-mysql-cdc ${PKG_VERSION} (${GIT_SHA})"
 
   stale=0
   if [[ "$daemon_ver" != "$expected_daemon" ]]; then
     echo "stale talonsearchd: installed='$daemon_ver' expected='$expected_daemon'" >&2
+    stale=1
+  fi
+  if [[ "$cli_ver" != "$expected_cli" ]]; then
+    echo "stale talonsearch: installed='$cli_ver' expected='$expected_cli'" >&2
     stale=1
   fi
   if [[ "$cdc_ver" != "$expected_cdc" ]]; then
@@ -208,12 +215,13 @@ RELEASE_DIR="$RELEASES_DIR/${GIT_SHA}"
 rm -rf "$STAGE_DIR"
 mkdir -p "$STAGE_DIR/bin" "$STAGE_DIR/lib" "$STAGE_DIR/sdk"
 
+cp -f "$REPO_ROOT/target/release/talonsearch" "$STAGE_DIR/bin/talonsearch"
 cp -f "$REPO_ROOT/target/release/talonsearchd" "$STAGE_DIR/bin/talonsearchd"
 cp -f "$REPO_ROOT/target/release/talonsearch-pg-cdc" "$STAGE_DIR/bin/talonsearch-pg-cdc"
 cp -f "$REPO_ROOT/target/release/talonsearch-mysql-cdc" "$STAGE_DIR/bin/talonsearch-mysql-cdc"
 cp -f "$REPO_ROOT/target/release/$LIB_NAME" "$STAGE_DIR/lib/$LIB_NAME"
 cp -f "$REPO_ROOT/target/release/$SQLITE_LIB_NAME" "$STAGE_DIR/lib/$SQLITE_LIB_NAME"
-chmod 0755 "$STAGE_DIR/bin/talonsearchd" "$STAGE_DIR/bin/talonsearch-pg-cdc" "$STAGE_DIR/bin/talonsearch-mysql-cdc" "$STAGE_DIR/lib/$LIB_NAME" "$STAGE_DIR/lib/$SQLITE_LIB_NAME"
+chmod 0755 "$STAGE_DIR/bin/talonsearch" "$STAGE_DIR/bin/talonsearchd" "$STAGE_DIR/bin/talonsearch-pg-cdc" "$STAGE_DIR/bin/talonsearch-mysql-cdc" "$STAGE_DIR/lib/$LIB_NAME" "$STAGE_DIR/lib/$SQLITE_LIB_NAME"
 
 cp -R "$REPO_ROOT/packages/talonsearch/dist" "$STAGE_DIR/sdk/dist"
 cp -f "$REPO_ROOT/packages/talonsearch/package.json" "$STAGE_DIR/sdk/package.json"
@@ -261,6 +269,7 @@ atomic_symlink() {
   mv -Tf "$tmp" "$link_path"
 }
 
+atomic_symlink "$CURRENT_LINK/bin/talonsearch" "$BIN_DIR/talonsearch"
 atomic_symlink "$CURRENT_LINK/bin/talonsearchd" "$BIN_DIR/talonsearchd"
 atomic_symlink "$CURRENT_LINK/bin/talonsearch-pg-cdc" "$BIN_DIR/talonsearch-pg-cdc"
 atomic_symlink "$CURRENT_LINK/bin/talonsearch-mysql-cdc" "$BIN_DIR/talonsearch-mysql-cdc"
@@ -268,7 +277,8 @@ atomic_symlink "$CURRENT_LINK/lib/$LIB_NAME" "$LIB_DIR/$LIB_NAME"
 atomic_symlink "$CURRENT_LINK/lib/$SQLITE_LIB_NAME" "$LIB_DIR/$SQLITE_LIB_NAME"
 atomic_symlink "$CURRENT_LINK/build-info.json" "$SHARE_DIR/build-info.json"
 
-# Keep the active release plus 1 prior release (last 2 total) so in-flight consumers finish cleanly.
+# Keep the active release plus the 4 before it. Apps pin a release directory by commit, so pruning
+# sooner can remove one still in use.
 kept=0
 while IFS= read -r rel_entry; do
   [[ -n "$rel_entry" ]] || continue
@@ -278,12 +288,13 @@ while IFS= read -r rel_entry; do
     continue
   fi
   kept=$((kept + 1))
-  if [[ "$kept" -gt 1 ]]; then
+  if [[ "$kept" -gt 4 ]]; then
     rm -rf "$rel_entry"
   fi
 done < <(find "$RELEASES_DIR" -mindepth 1 -maxdepth 1 -type d -printf '%T@ %p\n' 2>/dev/null | sort -rn | awk '{ $1=""; sub(/^ /, ""); print }')
 
 echo "installed talonsearch ${EXPECTED_BUILD_VERSION} -> ${RELEASE_DIR}"
+"$BIN_DIR/talonsearch" --version
 "$BIN_DIR/talonsearchd" --version
 "$BIN_DIR/talonsearch-pg-cdc" --version
 "$BIN_DIR/talonsearch-mysql-cdc" --version

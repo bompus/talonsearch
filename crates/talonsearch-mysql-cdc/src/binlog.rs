@@ -10,6 +10,7 @@
 //! - `WRITE_ROWS_EVENTv1/v2` (`23`/`30`), `UPDATE_ROWS_EVENTv1/v2` (`24`/`31`), `DELETE_ROWS_EVENTv1/v2` (`25`/`32`)
 //! - `HEARTBEAT_EVENT` (`27`/`41`)
 
+use crate::values::{binary_json, decimal, fraction, utc_datetime};
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::fmt;
 
@@ -792,7 +793,8 @@ fn decode_field_value(
         }
         MYSQL_TYPE_FLOAT => {
             let v = f32::from_bits(r.read_u32_le()?);
-            Ok(RowValue::Float(f64::from(v)))
+            // Go through text so 12.1 does not become 12.100000381469727.
+            Ok(RowValue::Float(v.to_string().parse().unwrap_or(f64::from(v))))
         }
         MYSQL_TYPE_DOUBLE => {
             let v = f64::from_bits(r.read_u64_le()?);
@@ -805,14 +807,14 @@ fn decode_field_value(
         }
         MYSQL_TYPE_TIMESTAMP => {
             let secs = r.read_u32_le()?;
-            Ok(RowValue::Uint(u64::from(secs)))
+            Ok(RowValue::Text(utc_datetime(secs)))
         }
         MYSQL_TYPE_TIMESTAMP2 => {
             let b = r.read_bytes(4)?;
             let secs = u32::from_be_bytes([b[0], b[1], b[2], b[3]]);
             let fsp_bytes = fsp_byte_len(meta as u8);
-            let _ = r.read_bytes(fsp_bytes)?;
-            Ok(RowValue::Uint(u64::from(secs)))
+            let frac = fraction(r.read_bytes(fsp_bytes)?, meta as u8);
+            Ok(RowValue::Text(format!("{}{frac}", utc_datetime(secs))))
         }
         MYSQL_TYPE_DATE => {
             let raw = r.read_u24_le()?;
@@ -823,11 +825,25 @@ fn decode_field_value(
         }
         MYSQL_TYPE_TIME => {
             let raw = r.read_i24_le()?;
-            Ok(RowValue::Int(i64::from(raw)))
+            let (sign, v) = (if raw < 0 { "-" } else { "" }, raw.unsigned_abs());
+            Ok(RowValue::Text(format!(
+                "{sign}{:02}:{:02}:{:02}",
+                v / 10_000,
+                v / 100 % 100,
+                v % 100
+            )))
         }
         MYSQL_TYPE_TIME2 => {
-            let _ = r.read_bytes(3 + fsp_byte_len(meta as u8))?;
-            Ok(RowValue::Text(String::new()))
+            let b = r.read_bytes(3)?;
+            let raw = i64::from(u32::from_be_bytes([0, b[0], b[1], b[2]])) - 0x0080_0000;
+            let _ = r.read_bytes(fsp_byte_len(meta as u8))?;
+            let (sign, v) = (if raw < 0 { "-" } else { "" }, raw.unsigned_abs());
+            Ok(RowValue::Text(format!(
+                "{sign}{:02}:{:02}:{:02}",
+                (v >> 12) & 0x3FF,
+                (v >> 6) & 0x3F,
+                v & 0x3F
+            )))
         }
         MYSQL_TYPE_DATETIME => {
             let raw = r.read_u64_le()?;
@@ -835,12 +851,18 @@ fn decode_field_value(
             let year = date / 10_000;
             let month = (date / 100) % 100;
             let day = date % 100;
-            Ok(RowValue::Text(format!("{year:04}-{month:02}-{day:02}")))
+            let time = raw % 1_000_000;
+            Ok(RowValue::Text(format!(
+                "{year:04}-{month:02}-{day:02} {:02}:{:02}:{:02}",
+                time / 10_000,
+                time / 100 % 100,
+                time % 100
+            )))
         }
         MYSQL_TYPE_DATETIME2 => {
             let b = r.read_bytes(5)?;
             let fsp_bytes = fsp_byte_len(meta as u8);
-            let _ = r.read_bytes(fsp_bytes)?;
+            let frac = fraction(r.read_bytes(fsp_bytes)?, meta as u8);
             let mut val: u64 = 0;
             for &byte in b {
                 val = (val << 8) | u64::from(byte);
@@ -851,7 +873,10 @@ fn decode_field_value(
             let year = ym / 13;
             let month = ym % 13;
             let day = (packed >> 17) & 0x1F;
-            Ok(RowValue::Text(format!("{year:04}-{month:02}-{day:02}")))
+            let (hour, min, sec) = ((packed >> 12) & 0x1F, (packed >> 6) & 0x3F, packed & 0x3F);
+            Ok(RowValue::Text(format!(
+                "{year:04}-{month:02}-{day:02} {hour:02}:{min:02}:{sec:02}{frac}"
+            )))
         }
         MYSQL_TYPE_VARCHAR | MYSQL_TYPE_VAR_STRING => {
             let len =
@@ -950,6 +975,10 @@ fn decode_field_value(
                 || col_type == MYSQL_TYPE_LONG_BLOB
             {
                 Ok(RowValue::Text(String::from_utf8_lossy(bytes).into_owned()))
+            } else if col_type == MYSQL_TYPE_JSON {
+                binary_json(bytes)
+                    .map(|v| RowValue::Text(v.to_string()))
+                    .ok_or_else(|| DecodeError("malformed binary JSON value".to_owned()))
             } else {
                 Ok(RowValue::Bytes(bytes.to_vec()))
             }
@@ -960,7 +989,9 @@ fn decode_field_value(
             let int_digits = precision.saturating_sub(scale);
             let bin_len = decimal_part_bytes(int_digits) + decimal_part_bytes(scale);
             let bytes = r.read_bytes(bin_len)?;
-            Ok(RowValue::Bytes(bytes.to_vec()))
+            decimal(bytes, precision, scale)
+                .map(RowValue::Text)
+                .ok_or_else(|| DecodeError("malformed DECIMAL value".to_owned()))
         }
         other => Err(DecodeError(format!("unsupported MySQL binlog column type {other}"))),
     }
