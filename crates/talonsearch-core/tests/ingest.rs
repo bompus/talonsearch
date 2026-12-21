@@ -426,3 +426,49 @@ fn loose_values_do_not_change_a_plain_index() {
     let f = eng.mapper().read_filter(json!({"year_min": "2020", "tenant_ids": ["7"]})).unwrap();
     assert_eq!((f.year_min, f.tenant_ids), (Some(2020), Some(vec![7])));
 }
+
+#[test]
+fn a_held_sync_keeps_only_the_last_copy_of_a_repeated_id() {
+    let dir = TempDir::new("repeat");
+    let eng = TalonEngine::open_or_create(&dir.0, IndexSchema::default()).unwrap();
+    eng.upsert(vec![doc(1, 1, "original"), doc(2, 1, "x")]).unwrap();
+    let t = eng.sync_begin_held(FilterSpec::default()).unwrap();
+    eng.sync_put(&t, vec![doc(1, 1, "changed"), doc(2, 1, "y")]).unwrap();
+    eng.sync_put(&t, vec![doc(1, 1, "original"), doc(2, 1, "z")]).unwrap();
+    let r = eng.sync_commit(&t, false).unwrap();
+    assert_eq!(r.written, 1);
+    assert_eq!(eng.get_doc(1).unwrap().title, "original");
+    assert_eq!(eng.get_doc(2).unwrap().title, "z");
+}
+
+#[test]
+fn a_blank_tenant_filter_is_refused_instead_of_meaning_tenant_zero() {
+    for fields in [json!({}), json!({"tenant_id": "account_id"})] {
+        let schema: IndexSchema = serde_json::from_value(json!({ "fields": fields })).unwrap();
+        let m = talonsearch_core::DocMapper::new(&schema);
+        for f in [
+            json!({"tenant_ids": [null]}),
+            json!({"tenant_ids": [""]}),
+            json!({"tenant_id": [null]}),
+            json!({"tenant_id": ""}),
+            json!({"year_min": ""}),
+            json!({"year": {"min": ""}}),
+        ] {
+            assert!(m.read_filter(f.clone()).is_err(), "{f}");
+        }
+    }
+}
+
+#[test]
+fn an_index_with_an_ambiguous_mapping_does_not_open() {
+    let dir = TempDir::new("ambiguous");
+    let schema: IndexSchema =
+        serde_json::from_value(json!({"fields": {"tenant_id": "account_id"}})).unwrap();
+    drop(TalonEngine::open_or_create(&dir.0, schema).unwrap());
+    let p = dir.0.join("schema.json");
+    let mut on_disk: Value = serde_json::from_slice(&std::fs::read(&p).unwrap()).unwrap();
+    on_disk["fields"]["category"] = json!("tenant_id");
+    std::fs::write(&p, on_disk.to_string()).unwrap();
+    let e = TalonEngine::open(&dir.0).err().unwrap();
+    assert!(e.to_string().contains("already names another filter"), "{e}");
+}

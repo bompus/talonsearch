@@ -21,6 +21,22 @@ const HELD_MAX_BYTES: usize = 512 * 1024 * 1024;
 
 static NEXT_SYNC: AtomicU64 = AtomicU64::new(1);
 
+fn key_clash(a: &str, b: &str) -> io::Error {
+    invalid_input(format!("IDs {a:?} and {b:?} have the same hash; change one of them"))
+}
+
+/// Roughly the memory a held document takes.
+fn held_size(d: &DocInput) -> usize {
+    std::mem::size_of::<DocInput>()
+        + d.title.len()
+        + d.body.len()
+        + d.code.len()
+        + d.category.len()
+        + d.status.len()
+        + d.key.len()
+        + d.extra.len()
+}
+
 /// Documents seen so far by an open sync.
 #[derive(Debug)]
 pub(crate) struct SyncState {
@@ -32,7 +48,7 @@ pub(crate) struct SyncState {
     /// Set while this sync writes, so its own writes are not taken for someone else's.
     writing: bool,
     /// Changed documents waiting for commit, when the sync was started with `sync_begin_held`.
-    held: Option<Vec<DocInput>>,
+    held: Option<FxHashMap<u64, DocInput>>,
     held_bytes: usize,
     received: usize,
     report: SyncReport,
@@ -64,9 +80,6 @@ impl TalonEngine {
         if !self.mapper.has_string_ids() {
             return Ok(());
         }
-        let clash = |a: &str, b: &str| {
-            invalid_input(format!("IDs {a:?} and {b:?} have the same hash; change one of them"))
-        };
         let mut batch: FxHashMap<u64, &str> =
             FxHashMap::with_capacity_and_hasher(docs.len(), rustc_hash::FxBuildHasher);
         for d in docs {
@@ -75,13 +88,13 @@ impl TalonEngine {
             }
             if let Some(prev) = batch.insert(d.id, &d.key) {
                 if prev != d.key {
-                    return Err(clash(prev, &d.key));
+                    return Err(key_clash(prev, &d.key));
                 }
             }
         }
         let snap = self.snap.load();
         let check = |d: &DocInput| match Self::get_doc_in_snap(&snap, d.id) {
-            Some(cur) if cur.key != d.key => Err(clash(&cur.key, &d.key)),
+            Some(cur) if cur.key != d.key => Err(key_clash(&cur.key, &d.key)),
             _ => Ok(()),
         };
         if docs.len() >= 256 {
@@ -170,10 +183,14 @@ impl TalonEngine {
     /// Like `sync_begin`, but keeps changes in memory and writes them on commit, so a source that
     /// fails partway leaves the index as it was. Past 512 MiB of changes it writes as it goes.
     pub fn sync_begin_held(&self, scope: FilterSpec) -> io::Result<String> {
-        self.sync_open(scope, Some(Vec::new()))
+        self.sync_open(scope, Some(FxHashMap::default()))
     }
 
-    fn sync_open(&self, scope: FilterSpec, held: Option<Vec<DocInput>>) -> io::Result<String> {
+    fn sync_open(
+        &self,
+        scope: FilterSpec,
+        held: Option<FxHashMap<u64, DocInput>>,
+    ) -> io::Result<String> {
         self.ensure_writable()?;
         let token =
             format!("{:x}-{:x}", std::process::id(), NEXT_SYNC.fetch_add(1, Ordering::Relaxed));
@@ -220,7 +237,20 @@ impl TalonEngine {
             docs.into_iter().rev().filter(|d| seen.insert(d.id)).collect();
         last.reverse();
         let total = last.len();
-        self.with_sync(token, |s| last.retain(|d| !s.touched.contains(&d.id)))?;
+        self.with_sync(token, |s| {
+            last.retain(|d| !s.touched.contains(&d.id));
+            if !self.mapper.has_string_ids() {
+                return Ok(());
+            }
+            for d in &last {
+                if let Some(h) = s.held.as_ref().and_then(|h| h.get(&d.id)) {
+                    if h.key != d.key {
+                        return Err(key_clash(&h.key, &d.key));
+                    }
+                }
+            }
+            Ok(())
+        })??;
         // `None` when unchanged. A document outside the scope belongs to someone else.
         let compare = |d: DocInput| -> Option<io::Result<DocInput>> {
             match Self::get_doc_in_snap(&snap, d.id) {
@@ -241,19 +271,26 @@ impl TalonEngine {
         let written = changed.len();
         let ready = self.with_sync(token, |s| {
             s.received += ids.len();
+            // A repeated ID replaces the copy held from an earlier batch, even with a document that
+            // matches the index and so needs no write.
+            if let Some(held) = s.held.as_mut() {
+                for id in &ids {
+                    if let Some(old) = held.remove(id) {
+                        s.held_bytes -= held_size(&old);
+                        s.report.written -= 1;
+                    }
+                }
+            }
             s.keep.extend(ids);
             s.report.written += written;
             s.report.unchanged += total - written;
             let Some(held) = s.held.as_mut() else {
                 return changed;
             };
-            s.held_bytes += changed
-                .iter()
-                .map(|d| d.title.len() + d.body.len() + d.code.len() + d.extra.len() + 256)
-                .sum::<usize>();
-            held.extend(changed);
+            s.held_bytes += changed.iter().map(held_size).sum::<usize>();
+            held.extend(changed.into_iter().map(|d| (d.id, d)));
             if s.held_bytes > HELD_MAX_BYTES {
-                s.held.take().unwrap_or_default()
+                s.held.take().unwrap_or_default().into_values().collect()
             } else {
                 Vec::new()
             }
@@ -262,8 +299,10 @@ impl TalonEngine {
         self.with_sync(token, |s| s.report)
     }
 
-    /// Writes a sync's own documents. The caller holds `write_lock`.
-    fn sync_write(&self, token: &str, docs: Vec<DocInput>) -> io::Result<()> {
+    /// Writes a sync's own documents, except those someone else has changed since they were
+    /// received. The caller holds `write_lock`.
+    fn sync_write(&self, token: &str, mut docs: Vec<DocInput>) -> io::Result<()> {
+        self.with_sync(token, |s| docs.retain(|d| !s.touched.contains(&d.id)))?;
         if docs.is_empty() {
             return Ok(());
         }
@@ -290,12 +329,8 @@ impl TalonEngine {
             let stale: Vec<u64> = live.iter().copied().filter(|id| !s.keep.contains(id)).collect();
             Ok((stale, s.report))
         })??;
-        let held = self.with_sync(token, |s| {
-            let mut held = s.held.take().unwrap_or_default();
-            held.retain(|d| !s.touched.contains(&d.id));
-            held
-        })?;
-        self.sync_write(token, held)?;
+        let held = self.with_sync(token, |s| s.held.take().unwrap_or_default())?;
+        self.sync_write(token, held.into_values().collect())?;
         for chunk in stale.chunks(DELETE_CHUNK) {
             self.delete_batch_locked(chunk)?;
         }

@@ -342,6 +342,15 @@ pub(crate) fn follow(
 ) -> io::Result<()> {
     let first = live.first().ok_or_else(|| fail("no live tables"))?;
     let entries = live.iter().map(|l| table_entry(&db, l)).collect::<io::Result<Vec<_>>>()?;
+    let url = first.source.resolved_url()?;
+    for l in live {
+        if l.source.resolved_url()? != url {
+            return Err(fail(format!(
+                "indexes `{}` and `{}` share a database and replication slot, so they need the same `url`; to use another login, give one of them its own `slot`",
+                first.name, l.name
+            )));
+        }
+    }
     for (i, (m, _)) in entries.iter().enumerate() {
         if let Some(j) =
             entries[..i].iter().position(|(o, _)| o.schema == m.schema && o.table == m.table)
@@ -390,11 +399,16 @@ pub(crate) fn follow(
             if !resume && ckpt.exists() {
                 fs::remove_file(&ckpt)?;
             }
+            // Taken before the rows are read, so changes made meanwhile are replayed.
+            let start = if resume { None } else { pg::slot_position(cfg)? };
             for l in live.iter().filter(|l| !resume || needs_fill(data_dir, l)) {
                 fill(&db, l, data_dir)?;
             }
-            ready();
             let mut p = CdcProcessor::new_multi(entries, Some(ckpt))?;
+            if let Some(lsn) = start {
+                p.record_checkpoint(lsn)?;
+            }
+            ready();
             pg::run_replication_stream(cfg, &mut p)
         }
         Database::Mysql(cfg) => {

@@ -137,8 +137,9 @@ describe("rebuild", () => {
 
     fs.mkdirSync(path.join(data, "b"));
     fs.writeFileSync(path.join(data, "b", "letters.txt"), "mine");
-    expect(run(dir, ["import", "b", "a.jsonl"]).err).toContain("not a TalonSearch index");
+    expect(run(dir, ["import", "b", "a.jsonl"]).err).toContain("not part of a TalonSearch index");
     expect(fs.readFileSync(path.join(data, "b", "letters.txt"), "utf8")).toBe("mine");
+    expect(run(dir, ["import", "a", "a.jsonl", "--rebuild"]).err).toContain("only works with");
   });
 });
 
@@ -166,7 +167,7 @@ function databaseSuite(label: string, start: (dir: string) => Promise<Sql>, stop
       db.exec(`CREATE TABLE makers (id int PRIMARY KEY, title varchar(100))`);
       db.exec(`CREATE TABLE notes (id int PRIMARY KEY, title varchar(100), maker_id int)`);
       db.exec(
-        `CREATE TABLE notes_big (id int PRIMARY KEY, title varchar(100), intro text, body ${pg ? "text" : "mediumtext"}, deleted_at timestamp NULL)`,
+        `CREATE TABLE notes_big (id char(4) PRIMARY KEY, title varchar(100), intro text, body ${pg ? "text" : "mediumtext"}, deleted_at timestamp NULL)`,
       );
       db.exec(`INSERT INTO products VALUES
         ('${uuid(1)}', 'Enamel Mug', 'Camping', 'Holds 350 ml', 7, 'active', 12.5, '{"colour":"red"}', ${pg ? "true" : "1"}, '2026-03-01 09:00:00', NULL, 'secret'),
@@ -246,20 +247,30 @@ function databaseSuite(label: string, start: (dir: string) => Promise<Sql>, stop
       expect(run(dir, ["sync", "makers", "--rebuild"], env).json.indexes[0].written).toBe(1);
       expect(run(dir, ["search", "makers", "pottery"]).json.total_hits).toBe(1);
 
+      // A rebuild deletes the old directory, so it refuses when someone put a file there.
+      const letters = path.join(dir, "talonsearch-data", "makers", "letters.txt");
+      fs.writeFileSync(letters, "mine");
+      expect(run(dir, ["sync", "makers", "--rebuild"], env).err).toContain("letters.txt");
+      expect(fs.readFileSync(letters, "utf8")).toBe("mine");
+      fs.rmSync(letters);
+
       // `check` cannot write to the database, whatever the query says.
+      const update = "UPDATE makers SET title = 'hacked'";
+      const query = {
+        returning: pg ? `${update} RETURNING id, title` : update,
+        second: `SELECT id, title FROM makers; COMMIT; BEGIN READ WRITE; ${update}; COMMIT`,
+      };
       const sneaky = project(`sneaky-${label}`, {
-        indexes: {
-          x: {
-            source: {
-              url: "$DATABASE_URL",
-              query: pg
-                ? "UPDATE makers SET title = 'hacked' RETURNING id, title"
-                : "UPDATE makers SET title = 'hacked'",
-            },
-          },
-        },
+        indexes: Object.fromEntries(
+          Object.entries(query).map(([k, q]) => [
+            k,
+            { source: { url: "$DATABASE_URL", query: q } },
+          ]),
+        ),
       });
-      expect(run(sneaky, ["check"], env).json.indexes[0].error).toMatch(/read.only/i);
+      const refused = run(sneaky, ["check"], env).json.indexes;
+      expect(refused[0].error).toMatch(/read.only/i);
+      expect(refused[1].error).toMatch(/multiple commands|SQL syntax/);
       expect(run(dir, ["sync", "makers"], env).json.indexes[0].unchanged).toBe(1);
 
       // An empty source never empties an index, even through a rebuild.
@@ -301,20 +312,30 @@ function databaseSuite(label: string, start: (dir: string) => Promise<Sql>, stop
       // nor a row the index does not hold may stop the stream.
       const big = Array.from({ length: 4000 }, () => Math.random().toString(36)).join(" ");
       db.exec(
-        `INSERT INTO notes_big VALUES (1, 'Long read', 'intro', '${big} zymurgy', NULL), (2, 'Hidden read', 'x', '${big} quokka', '2026-01-01 00:00:00')`,
+        `INSERT INTO notes_big VALUES ('N1', 'Long read', 'intro', '${big} zymurgy', NULL), ('N2', 'Hidden read', 'x', '${big} quokka', '2026-01-01 00:00:00')`,
       );
       const found = async (q: string) => (await client.search("notes_big", q)).total_hits;
       await until("large insert", async () => (await found("zymurgy")) === 1);
-      db.exec(`UPDATE notes_big SET intro = 'preamble' WHERE id = 1`);
+      db.exec(`UPDATE notes_big SET intro = 'preamble' WHERE id = 'N1'`);
       await until(
         "joined update beside a large value",
         async () => (await found("preamble")) === 1,
       );
       expect(await found("zymurgy")).toBe(1);
-      db.exec(`UPDATE notes_big SET deleted_at = NULL WHERE id = 2`);
+      db.exec(`UPDATE notes_big SET deleted_at = NULL WHERE id = 'N2'`);
       await until("undelete with a large value", async () => (await found("quokka")) === 1);
       db.exec(`TRUNCATE TABLE notes_big`);
       await until("truncate", async () => (await found("")) === 0);
+
+      // Emptying a table whose name merely starts with an indexed one's leaves that index alone.
+      const log2 = pg ? '"products log"' : "`products log`";
+      db.exec(`CREATE TABLE ${log2} (id int PRIMARY KEY)`);
+      db.exec(`TRUNCATE TABLE ${log2}`);
+      db.exec(`UPDATE products SET price = 42 WHERE id = '${uuid(4)}'`);
+      await until(
+        "the next change",
+        async () => (await products.getDoc(uuid(4)))?.["price"] === 42,
+      );
 
       // The polled query notices a change on the joined table.
       db.exec(`UPDATE makers SET title = 'Zenith Kilns' WHERE id = 1`);
@@ -351,6 +372,20 @@ function databaseSuite(label: string, start: (dir: string) => Promise<Sql>, stop
         db.exec("SELECT pg_create_logical_replication_slot('talonsearch', 'pgoutput')");
         await startServe();
         expect((await products.getDoc(uuid(6)))?.["name"]).toBe("Gap Goblet");
+
+        // The same while serving: reconnecting to a new slot would skip changes, so serve stops,
+        // and the next start reads the tables again.
+        await until("slot drop under a live stream", async () => {
+          db.exec("SELECT pg_terminate_backend(active_pid) FROM pg_replication_slots");
+          db.exec("SELECT pg_drop_replication_slot('talonsearch')");
+          return true;
+        });
+        db.exec(`INSERT INTO products (id, name) VALUES ('${uuid(7)}', 'Lost Lantern')`);
+        db.exec("SELECT pg_create_logical_replication_slot('talonsearch', 'pgoutput')");
+        await until("serve to give up", async () => serve?.exitCode !== null);
+        expect(log).toContain("changes were missed");
+        await startServe();
+        expect((await products.getDoc(uuid(7)))?.["name"]).toBe("Lost Lantern");
       }
 
       config.indexes.again = config.indexes.products;
@@ -358,6 +393,12 @@ function databaseSuite(label: string, start: (dir: string) => Promise<Sql>, stop
       serve?.kill("SIGTERM");
       await until("final stop", async () => serve?.exitCode !== null || serve.signalCode);
       expect(run(dir, ["serve"], env).err).toContain("give one of them its own `slot`");
+
+      // Sharing a connection must not lend one login's access to another index.
+      delete config.indexes.again;
+      config.indexes.makers.source.url = db.url.replace("//app", "//intern");
+      fs.writeFileSync(file, JSON.stringify(config));
+      expect(run(dir, ["serve"], env).err).toContain("need the same `url`");
     }, 60_000);
   });
 }

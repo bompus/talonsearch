@@ -701,6 +701,14 @@ impl DocMapper {
     }
 
     fn filter_entry(&self, out: &mut Map<String, Value>, k: &str, v: Value) -> Result<(), String> {
+        // A blank tenant or year would read as 0, which is a real tenant and no year limit at all.
+        let blank = |v: &Value| match v {
+            Value::Null => Err(format!("filter `{k}` cannot contain null")),
+            Value::String(s) if s.trim().is_empty() => {
+                Err(format!("filter `{k}` needs a number, got an empty string"))
+            }
+            _ => Ok(()),
+        };
         let mut put = |key: &str, v: Value| match out.insert(key.to_owned(), v) {
             Some(_) => Err(format!("filter sets `{key}` twice (once through `{k}`)")),
             None => Ok(()),
@@ -716,10 +724,15 @@ impl DocMapper {
             if FILTER_KEYS.contains(&k) {
                 // Query strings and loosely typed callers send numbers as text.
                 let v = match (k, v) {
-                    ("year_min" | "year_max", v) if !v.is_null() => year_of(k, &v)?.into(),
-                    ("tenant_ids", Value::Array(a)) => {
-                        a.iter().map(|t| u32_of(k, t)).collect::<Result<Vec<_>, _>>()?.into()
+                    ("year_min" | "year_max", v) if !v.is_null() => {
+                        blank(&v)?;
+                        year_of(k, &v)?.into()
                     }
+                    ("tenant_ids", Value::Array(a)) => a
+                        .iter()
+                        .map(|t| blank(t).and_then(|()| u32_of(k, t)))
+                        .collect::<Result<Vec<_>, _>>()?
+                        .into(),
                     (_, v) => v,
                 };
                 return put(k, v);
@@ -746,8 +759,8 @@ impl DocMapper {
         let one = |v: &Value| -> Result<Value, String> {
             match slot {
                 _ if v.is_null() => Err(format!("filter `{k}` cannot be null")),
-                Slot::Tenant => u32_of(k, v).map(Value::from),
-                Slot::Year => year_of(k, v).map(Value::from),
+                Slot::Tenant => blank(v).and_then(|()| u32_of(k, v)).map(Value::from),
+                Slot::Year => blank(v).and_then(|()| year_of(k, v)).map(Value::from),
                 _ => text_of(k, v).map(Value::from),
             }
         };

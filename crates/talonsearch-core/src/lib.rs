@@ -495,6 +495,10 @@ impl TalonEngine {
     fn open_with_held_lock(root_dir: &Path, writer_flock: Option<File>) -> std::io::Result<Self> {
         let writable = writer_flock.is_some();
         let schema = Self::read_schema(root_dir)?;
+        let mapper = DocMapper::new(&schema);
+        if !mapper.is_plain() {
+            schema.validate().map_err(|e| invalid_input(format!("{}: {e}", root_dir.display())))?;
+        }
         let snapshot = Self::load_snapshot_from_manifest(root_dir, &schema, writable, None)?;
         let shm_path = root_dir.join("state.shm");
         let (shm_writer, shm_reader) = if writable {
@@ -512,7 +516,7 @@ impl TalonEngine {
 
         Ok(Self {
             root_dir: root_dir.to_path_buf(),
-            mapper: Arc::new(DocMapper::new(&schema)),
+            mapper: Arc::new(mapper),
             sync: Mutex::new(None),
             schema,
             snap: ArcSwap::from_pointee(snapshot),

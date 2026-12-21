@@ -128,6 +128,7 @@ fn json_value(kind: u8, b: &[u8], depth: usize, budget: &mut usize) -> Option<Va
         // Opaque: a MySQL column type, then its bytes. Decimals are the common case.
         0x0F => {
             let (len, at) = var_len(b, 1)?;
+            *budget = budget.checked_sub(len)?;
             let raw = b.get(at..at + len)?;
             if b[0] == 246 && len > 2 {
                 let text = decimal(&raw[2..], usize::from(raw[0]), usize::from(raw[1]))?;
@@ -232,5 +233,13 @@ mod tests {
         }
         bomb.extend([0, 0, 4, 0]);
         assert!(binary_json(&bomb).is_none());
+        // Many entries sharing one large decimal.
+        let mut shared = vec![0x02u8, 20, 0, 0, 0];
+        for _ in 0..20 {
+            shared.extend([0x0F, 64, 0]);
+        }
+        shared.extend([246, 102, 65, 0]);
+        shared.extend([0x80; 100]);
+        assert!(binary_json(&shared).is_none());
     }
 }

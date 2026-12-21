@@ -11,6 +11,7 @@ releases_dir="$share_dir/releases"
 pins_dir="$share_dir/pins"
 
 pins=()
+shopt -s dotglob # a pin file may have a hidden name
 for pin_file in "$pins_dir"/*; do
   [[ -f "$pin_file" ]] || continue
   # An unreadable or malformed pin stops the run, because guessing could delete a release in use.
@@ -25,8 +26,9 @@ for pin_file in "$pins_dir"/*; do
       echo "not a commit in pin file, so nothing was pruned: $pin_file: $sha" >&2
       exit 1
     fi
+    # Releases carry 12 characters, with `-dirty` after them for a build of uncommitted changes.
+    sha="${sha%-dirty}"
     pins+=("${sha:0:12}")
-    [[ "$sha" == *-dirty ]] && pins[-1]="$sha"
     found=0
     for rel in "$releases_dir/${pins[-1]}"*; do
       [[ -d "$rel" ]] && found=1

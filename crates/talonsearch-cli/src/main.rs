@@ -99,6 +99,9 @@ fn parse_args() -> io::Result<Args> {
             other => return Err(fail(format!("unknown option {other}; see `talonsearch --help`"))),
         }
     }
+    if out.rebuild && out.words.first().is_none_or(|w| w != "sync") {
+        return Err(fail("--rebuild only works with `talonsearch sync`"));
+    }
     Ok(out)
 }
 
@@ -361,6 +364,10 @@ fn rebuild(
     let had = old.as_ref().map_or(0, |e| e.meta().doc_count as usize + e.l0_len());
     let next = cfg.data_dir.join(format!(".{}.rebuild", idx.name));
     let prev = cfg.previous_of(idx);
+    // Everything here is deleted once the new index is in place.
+    for d in [&dir, &next, &prev] {
+        config::refuse_foreign(d)?;
+    }
     if next.exists() {
         fs::remove_dir_all(&next)?;
     }

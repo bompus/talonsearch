@@ -12,6 +12,7 @@ use talonsearch_cdc_common::write_atomic_file;
 pub use talonsearch_cdc_common::TableMapping;
 use talonsearch_cdc_common::{Column, ColumnKind, RowLayout, RowReader};
 use talonsearch_core::doc::DocInput;
+use talonsearch_core::mapping::DocRef;
 use talonsearch_core::TalonEngine;
 
 /// Reads one row's current document from the database, or `None` when the row is gone.
@@ -58,7 +59,7 @@ pub struct CdcStats {
 
 enum DocOp {
     Upsert(DocInput),
-    Delete(u64),
+    Delete(DocRef),
 }
 
 struct PendingOp {
@@ -253,15 +254,15 @@ impl CdcProcessor {
         self.pending_idx.clear();
         let mut cur_eng: Option<usize> = None;
         let mut upserts: Vec<DocInput> = Vec::new();
-        let mut deletes: Vec<u64> = Vec::new();
+        let mut deletes: Vec<DocRef> = Vec::new();
         let flush_run = |eng_idx: usize,
                          engines: &[Arc<TalonEngine>],
                          wal_dirty: &mut [bool],
                          upserts: &mut Vec<DocInput>,
-                         deletes: &mut Vec<u64>|
+                         deletes: &mut Vec<DocRef>|
          -> io::Result<()> {
             if !deletes.is_empty() {
-                engines[eng_idx].delete_batch_live(deletes)?;
+                engines[eng_idx].delete_refs(deletes)?;
                 deletes.clear();
                 wal_dirty[eng_idx] = true;
             }
@@ -285,7 +286,7 @@ impl CdcProcessor {
             match op {
                 DocOp::Upsert(doc) => {
                     if !deletes.is_empty() {
-                        self.engines[engine_idx].delete_batch_live(&deletes)?;
+                        self.engines[engine_idx].delete_refs(&deletes)?;
                         deletes.clear();
                         self.wal_dirty[engine_idx] = true;
                     }
@@ -310,7 +311,7 @@ impl CdcProcessor {
         if self.in_tx {
             let doc_id = match &op {
                 DocOp::Upsert(doc) => doc.id,
-                DocOp::Delete(id) => *id,
+                DocOp::Delete(r) => r.id,
             };
             let idx = self.pending.len();
             self.pending.push(PendingOp { engine_idx, op });
@@ -319,7 +320,9 @@ impl CdcProcessor {
         }
         match op {
             DocOp::Upsert(doc) => self.engines[engine_idx].upsert_live(doc)?,
-            DocOp::Delete(id) => self.engines[engine_idx].delete_live(id)?,
+            DocOp::Delete(id) => {
+                self.engines[engine_idx].delete_refs(&[id])?;
+            }
         }
         self.wal_dirty[engine_idx] = true;
         Ok(())
@@ -395,7 +398,7 @@ impl CdcProcessor {
                             rel_id,
                             &new_tuple,
                             old_tuple.as_deref(),
-                            changed_old_id,
+                            changed_old_id.as_ref(),
                         )?;
                         if let Some(old_id) = changed_old_id {
                             self.apply_or_queue(engine_idx, DocOp::Delete(old_id))?;
@@ -445,7 +448,7 @@ impl CdcProcessor {
         &self,
         rel_id: u32,
         tuple: &[TupleValue],
-    ) -> io::Result<Option<(usize, u64)>> {
+    ) -> io::Result<Option<(usize, DocRef)>> {
         let Some(rel) = self.relations.get(&rel_id) else {
             return Ok(None);
         };
@@ -457,7 +460,7 @@ impl CdcProcessor {
         rel_id: u32,
         tuple: &[TupleValue],
         old_tuple: Option<&[TupleValue]>,
-    ) -> io::Result<Option<(usize, u64, bool)>> {
+    ) -> io::Result<Option<(usize, DocRef, bool)>> {
         let Some((engine_idx, id)) = self.extract_engine_and_id(rel_id, tuple)? else {
             return Ok(None);
         };
@@ -468,14 +471,14 @@ impl CdcProcessor {
         Ok(Some((engine_idx, id, deleted)))
     }
 
-    fn lookup_existing_for_toast(&self, engine_idx: usize, id: u64) -> Option<DocInput> {
-        if let Some(&idx) = self.pending_idx.get(&(engine_idx, id)) {
+    fn lookup_existing_for_toast(&self, engine_idx: usize, id: &DocRef) -> Option<DocInput> {
+        if let Some(&idx) = self.pending_idx.get(&(engine_idx, id.id)) {
             return match &self.pending[idx].op {
-                DocOp::Upsert(d) => Some(d.clone()),
-                DocOp::Delete(_) => None,
+                DocOp::Upsert(d) if id.names(d) => Some(d.clone()),
+                _ => None,
             };
         }
-        self.engines[engine_idx].get_doc(id)
+        self.engines[engine_idx].get_refs(std::slice::from_ref(id)).remove(0)
     }
 
     fn tuple_to_doc(
@@ -483,7 +486,7 @@ impl CdcProcessor {
         rel_id: u32,
         tuple: &[TupleValue],
         old_tuple: Option<&[TupleValue]>,
-        toast_lookup_id: Option<u64>,
+        toast_lookup_id: Option<&DocRef>,
     ) -> io::Result<Option<DocInput>> {
         let Some(rel) = self.relations.get(&rel_id) else {
             return Ok(None);
@@ -501,12 +504,13 @@ impl CdcProcessor {
             return rel.reader.read_doc(&rel.layout, value).map(Some);
         }
         let kept = self
-            .lookup_existing_for_toast(engine_idx, toast_lookup_id.unwrap_or(id))
+            .lookup_existing_for_toast(engine_idx, toast_lookup_id.unwrap_or(&id))
             .ok_or_else(|| {
                 io::Error::new(
                     io::ErrorKind::InvalidData,
                     format!(
-                        "doc id={id} has an unchanged TOAST value that cannot be recovered (doc not in index and old tuple absent; use REPLICA IDENTITY FULL or backfill first)"
+                        "doc id={} has an unchanged TOAST value that cannot be recovered (doc not in index and old tuple absent; use REPLICA IDENTITY FULL or backfill first)",
+                        if id.key.is_empty() { id.id.to_string() } else { id.key.clone() }
                     ),
                 )
             })

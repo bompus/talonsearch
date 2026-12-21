@@ -239,7 +239,13 @@ describe("mapped documents, update and sync", () => {
 
     // The engine's own names fail closed the same way, and a restriction beside `limit` is refused
     // rather than dropped.
-    for (const decision of [{ tenant_id: undefined }, { tenant_id: 7, limit: 10 }]) {
+    const missing = undefined as unknown as number;
+    for (const decision of [
+      { tenant_id: undefined },
+      { tenant_id: 7, limit: 10 },
+      { filter: undefined, limit: 10 },
+      { tenant_ids: [missing] },
+    ]) {
       const strict = createTalonHandler(
         { client: http, index: "acl" },
         { authorize: () => decision },

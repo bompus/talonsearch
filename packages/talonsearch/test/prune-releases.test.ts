@@ -46,6 +46,14 @@ describe.skipIf(process.platform !== "linux")("prune-releases.sh", () => {
     expect(s.releases()).toEqual([sha("a"), sha("c"), sha("e"), sha("f")]);
   });
 
+  test("hidden pin files and `-dirty` pins count too", () => {
+    const s = setup({ ".app-one": sha("a"), "app-two": `${"b".repeat(40)}-dirty` });
+    for (const name of [sha("a"), `${sha("b")}-dirty`, sha("c"), sha("d"), sha("e")]) {
+      expect(s.install(name).status).toBe(0);
+    }
+    expect(s.releases()).toEqual([sha("a"), `${sha("b")}-dirty`, sha("d"), sha("e")]);
+  });
+
   test("a malformed or empty pin stops pruning instead of deleting", () => {
     for (const content of ["", "latest\n", "../../x\n"]) {
       const s = setup({ app: content });

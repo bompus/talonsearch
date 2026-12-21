@@ -261,6 +261,19 @@ fn write_simple_query(stream: &mut PgStream, sql: &str) -> io::Result<()> {
     write_pg_msg(stream, b'Q', &body)
 }
 
+/// Sends one statement through the extended protocol, which refuses a second one. That keeps a
+/// query from ending the read-only transaction it runs in.
+fn write_single_statement(stream: &mut PgStream, sql: &str) -> io::Result<()> {
+    let mut parse = vec![0]; // unnamed statement
+    parse.extend_from_slice(sql.as_bytes());
+    parse.extend_from_slice(&[0, 0, 0]); // end of text, no parameter types
+    write_pg_msg(stream, b'P', &parse)?;
+    write_pg_msg(stream, b'B', &[0; 8])?; // unnamed portal and statement, no parameters, all text
+    write_pg_msg(stream, b'D', b"P\0")?;
+    write_pg_msg(stream, b'E', &[0; 5])?; // unnamed portal, no row limit
+    write_pg_msg(stream, b'S', &[])
+}
+
 fn parse_error_response(payload: &[u8]) -> (String, String) {
     let mut code = String::new();
     let mut message = String::new();
@@ -695,7 +708,11 @@ pub fn query_rows(
             )));
         }
     }
-    write_simple_query(&mut stream, sql)?;
+    if writable {
+        write_simple_query(&mut stream, sql)?;
+    } else {
+        write_single_statement(&mut stream, sql)?;
+    }
     let mut cols: Vec<Column> = Vec::new();
     loop {
         let (tag, payload) = read_pg_frame(&mut stream)?;
@@ -727,7 +744,7 @@ fn fetch_row(
     id: &str,
 ) -> io::Result<Option<DocInput>> {
     let sql = format!(
-        "SELECT * FROM {}.{} WHERE {}::text = '{}'",
+        "SELECT * FROM {}.{} WHERE {} = '{}'",
         quote_pg_ident(&m.schema),
         quote_pg_ident(&m.table),
         quote_pg_ident(reader.id_name()),
@@ -992,11 +1009,17 @@ pub fn run_replication_stream(cfg: &PgReplConfig, processor: &mut CdcProcessor) 
     let mut commits_total = 0u64;
     let mut backoff_ms = 500u64;
     let mut reconnects = 0u32;
+    let mut reconnecting = false;
 
     loop {
         let session_started = Instant::now();
         let commits_before = commits_total;
-        match run_replication_session(cfg, processor, &mut backfill_done, &mut commits_total) {
+        let session =
+            if reconnecting { check_slot_kept(cfg, processor) } else { Ok(()) }.and_then(|()| {
+                run_replication_session(cfg, processor, &mut backfill_done, &mut commits_total)
+            });
+        reconnecting = true;
+        match session {
             Ok(()) => return Ok(()),
             Err(e) => {
                 if !is_retryable_stream_error(&e) {
@@ -1022,6 +1045,22 @@ pub fn run_replication_stream(cfg: &PgReplConfig, processor: &mut CdcProcessor) 
             }
         }
     }
+}
+
+/// Fails when the slot was dropped or recreated while disconnected, since the changes made in
+/// between are lost. The server is only ever told of positions already saved, so a slot further
+/// ahead than that is a new one under the old name.
+fn check_slot_kept(cfg: &PgReplConfig, processor: &CdcProcessor) -> io::Result<()> {
+    let saved = processor.last_lsn();
+    let why = match slot_position(cfg)? {
+        None => "no longer exists",
+        Some(slot) if saved > 0 && slot > saved => "was recreated",
+        Some(_) => return Ok(()),
+    };
+    Err(io::Error::new(
+        io::ErrorKind::InvalidData,
+        format!("replication slot {} {why}, so changes were missed; start again to read the tables from the beginning", cfg.slot),
+    ))
 }
 
 /// How far the replication slot has been acknowledged, or `None` when there is no such slot.

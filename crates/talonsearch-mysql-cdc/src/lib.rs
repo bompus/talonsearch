@@ -14,6 +14,7 @@ use talonsearch_cdc_common::write_atomic_file;
 pub use talonsearch_cdc_common::TableMapping;
 use talonsearch_cdc_common::{Column, ColumnKind, RowLayout, RowReader};
 use talonsearch_core::doc::DocInput;
+use talonsearch_core::mapping::DocRef;
 use talonsearch_core::TalonEngine;
 
 /// Durable binlog replication checkpoint persisted atomically after WAL fsync.
@@ -69,7 +70,7 @@ pub struct CdcStats {
 
 enum DocOp {
     Upsert(DocInput),
-    Delete(u64),
+    Delete(DocRef),
 }
 
 struct PendingOp {
@@ -360,7 +361,7 @@ impl MysqlCdcProcessor {
                     let old_id = self.extract_engine_and_id(table_id, before)?.map(|(_, id)| id);
                     let new_pair = self.extract_engine_and_id(table_id, after)?;
                     if let Some((engine_idx, new_id)) = new_pair {
-                        let pk_changed = old_id.is_some_and(|oid| oid != new_id);
+                        let pk_changed = old_id.as_ref().is_some_and(|oid| *oid != new_id);
                         let is_del =
                             self.check_soft_delete(table_id, after).is_some_and(|(_, d)| d);
                         if is_del {
@@ -417,9 +418,13 @@ impl MysqlCdcProcessor {
     }
 
     fn apply_truncate(&mut self, schema: &str, sql: &str) -> io::Result<()> {
-        let target = sql.split_whitespace().skip(1).find(|w| !w.eq_ignore_ascii_case("TABLE"));
-        let name = target.unwrap_or("").trim_end_matches(';').replace('`', "");
-        let key = if name.contains('.') { name } else { format!("{schema}.{name}") };
+        let Some((db, name)) = truncate_target(sql) else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("cannot tell which table this empties: {sql}"),
+            ));
+        };
+        let key = format!("{}.{name}", db.as_deref().unwrap_or(schema));
         let Some(engine_idx) = self.mappings.get(&key).map(|(_, e)| *e) else {
             return Ok(());
         };
@@ -500,15 +505,15 @@ impl MysqlCdcProcessor {
         }
         let mut cur_eng: Option<usize> = None;
         let mut upserts: Vec<DocInput> = Vec::new();
-        let mut deletes: Vec<u64> = Vec::new();
+        let mut deletes: Vec<DocRef> = Vec::new();
         let flush_run = |eng_idx: usize,
                          engines: &[Arc<TalonEngine>],
                          wal_dirty: &mut [bool],
                          upserts: &mut Vec<DocInput>,
-                         deletes: &mut Vec<u64>|
+                         deletes: &mut Vec<DocRef>|
          -> io::Result<()> {
             if !deletes.is_empty() {
-                engines[eng_idx].delete_batch_live(deletes)?;
+                engines[eng_idx].delete_refs(deletes)?;
                 deletes.clear();
                 wal_dirty[eng_idx] = true;
             }
@@ -532,7 +537,7 @@ impl MysqlCdcProcessor {
             match op {
                 DocOp::Upsert(doc) => {
                     if !deletes.is_empty() {
-                        self.engines[engine_idx].delete_batch_live(&deletes)?;
+                        self.engines[engine_idx].delete_refs(&deletes)?;
                         deletes.clear();
                         self.wal_dirty[engine_idx] = true;
                     }
@@ -560,7 +565,9 @@ impl MysqlCdcProcessor {
         }
         match op {
             DocOp::Upsert(doc) => self.engines[engine_idx].upsert_live(doc)?,
-            DocOp::Delete(id) => self.engines[engine_idx].delete_live(id)?,
+            DocOp::Delete(id) => {
+                self.engines[engine_idx].delete_refs(&[id])?;
+            }
         }
         self.wal_dirty[engine_idx] = true;
         Ok(())
@@ -575,7 +582,7 @@ impl MysqlCdcProcessor {
         &self,
         table_id: u64,
         row: &[RowValue],
-    ) -> io::Result<Option<(usize, u64)>> {
+    ) -> io::Result<Option<(usize, DocRef)>> {
         let Some(t) = self.resolved.get(&table_id) else {
             return Ok(None);
         };
@@ -587,6 +594,58 @@ impl MysqlCdcProcessor {
             return Ok(None);
         };
         t.reader.read_doc(&t.layout, |i| cell(row, i)).map(Some)
+    }
+}
+
+/// Reads the table, and its database when given, from `TRUNCATE [TABLE] [db.]name`.
+fn truncate_target(sql: &str) -> Option<(Option<String>, String)> {
+    /// Skips white space and comments.
+    fn gap(mut s: &str) -> &str {
+        loop {
+            s = s.trim_start();
+            if let Some(rest) = s.strip_prefix("/*") {
+                s = rest.split_once("*/").map_or("", |(_, after)| after);
+            } else if s.starts_with('#') || s.starts_with("-- ") {
+                s = s.split_once('\n').map_or("", |(_, after)| after);
+            } else {
+                return s;
+            }
+        }
+    }
+    /// Reads one name, quoted or plain, and returns what follows it.
+    fn name(s: &str) -> Option<(String, &str)> {
+        let quote = s.chars().next().filter(|c| matches!(c, '`' | '"'));
+        let Some(q) = quote else {
+            let end = s
+                .find(|c: char| !(c.is_alphanumeric() || matches!(c, '_' | '$')))
+                .unwrap_or(s.len());
+            return (end > 0).then(|| (s[..end].to_owned(), &s[end..]));
+        };
+        let mut out = String::new();
+        let mut rest = &s[1..];
+        loop {
+            let at = rest.find(q)?;
+            out.push_str(&rest[..at]);
+            rest = &rest[at + 1..];
+            // A doubled quote stands for the quote itself.
+            let Some(more) = rest.strip_prefix(q) else {
+                return (!out.is_empty()).then_some((out, rest));
+            };
+            out.push(q);
+            rest = more;
+        }
+    }
+    let after = gap(gap(sql).get(8..)?);
+    // `TRUNCATE table` empties a table only when a name follows, so the word is never the name.
+    let word = name(after).filter(|(w, _)| w.eq_ignore_ascii_case("TABLE"));
+    let after = match word {
+        Some((_, rest)) if !after.starts_with(['`', '"']) => gap(rest),
+        _ => after,
+    };
+    let (first, rest) = name(after)?;
+    match gap(rest).strip_prefix('.') {
+        Some(rest) => name(gap(rest)).map(|(table, _)| (Some(first), table)),
+        None => Some((None, first)),
     }
 }
 
@@ -768,6 +827,25 @@ mod tests {
 
     fn xid_frame(xid: u64, next_pos: u32) -> Vec<u8> {
         make_frame(EVENT_XID, 1_700_000_003, next_pos, &xid.to_le_bytes(), true)
+    }
+
+    #[test]
+    fn truncate_names_the_right_table() {
+        let t =
+            |sql: &str| truncate_target(sql).map(|(d, n)| format!("{}|{n}", d.unwrap_or_default()));
+        for (sql, want) in [
+            ("TRUNCATE audit", "|audit"),
+            ("truncate table audit;", "|audit"),
+            ("TRUNCATE TABLE `audit log`", "|audit log"),
+            ("TRUNCATE `a``b` . `c.d`", "a`b|c.d"),
+            ("TRUNCATE TABLE shop.audit WAIT 5", "shop|audit"),
+            ("TRUNCATE /* nightly */ TABLE\n-- old\n audit", "|audit"),
+            ("TRUNCATE `table`", "|table"),
+        ] {
+            assert_eq!(t(sql).as_deref(), Some(want), "{sql}");
+        }
+        assert_eq!(t("TRUNCATE TABLE `open"), None);
+        assert_eq!(t("TRUNCATE"), None);
     }
 
     #[test]

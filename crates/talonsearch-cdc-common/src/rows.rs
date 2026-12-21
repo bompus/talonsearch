@@ -6,7 +6,7 @@ use std::borrow::Cow;
 use std::io;
 use std::sync::Arc;
 use talonsearch_core::{
-    DocInput, DocMapper, DocPatch, FieldMap, IndexSchema, Sources, TalonEngine,
+    DocInput, DocMapper, DocPatch, DocRef, FieldMap, IndexSchema, Sources, TalonEngine,
 };
 
 /// One source table (`schema.table`) and the index it feeds.
@@ -258,15 +258,15 @@ impl RowReader {
         )
     }
 
-    /// The engine ID of a row.
+    /// The document a row stands for.
     pub fn read_id<'a>(
         &self,
         layout: &RowLayout,
         cell: impl Fn(usize) -> Option<Cow<'a, str>>,
-    ) -> io::Result<u64> {
+    ) -> io::Result<DocRef> {
         cell(layout.id)
             .ok_or_else(|| format!("row has no `{}`", self.mapper.id_name()))
-            .and_then(|s| self.mapper.parse_id_text(&s))
+            .and_then(|s| self.mapper.parse_ref(&Value::String(s.into_owned())))
             .map_err(invalid)
     }
 

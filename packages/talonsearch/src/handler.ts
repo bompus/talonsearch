@@ -382,7 +382,8 @@ function mergeFilter(base: FilterSpec, override?: FilterSpec | AnyDoc): FilterSp
   }
   const own: AnyDoc = {};
   for (const [key, value] of Object.entries(override)) {
-    if (value === undefined || value === null) {
+    const values: unknown[] = Array.isArray(value) ? value : [value];
+    if (values.some((v) => v === undefined || v === null)) {
       throw new Error(`authorize() returned no value for filter field \`${key}\``);
     }
     if (!ALLOWED_FILTER_KEYS.has(key)) {
@@ -804,6 +805,9 @@ export function createTalonHandler(
         }
         if (decision) {
           if (isFilterOverrideWrapper(decision)) {
+            if (Object.hasOwn(decision, "filter") && !decision.filter) {
+              throw new Error("authorize() returned `filter` with no value");
+            }
             filter = mergeFilter(filter, decision.filter);
             if (decision.limit !== undefined) {
               limit = clampLimit(decision.limit, defaultLimit, maxLimit);

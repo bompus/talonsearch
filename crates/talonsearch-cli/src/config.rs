@@ -204,24 +204,12 @@ impl Config {
         if dir.join("manifest.json").exists() {
             // The new index is in place, so only the cleanup was missed.
             if prev.join("manifest.json").exists() {
+                refuse_foreign(&prev)?;
                 fs::remove_dir_all(&prev)?;
             }
             return Ok(());
         }
-        // An index whose creation was cut short holds only the engine's own files.
-        let ours = |n: &str| {
-            n.starts_with("seg_")
-                || matches!(n, "writer.lock" | "schema.json" | "l0.wal" | "state.shm")
-                || Path::new(n).extension().is_some_and(|e| e == "tmp")
-        };
-        let foreign = fs::read_dir(&dir)
-            .is_ok_and(|d| d.flatten().any(|e| !e.file_name().to_str().is_some_and(ours)));
-        if foreign {
-            return Err(fail(format!(
-                "{} holds files that are not a TalonSearch index; move them, or change `data_dir`",
-                dir.display()
-            )));
-        }
+        refuse_foreign(&dir)?;
         if prev.join("manifest.json").exists() {
             if dir.exists() {
                 fs::remove_dir_all(&dir)?;
@@ -258,6 +246,30 @@ impl Config {
             changed.join(", ")
         )))
     }
+}
+
+/// Fails when a directory about to be replaced holds anything the engine did not write.
+pub(crate) fn refuse_foreign(dir: &Path) -> io::Result<()> {
+    let ours = |n: &str| {
+        n.starts_with("seg_")
+            || matches!(n, "manifest.json" | "writer.lock" | "schema.json" | "l0.wal" | "state.shm")
+            || Path::new(n).extension().is_some_and(|e| e == "tmp")
+    };
+    let entries = match fs::read_dir(dir) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        entries => entries?,
+    };
+    for e in entries {
+        let name = e?.file_name();
+        if !name.to_str().is_some_and(ours) {
+            return Err(fail(format!(
+                "{} holds `{}`, which is not part of a TalonSearch index; move it, or change `data_dir`",
+                dir.display(),
+                name.display()
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn changed_settings(built: &IndexSchema, wanted: &IndexSchema) -> Vec<String> {
