@@ -37,18 +37,23 @@ pub(super) fn search_l1_match_all(
             None => (0, seg.meta.doc_count),
         };
         let has_ts = !tombstones.is_empty();
-        let mut dead_in_range = 0u64;
-        if has_ts {
+        let dead_in_range = if !has_ts {
+            0u64
+        } else if lo == 0 && hi_excl == seg.meta.doc_count {
+            tombstones.len()
+        } else {
+            let mut dead = 0u64;
             tombstones.for_each_sorted(|td| {
                 if td >= hi_excl {
                     return false;
                 }
                 if td >= lo {
-                    dead_in_range += 1;
+                    dead += 1;
                 }
                 true
             });
-        }
+            dead
+        };
         let total = u64::from(hi_excl.saturating_sub(lo)).saturating_sub(dead_in_range);
         if total == 0 || limit == 0 {
             return (Vec::new(), total);
@@ -1571,36 +1576,119 @@ pub(super) fn search_single_term(
             }
 
             let cnt = hdr.count();
-            decode_block_docs(bp, &hdr, payload, &mut docs_buf);
             let need_score = !(non_competitive && field_mask == FieldMask::All);
-            if need_score {
+            if rc < (cnt as u64) * 4 {
+                decode_block_docs(bp, &hdr, payload, &mut docs_buf);
+                if need_score {
+                    decode_block_tfs(bp, &hdr, payload, &mut tfs_buf);
+                }
+                let mut p = 0usize;
+                for fd in fbm.range(hdr.first_doc..=hdr.last_doc) {
+                    while p < cnt && docs_buf[p] < fd {
+                        p += 1;
+                    }
+                    if p >= cnt {
+                        break;
+                    }
+                    if docs_buf[p] == fd {
+                        let slot = p;
+                        p += 1;
+                        if need_score
+                            && field_mask == FieldMask::TitleAndCode
+                            && (tfs_buf[slot] & 1) == 0
+                        {
+                            continue;
+                        }
+                        if has_tombstones && tombstones.contains(fd) {
+                            continue;
+                        }
+                        if count_each {
+                            matched_count += 1;
+                        }
+                        if let Some(ref mut acc) = facet_acc {
+                            acc.insert(fd);
+                        }
+                        if need_score {
+                            let prev_thr = threshold;
+                            push_top_k(
+                                &mut heap,
+                                &mut threshold,
+                                limit,
+                                fd,
+                                bm25f_score_from_qtf(term_idf, tfs_buf[slot]),
+                                None,
+                                true,
+                            );
+                            if threshold.to_bits() != prev_thr.to_bits() {
+                                threshold_q6 = threshold_max_noncompetitive_q6(term_idf, threshold);
+                            }
+                        }
+                    }
+                }
+            } else if need_score
+                && !need_exact_total
+                && facet_acc.is_none()
+                && field_mask == FieldMask::All
+            {
+                // Broad filter + top-K only: check `qtf > threshold_q6` BEFORE decoding docs or
+                // probing `fbm.contains(d)`, avoiding O(N) `fbm.range` scans on sparse blocks.
                 decode_block_tfs(bp, &hdr, payload, &mut tfs_buf);
-            }
-            let mut p = 0usize;
-            for fd in fbm.range(hdr.first_doc..=hdr.last_doc) {
-                while p < cnt && docs_buf[p] < fd {
-                    p += 1;
+                let mut docs_ready = false;
+                let is_consec = hdr.is_consecutive();
+                let mut cutoff = has_cutoff;
+                for (i, &qtf) in tfs_buf.iter().enumerate().take(cnt) {
+                    if cutoff && (qtf >> 2) <= u32::from(threshold_q6) {
+                        continue;
+                    }
+                    let d = if is_consec {
+                        hdr.first_doc + i as u32
+                    } else {
+                        if !docs_ready {
+                            decode_block_docs(bp, &hdr, payload, &mut docs_buf);
+                            docs_ready = true;
+                        }
+                        docs_buf[i]
+                    };
+                    if !fbm.contains(d) || (has_tombstones && tombstones.contains(d)) {
+                        continue;
+                    }
+                    matched_count += 1;
+                    let prev_thr = threshold;
+                    push_top_k(
+                        &mut heap,
+                        &mut threshold,
+                        limit,
+                        d,
+                        bm25f_score_from_qtf(term_idf, qtf),
+                        None,
+                        true,
+                    );
+                    if !cutoff && heap.len() == limit {
+                        cutoff = true;
+                        threshold_q6 = threshold_max_noncompetitive_q6(term_idf, threshold);
+                    } else if threshold.to_bits() != prev_thr.to_bits() {
+                        threshold_q6 = threshold_max_noncompetitive_q6(term_idf, threshold);
+                    }
                 }
-                if p >= cnt {
-                    break;
+            } else {
+                decode_block_docs(bp, &hdr, payload, &mut docs_buf);
+                if need_score {
+                    decode_block_tfs(bp, &hdr, payload, &mut tfs_buf);
                 }
-                if docs_buf[p] == fd {
-                    let slot = p;
-                    p += 1;
-                    if need_score
-                        && field_mask == FieldMask::TitleAndCode
-                        && (tfs_buf[slot] & 1) == 0
+                for i in 0..cnt {
+                    let d = docs_buf[i];
+                    if need_score && field_mask == FieldMask::TitleAndCode && (tfs_buf[i] & 1) == 0
                     {
                         continue;
                     }
-                    if has_tombstones && tombstones.contains(fd) {
+                    if !fbm.contains(d) || (has_tombstones && tombstones.contains(d)) {
                         continue;
                     }
                     if count_each {
                         matched_count += 1;
                     }
                     if let Some(ref mut acc) = facet_acc {
-                        acc.insert(fd);
+                        acc.insert(d);
                     }
                     if need_score {
                         let prev_thr = threshold;
@@ -1608,8 +1696,8 @@ pub(super) fn search_single_term(
                             &mut heap,
                             &mut threshold,
                             limit,
-                            fd,
-                            bm25f_score_from_qtf(term_idf, tfs_buf[slot]),
+                            d,
+                            bm25f_score_from_qtf(term_idf, tfs_buf[i]),
                             None,
                             true,
                         );
@@ -1623,6 +1711,55 @@ pub(super) fn search_single_term(
         }
 
         let cnt = hdr.count();
+        if has_tombstones
+            && field_mask == FieldMask::All
+            && !need_exact_total
+            && facet_acc.is_none()
+        {
+            // Fast tombstone / exclusion-only path for top-K: filter by `qtf > threshold_q6`
+            // BEFORE decoding docs or probing `tombstones.contains(d)`.
+            decode_block_tfs(bp, &hdr, payload, &mut tfs_buf);
+            let mut docs_ready = false;
+            let is_consec = hdr.is_consecutive();
+            let mut cutoff = has_cutoff;
+            for (i, &qtf) in tfs_buf.iter().enumerate().take(cnt) {
+                if cutoff && (qtf >> 2) <= u32::from(threshold_q6) {
+                    continue;
+                }
+                let d = if is_consec {
+                    hdr.first_doc + i as u32
+                } else {
+                    if !docs_ready {
+                        decode_block_docs(bp, &hdr, payload, &mut docs_buf);
+                        docs_ready = true;
+                    }
+                    docs_buf[i]
+                };
+                if tombstones.contains(d) {
+                    continue;
+                }
+                if count_each {
+                    matched_count += 1;
+                }
+                let prev_thr = threshold;
+                push_top_k(
+                    &mut heap,
+                    &mut threshold,
+                    limit,
+                    d,
+                    bm25f_score_from_qtf(term_idf, qtf),
+                    None,
+                    true,
+                );
+                if !cutoff && heap.len() == limit {
+                    cutoff = true;
+                    threshold_q6 = threshold_max_noncompetitive_q6(term_idf, threshold);
+                } else if threshold.to_bits() != prev_thr.to_bits() {
+                    threshold_q6 = threshold_max_noncompetitive_q6(term_idf, threshold);
+                }
+            }
+            continue;
+        }
         decode_block_docs(bp, &hdr, payload, &mut docs_buf);
         let need_score = !(non_competitive && field_mask == FieldMask::All);
         if need_score {

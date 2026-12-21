@@ -63,6 +63,25 @@ impl SegmentTombstones {
         Self { base: Arc::new(bm), delta: Arc::new(Vec::new()) }
     }
 
+    /// Zero-copy constructor from an existing shared `Arc<RoaringBitmap>` (e.g. cached pure
+    /// `exclude_statuses` / `exclude_categories` bitmaps on clean segments).
+    pub fn from_arc(base: Arc<RoaringBitmap>) -> Self {
+        Self { base, delta: Arc::new(Vec::new()) }
+    }
+
+    /// Returns a new tombstone set combining `self` with a shared excluded-doc bitmap.
+    /// Zero-copy (`Arc::clone` only) when `self` is empty.
+    #[must_use]
+    pub fn with_union_arc(&self, extra: &Arc<RoaringBitmap>) -> Self {
+        if extra.is_empty() {
+            return self.clone();
+        }
+        if self.is_empty() {
+            return Self::from_arc(Arc::clone(extra));
+        }
+        self.with_union_bitmap(extra.as_ref())
+    }
+
     /// Returns a new tombstone set combining `self` with an additional excluded-doc bitmap
     /// (used for lazy `-term` / `NOT term` exclusions without losing contiguous ACL ranges).
     #[must_use]
@@ -209,12 +228,14 @@ const FILTER_CACHE_MAX_BYTES: usize = 4 * 1024 * 1024;
 
 static NEXT_SEGMENT_ID: AtomicU64 = AtomicU64::new(1);
 
-/// Cached filter resolution: empty, contiguous `[lo, hi]` docID span (8 B), or Roaring bitmap.
+/// Cached filter resolution: empty, contiguous `[lo, hi]` docID span (8 B), positive Roaring
+/// bitmap, or pure exclusion bitmap (folded zero-copy into tombstones without materializing `0..N`).
 #[derive(Debug, Clone)]
 pub enum CachedFilter {
     Empty,
     Range(u32, u32),
     Bitmap(Arc<RoaringBitmap>),
+    Exclude(Arc<RoaringBitmap>),
 }
 
 /// Compact in-memory `docstore.idx` representation: `Vec<u32>` (`4 B/block`) for `< 4 GiB`
@@ -3024,7 +3045,7 @@ impl MmapSegment {
         let key_bytes = filter_spec_approx_bytes(key_cow.as_ref());
         let val_bytes = match &entry {
             CachedFilter::Empty | CachedFilter::Range(_, _) => 0,
-            CachedFilter::Bitmap(bm) => bm.serialized_size(),
+            CachedFilter::Bitmap(bm) | CachedFilter::Exclude(bm) => bm.serialized_size(),
         };
         let approx_bytes = key_bytes.saturating_add(val_bytes);
         if approx_bytes > FILTER_CACHE_MAX_BYTES / 4 {

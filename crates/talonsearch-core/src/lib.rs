@@ -2550,4 +2550,73 @@ mod tests {
         drop(eng_legacy);
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn pure_exclusion_filter_zero_copy_and_sparse_block_parity() {
+        let dir = std::env::temp_dir().join(format!("talon_excl_fast_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+
+        // 400 docs: half "injected", half "other", plus a rare term ("bluelake") in 3 docs
+        // spanning the entire segment to exercise sparse-block broad-filter & pure-exclusion paths.
+        let mut docs = Vec::with_capacity(400);
+        for i in 1u64..=400 {
+            let status = if i % 2 == 0 { "injected" } else { "other" };
+            let category = if i % 3 == 0 { "claude" } else { "codex" };
+            let rare = if matches!(i, 5 | 200 | 395) { " bluelake" } else { "" };
+            docs.push(DocInput {
+                id: i,
+                tenant_id: 1,
+                category: category.into(),
+                status: status.into(),
+                year: 2026,
+                title: format!("session {i}"),
+                body: format!("worktree benchmark{rare}"),
+                ..DocInput::default()
+            });
+        }
+        let (eng, _) =
+            TalonEngine::build_from_docs_with_schema(&docs, &dir, IndexSchema::default(), 2)
+                .unwrap();
+
+        // 1. Pure exclude_statuses on rare term (id=200 is injected and must be excluded).
+        let mut q_rare = parse_query("bluelake", 10);
+        q_rare.filter.exclude_statuses = Some(vec!["injected".into()]);
+        q_rare.need_exact_total = true;
+        let r_rare = eng.search(&q_rare);
+        assert_eq!(r_rare.total_hits, 2);
+        let mut rare_ids: Vec<u64> = r_rare.hits.iter().map(|h| h.id).collect();
+        rare_ids.sort_unstable();
+        assert_eq!(rare_ids, vec![5, 395]);
+
+        // 2. Pure exclude_statuses on common term: exact_total=false vs true + facets.
+        let mut q_common = parse_query("worktree", 10);
+        q_common.filter.exclude_statuses = Some(vec!["injected".into()]);
+        let r_approx = eng.search(&q_common);
+        assert_eq!(r_approx.hits.len(), 10);
+        assert!(r_approx.hits.iter().all(|h| h.id % 2 == 1));
+        q_common.need_exact_total = true;
+        q_common.need_facets = true;
+        let r_exact = eng.search(&q_common);
+        assert_eq!(r_exact.total_hits, 200);
+        assert_eq!(r_exact.facets.as_ref().unwrap().statuses, vec![("other".to_string(), 200)]);
+
+        // 3. Match-all with pure exclude_statuses + live delete tombstone combined.
+        eng.delete_live(5).unwrap();
+        let mut q_all = parse_query("*", 5);
+        q_all.filter.exclude_statuses = Some(vec!["injected".into()]);
+        let r_all = eng.search(&q_all);
+        assert_eq!(r_all.total_hits, 199);
+        assert_eq!(r_all.hits.iter().map(|h| h.id).collect::<Vec<_>>(), vec![1, 3, 7, 9, 11]);
+
+        // 4. Positive broad filter + rare term (tests sparse-block `fbm.contains` crossover).
+        let mut q_pos = parse_query("bluelake", 10);
+        q_pos.filter.category = Some("codex".into());
+        q_pos.need_exact_total = true;
+        let r_pos = eng.search(&q_pos);
+        // i=5 deleted; i=200 (200%3==2 codex), i=395 (395%3==2 codex)
+        assert_eq!(r_pos.total_hits, 2);
+
+        drop(eng);
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

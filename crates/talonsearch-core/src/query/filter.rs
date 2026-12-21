@@ -250,8 +250,47 @@ pub(super) fn build_excluded_bitmap(
     excl
 }
 
+/// Returns `Some(excluded_bitmap)` when `filter` contains ONLY `exclude_statuses` and/or
+/// `exclude_categories` (no positive tenant/status/category/year constraints), avoiding a full
+/// `0..doc_count` inclusion bitmap allocation.
+fn build_pure_exclusion_bitmap(seg: &MmapSegment, filter: &FilterSpec) -> Option<RoaringBitmap> {
+    let has_positive = filter.tenant_id.is_some()
+        || filter.tenant_ids.is_some()
+        || filter.status.is_some()
+        || filter.statuses.is_some()
+        || filter.category.is_some()
+        || filter.categories.is_some()
+        || filter.year_min.is_some()
+        || filter.year_max.is_some();
+    if has_positive {
+        return None;
+    }
+    let has_exclusions = filter.exclude_statuses.as_ref().is_some_and(|v| !v.is_empty())
+        || filter.exclude_categories.as_ref().is_some_and(|v| !v.is_empty());
+    if !has_exclusions {
+        return None;
+    }
+    let mut excl = RoaringBitmap::new();
+    if let Some(ref ex_s) = filter.exclude_statuses {
+        for s in ex_s {
+            if let Some(bm) = seg.statuses.get(s) {
+                excl |= bm;
+            }
+        }
+    }
+    if let Some(ref ex_c) = filter.exclude_categories {
+        for c in ex_c {
+            if let Some(bm) = seg.categories.get(c) {
+                excl |= bm;
+            }
+        }
+    }
+    Some(excl)
+}
+
 /// Resolves a filter via the segment's byte-bounded FIFO cache. Contiguous ACL filters store only
-/// an 8-byte `CachedFilter::Range(lo, hi)` (zero bitmap retention).
+/// an 8-byte `CachedFilter::Range(lo, hi)` (zero bitmap retention), and exclusion-only filters
+/// store `CachedFilter::Exclude(bm)` instead of materializing `0..doc_count`.
 pub(super) fn resolve_filter_cached(
     seg: &MmapSegment,
     filter: &FilterSpec,
@@ -261,6 +300,18 @@ pub(super) fn resolve_filter_cached(
     }
     if let Some(hit) = seg.get_cached_filter(filter) {
         return Some(hit);
+    }
+    if let Some(excl) = build_pure_exclusion_bitmap(seg, filter) {
+        if excl.is_empty() {
+            return None;
+        }
+        let entry = if excl.len() >= u64::from(seg.meta.doc_count) {
+            CachedFilter::Empty
+        } else {
+            CachedFilter::Exclude(Arc::new(excl))
+        };
+        seg.put_cached_filter(filter.clone(), entry.clone());
+        return Some(entry);
     }
     let bm = build_filter_bitmap(seg, filter)?;
     let entry = if bm.is_empty() {

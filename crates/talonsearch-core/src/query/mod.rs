@@ -138,13 +138,18 @@ fn run_segments_scored<F>(
             Some(CachedFilter::Range(lo, hi)) => Some((*lo, *hi)),
             _ => None,
         };
+        let excl_filter_ts = match &resolved {
+            Some(CachedFilter::Exclude(bm)) => Some(ts.with_union_arc(bm)),
+            _ => None,
+        };
+        let base_ts = excl_filter_ts.as_ref().unwrap_or(ts);
         let merged_ts_owned = if exclude_stems.is_empty() {
             None
         } else {
             let excl = build_excluded_bitmap(seg, exclude_stems, filter_bm, filter_range);
-            (!excl.is_empty()).then(|| ts.with_union_bitmap(&excl))
+            (!excl.is_empty()).then(|| base_ts.with_union_bitmap(&excl))
         };
-        let active_ts = merged_ts_owned.as_ref().unwrap_or(ts);
+        let active_ts = merged_ts_owned.as_ref().unwrap_or(base_ts);
         let mut facet_bm: Option<RoaringBitmap> = None;
         let (scored, seg_total) = score_one(
             seg_idx,
@@ -1196,6 +1201,11 @@ fn execute_single_term_fast(
         Some(CachedFilter::Range(lo, hi)) => Some((*lo, *hi)),
         _ => None,
     };
+    let excl_filter_ts = match &resolved {
+        Some(CachedFilter::Exclude(bm)) => Some(tombstones.with_union_arc(bm)),
+        _ => None,
+    };
+    let active_ts = excl_filter_ts.as_ref().unwrap_or(tombstones);
     let mut matched_bitmap_for_facets: Option<RoaringBitmap> = None;
 
     let lower = if raw_term.bytes().all(|b| !b.is_ascii_uppercase() && b < 0x80) {
@@ -1215,7 +1225,7 @@ fn execute_single_term_fast(
             field_mask,
             filter_bm,
             filter_range,
-            tombstones,
+            active_ts,
             limit,
             0.0,
             req.need_exact_total,
