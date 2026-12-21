@@ -186,10 +186,93 @@ const ALLOWED_GET_PARAMS = new Set([
   "enable_proximity_boost",
   "highlight_body",
   "snippets",
+  "highlight_pre",
+  "highlight_post",
+  "snippet_chars",
+  "w_title",
+  "w_code",
+  "w_body",
   "include_docs",
   "explain",
 ]);
+const ALLOWED_POST_KEYS = new Set([
+  "q",
+  "query",
+  "limit",
+  "offset",
+  "filter",
+  "exclude_terms",
+  "field_weights",
+  "sort_by",
+  "need_exact_total",
+  "need_facets",
+  "enable_proximity_boost",
+  "highlight_body",
+  "include_docs",
+  "highlight_pre",
+  "highlight_post",
+  "snippet_chars",
+  "explain",
+]);
 const ALLOWED_QUERY_KINDS = new Set(["terms", "phrase", "prefix", "infix", "fuzzy", "match_all"]);
+const TEXT_ENCODER = new TextEncoder();
+
+function parseStrictSortBy(raw: unknown): SimpleSearchOptions["sort_by"] {
+  if (raw === undefined || raw === null || raw === "") {
+    return undefined;
+  }
+  if (typeof raw !== "string") {
+    throw new BadRequestError(
+      "invalid_sort_by",
+      "sort_by must be one of relevance, year_desc, year_asc, id_asc, id_desc",
+    );
+  }
+  switch (raw) {
+    case "relevance":
+      return "relevance";
+    case "year_desc":
+    case "year:desc":
+      return "year_desc";
+    case "year_asc":
+    case "year:asc":
+      return "year_asc";
+    case "id_asc":
+    case "id:asc":
+      return "id_asc";
+    case "id_desc":
+    case "id:desc":
+      return "id_desc";
+    default:
+      throw new BadRequestError(
+        "invalid_sort_by",
+        "sort_by must be one of relevance, year_desc, year_asc, id_asc, id_desc",
+      );
+  }
+}
+
+function parseStrictWeightParam(name: string, raw: string | null): number | undefined {
+  if (raw === null || raw === "") {
+    return undefined;
+  }
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n < 0) {
+    throw new BadRequestError(
+      "invalid_field_weights",
+      `invalid \`${name}\`: expected finite non-negative number`,
+    );
+  }
+  return n;
+}
+
+function parseStrictBoolField(name: string, raw: unknown, fallback: boolean): boolean {
+  if (raw === undefined) {
+    return fallback;
+  }
+  if (typeof raw !== "boolean") {
+    throw new BadRequestError("invalid_param", `invalid \`${name}\`: expected boolean`);
+  }
+  return raw;
+}
 
 function parseStrictFilterObject(raw: unknown): FilterSpec {
   if (raw === undefined || raw === null) {
@@ -203,7 +286,7 @@ function parseStrictFilterObject(raw: unknown): FilterSpec {
     if (!ALLOWED_FILTER_KEYS.has(key)) {
       throw new BadRequestError(
         "invalid_filter",
-        `unknown filter field \`${key}\` (allowed: tenant_id, status, category, year_min, year_max)`,
+        `unknown filter field \`${key}\` (allowed: tenant_id, tenant_ids, status, statuses, exclude_statuses, category, categories, exclude_categories, year_min, year_max)`,
       );
     }
   }
@@ -386,9 +469,25 @@ export function createTalonHandler(
           year_min: parseStrictUintParam("year_min", params.get("year_min")),
           year_max: parseStrictUintParam("year_max", params.get("year_max")),
         };
-        const rawSort = params.get("sort_by");
-        if (rawSort) {
-          sortBy = rawSort as SimpleSearchOptions["sort_by"];
+        sortBy = parseStrictSortBy(params.get("sort_by"));
+        const rawPre = params.get("highlight_pre");
+        if (rawPre !== null && rawPre !== "") {
+          highlightPre = rawPre;
+        }
+        const rawPost = params.get("highlight_post");
+        if (rawPost !== null && rawPost !== "") {
+          highlightPost = rawPost;
+        }
+        snippetChars = parseStrictUintParam("snippet_chars", params.get("snippet_chars"));
+        const wTitle = parseStrictWeightParam("w_title", params.get("w_title"));
+        const wCode = parseStrictWeightParam("w_code", params.get("w_code"));
+        const wBody = parseStrictWeightParam("w_body", params.get("w_body"));
+        if (wTitle !== undefined || wCode !== undefined || wBody !== undefined) {
+          fieldWeights = {
+            ...(wTitle !== undefined ? { title: wTitle } : {}),
+            ...(wCode !== undefined ? { code: wCode } : {}),
+            ...(wBody !== undefined ? { body: wBody } : {}),
+          };
         }
         needExactTotal = parseBoolParam(
           "need_exact_total",
@@ -426,7 +525,7 @@ export function createTalonHandler(
           );
         }
         const rawText = await req.text();
-        if (new TextEncoder().encode(rawText).byteLength > maxBodyBytes) {
+        if (TEXT_ENCODER.encode(rawText).byteLength > maxBodyBytes) {
           return jsonResponse(
             413,
             {
@@ -447,55 +546,25 @@ export function createTalonHandler(
           throw new BadRequestError("invalid_json", "JSON body must be an object");
         }
         const body = parsed as Record<string, unknown>;
-        const allowedPostKeys = new Set([
-          "q",
-          "query",
-          "limit",
-          "offset",
-          "filter",
-          "exclude_terms",
-          "field_weights",
-          "sort_by",
-          "need_exact_total",
-          "need_facets",
-          "enable_proximity_boost",
-          "highlight_body",
-          "include_docs",
-          "highlight_pre",
-          "highlight_post",
-          "snippet_chars",
-          "explain",
-        ]);
         for (const key of Object.keys(body)) {
-          if (!allowedPostKeys.has(key)) {
+          if (!ALLOWED_POST_KEYS.has(key)) {
             throw new BadRequestError("unknown_field", `unknown field '${key}' in POST body`);
           }
         }
         limit = clampLimit(body["limit"], defaultLimit, maxLimit);
         offset = clampOffset(body["offset"]);
         filter = parseStrictFilterObject(body["filter"]);
-        needExactTotal = body["need_exact_total"] === true;
-        needFacets = body["need_facets"] === true;
-        enableProximityBoost = body["enable_proximity_boost"] !== false;
-        highlightBody = body["highlight_body"] === true;
-        includeDocs = body["include_docs"] === true;
-        explain = body["explain"] === true;
-        if (body["sort_by"] !== undefined && body["sort_by"] !== null) {
-          const s = body["sort_by"];
-          if (
-            s !== "relevance" &&
-            s !== "year_desc" &&
-            s !== "year_asc" &&
-            s !== "id_asc" &&
-            s !== "id_desc"
-          ) {
-            throw new BadRequestError(
-              "invalid_sort_by",
-              "sort_by must be one of relevance, year_desc, year_asc, id_asc, id_desc",
-            );
-          }
-          sortBy = s;
-        }
+        needExactTotal = parseStrictBoolField("need_exact_total", body["need_exact_total"], false);
+        needFacets = parseStrictBoolField("need_facets", body["need_facets"], false);
+        enableProximityBoost = parseStrictBoolField(
+          "enable_proximity_boost",
+          body["enable_proximity_boost"],
+          true,
+        );
+        highlightBody = parseStrictBoolField("highlight_body", body["highlight_body"], false);
+        includeDocs = parseStrictBoolField("include_docs", body["include_docs"], false);
+        explain = parseStrictBoolField("explain", body["explain"], false);
+        sortBy = parseStrictSortBy(body["sort_by"]);
         if (body["field_weights"] !== undefined && body["field_weights"] !== null) {
           if (typeof body["field_weights"] !== "object" || Array.isArray(body["field_weights"])) {
             throw new BadRequestError("invalid_field_weights", "field_weights must be an object");
@@ -522,17 +591,36 @@ export function createTalonHandler(
           }
           fieldWeights = parsedFw;
         }
-        if (Array.isArray(body["exclude_terms"])) {
-          excludeTerms = body["exclude_terms"].filter((x): x is string => typeof x === "string");
+        if (body["exclude_terms"] !== undefined && body["exclude_terms"] !== null) {
+          if (
+            !Array.isArray(body["exclude_terms"]) ||
+            !body["exclude_terms"].every((x) => typeof x === "string")
+          ) {
+            throw new BadRequestError("invalid_param", "exclude_terms must be an array of strings");
+          }
+          excludeTerms = body["exclude_terms"];
         }
-        if (typeof body["highlight_pre"] === "string") {
+        if (body["highlight_pre"] !== undefined && body["highlight_pre"] !== null) {
+          if (typeof body["highlight_pre"] !== "string") {
+            throw new BadRequestError("invalid_param", "highlight_pre must be a string");
+          }
           highlightPre = body["highlight_pre"];
         }
-        if (typeof body["highlight_post"] === "string") {
+        if (body["highlight_post"] !== undefined && body["highlight_post"] !== null) {
+          if (typeof body["highlight_post"] !== "string") {
+            throw new BadRequestError("invalid_param", "highlight_post must be a string");
+          }
           highlightPost = body["highlight_post"];
         }
-        if (typeof body["snippet_chars"] === "number" && Number.isFinite(body["snippet_chars"])) {
-          snippetChars = Math.trunc(body["snippet_chars"]);
+        if (body["snippet_chars"] !== undefined && body["snippet_chars"] !== null) {
+          const sc = body["snippet_chars"];
+          if (typeof sc !== "number" || !Number.isInteger(sc) || sc < 0) {
+            throw new BadRequestError(
+              "invalid_param",
+              "snippet_chars must be a non-negative integer",
+            );
+          }
+          snippetChars = sc;
         }
 
         const textQ =

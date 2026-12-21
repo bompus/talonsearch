@@ -157,6 +157,35 @@ describe("talonsearch/handler (Fetch + Node adapters)", () => {
     expect(withDoc.status).toBe(200);
     const withDocData = (await withDoc.json()) as SearchResponse;
     expect(withDocData.hits[0]?.doc?.id).toBe(1);
+
+    // 9. GET parity for sort_by, custom snippet tags, field weights, and fail-closed POST types
+    const getExtended = await handler(
+      new Request(
+        "http://localhost/search?q=family&sort_by=id:desc&highlight_body=true&highlight_pre=[[&highlight_post=]]&w_title=5&w_body=1",
+      ),
+    );
+    expect(getExtended.status).toBe(200);
+    const getExtendedData = (await getExtended.json()) as SearchResponse;
+    expect(getExtendedData.hits[0]?.snippet).toContain("[[");
+
+    const badGetSort = await handler(new Request("http://localhost/search?q=family&sort_by=bogus"));
+    expect(badGetSort.status).toBe(400);
+    const badPostBool = await handler(
+      new Request("http://localhost/search", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ q: "family", need_facets: "true" }),
+      }),
+    );
+    expect(badPostBool.status).toBe(400);
+    const badPostExcl = await handler(
+      new Request("http://localhost/search", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ q: "family", exclude_terms: "military" }),
+      }),
+    );
+    expect(badPostExcl.status).toBe(400);
   });
 
   test("createTalonNodeHandler works over real node:http server", async () => {

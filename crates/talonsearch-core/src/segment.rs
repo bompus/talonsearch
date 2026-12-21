@@ -9,13 +9,14 @@ use crate::schema::IndexSchema;
 #[cfg(unix)]
 use memmap2::Advice;
 use memmap2::Mmap;
-use parking_lot::Mutex;
+use parking_lot::RwLock;
 use rayon::prelude::*;
 use roaring::RoaringBitmap;
 use rustc_hash::{FxBuildHasher, FxHashMap};
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::cell::RefCell;
+use std::collections::VecDeque;
 use std::fmt;
 use std::fs::{self, File};
 use std::hash::{BuildHasher, Hash};
@@ -60,6 +61,21 @@ impl SegmentTombstones {
 
     pub fn from_bitmap(bm: RoaringBitmap) -> Self {
         Self { base: Arc::new(bm), delta: Arc::new(Vec::new()) }
+    }
+
+    /// Returns a new tombstone set combining `self` with an additional excluded-doc bitmap
+    /// (used for lazy `-term` / `NOT term` exclusions without losing contiguous ACL ranges).
+    #[must_use]
+    pub fn with_union_bitmap(&self, extra: &RoaringBitmap) -> Self {
+        if extra.is_empty() {
+            return self.clone();
+        }
+        if self.is_empty() {
+            return Self::from_bitmap(extra.clone());
+        }
+        let mut combined = (*self.base).clone();
+        combined |= extra;
+        Self { base: Arc::new(combined), delta: Arc::clone(&self.delta) }
     }
 
     #[inline]
@@ -185,7 +201,7 @@ const DOCID_MODE_U32_OFFSET: u8 = 1;
 const DOCID_MODE_RAW_U64: u8 = 2;
 const DOCSTORE_IDX_V2_MAGIC: u32 = 0x5444_5832; // "TDX2"
 const DOCSTORE_IDX_V2_U64_MAGIC: u32 = 0x5444_5833; // "TDX3"
-const FILTER_CACHE_CAP: usize = 64;
+const FILTER_CACHE_CAP: usize = 256;
 const FILTER_CACHE_MAX_BYTES: usize = 4 * 1024 * 1024;
 
 static NEXT_SEGMENT_ID: AtomicU64 = AtomicU64::new(1);
@@ -609,12 +625,39 @@ pub fn build_segments_from_jsonl(
     #[expect(unsafe_code, reason = "read-only mmap of immutable input JSONL file during build")]
     let mmap = unsafe { Mmap::map(&file)? };
     let data: &[u8] = &mmap;
-    let block_size = schema.normalized_docstore_block_size();
     let ranges = if data.len() <= WAVE_TARGET_BYTES {
         vec![(0, data.len())]
     } else {
-        split_aligned_byte_ranges(data, WAVE_TARGET_BYTES, block_size)
+        split_aligned_byte_ranges(data, WAVE_TARGET_BYTES, 1)
     };
+    if ranges.len() == 1 {
+        let seg_name = format!("seg_{first_seg_id}");
+        let (s, e) = ranges[0];
+        let meta = build_segment_from_jsonl_slice(
+            &data[s..e],
+            &root_dir.join(&seg_name),
+            schema,
+            num_threads,
+            None,
+            None,
+        )?;
+        trim_allocator();
+        drop(mmap);
+        return Ok(vec![(seg_name, meta)]);
+    }
+
+    // Multi-wave build: reuse ONE Rayon thread pool and ONE trained Zstd docstore dictionary
+    // across all waves to eliminate 25x pool creation, 25x dictionary training, and cross-segment
+    // DecoderDictionary L2 cache thrash on 10M+ queries.
+    let threads = (WAVE_TARGET_BYTES / (256 * 1024)).clamp(1, num_threads.max(1));
+    let pool =
+        rayon::ThreadPoolBuilder::new().num_threads(threads).build().map_err(io::Error::other)?;
+    let block_size = schema.normalized_docstore_block_size();
+    let shared_dict = train_docstore_dict_from_jsonl(&data[ranges[0].0..ranges[0].1], block_size);
+    let shared_cdict =
+        (!shared_dict.is_empty()).then(|| EncoderDictionary::copy(&shared_dict, COLD_ZSTD_LEVEL));
+    let shared_dict_ref = Some((shared_dict.as_slice(), shared_cdict.as_ref()));
+
     let mut out = Vec::with_capacity(ranges.len());
     for (idx, &(s, e)) in ranges.iter().enumerate() {
         let seg_name = format!("seg_{}", first_seg_id + idx as u64);
@@ -623,6 +666,8 @@ pub fn build_segments_from_jsonl(
             &root_dir.join(&seg_name),
             schema,
             num_threads,
+            Some((&pool, threads)),
+            shared_dict_ref,
         )?;
         out.push((seg_name, meta));
         trim_allocator();
@@ -636,28 +681,45 @@ fn build_segment_from_jsonl_slice(
     index_dir: &Path,
     schema: &IndexSchema,
     num_threads: usize,
+    shared_pool: Option<(&rayon::ThreadPool, usize)>,
+    shared_dict: Option<(&[u8], Option<&EncoderDictionary<'static>>)>,
 ) -> io::Result<SegmentMeta> {
     fs::create_dir_all(index_dir)?;
-    // Scale worker pool to input byte size so small builds do not spawn full thread/Zstd pools.
-    let threads = (data.len() / (256 * 1024)).clamp(1, num_threads.max(1));
-    let pool =
-        rayon::ThreadPoolBuilder::new().num_threads(threads).build().map_err(io::Error::other)?;
+    let owned_pool = if shared_pool.is_none() {
+        let t = (data.len() / (256 * 1024)).clamp(1, num_threads.max(1));
+        Some((rayon::ThreadPoolBuilder::new().num_threads(t).build().map_err(io::Error::other)?, t))
+    } else {
+        None
+    };
+    let (pool, threads) = if let Some((p, t)) = shared_pool {
+        (p, t)
+    } else {
+        let (p, t) = owned_pool.as_ref().unwrap();
+        (p, *t)
+    };
 
-    // Overlap Zstd dictionary training with Pass-1 sort-key extraction in parallel.
+    // Overlap Zstd dictionary training with Pass-1 sort-key extraction in parallel when not shared.
     let block_size = schema.normalized_docstore_block_size();
     let raw_slices = split_aligned_byte_ranges_count(data, threads, 1);
-    let (zstd_dict, per_slice_keys): (Vec<u8>, Vec<io::Result<Vec<SortLineKey>>>) =
-        pool.install(|| {
-            rayon::join(
-                || train_docstore_dict_from_jsonl(data, block_size),
-                || {
-                    raw_slices
-                        .par_iter()
-                        .map(|&(s, e)| extract_sort_keys_slice(data, s, e))
-                        .collect()
-                },
-            )
-        });
+    let (owned_dict, per_slice_keys): (Vec<u8>, Vec<io::Result<Vec<SortLineKey>>>) =
+        if shared_dict.is_some() {
+            let keys = pool.install(|| {
+                raw_slices.par_iter().map(|&(s, e)| extract_sort_keys_slice(data, s, e)).collect()
+            });
+            (Vec::new(), keys)
+        } else {
+            pool.install(|| {
+                rayon::join(
+                    || train_docstore_dict_from_jsonl(data, block_size),
+                    || {
+                        raw_slices
+                            .par_iter()
+                            .map(|&(s, e)| extract_sort_keys_slice(data, s, e))
+                            .collect()
+                    },
+                )
+            })
+        };
 
     // Propagate every parse error BEFORE checking emptiness so malformed JSONL never builds empty.
     let mut validated: Vec<Vec<SortLineKey>> = Vec::with_capacity(per_slice_keys.len());
@@ -671,9 +733,17 @@ fn build_segment_from_jsonl_slice(
         return build_empty_segment(index_dir, schema);
     }
 
-    fs::write(index_dir.join("docstore.dict"), &zstd_dict)?;
-    let docstore_cdict =
-        (!zstd_dict.is_empty()).then(|| EncoderDictionary::copy(&zstd_dict, COLD_ZSTD_LEVEL));
+    let owned_cdict = if shared_dict.is_none() && !owned_dict.is_empty() {
+        Some(EncoderDictionary::copy(&owned_dict, COLD_ZSTD_LEVEL))
+    } else {
+        None
+    };
+    let (dict_bytes, docstore_cdict): (&[u8], Option<&EncoderDictionary<'static>>) =
+        match shared_dict {
+            Some((db, cd)) => (db, cd),
+            None => (&owned_dict, owned_cdict.as_ref()),
+        };
+    fs::write(index_dir.join("docstore.dict"), dict_bytes)?;
 
     let mut all_keys: Vec<SortLineKey> = Vec::with_capacity(total_k);
     for v in validated {
@@ -687,7 +757,7 @@ fn build_segment_from_jsonl_slice(
         key_chunks
             .par_iter()
             .map(|&(ks, ke)| {
-                process_chunk_sorted_lines(data, &all_keys[ks..ke], schema, docstore_cdict.as_ref())
+                process_chunk_sorted_lines(data, &all_keys[ks..ke], schema, docstore_cdict)
             })
             .collect()
     });
@@ -695,7 +765,7 @@ fn build_segment_from_jsonl_slice(
     for res in chunk_results {
         chunks.push(res?);
     }
-    finalize_chunks_to_segment(&pool, threads, chunks, docstore_cdict.as_ref(), index_dir, schema)
+    finalize_chunks_to_segment(pool, threads, chunks, docstore_cdict, index_dir, schema)
 }
 
 fn merge_filter_map<K: Eq + Hash + Clone>(
@@ -1189,42 +1259,6 @@ pub fn compact_segments_into_waves(
     Ok(emitted)
 }
 
-pub fn compact_segments_and_l0(
-    segments: &[Arc<MmapSegment>],
-    tombstones: &[SegmentTombstones],
-    l0_docs: &[DocInput],
-    out_dir: &Path,
-    schema: &IndexSchema,
-    num_threads: usize,
-) -> io::Result<SegmentMeta> {
-    let est_total: usize = segments
-        .iter()
-        .enumerate()
-        .map(|(i, s)| {
-            let dead = tombstones.get(i).map_or(0, |ts| ts.len() as usize);
-            (s.meta.doc_count as usize).saturating_sub(dead)
-        })
-        .sum::<usize>()
-        + l0_docs.len();
-    let decode_pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(num_threads.clamp(1, 16))
-        .build()
-        .map_err(io::Error::other)?;
-    let mut merged = Vec::with_capacity(est_total);
-    for (seg_idx, seg) in segments.iter().enumerate() {
-        let dead = tombstones.get(seg_idx);
-        let total_blks = seg.docstore_blocks.len();
-        let mut b = 0usize;
-        while b < total_blks {
-            let end_b = (b + 256).min(total_blks);
-            merged.extend(decode_live_block_batch(&decode_pool, seg, dead, b, end_b)?);
-            b = end_b;
-        }
-    }
-    merged.extend(l0_docs.iter().cloned());
-    build_segment_from_docs(&merged, out_dir, schema, num_threads)
-}
-
 #[expect(clippy::too_many_arguments, reason = "unified sharded encoder pipeline")]
 fn encode_final_sharded(
     threads: usize,
@@ -1649,6 +1683,25 @@ fn split_aligned_byte_ranges(
     if total == 0 {
         return Vec::new();
     }
+    if align_lines <= 1 {
+        // O(waves) newline-aligned jump — avoids a serial full-file byte scan on multi-GB inputs.
+        let mut ranges = Vec::with_capacity(total / target_bytes.max(1) + 1);
+        let mut start = 0usize;
+        while start < total {
+            let target = start.saturating_add(target_bytes);
+            if target >= total {
+                ranges.push((start, total));
+                break;
+            }
+            let end = match data[target..].iter().position(|&b| b == b'\n') {
+                Some(off) => target + off + 1,
+                None => total,
+            };
+            ranges.push((start, end));
+            start = end;
+        }
+        return ranges;
+    }
     let mut ranges = Vec::new();
     let mut start = 0usize;
     let mut pos = 0usize;
@@ -1972,185 +2025,6 @@ fn partition_count(total: usize, threads: usize, align: usize) -> Vec<(usize, us
     out
 }
 
-#[inline]
-fn fast_parse_json_str<'a>(line: &'a [u8], i: &mut usize) -> Option<Cow<'a, str>> {
-    if *i >= line.len() {
-        return None;
-    }
-    if line[*i..].starts_with(b"null") {
-        *i += 4;
-        return Some(Cow::Borrowed(""));
-    }
-    if line[*i] != b'"' {
-        return None;
-    }
-    *i += 1;
-    let start = *i;
-    while *i < line.len() {
-        let b = line[*i];
-        if b == b'"' {
-            let s = std::str::from_utf8(&line[start..*i]).ok()?;
-            *i += 1;
-            return Some(Cow::Borrowed(s));
-        }
-        if b == b'\\' || b < 0x20 {
-            return None;
-        }
-        *i += 1;
-    }
-    None
-}
-
-/// Fast zero-copy JSONL parser for flat unescaped `DocInputBorrowed` objects (skips `serde_json`
-/// state-machine overhead on ~95%+ of flat JSONL records; bails cleanly to `serde_json` on any
-/// escape sequence, nested value, or syntax edge case).
-#[inline]
-fn fast_parse_doc_line(line: &[u8]) -> Option<DocInputBorrowed<'_>> {
-    let n = line.len();
-    let mut i = 0usize;
-    while i < n && line[i].is_ascii_whitespace() {
-        i += 1;
-    }
-    if i >= n || line[i] != b'{' {
-        return None;
-    }
-    i += 1;
-    let mut id: Option<u64> = None;
-    let mut tenant_id = 0u32;
-    let mut category: Cow<'_, str> = Cow::Borrowed("");
-    let mut status: Cow<'_, str> = Cow::Borrowed("");
-    let mut year = 0u32;
-    let mut code: Cow<'_, str> = Cow::Borrowed("");
-    let mut title: Cow<'_, str> = Cow::Borrowed("");
-    let mut body: Cow<'_, str> = Cow::Borrowed("");
-    let mut first_field = true;
-
-    while i < n {
-        while i < n && line[i].is_ascii_whitespace() {
-            i += 1;
-        }
-        if i >= n {
-            return None;
-        }
-        if line[i] == b'}' {
-            i += 1;
-            while i < n && line[i].is_ascii_whitespace() {
-                i += 1;
-            }
-            if i != n {
-                return None;
-            }
-            return Some(DocInputBorrowed {
-                id: id?,
-                tenant_id,
-                category,
-                status,
-                year,
-                code,
-                title,
-                body,
-            });
-        }
-        if !first_field {
-            if line[i] != b',' {
-                return None;
-            }
-            i += 1;
-            while i < n && line[i].is_ascii_whitespace() {
-                i += 1;
-            }
-            if i >= n {
-                return None;
-            }
-        }
-        first_field = false;
-        if line[i] != b'"' {
-            return None;
-        }
-        i += 1;
-        let ks = i;
-        while i < n && line[i] != b'"' {
-            if line[i] == b'\\' {
-                return None;
-            }
-            i += 1;
-        }
-        if i >= n {
-            return None;
-        }
-        let key = &line[ks..i];
-        i += 1;
-        while i < n && line[i].is_ascii_whitespace() {
-            i += 1;
-        }
-        if i >= n || line[i] != b':' {
-            return None;
-        }
-        i += 1;
-        while i < n && line[i].is_ascii_whitespace() {
-            i += 1;
-        }
-        if i >= n {
-            return None;
-        }
-        match key {
-            b"id" => {
-                let mut v = 0u64;
-                let ds = i;
-                while i < n && line[i].is_ascii_digit() {
-                    v = v.checked_mul(10)?.checked_add(u64::from(line[i] - b'0'))?;
-                    i += 1;
-                }
-                if i == ds {
-                    return None;
-                }
-                id = Some(v);
-            }
-            b"tenant_id" => {
-                if line[i..].starts_with(b"null") {
-                    i += 4;
-                    tenant_id = 0;
-                } else {
-                    let mut v = 0u32;
-                    let ds = i;
-                    while i < n && line[i].is_ascii_digit() {
-                        v = v.checked_mul(10)?.checked_add(u32::from(line[i] - b'0'))?;
-                        i += 1;
-                    }
-                    if i == ds {
-                        return None;
-                    }
-                    tenant_id = v;
-                }
-            }
-            b"year" => {
-                if line[i..].starts_with(b"null") {
-                    i += 4;
-                    year = 0;
-                } else {
-                    let mut v = 0u32;
-                    let ds = i;
-                    while i < n && line[i].is_ascii_digit() {
-                        v = v.checked_mul(10)?.checked_add(u32::from(line[i] - b'0'))?;
-                        i += 1;
-                    }
-                    if i == ds {
-                        return None;
-                    }
-                    year = v;
-                }
-            }
-            b"category" => category = fast_parse_json_str(line, &mut i)?,
-            b"status" => status = fast_parse_json_str(line, &mut i)?,
-            b"code" => code = fast_parse_json_str(line, &mut i)?,
-            b"title" => title = fast_parse_json_str(line, &mut i)?,
-            b"body" => body = fast_parse_json_str(line, &mut i)?,
-            _ => return None,
-        }
-    }
-    None
-}
-
 fn process_chunk_sorted_lines(
     data: &[u8],
     keys: &[SortLineKey],
@@ -2161,18 +2035,14 @@ fn process_chunk_sorted_lines(
         keys.len(),
         keys.iter().map(|k| {
             let line = &data[k.start..k.end];
-            if let Some(doc) = fast_parse_doc_line(line) {
-                Ok(doc)
-            } else {
-                serde_json::from_slice::<DocInputBorrowed<'_>>(line).map_err(|e| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        format!(
-                            "invalid JSONL document (expected numeric `id` and string fields): {e}"
-                        ),
-                    )
-                })
-            }
+            serde_json::from_slice::<DocInputBorrowed<'_>>(line).map_err(|e| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "invalid JSONL document (expected numeric `id` and string fields): {e}"
+                    ),
+                )
+            })
         }),
         schema,
         docstore_cdict,
@@ -2838,8 +2708,9 @@ fn read_roaring_binary(
     Ok((tenants, statuses, categories, years))
 }
 
-struct FilterFifoCache {
-    entries: Vec<(FilterSpec, CachedFilter, usize)>,
+struct FilterMapCache {
+    map: FxHashMap<FilterSpec, (CachedFilter, usize)>,
+    order: VecDeque<FilterSpec>,
     total_bytes: usize,
 }
 
@@ -2869,7 +2740,7 @@ pub struct MmapSegment {
     pub years: FxHashMap<u32, RoaringBitmap>,
     pub docstore_blocks: DocstoreIndex,
     pub docstore_ddict: Option<DecoderDictionary<'static>>,
-    filter_cache: Mutex<FilterFifoCache>,
+    filter_cache: RwLock<FilterMapCache>,
 }
 
 impl fmt::Debug for MmapSegment {
@@ -2965,18 +2836,18 @@ impl MmapSegment {
             years,
             docstore_blocks,
             docstore_ddict,
-            filter_cache: Mutex::new(FilterFifoCache {
-                entries: Vec::with_capacity(FILTER_CACHE_CAP),
+            filter_cache: RwLock::new(FilterMapCache {
+                map: FxHashMap::default(),
+                order: VecDeque::with_capacity(FILTER_CACHE_CAP),
                 total_bytes: 0,
             }),
         })
     }
 
-    /// Looks up a previously resolved filter in this segment's bounded FIFO cache.
+    /// Looks up a previously resolved filter in this segment's O(1) read-shared bounded cache.
     #[inline]
     pub fn get_cached_filter(&self, filter: &FilterSpec) -> Option<CachedFilter> {
-        let guard = self.filter_cache.lock();
-        guard.entries.iter().find(|(k, _, _)| k == filter).map(|(_, v, _)| v.clone())
+        self.filter_cache.read().map.get(filter).map(|(v, _)| v.clone())
     }
 
     /// Inserts a resolved filter into this segment's entry- and byte-bounded FIFO cache.
@@ -2988,19 +2859,23 @@ impl MmapSegment {
         if approx_bytes > FILTER_CACHE_MAX_BYTES {
             return;
         }
-        let mut guard = self.filter_cache.lock();
-        if guard.entries.iter().any(|(k, _, _)| k == &filter) {
+        let mut guard = self.filter_cache.write();
+        if guard.map.contains_key(&filter) {
             return;
         }
-        while !guard.entries.is_empty()
-            && (guard.entries.len() >= FILTER_CACHE_CAP
+        while !guard.order.is_empty()
+            && (guard.map.len() >= FILTER_CACHE_CAP
                 || guard.total_bytes + approx_bytes > FILTER_CACHE_MAX_BYTES)
         {
-            let (_, _, evicted) = guard.entries.remove(0);
-            guard.total_bytes = guard.total_bytes.saturating_sub(evicted);
+            if let Some(old_key) = guard.order.pop_front() {
+                if let Some((_, evicted)) = guard.map.remove(&old_key) {
+                    guard.total_bytes = guard.total_bytes.saturating_sub(evicted);
+                }
+            }
         }
         guard.total_bytes += approx_bytes;
-        guard.entries.push((filter, entry, approx_bytes));
+        guard.order.push_back(filter.clone());
+        guard.map.insert(filter, (entry, approx_bytes));
     }
 
     #[inline]

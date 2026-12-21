@@ -244,6 +244,7 @@ fn ascii_char_mask(bytes: &[u8]) -> u64 {
 /// Bounded Optimal String Alignment (Damerau-Levenshtein) distance with O(L) dist-1 fast path.
 #[inline]
 pub fn damerau_levenshtein_bounded(a: &str, b: &str, max_dist: u8) -> Option<u8> {
+    let max_dist = max_dist.min(2);
     let ab = a.as_bytes();
     let bb = b.as_bytes();
     let alen = ab.len();
@@ -400,14 +401,6 @@ fn for_each_token_span(text: &str, mut cb: impl FnMut(usize, usize, usize) -> bo
 
 /// Zero-stemming, zero-allocation direct snippet highlighter when the exact body token position
 /// is already known from positional phrase matching.
-pub fn highlight_snippet_at_pos(
-    body: &str,
-    start_tok_pos: u32,
-    phrase_len: usize,
-) -> Option<String> {
-    highlight_snippet_at_pos_opts(body, start_tok_pos, phrase_len, SnippetOpts::default())
-}
-
 pub fn highlight_snippet_at_pos_opts(
     body: &str,
     start_tok_pos: u32,
@@ -439,15 +432,6 @@ pub fn highlight_snippet_at_pos_opts(
 
 /// Streaming highlighter returning `Some(window)` when at least one query stem or phrase matches
 /// `text`, or `None` when `text` contains no match (allowing callers to fall back to `title`/`code`).
-pub fn highlight_snippet_opt(
-    text: &str,
-    query_stems: &[String],
-    is_phrase: bool,
-    mode: StemmerMode,
-) -> Option<String> {
-    highlight_snippet_opts(text, query_stems, is_phrase, mode, SnippetOpts::default())
-}
-
 pub fn highlight_snippet_opts(
     text: &str,
     query_stems: &[String],
@@ -521,14 +505,6 @@ pub fn highlight_snippet_opts(
 
 /// Fast exact-phrase-only highlighter with first-byte ASCII pre-filtering (skips ~95% of tokens
 /// without lowercasing or stemming). Returns `None` when the exact phrase does not occur in `text`.
-pub fn highlight_phrase_exact_opt(
-    text: &str,
-    query_stems: &[String],
-    mode: StemmerMode,
-) -> Option<String> {
-    highlight_phrase_exact_opts(text, query_stems, mode, SnippetOpts::default())
-}
-
 pub fn highlight_phrase_exact_opts(
     text: &str,
     query_stems: &[String],

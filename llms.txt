@@ -130,7 +130,7 @@ talonsearch-pg-cdc --url "$DATABASE_URL" --slot talon_slot --publication talon_p
 - Snippets (`highlight_body: true`) wrap matches in unescaped `<mark>...</mark>` by default (customizable via `highlight_pre`, `highlight_post`, `snippet_chars`; falls back to `title`/`code` when `body` has no match); sanitize or escape before inserting as raw HTML.
 - `POST /indexes/:name` with `jsonl_path` requires starting `talonsearchd` with `--allow-local-import`; recreating an existing index returns `409 Conflict`.
 - Unknown filter keys, unknown POST search keys, and unknown GET query parameters return `400 Bad Request` (fail-closed) instead of silently running unfiltered.
-- `highlight_body` applies to `terms` and `phrase` queries only; `infix` and `fuzzy` return hits without snippets.
+- `highlight_body` applies to `terms` and `phrase` queries only; `prefix`, `infix`, `fuzzy`, and `match_all` return hits without snippets.
 - Contiguous-range ACL pushdown depends on the segment clustering prefix `(tenant_id, status, year DESC, id)`; filters off that prefix automatically use cached Roaring bitmaps with conjunction pushdown.
 - PostgreSQL CDC requires `wal_level = logical`, `CREATE PUBLICATION`, `REPLICATION` role, and unsigned integer PKs (`u64`); `--backfill` requires `--create-slot` on a fresh index; `--sslmode require` verifies certificates via `rustls` (use `--sslrootcert` or `--sslmode no-verify` for self-signed certs). Run `talonsearchd --read-only-live` or `openReadOnlyLive` to read a CDC-owned index.
 

@@ -39,7 +39,7 @@ needless_pass_by_value = "allow"
 [profile.release]
 # Never set `panic = "abort"`: talonsearch-ffi uses `catch_unwind` across C-ABI and Node-API boundaries.
 opt-level = 3
-lto = "thin"
+lto = "fat"
 codegen-units = 1
 debug = false
 strip = true

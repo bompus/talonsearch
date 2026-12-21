@@ -397,7 +397,7 @@ func (idx *NativeIndex) Search(query string, opts *SearchOptions) (*SearchRespon
 		prox = *o.EnableProximityBoost
 	}
 
-	hasExtendedFilter := o.Filter != nil && (len(o.Filter.TenantIDs) > 0 || len(o.Filter.Statuses) > 0 || len(o.Filter.ExcludeStatuses) > 0 || len(o.Filter.Categories) > 0 || len(o.Filter.ExcludeCategories) > 0)
+	hasExtendedFilter := o.Filter != nil && (o.Filter.TenantIDs != nil || o.Filter.Statuses != nil || o.Filter.ExcludeStatuses != nil || o.Filter.Categories != nil || o.Filter.ExcludeCategories != nil)
 	hasExtendedOpts := o.Explain || o.FieldWeights != nil || (o.SortBy != "" && o.SortBy != "relevance") || len(o.ExcludeTerms) > 0 || o.HighlightPre != "" || o.HighlightPost != "" || o.SnippetChars > 0 || hasExtendedFilter
 	if lim <= fastMaxLimit && off == 0 && !o.NeedFacets && !o.HighlightBody && !o.IncludeDocs && !hasExtendedOpts {
 		idx.mu.RLock()

@@ -291,6 +291,10 @@ class TalonNativeIndex:
             year_max = _validate_u32("year_max", flt["year_max"]) if has_year_max else 0
             st = flt.get("status")
             cat = flt.get("category")
+            if st is not None and not isinstance(st, str):
+                raise TypeError("filter.status must be a string")
+            if cat is not None and not isinstance(cat, str):
+                raise TypeError("filter.category must be a string")
             n = self._lib.talon_search_fast(
                 h,
                 query.encode("utf-8"),

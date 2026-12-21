@@ -120,6 +120,14 @@ func TestClientTCPAndUnixSocket(t *testing.T) {
 		t.Fatalf("UDS Search unexpected: %+v err=%v", res, err)
 	}
 
+	// Fail-closed ACL: non-nil empty TenantIDs slice must serialize as [] and return 0 hits.
+	emptyRes, err := uds.Search(ctx, "articles", "family", &SearchOptions{
+		Filter: &FilterSpec{TenantIDs: []uint32{}},
+	})
+	if err != nil || len(emptyRes.Hits) != 0 || emptyRes.TotalHits != 0 {
+		t.Fatalf("empty TenantIDs slice must fail closed with 0 hits, got %+v err=%v", emptyRes, err)
+	}
+
 	ms, err := uds.MultiSearch(ctx, "articles", []MultiSearchItem{
 		{Q: "family", SearchOptions: SearchOptions{IncludeDocs: true}},
 		{Q: "overtime", SearchOptions: SearchOptions{Limit: 5}},

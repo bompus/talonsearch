@@ -1,0 +1,431 @@
+use super::cursor::{
+    drain_heap_sorted, max_noncompetitive_q6_with, push_top_k, CursorBuf, PosScratchPool,
+    ScoredDoc, ScoredMeta, POS_SCRATCH,
+};
+use super::filter::{doc_passes_filter, filter_doc_bounds, select_sorted_docs};
+use super::scorers::TitlePass1Outcome;
+use crate::codec::{bm25f_score_from_qtf, DecodedPosBlock};
+use crate::doc::SortBy;
+use crate::memtable::{has_pair_at_delta, match_exact_phrase, match_phrase_with_slop};
+use crate::segment::{MmapSegment, SegmentTombstones};
+use bitpacking::BitPacker4x;
+use roaring::RoaringBitmap;
+use rustc_hash::FxHashMap;
+use std::collections::BinaryHeap;
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal phrase scorer with ACL pushdown and facets"
+)]
+pub(super) fn search_l1_phrase_scored(
+    seg: &MmapSegment,
+    bp: BitPacker4x,
+    stems: &[String],
+    slop: u32,
+    sort_by: SortBy,
+    global_idfs: Option<&[f32]>,
+    filter_bm: Option<&RoaringBitmap>,
+    filter_range: Option<(u32, u32)>,
+    tombstones: &SegmentTombstones,
+    limit: usize,
+    initial_threshold: f32,
+    need_exact_total: bool,
+    facet_bm_out: Option<&mut Option<RoaringBitmap>>,
+) -> (Vec<ScoredDoc>, u64) {
+    let mut metas = Vec::with_capacity(stems.len());
+    for (i, st) in stems.iter().enumerate() {
+        match seg.dict.lookup_term(st) {
+            Some((tid, m)) => {
+                let sm = match global_idfs {
+                    Some(gidfs) => ScoredMeta::with_global_idf(tid, m, gidfs[i]),
+                    None => ScoredMeta::local(tid, m, seg.meta.doc_count),
+                };
+                metas.push(sm);
+            }
+            None => return (Vec::new(), 0),
+        }
+    }
+
+    let custom_sort = sort_by != SortBy::Relevance;
+    let need_all_matches = need_exact_total || facet_bm_out.is_some() || custom_sort;
+    let non_title_max: f32 = metas.iter().map(|sm| sm.max_score).sum();
+    let max_possible_score: f32 = non_title_max * 2.5;
+    let seeded = !need_all_matches && initial_threshold > 0.0;
+    if seeded && max_possible_score <= initial_threshold {
+        return (Vec::new(), 0);
+    }
+
+    let mut df_order_arr = [0usize; 16];
+    let mut df_order_heap: Vec<usize>;
+    let df_order: &mut [usize] = if metas.len() <= 16 {
+        for (i, slot) in df_order_arr.iter_mut().enumerate().take(metas.len()) {
+            *slot = i;
+        }
+        &mut df_order_arr[..metas.len()]
+    } else {
+        df_order_heap = (0..metas.len()).collect();
+        &mut df_order_heap
+    };
+    df_order.sort_unstable_by_key(|&i| metas[i].meta.df);
+
+    let bounds = filter_doc_bounds(filter_bm, filter_range);
+    let hi_bound = bounds.map_or(u32::MAX, |(_, hi)| hi);
+
+    let mut pos_caches_heap: Vec<DecodedPosBlock> = Vec::new();
+    let mut pos_scratch_heap: Vec<Vec<u32>> = Vec::new();
+    if stems.len() > 4 {
+        pos_caches_heap = (0..stems.len()).map(|_| DecodedPosBlock::default()).collect();
+        pos_scratch_heap = (0..stems.len()).map(|_| Vec::with_capacity(8)).collect();
+    }
+
+    let mut heap: BinaryHeap<ScoredDoc> = BinaryHeap::with_capacity(limit + 1);
+    let mut threshold = if seeded { initial_threshold } else { 0.0f32 };
+    let mut total_hits = 0u64;
+    let has_tombstones = !tombstones.is_empty();
+    let mut facet_acc = (facet_bm_out.is_some() || custom_sort).then(RoaringBitmap::new);
+    let mut custom_scores: FxHashMap<u32, f32> = FxHashMap::default();
+
+    let mut run_phrase_pass = |title_only: bool,
+                               skip_all_title: bool,
+                               pos_caches: &mut [DecodedPosBlock],
+                               pos_scratch: &mut [Vec<u32>]|
+     -> TitlePass1Outcome {
+        let mut title_metas_vec: Vec<ScoredMeta> = Vec::new();
+        let (postings_ref, positions_ref, active_metas): (&[u8], &[u8], &[ScoredMeta]) =
+            if title_only {
+                title_metas_vec.reserve(metas.len());
+                for sm in &metas {
+                    let Some(tm) = seg.resolve_title_meta(sm.tid, sm.meta) else {
+                        return TitlePass1Outcome::RunPass2SkipTitle;
+                    };
+                    title_metas_vec.push(ScoredMeta::with_global_idf(sm.tid, tm, sm.term_idf));
+                }
+                (&seg.title_postings_mmap, &seg.title_positions_mmap, &title_metas_vec)
+            } else {
+                (&seg.postings_mmap, &seg.positions_mmap, &metas)
+            };
+
+        let mut pass_order_arr = [0usize; 16];
+        let mut pass_order_heap: Vec<usize>;
+        let pass_order: &[usize] = if title_only {
+            let slice: &mut [usize] = if active_metas.len() <= 16 {
+                for (i, slot) in pass_order_arr.iter_mut().enumerate().take(active_metas.len()) {
+                    *slot = i;
+                }
+                &mut pass_order_arr[..active_metas.len()]
+            } else {
+                pass_order_heap = (0..active_metas.len()).collect();
+                &mut pass_order_heap
+            };
+            slice.sort_unstable_by_key(|&i| active_metas[i].meta.df);
+            slice
+        } else {
+            &df_order[..]
+        };
+        let pass_rarest = pass_order[0];
+
+        let mut cursor_buf = CursorBuf::from_metas(postings_ref, active_metas, bounds, bp);
+        let cursors = cursor_buf.as_mut_slice();
+        if cursors.iter().any(|c| c.exhausted || c.current_doc() > hi_bound) {
+            return TitlePass1Outcome::RunPass2SkipTitle;
+        }
+        let mut checked_block_end = 0u32;
+        let mut has_checked_block = false;
+        let pass_sum_max: f32 = active_metas.iter().map(|sm| sm.max_score).sum();
+        let pass_max_score = if skip_all_title {
+            non_title_max
+        } else if title_only {
+            pass_sum_max * 2.5
+        } else {
+            max_possible_score
+        };
+        let mut min_q_terms = [0u8; 16];
+        if title_only && seeded {
+            for (ti, c) in cursors.iter().enumerate().take(16) {
+                let other_max = pass_sum_max - c.term_max_score;
+                min_q_terms[ti] =
+                    max_noncompetitive_q6_with(c.term_idf, threshold, |s| (s + other_max) * 2.5);
+            }
+        }
+        let mut had_title_nonmatch = false;
+
+        'outer: loop {
+            let has_cutoff = seeded || heap.len() == limit;
+            if !need_all_matches && has_cutoff && threshold >= pass_max_score {
+                break;
+            }
+            let mut target = if title_only {
+                let mq = if pass_rarest < 16 { min_q_terms[pass_rarest] } else { 0 };
+                cursors[pass_rarest].advance_to_next_title_doc(bp, mq)
+            } else {
+                cursors[pass_rarest].current_doc()
+            };
+            if target == u32::MAX || target > hi_bound {
+                break;
+            }
+            if let Some(fbm) = filter_bm {
+                if !fbm.contains(target) {
+                    match fbm.range(target..=hi_bound).next() {
+                        Some(next_f) => {
+                            cursors[pass_rarest].advance_to(bp, next_f);
+                            continue;
+                        }
+                        None => break,
+                    }
+                }
+            }
+
+            if !need_all_matches && has_cutoff && (!has_checked_block || target > checked_block_end)
+            {
+                let mut max_first = target;
+                let mut min_end = u32::MAX;
+                let mut max_sum = 0.0f32;
+                let mut all_have_title = !skip_all_title;
+                for c in cursors.iter_mut() {
+                    let Some((fdoc, ldoc, bmax, has_title)) = c.shallow_seek_block_phrase(target)
+                    else {
+                        break 'outer;
+                    };
+                    if fdoc > max_first {
+                        max_first = fdoc;
+                    }
+                    if ldoc < min_end {
+                        min_end = ldoc;
+                    }
+                    max_sum += bmax;
+                    all_have_title &= has_title;
+                }
+                if max_first > hi_bound {
+                    break;
+                }
+                if max_first > target {
+                    cursors[pass_rarest].advance_to(bp, max_first);
+                    continue;
+                }
+                let block_upper = if title_only && !all_have_title {
+                    0.0
+                } else if all_have_title {
+                    max_sum * 2.5
+                } else {
+                    max_sum
+                };
+                if block_upper <= threshold {
+                    if cursors[pass_rarest]
+                        .shallow_seek_block_phrase(min_end.saturating_add(1))
+                        .is_none()
+                    {
+                        break;
+                    }
+                    if cursors[pass_rarest].current_doc() <= min_end {
+                        cursors[pass_rarest].advance_to(bp, min_end.saturating_add(1));
+                    }
+                    has_checked_block = false;
+                    continue;
+                }
+                checked_block_end = min_end;
+                has_checked_block = true;
+            }
+
+            let mut aligned = true;
+            for &i in &pass_order[1..] {
+                let mut d = cursors[i].advance_to(bp, target);
+                if d == u32::MAX || d > hi_bound {
+                    break 'outer;
+                }
+                if title_only {
+                    let mq = if i < 16 { min_q_terms[i] } else { 0 };
+                    if cursors[i].hdr.max_qtf <= mq {
+                        if !cursors[i].advance_to_title_block(mq) {
+                            break 'outer;
+                        }
+                        d = cursors[i].current_doc();
+                        if d == u32::MAX || d > hi_bound {
+                            break 'outer;
+                        }
+                    }
+                }
+                if d > target {
+                    target = d;
+                    aligned = false;
+                    break;
+                }
+            }
+            if !aligned {
+                cursors[pass_rarest].advance_to(bp, target);
+                continue;
+            }
+
+            if doc_passes_filter(target, filter_bm, filter_range, has_tombstones, tombstones) {
+                let mut score = 0.0f32;
+                let mut all_in_title = true;
+                for c in cursors.iter_mut() {
+                    let qtf = c.current_packed_tf(bp);
+                    if (qtf & 2) == 0 {
+                        all_in_title = false;
+                        if title_only {
+                            break;
+                        }
+                    }
+                    score += bm25f_score_from_qtf(c.term_idf, qtf);
+                }
+                let eligible =
+                    if title_only { all_in_title } else { !(skip_all_title && all_in_title) };
+                if eligible {
+                    let doc_upper = if all_in_title { score * 2.5 } else { score };
+                    let competitive = need_all_matches || !has_cutoff || doc_upper > threshold;
+
+                    if competitive {
+                        let mut pair_ok = true;
+                        if slop == 0 && pass_order.len() >= 3 {
+                            let a = pass_order[0];
+                            let b = pass_order[1];
+                            cursors[a].current_positions(
+                                bp,
+                                positions_ref,
+                                &mut pos_caches[a],
+                                &mut pos_scratch[a],
+                            );
+                            cursors[b].current_positions(
+                                bp,
+                                positions_ref,
+                                &mut pos_caches[b],
+                                &mut pos_scratch[b],
+                            );
+                            let delta = (b as i32) - (a as i32);
+                            pair_ok = has_pair_at_delta(&pos_scratch[a], &pos_scratch[b], delta);
+                            if pair_ok {
+                                for &k in &pass_order[2..] {
+                                    cursors[k].current_positions(
+                                        bp,
+                                        positions_ref,
+                                        &mut pos_caches[k],
+                                        &mut pos_scratch[k],
+                                    );
+                                }
+                            }
+                        } else {
+                            for &k in pass_order {
+                                cursors[k].current_positions(
+                                    bp,
+                                    positions_ref,
+                                    &mut pos_caches[k],
+                                    &mut pos_scratch[k],
+                                );
+                            }
+                        }
+
+                        if pair_ok {
+                            let matched = if stems.len() <= 16 {
+                                let mut slices = [&[][..]; 16];
+                                for i in 0..stems.len() {
+                                    slices[i] = pos_scratch[i].as_slice();
+                                }
+                                if slop == 0 {
+                                    match_exact_phrase(&slices[..stems.len()])
+                                } else {
+                                    match_phrase_with_slop(&slices[..stems.len()], slop)
+                                }
+                            } else {
+                                let slices: Vec<&[u32]> =
+                                    pos_scratch[..stems.len()].iter().map(Vec::as_slice).collect();
+                                if slop == 0 {
+                                    match_exact_phrase(&slices)
+                                } else {
+                                    match_phrase_with_slop(&slices, slop)
+                                }
+                            };
+                            if let Some((in_title, first_body_pos)) = matched {
+                                total_hits += 1;
+                                if let Some(ref mut acc) = facet_acc {
+                                    acc.insert(target);
+                                }
+                                let final_score = if in_title { score * 2.5 } else { score };
+                                if custom_sort {
+                                    custom_scores.insert(target, final_score);
+                                } else {
+                                    let prev_thr = threshold;
+                                    let prev_full = heap.len() == limit;
+                                    push_top_k(
+                                        &mut heap,
+                                        &mut threshold,
+                                        limit,
+                                        target,
+                                        final_score,
+                                        first_body_pos,
+                                        true,
+                                    );
+                                    if title_only
+                                        && ((!prev_full && heap.len() == limit)
+                                            || threshold.to_bits() != prev_thr.to_bits())
+                                    {
+                                        for (ti, c) in cursors.iter().enumerate().take(16) {
+                                            let other_max = pass_sum_max - c.term_max_score;
+                                            min_q_terms[ti] = max_noncompetitive_q6_with(
+                                                c.term_idf,
+                                                threshold,
+                                                |s| (s + other_max) * 2.5,
+                                            );
+                                        }
+                                    }
+                                }
+                            } else if title_only {
+                                had_title_nonmatch = true;
+                            }
+                        } else if title_only {
+                            had_title_nonmatch = true;
+                        }
+                    }
+                }
+            }
+
+            cursors[pass_rarest].next_doc(bp);
+        }
+        if (seeded || heap.len() == limit) && threshold > non_title_max {
+            TitlePass1Outcome::ExactDone
+        } else if !had_title_nonmatch {
+            TitlePass1Outcome::RunPass2SkipTitle
+        } else {
+            heap.clear();
+            threshold = if seeded { initial_threshold } else { 0.0 };
+            total_hits = 0;
+            TitlePass1Outcome::RunPass2Full
+        }
+    };
+
+    let mut run_phrase_both = |pos_caches: &mut [DecodedPosBlock], pos_scratch: &mut [Vec<u32>]| {
+        if need_all_matches {
+            let _ = run_phrase_pass(false, false, pos_caches, pos_scratch);
+        } else {
+            match run_phrase_pass(true, false, pos_caches, pos_scratch) {
+                TitlePass1Outcome::ExactDone => {}
+                TitlePass1Outcome::RunPass2SkipTitle => {
+                    let _ = run_phrase_pass(false, true, pos_caches, pos_scratch);
+                }
+                TitlePass1Outcome::RunPass2Full => {
+                    let _ = run_phrase_pass(false, false, pos_caches, pos_scratch);
+                }
+            }
+        }
+    };
+
+    if stems.len() <= 4 {
+        POS_SCRATCH.with(|cell| {
+            let mut pool = cell.borrow_mut();
+            let PosScratchPool { caches, vecs } = &mut *pool;
+            run_phrase_both(&mut caches[..stems.len()], &mut vecs[..stems.len()]);
+        });
+    } else {
+        run_phrase_both(&mut pos_caches_heap, &mut pos_scratch_heap);
+    }
+
+    let out = if custom_sort {
+        let bm = facet_acc.as_ref().unwrap();
+        select_sorted_docs(seg, bm, Some(&custom_scores), sort_by, limit)
+    } else {
+        drain_heap_sorted(heap)
+    };
+    if let (Some(slot), Some(bm)) = (facet_bm_out, facet_acc) {
+        *slot = Some(bm);
+    }
+    (out, total_hits)
+}

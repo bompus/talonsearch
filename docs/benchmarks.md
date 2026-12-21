@@ -10,8 +10,8 @@ Measured on the same frozen 200,000-document JSONL corpus (`127.17 MB`, seed `20
 
 | Engine                           | License       |   Caps    | Build (s) | Index disk (MB) | Steady RSS (MB) |
 | -------------------------------- | ------------- | :-------: | --------: | --------------: | --------------: |
-| **TalonSearch 0.1.0 (Daemon)**   | **MIT**       | **10/10** | **0.254** |       **32.99** |        **36.3** |
-| **TalonSearch 0.1.0 (Embedded)** | **MIT**       | **10/10** | **0.254** |       **32.99** |            52.2 |
+| **TalonSearch 0.1.0 (Daemon)**   | **MIT**       | **10/10** | **0.242** |       **32.99** |        **33.4** |
+| **TalonSearch 0.1.0 (Embedded)** | **MIT**       | **10/10** | **0.242** |       **32.99** |            52.2 |
 | Elasticsearch `9.6.0`            | ELv2/AGPL     |   10/10   |     1.497 |           47.15 |         1,488.0 |
 | ParadeDB `pg_search 0.28.3`      | AGPL-3.0      |   10/10   |     1.648 |           44.49 |           780.0 |
 | Meilisearch `1.60.2`             | MIT           |   9/10    |     2.349 |          348.64 |           723.4 |
@@ -28,16 +28,16 @@ Measured on the same frozen 200,000-document JSONL corpus (`127.17 MB`, seed `20
 
 | Query                                  | Talon (Emb.) | Talon (Daemon) | Elasticsearch |  Solr | `pg_search` | `pg_textsearch` | Manticore RT | Meilisearch | Sphinx | SQLite FTS5 | PG 19 Core | Typesense | PGroonga |
 | -------------------------------------- | -----------: | -------------: | ------------: | ----: | ----------: | --------------: | -----------: | ----------: | -----: | ----------: | ---------: | --------: | -------: |
-| **Q1** Common (`overtime`)             |   **0.0023** |         0.0104 |         2.535 | 2.034 |       0.707 |           0.184 |        0.273 |       0.639 |  1.539 |       5.924 |     15.460 |     5.386 |   16.917 |
-| **Q2** Stem (`nurses`, 41,807 hits)    |   **0.0038** |         0.0104 |         2.301 | 2.368 |       0.906 |           0.284 |        0.307 |       0.722 |  1.998 |      10.228 |     35.285 |     7.176 |   20.391 |
-| **Q3** Boolean OR (`family \| leave`)  |   **0.0160** |         0.0186 |         4.450 | 7.585 |       0.970 |           0.783 |        0.427 |       1.134 | 10.966 |      13.134 |     50.514 |    32.950 |   22.484 |
-| **Q4** Phrase (`"paid family leave"`)  |   **0.0196** |         0.0222 |         2.671 | 3.544 |       1.748 |             N/A |        1.953 |       0.993 | 17.283 |       9.056 |     61.606 |       N/A |   18.166 |
-| **Q5** Infix (`*ueen*`, 488 hits)      |       0.0077 |         0.0128 |         3.139 | 3.944 |       1.415 |           0.053 |        0.187 |         N/A |  0.075 |   **0.003** |      0.053 |     3.096 |    0.684 |
-| **Q6** Rare (`subpoena`, 393 hits)     |   **0.0016** |         0.0086 |         1.135 | 0.504 |       0.203 |           0.031 |        0.184 |       0.725 |  0.080 |       0.111 |      0.199 |     1.856 |    0.323 |
-| **Q7** ACL (`handbook` + 3 filters)    |   **0.0057** |         0.0112 |         2.859 | 1.097 |       1.088 |           1.985 |        0.281 |       1.025 |  2.333 |      22.906 |      2.975 |     9.276 |    4.176 |
-| **Q8** Fuzzy (`reimbursment~1`)        |   **0.0053** |         0.0111 |         1.714 | 0.815 |       0.677 |         146.377 |          N/A |       0.655 |    N/A |         N/A |    149.158 |     7.104 |      N/A |
-| **Q9** Snippet (`"registered nurse"`)  |   **0.0387** |         0.0461 |         3.704 | 4.501 |       0.717 |           1.045 |        1.756 |       2.080 |  9.066 |       8.397 |     42.519 |     8.564 |  117.138 |
-| **Q10** Live freshness (write + query) |   **0.0056** |         0.0388 |         7.560 | 6.991 |       0.885 |           0.297 |        0.385 |      34.304 |  0.170 |       0.187 |      0.265 |     1.319 |    3.549 |
+| **Q1** Common (`overtime`)             |   **0.0022** |         0.0084 |         2.535 | 2.034 |       0.707 |           0.184 |        0.273 |       0.639 |  1.539 |       5.924 |     15.460 |     5.386 |   16.917 |
+| **Q2** Stem (`nurses`, 41,807 hits)    |   **0.0039** |         0.0091 |         2.301 | 2.368 |       0.906 |           0.284 |        0.307 |       0.722 |  1.998 |      10.228 |     35.285 |     7.176 |   20.391 |
+| **Q3** Boolean OR (`family \| leave`)  |   **0.0161** |         0.0185 |         4.450 | 7.585 |       0.970 |           0.783 |        0.427 |       1.134 | 10.966 |      13.134 |     50.514 |    32.950 |   22.484 |
+| **Q4** Phrase (`"paid family leave"`)  |   **0.0199** |         0.0221 |         2.671 | 3.544 |       1.748 |             N/A |        1.953 |       0.993 | 17.283 |       9.056 |     61.606 |       N/A |   18.166 |
+| **Q5** Infix (`*ueen*`, 488 hits)      |       0.0079 |         0.0121 |         3.139 | 3.944 |       1.415 |           0.053 |        0.187 |         N/A |  0.075 |   **0.003** |      0.053 |     3.096 |    0.684 |
+| **Q6** Rare (`subpoena`, 393 hits)     |   **0.0017** |         0.0079 |         1.135 | 0.504 |       0.203 |           0.031 |        0.184 |       0.725 |  0.080 |       0.111 |      0.199 |     1.856 |    0.323 |
+| **Q7** ACL (`handbook` + 3 filters)    |   **0.0053** |         0.0109 |         2.859 | 1.097 |       1.088 |           1.985 |        0.281 |       1.025 |  2.333 |      22.906 |      2.975 |     9.276 |    4.176 |
+| **Q8** Fuzzy (`reimbursment~1`)        |   **0.0053** |         0.0109 |         1.714 | 0.815 |       0.677 |         146.377 |          N/A |       0.655 |    N/A |         N/A |    149.158 |     7.104 |      N/A |
+| **Q9** Snippet (`"registered nurse"`)  |   **0.0387** |         0.0447 |         3.704 | 4.501 |       0.717 |           1.045 |        1.756 |       2.080 |  9.066 |       8.397 |     42.519 |     8.564 |  117.138 |
+| **Q10** Live freshness (write + query) |   **0.0056** |         0.0347 |         7.560 | 6.991 |       0.885 |           0.297 |        0.385 |      34.304 |  0.170 |       0.187 |      0.265 |     1.319 |    3.549 |
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="compare-disk-dark.svg">
@@ -60,20 +60,20 @@ Measured on the same frozen 200,000-document JSONL corpus (`127.17 MB`, seed `20
 
 Measured on deterministic Zipfian corpora (`~650 B/doc`, 12 build threads, `256 MiB` bounded-RAM waves, [bench/results/scaling-10m.json](../bench/results/scaling-10m.json)).
 
-|    Docs |   Raw JSONL |   Segs | Build (s) | Throughput |  Index Disk | Bytes/Doc |   Daemon RSS |   Q1 Common |   Q4 Phrase |  Q3 Bool OR |      Q7 ACL |    Q5 Infix |    `getDoc` |    Q10 Live |
-| ------: | ----------: | -----: | --------: | ---------: | ----------: | --------: | -----------: | ----------: | ----------: | ----------: | ----------: | ----------: | ----------: | ----------: |
-|    200K |    130.3 MB |      1 |      0.44 |     459k/s |     37.9 MB |     199 B |      32.8 MB |      9.8 µs |      3.8 µs |      2.9 µs |      8.8 µs |      2.4 µs |      4.9 µs |      5.9 µs |
-|      1M |    652.6 MB |      3 |      2.21 |     453k/s |    188.5 MB |     198 B |      86.8 MB |     20.1 µs |      8.5 µs |      5.8 µs |     36.0 µs |      8.4 µs |      5.4 µs |      5.7 µs |
-|      2M |     1.28 GB |      6 |      4.23 |     472k/s |    400.1 MB |     210 B |     163.7 MB |     32.3 µs |     27.4 µs |     10.1 µs |     36.3 µs |     22.4 µs |      5.7 µs |      5.6 µs |
-|      5M |     3.20 GB |     13 |     10.52 |     475k/s |  1,035.2 MB |     217 B |     321.1 MB |     73.2 µs |     28.4 µs |     23.2 µs |     43.7 µs |     24.6 µs |      5.8 µs |     28.6 µs |
-| **10M** | **6.39 GB** | **26** | **20.93** | **478k/s** | **2.04 GB** | **219 B** | **492.3 MB** | **61.7 µs** | **29.0 µs** | **23.1 µs** | **66.3 µs** | **24.1 µs** | **37.8 µs** | **32.1 µs** |
+|    Docs |   Raw JSONL |   Segs | Build (s) | Throughput |  Index Disk | Bytes/Doc |   Daemon RSS |   Q1 Common |   Q4 Phrase |  Q3 Bool OR |      Q7 ACL |    Q5 Infix |   `getDoc` |   Q10 Live |
+| ------: | ----------: | -----: | --------: | ---------: | ----------: | --------: | -----------: | ----------: | ----------: | ----------: | ----------: | ----------: | ---------: | ---------: |
+|    200K |    130.3 MB |      1 |      0.43 |     463k/s |     37.9 MB |     199 B |      35.0 MB |      9.9 µs |      3.6 µs |      2.9 µs |      8.8 µs |      2.3 µs |     5.1 µs |     5.8 µs |
+|      1M |    652.6 MB |      3 |      1.94 |     516k/s |    189.3 MB |     199 B |      87.5 MB |     26.5 µs |      9.5 µs |      3.9 µs |     36.0 µs |      8.7 µs |     5.3 µs |     5.7 µs |
+|    2.5M |     1.60 GB |      7 |      4.68 |     534k/s |    507.6 MB |     213 B |     195.2 MB |     29.5 µs |     24.5 µs |      4.0 µs |     38.2 µs |     20.7 µs |     5.9 µs |     5.5 µs |
+|      5M |     3.19 GB |     13 |      9.23 |     542k/s |  1,038.1 MB |     218 B |     322.9 MB |     40.3 µs |     28.5 µs |     23.5 µs |     43.2 µs |     25.0 µs |     7.3 µs |     6.1 µs |
+| **10M** | **6.39 GB** | **26** | **18.21** | **549k/s** | **2.05 GB** | **220 B** | **559.8 MB** | **53.3 µs** | **36.5 µs** | **25.7 µs** | **72.3 µs** | **24.5 µs** | **5.8 µs** | **7.5 µs** |
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="scaling-dark.svg">
   <img alt="Scaling matrix for TalonSearch from 200,000 to 10,000,000 documents" src="scaling-light.svg" width="760">
 </picture>
 
-- **Notes at 10M docs:** Rayon parallel multi-segment fan-out with lock-free `AtomicU32` cross-segment threshold sharing keeps all queries well under a millisecond even across 26 segments (`Q1_common` 99.5%-corpus term: `61.7 µs` embedded / `113.7 µs` daemon; `Q8_fuzzy`: `73.0 µs`; `Q9_snippet` 20 highlighted snippets: `604.9 µs` embedded / `616.5 µs` daemon), while random `getDoc` (`37.8 µs`) and live write-to-search freshness (`32.1 µs`) stay flat across 50× growth.
+- **Notes at 10M docs:** Single-pass cross-segment dictionary lookup, exact `(kth_score, max_ext_id)` tie-safe O(1) segment skipping, and Rayon parallel fan-out keep all queries well under a millisecond even across 26 segments (`Q1_common` 99.5%-corpus term: `53.3 µs` embedded / `80.2 µs` daemon; `Q2_stem`: `24.7 µs`; `Q6_rare`: `7.5 µs`; `Q8_fuzzy`: `75.5 µs`; `Q9_snippet` 20 highlighted snippets: `599.9 µs` embedded / `623.6 µs` daemon), while random `getDoc` (`5.8 µs`) and live write-to-search freshness (`7.5 µs`) stay flat across 50× growth.
 
 ---
 
@@ -101,6 +101,6 @@ bun run bench:charts  # regenerate all dual-theme SVGs
 
 - **Default storage profile (`segment-v2.2`):** 16-byte `TermMeta` (`-50%` `TermDict` heap RAM), compact title-only posting/position index (`title_postings.bin` / `title_positions.bin`), flat byte-arena parallel build (`ArenaStrMap`), Rayon parallel multi-segment query fan-out with lock-free `AtomicU32` threshold propagation, pooled `Bun.connect` HTTP/1.1 UDS client + zero-serde daemon search response writer, index-time DocID clustering (`(tenant_id, status, year DESC, id)`), sampled skip tables (`SKIP_STRIDE = 32`) with per-stride `max_qtf` + title/code bitmasks, exact title-first Block-Max WAND with inline proximity and `min_q6` pruning, segment-scoped byte-capped FIFO filter cache, tiered multi-segment LSM with `O(N_L0)` flushes (`12.6 ms` for 1,000 docs on 200k), wave-bounded parallel compaction, flat `O(1)` `docids.bin` + lazy `O(log N)` sorted permutation reverse map, copy-on-write delta tombstones, varint-delta `BlockHeader`, adaptive PFOR-BP128 postings & flipped mixed TFs with fused SIMD prefix-sum decoding, zero-Zstd PFOR-BP128 unshifted body positions, inline pulsed `df == 1` singletons, columnar Zstd level-9 dictionary-trained 8-doc docstore blocks (configurable `4 | 8 | 16` via `IndexSchema.docstore_block_size`), Zstd-compressed `roaring.bin`, streaming Zstd `dict.zst` + lazy delta-varint `infix.zst` + block-level 3-gram body-infix index, fixed worker pool + Unix `poll(2)` idle keep-alive multiplexer, and `mimalloc` arena purging.
 - **Disk breakdown on the 200k shootout corpus (`32.99 MB` total):** `positions.bin` `11.64 MB` (zero Zstd), `postings.bin` `11.45 MB`, `docstore.bin` `5.85 MB` (`+ 126 KB` idx/dict, 8-doc Zstd level-9 blocks), `title_postings.bin` `1.70 MB` + `title_positions.bin` `0.86 MB`, `docids.bin` `0.76 MB` (flat 4 B/doc O(1)), `dict.zst` `0.42 MB`, `roaring.bin` `0.12 MB`, `infix.zst` `0.05 MB`.
-- **Daemon RSS breakdown (`talonsearchd`):** `36.3 MB` steady after all Q1–Q10 (matching Protocol v2's post-query `memEnd.rssMB`). Embedded FFI RSS (`52.2 MB`) includes the Bun host process baseline.
+- **Daemon RSS breakdown (`talonsearchd`):** `33.4 MB` steady after all Q1–Q10 (matching Protocol v2's post-query `memEnd.rssMB`). Embedded FFI RSS (`52.2 MB`) includes the Bun host process baseline.
 - **Q3 ranking note:** TalonSearch's `Q3` Boolean OR latency (`0.0160 ms` embedded / `0.0186 ms` daemon) includes its default `3×` title-weighted proximity boost via exact title-first Block-Max WAND over `title_postings.bin` / `title_positions.bin` with inline register-only proximity scoring and strict `threshold > non_title_max` early termination.
 - **Limits:** Synthetic English corpora do not substitute for domain-specific relevance testing or CJK tokenization (18 Snowball European/Arabic/Tamil/Turkish stemmers are built in). Contiguous-range ACL pushdown depends on the clustering prefix `(tenant_id, status, year DESC, id)`; filters off that prefix fall back cleanly to cached Roaring bitmaps.

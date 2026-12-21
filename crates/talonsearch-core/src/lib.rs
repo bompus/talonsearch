@@ -606,7 +606,10 @@ impl TalonEngine {
             cur.meta.avgdl_body,
         )?;
         self.publish_wal_mutation(&cur, new_off, &ids);
-        if cur.l0.len() >= L0_AUTO_FLUSH_DOCS || new_off >= L0_AUTO_FLUSH_WAL_BYTES {
+        if cur.l0.len() >= L0_AUTO_FLUSH_DOCS
+            || cur.l0.total_slots() >= L0_AUTO_FLUSH_DOCS
+            || new_off >= L0_AUTO_FLUSH_WAL_BYTES
+        {
             let _ = self.compact_tiered_locked(default_threads());
         }
         Ok(count)
@@ -912,39 +915,49 @@ impl TalonEngine {
         if cur.segments.len() < 4 {
             return self.flush_l0_locked(num_threads);
         }
+        let full_wave_floor = (COMPACT_WAVE_MAX_DOCS as u64) / 2;
+        let mut keep_indices = Vec::with_capacity(cur.segments.len());
+        let mut compact_indices = Vec::new();
+        let mut any_dirty = false;
         let mut suffix_docs: u64 =
             cur.segments.iter().map(|s| u64::from(s.meta.doc_count)).sum::<u64>()
                 + cur.l0.len() as u64;
-        let full_wave_floor = (COMPACT_WAVE_MAX_DOCS as u64) / 2;
-        let mut keep_prefix = 0usize;
-        // Preserve leading clean segments that are either already full wave-sized (>= 200K docs,
-        // avoiding full rewrites on 10M+ multi-wave indexes) or >= 4x the remaining tail.
+
+        // Non-contiguous tiered selection: preserve EVERY clean wave-sized segment (>= 200K docs)
+        // anywhere in the list so a single dirty early segment never triggers an O(N^2) full-corpus
+        // rewrite on 10M+ multi-wave indexes.
         for i in 0..cur.segments.len() {
             let seg_docs = u64::from(cur.segments[i].meta.doc_count);
             let seg_dead = cur.tombstones[i].len();
             let tail_after = suffix_docs.saturating_sub(seg_docs);
             let clean = seg_docs > 0 && seg_dead.saturating_mul(5) < seg_docs;
+            if !clean && seg_docs > 0 {
+                any_dirty = true;
+            }
             if clean
                 && (seg_docs >= full_wave_floor
-                    || (i + 2 < cur.segments.len() && seg_docs >= tail_after.saturating_mul(4)))
+                    || (compact_indices.is_empty()
+                        && i + 2 < cur.segments.len()
+                        && seg_docs >= tail_after.saturating_mul(4)))
             {
-                keep_prefix = i + 1;
+                keep_indices.push(i);
                 suffix_docs = tail_after;
             } else {
-                break;
+                compact_indices.push(i);
             }
         }
-        // If fewer than 4 tail segments remain after preserved full wave segments, just flush L0!
-        if keep_prefix > 0 && cur.segments.len().saturating_sub(keep_prefix) < 4 {
+        // If fewer than 4 segments need compaction and none are dirty, just flush L0.
+        if !keep_indices.is_empty() && compact_indices.len() < 4 && !any_dirty {
             return self.flush_l0_locked(num_threads);
         }
-        self.compact_tail_locked(&cur, keep_prefix, num_threads).map(Some)
+        self.compact_selected_locked(&cur, &keep_indices, &compact_indices, num_threads).map(Some)
     }
 
-    fn compact_tail_locked(
+    fn compact_selected_locked(
         &self,
         cur: &EngineSnapshot,
-        start_idx: usize,
+        keep_indices: &[usize],
+        compact_indices: &[usize],
         num_threads: usize,
     ) -> std::io::Result<SegmentMeta> {
         let next_gen = cur.generation + 1;
@@ -952,9 +965,14 @@ impl TalonEngine {
         let l0_docs = cur.l0.snapshot_live_docs();
         let fallback_dict = self.newest_docstore_dict_path(cur);
 
+        let segs_to_compact: Vec<Arc<MmapSegment>> =
+            compact_indices.iter().map(|&i| Arc::clone(&cur.segments[i])).collect();
+        let ts_to_compact: Vec<SegmentTombstones> =
+            compact_indices.iter().map(|&i| cur.tombstones[i].clone()).collect();
+
         let emitted = compact_segments_into_waves(
-            &cur.segments[start_idx..],
-            &cur.tombstones[start_idx..],
+            &segs_to_compact,
+            &ts_to_compact,
             &l0_docs,
             &self.root_dir,
             &mut next_seg_id,
@@ -976,13 +994,13 @@ impl TalonEngine {
             }
         }
 
-        let mut new_entries = Vec::with_capacity(start_idx + opened_new.len());
-        let mut new_segments = Vec::with_capacity(start_idx + opened_new.len());
-        let mut new_tombstones = Vec::with_capacity(start_idx + opened_new.len());
+        let mut new_entries = Vec::with_capacity(keep_indices.len() + opened_new.len());
+        let mut new_segments = Vec::with_capacity(keep_indices.len() + opened_new.len());
+        let mut new_tombstones = Vec::with_capacity(keep_indices.len() + opened_new.len());
         let mut obsolete_files = Vec::new();
         let mut obsolete_dirs = Vec::new();
 
-        for i in 0..start_idx {
+        for &i in keep_indices {
             let entry = &cur.manifest_segments[i];
             let ts = &cur.tombstones[i];
             let next_tf = self.persist_kept_tombstone(next_gen, entry, ts, &mut obsolete_files)?;
@@ -990,7 +1008,8 @@ impl TalonEngine {
             new_segments.push(Arc::clone(&cur.segments[i]));
             new_tombstones.push(ts.clone());
         }
-        for entry in &cur.manifest_segments[start_idx..] {
+        for &i in compact_indices {
+            let entry = &cur.manifest_segments[i];
             obsolete_dirs.push(self.root_dir.join(&entry.name));
             if let Some(ref tf) = entry.tombstone_file {
                 obsolete_files.push(self.root_dir.join(tf));
@@ -1014,6 +1033,17 @@ impl TalonEngine {
             obsolete_dirs,
         )?;
         Ok(agg)
+    }
+
+    fn compact_tail_locked(
+        &self,
+        cur: &EngineSnapshot,
+        start_idx: usize,
+        num_threads: usize,
+    ) -> std::io::Result<SegmentMeta> {
+        let keep_indices: Vec<usize> = (0..start_idx).collect();
+        let compact_indices: Vec<usize> = (start_idx..cur.segments.len()).collect();
+        self.compact_selected_locked(cur, &keep_indices, &compact_indices, num_threads)
     }
 
     fn compact_all_locked(

@@ -60,6 +60,8 @@ type FieldWeights struct {
 }
 
 // FilterSpec narrows searches by tenant, status, category, and/or year range.
+// A nil slice omits the filter; a non-nil empty slice (e.g. []uint32{}) serializes as []
+// so TalonSearch fails closed with 0 hits rather than running unfiltered.
 type FilterSpec struct {
 	TenantID          *uint32  `json:"tenant_id,omitempty"`
 	TenantIDs         []uint32 `json:"tenant_ids,omitempty"`
@@ -71,6 +73,45 @@ type FilterSpec struct {
 	ExcludeCategories []string `json:"exclude_categories,omitempty"`
 	YearMin           *uint32  `json:"year_min,omitempty"`
 	YearMax           *uint32  `json:"year_max,omitempty"`
+}
+
+// MarshalJSON preserves non-nil empty slices as JSON [] (fail-closed ACL) while omitting nil slices.
+func (f FilterSpec) MarshalJSON() ([]byte, error) {
+	type wireFilter struct {
+		TenantID          *uint32   `json:"tenant_id,omitempty"`
+		TenantIDs         *[]uint32 `json:"tenant_ids,omitempty"`
+		Status            string    `json:"status,omitempty"`
+		Statuses          *[]string `json:"statuses,omitempty"`
+		ExcludeStatuses   *[]string `json:"exclude_statuses,omitempty"`
+		Category          string    `json:"category,omitempty"`
+		Categories        *[]string `json:"categories,omitempty"`
+		ExcludeCategories *[]string `json:"exclude_categories,omitempty"`
+		YearMin           *uint32   `json:"year_min,omitempty"`
+		YearMax           *uint32   `json:"year_max,omitempty"`
+	}
+	w := wireFilter{
+		TenantID: f.TenantID,
+		Status:   f.Status,
+		Category: f.Category,
+		YearMin:  f.YearMin,
+		YearMax:  f.YearMax,
+	}
+	if f.TenantIDs != nil {
+		w.TenantIDs = &f.TenantIDs
+	}
+	if f.Statuses != nil {
+		w.Statuses = &f.Statuses
+	}
+	if f.ExcludeStatuses != nil {
+		w.ExcludeStatuses = &f.ExcludeStatuses
+	}
+	if f.Categories != nil {
+		w.Categories = &f.Categories
+	}
+	if f.ExcludeCategories != nil {
+		w.ExcludeCategories = &f.ExcludeCategories
+	}
+	return json.Marshal(w)
 }
 
 // SearchOptions controls query ranking, filtering, pagination, snippets, and hydration.
@@ -110,12 +151,13 @@ type SearchResponse struct {
 
 // SegmentMeta reports aggregate corpus metrics for an index.
 type SegmentMeta struct {
-	DocCount       uint32  `json:"doc_count"`
-	AvgdlTitle     float32 `json:"avgdl_title"`
-	AvgdlCode      float32 `json:"avgdl_code"`
-	AvgdlBody      float32 `json:"avgdl_body"`
-	UniqueStems    uint32  `json:"unique_stems"`
-	UniqueSurfaces uint32  `json:"unique_surfaces"`
+	DocCount          uint32  `json:"doc_count"`
+	AvgdlTitle        float32 `json:"avgdl_title"`
+	AvgdlCode         float32 `json:"avgdl_code"`
+	AvgdlBody         float32 `json:"avgdl_body"`
+	UniqueStems       uint32  `json:"unique_stems"`
+	UniqueSurfaces    uint32  `json:"unique_surfaces"`
+	DocstoreBlockSize uint16  `json:"docstore_block_size,omitempty"`
 }
 
 // HealthResponse is returned by GET /health.

@@ -1,7 +1,7 @@
 // Self-contained reproducible benchmark for TalonSearch (`bun run bench:quick` or `--docs 200000`).
 // Generates a deterministic synthetic corpus, builds an index, measures disk/build/latency across
 // Native FFI (embedded), Hybrid read_only_live, and HTTP/UDS daemon, and writes bench/results/latest.json.
-import { spawn, type ChildProcess } from "node:child_process";
+import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -13,7 +13,18 @@ const DAEMON_BIN = path.join(REPO_ROOT, "target/release/talonsearchd");
 
 const docsArgIdx = process.argv.indexOf("--docs");
 const numDocs = docsArgIdx >= 0 ? Number(process.argv[docsArgIdx + 1]) : 50_000;
+const writeLatest = process.argv.includes("--write-latest") || numDocs >= 200_000;
 const threads = Math.max(1, Math.min(12, Math.floor(os.cpus().length / 2)));
+
+function ensureReleaseNative(): void {
+  const res = spawnSync("bun", ["scripts/ensure-native.mjs", "--release"], {
+    cwd: REPO_ROOT,
+    stdio: "inherit",
+  });
+  if (res.status !== 0) {
+    throw new Error("failed to ensure release native binaries before benchmarking");
+  }
+}
 
 function dirSizeBytes(dir: string): number {
   let total = 0;
@@ -280,6 +291,7 @@ async function generateCorpus(jsonlPath: string, count: number): Promise<void> {
 }
 
 async function run(): Promise<void> {
+  ensureReleaseNative();
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "talon_bench_"));
   let daemon: ChildProcess | null = null;
   try {
@@ -356,9 +368,11 @@ async function run(): Promise<void> {
       transportP50Ms,
     };
 
-    const outDir = path.join(REPO_ROOT, "bench/results");
-    fs.mkdirSync(outDir, { recursive: true });
-    fs.writeFileSync(path.join(outDir, "latest.json"), `${JSON.stringify(result, null, 2)}\n`);
+    if (writeLatest) {
+      const outDir = path.join(REPO_ROOT, "bench/results");
+      fs.mkdirSync(outDir, { recursive: true });
+      fs.writeFileSync(path.join(outDir, "latest.json"), `${JSON.stringify(result, null, 2)}\n`);
+    }
     console.log(JSON.stringify(result, null, 2));
   } finally {
     daemon?.kill("SIGTERM");

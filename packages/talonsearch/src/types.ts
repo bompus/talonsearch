@@ -195,6 +195,7 @@ export interface SegmentMeta {
   avgdl_body: number;
   unique_stems: number;
   unique_surfaces: number;
+  docstore_block_size?: number;
 }
 
 /** Response from `GET /indexes/:name/stats`. */

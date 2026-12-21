@@ -113,6 +113,23 @@ describe("TalonSearch conformance suite", () => {
           sort_by: "id_desc",
         });
         expect(sortedAll.hits.map((h) => h.id)).toEqual([2, 1]);
+
+        // Bare MatchAll (`""`) over zero-JSON C-ABI fast path (`talon_search_fast`)
+        const fastMatchAll = eng.search("");
+        expect(fastMatchAll.total_hits).toBe(3);
+        expect(fastMatchAll.hits.length).toBe(3);
+
+        // Structured JSON clamp safety: Fuzzy max_dist=255 and Phrase slop>=2^30 must not overflow/panic
+        const fuzzyClamped = eng.searchStructured({
+          query: { kind: "fuzzy", term: "reimbursment", max_dist: 255 },
+          limit: 5,
+        });
+        expect(fuzzyClamped.hits.map((h) => h.id)).toContain(3);
+        const slopClamped = eng.searchStructured({
+          query: { kind: "phrase", terms: ["family", "leave"], slop: 0x7fff_ffff },
+          limit: 5,
+        });
+        expect(slopClamped.hits.map((h) => h.id)).toContain(1);
       } finally {
         eng.close();
       }

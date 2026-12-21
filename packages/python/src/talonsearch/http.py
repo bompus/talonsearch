@@ -245,9 +245,11 @@ class TalonHttpClient:
             raw_body = json.dumps(body, separators=(",", ":")).encode("utf-8")
 
         target = f"{self._prefix}{route}"
+        can_retry = method == "GET" or route.endswith("/search") or route.endswith("/msearch")
+        max_attempts = 2 if can_retry else 1
         last_exc: Exception | None = None
         with self._lock:
-            for attempt in range(2):
+            for attempt in range(max_attempts):
                 conn = self._get_conn()
                 try:
                     conn.request(method, target, body=raw_body, headers=headers)
@@ -262,7 +264,7 @@ class TalonHttpClient:
                 ) as exc:
                     last_exc = exc
                     self._close_unlocked()
-                    if attempt == 1:
+                    if attempt == max_attempts - 1:
                         raise
             else:  # pragma: no cover
                 raise RuntimeError("unreachable") from last_exc

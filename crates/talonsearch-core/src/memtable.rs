@@ -171,6 +171,13 @@ impl L0Memtable {
         self.count.load(Ordering::Acquire)
     }
 
+    /// Total allocated slots (live + overwritten dead slots) in L0, used to bound memtable bloat
+    /// under repeated hot-key updates.
+    #[inline]
+    pub fn total_slots(&self) -> usize {
+        self.inner.read().docs.len()
+    }
+
     #[inline]
     pub fn term_df(&self, stem: &str) -> u32 {
         if self.is_empty() {
@@ -321,19 +328,6 @@ impl L0Memtable {
         let &idx = guard.id_to_local.get(&doc_id)?;
         let entry = &guard.docs[idx as usize];
         entry.live.then(|| entry.doc.clone())
-    }
-
-    pub fn doc_year(&self, doc_id: u64) -> u32 {
-        if self.is_empty() {
-            return 0;
-        }
-        let guard = self.inner.read();
-        guard
-            .id_to_local
-            .get(&doc_id)
-            .and_then(|&idx| guard.docs.get(idx as usize))
-            .filter(|e| e.live)
-            .map_or(0, |e| e.doc.year)
     }
 
     pub fn snapshot_live_docs(&self) -> Vec<DocInput> {
@@ -818,6 +812,7 @@ pub fn match_phrase_with_slop(
     term_positions: &[&[u32]],
     max_slop: u32,
 ) -> Option<(bool, Option<u32>)> {
+    let max_slop = max_slop.min(32);
     if max_slop == 0 || term_positions.len() <= 1 {
         return match_exact_phrase(term_positions);
     }

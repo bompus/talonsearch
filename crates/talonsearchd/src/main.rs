@@ -401,7 +401,7 @@ impl FlatSearchBody {
 fn parse_http_search_body(body: &[u8]) -> Result<SearchRequest, String> {
     let flat: FlatSearchBody = serde_json::from_slice(body).map_err(|e| {
         format!(
-            "invalid search JSON: {e}. Expected {{\"q\":\"...\",\"limit\":20}} or {{\"query\":{{\"kind\":\"terms\"|\"phrase\"|\"infix\"|\"fuzzy\",...}}}}"
+            "invalid search JSON: {e}. Expected {{\"q\":\"...\",\"limit\":20}} or {{\"query\":{{\"kind\":\"terms\"|\"phrase\"|\"prefix\"|\"infix\"|\"fuzzy\"|\"match_all\",...}}}}"
         )
     })?;
     flat.into_search_request()
@@ -444,6 +444,18 @@ fn percent_decode(input: &str) -> Result<String, String> {
 fn parse_u32_param(name: &str, val: &str) -> Result<u32, String> {
     val.parse::<u32>()
         .map_err(|_| format!("invalid `{name}` query parameter {val:?}: expected unsigned integer"))
+}
+
+fn parse_non_neg_f32_param(name: &str, val: &str) -> Result<f32, String> {
+    let parsed = val
+        .parse::<f32>()
+        .map_err(|_| format!("invalid `{name}` query parameter {val:?}: expected float"))?;
+    if !parsed.is_finite() || parsed < 0.0 {
+        return Err(format!(
+            "invalid `{name}` query parameter {val:?}: expected finite non-negative float"
+        ));
+    }
+    Ok(parsed)
 }
 
 fn parse_bool_param(name: &str, val: &str) -> Result<bool, String> {
@@ -548,37 +560,13 @@ fn parse_get_search_query(qs: &str) -> Result<SearchRequest, String> {
                 })?);
             }
             "w_title" if !val.is_empty() => {
-                let parsed = val.parse::<f32>().map_err(|_| {
-                    format!("invalid `w_title` query parameter {val:?}: expected float")
-                })?;
-                if !parsed.is_finite() || parsed < 0.0 {
-                    return Err(format!(
-                        "invalid `w_title` query parameter {val:?}: expected finite non-negative float"
-                    ));
-                }
-                w_title = Some(parsed);
+                w_title = Some(parse_non_neg_f32_param("w_title", &val)?);
             }
             "w_code" if !val.is_empty() => {
-                let parsed = val.parse::<f32>().map_err(|_| {
-                    format!("invalid `w_code` query parameter {val:?}: expected float")
-                })?;
-                if !parsed.is_finite() || parsed < 0.0 {
-                    return Err(format!(
-                        "invalid `w_code` query parameter {val:?}: expected finite non-negative float"
-                    ));
-                }
-                w_code = Some(parsed);
+                w_code = Some(parse_non_neg_f32_param("w_code", &val)?);
             }
             "w_body" if !val.is_empty() => {
-                let parsed = val.parse::<f32>().map_err(|_| {
-                    format!("invalid `w_body` query parameter {val:?}: expected float")
-                })?;
-                if !parsed.is_finite() || parsed < 0.0 {
-                    return Err(format!(
-                        "invalid `w_body` query parameter {val:?}: expected finite non-negative float"
-                    ));
-                }
-                w_body = Some(parsed);
+                w_body = Some(parse_non_neg_f32_param("w_body", &val)?);
             }
             "limit"
             | "offset"
@@ -712,18 +700,7 @@ fn write_http_response<W: Write>(
         resp_buf.extend_from_slice(
             b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ",
         );
-        let mut n = body.len();
-        let mut digits = [0u8; 20];
-        let mut p = digits.len();
-        loop {
-            p -= 1;
-            digits[p] = b'0' + (n % 10) as u8;
-            n /= 10;
-            if n == 0 {
-                break;
-            }
-        }
-        resp_buf.extend_from_slice(&digits[p..]);
+        push_u64_ascii(resp_buf, body.len() as u64);
         resp_buf.extend_from_slice(b"\r\nConnection: keep-alive\r\n\r\n");
         resp_buf.extend_from_slice(body);
         return out.write_all(resp_buf);
@@ -1054,7 +1031,92 @@ impl ServerRuntime {
         }
     }
 
+    #[cfg(target_os = "linux")]
     fn poller_loop(&self, wake_rd: RawFd) {
+        // O(ready) Linux epoll poller for up to 10,000 idle keep-alive sockets (eliminates O(C)
+        // `poll(2)` array rebuilds on every park/wake).
+        #[expect(unsafe_code, reason = "Linux epoll_create1 for O(ready) idle socket polling")]
+        let epfd = unsafe { libc::epoll_create1(libc::EPOLL_CLOEXEC) };
+        if epfd < 0 {
+            self.poller_loop_poll(wake_rd);
+            return;
+        }
+        let mut wake_ev = libc::epoll_event { events: libc::EPOLLIN as u32, u64: 0 };
+        #[expect(unsafe_code, reason = "register wakeup pipe fd on epoll instance")]
+        let _ = unsafe { libc::epoll_ctl(epfd, libc::EPOLL_CTL_ADD, wake_rd, &raw mut wake_ev) };
+
+        let mut idle: std::collections::HashMap<RawFd, ManagedConn> =
+            std::collections::HashMap::with_capacity(256);
+        let mut events = vec![libc::epoll_event { events: 0, u64: 0 }; 256];
+        let mut last_sweep = Instant::now();
+
+        loop {
+            {
+                let mut incoming = self.park_queue.lock();
+                for c in incoming.drain(..) {
+                    let fd = c.reader.get_ref().raw_fd();
+                    let mut ev = libc::epoll_event {
+                        events: (libc::EPOLLIN | libc::EPOLLRDHUP) as u32,
+                        u64: fd as u64,
+                    };
+                    #[expect(unsafe_code, reason = "register idle socket fd on epoll instance")]
+                    let rc = unsafe { libc::epoll_ctl(epfd, libc::EPOLL_CTL_ADD, fd, &raw mut ev) };
+                    if rc == 0 {
+                        idle.insert(fd, c);
+                    }
+                }
+            }
+
+            let timeout_ms = if idle.is_empty() { -1 } else { 1000 };
+            #[expect(unsafe_code, reason = "wait for ready idle sockets via epoll_wait")]
+            let n = unsafe {
+                libc::epoll_wait(epfd, events.as_mut_ptr(), events.len() as i32, timeout_ms)
+            };
+            if n > 0 {
+                for ev in &events[..n as usize] {
+                    if ev.u64 == 0 {
+                        let mut drain = [0u8; 64];
+                        #[expect(unsafe_code, reason = "drain non-blocking wakeup pipe")]
+                        while unsafe { libc::read(wake_rd, drain.as_mut_ptr().cast(), drain.len()) }
+                            > 0
+                        {}
+                    } else {
+                        let fd = ev.u64 as RawFd;
+                        #[expect(unsafe_code, reason = "remove ready socket from epoll instance")]
+                        let _ = unsafe {
+                            libc::epoll_ctl(epfd, libc::EPOLL_CTL_DEL, fd, std::ptr::null_mut())
+                        };
+                        if let Some(mut c) = idle.remove(&fd) {
+                            c.from_poller = true;
+                            self.enqueue_work(c);
+                        }
+                    }
+                }
+            }
+            let now = Instant::now();
+            if !idle.is_empty() && now.duration_since(last_sweep) >= Duration::from_secs(1) {
+                last_sweep = now;
+                idle.retain(|&fd, c| {
+                    if now.duration_since(c.last_active) >= IDLE_READ_TIMEOUT {
+                        #[expect(unsafe_code, reason = "remove expired idle socket from epoll")]
+                        let _ = unsafe {
+                            libc::epoll_ctl(epfd, libc::EPOLL_CTL_DEL, fd, std::ptr::null_mut())
+                        };
+                        false
+                    } else {
+                        true
+                    }
+                });
+            }
+        }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn poller_loop(&self, wake_rd: RawFd) {
+        self.poller_loop_poll(wake_rd);
+    }
+
+    fn poller_loop_poll(&self, wake_rd: RawFd) {
         let mut idle: Vec<ManagedConn> = Vec::with_capacity(256);
         let mut pfds: Vec<libc::pollfd> = Vec::with_capacity(257);
         loop {

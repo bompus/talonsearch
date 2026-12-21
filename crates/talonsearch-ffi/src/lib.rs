@@ -516,8 +516,8 @@ pub unsafe extern "C" fn talon_search_fast(
     }
     if let Ok(n) = catch_unwind(AssertUnwindSafe(|| {
         let q_str = match cstr_strict(query) {
-            Ok(Some(s)) if !s.is_empty() => s,
-            Ok(_) => {
+            Ok(Some(s)) => s,
+            Ok(None) => {
                 *out_total = 0;
                 return 0;
             }

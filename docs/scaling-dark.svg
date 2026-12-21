@@ -13,48 +13,48 @@
   <text x="598" y="66" text-anchor="middle" font-size="11.5" font-weight="700" fill="#9198a1">ACL</text>
   <text x="694" y="66" text-anchor="middle" font-size="11.5" font-weight="700" fill="#9198a1">Live Sync</text>
   <text x="20" y="98" font-size="12.5" font-weight="600" fill="#e6edf3">200K docs</text>
-  <text x="146" y="98" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,monospace" font-size="11.5" font-weight="500" fill="#e6edf3">0.44 s</text>
+  <text x="146" y="98" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,monospace" font-size="11.5" font-weight="500" fill="#e6edf3">0.43 s</text>
   <text x="226" y="98" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,monospace" font-size="11.5" font-weight="500" fill="#e6edf3">38 MB</text>
-  <text x="320" y="98" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,monospace" font-size="11.5" font-weight="500" fill="#e6edf3">33 MB</text>
-  <text x="422" y="98" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,monospace" font-size="11.5" font-weight="500" fill="#e6edf3">3.8 µs</text>
+  <text x="320" y="98" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,monospace" font-size="11.5" font-weight="500" fill="#e6edf3">35 MB</text>
+  <text x="422" y="98" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,monospace" font-size="11.5" font-weight="500" fill="#e6edf3">3.6 µs</text>
   <text x="510" y="98" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,monospace" font-size="11.5" font-weight="500" fill="#e6edf3">2.9 µs</text>
   <text x="598" y="98" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,monospace" font-size="11.5" font-weight="500" fill="#e6edf3">8.8 µs</text>
-  <text x="694" y="98" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,monospace" font-size="11.5" font-weight="500" fill="#e6edf3">5.9 µs</text>
+  <text x="694" y="98" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,monospace" font-size="11.5" font-weight="500" fill="#e6edf3">5.8 µs</text>
   <rect x="10" y="112" width="740" height="30" rx="4" fill="#161b22" opacity="0.55"/>
   <text x="20" y="132" font-size="12.5" font-weight="600" fill="#e6edf3">1M docs</text>
-  <text x="146" y="132" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,monospace" font-size="11.5" font-weight="500" fill="#e6edf3">2.21 s</text>
+  <text x="146" y="132" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,monospace" font-size="11.5" font-weight="500" fill="#e6edf3">1.94 s</text>
   <text x="226" y="132" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,monospace" font-size="11.5" font-weight="500" fill="#e6edf3">189 MB</text>
-  <text x="320" y="132" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,monospace" font-size="11.5" font-weight="500" fill="#e6edf3">87 MB</text>
-  <text x="422" y="132" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,monospace" font-size="11.5" font-weight="500" fill="#e6edf3">8.5 µs</text>
-  <text x="510" y="132" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,monospace" font-size="11.5" font-weight="500" fill="#e6edf3">5.8 µs</text>
+  <text x="320" y="132" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,monospace" font-size="11.5" font-weight="500" fill="#e6edf3">88 MB</text>
+  <text x="422" y="132" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,monospace" font-size="11.5" font-weight="500" fill="#e6edf3">9.5 µs</text>
+  <text x="510" y="132" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,monospace" font-size="11.5" font-weight="500" fill="#e6edf3">3.9 µs</text>
   <text x="598" y="132" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,monospace" font-size="11.5" font-weight="500" fill="#e6edf3">36.0 µs</text>
   <text x="694" y="132" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,monospace" font-size="11.5" font-weight="500" fill="#e6edf3">5.7 µs</text>
-  <text x="20" y="166" font-size="12.5" font-weight="600" fill="#e6edf3">2M docs</text>
-  <text x="146" y="166" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,monospace" font-size="11.5" font-weight="500" fill="#e6edf3">4.23 s</text>
-  <text x="226" y="166" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,monospace" font-size="11.5" font-weight="500" fill="#e6edf3">400 MB</text>
-  <text x="320" y="166" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,monospace" font-size="11.5" font-weight="500" fill="#e6edf3">164 MB</text>
-  <text x="422" y="166" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,monospace" font-size="11.5" font-weight="500" fill="#e6edf3">27.4 µs</text>
-  <text x="510" y="166" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,monospace" font-size="11.5" font-weight="500" fill="#e6edf3">10.1 µs</text>
-  <text x="598" y="166" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,monospace" font-size="11.5" font-weight="500" fill="#e6edf3">36.3 µs</text>
-  <text x="694" y="166" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,monospace" font-size="11.5" font-weight="500" fill="#e6edf3">5.6 µs</text>
+  <text x="20" y="166" font-size="12.5" font-weight="600" fill="#e6edf3">2.5M docs</text>
+  <text x="146" y="166" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,monospace" font-size="11.5" font-weight="500" fill="#e6edf3">4.68 s</text>
+  <text x="226" y="166" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,monospace" font-size="11.5" font-weight="500" fill="#e6edf3">508 MB</text>
+  <text x="320" y="166" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,monospace" font-size="11.5" font-weight="500" fill="#e6edf3">195 MB</text>
+  <text x="422" y="166" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,monospace" font-size="11.5" font-weight="500" fill="#e6edf3">24.5 µs</text>
+  <text x="510" y="166" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,monospace" font-size="11.5" font-weight="500" fill="#e6edf3">4.0 µs</text>
+  <text x="598" y="166" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,monospace" font-size="11.5" font-weight="500" fill="#e6edf3">38.2 µs</text>
+  <text x="694" y="166" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,monospace" font-size="11.5" font-weight="500" fill="#e6edf3">5.5 µs</text>
   <rect x="10" y="180" width="740" height="30" rx="4" fill="#161b22" opacity="0.55"/>
   <text x="20" y="200" font-size="12.5" font-weight="600" fill="#e6edf3">5M docs</text>
-  <text x="146" y="200" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,monospace" font-size="11.5" font-weight="500" fill="#e6edf3">10.52 s</text>
+  <text x="146" y="200" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,monospace" font-size="11.5" font-weight="500" fill="#e6edf3">9.22 s</text>
   <text x="226" y="200" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,monospace" font-size="11.5" font-weight="500" fill="#e6edf3">1.01 GB</text>
-  <text x="320" y="200" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,monospace" font-size="11.5" font-weight="500" fill="#e6edf3">321 MB</text>
-  <text x="422" y="200" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,monospace" font-size="11.5" font-weight="500" fill="#e6edf3">28.4 µs</text>
-  <text x="510" y="200" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,monospace" font-size="11.5" font-weight="500" fill="#e6edf3">23.2 µs</text>
-  <text x="598" y="200" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,monospace" font-size="11.5" font-weight="500" fill="#e6edf3">43.7 µs</text>
-  <text x="694" y="200" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,monospace" font-size="11.5" font-weight="500" fill="#e6edf3">28.6 µs</text>
+  <text x="320" y="200" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,monospace" font-size="11.5" font-weight="500" fill="#e6edf3">323 MB</text>
+  <text x="422" y="200" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,monospace" font-size="11.5" font-weight="500" fill="#e6edf3">28.5 µs</text>
+  <text x="510" y="200" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,monospace" font-size="11.5" font-weight="500" fill="#e6edf3">23.5 µs</text>
+  <text x="598" y="200" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,monospace" font-size="11.5" font-weight="500" fill="#e6edf3">43.2 µs</text>
+  <text x="694" y="200" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,monospace" font-size="11.5" font-weight="500" fill="#e6edf3">6.1 µs</text>
   <rect x="10" y="214" width="740" height="30" rx="5" fill="#161b22" stroke="#3fb950" stroke-opacity="0.5"/>
   <text x="20" y="234" font-size="12.5" font-weight="700" fill="#e6edf3">10M docs</text>
-  <text x="146" y="234" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,monospace" font-size="11.5" font-weight="700" fill="#3fb950">20.93 s</text>
-  <text x="226" y="234" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,monospace" font-size="11.5" font-weight="700" fill="#3fb950">2.04 GB</text>
-  <text x="320" y="234" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,monospace" font-size="11.5" font-weight="700" fill="#3fb950">492 MB</text>
-  <text x="422" y="234" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,monospace" font-size="11.5" font-weight="700" fill="#3fb950">29.0 µs</text>
-  <text x="510" y="234" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,monospace" font-size="11.5" font-weight="700" fill="#3fb950">23.1 µs</text>
-  <text x="598" y="234" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,monospace" font-size="11.5" font-weight="700" fill="#3fb950">66.3 µs</text>
-  <text x="694" y="234" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,monospace" font-size="11.5" font-weight="700" fill="#3fb950">32.1 µs</text>
+  <text x="146" y="234" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,monospace" font-size="11.5" font-weight="700" fill="#3fb950">18.21 s</text>
+  <text x="226" y="234" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,monospace" font-size="11.5" font-weight="700" fill="#3fb950">2.05 GB</text>
+  <text x="320" y="234" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,monospace" font-size="11.5" font-weight="700" fill="#3fb950">560 MB</text>
+  <text x="422" y="234" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,monospace" font-size="11.5" font-weight="700" fill="#3fb950">36.5 µs</text>
+  <text x="510" y="234" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,monospace" font-size="11.5" font-weight="700" fill="#3fb950">25.7 µs</text>
+  <text x="598" y="234" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,monospace" font-size="11.5" font-weight="700" fill="#3fb950">72.3 µs</text>
+  <text x="694" y="234" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,monospace" font-size="11.5" font-weight="700" fill="#3fb950">7.5 µs</text>
   </g>
   <text x="20" y="278" font-family="ui-sans-serif,system-ui,sans-serif" font-size="11" fill="#9198a1">Measured 2026-12-21 · source: bench/results/scaling-10m.json</text>
 </svg>

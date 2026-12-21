@@ -270,15 +270,6 @@ impl FrontCodedStrings {
         }
     }
 
-    pub fn build_from_sorted<I, S>(iter: I, count_hint: usize) -> Self
-    where
-        I: IntoIterator<Item = S>,
-        S: AsRef<str>,
-    {
-        let (count, block_offsets, data) = Self::encode_sorted(iter, count_hint);
-        Self::from_raw(count, block_offsets, data)
-    }
-
     fn encode_sorted<I, S>(iter: I, count_hint: usize) -> (u32, Vec<u32>, Vec<u8>)
     where
         I: IntoIterator<Item = S>,
