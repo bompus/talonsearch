@@ -21,9 +21,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::thread;
-use std::time::Duration;
-#[cfg(unix)]
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use talonsearch_core::doc::{
     DocInput, FieldWeights, FilterSpec, ParsedSearchRequest, QueryKind, SearchRequest, SortBy,
     MAX_SEARCH_LIMIT, MAX_SEARCH_OFFSET,
