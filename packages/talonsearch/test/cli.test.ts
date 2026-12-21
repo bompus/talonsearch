@@ -433,6 +433,72 @@ if (PG_BIN) {
   );
 }
 
+describe.skipIf(!PG_BIN)("talonsearch-pg-cdc", () => {
+  test("waits for a starting server, and stops when its slot is replaced", async () => {
+    const dir = path.join(tmpDir, "db-follower");
+    const port = await freePort();
+    const pgRun = (name: string, args: string[]) => {
+      const r = spawnSync(path.join(PG_BIN ?? "", name), args, {
+        encoding: "utf8",
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+      if (r.status !== 0) {
+        throw new Error(`${name}: ${r.stderr}`);
+      }
+    };
+    pgRun("initdb", ["-D", dir, "-U", "app", "--auth=trust", "--encoding=UTF8", "--no-sync"]);
+    fs.appendFileSync(
+      path.join(dir, "postgresql.conf"),
+      `listen_addresses='127.0.0.1'\nport=${port}\nunix_socket_directories=''\nwal_level=logical\nfsync=off\n`,
+    );
+    const pgCtl = (...args: string[]) =>
+      spawnSync(path.join(PG_BIN ?? "", "pg_ctl"), ["-D", dir, "-l", `${dir}.log`, "-w", ...args], {
+        stdio: "ignore",
+      });
+    const url = `postgres://app@127.0.0.1:${port}/postgres`;
+    const exec = (sql: string) => pgRun("psql", [url, "-qv", "ON_ERROR_STOP=1", "-c", sql]);
+    const mapping = path.join(tmpDir, "follower.json");
+    fs.writeFileSync(
+      mapping,
+      JSON.stringify({ schema: "public", table: "t", id_col: "id", title_col: "title" }),
+    );
+    let follower: ChildProcess | null = null;
+    try {
+      pgCtl("start");
+      exec("CREATE TABLE t (id int PRIMARY KEY, title text)");
+      exec("INSERT INTO t VALUES (1, 'First')");
+      exec("CREATE PUBLICATION p FOR TABLE t");
+      pgCtl("-m", "fast", "stop");
+
+      let log = "";
+      follower = spawn(path.join(path.dirname(BIN), "talonsearch-pg-cdc"), [
+        ...["--url", url, "--slot", "s", "--publication", "p", "--mapping", mapping],
+        ...["--index-dir", path.join(tmpDir, "follower-index")],
+        ...["--create-slot", "--backfill", "--print-ready"],
+      ]);
+      follower.stdout?.on("data", (c) => (log += String(c)));
+      follower.stderr?.on("data", (c) => (log += String(c)));
+      await until("a refused connection", async () => log.includes("reconnecting"));
+      pgCtl("start");
+      await until("the stream", async () => log.includes("READY"));
+
+      await until("the slot to be dropped", async () => {
+        exec("SELECT pg_terminate_backend(active_pid) FROM pg_replication_slots");
+        exec("SELECT pg_drop_replication_slot('s')");
+        return true;
+      });
+      exec("INSERT INTO t VALUES (2, 'Missed')");
+      exec("SELECT pg_create_logical_replication_slot('s', 'pgoutput')");
+      await until("the follower to stop", async () => follower?.exitCode !== null);
+      expect(follower.exitCode).not.toBe(0);
+      expect(log).toContain("changes were missed");
+    } finally {
+      follower?.kill("SIGKILL");
+      pgCtl("-m", "immediate", "stop");
+    }
+  }, 60_000);
+});
+
 if (MARIADB_DIR) {
   let server: ChildProcess | null = null;
   databaseSuite(
