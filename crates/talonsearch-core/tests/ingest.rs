@@ -451,6 +451,10 @@ fn a_blank_tenant_filter_is_refused_instead_of_meaning_tenant_zero() {
             json!({"tenant_ids": [""]}),
             json!({"tenant_id": [null]}),
             json!({"tenant_id": ""}),
+            json!({"tenant_id": null}),
+            json!({"tenant_ids": null}),
+            json!({"year_min": null}),
+            json!({"status": null}),
             json!({"year_min": ""}),
             json!({"year": {"min": ""}}),
         ] {
@@ -471,4 +475,24 @@ fn an_index_with_an_ambiguous_mapping_does_not_open() {
     std::fs::write(&p, on_disk.to_string()).unwrap();
     let e = TalonEngine::open(&dir.0).err().unwrap();
     assert!(e.to_string().contains("already names another filter"), "{e}");
+}
+
+#[test]
+fn only_the_engines_own_files_count_as_index_files() {
+    let dir = TempDir::new("own_files");
+    let eng = TalonEngine::open_or_create(&dir.0, IndexSchema::default()).unwrap();
+    for title in ["a", "b"] {
+        eng.upsert((0..5_000).map(|i| doc(i, 1, title)).collect()).unwrap();
+    }
+    let names: Vec<String> = std::fs::read_dir(&dir.0)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    assert!(names.iter().any(|n| n.starts_with("tomb_")), "{names:?}");
+    for n in &names {
+        assert!(talonsearch_core::is_index_file(n), "{n}");
+    }
+    for n in ["seg_backup", "seg_", "notes.tmp", "tomb_1_x.roar", "letters.txt"] {
+        assert!(!talonsearch_core::is_index_file(n), "{n}");
+    }
 }

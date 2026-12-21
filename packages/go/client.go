@@ -646,6 +646,15 @@ type SyncSession struct {
 	route  string
 }
 
+// checkSyncFilter refuses a filter with nothing set, which would let the sync delete everything.
+func checkSyncFilter(filter *FilterSpec) error {
+	b, err := json.Marshal(filter)
+	if err == nil && string(b) == "{}" {
+		err = errors.New("sync filter is empty; pass nil to cover the whole index")
+	}
+	return err
+}
+
 // BeginSync starts a sync. filter, when set, limits which documents may be deleted.
 func (c *Client) BeginSync(ctx context.Context, index string, filter *FilterSpec) (*SyncSession, error) {
 	var out struct {
@@ -653,6 +662,9 @@ func (c *Client) BeginSync(ctx context.Context, index string, filter *FilterSpec
 	}
 	body := map[string]any{}
 	if filter != nil {
+		if err := checkSyncFilter(filter); err != nil {
+			return nil, err
+		}
 		body["filter"] = filter
 	}
 	if err := c.doJSON(ctx, http.MethodPost, indexRoute(index, "sync"), body, &out); err != nil {

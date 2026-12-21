@@ -617,7 +617,9 @@ fn truncate_target(sql: &str) -> Option<(Option<String>, String)> {
         let quote = s.chars().next().filter(|c| matches!(c, '`' | '"'));
         let Some(q) = quote else {
             let end = s
-                .find(|c: char| !(c.is_alphanumeric() || matches!(c, '_' | '$')))
+                .find(|c: char| {
+                    c.is_ascii() && !(c.is_ascii_alphanumeric() || matches!(c, '_' | '$'))
+                })
                 .unwrap_or(s.len());
             return (end > 0).then(|| (s[..end].to_owned(), &s[end..]));
         };
@@ -643,10 +645,16 @@ fn truncate_target(sql: &str) -> Option<(Option<String>, String)> {
         _ => after,
     };
     let (first, rest) = name(after)?;
-    match gap(rest).strip_prefix('.') {
-        Some(rest) => name(gap(rest)).map(|(table, _)| (Some(first), table)),
-        None => Some((None, first)),
-    }
+    let (db, table, rest) = match gap(rest).strip_prefix('.') {
+        Some(rest) => {
+            let (table, rest) = name(gap(rest))?;
+            (Some(first), table, rest)
+        }
+        None => (None, first, rest),
+    };
+    // Anything else touching the name means it was not read whole.
+    let whole = rest.is_empty() || rest.starts_with([';', '/', '#']) || gap(rest) != rest;
+    whole.then_some((db, table))
 }
 
 /// Saves a checkpoint so that a stream resumes from it.
@@ -844,6 +852,11 @@ mod tests {
         ] {
             assert_eq!(t(sql).as_deref(), Some(want), "{sql}");
         }
+        assert_eq!(
+            t("TRUNCATE TABLE products\u{2013}archive").as_deref(),
+            Some("|products\u{2013}archive")
+        );
+        assert_eq!(t("TRUNCATE TABLE products-archive"), None);
         assert_eq!(t("TRUNCATE TABLE `open"), None);
         assert_eq!(t("TRUNCATE"), None);
     }

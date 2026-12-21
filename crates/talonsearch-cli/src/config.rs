@@ -250,18 +250,13 @@ impl Config {
 
 /// Fails when a directory about to be replaced holds anything the engine did not write.
 pub(crate) fn refuse_foreign(dir: &Path) -> io::Result<()> {
-    let ours = |n: &str| {
-        n.starts_with("seg_")
-            || matches!(n, "manifest.json" | "writer.lock" | "schema.json" | "l0.wal" | "state.shm")
-            || Path::new(n).extension().is_some_and(|e| e == "tmp")
-    };
     let entries = match fs::read_dir(dir) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
         entries => entries?,
     };
     for e in entries {
         let name = e?.file_name();
-        if !name.to_str().is_some_and(ours) {
+        if !name.to_str().is_some_and(talonsearch_core::is_index_file) {
             return Err(fail(format!(
                 "{} holds `{}`, which is not part of a TalonSearch index; move it, or change `data_dir`",
                 dir.display(),

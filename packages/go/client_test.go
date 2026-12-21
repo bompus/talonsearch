@@ -303,3 +303,13 @@ func TestSearchHitKeepsItsJSONShape(t *testing.T) {
 		}
 	}
 }
+
+func TestSyncRefusesAnEmptyFilter(t *testing.T) {
+	if err := checkSyncFilter(&FilterSpec{}); err == nil {
+		t.Fatal("an empty filter must be refused")
+	}
+	tenant := uint32(0)
+	if err := checkSyncFilter(&FilterSpec{TenantID: &tenant}); err != nil {
+		t.Fatal(err)
+	}
+}

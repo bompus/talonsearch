@@ -1,4 +1,4 @@
-import { assertDocId, takeBatches } from "./batch.ts";
+import { assertDocId, syncFilter, takeBatches } from "./batch.ts";
 import type {
   DocId,
   DocInput,
@@ -527,11 +527,9 @@ export class TalonHttpClient {
     opts: SyncOptions = {},
   ): Promise<SyncReport> {
     const base = `/indexes/${encodeURIComponent(index)}/sync`;
-    const { sync_id } = await this.requestJson<{ sync_id: string }>(
-      "POST",
-      base,
-      opts.filter ? { filter: opts.filter } : {},
-    );
+    const { sync_id } = await this.requestJson<{ sync_id: string }>("POST", base, {
+      filter: syncFilter(opts),
+    });
     const route = `${base}/${sync_id}`;
     try {
       for await (const batch of jsonBatches(docs)) {

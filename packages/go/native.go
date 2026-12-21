@@ -643,6 +643,9 @@ type NativeSyncSession struct {
 func (idx *NativeIndex) BeginSync(filter *FilterSpec) (*NativeSyncSession, error) {
 	cmd := map[string]any{"op": "sync_begin"}
 	if filter != nil {
+		if err := checkSyncFilter(filter); err != nil {
+			return nil, err
+		}
 		cmd["filter"] = filter
 	}
 	resp, err := idx.execJSON(cmd)

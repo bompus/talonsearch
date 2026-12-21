@@ -703,7 +703,7 @@ impl DocMapper {
     fn filter_entry(&self, out: &mut Map<String, Value>, k: &str, v: Value) -> Result<(), String> {
         // A blank tenant or year would read as 0, which is a real tenant and no year limit at all.
         let blank = |v: &Value| match v {
-            Value::Null => Err(format!("filter `{k}` cannot contain null")),
+            Value::Null => Err(format!("filter `{k}` cannot be null")),
             Value::String(s) if s.trim().is_empty() => {
                 Err(format!("filter `{k}` needs a number, got an empty string"))
             }
@@ -724,7 +724,8 @@ impl DocMapper {
             if FILTER_KEYS.contains(&k) {
                 // Query strings and loosely typed callers send numbers as text.
                 let v = match (k, v) {
-                    ("year_min" | "year_max", v) if !v.is_null() => {
+                    (_, Value::Null) => return blank(&Value::Null),
+                    ("year_min" | "year_max", v) => {
                         blank(&v)?;
                         year_of(k, &v)?.into()
                     }
@@ -773,7 +774,6 @@ impl DocMapper {
             }
         };
         match (slot, v) {
-            (_, Value::Null) if k == slot.name() => Ok(()),
             (Slot::Year, Value::Object(range)) => {
                 for (rk, rv) in range {
                     let key = match rk.as_str() {

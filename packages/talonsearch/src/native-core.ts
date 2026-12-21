@@ -1,4 +1,4 @@
-import { assertDocId, takeBatches } from "./batch.ts";
+import { assertDocId, syncFilter, takeBatches } from "./batch.ts";
 import type {
   DocId,
   DocInput,
@@ -378,7 +378,7 @@ export class TalonNativeIndexBase<D extends object = DocInput, Id extends DocId 
    * `allowEmpty`. Pass `filter` to limit which documents may be deleted.
    */
   sync(docs: Iterable<D>, opts: SyncOptions = {}): SyncReport {
-    const id = JSON.stringify(this.exec({ op: "sync_begin", filter: opts.filter ?? {} }).sync_id);
+    const id = JSON.stringify(this.exec({ op: "sync_begin", filter: syncFilter(opts) }).sync_id);
     try {
       this.execBatches(docs, (json) => {
         this.execRaw(`{"op":"sync_put","sync_id":${id},"docs":${json}}`);

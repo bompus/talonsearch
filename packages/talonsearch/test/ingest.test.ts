@@ -175,6 +175,13 @@ describe("mapped documents, update and sync", () => {
     expect(await http.upsert("stream", rows())).toBe(2);
   });
 
+  test("a sync whose filter lost its value is refused before anything is sent", async () => {
+    const tenant = undefined as unknown as number;
+    for (const opts of [{ filter: { tenant_id: tenant } }, { filter: {} }]) {
+      await expect(http.sync("acl", [{ id: 1, title: "x" }], opts)).rejects.toThrow("filter");
+    }
+  });
+
   test("an ID called `get` and text year bounds work over HTTP", async () => {
     await http.createIndex("odd", {
       schema: { id_type: "string", fields: { year: "made" }, stored: ["price"] },

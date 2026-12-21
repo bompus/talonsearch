@@ -197,6 +197,20 @@ fn aggregate_meta(segments: &[Arc<MmapSegment>], tombstones: &[SegmentTombstones
     }
 }
 
+/// `true` when the engine itself writes a file of this name at the top of an index directory.
+pub fn is_index_file(name: &str) -> bool {
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let segment = |s: &str| s.strip_prefix("seg_").is_some_and(digits);
+    let name = name.strip_suffix(".tmp").unwrap_or(name);
+    matches!(name, "manifest.json" | "schema.json" | "writer.lock" | "l0.wal" | "state.shm")
+        || segment(name)
+        || name
+            .strip_prefix("tomb_")
+            .and_then(|s| s.strip_suffix(".roar"))
+            .and_then(|s| s.split_once('_'))
+            .is_some_and(|(generation, seg)| digits(generation) && segment(seg))
+}
+
 fn load_tombstone_file(root_dir: &Path, rel: Option<&str>) -> std::io::Result<RoaringBitmap> {
     let Some(name) = rel else {
         return Ok(RoaringBitmap::new());

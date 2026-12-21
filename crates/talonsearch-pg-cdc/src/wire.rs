@@ -1009,17 +1009,18 @@ pub fn run_replication_stream(cfg: &PgReplConfig, processor: &mut CdcProcessor) 
     let mut commits_total = 0u64;
     let mut backoff_ms = 500u64;
     let mut reconnects = 0u32;
-    let mut reconnecting = false;
+    let mut slot_seen = None;
 
     loop {
         let session_started = Instant::now();
         let commits_before = commits_total;
-        let session =
-            if reconnecting { check_slot_kept(cfg, processor) } else { Ok(()) }.and_then(|()| {
-                run_replication_session(cfg, processor, &mut backfill_done, &mut commits_total)
-            });
-        reconnecting = true;
-        match session {
+        match run_replication_session(
+            cfg,
+            processor,
+            &mut backfill_done,
+            &mut commits_total,
+            &mut slot_seen,
+        ) {
             Ok(()) => return Ok(()),
             Err(e) => {
                 if !is_retryable_stream_error(&e) {
@@ -1047,35 +1048,58 @@ pub fn run_replication_stream(cfg: &PgReplConfig, processor: &mut CdcProcessor) 
     }
 }
 
-/// Fails when the slot was dropped or recreated while disconnected, since the changes made in
-/// between are lost. The server is only ever told of positions already saved, so a slot further
-/// ahead than that is a new one under the old name.
-fn check_slot_kept(cfg: &PgReplConfig, processor: &CdcProcessor) -> io::Result<()> {
-    let saved = processor.last_lsn();
-    let why = match slot_position(cfg)? {
-        None => "no longer exists",
-        Some(slot) if saved > 0 && slot > saved => "was recreated",
-        Some(_) => return Ok(()),
+/// Fails when the slot was dropped or recreated since this process first saw it at `seen`, because
+/// the changes made in between are lost. The server is only ever told of positions already saved,
+/// so a slot further ahead than those is a new one under the old name.
+fn check_slot_kept(
+    stream: &mut PgStream,
+    cfg: &PgReplConfig,
+    saved: u64,
+    seen: &mut Option<u64>,
+) -> io::Result<()> {
+    write_simple_query(stream, &slot_position_sql(cfg))?;
+    let (rows, err) = wait_for_query_rows(stream)?;
+    if let Some((code, msg)) = err {
+        return Err(io::Error::other(format!("cannot read the replication slot ({code}): {msg}")));
+    }
+    let slot = rows.into_iter().next().map(slot_position_of).transpose()?;
+    let why = match (*seen, slot) {
+        // Not created yet, or seen for the first time.
+        (None, _) => {
+            *seen = slot;
+            return Ok(());
+        }
+        (Some(_), None) => "no longer exists",
+        (Some(first), Some(now)) if now > first.max(saved) => "was recreated",
+        _ => return Ok(()),
     };
     Err(io::Error::new(
         io::ErrorKind::InvalidData,
-        format!("replication slot {} {why}, so changes were missed; start again to read the tables from the beginning", cfg.slot),
+        format!(
+            "replication slot {} {why}, so changes were missed; start again to read the tables from the beginning",
+            cfg.slot
+        ),
     ))
+}
+
+fn slot_position_sql(cfg: &PgReplConfig) -> String {
+    format!(
+        "SELECT COALESCE(confirmed_flush_lsn, '0/0')::text FROM pg_replication_slots WHERE slot_name = '{}'",
+        cfg.slot
+    )
+}
+
+fn slot_position_of(row: Vec<Option<String>>) -> io::Result<u64> {
+    parse_lsn(&row.into_iter().next().flatten().unwrap_or_default())
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))
 }
 
 /// How far the replication slot has been acknowledged, or `None` when there is no such slot.
 pub fn slot_position(cfg: &PgReplConfig) -> io::Result<Option<u64>> {
     validate_pg_ident(&cfg.slot, "slot")?;
-    let sql = format!(
-        "SELECT COALESCE(confirmed_flush_lsn, '0/0')::text FROM pg_replication_slots WHERE slot_name = '{}'",
-        cfg.slot
-    );
     let mut out = None;
-    query_rows(cfg, &sql, false, |_, row| {
-        let text = row.into_iter().next().flatten().unwrap_or_default();
-        let lsn = parse_lsn(&text)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
-        out = Some(lsn);
+    query_rows(cfg, &slot_position_sql(cfg), false, |_, row| {
+        out = Some(slot_position_of(row)?);
         Ok(())
     })?;
     Ok(out)
@@ -1086,8 +1110,10 @@ fn run_replication_session(
     processor: &mut CdcProcessor,
     backfill_done: &mut bool,
     commits_total: &mut u64,
+    slot_seen: &mut Option<u64>,
 ) -> io::Result<()> {
     let mut stream = connect_pg(cfg, true)?;
+    check_slot_kept(&mut stream, cfg, processor.last_lsn(), slot_seen)?;
 
     // 1. Optionally create logical replication slot (keeping exported snapshot alive for exact backfill).
     let mut ran_exact_backfill = false;
@@ -1095,6 +1121,10 @@ fn run_replication_session(
         let sql = build_create_slot_sql(&cfg.slot, cfg.failover_slot);
         write_simple_query(&mut stream, &sql)?;
         let (rows, err) = wait_for_query_rows(&mut stream)?;
+        if err.is_none() {
+            let point = rows.first().and_then(|r| r.get(1)?.as_deref());
+            *slot_seen = point.and_then(|l| parse_lsn(l).ok());
+        }
         if let Some((code, msg)) = err {
             if code != "42710" {
                 return Err(io::Error::other(format!(

@@ -1,4 +1,4 @@
-import type { DocId } from "./types.ts";
+import type { DocId, SyncOptions } from "./types.ts";
 
 const MAX_BATCH_DOCS = 20_000;
 /** UTF-8 can take three bytes per UTF-16 unit, so this stays under the server's 64 MiB limit. */
@@ -30,6 +30,30 @@ export function takeBatches(): {
 }
 
 /** Rejects numbers JavaScript cannot hold exactly; string IDs pass through. */
+/**
+ * The filter of a sync. JSON drops undefined fields, so a missing tenant would widen the sync to
+ * every tenant and delete their documents.
+ */
+export function syncFilter(opts: SyncOptions): object {
+  if (!Object.hasOwn(opts, "filter")) {
+    return {};
+  }
+  const filter: unknown = opts.filter;
+  if (!filter || typeof filter !== "object") {
+    throw new TypeError("sync: `filter` has no value; leave it out to cover the whole index");
+  }
+  const names = Object.keys(filter);
+  const missing = names.find((k) => (filter as Record<string, unknown>)[k] == null);
+  if (missing !== undefined || names.length === 0) {
+    throw new TypeError(
+      missing === undefined
+        ? "sync: `filter` is empty; leave it out to cover the whole index"
+        : `sync: filter \`${missing}\` has no value`,
+    );
+  }
+  return filter;
+}
+
 export function assertDocId(id: unknown): asserts id is DocId {
   if (typeof id === "string" || id === undefined) {
     return;
