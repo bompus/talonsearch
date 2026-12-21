@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Build release TalonSearch binaries and FFI library and install them atomically
-# into ${TALONSEARCH_PREFIX:-$HOME/.local} so local consumers always run one
-# current build and can verify version drift via `--check`.
+# Build release TalonSearch binaries, FFI library, and TypeScript SDK and install
+# them into an atomic versioned release directory under
+# ${TALONSEARCH_PREFIX:-$HOME/.local}/share/talonsearch/releases/<git_sha>/
+# with a single `current` symlink so consumers never observe ABI skew between
+# SDK code and libtalonsearch_ffi.
 
 unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR
 
@@ -13,7 +15,9 @@ PREFIX="${TALONSEARCH_PREFIX:-$HOME/.local}"
 BIN_DIR="$PREFIX/bin"
 LIB_DIR="$PREFIX/lib"
 SHARE_DIR="$PREFIX/share/talonsearch"
-BUILD_INFO="$SHARE_DIR/build-info.json"
+RELEASES_DIR="$SHARE_DIR/releases"
+CURRENT_LINK="$SHARE_DIR/current"
+BUILD_INFO="$CURRENT_LINK/build-info.json"
 
 MODE="install"
 for arg in "$@"; do
@@ -25,12 +29,15 @@ for arg in "$@"; do
       cat <<'EOF'
 Usage: scripts/install-local.sh [--check]
 
-Builds release talonsearchd, talonsearch-pg-cdc, and libtalonsearch_ffi, then
-atomically installs them into ${TALONSEARCH_PREFIX:-$HOME/.local}/{bin,lib}
-alongside share/talonsearch/build-info.json.
+Builds release talonsearchd, talonsearch-pg-cdc, libtalonsearch_ffi, and the
+TypeScript SDK, stages them into:
+  ${TALONSEARCH_PREFIX:-$HOME/.local}/share/talonsearch/releases/<git_sha>/
+flips the atomic `current` symlink, keeps the last 2 releases, and symlinks
+bin/{talonsearchd,talonsearch-pg-cdc} and lib/libtalonsearch_ffi.* through it.
 
 Options:
-  --check   Exit 0 iff installed artifacts match the current repo HEAD; else 1.
+  --check   Exit 0 iff installed binaries, SDK, lib_sha256, and runtime FFI
+            talon_version()/talon_build_info() match current repo HEAD; else 1.
 EOF
       exit 0
       ;;
@@ -53,17 +60,36 @@ case "$(uname -s)" in
     ;;
 esac
 
+sha256_file() {
+  local target="$1"
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$target" | awk '{ print $1 }'
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 "$target" | awk '{ print $1 }'
+  else
+    python3 -c 'import hashlib,sys; print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' "$target"
+  fi
+}
+
 cd "$REPO_ROOT"
 
 GIT_SHA="$(git rev-parse --short=12 HEAD 2>/dev/null || echo unknown)"
 if [[ "$GIT_SHA" != "unknown" ]] && [[ -n "$(git status --porcelain --untracked-files=no 2>/dev/null || true)" ]]; then
   GIT_SHA="${GIT_SHA}-dirty"
 fi
+CRATES_TREE="$(git rev-parse HEAD:crates 2>/dev/null || echo unknown)"
 PKG_VERSION="$(awk -F '"' '/^version[[:space:]]*=/ { print $2; exit }' "$REPO_ROOT/Cargo.toml")"
+EXPECTED_BUILD_VERSION="${PKG_VERSION}+${GIT_SHA}"
 
 if [[ "$MODE" == "check" ]]; then
   missing=0
-  for target_file in "$BIN_DIR/talonsearchd" "$BIN_DIR/talonsearch-pg-cdc" "$LIB_DIR/$LIB_NAME" "$BUILD_INFO"; do
+  for target_file in \
+    "$CURRENT_LINK" \
+    "$BIN_DIR/talonsearchd" \
+    "$BIN_DIR/talonsearch-pg-cdc" \
+    "$LIB_DIR/$LIB_NAME" \
+    "$CURRENT_LINK/sdk/dist/native.js" \
+    "$BUILD_INFO"; do
     if [[ ! -e "$target_file" ]]; then
       echo "missing installed artifact: $target_file" >&2
       missing=1
@@ -91,11 +117,42 @@ if [[ "$MODE" == "check" ]]; then
     echo "stale build-info.json: expected git_sha '${GIT_SHA}'" >&2
     stale=1
   fi
+
+  actual_sha256="$(sha256_file "$LIB_DIR/$LIB_NAME")"
+  if ! grep -Fq "\"lib_sha256\": \"${actual_sha256}\"" "$BUILD_INFO"; then
+    echo "lib_sha256 mismatch for $LIB_DIR/$LIB_NAME (actual=${actual_sha256})" >&2
+    stale=1
+  fi
+
+  if command -v python3 >/dev/null 2>&1; then
+    ffi_out="$(
+      python3 - "$LIB_DIR/$LIB_NAME" "$EXPECTED_BUILD_VERSION" "$GIT_SHA" <<'PY' 2>&1 || true
+import ctypes, json, sys
+lib_path, want_ver, want_sha = sys.argv[1], sys.argv[2], sys.argv[3]
+lib = ctypes.CDLL(lib_path)
+lib.talon_version.argtypes = []
+lib.talon_version.restype = ctypes.c_char_p
+lib.talon_build_info.argtypes = []
+lib.talon_build_info.restype = ctypes.c_char_p
+got_ver = lib.talon_version().decode("utf-8")
+got_info = json.loads(lib.talon_build_info().decode("utf-8"))
+if got_ver != want_ver or got_info.get("git_sha") != want_sha or got_info.get("build_version") != want_ver:
+    print(f"MISMATCH got_ver={got_ver!r} got_info={got_info!r} want={want_ver!r}")
+    sys.exit(1)
+print("OK")
+PY
+    )"
+    if [[ "$ffi_out" != "OK" ]]; then
+      echo "stale FFI library symbols ($LIB_DIR/$LIB_NAME): $ffi_out" >&2
+      stale=1
+    fi
+  fi
+
   if [[ "$stale" -ne 0 ]]; then
     echo "Run 'bash scripts/install-local.sh' to sync installed artifacts." >&2
     exit 1
   fi
-  echo "talonsearch local install up to date: ${PKG_VERSION}+${GIT_SHA} (${PREFIX})"
+  echo "talonsearch local install up to date: ${EXPECTED_BUILD_VERSION} (${CURRENT_LINK})"
   exit 0
 fi
 
@@ -123,37 +180,92 @@ else
   TALONSEARCH_GIT_SHA="$GIT_SHA" "$CARGO_BIN" build --release --workspace --locked -j "$JOBS"
 fi
 
-mkdir -p "$BIN_DIR" "$LIB_DIR" "$SHARE_DIR"
+if command -v bun >/dev/null 2>&1; then
+  bun run build:pkg
+elif command -v npm >/dev/null 2>&1; then
+  npm run build:pkg
+else
+  echo "neither bun nor npm found to build packages/talonsearch/dist" >&2
+  exit 1
+fi
 
-atomic_install() {
-  local src="$1"
-  local dst="$2"
-  local mode="$3"
-  local tmp="${dst}.tmp.$$"
-  cp -f "$src" "$tmp"
-  chmod "$mode" "$tmp"
-  mv -f "$tmp" "$dst"
-}
+mkdir -p "$BIN_DIR" "$LIB_DIR" "$RELEASES_DIR"
 
-atomic_install "$REPO_ROOT/target/release/talonsearchd" "$BIN_DIR/talonsearchd" 0755
-atomic_install "$REPO_ROOT/target/release/talonsearch-pg-cdc" "$BIN_DIR/talonsearch-pg-cdc" 0755
-atomic_install "$REPO_ROOT/target/release/$LIB_NAME" "$LIB_DIR/$LIB_NAME" 0755
+STAGE_DIR="$RELEASES_DIR/.stage-${GIT_SHA}.$$"
+RELEASE_DIR="$RELEASES_DIR/${GIT_SHA}"
+rm -rf "$STAGE_DIR"
+mkdir -p "$STAGE_DIR/bin" "$STAGE_DIR/lib" "$STAGE_DIR/sdk"
 
+cp -f "$REPO_ROOT/target/release/talonsearchd" "$STAGE_DIR/bin/talonsearchd"
+cp -f "$REPO_ROOT/target/release/talonsearch-pg-cdc" "$STAGE_DIR/bin/talonsearch-pg-cdc"
+cp -f "$REPO_ROOT/target/release/$LIB_NAME" "$STAGE_DIR/lib/$LIB_NAME"
+chmod 0755 "$STAGE_DIR/bin/talonsearchd" "$STAGE_DIR/bin/talonsearch-pg-cdc" "$STAGE_DIR/lib/$LIB_NAME"
+
+cp -R "$REPO_ROOT/packages/talonsearch/dist" "$STAGE_DIR/sdk/dist"
+cp -f "$REPO_ROOT/packages/talonsearch/package.json" "$STAGE_DIR/sdk/package.json"
+
+LIB_SHA256="$(sha256_file "$STAGE_DIR/lib/$LIB_NAME")"
 BUILT_AT_UTC="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
-TMP_INFO="${BUILD_INFO}.tmp.$$"
-cat >"$TMP_INFO" <<EOF
+cat >"$STAGE_DIR/build-info.json" <<EOF
 {
   "version": "${PKG_VERSION}",
   "git_sha": "${GIT_SHA}",
-  "build_version": "${PKG_VERSION}+${GIT_SHA}",
+  "build_version": "${EXPECTED_BUILD_VERSION}",
+  "crates_tree": "${CRATES_TREE}",
+  "lib_sha256": "${LIB_SHA256}",
+  "profile": "release",
   "built_at_utc": "${BUILT_AT_UTC}",
   "prefix": "${PREFIX}",
-  "lib_path": "${LIB_DIR}/${LIB_NAME}"
+  "release_dir": "${RELEASE_DIR}",
+  "lib_path": "${CURRENT_LINK}/lib/${LIB_NAME}",
+  "sdk_path": "${CURRENT_LINK}/sdk/dist/native.js"
 }
 EOF
-chmod 0644 "$TMP_INFO"
-mv -f "$TMP_INFO" "$BUILD_INFO"
+chmod 0644 "$STAGE_DIR/build-info.json"
 
-echo "installed talonsearch ${PKG_VERSION}+${GIT_SHA} -> ${PREFIX}"
+# Replace release dir cleanly if reinstalling the same git_sha (old unlinked inodes remain valid for running readers).
+if [[ -e "$RELEASE_DIR" ]]; then
+  OLD_DIR="$RELEASES_DIR/.old-${GIT_SHA}.$$"
+  mv "$RELEASE_DIR" "$OLD_DIR"
+  mv "$STAGE_DIR" "$RELEASE_DIR"
+  rm -rf "$OLD_DIR"
+else
+  mv "$STAGE_DIR" "$RELEASE_DIR"
+fi
+
+# Atomic symlink flip for `current`, plus convenience symlinks in bin/, lib/, and share/.
+TMP_LINK="$SHARE_DIR/.current.tmp.$$"
+ln -s "releases/${GIT_SHA}" "$TMP_LINK"
+mv -Tf "$TMP_LINK" "$CURRENT_LINK"
+
+atomic_symlink() {
+  local target="$1"
+  local link_path="$2"
+  local tmp="${link_path}.tmp.$$"
+  ln -s "$target" "$tmp"
+  mv -Tf "$tmp" "$link_path"
+}
+
+atomic_symlink "$CURRENT_LINK/bin/talonsearchd" "$BIN_DIR/talonsearchd"
+atomic_symlink "$CURRENT_LINK/bin/talonsearch-pg-cdc" "$BIN_DIR/talonsearch-pg-cdc"
+atomic_symlink "$CURRENT_LINK/lib/$LIB_NAME" "$LIB_DIR/$LIB_NAME"
+atomic_symlink "$CURRENT_LINK/build-info.json" "$SHARE_DIR/build-info.json"
+
+# Keep the active release plus 1 prior release (last 2 total) so in-flight consumers finish cleanly.
+kept=0
+while IFS= read -r rel_entry; do
+  [[ -n "$rel_entry" ]] || continue
+  base="$(basename -- "$rel_entry")"
+  [[ "$base" == .* ]] && continue
+  if [[ "$base" == "$GIT_SHA" ]]; then
+    continue
+  fi
+  kept=$((kept + 1))
+  if [[ "$kept" -gt 1 ]]; then
+    rm -rf "$rel_entry"
+  fi
+done < <(find "$RELEASES_DIR" -mindepth 1 -maxdepth 1 -type d -printf '%T@ %p\n' 2>/dev/null | sort -rn | awk '{ $1=""; sub(/^ /, ""); print }')
+
+echo "installed talonsearch ${EXPECTED_BUILD_VERSION} -> ${RELEASE_DIR}"
 "$BIN_DIR/talonsearchd" --version
 "$BIN_DIR/talonsearch-pg-cdc" --version

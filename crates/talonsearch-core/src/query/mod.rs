@@ -17,8 +17,8 @@ use self::scorers::{
     search_l1_match_all, search_l1_metas_scored, search_l1_synonym_and, search_l1_terms_general,
 };
 use crate::analyzer::{
-    highlight_phrase_exact_opts, highlight_snippet_at_pos_opts, highlight_snippet_opts, Analyzer,
-    SnippetOpts,
+    highlight_phrase_exact_opts, highlight_prefix_snippet_opts, highlight_snippet_at_pos_opts,
+    highlight_snippet_opts, Analyzer, SnippetOpts,
 };
 use crate::codec::{bm25f_score_from_qtf, idf, pack_bm25f_tf};
 use crate::dict::{FrontCodedBlockCache, TermMeta};
@@ -361,7 +361,7 @@ pub fn execute_search_multi(
     let mut total_hits = 0u64;
     let mut merged_facets: Option<FacetCounts> = None;
 
-    let (highlight_stems, highlight_is_phrase, want_highlight) = match &req.query {
+    let (highlight_stems, highlight_mode, want_highlight) = match &req.query {
         QueryKind::Terms { terms, require_all, field_mask, highlight_body } => {
             let mut groups: Vec<Vec<String>> = Vec::with_capacity(terms.len());
             let mut flat_stems: Vec<String> = Vec::with_capacity(terms.len());
@@ -575,7 +575,7 @@ pub fn execute_search_multi(
                     merge_into_opt_facets(&mut merged_facets, fc);
                 }
             }
-            (flat_stems, false, *highlight_body)
+            (flat_stems, HighlightMode::Terms, *highlight_body)
         }
 
         QueryKind::Phrase { terms, slop, highlight_body } => {
@@ -653,10 +653,10 @@ pub fn execute_search_multi(
                     }
                 }
             }
-            (stems, true, *highlight_body)
+            (stems, HighlightMode::Phrase, *highlight_body)
         }
 
-        QueryKind::Prefix { prefix, field_mask } => {
+        QueryKind::Prefix { prefix, field_mask, highlight_body } => {
             let lower = prefix.to_lowercase();
             execute_expanded_multi(
                 segments,
@@ -678,7 +678,7 @@ pub fn execute_search_multi(
                 &mut total_hits,
                 &mut merged_facets,
             );
-            (Vec::new(), false, false)
+            (vec![lower], HighlightMode::Prefix, *highlight_body)
         }
 
         QueryKind::Infix { needle, field_mask } => {
@@ -703,7 +703,7 @@ pub fn execute_search_multi(
                 &mut total_hits,
                 &mut merged_facets,
             );
-            (Vec::new(), false, false)
+            (Vec::new(), HighlightMode::Terms, false)
         }
 
         QueryKind::Fuzzy { term, max_dist } => {
@@ -731,7 +731,7 @@ pub fn execute_search_multi(
                 &mut total_hits,
                 &mut merged_facets,
             );
-            (Vec::new(), false, false)
+            (Vec::new(), HighlightMode::Terms, false)
         }
 
         QueryKind::MatchAll => {
@@ -784,7 +784,7 @@ pub fn execute_search_multi(
                     merge_into_opt_facets(&mut merged_facets, fc);
                 }
             }
-            (Vec::new(), false, false)
+            (Vec::new(), HighlightMode::Terms, false)
         }
     };
 
@@ -921,7 +921,7 @@ pub fn execute_search_multi(
                                 &doc.body,
                                 h.body_pos,
                                 &highlight_stems,
-                                highlight_is_phrase,
+                                highlight_mode,
                                 schema.stemmer,
                                 snip_opts,
                             ));
@@ -952,7 +952,7 @@ pub fn execute_search_multi(
                                     &doc.body,
                                     h.body_pos,
                                     &highlight_stems,
-                                    highlight_is_phrase,
+                                    highlight_mode,
                                     schema.stemmer,
                                     snip_opts,
                                 ));
@@ -984,7 +984,7 @@ pub fn execute_search_multi(
                                     body,
                                     h.body_pos,
                                     &highlight_stems,
-                                    highlight_is_phrase,
+                                    highlight_mode,
                                     schema.stemmer,
                                     snip_opts,
                                 )
@@ -995,7 +995,7 @@ pub fn execute_search_multi(
                                     code,
                                     body,
                                     &highlight_stems,
-                                    highlight_is_phrase,
+                                    highlight_mode,
                                     schema.stemmer,
                                     snip_opts,
                                 )
@@ -1109,24 +1109,36 @@ fn build_hit_explanation(
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HighlightMode {
+    Terms,
+    Phrase,
+    Prefix,
+}
+
 #[inline]
 fn render_snippet_body_opt(
     body: &str,
     body_pos: Option<u32>,
     stems: &[String],
-    is_phrase: bool,
+    mode: HighlightMode,
     stemmer: crate::schema::StemmerMode,
     opts: SnippetOpts<'_>,
 ) -> Option<String> {
-    if is_phrase {
-        // Phrase queries carry exact `body_pos` whenever decoded from full positions. When `None`
-        // (e.g. Pass-1 title-only index hit or title/code-only match), verify exact phrase in
-        // `body` via first-byte-filtered scan before falling back to `title`/`code`.
-        return body_pos
-            .and_then(|pos| highlight_snippet_at_pos_opts(body, pos, stems.len(), opts))
-            .or_else(|| highlight_phrase_exact_opts(body, stems, stemmer, opts));
+    match mode {
+        HighlightMode::Phrase => {
+            // Phrase queries carry exact `body_pos` whenever decoded from full positions. When `None`
+            // (e.g. Pass-1 title-only index hit or title/code-only match), verify exact phrase in
+            // `body` via first-byte-filtered scan before falling back to `title`/`code`.
+            body_pos
+                .and_then(|pos| highlight_snippet_at_pos_opts(body, pos, stems.len(), opts))
+                .or_else(|| highlight_phrase_exact_opts(body, stems, stemmer, opts))
+        }
+        HighlightMode::Prefix => {
+            stems.first().and_then(|pfx| highlight_prefix_snippet_opts(body, pfx, opts))
+        }
+        HighlightMode::Terms => highlight_snippet_opts(body, stems, false, stemmer, opts),
     }
-    highlight_snippet_opts(body, stems, false, stemmer, opts)
 }
 
 #[inline]
@@ -1135,19 +1147,34 @@ fn render_snippet_fallback(
     code: &str,
     body: &str,
     stems: &[String],
-    is_phrase: bool,
+    mode: HighlightMode,
     stemmer: crate::schema::StemmerMode,
     opts: SnippetOpts<'_>,
 ) -> String {
-    if let Some(s) = highlight_snippet_opts(title, stems, is_phrase, stemmer, opts) {
-        return s;
-    }
-    if let Some(s) = highlight_snippet_opts(code, stems, is_phrase, stemmer, opts) {
-        return s;
-    }
-    if is_phrase {
-        if let Some(s) = highlight_snippet_opts(body, stems, true, stemmer, opts) {
-            return s;
+    match mode {
+        HighlightMode::Prefix => {
+            if let Some(pfx) = stems.first() {
+                if let Some(s) = highlight_prefix_snippet_opts(title, pfx, opts) {
+                    return s;
+                }
+                if let Some(s) = highlight_prefix_snippet_opts(code, pfx, opts) {
+                    return s;
+                }
+            }
+        }
+        HighlightMode::Phrase | HighlightMode::Terms => {
+            let is_phrase = mode == HighlightMode::Phrase;
+            if let Some(s) = highlight_snippet_opts(title, stems, is_phrase, stemmer, opts) {
+                return s;
+            }
+            if let Some(s) = highlight_snippet_opts(code, stems, is_phrase, stemmer, opts) {
+                return s;
+            }
+            if is_phrase {
+                if let Some(s) = highlight_snippet_opts(body, stems, true, stemmer, opts) {
+                    return s;
+                }
+            }
         }
     }
     let src = if body.is_empty() { title } else { body };
@@ -1162,13 +1189,12 @@ fn render_snippet_fields(
     body: &str,
     body_pos: Option<u32>,
     stems: &[String],
-    is_phrase: bool,
+    mode: HighlightMode,
     stemmer: crate::schema::StemmerMode,
     opts: SnippetOpts<'_>,
 ) -> String {
-    render_snippet_body_opt(body, body_pos, stems, is_phrase, stemmer, opts).unwrap_or_else(|| {
-        render_snippet_fallback(title, code, body, stems, is_phrase, stemmer, opts)
-    })
+    render_snippet_body_opt(body, body_pos, stems, mode, stemmer, opts)
+        .unwrap_or_else(|| render_snippet_fallback(title, code, body, stems, mode, stemmer, opts))
 }
 
 /// Zero-allocation fast path for single-term queries on a clean single segment (Q1/Q2/Q6/Q7).

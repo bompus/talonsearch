@@ -148,7 +148,11 @@ pub fn parse_query(input: &str, limit: usize) -> SearchRequest {
     {
         let pfx = rest[..rest.len() - 1].to_lowercase();
         if !pfx.is_empty() && pfx.chars().all(char::is_alphanumeric) {
-            return make_req(QueryKind::Prefix { prefix: pfx, field_mask }, Vec::new(), false);
+            return make_req(
+                QueryKind::Prefix { prefix: pfx, field_mask, highlight_body: false },
+                Vec::new(),
+                false,
+            );
         }
     }
 

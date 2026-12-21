@@ -49,11 +49,12 @@ function git(args, rejectStderr = false) {
 }
 
 function cratesSourceStamp() {
+  const head = git(["rev-parse", "--short=12", "HEAD"]);
   const tree = git(["rev-parse", "HEAD:crates"]);
-  if (!tree) {
+  if (!head || !tree) {
     return null;
   }
-  const base = tree.toString().trim();
+  const base = `${head.toString().trim()}:${tree.toString().trim()}`;
   const untracked = git(
     [
       "ls-files",

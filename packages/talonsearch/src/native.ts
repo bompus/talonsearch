@@ -212,8 +212,10 @@ function moduleDir(): string {
  * Resolves the native `talonsearch_ffi` shared library in order:
  * 1. Explicit `libPath` argument
  * 2. `TALONSEARCH_LIB_PATH` environment variable
- * 3. Precompiled `@talonsearch/<platform>-<arch>` optionalDependency
- * 4. Local workspace build (`target/release/libtalonsearch_ffi.{so,dylib,dll}`)
+ * 3. Versioned release sibling (`../../lib/<file>` alongside an installed `sdk/dist/` release)
+ * 4. Precompiled `@talonsearch/<platform>-<arch>` optionalDependency
+ * 5. Local workspace build (`target/release/libtalonsearch_ffi.{so,dylib,dll}`)
+ * 6. User-installed current release (`~/.local/share/talonsearch/current/lib/<file>` / `~/.local/lib/<file>`)
  */
 export function resolveNativeLibraryPath(explicitPath?: string): string {
   if (explicitPath) {
@@ -225,6 +227,12 @@ export function resolveNativeLibraryPath(explicitPath?: string): string {
   }
 
   const file = nativeLibFilename();
+  const dir = moduleDir();
+  const releaseSibling = path.resolve(dir, "../../lib", file);
+  if (fs.existsSync(releaseSibling) && fs.existsSync(path.resolve(dir, "../../build-info.json"))) {
+    return releaseSibling;
+  }
+
   const pkgName = `@talonsearch/${process.platform}-${process.arch}`;
   try {
     const req = createRequire(import.meta.url);
@@ -233,15 +241,27 @@ export function resolveNativeLibraryPath(explicitPath?: string): string {
       return candidate;
     }
   } catch {
-    // Optional platform package not installed; fall through to local workspace build.
+    // Optional platform package not installed; fall through to local workspace / installed release.
   }
 
-  const localRelease = path.resolve(moduleDir(), "../../../target/release", file);
+  const localRelease = path.resolve(dir, "../../../target/release", file);
   if (fs.existsSync(localRelease)) {
     return localRelease;
   }
   const home = process.env["HOME"];
   if (home) {
+    const currentInstalled = path.join(
+      home,
+      ".local",
+      "share",
+      "talonsearch",
+      "current",
+      "lib",
+      file,
+    );
+    if (fs.existsSync(currentInstalled)) {
+      return currentInstalled;
+    }
     const userInstalled = path.join(home, ".local", "lib", file);
     if (fs.existsSync(userInstalled)) {
       return userInstalled;

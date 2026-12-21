@@ -166,6 +166,8 @@ pub enum QueryKind {
         prefix: String,
         #[serde(default)]
         field_mask: FieldMask,
+        #[serde(default)]
+        highlight_body: bool,
     },
     Infix {
         needle: String,
@@ -343,13 +345,11 @@ impl ParsedSearchRequest {
         if self.highlight_body {
             match &mut req.query {
                 QueryKind::Terms { highlight_body, .. }
-                | QueryKind::Phrase { highlight_body, .. } => {
+                | QueryKind::Phrase { highlight_body, .. }
+                | QueryKind::Prefix { highlight_body, .. } => {
                     *highlight_body = true;
                 }
-                QueryKind::Prefix { .. }
-                | QueryKind::Infix { .. }
-                | QueryKind::Fuzzy { .. }
-                | QueryKind::MatchAll => {}
+                QueryKind::Infix { .. } | QueryKind::Fuzzy { .. } | QueryKind::MatchAll => {}
             }
         }
         req

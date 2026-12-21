@@ -2643,4 +2643,61 @@ mod tests {
         drop(eng);
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn multi_term_cluster_and_prefix_snippet_highlighting() {
+        let dir = std::env::temp_dir().join(format!("talon_snip_multi_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+
+        let filler = "unrelated context text ".repeat(20);
+        let docs = vec![DocInput {
+            id: 1,
+            title: "Session Notes".into(),
+            body: format!(
+                "Early mention of Tank alone. {filler} Later decision: Tank Dell rejected as stale during cleanup. Also worktree and worktrees stay isolated."
+            ),
+            ..DocInput::default()
+        }];
+        let (eng, _) = TalonEngine::build_from_docs_with_schema(
+            &docs,
+            &dir,
+            IndexSchema { stemmer: StemmerMode::None, ..IndexSchema::default() },
+            1,
+        )
+        .unwrap();
+
+        // 1. Multi-term Terms query must center on the densest cluster and wrap ALL matched terms.
+        let mut q_multi = parse_query("Tank Dell rejected stale", 5);
+        if let QueryKind::Terms { ref mut highlight_body, .. } = q_multi.query {
+            *highlight_body = true;
+        }
+        q_multi.highlight_pre = Some(">>>".into());
+        q_multi.highlight_post = Some("<<<".into());
+        q_multi.snippet_chars = Some(120);
+        let r_multi = eng.search(&q_multi);
+        let sn = r_multi.hits[0].snippet.as_deref().expect("multi-term snippet present");
+        assert!(sn.contains(">>>Tank<<<"), "missing Tank highlight: {sn:?}");
+        assert!(sn.contains(">>>Dell<<<"), "missing Dell highlight: {sn:?}");
+        assert!(sn.contains(">>>rejected<<<"), "missing rejected highlight: {sn:?}");
+        assert!(sn.contains(">>>stale<<<"), "missing stale highlight: {sn:?}");
+
+        // 2. Prefix query (`worktree*`) with highlight_body must produce a highlighted snippet.
+        let parsed_pfx = ParsedSearchRequest {
+            query: "worktree*".into(),
+            limit: 5,
+            highlight_body: true,
+            highlight_pre: Some(">>>".into()),
+            highlight_post: Some("<<<".into()),
+            ..ParsedSearchRequest::default()
+        };
+        let r_pfx = eng.search(&parsed_pfx.into_search_request());
+        let pfx_sn = r_pfx.hits[0].snippet.as_deref().expect("prefix snippet present");
+        assert!(
+            pfx_sn.contains(">>>worktree<<<") && pfx_sn.contains(">>>worktrees<<<"),
+            "prefix highlights missing: {pfx_sn:?}"
+        );
+
+        drop(eng);
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

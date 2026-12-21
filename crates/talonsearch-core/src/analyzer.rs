@@ -430,8 +430,101 @@ pub fn highlight_snippet_at_pos_opts(
     }
 }
 
+fn format_window_multi_opts(
+    body: &str,
+    matches: &[(usize, usize, usize)],
+    num_terms: usize,
+    opts: SnippetOpts<'_>,
+) -> String {
+    let max_c = opts.max_chars.clamp(24, 4096);
+    if matches.len() == 1 {
+        let (ms, me, _) = matches[0];
+        return format_window_opts(body, ms, me, opts);
+    }
+    // Sliding window over matched spans maximizing (distinct_terms, total_matches, -span).
+    let mut term_counts = vec![0u32; num_terms.max(1)];
+    let mut distinct = 0usize;
+    let mut best_l = 0usize;
+    let mut best_r = 0usize;
+    let mut best_distinct = 0usize;
+    let mut best_count = 0usize;
+    let mut best_span = usize::MAX;
+    let mut l = 0usize;
+    for r in 0..matches.len() {
+        let ti = matches[r].2.min(term_counts.len() - 1);
+        if term_counts[ti] == 0 {
+            distinct += 1;
+        }
+        term_counts[ti] += 1;
+        while l < r && matches[r].1.saturating_sub(matches[l].0) > max_c {
+            let lti = matches[l].2.min(term_counts.len() - 1);
+            term_counts[lti] -= 1;
+            if term_counts[lti] == 0 {
+                distinct -= 1;
+            }
+            l += 1;
+        }
+        let count = r - l + 1;
+        let span = matches[r].1.saturating_sub(matches[l].0);
+        if distinct > best_distinct
+            || (distinct == best_distinct && count > best_count)
+            || (distinct == best_distinct && count == best_count && span < best_span)
+        {
+            best_distinct = distinct;
+            best_count = count;
+            best_span = span;
+            best_l = l;
+            best_r = r;
+        }
+    }
+
+    let cluster_s = matches[best_l].0;
+    let cluster_e = matches[best_r].1;
+    let pad = max_c.saturating_sub(cluster_e.saturating_sub(cluster_s));
+    let pre_ctx = (pad / 3).min(256);
+    let mut win_start = cluster_s.saturating_sub(pre_ctx);
+    while win_start > 0 && !body.is_char_boundary(win_start) {
+        win_start -= 1;
+    }
+    let mut win_end = (win_start + max_c).max(cluster_e).min(body.len());
+    while win_end < body.len() && !body.is_char_boundary(win_end) {
+        win_end += 1;
+    }
+
+    let mut out = String::with_capacity(
+        (win_end - win_start) + best_count * (opts.pre.len() + opts.post.len()) + 8,
+    );
+    if win_start > 0 {
+        out.push_str("...");
+    }
+    let mut cursor = win_start;
+    for &(ms, me, _) in matches {
+        if me <= win_start {
+            continue;
+        }
+        if ms >= win_end {
+            break;
+        }
+        if ms < cursor || me > win_end {
+            continue;
+        }
+        out.push_str(&body[cursor..ms]);
+        out.push_str(opts.pre);
+        out.push_str(&body[ms..me]);
+        out.push_str(opts.post);
+        cursor = me;
+    }
+    out.push_str(&body[cursor..win_end]);
+    if win_end < body.len() {
+        out.push_str("...");
+    }
+    out
+}
+
 /// Streaming highlighter returning `Some(window)` when at least one query stem or phrase matches
 /// `text`, or `None` when `text` contains no match (allowing callers to fall back to `title`/`code`).
+/// For multi-term queries (`!is_phrase`), centers on the densest cluster of distinct query terms
+/// and highlights every matched token inside the window.
 pub fn highlight_snippet_opts(
     text: &str,
     query_stems: &[String],
@@ -445,19 +538,16 @@ pub fn highlight_snippet_opts(
     let analyzer = Analyzer::new(mode);
     let qlen = query_stems.len();
     let mut buf = [0u8; 64];
-    let mut first_single: Option<(usize, usize)> = None;
+    let mut matches: Vec<(usize, usize, usize)> = Vec::new();
     let mut phrase_start_byte = 0usize;
     let mut matched_prefix = 0usize;
-    let mut found_match: Option<(usize, usize)> = None;
+    let mut found_phrase: Option<(usize, usize)> = None;
 
     for_each_token_span(text, |_tok_idx, s, i| {
         let tok_slice = &text[s..i];
         let mut check_stem = |stem: &str| -> Option<(usize, usize)> {
-            if first_single.is_none() && query_stems.iter().any(|q| q == stem) {
-                first_single = Some((s, i));
-                if !is_phrase || qlen < 2 {
-                    return Some((s, i));
-                }
+            if let Some(ti) = query_stems.iter().position(|q| q == stem) {
+                matches.push((s, i, ti));
             }
             if is_phrase && qlen >= 2 {
                 if stem == query_stems[matched_prefix] {
@@ -494,13 +584,63 @@ pub fn highlight_snippet_opts(
             analyzer.with_stem_lower(&lower, &mut check_stem)
         };
         if let Some(m) = hit {
-            found_match = Some(m);
+            found_phrase = Some(m);
             return false;
         }
         true
     });
 
-    found_match.or(first_single).map(|(ms, me)| format_window_opts(text, ms, me, opts))
+    if let Some((ms, me)) = found_phrase {
+        return Some(format_window_opts(text, ms, me, opts));
+    }
+    if matches.is_empty() {
+        return None;
+    }
+    Some(format_window_multi_opts(text, &matches, qlen, opts))
+}
+
+/// Prefix snippet highlighter: highlights every token whose lowercased surface starts with
+/// `prefix_lower`, centered on the densest window.
+pub fn highlight_prefix_snippet_opts(
+    text: &str,
+    prefix_lower: &str,
+    opts: SnippetOpts<'_>,
+) -> Option<String> {
+    if text.is_empty() || prefix_lower.is_empty() {
+        return None;
+    }
+    let mut buf = [0u8; 64];
+    let mut matches: Vec<(usize, usize, usize)> = Vec::new();
+    let pfx_bytes = prefix_lower.as_bytes();
+    let pfx_ascii = prefix_lower.is_ascii();
+    for_each_token_span(text, |_tok_idx, s, i| {
+        let tok_slice = &text[s..i];
+        let matched = if pfx_ascii && tok_slice.is_ascii() {
+            tok_slice.len() >= pfx_bytes.len()
+                && tok_slice.as_bytes()[..pfx_bytes.len()].eq_ignore_ascii_case(pfx_bytes)
+        } else if tok_slice.is_ascii() && tok_slice.len() <= buf.len() {
+            let bytes = tok_slice.as_bytes();
+            for (dst, &src) in buf[..bytes.len()].iter_mut().zip(bytes) {
+                *dst = src.to_ascii_lowercase();
+            }
+            #[expect(
+                unsafe_code,
+                reason = "ASCII alphanumeric token lowercased into stack buffer is valid UTF-8"
+            )]
+            let lower = unsafe { std::str::from_utf8_unchecked(&buf[..bytes.len()]) };
+            lower.starts_with(prefix_lower)
+        } else {
+            tok_slice.to_lowercase().starts_with(prefix_lower)
+        };
+        if matched {
+            matches.push((s, i, 0));
+        }
+        true
+    });
+    if matches.is_empty() {
+        return None;
+    }
+    Some(format_window_multi_opts(text, &matches, 1, opts))
 }
 
 /// Fast exact-phrase-only highlighter with first-byte ASCII pre-filtering (skips ~95% of tokens
