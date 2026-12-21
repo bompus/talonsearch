@@ -392,6 +392,29 @@ function databaseSuite(label: string, start: (dir: string) => Promise<Sql>, stop
         expect((await products.getDoc(uuid(7)))?.["name"]).toBe("Lost Lantern");
       }
 
+      if (!pg) {
+        // The server may delete the change log that the saved position points into.
+        serve?.kill("SIGTERM");
+        await until("a stop", async () => serve?.exitCode !== null || serve.signalCode);
+        db.exec(`INSERT INTO products (id, name) VALUES ('${uuid(6)}', 'Purged Pitcher')`);
+        db.exec("FLUSH BINARY LOGS");
+        // It keeps a log that the old connection still reads, so ask until it lets go.
+        await until("the purge", async () => {
+          db.exec("PURGE BINARY LOGS BEFORE NOW() + INTERVAL 1 DAY");
+          const logs = fs.readdirSync(path.join(tmpDir, `db-${label}`));
+          return logs.filter((f) => /^bin\.\d+$/.test(f)).length === 1;
+        });
+        await startServe();
+        await until("the purged row", async () => (await products.getDoc(uuid(6))) !== null);
+        expect(log).toContain("deleted the binlog");
+        db.exec(`UPDATE products SET price = 3 WHERE id = '${uuid(6)}'`);
+        await until(
+          "a later change",
+          async () => (await products.getDoc(uuid(6)))?.["price"] === 3,
+        );
+        expect(serve?.exitCode).toBeNull();
+      }
+
       config.indexes.again = config.indexes.products;
       fs.writeFileSync(file, JSON.stringify(config));
       serve?.kill("SIGTERM");
@@ -542,6 +565,37 @@ describe.skipIf(!PG_BIN)("PostgreSQL failover", () => {
       await both("the first fill", async (s) => (await s.stale()).length === 0);
       a.sql("INSERT INTO t VALUES (2, 'Second')");
       await both("a live change", async (s) => (await s.hits("second")) === 1);
+      if (!loseChanges) {
+        // A routine restart ends the stream politely, which must not end `serve`.
+        a.ctl("-m", "fast", "restart");
+        a.sql("INSERT INTO t VALUES (5, 'Fifth')");
+        await both("a change after a restart", async (s) => (await s.hits("fifth")) === 1);
+        for (const s of servers) {
+          expect(s.proc?.exitCode).toBeNull();
+        }
+
+        // While something else holds its slot, a server is behind and says so.
+        const [, two] = servers;
+        const old = two?.proc;
+        old?.kill("SIGKILL");
+        await until("the kill", async () => old?.signalCode !== null);
+        const holder = spawn(path.join(PG_BIN ?? "", "pg_recvlogical"), [
+          ...["-d", `postgres://app@127.0.0.1:${portA}/postgres`, "-S", "slot_two", "--start"],
+          ...["-f", "/dev/null", "-o", "proto_version=1", "-o", "publication_names=talonsearch"],
+        ]);
+        await until("the slot to be held", async () => {
+          return (
+            a.sql("SELECT active FROM pg_replication_slots WHERE slot_name='slot_two'") === "t"
+          );
+        });
+        two?.start();
+        await until("a longer wait", async () => two?.log.includes("trying again in 4s"));
+        expect(await two?.stale()).toEqual(["t"]);
+        expect(two?.log).not.toContain("following changes");
+        holder.kill("SIGKILL");
+        await both("both to follow again", async (s) => (await s.stale()).length === 0);
+      }
+
       await until("the slots to reach the standby", async () => {
         a.sql("SELECT pg_log_standby_snapshot()");
         return (

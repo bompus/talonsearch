@@ -341,5 +341,5 @@ fn main() -> std::io::Result<()> {
         expect_server: None,
     };
 
-    run_replication_stream(&cfg, &mut processor)
+    run_replication_stream(&cfg, &mut processor, &mut || {})
 }

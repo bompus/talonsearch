@@ -335,7 +335,8 @@ fn main() -> std::io::Result<()> {
         print_ready,
         reconnect_max_ms,
         max_reconnects,
+        expect_server: None,
     };
 
-    run_replication_stream(&cfg, &mut processor)
+    run_replication_stream(&cfg, &mut processor, &mut || {})
 }

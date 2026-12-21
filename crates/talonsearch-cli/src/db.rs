@@ -91,6 +91,7 @@ impl Database {
                 print_ready: false,
                 reconnect_max_ms: 30_000,
                 max_reconnects: Some(0),
+                expect_server: None,
             }));
         }
         Err(fail(
@@ -387,7 +388,9 @@ pub(crate) fn keep_following(
         };
         let res =
             Database::connect_info(url).and_then(|db| follow(db, group, live, data_dir, on_ready));
-        let e = res.err().unwrap_or_else(|| io::Error::other("the change stream ended"));
+        let e = res.err().unwrap_or_else(|| {
+            io::Error::new(io::ErrorKind::UnexpectedEof, "the change stream ended")
+        });
         mark(true);
         let can_wait = if url.starts_with("postgres") {
             pg::is_retryable_stream_error(&e)
@@ -409,14 +412,14 @@ pub(crate) fn keep_following(
 }
 
 /// Fills indexes that need it, then follows the database until the connection ends. `ready` runs
-/// once every index is filled. Each call checks from the start that the saved position still means
+/// once the changes are streaming. Each call checks from the start that the saved position still means
 /// something, because another server may have taken over.
 fn follow(
     mut db: Database,
     group: &str,
     live: &[LiveIndex],
     data_dir: &Path,
-    ready: impl FnOnce(),
+    mut ready: impl FnMut(),
 ) -> io::Result<()> {
     let first = live.first().ok_or_else(|| fail("no live tables"))?;
     let entries = live.iter().map(|l| table_entry(&db, l)).collect::<io::Result<Vec<_>>>()?;
@@ -516,8 +519,7 @@ fn follow(
                 &server_file,
                 format!("{} {}", server.system, server.timeline).as_bytes(),
             )?;
-            ready();
-            pg::run_replication_stream(cfg, &mut p)
+            pg::run_replication_stream(cfg, &mut p, &mut ready)
         }
         Database::Mysql(cfg) => {
             let mut cfg = cfg.clone();
@@ -527,6 +529,7 @@ fn follow(
             let ckpt = data_dir.join(format!(".mysql-{key}.checkpoint"));
             let server_file = data_dir.join(format!(".mysql-{key}.server"));
             let server = mysql::server_identity(&cfg)?;
+            cfg.expect_server = Some(server.clone());
             // Two servers' binlogs have unrelated positions, even when they hold the same rows.
             if ckpt.exists() && !fs::read_to_string(&server_file).is_ok_and(|s| s == server) {
                 eprintln!(
@@ -545,15 +548,14 @@ fn follow(
             if let Some(pos) = start {
                 talonsearch_mysql_cdc::write_checkpoint_atomic(&ckpt, &pos)?;
             }
-            ready();
             let mut p = MysqlCdcProcessor::new_multi(entries, Some(ckpt.clone()))?;
-            mysql::run_replication_stream(&cfg, &mut p).inspect_err(|e| {
-                if e.to_string().contains(MYSQL_BINLOG_GONE) {
-                    eprintln!(
-                        "talonsearch: reading the tables again, because the server deleted the binlog to resume from"
-                    );
-                    let _ = fs::remove_file(&ckpt);
+            mysql::run_replication_stream(&cfg, &mut p, &mut ready).map_err(|e| {
+                if !e.to_string().contains(MYSQL_BINLOG_GONE) {
+                    return e;
                 }
+                eprintln!("talonsearch: reading the tables again, because the server deleted the binlog to resume from");
+                let _ = fs::remove_file(&ckpt);
+                io::Error::new(io::ErrorKind::ConnectionAborted, e.to_string())
             })
         }
     }

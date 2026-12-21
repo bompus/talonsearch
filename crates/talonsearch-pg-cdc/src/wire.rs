@@ -1013,7 +1013,13 @@ fn run_snapshot_backfill(
 /// # Errors
 /// Returns an `io::Error` if connection, TLS, authentication, slot creation, backfill,
 /// replication streaming, or index updates fail permanently.
-pub fn run_replication_stream(cfg: &PgReplConfig, processor: &mut CdcProcessor) -> io::Result<()> {
+///
+/// `on_stream` runs each time the server accepts the stream.
+pub fn run_replication_stream(
+    cfg: &PgReplConfig,
+    processor: &mut CdcProcessor,
+    on_stream: &mut dyn FnMut(),
+) -> io::Result<()> {
     validate_pg_ident(&cfg.slot, "slot")?;
     validate_pg_ident(&cfg.publication, "publication")?;
 
@@ -1035,6 +1041,7 @@ pub fn run_replication_stream(cfg: &PgReplConfig, processor: &mut CdcProcessor) 
             &mut backfill_done,
             &mut commits_total,
             &mut slot_seen,
+            on_stream,
         ) {
             Ok(()) => return Ok(()),
             Err(e) => {
@@ -1140,6 +1147,14 @@ fn identify(stream: &mut PgStream) -> io::Result<ServerIdentity> {
     }
 }
 
+/// Ends a session that reached another server than the checks before it did.
+fn expect_server(stream: &mut PgStream, want: &ServerIdentity) -> io::Result<()> {
+    if identify(stream)? == *want {
+        return Ok(());
+    }
+    Err(io::Error::new(io::ErrorKind::ConnectionAborted, "another server took over"))
+}
+
 /// Identifies the primary. A standby is an error that waiting can fix.
 pub fn server_identity(cfg: &PgReplConfig) -> io::Result<ServerIdentity> {
     identify(&mut connect_pg(cfg, true)?)
@@ -1152,7 +1167,12 @@ pub fn timeline_end(
     now: &ServerIdentity,
     timeline: u32,
 ) -> io::Result<Option<u64>> {
+    // Timelines only go up, and the first one has no history to ask for.
+    if now.timeline <= timeline {
+        return Ok(None);
+    }
     let mut stream = connect_pg(cfg, true)?;
+    expect_server(&mut stream, now)?;
     let rows = walsender_rows(&mut stream, &format!("TIMELINE_HISTORY {}", now.timeline))?;
     let text = rows.into_iter().next().and_then(|r| r.into_iter().nth(1)?).unwrap_or_default();
     Ok(parse_timeline_end(&text, timeline))
@@ -1184,15 +1204,11 @@ fn run_replication_session(
     backfill_done: &mut bool,
     commits_total: &mut u64,
     slot_seen: &mut Option<u64>,
+    on_stream: &mut dyn FnMut(),
 ) -> io::Result<()> {
     let mut stream = connect_pg(cfg, true)?;
     if let Some(want) = &cfg.expect_server {
-        if identify(&mut stream)? != *want {
-            return Err(io::Error::new(
-                io::ErrorKind::ConnectionAborted,
-                "another server took over",
-            ));
-        }
+        expect_server(&mut stream, want)?;
     }
     check_slot_kept(&mut stream, cfg, processor.last_lsn(), slot_seen)?;
 
@@ -1266,6 +1282,7 @@ fn run_replication_session(
         "talonsearch-pg-cdc: streaming {}:{} db={} slot={} pub={} from lsn={start_lsn}",
         cfg.host, cfg.port, cfg.database, cfg.slot, cfg.publication
     );
+    on_stream();
     if cfg.print_ready {
         println!("READY lsn={start_lsn} backfilled={}", processor.stats.backfilled);
         let _ = io::stdout().flush();
@@ -1341,7 +1358,13 @@ fn run_replication_session(
                     _ => {}
                 }
             }
-            b'c' => return Ok(()),
+            // A clean end: the server is shutting down or switching over.
+            b'c' => {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "the server ended the stream",
+                ))
+            }
             b'E' => {
                 let (code, msg) = parse_error_response(&payload);
                 return Err(io::Error::other(format!("PostgreSQL stream error ({code}): {msg}")));

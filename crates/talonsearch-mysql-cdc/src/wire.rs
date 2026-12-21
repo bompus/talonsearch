@@ -68,6 +68,9 @@ pub struct MysqlReplConfig {
     pub print_ready: bool,
     pub reconnect_max_ms: u64,
     pub max_reconnects: Option<u32>,
+    /// Stream only from this server, as `server_identity` named it. Another one ends the session as
+    /// a dropped connection does.
+    pub expect_server: Option<String>,
 }
 
 /// Computes SHA-1 digest via `ring` for `mysql_native_password` challenge-response auth.
@@ -765,7 +768,10 @@ fn parse_enum_labels(column_type: &str) -> Option<Vec<String>> {
 
 /// Identifies the server. Binlog positions mean nothing on any other one.
 pub fn server_identity(cfg: &MysqlReplConfig) -> io::Result<String> {
-    let mut conn = MysqlConn::connect(cfg)?;
+    identify(&mut MysqlConn::connect(cfg)?)
+}
+
+fn identify(conn: &mut MysqlConn) -> io::Result<String> {
     // MariaDB has no server_uuid.
     let (_, rows) = conn
         .query_text("SELECT @@server_uuid")
@@ -928,8 +934,17 @@ fn run_replication_session(
     processor: &mut MysqlCdcProcessor,
     did_backfill: &mut bool,
     printed_ready: &mut bool,
+    on_stream: &mut dyn FnMut(),
 ) -> io::Result<()> {
     let mut conn = MysqlConn::connect(cfg)?;
+    if let Some(want) = &cfg.expect_server {
+        if identify(&mut conn)? != *want {
+            return Err(io::Error::new(
+                io::ErrorKind::ConnectionAborted,
+                "another server took over",
+            ));
+        }
+    }
     conn.verify_binlog_settings()?;
     introspect_table_columns(&mut conn, processor)?;
 
@@ -955,6 +970,7 @@ fn run_replication_session(
 
     conn.register_slave(cfg.server_id)?;
     conn.send_binlog_dump(cfg.server_id, &start_file, start_pos)?;
+    on_stream();
 
     if cfg.print_ready && !*printed_ready {
         println!("READY");
@@ -1014,6 +1030,7 @@ pub fn is_retryable_error(err: &io::Error) -> bool {
 pub fn run_replication_stream(
     cfg: &MysqlReplConfig,
     processor: &mut MysqlCdcProcessor,
+    on_stream: &mut dyn FnMut(),
 ) -> io::Result<()> {
     let mut did_backfill = false;
     let mut printed_ready = false;
@@ -1022,7 +1039,13 @@ pub fn run_replication_stream(
 
     loop {
         let commits_before = processor.stats.commits;
-        match run_replication_session(cfg, processor, &mut did_backfill, &mut printed_ready) {
+        match run_replication_session(
+            cfg,
+            processor,
+            &mut did_backfill,
+            &mut printed_ready,
+            on_stream,
+        ) {
             Ok(()) => return Ok(()),
             Err(e) => {
                 if !is_retryable_error(&e) || cfg.max_reconnects == Some(0) {
@@ -1321,9 +1344,10 @@ mod tests {
             print_ready: false,
             reconnect_max_ms: 1000,
             max_reconnects: Some(0),
+            expect_server: None,
         };
 
-        run_replication_stream(&cfg, &mut proc).unwrap();
+        run_replication_stream(&cfg, &mut proc, &mut || {}).unwrap();
         srv.join().unwrap();
 
         let resp = eng.search(&parse_query("mariadb binlog", 5));
