@@ -17,10 +17,11 @@ pub fn build_filter_bitmap<'a>(
     if filter.is_empty() {
         return None;
     }
+    let rm = seg.roaring();
     let mut borrowed: Vec<&'a RoaringBitmap> = Vec::with_capacity(4);
     let mut owned_conjuncts: Vec<RoaringBitmap> = Vec::new();
     if let Some(t) = filter.tenant_id {
-        match seg.tenants.get(&t) {
+        match rm.tenants.get(&t) {
             Some(bm) => borrowed.push(bm),
             None => return Some(Cow::Owned(RoaringBitmap::new())),
         }
@@ -28,7 +29,7 @@ pub fn build_filter_bitmap<'a>(
     if let Some(ref ts) = filter.tenant_ids {
         let mut u = RoaringBitmap::new();
         for &t in ts {
-            if let Some(bm) = seg.tenants.get(&t) {
+            if let Some(bm) = rm.tenants.get(&t) {
                 u |= bm;
             }
         }
@@ -38,7 +39,7 @@ pub fn build_filter_bitmap<'a>(
         owned_conjuncts.push(u);
     }
     if let Some(ref s) = filter.status {
-        match seg.statuses.get(s) {
+        match rm.statuses.get(s) {
             Some(bm) => borrowed.push(bm),
             None => return Some(Cow::Owned(RoaringBitmap::new())),
         }
@@ -46,7 +47,7 @@ pub fn build_filter_bitmap<'a>(
     if let Some(ref ss) = filter.statuses {
         let mut u = RoaringBitmap::new();
         for s in ss {
-            if let Some(bm) = seg.statuses.get(s) {
+            if let Some(bm) = rm.statuses.get(s) {
                 u |= bm;
             }
         }
@@ -56,7 +57,7 @@ pub fn build_filter_bitmap<'a>(
         owned_conjuncts.push(u);
     }
     if let Some(ref c) = filter.category {
-        match seg.categories.get(c) {
+        match rm.categories.get(c) {
             Some(bm) => borrowed.push(bm),
             None => return Some(Cow::Owned(RoaringBitmap::new())),
         }
@@ -64,7 +65,7 @@ pub fn build_filter_bitmap<'a>(
     if let Some(ref cs) = filter.categories {
         let mut u = RoaringBitmap::new();
         for c in cs {
-            if let Some(bm) = seg.categories.get(c) {
+            if let Some(bm) = rm.categories.get(c) {
                 u |= bm;
             }
         }
@@ -84,7 +85,7 @@ pub fn build_filter_bitmap<'a>(
         return Some(Cow::Owned(RoaringBitmap::new()));
     }
     if has_year && ymin == ymax {
-        match seg.years.get(&ymin) {
+        match rm.years.get(&ymin) {
             Some(bm) => borrowed.push(bm),
             None => return Some(Cow::Owned(RoaringBitmap::new())),
         }
@@ -121,7 +122,7 @@ pub fn build_filter_bitmap<'a>(
         a
     } else if has_year {
         let mut a = RoaringBitmap::new();
-        for (&y, bm) in &seg.years {
+        for (&y, bm) in &rm.years {
             if y >= ymin && y <= ymax {
                 a |= bm;
             }
@@ -137,7 +138,7 @@ pub fn build_filter_bitmap<'a>(
     if has_year {
         let mut inc_cnt = 0usize;
         let mut exc_cnt = 0usize;
-        for &y in seg.years.keys() {
+        for &y in rm.years.keys() {
             if y >= ymin && y <= ymax {
                 inc_cnt += 1;
             } else {
@@ -147,14 +148,14 @@ pub fn build_filter_bitmap<'a>(
         if inc_cnt == 0 {
             acc.clear();
         } else if exc_cnt <= inc_cnt {
-            for (&y, bm) in &seg.years {
+            for (&y, bm) in &rm.years {
                 if y < ymin || y > ymax {
                     acc -= bm;
                 }
             }
         } else {
             let mut filtered = RoaringBitmap::new();
-            for (&y, bm) in &seg.years {
+            for (&y, bm) in &rm.years {
                 if y >= ymin && y <= ymax {
                     filtered |= &acc & bm;
                 }
@@ -164,14 +165,14 @@ pub fn build_filter_bitmap<'a>(
     }
     if let Some(ref ex_s) = filter.exclude_statuses {
         for s in ex_s {
-            if let Some(bm) = seg.statuses.get(s) {
+            if let Some(bm) = rm.statuses.get(s) {
                 acc -= bm;
             }
         }
     }
     if let Some(ref ex_c) = filter.exclude_categories {
         for c in ex_c {
-            if let Some(bm) = seg.categories.get(c) {
+            if let Some(bm) = rm.categories.get(c) {
                 acc -= bm;
             }
         }
@@ -179,10 +180,10 @@ pub fn build_filter_bitmap<'a>(
     Some(Cow::Owned(acc))
 }
 
-/// Resolves the year of an internal doc in `seg` directly from `seg.years` bitmaps (no docstore I/O).
+/// Resolves the year of an internal doc in `seg` directly from `seg.roaring().years` (no docstore I/O).
 #[inline]
 pub(super) fn seg_doc_year(seg: &MmapSegment, internal_doc: u32) -> u32 {
-    for (&y, bm) in &seg.years {
+    for (&y, bm) in &seg.roaring().years {
         if bm.contains(internal_doc) {
             return y;
         }
@@ -270,17 +271,18 @@ fn build_pure_exclusion_bitmap(seg: &MmapSegment, filter: &FilterSpec) -> Option
     if !has_exclusions {
         return None;
     }
+    let rm = seg.roaring();
     let mut excl = RoaringBitmap::new();
     if let Some(ref ex_s) = filter.exclude_statuses {
         for s in ex_s {
-            if let Some(bm) = seg.statuses.get(s) {
+            if let Some(bm) = rm.statuses.get(s) {
                 excl |= bm;
             }
         }
     }
     if let Some(ref ex_c) = filter.exclude_categories {
         for c in ex_c {
-            if let Some(bm) = seg.categories.get(c) {
+            if let Some(bm) = rm.categories.get(c) {
                 excl |= bm;
             }
         }
@@ -422,7 +424,8 @@ pub(super) fn select_sorted_docs(
     let score_of = |d: u32| scores.and_then(|m| m.get(&d).copied()).unwrap_or(1.0);
     match sort_by {
         SortBy::YearDesc | SortBy::YearAsc => {
-            let mut years: Vec<u32> = seg.years.keys().copied().collect();
+            let rm = seg.roaring();
+            let mut years: Vec<u32> = rm.years.keys().copied().collect();
             if sort_by == SortBy::YearDesc {
                 years.sort_unstable_by(|a, b| b.cmp(a));
             } else {
@@ -434,7 +437,7 @@ pub(super) fn select_sorted_docs(
                 if out.len() >= limit {
                     break;
                 }
-                if let Some(ybm) = seg.years.get(&y) {
+                if let Some(ybm) = rm.years.get(&y) {
                     let inter = matched & ybm;
                     if inter.is_empty() {
                         continue;
@@ -524,20 +527,21 @@ pub(super) fn compute_facets(
     if mlen == 0 {
         return FacetCounts::default();
     }
+    let rm = seg.roaring();
     let tenants = match filter.tenant_id {
         Some(t) if t != 0 => vec![(t, mlen)],
         Some(_) => Vec::new(),
-        None => count_facet_filtered(&seg.tenants, matched, |&k| k != 0),
+        None => count_facet_filtered(&rm.tenants, matched, |&k| k != 0),
     };
     let statuses = match &filter.status {
         Some(s) if !s.is_empty() => vec![(s.clone(), mlen)],
         Some(_) => Vec::new(),
-        None => count_facet_filtered(&seg.statuses, matched, |k| !k.is_empty()),
+        None => count_facet_filtered(&rm.statuses, matched, |k| !k.is_empty()),
     };
     let categories = match &filter.category {
         Some(c) if !c.is_empty() => vec![(c.clone(), mlen)],
         Some(_) => Vec::new(),
-        None => count_facet_filtered(&seg.categories, matched, |k| !k.is_empty()),
+        None => count_facet_filtered(&rm.categories, matched, |k| !k.is_empty()),
     };
     let years = match (filter.year_min, filter.year_max) {
         (Some(lo), Some(hi)) if lo == hi => {
@@ -547,7 +551,7 @@ pub(super) fn compute_facets(
                 Vec::new()
             }
         }
-        _ => count_facet_filtered(&seg.years, matched, |&k| k != 0),
+        _ => count_facet_filtered(&rm.years, matched, |&k| k != 0),
     };
     FacetCounts { tenants, statuses, categories, years }
 }

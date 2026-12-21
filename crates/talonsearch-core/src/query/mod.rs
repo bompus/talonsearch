@@ -22,7 +22,7 @@ use crate::analyzer::{
     highlight_snippet_at_pos_opts, highlight_snippet_opts, Analyzer, SnippetOpts,
 };
 use crate::codec::{bm25f_score_from_qtf, idf, pack_bm25f_tf};
-use crate::dict::{FrontCodedBlockCache, TermMeta};
+use crate::dict::{TermMeta, TermStringCache};
 use crate::doc::{
     DocInput, FacetCounts, FieldMask, FieldWeights, FilterSpec, QueryKind, ScoreExplain, SearchHit,
     SearchRequest, SearchResponse, SortBy, TermExplain,
@@ -1477,10 +1477,10 @@ fn execute_expanded_multi<FSeg, FL0>(
         }
         let mut global_df: FxHashMap<String, u32> = FxHashMap::default();
         for (seg, tids) in segments.iter().zip(&per_seg_tids) {
-            let mut fc_cache = FrontCodedBlockCache::default();
+            let mut ts_cache = TermStringCache::default();
             for &tid in tids {
-                let stem = fc_cache.get(&seg.dict.terms, tid);
-                let df = seg.dict.term_metas[tid as usize].df;
+                let stem = seg.dict.get_term_cached(tid, &mut ts_cache);
+                let df = seg.dict.term_meta(tid).df;
                 if let Some(slot) = global_df.get_mut(stem) {
                     *slot = slot.saturating_add(df);
                 } else {
@@ -1510,11 +1510,11 @@ fn execute_expanded_multi<FSeg, FL0>(
             .iter()
             .zip(&per_seg_tids)
             .map(|(seg, tids)| {
-                let mut fc_cache = FrontCodedBlockCache::default();
+                let mut ts_cache = TermStringCache::default();
                 tids.iter()
                     .map(|&tid| {
-                        let m = seg.dict.term_metas[tid as usize];
-                        let stem = fc_cache.get(&seg.dict.terms, tid);
+                        let m = seg.dict.term_meta(tid);
+                        let stem = seg.dict.get_term_cached(tid, &mut ts_cache);
                         let gdf = global_df.get(stem).copied().unwrap_or(m.df).min(n).max(1);
                         ScoredMeta::with_global_idf(tid, m, idf(n, gdf))
                     })
@@ -1556,7 +1556,7 @@ fn execute_expanded_multi<FSeg, FL0>(
                 local_metas = tids
                     .iter()
                     .map(|&tid| {
-                        let m = seg.dict.term_metas[tid as usize];
+                        let m = seg.dict.term_meta(tid);
                         let gidf = idf(total_corpus_docs.max(1), m.df.max(1));
                         ScoredMeta::with_global_idf(tid, m, gidf)
                     })
@@ -1725,10 +1725,10 @@ fn execute_infix_and_multi(
             }
             let mut sorted_tids: Vec<u32> = seg_unique_tids.into_iter().collect();
             sorted_tids.sort_unstable();
-            let mut fc_cache = FrontCodedBlockCache::default();
+            let mut ts_cache = TermStringCache::default();
             for tid in sorted_tids {
-                let mdf = seg.dict.term_metas[tid as usize].df;
-                let stem = fc_cache.get(&seg.dict.terms, tid);
+                let mdf = seg.dict.term_meta(tid).df;
+                let stem = seg.dict.get_term_cached(tid, &mut ts_cache);
                 if let Some(slot) = global_df.get_mut(stem) {
                     *slot = slot.saturating_add(mdf);
                 } else {
@@ -1766,14 +1766,14 @@ fn execute_infix_and_multi(
             .iter()
             .zip(&per_seg_groups)
             .map(|(seg, seg_grps)| {
-                let mut fc_cache = FrontCodedBlockCache::default();
+                let mut ts_cache = TermStringCache::default();
                 seg_grps
                     .iter()
                     .map(|tids| {
                         tids.iter()
                             .map(|&tid| {
-                                let m = seg.dict.term_metas[tid as usize];
-                                let stem = fc_cache.get(&seg.dict.terms, tid);
+                                let m = seg.dict.term_meta(tid);
+                                let stem = seg.dict.get_term_cached(tid, &mut ts_cache);
                                 let gdf =
                                     global_df.get(stem).copied().unwrap_or(m.df).min(n).max(1);
                                 ScoredMeta::with_global_idf(tid, m, idf(n, gdf))
@@ -1813,7 +1813,7 @@ fn execute_infix_and_multi(
                     built.push(
                         tids.into_iter()
                             .map(|tid| {
-                                let m = seg.dict.term_metas[tid as usize];
+                                let m = seg.dict.term_meta(tid);
                                 ScoredMeta::with_global_idf(tid, m, idf(n, m.df.max(1)))
                             })
                             .collect(),

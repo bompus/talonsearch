@@ -245,45 +245,6 @@ pub enum CachedFilter {
     Exclude(Arc<RoaringBitmap>),
 }
 
-/// Compact in-memory `docstore.idx` representation: `Vec<u32>` (`4 B/block`) for `< 4 GiB`
-/// docstore files, or `Vec<u64>` cumulative offsets for larger segments.
-#[derive(Debug)]
-pub enum DocstoreIndex {
-    U32(Vec<u32>),
-    U64(Vec<u64>),
-}
-
-impl DocstoreIndex {
-    #[inline]
-    pub fn len(&self) -> usize {
-        match self {
-            Self::U32(v) => v.len().saturating_sub(1),
-            Self::U64(v) => v.len().saturating_sub(1),
-        }
-    }
-
-    #[inline]
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
-
-    #[inline]
-    pub fn get(&self, idx: usize) -> Option<(u64, u32)> {
-        match self {
-            Self::U32(v) => {
-                let s = *v.get(idx)?;
-                let e = *v.get(idx + 1)?;
-                Some((u64::from(s), e - s))
-            }
-            Self::U64(v) => {
-                let s = *v.get(idx)?;
-                let e = *v.get(idx + 1)?;
-                Some((s, (e - s) as u32))
-            }
-        }
-    }
-}
-
 #[cfg(target_env = "gnu")]
 #[expect(unsafe_code, reason = "glibc malloc_trim returns temporary build arenas to the OS")]
 fn trim_allocator() {
@@ -1330,7 +1291,7 @@ pub fn compact_segments_into_waves(
     let run = (|| -> io::Result<()> {
         for (seg_idx, seg) in segments.iter().enumerate() {
             let dead = tombstones.get(seg_idx);
-            let total_blks = seg.docstore_blocks.len();
+            let total_blks = seg.docstore_block_count();
             let mut b = 0usize;
             while b < total_blks {
                 let end_b = (b + DECODE_BATCH_BLOCKS).min(total_blks);
@@ -2679,40 +2640,6 @@ fn write_docstore_index(path: &Path, blocks: &[(u64, u32)]) -> io::Result<()> {
     fs::write(path, &out)
 }
 
-fn read_docstore_index(path: &Path) -> io::Result<DocstoreIndex> {
-    let raw = fs::read(path)?;
-    if raw.len() < 8 {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "truncated docstore.idx"));
-    }
-    let magic = u32::from_le_bytes(raw[0..4].try_into().unwrap());
-    let n = u32::from_le_bytes(raw[4..8].try_into().unwrap()) as usize;
-    if magic == DOCSTORE_IDX_V2_MAGIC {
-        let expected = 8 + (n + 1) * 4;
-        if raw.len() < expected {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "truncated docstore.idx v2"));
-        }
-        let mut offs = Vec::with_capacity(n + 1);
-        for i in 0..=n {
-            let p = 8 + i * 4;
-            offs.push(u32::from_le_bytes(raw[p..p + 4].try_into().unwrap()));
-        }
-        return Ok(DocstoreIndex::U32(offs));
-    }
-    if magic == DOCSTORE_IDX_V2_U64_MAGIC {
-        let expected = 8 + (n + 1) * 8;
-        if raw.len() < expected {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "truncated docstore.idx v3"));
-        }
-        let mut offs = Vec::with_capacity(n + 1);
-        for i in 0..=n {
-            let p = 8 + i * 8;
-            offs.push(u64::from_le_bytes(raw[p..p + 8].try_into().unwrap()));
-        }
-        return Ok(DocstoreIndex::U64(offs));
-    }
-    Err(io::Error::new(io::ErrorKind::InvalidData, "bad docstore.idx magic"))
-}
-
 trait RoaringKey: Eq + Hash + Sized {
     fn write_key(&self, buf: &mut Vec<u8>);
     fn read_key(buf: &[u8], cur: &mut usize) -> io::Result<Self>;
@@ -2805,16 +2732,16 @@ fn write_roaring_binary(
     fs::write(path, &out)
 }
 
-#[expect(clippy::type_complexity, reason = "four fixed Roaring filter maps returned together")]
-fn read_roaring_binary(
-    path: &Path,
-) -> io::Result<(
-    FxHashMap<u32, RoaringBitmap>,
-    FxHashMap<String, RoaringBitmap>,
-    FxHashMap<String, RoaringBitmap>,
-    FxHashMap<u32, RoaringBitmap>,
-)> {
-    let file_bytes = fs::read(path)?;
+/// Lazily loaded Roaring filter/facet bitmap maps decoded from `roaring.bin` on first use.
+#[derive(Debug, Default)]
+pub struct RoaringMaps {
+    pub tenants: FxHashMap<u32, RoaringBitmap>,
+    pub statuses: FxHashMap<String, RoaringBitmap>,
+    pub categories: FxHashMap<String, RoaringBitmap>,
+    pub years: FxHashMap<u32, RoaringBitmap>,
+}
+
+fn decode_roaring_slice(file_bytes: &[u8]) -> io::Result<RoaringMaps> {
     if file_bytes.len() < 4
         || u32::from_le_bytes(file_bytes[0..4].try_into().unwrap()) != ROARING_ZSTD_MAGIC
     {
@@ -2826,7 +2753,64 @@ fn read_roaring_binary(
     let statuses = read_roaring_map(&raw, &mut c)?;
     let categories = read_roaring_map(&raw, &mut c)?;
     let years = read_roaring_map(&raw, &mut c)?;
-    Ok((tenants, statuses, categories, years))
+    Ok(RoaringMaps { tenants, statuses, categories, years })
+}
+
+struct MmapDocstoreIndex {
+    mmap: Mmap,
+    is_u64: bool,
+    count: usize,
+}
+
+impl MmapDocstoreIndex {
+    fn from_mmap(mmap: Mmap) -> io::Result<Self> {
+        if mmap.len() < 8 {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "truncated docstore.idx"));
+        }
+        let magic = u32::from_le_bytes(mmap[0..4].try_into().unwrap());
+        let count = u32::from_le_bytes(mmap[4..8].try_into().unwrap()) as usize;
+        match magic {
+            DOCSTORE_IDX_V2_MAGIC => {
+                let expected = 8 + (count + 1) * 4;
+                if mmap.len() < expected {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "truncated docstore.idx v2",
+                    ));
+                }
+                Ok(Self { mmap, is_u64: false, count })
+            }
+            DOCSTORE_IDX_V2_U64_MAGIC => {
+                let expected = 8 + (count + 1) * 8;
+                if mmap.len() < expected {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "truncated docstore.idx v3",
+                    ));
+                }
+                Ok(Self { mmap, is_u64: true, count })
+            }
+            _ => Err(io::Error::new(io::ErrorKind::InvalidData, "bad docstore.idx magic")),
+        }
+    }
+
+    #[inline]
+    fn get(&self, block_idx: usize) -> Option<(u64, u32)> {
+        if block_idx >= self.count {
+            return None;
+        }
+        if self.is_u64 {
+            let p = 8 + block_idx * 8;
+            let s = u64::from_le_bytes(self.mmap[p..p + 8].try_into().unwrap());
+            let e = u64::from_le_bytes(self.mmap[p + 8..p + 16].try_into().unwrap());
+            Some((s, (e - s) as u32))
+        } else {
+            let p = 8 + block_idx * 4;
+            let s = u32::from_le_bytes(self.mmap[p..p + 4].try_into().unwrap());
+            let e = u32::from_le_bytes(self.mmap[p + 4..p + 8].try_into().unwrap());
+            Some((u64::from(s), e - s))
+        }
+    }
 }
 
 struct FilterMapCache {
@@ -2908,12 +2892,11 @@ pub struct MmapSegment {
     pub dict: TermDict,
     infix_file: File,
     infix_lazy: OnceLock<InfixDict>,
-    pub tenants: FxHashMap<u32, RoaringBitmap>,
-    pub statuses: FxHashMap<String, RoaringBitmap>,
-    pub categories: FxHashMap<String, RoaringBitmap>,
-    pub years: FxHashMap<u32, RoaringBitmap>,
-    pub docstore_blocks: DocstoreIndex,
-    pub docstore_ddict: Option<DecoderDictionary<'static>>,
+    roaring_mmap: Mmap,
+    roaring_lazy: OnceLock<RoaringMaps>,
+    docstore_idx: MmapDocstoreIndex,
+    docstore_dict_mmap: Option<Mmap>,
+    docstore_ddict_lazy: OnceLock<Option<DecoderDictionary<'static>>>,
     filter_cache: RwLock<FilterMapCache>,
 }
 
@@ -2994,20 +2977,27 @@ impl MmapSegment {
             None
         };
 
-        let dict = TermDict::deserialize_zstd_reader(fs::File::open(index_dir.join("dict.zst"))?)?;
-        // Keep an open fd to `infix.zst` so live readers survive compaction unlinking the old dir.
+        let dict = TermDict::open_file(&File::open(index_dir.join("dict.zst"))?)?;
+        // Keep open fds / mmaps for lazy files so live readers survive compaction unlinking old dirs.
         let infix_file = File::open(index_dir.join("infix.zst"))?;
-        let (tenants, statuses, categories, years) =
-            read_roaring_binary(&index_dir.join("roaring.bin"))?;
-
-        let docstore_blocks = read_docstore_index(&index_dir.join("docstore.idx"))?;
-        let docstore_dict_bytes = match fs::read(index_dir.join("docstore.dict")) {
-            Ok(b) => b,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
-            Err(e) => return Err(e),
+        #[expect(unsafe_code, reason = "read-only mmap of immutable segment metadata files")]
+        let (roaring_mmap, docstore_idx_mmap, docstore_dict_mmap) = unsafe {
+            let rm = Mmap::map(&File::open(index_dir.join("roaring.bin"))?)?;
+            let dim = Mmap::map(&File::open(index_dir.join("docstore.idx"))?)?;
+            let ddm = match File::open(index_dir.join("docstore.dict")) {
+                Ok(f) if f.metadata().is_ok_and(|m| m.len() > 0) => Some(Mmap::map(&f)?),
+                Ok(_) => None,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+                Err(e) => return Err(e),
+            };
+            (rm, dim, ddm)
         };
-        let docstore_ddict = (!docstore_dict_bytes.is_empty())
-            .then(|| DecoderDictionary::copy(&docstore_dict_bytes));
+        if roaring_mmap.len() < 4
+            || u32::from_le_bytes(roaring_mmap[0..4].try_into().unwrap()) != ROARING_ZSTD_MAGIC
+        {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "bad roaring.bin magic"));
+        }
+        let docstore_idx = MmapDocstoreIndex::from_mmap(docstore_idx_mmap)?;
 
         Ok(Self {
             seg_id: NEXT_SEGMENT_ID.fetch_add(1, Ordering::Relaxed),
@@ -3027,18 +3017,38 @@ impl MmapSegment {
             dict,
             infix_file,
             infix_lazy: OnceLock::new(),
-            tenants,
-            statuses,
-            categories,
-            years,
-            docstore_blocks,
-            docstore_ddict,
+            roaring_mmap,
+            roaring_lazy: OnceLock::new(),
+            docstore_idx,
+            docstore_dict_mmap,
+            docstore_ddict_lazy: OnceLock::new(),
             filter_cache: RwLock::new(FilterMapCache {
                 map: FxHashMap::default(),
                 order: VecDeque::with_capacity(FILTER_CACHE_CAP),
                 total_bytes: 0,
             }),
         })
+    }
+
+    /// Lazily decodes `roaring.bin` on first filtered, faceted, or year-sorted query (0 ms / 0 B
+    /// overhead on unfiltered cold CLI queries).
+    #[inline]
+    pub fn roaring(&self) -> &RoaringMaps {
+        self.roaring_lazy.get_or_init(|| {
+            decode_roaring_slice(&self.roaring_mmap).unwrap_or_else(|err| {
+                eprintln!("talonsearch: failed to decode roaring.bin: {err}");
+                RoaringMaps::default()
+            })
+        })
+    }
+
+    #[inline]
+    fn docstore_ddict(&self) -> Option<&DecoderDictionary<'static>> {
+        self.docstore_ddict_lazy
+            .get_or_init(|| {
+                self.docstore_dict_mmap.as_ref().map(|m| DecoderDictionary::copy(&m[..]))
+            })
+            .as_ref()
     }
 
     /// Looks up a previously resolved filter in this segment's O(1) read-shared bounded cache.
@@ -3195,6 +3205,12 @@ impl MmapSegment {
             .map(|idx| perm[idx])
     }
 
+    /// Number of compressed blocks in `docstore.bin`.
+    #[inline]
+    pub const fn docstore_block_count(&self) -> usize {
+        self.docstore_idx.count
+    }
+
     /// Number of docs per docstore Zstd block in this segment.
     #[inline]
     pub const fn docstore_block_size(&self) -> usize {
@@ -3232,13 +3248,13 @@ impl MmapSegment {
         block_idx: usize,
         f: impl FnOnce(&[u8]) -> Option<R>,
     ) -> Option<R> {
-        let (off, len) = self.docstore_blocks.get(block_idx)?;
+        let (off, len) = self.docstore_idx.get(block_idx)?;
         let comp = &self.docstore_mmap[off as usize..off as usize + len as usize];
         let seg_id = self.seg_id;
         DOC_DECODE_CACHE.with(|cell| {
             let mut cache = cell.borrow_mut();
             if cache.seg_id != seg_id || cache.block_idx != block_idx {
-                if !zstd_decompress_into(comp, self.docstore_ddict.as_ref(), &mut cache.raw) {
+                if !zstd_decompress_into(comp, self.docstore_ddict(), &mut cache.raw) {
                     cache.block_idx = usize::MAX;
                     return None;
                 }

@@ -1,11 +1,15 @@
 use crate::codec::{read_varint, write_varint, BLOCK_LEN, TF_SAT_LUT};
+use memmap2::Mmap;
 use rayon::prelude::*;
 use rustc_hash::{FxBuildHasher, FxHashMap};
 use std::cmp::Ordering;
-use std::io::{self, BufReader, Read};
+use std::fs::File;
+use std::io::{self, BufReader, Cursor, Read};
 use std::sync::OnceLock;
 
 pub const FC_BLOCK: usize = 32;
+const DICT_CHUNK_TERMS: usize = 1024;
+const FC_BLOCKS_PER_CHUNK: usize = DICT_CHUNK_TERMS / FC_BLOCK;
 const DICT_ZSTD_LEVEL: i32 = 3;
 
 /// Compact on-disk & in-memory term metadata (16 bytes packed — 50% lower `TermDict` RAM).
@@ -661,6 +665,11 @@ impl Default for FrontCodedBlockCache {
 
 impl FrontCodedBlockCache {
     #[inline]
+    pub fn reset(&mut self) {
+        self.cached_blk = usize::MAX;
+    }
+
+    #[inline]
     pub fn get(&mut self, table: &FrontCodedStrings, id: u32) -> &str {
         let blk = (id as usize) / FC_BLOCK;
         let slot = (id as usize) % FC_BLOCK;
@@ -671,6 +680,19 @@ impl FrontCodedBlockCache {
         let s = self.offsets[slot] as usize;
         let e = self.offsets[slot + 1] as usize;
         std::str::from_utf8(&self.bytes[s..e]).unwrap_or("")
+    }
+}
+
+/// Chunk-aware stem cache for `TermDict::get_term_cached`.
+#[derive(Debug)]
+pub struct TermStringCache {
+    chunk_idx: usize,
+    fc_cache: FrontCodedBlockCache,
+}
+
+impl Default for TermStringCache {
+    fn default() -> Self {
+        Self { chunk_idx: usize::MAX, fc_cache: FrontCodedBlockCache::default() }
     }
 }
 
@@ -705,6 +727,8 @@ impl BodyBlockTrigrams {
 
 const TERM_DICT_MAGIC: u32 = 0x544C_4E35;
 const TERM_DICT_MAGIC_V6: u32 = 0x544C_4E36;
+const TERM_DICT_MAGIC_V7: u32 = 0x544C_4E37;
+const TERM_DICT_V7_HDR: usize = 32;
 const INFIX_DICT_MAGIC: u32 = 0x544C_4935;
 
 fn write_fc(buf: &mut Vec<u8>, fc: &FrontCodedStrings) {
@@ -760,15 +784,209 @@ fn read_fc_stream<R: Read>(r: &mut R) -> io::Result<FrontCodedStrings> {
     Ok(FrontCodedStrings::from_raw(count, block_offsets, data))
 }
 
-/// Core stem dictionary loaded eagerly on segment open (`dict.zst`).
+#[derive(Debug)]
+struct DictChunk {
+    terms: FrontCodedStrings,
+    term_metas: Vec<TermMeta>,
+    term_max_field_tfs: Vec<[u8; 3]>,
+}
+
+impl DictChunk {
+    fn empty() -> Self {
+        Self {
+            terms: FrontCodedStrings::from_raw(0, vec![0], Vec::new()),
+            term_metas: Vec::new(),
+            term_max_field_tfs: Vec::new(),
+        }
+    }
+
+    fn decode_zstd(comp: &[u8]) -> io::Result<Self> {
+        let raw = zstd::decode_all(comp)?;
+        let mut r = Cursor::new(raw.as_slice());
+        let terms = read_fc_stream(&mut r)?;
+        let cnt = terms.len();
+        let mut term_metas = Vec::with_capacity(cnt);
+        let mut mbuf = [0u8; TermMeta::BYTES];
+        for _ in 0..cnt {
+            r.read_exact(&mut mbuf)?;
+            term_metas.push(TermMeta::read_from(&mbuf));
+        }
+        let mut p0 = vec![0u8; cnt];
+        let mut p1 = vec![0u8; cnt];
+        let mut p2 = vec![0u8; cnt];
+        r.read_exact(&mut p0)?;
+        r.read_exact(&mut p1)?;
+        r.read_exact(&mut p2)?;
+        let term_max_field_tfs = (0..cnt).map(|i| [p0[i], p1[i], p2[i]]).collect();
+        Ok(Self { terms, term_metas, term_max_field_tfs })
+    }
+}
+
+#[derive(Debug)]
+struct LazyTermDict {
+    mmap: Mmap,
+    num_terms: u32,
+    num_chunks: u32,
+    chunk_terms: u32,
+    chunk_offsets_start: usize,
+    first_key_offsets_start: usize,
+    first_keys_start: usize,
+    chunks_data_start: usize,
+    title_section_offset: usize,
+    title_section_len: usize,
+    chunks: Vec<OnceLock<Box<DictChunk>>>,
+    title_metas: OnceLock<Vec<(u32, TermMeta)>>,
+}
+
+impl LazyTermDict {
+    fn from_mmap(mmap: Mmap) -> io::Result<Self> {
+        if mmap.len() < TERM_DICT_V7_HDR {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "truncated dict.zst v7 header"));
+        }
+        let num_terms = u32::from_le_bytes(mmap[4..8].try_into().unwrap());
+        let num_chunks = u32::from_le_bytes(mmap[8..12].try_into().unwrap());
+        let chunk_terms = u32::from_le_bytes(mmap[12..16].try_into().unwrap());
+        let title_section_offset = u64::from_le_bytes(mmap[16..24].try_into().unwrap()) as usize;
+        let title_section_len = u32::from_le_bytes(mmap[24..28].try_into().unwrap()) as usize;
+        if chunk_terms == 0 {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "dict.zst v7 zero chunk_terms"));
+        }
+        let n_off = (num_chunks as usize)
+            .checked_add(1)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "dict.zst chunk overflow"))?;
+        let chunk_offsets_start = TERM_DICT_V7_HDR;
+        let first_key_offsets_start = chunk_offsets_start
+            .checked_add(n_off.checked_mul(4).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "dict.zst offset table overflow")
+            })?)
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "dict.zst header overflow")
+            })?;
+        let first_keys_start = first_key_offsets_start.checked_add(n_off * 4).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidData, "dict.zst key table overflow")
+        })?;
+        if first_keys_start > mmap.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "truncated dict.zst v7 directory",
+            ));
+        }
+        let last_fk_pos = first_key_offsets_start + (num_chunks as usize) * 4;
+        let first_keys_bytes_len =
+            u32::from_le_bytes(mmap[last_fk_pos..last_fk_pos + 4].try_into().unwrap()) as usize;
+        let chunks_data_start =
+            first_keys_start.checked_add(first_keys_bytes_len).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "dict.zst chunk data offset overflow")
+            })?;
+        let last_ch_pos = chunk_offsets_start + (num_chunks as usize) * 4;
+        let chunks_bytes_len =
+            u32::from_le_bytes(mmap[last_ch_pos..last_ch_pos + 4].try_into().unwrap()) as usize;
+        let chunks_end = chunks_data_start.checked_add(chunks_bytes_len).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidData, "dict.zst chunk data end overflow")
+        })?;
+        let title_end = title_section_offset.checked_add(title_section_len).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidData, "dict.zst title section overflow")
+        })?;
+        if chunks_end > mmap.len() || title_end > mmap.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "truncated dict.zst v7 payload",
+            ));
+        }
+        let mut chunks = Vec::with_capacity(num_chunks as usize);
+        chunks.resize_with(num_chunks as usize, OnceLock::new);
+        Ok(Self {
+            mmap,
+            num_terms,
+            num_chunks,
+            chunk_terms,
+            chunk_offsets_start,
+            first_key_offsets_start,
+            first_keys_start,
+            chunks_data_start,
+            title_section_offset,
+            title_section_len,
+            chunks,
+            title_metas: OnceLock::new(),
+        })
+    }
+
+    #[inline]
+    fn chunk_first_key(&self, chunk_idx: usize) -> &[u8] {
+        let p = self.first_key_offsets_start + chunk_idx * 4;
+        let s = u32::from_le_bytes(self.mmap[p..p + 4].try_into().unwrap()) as usize;
+        let e = u32::from_le_bytes(self.mmap[p + 4..p + 8].try_into().unwrap()) as usize;
+        &self.mmap[self.first_keys_start + s..self.first_keys_start + e]
+    }
+
+    #[inline]
+    fn get_chunk(&self, chunk_idx: usize) -> &DictChunk {
+        self.chunks[chunk_idx]
+            .get_or_init(|| {
+                let p = self.chunk_offsets_start + chunk_idx * 4;
+                let s = u32::from_le_bytes(self.mmap[p..p + 4].try_into().unwrap()) as usize;
+                let e = u32::from_le_bytes(self.mmap[p + 4..p + 8].try_into().unwrap()) as usize;
+                let comp = &self.mmap[self.chunks_data_start + s..self.chunks_data_start + e];
+                Box::new(DictChunk::decode_zstd(comp).unwrap_or_else(|err| {
+                    eprintln!("talonsearch: failed to decode dict.zst chunk {chunk_idx}: {err}");
+                    DictChunk::empty()
+                }))
+            })
+            .as_ref()
+    }
+
+    #[inline]
+    fn title_metas(&self) -> &[(u32, TermMeta)] {
+        self.title_metas.get_or_init(|| {
+            if self.title_section_len == 0 {
+                return Vec::new();
+            }
+            let comp = &self.mmap
+                [self.title_section_offset..self.title_section_offset + self.title_section_len];
+            decode_title_metas_zstd(comp).unwrap_or_else(|err| {
+                eprintln!("talonsearch: failed to decode dict.zst title_metas: {err}");
+                Vec::new()
+            })
+        })
+    }
+}
+
+#[derive(Debug)]
+struct EagerTermDict {
+    terms: FrontCodedStrings,
+    term_metas: Vec<TermMeta>,
+    term_max_field_tfs: Vec<[u8; 3]>,
+    title_metas: Vec<(u32, TermMeta)>,
+}
+
+#[derive(Debug)]
+enum TermDictInner {
+    Eager(Box<EagerTermDict>),
+    Lazy(Box<LazyTermDict>),
+}
+
+/// Core stem dictionary (`dict.zst`): mmap-backed lazy chunked v7 on disk (`O(1)` open, ~30 µs
+/// per cold chunk) with transparent fallback for legacy single-stream v5/v6 segments.
 #[derive(Debug)]
 pub struct TermDict {
-    pub terms: FrontCodedStrings,
-    pub term_metas: Vec<TermMeta>,
-    /// Per-term maximum `(tf_title, tf_code, tf_body)` saturated at `255` (empty for legacy v5).
-    pub term_max_field_tfs: Vec<[u8; 3]>,
-    /// Sorted `(tid, title_meta)` pairs for non-pulsed terms occurring in `title` (`title_postings.bin`).
-    pub title_metas: Vec<(u32, TermMeta)>,
+    inner: TermDictInner,
+}
+
+fn decode_title_metas_zstd(comp: &[u8]) -> io::Result<Vec<(u32, TermMeta)>> {
+    let raw = zstd::decode_all(comp)?;
+    let mut r = Cursor::new(raw.as_slice());
+    let title_len = read_u32_stream(&mut r)? as usize;
+    let mut title_metas = Vec::with_capacity(title_len);
+    let mut acc_tid = 0u32;
+    let mut mbuf = [0u8; TermMeta::BYTES];
+    for _ in 0..title_len {
+        acc_tid = acc_tid
+            .checked_add(read_varint_stream(&mut r)?)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "title tid overflow"))?;
+        r.read_exact(&mut mbuf)?;
+        title_metas.push((acc_tid, TermMeta::read_from(&mbuf)));
+    }
+    Ok(title_metas)
 }
 
 /// Surface forms and delta-varint n-gram infix index loaded lazily on first infix/fuzzy query (`infix.zst`).
@@ -817,7 +1035,14 @@ pub fn build_dicts(
             sorted_terms.iter().map(|(s, _, _)| s.as_str()),
             num_terms,
         );
-        TermDict { terms, term_metas, term_max_field_tfs, title_metas }
+        TermDict {
+            inner: TermDictInner::Eager(Box::new(EagerTermDict {
+                terms,
+                term_metas,
+                term_max_field_tfs,
+                title_metas,
+            })),
+        }
     };
 
     let build_infix = || {
@@ -950,59 +1175,217 @@ pub fn build_dicts(
 impl TermDict {
     #[inline]
     pub fn num_terms(&self) -> usize {
-        self.term_metas.len()
+        match &self.inner {
+            TermDictInner::Eager(e) => e.term_metas.len(),
+            TermDictInner::Lazy(l) => l.num_terms as usize,
+        }
     }
 
     #[inline]
     pub fn lookup_term(&self, key: &str) -> Option<(u32, TermMeta)> {
-        let tid = self.terms.lookup(key.as_bytes())?;
-        Some((tid, self.term_metas[tid as usize]))
+        match &self.inner {
+            TermDictInner::Eager(e) => {
+                let tid = e.terms.lookup(key.as_bytes())?;
+                Some((tid, e.term_metas[tid as usize]))
+            }
+            TermDictInner::Lazy(l) => {
+                if l.num_chunks == 0 {
+                    return None;
+                }
+                let kb = key.as_bytes();
+                let mut lo = 0usize;
+                let mut hi = l.num_chunks as usize;
+                while lo < hi {
+                    let mid = lo + ((hi - lo) >> 1);
+                    if l.chunk_first_key(mid) <= kb {
+                        lo = mid + 1;
+                    } else {
+                        hi = mid;
+                    }
+                }
+                if lo == 0 {
+                    return None;
+                }
+                let ci = lo - 1;
+                let chunk = l.get_chunk(ci);
+                let local_tid = chunk.terms.lookup(kb)?;
+                let global_tid = (ci as u32) * l.chunk_terms + local_tid;
+                Some((global_tid, chunk.term_metas[local_tid as usize]))
+            }
+        }
+    }
+
+    #[inline]
+    pub fn term_meta(&self, tid: u32) -> TermMeta {
+        match &self.inner {
+            TermDictInner::Eager(e) => e.term_metas[tid as usize],
+            TermDictInner::Lazy(l) => {
+                let ci = (tid / l.chunk_terms) as usize;
+                let li = (tid % l.chunk_terms) as usize;
+                l.get_chunk(ci).term_metas[li]
+            }
+        }
+    }
+
+    #[inline]
+    pub fn get_term_cached<'a>(&'a self, tid: u32, cache: &'a mut TermStringCache) -> &'a str {
+        match &self.inner {
+            TermDictInner::Eager(e) => cache.fc_cache.get(&e.terms, tid),
+            TermDictInner::Lazy(l) => {
+                let ci = (tid / l.chunk_terms) as usize;
+                let li = tid % l.chunk_terms;
+                if cache.chunk_idx != ci {
+                    cache.fc_cache.reset();
+                    cache.chunk_idx = ci;
+                }
+                cache.fc_cache.get(&l.get_chunk(ci).terms, li)
+            }
+        }
     }
 
     #[inline]
     pub fn lookup_title_meta(&self, tid: u32) -> Option<TermMeta> {
-        self.title_metas
-            .binary_search_by_key(&tid, |&(id, _)| id)
-            .ok()
-            .map(|i| self.title_metas[i].1)
+        let slice = match &self.inner {
+            TermDictInner::Eager(e) => e.title_metas.as_slice(),
+            TermDictInner::Lazy(l) => l.title_metas(),
+        };
+        slice.binary_search_by_key(&tid, |&(id, _)| id).ok().map(|i| slice[i].1)
     }
 
     #[inline]
     pub fn max_field_tfs(&self, tid: u32) -> Option<[u8; 3]> {
-        self.term_max_field_tfs.get(tid as usize).copied()
-    }
-
-    pub fn serialize_zstd(&self) -> io::Result<Vec<u8>> {
-        let mut raw = Vec::with_capacity(
-            48 + self.terms.data.len()
-                + self.terms.block_offsets.len() * 2
-                + (self.term_metas.len() + self.title_metas.len()) * TermMeta::BYTES
-                + self.term_metas.len() * 3,
-        );
-        raw.extend_from_slice(&TERM_DICT_MAGIC_V6.to_le_bytes());
-        write_fc(&mut raw, &self.terms);
-        raw.extend_from_slice(&(self.term_metas.len() as u32).to_le_bytes());
-        for m in &self.term_metas {
-            m.write_to(&mut raw);
-        }
-        raw.extend_from_slice(&(self.title_metas.len() as u32).to_le_bytes());
-        let mut prev_tid = 0u32;
-        for &(tid, m) in &self.title_metas {
-            write_varint(tid - prev_tid, &mut raw);
-            prev_tid = tid;
-            m.write_to(&mut raw);
-        }
-        // Planar per-field max TFs compress near-zero-cost under Zstd (mostly 0s for title/code).
-        for plane in 0..3 {
-            if self.term_max_field_tfs.len() == self.term_metas.len() {
-                for mft in &self.term_max_field_tfs {
-                    raw.push(mft[plane]);
-                }
-            } else {
-                raw.resize(raw.len() + self.term_metas.len(), 255);
+        match &self.inner {
+            TermDictInner::Eager(e) => e.term_max_field_tfs.get(tid as usize).copied(),
+            TermDictInner::Lazy(l) => {
+                let ci = (tid / l.chunk_terms) as usize;
+                let li = (tid % l.chunk_terms) as usize;
+                l.get_chunk(ci).term_max_field_tfs.get(li).copied()
             }
         }
-        zstd::encode_all(raw.as_slice(), DICT_ZSTD_LEVEL)
+    }
+
+    /// Serializes `TermDict` into block-indexed lazy-open v7 format (`TERM_DICT_MAGIC_V7`):
+    /// an uncompressed chunk-first-key directory followed by independent Zstd-compressed chunks
+    /// of 1,024 terms and a separate Zstd frame for `title_metas`.
+    pub fn serialize_zstd(&self) -> io::Result<Vec<u8>> {
+        let TermDictInner::Eager(eager) = &self.inner else {
+            return Err(io::Error::other("cannot re-serialize lazy TermDict"));
+        };
+        let EagerTermDict { terms, term_metas, term_max_field_tfs, title_metas } = eager.as_ref();
+        let num_terms = term_metas.len();
+        let num_chunks = num_terms.div_ceil(DICT_CHUNK_TERMS);
+        let total_fc_blocks = terms.block_offsets.len().saturating_sub(1);
+
+        let mut first_key_offsets: Vec<u32> = Vec::with_capacity(num_chunks + 1);
+        let mut first_keys: Vec<u8> = Vec::with_capacity(num_chunks * 12);
+        for c in 0..num_chunks {
+            first_key_offsets.push(first_keys.len() as u32);
+            let mut pos = terms.block_offsets[c * FC_BLOCKS_PER_CHUNK] as usize;
+            let len0 = read_varint(&terms.data, &mut pos) as usize;
+            first_keys.extend_from_slice(&terms.data[pos..pos + len0]);
+        }
+        first_key_offsets.push(first_keys.len() as u32);
+
+        let encode_chunk = |c: usize| -> io::Result<Vec<u8>> {
+            let start_tid = c * DICT_CHUNK_TERMS;
+            let end_tid = (start_tid + DICT_CHUNK_TERMS).min(num_terms);
+            let cnt = end_tid - start_tid;
+            let start_blk = c * FC_BLOCKS_PER_CHUNK;
+            let end_blk = (start_blk + FC_BLOCKS_PER_CHUNK).min(total_fc_blocks);
+            let base_off = terms.block_offsets[start_blk];
+            let end_off = terms.block_offsets[end_blk];
+            let data_slice = &terms.data[base_off as usize..end_off as usize];
+
+            let mut raw = Vec::with_capacity(
+                32 + (end_blk - start_blk + 1) * 2 + data_slice.len() + cnt * (TermMeta::BYTES + 3),
+            );
+            raw.extend_from_slice(&(cnt as u32).to_le_bytes());
+            raw.extend_from_slice(&((end_blk - start_blk + 1) as u32).to_le_bytes());
+            let mut prev = 0u32;
+            for &off in &terms.block_offsets[start_blk..=end_blk] {
+                let rel = off - base_off;
+                write_varint(rel - prev, &mut raw);
+                prev = rel;
+            }
+            raw.extend_from_slice(&(data_slice.len() as u32).to_le_bytes());
+            raw.extend_from_slice(data_slice);
+            for m in &term_metas[start_tid..end_tid] {
+                m.write_to(&mut raw);
+            }
+            for plane in 0..3 {
+                if term_max_field_tfs.len() == num_terms {
+                    for mft in &term_max_field_tfs[start_tid..end_tid] {
+                        raw.push(mft[plane]);
+                    }
+                } else {
+                    raw.resize(raw.len() + cnt, 255);
+                }
+            }
+            zstd::encode_all(raw.as_slice(), DICT_ZSTD_LEVEL)
+        };
+
+        let comp_chunks: Vec<Vec<u8>> = if num_chunks >= 4 {
+            (0..num_chunks).into_par_iter().map(encode_chunk).collect::<io::Result<Vec<_>>>()?
+        } else {
+            (0..num_chunks).map(encode_chunk).collect::<io::Result<Vec<_>>>()?
+        };
+
+        let mut title_raw = Vec::with_capacity(4 + title_metas.len() * (TermMeta::BYTES + 2));
+        title_raw.extend_from_slice(&(title_metas.len() as u32).to_le_bytes());
+        let mut prev_tid = 0u32;
+        for &(tid, m) in title_metas {
+            write_varint(tid - prev_tid, &mut title_raw);
+            prev_tid = tid;
+            m.write_to(&mut title_raw);
+        }
+        let title_comp = zstd::encode_all(title_raw.as_slice(), DICT_ZSTD_LEVEL)?;
+
+        let total_chunks_bytes: usize = comp_chunks.iter().map(Vec::len).sum();
+        let dir_bytes = (num_chunks + 1) * 8 + first_keys.len();
+        let mut out = Vec::with_capacity(
+            TERM_DICT_V7_HDR + dir_bytes + total_chunks_bytes + title_comp.len(),
+        );
+        let title_section_offset = (TERM_DICT_V7_HDR + dir_bytes + total_chunks_bytes) as u64;
+        out.extend_from_slice(&TERM_DICT_MAGIC_V7.to_le_bytes());
+        out.extend_from_slice(&(num_terms as u32).to_le_bytes());
+        out.extend_from_slice(&(num_chunks as u32).to_le_bytes());
+        out.extend_from_slice(&(DICT_CHUNK_TERMS as u32).to_le_bytes());
+        out.extend_from_slice(&title_section_offset.to_le_bytes());
+        out.extend_from_slice(&(title_comp.len() as u32).to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+
+        let mut ch_acc = 0u32;
+        for ch in &comp_chunks {
+            out.extend_from_slice(&ch_acc.to_le_bytes());
+            ch_acc = ch_acc
+                .checked_add(ch.len() as u32)
+                .ok_or_else(|| io::Error::other("dict.zst v7 exceeds 4 GiB"))?;
+        }
+        out.extend_from_slice(&ch_acc.to_le_bytes());
+        for &fko in &first_key_offsets {
+            out.extend_from_slice(&fko.to_le_bytes());
+        }
+        out.extend_from_slice(&first_keys);
+        for ch in comp_chunks {
+            out.extend_from_slice(&ch);
+        }
+        out.extend_from_slice(&title_comp);
+        Ok(out)
+    }
+
+    /// Opens `dict.zst` via `mmap`: O(1) lazy block-indexed open for v7 (`TERM_DICT_MAGIC_V7`),
+    /// with transparent fallback to eager streaming decode for legacy v5/v6 segments.
+    pub fn open_file(file: &File) -> io::Result<Self> {
+        #[expect(unsafe_code, reason = "read-only mmap of immutable dict.zst segment file")]
+        let mmap = unsafe { Mmap::map(file)? };
+        if mmap.len() >= TERM_DICT_V7_HDR
+            && u32::from_le_bytes(mmap[0..4].try_into().unwrap()) == TERM_DICT_MAGIC_V7
+        {
+            return Ok(Self {
+                inner: TermDictInner::Lazy(Box::new(LazyTermDict::from_mmap(mmap)?)),
+            });
+        }
+        Self::deserialize_zstd_reader(Cursor::new(&mmap[..]))
     }
 
     pub fn deserialize_zstd_reader<R: Read>(reader: R) -> io::Result<Self> {
@@ -1040,7 +1423,23 @@ impl TermDict {
         } else {
             Vec::new()
         };
-        Ok(Self { terms, term_metas, term_max_field_tfs, title_metas })
+        Ok(Self {
+            inner: TermDictInner::Eager(Box::new(EagerTermDict {
+                terms,
+                term_metas,
+                term_max_field_tfs,
+                title_metas,
+            })),
+        })
+    }
+
+    /// Number of v7 chunks currently decompressed in memory (`0` immediately after lazy open).
+    #[cfg(test)]
+    pub fn decoded_chunk_count(&self) -> usize {
+        match &self.inner {
+            TermDictInner::Eager(_) => 0,
+            TermDictInner::Lazy(l) => l.chunks.iter().filter(|c| c.get().is_some()).count(),
+        }
     }
 }
 
@@ -1224,5 +1623,42 @@ impl InfixDict {
             gram_postings,
             body_block_trigrams: OnceLock::new(),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lazy_v7_dict_decodes_only_touched_chunk_on_cold_open() {
+        let sorted_terms: Vec<(String, TermMeta, [u8; 3])> = (0..3500u32)
+            .map(|i| (format!("term_{i:05}"), TermMeta::new_pulsed(i, 3, i), [1, 0, 2]))
+            .collect();
+        let (td, _) = build_dicts(&sorted_terms, &[], &[], None);
+        let bytes = td.serialize_zstd().unwrap();
+        let tmp = std::env::temp_dir().join(format!("talon_dict_v7_{}.zst", std::process::id()));
+        std::fs::write(&tmp, &bytes).unwrap();
+
+        let opened = TermDict::open_file(&File::open(&tmp).unwrap()).unwrap();
+        assert_eq!(opened.num_terms(), 3500);
+        assert_eq!(opened.decoded_chunk_count(), 0, "cold open must decode 0 chunks");
+
+        // Key smaller than first term returns None with 0 chunks decoded.
+        assert!(opened.lookup_term("aaa").is_none());
+        assert_eq!(opened.decoded_chunk_count(), 0);
+
+        // Single lookup decodes ONLY 1 of 4 chunks!
+        let (tid, meta) = opened.lookup_term("term_02500").unwrap();
+        assert_eq!(tid, 2500);
+        assert_eq!(meta.pulsed_doc(), 2500);
+        assert_eq!(opened.decoded_chunk_count(), 1, "single lookup must decode only 1 chunk");
+
+        let mut cache = TermStringCache::default();
+        assert_eq!(opened.get_term_cached(2500, &mut cache), "term_02500");
+        assert_eq!(opened.max_field_tfs(2500), Some([1, 0, 2]));
+        assert_eq!(opened.decoded_chunk_count(), 1);
+
+        let _ = std::fs::remove_file(&tmp);
     }
 }

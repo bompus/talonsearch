@@ -146,7 +146,8 @@ pub(super) fn search_l1_match_all(
                 return (out, total);
             }
             SortBy::YearDesc | SortBy::YearAsc => {
-                let mut years: Vec<u32> = seg.years.keys().copied().collect();
+                let rm = seg.roaring();
+                let mut years: Vec<u32> = rm.years.keys().copied().collect();
                 if effective_sort == SortBy::YearDesc {
                     years.sort_unstable_by(|a, b| b.cmp(a));
                 } else {
@@ -158,7 +159,7 @@ pub(super) fn search_l1_match_all(
                     if out.len() >= limit {
                         break;
                     }
-                    let Some(ybm) = seg.years.get(&y) else {
+                    let Some(ybm) = rm.years.get(&y) else {
                         continue;
                     };
                     let rem = limit - out.len();
