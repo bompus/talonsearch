@@ -103,33 +103,6 @@ function esc(s: string): string {
   return s.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
 }
 
-function makeBanner(theme: "dark" | "light"): string {
-  const p = PALETTES[theme];
-
-  return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 180" width="880" height="180" role="img" aria-labelledby="t d">
-  <title id="t">TalonSearch — Full-text search in Rust. Embedded, HTTP, and live PostgreSQL CDC.</title>
-  <desc id="d">TalonSearch banner highlighting Rust core with zero-dependency TypeScript client, embedded and HTTP transports, PostgreSQL CDC, and MIT license.</desc>
-  <rect width="880" height="180" rx="14" fill="${p.panel}" stroke="${p.border}"/>
-  <g transform="translate(44,44)">
-    <polygon points="0,46 28,6 56,46 28,34" fill="${p.accent}"/>
-    <polygon points="10,74 28,44 46,74 28,64" fill="${p.accent2}"/>
-  </g>
-  <text x="124" y="82" font-family="ui-sans-serif,system-ui,-apple-system,sans-serif" font-size="38" font-weight="800" fill="${p.text}">TalonSearch</text>
-  <text x="126" y="112" font-family="ui-sans-serif,system-ui,-apple-system,sans-serif" font-size="17" font-weight="500" fill="${p.muted}">Full-text search in Rust. Embedded, HTTP, and live from Postgres.</text>
-  <g font-family="ui-monospace,SFMono-Regular,monospace" font-size="12.5" font-weight="600">
-    <rect x="126" y="130" width="176" height="26" rx="6" fill="${p.bg}" stroke="${p.border}"/>
-    <text x="214" y="147" text-anchor="middle" fill="${p.accent}">Rust + Zero-Dep TS</text>
-    <rect x="312" y="130" width="194" height="26" rx="6" fill="${p.bg}" stroke="${p.border}"/>
-    <text x="409" y="147" text-anchor="middle" fill="${p.accent2}">Embedded · UDS · HTTP</text>
-    <rect x="516" y="130" width="152" height="26" rx="6" fill="${p.bg}" stroke="${p.border}"/>
-    <text x="592" y="147" text-anchor="middle" fill="${p.text}">PostgreSQL CDC</text>
-    <rect x="678" y="130" width="132" height="26" rx="6" fill="${p.bg}" stroke="${p.border}"/>
-    <text x="744" y="147" text-anchor="middle" fill="${p.muted}">MIT Licensed</text>
-  </g>
-</svg>
-`;
-}
-
 function makeBarChart(
   theme: "dark" | "light",
   title: string,
@@ -306,12 +279,16 @@ function makeScalingSvg(theme: "dark" | "light"): string {
     })
     .join("\n");
 
+  const tenM = scaling.tiers.find((t) => t.docs === 10_000_000) ?? scaling.tiers.at(-1)!;
+  const tenMDisk =
+    tenM.diskMB >= 1024 ? `${(tenM.diskMB / 1024).toFixed(2)} GB` : `${tenM.diskMB.toFixed(0)} MB`;
+
   return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 ${height}" width="760" height="${height}" role="img" aria-labelledby="t d">
   <title id="t">Multi-Million Document Scaling (200K to 10M docs)</title>
   <desc id="d">TalonSearch build time, disk footprint, steady daemon RAM, and embedded p50 query latencies scaling from 200,000 to 10,000,000 documents.</desc>
   <rect width="760" height="${height}" rx="10" fill="${p.bg}" stroke="${p.border}"/>
   <text x="20" y="28" font-family="ui-sans-serif,system-ui,sans-serif" font-size="15" font-weight="700" fill="${p.text}">Multi-Million Document Scaling (200K → 10M docs)</text>
-  <text x="20" y="47" font-family="ui-sans-serif,system-ui,sans-serif" font-size="12" fill="${p.muted}">12-thread bounded-wave builds (~650 B/doc Zipfian JSONL) · 10M docs in 31.2 s, 1.91 GB disk, 491 MB daemon RAM</text>
+  <text x="20" y="47" font-family="ui-sans-serif,system-ui,sans-serif" font-size="12" fill="${p.muted}">${scaling.threads}-thread bounded-wave builds (~650 B/doc Zipfian JSONL) · 10M docs in ${tenM.buildSec.toFixed(1)} s, ${tenMDisk} disk, ${tenM.daemonRssMB.toFixed(0)} MB daemon RAM</text>
   <g font-family="ui-sans-serif,system-ui,sans-serif">
 ${headers}
 ${rows}
@@ -322,8 +299,7 @@ ${rows}
 }
 
 const docsDir = path.join(REPO_ROOT, "docs");
-const assetsDir = path.join(docsDir, "assets");
-fs.mkdirSync(assetsDir, { recursive: true });
+fs.mkdirSync(docsDir, { recursive: true });
 
 // Deduplicate TalonSearch in disk/build comparisons (show Daemon row for single clean bar vs competitors)
 const talonDaemon = shootout.engines.find((e) => e.id === "talonsearch_daemon");
@@ -354,7 +330,6 @@ const shootoutFooter = `Measured ${shootout.date} on ${shootout.corpus.docs.toLo
 const selfFooter = `Measured ${latest.date} on ${latest.docs.toLocaleString()} synthetic Zipfian docs · lower is better · source: bench/results/latest.json`;
 
 for (const theme of ["dark", "light"] as const) {
-  fs.writeFileSync(path.join(assetsDir, `banner-${theme}.svg`), makeBanner(theme));
   fs.writeFileSync(
     path.join(docsDir, `compare-disk-${theme}.svg`),
     makeBarChart(
@@ -435,4 +410,4 @@ for (const theme of ["dark", "light"] as const) {
     ),
   );
 }
-console.log("Generated dual-theme SVG banners and comparison charts in docs/");
+console.log("Generated dual-theme SVG comparison charts in docs/");
