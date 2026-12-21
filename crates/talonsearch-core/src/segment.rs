@@ -1149,6 +1149,9 @@ pub fn build_segment_from_docs_with_fallback_dict(
 
     let block_size = schema.normalized_docstore_block_size();
     let dict_dst = index_dir.join("docstore.dict");
+    // Unlink any crash-leftover hard-linked dictionary before writing so an older segment's inode
+    // can never be overwritten in place.
+    let _ = fs::remove_file(&dict_dst);
     let mut zstd_dict = train_docstore_dict_from_docs(docs, &indices, block_size);
     if !zstd_dict.is_empty() {
         fs::write(&dict_dst, &zstd_dict)?;
@@ -1157,7 +1160,6 @@ pub fn build_segment_from_docs_with_fallback_dict(
             if inherited.is_empty() {
                 fs::write(&dict_dst, [])?;
             } else {
-                let _ = fs::remove_file(&dict_dst);
                 if fs::hard_link(src_path, &dict_dst).is_err() {
                     fs::write(&dict_dst, &inherited)?;
                 }

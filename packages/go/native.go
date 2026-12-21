@@ -199,13 +199,27 @@ func resolveLibPath(explicit string) string {
 	case "windows":
 		name = "talonsearch_ffi.dll"
 	}
-	candidates := []string{
-		filepath.Join("target", "release", name),
-		filepath.Join("..", "..", "target", "release", name),
-		filepath.Join("target", "debug", name),
+	candidates := []string{}
+	if _, srcFile, _, ok := runtime.Caller(0); ok {
+		repoRoot := filepath.Dir(filepath.Dir(filepath.Dir(srcFile)))
+		candidates = append(
+			candidates,
+			filepath.Join(repoRoot, "target", "release", name),
+			filepath.Join(repoRoot, "target", "debug", name),
+		)
+	}
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		candidates = append(
+			candidates,
+			filepath.Join(home, ".local", "share", "talonsearch", "current", "lib", name),
+			filepath.Join(home, ".local", "lib", name),
+		)
+	}
+	candidates = append(
+		candidates,
 		filepath.Join("/usr/local/lib", name),
 		filepath.Join("/usr/lib", name),
-	}
+	)
 	for _, p := range candidates {
 		if _, err := os.Stat(p); err == nil {
 			if abs, err := filepath.Abs(p); err == nil {

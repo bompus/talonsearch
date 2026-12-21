@@ -45,7 +45,9 @@ final class TalonHttpClient
     public function close(): void
     {
         if ($this->curl !== null) {
-            curl_close($this->curl);
+            if (PHP_VERSION_ID < 80500) {
+                curl_close($this->curl);
+            }
             $this->curl = null;
         }
     }

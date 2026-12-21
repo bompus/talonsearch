@@ -251,6 +251,7 @@ impl TalonEngine {
         root_dir: &Path,
         schema: IndexSchema,
         seg_names: Vec<String>,
+        writer_flock: File,
     ) -> std::io::Result<Self> {
         let next_seg_id = 1 + seg_names.len() as u64;
         let segments = seg_names
@@ -262,22 +263,23 @@ impl TalonEngine {
             root_dir,
             &EngineManifest { generation: 1, segments, next_seg_id },
         )?;
-        Self::open(root_dir)
+        Self::open_with_held_lock(root_dir, Some(writer_flock))
     }
 
     /// Create a brand-new empty index with the given schema. Fails with `AlreadyExists` if an
     /// index manifest already exists at `root_dir` (use `open_or_create` for idempotent open).
     pub fn create_empty(root_dir: &Path, schema: IndexSchema) -> std::io::Result<Self> {
+        fs::create_dir_all(root_dir)?;
+        let writer_flock = Self::acquire_writer_lock(root_dir)?;
         if root_dir.join("manifest.json").exists() {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::AlreadyExists,
                 format!("index already exists at '{}'", root_dir.display()),
             ));
         }
-        fs::create_dir_all(root_dir)?;
         let _ = fs::remove_file(root_dir.join("l0.wal"));
         build_empty_segment(&root_dir.join("seg_1"), &schema)?;
-        Self::bootstrap_and_open(root_dir, schema, vec!["seg_1".to_owned()])
+        Self::bootstrap_and_open(root_dir, schema, vec!["seg_1".to_owned()], writer_flock)
     }
 
     /// Open an existing index in read-write mode, or create a new empty one if absent.
@@ -296,11 +298,12 @@ impl TalonEngine {
         num_threads: usize,
     ) -> std::io::Result<(Self, SegmentMeta)> {
         fs::create_dir_all(root_dir)?;
+        let writer_flock = Self::acquire_writer_lock(root_dir)?;
         let _ = fs::remove_file(root_dir.join("l0.wal"));
         let built = build_segments_from_jsonl(jsonl_path, root_dir, 1, &schema, num_threads)?;
         let names: Vec<String> = built.into_iter().map(|(name, _)| name).collect();
         if names.len() <= 1 {
-            let eng = Self::bootstrap_and_open(root_dir, schema, names)?;
+            let eng = Self::bootstrap_and_open(root_dir, schema, names, writer_flock)?;
             let meta = eng.meta();
             return Ok((eng, meta));
         }
@@ -346,7 +349,7 @@ impl TalonEngine {
             root_dir,
             &EngineManifest { generation: 1, segments: manifest_segs, next_seg_id },
         )?;
-        let eng = Self::open(root_dir)?;
+        let eng = Self::open_with_held_lock(root_dir, Some(writer_flock))?;
         let meta = eng.meta();
         Ok((eng, meta))
     }
@@ -358,9 +361,11 @@ impl TalonEngine {
         num_threads: usize,
     ) -> std::io::Result<(Self, SegmentMeta)> {
         fs::create_dir_all(root_dir)?;
+        let writer_flock = Self::acquire_writer_lock(root_dir)?;
         let _ = fs::remove_file(root_dir.join("l0.wal"));
         let meta = build_segment_from_docs(docs, &root_dir.join("seg_1"), &schema, num_threads)?;
-        let eng = Self::bootstrap_and_open(root_dir, schema, vec!["seg_1".to_owned()])?;
+        let eng =
+            Self::bootstrap_and_open(root_dir, schema, vec!["seg_1".to_owned()], writer_flock)?;
         Ok((eng, meta))
     }
 
@@ -454,6 +459,11 @@ impl TalonEngine {
 
     fn open_with_mode(root_dir: &Path, writable: bool) -> std::io::Result<Self> {
         let writer_flock = if writable { Some(Self::acquire_writer_lock(root_dir)?) } else { None };
+        Self::open_with_held_lock(root_dir, writer_flock)
+    }
+
+    fn open_with_held_lock(root_dir: &Path, writer_flock: Option<File>) -> std::io::Result<Self> {
+        let writable = writer_flock.is_some();
         let schema = Self::read_schema(root_dir)?;
         let snapshot = Self::load_snapshot_from_manifest(root_dir, &schema, writable, None)?;
         let shm_path = root_dir.join("state.shm");
@@ -2810,6 +2820,16 @@ mod tests {
         let mut ms_ids: Vec<u64> = r_multi_seg.hits.iter().map(|h| h.id).collect();
         ms_ids.sort_unstable();
         assert_eq!(ms_ids, vec![1, 4, 5]);
+
+        // 7. Refused build_from_docs_with_schema against an already-locked index must not wipe WAL/segments.
+        let blocked = TalonEngine::build_from_docs_with_schema(
+            &[DocInput { id: 99, title: "Overwrite Attempt".into(), ..DocInput::default() }],
+            &dir,
+            IndexSchema::default(),
+            1,
+        );
+        assert!(blocked.is_err(), "expected writer.lock to refuse concurrent build");
+        assert!(eng.get_doc(1).is_some() && eng.get_doc(99).is_none());
 
         drop(eng);
         let _ = fs::remove_dir_all(&dir);

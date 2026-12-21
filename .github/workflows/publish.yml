@@ -98,30 +98,35 @@ jobs:
             os: linux
             cpu: x64
             lib: libtalonsearch_ffi.so
+            sqlite_lib: libtalonsearch_sqlite.so
             ext: ""
           - runner: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
             os: linux
             cpu: arm64
             lib: libtalonsearch_ffi.so
+            sqlite_lib: libtalonsearch_sqlite.so
             ext: ""
           - runner: macos-15
             target: aarch64-apple-darwin
             os: darwin
             cpu: arm64
             lib: libtalonsearch_ffi.dylib
+            sqlite_lib: libtalonsearch_sqlite.dylib
             ext: ""
           - runner: macos-15-intel
             target: x86_64-apple-darwin
             os: darwin
             cpu: x64
             lib: libtalonsearch_ffi.dylib
+            sqlite_lib: libtalonsearch_sqlite.dylib
             ext: ""
           - runner: windows-latest
             target: x86_64-pc-windows-msvc
             os: win32
             cpu: x64
             lib: talonsearch_ffi.dll
+            sqlite_lib: talonsearch_sqlite.dll
             ext: ".exe"
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 25
@@ -133,7 +138,7 @@ jobs:
         with:
           bun-version: 1.5.0
       - name: Build release binaries
-        run: cargo build --release --locked --target ${{ matrix.target }} -p talonsearch-ffi -p talonsearchd -p talonsearch-pg-cdc
+        run: cargo build --release --locked --target ${{ matrix.target }} -p talonsearch-ffi -p talonsearch-sqlite -p talonsearchd -p talonsearch-pg-cdc -p talonsearch-mysql-cdc
       - name: Stage @talonsearch/${{ matrix.os }}-${{ matrix.cpu }} package
         run: >
           bun scripts/stage-native-pkg.ts
@@ -150,7 +155,9 @@ jobs:
             -C "$bin_dir" \
             "talonsearchd${{ matrix.ext }}" \
             "talonsearch-pg-cdc${{ matrix.ext }}" \
-            "${{ matrix.lib }}"
+            "talonsearch-mysql-cdc${{ matrix.ext }}" \
+            "${{ matrix.lib }}" \
+            "${{ matrix.sqlite_lib }}"
       - uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
         with:
           name: dist-${{ matrix.os }}-${{ matrix.cpu }}

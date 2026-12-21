@@ -102,7 +102,7 @@ impl Analyzer {
 
     #[inline]
     pub fn stem_owned(&self, raw: &str) -> String {
-        let lower = raw.to_ascii_lowercase();
+        let lower = if raw.is_ascii() { raw.to_ascii_lowercase() } else { raw.to_lowercase() };
         self.stem_lower(&lower).into_owned()
     }
 

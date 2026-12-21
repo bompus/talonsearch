@@ -1030,13 +1030,20 @@ impl ServerRuntime {
                     break;
                 }
 
-                match serve_one_http_request(
-                    &mut conn.reader,
-                    &self.reg,
-                    &mut scratch,
-                    use_hot_timeout,
-                    &mut conn.timeout_state,
-                ) {
+                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    serve_one_http_request(
+                        &mut conn.reader,
+                        &self.reg,
+                        &mut scratch,
+                        use_hot_timeout,
+                        &mut conn.timeout_state,
+                    )
+                }))
+                .unwrap_or_else(|_| {
+                    eprintln!("talonsearchd: recovered from worker panic; closing connection");
+                    ServeOutcome::Close
+                });
+                match outcome {
                     ServeOutcome::KeepHot => {}
                     ServeOutcome::ParkIdle => {
                         self.park_idle(conn);
@@ -2272,9 +2279,17 @@ fn main() -> std::io::Result<()> {
         listeners_desc.push(format!("http://{addr}"));
         let rt_c = Arc::clone(&runtime);
         joins.push(thread::spawn(move || {
-            for stream in listener.incoming().flatten() {
-                let _ = stream.set_nodelay(true);
-                rt_c.accept_stream(ConnStream::Tcp(stream));
+            for res in listener.incoming() {
+                match res {
+                    Ok(stream) => {
+                        let _ = stream.set_nodelay(true);
+                        rt_c.accept_stream(ConnStream::Tcp(stream));
+                    }
+                    Err(e) => {
+                        eprintln!("talonsearchd: TCP accept error ({e}); backing off 10ms");
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                }
             }
         }));
     }
@@ -2297,8 +2312,14 @@ fn main() -> std::io::Result<()> {
         listeners_desc.push(format!("unix://{}", sock_path.display()));
         let rt_c = Arc::clone(&runtime);
         joins.push(thread::spawn(move || {
-            for stream in listener.incoming().flatten() {
-                rt_c.accept_stream(ConnStream::Unix(stream));
+            for res in listener.incoming() {
+                match res {
+                    Ok(stream) => rt_c.accept_stream(ConnStream::Unix(stream)),
+                    Err(e) => {
+                        eprintln!("talonsearchd: Unix accept error ({e}); backing off 10ms");
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                }
             }
         }));
     }

@@ -70,6 +70,23 @@ try {
   idx.deleteBatch([2]);
   assert.equal(reader.getDoc(2), null);
 
+  // Multi-byte UTF-8 JSON payloads spanning the 512-byte Node-API stack boundary must never truncate
+  for (let pad = 0; pad < 6; pad++) {
+    const body = `${"a".repeat(380 + pad)}${"é".repeat(40)} multiutf8_ok`;
+    idx.upsertBatch([
+      {
+        id: 100 + pad,
+        tenant_id: 7,
+        status: "active",
+        year: 2026,
+        title: `UTF8 Boundary ${pad}`,
+        body,
+      },
+    ]);
+    const got = reader.getDoc(100 + pad);
+    assert.equal(got?.body, body, `UTF-8 boundary pad=${pad} corrupted`);
+  }
+
   // Direct low-level Node-API safety checks (wrong TypedArray, forged handle, double-close)
   /** @type {{ exports: Record<string, (...args: unknown[]) => unknown> }} */
   const mod = { exports: {} };

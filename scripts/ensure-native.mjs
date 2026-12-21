@@ -29,13 +29,23 @@ const libName =
     : process.platform === "win32"
       ? "talonsearch_ffi.dll"
       : "libtalonsearch_ffi.so";
+const sqliteLibName =
+  process.platform === "darwin"
+    ? "libtalonsearch_sqlite.dylib"
+    : process.platform === "win32"
+      ? "talonsearch_sqlite.dll"
+      : "libtalonsearch_sqlite.so";
 const daemonName = process.platform === "win32" ? "talonsearchd.exe" : "talonsearchd";
 const cdcName = process.platform === "win32" ? "talonsearch-pg-cdc.exe" : "talonsearch-pg-cdc";
+const mysqlCdcName =
+  process.platform === "win32" ? "talonsearch-mysql-cdc.exe" : "talonsearch-mysql-cdc";
 
 const releaseDir = path.join(root, "target", "release");
 const libPath = path.join(releaseDir, libName);
+const sqliteLibPath = path.join(releaseDir, sqliteLibName);
 const daemonPath = path.join(releaseDir, daemonName);
 const cdcPath = path.join(releaseDir, cdcName);
+const mysqlCdcPath = path.join(releaseDir, mysqlCdcName);
 const stampFile = path.join(releaseDir, ".talonsearch-native.stamp");
 
 /** @param {string[]} args */
@@ -130,7 +140,12 @@ function findCargo() {
 }
 
 const wantStamp = cratesSourceStamp();
-const haveBins = existsSync(libPath) && existsSync(daemonPath) && existsSync(cdcPath);
+const haveBins =
+  existsSync(libPath) &&
+  existsSync(sqliteLibPath) &&
+  existsSync(daemonPath) &&
+  existsSync(cdcPath) &&
+  existsSync(mysqlCdcPath);
 
 if (haveBins && wantStamp !== null) {
   let haveStamp = "";
@@ -172,33 +187,24 @@ if (!cargo) {
 }
 
 const profile = wantQuick ? "quick" : "release";
+const pkgArgs = [
+  "-p",
+  "talonsearch-ffi",
+  "-p",
+  "talonsearch-sqlite",
+  "-p",
+  "talonsearchd",
+  "-p",
+  "talonsearch-pg-cdc",
+  "-p",
+  "talonsearch-mysql-cdc",
+];
 const cargoArgs = wantQuick
-  ? [
-      "build",
-      "--profile",
-      "quick",
-      "--locked",
-      "-p",
-      "talonsearch-ffi",
-      "-p",
-      "talonsearchd",
-      "-p",
-      "talonsearch-pg-cdc",
-    ]
-  : [
-      "build",
-      "--release",
-      "--locked",
-      "-p",
-      "talonsearch-ffi",
-      "-p",
-      "talonsearchd",
-      "-p",
-      "talonsearch-pg-cdc",
-    ];
+  ? ["build", "--profile", "quick", "--locked", ...pkgArgs]
+  : ["build", "--release", "--locked", ...pkgArgs];
 
 console.log(
-  `[ensure-native] building talonsearch-ffi + talonsearchd + talonsearch-pg-cdc (${profile})...`,
+  `[ensure-native] building talonsearch-ffi + talonsearch-sqlite + talonsearchd + talonsearch-pg-cdc + talonsearch-mysql-cdc (${profile})...`,
 );
 const build = spawnSync(cargo, cargoArgs, { cwd: root, stdio: "inherit" });
 if (build.status !== 0) {
@@ -209,8 +215,10 @@ if (wantQuick) {
   const quickDir = path.join(root, "target", "quick");
   mkdirSync(releaseDir, { recursive: true });
   copyFileSync(path.join(quickDir, libName), libPath);
+  copyFileSync(path.join(quickDir, sqliteLibName), sqliteLibPath);
   copyFileSync(path.join(quickDir, daemonName), daemonPath);
   copyFileSync(path.join(quickDir, cdcName), cdcPath);
+  copyFileSync(path.join(quickDir, mysqlCdcName), mysqlCdcPath);
 }
 
 if (wantStamp !== null) {

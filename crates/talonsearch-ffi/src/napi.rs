@@ -224,7 +224,10 @@ unsafe fn with_utf8_str<R>(env: NapiEnv, val: NapiValue, f: impl FnOnce(&str) ->
     {
         return None;
     }
-    if written < stack.len() - 1 {
+    // V8 never writes a partial multi-byte UTF-8 sequence, so a truncated 2-4 byte character can
+    // leave up to 3 unused bytes before the NUL terminator. Require >=4 bytes of slack before
+    // trusting the stack fast path.
+    if written + 4 < stack.len() {
         let s = std::str::from_utf8(&stack[..written]).ok()?;
         return Some(f(s));
     }
