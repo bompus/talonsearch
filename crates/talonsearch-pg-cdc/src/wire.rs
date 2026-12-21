@@ -6,18 +6,24 @@ use crate::pgoutput::{format_lsn, parse_lsn};
 use crate::{CdcProcessor, TableMapping};
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
-use rustls::pki_types::ServerName;
-use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+use rustls::{
+    ClientConfig, ClientConnection, DigitallySignedStruct, RootCertStore, SignatureScheme,
+    StreamOwned,
+};
 use sha2::{Digest, Sha256};
+use std::fs;
 use std::io::{self, Read, Write};
 use std::net::TcpStream;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use talonsearch_core::doc::DocInput;
 
 const PG_EPOCH_UNIX_SECS: i64 = 946_684_800;
 const PG_SSL_REQUEST: [u8; 8] = [0, 0, 0, 8, 0x04, 0xd2, 0x16, 0x2f];
-const BACKFILL_BATCH_SIZE: usize = 1024;
+const BACKFILL_SEGMENT_BATCH: usize = 65_536;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SslMode {
@@ -25,6 +31,8 @@ pub enum SslMode {
     #[default]
     Prefer,
     Require,
+    /// Encrypt TLS without verifying the server certificate (explicit opt-in for self-signed dev servers).
+    NoVerify,
 }
 
 impl SslMode {
@@ -32,13 +40,138 @@ impl SslMode {
         match s {
             "disable" => Ok(Self::Disable),
             "prefer" => Ok(Self::Prefer),
-            "require" => Ok(Self::Require),
+            "require" | "verify-ca" | "verify-full" => Ok(Self::Require),
+            "no-verify" => Ok(Self::NoVerify),
             _ => Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                format!("invalid --sslmode {s:?} (expected: disable, prefer, require)"),
+                format!(
+                    "invalid --sslmode {s:?} (expected: disable, prefer, require, verify-ca, verify-full, no-verify)"
+                ),
             )),
         }
     }
+}
+
+/// Parsed fields extracted from a `postgres://` / `postgresql://` connection URL.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct ParsedPgUrl {
+    pub host: Option<String>,
+    pub port: Option<u16>,
+    pub user: Option<String>,
+    pub password: Option<String>,
+    pub database: Option<String>,
+    pub ssl_mode: Option<SslMode>,
+    pub ssl_root_cert: Option<PathBuf>,
+}
+
+fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
+                if let Ok(val) = u8::from_str_radix(hex, 16) {
+                    out.push(val);
+                    i += 3;
+                    continue;
+                }
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Parses a `postgres://` or `postgresql://` connection URI without external URL crates.
+pub fn parse_pg_url(url: &str) -> io::Result<ParsedPgUrl> {
+    let rest = url
+        .strip_prefix("postgres://")
+        .or_else(|| url.strip_prefix("postgresql://"))
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid PostgreSQL URL: expected postgres:// or postgresql:// scheme",
+            )
+        })?;
+
+    let (before_query, query) = match rest.split_once('?') {
+        Some((a, q)) => (a, Some(q)),
+        None => (rest, None),
+    };
+    let (authority, path) = match before_query.split_once('/') {
+        Some((a, p)) => (a, Some(p)),
+        None => (before_query, None),
+    };
+    let (userinfo, hostport) = match authority.rsplit_once('@') {
+        Some((u, h)) => (Some(u), h),
+        None => (None, authority),
+    };
+
+    let mut parsed = ParsedPgUrl::default();
+    if let Some(ui) = userinfo {
+        match ui.split_once(':') {
+            Some((u, p)) => {
+                if !u.is_empty() {
+                    parsed.user = Some(percent_decode(u));
+                }
+                parsed.password = Some(percent_decode(p));
+            }
+            None => {
+                if !ui.is_empty() {
+                    parsed.user = Some(percent_decode(ui));
+                }
+            }
+        }
+    }
+
+    if !hostport.is_empty() {
+        if let Some(bracket_end) = hostport.strip_prefix('[').and_then(|s| s.find(']')) {
+            parsed.host = Some(hostport[1..=bracket_end].to_owned());
+            if let Some(port_s) = hostport[bracket_end + 2..].strip_prefix(':') {
+                parsed.port = Some(port_s.parse::<u16>().map_err(|_| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("invalid port in URL: {port_s}"),
+                    )
+                })?);
+            }
+        } else if let Some((h, p)) = hostport.rsplit_once(':') {
+            if !h.is_empty() {
+                parsed.host = Some(percent_decode(h));
+            }
+            if !p.is_empty() {
+                parsed.port = Some(p.parse::<u16>().map_err(|_| {
+                    io::Error::new(io::ErrorKind::InvalidInput, format!("invalid port in URL: {p}"))
+                })?);
+            }
+        } else {
+            parsed.host = Some(percent_decode(hostport));
+        }
+    }
+
+    if let Some(db) = path {
+        let db = db.trim_matches('/');
+        if !db.is_empty() {
+            parsed.database = Some(percent_decode(db));
+        }
+    }
+
+    if let Some(q) = query {
+        for pair in q.split('&') {
+            let Some((k, v)) = pair.split_once('=') else {
+                continue;
+            };
+            let val = percent_decode(v);
+            match k {
+                "sslmode" if !val.is_empty() => parsed.ssl_mode = Some(SslMode::parse(&val)?),
+                "sslrootcert" if !val.is_empty() => parsed.ssl_root_cert = Some(PathBuf::from(val)),
+                _ => {}
+            }
+        }
+    }
+    Ok(parsed)
 }
 
 /// Connection parameters for a PostgreSQL logical-replication stream.
@@ -52,8 +185,11 @@ pub struct PgReplConfig {
     pub slot: String,
     pub publication: String,
     pub ssl_mode: SslMode,
+    pub ssl_root_cert: Option<PathBuf>,
     pub create_slot: bool,
     pub backfill: bool,
+    pub compact_every: Option<u64>,
+    pub threads: usize,
     pub max_commits: Option<u64>,
     pub print_ready: bool,
 }
@@ -179,14 +315,20 @@ fn read_pg_frame(stream: &mut PgStream) -> io::Result<(u8, Vec<u8>)> {
     Ok((tag, payload))
 }
 
-fn write_simple_query(stream: &mut PgStream, sql: &str) -> io::Result<()> {
-    let len = u32::try_from(4 + sql.len() + 1)
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "SQL command too long"))?;
-    stream.write_all(b"Q")?;
+fn write_pg_msg(stream: &mut PgStream, tag: u8, body: &[u8]) -> io::Result<()> {
+    let len = u32::try_from(4 + body.len())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "PostgreSQL message too long"))?;
+    stream.write_all(&[tag])?;
     stream.write_all(&len.to_be_bytes())?;
-    stream.write_all(sql.as_bytes())?;
-    stream.write_all(&[0])?;
+    stream.write_all(body)?;
     stream.flush()
+}
+
+fn write_simple_query(stream: &mut PgStream, sql: &str) -> io::Result<()> {
+    let mut body = Vec::with_capacity(sql.len() + 1);
+    body.extend_from_slice(sql.as_bytes());
+    body.push(0);
+    write_pg_msg(stream, b'Q', &body)
 }
 
 fn parse_error_response(payload: &[u8]) -> (String, String) {
@@ -328,13 +470,11 @@ fn scram_sha256_auth(stream: &mut PgStream, password: &str, mechanisms: &[u8]) -
 
     // Send SASLInitialResponse ('p')
     let mech = b"SCRAM-SHA-256\0";
-    let body_len = mech.len() + 4 + client_first_msg.len();
-    stream.write_all(b"p")?;
-    stream.write_all(&(u32::try_from(4 + body_len).unwrap_or(u32::MAX)).to_be_bytes())?;
-    stream.write_all(mech)?;
-    stream.write_all(&(client_first_msg.len() as u32).to_be_bytes())?;
-    stream.write_all(client_first_msg.as_bytes())?;
-    stream.flush()?;
+    let mut init_body = Vec::with_capacity(mech.len() + 4 + client_first_msg.len());
+    init_body.extend_from_slice(mech);
+    init_body.extend_from_slice(&(client_first_msg.len() as u32).to_be_bytes());
+    init_body.extend_from_slice(client_first_msg.as_bytes());
+    write_pg_msg(stream, b'p', &init_body)?;
 
     // Read AuthenticationSASLContinue (tag 'R', code 11)
     let (tag, payload) = read_pg_frame(stream)?;
@@ -401,10 +541,7 @@ fn scram_sha256_auth(stream: &mut PgStream, password: &str, mechanisms: &[u8]) -
     let client_final = format!("{client_final_no_proof},p={}", B64.encode(proof));
 
     // Send SASLResponse ('p')
-    stream.write_all(b"p")?;
-    stream.write_all(&(u32::try_from(4 + client_final.len()).unwrap_or(u32::MAX)).to_be_bytes())?;
-    stream.write_all(client_final.as_bytes())?;
-    stream.flush()?;
+    write_pg_msg(stream, b'p', client_final.as_bytes())?;
 
     // Read AuthenticationSASLFinal (tag 'R', code 12) and verify server signature
     let (tag, payload) = read_pg_frame(stream)?;
@@ -433,6 +570,100 @@ fn scram_sha256_auth(stream: &mut PgStream, password: &str, mechanisms: &[u8]) -
     Ok(())
 }
 
+#[derive(Debug)]
+struct NoCertVerifier;
+
+impl ServerCertVerifier for NoCertVerifier {
+    fn verify_server_cert(
+        &self,
+        _end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        Ok(ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        _message: &[u8],
+        _cert: &CertificateDer<'_>,
+        _dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        Ok(HandshakeSignatureValid::assertion())
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        _message: &[u8],
+        _cert: &CertificateDer<'_>,
+        _dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        Ok(HandshakeSignatureValid::assertion())
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        vec![
+            SignatureScheme::RSA_PKCS1_SHA256,
+            SignatureScheme::RSA_PKCS1_SHA384,
+            SignatureScheme::RSA_PKCS1_SHA512,
+            SignatureScheme::ECDSA_NISTP256_SHA256,
+            SignatureScheme::ECDSA_NISTP384_SHA384,
+            SignatureScheme::ECDSA_NISTP521_SHA512,
+            SignatureScheme::RSA_PSS_SHA256,
+            SignatureScheme::RSA_PSS_SHA384,
+            SignatureScheme::RSA_PSS_SHA512,
+            SignatureScheme::ED25519,
+        ]
+    }
+}
+
+fn parse_pem_certificates(pem_text: &str) -> io::Result<Vec<CertificateDer<'static>>> {
+    let mut certs = Vec::new();
+    let mut in_cert = false;
+    let mut b64 = String::new();
+    for line in pem_text.lines() {
+        let trimmed = line.trim();
+        if trimmed == "-----BEGIN CERTIFICATE-----" {
+            in_cert = true;
+            b64.clear();
+        } else if trimmed == "-----END CERTIFICATE-----" && in_cert {
+            let der = B64.decode(&b64).map_err(|e| {
+                io::Error::new(io::ErrorKind::InvalidData, format!("invalid PEM cert base64: {e}"))
+            })?;
+            certs.push(CertificateDer::from(der));
+            in_cert = false;
+            b64.clear();
+        } else if in_cert {
+            b64.push_str(trimmed);
+        }
+    }
+    if certs.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "no PEM CERTIFICATE blocks found in --sslrootcert file",
+        ));
+    }
+    Ok(certs)
+}
+
+fn load_root_certs(root_cert_path: Option<&Path>) -> io::Result<RootCertStore> {
+    let mut roots = RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    if let Some(p) = root_cert_path {
+        let pem = fs::read_to_string(p)?;
+        for cert in parse_pem_certificates(&pem)? {
+            roots.add(cert).map_err(|e| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("invalid CA cert in {}: {e}", p.display()),
+                )
+            })?;
+        }
+    }
+    Ok(roots)
+}
+
 fn connect_pg(cfg: &PgReplConfig, replication: bool) -> io::Result<PgStream> {
     let tcp = TcpStream::connect(format!("{}:{}", cfg.host, cfg.port))?;
     tcp.set_nodelay(true)?;
@@ -440,35 +671,40 @@ fn connect_pg(cfg: &PgReplConfig, replication: bool) -> io::Result<PgStream> {
 
     let mut stream = match cfg.ssl_mode {
         SslMode::Disable => PgStream::Plain(tcp),
-        SslMode::Prefer | SslMode::Require => {
+        SslMode::Prefer | SslMode::Require | SslMode::NoVerify => {
             let mut tcp = tcp;
             tcp.write_all(&PG_SSL_REQUEST)?;
             tcp.flush()?;
             let mut resp = [0u8; 1];
             tcp.read_exact(&mut resp)?;
             if resp[0] == b'S' {
-                let roots =
-                    RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
                 #[expect(
                     deprecated,
                     reason = "ring provider keeps cross-compilation free of CMake/C build toolchains"
                 )]
                 let provider = rustls::crypto::ring::default_provider();
-                let tls_cfg = ClientConfig::builder_with_provider(Arc::new(provider))
+                let builder = ClientConfig::builder_with_provider(Arc::new(provider))
                     .with_safe_default_protocol_versions()
-                    .map_err(io::Error::other)?
-                    .with_root_certificates(roots)
-                    .with_no_client_auth();
+                    .map_err(io::Error::other)?;
+                let tls_cfg = if cfg.ssl_mode == SslMode::NoVerify {
+                    builder
+                        .dangerous()
+                        .with_custom_certificate_verifier(Arc::new(NoCertVerifier))
+                        .with_no_client_auth()
+                } else {
+                    let roots = load_root_certs(cfg.ssl_root_cert.as_deref())?;
+                    builder.with_root_certificates(roots).with_no_client_auth()
+                };
                 let server_name = ServerName::try_from(cfg.host.clone()).map_err(|e| {
                     io::Error::new(io::ErrorKind::InvalidInput, format!("invalid TLS host: {e}"))
                 })?;
                 let conn = ClientConnection::new(Arc::new(tls_cfg), server_name)
                     .map_err(io::Error::other)?;
                 PgStream::Tls(Box::new(StreamOwned::new(conn, tcp)))
-            } else if cfg.ssl_mode == SslMode::Require {
+            } else if matches!(cfg.ssl_mode, SslMode::Require | SslMode::NoVerify) {
                 return Err(io::Error::new(
                     io::ErrorKind::ConnectionRefused,
-                    "PostgreSQL server rejected TLS (sslmode=require)",
+                    "PostgreSQL server rejected TLS",
                 ));
             } else {
                 PgStream::Plain(tcp)
@@ -495,14 +731,10 @@ fn connect_pg(cfg: &PgReplConfig, replication: bool) -> io::Result<PgStream> {
                     0 => {}
                     3 => {
                         let pw = cfg.password.as_deref().unwrap_or("");
-                        let len = u32::try_from(4 + pw.len() + 1).map_err(|_| {
-                            io::Error::new(io::ErrorKind::InvalidInput, "password too long")
-                        })?;
-                        stream.write_all(b"p")?;
-                        stream.write_all(&len.to_be_bytes())?;
-                        stream.write_all(pw.as_bytes())?;
-                        stream.write_all(&[0])?;
-                        stream.flush()?;
+                        let mut body = Vec::with_capacity(pw.len() + 1);
+                        body.extend_from_slice(pw.as_bytes());
+                        body.push(0);
+                        write_pg_msg(&mut stream, b'p', &body)?;
                     }
                     10 => {
                         let pw = cfg.password.as_deref().unwrap_or("");
@@ -589,6 +821,7 @@ pub fn parse_pg_csv_row(line: &str) -> Vec<Option<String>> {
 fn backfill_table(
     sql_stream: &mut PgStream,
     m: &TableMapping,
+    threads: usize,
     processor: &mut CdcProcessor,
 ) -> io::Result<u64> {
     validate_pg_ident(&m.schema, "schema")?;
@@ -621,7 +854,8 @@ fn backfill_table(
     );
     write_simple_query(sql_stream, &copy_sql)?;
 
-    let mut batch: Vec<DocInput> = Vec::with_capacity(BACKFILL_BATCH_SIZE);
+    // Stream directly into immutable sorted L1 segments (zero WAL write, zero L0 memtable, zero JSONL).
+    let mut batch: Vec<DocInput> = Vec::with_capacity(BACKFILL_SEGMENT_BATCH);
     let mut loaded = 0u64;
     let mut err: Option<(String, String)> = None;
 
@@ -644,11 +878,11 @@ fn backfill_table(
                                 status: get_s(6),
                                 year: get_s(7).parse::<u32>().unwrap_or(0),
                             });
-                            if batch.len() >= BACKFILL_BATCH_SIZE {
-                                let n = processor
-                                    .engine()
-                                    .upsert_batch_live(std::mem::take(&mut batch))?;
-                                loaded += n as u64;
+                            if batch.len() >= BACKFILL_SEGMENT_BATCH {
+                                let n = batch.len() as u64;
+                                processor.engine().ingest_segment_from_docs(&batch, threads)?;
+                                batch.clear();
+                                loaded += n;
                             }
                         }
                     }
@@ -663,8 +897,9 @@ fn backfill_table(
         return Err(io::Error::other(format!("COPY backfill failed ({c}): {msg}")));
     }
     if !batch.is_empty() {
-        let n = processor.engine().upsert_batch_live(batch)?;
-        loaded += n as u64;
+        let n = batch.len() as u64;
+        processor.engine().ingest_segment_from_docs(&batch, threads)?;
+        loaded += n;
     }
     Ok(loaded)
 }
@@ -678,6 +913,7 @@ fn run_snapshot_backfill(
     if !snapshot_name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "unsafe PostgreSQL snapshot id"));
     }
+    let started = Instant::now();
     let mut sql_stream = connect_pg(cfg, false)?;
     write_simple_query(
         &mut sql_stream,
@@ -692,9 +928,10 @@ fn run_snapshot_backfill(
     }
 
     let mappings = processor.mappings().to_vec();
+    let threads = cfg.threads.max(1);
     let mut total_loaded = 0u64;
     for m in &mappings {
-        total_loaded += backfill_table(&mut sql_stream, m, processor)?;
+        total_loaded += backfill_table(&mut sql_stream, m, threads, processor)?;
     }
 
     write_simple_query(&mut sql_stream, "COMMIT")?;
@@ -703,8 +940,15 @@ fn run_snapshot_backfill(
     let _ = sql_stream.flush();
 
     if total_loaded > 0 {
-        processor.engine().compact(4)?;
+        if processor.engine().segment_count() > 1 {
+            processor.engine().compact(threads)?;
+        }
         processor.stats.backfilled += total_loaded;
+        eprintln!(
+            "talonsearch-pg-cdc: backfilled {total_loaded} docs in {:.1} ms ({} segment)",
+            started.elapsed().as_secs_f64() * 1000.0,
+            processor.engine().segment_count()
+        );
     }
     processor.record_checkpoint(consistent_lsn)?;
     Ok(total_loaded)
@@ -720,6 +964,12 @@ fn run_snapshot_backfill(
 pub fn run_replication_stream(cfg: &PgReplConfig, processor: &mut CdcProcessor) -> io::Result<()> {
     validate_pg_ident(&cfg.slot, "slot")?;
     validate_pg_ident(&cfg.publication, "publication")?;
+    if cfg.backfill && !cfg.create_slot && processor.last_lsn() == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "--backfill requires --create-slot on a fresh index so PostgreSQL exports a consistent snapshot",
+        ));
+    }
 
     let mut stream = connect_pg(cfg, true)?;
 
@@ -733,6 +983,15 @@ pub fn run_replication_stream(cfg: &PgReplConfig, processor: &mut CdcProcessor) 
                 return Err(io::Error::other(format!(
                     "CREATE_REPLICATION_SLOT failed ({code}): {msg}"
                 )));
+            }
+            if cfg.backfill && processor.last_lsn() == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    format!(
+                        "replication slot '{}' already exists and no LSN checkpoint is recorded; drop the slot first or omit --backfill",
+                        cfg.slot
+                    ),
+                ));
             }
         } else if cfg.backfill && processor.last_lsn() == 0 {
             if let Some(row) = rows.first() {
@@ -768,6 +1027,10 @@ pub fn run_replication_stream(cfg: &PgReplConfig, processor: &mut CdcProcessor) 
         }
     }
 
+    eprintln!(
+        "talonsearch-pg-cdc: streaming {}:{} db={} slot={} pub={} from lsn={start_lsn}",
+        cfg.host, cfg.port, cfg.database, cfg.slot, cfg.publication
+    );
     if cfg.print_ready {
         println!("READY lsn={start_lsn} backfilled={}", processor.stats.backfilled);
         let _ = io::stdout().flush();
@@ -811,6 +1074,12 @@ pub fn run_replication_stream(cfg: &PgReplConfig, processor: &mut CdcProcessor) 
                         processor.apply_raw_message(&payload[25..])?;
                         if processor.stats.commits > prev_commits {
                             commits_this_session += processor.stats.commits - prev_commits;
+                            if let Some(every) = cfg.compact_every {
+                                if every > 0 && commits_this_session.is_multiple_of(every) {
+                                    let _ =
+                                        processor.engine().compact_tiered(cfg.threads.max(1))?;
+                                }
+                            }
                             send_standby_ack(&mut stream, written_lsn, processor.last_lsn())?;
                             if let Some(max_c) = cfg.max_commits {
                                 if commits_this_session >= max_c {
@@ -887,5 +1156,18 @@ mod tests {
         assert_eq!(row[1].as_deref(), Some("Title, \"Quoted\""));
         assert_eq!(row[2], None);
         assert_eq!(row[7].as_deref(), Some("2026"));
+
+        // Connection URL parsing
+        let u = parse_pg_url(
+            "postgresql://alice:p%40ss@db.example.com:6432/prod?sslmode=require&sslrootcert=/etc/ca.pem",
+        )
+        .unwrap();
+        assert_eq!(u.user.as_deref(), Some("alice"));
+        assert_eq!(u.password.as_deref(), Some("p@ss"));
+        assert_eq!(u.host.as_deref(), Some("db.example.com"));
+        assert_eq!(u.port, Some(6432));
+        assert_eq!(u.database.as_deref(), Some("prod"));
+        assert_eq!(u.ssl_mode, Some(SslMode::Require));
+        assert_eq!(u.ssl_root_cert.as_deref(), Some(Path::new("/etc/ca.pem")));
     }
 }

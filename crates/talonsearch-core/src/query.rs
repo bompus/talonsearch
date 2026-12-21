@@ -641,7 +641,7 @@ fn resolve_filter_cached(seg: &MmapSegment, filter: &FilterSpec) -> Option<Cache
 )]
 fn execute_stem_search(
     seg: &MmapSegment,
-    l0: &L0Memtable,
+    l0: Option<&L0Memtable>,
     tombstones: &RoaringBitmap,
     bp: BitPacker4x,
     stems: &[String],
@@ -687,11 +687,61 @@ fn execute_stem_search(
         )
     };
 
-    if !l0.is_empty() && !stems.is_empty() {
-        let l0_hits = l0.search_terms(stems, require_all, field_mask, filter, total_corpus_docs);
-        merge_l0_scored_hits(&mut hits, &mut total, l0_hits, limit);
+    if let Some(l0) = l0 {
+        if !l0.is_empty() && !stems.is_empty() {
+            let l0_hits =
+                l0.search_terms(stems, require_all, field_mask, filter, total_corpus_docs);
+            merge_l0_scored_hits(&mut hits, &mut total, l0_hits, limit);
+        }
     }
     (hits, total)
+}
+
+pub fn execute_search_multi(
+    segments: &[Arc<MmapSegment>],
+    tombstones: &[Arc<RoaringBitmap>],
+    l0: &L0Memtable,
+    schema: &IndexSchema,
+    req: &SearchRequest,
+) -> SearchResponse {
+    if segments.len() == 1 {
+        let total_corpus_docs = segments[0].meta.doc_count + l0.len() as u32;
+        return execute_search_one(
+            &segments[0],
+            Some(l0),
+            &tombstones[0],
+            schema,
+            req,
+            total_corpus_docs,
+        );
+    }
+    let total_corpus_docs =
+        segments.iter().map(|s| s.meta.doc_count).sum::<u32>() + l0.len() as u32;
+    let limit = req.limit.max(1);
+    let mut acc = if let Some(first) = segments.first() {
+        execute_search_one(first, Some(l0), &tombstones[0], schema, req, total_corpus_docs)
+    } else {
+        return SearchResponse { hits: Vec::new(), total_hits: 0, facets: None };
+    };
+    for (seg, ts) in segments[1..].iter().zip(&tombstones[1..]) {
+        if seg.meta.doc_count == 0 {
+            continue;
+        }
+        let part = execute_search_one(seg, None, ts, schema, req, total_corpus_docs);
+        acc.total_hits += part.total_hits;
+        acc.hits.extend(part.hits);
+        if let Some(pf) = part.facets {
+            match acc.facets {
+                Some(ref mut af) => merge_facets(af, pf),
+                None => acc.facets = Some(pf),
+            }
+        }
+    }
+    if acc.hits.len() > 1 {
+        acc.hits.sort_by(|a, b| b.score.total_cmp(&a.score).then_with(|| a.id.cmp(&b.id)));
+        acc.hits.truncate(limit);
+    }
+    acc
 }
 
 pub fn execute_search(
@@ -701,6 +751,18 @@ pub fn execute_search(
     schema: &IndexSchema,
     req: &SearchRequest,
 ) -> SearchResponse {
+    let total_corpus_docs = seg.meta.doc_count + l0.len() as u32;
+    execute_search_one(seg, Some(l0), tombstones, schema, req, total_corpus_docs)
+}
+
+fn execute_search_one(
+    seg: &MmapSegment,
+    l0: Option<&L0Memtable>,
+    tombstones: &RoaringBitmap,
+    schema: &IndexSchema,
+    req: &SearchRequest,
+    total_corpus_docs: u32,
+) -> SearchResponse {
     let bp = BitPacker4x::new();
     let limit = req.limit.max(1);
     let analyzer = Analyzer::new(schema.stemmer);
@@ -708,14 +770,14 @@ pub fn execute_search(
     let filter_ref = resolved_filter.as_ref().map(|(bm, _)| bm.as_ref());
     let filter_range = resolved_filter.as_ref().and_then(|(_, r)| *r);
     let filter_empty = filter_ref.is_some_and(RoaringBitmap::is_empty);
-    let total_corpus_docs = seg.meta.doc_count + l0.len() as u32;
+    let l0_empty = l0.is_none_or(L0Memtable::is_empty);
 
     let mut matched_bitmap_for_facets: Option<RoaringBitmap> = None;
 
     let (mut hits, mut total_hits) = match &req.query {
         QueryKind::Terms { terms, require_all, field_mask } => {
             // Zero-allocation fast path for single-term queries when no synonyms & empty L0.
-            if schema.synonyms.is_empty() && terms.len() == 1 && l0.is_empty() {
+            if schema.synonyms.is_empty() && terms.len() == 1 && l0_empty {
                 if filter_empty || seg.meta.doc_count == 0 {
                     (Vec::new(), 0u64)
                 } else {
@@ -808,26 +870,30 @@ pub fn execute_search(
                     )
                 };
 
-            if !l0.is_empty() {
-                let l0_hits =
-                    l0.search_phrase(&stems, &req.filter, total_corpus_docs, *highlight_body);
-                total += l0_hits.len() as u64;
-                for (ext_id, sc, body, body_pos) in l0_hits {
-                    let snip = if *highlight_body {
-                        Some(
-                            body_pos
-                                .and_then(|pos| highlight_snippet_at_pos(&body, pos, stems.len()))
-                                .unwrap_or_else(|| {
-                                    highlight_snippet(&body, &stems, true, schema.stemmer)
-                                }),
-                        )
-                    } else {
-                        None
-                    };
-                    hits.push(SearchHit { id: ext_id, score: sc, snippet: snip });
+            if let Some(l0) = l0 {
+                if !l0.is_empty() {
+                    let l0_hits =
+                        l0.search_phrase(&stems, &req.filter, total_corpus_docs, *highlight_body);
+                    total += l0_hits.len() as u64;
+                    for (ext_id, sc, body, body_pos) in l0_hits {
+                        let snip = if *highlight_body {
+                            Some(
+                                body_pos
+                                    .and_then(|pos| {
+                                        highlight_snippet_at_pos(&body, pos, stems.len())
+                                    })
+                                    .unwrap_or_else(|| {
+                                        highlight_snippet(&body, &stems, true, schema.stemmer)
+                                    }),
+                            )
+                        } else {
+                            None
+                        };
+                        hits.push(SearchHit { id: ext_id, score: sc, snippet: snip });
+                    }
+                    hits.sort_by(|a, b| b.score.total_cmp(&a.score).then_with(|| a.id.cmp(&b.id)));
+                    hits.truncate(limit);
                 }
-                hits.sort_by(|a, b| b.score.total_cmp(&a.score).then_with(|| a.id.cmp(&b.id)));
-                hits.truncate(limit);
             }
             (hits, total)
         }
@@ -857,19 +923,21 @@ pub fn execute_search(
                     )
                 };
 
-            if !l0.is_empty() {
-                let mut l0_stems = FxHashSet::default();
-                l0.collect_infix_stems(&lower, *field_mask, &mut l0_stems);
-                if !l0_stems.is_empty() {
-                    let stems_vec: Vec<String> = l0_stems.into_iter().collect();
-                    let l0_hits = l0.search_terms(
-                        &stems_vec,
-                        false,
-                        *field_mask,
-                        &req.filter,
-                        total_corpus_docs,
-                    );
-                    merge_l0_scored_hits(&mut hits, &mut total, l0_hits, limit);
+            if let Some(l0) = l0 {
+                if !l0.is_empty() {
+                    let mut l0_stems = FxHashSet::default();
+                    l0.collect_infix_stems(&lower, *field_mask, &mut l0_stems);
+                    if !l0_stems.is_empty() {
+                        let stems_vec: Vec<String> = l0_stems.into_iter().collect();
+                        let l0_hits = l0.search_terms(
+                            &stems_vec,
+                            false,
+                            *field_mask,
+                            &req.filter,
+                            total_corpus_docs,
+                        );
+                        merge_l0_scored_hits(&mut hits, &mut total, l0_hits, limit);
+                    }
                 }
             }
             (hits, total)
@@ -900,19 +968,21 @@ pub fn execute_search(
                     )
                 };
 
-            if !l0.is_empty() {
-                let mut l0_stems = FxHashSet::default();
-                l0_stems.insert(analyzer.stem_lower(&lower).into_owned());
-                l0.collect_fuzzy_stems(&lower, *max_dist, &mut l0_stems);
-                let stems_vec: Vec<String> = l0_stems.into_iter().collect();
-                let l0_hits = l0.search_terms(
-                    &stems_vec,
-                    false,
-                    FieldMask::All,
-                    &req.filter,
-                    total_corpus_docs,
-                );
-                merge_l0_scored_hits(&mut hits, &mut total, l0_hits, limit);
+            if let Some(l0) = l0 {
+                if !l0.is_empty() {
+                    let mut l0_stems = FxHashSet::default();
+                    l0_stems.insert(analyzer.stem_lower(&lower).into_owned());
+                    l0.collect_fuzzy_stems(&lower, *max_dist, &mut l0_stems);
+                    let stems_vec: Vec<String> = l0_stems.into_iter().collect();
+                    let l0_hits = l0.search_terms(
+                        &stems_vec,
+                        false,
+                        FieldMask::All,
+                        &req.filter,
+                        total_corpus_docs,
+                    );
+                    merge_l0_scored_hits(&mut hits, &mut total, l0_hits, limit);
+                }
             }
             (hits, total)
         }
@@ -924,7 +994,7 @@ pub fn execute_search(
         None
     };
 
-    if !l0.is_empty() && hits.len() > 1 {
+    if !l0_empty && hits.len() > 1 {
         let mut seen = FxHashSet::default();
         hits.retain(|h| seen.insert(h.id));
         if total_hits < hits.len() as u64 {
@@ -933,6 +1003,22 @@ pub fn execute_search(
     }
 
     SearchResponse { hits, total_hits, facets }
+}
+
+fn merge_facet_vec<K: Ord>(dst: &mut Vec<(K, u64)>, src: Vec<(K, u64)>) {
+    for (k, c) in src {
+        match dst.binary_search_by(|(dk, _)| dk.cmp(&k)) {
+            Ok(idx) => dst[idx].1 += c,
+            Err(idx) => dst.insert(idx, (k, c)),
+        }
+    }
+}
+
+fn merge_facets(dst: &mut FacetCounts, src: FacetCounts) {
+    merge_facet_vec(&mut dst.tenants, src.tenants);
+    merge_facet_vec(&mut dst.statuses, src.statuses);
+    merge_facet_vec(&mut dst.categories, src.categories);
+    merge_facet_vec(&mut dst.years, src.years);
 }
 
 fn count_facet<K: Clone + Ord>(

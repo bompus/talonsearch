@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use talonsearch_core::schema::IndexSchema;
 use talonsearch_core::TalonEngine;
-use talonsearch_pg_cdc::wire::{run_replication_stream, PgReplConfig, SslMode};
+use talonsearch_pg_cdc::wire::{parse_pg_url, run_replication_stream, PgReplConfig, SslMode};
 use talonsearch_pg_cdc::{CdcProcessor, TableMapping};
 
 #[global_allocator]
@@ -15,18 +15,22 @@ fn print_usage() {
         "talonsearch-pg-cdc {} — PostgreSQL pgoutput logical-replication CDC streamer\n\n\
          USAGE:\n  \
            talonsearch-pg-cdc --slot <slot> --publication <pub> --index-dir <dir> --mapping <file.json> [OPTIONS]\n\n\
-         CONNECTION OPTIONS (PostgreSQL env vars PGHOST/PGPORT/PGUSER/PGPASSWORD/PGDATABASE/PGSSLMODE supported):\n  \
+         CONNECTION OPTIONS (DATABASE_URL and PGHOST/PGPORT/PGUSER/PGPASSWORD/PGDATABASE/PGSSLMODE/PGSSLROOTCERT supported):\n  \
+           --url <uri>              PostgreSQL connection URL (postgres://user:pass@host:port/db)\n  \
            --host <host>            PostgreSQL host (default: 127.0.0.1)\n  \
            --port <port>            PostgreSQL port (default: 5432)\n  \
            --user <user>            PostgreSQL user (default: postgres)\n  \
            --password <pw>          PostgreSQL password (prefer PGPASSWORD env var)\n  \
            --database <db>          PostgreSQL database (default: postgres)\n  \
-           --sslmode <mode>         disable | prefer | require (default: prefer)\n\n\
+           --sslmode <mode>         disable | prefer | require | no-verify (default: prefer)\n  \
+           --sslrootcert <pem>      Custom PEM root CA bundle for TLS verification\n\n\
          REPLICATION & INDEX OPTIONS:\n  \
            --slot <name>            Logical replication slot name (required)\n  \
            --publication <name>     PostgreSQL publication name (required)\n  \
            --create-slot            Create logical slot if missing\n  \
            --backfill               Snapshot-consistent COPY backfill before WAL streaming\n  \
+           --compact-every <n>      Flush/compact tiered segments every N committed transactions\n  \
+           --threads <n>            Parallel builder threads for backfill/compaction (default: 4)\n  \\
            --index-dir <dir>        TalonSearch index directory (required)\n  \
            --mapping <file.json>    TableMapping JSON file (single object or array, required)\n  \
            --schema <file.json>     Optional IndexSchema JSON used when creating a new index\n  \
@@ -50,10 +54,40 @@ fn main() -> std::io::Result<()> {
         Ok(v) if !v.is_empty() => SslMode::parse(&v)?,
         _ => SslMode::Prefer,
     };
+    let mut ssl_root_cert: Option<PathBuf> =
+        env::var("PGSSLROOTCERT").ok().filter(|v| !v.is_empty()).map(PathBuf::from);
+    if let Ok(db_url) = env::var("DATABASE_URL") {
+        if !db_url.is_empty() {
+            let u = parse_pg_url(&db_url)?;
+            if let Some(h) = u.host {
+                host = h;
+            }
+            if let Some(p) = u.port {
+                port = p;
+            }
+            if let Some(usr) = u.user {
+                user = usr;
+            }
+            if let Some(pw) = u.password {
+                password = Some(pw);
+            }
+            if let Some(db) = u.database {
+                database = db;
+            }
+            if let Some(sm) = u.ssl_mode {
+                ssl_mode = sm;
+            }
+            if let Some(rc) = u.ssl_root_cert {
+                ssl_root_cert = Some(rc);
+            }
+        }
+    }
     let mut slot = String::new();
     let mut publication = String::new();
     let mut create_slot = false;
     let mut backfill = false;
+    let mut compact_every: Option<u64> = None;
+    let mut threads: usize = 4;
     let mut index_dir: Option<PathBuf> = None;
     let mut mapping_path: Option<PathBuf> = None;
     let mut schema_path: Option<PathBuf> = None;
@@ -80,6 +114,30 @@ fn main() -> std::io::Result<()> {
         };
 
         match flag {
+            "--url" => {
+                let u = parse_pg_url(&take_val("--url"))?;
+                if let Some(h) = u.host {
+                    host = h;
+                }
+                if let Some(p) = u.port {
+                    port = p;
+                }
+                if let Some(usr) = u.user {
+                    user = usr;
+                }
+                if let Some(pw) = u.password {
+                    password = Some(pw);
+                }
+                if let Some(db) = u.database {
+                    database = db;
+                }
+                if let Some(sm) = u.ssl_mode {
+                    ssl_mode = sm;
+                }
+                if let Some(rc) = u.ssl_root_cert {
+                    ssl_root_cert = Some(rc);
+                }
+            }
             "--host" => host = take_val("--host"),
             "--port" => {
                 let v = take_val("--port");
@@ -92,10 +150,25 @@ fn main() -> std::io::Result<()> {
             "--password" => password = Some(take_val("--password")),
             "--database" => database = take_val("--database"),
             "--sslmode" => ssl_mode = SslMode::parse(&take_val("--sslmode"))?,
+            "--sslrootcert" => ssl_root_cert = Some(PathBuf::from(take_val("--sslrootcert"))),
             "--slot" => slot = take_val("--slot"),
             "--publication" => publication = take_val("--publication"),
             "--create-slot" => create_slot = true,
             "--backfill" => backfill = true,
+            "--compact-every" => {
+                let v = take_val("--compact-every");
+                compact_every = Some(v.parse::<u64>().unwrap_or_else(|_| {
+                    eprintln!("invalid --compact-every: {v}");
+                    std::process::exit(2);
+                }));
+            }
+            "--threads" => {
+                let v = take_val("--threads");
+                threads = v.parse::<usize>().unwrap_or_else(|_| {
+                    eprintln!("invalid --threads: {v}");
+                    std::process::exit(2);
+                });
+            }
             "--index-dir" => index_dir = Some(PathBuf::from(take_val("--index-dir"))),
             "--mapping" => mapping_path = Some(PathBuf::from(take_val("--mapping"))),
             "--schema" => schema_path = Some(PathBuf::from(take_val("--schema"))),
@@ -170,8 +243,11 @@ fn main() -> std::io::Result<()> {
         slot,
         publication,
         ssl_mode,
+        ssl_root_cert,
         create_slot,
         backfill,
+        compact_every,
+        threads,
         max_commits,
         print_ready,
     };

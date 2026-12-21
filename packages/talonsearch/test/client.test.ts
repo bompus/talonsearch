@@ -134,7 +134,7 @@ describe("talonsearch client transports + hybrid state.shm sync", () => {
       const stats = await http.stats("articles");
       expect(stats.ok).toBe(true);
       expect(stats.name).toBe("articles");
-      expect(stats.meta.doc_count).toBe(2);
+      expect(stats.meta.doc_count).toBe(1);
 
       const getRes = await fetch(`http://127.0.0.1:${httpPort}/indexes/articles/search?q=family`);
       expect(getRes.status).toBe(200);

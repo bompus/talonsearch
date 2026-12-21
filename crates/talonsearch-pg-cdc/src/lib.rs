@@ -171,6 +171,17 @@ impl CdcProcessor {
         Ok(())
     }
 
+    fn apply_or_queue(&mut self, op: PendingOp) -> io::Result<()> {
+        if self.in_tx {
+            self.pending.push(op);
+            return Ok(());
+        }
+        match op {
+            PendingOp::Upsert(doc) => self.engine.upsert_live(doc),
+            PendingOp::Delete(id) => self.engine.delete_live(id),
+        }
+    }
+
     pub fn apply_message(&mut self, msg: PgOutputMsg) -> io::Result<()> {
         match msg {
             PgOutputMsg::Begin { .. } => {
@@ -181,35 +192,39 @@ impl CdcProcessor {
                 let key = format!("{namespace}.{name}");
                 if let Some(map) = self.mappings.get(&key) {
                     let find = |col: &str| columns.iter().position(|c| c.name == col);
-                    if let (Some(id), Some(title)) = (find(&map.id_col), find(&map.title_col)) {
-                        self.relations.insert(
-                            rel_id,
-                            ResolvedRelation {
-                                id,
-                                title,
-                                code: map.code_col.as_deref().and_then(find),
-                                body: map.body_col.as_deref().and_then(find),
-                                tenant_id: map.tenant_id_col.as_deref().and_then(find),
-                                category: map.category_col.as_deref().and_then(find),
-                                status: map.status_col.as_deref().and_then(find),
-                                year: map.year_col.as_deref().and_then(find),
-                            },
-                        );
-                    } else {
-                        eprintln!(
-                            "talonsearch-pg-cdc: relation {key} is missing mapped id_col '{}' or title_col '{}'",
-                            map.id_col, map.title_col
-                        );
-                    }
+                    let id = find(&map.id_col).ok_or_else(|| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!("relation {key} is missing mapped id_col '{}'", map.id_col),
+                        )
+                    })?;
+                    let title = find(&map.title_col).ok_or_else(|| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!(
+                                "relation {key} is missing mapped title_col '{}'",
+                                map.title_col
+                            ),
+                        )
+                    })?;
+                    self.relations.insert(
+                        rel_id,
+                        ResolvedRelation {
+                            id,
+                            title,
+                            code: map.code_col.as_deref().and_then(find),
+                            body: map.body_col.as_deref().and_then(find),
+                            tenant_id: map.tenant_id_col.as_deref().and_then(find),
+                            category: map.category_col.as_deref().and_then(find),
+                            status: map.status_col.as_deref().and_then(find),
+                            year: map.year_col.as_deref().and_then(find),
+                        },
+                    );
                 }
             }
             PgOutputMsg::Insert { rel_id, tuple } => {
                 if let Some(doc) = self.tuple_to_doc(rel_id, &tuple, None) {
-                    if self.in_tx {
-                        self.pending.push(PendingOp::Upsert(doc));
-                    } else {
-                        self.engine.upsert_live(doc)?;
-                    }
+                    self.apply_or_queue(PendingOp::Upsert(doc))?;
                     self.stats.inserts += 1;
                 }
             }
@@ -219,30 +234,18 @@ impl CdcProcessor {
                         (self.extract_id(rel_id, old), self.extract_id(rel_id, &new_tuple))
                     {
                         if old_id != new_id {
-                            if self.in_tx {
-                                self.pending.push(PendingOp::Delete(old_id));
-                            } else {
-                                self.engine.delete_live(old_id)?;
-                            }
+                            self.apply_or_queue(PendingOp::Delete(old_id))?;
                         }
                     }
                 }
                 if let Some(doc) = self.tuple_to_doc(rel_id, &new_tuple, old_tuple.as_deref()) {
-                    if self.in_tx {
-                        self.pending.push(PendingOp::Upsert(doc));
-                    } else {
-                        self.engine.upsert_live(doc)?;
-                    }
+                    self.apply_or_queue(PendingOp::Upsert(doc))?;
                     self.stats.updates += 1;
                 }
             }
             PgOutputMsg::Delete { rel_id, key_tuple } => {
                 if let Some(id) = self.extract_id(rel_id, &key_tuple) {
-                    if self.in_tx {
-                        self.pending.push(PendingOp::Delete(id));
-                    } else {
-                        self.engine.delete_live(id)?;
-                    }
+                    self.apply_or_queue(PendingOp::Delete(id))?;
                     self.stats.deletes += 1;
                 }
             }
