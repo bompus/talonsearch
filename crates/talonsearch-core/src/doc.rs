@@ -11,7 +11,7 @@ where
     Ok(Option::deserialize(deserializer)?.unwrap_or_default())
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DocInput {
     pub id: u64,
@@ -29,6 +29,12 @@ pub struct DocInput {
     pub title: String,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub body: String,
+    /// Caller's string ID on `id_type: "string"` indexes (`id` holds its hash); empty otherwise.
+    #[serde(skip)]
+    pub key: String,
+    /// JSON object of the index's stored extra fields; empty when there are none.
+    #[serde(skip)]
+    pub extra: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -454,6 +460,9 @@ pub struct ScoreExplain {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SearchHit {
     pub id: u64,
+    /// Caller's string ID on `id_type: "string"` indexes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
     pub score: f32,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub snippet: Option<String>,

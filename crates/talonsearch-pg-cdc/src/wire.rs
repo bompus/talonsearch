@@ -816,7 +816,17 @@ fn backfill_table(
                 return Ok(());
             }
         }
-        batch.push(DocInput { id, title, code, body, tenant_id, category, status, year });
+        batch.push(DocInput {
+            id,
+            title,
+            code,
+            body,
+            tenant_id,
+            category,
+            status,
+            year,
+            ..DocInput::default()
+        });
         if batch.len() >= BACKFILL_SEGMENT_BATCH {
             let n = batch.len() as u64;
             target_engine.ingest_segment_from_docs(batch, threads)?;

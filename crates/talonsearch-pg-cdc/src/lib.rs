@@ -635,7 +635,17 @@ impl CdcProcessor {
         let tenant_id = parse_opt_u32(rel.tenant_id, "tenant_id")?;
         let year = parse_opt_u32(rel.year, "year")?;
 
-        Ok(Some(DocInput { id, tenant_id, category, status, year, code, title, body }))
+        Ok(Some(DocInput {
+            id,
+            tenant_id,
+            category,
+            status,
+            year,
+            code,
+            title,
+            body,
+            ..DocInput::default()
+        }))
     }
 }
 

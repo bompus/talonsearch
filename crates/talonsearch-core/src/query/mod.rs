@@ -1013,6 +1013,7 @@ fn execute_search_multi_inner(
         .iter()
         .map(|h| SearchHit {
             id: h.ext_id,
+            key: None,
             score: h.score,
             snippet: None,
             doc: None,
@@ -1404,6 +1405,7 @@ fn execute_single_term_fast(
             .into_iter()
             .map(|sd| SearchHit {
                 id: seg.external_id(sd.doc_id),
+                key: None,
                 score: sd.score,
                 snippet: None,
                 doc: None,

@@ -7,6 +7,7 @@ use crc32fast::Hasher as Crc32;
 use parking_lot::RwLock;
 use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
+use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::fs::{File, OpenOptions};
 use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
@@ -15,6 +16,35 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 const WAL_TAG_UPSERT: u8 = 1;
 const WAL_TAG_DELETE: u8 = 2;
+/// Upsert carrying a string key or stored extra fields.
+const WAL_TAG_UPSERT_EXT: u8 = 3;
+
+#[derive(Serialize, Deserialize)]
+struct WalExtDoc<D> {
+    doc: D,
+    #[serde(default)]
+    key: String,
+    #[serde(default)]
+    extra: String,
+}
+
+fn encode_wal_doc(doc: &DocInput) -> std::io::Result<(u8, Vec<u8>)> {
+    let (tag, bytes) = if doc.key.is_empty() && doc.extra.is_empty() {
+        (WAL_TAG_UPSERT, serde_json::to_vec(doc))
+    } else {
+        let ext = WalExtDoc { doc, key: doc.key.clone(), extra: doc.extra.clone() };
+        (WAL_TAG_UPSERT_EXT, serde_json::to_vec(&ext))
+    };
+    Ok((tag, bytes.map_err(std::io::Error::other)?))
+}
+
+fn decode_wal_doc(tag: u8, payload: &[u8]) -> Option<DocInput> {
+    if tag == WAL_TAG_UPSERT {
+        return serde_json::from_slice(payload).ok();
+    }
+    let ext: WalExtDoc<DocInput> = serde_json::from_slice(payload).ok()?;
+    Some(DocInput { key: ext.key, extra: ext.extra, ..ext.doc })
+}
 
 #[derive(Debug, Clone)]
 pub struct L0Posting {
@@ -143,8 +173,8 @@ impl L0Memtable {
             }
             c += 9 + payload_len;
             match tag {
-                WAL_TAG_UPSERT => {
-                    if let Ok(doc) = serde_json::from_slice::<DocInput>(payload) {
+                WAL_TAG_UPSERT | WAL_TAG_UPSERT_EXT => {
+                    if let Some(doc) = decode_wal_doc(tag, payload) {
                         tombstoned_ids.push(doc.id);
                         self.apply_upsert_in_mem(doc, schema, avgdl_title, avgdl_code, avgdl_body);
                     }
@@ -223,11 +253,11 @@ impl L0Memtable {
         avgdl_code: f32,
         avgdl_body: f32,
     ) -> std::io::Result<u64> {
-        let (payloads, prepared): (Vec<Vec<u8>>, Vec<PreparedL0Doc>) = if docs.len() >= 64 {
-            let encoded: std::io::Result<Vec<(Vec<u8>, PreparedL0Doc)>> = docs
+        let (payloads, prepared): (Vec<(u8, Vec<u8>)>, Vec<PreparedL0Doc>) = if docs.len() >= 64 {
+            let encoded: std::io::Result<Vec<((u8, Vec<u8>), PreparedL0Doc)>> = docs
                 .into_par_iter()
                 .map(|doc| {
-                    let payload = serde_json::to_vec(&doc).map_err(std::io::Error::other)?;
+                    let payload = encode_wal_doc(&doc)?;
                     let prep = prepare_l0_doc(doc, schema, avgdl_title, avgdl_code, avgdl_body);
                     Ok((payload, prep))
                 })
@@ -236,7 +266,7 @@ impl L0Memtable {
         } else {
             let mut payloads = Vec::with_capacity(docs.len());
             for d in &docs {
-                payloads.push(serde_json::to_vec(d).map_err(std::io::Error::other)?);
+                payloads.push(encode_wal_doc(d)?);
             }
             let prepared = docs
                 .into_iter()
@@ -250,8 +280,8 @@ impl L0Memtable {
         if let Some(wal) = guard.wal.as_mut() {
             let write_res: std::io::Result<u64> = (|| {
                 let mut total = 0u64;
-                for payload in &payloads {
-                    total += Self::write_wal_frame_unflushed(wal, WAL_TAG_UPSERT, payload)?;
+                for (tag, payload) in &payloads {
+                    total += Self::write_wal_frame_unflushed(wal, *tag, payload)?;
                 }
                 wal.flush()?;
                 Ok(total)
@@ -357,6 +387,10 @@ impl L0Memtable {
         let &idx = guard.id_to_local.get(&doc_id)?;
         let entry = &guard.docs[idx as usize];
         entry.live.then(|| entry.doc.clone())
+    }
+
+    pub fn live_ids(&self) -> Vec<u64> {
+        self.inner.read().docs.iter().filter(|d| d.live).map(|d| d.doc.id).collect()
     }
 
     pub fn snapshot_live_docs(&self) -> Vec<DocInput> {

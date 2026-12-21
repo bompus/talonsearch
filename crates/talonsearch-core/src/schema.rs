@@ -26,6 +26,104 @@ pub enum StemmerMode {
     Turkish,
 }
 
+/// Type of the `id` field accepted from callers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IdType {
+    /// Unsigned 64-bit integers.
+    #[default]
+    Integer,
+    /// Any non-empty string up to 512 bytes, such as a UUID or slug.
+    String,
+}
+
+/// What to do with a document field that is neither mapped nor listed in `stored`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UnknownFields {
+    /// Reject the document and name the field.
+    #[default]
+    Error,
+    /// Drop the field.
+    Ignore,
+    /// Keep the field and return it with the document.
+    Store,
+}
+
+/// One or more source field names feeding an engine field. JSON accepts `"name"` or `["a", "b"]`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Sources(pub Vec<String>);
+
+impl Sources {
+    pub const fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+impl From<&str> for Sources {
+    fn from(s: &str) -> Self {
+        Self(vec![s.to_owned()])
+    }
+}
+
+impl Serialize for Sources {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        match self.0.as_slice() {
+            [one] => s.serialize_str(one),
+            many => many.serialize(s),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for Sources {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged, expecting = "a field name or an array of field names")]
+        enum Raw {
+            One(String),
+            Many(Vec<String>),
+        }
+        Ok(match Raw::deserialize(d)? {
+            Raw::One(s) => Self(vec![s]),
+            Raw::Many(v) => Self(v),
+        })
+    }
+}
+
+/// Maps your field names onto the engine's fields: `{"title": "name", "body": ["summary", "notes"]}`.
+/// An engine field left out keeps reading its own name.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct FieldMap {
+    #[serde(skip_serializing_if = "Sources::is_empty")]
+    pub id: Sources,
+    #[serde(skip_serializing_if = "Sources::is_empty")]
+    pub title: Sources,
+    #[serde(skip_serializing_if = "Sources::is_empty")]
+    pub code: Sources,
+    #[serde(skip_serializing_if = "Sources::is_empty")]
+    pub body: Sources,
+    #[serde(skip_serializing_if = "Sources::is_empty")]
+    pub tenant_id: Sources,
+    #[serde(skip_serializing_if = "Sources::is_empty")]
+    pub category: Sources,
+    #[serde(skip_serializing_if = "Sources::is_empty")]
+    pub status: Sources,
+    #[serde(skip_serializing_if = "Sources::is_empty")]
+    pub year: Sources,
+}
+
+impl FieldMap {
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+#[expect(clippy::trivially_copy_pass_by_ref, reason = "serde skip_serializing_if signature")]
+fn is_default<T: Default + PartialEq>(v: &T) -> bool {
+    *v == T::default()
+}
+
 /// Per-index schema controlling tokenization, stemming, infix grams, field weights, and synonyms.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -49,6 +147,16 @@ pub struct IndexSchema {
     /// Optional bidirectional synonym groups expanded at query time (e.g. `[["writeup", "warning", "disciplinary"]]`).
     #[serde(default)]
     pub synonyms: Vec<Vec<String>>,
+    /// Your field names mapped onto the engine's fields.
+    #[serde(default, skip_serializing_if = "FieldMap::is_empty")]
+    pub fields: FieldMap,
+    /// Extra fields kept with each document and returned with it, but not searched or filtered.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stored: Vec<String>,
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub id_type: IdType,
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub unknown_fields: UnknownFields,
 }
 
 #[expect(clippy::unnecessary_wraps, reason = "serde default fn for Option<u8>")]
@@ -78,11 +186,55 @@ impl Default for IndexSchema {
             weight_body: 1.0,
             docstore_block_size: 8,
             synonyms: Vec::new(),
+            fields: FieldMap::default(),
+            stored: Vec::new(),
+            id_type: IdType::Integer,
+            unknown_fields: UnknownFields::Error,
         }
     }
 }
 
 impl IndexSchema {
+    /// `true` when documents use the engine's own field names and integer IDs.
+    pub fn is_plain(&self) -> bool {
+        self.fields.is_empty()
+            && self.stored.is_empty()
+            && self.id_type == IdType::Integer
+            && self.unknown_fields == UnknownFields::Error
+    }
+
+    /// `true` when `other` reads documents the same way (same mapping, IDs and stored fields).
+    pub fn same_document_shape(&self, other: &Self) -> bool {
+        self.fields == other.fields
+            && self.stored == other.stored
+            && self.id_type == other.id_type
+            && self.unknown_fields == other.unknown_fields
+    }
+
+    /// Rejects field maps the engine cannot apply.
+    pub fn validate(&self) -> Result<(), String> {
+        let f = &self.fields;
+        for (slot, src) in [
+            ("id", &f.id),
+            ("tenant_id", &f.tenant_id),
+            ("category", &f.category),
+            ("status", &f.status),
+            ("year", &f.year),
+        ] {
+            if src.0.len() > 1 {
+                return Err(format!(
+                    "`fields.{slot}` takes one source field; only title, code and body can join several"
+                ));
+            }
+        }
+        let all =
+            [&f.id, &f.title, &f.code, &f.body, &f.tenant_id, &f.category, &f.status, &f.year];
+        if all.iter().flat_map(|s| &s.0).chain(&self.stored).any(String::is_empty) {
+            return Err("field names in `fields` and `stored` cannot be empty".to_owned());
+        }
+        Ok(())
+    }
+
     /// Returns the normalized docstore Zstd block size (`4`, `8`, or `16`; defaults to `8`).
     #[inline]
     pub const fn normalized_docstore_block_size(&self) -> usize {

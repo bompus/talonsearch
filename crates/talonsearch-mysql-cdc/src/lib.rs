@@ -646,6 +646,7 @@ impl MysqlCdcProcessor {
             category: opt_text(rel.category),
             status: opt_text(rel.status),
             year: opt_u32(rel.year),
+            ..DocInput::default()
         }))
     }
 }

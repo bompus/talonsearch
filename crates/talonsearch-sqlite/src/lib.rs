@@ -1256,6 +1256,7 @@ unsafe extern "C" fn x_update(
             category: val_to_string(a, col_val(COL_CATEGORY)),
             status: val_to_string(a, col_val(COL_STATUS)),
             year,
+            ..DocInput::default()
         };
 
         if vt.in_tx {

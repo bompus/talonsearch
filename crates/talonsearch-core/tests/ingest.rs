@@ -1,0 +1,351 @@
+//! Field mapping, string IDs, stored fields, partial updates and sync through the public API.
+
+use serde_json::{json, Value};
+use std::path::PathBuf;
+use std::sync::Arc;
+use talonsearch_core::mapping::xxh64;
+use talonsearch_core::{
+    DocInput, FilterSpec, IndexSchema, Mapped, ParsedSearchRequest, SearchResponse, TalonEngine,
+};
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(name: &str) -> Self {
+        let p = std::env::temp_dir().join(format!("talon_ingest_{name}_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&p);
+        std::fs::create_dir_all(&p).unwrap();
+        Self(p)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn products() -> IndexSchema {
+    serde_json::from_value(json!({
+        "fields": {
+            "id": "sku_id",
+            "title": "name",
+            "body": ["summary", "description"],
+            "tenant_id": "account_id",
+            "status": "state",
+            "year": "created_at"
+        },
+        "stored": ["price", "tags", "summary", "description"],
+        "id_type": "string"
+    }))
+    .unwrap()
+}
+
+fn upsert(eng: &TalonEngine, docs: &Value) -> Result<usize, String> {
+    let parsed = eng.mapper().parse_docs(docs.to_string().as_bytes())?;
+    eng.upsert(parsed).map_err(|e| e.to_string())
+}
+
+fn update(eng: &TalonEngine, docs: &Value) -> Result<(usize, Vec<usize>), String> {
+    let patches = eng.mapper().parse_patches(docs.to_string().as_bytes())?;
+    eng.update(&patches).map(|r| (r.updated, r.missing)).map_err(|e| e.to_string())
+}
+
+fn search(eng: &TalonEngine, req: Value) -> Result<Value, String> {
+    let mut req = req;
+    eng.mapper().rewrite_search(&mut req)?;
+    let parsed: ParsedSearchRequest = serde_json::from_value(req).map_err(|e| e.to_string())?;
+    let resp: SearchResponse = eng.search(&parsed.into_search_request());
+    Ok(serde_json::to_value(Mapped { mapper: Arc::clone(eng.mapper()), inner: resp }).unwrap())
+}
+
+fn get(eng: &TalonEngine, id: &str) -> Value {
+    let id = eng.mapper().parse_id_text(id).unwrap();
+    let doc = eng.get_doc(id);
+    doc.map_or(Value::Null, |d| {
+        serde_json::to_value(Mapped { mapper: Arc::clone(eng.mapper()), inner: d }).unwrap()
+    })
+}
+
+const UUID: &str = "0198c7a2-7e5b-7c31-9f64-2f1c0a9b7d11";
+
+fn mug() -> Value {
+    json!({
+        "sku_id": UUID, "name": "Enamel Mug", "summary": "Camping mug", "description": "Holds 350 ml",
+        "account_id": "7", "state": "active", "created_at": "2026-03-01T09:00:00Z",
+        "price": 12.5, "tags": ["camp", "steel"]
+    })
+}
+
+#[test]
+fn xxh64_matches_reference_vectors() {
+    assert_eq!(xxh64(b""), 0xEF46_DB37_51D8_E999);
+    assert_eq!(xxh64(b"a"), 0xD24E_C4F1_A98C_6E5B);
+    assert_eq!(xxh64(b"abc"), 0x44BC_2CF5_AD77_0999);
+    assert_eq!(xxh64(b"Nobody inspects the spammish repetition"), 0xFBCE_A83C_8A37_8BF1);
+}
+
+#[test]
+fn mapped_documents_round_trip_through_wal_segments_and_compaction() {
+    let dir = TempDir::new("roundtrip");
+    let eng = TalonEngine::open_or_create(&dir.0, products()).unwrap();
+    upsert(&eng, &mug()).unwrap();
+    assert_eq!(get(&eng, UUID), mug_out());
+
+    // WAL replay after reopening, then a flushed segment, then compaction with another document.
+    drop(eng);
+    let eng = TalonEngine::open(&dir.0).unwrap();
+    assert_eq!(get(&eng, UUID), mug_out());
+    eng.flush_l0(1).unwrap();
+    assert_eq!(get(&eng, UUID), mug_out());
+    upsert(&eng, &json!({"sku_id": "b-2", "name": "Tin Plate"})).unwrap();
+    eng.compact(2).unwrap();
+    assert_eq!(get(&eng, UUID), mug_out());
+
+    let r =
+        search(&eng, json!({"q": "@name mug", "include_docs": true, "filter": {"account_id": 7}}))
+            .unwrap();
+    assert_eq!(r["hits"][0]["id"], UUID);
+    assert_eq!(r["hits"][0]["doc"]["price"], 12.5);
+    let r = search(&eng, json!({"q": "plate"})).unwrap();
+    assert_eq!(r["hits"][0]["id"], "b-2");
+
+    let reader = TalonEngine::open_read_only_live(&dir.0).unwrap();
+    upsert(&eng, &json!({"sku_id": "c-3", "name": "Live Ladle", "price": 3})).unwrap();
+    assert_eq!(get(&reader, "c-3")["price"], 3);
+}
+
+fn mug_out() -> Value {
+    let mut v = mug();
+    v["account_id"] = json!(7);
+    v
+}
+
+#[test]
+fn update_changes_only_the_fields_sent() {
+    let dir = TempDir::new("update");
+    let eng = TalonEngine::open_or_create(&dir.0, products()).unwrap();
+    upsert(&eng, &mug()).unwrap();
+    eng.flush_l0(1).unwrap();
+    let n = update(
+        &eng,
+        &json!([
+            {"sku_id": UUID, "state": "sold"},
+            {"sku_id": UUID, "price": 9, "summary": "Trail mug"},
+            {"sku_id": "nope", "state": "sold"}
+        ]),
+    )
+    .unwrap();
+    assert_eq!(n, (2, vec![2]));
+    let got = get(&eng, UUID);
+    assert_eq!(got["state"], "sold");
+    assert_eq!(got["price"], 9);
+    assert_eq!(got["name"], "Enamel Mug");
+    assert_eq!(got["created_at"], "2026-03-01T09:00:00Z");
+    // `summary` was re-joined with the stored `description`.
+    assert_eq!(search(&eng, json!({"q": "trail"})).unwrap()["total_hits"], 1);
+    assert_eq!(search(&eng, json!({"q": "350"})).unwrap()["total_hits"], 1);
+    assert_eq!(search(&eng, json!({"q": "camping"})).unwrap()["total_hits"], 0);
+}
+
+#[test]
+fn update_refuses_half_of_a_joined_field_it_cannot_rebuild() {
+    let dir = TempDir::new("joined");
+    let schema: IndexSchema =
+        serde_json::from_value(json!({"fields": {"body": ["summary", "notes"]}})).unwrap();
+    let eng = TalonEngine::open_or_create(&dir.0, schema).unwrap();
+    upsert(&eng, &json!({"id": 1, "summary": "a", "notes": "b"})).unwrap();
+    let e = update(&eng, &json!({"id": 1, "summary": "c"})).unwrap_err();
+    assert!(e.contains("also needs `notes`"), "{e}");
+    assert_eq!(eng.get_doc(1).unwrap().body, "a\nb");
+    update(&eng, &json!({"id": 1, "summary": "c", "notes": "d"})).unwrap();
+    assert_eq!(eng.get_doc(1).unwrap().body, "c\nd");
+}
+
+#[test]
+fn update_works_on_plain_indexes() {
+    let dir = TempDir::new("plain_update");
+    let eng = TalonEngine::open_or_create(&dir.0, IndexSchema::default()).unwrap();
+    upsert(&eng, &json!({"id": 1, "tenant_id": 7, "title": "Leave", "body": "long"})).unwrap();
+    update(&eng, &json!({"id": 1, "status": "archived"})).unwrap();
+    let d = eng.get_doc(1).unwrap();
+    assert_eq!((d.tenant_id, d.title.as_str(), d.status.as_str()), (7, "Leave", "archived"));
+}
+
+#[test]
+fn sync_deletes_only_what_is_missing_and_skips_unchanged() {
+    let dir = TempDir::new("sync");
+    let eng = TalonEngine::open_or_create(&dir.0, IndexSchema::default()).unwrap();
+    let doc = |id: u64, tenant_id: u32, title: &str| DocInput {
+        id,
+        tenant_id,
+        title: title.into(),
+        ..DocInput::default()
+    };
+    eng.upsert((1..=6).map(|i| doc(i, (i % 2) as u32, "old")).collect()).unwrap();
+    eng.flush_l0(1).unwrap();
+
+    let t = eng.sync_begin(FilterSpec::default()).unwrap();
+    eng.sync_put(&t, vec![doc(1, 1, "old"), doc(2, 0, "new")]).unwrap();
+    // A write by someone else during the sync survives it.
+    eng.upsert(vec![doc(100, 0, "other writer")]).unwrap();
+    eng.sync_put(&t, vec![doc(3, 1, "old"), doc(3, 1, "newer")]).unwrap();
+    let r = eng.sync_commit(&t, false).unwrap();
+    assert_eq!((r.written, r.unchanged, r.deleted), (2, 1, 3));
+    assert_eq!(eng.get_doc(3).unwrap().title, "newer");
+    assert!(eng.get_doc(4).is_none() && eng.get_doc(100).is_some());
+
+    // Scoped sync leaves the other tenant alone and rejects documents outside the scope.
+    let scope = FilterSpec { tenant_id: Some(1), ..FilterSpec::default() };
+    let t = eng.sync_begin(scope).unwrap();
+    assert!(eng.sync_put(&t, vec![doc(9, 0, "x")]).is_err());
+    eng.sync_put(&t, vec![doc(1, 1, "old")]).unwrap();
+    assert_eq!(eng.sync_commit(&t, false).unwrap().deleted, 1);
+    assert!(eng.get_doc(3).is_none() && eng.get_doc(2).is_some());
+
+    // An empty sync is refused, stays open, and can be allowed explicitly.
+    let t = eng.sync_begin(FilterSpec::default()).unwrap();
+    assert!(eng.sync_commit(&t, false).unwrap_err().to_string().contains("allow_empty"));
+    assert_eq!(eng.sync_commit(&t, true).unwrap().deleted, 3);
+
+    // Aborted and replaced syncs delete nothing.
+    eng.upsert(vec![doc(1, 1, "a")]).unwrap();
+    let old = eng.sync_begin(FilterSpec::default()).unwrap();
+    let new = eng.sync_begin(FilterSpec::default()).unwrap();
+    assert!(eng.sync_put(&old, vec![doc(5, 1, "z")]).is_err());
+    eng.sync_abort(&new).unwrap();
+    assert!(eng.sync_commit(&new, true).is_err());
+    assert!(eng.get_doc(1).is_some());
+}
+
+#[test]
+fn large_upserts_build_segments_and_stay_bounded() {
+    let dir = TempDir::new("bulk");
+    let eng = TalonEngine::open_or_create(&dir.0, IndexSchema::default()).unwrap();
+    for b in 0..20u64 {
+        let docs = (0..4_096u64)
+            .map(|i| DocInput {
+                id: b * 4_096 + i,
+                title: format!("doc {i}"),
+                body: format!("batch {b}"),
+                ..DocInput::default()
+            })
+            .collect();
+        eng.upsert(docs).unwrap();
+    }
+    assert_eq!(eng.meta().doc_count, 81_920);
+    assert!(eng.segment_count() < 12, "{} segments", eng.segment_count());
+    assert_eq!(eng.l0_len(), 0);
+}
+
+#[test]
+fn errors_name_the_document_and_the_likely_field() {
+    let dir = TempDir::new("errors");
+    let eng = TalonEngine::open_or_create(&dir.0, IndexSchema::default()).unwrap();
+    let e =
+        upsert(&eng, &json!([{"id": 4, "title": "ok"}, {"id": 5, "titel": "bad"}])).unwrap_err();
+    assert_eq!(e, "document 2 (id 5): unknown field `titel`; did you mean `title`?");
+    assert!(eng.get_doc(4).is_none(), "a rejected batch writes nothing");
+    let e = eng.mapper().parse_docs(b"{\"id\":1}\n{\"id\":-2}\n").unwrap_err();
+    assert!(e.starts_with("line 2 (id -2): `id` must be"), "{e}");
+    let e = upsert(&eng, &json!({"id": UUID})).unwrap_err();
+    assert!(e.contains("id_type"), "{e}");
+    let e = upsert(&eng, &json!({"id": 1, "price": 3})).unwrap_err();
+    assert!(e.contains("`stored`"), "{e}");
+    // Database drivers return integers as strings.
+    upsert(&eng, &json!({"id": "12", "tenant_id": "3", "year": "2026-01-02"})).unwrap();
+    let d = eng.get_doc(12).unwrap();
+    assert_eq!((d.tenant_id, d.year), (3, 2026));
+}
+
+#[test]
+fn unknown_fields_can_be_ignored_or_stored() {
+    for (mode, kept) in [("ignore", Value::Null), ("store", json!({"a": 1}))] {
+        let dir = TempDir::new(mode);
+        let schema: IndexSchema = serde_json::from_value(json!({"unknown_fields": mode})).unwrap();
+        let eng = TalonEngine::open_or_create(&dir.0, schema).unwrap();
+        upsert(&eng, &json!({"id": 1, "title": "t", "meta": {"a": 1}})).unwrap();
+        let got = get(&eng, "1");
+        assert_eq!(got.get("meta").cloned().unwrap_or_default(), kept);
+        assert_eq!(got["title"], "t");
+    }
+}
+
+#[test]
+fn filters_accept_mapped_names_and_refuse_to_widen() {
+    let dir = TempDir::new("filters");
+    let eng = TalonEngine::open_or_create(&dir.0, products()).unwrap();
+    for (id, acct, state, year) in [
+        ("a", 1, "active", "2024-01-01"),
+        ("b", 1, "sold", "2025-01-01"),
+        ("c", 2, "active", "2026-01-01"),
+    ] {
+        upsert(&eng, &json!({"sku_id": id, "name": "mug", "account_id": acct, "state": state, "created_at": year}))
+            .unwrap();
+    }
+    let n = |f: Value| {
+        search(&eng, json!({"q": "", "filter": f, "need_exact_total": true}))
+            .map(|r| r["total_hits"].as_u64().unwrap())
+    };
+    assert_eq!(n(json!({"account_id": 1})).unwrap(), 2);
+    assert_eq!(n(json!({"account_id": [1, 2], "state": "active"})).unwrap(), 2);
+    assert_eq!(n(json!({"state": {"not": "sold"}})).unwrap(), 2);
+    assert_eq!(n(json!({"created_at": {"min": 2025}})).unwrap(), 2);
+    assert_eq!(n(json!({"created_at": 2026})).unwrap(), 1);
+    assert_eq!(n(json!({"tenant_id": 2})).unwrap(), 1);
+    // A caller filter must never replace or loosen one set under the engine's name.
+    assert!(n(json!({"tenant_id": 1, "account_id": 2})).unwrap_err().contains("twice"));
+    assert!(n(json!({"account_id": null})).is_err());
+    assert!(n(json!({"name": "mug"})).unwrap_err().contains("cannot filter on `name`"));
+    assert!(n(json!({"acount_id": 1})).unwrap_err().contains("did you mean `account_id`"));
+    assert_eq!(n(json!({"state": []})).unwrap(), 0);
+}
+
+#[test]
+fn schema_changes_and_invalid_maps_are_refused() {
+    let dir = TempDir::new("schema");
+    drop(TalonEngine::open_or_create(&dir.0, products()).unwrap());
+    let mut other = products();
+    other.stored.push("colour".into());
+    assert!(TalonEngine::open_or_create(&dir.0, other)
+        .unwrap_err()
+        .to_string()
+        .contains("rebuild"));
+    drop(TalonEngine::open_or_create(&dir.0, IndexSchema::default()).unwrap());
+
+    let bad: IndexSchema =
+        serde_json::from_value(json!({"fields": {"tenant_id": ["a", "b"]}})).unwrap();
+    assert!(TalonEngine::create_empty(&dir.0.join("bad"), bad).is_err());
+    assert!(serde_json::from_value::<IndexSchema>(json!({"fields": {"name": "title"}})).is_err());
+}
+
+#[test]
+fn plain_schema_json_is_unchanged() {
+    let v = serde_json::to_value(IndexSchema::default()).unwrap();
+    for k in ["fields", "stored", "id_type", "unknown_fields"] {
+        assert!(v.get(k).is_none(), "{k} must stay out of plain schema.json");
+    }
+}
+
+#[test]
+fn mapped_jsonl_build_matches_live_writes() {
+    let dir = TempDir::new("jsonl");
+    let path = dir.0.join("in.jsonl");
+    let mut text = String::new();
+    for i in 0..5_000 {
+        text.push_str(
+            &json!({"sku_id": format!("p-{i}"), "name": format!("Item {i}"), "price": i})
+                .to_string(),
+        );
+        text.push('\n');
+    }
+    std::fs::write(&path, &text).unwrap();
+    let (eng, meta) =
+        TalonEngine::build_and_open_with_schema(&path, &dir.0.join("idx"), products(), 2).unwrap();
+    assert_eq!(meta.doc_count, 5_000);
+    assert_eq!(get(&eng, "p-4321")["price"], 4321);
+    std::fs::write(&path, "{\"sku_id\":\"x\"}\n{\"sku\":1}\n").unwrap();
+    let e = TalonEngine::build_and_open_with_schema(&path, &dir.0.join("idx2"), products(), 2)
+        .unwrap_err();
+    assert!(e.to_string().starts_with("line 2: "), "{e}");
+}

@@ -882,6 +882,7 @@ fn run_consistent_backfill(
                 category: cell(cat_i),
                 status: cell(status_i),
                 year: cell_u32(year_i),
+                ..DocInput::default()
             });
             backfilled_here += 1;
             if batch.len() >= BACKFILL_SEGMENT_BATCH {

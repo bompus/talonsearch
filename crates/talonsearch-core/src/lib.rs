@@ -21,6 +21,8 @@ pub mod analyzer;
 pub mod codec;
 pub mod dict;
 pub mod doc;
+mod ingest;
+pub mod mapping;
 pub mod memtable;
 pub mod parser;
 pub mod query;
@@ -67,7 +69,9 @@ pub use crate::doc::{
     DocInput, FacetCounts, FieldMask, FieldWeights, FilterSpec, ParsedSearchRequest, QueryKind,
     ScoreExplain, SearchHit, SearchRequest, SearchResponse, SortBy, TermExplain,
 };
-pub use crate::schema::{IndexSchema, StemmerMode};
+pub use crate::ingest::{SyncReport, UpdateReport};
+pub use crate::mapping::{DocMapper, DocPatch, Mapped};
+pub use crate::schema::{FieldMap, IdType, IndexSchema, Sources, StemmerMode, UnknownFields};
 pub use crate::segment::SegmentMeta;
 
 use crate::memtable::L0Memtable;
@@ -123,6 +127,10 @@ impl EngineManifest {
             .unwrap_or(0);
         self.next_seg_id.max(max_seen + 1).max(self.generation + 1)
     }
+}
+
+fn invalid_input(msg: impl Into<String>) -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::InvalidInput, msg.into())
 }
 
 fn write_atomic_durable(dir: &Path, file_name: &str, bytes: &[u8]) -> std::io::Result<()> {
@@ -227,6 +235,9 @@ fn apply_ext_tombstones(
 pub struct TalonEngine {
     root_dir: PathBuf,
     schema: IndexSchema,
+    mapper: Arc<DocMapper>,
+    /// Active `sync_begin` session. Lock order: `write_lock`, then `sync`.
+    sync: Mutex<Option<ingest::SyncState>>,
     snap: ArcSwap<EngineSnapshot>,
     write_lock: Mutex<()>,
     _writer_flock: Option<File>,
@@ -269,6 +280,7 @@ impl TalonEngine {
     /// Create a brand-new empty index with the given schema. Fails with `AlreadyExists` if an
     /// index manifest already exists at `root_dir` (use `open_or_create` for idempotent open).
     pub fn create_empty(root_dir: &Path, schema: IndexSchema) -> std::io::Result<Self> {
+        schema.validate().map_err(invalid_input)?;
         fs::create_dir_all(root_dir)?;
         let writer_flock = Self::acquire_writer_lock(root_dir)?;
         if root_dir.join("manifest.json").exists() {
@@ -282,10 +294,18 @@ impl TalonEngine {
         Self::bootstrap_and_open(root_dir, schema, vec!["seg_1".to_owned()], writer_flock)
     }
 
-    /// Open an existing index in read-write mode, or create a new empty one if absent.
+    /// Open an existing index in read-write mode, or create a new empty one if absent. Fails when
+    /// `schema` maps documents differently from the existing index.
     pub fn open_or_create(root_dir: &Path, schema: IndexSchema) -> std::io::Result<Self> {
         if root_dir.join("manifest.json").exists() {
-            Self::open(root_dir)
+            let eng = Self::open(root_dir)?;
+            if !schema.is_plain() && !schema.same_document_shape(&eng.schema) {
+                return Err(invalid_input(format!(
+                    "index '{}' was created with a different `fields`, `stored`, `id_type` or `unknown_fields`; rebuild it to change them",
+                    root_dir.display()
+                )));
+            }
+            Ok(eng)
         } else {
             Self::create_empty(root_dir, schema)
         }
@@ -297,9 +317,18 @@ impl TalonEngine {
         schema: IndexSchema,
         num_threads: usize,
     ) -> std::io::Result<(Self, SegmentMeta)> {
+        schema.validate().map_err(invalid_input)?;
         fs::create_dir_all(root_dir)?;
         let writer_flock = Self::acquire_writer_lock(root_dir)?;
         let _ = fs::remove_file(root_dir.join("l0.wal"));
+        if !schema.is_plain() {
+            build_empty_segment(&root_dir.join("seg_1"), &schema)?;
+            let eng =
+                Self::bootstrap_and_open(root_dir, schema, vec!["seg_1".to_owned()], writer_flock)?;
+            eng.import_jsonl(std::io::BufReader::new(File::open(jsonl_path)?), num_threads)?;
+            let meta = eng.meta();
+            return Ok((eng, meta));
+        }
         let built = build_segments_from_jsonl(jsonl_path, root_dir, 1, &schema, num_threads)?;
         let names: Vec<String> = built.into_iter().map(|(name, _)| name).collect();
         if names.len() <= 1 {
@@ -360,6 +389,7 @@ impl TalonEngine {
         schema: IndexSchema,
         num_threads: usize,
     ) -> std::io::Result<(Self, SegmentMeta)> {
+        schema.validate().map_err(invalid_input)?;
         fs::create_dir_all(root_dir)?;
         let writer_flock = Self::acquire_writer_lock(root_dir)?;
         let _ = fs::remove_file(root_dir.join("l0.wal"));
@@ -482,6 +512,8 @@ impl TalonEngine {
 
         Ok(Self {
             root_dir: root_dir.to_path_buf(),
+            mapper: Arc::new(DocMapper::new(&schema)),
+            sync: Mutex::new(None),
             schema,
             snap: ArcSwap::from_pointee(snapshot),
             write_lock: Mutex::new(()),
@@ -530,6 +562,11 @@ impl TalonEngine {
         self.ensure_writable()?;
         let _w = self.write_lock.lock();
         self.snap.load().l0.sync_wal()
+    }
+
+    /// Translator between the caller's field names and the engine's.
+    pub const fn mapper(&self) -> &Arc<DocMapper> {
+        &self.mapper
     }
 
     pub fn schema(&self) -> &IndexSchema {
@@ -687,6 +724,11 @@ impl TalonEngine {
             return Ok(0);
         }
         let _w = self.write_lock.lock();
+        self.check_key_collisions(&docs)?;
+        self.upsert_batch_locked(docs)
+    }
+
+    fn upsert_batch_locked(&self, docs: Vec<DocInput>) -> std::io::Result<usize> {
         let cur = self.snap.load();
         let ids: Vec<u64> = docs.iter().map(|d| d.id).collect();
         let count = docs.len();
@@ -704,6 +746,7 @@ impl TalonEngine {
         {
             self.compact_tiered_locked(default_threads())?;
         }
+        self.sync_note_written(&ids);
         Ok(count)
     }
 
@@ -718,6 +761,12 @@ impl TalonEngine {
             return Ok(0);
         }
         let _w = self.write_lock.lock();
+        self.delete_batch_locked(doc_ids)?;
+        self.sync_note_deleted(doc_ids);
+        Ok(doc_ids.len())
+    }
+
+    fn delete_batch_locked(&self, doc_ids: &[u64]) -> std::io::Result<usize> {
         let cur = self.snap.load();
         let new_off = cur.l0.delete_batch(doc_ids)?;
         self.publish_wal_mutation(&cur, new_off, doc_ids);
@@ -905,6 +954,15 @@ impl TalonEngine {
             return Ok(self.meta());
         }
         let _w = self.write_lock.lock();
+        self.check_key_collisions(docs)?;
+        self.ingest_segment_locked(docs, num_threads)
+    }
+
+    fn ingest_segment_locked(
+        &self,
+        docs: &[DocInput],
+        num_threads: usize,
+    ) -> std::io::Result<SegmentMeta> {
         if !self.snap.load().l0.is_empty() || self.snap.load().wal_offset > 0 {
             self.flush_l0_locked(num_threads)?;
         }
@@ -995,6 +1053,7 @@ impl TalonEngine {
             obsolete_files,
             obsolete_dirs,
         )?;
+        self.sync_note_written(docs.iter().map(|d| &d.id));
         Ok(meta)
     }
 
@@ -1187,24 +1246,42 @@ impl TalonEngine {
     pub fn search(&self, req: &SearchRequest) -> SearchResponse {
         self.maybe_refresh_reader();
         let s = self.snap.load();
-        execute_search_multi(&s.segments, &s.tombstones, &s.l0, &self.schema, req)
+        let mut resp = execute_search_multi(&s.segments, &s.tombstones, &s.l0, &self.schema, req);
+        self.fill_keys(&s, &mut resp);
+        resp
+    }
+
+    /// Adds the caller's string ID to each hit on `id_type: "string"` indexes.
+    fn fill_keys(&self, s: &EngineSnapshot, resp: &mut SearchResponse) {
+        if !self.mapper.has_string_ids() {
+            return;
+        }
+        resp.hits.retain_mut(|h| {
+            h.key = match &h.doc {
+                Some(d) => Some(d.key.clone()),
+                None => Self::get_doc_in_snap(s, h.id).map(|d| d.key),
+            };
+            h.key.is_some()
+        });
     }
 
     /// Search without clamping `limit`/`offset` to HTTP/API DoS caps (used by SQLite cursor scans).
     pub fn search_unclamped(&self, req: &SearchRequest) -> SearchResponse {
         self.maybe_refresh_reader();
         let s = self.snap.load();
-        crate::query::execute_search_multi_unclamped(
+        let mut resp = crate::query::execute_search_multi_unclamped(
             &s.segments,
             &s.tombstones,
             &s.l0,
             &self.schema,
             req,
-        )
+        );
+        self.fill_keys(&s, &mut resp);
+        resp
     }
 
     pub fn search_parsed(&self, query_str: &str, limit: usize) -> SearchResponse {
-        let req = parse_query(query_str, limit);
+        let req = parse_query(&self.mapper.rewrite_query(query_str), limit);
         self.search(&req)
     }
 }
@@ -1231,6 +1308,7 @@ mod tests {
                 code: "LAW-001".into(),
                 title: "Family Military Leave".into(),
                 body: "Coverage for military family leave benefits and deployment leave.".into(),
+                ..DocInput::default()
             },
             DocInput {
                 id: 2,
@@ -1241,6 +1319,7 @@ mod tests {
                 code: "LAW-002".into(),
                 title: "Paid Family Leave".into(),
                 body: "State paid family leave insurance benefit program.".into(),
+                ..DocInput::default()
             },
             DocInput {
                 id: 3,
@@ -1251,6 +1330,7 @@ mod tests {
                 code: "FRM-003".into(),
                 title: "Employee Disciplinary Warning".into(),
                 body: "Formal disciplinary notice documenting coaching expectations.".into(),
+                ..DocInput::default()
             },
         ];
 
@@ -1286,6 +1366,7 @@ mod tests {
                 code: "LIVE-99".into(),
                 title: "Quantum Compliance Act".into(),
                 body: "Unique token zqxj9942 appears immediately.".into(),
+                ..DocInput::default()
             })
             .unwrap();
         let r_live = reader.search_parsed("zqxj9942", 5);
@@ -1313,6 +1394,7 @@ mod tests {
                 code: "MCQUEEN".into(),
                 title: "Handbook Policy".into(),
                 body: String::new(),
+                ..DocInput::default()
             },
             DocInput {
                 id: 11,
@@ -1323,6 +1405,7 @@ mod tests {
                 code: "SWEENEY".into(),
                 title: "Handbooks Archive".into(),
                 body: String::new(),
+                ..DocInput::default()
             },
         ];
         let (exact_eng, _) = TalonEngine::build_from_docs_with_schema(
@@ -1373,6 +1456,7 @@ mod tests {
                 code: "BIG-64".into(),
                 title: "Snowflake Compliance Notice".into(),
                 body: "Attendance verification after torn WAL recovery.".into(),
+                ..DocInput::default()
             })
             .unwrap();
         assert_eq!(reopened.search_parsed("atendance~1", 5).hits[0].id, big_id);
@@ -1406,6 +1490,7 @@ mod tests {
                 code: format!("DOC-{i:05}"),
                 title: format!("Employee Handbook {i}"),
                 body: format!("Common handbook compliance section number {i}."),
+                ..DocInput::default()
             })
             .collect();
 
@@ -1465,6 +1550,7 @@ mod tests {
                 code: "DOC-00001-V2".into(),
                 title: "Overwritten Handbook UniqueZephyr".into(),
                 body: "Updated handbook body uniquezephyr.".into(),
+                ..DocInput::default()
             })
             .unwrap();
         writer
@@ -1477,6 +1563,7 @@ mod tests {
                 code: "DOC-09001".into(),
                 title: "Flushed Segment Handbook".into(),
                 body: "Added via L0 flush uniqueflush9001.".into(),
+                ..DocInput::default()
             })
             .unwrap();
 
@@ -1508,6 +1595,7 @@ mod tests {
                 code: "DOC-09001-V2".into(),
                 title: "Ingested Replacement Handbook".into(),
                 body: "Replaced by direct segment ingest uniqueingest9001.".into(),
+                ..DocInput::default()
             },
             DocInput {
                 id: 9_002,
@@ -1518,6 +1606,7 @@ mod tests {
                 code: "DOC-09002".into(),
                 title: "Direct Ingest Handbook".into(),
                 body: "Direct ingest body uniqueingest9002.".into(),
+                ..DocInput::default()
             },
         ];
         writer.ingest_segment_from_docs(&batch, 2).unwrap();
@@ -1586,6 +1675,7 @@ mod tests {
                 } else {
                     "Standard company policy manual.".into()
                 },
+                ..DocInput::default()
             });
         }
         writer.upsert_batch_live(base_docs).unwrap();
@@ -1602,6 +1692,7 @@ mod tests {
                     code: "FLUSH-101".into(),
                     title: "Disciplinary Guidance".into(),
                     body: "Disciplinary form without state name.".into(),
+                    ..DocInput::default()
                 },
                 DocInput {
                     id: 102,
@@ -1612,6 +1703,7 @@ mod tests {
                     code: "FLUSH-102".into(),
                     title: "California Guidance".into(),
                     body: "California notice without warning.".into(),
+                    ..DocInput::default()
                 },
             ])
             .unwrap();
@@ -1713,6 +1805,7 @@ mod tests {
                 title: "Paid Family Leave Act".into(),
                 body: "California registered nurses qualify for paid family leave and overtime."
                     .into(),
+                ..DocInput::default()
             },
             DocInput {
                 id: 11,
@@ -1723,6 +1816,7 @@ mod tests {
                 code: "LAW-011".into(),
                 title: "Family Military Leave Policy".into(),
                 body: "Military family leave benefit handbook for active staff.".into(),
+                ..DocInput::default()
             },
             DocInput {
                 id: 12,
@@ -1733,6 +1827,7 @@ mod tests {
                 code: "MCQUEEN-012".into(),
                 title: "Registered Nurse Overtime Handbook".into(),
                 body: "Overtime and expense reimbursement handbook for registered nurses.".into(),
+                ..DocInput::default()
             },
             DocInput {
                 id: 13,
@@ -1743,6 +1838,7 @@ mod tests {
                 code: "FRM-013".into(),
                 title: "California Disciplinary Warning".into(),
                 body: "Formal subpoena response and disciplinary compliance checklist.".into(),
+                ..DocInput::default()
             },
             DocInput {
                 id: 14,
@@ -1753,6 +1849,7 @@ mod tests {
                 code: "OLD-014".into(),
                 title: "Legacy Overtime Handbook".into(),
                 body: "Archived overtime and leave rules.".into(),
+                ..DocInput::default()
             },
             DocInput {
                 id: 15,
@@ -1763,6 +1860,7 @@ mod tests {
                 code: "T3-015".into(),
                 title: "Tenant Three Handbook".into(),
                 body: "Paid family leave rules for tenant three registered nurse teams.".into(),
+                ..DocInput::default()
             },
             DocInput {
                 id: 16,
@@ -1773,6 +1871,7 @@ mod tests {
                 code: "POL-016".into(),
                 title: "Disciplinary Coaching Guide".into(),
                 body: "Coaching guide without state jurisdiction.".into(),
+                ..DocInput::default()
             },
             DocInput {
                 id: 17,
@@ -1783,6 +1882,7 @@ mod tests {
                 code: "POL-017".into(),
                 title: "Employee Attendance Policy".into(),
                 body: "Attendance expectations and leave scheduling handbook.".into(),
+                ..DocInput::default()
             },
         ];
 
@@ -1931,6 +2031,7 @@ mod tests {
                 code: format!("LOG-{i:04}"),
                 title: format!("Entry {i}"),
                 body: words.join(" "),
+                ..DocInput::default()
             });
         }
         // Title-only phrase match (body has neither "pull" nor "request")
@@ -1943,6 +2044,7 @@ mod tests {
             code: "PR-9001".into(),
             title: "Review pull request workflow".into(),
             body: "Merged cleanly with all checks passing.".into(),
+            ..DocInput::default()
         });
         // Code-only term match (title and body have neither "zephyr")
         docs.push(DocInput {
@@ -1954,6 +2056,7 @@ mod tests {
             code: "src/zephyr_bridge.rs".into(),
             title: "Module index".into(),
             body: "Exports helper utilities.".into(),
+            ..DocInput::default()
         });
 
         let (eng, meta) =
@@ -2048,7 +2151,7 @@ mod tests {
             },
             body: format!(
                 "Standard eligibility policy for family medical leave reimbursement and overtime compliance section {id} wave {seg_tag}."
-            ),
+            ), ..DocInput::default()
         }
         };
         let base_docs: Vec<DocInput> = (1..=256).map(|id| make_doc(id, 0)).collect();
@@ -2151,6 +2254,7 @@ mod tests {
                 code: "POL-ALPHA".into(),
                 title: "Family Medical Policy".into(),
                 body: "Employees receive paid time off and general benefits.".into(),
+                ..DocInput::default()
             },
             DocInput {
                 id: 2,
@@ -2161,6 +2265,7 @@ mod tests {
                 code: "GDE-BETA".into(),
                 title: "Annual Leave Summary".into(),
                 body: "Family medical leave policy policy policy details for staff.".into(),
+                ..DocInput::default()
             },
             DocInput {
                 id: 3,
@@ -2171,6 +2276,7 @@ mod tests {
                 code: "MEM-GAMMA".into(),
                 title: "Policy Draft Notice".into(),
                 body: "Family approved extended leave guidelines without overtime.".into(),
+                ..DocInput::default()
             },
             DocInput {
                 id: 4,
@@ -2181,6 +2287,7 @@ mod tests {
                 code: "ARC-DELTA".into(),
                 title: "Legacy Policy".into(),
                 body: "Family overtime schedule and deprecated rules.".into(),
+                ..DocInput::default()
             },
         ];
 

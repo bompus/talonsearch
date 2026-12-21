@@ -319,6 +319,10 @@ struct DocInputBorrowed<'a> {
     title: Cow<'a, str>,
     #[serde(default, borrow, deserialize_with = "deserialize_null_default")]
     body: Cow<'a, str>,
+    #[serde(skip)]
+    key: Cow<'a, str>,
+    #[serde(skip)]
+    extra: Cow<'a, str>,
 }
 
 impl<'a> DocInputBorrowed<'a> {
@@ -332,6 +336,8 @@ impl<'a> DocInputBorrowed<'a> {
             code: Cow::Borrowed(&d.code),
             title: Cow::Borrowed(&d.title),
             body: Cow::Borrowed(&d.body),
+            key: Cow::Borrowed(&d.key),
+            extra: Cow::Borrowed(&d.extra),
         }
     }
 
@@ -345,6 +351,8 @@ impl<'a> DocInputBorrowed<'a> {
             code: self.code.into_owned(),
             title: self.title.into_owned(),
             body: self.body.into_owned(),
+            key: self.key.into_owned(),
+            extra: self.extra.into_owned(),
         }
     }
 }
@@ -1178,7 +1186,14 @@ pub fn build_segment_from_docs_with_fallback_dict(
 
 #[inline]
 fn est_doc_raw_bytes(d: &DocInput) -> usize {
-    d.title.len() + d.code.len() + d.body.len() + d.status.len() + d.category.len() + 64
+    d.title.len()
+        + d.code.len()
+        + d.body.len()
+        + d.status.len()
+        + d.category.len()
+        + d.key.len()
+        + d.extra.len()
+        + 64
 }
 
 fn decode_live_block_batch(
@@ -2384,6 +2399,7 @@ fn train_docstore_dict_from_jsonl(data: &[u8], block_size: usize) -> Vec<u8> {
 
 /// Packs a docstore block column-wise (omitting redundant `u64 id` stored in `docids.bin`) with an
 /// O(1) `bodies_offset` jump header at bytes `1..5` so snippet extraction skips metadata completely.
+/// Blocks with string IDs or stored fields append a `key` and an `extra` column after the bodies.
 fn pack_doc_block_borrowed(slice: &[DocInputBorrowed<'_>], raw: &mut Vec<u8>) {
     raw.clear();
     let cnt = slice.len();
@@ -2422,6 +2438,12 @@ fn pack_doc_block_borrowed(slice: &[DocInputBorrowed<'_>], raw: &mut Vec<u8>) {
         let s = d.body.as_bytes();
         write_varint(s.len() as u32, raw);
         raw.extend_from_slice(s);
+    }
+    if slice.iter().any(|d| !d.key.is_empty() || !d.extra.is_empty()) {
+        for s in slice.iter().map(|d| &d.key).chain(slice.iter().map(|d| &d.extra)) {
+            write_varint(s.len() as u32, raw);
+            raw.extend_from_slice(s.as_bytes());
+        }
     }
 }
 
@@ -2492,6 +2514,11 @@ fn decode_all_docs_from_raw(raw: &[u8], base_doc: u32, seg: &MmapSegment) -> Opt
     let titles = read_col_strings(raw, &mut c, count)?;
     let codes = read_col_strings(raw, &mut c, count)?;
     let bodies = read_col_strings(raw, &mut c, count)?;
+    let (mut keys, mut extras) = if c < raw.len() {
+        (read_col_strings(raw, &mut c, count)?, read_col_strings(raw, &mut c, count)?)
+    } else {
+        (vec![String::new(); count], vec![String::new(); count])
+    };
 
     let mut out = Vec::with_capacity(count);
     for ((((category, status), title), code), (i, body)) in categories
@@ -2510,6 +2537,8 @@ fn decode_all_docs_from_raw(raw: &[u8], base_doc: u32, seg: &MmapSegment) -> Opt
             code,
             title,
             body,
+            key: std::mem::take(&mut keys[i]),
+            extra: std::mem::take(&mut extras[i]),
         });
     }
     Some(out)
@@ -2616,7 +2645,12 @@ fn decode_single_doc_from_raw(raw: &[u8], target_idx: usize, ext_id: u64) -> Opt
     let title = col_str(&mut c)?;
     let code = col_str(&mut c)?;
     let body = col_str(&mut c)?;
-    Some(DocInput { id: ext_id, tenant_id, category, status, year, code, title, body })
+    let (key, extra) = if c < raw.len() {
+        (col_str(&mut c)?, col_str(&mut c)?)
+    } else {
+        (String::new(), String::new())
+    };
+    Some(DocInput { id: ext_id, tenant_id, category, status, year, code, title, body, key, extra })
 }
 
 fn write_docstore_index(path: &Path, blocks: &[(u64, u32)]) -> io::Result<()> {
