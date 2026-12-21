@@ -1,0 +1,58 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="640" viewBox="0 0 1280 640" role="img" aria-labelledby="talonsearch-social-preview-title talonsearch-social-preview-desc" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif">
+  <title id="talonsearch-social-preview-title">talonsearch: Full-text search in Rust. Embedded, HTTP, SQLite, and live CDC.</title>
+  <desc id="talonsearch-social-preview-desc">talonsearch banner: Full-text search in Rust. Embedded, HTTP, SQLite, and live CDC. — Rust + Zero-Dep SDKs, Embedded · UDS · HTTP, SQLite Extension, Postgres &amp; MySQL CDC. Zero-dep TS, PHP, Python, Go · Embedded, HTTP, SQLite, CDC · MIT.</desc>
+  <defs>
+    <linearGradient id="talonsearch-social-preview-bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#070b18"/>
+      <stop offset="55%" stop-color="#0a1024"/>
+      <stop offset="100%" stop-color="#081220"/>
+    </linearGradient>
+    <radialGradient id="talonsearch-social-preview-glow-a" cx="82%" cy="18%" r="48%">
+      <stop offset="0%" stop-color="#14b8a6" stop-opacity="0.16"/>
+      <stop offset="100%" stop-color="#14b8a6" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="talonsearch-social-preview-glow-b" cx="16%" cy="86%" r="52%">
+      <stop offset="0%" stop-color="#38bdf8" stop-opacity="0.16"/>
+      <stop offset="100%" stop-color="#38bdf8" stop-opacity="0"/>
+    </radialGradient>
+    <pattern id="talonsearch-social-preview-grid" width="40" height="40" patternUnits="userSpaceOnUse">
+      <path d="M 40 0 L 0 0 0 40" fill="none" stroke="#94a3b8" stroke-opacity="0.06" stroke-width="1"/>
+    </pattern>
+    <linearGradient id="talonsearch-social-preview-brand" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#5eead4"/>
+      <stop offset="52%" stop-color="#34d399"/>
+      <stop offset="100%" stop-color="#38bdf8"/>
+    </linearGradient>
+    <linearGradient id="talonsearch-social-preview-mark" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#5eead4"/>
+      <stop offset="55%" stop-color="#34d399"/>
+      <stop offset="100%" stop-color="#38bdf8"/>
+    </linearGradient>
+  </defs>
+  <rect width="1280" height="640" fill="url(#talonsearch-social-preview-bg)"/>
+  <rect width="1280" height="640" fill="url(#talonsearch-social-preview-grid)"/>
+  <rect width="1280" height="640" fill="url(#talonsearch-social-preview-glow-a)"/>
+  <rect width="1280" height="640" fill="url(#talonsearch-social-preview-glow-b)"/>
+  <g transform="translate(96, 100)">
+    <g aria-hidden="true" transform="translate(0, 0)">
+    <g transform="scale(0.84)">
+      <polygon points="0,78 55,6 110,78 55,56" fill="url(#talonsearch-social-preview-mark)"/>
+      <polygon points="18,120 55,68 92,120 55,102" fill="url(#talonsearch-social-preview-mark)" opacity="0.86"/>
+    </g>
+    </g>
+    <text x="0" y="216" font-size="104" font-weight="800" letter-spacing="-2.5" fill="url(#talonsearch-social-preview-brand)">talonsearch</text>
+    <text x="2" y="272" font-size="34" font-weight="400" fill="#cbd5e1">Full-text search in Rust. Embedded, HTTP, SQLite, and live CDC.</text>
+    <g transform="translate(0, 314)">
+      <rect x="0" y="0" width="231" height="42" rx="21" fill="rgba(15, 23, 42, 0.55)" stroke="#94a3b8" stroke-opacity="0.65" stroke-width="1.4"/>
+      <text x="115.5" y="27" font-size="18" font-weight="600" fill="#e2e8f0" text-anchor="middle">Rust + Zero-Dep SDKs</text>
+      <rect x="243" y="0" width="250" height="42" rx="21" fill="rgba(15, 23, 42, 0.55)" stroke="#94a3b8" stroke-opacity="0.65" stroke-width="1.4"/>
+      <text x="368" y="27" font-size="18" font-weight="600" fill="#e2e8f0" text-anchor="middle">Embedded · UDS · HTTP</text>
+      <rect x="505" y="0" width="191" height="42" rx="21" fill="rgba(15, 23, 42, 0.55)" stroke="#94a3b8" stroke-opacity="0.65" stroke-width="1.4"/>
+      <text x="600.5" y="27" font-size="18" font-weight="600" fill="#e2e8f0" text-anchor="middle">SQLite Extension</text>
+      <rect x="708" y="0" width="241" height="42" rx="21" fill="rgba(15, 23, 42, 0.55)" stroke="#94a3b8" stroke-opacity="0.65" stroke-width="1.4"/>
+      <text x="828.5" y="27" font-size="18" font-weight="600" fill="#e2e8f0" text-anchor="middle">Postgres &amp; MySQL CDC</text>
+    </g>
+  </g>
+  <text x="96" y="586" font-size="21" font-weight="400" fill="#94a3b8">Zero-dep TS, PHP, Python, Go · Embedded, HTTP, SQLite, CDC · MIT</text>
+  <text x="1184" y="586" font-size="21" font-weight="700" fill="#e2e8f0" text-anchor="end">github.com/bompus/talonsearch</text>
+</svg>
