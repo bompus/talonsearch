@@ -54,7 +54,10 @@ async function freePort(): Promise<number> {
   });
 }
 
-async function until<T>(label: string, fn: () => Promise<T | undefined | false>): Promise<T> {
+async function until<T>(
+  label: string | (() => string),
+  fn: () => Promise<T | undefined | false>,
+): Promise<T> {
   const deadline = Date.now() + 20_000;
   for (;;) {
     const v = await fn().catch(() => undefined);
@@ -62,7 +65,7 @@ async function until<T>(label: string, fn: () => Promise<T | undefined | false>)
       return v;
     }
     if (Date.now() > deadline) {
-      throw new Error(`timed out waiting for ${label}`);
+      throw new Error(`timed out waiting for ${typeof label === "string" ? label : label()}`);
     }
     await Bun.sleep(25);
   }
@@ -353,12 +356,14 @@ function databaseSuite(label: string, start: (dir: string) => Promise<Sql>, stop
       db.exec(`INSERT INTO products (id, name) VALUES ('${uuid(5)}', 'Offline Ladle')`);
       db.exec(`DELETE FROM products WHERE id = '${uuid(4)}'`);
       // The marker says an earlier fill was cut short, so this start must fill again.
-      fs.writeFileSync(path.join(dir, "talonsearch-data", ".products.filling"), "");
+      fs.writeFileSync(path.join(dir, "talonsearch-data", ".products.fill"), "again");
       await startServe();
       await until("offline insert", async () => (await products.getDoc(uuid(5))) !== null);
       await until("offline delete", async () => (await products.getDoc(uuid(4))) === null);
       expect(log).toContain("`products` filled from");
-      expect(fs.existsSync(path.join(dir, "talonsearch-data", ".products.filling"))).toBe(false);
+      expect(fs.readFileSync(path.join(dir, "talonsearch-data", ".products.fill"), "utf8")).toBe(
+        "whole",
+      );
 
       if (pg) {
         // A slot recreated under the same name has lost the changes made in between.
@@ -373,8 +378,7 @@ function databaseSuite(label: string, start: (dir: string) => Promise<Sql>, stop
         await startServe();
         expect((await products.getDoc(uuid(6)))?.["name"]).toBe("Gap Goblet");
 
-        // The same while serving: reconnecting to a new slot would skip changes, so serve stops,
-        // and the next start reads the tables again.
+        // The same while serving, without a restart.
         await until("slot drop under a live stream", async () => {
           db.exec("SELECT pg_terminate_backend(active_pid) FROM pg_replication_slots");
           db.exec("SELECT pg_drop_replication_slot('talonsearch')");
@@ -382,9 +386,9 @@ function databaseSuite(label: string, start: (dir: string) => Promise<Sql>, stop
         });
         db.exec(`INSERT INTO products (id, name) VALUES ('${uuid(7)}', 'Lost Lantern')`);
         db.exec("SELECT pg_create_logical_replication_slot('talonsearch', 'pgoutput')");
-        await until("serve to give up", async () => serve?.exitCode !== null);
-        expect(log).toContain("changes were missed");
-        await startServe();
+        await until("the missed row", async () => (await products.getDoc(uuid(7))) !== null);
+        expect(log).toContain("reading the tables again");
+        expect(serve?.exitCode).toBeNull();
         expect((await products.getDoc(uuid(7)))?.["name"]).toBe("Lost Lantern");
       }
 
@@ -432,6 +436,173 @@ if (PG_BIN) {
     () => spawnSync(path.join(PG_BIN, "pg_ctl"), ["-D", dir, "-m", "immediate", "stop"]),
   );
 }
+
+describe.skipIf(!PG_BIN)("PostgreSQL failover", () => {
+  const pgRun = (name: string, args: string[]) => {
+    const r = spawnSync(path.join(PG_BIN ?? "", name), args, {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    if (r.status !== 0) {
+      throw new Error(`${name}: ${r.stderr}`);
+    }
+    return r.stdout.trim();
+  };
+
+  /** Two search servers follow one database through an address that moves to the new primary. */
+  async function scenario(label: string, loseChanges: boolean) {
+    const [portA, portB, front] = [await freePort(), await freePort(), await freePort()];
+    const node = (port: number) => ({
+      dir: path.join(tmpDir, `ha-${label}-${port}`),
+      ctl(...args: string[]) {
+        const all = ["-D", this.dir, "-l", `${this.dir}.log`, "-w", ...args];
+        const r = spawnSync(path.join(PG_BIN ?? "", "pg_ctl"), all, { stdio: "ignore" });
+        expect(r.status).toBe(0);
+      },
+      sql: (q: string) =>
+        pgRun("psql", [
+          `postgres://app@127.0.0.1:${port}/postgres`,
+          "-qAtv",
+          "ON_ERROR_STOP=1",
+          "-c",
+          q,
+        ]),
+    });
+    const [a, b] = [node(portA), node(portB)];
+    pgRun("initdb", ["-D", a.dir, "-U", "app", "--auth=trust", "--encoding=UTF8", "--no-sync"]);
+    fs.appendFileSync(
+      path.join(a.dir, "postgresql.conf"),
+      `listen_addresses='127.0.0.1'\nport=${portA}\nunix_socket_directories=''\nwal_level=logical\nfsync=off\nhot_standby_feedback=on\nsync_replication_slots=on\nwal_keep_size=64MB\n`,
+    );
+    a.ctl("start");
+    a.sql("CREATE TABLE t (id int PRIMARY KEY, title text)");
+    a.sql("INSERT INTO t VALUES (1, 'First')");
+    const conn = `host=127.0.0.1 port=${portA} user=app dbname=postgres`;
+    pgRun("pg_basebackup", ["-D", b.dir, "-d", conn, "-R", "-C", "-S", "standby", "-c", "fast"]);
+    fs.appendFileSync(path.join(b.dir, "postgresql.conf"), `port=${portB}\n`);
+    b.ctl("start");
+
+    let target = portA;
+    const open = new Set<net.Socket>();
+    const proxy = net.createServer((c) => {
+      const up = net.connect(target, "127.0.0.1");
+      for (const [x, y] of [
+        [c, up],
+        [up, c],
+      ] as const) {
+        open.add(x);
+        x.on("error", () => y.destroy());
+        x.on("close", () => {
+          open.delete(x);
+          y.destroy();
+        });
+        x.pipe(y);
+      }
+    });
+    await new Promise<void>((done) => proxy.listen(front, "127.0.0.1", done));
+
+    const servers = await Promise.all(
+      ["one", "two"].map(async (name) => {
+        const port = await freePort();
+        const dir = project(`ha-${label}-${name}`, {
+          http: `127.0.0.1:${port}`,
+          indexes: { t: { source: { url: "$DATABASE_URL", table: "t", slot: `slot_${name}` } } },
+        });
+        const env = { DATABASE_URL: `postgres://app@127.0.0.1:${front}/postgres?sslmode=disable` };
+        const s = {
+          log: "",
+          proc: undefined as ChildProcess | undefined,
+          start() {
+            s.log = "";
+            s.proc = spawn(BIN, ["serve"], { cwd: dir, env: { ...process.env, ...env } });
+            s.proc.stderr?.on("data", (c) => (s.log += String(c)));
+          },
+          hits: async (q: string) =>
+            (await new TalonHttpClient({ baseUrl: `http://127.0.0.1:${port}` }).search("t", q))
+              .total_hits,
+          stale: async () => {
+            const r = await fetch(`http://127.0.0.1:${port}/health`);
+            return ((await r.json()) as { stale?: string[] }).stale ?? [];
+          },
+        };
+        return s;
+      }),
+    );
+    const both = (what: string, ok: (s: (typeof servers)[number]) => Promise<boolean>) =>
+      Promise.all(
+        servers.map((s, i) =>
+          until(
+            () => `${what} on server ${i}: ${s.log}`,
+            () => ok(s),
+          ),
+        ),
+      );
+    try {
+      servers.forEach((s) => s.start());
+      await both("the first fill", async (s) => (await s.stale()).length === 0);
+      a.sql("INSERT INTO t VALUES (2, 'Second')");
+      await both("a live change", async (s) => (await s.hits("second")) === 1);
+      await until("the slots to reach the standby", async () => {
+        a.sql("SELECT pg_log_standby_snapshot()");
+        return (
+          b.sql("SELECT count(*) FROM pg_replication_slots WHERE synced AND NOT temporary") === "2"
+        );
+      });
+      const at = a.sql("SELECT pg_current_wal_lsn()");
+      await until(
+        "the standby to catch up",
+        async () => b.sql(`SELECT pg_last_wal_replay_lsn() >= '${at}'`) === "t",
+      );
+
+      if (loseChanges) {
+        // This change reaches the search servers but never the standby.
+        b.ctl("-m", "fast", "stop");
+        a.sql("INSERT INTO t VALUES (3, 'Phantom')");
+        await both("the change that will be lost", async (s) => (await s.hits("phantom")) === 1);
+      }
+      a.ctl("-m", "immediate", "stop");
+      await both("noticing", async (s) => (await s.stale()).includes("t"));
+      // One server restarts while no database is there. Both keep answering.
+      const old = servers[0]?.proc;
+      old?.kill("SIGKILL");
+      await until("the kill", async () => old?.signalCode !== null);
+      servers[0]?.start();
+      await both("answering without a database", async (s) => (await s.hits("second")) === 1);
+
+      if (loseChanges) {
+        b.ctl("start");
+      }
+      target = portB;
+      // Until it is promoted, the standby must not be taken for the primary.
+      await Bun.sleep(1500);
+      expect(await servers[1]?.stale()).toEqual(["t"]);
+      b.ctl("promote");
+      b.sql("INSERT INTO t VALUES (4, 'Fourth')");
+      await both("the new primary", async (s) => (await s.hits("fourth")) === 1);
+      await both("health", async (s) => (await s.stale()).length === 0);
+      for (const s of servers) {
+        expect(await s.hits("phantom")).toBe(0);
+        expect(s.log.includes("lost changes this index already had")).toBe(loseChanges);
+        expect(s.log.includes("reading the tables again")).toBe(loseChanges);
+      }
+    } finally {
+      servers.forEach((s) => s.proc?.kill("SIGKILL"));
+      open.forEach((s) => s.destroy());
+      proxy.close();
+      for (const n of [a, b]) {
+        spawnSync(path.join(PG_BIN ?? "", "pg_ctl"), ["-D", n.dir, "-m", "immediate", "stop"]);
+      }
+    }
+  }
+
+  test(
+    "two servers keep answering and carry on where they were",
+    () => scenario("clean", false),
+    90_000,
+  );
+
+  test("changes the failover lost disappear from the index", () => scenario("lost", true), 90_000);
+});
 
 describe.skipIf(!PG_BIN)("talonsearch-pg-cdc", () => {
   test("waits for a starting server, and stops when its slot is replaced", async () => {

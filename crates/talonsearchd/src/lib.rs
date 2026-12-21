@@ -20,7 +20,7 @@ use std::os::unix::fs::FileTypeExt;
 #[cfg(unix)]
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -71,7 +71,7 @@ struct IndexRegistry {
     data_dir: PathBuf,
     allow_local_import: bool,
     read_only_live: bool,
-    managed_names: Vec<String>,
+    managed: Vec<ManagedIndex>,
     cors_origin: Option<String>,
     indexes: ArcSwap<FxHashMap<String, Arc<TalonEngine>>>,
     mutate_lock: Mutex<()>,
@@ -83,12 +83,12 @@ impl IndexRegistry {
         data_dir: PathBuf,
         allow_local_import: bool,
         read_only_live: bool,
-        managed: Vec<(String, Arc<TalonEngine>)>,
+        managed: Vec<ManagedIndex>,
         cors_origin: Option<String>,
     ) -> std::io::Result<Self> {
-        let managed_names: Vec<String> = managed.iter().map(|(n, _)| n.clone()).collect();
         fs::create_dir_all(&data_dir)?;
-        let mut map: FxHashMap<String, Arc<TalonEngine>> = managed.into_iter().collect();
+        let mut map: FxHashMap<String, Arc<TalonEngine>> =
+            managed.iter().map(|m| (m.name.clone(), Arc::clone(&m.engine))).collect();
         for entry in fs::read_dir(&data_dir)? {
             let entry = entry?;
             let path = entry.path();
@@ -118,7 +118,7 @@ impl IndexRegistry {
             data_dir,
             allow_local_import,
             read_only_live,
-            managed_names,
+            managed,
             cors_origin,
             indexes: ArcSwap::from_pointee(map),
             mutate_lock: Mutex::new(()),
@@ -127,7 +127,13 @@ impl IndexRegistry {
     }
 
     fn is_managed(&self, name: &str) -> bool {
-        self.managed_names.iter().any(|n| n == name)
+        self.managed.iter().any(|m| m.name == name)
+    }
+
+    /// Indexes that may lag their database.
+    fn stale(&self) -> Vec<&str> {
+        let lagging = self.managed.iter().filter(|m| m.stale.load(Ordering::Relaxed));
+        lagging.map(|m| m.name.as_str()).collect()
     }
 
     fn list(&self) -> Vec<String> {
@@ -281,6 +287,8 @@ struct HealthResp<'a> {
     version: &'a str,
     git_sha: &'a str,
     indexes: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    stale: Vec<&'a str>,
 }
 
 #[derive(Debug, Serialize)]
@@ -1768,6 +1776,7 @@ fn dispatch_http(
             version: talonsearch_core::VERSION,
             git_sha: talonsearch_core::GIT_SHA,
             indexes: reg.list(),
+            stale: reg.stale(),
         };
         let _ = serde_json::to_writer(&mut *json_buf, &resp);
         return ("200 OK", None);
@@ -2372,6 +2381,15 @@ fn dispatch_http(
     }
 }
 
+/// An index its caller keeps in step with a database.
+#[derive(Debug, Clone)]
+pub struct ManagedIndex {
+    pub name: String,
+    pub engine: Arc<TalonEngine>,
+    /// Set while the index may lag its database. `GET /health` lists such indexes.
+    pub stale: Arc<AtomicBool>,
+}
+
 /// Listener and storage settings for [`serve`].
 #[derive(Debug, Clone)]
 pub struct ServerOptions {
@@ -2385,7 +2403,7 @@ pub struct ServerOptions {
     pub read_only_live: bool,
     /// Already-open indexes the caller keeps in step with a database. HTTP writes to them are
     /// refused, because the next change from the database would overwrite them.
-    pub managed: Vec<(String, Arc<TalonEngine>)>,
+    pub managed: Vec<ManagedIndex>,
 }
 
 impl Default for ServerOptions {

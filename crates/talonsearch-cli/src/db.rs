@@ -6,8 +6,13 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use talonsearch_cdc_common::{default_cdc_threads, Column, RowLayout, RowReader, TableMapping};
+use std::thread;
+use std::time::Duration;
+use talonsearch_cdc_common::{
+    default_cdc_threads, write_atomic_file, Column, RowLayout, RowReader, TableMapping,
+};
 use talonsearch_core::mapping::xxh64;
 use talonsearch_core::{DocInput, DocMapper, FilterSpec, SyncReport, TalonEngine};
 use talonsearch_mysql_cdc::wire::{self as mysql, MysqlReplConfig, SslMode};
@@ -62,7 +67,8 @@ impl Database {
                 max_commits: None,
                 print_ready: false,
                 reconnect_max_ms: 30_000,
-                max_reconnects: None,
+                max_reconnects: Some(0), // `keep_following` reconnects, checking everything again
+                expect_server: None,
             }));
         }
         if url.starts_with("mysql://") || url.starts_with("mariadb://") {
@@ -84,7 +90,7 @@ impl Database {
                 max_commits: None,
                 print_ready: false,
                 reconnect_max_ms: 30_000,
-                max_reconnects: None,
+                max_reconnects: Some(0),
             }));
         }
         Err(fail(
@@ -289,6 +295,8 @@ pub(crate) struct LiveIndex {
     pub name: String,
     pub source: Source,
     pub engine: Arc<TalonEngine>,
+    /// Set while the index may lag its database.
+    pub stale: Arc<AtomicBool>,
 }
 
 fn table_entry(db: &Database, l: &LiveIndex) -> io::Result<(TableMapping, Arc<TalonEngine>)> {
@@ -302,18 +310,41 @@ fn table_entry(db: &Database, l: &LiveIndex) -> io::Result<(TableMapping, Arc<Ta
     Ok((m, Arc::clone(&l.engine)))
 }
 
-/// Marks an index whose first fill has not finished, so an interrupted one is not taken for whole.
-fn filling_marker(data_dir: &Path, name: &str) -> PathBuf {
-    data_dir.join(format!(".{name}.filling"))
+/// How complete an index is, kept in a file beside it. No file means it was never filled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Fill {
+    /// A first fill started and did not finish.
+    Partial,
+    /// A later fill started and did not finish. The copy from before it is still there.
+    Again,
+    Whole,
+}
+
+fn fill_file(data_dir: &Path, name: &str) -> PathBuf {
+    data_dir.join(format!(".{name}.fill"))
+}
+
+fn fill_state(data_dir: &Path, name: &str) -> Option<Fill> {
+    match fs::read_to_string(fill_file(data_dir, name)).ok()?.trim() {
+        "whole" => Some(Fill::Whole),
+        "again" => Some(Fill::Again),
+        _ => Some(Fill::Partial),
+    }
 }
 
 fn needs_fill(data_dir: &Path, l: &LiveIndex) -> bool {
-    is_empty(&l.engine) || filling_marker(data_dir, &l.name).exists()
+    is_empty(&l.engine) || fill_state(data_dir, &l.name) != Some(Fill::Whole)
+}
+
+/// `true` when the index can answer searches, if perhaps with old results.
+fn has_copy(data_dir: &Path, l: &LiveIndex) -> bool {
+    matches!(fill_state(data_dir, &l.name), Some(Fill::Whole | Fill::Again))
 }
 
 fn fill(db: &Database, l: &LiveIndex, data_dir: &Path) -> io::Result<()> {
-    let marker = filling_marker(data_dir, &l.name);
-    fs::write(&marker, b"")?;
+    let state = fill_file(data_dir, &l.name);
+    let start = if has_copy(data_dir, l) { "again" } else { "partial" };
+    write_atomic_file(&state, start.as_bytes())?;
     let r = sync_index(db, &l.source, &l.engine, false)
         .map_err(|e| io::Error::new(e.kind(), format!("index `{}`: {e}", l.name)))?;
     eprintln!(
@@ -324,16 +355,63 @@ fn fill(db: &Database, l: &LiveIndex, data_dir: &Path) -> io::Result<()> {
         r.unchanged,
         r.deleted
     );
-    fs::remove_file(&marker)
+    write_atomic_file(&state, b"whole")
 }
 
 fn is_empty(e: &TalonEngine) -> bool {
     e.meta().doc_count == 0 && e.l0_len() == 0
 }
 
-/// Fills indexes that need it, then follows the database until an error that retrying cannot fix.
-/// `ready` runs once every index is filled.
-pub(crate) fn follow(
+/// Follows the database for as long as waiting can fix what goes wrong, answering searches from the
+/// last copy meanwhile. Returns the error when it cannot, or when an index has no copy to answer
+/// from yet.
+pub(crate) fn keep_following(
+    url: &str,
+    group: &str,
+    live: &[LiveIndex],
+    data_dir: &Path,
+    ready: impl Fn(),
+) -> io::Error {
+    let mark = |stale: bool| {
+        for l in live {
+            l.stale.store(stale, Ordering::Relaxed);
+        }
+    };
+    let mut wait = 1;
+    loop {
+        let mut followed = false;
+        let on_ready = || {
+            followed = true;
+            mark(false);
+            ready();
+        };
+        let res =
+            Database::connect_info(url).and_then(|db| follow(db, group, live, data_dir, on_ready));
+        let e = res.err().unwrap_or_else(|| io::Error::other("the change stream ended"));
+        mark(true);
+        let can_wait = if url.starts_with("postgres") {
+            pg::is_retryable_stream_error(&e)
+        } else {
+            mysql::is_retryable_error(&e)
+        };
+        if !can_wait || !live.iter().all(|l| has_copy(data_dir, l)) {
+            return e;
+        }
+        if followed {
+            wait = 1;
+        }
+        eprintln!(
+            "talonsearch: lost the database ({e}); answering from the last copy and trying again in {wait}s"
+        );
+        thread::sleep(Duration::from_secs(wait));
+        wait = (wait * 2).min(30);
+    }
+}
+
+/// Fills indexes that need it, then follows the database until the connection ends. `ready` runs
+/// once every index is filled. Each call checks from the start that the saved position still means
+/// something, because another server may have taken over.
+fn follow(
     mut db: Database,
     group: &str,
     live: &[LiveIndex],
@@ -371,36 +449,62 @@ pub(crate) fn follow(
         pg::validate_pg_ident(&cfg.publication, "publication")?;
     }
     let key = format!("{:016x}", xxh64(group.as_bytes()));
-    match &db {
+    match &mut db {
         Database::Pg(cfg) => {
             // Named after the server too, since every server's slot has the same default name.
             let ckpt = data_dir.join(format!(".pg-{key}.checkpoint"));
+            let server_file = data_dir.join(format!(".pg-{key}.server"));
+            let server = pg::server_identity(cfg)?;
+            let known = fs::read_to_string(&server_file).ok().and_then(|t| {
+                let (system, timeline) = t.trim().split_once(' ')?;
+                Some((system.to_owned(), timeline.parse::<u32>().ok()?))
+            });
+            cfg.expect_server = Some(server.clone());
+            let cfg = &*cfg;
+            let db = Database::Pg(cfg.clone());
             prepare_publication(&db, &cfg.publication, &tables)?;
             let saved = fs::read_to_string(&ckpt).ok().and_then(|t| parse_lsn(&t).ok());
-            let resume = match (pg::slot_position(cfg)?, saved) {
+            // Why the saved position cannot be used, if there is one.
+            let mut lost = None;
+            if saved.is_some() && known.is_none() {
+                lost = Some("the position was saved without naming its server");
+            } else if let (Some(saved), Some((system, timeline))) = (saved, &known) {
+                if *system != server.system {
+                    lost = Some("this is a different database server");
+                } else if *timeline != server.timeline {
+                    // Changes this index took after the point where the new primary branched off
+                    // were lost in the failover, and new ones reuse their positions.
+                    let end = pg::timeline_end(cfg, &server, *timeline)?;
+                    if end.is_none_or(|end| saved > end) {
+                        lost = Some("the failover lost changes this index already had");
+                    }
+                }
+            }
+            match pg::slot_position(cfg)? {
+                None => {
+                    create_slot(&db, &cfg.slot)?;
+                    lost = Some("the replication slot is gone");
+                }
                 // The server is only ever told of positions already saved here. A slot further
                 // ahead is a new one under the old name, and changes before it are lost.
-                (Some(slot), Some(saved)) => slot <= saved,
-                (Some(_), None) => false,
-                (None, _) => {
-                    let sql = format!(
-                        "SELECT pg_create_logical_replication_slot({}, 'pgoutput')",
-                        quote_literal(&cfg.slot)
-                    );
-                    db.setup(&sql).map_err(|e| {
-                        fail(format!(
-                            "cannot create replication slot {}: {e}. Live sync needs wal_level=logical and a role with REPLICATION; set `every` on the source to poll instead",
-                            cfg.slot
-                        ))
-                    })?;
-                    false
+                Some(slot) if saved.is_some_and(|saved| slot > saved) => {
+                    lost = Some("the replication slot was recreated");
                 }
-            };
-            if !resume && ckpt.exists() {
-                fs::remove_file(&ckpt)?;
+                Some(_) => {}
+            }
+            let resume = saved.is_some() && lost.is_none();
+            if let (Some(why), Some(_)) = (lost, saved) {
+                eprintln!("talonsearch: reading the tables again, because {why}");
             }
             // Taken before the rows are read, so changes made meanwhile are replayed.
             let start = if resume { None } else { pg::slot_position(cfg)? };
+            if !resume {
+                for f in [&ckpt, &server_file] {
+                    if f.exists() {
+                        fs::remove_file(f)?;
+                    }
+                }
+            }
             for l in live.iter().filter(|l| !resume || needs_fill(data_dir, l)) {
                 fill(&db, l, data_dir)?;
             }
@@ -408,6 +512,10 @@ pub(crate) fn follow(
             if let Some(lsn) = start {
                 p.record_checkpoint(lsn)?;
             }
+            write_atomic_file(
+                &server_file,
+                format!("{} {}", server.system, server.timeline).as_bytes(),
+            )?;
             ready();
             pg::run_replication_stream(cfg, &mut p)
         }
@@ -417,33 +525,57 @@ pub(crate) fn follow(
             let seed = format!("{}:{group}:{}", data_dir.display(), std::process::id());
             cfg.server_id = 0x5400_0000 | (xxh64(seed.as_bytes()) as u32 & 0x00FF_FFFF);
             let ckpt = data_dir.join(format!(".mysql-{key}.checkpoint"));
-            let mut ready = Some(ready);
-            loop {
-                let resume = ckpt.exists();
-                // Read the position before the rows, so changes made meanwhile are replayed.
-                let start = if resume { None } else { Some(mysql::current_position(&cfg)?) };
-                for l in live.iter().filter(|l| !resume || needs_fill(data_dir, l)) {
-                    fill(&db, l, data_dir)?;
-                }
-                if let Some(pos) = start {
-                    talonsearch_mysql_cdc::write_checkpoint_atomic(&ckpt, &pos)?;
-                }
-                if let Some(f) = ready.take() {
-                    f();
-                }
-                let mut p = MysqlCdcProcessor::new_multi(entries.clone(), Some(ckpt.clone()))?;
-                match mysql::run_replication_stream(&cfg, &mut p) {
-                    Err(e) if e.to_string().contains(MYSQL_BINLOG_GONE) => {
-                        eprintln!(
-                            "talonsearch: the server no longer has the binlog to resume from ({e}); reading the tables again"
-                        );
-                        fs::remove_file(&ckpt)?;
-                    }
-                    other => return other,
-                }
+            let server_file = data_dir.join(format!(".mysql-{key}.server"));
+            let server = mysql::server_identity(&cfg)?;
+            // Two servers' binlogs have unrelated positions, even when they hold the same rows.
+            if ckpt.exists() && !fs::read_to_string(&server_file).is_ok_and(|s| s == server) {
+                eprintln!(
+                    "talonsearch: reading the tables again, because another server took over"
+                );
+                fs::remove_file(&ckpt)?;
             }
+            let db = Database::Mysql(cfg.clone());
+            let resume = ckpt.exists();
+            // Read the position before the rows, so changes made meanwhile are replayed.
+            let start = if resume { None } else { Some(mysql::current_position(&cfg)?) };
+            for l in live.iter().filter(|l| !resume || needs_fill(data_dir, l)) {
+                fill(&db, l, data_dir)?;
+            }
+            write_atomic_file(&server_file, server.as_bytes())?;
+            if let Some(pos) = start {
+                talonsearch_mysql_cdc::write_checkpoint_atomic(&ckpt, &pos)?;
+            }
+            ready();
+            let mut p = MysqlCdcProcessor::new_multi(entries, Some(ckpt.clone()))?;
+            mysql::run_replication_stream(&cfg, &mut p).inspect_err(|e| {
+                if e.to_string().contains(MYSQL_BINLOG_GONE) {
+                    eprintln!(
+                        "talonsearch: reading the tables again, because the server deleted the binlog to resume from"
+                    );
+                    let _ = fs::remove_file(&ckpt);
+                }
+            })
         }
     }
+}
+
+/// Creates the slot. From PostgreSQL 17 on it can move to a standby that takes over.
+fn create_slot(db: &Database, slot: &str) -> io::Result<()> {
+    let version = db.rows("SELECT current_setting('server_version_num')")?;
+    let version = version.first().and_then(|r| r.first()?.as_deref()?.parse::<u32>().ok());
+    let failover = if version.is_some_and(|v| v >= 170_000) { ", failover => true" } else { "" };
+    let sql = format!(
+        "SELECT pg_create_logical_replication_slot({}, 'pgoutput'{failover})",
+        quote_literal(slot)
+    );
+    db.setup(&sql).map_err(|e| {
+        io::Error::new(
+            e.kind(),
+            format!(
+                "live sync needs wal_level=logical and a role with REPLICATION; set `every` on the source to poll instead. Cannot create replication slot {slot}: {e}"
+            ),
+        )
+    })
 }
 
 /// Makes sure the publication exists and covers every table.
@@ -453,33 +585,51 @@ fn prepare_publication(
     tables: &[(String, String)],
 ) -> io::Result<()> {
     let name = quote_literal(publication);
-    let exists =
-        !db.rows(&format!("SELECT 1 FROM pg_publication WHERE pubname = {name}"))?.is_empty();
-    let covered: Vec<Row> = db.rows(&format!(
-        "SELECT schemaname, tablename FROM pg_publication_tables WHERE pubname = {name}"
-    ))?;
-    let missing: Vec<String> = tables
-        .iter()
-        .filter(|(s, t)| {
-            !covered.iter().any(|r| {
-                r.first().and_then(|v| v.as_deref()) == Some(s)
-                    && r.get(1).and_then(|v| v.as_deref()) == Some(t)
+    // The statement that is still needed, if any.
+    let needed = || -> io::Result<Option<String>> {
+        let exists =
+            !db.rows(&format!("SELECT 1 FROM pg_publication WHERE pubname = {name}"))?.is_empty();
+        let covered: Vec<Row> = db.rows(&format!(
+            "SELECT schemaname, tablename FROM pg_publication_tables WHERE pubname = {name}"
+        ))?;
+        let missing: Vec<String> = tables
+            .iter()
+            .filter(|(s, t)| {
+                !covered.iter().any(|r| {
+                    r.first().and_then(|v| v.as_deref()) == Some(s)
+                        && r.get(1).and_then(|v| v.as_deref()) == Some(t)
+                })
             })
-        })
-        .map(|(s, t)| format!("{}.{}", db.quote(s), db.quote(t)))
-        .collect();
-    if missing.is_empty() {
+            .map(|(s, t)| format!("{}.{}", db.quote(s), db.quote(t)))
+            .collect();
+        let verb = if exists { "ALTER" } else { "CREATE" };
+        let clause = if exists { "ADD" } else { "FOR" };
+        Ok((!missing.is_empty()).then(|| {
+            format!(
+                "{verb} PUBLICATION {} {clause} TABLE {}",
+                db.quote(publication),
+                missing.join(", ")
+            )
+        }))
+    };
+    let Some(sql) = needed()? else {
         return Ok(());
-    }
-    let verb = if exists { "ALTER" } else { "CREATE" };
-    let clause = if exists { "ADD" } else { "FOR" };
-    let sql = format!(
-        "{verb} PUBLICATION {} {clause} TABLE {}",
-        db.quote(publication),
-        missing.join(", ")
-    );
-    db.setup(&sql)
-        .map_err(|e| fail(format!("{e}. Run this as the table owner, then start again: {sql}")))
+    };
+    let Err(first) = db.setup(&sql) else {
+        return Ok(());
+    };
+    // Another search server may have run the same statement a moment earlier.
+    let Some(sql) = needed()? else {
+        return Ok(());
+    };
+    db.setup(&sql).map_err(|_| {
+        io::Error::new(
+            first.kind(),
+            format!(
+                "run this as the table owner, then start again: {sql}. It failed here: {first}"
+            ),
+        )
+    })
 }
 
 /// Groups live indexes that can share one replication connection.

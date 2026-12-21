@@ -175,7 +175,33 @@ Results are JSON on stdout and messages go to stderr. A command that fails exits
 
 Following a table needs logical replication. On PostgreSQL that is `wal_level = logical` and a role with `REPLICATION`; `serve` creates the slot and the publication. A slot makes PostgreSQL keep changes until they are read, so drop it (`SELECT pg_drop_replication_slot('talonsearch')`) if you stop using it. On MySQL and MariaDB it is `binlog_format = ROW`, `binlog_row_image = FULL`, and `REPLICATION SLAVE` and `REPLICATION CLIENT` rights. With neither, set `every`.
 
-`serve` refuses HTTP writes to an index that has a `source`, because the database would overwrite them. If a source it follows fails for good, `serve` exits with an error instead of serving old results; run it under a supervisor that restarts it. A timed source that fails partway changes nothing and tries again. (An index's first fill, and a round that changes more than 512 MB of documents, write as they read.) Database sessions that read a source are read-only.
+`serve` refuses HTTP writes to an index that has a `source`, because the database would overwrite them. While the database is unreachable, `serve` keeps answering from its last copy, retries at least every 30 seconds, and lists the index under `stale` in `GET /health`. It exits only when waiting cannot help, such as a missing table, or when an index has never been filled; run it under a supervisor that restarts it. A timed source that fails partway changes nothing and tries again. (An index's first fill, and a round that changes more than 512 MB of documents, write as they read.) Database sessions that read a source are read-only.
+
+### Several search servers
+
+Run `talonsearch serve` on each server, following the same database, and put a load balancer in front. Each keeps a full copy, so the others go on answering when one stops. They can differ for the moment a change takes to arrive. With a table on PostgreSQL, give each server its own `slot`; a `query` or `every` source needs nothing extra.
+
+**When the database fails over:** point `url` at an address that always leads to the primary, such as a local HAProxy. `serve` waits until a primary answers, then checks whether its saved position still means something there. If it does, `serve` continues where it was. If not, it reads the tables again and keeps answering meanwhile. It also does that when the failover lost changes the index already had, so results match the database again.
+
+To continue without reading the tables again, PostgreSQL 17 or later must copy the slots to its standbys. `serve` already marks its slots for that. The servers need:
+
+| Setting                                 | Where                                                                                                                        |
+| --------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------- |
+| `wal_level = logical`                   | Every server                                                                                                                 |
+| `sync_replication_slots = on`           | Standbys                                                                                                                     |
+| `hot_standby_feedback = on`             | Standbys                                                                                                                     |
+| `primary_slot_name`                     | Standbys. Patroni sets it when `use_slots` is on                                                                             |
+| `dbname` in `primary_conninfo`          | Standbys                                                                                                                     |
+| `synchronized_standby_slots` (optional) | Primary: never send a change to search servers before the standbys have it. A listed standby that is down stops live updates |
+
+Check it on a standby: `SELECT slot_name, synced, temporary FROM pg_replication_slots` should show each slot with `synced` true and `temporary` false. After a failover, the old primary comes back with its own copy of the slots, which blocks copying until they are dropped there. Patroni 4.1 leaves that to you:
+
+```sql
+SELECT pg_drop_replication_slot(slot_name) FROM pg_replication_slots
+WHERE pg_is_in_recovery() AND slot_type = 'logical' AND failover AND NOT synced AND NOT active;
+```
+
+MySQL and MariaDB give each server its own change log positions, so `serve` always reads the tables again after a failover there.
 
 **Opening an index from the file in your process:**
 
@@ -263,7 +289,7 @@ talonsearchd \
 | Method & Route                             | Purpose                                                                                                                                                                                                                                                                                                                        |
 | ------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | `GET /`                                    | Service name, version, and supported route list                                                                                                                                                                                                                                                                                |
-| `GET /health`                              | Version and loaded index list                                                                                                                                                                                                                                                                                                  |
+| `GET /health`                              | Version and loaded indexes; `stale` names any that may be behind their database                                                                                                                                                                                                                                                |
 | `GET /indexes`                             | Sorted list of index names                                                                                                                                                                                                                                                                                                     |
 | `POST /indexes/:name`                      | Create empty index or build from `jsonl_path` (`409` if exists; requires `--allow-local-import` for `jsonl_path`)                                                                                                                                                                                                              |
 | `DELETE /indexes/:name`                    | Unload and remove an index directory                                                                                                                                                                                                                                                                                           |

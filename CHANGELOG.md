@@ -13,6 +13,7 @@ All notable changes to TalonSearch are documented in this file.
 - `filterFields` in `talonsearch/handler`, to let callers filter on your own field names.
 - The database sync programs accept text primary keys, joined columns and stored columns, and empty an index when its table is truncated.
 - `scripts/install-local.sh` keeps any release a project has pinned.
+- `serve` keeps answering while its database is down or failing over, and continues when a primary returns. `GET /health` lists indexes that may be behind under `stale`. On PostgreSQL 17 and later, its replication slots can move to a standby.
 
 ### Changed
 

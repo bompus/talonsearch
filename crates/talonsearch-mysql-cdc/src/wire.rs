@@ -763,6 +763,18 @@ fn parse_enum_labels(column_type: &str) -> Option<Vec<String>> {
     (!labels.is_empty()).then_some(labels)
 }
 
+/// Identifies the server. Binlog positions mean nothing on any other one.
+pub fn server_identity(cfg: &MysqlReplConfig) -> io::Result<String> {
+    let mut conn = MysqlConn::connect(cfg)?;
+    // MariaDB has no server_uuid.
+    let (_, rows) = conn
+        .query_text("SELECT @@server_uuid")
+        .or_else(|_| conn.query_text("SELECT CONCAT('id-', @@server_id)"))?;
+    rows.into_iter().next().and_then(|r| r.into_iter().next().flatten()).ok_or_else(|| {
+        io::Error::new(io::ErrorKind::InvalidData, "the server did not say which one it is")
+    })
+}
+
 /// The server's current binlog position.
 pub fn current_position(cfg: &MysqlReplConfig) -> io::Result<BinlogCheckpoint> {
     MysqlConn::connect(cfg)?.show_master_status()
@@ -989,7 +1001,8 @@ fn run_replication_session(
     }
 }
 
-fn is_retryable_error(err: &io::Error) -> bool {
+/// `true` for errors that waiting may fix.
+pub fn is_retryable_error(err: &io::Error) -> bool {
     !matches!(
         err.kind(),
         io::ErrorKind::PermissionDenied | io::ErrorKind::InvalidInput | io::ErrorKind::InvalidData

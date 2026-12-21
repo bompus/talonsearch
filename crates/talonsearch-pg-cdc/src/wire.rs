@@ -52,6 +52,17 @@ pub struct PgReplConfig {
     pub reconnect_max_ms: u64,
     /// Maximum reconnect attempts (`None` = unlimited bounded backoff, `Some(0)` = fail immediately).
     pub max_reconnects: Option<u32>,
+    /// Stream only from this server state, as `server_identity` returned it. A different one ends the
+    /// session as a dropped connection does.
+    pub expect_server: Option<ServerIdentity>,
+}
+
+/// Which database cluster a server belongs to, and which timeline it is on. Every promotion of a
+/// standby starts a new timeline.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServerIdentity {
+    pub system: String,
+    pub timeline: u32,
 }
 
 enum PgTransport {
@@ -788,10 +799,14 @@ fn build_create_slot_sql(slot: &str, failover: bool) -> String {
 
 fn is_retryable_pg_sqlstate(code: &str) -> bool {
     code.starts_with("08")
-        || matches!(code, "57P01" | "57P02" | "57P03" | "57P04" | "53300" | "40001")
+        || matches!(
+            code,
+            "57P01" | "57P02" | "57P03" | "57P04" | "53300" | "40001" | "25006" | "55006"
+        )
 }
 
-fn is_retryable_stream_error(err: &io::Error) -> bool {
+/// `true` for errors that a server restart or failover causes and waiting can fix.
+pub fn is_retryable_stream_error(err: &io::Error) -> bool {
     if matches!(
         err.kind(),
         io::ErrorKind::UnexpectedEof
@@ -1095,6 +1110,63 @@ fn slot_position_of(row: Vec<Option<String>>) -> io::Result<u64> {
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))
 }
 
+/// Runs one command on a replication connection and returns its rows.
+fn walsender_rows(stream: &mut PgStream, sql: &str) -> io::Result<Vec<PgRow>> {
+    write_simple_query(stream, sql)?;
+    match wait_for_query_rows(stream)? {
+        (rows, None) => Ok(rows),
+        (_, Some((code, msg))) => Err(io::Error::other(format!("{sql} failed ({code}): {msg}"))),
+    }
+}
+
+fn identify(stream: &mut PgStream) -> io::Result<ServerIdentity> {
+    let standby = walsender_rows(stream, "SELECT pg_is_in_recovery()::text")?;
+    if standby.first().and_then(|r| r.first()?.as_deref()) == Some("true") {
+        return Err(io::Error::new(
+            io::ErrorKind::ConnectionAborted,
+            "this server is a standby; waiting for the primary",
+        ));
+    }
+    let rows = walsender_rows(stream, "IDENTIFY_SYSTEM")?;
+    let mut cols = rows.into_iter().next().unwrap_or_default().into_iter();
+    let system = cols.next().flatten();
+    let timeline = cols.next().flatten().and_then(|t| t.parse().ok());
+    match (system, timeline) {
+        (Some(system), Some(timeline)) => Ok(ServerIdentity { system, timeline }),
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "IDENTIFY_SYSTEM returned no system or timeline",
+        )),
+    }
+}
+
+/// Identifies the primary. A standby is an error that waiting can fix.
+pub fn server_identity(cfg: &PgReplConfig) -> io::Result<ServerIdentity> {
+    identify(&mut connect_pg(cfg, true)?)
+}
+
+/// Where the server's history left `timeline`, or `None` when it was never on it. Changes after
+/// that point on the old timeline do not exist on this server.
+pub fn timeline_end(
+    cfg: &PgReplConfig,
+    now: &ServerIdentity,
+    timeline: u32,
+) -> io::Result<Option<u64>> {
+    let mut stream = connect_pg(cfg, true)?;
+    let rows = walsender_rows(&mut stream, &format!("TIMELINE_HISTORY {}", now.timeline))?;
+    let text = rows.into_iter().next().and_then(|r| r.into_iter().nth(1)?).unwrap_or_default();
+    Ok(parse_timeline_end(&text, timeline))
+}
+
+/// Each line of a history file is a timeline, the position it ended at, and a reason.
+fn parse_timeline_end(history: &str, timeline: u32) -> Option<u64> {
+    history.lines().find_map(|l| {
+        let mut words = l.split_whitespace();
+        (words.next()?.parse::<u32>().ok()? == timeline).then_some(())?;
+        parse_lsn(words.next()?).ok()
+    })
+}
+
 /// How far the replication slot has been acknowledged, or `None` when there is no such slot.
 pub fn slot_position(cfg: &PgReplConfig) -> io::Result<Option<u64>> {
     validate_pg_ident(&cfg.slot, "slot")?;
@@ -1114,6 +1186,14 @@ fn run_replication_session(
     slot_seen: &mut Option<u64>,
 ) -> io::Result<()> {
     let mut stream = connect_pg(cfg, true)?;
+    if let Some(want) = &cfg.expect_server {
+        if identify(&mut stream)? != *want {
+            return Err(io::Error::new(
+                io::ErrorKind::ConnectionAborted,
+                "another server took over",
+            ));
+        }
+    }
     check_slot_kept(&mut stream, cfg, processor.last_lsn(), slot_seen)?;
 
     // 1. Optionally create logical replication slot (keeping exported snapshot alive for exact backfill).
@@ -1275,6 +1355,14 @@ fn run_replication_session(
 mod tests {
     use super::*;
     use std::path::Path;
+
+    #[test]
+    fn a_history_file_tells_where_a_timeline_ended() {
+        let h = "1\t0/3000148\tno recovery target specified\n\n2\t1/A0\tbefore 2026-12-21\n";
+        assert_eq!(parse_timeline_end(h, 1), Some(0x300_0148));
+        assert_eq!(parse_timeline_end(h, 2), Some(0x1_0000_00A0));
+        assert_eq!(parse_timeline_end(h, 3), None);
+    }
 
     #[test]
     fn wire_encoding_scram_csv_and_ident_validation() {

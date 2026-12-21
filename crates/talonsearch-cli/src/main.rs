@@ -15,12 +15,13 @@ use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 use std::thread;
 use talonsearch_core::{
     default_threads, DocInput, DocMapper, Mapped, ParsedSearchRequest, SyncReport, TalonEngine,
 };
-use talonsearchd::ServerOptions;
+use talonsearchd::{ManagedIndex, ServerOptions};
 
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
@@ -428,7 +429,7 @@ fn cmd_search(args: &Args, cfg: &Config, words: &[String]) -> io::Result<()> {
 
 fn cmd_serve(cfg: &Config) -> io::Result<()> {
     fs::create_dir_all(&cfg.data_dir)?;
-    let mut managed: Vec<(String, Arc<TalonEngine>)> = Vec::new();
+    let mut managed: Vec<ManagedIndex> = Vec::new();
     let mut live: BTreeMap<String, Vec<LiveIndex>> = BTreeMap::new();
     let mut polled = Vec::new();
     for idx in &cfg.indexes {
@@ -438,8 +439,13 @@ fn cmd_serve(cfg: &Config) -> io::Result<()> {
             continue;
         };
         let eng = Arc::new(eng);
-        managed.push((idx.name.clone(), Arc::clone(&eng)));
-        let item = LiveIndex { name: idx.name.clone(), source: src.clone(), engine: eng };
+        let stale = Arc::new(AtomicBool::new(true));
+        managed.push(ManagedIndex {
+            name: idx.name.clone(),
+            engine: Arc::clone(&eng),
+            stale: Arc::clone(&stale),
+        });
+        let item = LiveIndex { name: idx.name.clone(), source: src.clone(), engine: eng, stale };
         match (db::group_key(src).map_err(|e| at(idx, &e))?, src.mode()?) {
             (Some(key), _) => live.entry(key).or_default().push(item),
             (None, Mode::Poll(every)) => {
@@ -454,22 +460,23 @@ fn cmd_serve(cfg: &Config) -> io::Result<()> {
     // quietly. A supervisor can then restart it.
     let (stop, stopped) = mpsc::channel::<io::Error>();
     for (key, group) in live {
-        let db = Database::connect_info(&group[0].source.resolved_url()?)?;
+        let url = group[0].source.resolved_url()?;
         let dir = cfg.data_dir.clone();
         let stop = stop.clone();
         thread::spawn(move || {
             let names: Vec<String> = group.iter().map(|l| l.name.clone()).collect();
             let names = names.join(", ");
-            let res = db::follow(db, &key, &group, &dir, || {
+            let e = db::keep_following(&url, &key, &group, &dir, || {
                 eprintln!("talonsearch: following changes for {names}");
             });
-            let e = res.err().unwrap_or_else(|| io::Error::other("the change stream ended"));
             let _ = stop.send(io::Error::new(e.kind(), format!("live sync for {names}: {e}")));
         });
     }
     for (item, db, every) in polled {
         thread::spawn(move || loop {
-            match db::sync_index(&db, &item.source, &item.engine, false) {
+            let res = db::sync_index(&db, &item.source, &item.engine, false);
+            item.stale.store(res.is_err(), Ordering::Relaxed);
+            match res {
                 Ok(r) if r.written + r.deleted > 0 => eprintln!(
                     "talonsearch: `{}` synced: {} written, {} unchanged, {} deleted",
                     item.name, r.written, r.unchanged, r.deleted
