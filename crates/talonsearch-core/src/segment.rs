@@ -6,7 +6,9 @@ use crate::codec::{
 use crate::dict::{build_dicts, InfixDict, TermDict, TermMeta};
 use crate::doc::{deserialize_null_default, DocInput, FilterSpec};
 use crate::schema::IndexSchema;
-use memmap2::{Advice, Mmap};
+#[cfg(unix)]
+use memmap2::Advice;
+use memmap2::Mmap;
 use parking_lot::Mutex;
 use rayon::prelude::*;
 use roaring::RoaringBitmap;
@@ -1961,10 +1963,13 @@ impl MmapSegment {
                 Mmap::map(&File::open(index_dir.join("docids.bin"))?)?,
             )
         };
-        let _ = postings_mmap.advise(Advice::Random);
-        let _ = positions_mmap.advise(Advice::Random);
-        let _ = docstore_mmap.advise(Advice::Random);
-        let _ = docids_mmap.advise(Advice::Random);
+        #[cfg(unix)]
+        {
+            let _ = postings_mmap.advise(Advice::Random);
+            let _ = positions_mmap.advise(Advice::Random);
+            let _ = docstore_mmap.advise(Advice::Random);
+            let _ = docids_mmap.advise(Advice::Random);
+        }
 
         if docids_mmap.len() < DOCID_FILE_HDR
             || u32::from_le_bytes(docids_mmap[0..4].try_into().unwrap()) != DOCID_MAGIC
