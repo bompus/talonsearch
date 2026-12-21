@@ -261,7 +261,7 @@ function databaseSuite(label: string, start: (dir: string) => Promise<Sql>, stop
 
       // Changes made while the server is down are applied when it returns.
       serve?.kill("SIGTERM");
-      await until("serve to stop", async () => serve?.exitCode !== null || serve?.signalCode);
+      await until("serve to stop", async () => serve?.exitCode !== null || serve.signalCode);
       db.exec(`INSERT INTO products (id, name) VALUES ('${uuid(5)}', 'Offline Ladle')`);
       db.exec(`DELETE FROM products WHERE id = '${uuid(4)}'`);
       await startServe();

@@ -139,6 +139,43 @@ final class TalonNativeIndex
     }
 
     /**
+     * Opens an index described in `talonsearch.json`, creating it if absent. Use `$readOnly` when a
+     * server or another process writes to it.
+     */
+    public static function fromConfig(
+        string $name,
+        string $config = 'talonsearch.json',
+        bool $readOnly = false,
+        ?string $libPath = null,
+    ): self {
+        $raw = is_file($config) ? file_get_contents($config) : false;
+        if ($raw === false) {
+            throw new RuntimeException("Cannot read {$config}");
+        }
+        $data = json_decode($raw, true, 512, JSON_THROW_ON_ERROR);
+        $schema = $data['indexes'][$name] ?? null;
+        if (!is_array($schema)) {
+            $known = implode(', ', array_keys($data['indexes'] ?? []));
+            throw new InvalidArgumentException("No index '{$name}' in {$config}; it has " . ($known === '' ? 'none' : $known));
+        }
+        $dataDir = (string) ($data['data_dir'] ?? 'talonsearch-data');
+        if (str_starts_with($dataDir, '$')) {
+            $variable = trim($dataDir, '${}');
+            $dataDir = (string) getenv($variable);
+            if ($dataDir === '') {
+                throw new RuntimeException("Environment variable {$variable} is not set");
+            }
+        }
+        $absolute = preg_match('#^(/|\\\\|[A-Za-z]:)#', $dataDir) === 1;
+        $dir = ($absolute ? $dataDir : dirname($config) . '/' . $dataDir) . '/' . $name;
+        if ($readOnly) {
+            return self::openReadOnlyLive($dir, $libPath);
+        }
+        unset($schema['source']);
+        return self::openOrCreate($dir, $schema, $libPath);
+    }
+
+    /**
      * @param array<string, mixed>|null $schema
      */
     public static function buildAndOpen(

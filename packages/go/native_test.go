@@ -3,6 +3,7 @@
 package talonsearch
 
 import (
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -107,4 +108,32 @@ func TestNativeMappedDocuments(t *testing.T) {
 		upsert: idx.Upsert, update: idx.Update, updateMany: idx.UpdateMany, sync: idx.Sync,
 		getInto: idx.GetInto, search: idx.Search, delete: idx.Delete,
 	})
+}
+
+func TestOpenFromConfig(t *testing.T) {
+	config := filepath.Join(t.TempDir(), "talonsearch.json")
+	raw := `{"data_dir": "data", "indexes": {"products": {"fields": {"title": "name"}, "stored": ["price"], "source": {"url": "$X", "table": "t"}}}}`
+	if err := os.WriteFile(config, []byte(raw), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	idx, err := OpenFromConfig("products", config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer idx.Close()
+	if _, err := idx.Upsert(map[string]any{"id": 1, "name": "Mug", "price": 3}); err != nil {
+		t.Fatal(err)
+	}
+	reader, err := OpenReadOnlyFromConfig("products", config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+	var got struct {
+		Name  string `json:"name"`
+		Price int    `json:"price"`
+	}
+	if ok, err := reader.GetInto(1, &got); !ok || err != nil || got.Name != "Mug" || got.Price != 3 {
+		t.Fatalf("got %+v ok=%v err=%v", got, ok, err)
+	}
 }

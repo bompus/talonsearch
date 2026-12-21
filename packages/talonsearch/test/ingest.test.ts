@@ -150,6 +150,22 @@ describe("mapped documents, update and sync", () => {
     await exercise(idx);
   });
 
+  test("opens an index from talonsearch.json", () => {
+    const config = path.join(tmpDir, "talonsearch.json");
+    fs.writeFileSync(
+      config,
+      '{"data_dir": "embedded", "indexes": {"products": {"fields": {"title": "name"}, "stored": ["price"], "source": {"url": "$X", "table": "t"}}}}',
+    );
+    using idx = TalonNativeIndex.fromConfig<{ id: number; name: string; price: number }>(
+      "products",
+      { config },
+    );
+    idx.upsert({ id: 1, name: "Mug", price: 3 });
+    using reader = TalonNativeIndex.fromConfig("products", { config, readOnly: true });
+    expect(reader.getDoc(1)).toMatchObject({ name: "Mug", price: 3 });
+    expect(() => TalonNativeIndex.fromConfig("nope", { config })).toThrow("it has products");
+  });
+
   test("async iterables stream over HTTP", async () => {
     await http.createIndex("stream");
     async function* rows() {

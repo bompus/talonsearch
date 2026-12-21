@@ -303,6 +303,15 @@ try {
             exerciseMapped(fn(string $m, mixed ...$a): mixed => $products->{$m}(...$a), 'FFI');
             $products->close();
 
+            $config = $tmpDir . '/talonsearch.json';
+            file_put_contents($config, '{"data_dir": "data", "indexes": {"products": {"fields": {"title": "name"}, "stored": ["price"], "source": {"url": "$X", "table": "t"}}}}');
+            $fromConfig = TalonNativeIndex::fromConfig('products', $config);
+            $fromConfig->upsert(['id' => 1, 'name' => 'Mug', 'price' => 3]);
+            $reader = TalonNativeIndex::fromConfig('products', $config, true);
+            assertTrue(($reader->getDoc(1)['price'] ?? null) === 3, 'fromConfig');
+            $reader->close();
+            $fromConfig->close();
+
             $emb->close();
             $emb->close(); // idempotent double-close
         } finally {

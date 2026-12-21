@@ -79,6 +79,21 @@ class TalonPythonClientTest(unittest.TestCase):
         self.assertEqual(idx.delete("p-2"), 1)
         self.assertEqual(idx.get_docs(["p-2", MUG["uuid"]]), [None, MUG])
 
+    def test_from_config(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="talon_py_cfg_") as tmp:
+            config = Path(tmp) / "talonsearch.json"
+            config.write_text(
+                '{"data_dir": "data", "indexes": {"products": {"fields": {"title": "name"}, "stored": ["price"], "source": {"url": "$X", "table": "t"}}}}'
+            )
+            with TalonNativeIndex.from_config("products", config=config) as idx:
+                idx.upsert({"id": 1, "name": "Mug", "price": 3})
+                with TalonNativeIndex.from_config(
+                    "products", config=config, read_only=True
+                ) as reader:
+                    self.assertEqual(reader.get_doc(1)["price"], 3)
+            with self.assertRaisesRegex(KeyError, "it has products"):
+                TalonNativeIndex.from_config("nope", config=config)
+
     def test_mapped_native(self) -> None:
         with (
             tempfile.TemporaryDirectory(prefix="talon_py_map_") as tmp,

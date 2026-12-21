@@ -10,6 +10,7 @@ import {
   type NativeBackend,
   type NativeBuildInfo,
 } from "./native-core.ts";
+import { readIndexConfig } from "./config.ts";
 import type { DocId, DocInput, IndexSchema } from "./types.ts";
 
 export type { NativeBuildInfo } from "./native-core.ts";
@@ -402,6 +403,20 @@ export class TalonNativeIndex<
       `talon_open_or_create(${indexDir})`,
       (b) => b.openOrCreate(indexDir, schemaJson),
     );
+  }
+
+  /**
+   * Opens an index described in `talonsearch.json`, creating it if absent. Use `readOnly` when a
+   * server or another process writes to it.
+   */
+  static fromConfig<D extends object = DocInput, Id extends DocId = number>(
+    name: string,
+    opts?: { config?: string; readOnly?: boolean; libPath?: string },
+  ): TalonNativeIndex<D, Id> {
+    const { dir, schema } = readIndexConfig(name, opts?.config);
+    return opts?.readOnly
+      ? TalonNativeIndex.openReadOnlyLive<D, Id>(dir, opts)
+      : TalonNativeIndex.openOrCreate<D, Id>(dir, { schema, libPath: opts?.libPath });
   }
 
   static buildAndOpen<D extends object = DocInput, Id extends DocId = number>(

@@ -198,6 +198,32 @@ class TalonNativeIndex:
         return cls._from_handle(lib, h, f"open_or_create({index_dir!r})")
 
     @classmethod
+    def from_config(
+        cls,
+        name: str,
+        *,
+        config: str | os.PathLike[str] = "talonsearch.json",
+        read_only: bool = False,
+        lib_path: str | None = None,
+    ) -> TalonNativeIndex:
+        """Open an index described in ``talonsearch.json``, creating it if absent.
+
+        Use ``read_only`` when a server or another process writes to it.
+        """
+        data = json.loads(Path(config).read_text(encoding="utf-8"))
+        indexes = data.get("indexes") or {}
+        if name not in indexes:
+            raise KeyError(f"no index {name!r} in {config}; it has {', '.join(indexes) or 'none'}")
+        data_dir = data.get("data_dir") or "talonsearch-data"
+        if data_dir.startswith("$"):
+            data_dir = os.environ[data_dir.strip("${}")]
+        index_dir = Path(config).parent / data_dir / name
+        if read_only:
+            return cls.open_read_only_live(index_dir, lib_path=lib_path)
+        schema = {k: v for k, v in indexes[name].items() if k != "source"}
+        return cls.open_or_create(index_dir, schema=schema, lib_path=lib_path)
+
+    @classmethod
     def build_and_open(
         cls,
         jsonl_path: str | os.PathLike[str],
