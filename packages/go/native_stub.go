@@ -1,0 +1,26 @@
+//go:build !cgo
+
+package talonsearch
+
+import "errors"
+
+var errNativeRequiresCGO = errors.New(
+	"talonsearch.NativeIndex requires CGO_ENABLED=1 (or use NewClient with WithUnixSocket for zero-CGO builds)",
+)
+
+// NativeOptions configures loading libtalonsearch_ffi and optional schema/threads.
+type NativeOptions struct {
+	LibPath string
+	Schema  *Schema
+	Threads int
+}
+
+// NativeIndex stub compiled when CGO_ENABLED=0 so pure-Go HTTP/UDS builds require no C toolchain.
+type NativeIndex struct{}
+
+func CreateEmptyNative(string, *NativeOptions) (*NativeIndex, error)         { return nil, errNativeRequiresCGO }
+func OpenOrCreateNative(string, *NativeOptions) (*NativeIndex, error)        { return nil, errNativeRequiresCGO }
+func BuildAndOpenNative(string, string, *NativeOptions) (*NativeIndex, error) { return nil, errNativeRequiresCGO }
+func OpenNative(string, *NativeOptions) (*NativeIndex, error)                { return nil, errNativeRequiresCGO }
+func OpenReadOnlyLive(string, *NativeOptions) (*NativeIndex, error)          { return nil, errNativeRequiresCGO }
+func (*NativeIndex) Close()                                                  {}

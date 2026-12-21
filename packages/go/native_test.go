@@ -1,0 +1,98 @@
+//go:build cgo
+
+package talonsearch
+
+import (
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func TestNativeIndexAndLiveShmSync(t *testing.T) {
+	idxDir := filepath.Join(t.TempDir(), "articles")
+	minInfix := uint8(2)
+	writer, err := OpenOrCreateNative(idxDir, &NativeOptions{
+		Schema: &Schema{
+			Stemmer:     "english",
+			MinInfixLen: &minInfix,
+			Synonyms:    [][]string{{"writeup", "disciplinary"}},
+		},
+	})
+	if err != nil {
+		t.Fatalf("OpenOrCreateNative failed: %v", err)
+	}
+	defer writer.Close()
+
+	// Single-writer OS lock refuses second writable handle
+	if _, err := OpenNative(idxDir, nil); err == nil {
+		t.Fatal("expected writer.lock to reject second writable handle")
+	}
+
+	// Zero-IPC live reader synced via state.shm
+	live, err := OpenReadOnlyLive(idxDir, nil)
+	if err != nil {
+		t.Fatalf("OpenReadOnlyLive failed: %v", err)
+	}
+	defer live.Close()
+
+	n, err := writer.UpsertBatch([]Doc{
+		{ID: 1, TenantID: 7, Category: "law", Status: "active", Year: 2026, Code: "LAW-001", Title: "Paid Family Leave", Body: "Registered nurses qualify for paid family leave."},
+		{ID: 2, TenantID: 7, Category: "form", Status: "active", Year: 2025, Code: "MCQUEEN-02", Title: "Disciplinary Warning Form", Body: "Formal coaching and disciplinary documentation."},
+	})
+	if err != nil || n != 2 {
+		t.Fatalf("UpsertBatch got n=%d err=%v", n, err)
+	}
+
+	tenant7 := uint32(7)
+	tenant99 := uint32(99)
+	fast, err := live.Search("family | leave", &SearchOptions{
+		Limit:          10,
+		Filter:         &FilterSpec{TenantID: &tenant7, Status: "active"},
+		NeedExactTotal: true,
+	})
+	if err != nil || len(fast.Hits) != 1 || fast.Hits[0].ID != 1 || fast.TotalHits != 1 {
+		t.Fatalf("fast Search unexpected: %+v err=%v", fast, err)
+	}
+
+	// Multi-tenant isolation on fast path
+	other, err := live.Search("family | leave", &SearchOptions{
+		Limit:          10,
+		Filter:         &FilterSpec{TenantID: &tenant99, Status: "active"},
+		NeedExactTotal: true,
+	})
+	if err != nil || other.TotalHits != 0 || len(other.Hits) != 0 {
+		t.Fatalf("expected 0 hits for tenant 99, got %+v err=%v", other, err)
+	}
+
+	// Compact + verify state.shm swap with highlight_body & include_docs
+	if _, err := writer.Compact(1); err != nil {
+		t.Fatalf("Compact failed: %v", err)
+	}
+	after, err := live.Search(`"paid family leave"`, &SearchOptions{
+		HighlightBody: true,
+		IncludeDocs:   true,
+	})
+	if err != nil || len(after.Hits) != 1 || after.Hits[0].ID != 1 || !strings.Contains(after.Hits[0].Snippet, "<mark>") || after.Hits[0].Doc == nil || after.Hits[0].Doc.Code != "LAW-001" {
+		t.Fatalf("post-compact live Search unexpected: %+v err=%v", after, err)
+	}
+
+	if _, err := writer.DeleteBatch([]uint64{2}); err != nil {
+		t.Fatalf("DeleteBatch failed: %v", err)
+	}
+	doc2, err := live.GetDoc(2)
+	if err != nil || doc2 != nil {
+		t.Fatalf("expected nil after delete, got %+v err=%v", doc2, err)
+	}
+	docs, err := live.GetDocs([]uint64{1, 2})
+	if err != nil || len(docs) != 2 || docs[0] == nil || docs[1] != nil {
+		t.Fatalf("GetDocs unexpected: %+v err=%v", docs, err)
+	}
+	ms, err := live.MultiSearch([]MultiSearchItem{{Q: "family", SearchOptions: SearchOptions{IncludeDocs: true}}})
+	if err != nil || len(ms.Results) != 1 || len(ms.Results[0].Hits) != 1 {
+		t.Fatalf("MultiSearch unexpected: %+v err=%v", ms, err)
+	}
+
+	// Idempotent double-close
+	live.Close()
+	live.Close()
+}

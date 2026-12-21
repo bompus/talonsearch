@@ -9,7 +9,7 @@
 - **Other zero-dependency language clients** (all reusing `libtalonsearch_ffi` C-ABI and/or `talonsearchd` HTTP/UDS):
   - `packages/php` (`TalonSearch\TalonHttpClient` over `ext-curl` TCP/UDS + `TalonSearch\TalonNativeIndex` over `ext-ffi` with `openReadOnlyLive` `state.shm` sync).
   - `packages/python` (`talonsearch.TalonHttpClient` over stdlib TCP/UDS + `talonsearch.TalonNativeIndex` over `ctypes` with `open_read_only_live` `state.shm` sync).
-  - `packages/go` (`github.com/bompus/talonsearch/packages/go`, pure-Go zero-CGO `net/http` client supporting TCP and `WithUnixSocket`).
+  - `packages/go` (`github.com/bompus/talonsearch/packages/go`, zero-dep pure-Go `net/http` TCP/`WithUnixSocket` client + runtime-`dlopen` `NativeIndex` `OpenReadOnlyLive` `state.shm` reader).
 
 ## Fixed Document Schema (`DocInput`)
 Every document uses these 8 fields (`id` required `u64`; all other fields optional and accept `null`):

@@ -1,6 +1,9 @@
 # TalonSearch for Go (`github.com/bompus/talonsearch/packages/go`)
 
-Zero-dependency pure-Go (zero-CGO) HTTP/1.1 client for `talonsearchd` over TCP or Unix domain sockets.
+Zero-dependency Go 1.22+ client with two transports:
+
+- **`Client`** (pure Go, `CGO_ENABLED=0` compatible) — persistent keep-alive HTTP/1.1 client over TCP or Unix domain sockets (`WithUnixSocket`).
+- **`NativeIndex`** (zero external deps, runtime `dlopen`/`LoadLibraryA` when `CGO_ENABLED=1`) — in-process search and zero-IPC `OpenReadOnlyLive` (`state.shm`) reader calling `libtalonsearch_ffi` directly via preallocated zero-JSON buffers (`talon_search_fast`) with zero link-time `CGO_LDFLAGS`.
 
 ## Quick start
 
@@ -14,24 +17,24 @@ import (
 )
 
 func main() {
-	// TCP or Unix socket (talonsearch.NewClient("", talonsearch.WithUnixSocket("/tmp/talonsearch.sock")))
-	client := talonsearch.NewClient("http://127.0.0.1:7700")
-	defer client.Close()
+	// Option A: Zero-IPC live reader synced via state.shm (requires CGO_ENABLED=1 + libtalonsearch_ffi)
+	live, err := talonsearch.OpenReadOnlyLive("./data/articles", nil)
+	if err == nil {
+		defer live.Close()
+		tenant7 := uint32(7)
+		res, _ := live.Search("family | leave", &talonsearch.SearchOptions{
+			Limit:  20,
+			Filter: &talonsearch.FilterSpec{TenantID: &tenant7, Status: "active"},
+		})
+		fmt.Println(len(res.Hits), res.TotalHits)
+	}
 
-	ctx := context.Background()
-	_, _ = client.CreateIndex(ctx, "articles", nil)
-	_, _ = client.Upsert(ctx, "articles", []talonsearch.Doc{
-		{ID: 1, TenantID: 7, Status: "active", Year: 2026, Title: "Paid Family Leave", Body: "..."},
-	})
-	tenant7 := uint32(7)
-	res, err := client.Search(ctx, "articles", `"paid family leave"`, &talonsearch.SearchOptions{
-		Limit:         20,
-		Filter:        &talonsearch.FilterSpec{TenantID: &tenant7, Status: "active"},
+	// Option B: Pure-Go zero-CGO HTTP/1.1 or Unix socket client
+	client := talonsearch.NewClient("", talonsearch.WithUnixSocket("/tmp/talonsearch.sock"))
+	defer client.Close()
+	res, _ := client.Search(context.Background(), "articles", `"paid family leave"`, &talonsearch.SearchOptions{
 		HighlightBody: true,
 	})
-	if err != nil {
-		panic(err)
-	}
 	fmt.Println(len(res.Hits), res.TotalHits)
 }
 ```

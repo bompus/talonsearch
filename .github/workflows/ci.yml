@@ -106,7 +106,9 @@ jobs:
         run: |
           python3 --version
           python3 -m unittest discover -s packages/python/tests -v
-      - name: Test Go client (TCP + Unix socket)
+      - name: Test Go client (TCP + Unix socket + native FFI + zero-CGO build)
         run: |
           go version
-          cd packages/go && go test -v -race ./...
+          cd packages/go
+          go test -v -race ./...
+          CGO_ENABLED=0 go build ./...
