@@ -1,7 +1,7 @@
-// Release gate:
-// 1. Verifies crates/ and packages/ git tree hashes match bench/results/benchmarked.json.
-// 2. Verifies README.md headline benchmark numbers match bench/results/latest.json (zero stale claims).
-// Usage: node bench/check-benchmarked.mjs [--record]
+// Release & docs gate:
+// 1. Verifies README.md, docs/benchmarks.md, and docs/scaling-*.svg match bench/results/*.json.
+// 2. Unless `--docs` is passed, verifies crates/ and packages/ git tree hashes match bench/results/benchmarked.json.
+// Usage: bun bench/check-benchmarked.mjs [--docs | --record]
 import { execFileSync } from "node:child_process";
 import { readFileSync, writeFileSync } from "node:fs";
 
@@ -18,8 +18,6 @@ function gitTree(dir) {
   return execFileSync("git", ["rev-parse", `HEAD:${dir}`], { encoding: "utf8", cwd: root }).trim();
 }
 
-const cratesTree = gitTree("crates");
-const packagesTree = gitTree("packages");
 const latest = JSON.parse(readFileSync(latestFile, "utf8"));
 const shootout = JSON.parse(
   readFileSync(new URL("./results/shootout-200k.json", import.meta.url), "utf8"),
@@ -28,9 +26,12 @@ const scaling = JSON.parse(
   readFileSync(new URL("./results/scaling-10m.json", import.meta.url), "utf8"),
 );
 
-// Verify README.md contains the exact headline figures from latest.json, shootout-200k.json, and scaling-10m.json
-function checkReadmeNumbers() {
+function checkDocsAndCharts() {
   const readme = readFileSync(new URL("../README.md", import.meta.url), "utf8");
+  const benchDoc = readFileSync(new URL("../docs/benchmarks.md", import.meta.url), "utf8");
+  const scalingDark = readFileSync(new URL("../docs/scaling-dark.svg", import.meta.url), "utf8");
+  const scalingLight = readFileSync(new URL("../docs/scaling-light.svg", import.meta.url), "utf8");
+
   const expectedDisk = `${Number(latest.diskMB).toFixed(2)} MB`;
   const expectedBuild = `${Number(latest.buildSec).toFixed(2)} s`;
   const talon = shootout.engines.find(
@@ -46,8 +47,10 @@ function checkReadmeNumbers() {
     minimumFractionDigits: 1,
     maximumFractionDigits: 1,
   })} MiB`;
+  const expected10mDiskGb = `${(Number(tenM.diskMB) / 1024).toFixed(2)} GB`;
+  const expected10mSubtitle = `10M docs in ${expected10mBuild}, ${expected10mDiskGb} disk, ${Number(tenM.daemonRssMB).toFixed(0)} MB daemon RAM`;
 
-  const required = [
+  const requiredReadme = [
     expectedDisk,
     expectedBuild,
     expectedShootoutDisk,
@@ -57,15 +60,43 @@ function checkReadmeNumbers() {
     expected10mRss,
     expected10mDiskMiB,
   ];
-  const missing = required.filter((s) => !readme.includes(s));
-  if (missing.length > 0) {
-    console.error(`README.md headline/scaling figures drifted; missing: ${missing.join(", ")}`);
+  const missingReadme = requiredReadme.filter((s) => !readme.includes(s));
+  if (missingReadme.length > 0) {
+    console.error(
+      `README.md headline/scaling figures drifted; missing: ${missingReadme.join(", ")}`,
+    );
     process.exit(1);
+  }
+
+  const requiredBenchDoc = [expectedDisk, expectedBuild, expected10mDiskMiB, expected10mRss];
+  const missingBenchDoc = requiredBenchDoc.filter((s) => !benchDoc.includes(s));
+  if (missingBenchDoc.length > 0) {
+    console.error(`docs/benchmarks.md figures drifted; missing: ${missingBenchDoc.join(", ")}`);
+    process.exit(1);
+  }
+
+  for (const [name, svg] of [
+    ["docs/scaling-dark.svg", scalingDark],
+    ["docs/scaling-light.svg", scalingLight],
+  ]) {
+    if (!svg?.includes(expected10mSubtitle)) {
+      console.error(`${name} subtitle drifted; expected "${expected10mSubtitle}"`);
+      process.exit(1);
+    }
   }
 }
 
+checkDocsAndCharts();
+
+if (process.argv.includes("--docs")) {
+  console.log(`benchmark docs and SVG charts verified for v${version}`);
+  process.exit(0);
+}
+
+const cratesTree = gitTree("crates");
+const packagesTree = gitTree("packages");
+
 if (process.argv.includes("--record")) {
-  checkReadmeNumbers();
   writeFileSync(
     benchFile,
     `${JSON.stringify(
@@ -78,7 +109,6 @@ if (process.argv.includes("--record")) {
     `recorded benchmark gate for v${version} (${cratesTree.slice(0, 8)} / ${packagesTree.slice(0, 8)})`,
   );
 } else {
-  checkReadmeNumbers();
   const recorded = JSON.parse(readFileSync(benchFile, "utf8"));
   if (
     recorded.version !== version ||

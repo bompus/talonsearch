@@ -1,12 +1,14 @@
 // Self-contained reproducible benchmark for TalonSearch (`bun run bench:quick` or `--docs 200000`).
-// Generates a deterministic synthetic corpus, builds an index, measures disk/build/latency across
-// Native FFI (embedded), Hybrid read_only_live, and HTTP/UDS daemon, and writes bench/results/latest.json.
+// Generates the deterministic Protocol v2 corpus (127.17 MB at 200,000 docs, seed 20261220),
+// builds an index, measures disk/build/latency across Native FFI (embedded), Hybrid read_only_live,
+// and HTTP/UDS daemon, and writes bench/results/latest.json.
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { TalonHttpClient } from "../packages/talonsearch/src/http.ts";
-import { TalonNativeIndex } from "../packages/talonsearch/src/native.ts";
+import { TalonNativeIndex } from "../packages/talonsearch/src/native-bun.ts";
+import { generateProtocolV2Corpus } from "./corpus.ts";
 
 const REPO_ROOT = path.resolve(import.meta.dir, "..");
 const DAEMON_BIN = path.join(REPO_ROOT, "target/release/talonsearchd");
@@ -35,7 +37,7 @@ function dirSizeBytes(dir: string): number {
   return total;
 }
 
-function measureP50Ms(fn: () => void, warmups = 20, runs = 200): number {
+function measureP50Ms(fn: () => void, warmups = 200, runs = 400): number {
   for (let i = 0; i < warmups; i++) {
     fn();
   }
@@ -51,8 +53,8 @@ function measureP50Ms(fn: () => void, warmups = 20, runs = 200): number {
 
 async function measureAsyncP50Ms(
   fn: () => Promise<unknown>,
-  warmups = 10,
-  runs = 100,
+  warmups = 40,
+  runs = 200,
 ): Promise<number> {
   for (let i = 0; i < warmups; i++) {
     await fn();
@@ -67,237 +69,14 @@ async function measureAsyncP50Ms(
   return Number((times[Math.floor(times.length / 2)] ?? 0).toFixed(4));
 }
 
-function mulberry32(seed: number): () => number {
-  let a = seed >>> 0;
-  return () => {
-    a = (a + 0x6d2b79f5) >>> 0;
-    let t = Math.imul(a ^ (a >>> 15), 1 | a);
-    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
-    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
-  };
-}
-
-function buildVocab(): string[] {
-  const roots = [
-    "compliance",
-    "workplace",
-    "schedule",
-    "overtime",
-    "reimbursement",
-    "benefit",
-    "payroll",
-    "contractor",
-    "credential",
-    "licensure",
-    "training",
-    "competency",
-    "clinical",
-    "nursing",
-    "pharmacy",
-    "logistics",
-    "warehouse",
-    "dispatch",
-    "inventory",
-    "procurement",
-    "invoice",
-    "contract",
-    "amendment",
-    "addendum",
-    "arbitration",
-    "mediation",
-    "grievance",
-    "handbook",
-    "onboarding",
-    "offboarding",
-    "orientation",
-    "probation",
-    "evaluation",
-    "performance",
-    "promotion",
-    "transfer",
-    "relocation",
-    "sabbatical",
-    "bereavement",
-    "parental",
-    "medical",
-    "disability",
-    "accommodation",
-    "ergonomic",
-    "safety",
-    "incident",
-    "reporting",
-    "whistleblower",
-    "confidentiality",
-    "privacy",
-    "security",
-    "encryption",
-    "retention",
-    "archival",
-    "audit",
-    "inspection",
-    "certification",
-    "accreditation",
-    "protocol",
-    "guideline",
-    "procedure",
-    "directive",
-    "bulletin",
-    "memorandum",
-    "resolution",
-    "statute",
-    "ordinance",
-    "regulation",
-    "jurisdiction",
-    "municipality",
-    "district",
-    "regional",
-    "national",
-    "federal",
-    "statutory",
-    "mandated",
-    "voluntary",
-    "discretionary",
-    "proportional",
-    "accrual",
-    "carryover",
-    "payout",
-    "deduction",
-    "withholding",
-    "exemption",
-    "classification",
-    "nonexempt",
-    "salaried",
-    "hourly",
-    "differential",
-    "stipend",
-    "commission",
-    "bonus",
-    "equity",
-    "vesting",
-    "retirement",
-    "pension",
-    "annuity",
-    "coverage",
-    "deductible",
-    "copayment",
-    "enrollment",
-    "eligibility",
-    "dependent",
-    "beneficiary",
-    "provider",
-    "network",
-    "referral",
-    "authorization",
-    "telemetry",
-    "diagnostics",
-    "analytics",
-    "forecasting",
-    "budgeting",
-    "allocation",
-    "reconciliation",
-    "settlement",
-    "disbursement",
-    "escrow",
-    "collateral",
-    "indemnity",
-    "liability",
-    "warranty",
-  ];
-  const suffixes = ["", "s", "ed", "ing", "al", "ion", "ive", "able", "ment", "ness"];
-  const vocab: string[] = [];
-  for (const r of roots) {
-    for (const s of suffixes) {
-      vocab.push(r + s);
-    }
-  }
-  return vocab;
-}
-
-async function generateCorpus(jsonlPath: string, count: number): Promise<void> {
-  const rng = mulberry32(20261220);
-  const vocab = buildVocab();
-  const vLen = vocab.length;
-  const categories = ["policy", "handbook", "job", "law", "form", "guide", "memo"];
-  const statuses = ["active", "active", "active", "archived", "draft"];
-  const states = [
-    "California",
-    "Oregon",
-    "Texas",
-    "Colorado",
-    "Washington",
-    "New York",
-    "Illinois",
-    "Massachusetts",
-    "Virginia",
-    "Arizona",
-    "Georgia",
-    "Minnesota",
-  ];
-  const surnames = [
-    "Anderson",
-    "Martinez",
-    "Thompson",
-    "Hernandez",
-    "Robinson",
-    "Patel",
-    "Kowalski",
-    "Nakamura",
-    "OConnor",
-    "Alvarez",
-    "Lindqvist",
-    "McAllister",
-  ];
-  const ws = fs.createWriteStream(jsonlPath);
-  const pickWord = (): string => {
-    // Power-law skew (Zipf-like) across vocabulary
-    const u = rng();
-    const idx = Math.min(vLen - 1, Math.floor(u * u * vLen));
-    return vocab[idx] ?? "policy";
-  };
-
-  for (let i = 1; i <= count; i++) {
-    const cat = categories[i % categories.length] ?? "policy";
-    const status = statuses[i % statuses.length] ?? "active";
-    const st = states[Math.floor(rng() * states.length)] ?? "Oregon";
-    const owner = surnames[Math.floor(rng() * surnames.length)] ?? "Anderson";
-    const hasQueen = i % 400 === 0;
-    const hasSubpoena = i % 500 === 0;
-    const hasPhrase = i % 200 === 0;
-    const hasNurse = i % 5 === 0;
-    const wordCount = 45 + Math.floor(rng() * 55);
-    const words: string[] = [];
-    for (let w = 0; w < wordCount; w++) {
-      words.push(pickWord());
-    }
-    const doc = {
-      id: i,
-      tenant_id: (i % 10) + 1,
-      category: cat,
-      status,
-      year: 2020 + (i % 7),
-      code: `${hasQueen ? "MCQUEEN" : "DOC"}-${2020 + (i % 7)}-${String(i).padStart(6, "0")}`,
-      title: `${st} ${hasPhrase ? "Paid Family Leave" : "Employee Overtime"} ${hasNurse ? "Nursing" : "Operations"} ${cat} (${owner} #${i})`,
-      body: `${st} ${cat} reviewed by ${owner} covering ${hasPhrase ? "paid family leave" : "leave scheduling"}, ${hasNurse ? "registered nurses and staffing competencies" : "expense reimbursement guidelines"}, ${hasSubpoena ? "subpoena response compliance" : "annual handbook updates"}: ${words.join(" ")}.`,
-    };
-    if (!ws.write(`${JSON.stringify(doc)}\n`)) {
-      await new Promise<void>((resolve) => ws.once("drain", resolve));
-    }
-  }
-  await new Promise<void>((resolve, reject) => {
-    ws.on("error", reject);
-    ws.on("finish", resolve);
-    ws.end();
-  });
-}
-
 async function run(): Promise<void> {
   ensureReleaseNative();
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "talon_bench_"));
   let daemon: ChildProcess | null = null;
   try {
     const jsonl = path.join(tmp, "corpus.jsonl");
-    await generateCorpus(jsonl, numDocs);
-    const rawMB = Number((fs.statSync(jsonl).size / 1048576).toFixed(2));
+    const rawBytes = generateProtocolV2Corpus(jsonl, numDocs);
+    const rawMB = Number((rawBytes / 1048576).toFixed(2));
 
     const dataDir = path.join(tmp, "data");
     const idxDir = path.join(dataDir, "bench");
@@ -311,7 +90,9 @@ async function run(): Promise<void> {
       stemming_ms: measureP50Ms(() => native.search("nurses", { need_exact_total: true })),
       boolean_or_ms: measureP50Ms(() => native.search("family | leave")),
       phrase_ms: measureP50Ms(() => native.search('"paid family leave"')),
-      infix_admin_ms: measureP50Ms(() => native.search("@(title,code) *ueen*")),
+      infix_admin_ms: measureP50Ms(() =>
+        native.search("@(title,code) *ueen*", { need_exact_total: true }),
+      ),
       rare_term_ms: measureP50Ms(() => native.search("subpoena", { need_exact_total: true })),
       filtered_acl_ms: measureP50Ms(() =>
         native.search("handbook", {
@@ -322,7 +103,7 @@ async function run(): Promise<void> {
       fuzzy_typo_ms: measureP50Ms(() => native.search("reimbursment~1")),
       snippet_ms: measureP50Ms(() =>
         native.searchStructured({
-          query: { kind: "phrase", terms: ["paid", "family", "leave"], highlight_body: true },
+          query: { kind: "phrase", terms: ["registered", "nurse"], highlight_body: true },
           limit: 20,
         }),
       ),

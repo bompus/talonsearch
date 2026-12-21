@@ -12,7 +12,7 @@
   - `packages/go` (`github.com/bompus/talonsearch/packages/go`, zero-dep pure-Go `net/http` TCP/`WithUnixSocket` client + runtime-`dlopen` `NativeIndex` `OpenReadOnlyLive` `state.shm` reader).
 
 ## Fixed Document Schema (`DocInput`)
-Every document uses these 8 fields (`id` required `u64`; all other fields optional and accept `null`):
+Every document uses these 8 fields (`id` required `u64`; all other fields optional and accept `null`; unknown fields are rejected with `400` / deserialization error):
 ```json
 {
   "id": 1001,
@@ -126,13 +126,14 @@ All error JSON responses include `{"ok":false,"code":"<machine_code>","error":"<
 ## Common Pitfalls to Avoid
 - `need_exact_total` defaults to `false` across all transports (Block-Max WAND early-terminates for speed; pass `need_exact_total: true` for exact pagination counts).
 - Multi-term unquoted queries default to OR with proximity boost; write uppercase `a AND b` or `require_all: true` for strict intersection, and `-term` or `NOT term` for exclusion. Space-separated multi-infix (`*health* *care*`) defaults to AND; use `*a*|*b*` or `*a* OR *b*` for multi-infix OR. Nested parentheses and compound mixed clauses (`"phrase" AND term`) are not supported.
-- Snippets (`highlight_body: true`) highlight `terms` (centered on the densest multi-term cluster wrapping all matched terms), `phrase`, and `prefix` (`worktree*`) queries with unescaped `<mark>...</mark>` by default; `infix`, `fuzzy`, and `match_all` return hits without snippets. Sanitize or escape before inserting as raw HTML.
+- Snippets (`highlight_body: true`) highlight `terms` (centered on the densest multi-term cluster wrapping all matched terms), `phrase`, `prefix` (`worktree*`), and `infix`/`infix_terms` queries with unescaped `<mark>...</mark>` by default; `fuzzy` and `match_all` return hits without snippets. Sanitize or escape before inserting as raw HTML.
 - `POST /indexes/:name` with `jsonl_path` requires starting `talonsearchd` with `--allow-local-import`; recreating an existing index returns `409 Conflict`.
 - Unknown filter keys, unknown POST search keys, and unknown GET query parameters return `400 Bad Request` (fail-closed) instead of silently running unfiltered.
 - Contiguous-range ACL pushdown depends on the segment clustering prefix `(tenant_id, status, year DESC, id)`; filters off that prefix automatically use cached Roaring bitmaps with conjunction pushdown (and pure exclusions fold zero-copy into segment tombstones).
 - PostgreSQL CDC requires `wal_level = logical`, `CREATE PUBLICATION`, `REPLICATION` role, and unsigned integer PKs (`u64`); MySQL/MariaDB CDC requires `binlog_format = ROW`, `binlog_row_image = FULL`, and `REPLICATION SLAVE, REPLICATION CLIENT, SELECT`. Use `--sslrootcert` or `--sslmode no-verify` for self-signed certs. Run `talonsearchd --read-only-live` or `openReadOnlyLive` to read a CDC-owned index.
 
 ## Full Docs
-- [README.md](README.md) — overview and 12-engine benchmarks
-- [docs/guide.md](docs/guide.md) — full HTTP API, JSON schemas, framework handlers, and Postgres CDC
-- [docs/benchmarks.md](docs/benchmarks.md) — complete 12-engine, 10-query latency and RSS tables
+- [README.md](README.md) — overview, quick start, and headline benchmarks
+- [docs/guide.md](docs/guide.md) — schema mapping, HTTP API, framework handlers, SQLite, and Postgres/MySQL CDC
+- [docs/benchmarks.md](docs/benchmarks.md) — complete 12-engine, 10-query latency, 10M scaling, and methodology
+- [docs/architecture.md](docs/architecture.md) — workspace layout, `segment-v2.2` / `dict.zst` v7 format, and memory profile

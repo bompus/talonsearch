@@ -1,0 +1,45 @@
+# TalonSearch Architecture & Storage Layout
+
+This document describes TalonSearch's workspace layout, on-disk `segment-v2.2` / `dict.zst` v7 format, and query execution internals. For usage and APIs, see [docs/guide.md](guide.md).
+
+## Workspace layout
+
+| Path                            | Role                                                                                                         |
+| ------------------------------- | ------------------------------------------------------------------------------------------------------------ |
+| `crates/talonsearch-core`       | Core Rust engine: analyzer, BM25F/BMW query engine, segment v2.2 codec, WAL, `state.shm`                     |
+| `crates/talonsearchd`           | Multi-index HTTP/1.1 daemon (TCP + Unix socket, `epoll`/`poll` idle keep-alive pool)                         |
+| `crates/talonsearch-ffi`        | Shared library (`libtalonsearch_ffi`) exporting both C-ABI and zero-dep Node-API                             |
+| `crates/talonsearch-sqlite`     | Zero-dep loadable SQLite virtual-table extension (`USING talonsearch(...)`)                                  |
+| `crates/talonsearch-cdc-common` | Shared TLS, URL parser, atomic checkpoint writer, allocator purge, engine bootstrap                          |
+| `crates/talonsearch-pg-cdc`     | Pure-Rust PostgreSQL `pgoutput` logical-replication CDC streamer                                             |
+| `crates/talonsearch-mysql-cdc`  | Pure-Rust MySQL / MariaDB Binlog v4 row-based CDC streamer                                                   |
+| `packages/talonsearch`          | Zero-dep TypeScript SDK (`talonsearch`, `talonsearch/handler`, `talonsearch/native` + static `"bun"` export) |
+| `packages/php`                  | Zero-dep PHP client (`ext-curl` TCP/UDS + `ext-ffi` native)                                                  |
+| `packages/python`               | Zero-dep Python client (`http.client` TCP/UDS + `ctypes` native)                                             |
+| `packages/go`                   | Zero-dep Go client (`net/http` TCP/UDS + runtime-loaded `NativeIndex` FFI)                                   |
+| `conformance`                   | Cross-transport parity and feature conformance tests                                                         |
+| `bench`                         | Protocol v2 corpus generator, 200K repo bench, 200K–10M scaling sweep, chart generator                       |
+
+## On-disk segment format (`segment-v2.2`)
+
+Each immutable segment directory holds mmap-backed files read without copying into heap memory until touched:
+
+- **`dict.zst` (v7 block-indexed):** Uncompressed chunk-first-key directory followed by independent Zstd-compressed chunks of 1,024 front-coded stems, 16-byte packed `TermMeta` (`df`, posting/position offsets, `max_q6`, inline `df == 1` singleton pulsing), per-term max field TFs, and a separate lazy Zstd frame for `title_metas`. Opening a segment is `O(1)` (`0` chunks decompressed on cold open; single-query CLI opens decode only the touched 1,024-term chunk). Transparently falls back to legacy v5/v6 single-stream dictionaries.
+- **`postings.bin` & `title_postings.bin`:** 128-doc blocks with varint-delta block headers, adaptive PFOR-BP128 doc deltas and flipped mixed TFs with SIMD prefix-sum decoding, and stride-32 skip tables storing per-stride `max_qtf` and title/code bitmasks. Documents are clustered at build time by `(tenant_id, status, year DESC, id)` so common multi-tenant ACL filters collapse to contiguous doc-ID ranges.
+- **`positions.bin` & `title_positions.bin`:** Zero-Zstd adaptive PFOR-BP128 unshifted positions with all-single-position and sparse/bitmap tags for fast phrase and proximity checks.
+- **`docids.bin` & `ext_id_perm.bin`:** Flat 4 B/doc `O(1)` internal-to-external ID lookup plus a mmap-backed sorted external-ID permutation for `O(log N)` point lookups (`getDoc`, updates, deletes) without loading into heap RAM.
+- **`docstore.bin`, `docstore.idx`, `docstore.dict`:** Columnar Zstd level-9 docstore in configurable `4 | 8 | 16`-doc blocks (default `8`) with a shared wave-trained dictionary (`docstore.dict`, loaded lazily on first doc fetch/snippet) and zero-alloc mmap block index (`docstore.idx`).
+- **`roaring.bin`:** Zstd-compressed Roaring bitmaps for `tenant_id`, `status`, `category`, and `year`, mmap'd and decoded lazily on first filtered, faceted, or year-sorted query.
+- **`infix.zst`:** Front-coded surface forms + delta-varint 2/3-gram title/code postings, decoded lazily on first infix or fuzzy query, plus an on-demand in-memory block-level 3-gram index for full-body infix queries.
+
+## Write path, LSM tiers, and `state.shm`
+
+- **Single-writer OS lock:** Opening a writable `TalonEngine` acquires an exclusive non-blocking flock on `writer.lock`.
+- **Live L0 WAL + auto-flush:** Writes append to `l0.wal` and update the in-memory `L0Memtable` (immediately searchable with global cross-segment IDF and proximity parity). L0 auto-flushes to a new immutable sorted segment at `65,536` live docs or `64 MiB` WAL in `O(N_L0)` time.
+- **Tiered wave-bounded compaction:** Compaction merges tail segments first and caps output segments to `400,000`-doc / `256 MiB` waves with copy-on-write delta tombstones and `mimalloc` `mi_collect(true)` arena purging after backfill and compaction.
+- **Zero-IPC live readers (`state.shm`):** A 64-byte shared-memory header exposes the writer's manifest generation and live WAL byte offset so co-located `openReadOnlyLive` readers (TypeScript, Python, PHP, Go, SQLite, or `talonsearchd --read-only-live`) tail new WAL frames and reload flushes/compactions atomically with zero sockets.
+
+## Disk & RSS profile (200K Protocol v2 corpus)
+
+- **Disk (`32.99 MB` in v6 shootout; `33.87 MiB` in current v7 lazy-dict build):** `positions.bin` `11.64 MB`, `postings.bin` `11.45 MB`, `docstore.bin` `5.85 MB` (`+ 126 KB` idx/dict), `title_postings.bin` `1.70 MB` + `title_positions.bin` `0.86 MB`, `docids.bin` `0.76 MB`, `ext_id_perm.bin` `0.76 MB`, `dict.zst` `0.56 MB` (v7 chunked), `roaring.bin` `0.12 MB`, `infix.zst` `0.05 MB`.
+- **Daemon RSS (`talonsearchd`):** `29.2 MB` steady on 200K docs (`162.8 MB` steady across 24 segments at 10,000,000 docs) after queries, with `epoll`/`poll` idle keep-alive multiplexing holding up to 10,000 concurrent idle sockets on Unix (`1,024` on Windows).

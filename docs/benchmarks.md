@@ -1,10 +1,19 @@
 # TalonSearch Benchmarks
 
-All charts and headline numbers in `README.md` are generated directly from `bench/results/shootout-200k.json`, `bench/results/scaling-10m.json`, and `bench/results/latest.json` via `bun run bench:charts` and verified before release by `bun bench/check-benchmarked.mjs`.
+All charts and headline numbers in `README.md` and this document are generated from `bench/results/shootout-200k.json`, `bench/results/scaling-10m.json`, and `bench/results/latest.json` via `bun run bench:charts` and verified by `bun bench/check-benchmarked.mjs`.
+
+All three benchmark sets use the **exact same deterministic Protocol v2 corpus generator** (`bench/corpus.ts`, seed `20261220`, `~666 B/doc`, `127.17 MB` / `121.28 MiB` at 200,000 documents) and identical Q1–Q10 queries so 200K numbers align end to end.
 
 ## 12-Engine Shootout (200,000 docs, isolated Protocol v2)
 
-Measured on the same frozen 200,000-document JSONL corpus (`127.17 MB`, seed `20261220`), 3 alternating isolated rounds per engine on native Linux x86_64 (24 vCPUs, NVMe). All values are 3-round medians. Elasticsearch `9.6.0` (`-Xms512m -Xmx1g`, single shard, `refresh_interval=-1` during bulk ingest) and Apache Solr `9.11.0` (`-m 1g`, `queryResultCache` disabled for uncached Lucene execution while retaining `filterCache` & `documentCache`) verified exact totals (`Q2=41,807`, `Q5=488`, `Q6=393`, `Q7=776`).
+Measured on the frozen 200,000-document JSONL corpus (`127.17 MB` / `121.28 MiB`, seed `20261220`), 3 alternating isolated rounds per engine on native Linux x86_64 (24 vCPUs, NVMe). All values are 3-round medians.
+
+- **Reproducibility disclosure:** The multi-engine competitor harness (which builds and orchestrates the 11 external search servers and PostgreSQL extensions) lives outside this repository; only its resulting `bench/results/shootout-200k.json` data file is committed here. TalonSearch's own 200K (`bun run bench:full`) and 200K–10M scaling (`bun bench/scaling.ts`) benchmarks run directly from this repository on the exact same corpus generator.
+- **How each engine was called:**
+  - **In-process:** TalonSearch Embedded (`bun:ffi`), SQLite FTS5 (`bun:sqlite`).
+  - **Local HTTP / UDS:** TalonSearch Daemon (HTTP/1.1 Unix socket), Elasticsearch `9.6.0` (HTTP loopback, `-Xms512m -Xmx1g`, single shard, `refresh_interval=-1` during bulk ingest), Apache Solr `9.11.0` (HTTP loopback, `-m 1g`, `queryResultCache` disabled while retaining `filterCache` and `documentCache`), Meilisearch `1.60.2` (HTTP loopback), Typesense `30.2` (HTTP loopback).
+  - **Database / Sphinx wire protocol over loopback:** ParadeDB `pg_search 0.28.3`, TigerData `pg_textsearch 1.6.1` + `pg_trgm`, PostgreSQL `19.0` core (`tsvector` + `pg_trgm`), PGroonga `4.1.1` (PostgreSQL wire protocol), Manticore Search `32.1.3` RT and Sphinx `3.9.1` (SphinxQL / MySQL protocol).
+  - When comparing server engines over a socket, compare against the **TalonSearch (Daemon)** row rather than the in-process Embedded row.
 
 ### Build, disk, and steady RAM
 
@@ -39,6 +48,8 @@ Measured on the same frozen 200,000-document JSONL corpus (`127.17 MB`, seed `20
 | **Q9** Snippet (`"registered nurse"`)  |   **0.0387** |         0.0447 |         3.704 | 4.501 |       0.717 |           1.045 |        1.756 |       2.080 |  9.066 |       8.397 |     42.519 |     8.564 |  117.138 |
 | **Q10** Live freshness (write + query) |   **0.0056** |         0.0347 |         7.560 | 6.991 |       0.885 |           0.297 |        0.385 |      34.304 |  0.170 |       0.187 |      0.265 |     1.319 |    3.549 |
 
+TalonSearch is fastest on **9 of 10** queries; SQLite FTS5 wins Q5 substring search (`0.003 ms` vs `0.0079 ms` embedded / `0.0121 ms` daemon).
+
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="compare-disk-dark.svg">
   <img alt="Bar chart comparing index size on disk across TalonSearch and 11 competing engines" src="compare-disk-light.svg" width="760">
@@ -54,36 +65,34 @@ Measured on the same frozen 200,000-document JSONL corpus (`127.17 MB`, seed `20
   <img alt="Comparison matrix of median query latency across 6 workloads" src="compare-latency-light.svg" width="760">
 </picture>
 
----
-
 ## Multi-million-document scaling (200K → 10M docs)
 
-Measured on deterministic Zipfian corpora (`~650 B/doc`, 12 build threads, `256 MiB` bounded-RAM waves, [bench/results/scaling-10m.json](../bench/results/scaling-10m.json)).
+Measured directly with `bun bench/scaling.ts` on the exact same Protocol v2 corpus generator (`~666 B/doc`, seed `20261220`, 12 build threads, `256 MiB` bounded-RAM waves, [bench/results/scaling-10m.json](../bench/results/scaling-10m.json)).
 
-|    Docs |   Raw JSONL |   Segs | Build (s) | Throughput |  Index Disk | Bytes/Doc |   Daemon RSS |   Q1 Common |   Q4 Phrase |  Q3 Bool OR |      Q7 ACL |    Q5 Infix |   `getDoc` |   Q10 Live |
-| ------: | ----------: | -----: | --------: | ---------: | ----------: | --------: | -----------: | ----------: | ----------: | ----------: | ----------: | ----------: | ---------: | ---------: |
-|    200K |    130.3 MB |      1 |      0.43 |     463k/s |     37.9 MB |     199 B |      35.0 MB |      9.9 µs |      3.6 µs |      2.9 µs |      8.8 µs |      2.3 µs |     5.1 µs |     5.8 µs |
-|      1M |    652.6 MB |      3 |      1.94 |     516k/s |    189.3 MB |     199 B |      87.5 MB |     26.5 µs |      9.5 µs |      3.9 µs |     36.0 µs |      8.7 µs |     5.3 µs |     5.7 µs |
-|    2.5M |     1.60 GB |      7 |      4.68 |     534k/s |    507.6 MB |     213 B |     195.2 MB |     29.5 µs |     24.5 µs |      4.0 µs |     38.2 µs |     20.7 µs |     5.9 µs |     5.5 µs |
-|      5M |     3.19 GB |     13 |      9.23 |     542k/s |  1,038.1 MB |     218 B |     322.9 MB |     40.3 µs |     28.5 µs |     23.5 µs |     43.2 µs |     25.0 µs |     7.3 µs |     6.1 µs |
-| **10M** | **6.39 GB** | **26** | **18.21** | **549k/s** | **2.05 GB** | **220 B** | **559.8 MB** | **53.3 µs** | **36.5 µs** | **25.7 µs** | **72.3 µs** | **24.5 µs** | **5.8 µs** | **7.5 µs** |
+Note on 200K disk and RSS: the scaling sweep and self-contained benchmark below run on current `v7` lazy-dictionary segments (`33.87 MiB` disk, `29.2 MB` steady daemon RSS) versus `32.99 MB` / `33.4 MB` in the earlier v6 12-engine shootout run; query latencies match (`Q1=2.2 µs`, `Q2=3.9 µs`, `Q3=16.1 µs`, `Q4=19.9 µs`, `Q5=7.9 µs`, `Q6=1.7 µs`).
+
+|    Docs |       Raw JSONL |   Segs | Build (s) | Throughput |      Index Disk | Bytes/Doc |   Daemon RSS |   Q1 Common |    Q4 Phrase |  Q3 Bool OR |      Q7 ACL |     Q5 Infix |   `getDoc` |   Q10 Live |
+| ------: | --------------: | -----: | --------: | ---------: | --------------: | --------: | -----------: | ----------: | -----------: | ----------: | ----------: | -----------: | ---------: | ---------: |
+|    200K |       121.3 MiB |      1 |      0.27 |     755k/s |        33.9 MiB |     178 B |      29.2 MB |      2.2 µs |      19.9 µs |     16.1 µs |      6.0 µs |       7.9 µs |     1.7 µs |     9.0 µs |
+|      1M |       606.8 MiB |      3 |      1.21 |     826k/s |       169.3 MiB |     178 B |      54.6 MB |     25.5 µs |      55.1 µs |     46.2 µs |     26.4 µs |      52.7 µs |     1.1 µs |     5.5 µs |
+|    2.5M |     1,520.1 MiB |      6 |      3.10 |     806k/s |       423.8 MiB |     178 B |     130.8 MB |     30.4 µs |      63.7 µs |     45.7 µs |     56.6 µs |     145.6 µs |     1.4 µs |     8.7 µs |
+|      5M |     3,042.2 MiB |     12 |      6.44 |     776k/s |       848.1 MiB |     178 B |     119.7 MB |     42.7 µs |      82.3 µs |     67.2 µs |     59.6 µs |     112.6 µs |     1.4 µs |     9.1 µs |
+| **10M** | **6,086.3 MiB** | **24** | **13.66** | **732k/s** | **1,696.6 MiB** | **178 B** | **162.8 MB** | **51.5 µs** | **104.3 µs** | **86.9 µs** | **82.1 µs** | **156.2 µs** | **1.1 µs** | **9.3 µs** |
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="scaling-dark.svg">
   <img alt="Scaling matrix for TalonSearch from 200,000 to 10,000,000 documents" src="scaling-light.svg" width="760">
 </picture>
 
-- **Notes at 10M docs:** Single-pass cross-segment dictionary lookup, exact `(kth_score, max_ext_id)` tie-safe O(1) segment skipping, and Rayon parallel fan-out keep all queries well under a millisecond even across 26 segments (`Q1_common` 99.5%-corpus term: `53.3 µs` embedded / `80.2 µs` daemon; `Q2_stem`: `24.7 µs`; `Q6_rare`: `7.5 µs`; `Q8_fuzzy`: `75.5 µs`; `Q9_snippet` 20 highlighted snippets: `599.9 µs` embedded / `623.6 µs` daemon), while random `getDoc` (`5.8 µs`) and live write-to-search freshness (`7.5 µs`) stay flat across 50× growth.
-
----
+At 10M documents (24 segments), daemon HTTP/UDS medians stay at `60.7 µs` (Q1 common), `115.4 µs` (Q3 OR), `129.6 µs` (Q4 phrase), `95.0 µs` (Q7 ACL), and `148.9 µs` (Q9 20 snippets), while random `getDoc` (`1.1 µs`) and live write-to-search freshness (`9.3 µs`) stay flat across 50× growth.
 
 ## Self-contained repository benchmark
 
-Run on your own machine in a few seconds:
+Run on your own machine in a few seconds (`bench/results/latest.json`, **0.25 s** build, **33.87 MB** disk on the same 200,000-doc Protocol v2 corpus):
 
 ```sh
 cargo build --release -p talonsearch-ffi -p talonsearchd
-bun run bench:full    # 200k synthetic Zipfian docs (233 MB JSONL)
+bun run bench:full    # 200k Protocol v2 corpus (121.28 MiB / 127.17 MB JSONL)
 bun run bench:charts  # regenerate all dual-theme SVGs
 ```
 
@@ -97,10 +106,8 @@ bun run bench:charts  # regenerate all dual-theme SVGs
   <img alt="Bar chart of TalonSearch native FFI p50 latency across all nine query archetypes" src="queries-light.svg" width="760">
 </picture>
 
-## Methodology & storage profile
+## Notes & limits
 
-- **Default storage profile (`segment-v2.2`):** 16-byte `TermMeta` (`-50%` `TermDict` heap RAM), compact title-only posting/position index (`title_postings.bin` / `title_positions.bin`), flat byte-arena parallel build (`ArenaStrMap`), Rayon parallel multi-segment query fan-out with lock-free `AtomicU32` threshold propagation, pooled `Bun.connect` HTTP/1.1 UDS client + zero-serde daemon search response writer, index-time DocID clustering (`(tenant_id, status, year DESC, id)`), sampled skip tables (`SKIP_STRIDE = 32`) with per-stride `max_qtf` + title/code bitmasks, exact title-first Block-Max WAND with inline proximity and `min_q6` pruning, segment-scoped byte-capped FIFO filter cache, tiered multi-segment LSM with `O(N_L0)` flushes (`12.6 ms` for 1,000 docs on 200k), wave-bounded parallel compaction, flat `O(1)` `docids.bin` + lazy `O(log N)` sorted permutation reverse map, copy-on-write delta tombstones, varint-delta `BlockHeader`, adaptive PFOR-BP128 postings & flipped mixed TFs with fused SIMD prefix-sum decoding, zero-Zstd PFOR-BP128 unshifted body positions, inline pulsed `df == 1` singletons, columnar Zstd level-9 dictionary-trained 8-doc docstore blocks (configurable `4 | 8 | 16` via `IndexSchema.docstore_block_size`), Zstd-compressed `roaring.bin`, streaming Zstd `dict.zst` + lazy delta-varint `infix.zst` + block-level 3-gram body-infix index, fixed worker pool + Unix `poll(2)` idle keep-alive multiplexer, and `mimalloc` arena purging.
-- **Disk breakdown on the 200k shootout corpus (`32.99 MB` total):** `positions.bin` `11.64 MB` (zero Zstd), `postings.bin` `11.45 MB`, `docstore.bin` `5.85 MB` (`+ 126 KB` idx/dict, 8-doc Zstd level-9 blocks), `title_postings.bin` `1.70 MB` + `title_positions.bin` `0.86 MB`, `docids.bin` `0.76 MB` (flat 4 B/doc O(1)), `dict.zst` `0.42 MB`, `roaring.bin` `0.12 MB`, `infix.zst` `0.05 MB`.
-- **Daemon RSS breakdown (`talonsearchd`):** `33.4 MB` steady after all Q1–Q10 (matching Protocol v2's post-query `memEnd.rssMB`). Embedded FFI RSS (`52.2 MB`) includes the Bun host process baseline.
-- **Q3 ranking note:** TalonSearch's `Q3` Boolean OR latency (`0.0160 ms` embedded / `0.0186 ms` daemon) includes its default `3×` title-weighted proximity boost via exact title-first Block-Max WAND over `title_postings.bin` / `title_positions.bin` with inline register-only proximity scoring and strict `threshold > non_title_max` early termination.
-- **Limits:** Synthetic English corpora do not substitute for domain-specific relevance testing or CJK tokenization (18 Snowball European/Arabic/Tamil/Turkish stemmers are built in). Contiguous-range ACL pushdown depends on the clustering prefix `(tenant_id, status, year DESC, id)`; filters off that prefix fall back cleanly to cached Roaring bitmaps.
+- **Storage & execution details:** See [docs/architecture.md](architecture.md) for the `segment-v2.2` / `dict.zst` v7 layout, disk breakdown, and memory architecture.
+- **Q3 ranking note:** TalonSearch's Q3 Boolean OR latency includes its default `3×` title-weighted proximity boost via exact title-first Block-Max WAND.
+- **Limits:** Synthetic English corpora do not replace domain-specific relevance testing or CJK tokenization (18 Snowball stemmers are built in). Contiguous-range ACL pushdown depends on the clustering prefix `(tenant_id, status, year DESC, id)`; filters off that prefix fall back automatically to cached Roaring bitmaps.

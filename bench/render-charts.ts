@@ -288,7 +288,7 @@ function makeScalingSvg(theme: "dark" | "light"): string {
   <desc id="d">TalonSearch build time, disk footprint, steady daemon RAM, and embedded p50 query latencies scaling from 200,000 to 10,000,000 documents.</desc>
   <rect width="760" height="${height}" rx="10" fill="${p.bg}" stroke="${p.border}"/>
   <text x="20" y="28" font-family="ui-sans-serif,system-ui,sans-serif" font-size="15" font-weight="700" fill="${p.text}">Multi-Million Document Scaling (200K → 10M docs)</text>
-  <text x="20" y="47" font-family="ui-sans-serif,system-ui,sans-serif" font-size="12" fill="${p.muted}">${scaling.threads}-thread bounded-wave builds (~650 B/doc Zipfian JSONL) · 10M docs in ${tenM.buildSec.toFixed(1)} s, ${tenMDisk} disk, ${tenM.daemonRssMB.toFixed(0)} MB daemon RAM</text>
+  <text x="20" y="47" font-family="ui-sans-serif,system-ui,sans-serif" font-size="12" fill="${p.muted}">${scaling.threads}-thread bounded-wave builds (Protocol v2 corpus, ~666 B/doc) · 10M docs in ${tenM.buildSec.toFixed(1)} s, ${tenMDisk} disk, ${tenM.daemonRssMB.toFixed(0)} MB daemon RAM</text>
   <g font-family="ui-sans-serif,system-ui,sans-serif">
 ${headers}
 ${rows}
@@ -327,7 +327,7 @@ const buildEngines = shootout.engines
   .sort((a, b) => a.value - b.value);
 
 const shootoutFooter = `Measured ${shootout.date} on ${shootout.corpus.docs.toLocaleString()} docs (${shootout.corpus.rawJsonlMB} MB JSONL) · lower is better · source: bench/results/shootout-200k.json`;
-const selfFooter = `Measured ${latest.date} on ${latest.docs.toLocaleString()} synthetic Zipfian docs · lower is better · source: bench/results/latest.json`;
+const selfFooter = `Measured ${latest.date} on ${latest.docs.toLocaleString()} Protocol v2 docs · lower is better · source: bench/results/latest.json`;
 
 for (const theme of ["dark", "light"] as const) {
   fs.writeFileSync(
