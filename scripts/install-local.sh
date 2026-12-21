@@ -32,7 +32,8 @@ Usage: scripts/install-local.sh [--check]
 Builds release talonsearch, talonsearchd, talonsearch-pg-cdc, talonsearch-mysql-cdc,
 libtalonsearch_ffi, and the TypeScript SDK, stages them into:
   ${TALONSEARCH_PREFIX:-$HOME/.local}/share/talonsearch/releases/<git_sha>/
-flips the atomic `current` symlink, keeps the last 5 releases, and symlinks
+flips the atomic `current` symlink, keeps the last 2 releases plus any pinned one (see
+scripts/prune-releases.sh), and symlinks
 bin/{talonsearch,talonsearchd,talonsearch-pg-cdc,talonsearch-mysql-cdc} and lib/libtalonsearch_ffi.* through it.
 
 Options:
@@ -277,21 +278,9 @@ atomic_symlink "$CURRENT_LINK/lib/$LIB_NAME" "$LIB_DIR/$LIB_NAME"
 atomic_symlink "$CURRENT_LINK/lib/$SQLITE_LIB_NAME" "$LIB_DIR/$SQLITE_LIB_NAME"
 atomic_symlink "$CURRENT_LINK/build-info.json" "$SHARE_DIR/build-info.json"
 
-# Keep the active release plus the 4 before it. Apps pin a release directory by commit, so pruning
-# sooner can remove one still in use.
-kept=0
-while IFS= read -r rel_entry; do
-  [[ -n "$rel_entry" ]] || continue
-  base="$(basename -- "$rel_entry")"
-  [[ "$base" == .* ]] && continue
-  if [[ "$base" == "$GIT_SHA" ]]; then
-    continue
-  fi
-  kept=$((kept + 1))
-  if [[ "$kept" -gt 4 ]]; then
-    rm -rf "$rel_entry"
-  fi
-done < <(find "$RELEASES_DIR" -mindepth 1 -maxdepth 1 -type d -printf '%T@ %p\n' 2>/dev/null | sort -rn | awk '{ $1=""; sub(/^ /, ""); print }')
+# Keeps the active release, the one before it, and any release a project has pinned.
+bash "$REPO_ROOT/scripts/prune-releases.sh" "$SHARE_DIR" "$GIT_SHA" \
+  || echo "installed, but old releases were not pruned; see above" >&2
 
 echo "installed talonsearch ${EXPECTED_BUILD_VERSION} -> ${RELEASE_DIR}"
 "$BIN_DIR/talonsearch" --version
