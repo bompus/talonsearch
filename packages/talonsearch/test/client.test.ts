@@ -276,6 +276,17 @@ describe("talonsearch client transports + hybrid state.shm sync", () => {
       });
       expect(unknownFilterKey.status).toBe(400);
 
+      // Fail-closed unknown document field returns 400 instead of silently dropping data
+      const unknownDocField = await fetch(
+        `http://127.0.0.1:${httpPort}/indexes/articles/documents`,
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ id: 9999, title: "Test", author: "Alice" }),
+        },
+      );
+      expect(unknownDocField.status).toBe(400);
+
       // Safe-integer ID guard rejects > 2^53 - 1
       expect(() => liveReader.getDoc(Number.MAX_SAFE_INTEGER + 1)).toThrow(RangeError);
 

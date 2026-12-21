@@ -12,6 +12,7 @@ where
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DocInput {
     pub id: u64,
     #[serde(default, deserialize_with = "deserialize_null_default")]
@@ -476,4 +477,16 @@ pub struct SearchResponse {
     pub total_hits: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub facets: Option<FacetCounts>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn doc_input_rejects_unknown_fields() {
+        let err = serde_json::from_str::<DocInput>(r#"{"id":1,"title":"Hello","author":"Alice"}"#)
+            .unwrap_err();
+        assert!(err.to_string().contains("unknown field"), "unexpected error: {err}");
+    }
 }

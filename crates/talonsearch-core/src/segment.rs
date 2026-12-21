@@ -302,6 +302,7 @@ impl ChunkPosting {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct DocInputBorrowed<'a> {
     id: u64,
     #[serde(default, deserialize_with = "deserialize_null_default")]
