@@ -201,10 +201,12 @@ fn aggregate_meta(segments: &[Arc<MmapSegment>], tombstones: &[SegmentTombstones
 pub fn is_index_file(name: &str) -> bool {
     let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
     let segment = |s: &str| s.strip_prefix("seg_").is_some_and(digits);
-    let name = name.strip_suffix(".tmp").unwrap_or(name);
-    matches!(name, "manifest.json" | "schema.json" | "writer.lock" | "l0.wal" | "state.shm")
+    // Only the files replaced in one step are first written under a temporary name.
+    let whole = name.strip_suffix(".tmp").unwrap_or(name);
+    matches!(name, "schema.json" | "writer.lock" | "l0.wal" | "state.shm")
+        || whole == "manifest.json"
         || segment(name)
-        || name
+        || whole
             .strip_prefix("tomb_")
             .and_then(|s| s.strip_suffix(".roar"))
             .and_then(|s| s.split_once('_'))

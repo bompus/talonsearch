@@ -775,6 +775,9 @@ impl DocMapper {
         };
         match (slot, v) {
             (Slot::Year, Value::Object(range)) => {
+                if range.is_empty() {
+                    return Err(format!("filter `{k}` needs `min` or `max`"));
+                }
                 for (rk, rv) in range {
                     let key = match rk.as_str() {
                         "min" => "year_min",

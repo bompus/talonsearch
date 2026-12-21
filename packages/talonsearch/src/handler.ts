@@ -1,3 +1,4 @@
+import { lacksValue } from "./batch.ts";
 import { TalonHttpError, type TalonHttpClient } from "./http.ts";
 import type {
   AnyDoc,
@@ -382,8 +383,7 @@ function mergeFilter(base: FilterSpec, override?: FilterSpec | AnyDoc): FilterSp
   }
   const own: AnyDoc = {};
   for (const [key, value] of Object.entries(override)) {
-    const values: unknown[] = Array.isArray(value) ? value : [value];
-    if (values.some((v) => v === undefined || v === null)) {
+    if (lacksValue(value)) {
       throw new Error(`authorize() returned no value for filter field \`${key}\``);
     }
     if (!ALLOWED_FILTER_KEYS.has(key)) {

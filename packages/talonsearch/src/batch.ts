@@ -30,28 +30,33 @@ export function takeBatches(): {
 }
 
 /** Rejects numbers JavaScript cannot hold exactly; string IDs pass through. */
+/** `true` when a filter value, or anything inside it, was left without a value. */
+export function lacksValue(v: unknown): boolean {
+  if (v === undefined || v === null) {
+    return true;
+  }
+  if (typeof v !== "object") {
+    return false;
+  }
+  const inner = Object.values(v);
+  return (inner.length === 0 && !Array.isArray(v)) || inner.some(lacksValue);
+}
+
 /**
  * The filter of a sync. JSON drops undefined fields, so a missing tenant would widen the sync to
  * every tenant and delete their documents.
  */
 export function syncFilter(opts: SyncOptions): object {
-  if (!Object.hasOwn(opts, "filter")) {
+  if (!("filter" in opts)) {
     return {};
   }
   const filter: unknown = opts.filter;
-  if (!filter || typeof filter !== "object") {
-    throw new TypeError("sync: `filter` has no value; leave it out to cover the whole index");
-  }
-  const names = Object.keys(filter);
-  const missing = names.find((k) => (filter as Record<string, unknown>)[k] == null);
-  if (missing !== undefined || names.length === 0) {
+  if (typeof filter !== "object" || lacksValue(filter)) {
     throw new TypeError(
-      missing === undefined
-        ? "sync: `filter` is empty; leave it out to cover the whole index"
-        : `sync: filter \`${missing}\` has no value`,
+      "sync: `filter`, or a field in it, has no value; leave `filter` out to cover the whole index",
     );
   }
-  return filter;
+  return filter as object;
 }
 
 export function assertDocId(id: unknown): asserts id is DocId {

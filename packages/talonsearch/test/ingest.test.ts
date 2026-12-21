@@ -1,3 +1,4 @@
+import { syncFilter } from "../src/batch.ts";
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { spawn, type ChildProcess } from "node:child_process";
 import fs from "node:fs";
@@ -177,9 +178,20 @@ describe("mapped documents, update and sync", () => {
 
   test("a sync whose filter lost its value is refused before anything is sent", async () => {
     const tenant = undefined as unknown as number;
-    for (const opts of [{ filter: { tenant_id: tenant } }, { filter: {} }]) {
+    for (const opts of [
+      { filter: { tenant_id: tenant } },
+      { filter: {} },
+      { filter: { year: { min: tenant } } },
+    ]) {
       await expect(http.sync("acl", [{ id: 1, title: "x" }], opts)).rejects.toThrow("filter");
     }
+    // An inherited getter counts as a filter too.
+    class Scoped {
+      get filter() {
+        return { tenant_id: 7 };
+      }
+    }
+    expect(syncFilter(new Scoped())).toEqual({ tenant_id: 7 });
   });
 
   test("an ID called `get` and text year bounds work over HTTP", async () => {

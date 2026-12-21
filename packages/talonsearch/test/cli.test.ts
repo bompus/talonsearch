@@ -492,6 +492,17 @@ describe.skipIf(!PG_BIN)("talonsearch-pg-cdc", () => {
       await until("the follower to stop", async () => follower?.exitCode !== null);
       expect(follower.exitCode).not.toBe(0);
       expect(log).toContain("changes were missed");
+
+      // Starting again with the saved position must not hide the gap either.
+      const again = spawnSync(
+        path.join(path.dirname(BIN), "talonsearch-pg-cdc"),
+        [
+          ...["--url", url, "--slot", "s", "--publication", "p", "--mapping", mapping],
+          ...["--index-dir", path.join(tmpDir, "follower-index")],
+        ],
+        { encoding: "utf8", timeout: 10_000 },
+      );
+      expect(again.stderr).toContain("changes were missed");
     } finally {
       follower?.kill("SIGKILL");
       pgCtl("-m", "immediate", "stop");

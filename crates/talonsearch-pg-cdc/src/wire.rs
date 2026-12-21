@@ -1048,8 +1048,8 @@ pub fn run_replication_stream(cfg: &PgReplConfig, processor: &mut CdcProcessor) 
     }
 }
 
-/// Fails when the slot was dropped or recreated since this process first saw it at `seen`, because
-/// the changes made in between are lost. The server is only ever told of positions already saved,
+/// Fails when the slot was dropped or recreated since `saved`, or since this process first saw it
+/// at `seen`, because the changes made in between are lost. The server is only ever told of positions already saved,
 /// so a slot further ahead than those is a new one under the old name.
 fn check_slot_kept(
     stream: &mut PgStream,
@@ -1064,6 +1064,7 @@ fn check_slot_kept(
     }
     let slot = rows.into_iter().next().map(slot_position_of).transpose()?;
     let why = match (*seen, slot) {
+        (_, Some(now)) if saved > 0 && now > saved.max(seen.unwrap_or(0)) => "was recreated",
         // Not created yet, or seen for the first time.
         (None, _) => {
             *seen = slot;
@@ -1076,7 +1077,7 @@ fn check_slot_kept(
     Err(io::Error::new(
         io::ErrorKind::InvalidData,
         format!(
-            "replication slot {} {why}, so changes were missed; start again to read the tables from the beginning",
+            "replication slot {} {why}, so changes were missed. `talonsearch serve` rereads its tables when started again; for talonsearch-pg-cdc, delete the index and its checkpoint and start with --backfill",
             cfg.slot
         ),
     ))

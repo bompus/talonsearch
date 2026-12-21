@@ -457,6 +457,7 @@ fn a_blank_tenant_filter_is_refused_instead_of_meaning_tenant_zero() {
             json!({"status": null}),
             json!({"year_min": ""}),
             json!({"year": {"min": ""}}),
+            json!({"year": {}}),
         ] {
             assert!(m.read_filter(f.clone()).is_err(), "{f}");
         }
@@ -492,7 +493,15 @@ fn only_the_engines_own_files_count_as_index_files() {
     for n in &names {
         assert!(talonsearch_core::is_index_file(n), "{n}");
     }
-    for n in ["seg_backup", "seg_", "notes.tmp", "tomb_1_x.roar", "letters.txt"] {
+    for n in [
+        "seg_backup",
+        "seg_",
+        "notes.tmp",
+        "schema.json.tmp",
+        "seg_1.tmp",
+        "tomb_1_x.roar",
+        "letters.txt",
+    ] {
         assert!(!talonsearch_core::is_index_file(n), "{n}");
     }
 }
