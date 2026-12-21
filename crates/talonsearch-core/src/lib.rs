@@ -2417,4 +2417,126 @@ mod tests {
         drop(eng);
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn mmap_perm_and_field_weights_title_pass1_parity() {
+        let dir = std::env::temp_dir().join(format!("talon_perm_fw_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+
+        // Interleaved tenants force non-monotonic clustered docids.bin with mmap ext_id_perm.
+        let mut docs = Vec::new();
+        for i in 1u64..=80 {
+            let tenant = ((80 - i) % 5 + 1) as u32;
+            let title = if i <= 30 {
+                "family leave policy".to_string()
+            } else if i <= 40 {
+                "family policy".to_string()
+            } else {
+                format!("general handbook {i}")
+            };
+            let code = if i == 45 { "family leave".to_string() } else { format!("DOC-{i:03}") };
+            let body = if i == 25 {
+                // High-TF body outlier in both-title set to ensure TitlePass1 cannot stop early
+                // before finding the true top-scoring doc.
+                "family leave ".repeat(15)
+            } else if i == 50 {
+                "family leave ".repeat(20)
+            } else {
+                "standard family leave text".to_string()
+            };
+            docs.push(DocInput {
+                id: i * 10,
+                tenant_id: tenant,
+                status: "active".into(),
+                year: 2024,
+                code,
+                title,
+                body,
+                ..DocInput::default()
+            });
+        }
+
+        let (eng, _) =
+            TalonEngine::build_from_docs_with_schema(&docs, &dir, IndexSchema::default(), 2)
+                .unwrap();
+        assert!(eng.snap.load().segments[0].has_mmap_ext_id_perm());
+        assert_eq!(eng.get_doc(250).unwrap().id, 250);
+        assert_eq!(eng.get_doc(800).unwrap().id, 800);
+        assert!(eng.get_doc(9999).is_none());
+
+        // C2 match-all id_asc/id_desc via mmap_ext_id_perm (wide) and narrow tenant filter.
+        let mut r_asc = parse_query("*", 5);
+        r_asc.sort_by = SortBy::IdAsc;
+        assert_eq!(
+            eng.search(&r_asc).hits.iter().map(|h| h.id).collect::<Vec<_>>(),
+            vec![10, 20, 30, 40, 50]
+        );
+        let mut r_desc = parse_query("*", 5);
+        r_desc.sort_by = SortBy::IdDesc;
+        assert_eq!(
+            eng.search(&r_desc).hits.iter().map(|h| h.id).collect::<Vec<_>>(),
+            vec![800, 790, 780, 770, 760]
+        );
+        let mut r_narrow = parse_query("*", 3);
+        r_narrow.sort_by = SortBy::IdAsc;
+        r_narrow.filter.tenant_id = Some(1);
+        let narrow_ids: Vec<u64> = eng.search(&r_narrow).hits.iter().map(|h| h.id).collect();
+        let mut expected_t1: Vec<u64> =
+            docs.iter().filter(|d| d.tenant_id == 1).map(|d| d.id).collect();
+        expected_t1.sort_unstable();
+        assert_eq!(narrow_ids, expected_t1[..3]);
+
+        // Verify bit-exact parity of TitlePass1 (`need_exact_total = false`) vs exhaustive Pass 2
+        // (`need_exact_total = true`) across AND/OR and multiple FieldWeights profiles.
+        let profiles = [
+            FieldWeights { title: 4.0, code: 2.0, body: 1.0 },
+            FieldWeights { title: 10.0, code: 5.0, body: 1.0 },
+            FieldWeights { title: 1.0, code: 1.0, body: 10.0 },
+            FieldWeights { title: 10.0, code: 0.0, body: 0.0 },
+            FieldWeights { title: 1.0, code: 10.0, body: 1.0 },
+        ];
+        for query_str in ["family AND leave", "family | leave"] {
+            for fw in profiles {
+                let mut fast = parse_query(query_str, 5);
+                fast.field_weights = Some(fw);
+                fast.need_exact_total = false;
+                let mut exact = fast.clone();
+                exact.need_exact_total = true;
+                let rf = eng.search(&fast);
+                let re = eng.search(&exact);
+                assert_eq!(
+                    rf.hits.iter().map(|h| h.id).collect::<Vec<_>>(),
+                    re.hits.iter().map(|h| h.id).collect::<Vec<_>>(),
+                    "ID parity mismatch for q={query_str:?} fw={fw:?}"
+                );
+                for (hf, he) in rf.hits.iter().zip(re.hits.iter()) {
+                    assert!(
+                        (hf.score - he.score).abs() < 1e-5,
+                        "score parity mismatch for q={query_str:?} fw={fw:?}: {} vs {}",
+                        hf.score,
+                        he.score
+                    );
+                }
+            }
+        }
+
+        // Backward-compatibility: strip mmap ext_id_perm from docids.bin and clear flag byte 10.
+        drop(eng);
+        let docids_path = dir.join("seg_1").join("docids.bin");
+        let mut raw = fs::read(&docids_path).unwrap();
+        assert_eq!(raw[10], 1);
+        raw[10] = 0;
+        raw.truncate(raw.len() - docs.len() * 4);
+        fs::write(&docids_path, &raw).unwrap();
+        let eng_legacy = TalonEngine::open(&dir).unwrap();
+        assert!(!eng_legacy.snap.load().segments[0].has_mmap_ext_id_perm());
+        assert_eq!(eng_legacy.get_doc(250).unwrap().id, 250);
+        assert_eq!(
+            eng_legacy.search(&r_asc).hits.iter().map(|h| h.id).collect::<Vec<_>>(),
+            vec![10, 20, 30, 40, 50]
+        );
+
+        drop(eng_legacy);
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

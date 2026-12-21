@@ -704,6 +704,7 @@ impl BodyBlockTrigrams {
 }
 
 const TERM_DICT_MAGIC: u32 = 0x544C_4E35;
+const TERM_DICT_MAGIC_V6: u32 = 0x544C_4E36;
 const INFIX_DICT_MAGIC: u32 = 0x544C_4935;
 
 fn write_fc(buf: &mut Vec<u8>, fc: &FrontCodedStrings) {
@@ -764,6 +765,8 @@ fn read_fc_stream<R: Read>(r: &mut R) -> io::Result<FrontCodedStrings> {
 pub struct TermDict {
     pub terms: FrontCodedStrings,
     pub term_metas: Vec<TermMeta>,
+    /// Per-term maximum `(tf_title, tf_code, tf_body)` saturated at `255` (empty for legacy v5).
+    pub term_max_field_tfs: Vec<[u8; 3]>,
     /// Sorted `(tid, title_meta)` pairs for non-pulsed terms occurring in `title` (`title_postings.bin`).
     pub title_metas: Vec<(u32, TermMeta)>,
 }
@@ -786,7 +789,7 @@ pub struct InfixDict {
 /// Builds the split `TermDict` (stems + posting/position offsets) and `InfixDict` (surfaces + grams)
 /// in parallel without allocating a global `stem -> tid` HashMap, `gram_map`, or query-time block indexes.
 pub fn build_dicts(
-    sorted_terms: &[(String, TermMeta)],
+    sorted_terms: &[(String, TermMeta, [u8; 3])],
     sorted_title_terms: &[(String, TermMeta)],
     sorted_surfaces: &[(String, Option<String>, bool)],
     min_infix_len: Option<u8>,
@@ -794,8 +797,10 @@ pub fn build_dicts(
     let build_term = || {
         let num_terms = sorted_terms.len();
         let mut term_metas = Vec::with_capacity(num_terms);
-        for (_, m) in sorted_terms {
+        let mut term_max_field_tfs = Vec::with_capacity(num_terms);
+        for (_, m, mft) in sorted_terms {
             term_metas.push(*m);
+            term_max_field_tfs.push(*mft);
         }
         let mut title_metas = Vec::with_capacity(sorted_title_terms.len());
         let mut cur = 0usize;
@@ -809,10 +814,10 @@ pub fn build_dicts(
             }
         }
         let terms = FrontCodedStrings::build_from_sorted_for_serialize(
-            sorted_terms.iter().map(|(s, _)| s.as_str()),
+            sorted_terms.iter().map(|(s, _, _)| s.as_str()),
             num_terms,
         );
-        TermDict { terms, term_metas, title_metas }
+        TermDict { terms, term_metas, term_max_field_tfs, title_metas }
     };
 
     let build_infix = || {
@@ -840,7 +845,7 @@ pub fn build_dicts(
                 }
                 Some(stem) => {
                     if let Ok(idx) =
-                        sorted_terms.binary_search_by(|(t, _)| t.as_str().cmp(stem.as_str()))
+                        sorted_terms.binary_search_by(|(t, _, _)| t.as_str().cmp(stem.as_str()))
                     {
                         idx as u32
                     } else {
@@ -962,13 +967,19 @@ impl TermDict {
             .map(|i| self.title_metas[i].1)
     }
 
+    #[inline]
+    pub fn max_field_tfs(&self, tid: u32) -> Option<[u8; 3]> {
+        self.term_max_field_tfs.get(tid as usize).copied()
+    }
+
     pub fn serialize_zstd(&self) -> io::Result<Vec<u8>> {
         let mut raw = Vec::with_capacity(
             48 + self.terms.data.len()
                 + self.terms.block_offsets.len() * 2
-                + (self.term_metas.len() + self.title_metas.len()) * TermMeta::BYTES,
+                + (self.term_metas.len() + self.title_metas.len()) * TermMeta::BYTES
+                + self.term_metas.len() * 3,
         );
-        raw.extend_from_slice(&TERM_DICT_MAGIC.to_le_bytes());
+        raw.extend_from_slice(&TERM_DICT_MAGIC_V6.to_le_bytes());
         write_fc(&mut raw, &self.terms);
         raw.extend_from_slice(&(self.term_metas.len() as u32).to_le_bytes());
         for m in &self.term_metas {
@@ -981,13 +992,23 @@ impl TermDict {
             prev_tid = tid;
             m.write_to(&mut raw);
         }
+        // Planar per-field max TFs compress near-zero-cost under Zstd (mostly 0s for title/code).
+        for plane in 0..3 {
+            if self.term_max_field_tfs.len() == self.term_metas.len() {
+                for mft in &self.term_max_field_tfs {
+                    raw.push(mft[plane]);
+                }
+            } else {
+                raw.resize(raw.len() + self.term_metas.len(), 255);
+            }
+        }
         zstd::encode_all(raw.as_slice(), DICT_ZSTD_LEVEL)
     }
 
     pub fn deserialize_zstd_reader<R: Read>(reader: R) -> io::Result<Self> {
         let mut r = BufReader::with_capacity(64 * 1024, zstd::stream::read::Decoder::new(reader)?);
         let magic = read_u32_stream(&mut r)?;
-        if magic != TERM_DICT_MAGIC {
+        if magic != TERM_DICT_MAGIC && magic != TERM_DICT_MAGIC_V6 {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "bad dict.zst magic"));
         }
         let terms = read_fc_stream(&mut r)?;
@@ -1008,7 +1029,18 @@ impl TermDict {
             r.read_exact(&mut mbuf)?;
             title_metas.push((acc_tid, TermMeta::read_from(&mbuf)));
         }
-        Ok(Self { terms, term_metas, title_metas })
+        let term_max_field_tfs = if magic == TERM_DICT_MAGIC_V6 {
+            let mut p0 = vec![0u8; tm_len];
+            let mut p1 = vec![0u8; tm_len];
+            let mut p2 = vec![0u8; tm_len];
+            r.read_exact(&mut p0)?;
+            r.read_exact(&mut p1)?;
+            r.read_exact(&mut p2)?;
+            (0..tm_len).map(|i| [p0[i], p1[i], p2[i]]).collect()
+        } else {
+            Vec::new()
+        };
+        Ok(Self { terms, term_metas, term_max_field_tfs, title_metas })
     }
 }
 

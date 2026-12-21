@@ -476,7 +476,7 @@ impl ChunkOutput {
 }
 
 struct ShardEncoded {
-    metas: Vec<(String, TermMeta)>,
+    metas: Vec<(String, TermMeta, [u8; 3])>,
     postings: Vec<u8>,
     positions: Vec<u8>,
     title_metas: Vec<(String, TermMeta)>,
@@ -484,7 +484,7 @@ struct ShardEncoded {
     title_positions: Vec<u8>,
 }
 
-type EncodedTermsResult = (Vec<(String, TermMeta)>, Vec<(String, TermMeta)>);
+type EncodedTermsResult = (Vec<(String, TermMeta, [u8; 3])>, Vec<(String, TermMeta)>);
 
 /// Flat O(1) `docids.bin` writer: stores zero payload bytes when consecutive, `[u32]` offsets
 /// relative to `min_ext_id` when span fits in `u32`, or raw `[u64]` otherwise.
@@ -538,10 +538,11 @@ impl DocIdWriter {
         } else {
             DOCID_MODE_RAW_U64
         };
+        let has_perm = !self.monotonic && doc_count > 0;
         let mut w = BufWriter::with_capacity(256 * 1024, File::create(path)?);
         w.write_all(&DOCID_MAGIC.to_le_bytes())?;
         w.write_all(&doc_count.to_le_bytes())?;
-        w.write_all(&[mode, u8::from(self.monotonic), 0, 0])?;
+        w.write_all(&[mode, u8::from(self.monotonic), u8::from(has_perm), 0])?;
         w.write_all(&min_id.to_le_bytes())?;
         w.write_all(&max_id.to_le_bytes())?;
         w.write_all(&0u32.to_le_bytes())?;
@@ -556,6 +557,13 @@ impl DocIdWriter {
                 for &id in &self.ids {
                     w.write_all(&id.to_le_bytes())?;
                 }
+            }
+        }
+        if has_perm {
+            let mut perm: Vec<u32> = (0..doc_count).collect();
+            perm.par_sort_unstable_by_key(|&internal| self.ids[internal as usize]);
+            for internal in perm {
+                w.write_all(&internal.to_le_bytes())?;
             }
         }
         w.flush()
@@ -1425,7 +1433,12 @@ fn encode_final_sharded(
                         );
                         let d = offsets[ci as usize] + p.local_doc;
                         let pos0 = ch.pos_arena[p.pos_start as usize];
-                        local_metas.push((term.to_owned(), TermMeta::new_pulsed(d, qtf, pos0)));
+                        let mft = [p.tf_title, p.tf_code, p.tf_body().min(255) as u8];
+                        local_metas.push((
+                            term.to_owned(),
+                            TermMeta::new_pulsed(d, qtf, pos0),
+                            mft,
+                        ));
                         continue;
                     }
                 }
@@ -1434,17 +1447,24 @@ fn encode_final_sharded(
                 packed_tfs_buf.clear();
                 pos_ranges_buf.clear();
                 let mut title_doc_count = 0u32;
+                let mut max_tf_t = 0u8;
+                let mut max_tf_c = 0u8;
+                let mut max_tf_b = 0u8;
                 let pos_arena_ref: &[u32] = if idx - start == 1 {
                     let (_, ci, lid) = items[start];
                     let ch = &chunks[ci as usize];
                     let base = offsets[ci as usize];
                     for p in &ch.postings[lid as usize] {
                         let li = p.local_doc as usize;
+                        let tf_b = p.tf_body();
+                        max_tf_t = max_tf_t.max(p.tf_title);
+                        max_tf_c = max_tf_c.max(p.tf_code);
+                        max_tf_b = max_tf_b.max(tf_b.min(255) as u8);
                         let qtf = pack_bm25f_tf(
                             schema,
                             u32::from(p.tf_title),
                             u32::from(p.tf_code),
-                            u32::from(p.tf_body()),
+                            u32::from(tf_b),
                             f32::from(ch.dl_title[li]),
                             f32::from(ch.dl_code[li]),
                             f32::from(ch.dl_body[li]),
@@ -1467,11 +1487,15 @@ fn encode_final_sharded(
                         let base = offsets[ci as usize];
                         for p in &ch.postings[lid as usize] {
                             let li = p.local_doc as usize;
+                            let tf_b = p.tf_body();
+                            max_tf_t = max_tf_t.max(p.tf_title);
+                            max_tf_c = max_tf_c.max(p.tf_code);
+                            max_tf_b = max_tf_b.max(tf_b.min(255) as u8);
                             let qtf = pack_bm25f_tf(
                                 schema,
                                 u32::from(p.tf_title),
                                 u32::from(p.tf_code),
-                                u32::from(p.tf_body()),
+                                u32::from(tf_b),
                                 f32::from(ch.dl_title[li]),
                                 f32::from(ch.dl_code[li]),
                                 f32::from(ch.dl_body[li]),
@@ -1517,6 +1541,7 @@ fn encode_final_sharded(
                 local_metas.push((
                     term.to_owned(),
                     TermMeta::new(df, p_off as u32, pos_off as u32, p_len as u32, max_q6),
+                    [max_tf_t, max_tf_c, max_tf_b],
                 ));
 
                 // Emit compact title-only posting/position list for Pass-1 title-first search.
@@ -1640,14 +1665,14 @@ fn stream_shards_to_disk(
     }
 
     // Overlap all 4 stream writes and both term-meta merge+sorts concurrently.
-    let mut all_terms: Vec<(String, TermMeta)> = Vec::with_capacity(total_terms);
+    let mut all_terms: Vec<(String, TermMeta, [u8; 3])> = Vec::with_capacity(total_terms);
     let mut all_title_terms: Vec<(String, TermMeta)> = Vec::with_capacity(total_title_terms);
     let mut p_res: io::Result<()> = Ok(());
     let mut pos_res: io::Result<()> = Ok(());
     let mut tp_res: io::Result<()> = Ok(());
     let mut tpos_res: io::Result<()> = Ok(());
 
-    let metas_list: Vec<Vec<(String, TermMeta)>> =
+    let metas_list: Vec<Vec<(String, TermMeta, [u8; 3])>> =
         shard_results.iter_mut().map(|sh| std::mem::take(&mut sh.metas)).collect();
     let title_metas_list: Vec<Vec<(String, TermMeta)>> =
         shard_results.iter_mut().map(|sh| std::mem::take(&mut sh.title_metas)).collect();
@@ -1713,12 +1738,12 @@ fn stream_shards_to_disk(
             for (idx, metas) in metas_list.into_iter().enumerate() {
                 let pb = p_bases[idx] as u32;
                 let posb = pos_bases[idx] as u32;
-                for (term, mut meta) in metas {
+                for (term, mut meta, mft) in metas {
                     if !meta.is_pulsed() {
                         meta.postings_offset += pb;
                         meta.positions_offset += posb;
                     }
-                    terms_slot.push((term, meta));
+                    terms_slot.push((term, meta, mft));
                 }
             }
             terms_slot.par_sort_unstable_by(|a, b| a.0.cmp(&b.0));
@@ -2844,6 +2869,7 @@ pub struct MmapSegment {
     pub docids_mmap: Mmap,
     docids_mode: u8,
     docids_monotonic: bool,
+    docids_perm_offset: Option<usize>,
     pub min_ext_id: u64,
     pub max_ext_id: u64,
     /// Lazily constructed sorted permutation (`4 B/doc`, 0 disk) for O(log N) reverse lookup on
@@ -2908,6 +2934,7 @@ impl MmapSegment {
         let docids_count = u32::from_le_bytes(docids_mmap[4..8].try_into().unwrap()) as usize;
         let docids_mode = docids_mmap[8];
         let docids_monotonic = docids_mmap[9] != 0;
+        let docids_has_perm = docids_mmap[10] != 0;
         let min_ext_id = u64::from_le_bytes(docids_mmap[12..20].try_into().unwrap());
         let max_ext_id = u64::from_le_bytes(docids_mmap[20..28].try_into().unwrap());
         let needed_docids_len = match docids_mode {
@@ -2919,6 +2946,23 @@ impl MmapSegment {
         if docids_mmap.len() < needed_docids_len || docids_count != meta.doc_count as usize {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "truncated docids.bin"));
         }
+        let docids_perm_offset = if docids_has_perm {
+            let perm_end = docids_count
+                .checked_mul(4)
+                .and_then(|n| needed_docids_len.checked_add(n))
+                .ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidData, "docids.bin perm overflow")
+                })?;
+            if docids_mmap.len() < perm_end {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "truncated docids.bin perm",
+                ));
+            }
+            Some(needed_docids_len)
+        } else {
+            None
+        };
 
         let dict = TermDict::deserialize_zstd_reader(fs::File::open(index_dir.join("dict.zst"))?)?;
         // Keep an open fd to `infix.zst` so live readers survive compaction unlinking the old dir.
@@ -2946,6 +2990,7 @@ impl MmapSegment {
             docids_mmap,
             docids_mode,
             docids_monotonic,
+            docids_perm_offset,
             min_ext_id,
             max_ext_id,
             ext_id_perm: OnceLock::new(),
@@ -3016,6 +3061,18 @@ impl MmapSegment {
     }
 
     #[inline]
+    pub const fn has_mmap_ext_id_perm(&self) -> bool {
+        self.docids_perm_offset.is_some()
+    }
+
+    #[inline]
+    pub fn mmap_ext_id_perm_at(&self, rank: usize) -> u32 {
+        let base = self.docids_perm_offset.unwrap();
+        let p = base + rank * 4;
+        u32::from_le_bytes(self.docids_mmap[p..p + 4].try_into().unwrap())
+    }
+
+    #[inline]
     pub fn may_contain_ext_id(&self, id: u64) -> bool {
         self.meta.doc_count > 0 && id >= self.min_ext_id && id <= self.max_ext_id
     }
@@ -3078,6 +3135,22 @@ impl MmapSegment {
                     std::cmp::Ordering::Less => lo = mid + 1,
                     std::cmp::Ordering::Greater => hi = mid,
                     std::cmp::Ordering::Equal => return Some(mid as u32),
+                }
+            }
+            return None;
+        }
+        if let Some(perm_base) = self.docids_perm_offset {
+            let mut lo = 0usize;
+            let mut hi = n;
+            while lo < hi {
+                let mid = lo + ((hi - lo) >> 1);
+                let p = perm_base + mid * 4;
+                let internal = u32::from_le_bytes(self.docids_mmap[p..p + 4].try_into().unwrap());
+                let v = self.external_id(internal);
+                match v.cmp(&ext_id) {
+                    std::cmp::Ordering::Less => lo = mid + 1,
+                    std::cmp::Ordering::Greater => hi = mid,
+                    std::cmp::Ordering::Equal => return Some(internal),
                 }
             }
             return None;

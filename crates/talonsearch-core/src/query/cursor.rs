@@ -1,7 +1,8 @@
 use crate::codec::{
     bm25f_score_from_qtf, decode_block_docs, decode_block_tfs, extract_doc_positions, idf,
     prepare_block_positions, skip_entries_count, skip_table_bytes, BlockHeader, DecodedPosBlock,
-    BLOCK_LEN, SKIP_ENTRY_BYTES, SKIP_STRIDE, STRIDE_HAS_TITLE, STRIDE_MAX_QTF_MASK, TF_SAT_LUT,
+    BLOCK_LEN, POS_LEN_MASK, POS_TAG_BODY_SINGLE, POS_TAG_MIXED_SINGLE, SKIP_ENTRY_BYTES,
+    SKIP_STRIDE, STRIDE_HAS_TITLE, STRIDE_MAX_QTF_MASK, TF_SAT_LUT,
 };
 use crate::dict::TermMeta;
 use bitpacking::BitPacker4x;
@@ -312,6 +313,34 @@ impl<'a> PostingCursor<'a> {
     pub(super) fn current_score(&mut self, bp: BitPacker4x) -> f32 {
         let qtf = self.current_packed_tf(bp);
         bm25f_score_from_qtf(self.term_idf, qtf)
+    }
+
+    /// Returns the exact position count for the current doc WITHOUT decoding PFOR position deltas.
+    /// For `pulsed` terms or `ALL_SINGLE` blocks this is O(1) with zero `positions.bin` reads.
+    #[inline]
+    pub(super) fn current_pos_count(
+        &mut self,
+        positions_mmap: &[u8],
+        pos_cache: &mut DecodedPosBlock,
+    ) -> u32 {
+        if self.pulsed {
+            return 1;
+        }
+        let tag = self.hdr.pos_byte_len & !POS_LEN_MASK;
+        if tag == POS_TAG_BODY_SINGLE || tag == POS_TAG_MIXED_SINGLE {
+            return 1;
+        }
+        if self.cached_pos_block != self.block_idx {
+            prepare_block_positions(
+                positions_mmap,
+                self.pos_offset,
+                self.hdr.pos_byte_len,
+                self.hdr.count(),
+                pos_cache,
+            );
+            self.cached_pos_block = self.block_idx;
+        }
+        pos_cache.doc_offsets[self.pos_in_block + 1] - pos_cache.doc_offsets[self.pos_in_block]
     }
 
     #[inline]

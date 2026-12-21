@@ -65,7 +65,7 @@ Bounded-RAM `256 MiB` build waves and Rayon parallel multi-segment fan-out scale
 
 ### Self-contained repository benchmark
 
-You can reproduce TalonSearch's own transport and 9-archetype latency suite in one command (`bun run bench:full`). On the built-in 200,000-doc high-entropy Zipfian corpus (`233.06 MB` JSONL, 12 threads, [bench/results/latest.json](bench/results/latest.json)): **0.74 s** build, **76.03 MB** disk (`0.33×` raw), **2.1–18.7 µs** embedded FFI, **10.9 µs** hybrid `read_only_live`, and **19.6 µs** pooled HTTP UDS (`0.0048 ms` exact phrase, `0.0172 ms` ACL filtered, `0.0036 ms` Boolean OR + proximity, `0.0187 ms` fuzzy `~1`, `0.0980 ms` phrase + 20 snippets).
+You can reproduce TalonSearch's own transport and 9-archetype latency suite in one command (`bun run bench:full`). On the built-in 200,000-doc high-entropy Zipfian corpus (`233.06 MB` JSONL, 12 threads, [bench/results/latest.json](bench/results/latest.json)): **0.74 s** build, **76.80 MB** disk (`0.33×` raw), **1.7–14.0 µs** embedded FFI, **10.9 µs** hybrid `read_only_live`, and **20.0 µs** pooled HTTP UDS (`0.0036 ms` exact phrase, `0.0123 ms` ACL filtered, `0.0031 ms` Boolean OR + proximity, `0.0140 ms` fuzzy `~1`, `0.0983 ms` phrase + 20 snippets).
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/speed-dark.svg">

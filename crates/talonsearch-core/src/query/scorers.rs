@@ -91,9 +91,12 @@ pub(super) fn search_l1_match_all(
                     }
                     return (out, total);
                 }
-                if let Some(perm) = seg.ext_id_perm_if_loaded() {
+                let n = seg.meta.doc_count as usize;
+                let wide_range = (hi_excl - lo) as usize >= (n >> 2).max(1);
+                if wide_range && seg.has_mmap_ext_id_perm() {
                     if asc {
-                        for &d in perm {
+                        for rank in 0..n {
+                            let d = seg.mmap_ext_id_perm_at(rank);
                             if d >= lo && d < hi_excl && (!has_ts || !tombstones.contains(d)) {
                                 out.push(ScoredDoc {
                                     doc_id: d,
@@ -108,7 +111,8 @@ pub(super) fn search_l1_match_all(
                             }
                         }
                     } else {
-                        for &d in perm.iter().rev() {
+                        for rank in (0..n).rev() {
+                            let d = seg.mmap_ext_id_perm_at(rank);
                             if d >= lo && d < hi_excl && (!has_ts || !tombstones.contains(d)) {
                                 out.push(ScoredDoc {
                                     doc_id: d,
@@ -124,6 +128,42 @@ pub(super) fn search_l1_match_all(
                         }
                     }
                     return (out, total);
+                }
+                if wide_range {
+                    if let Some(perm) = seg.ext_id_perm_if_loaded() {
+                        if asc {
+                            for &d in perm {
+                                if d >= lo && d < hi_excl && (!has_ts || !tombstones.contains(d)) {
+                                    out.push(ScoredDoc {
+                                        doc_id: d,
+                                        score: 1.0,
+                                        body_pos: None,
+                                        all_terms_matched: true,
+                                        field_flags: 0,
+                                    });
+                                    if out.len() >= limit {
+                                        break;
+                                    }
+                                }
+                            }
+                        } else {
+                            for &d in perm.iter().rev() {
+                                if d >= lo && d < hi_excl && (!has_ts || !tombstones.contains(d)) {
+                                    out.push(ScoredDoc {
+                                        doc_id: d,
+                                        score: 1.0,
+                                        body_pos: None,
+                                        all_terms_matched: true,
+                                        field_flags: 0,
+                                    });
+                                    if out.len() >= limit {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        return (out, total);
+                    }
                 }
                 let pairs = top_k_by_ext_id(
                     seg,
@@ -270,8 +310,23 @@ pub(super) fn search_l1_terms_general(
         let need_pos =
             field_weights.is_some() || matches!(field_mask, FieldMask::Code | FieldMask::Body);
         if need_pos {
-            cursor.current_positions(bp, positions_ref, pos_cache, pos_vec);
-            let (tf_t, tf_c, tf_b) = count_field_tfs(pos_vec);
+            // Zero-PFOR exact field TF resolution:
+            // - `(qtf & 1) == 0` => body-only: `(0, 0, cnt)` without decoding PFOR deltas.
+            // - `cnt == 1` => single occurrence: `(qtf & 2) != 0` => `(1, 0, 0)`, else `(0, 1, 0)`.
+            // Only docs with `(qtf & 1) != 0 && cnt >= 2` decode PFOR positions.
+            let cnt = cursor.current_pos_count(positions_ref, pos_cache);
+            let (tf_t, tf_c, tf_b) = if (qtf & 1) == 0 {
+                (0, 0, cnt)
+            } else if cnt <= 1 {
+                if (qtf & 2) != 0 {
+                    (cnt, 0, 0)
+                } else {
+                    (0, cnt, 0)
+                }
+            } else {
+                cursor.current_positions(bp, positions_ref, pos_cache, pos_vec);
+                count_field_tfs(pos_vec)
+            };
             let mask_ok = match field_mask {
                 FieldMask::All => true,
                 FieldMask::TitleAndCode => tf_t > 0 || tf_c > 0,
@@ -305,14 +360,163 @@ pub(super) fn search_l1_terms_general(
     } else {
         limit
     };
+    let exact_fw_ub = |term_idf: f32, mft: Option<[u8; 3]>, fw: FieldWeights| -> f32 {
+        let Some([mt, mc, mb]) = mft else {
+            return term_idf * 2.200_1;
+        };
+        if (mt == 255 && fw.title > 0.0)
+            || (mc == 255 && fw.code > 0.0)
+            || (mb == 255 && fw.body > 0.0)
+        {
+            return term_idf * 2.200_1;
+        }
+        bm25f_weighted_score(term_idf, u32::from(mt), u32::from(mc), u32::from(mb), fw)
+    };
     let max_term_ub = |sm: ScoredMeta| -> f32 {
-        if field_weights.is_some() {
-            // `bm25f_weighted_score` strictly saturates below `idf * (K1 + 1.0)` = `idf * 2.2`.
-            sm.term_idf * 2.200_1
+        if let Some(fw) = field_weights {
+            exact_fw_ub(sm.term_idf, seg.dict.max_field_tfs(sm.tid), fw)
         } else {
             sm.max_score
         }
     };
+
+    // Exact Title-First Pass 1 for 2-term `AND`/`OR` with custom `field_weights` + proximity:
+    // uses exact per-term `max_field_tfs` bounds to early-exit as soon as `limit` top-scoring
+    // both-title hits beat every remaining candidate and every single-term / non-title / low-prox doc.
+    if need_cnt == 2
+        && field_mask == FieldMask::All
+        && sort_by == SortBy::Relevance
+        && enable_proximity
+        && can_prune
+        && limit > 0
+    {
+        if let Some(fw) = field_weights {
+            let (m0, m1) = if metas[0].meta.df <= metas[1].meta.df {
+                (metas[0], metas[1])
+            } else {
+                (metas[1], metas[0])
+            };
+            if let (Some(tm0), Some(tm1)) =
+                (seg.resolve_title_meta(m0.tid, m0.meta), seg.resolve_title_meta(m1.tid, m1.meta))
+            {
+                let mft0 = seg.dict.max_field_tfs(m0.tid);
+                let mft1 = seg.dict.max_field_tfs(m1.tid);
+                let idf_sum = m0.term_idf + m1.term_idf;
+                let prox_unit = 0.85 * idf_sum;
+                let max_base_sum =
+                    exact_fw_ub(m0.term_idf, mft0, fw) + exact_fw_ub(m1.term_idf, mft1, fw);
+                let both_code_possible =
+                    mft0.is_none_or(|m| m[1] > 0) && mft1.is_none_or(|m| m[1] > 0);
+                let min_title_wf = if both_code_possible { 2.0 } else { 1.0 };
+                let non_title_max = max_base_sum + prox_unit * min_title_wf;
+                let max_both_title_score = max_base_sum + prox_unit * 3.0;
+                let (t_first, t_second, f_first, f_second) = if tm0.df <= tm1.df {
+                    (
+                        ScoredMeta::with_global_idf(m0.tid, tm0, m0.term_idf),
+                        ScoredMeta::with_global_idf(m1.tid, tm1, m1.term_idf),
+                        m0,
+                        m1,
+                    )
+                } else {
+                    (
+                        ScoredMeta::with_global_idf(m1.tid, tm1, m1.term_idf),
+                        ScoredMeta::with_global_idf(m0.tid, tm0, m0.term_idf),
+                        m1,
+                        m0,
+                    )
+                };
+                let mut tc0 = PostingCursor::new(&seg.title_postings_mmap, t_first);
+                let mut tc1 = PostingCursor::new(&seg.title_postings_mmap, t_second);
+                let mut fc0 = PostingCursor::new(&seg.postings_mmap, f_first);
+                let mut fc1 = PostingCursor::new(&seg.postings_mmap, f_second);
+                if let Some((lo, _)) = bounds {
+                    tc0.advance_to(bp, lo);
+                    tc1.advance_to(bp, lo);
+                    fc0.advance_to(bp, lo);
+                    fc1.advance_to(bp, lo);
+                }
+                let mut tp0 = DecodedPosBlock::default();
+                let mut tp1 = DecodedPosBlock::default();
+                let mut fp0 = DecodedPosBlock::default();
+                let mut fp1 = DecodedPosBlock::default();
+                let mut s0 = Vec::with_capacity(8);
+                let mut s1 = Vec::with_capacity(8);
+                let mut p_heap: BinaryHeap<ScoredDoc> = BinaryHeap::with_capacity(limit + 1);
+                let mut p_thr = initial_threshold;
+                let mut p_eval = 0u64;
+
+                while !tc0.exhausted {
+                    let target = tc0.current_doc();
+                    if target > hi_bound {
+                        break;
+                    }
+                    let d1 = tc1.advance_to(bp, target);
+                    if tc1.exhausted || d1 > hi_bound {
+                        break;
+                    }
+                    if d1 != target {
+                        tc0.advance_to(bp, d1);
+                        continue;
+                    }
+                    if doc_passes_filter(
+                        target,
+                        filter_bm,
+                        filter_range,
+                        has_tombstones,
+                        tombstones,
+                    ) {
+                        tc0.current_positions(bp, &seg.title_positions_mmap, &mut tp0, &mut s0);
+                        tc1.current_positions(bp, &seg.title_positions_mmap, &mut tp1, &mut s1);
+                        if let Some(wf) =
+                            best_weighted_proximity_masked(&[s0.as_slice(), s1.as_slice()], 0b001)
+                        {
+                            if wf >= min_title_wf {
+                                let p_boost = prox_unit * wf;
+                                let has_cut = p_heap.len() == limit || initial_threshold > 0.0;
+                                if (!has_cut || max_base_sum + p_boost > p_thr)
+                                    && fc0.advance_to(bp, target) == target
+                                    && fc1.advance_to(bp, target) == target
+                                {
+                                    if let (Some(sc0), Some(sc1)) = (
+                                        eval_term_doc(
+                                            &mut fc0,
+                                            &seg.positions_mmap,
+                                            &mut fp0,
+                                            &mut s0,
+                                        ),
+                                        eval_term_doc(
+                                            &mut fc1,
+                                            &seg.positions_mmap,
+                                            &mut fp1,
+                                            &mut s1,
+                                        ),
+                                    ) {
+                                        p_eval += 1;
+                                        push_top_k(
+                                            &mut p_heap,
+                                            &mut p_thr,
+                                            limit,
+                                            target,
+                                            sc0 + sc1 + p_boost,
+                                            None,
+                                            true,
+                                        );
+                                        if p_heap.len() == limit && max_both_title_score <= p_thr {
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    tc0.next_doc(bp);
+                }
+                if (p_heap.len() == limit || initial_threshold > 0.0) && p_thr > non_title_max {
+                    return (drain_heap_sorted(p_heap), p_eval);
+                }
+            }
+        }
+    }
 
     // Rare-first AND conjunction pushdown: intersects cursors with `advance_to` and decodes
     // positions ONLY for docs that survive all terms + filter + tombstones + upper-bound pruning.

@@ -3,22 +3,22 @@
   "docs": 200000,
   "rawMB": 233.06,
   "threads": 12,
-  "buildSec": 0.737,
-  "diskMB": 76.03,
+  "buildSec": 0.74,
+  "diskMB": 76.8,
   "nativeQueries": {
-    "keyword_common_ms": 0.0157,
-    "stemming_ms": 0.008,
-    "boolean_or_ms": 0.0036,
-    "phrase_ms": 0.0048,
-    "infix_admin_ms": 0.0032,
-    "rare_term_ms": 0.0021,
-    "filtered_acl_ms": 0.0172,
-    "fuzzy_typo_ms": 0.0187,
-    "snippet_ms": 0.098
+    "keyword_common_ms": 0.0112,
+    "stemming_ms": 0.0059,
+    "boolean_or_ms": 0.0031,
+    "phrase_ms": 0.0036,
+    "infix_admin_ms": 0.0023,
+    "rare_term_ms": 0.0017,
+    "filtered_acl_ms": 0.0123,
+    "fuzzy_typo_ms": 0.014,
+    "snippet_ms": 0.0983
   },
   "transportP50Ms": {
-    "native_embedded_ms": 0.0157,
+    "native_embedded_ms": 0.0112,
     "hybrid_live_reader_ms": 0.0109,
-    "http_unix_ms": 0.0196
+    "http_unix_ms": 0.02
   }
 }
