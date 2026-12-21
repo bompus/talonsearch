@@ -38,8 +38,28 @@ jobs:
           echo "f2492d84c0608cccadabf7b1f94f0b669352f17c5d19ecac5f1418b6835f5e41  $bin/shfmt" | sha256sum -c
           chmod +x "$bin/shfmt"
           echo "$bin" >> "$GITHUB_PATH"
-      - name: Tag matches package version
-        run: test "v$(node -p "require('./packages/talonsearch/package.json').version")" = "$GITHUB_REF_NAME"
+      - name: Tag matches all package versions
+        run: |
+          set -euo pipefail
+          tag_ver="${GITHUB_REF_NAME#v}"
+          node -e '
+            const fs = require("node:fs");
+            const expected = process.argv[1];
+            const pkg = JSON.parse(fs.readFileSync("packages/talonsearch/package.json", "utf8"));
+            if (pkg.version !== expected) throw new Error(`packages/talonsearch/package.json version ${pkg.version} !== ${expected}`);
+            for (const [dep, ver] of Object.entries(pkg.optionalDependencies || {})) {
+              if (dep.startsWith("@talonsearch/") && ver !== expected) {
+                throw new Error(`optionalDependencies[${dep}] = ${ver} !== ${expected}`);
+              }
+            }
+            const cargo = fs.readFileSync("Cargo.toml", "utf8");
+            const cm = cargo.match(/\[workspace\.package\][\s\S]*?^version\s*=\s*"([^"]+)"/m);
+            if (!cm || cm[1] !== expected) throw new Error(`Cargo.toml workspace version ${cm?.[1]} !== ${expected}`);
+            const py = fs.readFileSync("packages/python/pyproject.toml", "utf8");
+            const pm = py.match(/^version\s*=\s*"([^"]+)"/m);
+            if (!pm || pm[1] !== expected) throw new Error(`packages/python/pyproject.toml version ${pm?.[1]} !== ${expected}`);
+            console.log(`All package versions match v${expected}`);
+          ' "$tag_ver"
       - name: Tag commit is on main
         run: git merge-base --is-ancestor "$GITHUB_SHA" origin/main
       - name: Changelog newest entry matches version
@@ -55,6 +75,17 @@ jobs:
       - run: bun install --frozen-lockfile
       - run: cargo build --release --locked --workspace
       - run: bun run check
+      - name: Build Python wheel artifact
+        run: |
+          set -euo pipefail
+          mkdir -p dist/release
+          python3 -m pip install --quiet setuptools wheel
+          python3 -m pip wheel --no-deps --no-build-isolation -w dist/release packages/python
+          python3 -m unittest discover -s packages/python/tests -v
+      - uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
+        with:
+          name: dist-python
+          path: dist/
 
   build-native:
     needs: verify
@@ -101,19 +132,6 @@ jobs:
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
           bun-version: 1.5.0
-      - name: Install ShellCheck and shfmt
-        run: |
-          set -euo pipefail
-          bin="$RUNNER_TEMP/bin"
-          mkdir -p "$bin"
-          cd "$RUNNER_TEMP"
-          curl -fsSL -o shellcheck.tar.gz https://github.com/koalaman/shellcheck/releases/download/v0.11.0/shellcheck-v0.11.0.linux.x86_64.tar.gz
-          echo 'b7af85e41cc99489dcc21d66c6d5f3685138f06d34651e6d34b42ec6d54fe6f6  shellcheck.tar.gz' | sha256sum -c
-          tar -xzf shellcheck.tar.gz --strip-components=1 -C "$bin" shellcheck-v0.11.0/shellcheck
-          curl -fsSL -o "$bin/shfmt" https://github.com/mvdan/sh/releases/download/v3.15.0/shfmt_v3.15.0_linux_amd64
-          echo "f2492d84c0608cccadabf7b1f94f0b669352f17c5d19ecac5f1418b6835f5e41  $bin/shfmt" | sha256sum -c
-          chmod +x "$bin/shfmt"
-          echo "$bin" >> "$GITHUB_PATH"
       - name: Build release binaries
         run: cargo build --release --locked --target ${{ matrix.target }} -p talonsearch-ffi -p talonsearchd -p talonsearch-pg-cdc
       - name: Stage @talonsearch/${{ matrix.os }}-${{ matrix.cpu }} package
@@ -222,5 +240,5 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           cd dist/release
-          sha256sum *.tar.gz > SHA256SUMS.txt
-          gh release create "$GITHUB_REF_NAME" *.tar.gz SHA256SUMS.txt --title "$GITHUB_REF_NAME" --generate-notes
+          sha256sum *.tar.gz *.whl > SHA256SUMS.txt
+          gh release create "$GITHUB_REF_NAME" *.tar.gz *.whl SHA256SUMS.txt --title "$GITHUB_REF_NAME" --generate-notes

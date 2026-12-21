@@ -8,6 +8,7 @@ version = "0.1.0"
 description = "Zero-dependency Python client (ctypes in-process/state.shm + stdlib HTTP/Unix socket) for TalonSearch."
 readme = "README.md"
 license = "MIT"
+license-files = ["LICENSE"]
 requires-python = ">=3.10"
 dependencies = []
 keywords = ["search", "full-text-search", "bm25", "ffi", "talonsearch"]
@@ -18,3 +19,6 @@ Repository = "https://github.com/bompus/talonsearch"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+talonsearch = ["py.typed"]

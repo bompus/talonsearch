@@ -11,3 +11,5 @@ Cargo.rs.bk
 *.profdata
 /tmp
 /packages/talonsearch/dist
+/packages/python/build
+*.egg-info/

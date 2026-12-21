@@ -42,3 +42,9 @@ bun run check
 - Add a user-visible line under `## Unreleased` in `CHANGELOG.md`.
 - Never commit private credentials, customer data, or hardcoded home paths.
 - Keep `unsafe` blocks minimal and annotated with `#[expect(unsafe_code, reason = "...")]`.
+
+## Releasing
+
+Tagging `vX.Y.Z` on `main` triggers `.github/workflows/publish.yml`, which verifies version parity across `Cargo.toml`, `packages/talonsearch/package.json` (including `@talonsearch/*` optional dependencies), and `packages/python/pyproject.toml`, builds the 5 native targets and Python wheel, publishes to npm via OIDC trusted publishing, and creates the GitHub Release with `SHA256SUMS.txt`.
+
+For the Go submodule (`packages/go/go.mod`), also push the submodule tag `packages/go/vX.Y.Z` pointing to the same commit so `go get github.com/bompus/talonsearch/packages/go@vX.Y.Z` resolves cleanly.
