@@ -25,7 +25,9 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::PathBuf;
 use std::ptr;
 use std::sync::atomic::{AtomicPtr, Ordering};
-use talonsearch_core::doc::{DocInput, FilterSpec, ParsedSearchRequest, SearchHit, SortBy};
+use talonsearch_core::doc::{
+    DocInput, FilterSpec, ParsedSearchRequest, SearchHit, SearchRequest, SortBy,
+};
 use talonsearch_core::schema::{IndexSchema, StemmerMode};
 use talonsearch_core::TalonEngine;
 
@@ -89,8 +91,18 @@ sort_by HIDDEN TEXT";
 const IDX_NEED_DOCS: c_int = 1 << 0;
 const IDX_NEED_SNIPPET: c_int = 1 << 1;
 const IDX_BY_ROWID: c_int = 1 << 2;
+const IDX_SORT_SHIFT: c_int = 3;
+const IDX_SORT_MASK: c_int = 0b111 << IDX_SORT_SHIFT;
+const IDX_SORT_RELEVANCE: c_int = 0;
+const IDX_SORT_YEAR_DESC: c_int = 1;
+const IDX_SORT_YEAR_ASC: c_int = 2;
+const IDX_SORT_ID_ASC: c_int = 3;
+const IDX_SORT_ID_DESC: c_int = 4;
 
 const TAG_QUERY: u8 = b'q';
+const TAG_QUERY_TITLE: u8 = b'T';
+const TAG_QUERY_CODE: u8 = b'C';
+const TAG_QUERY_BODY: u8 = b'B';
 const TAG_ROWID: u8 = b'r';
 const TAG_TENANT: u8 = b't';
 const TAG_CATEGORY: u8 = b'c';
@@ -141,8 +153,13 @@ unsafe fn set_vtab_err(a: &sqlite3_api_routines, vtab: *mut sqlite3_vtab, msg: &
     }
 }
 
+#[inline]
+unsafe fn is_null_val(a: &sqlite3_api_routines, val: *mut sqlite3_value) -> bool {
+    val.is_null() || (a.value_type)(val) == SQLITE_NULL
+}
+
 unsafe fn val_to_string(a: &sqlite3_api_routines, val: *mut sqlite3_value) -> String {
-    if val.is_null() || (a.value_type)(val) == SQLITE_NULL {
+    if is_null_val(a, val) {
         return String::new();
     }
     let ptr = (a.value_text)(val);
@@ -154,12 +171,167 @@ unsafe fn val_to_string(a: &sqlite3_api_routines, val: *mut sqlite3_value) -> St
     String::from_utf8_lossy(slice).into_owned()
 }
 
-unsafe fn val_to_u32(a: &sqlite3_api_routines, val: *mut sqlite3_value) -> u32 {
-    if val.is_null() || (a.value_type)(val) == SQLITE_NULL {
-        return 0;
+unsafe fn val_to_opt_u32_write(
+    a: &sqlite3_api_routines,
+    val: *mut sqlite3_value,
+) -> Result<u32, &'static str> {
+    if is_null_val(a, val) {
+        return Ok(0);
     }
     let v = (a.value_int64)(val);
-    v.clamp(0, i64::from(u32::MAX)) as u32
+    if v < 0 || v > i64::from(u32::MAX) {
+        return Err("integer column value must be in 0..=4294967295");
+    }
+    Ok(v as u32)
+}
+
+fn intersect_tenant(filter: &mut FilterSpec, t: u32) -> bool {
+    if filter.tenant_id.is_some_and(|cur| cur != t) {
+        return false;
+    }
+    if filter.tenant_ids.as_ref().is_some_and(|ts| !ts.contains(&t)) {
+        return false;
+    }
+    filter.tenant_id = Some(t);
+    filter.tenant_ids = None;
+    true
+}
+
+fn intersect_status(filter: &mut FilterSpec, s: String) -> bool {
+    if filter.status.as_ref().is_some_and(|cur| cur != &s) {
+        return false;
+    }
+    if filter.statuses.as_ref().is_some_and(|ss| !ss.iter().any(|x| x == &s)) {
+        return false;
+    }
+    if filter.exclude_statuses.as_ref().is_some_and(|ex| ex.iter().any(|x| x == &s)) {
+        return false;
+    }
+    filter.status = Some(s);
+    filter.statuses = None;
+    true
+}
+
+fn intersect_category(filter: &mut FilterSpec, c: String) -> bool {
+    if filter.category.as_ref().is_some_and(|cur| cur != &c) {
+        return false;
+    }
+    if filter.categories.as_ref().is_some_and(|cs| !cs.iter().any(|x| x == &c)) {
+        return false;
+    }
+    if filter.exclude_categories.as_ref().is_some_and(|ex| ex.iter().any(|x| x == &c)) {
+        return false;
+    }
+    filter.category = Some(c);
+    filter.categories = None;
+    true
+}
+
+fn merge_filter_spec(dst: &mut FilterSpec, src: FilterSpec) -> bool {
+    if let Some(t) = src.tenant_id {
+        if !intersect_tenant(dst, t) {
+            return false;
+        }
+    }
+    if let Some(ts) = src.tenant_ids {
+        if let Some(t) = dst.tenant_id {
+            if !ts.contains(&t) {
+                return false;
+            }
+        } else if let Some(ref mut cur) = dst.tenant_ids {
+            cur.retain(|x| ts.contains(x));
+            if cur.is_empty() {
+                return false;
+            }
+        } else {
+            if ts.is_empty() {
+                return false;
+            }
+            dst.tenant_ids = Some(ts);
+        }
+    }
+    if let Some(s) = src.status {
+        if !intersect_status(dst, s) {
+            return false;
+        }
+    }
+    if let Some(ss) = src.statuses {
+        if let Some(ref cur) = dst.status {
+            if !ss.iter().any(|x| x == cur) {
+                return false;
+            }
+        } else if let Some(ref mut cur) = dst.statuses {
+            cur.retain(|x| ss.iter().any(|y| y == x));
+            if cur.is_empty() {
+                return false;
+            }
+        } else {
+            if ss.is_empty() {
+                return false;
+            }
+            dst.statuses = Some(ss);
+        }
+    }
+    if let Some(ex) = src.exclude_statuses {
+        if let Some(ref cur) = dst.status {
+            if ex.iter().any(|x| x == cur) {
+                return false;
+            }
+        }
+        let target = dst.exclude_statuses.get_or_insert_with(Vec::new);
+        for item in ex {
+            if !target.contains(&item) {
+                target.push(item);
+            }
+        }
+    }
+    if let Some(c) = src.category {
+        if !intersect_category(dst, c) {
+            return false;
+        }
+    }
+    if let Some(cs) = src.categories {
+        if let Some(ref cur) = dst.category {
+            if !cs.iter().any(|x| x == cur) {
+                return false;
+            }
+        } else if let Some(ref mut cur) = dst.categories {
+            cur.retain(|x| cs.iter().any(|y| y == x));
+            if cur.is_empty() {
+                return false;
+            }
+        } else {
+            if cs.is_empty() {
+                return false;
+            }
+            dst.categories = Some(cs);
+        }
+    }
+    if let Some(ex) = src.exclude_categories {
+        if let Some(ref cur) = dst.category {
+            if ex.iter().any(|x| x == cur) {
+                return false;
+            }
+        }
+        let target = dst.exclude_categories.get_or_insert_with(Vec::new);
+        for item in ex {
+            if !target.contains(&item) {
+                target.push(item);
+            }
+        }
+    }
+    if let Some(ym) = src.year_min {
+        dst.year_min = Some(dst.year_min.map_or(ym, |cur| cur.max(ym)));
+    }
+    if let Some(yx) = src.year_max {
+        dst.year_max = Some(dst.year_max.map_or(yx, |cur| cur.min(yx)));
+    }
+    if let (Some(lo), Some(hi)) = (dst.year_min, dst.year_max) {
+        if lo > hi {
+            return false;
+        }
+    }
+    true
 }
 
 enum PendingWrite {
@@ -174,6 +346,7 @@ struct TalonVtab {
     read_only: bool,
     in_tx: bool,
     pending: Vec<PendingWrite>,
+    savepoints: Vec<(c_int, usize)>,
 }
 
 #[repr(C)]
@@ -181,6 +354,77 @@ struct TalonCursor {
     base: sqlite3_vtab_cursor,
     hits: Vec<SearchHit>,
     pos: usize,
+    req_template: Option<SearchRequest>,
+    next_offset: usize,
+    next_page_size: usize,
+    max_rows: Option<usize>,
+    rowid_filter: Option<u64>,
+    exhausted: bool,
+    cached_doc_pos: usize,
+    cached_doc: Option<DocInput>,
+}
+
+impl TalonCursor {
+    fn reset(&mut self) {
+        self.hits.clear();
+        self.pos = 0;
+        self.req_template = None;
+        self.next_offset = 0;
+        self.next_page_size = 256;
+        self.max_rows = None;
+        self.rowid_filter = None;
+        self.exhausted = true;
+        self.cached_doc_pos = usize::MAX;
+        self.cached_doc = None;
+    }
+
+    fn load_next_page(&mut self, engine: &TalonEngine) {
+        self.hits.clear();
+        self.pos = 0;
+        self.cached_doc_pos = usize::MAX;
+        self.cached_doc = None;
+
+        while !self.exhausted {
+            let Some(ref mut req) = self.req_template else {
+                self.exhausted = true;
+                return;
+            };
+            let page_limit = match self.max_rows {
+                Some(m) => {
+                    let rem = m.saturating_sub(self.next_offset);
+                    if rem == 0 {
+                        self.exhausted = true;
+                        return;
+                    }
+                    rem.min(self.next_page_size)
+                }
+                None => self.next_page_size,
+            };
+            req.offset = self.next_offset;
+            req.limit = page_limit;
+            let resp = engine.search_unclamped(req);
+            let got = resp.hits.len();
+            self.next_offset = self.next_offset.saturating_add(got);
+            self.next_page_size = self.next_page_size.saturating_mul(2).min(65_536);
+
+            if got == 0 || got < page_limit || self.max_rows.is_some_and(|m| self.next_offset >= m)
+            {
+                self.exhausted = true;
+            }
+
+            if let Some(target_id) = self.rowid_filter {
+                if let Some(found) = resp.hits.into_iter().find(|h| h.id == target_id) {
+                    self.hits.push(found);
+                    self.exhausted = true;
+                    return;
+                }
+                continue;
+            }
+
+            self.hits = resp.hits;
+            return;
+        }
+    }
 }
 
 fn unquote_arg(s: &str) -> &str {
@@ -304,6 +548,7 @@ unsafe fn connect_or_create(
         read_only: read_only_live,
         in_tx: false,
         pending: Vec::new(),
+        savepoints: Vec::new(),
     });
     *pp_vtab = Box::into_raw(boxed).cast::<sqlite3_vtab>();
     SQLITE_OK
@@ -365,10 +610,27 @@ unsafe extern "C" fn x_best_index(
         let mut argc = 0i32;
         let mut has_query = false;
         let mut has_rowid = false;
+        let mut has_sort_by = false;
+        let mut all_where_omitted = true;
+        let mut limit_idx: Option<c_int> = None;
+        let mut offset_idx: Option<c_int> = None;
 
         for i in 0..info.nConstraint {
             let c = &*info.aConstraint.offset(i as isize);
+            if c.op == SQLITE_INDEX_CONSTRAINT_LIMIT {
+                if c.usable != 0 {
+                    limit_idx = Some(i);
+                }
+                continue;
+            }
+            if c.op == SQLITE_INDEX_CONSTRAINT_OFFSET {
+                if c.usable != 0 {
+                    offset_idx = Some(i);
+                }
+                continue;
+            }
             if c.usable == 0 {
+                all_where_omitted = false;
                 continue;
             }
             let usage = &mut *info.aConstraintUsage.offset(i as isize);
@@ -381,9 +643,23 @@ unsafe extern "C" fn x_best_index(
                     COL_QUERY | COL_TABLE_MATCH,
                     SQLITE_INDEX_CONSTRAINT_EQ | SQLITE_INDEX_CONSTRAINT_MATCH,
                 )
-                | (COL_TITLE | -1, SQLITE_INDEX_CONSTRAINT_MATCH) => {
+                | (-1, SQLITE_INDEX_CONSTRAINT_MATCH)
+                    if !has_query =>
+                {
                     has_query = true;
                     Some((TAG_QUERY, 1u8))
+                }
+                (COL_TITLE, SQLITE_INDEX_CONSTRAINT_MATCH) if !has_query => {
+                    has_query = true;
+                    Some((TAG_QUERY_TITLE, 1u8))
+                }
+                (COL_CODE, SQLITE_INDEX_CONSTRAINT_MATCH) if !has_query => {
+                    has_query = true;
+                    Some((TAG_QUERY_CODE, 1u8))
+                }
+                (COL_BODY, SQLITE_INDEX_CONSTRAINT_MATCH) if !has_query => {
+                    has_query = true;
+                    Some((TAG_QUERY_BODY, 1u8))
                 }
                 (COL_TENANT_ID, SQLITE_INDEX_CONSTRAINT_EQ) => Some((TAG_TENANT, 1u8)),
                 (COL_CATEGORY, SQLITE_INDEX_CONSTRAINT_EQ) => Some((TAG_CATEGORY, 1u8)),
@@ -394,9 +670,10 @@ unsafe extern "C" fn x_best_index(
                 (COL_YEAR, SQLITE_INDEX_CONSTRAINT_LE) => Some((TAG_YEAR_LE, 1u8)),
                 (COL_YEAR, SQLITE_INDEX_CONSTRAINT_LT) => Some((TAG_YEAR_LT, 1u8)),
                 (COL_FILTER, SQLITE_INDEX_CONSTRAINT_EQ) => Some((TAG_FILTER_JSON, 1u8)),
-                (COL_SORT_BY, SQLITE_INDEX_CONSTRAINT_EQ) => Some((TAG_SORT_BY, 1u8)),
-                (_, SQLITE_INDEX_CONSTRAINT_LIMIT) => Some((TAG_LIMIT, 0u8)),
-                (_, SQLITE_INDEX_CONSTRAINT_OFFSET) => Some((TAG_OFFSET, 0u8)),
+                (COL_SORT_BY, SQLITE_INDEX_CONSTRAINT_EQ) => {
+                    has_sort_by = true;
+                    Some((TAG_SORT_BY, 1u8))
+                }
                 _ => None,
             };
             if let Some((tag, omit)) = tag_and_omit {
@@ -404,6 +681,11 @@ unsafe extern "C" fn x_best_index(
                 usage.argvIndex = argc;
                 usage.omit = omit;
                 tags.push(tag);
+                if omit == 0 {
+                    all_where_omitted = false;
+                }
+            } else {
+                all_where_omitted = false;
             }
         }
 
@@ -420,10 +702,42 @@ unsafe extern "C" fn x_best_index(
             info.estimatedRows = 100;
         }
 
-        if info.nOrderBy == 1 {
+        if !has_sort_by && info.nOrderBy == 1 {
             let ob = &*info.aOrderBy;
-            if ob.iColumn == COL_SCORE && ob.desc != 0 {
+            let consumed_sort = match (ob.iColumn, ob.desc != 0) {
+                (COL_SCORE, true) => Some(IDX_SORT_RELEVANCE),
+                (COL_YEAR, true) => Some(IDX_SORT_YEAR_DESC),
+                (COL_YEAR, false) => Some(IDX_SORT_YEAR_ASC),
+                (-1, false) => Some(IDX_SORT_ID_ASC),
+                (-1, true) => Some(IDX_SORT_ID_DESC),
+                _ => None,
+            };
+            if let Some(code) = consumed_sort {
                 info.orderByConsumed = 1;
+                idx_num |= (code << IDX_SORT_SHIFT) & IDX_SORT_MASK;
+            }
+        }
+
+        // Only push LIMIT/OFFSET down when every WHERE constraint is enforced by us,
+        // ORDER BY is absent or natively satisfied, and we are not scanning for a single rowid
+        // inside a MATCH query.
+        let can_push_limit = all_where_omitted
+            && !(has_rowid && has_query)
+            && (info.nOrderBy == 0 || info.orderByConsumed != 0);
+        if can_push_limit {
+            if let Some(li) = limit_idx {
+                let usage = &mut *info.aConstraintUsage.offset(li as isize);
+                argc += 1;
+                usage.argvIndex = argc;
+                usage.omit = 0;
+                tags.push(TAG_LIMIT);
+            }
+            if let Some(oi) = offset_idx {
+                let usage = &mut *info.aConstraintUsage.offset(oi as isize);
+                argc += 1;
+                usage.argvIndex = argc;
+                usage.omit = 0;
+                tags.push(TAG_OFFSET);
             }
         }
 
@@ -451,6 +765,14 @@ unsafe extern "C" fn x_open(
             base: sqlite3_vtab_cursor { pVtab: vtab },
             hits: Vec::new(),
             pos: 0,
+            req_template: None,
+            next_offset: 0,
+            next_page_size: 256,
+            max_rows: None,
+            rowid_filter: None,
+            exhausted: true,
+            cached_doc_pos: usize::MAX,
+            cached_doc: None,
         });
         *pp_cursor = Box::into_raw(cur).cast::<sqlite3_vtab_cursor>();
         SQLITE_OK
@@ -481,29 +803,42 @@ unsafe extern "C" fn x_filter(
         };
         let cur = &mut *cursor.cast::<TalonCursor>();
         let vt = &mut *cur.base.pVtab.cast::<TalonVtab>();
-        cur.hits.clear();
-        cur.pos = 0;
+        cur.reset();
 
         let tags = if idx_str.is_null() { &[][..] } else { CStr::from_ptr(idx_str).to_bytes() };
 
         let mut query = String::new();
         let mut rowid_lookup: Option<u64> = None;
         let mut filter = FilterSpec::default();
-        let mut sort_by = SortBy::Relevance;
-        let mut limit: usize = 100;
-        let mut offset: usize = 0;
+        let mut sort_by = match (idx_num & IDX_SORT_MASK) >> IDX_SORT_SHIFT {
+            IDX_SORT_YEAR_DESC => SortBy::YearDesc,
+            IDX_SORT_YEAR_ASC => SortBy::YearAsc,
+            IDX_SORT_ID_ASC => SortBy::IdAsc,
+            IDX_SORT_ID_DESC => SortBy::IdDesc,
+            _ => SortBy::Relevance,
+        };
+        let mut pushed_limit: Option<usize> = None;
+        let mut pushed_offset: usize = 0;
 
-        // First pass: parse base JSON `filter` (if present) so explicit column predicates never
-        // get clobbered regardless of SQLite's constraint ordering.
+        // First pass: parse & intersect JSON `filter` predicates so explicit column predicates
+        // always AND-intersect cleanly regardless of SQLite's constraint ordering.
         for (i, &tag) in tags.iter().enumerate() {
             if (i as c_int) >= argc {
                 break;
             }
             if tag == TAG_FILTER_JSON {
-                let raw = val_to_string(a, *argv.add(i));
+                let val = *argv.add(i);
+                if is_null_val(a, val) {
+                    return SQLITE_OK;
+                }
+                let raw = val_to_string(a, val);
                 if !raw.is_empty() {
                     match serde_json::from_str::<FilterSpec>(&raw) {
-                        Ok(parsed) => filter = parsed,
+                        Ok(parsed) => {
+                            if !merge_filter_spec(&mut filter, parsed) {
+                                return SQLITE_OK;
+                            }
+                        }
                         Err(e) => {
                             set_vtab_err(a, &raw mut vt.base, &format!("invalid filter JSON: {e}"));
                             return SQLITE_ERROR;
@@ -518,75 +853,114 @@ unsafe extern "C" fn x_filter(
                 break;
             }
             let val = *argv.add(i);
+            if tag == TAG_FILTER_JSON {
+                continue;
+            }
+            if is_null_val(a, val) {
+                // In SQL, NULL in MATCH / = / < / <= / > / >= evaluates to UNKNOWN (0 rows),
+                // while NULL LIMIT / OFFSET / sort_by means empty or default.
+                if tag == TAG_SORT_BY {
+                    continue;
+                }
+                return SQLITE_OK;
+            }
             match tag {
                 TAG_ROWID => {
-                    if (a.value_type)(val) == SQLITE_NULL {
-                        return SQLITE_OK;
-                    }
                     let v = (a.value_int64)(val);
                     if v < 0 {
                         return SQLITE_OK;
                     }
-                    rowid_lookup = Some(v as u64);
+                    let id = v as u64;
+                    if rowid_lookup.is_some_and(|prev| prev != id) {
+                        return SQLITE_OK;
+                    }
+                    rowid_lookup = Some(id);
                 }
                 TAG_QUERY => query = val_to_string(a, val),
+                TAG_QUERY_TITLE => {
+                    let raw = val_to_string(a, val);
+                    query = if raw.trim().is_empty() {
+                        "*".to_owned()
+                    } else {
+                        format!("@title {raw}")
+                    };
+                }
+                TAG_QUERY_CODE => {
+                    let raw = val_to_string(a, val);
+                    query =
+                        if raw.trim().is_empty() { "*".to_owned() } else { format!("@code {raw}") };
+                }
+                TAG_QUERY_BODY => {
+                    let raw = val_to_string(a, val);
+                    query =
+                        if raw.trim().is_empty() { "*".to_owned() } else { format!("@body {raw}") };
+                }
                 TAG_TENANT => {
-                    if (a.value_type)(val) == SQLITE_NULL {
+                    let v = (a.value_int64)(val);
+                    if v < 0 || v > i64::from(u32::MAX) {
                         return SQLITE_OK;
                     }
-                    filter.tenant_id = Some(val_to_u32(a, val));
+                    if !intersect_tenant(&mut filter, v as u32) {
+                        return SQLITE_OK;
+                    }
                 }
                 TAG_CATEGORY => {
-                    if (a.value_type)(val) == SQLITE_NULL {
+                    if !intersect_category(&mut filter, val_to_string(a, val)) {
                         return SQLITE_OK;
                     }
-                    filter.category = Some(val_to_string(a, val));
                 }
                 TAG_STATUS => {
-                    if (a.value_type)(val) == SQLITE_NULL {
+                    if !intersect_status(&mut filter, val_to_string(a, val)) {
                         return SQLITE_OK;
                     }
-                    filter.status = Some(val_to_string(a, val));
                 }
                 TAG_YEAR_EQ => {
-                    if (a.value_type)(val) == SQLITE_NULL {
+                    let v = (a.value_int64)(val);
+                    if v < 0 || v > i64::from(u32::MAX) {
                         return SQLITE_OK;
                     }
-                    let y = val_to_u32(a, val);
+                    let y = v as u32;
                     filter.year_min = Some(filter.year_min.map_or(y, |cur_y| cur_y.max(y)));
                     filter.year_max = Some(filter.year_max.map_or(y, |cur_y| cur_y.min(y)));
                 }
                 TAG_YEAR_GE => {
-                    if (a.value_type)(val) == SQLITE_NULL {
+                    let v = (a.value_int64)(val);
+                    if v > i64::from(u32::MAX) {
                         return SQLITE_OK;
                     }
-                    let y = val_to_u32(a, val);
-                    filter.year_min = Some(filter.year_min.map_or(y, |cur_y| cur_y.max(y)));
+                    if v > 0 {
+                        let y = v as u32;
+                        filter.year_min = Some(filter.year_min.map_or(y, |cur_y| cur_y.max(y)));
+                    }
                 }
                 TAG_YEAR_GT => {
-                    if (a.value_type)(val) == SQLITE_NULL {
+                    let v = (a.value_int64)(val);
+                    if v >= i64::from(u32::MAX) {
                         return SQLITE_OK;
                     }
-                    let y = val_to_u32(a, val).saturating_add(1);
+                    let y = if v < 0 { 0 } else { (v + 1) as u32 };
                     filter.year_min = Some(filter.year_min.map_or(y, |cur_y| cur_y.max(y)));
                 }
                 TAG_YEAR_LE => {
-                    if (a.value_type)(val) == SQLITE_NULL {
+                    let v = (a.value_int64)(val);
+                    if v < 0 {
                         return SQLITE_OK;
                     }
-                    let y = val_to_u32(a, val);
-                    filter.year_max = Some(filter.year_max.map_or(y, |cur_y| cur_y.min(y)));
+                    if v < i64::from(u32::MAX) {
+                        let y = v as u32;
+                        filter.year_max = Some(filter.year_max.map_or(y, |cur_y| cur_y.min(y)));
+                    }
                 }
                 TAG_YEAR_LT => {
-                    if (a.value_type)(val) == SQLITE_NULL {
+                    let v = (a.value_int64)(val);
+                    if v <= 0 {
                         return SQLITE_OK;
                     }
-                    let y = val_to_u32(a, val);
-                    if y == 0 {
-                        return SQLITE_OK;
+                    if v <= i64::from(u32::MAX) {
+                        let bound = (v - 1) as u32;
+                        filter.year_max =
+                            Some(filter.year_max.map_or(bound, |cur_y| cur_y.min(bound)));
                     }
-                    let bound = y - 1;
-                    filter.year_max = Some(filter.year_max.map_or(bound, |cur_y| cur_y.min(bound)));
                 }
                 TAG_SORT_BY => sort_by = parse_sort_by(&val_to_string(a, val)),
                 TAG_LIMIT => {
@@ -594,51 +968,72 @@ unsafe extern "C" fn x_filter(
                     if v <= 0 {
                         return SQLITE_OK;
                     }
-                    limit = (v as usize).min(1000);
+                    pushed_limit = Some(v as usize);
                 }
                 TAG_OFFSET => {
                     let v = (a.value_int64)(val);
                     if v > 0 {
-                        offset = v as usize;
+                        pushed_offset = v as usize;
                     }
                 }
                 _ => {}
             }
         }
 
+        if let (Some(lo), Some(hi)) = (filter.year_min, filter.year_max) {
+            if lo > hi {
+                return SQLITE_OK;
+            }
+        }
+
         if (idx_num & IDX_BY_ROWID) != 0 {
             if let Some(id) = rowid_lookup {
                 if let Some(doc) = vt.engine.get_doc(id) {
-                    cur.hits.push(SearchHit {
-                        id,
-                        score: 1.0,
-                        snippet: None,
-                        doc: Some(doc),
-                        explanation: None,
-                    });
+                    if filter.matches_doc(&doc) {
+                        cur.hits.push(SearchHit {
+                            id,
+                            score: 1.0,
+                            snippet: None,
+                            doc: Some(doc),
+                            explanation: None,
+                        });
+                    }
                 }
             }
             return SQLITE_OK;
         }
 
-        let need_docs = (idx_num & IDX_NEED_DOCS) != 0;
-        let need_snippet = (idx_num & IDX_NEED_SNIPPET) != 0;
-        // When SQLite also enforces LIMIT/OFFSET post-scan (omit=0), fetch `limit + offset` rows
-        // from TalonSearch so SQLite's own OFFSET/LIMIT slice sees the exact requested window.
-        let fetch_limit = limit.saturating_add(offset).min(1000);
+        // If both MATCH and `rowid = ?` are present, verify the doc exists and passes filters
+        // in O(1) before running any search scan.
+        if let Some(id) = rowid_lookup {
+            match vt.engine.get_doc(id) {
+                Some(doc) if filter.matches_doc(&doc) => {}
+                _ => return SQLITE_OK,
+            }
+        }
 
+        let need_snippet = (idx_num & IDX_NEED_SNIPPET) != 0;
+        let max_rows = pushed_limit.map(|l| l.saturating_add(pushed_offset));
         let parsed = ParsedSearchRequest {
             query: if query.trim().is_empty() { "*".to_owned() } else { query },
             filter,
             sort_by,
-            limit: fetch_limit,
+            limit: 20,
             offset: 0,
-            include_docs: need_docs,
+            include_docs: false,
             highlight_body: need_snippet,
             ..ParsedSearchRequest::default()
         };
-        let resp = vt.engine.search(&parsed.into_search_request());
-        cur.hits = resp.hits;
+        cur.req_template = Some(parsed.into_search_request());
+        cur.max_rows = max_rows;
+        cur.rowid_filter = rowid_lookup;
+        cur.next_offset = 0;
+        cur.next_page_size = match max_rows {
+            Some(m) => m.clamp(1, 4096),
+            None => 256,
+        };
+        cur.exhausted = false;
+        cur.load_next_page(&vt.engine);
         SQLITE_OK
     }))
     .unwrap_or(SQLITE_ERROR)
@@ -648,6 +1043,10 @@ unsafe extern "C" fn x_next(cursor: *mut sqlite3_vtab_cursor) -> c_int {
     catch_unwind(AssertUnwindSafe(|| {
         let cur = &mut *cursor.cast::<TalonCursor>();
         cur.pos += 1;
+        if cur.pos >= cur.hits.len() && !cur.exhausted {
+            let vt = &*cur.base.pVtab.cast::<TalonVtab>();
+            cur.load_next_page(&vt.engine);
+        }
         SQLITE_OK
     }))
     .unwrap_or(SQLITE_ERROR)
@@ -670,7 +1069,7 @@ unsafe extern "C" fn x_column(
         let Some(a) = api() else {
             return SQLITE_ERROR;
         };
-        let cur = &*cursor.cast::<TalonCursor>();
+        let cur = &mut *cursor.cast::<TalonCursor>();
         let Some(hit) = cur.hits.get(cur.pos) else {
             (a.result_null)(ctx);
             return SQLITE_OK;
@@ -679,39 +1078,44 @@ unsafe extern "C" fn x_column(
             (a.result_text)(ctx, s.as_ptr().cast::<c_char>(), s.len() as c_int, sqlite_transient());
         };
         match col {
-            COL_TITLE => match hit.doc.as_ref() {
-                Some(d) => set_str(&d.title),
-                None => (a.result_null)(ctx),
-            },
-            COL_CODE => match hit.doc.as_ref() {
-                Some(d) => set_str(&d.code),
-                None => (a.result_null)(ctx),
-            },
-            COL_BODY => match hit.doc.as_ref() {
-                Some(d) => set_str(&d.body),
-                None => (a.result_null)(ctx),
-            },
-            COL_TENANT_ID => match hit.doc.as_ref() {
-                Some(d) => (a.result_int64)(ctx, i64::from(d.tenant_id)),
-                None => (a.result_null)(ctx),
-            },
-            COL_CATEGORY => match hit.doc.as_ref() {
-                Some(d) => set_str(&d.category),
-                None => (a.result_null)(ctx),
-            },
-            COL_STATUS => match hit.doc.as_ref() {
-                Some(d) => set_str(&d.status),
-                None => (a.result_null)(ctx),
-            },
-            COL_YEAR => match hit.doc.as_ref() {
-                Some(d) => (a.result_int64)(ctx, i64::from(d.year)),
-                None => (a.result_null)(ctx),
-            },
-            COL_SCORE => (a.result_double)(ctx, f64::from(hit.score)),
-            COL_SNIPPET => match hit.snippet.as_deref() {
-                Some(s) => set_str(s),
-                None => (a.result_null)(ctx),
-            },
+            COL_SCORE => {
+                (a.result_double)(ctx, f64::from(hit.score));
+                return SQLITE_OK;
+            }
+            COL_SNIPPET => {
+                match hit.snippet.as_deref() {
+                    Some(s) => set_str(s),
+                    None => (a.result_null)(ctx),
+                }
+                return SQLITE_OK;
+            }
+            COL_TITLE..=COL_YEAR => {}
+            _ => {
+                (a.result_null)(ctx);
+                return SQLITE_OK;
+            }
+        }
+
+        let hit_id = hit.id;
+        let doc_ref = if hit.doc.is_some() {
+            hit.doc.as_ref()
+        } else {
+            if cur.cached_doc_pos != cur.pos {
+                let vt = &*cur.base.pVtab.cast::<TalonVtab>();
+                cur.cached_doc = vt.engine.get_doc(hit_id);
+                cur.cached_doc_pos = cur.pos;
+            }
+            cur.cached_doc.as_ref()
+        };
+
+        match (col, doc_ref) {
+            (COL_TITLE, Some(d)) => set_str(&d.title),
+            (COL_CODE, Some(d)) => set_str(&d.code),
+            (COL_BODY, Some(d)) => set_str(&d.body),
+            (COL_TENANT_ID, Some(d)) => (a.result_int64)(ctx, i64::from(d.tenant_id)),
+            (COL_CATEGORY, Some(d)) => set_str(&d.category),
+            (COL_STATUS, Some(d)) => set_str(&d.status),
+            (COL_YEAR, Some(d)) => (a.result_int64)(ctx, i64::from(d.year)),
             _ => (a.result_null)(ctx),
         }
         SQLITE_OK
@@ -829,15 +1233,29 @@ unsafe extern "C" fn x_update(
             }
         };
 
+        let tenant_id = match val_to_opt_u32_write(a, col_val(COL_TENANT_ID)) {
+            Ok(v) => v,
+            Err(msg) => {
+                set_vtab_err(a, vtab, msg);
+                return SQLITE_CONSTRAINT;
+            }
+        };
+        let year = match val_to_opt_u32_write(a, col_val(COL_YEAR)) {
+            Ok(v) => v,
+            Err(msg) => {
+                set_vtab_err(a, vtab, msg);
+                return SQLITE_CONSTRAINT;
+            }
+        };
         let doc = DocInput {
             id: new_id as u64,
             title: val_to_string(a, col_val(COL_TITLE)),
             code: val_to_string(a, col_val(COL_CODE)),
             body: val_to_string(a, col_val(COL_BODY)),
-            tenant_id: val_to_u32(a, col_val(COL_TENANT_ID)),
+            tenant_id,
             category: val_to_string(a, col_val(COL_CATEGORY)),
             status: val_to_string(a, col_val(COL_STATUS)),
-            year: val_to_u32(a, col_val(COL_YEAR)),
+            year,
         };
 
         if vt.in_tx {
@@ -859,24 +1277,16 @@ unsafe extern "C" fn x_begin(vtab: *mut sqlite3_vtab) -> c_int {
         let vt = &mut *vtab.cast::<TalonVtab>();
         vt.in_tx = true;
         vt.pending.clear();
+        vt.savepoints.clear();
         SQLITE_OK
     }))
     .unwrap_or(SQLITE_ERROR)
 }
 
-unsafe extern "C" fn x_sync(vtab: *mut sqlite3_vtab) -> c_int {
-    catch_unwind(AssertUnwindSafe(|| {
-        let Some(a) = api() else {
-            return SQLITE_ERROR;
-        };
-        let vt = &mut *vtab.cast::<TalonVtab>();
-        if let Err(e) = flush_vtab_writes(vt) {
-            set_vtab_err(a, vtab, &e.to_string());
-            return SQLITE_ERROR;
-        }
-        SQLITE_OK
-    }))
-    .unwrap_or(SQLITE_ERROR)
+unsafe extern "C" fn x_sync(_vtab: *mut sqlite3_vtab) -> c_int {
+    // Defer flushing until `x_commit` so an abort during another attached database's `x_sync`
+    // can cleanly roll back via `x_rollback` without leaking uncommitted writes.
+    SQLITE_OK
 }
 
 unsafe extern "C" fn x_commit(vtab: *mut sqlite3_vtab) -> c_int {
@@ -886,6 +1296,7 @@ unsafe extern "C" fn x_commit(vtab: *mut sqlite3_vtab) -> c_int {
         };
         let vt = &mut *vtab.cast::<TalonVtab>();
         vt.in_tx = false;
+        vt.savepoints.clear();
         if let Err(e) = flush_vtab_writes(vt) {
             set_vtab_err(a, vtab, &e.to_string());
             return SQLITE_ERROR;
@@ -900,6 +1311,38 @@ unsafe extern "C" fn x_rollback(vtab: *mut sqlite3_vtab) -> c_int {
         let vt = &mut *vtab.cast::<TalonVtab>();
         vt.in_tx = false;
         vt.pending.clear();
+        vt.savepoints.clear();
+        SQLITE_OK
+    }))
+    .unwrap_or(SQLITE_ERROR)
+}
+
+unsafe extern "C" fn x_savepoint(vtab: *mut sqlite3_vtab, id: c_int) -> c_int {
+    catch_unwind(AssertUnwindSafe(|| {
+        let vt = &mut *vtab.cast::<TalonVtab>();
+        vt.savepoints.retain(|&(sp, _)| sp < id);
+        vt.savepoints.push((id, vt.pending.len()));
+        SQLITE_OK
+    }))
+    .unwrap_or(SQLITE_ERROR)
+}
+
+unsafe extern "C" fn x_release(vtab: *mut sqlite3_vtab, id: c_int) -> c_int {
+    catch_unwind(AssertUnwindSafe(|| {
+        let vt = &mut *vtab.cast::<TalonVtab>();
+        vt.savepoints.retain(|&(sp, _)| sp < id);
+        SQLITE_OK
+    }))
+    .unwrap_or(SQLITE_ERROR)
+}
+
+unsafe extern "C" fn x_rollback_to(vtab: *mut sqlite3_vtab, id: c_int) -> c_int {
+    catch_unwind(AssertUnwindSafe(|| {
+        let vt = &mut *vtab.cast::<TalonVtab>();
+        if let Some(&(_, len)) = vt.savepoints.iter().find(|&&(sp, _)| sp == id) {
+            vt.pending.truncate(len);
+            vt.savepoints.retain(|&(sp, _)| sp <= id);
+        }
         SQLITE_OK
     }))
     .unwrap_or(SQLITE_ERROR)
@@ -919,7 +1362,7 @@ unsafe extern "C" fn scalar_talonsearch_version(
 }
 
 static TALONSEARCH_MODULE: sqlite3_module = sqlite3_module {
-    iVersion: 1,
+    iVersion: 2,
     xCreate: Some(x_create),
     xConnect: Some(x_connect),
     xBestIndex: Some(x_best_index),
@@ -939,6 +1382,10 @@ static TALONSEARCH_MODULE: sqlite3_module = sqlite3_module {
     xRollback: Some(x_rollback),
     xFindFunction: None,
     xRename: None,
+    xSavepoint: Some(x_savepoint),
+    xRelease: Some(x_release),
+    xRollbackTo: Some(x_rollback_to),
+    xShadowName: None,
 };
 
 unsafe fn init_extension(

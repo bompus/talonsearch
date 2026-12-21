@@ -3,6 +3,7 @@ name = "talonsearch-pg-cdc"
 description = "PostgreSQL pgoutput logical-replication binary decoder, SCRAM-SHA-256/TLS streamer, and snapshot-backfill CDC connector for TalonSearch"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 authors.workspace = true

@@ -141,6 +141,61 @@ impl FilterSpec {
             && self.year_min.is_none()
             && self.year_max.is_none()
     }
+
+    /// Evaluates every predicate in this `FilterSpec` against a single document.
+    pub fn matches_doc(&self, doc: &DocInput) -> bool {
+        if let Some(t) = self.tenant_id {
+            if doc.tenant_id != t {
+                return false;
+            }
+        }
+        if let Some(ref ts) = self.tenant_ids {
+            if !ts.contains(&doc.tenant_id) {
+                return false;
+            }
+        }
+        if let Some(ref s) = self.status {
+            if doc.status != *s {
+                return false;
+            }
+        }
+        if let Some(ref ss) = self.statuses {
+            if !ss.iter().any(|x| x == &doc.status) {
+                return false;
+            }
+        }
+        if let Some(ref ex) = self.exclude_statuses {
+            if ex.iter().any(|x| x == &doc.status) {
+                return false;
+            }
+        }
+        if let Some(ref c) = self.category {
+            if doc.category != *c {
+                return false;
+            }
+        }
+        if let Some(ref cs) = self.categories {
+            if !cs.iter().any(|x| x == &doc.category) {
+                return false;
+            }
+        }
+        if let Some(ref ex) = self.exclude_categories {
+            if ex.iter().any(|x| x == &doc.category) {
+                return false;
+            }
+        }
+        if let Some(ym) = self.year_min {
+            if doc.year < ym {
+                return false;
+            }
+        }
+        if let Some(yx) = self.year_max {
+            if doc.year > yx {
+                return false;
+            }
+        }
+        true
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

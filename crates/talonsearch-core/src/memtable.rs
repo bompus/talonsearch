@@ -365,61 +365,7 @@ impl L0Memtable {
     }
 
     pub fn matches_filter(entry: &L0Doc, filter: &FilterSpec) -> bool {
-        if !entry.live {
-            return false;
-        }
-        let doc = &entry.doc;
-        if let Some(t) = filter.tenant_id {
-            if doc.tenant_id != t {
-                return false;
-            }
-        }
-        if let Some(ref ts) = filter.tenant_ids {
-            if !ts.contains(&doc.tenant_id) {
-                return false;
-            }
-        }
-        if let Some(ref s) = filter.status {
-            if doc.status != *s {
-                return false;
-            }
-        }
-        if let Some(ref ss) = filter.statuses {
-            if !ss.iter().any(|x| x == &doc.status) {
-                return false;
-            }
-        }
-        if let Some(ref ex) = filter.exclude_statuses {
-            if ex.iter().any(|x| x == &doc.status) {
-                return false;
-            }
-        }
-        if let Some(ref c) = filter.category {
-            if doc.category != *c {
-                return false;
-            }
-        }
-        if let Some(ref cs) = filter.categories {
-            if !cs.iter().any(|x| x == &doc.category) {
-                return false;
-            }
-        }
-        if let Some(ref ex) = filter.exclude_categories {
-            if ex.iter().any(|x| x == &doc.category) {
-                return false;
-            }
-        }
-        if let Some(ym) = filter.year_min {
-            if doc.year < ym {
-                return false;
-            }
-        }
-        if let Some(yx) = filter.year_max {
-            if doc.year > yx {
-                return false;
-            }
-        }
-        true
+        entry.live && filter.matches_doc(&entry.doc)
     }
 
     fn build_excluded_locals(guard: &L0Inner, exclude_stems: &[String]) -> FxHashSet<u32> {

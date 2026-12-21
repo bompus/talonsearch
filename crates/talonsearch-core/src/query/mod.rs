@@ -303,11 +303,34 @@ pub fn execute_search_multi(
     schema: &IndexSchema,
     req: &SearchRequest,
 ) -> SearchResponse {
+    execute_search_multi_inner(segments, tombstones, l0, schema, req, false)
+}
+
+/// Like `execute_search_multi`, without clamping `limit`/`offset` to `MAX_SEARCH_LIMIT`/
+/// `MAX_SEARCH_OFFSET` (for embedded SQLite cursor scans / aggregations).
+pub fn execute_search_multi_unclamped(
+    segments: &[Arc<MmapSegment>],
+    tombstones: &[SegmentTombstones],
+    l0: &L0Memtable,
+    schema: &IndexSchema,
+    req: &SearchRequest,
+) -> SearchResponse {
+    execute_search_multi_inner(segments, tombstones, l0, schema, req, true)
+}
+
+fn execute_search_multi_inner(
+    segments: &[Arc<MmapSegment>],
+    tombstones: &[SegmentTombstones],
+    l0: &L0Memtable,
+    schema: &IndexSchema,
+    req: &SearchRequest,
+    unclamped: bool,
+) -> SearchResponse {
     if segments.is_empty() {
         return SearchResponse { hits: Vec::new(), total_hits: 0, facets: None };
     }
-    let limit = req.effective_limit();
-    let offset = req.effective_offset();
+    let limit = if unclamped { req.limit.max(1) } else { req.effective_limit() };
+    let offset = if unclamped { req.offset } else { req.effective_offset() };
     let fetch_limit = limit.saturating_add(offset);
     let l0_empty = l0.is_empty();
     let single_clean = segments.len() == 1 && l0_empty;

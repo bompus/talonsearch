@@ -296,6 +296,10 @@ pub struct sqlite3_module {
         ) -> c_int,
     >,
     pub xRename: Option<unsafe extern "C" fn(*mut sqlite3_vtab, *const c_char) -> c_int>,
+    pub xSavepoint: Option<unsafe extern "C" fn(*mut sqlite3_vtab, c_int) -> c_int>,
+    pub xRelease: Option<unsafe extern "C" fn(*mut sqlite3_vtab, c_int) -> c_int>,
+    pub xRollbackTo: Option<unsafe extern "C" fn(*mut sqlite3_vtab, c_int) -> c_int>,
+    pub xShadowName: Option<unsafe extern "C" fn(*const c_char) -> c_int>,
 }
 
 // `sqlite3_module` contains only immutable function pointers and is safe to share globally.

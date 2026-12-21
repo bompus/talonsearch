@@ -3,6 +3,7 @@ name = "talonsearch-core"
 description = "High-performance embedded full-text search engine with SIMD-BP128 postings, Zstd dict compression, front-coded dictionaries, and live WAL/SHM sync"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 authors.workspace = true

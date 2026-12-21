@@ -150,6 +150,73 @@ def main() -> int:
         except sqlite3.OperationalError:
             pass
 
+        # Multi-row INSERT inside BEGIN + explicit SAVEPOINT / ROLLBACK TO / RELEASE (xSavepoint ABI).
+        con.execute("BEGIN")
+        con.execute(
+            "INSERT INTO docs(rowid, tenant_id, category, status, year, code, title, body) VALUES "
+            "(10, 0, 'policy', 'active', 2024, 'HR-10', 'Alpha Title', 'Body mentions zebra'), "
+            "(11, 10, 'policy', 'active', 2027, 'HR-11', 'Beta Title', 'Body mentions family')"
+        )
+        con.execute("SAVEPOINT sp1")
+        con.execute(
+            "INSERT INTO docs(rowid, tenant_id, category, status, year, code, title, body) "
+            "VALUES (12, 10, 'policy', 'active', 2028, 'HR-12', 'Rolled Savepoint', 'Should vanish')"
+        )
+        con.execute("ROLLBACK TO sp1")
+        con.execute("RELEASE sp1")
+        con.execute("COMMIT")
+        assert con.execute("SELECT rowid FROM docs WHERE rowid = 10").fetchall() == [(10,)]
+        assert con.execute("SELECT rowid FROM docs WHERE rowid = 11").fetchall() == [(11,)]
+        assert con.execute("SELECT rowid FROM docs WHERE rowid = 12").fetchall() == []
+
+        # Rowid + filter ACL enforcement & MATCH + rowid intersection.
+        assert con.execute("SELECT rowid FROM docs WHERE rowid = 1 AND tenant_id = 10").fetchall() == [(1,)]
+        assert con.execute("SELECT rowid FROM docs WHERE rowid = 1 AND tenant_id = 20").fetchall() == []
+        assert con.execute("SELECT rowid FROM docs WHERE docs MATCH 'family' AND rowid = 1").fetchall() == [(1,)]
+        assert con.execute("SELECT rowid FROM docs WHERE docs MATCH 'family' AND rowid = 3").fetchall() == []
+
+        # Column-scoped MATCH (`title MATCH` must NOT match body-only hits).
+        trows = con.execute("SELECT rowid FROM docs WHERE title MATCH 'zebra'").fetchall()
+        assert trows == [], f"title MATCH leaked body-only doc: {trows}"
+        trows2 = con.execute("SELECT rowid FROM docs WHERE title MATCH 'alpha'").fetchall()
+        assert trows2 == [(10,)], f"title MATCH missed title hit: {trows2}"
+
+        # Negative / NULL filter predicates fail closed (never match tenant 0 or all rows).
+        assert con.execute("SELECT rowid FROM docs WHERE tenant_id = -1").fetchall() == []
+        assert con.execute("SELECT rowid FROM docs WHERE year = -5").fetchall() == []
+        assert con.execute("SELECT rowid FROM docs WHERE docs MATCH NULL").fetchall() == []
+        assert con.execute(
+            "SELECT rowid FROM docs WHERE filter = '{\"tenant_id\":10}' AND tenant_id = 20"
+        ).fetchall() == []
+
+        # ORDER BY year DESC LIMIT 1 and unconsumed ORDER BY title ASC LIMIT 1.
+        newest = con.execute(
+            "SELECT rowid, year FROM docs WHERE docs MATCH 'family' ORDER BY year DESC LIMIT 1"
+        ).fetchall()
+        assert newest == [(11, 2027)], f"ORDER BY year DESC LIMIT 1 failed: {newest}"
+        by_title = con.execute(
+            "SELECT rowid FROM docs WHERE docs MATCH 'family' ORDER BY title ASC LIMIT 1"
+        ).fetchall()
+        assert by_title == [(11,)], f"unconsumed ORDER BY title ASC LIMIT 1 failed: {by_title}"
+
+        # Unclamped pagination past 1,000 rows (`SELECT count(*)` + `LIMIT 1200`).
+        con.execute("BEGIN")
+        for i in range(1000, 2250):
+            con.execute(
+                "INSERT INTO docs(rowid, tenant_id, category, status, year, code, title, body) "
+                "VALUES (?, 77, 'bulk', 'active', 2026, ?, ?, 'bulkmarker token')",
+                (i, f"B-{i}", f"Bulk Doc {i}"),
+            )
+        con.execute("COMMIT")
+        cnt = con.execute(
+            "SELECT count(*) FROM docs WHERE docs MATCH 'bulkmarker' AND tenant_id = 77"
+        ).fetchone()[0]
+        assert cnt == 1250, f"expected 1250 unclamped matches, got {cnt}"
+        lim_rows = con.execute(
+            "SELECT rowid FROM docs WHERE docs MATCH 'bulkmarker' AND tenant_id = 77 LIMIT 1150"
+        ).fetchall()
+        assert len(lim_rows) == 1150, f"expected 1150 rows with LIMIT 1150, got {len(lim_rows)}"
+
         con2.close()
         con.close()
 

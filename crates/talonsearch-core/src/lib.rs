@@ -1175,6 +1175,19 @@ impl TalonEngine {
         execute_search_multi(&s.segments, &s.tombstones, &s.l0, &self.schema, req)
     }
 
+    /// Search without clamping `limit`/`offset` to HTTP/API DoS caps (used by SQLite cursor scans).
+    pub fn search_unclamped(&self, req: &SearchRequest) -> SearchResponse {
+        self.maybe_refresh_reader();
+        let s = self.snap.load();
+        crate::query::execute_search_multi_unclamped(
+            &s.segments,
+            &s.tombstones,
+            &s.l0,
+            &self.schema,
+            req,
+        )
+    }
+
     pub fn search_parsed(&self, query_str: &str, limit: usize) -> SearchResponse {
         let req = parse_query(query_str, limit);
         self.search(&req)

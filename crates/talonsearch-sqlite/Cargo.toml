@@ -3,6 +3,7 @@ name = "talonsearch-sqlite"
 description = "Zero-dependency loadable SQLite virtual-table extension (`USING talonsearch(...)`) backed by TalonSearch"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 authors.workspace = true
