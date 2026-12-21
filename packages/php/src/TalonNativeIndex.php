@@ -66,6 +66,7 @@ final class TalonNativeIndex
         void talon_free_str(void* ptr);
         void talon_close(TalonEngine* handle);
         const char* talon_last_error(void);
+        const char* talon_version(void);
     C;
 
     /** @var array<string, FFI> */
@@ -103,6 +104,16 @@ final class TalonNativeIndex
             return null;
         }
         return $schema === [] ? '{}' : json_encode($schema, JSON_THROW_ON_ERROR);
+    }
+
+    /**
+     * Return the embedded native library build version (`"<semver>+<git_sha>"`).
+     */
+    public static function version(?string $libPath = null): string
+    {
+        $ffi = self::loadLibrary($libPath);
+        $raw = $ffi->talon_version();
+        return is_string($raw) && $raw !== '' ? $raw : 'unknown';
     }
 
     /**
@@ -510,9 +521,13 @@ final class TalonNativeIndex
         $candidates = [
             dirname(__DIR__, 3) . '/target/release/' . $fileName,
             dirname(__DIR__, 3) . '/target/debug/' . $fileName,
-            '/usr/local/lib/' . $fileName,
-            '/usr/lib/' . $fileName,
         ];
+        $home = getenv('HOME');
+        if (is_string($home) && $home !== '') {
+            $candidates[] = rtrim($home, '/') . '/.local/lib/' . $fileName;
+        }
+        $candidates[] = '/usr/local/lib/' . $fileName;
+        $candidates[] = '/usr/lib/' . $fileName;
         foreach ($candidates as $path) {
             if (is_file($path)) {
                 return $path;

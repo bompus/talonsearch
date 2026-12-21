@@ -62,6 +62,8 @@ describe("talonsearch client transports + hybrid state.shm sync", () => {
 
     const health = await http.health();
     expect(health.ok).toBe(true);
+    expect(typeof health.git_sha).toBe("string");
+    expect(TalonNativeIndex.version()).toBe(`${health.version}+${health.git_sha}`);
 
     await http.createIndex("articles", {
       schema: {

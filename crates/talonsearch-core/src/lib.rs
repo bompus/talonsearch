@@ -28,6 +28,17 @@ pub mod schema;
 pub mod segment;
 pub mod shm;
 
+/// SemVer crate version (`CARGO_PKG_VERSION`).
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+/// Short Git commit SHA (with `-dirty` suffix when built with modified tracked files, or `"unknown"`).
+pub const GIT_SHA: &str = env!("TALONSEARCH_GIT_SHA");
+/// Combined SemVer + Git build string (e.g. `"0.1.0+a0246c37366e"`).
+pub const BUILD_VERSION: &str =
+    concat!(env!("CARGO_PKG_VERSION"), "+", env!("TALONSEARCH_GIT_SHA"));
+/// NUL-terminated static build version string for zero-allocation C-ABI FFI exposure.
+pub const BUILD_VERSION_Z: &str =
+    concat!(env!("CARGO_PKG_VERSION"), "+", env!("TALONSEARCH_GIT_SHA"), "\0");
+
 pub use crate::doc::{
     DocInput, FacetCounts, FieldMask, FieldWeights, FilterSpec, ParsedSearchRequest, QueryKind,
     ScoreExplain, SearchHit, SearchRequest, SearchResponse, SortBy, TermExplain,

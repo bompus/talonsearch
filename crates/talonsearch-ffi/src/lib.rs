@@ -39,6 +39,14 @@ pub(crate) fn take_last_error_string() -> Option<String> {
     LAST_ERROR.with(|cell| cell.borrow().as_ref().map(|c| c.to_string_lossy().into_owned()))
 }
 
+/// Returns a static NUL-terminated build version string (`"<semver>+<git_sha>"`).
+/// The returned pointer is valid for the lifetime of the library and must NOT be freed.
+#[no_mangle]
+#[expect(unsafe_code, reason = "C-ABI FFI entry point")]
+pub extern "C" fn talon_version() -> *const c_char {
+    talonsearch_core::BUILD_VERSION_Z.as_ptr().cast::<c_char>()
+}
+
 /// Returns a pointer to the last FFI error string on the current thread, or null if none.
 /// The pointer stays valid until the next `talon_*` call on the same thread.
 #[no_mangle]

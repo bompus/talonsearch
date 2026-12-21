@@ -60,7 +60,13 @@ def _resolve_library_path(explicit_path: str | None) -> str:
                 repo_root / "target" / "debug" / filename,
             )
         )
-    candidates.extend((Path("/usr/local/lib") / filename, Path("/usr/lib") / filename))
+    candidates.extend(
+        (
+            Path.home() / ".local" / "lib" / filename,
+            Path("/usr/local/lib") / filename,
+            Path("/usr/lib") / filename,
+        )
+    )
     for candidate in candidates:
         if candidate.is_file():
             return str(candidate)
@@ -130,6 +136,9 @@ def _load_library(explicit_path: str | None) -> ctypes.CDLL:
     lib.talon_last_error.argtypes = []
     lib.talon_last_error.restype = c_char_p
 
+    lib.talon_version.argtypes = []
+    lib.talon_version.restype = c_char_p
+
     _LIB_CACHE[resolved] = lib
     return lib
 
@@ -162,6 +171,13 @@ class TalonNativeIndex:
 
     def __deepcopy__(self, _memo: Any) -> TalonNativeIndex:
         raise TypeError("TalonNativeIndex cannot be deep-copied")
+
+    @classmethod
+    def version(cls, lib_path: str | None = None) -> str:
+        """Return the embedded native library build version (`"<semver>+<git_sha>"`)."""
+        lib = _load_library(lib_path)
+        raw = lib.talon_version()
+        return raw.decode("utf-8", errors="replace") if raw else "unknown"
 
     def __enter__(self) -> TalonNativeIndex:
         return self

@@ -247,6 +247,7 @@ struct DocsResp {
 struct HealthResp<'a> {
     ok: bool,
     version: &'a str,
+    git_sha: &'a str,
     indexes: Vec<String>,
 }
 
@@ -1588,8 +1589,9 @@ fn dispatch_http(
         }
         let _ = write!(
             json_buf,
-            "{{\"ok\":true,\"service\":\"talonsearchd\",\"version\":\"{}\",\"routes\":[\"GET /health\",\"GET /indexes\",\"POST|DELETE /indexes/:name\",\"GET /indexes/:name/stats\",\"GET|POST /indexes/:name/search\",\"POST /indexes/:name/msearch\",\"POST|DELETE /indexes/:name/documents\",\"POST /indexes/:name/documents/get\",\"GET|DELETE /indexes/:name/documents/:id\",\"POST /indexes/:name/flush\",\"POST /indexes/:name/compact\"]}}",
-            env!("CARGO_PKG_VERSION")
+            "{{\"ok\":true,\"service\":\"talonsearchd\",\"version\":\"{}\",\"git_sha\":\"{}\",\"routes\":[\"GET /health\",\"GET /indexes\",\"POST|DELETE /indexes/:name\",\"GET /indexes/:name/stats\",\"GET|POST /indexes/:name/search\",\"POST /indexes/:name/msearch\",\"POST|DELETE /indexes/:name/documents\",\"POST /indexes/:name/documents/get\",\"GET|DELETE /indexes/:name/documents/:id\",\"POST /indexes/:name/flush\",\"POST /indexes/:name/compact\"]}}",
+            talonsearch_core::VERSION,
+            talonsearch_core::GIT_SHA
         );
         return ("200 OK", None);
     }
@@ -1601,7 +1603,12 @@ fn dispatch_http(
                 "Allow: GET, OPTIONS",
             );
         }
-        let resp = HealthResp { ok: true, version: env!("CARGO_PKG_VERSION"), indexes: reg.list() };
+        let resp = HealthResp {
+            ok: true,
+            version: talonsearch_core::VERSION,
+            git_sha: talonsearch_core::GIT_SHA,
+            indexes: reg.list(),
+        };
         let _ = serde_json::to_writer(&mut *json_buf, &resp);
         return ("200 OK", None);
     }
@@ -2223,7 +2230,11 @@ fn main() -> std::io::Result<()> {
                 read_only_live = parse_cli_bool(inline_val, "--read-only-live");
             }
             "--version" | "-V" => {
-                println!("talonsearchd {}", env!("CARGO_PKG_VERSION"));
+                println!(
+                    "talonsearchd {} ({})",
+                    talonsearch_core::VERSION,
+                    talonsearch_core::GIT_SHA
+                );
                 return Ok(());
             }
             "--help" | "-h" => {
@@ -2292,8 +2303,9 @@ fn main() -> std::io::Result<()> {
     }
 
     eprintln!(
-        "talonsearchd {} listening on {} (data-dir={}, indexes={})",
-        env!("CARGO_PKG_VERSION"),
+        "talonsearchd {} ({}) listening on {} (data-dir={}, indexes={})",
+        talonsearch_core::VERSION,
+        talonsearch_core::GIT_SHA,
         listeners_desc.join(", "),
         data_dir.display(),
         reg.list().len()

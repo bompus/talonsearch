@@ -102,6 +102,7 @@ type FastSearchInvoker = (
 ) => number;
 
 interface NativeBackend {
+  version(): string;
   createEmpty(indexDir: string, schemaJson: string): unknown;
   openOrCreate(indexDir: string, schemaJson: string): unknown;
   buildAndOpen(jsonlPath: string, indexDir: string, schemaJson: string, threads: number): unknown;
@@ -120,6 +121,7 @@ interface NativeBackend {
 }
 
 interface NapiAddon {
+  version(): string;
   createEmpty(indexDir: string, schemaJson: string): unknown;
   openOrCreate(indexDir: string, schemaJson: string): unknown;
   buildAndOpen(jsonlPath: string, indexDir: string, schemaJson: string, threads: number): unknown;
@@ -152,6 +154,7 @@ interface BunFfiModule {
     symbols: Record<string, { args: unknown[]; returns: unknown }>,
   ) => {
     symbols: {
+      talon_version(): unknown;
       talon_last_error(): unknown;
       talon_create_empty(dir: unknown, schema: unknown): unknown;
       talon_open_or_create(dir: unknown, schema: unknown): unknown;
@@ -228,6 +231,13 @@ export function resolveNativeLibraryPath(explicitPath?: string): string {
   if (fs.existsSync(localRelease)) {
     return localRelease;
   }
+  const home = process.env["HOME"];
+  if (home) {
+    const userInstalled = path.join(home, ".local", "lib", file);
+    if (fs.existsSync(userInstalled)) {
+      return userInstalled;
+    }
+  }
   throw new Error(
     `Could not locate TalonSearch native library (${file}). Install ${pkgName}, set TALONSEARCH_LIB_PATH, or run \`cargo build --release -p talonsearch-ffi\`.`,
   );
@@ -250,6 +260,7 @@ function loadBunBackend(resolvedPath: string): NativeBackend {
   const ffi = req("bun:ffi") as BunFfiModule;
   const { CString, FFIType, dlopen, ptr } = ffi;
   const lib = dlopen(resolvedPath, {
+    talon_version: { args: [], returns: FFIType.ptr },
     talon_last_error: { args: [], returns: FFIType.ptr },
     talon_create_empty: { args: [FFIType.cstring, FFIType.cstring], returns: FFIType.ptr },
     talon_open_or_create: { args: [FFIType.cstring, FFIType.cstring], returns: FFIType.ptr },
@@ -284,6 +295,10 @@ function loadBunBackend(resolvedPath: string): NativeBackend {
   const syms = lib.symbols;
 
   return {
+    version() {
+      const p = syms.talon_version();
+      return p ? new CString(p).toString() : "unknown";
+    },
     createEmpty(indexDir, schemaJson) {
       const d = cstr(indexDir);
       const s = cstr(schemaJson);
@@ -380,6 +395,7 @@ function loadNapiBackend(resolvedPath: string): NativeBackend {
     );
   }
   return {
+    version: () => (typeof addon.version === "function" ? addon.version() : "unknown"),
     createEmpty: (indexDir, schemaJson) => addon.createEmpty(indexDir, schemaJson) ?? null,
     openOrCreate: (indexDir, schemaJson) => addon.openOrCreate(indexDir, schemaJson) ?? null,
     buildAndOpen: (jsonlPath, indexDir, schemaJson, threads) =>
@@ -454,6 +470,11 @@ export class TalonNativeIndex {
       throw new Error(`${label} failed${detail ? `: ${detail}` : ""}`);
     }
     return new TalonNativeIndex(backend, h);
+  }
+
+  /** Return the embedded native library build version (`"<semver>+<git_sha>"`). */
+  static version(libPath?: string): string {
+    return loadBackend(libPath).version();
   }
 
   /** Create a brand-new empty index (throws if `indexDir` already contains an index). */

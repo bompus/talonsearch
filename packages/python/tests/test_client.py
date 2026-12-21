@@ -49,7 +49,12 @@ class TalonPythonClientTest(unittest.TestCase):
                         else TalonHttpClient(f"http://127.0.0.1:{port}")
                     ) as uds,
                 ):
-                    self.assertTrue(http.health()["ok"])
+                    health = http.health()
+                    self.assertTrue(health["ok"])
+                    self.assertEqual(
+                        TalonNativeIndex.version(),
+                        f"{health['version']}+{health['git_sha']}",
+                    )
                     http.create_index(
                         "articles",
                         schema={

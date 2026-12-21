@@ -78,7 +78,12 @@ try {
     $http = new TalonHttpClient("http://127.0.0.1:{$port}");
     $uds = $unixSock !== null ? new TalonHttpClient('http://localhost', $unixSock) : $http;
 
-    assertTrue(($http->health()['ok'] ?? false) === true, 'health ok');
+    $health = $http->health();
+    assertTrue(($health['ok'] ?? false) === true, 'health ok');
+    assertTrue(
+        TalonNativeIndex::version() === (($health['version'] ?? '') . '+' . ($health['git_sha'] ?? '')),
+        'native version matches daemon health version+git_sha',
+    );
     $http->createIndex('articles', [
         'schema' => [
             'stemmer' => 'english',

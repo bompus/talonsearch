@@ -98,7 +98,11 @@ fn main() -> std::io::Result<()> {
     for arg in &args[1..] {
         match arg.as_str() {
             "--version" | "-V" => {
-                println!("talonsearch-pg-cdc {}", env!("CARGO_PKG_VERSION"));
+                println!(
+                    "talonsearch-pg-cdc {} ({})",
+                    talonsearch_core::VERSION,
+                    talonsearch_core::GIT_SHA
+                );
                 return Ok(());
             }
             "--help" | "-h" => {

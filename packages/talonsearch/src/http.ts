@@ -431,7 +431,7 @@ export class TalonHttpClient {
     throw new TalonHttpError(resp.status, errMsg ?? resp.statusText, errCode);
   }
 
-  async health(): Promise<{ ok: boolean; version: string; indexes: string[] }> {
+  async health(): Promise<{ ok: boolean; version: string; git_sha?: string; indexes: string[] }> {
     return this.requestJson("GET", "/health");
   }
 
