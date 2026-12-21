@@ -34,9 +34,12 @@ same script without the flag and stops when the recorded version, source tree
 hashes, or README headline numbers differ from what is being tagged.
 
 Then prepare one release commit that moves the `Unreleased` entries into a
-dated version section and sets `Cargo.toml` and `packages/talonsearch/package.json`
-versions to match. Once verified on `main`, tag `v<version>`. Publishing,
-tagging, flipping visibility public, and announcing wait for the maintainer's go.
+dated version section and sets `Cargo.toml`, `packages/talonsearch/package.json`
+(including `@talonsearch/*` `optionalDependencies`), and
+`packages/python/pyproject.toml` versions to match. Once verified on `main`,
+tag `v<version>` (plus `packages/go/v<version>` for the Go submodule).
+Publishing, tagging, flipping visibility public, and announcing wait for the
+maintainer's go.
 
 ## Rust invariants
 

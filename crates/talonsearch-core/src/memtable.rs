@@ -172,11 +172,6 @@ impl L0Memtable {
     }
 
     #[inline]
-    pub fn wal_bytes(&self) -> u64 {
-        self.inner.read().wal_bytes_written
-    }
-
-    #[inline]
     pub fn term_df(&self, stem: &str) -> u32 {
         if self.is_empty() {
             return 0;
@@ -290,11 +285,6 @@ impl L0Memtable {
             self.count.fetch_sub(removed, Ordering::Release);
         }
         Ok(new_offset)
-    }
-
-    /// Append CRC32-framed Delete to WAL, mark any L0 copy dead, and return new WAL offset.
-    pub fn delete(&self, doc_id: u64) -> std::io::Result<u64> {
-        self.delete_batch(&[doc_id])
     }
 
     fn apply_delete_in_mem(&self, doc_id: u64) {

@@ -276,7 +276,19 @@ func (c *Client) Search(ctx context.Context, index, query string, opts *SearchOp
 	return &out, nil
 }
 
+// SearchStructured executes a structured `SearchRequest` object (`{"query": {"kind": ...}, ...}`).
+func (c *Client) SearchStructured(ctx context.Context, index string, request map[string]any) (*SearchResponse, error) {
+	var out SearchResponse
+	if err := c.doJSON(ctx, http.MethodPost, "/indexes/"+url.PathEscape(index)+"/search", request, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
 func (c *Client) MultiSearch(ctx context.Context, index string, items []MultiSearchItem) (*MultiSearchResponse, error) {
+	if items == nil {
+		items = []MultiSearchItem{}
+	}
 	payload := struct {
 		Requests []MultiSearchItem `json:"requests"`
 	}{Requests: items}
@@ -288,6 +300,9 @@ func (c *Client) MultiSearch(ctx context.Context, index string, items []MultiSea
 }
 
 func (c *Client) Upsert(ctx context.Context, index string, docs []Doc) (int, error) {
+	if docs == nil {
+		docs = []Doc{}
+	}
 	var out struct {
 		OK    bool `json:"ok"`
 		Count int  `json:"count"`
@@ -299,6 +314,9 @@ func (c *Client) Upsert(ctx context.Context, index string, docs []Doc) (int, err
 }
 
 func (c *Client) IngestSegment(ctx context.Context, index string, docs []Doc, threads int) (int, error) {
+	if docs == nil {
+		docs = []Doc{}
+	}
 	route := "/indexes/" + url.PathEscape(index) + "/documents?mode=segment"
 	if threads > 0 {
 		route += "&threads=" + strconv.Itoa(threads)
@@ -328,6 +346,9 @@ func (c *Client) GetDoc(ctx context.Context, index string, id uint64) (*Doc, err
 }
 
 func (c *Client) GetDocs(ctx context.Context, index string, ids []uint64) ([]*Doc, error) {
+	if ids == nil {
+		ids = []uint64{}
+	}
 	payload := struct {
 		IDs []uint64 `json:"ids"`
 	}{IDs: ids}
@@ -346,6 +367,9 @@ func (c *Client) Delete(ctx context.Context, index string, id uint64) error {
 }
 
 func (c *Client) DeleteBatch(ctx context.Context, index string, ids []uint64) (int, error) {
+	if ids == nil {
+		ids = []uint64{}
+	}
 	payload := struct {
 		IDs []uint64 `json:"ids"`
 	}{IDs: ids}

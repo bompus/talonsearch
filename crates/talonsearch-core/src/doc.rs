@@ -65,7 +65,7 @@ impl FilterSpec {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum QueryKind {
     Terms {
         terms: Vec<String>,
@@ -117,6 +117,26 @@ pub struct SearchRequest {
     pub include_docs: bool,
 }
 
+impl Default for SearchRequest {
+    fn default() -> Self {
+        Self {
+            query: QueryKind::Terms {
+                terms: Vec::new(),
+                require_all: false,
+                field_mask: FieldMask::All,
+                highlight_body: false,
+            },
+            filter: FilterSpec::default(),
+            limit: default_limit(),
+            offset: 0,
+            need_exact_total: false,
+            need_facets: false,
+            enable_proximity_boost: default_proximity_boost(),
+            include_docs: false,
+        }
+    }
+}
+
 impl SearchRequest {
     #[inline]
     pub fn effective_limit(&self) -> usize {
@@ -151,6 +171,22 @@ pub struct ParsedSearchRequest {
     pub highlight_body: bool,
     #[serde(default)]
     pub include_docs: bool,
+}
+
+impl Default for ParsedSearchRequest {
+    fn default() -> Self {
+        Self {
+            query: String::new(),
+            limit: default_limit(),
+            offset: 0,
+            filter: FilterSpec::default(),
+            need_exact_total: false,
+            need_facets: false,
+            enable_proximity_boost: default_proximity_boost(),
+            highlight_body: false,
+            include_docs: false,
+        }
+    }
 }
 
 impl ParsedSearchRequest {

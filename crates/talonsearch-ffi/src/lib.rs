@@ -123,6 +123,8 @@ pub struct FfiResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub count: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub code: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
 
@@ -139,6 +141,7 @@ impl FfiResponse {
             l0_docs: None,
             segment_count: None,
             count: None,
+            code: None,
             error: None,
         }
     }
@@ -175,7 +178,10 @@ impl FfiResponse {
         Self { count: Some(count), ..Self::empty_ok() }
     }
     pub(crate) fn err(msg: impl ToString) -> Self {
-        Self { ok: false, error: Some(msg.to_string()), ..Self::empty_ok() }
+        Self { ok: false, code: Some("error"), error: Some(msg.to_string()), ..Self::empty_ok() }
+    }
+    pub(crate) fn err_code(code: &'static str, msg: impl ToString) -> Self {
+        Self { ok: false, code: Some(code), error: Some(msg.to_string()), ..Self::empty_ok() }
     }
 }
 
@@ -187,9 +193,10 @@ pub fn execute_ffi_command(engine: &TalonEngine, cmd: FfiCommand) -> FfiResponse
         }
         FfiCommand::MultiSearch { requests } => {
             if requests.len() > MAX_MSEARCH_BATCH {
-                return FfiResponse::err(format!(
-                    "msearch batch exceeds maximum of {MAX_MSEARCH_BATCH} requests"
-                ));
+                return FfiResponse::err_code(
+                    "invalid_request",
+                    format!("msearch batch exceeds maximum of {MAX_MSEARCH_BATCH} requests"),
+                );
             }
             let out = requests.iter().map(|r| engine.search(r)).collect();
             FfiResponse::ok_results(out)
@@ -250,6 +257,12 @@ pub(crate) fn parse_schema_str(raw: Option<&str>) -> Result<IndexSchema, String>
     serde_json::from_str(s).map_err(|e| format!("invalid schema JSON: {e}"))
 }
 
+const FLAG_EXACT_TOTAL: u32 = 1;
+const FLAG_PROXIMITY_BOOST: u32 = 2;
+const FLAG_HAS_TENANT: u32 = 4;
+const FLAG_HAS_YEAR_MIN: u32 = 8;
+const FLAG_HAS_YEAR_MAX: u32 = 16;
+
 #[expect(clippy::too_many_arguments, reason = "shared zero-JSON search helper for C-ABI and N-API")]
 pub(crate) fn run_search_fast(
     engine: &TalonEngine,
@@ -265,14 +278,18 @@ pub(crate) fn run_search_fast(
     out_scores: &mut [f32],
     out_total: &mut u64,
 ) -> u32 {
+    if limit == 0 || out_ids.is_empty() || out_scores.is_empty() {
+        *out_total = 0;
+        return 0;
+    }
     let lim = (limit as usize).clamp(1, FAST_MAX_LIMIT).min(out_ids.len()).min(out_scores.len());
     let mut req = parse_query(q_str, lim);
-    req.need_exact_total = (flags & 1) != 0;
-    req.enable_proximity_boost = (flags & 2) != 0;
+    req.need_exact_total = (flags & FLAG_EXACT_TOTAL) != 0;
+    req.enable_proximity_boost = (flags & FLAG_PROXIMITY_BOOST) != 0;
     req.filter = FilterSpec {
-        tenant_id: ((flags & 4) != 0).then_some(tenant_id),
-        year_min: ((flags & 8) != 0).then_some(year_min),
-        year_max: ((flags & 16) != 0).then_some(year_max),
+        tenant_id: ((flags & FLAG_HAS_TENANT) != 0).then_some(tenant_id),
+        year_min: ((flags & FLAG_HAS_YEAR_MIN) != 0).then_some(year_min),
+        year_max: ((flags & FLAG_HAS_YEAR_MAX) != 0).then_some(year_max),
         status: status.filter(|s| !s.is_empty()).map(ToOwned::to_owned),
         category: category.filter(|s| !s.is_empty()).map(ToOwned::to_owned),
     };
@@ -492,10 +509,22 @@ pub unsafe extern "C" fn talon_search_fast(
         set_last_error("null pointer passed to talon_search_fast");
         return 0;
     }
+    if limit == 0 {
+        *out_total = 0;
+        return 0;
+    }
     if let Ok(n) = catch_unwind(AssertUnwindSafe(|| {
-        let Some(q_str) = cstr_non_empty(query) else {
-            *out_total = 0;
-            return 0;
+        let q_str = match cstr_strict(query) {
+            Ok(Some(s)) if !s.is_empty() => s,
+            Ok(_) => {
+                *out_total = 0;
+                return 0;
+            }
+            Err(e) => {
+                set_last_error(e);
+                *out_total = 0;
+                return 0;
+            }
         };
         let st = match cstr_strict(status) {
             Ok(s) => s,

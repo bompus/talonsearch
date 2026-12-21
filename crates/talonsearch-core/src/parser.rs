@@ -1,4 +1,4 @@
-use crate::doc::{FieldMask, FilterSpec, QueryKind, SearchRequest, MAX_SEARCH_LIMIT};
+use crate::doc::{FieldMask, QueryKind, SearchRequest, MAX_SEARCH_LIMIT};
 
 /// Parse a user/Sphinx-like query string into a structured `SearchRequest`.
 ///
@@ -13,6 +13,12 @@ pub fn parse_query(input: &str, limit: usize) -> SearchRequest {
     let limit = limit.clamp(1, MAX_SEARCH_LIMIT);
     let mut rest = input.trim();
     let mut field_mask = FieldMask::All;
+    let make_req = |query: QueryKind, enable_proximity_boost: bool| SearchRequest {
+        query,
+        limit,
+        enable_proximity_boost,
+        ..SearchRequest::default()
+    };
 
     if let Some(after_at) = rest.strip_prefix("@(") {
         if let Some(close) = after_at.find(')') {
@@ -32,61 +38,28 @@ pub fn parse_query(input: &str, limit: usize) -> SearchRequest {
                 .filter(|s| !s.is_empty())
                 .map(str::to_lowercase)
                 .collect();
-            return SearchRequest {
-                query: QueryKind::Phrase { terms, highlight_body: false },
-                filter: FilterSpec::default(),
-                limit,
-                offset: 0,
-                need_exact_total: false,
-                need_facets: false,
-                enable_proximity_boost: false,
-                include_docs: false,
-            };
+            return make_req(QueryKind::Phrase { terms, highlight_body: false }, false);
         }
     }
 
     if rest.starts_with('*') && rest.ends_with('*') && rest.len() >= 4 && !rest.contains(' ') {
         let needle = rest[1..rest.len() - 1].to_lowercase();
-        return SearchRequest {
-            query: QueryKind::Infix { needle, field_mask },
-            filter: FilterSpec::default(),
-            limit,
-            offset: 0,
-            need_exact_total: true,
-            need_facets: false,
-            enable_proximity_boost: false,
-            include_docs: false,
-        };
+        return make_req(QueryKind::Infix { needle, field_mask }, false);
     }
 
     if !rest.contains(' ') {
         if let Some(word) = rest.strip_prefix('~') {
             if !word.is_empty() && !word.contains('~') {
-                return SearchRequest {
-                    query: QueryKind::Fuzzy { term: word.to_lowercase(), max_dist: 1 },
-                    filter: FilterSpec::default(),
-                    limit,
-                    offset: 0,
-                    need_exact_total: false,
-                    need_facets: false,
-                    enable_proximity_boost: false,
-                    include_docs: false,
-                };
+                return make_req(
+                    QueryKind::Fuzzy { term: word.to_lowercase(), max_dist: 1 },
+                    false,
+                );
             }
         }
         if let Some((word, dist_str)) = rest.split_once('~') {
             if !word.is_empty() {
                 let max_dist = dist_str.parse::<u8>().unwrap_or(1).clamp(1, 2);
-                return SearchRequest {
-                    query: QueryKind::Fuzzy { term: word.to_lowercase(), max_dist },
-                    filter: FilterSpec::default(),
-                    limit,
-                    offset: 0,
-                    need_exact_total: false,
-                    need_facets: false,
-                    enable_proximity_boost: false,
-                    include_docs: false,
-                };
+                return make_req(QueryKind::Fuzzy { term: word.to_lowercase(), max_dist }, false);
             }
         }
     }
@@ -118,14 +91,5 @@ pub fn parse_query(input: &str, limit: usize) -> SearchRequest {
         require_all = false;
     }
 
-    SearchRequest {
-        query: QueryKind::Terms { terms, require_all, field_mask, highlight_body: false },
-        filter: FilterSpec::default(),
-        limit,
-        offset: 0,
-        need_exact_total: false,
-        need_facets: false,
-        enable_proximity_boost: true,
-        include_docs: false,
-    }
+    make_req(QueryKind::Terms { terms, require_all, field_mask, highlight_body: false }, true)
 }

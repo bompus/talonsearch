@@ -392,6 +392,23 @@ export function createTalonHandler(
           throw new BadRequestError("invalid_json", "JSON body must be an object");
         }
         const body = parsed as Record<string, unknown>;
+        const allowedPostKeys = new Set([
+          "q",
+          "query",
+          "limit",
+          "offset",
+          "filter",
+          "need_exact_total",
+          "need_facets",
+          "enable_proximity_boost",
+          "highlight_body",
+          "include_docs",
+        ]);
+        for (const key of Object.keys(body)) {
+          if (!allowedPostKeys.has(key)) {
+            throw new BadRequestError("unknown_field", `unknown field '${key}' in POST body`);
+          }
+        }
         limit = clampLimit(body["limit"], defaultLimit, maxLimit);
         offset = clampOffset(body["offset"]);
         filter = parseStrictFilterObject(body["filter"]);
@@ -520,6 +537,20 @@ export function createTalonHandler(
           corsOrigin,
         );
       }
+      if (err instanceof TypeError || err instanceof RangeError) {
+        return jsonResponse(
+          400,
+          { ok: false, code: "bad_request", error: err.message },
+          corsOrigin,
+        );
+      }
+      if (err instanceof Error && /invalid|unknown field|missing field/i.test(err.message)) {
+        return jsonResponse(
+          400,
+          { ok: false, code: "invalid_query", error: err.message },
+          corsOrigin,
+        );
+      }
       return jsonResponse(
         500,
         { ok: false, code: "internal_error", error: "search backend request failed" },
@@ -545,7 +576,22 @@ export function createTalonNodeHandler(
     const host =
       (Array.isArray(req.headers["host"]) ? req.headers["host"][0] : req.headers["host"]) ??
       "localhost";
-    const url = `http://${host}${req.url ?? "/"}`;
+    const rawUrl = `http://${host}${req.url ?? "/"}`;
+    let url: string;
+    try {
+      url = new URL(rawUrl).toString();
+    } catch {
+      res.statusCode = 400;
+      makeHeaders(corsOrigin, { "content-type": "application/json; charset=utf-8" }).forEach(
+        (value, key) => {
+          res.setHeader(key, value);
+        },
+      );
+      res.end(
+        JSON.stringify({ ok: false, code: "invalid_url", error: "invalid Host or request URL" }),
+      );
+      return;
+    }
 
     const headers = new Headers();
     for (const [k, v] of Object.entries(req.headers)) {

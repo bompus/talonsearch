@@ -24,7 +24,7 @@ fn print_usage() {
            --user <user>            PostgreSQL user (default: postgres)\n  \
            --password <pw>          PostgreSQL password (prefer PGPASSWORD env var)\n  \
            --database <db>          PostgreSQL database (default: postgres)\n  \
-           --sslmode <mode>         disable | prefer | require | no-verify (default: prefer)\n  \
+           --sslmode <mode>         disable | prefer | require | verify-ca | verify-full | no-verify (default: prefer)\n  \
            --sslrootcert <pem>      Custom PEM root CA bundle for TLS verification\n\n\
          REPLICATION & INDEX OPTIONS:\n  \
            --slot <name>            Logical replication slot name (required)\n  \
@@ -79,6 +79,18 @@ fn apply_pg_url(
     }
 }
 
+fn parse_bool_flag(inline_val: Option<&str>, flag_name: &str) -> bool {
+    match inline_val {
+        None => true,
+        Some(v) if v.eq_ignore_ascii_case("true") || v == "1" => true,
+        Some(v) if v.eq_ignore_ascii_case("false") || v == "0" => false,
+        Some(other) => {
+            eprintln!("invalid boolean value for {flag_name}: {other}");
+            std::process::exit(2);
+        }
+    }
+}
+
 fn main() -> std::io::Result<()> {
     let args: Vec<String> = env::args().collect();
 
@@ -126,8 +138,13 @@ fn main() -> std::io::Result<()> {
         }
     }
     if let Ok(v) = env::var("PGPORT") {
-        if let Ok(p) = v.parse::<u16>() {
-            port = p;
+        if !v.is_empty() {
+            port = v.parse::<u16>().map_err(|_| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("invalid PGPORT: {v}"),
+                )
+            })?;
         }
     }
     if let Ok(v) = env::var("PGUSER") {
@@ -136,7 +153,9 @@ fn main() -> std::io::Result<()> {
         }
     }
     if let Ok(v) = env::var("PGPASSWORD") {
-        password = Some(v);
+        if !v.is_empty() {
+            password = Some(v);
+        }
     }
     if let Ok(v) = env::var("PGDATABASE") {
         if !v.is_empty() {
@@ -211,8 +230,8 @@ fn main() -> std::io::Result<()> {
             "--sslrootcert" => ssl_root_cert = Some(PathBuf::from(take_val("--sslrootcert"))),
             "--slot" => slot = take_val("--slot"),
             "--publication" => publication = take_val("--publication"),
-            "--create-slot" => create_slot = true,
-            "--backfill" => backfill = true,
+            "--create-slot" => create_slot = parse_bool_flag(inline_val, "--create-slot"),
+            "--backfill" => backfill = parse_bool_flag(inline_val, "--backfill"),
             "--compact-every" => {
                 let v = take_val("--compact-every");
                 compact_every = Some(v.parse::<u64>().unwrap_or_else(|_| {
@@ -238,7 +257,7 @@ fn main() -> std::io::Result<()> {
                     std::process::exit(2);
                 }));
             }
-            "--print-ready" => print_ready = true,
+            "--print-ready" => print_ready = parse_bool_flag(inline_val, "--print-ready"),
             other => {
                 eprintln!("unknown argument: {other}\nRun `talonsearch-pg-cdc --help` for usage.");
                 std::process::exit(2);

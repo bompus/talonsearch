@@ -13,6 +13,7 @@ use talonsearch_core::TalonEngine;
 
 /// Column mapping from one PostgreSQL table (`schema.table`) to TalonSearch `DocInput` fields.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TableMapping {
     pub schema: String,
     pub table: String,
@@ -71,6 +72,9 @@ pub struct CdcProcessor {
     checkpoint_path: Option<PathBuf>,
     in_tx: bool,
     pending: Vec<PendingOp>,
+    /// Maps `doc_id -> last index in `pending`` for O(1) TOAST lookups inside large transactions.
+    pending_idx: FxHashMap<u64, usize>,
+    wal_dirty: bool,
     pub stats: CdcStats,
 }
 
@@ -117,6 +121,8 @@ impl CdcProcessor {
             checkpoint_path,
             in_tx: false,
             pending: Vec::new(),
+            pending_idx: FxHashMap::default(),
+            wal_dirty: false,
             stats: CdcStats { last_lsn, ..CdcStats::default() },
         })
     }
@@ -135,8 +141,11 @@ impl CdcProcessor {
 
     pub fn record_checkpoint(&mut self, lsn: u64) -> io::Result<()> {
         if lsn > self.stats.last_lsn {
-            // Ensure engine WAL writes are durable on disk before advancing the LSN checkpoint.
-            self.engine.sync_wal()?;
+            // Only fsync engine WAL when mapped writes were applied since the last checkpoint.
+            if self.wal_dirty {
+                self.engine.sync_wal()?;
+                self.wal_dirty = false;
+            }
             self.stats.last_lsn = lsn;
             if let Some(ref p) = self.checkpoint_path {
                 write_lsn_atomic(p, lsn)?;
@@ -156,6 +165,7 @@ impl CdcProcessor {
         if self.pending.is_empty() {
             return Ok(());
         }
+        self.pending_idx.clear();
         let mut upserts: Vec<DocInput> = Vec::new();
         let mut deletes: Vec<u64> = Vec::new();
         for op in self.pending.drain(..) {
@@ -181,18 +191,27 @@ impl CdcProcessor {
         if !upserts.is_empty() {
             self.engine.upsert_batch_live(upserts)?;
         }
+        self.wal_dirty = true;
         Ok(())
     }
 
     fn apply_or_queue(&mut self, op: PendingOp) -> io::Result<()> {
         if self.in_tx {
+            let doc_id = match &op {
+                PendingOp::Upsert(doc) => doc.id,
+                PendingOp::Delete(id) => *id,
+            };
+            let idx = self.pending.len();
             self.pending.push(op);
+            self.pending_idx.insert(doc_id, idx);
             return Ok(());
         }
         match op {
-            PendingOp::Upsert(doc) => self.engine.upsert_live(doc),
-            PendingOp::Delete(id) => self.engine.delete_live(id),
+            PendingOp::Upsert(doc) => self.engine.upsert_live(doc)?,
+            PendingOp::Delete(id) => self.engine.delete_live(id)?,
         }
+        self.wal_dirty = true;
+        Ok(())
     }
 
     pub fn apply_message(&mut self, msg: PgOutputMsg) -> io::Result<()> {
@@ -200,6 +219,7 @@ impl CdcProcessor {
             PgOutputMsg::Begin { .. } => {
                 self.in_tx = true;
                 self.pending.clear();
+                self.pending_idx.clear();
             }
             PgOutputMsg::Relation { rel_id, namespace, name, columns, .. } => {
                 let key = format!("{namespace}.{name}");
@@ -248,22 +268,30 @@ impl CdcProcessor {
                 }
             }
             PgOutputMsg::Insert { rel_id, tuple } => {
-                if let Some(doc) = self.tuple_to_doc(rel_id, &tuple, None)? {
+                if let Some(doc) = self.tuple_to_doc(rel_id, &tuple, None, None)? {
                     self.apply_or_queue(PendingOp::Upsert(doc))?;
                     self.stats.inserts += 1;
                 }
             }
             PgOutputMsg::Update { rel_id, old_tuple, new_tuple } => {
+                let mut changed_old_id = None;
                 if let Some(ref old) = old_tuple {
                     if let (Some(old_id), Some(new_id)) =
                         (self.extract_id(rel_id, old)?, self.extract_id(rel_id, &new_tuple)?)
                     {
                         if old_id != new_id {
-                            self.apply_or_queue(PendingOp::Delete(old_id))?;
+                            changed_old_id = Some(old_id);
                         }
                     }
                 }
-                if let Some(doc) = self.tuple_to_doc(rel_id, &new_tuple, old_tuple.as_deref())? {
+                // Build the replacement doc BEFORE deleting `old_id` so unchanged TOAST columns
+                // resolve cleanly against the previous row even across primary-key updates.
+                let new_doc =
+                    self.tuple_to_doc(rel_id, &new_tuple, old_tuple.as_deref(), changed_old_id)?;
+                if let Some(old_id) = changed_old_id {
+                    self.apply_or_queue(PendingOp::Delete(old_id))?;
+                }
+                if let Some(doc) = new_doc {
                     self.apply_or_queue(PendingOp::Upsert(doc))?;
                     self.stats.updates += 1;
                 }
@@ -311,12 +339,11 @@ impl CdcProcessor {
     }
 
     fn lookup_existing_for_toast(&self, id: u64) -> Option<DocInput> {
-        for op in self.pending.iter().rev() {
-            match op {
-                PendingOp::Upsert(d) if d.id == id => return Some(d.clone()),
-                PendingOp::Delete(del_id) if *del_id == id => return None,
-                _ => {}
-            }
+        if let Some(&idx) = self.pending_idx.get(&id) {
+            return match &self.pending[idx] {
+                PendingOp::Upsert(d) => Some(d.clone()),
+                PendingOp::Delete(_) => None,
+            };
         }
         self.engine.get_doc(id)
     }
@@ -326,6 +353,7 @@ impl CdcProcessor {
         rel_id: u32,
         tuple: &[TupleValue],
         old_tuple: Option<&[TupleValue]>,
+        toast_lookup_id: Option<u64>,
     ) -> io::Result<Option<DocInput>> {
         let Some(rel) = self.relations.get(&rel_id) else {
             return Ok(None);
@@ -334,7 +362,11 @@ impl CdcProcessor {
             return Ok(None);
         };
         let has_toast = tuple.iter().any(|v| matches!(v, TupleValue::UnchangedToast));
-        let prev_doc = if has_toast { self.lookup_existing_for_toast(id) } else { None };
+        let prev_doc = if has_toast {
+            self.lookup_existing_for_toast(toast_lookup_id.unwrap_or(id))
+        } else {
+            None
+        };
 
         let field_str = |idx: usize, fallback: fn(&DocInput) -> &str| -> String {
             match tuple.get(idx) {

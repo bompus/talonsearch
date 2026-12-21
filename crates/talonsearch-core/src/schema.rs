@@ -11,6 +11,7 @@ pub enum StemmerMode {
 
 /// Per-index schema controlling tokenization, stemming, infix grams, field weights, and synonyms.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct IndexSchema {
     #[serde(default)]
     pub stemmer: StemmerMode,

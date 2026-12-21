@@ -56,6 +56,7 @@ impl Drop for ConnGuard {
 struct IndexRegistry {
     data_dir: PathBuf,
     allow_local_import: bool,
+    read_only_live: bool,
     cors_origin: Option<String>,
     indexes: ArcSwap<FxHashMap<String, Arc<TalonEngine>>>,
     mutate_lock: Mutex<()>,
@@ -66,6 +67,7 @@ impl IndexRegistry {
     fn open(
         data_dir: PathBuf,
         allow_local_import: bool,
+        read_only_live: bool,
         cors_origin: Option<String>,
     ) -> std::io::Result<Self> {
         fs::create_dir_all(&data_dir)?;
@@ -75,7 +77,12 @@ impl IndexRegistry {
             let path = entry.path();
             if path.is_dir() && path.join("manifest.json").exists() {
                 if let Some(name) = path.file_name().and_then(|s| s.to_str()) {
-                    match TalonEngine::open(&path) {
+                    let res = if read_only_live {
+                        TalonEngine::open_read_only_live(&path)
+                    } else {
+                        TalonEngine::open(&path)
+                    };
+                    match res {
                         Ok(eng) => {
                             map.insert(name.to_owned(), Arc::new(eng));
                         }
@@ -90,6 +97,7 @@ impl IndexRegistry {
         Ok(Self {
             data_dir,
             allow_local_import,
+            read_only_live,
             cors_origin,
             indexes: ArcSwap::from_pointee(map),
             mutate_lock: Mutex::new(()),
@@ -114,6 +122,14 @@ impl IndexRegistry {
         jsonl_path: Option<&Path>,
         threads: usize,
     ) -> Result<Arc<TalonEngine>, (&'static str, &'static str, String)> {
+        if self.read_only_live {
+            return Err((
+                "403 Forbidden",
+                "read_only",
+                "daemon is running in --read-only-live mode; send writes to the writer process"
+                    .to_owned(),
+            ));
+        }
         if !is_valid_index_name(name) {
             return Err((
                 "400 Bad Request",
@@ -121,7 +137,9 @@ impl IndexRegistry {
                 "invalid index name (allowed: 1-64 ASCII letters, digits, '-', '_')".to_owned(),
             ));
         }
-        if self.indexes.load().contains_key(name) {
+        let _guard = self.mutate_lock.lock();
+        let cur = self.indexes.load();
+        if cur.contains_key(name) {
             return Err((
                 "409 Conflict",
                 "index_exists",
@@ -144,15 +162,6 @@ impl IndexRegistry {
                     .map_err(|e| ("500 Internal Server Error", "create_failed", e.to_string()))?,
             ),
         };
-        let _guard = self.mutate_lock.lock();
-        let cur = self.indexes.load();
-        if cur.contains_key(name) {
-            return Err((
-                "409 Conflict",
-                "index_exists",
-                format!("index '{name}' was created concurrently"),
-            ));
-        }
         let mut next = (**cur).clone();
         next.insert(name.to_owned(), Arc::clone(&eng));
         self.indexes.store(Arc::new(next));
@@ -160,18 +169,21 @@ impl IndexRegistry {
     }
 
     fn delete(&self, name: &str) -> Result<bool, std::io::Error> {
-        let removed = {
-            let _guard = self.mutate_lock.lock();
-            let cur = self.indexes.load();
-            if !cur.contains_key(name) {
-                return Ok(false);
-            }
-            let mut next = (**cur).clone();
-            let old = next.remove(name);
-            self.indexes.store(Arc::new(next));
-            old
-        };
-        drop(removed);
+        if self.read_only_live {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "daemon is running in --read-only-live mode",
+            ));
+        }
+        let _guard = self.mutate_lock.lock();
+        let cur = self.indexes.load();
+        if !cur.contains_key(name) {
+            return Ok(false);
+        }
+        let mut next = (**cur).clone();
+        let old = next.remove(name);
+        self.indexes.store(Arc::new(next));
+        drop(old);
         let dir = self.data_dir.join(name);
         if dir.exists() {
             fs::remove_dir_all(dir)?;
@@ -568,7 +580,10 @@ enum LineRead {
     Ok,
     Eof,
     TooLong,
+    InvalidUtf8,
 }
+
+const MAX_HTTP_TOTAL_HEADER_BYTES: usize = 64 * 1024;
 
 fn read_bounded_line<R: BufRead>(r: &mut R, out: &mut String, max_bytes: usize) -> LineRead {
     out.clear();
@@ -605,8 +620,21 @@ fn read_bounded_line<R: BufRead>(r: &mut R, out: &mut String, max_bytes: usize) 
             *out = s;
             LineRead::Ok
         }
-        Err(_) => LineRead::TooLong,
+        Err(_) => LineRead::InvalidUtf8,
     }
+}
+
+fn send_err_close<W: Write>(
+    w: &mut W,
+    json_buf: &mut Vec<u8>,
+    resp_buf: &mut Vec<u8>,
+    cors: Option<&str>,
+    status: &str,
+    code: &str,
+    msg: &str,
+) {
+    write_json_err(json_buf, code, msg);
+    let _ = write_http_response(w, resp_buf, status, json_buf, true, cors, None);
 }
 
 fn handle_http_stream<S: Read + Write>(stream: S, reg: Arc<IndexRegistry>) {
@@ -616,20 +644,32 @@ fn handle_http_stream<S: Read + Write>(stream: S, reg: Arc<IndexRegistry>) {
     let mut body: Vec<u8> = Vec::with_capacity(4096);
     let mut json_buf: Vec<u8> = Vec::with_capacity(4096);
     let mut resp_buf: Vec<u8> = Vec::with_capacity(4352);
+    let cors = reg.cors_origin.as_deref();
 
     loop {
         match read_bounded_line(&mut reader, &mut req_line, MAX_HTTP_HEADER_BYTES) {
             LineRead::Eof => return,
             LineRead::TooLong => {
-                write_json_err(&mut json_buf, "header_too_large", "request line exceeds 16 KiB");
-                let _ = write_http_response(
+                send_err_close(
                     reader.get_mut(),
+                    &mut json_buf,
                     &mut resp_buf,
+                    cors,
                     "431 Request Header Fields Too Large",
-                    &json_buf,
-                    true,
-                    reg.cors_origin.as_deref(),
-                    None,
+                    "header_too_large",
+                    "request line exceeds 16 KiB",
+                );
+                return;
+            }
+            LineRead::InvalidUtf8 => {
+                send_err_close(
+                    reader.get_mut(),
+                    &mut json_buf,
+                    &mut resp_buf,
+                    cors,
+                    "400 Bad Request",
+                    "invalid_request_line",
+                    "request line is not valid UTF-8",
                 );
                 return;
             }
@@ -642,31 +682,57 @@ fn handle_http_stream<S: Read + Write>(stream: S, reg: Arc<IndexRegistry>) {
         let mut parts = line.split_whitespace();
         let method = parts.next().unwrap_or("");
         let target = parts.next().unwrap_or("/");
+        let version = parts.next().unwrap_or("HTTP/1.1");
         let (path_only, query_str) = target.split_once('?').unwrap_or((target, ""));
 
-        let mut content_length = 0usize;
+        let mut content_length: Option<usize> = None;
         let mut bad_content_length = false;
         let mut is_chunked = false;
         let mut expect_continue = false;
-        let mut close_conn = false;
+        let mut close_conn = version.eq_ignore_ascii_case("HTTP/1.0");
+        let mut total_hdr_bytes = req_line.len();
 
         loop {
             match read_bounded_line(&mut reader, &mut hline, MAX_HTTP_HEADER_BYTES) {
                 LineRead::Eof => return,
                 LineRead::TooLong => {
-                    write_json_err(&mut json_buf, "header_too_large", "HTTP header exceeds 16 KiB");
-                    let _ = write_http_response(
+                    send_err_close(
                         reader.get_mut(),
+                        &mut json_buf,
                         &mut resp_buf,
+                        cors,
                         "431 Request Header Fields Too Large",
-                        &json_buf,
-                        true,
-                        reg.cors_origin.as_deref(),
-                        None,
+                        "header_too_large",
+                        "HTTP header exceeds 16 KiB",
+                    );
+                    return;
+                }
+                LineRead::InvalidUtf8 => {
+                    send_err_close(
+                        reader.get_mut(),
+                        &mut json_buf,
+                        &mut resp_buf,
+                        cors,
+                        "400 Bad Request",
+                        "invalid_header",
+                        "HTTP header is not valid UTF-8",
                     );
                     return;
                 }
                 LineRead::Ok => {}
+            }
+            total_hdr_bytes += hline.len();
+            if total_hdr_bytes > MAX_HTTP_TOTAL_HEADER_BYTES {
+                send_err_close(
+                    reader.get_mut(),
+                    &mut json_buf,
+                    &mut resp_buf,
+                    cors,
+                    "431 Request Header Fields Too Large",
+                    "header_too_large",
+                    "total HTTP headers exceed 64 KiB",
+                );
+                return;
             }
             let h = hline.trim_end_matches(['\r', '\n']);
             if h.is_empty() {
@@ -676,8 +742,10 @@ fn handle_http_stream<S: Read + Write>(stream: S, reg: Arc<IndexRegistry>) {
                 let val = v.trim();
                 if k.eq_ignore_ascii_case("content-length") {
                     match val.parse::<usize>() {
-                        Ok(n) => content_length = n,
-                        Err(_) => bad_content_length = true,
+                        Ok(n) if content_length.is_none() || content_length == Some(n) => {
+                            content_length = Some(n);
+                        }
+                        _ => bad_content_length = true,
                     }
                 } else if k.eq_ignore_ascii_case("transfer-encoding")
                     && val.as_bytes().windows(7).any(|w| w.eq_ignore_ascii_case(b"chunked"))
@@ -687,57 +755,54 @@ fn handle_http_stream<S: Read + Write>(stream: S, reg: Arc<IndexRegistry>) {
                     && val.eq_ignore_ascii_case("100-continue")
                 {
                     expect_continue = true;
-                } else if k.eq_ignore_ascii_case("connection") && val.eq_ignore_ascii_case("close")
-                {
-                    close_conn = true;
+                } else if k.eq_ignore_ascii_case("connection") {
+                    for tok in val.split(',').map(str::trim) {
+                        if tok.eq_ignore_ascii_case("close") {
+                            close_conn = true;
+                        } else if tok.eq_ignore_ascii_case("keep-alive")
+                            && version.eq_ignore_ascii_case("HTTP/1.0")
+                        {
+                            close_conn = false;
+                        }
+                    }
                 }
             }
         }
 
         if bad_content_length {
-            write_json_err(
-                &mut json_buf,
-                "invalid_content_length",
-                "invalid Content-Length header",
-            );
-            let _ = write_http_response(
+            send_err_close(
                 reader.get_mut(),
+                &mut json_buf,
                 &mut resp_buf,
+                cors,
                 "400 Bad Request",
-                &json_buf,
-                true,
-                reg.cors_origin.as_deref(),
-                None,
+                "invalid_content_length",
+                "invalid or conflicting Content-Length header",
             );
             return;
         }
         if is_chunked {
-            write_json_err(
+            send_err_close(
+                reader.get_mut(),
                 &mut json_buf,
+                &mut resp_buf,
+                cors,
+                "501 Not Implemented",
                 "unsupported_transfer_encoding",
                 "Transfer-Encoding: chunked is not supported; send a Content-Length header",
             );
-            let _ = write_http_response(
-                reader.get_mut(),
-                &mut resp_buf,
-                "501 Not Implemented",
-                &json_buf,
-                true,
-                reg.cors_origin.as_deref(),
-                None,
-            );
             return;
         }
+        let content_length = content_length.unwrap_or(0);
         if content_length > MAX_HTTP_BODY_BYTES {
-            write_json_err(&mut json_buf, "payload_too_large", "payload exceeds 64 MiB limit");
-            let _ = write_http_response(
+            send_err_close(
                 reader.get_mut(),
+                &mut json_buf,
                 &mut resp_buf,
+                cors,
                 "413 Payload Too Large",
-                &json_buf,
-                true,
-                reg.cors_origin.as_deref(),
-                None,
+                "payload_too_large",
+                "payload exceeds 64 MiB limit",
             );
             return;
         }
@@ -1358,10 +1423,12 @@ fn print_help() {
            --http <addr|none>       TCP listen address or 'none' (env: TALONSEARCH_HTTP, default: 127.0.0.1:7700)\n  \
            --http-unix <path>       Unix domain socket path (alias: --unix-socket; env: TALONSEARCH_HTTP_UNIX)\n  \
            --cors-origin <origin>   Enable CORS with Access-Control-Allow-Origin (env: TALONSEARCH_CORS_ORIGIN)\n  \
-           --allow-local-import     Allow POST /indexes/:name with local jsonl_path\n  \
+           --allow-local-import     Allow POST /indexes/:name with local jsonl_path (env: TALONSEARCH_ALLOW_LOCAL_IMPORT)\n  \
+           --read-only-live         Open indexes via state.shm read_only_live (co-located with talonsearch-pg-cdc; env: TALONSEARCH_READ_ONLY_LIVE)\n  \
            -V, --version            Print version and exit\n  \
            -h, --help               Print this help and exit\n\n\
          ENDPOINTS:\n  \
+           GET    /\n  \
            GET    /health\n  \
            GET    /indexes\n  \
            POST   /indexes/:name\n  \
@@ -1370,13 +1437,30 @@ fn print_help() {
            GET    /indexes/:name/search?q=<query>&limit=20\n  \
            POST   /indexes/:name/search\n  \
            POST   /indexes/:name/msearch\n  \
-           POST   /indexes/:name/documents\n  \
+           POST   /indexes/:name/documents[?mode=segment&threads=N]\n  \
+           POST   /indexes/:name/documents/get\n  \
+           DELETE /indexes/:name/documents\n  \
            GET    /indexes/:name/documents/:id\n  \
            DELETE /indexes/:name/documents/:id\n  \
            POST   /indexes/:name/flush\n  \
            POST   /indexes/:name/compact",
         env!("CARGO_PKG_VERSION")
     );
+}
+
+fn parse_env_bool(name: &str) -> bool {
+    env::var(name).is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+}
+
+fn parse_cli_bool(inline_val: Option<&str>, flag: &str) -> bool {
+    match inline_val {
+        None | Some("true" | "1") => true,
+        Some("false" | "0") => false,
+        Some(other) => {
+            eprintln!("invalid value for {flag}: {other} (expected true|false)");
+            std::process::exit(2);
+        }
+    }
 }
 
 fn main() -> std::io::Result<()> {
@@ -1393,7 +1477,8 @@ fn main() -> std::io::Result<()> {
         env::var("TALONSEARCH_HTTP_UNIX").ok().filter(|s| !s.is_empty()).map(PathBuf::from);
     let mut cors_origin: Option<String> =
         env::var("TALONSEARCH_CORS_ORIGIN").ok().filter(|s| !s.is_empty());
-    let mut allow_local_import = false;
+    let mut allow_local_import = parse_env_bool("TALONSEARCH_ALLOW_LOCAL_IMPORT");
+    let mut read_only_live = parse_env_bool("TALONSEARCH_READ_ONLY_LIVE");
 
     let mut i = 1;
     while i < args.len() {
@@ -1422,16 +1507,12 @@ fn main() -> std::io::Result<()> {
                 http_unix = Some(PathBuf::from(take_val(flag)));
             }
             "--cors-origin" => cors_origin = Some(take_val("--cors-origin")),
-            "--allow-local-import" => match inline_val {
-                None | Some("true" | "1") => allow_local_import = true,
-                Some("false" | "0") => allow_local_import = false,
-                Some(other) => {
-                    eprintln!(
-                        "invalid value for --allow-local-import: {other} (expected true|false)"
-                    );
-                    std::process::exit(2);
-                }
-            },
+            "--allow-local-import" => {
+                allow_local_import = parse_cli_bool(inline_val, "--allow-local-import");
+            }
+            "--read-only-live" => {
+                read_only_live = parse_cli_bool(inline_val, "--read-only-live");
+            }
             "--version" | "-V" => {
                 println!("talonsearchd {}", env!("CARGO_PKG_VERSION"));
                 return Ok(());
@@ -1455,7 +1536,12 @@ fn main() -> std::io::Result<()> {
         std::process::exit(2);
     }
 
-    let reg = Arc::new(IndexRegistry::open(data_dir.clone(), allow_local_import, cors_origin)?);
+    let reg = Arc::new(IndexRegistry::open(
+        data_dir.clone(),
+        allow_local_import,
+        read_only_live,
+        cors_origin,
+    )?);
     let mut joins = Vec::new();
     let mut listeners_desc = Vec::new();
 

@@ -428,15 +428,3 @@ pub fn highlight_snippet_opt(
 
     found_match.or(first_single).map(|(ms, me)| format_window(text, ms, me))
 }
-
-/// Streaming fallback highlighter (reuses thread-local stemmer, zero whole-doc `String` Vec,
-/// supports both ASCII and Unicode text).
-pub fn highlight_snippet(
-    body: &str,
-    query_stems: &[String],
-    is_phrase: bool,
-    mode: StemmerMode,
-) -> String {
-    highlight_snippet_opt(body, query_stems, is_phrase, mode)
-        .unwrap_or_else(|| body.chars().take(180).collect())
-}

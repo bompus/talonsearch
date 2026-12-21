@@ -33,13 +33,18 @@ def _resolve_library_path(explicit_path: str | None) -> str:
     else:
         filename = "libtalonsearch_ffi.so"
 
-    repo_root = Path(__file__).resolve().parents[4]
-    for candidate in (
-        repo_root / "target" / "release" / filename,
-        repo_root / "target" / "debug" / filename,
-        Path("/usr/local/lib") / filename,
-        Path("/usr/lib") / filename,
-    ):
+    parents = Path(__file__).resolve().parents
+    candidates: list[Path] = []
+    if len(parents) > 4:
+        repo_root = parents[4]
+        candidates.extend(
+            (
+                repo_root / "target" / "release" / filename,
+                repo_root / "target" / "debug" / filename,
+            )
+        )
+    candidates.extend((Path("/usr/local/lib") / filename, Path("/usr/lib") / filename))
+    for candidate in candidates:
         if candidate.is_file():
             return str(candidate)
     return filename
@@ -50,7 +55,13 @@ def _load_library(explicit_path: str | None) -> ctypes.CDLL:
     lib = _LIB_CACHE.get(resolved)
     if lib is not None:
         return lib
-    lib = ctypes.CDLL(resolved)
+    try:
+        lib = ctypes.CDLL(resolved)
+    except OSError as exc:
+        raise OSError(
+            f"Could not load TalonSearch native library '{resolved}': {exc}. "
+            "Set TALONSEARCH_LIB_PATH or pass lib_path to libtalonsearch_ffi.{so,dylib,dll}."
+        ) from exc
 
     c_char_p = ctypes.c_char_p
     c_void_p = ctypes.c_void_p
@@ -104,6 +115,12 @@ def _load_library(explicit_path: str | None) -> ctypes.CDLL:
 
     _LIB_CACHE[resolved] = lib
     return lib
+
+
+def _validate_u32(name: str, val: Any) -> int:
+    if isinstance(val, bool) or not isinstance(val, int) or val < 0 or val > 0xFFFF_FFFF:
+        raise ValueError(f"filter.{name} must be an integer in [0, 4294967295], got {val!r}")
+    return val
 
 
 def _validate_doc_id(doc_id: int) -> int:
@@ -237,9 +254,9 @@ class TalonNativeIndex:
                 | (_FLAG_HAS_YEAR_MIN if has_year_min else 0)
                 | (_FLAG_HAS_YEAR_MAX if has_year_max else 0)
             )
-            tenant_id = int(flt["tenant_id"]) if has_tenant else 0
-            year_min = int(flt["year_min"]) if has_year_min else 0
-            year_max = int(flt["year_max"]) if has_year_max else 0
+            tenant_id = _validate_u32("tenant_id", flt["tenant_id"]) if has_tenant else 0
+            year_min = _validate_u32("year_min", flt["year_min"]) if has_year_min else 0
+            year_max = _validate_u32("year_max", flt["year_max"]) if has_year_max else 0
             st = flt.get("status")
             cat = flt.get("category")
             n = self._lib.talon_search_fast(

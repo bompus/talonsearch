@@ -67,9 +67,12 @@ talonsearchd \
   --cors-origin https://app.example.com
 ```
 
+- Start with `--read-only-live` (`TALONSEARCH_READ_ONLY_LIVE=1`) when serving an index directory written by `talonsearch-pg-cdc` (avoids `writer.lock` conflict and syncs live via `state.shm`).
+- HTTP limits: `64 MiB` max request body, `64 KiB` max total headers, `512` concurrent keep-alive connections; `Transfer-Encoding: chunked` returns `501` (send `Content-Length`). Error responses return `{"ok":false,"code":"<machine_code>","error":"<message>"}`.
+
 | Method & Route                             | Purpose                                                                                                                                                           |
 | ------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `GET /`                                    | Service name, version, and index count                                                                                                                            |
+| `GET /`                                    | Service name, version, and supported route list                                                                                                                   |
 | `GET /health`                              | Version and loaded index list                                                                                                                                     |
 | `GET /indexes`                             | Sorted list of index names                                                                                                                                        |
 | `POST /indexes/:name`                      | Create empty index or build from `jsonl_path` (`409` if exists)                                                                                                   |
@@ -124,10 +127,12 @@ talonsearchd \
 String syntax (`q`):
 
 - Keyword / OR (with title-weighted proximity boost): `family | leave` or `family OR leave`
-- Boolean AND: `overtime AND california`
-- Exact phrase: `"paid family leave"`
-- Substring infix: `@(title,code) *ueen*`
-- Fuzzy edit distance (1–2): `atendance~1` or `~atendance`
+- Boolean AND: `overtime AND california` (`AND`/`OR` are uppercase; mixing both falls back to OR)
+- Exact phrase (single clause): `"paid family leave"`
+- Substring infix (single clause, `len >= 2`): `*ueen*` or `@(title,code) *ueen*`
+- Fuzzy edit distance (single clause, 1–2): `atendance~1` or `~atendance`
+- Limitations: `NOT`, `-term`, parentheses, and compound mixed clauses (e.g. `"phrase" AND term`) are not supported; non-alphanumeric punctuation is stripped into token separators.
+- Snippets (`highlight_body: true`): highlights matched terms/phrases with raw `<mark>...</mark>` tags (falling back to `title`/`code` when `body` has no match). Escape or sanitize snippets before rendering as raw HTML in web UIs.
 
 Structured JSON (`query.kind` is lowercase `"terms" | "phrase" | "infix" | "fuzzy"`):
 
@@ -142,6 +147,8 @@ Structured JSON (`query.kind` is lowercase `"terms" | "phrase" | "infix" | "fuzz
 ## PostgreSQL `pgoutput` Logical-Replication CDC
 
 `talonsearch-pg-cdc` speaks PostgreSQL v3 logical replication (`pgoutput` v1, `SCRAM-SHA-256`, `rustls` TLS) with zero database driver dependencies, per-transaction batching, and `UnchangedToast` preservation.
+
+Prerequisites on PostgreSQL: `wal_level = logical`, a `REPLICATION` role with `SELECT` on the mapped table(s), `CREATE PUBLICATION <pub> FOR TABLE <schema.table>`, and an unsigned integer (`BIGINT`/`INT >= 0`) primary key (UUID/string PKs and automatic `TRUNCATE` mirroring are not supported). `--sslmode require` enforces TLS certificate verification via `rustls` (pass `--sslrootcert <ca.pem>` for custom CAs or `--sslmode no-verify` for self-signed dev servers). To serve a CDC-owned index over HTTP, run `talonsearchd --read-only-live` or use `openReadOnlyLive` in-process.
 
 Example `mapping.json`:
 

@@ -433,6 +433,20 @@ fn build_segment_from_jsonl_slice(
     finalize_chunks_to_segment(&pool, threads, chunks, docstore_cdict.as_ref(), index_dir, schema)
 }
 
+fn merge_filter_map<K: Eq + Hash + Clone>(
+    chunks: &[ChunkOutput],
+    offsets: &[u32],
+    pick: impl Fn(&ChunkOutput) -> &FxHashMap<K, Vec<u32>>,
+    dst: &mut FxHashMap<K, RoaringBitmap>,
+) {
+    for (ci, ch) in chunks.iter().enumerate() {
+        let base = offsets[ci];
+        for (k, docs) in pick(ch) {
+            let _ = dst.entry(k.clone()).or_default().append(docs.iter().map(|&d| base + d));
+        }
+    }
+}
+
 fn finalize_chunks_to_segment(
     pool: &rayon::ThreadPool,
     threads: usize,
@@ -470,46 +484,13 @@ fn finalize_chunks_to_segment(
 
     // Merge the 4 Roaring filter maps in parallel (chunks are strictly sorted by doc_id).
     pool.scope(|s| {
-        let chunks_ref = &chunks;
-        let offsets_ref = &chunk_offsets;
-        let t_bm = &mut tenants_bm;
-        let st_bm = &mut statuses_bm;
-        let cat_bm = &mut categories_bm;
-        let y_bm = &mut years_bm;
-        s.spawn(move |_| {
-            for (ci, ch) in chunks_ref.iter().enumerate() {
-                let base = offsets_ref[ci];
-                for (&k, docs) in &ch.tenants {
-                    let _ = t_bm.entry(k).or_default().append(docs.iter().map(|&d| base + d));
-                }
-            }
-        });
-        s.spawn(move |_| {
-            for (ci, ch) in chunks_ref.iter().enumerate() {
-                let base = offsets_ref[ci];
-                for (k, docs) in &ch.statuses {
-                    let _ =
-                        st_bm.entry(k.clone()).or_default().append(docs.iter().map(|&d| base + d));
-                }
-            }
-        });
-        s.spawn(move |_| {
-            for (ci, ch) in chunks_ref.iter().enumerate() {
-                let base = offsets_ref[ci];
-                for (k, docs) in &ch.categories {
-                    let _ =
-                        cat_bm.entry(k.clone()).or_default().append(docs.iter().map(|&d| base + d));
-                }
-            }
-        });
-        s.spawn(move |_| {
-            for (ci, ch) in chunks_ref.iter().enumerate() {
-                let base = offsets_ref[ci];
-                for (&k, docs) in &ch.years {
-                    let _ = y_bm.entry(k).or_default().append(docs.iter().map(|&d| base + d));
-                }
-            }
-        });
+        let (cr, or) = (&chunks, &chunk_offsets);
+        let (t_bm, st_bm, cat_bm, y_bm) =
+            (&mut tenants_bm, &mut statuses_bm, &mut categories_bm, &mut years_bm);
+        s.spawn(move |_| merge_filter_map(cr, or, |ch| &ch.tenants, t_bm));
+        s.spawn(move |_| merge_filter_map(cr, or, |ch| &ch.statuses, st_bm));
+        s.spawn(move |_| merge_filter_map(cr, or, |ch| &ch.categories, cat_bm));
+        s.spawn(move |_| merge_filter_map(cr, or, |ch| &ch.years, y_bm));
     });
 
     // Parallel surface deduplication across workers.
@@ -1685,12 +1666,26 @@ fn borrow_body_from_raw(raw: &[u8], target_idx: usize) -> Option<&str> {
     None
 }
 
-fn borrow_single_col_str<'a>(
+fn read_varint_col_at(raw: &[u8], c: &mut usize, count: usize, target_idx: usize) -> Option<u32> {
+    let mut chosen = 0u32;
+    for i in 0..count {
+        if *c >= raw.len() {
+            return None;
+        }
+        let v = read_varint(raw, c);
+        if i == target_idx {
+            chosen = v;
+        }
+    }
+    Some(chosen)
+}
+
+fn read_str_col_bytes_at<'a>(
     raw: &'a [u8],
     c: &mut usize,
     count: usize,
     target_idx: usize,
-) -> Option<&'a str> {
+) -> Option<&'a [u8]> {
     let mut chosen = None;
     for i in 0..count {
         if *c >= raw.len() {
@@ -1700,7 +1695,7 @@ fn borrow_single_col_str<'a>(
         let bytes = raw.get(*c..*c + slen)?;
         *c += slen;
         if i == target_idx {
-            chosen = std::str::from_utf8(bytes).ok();
+            chosen = Some(bytes);
         }
     }
     chosen
@@ -1717,52 +1712,13 @@ fn borrow_title_and_code_from_raw(raw: &[u8], target_idx: usize) -> Option<(&str
         return None;
     }
     let mut c = 5usize;
-    for _ in 0..count {
-        if c >= raw.len() {
-            return None;
-        }
-        let _ = read_varint(raw, &mut c); // tenant_id
-    }
-    for _ in 0..count {
-        if c >= raw.len() {
-            return None;
-        }
-        let _ = read_varint(raw, &mut c); // year
-    }
-    for _ in 0..2 {
-        // skip category, status columns
-        for _ in 0..count {
-            if c >= raw.len() {
-                return None;
-            }
-            let slen = read_varint(raw, &mut c) as usize;
-            c = c.checked_add(slen)?;
-        }
-    }
-    let title = borrow_single_col_str(raw, &mut c, count, target_idx)?;
-    let code = borrow_single_col_str(raw, &mut c, count, target_idx)?;
+    let _ = read_varint_col_at(raw, &mut c, count, target_idx)?; // tenant_id
+    let _ = read_varint_col_at(raw, &mut c, count, target_idx)?; // year
+    let _ = read_str_col_bytes_at(raw, &mut c, count, target_idx)?; // category
+    let _ = read_str_col_bytes_at(raw, &mut c, count, target_idx)?; // status
+    let title = std::str::from_utf8(read_str_col_bytes_at(raw, &mut c, count, target_idx)?).ok()?;
+    let code = std::str::from_utf8(read_str_col_bytes_at(raw, &mut c, count, target_idx)?).ok()?;
     Some((title, code))
-}
-
-fn read_single_col_string(
-    raw: &[u8],
-    c: &mut usize,
-    count: usize,
-    target_idx: usize,
-) -> Option<String> {
-    let mut chosen = None;
-    for i in 0..count {
-        if *c >= raw.len() {
-            return None;
-        }
-        let slen = read_varint(raw, c) as usize;
-        let bytes = raw.get(*c..*c + slen)?;
-        *c += slen;
-        if i == target_idx {
-            chosen = Some(String::from_utf8_lossy(bytes).into_owned());
-        }
-    }
-    chosen
 }
 
 /// Decodes only the single `target_idx` document inside a columnar docstore block (avoids
@@ -1776,25 +1732,18 @@ fn decode_single_doc_from_raw(raw: &[u8], target_idx: usize, ext_id: u64) -> Opt
         return None;
     }
     let mut c = 5usize;
-    let mut tenant_id = 0u32;
-    for i in 0..count {
-        let v = read_varint(raw, &mut c);
-        if i == target_idx {
-            tenant_id = v;
-        }
-    }
-    let mut year = 0u32;
-    for i in 0..count {
-        let v = read_varint(raw, &mut c);
-        if i == target_idx {
-            year = v;
-        }
-    }
-    let category = read_single_col_string(raw, &mut c, count, target_idx)?;
-    let status = read_single_col_string(raw, &mut c, count, target_idx)?;
-    let title = read_single_col_string(raw, &mut c, count, target_idx)?;
-    let code = read_single_col_string(raw, &mut c, count, target_idx)?;
-    let body = read_single_col_string(raw, &mut c, count, target_idx)?;
+    let tenant_id = read_varint_col_at(raw, &mut c, count, target_idx)?;
+    let year = read_varint_col_at(raw, &mut c, count, target_idx)?;
+    let col_str = |c: &mut usize| -> Option<String> {
+        Some(
+            String::from_utf8_lossy(read_str_col_bytes_at(raw, c, count, target_idx)?).into_owned(),
+        )
+    };
+    let category = col_str(&mut c)?;
+    let status = col_str(&mut c)?;
+    let title = col_str(&mut c)?;
+    let code = col_str(&mut c)?;
+    let body = col_str(&mut c)?;
     Some(DocInput { id: ext_id, tenant_id, category, status, year, code, title, body })
 }
 
@@ -2050,7 +1999,7 @@ impl MmapSegment {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "truncated docids.bin"));
         }
 
-        let dict = TermDict::deserialize_zstd(&fs::read(index_dir.join("dict.zst"))?)?;
+        let dict = TermDict::deserialize_zstd_reader(fs::File::open(index_dir.join("dict.zst"))?)?;
         // Keep an open fd to `infix.zst` so live readers survive compaction unlinking the old dir.
         let infix_file = File::open(index_dir.join("infix.zst"))?;
         let (tenants, statuses, categories, years) =
@@ -2225,20 +2174,6 @@ impl MmapSegment {
     pub fn decode_stored_block(&self, block_idx: usize) -> Option<Vec<DocInput>> {
         let base_doc = (block_idx * DOC_STORE_BLOCK_SIZE) as u32;
         self.with_docstore_block_raw(block_idx, |raw| decode_all_docs_from_raw(raw, base_doc, self))
-    }
-
-    /// Zero-allocation borrowed access to a stored document's `body` string, reusing a thread-local
-    /// last-decompressed-block cache (eliminates 5 heap `String` allocations per snippet hit).
-    pub fn fetch_stored_body_with<R>(
-        &self,
-        internal_doc: u32,
-        f: impl FnOnce(&str) -> R,
-    ) -> Option<R> {
-        let block_idx = (internal_doc as usize) / DOC_STORE_BLOCK_SIZE;
-        let offset_in_block = (internal_doc as usize) % DOC_STORE_BLOCK_SIZE;
-        self.with_docstore_block_raw(block_idx, |raw| {
-            borrow_body_from_raw(raw, offset_in_block).map(f)
-        })
     }
 
     /// Zero-allocation snippet helper: tries `try_body(body)` in O(1) first; only when `body`

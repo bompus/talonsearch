@@ -206,6 +206,25 @@ impl FrontCodedStrings {
         &self.data[c..c + len]
     }
 
+    /// Returns the longest byte prefix guaranteed to be shared by every key in `blk`.
+    /// Because keys are sorted lexicographically, every key in `blk` lies in
+    /// `[first_key(blk), first_key(blk + 1))`, so the common prefix of those two boundaries
+    /// is an exact prefix of all keys in `blk` (empty for the final block).
+    #[inline]
+    pub fn block_common_prefix(&self, blk: usize) -> &[u8] {
+        if blk + 1 >= self.num_blocks() {
+            return &[];
+        }
+        let a = self.first_key(blk);
+        let b = self.first_key(blk + 1);
+        let max_len = a.len().min(b.len());
+        let mut i = 0usize;
+        while i < max_len && a[i] == b[i] {
+            i += 1;
+        }
+        &a[..i]
+    }
+
     #[inline]
     pub fn lookup(&self, key: &[u8]) -> Option<u32> {
         let nb = self.num_blocks();
@@ -400,6 +419,46 @@ impl FrontCodedStrings {
         (lo as usize, hi as usize)
     }
 
+    /// Returns the half-open block range `[lo, hi)` that may contain keys starting with `prefix`.
+    /// O(log B) binary search over block first-keys (used for 2/3-byte fuzzy prefix pruning).
+    #[inline]
+    pub fn block_range_for_prefix(&self, prefix: &[u8]) -> (usize, usize) {
+        let nb = self.num_blocks();
+        if nb == 0 || prefix.is_empty() {
+            return (0, nb);
+        }
+        let (b_lo, b_hi) = self.block_range_for_first_byte(prefix[0]);
+        if prefix.len() == 1 || b_lo >= b_hi {
+            return (b_lo, b_hi);
+        }
+        // Lower bound: first block whose `first_key >= prefix`, minus 1 (a matching key can sit in
+        // the tail of the preceding block).
+        let mut lo = b_lo;
+        let mut hi = b_hi;
+        while lo < hi {
+            let mid = lo + ((hi - lo) >> 1);
+            if self.first_key(mid) < prefix {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        let start = lo.saturating_sub(1).max(b_lo);
+        // Upper bound: first block whose `first_key` is strictly greater than all strings with `prefix`.
+        let mut lo2 = start;
+        let mut hi2 = b_hi;
+        while lo2 < hi2 {
+            let mid = lo2 + ((hi2 - lo2) >> 1);
+            let fk = self.first_key(mid);
+            if fk.starts_with(prefix) || fk < prefix {
+                lo2 = mid + 1;
+            } else {
+                hi2 = mid;
+            }
+        }
+        (start, lo2)
+    }
+
     #[inline]
     pub fn block_count(&self) -> usize {
         self.num_blocks()
@@ -447,29 +506,24 @@ pub fn pack_gram_key(s: &[u8]) -> u32 {
     }
 }
 
-#[inline]
-fn gram_bloom_bit(gk: u32) -> (usize, u64) {
-    let h = gk.wrapping_mul(0x9E37_79B9) >> 23;
-    ((h >> 6) as usize, 1u64 << (h & 63))
+/// Lazy in-memory block-level delta-varint 3-gram inverted index over all `surfaces` (`FC_BLOCK`
+/// IDs instead of surface IDs). Zero bytes on disk; built once on the first `FieldMask::All`
+/// infix query of length >= 3 so arbitrary substring search skips >99.9% of surface blocks.
+#[derive(Debug)]
+pub struct BodyBlockTrigrams {
+    keys: Vec<u32>,
+    offsets: Vec<u32>,
+    postings: Vec<u8>,
 }
 
-/// Computes a 512-bit 2-gram + 3-gram Bloom mask for a substring query (`needle`).
-#[inline]
-pub fn needle_bloom_mask(needle: &[u8]) -> [u64; 8] {
-    let mut mask = [0u64; 8];
-    if needle.len() >= 2 {
-        for w in needle.windows(2) {
-            let (word, bit) = gram_bloom_bit(pack_gram_key(w));
-            mask[word] |= bit;
-        }
+impl BodyBlockTrigrams {
+    #[inline]
+    pub fn lookup_block_bytes(&self, gram_key: u32) -> Option<&[u8]> {
+        let idx = self.keys.binary_search(&gram_key).ok()?;
+        let s = self.offsets[idx] as usize;
+        let e = self.offsets[idx + 1] as usize;
+        Some(&self.postings[s..e])
     }
-    if needle.len() >= 3 {
-        for w in needle.windows(3) {
-            let (word, bit) = gram_bloom_bit(pack_gram_key(w));
-            mask[word] |= bit;
-        }
-    }
-    mask
 }
 
 const TERM_DICT_MAGIC: u32 = 0x544C_4E34;
@@ -545,9 +599,9 @@ pub struct InfixDict {
     pub gram_offsets: Vec<u32>,
     /// Delta-varint encoded sorted surface IDs per gram (3–4× lower RSS than `Vec<u32>`).
     pub gram_postings: Vec<u8>,
-    /// Lazy per-block 512-bit 2-gram+3-gram Bloom filter over all surfaces (zero disk cost;
-    /// built once on the first `FieldMask::All` infix query to skip >99% of surface blocks).
-    body_block_blooms: OnceLock<Vec<[u64; 8]>>,
+    /// Lazy block-level 3-gram inverted index over all surfaces (zero disk cost; built once on
+    /// the first `FieldMask::All` infix query of length >= 3).
+    body_block_trigrams: OnceLock<BodyBlockTrigrams>,
 }
 
 /// Builds the split `TermDict` (stems + posting/position offsets) and `InfixDict` (surfaces + grams).
@@ -632,7 +686,7 @@ pub fn build_dicts(
             gram_keys,
             gram_offsets,
             gram_postings,
-            body_block_blooms: OnceLock::new(),
+            body_block_trigrams: OnceLock::new(),
         },
     )
 }
@@ -664,10 +718,6 @@ impl TermDict {
         zstd::encode_all(raw.as_slice(), DICT_ZSTD_LEVEL)
     }
 
-    pub fn deserialize_zstd(bytes: &[u8]) -> io::Result<Self> {
-        Self::deserialize_zstd_reader(bytes)
-    }
-
     pub fn deserialize_zstd_reader<R: Read>(reader: R) -> io::Result<Self> {
         let mut r = BufReader::with_capacity(64 * 1024, zstd::stream::read::Decoder::new(reader)?);
         let magic = read_u32_stream(&mut r)?;
@@ -694,72 +744,44 @@ impl InfixDict {
             gram_keys: Vec::new(),
             gram_offsets: vec![0],
             gram_postings: Vec::new(),
-            body_block_blooms: OnceLock::new(),
+            body_block_trigrams: OnceLock::new(),
         }
     }
 
-    /// Lazily builds and caches one 512-bit 2-gram + 3-gram Bloom filter per `FC_BLOCK` of
-    /// `self.surfaces` (2 bytes/surface RAM only if body-infix queries run; 0 bytes on disk).
-    pub fn body_block_blooms(&self) -> &[[u64; 8]] {
-        self.body_block_blooms.get_or_init(|| {
-            let nb = self.surfaces.block_count();
-            let mut blooms = vec![[0u64; 8]; nb];
-            let mut stack_buf = [0u8; 256];
-            let mut heap_buf: Vec<u8> = Vec::new();
-            let add_bytes = |bloom: &mut [u64; 8], bytes: &[u8]| {
-                if bytes.len() >= 2 {
-                    for w in bytes.windows(2) {
-                        let (word, bit) = gram_bloom_bit(pack_gram_key(w));
-                        bloom[word] |= bit;
+    /// Lazily builds and caches a delta-varint 3-gram inverted index mapping every 3-byte window
+    /// to the sorted `FC_BLOCK` IDs containing it (zero disk overhead, built once on first body
+    /// infix query via `FrontCodedStrings::for_each_in_blocks`).
+    pub fn body_block_trigrams(&self) -> &BodyBlockTrigrams {
+        self.body_block_trigrams.get_or_init(|| {
+            let mut gram_map: FxHashMap<u32, Vec<u32>> =
+                FxHashMap::with_capacity_and_hasher(16_384, FxBuildHasher);
+            self.surfaces.for_each_in_blocks(0, self.surfaces.block_count(), 3, 256, |sid, s| {
+                let blk = sid / (FC_BLOCK as u32);
+                for w in s.as_bytes().windows(3) {
+                    let gk = pack_gram_key(w);
+                    let list = gram_map.entry(gk).or_default();
+                    if list.last().copied() != Some(blk) {
+                        list.push(blk);
                     }
                 }
-                if bytes.len() >= 3 {
-                    for w in bytes.windows(3) {
-                        let (word, bit) = gram_bloom_bit(pack_gram_key(w));
-                        bloom[word] |= bit;
-                    }
-                }
-            };
-            for (blk, bloom) in blooms.iter_mut().enumerate() {
-                let base_id = blk * FC_BLOCK;
-                let blk_cnt = (self.surfaces.count as usize - base_id).min(FC_BLOCK);
-                let mut c = self.surfaces.block_offsets[blk] as usize;
-                let len0 = read_varint(&self.surfaces.data, &mut c) as usize;
-                let mut use_heap = len0 > stack_buf.len();
-                if use_heap {
-                    heap_buf.clear();
-                    heap_buf.extend_from_slice(&self.surfaces.data[c..c + len0]);
-                    add_bytes(bloom, &heap_buf);
-                } else {
-                    stack_buf[..len0].copy_from_slice(&self.surfaces.data[c..c + len0]);
-                    add_bytes(bloom, &stack_buf[..len0]);
-                }
-                c += len0;
-                let mut cur_len = len0;
-                for _ in 1..blk_cnt {
-                    let shared = read_varint(&self.surfaces.data, &mut c) as usize;
-                    let slen = read_varint(&self.surfaces.data, &mut c) as usize;
-                    let full_len = shared + slen;
-                    if !use_heap && full_len <= stack_buf.len() {
-                        stack_buf[shared..full_len]
-                            .copy_from_slice(&self.surfaces.data[c..c + slen]);
-                        cur_len = full_len;
-                        add_bytes(bloom, &stack_buf[..full_len]);
-                    } else {
-                        if !use_heap {
-                            heap_buf.clear();
-                            heap_buf.extend_from_slice(&stack_buf[..cur_len]);
-                            use_heap = true;
-                        }
-                        heap_buf.truncate(shared);
-                        heap_buf.extend_from_slice(&self.surfaces.data[c..c + slen]);
-                        cur_len = full_len;
-                        add_bytes(bloom, &heap_buf);
-                    }
-                    c += slen;
+            });
+            let mut entries: Vec<(u32, Vec<u32>)> = gram_map.into_iter().collect();
+            entries.sort_unstable_by_key(|(k, _)| *k);
+            let total_posts: usize = entries.iter().map(|(_, v)| v.len()).sum();
+            let mut keys = Vec::with_capacity(entries.len());
+            let mut offsets = Vec::with_capacity(entries.len() + 1);
+            let mut postings = Vec::with_capacity(total_posts * 2);
+            for (k, v) in entries {
+                keys.push(k);
+                offsets.push(postings.len() as u32);
+                let mut prev = 0u32;
+                for blk in v {
+                    write_varint(blk - prev, &mut postings);
+                    prev = blk;
                 }
             }
-            blooms
+            offsets.push(postings.len() as u32);
+            BodyBlockTrigrams { keys, offsets, postings }
         })
     }
 
@@ -833,10 +855,6 @@ impl InfixDict {
         zstd::encode_all(raw.as_slice(), DICT_ZSTD_LEVEL)
     }
 
-    pub fn deserialize_zstd(bytes: &[u8]) -> io::Result<Self> {
-        Self::deserialize_zstd_reader(bytes)
-    }
-
     pub fn deserialize_zstd_reader<R: Read>(reader: R) -> io::Result<Self> {
         let mut r = BufReader::with_capacity(64 * 1024, zstd::stream::read::Decoder::new(reader)?);
         let magic = read_u32_stream(&mut r)?;
@@ -896,7 +914,7 @@ impl InfixDict {
             gram_keys,
             gram_offsets,
             gram_postings,
-            body_block_blooms: OnceLock::new(),
+            body_block_trigrams: OnceLock::new(),
         })
     }
 }

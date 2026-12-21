@@ -302,17 +302,57 @@ fn send_standby_ack(stream: &mut PgStream, written_lsn: u64, flushed_lsn: u64) -
     stream.flush()
 }
 
-fn read_pg_frame(stream: &mut PgStream) -> io::Result<(u8, Vec<u8>)> {
+const MAX_PG_FRAME_BYTES: usize = 256 * 1024 * 1024;
+
+/// Reads a framed PostgreSQL backend message. If `allow_idle_timeout` is true, a `WouldBlock`/
+/// `TimedOut` on byte 0 returns `Ok(None)` so the caller can send a keepalive safely; a timeout
+/// *mid-frame* is always returned as an error to prevent permanent stream desynchronization.
+fn read_pg_frame_opt(
+    stream: &mut PgStream,
+    allow_idle_timeout: bool,
+) -> io::Result<Option<(u8, Vec<u8>)>> {
     let mut hdr = [0u8; 5];
-    stream.read_exact(&mut hdr)?;
+    if allow_idle_timeout {
+        loop {
+            match stream.read(&mut hdr[..1]) {
+                Ok(0) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "PostgreSQL connection closed",
+                    ));
+                }
+                Ok(_) => break,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e)
+                    if e.kind() == io::ErrorKind::WouldBlock
+                        || e.kind() == io::ErrorKind::TimedOut =>
+                {
+                    return Ok(None);
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        stream.read_exact(&mut hdr[1..])?;
+    } else {
+        stream.read_exact(&mut hdr)?;
+    }
     let tag = hdr[0];
     let len = u32::from_be_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]) as usize;
-    if len < 4 {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid PostgreSQL frame length"));
+    if !(4..=MAX_PG_FRAME_BYTES).contains(&len) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("invalid PostgreSQL frame length: {len}"),
+        ));
     }
     let mut payload = vec![0u8; len - 4];
     stream.read_exact(&mut payload)?;
-    Ok((tag, payload))
+    Ok(Some((tag, payload)))
+}
+
+fn read_pg_frame(stream: &mut PgStream) -> io::Result<(u8, Vec<u8>)> {
+    read_pg_frame_opt(stream, false)?.ok_or_else(|| {
+        io::Error::new(io::ErrorKind::UnexpectedEof, "unexpected empty PostgreSQL frame")
+    })
 }
 
 fn write_pg_msg(stream: &mut PgStream, tag: u8, body: &[u8]) -> io::Result<()> {
@@ -1043,11 +1083,18 @@ pub fn run_replication_stream(cfg: &PgReplConfig, processor: &mut CdcProcessor) 
             }
         } else if cfg.backfill && processor.last_lsn() == 0 {
             if let Some(row) = rows.first() {
-                let consistent = row
-                    .get(1)
-                    .and_then(|o| o.as_deref())
-                    .and_then(|s| parse_lsn(s).ok())
-                    .unwrap_or(0);
+                let raw_lsn = row.get(1).and_then(|o| o.as_deref()).ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "CREATE_REPLICATION_SLOT returned no consistent_point LSN",
+                    )
+                })?;
+                let consistent = parse_lsn(raw_lsn).map_err(|e| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("invalid consistent_point LSN '{raw_lsn}': {e}"),
+                    )
+                })?;
                 if let Some(Some(snap_name)) = row.get(2) {
                     run_snapshot_backfill(cfg, snap_name, consistent, processor)?;
                 }
@@ -1089,15 +1136,9 @@ pub fn run_replication_stream(cfg: &PgReplConfig, processor: &mut CdcProcessor) 
     let mut commits_this_session = 0u64;
 
     loop {
-        let (tag, payload) = match read_pg_frame(&mut stream) {
-            Ok(frame) => frame,
-            Err(e)
-                if e.kind() == io::ErrorKind::WouldBlock || e.kind() == io::ErrorKind::TimedOut =>
-            {
-                send_standby_ack(&mut stream, written_lsn, processor.last_lsn())?;
-                continue;
-            }
-            Err(e) => return Err(e),
+        let Some((tag, payload)) = read_pg_frame_opt(&mut stream, true)? else {
+            send_standby_ack(&mut stream, written_lsn, processor.last_lsn())?;
+            continue;
         };
 
         match tag {

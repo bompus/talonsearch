@@ -69,6 +69,9 @@ final class TalonHttpClient
      */
     public function createIndex(string $name, array $options = []): array
     {
+        if (array_key_exists('schema', $options) && $options['schema'] === []) {
+            $options['schema'] = new \stdClass();
+        }
         $body = $options === [] ? '{}' : json_encode($options, JSON_THROW_ON_ERROR);
         return $this->requestJson('POST', '/indexes/' . rawurlencode($name), $body);
     }
@@ -105,7 +108,11 @@ final class TalonHttpClient
             ] as $key
         ) {
             if (array_key_exists($key, $options) && $options[$key] !== null) {
-                $payload[$key] = $options[$key];
+                $val = $options[$key];
+                if ($key === 'filter' && $val === []) {
+                    $val = new \stdClass();
+                }
+                $payload[$key] = $val;
             }
         }
         return $this->requestJson(
@@ -294,7 +301,18 @@ final class TalonHttpClient
             throw new RuntimeException('TalonSearch HTTP request failed: ' . $err);
         }
         $status = (int) curl_getinfo($ch, CURLINFO_RESPONSE_CODE);
-        $decoded = $raw === '' ? [] : json_decode($raw, true);
+        $decoded = null;
+        if ($raw === '') {
+            $decoded = [];
+        } else {
+            try {
+                $decoded = json_decode($raw, true, 512, JSON_THROW_ON_ERROR);
+            } catch (\JsonException $e) {
+                if ($status >= 200 && $status < 300) {
+                    throw new RuntimeException('TalonSearch HTTP response was not valid JSON: ' . $e->getMessage(), 0, $e);
+                }
+            }
+        }
         if ($status < 200 || $status >= 300) {
             $code = is_array($decoded) && is_string($decoded['code'] ?? null)
                 ? $decoded['code']

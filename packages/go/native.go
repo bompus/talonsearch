@@ -7,15 +7,18 @@ package talonsearch
 
 #include <stdint.h>
 #include <stdlib.h>
+#include <string.h>
 
 #ifdef _WIN32
 #include <windows.h>
 static void* talon_dlopen(const char* path) { return (void*)LoadLibraryA(path); }
 static void* talon_dlsym(void* h, const char* sym) { return (void*)GetProcAddress((HMODULE)h, sym); }
+static char* talon_strdup(const char* s) { return s ? _strdup(s) : NULL; }
 #else
 #include <dlfcn.h>
 static void* talon_dlopen(const char* path) { return dlopen(path, RTLD_NOW | RTLD_LOCAL); }
 static void* talon_dlsym(void* h, const char* sym) { return dlsym(h, sym); }
+static char* talon_strdup(const char* s) { return s ? strdup(s) : NULL; }
 #endif
 
 typedef void* (*fn_create_empty)(const char*, const char*);
@@ -67,29 +70,30 @@ static int talon_load_api(const char* path, talon_api_t* out) {
 	return 0;
 }
 
-static void* call_create_empty(talon_api_t* api, const char* dir, const char* schema, const char** err_out) {
+// Duplicate TLS error string while still on the same OS thread so goroutine migration cannot UAF.
+static void* call_create_empty(talon_api_t* api, const char* dir, const char* schema, char** err_out) {
 	void* h = api->create_empty(dir, schema);
-	if (!h && err_out) *err_out = api->last_error();
+	if (!h && err_out) *err_out = talon_strdup(api->last_error());
 	return h;
 }
-static void* call_open_or_create(talon_api_t* api, const char* dir, const char* schema, const char** err_out) {
+static void* call_open_or_create(talon_api_t* api, const char* dir, const char* schema, char** err_out) {
 	void* h = api->open_or_create(dir, schema);
-	if (!h && err_out) *err_out = api->last_error();
+	if (!h && err_out) *err_out = talon_strdup(api->last_error());
 	return h;
 }
-static void* call_build_and_open(talon_api_t* api, const char* jsonl, const char* dir, const char* schema, uint32_t threads, const char** err_out) {
+static void* call_build_and_open(talon_api_t* api, const char* jsonl, const char* dir, const char* schema, uint32_t threads, char** err_out) {
 	void* h = api->build_and_open(jsonl, dir, schema, threads);
-	if (!h && err_out) *err_out = api->last_error();
+	if (!h && err_out) *err_out = talon_strdup(api->last_error());
 	return h;
 }
-static void* call_open(talon_api_t* api, const char* dir, const char** err_out) {
+static void* call_open(talon_api_t* api, const char* dir, char** err_out) {
 	void* h = api->open(dir);
-	if (!h && err_out) *err_out = api->last_error();
+	if (!h && err_out) *err_out = talon_strdup(api->last_error());
 	return h;
 }
-static void* call_open_ro_live(talon_api_t* api, const char* dir, const char** err_out) {
+static void* call_open_ro_live(talon_api_t* api, const char* dir, char** err_out) {
 	void* h = api->open_ro_live(dir);
-	if (!h && err_out) *err_out = api->last_error();
+	if (!h && err_out) *err_out = talon_strdup(api->last_error());
 	return h;
 }
 static uint32_t call_search_fast(
@@ -142,14 +146,35 @@ type NativeOptions struct {
 	Threads int
 }
 
+type fastScratch struct {
+	ids    [fastMaxLimit]uint64
+	scores [fastMaxLimit]float32
+}
+
+var fastScratchPool = sync.Pool{
+	New: func() any { return new(fastScratch) },
+}
+
 // NativeIndex is an in-process or zero-IPC shared-memory (`OpenReadOnlyLive`) TalonSearch handle
 // dynamically loaded from `libtalonsearch_ffi` with zero link-time or third-party Go dependencies.
+// Safe for concurrent multi-goroutine reads via RWMutex + pooled scratch buffers.
 type NativeIndex struct {
-	mu         sync.Mutex
-	api        *C.talon_api_t
-	handle     unsafe.Pointer
-	fastIDs    [fastMaxLimit]uint64
-	fastScores [fastMaxLimit]float32
+	mu     sync.RWMutex
+	api    *C.talon_api_t
+	handle unsafe.Pointer
+}
+
+type ffiResponse struct {
+	OK           bool            `json:"ok"`
+	Search       *SearchResponse `json:"search"`
+	Doc          *Doc            `json:"doc"`
+	Docs         []*Doc          `json:"docs"`
+	Schema       Schema          `json:"schema"`
+	Meta         *SegmentMeta    `json:"meta"`
+	L0Docs       int             `json:"l0_docs"`
+	SegmentCount int             `json:"segment_count"`
+	Count        int             `json:"count"`
+	Error        string          `json:"error"`
 }
 
 func resolveLibPath(explicit string) string {
@@ -220,6 +245,9 @@ func marshalOptionalSchema(s *Schema) (*C.char, error) {
 }
 
 func wrapNativeHandle(api *C.talon_api_t, h unsafe.Pointer, errPtr *C.char, op string) (*NativeIndex, error) {
+	if errPtr != nil {
+		defer C.free(unsafe.Pointer(errPtr))
+	}
 	if h == nil {
 		msg := "unknown native error"
 		if errPtr != nil {
@@ -370,8 +398,8 @@ func (idx *NativeIndex) Search(query string, opts *SearchOptions) (*SearchRespon
 	}
 
 	if lim <= fastMaxLimit && off == 0 && !o.NeedFacets && !o.HighlightBody && !o.IncludeDocs {
-		idx.mu.Lock()
-		defer idx.mu.Unlock()
+		idx.mu.RLock()
+		defer idx.mu.RUnlock()
 		if idx.handle == nil {
 			return nil, errors.New("NativeIndex has been closed")
 		}
@@ -408,6 +436,8 @@ func (idx *NativeIndex) Search(query string, opts *SearchOptions) (*SearchRespon
 		}
 		cQ := C.CString(query)
 		defer C.free(unsafe.Pointer(cQ))
+		buf := fastScratchPool.Get().(*fastScratch)
+		defer fastScratchPool.Put(buf)
 		var total C.uint64_t
 		n := int(C.call_search_fast(
 			idx.api,
@@ -420,13 +450,13 @@ func (idx *NativeIndex) Search(query string, opts *SearchOptions) (*SearchRespon
 			C.uint32_t(ymax),
 			cStatus,
 			cCat,
-			(*C.uint64_t)(unsafe.Pointer(&idx.fastIDs[0])),
-			(*C.float)(unsafe.Pointer(&idx.fastScores[0])),
+			(*C.uint64_t)(unsafe.Pointer(&buf.ids[0])),
+			(*C.float)(unsafe.Pointer(&buf.scores[0])),
 			&total,
 		))
 		hits := make([]SearchHit, n)
 		for i := 0; i < n; i++ {
-			hits[i] = SearchHit{ID: idx.fastIDs[i], Score: idx.fastScores[i]}
+			hits[i] = SearchHit{ID: buf.ids[i], Score: buf.scores[i]}
 		}
 		return &SearchResponse{Hits: hits, TotalHits: uint64(total)}, nil
 	}
@@ -445,16 +475,18 @@ func (idx *NativeIndex) Search(query string, opts *SearchOptions) (*SearchRespon
 	if o.Filter != nil {
 		cmd["filter"] = o.Filter
 	}
-	var resp struct {
-		OK     bool            `json:"ok"`
-		Search *SearchResponse `json:"search"`
-		Error  string          `json:"error"`
-	}
-	if err := idx.execJSON(cmd, &resp); err != nil {
+	resp, err := idx.execJSON(cmd)
+	if err != nil {
 		return nil, err
 	}
-	if !resp.OK {
-		return nil, errors.New(resp.Error)
+	return resp.Search, nil
+}
+
+// SearchStructured executes a structured `SearchRequest` object (`{"query": {"kind": ...}, ...}`).
+func (idx *NativeIndex) SearchStructured(request map[string]any) (*SearchResponse, error) {
+	resp, err := idx.execJSON(map[string]any{"op": "search", "request": request})
+	if err != nil {
+		return nil, err
 	}
 	return resp.Search, nil
 }
@@ -473,108 +505,67 @@ func (idx *NativeIndex) MultiSearch(items []MultiSearchItem) (*MultiSearchRespon
 }
 
 func (idx *NativeIndex) Upsert(doc Doc) error {
-	var resp struct {
-		OK    bool   `json:"ok"`
-		Error string `json:"error"`
-	}
-	if err := idx.execJSON(map[string]any{"op": "upsert", "doc": doc}, &resp); err != nil {
-		return err
-	}
-	if !resp.OK {
-		return errors.New(resp.Error)
-	}
-	return nil
+	_, err := idx.execJSON(map[string]any{"op": "upsert", "doc": doc})
+	return err
 }
 
 func (idx *NativeIndex) UpsertBatch(docs []Doc) (int, error) {
-	var resp struct {
-		OK    bool   `json:"ok"`
-		Count int    `json:"count"`
-		Error string `json:"error"`
+	if docs == nil {
+		docs = []Doc{}
 	}
-	if err := idx.execJSON(map[string]any{"op": "upsert_batch", "docs": docs}, &resp); err != nil {
+	resp, err := idx.execJSON(map[string]any{"op": "upsert_batch", "docs": docs})
+	if err != nil {
 		return 0, err
-	}
-	if !resp.OK {
-		return 0, errors.New(resp.Error)
 	}
 	return resp.Count, nil
 }
 
 func (idx *NativeIndex) IngestSegment(docs []Doc, threads int) (*SegmentMeta, error) {
+	if docs == nil {
+		docs = []Doc{}
+	}
 	cmd := map[string]any{"op": "ingest_segment", "docs": docs}
 	if threads > 0 {
 		cmd["threads"] = threads
 	}
-	var resp struct {
-		OK    bool         `json:"ok"`
-		Meta  *SegmentMeta `json:"meta"`
-		Error string       `json:"error"`
-	}
-	if err := idx.execJSON(cmd, &resp); err != nil {
+	resp, err := idx.execJSON(cmd)
+	if err != nil {
 		return nil, err
-	}
-	if !resp.OK {
-		return nil, errors.New(resp.Error)
 	}
 	return resp.Meta, nil
 }
 
 func (idx *NativeIndex) GetDoc(id uint64) (*Doc, error) {
-	var resp struct {
-		OK    bool   `json:"ok"`
-		Doc   *Doc   `json:"doc"`
-		Error string `json:"error"`
-	}
-	if err := idx.execJSON(map[string]any{"op": "get_doc", "id": id}, &resp); err != nil {
+	resp, err := idx.execJSON(map[string]any{"op": "get_doc", "id": id})
+	if err != nil {
 		return nil, err
-	}
-	if !resp.OK {
-		return nil, errors.New(resp.Error)
 	}
 	return resp.Doc, nil
 }
 
 func (idx *NativeIndex) GetDocs(ids []uint64) ([]*Doc, error) {
-	var resp struct {
-		OK    bool   `json:"ok"`
-		Docs  []*Doc `json:"docs"`
-		Error string `json:"error"`
+	if ids == nil {
+		ids = []uint64{}
 	}
-	if err := idx.execJSON(map[string]any{"op": "get_docs", "ids": ids}, &resp); err != nil {
+	resp, err := idx.execJSON(map[string]any{"op": "get_docs", "ids": ids})
+	if err != nil {
 		return nil, err
-	}
-	if !resp.OK {
-		return nil, errors.New(resp.Error)
 	}
 	return resp.Docs, nil
 }
 
 func (idx *NativeIndex) Delete(id uint64) error {
-	var resp struct {
-		OK    bool   `json:"ok"`
-		Error string `json:"error"`
-	}
-	if err := idx.execJSON(map[string]any{"op": "delete", "id": id}, &resp); err != nil {
-		return err
-	}
-	if !resp.OK {
-		return errors.New(resp.Error)
-	}
-	return nil
+	_, err := idx.execJSON(map[string]any{"op": "delete", "id": id})
+	return err
 }
 
 func (idx *NativeIndex) DeleteBatch(ids []uint64) (int, error) {
-	var resp struct {
-		OK    bool   `json:"ok"`
-		Count int    `json:"count"`
-		Error string `json:"error"`
+	if ids == nil {
+		ids = []uint64{}
 	}
-	if err := idx.execJSON(map[string]any{"op": "delete_batch", "ids": ids}, &resp); err != nil {
+	resp, err := idx.execJSON(map[string]any{"op": "delete_batch", "ids": ids})
+	if err != nil {
 		return 0, err
-	}
-	if !resp.OK {
-		return 0, errors.New(resp.Error)
 	}
 	return resp.Count, nil
 }
@@ -584,16 +575,9 @@ func (idx *NativeIndex) Flush(threads int) (*SegmentMeta, error) {
 	if threads > 0 {
 		cmd["threads"] = threads
 	}
-	var resp struct {
-		OK    bool         `json:"ok"`
-		Meta  *SegmentMeta `json:"meta"`
-		Error string       `json:"error"`
-	}
-	if err := idx.execJSON(cmd, &resp); err != nil {
+	resp, err := idx.execJSON(cmd)
+	if err != nil {
 		return nil, err
-	}
-	if !resp.OK {
-		return nil, errors.New(resp.Error)
 	}
 	return resp.Meta, nil
 }
@@ -603,60 +587,57 @@ func (idx *NativeIndex) Compact(threads int) (*SegmentMeta, error) {
 	if threads > 0 {
 		cmd["threads"] = threads
 	}
-	var resp struct {
-		OK    bool         `json:"ok"`
-		Meta  *SegmentMeta `json:"meta"`
-		Error string       `json:"error"`
-	}
-	if err := idx.execJSON(cmd, &resp); err != nil {
+	resp, err := idx.execJSON(cmd)
+	if err != nil {
 		return nil, err
-	}
-	if !resp.OK {
-		return nil, errors.New(resp.Error)
 	}
 	return resp.Meta, nil
 }
 
 func (idx *NativeIndex) Stats() (*StatsResponse, error) {
-	var resp struct {
-		OK           bool        `json:"ok"`
-		Schema       Schema      `json:"schema"`
-		Meta         SegmentMeta `json:"meta"`
-		L0Docs       int         `json:"l0_docs"`
-		SegmentCount int         `json:"segment_count"`
-		Error        string      `json:"error"`
-	}
-	if err := idx.execJSON(map[string]any{"op": "stats"}, &resp); err != nil {
+	resp, err := idx.execJSON(map[string]any{"op": "stats"})
+	if err != nil {
 		return nil, err
 	}
-	if !resp.OK {
-		return nil, errors.New(resp.Error)
+	var meta SegmentMeta
+	if resp.Meta != nil {
+		meta = *resp.Meta
 	}
 	return &StatsResponse{
 		OK:           true,
 		Schema:       resp.Schema,
-		Meta:         resp.Meta,
+		Meta:         meta,
 		L0Docs:       resp.L0Docs,
 		SegmentCount: resp.SegmentCount,
 	}, nil
 }
 
-func (idx *NativeIndex) execJSON(cmd any, out any) error {
+func (idx *NativeIndex) execJSON(cmd any) (*ffiResponse, error) {
 	rawCmd, err := json.Marshal(cmd)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	idx.mu.Lock()
-	defer idx.mu.Unlock()
+	idx.mu.RLock()
+	defer idx.mu.RUnlock()
 	if idx.handle == nil {
-		return errors.New("NativeIndex has been closed")
+		return nil, errors.New("NativeIndex has been closed")
 	}
 	cCmd := C.CString(string(rawCmd))
 	defer C.free(unsafe.Pointer(cCmd))
 	cResp := C.call_exec_json(idx.api, idx.handle, cCmd)
 	if cResp == nil {
-		return errors.New("talon_exec_json returned null")
+		return nil, errors.New("talon_exec_json returned null")
 	}
 	defer C.call_free_str(idx.api, cResp)
-	return json.Unmarshal([]byte(C.GoString(cResp)), out)
+	var resp ffiResponse
+	if err := json.Unmarshal([]byte(C.GoString(cResp)), &resp); err != nil {
+		return nil, err
+	}
+	if !resp.OK {
+		if resp.Error == "" {
+			return nil, errors.New("talonsearch native error")
+		}
+		return nil, errors.New(resp.Error)
+	}
+	return &resp, nil
 }

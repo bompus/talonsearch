@@ -29,8 +29,38 @@ interface FfiResponse {
 }
 
 const FAST_MAX_LIMIT = 256;
+const FLAG_EXACT_TOTAL = 1;
+const FLAG_PROXIMITY_BOOST = 2;
+const FLAG_HAS_TENANT = 4;
+const FLAG_HAS_YEAR_MIN = 8;
+const FLAG_HAS_YEAR_MAX = 16;
+const MAX_U32 = 0xffff_ffff;
+const ALLOWED_FILTER_KEYS = new Set(["tenant_id", "status", "category", "year_min", "year_max"]);
 const MAX_SAFE_BIGINT = BigInt(Number.MAX_SAFE_INTEGER);
 const textEncoder = new TextEncoder();
+
+function assertU32Filter(name: string, val: unknown): number {
+  if (typeof val !== "number" || !Number.isInteger(val) || val < 0 || val > MAX_U32) {
+    throw new RangeError(
+      `filter.${name} must be an integer in [0, ${MAX_U32}], got ${String(val)}`,
+    );
+  }
+  return val;
+}
+
+function validateFilterObject(filter: unknown): void {
+  if (filter === undefined) {
+    return;
+  }
+  if (!filter || typeof filter !== "object" || Array.isArray(filter)) {
+    throw new TypeError("filter must be a plain object");
+  }
+  for (const key of Object.keys(filter)) {
+    if (!ALLOWED_FILTER_KEYS.has(key)) {
+      throw new TypeError(`unknown filter key '${key}'`);
+    }
+  }
+}
 
 function assertSafeDocId(id: number): void {
   if (!Number.isSafeInteger(id) || id < 0) {
@@ -495,32 +525,45 @@ export class TalonNativeIndex {
       limit <= FAST_MAX_LIMIT
     ) {
       const f = opts?.filter;
+      validateFilterObject(f);
       let flags = 0;
       if (opts?.need_exact_total) {
-        flags |= 1;
+        flags |= FLAG_EXACT_TOTAL;
       }
       if (opts?.enable_proximity_boost ?? true) {
-        flags |= 2;
+        flags |= FLAG_PROXIMITY_BOOST;
       }
+      let tenantId = 0;
+      let yearMin = 0;
+      let yearMax = 0;
       if (f?.tenant_id !== undefined) {
-        flags |= 4;
+        tenantId = assertU32Filter("tenant_id", f.tenant_id);
+        flags |= FLAG_HAS_TENANT;
       }
       if (f?.year_min !== undefined) {
-        flags |= 8;
+        yearMin = assertU32Filter("year_min", f.year_min);
+        flags |= FLAG_HAS_YEAR_MIN;
       }
       if (f?.year_max !== undefined) {
-        flags |= 16;
+        yearMax = assertU32Filter("year_max", f.year_max);
+        flags |= FLAG_HAS_YEAR_MAX;
+      }
+      if (f?.status !== undefined && typeof f.status !== "string") {
+        throw new TypeError("filter.status must be a string");
+      }
+      if (f?.category !== undefined && typeof f.category !== "string") {
+        throw new TypeError("filter.category must be a string");
       }
 
       const count = this.fastSearch(
         query,
         limit,
         flags,
-        f?.tenant_id ?? 0,
-        f?.year_min ?? 0,
-        f?.year_max ?? 0,
-        f?.status ?? null,
-        f?.category ?? null,
+        tenantId,
+        yearMin,
+        yearMax,
+        f?.status || null,
+        f?.category || null,
       );
 
       const hits: SearchHit[] = new Array<SearchHit>(count);

@@ -1,3 +1,22 @@
+//! TalonSearch core embedded full-text search engine.
+//!
+//! # Quick start
+//! ```no_run
+//! use std::path::Path;
+//! use talonsearch_core::{DocInput, IndexSchema, TalonEngine};
+//!
+//! let eng = TalonEngine::open_or_create(Path::new("./idx"), IndexSchema::default())?;
+//! eng.upsert_live(DocInput {
+//!     id: 1,
+//!     title: "Paid Family Leave".into(),
+//!     body: "Eligibility handbook for registered nurses.".into(),
+//!     ..DocInput::default()
+//! })?;
+//! let res = eng.search_parsed("family | leave", 10);
+//! assert_eq!(res.hits[0].id, 1);
+//! # Ok::<(), std::io::Error>(())
+//! ```
+
 pub mod analyzer;
 pub mod codec;
 pub mod dict;
@@ -262,12 +281,26 @@ impl TalonEngine {
     fn load_manifest_segments(
         root_dir: &Path,
         manifest: &EngineManifest,
+        prev: Option<(&[ManifestSegment], &[Arc<MmapSegment>])>,
     ) -> std::io::Result<LoadedSegments> {
         let entries = manifest.segments.clone();
         let mut segments = Vec::with_capacity(entries.len());
         let mut tombstones = Vec::with_capacity(entries.len());
         for entry in &entries {
-            segments.push(Arc::new(MmapSegment::open(&root_dir.join(&entry.name))?));
+            // Reuse unchanged immutable mmap segments (preserving lazy infix, filter cache, and
+            // ext_id_perm) instead of re-opening and re-decompressing from disk on every flush.
+            let reused = prev.and_then(|(prev_entries, prev_segs)| {
+                prev_entries
+                    .iter()
+                    .zip(prev_segs)
+                    .find(|(pe, _)| pe.name == entry.name)
+                    .map(|(_, seg)| Arc::clone(seg))
+            });
+            let seg = match reused {
+                Some(s) => s,
+                None => Arc::new(MmapSegment::open(&root_dir.join(&entry.name))?),
+            };
+            segments.push(seg);
             tombstones.push(load_tombstone_file(root_dir, entry.tombstone_file.as_deref())?);
         }
         Ok((entries, segments, tombstones))
@@ -277,12 +310,13 @@ impl TalonEngine {
         root_dir: &Path,
         schema: &IndexSchema,
         writable: bool,
+        prev: Option<(&[ManifestSegment], &[Arc<MmapSegment>])>,
     ) -> std::io::Result<EngineSnapshot> {
         let manifest = Self::read_manifest(root_dir)?;
         let generation = manifest.generation;
         let next_seg_id = manifest.effective_next_seg_id();
         let (manifest_segments, segments, mut base_ts) =
-            Self::load_manifest_segments(root_dir, &manifest)?;
+            Self::load_manifest_segments(root_dir, &manifest, prev)?;
         let init_ts_arcs: Vec<Arc<RoaringBitmap>> =
             base_ts.iter().map(|b| Arc::new(b.clone())).collect();
         let init_meta = aggregate_meta(&segments, &init_ts_arcs);
@@ -334,7 +368,7 @@ impl TalonEngine {
     fn open_with_mode(root_dir: &Path, writable: bool) -> std::io::Result<Self> {
         let writer_flock = if writable { Some(Self::acquire_writer_lock(root_dir)?) } else { None };
         let schema = Self::read_schema(root_dir)?;
-        let snapshot = Self::load_snapshot_from_manifest(root_dir, &schema, writable)?;
+        let snapshot = Self::load_snapshot_from_manifest(root_dir, &schema, writable, None)?;
         let shm_path = root_dir.join("state.shm");
         let (shm_writer, shm_reader) = if writable {
             (
@@ -472,9 +506,12 @@ impl TalonEngine {
 
         let wal_path = self.root_dir.join("l0.wal");
         if shm_gen != cur.generation {
-            if let Ok(next_snap) =
-                Self::load_snapshot_from_manifest(&self.root_dir, &self.schema, false)
-            {
+            if let Ok(next_snap) = Self::load_snapshot_from_manifest(
+                &self.root_dir,
+                &self.schema,
+                false,
+                Some((&cur.manifest_segments, &cur.segments)),
+            ) {
                 self.snap.store(Arc::new(next_snap));
             }
         } else if shm_wal > cur.wal_offset {
@@ -569,7 +606,7 @@ impl TalonEngine {
         )?;
         self.publish_wal_mutation(&cur, new_off, &ids);
         if cur.l0.len() >= L0_AUTO_FLUSH_DOCS || new_off >= L0_AUTO_FLUSH_WAL_BYTES {
-            let _ = self.flush_l0_locked(default_threads());
+            let _ = self.compact_tiered_locked(default_threads());
         }
         Ok(count)
     }
@@ -656,6 +693,24 @@ impl TalonEngine {
         self.flush_l0_locked(num_threads)
     }
 
+    fn persist_kept_tombstone(
+        &self,
+        next_gen: u64,
+        entry: &ManifestSegment,
+        ts: &RoaringBitmap,
+        obsolete_files: &mut Vec<PathBuf>,
+    ) -> std::io::Result<Option<String>> {
+        if let Some(ref old_tf) = entry.tombstone_file {
+            obsolete_files.push(self.root_dir.join(old_tf));
+        }
+        if ts.is_empty() {
+            return Ok(None);
+        }
+        let tf_name = format!("tomb_{next_gen}_{}.roar", entry.name);
+        write_tombstone_file(&self.root_dir, &tf_name, ts)?;
+        Ok(Some(tf_name))
+    }
+
     fn flush_l0_locked(&self, num_threads: usize) -> std::io::Result<Option<SegmentMeta>> {
         let cur = self.snap.load();
         let l0_docs = cur.l0.snapshot_live_docs();
@@ -683,19 +738,7 @@ impl TalonEngine {
                 }
                 continue;
             }
-            let next_tf = if ts.is_empty() {
-                if let Some(ref old_tf) = entry.tombstone_file {
-                    obsolete_files.push(self.root_dir.join(old_tf));
-                }
-                None
-            } else {
-                let tf_name = format!("tomb_{next_gen}_{}.roar", entry.name);
-                write_tombstone_file(&self.root_dir, &tf_name, ts)?;
-                if let Some(ref old_tf) = entry.tombstone_file {
-                    obsolete_files.push(self.root_dir.join(old_tf));
-                }
-                Some(tf_name)
-            };
+            let next_tf = self.persist_kept_tombstone(next_gen, entry, ts, &mut obsolete_files)?;
             new_entries.push(ManifestSegment { name: entry.name.clone(), tombstone_file: next_tf });
             new_segments.push(Arc::clone(seg));
             new_tombstones.push(Arc::clone(ts));
@@ -826,26 +869,40 @@ impl TalonEngine {
 
     /// Size-ratio tiered maintenance:
     /// - `< 4` segments: flushes L0 in `O(N_L0)`.
-    /// - `>= 4` segments where the base segment is `>= 4×` larger than the tail with `< 20%` dead
-    ///   docs: merges only the tail segments + L0 into one medium segment, keeping the large base
-    ///   segment untouched (avoids rewriting the whole index on small flushes).
-    /// - Otherwise: full `compact()` into one optimal segment.
+    /// - `>= 4` segments: preserves any leading large segments whose live docs are `>= 4×` the
+    ///   remaining tail (with `< 20%` dead docs), compacting only the smaller tail + L0 into one
+    ///   segment. Falls back to full compaction into 1 segment when no large prefix qualifies.
     pub fn compact_tiered(&self, num_threads: usize) -> std::io::Result<Option<SegmentMeta>> {
         self.ensure_writable()?;
         let _w = self.write_lock.lock();
+        self.compact_tiered_locked(num_threads)
+    }
+
+    fn compact_tiered_locked(&self, num_threads: usize) -> std::io::Result<Option<SegmentMeta>> {
         let cur = self.snap.load();
         if cur.segments.len() < 4 {
             return self.flush_l0_locked(num_threads);
         }
-        let base_docs = u64::from(cur.segments[0].meta.doc_count);
-        let base_dead = cur.tombstones[0].len();
-        let tail_docs: u64 =
-            cur.segments[1..].iter().map(|s| u64::from(s.meta.doc_count)).sum::<u64>()
+        let mut suffix_docs: u64 =
+            cur.segments.iter().map(|s| u64::from(s.meta.doc_count)).sum::<u64>()
                 + cur.l0.len() as u64;
-        if base_docs >= tail_docs.saturating_mul(4) && base_dead.saturating_mul(5) < base_docs {
-            return self.compact_tail_locked(&cur, 1, num_threads).map(Some);
+        let mut keep_prefix = 0usize;
+        // Keep leading large segments as long as at least 2 tail segments remain to merge.
+        for i in 0..cur.segments.len().saturating_sub(2) {
+            let seg_docs = u64::from(cur.segments[i].meta.doc_count);
+            let seg_dead = cur.tombstones[i].len();
+            let tail_after = suffix_docs.saturating_sub(seg_docs);
+            if seg_docs > 0
+                && seg_docs >= tail_after.saturating_mul(4)
+                && seg_dead.saturating_mul(5) < seg_docs
+            {
+                keep_prefix = i + 1;
+                suffix_docs = tail_after;
+            } else {
+                break;
+            }
         }
-        self.compact_all_locked(&cur, num_threads).map(Some)
+        self.compact_tail_locked(&cur, keep_prefix, num_threads).map(Some)
     }
 
     fn compact_tail_locked(
@@ -879,19 +936,7 @@ impl TalonEngine {
         for i in 0..start_idx {
             let entry = &cur.manifest_segments[i];
             let ts = &cur.tombstones[i];
-            let next_tf = if ts.is_empty() {
-                if let Some(ref old_tf) = entry.tombstone_file {
-                    obsolete_files.push(self.root_dir.join(old_tf));
-                }
-                None
-            } else {
-                let tf = format!("tomb_{next_gen}_{}.roar", entry.name);
-                write_tombstone_file(&self.root_dir, &tf, ts)?;
-                if let Some(ref old_tf) = entry.tombstone_file {
-                    obsolete_files.push(self.root_dir.join(old_tf));
-                }
-                Some(tf)
-            };
+            let next_tf = self.persist_kept_tombstone(next_gen, entry, ts, &mut obsolete_files)?;
             new_entries.push(ManifestSegment { name: entry.name.clone(), tombstone_file: next_tf });
             new_segments.push(Arc::clone(&cur.segments[i]));
             new_tombstones.push(Arc::clone(ts));
@@ -925,43 +970,7 @@ impl TalonEngine {
         cur: &EngineSnapshot,
         num_threads: usize,
     ) -> std::io::Result<SegmentMeta> {
-        let next_gen = cur.generation + 1;
-        let next_seg_name = format!("seg_{}", cur.next_seg_id);
-        let next_seg_id = cur.next_seg_id + 1;
-        let next_seg_dir = self.root_dir.join(&next_seg_name);
-        let l0_docs = cur.l0.snapshot_live_docs();
-
-        let meta = compact_segments_and_l0(
-            &cur.segments,
-            &cur.tombstones,
-            &l0_docs,
-            &next_seg_dir,
-            &self.schema,
-            num_threads,
-        )?;
-        let new_seg = Arc::new(MmapSegment::open(&next_seg_dir)?);
-        let new_entries = vec![ManifestSegment { name: next_seg_name, tombstone_file: None }];
-
-        let mut obsolete_files = Vec::new();
-        let mut obsolete_dirs = Vec::new();
-        for entry in &cur.manifest_segments {
-            obsolete_dirs.push(self.root_dir.join(&entry.name));
-            if let Some(ref tf) = entry.tombstone_file {
-                obsolete_files.push(self.root_dir.join(tf));
-            }
-        }
-        self.commit_generation_locked(
-            next_gen,
-            next_seg_id,
-            new_entries,
-            vec![new_seg],
-            vec![Arc::new(RoaringBitmap::new())],
-            true,
-            cur,
-            obsolete_files,
-            obsolete_dirs,
-        )?;
-        Ok(meta)
+        self.compact_tail_locked(cur, 0, num_threads)
     }
 
     pub fn compact(&self, num_threads: usize) -> std::io::Result<SegmentMeta> {

@@ -5,6 +5,7 @@ from __future__ import annotations
 import http.client
 import json
 import socket
+import threading
 import urllib.parse
 from typing import Any
 
@@ -56,6 +57,7 @@ class TalonHttpClient:
         self._unix_socket = unix_socket
         self._timeout = max(0.001, float(timeout))
         self._headers = dict(headers) if headers else {}
+        self._lock = threading.Lock()
         self._conn: http.client.HTTPConnection | None = None
 
     def __enter__(self) -> TalonHttpClient:
@@ -65,6 +67,10 @@ class TalonHttpClient:
         self.close()
 
     def close(self) -> None:
+        with self._lock:
+            self._close_unlocked()
+
+    def _close_unlocked(self) -> None:
         if self._conn is not None:
             try:
                 self._conn.close()
@@ -226,28 +232,37 @@ class TalonHttpClient:
 
         target = f"{self._prefix}{route}"
         last_exc: Exception | None = None
-        for attempt in range(2):
-            conn = self._get_conn()
-            try:
-                conn.request(method, target, body=raw_body, headers=headers)
-                resp = conn.getresponse()
-                payload = resp.read()
-                status = resp.status
-                break
-            except (http.client.RemoteDisconnected, BrokenPipeError, ConnectionResetError) as exc:
-                last_exc = exc
-                self.close()
-                if attempt == 1:
-                    raise
-        else:  # pragma: no cover
-            raise RuntimeError("unreachable") from last_exc
+        with self._lock:
+            for attempt in range(2):
+                conn = self._get_conn()
+                try:
+                    conn.request(method, target, body=raw_body, headers=headers)
+                    resp = conn.getresponse()
+                    payload = resp.read()
+                    status = resp.status
+                    break
+                except (
+                    http.client.RemoteDisconnected,
+                    BrokenPipeError,
+                    ConnectionResetError,
+                ) as exc:
+                    last_exc = exc
+                    self._close_unlocked()
+                    if attempt == 1:
+                        raise
+            else:  # pragma: no cover
+                raise RuntimeError("unreachable") from last_exc
 
         text = payload.decode("utf-8", errors="replace")
         parsed: Any = None
         if payload:
             try:
                 parsed = json.loads(payload)
-            except json.JSONDecodeError:
+            except json.JSONDecodeError as exc:
+                if 200 <= status < 300:
+                    raise RuntimeError(
+                        f"TalonSearch HTTP {status} returned non-JSON body: {text[:200]!r}"
+                    ) from exc
                 parsed = None
 
         if status < 200 or status >= 300:

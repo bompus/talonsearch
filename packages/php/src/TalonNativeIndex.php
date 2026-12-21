@@ -73,14 +73,21 @@ final class TalonNativeIndex
         $this->close();
     }
 
+    private static function encodeOptionalSchema(?array $schema): ?string
+    {
+        if ($schema === null) {
+            return null;
+        }
+        return $schema === [] ? '{}' : json_encode($schema, JSON_THROW_ON_ERROR);
+    }
+
     /**
      * @param array<string, mixed>|null $schema
      */
     public static function createEmpty(string $indexDir, ?array $schema = null, ?string $libPath = null): self
     {
         $ffi = self::loadLibrary($libPath);
-        $schemaJson = $schema !== null ? json_encode($schema, JSON_THROW_ON_ERROR) : null;
-        $handle = $ffi->talon_create_empty($indexDir, $schemaJson);
+        $handle = $ffi->talon_create_empty($indexDir, self::encodeOptionalSchema($schema));
         return self::fromHandle($ffi, $handle, "createEmpty('{$indexDir}')");
     }
 
@@ -90,8 +97,7 @@ final class TalonNativeIndex
     public static function openOrCreate(string $indexDir, ?array $schema = null, ?string $libPath = null): self
     {
         $ffi = self::loadLibrary($libPath);
-        $schemaJson = $schema !== null ? json_encode($schema, JSON_THROW_ON_ERROR) : null;
-        $handle = $ffi->talon_open_or_create($indexDir, $schemaJson);
+        $handle = $ffi->talon_open_or_create($indexDir, self::encodeOptionalSchema($schema));
         return self::fromHandle($ffi, $handle, "openOrCreate('{$indexDir}')");
     }
 
@@ -106,8 +112,7 @@ final class TalonNativeIndex
         ?string $libPath = null,
     ): self {
         $ffi = self::loadLibrary($libPath);
-        $schemaJson = $schema !== null ? json_encode($schema, JSON_THROW_ON_ERROR) : null;
-        $handle = $ffi->talon_build_and_open($jsonlPath, $indexDir, $schemaJson, max(0, $threads));
+        $handle = $ffi->talon_build_and_open($jsonlPath, $indexDir, self::encodeOptionalSchema($schema), max(0, $threads));
         return self::fromHandle($ffi, $handle, "buildAndOpen('{$jsonlPath}')");
     }
 
@@ -168,9 +173,9 @@ final class TalonNativeIndex
                 | ($hasTenant ? self::FLAG_HAS_TENANT : 0)
                 | ($hasYearMin ? self::FLAG_HAS_YEAR_MIN : 0)
                 | ($hasYearMax ? self::FLAG_HAS_YEAR_MAX : 0);
-            $tenantId = $hasTenant ? (int) $filter['tenant_id'] : 0;
-            $yearMin = $hasYearMin ? (int) $filter['year_min'] : 0;
-            $yearMax = $hasYearMax ? (int) $filter['year_max'] : 0;
+            $tenantId = $hasTenant ? self::assertU32('tenant_id', $filter['tenant_id']) : 0;
+            $yearMin = $hasYearMin ? self::assertU32('year_min', $filter['year_min']) : 0;
+            $yearMax = $hasYearMax ? self::assertU32('year_max', $filter['year_max']) : 0;
             $status = isset($filter['status']) && $filter['status'] !== '' ? (string) $filter['status'] : null;
             $category = isset($filter['category']) && $filter['category'] !== '' ? (string) $filter['category'] : null;
 
@@ -397,6 +402,14 @@ final class TalonNativeIndex
         return new self($ffi, $handle);
     }
 
+    private static function assertU32(string $field, mixed $val): int
+    {
+        if (!is_int($val) || $val < 0 || $val > 4294967295) {
+            throw new InvalidArgumentException("filter.{$field} must be an integer in [0, 4294967295]");
+        }
+        return $val;
+    }
+
     private static function loadLibrary(?string $explicitPath): FFI
     {
         if (!extension_loaded('ffi')) {
@@ -406,7 +419,16 @@ final class TalonNativeIndex
         }
         $resolved = self::resolveLibraryPath($explicitPath);
         if (!isset(self::$libs[$resolved])) {
-            self::$libs[$resolved] = FFI::cdef(self::CDEF, $resolved);
+            try {
+                self::$libs[$resolved] = FFI::cdef(self::CDEF, $resolved);
+            } catch (\Throwable $e) {
+                throw new RuntimeException(
+                    "Failed to load TalonSearch native library '{$resolved}': {$e->getMessage()}. "
+                    . 'Set TALONSEARCH_LIB_PATH or pass $libPath to libtalonsearch_ffi.{so,dylib,dll}.',
+                    0,
+                    $e,
+                );
+            }
         }
         return self::$libs[$resolved];
     }

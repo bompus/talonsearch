@@ -18,7 +18,7 @@
   <a href="#live-postgresql-cdc">PostgreSQL CDC</a>
 </p>
 
-**TalonSearch** is a full-text search engine in Rust built to run embedded in-process, as a shared-memory live reader alongside a writer daemon, or over HTTP (TCP / Unix socket) — with **zero-dependency clients** for **TypeScript / JS** (`talonsearch`, `talonsearch/handler`, Bun + Node.js `talonsearch/native`), **PHP** (`ext-ffi` + `ext-curl` TCP/UDS), **Python** (`ctypes` + `http.client` TCP/UDS), and **Go** (pure-Go TCP/UDS), plus native **PostgreSQL `pgoutput` logical-replication CDC**.
+**TalonSearch** is a full-text search engine in Rust built to run embedded in-process, as a shared-memory live reader alongside a writer daemon, or over HTTP (TCP / Unix socket) — with **zero-dependency clients** for **TypeScript / JS** (`talonsearch`, `talonsearch/handler`, Bun + Node.js `talonsearch/native`), **PHP** (`ext-ffi` + `ext-curl` TCP/UDS), **Python** (`ctypes` + `http.client` TCP/UDS), and **Go** (pure-Go TCP/UDS + runtime-loaded `NativeIndex` FFI), plus native **PostgreSQL `pgoutput` logical-replication CDC**.
 
 On the same 200,000-document benchmark corpus (`127.17 MB` JSONL), TalonSearch builds in **0.41 s** (`4.1×–35.7×` faster than 9 competing engines), takes **29.78 MB** on disk (**#1 smallest**, `1.5×` smaller than ParadeDB, `5.0×` smaller than Manticore, `7.0×` smaller than Sphinx, `11.7×` smaller than Meilisearch), uses **32.8 MB** steady daemon RSS after all Q1–Q10 queries (`9.7×–29.9×` less RAM), and passes **all 10/10 query workloads** in **1.4–49.2 µs** embedded (**15.4–73.8 µs** daemon HTTP/UDS, **2.3 µs** Node.js native Node-API) under the **MIT** license. At **10,000,000 documents** (`6.39 GB` raw JSONL), TalonSearch builds in **31.2 s** (`320k docs/sec`), takes **1.91 GB** on disk (`205 B/doc`), uses **491 MB** steady daemon RAM, and answers exact phrases in `163 µs`, ACL filters in `378 µs`, and live writes in `7.5 µs`.
 
@@ -186,7 +186,9 @@ PGPASSWORD=... ./target/release/talonsearch-pg-cdc \
 
 ```bash
 bun install --frozen-lockfile
-bun run check        # oxfmt, oxlint, tsrs, shellcheck/shfmt, cargo clippy -D warnings, cargo test, bun test
+bun run check        # bun fmt, oxlint, bun --check, shellcheck/shfmt, cargo clippy -D warnings, cargo test, bun test
+bun run test:node    # Node.js Node-API + state.shm + writer.lock verification
+bun run test:php     # PHP ext-curl + ext-ffi tests (also test:python, test:go)
 bun run bench:quick  # 50k-doc quick benchmark
 bun run bench:full   # 200k-doc full benchmark
 bun run bench:charts # regenerate all docs/*-{dark,light}.svg charts from bench/results/*.json

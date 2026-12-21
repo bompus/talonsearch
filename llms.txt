@@ -92,9 +92,11 @@ const doc = idx.getDoc(1);
 ```
 
 ## Daemon CLI (`talonsearchd`)
-Flags accept `--flag value` or `--flag=value`; env fallbacks `TALONSEARCH_DATA_DIR`, `TALONSEARCH_HTTP`, `TALONSEARCH_HTTP_UNIX`, `TALONSEARCH_CORS_ORIGIN`.
+Flags accept `--flag value` or `--flag=value`; env fallbacks `TALONSEARCH_DATA_DIR`, `TALONSEARCH_HTTP`, `TALONSEARCH_HTTP_UNIX`, `TALONSEARCH_CORS_ORIGIN`, `TALONSEARCH_ALLOW_LOCAL_IMPORT`, `TALONSEARCH_READ_ONLY_LIVE`.
 ```bash
 talonsearchd --data-dir ./data --http 127.0.0.1:7700 --http-unix /tmp/talonsearch.sock --cors-origin "*" --allow-local-import
+# Co-located HTTP reader alongside talonsearch-pg-cdc (no writer.lock conflict):
+talonsearchd --data-dir ./data --http 127.0.0.1:7700 --read-only-live
 ```
 Routes: `GET /`, `GET /health`, `GET /indexes`, `POST|DELETE /indexes/:name`, `GET /indexes/:name/stats`, `GET|POST /indexes/:name/search`, `POST /indexes/:name/msearch` (max 128 items, parallelized via Rayon when `>= 4`), `POST /indexes/:name/documents` (append `?mode=segment` for direct immutable segment ingest), `POST /indexes/:name/documents/get` (batch `{ "ids": [...] }`), `DELETE /indexes/:name/documents` (batch `{ "ids": [...] }`), `GET|DELETE /indexes/:name/documents/:id`, `POST /indexes/:name/flush` (optional `{ "threads": N }`), `POST /indexes/:name/compact` (optional `{ "threads": N }`).
 All error JSON responses include `{"ok":false,"code":"<machine_code>","error":"<message>"}`.
@@ -115,13 +117,14 @@ talonsearch-pg-cdc --url "$DATABASE_URL" --slot talon_slot --publication talon_p
 ```
 
 ## Common Pitfalls to Avoid
-- `need_exact_total` defaults to `false` (Block-Max WAND early-terminates for speed; pass `need_exact_total: true` for exact pagination counts).
-- Multi-term unquoted queries default to OR with proximity boost; write `a AND b` or `require_all: true` for strict intersection.
+- `need_exact_total` defaults to `false` across all transports (Block-Max WAND early-terminates for speed; pass `need_exact_total: true` for exact pagination counts).
+- Multi-term unquoted queries default to OR with proximity boost; write uppercase `a AND b` or `require_all: true` for strict intersection. `NOT`, `-term`, parentheses, and compound mixed clauses (`"phrase" AND term`) are not supported.
+- Snippets (`highlight_body: true`) wrap matches in unescaped `<mark>...</mark>` (falling back to `title`/`code` when `body` has no match); sanitize or escape before inserting as raw HTML.
 - `POST /indexes/:name` with `jsonl_path` requires starting `talonsearchd` with `--allow-local-import`; recreating an existing index returns `409 Conflict`.
-- Unknown filter keys and unknown GET query parameters return `400 Bad Request` (fail-closed) instead of silently running unfiltered.
+- Unknown filter keys, unknown POST search keys, and unknown GET query parameters return `400 Bad Request` (fail-closed) instead of silently running unfiltered.
 - `highlight_body` applies to `terms` and `phrase` queries only; `infix` and `fuzzy` return hits without snippets.
-- Contiguous-range ACL pushdown depends on the segment clustering prefix `(tenant_id, status, year DESC, id)`; filters off that prefix automatically use cached Roaring bitmaps.
-- `--backfill` requires `--create-slot` on a fresh index so PostgreSQL exports a snapshot.
+- Contiguous-range ACL pushdown depends on the segment clustering prefix `(tenant_id, status, year DESC, id)`; filters off that prefix automatically use cached Roaring bitmaps with conjunction pushdown.
+- PostgreSQL CDC requires `wal_level = logical`, `CREATE PUBLICATION`, `REPLICATION` role, and unsigned integer PKs (`u64`); `--backfill` requires `--create-slot` on a fresh index; `--sslmode require` verifies certificates via `rustls` (use `--sslrootcert` or `--sslmode no-verify` for self-signed certs). Run `talonsearchd --read-only-live` or `openReadOnlyLive` to read a CDC-owned index.
 
 ## Full Docs
 - [README.md](README.md) — overview and 10-engine benchmarks
