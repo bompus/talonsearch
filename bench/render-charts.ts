@@ -37,6 +37,28 @@ const shootout = JSON.parse(
   engines: ShootoutEngine[];
 };
 
+interface ScalingTier {
+  docs: number;
+  label: string;
+  rawMB: number;
+  segments: number;
+  buildSec: number;
+  docsPerSec: number;
+  diskMB: number;
+  bytesPerDoc: number;
+  daemonRssMB: number;
+  embeddedUs: Record<string, number>;
+  daemonUs: Record<string, number>;
+}
+
+const scaling = JSON.parse(
+  fs.readFileSync(path.join(REPO_ROOT, "bench/results/scaling-10m.json"), "utf8"),
+) as {
+  date: string;
+  threads: number;
+  tiers: ScalingTier[];
+};
+
 interface Palette {
   bg: string;
   panel: string;
@@ -228,6 +250,77 @@ ${rowsSvg}
 `;
 }
 
+function fmtUs(us: number): string {
+  return us < 1000 ? `${us.toFixed(1)} µs` : `${(us / 1000).toFixed(2)} ms`;
+}
+
+function makeScalingSvg(theme: "dark" | "light"): string {
+  const p = PALETTES[theme];
+  const cols = [
+    { label: "Build", x: 146 },
+    { label: "Disk", x: 226 },
+    { label: "Daemon RAM", x: 320 },
+    { label: "Phrase", x: 422 },
+    { label: "Bool OR", x: 510 },
+    { label: "ACL", x: 598 },
+    { label: "Live Sync", x: 694 },
+  ];
+  const rowH = 34;
+  const topY = 82;
+  const height = topY + scaling.tiers.length * rowH + 38;
+
+  const headers = cols
+    .map(
+      (c) =>
+        `  <text x="${c.x}" y="66" text-anchor="middle" font-size="11.5" font-weight="700" fill="${p.muted}">${esc(c.label)}</text>`,
+    )
+    .join("\n");
+
+  const rows = scaling.tiers
+    .map((t, ri) => {
+      const y = topY + ri * rowH;
+      const highlight = ri === scaling.tiers.length - 1;
+      const bg = highlight
+        ? `  <rect x="10" y="${y - 4}" width="740" height="${rowH - 4}" rx="5" fill="${p.panel}" stroke="${p.accent}" stroke-opacity="0.5"/>\n`
+        : ri % 2 === 1
+          ? `  <rect x="10" y="${y - 4}" width="740" height="${rowH - 4}" rx="4" fill="${p.panel}" opacity="0.55"/>\n`
+          : "";
+      const diskStr =
+        t.diskMB >= 1024 ? `${(t.diskMB / 1024).toFixed(2)} GB` : `${t.diskMB.toFixed(0)} MB`;
+      const vals = [
+        `${t.buildSec.toFixed(2)} s`,
+        diskStr,
+        `${t.daemonRssMB.toFixed(0)} MB`,
+        fmtUs(t.embeddedUs["Q4_phrase"] ?? 0),
+        fmtUs(t.embeddedUs["Q3_or"] ?? 0),
+        fmtUs(t.embeddedUs["Q7_acl"] ?? 0),
+        fmtUs(t.embeddedUs["Q10_freshness"] ?? 0),
+      ];
+      const cells = vals
+        .map(
+          (v, ci) =>
+            `  <text x="${cols[ci]!.x}" y="${y + 16}" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,monospace" font-size="11.5" font-weight="${highlight ? "700" : "500"}" fill="${highlight ? p.accent : p.text}">${esc(v)}</text>`,
+        )
+        .join("\n");
+      return `${bg}  <text x="20" y="${y + 16}" font-size="12.5" font-weight="${highlight ? "700" : "600"}" fill="${p.text}">${esc(t.label)}</text>\n${cells}`;
+    })
+    .join("\n");
+
+  return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 ${height}" width="760" height="${height}" role="img" aria-labelledby="t d">
+  <title id="t">Multi-Million Document Scaling (200K to 10M docs)</title>
+  <desc id="d">TalonSearch build time, disk footprint, steady daemon RAM, and embedded p50 query latencies scaling from 200,000 to 10,000,000 documents.</desc>
+  <rect width="760" height="${height}" rx="10" fill="${p.bg}" stroke="${p.border}"/>
+  <text x="20" y="28" font-family="ui-sans-serif,system-ui,sans-serif" font-size="15" font-weight="700" fill="${p.text}">Multi-Million Document Scaling (200K → 10M docs)</text>
+  <text x="20" y="47" font-family="ui-sans-serif,system-ui,sans-serif" font-size="12" fill="${p.muted}">12-thread bounded-wave builds (~650 B/doc Zipfian JSONL) · 10M docs in 31.2 s, 1.91 GB disk, 491 MB daemon RAM</text>
+  <g font-family="ui-sans-serif,system-ui,sans-serif">
+${headers}
+${rows}
+  </g>
+  <text x="20" y="${height - 12}" font-family="ui-sans-serif,system-ui,sans-serif" font-size="11" fill="${p.muted}">Measured ${esc(scaling.date)} · source: bench/results/scaling-10m.json</text>
+</svg>
+`;
+}
+
 const docsDir = path.join(REPO_ROOT, "docs");
 const assetsDir = path.join(docsDir, "assets");
 fs.mkdirSync(assetsDir, { recursive: true });
@@ -288,6 +381,7 @@ for (const theme of ["dark", "light"] as const) {
     path.join(docsDir, `compare-latency-${theme}.svg`),
     makeCompareLatencySvg(theme),
   );
+  fs.writeFileSync(path.join(docsDir, `scaling-${theme}.svg`), makeScalingSvg(theme));
   fs.writeFileSync(
     path.join(docsDir, `speed-${theme}.svg`),
     makeBarChart(

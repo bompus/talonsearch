@@ -1,0 +1,172 @@
+{
+  "date": "2026-12-21",
+  "threads": 12,
+  "environment": "Linux x86_64, 24 vCPUs, NVMe, deterministic Zipfian corpus (~650 B/doc), bounded 256 MiB waves",
+  "tiers": [
+    {
+      "docs": 200000,
+      "label": "200K docs",
+      "rawMB": 130.32,
+      "segments": 1,
+      "buildSec": 0.718,
+      "docsPerSec": 278552,
+      "rawMBPerSec": 181.5,
+      "diskMB": 35.64,
+      "bytesPerDoc": 187,
+      "diskRatio": 0.273,
+      "daemonRssMB": 31.8,
+      "embeddedUs": {
+        "Q1_common": 27.6,
+        "Q2_stem": 13.3,
+        "Q3_or": 17.2,
+        "Q4_phrase": 4.4,
+        "Q5_infix": 2.3,
+        "Q6_rare": 2.3,
+        "Q7_acl": 8.3,
+        "Q8_fuzzy": 33.1,
+        "Q9_snippet": 203.7,
+        "getDoc": 7.4,
+        "Q10_freshness": 5.7
+      },
+      "daemonUs": {
+        "Q1_common": 53.8,
+        "Q3_or": 29.3,
+        "Q4_phrase": 17.5,
+        "Q7_acl": 21.4,
+        "Q9_snippet": 252.3
+      }
+    },
+    {
+      "docs": 1000000,
+      "label": "1M docs",
+      "rawMB": 652.55,
+      "segments": 3,
+      "buildSec": 3.972,
+      "docsPerSec": 251762,
+      "rawMBPerSec": 164.3,
+      "diskMB": 177.95,
+      "bytesPerDoc": 187,
+      "diskRatio": 0.273,
+      "daemonRssMB": 111.5,
+      "embeddedUs": {
+        "Q1_common": 116.0,
+        "Q2_stem": 53.0,
+        "Q3_or": 52.8,
+        "Q4_phrase": 11.2,
+        "Q5_infix": 8.2,
+        "Q6_rare": 8.5,
+        "Q7_acl": 33.6,
+        "Q8_fuzzy": 128.6,
+        "Q9_snippet": 554.2,
+        "getDoc": 8.1,
+        "Q10_freshness": 6.0
+      },
+      "daemonUs": {
+        "Q1_common": 184.0,
+        "Q3_or": 76.6,
+        "Q4_phrase": 26.9,
+        "Q7_acl": 58.9,
+        "Q9_snippet": 873.4
+      }
+    },
+    {
+      "docs": 2000000,
+      "label": "2M docs",
+      "rawMB": 1307.18,
+      "segments": 6,
+      "buildSec": 7.085,
+      "docsPerSec": 282287,
+      "rawMBPerSec": 184.5,
+      "diskMB": 375.1,
+      "bytesPerDoc": 197,
+      "diskRatio": 0.287,
+      "daemonRssMB": 181.2,
+      "embeddedUs": {
+        "Q1_common": 235.0,
+        "Q2_stem": 105.2,
+        "Q3_or": 118.6,
+        "Q4_phrase": 28.6,
+        "Q5_infix": 16.1,
+        "Q6_rare": 17.6,
+        "Q7_acl": 68.2,
+        "Q8_fuzzy": 268.0,
+        "Q9_snippet": 1063.3,
+        "getDoc": 8.5,
+        "Q10_freshness": 5.5
+      },
+      "daemonUs": {
+        "Q1_common": 348.0,
+        "Q3_or": 162.8,
+        "Q4_phrase": 42.5,
+        "Q7_acl": 80.2,
+        "Q9_snippet": 1475.4
+      }
+    },
+    {
+      "docs": 5000000,
+      "label": "5M docs",
+      "rawMB": 3271.12,
+      "segments": 13,
+      "buildSec": 15.114,
+      "docsPerSec": 330819,
+      "rawMBPerSec": 216.4,
+      "diskMB": 966.5,
+      "bytesPerDoc": 203,
+      "diskRatio": 0.295,
+      "daemonRssMB": 342.5,
+      "embeddedUs": {
+        "Q1_common": 581.2,
+        "Q2_stem": 250.0,
+        "Q3_or": 254.6,
+        "Q4_phrase": 45.8,
+        "Q5_infix": 39.9,
+        "Q6_rare": 52.5,
+        "Q7_acl": 184.0,
+        "Q8_fuzzy": 668.5,
+        "Q9_snippet": 2574.5,
+        "getDoc": 8.1,
+        "Q10_freshness": 5.8
+      },
+      "daemonUs": {
+        "Q1_common": 921.2,
+        "Q3_or": 576.4,
+        "Q4_phrase": 58.2,
+        "Q7_acl": 302.1,
+        "Q9_snippet": 2905.2
+      }
+    },
+    {
+      "docs": 10000000,
+      "label": "10M docs",
+      "rawMB": 6544.75,
+      "segments": 26,
+      "buildSec": 31.24,
+      "docsPerSec": 320102,
+      "rawMBPerSec": 209.5,
+      "diskMB": 1952.29,
+      "bytesPerDoc": 205,
+      "diskRatio": 0.298,
+      "daemonRssMB": 491.2,
+      "embeddedUs": {
+        "Q1_common": 1165.3,
+        "Q2_stem": 496.4,
+        "Q3_or": 312.4,
+        "Q4_phrase": 163.3,
+        "Q5_infix": 74.3,
+        "Q6_rare": 117.6,
+        "Q7_acl": 377.5,
+        "Q8_fuzzy": 1341.1,
+        "Q9_snippet": 5038.8,
+        "getDoc": 39.6,
+        "Q10_freshness": 7.5
+      },
+      "daemonUs": {
+        "Q1_common": 1624.4,
+        "Q3_or": 651.0,
+        "Q4_phrase": 194.9,
+        "Q7_acl": 691.2,
+        "Q9_snippet": 5368.3
+      }
+    }
+  ]
+}

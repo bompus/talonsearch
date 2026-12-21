@@ -11,7 +11,7 @@ TalonSearch exposes one consistent typed API across three entrypoints:
    - `createTalonNodeHandler(backend, opts?)` → Node `(req, res)` wrapper for Express, Fastify, Koa, and `node:http`.
    - Both accept either a `TalonNativeIndex` or `{ client: TalonHttpClient, index: "articles" }` and support an `authorize(req, ctx)` hook that injects/overrides server-side ACL filters (e.g. `tenant_id`).
 3. **Embedded & Hybrid Live Reader (`talonsearch/native`, Bun + Node.js):**
-   Auto-resolves precompiled `@talonsearch/<os>-<arch>` binaries (or `TALONSEARCH_LIB_PATH` / local `target/release/`) via `bun:ffi` on Bun and zero-dependency Node-API (`process.dlopen`) on Node.js. Standard queries run over the zero-JSON binary fast path (`talon_search_fast`). Use `TalonNativeIndex.openReadOnlyLive("./data/articles")` alongside a single writer (`talonsearchd` or `talonsearch-pg-cdc`) for ~1 ns `state.shm` live sync with zero socket overhead.
+   Auto-resolves precompiled `@talonsearch/<os>-<arch>` binaries (or `TALONSEARCH_LIB_PATH` / local `target/release/`) via `bun:ffi` on Bun and zero-dependency Node-API (`process.dlopen`) on Node.js. Standard queries (`limit <= 256`, `offset === 0`, no facets/snippets/`include_docs`) run over the zero-JSON binary fast path (`talon_search_fast`). Use `TalonNativeIndex.openReadOnlyLive("./data/articles")` alongside a single writer (`talonsearchd` or `talonsearch-pg-cdc`, enforced by `writer.lock`) for atomic `state.shm` live sync with zero socket overhead.
 
 ## Framework Handler Examples
 
@@ -67,21 +67,24 @@ talonsearchd \
   --cors-origin https://app.example.com
 ```
 
-| Method & Route                             | Purpose                                                                                                                                 |
-| ------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------- |
-| `GET /health`                              | Version and loaded index list                                                                                                           |
-| `GET /indexes`                             | Sorted list of index names                                                                                                              |
-| `POST /indexes/:name`                      | Create empty index or build from `jsonl_path` (`409` if exists)                                                                         |
-| `DELETE /indexes/:name`                    | Unload and remove an index directory                                                                                                    |
-| `GET /indexes/:name/stats`                 | Schema, L1 `SegmentMeta`, `segment_count`, and live `l0_docs` count                                                                     |
-| `GET /indexes/:name/search?q=...&limit=20` | Query-string search (`tenant_id`, `status`, `category`, `year_min`, `year_max`, `exact_total`, `facets`, `proximity`, `highlight_body`) |
-| `POST /indexes/:name/search`               | JSON search (`{ "q": "..." }` or structured `{ "query": { "kind": "..." } }`)                                                           |
-| `POST /indexes/:name/msearch`              | Batch multiple searches in one round-trip (`{ "requests": [...] }` or bare JSON array)                                                  |
-| `POST /indexes/:name/documents`            | Upsert single JSON object (compact or pretty-printed), JSON array, or NDJSON batch                                                      |
-| `GET /indexes/:name/documents/:id`         | Fetch a single stored document by unsigned 64-bit `id` (`404` if missing or deleted)                                                    |
-| `DELETE /indexes/:name/documents/:id`      | Delete document by unsigned 64-bit `id`                                                                                                 |
-| `POST /indexes/:name/flush`                | Flush L0 memtable into a new immutable sorted segment in `O(N_L0)` time                                                                 |
-| `POST /indexes/:name/compact`              | Collapse all segments + L0 WAL into one optimal compacted segment                                                                       |
+| Method & Route                             | Purpose                                                                                                                                                           |
+| ------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `GET /`                                    | Service name, version, and index count                                                                                                                            |
+| `GET /health`                              | Version and loaded index list                                                                                                                                     |
+| `GET /indexes`                             | Sorted list of index names                                                                                                                                        |
+| `POST /indexes/:name`                      | Create empty index or build from `jsonl_path` (`409` if exists)                                                                                                   |
+| `DELETE /indexes/:name`                    | Unload and remove an index directory                                                                                                                              |
+| `GET /indexes/:name/stats`                 | Schema, L1 `SegmentMeta`, `segment_count`, and live `l0_docs` count                                                                                               |
+| `GET /indexes/:name/search?q=...&limit=20` | Query-string search (`offset`, `tenant_id`, `status`, `category`, `year_min`, `year_max`, `exact_total`, `facets`, `proximity`, `highlight_body`, `include_docs`) |
+| `POST /indexes/:name/search`               | JSON search (`{ "q": "..." }` or structured `{ "query": { "kind": "..." } }`, supports `limit`, `offset`, `include_docs`, `highlight_body`)                       |
+| `POST /indexes/:name/msearch`              | Batch up to 128 searches in one round-trip (`{ "requests": [...] }` or bare JSON array; parallelized via Rayon when `>= 4`)                                       |
+| `POST /indexes/:name/documents`            | Upsert single JSON object, JSON array, or NDJSON batch (`?mode=segment` builds and commits an immutable segment directly)                                         |
+| `POST /indexes/:name/documents/get`        | Batch fetch stored documents (`{ "ids": [1, 2] }` or bare array)                                                                                                  |
+| `DELETE /indexes/:name/documents`          | Batch delete documents by ID (`{ "ids": [1, 2] }` or bare array)                                                                                                  |
+| `GET /indexes/:name/documents/:id`         | Fetch a single stored document by unsigned 64-bit `id` (`404` if missing or deleted)                                                                              |
+| `DELETE /indexes/:name/documents/:id`      | Delete document by unsigned 64-bit `id`                                                                                                                           |
+| `POST /indexes/:name/flush`                | Flush L0 memtable into a new immutable sorted segment in `O(N_L0)` time (optional `{ "threads": N }`)                                                             |
+| `POST /indexes/:name/compact`              | Collapse all segments + L0 WAL into one optimal compacted segment (optional `{ "threads": N }`)                                                                   |
 
 ## Document, Schema & Structured Query JSON
 

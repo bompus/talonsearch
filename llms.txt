@@ -5,7 +5,7 @@
 ## Entrypoints (npm package `talonsearch`, zero dependencies)
 - `talonsearch` (`TalonHttpClient`, `TalonHttpError`): universal HTTP/UDS `fetch` client for `talonsearchd`. Works on Node >=22.12, Bun, Deno, Workers, browsers (`unix` socket option requires Bun or a custom `fetch`).
 - `talonsearch/handler` (`createTalonHandler`, `createTalonNodeHandler`): Web Fetch handler (Hono, Elysia, `Bun.serve`, Deno, Workers, Next.js, SvelteKit, Remix, Astro, Nitro) and Node `(req, res)` wrapper (Express, Fastify, Koa, `node:http`) with server-side `authorize(req, ctx)` ACL injection.
-- `talonsearch/native` (`TalonNativeIndex`): in-process native client working on **both Bun (`bun:ffi`) and Node.js (zero-dep Node-API `process.dlopen`)** using the same `@talonsearch/<os>-<arch>` shared library. Supports `createEmpty`, `buildAndOpen`, `open`, and `openReadOnlyLive` (`state.shm` ~1 ns live sync alongside `talonsearchd` or `talonsearch-pg-cdc`). Implements `[Symbol.dispose]()`.
+- `talonsearch/native` (`TalonNativeIndex`): in-process native client working on **both Bun (`bun:ffi`) and Node.js (zero-dep Node-API `process.dlopen`)** using the same `@talonsearch/<os>-<arch>` shared library. Supports `openOrCreate`, `createEmpty`, `buildAndOpen`, `open`, `openReadOnlyLive` (`state.shm` atomic generation check alongside `talonsearchd` or `talonsearch-pg-cdc`), `search`, `searchStructured`, `msearch`, `getDoc`, `getDocs`, `upsertBatch`, `ingestSegment`, `delete`, `deleteBatch`, `flush`, `compact`, and `stats`. Implements `[Symbol.dispose]()`.
 
 ## Fixed Document Schema (`DocInput`)
 Every document uses these 8 fields (`id` required `u64`; all other fields optional and accept `null`):
@@ -52,8 +52,10 @@ Structured `QueryKind` (`kind` is lowercase, NOT `type`):
 - `{ "kind": "infix", "needle": "ueen", "field_mask": "title_and_code" }`
 - `{ "kind": "fuzzy", "term": "reimbursment", "max_dist": 1 }`
 
-`FilterSpec`: `{ tenant_id?: number, status?: string, category?: string, year_min?: number, year_max?: number }`.
-`SimpleSearchOptions`: `{ limit?, filter?, need_exact_total?, need_facets?, enable_proximity_boost?, highlight_body? }`.
+`FilterSpec`: `{ tenant_id?: number, status?: string, category?: string, year_min?: number, year_max?: number }` (unknown keys rejected with `400`).
+`SimpleSearchOptions`: `{ limit?, offset?, filter?, need_exact_total?, need_facets?, enable_proximity_boost?, highlight_body?, include_docs? }`.
+- `offset` skips the first `offset` ranked hits (clamped `0..10_000`; `limit` clamped `1..1000`).
+- `include_docs: true` attaches the stored `DocInput` onto each `SearchHit.doc` in one round-trip.
 
 ## Minimal Snippets
 
@@ -90,8 +92,16 @@ Flags accept `--flag value` or `--flag=value`; env fallbacks `TALONSEARCH_DATA_D
 ```bash
 talonsearchd --data-dir ./data --http 127.0.0.1:7700 --http-unix /tmp/talonsearch.sock --cors-origin "*" --allow-local-import
 ```
-Routes: `GET /health`, `GET /indexes`, `POST|DELETE /indexes/:name`, `GET /indexes/:name/stats`, `GET|POST /indexes/:name/search`, `POST /indexes/:name/msearch`, `POST /indexes/:name/documents`, `GET|DELETE /indexes/:name/documents/:id`, `POST /indexes/:name/flush`, `POST /indexes/:name/compact`.
+Routes: `GET /`, `GET /health`, `GET /indexes`, `POST|DELETE /indexes/:name`, `GET /indexes/:name/stats`, `GET|POST /indexes/:name/search`, `POST /indexes/:name/msearch` (max 128 items, parallelized via Rayon when `>= 4`), `POST /indexes/:name/documents` (append `?mode=segment` for direct immutable segment ingest), `POST /indexes/:name/documents/get` (batch `{ "ids": [...] }`), `DELETE /indexes/:name/documents` (batch `{ "ids": [...] }`), `GET|DELETE /indexes/:name/documents/:id`, `POST /indexes/:name/flush` (optional `{ "threads": N }`), `POST /indexes/:name/compact` (optional `{ "threads": N }`).
 All error JSON responses include `{"ok":false,"code":"<machine_code>","error":"<message>"}`.
+
+## Limits, Durability & Semantics
+- **Document IDs in TypeScript / HTTP:** Rust stores `u64` IDs, while JS/TS enforces `0 <= id <= Number.MAX_SAFE_INTEGER` (`2^53 - 1`, exported as `MAX_SAFE_DOC_ID`) to prevent silent IEEE-754 rounding in JSON and `Number`.
+- **Single-writer OS lock:** Opening an index for writing acquires a non-blocking exclusive OS file lock on `writer.lock`. Multiple co-located `openReadOnlyLive` readers are lock-free and concurrent.
+- **Durability & auto-flush:** Live WAL writes flush to the OS buffer immediately; `flush()`, `compact()`, manifest/tombstone commits, and `talonsearch-pg-cdc` LSN checkpoints call `sync_data` + directory `sync_all`. L0 auto-flushes to an immutable sorted segment at `65,536` live docs or `64 MiB` WAL, and tiered compaction merges tail segments before collapsing the base segment.
+- **Ranking parity:** Multi-segment and L0 queries share global corpus document count and global per-term `df` for BM25F IDF calculation so fresh flushed segments rank identically to compacted segments.
+- **Fast-path vs JSON fallback:** `TalonNativeIndex.search` uses the zero-JSON binary fast path (`talon_search_fast`) when `limit <= 256`, `offset === 0`, and `need_facets`/`highlight_body`/`include_docs` are false; otherwise it transparently uses `talon_exec_json`.
+- **Daemon network boundary:** `talonsearchd` has no built-in authentication and defaults to loopback (`127.0.0.1:7700`). Put `talonsearch/handler` (with `authorize`) or a reverse proxy in front before exposing to browsers or untrusted networks.
 
 ## PostgreSQL CDC CLI (`talonsearch-pg-cdc`)
 Reads `DATABASE_URL` and `PGHOST`/`PGPORT`/`PGUSER`/`PGPASSWORD`/`PGDATABASE`/`PGSSLMODE`/`PGSSLROOTCERT`.
@@ -104,7 +114,9 @@ talonsearch-pg-cdc --url "$DATABASE_URL" --slot talon_slot --publication talon_p
 - `need_exact_total` defaults to `false` (Block-Max WAND early-terminates for speed; pass `need_exact_total: true` for exact pagination counts).
 - Multi-term unquoted queries default to OR with proximity boost; write `a AND b` or `require_all: true` for strict intersection.
 - `POST /indexes/:name` with `jsonl_path` requires starting `talonsearchd` with `--allow-local-import`; recreating an existing index returns `409 Conflict`.
-- Invalid numeric filters (`?tenant_id=abc`, `filter.tenant_id: "7"`) return `400 Bad Request` instead of silently running unfiltered.
+- Unknown filter keys and unknown GET query parameters return `400 Bad Request` (fail-closed) instead of silently running unfiltered.
+- `highlight_body` applies to `terms` and `phrase` queries only; `infix` and `fuzzy` return hits without snippets.
+- Contiguous-range ACL pushdown depends on the segment clustering prefix `(tenant_id, status, year DESC, id)`; filters off that prefix automatically use cached Roaring bitmaps.
 - `--backfill` requires `--create-slot` on a fresh index so PostgreSQL exports a snapshot.
 
 ## Full Docs
