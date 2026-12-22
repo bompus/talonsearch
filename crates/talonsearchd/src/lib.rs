@@ -655,9 +655,9 @@ fn parse_get_search_query(qs: &str, mapper: &DocMapper) -> Result<SearchRequest,
             "explain" if !val.is_empty() => {
                 explain = parse_bool_param(raw_k, &val)?;
             }
-            // An index with its own field names may have one called `profile`, and then this is a
-            // filter. Those indexes take the option in a POST body only.
-            "profile" if mapper.is_plain() => {
+            // On an index with a field called `profile`, this is a filter. Such an index takes the
+            // option in a POST body only.
+            "profile" if !mapper.has_field("profile") => {
                 profile = !val.is_empty() && parse_bool_param(raw_k, &val)?;
             }
             "highlight_pre" if !val.is_empty() => highlight_pre = Some(val),

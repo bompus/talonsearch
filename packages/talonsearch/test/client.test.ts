@@ -166,6 +166,15 @@ describe("talonsearch client transports + hybrid state.shm sync", () => {
       const seen = await http.search("own", "mug", { profile: true });
       expect([seen.total_hits, seen.profile?.memory_docs]).toEqual([2, 2]);
       await http.deleteIndex("own");
+      for (const settings of [{ id_type: "string" as const }, { stored: ["url"] }]) {
+        await http.createIndex("own", { schema: settings });
+        const res = await fetch(`http://127.0.0.1:${httpPort}/indexes/own/search?q=mug&profile=1`);
+        expect([res.status, await res.json()]).toMatchObject([
+          200,
+          { profile: { memory_docs: 0 } },
+        ]);
+        await http.deleteIndex("own");
+      }
 
       const app = createTalonHandler(liveReader);
       expect((await app(new Request("http://app/search?q=family&profile=1"))).status).toBe(400);

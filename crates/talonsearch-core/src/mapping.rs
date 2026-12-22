@@ -325,6 +325,11 @@ impl DocMapper {
         self.plain
     }
 
+    /// Whether documents may have a field that the caller calls `name`.
+    pub fn has_field(&self, name: &str) -> bool {
+        self.known_fields().contains(&name)
+    }
+
     pub fn has_string_ids(&self) -> bool {
         self.id_type == IdType::String
     }
