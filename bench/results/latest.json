@@ -3,21 +3,21 @@
   "docs": 200000,
   "rawMB": 121.28,
   "threads": 12,
-  "buildSec": 0.248,
+  "buildSec": 0.247,
   "diskMB": 33.87,
   "nativeQueries": {
-    "keyword_common_ms": 0.0013,
-    "stemming_ms": 0.0023,
-    "boolean_or_ms": 0.0113,
+    "keyword_common_ms": 0.0014,
+    "stemming_ms": 0.0024,
+    "boolean_or_ms": 0.0114,
     "phrase_ms": 0.015,
-    "infix_admin_ms": 0.003,
+    "infix_admin_ms": 0.0031,
     "rare_term_ms": 0.001,
     "filtered_acl_ms": 0.0036,
-    "fuzzy_typo_ms": 0.0038,
-    "snippet_ms": 0.028
+    "fuzzy_typo_ms": 0.0039,
+    "snippet_ms": 0.0286
   },
   "transportP50Ms": {
-    "native_embedded_ms": 0.0013,
+    "native_embedded_ms": 0.0014,
     "hybrid_live_reader_ms": 0.0012,
     "http_unix_ms": 0.0093
   }

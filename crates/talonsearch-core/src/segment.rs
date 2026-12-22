@@ -667,11 +667,7 @@ fn sync_segment_dir(index_dir: &Path, pool: Option<&rayon::ThreadPool>) -> io::R
             sync_one_file(&index_dir.join(name))?;
         }
     }
-    #[cfg(unix)]
-    if let Ok(d) = File::open(index_dir) {
-        let _ = d.sync_all();
-    }
-    Ok(())
+    crate::sync_dir(index_dir)
 }
 
 /// Build an empty immutable segment (0 documents) so an index can start empty and accept live writes / CDC.
@@ -896,7 +892,7 @@ fn build_segment_from_jsonl_slice(
     for res in chunk_results {
         chunks.push(res?);
     }
-    let raw = data.len() as u64;
+    let raw = all_keys.iter().map(|k| (k.end - k.start) as u64).sum();
     finalize_chunks_to_segment(raw, pool, threads, chunks, docstore_cdict, index_dir, schema)
 }
 
@@ -1228,7 +1224,7 @@ pub fn build_segment_from_docs_with_fallback_dict(
         chunks.push(res?);
     }
     let meta = finalize_chunks_to_segment(
-        docs.iter().map(|d| est_doc_raw_bytes(d) as u64).sum(),
+        indices.iter().map(|&i| est_doc_raw_bytes(&docs[i]) as u64).sum(),
         &pool,
         threads,
         chunks,

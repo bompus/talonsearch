@@ -257,6 +257,7 @@ impl EngineCore {
         drop(docs);
         self.crash_point("unlocked", None);
         let mut tail = self.open_tail(&start, &built, source, NEXT_WAL[0])?;
+        start.l0.sync_wal()?;
         // Leaves the syncs under the write lock little to wait for. Each pass is shorter than the
         // one before unless writes outrun it.
         for _ in 0..8 {
@@ -428,7 +429,7 @@ impl EngineCore {
     /// Puts the next WAL in place of the current one.
     pub(crate) fn replace_wal(&self, tail: Tail) -> io::Result<(L0Memtable, u64)> {
         fs::rename(&tail.path, self.root_dir.join(WAL))?;
-        sync_dir(&self.root_dir);
+        sync_dir(&self.root_dir)?;
         Ok((tail.l0, tail.len))
     }
 
@@ -723,7 +724,9 @@ impl EngineCore {
             if ours && !used(name) {
                 // Only the files a segment is made of, in case the name is someone else's.
                 if name.starts_with("seg_") {
-                    if looks_like_segment_dir(&f.path()) {
+                    // Not through a link, whose target is someone else's.
+                    let real = f.file_type().is_ok_and(|t| t.is_dir());
+                    if real && looks_like_segment_dir(&f.path()) {
                         remove_segment_dir(&f.path());
                     }
                 } else {
@@ -735,12 +738,35 @@ impl EngineCore {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::shm::ShmWriter;
     use crate::{IndexSchema, TalonEngine};
     use std::io::Write;
     use std::path::Path;
+
+    thread_local! {
+        /// Directory syncs on this thread until one fails, or `None`.
+        static SYNCS_LEFT: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+    }
+
+    thread_local! {
+        /// Runs once, just before this thread's next live reader reads the WAL.
+        static BEFORE_READING_WAL: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
+            const { std::cell::Cell::new(None) };
+    }
+
+    pub(crate) fn before_reading_wal() {
+        if let Some(f) = BEFORE_READING_WAL.take() {
+            f();
+        }
+    }
+
+    pub(crate) fn fail_this_dir_sync() -> bool {
+        let left = SYNCS_LEFT.get();
+        SYNCS_LEFT.set(left.and_then(|n| n.checked_sub(1)));
+        left == Some(0)
+    }
 
     struct Dir(PathBuf);
 
@@ -834,6 +860,88 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_directory_sync_stops_writes_and_keeps_every_document() {
+        for flush in [true, false] {
+            for nth in 0..6 {
+                let (eng, dir) = setup("dir_sync");
+                eng.ingest_segment_from_docs(&[doc(2, 1)], 1).unwrap();
+                eng.upsert_live(doc(1, 2)).unwrap();
+                eng.sync_wal().unwrap();
+                let before = fs::read(dir.0.join("manifest.json")).unwrap();
+                SYNCS_LEFT.set(Some(nth));
+                let res = if flush { eng.flush_l0(1).map(drop) } else { eng.compact(1).map(drop) };
+                let failed = SYNCS_LEFT.take().is_none();
+                assert_eq!(res.is_err(), failed, "flush {flush}, sync {nth}");
+                let published = fs::read(dir.0.join("manifest.json")).unwrap() != before;
+                if failed && published {
+                    // A compaction can also fail in its merge, after a complete flush.
+                    assert!(!flush || eng.upsert_live(doc(3, 1)).is_err());
+                }
+                drop(eng);
+                let eng = TalonEngine::open(&dir.0).unwrap();
+                assert_eq!((year(&eng, 1), year(&eng, 2)), (Some(2), Some(1)), "sync {nth}");
+                eng.upsert_live(doc(1, 3)).unwrap();
+                assert_eq!(year(&eng, 1), Some(3));
+            }
+        }
+    }
+
+    #[test]
+    fn writes_queued_behind_a_failed_flush_are_refused() {
+        let (eng, dir) = setup("queued");
+        let lock = eng.write_lock.lock();
+        std::thread::scope(|sc| {
+            let writes = [
+                sc.spawn(|| eng.upsert_live(doc(5, 1)).is_err()),
+                sc.spawn(|| eng.delete_live(1).is_err()),
+            ];
+            std::thread::sleep(Duration::from_millis(50));
+            eng.half_published.store(true, Ordering::Release);
+            drop(lock);
+            assert!(writes.into_iter().all(|w| w.join().unwrap()));
+        });
+        assert_eq!(fs::metadata(dir.0.join(WAL)).unwrap().len(), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cleanup_does_not_follow_links() {
+        let (eng, dir) = setup("links");
+        let (other, other_dir) = setup("links_target");
+        let target = eng.snap.load().manifest_segments[0].name.clone();
+        drop((eng, other));
+        for (name, to) in [("seg_900", &dir.0), ("seg_901", &other_dir.0)] {
+            std::os::unix::fs::symlink(to.join(&target), dir.0.join(name)).unwrap();
+        }
+        for d in [&dir.0, &other_dir.0] {
+            assert_eq!(year(&TalonEngine::open(d).unwrap(), 1), Some(1));
+        }
+        assert_eq!(year(&TalonEngine::open(&other_dir.0).unwrap(), 1), Some(1));
+    }
+
+    #[test]
+    fn repeated_documents_do_not_make_a_segment_large() {
+        let (eng, dir) = setup("repeated");
+        let docs: Vec<DocInput> = (0..1_000).map(|year| doc(7, year)).collect();
+        eng.ingest_segment_from_docs(&docs, 1).unwrap();
+        let line = |year| format!("{{\"id\":7,\"title\":\"q\",\"year\":{year}}}");
+        let lines = (0..1_000).map(line).collect::<Vec<_>>().join("\n");
+        let path = dir.0.join("docs.jsonl");
+        fs::write(&path, lines).unwrap();
+        let (built, _) = TalonEngine::build_and_open_with_schema(
+            &path,
+            &dir.0.join("built"),
+            IndexSchema::default(),
+            1,
+        )
+        .unwrap();
+        for e in [&*eng, &*built] {
+            let raw = e.snap.load().segments.last().unwrap().meta.raw_bytes;
+            assert!(raw > 0 && raw < 300, "{raw}");
+        }
+    }
+
+    #[test]
     fn a_reader_reloads_when_the_log_it_follows_was_replaced() {
         let (eng, dir) = setup("same_generation");
         let live = TalonEngine::open_read_only_live(&dir.0).unwrap();
@@ -871,6 +979,31 @@ mod tests {
         for reader in [&live, &opened_now] {
             assert_eq!(year(reader, 1), Some(3));
         }
+    }
+
+    /// The reader finds the new manifest before it is published, and by the time it reads the WAL
+    /// the writer has published it and begun another batch.
+    #[test]
+    fn a_reader_ignores_a_batch_begun_while_it_was_loading() {
+        let (eng, dir) = setup("loading");
+        let (other, other_dir) = setup("loading_frame");
+        other.upsert_live(doc(1, 9)).unwrap();
+        let frame = fs::read(other_dir.0.join(WAL)).unwrap();
+        let live = TalonEngine::open_read_only_live(&dir.0).unwrap();
+        eng.upsert_live(doc(2, 1)).unwrap();
+        let before = eng.snap.load_full();
+        eng.flush_l0(1).unwrap();
+        let after = eng.snap.load().generation;
+        // Back to the moment before the flush was published.
+        let shm_path = dir.0.join("state.shm");
+        let shm = ShmWriter::open_or_create(&shm_path, before.generation, before.wal_offset);
+        let (shm, wal) = (shm.unwrap(), dir.0.join(WAL));
+        BEFORE_READING_WAL.set(Some(Box::new(move || {
+            shm.publish(after, 0);
+            fs::write(wal, frame).unwrap();
+        })));
+        assert_eq!((year(&live, 1), year(&live, 2)), (Some(1), Some(1)));
+        assert!(BEFORE_READING_WAL.take().is_none());
     }
 
     #[test]

@@ -91,7 +91,7 @@ use rustc_hash::FxHashSet;
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
-use std::io::{Cursor, Write};
+use std::io::{Cursor, ErrorKind, Write};
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -147,15 +147,25 @@ fn write_atomic_durable(dir: &Path, file_name: &str, bytes: &[u8]) -> std::io::R
         f.sync_data()?;
     }
     fs::rename(&tmp, &dst)?;
-    sync_dir(dir);
-    Ok(())
+    sync_dir(dir)
 }
 
-/// Makes renames in `dir` survive a power loss, where the platform allows it.
-fn sync_dir(dir: &Path) {
-    if let Ok(d) = File::open(dir) {
-        let _ = d.sync_all();
+/// Makes renames in `dir` survive a power loss. Does nothing on systems that cannot sync a
+/// directory.
+pub(crate) fn sync_dir(dir: &Path) -> std::io::Result<()> {
+    #[cfg(test)]
+    if maintenance::tests::fail_this_dir_sync() {
+        return Err(std::io::Error::other("injected"));
     }
+    if cfg!(unix) {
+        match File::open(dir)?.sync_all() {
+            Err(e) if !matches!(e.kind(), ErrorKind::InvalidInput | ErrorKind::Unsupported) => {
+                return Err(e)
+            }
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 /// Who loads a snapshot. A reader gives the generation and WAL offset the writer has published.
@@ -585,6 +595,10 @@ impl EngineCore {
             Access::Read(g, offset) if g == generation => offset,
             _ => u64::MAX,
         };
+        #[cfg(test)]
+        if matches!(access, Access::Read(..)) {
+            maintenance::tests::before_reading_wal();
+        }
         let wal_path = root_dir.join("l0.wal");
         let (l0, ext_tombstones, wal_offset) = L0Memtable::open_with_mode(
             Some(&wal_path),
@@ -623,6 +637,11 @@ impl EngineCore {
         let access = Access::Read(generation, wal_offset);
         let mut s = Self::load_snapshot_from_manifest(root_dir, schema, access, prev)?;
         if Self::read_manifest(root_dir)?.generation != s.generation {
+            return Ok(None);
+        }
+        // An unpublished generation's WAL is read to its end, which is only right while the writer
+        // has not moved on.
+        if s.generation != generation && shm.snapshot_versions() != (generation, wal_offset) {
             return Ok(None);
         }
         s.generation = generation;
@@ -782,13 +801,14 @@ impl EngineCore {
                 }
             }
         }
-        if let Ok(Some(next_snap)) = Self::load_reader_snapshot(
-            &self.root_dir,
-            &self.schema,
-            shm,
-            Some((&cur.manifest_segments, &cur.segments)),
-        ) {
-            self.snap.store(Arc::new(next_snap));
+        for _ in 0..3 {
+            let prev = Some((&*cur.manifest_segments, &*cur.segments));
+            if let Ok(Some(next)) =
+                Self::load_reader_snapshot(&self.root_dir, &self.schema, shm, prev)
+            {
+                self.snap.store(Arc::new(next));
+                return;
+            }
         }
     }
 
@@ -848,7 +868,7 @@ impl EngineCore {
         }
         if self.half_published.load(Ordering::Acquire) {
             return Err(std::io::Error::other(
-                "replacing the write-ahead log failed earlier; reopen the index to write to it. Nothing is lost",
+                "saving a new set of segments failed halfway; reopen the index to write to it",
             ));
         }
         Ok(())
@@ -879,6 +899,8 @@ impl EngineCore {
     }
 
     fn upsert_batch_locked(&self, docs: Vec<DocInput>) -> std::io::Result<usize> {
+        // Again, because the index may have failed or closed while the caller waited for the lock.
+        self.ensure_writable()?;
         let cur = self.snap.load();
         let ids: Vec<u64> = docs.iter().map(|d| d.id).collect();
         let count = docs.len();
@@ -907,6 +929,7 @@ impl EngineCore {
     }
 
     fn delete_batch_locked(&self, doc_ids: &[u64]) -> std::io::Result<usize> {
+        self.ensure_writable()?;
         let cur = self.snap.load();
         let new_off = cur.l0.delete_batch(doc_ids)?;
         self.publish_wal_mutation(&cur, new_off, doc_ids);
@@ -927,7 +950,7 @@ impl EngineCore {
         self.crash_point("before the manifest", Some(cur));
         let generation = cur.generation + 1;
         let meta = aggregate_meta(&next.segments, &next.tombstones);
-        Self::write_manifest_atomic(
+        let written = Self::write_manifest_atomic(
             &self.root_dir,
             &EngineManifest {
                 generation,
@@ -935,7 +958,15 @@ impl EngineCore {
                 next_seg_id: self.maintenance.next_seg_id.load(Ordering::Relaxed),
                 wal_avgdl: Some(tail.as_ref().map_or(&*cur.l0, |t| &t.l0).avgdl()),
             },
-        )?;
+        );
+        if let Err(e) = written {
+            // The new manifest may be in place all the same, if only the sync after it failed.
+            if !Self::read_manifest(&self.root_dir).is_ok_and(|m| m.generation != generation) {
+                built.keep();
+                self.half_published.store(true, Ordering::Release);
+            }
+            return Err(e);
+        }
         built.keep();
         self.crash_point("after the manifest", Some(cur));
         // After a crash here, replaying the old WAL over the new segments gives the same documents.

@@ -150,7 +150,8 @@ fn main() -> std::io::Result<()> {
     let t = Instant::now();
     drop(eng);
     println!("close {:.0} ms", t.elapsed().as_secs_f64() * 1e3);
-    let status = std::fs::read_to_string("/proc/self/status")?;
+    // Only Linux has this file.
+    let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
     println!("{}", status.lines().find(|l| l.starts_with("VmHWM")).unwrap_or(""));
     std::fs::remove_dir_all(&dir)
 }
