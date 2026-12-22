@@ -638,13 +638,9 @@ pub(super) fn search_l1_terms_general(
         }
     } else {
         let relevance = sort_by == SortBy::Relevance;
-        let mut lists: Vec<(PostingCursor<'_>, &[u8], DecodedPosBlock, f32)> =
-            Vec::with_capacity(need_cnt);
-        for &sm in metas {
+        let open = |&sm: &ScoredMeta| {
             let (postings_ref, positions_ref, active_sm) = if use_title_index {
-                let Some(tm) = seg.resolve_title_meta(sm.tid, sm.meta) else {
-                    continue;
-                };
+                let tm = seg.resolve_title_meta(sm.tid, sm.meta)?;
                 (
                     &seg.title_postings_mmap[..],
                     &seg.title_positions_mmap[..],
@@ -658,8 +654,8 @@ pub(super) fn search_l1_terms_general(
                 cursor.advance_to(bp, lo);
             }
             let upper = if can_prune && need_cnt == 1 { max_term_ub(active_sm) } else { f32::MAX };
-            lists.push((cursor, positions_ref, DecodedPosBlock::default(), upper));
-        }
+            Some((cursor, positions_ref, DecodedPosBlock::default(), upper))
+        };
         let mut pos_vec: Vec<u32> = Vec::with_capacity(16);
 
         // Calls `$hit(doc, score)` for each match of one list up to doc `$last`.
@@ -714,7 +710,23 @@ pub(super) fn search_l1_terms_general(
             };
         }
 
-        if let [list] = &mut lists[..] {
+        let mut wide = SegmentScores::if_smaller(seg, need_cnt, 0);
+        let mut lists: Vec<_> =
+            if wide.is_some() { Vec::new() } else { metas.iter().filter_map(open).collect() };
+        if let Some(scores) = &mut wide {
+            for mut list in metas.iter().filter_map(open) {
+                scan!(&mut list, hi_bound, false, |d, sc, _| *scores.slot(d) += sc);
+            }
+            scores.drain(|d, sc| {
+                total += 1;
+                if need_bm {
+                    matched_bm.insert(d);
+                }
+                if relevance {
+                    push_top_k(&mut heap, &mut threshold, limit, d, sc, None, false);
+                }
+            });
+        } else if let [list] = &mut lists[..] {
             let all = need_cnt == 1;
             scan!(list, hi_bound, can_prune && all && heap.len() == limit, |d, sc, _| {
                 total += 1;
@@ -811,14 +823,7 @@ pub(super) fn search_l1_groups_and(
     let mut order: Vec<usize> = (0..groups.len()).collect();
     order.sort_by_key(|&g| groups[g].iter().map(|m| u64::from(m.meta.df)).sum::<u64>());
     let expected = groups[order[0]].iter().map(|m| u64::from(m.meta.df)).sum();
-    let mut lists: Vec<Vec<(PostingCursor<'_>, DecodedPosBlock)>> = order
-        .iter()
-        .map(|&g| {
-            let open =
-                |&sm| (PostingCursor::new(&seg.postings_mmap, sm), DecodedPosBlock::default());
-            groups[g].iter().map(open).collect()
-        })
-        .collect();
+    let open = |&sm| (PostingCursor::new(&seg.postings_mmap, sm), DecodedPosBlock::default());
 
     let mut score_current = |cursor: &mut PostingCursor<'_>, pos_cache: &mut DecodedPosBlock| {
         let qtf = cursor.current_packed_tf(bp);
@@ -857,13 +862,65 @@ pub(super) fn search_l1_groups_and(
     let mut total_hits = 0u64;
     let need_bm = sort_by != SortBy::Relevance || facet_bm_out.is_some();
     let mut facet_acc = need_bm.then(|| DocCollector::new(seg, expected));
-    let mut window = ScoreWindow::default();
+    let mut hit = |d: u32, sum: u128| {
+        total_hits += 1;
+        if let Some(ref mut fbm) = facet_acc {
+            fbm.insert(d);
+        }
+        if sort_by == SortBy::Relevance {
+            let score = from_whole_score(sum);
+            push_top_k(&mut heap, &mut threshold, limit, d, score, None, true);
+        }
+    };
+    let mut from = bounds.map_or(0, |(lo, _)| lo);
+
     // Whole numbers add up to the same sum in any order, and which group is rarest differs by
     // segment.
+    let list_count = groups.iter().map(Vec::len).sum();
+    let wide = SegmentScores::if_smaller(seg, list_count, size_of::<u128>());
+    let mut lists: Vec<Vec<(PostingCursor<'_>, DecodedPosBlock)>> = Vec::new();
+    if let Some(mut group) = wide {
+        let mut sums = vec![0u128; seg.meta.doc_count as usize];
+        let mut kept: Vec<u64> = Vec::new();
+        for (step, &g) in order.iter().enumerate() {
+            for (mut c, mut pos_cache) in groups[g].iter().map(open) {
+                let mut d = c.advance_to(bp, from);
+                while !c.exhausted && d <= hi_bound {
+                    let candidate = if step == 0 {
+                        doc_passes_filter(d, filter_bm, filter_range, has_tombstones, tombstones)
+                    } else {
+                        kept[d as usize / 64] & (1 << (d % 64)) != 0
+                    };
+                    if candidate {
+                        if let Some(sc) = score_current(&mut c, &mut pos_cache) {
+                            let best = group.slot(d);
+                            *best = best.max(sc);
+                        }
+                    }
+                    d = c.next_doc(bp);
+                }
+            }
+            kept.clone_from(&group.seen);
+            group.drain(|d, score| {
+                let sum = &mut sums[d as usize];
+                *sum = whole_score(score) + if step == 0 { 0 } else { *sum };
+            });
+        }
+        for (i, &word) in kept.iter().enumerate() {
+            let mut bits = word;
+            while bits != 0 {
+                let d = i as u32 * 64 + bits.trailing_zeros();
+                bits &= bits - 1;
+                hit(d, sums[d as usize]);
+            }
+        }
+    } else {
+        lists = order.iter().map(|&g| groups[g].iter().map(open).collect()).collect();
+    }
+    let mut window = ScoreWindow::default();
     let mut sums = vec![0u128; WINDOW];
     let mut kept = SlotSet::default();
-    let mut from = bounds.map_or(0, |(lo, _)| lo);
-    'windows: loop {
+    'windows: while !lists.is_empty() {
         // No doc before the furthest group's next one can match every group.
         for g in &mut lists {
             let next = g.iter_mut().map(|(c, _)| c.advance_to(bp, from)).min().unwrap_or(u32::MAX);
@@ -909,15 +966,7 @@ pub(super) fn search_l1_groups_and(
         let mut slot = kept.first_from(0);
         while let Some(at) = slot {
             slot = kept.first_from(at + 1);
-            let score = from_whole_score(sums[at]);
-            let d = base + at as u32;
-            total_hits += 1;
-            if let Some(ref mut fbm) = facet_acc {
-                fbm.insert(d);
-            }
-            if sort_by == SortBy::Relevance {
-                push_top_k(&mut heap, &mut threshold, limit, d, score, None, true);
-            }
+            hit(base + at as u32, sums[at]);
         }
         if last == hi_bound {
             break;
@@ -2415,6 +2464,43 @@ pub(super) fn search_or_bmw(
     (drain_heap_sorted(heap), eval_count)
 }
 
+/// One score for every doc of a segment. A window needs a reader for each list at the same time, and
+/// a substring can match more words than there is memory for readers. This takes the lists one after
+/// another instead.
+struct SegmentScores {
+    scores: Vec<f32>,
+    seen: Vec<u64>,
+}
+
+impl SegmentScores {
+    /// `Some` when readers for `lists` lists would take more memory than this does, with
+    /// `other_bytes` per doc that the caller needs beside it.
+    fn if_smaller(seg: &MmapSegment, lists: usize, other_bytes: usize) -> Option<Self> {
+        let docs = seg.meta.doc_count as usize;
+        let reader = size_of::<PostingCursor<'_>>() + size_of::<DecodedPosBlock>();
+        (lists > 64 && lists * reader > docs * (size_of::<f32>() + other_bytes))
+            .then(|| Self { scores: vec![0.0; docs], seen: vec![0; docs.div_ceil(64)] })
+    }
+
+    #[inline]
+    fn slot(&mut self, doc: u32) -> &mut f32 {
+        self.seen[doc as usize / 64] |= 1 << (doc % 64);
+        &mut self.scores[doc as usize]
+    }
+
+    /// Calls `hit(doc, score)` in doc order and empties the scores.
+    fn drain(&mut self, mut hit: impl FnMut(u32, f32)) {
+        for (i, word) in self.seen.iter_mut().enumerate() {
+            let mut bits = std::mem::take(word);
+            while bits != 0 {
+                let doc = i * 64 + bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                hit(doc as u32, std::mem::take(&mut self.scores[doc]));
+            }
+        }
+    }
+}
+
 /// An OR of more words than this is scored in full, a window at a time.
 const MAX_SKIPPING_TERMS: usize = 5;
 
@@ -2619,43 +2705,59 @@ pub(super) fn search_or_exact(
             return (drain_heap_sorted(heap), total);
         }
     }
-    let mut cursors: Vec<PostingCursor<'_>> = metas
-        .iter()
-        .map(|&sm| {
-            let mut c = PostingCursor::new(&seg.postings_mmap, sm);
-            if let Some((lo, _)) = bounds {
-                c.advance_to(bp, lo);
-            }
-            c
-        })
-        .filter(|c| !c.exhausted && c.current_doc() <= hi_bound)
-        .collect();
-    if cursors.is_empty() {
-        return (Vec::new(), 0);
-    }
-
+    let open = |&sm| {
+        let mut c = PostingCursor::new(&seg.postings_mmap, sm);
+        if let Some((lo, _)) = bounds {
+            c.advance_to(bp, lo);
+        }
+        c
+    };
     let mut heap: BinaryHeap<ScoredDoc> = BinaryHeap::with_capacity(limit + 1);
     let mut threshold = 0.0f32;
     let mut total_hits = 0u64;
     let mut facet_acc = facet_bm_out.is_some().then(|| DocCollector::new(seg, expected));
+    // Calls `hit(doc, score, packed frequency)` for the matches of one list up to doc `last`.
+    let scan = |c: &mut PostingCursor<'_>, last: u32, hit: &mut dyn FnMut(u32, f32, u32)| {
+        let mut d = c.current_doc();
+        while !c.exhausted && d <= last {
+            if doc_passes_filter(d, filter_bm, filter_range, has_tombstones, tombstones) {
+                let qtf = c.current_packed_tf(bp);
+                if field_mask == FieldMask::All || (qtf & 1) != 0 {
+                    hit(d, bm25f_score_from_qtf(c.term_idf, qtf), qtf);
+                }
+            }
+            d = c.next_doc(bp);
+        }
+    };
 
+    if let Some(mut all) = SegmentScores::if_smaller(seg, total_terms, 0) {
+        for sm in metas {
+            scan(&mut open(sm), hi_bound, &mut |d, score, _| *all.slot(d) += score);
+        }
+        all.drain(|d, score| {
+            total_hits += 1;
+            if let Some(ref mut acc) = facet_acc {
+                acc.insert(d);
+            }
+            if heap.len() < limit || score > threshold {
+                push_top_k(&mut heap, &mut threshold, limit, d, score, None, false);
+            }
+        });
+        if let (Some(slot), Some(bm)) = (facet_bm_out.as_deref_mut(), facet_acc) {
+            *slot = Some(bm.into_bitmap());
+        }
+        return (drain_heap_sorted(heap), total_hits);
+    }
+
+    let mut cursors: Vec<PostingCursor<'_>> =
+        metas.iter().map(open).filter(|c| !c.exhausted && c.current_doc() <= hi_bound).collect();
     let mut window = ScoreWindow::default();
     while let Some(base) =
         ScoreWindow::next_base(cursors.iter().map(PostingCursor::current_doc), hi_bound)
     {
         let last = hi_bound.min(base + WINDOW_LAST);
         for c in &mut cursors {
-            let mut d = c.current_doc();
-            while !c.exhausted && d <= last {
-                if doc_passes_filter(d, filter_bm, filter_range, has_tombstones, tombstones) {
-                    let qtf = c.current_packed_tf(bp);
-                    if field_mask == FieldMask::All || (qtf & 1) != 0 {
-                        let score = bm25f_score_from_qtf(c.term_idf, qtf);
-                        window.add((d - base) as usize, score, qtf);
-                    }
-                }
-                d = c.next_doc(bp);
-            }
+            scan(c, last, &mut |d, score, qtf| window.add((d - base) as usize, score, qtf));
         }
         window.drain(|slot, score, matched, _| {
             total_hits += 1;
