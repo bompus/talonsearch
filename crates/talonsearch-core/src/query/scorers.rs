@@ -611,7 +611,7 @@ pub(super) fn search_l1_terms_general(
                         total_sc += sc;
                         parts[resolved_metas[i].3] = sc;
                         flags &= c.current_packed_tf(bp);
-                        if prune_active && total_sc + rem_ub[i] <= threshold {
+                        if prune_active && total_sc + rem_ub[i] <= just_below(threshold) {
                             all_ok = false;
                             break;
                         }
@@ -2923,7 +2923,8 @@ pub(super) fn search_and(
                     min_end = bend;
                 }
             }
-            if max_sum <= threshold {
+            // The score adds the words up in another order, so it can round a little higher.
+            if max_sum <= just_below(threshold) {
                 cursors[0].advance_to(bp, min_end.saturating_add(1));
                 continue;
             }

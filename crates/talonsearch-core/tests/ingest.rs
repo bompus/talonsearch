@@ -837,3 +837,30 @@ fn random_pages_are_the_top_of_the_whole_list() {
         }
     }
 }
+
+/// A bound that adds the words up in another order can round to just under the score it covers.
+#[test]
+fn rounding_does_not_hide_a_better_doc() {
+    use talonsearch_core::parser::parse_query;
+    let dir = TempDir::new("rounding");
+    let eng = TalonEngine::open_or_create(&dir.0, IndexSchema::default()).unwrap();
+    let docs = (1..=5_008).map(|id| {
+        let body = match id {
+            1..=128 => "apple apple pear plum",
+            129 => "apple pear pear plum",
+            130 => "plum filler filler filler",
+            _ => "one two three four",
+        };
+        row(id, 0, "", "", body)
+    });
+    eng.upsert(docs.collect()).unwrap();
+    eng.flush_l0(2).unwrap();
+    for q in ["apple AND plum AND pear", "@body apple AND plum AND pear"] {
+        for exact in [true, false] {
+            let mut req = parse_query(q, 1);
+            req.enable_proximity_boost = false;
+            req.need_exact_total = exact;
+            assert_eq!(eng.search(&req).hits[0].id, 129, "{q} {exact}");
+        }
+    }
+}
