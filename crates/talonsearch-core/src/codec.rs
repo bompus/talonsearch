@@ -127,16 +127,17 @@ pub fn idf(doc_count: u32, df: u32) -> f32 {
     ((n - d + 0.5) / (d + 0.5)).ln_1p() as f32
 }
 
-const WHOLE_SCORE: f64 = (1u64 << 40) as f64;
+const WHOLE_SCORE: f64 = (1u128 << 100) as f64;
 
-/// A score as a whole number, for sums that must not depend on the order of their parts.
+/// A score as a whole number, for sums that must not depend on the order of their parts. Scores
+/// above 2^-76 convert exactly, and millions of the highest ones still fit in a sum.
 #[inline]
-pub fn whole_score(score: f32) -> u64 {
-    (f64::from(score) * WHOLE_SCORE) as u64
+pub fn whole_score(score: f32) -> u128 {
+    (f64::from(score) * WHOLE_SCORE) as u128
 }
 
 #[inline]
-pub fn from_whole_score(sum: u64) -> f32 {
+pub fn from_whole_score(sum: u128) -> f32 {
     (sum as f64 / WHOLE_SCORE) as f32
 }
 

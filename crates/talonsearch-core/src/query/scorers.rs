@@ -860,7 +860,7 @@ pub(super) fn search_l1_groups_and(
     let mut window = ScoreWindow::default();
     // Whole numbers add up to the same sum in any order, and which group is rarest differs by
     // segment.
-    let mut sums = vec![0u64; WINDOW];
+    let mut sums = vec![0u128; WINDOW];
     let mut kept = SlotSet::default();
     let mut from = bounds.map_or(0, |(lo, _)| lo);
     'windows: loop {

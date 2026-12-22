@@ -1,5 +1,5 @@
 use super::cursor::{
-    drain_heap_sorted, max_noncompetitive_q6_with, push_top_k, sum_bound, CursorBuf,
+    drain_heap_sorted, just_below, max_noncompetitive_q6_with, push_top_k, sum_bound, CursorBuf,
     PosScratchPool, ScoredDoc, ScoredMeta, POS_SCRATCH,
 };
 use super::filter::{doc_passes_filter, filter_doc_bounds, select_sorted_docs};
@@ -156,10 +156,12 @@ pub(super) fn search_l1_phrase_scored(
             }
         }
         let mut had_title_nonmatch = false;
+        // A doc from the title pass can hold the place of an equal one that comes before it.
+        let cut = |t: f32| if skip_all_title { just_below(t) } else { t };
 
         'outer: loop {
             let has_cutoff = seeded || heap.len() == limit;
-            if !need_all_matches && has_cutoff && threshold >= pass_max_score {
+            if !need_all_matches && has_cutoff && cut(threshold) >= pass_max_score {
                 break;
             }
             let mut target = if title_only {
@@ -217,7 +219,7 @@ pub(super) fn search_l1_phrase_scored(
                 } else {
                     max_sum
                 };
-                if block_upper <= threshold {
+                if block_upper <= cut(threshold) {
                     if cursors[pass_rarest]
                         .shallow_seek_block_phrase(min_end.saturating_add(1))
                         .is_none()
@@ -280,7 +282,7 @@ pub(super) fn search_l1_phrase_scored(
                     if title_only { all_in_title } else { !(skip_all_title && all_in_title) };
                 if eligible {
                     let doc_upper = if all_in_title { score * 2.5 } else { score };
-                    let competitive = need_all_matches || !has_cutoff || doc_upper > threshold;
+                    let competitive = need_all_matches || !has_cutoff || doc_upper > cut(threshold);
 
                     if competitive {
                         let mut pair_ok = true;

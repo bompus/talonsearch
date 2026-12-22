@@ -621,7 +621,7 @@ impl L0Memtable {
         let mut out = Vec::with_capacity(fewest.len().min(limit.max(1)));
         for &idx in fewest.keys() {
             // In whole numbers, as in segments, so that equal docs tie exactly in any order.
-            let mut total_sc = 0u64;
+            let mut total_sc = 0u128;
             let mut ok = true;
             for gm in &group_scores {
                 if let Some(&sc) = gm.get(&idx) {
@@ -974,7 +974,9 @@ pub fn bm25f_weighted_score(
         + f64::from(wc) * f64::from(tf_c)
         + f64::from(wb) * f64::from(tf_b);
     if wtf > 0.0 {
-        term_idf * ((2.2 * wtf) / (1.2 + wtf)) as f32
+        // Each step only grows with `wtf`, and so does its rounding, so bounds taken from the
+        // largest counts hold.
+        term_idf * (2.2 / (1.0 + 1.2 / wtf)) as f32
     } else {
         0.0
     }

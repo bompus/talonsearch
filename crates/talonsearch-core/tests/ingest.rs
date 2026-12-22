@@ -786,7 +786,13 @@ fn random_pages_are_the_top_of_the_whole_list() {
     for round in 0..12 {
         seed.set(round as u64);
         let dir = TempDir::new("random");
-        let eng = TalonEngine::open_or_create(&dir.0, IndexSchema::default()).unwrap();
+        let synonyms = if round % 2 == 0 {
+            vec![vec!["apple".to_owned(), "plum".to_owned()], vec!["fig".into(), "x".into()]]
+        } else {
+            Vec::new()
+        };
+        let schema = IndexSchema { synonyms, ..IndexSchema::default() };
+        let eng = TalonEngine::open_or_create(&dir.0, schema).unwrap();
         let parts = round % 4;
         for part in 0..=parts {
             let docs = (0..700).map(|i| {
@@ -822,17 +828,28 @@ fn random_pages_are_the_top_of_the_whole_list() {
             let field = ["", "", "@(title,code) ", "@body ", "@title "][pick(5)];
             let chosen: Vec<&str> = (0..n).map(|_| words[pick(words.len())]).collect();
             let part = |w: &str| if w.len() > 1 { format!("*{}*", &w[1..3]) } else { "*p*".into() };
-            let q = match pick(8) {
+            let q = match pick(14) {
                 0 => format!("\"{} {}\"", chosen[0], chosen[1]),
                 1 => format!("{field}{} AND {}", part(chosen[0]), part(chosen[1])),
                 2 => format!("{field}{}", part(chosen[0])),
+                3 => format!("\"{}\"~{}", chosen.join(" "), pick(4)),
+                4 => format!("\"{}\"", chosen.join(" ")),
+                5 => format!("{field}{}*", &chosen[0][..1]),
+                6 => format!("{}~{}", ["appel", "plun", "kivi", "paer"][pick(4)], 1 + pick(2)),
                 _ => format!("{field}{}", chosen.join(joiner)),
             };
             let mut req = parse_query(&q, 1);
             req.filter.tenant_id = [None, Some(pick(4) as u32)][pick(2)];
             req.enable_proximity_boost = pick(5) != 0;
-            req.field_weights =
-                (pick(4) == 0).then_some(FieldWeights { title: 2.0, code: 3.0, body: 1.0 });
+            req.field_weights = [
+                None,
+                None,
+                None,
+                Some((2.0, 3.0, 1.0)),
+                Some((1.0, 1e-7, 1e-14)),
+                Some((2e38, 1.0, 0.0)),
+            ][pick(6)]
+            .map(|(title, code, body)| FieldWeights { title, code, body });
             let run = |req: &mut SearchRequest, limit: usize, exact: bool, facets: bool| {
                 (req.limit, req.need_exact_total, req.need_facets) = (limit, exact, facets);
                 let found = eng.search_unclamped(req);
@@ -1096,5 +1113,75 @@ fn a_huge_field_weight_does_not_hide_better_docs() {
         let hits = eng.search(&req).hits;
         assert_eq!(hits[0].id, 3, "{exact}");
         assert!(hits[0].score.is_finite());
+    }
+}
+
+#[test]
+fn a_phrase_in_a_title_does_not_displace_an_equal_earlier_doc() {
+    let pad = |text: &str| {
+        let words = text.split(' ').filter(|w| !w.is_empty()).count();
+        format!("{text}{}", " z".repeat(18 - words))
+    };
+    let docs: Vec<DocInput> = (1..=42)
+        .map(|id| match id {
+            1 => row(id, 0, "", "", &format!("{}{}", "alpha ".repeat(7), "bravo ".repeat(11))),
+            2 => row(id, 0, "alpha bravo z z z z z z", "", &pad("")),
+            3..=14 => row(id, 0, "", "", &pad("bravo alpha")),
+            15..=40 => row(id, 0, "", "", &pad("bravo")),
+            _ => row(id, 0, "", "", &pad("")),
+        })
+        .collect();
+    for limit in [1, 2] {
+        assert_page(&[&[&docs]], "\"alpha bravo\"", limit, None, &[1, 2][..limit]);
+    }
+}
+
+/// Scores of required substrings and synonyms at the ends of what field weights allow.
+#[test]
+fn extreme_weights_keep_the_order_of_required_groups() {
+    use talonsearch_core::{doc::FieldWeights, parser::parse_query};
+    let dir = TempDir::new("extreme");
+    let schema = IndexSchema {
+        synonyms: vec![vec!["apex".into(), "alias".into()]],
+        ..IndexSchema::default()
+    };
+    let eng = TalonEngine::open_or_create(&dir.0, schema).unwrap();
+    let mut docs = vec![
+        row(1, 0, "", "", "alpha bravo"),
+        row(2, 0, "", "", "alpha alpha bravo bravo"),
+        row(3, 0, "apex", "", ""),
+        row(4, 0, "", "", "apex"),
+    ];
+    docs.extend((10..2_000).map(|id| row(id, 0, "", "", "z")));
+    eng.upsert(docs).unwrap();
+    let many = format!("apex AND {}", "apex ".repeat(400_000));
+    let ids = |q: &str, title: f32, body: f32| -> Vec<u64> {
+        let mut req = parse_query(q, 2);
+        req.field_weights = Some(FieldWeights { title, code: 1.0, body });
+        let hits = eng.search(&req).hits;
+        assert!(hits.iter().all(|h| h.score > 0.0 && h.score.is_finite()), "{hits:?}");
+        hits.iter().map(|h| h.id).collect()
+    };
+    for _ in 0..2 {
+        assert_eq!(ids("*alp* AND *bra*", 1.0, 1e-14), [2, 1]);
+        assert_eq!(ids(&many, 1e6, 1.0), [3, 4]);
+        eng.flush_l0(2).unwrap();
+    }
+}
+
+#[test]
+fn a_higher_count_never_scores_less() {
+    use talonsearch_core::doc::FieldWeights;
+    use talonsearch_core::memtable::bm25f_weighted_score;
+    for fw in [
+        FieldWeights { title: 1.000_904_1, code: 1.032_415_26e-7, body: 2.220_446e-16 },
+        FieldWeights { title: 1.0, code: 1e-7, body: 1e-9 },
+        FieldWeights { title: 2e38, code: 1.0, body: 3e-8 },
+    ] {
+        for (title, code) in [(0, 0), (0, 1), (1, 0), (1, 1), (2, 3)] {
+            let scores: Vec<f32> =
+                (0..2_000).map(|body| bm25f_weighted_score(1.0, title, code, body, fw)).collect();
+            assert!(scores.windows(2).all(|w| w[0] <= w[1]), "{fw:?} {title} {code}");
+        }
     }
 }
