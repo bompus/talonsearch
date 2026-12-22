@@ -42,14 +42,14 @@ const MAX_U32 = 0xffff_ffff;
 const FAST_FILTER_KEYS = new Set(["tenant_id", "status", "category", "year_min", "year_max"]);
 /** High half of the first integer past `Number.MAX_SAFE_INTEGER`. */
 const UNSAFE_HIGH = 0x20_0000;
-/** The flag bits for each sort order. */
-const FAST_SORTS: Record<string, number | undefined> = {
+/** The flag bits for each sort order. No prototype, so names like `toString` are not found. */
+const FAST_SORTS: Record<string, number | undefined> = Object.assign(Object.create(null), {
   relevance: 0,
   id_asc: 32,
   id_desc: 64,
   year_desc: 96,
   year_asc: 128,
-};
+});
 const textEncoder = new TextEncoder();
 
 function assertU32Filter(name: string, val: unknown): number {

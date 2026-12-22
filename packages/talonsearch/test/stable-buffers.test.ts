@@ -39,4 +39,23 @@ for (const [name, Index] of [
     }
     expect(index.search("beta").total_hits).toBe(1);
   });
+
+  test(`${name}: sorts by ID and year, and refuses an unknown order`, () => {
+    using index = Index.openOrCreate(path.join(tmpDir, `${name}-sort`));
+    index.upsert([
+      { id: 1, title: "alpha", year: 2024 },
+      { id: 2, title: "alpha", year: 2022 },
+      { id: 3, title: "alpha", year: 2023 },
+    ]);
+    const ids = (sort_by: string, more = {}) =>
+      index.search("alpha", { sort_by: sort_by as "id_asc", ...more }).hits.map((h) => h.id);
+    expect(ids("id_asc")).toEqual([1, 2, 3]);
+    expect(ids("id_desc")).toEqual([3, 2, 1]);
+    expect(ids("year_desc")).toEqual([1, 3, 2]);
+    expect(ids("year_asc")).toEqual([2, 3, 1]);
+    for (const bad of ["newest", "toString", "constructor"]) {
+      expect(() => ids(bad)).toThrow(bad);
+      expect(() => ids(bad, { enable_proximity_boost: false })).toThrow(bad);
+    }
+  });
 }
