@@ -173,7 +173,7 @@ At 10 million documents, with TalonSearch as a server:
 - **Memory:** 589 MiB. Meilisearch needs half of that, 299 MiB. SQLite is third with 1.9 times as much as TalonSearch.
 - **Growth:** from 200,000 to 10 million documents, 50 times as many, a common word takes the server 7.6 times as long. In process, without the cost of the connection, it goes from 0.001 to 0.050 ms, 42 times as long. Elasticsearch and Solr hardly slow down (1.04 and 1.45 times) but start at about 1 ms or more. PostgreSQL's own search takes 60 times as long.
 
-The server's memory is higher here than the 252.7 MiB in [the scaling table](#multi-million-document-scaling-200k--10m-docs). Here it is read after nine kinds of search, there after five, and each kind brings in more of the index. The two also count memory differently: proportional size here, resident size there.
+The server's memory is higher here than the 252.7 MiB in [the scaling table](#multi-million-document-scaling-200k--10m-docs). Here it is read after nine kinds of search, there after five. The difference comes mostly from the first part-of-a-word or typo search: it unpacks each segment's word lists into memory, over 300 MiB in total, and the server keeps them. The two also count memory differently: proportional size here, resident size there.
 
 **How it was measured**
 
