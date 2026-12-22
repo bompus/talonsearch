@@ -640,18 +640,22 @@ describe.skipIf(!PG_BIN)("PostgreSQL failover", () => {
         },
         60,
       );
-      const at = a.sql("SELECT pg_current_wal_lsn()");
-      await until(
-        "the standby to catch up",
-        async () => b.sql(`SELECT pg_last_wal_replay_lsn() >= '${at}'`) === "t",
-      );
+      const caughtUp = () => {
+        const at = a.sql("SELECT pg_current_wal_lsn()");
+        return until(
+          "the standby to catch up",
+          async () => b.sql(`SELECT pg_last_wal_replay_lsn() >= '${at}'`) === "t",
+        );
+      };
+      await caughtUp();
 
       if (loseChanges) {
         // This change reaches the search servers but never the standby.
-        await b.ctl("-m", "fast", "stop");
-        // One server gets it by reading the table, before its saved position has moved.
+        // One server gets it by reading the table, while its saved position stays where it was.
         const [one] = servers;
         const holder = await hold(one, "slot_one");
+        await caughtUp();
+        await b.ctl("-m", "fast", "stop");
         a.sql("INSERT INTO t VALUES (3, 'Phantom')");
         fs.writeFileSync(path.join(one?.dir ?? "", "talonsearch-data", ".t.fill"), "again");
         one?.start();
