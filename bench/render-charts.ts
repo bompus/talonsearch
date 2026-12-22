@@ -1,4 +1,4 @@
-// Generates accessible dual-theme SVG banners and benchmark comparison charts in `docs/`
+// Generates accessible dual-theme SVG benchmark charts in `docs/`
 // and the comparison tables, from `bench/results/shootout-200k.json` and `scaling-10m.json`.
 import fs from "node:fs";
 import path from "node:path";
@@ -197,6 +197,218 @@ ${body}
 `;
 }
 
+const FONT = "ui-sans-serif,system-ui,-apple-system,Segoe UI,sans-serif";
+
+/** Every query type for every engine, with the time in each cell and a color for how long it is. */
+function makeQueriesSvg(theme: "dark" | "light"): string {
+  const p = PALETTES[theme];
+  const queries: [string, string, string][] = [
+    ["Q1_common", "Common word", "overtime"],
+    ["Q2_stem", "Word forms", "nurses"],
+    ["Q3_or", "Either word", "family | leave"],
+    ["Q4_phrase", "Phrase", '"paid family leave"'],
+    ["Q5_infix", "Part of a word", "*ueen*"],
+    ["Q6_rare", "Rare word", "subpoena"],
+    ["Q7_acl", "With 3 filters", "handbook"],
+    ["Q8_fuzzy", "With a typo", "reimbursment~1"],
+    ["Q9_snippet", "With snippets", '"registered nurse"'],
+    ["Q10_freshness", "New document", "write, then find"],
+  ];
+  const bands: { below: number; label: string; color: string; opacity: number }[] = [
+    { below: 0.1, label: "under 0.1 ms", color: p.accent, opacity: 0.5 },
+    { below: 1, label: "0.1 to 1 ms", color: p.accent, opacity: 0.18 },
+    { below: 10, label: "1 to 10 ms", color: p.warn, opacity: 0.16 },
+    { below: Infinity, label: "10 ms or more", color: p.warn, opacity: 0.5 },
+  ];
+  const nameW = 178;
+  const colW = 76;
+  const rowH = 27;
+  const top = 128;
+  const W = nameW + queries.length * colW + 16;
+  const H = top + shootout.engines.length * rowH + 40;
+  const legend = [...bands, { label: "not available", color: p.barBg, opacity: 1 }]
+    .map(
+      (b, i) =>
+        `  <rect x="${16 + i * 128}" y="62" width="14" height="14" rx="3" fill="${b.color}" fill-opacity="${b.opacity}"/><text x="${36 + i * 128}" y="73.5" font-size="11.5" fill="${p.muted}">${b.label}</text>`,
+    )
+    .join("\n");
+  const head = queries
+    .map(([, name, example], i) => {
+      const x = nameW + i * colW + colW / 2;
+      return `  <text x="${x}" y="105" text-anchor="middle" font-size="10.5" font-weight="700" fill="${p.text}">${esc(name)}</text>
+  <text x="${x}" y="119" text-anchor="middle" font-size="8" fill="${p.muted}">${esc(example)}</text>`;
+    })
+    .join("\n");
+  const rows = shootout.engines
+    .map((e, r) => {
+      const y = top + r * rowH;
+      const mine = isOurs(e);
+      const where = e.id === "talonsearch_daemon" ? "server" : "in process";
+      const cells = queries
+        .map(([key], i) => {
+          const v = e.p50Ms[key] ?? null;
+          const x = nameW + i * colW;
+          const band = v === null ? undefined : bands.find((b) => v < b.below);
+          return `  <rect x="${x + 1.5}" y="${y + 1.5}" width="${colW - 3}" height="${rowH - 3}" rx="4" fill="${band?.color ?? p.barBg}" fill-opacity="${band?.opacity ?? 1}"/><text x="${x + colW / 2}" y="${y + 17.5}" text-anchor="middle" font-size="11.5" font-weight="${mine ? 700 : 400}" fill="${v === null ? p.muted : p.text}">${v === null ? "–" : esc(msCell(v))}</text>`;
+        })
+        .join("\n");
+      return `  <text x="${nameW - 10}" y="${y + 17.5}" text-anchor="end" font-size="12" font-weight="${mine ? 700 : 400}" fill="${mine ? p.accent : p.text}">${esc(mine ? `TalonSearch, ${where}` : e.label)}</text>
+${cells}`;
+    })
+    .join("\n");
+  return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${W} ${H}" width="${W}" height="${H}" role="img" aria-labelledby="t d">
+  <title id="t">Median time of 10 kinds of search in 12 engines, in milliseconds</title>
+  <desc id="d">A grid with a row for each engine and a column for each kind of search. TalonSearch does all ten in under 0.1 ms, in process and as a server. The table under the chart has every number.</desc>
+  <rect width="${W}" height="${H}" rx="12" fill="${p.bg}"/>
+  <g font-family="${FONT}">
+  <text x="16" y="30" font-size="19" font-weight="700" fill="${p.text}">Ten kinds of search, 12 engines</text>
+  <text x="16" y="50" font-size="12.5" fill="${p.muted}">Median milliseconds on ${shootout.corpus.docs.toLocaleString("en-US")} documents. Lower is better.</text>
+${legend}
+${head}
+${rows}
+  <text x="16" y="${H - 14}" font-size="11" fill="${p.muted}">SQLite FTS5 also runs in process. The other engines are servers.</text>
+  </g>
+</svg>
+`;
+}
+
+/** How search time, build time, disk and memory grow with the number of documents. */
+function makeScalingSvg(theme: "dark" | "light"): string {
+  const p = PALETTES[theme];
+  const { tiers } = scaling;
+  const most = tiers.at(-1)!.docs;
+  const lines: [string, string, string][] = [
+    ["Q5_infix", "Part of a word", p.warn],
+    ["Q4_phrase", "Phrase", p.accent2],
+    ["Q3_or", "Either word", p.text],
+    ["Q7_acl", "Filtered", p.muted],
+    ["Q1_common", "Common word", p.accent],
+  ];
+  interface Panel {
+    title: string;
+    note: string;
+    max: number;
+    step: number;
+    unit: string;
+    series: { label: string; color: string; values: number[]; format: (v: number) => string }[];
+  }
+  const one = (values: number[], format: (v: number) => string): Panel["series"] => [
+    { label: "", color: p.accent, values, format },
+  ];
+  const panels: Panel[] = [
+    {
+      title: "Search time",
+      note: "median, in process",
+      max: 0.2,
+      step: 0.05,
+      unit: "ms",
+      series: lines.map(([key, label, color]) => ({
+        label,
+        color,
+        values: tiers.map((t) => (t.embeddedUs[key] ?? 0) / 1000),
+        format: (v) => v.toFixed(2),
+      })),
+    },
+    {
+      title: "Time to build the index",
+      note: `${scaling.threads} threads`,
+      max: 15,
+      step: 5,
+      unit: "s",
+      series: one(
+        tiers.map((t) => t.buildSec),
+        (v) => `${v.toFixed(1)} s`,
+      ),
+    },
+    {
+      title: "Index size on disk",
+      note: "stored text included",
+      max: 2000,
+      step: 500,
+      unit: "MiB",
+      series: one(
+        tiers.map((t) => t.diskMB),
+        (v) => `${Math.round(v).toLocaleString("en-US")} MiB`,
+      ),
+    },
+    {
+      title: "Server memory",
+      note: "resident, after every query has run",
+      max: 200,
+      step: 50,
+      unit: "MB",
+      series: one(
+        tiers.map((t) => t.daemonRssMB),
+        (v) => `${v.toFixed(0)} MB`,
+      ),
+    },
+  ];
+  const W = 960;
+  const panelW = 455;
+  const panelH = 236;
+  const H = 72 + 2 * panelH + 16 + 40;
+  const body = panels
+    .map((panel, pi) => {
+      const x0 = 16 + (pi % 2) * (panelW + 18);
+      const y0 = 72 + Math.floor(pi / 2) * (panelH + 16);
+      const left = x0 + 52;
+      const plotW = panelW - 52 - 128;
+      const base = y0 + panelH - 32;
+      const plotH = panelH - 32 - 62;
+      const x = (docs: number): number => left + (docs / most) * plotW;
+      const y = (v: number): number => base - (v / panel.max) * plotH;
+      if (panel.series.some((s) => s.values.some((v) => v > panel.max))) {
+        throw new Error(`${panel.title}: a value is above the top of the chart`);
+      }
+      const grid = Array.from({ length: Math.round(panel.max / panel.step) + 1 }, (_, i) => {
+        const v = i * panel.step;
+        const text = panel.step < 1 ? v.toFixed(2) : v.toLocaleString("en-US");
+        return `  <line x1="${left}" x2="${left + plotW}" y1="${y(v).toFixed(1)}" y2="${y(v).toFixed(1)}" stroke="${p.grid}"/><text x="${left - 7}" y="${(y(v) + 4).toFixed(1)}" text-anchor="end" font-size="10.5" fill="${p.muted}">${text}</text>`;
+      }).join("\n");
+      const ticks = tiers
+        .filter((t) => t.docs !== 1_000_000)
+        .map(
+          (t) =>
+            `  <text x="${x(t.docs).toFixed(1)}" y="${base + 17}" text-anchor="middle" font-size="10.5" fill="${p.muted}">${esc(t.label.replace(" docs", ""))}</text>`,
+        )
+        .join("\n");
+      // End labels keep their order and move apart where they would overlap.
+      const ends = panel.series
+        .map((s) => ({ ...s, last: s.values.at(-1)!, at: y(s.values.at(-1)!) }))
+        .toSorted((a, b) => a.at - b.at);
+      ends.forEach((s, i) => {
+        s.at = Math.max(s.at, i > 0 ? ends[i - 1]!.at + 15 : 0);
+      });
+      const drawn = ends
+        .map((s) => {
+          const points = s.values.map((v, i) => [x(tiers[i]!.docs), y(v)] as const);
+          return `  <polyline points="${points.map((q) => q.map((n) => n.toFixed(1)).join(",")).join(" ")}" fill="none" stroke="${s.color}" stroke-width="2.2" stroke-linejoin="round"/>
+${points.map(([px, py]) => `  <circle cx="${px.toFixed(1)}" cy="${py.toFixed(1)}" r="3" fill="${s.color}"/>`).join("\n")}
+  <text x="${(left + plotW + 10).toFixed(1)}" y="${(s.at + 4).toFixed(1)}" font-size="11.5" font-weight="600" fill="${s.color}">${esc(s.label ? `${s.format(s.last)} ${s.label}` : s.format(s.last))}</text>`;
+        })
+        .join("\n");
+      return `  <rect x="${x0}" y="${y0}" width="${panelW}" height="${panelH}" rx="10" fill="${p.panel}" stroke="${p.border}"/>
+  <text x="${x0 + 16}" y="${y0 + 26}" font-size="15" font-weight="700" fill="${p.text}">${esc(panel.title)} (${panel.unit}) ↓</text>
+  <text x="${x0 + 16}" y="${y0 + 44}" font-size="11.5" fill="${p.muted}">${esc(panel.note)}</text>
+${grid}
+${ticks}
+${drawn}`;
+    })
+    .join("\n");
+  return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${W} ${H}" width="${W}" height="${H}" role="img" aria-labelledby="t d">
+  <title id="t">TalonSearch from 200,000 to 10 million documents</title>
+  <desc id="d">Four line charts against the number of documents. Build time and index size grow in step with it. Search time and server memory grow more slowly. The table under the chart has every number.</desc>
+  <rect width="${W}" height="${H}" rx="12" fill="${p.bg}"/>
+  <g font-family="${FONT}">
+  <text x="16" y="32" font-size="19" font-weight="700" fill="${p.text}">From 200,000 to 10 million documents</text>
+  <text x="16" y="53" font-size="12.5" fill="${p.muted}">50 times the documents. Lower is better.</text>
+${body}
+  <text x="16" y="${H - 14}" font-size="11" fill="${p.muted}">Measured ${esc(scaling.date)} on one machine with 24 processor threads.</text>
+  </g>
+</svg>
+`;
+}
+
 /** What each engine could not do, or did poorly, in the ten test queries. */
 const GAPS: Record<string, string> = {
   pg_search: "Ties can change order between runs",
@@ -341,6 +553,8 @@ function emitTable(file: string, marker: string, table: string): void {
 
 for (const theme of ["dark", "light"] as const) {
   emit(path.join(docsDir, `scorecard-${theme}.svg`), makeScorecardSvg(theme));
+  emit(path.join(docsDir, `queries-${theme}.svg`), makeQueriesSvg(theme));
+  emit(path.join(docsDir, `scaling-${theme}.svg`), makeScalingSvg(theme));
 }
 emitTable("docs/benchmarks.md", "engines", featureTable());
 emitTable("docs/benchmarks.md", "build", buildTable());

@@ -1,5 +1,30 @@
 # TalonSearch Benchmarks
 
+The same 200,000 documents in 12 engines, then TalonSearch alone up to 10 million. TalonSearch is green.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="scorecard-dark.svg">
+  <img alt="Four bar charts of index size, server memory, build time and common-word search latency for 12 engines" src="scorecard-light.svg" width="100%">
+</picture>
+
+Every kind of search, and where an engine has none:
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="queries-dark.svg">
+  <img alt="Grid of median times for 10 kinds of search in 12 engines; TalonSearch does all ten in under 0.1 ms" src="queries-light.svg" width="100%">
+</picture>
+
+As the index grows:
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="scaling-dark.svg">
+  <img alt="Four line charts of search time, build time, index size and server memory from 200,000 to 10 million documents" src="scaling-light.svg" width="100%">
+</picture>
+
+Every number behind the charts is in the tables below.
+
+## How this was measured
+
 All charts and headline numbers in `README.md` and this document are generated from `bench/results/shootout-200k.json`, `bench/results/scaling-10m.json`, and `bench/results/latest.json` via `bun run bench:charts` and verified by `bun bench/check-benchmarked.mjs`.
 
 All three benchmark sets use the **exact same deterministic Protocol v2 corpus generator** (`bench/corpus.ts`, seed `20261220`, `~666 B/doc`, `127.17 MB` / `121.28 MiB` at 200,000 documents) and identical Q1–Q10 queries so 200K numbers align end to end.
@@ -40,7 +65,10 @@ TalonSearch first, then by build time, fastest first. TalonSearch is measured as
 
 ### All 10 query archetypes (median)
 
-TalonSearch first, then alphabetical. The fastest time in each row is bold.
+The numbers of the second chart. TalonSearch first, then alphabetical. The fastest time in each row is bold.
+
+<details>
+<summary>All 10 queries in 13 columns</summary>
 
 <!-- latency:start -->
 
@@ -59,15 +87,12 @@ TalonSearch first, then alphabetical. The fastest time in each row is bold.
 
 <!-- latency:end -->
 
+</details>
+
 TalonSearch in process is fastest on **all 10** queries.
 
 - **Substring search is close.** SQLite FTS5 takes 0.0033 ms to return any 20 matches. TalonSearch takes 0.0029 ms to rank and count all 488 and return the best 20, or 0.010 ms as a server. Asked to rank and count as well, SQLite takes 0.19 ms.
 - **Measured later:** TalonSearch's Q1-Q9 times and SQLite's Q5 time come from 5 alternating rounds on 2026-12-21, with the same corpus and timer, after TalonSearch's searches were made faster. Both Q5 times held with the two engines on the same fast core of a processor that mixes fast and slow ones (15 rounds each, ranges of 0.00293 to 0.00299 ms and 0.00328 to 0.00333 ms). The other times are from the original 3 rounds.
-
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="scorecard-dark.svg">
-  <img alt="Four bar charts of index size, server memory, build time and common-word search latency for 12 engines" src="scorecard-light.svg" width="100%">
-</picture>
 
 ### What each engine can do
 
