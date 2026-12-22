@@ -252,6 +252,8 @@ export interface SegmentMeta {
   unique_stems: number;
   unique_surfaces: number;
   docstore_block_size?: number;
+  /** Size of the documents before compression. */
+  raw_bytes?: number;
 }
 
 /** Response from `GET /indexes/:name/stats`. */

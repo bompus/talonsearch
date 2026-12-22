@@ -116,6 +116,10 @@ struct EngineManifest {
     segments: Vec<ManifestSegment>,
     #[serde(default)]
     next_seg_id: u64,
+    /// `L0Memtable::avgdl` for the WAL that goes with these segments. Without it, the segments'
+    /// own averages apply.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    wal_avgdl: Option<[f32; 3]>,
 }
 
 impl EngineManifest {
@@ -182,6 +186,7 @@ fn aggregate_meta(segments: &[Arc<MmapSegment>], tombstones: &[SegmentTombstones
     let mut sum_t = 0.0f64;
     let mut sum_c = 0.0f64;
     let mut sum_b = 0.0f64;
+    let mut raw_bytes = 0u64;
     let mut unique_stems = 0u32;
     let mut unique_surfaces = 0u32;
     for (seg, ts) in segments.iter().zip(tombstones) {
@@ -191,6 +196,7 @@ fn aggregate_meta(segments: &[Arc<MmapSegment>], tombstones: &[SegmentTombstones
         sum_t += f64::from(seg.meta.avgdl_title) * w;
         sum_c += f64::from(seg.meta.avgdl_code) * w;
         sum_b += f64::from(seg.meta.avgdl_body) * w;
+        raw_bytes += seg.meta.raw_bytes;
         unique_stems = unique_stems.max(seg.meta.unique_stems);
         unique_surfaces = unique_surfaces.max(seg.meta.unique_surfaces);
     }
@@ -206,6 +212,7 @@ fn aggregate_meta(segments: &[Arc<MmapSegment>], tombstones: &[SegmentTombstones
         docstore_block_size: segments
             .first()
             .map_or(segment::DOC_STORE_BLOCK_SIZE as u16, |s| s.meta.docstore_block_size),
+        raw_bytes,
     }
 }
 
@@ -339,7 +346,7 @@ impl TalonEngine {
         EngineCore::write_schema(root_dir, &schema)?;
         EngineCore::write_manifest_atomic(
             root_dir,
-            &EngineManifest { generation: 1, segments, next_seg_id },
+            &EngineManifest { generation: 1, segments, next_seg_id, wal_avgdl: None },
         )?;
         Self::open_with_held_lock(root_dir, Some(writer_flock))
     }
@@ -443,7 +450,12 @@ impl TalonEngine {
         EngineCore::write_schema(root_dir, &schema)?;
         EngineCore::write_manifest_atomic(
             root_dir,
-            &EngineManifest { generation: 1, segments: manifest_segs, next_seg_id },
+            &EngineManifest {
+                generation: 1,
+                segments: manifest_segs,
+                next_seg_id,
+                wal_avgdl: None,
+            },
         )?;
         let eng = Self::open_with_held_lock(root_dir, Some(writer_flock))?;
         let meta = eng.meta();
@@ -579,7 +591,7 @@ impl EngineCore {
             matches!(access, Access::Write),
             wal_upto,
             schema,
-            init_meta.avgdl(),
+            manifest.wal_avgdl.unwrap_or_else(|| init_meta.avgdl()),
         )?;
         let tombstones = apply_ext_tombstones(&segments, init_ts, &ext_tombstones);
         let meta = aggregate_meta(&segments, &tombstones);
@@ -763,7 +775,7 @@ impl EngineCore {
         if shm_gen == cur.generation && shm_wal > cur.wal_offset {
             if let Some(raw) = self.read_published_wal(cur.wal_offset, shm_wal, shm_gen) {
                 let mut ids = Vec::new();
-                let used = cur.l0.apply_frames(&raw, &self.schema, cur.meta.avgdl(), &mut ids);
+                let used = cur.l0.apply_frames(&raw, &self.schema, &mut ids);
                 if used == raw.len() {
                     self.store_wal_snapshot(&cur, shm_wal, &ids);
                     return;
@@ -864,13 +876,7 @@ impl EngineCore {
         let cur = self.snap.load();
         let ids: Vec<u64> = docs.iter().map(|d| d.id).collect();
         let count = docs.len();
-        let new_off = cur.l0.insert_batch(
-            docs,
-            &self.schema,
-            cur.meta.avgdl_title,
-            cur.meta.avgdl_code,
-            cur.meta.avgdl_body,
-        )?;
+        let new_off = cur.l0.insert_batch(docs, &self.schema)?;
         self.publish_wal_mutation(&cur, new_off, &ids);
         self.flush_soon_if_full();
         self.sync_note_written(&ids);
@@ -921,6 +927,7 @@ impl EngineCore {
                 generation,
                 segments: next.entries.clone(),
                 next_seg_id: self.maintenance.next_seg_id.load(Ordering::Relaxed),
+                wal_avgdl: Some(tail.as_ref().map_or(&*cur.l0, |t| &t.l0).avgdl()),
             },
         )?;
         built.keep();

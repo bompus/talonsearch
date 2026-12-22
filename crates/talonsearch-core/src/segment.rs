@@ -289,9 +289,19 @@ pub struct SegmentMeta {
     pub unique_surfaces: u32,
     #[serde(default = "default_segment_docstore_block_size")]
     pub docstore_block_size: u16,
+    /// Size of the documents before compression. 0 in segments written before it was recorded.
+    #[serde(default)]
+    pub raw_bytes: u64,
 }
 
 impl SegmentMeta {
+    /// Whether the segment is at least half of what a merge puts in one segment, so that merging
+    /// it again gains little.
+    pub(crate) const fn is_large(&self) -> bool {
+        self.doc_count as usize >= COMPACT_WAVE_MAX_DOCS / 2
+            || self.raw_bytes >= WAVE_TARGET_BYTES as u64 / 2
+    }
+
     /// Average length of the title, code and body.
     pub(crate) const fn avgdl(&self) -> [f32; 3] {
         [self.avgdl_title, self.avgdl_code, self.avgdl_body]
@@ -619,6 +629,17 @@ pub(crate) fn reserve_segment(root_dir: &Path, next_seg_id: &AtomicU64) -> io::R
     }
 }
 
+/// Whether a directory can be an unfinished or unused segment: every file in it has a segment
+/// file's name, and the last one written is there only with the first.
+pub(crate) fn looks_like_segment_dir(dir: &Path) -> bool {
+    let Ok(files) = fs::read_dir(dir) else {
+        return false;
+    };
+    let mut names = files.map(|f| f.map(|f| f.file_name().to_string_lossy().into_owned()));
+    names.all(|n| n.is_ok_and(|n| SEGMENT_FILES.contains(&n.as_str())))
+        && (!dir.join("meta.json").exists() || dir.join("postings.bin").exists())
+}
+
 /// Deletes a segment, but nothing else that may be in its directory.
 pub(crate) fn remove_segment_dir(dir: &Path) {
     for name in SEGMENT_FILES {
@@ -682,6 +703,7 @@ pub fn build_empty_segment(index_dir: &Path, schema: &IndexSchema) -> io::Result
         unique_stems: 0,
         unique_surfaces: 0,
         docstore_block_size: schema.normalized_docstore_block_size() as u16,
+        raw_bytes: 0,
     };
     fs::write(
         index_dir.join("meta.json"),
@@ -875,7 +897,8 @@ fn build_segment_from_jsonl_slice(
     for res in chunk_results {
         chunks.push(res?);
     }
-    finalize_chunks_to_segment(pool, threads, chunks, docstore_cdict, index_dir, schema)
+    let raw = data.len() as u64;
+    finalize_chunks_to_segment(raw, pool, threads, chunks, docstore_cdict, index_dir, schema)
 }
 
 fn merge_filter_map<K: Eq + Hash + Clone>(
@@ -893,6 +916,7 @@ fn merge_filter_map<K: Eq + Hash + Clone>(
 }
 
 fn finalize_chunks_to_segment(
+    raw_bytes: u64,
     pool: &rayon::ThreadPool,
     threads: usize,
     chunks: Vec<ChunkOutput>,
@@ -1108,6 +1132,7 @@ fn finalize_chunks_to_segment(
         unique_stems,
         unique_surfaces,
         docstore_block_size: block_size as u16,
+        raw_bytes,
     };
     fs::write(
         index_dir.join("meta.json"),
@@ -1204,6 +1229,7 @@ pub fn build_segment_from_docs_with_fallback_dict(
         chunks.push(res?);
     }
     let meta = finalize_chunks_to_segment(
+        docs.iter().map(|d| est_doc_raw_bytes(d) as u64).sum(),
         &pool,
         threads,
         chunks,

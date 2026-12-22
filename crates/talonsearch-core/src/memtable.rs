@@ -129,6 +129,9 @@ pub(crate) fn read_wal(path: &Path, from: u64, upto: u64) -> std::io::Result<Vec
 ///
 /// Searches take only `inner`, and nothing holds `inner` while it waits for the disk.
 pub struct L0Memtable {
+    /// Average field lengths that word counts here are scaled by. They stay the same for as long as
+    /// the WAL does, so replaying it gives every document the same score.
+    avgdl: [f32; 3],
     count: AtomicUsize,
     inner: RwLock<L0Inner>,
     /// `None` for readers. Held from the append until the change is in `inner`, so both take
@@ -162,6 +165,7 @@ impl L0Memtable {
     ) -> std::io::Result<(Self, FxHashSet<u64>, u64)> {
         let mut ids = Vec::new();
         let mut mem = Self {
+            avgdl,
             count: AtomicUsize::new(0),
             inner: RwLock::new(L0Inner {
                 docs: Vec::new(),
@@ -178,7 +182,7 @@ impl L0Memtable {
         let mut committed_offset = 0u64;
         if let Some(p) = wal_path {
             let raw = read_wal(p, 0, wal_upto)?;
-            committed_offset = mem.apply_frames(&raw, schema, avgdl, &mut ids) as u64;
+            committed_offset = mem.apply_frames(&raw, schema, &mut ids) as u64;
             if writable {
                 let mut f = OpenOptions::new().create(true).write(true).truncate(false).open(p)?;
                 let file_len = f.metadata()?.len();
@@ -202,7 +206,6 @@ impl L0Memtable {
         &self,
         raw: &[u8],
         schema: &IndexSchema,
-        avgdl: [f32; 3],
         ids: &mut Vec<u64>,
     ) -> usize {
         let mut c = 0usize;
@@ -225,7 +228,7 @@ impl L0Memtable {
                 WAL_TAG_UPSERT | WAL_TAG_UPSERT_EXT => {
                     if let Some(doc) = decode_wal_doc(tag, payload) {
                         ids.push(doc.id);
-                        self.apply_upsert_in_mem(doc, schema, avgdl[0], avgdl[1], avgdl[2]);
+                        self.apply_upsert_in_mem(doc, schema);
                     }
                 }
                 WAL_TAG_DELETE => {
@@ -239,6 +242,10 @@ impl L0Memtable {
             }
         }
         c
+    }
+
+    pub(crate) const fn avgdl(&self) -> [f32; 3] {
+        self.avgdl
     }
 
     #[inline]
@@ -298,10 +305,9 @@ impl L0Memtable {
         &self,
         raw: &[u8],
         schema: &IndexSchema,
-        avgdl: [f32; 3],
     ) -> std::io::Result<(u64, Vec<u64>)> {
         let mut ids = Vec::new();
-        let used = self.apply_frames(raw, schema, avgdl, &mut ids);
+        let used = self.apply_frames(raw, schema, &mut ids);
         if used != raw.len() {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
@@ -328,20 +334,13 @@ impl L0Memtable {
 
     /// Append a batch of CRC32-framed Upserts with a single WAL flush and single memtable lock.
     /// Batches of `>= 64` documents tokenize and serialize in parallel while preserving input order.
-    pub fn insert_batch(
-        &self,
-        docs: Vec<DocInput>,
-        schema: &IndexSchema,
-        avgdl_title: f32,
-        avgdl_code: f32,
-        avgdl_body: f32,
-    ) -> std::io::Result<u64> {
+    pub fn insert_batch(&self, docs: Vec<DocInput>, schema: &IndexSchema) -> std::io::Result<u64> {
         let (payloads, prepared): (Vec<WalFrame>, Vec<PreparedL0Doc>) = if docs.len() >= 64 {
             let encoded: std::io::Result<Vec<(WalFrame, PreparedL0Doc)>> = docs
                 .into_par_iter()
                 .map(|doc| {
                     let payload = encode_wal_doc(&doc)?;
-                    let prep = prepare_l0_doc(doc, schema, avgdl_title, avgdl_code, avgdl_body);
+                    let prep = prepare_l0_doc(doc, schema, self.avgdl);
                     Ok((payload, prep))
                 })
                 .collect();
@@ -351,10 +350,8 @@ impl L0Memtable {
             for d in &docs {
                 payloads.push(encode_wal_doc(d)?);
             }
-            let prepared = docs
-                .into_iter()
-                .map(|doc| prepare_l0_doc(doc, schema, avgdl_title, avgdl_code, avgdl_body))
-                .collect();
+            let prepared =
+                docs.into_iter().map(|doc| prepare_l0_doc(doc, schema, self.avgdl)).collect();
             (payloads, prepared)
         };
 
@@ -412,16 +409,8 @@ impl L0Memtable {
         }
     }
 
-    fn apply_upsert_in_mem(
-        &self,
-        doc: DocInput,
-        schema: &IndexSchema,
-        avgdl_title: f32,
-        avgdl_code: f32,
-        avgdl_body: f32,
-    ) {
-        let (doc, surfaces, postings) =
-            prepare_l0_doc(doc, schema, avgdl_title, avgdl_code, avgdl_body);
+    fn apply_upsert_in_mem(&self, doc: DocInput, schema: &IndexSchema) {
+        let (doc, surfaces, postings) = prepare_l0_doc(doc, schema, self.avgdl);
         let mut guard = self.inner.write();
         if apply_prepared_locked(&mut guard, doc, surfaces, postings) {
             self.count.fetch_add(1, Ordering::Release);
@@ -904,9 +893,7 @@ type PreparedL0Doc = (DocInput, FxHashMap<String, (String, bool)>, Vec<(String, 
 fn prepare_l0_doc(
     doc: DocInput,
     schema: &IndexSchema,
-    avgdl_title: f32,
-    avgdl_code: f32,
-    avgdl_body: f32,
+    [avgdl_title, avgdl_code, avgdl_body]: [f32; 3],
 ) -> PreparedL0Doc {
     let analyzer = Analyzer::new(schema.stemmer);
     let mut doc_terms: FxHashMap<String, ([u16; 3], Vec<u32>)> = FxHashMap::default();

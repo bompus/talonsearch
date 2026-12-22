@@ -9,11 +9,13 @@
 use crate::doc::DocInput;
 use crate::memtable::L0Memtable;
 use crate::segment::{
-    build_segment_from_docs_with_fallback_dict, compact_segments_into_waves, remove_segment_dir,
-    reserve_segment, MmapSegment, SegmentMeta, SegmentTombstones, COMPACT_WAVE_MAX_DOCS,
+    build_segment_from_docs_with_fallback_dict, compact_segments_into_waves,
+    looks_like_segment_dir, remove_segment_dir, reserve_segment, MmapSegment, SegmentMeta,
+    SegmentTombstones,
 };
 use crate::{
-    default_threads, sync_dir, write_tombstone_file, EngineCore, EngineSnapshot, ManifestSegment,
+    aggregate_meta, default_threads, sync_dir, write_tombstone_file, EngineCore, EngineSnapshot,
+    ManifestSegment,
 };
 use parking_lot::Mutex;
 use roaring::RoaringBitmap;
@@ -124,7 +126,7 @@ impl Drop for Built {
 
 /// The next memtable and its WAL, filled with what is written while a flush runs.
 pub(crate) struct Tail {
-    l0: L0Memtable,
+    pub(crate) l0: L0Memtable,
     path: PathBuf,
     source: File,
     copied: u64,
@@ -190,7 +192,6 @@ fn merge_candidates(cur: &EngineSnapshot, flushed: usize) -> Vec<usize> {
     if n < 4 + flushed {
         return Vec::new();
     }
-    let full = (COMPACT_WAVE_MAX_DOCS as u64) / 2;
     let mut rest: u64 = cur.segments.iter().map(|s| u64::from(s.meta.doc_count)).sum();
     let mut picked = Vec::new();
     let mut any_dirty = false;
@@ -201,7 +202,7 @@ fn merge_candidates(cur: &EngineSnapshot, flushed: usize) -> Vec<usize> {
         any_dirty |= !clean && docs > 0;
         let dwarfs_rest =
             picked.is_empty() && i + 2 + flushed < n && docs >= after.saturating_mul(4);
-        if clean && (docs >= full || dwarfs_rest) {
+        if clean && (cur.segments[i].meta.is_large() || dwarfs_rest) {
             rest = after;
         } else {
             picked.push(i);
@@ -236,7 +237,7 @@ impl EngineCore {
     /// Moves the documents in memory into a new segment. Writes made meanwhile stay in memory.
     pub fn flush_l0(&self, num_threads: usize) -> io::Result<Option<SegmentMeta>> {
         self.ensure_writable()?;
-        let _f = self.maintenance.flush_lock.lock();
+        let flushing = self.maintenance.flush_lock.lock();
         let (start, docs, source) = {
             let _w = self.write_lock.lock();
             let s = self.snap.load_full();
@@ -250,8 +251,9 @@ impl EngineCore {
         let built = self.build_flushed(&start, &docs, num_threads)?;
         drop(docs);
         self.crash_point("unlocked", None);
-        let mut tail = self.open_tail(&start, source, NEXT_WAL[0])?;
-        // Leaves the syncs under the write lock little to wait for. Each pass is shorter than the one before unless writes outrun it.
+        let mut tail = self.open_tail(&start, &built, source, NEXT_WAL[0])?;
+        // Leaves the syncs under the write lock little to wait for. Each pass is shorter than the
+        // one before unless writes outrun it.
         for _ in 0..8 {
             let cur = self.snap.load_full();
             if !Arc::ptr_eq(&cur.l0, &start.l0)
@@ -259,7 +261,7 @@ impl EngineCore {
             {
                 break;
             }
-            self.extend_tail(&mut tail, cur.wal_offset, &start)?;
+            self.extend_tail(&mut tail, cur.wal_offset)?;
             tail.l0.sync_wal()?;
             start.l0.sync_wal()?;
         }
@@ -270,9 +272,10 @@ impl EngineCore {
             // segment, possibly in a newer version.
             return Ok(None);
         }
-        self.extend_tail(&mut tail, cur.wal_offset, &start)?;
+        self.extend_tail(&mut tail, cur.wal_offset)?;
         let flushed = self.publish_flushed_locked(&cur, built, tail)?;
         drop(w);
+        drop(flushing);
         // Freeing this many documents takes a while. Outlive the searches still reading them, so
         // that none of them has to do it.
         let old = Arc::clone(&start.l0);
@@ -294,7 +297,7 @@ impl EngineCore {
             return Ok(());
         }
         let built = self.build_flushed(&cur, &docs, num_threads)?;
-        let tail = self.open_tail(&cur, self.open_wal()?, NEXT_WAL[1])?;
+        let tail = self.open_tail(&cur, &built, self.open_wal()?, NEXT_WAL[1])?;
         self.publish_flushed_locked(&cur, built, tail).map(|_| ())
     }
 
@@ -342,27 +345,35 @@ impl EngineCore {
     }
 
     /// Starts an empty memtable that takes over from the end of `source`, the WAL of `start`.
-    fn open_tail(&self, start: &EngineSnapshot, source: File, name: &str) -> io::Result<Tail> {
+    fn open_tail(
+        &self,
+        start: &EngineSnapshot,
+        built: &Built,
+        source: File,
+        name: &str,
+    ) -> io::Result<Tail> {
+        let mut segments = start.segments.clone();
+        let mut tombstones = start.tombstones.clone();
+        for (_, seg) in &built.segments {
+            segments.push(Arc::clone(seg));
+            tombstones.push(SegmentTombstones::empty());
+        }
+        let avgdl = aggregate_meta(&segments, &tombstones).avgdl();
         let path = self.root_dir.join(name);
         let _ = fs::remove_file(&path);
-        let (l0, _, _) = L0Memtable::open_with_mode(
-            Some(&path),
-            true,
-            u64::MAX,
-            &self.schema,
-            start.meta.avgdl(),
-        )?;
+        let (l0, _, _) =
+            L0Memtable::open_with_mode(Some(&path), true, u64::MAX, &self.schema, avgdl)?;
         Ok(Tail { l0, path, source, copied: start.wal_offset, len: 0, ids: Vec::new() })
     }
 
-    fn extend_tail(&self, tail: &mut Tail, upto: u64, start: &EngineSnapshot) -> io::Result<()> {
+    fn extend_tail(&self, tail: &mut Tail, upto: u64) -> io::Result<()> {
         if upto <= tail.copied {
             return Ok(());
         }
         let mut raw = vec![0u8; (upto - tail.copied) as usize];
         tail.source.seek(SeekFrom::Start(tail.copied))?;
         tail.source.read_exact(&mut raw)?;
-        let (len, ids) = tail.l0.append_frames(&raw, &self.schema, start.meta.avgdl())?;
+        let (len, ids) = tail.l0.append_frames(&raw, &self.schema)?;
         tail.copied = upto;
         tail.len = len;
         tail.ids.extend(ids);
@@ -416,11 +427,21 @@ impl EngineCore {
     }
 
     /// Merges segments `picked` from `start`. The caller holds `merge_lock`.
-    fn merge(&self, start: &EngineSnapshot, picked: &[usize], threads: usize) -> io::Result<()> {
+    fn merge(
+        &self,
+        start: Arc<EngineSnapshot>,
+        picked: &[usize],
+        threads: usize,
+    ) -> io::Result<()> {
         let sources: Vec<Arc<MmapSegment>> =
             picked.iter().map(|&i| Arc::clone(&start.segments[i])).collect();
         let was: Vec<SegmentTombstones> =
             picked.iter().map(|&i| start.tombstones[i].clone()).collect();
+        let source_names: Vec<String> =
+            picked.iter().map(|&i| start.manifest_segments[i].name.clone()).collect();
+        let dict = self.newest_docstore_dict_path(&start);
+        // A merge can take long, and the snapshot would keep flushed documents in memory.
+        drop(start);
         let names = compact_segments_into_waves(
             &sources,
             &was,
@@ -428,7 +449,7 @@ impl EngineCore {
             &self.maintenance.next_seg_id,
             &self.schema,
             threads,
-            self.newest_docstore_dict_path(start).as_deref(),
+            dict.as_deref(),
             &self.maintenance.closing,
         )?;
         let mut built = Built::open(&self.root_dir, names)?;
@@ -442,8 +463,7 @@ impl EngineCore {
         let cur = self.snap.load_full();
         cur.l0.sync_wal()?;
         let mut places = Vec::with_capacity(picked.len());
-        for &i in picked {
-            let name = &start.manifest_segments[i].name;
+        for name in &source_names {
             match cur.manifest_segments.iter().position(|e| e.name == *name) {
                 Some(at) => places.push(at),
                 // Only the empty segment of a new index is ever dropped without `merge_lock`.
@@ -515,7 +535,7 @@ impl EngineCore {
         if picked.is_empty() {
             return Ok(flushed);
         }
-        self.merge(&cur, &picked, num_threads)?;
+        self.merge(cur, &picked, num_threads)?;
         Ok(Some(self.snap.load().meta.clone()))
     }
 
@@ -527,7 +547,7 @@ impl EngineCore {
         let cur = self.snap.load_full();
         if cur.segments.len() > 1 || !cur.tombstones.iter().all(SegmentTombstones::is_empty) {
             let all: Vec<usize> = (0..cur.segments.len()).collect();
-            self.merge(&cur, &all, num_threads)?;
+            self.merge(cur, &all, num_threads)?;
         }
         Ok(self.snap.load().meta.clone())
     }
@@ -635,7 +655,7 @@ impl EngineCore {
                 let cur = self.snap.load_full();
                 let picked = merge_candidates(&cur, 1);
                 if !picked.is_empty() {
-                    self.merge(&cur, &picked, threads)?;
+                    self.merge(cur, &picked, threads)?;
                 }
             }
         }
@@ -685,7 +705,9 @@ impl EngineCore {
             if ours && !used(name) {
                 // Only the files a segment is made of, in case the name is someone else's.
                 if name.starts_with("seg_") {
-                    remove_segment_dir(&f.path());
+                    if looks_like_segment_dir(&f.path()) {
+                        remove_segment_dir(&f.path());
+                    }
                 } else {
                     let _ = fs::remove_file(f.path());
                 }
@@ -740,10 +762,10 @@ mod tests {
         eng.sync_wal().unwrap();
         let start = eng.snap.load_full();
         let built = eng.build_flushed(&start, &start.l0.snapshot_live_docs(), 1).unwrap();
-        let mut tail = eng.open_tail(&start, eng.open_wal().unwrap(), NEXT_WAL[0]).unwrap();
+        let mut tail = eng.open_tail(&start, &built, eng.open_wal().unwrap(), NEXT_WAL[0]).unwrap();
         eng.upsert_live(doc(1, 2)).unwrap();
         let cur = eng.snap.load_full();
-        eng.extend_tail(&mut tail, cur.wal_offset, &start).unwrap();
+        eng.extend_tail(&mut tail, cur.wal_offset).unwrap();
         tail.path = eng.root_dir.join("missing");
         assert!(eng.publish_flushed_locked(&cur, built, tail).is_err());
     }
@@ -759,7 +781,7 @@ mod tests {
             assert!(!eng.snap.load().l0.is_synced());
             let start = if replaced_before { eng.snap.load_full() } else { start };
             let all: Vec<usize> = (0..start.segments.len()).collect();
-            eng.merge(&start, &all, 1).unwrap();
+            eng.merge(start, &all, 1).unwrap();
             assert!(eng.snap.load().l0.is_synced());
         }
     }
@@ -843,13 +865,14 @@ mod tests {
         for f in &notes {
             fs::create_dir(f.parent().unwrap()).unwrap();
             fs::write(f, "mine").unwrap();
+            fs::write(f.with_file_name("meta.json"), "mine too").unwrap();
         }
         eng.ingest_segment_from_docs(&[doc(3, 1)], 1).unwrap();
         eng.compact(1).unwrap();
         drop(eng);
         let eng = TalonEngine::open(&dir.0).unwrap();
         assert_eq!(eng.meta().doc_count, 3);
-        assert!(notes.iter().all(|f| f.exists()));
+        assert!(notes.iter().all(|f| f.exists() && f.with_file_name("meta.json").exists()));
         assert_eq!(segment_dirs(&dir.0), notes.len() + 1);
     }
 
@@ -867,6 +890,106 @@ mod tests {
         fs::remove_dir(&blocker).unwrap();
         eng.flush_l0(1).unwrap();
         assert_eq!(year(&eng, 2), Some(1));
+    }
+
+    /// Segments that are full by size hold fewer documents than ones full by count. Merging them
+    /// again would give the same segments.
+    #[test]
+    fn segments_full_by_size_are_not_merged_again() {
+        let (eng, dir) = setup("full");
+        for id in 2..=5 {
+            eng.ingest_segment_from_docs(&[doc(id, 1)], 1).unwrap();
+        }
+        assert_eq!(merge_candidates(&eng.snap.load(), 1).len(), 5);
+        let names: Vec<String> =
+            eng.snap.load().manifest_segments.iter().map(|e| e.name.clone()).collect();
+        drop(eng);
+        for name in names {
+            let meta = dir.0.join(name).join("meta.json");
+            let mut v: serde_json::Value =
+                serde_json::from_slice(&fs::read(&meta).unwrap()).unwrap();
+            assert!(v["raw_bytes"].as_u64().unwrap() > 0);
+            v["raw_bytes"] = (200u64 << 20).into();
+            fs::write(&meta, v.to_string()).unwrap();
+        }
+        let eng = TalonEngine::open(&dir.0).unwrap();
+        assert_eq!(merge_candidates(&eng.snap.load(), 1).len(), 0);
+        eng.upsert_live(doc(9, 1)).unwrap();
+        eng.compact_tiered(1).unwrap();
+        assert_eq!(eng.segment_count(), 6);
+    }
+
+    /// The writer, a live reader and a reopened index must rank alike, although the average length
+    /// of a document changes with every flush and merge.
+    #[test]
+    fn documents_in_memory_keep_their_scores_across_flushes_merges_and_reopening() {
+        let (eng, dir) = setup("scores");
+        let sized = |id: u64, words: usize| DocInput {
+            id,
+            title: "leave".into(),
+            body: "leave policy ".to_owned() + &"filler ".repeat(words),
+            ..DocInput::default()
+        };
+        let live = TalonEngine::open_read_only_live(&dir.0).unwrap();
+        let ranked = |e: &TalonEngine| -> Vec<(u64, f32)> {
+            e.search_parsed("leave policy", 50).hits.iter().map(|h| (h.id, h.score)).collect()
+        };
+        let hook: Hook = {
+            let n = AtomicU64::new(100);
+            Arc::new(move |eng, at, _| {
+                if at == "unlocked" {
+                    let id = n.fetch_add(1, Ordering::Relaxed);
+                    eng.upsert_live(sized(id, (id as usize * 37) % 90)).unwrap();
+                }
+            })
+        };
+        *eng.crash_test.lock() = Some(hook);
+        for round in 0..6usize {
+            for i in 0..5usize {
+                eng.upsert_live(sized((round * 10 + i) as u64 + 2, 400 >> round)).unwrap();
+            }
+            if round % 2 == 0 {
+                eng.flush_l0(1).unwrap();
+            } else {
+                eng.compact(1).unwrap();
+            }
+            assert!(eng.l0_len() > 0);
+            assert_eq!(ranked(&live), ranked(&eng), "round {round}, reader kept open");
+            let opened_now = TalonEngine::open_read_only_live(&dir.0).unwrap();
+            assert_eq!(ranked(&opened_now), ranked(&eng), "round {round}, reader opened now");
+        }
+        let before = ranked(&eng);
+        assert!(before.len() > 30);
+        drop(eng);
+        assert_eq!(ranked(&TalonEngine::open(&dir.0).unwrap()), before);
+    }
+
+    #[test]
+    fn a_merge_does_not_hold_up_flushes() {
+        let (eng, _dir) = setup("held");
+        eng.ingest_segment_from_docs(&[doc(2, 1)], 1).unwrap();
+        let took = Arc::new(Mutex::new(Duration::ZERO));
+        let hook: Hook = {
+            let (took, busy) = (Arc::clone(&took), AtomicBool::new(false));
+            Arc::new(move |eng, at, _| {
+                // Runs in the middle of the merge below, and not again for its own flushes.
+                if at == "unlocked" && !busy.swap(true, Ordering::Relaxed) {
+                    let t = Instant::now();
+                    for year in 2..4 {
+                        eng.upsert_live(doc(1, year)).unwrap();
+                        eng.flush_l0(1).unwrap();
+                    }
+                    *took.lock() = t.elapsed();
+                }
+            })
+        };
+        let start = eng.snap.load_full();
+        *eng.crash_test.lock() = Some(hook);
+        eng.merge(start, &[0, 1], 1).unwrap();
+        *eng.crash_test.lock() = None;
+        let took = *took.lock();
+        assert!(took > Duration::ZERO && took < Duration::from_millis(900), "{took:?}");
+        assert_eq!(year(&eng, 1), Some(3));
     }
 
     #[test]
