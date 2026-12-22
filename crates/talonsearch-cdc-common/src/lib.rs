@@ -11,6 +11,7 @@ use rustls::{ClientConfig, DigitallySignedStruct, RootCertStore, SignatureScheme
 use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{self, Write};
+use std::net::{TcpStream, ToSocketAddrs as _};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use talonsearch_core::schema::IndexSchema;
@@ -419,4 +420,35 @@ pub fn open_mapped_engines<T>(
         table_engines.push((m, eng));
     }
     Ok(table_engines)
+}
+
+/// Connects to a database. A host name that does not resolve is reported as `HostUnreachable`, since
+/// name lookups fail for a while when a network or its DNS server goes away.
+pub fn connect_tcp(host: &str, port: u16) -> io::Result<TcpStream> {
+    let addrs = (host, port).to_socket_addrs().map_err(|e| {
+        io::Error::new(io::ErrorKind::HostUnreachable, format!("cannot look up {host}: {e}"))
+    })?;
+    TcpStream::connect(&addrs.collect::<Vec<_>>()[..])
+}
+
+/// `true` when the network or the server went away, which waiting may fix.
+pub fn is_connection_error(err: &io::Error) -> bool {
+    use io::ErrorKind as K;
+    matches!(
+        err.kind(),
+        K::UnexpectedEof
+            | K::ConnectionReset
+            | K::ConnectionAborted
+            | K::ConnectionRefused
+            | K::BrokenPipe
+            | K::TimedOut
+            // What a read that hits its timeout returns on Unix.
+            | K::WouldBlock
+            | K::Interrupted
+            | K::NotConnected
+            | K::HostUnreachable
+            | K::NetworkUnreachable
+            | K::NetworkDown
+            | K::AddrNotAvailable
+    )
 }

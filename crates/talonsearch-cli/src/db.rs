@@ -11,7 +11,8 @@ use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 use talonsearch_cdc_common::{
-    default_cdc_threads, write_atomic_file, Column, RowLayout, RowReader, TableMapping,
+    default_cdc_threads, is_connection_error, write_atomic_file, Column, RowLayout, RowReader,
+    TableMapping,
 };
 use talonsearch_core::mapping::xxh64;
 use talonsearch_core::{DocInput, DocMapper, FilterSpec, SyncReport, TalonEngine};
@@ -395,7 +396,7 @@ pub(crate) fn keep_following(
         let can_wait = if url.starts_with("postgres") {
             pg::is_retryable_stream_error(&e)
         } else {
-            mysql::is_retryable_error(&e)
+            is_connection_error(&e)
         };
         if !can_wait || !live.iter().all(|l| has_copy(data_dir, l)) {
             return e;

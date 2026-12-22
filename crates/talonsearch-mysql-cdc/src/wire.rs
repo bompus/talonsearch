@@ -13,7 +13,9 @@ use std::net::TcpStream;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
-use talonsearch_cdc_common::{build_tls_config, parse_db_url, Column, ColumnKind, RowLayout};
+use talonsearch_cdc_common::{
+    build_tls_config, connect_tcp, is_connection_error, parse_db_url, Column, ColumnKind, RowLayout,
+};
 pub use talonsearch_cdc_common::{ParsedDbUrl as ParsedMysqlUrl, SslMode};
 use talonsearch_core::doc::DocInput;
 
@@ -226,6 +228,11 @@ fn parse_err_packet(pkt: &[u8]) -> io::Error {
     let kind = match code {
         1045 | 1044 | 1142 | 1227 => io::ErrorKind::PermissionDenied,
         1236 => io::ErrorKind::InvalidData, // binlog purged / missing
+        // Too many connections, shutting down, lock waits, read-only and closed connections: what a
+        // busy, restarting or replaced server says.
+        1040 | 1053 | 1203 | 1205 | 1213 | 1290 | 1836 | 1927 | 4031 => {
+            io::ErrorKind::ConnectionAborted
+        }
         _ => io::ErrorKind::Other,
     };
     io::Error::new(kind, msg)
@@ -240,7 +247,7 @@ struct MysqlConn {
 
 impl MysqlConn {
     fn connect(cfg: &MysqlReplConfig) -> io::Result<Self> {
-        let tcp = TcpStream::connect((cfg.host.as_str(), cfg.port))?;
+        let tcp = connect_tcp(&cfg.host, cfg.port)?;
         tcp.set_nodelay(true)?;
         tcp.set_read_timeout(Some(Duration::from_secs(60)))?;
         tcp.set_write_timeout(Some(Duration::from_secs(30)))?;
@@ -1017,14 +1024,6 @@ fn run_replication_session(
     }
 }
 
-/// `true` for errors that waiting may fix.
-pub fn is_retryable_error(err: &io::Error) -> bool {
-    !matches!(
-        err.kind(),
-        io::ErrorKind::PermissionDenied | io::ErrorKind::InvalidInput | io::ErrorKind::InvalidData
-    )
-}
-
 /// Runs the MySQL/MariaDB binlog CDC stream with bounded exponential reconnect backoff on
 /// transient network/server disconnects.
 pub fn run_replication_stream(
@@ -1048,7 +1047,7 @@ pub fn run_replication_stream(
         ) {
             Ok(()) => return Ok(()),
             Err(e) => {
-                if !is_retryable_error(&e) || cfg.max_reconnects == Some(0) {
+                if !is_connection_error(&e) || cfg.max_reconnects == Some(0) {
                     return Err(e);
                 }
                 if processor.stats.commits > commits_before {
@@ -1083,6 +1082,17 @@ mod tests {
     use talonsearch_core::parser::parse_query;
     use talonsearch_core::schema::IndexSchema;
     use talonsearch_core::TalonEngine;
+
+    #[test]
+    fn only_a_missing_or_busy_server_is_worth_waiting_for() {
+        for (code, wait) in [(1040, true), (1053, true), (1290, true), (1054, false), (1146, false)]
+        {
+            let mut pkt = vec![0xFF];
+            pkt.extend_from_slice(&u16::to_le_bytes(code));
+            pkt.extend_from_slice(b"#HY000message");
+            assert_eq!(is_connection_error(&parse_err_packet(&pkt)), wait, "{code}");
+        }
+    }
 
     #[test]
     fn sha1_auth_tokens_and_url_parsing() {

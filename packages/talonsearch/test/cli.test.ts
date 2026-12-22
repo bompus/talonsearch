@@ -477,10 +477,11 @@ describe.skipIf(!PG_BIN)("PostgreSQL failover", () => {
     const [portA, portB, front] = [await freePort(), await freePort(), await freePort()];
     const node = (port: number) => ({
       dir: path.join(tmpDir, `ha-${label}-${port}`),
-      ctl(...args: string[]) {
+      // Not a blocking call: a server that stops first sends its last changes through `proxy`.
+      async ctl(...args: string[]) {
         const all = ["-D", this.dir, "-l", `${this.dir}.log`, "-w", ...args];
-        const r = spawnSync(path.join(PG_BIN ?? "", "pg_ctl"), all, { stdio: "ignore" });
-        expect(r.status).toBe(0);
+        const p = spawn(path.join(PG_BIN ?? "", "pg_ctl"), all, { stdio: "ignore" });
+        expect(await new Promise((done) => p.on("close", done))).toBe(0);
       },
       sql: (q: string) =>
         pgRun("psql", [
@@ -497,13 +498,13 @@ describe.skipIf(!PG_BIN)("PostgreSQL failover", () => {
       path.join(a.dir, "postgresql.conf"),
       `listen_addresses='127.0.0.1'\nport=${portA}\nunix_socket_directories=''\nwal_level=logical\nfsync=off\nhot_standby_feedback=on\nsync_replication_slots=on\nwal_keep_size=64MB\n`,
     );
-    a.ctl("start");
+    await a.ctl("start");
     a.sql("CREATE TABLE t (id int PRIMARY KEY, title text)");
     a.sql("INSERT INTO t VALUES (1, 'First')");
     const conn = `host=127.0.0.1 port=${portA} user=app dbname=postgres`;
     pgRun("pg_basebackup", ["-D", b.dir, "-d", conn, "-R", "-C", "-S", "standby", "-c", "fast"]);
     fs.appendFileSync(path.join(b.dir, "postgresql.conf"), `port=${portB}\n`);
-    b.ctl("start");
+    await b.ctl("start");
 
     let target = portA;
     const open = new Set<net.Socket>();
@@ -567,7 +568,7 @@ describe.skipIf(!PG_BIN)("PostgreSQL failover", () => {
       await both("a live change", async (s) => (await s.hits("second")) === 1);
       if (!loseChanges) {
         // A routine restart ends the stream politely, which must not end `serve`.
-        a.ctl("-m", "fast", "restart");
+        await a.ctl("-m", "fast", "restart");
         a.sql("INSERT INTO t VALUES (5, 'Fifth')");
         await both("a change after a restart", async (s) => (await s.hits("fifth")) === 1);
         for (const s of servers) {
@@ -610,11 +611,11 @@ describe.skipIf(!PG_BIN)("PostgreSQL failover", () => {
 
       if (loseChanges) {
         // This change reaches the search servers but never the standby.
-        b.ctl("-m", "fast", "stop");
+        await b.ctl("-m", "fast", "stop");
         a.sql("INSERT INTO t VALUES (3, 'Phantom')");
         await both("the change that will be lost", async (s) => (await s.hits("phantom")) === 1);
       }
-      a.ctl("-m", "immediate", "stop");
+      await a.ctl("-m", "immediate", "stop");
       await both("noticing", async (s) => (await s.stale()).includes("t"));
       // One server restarts while no database is there. Both keep answering.
       const old = servers[0]?.proc;
@@ -624,13 +625,13 @@ describe.skipIf(!PG_BIN)("PostgreSQL failover", () => {
       await both("answering without a database", async (s) => (await s.hits("second")) === 1);
 
       if (loseChanges) {
-        b.ctl("start");
+        await b.ctl("start");
       }
       target = portB;
       // Until it is promoted, the standby must not be taken for the primary.
       await Bun.sleep(1500);
       expect(await servers[1]?.stale()).toEqual(["t"]);
-      b.ctl("promote");
+      await b.ctl("promote");
       b.sql("INSERT INTO t VALUES (4, 'Fourth')");
       await both("the new primary", async (s) => (await s.hits("fourth")) === 1);
       await both("health", async (s) => (await s.stale()).length === 0);

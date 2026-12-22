@@ -16,7 +16,9 @@ use std::num::NonZeroU32;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use talonsearch_cdc_common::{build_tls_config, parse_db_url, Column, RowReader};
+use talonsearch_cdc_common::{
+    build_tls_config, connect_tcp, is_connection_error, parse_db_url, Column, RowReader,
+};
 pub use talonsearch_cdc_common::{ParsedDbUrl as ParsedPgUrl, SslMode};
 use talonsearch_core::doc::DocInput;
 
@@ -500,7 +502,7 @@ fn scram_sha256_auth(stream: &mut PgStream, password: &str, mechanisms: &[u8]) -
 }
 
 fn connect_pg(cfg: &PgReplConfig, replication: bool) -> io::Result<PgStream> {
-    let tcp = TcpStream::connect(format!("{}:{}", cfg.host, cfg.port))?;
+    let tcp = connect_tcp(&cfg.host, cfg.port)?;
     tcp.set_nodelay(true)?;
     tcp.set_read_timeout(Some(Duration::from_secs(30)))?;
 
@@ -807,17 +809,7 @@ fn is_retryable_pg_sqlstate(code: &str) -> bool {
 
 /// `true` for errors that a server restart or failover causes and waiting can fix.
 pub fn is_retryable_stream_error(err: &io::Error) -> bool {
-    if matches!(
-        err.kind(),
-        io::ErrorKind::UnexpectedEof
-            | io::ErrorKind::ConnectionReset
-            | io::ErrorKind::ConnectionAborted
-            | io::ErrorKind::ConnectionRefused
-            | io::ErrorKind::BrokenPipe
-            | io::ErrorKind::TimedOut
-            | io::ErrorKind::Interrupted
-            | io::ErrorKind::NotConnected
-    ) {
+    if is_connection_error(err) {
         return true;
     }
     if matches!(
@@ -1410,6 +1402,11 @@ mod tests {
             "START_REPLICATION failed (28P01): password auth failed"
         )));
         assert!(!is_retryable_stream_error(&io::Error::new(io::ErrorKind::InvalidInput, "bad")));
+        for kind in [io::ErrorKind::HostUnreachable, io::ErrorKind::NetworkDown] {
+            assert!(is_retryable_stream_error(&io::Error::from(kind)));
+        }
+        let e = connect_tcp("no-such-host.invalid", 5432).unwrap_err();
+        assert!(is_retryable_stream_error(&e), "{e}");
         assert_eq!(next_backoff_ms(500, 30_000), 1_000);
         assert_eq!(next_backoff_ms(20_000, 30_000), 30_000);
 
