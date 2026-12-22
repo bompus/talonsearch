@@ -2029,8 +2029,7 @@ pub(super) fn run_title_pair_pass1(
 }
 
 /// Zero-allocation stack-cursor Block-Max WAND for 2-term OR (`family | leave`) with ACL range
-/// pushdown and optional exact inline title-weighted proximity scoring (eliminates the 64-doc
-/// candidate over-collection and second cursor pass).
+/// pushdown and optional exact inline title-weighted proximity scoring.
 #[expect(clippy::too_many_arguments, reason = "hot 2-term BMW specialization")]
 pub(super) fn search_or_bmw_2(
     seg: &MmapSegment,
@@ -2653,7 +2652,7 @@ pub(super) fn search_or_exact(
 }
 
 /// Zero-allocation stack-cursor 2-term AND scorer with ACL range pushdown and exact inline
-/// title-weighted proximity scoring (eliminates 64-doc over-collection and second cursor pass).
+/// title-weighted proximity scoring.
 #[expect(clippy::too_many_arguments, reason = "hot 2-term AND specialization")]
 pub(super) fn search_and_2(
     seg: &MmapSegment,
