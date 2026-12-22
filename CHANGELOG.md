@@ -62,6 +62,7 @@ All notable changes to TalonSearch are documented in this file.
 - `talonsearch-pg-cdc` stopped when a change left out a large value the index did not hold.
 - A malformed database URL no longer shows part of the password in the error.
 - `talonsearch-mysql-cdc` indexed `DECIMAL`, binary `JSON`, `TIME` and `TIMESTAMP` columns as unreadable or empty values when a row changed after the first copy.
+- A TypeScript library that emits declarations can export a `TalonNativeIndex` it opened without writing out its type. The compiler used to stop with error TS2883.
 
 ## 0.1.0 - 2026-12-21
 
