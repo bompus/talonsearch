@@ -44,6 +44,8 @@ describe.skipIf(process.platform !== "linux")("prune-releases.sh", () => {
       expect(s.install(sha(c)).status).toBe(0);
     }
     expect(s.releases()).toEqual([sha("a"), sha("c"), sha("e"), sha("f")]);
+    const behind = s.install(sha("7")).stderr;
+    expect(behind).toContain(`app-one still uses ${sha("a")}, not the new ${sha("7")}`);
   });
 
   test("hidden pin files and `-dirty` pins count too", () => {

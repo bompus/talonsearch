@@ -405,7 +405,8 @@ impl TalonCursor {
             let resp = engine.search_unclamped(req);
             let got = resp.hits.len();
             self.next_offset = self.next_offset.saturating_add(got);
-            self.next_page_size = self.next_page_size.saturating_mul(2).min(65_536);
+            let largest = if req.include_docs { 1_024 } else { 65_536 };
+            self.next_page_size = self.next_page_size.saturating_mul(2).min(largest);
 
             if got == 0 || got < page_limit || self.max_rows.is_some_and(|m| self.next_offset >= m)
             {
@@ -1018,6 +1019,9 @@ unsafe extern "C" fn x_filter(
         }
 
         let need_snippet = (idx_num & IDX_NEED_SNIPPET) != 0;
+        // Read with the search, so that a row's columns, score and snippet are of one version. A
+        // lookup by row ID would read every document it passes.
+        let need_docs = (idx_num & IDX_NEED_DOCS) != 0 && rowid_lookup.is_none();
         let max_rows = pushed_limit.map(|l| l.saturating_add(pushed_offset));
         let parsed = ParsedSearchRequest {
             query: if query.trim().is_empty() {
@@ -1029,7 +1033,7 @@ unsafe extern "C" fn x_filter(
             sort_by,
             limit: 20,
             offset: 0,
-            include_docs: false,
+            include_docs: need_docs,
             highlight_body: need_snippet,
             ..ParsedSearchRequest::default()
         };
@@ -1038,7 +1042,7 @@ unsafe extern "C" fn x_filter(
         cur.rowid_filter = rowid_lookup;
         cur.next_offset = 0;
         cur.next_page_size = match max_rows {
-            Some(m) => m.clamp(1, 4096),
+            Some(m) => m.clamp(1, if need_docs { 1_024 } else { 4_096 }),
             None => 256,
         };
         cur.exhausted = false;

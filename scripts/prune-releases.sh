@@ -2,6 +2,7 @@
 # Deletes old local releases: keeps the active one, the newest other one, and every pinned one.
 # A project pins a release by writing its commit to a file of its own in the pins directory:
 #   echo 0123456789ab >~/.local/share/talonsearch/pins/my-project
+# Names each project whose pin is not the active release.
 # Usage: scripts/prune-releases.sh <share_dir> <active_release_name>
 set -euo pipefail
 
@@ -35,6 +36,8 @@ for pin_file in "$pins_dir"/*; do
     done
     if [[ "$found" -eq 0 ]]; then
       echo "warning: ${pin_file##*/} pins $sha, which is not installed" >&2
+    elif [[ "$active" != "${pins[-1]}"* ]]; then
+      echo "note: ${pin_file##*/} still uses ${pins[-1]}, not the new $active; tell its owner" >&2
     fi
   done
 done
