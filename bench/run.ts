@@ -69,6 +69,22 @@ async function measureAsyncP50Ms(
   return Number((times[Math.floor(times.length / 2)] ?? 0).toFixed(4));
 }
 
+// Processors that mix fast and slow cores run the same search at two speeds, depending on where the
+// kernel puts this thread. Keeps this thread, and the server it starts, on the fast ones. Threads
+// that already exist, such as the ones that build the index, may still use every core.
+function useFastCores(): void {
+  let cores: string;
+  try {
+    cores = fs.readFileSync("/sys/devices/cpu_core/cpus", "utf8").trim();
+  } catch {
+    return; // Not Linux, or all cores are the same.
+  }
+  const res = spawnSync("taskset", ["-cp", cores, String(process.pid)], { encoding: "utf8" });
+  if (res.status !== 0) {
+    console.error(`could not stay on the fast cores (${cores}): ${res.error ?? res.stderr}`);
+  }
+}
+
 async function run(): Promise<void> {
   ensureReleaseNative();
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "talon_bench_"));
@@ -84,6 +100,7 @@ async function run(): Promise<void> {
     const native = TalonNativeIndex.buildAndOpen(jsonl, idxDir, { threads });
     const buildSec = Number(((performance.now() - t0) / 1000).toFixed(3));
     const diskMB = Number((dirSizeBytes(idxDir) / 1048576).toFixed(2));
+    useFastCores();
 
     const nativeQueries = {
       keyword_common_ms: measureP50Ms(() => native.search("overtime")),
