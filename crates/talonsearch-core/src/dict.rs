@@ -709,13 +709,13 @@ pub fn pack_gram_key(s: &[u8]) -> u32 {
 /// IDs instead of surface IDs). Zero bytes on disk; built once on the first `FieldMask::All`
 /// infix query of length >= 3 so arbitrary substring search skips >99.9% of surface blocks.
 #[derive(Debug)]
-pub struct BodyBlockTrigrams {
+pub struct BodyBlockGrams {
     keys: Vec<u32>,
     offsets: Vec<u32>,
     postings: Vec<u8>,
 }
 
-impl BodyBlockTrigrams {
+impl BodyBlockGrams {
     #[inline]
     pub fn lookup_block_bytes(&self, gram_key: u32) -> Option<&[u8]> {
         let idx = self.keys.binary_search(&gram_key).ok()?;
@@ -1001,7 +1001,8 @@ pub struct InfixDict {
     pub gram_postings: Vec<u8>,
     /// Lazy block-level 3-gram inverted index over all surfaces (zero disk cost; built once on
     /// the first `FieldMask::All` infix query of length >= 3).
-    body_block_trigrams: OnceLock<BodyBlockTrigrams>,
+    body_block_trigrams: OnceLock<BodyBlockGrams>,
+    body_block_bigrams: OnceLock<BodyBlockGrams>,
 }
 
 /// Builds the split `TermDict` (stems + posting/position offsets) and `InfixDict` (surfaces + grams)
@@ -1166,6 +1167,7 @@ pub fn build_dicts(
             gram_offsets,
             gram_postings,
             body_block_trigrams: OnceLock::new(),
+            body_block_bigrams: OnceLock::new(),
         }
     };
 
@@ -1452,44 +1454,48 @@ impl InfixDict {
             gram_offsets: vec![0],
             gram_postings: Vec::new(),
             body_block_trigrams: OnceLock::new(),
+            body_block_bigrams: OnceLock::new(),
         }
     }
 
     /// Lazily builds and caches a delta-varint 3-gram inverted index mapping every 3-byte window
     /// to the sorted `FC_BLOCK` IDs containing it (zero disk overhead, built once on first body
     /// infix query via `FrontCodedStrings::for_each_in_blocks`).
-    pub fn body_block_trigrams(&self) -> &BodyBlockTrigrams {
-        self.body_block_trigrams.get_or_init(|| {
-            let mut gram_map: FxHashMap<u32, Vec<u32>> =
-                FxHashMap::with_capacity_and_hasher(16_384, FxBuildHasher);
-            self.surfaces.for_each_in_blocks(0, self.surfaces.block_count(), 3, 256, |sid, s| {
-                let blk = sid / (FC_BLOCK as u32);
-                for w in s.as_bytes().windows(3) {
-                    let gk = pack_gram_key(w);
-                    let list = gram_map.entry(gk).or_default();
-                    if list.last().copied() != Some(blk) {
-                        list.push(blk);
-                    }
-                }
-            });
-            let mut entries: Vec<(u32, Vec<u32>)> = gram_map.into_iter().collect();
-            entries.sort_unstable_by_key(|(k, _)| *k);
-            let total_posts: usize = entries.iter().map(|(_, v)| v.len()).sum();
-            let mut keys = Vec::with_capacity(entries.len());
-            let mut offsets = Vec::with_capacity(entries.len() + 1);
-            let mut postings = Vec::with_capacity(total_posts * 2);
-            for (k, v) in entries {
-                keys.push(k);
-                offsets.push(postings.len() as u32);
-                let mut prev = 0u32;
-                for blk in v {
-                    write_varint(blk - prev, &mut postings);
-                    prev = blk;
+    pub fn body_block_grams(&self, width: usize) -> &BodyBlockGrams {
+        let cell = if width == 2 { &self.body_block_bigrams } else { &self.body_block_trigrams };
+        cell.get_or_init(|| self.build_block_grams(width))
+    }
+
+    fn build_block_grams(&self, width: usize) -> BodyBlockGrams {
+        let mut gram_map: FxHashMap<u32, Vec<u32>> =
+            FxHashMap::with_capacity_and_hasher(16_384, FxBuildHasher);
+        self.surfaces.for_each_in_blocks(0, self.surfaces.block_count(), width, 256, |sid, s| {
+            let blk = sid / (FC_BLOCK as u32);
+            for w in s.as_bytes().windows(width) {
+                let gk = pack_gram_key(w);
+                let list = gram_map.entry(gk).or_default();
+                if list.last().copied() != Some(blk) {
+                    list.push(blk);
                 }
             }
+        });
+        let mut entries: Vec<(u32, Vec<u32>)> = gram_map.into_iter().collect();
+        entries.sort_unstable_by_key(|(k, _)| *k);
+        let total_posts: usize = entries.iter().map(|(_, v)| v.len()).sum();
+        let mut keys = Vec::with_capacity(entries.len());
+        let mut offsets = Vec::with_capacity(entries.len() + 1);
+        let mut postings = Vec::with_capacity(total_posts * 2);
+        for (k, v) in entries {
+            keys.push(k);
             offsets.push(postings.len() as u32);
-            BodyBlockTrigrams { keys, offsets, postings }
-        })
+            let mut prev = 0u32;
+            for blk in v {
+                write_varint(blk - prev, &mut postings);
+                prev = blk;
+            }
+        }
+        offsets.push(postings.len() as u32);
+        BodyBlockGrams { keys, offsets, postings }
     }
 
     #[inline]
@@ -1622,6 +1628,7 @@ impl InfixDict {
             gram_offsets,
             gram_postings,
             body_block_trigrams: OnceLock::new(),
+            body_block_bigrams: OnceLock::new(),
         })
     }
 }

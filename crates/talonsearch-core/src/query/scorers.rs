@@ -3,7 +3,9 @@ use super::cursor::{
     threshold_max_noncompetitive_q6, update_kth_cutoff, PosScratchPool, PostingCursor, ScoredDoc,
     ScoredMeta, POS_SCRATCH,
 };
-use super::filter::{doc_passes_filter, filter_doc_bounds, select_sorted_docs, top_k_by_ext_id};
+use super::filter::{
+    doc_passes_filter, filter_doc_bounds, select_sorted_docs, top_k_by_ext_id, DocCollector,
+};
 use crate::codec::{
     bm25f_score_from_qtf, decode_block_docs, decode_block_tfs, idf, skip_entries_count,
     skip_table_bytes, BlockHeader, DecodedPosBlock, BLOCK_LEN, SKIP_ENTRY_BYTES, SKIP_STRIDE,
@@ -227,6 +229,29 @@ pub(super) fn search_l1_terms_general(
     if metas.is_empty() {
         return (Vec::new(), 0);
     }
+    // One word in the title is one posting list of its own, with the same block skipping as a
+    // plain search.
+    if let ([sm], FieldMask::Title, None, SortBy::Relevance, None) =
+        (metas, field_mask, field_weights, sort_by, &facet_bm_out)
+    {
+        let Some(tm) = seg.resolve_title_meta(sm.tid, sm.meta) else {
+            return (Vec::new(), 0);
+        };
+        return search_single_term(
+            seg,
+            &seg.title_postings_mmap,
+            bp,
+            ScoredMeta::with_global_idf(sm.tid, tm, sm.term_idf),
+            FieldMask::All,
+            filter_bm,
+            filter_range,
+            tombstones,
+            limit,
+            initial_threshold,
+            need_exact_total,
+            &mut None,
+        );
+    }
     let field_weights = field_weights.map(FieldWeights::sanitized);
     let has_tombstones = !tombstones.is_empty();
     let bounds = filter_doc_bounds(filter_bm, filter_range);
@@ -300,13 +325,39 @@ pub(super) fn search_l1_terms_general(
     };
 
     let need_cnt = metas.len();
-    let mut matched_bm = RoaringBitmap::new();
+    let expected = metas.iter().map(|m| u64::from(m.meta.df)).sum();
+    // Sorting by ID or year needs neither scores nor fields, only which docs match.
+    if sort_by != SortBy::Relevance
+        && field_mask == FieldMask::All
+        && field_weights.is_none()
+        && !(require_all && metas.len() >= 2)
+    {
+        let mut matched = DocCollector::new(seg, expected);
+        for &sm in metas {
+            matched.insert_term(
+                seg,
+                bp,
+                sm,
+                filter_bm,
+                filter_range,
+                has_tombstones.then_some(tombstones),
+            );
+        }
+        let matched = matched.into_bitmap();
+        let out = select_sorted_docs(seg, &matched, None, sort_by, limit);
+        let total = matched.len();
+        if let Some(slot) = facet_bm_out {
+            *slot = Some(matched);
+        }
+        return (out, total);
+    }
+    let need_bm = sort_by != SortBy::Relevance || facet_bm_out.is_some();
+    let mut matched_bm = DocCollector::new(seg, if need_bm { expected } else { 0 });
     let mut heap: BinaryHeap<ScoredDoc> = BinaryHeap::with_capacity(limit + 1);
     let can_prune = sort_by == SortBy::Relevance && !need_exact_total && facet_bm_out.is_none();
     let mut threshold =
         if can_prune && !(enable_proximity && need_cnt >= 2) { initial_threshold } else { 0.0f32 };
     let mut total = 0u64;
-    let need_bm = sort_by != SortBy::Relevance || facet_bm_out.is_some();
     let collect_limit = if sort_by == SortBy::Relevance && enable_proximity && need_cnt >= 2 {
         limit.max(64)
     } else {
@@ -613,6 +664,27 @@ pub(super) fn search_l1_terms_general(
                     cursor.advance_to(bp, skip_to);
                     continue;
                 }
+                // Later docs with an equal score rank lower, so only a higher one matters.
+                let full = can_prune
+                    && single_term
+                    && field_weights.is_none()
+                    && heap.len() == collect_limit;
+                if full {
+                    if active_sm.max_score <= threshold {
+                        break;
+                    }
+                    if cursor.hdr.block_max_score(active_sm.term_idf) <= threshold {
+                        let skip_to = cursor.hdr.last_doc.saturating_add(1);
+                        cursor.advance_to(bp, skip_to);
+                        continue;
+                    }
+                    if bm25f_score_from_qtf(active_sm.term_idf, cursor.current_packed_tf(bp))
+                        <= threshold
+                    {
+                        cursor.next_doc(bp);
+                        continue;
+                    }
+                }
                 if let Some(fbm) = filter_bm {
                     if fbm.range_cardinality(cursor.hdr.first_doc..=cursor.hdr.last_doc) == 0 {
                         let skip_to = cursor.hdr.last_doc.saturating_add(1);
@@ -669,6 +741,7 @@ pub(super) fn search_l1_terms_general(
         }
     }
 
+    let matched_bm = matched_bm.into_bitmap();
     let out = if sort_by == SortBy::Relevance {
         let mut docs = drain_heap_sorted(heap);
         if enable_proximity && need_cnt >= 2 && !docs.is_empty() {
@@ -1007,6 +1080,7 @@ pub(super) fn search_l1_metas_scored(
     let (mut scored_docs, total) = if metas.len() == 1 {
         search_single_term(
             seg,
+            &seg.postings_mmap,
             bp,
             metas[0],
             field_mask,
@@ -1288,6 +1362,7 @@ pub(super) fn search_l1_metas_scored(
 #[expect(clippy::too_many_arguments, reason = "internal single-term scorer")]
 pub(super) fn search_single_term(
     seg: &MmapSegment,
+    postings: &[u8],
     bp: BitPacker4x,
     sm: ScoredMeta,
     field_mask: FieldMask,
@@ -1337,7 +1412,7 @@ pub(super) fn search_single_term(
     }
 
     let bcnt = meta.block_count();
-    let full_slice = &seg.postings_mmap[meta.postings_offset as usize
+    let full_slice = &postings[meta.postings_offset as usize
         ..meta.postings_offset as usize + meta.postings_len() as usize];
     let sbytes = skip_table_bytes(bcnt);
     let split = full_slice.len().saturating_sub(sbytes);
@@ -1352,7 +1427,7 @@ pub(super) fn search_single_term(
     let seeded = initial_threshold > 0.0;
     let mut docs_buf = [0u32; BLOCK_LEN];
     let mut tfs_buf = [0u32; BLOCK_LEN];
-    let mut facet_acc = facet_bm_out.is_some().then(RoaringBitmap::new);
+    let mut facet_acc = facet_bm_out.is_some().then(|| DocCollector::new(seg, u64::from(meta.df)));
     let has_tombstones = !tombstones.is_empty();
 
     let fast_tomb_total = if field_mask == FieldMask::All
@@ -1361,7 +1436,7 @@ pub(super) fn search_single_term(
         && has_tombstones
         && tombstones.len() * 8 < u64::from(meta.df)
     {
-        let mut tc = PostingCursor::new(&seg.postings_mmap, sm);
+        let mut tc = PostingCursor::new(postings, sm);
         let mut dead = 0u64;
         tombstones.for_each_sorted(|td| {
             if tc.advance_to(bp, td) == td {
@@ -1376,9 +1451,11 @@ pub(super) fn search_single_term(
         None
     };
 
-    let can_skip_by_score = field_mask == FieldMask::All
-        && facet_acc.is_none()
-        && (!need_exact_total || (!has_filter && (!has_tombstones || fast_tomb_total.is_some())));
+    // An unfiltered count comes from the dictionary. Any other exact count has to visit every match.
+    let count_known = field_mask == FieldMask::All
+        && !has_filter
+        && (!has_tombstones || fast_tomb_total.is_some());
+    let can_skip_by_score = facet_acc.is_none() && (!need_exact_total || count_known);
     let mut matched_count = if let Some(exact) = fast_tomb_total {
         exact
     } else if field_mask == FieldMask::All && !has_filter && !has_tombstones {
@@ -1394,7 +1471,7 @@ pub(super) fn search_single_term(
 
     // Contiguous-range ACL fast path: jumps directly to `lo` via skip table and scans ONLY `[lo, hi]`.
     if let Some((lo, hi)) = filter_range {
-        let mut cursor = PostingCursor::new(&seg.postings_mmap, sm);
+        let mut cursor = PostingCursor::new(postings, sm);
         if cursor.advance_to(bp, lo) <= hi {
             loop {
                 let hdr = cursor.hdr;
@@ -1473,14 +1550,14 @@ pub(super) fn search_single_term(
             }
         }
         if let (Some(slot), Some(bm)) = (facet_bm_out.as_deref_mut(), facet_acc) {
-            *slot = Some(bm);
+            *slot = Some(bm.into_bitmap());
         }
         return (drain_heap_sorted(heap), matched_count);
     }
 
     if let Some(fbm) = filter_bm {
         if fbm.len() * 2 < u64::from(meta.df) {
-            let mut cursor = PostingCursor::new(&seg.postings_mmap, sm);
+            let mut cursor = PostingCursor::new(postings, sm);
             for fd in fbm {
                 if cursor.advance_to(bp, fd) == fd {
                     if has_tombstones && tombstones.contains(fd) {
@@ -1517,7 +1594,7 @@ pub(super) fn search_single_term(
                 }
             }
             if let (Some(slot), Some(bm)) = (facet_bm_out.as_deref_mut(), facet_acc) {
-                *slot = Some(bm);
+                *slot = Some(bm.into_bitmap());
             }
             return (drain_heap_sorted(heap), matched_count);
         }
@@ -1859,7 +1936,7 @@ pub(super) fn search_single_term(
     }
 
     if let (Some(slot), Some(bm)) = (facet_bm_out.as_deref_mut(), facet_acc) {
-        *slot = Some(bm);
+        *slot = Some(bm.into_bitmap());
     }
 
     (drain_heap_sorted(heap), matched_count)
@@ -2421,6 +2498,56 @@ pub(super) fn search_or_bmw(
     (drain_heap_sorted(heap), eval_count)
 }
 
+/// Below this many postings in all, an OR decodes its lists whole before merging them.
+const SMALL_OR_POSTINGS: u64 = 4096;
+
+/// Merges up to 8 short posting lists from plain arrays, which costs much less per doc than moving
+/// full cursors. Calls `hit(doc, score, matched_all_terms, field_flags)` for each match in doc order
+/// and returns how many there were.
+fn merge_small_or(
+    bp: BitPacker4x,
+    cursors: &mut [PostingCursor<'_>],
+    field_mask: FieldMask,
+    total_terms: usize,
+    keep: impl Fn(u32) -> bool,
+    mut hit: impl FnMut(u32, f32, bool, u8),
+) -> u64 {
+    struct List {
+        next: usize,
+        idf: f32,
+    }
+    // Every list ends with `u32::MAX`, which no doc has, so the merge needs no bounds of its own.
+    let mut postings: Vec<(u32, u32)> = Vec::with_capacity(SMALL_OR_POSTINGS as usize + 8);
+    let mut lists: Vec<List> = Vec::with_capacity(cursors.len());
+    for c in cursors {
+        lists.push(List { next: postings.len(), idf: c.term_idf });
+        c.drain_into(bp, field_mask == FieldMask::TitleAndCode, &mut postings);
+        postings.push((u32::MAX, 0));
+    }
+    let mut total = 0u64;
+    loop {
+        let doc = lists.iter().map(|l| postings[l.next].0).min().unwrap_or(u32::MAX);
+        if doc == u32::MAX {
+            return total;
+        }
+        let (mut score, mut matched, mut flags) = (0.0f32, 0usize, 3u32);
+        for l in &mut lists {
+            let (d, qtf) = postings[l.next];
+            if d == doc {
+                l.next += 1;
+                score += bm25f_score_from_qtf(l.idf, qtf);
+                flags &= qtf;
+                matched += 1;
+            }
+        }
+        if keep(doc) {
+            total += 1;
+            let all = matched == total_terms;
+            hit(doc, score, all, if all { flags as u8 } else { 0 });
+        }
+    }
+}
+
 /// Streaming doc-at-a-time OR merge for exact totals, facets, and `@(title,code)` queries
 /// (eliminates the `FxHashMap` O(N) allocation cliff on large OR queries).
 #[expect(clippy::too_many_arguments, reason = "internal streaming OR exact scorer")]
@@ -2457,7 +2584,8 @@ pub(super) fn search_or_exact(
     let mut heap: BinaryHeap<ScoredDoc> = BinaryHeap::with_capacity(limit + 1);
     let mut threshold = 0.0f32;
     let mut total_hits = 0u64;
-    let mut facet_acc = facet_bm_out.is_some().then(RoaringBitmap::new);
+    let expected: u64 = metas.iter().map(|m| u64::from(m.meta.df)).sum();
+    let mut facet_acc = facet_bm_out.is_some().then(|| DocCollector::new(seg, expected));
 
     if cursors.len() > 8 {
         // O(M log K) k-way heap merge prevents O(M * K) slowdown on broad infix/fuzzy expansions.
@@ -2520,6 +2648,21 @@ pub(super) fn search_or_exact(
                 );
             }
         }
+    } else if expected <= SMALL_OR_POSTINGS && facet_acc.is_none() {
+        total_hits = merge_small_or(
+            bp,
+            &mut cursors,
+            field_mask,
+            total_terms,
+            |d| doc_passes_filter(d, filter_bm, filter_range, has_tombstones, tombstones),
+            |d, score, all, flags| {
+                // Docs come in order, so an equal score never replaces one already kept.
+                if heap.len() == limit && score <= threshold {
+                    return;
+                }
+                push_top_k_flags(&mut heap, &mut threshold, limit, d, score, None, all, flags);
+            },
+        );
     } else {
         loop {
             let mut min_doc = u32::MAX;
@@ -2571,7 +2714,7 @@ pub(super) fn search_or_exact(
     }
 
     if let (Some(slot), Some(bm)) = (facet_bm_out.as_deref_mut(), facet_acc) {
-        *slot = Some(bm);
+        *slot = Some(bm.into_bitmap());
     }
     (drain_heap_sorted(heap), total_hits)
 }

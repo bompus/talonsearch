@@ -497,6 +497,35 @@ impl<'a> PostingCursor<'a> {
         }
     }
 
+    /// Appends the remaining `(doc, packed frequency)` pairs, a block at a time.
+    pub(super) fn drain_into(
+        &mut self,
+        bp: BitPacker4x,
+        title_code_only: bool,
+        out: &mut Vec<(u32, u32)>,
+    ) {
+        if self.pulsed {
+            if !self.exhausted && (!title_code_only || (self.pulsed_tf & 1) != 0) {
+                out.push((self.cur_doc, self.pulsed_tf));
+            }
+            return;
+        }
+        while !self.exhausted {
+            if !title_code_only || self.hdr.has_title_code() {
+                self.current_packed_tf(bp);
+                self.ensure_docs(bp);
+                let live = self.pos_in_block..self.hdr.count();
+                let pairs = self.docs[live.clone()].iter().zip(&self.tfs[live]);
+                out.extend(
+                    pairs.map(|(&d, &f)| (d, f)).filter(|(_, f)| !title_code_only || (f & 1) != 0),
+                );
+            }
+            if !self.advance_block() {
+                return;
+            }
+        }
+    }
+
     #[inline]
     pub(super) fn next_doc(&mut self, bp: BitPacker4x) -> u32 {
         if self.exhausted {

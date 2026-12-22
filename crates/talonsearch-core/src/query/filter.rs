@@ -191,6 +191,89 @@ pub(super) fn seg_doc_year(seg: &MmapSegment, internal_doc: u32) -> u32 {
     0
 }
 
+/// Collects matching docs of one segment. Setting a bit in a plain bit array costs a fraction of
+/// inserting into a compressed bitmap, so large sets are compressed once, at the end.
+pub(super) struct DocCollector {
+    dense: Vec<u8>,
+    sparse: RoaringBitmap,
+}
+
+impl DocCollector {
+    /// `expected` is an upper bound on how many docs will be inserted.
+    pub(super) fn new(seg: &MmapSegment, expected: u64) -> Self {
+        let docs = seg.meta.doc_count as usize;
+        let bytes = if expected.saturating_mul(64) >= docs as u64 { docs.div_ceil(8) } else { 0 };
+        Self { dense: vec![0; bytes], sparse: RoaringBitmap::new() }
+    }
+
+    /// Returns `true` when `doc` was not in the set yet.
+    #[inline]
+    pub(super) fn insert(&mut self, doc: u32) -> bool {
+        let Some(byte) = self.dense.get_mut((doc >> 3) as usize) else {
+            return self.sparse.insert(doc);
+        };
+        let bit = 1u8 << (doc & 7);
+        let new = *byte & bit == 0;
+        *byte |= bit;
+        new
+    }
+
+    pub(super) fn into_bitmap(self) -> RoaringBitmap {
+        if self.dense.is_empty() {
+            return self.sparse;
+        }
+        RoaringBitmap::from_lsb0_bytes(0, &self.dense)
+    }
+
+    /// Adds every live doc of a term that passes the filter, without reading term frequencies.
+    pub(super) fn insert_term(
+        &mut self,
+        seg: &MmapSegment,
+        bp: BitPacker4x,
+        sm: ScoredMeta,
+        filter_bm: Option<&RoaringBitmap>,
+        filter_range: Option<(u32, u32)>,
+        tombstones: Option<&SegmentTombstones>,
+    ) {
+        let (lo, hi) = filter_doc_bounds(filter_bm, filter_range).unwrap_or((0, u32::MAX));
+        let keep = |d: u32| {
+            filter_bm.is_none_or(|bm| bm.contains(d)) && !tombstones.is_some_and(|t| t.contains(d))
+        };
+        if sm.meta.is_pulsed() {
+            let d = sm.meta.pulsed_doc();
+            if d >= lo && d <= hi && keep(d) {
+                self.insert(d);
+            }
+            return;
+        }
+        let mut docs_buf = [0u32; BLOCK_LEN];
+        let mut cursor = PostingCursor::new(&seg.postings_mmap, sm);
+        if lo > 0 && !cursor.seek_block(lo) {
+            return;
+        }
+        loop {
+            let hdr = cursor.hdr;
+            if hdr.first_doc > hi {
+                break;
+            }
+            let skip_block = filter_bm
+                .is_some_and(|fbm| fbm.range_cardinality(hdr.first_doc..=hdr.last_doc) == 0);
+            if !skip_block {
+                let payload = &cursor.postings_slice[cursor.block_offset + hdr.header_bytes()..];
+                decode_block_docs(bp, &hdr, payload, &mut docs_buf);
+                for &d in &docs_buf[..hdr.count()] {
+                    if d >= lo && d <= hi && keep(d) {
+                        self.insert(d);
+                    }
+                }
+            }
+            if hdr.last_doc >= hi || !cursor.advance_block() {
+                break;
+            }
+        }
+    }
+}
+
 /// Builds a sparse bitmap containing ONLY documents matching any excluded stem (clipped to
 /// `[lo, hi]` when a filter range/bitmap bounds the active doc set). Merging this into
 /// `SegmentTombstones` avoids allocating a `0..doc_count` bitmap and preserves contiguous ACL ranges.
@@ -200,55 +283,16 @@ pub(super) fn build_excluded_bitmap(
     filter_bm: Option<&RoaringBitmap>,
     filter_range: Option<(u32, u32)>,
 ) -> RoaringBitmap {
-    let mut excl = RoaringBitmap::new();
-    let bounds = filter_doc_bounds(filter_bm, filter_range);
-    let (lo_bound, hi_bound) = bounds.unwrap_or((0, u32::MAX));
-    let bp = BitPacker4x::new();
-    let mut docs_buf = [0u32; BLOCK_LEN];
-    for st in exclude_stems {
-        let Some((tid, meta)) = seg.dict.lookup_term(st) else {
-            continue;
-        };
-        if meta.is_pulsed() {
-            let d = meta.pulsed_doc();
-            if d >= lo_bound && d <= hi_bound && filter_bm.is_none_or(|bm| bm.contains(d)) {
-                excl.insert(d);
-            }
-            continue;
-        }
-        let mut cursor =
-            PostingCursor::new(&seg.postings_mmap, ScoredMeta::with_global_idf(tid, meta, 1.0));
-        if lo_bound > 0 && !cursor.seek_block(lo_bound) {
-            continue;
-        }
-        loop {
-            let hdr = cursor.hdr;
-            if hdr.first_doc > hi_bound {
-                break;
-            }
-            let skip_block = filter_bm
-                .is_some_and(|fbm| fbm.range_cardinality(hdr.first_doc..=hdr.last_doc) == 0);
-            if !skip_block {
-                let payload = &cursor.postings_slice[cursor.block_offset + hdr.header_bytes()..];
-                decode_block_docs(bp, &hdr, payload, &mut docs_buf);
-                for &d in &docs_buf[..hdr.count()] {
-                    if d < lo_bound {
-                        continue;
-                    }
-                    if d > hi_bound {
-                        break;
-                    }
-                    if filter_bm.is_none_or(|bm| bm.contains(d)) {
-                        excl.insert(d);
-                    }
-                }
-            }
-            if hdr.last_doc >= hi_bound || !cursor.advance_block() {
-                break;
-            }
-        }
+    let metas: Vec<ScoredMeta> = exclude_stems
+        .iter()
+        .filter_map(|st| seg.dict.lookup_term(st))
+        .map(|(tid, meta)| ScoredMeta::with_global_idf(tid, meta, 1.0))
+        .collect();
+    let mut excl = DocCollector::new(seg, metas.iter().map(|m| u64::from(m.meta.df)).sum());
+    for sm in metas {
+        excl.insert_term(seg, BitPacker4x::new(), sm, filter_bm, filter_range, None);
     }
-    excl
+    excl.into_bitmap()
 }
 
 /// Returns `Some(excluded_bitmap)` when `filter` contains ONLY `exclude_statuses` and/or
@@ -460,6 +504,19 @@ pub(super) fn select_sorted_docs(
         }
         SortBy::IdAsc | SortBy::IdDesc => {
             let asc = sort_by == SortBy::IdAsc;
+            // With many matches, walking all docs in ID order meets enough of them sooner than
+            // reading every match's ID.
+            let docs = u64::from(seg.meta.doc_count);
+            let want = (limit as u64).min(matched.len());
+            if seg.has_mmap_ext_id_perm() && want * docs < matched.len() * matched.len() {
+                let n = docs as usize;
+                return (0..n)
+                    .map(|i| seg.mmap_ext_id_perm_at(if asc { i } else { n - 1 - i }))
+                    .filter(|&d| matched.contains(d))
+                    .take(limit)
+                    .map(|d| ScoredDoc::with_score(d, score_of(d)))
+                    .collect();
+            }
             top_k_by_ext_id(seg, matched.iter(), limit, asc)
                 .into_iter()
                 .map(|(_, d)| ScoredDoc::with_score(d, score_of(d)))

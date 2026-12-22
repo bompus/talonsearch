@@ -116,14 +116,15 @@ pub(super) fn resolve_infix_tids(
                 }
             }
         }
-    } else if needle.is_ascii() && needle.len() >= 3 && infix.surfaces.block_count() >= 64 {
-        // Lazy block-level 3-gram inverted index: intersects only matching FC_BLOCK IDs (~20-50 us
+    } else if needle.is_ascii() && infix.surfaces.block_count() >= 64 {
+        // Lazy block-level 2- or 3-gram inverted index: intersects only matching FC_BLOCK IDs (~20-50 us
         // on 345k+ surfaces, zero disk overhead).
         let nb = needle.as_bytes();
-        let bt = infix.body_block_trigrams();
-        let mut raw_lists: Vec<&[u8]> = Vec::with_capacity(nb.len() - 2);
-        for start in 0..=nb.len() - 3 {
-            let gk = pack_gram_key(&nb[start..start + 3]);
+        let width = nb.len().min(3);
+        let bt = infix.body_block_grams(width);
+        let mut raw_lists: Vec<&[u8]> = Vec::with_capacity(nb.len() - width + 1);
+        for start in 0..=nb.len() - width {
+            let gk = pack_gram_key(&nb[start..start + width]);
             if let Some(blks) = bt.lookup_block_bytes(gk) {
                 raw_lists.push(blks);
             } else {
