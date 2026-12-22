@@ -2498,54 +2498,75 @@ pub(super) fn search_or_bmw(
     (drain_heap_sorted(heap), eval_count)
 }
 
-/// Below this many postings in all, an OR decodes its lists whole before merging them.
+/// Below this many postings in all, an OR reads its lists whole instead of merging cursors.
 const SMALL_OR_POSTINGS: u64 = 4096;
 
-/// Merges up to 8 short posting lists from plain arrays, which costs much less per doc than moving
-/// full cursors. Calls `hit(doc, score, matched_all_terms, field_flags)` for each match in doc order
-/// and returns how many there were.
-fn merge_small_or(
+/// Scores the union of a few short posting lists, one list after the other. A bit per doc finds the
+/// docs that are in several lists; there are few when the words are variants of one another. Calls
+/// `hit(doc, score, matched_all_terms, field_flags)` once per match, in no particular order, and
+/// returns how many there were. Returns `None`, with nothing scored, when too many docs repeat.
+fn score_small_or(
+    seg: &MmapSegment,
     bp: BitPacker4x,
-    cursors: &mut [PostingCursor<'_>],
+    metas: &[ScoredMeta],
     field_mask: FieldMask,
-    total_terms: usize,
+    expected: u64,
     keep: impl Fn(u32) -> bool,
     mut hit: impl FnMut(u32, f32, bool, u8),
-) -> u64 {
-    struct List {
-        next: usize,
-        idf: f32,
+) -> Option<u64> {
+    let mut postings: Vec<(u32, u32)> = Vec::with_capacity(expected as usize);
+    let mut lists: Vec<(std::ops::Range<usize>, f32)> = Vec::with_capacity(metas.len());
+    for &sm in metas {
+        let start = postings.len();
+        PostingCursor::new(&seg.postings_mmap, sm).drain_into(
+            bp,
+            field_mask == FieldMask::TitleAndCode,
+            &mut postings,
+        );
+        lists.push((start..postings.len(), sm.term_idf));
     }
-    // Every list ends with `u32::MAX`, which no doc has, so the merge needs no bounds of its own.
-    let mut postings: Vec<(u32, u32)> = Vec::with_capacity(SMALL_OR_POSTINGS as usize + 8);
-    let mut lists: Vec<List> = Vec::with_capacity(cursors.len());
-    for c in cursors {
-        lists.push(List { next: postings.len(), idf: c.term_idf });
-        c.drain_into(bp, field_mask == FieldMask::TitleAndCode, &mut postings);
-        postings.push((u32::MAX, 0));
-    }
-    let mut total = 0u64;
-    loop {
-        let doc = lists.iter().map(|l| postings[l.next].0).min().unwrap_or(u32::MAX);
-        if doc == u32::MAX {
-            return total;
+    let mut seen = vec![0u64; seg.meta.doc_count as usize / 64 + 1];
+    let mut repeated: Vec<u32> = Vec::new();
+    for &(d, _) in &postings {
+        let word = &mut seen[d as usize / 64];
+        let bit = 1u64 << (d % 64);
+        if *word & bit != 0 {
+            repeated.push(d);
         }
+        *word |= bit;
+    }
+    if repeated.len() * 8 > postings.len() {
+        return None;
+    }
+    repeated.sort_unstable();
+    repeated.dedup();
+    let mut total = 0u64;
+    let single = metas.len() == 1;
+    for (range, idf) in &lists {
+        for &(d, qtf) in &postings[range.clone()] {
+            if (!repeated.is_empty() && repeated.binary_search(&d).is_ok()) || !keep(d) {
+                continue;
+            }
+            total += 1;
+            let flags = if single { (qtf & 3) as u8 } else { 0 };
+            hit(d, bm25f_score_from_qtf(*idf, qtf), single, flags);
+        }
+    }
+    for d in repeated.into_iter().filter(|&d| keep(d)) {
         let (mut score, mut matched, mut flags) = (0.0f32, 0usize, 3u32);
-        for l in &mut lists {
-            let (d, qtf) = postings[l.next];
-            if d == doc {
-                l.next += 1;
-                score += bm25f_score_from_qtf(l.idf, qtf);
-                flags &= qtf;
+        for (range, idf) in &lists {
+            let list = &postings[range.clone()];
+            if let Ok(i) = list.binary_search_by_key(&d, |&(doc, _)| doc) {
+                score += bm25f_score_from_qtf(*idf, list[i].1);
+                flags &= list[i].1;
                 matched += 1;
             }
         }
-        if keep(doc) {
-            total += 1;
-            let all = matched == total_terms;
-            hit(doc, score, all, if all { flags as u8 } else { 0 });
-        }
+        total += 1;
+        let all = matched == metas.len();
+        hit(d, score, all, if all { flags as u8 } else { 0 });
     }
+    Some(total)
 }
 
 /// Streaming doc-at-a-time OR merge for exact totals, facets, and `@(title,code)` queries
@@ -2566,6 +2587,26 @@ pub(super) fn search_or_exact(
     let has_tombstones = !tombstones.is_empty();
     let bounds = filter_doc_bounds(filter_bm, filter_range);
     let hi_bound = bounds.map_or(u32::MAX, |(_, hi)| hi);
+    let expected: u64 = metas.iter().map(|m| u64::from(m.meta.df)).sum();
+    if total_terms <= 8 && expected <= SMALL_OR_POSTINGS && facet_bm_out.is_none() {
+        let mut heap: BinaryHeap<ScoredDoc> = BinaryHeap::with_capacity(limit + 1);
+        let mut threshold = 0.0f32;
+        let hit = |d, score, all, flags| {
+            if heap.len() < limit || score >= threshold {
+                push_top_k_flags(&mut heap, &mut threshold, limit, d, score, None, all, flags);
+            }
+        };
+        let total = if bounds.is_none() && !has_tombstones {
+            score_small_or(seg, bp, metas, field_mask, expected, |_| true, hit)
+        } else {
+            let keep =
+                |d| doc_passes_filter(d, filter_bm, filter_range, has_tombstones, tombstones);
+            score_small_or(seg, bp, metas, field_mask, expected, keep, hit)
+        };
+        if let Some(total) = total {
+            return (drain_heap_sorted(heap), total);
+        }
+    }
     let mut cursors: Vec<PostingCursor<'_>> = metas
         .iter()
         .map(|&sm| {
@@ -2584,7 +2625,6 @@ pub(super) fn search_or_exact(
     let mut heap: BinaryHeap<ScoredDoc> = BinaryHeap::with_capacity(limit + 1);
     let mut threshold = 0.0f32;
     let mut total_hits = 0u64;
-    let expected: u64 = metas.iter().map(|m| u64::from(m.meta.df)).sum();
     let mut facet_acc = facet_bm_out.is_some().then(|| DocCollector::new(seg, expected));
 
     if cursors.len() > 8 {
@@ -2648,21 +2688,6 @@ pub(super) fn search_or_exact(
                 );
             }
         }
-    } else if expected <= SMALL_OR_POSTINGS && facet_acc.is_none() {
-        total_hits = merge_small_or(
-            bp,
-            &mut cursors,
-            field_mask,
-            total_terms,
-            |d| doc_passes_filter(d, filter_bm, filter_range, has_tombstones, tombstones),
-            |d, score, all, flags| {
-                // Docs come in order, so an equal score never replaces one already kept.
-                if heap.len() == limit && score <= threshold {
-                    return;
-                }
-                push_top_k_flags(&mut heap, &mut threshold, limit, d, score, None, all, flags);
-            },
-        );
     } else {
         loop {
             let mut min_doc = u32::MAX;

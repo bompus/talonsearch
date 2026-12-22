@@ -50,7 +50,7 @@ pub const BUILD_INFO_JSON: &str = concat!(
     env!("CARGO_PKG_VERSION"),
     "+",
     env!("TALONSEARCH_GIT_SHA"),
-    "\"}"
+    "\",\"fast_sort\":true}"
 );
 /// NUL-terminated `BUILD_INFO_JSON` for C-ABI `talon_build_info()`.
 pub const BUILD_INFO_JSON_Z: &str = concat!(
@@ -62,7 +62,7 @@ pub const BUILD_INFO_JSON_Z: &str = concat!(
     env!("CARGO_PKG_VERSION"),
     "+",
     env!("TALONSEARCH_GIT_SHA"),
-    "\"}\0"
+    "\",\"fast_sort\":true}\0"
 );
 
 pub use crate::doc::{

@@ -40,7 +40,10 @@ const FLAG_HAS_YEAR_MIN = 8;
 const FLAG_HAS_YEAR_MAX = 16;
 const MAX_U32 = 0xffff_ffff;
 const FAST_FILTER_KEYS = new Set(["tenant_id", "status", "category", "year_min", "year_max"]);
-const MAX_SAFE_BIGINT = BigInt(Number.MAX_SAFE_INTEGER);
+/** High half of the first integer past `Number.MAX_SAFE_INTEGER`. */
+const UNSAFE_HIGH = 0x20_0000;
+/** The flag bits for each sort order. */
+const FAST_SORTS = { relevance: 0, id_asc: 32, id_desc: 64, year_desc: 96, year_asc: 128 } as const;
 const textEncoder = new TextEncoder();
 
 function assertU32Filter(name: string, val: unknown): number {
@@ -68,13 +71,16 @@ function isFastFilter(filter: unknown): boolean {
   return true;
 }
 
-function safeBigIntToNumber(val: bigint, label: string): number {
-  if (val > MAX_SAFE_BIGINT) {
+/** Reads the 64-bit integer in `slot`, which the engine writes low half first. */
+function joinHalves(halves: Uint32Array, slot: number, label: string): number {
+  const low = halves[slot * 2] ?? 0;
+  const high = halves[slot * 2 + 1] ?? 0;
+  if (high >= UNSAFE_HIGH) {
     throw new RangeError(
-      `${label} ${val.toString()} exceeds Number.MAX_SAFE_INTEGER (${Number.MAX_SAFE_INTEGER})`,
+      `${label} ${(BigInt(high) << 32n) | BigInt(low)} exceeds Number.MAX_SAFE_INTEGER (${Number.MAX_SAFE_INTEGER})`,
     );
   }
-  return Number(val);
+  return high * 0x1_0000_0000 + low;
 }
 
 export type FastSearchInvoker = (
@@ -92,6 +98,7 @@ export interface NativeBuildInfo {
   version: string;
   git_sha: string;
   build_version: string;
+  fast_sort?: boolean;
 }
 
 export interface NativeBackend {
@@ -148,6 +155,11 @@ export class TalonNativeIndexBase<D extends object = DocInput, Id extends DocId 
   private readonly fastIds = new BigUint64Array(new ArrayBuffer(FAST_MAX_LIMIT * 8));
   private readonly fastScores = new Float32Array(new ArrayBuffer(FAST_MAX_LIMIT * 4));
   private readonly fastTotal = new BigUint64Array(new ArrayBuffer(8));
+  /** The same memory as 32-bit halves, because creating a BigInt for each hit is slow. */
+  private readonly fastIdHalves = new Uint32Array(this.fastIds.buffer);
+  private readonly fastTotalHalves = new Uint32Array(this.fastTotal.buffer);
+  /** Whether the loaded library reads the sort flags. Older ones would ignore them. */
+  private readonly fastSort: boolean;
   private fastSearch: FastSearchInvoker | null;
   /** The binary fast path returns integer IDs, so string-ID indexes always use JSON. */
   private readonly stringIds: boolean;
@@ -156,6 +168,7 @@ export class TalonNativeIndexBase<D extends object = DocInput, Id extends DocId 
     this.backend = backend;
     this.handle = handle;
     this.fastSearch = backend.bindFastSearch(handle, this.fastIds, this.fastScores, this.fastTotal);
+    this.fastSort = backend.buildInfo().fast_sort === true;
     this.stringIds = this.exec({ op: "stats" }).schema?.id_type === "string";
   }
 
@@ -191,6 +204,17 @@ export class TalonNativeIndexBase<D extends object = DocInput, Id extends DocId 
     return parsed;
   }
 
+  private fastResponse(count: number): SearchResponse<D, Id> {
+    const hits = new Array<SearchHit<D, Id>>(count);
+    for (let i = 0; i < count; i++) {
+      hits[i] = {
+        id: joinHalves(this.fastIdHalves, i, "hit.id") as Id,
+        score: this.fastScores[i] ?? 0,
+      };
+    }
+    return { hits, total_hits: joinHalves(this.fastTotalHalves, 0, "total_hits") };
+  }
+
   search(query: string, opts?: SimpleSearchOptions): SearchResponse<D, Id> {
     if (!this.handle || !this.fastSearch) {
       throw new Error("TalonNativeIndex handle is closed");
@@ -200,14 +224,7 @@ export class TalonNativeIndexBase<D extends object = DocInput, Id extends DocId 
     }
     if (opts === undefined && !this.stringIds) {
       const count = this.fastSearch(query, 20, FLAG_PROXIMITY_BOOST, 0, 0, 0, null, null);
-      const hits = new Array<SearchHit<D, Id>>(count);
-      for (let i = 0; i < count; i++) {
-        hits[i] = {
-          id: safeBigIntToNumber(this.fastIds[i] ?? 0n, "hit.id") as Id,
-          score: this.fastScores[i] ?? 0,
-        };
-      }
-      return { hits, total_hits: safeBigIntToNumber(this.fastTotal[0] ?? 0n, "total_hits") };
+      return this.fastResponse(count);
     }
     opts ??= {};
     const rawLimit = opts.limit ?? 20;
@@ -215,13 +232,14 @@ export class TalonNativeIndexBase<D extends object = DocInput, Id extends DocId 
     const offset =
       opts.offset && Number.isFinite(opts.offset) ? Math.max(0, Math.trunc(opts.offset)) : 0;
     const f = opts.filter as FilterSpec | undefined;
+    const sort = FAST_SORTS[opts.sort_by ?? "relevance"];
     if (
       !opts.need_facets &&
       !opts.highlight_body &&
       !opts.include_docs &&
       !opts.explain &&
       !opts.field_weights &&
-      (!opts.sort_by || opts.sort_by === "relevance") &&
+      (sort === 0 || (sort !== undefined && this.fastSort)) &&
       (!opts.exclude_terms || opts.exclude_terms.length === 0) &&
       !opts.highlight_pre &&
       !opts.highlight_post &&
@@ -231,7 +249,7 @@ export class TalonNativeIndexBase<D extends object = DocInput, Id extends DocId 
       offset === 0 &&
       limit <= FAST_MAX_LIMIT
     ) {
-      let flags = 0;
+      let flags: number = sort;
       if (opts.need_exact_total) {
         flags |= FLAG_EXACT_TOTAL;
       }
@@ -277,14 +295,7 @@ export class TalonNativeIndexBase<D extends object = DocInput, Id extends DocId 
         f?.category ?? null,
       );
 
-      const hits = new Array<SearchHit<D, Id>>(count);
-      for (let i = 0; i < count; i++) {
-        hits[i] = {
-          id: safeBigIntToNumber(this.fastIds[i] ?? 0n, "hit.id") as Id,
-          score: this.fastScores[i] ?? 0,
-        };
-      }
-      return { hits, total_hits: safeBigIntToNumber(this.fastTotal[0] ?? 0n, "total_hits") };
+      return this.fastResponse(count);
     }
 
     const r = this.exec({

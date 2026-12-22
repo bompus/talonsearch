@@ -10,7 +10,7 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::Path;
 use std::sync::Arc;
 use talonsearch_core::doc::{
-    DocInput, FilterSpec, ParsedSearchRequest, SearchRequest, SearchResponse,
+    DocInput, FilterSpec, ParsedSearchRequest, SearchRequest, SearchResponse, SortBy,
 };
 use talonsearch_core::parser::parse_query;
 use talonsearch_core::schema::IndexSchema;
@@ -453,6 +453,8 @@ const FLAG_PROXIMITY_BOOST: u32 = 2;
 const FLAG_HAS_TENANT: u32 = 4;
 const FLAG_HAS_YEAR_MIN: u32 = 8;
 const FLAG_HAS_YEAR_MAX: u32 = 16;
+/// Three bits: 0 relevance, 1 ID ascending, 2 ID descending, 3 newest year first, 4 oldest first.
+pub(crate) const FLAG_SORT_SHIFT: u32 = 5;
 
 #[expect(clippy::too_many_arguments, reason = "shared zero-JSON search helper for C-ABI and N-API")]
 pub(crate) fn run_search_fast(
@@ -484,6 +486,14 @@ pub(crate) fn run_search_fast(
         status: status.map(ToOwned::to_owned),
         category: category.map(ToOwned::to_owned),
         ..FilterSpec::default()
+    };
+
+    req.sort_by = match (flags >> FLAG_SORT_SHIFT) & 7 {
+        1 => SortBy::IdAsc,
+        2 => SortBy::IdDesc,
+        3 => SortBy::YearDesc,
+        4 => SortBy::YearAsc,
+        _ => SortBy::Relevance,
     };
 
     let resp = engine.search(&req);
