@@ -1,5 +1,5 @@
 // Deterministic Protocol v2 search corpus generator shared by bench/run.ts (200K)
-// and bench/scaling.ts (200K -> 10M), matching the frozen 200,000-doc 12-engine shootout corpus
+// and bench/scaling.ts (200K -> 10M), matching the corpus of the 12-engine comparison
 // (127.17 MB JSONL, seed 20261220).
 import fs from "node:fs";
 

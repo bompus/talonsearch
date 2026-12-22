@@ -20,33 +20,30 @@ function gitTree(dir) {
 }
 
 const latest = JSON.parse(readFileSync(latestFile, "utf8"));
-const shootout = JSON.parse(
-  readFileSync(new URL("./results/shootout-200k.json", import.meta.url), "utf8"),
+const compare = JSON.parse(
+  readFileSync(new URL("./results/compare-10m.json", import.meta.url), "utf8"),
 );
-const scaling = JSON.parse(
-  readFileSync(new URL("./results/scaling-10m.json", import.meta.url), "utf8"),
-);
-
 function checkDocsAndCharts() {
   const readme = readFileSync(new URL("../README.md", import.meta.url), "utf8");
   const benchDoc = readFileSync(new URL("../docs/benchmarks.md", import.meta.url), "utf8");
 
   const expectedDisk = `${Number(latest.diskMB).toFixed(2)} MiB`;
   const expectedBuild = `${Number(latest.buildSec).toFixed(2)} s`;
-  const talon = shootout.engines.find(
-    (/** @type {{ id: string }} */ e) => e.id === "talonsearch_embedded",
-  );
-  const tenM = scaling.tiers.find((/** @type {{ docs: number }} */ p) => p.docs === 10_000_000);
-  const expected10mBuild = `${Number(tenM.buildSec).toFixed(1)} s`;
-  const expected10mRss = `${Number(tenM.daemonRssMB).toFixed(1)} MiB`;
-  const expected10mDiskGib = `${(Number(tenM.diskMB) / 1024).toFixed(2)} GiB`;
+  /** @param {number} docs */
+  const serverAt = (docs) =>
+    compare.sizes
+      .find((/** @type {{ docs: number }} */ s) => s.docs === docs)
+      .engines.find((/** @type {{ id: string }} */ e) => e.id === "talonsearch_daemon");
+  const headline = serverAt(1_000_000);
+  const atScale = serverAt(10_000_000);
 
   const requiredReadme = [
-    `${Math.round(Number(talon.indexDiskMB))} MiB index`,
-    `${Number(talon.buildSec).toFixed(2)} second build`,
-    expected10mBuild,
-    expected10mRss,
-    expected10mDiskGib,
+    `${headline.indexDiskMB.toFixed(0)} MiB index`,
+    `${headline.memoryMB.toFixed(0)} MiB of memory`,
+    `${headline.buildSec.toFixed(2)} second build`,
+    `**${atScale.buildSec.toFixed(1)} s**`,
+    `**${(atScale.indexDiskMB / 1024).toFixed(2)} GiB**`,
+    `**${atScale.memoryMB.toFixed(0)} MiB**`,
   ];
   const charts = readdirSync(new URL("../docs/", import.meta.url)).filter((f) =>
     f.endsWith(".svg"),

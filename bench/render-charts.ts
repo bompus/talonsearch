@@ -1,31 +1,28 @@
 // Generates accessible dual-theme SVG benchmark charts in `docs/`
-// and the comparison tables, from `bench/results/shootout-200k.json` and `scaling-10m.json`.
+// and the comparison tables, from `bench/results/compare-10m.json` and `scaling-10m.json`.
 import fs from "node:fs";
 import path from "node:path";
 
 const REPO_ROOT = path.resolve(import.meta.dir, "..");
-interface ShootoutEngine {
+
+/** One engine at one number of documents. */
+interface Engine {
   id: string;
   label: string;
   version: string;
   license: string;
-  highlight?: boolean;
+  /** How many of the ten kinds of search it has. */
   caps: number;
-  /** Times from a later run, with a setting or query the engine's other figures do not have. */
-  measuredLater?: Record<string, { setting: string; runs: number; indexDiskMB?: number }>;
+  runs: number;
   buildSec: number;
   indexDiskMB: number;
-  steadyRssMB: number;
+  memoryMB: number;
   p50Ms: Record<string, number | null>;
 }
 
-const shootout = JSON.parse(
-  fs.readFileSync(path.join(REPO_ROOT, "bench/results/shootout-200k.json"), "utf8"),
-) as {
-  date: string;
-  corpus: { docs: number; rawJsonlMB: number };
-  engines: ShootoutEngine[];
-};
+/** What the README and the first charts show. */
+const HEADLINE = 1_000_000;
+const AT_SCALE = 10_000_000;
 
 /** Milliseconds for a cell whose header gives the unit: a third decimal under 0.1, where two would
  * make times that are several times apart look the same. */
@@ -36,46 +33,39 @@ function ms(v: number): string {
   return `${v < 1000 ? msCell(v) : Math.round(v).toLocaleString("en-US")} ms`;
 }
 
-const later = (e: ShootoutEngine, key: string): string => (e.measuredLater?.[key] ? "*" : "");
-const isOurs = (e: ShootoutEngine): boolean => e.id.startsWith("talonsearch_");
+const isOurs = (e: Engine): boolean => e.id.startsWith("talonsearch_");
 
 /** Order for anything covering several measurements: ours first, then alphabetical. */
-function compareEngines(a: ShootoutEngine, b: ShootoutEngine): number {
+function compareEngines(a: Engine, b: Engine): number {
   if (isOurs(a) || isOurs(b)) {
     return Number(isOurs(b)) - Number(isOurs(a));
   }
   return a.label.localeCompare(b.label, "en", { ignorePunctuation: true, numeric: true });
 }
-shootout.engines.sort(compareEngines);
 
-/** The same engines at three sizes, all set up for one server. */
+/** The same documents in 12 engines at three sizes, all set up for one server. */
 const compare = JSON.parse(
   fs.readFileSync(path.join(REPO_ROOT, "bench/results/compare-10m.json"), "utf8"),
 ) as {
   date: string;
+  engines: Pick<Engine, "id" | "label" | "version" | "license" | "caps">[];
   sizes: {
     docs: number;
-    engines: {
-      id: string;
-      buildSec: number;
-      indexDiskMB: number;
-      memoryMB: number;
-      p50Ms: Record<string, number | null>;
-      measuredLater?: ShootoutEngine["measuredLater"];
-    }[];
+    engines: Omit<Engine, "label" | "version" | "license" | "caps">[];
   }[];
 };
 
-/** One size of the comparison, in the shape of the 200,000-document run. */
-function enginesAt(docs: number): ShootoutEngine[] {
+function enginesAt(docs: number): Engine[] {
   const size = compare.sizes.find((s) => s.docs === docs)!;
-  return shootout.engines.map((e) => {
-    const m = size.engines.find((x) => x.id === e.id);
-    if (!m) {
-      throw new Error(`${e.id} was not measured at ${docs} documents`);
-    }
-    return { ...e, ...m, steadyRssMB: m.memoryMB };
-  });
+  return compare.engines
+    .map((e) => {
+      const m = size.engines.find((x) => x.id === e.id);
+      if (!m) {
+        throw new Error(`${e.id} was not measured at ${docs} documents`);
+      }
+      return { ...e, ...m };
+    })
+    .toSorted(compareEngines);
 }
 
 interface ScalingTier {
@@ -150,16 +140,13 @@ function mib(v: number): string {
 }
 
 /** Four sorted bar charts in one image: what the README leads with. */
-function makeScorecardSvg(theme: "dark" | "light", large = false): string {
+function makeScorecardSvg(theme: "dark" | "light", docs: number): string {
   const p = PALETTES[theme];
-  const docs = large ? 10_000_000 : shootout.corpus.docs;
-  const engines = (large ? enginesAt(docs) : shootout.engines).filter(
-    (e) => e.id !== "talonsearch_embedded",
-  );
+  const engines = enginesAt(docs).filter((e) => e.id !== "talonsearch_embedded");
   const panels: {
     title: string;
     note: string;
-    value: (e: ShootoutEngine) => number;
+    value: (e: Engine) => number;
     format: (v: number) => string;
   }[] = [
     {
@@ -170,10 +157,8 @@ function makeScorecardSvg(theme: "dark" | "light", large = false): string {
     },
     {
       title: "Server memory",
-      note: large
-        ? "after nine kinds of search, on settings for a 32 GB server"
-        : "resident, after every query has run",
-      value: (e) => e.steadyRssMB,
+      note: "after nine kinds of search, on settings for a 32 GB server",
+      value: (e) => e.memoryMB,
       format: mib,
     },
     {
@@ -254,7 +239,7 @@ ${rows}`;
   <text x="16" y="32" font-size="19" font-weight="700" fill="${p.text}">Same ${docs.toLocaleString("en-US")} documents, 12 engines</text>
   <text x="16" y="53" font-size="12.5" fill="${p.muted}">Each chart is sorted best to worst. Lower is better. × compares with TalonSearch.</text>
 ${body}
-  <text x="16" y="${H - 14}" font-size="11" fill="${p.muted}">Medians of ${large ? 2 : 3} isolated runs, measured ${esc(large ? compare.date : shootout.date)}. TalonSearch runs as a server over a Unix socket; SQLite FTS5 runs in process.</text>
+  <text x="16" y="${H - 14}" font-size="11" fill="${p.muted}">Medians of ${engines[0]!.runs} isolated runs, measured ${esc(compare.date)}. TalonSearch runs as a server over a Unix socket; SQLite FTS5 runs in process.</text>
   </g>
 </svg>
 `;
@@ -263,10 +248,9 @@ ${body}
 const FONT = "ui-sans-serif,system-ui,-apple-system,Segoe UI,sans-serif";
 
 /** Every query type for every engine, with the time in each cell and a color for how long it is. */
-function makeQueriesSvg(theme: "dark" | "light", large = false): string {
+function makeQueriesSvg(theme: "dark" | "light", docs: number): string {
   const p = PALETTES[theme];
-  const docs = large ? 10_000_000 : shootout.corpus.docs;
-  const engines = large ? enginesAt(docs) : shootout.engines;
+  const engines = enginesAt(docs);
   const queries: [string, string, string][] = [
     ["Q1_common", "Common word", "overtime"],
     ["Q2_stem", "Word forms", "nurses"],
@@ -283,12 +267,8 @@ function makeQueriesSvg(theme: "dark" | "light", large = false): string {
     { below: 0.1, label: "under 0.1 ms", color: p.accent, opacity: 0.5 },
     { below: 1, label: "0.1 to 1 ms", color: p.accent, opacity: 0.18 },
     { below: 10, label: "1 to 10 ms", color: p.warn, opacity: 0.16 },
-    ...(large
-      ? [
-          { below: 100, label: "10 to 100 ms", color: p.warn, opacity: 0.38 },
-          { below: Infinity, label: "100 ms or more", color: p.warn, opacity: 0.6 },
-        ]
-      : [{ below: Infinity, label: "10 ms or more", color: p.warn, opacity: 0.5 }]),
+    { below: 100, label: "10 to 100 ms", color: p.warn, opacity: 0.38 },
+    { below: Infinity, label: "100 ms or more", color: p.warn, opacity: 0.6 },
   ];
   const nameW = 178;
   const colW = 76;
@@ -319,7 +299,7 @@ function makeQueriesSvg(theme: "dark" | "light", large = false): string {
           const v = e.p50Ms[key] ?? null;
           const x = nameW + i * colW;
           const band = v === null ? undefined : bands.find((b) => v < b.below);
-          return `  <rect x="${x + 1.5}" y="${y + 1.5}" width="${colW - 3}" height="${rowH - 3}" rx="4" fill="${band?.color ?? p.barBg}" fill-opacity="${band?.opacity ?? 1}"/><text x="${x + colW / 2}" y="${y + 17.5}" text-anchor="middle" font-size="11.5" font-weight="${mine ? 700 : 400}" fill="${v === null ? p.muted : p.text}">${v === null ? "–" : esc((v < 100 ? msCell(v) : Math.round(v).toLocaleString("en-US")) + later(e, key))}</text>`;
+          return `  <rect x="${x + 1.5}" y="${y + 1.5}" width="${colW - 3}" height="${rowH - 3}" rx="4" fill="${band?.color ?? p.barBg}" fill-opacity="${band?.opacity ?? 1}"/><text x="${x + colW / 2}" y="${y + 17.5}" text-anchor="middle" font-size="11.5" font-weight="${mine ? 700 : 400}" fill="${v === null ? p.muted : p.text}">${v === null ? "–" : esc(v < 100 ? msCell(v) : Math.round(v).toLocaleString("en-US"))}</text>`;
         })
         .join("\n");
       return `  <text x="${nameW - 10}" y="${y + 17.5}" text-anchor="end" font-size="12" font-weight="${mine ? 700 : 400}" fill="${mine ? p.accent : p.text}">${esc(mine ? `TalonSearch, ${where}` : e.label)}</text>
@@ -336,7 +316,7 @@ ${cells}`;
 ${legend}
 ${head}
 ${rows}
-  <text x="16" y="${H - 14}" font-size="11" fill="${p.muted}">SQLite FTS5 also runs in process. The other engines are servers. * Measured later, with a setting that is off by default or a newer query.</text>
+  <text x="16" y="${H - 14}" font-size="11" fill="${p.muted}">SQLite FTS5 also runs in process. The other engines are servers.</text>
   </g>
 </svg>
 `;
@@ -404,8 +384,8 @@ function makeScalingSvg(theme: "dark" | "light"): string {
     {
       title: "Server memory",
       note: "resident, after every query has run",
-      max: 300,
-      step: 100,
+      max: 100,
+      step: 25,
       unit: "MiB",
       series: one(
         tiers.map((t) => t.daemonRssMB),
@@ -489,7 +469,7 @@ function makeGrowthSvg(theme: "dark" | "light"): string {
     note: string;
     low: number;
     high: number;
-    value: (e: ShootoutEngine) => number;
+    value: (e: Engine) => number;
     format: (v: number) => string;
     tick: (v: number) => string;
   }[] = [
@@ -507,7 +487,7 @@ function makeGrowthSvg(theme: "dark" | "light"): string {
       note: "after nine kinds of search, on settings for a 32 GB server",
       low: 10,
       high: 100_000,
-      value: (e) => e.steadyRssMB,
+      value: (e) => e.memoryMB,
       format: mib,
       tick: (v) => `${v.toLocaleString("en-US")} MiB`,
     },
@@ -606,74 +586,18 @@ const GAPS: Record<string, string> = {
 };
 
 function featureTable(): string {
-  const rows = shootout.engines
+  const rows = enginesAt(HEADLINE)
     .filter((e) => e.id !== "talonsearch_embedded")
     .map((e) => {
       const live = e.p50Ms["Q10_freshness"] ?? 0;
       const fresh = ms(live);
       const gaps = GAPS[e.id] ?? "None";
-      const cells = [isOurs(e) ? "TalonSearch" : e.label, e.license, `${e.caps}/10`, gaps, fresh];
+      const name = isOurs(e) ? "TalonSearch" : e.label;
+      const cells = [name, e.version, e.license, `${e.caps}/10`, gaps, fresh];
       return `| ${cells.map((c) => (isOurs(e) ? `**${c}**` : c)).join(" | ")} |`;
     });
-  return `| Engine | License | Query types | Gaps | Finds a new document in |
-| --- | --- | :-: | --- | --: |
-${rows.join("\n")}`;
-}
-
-function latencyTable(): string {
-  const queries: [string, string][] = [
-    ["Q1_common", "**Q1** Common (`overtime`)"],
-    ["Q2_stem", "**Q2** Stem (`nurses`, 41,807 hits)"],
-    ["Q3_or", "**Q3** Boolean OR (`family \\| leave`)"],
-    ["Q4_phrase", '**Q4** Phrase (`"paid family leave"`)'],
-    ["Q5_infix", "**Q5** Infix (`*ueen*`, 488 hits)"],
-    ["Q6_rare", "**Q6** Rare (`subpoena`, 393 hits)"],
-    ["Q7_acl", "**Q7** ACL (`handbook` + 3 filters)"],
-    ["Q8_fuzzy", "**Q8** Fuzzy (`reimbursment~1`)"],
-    ["Q9_snippet", '**Q9** Snippet (`"registered nurse"`)'],
-    ["Q10_freshness", "**Q10** Live freshness (write + query)"],
-  ];
-  const head = shootout.engines.map((e) => {
-    if (!isOurs(e)) {
-      return e.label;
-    }
-    return `**TalonSearch (${e.id === "talonsearch_daemon" ? "server" : "in process"})**`;
-  });
-  const rows = queries.map(([key, label]) => {
-    const vals = shootout.engines.map((e) => e.p50Ms[key] ?? null);
-    const best = Math.min(...vals.filter((v) => v !== null));
-    const cells = vals.map((v, i) => {
-      if (v === null) {
-        return "N/A";
-      }
-      const mark = later(shootout.engines[i]!, key).replace("*", "\\*");
-      return v === best ? `**${msCell(v)}**` : msCell(v) + mark;
-    });
-    return `| ${label} | ${cells.join(" | ")} |`;
-  });
-  return `| Query (ms, ↓) | ${head.join(" | ")} |
-| --- |${" --: |".repeat(head.length)}
-${rows.join("\n")}`;
-}
-
-function buildTable(): string {
-  const rows = shootout.engines
-    .filter((e) => e.id !== "talonsearch_embedded")
-    .toSorted((a, b) => Number(isOurs(b)) - Number(isOurs(a)) || a.buildSec - b.buildSec)
-    .map((e) => {
-      const cells = [
-        isOurs(e) ? "TalonSearch" : e.label,
-        e.version,
-        e.license,
-        `${e.caps}/10`,
-        e.buildSec.toFixed(2),
-        e.indexDiskMB.toFixed(2),
-        e.steadyRssMB.toFixed(1),
-      ];
-      return `| ${cells.map((c) => (isOurs(e) ? `**${c}**` : c)).join(" | ")} |`;
-    });
-  return `| Engine | Version | License | Query types | Build (s) ↓ | Index on disk (MiB) ↓ | Server memory (MiB) ↓ |
-| --- | --- | --- | :-: | --: | --: | --: |
+  return `| Engine | Version | License | Query types | Gaps | Finds a new document in |
+| --- | --- | --- | :-: | --- | --: |
 ${rows.join("\n")}`;
 }
 
@@ -708,7 +632,6 @@ ${rows.join("\n")}`;
 
 /** Every number behind the comparison charts at one size. */
 function compareTable(docs: number): string {
-  const keys = Object.keys(shootout.engines[0]!.p50Ms);
   const names = [
     "Common",
     "Word forms",
@@ -722,6 +645,7 @@ function compareTable(docs: number): string {
     "New document",
   ];
   const engines = enginesAt(docs);
+  const keys = Object.keys(engines[0]!.p50Ms);
   const best = keys.map((k) => Math.min(...engines.map((e) => e.p50Ms[k] ?? Infinity)));
   const rows = engines.map((e) => {
     const name = isOurs(e)
@@ -731,10 +655,10 @@ function compareTable(docs: number): string {
       const v = e.p50Ms[k] ?? null;
       const text =
         v === null ? "N/A" : v < 1000 ? msCell(v) : Math.round(v).toLocaleString("en-US");
-      return v === best[i] ? `**${text}**` : text + later(e, k).replace("*", "\\*");
+      return v === best[i] ? `**${text}**` : text;
     });
     const mb = (v: number): string => Math.round(v).toLocaleString("en-US");
-    return `| ${[name, e.buildSec.toFixed(1), mb(e.indexDiskMB), mb(e.steadyRssMB), ...times].join(" | ")} |`;
+    return `| ${[name, e.buildSec.toFixed(1), mb(e.indexDiskMB), mb(e.memoryMB), ...times].join(" | ")} |`;
   });
   return `| Engine | Build (s) | Index (MiB) | Memory (MiB) | ${names.join(" (ms) | ")} (ms) |
 | --- |${" --: |".repeat(names.length + 3)}
@@ -771,16 +695,14 @@ function emitTable(file: string, marker: string, table: string): void {
 }
 
 for (const theme of ["dark", "light"] as const) {
-  emit(path.join(docsDir, `scorecard-${theme}.svg`), makeScorecardSvg(theme));
-  emit(path.join(docsDir, `queries-${theme}.svg`), makeQueriesSvg(theme));
+  emit(path.join(docsDir, `scorecard-${theme}.svg`), makeScorecardSvg(theme, HEADLINE));
+  emit(path.join(docsDir, `queries-${theme}.svg`), makeQueriesSvg(theme, HEADLINE));
   emit(path.join(docsDir, `scaling-${theme}.svg`), makeScalingSvg(theme));
   emit(path.join(docsDir, `growth-${theme}.svg`), makeGrowthSvg(theme));
-  emit(path.join(docsDir, `queries-10m-${theme}.svg`), makeQueriesSvg(theme, true));
-  emit(path.join(docsDir, `scorecard-10m-${theme}.svg`), makeScorecardSvg(theme, true));
+  emit(path.join(docsDir, `queries-10m-${theme}.svg`), makeQueriesSvg(theme, AT_SCALE));
+  emit(path.join(docsDir, `scorecard-10m-${theme}.svg`), makeScorecardSvg(theme, AT_SCALE));
 }
 emitTable("docs/benchmarks.md", "engines", featureTable());
-emitTable("docs/benchmarks.md", "build", buildTable());
-emitTable("docs/benchmarks.md", "latency", latencyTable());
 emitTable("docs/benchmarks.md", "scaling", scalingTable());
 emitTable("docs/benchmarks.md", "compare-200k", compareTable(200_000));
 emitTable("docs/benchmarks.md", "compare-1m", compareTable(1_000_000));

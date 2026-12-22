@@ -1,5 +1,5 @@
 // Reproducible multi-million-document scaling sweep (200K -> 10M docs) using the exact same
-// Protocol v2 corpus generator as the 200K 12-engine shootout and bench/run.ts so every 200K
+// Protocol v2 corpus generator as the 12-engine comparison and bench/run.ts so every
 // number across the repository aligns.
 // One run can be off by half, so each size is built 3 times and searched in 5 fresh processes and 5
 // fresh servers, and the medians are kept.

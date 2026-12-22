@@ -44,7 +44,7 @@ Each immutable segment directory holds mmap-backed files read without copying in
 - **Tiered wave-bounded compaction:** Compaction merges tail segments first and caps output segments to `400,000`-doc / `256 MiB` waves with copy-on-write delta tombstones.
 - **Zero-IPC live readers (`state.shm`):** A 64-byte shared-memory header exposes the writer's manifest generation and live WAL byte offset so co-located `openReadOnlyLive` readers (TypeScript, Python, PHP, Go, SQLite, or `talonsearchd --read-only-live`) tail new WAL frames and reload flushes/compactions atomically with zero sockets.
 
-## Disk & RSS profile (200K Protocol v2 corpus)
+## Disk & memory profile
 
-- **Disk (`32.99 MiB` in v6 shootout; `33.87 MiB` in current v7 lazy-dict build):** `positions.bin` `11.64 MiB`, `postings.bin` `11.45 MiB`, `docstore.bin` `5.85 MiB` (`+ 126 KB` idx/dict), `title_postings.bin` `1.70 MiB` + `title_positions.bin` `0.86 MiB`, `docids.bin` `0.76 MiB`, `ext_id_perm.bin` `0.76 MiB`, `dict.zst` `0.56 MiB` (v7 chunked), `roaring.bin` `0.12 MiB`, `infix.zst` `0.05 MiB`.
-- **Daemon RSS (`talonsearchd`):** `27.3 MiB` steady on 200K docs (`252.7 MiB` steady across 24 segments at 10,000,000 docs) after queries, with `epoll`/`poll` idle keep-alive multiplexing holding up to 10,000 concurrent idle sockets on Unix (`1,024` on Windows).
+- **Disk (`33.83 MiB` for 200,000 benchmark documents):** `positions.bin` `11.64 MiB`, `postings.bin` `11.45 MiB`, `docstore.bin` `5.85 MiB` (`+ 126 KB` idx/dict), `title_postings.bin` `1.70 MiB` + `title_positions.bin` `0.86 MiB`, `docids.bin` `0.76 MiB`, `ext_id_perm.bin` `0.76 MiB`, `dict.zst` `0.56 MiB` (v7 chunked), `roaring.bin` `0.12 MiB`, `infix.zst` `0.05 MiB`.
+- **Server memory (`talonsearchd`):** 27 MiB at 1,000,000 benchmark documents and 206 MiB across 24 segments at 10,000,000, after queries, with `epoll`/`poll` idle keep-alive multiplexing holding up to 10,000 concurrent idle sockets on Unix (`1,024` on Windows).
