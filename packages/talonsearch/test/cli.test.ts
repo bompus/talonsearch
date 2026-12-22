@@ -57,8 +57,9 @@ async function freePort(): Promise<number> {
 async function until<T>(
   label: string | (() => string),
   fn: () => Promise<T | undefined | false>,
+  seconds = 20,
 ): Promise<T> {
-  const deadline = Date.now() + 20_000;
+  const deadline = Date.now() + seconds * 1000;
   for (;;) {
     const v = await fn().catch(() => undefined);
     if (v !== undefined && v !== false) {
@@ -597,12 +598,18 @@ describe.skipIf(!PG_BIN)("PostgreSQL failover", () => {
         await both("both to follow again", async (s) => (await s.stale()).length === 0);
       }
 
-      await until("the slots to reach the standby", async () => {
-        a.sql("SELECT pg_log_standby_snapshot()");
-        return (
-          b.sql("SELECT count(*) FROM pg_replication_slots WHERE synced AND NOT temporary") === "2"
-        );
-      });
+      // PostgreSQL copies slots after a pause that grows to 30 seconds while nothing changes.
+      await until(
+        "the slots to reach the standby",
+        async () => {
+          a.sql("SELECT pg_log_standby_snapshot()");
+          return (
+            b.sql("SELECT count(*) FROM pg_replication_slots WHERE synced AND NOT temporary") ===
+            "2"
+          );
+        },
+        60,
+      );
       const at = a.sql("SELECT pg_current_wal_lsn()");
       await until(
         "the standby to catch up",
@@ -653,10 +660,10 @@ describe.skipIf(!PG_BIN)("PostgreSQL failover", () => {
   test(
     "two servers keep answering and carry on where they were",
     () => scenario("clean", false),
-    90_000,
+    150_000,
   );
 
-  test("changes the failover lost disappear from the index", () => scenario("lost", true), 90_000);
+  test("changes the failover lost disappear from the index", () => scenario("lost", true), 150_000);
 });
 
 describe.skipIf(!PG_BIN)("talonsearch-pg-cdc", () => {
