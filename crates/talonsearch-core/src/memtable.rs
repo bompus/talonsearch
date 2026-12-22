@@ -6,11 +6,13 @@ use crate::segment::pack_status_key;
 use crc32fast::Hasher as Crc32;
 use parking_lot::{Mutex, RwLock};
 use rayon::prelude::*;
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet, FxHasher};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::fs::{File, OpenOptions};
+use std::hash::Hasher;
 use std::io::{Read, Seek, SeekFrom, Write};
+use std::ops::Range;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
@@ -381,8 +383,8 @@ impl L0Memtable {
         let new_offset = self.append_wal(&mut wal, &frames)?;
         let mut guard = self.inner.write();
         let mut delta_live: usize = 0;
-        for (doc, surfaces, postings) in prepared {
-            if apply_prepared_locked(&mut guard, doc, surfaces, postings) {
+        for doc in prepared {
+            if apply_prepared_locked(&mut guard, doc) {
                 delta_live += 1;
             }
         }
@@ -427,9 +429,9 @@ impl L0Memtable {
     }
 
     fn apply_upsert_in_mem(&self, doc: DocInput, schema: &IndexSchema) {
-        let (doc, surfaces, postings) = prepare_l0_doc(doc, schema, self.avgdl());
+        let prepared = prepare_l0_doc(doc, schema, self.avgdl());
         let mut guard = self.inner.write();
-        if apply_prepared_locked(&mut guard, doc, surfaces, postings) {
+        if apply_prepared_locked(&mut guard, prepared) {
             self.count.fetch_add(1, Ordering::Release);
         }
     }
@@ -914,7 +916,41 @@ fn best_hits(mut hits: Vec<(L0Hit, CanonicalKey)>, limit: usize) -> Vec<L0Hit> {
     hits.into_iter().map(|(h, _)| h).collect()
 }
 
-type PreparedL0Doc = (DocInput, FxHashMap<String, (String, bool)>, Vec<(String, u32, Vec<u32>)>);
+/// A document ready to go into `L0Inner`. Its words and stems are ranges of one string, because most
+/// of them are in the index already and need no copy.
+struct PreparedL0Doc {
+    doc: DocInput,
+    text: String,
+    /// Each different word, its stem, and whether it is in the title or code.
+    surfaces: Vec<PreparedWord>,
+    /// Each different stem, with its packed count and its positions.
+    postings: Vec<(Range<usize>, u32, Vec<u32>)>,
+}
+
+struct PreparedWord {
+    word: Range<usize>,
+    stem: usize,
+    in_title_code: bool,
+}
+
+/// The number of `word` among those counted so far, or `Err` with the key to add it under.
+#[inline]
+fn number_of<'a>(
+    numbers: &FxHashMap<u64, usize>,
+    word: &str,
+    nth: impl Fn(usize) -> &'a str,
+) -> Result<usize, u64> {
+    let mut hasher = FxHasher::default();
+    hasher.write(word.as_bytes());
+    let mut key = hasher.finish();
+    while let Some(&n) = numbers.get(&key) {
+        if nth(n) == word {
+            return Ok(n);
+        }
+        key = key.wrapping_add(1);
+    }
+    Err(key)
+}
 
 fn prepare_l0_doc(
     doc: DocInput,
@@ -922,34 +958,54 @@ fn prepare_l0_doc(
     [avgdl_title, avgdl_code, avgdl_body]: [f32; 3],
 ) -> PreparedL0Doc {
     let analyzer = Analyzer::new(schema.stemmer);
-    let mut doc_terms: FxHashMap<String, ([u16; 3], Vec<u32>)> = FxHashMap::default();
-    let mut new_surfaces: FxHashMap<String, (String, bool)> = FxHashMap::default();
+    // Room for the words of a short text. A long one repeats most of its words.
+    let size = (doc.title.len() + doc.code.len() + doc.body.len()).min(4096);
+    let words = size / 8;
+    let mut text = String::with_capacity(size);
+    let mut surfaces: Vec<PreparedWord> = Vec::with_capacity(words);
+    let mut counted: Vec<(Range<usize>, [u16; 3], Vec<u32>)> = Vec::with_capacity(words);
+    let mut word_numbers: FxHashMap<u64, usize> =
+        FxHashMap::with_capacity_and_hasher(words, FxBuildHasher);
+    let mut stem_numbers = word_numbers.clone();
     let mut field_lens = [0u16; 3];
 
-    for (field_idx, (text, in_tc)) in
-        [(&doc.title, true), (&doc.code, true), (&doc.body, false)].into_iter().enumerate()
-    {
-        analyzer.tokenize_for_each(text, |surf, stem, p| {
+    for (field_idx, field) in [&doc.title, &doc.code, &doc.body].into_iter().enumerate() {
+        Analyzer::tokenize_raw_lower(field, |word, p| {
             field_lens[field_idx] = field_lens[field_idx].saturating_add(1);
-            if let Some(entry) = new_surfaces.get_mut(surf) {
-                entry.1 |= in_tc;
-            } else {
-                new_surfaces.insert(surf.to_owned(), (stem.to_owned(), in_tc));
-            }
-            if let Some(e) = doc_terms.get_mut(stem) {
-                e.0[field_idx] = e.0[field_idx].saturating_add(1);
-                e.1.push((p << 2) | (field_idx as u32));
-            } else {
-                let mut tfs = [0u16; 3];
-                tfs[field_idx] = 1;
-                doc_terms.insert(stem.to_owned(), (tfs, vec![(p << 2) | (field_idx as u32)]));
-            }
+            let known = number_of(&word_numbers, word, |n| &text[surfaces[n].word.clone()]);
+            let number = known.unwrap_or_else(|key| {
+                let start = text.len();
+                text.push_str(word);
+                let word_range = start..text.len();
+                let stem = analyzer.with_stem_lower(word, |stem| {
+                    let known = number_of(&stem_numbers, stem, |n| &text[counted[n].0.clone()]);
+                    known.unwrap_or_else(|key| {
+                        let range = if stem == word {
+                            word_range.clone()
+                        } else {
+                            text.push_str(stem);
+                            word_range.end..text.len()
+                        };
+                        stem_numbers.insert(key, counted.len());
+                        counted.push((range, [0; 3], Vec::new()));
+                        counted.len() - 1
+                    })
+                });
+                word_numbers.insert(key, surfaces.len());
+                surfaces.push(PreparedWord { word: word_range, stem, in_title_code: false });
+                surfaces.len() - 1
+            });
+            let surface = &mut surfaces[number];
+            surface.in_title_code |= field_idx != 2;
+            let (_, tfs, positions) = &mut counted[surface.stem];
+            tfs[field_idx] = tfs[field_idx].saturating_add(1);
+            positions.push((p << 2) | (field_idx as u32));
         });
     }
 
-    let postings: Vec<(String, u32, Vec<u32>)> = doc_terms
+    let postings = counted
         .into_iter()
-        .map(|(stem, (tfs, mut positions))| {
+        .map(|(stem, tfs, mut positions)| {
             positions.sort_unstable();
             let packed_tf = pack_bm25f_tf(
                 schema,
@@ -966,17 +1022,12 @@ fn prepare_l0_doc(
             (stem, packed_tf, positions)
         })
         .collect();
-
-    (doc, new_surfaces, postings)
+    PreparedL0Doc { doc, text, surfaces, postings }
 }
 
 /// Inserts a prepared doc under `L0Inner` lock; returns `true` iff live doc count increased by 1.
-fn apply_prepared_locked(
-    guard: &mut L0Inner,
-    doc: DocInput,
-    new_surfaces: FxHashMap<String, (String, bool)>,
-    postings: Vec<(String, u32, Vec<u32>)>,
-) -> bool {
+fn apply_prepared_locked(guard: &mut L0Inner, prepared: PreparedL0Doc) -> bool {
+    let PreparedL0Doc { doc, text, surfaces, postings } = prepared;
     let doc_id = doc.id;
     let was_live = if let Some(prev_idx) = guard.id_to_local.get(&doc_id).copied() {
         let prev = guard.docs[prev_idx as usize].live;
@@ -990,11 +1041,23 @@ fn apply_prepared_locked(
     guard.id_to_local.insert(doc_id, local_idx);
     guard.docs.push(L0Doc { doc, live: true });
 
-    for (surf, (stem, in_tc)) in new_surfaces {
-        guard.surfaces.entry(surf).and_modify(|e| e.1 |= in_tc).or_insert((stem, in_tc));
+    for PreparedWord { word, stem, in_title_code } in surfaces {
+        let word = &text[word];
+        if let Some(known) = guard.surfaces.get_mut(word) {
+            known.1 |= in_title_code;
+        } else {
+            let stem = text[postings[stem].0.clone()].to_owned();
+            guard.surfaces.insert(word.to_owned(), (stem, in_title_code));
+        }
     }
     for (stem, packed_tf, positions) in postings {
-        guard.postings.entry(stem).or_default().push(L0Posting { local_idx, packed_tf, positions });
+        let stem = &text[stem];
+        let posting = L0Posting { local_idx, packed_tf, positions };
+        if let Some(list) = guard.postings.get_mut(stem) {
+            list.push(posting);
+        } else {
+            guard.postings.insert(stem.to_owned(), vec![posting]);
+        }
     }
     !was_live
 }
@@ -1414,4 +1477,57 @@ pub fn best_weighted_proximity_masked(
     }
 
     (best_factor > 0.0).then_some(best_factor)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prepares_words_that_repeat_and_share_a_stem() {
+        let doc = DocInput {
+            id: 1,
+            title: "Leaves, happy".into(),
+            code: "LEAVE".into(),
+            body: format!("leaving Zürich leaves happy{}", " a".repeat(70_000)),
+            ..DocInput::default()
+        };
+        let p = prepare_l0_doc(doc, &IndexSchema::default(), [1.0; 3]);
+        let of = |r: &Range<usize>| p.text[r.clone()].to_owned();
+        let words: Vec<_> = p
+            .surfaces
+            .iter()
+            .map(|s| (of(&s.word), of(&p.postings[s.stem].0), s.in_title_code))
+            .collect();
+        let word = |w: &str, s: &str, title_code| (w.to_owned(), s.to_owned(), title_code);
+        assert_eq!(
+            words,
+            [
+                word("leaves", "leav", true),
+                word("happy", "happi", true),
+                word("leave", "leav", true),
+                word("leaving", "leav", false),
+                word("zürich", "zürich", false),
+                word("a", "a", false),
+            ]
+        );
+        let (title, code, body) = (0, 1, 2);
+        let positions: Vec<_> = p.postings.iter().map(|(s, _, at)| (of(s), at.len())).collect();
+        assert_eq!(p.postings[0].2, [title, code, body, (2 << 2) | body]);
+        assert_eq!(p.postings[1].2, [(1 << 2) | title, (3 << 2) | body]);
+        assert_eq!(positions[3], ("a".to_owned(), 70_000));
+        assert_eq!(count_field_tfs(&p.postings[0].2), (1, 1, 2));
+    }
+
+    #[test]
+    fn tells_apart_words_whose_hashes_meet() {
+        let words = ["one", "two", "three"];
+        let mut numbers = FxHashMap::default();
+        let Err(key) = number_of(&numbers, "one", |n| words[n]) else { panic!("found one") };
+        // As if the two others had the hash of the first.
+        numbers.extend([(key, 1), (key.wrapping_add(1), 2)]);
+        assert_eq!(number_of(&numbers, "one", |n| words[n]), Err(key.wrapping_add(2)));
+        numbers.insert(key.wrapping_add(2), 0);
+        assert_eq!(number_of(&numbers, "one", |n| words[n]), Ok(0));
+    }
 }

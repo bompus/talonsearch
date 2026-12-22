@@ -1,11 +1,62 @@
 use crate::schema::StemmerMode;
 use rust_stemmers::{Algorithm, Stemmer};
+use rustc_hash::FxHasher;
 use std::borrow::Cow;
 use std::cell::RefCell;
+use std::hash::Hasher;
 
 thread_local! {
+    static RECENT_STEMS: RefCell<RecentStems> = RefCell::default();
     static EN_STEMMER: RefCell<Stemmer> = RefCell::new(Stemmer::create(Algorithm::English));
     static EXTRA_STEMMER: RefCell<Option<(StemmerMode, Stemmer)>> = const { RefCell::new(None) };
+}
+
+/// Longest word that `RecentStems` keeps, in bytes.
+const STEM_CACHE_WORD: usize = 23;
+const STEM_CACHE_SLOTS: usize = 2048;
+
+/// A short string without an allocation of its own.
+#[derive(Clone, Copy, Default)]
+struct ShortStr {
+    len: u8,
+    bytes: [u8; STEM_CACHE_WORD],
+}
+
+impl ShortStr {
+    fn new(s: &str) -> Option<Self> {
+        let mut bytes = [0; STEM_CACHE_WORD];
+        bytes.get_mut(..s.len())?.copy_from_slice(s.as_bytes());
+        Some(Self { len: s.len() as u8, bytes })
+    }
+
+    #[inline]
+    fn as_bytes(&self) -> &[u8] {
+        &self.bytes[..self.len as usize]
+    }
+}
+
+/// Words this thread has stemmed lately and their stems, one word per slot. Text repeats its words.
+#[derive(Default)]
+struct RecentStems {
+    mode: StemmerMode,
+    slots: Vec<(ShortStr, ShortStr)>,
+}
+
+impl RecentStems {
+    /// The slot for `lower`, and whether its stem is there already.
+    #[inline]
+    fn slot(&mut self, mode: StemmerMode, lower: &str) -> (&mut (ShortStr, ShortStr), bool) {
+        if self.mode != mode || self.slots.is_empty() {
+            self.mode = mode;
+            self.slots.clear();
+            self.slots.resize(STEM_CACHE_SLOTS, Default::default());
+        }
+        let mut hasher = FxHasher::default();
+        hasher.write(lower.as_bytes());
+        let slot = &mut self.slots[hasher.finish() as usize % STEM_CACHE_SLOTS];
+        let known = slot.0.as_bytes() == lower.as_bytes();
+        (slot, known)
+    }
 }
 
 fn snowball_algorithm(mode: StemmerMode) -> Option<Algorithm> {
@@ -49,6 +100,29 @@ impl Analyzer {
         if lower.len() < 3 || self.mode == StemmerMode::None {
             return f(lower);
         }
+        if lower.len() > STEM_CACHE_WORD {
+            return self.with_new_stem(lower, f);
+        }
+        RECENT_STEMS.with(|cell| {
+            // `f` can come back here for another word, which then goes without the cache.
+            let Ok(mut recent) = cell.try_borrow_mut() else {
+                return self.with_new_stem(lower, f);
+            };
+            let (slot, known) = recent.slot(self.mode, lower);
+            if !known {
+                let stem = self.with_new_stem(lower, |stem| {
+                    ShortStr::new(stem).ok_or_else(|| stem.to_owned())
+                });
+                match stem {
+                    Ok(stem) => *slot = (ShortStr::new(lower).unwrap_or_default(), stem),
+                    Err(long) => return f(&long),
+                }
+            }
+            f(std::str::from_utf8(slot.1.as_bytes()).unwrap_or(lower))
+        })
+    }
+
+    fn with_new_stem<R>(self, lower: &str, f: impl FnOnce(&str) -> R) -> R {
         if self.mode == StemmerMode::English {
             return EN_STEMMER.with(|cell| {
                 let st = cell.borrow();
@@ -778,4 +852,42 @@ pub fn highlight_phrase_exact_opts(
     });
 
     found_match.map(|(ms, me)| format_window_opts(text, ms, me, opts))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Through the cache, for more words than it has slots, in languages that take turns.
+    #[test]
+    fn remembered_stems_are_the_stems_the_stemmer_gives() {
+        let endings = ["", "s", "ing", "ed", "ation", "ational", "ness", "lich", "ungen", "ement"];
+        let mut words: Vec<String> = Vec::new();
+        for i in 0..900u32 {
+            let c = |n: u32| char::from(b'a' + (n % 26) as u8);
+            let root: String = [c(i), 'a', c(i / 26), c(i * 7), 'e', c(i / 3)].iter().collect();
+            words.extend(endings.iter().map(|e| format!("{root}{e}")));
+        }
+        words.extend(
+            ["happy", "bücher", "straßen", "organizationalization", "a", ""].map(Into::into),
+        );
+        words.push("internationalisierungsbestrebungen".into());
+        for round in 0..3 {
+            for mode in [StemmerMode::English, StemmerMode::German, StemmerMode::None] {
+                let analyzer = Analyzer::new(mode);
+                for word in &words {
+                    let want = analyzer.stem_lower(word).into_owned();
+                    // Worked out, then remembered.
+                    for _ in 0..2 {
+                        analyzer.with_stem_lower(word, |s| assert_eq!(s, want, "{word}, {round}"));
+                    }
+                }
+            }
+        }
+        // A callback can ask for another stem.
+        let english = Analyzer::new(StemmerMode::English);
+        english.with_stem_lower("policies", |a| {
+            english.with_stem_lower("nurses", |b| assert_eq!((a, b), ("polici", "nurs")));
+        });
+    }
 }

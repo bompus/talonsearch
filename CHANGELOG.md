@@ -36,7 +36,7 @@ All notable changes to TalonSearch are documented in this file.
 - Phrases and searches for several words are faster on large indexes, with the same results. On 10,000,000 varied documents in 24 segments, on 24 threads, a phrase of common words takes 0.32 ms instead of 2.46 ms, and two words 0.18 ms instead of 0.87 ms. Searches for one word, a prefix or a typo take as long as before.
 - **The server uses about a third less memory** once a search for part of a word, a prefix or a typo has run: 350 MiB instead of 550 on 10,000,000 documents in 24 segments. Searches take as long as before, except the first one for part of a word after a start, which took 28 ms instead of 18. Indexes from earlier builds work without a rebuild. When several programs read one index, update the readers before the writer: an older reader misses title words over 256 bytes in segments that a new writer saved.
 - `min_infix_len` has no effect any more and is still accepted. Substring searches need nothing stored for them.
-- Writing one small document in process takes 0.005 ms instead of 0.021 ms: it read several system files each time to count the processors.
+- Writing documents is faster. In process, one small document takes 0.003 ms instead of 0.021, and one of 660 bytes 0.010 ms instead of 0.024. Sending the server 100,000 documents, 1,000 at a time, takes 0.48 s instead of 0.74. Highlighted snippets are 1.2 times as fast.
 - `total_hits` without `need_exact_total` can now be lower than the full count for searches in one field, searches with field weights and exclusions, as it already was for plain words.
 
 ### Fixed
