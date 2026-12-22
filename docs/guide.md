@@ -353,7 +353,7 @@ String syntax (`q`):
 - **Exact & slop phrase:** `"paid family leave"`, `"family leave"~3` (max slop `32`)
 - **Prefix wildcard:** `pol*` or `@title pol*` (supports `highlight_body: true`, capped at `4,096` surfaces per segment)
 - **Substring infix (`len >= 2`):** `*ueen*`, `@(title,code) *ueen*`, multi-term infix OR (`*overtime*|*wage*` / `*ab* OR *cd*`), and multi-term infix AND (`*health* *care*` / `*ab* AND *cd*`) with optional `-exclude`
-- **Fuzzy edit distance (`1..=2`):** `atendance~1` or `~atendance` (UTF-8 byte distance, max 63 bytes)
+- **Fuzzy edit distance (`1..=2`):** `atendance~1` or `~atendance` (UTF-8 byte distance, max 63 bytes). It finds a word with every form of it, as a search without `~` does: `leavinx~1` is one letter from `leaving`, so it also finds `leave`. `"stemmer": "none"` turns that off
 - **Match-all (filter / facet / sort only):** `""` or `*`
 
 `profile: true` shows why a search is slow. The response then has a `profile` with the milliseconds spent in each stage and, for each segment, its time, matches and blocks read. `prepare_ms` is high when a prefix, substring or typo stands for many words (with one segment and nothing in memory, that time is in the segment), `segments_ms` when words are common, `memory_ms` when many documents were just written, and `finish_ms` when a page has many documents or snippets. `talonsearch/handler` does not accept `profile`, so your visitors cannot ask for it. On an index with a field of your own named `profile`, send it in a `POST` body: in a query string it filters on that field.
