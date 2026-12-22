@@ -351,6 +351,9 @@ function databaseSuite(label: string, start: (dir: string) => Promise<Sql>, stop
         "filled from its database",
       );
 
+      db.exec("INSERT INTO notes_big VALUES ('N3', 'Short lived', 'x', 'y', NULL)");
+      await until("a row to lose", async () => (await found("lived")) === 1);
+
       // Changes made while the server is down are applied when it returns.
       serve?.kill("SIGTERM");
       await until("serve to stop", async () => serve?.exitCode !== null || serve.signalCode);
@@ -358,7 +361,11 @@ function databaseSuite(label: string, start: (dir: string) => Promise<Sql>, stop
       db.exec(`DELETE FROM products WHERE id = '${uuid(4)}'`);
       // The marker says an earlier fill was cut short, so this start must fill again.
       fs.writeFileSync(path.join(dir, "talonsearch-data", ".products.fill"), "again");
+      // A followed table may have been emptied meanwhile, which must not stop the fill.
+      db.exec("DELETE FROM notes_big");
+      fs.writeFileSync(path.join(dir, "talonsearch-data", ".notes_big.fill"), "again");
       await startServe();
+      expect(await found("lived")).toBe(0);
       await until("offline insert", async () => (await products.getDoc(uuid(5))) !== null);
       await until("offline delete", async () => (await products.getDoc(uuid(4))) === null);
       expect(log).toContain("`products` filled from");

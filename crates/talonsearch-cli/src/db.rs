@@ -4,6 +4,7 @@ use crate::config::{fail, Mode, Source};
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fs;
+use std::hash::BuildHasher as _;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -345,9 +346,10 @@ fn has_copy(data_dir: &Path, l: &LiveIndex) -> bool {
 
 fn fill(db: &Database, l: &LiveIndex, data_dir: &Path) -> io::Result<()> {
     let state = fill_file(data_dir, &l.name);
-    let start = if has_copy(data_dir, l) { "again" } else { "partial" };
-    write_atomic_file(&state, start.as_bytes())?;
-    let r = sync_index(db, &l.source, &l.engine, false)
+    let again = has_copy(data_dir, l);
+    write_atomic_file(&state, if again { b"again" } else { b"partial" })?;
+    // An index that already followed its table also follows it to empty.
+    let r = sync_index(db, &l.source, &l.engine, again)
         .map_err(|e| io::Error::new(e.kind(), format!("index `{}`: {e}", l.name)))?;
     eprintln!(
         "talonsearch: `{}` filled from {}: {} written, {} unchanged, {} deleted",
@@ -524,9 +526,10 @@ fn follow(
         }
         Database::Mysql(cfg) => {
             let mut cfg = cfg.clone();
-            // Replicas of one server must differ in ID, so derive it from this data directory.
-            let seed = format!("{}:{group}:{}", data_dir.display(), std::process::id());
-            cfg.server_id = 0x5400_0000 | (xxh64(seed.as_bytes()) as u32 & 0x00FF_FFFF);
+            // The server drops a replica when another one connects with its ID. Containers often
+            // share a path and a process ID, so the ID is random.
+            let id = std::hash::RandomState::new().hash_one(group) as u32;
+            cfg.server_id = 0x5400_0000 | (id & 0x00FF_FFFF);
             let ckpt = data_dir.join(format!(".mysql-{key}.checkpoint"));
             let server_file = data_dir.join(format!(".mysql-{key}.server"));
             let server = mysql::server_identity(&cfg)?;
@@ -618,20 +621,16 @@ fn prepare_publication(
     let Some(sql) = needed()? else {
         return Ok(());
     };
-    let Err(first) = db.setup(&sql) else {
+    if db.setup(&sql).is_ok() {
         return Ok(());
-    };
+    }
     // Another search server may have run the same statement a moment earlier.
     let Some(sql) = needed()? else {
         return Ok(());
     };
-    db.setup(&sql).map_err(|_| {
-        io::Error::new(
-            first.kind(),
-            format!(
-                "run this as the table owner, then start again: {sql}. It failed here: {first}"
-            ),
-        )
+    db.setup(&sql).map_err(|e| {
+        let hint = "run this as the table owner, then start again";
+        io::Error::new(e.kind(), format!("{hint}: {sql}. It failed here: {e}"))
     })
 }
 
