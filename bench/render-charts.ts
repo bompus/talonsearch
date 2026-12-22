@@ -281,7 +281,7 @@ function makeQueriesSvg(theme: "dark" | "light", large = false): string {
   const top = 128;
   const W = nameW + queries.length * colW + 16;
   const H = top + engines.length * rowH + 40;
-  const legend = [...bands, { label: "not available or not measured", color: p.barBg, opacity: 1 }]
+  const legend = [...bands, { label: "not available", color: p.barBg, opacity: 1 }]
     .map(
       (b, i) =>
         `  <rect x="${16 + i * 128}" y="62" width="14" height="14" rx="3" fill="${b.color}" fill-opacity="${b.opacity}"/><text x="${36 + i * 128}" y="73.5" font-size="11.5" fill="${p.muted}">${b.label}</text>`,
@@ -580,14 +580,14 @@ ${body}
 /** What each engine could not do, or did poorly, in the ten test queries. */
 const GAPS: Record<string, string> = {
   pg_search: "Ties can change order between runs",
-  pg_textsearch: "No phrases; slow typo matching",
-  manticore_rt: "Typo matching needs its Buddy helper",
-  meilisearch: "No substring search",
+  pg_textsearch: "Slow typo matching",
+  manticore_rt: "Typo matching needs its Buddy helper program",
+  meilisearch: "Substring search is experimental and unranked",
   sphinx: "No typo matching; live updates need a second index type",
   sqlite_fts5: "No typo matching; filters run after the search",
   pg_native: "Slow typo matching; ties can change order between runs",
   typesense: "No phrases with word forms",
-  pgroonga: "Typo matching is off by default and was not measured",
+  pgroonga: "Typo matching only when nothing else matches",
 };
 
 function featureTable(): string {

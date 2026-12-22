@@ -39,7 +39,7 @@
             "Q5_infix": 0.1831,
             "Q6_rare": 0.1812,
             "Q7_acl": 0.2832,
-            "Q8_fuzzy": null,
+            "Q8_fuzzy": 1.2979,
             "Q9_snippet": 1.7831,
             "Q10_freshness": 0.3709
           }
@@ -56,7 +56,7 @@
             "Q2_stem": 0.5956,
             "Q3_or": 0.7997,
             "Q4_phrase": 0.7387,
-            "Q5_infix": null,
+            "Q5_infix": 10.0828,
             "Q6_rare": 0.6019,
             "Q7_acl": 0.9474,
             "Q8_fuzzy": 1.2484,
@@ -115,12 +115,12 @@
             "Q1_common": 0.1839,
             "Q2_stem": 0.2858,
             "Q3_or": 0.7841,
-            "Q4_phrase": null,
+            "Q4_phrase": 5.6218,
             "Q5_infix": 0.0532,
             "Q6_rare": 0.0312,
             "Q7_acl": 2.0339,
             "Q8_fuzzy": 147.5359,
-            "Q9_snippet": 1.0587,
+            "Q9_snippet": 5.3721,
             "Q10_freshness": 0.2299
           }
         },
@@ -139,7 +139,7 @@
             "Q5_infix": 0.6851,
             "Q6_rare": 0.3299,
             "Q7_acl": 4.2221,
-            "Q8_fuzzy": null,
+            "Q8_fuzzy": 16.3889,
             "Q9_snippet": 118.362,
             "Q10_freshness": 3.7728
           }
@@ -304,7 +304,7 @@
             "Q5_infix": 0.2013,
             "Q6_rare": 0.1862,
             "Q7_acl": 0.7542,
-            "Q8_fuzzy": null,
+            "Q8_fuzzy": 1.6577,
             "Q9_snippet": 5.0035,
             "Q10_freshness": 0.3824
           }
@@ -321,7 +321,7 @@
             "Q2_stem": 1.7451,
             "Q3_or": 2.6053,
             "Q4_phrase": 2.2625,
-            "Q5_infix": null,
+            "Q5_infix": 33.6861,
             "Q6_rare": 0.8262,
             "Q7_acl": 1.8243,
             "Q8_fuzzy": 2.4811,
@@ -380,12 +380,12 @@
             "Q1_common": 0.2814,
             "Q2_stem": 1.411,
             "Q3_or": 3.3948,
-            "Q4_phrase": null,
+            "Q4_phrase": 9.4058,
             "Q5_infix": 0.3863,
             "Q6_rare": 0.0665,
             "Q7_acl": 3.8315,
             "Q8_fuzzy": 745.8167,
-            "Q9_snippet": 2.8606,
+            "Q9_snippet": 8.0029,
             "Q10_freshness": 0.3686
           }
         },
@@ -404,7 +404,7 @@
             "Q5_infix": 2.4611,
             "Q6_rare": 12.6515,
             "Q7_acl": 20.4726,
-            "Q8_fuzzy": null,
+            "Q8_fuzzy": 73.8628,
             "Q9_snippet": 249.1394,
             "Q10_freshness": 3.654
           }
@@ -569,7 +569,7 @@
             "Q5_infix": 0.377,
             "Q6_rare": 0.2849,
             "Q7_acl": 7.7623,
-            "Q8_fuzzy": null,
+            "Q8_fuzzy": 6.0982,
             "Q9_snippet": 25.8249,
             "Q10_freshness": 0.4577
           }
@@ -586,7 +586,7 @@
             "Q2_stem": 8.9085,
             "Q3_or": 14.3387,
             "Q4_phrase": 11.8174,
-            "Q5_infix": null,
+            "Q5_infix": 243.9404,
             "Q6_rare": 2.0777,
             "Q7_acl": 7.449,
             "Q8_fuzzy": 11.5674,
@@ -645,12 +645,12 @@
             "Q1_common": 1.4121,
             "Q2_stem": 12.493,
             "Q3_or": 32.9224,
-            "Q4_phrase": null,
+            "Q4_phrase": 47.3816,
             "Q5_infix": 4.4745,
             "Q6_rare": 0.6108,
             "Q7_acl": 17.1467,
             "Q8_fuzzy": 2981.5268,
-            "Q9_snippet": 7.9811,
+            "Q9_snippet": 31.6685,
             "Q10_freshness": 0.7898
           }
         },
@@ -669,7 +669,7 @@
             "Q5_infix": 41.5908,
             "Q6_rare": 45.128,
             "Q7_acl": 283.2589,
-            "Q8_fuzzy": null,
+            "Q8_fuzzy": 739.357,
             "Q9_snippet": 2398.8515,
             "Q10_freshness": 29.8498
           }
