@@ -77,6 +77,10 @@ impl Maintenance {
     pub(crate) fn new(next_seg_id: u64) -> Self {
         Self { next_seg_id: AtomicU64::new(next_seg_id), ..Self::default() }
     }
+
+    pub(crate) fn is_closing(&self) -> bool {
+        self.closing.load(Ordering::Acquire)
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -236,8 +240,9 @@ impl EngineCore {
 
     /// Moves the documents in memory into a new segment. Writes made meanwhile stay in memory.
     pub fn flush_l0(&self, num_threads: usize) -> io::Result<Option<SegmentMeta>> {
-        self.ensure_writable()?;
         let flushing = self.maintenance.flush_lock.lock();
+        // Checked with the lock held, so that `close` can wait for whoever passed the check.
+        self.ensure_writable()?;
         let (start, docs, source) = {
             let _w = self.write_lock.lock();
             let s = self.snap.load_full();
@@ -291,6 +296,7 @@ impl EngineCore {
 
     /// `flush_l0` for callers that already hold the write lock.
     pub(crate) fn flush_l0_locked(&self, num_threads: usize) -> io::Result<()> {
+        self.ensure_writable()?;
         let cur = self.snap.load_full();
         let docs = cur.l0.snapshot_live_docs();
         if docs.is_empty() && cur.wal_offset == 0 {
@@ -433,6 +439,7 @@ impl EngineCore {
         picked: &[usize],
         threads: usize,
     ) -> io::Result<()> {
+        self.ensure_writable()?;
         let sources: Vec<Arc<MmapSegment>> =
             picked.iter().map(|&i| Arc::clone(&start.segments[i])).collect();
         let was: Vec<SegmentTombstones> =
@@ -662,7 +669,18 @@ impl EngineCore {
         Ok(())
     }
 
-    /// Stops the background jobs and waits for them. A merge in progress is abandoned.
+    /// Refuses writes from now on, and returns once nothing writes to the index's directory any
+    /// more. Searches keep working. Call it before deleting the directory.
+    pub fn close(&self) {
+        self.stop_maintenance();
+        // Whoever held one of these has finished. Whoever takes one later is refused.
+        drop(self.maintenance.merge_lock.lock());
+        drop(self.maintenance.flush_lock.lock());
+        drop(self.write_lock.lock());
+    }
+
+    /// Stops the background jobs and waits for them. Work in progress is abandoned; the WAL still
+    /// has the documents.
     pub(crate) fn stop_maintenance(&self) {
         self.maintenance.closing.store(true, Ordering::Release);
         for job in [Job::Flush, Job::Merge] {
@@ -962,6 +980,35 @@ mod tests {
         assert!(before.len() > 30);
         drop(eng);
         assert_eq!(ranked(&TalonEngine::open(&dir.0).unwrap()), before);
+    }
+
+    #[test]
+    fn nothing_writes_to_the_directory_of_a_closed_index() {
+        for round in 0..20u64 {
+            let (eng, dir) = setup("closed");
+            std::thread::scope(|sc| {
+                for n in 0..4u64 {
+                    let eng = &eng;
+                    sc.spawn(move || loop {
+                        let done = match n {
+                            0 => eng.upsert_live(doc(2, 1)),
+                            1 => eng.flush_l0(1).map(drop),
+                            2 => eng.compact(1).map(drop),
+                            _ => eng.ingest_segment_from_docs(&[doc(3, 1)], 1).map(drop),
+                        };
+                        if let Err(e) = done {
+                            assert!(e.to_string().contains("closed"), "{e}");
+                            break;
+                        }
+                    });
+                }
+                std::thread::sleep(Duration::from_millis(round));
+                eng.close();
+                fs::remove_dir_all(&dir.0).unwrap();
+            });
+            assert!(!dir.0.exists());
+            assert_eq!(year(&eng, 1), Some(1));
+        }
     }
 
     #[test]

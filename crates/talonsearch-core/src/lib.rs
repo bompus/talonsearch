@@ -840,6 +840,12 @@ impl EngineCore {
                 "cannot write to a read_only_live TalonEngine handle; send writes to the writer/daemon",
             ));
         }
+        if self.maintenance.is_closing() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "this index was closed or deleted",
+            ));
+        }
         if self.half_published.load(Ordering::Acquire) {
             return Err(std::io::Error::other(
                 "replacing the write-ahead log failed earlier; reopen the index to write to it. Nothing is lost",
@@ -1024,6 +1030,7 @@ impl EngineCore {
         docs: &[DocInput],
         num_threads: usize,
     ) -> std::io::Result<SegmentMeta> {
+        self.ensure_writable()?;
         if !self.snap.load().l0.is_empty() || self.snap.load().wal_offset > 0 {
             self.flush_l0_locked(num_threads)?;
         }

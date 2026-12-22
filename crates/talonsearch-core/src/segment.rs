@@ -618,7 +618,6 @@ const SEGMENT_FILES: &[&str] = &[
 
 /// Creates a new directory for a segment and returns its name. Skips names that are taken.
 pub(crate) fn reserve_segment(root_dir: &Path, next_seg_id: &AtomicU64) -> io::Result<String> {
-    fs::create_dir_all(root_dir)?;
     loop {
         let name = format!("seg_{}", next_seg_id.fetch_add(1, Ordering::Relaxed));
         match fs::create_dir(root_dir.join(&name)) {
@@ -1376,7 +1375,7 @@ pub fn compact_segments_into_waves(
                 if stop.load(Ordering::Acquire) {
                     return Err(io::Error::new(
                         io::ErrorKind::Interrupted,
-                        "the merge was stopped",
+                        "this index was closed or deleted",
                     ));
                 }
                 let end_b = (b + DECODE_BATCH_BLOCKS).min(total_blks);

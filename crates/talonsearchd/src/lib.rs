@@ -218,7 +218,10 @@ impl IndexRegistry {
         let mut next = (**cur).clone();
         let old = next.remove(name);
         self.indexes.store(Arc::new(next));
-        drop(old);
+        // Requests in progress may hold the engine for longer, so closing it cannot wait for them.
+        if let Some(eng) = old {
+            eng.close();
+        }
         let dir = self.data_dir.join(name);
         if dir.exists() {
             fs::remove_dir_all(dir)?;
