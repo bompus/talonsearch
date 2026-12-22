@@ -36,7 +36,7 @@
         "Q5_infix": 0.0029,
         "Q6_rare": 0.0009,
         "Q7_acl": 0.0033,
-        "Q8_fuzzy": 0.0038,
+        "Q8_fuzzy": 0.004,
         "Q9_snippet": 0.0272,
         "Q10_freshness": 0.0056
       }
@@ -70,7 +70,7 @@
         "Q5_infix": 0.0103,
         "Q6_rare": 0.0078,
         "Q7_acl": 0.0105,
-        "Q8_fuzzy": 0.0107,
+        "Q8_fuzzy": 0.0118,
         "Q9_snippet": 0.0336,
         "Q10_freshness": 0.0347
       }
@@ -83,7 +83,7 @@
       "caps": 10,
       "buildSec": 1.497,
       "indexDiskMB": 47.15,
-      "steadyRssMB": 1488.0,
+      "steadyRssMB": 1488,
       "deterministic": true,
       "features": {
         "stemming": true,
@@ -103,7 +103,7 @@
         "Q5_infix": 3.139,
         "Q6_rare": 1.135,
         "Q7_acl": 2.859,
-        "Q8_fuzzy": 1.714,
+        "Q8_fuzzy": 1.841,
         "Q9_snippet": 3.704,
         "Q10_freshness": 7.56
       }
@@ -136,7 +136,7 @@
         "Q5_infix": 3.944,
         "Q6_rare": 0.504,
         "Q7_acl": 1.097,
-        "Q8_fuzzy": 0.815,
+        "Q8_fuzzy": 1.256,
         "Q9_snippet": 4.501,
         "Q10_freshness": 6.991
       }
@@ -149,7 +149,7 @@
       "caps": 10,
       "buildSec": 1.648,
       "indexDiskMB": 44.49,
-      "steadyRssMB": 780.0,
+      "steadyRssMB": 780,
       "deterministic": false,
       "features": {
         "stemming": true,
@@ -169,7 +169,7 @@
         "Q5_infix": 1.415,
         "Q6_rare": 0.203,
         "Q7_acl": 1.088,
-        "Q8_fuzzy": 0.677,
+        "Q8_fuzzy": 0.5641,
         "Q9_snippet": 0.717,
         "Q10_freshness": 0.885
       }
@@ -182,7 +182,7 @@
       "caps": 9,
       "buildSec": 5.257,
       "indexDiskMB": 90.08,
-      "steadyRssMB": 592.0,
+      "steadyRssMB": 592,
       "deterministic": true,
       "features": {
         "stemming": true,
@@ -202,7 +202,7 @@
         "Q5_infix": 0.053,
         "Q6_rare": 0.031,
         "Q7_acl": 1.985,
-        "Q8_fuzzy": 146.377,
+        "Q8_fuzzy": 147.5359,
         "Q9_snippet": 1.045,
         "Q10_freshness": 0.297
       }
@@ -215,7 +215,7 @@
       "caps": 9,
       "buildSec": 8.46,
       "indexDiskMB": 148.97,
-      "steadyRssMB": 445.0,
+      "steadyRssMB": 445,
       "deterministic": true,
       "features": {
         "stemming": true,
@@ -268,7 +268,7 @@
         "Q5_infix": null,
         "Q6_rare": 0.725,
         "Q7_acl": 1.025,
-        "Q8_fuzzy": 0.655,
+        "Q8_fuzzy": 1.2484,
         "Q9_snippet": 2.08,
         "Q10_freshness": 34.304
       }
@@ -281,7 +281,7 @@
       "caps": 9,
       "buildSec": 2.678,
       "indexDiskMB": 209.53,
-      "steadyRssMB": 318.0,
+      "steadyRssMB": 318,
       "deterministic": true,
       "features": {
         "stemming": true,
@@ -367,7 +367,7 @@
         "Q5_infix": 0.053,
         "Q6_rare": 0.199,
         "Q7_acl": 2.975,
-        "Q8_fuzzy": 149.158,
+        "Q8_fuzzy": 148.4765,
         "Q9_snippet": 42.519,
         "Q10_freshness": 0.265
       }
@@ -400,7 +400,7 @@
         "Q5_infix": 3.096,
         "Q6_rare": 1.856,
         "Q7_acl": 9.276,
-        "Q8_fuzzy": 7.104,
+        "Q8_fuzzy": 5.839,
         "Q9_snippet": 8.564,
         "Q10_freshness": 1.319
       }

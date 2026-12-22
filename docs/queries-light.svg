@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 954 519" width="954" height="519" role="img" aria-labelledby="t d">
-  <title id="t">Median time of 10 kinds of search in 12 engines, in milliseconds</title>
-  <desc id="d">A grid with a row for each engine and a column for each kind of search. TalonSearch does all ten in under 0.1 ms, in process and as a server. The table under the chart has every number.</desc>
+  <title id="t">Median time of 10 kinds of search in 12 engines on 200,000 documents, in milliseconds</title>
+  <desc id="d">A grid with a row for each engine and a column for each kind of search. TalonSearch is the first two rows, in process and as a server. The tables on the page have every number.</desc>
   <rect width="954" height="519" rx="12" fill="#ffffff"/>
   <g font-family="ui-sans-serif,system-ui,-apple-system,Segoe UI,sans-serif">
   <text x="16" y="30" font-size="19" font-weight="700" fill="#1f2328">Ten kinds of search, 12 engines</text>
@@ -9,7 +9,7 @@
   <rect x="144" y="62" width="14" height="14" rx="3" fill="#1a7f37" fill-opacity="0.18"/><text x="164" y="73.5" font-size="11.5" fill="#59636e">0.1 to 1 ms</text>
   <rect x="272" y="62" width="14" height="14" rx="3" fill="#bc4c00" fill-opacity="0.16"/><text x="292" y="73.5" font-size="11.5" fill="#59636e">1 to 10 ms</text>
   <rect x="400" y="62" width="14" height="14" rx="3" fill="#bc4c00" fill-opacity="0.5"/><text x="420" y="73.5" font-size="11.5" fill="#59636e">10 ms or more</text>
-  <rect x="528" y="62" width="14" height="14" rx="3" fill="#eaeef2" fill-opacity="1"/><text x="548" y="73.5" font-size="11.5" fill="#59636e">not available</text>
+  <rect x="528" y="62" width="14" height="14" rx="3" fill="#eaeef2" fill-opacity="1"/><text x="548" y="73.5" font-size="11.5" fill="#59636e">not available or not measured</text>
   <text x="216" y="105" text-anchor="middle" font-size="10.5" font-weight="700" fill="#1f2328">Common word</text>
   <text x="216" y="119" text-anchor="middle" font-size="8" fill="#59636e">overtime</text>
   <text x="292" y="105" text-anchor="middle" font-size="10.5" font-weight="700" fill="#1f2328">Word forms</text>
@@ -49,7 +49,7 @@
   <rect x="483.5" y="156.5" width="73" height="24" rx="4" fill="#1a7f37" fill-opacity="0.5"/><text x="520" y="172.5" text-anchor="middle" font-size="11.5" font-weight="700" fill="#1f2328">0.010</text>
   <rect x="559.5" y="156.5" width="73" height="24" rx="4" fill="#1a7f37" fill-opacity="0.5"/><text x="596" y="172.5" text-anchor="middle" font-size="11.5" font-weight="700" fill="#1f2328">0.008</text>
   <rect x="635.5" y="156.5" width="73" height="24" rx="4" fill="#1a7f37" fill-opacity="0.5"/><text x="672" y="172.5" text-anchor="middle" font-size="11.5" font-weight="700" fill="#1f2328">0.011</text>
-  <rect x="711.5" y="156.5" width="73" height="24" rx="4" fill="#1a7f37" fill-opacity="0.5"/><text x="748" y="172.5" text-anchor="middle" font-size="11.5" font-weight="700" fill="#1f2328">0.011</text>
+  <rect x="711.5" y="156.5" width="73" height="24" rx="4" fill="#1a7f37" fill-opacity="0.5"/><text x="748" y="172.5" text-anchor="middle" font-size="11.5" font-weight="700" fill="#1f2328">0.012</text>
   <rect x="787.5" y="156.5" width="73" height="24" rx="4" fill="#1a7f37" fill-opacity="0.5"/><text x="824" y="172.5" text-anchor="middle" font-size="11.5" font-weight="700" fill="#1f2328">0.034</text>
   <rect x="863.5" y="156.5" width="73" height="24" rx="4" fill="#1a7f37" fill-opacity="0.5"/><text x="900" y="172.5" text-anchor="middle" font-size="11.5" font-weight="700" fill="#1f2328">0.035</text>
   <text x="168" y="199.5" text-anchor="end" font-size="12" font-weight="400" fill="#1f2328">Apache Solr</text>
@@ -60,7 +60,7 @@
   <rect x="483.5" y="183.5" width="73" height="24" rx="4" fill="#bc4c00" fill-opacity="0.16"/><text x="520" y="199.5" text-anchor="middle" font-size="11.5" font-weight="400" fill="#1f2328">3.94</text>
   <rect x="559.5" y="183.5" width="73" height="24" rx="4" fill="#1a7f37" fill-opacity="0.18"/><text x="596" y="199.5" text-anchor="middle" font-size="11.5" font-weight="400" fill="#1f2328">0.50</text>
   <rect x="635.5" y="183.5" width="73" height="24" rx="4" fill="#bc4c00" fill-opacity="0.16"/><text x="672" y="199.5" text-anchor="middle" font-size="11.5" font-weight="400" fill="#1f2328">1.10</text>
-  <rect x="711.5" y="183.5" width="73" height="24" rx="4" fill="#1a7f37" fill-opacity="0.18"/><text x="748" y="199.5" text-anchor="middle" font-size="11.5" font-weight="400" fill="#1f2328">0.81</text>
+  <rect x="711.5" y="183.5" width="73" height="24" rx="4" fill="#bc4c00" fill-opacity="0.16"/><text x="748" y="199.5" text-anchor="middle" font-size="11.5" font-weight="400" fill="#1f2328">1.26</text>
   <rect x="787.5" y="183.5" width="73" height="24" rx="4" fill="#bc4c00" fill-opacity="0.16"/><text x="824" y="199.5" text-anchor="middle" font-size="11.5" font-weight="400" fill="#1f2328">4.50</text>
   <rect x="863.5" y="183.5" width="73" height="24" rx="4" fill="#bc4c00" fill-opacity="0.16"/><text x="900" y="199.5" text-anchor="middle" font-size="11.5" font-weight="400" fill="#1f2328">6.99</text>
   <text x="168" y="226.5" text-anchor="end" font-size="12" font-weight="400" fill="#1f2328">Elasticsearch</text>
@@ -71,7 +71,7 @@
   <rect x="483.5" y="210.5" width="73" height="24" rx="4" fill="#bc4c00" fill-opacity="0.16"/><text x="520" y="226.5" text-anchor="middle" font-size="11.5" font-weight="400" fill="#1f2328">3.14</text>
   <rect x="559.5" y="210.5" width="73" height="24" rx="4" fill="#bc4c00" fill-opacity="0.16"/><text x="596" y="226.5" text-anchor="middle" font-size="11.5" font-weight="400" fill="#1f2328">1.14</text>
   <rect x="635.5" y="210.5" width="73" height="24" rx="4" fill="#bc4c00" fill-opacity="0.16"/><text x="672" y="226.5" text-anchor="middle" font-size="11.5" font-weight="400" fill="#1f2328">2.86</text>
-  <rect x="711.5" y="210.5" width="73" height="24" rx="4" fill="#bc4c00" fill-opacity="0.16"/><text x="748" y="226.5" text-anchor="middle" font-size="11.5" font-weight="400" fill="#1f2328">1.71</text>
+  <rect x="711.5" y="210.5" width="73" height="24" rx="4" fill="#bc4c00" fill-opacity="0.16"/><text x="748" y="226.5" text-anchor="middle" font-size="11.5" font-weight="400" fill="#1f2328">1.84</text>
   <rect x="787.5" y="210.5" width="73" height="24" rx="4" fill="#bc4c00" fill-opacity="0.16"/><text x="824" y="226.5" text-anchor="middle" font-size="11.5" font-weight="400" fill="#1f2328">3.70</text>
   <rect x="863.5" y="210.5" width="73" height="24" rx="4" fill="#bc4c00" fill-opacity="0.16"/><text x="900" y="226.5" text-anchor="middle" font-size="11.5" font-weight="400" fill="#1f2328">7.56</text>
   <text x="168" y="253.5" text-anchor="end" font-size="12" font-weight="400" fill="#1f2328">Manticore Search RT</text>
@@ -93,7 +93,7 @@
   <rect x="483.5" y="264.5" width="73" height="24" rx="4" fill="#eaeef2" fill-opacity="1"/><text x="520" y="280.5" text-anchor="middle" font-size="11.5" font-weight="400" fill="#59636e">–</text>
   <rect x="559.5" y="264.5" width="73" height="24" rx="4" fill="#1a7f37" fill-opacity="0.18"/><text x="596" y="280.5" text-anchor="middle" font-size="11.5" font-weight="400" fill="#1f2328">0.72</text>
   <rect x="635.5" y="264.5" width="73" height="24" rx="4" fill="#bc4c00" fill-opacity="0.16"/><text x="672" y="280.5" text-anchor="middle" font-size="11.5" font-weight="400" fill="#1f2328">1.02</text>
-  <rect x="711.5" y="264.5" width="73" height="24" rx="4" fill="#1a7f37" fill-opacity="0.18"/><text x="748" y="280.5" text-anchor="middle" font-size="11.5" font-weight="400" fill="#1f2328">0.66</text>
+  <rect x="711.5" y="264.5" width="73" height="24" rx="4" fill="#bc4c00" fill-opacity="0.16"/><text x="748" y="280.5" text-anchor="middle" font-size="11.5" font-weight="400" fill="#1f2328">1.25</text>
   <rect x="787.5" y="264.5" width="73" height="24" rx="4" fill="#bc4c00" fill-opacity="0.16"/><text x="824" y="280.5" text-anchor="middle" font-size="11.5" font-weight="400" fill="#1f2328">2.08</text>
   <rect x="863.5" y="264.5" width="73" height="24" rx="4" fill="#bc4c00" fill-opacity="0.5"/><text x="900" y="280.5" text-anchor="middle" font-size="11.5" font-weight="400" fill="#1f2328">34.30</text>
   <text x="168" y="307.5" text-anchor="end" font-size="12" font-weight="400" fill="#1f2328">ParadeDB pg_search</text>
@@ -104,7 +104,7 @@
   <rect x="483.5" y="291.5" width="73" height="24" rx="4" fill="#bc4c00" fill-opacity="0.16"/><text x="520" y="307.5" text-anchor="middle" font-size="11.5" font-weight="400" fill="#1f2328">1.42</text>
   <rect x="559.5" y="291.5" width="73" height="24" rx="4" fill="#1a7f37" fill-opacity="0.18"/><text x="596" y="307.5" text-anchor="middle" font-size="11.5" font-weight="400" fill="#1f2328">0.20</text>
   <rect x="635.5" y="291.5" width="73" height="24" rx="4" fill="#bc4c00" fill-opacity="0.16"/><text x="672" y="307.5" text-anchor="middle" font-size="11.5" font-weight="400" fill="#1f2328">1.09</text>
-  <rect x="711.5" y="291.5" width="73" height="24" rx="4" fill="#1a7f37" fill-opacity="0.18"/><text x="748" y="307.5" text-anchor="middle" font-size="11.5" font-weight="400" fill="#1f2328">0.68</text>
+  <rect x="711.5" y="291.5" width="73" height="24" rx="4" fill="#1a7f37" fill-opacity="0.18"/><text x="748" y="307.5" text-anchor="middle" font-size="11.5" font-weight="400" fill="#1f2328">0.56</text>
   <rect x="787.5" y="291.5" width="73" height="24" rx="4" fill="#1a7f37" fill-opacity="0.18"/><text x="824" y="307.5" text-anchor="middle" font-size="11.5" font-weight="400" fill="#1f2328">0.72</text>
   <rect x="863.5" y="291.5" width="73" height="24" rx="4" fill="#1a7f37" fill-opacity="0.18"/><text x="900" y="307.5" text-anchor="middle" font-size="11.5" font-weight="400" fill="#1f2328">0.89</text>
   <text x="168" y="334.5" text-anchor="end" font-size="12" font-weight="400" fill="#1f2328">PGroonga</text>
@@ -116,7 +116,7 @@
   <rect x="559.5" y="318.5" width="73" height="24" rx="4" fill="#1a7f37" fill-opacity="0.18"/><text x="596" y="334.5" text-anchor="middle" font-size="11.5" font-weight="400" fill="#1f2328">0.32</text>
   <rect x="635.5" y="318.5" width="73" height="24" rx="4" fill="#bc4c00" fill-opacity="0.16"/><text x="672" y="334.5" text-anchor="middle" font-size="11.5" font-weight="400" fill="#1f2328">4.18</text>
   <rect x="711.5" y="318.5" width="73" height="24" rx="4" fill="#eaeef2" fill-opacity="1"/><text x="748" y="334.5" text-anchor="middle" font-size="11.5" font-weight="400" fill="#59636e">–</text>
-  <rect x="787.5" y="318.5" width="73" height="24" rx="4" fill="#bc4c00" fill-opacity="0.5"/><text x="824" y="334.5" text-anchor="middle" font-size="11.5" font-weight="400" fill="#1f2328">117.14</text>
+  <rect x="787.5" y="318.5" width="73" height="24" rx="4" fill="#bc4c00" fill-opacity="0.5"/><text x="824" y="334.5" text-anchor="middle" font-size="11.5" font-weight="400" fill="#1f2328">117</text>
   <rect x="863.5" y="318.5" width="73" height="24" rx="4" fill="#bc4c00" fill-opacity="0.16"/><text x="900" y="334.5" text-anchor="middle" font-size="11.5" font-weight="400" fill="#1f2328">3.55</text>
   <text x="168" y="361.5" text-anchor="end" font-size="12" font-weight="400" fill="#1f2328">PostgreSQL 19 Core</text>
   <rect x="179.5" y="345.5" width="73" height="24" rx="4" fill="#bc4c00" fill-opacity="0.5"/><text x="216" y="361.5" text-anchor="middle" font-size="11.5" font-weight="400" fill="#1f2328">15.46</text>
@@ -126,7 +126,7 @@
   <rect x="483.5" y="345.5" width="73" height="24" rx="4" fill="#1a7f37" fill-opacity="0.5"/><text x="520" y="361.5" text-anchor="middle" font-size="11.5" font-weight="400" fill="#1f2328">0.053</text>
   <rect x="559.5" y="345.5" width="73" height="24" rx="4" fill="#1a7f37" fill-opacity="0.18"/><text x="596" y="361.5" text-anchor="middle" font-size="11.5" font-weight="400" fill="#1f2328">0.20</text>
   <rect x="635.5" y="345.5" width="73" height="24" rx="4" fill="#bc4c00" fill-opacity="0.16"/><text x="672" y="361.5" text-anchor="middle" font-size="11.5" font-weight="400" fill="#1f2328">2.98</text>
-  <rect x="711.5" y="345.5" width="73" height="24" rx="4" fill="#bc4c00" fill-opacity="0.5"/><text x="748" y="361.5" text-anchor="middle" font-size="11.5" font-weight="400" fill="#1f2328">149.16</text>
+  <rect x="711.5" y="345.5" width="73" height="24" rx="4" fill="#bc4c00" fill-opacity="0.5"/><text x="748" y="361.5" text-anchor="middle" font-size="11.5" font-weight="400" fill="#1f2328">148</text>
   <rect x="787.5" y="345.5" width="73" height="24" rx="4" fill="#bc4c00" fill-opacity="0.5"/><text x="824" y="361.5" text-anchor="middle" font-size="11.5" font-weight="400" fill="#1f2328">42.52</text>
   <rect x="863.5" y="345.5" width="73" height="24" rx="4" fill="#1a7f37" fill-opacity="0.18"/><text x="900" y="361.5" text-anchor="middle" font-size="11.5" font-weight="400" fill="#1f2328">0.27</text>
   <text x="168" y="388.5" text-anchor="end" font-size="12" font-weight="400" fill="#1f2328">Sphinx Search</text>
@@ -159,7 +159,7 @@
   <rect x="483.5" y="426.5" width="73" height="24" rx="4" fill="#1a7f37" fill-opacity="0.5"/><text x="520" y="442.5" text-anchor="middle" font-size="11.5" font-weight="400" fill="#1f2328">0.053</text>
   <rect x="559.5" y="426.5" width="73" height="24" rx="4" fill="#1a7f37" fill-opacity="0.5"/><text x="596" y="442.5" text-anchor="middle" font-size="11.5" font-weight="400" fill="#1f2328">0.031</text>
   <rect x="635.5" y="426.5" width="73" height="24" rx="4" fill="#bc4c00" fill-opacity="0.16"/><text x="672" y="442.5" text-anchor="middle" font-size="11.5" font-weight="400" fill="#1f2328">1.99</text>
-  <rect x="711.5" y="426.5" width="73" height="24" rx="4" fill="#bc4c00" fill-opacity="0.5"/><text x="748" y="442.5" text-anchor="middle" font-size="11.5" font-weight="400" fill="#1f2328">146.38</text>
+  <rect x="711.5" y="426.5" width="73" height="24" rx="4" fill="#bc4c00" fill-opacity="0.5"/><text x="748" y="442.5" text-anchor="middle" font-size="11.5" font-weight="400" fill="#1f2328">148</text>
   <rect x="787.5" y="426.5" width="73" height="24" rx="4" fill="#bc4c00" fill-opacity="0.16"/><text x="824" y="442.5" text-anchor="middle" font-size="11.5" font-weight="400" fill="#1f2328">1.04</text>
   <rect x="863.5" y="426.5" width="73" height="24" rx="4" fill="#1a7f37" fill-opacity="0.18"/><text x="900" y="442.5" text-anchor="middle" font-size="11.5" font-weight="400" fill="#1f2328">0.30</text>
   <text x="168" y="469.5" text-anchor="end" font-size="12" font-weight="400" fill="#1f2328">Typesense</text>
@@ -170,7 +170,7 @@
   <rect x="483.5" y="453.5" width="73" height="24" rx="4" fill="#bc4c00" fill-opacity="0.16"/><text x="520" y="469.5" text-anchor="middle" font-size="11.5" font-weight="400" fill="#1f2328">3.10</text>
   <rect x="559.5" y="453.5" width="73" height="24" rx="4" fill="#bc4c00" fill-opacity="0.16"/><text x="596" y="469.5" text-anchor="middle" font-size="11.5" font-weight="400" fill="#1f2328">1.86</text>
   <rect x="635.5" y="453.5" width="73" height="24" rx="4" fill="#bc4c00" fill-opacity="0.16"/><text x="672" y="469.5" text-anchor="middle" font-size="11.5" font-weight="400" fill="#1f2328">9.28</text>
-  <rect x="711.5" y="453.5" width="73" height="24" rx="4" fill="#bc4c00" fill-opacity="0.16"/><text x="748" y="469.5" text-anchor="middle" font-size="11.5" font-weight="400" fill="#1f2328">7.10</text>
+  <rect x="711.5" y="453.5" width="73" height="24" rx="4" fill="#bc4c00" fill-opacity="0.16"/><text x="748" y="469.5" text-anchor="middle" font-size="11.5" font-weight="400" fill="#1f2328">5.84</text>
   <rect x="787.5" y="453.5" width="73" height="24" rx="4" fill="#bc4c00" fill-opacity="0.16"/><text x="824" y="469.5" text-anchor="middle" font-size="11.5" font-weight="400" fill="#1f2328">8.56</text>
   <rect x="863.5" y="453.5" width="73" height="24" rx="4" fill="#bc4c00" fill-opacity="0.16"/><text x="900" y="469.5" text-anchor="middle" font-size="11.5" font-weight="400" fill="#1f2328">1.32</text>
   <text x="16" y="505" font-size="11" fill="#59636e">SQLite FTS5 also runs in process. The other engines are servers.</text>

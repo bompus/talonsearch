@@ -1,0 +1,800 @@
+{
+  "date": "2026-12-22",
+  "sizes": [
+    {
+      "docs": 200000,
+      "engines": [
+        {
+          "id": "elasticsearch",
+          "runs": 3,
+          "buildSec": 1.677,
+          "indexDiskMB": 74.04,
+          "memoryMB": 17339.3,
+          "ownMemoryMB": 17264,
+          "p50Ms": {
+            "Q1_common": 3.1653,
+            "Q2_stem": 2.7402,
+            "Q3_or": 3.952,
+            "Q4_phrase": 2.6955,
+            "Q5_infix": 1.7377,
+            "Q6_rare": 1.242,
+            "Q7_acl": 1.6479,
+            "Q8_fuzzy": 1.841,
+            "Q9_snippet": 3.3042,
+            "Q10_freshness": 9.4569
+          }
+        },
+        {
+          "id": "manticore_rt",
+          "runs": 3,
+          "buildSec": 8.311,
+          "indexDiskMB": 148.97,
+          "memoryMB": 84,
+          "ownMemoryMB": 44.5,
+          "p50Ms": {
+            "Q1_common": 0.2818,
+            "Q2_stem": 0.3019,
+            "Q3_or": 0.4058,
+            "Q4_phrase": 1.8247,
+            "Q5_infix": 0.1831,
+            "Q6_rare": 0.1812,
+            "Q7_acl": 0.2832,
+            "Q8_fuzzy": null,
+            "Q9_snippet": 1.7831,
+            "Q10_freshness": 0.3709
+          }
+        },
+        {
+          "id": "meilisearch",
+          "runs": 3,
+          "buildSec": 1.922,
+          "indexDiskMB": 353.29,
+          "memoryMB": 222.9,
+          "ownMemoryMB": 187.1,
+          "p50Ms": {
+            "Q1_common": 0.6389,
+            "Q2_stem": 0.5956,
+            "Q3_or": 0.7997,
+            "Q4_phrase": 0.7387,
+            "Q5_infix": null,
+            "Q6_rare": 0.6019,
+            "Q7_acl": 0.9474,
+            "Q8_fuzzy": 1.2484,
+            "Q9_snippet": 2.0193,
+            "Q10_freshness": 50.9365
+          }
+        },
+        {
+          "id": "pg_native",
+          "runs": 3,
+          "buildSec": 7.957,
+          "indexDiskMB": 76.73,
+          "memoryMB": 478.5,
+          "ownMemoryMB": 462.7,
+          "p50Ms": {
+            "Q1_common": 17.5984,
+            "Q2_stem": 35.5921,
+            "Q3_or": 51.1675,
+            "Q4_phrase": 62.1723,
+            "Q5_infix": 0.0536,
+            "Q6_rare": 0.1959,
+            "Q7_acl": 4.8239,
+            "Q8_fuzzy": 148.4765,
+            "Q9_snippet": 43.2334,
+            "Q10_freshness": 0.2416
+          }
+        },
+        {
+          "id": "pg_search",
+          "runs": 3,
+          "buildSec": 1.15,
+          "indexDiskMB": 44.53,
+          "memoryMB": 426.4,
+          "ownMemoryMB": 370.9,
+          "p50Ms": {
+            "Q1_common": 0.7207,
+            "Q2_stem": 0.954,
+            "Q3_or": 0.9404,
+            "Q4_phrase": 1.7623,
+            "Q5_infix": 1.4502,
+            "Q6_rare": 0.2088,
+            "Q7_acl": 1.1032,
+            "Q8_fuzzy": 0.5641,
+            "Q9_snippet": 0.7427,
+            "Q10_freshness": 0.8969
+          }
+        },
+        {
+          "id": "pg_textsearch",
+          "runs": 3,
+          "buildSec": 3.559,
+          "indexDiskMB": 90.08,
+          "memoryMB": 288.2,
+          "ownMemoryMB": 271.9,
+          "p50Ms": {
+            "Q1_common": 0.1839,
+            "Q2_stem": 0.2858,
+            "Q3_or": 0.7841,
+            "Q4_phrase": null,
+            "Q5_infix": 0.0532,
+            "Q6_rare": 0.0312,
+            "Q7_acl": 2.0339,
+            "Q8_fuzzy": 147.5359,
+            "Q9_snippet": 1.0587,
+            "Q10_freshness": 0.2299
+          }
+        },
+        {
+          "id": "pgroonga",
+          "runs": 3,
+          "buildSec": 8.278,
+          "indexDiskMB": 476.67,
+          "memoryMB": 414.5,
+          "ownMemoryMB": 377.3,
+          "p50Ms": {
+            "Q1_common": 18.287,
+            "Q2_stem": 20.9925,
+            "Q3_or": 22.7253,
+            "Q4_phrase": 18.5316,
+            "Q5_infix": 0.6851,
+            "Q6_rare": 0.3299,
+            "Q7_acl": 4.2221,
+            "Q8_fuzzy": null,
+            "Q9_snippet": 118.362,
+            "Q10_freshness": 3.7728
+          }
+        },
+        {
+          "id": "solr",
+          "runs": 3,
+          "buildSec": 3.554,
+          "indexDiskMB": 52.2,
+          "memoryMB": 8829.5,
+          "ownMemoryMB": 8790.9,
+          "p50Ms": {
+            "Q1_common": 0.996,
+            "Q2_stem": 1.6483,
+            "Q3_or": 1.4853,
+            "Q4_phrase": 1.9961,
+            "Q5_infix": 0.3234,
+            "Q6_rare": 0.3275,
+            "Q7_acl": 0.7241,
+            "Q8_fuzzy": 1.256,
+            "Q9_snippet": 2.648,
+            "Q10_freshness": 7.6881
+          }
+        },
+        {
+          "id": "sphinx",
+          "runs": 3,
+          "buildSec": 2.661,
+          "indexDiskMB": 209.53,
+          "memoryMB": 323,
+          "ownMemoryMB": 216.4,
+          "p50Ms": {
+            "Q1_common": 1.5351,
+            "Q2_stem": 2.009,
+            "Q3_or": 11.1148,
+            "Q4_phrase": 17.4952,
+            "Q5_infix": 0.0784,
+            "Q6_rare": 0.0766,
+            "Q7_acl": 2.2879,
+            "Q8_fuzzy": null,
+            "Q9_snippet": 9.0662,
+            "Q10_freshness": 0.1294
+          }
+        },
+        {
+          "id": "sqlite_fts5",
+          "runs": 3,
+          "buildSec": 2.765,
+          "indexDiskMB": 118.71,
+          "memoryMB": 133.1,
+          "ownMemoryMB": 129.5,
+          "p50Ms": {
+            "Q1_common": 5.8681,
+            "Q2_stem": 9.9674,
+            "Q3_or": 12.8598,
+            "Q4_phrase": 8.8184,
+            "Q5_infix": 0.0033,
+            "Q6_rare": 0.1074,
+            "Q7_acl": 7.5328,
+            "Q8_fuzzy": null,
+            "Q9_snippet": 8.2783,
+            "Q10_freshness": 0.17
+          }
+        },
+        {
+          "id": "talonsearch_embedded",
+          "runs": 3,
+          "buildSec": 0.254,
+          "indexDiskMB": 33.87,
+          "memoryMB": 60.2,
+          "ownMemoryMB": 53.7,
+          "p50Ms": {
+            "Q1_common": 0.0012,
+            "Q2_stem": 0.0023,
+            "Q3_or": 0.0121,
+            "Q4_phrase": 0.0154,
+            "Q5_infix": 0.0032,
+            "Q6_rare": 0.001,
+            "Q7_acl": 0.0036,
+            "Q8_fuzzy": 0.004,
+            "Q9_snippet": 0.0282,
+            "Q10_freshness": 0.0102
+          }
+        },
+        {
+          "id": "talonsearch_daemon",
+          "runs": 3,
+          "buildSec": 0.257,
+          "indexDiskMB": 33.87,
+          "memoryMB": 49.6,
+          "ownMemoryMB": 45.7,
+          "p50Ms": {
+            "Q1_common": 0.0088,
+            "Q2_stem": 0.0102,
+            "Q3_or": 0.0232,
+            "Q4_phrase": 0.028,
+            "Q5_infix": 0.0111,
+            "Q6_rare": 0.0086,
+            "Q7_acl": 0.0121,
+            "Q8_fuzzy": 0.0118,
+            "Q9_snippet": 0.0458,
+            "Q10_freshness": 0.0221
+          }
+        },
+        {
+          "id": "typesense",
+          "runs": 3,
+          "buildSec": 14.125,
+          "indexDiskMB": 266.77,
+          "memoryMB": 880.2,
+          "ownMemoryMB": 837.2,
+          "p50Ms": {
+            "Q1_common": 5.7458,
+            "Q2_stem": 7.477,
+            "Q3_or": 33.5734,
+            "Q4_phrase": null,
+            "Q5_infix": 3.5684,
+            "Q6_rare": 2.3209,
+            "Q7_acl": 10.1678,
+            "Q8_fuzzy": 5.839,
+            "Q9_snippet": 9.0658,
+            "Q10_freshness": 0.7747
+          }
+        }
+      ]
+    },
+    {
+      "docs": 1000000,
+      "engines": [
+        {
+          "id": "elasticsearch",
+          "runs": 3,
+          "buildSec": 5.516,
+          "indexDiskMB": 366.26,
+          "memoryMB": 17430.5,
+          "ownMemoryMB": 17287.3,
+          "p50Ms": {
+            "Q1_common": 3.0808,
+            "Q2_stem": 3.2202,
+            "Q3_or": 2.9098,
+            "Q4_phrase": 2.8581,
+            "Q5_infix": 1.7724,
+            "Q6_rare": 1.3435,
+            "Q7_acl": 2.132,
+            "Q8_fuzzy": 2.2336,
+            "Q9_snippet": 3.7084,
+            "Q10_freshness": 9.647
+          }
+        },
+        {
+          "id": "manticore_rt",
+          "runs": 3,
+          "buildSec": 39.478,
+          "indexDiskMB": 743.12,
+          "memoryMB": 171.7,
+          "ownMemoryMB": 54,
+          "p50Ms": {
+            "Q1_common": 0.7219,
+            "Q2_stem": 0.9558,
+            "Q3_or": 1.2278,
+            "Q4_phrase": 7.0544,
+            "Q5_infix": 0.2013,
+            "Q6_rare": 0.1862,
+            "Q7_acl": 0.7542,
+            "Q8_fuzzy": null,
+            "Q9_snippet": 5.0035,
+            "Q10_freshness": 0.3824
+          }
+        },
+        {
+          "id": "meilisearch",
+          "runs": 3,
+          "buildSec": 8.835,
+          "indexDiskMB": 1786.34,
+          "memoryMB": 229.4,
+          "ownMemoryMB": 189.6,
+          "p50Ms": {
+            "Q1_common": 1.6569,
+            "Q2_stem": 1.7451,
+            "Q3_or": 2.6053,
+            "Q4_phrase": 2.2625,
+            "Q5_infix": null,
+            "Q6_rare": 0.8262,
+            "Q7_acl": 1.8243,
+            "Q8_fuzzy": 2.4811,
+            "Q9_snippet": 2.9881,
+            "Q10_freshness": 99.9682
+          }
+        },
+        {
+          "id": "pg_native",
+          "runs": 3,
+          "buildSec": 36.954,
+          "indexDiskMB": 336.66,
+          "memoryMB": 1610.5,
+          "ownMemoryMB": 1594.6,
+          "p50Ms": {
+            "Q1_common": 93.2875,
+            "Q2_stem": 148.7786,
+            "Q3_or": 219.7626,
+            "Q4_phrase": 316.4208,
+            "Q5_infix": 0.3073,
+            "Q6_rare": 1.2538,
+            "Q7_acl": 20.7656,
+            "Q8_fuzzy": 753.6981,
+            "Q9_snippet": 218.4514,
+            "Q10_freshness": 0.3999
+          }
+        },
+        {
+          "id": "pg_search",
+          "runs": 3,
+          "buildSec": 3.955,
+          "indexDiskMB": 208.23,
+          "memoryMB": 699.9,
+          "ownMemoryMB": 643.9,
+          "p50Ms": {
+            "Q1_common": 2.3137,
+            "Q2_stem": 3.0866,
+            "Q3_or": 4.704,
+            "Q4_phrase": 7.2484,
+            "Q5_infix": 3.4087,
+            "Q6_rare": 0.2476,
+            "Q7_acl": 3.5147,
+            "Q8_fuzzy": 1.5745,
+            "Q9_snippet": 1.4959,
+            "Q10_freshness": 0.8923
+          }
+        },
+        {
+          "id": "pg_textsearch",
+          "runs": 3,
+          "buildSec": 13.319,
+          "indexDiskMB": 440.9,
+          "memoryMB": 634.8,
+          "ownMemoryMB": 619,
+          "p50Ms": {
+            "Q1_common": 0.2814,
+            "Q2_stem": 1.411,
+            "Q3_or": 3.3948,
+            "Q4_phrase": null,
+            "Q5_infix": 0.3863,
+            "Q6_rare": 0.0665,
+            "Q7_acl": 3.8315,
+            "Q8_fuzzy": 745.8167,
+            "Q9_snippet": 2.8606,
+            "Q10_freshness": 0.3686
+          }
+        },
+        {
+          "id": "pgroonga",
+          "runs": 3,
+          "buildSec": 39.892,
+          "indexDiskMB": 1412.79,
+          "memoryMB": 919.4,
+          "ownMemoryMB": 849,
+          "p50Ms": {
+            "Q1_common": 77.4213,
+            "Q2_stem": 94.2065,
+            "Q3_or": 108.7241,
+            "Q4_phrase": 86.4797,
+            "Q5_infix": 2.4611,
+            "Q6_rare": 12.6515,
+            "Q7_acl": 20.4726,
+            "Q8_fuzzy": null,
+            "Q9_snippet": 249.1394,
+            "Q10_freshness": 3.654
+          }
+        },
+        {
+          "id": "solr",
+          "runs": 3,
+          "buildSec": 13.532,
+          "indexDiskMB": 336.42,
+          "memoryMB": 8850,
+          "ownMemoryMB": 8790.4,
+          "p50Ms": {
+            "Q1_common": 1.4282,
+            "Q2_stem": 6.4019,
+            "Q3_or": 2.3102,
+            "Q4_phrase": 2.6172,
+            "Q5_infix": 0.4764,
+            "Q6_rare": 0.4198,
+            "Q7_acl": 1.9461,
+            "Q8_fuzzy": 2.5114,
+            "Q9_snippet": 2.8755,
+            "Q10_freshness": 7.3377
+          }
+        },
+        {
+          "id": "sphinx",
+          "runs": 3,
+          "buildSec": 13.343,
+          "indexDiskMB": 1047.07,
+          "memoryMB": 758.1,
+          "ownMemoryMB": 257.3,
+          "p50Ms": {
+            "Q1_common": 6.9233,
+            "Q2_stem": 9.2378,
+            "Q3_or": 53.8295,
+            "Q4_phrase": 81.7642,
+            "Q5_infix": 0.2062,
+            "Q6_rare": 0.1689,
+            "Q7_acl": 10.764,
+            "Q8_fuzzy": null,
+            "Q9_snippet": 42.0497,
+            "Q10_freshness": 0.1656
+          }
+        },
+        {
+          "id": "sqlite_fts5",
+          "runs": 3,
+          "buildSec": 16.01,
+          "indexDiskMB": 593.07,
+          "memoryMB": 583.7,
+          "ownMemoryMB": 579.9,
+          "p50Ms": {
+            "Q1_common": 29.5904,
+            "Q2_stem": 50.504,
+            "Q3_or": 64.9202,
+            "Q4_phrase": 44.5294,
+            "Q5_infix": 0.0034,
+            "Q6_rare": 0.6151,
+            "Q7_acl": 46.2499,
+            "Q8_fuzzy": null,
+            "Q9_snippet": 41.1864,
+            "Q10_freshness": 0.1732
+          }
+        },
+        {
+          "id": "talonsearch_embedded",
+          "runs": 3,
+          "buildSec": 1.265,
+          "indexDiskMB": 169.33,
+          "memoryMB": 56.5,
+          "ownMemoryMB": 48.1,
+          "p50Ms": {
+            "Q1_common": 0.017,
+            "Q2_stem": 0.0195,
+            "Q3_or": 0.0328,
+            "Q4_phrase": 0.0585,
+            "Q5_infix": 0.0312,
+            "Q6_rare": 0.02,
+            "Q7_acl": 0.0262,
+            "Q8_fuzzy": 0.0271,
+            "Q9_snippet": 0.0564,
+            "Q10_freshness": 0.0104
+          }
+        },
+        {
+          "id": "talonsearch_daemon",
+          "runs": 3,
+          "buildSec": 1.232,
+          "indexDiskMB": 169.33,
+          "memoryMB": 83,
+          "ownMemoryMB": 77.1,
+          "p50Ms": {
+            "Q1_common": 0.0324,
+            "Q2_stem": 0.036,
+            "Q3_or": 0.0534,
+            "Q4_phrase": 0.0669,
+            "Q5_infix": 0.042,
+            "Q6_rare": 0.0278,
+            "Q7_acl": 0.0334,
+            "Q8_fuzzy": 0.0351,
+            "Q9_snippet": 0.0651,
+            "Q10_freshness": 0.0203
+          }
+        },
+        {
+          "id": "typesense",
+          "runs": 3,
+          "buildSec": 72.181,
+          "indexDiskMB": 1205.39,
+          "memoryMB": 1553.8,
+          "ownMemoryMB": 1510.9,
+          "p50Ms": {
+            "Q1_common": 20.0352,
+            "Q2_stem": 29.0039,
+            "Q3_or": 146.2408,
+            "Q4_phrase": null,
+            "Q5_infix": 12.5157,
+            "Q6_rare": 2.6352,
+            "Q7_acl": 31.6021,
+            "Q8_fuzzy": 18.3673,
+            "Q9_snippet": 37.8276,
+            "Q10_freshness": 0.774
+          }
+        }
+      ]
+    },
+    {
+      "docs": 10000000,
+      "engines": [
+        {
+          "id": "elasticsearch",
+          "runs": 2,
+          "buildSec": 37.023,
+          "indexDiskMB": 5185.26,
+          "memoryMB": 18145.3,
+          "ownMemoryMB": 17272.6,
+          "p50Ms": {
+            "Q1_common": 3.2918,
+            "Q2_stem": 22.724,
+            "Q3_or": 3.8407,
+            "Q4_phrase": 3.5327,
+            "Q5_infix": 5.1441,
+            "Q6_rare": 1.8718,
+            "Q7_acl": 8.498,
+            "Q8_fuzzy": 2.4737,
+            "Q9_snippet": 4.4196,
+            "Q10_freshness": 10.2773
+          }
+        },
+        {
+          "id": "manticore_rt",
+          "runs": 2,
+          "buildSec": 382.256,
+          "indexDiskMB": 7436.34,
+          "memoryMB": 1200.5,
+          "ownMemoryMB": 207.1,
+          "p50Ms": {
+            "Q1_common": 4.189,
+            "Q2_stem": 6.3339,
+            "Q3_or": 8.7606,
+            "Q4_phrase": 51.5085,
+            "Q5_infix": 0.377,
+            "Q6_rare": 0.2849,
+            "Q7_acl": 7.7623,
+            "Q8_fuzzy": null,
+            "Q9_snippet": 25.8249,
+            "Q10_freshness": 0.4577
+          }
+        },
+        {
+          "id": "meilisearch",
+          "runs": 2,
+          "buildSec": 99.218,
+          "indexDiskMB": 17084.31,
+          "memoryMB": 299.3,
+          "ownMemoryMB": 217.8,
+          "p50Ms": {
+            "Q1_common": 11.7906,
+            "Q2_stem": 8.9085,
+            "Q3_or": 14.3387,
+            "Q4_phrase": 11.8174,
+            "Q5_infix": null,
+            "Q6_rare": 2.0777,
+            "Q7_acl": 7.449,
+            "Q8_fuzzy": 11.5674,
+            "Q9_snippet": 11.4339,
+            "Q10_freshness": 781.4268
+          }
+        },
+        {
+          "id": "pg_native",
+          "runs": 2,
+          "buildSec": 378.496,
+          "indexDiskMB": 3412.1,
+          "memoryMB": 8433,
+          "ownMemoryMB": 8415.9,
+          "p50Ms": {
+            "Q1_common": 1052.6456,
+            "Q2_stem": 1346.0258,
+            "Q3_or": 2019.2573,
+            "Q4_phrase": 3284.4483,
+            "Q5_infix": 4.2447,
+            "Q6_rare": 18.7995,
+            "Q7_acl": 290.5654,
+            "Q8_fuzzy": 3047.0113,
+            "Q9_snippet": 2427.0202,
+            "Q10_freshness": 0.2383
+          }
+        },
+        {
+          "id": "pg_search",
+          "runs": 2,
+          "buildSec": 45.718,
+          "indexDiskMB": 2043.55,
+          "memoryMB": 3632.8,
+          "ownMemoryMB": 3575.8,
+          "p50Ms": {
+            "Q1_common": 13.0327,
+            "Q2_stem": 15.7654,
+            "Q3_or": 15.9685,
+            "Q4_phrase": 35.0487,
+            "Q5_infix": 25.9304,
+            "Q6_rare": 0.6604,
+            "Q7_acl": 18.9854,
+            "Q8_fuzzy": 8.8787,
+            "Q9_snippet": 9.9646,
+            "Q10_freshness": 0.9017
+          }
+        },
+        {
+          "id": "pg_textsearch",
+          "runs": 2,
+          "buildSec": 112.731,
+          "indexDiskMB": 4553.81,
+          "memoryMB": 4498,
+          "ownMemoryMB": 4481,
+          "p50Ms": {
+            "Q1_common": 1.4121,
+            "Q2_stem": 12.493,
+            "Q3_or": 32.9224,
+            "Q4_phrase": null,
+            "Q5_infix": 4.4745,
+            "Q6_rare": 0.6108,
+            "Q7_acl": 17.1467,
+            "Q8_fuzzy": 2981.5268,
+            "Q9_snippet": 7.9811,
+            "Q10_freshness": 0.7898
+          }
+        },
+        {
+          "id": "pgroonga",
+          "runs": 2,
+          "buildSec": 391.856,
+          "indexDiskMB": 13056.64,
+          "memoryMB": 6581.1,
+          "ownMemoryMB": 6267,
+          "p50Ms": {
+            "Q1_common": 742.326,
+            "Q2_stem": 921.7831,
+            "Q3_or": 1062.4086,
+            "Q4_phrase": 852.0658,
+            "Q5_infix": 41.5908,
+            "Q6_rare": 45.128,
+            "Q7_acl": 283.2589,
+            "Q8_fuzzy": null,
+            "Q9_snippet": 2398.8515,
+            "Q10_freshness": 29.8498
+          }
+        },
+        {
+          "id": "solr",
+          "runs": 2,
+          "buildSec": 168.776,
+          "indexDiskMB": 3443.65,
+          "memoryMB": 8908.8,
+          "ownMemoryMB": 8784.3,
+          "p50Ms": {
+            "Q1_common": 1.4454,
+            "Q2_stem": 43.5444,
+            "Q3_or": 5.949,
+            "Q4_phrase": 3.4712,
+            "Q5_infix": 1.0097,
+            "Q6_rare": 0.8327,
+            "Q7_acl": 11.443,
+            "Q8_fuzzy": 5.9901,
+            "Q9_snippet": 3.3556,
+            "Q10_freshness": 9.4735
+          }
+        },
+        {
+          "id": "sphinx",
+          "runs": 2,
+          "buildSec": 136.188,
+          "indexDiskMB": 10465.14,
+          "memoryMB": 5404.9,
+          "ownMemoryMB": 486.9,
+          "p50Ms": {
+            "Q1_common": 75.6874,
+            "Q2_stem": 81.0688,
+            "Q3_or": 438.2595,
+            "Q4_phrase": 688.1169,
+            "Q5_infix": 1.5642,
+            "Q6_rare": 1.5179,
+            "Q7_acl": 108.2097,
+            "Q8_fuzzy": null,
+            "Q9_snippet": 346.08,
+            "Q10_freshness": 0.2502
+          }
+        },
+        {
+          "id": "sqlite_fts5",
+          "runs": 2,
+          "buildSec": 212.859,
+          "indexDiskMB": 5995,
+          "memoryMB": 1108.8,
+          "ownMemoryMB": 1103.5,
+          "p50Ms": {
+            "Q1_common": 315.7944,
+            "Q2_stem": 532.6115,
+            "Q3_or": 691.959,
+            "Q4_phrase": 471.595,
+            "Q5_infix": 0.0037,
+            "Q6_rare": 16.0221,
+            "Q7_acl": 1091.613,
+            "Q8_fuzzy": null,
+            "Q9_snippet": 428.4467,
+            "Q10_freshness": 0.1676
+          }
+        },
+        {
+          "id": "talonsearch_embedded",
+          "runs": 2,
+          "buildSec": 12.548,
+          "indexDiskMB": 1696.62,
+          "memoryMB": 317,
+          "ownMemoryMB": 291.4,
+          "p50Ms": {
+            "Q1_common": 0.0499,
+            "Q2_stem": 0.0633,
+            "Q3_or": 0.1023,
+            "Q4_phrase": 0.1072,
+            "Q5_infix": 0.1336,
+            "Q6_rare": 0.0573,
+            "Q7_acl": 0.0804,
+            "Q8_fuzzy": 0.0913,
+            "Q9_snippet": 0.1303,
+            "Q10_freshness": 0.0131
+          }
+        },
+        {
+          "id": "talonsearch_daemon",
+          "runs": 2,
+          "buildSec": 12.396,
+          "indexDiskMB": 1696.62,
+          "memoryMB": 588.8,
+          "ownMemoryMB": 566.9,
+          "p50Ms": {
+            "Q1_common": 0.0665,
+            "Q2_stem": 0.0755,
+            "Q3_or": 0.1212,
+            "Q4_phrase": 0.1371,
+            "Q5_infix": 0.1537,
+            "Q6_rare": 0.0645,
+            "Q7_acl": 0.1073,
+            "Q8_fuzzy": 0.1195,
+            "Q9_snippet": 0.1502,
+            "Q10_freshness": 0.0272
+          }
+        },
+        {
+          "id": "typesense",
+          "runs": 2,
+          "buildSec": 759.657,
+          "indexDiskMB": 10175.39,
+          "memoryMB": 5705.2,
+          "ownMemoryMB": 5662,
+          "p50Ms": {
+            "Q1_common": 165.6062,
+            "Q2_stem": 236.9265,
+            "Q3_or": 618.7828,
+            "Q4_phrase": null,
+            "Q5_infix": 112.8115,
+            "Q6_rare": 5.3895,
+            "Q7_acl": 308.4647,
+            "Q8_fuzzy": 166.9244,
+            "Q9_snippet": 306.7892,
+            "Q10_freshness": 0.7551
+          }
+        }
+      ]
+    }
+  ]
+}

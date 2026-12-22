@@ -31,18 +31,18 @@ function checkDocsAndCharts() {
   const readme = readFileSync(new URL("../README.md", import.meta.url), "utf8");
   const benchDoc = readFileSync(new URL("../docs/benchmarks.md", import.meta.url), "utf8");
 
-  const expectedDisk = `${Number(latest.diskMB).toFixed(2)} MB`;
+  const expectedDisk = `${Number(latest.diskMB).toFixed(2)} MiB`;
   const expectedBuild = `${Number(latest.buildSec).toFixed(2)} s`;
   const talon = shootout.engines.find(
     (/** @type {{ id: string }} */ e) => e.id === "talonsearch_embedded",
   );
   const tenM = scaling.tiers.find((/** @type {{ docs: number }} */ p) => p.docs === 10_000_000);
   const expected10mBuild = `${Number(tenM.buildSec).toFixed(1)} s`;
-  const expected10mRss = `${Number(tenM.daemonRssMB).toFixed(1)} MB`;
+  const expected10mRss = `${Number(tenM.daemonRssMB).toFixed(1)} MiB`;
   const expected10mDiskGib = `${(Number(tenM.diskMB) / 1024).toFixed(2)} GiB`;
 
   const requiredReadme = [
-    `${Math.round(Number(talon.indexDiskMB))} MB index`,
+    `${Math.round(Number(talon.indexDiskMB))} MiB index`,
     `${Number(talon.buildSec).toFixed(2)} second build`,
     expected10mBuild,
     expected10mRss,

@@ -1,0 +1,214 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 808" width="960" height="808" role="img" aria-labelledby="t d">
+  <title id="t">TalonSearch against 11 search engines on the same 10,000,000 documents</title>
+  <desc id="d">Four bar charts, each sorted best to worst: index size on disk, server memory, build time and common-word search latency. Index size on disk: TalonSearch is number 1. Server memory: TalonSearch is number 2. Time to build the index: TalonSearch is number 1. Search for a common word: TalonSearch is number 1.</desc>
+  <rect width="960" height="808" rx="12" fill="#0d1117"/>
+  <g font-family="ui-sans-serif,system-ui,-apple-system,Segoe UI,sans-serif">
+  <text x="16" y="32" font-size="19" font-weight="700" fill="#e6edf3">Same 10,000,000 documents, 12 engines</text>
+  <text x="16" y="53" font-size="12.5" fill="#9198a1">Each chart is sorted best to worst. Lower is better. × compares with TalonSearch.</text>
+  <rect x="16" y="72" width="455" height="340" rx="10" fill="#161b22" stroke="#30363d"/>
+  <text x="32" y="98" font-size="15" font-weight="700" fill="#e6edf3">Index size on disk ↓</text>
+  <text x="32" y="116" font-size="11.5" fill="#9198a1">from 5.94 GiB of JSON</text>
+  <text x="172" y="146" text-anchor="end" font-size="12" font-weight="700" fill="#e6edf3">TalonSearch</text>
+  <rect x="180" y="136" width="16.7" height="13" rx="3" fill="#3fb950" fill-opacity="1"/>
+  <text x="202.7" y="146.5" font-size="11.5" font-weight="700" fill="#3fb950">1.66 GiB</text>
+  <text x="459" y="146.5" text-anchor="end" font-size="11.5" fill="#9198a1"></text>
+  <text x="172" y="167" text-anchor="end" font-size="12" font-weight="400" fill="#9198a1">ParadeDB pg_search</text>
+  <rect x="180" y="157" width="20.1" height="13" rx="3" fill="#58a6ff" fill-opacity="0.55"/>
+  <text x="206.1" y="167.5" font-size="11.5" font-weight="500" fill="#e6edf3">2.00 GiB</text>
+  <text x="459" y="167.5" text-anchor="end" font-size="11.5" fill="#9198a1">1.2×</text>
+  <text x="172" y="188" text-anchor="end" font-size="12" font-weight="400" fill="#9198a1">PostgreSQL 19 Core</text>
+  <rect x="180" y="178" width="33.6" height="13" rx="3" fill="#58a6ff" fill-opacity="0.55"/>
+  <text x="219.6" y="188.5" font-size="11.5" font-weight="500" fill="#e6edf3">3.33 GiB</text>
+  <text x="459" y="188.5" text-anchor="end" font-size="11.5" fill="#9198a1">2.0×</text>
+  <text x="172" y="209" text-anchor="end" font-size="12" font-weight="400" fill="#9198a1">Apache Solr</text>
+  <rect x="180" y="199" width="33.9" height="13" rx="3" fill="#58a6ff" fill-opacity="0.55"/>
+  <text x="219.9" y="209.5" font-size="11.5" font-weight="500" fill="#e6edf3">3.36 GiB</text>
+  <text x="459" y="209.5" text-anchor="end" font-size="11.5" fill="#9198a1">2.0×</text>
+  <text x="172" y="230" text-anchor="end" font-size="12" font-weight="400" fill="#9198a1">TigerData pg_textsearch</text>
+  <rect x="180" y="220" width="44.8" height="13" rx="3" fill="#58a6ff" fill-opacity="0.55"/>
+  <text x="230.8" y="230.5" font-size="11.5" font-weight="500" fill="#e6edf3">4.45 GiB</text>
+  <text x="459" y="230.5" text-anchor="end" font-size="11.5" fill="#9198a1">2.7×</text>
+  <text x="172" y="251" text-anchor="end" font-size="12" font-weight="400" fill="#9198a1">Elasticsearch</text>
+  <rect x="180" y="241" width="51.0" height="13" rx="3" fill="#58a6ff" fill-opacity="0.55"/>
+  <text x="237.0" y="251.5" font-size="11.5" font-weight="500" fill="#e6edf3">5.06 GiB</text>
+  <text x="459" y="251.5" text-anchor="end" font-size="11.5" fill="#9198a1">3.1×</text>
+  <text x="172" y="272" text-anchor="end" font-size="12" font-weight="400" fill="#9198a1">SQLite FTS5</text>
+  <rect x="180" y="262" width="59.0" height="13" rx="3" fill="#58a6ff" fill-opacity="0.55"/>
+  <text x="245.0" y="272.5" font-size="11.5" font-weight="500" fill="#e6edf3">5.85 GiB</text>
+  <text x="459" y="272.5" text-anchor="end" font-size="11.5" fill="#9198a1">3.5×</text>
+  <text x="172" y="293" text-anchor="end" font-size="12" font-weight="400" fill="#9198a1">Manticore Search RT</text>
+  <rect x="180" y="283" width="73.1" height="13" rx="3" fill="#58a6ff" fill-opacity="0.55"/>
+  <text x="259.1" y="293.5" font-size="11.5" font-weight="500" fill="#e6edf3">7.26 GiB</text>
+  <text x="459" y="293.5" text-anchor="end" font-size="11.5" fill="#9198a1">4.4×</text>
+  <text x="172" y="314" text-anchor="end" font-size="12" font-weight="400" fill="#9198a1">Typesense</text>
+  <rect x="180" y="304" width="100.1" height="13" rx="3" fill="#58a6ff" fill-opacity="0.55"/>
+  <text x="286.1" y="314.5" font-size="11.5" font-weight="500" fill="#e6edf3">9.94 GiB</text>
+  <text x="459" y="314.5" text-anchor="end" font-size="11.5" fill="#9198a1">6.0×</text>
+  <text x="172" y="335" text-anchor="end" font-size="12" font-weight="400" fill="#9198a1">Sphinx Search</text>
+  <rect x="180" y="325" width="102.9" height="13" rx="3" fill="#58a6ff" fill-opacity="0.55"/>
+  <text x="288.9" y="335.5" font-size="11.5" font-weight="500" fill="#e6edf3">10.22 GiB</text>
+  <text x="459" y="335.5" text-anchor="end" font-size="11.5" fill="#9198a1">6.2×</text>
+  <text x="172" y="356" text-anchor="end" font-size="12" font-weight="400" fill="#9198a1">PGroonga</text>
+  <rect x="180" y="346" width="128.4" height="13" rx="3" fill="#58a6ff" fill-opacity="0.55"/>
+  <text x="314.4" y="356.5" font-size="11.5" font-weight="500" fill="#e6edf3">12.75 GiB</text>
+  <text x="459" y="356.5" text-anchor="end" font-size="11.5" fill="#9198a1">7.7×</text>
+  <text x="172" y="377" text-anchor="end" font-size="12" font-weight="400" fill="#9198a1">Meilisearch</text>
+  <rect x="180" y="367" width="168.0" height="13" rx="3" fill="#58a6ff" fill-opacity="0.55"/>
+  <text x="354.0" y="377.5" font-size="11.5" font-weight="500" fill="#e6edf3">16.68 GiB</text>
+  <text x="459" y="377.5" text-anchor="end" font-size="11.5" fill="#9198a1">10×</text>
+  <rect x="489" y="72" width="455" height="340" rx="10" fill="#161b22" stroke="#30363d"/>
+  <text x="505" y="98" font-size="15" font-weight="700" fill="#e6edf3">Server memory ↓</text>
+  <text x="505" y="116" font-size="11.5" fill="#9198a1">after nine kinds of search, on settings for a 32 GB server</text>
+  <text x="645" y="146" text-anchor="end" font-size="12" font-weight="400" fill="#9198a1">Meilisearch</text>
+  <rect x="653" y="136" width="3.0" height="13" rx="3" fill="#58a6ff" fill-opacity="0.55"/>
+  <text x="662.0" y="146.5" font-size="11.5" font-weight="500" fill="#e6edf3">299 MiB</text>
+  <text x="932" y="146.5" text-anchor="end" font-size="11.5" fill="#9198a1">0.51×</text>
+  <text x="645" y="167" text-anchor="end" font-size="12" font-weight="700" fill="#e6edf3">TalonSearch</text>
+  <rect x="653" y="157" width="5.5" height="13" rx="3" fill="#3fb950" fill-opacity="1"/>
+  <text x="664.5" y="167.5" font-size="11.5" font-weight="700" fill="#3fb950">589 MiB</text>
+  <text x="932" y="167.5" text-anchor="end" font-size="11.5" fill="#9198a1"></text>
+  <text x="645" y="188" text-anchor="end" font-size="12" font-weight="400" fill="#9198a1">SQLite FTS5</text>
+  <rect x="653" y="178" width="10.3" height="13" rx="3" fill="#58a6ff" fill-opacity="0.55"/>
+  <text x="669.3" y="188.5" font-size="11.5" font-weight="500" fill="#e6edf3">1.08 GiB</text>
+  <text x="932" y="188.5" text-anchor="end" font-size="11.5" fill="#9198a1">1.9×</text>
+  <text x="645" y="209" text-anchor="end" font-size="12" font-weight="400" fill="#9198a1">Manticore Search RT</text>
+  <rect x="653" y="199" width="11.1" height="13" rx="3" fill="#58a6ff" fill-opacity="0.55"/>
+  <text x="670.1" y="209.5" font-size="11.5" font-weight="500" fill="#e6edf3">1.17 GiB</text>
+  <text x="932" y="209.5" text-anchor="end" font-size="11.5" fill="#9198a1">2.0×</text>
+  <text x="645" y="230" text-anchor="end" font-size="12" font-weight="400" fill="#9198a1">ParadeDB pg_search</text>
+  <rect x="653" y="220" width="33.6" height="13" rx="3" fill="#58a6ff" fill-opacity="0.55"/>
+  <text x="692.6" y="230.5" font-size="11.5" font-weight="500" fill="#e6edf3">3.55 GiB</text>
+  <text x="932" y="230.5" text-anchor="end" font-size="11.5" fill="#9198a1">6.2×</text>
+  <text x="645" y="251" text-anchor="end" font-size="12" font-weight="400" fill="#9198a1">TigerData pg_textsearch</text>
+  <rect x="653" y="241" width="41.6" height="13" rx="3" fill="#58a6ff" fill-opacity="0.55"/>
+  <text x="700.6" y="251.5" font-size="11.5" font-weight="500" fill="#e6edf3">4.39 GiB</text>
+  <text x="932" y="251.5" text-anchor="end" font-size="11.5" fill="#9198a1">7.6×</text>
+  <text x="645" y="272" text-anchor="end" font-size="12" font-weight="400" fill="#9198a1">Sphinx Search</text>
+  <rect x="653" y="262" width="50.0" height="13" rx="3" fill="#58a6ff" fill-opacity="0.55"/>
+  <text x="709.0" y="272.5" font-size="11.5" font-weight="500" fill="#e6edf3">5.28 GiB</text>
+  <text x="932" y="272.5" text-anchor="end" font-size="11.5" fill="#9198a1">9.2×</text>
+  <text x="645" y="293" text-anchor="end" font-size="12" font-weight="400" fill="#9198a1">Typesense</text>
+  <rect x="653" y="283" width="52.8" height="13" rx="3" fill="#58a6ff" fill-opacity="0.55"/>
+  <text x="711.8" y="293.5" font-size="11.5" font-weight="500" fill="#e6edf3">5.57 GiB</text>
+  <text x="932" y="293.5" text-anchor="end" font-size="11.5" fill="#9198a1">9.7×</text>
+  <text x="645" y="314" text-anchor="end" font-size="12" font-weight="400" fill="#9198a1">PGroonga</text>
+  <rect x="653" y="304" width="60.9" height="13" rx="3" fill="#58a6ff" fill-opacity="0.55"/>
+  <text x="719.9" y="314.5" font-size="11.5" font-weight="500" fill="#e6edf3">6.43 GiB</text>
+  <text x="932" y="314.5" text-anchor="end" font-size="11.5" fill="#9198a1">11×</text>
+  <text x="645" y="335" text-anchor="end" font-size="12" font-weight="400" fill="#9198a1">PostgreSQL 19 Core</text>
+  <rect x="653" y="325" width="78.1" height="13" rx="3" fill="#58a6ff" fill-opacity="0.55"/>
+  <text x="737.1" y="335.5" font-size="11.5" font-weight="500" fill="#e6edf3">8.24 GiB</text>
+  <text x="932" y="335.5" text-anchor="end" font-size="11.5" fill="#9198a1">14×</text>
+  <text x="645" y="356" text-anchor="end" font-size="12" font-weight="400" fill="#9198a1">Apache Solr</text>
+  <rect x="653" y="346" width="82.5" height="13" rx="3" fill="#58a6ff" fill-opacity="0.55"/>
+  <text x="741.5" y="356.5" font-size="11.5" font-weight="500" fill="#e6edf3">8.70 GiB</text>
+  <text x="932" y="356.5" text-anchor="end" font-size="11.5" fill="#9198a1">15×</text>
+  <text x="645" y="377" text-anchor="end" font-size="12" font-weight="400" fill="#9198a1">Elasticsearch</text>
+  <rect x="653" y="367" width="168.0" height="13" rx="3" fill="#58a6ff" fill-opacity="0.55"/>
+  <text x="827.0" y="377.5" font-size="11.5" font-weight="500" fill="#e6edf3">17.72 GiB</text>
+  <text x="932" y="377.5" text-anchor="end" font-size="11.5" fill="#9198a1">31×</text>
+  <rect x="16" y="428" width="455" height="340" rx="10" fill="#161b22" stroke="#30363d"/>
+  <text x="32" y="454" font-size="15" font-weight="700" fill="#e6edf3">Time to build the index ↓</text>
+  <text x="32" y="472" font-size="11.5" fill="#9198a1">load and index all documents</text>
+  <text x="172" y="502" text-anchor="end" font-size="12" font-weight="700" fill="#e6edf3">TalonSearch</text>
+  <rect x="180" y="492" width="3.0" height="13" rx="3" fill="#3fb950" fill-opacity="1"/>
+  <text x="189.0" y="502.5" font-size="11.5" font-weight="700" fill="#3fb950">12.40 s</text>
+  <text x="459" y="502.5" text-anchor="end" font-size="11.5" fill="#9198a1"></text>
+  <text x="172" y="523" text-anchor="end" font-size="12" font-weight="400" fill="#9198a1">Elasticsearch</text>
+  <rect x="180" y="513" width="8.2" height="13" rx="3" fill="#58a6ff" fill-opacity="0.55"/>
+  <text x="194.2" y="523.5" font-size="11.5" font-weight="500" fill="#e6edf3">37.02 s</text>
+  <text x="459" y="523.5" text-anchor="end" font-size="11.5" fill="#9198a1">3.0×</text>
+  <text x="172" y="544" text-anchor="end" font-size="12" font-weight="400" fill="#9198a1">ParadeDB pg_search</text>
+  <rect x="180" y="534" width="10.1" height="13" rx="3" fill="#58a6ff" fill-opacity="0.55"/>
+  <text x="196.1" y="544.5" font-size="11.5" font-weight="500" fill="#e6edf3">45.72 s</text>
+  <text x="459" y="544.5" text-anchor="end" font-size="11.5" fill="#9198a1">3.7×</text>
+  <text x="172" y="565" text-anchor="end" font-size="12" font-weight="400" fill="#9198a1">Meilisearch</text>
+  <rect x="180" y="555" width="21.9" height="13" rx="3" fill="#58a6ff" fill-opacity="0.55"/>
+  <text x="207.9" y="565.5" font-size="11.5" font-weight="500" fill="#e6edf3">99.22 s</text>
+  <text x="459" y="565.5" text-anchor="end" font-size="11.5" fill="#9198a1">8.0×</text>
+  <text x="172" y="586" text-anchor="end" font-size="12" font-weight="400" fill="#9198a1">TigerData pg_textsearch</text>
+  <rect x="180" y="576" width="24.9" height="13" rx="3" fill="#58a6ff" fill-opacity="0.55"/>
+  <text x="210.9" y="586.5" font-size="11.5" font-weight="500" fill="#e6edf3">112.73 s</text>
+  <text x="459" y="586.5" text-anchor="end" font-size="11.5" fill="#9198a1">9.1×</text>
+  <text x="172" y="607" text-anchor="end" font-size="12" font-weight="400" fill="#9198a1">Sphinx Search</text>
+  <rect x="180" y="597" width="30.1" height="13" rx="3" fill="#58a6ff" fill-opacity="0.55"/>
+  <text x="216.1" y="607.5" font-size="11.5" font-weight="500" fill="#e6edf3">136.19 s</text>
+  <text x="459" y="607.5" text-anchor="end" font-size="11.5" fill="#9198a1">11×</text>
+  <text x="172" y="628" text-anchor="end" font-size="12" font-weight="400" fill="#9198a1">Apache Solr</text>
+  <rect x="180" y="618" width="37.3" height="13" rx="3" fill="#58a6ff" fill-opacity="0.55"/>
+  <text x="223.3" y="628.5" font-size="11.5" font-weight="500" fill="#e6edf3">168.78 s</text>
+  <text x="459" y="628.5" text-anchor="end" font-size="11.5" fill="#9198a1">14×</text>
+  <text x="172" y="649" text-anchor="end" font-size="12" font-weight="400" fill="#9198a1">SQLite FTS5</text>
+  <rect x="180" y="639" width="47.1" height="13" rx="3" fill="#58a6ff" fill-opacity="0.55"/>
+  <text x="233.1" y="649.5" font-size="11.5" font-weight="500" fill="#e6edf3">212.86 s</text>
+  <text x="459" y="649.5" text-anchor="end" font-size="11.5" fill="#9198a1">17×</text>
+  <text x="172" y="670" text-anchor="end" font-size="12" font-weight="400" fill="#9198a1">PostgreSQL 19 Core</text>
+  <rect x="180" y="660" width="83.7" height="13" rx="3" fill="#58a6ff" fill-opacity="0.55"/>
+  <text x="269.7" y="670.5" font-size="11.5" font-weight="500" fill="#e6edf3">378.50 s</text>
+  <text x="459" y="670.5" text-anchor="end" font-size="11.5" fill="#9198a1">31×</text>
+  <text x="172" y="691" text-anchor="end" font-size="12" font-weight="400" fill="#9198a1">Manticore Search RT</text>
+  <rect x="180" y="681" width="84.5" height="13" rx="3" fill="#58a6ff" fill-opacity="0.55"/>
+  <text x="270.5" y="691.5" font-size="11.5" font-weight="500" fill="#e6edf3">382.26 s</text>
+  <text x="459" y="691.5" text-anchor="end" font-size="11.5" fill="#9198a1">31×</text>
+  <text x="172" y="712" text-anchor="end" font-size="12" font-weight="400" fill="#9198a1">PGroonga</text>
+  <rect x="180" y="702" width="86.7" height="13" rx="3" fill="#58a6ff" fill-opacity="0.55"/>
+  <text x="272.7" y="712.5" font-size="11.5" font-weight="500" fill="#e6edf3">391.86 s</text>
+  <text x="459" y="712.5" text-anchor="end" font-size="11.5" fill="#9198a1">32×</text>
+  <text x="172" y="733" text-anchor="end" font-size="12" font-weight="400" fill="#9198a1">Typesense</text>
+  <rect x="180" y="723" width="168.0" height="13" rx="3" fill="#58a6ff" fill-opacity="0.55"/>
+  <text x="354.0" y="733.5" font-size="11.5" font-weight="500" fill="#e6edf3">759.66 s</text>
+  <text x="459" y="733.5" text-anchor="end" font-size="11.5" fill="#9198a1">61×</text>
+  <rect x="489" y="428" width="455" height="340" rx="10" fill="#161b22" stroke="#30363d"/>
+  <text x="505" y="454" font-size="15" font-weight="700" fill="#e6edf3">Search for a common word ↓</text>
+  <text x="505" y="472" font-size="11.5" fill="#9198a1">median time to an answer</text>
+  <text x="645" y="502" text-anchor="end" font-size="12" font-weight="700" fill="#e6edf3">TalonSearch</text>
+  <rect x="653" y="492" width="3.0" height="13" rx="3" fill="#3fb950" fill-opacity="1"/>
+  <text x="662.0" y="502.5" font-size="11.5" font-weight="700" fill="#3fb950">0.067 ms</text>
+  <text x="932" y="502.5" text-anchor="end" font-size="11.5" fill="#9198a1"></text>
+  <text x="645" y="523" text-anchor="end" font-size="12" font-weight="400" fill="#9198a1">TigerData pg_textsearch</text>
+  <rect x="653" y="513" width="3.0" height="13" rx="3" fill="#58a6ff" fill-opacity="0.55"/>
+  <text x="662.0" y="523.5" font-size="11.5" font-weight="500" fill="#e6edf3">1.41 ms</text>
+  <text x="932" y="523.5" text-anchor="end" font-size="11.5" fill="#9198a1">21×</text>
+  <text x="645" y="544" text-anchor="end" font-size="12" font-weight="400" fill="#9198a1">Apache Solr</text>
+  <rect x="653" y="534" width="3.0" height="13" rx="3" fill="#58a6ff" fill-opacity="0.55"/>
+  <text x="662.0" y="544.5" font-size="11.5" font-weight="500" fill="#e6edf3">1.45 ms</text>
+  <text x="932" y="544.5" text-anchor="end" font-size="11.5" fill="#9198a1">22×</text>
+  <text x="645" y="565" text-anchor="end" font-size="12" font-weight="400" fill="#9198a1">Elasticsearch</text>
+  <rect x="653" y="555" width="3.0" height="13" rx="3" fill="#58a6ff" fill-opacity="0.55"/>
+  <text x="662.0" y="565.5" font-size="11.5" font-weight="500" fill="#e6edf3">3.29 ms</text>
+  <text x="932" y="565.5" text-anchor="end" font-size="11.5" fill="#9198a1">50×</text>
+  <text x="645" y="586" text-anchor="end" font-size="12" font-weight="400" fill="#9198a1">Manticore Search RT</text>
+  <rect x="653" y="576" width="3.0" height="13" rx="3" fill="#58a6ff" fill-opacity="0.55"/>
+  <text x="662.0" y="586.5" font-size="11.5" font-weight="500" fill="#e6edf3">4.19 ms</text>
+  <text x="932" y="586.5" text-anchor="end" font-size="11.5" fill="#9198a1">63×</text>
+  <text x="645" y="607" text-anchor="end" font-size="12" font-weight="400" fill="#9198a1">Meilisearch</text>
+  <rect x="653" y="597" width="3.0" height="13" rx="3" fill="#58a6ff" fill-opacity="0.55"/>
+  <text x="662.0" y="607.5" font-size="11.5" font-weight="500" fill="#e6edf3">11.79 ms</text>
+  <text x="932" y="607.5" text-anchor="end" font-size="11.5" fill="#9198a1">177×</text>
+  <text x="645" y="628" text-anchor="end" font-size="12" font-weight="400" fill="#9198a1">ParadeDB pg_search</text>
+  <rect x="653" y="618" width="3.0" height="13" rx="3" fill="#58a6ff" fill-opacity="0.55"/>
+  <text x="662.0" y="628.5" font-size="11.5" font-weight="500" fill="#e6edf3">13.03 ms</text>
+  <text x="932" y="628.5" text-anchor="end" font-size="11.5" fill="#9198a1">196×</text>
+  <text x="645" y="649" text-anchor="end" font-size="12" font-weight="400" fill="#9198a1">Sphinx Search</text>
+  <rect x="653" y="639" width="12.1" height="13" rx="3" fill="#58a6ff" fill-opacity="0.55"/>
+  <text x="671.1" y="649.5" font-size="11.5" font-weight="500" fill="#e6edf3">75.69 ms</text>
+  <text x="932" y="649.5" text-anchor="end" font-size="11.5" fill="#9198a1">1,138×</text>
+  <text x="645" y="670" text-anchor="end" font-size="12" font-weight="400" fill="#9198a1">Typesense</text>
+  <rect x="653" y="660" width="26.4" height="13" rx="3" fill="#58a6ff" fill-opacity="0.55"/>
+  <text x="685.4" y="670.5" font-size="11.5" font-weight="500" fill="#e6edf3">165.61 ms</text>
+  <text x="932" y="670.5" text-anchor="end" font-size="11.5" fill="#9198a1">2,490×</text>
+  <text x="645" y="691" text-anchor="end" font-size="12" font-weight="400" fill="#9198a1">SQLite FTS5</text>
+  <rect x="653" y="681" width="50.4" height="13" rx="3" fill="#58a6ff" fill-opacity="0.55"/>
+  <text x="709.4" y="691.5" font-size="11.5" font-weight="500" fill="#e6edf3">315.79 ms</text>
+  <text x="932" y="691.5" text-anchor="end" font-size="11.5" fill="#9198a1">4,749×</text>
+  <text x="645" y="712" text-anchor="end" font-size="12" font-weight="400" fill="#9198a1">PGroonga</text>
+  <rect x="653" y="702" width="118.5" height="13" rx="3" fill="#58a6ff" fill-opacity="0.55"/>
+  <text x="777.5" y="712.5" font-size="11.5" font-weight="500" fill="#e6edf3">742.33 ms</text>
+  <text x="932" y="712.5" text-anchor="end" font-size="11.5" fill="#9198a1">11,163×</text>
+  <text x="645" y="733" text-anchor="end" font-size="12" font-weight="400" fill="#9198a1">PostgreSQL 19 Core</text>
+  <rect x="653" y="723" width="168.0" height="13" rx="3" fill="#58a6ff" fill-opacity="0.55"/>
+  <text x="827.0" y="733.5" font-size="11.5" font-weight="500" fill="#e6edf3">1,053 ms</text>
+  <text x="932" y="733.5" text-anchor="end" font-size="11.5" fill="#9198a1">15,829×</text>
+  <text x="16" y="794" font-size="11" fill="#9198a1">Medians of 2 isolated runs, measured 2026-12-22. TalonSearch runs as a server over a Unix socket; SQLite FTS5 runs in process.</text>
+  </g>
+</svg>

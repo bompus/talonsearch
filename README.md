@@ -57,14 +57,16 @@ products.search("mugs", { filter: { account_id: 7 }, include_docs: true });
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/scorecard-dark.svg?v=2">
-  <img alt="Four bar charts comparing 12 search engines on the same 200,000 documents: index size on disk, server memory, build time and common-word search latency. TalonSearch is first in all four, with a 33 MB index, 33 MB of memory, a 0.24 second build and a 0.008 ms search." src="docs/scorecard-light.svg?v=2" width="100%">
+  <img alt="Four bar charts comparing 12 search engines on the same 200,000 documents: index size on disk, server memory, build time and common-word search latency. TalonSearch is first in all four, with a 33 MiB index, 33 MiB of memory, a 0.24 second build and a 0.008 ms search." src="docs/scorecard-light.svg?v=2" width="100%">
 </picture>
 
-TalonSearch is fastest on all 10 query types tested, and about 22 times as fast as the next engine on a common word. The closest is substring search in process, where SQLite FTS5 takes 0.0033 ms to return any 20 matches and TalonSearch takes 0.0029 ms to rank and count them all.
+At 200,000 documents, TalonSearch in process is fastest on all 10 query types tested. As a server it is about 22 times as fast as the next engine on a common word. The closest is substring search, where SQLite FTS5 takes 0.0033 ms to return any 20 matches and TalonSearch takes 0.0029 ms to rank and count them all.
 
-At **10,000,000 documents** (6 GB of JSON) TalonSearch builds in **12.2 s**, takes **1.66 GiB** on disk, runs in **252.7 MB** of memory, and answers a common word in 0.069 ms.
+At **10,000,000 documents** (5.9 GiB of JSON) TalonSearch builds in **12.2 s** and takes **1.66 GiB** on disk. A common word takes 0.069 ms in process, or 0.077 ms as a server, which runs in **252.7 MiB** of memory.
 
-Measured on 2026-12-21, with TalonSearch as a server. [The benchmarks page](docs/benchmarks.md) has every query for every engine, [what each engine can do](docs/benchmarks.md#what-each-engine-can-do), the versions and settings used, and how to repeat the runs.
+In a separate run [against the other 11 engines at that size](docs/benchmarks.md#all-12-engines-at-1-and-10-million-documents), it is fastest on 9 of the 10 query types. SQLite FTS5 is faster at substring search, where it returns any 20 matches, unranked. Meilisearch uses less memory: 299 MiB against 589 MiB, read there after more kinds of search.
+
+The chart shows TalonSearch as a server, measured on 2026-12-21. [The benchmarks page](docs/benchmarks.md) has every query for every engine, [what each engine can do](docs/benchmarks.md#what-each-engine-can-do), the versions and settings used, and how to repeat the runs.
 
 ## Quick start
 
