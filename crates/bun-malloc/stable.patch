@@ -1,5 +1,23 @@
+diff --git a/src/malloc/arena.rs b/src/malloc/arena.rs
+index 8aa15227..826bda55 100644
+--- a/src/malloc/arena.rs
++++ b/src/malloc/arena.rs
+@@ -1464,12 +1464,7 @@ pub(crate) fn zeroed(claim: Claim, size: usize, align: usize) -> Option<Claim> {
+         let wanted = (claim.span.start + size).saturating_sub(span.start);
+         // SAFETY: the span is in the claim, which holds no block yet.
+         unsafe {
+-            // A page that `clear` only read faults again when it is written, and that interrupts the other threads.
+-            let absent = os::absent_tail(span.start, span.slices, SLICE);
+-            let (head, tail) = span.split(span.slices - absent);
+-            let is_tail_zero = absent != 0 && may_purge && discard(tail.start, tail.size());
+-            let rest = if is_tail_zero { head } else { span };
+-            os::clear(rest.start, rest.size().min(wanted));
++            os::clear(span.start, span.size().min(wanted));
+         }
+     }
+     Some(Claim {
 diff --git a/src/malloc/lib.rs b/src/malloc/lib.rs
-index 88a0e2c..3114426 100644
+index 88a0e2ce..3114426f 100644
 --- a/src/malloc/lib.rs
 +++ b/src/malloc/lib.rs
 @@ -2,10 +2,8 @@
@@ -16,42 +34,45 @@ index 88a0e2c..3114426 100644
  mod arena;
  #[forbid(unsafe_code)]
 diff --git a/src/malloc/os/mod.rs b/src/malloc/os/mod.rs
-index 76aadbe..bba648a 100644
+index 76aadbe8..d5dc4e03 100644
 --- a/src/malloc/os/mod.rs
 +++ b/src/malloc/os/mod.rs
-@@ -19,6 +19,22 @@ pub(crate) use windows::*;
+@@ -19,29 +19,14 @@ pub(crate) use windows::*;
  /// Until the system needs the memory, and then it holds zeros.
  pub(crate) const PURGE_KEEPS_CONTENTS: bool = cfg!(all(target_os = "macos", not(miri)));
  
-+/// Lets the bytes of a freed block be read. The compiler has to take it that the empty assembly has written them, so
-+/// they are some value, and no longer padding or what was never initialized.
-+///
-+/// # Safety
-+/// The range must be readable and the caller's.
-+#[inline]
-+unsafe fn settle(start: usize) {
-+    // SAFETY: it does nothing.
-+    #[cfg(not(miri))]
-+    unsafe {
-+        core::arch::asm!("/* {} */", in(reg) core::ptr::with_exposed_provenance_mut::<u8>(start), options(nostack, preserves_flags));
-+    }
-+    #[cfg(miri)]
-+    let _ = start;
-+}
-+
- /// Zeroes the range. Linux shows one shared page for all that were only read, so there those are not written.
+-/// Zeroes the range. Linux shows one shared page for all that were only read, so there those are not written.
++/// Zeroes the range. Bun's version reads it first on Linux, to leave pages alone that hold zeros. A freed block can
++/// have bytes that were never initialized, which Rust does not let anyone read, and it saves us nothing.
  ///
  /// # Safety
-@@ -30,6 +46,7 @@ pub(crate) unsafe fn clear(start: usize, size: usize) {
+-/// The range must be writable and the caller's, and `start` a multiple of 8.
++/// The range must be writable and the caller's.
+ pub(crate) unsafe fn clear(start: usize, size: usize) {
+-    use crate::class::UNIT;
+-    use core::ptr::with_exposed_provenance_mut as at;
+-    let (mut from, end) = (start, start + size);
      // SAFETY: caller contract.
-     unsafe {
-         if cfg!(all(target_os = "linux", not(miri))) {
-+            settle(start);
-             let is_zero = |words: &[u64; 32]| words.iter().fold(0, |all, it| all | it) == 0;
-             for unit in (0..size / UNIT).map(|index| start + index * UNIT) {
-                 if at::<u64>(unit).read() == 0
+-    unsafe {
+-        if cfg!(all(target_os = "linux", not(miri))) {
+-            let is_zero = |words: &[u64; 32]| words.iter().fold(0, |all, it| all | it) == 0;
+-            for unit in (0..size / UNIT).map(|index| start + index * UNIT) {
+-                if at::<u64>(unit).read() == 0
+-                    && (*at::<[[u64; 32]; UNIT / 256]>(unit)).iter().all(is_zero)
+-                {
+-                    at::<u8>(from).write_bytes(0, unit - from);
+-                    from = unit + UNIT;
+-                }
+-            }
+-        }
+-        at::<u8>(from).write_bytes(0, end - from);
+-    }
++    unsafe { core::ptr::with_exposed_provenance_mut::<u8>(start).write_bytes(0, size) }
+ }
+ 
+ /// What memory holds after the system took it back.
 diff --git a/src/malloc/os/tls.rs b/src/malloc/os/tls.rs
-index a7c0985..6da5db0 100644
+index a7c0985d..6da5db06 100644
 --- a/src/malloc/os/tls.rs
 +++ b/src/malloc/os/tls.rs
 @@ -65,8 +65,9 @@ cfg_select! {
@@ -67,20 +88,56 @@ index a7c0985..6da5db0 100644
          #[inline(always)]
          pub(crate) fn get() -> &'static Thread {
 diff --git a/src/malloc/os/unix.rs b/src/malloc/os/unix.rs
-index 8d2d9b5..355004c 100644
+index 8d2d9b56..b37a484f 100644
 --- a/src/malloc/os/unix.rs
 +++ b/src/malloc/os/unix.rs
-@@ -538,6 +538,8 @@ pub(crate) unsafe fn absent_tail(start: usize, count: usize, unit: usize) -> usi
-         return 0;
-     }
-     // SAFETY: caller contract.
-+    unsafe { super::settle(start) };
-+    // SAFETY: caller contract.
-     let is_zero = |index: &usize| unsafe { at::<u64>(start + index * unit).read_volatile() == 0 };
-     let before = nanoseconds();
-     let zeros = (0..count).rev().take_while(is_zero).count();
+@@ -527,29 +527,6 @@ pub(crate) fn resident_units(start: usize, count: usize, unit: usize) -> u64 {
+     (0..count).filter(is_resident).map(|index| 1 << index).sum()
+ }
+ 
+-/// How many of `count` units, from the last on, seem to have no pages. Only a hint.
+-/// It times a read of each, to tell a page fault without `mincore`.
+-///
+-/// # Safety
+-/// The range must be whole system pages that are readable and the caller's.
+-pub(crate) unsafe fn absent_tail(start: usize, count: usize, unit: usize) -> usize {
+-    const FASTEST_FAULT_NS: u64 = 200;
+-    if !cfg!(all(target_os = "linux", not(miri))) {
+-        return 0;
+-    }
+-    // SAFETY: caller contract.
+-    let is_zero = |index: &usize| unsafe { at::<u64>(start + index * unit).read_volatile() == 0 };
+-    let before = nanoseconds();
+-    let zeros = (0..count).rev().take_while(is_zero).count();
+-    if zeros == 0 {
+-        return 0;
+-    }
+-    // Some clocks take longer to read than a fault does.
+-    let (after, again) = (nanoseconds(), nanoseconds());
+-    let did_fault = 2 * after > before + again + (zeros as u64 + 2) * FASTEST_FAULT_NS;
+-    if did_fault { zeros } else { 0 }
+-}
+-
+ pub(crate) fn may_have_room_to_commit(_size: usize) -> bool {
+     true
+ }
+diff --git a/src/malloc/os/windows.rs b/src/malloc/os/windows.rs
+index 2511c056..3ac436fc 100644
+--- a/src/malloc/os/windows.rs
++++ b/src/malloc/os/windows.rs
+@@ -328,10 +328,6 @@ pub(crate) fn resident_units(start: usize, count: usize, unit: usize) -> u64 {
+     (0..count).filter(is_resident).map(|index| 1 << index).sum()
+ }
+ 
+-pub(crate) unsafe fn absent_tail(_start: usize, _count: usize, _unit: usize) -> usize {
+-    0
+-}
+-
+ /// Without a larger page file. Where that cannot grow, a commit blocks for a second or two before it is refused.
+ pub(crate) fn may_have_room_to_commit(size: usize) -> bool {
+     let _error = keep_last_error();
 diff --git a/src/malloc/thread.rs b/src/malloc/thread.rs
-index bdb0b14..9657ecc 100644
+index bdb0b148..9657ecc5 100644
 --- a/src/malloc/thread.rs
 +++ b/src/malloc/thread.rs
 @@ -132,8 +132,9 @@ impl Thread {

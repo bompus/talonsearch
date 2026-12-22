@@ -328,10 +328,6 @@ pub(crate) fn resident_units(start: usize, count: usize, unit: usize) -> u64 {
     (0..count).filter(is_resident).map(|index| 1 << index).sum()
 }
 
-pub(crate) unsafe fn absent_tail(_start: usize, _count: usize, _unit: usize) -> usize {
-    0
-}
-
 /// Without a larger page file. Where that cannot grow, a commit blocks for a second or two before it is refused.
 pub(crate) fn may_have_room_to_commit(size: usize) -> bool {
     let _error = keep_last_error();

@@ -527,31 +527,6 @@ pub(crate) fn resident_units(start: usize, count: usize, unit: usize) -> u64 {
     (0..count).filter(is_resident).map(|index| 1 << index).sum()
 }
 
-/// How many of `count` units, from the last on, seem to have no pages. Only a hint.
-/// It times a read of each, to tell a page fault without `mincore`.
-///
-/// # Safety
-/// The range must be whole system pages that are readable and the caller's.
-pub(crate) unsafe fn absent_tail(start: usize, count: usize, unit: usize) -> usize {
-    const FASTEST_FAULT_NS: u64 = 200;
-    if !cfg!(all(target_os = "linux", not(miri))) {
-        return 0;
-    }
-    // SAFETY: caller contract.
-    unsafe { super::settle(start) };
-    // SAFETY: caller contract.
-    let is_zero = |index: &usize| unsafe { at::<u64>(start + index * unit).read_volatile() == 0 };
-    let before = nanoseconds();
-    let zeros = (0..count).rev().take_while(is_zero).count();
-    if zeros == 0 {
-        return 0;
-    }
-    // Some clocks take longer to read than a fault does.
-    let (after, again) = (nanoseconds(), nanoseconds());
-    let did_fault = 2 * after > before + again + (zeros as u64 + 2) * FASTEST_FAULT_NS;
-    if did_fault { zeros } else { 0 }
-}
-
 pub(crate) fn may_have_room_to_commit(_size: usize) -> bool {
     true
 }

@@ -1464,12 +1464,7 @@ pub(crate) fn zeroed(claim: Claim, size: usize, align: usize) -> Option<Claim> {
         let wanted = (claim.span.start + size).saturating_sub(span.start);
         // SAFETY: the span is in the claim, which holds no block yet.
         unsafe {
-            // A page that `clear` only read faults again when it is written, and that interrupts the other threads.
-            let absent = os::absent_tail(span.start, span.slices, SLICE);
-            let (head, tail) = span.split(span.slices - absent);
-            let is_tail_zero = absent != 0 && may_purge && discard(tail.start, tail.size());
-            let rest = if is_tail_zero { head } else { span };
-            os::clear(rest.start, rest.size().min(wanted));
+            os::clear(span.start, span.size().min(wanted));
         }
     }
     Some(Claim {

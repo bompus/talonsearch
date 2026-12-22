@@ -45,7 +45,9 @@ function filesIn(dir: string): Map<string, string> {
 const check = process.argv[2] === "--check";
 const current = fs.readFileSync(path.join(crate, "UPSTREAM"), "utf8").trim();
 const wanted = check ? current : (process.argv[2] ?? "main");
-const tmp = fs.mkdtempSync(path.join(os.homedir(), ".cache/bun-malloc-"));
+const cache = path.join(os.homedir(), ".cache");
+fs.mkdirSync(cache, { recursive: true });
+const tmp = fs.mkdtempSync(path.join(cache, "bun-malloc-"));
 try {
   run(tmp, "git", "init", "-q");
   run(tmp, "git", "remote", "add", "origin", "https://github.com/oven-sh/bun.git");

@@ -20,4 +20,9 @@ fi
 "$CARGO_BIN" fmt -- --check
 "$CARGO_BIN" clippy --workspace --all-targets --locked -- -D warnings
 "$CARGO_BIN" test --workspace --locked
-"$CARGO_BIN" test --locked --manifest-path crates/bun-malloc/Cargo.toml --target-dir target/bun-malloc
+# Elsewhere the servers use the system's allocator.
+case "$(uname -m)" in
+  x86_64 | amd64 | aarch64 | arm64)
+    "$CARGO_BIN" test --locked --manifest-path crates/bun-malloc/Cargo.toml --target-dir target/bun-malloc
+    ;;
+esac

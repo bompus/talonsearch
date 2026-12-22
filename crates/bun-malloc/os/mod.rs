@@ -19,46 +19,14 @@ pub(crate) use windows::*;
 /// Until the system needs the memory, and then it holds zeros.
 pub(crate) const PURGE_KEEPS_CONTENTS: bool = cfg!(all(target_os = "macos", not(miri)));
 
-/// Lets the bytes of a freed block be read. The compiler has to take it that the empty assembly has written them, so
-/// they are some value, and no longer padding or what was never initialized.
+/// Zeroes the range. Bun's version reads it first on Linux, to leave pages alone that hold zeros. A freed block can
+/// have bytes that were never initialized, which Rust does not let anyone read, and it saves us nothing.
 ///
 /// # Safety
-/// The range must be readable and the caller's.
-#[inline]
-unsafe fn settle(start: usize) {
-    // SAFETY: it does nothing.
-    #[cfg(not(miri))]
-    unsafe {
-        core::arch::asm!("/* {} */", in(reg) core::ptr::with_exposed_provenance_mut::<u8>(start), options(nostack, preserves_flags));
-    }
-    #[cfg(miri)]
-    let _ = start;
-}
-
-/// Zeroes the range. Linux shows one shared page for all that were only read, so there those are not written.
-///
-/// # Safety
-/// The range must be writable and the caller's, and `start` a multiple of 8.
+/// The range must be writable and the caller's.
 pub(crate) unsafe fn clear(start: usize, size: usize) {
-    use crate::class::UNIT;
-    use core::ptr::with_exposed_provenance_mut as at;
-    let (mut from, end) = (start, start + size);
     // SAFETY: caller contract.
-    unsafe {
-        if cfg!(all(target_os = "linux", not(miri))) {
-            settle(start);
-            let is_zero = |words: &[u64; 32]| words.iter().fold(0, |all, it| all | it) == 0;
-            for unit in (0..size / UNIT).map(|index| start + index * UNIT) {
-                if at::<u64>(unit).read() == 0
-                    && (*at::<[[u64; 32]; UNIT / 256]>(unit)).iter().all(is_zero)
-                {
-                    at::<u8>(from).write_bytes(0, unit - from);
-                    from = unit + UNIT;
-                }
-            }
-        }
-        at::<u8>(from).write_bytes(0, end - from);
-    }
+    unsafe { core::ptr::with_exposed_provenance_mut::<u8>(start).write_bytes(0, size) }
 }
 
 /// What memory holds after the system took it back.
