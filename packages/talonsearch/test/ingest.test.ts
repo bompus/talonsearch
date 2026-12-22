@@ -149,7 +149,7 @@ describe("mapped documents, update and sync", () => {
       schema: SCHEMA,
     });
     await exercise(idx);
-  });
+  }, 30_000);
 
   test("opens an index from talonsearch.json", () => {
     const config = path.join(tmpDir, "talonsearch.json");

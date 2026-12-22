@@ -977,14 +977,8 @@ fn run_replication_session(
 
     conn.register_slave(cfg.server_id)?;
     conn.send_binlog_dump(cfg.server_id, &start_file, start_pos)?;
-    on_stream();
-
-    if cfg.print_ready && !*printed_ready {
-        println!("READY");
-        let _ = io::stdout().flush();
-        *printed_ready = true;
-    }
-
+    // The server answers with an event at once, even when idle, or with the reason it refuses.
+    let mut accepted = false;
     let mut last_compacted_commit = processor.stats.commits;
     loop {
         if let Some(max_c) = cfg.max_commits {
@@ -1000,6 +994,15 @@ fn run_replication_session(
         }
         match pkt[0] {
             0x00 => {
+                if !accepted {
+                    accepted = true;
+                    on_stream();
+                    if cfg.print_ready && !*printed_ready {
+                        println!("READY");
+                        let _ = io::stdout().flush();
+                        *printed_ready = true;
+                    }
+                }
                 processor.apply_raw_event(&pkt[1..])?;
                 if let Some(every) = cfg.compact_every {
                     if every > 0

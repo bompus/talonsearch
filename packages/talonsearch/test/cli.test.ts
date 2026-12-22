@@ -432,6 +432,8 @@ function databaseSuite(label: string, start: (dir: string) => Promise<Sql>, stop
         await startServe();
         await until("the purged row", async () => (await products.getDoc(uuid(6))) !== null);
         expect(log).toContain("deleted the binlog");
+        // It follows once, after the server accepts, and not when the server refuses.
+        expect(log.split("following changes").length).toBe(2);
         db.exec(`UPDATE products SET price = 3 WHERE id = '${uuid(6)}'`);
         await until(
           "a later change",
