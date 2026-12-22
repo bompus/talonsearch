@@ -10,7 +10,7 @@ use crate::doc::DocInput;
 use crate::memtable::L0Memtable;
 use crate::segment::{
     build_segment_from_docs_with_fallback_dict, compact_segments_into_waves, remove_segment_dir,
-    MmapSegment, SegmentMeta, SegmentTombstones, COMPACT_WAVE_MAX_DOCS,
+    reserve_segment, MmapSegment, SegmentMeta, SegmentTombstones, COMPACT_WAVE_MAX_DOCS,
 };
 use crate::{
     default_threads, sync_dir, write_tombstone_file, EngineCore, EngineSnapshot, ManifestSegment,
@@ -83,10 +83,10 @@ enum Job {
     Merge,
 }
 
-/// Segments built but not yet published. Their directories are deleted unless they are kept.
-struct Built {
+/// Segments not yet published. Their directories are deleted unless they are kept.
+pub(crate) struct Built {
     root: PathBuf,
-    segments: Vec<(String, Arc<MmapSegment>)>,
+    pub(crate) segments: Vec<(String, Arc<MmapSegment>)>,
     names: Vec<String>,
     keep: bool,
 }
@@ -94,11 +94,21 @@ struct Built {
 impl Built {
     fn open(root: &std::path::Path, names: Vec<String>) -> io::Result<Self> {
         let mut built = Self { root: root.to_path_buf(), segments: Vec::new(), names, keep: false };
-        for name in &built.names {
-            let seg = Arc::new(MmapSegment::open(&root.join(name))?);
-            built.segments.push((name.clone(), seg));
-        }
+        built.open_segments()?;
         Ok(built)
+    }
+
+    fn open_segments(&mut self) -> io::Result<()> {
+        for name in &self.names {
+            let seg = Arc::new(MmapSegment::open(&self.root.join(name))?);
+            self.segments.push((name.clone(), seg));
+        }
+        Ok(())
+    }
+
+    /// Call once a manifest names the segments.
+    pub(crate) const fn keep(&mut self) {
+        self.keep = true;
     }
 }
 
@@ -106,7 +116,7 @@ impl Drop for Built {
     fn drop(&mut self) {
         if !self.keep {
             for name in &self.names {
-                let _ = fs::remove_dir_all(self.root.join(name));
+                remove_segment_dir(&self.root.join(name));
             }
         }
     }
@@ -203,7 +213,26 @@ fn merge_candidates(cur: &EngineSnapshot, flushed: usize) -> Vec<usize> {
     picked
 }
 
+#[cfg(test)]
+pub(crate) type Hook = Arc<dyn Fn(&EngineCore, &str, u64) + Send + Sync>;
+
 impl EngineCore {
+    /// Lets a test copy the index as a crash here would leave it, or write to it. `cur` is the
+    /// snapshot whose WAL is in place, or `None` when that WAL has just been replaced.
+    #[cfg_attr(not(test), expect(clippy::unused_self, reason = "only tests use it"))]
+    #[inline]
+    pub(crate) fn crash_point(&self, at: &str, cur: Option<&EngineSnapshot>) {
+        #[cfg(test)]
+        {
+            let hook = self.crash_test.lock().clone();
+            if let Some(f) = hook {
+                f(self, at, cur.map_or(u64::MAX, |s| s.l0.synced_bytes()));
+            }
+        }
+        #[cfg(not(test))]
+        let _ = (at, cur);
+    }
+
     /// Moves the documents in memory into a new segment. Writes made meanwhile stay in memory.
     pub fn flush_l0(&self, num_threads: usize) -> io::Result<Option<SegmentMeta>> {
         self.ensure_writable()?;
@@ -220,8 +249,9 @@ impl EngineCore {
         }
         let built = self.build_flushed(&start, &docs, num_threads)?;
         drop(docs);
+        self.crash_point("unlocked", None);
         let mut tail = self.open_tail(&start, source, NEXT_WAL[0])?;
-        // Each pass is shorter than the one before unless writes outrun it.
+        // Leaves the syncs under the write lock little to wait for. Each pass is shorter than the one before unless writes outrun it.
         for _ in 0..8 {
             let cur = self.snap.load_full();
             if !Arc::ptr_eq(&cur.l0, &start.l0)
@@ -231,6 +261,7 @@ impl EngineCore {
             }
             self.extend_tail(&mut tail, cur.wal_offset, &start)?;
             tail.l0.sync_wal()?;
+            start.l0.sync_wal()?;
         }
         let w = self.write_lock.lock();
         let cur = self.snap.load_full();
@@ -276,16 +307,34 @@ impl EngineCore {
         if docs.is_empty() {
             return Built::open(&self.root_dir, Vec::new());
         }
-        let name = self.next_segment_name();
-        let dict = self.newest_docstore_dict_path(start);
+        self.build_segment(start, docs, threads)
+    }
+
+    /// Builds one segment from `docs`, which nothing refers to yet.
+    pub(crate) fn build_segment(
+        &self,
+        cur: &EngineSnapshot,
+        docs: &[DocInput],
+        threads: usize,
+    ) -> io::Result<Built> {
+        let name = reserve_segment(&self.root_dir, &self.maintenance.next_seg_id)?;
+        let dir = self.root_dir.join(&name);
+        let mut built = Built {
+            root: self.root_dir.clone(),
+            segments: Vec::new(),
+            names: vec![name],
+            keep: false,
+        };
+        let dict = self.newest_docstore_dict_path(cur);
         build_segment_from_docs_with_fallback_dict(
             docs,
-            &self.root_dir.join(&name),
+            &dir,
             &self.schema,
             threads,
             dict.as_deref(),
         )?;
-        Built::open(&self.root_dir, vec![name])
+        built.open_segments()?;
+        Ok(built)
     }
 
     fn open_wal(&self) -> io::Result<File> {
@@ -299,10 +348,9 @@ impl EngineCore {
         let (l0, _, _) = L0Memtable::open_with_mode(
             Some(&path),
             true,
+            u64::MAX,
             &self.schema,
-            start.meta.avgdl_title,
-            start.meta.avgdl_code,
-            start.meta.avgdl_body,
+            start.meta.avgdl(),
         )?;
         Ok(Tail { l0, path, source, copied: start.wal_offset, len: 0, ids: Vec::new() })
     }
@@ -314,12 +362,7 @@ impl EngineCore {
         let mut raw = vec![0u8; (upto - tail.copied) as usize];
         tail.source.seek(SeekFrom::Start(tail.copied))?;
         tail.source.read_exact(&mut raw)?;
-        let m = &start.meta;
-        let (len, ids) = tail.l0.append_frames(
-            &raw,
-            &self.schema,
-            [m.avgdl_title, m.avgdl_code, m.avgdl_body],
-        )?;
+        let (len, ids) = tail.l0.append_frames(&raw, &self.schema, start.meta.avgdl())?;
         tail.copied = upto;
         tail.len = len;
         tail.ids.extend(ids);
@@ -334,6 +377,9 @@ impl EngineCore {
     ) -> io::Result<Option<SegmentMeta>> {
         // The next WAL replaces one that may already be on disk, so it must be there first.
         tail.l0.sync_wal()?;
+        // Until then a crash brings back this one. It must hold every replacement of a copy that
+        // the new manifest hides.
+        cur.l0.sync_wal()?;
         let next_gen = cur.generation + 1;
         let mut next = NextSegments::with_capacity(cur.segments.len() + 1);
         let first = built.segments.first().map(|(_, seg)| seg.meta.clone());
@@ -358,8 +404,7 @@ impl EngineCore {
             let ts = ts.with_added(&dead).unwrap_or(ts);
             next.push(name.clone(), None, Arc::clone(seg), ts);
         }
-        built.keep = true;
-        self.commit_generation_locked(cur, next, Some(tail))?;
+        self.commit_generation_locked(cur, next, &mut built, Some(tail))?;
         Ok(first)
     }
 
@@ -388,6 +433,7 @@ impl EngineCore {
         )?;
         let mut built = Built::open(&self.root_dir, names)?;
 
+        self.crash_point("unlocked", None);
         // The sources can hold the only copy on disk of a document whose replacement is still in an
         // unsynced WAL, so the WAL must be there before they go. The first call leaves the second,
         // under the lock, little to wait for.
@@ -454,8 +500,7 @@ impl EngineCore {
                 );
             }
         }
-        built.keep = true;
-        self.commit_generation_locked(&cur, next, None)?;
+        self.commit_generation_locked(&cur, next, &mut built, None)?;
         Ok(())
     }
 
@@ -485,10 +530,6 @@ impl EngineCore {
             self.merge(&cur, &all, num_threads)?;
         }
         Ok(self.snap.load().meta.clone())
-    }
-
-    pub(crate) fn next_segment_name(&self) -> String {
-        format!("seg_{}", self.maintenance.next_seg_id.fetch_add(1, Ordering::Relaxed))
     }
 
     /// Starts a flush in the background once enough is in memory.
@@ -656,16 +697,61 @@ impl EngineCore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::shm::ShmWriter;
     use crate::{IndexSchema, TalonEngine};
+    use std::io::Write;
+    use std::path::Path;
+
+    struct Dir(PathBuf);
+
+    impl Drop for Dir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn doc(id: u64, year: u32) -> DocInput {
+        DocInput { id, year, title: "q".into(), ..DocInput::default() }
+    }
+
+    /// An index whose document 1 is in a segment.
+    fn setup(name: &str) -> (TalonEngine, Dir) {
+        let dir = std::env::temp_dir().join(format!("talon_unit_{name}_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let eng = TalonEngine::create_empty(&dir, IndexSchema::default()).unwrap();
+        eng.ingest_segment_from_docs(&[doc(1, 1)], 1).unwrap();
+        (eng, Dir(dir))
+    }
+
+    fn year(eng: &TalonEngine, id: u64) -> Option<u32> {
+        eng.get_doc(id).map(|d| d.year)
+    }
+
+    fn segment_dirs(dir: &Path) -> usize {
+        fs::read_dir(dir)
+            .unwrap()
+            .filter(|f| f.as_ref().unwrap().file_name().to_string_lossy().starts_with("seg_"))
+            .count()
+    }
+
+    /// Flushes, with document 1 replaced meanwhile, and fails between the manifest and the WAL.
+    fn fail_after_manifest(eng: &TalonEngine) {
+        eng.upsert_live(doc(2, 1)).unwrap();
+        eng.sync_wal().unwrap();
+        let start = eng.snap.load_full();
+        let built = eng.build_flushed(&start, &start.l0.snapshot_live_docs(), 1).unwrap();
+        let mut tail = eng.open_tail(&start, eng.open_wal().unwrap(), NEXT_WAL[0]).unwrap();
+        eng.upsert_live(doc(1, 2)).unwrap();
+        let cur = eng.snap.load_full();
+        eng.extend_tail(&mut tail, cur.wal_offset, &start).unwrap();
+        tail.path = eng.root_dir.join("missing");
+        assert!(eng.publish_flushed_locked(&cur, built, tail).is_err());
+    }
 
     /// A merge drops the old copy of a replaced document, so the new one must be on disk by then.
     #[test]
     fn a_merge_puts_newer_copies_on_disk_before_it_drops_older_ones() {
-        let dir = std::env::temp_dir().join(format!("talon_merge_sync_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        let eng = TalonEngine::create_empty(&dir, IndexSchema::default()).unwrap();
-        let doc = |id, year| DocInput { id, year, title: "q".into(), ..DocInput::default() };
-        eng.ingest_segment_from_docs(&[doc(1, 1)], 1).unwrap();
+        let (eng, _dir) = setup("merge_sync");
         eng.ingest_segment_from_docs(&[doc(2, 1)], 1).unwrap();
         for replaced_before in [true, false] {
             let start = eng.snap.load_full();
@@ -676,7 +762,259 @@ mod tests {
             eng.merge(&start, &all, 1).unwrap();
             assert!(eng.snap.load().l0.is_synced());
         }
+    }
+
+    #[test]
+    fn a_flush_puts_newer_copies_on_disk_before_it_hides_older_ones() {
+        let (eng, dir) = setup("flush_sync");
+        fail_after_manifest(&eng);
+        assert!(eng.snap.load().l0.is_synced());
         drop(eng);
-        fs::remove_dir_all(&dir).unwrap();
+        let eng = TalonEngine::open(&dir.0).unwrap();
+        assert_eq!((year(&eng, 1), year(&eng, 2)), (Some(2), Some(1)));
+    }
+
+    /// Two manifests of one generation would let a reader pair the first with the second's WAL.
+    #[test]
+    fn a_half_published_flush_stops_writes_until_the_index_is_reopened() {
+        let (eng, dir) = setup("half");
+        let live = TalonEngine::open_read_only_live(&dir.0).unwrap();
+        fail_after_manifest(&eng);
+        let manifest = fs::read(dir.0.join("manifest.json")).unwrap();
+        assert!(eng.upsert_live(doc(3, 1)).unwrap_err().to_string().contains("reopen"));
+        assert!(eng.flush_l0(1).is_err());
+        assert!(eng.compact(1).is_err());
+        assert_eq!(fs::read(dir.0.join("manifest.json")).unwrap(), manifest);
+        assert_eq!(year(&eng, 1), Some(2));
+        assert_eq!(year(&live, 1), Some(2));
+        drop(eng);
+        let eng = TalonEngine::open(&dir.0).unwrap();
+        eng.upsert_live(doc(1, 3)).unwrap();
+        assert_eq!((year(&eng, 1), year(&live, 1)), (Some(3), Some(3)));
+    }
+
+    #[test]
+    fn a_reader_reloads_when_the_log_it_follows_was_replaced() {
+        let (eng, dir) = setup("same_generation");
+        let live = TalonEngine::open_read_only_live(&dir.0).unwrap();
+        eng.upsert_live(doc(1, 2)).unwrap();
+        let published = eng.snap.load_full();
+        eng.flush_l0(1).unwrap();
+        drop(eng);
+        // The writer stopped after replacing the WAL and before publishing the new generation.
+        let _shm = ShmWriter::open_or_create(
+            &dir.0.join("state.shm"),
+            published.generation,
+            published.wal_offset,
+        )
+        .unwrap();
+        assert_eq!(year(&live, 1), Some(2));
+    }
+
+    #[test]
+    fn a_reader_ignores_bytes_the_writer_has_not_published() {
+        let (eng, dir) = setup("unpublished");
+        let (other, other_dir) = setup("unpublished_frame");
+        other.upsert_live(doc(1, 2)).unwrap();
+        let frame = fs::read(other_dir.0.join(WAL)).unwrap();
+        let live = TalonEngine::open_read_only_live(&dir.0).unwrap();
+        eng.upsert_live(doc(2, 1)).unwrap();
+        // One whole frame of a batch whose next frame is about to fail.
+        let mut wal = File::options().append(true).open(dir.0.join(WAL)).unwrap();
+        wal.write_all(&frame).unwrap();
+        let opened_now = TalonEngine::open_read_only_live(&dir.0).unwrap();
+        for reader in [&live, &opened_now] {
+            assert_eq!((year(reader, 1), year(reader, 2)), (Some(1), Some(1)));
+        }
+        wal.set_len(eng.snap.load().wal_offset).unwrap();
+        eng.upsert_live(doc(1, 3)).unwrap();
+        for reader in [&live, &opened_now] {
+            assert_eq!(year(reader, 1), Some(3));
+        }
+    }
+
+    #[test]
+    fn segments_never_use_or_delete_a_directory_that_is_not_theirs() {
+        let (eng, dir) = setup("foreign");
+        eng.ingest_segment_from_docs(&[doc(2, 1)], 1).unwrap();
+        let next = eng.maintenance.next_seg_id.load(Ordering::Relaxed);
+        let notes: Vec<PathBuf> =
+            (next..next + 3).map(|n| dir.0.join(format!("seg_{n}/notes.txt"))).collect();
+        for f in &notes {
+            fs::create_dir(f.parent().unwrap()).unwrap();
+            fs::write(f, "mine").unwrap();
+        }
+        eng.ingest_segment_from_docs(&[doc(3, 1)], 1).unwrap();
+        eng.compact(1).unwrap();
+        drop(eng);
+        let eng = TalonEngine::open(&dir.0).unwrap();
+        assert_eq!(eng.meta().doc_count, 3);
+        assert!(notes.iter().all(|f| f.exists()));
+        assert_eq!(segment_dirs(&dir.0), notes.len() + 1);
+    }
+
+    #[test]
+    fn failed_flushes_leave_no_segments_behind() {
+        let (eng, dir) = setup("leak");
+        eng.upsert_live(doc(2, 1)).unwrap();
+        let blocker = dir.0.join("manifest.json.tmp");
+        fs::create_dir(&blocker).unwrap();
+        for _ in 0..3 {
+            assert!(eng.flush_l0(1).is_err());
+        }
+        assert!(eng.ingest_segment_from_docs(&[doc(3, 1)], 1).is_err());
+        assert_eq!(segment_dirs(&dir.0), 1);
+        fs::remove_dir(&blocker).unwrap();
+        eng.flush_l0(1).unwrap();
+        assert_eq!(year(&eng, 2), Some(1));
+    }
+
+    #[test]
+    fn bulk_writes_wait_for_overdue_merges() {
+        let (eng, _dir) = setup("bulk");
+        for id in 2..=40 {
+            eng.ingest_segment_from_docs(&[doc(id, 1)], 1).unwrap();
+        }
+        assert!(merge_candidates(&eng.snap.load(), 1).len() <= MAX_DUE_SEGMENTS);
+        assert_eq!(eng.meta().doc_count, 40);
+    }
+
+    /// What each document may look like after a power cut: its state when it was last known to be
+    /// on disk, and every state since. The last one is the current state.
+    type States = std::collections::BTreeMap<u64, Vec<Option<u32>>>;
+
+    struct Copy {
+        dir: Dir,
+        at: String,
+        power_cut: bool,
+        want: States,
+    }
+
+    fn write_some(eng: &EngineCore, states: &Mutex<States>, rng: &mut u64, version: &mut u32) {
+        let mut next = |n: u64| {
+            *rng = rng.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            (*rng >> 33) % n
+        };
+        *version += 1;
+        let ids: Vec<u64> = (0..=next(3)).map(|_| next(12)).collect();
+        let delete = next(4) == 0;
+        if delete {
+            eng.delete_batch_live(&ids).unwrap();
+        } else {
+            eng.upsert_batch_live(ids.iter().map(|&id| doc(id, *version)).collect()).unwrap();
+        }
+        for id in ids {
+            let now = (!delete).then_some(*version);
+            states.lock().entry(id).or_insert_with(|| vec![None]).push(now);
+        }
+    }
+
+    /// Copies the index at every step of every flush, merge and bulk write, as a stopped program
+    /// and as a power cut would leave it, then opens each copy.
+    #[test]
+    fn a_crash_at_any_step_loses_no_document() {
+        let mut copies_checked = 0;
+        for seed in 1..=12u64 {
+            let (eng, dir) = setup(&format!("steps_{seed}"));
+            let states = Arc::new(Mutex::new(States::from([(1, vec![Some(1)])])));
+            let copies: Arc<Mutex<Vec<Copy>>> = Arc::default();
+            let rng = Arc::new(Mutex::new((seed, 1u32)));
+            // Off during a bulk write, whose place among the other writes is only known at its end.
+            let write_meanwhile = Arc::new(AtomicBool::new(true));
+            let hook: Hook = {
+                let write_meanwhile = Arc::clone(&write_meanwhile);
+                let (states, copies, rng) =
+                    (Arc::clone(&states), Arc::clone(&copies), Arc::clone(&rng));
+                let root = dir.0.clone();
+                Arc::new(move |eng, at, synced| {
+                    if at == "unlocked" {
+                        if !write_meanwhile.load(Ordering::Relaxed) {
+                            return;
+                        }
+                        let mut r = rng.lock();
+                        let (s, v) = &mut *r;
+                        write_some(eng, &states, s, v);
+                        return;
+                    }
+                    for power_cut in [false, true] {
+                        let mut all = copies.lock();
+                        let to = PathBuf::from(format!("{}_{}", root.display(), all.len()));
+                        let _ = fs::remove_dir_all(&to);
+                        copy_index(&root, &to);
+                        if power_cut {
+                            let wal = File::options().write(true).open(to.join(WAL)).unwrap();
+                            let len = wal.metadata().unwrap().len();
+                            wal.set_len(len.min(synced)).unwrap();
+                        }
+                        let want = states.lock().clone();
+                        all.push(Copy { dir: Dir(to), at: at.into(), power_cut, want });
+                    }
+                })
+            };
+            *eng.crash_test.lock() = Some(hook);
+            for step in 0..14u64 {
+                {
+                    let mut r = rng.lock();
+                    let (s, v) = &mut *r;
+                    write_some(&eng, &states, s, v);
+                }
+                match (seed + step * 7) % 5 {
+                    0 => {
+                        eng.sync_wal().unwrap();
+                        for v in states.lock().values_mut() {
+                            v.drain(..v.len() - 1);
+                        }
+                    }
+                    1 | 2 => drop(eng.flush_l0(1).unwrap()),
+                    3 => drop(eng.compact(1).unwrap()),
+                    _ => {
+                        let v = {
+                            let mut r = rng.lock();
+                            r.1 += 1;
+                            r.1
+                        };
+                        let id = step % 12;
+                        // Known before the call, because the copies are made during it.
+                        states.lock().entry(id).or_insert_with(|| vec![None]).push(Some(v));
+                        // A stopped program may not have finished this write.
+                        write_meanwhile.store(false, Ordering::Relaxed);
+                        eng.ingest_segment_from_docs(&[doc(id, v)], 1).unwrap();
+                        write_meanwhile.store(true, Ordering::Relaxed);
+                    }
+                }
+            }
+            *eng.crash_test.lock() = None;
+            for (id, v) in &*states.lock() {
+                assert_eq!(year(&eng, *id), *v.last().unwrap(), "seed {seed}, document {id}");
+            }
+            for c in copies.lock().drain(..) {
+                let eng = TalonEngine::open(&c.dir.0).unwrap();
+                let mut behind = 0;
+                for (id, allowed) in &c.want {
+                    let got = year(&eng, *id);
+                    let ctx = format!("seed {seed}, {}, power cut {}", c.at, c.power_cut);
+                    assert!(allowed.contains(&got), "{ctx}: document {id} is {got:?}: {allowed:?}");
+                    behind += usize::from(got != *allowed.last().unwrap());
+                    let hits = eng.search_parsed("q", 100).hits;
+                    let found = hits.iter().filter(|h| h.id == *id).count();
+                    assert_eq!(found, usize::from(got.is_some()), "{ctx}: hits for {id}");
+                }
+                assert!(c.power_cut || behind <= 1, "a stopped program lost finished writes");
+                copies_checked += 1;
+            }
+        }
+        assert!(copies_checked > 200, "{copies_checked} copies");
+    }
+
+    fn copy_index(from: &Path, to: &Path) {
+        fs::create_dir(to).unwrap();
+        for f in fs::read_dir(from).unwrap().map(Result::unwrap) {
+            let dst = to.join(f.file_name());
+            if f.file_type().unwrap().is_dir() {
+                copy_index(&f.path(), &dst);
+            } else if f.file_name() != "writer.lock" {
+                fs::copy(f.path(), dst).unwrap();
+            }
+        }
     }
 }

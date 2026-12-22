@@ -75,13 +75,13 @@ pub use crate::mapping::{DocMapper, DocPatch, DocRef, Mapped};
 pub use crate::schema::{FieldMap, IdType, IndexSchema, Sources, StemmerMode, UnknownFields};
 pub use crate::segment::SegmentMeta;
 
-use crate::maintenance::{Maintenance, NextSegments, Tail};
-use crate::memtable::L0Memtable;
+use crate::maintenance::{Built, Maintenance, NextSegments, Tail};
+use crate::memtable::{read_wal, L0Memtable};
 use crate::parser::parse_query;
 use crate::query::execute_search_multi;
 use crate::segment::{
-    build_empty_segment, build_segment_from_docs, build_segment_from_docs_with_fallback_dict,
-    build_segments_from_jsonl, MmapSegment, SegmentTombstones,
+    build_empty_segment, build_segment_from_docs, build_segments_from_jsonl, remove_segment_dir,
+    MmapSegment, SegmentTombstones,
 };
 use crate::shm::{ShmReader, ShmWriter};
 use arc_swap::ArcSwap;
@@ -94,7 +94,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{Cursor, Write};
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
 
 /// Default worker thread count derived from host parallelism (never hardcoded to 4).
@@ -152,6 +152,13 @@ fn sync_dir(dir: &Path) {
     if let Ok(d) = File::open(dir) {
         let _ = d.sync_all();
     }
+}
+
+/// Who loads a snapshot. A reader gives the generation and WAL offset the writer has published.
+#[derive(Clone, Copy)]
+enum Access {
+    Write,
+    Read(u64, u64),
 }
 
 struct EngineSnapshot {
@@ -291,6 +298,11 @@ pub struct EngineCore {
     shm_writer: Option<ShmWriter>,
     shm_reader: Option<ShmReader>,
     maintenance: Maintenance,
+    /// The manifest on disk is newer than the snapshot in memory, because the step after it failed.
+    /// Publishing again would give two different manifests the same generation.
+    half_published: AtomicBool,
+    #[cfg(test)]
+    crash_test: Mutex<Option<maintenance::Hook>>,
     me: Weak<Self>,
 }
 
@@ -469,7 +481,8 @@ impl TalonEngine {
         }
         let shm_path = root_dir.join("state.shm");
         let (snapshot, shm_writer, shm_reader) = if writable {
-            let s = EngineCore::load_snapshot_from_manifest(root_dir, &schema, true, None)?;
+            let s =
+                EngineCore::load_snapshot_from_manifest(root_dir, &schema, Access::Write, None)?;
             let shm = ShmWriter::open_or_create(&shm_path, s.generation, s.wal_offset)?;
             (s, Some(shm), None)
         } else {
@@ -490,6 +503,9 @@ impl TalonEngine {
             shm_writer,
             shm_reader,
             maintenance: Maintenance::new(next_seg_id),
+            half_published: AtomicBool::new(false),
+            #[cfg(test)]
+            crash_test: Mutex::new(None),
             me: Weak::clone(me),
         });
         if writable {
@@ -541,7 +557,7 @@ impl EngineCore {
     fn load_snapshot_from_manifest(
         root_dir: &Path,
         schema: &IndexSchema,
-        writable: bool,
+        access: Access,
         prev: Option<(&[ManifestSegment], &[Arc<MmapSegment>])>,
     ) -> std::io::Result<EngineSnapshot> {
         let manifest = Self::read_manifest(root_dir)?;
@@ -552,14 +568,18 @@ impl EngineCore {
             base_ts.into_iter().map(SegmentTombstones::from_bitmap).collect();
         let init_meta = aggregate_meta(&segments, &init_ts);
 
+        let wal_upto = match access {
+            // Bytes past the published offset can belong to a write that is about to fail.
+            Access::Read(g, offset) if g == generation => offset,
+            _ => u64::MAX,
+        };
         let wal_path = root_dir.join("l0.wal");
         let (l0, ext_tombstones, wal_offset) = L0Memtable::open_with_mode(
             Some(&wal_path),
-            writable,
+            matches!(access, Access::Write),
+            wal_upto,
             schema,
-            init_meta.avgdl_title,
-            init_meta.avgdl_code,
-            init_meta.avgdl_body,
+            init_meta.avgdl(),
         )?;
         let tombstones = apply_ext_tombstones(&segments, init_ts, &ext_tombstones);
         let meta = aggregate_meta(&segments, &tombstones);
@@ -588,14 +608,13 @@ impl EngineCore {
         prev: Option<(&[ManifestSegment], &[Arc<MmapSegment>])>,
     ) -> std::io::Result<Option<EngineSnapshot>> {
         let (generation, wal_offset) = shm.snapshot_versions();
-        let mut s = Self::load_snapshot_from_manifest(root_dir, schema, false, prev)?;
+        let access = Access::Read(generation, wal_offset);
+        let mut s = Self::load_snapshot_from_manifest(root_dir, schema, access, prev)?;
         if Self::read_manifest(root_dir)?.generation != s.generation {
             return Ok(None);
         }
-        if s.generation != generation {
-            s.generation = generation;
-            s.wal_offset = wal_offset;
-        }
+        s.generation = generation;
+        s.wal_offset = wal_offset;
         Ok(Some(s))
     }
 
@@ -741,28 +760,33 @@ impl EngineCore {
             return;
         }
 
-        let wal_path = self.root_dir.join("l0.wal");
-        if shm_gen != cur.generation {
-            if let Ok(Some(next_snap)) = Self::load_reader_snapshot(
-                &self.root_dir,
-                &self.schema,
-                shm,
-                Some((&cur.manifest_segments, &cur.segments)),
-            ) {
-                self.snap.store(Arc::new(next_snap));
-            }
-        } else if shm_wal > cur.wal_offset {
-            if let Ok((new_off, ts_ids)) = cur.l0.tail_wal_from_offset(
-                &wal_path,
-                cur.wal_offset,
-                &self.schema,
-                cur.meta.avgdl_title,
-                cur.meta.avgdl_code,
-                cur.meta.avgdl_body,
-            ) {
-                self.store_wal_snapshot(&cur, new_off, &ts_ids);
+        if shm_gen == cur.generation && shm_wal > cur.wal_offset {
+            if let Some(raw) = self.read_published_wal(cur.wal_offset, shm_wal, shm_gen) {
+                let mut ids = Vec::new();
+                let used = cur.l0.apply_frames(&raw, &self.schema, cur.meta.avgdl(), &mut ids);
+                if used == raw.len() {
+                    self.store_wal_snapshot(&cur, shm_wal, &ids);
+                    return;
+                }
             }
         }
+        if let Ok(Some(next_snap)) = Self::load_reader_snapshot(
+            &self.root_dir,
+            &self.schema,
+            shm,
+            Some((&cur.manifest_segments, &cur.segments)),
+        ) {
+            self.snap.store(Arc::new(next_snap));
+        }
+    }
+
+    /// WAL bytes `from..upto`, or `None` when they are not there or the WAL no longer belongs to
+    /// `generation`.
+    fn read_published_wal(&self, from: u64, upto: u64, generation: u64) -> Option<Vec<u8>> {
+        let raw = read_wal(&self.root_dir.join("l0.wal"), from, upto).ok()?;
+        // The writer replaces the manifest first, so an unchanged one means the same WAL.
+        let same = Self::read_manifest(&self.root_dir).ok()?.generation == generation;
+        (same && raw.len() as u64 == upto - from).then_some(raw)
     }
 
     fn store_wal_snapshot(&self, cur: &EngineSnapshot, new_off: u64, tombstone_ids: &[u64]) {
@@ -802,6 +826,11 @@ impl EngineCore {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::PermissionDenied,
                 "cannot write to a read_only_live TalonEngine handle; send writes to the writer/daemon",
+            ));
+        }
+        if self.half_published.load(Ordering::Acquire) {
+            return Err(std::io::Error::other(
+                "replacing the write-ahead log failed earlier; reopen the index to write to it. Nothing is lost",
             ));
         }
         Ok(())
@@ -873,14 +902,17 @@ impl EngineCore {
         Ok(doc_ids.len())
     }
 
-    /// Publishes a new set of segments, and `tail` in place of the memtable and WAL when given.
+    /// Publishes a new set of segments, `built` among them, and `tail` in place of the memtable and WAL when given.
     /// The caller holds `write_lock`, and `cur` is the current snapshot.
     fn commit_generation_locked(
         &self,
         cur: &EngineSnapshot,
         next: NextSegments,
+        built: &mut Built,
         tail: Option<Tail>,
     ) -> std::io::Result<()> {
+        self.ensure_writable()?;
+        self.crash_point("before the manifest", Some(cur));
         let generation = cur.generation + 1;
         let meta = aggregate_meta(&next.segments, &next.tombstones);
         Self::write_manifest_atomic(
@@ -891,10 +923,14 @@ impl EngineCore {
                 next_seg_id: self.maintenance.next_seg_id.load(Ordering::Relaxed),
             },
         )?;
+        built.keep();
+        self.crash_point("after the manifest", Some(cur));
         // After a crash here, replaying the old WAL over the new segments gives the same documents.
         let (l0, wal_offset) = match tail {
             Some(t) => {
-                let (l0, len) = self.replace_wal(t)?;
+                let (l0, len) = self
+                    .replace_wal(t)
+                    .inspect_err(|_| self.half_published.store(true, Ordering::Release))?;
                 (Arc::new(l0), len)
             }
             None => (Arc::clone(&cur.l0), cur.wal_offset),
@@ -908,6 +944,7 @@ impl EngineCore {
             l0,
             meta,
         }));
+        self.crash_point("after the log", None);
         if let Some(ref shm) = self.shm_writer {
             shm.publish(generation, wal_offset);
         }
@@ -915,7 +952,7 @@ impl EngineCore {
             let _ = fs::remove_file(f);
         }
         for d in next.obsolete_dirs {
-            let _ = fs::remove_dir_all(d);
+            remove_segment_dir(&d);
         }
         Ok(())
     }
@@ -967,6 +1004,7 @@ impl EngineCore {
         if docs.is_empty() {
             return Ok(self.meta());
         }
+        self.make_room()?;
         // Leaves little for the flush under the write lock.
         self.flush_l0(num_threads)?;
         let _w = self.write_lock.lock();
@@ -983,18 +1021,10 @@ impl EngineCore {
             self.flush_l0_locked(num_threads)?;
         }
         let cur = self.snap.load();
-        let fallback_dict = self.newest_docstore_dict_path(&cur);
         let next_gen = cur.generation + 1;
-        let seg_name = self.next_segment_name();
-        let seg_dir = self.root_dir.join(&seg_name);
-        let meta = build_segment_from_docs_with_fallback_dict(
-            docs,
-            &seg_dir,
-            &self.schema,
-            num_threads,
-            fallback_dict.as_deref(),
-        )?;
-        let new_seg = Arc::new(MmapSegment::open(&seg_dir)?);
+        let mut built = self.build_segment(&cur, docs, num_threads)?;
+        let (seg_name, new_seg) = built.segments[0].clone();
+        let meta = new_seg.meta.clone();
 
         let batch_min = docs.iter().map(|d| d.id).min().unwrap_or(u64::MAX);
         let batch_max = docs.iter().map(|d| d.id).max().unwrap_or(0);
@@ -1045,7 +1075,7 @@ impl EngineCore {
         }
 
         next.push(seg_name, None, new_seg, SegmentTombstones::empty());
-        self.commit_generation_locked(&cur, next, None)?;
+        self.commit_generation_locked(&cur, next, &mut built, None)?;
         self.sync_note_written(docs.iter().map(|d| &d.id));
         Ok(meta)
     }

@@ -1,8 +1,8 @@
 //! Writes, single-document writes, disk syncs and searches at once; prints how long each waited.
 //!
-//! `cargo run --release -p talonsearch-core --example steady -- <empty dir> 8 100000 20 500`: eight
-//! segments of 100,000 documents, 20 seconds, 500 microseconds between batches. The directory is
-//! deleted first and last.
+//! `cargo run --release -p talonsearch-core --example steady -- <directory> 8 100000 20 500`: eight
+//! segments of 100,000 documents, 20 seconds, 500 microseconds between batches. It creates and
+//! deletes its own directory inside the one given.
 #![expect(clippy::many_single_char_names, reason = "short-lived names in a small measuring tool")]
 
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -66,12 +66,12 @@ fn timed(stop: &AtomicBool, pause: Duration, mut f: impl FnMut()) -> Vec<Duratio
 
 fn main() -> std::io::Result<()> {
     let a: Vec<String> = std::env::args().collect();
-    let dir = std::path::PathBuf::from(&a[1]);
+    let dir = std::path::PathBuf::from(&a[1]).join(format!("steady-{}", std::process::id()));
+    std::fs::create_dir(&dir)?;
     let segs: u64 = a[2].parse().unwrap();
     let per: u64 = a[3].parse().unwrap();
     let secs: u64 = a[4].parse().unwrap();
     let pause = Duration::from_micros(a[5].parse().unwrap());
-    let _ = std::fs::remove_dir_all(&dir);
     let eng = TalonEngine::create_empty(&dir, IndexSchema::default())?;
     let mut s = 0x9e37_79b9_7f4a_7c15u64;
     for g in 0..segs {

@@ -291,6 +291,13 @@ pub struct SegmentMeta {
     pub docstore_block_size: u16,
 }
 
+impl SegmentMeta {
+    /// Average length of the title, code and body.
+    pub(crate) const fn avgdl(&self) -> [f32; 3] {
+        [self.avgdl_title, self.avgdl_code, self.avgdl_body]
+    }
+}
+
 #[derive(Clone, Copy)]
 struct ChunkPosting {
     local_doc: u32,
@@ -598,6 +605,19 @@ const SEGMENT_FILES: &[&str] = &[
     "infix.zst",
     "meta.json",
 ];
+
+/// Creates a new directory for a segment and returns its name. Skips names that are taken.
+pub(crate) fn reserve_segment(root_dir: &Path, next_seg_id: &AtomicU64) -> io::Result<String> {
+    fs::create_dir_all(root_dir)?;
+    loop {
+        let name = format!("seg_{}", next_seg_id.fetch_add(1, Ordering::Relaxed));
+        match fs::create_dir(root_dir.join(&name)) {
+            Ok(()) => return Ok(name),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e),
+        }
+    }
+}
 
 /// Deletes a segment, but nothing else that may be in its directory.
 pub(crate) fn remove_segment_dir(dir: &Path) {
@@ -1275,10 +1295,10 @@ pub fn compact_segments_into_waves(
             (s.meta.doc_count as usize).saturating_sub(dead)
         })
         .sum();
-    let new_name = || format!("seg_{}", next_seg_id.fetch_add(1, Ordering::Relaxed));
+    let new_name = || reserve_segment(root_dir, next_seg_id);
 
     if est_total == 0 {
-        let seg_name = new_name();
+        let seg_name = new_name()?;
         build_empty_segment(&root_dir.join(&seg_name), schema)?;
         return Ok(vec![seg_name]);
     }
@@ -1300,7 +1320,7 @@ pub fn compact_segments_into_waves(
         if wave.is_empty() {
             return Ok(());
         }
-        let seg_name = new_name();
+        let seg_name = new_name()?;
         let seg_dir = root_dir.join(&seg_name);
         // Listed first, so a build that fails is cleaned up too.
         emitted.push(seg_name);
@@ -1347,12 +1367,12 @@ pub fn compact_segments_into_waves(
 
     if let Err(e) = run {
         for name in emitted {
-            let _ = fs::remove_dir_all(root_dir.join(name));
+            remove_segment_dir(&root_dir.join(name));
         }
         return Err(e);
     }
     if emitted.is_empty() {
-        let seg_name = new_name();
+        let seg_name = new_name()?;
         build_empty_segment(&root_dir.join(&seg_name), schema)?;
         emitted.push(seg_name);
     }
