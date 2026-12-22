@@ -47,4 +47,4 @@ Each immutable segment directory holds mmap-backed files read without copying in
 ## Disk & RSS profile (200K Protocol v2 corpus)
 
 - **Disk (`32.99 MB` in v6 shootout; `33.87 MiB` in current v7 lazy-dict build):** `positions.bin` `11.64 MB`, `postings.bin` `11.45 MB`, `docstore.bin` `5.85 MB` (`+ 126 KB` idx/dict), `title_postings.bin` `1.70 MB` + `title_positions.bin` `0.86 MB`, `docids.bin` `0.76 MB`, `ext_id_perm.bin` `0.76 MB`, `dict.zst` `0.56 MB` (v7 chunked), `roaring.bin` `0.12 MB`, `infix.zst` `0.05 MB`.
-- **Daemon RSS (`talonsearchd`):** `29.2 MB` steady on 200K docs (`162.8 MB` steady across 24 segments at 10,000,000 docs) after queries, with `epoll`/`poll` idle keep-alive multiplexing holding up to 10,000 concurrent idle sockets on Unix (`1,024` on Windows).
+- **Daemon RSS (`talonsearchd`):** `27.3 MB` steady on 200K docs (`252.7 MB` steady across 24 segments at 10,000,000 docs) after queries, with `epoll`/`poll` idle keep-alive multiplexing holding up to 10,000 concurrent idle sockets on Unix (`1,024` on Windows).

@@ -1,6 +1,8 @@
 // Reproducible multi-million-document scaling sweep (200K -> 10M docs) using the exact same
 // Protocol v2 corpus generator as the 200K 12-engine shootout and bench/run.ts so every 200K
 // number across the repository aligns.
+// One run can be off by half, so each size is built 3 times and searched in 5 fresh processes and 5
+// fresh servers, and the medians are kept.
 // Usage: bun bench/scaling.ts [--write]
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import fs from "node:fs";
@@ -84,94 +86,107 @@ async function measureAsyncP50Us(
   return Number((times[Math.floor(times.length / 2)] ?? 0).toFixed(1));
 }
 
-async function runTier(docs: number, label: string) {
-  const baseTmp =
-    process.env["TALONSEARCH_BENCH_TMP"] ??
-    (docs >= 1_000_000 && fs.existsSync("/var/tmp") ? "/var/tmp" : os.tmpdir());
-  const tmp = fs.mkdtempSync(path.join(baseTmp, `talon_scale_${docs}_`));
-  let daemon: ChildProcess | null = null;
-  try {
-    const jsonl = path.join(tmp, "corpus.jsonl");
-    const rawBytes = generateProtocolV2Corpus(jsonl, docs);
-    const rawMB = Number((rawBytes / 1048576).toFixed(2));
+const BUILDS = 3;
+const ROUNDS = 5;
 
-    const dataDir = path.join(tmp, "data");
-    const idxDir = path.join(dataDir, "bench");
-    const t0 = performance.now();
-    const native = TalonNativeIndex.buildAndOpen(jsonl, idxDir, { threads });
-    const buildSec = Number(((performance.now() - t0) / 1000).toFixed(3));
-    const stats = native.stats();
-    const diskBytes = dirSizeBytes(idxDir);
-    const diskMB = Number((diskBytes / 1048576).toFixed(2));
-    const bytesPerDoc = Math.round(diskBytes / docs);
-    const diskRatio = Number((diskBytes / rawBytes).toFixed(3));
-    const docsPerSec = Math.round(docs / buildSec);
-    const rawMBPerSec = Number((rawMB / buildSec).toFixed(1));
+function median(values: number[]): number {
+  return values.toSorted((a, b) => a - b)[values.length >> 1] ?? 0;
+}
 
-    const qWarm = () => native.search("overtime");
-    let freshSeq = 0;
-    const embeddedUs = {
-      Q1_common: measureP50Us(qWarm),
-      Q2_stem: measureP50Us(() => native.search("nurses", { need_exact_total: true })),
-      Q3_or: measureP50Us(() => native.search("family | leave")),
-      Q4_phrase: measureP50Us(() => native.search('"paid family leave"')),
-      Q5_infix: measureP50Us(() =>
-        native.search("@(title,code) *ueen*", { need_exact_total: true }),
-      ),
-      Q6_rare: measureP50Us(() => native.search("subpoena", { need_exact_total: true })),
-      Q7_acl: measureP50Us(() =>
-        native.search("handbook", {
-          filter: { tenant_id: 7, status: "active", year_min: 2023 },
-          need_exact_total: true,
+/** The median of each number over several rounds. */
+function medians<K extends string>(rounds: Record<K, number>[]): Record<K, number> {
+  const keys = Object.keys(rounds[0] ?? {}) as K[];
+  return Object.fromEntries(keys.map((k) => [k, median(rounds.map((r) => r[k]))])) as Record<
+    K,
+    number
+  >;
+}
+
+/** One round of searches in this process. */
+function searchRound(idxDir: string, docs: number) {
+  const native = TalonNativeIndex.open(idxDir);
+  const qWarm = () => native.search("overtime");
+  let freshSeq = 0;
+  const embeddedUs = {
+    Q1_common: measureP50Us(qWarm),
+    Q2_stem: measureP50Us(() => native.search("nurses", { need_exact_total: true })),
+    Q3_or: measureP50Us(() => native.search("family | leave")),
+    Q4_phrase: measureP50Us(() => native.search('"paid family leave"')),
+    Q5_infix: measureP50Us(() => native.search("@(title,code) *ueen*", { need_exact_total: true })),
+    Q6_rare: measureP50Us(() => native.search("subpoena", { need_exact_total: true })),
+    Q7_acl: measureP50Us(() =>
+      native.search("handbook", {
+        filter: { tenant_id: 7, status: "active", year_min: 2023 },
+        need_exact_total: true,
+      }),
+    ),
+    Q8_fuzzy: measureP50Us(() => native.search("reimbursment~1")),
+    Q9_snippet: measureP50Us(
+      () =>
+        native.searchStructured({
+          query: { kind: "phrase", terms: ["registered", "nurse"], highlight_body: true },
+          limit: 20,
         }),
-      ),
-      Q8_fuzzy: measureP50Us(() => native.search("reimbursment~1")),
-      Q9_snippet: measureP50Us(
-        () =>
-          native.searchStructured({
-            query: { kind: "phrase", terms: ["registered", "nurse"], highlight_body: true },
-            limit: 20,
-          }),
-        30,
-        100,
-      ),
-      getDoc: measureP50Us(() => native.getDoc(Math.floor(docs / 2))),
-      Q10_freshness: measureP50Us(
-        () => {
-          freshSeq++;
-          const tok = `qzf${docs}x${freshSeq}v`;
-          native.upsert({
-            id: docs + 100_000 + freshSeq,
-            tenant_id: 7,
-            category: "policy",
-            status: "active",
-            year: 2026,
-            code: `FRESH-${freshSeq}`,
-            title: `Fresh ${tok} Leave`,
-            body: `Live write verification ${tok} document.`,
-          });
-          native.search(tok, { limit: 5 });
-        },
-        10,
-        50,
-      ),
-    };
-    native.close();
+      30,
+      100,
+    ),
+    getDoc: measureP50Us(() => native.getDoc(Math.floor(docs / 2))),
+    Q10_freshness: measureP50Us(
+      () => {
+        freshSeq++;
+        const tok = `qzf${docs}x${freshSeq}v`;
+        native.upsert({
+          id: docs + 100_000 + freshSeq,
+          tenant_id: 7,
+          category: "policy",
+          status: "active",
+          year: 2026,
+          code: `FRESH-${freshSeq}`,
+          title: `Fresh ${tok} Leave`,
+          body: `Live write verification ${tok} document.`,
+        });
+        native.search(tok, { limit: 5 });
+      },
+      10,
+      50,
+    ),
+  };
+  native.close();
+  // The documents written above must not count towards the server's memory.
+  fs.rmSync(path.join(idxDir, "l0.wal"), { force: true });
+  return embeddedUs;
+}
 
-    // Remove the live probe WAL before measuring steady daemon RSS on the built index
-    const walPath = path.join(idxDir, "l0.wal");
-    if (fs.existsSync(walPath)) {
-      fs.unlinkSync(walPath);
+/** Takes files out of the system's cache. How much of a cached file counts towards a process depends
+ * on how it was written, which made the server's memory at 10 million documents read 205 MB in one
+ * run and 357 MB in the next. */
+function dropFromCache(dir: string): void {
+  for (const e of fs.readdirSync(dir, { withFileTypes: true, recursive: true })) {
+    if (e.isFile()) {
+      const of = `of=${path.join(e.parentPath, e.name)}`;
+      const r = spawnSync("dd", [of, "oflag=nocache", "conv=notrunc,fdatasync", "count=0"]);
+      if (r.status !== 0) {
+        throw new Error(`cannot drop ${of} from the cache: ${r.stderr}`);
+      }
     }
+  }
+}
 
-    const httpUnix = path.join(tmp, "http.sock");
-    daemon = spawn(DAEMON_BIN, ["--data-dir", dataDir, "--http", "none", "--http-unix", httpUnix], {
-      stdio: ["ignore", "pipe", "pipe"],
-    });
+/** One round against a server of its own, and the memory it holds at the end. */
+async function serverRound(tmp: string, dataDir: string) {
+  dropFromCache(dataDir);
+  const httpUnix = path.join(tmp, "http.sock");
+  const daemon: ChildProcess = spawn(
+    DAEMON_BIN,
+    ["--data-dir", dataDir, "--http", "none", "--http-unix", httpUnix],
+    { stdio: ["ignore", "pipe", "inherit"] },
+  );
+  const stopped = new Promise((resolve) => daemon.once("close", resolve));
+  try {
     await new Promise<void>((resolve, reject) => {
       const timer = setTimeout(() => reject(new Error("daemon timeout")), 15_000);
       let buf = "";
-      daemon?.stdout?.on("data", (c: Buffer) => {
+      daemon.stdout?.on("data", (c: Buffer) => {
         buf += c.toString("utf8");
         if (buf.includes("READY")) {
           clearTimeout(timer);
@@ -201,7 +216,65 @@ async function runTier(docs: number, label: string) {
         80,
       ),
     };
-    const daemonRssMB = daemon.pid ? readRssMB(daemon.pid) : 0;
+    return { daemonUs, daemonRssMB: daemon.pid ? readRssMB(daemon.pid) : 0 };
+  } finally {
+    daemon.kill("SIGTERM");
+    await stopped;
+  }
+}
+
+async function runTier(docs: number, label: string) {
+  const baseTmp =
+    process.env["TALONSEARCH_BENCH_TMP"] ??
+    (docs >= 1_000_000 && fs.existsSync("/var/tmp") ? "/var/tmp" : os.tmpdir());
+  const tmp = fs.mkdtempSync(path.join(baseTmp, `talon_scale_${docs}_`));
+  try {
+    const jsonl = path.join(tmp, "corpus.jsonl");
+    const rawBytes = generateProtocolV2Corpus(jsonl, docs);
+    const rawMB = Number((rawBytes / 1048576).toFixed(2));
+
+    const dataDir = path.join(tmp, "data");
+    const idxDir = path.join(dataDir, "bench");
+    const t0 = performance.now();
+    const native = TalonNativeIndex.buildAndOpen(jsonl, idxDir, { threads });
+    let buildSec = Number(((performance.now() - t0) / 1000).toFixed(3));
+    const stats = native.stats();
+    const diskBytes = dirSizeBytes(idxDir);
+    const diskMB = Number((diskBytes / 1048576).toFixed(2));
+    const bytesPerDoc = Math.round(diskBytes / docs);
+    const diskRatio = Number((diskBytes / rawBytes).toFixed(3));
+    native.close();
+    const buildSecs = [buildSec];
+    for (let i = 1; i < BUILDS; i++) {
+      const again = path.join(tmp, "again");
+      const t1 = performance.now();
+      const other = TalonNativeIndex.buildAndOpen(jsonl, again, { threads });
+      buildSecs.push(Number(((performance.now() - t1) / 1000).toFixed(3)));
+      other.close();
+      fs.rmSync(again, { recursive: true });
+    }
+    buildSec = median(buildSecs);
+    const docsPerSec = Math.round(docs / buildSec);
+    const rawMBPerSec = Number((rawMB / buildSec).toFixed(1));
+
+    const searches: ReturnType<typeof searchRound>[] = [];
+    const servers: Awaited<ReturnType<typeof serverRound>>[] = [];
+    for (let i = 0; i < ROUNDS; i++) {
+      const r = spawnSync(process.execPath, [import.meta.path, "--searches", idxDir, `${docs}`], {
+        encoding: "utf8",
+      });
+      if (r.status !== 0) {
+        throw new Error(`searches at ${label}: ${r.stderr}`);
+      }
+      searches.push(JSON.parse(r.stdout));
+      servers.push(await serverRound(tmp, dataDir));
+    }
+    const embeddedUs = medians(searches);
+    const daemonUs = medians(servers.map((r) => r.daemonUs));
+    const daemonRssMB = median(servers.map((r) => r.daemonRssMB));
+    console.error(
+      `[scaling] ${label}: builds ${buildSecs.join(" ")} s; server ${servers.map((r) => r.daemonRssMB).join(" ")} MB; substring ${searches.map((r) => r.Q5_infix).join(" ")}`,
+    );
 
     return {
       docs,
@@ -219,7 +292,6 @@ async function runTier(docs: number, label: string) {
       daemonUs,
     };
   } finally {
-    daemon?.kill("SIGTERM");
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 }
@@ -251,4 +323,9 @@ async function main(): Promise<void> {
   console.log(JSON.stringify(out, null, 2));
 }
 
-await main();
+const [mode, idxDir, docs] = process.argv.slice(2);
+if (mode === "--searches" && idxDir) {
+  console.log(JSON.stringify(searchRound(idxDir, Number(docs))));
+} else {
+  await main();
+}

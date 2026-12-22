@@ -59,7 +59,7 @@ function checkDocsAndCharts() {
     ...charts.map((f) => `docs/${f}`),
   ]) {
     if (/\d\s*µs|microsecond/i.test(readFileSync(new URL(`../${file}`, import.meta.url), "utf8"))) {
-      console.error(`${file} shows microseconds; write ms with two decimals, or "under 0.01 ms"`);
+      console.error(`${file} shows microseconds; write ms, with three decimals under 0.1`);
       process.exit(1);
     }
   }

@@ -25,13 +25,13 @@ const shootout = JSON.parse(
   engines: ShootoutEngine[];
 };
 
-/** Milliseconds as people read them: two decimals, and never a rounded zero. */
-function ms(v: number): string {
-  return v < 0.005 ? "under 0.01 ms" : `${v.toFixed(2)} ms`;
-}
-/** The same for a table cell whose header gives the unit. */
+/** Milliseconds for a cell whose header gives the unit: a third decimal under 0.1, where two would
+ * make times that are several times apart look the same. */
 function msCell(v: number): string {
-  return v < 0.005 ? "<0.01" : v.toFixed(2);
+  return v < 0.0005 ? "<0.001" : v.toFixed(v < 0.0995 ? 3 : 2);
+}
+function ms(v: number): string {
+  return `${msCell(v)} ms`;
 }
 
 const isOurs = (e: ShootoutEngine): boolean => e.id.startsWith("talonsearch_");
@@ -306,7 +306,7 @@ function makeScalingSvg(theme: "dark" | "light"): string {
         label,
         color,
         values: tiers.map((t) => (t.embeddedUs[key] ?? 0) / 1000),
-        format: (v) => v.toFixed(2),
+        format: msCell,
       })),
     },
     {
@@ -334,8 +334,8 @@ function makeScalingSvg(theme: "dark" | "light"): string {
     {
       title: "Server memory",
       note: "resident, after every query has run",
-      max: 200,
-      step: 50,
+      max: 300,
+      step: 100,
       unit: "MB",
       series: one(
         tiers.map((t) => t.daemonRssMB),
@@ -403,7 +403,7 @@ ${drawn}`;
   <text x="16" y="32" font-size="19" font-weight="700" fill="${p.text}">From 200,000 to 10 million documents</text>
   <text x="16" y="53" font-size="12.5" fill="${p.muted}">50 times the documents. Lower is better.</text>
 ${body}
-  <text x="16" y="${H - 14}" font-size="11" fill="${p.muted}">Measured ${esc(scaling.date)} on one machine with 24 processor threads.</text>
+  <text x="16" y="${H - 14}" font-size="11" fill="${p.muted}">Measured ${esc(scaling.date)} on one machine with 24 processor threads. Medians of 3 builds and 5 rounds of searches.</text>
   </g>
 </svg>
 `;

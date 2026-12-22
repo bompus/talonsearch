@@ -74,16 +74,16 @@ The numbers of the second chart. TalonSearch first, then alphabetical. The faste
 
 | Query (ms, ↓)                          | **TalonSearch (in process)** | **TalonSearch (server)** | Apache Solr | Elasticsearch | Manticore Search RT | Meilisearch | ParadeDB pg_search | PGroonga | PostgreSQL 19 Core | Sphinx Search | SQLite FTS5 | TigerData pg_textsearch | Typesense |
 | -------------------------------------- | ---------------------------: | -----------------------: | ----------: | ------------: | ------------------: | ----------: | -----------------: | -------: | -----------------: | ------------: | ----------: | ----------------------: | --------: |
-| **Q1** Common (`overtime`)             |                    **<0.01** |                     0.01 |        2.03 |          2.54 |                0.27 |        0.64 |               0.71 |    16.92 |              15.46 |          1.54 |        5.92 |                    0.18 |      5.39 |
-| **Q2** Stem (`nurses`, 41,807 hits)    |                    **<0.01** |                     0.01 |        2.37 |          2.30 |                0.31 |        0.72 |               0.91 |    20.39 |              35.28 |          2.00 |       10.23 |                    0.28 |      7.18 |
-| **Q3** Boolean OR (`family \| leave`)  |                     **0.01** |                     0.02 |        7.58 |          4.45 |                0.43 |        1.13 |               0.97 |    22.48 |              50.51 |         10.97 |       13.13 |                    0.78 |     32.95 |
-| **Q4** Phrase (`"paid family leave"`)  |                     **0.01** |                     0.02 |        3.54 |          2.67 |                1.95 |        0.99 |               1.75 |    18.17 |              61.61 |         17.28 |        9.06 |                     N/A |       N/A |
-| **Q5** Infix (`*ueen*`, 488 hits)      |                    **<0.01** |                     0.01 |        3.94 |          3.14 |                0.19 |         N/A |               1.42 |     0.68 |               0.05 |          0.07 |       <0.01 |                    0.05 |      3.10 |
-| **Q6** Rare (`subpoena`, 393 hits)     |                    **<0.01** |                     0.01 |        0.50 |          1.14 |                0.18 |        0.72 |               0.20 |     0.32 |               0.20 |          0.08 |        0.11 |                    0.03 |      1.86 |
-| **Q7** ACL (`handbook` + 3 filters)    |                    **<0.01** |                     0.01 |        1.10 |          2.86 |                0.28 |        1.02 |               1.09 |     4.18 |               2.98 |          2.33 |       22.91 |                    1.99 |      9.28 |
-| **Q8** Fuzzy (`reimbursment~1`)        |                    **<0.01** |                     0.01 |        0.81 |          1.71 |                 N/A |        0.66 |               0.68 |      N/A |             149.16 |           N/A |         N/A |                  146.38 |      7.10 |
-| **Q9** Snippet (`"registered nurse"`)  |                     **0.03** |                     0.03 |        4.50 |          3.70 |                1.76 |        2.08 |               0.72 |   117.14 |              42.52 |          9.07 |        8.40 |                    1.04 |      8.56 |
-| **Q10** Live freshness (write + query) |                     **0.01** |                     0.03 |        6.99 |          7.56 |                0.39 |       34.30 |               0.89 |     3.55 |               0.27 |          0.17 |        0.19 |                    0.30 |      1.32 |
+| **Q1** Common (`overtime`)             |                    **0.001** |                    0.008 |        2.03 |          2.54 |                0.27 |        0.64 |               0.71 |    16.92 |              15.46 |          1.54 |        5.92 |                    0.18 |      5.39 |
+| **Q2** Stem (`nurses`, 41,807 hits)    |                    **0.002** |                    0.010 |        2.37 |          2.30 |                0.31 |        0.72 |               0.91 |    20.39 |              35.28 |          2.00 |       10.23 |                    0.28 |      7.18 |
+| **Q3** Boolean OR (`family \| leave`)  |                    **0.011** |                    0.018 |        7.58 |          4.45 |                0.43 |        1.13 |               0.97 |    22.48 |              50.51 |         10.97 |       13.13 |                    0.78 |     32.95 |
+| **Q4** Phrase (`"paid family leave"`)  |                    **0.014** |                    0.021 |        3.54 |          2.67 |                1.95 |        0.99 |               1.75 |    18.17 |              61.61 |         17.28 |        9.06 |                     N/A |       N/A |
+| **Q5** Infix (`*ueen*`, 488 hits)      |                    **0.003** |                    0.010 |        3.94 |          3.14 |                0.19 |         N/A |               1.42 |     0.68 |              0.053 |         0.075 |       0.003 |                   0.053 |      3.10 |
+| **Q6** Rare (`subpoena`, 393 hits)     |                    **0.001** |                    0.008 |        0.50 |          1.14 |                0.18 |        0.72 |               0.20 |     0.32 |               0.20 |         0.080 |        0.11 |                   0.031 |      1.86 |
+| **Q7** ACL (`handbook` + 3 filters)    |                    **0.003** |                    0.011 |        1.10 |          2.86 |                0.28 |        1.02 |               1.09 |     4.18 |               2.98 |          2.33 |       22.91 |                    1.99 |      9.28 |
+| **Q8** Fuzzy (`reimbursment~1`)        |                    **0.004** |                    0.011 |        0.81 |          1.71 |                 N/A |        0.66 |               0.68 |      N/A |             149.16 |           N/A |         N/A |                  146.38 |      7.10 |
+| **Q9** Snippet (`"registered nurse"`)  |                    **0.027** |                    0.034 |        4.50 |          3.70 |                1.76 |        2.08 |               0.72 |   117.14 |              42.52 |          9.07 |        8.40 |                    1.04 |      8.56 |
+| **Q10** Live freshness (write + query) |                    **0.006** |                    0.035 |        6.99 |          7.56 |                0.39 |       34.30 |               0.89 |     3.55 |               0.27 |          0.17 |        0.19 |                    0.30 |      1.32 |
 
 <!-- latency:end -->
 
@@ -102,7 +102,7 @@ TalonSearch first, then alphabetical.
 
 | Engine                  | License       | Query types | Gaps                                                    | Finds a new document in |
 | ----------------------- | ------------- | :---------: | ------------------------------------------------------- | ----------------------: |
-| **TalonSearch**         | **MIT**       |  **10/10**  | **None**                                                |             **0.03 ms** |
+| **TalonSearch**         | **MIT**       |  **10/10**  | **None**                                                |            **0.035 ms** |
 | Apache Solr             | Apache-2.0    |    10/10    | None                                                    |                 6.99 ms |
 | Elasticsearch           | ELv2/AGPL     |    10/10    | None                                                    |                 7.56 ms |
 | Manticore Search RT     | GPLv3         |    9/10     | Typo matching needs its Buddy helper                    |                 0.39 ms |
@@ -119,23 +119,25 @@ TalonSearch first, then alphabetical.
 
 ## Multi-million-document scaling (200K → 10M docs)
 
-Measured directly with `bun bench/scaling.ts` on the exact same Protocol v2 corpus generator (`~666 B/doc`, seed `20261220`, 12 build threads, `256 MiB` bounded-RAM waves, [bench/results/scaling-10m.json](../bench/results/scaling-10m.json)).
+Measured directly with `bun bench/scaling.ts` on the exact same Protocol v2 corpus generator (`~666 B/doc`, seed `20261220`, 12 build threads, `256 MiB` bounded-RAM waves, [bench/results/scaling-10m.json](../bench/results/scaling-10m.json)). Each size is built 3 times and searched in 5 fresh processes and 5 fresh servers, and the table has the medians.
 
-The 200,000-document row differs slightly from the 12-engine run above (33.9 MiB and 29.2 MB of memory, against 32.99 MB and 33.4 MB), because that run used an earlier dictionary format. Search times match.
+Server memory is read with the index files out of the system's cache at the start, so it counts the server's own memory and the parts of the index the searches read. With the files already cached, the system can count over 100 MB more of them at 10,000,000 documents, and take them back whenever it needs the memory.
+
+The 200,000-document row differs slightly from the 12-engine run above (33.87 MiB and 27.3 MB of memory, against 32.99 MB and 33.4 MB), because that run used an earlier dictionary format and read memory with the files cached. The searches also differ a little: these run on any processor core, fast or slow.
 
 <!-- scaling:start -->
 
 | Documents | Raw JSON (MiB) | Build (s) | Documents per second | Index on disk (MiB) | Server memory (MB) | Common word (ms) | Boolean OR (ms) | Phrase (ms) | Substring (ms) | Filtered (ms) | Write, then find (ms) |
 | --------: | -------------: | --------: | -------------------: | ------------------: | -----------------: | ---------------: | --------------: | ----------: | -------------: | ------------: | --------------------: |
-| 200K docs |         121.28 |      0.27 |              754,717 |               33.87 |               29.2 |            <0.01 |            0.02 |        0.02 |           0.01 |          0.01 |                  0.01 |
-|   1M docs |         606.82 |      1.21 |              825,764 |              169.33 |               54.6 |             0.03 |            0.05 |        0.06 |           0.05 |          0.03 |                  0.01 |
-| 2.5M docs |       1,520.08 |      3.10 |              806,452 |              423.78 |              130.8 |             0.03 |            0.05 |        0.06 |           0.15 |          0.06 |                  0.01 |
-|   5M docs |       3,042.17 |      6.44 |              776,277 |              848.06 |              119.7 |             0.04 |            0.07 |        0.08 |           0.11 |          0.06 |                  0.01 |
-|  10M docs |       6,086.34 |     13.66 |              732,064 |            1,696.62 |              162.8 |             0.05 |            0.09 |        0.10 |           0.16 |          0.08 |                  0.01 |
+| 200K docs |         121.28 |      0.25 |              793,651 |               33.87 |               27.3 |            0.002 |           0.017 |       0.021 |          0.004 |         0.005 |                 0.010 |
+|   1M docs |         606.82 |      1.18 |              848,896 |              169.33 |               33.4 |            0.025 |           0.046 |       0.060 |          0.031 |         0.027 |                 0.007 |
+| 2.5M docs |       1,520.08 |      2.94 |              851,209 |              423.78 |               99.4 |            0.031 |           0.047 |       0.069 |          0.079 |         0.057 |                 0.011 |
+|   5M docs |       3,042.17 |      5.97 |              837,802 |              848.06 |              151.2 |            0.044 |           0.065 |       0.091 |           0.10 |         0.068 |                 0.012 |
+|  10M docs |       6,086.34 |     12.15 |              822,910 |            1,696.62 |              252.7 |            0.069 |           0.085 |        0.11 |           0.15 |         0.083 |                 0.011 |
 
 <!-- scaling:end -->
 
-The searches above ran in process. At 10,000,000 documents, the server answers a common word in 0.06 ms, a Boolean OR in 0.12 ms, a phrase in 0.13 ms, a filtered search in 0.10 ms, and 20 highlighted snippets in 0.15 ms. Fetching one document and finding a new one stay at or under 0.01 ms at every size.
+The searches above ran in process. At 10,000,000 documents, the server answers a common word in 0.077 ms, a Boolean OR in 0.13 ms, a phrase in 0.15 ms, a filtered search in 0.094 ms, and 20 highlighted snippets in 0.13 ms. Fetching one document takes 0.002 ms or less in process at every size, and writing one and finding it 0.007 to 0.012 ms.
 
 ## Self-contained repository benchmark
 
@@ -147,7 +149,7 @@ bun run bench:full    # 200k Protocol v2 corpus (121.28 MiB / 127.17 MB JSONL)
 bun run bench:charts  # regenerate all dual-theme SVGs
 ```
 
-In this run, most in-process searches take under 0.01 ms. Boolean OR and phrases take 0.01 ms, 20 highlighted snippets take 0.03 ms, and a search over a Unix socket takes 0.01 ms.
+In this run, a common word takes 0.001 ms in process, a Boolean OR 0.012 ms, a phrase 0.015 ms and 20 highlighted snippets 0.029 ms. A common word over a Unix socket takes 0.009 ms.
 
 ## Notes & limits
 
