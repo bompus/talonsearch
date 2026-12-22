@@ -153,11 +153,17 @@ export type QueryKind =
       field_mask?: FieldMask;
       highlight_body?: boolean;
     }
-  | { kind: "phrase"; terms: string[]; slop?: number; highlight_body?: boolean }
+  | {
+      kind: "phrase";
+      terms: string[];
+      slop?: number;
+      field_mask?: FieldMask;
+      highlight_body?: boolean;
+    }
   | { kind: "prefix"; prefix: string; field_mask?: FieldMask; highlight_body?: boolean }
   | { kind: "infix"; needle: string; field_mask?: FieldMask }
   | { kind: "infix_terms"; needles: string[]; require_all?: boolean; field_mask?: FieldMask }
-  | { kind: "fuzzy"; term: string; max_dist?: number }
+  | { kind: "fuzzy"; term: string; max_dist?: number; field_mask?: FieldMask }
   | { kind: "match_all" };
 
 /** Structured search request accepted by `searchStructured` and `POST /indexes/:name/search`. */

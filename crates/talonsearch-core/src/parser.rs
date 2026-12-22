@@ -123,7 +123,7 @@ pub fn parse_query(input: &str, limit: usize) -> SearchRequest {
                     .map(lowercase)
                     .collect();
                 return make_req(
-                    QueryKind::Phrase { terms, slop, highlight_body: false },
+                    QueryKind::Phrase { terms, slop, field_mask, highlight_body: false },
                     exclude_terms,
                     false,
                 );
@@ -155,7 +155,7 @@ pub fn parse_query(input: &str, limit: usize) -> SearchRequest {
         if let Some(word) = rest.strip_prefix('~') {
             if !word.is_empty() && !word.contains('~') {
                 return make_req(
-                    QueryKind::Fuzzy { term: lowercase(word), max_dist: 1 },
+                    QueryKind::Fuzzy { term: lowercase(word), max_dist: 1, field_mask },
                     Vec::new(),
                     false,
                 );
@@ -165,7 +165,7 @@ pub fn parse_query(input: &str, limit: usize) -> SearchRequest {
             if !word.is_empty() {
                 let max_dist = dist_str.parse::<u8>().unwrap_or(1).clamp(1, 2);
                 return make_req(
-                    QueryKind::Fuzzy { term: lowercase(word), max_dist },
+                    QueryKind::Fuzzy { term: lowercase(word), max_dist, field_mask },
                     Vec::new(),
                     false,
                 );

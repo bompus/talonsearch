@@ -42,6 +42,7 @@ All notable changes to TalonSearch are documented in this file.
 
 ### Fixed
 
+- Quoted phrases and typo searches stay in the field they name: `@title "paid leave"` and `@title leave~1` also found documents that had the words only in the body. Phrase and fuzzy queries in JSON take `field_mask` too.
 - Greek words that end in sigma are found in any form: `ΟΔΟΣ` and `οδος` are one word. Searching for the capitals found nothing before. Build indexes with Greek text again to apply this to documents already in them.
 - A search for part of a word in `@title` or `@code` alone could match a word that is only in the body, when both share a word form and the document was saved to disk.
 - Searches for part of a word missed some documents that were saved to disk: titles and codes with letters outside ASCII, such as `Zürich`, words over 256 bytes, and two-letter searches in titles and codes on an index with `min_infix_len: 3`.

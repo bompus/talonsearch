@@ -63,6 +63,19 @@ impl FieldMask {
     pub(crate) fn is_title_or_code(self) -> bool {
         matches!(self, Self::TitleAndCode | Self::Title | Self::Code)
     }
+
+    /// Whether a word at `position`, stored as `(position << 2) | field`, is in these fields.
+    #[inline]
+    pub(crate) fn has(self, position: u32) -> bool {
+        let field = position & 3;
+        match self {
+            Self::All => true,
+            Self::TitleAndCode => field != 2,
+            Self::Title => field == 0,
+            Self::Code => field == 1,
+            Self::Body => field == 2,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -239,6 +252,8 @@ pub enum QueryKind {
         #[serde(default)]
         slop: u32,
         #[serde(default)]
+        field_mask: FieldMask,
+        #[serde(default)]
         highlight_body: bool,
     },
     Prefix {
@@ -268,6 +283,8 @@ pub enum QueryKind {
         term: String,
         #[serde(default = "default_max_dist")]
         max_dist: u8,
+        #[serde(default)]
+        field_mask: FieldMask,
     },
     MatchAll,
 }

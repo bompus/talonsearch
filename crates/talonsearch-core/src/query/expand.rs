@@ -150,6 +150,7 @@ pub(super) fn resolve_infix_tids(
 
 fn probe_dist1_byte0(
     infix: &InfixDict,
+    wanted: impl Fn(u32) -> bool,
     bytes: &[u8],
     sub_buf: &mut [u8],
     ins_buf: &mut [u8],
@@ -157,14 +158,14 @@ fn probe_dist1_byte0(
 ) {
     let blen = bytes.len();
     if blen >= 2 {
-        if let Some(sid) = infix.surfaces.lookup(&bytes[1..]) {
+        if let Some(sid) = infix.surfaces.lookup(&bytes[1..]).filter(|&s| wanted(s)) {
             tids.push(infix.surface_term_id(sid));
         }
         if bytes[0] != bytes[1] {
             sub_buf[0] = bytes[1];
             sub_buf[1] = bytes[0];
             sub_buf[2..blen].copy_from_slice(&bytes[2..]);
-            if let Some(sid) = infix.surfaces.lookup(&sub_buf[..blen]) {
+            if let Some(sid) = infix.surfaces.lookup(&sub_buf[..blen]).filter(|&s| wanted(s)) {
                 tids.push(infix.surface_term_id(sid));
             }
         }
@@ -179,12 +180,12 @@ fn probe_dist1_byte0(
         }
         if c != bytes[0] {
             sub_buf[0] = c;
-            if let Some(sid) = infix.surfaces.lookup(&sub_buf[..blen]) {
+            if let Some(sid) = infix.surfaces.lookup(&sub_buf[..blen]).filter(|&s| wanted(s)) {
                 tids.push(infix.surface_term_id(sid));
             }
         }
         ins_buf[0] = c;
-        if let Some(sid) = infix.surfaces.lookup(&ins_buf[..=blen]) {
+        if let Some(sid) = infix.surfaces.lookup(&ins_buf[..=blen]).filter(|&s| wanted(s)) {
             tids.push(infix.surface_term_id(sid));
         }
     }
@@ -195,6 +196,7 @@ pub(super) fn resolve_fuzzy_tids(
     analyzer: Analyzer,
     lower: &str,
     max_dist: u8,
+    field_mask: FieldMask,
 ) -> Vec<u32> {
     let max_dist = max_dist.min(2);
     let mut tids: Vec<u32> = Vec::new();
@@ -206,6 +208,7 @@ pub(super) fn resolve_fuzzy_tids(
     });
 
     let infix = seg.infix();
+    let wanted = |sid: u32| !field_mask.is_title_or_code() || infix.surface_in_title_code(sid);
     if infix.surfaces.is_empty() {
         return tids;
     }
@@ -228,7 +231,7 @@ pub(super) fn resolve_fuzzy_tids(
                 continue;
             }
             infix.surfaces.for_each_in_blocks(blk, blk + 1, min_l, max_l, |sid, surf| {
-                if damerau_levenshtein_bounded(lower, surf, 1).is_some() {
+                if damerau_levenshtein_bounded(lower, surf, 1).is_some() && wanted(sid) {
                     tids.push(infix.surface_term_id(sid));
                 }
             });
@@ -237,11 +240,11 @@ pub(super) fn resolve_fuzzy_tids(
         if bytes.len() <= 63 {
             let mut sub_buf = [0u8; 64];
             let mut ins_buf = [0u8; 64];
-            probe_dist1_byte0(infix, bytes, &mut sub_buf, &mut ins_buf, &mut tids);
+            probe_dist1_byte0(infix, wanted, bytes, &mut sub_buf, &mut ins_buf, &mut tids);
         } else {
             let mut sub_buf = vec![0u8; bytes.len()];
             let mut ins_buf = vec![0u8; bytes.len() + 1];
-            probe_dist1_byte0(infix, bytes, &mut sub_buf, &mut ins_buf, &mut tids);
+            probe_dist1_byte0(infix, wanted, bytes, &mut sub_buf, &mut ins_buf, &mut tids);
         }
     } else if lower.is_ascii() && infix.surfaces.block_count() >= 64 {
         // Exact block-level common-prefix OSA pruning for d=2 and short d=1: skips >99% of blocks
@@ -257,7 +260,7 @@ pub(super) fn resolve_fuzzy_tids(
                 continue;
             }
             infix.surfaces.for_each_in_blocks(blk, blk + 1, min_l, max_l, |sid, surf| {
-                if damerau_levenshtein_bounded(lower, surf, max_dist).is_some() {
+                if damerau_levenshtein_bounded(lower, surf, max_dist).is_some() && wanted(sid) {
                     tids.push(infix.surface_term_id(sid));
                 }
             });
@@ -269,7 +272,7 @@ pub(super) fn resolve_fuzzy_tids(
             min_l,
             max_l,
             |sid, surf| {
-                if damerau_levenshtein_bounded(lower, surf, max_dist).is_some() {
+                if damerau_levenshtein_bounded(lower, surf, max_dist).is_some() && wanted(sid) {
                     tids.push(infix.surface_term_id(sid));
                 }
             },

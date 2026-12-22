@@ -123,11 +123,9 @@ impl SlowLog {
             return;
         }
         let (words, fields, highlight) = match &req.query {
-            QueryKind::Terms { terms, field_mask, highlight_body, .. } => {
+            QueryKind::Terms { terms, field_mask, highlight_body, .. }
+            | QueryKind::Phrase { terms, field_mask, highlight_body, .. } => {
                 (terms.len(), *field_mask, *highlight_body)
-            }
-            QueryKind::Phrase { terms, highlight_body, .. } => {
-                (terms.len(), FieldMask::All, *highlight_body)
             }
             QueryKind::InfixTerms { needles, field_mask, highlight_body, .. } => {
                 (needles.len(), *field_mask, *highlight_body)
@@ -136,7 +134,7 @@ impl SlowLog {
             | QueryKind::Infix { field_mask, highlight_body, .. } => {
                 (1, *field_mask, *highlight_body)
             }
-            QueryKind::Fuzzy { .. } => (1, FieldMask::All, false),
+            QueryKind::Fuzzy { field_mask, .. } => (1, *field_mask, false),
             QueryKind::MatchAll => (0, FieldMask::All, false),
         };
         let mut slow = SlowSearch {

@@ -1938,6 +1938,7 @@ mod tests {
                 query: QueryKind::Phrase {
                     terms: vec!["registered".into(), "nurse".into()],
                     slop: 0,
+                    field_mask: FieldMask::All,
                     highlight_body: true,
                 },
                 limit: 5,
@@ -2058,6 +2059,7 @@ mod tests {
             query: QueryKind::Phrase {
                 terms: vec!["pull".into(), "request".into()],
                 slop: 0,
+                field_mask: FieldMask::All,
                 highlight_body: true,
             },
             limit: 5,
@@ -2824,6 +2826,57 @@ mod tests {
             "prefix highlights missing: {pfx_sn:?}"
         );
 
+        drop(eng);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn phrases_and_typos_stay_in_the_field_asked_for() {
+        let dir = std::env::temp_dir().join(format!("talon_scope_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let eng = TalonEngine::create_empty(&dir, IndexSchema::default()).unwrap();
+        let doc = |id: u64, title: &str, code: &str, body: &str| DocInput {
+            id,
+            title: title.into(),
+            code: code.into(),
+            body: body.into(),
+            ..DocInput::default()
+        };
+        eng.upsert_batch_live(vec![
+            doc(1, "Handbook", "", "about paid family leave"),
+            doc(2, "Paid family leave", "", "handbook"),
+            doc(3, "Paid", "family leave", "nothing"),
+            doc(4, "paid family leave", "", "paid family leave"),
+            doc(5, "leave paid", "", "family"),
+        ])
+        .unwrap();
+        for place in ["memory", "a segment"] {
+            for (query, want) in [
+                ("\"paid family leave\"", vec![1, 2, 4]),
+                ("@title \"paid family leave\"", vec![2, 4]),
+                ("@body \"paid family leave\"", vec![1, 4]),
+                ("@code \"family leave\"", vec![3]),
+                ("@(title,code) \"family leave\"", vec![2, 3, 4]),
+                ("@title \"family paid\"~3", vec![]),
+                ("@title \"paid leave\"~3", vec![2, 4]),
+                ("@body \"handbook\"", vec![2]),
+                ("@title handbok~1", vec![1]),
+                ("@body handbok~1", vec![2]),
+                ("@code ~leav", vec![3]),
+                ("handbok~1", vec![1, 2]),
+            ] {
+                for exact in [false, true] {
+                    let mut req = parse_query(query, 10);
+                    req.need_exact_total = exact;
+                    let found = eng.search(&req);
+                    let mut ids: Vec<u64> = found.hits.iter().map(|h| h.id).collect();
+                    ids.sort_unstable();
+                    assert_eq!(ids, want, "{query} in {place}, exact {exact}");
+                    assert_eq!(found.total_hits as usize, want.len(), "{query} in {place}");
+                }
+            }
+            eng.flush_l0(1).unwrap();
+        }
         drop(eng);
         let _ = fs::remove_dir_all(&dir);
     }

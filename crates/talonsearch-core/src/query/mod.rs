@@ -590,7 +590,7 @@ fn execute_search_multi_inner(
             (flat_stems, HighlightMode::Terms, *highlight_body)
         }
 
-        QueryKind::Phrase { terms, slop, highlight_body } => {
+        QueryKind::Phrase { terms, slop, field_mask, highlight_body } => {
             let stems: Vec<String> = terms.iter().map(|t| analyzer.stem_owned(t)).collect();
             let (global_idfs, cached_seg_metas) = if single_clean || stems.is_empty() {
                 (None, Vec::new())
@@ -629,6 +629,7 @@ fn execute_search_multi_inner(
                             &stems,
                             cm,
                             *slop,
+                            *field_mask,
                             req.sort_by,
                             global_idfs.as_deref(),
                             filter_bm,
@@ -648,6 +649,7 @@ fn execute_search_multi_inner(
                     let (l0_hits, l0_total) = l0.search_phrase(
                         &stems,
                         *slop,
+                        *field_mask,
                         global_idfs.as_deref(),
                         &req.filter,
                         &exclude_stems,
@@ -782,14 +784,14 @@ fn execute_search_multi_inner(
             (lowered, HighlightMode::Infix, *highlight_body)
         }
 
-        QueryKind::Fuzzy { term, max_dist } => {
+        QueryKind::Fuzzy { term, max_dist, field_mask } => {
             let lower = lowercase(term);
             execute_expanded_multi(
                 segments,
                 tombstones,
                 l0,
                 bp,
-                FieldMask::All,
+                *field_mask,
                 &req.filter,
                 &exclude_stems,
                 req.field_weights,
@@ -798,10 +800,10 @@ fn execute_search_multi_inner(
                 total_corpus_docs,
                 req.need_exact_total,
                 req.need_facets,
-                |seg| resolve_fuzzy_tids(seg, analyzer, &lower, *max_dist),
+                |seg| resolve_fuzzy_tids(seg, analyzer, &lower, *max_dist, *field_mask),
                 |l0_ref, out| {
                     out.insert(analyzer.stem_lower(&lower).into_owned());
-                    l0_ref.collect_fuzzy_stems(&lower, *max_dist, out);
+                    l0_ref.collect_fuzzy_stems(&lower, *max_dist, *field_mask, out);
                 },
                 &mut all_hits,
                 &mut total_hits,

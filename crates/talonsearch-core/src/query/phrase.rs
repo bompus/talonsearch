@@ -6,7 +6,7 @@ use super::filter::{doc_passes_filter, filter_doc_bounds, select_sorted_docs};
 use super::scorers::TitlePass1Outcome;
 use crate::codec::{bm25f_score_from_qtf, DecodedPosBlock};
 use crate::dict::TermMeta;
-use crate::doc::SortBy;
+use crate::doc::{FieldMask, SortBy};
 use crate::memtable::{has_pair_at_delta, match_exact_phrase, match_phrase_with_slop};
 use crate::segment::{MmapSegment, SegmentTombstones};
 use bitpacking::BitPacker4x;
@@ -24,6 +24,7 @@ pub(super) fn search_l1_phrase_scored(
     stems: &[String],
     cached_metas: Option<&[Option<(u32, TermMeta)>]>,
     slop: u32,
+    field_mask: FieldMask,
     sort_by: SortBy,
     global_idfs: Option<&[f32]>,
     filter_bm: Option<&RoaringBitmap>,
@@ -91,6 +92,11 @@ pub(super) fn search_l1_phrase_scored(
     let mut facet_acc = (facet_bm_out.is_some() || custom_sort).then(RoaringBitmap::new);
     let mut custom_scores: FxHashMap<u32, f32> = FxHashMap::default();
 
+    let keep_wanted = |positions: &mut Vec<u32>| {
+        if field_mask != FieldMask::All {
+            positions.retain(|&p| field_mask.has(p));
+        }
+    };
     let mut run_phrase_pass = |title_only: bool,
                                skip_all_title: bool,
                                pos_caches: &mut [DecodedPosBlock],
@@ -298,12 +304,14 @@ pub(super) fn search_l1_phrase_scored(
                                 &mut pos_caches[a],
                                 &mut pos_scratch[a],
                             );
+                            keep_wanted(&mut pos_scratch[a]);
                             cursors[b].current_positions(
                                 bp,
                                 positions_ref,
                                 &mut pos_caches[b],
                                 &mut pos_scratch[b],
                             );
+                            keep_wanted(&mut pos_scratch[b]);
                             let delta = (b as i32) - (a as i32);
                             pair_ok = has_pair_at_delta(&pos_scratch[a], &pos_scratch[b], delta);
                             if pair_ok {
@@ -314,6 +322,7 @@ pub(super) fn search_l1_phrase_scored(
                                         &mut pos_caches[k],
                                         &mut pos_scratch[k],
                                     );
+                                    keep_wanted(&mut pos_scratch[k]);
                                 }
                             }
                         } else {
@@ -324,6 +333,7 @@ pub(super) fn search_l1_phrase_scored(
                                     &mut pos_caches[k],
                                     &mut pos_scratch[k],
                                 );
+                                keep_wanted(&mut pos_scratch[k]);
                             }
                         }
 
@@ -395,7 +405,8 @@ pub(super) fn search_l1_phrase_scored(
     };
 
     let mut run_phrase_both = |pos_caches: &mut [DecodedPosBlock], pos_scratch: &mut [Vec<u32>]| {
-        if need_all_matches {
+        // The title pass counts on every title match, whichever field was asked for.
+        if need_all_matches || field_mask != FieldMask::All {
             let _ = run_phrase_pass(false, false, pos_caches, pos_scratch);
         } else {
             match run_phrase_pass(true, false, pos_caches, pos_scratch) {

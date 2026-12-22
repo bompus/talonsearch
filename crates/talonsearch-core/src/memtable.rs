@@ -698,6 +698,7 @@ impl L0Memtable {
         &self,
         stems: &[String],
         slop: u32,
+        field_mask: FieldMask,
         term_idfs: Option<&[f32]>,
         filter: &FilterSpec,
         exclude_stems: &[String],
@@ -761,7 +762,17 @@ impl L0Memtable {
                 }
             }
             if matched {
-                if let Some((in_title, first_body_pos)) = match_phrase_with_slop(&term_pos, slop) {
+                let found = if field_mask == FieldMask::All {
+                    match_phrase_with_slop(&term_pos, slop)
+                } else {
+                    let keep = |at: &&[u32]| -> Vec<u32> {
+                        at.iter().copied().filter(|&p| field_mask.has(p)).collect()
+                    };
+                    let wanted: Vec<Vec<u32>> = term_pos.iter().map(keep).collect();
+                    let slices: Vec<&[u32]> = wanted.iter().map(Vec::as_slice).collect();
+                    match_phrase_with_slop(&slices, slop)
+                };
+                if let Some((in_title, first_body_pos)) = found {
                     total += 1;
                     if let Some(ref mut fc) = facets_out {
                         accumulate_doc_facets(fc, &entry.doc);
@@ -862,12 +873,21 @@ impl L0Memtable {
         }
     }
 
-    pub fn collect_fuzzy_stems(&self, lower: &str, max_dist: u8, out: &mut FxHashSet<String>) {
+    pub fn collect_fuzzy_stems(
+        &self,
+        lower: &str,
+        max_dist: u8,
+        field_mask: FieldMask,
+        out: &mut FxHashSet<String>,
+    ) {
         if self.is_empty() {
             return;
         }
         let guard = self.inner.read();
-        for (surf, (stem, _)) in &guard.surfaces {
+        for (surf, (stem, in_tc)) in &guard.surfaces {
+            if field_mask.is_title_or_code() && !*in_tc {
+                continue;
+            }
             if damerau_levenshtein_bounded(lower, surf, max_dist).is_some() {
                 out.insert(stem.clone());
             }

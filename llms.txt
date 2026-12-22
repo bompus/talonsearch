@@ -68,11 +68,11 @@ String syntax (`q`):
 
 Structured `QueryKind` (`kind` is lowercase, NOT `type`):
 - `{ "kind": "terms", "terms": ["family", "leave"], "require_all": false, "field_mask": "all" | "title_and_code" | "title" | "code" | "body", "highlight_body": false }`
-- `{ "kind": "phrase", "terms": ["paid", "family", "leave"], "slop": 0, "highlight_body": true }`
+- `{ "kind": "phrase", "terms": ["paid", "family", "leave"], "slop": 0, "field_mask": "all", "highlight_body": true }`
 - `{ "kind": "prefix", "prefix": "pol", "field_mask": "all" | "title_and_code" | "title" | "code" | "body", "highlight_body": false }`
 - `{ "kind": "infix", "needle": "ueen", "field_mask": "title_and_code" }`
 - `{ "kind": "infix_terms", "needles": ["health", "care"], "require_all": true, "field_mask": "all" }`
-- `{ "kind": "fuzzy", "term": "reimbursment", "max_dist": 1 }`
+- `{ "kind": "fuzzy", "term": "reimbursment", "max_dist": 1, "field_mask": "all" }`
 - `{ "kind": "match_all" }`
 
 `FilterSpec`: `{ tenant_id?, tenant_ids?, status?, statuses?, exclude_statuses?, category?, categories?, exclude_categories?, year_min?, year_max? }` (unknown keys rejected with `400`).
