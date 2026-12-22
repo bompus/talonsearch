@@ -66,6 +66,9 @@ func TestNativeIndexAndLiveShmSync(t *testing.T) {
 	}
 
 	// Compact + verify state.shm swap with highlight_body & include_docs
+	if err := writer.Persist(); err != nil {
+		t.Fatalf("Persist failed: %v", err)
+	}
 	if _, err := writer.Compact(1); err != nil {
 		t.Fatalf("Compact failed: %v", err)
 	}

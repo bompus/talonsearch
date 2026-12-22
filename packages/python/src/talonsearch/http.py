@@ -256,6 +256,10 @@ class TalonHttpClient:
         body = {"ids": id_list(ids)}
         return self._request_json("DELETE", self._index_route(index, "documents"), body)["count"]
 
+    def persist(self, index: str) -> None:
+        """Wait until every write that finished before the call survives a power loss."""
+        self._request_json("POST", self._index_route(index, "persist"), {})
+
     def flush(self, index: str, *, threads: int | None = None) -> dict[str, Any]:
         body = {"threads": max(1, int(threads))} if threads is not None else {}
         return self._request_json(

@@ -474,6 +474,12 @@ final class TalonNativeIndex
         return (int) $this->execJson(['op' => 'delete', 'ids' => JsonBatches::ids($ids)])['count'];
     }
 
+    /** Waits until every write that finished before the call survives a power loss. */
+    public function persist(): void
+    {
+        $this->execJson(['op' => 'persist']);
+    }
+
     /** @return array<string, mixed>|null */
     public function flush(int $threads = 0): ?array
     {

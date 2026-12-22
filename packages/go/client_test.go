@@ -174,6 +174,9 @@ func TestClientTCPAndUnixSocket(t *testing.T) {
 	if err := tcp.Delete(ctx, "articles", 2, 3); err != nil {
 		t.Fatalf("Delete failed: %v", err)
 	}
+	if err := tcp.Persist(ctx, "articles"); err != nil {
+		t.Fatalf("Persist failed: %v", err)
+	}
 	if _, err := tcp.Compact(ctx, "articles", 1); err != nil {
 		t.Fatalf("Compact failed: %v", err)
 	}

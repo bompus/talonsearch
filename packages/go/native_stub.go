@@ -67,6 +67,7 @@ func (*NativeIndex) GetDoc(uint64) (*Doc, error)       { return nil, errNativeRe
 func (*NativeIndex) GetInto(any, any) (bool, error)    { return false, errNativeRequiresCGO }
 func (*NativeIndex) GetDocs([]uint64) ([]*Doc, error)  { return nil, errNativeRequiresCGO }
 func (*NativeIndex) Delete(...any) error               { return errNativeRequiresCGO }
+func (*NativeIndex) Persist() error                    { return errNativeRequiresCGO }
 func (*NativeIndex) Flush(int) (*SegmentMeta, error)   { return nil, errNativeRequiresCGO }
 func (*NativeIndex) Compact(int) (*SegmentMeta, error) { return nil, errNativeRequiresCGO }
 func (*NativeIndex) Stats() (*StatsResponse, error)    { return nil, errNativeRequiresCGO }

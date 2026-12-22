@@ -606,6 +606,14 @@ export class TalonHttpClient {
     return (await this.requestJson<{ count: number }>("DELETE", route, { ids: list })).count;
   }
 
+  /**
+   * Waits until every write that finished before the call survives a power loss. Without it, a
+   * write survives a crash of this program, but a power loss can undo the last few seconds.
+   */
+  async persist(index: string): Promise<void> {
+    await this.requestJson("POST", `/indexes/${encodeURIComponent(index)}/persist`, {});
+  }
+
   async flush(
     index: string,
     opts?: { threads?: number },
@@ -697,6 +705,11 @@ export class TalonIndex<D extends object = DocInput, Id extends DocId = number> 
 
   delete(ids: Id | Id[]): Promise<number> {
     return this.client.delete(this.name, ids);
+  }
+
+  /** Waits until every write that finished before the call survives a power loss. */
+  persist(): Promise<void> {
+    return this.client.persist(this.name);
   }
 
   getDoc(id: Id): Promise<D | null> {

@@ -298,6 +298,12 @@ final class TalonHttpClient
         return '/indexes/' . rawurlencode($index) . '/' . $rest;
     }
 
+    /** Waits until every write that finished before the call survives a power loss. */
+    public function persist(string $index): void
+    {
+        $this->requestJson('POST', '/indexes/' . rawurlencode($index) . '/persist', '{}');
+    }
+
     /** @return array<string, mixed> */
     public function flush(string $index, ?int $threads = null): array
     {

@@ -758,6 +758,11 @@ func (c *Client) Delete(ctx context.Context, index string, ids ...any) error {
 	return c.doJSON(ctx, http.MethodDelete, indexRoute(index, "documents"), map[string]any{"ids": list}, nil)
 }
 
+// Persist returns once every write that finished before the call survives a power loss.
+func (c *Client) Persist(ctx context.Context, index string) error {
+	return c.doJSON(ctx, http.MethodPost, indexRoute(index, "persist"), struct{}{}, nil)
+}
+
 func (c *Client) Flush(ctx context.Context, index string, threads int) (*SegmentMeta, error) {
 	var body any = struct{}{}
 	if threads > 0 {

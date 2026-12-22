@@ -1760,7 +1760,7 @@ fn dispatch_http(
         }
         let _ = write!(
             json_buf,
-            "{{\"ok\":true,\"service\":\"talonsearchd\",\"version\":\"{}\",\"git_sha\":\"{}\",\"routes\":[\"GET /health\",\"GET /indexes\",\"POST|DELETE /indexes/:name\",\"GET /indexes/:name/stats\",\"GET|POST /indexes/:name/search\",\"POST /indexes/:name/msearch\",\"POST|PUT|PATCH|DELETE /indexes/:name/documents\",\"POST /indexes/:name/documents/get\",\"GET|PATCH|DELETE /indexes/:name/documents/:id\",\"POST /indexes/:name/sync\",\"POST|DELETE /indexes/:name/sync/:id\",\"POST /indexes/:name/sync/:id/commit\",\"POST /indexes/:name/flush\",\"POST /indexes/:name/compact\"]}}",
+            "{{\"ok\":true,\"service\":\"talonsearchd\",\"version\":\"{}\",\"git_sha\":\"{}\",\"routes\":[\"GET /health\",\"GET /indexes\",\"POST|DELETE /indexes/:name\",\"GET /indexes/:name/stats\",\"GET|POST /indexes/:name/search\",\"POST /indexes/:name/msearch\",\"POST|PUT|PATCH|DELETE /indexes/:name/documents\",\"POST /indexes/:name/documents/get\",\"GET|PATCH|DELETE /indexes/:name/documents/:id\",\"POST /indexes/:name/sync\",\"POST|DELETE /indexes/:name/sync/:id\",\"POST /indexes/:name/sync/:id/commit\",\"POST /indexes/:name/persist\",\"POST /indexes/:name/flush\",\"POST /indexes/:name/compact\"]}}",
             talonsearch_core::VERSION,
             talonsearch_core::GIT_SHA
         );
@@ -1895,7 +1895,7 @@ fn dispatch_http(
             "method not allowed; use GET or POST /indexes/:name/search",
             "Allow: GET, POST, OPTIONS",
         )),
-        (Some("msearch" | "flush" | "compact"), None) if method != "POST" => {
+        (Some("msearch" | "persist" | "flush" | "compact"), None) if method != "POST" => {
             Some(("method not allowed; use POST", "Allow: POST, OPTIONS"))
         }
         (Some("documents"), None) if !matches!(method, "POST" | "PUT" | "PATCH" | "DELETE") => {
@@ -1925,7 +1925,10 @@ fn dispatch_http(
             ))
         }
         (
-            Some("stats" | "search" | "msearch" | "documents" | "sync" | "flush" | "compact"),
+            Some(
+                "stats" | "search" | "msearch" | "documents" | "sync" | "persist" | "flush"
+                | "compact",
+            ),
             None,
         )
         | (Some("documents" | "sync"), Some(_)) => None,
@@ -2318,6 +2321,13 @@ fn dispatch_http(
                 Err(e) => write_failed(json_buf, "delete_failed", &e),
             }
         }
+        ("POST", Some("persist"), None) => match eng.sync_wal() {
+            Ok(()) => {
+                json_buf.extend_from_slice(b"{\"ok\":true}");
+                ("200 OK", None)
+            }
+            Err(e) => write_failed(json_buf, "persist_failed", &e),
+        },
         ("POST", Some("flush"), None) => {
             let threads = if body.is_empty() {
                 default_threads()

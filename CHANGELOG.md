@@ -9,6 +9,7 @@ All notable changes to TalonSearch are documented in this file.
 - Index settings `fields`, `stored`, `id_type` and `unknown_fields`: map your own field names, keep and return extra fields, and use UUIDs or other text IDs. Searches, filters and results use your names in every client. Existing indexes need no rebuild.
 - `update` changes only the fields you send, and `sync` makes an index match its source, over HTTP (`PATCH`, `PUT` and `/sync` routes) and in process, in TypeScript, Python, PHP and Go.
 - `talonsearch.json` and the `talonsearch` command (`init`, `check`, `import`, `sync`, `serve`, `search`). `serve` fills indexes from PostgreSQL, MySQL or MariaDB, follows their changes or re-runs a query on a timer, and serves HTTP from one process.
+- `persist()` in every client, and `POST /indexes/:name/persist`: wait until earlier writes survive a power loss.
 - `client.index(name)` in TypeScript, and `fromConfig` in every client to open an index from `talonsearch.json`.
 - `filterFields` in `talonsearch/handler`, to let callers filter on your own field names.
 - The database sync programs accept text primary keys, joined columns and stored columns, and empty an index when its table is truncated.

@@ -235,9 +235,9 @@ pub fn is_index_file(name: &str) -> bool {
     let segment = |s: &str| s.strip_prefix("seg_").is_some_and(digits);
     // Only the files replaced in one step are first written under a temporary name.
     let whole = name.strip_suffix(".tmp").unwrap_or(name);
-    matches!(name, "schema.json" | "writer.lock" | "state.shm")
+    matches!(name, "writer.lock" | "state.shm")
         || name == "l0.wal.locked.tmp"
-        || matches!(whole, "manifest.json" | "l0.wal")
+        || matches!(whole, "manifest.json" | "schema.json" | "l0.wal")
         || segment(name)
         || whole
             .strip_prefix("tomb_")
@@ -713,7 +713,7 @@ impl EngineCore {
 
     fn write_schema(root_dir: &Path, schema: &IndexSchema) -> std::io::Result<()> {
         let bytes = serde_json::to_vec_pretty(schema).map_err(std::io::Error::other)?;
-        fs::write(root_dir.join("schema.json"), bytes)
+        write_atomic_durable(root_dir, "schema.json", &bytes)
     }
 
     fn read_schema(root_dir: &Path) -> std::io::Result<IndexSchema> {

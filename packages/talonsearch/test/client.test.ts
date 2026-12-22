@@ -128,6 +128,8 @@ describe("talonsearch client transports + hybrid state.shm sync", () => {
       expect(infixHit.hits[0]?.id).toBe(2);
 
       // 5. Compact via HTTP -> live native reader atomically swaps to seg_2 via state.shm!
+      await http.index("articles").persist();
+      expect(() => liveReader.persist()).toThrow("read_only_live");
       const comp = await http.compact("articles");
       expect(comp.meta.doc_count).toBe(2);
       const afterCompact = liveReader.search('"paid family leave"');

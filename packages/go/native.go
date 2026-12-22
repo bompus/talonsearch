@@ -736,6 +736,12 @@ func (idx *NativeIndex) Delete(ids ...any) error {
 	return err
 }
 
+// Persist returns once every write that finished before the call survives a power loss.
+func (idx *NativeIndex) Persist() error {
+	_, err := idx.execJSON(map[string]any{"op": "persist"})
+	return err
+}
+
 func (idx *NativeIndex) Flush(threads int) (*SegmentMeta, error) {
 	cmd := map[string]any{"op": "flush_l0"}
 	if threads > 0 {

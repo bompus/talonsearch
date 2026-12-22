@@ -464,6 +464,14 @@ export class TalonNativeIndexBase<D extends object = DocInput, Id extends DocId 
     return this.exec({ op: "delete", ids: list }).count ?? 0;
   }
 
+  /**
+   * Waits until every write that finished before the call survives a power loss. Without it, a
+   * write survives a crash of this program, but a power loss can undo the last few seconds.
+   */
+  persist(): void {
+    this.exec({ op: "persist" });
+  }
+
   flush(threads?: number): SegmentMeta {
     const payload = threads !== undefined ? { op: "flush_l0", threads } : { op: "flush_l0" };
     const r = this.exec(payload);

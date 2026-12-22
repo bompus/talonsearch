@@ -77,6 +77,7 @@ class TalonPythonClientTest(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "did you mean `name`"):
             idx.upsert({"uuid": "x", "nmae": "typo"})
         self.assertEqual(idx.delete("p-2"), 1)
+        idx.persist()
         self.assertEqual(idx.get_docs(["p-2", MUG["uuid"]]), [None, MUG])
 
     def test_from_config(self) -> None:
@@ -248,6 +249,7 @@ class TalonPythonClientTest(unittest.TestCase):
                         self.assertIsNone(live.get_doc(2))
                         self.assertIsNone(live.get_doc(3))
 
+                        http.persist("articles")
                         http.compact("articles")
                         after = live.search(
                             '"paid family leave"', highlight_body=True, include_docs=True

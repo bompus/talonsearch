@@ -480,6 +480,10 @@ class TalonNativeIndex:
         """Delete one document or many. IDs that are not stored are ignored."""
         return int(self._exec_json({"op": "delete", "ids": id_list(ids)})["count"])
 
+    def persist(self) -> None:
+        """Wait until every write that finished before the call survives a power loss."""
+        self._exec_json({"op": "persist"})
+
     def flush(self, *, threads: int = 0) -> dict[str, Any] | None:
         cmd: dict[str, Any] = {"op": "flush_l0"}
         if threads > 0:

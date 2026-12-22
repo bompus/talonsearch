@@ -500,15 +500,10 @@ fn only_the_engines_own_files_count_as_index_files() {
     for n in &names {
         assert!(talonsearch_core::is_index_file(n), "{n}");
     }
-    for n in [
-        "seg_backup",
-        "seg_",
-        "notes.tmp",
-        "schema.json.tmp",
-        "seg_1.tmp",
-        "tomb_1_x.roar",
-        "letters.txt",
-    ] {
+    for n in ["manifest.json.tmp", "schema.json.tmp", "l0.wal.tmp", "l0.wal.locked.tmp"] {
+        assert!(talonsearch_core::is_index_file(n), "{n}");
+    }
+    for n in ["seg_backup", "seg_", "notes.tmp", "seg_1.tmp", "tomb_1_x.roar", "letters.txt"] {
         assert!(!talonsearch_core::is_index_file(n), "{n}");
     }
 }

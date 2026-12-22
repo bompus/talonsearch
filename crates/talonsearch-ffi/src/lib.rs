@@ -132,6 +132,8 @@ pub enum FfiCommand {
     GetDocs {
         ids: Vec<DocRef>,
     },
+    /// Returns once every write that finished before the call survives a power loss.
+    Persist,
     FlushL0 {
         #[serde(default = "default_ffi_threads")]
         threads: usize,
@@ -406,6 +408,10 @@ pub fn execute_ffi_command(engine: &TalonEngine, cmd: FfiCommand) -> FfiResponse
             FfiResponse::ok_doc(engine.get_refs(&[id]).remove(0).map(|d| mapped(engine, d)))
         }
         FfiCommand::GetDocs { ids } => FfiResponse::ok_docs(mapped(engine, engine.get_refs(&ids))),
+        FfiCommand::Persist => match engine.sync_wal() {
+            Ok(()) => FfiResponse::empty_ok(),
+            Err(e) => FfiResponse::err(e),
+        },
         FfiCommand::FlushL0 { threads } => match engine.flush_l0(threads.max(1)) {
             Ok(_) => FfiResponse::ok_meta(engine.meta()),
             Err(e) => FfiResponse::err(e),

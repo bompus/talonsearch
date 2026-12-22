@@ -257,6 +257,7 @@ try {
             $http->delete('articles', [2, 3]);
             assertTrue($live->getDoc(2) === null && $live->getDoc(3) === null, 'FFI state.shm sees delete');
 
+            $http->persist('articles');
             $http->compact('articles');
             $after = $live->search('"paid family leave"', ['highlight_body' => true, 'include_docs' => true]);
             assertTrue(($after['hits'][0]['id'] ?? 0) === 1, 'FFI state.shm sees compact');
@@ -266,6 +267,7 @@ try {
             // Standalone embedded openOrCreate + single-writer lock verification
             $embDir = $tmpDir . '/embedded';
             $emb = TalonNativeIndex::openOrCreate($embDir);
+            $emb->persist();
             $lockBlocked = false;
             try {
                 TalonNativeIndex::open($embDir);
