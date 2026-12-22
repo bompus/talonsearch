@@ -388,7 +388,8 @@ function databaseSuite(label: string, start: (dir: string) => Promise<Sql>, stop
       db.exec("DELETE FROM notes_big");
       fs.writeFileSync(path.join(dir, "talonsearch-data", ".notes_big.fill"), "again");
       await startServe();
-      expect(await found("lived")).toBe(0);
+      // The stream repeats the row's insert before its delete.
+      await until("the lost row to go", async () => (await found("lived")) === 0);
       await until("offline insert", async () => (await products.getDoc(uuid(5))) !== null);
       await until("offline delete", async () => (await products.getDoc(uuid(4))) === null);
       expect(log).toContain("`products` filled from");
