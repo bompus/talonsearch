@@ -1,3 +1,4 @@
+use crate::analyzer::lowercase;
 use crate::mapping::FILTER_KEYS;
 use serde::{Deserialize, Serialize};
 
@@ -275,9 +276,9 @@ impl IndexSchema {
     pub fn expand_synonyms(&self, token_lower: &str) -> Vec<String> {
         let mut out = vec![token_lower.to_owned()];
         for group in &self.synonyms {
-            if group.iter().any(|s| s.eq_ignore_ascii_case(token_lower)) {
-                for s in group {
-                    let low = s.to_ascii_lowercase();
+            let group: Vec<String> = group.iter().map(|s| lowercase(s)).collect();
+            if group.iter().any(|s| s == token_lower) {
+                for low in group {
                     if !out.contains(&low) {
                         out.push(low);
                     }

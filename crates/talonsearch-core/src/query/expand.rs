@@ -14,7 +14,7 @@ pub(super) fn resolve_prefix_tids(
     let infix = seg.infix();
     let mut sids = Vec::with_capacity(64);
     infix.surfaces.collect_prefix_ids(prefix.as_bytes(), 4096, &mut sids);
-    let tc_only = matches!(field_mask, FieldMask::TitleAndCode);
+    let tc_only = field_mask.is_title_or_code();
     let mut tids = Vec::with_capacity(sids.len());
     for sid in sids {
         if tc_only && !infix.surface_in_title_code(sid) {
@@ -89,8 +89,7 @@ pub(super) fn resolve_infix_tids(
     }
 
     let infix = seg.infix();
-    let title_code =
-        matches!(field_mask, FieldMask::TitleAndCode | FieldMask::Title | FieldMask::Code);
+    let title_code = field_mask.is_title_or_code();
     if needle.is_ascii() && infix.surfaces.block_count() >= 64 {
         let nb = needle.as_bytes();
         let width = nb.len().min(3);

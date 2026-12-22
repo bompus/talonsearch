@@ -2832,7 +2832,9 @@ mod tests {
     fn finds_the_same_in_memory_and_in_a_segment() {
         let dir = std::env::temp_dir().join(format!("talon_same_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
-        let eng = TalonEngine::create_empty(&dir, IndexSchema::default()).unwrap();
+        let synonyms = vec![vec!["Road".into(), "οδος".into()]];
+        let schema = IndexSchema { synonyms, ..IndexSchema::default() };
+        let eng = TalonEngine::create_empty(&dir, schema).unwrap();
         let doc = |id: u64, title: &str, body: &str| DocInput {
             id,
             title: title.into(),
@@ -2844,6 +2846,7 @@ mod tests {
             doc(2, "ΟΔΟΣ", "ΚΑΛΟΣ"),
             doc(3, "İstanbul", "plain"),
             doc(4, "οδος", "small"),
+            doc(5, "road", "works"),
         ])
         .unwrap();
         for place in ["memory", "a segment"] {
@@ -2851,9 +2854,13 @@ mod tests {
                 // The body's word is no word of the title, though both have one stem.
                 ("@title *leaving*", vec![]),
                 ("@title *leav*", vec![1]),
+                ("@title leaving*", vec![]),
+                ("@title leav*", vec![1]),
+                ("@code leaving*", vec![]),
+                ("leaving*", vec![1]),
                 ("*leaving*", vec![1]),
                 // Every form of the last sigma.
-                ("ΟΔΟΣ", vec![2, 4]),
+                ("ΟΔΟΣ", vec![2, 4, 5]),
                 ("ΚΑΛΟΣ", vec![2]),
                 ("ΟΔΟΣ*", vec![2, 4]),
                 ("*ΔΟΣ*", vec![2, 4]),
@@ -2861,9 +2868,11 @@ mod tests {
                 ("\"ΟΔΟΣ\"", vec![2, 4]),
                 ("*eav* *ΔΟΣ*", vec![]),
                 ("plain -ΟΔΟΣ", vec![3]),
-                ("leave | ΟΔΟΣ", vec![1, 2, 4]),
-                ("οδος", vec![2, 4]),
+                ("leave | ΟΔΟΣ", vec![1, 2, 4, 5]),
+                ("οδος", vec![2, 4, 5]),
                 ("İstanbul", vec![3]),
+                // Synonyms, whichever form the settings have.
+                ("road", vec![2, 4, 5]),
             ] {
                 let found = eng.search(&parse_query(query, 10));
                 let mut ids: Vec<u64> = found.hits.iter().map(|h| h.id).collect();

@@ -833,9 +833,7 @@ impl L0Memtable {
         }
         let guard = self.inner.read();
         for (surf, (stem, in_tc)) in &guard.surfaces {
-            if matches!(field_mask, FieldMask::TitleAndCode | FieldMask::Title | FieldMask::Code)
-                && !*in_tc
-            {
+            if field_mask.is_title_or_code() && !*in_tc {
                 continue;
             }
             if surf.starts_with(prefix) {
@@ -855,9 +853,7 @@ impl L0Memtable {
         }
         let guard = self.inner.read();
         for (surf, (stem, in_tc)) in &guard.surfaces {
-            if matches!(field_mask, FieldMask::TitleAndCode | FieldMask::Title | FieldMask::Code)
-                && !*in_tc
-            {
+            if field_mask.is_title_or_code() && !*in_tc {
                 continue;
             }
             if surf.contains(needle) {

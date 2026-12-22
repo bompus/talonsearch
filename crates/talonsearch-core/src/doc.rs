@@ -58,6 +58,13 @@ pub enum FieldMask {
     Body,
 }
 
+impl FieldMask {
+    /// Whether only words of titles and codes can match. The word lists keep the two together.
+    pub(crate) fn is_title_or_code(self) -> bool {
+        matches!(self, Self::TitleAndCode | Self::Title | Self::Code)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SortBy {
