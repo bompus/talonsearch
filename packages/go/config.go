@@ -42,7 +42,7 @@ func readIndexConfig(name, configPath string) (string, *Schema, error) {
 }
 
 // OpenFromConfig opens an index described in a talonsearch.json, creating it if absent.
-func OpenFromConfig(name, configPath string) (*NativeIndex, error) {
+func OpenFromConfig(name, configPath string) (*TalonNativeIndex, error) {
 	dir, schema, err := readIndexConfig(name, configPath)
 	if err != nil {
 		return nil, err
@@ -51,7 +51,7 @@ func OpenFromConfig(name, configPath string) (*NativeIndex, error) {
 }
 
 // OpenReadOnlyFromConfig opens an index that a server or another process writes to.
-func OpenReadOnlyFromConfig(name, configPath string) (*NativeIndex, error) {
+func OpenReadOnlyFromConfig(name, configPath string) (*TalonNativeIndex, error) {
 	dir, _, err := readIndexConfig(name, configPath)
 	if err != nil {
 		return nil, err

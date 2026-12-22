@@ -2,8 +2,8 @@
 
 Zero-dependency Go 1.22+ client with two transports:
 
-- **`Client`** (pure Go, `CGO_ENABLED=0` compatible) — persistent keep-alive HTTP/1.1 client over TCP or Unix domain sockets (`WithUnixSocket`).
-- **`NativeIndex`** (zero external deps, runtime `dlopen`/`LoadLibraryA` when `CGO_ENABLED=1`) — in-process search and zero-IPC `OpenReadOnlyLive` (`state.shm`) reader calling `libtalonsearch_ffi` directly via preallocated zero-JSON buffers (`talon_search_fast`) with zero link-time `CGO_LDFLAGS`.
+- **`TalonHttpClient`** (pure Go, `CGO_ENABLED=0` compatible) — persistent keep-alive HTTP/1.1 client over TCP or Unix domain sockets (`WithUnixSocket`).
+- **`TalonNativeIndex`** (zero external deps, runtime `dlopen`/`LoadLibraryA` when `CGO_ENABLED=1`) — in-process search and zero-IPC `OpenReadOnlyLive` (`state.shm`) reader calling `libtalonsearch_ffi` directly via preallocated zero-JSON buffers (`talon_search_fast`) with zero link-time `CGO_LDFLAGS`.
 
 ## Quick start
 
@@ -30,7 +30,7 @@ func main() {
 	}
 
 	// Option B: Pure-Go zero-CGO HTTP/1.1 or Unix socket client
-	client := talonsearch.NewClient("", talonsearch.WithUnixSocket("/tmp/talonsearch.sock"))
+	client := talonsearch.NewTalonHttpClient("", talonsearch.WithUnixSocket("/tmp/talonsearch.sock"))
 	defer client.Close()
 	res, _ := client.Search(context.Background(), "articles", `"paid family leave"`, &talonsearch.SearchOptions{
 		HighlightBody: true,

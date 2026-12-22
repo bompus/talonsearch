@@ -74,11 +74,11 @@ func TestClientTCPAndUnixSocket(t *testing.T) {
 	}
 
 	ctx := context.Background()
-	tcp := NewClient("http://127.0.0.1:" + strconv.Itoa(port))
+	tcp := NewTalonHttpClient("http://127.0.0.1:" + strconv.Itoa(port))
 	defer tcp.Close()
 	uds := tcp
 	if unixSock != "" {
-		uds = NewClient("", WithUnixSocket(unixSock))
+		uds = NewTalonHttpClient("", WithUnixSocket(unixSock))
 		defer uds.Close()
 	}
 
@@ -185,11 +185,11 @@ func TestClientTCPAndUnixSocket(t *testing.T) {
 		t.Fatalf("Stats unexpected: %+v err=%v", stats, err)
 	}
 
-	// Duplicate index returns typed 409 HTTPError
+	// Duplicate index returns typed 409 TalonHttpError
 	_, err = tcp.CreateIndex(ctx, "articles", nil)
-	var he *HTTPError
+	var he *TalonHttpError
 	if !errors.As(err, &he) || he.Status != http.StatusConflict {
-		t.Fatalf("expected 409 HTTPError, got %v", err)
+		t.Fatalf("expected 409 TalonHttpError, got %v", err)
 	}
 
 	if err := tcp.DeleteIndex(ctx, "articles"); err != nil {

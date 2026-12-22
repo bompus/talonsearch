@@ -5,7 +5,7 @@ package talonsearch
 import "errors"
 
 var errNativeRequiresCGO = errors.New(
-	"talonsearch.NativeIndex requires CGO_ENABLED=1 (or use NewClient with WithUnixSocket for zero-CGO builds)",
+	"talonsearch.TalonNativeIndex requires CGO_ENABLED=1 (or use NewTalonHttpClient with WithUnixSocket for zero-CGO builds)",
 )
 
 // NativeOptions configures loading libtalonsearch_ffi and optional schema/threads.
@@ -15,39 +15,41 @@ type NativeOptions struct {
 	Threads int
 }
 
-// NativeIndex stub compiled when CGO_ENABLED=0 so pure-Go HTTP/UDS builds require no C toolchain.
-type NativeIndex struct{}
+// TalonNativeIndex stub compiled when CGO_ENABLED=0 so pure-Go HTTP/UDS builds require no C toolchain.
+type TalonNativeIndex struct{}
 
-func CreateEmptyNative(string, *NativeOptions) (*NativeIndex, error) {
+func CreateEmptyNative(string, *NativeOptions) (*TalonNativeIndex, error) {
 	return nil, errNativeRequiresCGO
 }
-func OpenOrCreateNative(string, *NativeOptions) (*NativeIndex, error) {
+func OpenOrCreateNative(string, *NativeOptions) (*TalonNativeIndex, error) {
 	return nil, errNativeRequiresCGO
 }
-func BuildAndOpenNative(string, string, *NativeOptions) (*NativeIndex, error) {
+func BuildAndOpenNative(string, string, *NativeOptions) (*TalonNativeIndex, error) {
 	return nil, errNativeRequiresCGO
 }
-func OpenNative(string, *NativeOptions) (*NativeIndex, error)       { return nil, errNativeRequiresCGO }
-func OpenReadOnlyLive(string, *NativeOptions) (*NativeIndex, error) { return nil, errNativeRequiresCGO }
-func (*NativeIndex) Close()                                         {}
-func (*NativeIndex) Search(string, *SearchOptions) (*SearchResponse, error) {
+func OpenNative(string, *NativeOptions) (*TalonNativeIndex, error) { return nil, errNativeRequiresCGO }
+func OpenReadOnlyLive(string, *NativeOptions) (*TalonNativeIndex, error) {
 	return nil, errNativeRequiresCGO
 }
-func (*NativeIndex) SearchStructured(map[string]any) (*SearchResponse, error) {
+func (*TalonNativeIndex) Close() {}
+func (*TalonNativeIndex) Search(string, *SearchOptions) (*SearchResponse, error) {
 	return nil, errNativeRequiresCGO
 }
-func (*NativeIndex) MultiSearch([]MultiSearchItem) (*MultiSearchResponse, error) {
+func (*TalonNativeIndex) SearchStructured(map[string]any) (*SearchResponse, error) {
 	return nil, errNativeRequiresCGO
 }
-func (*NativeIndex) Upsert(any) (int, error)       { return 0, errNativeRequiresCGO }
-func (*NativeIndex) Update(any, any) (bool, error) { return false, errNativeRequiresCGO }
-func (*NativeIndex) UpdateMany(any) (*UpdateReport, error) {
+func (*TalonNativeIndex) MultiSearch([]MultiSearchItem) (*MultiSearchResponse, error) {
 	return nil, errNativeRequiresCGO
 }
-func (*NativeIndex) Sync(any, *SyncOptions) (*SyncReport, error) {
+func (*TalonNativeIndex) Upsert(any) (int, error)       { return 0, errNativeRequiresCGO }
+func (*TalonNativeIndex) Update(any, any) (bool, error) { return false, errNativeRequiresCGO }
+func (*TalonNativeIndex) UpdateMany(any) (*UpdateReport, error) {
 	return nil, errNativeRequiresCGO
 }
-func (*NativeIndex) BeginSync(*FilterSpec) (*NativeSyncSession, error) {
+func (*TalonNativeIndex) Sync(any, *SyncOptions) (*SyncReport, error) {
+	return nil, errNativeRequiresCGO
+}
+func (*TalonNativeIndex) BeginSync(*FilterSpec) (*NativeSyncSession, error) {
 	return nil, errNativeRequiresCGO
 }
 
@@ -60,14 +62,14 @@ func (*NativeSyncSession) Commit(bool) (*SyncReport, error) {
 }
 func (*NativeSyncSession) Abort() error { return errNativeRequiresCGO }
 
-func (*NativeIndex) IngestSegment(any, int) (*SegmentMeta, error) {
+func (*TalonNativeIndex) IngestSegment(any, int) (*SegmentMeta, error) {
 	return nil, errNativeRequiresCGO
 }
-func (*NativeIndex) GetDoc(uint64) (*Doc, error)       { return nil, errNativeRequiresCGO }
-func (*NativeIndex) GetInto(any, any) (bool, error)    { return false, errNativeRequiresCGO }
-func (*NativeIndex) GetDocs([]uint64) ([]*Doc, error)  { return nil, errNativeRequiresCGO }
-func (*NativeIndex) Delete(...any) error               { return errNativeRequiresCGO }
-func (*NativeIndex) Persist() error                    { return errNativeRequiresCGO }
-func (*NativeIndex) Flush(int) (*SegmentMeta, error)   { return nil, errNativeRequiresCGO }
-func (*NativeIndex) Compact(int) (*SegmentMeta, error) { return nil, errNativeRequiresCGO }
-func (*NativeIndex) Stats() (*StatsResponse, error)    { return nil, errNativeRequiresCGO }
+func (*TalonNativeIndex) GetDoc(uint64) (*Doc, error)       { return nil, errNativeRequiresCGO }
+func (*TalonNativeIndex) GetInto(any, any) (bool, error)    { return false, errNativeRequiresCGO }
+func (*TalonNativeIndex) GetDocs([]uint64) ([]*Doc, error)  { return nil, errNativeRequiresCGO }
+func (*TalonNativeIndex) Delete(...any) error               { return errNativeRequiresCGO }
+func (*TalonNativeIndex) Persist() error                    { return errNativeRequiresCGO }
+func (*TalonNativeIndex) Flush(int) (*SegmentMeta, error)   { return nil, errNativeRequiresCGO }
+func (*TalonNativeIndex) Compact(int) (*SegmentMeta, error) { return nil, errNativeRequiresCGO }
+func (*TalonNativeIndex) Stats() (*StatsResponse, error)    { return nil, errNativeRequiresCGO }

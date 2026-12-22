@@ -161,10 +161,10 @@ var fastScratchPool = sync.Pool{
 	New: func() any { return new(fastScratch) },
 }
 
-// NativeIndex is an in-process or zero-IPC shared-memory (`OpenReadOnlyLive`) TalonSearch handle
+// TalonNativeIndex is an in-process or zero-IPC shared-memory (`OpenReadOnlyLive`) TalonSearch handle
 // dynamically loaded from `libtalonsearch_ffi` with zero link-time or third-party Go dependencies.
 // Safe for concurrent multi-goroutine reads via RWMutex + pooled scratch buffers.
-type NativeIndex struct {
+type TalonNativeIndex struct {
 	mu        sync.RWMutex
 	api       *C.talon_api_t
 	handle    unsafe.Pointer
@@ -268,7 +268,7 @@ func marshalOptionalSchema(s *Schema) (*C.char, error) {
 	return C.CString(string(raw)), nil
 }
 
-func wrapNativeHandle(api *C.talon_api_t, h unsafe.Pointer, errPtr *C.char, op string) (*NativeIndex, error) {
+func wrapNativeHandle(api *C.talon_api_t, h unsafe.Pointer, errPtr *C.char, op string) (*TalonNativeIndex, error) {
 	if errPtr != nil {
 		defer C.free(unsafe.Pointer(errPtr))
 	}
@@ -279,7 +279,7 @@ func wrapNativeHandle(api *C.talon_api_t, h unsafe.Pointer, errPtr *C.char, op s
 		}
 		return nil, fmt.Errorf("talonsearch.%s failed: %s", op, msg)
 	}
-	idx := &NativeIndex{api: api, handle: h}
+	idx := &TalonNativeIndex{api: api, handle: h}
 	stats, err := idx.Stats()
 	if err != nil {
 		idx.Close()
@@ -290,7 +290,7 @@ func wrapNativeHandle(api *C.talon_api_t, h unsafe.Pointer, errPtr *C.char, op s
 	return idx, nil
 }
 
-func CreateEmptyNative(indexDir string, opts *NativeOptions) (*NativeIndex, error) {
+func CreateEmptyNative(indexDir string, opts *NativeOptions) (*TalonNativeIndex, error) {
 	var lp string
 	var sc *Schema
 	if opts != nil {
@@ -314,7 +314,7 @@ func CreateEmptyNative(indexDir string, opts *NativeOptions) (*NativeIndex, erro
 	return wrapNativeHandle(api, h, cErr, "CreateEmptyNative")
 }
 
-func OpenOrCreateNative(indexDir string, opts *NativeOptions) (*NativeIndex, error) {
+func OpenOrCreateNative(indexDir string, opts *NativeOptions) (*TalonNativeIndex, error) {
 	var lp string
 	var sc *Schema
 	if opts != nil {
@@ -338,7 +338,7 @@ func OpenOrCreateNative(indexDir string, opts *NativeOptions) (*NativeIndex, err
 	return wrapNativeHandle(api, h, cErr, "OpenOrCreateNative")
 }
 
-func BuildAndOpenNative(jsonlPath, indexDir string, opts *NativeOptions) (*NativeIndex, error) {
+func BuildAndOpenNative(jsonlPath, indexDir string, opts *NativeOptions) (*TalonNativeIndex, error) {
 	var lp string
 	var sc *Schema
 	var threads int
@@ -368,7 +368,7 @@ func BuildAndOpenNative(jsonlPath, indexDir string, opts *NativeOptions) (*Nativ
 	return wrapNativeHandle(api, h, cErr, "BuildAndOpenNative")
 }
 
-func OpenNative(indexDir string, opts *NativeOptions) (*NativeIndex, error) {
+func OpenNative(indexDir string, opts *NativeOptions) (*TalonNativeIndex, error) {
 	var lp string
 	if opts != nil {
 		lp = opts.LibPath
@@ -385,7 +385,7 @@ func OpenNative(indexDir string, opts *NativeOptions) (*NativeIndex, error) {
 }
 
 // OpenReadOnlyLive opens a zero-IPC read-only handle synced live via `state.shm`.
-func OpenReadOnlyLive(indexDir string, opts *NativeOptions) (*NativeIndex, error) {
+func OpenReadOnlyLive(indexDir string, opts *NativeOptions) (*TalonNativeIndex, error) {
 	var lp string
 	if opts != nil {
 		lp = opts.LibPath
@@ -402,7 +402,7 @@ func OpenReadOnlyLive(indexDir string, opts *NativeOptions) (*NativeIndex, error
 }
 
 // Close releases the native handle (safe to call multiple times).
-func (idx *NativeIndex) Close() {
+func (idx *TalonNativeIndex) Close() {
 	idx.mu.Lock()
 	defer idx.mu.Unlock()
 	if idx.handle != nil {
@@ -411,7 +411,7 @@ func (idx *NativeIndex) Close() {
 	}
 }
 
-func (idx *NativeIndex) Search(query string, opts *SearchOptions) (*SearchResponse, error) {
+func (idx *TalonNativeIndex) Search(query string, opts *SearchOptions) (*SearchResponse, error) {
 	var o SearchOptions
 	if opts != nil {
 		o = *opts
@@ -435,7 +435,7 @@ func (idx *NativeIndex) Search(query string, opts *SearchOptions) (*SearchRespon
 		idx.mu.RLock()
 		defer idx.mu.RUnlock()
 		if idx.handle == nil {
-			return nil, errors.New("NativeIndex has been closed")
+			return nil, errors.New("TalonNativeIndex has been closed")
 		}
 		var flags uint32
 		if o.NeedExactTotal {
@@ -553,7 +553,7 @@ func (idx *NativeIndex) Search(query string, opts *SearchOptions) (*SearchRespon
 }
 
 // SearchStructured executes a structured `SearchRequest` object (`{"query": {"kind": ...}, ...}`).
-func (idx *NativeIndex) SearchStructured(request map[string]any) (*SearchResponse, error) {
+func (idx *TalonNativeIndex) SearchStructured(request map[string]any) (*SearchResponse, error) {
 	resp, err := idx.execJSON(map[string]any{"op": "search", "request": request})
 	if err != nil {
 		return nil, err
@@ -561,7 +561,7 @@ func (idx *NativeIndex) SearchStructured(request map[string]any) (*SearchRespons
 	return resp.Search, nil
 }
 
-func (idx *NativeIndex) MultiSearch(items []MultiSearchItem) (*MultiSearchResponse, error) {
+func (idx *TalonNativeIndex) MultiSearch(items []MultiSearchItem) (*MultiSearchResponse, error) {
 	results := make([]SearchResponse, len(items))
 	for i, it := range items {
 		opts := it.SearchOptions
@@ -576,7 +576,7 @@ func (idx *NativeIndex) MultiSearch(items []MultiSearchItem) (*MultiSearchRespon
 
 // Upsert adds or replaces documents: one struct or map, or a slice of them. It returns how many
 // were written. Large slices are written in batches, so an error partway leaves earlier batches written.
-func (idx *NativeIndex) Upsert(docs any) (int, error) {
+func (idx *TalonNativeIndex) Upsert(docs any) (int, error) {
 	total := 0
 	err := eachBatch(docs, func(batch json.RawMessage) error {
 		resp, err := idx.execJSON(map[string]any{"op": "upsert", "docs": batch})
@@ -590,7 +590,7 @@ func (idx *NativeIndex) Upsert(docs any) (int, error) {
 
 // Update changes only the given fields of one document. It reports false when the document does
 // not exist. changes is a map or a struct whose unset fields are omitted from its JSON.
-func (idx *NativeIndex) Update(id, changes any) (bool, error) {
+func (idx *TalonNativeIndex) Update(id, changes any) (bool, error) {
 	if _, err := idList([]any{id}); err != nil {
 		return false, err
 	}
@@ -599,7 +599,7 @@ func (idx *NativeIndex) Update(id, changes any) (bool, error) {
 }
 
 // UpdateMany changes only the fields present in each document. Every document carries its ID.
-func (idx *NativeIndex) UpdateMany(docs any) (*UpdateReport, error) {
+func (idx *TalonNativeIndex) UpdateMany(docs any) (*UpdateReport, error) {
 	total := &UpdateReport{}
 	err := eachBatch(docs, func(batch json.RawMessage) error {
 		resp, err := idx.execJSON(map[string]any{"op": "update", "docs": batch})
@@ -615,7 +615,7 @@ func (idx *NativeIndex) UpdateMany(docs any) (*UpdateReport, error) {
 // Sync makes the index match docs exactly: it writes what changed and deletes what is missing.
 // Nothing is deleted unless every document arrives, and an empty input is refused unless
 // AllowEmpty. Use BeginSync to stream documents from a cursor.
-func (idx *NativeIndex) Sync(docs any, opts *SyncOptions) (*SyncReport, error) {
+func (idx *TalonNativeIndex) Sync(docs any, opts *SyncOptions) (*SyncReport, error) {
 	if opts == nil {
 		opts = &SyncOptions{}
 	}
@@ -636,12 +636,12 @@ func (idx *NativeIndex) Sync(docs any, opts *SyncOptions) (*SyncReport, error) {
 
 // NativeSyncSession is an open sync: call Put as often as needed, then Commit.
 type NativeSyncSession struct {
-	idx *NativeIndex
+	idx *TalonNativeIndex
 	id  string
 }
 
 // BeginSync starts a sync. filter, when set, limits which documents may be deleted.
-func (idx *NativeIndex) BeginSync(filter *FilterSpec) (*NativeSyncSession, error) {
+func (idx *TalonNativeIndex) BeginSync(filter *FilterSpec) (*NativeSyncSession, error) {
 	cmd := map[string]any{"op": "sync_begin"}
 	if filter != nil {
 		if err := checkSyncFilter(filter); err != nil {
@@ -680,7 +680,7 @@ func (s *NativeSyncSession) Abort() error {
 }
 
 // IngestSegment writes one batch directly as a segment. Upsert does this itself for large batches.
-func (idx *NativeIndex) IngestSegment(docs any, threads int) (*SegmentMeta, error) {
+func (idx *TalonNativeIndex) IngestSegment(docs any, threads int) (*SegmentMeta, error) {
 	cmd := map[string]any{"op": "ingest_segment", "docs": docs}
 	if threads > 0 {
 		cmd["threads"] = threads
@@ -693,7 +693,7 @@ func (idx *NativeIndex) IngestSegment(docs any, threads int) (*SegmentMeta, erro
 }
 
 // GetDoc returns (nil, nil) when the document does not exist or has been deleted.
-func (idx *NativeIndex) GetDoc(id uint64) (*Doc, error) {
+func (idx *TalonNativeIndex) GetDoc(id uint64) (*Doc, error) {
 	var out Doc
 	found, err := idx.GetInto(id, &out)
 	if !found {
@@ -703,7 +703,7 @@ func (idx *NativeIndex) GetDoc(id uint64) (*Doc, error) {
 }
 
 // GetInto reads a document into your own struct or map. It reports false when there is none.
-func (idx *NativeIndex) GetInto(id, out any) (bool, error) {
+func (idx *TalonNativeIndex) GetInto(id, out any) (bool, error) {
 	if _, err := idList([]any{id}); err != nil {
 		return false, err
 	}
@@ -716,7 +716,7 @@ func (idx *NativeIndex) GetInto(id, out any) (bool, error) {
 }
 
 // GetDocs returns one entry per ID, nil where there is no document.
-func (idx *NativeIndex) GetDocs(ids []uint64) ([]*Doc, error) {
+func (idx *TalonNativeIndex) GetDocs(ids []uint64) ([]*Doc, error) {
 	if ids == nil {
 		ids = []uint64{}
 	}
@@ -728,7 +728,7 @@ func (idx *NativeIndex) GetDocs(ids []uint64) ([]*Doc, error) {
 }
 
 // Delete removes documents by ID (integers or strings) and ignores IDs that are not stored.
-func (idx *NativeIndex) Delete(ids ...any) error {
+func (idx *TalonNativeIndex) Delete(ids ...any) error {
 	list, err := idList(ids)
 	if err != nil {
 		return err
@@ -738,12 +738,12 @@ func (idx *NativeIndex) Delete(ids ...any) error {
 }
 
 // Persist returns once every write that finished before the call survives a power loss.
-func (idx *NativeIndex) Persist() error {
+func (idx *TalonNativeIndex) Persist() error {
 	_, err := idx.execJSON(map[string]any{"op": "persist"})
 	return err
 }
 
-func (idx *NativeIndex) Flush(threads int) (*SegmentMeta, error) {
+func (idx *TalonNativeIndex) Flush(threads int) (*SegmentMeta, error) {
 	cmd := map[string]any{"op": "flush_l0"}
 	if threads > 0 {
 		cmd["threads"] = threads
@@ -755,7 +755,7 @@ func (idx *NativeIndex) Flush(threads int) (*SegmentMeta, error) {
 	return resp.Meta, nil
 }
 
-func (idx *NativeIndex) Compact(threads int) (*SegmentMeta, error) {
+func (idx *TalonNativeIndex) Compact(threads int) (*SegmentMeta, error) {
 	cmd := map[string]any{"op": "compact"}
 	if threads > 0 {
 		cmd["threads"] = threads
@@ -767,7 +767,7 @@ func (idx *NativeIndex) Compact(threads int) (*SegmentMeta, error) {
 	return resp.Meta, nil
 }
 
-func (idx *NativeIndex) Stats() (*StatsResponse, error) {
+func (idx *TalonNativeIndex) Stats() (*StatsResponse, error) {
 	resp, err := idx.execJSON(map[string]any{"op": "stats"})
 	if err != nil {
 		return nil, err
@@ -785,7 +785,7 @@ func (idx *NativeIndex) Stats() (*StatsResponse, error) {
 	}, nil
 }
 
-func (idx *NativeIndex) execJSON(cmd any) (*ffiResponse, error) {
+func (idx *TalonNativeIndex) execJSON(cmd any) (*ffiResponse, error) {
 	rawCmd, err := json.Marshal(cmd)
 	if err != nil {
 		return nil, err
@@ -793,7 +793,7 @@ func (idx *NativeIndex) execJSON(cmd any) (*ffiResponse, error) {
 	idx.mu.RLock()
 	defer idx.mu.RUnlock()
 	if idx.handle == nil {
-		return nil, errors.New("NativeIndex has been closed")
+		return nil, errors.New("TalonNativeIndex has been closed")
 	}
 	cCmd := C.CString(string(rawCmd))
 	defer C.free(unsafe.Pointer(cCmd))

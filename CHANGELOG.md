@@ -24,6 +24,7 @@ All notable changes to TalonSearch are documented in this file.
 - Building an index from a file refuses a directory that already holds an index. It used to delete that index's unsaved changes and overwrite it, even when the file was missing or malformed. A build that fails leaves no index behind, so it can be tried again in the same directory.
 - **Writes no longer wait for merges.** Moving documents from memory to disk and merging segments now happen in the background, and waiting for the disk no longer holds up searches or other writes. With 800,000 documents and constant writes, the longest wait for a write fell from 2.7 seconds to under 30 ms.
 - `upsert` and `delete` take one document or many in every client and return a count. They replace `upsertBatch`, `deleteBatch`, `upsert_batch`, `delete_batch`, `UpsertBatch` and `DeleteBatch`. Go's `Upsert` and `Delete` accept your own structs and string IDs.
+- Go uses the same class names as the other clients: `NativeIndex` is now `TalonNativeIndex`, `Client` is `TalonHttpClient` (made with `NewTalonHttpClient`) and `HTTPError` is `TalonHttpError`.
 - `upsert` picks the write path from the batch size, so callers no longer need `ingestSegment`, `flush` or `compact`.
 - A rejected document is named by position and ID, with the likely field when a name is misspelled.
 - `talonsearch-mysql-cdc` stops on a `tenant_id` or `year` it cannot read instead of indexing 0.

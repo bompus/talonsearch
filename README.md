@@ -161,22 +161,22 @@ Every index has three searched fields (`title`, `code`, `body`), four filters (`
 
 ## Ways to run it
 
-| Mode                       | Best for                                       | How                                                                  |
-| -------------------------- | ---------------------------------------------- | -------------------------------------------------------------------- |
-| **In your process**        | One app, a command-line tool, a desktop app    | `TalonNativeIndex` in TypeScript, Python or PHP; `NativeIndex` in Go |
-| **HTTP server**            | Several services or languages                  | `talonsearch serve`, over TCP or a Unix socket                       |
-| **Filled from a database** | Data that already lives in PostgreSQL or MySQL | A `source` in the config: follow a table, or re-run a query          |
-| **Live reader**            | Many app processes reading beside one writer   | `openReadOnlyLive`: sees new writes with no network call             |
-| **Inside SQLite**          | Apps already on SQLite                         | `CREATE VIRTUAL TABLE docs USING talonsearch(path='./docs')`         |
+| Mode                       | Best for                                       | How                                                          |
+| -------------------------- | ---------------------------------------------- | ------------------------------------------------------------ |
+| **In your process**        | One app, a command-line tool, a desktop app    | `TalonNativeIndex` in TypeScript, Python, PHP or Go          |
+| **HTTP server**            | Several services or languages                  | `talonsearch serve`, over TCP or a Unix socket               |
+| **Filled from a database** | Data that already lives in PostgreSQL or MySQL | A `source` in the config: follow a table, or re-run a query  |
+| **Live reader**            | Many app processes reading beside one writer   | `openReadOnlyLive`: sees new writes with no network call     |
+| **Inside SQLite**          | Apps already on SQLite                         | `CREATE VIRTUAL TABLE docs USING talonsearch(path='./docs')` |
 
 ## Languages
 
-| Language            | Package & docs                                         | Transports                                                    |
-| ------------------- | ------------------------------------------------------ | ------------------------------------------------------------- |
-| **TypeScript / JS** | [packages/talonsearch](packages/talonsearch/README.md) | `fetch` HTTP/UDS, Fetch & Node handlers, Bun FFI, Node-API    |
-| **Python**          | [packages/python](packages/python/README.md)           | stdlib HTTP/UDS + `ctypes` native FFI (`open_read_only_live`) |
-| **PHP**             | [packages/php](packages/php/README.md)                 | `ext-curl` HTTP/UDS + `ext-ffi` native (`openReadOnlyLive`)   |
-| **Go**              | [packages/go](packages/go/README.md)                   | pure-Go `net/http` TCP/UDS + runtime-loaded `NativeIndex`     |
+| Language            | Package & docs                                         | Transports                                                     |
+| ------------------- | ------------------------------------------------------ | -------------------------------------------------------------- |
+| **TypeScript / JS** | [packages/talonsearch](packages/talonsearch/README.md) | `fetch` HTTP/UDS, Fetch & Node handlers, Bun FFI, Node-API     |
+| **Python**          | [packages/python](packages/python/README.md)           | stdlib HTTP/UDS + `ctypes` native FFI (`open_read_only_live`)  |
+| **PHP**             | [packages/php](packages/php/README.md)                 | `ext-curl` HTTP/UDS + `ext-ffi` native (`openReadOnlyLive`)    |
+| **Go**              | [packages/go](packages/go/README.md)                   | pure-Go `net/http` TCP/UDS + runtime-loaded `TalonNativeIndex` |
 
 ## Search features
 

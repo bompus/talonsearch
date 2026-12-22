@@ -18,15 +18,15 @@ import (
 	"time"
 )
 
-// HTTPError is returned when talonsearchd replies with a non-2xx HTTP status.
-type HTTPError struct {
+// TalonHttpError is returned when talonsearchd replies with a non-2xx HTTP status.
+type TalonHttpError struct {
 	Status int
 	Code   string
 	Body   string
 	Msg    string
 }
 
-func (e *HTTPError) Error() string {
+func (e *TalonHttpError) Error() string {
 	return fmt.Sprintf("TalonSearch HTTP %d (%s): %s", e.Status, e.Code, e.Msg)
 }
 
@@ -443,16 +443,16 @@ func WithHTTPClient(hc *http.Client) ClientOption {
 	return func(c *clientConfig) { c.httpClient = hc }
 }
 
-// Client is a concurrency-safe, keep-alive HTTP/1.1 client for talonsearchd.
-type Client struct {
+// TalonHttpClient is a concurrency-safe, keep-alive HTTP/1.1 client for talonsearchd.
+type TalonHttpClient struct {
 	baseURL string
 	http    *http.Client
 	headers http.Header
 }
 
-// NewClient creates a Client targeting baseURL (e.g. "http://127.0.0.1:7700").
+// NewTalonHttpClient creates a TalonHttpClient targeting baseURL (e.g. "http://127.0.0.1:7700").
 // When WithUnixSocket is set, baseURL defaults to "http://localhost" if empty.
-func NewClient(baseURL string, opts ...ClientOption) *Client {
+func NewTalonHttpClient(baseURL string, opts ...ClientOption) *TalonHttpClient {
 	cfg := clientConfig{timeout: 10 * time.Second}
 	for _, opt := range opts {
 		if opt != nil {
@@ -482,7 +482,7 @@ func NewClient(baseURL string, opts ...ClientOption) *Client {
 		}
 		hc = &http.Client{Transport: tr, Timeout: cfg.timeout}
 	}
-	return &Client{
+	return &TalonHttpClient{
 		baseURL: strings.TrimRight(baseURL, "/"),
 		http:    hc,
 		headers: cfg.headers,
@@ -490,11 +490,11 @@ func NewClient(baseURL string, opts ...ClientOption) *Client {
 }
 
 // Close closes idle keep-alive connections held by the client transport.
-func (c *Client) Close() {
+func (c *TalonHttpClient) Close() {
 	c.http.CloseIdleConnections()
 }
 
-func (c *Client) Health(ctx context.Context) (*HealthResponse, error) {
+func (c *TalonHttpClient) Health(ctx context.Context) (*HealthResponse, error) {
 	var out HealthResponse
 	if err := c.doJSON(ctx, http.MethodGet, "/health", nil, &out); err != nil {
 		return nil, err
@@ -502,7 +502,7 @@ func (c *Client) Health(ctx context.Context) (*HealthResponse, error) {
 	return &out, nil
 }
 
-func (c *Client) ListIndexes(ctx context.Context) ([]string, error) {
+func (c *TalonHttpClient) ListIndexes(ctx context.Context) ([]string, error) {
 	var out []string
 	if err := c.doJSON(ctx, http.MethodGet, "/indexes", nil, &out); err != nil {
 		return nil, err
@@ -510,7 +510,7 @@ func (c *Client) ListIndexes(ctx context.Context) ([]string, error) {
 	return out, nil
 }
 
-func (c *Client) CreateIndex(ctx context.Context, name string, opts *CreateIndexOptions) (*SegmentMeta, error) {
+func (c *TalonHttpClient) CreateIndex(ctx context.Context, name string, opts *CreateIndexOptions) (*SegmentMeta, error) {
 	var body any = struct{}{}
 	if opts != nil {
 		body = opts
@@ -525,11 +525,11 @@ func (c *Client) CreateIndex(ctx context.Context, name string, opts *CreateIndex
 	return &out.Meta, nil
 }
 
-func (c *Client) DeleteIndex(ctx context.Context, name string) error {
+func (c *TalonHttpClient) DeleteIndex(ctx context.Context, name string) error {
 	return c.doJSON(ctx, http.MethodDelete, "/indexes/"+url.PathEscape(name), nil, nil)
 }
 
-func (c *Client) Stats(ctx context.Context, name string) (*StatsResponse, error) {
+func (c *TalonHttpClient) Stats(ctx context.Context, name string) (*StatsResponse, error) {
 	var out StatsResponse
 	if err := c.doJSON(ctx, http.MethodGet, "/indexes/"+url.PathEscape(name)+"/stats", nil, &out); err != nil {
 		return nil, err
@@ -537,7 +537,7 @@ func (c *Client) Stats(ctx context.Context, name string) (*StatsResponse, error)
 	return &out, nil
 }
 
-func (c *Client) Search(ctx context.Context, index, query string, opts *SearchOptions) (*SearchResponse, error) {
+func (c *TalonHttpClient) Search(ctx context.Context, index, query string, opts *SearchOptions) (*SearchResponse, error) {
 	payload := struct {
 		Q string `json:"q"`
 		SearchOptions
@@ -553,7 +553,7 @@ func (c *Client) Search(ctx context.Context, index, query string, opts *SearchOp
 }
 
 // SearchStructured executes a structured `SearchRequest` object (`{"query": {"kind": ...}, ...}`).
-func (c *Client) SearchStructured(ctx context.Context, index string, request map[string]any) (*SearchResponse, error) {
+func (c *TalonHttpClient) SearchStructured(ctx context.Context, index string, request map[string]any) (*SearchResponse, error) {
 	var out SearchResponse
 	if err := c.doJSON(ctx, http.MethodPost, "/indexes/"+url.PathEscape(index)+"/search", request, &out); err != nil {
 		return nil, err
@@ -561,7 +561,7 @@ func (c *Client) SearchStructured(ctx context.Context, index string, request map
 	return &out, nil
 }
 
-func (c *Client) MultiSearch(ctx context.Context, index string, items []MultiSearchItem) (*MultiSearchResponse, error) {
+func (c *TalonHttpClient) MultiSearch(ctx context.Context, index string, items []MultiSearchItem) (*MultiSearchResponse, error) {
 	if items == nil {
 		items = []MultiSearchItem{}
 	}
@@ -581,7 +581,7 @@ func indexRoute(index, rest string) string {
 
 // Upsert adds or replaces documents: one struct or map, or a slice of them. It returns how many
 // were written. Large slices are sent in batches, so an error partway leaves earlier batches written.
-func (c *Client) Upsert(ctx context.Context, index string, docs any) (int, error) {
+func (c *TalonHttpClient) Upsert(ctx context.Context, index string, docs any) (int, error) {
 	total := 0
 	err := eachBatch(docs, func(batch json.RawMessage) error {
 		var out struct {
@@ -596,13 +596,13 @@ func (c *Client) Upsert(ctx context.Context, index string, docs any) (int, error
 
 // Update changes only the given fields of one document. It reports false when the document does
 // not exist. changes is a map or a struct whose unset fields are omitted from its JSON.
-func (c *Client) Update(ctx context.Context, index string, id, changes any) (bool, error) {
+func (c *TalonHttpClient) Update(ctx context.Context, index string, id, changes any) (bool, error) {
 	if _, err := idList([]any{id}); err != nil {
 		return false, err
 	}
 	route := indexRoute(index, "documents/"+url.PathEscape(fmt.Sprint(id)))
 	err := c.doJSON(ctx, http.MethodPatch, route, changes, nil)
-	var he *HTTPError
+	var he *TalonHttpError
 	if errors.As(err, &he) && he.Code == "document_not_found" {
 		return false, nil
 	}
@@ -610,7 +610,7 @@ func (c *Client) Update(ctx context.Context, index string, id, changes any) (boo
 }
 
 // UpdateMany changes only the fields present in each document. Every document carries its ID.
-func (c *Client) UpdateMany(ctx context.Context, index string, docs any) (*UpdateReport, error) {
+func (c *TalonHttpClient) UpdateMany(ctx context.Context, index string, docs any) (*UpdateReport, error) {
 	total := &UpdateReport{}
 	err := eachBatch(docs, func(batch json.RawMessage) error {
 		var out UpdateReport
@@ -625,7 +625,7 @@ func (c *Client) UpdateMany(ctx context.Context, index string, docs any) (*Updat
 // Sync makes the index match docs exactly: it writes what changed and deletes what is missing.
 // Nothing is deleted unless every document arrives, and an empty input is refused unless
 // AllowEmpty. Use BeginSync to stream documents from a cursor.
-func (c *Client) Sync(ctx context.Context, index string, docs any, opts *SyncOptions) (*SyncReport, error) {
+func (c *TalonHttpClient) Sync(ctx context.Context, index string, docs any, opts *SyncOptions) (*SyncReport, error) {
 	if opts == nil {
 		opts = &SyncOptions{}
 	}
@@ -646,7 +646,7 @@ func (c *Client) Sync(ctx context.Context, index string, docs any, opts *SyncOpt
 
 // SyncSession is an open sync: call Put as often as needed, then Commit.
 type SyncSession struct {
-	client *Client
+	client *TalonHttpClient
 	route  string
 }
 
@@ -660,7 +660,7 @@ func checkSyncFilter(filter *FilterSpec) error {
 }
 
 // BeginSync starts a sync. filter, when set, limits which documents may be deleted.
-func (c *Client) BeginSync(ctx context.Context, index string, filter *FilterSpec) (*SyncSession, error) {
+func (c *TalonHttpClient) BeginSync(ctx context.Context, index string, filter *FilterSpec) (*SyncSession, error) {
 	var out struct {
 		SyncID string `json:"sync_id"`
 	}
@@ -700,7 +700,7 @@ func (s *SyncSession) Abort(ctx context.Context) error {
 }
 
 // IngestSegment writes one batch directly as a segment. Upsert does this itself for large batches.
-func (c *Client) IngestSegment(ctx context.Context, index string, docs any, threads int) (int, error) {
+func (c *TalonHttpClient) IngestSegment(ctx context.Context, index string, docs any, threads int) (int, error) {
 	route := indexRoute(index, "documents?mode=segment")
 	if threads > 0 {
 		route += "&threads=" + strconv.Itoa(threads)
@@ -715,7 +715,7 @@ func (c *Client) IngestSegment(ctx context.Context, index string, docs any, thre
 }
 
 // GetDoc returns (nil, nil) when the document does not exist or has been deleted.
-func (c *Client) GetDoc(ctx context.Context, index string, id uint64) (*Doc, error) {
+func (c *TalonHttpClient) GetDoc(ctx context.Context, index string, id uint64) (*Doc, error) {
 	var out Doc
 	found, err := c.GetInto(ctx, index, id, &out)
 	if !found {
@@ -725,13 +725,13 @@ func (c *Client) GetDoc(ctx context.Context, index string, id uint64) (*Doc, err
 }
 
 // GetInto reads a document into your own struct or map. It reports false when there is none.
-func (c *Client) GetInto(ctx context.Context, index string, id, out any) (bool, error) {
+func (c *TalonHttpClient) GetInto(ctx context.Context, index string, id, out any) (bool, error) {
 	if _, err := idList([]any{id}); err != nil {
 		return false, err
 	}
 	route := indexRoute(index, "documents/"+url.PathEscape(fmt.Sprint(id)))
 	err := c.doJSON(ctx, http.MethodGet, route, nil, out)
-	var he *HTTPError
+	var he *TalonHttpError
 	if errors.As(err, &he) && he.Status == http.StatusNotFound && he.Code == "document_not_found" {
 		return false, nil
 	}
@@ -739,7 +739,7 @@ func (c *Client) GetInto(ctx context.Context, index string, id, out any) (bool, 
 }
 
 // GetDocs returns one entry per ID, nil where there is no document.
-func (c *Client) GetDocs(ctx context.Context, index string, ids []uint64) ([]*Doc, error) {
+func (c *TalonHttpClient) GetDocs(ctx context.Context, index string, ids []uint64) ([]*Doc, error) {
 	if ids == nil {
 		ids = []uint64{}
 	}
@@ -754,7 +754,7 @@ func (c *Client) GetDocs(ctx context.Context, index string, ids []uint64) ([]*Do
 }
 
 // Delete removes documents by ID (integers or strings) and ignores IDs that are not stored.
-func (c *Client) Delete(ctx context.Context, index string, ids ...any) error {
+func (c *TalonHttpClient) Delete(ctx context.Context, index string, ids ...any) error {
 	list, err := idList(ids)
 	if err != nil {
 		return err
@@ -763,11 +763,11 @@ func (c *Client) Delete(ctx context.Context, index string, ids ...any) error {
 }
 
 // Persist returns once every write that finished before the call survives a power loss.
-func (c *Client) Persist(ctx context.Context, index string) error {
+func (c *TalonHttpClient) Persist(ctx context.Context, index string) error {
 	return c.doJSON(ctx, http.MethodPost, indexRoute(index, "persist"), struct{}{}, nil)
 }
 
-func (c *Client) Flush(ctx context.Context, index string, threads int) (*SegmentMeta, error) {
+func (c *TalonHttpClient) Flush(ctx context.Context, index string, threads int) (*SegmentMeta, error) {
 	var body any = struct{}{}
 	if threads > 0 {
 		body = struct {
@@ -784,7 +784,7 @@ func (c *Client) Flush(ctx context.Context, index string, threads int) (*Segment
 	return &out.Meta, nil
 }
 
-func (c *Client) Compact(ctx context.Context, index string, threads int) (*SegmentMeta, error) {
+func (c *TalonHttpClient) Compact(ctx context.Context, index string, threads int) (*SegmentMeta, error) {
 	var body any = struct{}{}
 	if threads > 0 {
 		body = struct {
@@ -801,7 +801,7 @@ func (c *Client) Compact(ctx context.Context, index string, threads int) (*Segme
 	return &out.Meta, nil
 }
 
-func (c *Client) doJSON(ctx context.Context, method, route string, reqBody, out any) error {
+func (c *TalonHttpClient) doJSON(ctx context.Context, method, route string, reqBody, out any) error {
 	var reader io.Reader
 	if reqBody != nil {
 		raw, err := json.Marshal(reqBody)
@@ -849,7 +849,7 @@ func (c *Client) doJSON(ctx context.Context, method, route string, reqBody, out 
 				msg = msg[:1000]
 			}
 		}
-		return &HTTPError{Status: resp.StatusCode, Code: code, Body: string(body), Msg: msg}
+		return &TalonHttpError{Status: resp.StatusCode, Code: code, Body: string(body), Msg: msg}
 	}
 	if out != nil && len(body) > 0 {
 		return json.Unmarshal(body, out)
