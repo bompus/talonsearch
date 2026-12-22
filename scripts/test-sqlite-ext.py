@@ -111,6 +111,19 @@ def main() -> int:
         except sqlite3.OperationalError as e:
             assert "the most is 256" in str(e), e
 
+        # A negative LIMIT means no limit, and a LIMIT of 0 means no rows.
+        every = "SELECT rowid FROM docs WHERE docs MATCH 'family | overtime | worktrees'"
+        rows = con.execute(every).fetchall()
+        assert len(rows) >= 2, rows
+        for limit, want in (
+            ("-1", rows),
+            ("-1 OFFSET 1", rows[1:]),
+            ("0", []),
+            ("1 OFFSET 1", rows[1:2]),
+        ):
+            got = con.execute(f"{every} LIMIT {limit}").fetchall()
+            assert got == want, f"LIMIT {limit}: expected {want}, got {got}"
+
         # Standard SQL JOIN against a relational SQLite table.
         con.execute("CREATE TABLE owners(doc_id INTEGER PRIMARY KEY, owner TEXT)")
         con.execute("INSERT INTO owners VALUES (1, 'Alice'), (3, 'Bob')")

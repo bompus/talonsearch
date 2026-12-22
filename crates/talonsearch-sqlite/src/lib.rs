@@ -961,11 +961,11 @@ unsafe extern "C" fn x_filter(
                 }
                 TAG_SORT_BY => sort_by = parse_sort_by(&val_to_string(a, val)),
                 TAG_LIMIT => {
-                    let v = (a.value_int64)(val);
-                    if v <= 0 {
-                        return SQLITE_OK;
+                    // A negative limit means none.
+                    match (a.value_int64)(val) {
+                        0 => return SQLITE_OK,
+                        v => pushed_limit = usize::try_from(v).ok(),
                     }
-                    pushed_limit = Some(v as usize);
                 }
                 TAG_OFFSET => {
                     let v = (a.value_int64)(val);

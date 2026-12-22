@@ -36,6 +36,7 @@ All notable changes to TalonSearch are documented in this file.
 
 ### Fixed
 
+- SQLite: `LIMIT -1`, which means no limit, returned no rows.
 - SQLite: a row's columns, score and snippet always come from the version of the document that matched. A write between the search and reading the columns could change them, or make them NULL, for a `MATCH` with a row ID.
 - **A search could return another tenant's document.** If a document in memory was replaced between matching and building the result, the search returned the new version, even one outside its filter. It now returns the version that matched.
 - **Replaced and deleted documents coming back.** After an index restarted with changes still in its log, flushed them and restarted again, older copies of those documents could reappear in results. Rebuild an index that may have been affected.
