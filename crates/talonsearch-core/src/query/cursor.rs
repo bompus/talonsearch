@@ -126,7 +126,7 @@ pub(super) struct PostingCursor<'a> {
     cached_pos_block: u32,
     shallow_idx: u32,
     shallow_off: usize,
-    pub(super) shallow_hdr: BlockHeader,
+    shallow_hdr: BlockHeader,
 }
 
 #[inline]
@@ -659,6 +659,16 @@ impl<'a> PostingCursor<'a> {
             }
         }
         (self.shallow_hdr.block_max_score(self.term_idf), self.shallow_hdr.last_doc)
+    }
+
+    /// The block that `shallow_seek_block_max(target_doc)` took its bound from.
+    #[inline]
+    pub(super) fn shallow_block(&self, target_doc: u32) -> &BlockHeader {
+        if target_doc <= self.hdr.last_doc {
+            &self.hdr
+        } else {
+            &self.shallow_hdr
+        }
     }
 
     #[inline]

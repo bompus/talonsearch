@@ -211,46 +211,10 @@ fn run_segments_scored<F>(
         return;
     }
 
-    // Seed exact `(kth_score, kth_max_ext)` from segment 0 when running serially (e.g. single-term
-    // unfiltered queries where seg 0 takes ~5 us and lets all remaining segments skip in O(1)).
-    let mut seed_kth_score = 0.0f32;
-    let mut seed_kth_max_ext = u64::MAX;
     let mut running_thr = RunningThreshold::new(if can_share_threshold { fetch_limit } else { 0 });
-    let start_idx = if can_share_threshold && segments.len() >= 2 && fetch_limit > 0 {
-        let (mut h0, t0, f0) = run_one(0, &segments[0], &tombstones[0], 0.0);
-        *total_hits += t0;
-        if h0.len() >= fetch_limit {
-            seed_kth_score = h0[fetch_limit - 1].score;
-            seed_kth_max_ext =
-                h0.iter().take(fetch_limit).map(|h| h.ext_id).max().unwrap_or(u64::MAX);
-        }
-        running_thr.push_hits(&h0);
-        all_hits.append(&mut h0);
-        if let Some(fc) = f0 {
-            merge_into_opt_facets(merged_facets, fc);
-        }
-        1usize
-    } else {
-        0usize
-    };
-
-    for seg_idx in start_idx..segments.len() {
-        let seg = &segments[seg_idx];
-        let ts = &tombstones[seg_idx];
-        let seg_threshold = if seg_idx > 0 && can_share_threshold {
-            let dyn_thr = running_thr.lower_bound();
-            if seed_kth_score > 0.0
-                && segments[0].docids_monotonic()
-                && seg.docids_monotonic()
-                && seg.min_ext_id > seed_kth_max_ext
-            {
-                seed_kth_score.max(dyn_thr)
-            } else {
-                dyn_thr
-            }
-        } else {
-            0.0
-        };
+    for (seg_idx, (seg, ts)) in segments.iter().zip(tombstones).enumerate() {
+        // Just under the last kept score: a doc that equals it can still rank first in its place.
+        let seg_threshold = if can_share_threshold { running_thr.lower_bound() } else { 0.0 };
         let (mut seg_hits, seg_total, seg_facets) = run_one(seg_idx, seg, ts, seg_threshold);
         *total_hits += seg_total;
         if can_share_threshold {
@@ -513,6 +477,11 @@ fn execute_search_multi_inner(
                                 break;
                             }
                         }
+                        // The bonus is for docs with every word, so a segment without one of them
+                        // has none.
+                        let bonus = req.enable_proximity_boost
+                            && !has_syn
+                            && metas.len() == flat_stems.len();
                         if metas.is_empty() {
                             (Vec::new(), 0)
                         } else if use_general {
@@ -530,7 +499,7 @@ fn execute_search_multi_inner(
                                 fetch_limit,
                                 seg_threshold,
                                 req.need_exact_total,
-                                req.enable_proximity_boost && !has_syn,
+                                bonus,
                                 facet_bm_out,
                             )
                         } else {
@@ -546,7 +515,7 @@ fn execute_search_multi_inner(
                                 fetch_limit,
                                 seg_threshold,
                                 req.need_exact_total,
-                                req.enable_proximity_boost && !has_syn,
+                                bonus,
                                 facet_bm_out,
                             )
                         }
@@ -892,7 +861,14 @@ fn execute_search_multi_inner(
                         .then_with(|| a.internal_doc.cmp(&b.internal_doc))
                         .then_with(|| a.ext_id.cmp(&b.ext_id))
                 });
-                let check_len = all_hits.len().min(fetch_limit.saturating_add(1));
+                // Everything that ties with the last result of the page can take its place.
+                let mut check_len = all_hits.len().min(fetch_limit);
+                while (1..all_hits.len()).contains(&check_len)
+                    && all_hits[check_len].score.to_bits()
+                        == all_hits[check_len - 1].score.to_bits()
+                {
+                    check_len += 1;
+                }
                 let has_cross_seg_tie = all_hits[..check_len].windows(2).any(|w| {
                     w[0].score.to_bits() == w[1].score.to_bits() && w[0].seg_idx != w[1].seg_idx
                 });

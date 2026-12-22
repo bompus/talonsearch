@@ -528,8 +528,9 @@ pub(super) fn search_l1_terms_general(
     // Rare-first AND conjunction pushdown: intersects cursors with `advance_to` and decodes
     // positions ONLY for docs that survive all terms + filter + tombstones + upper-bound pruning.
     if require_all && need_cnt >= 2 {
-        let mut resolved_metas: Vec<(&[u8], &[u8], ScoredMeta)> = Vec::with_capacity(need_cnt);
-        for &sm in metas {
+        let mut resolved_metas: Vec<(&[u8], &[u8], ScoredMeta, usize)> =
+            Vec::with_capacity(need_cnt);
+        for (i, &sm) in metas.iter().enumerate() {
             if use_title_index {
                 let Some(tm) = seg.resolve_title_meta(sm.tid, sm.meta) else {
                     return (Vec::new(), 0);
@@ -538,12 +539,14 @@ pub(super) fn search_l1_terms_general(
                     &seg.title_postings_mmap[..],
                     &seg.title_positions_mmap[..],
                     ScoredMeta::with_global_idf(sm.tid, tm, sm.term_idf),
+                    i,
                 ));
             } else {
-                resolved_metas.push((&seg.postings_mmap[..], &seg.positions_mmap[..], sm));
+                resolved_metas.push((&seg.postings_mmap[..], &seg.positions_mmap[..], sm, i));
             }
         }
-        resolved_metas.sort_unstable_by_key(|(_, _, sm)| sm.meta.df);
+        resolved_metas.sort_by_key(|(_, _, sm, _)| sm.meta.df);
+        let mut parts = vec![0.0f32; need_cnt];
         let mut rem_ub: Vec<f32> = vec![0.0; need_cnt];
         let mut acc_ub = 0.0f32;
         for i in (0..need_cnt).rev() {
@@ -555,7 +558,7 @@ pub(super) fn search_l1_terms_general(
         }
         let mut cursors: Vec<PostingCursor<'_>> = resolved_metas
             .iter()
-            .map(|&(p_ref, _, sm)| {
+            .map(|&(p_ref, _, sm, _)| {
                 let mut c = PostingCursor::new(p_ref, sm);
                 if let Some((lo, _)) = bounds {
                     c.advance_to(bp, lo);
@@ -606,6 +609,7 @@ pub(super) fn search_l1_terms_general(
                         eval_term_doc(c, resolved_metas[i].1, &mut pos_caches[i], &mut pos_vec)
                     {
                         total_sc += sc;
+                        parts[resolved_metas[i].3] = sc;
                         flags &= c.current_packed_tf(bp);
                         if prune_active && total_sc + rem_ub[i] <= threshold {
                             all_ok = false;
@@ -617,6 +621,8 @@ pub(super) fn search_l1_terms_general(
                     }
                 }
                 if all_ok {
+                    // In query order, since the last bits of a sum depend on its order.
+                    let total_sc = parts.iter().sum::<f32>();
                     total += 1;
                     if need_bm {
                         matched_bm.insert(target);
@@ -994,8 +1000,9 @@ fn search_and_boosted(
     let has_tombstones = !tombstones.is_empty();
     let bounds = filter_doc_bounds(filter_bm, filter_range);
     let hi_bound = bounds.map_or(u32::MAX, |(_, hi)| hi);
-    let mut rarest_first = metas.to_vec();
-    rarest_first.sort_unstable_by_key(|sm| sm.meta.df);
+    let mut order: Vec<usize> = (0..n).collect();
+    order.sort_by_key(|&i| metas[i].meta.df);
+    let rarest_first: Vec<ScoredMeta> = order.iter().map(|&i| metas[i]).collect();
     let unit = 0.85 * metas.iter().map(|sm| sm.term_idf).sum::<f32>();
     // Every doc with all the words: its plain score, which fields hold them all, and the most the
     // bonus could make of it.
@@ -1019,12 +1026,15 @@ fn search_and_boosted(
         if !doc_passes_filter(doc, filter_bm, filter_range, has_tombstones, tombstones) {
             continue;
         }
-        let (mut score, mut flags) = (0.0f32, 3u32);
-        for c in &mut cursors {
+        // Added up in the order of the query, because which word is rarest differs by segment and
+        // the last bits of a sum depend on its order.
+        let (mut parts, mut flags) = ([0.0f32; MAX_BOOSTED_TERMS], 3u32);
+        for (c, &i) in cursors.iter_mut().zip(&order) {
             let qtf = c.current_packed_tf(bp);
-            score += bm25f_score_from_qtf(c.term_idf, qtf);
+            parts[i] = bm25f_score_from_qtf(c.term_idf, qtf);
             flags &= qtf;
         }
+        let score = parts[..n].iter().sum::<f32>();
         // Bit 0: every word is in the title or code. Bit 1: every word is in the title.
         if field_mask == FieldMask::TitleAndCode && flags & 1 == 0 {
             continue;
@@ -1274,9 +1284,11 @@ pub(super) fn search_l1_metas_scored(
         )
     };
 
-    let Some((mut docs, _)) = boosted else {
+    let Some((mut docs, seen)) = boosted else {
         return (base, total);
     };
+    // The plain look may have skipped the docs that were already scored with their bonus.
+    let total = total.max(seen);
     if !require_all {
         docs.extend(base.into_iter().filter(|sd| !sd.all_terms_matched));
         docs.sort_by(|a, b| b.score.total_cmp(&a.score).then_with(|| a.doc_id.cmp(&b.doc_id)));
@@ -2212,7 +2224,7 @@ pub(super) fn search_or_bmw_2(
                 }
                 let (bm_a, end_a) = a.shallow_seek_block_max(db);
                 let (bm_b, end_b) = (b.hdr.block_max_score(b.term_idf), b.hdr.last_doc);
-                let b_prox = block_prox_bound(&a.shallow_hdr, &b.hdr);
+                let b_prox = block_prox_bound(a.shallow_block(db), &b.hdr);
                 if bm_a + bm_b + b_prox <= threshold {
                     let target = end_a.min(end_b).saturating_add(1).max(db.saturating_add(1));
                     a.advance_to(bp, target);
@@ -2775,7 +2787,7 @@ pub(super) fn search_and_2(
                     break;
                 }
                 let bm0 = c0.hdr.block_max_score(c0.term_idf);
-                let b_prox = block_prox_bound(&c0.hdr, &c1.shallow_hdr);
+                let b_prox = block_prox_bound(&c0.hdr, c1.shallow_block(target));
                 if bm0 + bm1 + b_prox <= threshold {
                     let jump = c0.hdr.last_doc.min(end1).saturating_add(1);
                     c0.advance_to(bp, jump);
@@ -2854,14 +2866,15 @@ pub(super) fn search_and(
     if seeded && metas.iter().map(|sm| sm.max_score).sum::<f32>() <= initial_threshold {
         return (Vec::new(), 0);
     }
-    let mut sorted_metas = metas.to_vec();
-    sorted_metas.sort_unstable_by_key(|sm| sm.meta.df);
+    let mut order: Vec<usize> = (0..metas.len()).collect();
+    order.sort_by_key(|&i| metas[i].meta.df);
+    let mut parts = vec![0.0f32; metas.len()];
     let bounds = filter_doc_bounds(filter_bm, filter_range);
     let hi_bound = bounds.map_or(u32::MAX, |(_, hi)| hi);
-    let mut cursors: Vec<PostingCursor<'_>> = sorted_metas
+    let mut cursors: Vec<PostingCursor<'_>> = order
         .iter()
-        .map(|&sm| {
-            let mut c = PostingCursor::new(&seg.postings_mmap, sm);
+        .map(|&i| {
+            let mut c = PostingCursor::new(&seg.postings_mmap, metas[i]);
             if let Some((lo, _)) = bounds {
                 c.advance_to(bp, lo);
             }
@@ -2934,16 +2947,16 @@ pub(super) fn search_and(
 
         if doc_passes_filter(target, filter_bm, filter_range, has_tombstones, tombstones) {
             let mut field_ok = true;
-            let mut score = 0.0f32;
-            for c in &mut cursors {
+            for (c, &i) in cursors.iter_mut().zip(&order) {
                 let qtf = c.current_packed_tf(bp);
                 if field_mask == FieldMask::TitleAndCode && (qtf & 1) == 0 {
                     field_ok = false;
                     break;
                 }
-                score += bm25f_score_from_qtf(c.term_idf, qtf);
+                parts[i] = bm25f_score_from_qtf(c.term_idf, qtf);
             }
             if field_ok {
+                let score = parts.iter().sum::<f32>();
                 total_hits += 1;
                 if let Some(ref mut fbm) = facet_acc {
                     fbm.insert(target);

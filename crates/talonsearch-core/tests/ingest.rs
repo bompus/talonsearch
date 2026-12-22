@@ -626,7 +626,7 @@ fn close_words_win_behind_many_better_plain_scores() {
     let docs = (1..=6_000u64).map(|id| {
         let (title, body) = match id {
             1..=500 => ("apple", format!("apple {gap} pear {gap} plum")),
-            501..=520 => ("fruit", "apple pear plum".to_owned()),
+            501..=520 => ("fruit", format!("apple pear plum {gap} {gap}")),
             _ => ("other", gap.clone()),
         };
         DocInput { id, title: title.into(), body, ..DocInput::default() }
@@ -652,6 +652,187 @@ fn close_words_win_behind_many_better_plain_scores() {
                 let what = format!("{q} weights:{} {exact} {facets}", field_weights.is_some());
                 assert_eq!(ids, (501..=520).collect::<Vec<_>>(), "{what}");
                 assert!(!(exact || facets) || found.total_hits == 520, "{what}");
+            }
+        }
+    }
+}
+
+/// Runs `q` on every segment layout of the same docs. Whatever the layout, and whether or not a
+/// count or facets are wanted, the page must be `want`.
+fn assert_page(
+    layouts: &[&[&[DocInput]]],
+    q: &str,
+    limit: usize,
+    tenant: Option<u32>,
+    want: &[u64],
+) {
+    use talonsearch_core::parser::parse_query;
+    for (l, layout) in layouts.iter().enumerate() {
+        let dir = TempDir::new(&format!("layout_{:?}", std::thread::current().id()));
+        let eng = TalonEngine::open_or_create(&dir.0, IndexSchema::default()).unwrap();
+        for docs in *layout {
+            eng.upsert(docs.to_vec()).unwrap();
+            eng.flush_l0(2).unwrap();
+        }
+        for (exact, facets) in [(false, false), (true, false), (false, true)] {
+            let mut req = parse_query(q, limit);
+            req.need_exact_total = exact;
+            req.need_facets = facets;
+            req.filter.tenant_id = tenant;
+            let found = eng.search(&req);
+            let ids: Vec<u64> = found.hits.iter().map(|h| h.id).collect();
+            assert_eq!(ids, want, "{q} layout {l} exact {exact} facets {facets}");
+            assert!(found.total_hits >= ids.len() as u64, "{q}: {} hits", found.total_hits);
+        }
+    }
+}
+
+fn row(id: u64, tenant_id: u32, title: &str, code: &str, body: &str) -> DocInput {
+    let (title, code, body) = (title.into(), code.into(), body.into());
+    DocInput { id, tenant_id, title, code, body, ..DocInput::default() }
+}
+
+#[test]
+fn a_full_page_of_close_words_counts_itself() {
+    let docs: Vec<DocInput> = (1..=5_000)
+        .map(|i| row(i, 1, if i <= 20 { "apple pear plum" } else { "other" }, "", "filler"))
+        .collect();
+    assert_page(&[&[&docs]], "apple | pear | plum", 20, None, &(1..=20).collect::<Vec<_>>());
+}
+
+/// The first segment sets a high bar with close words in a body. In the second, the filter jumps
+/// over a block of body matches into one with a better match in a code.
+#[test]
+fn a_block_without_code_matches_does_not_hide_one_with_them() {
+    let strong = vec![row(1, 2, "x", "", "apple pear apple pear apple pear")];
+    let mut docs: Vec<DocInput> =
+        (11..=138).map(|i| row(i, 1, "x", "", "apple and one pear")).collect();
+    docs.push(row(201, 2, "x", "", "apple one pear"));
+    docs.push(row(202, 2, "x", "apple pear", "y"));
+    for q in ["apple AND pear", "apple | pear"] {
+        assert_page(&[&[&strong, &docs], &[&docs, &strong]], q, 1, Some(2), &[202]);
+    }
+}
+
+#[test]
+fn equal_scores_rank_the_same_in_any_segment_layout() {
+    for q in ["apple", "apple AND pear", "apple | pear | plum", "apple AND pear AND plum"] {
+        let (a, b) = (row(1, 2, "apple pear plum", "", "x"), row(2, 1, "apple pear plum", "", "x"));
+        let (one, two) = (vec![a.clone()], vec![b.clone()]);
+        assert_page(&[&[&one, &two], &[&two, &one], &[&[a, b]]], q, 1, None, &[2]);
+    }
+}
+
+#[test]
+fn a_word_that_a_segment_lacks_earns_no_bonus_there() {
+    let gap = "lorem ipsum dolor amet ".repeat(8);
+    let mut docs: Vec<DocInput> = (1..=100)
+        .map(|i| row(i, 1, "apple", "", &format!("apple {gap} pear {gap} plum")))
+        .collect();
+    let close = format!("apple pear plum {gap} {gap}");
+    docs.extend((501..=520).map(|i| row(i, 1, "fruit", "", &close)));
+    docs.extend((1_001..=4_000).map(|i| row(i, 1, "other", "", &gap)));
+    let mut with_kiwi = docs.clone();
+    with_kiwi.push(row(9_999, 1, "other", "", "nothing"));
+    let want: Vec<u64> = (1..=20).collect();
+    assert_page(&[&[&docs], &[&with_kiwi]], "apple | pear | plum | kiwi", 20, None, &want);
+}
+
+#[test]
+fn scores_do_not_depend_on_which_word_is_rarest_in_a_segment() {
+    use talonsearch_core::parser::parse_query;
+    let dir = TempDir::new("order");
+    let eng = TalonEngine::open_or_create(&dir.0, IndexSchema::default()).unwrap();
+    let mut id = 0;
+    for counts in [[3, 5, 4], [5, 4, 6]] {
+        let mut docs = Vec::new();
+        for (word, n) in ["apple", "pear", "plum"].iter().zip(counts) {
+            for _ in 1..n {
+                id += 1;
+                docs.push(row(id, 1, "x", "", &format!("{word} one two")));
+            }
+        }
+        id += 1;
+        docs.push(row(id, 1, "x", "", "apple pear plum"));
+        // 12,000 docs in all, for which the three contributions add up differently by order.
+        let first = 100_000 * id;
+        docs.extend((docs.len()..6_000).map(|i| row(first + i as u64, 1, "x", "", "a b c")));
+        eng.upsert(docs).unwrap();
+        eng.flush_l0(2).unwrap();
+    }
+    for q in ["apple | pear | plum", "apple AND pear AND plum", "@body apple | pear | plum"] {
+        for bonus in [true, false] {
+            let mut req = parse_query(q, 2);
+            req.enable_proximity_boost = bonus;
+            let hits = eng.search(&req).hits;
+            assert_eq!(hits[0].score.to_bits(), hits[1].score.to_bits(), "{q} {bonus}");
+            assert!(hits[0].id < hits[1].id, "{q} {bonus}");
+        }
+    }
+}
+
+/// Random small corpora, queries, filters and layouts: each short page must be the top of the whole
+/// list, down to the last bit of the scores, with and without a count, facets and weights.
+#[test]
+fn random_pages_are_the_top_of_the_whole_list() {
+    use talonsearch_core::{doc::FieldWeights, parser::parse_query};
+    let words = ["apple", "pear", "plum", "kiwi", "fig", "x", "y", "z"];
+    let seed = std::cell::Cell::new(0u64);
+    let pick = |n: usize| {
+        let next = seed.get().wrapping_mul(6_364_136_223_846_793_005);
+        seed.set(next.wrapping_add(1_442_695_040_888_963_407));
+        (seed.get() >> 33) as usize % n
+    };
+    for round in 0..12 {
+        seed.set(round as u64);
+        let dir = TempDir::new("random");
+        let eng = TalonEngine::open_or_create(&dir.0, IndexSchema::default()).unwrap();
+        for part in 0..=(round % 4) {
+            let docs = (0..700).map(|i| {
+                let text = |most: usize, rare: usize| -> String {
+                    let n = if pick(rare) == 0 { 1 + pick(most) } else { 0 };
+                    (0..n).map(|_| words[pick(words.len())]).collect::<Vec<_>>().join(" ")
+                };
+                // Whole tenants without titles or codes give blocks that differ in their fields.
+                let (title, code, body) = match i / 175 {
+                    0 => (String::new(), String::new(), text(6, 1)),
+                    1 => (String::new(), text(4, 1), text(6, 2)),
+                    2 => (text(4, 1), text(3, 3), text(6, 2)),
+                    _ => (text(3, 9), text(3, 5), text(8, 1)),
+                };
+                let id = (part * 700 + i) as u64 + 1;
+                DocInput { tenant_id: (i / 175) as u32, ..row(id, 0, &title, &code, &body) }
+            });
+            eng.upsert(docs.collect()).unwrap();
+            eng.flush_l0(2).unwrap();
+        }
+        for _ in 0..150 {
+            let n = 2 + pick(3);
+            let joiner = [" | ", " AND "][pick(2)];
+            let field = ["", "", "@(title,code) ", "@body ", "@title "][pick(5)];
+            let chosen: Vec<&str> = (0..n).map(|_| words[pick(words.len())]).collect();
+            let q = format!("{field}{}", chosen.join(joiner));
+            let mut req = parse_query(&q, 1);
+            req.filter.tenant_id = [None, Some(pick(4) as u32)][pick(2)];
+            req.enable_proximity_boost = pick(5) != 0;
+            req.field_weights =
+                (pick(4) == 0).then_some(FieldWeights { title: 2.0, code: 3.0, body: 1.0 });
+            let mut run = |limit: usize, exact: bool, facets: bool| {
+                (req.limit, req.need_exact_total, req.need_facets) = (limit, exact, facets);
+                let found = eng.search_unclamped(&req);
+                let hits = found.hits.iter().map(|h| (h.id, h.score.to_bits())).collect::<Vec<_>>();
+                (hits, found.total_hits as usize)
+            };
+            let (all, total) = run(100_000, true, false);
+            assert_eq!(all.len(), total, "{q}");
+            for limit in [1, 3, 20] {
+                for (exact, facets) in [(false, false), (true, false), (false, true)] {
+                    let (page, count) = run(limit, exact, facets);
+                    let what = format!("round {round} {q} limit {limit} {exact} {facets}");
+                    assert_eq!(page, all[..limit.min(total)], "{what}");
+                    assert!(count >= page.len() && count <= total, "{what}: {count} of {total}");
+                    assert!(!(exact || facets) || count == total, "{what}: {count} of {total}");
+                }
             }
         }
     }
