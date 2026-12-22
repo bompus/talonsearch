@@ -10,11 +10,12 @@ members = [
   "crates/talonsearch-mysql-cdc",
   "crates/talonsearch-sqlite",
 ]
+exclude = ["crates/bun-malloc"]
 
 [workspace.package]
 version = "0.1.0"
 edition = "2021"
-rust-version = "1.89"
+rust-version = "1.90"
 license = "MIT"
 repository = "https://github.com/bompus/talonsearch"
 authors = ["bompus <bompus@users.noreply.github.com>"]
@@ -67,7 +68,7 @@ arc-swap = "1.7"
 bitpacking = "0.9"
 crc32fast = "1.4"
 memmap2 = "0.9"
-mimalloc = { version = "0.1", default-features = false }
+bun_malloc = { path = "crates/bun-malloc" }
 parking_lot = "0.12"
 rayon = "1.10"
 roaring = "0.12"

@@ -3,7 +3,7 @@ name = "talonsearch-mysql-cdc"
 description = "Pure-Rust MySQL and MariaDB binlog v4 row-based CDC decoder, TLS/auth streamer, and snapshot-backfill connector for TalonSearch"
 version.workspace = true
 edition.workspace = true
-rust-version.workspace = true
+rust-version = "1.100"
 license.workspace = true
 repository.workspace = true
 authors.workspace = true
@@ -13,7 +13,6 @@ workspace = true
 
 [dependencies]
 crc32fast.workspace = true
-mimalloc.workspace = true
 ring = "0.17"
 rustc-hash.workspace = true
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
@@ -21,3 +20,7 @@ serde.workspace = true
 serde_json.workspace = true
 talonsearch-cdc-common = { path = "../talonsearch-cdc-common" }
 talonsearch-core = { path = "../talonsearch-core" }
+
+# The processors that Bun's allocator is written for. Others keep the system's.
+[target.'cfg(any(target_arch = "x86_64", target_arch = "aarch64"))'.dependencies]
+bun_malloc.workspace = true

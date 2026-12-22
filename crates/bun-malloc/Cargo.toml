@@ -1,0 +1,20 @@
+# Bun's memory allocator. Files next to this one come from oven-sh/bun: see README.md.
+[package]
+name = "bun_malloc"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.100"
+license = "MIT"
+repository = "https://github.com/oven-sh/bun"
+publish = false
+
+[lib]
+path = "lib.rs"
+doctest = false
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[lints.rust]
+unexpected_cfgs = { level = "allow" }
+dead_code = "allow"

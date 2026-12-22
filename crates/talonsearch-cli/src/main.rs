@@ -23,8 +23,9 @@ use talonsearch_core::{
 };
 use talonsearchd::{ManagedIndex, ServerOptions};
 
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[global_allocator]
-static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+static GLOBAL: bun_malloc::Global = bun_malloc::Global;
 
 const HELP: &str = "\
 talonsearch: build, sync and serve search indexes from one talonsearch.json

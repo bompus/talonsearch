@@ -138,7 +138,7 @@ No database? Leave out `source`, then load a file with `talonsearch import produ
 
 ### Build from source
 
-Needs Rust 1.89 or later. The programs and libraries land in `target/release`:
+Needs Rust 1.100 or later. The in-process library alone needs 1.90. The programs and libraries land in `target/release`:
 
 ```bash
 cargo build --release --workspace

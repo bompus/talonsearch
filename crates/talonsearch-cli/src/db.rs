@@ -286,11 +286,9 @@ pub(crate) fn sync_index(
         eng.sync_put(&id, batch)?;
         eng.sync_commit(&id, allow_empty)
     };
-    let res = run().inspect_err(|_| {
+    run().inspect_err(|_| {
         let _ = eng.sync_abort(&id);
-    });
-    talonsearch_cdc_common::purge_allocator();
-    res
+    })
 }
 
 /// One index kept in step with one table.

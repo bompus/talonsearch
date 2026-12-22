@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 use talonsearch_core::{IndexSchema, TalonEngine};
 
-const DEFAULT_POLL: Duration = Duration::from_secs(15 * 60);
+const DEFAULT_POLL: Duration = Duration::from_mins(15);
 
 /// A bad config or a refused action. The message is the whole report.
 pub(crate) fn fail(msg: impl Into<String>) -> io::Error {

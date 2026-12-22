@@ -8,8 +8,9 @@ use talonsearch_pg_cdc::wire::{
 };
 use talonsearch_pg_cdc::{CdcProcessor, TableMapping};
 
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[global_allocator]
-static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+static GLOBAL: bun_malloc::Global = bun_malloc::Global;
 
 fn print_usage() {
     println!(

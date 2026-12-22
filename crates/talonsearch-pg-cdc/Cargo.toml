@@ -3,7 +3,7 @@ name = "talonsearch-pg-cdc"
 description = "PostgreSQL pgoutput logical-replication binary decoder, SCRAM-SHA-256/TLS streamer, and snapshot-backfill CDC connector for TalonSearch"
 version.workspace = true
 edition.workspace = true
-rust-version.workspace = true
+rust-version = "1.100"
 license.workspace = true
 repository.workspace = true
 authors.workspace = true
@@ -14,7 +14,6 @@ workspace = true
 [dependencies]
 base64 = "0.22"
 getrandom = "0.4"
-mimalloc.workspace = true
 ring = "0.17"
 rustc-hash.workspace = true
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
@@ -22,3 +21,7 @@ serde.workspace = true
 serde_json.workspace = true
 talonsearch-cdc-common = { path = "../talonsearch-cdc-common" }
 talonsearch-core = { path = "../talonsearch-core" }
+
+# The processors that Bun's allocator is written for. Others keep the system's.
+[target.'cfg(any(target_arch = "x86_64", target_arch = "aarch64"))'.dependencies]
+bun_malloc.workspace = true

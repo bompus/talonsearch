@@ -5,8 +5,9 @@ use std::path::PathBuf;
 use std::time::Duration;
 use talonsearchd::ServerOptions;
 
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[global_allocator]
-static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+static GLOBAL: bun_malloc::Global = bun_malloc::Global;
 
 fn print_help() {
     println!(

@@ -23,21 +23,6 @@ pub fn default_cdc_threads() -> usize {
     default_threads().clamp(1, 2)
 }
 
-/// Releases abandoned build/compaction thread arenas back to the OS via `mimalloc`'s `mi_collect`.
-#[expect(
-    unsafe_code,
-    reason = "mimalloc mi_collect purges abandoned backfill/compaction thread arenas to the OS"
-)]
-pub fn purge_allocator() {
-    extern "C" {
-        fn mi_collect(force: bool);
-    }
-    let _ = std::hint::black_box(&mimalloc::MiMalloc);
-    unsafe {
-        mi_collect(true);
-    }
-}
-
 /// TLS verification mode shared by PostgreSQL and MySQL/MariaDB CDC connectors.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SslMode {

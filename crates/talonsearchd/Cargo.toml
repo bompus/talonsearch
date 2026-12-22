@@ -3,7 +3,7 @@ name = "talonsearchd"
 description = "Standalone multi-index TalonSearch daemon serving HTTP/1.1 over TCP and Unix domain sockets"
 version.workspace = true
 edition.workspace = true
-rust-version.workspace = true
+rust-version = "1.100"
 license.workspace = true
 repository.workspace = true
 authors.workspace = true
@@ -13,7 +13,6 @@ workspace = true
 
 [dependencies]
 arc-swap.workspace = true
-mimalloc.workspace = true
 parking_lot.workspace = true
 rayon.workspace = true
 rustc-hash.workspace = true
@@ -23,3 +22,7 @@ talonsearch-core = { path = "../talonsearch-core" }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+# The processors that Bun's allocator is written for. Others keep the system's.
+[target.'cfg(any(target_arch = "x86_64", target_arch = "aarch64"))'.dependencies]
+bun_malloc.workspace = true

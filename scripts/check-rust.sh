@@ -16,6 +16,8 @@ if [[ -z "$CARGO_BIN" ]]; then
   fi
 fi
 
-"$CARGO_BIN" fmt --all -- --check
+# Not `--all`, which would also check the format of crates/bun-malloc. Those files are Bun's.
+"$CARGO_BIN" fmt -- --check
 "$CARGO_BIN" clippy --workspace --all-targets --locked -- -D warnings
 "$CARGO_BIN" test --workspace --locked
+"$CARGO_BIN" test --locked --manifest-path crates/bun-malloc/Cargo.toml --target-dir target/bun-malloc

@@ -251,19 +251,6 @@ pub enum CachedFilter {
     Exclude(Arc<RoaringBitmap>),
 }
 
-/// What gives freed memory back to the operating system, for a program whose allocator keeps it.
-/// Called after each part of an index that is unpacked once, on the thread that unpacked it.
-pub static RELEASE_MEMORY: OnceLock<fn()> = OnceLock::new();
-
-/// Runs `load` and gives back what it used on the way.
-pub(crate) fn load_once<T>(load: impl FnOnce() -> T) -> T {
-    let loaded = load();
-    if let Some(release) = RELEASE_MEMORY.get() {
-        release();
-    }
-    loaded
-}
-
 #[cfg(target_env = "gnu")]
 #[expect(unsafe_code, reason = "glibc malloc_trim returns temporary build arenas to the OS")]
 fn trim_allocator() {
@@ -3137,7 +3124,7 @@ impl MmapSegment {
     #[inline]
     pub fn roaring(&self) -> &RoaringMaps {
         self.roaring_lazy.get_or_init(|| {
-            load_once(|| decode_roaring_slice(&self.roaring_mmap)).unwrap_or_else(|err| {
+            decode_roaring_slice(&self.roaring_mmap).unwrap_or_else(|err| {
                 eprintln!("talonsearch: failed to decode roaring.bin: {err}");
                 RoaringMaps::default()
             })
@@ -3227,7 +3214,7 @@ impl MmapSegment {
                 f.seek(SeekFrom::Start(0))?;
                 InfixDict::deserialize_zstd_reader(f)
             };
-            match load_once(|| self.infix_file.try_clone().and_then(load)) {
+            match self.infix_file.try_clone().and_then(load) {
                 Ok(d) => d,
                 Err(e) => {
                     eprintln!(

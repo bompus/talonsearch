@@ -984,7 +984,6 @@ fn run_snapshot_backfill(
 
     if total_loaded > 0 {
         processor.compact_all(threads)?;
-        talonsearch_cdc_common::purge_allocator();
         processor.stats.backfilled += total_loaded;
         eprintln!(
             "talonsearch-pg-cdc: backfilled {total_loaded} docs across {} engine(s) in {:.1} ms",
@@ -1334,7 +1333,6 @@ fn run_replication_session(
                             if let Some(every) = cfg.compact_every {
                                 if every > 0 && (*commits_total).is_multiple_of(every) {
                                     processor.compact_all_tiered(cfg.threads.max(1))?;
-                                    talonsearch_cdc_common::purge_allocator();
                                 }
                             }
                             send_standby_ack(&mut stream, written_lsn, processor.last_lsn())?;

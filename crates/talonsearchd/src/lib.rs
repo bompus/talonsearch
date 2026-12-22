@@ -37,16 +37,6 @@ use talonsearch_core::{
     default_threads, DocMapper, DocPatch, DocRef, Mapped, SearchResponse, SyncReport, TalonEngine,
 };
 
-#[expect(unsafe_code, reason = "mimalloc mi_collect gives freed memory back to the OS")]
-fn purge_allocator() {
-    extern "C" {
-        fn mi_collect(force: bool);
-    }
-    unsafe {
-        mi_collect(true);
-    }
-}
-
 const MAX_HTTP_BODY_BYTES: usize = 64 * 1024 * 1024;
 const MAX_HTTP_HEADER_BYTES: usize = 16 * 1024;
 const MAX_MSEARCH_BATCH: usize = 128;
@@ -145,7 +135,6 @@ impl IndexRegistry {
                 }
             }
         }
-        purge_allocator();
         Ok(Self {
             data_dir,
             allow_local_import,
@@ -228,7 +217,6 @@ impl IndexRegistry {
                 let (e, _) =
                     TalonEngine::build_and_open_with_schema(jp, &dir, schema, threads.max(1))
                         .map_err(|e| ("400 Bad Request", "build_failed", e.to_string()))?;
-                purge_allocator();
                 Arc::new(e)
             }
             None => Arc::new(TalonEngine::create_empty(&dir, schema).map_err(|e| {
@@ -269,7 +257,6 @@ impl IndexRegistry {
         if dir.exists() {
             fs::remove_dir_all(dir)?;
         }
-        purge_allocator();
         Ok(true)
     }
 }
@@ -2201,9 +2188,6 @@ fn dispatch_http(
             };
             match res {
                 Ok(n) => {
-                    if n >= 4096 {
-                        purge_allocator();
-                    }
                     let _ = write!(json_buf, "{{\"ok\":true,\"count\":{n}}}");
                     ("200 OK", None)
                 }
@@ -2322,10 +2306,7 @@ fn dispatch_http(
                 }
             };
             match eng.sync_commit(id, opts.allow_empty) {
-                Ok(report) => {
-                    purge_allocator();
-                    write_sync_report(json_buf, report)
-                }
+                Ok(report) => write_sync_report(json_buf, report),
                 Err(e) => write_failed(json_buf, "sync_failed", &e),
             }
         }
@@ -2441,7 +2422,6 @@ fn dispatch_http(
             };
             match eng.flush_l0(threads) {
                 Ok(_) => {
-                    purge_allocator();
                     let _ = serde_json::to_writer(
                         &mut *json_buf,
                         &MetaResp { ok: true, meta: eng.meta() },
@@ -2472,7 +2452,6 @@ fn dispatch_http(
             };
             match eng.compact(threads) {
                 Ok(meta) => {
-                    purge_allocator();
                     let _ = serde_json::to_writer(&mut *json_buf, &MetaResp { ok: true, meta });
                     ("200 OK", None)
                 }
@@ -2554,7 +2533,6 @@ pub fn serve(opts: ServerOptions) -> std::io::Result<()> {
             "no listener configured: set an HTTP address or a Unix socket path",
         ));
     }
-    let _ = talonsearch_core::segment::RELEASE_MEMORY.set(purge_allocator);
     let reg = Arc::new(IndexRegistry::open(
         data_dir.clone(),
         allow_local_import,

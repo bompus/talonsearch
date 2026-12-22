@@ -151,8 +151,12 @@ jobs:
         run: |
           mkdir -p dist/release
           bin_dir="target/${{ matrix.target }}/release"
+          cp LICENSE "$bin_dir/LICENSE"
+          cp crates/bun-malloc/LICENSE "$bin_dir/LICENSE-bun-malloc"
           tar -czf "dist/release/talonsearch-${GITHUB_REF_NAME}-${{ matrix.os }}-${{ matrix.cpu }}.tar.gz" \
             -C "$bin_dir" \
+            LICENSE \
+            LICENSE-bun-malloc \
             "talonsearch${{ matrix.ext }}" \
             "talonsearchd${{ matrix.ext }}" \
             "talonsearch-pg-cdc${{ matrix.ext }}" \

@@ -1,0 +1,97 @@
+diff --git a/src/malloc/lib.rs b/src/malloc/lib.rs
+index 88a0e2c..3114426 100644
+--- a/src/malloc/lib.rs
++++ b/src/malloc/lib.rs
+@@ -2,10 +2,8 @@
+ #![no_std]
+ #![deny(unsafe_code)]
+ #![cfg_attr(bun_asan, feature(sanitize))]
+-#![cfg_attr(
+-    not(any(target_os = "android", all(target_os = "macos", not(miri)))),
+-    feature(thread_local)
+-)]
++
++extern crate std;
+ 
+ mod arena;
+ #[forbid(unsafe_code)]
+diff --git a/src/malloc/os/mod.rs b/src/malloc/os/mod.rs
+index 76aadbe..bba648a 100644
+--- a/src/malloc/os/mod.rs
++++ b/src/malloc/os/mod.rs
+@@ -19,6 +19,22 @@ pub(crate) use windows::*;
+ /// Until the system needs the memory, and then it holds zeros.
+ pub(crate) const PURGE_KEEPS_CONTENTS: bool = cfg!(all(target_os = "macos", not(miri)));
+ 
++/// Lets the bytes of a freed block be read. The compiler has to take it that the empty assembly has written them, so
++/// they are some value, and no longer padding or what was never initialized.
++///
++/// # Safety
++/// The range must be readable and the caller's.
++#[inline]
++unsafe fn settle(start: usize) {
++    // SAFETY: it does nothing.
++    #[cfg(not(miri))]
++    unsafe {
++        core::arch::asm!("/* {} */", in(reg) core::ptr::with_exposed_provenance_mut::<u8>(start), options(nostack, preserves_flags));
++    }
++    #[cfg(miri)]
++    let _ = start;
++}
++
+ /// Zeroes the range. Linux shows one shared page for all that were only read, so there those are not written.
+ ///
+ /// # Safety
+@@ -30,6 +46,7 @@ pub(crate) unsafe fn clear(start: usize, size: usize) {
+     // SAFETY: caller contract.
+     unsafe {
+         if cfg!(all(target_os = "linux", not(miri))) {
++            settle(start);
+             let is_zero = |words: &[u64; 32]| words.iter().fold(0, |all, it| all | it) == 0;
+             for unit in (0..size / UNIT).map(|index| start + index * UNIT) {
+                 if at::<u64>(unit).read() == 0
+diff --git a/src/malloc/os/tls.rs b/src/malloc/os/tls.rs
+index a7c0985..6da5db0 100644
+--- a/src/malloc/os/tls.rs
++++ b/src/malloc/os/tls.rs
+@@ -65,8 +65,9 @@ cfg_select! {
+         }
+     }
+     _ => {
+-        #[thread_local]
+-        static CURRENT: core::cell::Cell<&'static Thread> = core::cell::Cell::new(&NOT_STARTED);
++        std::thread_local! {
++            static CURRENT: core::cell::Cell<&'static Thread> = const { core::cell::Cell::new(&NOT_STARTED) };
++        }
+ 
+         #[inline(always)]
+         pub(crate) fn get() -> &'static Thread {
+diff --git a/src/malloc/os/unix.rs b/src/malloc/os/unix.rs
+index 8d2d9b5..355004c 100644
+--- a/src/malloc/os/unix.rs
++++ b/src/malloc/os/unix.rs
+@@ -538,6 +538,8 @@ pub(crate) unsafe fn absent_tail(start: usize, count: usize, unit: usize) -> usi
+         return 0;
+     }
+     // SAFETY: caller contract.
++    unsafe { super::settle(start) };
++    // SAFETY: caller contract.
+     let is_zero = |index: &usize| unsafe { at::<u64>(start + index * unit).read_volatile() == 0 };
+     let before = nanoseconds();
+     let zeros = (0..count).rev().take_while(is_zero).count();
+diff --git a/src/malloc/thread.rs b/src/malloc/thread.rs
+index bdb0b14..9657ecc 100644
+--- a/src/malloc/thread.rs
++++ b/src/malloc/thread.rs
+@@ -132,8 +132,9 @@ impl Thread {
+     fn start_for_free() -> Option<&'static Thread> {
+         #[cfg(all(target_os = "linux", target_env = "gnu"))]
+         {
+-            #[thread_local]
+-            static FREES: core::cell::Cell<u8> = core::cell::Cell::new(0);
++            std::thread_local! {
++                static FREES: core::cell::Cell<u8> = const { core::cell::Cell::new(0) };
++            }
+             if let Some(count) = FREES.get().checked_add(1) {
+                 FREES.set(count);
+                 return None;

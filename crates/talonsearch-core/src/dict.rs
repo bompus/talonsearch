@@ -1,5 +1,4 @@
 use crate::codec::{read_varint, write_varint, BLOCK_LEN, TF_SAT_LUT};
-use crate::segment::load_once;
 use memmap2::Mmap;
 use rayon::prelude::*;
 use rustc_hash::{FxBuildHasher, FxHashMap};
@@ -1391,7 +1390,7 @@ impl InfixDict {
     pub fn block_grams(&self, width: usize, title_code: bool) -> &BlockGrams {
         let title_code = title_code && self.title_code_tables;
         self.block_grams[usize::from(width == 2) + 2 * usize::from(title_code)]
-            .get_or_init(|| load_once(|| self.build_block_grams(width, title_code)))
+            .get_or_init(|| self.build_block_grams(width, title_code))
     }
 
     fn build_block_grams(&self, width: usize, title_code: bool) -> BlockGrams {
