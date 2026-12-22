@@ -3,6 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { TalonNativeIndex as BunNativeIndex } from "../src/native-bun.ts";
+import * as core from "../src/native-core.ts";
 import { TalonNativeIndex } from "../src/native.ts";
 
 const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "talon_buffers_"));
@@ -78,3 +79,14 @@ for (const [name, Index] of [
     expect(index.search(`beta${rest}`).hits[0]?.id).toBe(2);
   });
 }
+
+test("keepAlive reads every buffer it is given", () => {
+  const [one, two] = [new Uint8Array([1]), new Uint8Array([2])];
+  const reads = (...buffers: Uint8Array[]) => {
+    const before = core.bytesRead;
+    core.keepAlive(...buffers);
+    return core.bytesRead - before;
+  };
+  expect(reads(one, two) - reads(two)).toBe(reads(one));
+  expect(reads(two, one)).toBe(reads(one, two));
+});

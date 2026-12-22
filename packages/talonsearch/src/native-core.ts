@@ -146,11 +146,13 @@ export function cstr(s: string): Uint8Array {
  * not stop the garbage collector from freeing them during the call. Reading them here does.
  */
 export function keepAlive(...buffers: Uint8Array[]): void {
+  // Every byte goes into the result, so no read can be skipped as unused.
   for (const b of buffers) {
-    lastByte = b.at(-1) ?? 0;
+    bytesRead = (bytesRead + (b.at(-1) ?? 0) + 1) % MAX_U32;
   }
 }
-export let lastByte = 0;
+/** Exported so that the reads above have an effect. */
+export let bytesRead = 0;
 
 export function encodeCStringInto(input: string, scratch: Uint8Array): Uint8Array {
   const maxBytes = input.length * 3 + 1;
