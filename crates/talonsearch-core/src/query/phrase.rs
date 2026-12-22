@@ -1,6 +1,6 @@
 use super::cursor::{
-    drain_heap_sorted, max_noncompetitive_q6_with, push_top_k, CursorBuf, PosScratchPool,
-    ScoredDoc, ScoredMeta, POS_SCRATCH,
+    drain_heap_sorted, max_noncompetitive_q6_with, push_top_k, sum_bound, CursorBuf,
+    PosScratchPool, ScoredDoc, ScoredMeta, POS_SCRATCH,
 };
 use super::filter::{doc_passes_filter, filter_doc_bounds, select_sorted_docs};
 use super::scorers::TitlePass1Outcome;
@@ -138,6 +138,7 @@ pub(super) fn search_l1_phrase_scored(
         let mut checked_block_end = 0u32;
         let mut has_checked_block = false;
         let pass_sum_max: f32 = active_metas.iter().map(|sm| sm.max_score).sum();
+        let pass_sum: f64 = active_metas.iter().map(|sm| f64::from(sm.max_score)).sum();
         let pass_max_score = if skip_all_title {
             non_title_max
         } else if title_only {
@@ -148,9 +149,10 @@ pub(super) fn search_l1_phrase_scored(
         let mut min_q_terms = [0u8; 16];
         if title_only && seeded {
             for (ti, c) in cursors.iter().enumerate().take(16) {
-                let other_max = pass_sum_max - c.term_max_score;
-                min_q_terms[ti] =
-                    max_noncompetitive_q6_with(c.term_idf, threshold, |s| (s + other_max) * 2.5);
+                let others = pass_sum - f64::from(c.term_max_score);
+                min_q_terms[ti] = max_noncompetitive_q6_with(c.term_idf, threshold, |s| {
+                    sum_bound(others + f64::from(s), stems.len()) * 2.5
+                });
             }
         }
         let mut had_title_nonmatch = false;
@@ -365,11 +367,14 @@ pub(super) fn search_l1_phrase_scored(
                                             || threshold.to_bits() != prev_thr.to_bits())
                                     {
                                         for (ti, c) in cursors.iter().enumerate().take(16) {
-                                            let other_max = pass_sum_max - c.term_max_score;
+                                            let others = pass_sum - f64::from(c.term_max_score);
                                             min_q_terms[ti] = max_noncompetitive_q6_with(
                                                 c.term_idf,
                                                 threshold,
-                                                |s| (s + other_max) * 2.5,
+                                                |s| {
+                                                    sum_bound(others + f64::from(s), stems.len())
+                                                        * 2.5
+                                                },
                                             );
                                         }
                                     }

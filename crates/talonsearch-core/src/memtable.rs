@@ -1,5 +1,5 @@
 use crate::analyzer::{damerau_levenshtein_bounded, Analyzer};
-use crate::codec::{bm25f_score_from_qtf, idf, pack_bm25f_tf};
+use crate::codec::{bm25f_score_from_qtf, from_whole_score, idf, pack_bm25f_tf, whole_score};
 use crate::doc::{DocInput, FacetCounts, FieldMask, FieldWeights, FilterSpec, SortBy};
 use crate::schema::IndexSchema;
 use crate::segment::pack_status_key;
@@ -620,12 +620,12 @@ impl L0Memtable {
         let mut total = 0u64;
         let mut out = Vec::with_capacity(fewest.len().min(limit.max(1)));
         for &idx in fewest.keys() {
-            // In double precision, as in segments, so that equal docs tie exactly in any order.
-            let mut total_sc = 0.0f64;
+            // In whole numbers, as in segments, so that equal docs tie exactly in any order.
+            let mut total_sc = 0u64;
             let mut ok = true;
             for gm in &group_scores {
                 if let Some(&sc) = gm.get(&idx) {
-                    total_sc += f64::from(sc);
+                    total_sc += whole_score(sc);
                 } else {
                     ok = false;
                     break;
@@ -638,7 +638,7 @@ impl L0Memtable {
                     accumulate_doc_facets(fc, doc);
                 }
                 let ck = (doc.tenant_id, pack_status_key(&doc.status), u32::MAX - doc.year, doc.id);
-                out.push((doc.id, total_sc as f32, doc.year, ck));
+                out.push((doc.id, from_whole_score(total_sc), doc.year, ck));
             }
         }
         let cmp = |a: &(u64, f32, u32, (u32, u64, u32, u64)),
@@ -968,11 +968,15 @@ pub fn bm25f_weighted_score(
     let wt = if fw.title.is_finite() && fw.title > 0.0 { fw.title } else { 0.0 };
     let wc = if fw.code.is_finite() && fw.code > 0.0 { fw.code } else { 0.0 };
     let wb = if fw.body.is_finite() && fw.body > 0.0 { fw.body } else { 0.0 };
-    let wtf = wt * (tf_t as f32) + wc * (tf_c as f32) + wb * (tf_b as f32);
-    if !wtf.is_finite() || wtf <= 0.0 {
-        0.0
+    // In double precision, where no weight and count can overflow: a larger count must never score
+    // less.
+    let wtf = f64::from(wt) * f64::from(tf_t)
+        + f64::from(wc) * f64::from(tf_c)
+        + f64::from(wb) * f64::from(tf_b);
+    if wtf > 0.0 {
+        term_idf * ((2.2 * wtf) / (1.2 + wtf)) as f32
     } else {
-        term_idf * ((2.2 * wtf) / (1.2 + wtf))
+        0.0
     }
 }
 

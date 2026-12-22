@@ -1014,3 +1014,87 @@ fn repeated_substrings_are_looked_up_once() {
     assert_eq!(eng.search(&req).total_hits, 100);
     assert!(started.elapsed().as_secs() < 5, "{:?}", started.elapsed());
 }
+
+#[test]
+fn a_phrase_keeps_the_better_doc_when_its_bound_rounds() {
+    let docs = vec![
+        row(1, 0, "alpha alpha alpha alpha alpha bravo charlie charlie", "", ""),
+        row(2, 0, "alpha alpha bravo charlie charlie charlie charlie charlie", "", ""),
+    ];
+    assert_page(&[&[&docs]], "\"alpha bravo charlie\"", 1, None, &[2]);
+}
+
+/// IDs of the whole result, with docs 1 and 3 in a segment and 2 and 4 live, then all written, then
+/// merged.
+fn ids_as_docs_move(docs: [DocInput; 4], req: &talonsearch_core::SearchRequest) -> [Vec<u64>; 3] {
+    let dir = TempDir::new(&format!("move_{:?}", std::thread::current().id()));
+    let eng = TalonEngine::open_or_create(&dir.0, IndexSchema::default()).unwrap();
+    let [a, b, c, d] = docs;
+    let ids = || eng.search(req).hits.iter().map(|h| h.id).collect::<Vec<_>>();
+    eng.upsert(vec![a, c]).unwrap();
+    eng.flush_l0(2).unwrap();
+    eng.upsert(vec![b, d]).unwrap();
+    let live = ids();
+    eng.flush_l0(2).unwrap();
+    let written = ids();
+    eng.compact(2).unwrap();
+    [live, written, ids()]
+}
+
+#[test]
+fn substring_scores_do_not_depend_on_where_docs_are() {
+    use talonsearch_core::doc::{FieldMask, FieldWeights, QueryKind};
+    use talonsearch_core::parser::parse_query;
+    let mut req = parse_query("*cha* *del* *alp* *bra*", 2);
+    req.field_weights = Some(FieldWeights { title: 0.2, code: 0.8, body: 2.7e-17 });
+    let docs = [
+        row(1, 0, "alpha", "bravo", "charlie delta"),
+        row(2, 0, "alpha", "bravo", "charlie delta"),
+        row(3, 0, "", "", "charlie delta"),
+        row(4, 0, "alpha", "bravo", ""),
+    ];
+    for ids in ids_as_docs_move(docs, &req) {
+        assert_eq!(ids, [1, 2]);
+    }
+
+    let same = |id| row(id, 0, "zzalpha", "zzbravo", "zzcharlie");
+    let other = |id| row(id, 0, "other", "", "");
+    for needles in [vec!["zz"], vec!["zz", "ZZ"]] {
+        req.field_weights = Some(FieldWeights { title: 2.0, code: 2.0, body: 1.0 });
+        req.query = QueryKind::InfixTerms {
+            needles: needles.into_iter().map(str::to_owned).collect(),
+            require_all: true,
+            field_mask: FieldMask::All,
+            highlight_body: false,
+        };
+        // The order in which live words were added up changed from run to run.
+        for _ in 0..20 {
+            for ids in ids_as_docs_move([same(1), same(2), other(3), other(4)], &req) {
+                assert_eq!(ids, [1, 2]);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_huge_field_weight_does_not_hide_better_docs() {
+    use talonsearch_core::{doc::FieldWeights, parser::parse_query};
+    let dir = TempDir::new("huge_weight");
+    let eng = TalonEngine::open_or_create(&dir.0, IndexSchema::default()).unwrap();
+    eng.upsert(vec![
+        row(1, 0, "", "", "alpha bravo"),
+        row(2, 0, "", "", "alpha alpha bravo bravo"),
+        row(3, 0, "alpha alpha bravo bravo", "", ""),
+    ])
+    .unwrap();
+    eng.flush_l0(2).unwrap();
+    for exact in [true, false] {
+        let mut req = parse_query("alpha AND bravo", 1);
+        req.enable_proximity_boost = false;
+        req.need_exact_total = exact;
+        req.field_weights = Some(FieldWeights { title: 2e38, code: 1.0, body: 1.0 });
+        let hits = eng.search(&req).hits;
+        assert_eq!(hits[0].id, 3, "{exact}");
+        assert!(hits[0].score.is_finite());
+    }
+}

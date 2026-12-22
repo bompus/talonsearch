@@ -127,6 +127,19 @@ pub fn idf(doc_count: u32, df: u32) -> f32 {
     ((n - d + 0.5) / (d + 0.5)).ln_1p() as f32
 }
 
+const WHOLE_SCORE: f64 = (1u64 << 40) as f64;
+
+/// A score as a whole number, for sums that must not depend on the order of their parts.
+#[inline]
+pub fn whole_score(score: f32) -> u64 {
+    (f64::from(score) * WHOLE_SCORE) as u64
+}
+
+#[inline]
+pub fn from_whole_score(sum: u64) -> f32 {
+    (sum as f64 / WHOLE_SCORE) as f32
+}
+
 /// Fast table-lookup BM25F score from packed TF `(quant6 << 2) | (in_title << 1) | in_title_code`.
 #[inline]
 pub fn bm25f_score_from_qtf(term_idf: f32, packed_tf: u32) -> f32 {

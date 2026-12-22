@@ -1,5 +1,5 @@
 use super::cursor::{
-    drain_heap_sorted, just_below, max_noncompetitive_q6_with, push_top_k,
+    drain_heap_sorted, just_below, max_noncompetitive_q6_with, push_top_k, sum_bound,
     threshold_max_noncompetitive_q6, PosScratchPool, PostingCursor, ScoredDoc, ScoredMeta,
     POS_SCRATCH,
 };
@@ -7,9 +7,9 @@ use super::filter::{
     doc_passes_filter, filter_doc_bounds, select_sorted_docs, top_k_by_ext_id, DocCollector,
 };
 use crate::codec::{
-    bm25f_score_from_qtf, decode_block_docs, decode_block_tfs, idf, skip_entries_count,
-    skip_table_bytes, BlockHeader, DecodedPosBlock, BLOCK_LEN, SKIP_ENTRY_BYTES, SKIP_STRIDE,
-    STRIDE_HAS_TITLE_CODE, STRIDE_MAX_QTF_MASK,
+    bm25f_score_from_qtf, decode_block_docs, decode_block_tfs, from_whole_score, idf,
+    skip_entries_count, skip_table_bytes, whole_score, BlockHeader, DecodedPosBlock, BLOCK_LEN,
+    SKIP_ENTRY_BYTES, SKIP_STRIDE, STRIDE_HAS_TITLE_CODE, STRIDE_MAX_QTF_MASK,
 };
 use crate::doc::{FieldMask, FieldWeights, SortBy};
 use crate::memtable::{best_weighted_proximity_masked, bm25f_weighted_score, count_field_tfs};
@@ -858,9 +858,9 @@ pub(super) fn search_l1_groups_and(
     let need_bm = sort_by != SortBy::Relevance || facet_bm_out.is_some();
     let mut facet_acc = need_bm.then(|| DocCollector::new(seg, expected));
     let mut window = ScoreWindow::default();
-    // In double precision these sums come out the same in any order, and which group is rarest
-    // differs by segment.
-    let mut sums = vec![0.0f64; WINDOW];
+    // Whole numbers add up to the same sum in any order, and which group is rarest differs by
+    // segment.
+    let mut sums = vec![0u64; WINDOW];
     let mut kept = SlotSet::default();
     let mut from = bounds.map_or(0, |(lo, _)| lo);
     'windows: loop {
@@ -903,13 +903,13 @@ pub(super) fn search_l1_groups_and(
             kept = window.seen;
             window.drain(|slot, score, _, _| {
                 let sum = &mut sums[slot as usize];
-                *sum = f64::from(score) + if step == 0 { 0.0 } else { *sum };
+                *sum = whole_score(score) + if step == 0 { 0 } else { *sum };
             });
         }
         let mut slot = kept.first_from(0);
         while let Some(at) = slot {
             slot = kept.first_from(at + 1);
-            let score = sums[at] as f32;
+            let score = from_whole_score(sums[at]);
             let d = base + at as u32;
             total_hits += 1;
             if let Some(ref mut fbm) = facet_acc {
@@ -985,13 +985,6 @@ pub(super) fn search_l1_synonym_and(
         limit,
         facet_bm_out,
     )
-}
-
-/// The highest score that `terms` contributions with this exact sum can round to. Scores add them up
-/// one by one in single precision, and each step can round up by half of `f32::EPSILON`.
-#[inline]
-fn sum_bound(sum: f64, terms: usize) -> f32 {
-    (sum * (terms as f64).mul_add(f64::from(f32::EPSILON), 1.0)) as f32
 }
 
 /// Queries with more words than this get no bonus for words close together.

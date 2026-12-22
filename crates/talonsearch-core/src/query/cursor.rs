@@ -814,6 +814,13 @@ pub(super) fn just_below(score: f32) -> f32 {
     f32::from_bits(score.to_bits().saturating_sub(64))
 }
 
+/// The highest score that `terms` contributions with this exact sum can round to. Scores add them up
+/// one by one in single precision, and each step can round up by half of `f32::EPSILON`.
+#[inline]
+pub(super) fn sum_bound(sum: f64, terms: usize) -> f32 {
+    (sum * (terms as f64).mul_add(f64::from(f32::EPSILON), 1.0)) as f32
+}
+
 pub(super) fn drain_heap_sorted(heap: BinaryHeap<ScoredDoc>) -> Vec<ScoredDoc> {
     let mut ranked: Vec<ScoredDoc> = heap.into_vec();
     ranked.sort_by(|a, b| b.score.total_cmp(&a.score).then_with(|| a.doc_id.cmp(&b.doc_id)));

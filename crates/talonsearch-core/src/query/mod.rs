@@ -1477,7 +1477,10 @@ fn execute_expanded_multi<FSeg, FL0>(
             for (stem, slot) in &mut global_df {
                 *slot = slot.saturating_add(l0.term_df(stem));
             }
-            for st in l0_stems_set {
+            // In the order of a segment's dictionary, so that sums round the same way.
+            let mut l0_stems: Vec<String> = l0_stems_set.into_iter().collect();
+            l0_stems.sort_unstable();
+            for st in l0_stems {
                 if !global_df.contains_key(&st) {
                     let mut gdf = l0.term_df(&st);
                     for seg in segments {
