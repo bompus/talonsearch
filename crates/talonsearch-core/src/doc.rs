@@ -343,25 +343,35 @@ impl SearchRequest {
     /// Refuses a search that asks for so much at once that it could keep a core busy for minutes.
     /// Call it on a request that comes from outside the program, before `search`.
     pub fn check_size(&self) -> Result<(), String> {
+        // Asking for the same substring twice asks for nothing more.
+        let different = |needles: &[String], most: usize| {
+            if needles.len() <= most {
+                return needles.len();
+            }
+            needles.iter().map(|n| n.to_lowercase()).collect::<FxHashSet<_>>().len()
+        };
         let (words, most, what) = match &self.query {
             QueryKind::Terms { terms, .. } => (terms.len(), MAX_QUERY_WORDS, "words"),
             QueryKind::Phrase { terms, .. } => {
                 (terms.len(), MAX_PHRASE_WORDS, "words in one phrase")
             }
             QueryKind::InfixTerms { needles, require_all: true, .. } => {
-                (needles.len(), MAX_REQUIRED_SUBSTRINGS, "substrings that must all match")
+                let n = different(needles, MAX_REQUIRED_SUBSTRINGS);
+                (n, MAX_REQUIRED_SUBSTRINGS, "substrings that must all match")
             }
-            QueryKind::InfixTerms { needles, .. } => (needles.len(), MAX_QUERY_WORDS, "substrings"),
+            QueryKind::InfixTerms { needles, .. } => {
+                (different(needles, MAX_QUERY_WORDS), MAX_QUERY_WORDS, "substrings")
+            }
             QueryKind::MatchAll => (0, MAX_QUERY_WORDS, "words"),
             _ => (1, MAX_QUERY_WORDS, "words"),
         };
         if words > most {
-            return Err(format!("the search has {words} {what}; the most is {most}"));
+            return Err(format!("invalid search: it has {words} {what}; the most is {most}"));
         }
         for tag in [&self.highlight_pre, &self.highlight_post].into_iter().flatten() {
             if tag.len() > MAX_HIGHLIGHT_TAG_BYTES {
                 return Err(format!(
-                    "a highlight tag has {} bytes; the most is {MAX_HIGHLIGHT_TAG_BYTES}",
+                    "invalid search: a highlight tag has {} bytes; the most is {MAX_HIGHLIGHT_TAG_BYTES}",
                     tag.len()
                 ));
             }
@@ -369,7 +379,7 @@ impl SearchRequest {
         let all = words + self.exclude_terms.len();
         if all > MAX_QUERY_WORDS {
             return Err(format!(
-                "the search has {all} words with the excluded ones; the most is {MAX_QUERY_WORDS}"
+                "invalid search: it has {all} words with the excluded ones; the most is {MAX_QUERY_WORDS}"
             ));
         }
         Ok(())
@@ -572,6 +582,14 @@ mod tests {
         }
         // Asking for the same thing again is not asking for more.
         assert!(check(["*ab* *cd*"; 100].join(" "), 0).is_ok());
+        let repeated = QueryKind::InfixTerms {
+            needles: ["Health", "health"].repeat(600).iter().map(|s| (*s).to_owned()).collect(),
+            require_all: true,
+            field_mask: FieldMask::All,
+            highlight_body: false,
+        };
+        let repeated = SearchRequest { query: repeated, ..Default::default() };
+        assert!(repeated.check_size().is_ok());
         let tag = |n| SearchRequest { highlight_pre: Some("x".repeat(n)), ..Default::default() };
         assert!(tag(1024).check_size().is_ok());
         assert!(tag(1025).check_size().is_err());

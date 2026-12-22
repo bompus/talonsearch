@@ -3,6 +3,7 @@ import { spawn, type ChildProcess } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { createTalonHandler } from "../src/handler.ts";
 import { TalonHttpClient } from "../src/http.ts";
 import { TalonNativeIndex as BunNativeIndex } from "../src/native-bun.ts";
 import { TalonNativeIndex } from "../src/native.ts";
@@ -145,6 +146,16 @@ describe("talonsearch client transports + hybrid state.shm sync", () => {
         body: JSON.stringify([{ q: "family" }, structured]),
       });
       expect([many.status, await many.text()]).toEqual([400, expect.stringContaining(refused)]);
+      const app = createTalonHandler(liveReader);
+      for (const query of ["", "&facets=1"]) {
+        const res = await app(
+          new Request(`http://app/search?q=${encodeURIComponent(phrase)}${query}`),
+        );
+        expect([res.status, await res.json()]).toEqual([
+          400,
+          { ok: false, code: "invalid_query", error: expect.stringContaining(refused) },
+        ]);
+      }
       expect(liveReader.search("nothingmatchesthis").hits).toEqual([]);
 
       // 5. Compact via HTTP -> live native reader atomically swaps to seg_2 via state.shm!

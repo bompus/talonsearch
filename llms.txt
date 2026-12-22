@@ -63,10 +63,10 @@ String syntax (`q`):
 - Field scope prefix: `@title ...`, `@code ...`, `@body ...`, `@(title,code) ...`
 - Exact & slop phrases: `"paid family leave"`, `"family leave"~3` (max slop `32`)
 - Prefix wildcard: `pol*` (or `@title pol*`; supports `highlight_body: true`)
-- Substring infix: `*ueen*`, `@(title,code) *ueen*`, multi-term infix OR (`*overtime*|*wage*` / `*a* OR *b*`), and multi-term infix AND (`*health* *care*` / `*a* AND *b*`) with optional `-exclude`
+- Substring infix: `*ueen*`, `@(title,code) *ueen*`, multi-term infix OR (`*overtime*|*wage*` / `*ab* OR *cd*`), and multi-term infix AND (`*health* *care*` / `*ab* AND *cd*`) with optional `-exclude`
 - Fuzzy (edit distance 1–2): `reimbursment~1` or `~reimbursment`
 - Match-all (filter / facet / sort only): `""` or `*`
-- Limits per search, refused with an error beyond them: `1,024` words or substrings (excluded words count), `256` words in a phrase, `64` substrings required together (`*a* *b*`)
+- Limits per search, refused with an error beyond them: `1,024` words or substrings (excluded words count), `256` words in a phrase, `64` substrings required together (`*ab* *cd*`)
 
 Structured `QueryKind` (`kind` is lowercase, NOT `type`):
 - `{ "kind": "terms", "terms": ["family", "leave"], "require_all": false, "field_mask": "all" | "title_and_code" | "title" | "code" | "body", "highlight_body": false }`
@@ -138,7 +138,7 @@ All error JSON responses include `{"ok":false,"code":"<machine_code>","error":"<
 
 ## Common Pitfalls to Avoid
 - `need_exact_total` defaults to `false` across all transports (Block-Max WAND early-terminates for speed; pass `need_exact_total: true` for exact pagination counts).
-- Multi-term unquoted queries default to OR with proximity boost; write uppercase `a AND b` or `require_all: true` for strict intersection, and `-term` or `NOT term` for exclusion. Space-separated multi-infix (`*health* *care*`) defaults to AND; use `*a*|*b*` or `*a* OR *b*` for multi-infix OR. Nested parentheses and compound mixed clauses (`"phrase" AND term`) are not supported.
+- Multi-term unquoted queries default to OR with proximity boost; write uppercase `a AND b` or `require_all: true` for strict intersection, and `-term` or `NOT term` for exclusion. Space-separated multi-infix (`*health* *care*`) defaults to AND; use `*a*|*b*` or `*ab* OR *cd*` for multi-infix OR. Nested parentheses and compound mixed clauses (`"phrase" AND term`) are not supported.
 - Snippets (`highlight_body: true`) highlight `terms` (centered on the densest multi-term cluster wrapping all matched terms), `phrase`, `prefix` (`worktree*`), and `infix`/`infix_terms` queries with unescaped `<mark>...</mark>` by default; `fuzzy` and `match_all` return hits without snippets. Sanitize or escape before inserting as raw HTML.
 - `POST /indexes/:name` with `jsonl_path` requires starting `talonsearchd` with `--allow-local-import`; recreating an existing index returns `409 Conflict`.
 - Unknown filter keys, unknown POST search keys, and unknown GET query parameters return `400 Bad Request` (fail-closed) instead of silently running unfiltered.
