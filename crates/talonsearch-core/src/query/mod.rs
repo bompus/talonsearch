@@ -1020,9 +1020,7 @@ fn execute_search_multi_inner(
         } else {
             Vec::new()
         };
-        let (l0_avg_t, l0_avg_c, l0_avg_b) = segments.first().map_or((6.0, 3.0, 40.0), |s| {
-            (s.meta.avgdl_title, s.meta.avgdl_code, s.meta.avgdl_body)
-        });
+        let [l0_avg_t, l0_avg_c, l0_avg_b] = l0.avgdl();
         let hydrate_one =
             |h: &InternalHit| -> (Option<String>, Option<DocInput>, Option<ScoreExplain>) {
                 let mut snippet = None;

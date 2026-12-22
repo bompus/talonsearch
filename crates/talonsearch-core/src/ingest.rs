@@ -356,8 +356,13 @@ impl EngineCore {
             let stale: Vec<u64> = live.iter().copied().filter(|id| !s.keep.contains(id)).collect();
             Ok((stale, s.report))
         })??;
-        let held = self.with_sync(token, |s| s.held.take().unwrap_or_default())?;
-        self.sync_write(token, held.into_values().collect())?;
+        if let Some(held) = self.with_sync(token, |s| s.held.take())? {
+            if let Err(e) = self.sync_write(token, held.into_values().collect()) {
+                // Its documents are gone, so another commit must not report success.
+                *self.sync.lock() = None;
+                return Err(e);
+            }
+        }
         for chunk in stale.chunks(DELETE_CHUNK) {
             self.delete_batch_locked(chunk)?;
         }

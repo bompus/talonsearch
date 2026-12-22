@@ -508,9 +508,10 @@ impl TalonEngine {
         let (snapshot, shm_writer, shm_reader) = if writable {
             let s =
                 EngineCore::load_snapshot_from_manifest(root_dir, &schema, Access::Write, None)?;
-            let shm = ShmWriter::open_or_create(&shm_path, s.generation, s.wal_offset)?;
-            // The WAL may be new, and syncing its contents does not save its name.
+            // The WAL may be new, or may have replaced another just before a failure. Its name must
+            // be on disk before a write is acknowledged or an unused file is deleted.
             sync_dir(root_dir)?;
+            let shm = ShmWriter::open_or_create(&shm_path, s.generation, s.wal_offset)?;
             (s, Some(shm), None)
         } else {
             let shm = ShmReader::open(&shm_path)?;
@@ -597,7 +598,11 @@ impl EngineCore {
 
         let wal_upto = match access {
             // Bytes past the published offset can belong to a write that is about to fail.
-            Access::Read(g, offset) if g == generation => offset,
+            Access::Read(g, offset)
+                if g == generation && !Self::has_more_than(root_dir, offset) =>
+            {
+                offset
+            }
             _ => u64::MAX,
         };
         #[cfg(test)]
@@ -670,6 +675,13 @@ impl EngineCore {
             .ok_or_else(|| std::io::Error::other("the index kept changing while it was opened"))
     }
 
+    /// Whether the WAL goes on past the published `offset` with no writer that could still take
+    /// those bytes back. A power loss can undo the last published offsets, but not synced writes.
+    fn has_more_than(root_dir: &Path, offset: u64) -> bool {
+        fs::metadata(root_dir.join("l0.wal")).is_ok_and(|m| m.len() > offset)
+            && File::open(root_dir.join("writer.lock")).is_ok_and(|f| f.try_lock_shared().is_ok())
+    }
+
     fn acquire_writer_lock(root_dir: &Path) -> std::io::Result<File> {
         let lock_path = root_dir.join("writer.lock");
         let lock_file = OpenOptions::new()
@@ -678,7 +690,16 @@ impl EngineCore {
             .write(true)
             .truncate(false)
             .open(&lock_path)?;
-        lock_file.try_lock().map_err(|e| {
+        let mut locked = lock_file.try_lock();
+        for _ in 0..5 {
+            if locked.is_ok() {
+                break;
+            }
+            // A reader holds it for a moment to see whether there is a writer.
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            locked = lock_file.try_lock();
+        }
+        locked.map_err(|e| {
             std::io::Error::new(
                 std::io::ErrorKind::WouldBlock,
                 format!(

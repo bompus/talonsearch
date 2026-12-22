@@ -945,6 +945,20 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_held_sync_that_lost_its_documents_cannot_be_committed() {
+        let (eng, dir) = setup("held_lost");
+        let token = eng.sync_begin_held(crate::FilterSpec::default()).unwrap();
+        // Enough to become a segment of its own, which cannot be published.
+        eng.sync_put(&token, (0..5_000).map(|i| doc(i, 2)).collect()).unwrap();
+        let blocker = dir.0.join("manifest.json.tmp");
+        fs::create_dir(&blocker).unwrap();
+        assert!(eng.sync_commit(&token, false).is_err());
+        fs::remove_dir(&blocker).unwrap();
+        assert!(eng.sync_commit(&token, false).unwrap_err().to_string().contains("not found"));
+        assert_eq!(year(&eng, 1), Some(1));
+    }
+
+    #[test]
     fn writes_queued_behind_a_failed_flush_are_refused() {
         let (eng, dir) = setup("queued");
         let lock = eng.write_lock.lock();
@@ -1015,6 +1029,75 @@ pub(crate) mod tests {
         )
         .unwrap();
         assert_eq!(year(&live, 1), Some(2));
+    }
+
+    #[test]
+    fn a_reader_without_a_writer_reads_the_whole_log() {
+        let (eng, dir) = setup("offline");
+        eng.upsert_live(doc(1, 2)).unwrap();
+        let old = eng.snap.load().wal_offset;
+        eng.upsert_live(doc(1, 3)).unwrap();
+        let generation = eng.snap.load().generation;
+        let path = dir.0.join("state.shm");
+        // The offset a power loss brought back.
+        let _shm = ShmWriter::open_or_create(&path, generation, old).unwrap();
+        assert_eq!(year(&TalonEngine::open_read_only_live(&dir.0).unwrap(), 1), Some(2));
+        drop(eng);
+        assert_eq!(year(&TalonEngine::open_read_only_live(&dir.0).unwrap(), 1), Some(3));
+    }
+
+    #[test]
+    fn a_reopened_index_is_on_disk_before_it_takes_writes() {
+        let (eng, dir) = setup("reopen_sync");
+        eng.upsert_live(doc(1, 2)).unwrap();
+        drop(eng);
+        let leftover = dir.0.join(NEXT_WAL[0]);
+        fs::write(&leftover, "x").unwrap();
+        SYNCS_LEFT.set(Some(0));
+        assert!(TalonEngine::open(&dir.0).is_err());
+        assert!(leftover.exists());
+        assert_eq!(year(&TalonEngine::open(&dir.0).unwrap(), 1), Some(2));
+        assert!(!leftover.exists());
+    }
+
+    #[test]
+    fn explanations_match_the_score_of_a_document_kept_in_memory() {
+        let (eng, dir) = setup("explain");
+        let long = |id| DocInput { id, body: "filler ".repeat(300), ..doc(id, 1) };
+        eng.ingest_segment_from_docs(&[doc(2, 1)], 1).unwrap();
+        eng.upsert_live(DocInput { body: "leave ".into(), ..doc(3, 1) }).unwrap();
+        let start = eng.snap.load_full();
+        eng.merge(start, &[0, 1], 1).unwrap();
+        let mut next = NextSegments::with_capacity(2);
+        let cur = eng.snap.load_full();
+        let mut built = eng.build_segment(&cur, &[long(4), long(5)], 1).unwrap();
+        let (name, seg) = built.segments[0].clone();
+        next.push(name, None, seg, SegmentTombstones::empty());
+        for i in 0..cur.segments.len() {
+            let e = &cur.manifest_segments[i];
+            next.push(
+                e.name.clone(),
+                None,
+                Arc::clone(&cur.segments[i]),
+                cur.tombstones[i].clone(),
+            );
+        }
+        eng.commit_generation_locked(&cur, next, &mut built, None).unwrap();
+        let explained = |e: &TalonEngine| {
+            let req = crate::SearchRequest {
+                explain: true,
+                enable_proximity_boost: false,
+                ..crate::parser::parse_query("leave", 5)
+            };
+            let hit = e.search(&req).hits.remove(0);
+            assert_eq!(hit.id, 3);
+            let x = hit.explanation.unwrap();
+            assert!((x.base_score - hit.score).abs() < 1e-3, "{x:?}");
+            assert!(x.proximity_or_phrase_boost.abs() < 1e-3, "{x:?}");
+        };
+        explained(&eng);
+        drop((eng, cur));
+        explained(&TalonEngine::open(&dir.0).unwrap());
     }
 
     #[test]
