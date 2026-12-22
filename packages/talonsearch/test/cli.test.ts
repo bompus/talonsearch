@@ -68,13 +68,19 @@ function run(cwd: string, args: string[], env: Record<string, string> = {}) {
   };
 }
 
+/** Below the ports that systems hand out by themselves, so that nothing takes one while its server
+ * restarts. */
 async function freePort(): Promise<number> {
-  return new Promise((resolve) => {
-    const s = net.createServer().listen(0, "127.0.0.1", () => {
-      const { port } = s.address() as net.AddressInfo;
-      s.close(() => resolve(port));
+  for (;;) {
+    const port = 20_000 + Math.floor(Math.random() * 12_000);
+    const free = await new Promise<boolean>((resolve) => {
+      const s = net.createServer().once("error", () => resolve(false));
+      s.listen(port, "127.0.0.1", () => s.close(() => resolve(true)));
     });
-  });
+    if (free) {
+      return port;
+    }
+  }
 }
 
 async function until<T>(
@@ -532,7 +538,10 @@ describe.skipIf(!PG_BIN)("PostgreSQL failover", () => {
       async ctl(...args: string[]) {
         const all = ["-D", this.dir, "-l", `${this.dir}.log`, "-w", ...args];
         const p = spawn(path.join(PG_BIN ?? "", "pg_ctl"), all, { stdio: "ignore" });
-        expect(await new Promise((done) => p.on("close", done))).toBe(0);
+        if ((await new Promise((done) => p.on("close", done))) !== 0) {
+          const log = fs.readFileSync(`${this.dir}.log`, "utf8");
+          throw new Error(`pg_ctl ${args.join(" ")}: ${log.slice(-2000)}`);
+        }
       },
       sql: (q: string) =>
         pgRun("psql", [
