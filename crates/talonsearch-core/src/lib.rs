@@ -423,10 +423,25 @@ impl TalonEngine {
         let writer_flock = EngineCore::acquire_writer_lock(root_dir)?;
         Self::prepare_new(root_dir)?;
         if !schema.is_plain() {
+            let input = std::io::BufReader::new(File::open(jsonl_path)?);
             build_empty_segment(&root_dir.join("seg_1"), &schema)?;
             let eng =
                 Self::bootstrap_and_open(root_dir, schema, vec!["seg_1".to_owned()], writer_flock)?;
-            eng.import_jsonl(std::io::BufReader::new(File::open(jsonl_path)?), num_threads)?;
+            if let Err(e) = eng.import_jsonl(input, num_threads) {
+                // Without a manifest the directory holds no index, so the build can be tried again.
+                // A merge still running would write the manifest back.
+                eng.stop_maintenance();
+                fs::remove_file(root_dir.join("manifest.json")).map_err(|left| {
+                    std::io::Error::new(
+                        e.kind(),
+                        format!(
+                            "{e}; the unfinished index at '{}' could not be removed: {left}",
+                            root_dir.display()
+                        ),
+                    )
+                })?;
+                return Err(e);
+            }
             let meta = eng.meta();
             return Ok((eng, meta));
         }

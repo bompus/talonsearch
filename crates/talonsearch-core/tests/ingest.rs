@@ -1340,3 +1340,28 @@ fn building_over_an_existing_index_leaves_it_as_it_was() {
     assert_eq!(eng.get_doc(2).unwrap().title, "only in the log");
     assert!(eng.get_doc(9).is_none());
 }
+
+#[test]
+fn a_failed_build_can_be_tried_again_in_the_same_directory() {
+    let dir = TempDir::new("retry");
+    let line = |n: usize| format!("{{\"sku_id\":\"sku-{n}\",\"name\":\"Mug\"}}\n");
+    let good = dir.0.join("good.jsonl");
+    std::fs::write(&good, line(1) + &line(2)).unwrap();
+    let malformed = dir.0.join("malformed.jsonl");
+    std::fs::write(&malformed, line(3) + "{\"sku_id\":").unwrap();
+    // Long enough that the first documents are already in a segment when the bad line is read.
+    let late = dir.0.join("late.jsonl");
+    std::fs::write(&late, (10..200_020).map(line).collect::<String>() + "{\"sku_id\":").unwrap();
+    for (n, bad) in [dir.0.join("missing.jsonl"), malformed, late].iter().enumerate() {
+        let index = dir.0.join(format!("index_{n}"));
+        let e = TalonEngine::build_and_open_with_schema(bad, &index, products(), 1).unwrap_err();
+        assert_ne!(e.kind(), std::io::ErrorKind::AlreadyExists, "{e}");
+        assert!(!index.join("manifest.json").exists(), "{}", bad.display());
+        let (eng, meta) =
+            TalonEngine::build_and_open_with_schema(&good, &index, products(), 1).unwrap();
+        assert_eq!(meta.doc_count, 2, "{}", bad.display());
+        assert_eq!(get(&eng, "sku-1")["name"], "Mug");
+        drop(eng);
+        assert_eq!(TalonEngine::open(&index).unwrap().meta().doc_count, 2);
+    }
+}
