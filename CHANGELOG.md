@@ -34,6 +34,7 @@ All notable changes to TalonSearch are documented in this file.
 
 - Many searches are faster, with the same results. On 200,000 documents: sorting by ID or year 7 to 12 times, one field 100 times or more, two-letter substrings 20 times, field weights 80 times, excluding a word 5 times, wide prefixes such as `o*` 6 times, two substrings together 2 to 3 times, and facets 3 times.
 - Phrases and searches for several words are faster on large indexes, with the same results. On 10,000,000 varied documents in 24 segments, on 24 threads, a phrase of common words takes 0.32 ms instead of 2.46 ms, and two words 0.18 ms instead of 0.87 ms. Searches for one word, a prefix or a typo take as long as before.
+- Writing one small document in process takes 0.005 ms instead of 0.021 ms: it read several system files each time to count the processors.
 - `total_hits` without `need_exact_total` can now be lower than the full count for searches in one field, searches with field weights and exclusions, as it already was for plain words.
 
 ### Fixed

@@ -97,11 +97,14 @@ use std::io::{Cursor, ErrorKind, Write};
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, OnceLock, Weak};
 
 /// Default worker thread count derived from host parallelism (never hardcoded to 4).
 pub fn default_threads() -> usize {
-    std::thread::available_parallelism().map_or(4, usize::from).clamp(1, 32)
+    // Linux reads several files to answer, which takes longer than writing a small document.
+    static THREADS: OnceLock<usize> = OnceLock::new();
+    *THREADS
+        .get_or_init(|| std::thread::available_parallelism().map_or(4, usize::from).clamp(1, 32))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
