@@ -196,8 +196,15 @@ function makeScorecardSvg(theme: "dark" | "light", large = false): string {
     })
     .join(" ");
   // GitHub scales the chart to the column, so a narrower canvas means larger text at every width.
-  const W = 780;
-  const panelW = 366;
+  const W = 796;
+  const panelW = 374;
+  const labelW = 156;
+  for (const e of engines) {
+    // 0.545 em a character is the width of the longest name in DejaVu Sans, the widest likely fallback font.
+    if (!isOurs(e) && e.label.length * 12 * 0.545 > labelW) {
+      throw new Error(`${e.label}: the name does not fit the scorecard's label column`);
+    }
+  }
   const rowH = 21;
   const panelH = 62 + engines.length * rowH + 10;
   const H = 72 + 2 * panelH + 16 + 40;
@@ -209,8 +216,8 @@ function makeScorecardSvg(theme: "dark" | "light", large = false): string {
       const values = sorted.map(panel.value);
       const ours = panel.value(engines.find(isOurs)!);
       const max = Math.max(...values);
-      const barX = x0 + 150;
-      const barW = 92;
+      const barX = x0 + labelW + 8;
+      const barW = 84;
       const width = (v: number): number => Math.max(3, (v / max) * barW);
       const rows = sorted
         .map((e, i) => {
