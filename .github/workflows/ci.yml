@@ -1,9 +1,12 @@
 name: CI
 
+# While the repository is private, the jobs run only when the workflow is started by hand, because
+# hosted minutes are free only for public repositories. `bun run check` covers the Linux jobs locally.
 on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
@@ -15,6 +18,7 @@ permissions:
 jobs:
   rust:
     name: Rust (fmt, clippy, test)
+    if: ${{ !github.event.repository.private || github.event_name == 'workflow_dispatch' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -26,6 +30,7 @@ jobs:
 
   ts-and-conformance:
     name: TypeScript, lint, shell, and conformance
+    if: ${{ !github.event.repository.private || github.event_name == 'workflow_dispatch' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -54,11 +59,8 @@ jobs:
       - run: bun install --frozen-lockfile
       - run: bun run build:native
       - run: bun run build:pkg
-      - name: Check, with the database tests against the runner's PostgreSQL
-        run: |
-          TALONSEARCH_TEST_PG_BIN="$(ls -d /usr/lib/postgresql/*/bin | sort -V | tail -1)"
-          export TALONSEARCH_TEST_PG_BIN
-          bun run check
+      - name: Check, with the client tests and the database tests against the runner's PostgreSQL
+        run: bun run check
       - name: Node.js ESM + Node-API native smoke and safety test
         run: |
           node -e 'import("./packages/talonsearch/dist/index.js").then(async (m) => {
@@ -70,6 +72,7 @@ jobs:
 
   cross-platform:
     name: Cross-platform Rust + Node-API (${{ matrix.os }})
+    if: ${{ !github.event.repository.private || github.event_name == 'workflow_dispatch' }}
     strategy:
       fail-fast: false
       matrix:
@@ -91,30 +94,3 @@ jobs:
       - run: bun run build:native
       - run: bun run build:pkg
       - run: node scripts/test-node-napi.mjs
-
-  language-clients:
-    name: Language clients (PHP, Python, Go)
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - run: cargo build --release --locked -p talonsearch-ffi -p talonsearch-sqlite -p talonsearchd
-      - name: Test PHP client (ext-curl + ext-ffi)
-        run: |
-          php --version
-          for f in packages/php/src/*.php packages/php/tests/*.php; do php -l "$f"; done
-          php -d ffi.enable=true packages/php/tests/run.php
-      - name: Test Python client (http.client + ctypes)
-        run: |
-          python3 --version
-          python3 -m unittest discover -s packages/python/tests -v
-      - name: Test SQLite loadable virtual-table extension
-        run: python3 scripts/test-sqlite-ext.py
-      - name: Test Go client (TCP + Unix socket + native FFI + zero-CGO build)
-        run: |
-          go version
-          cd packages/go
-          go test -v -race ./...
-          CGO_ENABLED=0 go build ./...

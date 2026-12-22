@@ -6,7 +6,8 @@ Thanks for helping improve TalonSearch.
 
 - Rust toolchain (`rustc`, `cargo`, `rustfmt`, `clippy`)
 - Bun `>= 1.4.4` (formatting, TypeScript checks, tests, and package harness)
-- Optional shell lint tools for CI parity: `shellcheck`, `shfmt`
+- `shellcheck` and `shfmt` for the shell checks
+- Optional, each skipped with a notice when missing: PHP with FFI and curl, Python 3, Go and Node.js for the client tests, and PostgreSQL 17 or later for the database tests
 
 ## Running all checks
 
@@ -25,14 +26,14 @@ bun run check
 4. Shell key check, `shfmt -i 2 -bn -ci -d`, and `shellcheck` on tracked shell scripts
 5. `scripts/check-rust.sh` (`cargo fmt --check`, `cargo clippy --all-targets --locked -- -D warnings`, `cargo test --locked`)
 6. `scripts/ensure-native.mjs` (verifies `target/release` binaries match current `crates/` source stamp before TS tests)
-7. `bun test packages/talonsearch/test/ conformance/` (TypeScript client, hybrid sync, and conformance tests)
+7. `scripts/check-clients.sh` (PHP, Python and Go clients, SQLite extension and Node-API package)
+8. `bun test packages/talonsearch/test/ conformance/` (TypeScript client, hybrid sync, and conformance tests)
 
 These run separately:
 
 ```sh
-bun run test:node    # Node-API ESM test
-bun run test:sqlite  # SQLite loadable extension tests
-bun run bench:full   # repeatable 200,000-document benchmark
+bash scripts/check-clients.sh  # only the client tests, after bun run build:native
+bun run bench:full             # repeatable 200,000-document benchmark
 ```
 
 ## Fast native edit-test builds & profiling

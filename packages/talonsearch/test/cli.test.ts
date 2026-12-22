@@ -1,5 +1,6 @@
-// Tests the `talonsearch` command. The database tests run when TALONSEARCH_TEST_PG_BIN or
-// TALONSEARCH_TEST_MARIADB_DIR names an installation; each starts its own throwaway server.
+// Tests the `talonsearch` command. The PostgreSQL tests run when TALONSEARCH_TEST_PG_BIN names an
+// installation or Debian's packages put version 17 or later in /usr/lib/postgresql; the MariaDB tests run when
+// TALONSEARCH_TEST_MARIADB_DIR names one. Each starts its own throwaway server.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import fs from "node:fs";
@@ -11,8 +12,30 @@ import { TalonHttpClient } from "../src/http.ts";
 const REPO_ROOT = path.resolve(import.meta.dir, "../../..");
 const exe = process.platform === "win32" ? ".exe" : "";
 const BIN = path.join(REPO_ROOT, `target/release/talonsearch${exe}`);
-const PG_BIN = process.env["TALONSEARCH_TEST_PG_BIN"];
+const PG_BIN = process.env["TALONSEARCH_TEST_PG_BIN"] ?? debianPgBin();
 const MARIADB_DIR = process.env["TALONSEARCH_TEST_MARIADB_DIR"];
+
+/** The newest server Debian's or Ubuntu's packages installed; the failover tests need version 17. */
+function debianPgBin(): string | undefined {
+  const base = "/usr/lib/postgresql";
+  if (!fs.existsSync(base)) {
+    return undefined;
+  }
+  return fs
+    .readdirSync(base)
+    .filter((version) => Number(version) >= 17)
+    .toSorted((a, b) => Number(b) - Number(a))
+    .map((version) => path.join(base, version, "bin"))
+    .find((dir) => fs.existsSync(path.join(dir, "initdb")));
+}
+
+if (!PG_BIN) {
+  const notice = "PostgreSQL tests (no PostgreSQL 17 or later; set TALONSEARCH_TEST_PG_BIN)";
+  if (process.env["CI"] === "true") {
+    throw new Error(`cannot run the ${notice}`);
+  }
+  console.warn(`SKIPPED: ${notice}`);
+}
 
 let tmpDir = "";
 
@@ -699,13 +722,18 @@ describe.skipIf(!PG_BIN)("PostgreSQL failover", () => {
     }
   }
 
-  test(
+  // Each scenario has its own servers, ports and folders, and spends most of its time waiting.
+  test.concurrent(
     "two servers keep answering and carry on where they were",
     () => scenario("clean", false),
     150_000,
   );
 
-  test("changes the failover lost disappear from the index", () => scenario("lost", true), 150_000);
+  test.concurrent(
+    "changes the failover lost disappear from the index",
+    () => scenario("lost", true),
+    150_000,
+  );
 });
 
 describe.skipIf(!PG_BIN)("talonsearch-pg-cdc", () => {
