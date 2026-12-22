@@ -156,7 +156,7 @@ pub(crate) struct Tail {
     file: NewFiles,
     source: File,
     copied: u64,
-    len: u64,
+    pub(crate) len: u64,
     ids: Vec<u64>,
 }
 
@@ -942,6 +942,54 @@ pub(crate) mod tests {
         assert_eq!((report.written, report.deleted), (1, 1));
         assert_eq!((year(&eng, 1), year(&eng, 2), year(&eng, 3)), (Some(2), None, Some(1)));
         assert!(eng.sync_commit(&token, false).is_err());
+
+        // Giving up instead ends the session, and leaves what was applied.
+        let token = eng.sync_begin(crate::FilterSpec::default()).unwrap();
+        eng.sync_put(&token, vec![doc(1, 5)]).unwrap();
+        SYNCS_LEFT.set(Some(0));
+        assert!(eng.sync_commit(&token, false).is_err());
+        eng.sync_abort(&token).unwrap();
+        assert!(eng.sync.lock().is_none());
+        assert_eq!((year(&eng, 1), year(&eng, 3)), (Some(5), None));
+    }
+
+    /// The flush starts with the averages of long documents that the merge then removes.
+    #[test]
+    fn a_merge_during_a_flush_leaves_the_right_averages() {
+        let (eng, dir) = setup("flush_merge");
+        let sized = |id, words: usize| DocInput {
+            id,
+            body: "leave ".to_owned() + &"filler ".repeat(words),
+            ..DocInput::default()
+        };
+        eng.ingest_segment_from_docs(&(10..60).map(|i| sized(i, 900)).collect::<Vec<_>>(), 1)
+            .unwrap();
+        eng.ingest_segment_from_docs(&(60..90).map(|i| sized(i, 9)).collect::<Vec<_>>(), 1)
+            .unwrap();
+        eng.delete_batch_live(&(10..60).chain([1]).collect::<Vec<_>>()).unwrap();
+        let hook: Hook = {
+            let once = AtomicBool::new(false);
+            Arc::new(move |eng, at, _| {
+                if at == "unlocked" && !once.swap(true, Ordering::Relaxed) {
+                    let start = eng.snap.load_full();
+                    let all: Vec<usize> = (0..start.segments.len()).collect();
+                    eng.merge(start, &all, 1).unwrap();
+                }
+            })
+        };
+        *eng.crash_test.lock() = Some(hook);
+        eng.flush_l0(1).unwrap();
+        *eng.crash_test.lock() = None;
+        eng.upsert_live(sized(99, 9)).unwrap();
+        let same = |e: &TalonEngine| {
+            let hits = e.search_parsed("leave", 100).hits;
+            assert_eq!(hits.len(), 31);
+            assert!(hits.iter().all(|h| (h.score - hits[0].score).abs() < 1e-3), "{hits:?}");
+        };
+        same(&eng);
+        same(&TalonEngine::open_read_only_live(&dir.0).unwrap());
+        drop(eng);
+        same(&TalonEngine::open(&dir.0).unwrap());
     }
 
     #[test]

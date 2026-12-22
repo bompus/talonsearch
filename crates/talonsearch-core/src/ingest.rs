@@ -25,6 +25,13 @@ fn key_clash(a: &str, b: &str) -> io::Error {
     invalid_input(format!("IDs {a:?} and {b:?} have the same hash; change one of them"))
 }
 
+fn sync_not_found() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::NotFound,
+        "sync not found: it finished, was cancelled, was replaced by a newer sync, or the server restarted; start it again",
+    )
+}
+
 /// Roughly the memory a held document takes.
 fn held_size(d: &DocInput) -> usize {
     std::mem::size_of::<DocInput>()
@@ -221,10 +228,7 @@ impl EngineCore {
     fn with_sync<R>(&self, token: &str, f: impl FnOnce(&mut SyncState) -> R) -> io::Result<R> {
         match self.sync.lock().as_mut() {
             Some(s) if s.token == token && !s.applied => Ok(f(s)),
-            _ => Err(io::Error::new(
-                io::ErrorKind::NotFound,
-                "sync not found: it finished, was cancelled, was replaced by a newer sync, or the server restarted; start it again",
-            )),
+            _ => Err(sync_not_found()),
         }
     }
 
@@ -370,6 +374,9 @@ impl EngineCore {
         self.with_sync(token, |s| {
             s.report = report;
             s.applied = true;
+            // Only the report is needed from here on.
+            s.keep = FxHashSet::default();
+            s.touched = FxHashSet::default();
         })?;
         Ok(report)
     }
@@ -411,6 +418,7 @@ impl EngineCore {
     /// Deletes every document.
     pub fn clear(&self) -> io::Result<usize> {
         self.ensure_writable()?;
+        self.make_room()?;
         let _w = self.write_lock.lock();
         let live = self.live_ids(&FilterSpec::default());
         for chunk in live.chunks(DELETE_CHUNK) {
@@ -424,13 +432,15 @@ impl EngineCore {
     pub fn sync_abort(&self, token: &str) -> io::Result<()> {
         // Waits for a commit in progress, which then leaves nothing to abort.
         let _w = self.write_lock.lock();
-        self.with_sync(token, |_| ())?;
-        *self.sync.lock() = None;
+        let mut session = self.sync.lock();
+        if session.take_if(|s| s.token == token).is_none() {
+            return Err(sync_not_found());
+        }
         Ok(())
     }
 
     pub(crate) fn sync_note_written<'a>(&self, ids: impl IntoIterator<Item = &'a u64>) {
-        if let Some(s) = self.sync.lock().as_mut().filter(|s| !s.writing) {
+        if let Some(s) = self.sync.lock().as_mut().filter(|s| !s.writing && !s.applied) {
             for id in ids {
                 s.keep.insert(*id);
                 s.touched.insert(*id);
@@ -439,7 +449,7 @@ impl EngineCore {
     }
 
     pub(crate) fn sync_note_deleted(&self, ids: &[u64]) {
-        if let Some(s) = self.sync.lock().as_mut() {
+        if let Some(s) = self.sync.lock().as_mut().filter(|s| !s.applied) {
             for id in ids {
                 s.keep.remove(id);
                 s.touched.insert(*id);
