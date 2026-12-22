@@ -1,4 +1,4 @@
-# talonsearch
+# TalonSearch
 
 Zero-dependency TypeScript client and framework handlers for [TalonSearch](https://github.com/bompus/talonsearch):
 

@@ -1,7 +1,7 @@
 <h1 align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/banner-dark.svg?v=2">
-    <img alt="talonsearch: Fast full-text search for TypeScript, PHP, Python, Go and SQLite" src="docs/assets/banner-light.svg?v=2" width="100%">
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/banner-dark.svg?v=3">
+    <img alt="TalonSearch: Fast full-text search for TypeScript, PHP, Python, Go and SQLite" src="docs/assets/banner-light.svg?v=3" width="100%">
   </picture>
 </h1>
 

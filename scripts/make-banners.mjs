@@ -9,7 +9,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 
 const FONT = `system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif`;
 
-const NAME = "talonsearch";
+const NAME = "TalonSearch";
 const TAGLINE = "Fast full-text search for TypeScript, PHP, Python, Go and SQLite";
 const FACTS = "Written in Rust · In your process or over HTTP · MIT";
 const URL_TEXT = "github.com/bompus/talonsearch";
