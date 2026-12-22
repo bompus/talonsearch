@@ -959,3 +959,58 @@ fn a_title_match_does_not_displace_an_equal_earlier_doc() {
         assert_page(&[&[&docs]], q, 2, None, &[1, 2]);
     }
 }
+
+/// The same with 160 words, where the rounding of a long sum adds up.
+#[test]
+fn rounding_does_not_hide_a_better_doc_in_a_long_query() {
+    use talonsearch_core::parser::parse_query;
+    let dir = TempDir::new("rounding_long");
+    let eng = TalonEngine::open_or_create(&dir.0, IndexSchema::default()).unwrap();
+    let common: Vec<String> = (0..150).map(|i| format!("c{i}")).collect();
+    let rare: Vec<String> = (0..10).map(|i| format!("r{i}")).collect();
+    let common = common.join(" ");
+    let docs = (1..=7_084).map(|id| {
+        let end = match id {
+            1..=128 => format!("{} pad", rare.join(" ")),
+            129 => format!("{} c0", rare.join(" ")),
+            _ => (0..11).map(|i| format!("p{i}")).collect::<Vec<_>>().join(" "),
+        };
+        row(id, 0, "", "", &format!("{common} {end}"))
+    });
+    eng.upsert(docs.collect()).unwrap();
+    eng.flush_l0(2).unwrap();
+    let words = format!("{common} {}", rare.join(" ")).replace(' ', " AND ");
+    for field in ["", "@body "] {
+        for exact in [true, false] {
+            let mut req = parse_query(&format!("{field}{words}"), 1);
+            req.enable_proximity_boost = false;
+            req.need_exact_total = exact;
+            assert_eq!(eng.search(&req).hits[0].id, 129, "{field} {exact}");
+        }
+    }
+}
+
+/// Naming one substring many times over costs nothing more than naming it once.
+#[test]
+fn repeated_substrings_are_looked_up_once() {
+    use talonsearch_core::doc::{FieldMask, QueryKind};
+    use talonsearch_core::parser::parse_query;
+    let dir = TempDir::new("many_substrings");
+    let eng = TalonEngine::open_or_create(&dir.0, IndexSchema::default()).unwrap();
+    let letters = ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j"];
+    let word = letters.join("");
+    eng.upsert((1..=100).map(|id| row(id, 0, &word, "", "")).collect()).unwrap();
+    eng.flush_l0(2).unwrap();
+    let mut req = parse_query("*ab* AND *cd*", 5);
+    let mut needles = vec!["ABC".to_owned(); 100_000];
+    needles.extend((0..8).map(|i| word[i..i + 2].to_owned()));
+    req.query = QueryKind::InfixTerms {
+        needles,
+        require_all: true,
+        field_mask: FieldMask::All,
+        highlight_body: false,
+    };
+    let started = std::time::Instant::now();
+    assert_eq!(eng.search(&req).total_hits, 100);
+    assert!(started.elapsed().as_secs() < 5, "{:?}", started.elapsed());
+}

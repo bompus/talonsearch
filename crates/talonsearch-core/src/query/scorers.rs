@@ -547,13 +547,13 @@ pub(super) fn search_l1_terms_general(
         }
         resolved_metas.sort_by_key(|(_, _, sm, _)| sm.meta.df);
         let mut parts = vec![0.0f32; need_cnt];
-        let mut rem_ub: Vec<f32> = vec![0.0; need_cnt];
-        let mut acc_ub = 0.0f32;
+        let mut rem_ub = vec![0.0f64; need_cnt];
+        let mut acc_ub = 0.0f64;
         for i in (0..need_cnt).rev() {
             rem_ub[i] = acc_ub;
-            acc_ub += max_term_ub(resolved_metas[i].2);
+            acc_ub += f64::from(max_term_ub(resolved_metas[i].2));
         }
-        if can_prune && threshold > 0.0 && acc_ub <= threshold {
+        if can_prune && threshold > 0.0 && sum_bound(acc_ub, need_cnt) <= threshold {
             return (Vec::new(), 0);
         }
         let mut cursors: Vec<PostingCursor<'_>> = resolved_metas
@@ -601,17 +601,17 @@ pub(super) fn search_l1_terms_general(
                     && threshold > 0.0
                     && !boosted
                     && (heap.len() == limit || initial_threshold > 0.0);
-                let mut total_sc = 0.0f32;
+                let mut total_sc = 0.0f64;
                 let mut flags = 3u32;
                 let mut all_ok = true;
                 for (i, c) in cursors.iter_mut().enumerate() {
                     if let Some(sc) =
                         eval_term_doc(c, resolved_metas[i].1, &mut pos_caches[i], &mut pos_vec)
                     {
-                        total_sc += sc;
+                        total_sc += f64::from(sc);
                         parts[resolved_metas[i].3] = sc;
                         flags &= c.current_packed_tf(bp);
-                        if prune_active && total_sc + rem_ub[i] <= just_below(threshold) {
+                        if prune_active && sum_bound(total_sc + rem_ub[i], need_cnt) <= threshold {
                             all_ok = false;
                             break;
                         }
@@ -857,8 +857,11 @@ pub(super) fn search_l1_groups_and(
     let mut total_hits = 0u64;
     let need_bm = sort_by != SortBy::Relevance || facet_bm_out.is_some();
     let mut facet_acc = need_bm.then(|| DocCollector::new(seg, expected));
-    let mut windows: Vec<ScoreWindow> = groups.iter().map(|_| ScoreWindow::default()).collect();
     let mut window = ScoreWindow::default();
+    // In double precision these sums come out the same in any order, and which group is rarest
+    // differs by segment.
+    let mut sums = vec![0.0f64; WINDOW];
+    let mut kept = SlotSet::default();
     let mut from = bounds.map_or(0, |(lo, _)| lo);
     'windows: loop {
         // No doc before the furthest group's next one can match every group.
@@ -872,9 +875,6 @@ pub(super) fn search_l1_groups_and(
         let base = from & !WINDOW_LAST;
         let last = hi_bound.min(base + WINDOW_LAST);
         for (step, g) in lists.iter_mut().enumerate() {
-            // Each group only looks at the docs that the one before it kept.
-            std::mem::swap(&mut window, &mut windows[order[step]]);
-            let kept = &windows[order[step.saturating_sub(1)]];
             for (c, pos_cache) in g.iter_mut() {
                 let mut d = c.advance_to(bp, from);
                 while !c.exhausted && d <= last {
@@ -892,20 +892,24 @@ pub(super) fn search_l1_groups_and(
                     } else if step == 0 {
                         d = c.next_doc(bp);
                     } else {
-                        match kept.first_slot(slot + 1) {
+                        match kept.first_from(slot + 1) {
                             Some(next) => d = c.advance_to(bp, base + next as u32),
                             None => break,
                         }
                     }
                 }
             }
-            std::mem::swap(&mut window, &mut windows[order[step]]);
+            // Each group only looked at the docs that the ones before it kept.
+            kept = window.seen;
+            window.drain(|slot, score, _, _| {
+                let sum = &mut sums[slot as usize];
+                *sum = f64::from(score) + if step == 0 { 0.0 } else { *sum };
+            });
         }
-        let mut slot = windows[order[order.len() - 1]].first_slot(0);
+        let mut slot = kept.first_from(0);
         while let Some(at) = slot {
-            slot = windows[order[order.len() - 1]].first_slot(at + 1);
-            // Added up in the order of the query: which group is rarest differs by segment.
-            let score = windows.iter().map(|w| w.scores[at]).sum::<f32>();
+            slot = kept.first_from(at + 1);
+            let score = sums[at] as f32;
             let d = base + at as u32;
             total_hits += 1;
             if let Some(ref mut fbm) = facet_acc {
@@ -914,9 +918,6 @@ pub(super) fn search_l1_groups_and(
             if sort_by == SortBy::Relevance {
                 push_top_k(&mut heap, &mut threshold, limit, d, score, None, true);
             }
-        }
-        for window in &mut windows {
-            window.drain(|_, _, _, _| {});
         }
         if last == hi_bound {
             break;
@@ -984,6 +985,13 @@ pub(super) fn search_l1_synonym_and(
         limit,
         facet_bm_out,
     )
+}
+
+/// The highest score that `terms` contributions with this exact sum can round to. Scores add them up
+/// one by one in single precision, and each step can round up by half of `f32::EPSILON`.
+#[inline]
+fn sum_bound(sum: f64, terms: usize) -> f32 {
+    (sum * (terms as f64).mul_add(f64::from(f32::EPSILON), 1.0)) as f32
 }
 
 /// Queries with more words than this get no bonus for words close together.
@@ -2421,6 +2429,40 @@ const MAX_SKIPPING_TERMS: usize = 5;
 const WINDOW: usize = 4096;
 const WINDOW_LAST: u32 = WINDOW as u32 - 1;
 
+/// A bit for each doc of a window.
+#[derive(Clone, Copy)]
+struct SlotSet([u64; WINDOW / 64]);
+
+impl Default for SlotSet {
+    fn default() -> Self {
+        Self([0; WINDOW / 64])
+    }
+}
+
+impl SlotSet {
+    #[inline]
+    fn insert(&mut self, slot: usize) {
+        self.0[slot / 64] |= 1 << (slot % 64);
+    }
+
+    #[inline]
+    fn has(&self, slot: usize) -> bool {
+        self.0[slot / 64] & (1 << (slot % 64)) != 0
+    }
+
+    /// The first slot from `from` on that is in the set.
+    #[inline]
+    fn first_from(&self, from: usize) -> Option<usize> {
+        let mut i = from / 64;
+        let mut bits = self.0.get(i)? & (u64::MAX << (from % 64));
+        while bits == 0 {
+            i += 1;
+            bits = *self.0.get(i)?;
+        }
+        Some(i * 64 + bits.trailing_zeros() as usize)
+    }
+}
+
 /// Scores for `WINDOW` consecutive docs in flat arrays, so that adding one term's score to a doc
 /// needs neither a hash table nor a merge of all the lists.
 struct ScoreWindow {
@@ -2428,7 +2470,7 @@ struct ScoreWindow {
     /// Matched terms, above two bits: a bit is set when some term is *not* in the title, or not in
     /// the title or code.
     matched: Box<[u32; WINDOW]>,
-    seen: [u64; WINDOW / 64],
+    seen: SlotSet,
 }
 
 impl Default for ScoreWindow {
@@ -2436,7 +2478,7 @@ impl Default for ScoreWindow {
         Self {
             scores: Box::new([0.0; WINDOW]),
             matched: Box::new([0; WINDOW]),
-            seen: [0; WINDOW / 64],
+            seen: SlotSet::default(),
         }
     }
 }
@@ -2450,13 +2492,8 @@ impl ScoreWindow {
     }
 
     #[inline]
-    fn has(&self, slot: usize) -> bool {
-        self.seen[slot / 64] & (1 << (slot % 64)) != 0
-    }
-
-    #[inline]
     fn add(&mut self, slot: usize, score: f32, field_flags: u32) {
-        self.seen[slot / 64] |= 1 << (slot % 64);
+        self.seen.insert(slot);
         self.scores[slot] += score;
         self.matched[slot] = (self.matched[slot] + 4) | (!field_flags & 3);
     }
@@ -2464,25 +2501,13 @@ impl ScoreWindow {
     /// Keeps the highest score a doc is given instead of their sum.
     #[inline]
     fn raise(&mut self, slot: usize, score: f32) {
-        self.seen[slot / 64] |= 1 << (slot % 64);
+        self.seen.insert(slot);
         self.scores[slot] = self.scores[slot].max(score);
-    }
-
-    /// The first slot from `from` on that has a score.
-    #[inline]
-    fn first_slot(&self, from: usize) -> Option<usize> {
-        let mut i = from / 64;
-        let mut bits = self.seen.get(i)? & (u64::MAX << (from % 64));
-        while bits == 0 {
-            i += 1;
-            bits = *self.seen.get(i)?;
-        }
-        Some(i * 64 + bits.trailing_zeros() as usize)
     }
 
     /// Calls `hit(slot, score, matched terms, field flags all terms share)` in doc order and empties the window.
     fn drain(&mut self, mut hit: impl FnMut(u32, f32, u32, u8)) {
-        for (i, word) in self.seen.iter_mut().enumerate() {
+        for (i, word) in self.seen.0.iter_mut().enumerate() {
             let mut bits = std::mem::take(word);
             while bits != 0 {
                 let slot = i * 64 + bits.trailing_zeros() as usize;
@@ -2908,20 +2933,19 @@ pub(super) fn search_and(
         }
         // Pre-alignment block-max check: skip non-competitive block ranges before decoding docs/TFs.
         if can_bm_skip && (seeded || heap.len() == limit) {
-            let mut max_sum = cursors[0].hdr.block_max_score(cursors[0].term_idf);
+            let mut max_sum = f64::from(cursors[0].hdr.block_max_score(cursors[0].term_idf));
             let mut min_end = cursors[0].hdr.last_doc;
             for c in &mut cursors[1..] {
                 let (bmax, bend) = c.shallow_seek_block_max(target);
                 if bend == u32::MAX {
                     break 'and_loop;
                 }
-                max_sum += bmax;
+                max_sum += f64::from(bmax);
                 if bend < min_end {
                     min_end = bend;
                 }
             }
-            // The score adds the words up in another order, so it can round a little higher.
-            if max_sum <= just_below(threshold) {
+            if sum_bound(max_sum, metas.len()) <= threshold {
                 cursors[0].advance_to(bp, min_end.saturating_add(1));
                 continue;
             }

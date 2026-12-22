@@ -701,7 +701,13 @@ fn execute_search_multi_inner(
         }
 
         QueryKind::InfixTerms { needles, require_all, field_mask, highlight_body } => {
-            let lowered: Vec<String> = needles.iter().map(|n| n.to_lowercase()).collect();
+            // Asking for the same substring twice asks for nothing more.
+            let mut seen = FxHashSet::default();
+            let lowered: Vec<String> = needles
+                .iter()
+                .map(|n| n.to_lowercase())
+                .filter(|n| seen.insert(n.clone()))
+                .collect();
             if !lowered.is_empty() && (!*require_all || lowered.iter().all(|n| n.len() >= 2)) {
                 if !*require_all || lowered.len() == 1 {
                     execute_expanded_multi(

@@ -121,9 +121,10 @@ const fn build_tf_lut() -> [f32; 64] {
 
 #[inline]
 pub fn idf(doc_count: u32, df: u32) -> f32 {
-    let n = doc_count.max(1) as f32;
-    let d = df.min(doc_count.max(1)) as f32;
-    ((n - d + 0.5) / (d + 0.5) + 1.0).ln()
+    // Never zero, even for a word that every doc of a large index has: a match must count for something.
+    let n = f64::from(doc_count.max(1));
+    let d = f64::from(df).min(n);
+    ((n - d + 0.5) / (d + 0.5)).ln_1p() as f32
 }
 
 /// Fast table-lookup BM25F score from packed TF `(quant6 << 2) | (in_title << 1) | in_title_code`.
@@ -1206,6 +1207,13 @@ pub fn extract_doc_positions(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_word_in_every_doc_still_scores() {
+        for n in [1, 1_000, 8_388_608, 10_000_000, u32::MAX] {
+            assert!(idf(n, n) > 0.0, "{n}");
+        }
+    }
 
     #[test]
     fn segment_v2_roundtrip_body_and_mixed_pfor_blocks() {

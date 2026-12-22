@@ -620,12 +620,12 @@ impl L0Memtable {
         let mut total = 0u64;
         let mut out = Vec::with_capacity(fewest.len().min(limit.max(1)));
         for &idx in fewest.keys() {
-            // Added up in the order of the query, as in segments, so that equal docs tie exactly.
-            let mut total_sc = 0.0f32;
+            // In double precision, as in segments, so that equal docs tie exactly in any order.
+            let mut total_sc = 0.0f64;
             let mut ok = true;
             for gm in &group_scores {
                 if let Some(&sc) = gm.get(&idx) {
-                    total_sc += sc;
+                    total_sc += f64::from(sc);
                 } else {
                     ok = false;
                     break;
@@ -638,7 +638,7 @@ impl L0Memtable {
                     accumulate_doc_facets(fc, doc);
                 }
                 let ck = (doc.tenant_id, pack_status_key(&doc.status), u32::MAX - doc.year, doc.id);
-                out.push((doc.id, total_sc, doc.year, ck));
+                out.push((doc.id, total_sc as f32, doc.year, ck));
             }
         }
         let cmp = |a: &(u64, f32, u32, (u32, u64, u32, u64)),
