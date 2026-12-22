@@ -114,7 +114,7 @@ The searches above ran in process. At 10,000,000 documents, the server answers a
 
 ## Self-contained repository benchmark
 
-Run on your own machine in a few seconds (`bench/results/latest.json`, **0.25 s** build, **33.87 MB** disk on the same 200,000-doc Protocol v2 corpus):
+Run on your own machine in a few seconds (`bench/results/latest.json`, **0.26 s** build, **33.87 MB** disk on the same 200,000-doc Protocol v2 corpus):
 
 ```sh
 cargo build --release -p talonsearch-ffi -p talonsearchd
