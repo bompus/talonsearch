@@ -1322,11 +1322,15 @@ pub fn compact_segments_into_waves(
         })
         .sum();
     let new_name = || reserve_segment(root_dir, next_seg_id);
+    let empty_segment = || {
+        let name = new_name()?;
+        let dir = root_dir.join(&name);
+        build_empty_segment(&dir, schema).inspect_err(|_| remove_segment_dir(&dir))?;
+        io::Result::Ok(name)
+    };
 
     if est_total == 0 {
-        let seg_name = new_name()?;
-        build_empty_segment(&root_dir.join(&seg_name), schema)?;
-        return Ok(vec![seg_name]);
+        return Ok(vec![empty_segment()?]);
     }
 
     let decode_threads = num_threads.clamp(1, 16);
@@ -1398,9 +1402,7 @@ pub fn compact_segments_into_waves(
         return Err(e);
     }
     if emitted.is_empty() {
-        let seg_name = new_name()?;
-        build_empty_segment(&root_dir.join(&seg_name), schema)?;
-        emitted.push(seg_name);
+        emitted.push(empty_segment()?);
     }
     Ok(emitted)
 }
