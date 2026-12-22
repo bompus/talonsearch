@@ -233,6 +233,7 @@ fn large_upserts_build_segments_and_stay_bounded() {
             .collect();
         eng.upsert(docs).unwrap();
     }
+    eng.wait_for_maintenance();
     assert_eq!(eng.meta().doc_count, 81_920);
     assert!(eng.segment_count() < 12, "{} segments", eng.segment_count());
     assert_eq!(eng.l0_len(), 0);
@@ -360,7 +361,13 @@ fn a_sync_never_overwrites_someone_elses_newer_write() {
     let eng = TalonEngine::open_or_create(&dir.0, IndexSchema::default()).unwrap();
     eng.upsert(vec![doc(1, 1, "v1"), doc(2, 1, "v1"), doc(3, 1, "v1")]).unwrap();
     for held in [false, true] {
-        let begin = if held { TalonEngine::sync_begin_held } else { TalonEngine::sync_begin };
+        let begin = |e: &TalonEngine, scope| {
+            if held {
+                e.sync_begin_held(scope)
+            } else {
+                e.sync_begin(scope)
+            }
+        };
         let t = begin(&eng, FilterSpec::default()).unwrap();
         eng.upsert(vec![doc(1, 1, "newer")]).unwrap();
         eng.delete_batch_live(&[2]).unwrap();

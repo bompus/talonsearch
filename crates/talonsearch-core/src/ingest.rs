@@ -2,7 +2,7 @@
 
 use crate::doc::{DocInput, FilterSpec, QueryKind, SearchRequest, SortBy};
 use crate::mapping::{DocPatch, DocRef};
-use crate::{default_threads, invalid_input, EngineSnapshot, SegmentMeta, TalonEngine};
+use crate::{default_threads, invalid_input, EngineCore, EngineSnapshot, SegmentMeta};
 use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::Serialize;
@@ -73,7 +73,7 @@ pub struct UpdateReport {
     pub missing: Vec<usize>,
 }
 
-impl TalonEngine {
+impl EngineCore {
     /// Two different string IDs can share a 64-bit hash. Refuse the write rather than replace the
     /// other document.
     pub(crate) fn check_key_collisions(&self, docs: &[DocInput]) -> io::Result<()> {
@@ -111,6 +111,11 @@ impl TalonEngine {
         if docs.is_empty() {
             return Ok(0);
         }
+        self.make_room()?;
+        if docs.len() >= DIRECT_SEGMENT_MIN_DOCS {
+            // Leaves little for the flush under the write lock.
+            self.flush_l0(default_threads())?;
+        }
         let _w = self.write_lock.lock();
         self.check_key_collisions(&docs)?;
         self.upsert_locked(docs, default_threads())
@@ -124,7 +129,7 @@ impl TalonEngine {
         self.ingest_segment_locked(&docs, threads)?;
         drop(docs);
         if self.snap.load().segments.len() >= DIRECT_SEGMENT_MERGE_AT {
-            self.compact_tiered_locked(threads)?;
+            self.merge_soon();
         }
         Ok(n)
     }
@@ -133,6 +138,7 @@ impl TalonEngine {
     /// Nothing is written when any patch is invalid.
     pub fn update(&self, patches: &[DocPatch]) -> io::Result<UpdateReport> {
         self.ensure_writable()?;
+        self.make_room()?;
         let _w = self.write_lock.lock();
         let snap = self.snap.load();
         let mut order: Vec<u64> = Vec::new();
@@ -222,6 +228,7 @@ impl TalonEngine {
     /// Adds documents to an open sync, skipping those already stored with the same content.
     pub fn sync_put(&self, token: &str, docs: Vec<DocInput>) -> io::Result<SyncReport> {
         self.ensure_writable()?;
+        self.make_room()?;
         let _w = self.write_lock.lock();
         let scope = self.with_sync(token, |s| s.scope.clone())?;
         if let Some(d) = docs.iter().find(|d| !scope.matches_doc(d)) {
@@ -316,7 +323,8 @@ impl TalonEngine {
     /// unless `allow_empty`, because it usually means the source query failed.
     pub fn sync_commit(&self, token: &str, allow_empty: bool) -> io::Result<SyncReport> {
         self.ensure_writable()?;
-        let _w = self.write_lock.lock();
+        self.make_room()?;
+        let w = self.write_lock.lock();
         let scope = self.with_sync(token, |s| s.scope.clone())?;
         let live = self.live_ids(&scope);
         let (stale, mut report) = self.with_sync(token, |s| {
@@ -335,8 +343,9 @@ impl TalonEngine {
             self.delete_batch_locked(chunk)?;
         }
         report.deleted = stale.len();
-        self.snap.load().l0.sync_wal()?;
         *self.sync.lock() = None;
+        drop(w);
+        self.sync_wal()?;
         Ok(report)
     }
 
@@ -358,6 +367,7 @@ impl TalonEngine {
         if refs.is_empty() {
             return Ok(0);
         }
+        self.make_room()?;
         let _w = self.write_lock.lock();
         let snap = self.snap.load();
         let ids: Vec<u64> = refs

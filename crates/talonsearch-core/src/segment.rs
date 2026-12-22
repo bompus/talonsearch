@@ -22,7 +22,7 @@ use std::fs::{self, File};
 use std::hash::{BuildHasher, Hash};
 use std::io::{self, BufWriter, Seek, SeekFrom, Write};
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use zstd::dict::{DecoderDictionary, EncoderDictionary};
 
@@ -74,6 +74,12 @@ impl SegmentTombstones {
     #[inline]
     pub const fn is_dirty(&self) -> bool {
         self.dirty
+    }
+
+    /// The same set, marked as saved on disk.
+    #[must_use]
+    pub fn persisted(&self) -> Self {
+        Self { dirty: false, ..self.clone() }
     }
 
     /// Returns a new tombstone set combining `self` with a shared excluded-doc bitmap.
@@ -1238,18 +1244,19 @@ fn decode_live_block_batch(
 /// Streaming wave-bounded compaction: decodes docstore blocks in parallel batches and flushes each
 /// compacted segment once a wave reaches `COMPACT_WAVE_MAX_DOCS` (~400K docs) or `WAVE_TARGET_BYTES`
 /// (256 MiB raw). Keeps peak compaction RAM bounded at O(1 wave) even at 10M+ docs, while
-/// compacting <= 400K-doc indexes into a single optimal segment.
+/// compacting <= 400K-doc indexes into a single optimal segment. Returns the new segments' names,
+/// or an error, with nothing left behind, soon after `stop` is set.
 #[expect(clippy::too_many_arguments, reason = "streaming wave-bounded compaction entry point")]
 pub fn compact_segments_into_waves(
     segments: &[Arc<MmapSegment>],
     tombstones: &[SegmentTombstones],
-    l0_docs: &[DocInput],
     root_dir: &Path,
-    next_seg_id: &mut u64,
+    next_seg_id: &AtomicU64,
     schema: &IndexSchema,
     num_threads: usize,
     fallback_dict_path: Option<&Path>,
-) -> io::Result<Vec<(String, SegmentMeta)>> {
+    stop: &AtomicBool,
+) -> io::Result<Vec<String>> {
     const DECODE_BATCH_BLOCKS: usize = 256;
 
     let est_total: usize = segments
@@ -1259,14 +1266,13 @@ pub fn compact_segments_into_waves(
             let dead = tombstones.get(i).map_or(0, |ts| ts.len() as usize);
             (s.meta.doc_count as usize).saturating_sub(dead)
         })
-        .sum::<usize>()
-        + l0_docs.len();
+        .sum();
+    let new_name = || format!("seg_{}", next_seg_id.fetch_add(1, Ordering::Relaxed));
 
     if est_total == 0 {
-        let seg_name = format!("seg_{}", *next_seg_id);
-        *next_seg_id += 1;
-        let meta = build_empty_segment(&root_dir.join(&seg_name), schema)?;
-        return Ok(vec![(seg_name, meta)]);
+        let seg_name = new_name();
+        build_empty_segment(&root_dir.join(&seg_name), schema)?;
+        return Ok(vec![seg_name]);
     }
 
     let decode_threads = num_threads.clamp(1, 16);
@@ -1277,27 +1283,26 @@ pub fn compact_segments_into_waves(
 
     let mut wave: Vec<DocInput> = Vec::with_capacity(est_total.min(COMPACT_WAVE_MAX_DOCS));
     let mut wave_bytes = 0usize;
-    let mut emitted: Vec<(String, SegmentMeta)> = Vec::new();
+    let mut emitted: Vec<String> = Vec::new();
 
     let flush_wave = |wave: &mut Vec<DocInput>,
                       wave_bytes: &mut usize,
-                      next_seg_id: &mut u64,
-                      emitted: &mut Vec<(String, SegmentMeta)>|
+                      emitted: &mut Vec<String>|
      -> io::Result<()> {
         if wave.is_empty() {
             return Ok(());
         }
-        let seg_name = format!("seg_{}", *next_seg_id);
-        *next_seg_id += 1;
+        let seg_name = new_name();
         let seg_dir = root_dir.join(&seg_name);
-        let meta = build_segment_from_docs_with_fallback_dict(
+        // Listed first, so a build that fails is cleaned up too.
+        emitted.push(seg_name);
+        build_segment_from_docs_with_fallback_dict(
             wave,
             &seg_dir,
             schema,
             num_threads,
             fallback_dict_path,
         )?;
-        emitted.push((seg_name, meta));
         wave.clear();
         wave.shrink_to(0);
         *wave_bytes = 0;
@@ -1310,40 +1315,38 @@ pub fn compact_segments_into_waves(
             let total_blks = seg.docstore_block_count();
             let mut b = 0usize;
             while b < total_blks {
+                if stop.load(Ordering::Acquire) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::Interrupted,
+                        "the merge was stopped",
+                    ));
+                }
                 let end_b = (b + DECODE_BATCH_BLOCKS).min(total_blks);
                 let live_batch = decode_live_block_batch(&decode_pool, seg, dead, b, end_b)?;
                 for d in live_batch {
                     wave_bytes += est_doc_raw_bytes(&d);
                     wave.push(d);
                     if wave.len() >= COMPACT_WAVE_MAX_DOCS || wave_bytes >= WAVE_TARGET_BYTES {
-                        flush_wave(&mut wave, &mut wave_bytes, next_seg_id, &mut emitted)?;
+                        flush_wave(&mut wave, &mut wave_bytes, &mut emitted)?;
                     }
                 }
                 b = end_b;
             }
         }
-        for d in l0_docs {
-            wave_bytes += est_doc_raw_bytes(d);
-            wave.push(d.clone());
-            if wave.len() >= COMPACT_WAVE_MAX_DOCS || wave_bytes >= WAVE_TARGET_BYTES {
-                flush_wave(&mut wave, &mut wave_bytes, next_seg_id, &mut emitted)?;
-            }
-        }
-        flush_wave(&mut wave, &mut wave_bytes, next_seg_id, &mut emitted)?;
+        flush_wave(&mut wave, &mut wave_bytes, &mut emitted)?;
         Ok(())
     })();
 
     if let Err(e) = run {
-        for (name, _) in emitted {
+        for name in emitted {
             let _ = fs::remove_dir_all(root_dir.join(name));
         }
         return Err(e);
     }
     if emitted.is_empty() {
-        let seg_name = format!("seg_{}", *next_seg_id);
-        *next_seg_id += 1;
-        let meta = build_empty_segment(&root_dir.join(&seg_name), schema)?;
-        emitted.push((seg_name, meta));
+        let seg_name = new_name();
+        build_empty_segment(&root_dir.join(&seg_name), schema)?;
+        emitted.push(seg_name);
     }
     Ok(emitted)
 }

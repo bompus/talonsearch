@@ -4,7 +4,7 @@ use crate::doc::{DocInput, FacetCounts, FieldMask, FieldWeights, FilterSpec, Sor
 use crate::schema::IndexSchema;
 use crate::segment::pack_status_key;
 use crc32fast::Hasher as Crc32;
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
@@ -12,7 +12,7 @@ use std::fmt;
 use std::fs::{File, OpenOptions};
 use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::Path;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 const WAL_TAG_UPSERT: u8 = 1;
 const WAL_TAG_DELETE: u8 = 2;
@@ -68,14 +68,72 @@ pub struct L0Inner {
     pub id_to_local: FxHashMap<u64, u32>,
     pub postings: FxHashMap<String, Vec<L0Posting>>,
     pub surfaces: FxHashMap<String, (String, bool)>,
-    wal: Option<BufWriter<File>>,
-    wal_bytes_written: u64,
+}
+
+/// Append side of the write-ahead log.
+struct Wal {
+    out: BufWriter<File>,
+    len: u64,
+}
+
+impl Wal {
+    /// Appends `frames` and hands them to the operating system, or leaves the file as it was.
+    fn append<'a>(&mut self, frames: impl Iterator<Item = (u8, &'a [u8])>) -> std::io::Result<u64> {
+        let res = (|| {
+            let mut total = 0u64;
+            for (tag, payload) in frames {
+                total += write_wal_frame(&mut self.out, tag, payload)?;
+            }
+            self.out.flush()?;
+            Ok(total)
+        })();
+        match res {
+            Ok(total) => {
+                self.len += total;
+                Ok(self.len)
+            }
+            Err(e) => {
+                if let Ok(f) = self.out.get_ref().try_clone() {
+                    // `into_parts` drops the unwritten bytes; dropping the writer would append them.
+                    let old =
+                        std::mem::replace(&mut self.out, BufWriter::with_capacity(64 * 1024, f));
+                    let (mut f, _) = old.into_parts();
+                    let _ = f.set_len(self.len);
+                    let _ = f.seek(SeekFrom::Start(self.len));
+                }
+                Err(e)
+            }
+        }
+    }
+}
+
+fn write_wal_frame(out: &mut impl Write, tag: u8, payload: &[u8]) -> std::io::Result<u64> {
+    let mut h = Crc32::new();
+    h.update(&[tag]);
+    h.update(payload);
+    let crc = h.finalize();
+    out.write_all(&(payload.len() as u32).to_le_bytes())?;
+    out.write_all(&crc.to_le_bytes())?;
+    out.write_all(&[tag])?;
+    out.write_all(payload)?;
+    Ok(9 + payload.len() as u64)
 }
 
 /// Lock-light mutable L0 memtable + CRC32-framed append-only WAL with crash recovery and live tailing.
+///
+/// Searches take only `inner`, and nothing holds `inner` while it waits for the disk.
 pub struct L0Memtable {
     count: AtomicUsize,
     inner: RwLock<L0Inner>,
+    /// `None` for readers. Callers already serialize writes, so this is never contended.
+    wal: Mutex<Option<Wal>>,
+    /// A second handle on the WAL, so waiting for the disk needs no lock a write uses.
+    wal_file: Option<File>,
+    /// Bytes handed to the operating system.
+    wal_written: AtomicU64,
+    /// Bytes known to be on disk. Held during the disk sync, so callers that arrive meanwhile share
+    /// the next one.
+    wal_synced: Mutex<u64>,
 }
 
 impl fmt::Debug for L0Memtable {
@@ -96,16 +154,18 @@ impl L0Memtable {
         avgdl_body: f32,
     ) -> std::io::Result<(Self, FxHashSet<u64>, u64)> {
         let mut tombstones = FxHashSet::default();
-        let mem = Self {
+        let mut mem = Self {
             count: AtomicUsize::new(0),
             inner: RwLock::new(L0Inner {
                 docs: Vec::new(),
                 id_to_local: FxHashMap::default(),
                 postings: FxHashMap::default(),
                 surfaces: FxHashMap::default(),
-                wal: None,
-                wal_bytes_written: 0,
             }),
+            wal: Mutex::new(None),
+            wal_file: None,
+            wal_written: AtomicU64::new(0),
+            wal_synced: Mutex::new(0),
         };
 
         let mut committed_offset = 0u64;
@@ -126,9 +186,12 @@ impl L0Memtable {
                     f.set_len(committed_offset)?;
                 }
                 f.seek(SeekFrom::Start(committed_offset))?;
-                let mut g = mem.inner.write();
-                g.wal_bytes_written = committed_offset;
-                g.wal = Some(BufWriter::with_capacity(64 * 1024, f));
+                mem.wal_file = Some(f.try_clone()?);
+                mem.wal_written = AtomicU64::new(committed_offset);
+                *mem.wal.get_mut() = Some(Wal {
+                    out: BufWriter::with_capacity(64 * 1024, f),
+                    len: committed_offset,
+                });
             }
         }
 
@@ -158,7 +221,20 @@ impl L0Memtable {
         let mut raw = Vec::with_capacity((file_len - from_offset) as usize);
         f.read_to_end(&mut raw)?;
 
-        let mut tombstoned_ids = Vec::new();
+        let mut ids = Vec::new();
+        let used = self.apply_frames(&raw, schema, [avgdl_title, avgdl_code, avgdl_body], &mut ids);
+        Ok((from_offset + used as u64, ids))
+    }
+
+    /// Applies the whole, undamaged frames at the start of `raw`, adds the document IDs they name
+    /// to `ids` and returns how many bytes they take.
+    fn apply_frames(
+        &self,
+        raw: &[u8],
+        schema: &IndexSchema,
+        avgdl: [f32; 3],
+        ids: &mut Vec<u64>,
+    ) -> usize {
         let mut c = 0usize;
         while c + 9 <= raw.len() {
             let payload_len = u32::from_le_bytes(raw[c..c + 4].try_into().unwrap()) as usize;
@@ -178,21 +254,21 @@ impl L0Memtable {
             match tag {
                 WAL_TAG_UPSERT | WAL_TAG_UPSERT_EXT => {
                     if let Some(doc) = decode_wal_doc(tag, payload) {
-                        tombstoned_ids.push(doc.id);
-                        self.apply_upsert_in_mem(doc, schema, avgdl_title, avgdl_code, avgdl_body);
+                        ids.push(doc.id);
+                        self.apply_upsert_in_mem(doc, schema, avgdl[0], avgdl[1], avgdl[2]);
                     }
                 }
                 WAL_TAG_DELETE => {
                     if payload.len() == 8 {
                         let id = u64::from_le_bytes(payload.try_into().unwrap());
-                        tombstoned_ids.push(id);
+                        ids.push(id);
                         self.apply_delete_in_mem(id);
                     }
                 }
                 _ => break,
             }
         }
-        Ok((from_offset + c as u64, tombstoned_ids))
+        c
     }
 
     #[inline]
@@ -220,30 +296,57 @@ impl L0Memtable {
         self.inner.read().postings.get(stem).map_or(0, |v| v.len() as u32)
     }
 
-    /// Flush & fsync the L0 WAL to durable storage (used by CDC before advancing checkpoints).
+    /// Returns once every write that finished before the call is on disk. Searches and writes go on
+    /// meanwhile, and callers that arrive together share one disk sync.
     pub fn sync_wal(&self) -> std::io::Result<()> {
-        let mut guard = self.inner.write();
-        if let Some(wal) = guard.wal.as_mut() {
-            wal.flush()?;
-            wal.get_ref().sync_data()?;
+        let Some(file) = &self.wal_file else {
+            return Ok(());
+        };
+        let wanted = self.wal_written.load(Ordering::Acquire);
+        let mut synced = self.wal_synced.lock();
+        if *synced < wanted {
+            let upto = self.wal_written.load(Ordering::Acquire);
+            file.sync_data()?;
+            *synced = upto;
         }
         Ok(())
     }
 
-    fn write_wal_frame_unflushed(
-        wal: &mut BufWriter<File>,
-        tag: u8,
-        payload: &[u8],
-    ) -> std::io::Result<u64> {
-        let mut h = Crc32::new();
-        h.update(&[tag]);
-        h.update(payload);
-        let crc = h.finalize();
-        wal.write_all(&(payload.len() as u32).to_le_bytes())?;
-        wal.write_all(&crc.to_le_bytes())?;
-        wal.write_all(&[tag])?;
-        wal.write_all(payload)?;
-        Ok(9 + payload.len() as u64)
+    /// Appends whole frames copied from another WAL and applies them here. Returns the new WAL
+    /// length and the IDs the frames wrote or deleted.
+    pub(crate) fn append_frames(
+        &self,
+        raw: &[u8],
+        schema: &IndexSchema,
+        avgdl: [f32; 3],
+    ) -> std::io::Result<(u64, Vec<u64>)> {
+        let mut ids = Vec::new();
+        let used = self.apply_frames(raw, schema, avgdl, &mut ids);
+        if used != raw.len() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "the write-ahead log is damaged",
+            ));
+        }
+        let mut wal = self.wal.lock();
+        let Some(w) = wal.as_mut() else {
+            return Err(std::io::Error::other("this write-ahead log is read-only"));
+        };
+        w.out.write_all(raw)?;
+        w.out.flush()?;
+        w.len += raw.len() as u64;
+        self.wal_written.store(w.len, Ordering::Release);
+        Ok((w.len, ids))
+    }
+
+    fn append_wal<'a>(&self, frames: impl Iterator<Item = (u8, &'a [u8])>) -> std::io::Result<u64> {
+        let mut wal = self.wal.lock();
+        let Some(w) = wal.as_mut() else {
+            return Ok(0);
+        };
+        let len = w.append(frames)?;
+        self.wal_written.store(len, Ordering::Release);
+        Ok(len)
     }
 
     /// Append a batch of CRC32-framed Upserts with a single WAL flush and single memtable lock.
@@ -278,30 +381,8 @@ impl L0Memtable {
             (payloads, prepared)
         };
 
+        let new_offset = self.append_wal(payloads.iter().map(|(tag, p)| (*tag, p.as_slice())))?;
         let mut guard = self.inner.write();
-        let prev_off = guard.wal_bytes_written;
-        if let Some(wal) = guard.wal.as_mut() {
-            let write_res: std::io::Result<u64> = (|| {
-                let mut total = 0u64;
-                for (tag, payload) in &payloads {
-                    total += Self::write_wal_frame_unflushed(wal, *tag, payload)?;
-                }
-                wal.flush()?;
-                Ok(total)
-            })();
-            match write_res {
-                Ok(total) => guard.wal_bytes_written += total,
-                Err(e) => {
-                    if let Ok(mut f) = wal.get_ref().try_clone() {
-                        let _ = f.set_len(prev_off);
-                        let _ = f.seek(SeekFrom::Start(prev_off));
-                        *wal = BufWriter::with_capacity(64 * 1024, f);
-                    }
-                    return Err(e);
-                }
-            }
-        }
-        let new_offset = guard.wal_bytes_written;
         let mut delta_live: usize = 0;
         for (doc, surfaces, postings) in prepared {
             if apply_prepared_locked(&mut guard, doc, surfaces, postings) {
@@ -316,31 +397,10 @@ impl L0Memtable {
 
     /// Append a batch of CRC32-framed Deletes under one WAL flush and one memtable lock.
     pub fn delete_batch(&self, doc_ids: &[u64]) -> std::io::Result<u64> {
+        let payloads: Vec<[u8; 8]> = doc_ids.iter().map(|id| id.to_le_bytes()).collect();
+        let new_offset =
+            self.append_wal(payloads.iter().map(|p| (WAL_TAG_DELETE, p.as_slice())))?;
         let mut guard = self.inner.write();
-        let prev_off = guard.wal_bytes_written;
-        if let Some(wal) = guard.wal.as_mut() {
-            let write_res: std::io::Result<u64> = (|| {
-                let mut total = 0u64;
-                for &doc_id in doc_ids {
-                    let payload = doc_id.to_le_bytes();
-                    total += Self::write_wal_frame_unflushed(wal, WAL_TAG_DELETE, &payload)?;
-                }
-                wal.flush()?;
-                Ok(total)
-            })();
-            match write_res {
-                Ok(total) => guard.wal_bytes_written += total,
-                Err(e) => {
-                    if let Ok(mut f) = wal.get_ref().try_clone() {
-                        let _ = f.set_len(prev_off);
-                        let _ = f.seek(SeekFrom::Start(prev_off));
-                        *wal = BufWriter::with_capacity(64 * 1024, f);
-                    }
-                    return Err(e);
-                }
-            }
-        }
-        let new_offset = guard.wal_bytes_written;
         let mut removed = 0usize;
         for &doc_id in doc_ids {
             if let Some(prev_idx) = guard.id_to_local.remove(&doc_id) {

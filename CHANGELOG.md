@@ -17,6 +17,7 @@ All notable changes to TalonSearch are documented in this file.
 
 ### Changed
 
+- **Writes no longer wait for merges.** Moving documents from memory to disk and merging segments now happen in the background, and waiting for the disk no longer holds up searches or other writes. With 800,000 documents and constant writes, the longest wait for a write fell from 2.7 seconds to 28 ms.
 - `upsert` and `delete` take one document or many in every client and return a count. They replace `upsertBatch`, `deleteBatch`, `upsert_batch`, `delete_batch`, `UpsertBatch` and `DeleteBatch`. Go's `Upsert` and `Delete` accept your own structs and string IDs.
 - `upsert` picks the write path from the batch size, so callers no longer need `ingestSegment`, `flush` or `compact`.
 - A rejected document is named by position and ID, with the likely field when a name is misspelled.
