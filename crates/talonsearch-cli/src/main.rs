@@ -501,6 +501,8 @@ fn cmd_serve(cfg: &Config) -> io::Result<()> {
         http_unix: cfg.http_unix.clone(),
         cors_origin: cfg.cors_origin.clone(),
         managed,
+        slow_over: cfg.slow_over,
+        slow_words: cfg.slow_words,
         ..ServerOptions::default()
     };
     thread::spawn(move || {

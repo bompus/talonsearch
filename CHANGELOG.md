@@ -11,6 +11,7 @@ All notable changes to TalonSearch are documented in this file.
 - `talonsearch.json` and the `talonsearch` command (`init`, `check`, `import`, `sync`, `serve`, `search`). `serve` fills indexes from PostgreSQL, MySQL or MariaDB, follows their changes or re-runs a query on a timer, and serves HTTP from one process.
 - `persist()` in every client, and `POST /indexes/:name/persist`: wait until earlier writes survive a power loss.
 - `profile: true` on a search, in every client and over HTTP: the time spent in each stage and in each segment, and how much was read.
+- `GET /metrics` for Prometheus, and `GET /slow` for the last searches that took 100 ms or longer. Background work that keeps failing now shows up as a count.
 - `client.index(name)` in TypeScript, and `fromConfig` in every client to open an index from `talonsearch.json`.
 - `filterFields` in `talonsearch/handler`, to let callers filter on your own field names.
 - The database sync programs accept text primary keys, joined columns and stored columns, and empty an index when its table is truncated.

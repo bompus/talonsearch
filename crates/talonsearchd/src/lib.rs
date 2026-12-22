@@ -1,5 +1,8 @@
 //! HTTP/1.1 server for TalonSearch indexes, used by `talonsearchd` and `talonsearch serve`.
 
+mod metrics;
+
+use crate::metrics::{SearchTimes, SlowLog};
 use arc_swap::ArcSwap;
 #[cfg(unix)]
 use parking_lot::Condvar;
@@ -20,7 +23,7 @@ use std::os::unix::fs::FileTypeExt;
 #[cfg(unix)]
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -31,7 +34,7 @@ use talonsearch_core::doc::{
 use talonsearch_core::schema::IndexSchema;
 use talonsearch_core::segment::SegmentMeta;
 use talonsearch_core::{
-    default_threads, DocMapper, DocPatch, DocRef, Mapped, SyncReport, TalonEngine,
+    default_threads, DocMapper, DocPatch, DocRef, Mapped, SearchResponse, SyncReport, TalonEngine,
 };
 
 #[expect(
@@ -50,6 +53,7 @@ fn purge_allocator() {
 const MAX_HTTP_BODY_BYTES: usize = 64 * 1024 * 1024;
 const MAX_HTTP_HEADER_BYTES: usize = 16 * 1024;
 const MAX_MSEARCH_BATCH: usize = 128;
+const METRICS_TYPE: &str = "Content-Type: text/plain; version=0.0.4; charset=utf-8";
 #[cfg(unix)]
 const MAX_CONCURRENT_CONNS: usize = 10_000;
 #[cfg(not(unix))]
@@ -67,13 +71,35 @@ impl Drop for ConnGuard {
     }
 }
 
+/// An open index and how long its searches took.
+struct Served {
+    engine: Arc<TalonEngine>,
+    times: SearchTimes,
+}
+
+impl Served {
+    fn new(engine: Arc<TalonEngine>) -> Arc<Self> {
+        Arc::new(Self { engine, times: SearchTimes::default() })
+    }
+}
+
+impl std::ops::Deref for Served {
+    type Target = TalonEngine;
+
+    fn deref(&self) -> &TalonEngine {
+        &self.engine
+    }
+}
+
 struct IndexRegistry {
     data_dir: PathBuf,
     allow_local_import: bool,
     read_only_live: bool,
     managed: Vec<ManagedIndex>,
     cors_origin: Option<String>,
-    indexes: ArcSwap<FxHashMap<String, Arc<TalonEngine>>>,
+    indexes: ArcSwap<FxHashMap<String, Arc<Served>>>,
+    slow: SlowLog,
+    refused: AtomicU64,
     mutate_lock: Mutex<()>,
     active_conns: Arc<AtomicUsize>,
 }
@@ -85,10 +111,19 @@ impl IndexRegistry {
         read_only_live: bool,
         managed: Vec<ManagedIndex>,
         cors_origin: Option<String>,
+        slow: SlowLog,
     ) -> std::io::Result<Self> {
         fs::create_dir_all(&data_dir)?;
-        let mut map: FxHashMap<String, Arc<TalonEngine>> =
-            managed.iter().map(|m| (m.name.clone(), Arc::clone(&m.engine))).collect();
+        let mut map: FxHashMap<String, Arc<Served>> = FxHashMap::default();
+        for m in &managed {
+            let served = Served::new(Arc::clone(&m.engine));
+            if !is_valid_index_name(&m.name) || map.insert(m.name.clone(), served).is_some() {
+                return Err(std::io::Error::new(
+                    ErrorKind::InvalidInput,
+                    format!("index name '{}' is invalid or used twice", m.name),
+                ));
+            }
+        }
         for entry in fs::read_dir(&data_dir)? {
             let entry = entry?;
             let path = entry.path();
@@ -104,7 +139,7 @@ impl IndexRegistry {
                     };
                     match res {
                         Ok(eng) => {
-                            map.insert(name.to_owned(), Arc::new(eng));
+                            map.insert(name.to_owned(), Served::new(Arc::new(eng)));
                         }
                         Err(e) => {
                             eprintln!("talonsearchd: skipping index '{name}': {e}");
@@ -121,9 +156,20 @@ impl IndexRegistry {
             managed,
             cors_origin,
             indexes: ArcSwap::from_pointee(map),
+            slow,
+            refused: AtomicU64::new(0),
             mutate_lock: Mutex::new(()),
             active_conns: Arc::new(AtomicUsize::new(0)),
         })
+    }
+
+    fn search(&self, name: &str, index: &Served, req: &SearchRequest) -> SearchResponse {
+        let started = Instant::now();
+        let resp = index.search(req);
+        let took = started.elapsed();
+        index.times.add(&req.query, took);
+        self.slow.add(name, req, took, resp.total_hits);
+        resp
     }
 
     fn is_managed(&self, name: &str) -> bool {
@@ -142,7 +188,7 @@ impl IndexRegistry {
         names
     }
 
-    fn get(&self, name: &str) -> Option<Arc<TalonEngine>> {
+    fn get(&self, name: &str) -> Option<Arc<Served>> {
         self.indexes.load().get(name).cloned()
     }
 
@@ -198,7 +244,7 @@ impl IndexRegistry {
             })?),
         };
         let mut next = (**cur).clone();
-        next.insert(name.to_owned(), Arc::clone(&eng));
+        next.insert(name.to_owned(), Served::new(Arc::clone(&eng)));
         self.indexes.store(Arc::new(next));
         Ok(eng)
     }
@@ -836,9 +882,12 @@ fn write_http_response<W: Write>(
     let conn = if close_conn { "close" } else { "keep-alive" };
     let _ = write!(
         resp_buf,
-        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: {conn}\r\n",
+        "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: {conn}\r\n",
         body.len()
     );
+    if extra_header != Some(METRICS_TYPE) {
+        resp_buf.extend_from_slice(b"Content-Type: application/json\r\n");
+    }
     if let Some(origin) = cors_origin {
         let _ = write!(
             resp_buf,
@@ -1692,6 +1741,11 @@ fn serve_one_http_request(
 
 type HttpReply = (&'static str, Option<&'static str>);
 
+fn refuse(reg: &IndexRegistry) -> HttpReply {
+    reg.refused.fetch_add(1, Ordering::Relaxed);
+    ("400 Bad Request", None)
+}
+
 fn bad_document(json_buf: &mut Vec<u8>, msg: &str) -> HttpReply {
     write_json_err(json_buf, "invalid_document", msg);
     ("400 Bad Request", None)
@@ -1779,7 +1833,7 @@ fn dispatch_http(
         }
         let _ = write!(
             json_buf,
-            "{{\"ok\":true,\"service\":\"talonsearchd\",\"version\":\"{}\",\"git_sha\":\"{}\",\"routes\":[\"GET /health\",\"GET /indexes\",\"POST|DELETE /indexes/:name\",\"GET /indexes/:name/stats\",\"GET|POST /indexes/:name/search\",\"POST /indexes/:name/msearch\",\"POST|PUT|PATCH|DELETE /indexes/:name/documents\",\"POST /indexes/:name/documents/get\",\"GET|PATCH|DELETE /indexes/:name/documents/:id\",\"POST /indexes/:name/sync\",\"POST|DELETE /indexes/:name/sync/:id\",\"POST /indexes/:name/sync/:id/commit\",\"POST /indexes/:name/persist\",\"POST /indexes/:name/flush\",\"POST /indexes/:name/compact\"]}}",
+            "{{\"ok\":true,\"service\":\"talonsearchd\",\"version\":\"{}\",\"git_sha\":\"{}\",\"routes\":[\"GET /health\",\"GET /metrics\",\"GET /slow\",\"GET /indexes\",\"POST|DELETE /indexes/:name\",\"GET /indexes/:name/stats\",\"GET|POST /indexes/:name/search\",\"POST /indexes/:name/msearch\",\"POST|PUT|PATCH|DELETE /indexes/:name/documents\",\"POST /indexes/:name/documents/get\",\"GET|PATCH|DELETE /indexes/:name/documents/:id\",\"POST /indexes/:name/sync\",\"POST|DELETE /indexes/:name/sync/:id\",\"POST /indexes/:name/sync/:id/commit\",\"POST /indexes/:name/persist\",\"POST /indexes/:name/flush\",\"POST /indexes/:name/compact\"]}}",
             talonsearch_core::VERSION,
             talonsearch_core::GIT_SHA
         );
@@ -1802,6 +1856,21 @@ fn dispatch_http(
         };
         let _ = serde_json::to_writer(&mut *json_buf, &resp);
         return ("200 OK", None);
+    }
+    if path == "/metrics" || path == "/slow" {
+        if method != "GET" {
+            return method_not_allowed(
+                json_buf,
+                "method not allowed; use GET",
+                "Allow: GET, OPTIONS",
+            );
+        }
+        if path == "/slow" {
+            reg.slow.write_json(json_buf);
+            return ("200 OK", None);
+        }
+        json_buf.extend_from_slice(metrics::prometheus(reg).as_bytes());
+        return ("200 OK", Some(METRICS_TYPE));
     }
     if path == "/indexes" {
         if method != "GET" {
@@ -1998,22 +2067,30 @@ fn dispatch_http(
         }
         ("GET", Some("search"), None) => match parse_get_search_query(query_str, eng.mapper()) {
             Ok(req) => {
-                write_search_response_json(json_buf, eng.search(&req), eng.mapper());
+                write_search_response_json(
+                    json_buf,
+                    reg.search(idx_name, &eng, &req),
+                    eng.mapper(),
+                );
                 ("200 OK", None)
             }
             Err(msg) => {
                 write_json_err(json_buf, "invalid_query", &msg);
-                ("400 Bad Request", None)
+                refuse(reg)
             }
         },
         ("POST", Some("search"), None) => match parse_http_search_body(body, eng.mapper()) {
             Ok(req) => {
-                write_search_response_json(json_buf, eng.search(&req), eng.mapper());
+                write_search_response_json(
+                    json_buf,
+                    reg.search(idx_name, &eng, &req),
+                    eng.mapper(),
+                );
                 ("200 OK", None)
             }
             Err(msg) => {
                 write_json_err(json_buf, "invalid_query", &msg);
-                ("400 Bad Request", None)
+                refuse(reg)
             }
         },
         ("POST", Some("msearch"), None) => {
@@ -2030,7 +2107,7 @@ fn dispatch_http(
                             "invalid msearch JSON: {e}. Expected {{\"requests\":[...]}} or a JSON array"
                         ),
                     );
-                    return ("400 Bad Request", None);
+                    return refuse(reg);
                 }
             };
             let raw_reqs = match parsed {
@@ -2042,7 +2119,7 @@ fn dispatch_http(
                     "batch_too_large",
                     &format!("msearch batch exceeds maximum of {MAX_MSEARCH_BATCH} requests"),
                 );
-                return ("400 Bad Request", None);
+                return refuse(reg);
             }
             let mut reqs = Vec::with_capacity(raw_reqs.len());
             for (idx, item) in raw_reqs.into_iter().enumerate() {
@@ -2054,12 +2131,14 @@ fn dispatch_http(
                             "invalid_query",
                             &format!("msearch requests[{idx}]: {msg}"),
                         );
-                        return ("400 Bad Request", None);
+                        return refuse(reg);
                     }
                 }
             }
-            let run =
-                |r: &SearchRequest| Mapped { mapper: Arc::clone(mapper), inner: eng.search(r) };
+            let run = |r: &SearchRequest| Mapped {
+                mapper: Arc::clone(mapper),
+                inner: reg.search(idx_name, &eng, r),
+            };
             let results: Vec<_> = if reqs.len() >= 4 {
                 reqs.par_iter().map(run).collect()
             } else {
@@ -2433,6 +2512,10 @@ pub struct ServerOptions {
     pub allow_local_import: bool,
     /// Serve every index read-only, following another process's writes.
     pub read_only_live: bool,
+    /// `GET /slow` keeps searches that took at least this long. `None` keeps none.
+    pub slow_over: Option<Duration>,
+    /// Keep what was searched for too. It can be personal data.
+    pub slow_words: bool,
     /// Already-open indexes the caller keeps in step with a database. HTTP writes to them are
     /// refused, because the next change from the database would overwrite them.
     pub managed: Vec<ManagedIndex>,
@@ -2447,6 +2530,8 @@ impl Default for ServerOptions {
             cors_origin: None,
             allow_local_import: false,
             read_only_live: false,
+            slow_over: Some(Duration::from_millis(100)),
+            slow_words: false,
             managed: Vec::new(),
         }
     }
@@ -2462,6 +2547,8 @@ pub fn serve(opts: ServerOptions) -> std::io::Result<()> {
         cors_origin,
         allow_local_import,
         read_only_live,
+        slow_over,
+        slow_words,
         managed,
     } = opts;
     if http_addr.is_none() && http_unix.is_none() {
@@ -2476,6 +2563,7 @@ pub fn serve(opts: ServerOptions) -> std::io::Result<()> {
         read_only_live,
         managed,
         cors_origin,
+        SlowLog::new(slow_over, slow_words),
     )?);
     let runtime = ServerRuntime::start(Arc::clone(&reg))?;
     let mut joins = Vec::new();

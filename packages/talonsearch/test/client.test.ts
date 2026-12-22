@@ -24,7 +24,15 @@ async function startDaemon(): Promise<void> {
 
   daemon = spawn(
     DAEMON_BIN,
-    ["--data-dir", dataDir, "--http", `127.0.0.1:${httpPort}`, "--http-unix", httpUnix],
+    [
+      "--data-dir",
+      dataDir,
+      "--http",
+      `127.0.0.1:${httpPort}`,
+      "--http-unix",
+      httpUnix,
+      "--slow-ms=0",
+    ],
     { stdio: ["ignore", "pipe", "pipe"] },
   );
 
@@ -175,6 +183,41 @@ describe("talonsearch client transports + hybrid state.shm sync", () => {
         ]);
         await http.deleteIndex("own");
       }
+
+      // What the server reports about its searches, without what was searched for.
+      const base = `http://127.0.0.1:${httpPort}`;
+      const metrics = await fetch(`${base}/metrics`);
+      expect(metrics.headers.get("content-type")).toBe("text/plain; version=0.0.4; charset=utf-8");
+      const text = await metrics.text();
+      const value = (row: string) =>
+        Number(
+          text
+            .split("\n")
+            .find((l) => l.startsWith(`${row} `))
+            ?.slice(row.length),
+        );
+      const kind = `{index="articles",kind="terms"`;
+      expect(value(`talonsearch_search_seconds_count${kind}}`)).toBeGreaterThan(0);
+      expect(value(`talonsearch_search_seconds_bucket${kind},le="+Inf"}`)).toBe(
+        value(`talonsearch_search_seconds_count${kind}}`),
+      );
+      expect(value(`talonsearch_documents{index="articles"}`)).toBe(2);
+      expect(value(`talonsearch_memory_documents{index="articles"}`)).toBe(2);
+      expect(value(`talonsearch_background_failures_total{index="articles",job="merge"}`)).toBe(0);
+      expect(value("talonsearch_refused_searches_total")).toBeGreaterThanOrEqual(3);
+      // Every line is a comment or `name{labels} number`.
+      const odd = text
+        .trimEnd()
+        .split("\n")
+        .filter((l) => !/^(# (HELP|TYPE) \S+ .+|[a-z_]+(\{[^{}]+\})? [\d.e+-]+)$/.test(l));
+      expect(odd).toEqual([]);
+      const slowRes = await fetch(`${base}/slow`);
+      expect(slowRes.headers.get("content-type")).toBe("application/json");
+      const slow = (await slowRes.json()) as { slow_ms: number; searches: { index: string }[] };
+      expect(slow.slow_ms).toBe(0);
+      expect(slow.searches.some((s) => s.index === "articles")).toBe(true);
+      expect(JSON.stringify(slow)).not.toContain("family");
+      expect((await fetch(`${base}/metrics`, { method: "POST" })).status).toBe(405);
 
       const app = createTalonHandler(liveReader);
       expect((await app(new Request("http://app/search?q=family&profile=1"))).status).toBe(400);

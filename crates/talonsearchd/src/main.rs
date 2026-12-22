@@ -2,6 +2,7 @@
 
 use std::env;
 use std::path::PathBuf;
+use std::time::Duration;
 use talonsearchd::ServerOptions;
 
 #[global_allocator]
@@ -19,11 +20,15 @@ fn print_help() {
            --cors-origin <origin>   Enable CORS with Access-Control-Allow-Origin (env: TALONSEARCH_CORS_ORIGIN)\n  \
            --allow-local-import     Allow POST /indexes/:name with local jsonl_path (env: TALONSEARCH_ALLOW_LOCAL_IMPORT)\n  \
            --read-only-live         Open indexes via state.shm read_only_live (co-located with talonsearch-pg-cdc; env: TALONSEARCH_READ_ONLY_LIVE)\n  \
+           --slow-ms <ms|none>      Keep searches this slow for GET /slow (env: TALONSEARCH_SLOW_MS, default: 100)\n  \
+           --slow-words             Keep what was searched for in GET /slow too; it can be personal data (env: TALONSEARCH_SLOW_WORDS)\n  \
            -V, --version            Print version and exit\n  \
            -h, --help               Print this help and exit\n\n\
          ENDPOINTS:\n  \
            GET    /\n  \
            GET    /health\n  \
+           GET    /metrics\n  \
+           GET    /slow\n  \
            GET    /indexes\n  \
            POST   /indexes/:name\n  \
            DELETE /indexes/:name\n  \
@@ -64,6 +69,17 @@ fn parse_cli_bool(inline_val: Option<&str>, flag: &str) -> bool {
     }
 }
 
+fn slow_ms_or_exit(v: &str, name: &str) -> Option<Duration> {
+    if v == "none" {
+        return None;
+    }
+    let ms = v.parse::<u64>().unwrap_or_else(|_| {
+        eprintln!("invalid value for {name}: {v} (expected whole milliseconds or none)");
+        std::process::exit(2);
+    });
+    Some(Duration::from_millis(ms))
+}
+
 fn main() -> std::io::Result<()> {
     let args: Vec<String> = env::args().collect();
     let mut data_dir = PathBuf::from(
@@ -80,6 +96,10 @@ fn main() -> std::io::Result<()> {
         env::var("TALONSEARCH_CORS_ORIGIN").ok().filter(|s| !s.is_empty());
     let mut allow_local_import = parse_env_bool("TALONSEARCH_ALLOW_LOCAL_IMPORT");
     let mut read_only_live = parse_env_bool("TALONSEARCH_READ_ONLY_LIVE");
+
+    let mut slow_over = env::var("TALONSEARCH_SLOW_MS")
+        .map_or(ServerOptions::default().slow_over, |v| slow_ms_or_exit(&v, "TALONSEARCH_SLOW_MS"));
+    let mut slow_words = parse_env_bool("TALONSEARCH_SLOW_WORDS");
 
     let mut i = 1;
     while i < args.len() {
@@ -114,6 +134,8 @@ fn main() -> std::io::Result<()> {
             "--read-only-live" => {
                 read_only_live = parse_cli_bool(inline_val, "--read-only-live");
             }
+            "--slow-ms" => slow_over = slow_ms_or_exit(&take_val("--slow-ms"), "--slow-ms"),
+            "--slow-words" => slow_words = parse_cli_bool(inline_val, "--slow-words"),
             "--version" | "-V" => {
                 println!(
                     "talonsearchd {} ({})",
@@ -147,6 +169,8 @@ fn main() -> std::io::Result<()> {
         cors_origin,
         allow_local_import,
         read_only_live,
+        slow_over,
+        slow_words,
         managed: Vec::new(),
     })
 }

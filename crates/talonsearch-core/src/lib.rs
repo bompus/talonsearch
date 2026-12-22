@@ -72,6 +72,7 @@ pub use crate::doc::{
     TermExplain,
 };
 pub use crate::ingest::{SyncReport, UpdateReport};
+pub use crate::maintenance::JobStats;
 pub use crate::mapping::{DocMapper, DocPatch, DocRef, Mapped};
 pub use crate::schema::{FieldMap, IdType, IndexSchema, Sources, StemmerMode, UnknownFields};
 pub use crate::segment::SegmentMeta;
@@ -304,6 +305,15 @@ impl Drop for TalonEngine {
     fn drop(&mut self) {
         self.core.stop_maintenance();
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IndexSizes {
+    /// Documents that can be found, those in memory included.
+    pub documents: usize,
+    /// Documents in memory, not yet in a segment.
+    pub memory_documents: usize,
+    pub segments: usize,
 }
 
 /// Everything an open index does. Reached through [`TalonEngine`].
@@ -791,6 +801,18 @@ impl EngineCore {
     pub fn meta(&self) -> SegmentMeta {
         self.maybe_refresh_reader();
         self.snap.load().meta.clone()
+    }
+
+    /// How much the index holds, all at one moment.
+    pub fn sizes(&self) -> IndexSizes {
+        self.maybe_refresh_reader();
+        let s = self.snap.load();
+        let memory_documents = s.l0.len();
+        IndexSizes {
+            documents: s.meta.doc_count as usize + memory_documents,
+            memory_documents,
+            segments: s.segments.len(),
+        }
     }
 
     pub fn segment_count(&self) -> usize {

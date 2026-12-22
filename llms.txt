@@ -21,7 +21,7 @@
 Index schema settings: `"fields": {"title": "name", "body": ["summary", "notes"], "tenant_id": "account_id"}`, `"stored": ["price"]` (returned, not searched), `"id_type": "string"` (UUIDs), `"unknown_fields": "error" | "ignore" | "store"`. Filters, `@name` queries and returned docs then use your names. Filter forms: value, array, `{"not": ...}`, `{"min": .., "max": ..}` (year).
 
 ## `talonsearch.json` + `talonsearch` CLI
-`{"data_dir", "http", "http_unix", "cors_origin", "indexes": {"<name>": {<schema settings>, "source": {"url": "$DATABASE_URL", "table" | "query", "every"?, "soft_delete"?, "slot"?, "publication"?}}}}`. Commands: `init [--url]`, `check`, `import <index> <file> [--replace]`, `sync [--rebuild]`, `serve`, `search`. JSON on stdout, messages on stderr, exit 1 on failure. `table` follows changes live; `query` or `every` polls.
+`{"data_dir", "http", "http_unix", "cors_origin", "slow_ms"?, "slow_words"?, "indexes": {"<name>": {<schema settings>, "source": {"url": "$DATABASE_URL", "table" | "query", "every"?, "soft_delete"?, "slot"?, "publication"?}}}}`. Commands: `init [--url]`, `check`, `import <index> <file> [--replace]`, `sync [--rebuild]`, `serve`, `search`. JSON on stdout, messages on stderr, exit 1 on failure. `table` follows changes live; `query` or `every` polls.
 
 ## Engine Fields (`DocInput`)
 Without `fields`, documents use these names (`id` required; all others optional and accept `null`; unknown fields are rejected with `400`):
@@ -121,7 +121,7 @@ talonsearchd --data-dir ./data --http 127.0.0.1:7700 --http-unix /tmp/talonsearc
 # Co-located HTTP reader alongside talonsearch-pg-cdc (no writer.lock conflict):
 talonsearchd --data-dir ./data --http 127.0.0.1:7700 --read-only-live
 ```
-Routes: `GET /`, `GET /health`, `GET /indexes`, `POST|DELETE /indexes/:name`, `GET /indexes/:name/stats`, `GET|POST /indexes/:name/search`, `POST /indexes/:name/msearch` (max 128 items, parallelized via Rayon when `>= 4`), `POST|PATCH|PUT /indexes/:name/documents`, `PATCH /indexes/:name/documents/:id`, `POST /indexes/:name/sync`, `POST|DELETE /indexes/:name/sync/:id`, `POST /indexes/:name/sync/:id/commit`, `POST /indexes/:name/documents/get` (batch `{ "ids": [...] }`), `DELETE /indexes/:name/documents` (batch `{ "ids": [...] }`), `GET|DELETE /indexes/:name/documents/:id`, `POST /indexes/:name/persist` (return once earlier writes survive a power loss), `POST /indexes/:name/flush` (optional `{ "threads": N }`), `POST /indexes/:name/compact` (optional `{ "threads": N }`).
+Routes: `GET /`, `GET /health`, `GET /metrics` (Prometheus text), `GET /slow` (last 128 searches over `--slow-ms`, default 100; without the words unless `--slow-words`), `GET /indexes`, `POST|DELETE /indexes/:name`, `GET /indexes/:name/stats`, `GET|POST /indexes/:name/search`, `POST /indexes/:name/msearch` (max 128 items, parallelized via Rayon when `>= 4`), `POST|PATCH|PUT /indexes/:name/documents`, `PATCH /indexes/:name/documents/:id`, `POST /indexes/:name/sync`, `POST|DELETE /indexes/:name/sync/:id`, `POST /indexes/:name/sync/:id/commit`, `POST /indexes/:name/documents/get` (batch `{ "ids": [...] }`), `DELETE /indexes/:name/documents` (batch `{ "ids": [...] }`), `GET|DELETE /indexes/:name/documents/:id`, `POST /indexes/:name/persist` (return once earlier writes survive a power loss), `POST /indexes/:name/flush` (optional `{ "threads": N }`), `POST /indexes/:name/compact` (optional `{ "threads": N }`).
 All error JSON responses include `{"ok":false,"code":"<machine_code>","error":"<message>"}`.
 
 ## Limits, Durability & Semantics

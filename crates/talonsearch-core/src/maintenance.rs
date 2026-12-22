@@ -26,7 +26,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Documents in memory start moving to a segment at this many, or at this many WAL bytes.
 const FLUSH_AT_DOCS: usize = 32_768;
@@ -52,6 +52,22 @@ struct Worker {
     state: Mutex<WorkerState>,
     /// Ends the wait before another attempt.
     wake: Condvar,
+    runs: AtomicU64,
+    failures: AtomicU64,
+    nanos: AtomicU64,
+}
+
+/// What one kind of background job has done since the index was opened.
+#[derive(Debug, Clone, Copy)]
+pub struct JobStats {
+    /// `flush` moves documents from memory to disk, `merge` joins segments.
+    pub name: &'static str,
+    /// Runs that finished and had something to do.
+    pub runs: u64,
+    /// Runs that failed. Each is tried again.
+    pub failures: u64,
+    /// Time spent in `runs`.
+    pub time: Duration,
 }
 
 #[derive(Default)]
@@ -274,6 +290,11 @@ impl EngineCore {
 
     /// Moves the documents in memory into a new segment. Writes made meanwhile stay in memory.
     pub fn flush_l0(&self, num_threads: usize) -> io::Result<Option<SegmentMeta>> {
+        self.flush(num_threads).map(|(_, meta)| meta)
+    }
+
+    /// `flush_l0`, and whether there was anything to do.
+    fn flush(&self, num_threads: usize) -> io::Result<(bool, Option<SegmentMeta>)> {
         let flushing = self.maintenance.flush_lock.lock();
         // Checked with the lock held, so that `close` can wait for whoever passed the check.
         self.ensure_writable()?;
@@ -285,7 +306,7 @@ impl EngineCore {
             (s, docs, self.open_wal()?)
         };
         if docs.is_empty() && start.wal_offset == 0 {
-            return Ok(None);
+            return Ok((false, None));
         }
         let built = self.build_flushed(&start, &docs, num_threads)?;
         drop(docs);
@@ -310,7 +331,7 @@ impl EngineCore {
         if !Arc::ptr_eq(&cur.l0, &start.l0) {
             // A bulk write emptied the memory itself, so everything flushed here is already in a
             // segment, possibly in a newer version.
-            return Ok(None);
+            return Ok((false, None));
         }
         self.extend_tail(&mut tail, cur.wal_offset)?;
         let flushed = self.publish_flushed_locked(&cur, built, tail)?;
@@ -326,7 +347,7 @@ impl EngineCore {
             }
             std::thread::sleep(Duration::from_millis(1));
         }
-        Ok(flushed)
+        Ok((true, flushed))
     }
 
     /// `flush_l0` for callers that already hold the write lock.
@@ -675,6 +696,7 @@ impl EngineCore {
             }
             let mut w = self.worker(job).state.lock();
             if !self.maintenance.is_closing() {
+                self.worker(job).failures.fetch_add(1, Ordering::Relaxed);
                 w.wanted = true;
                 w.waiting = true;
                 self.worker(job).wake.wait_for(&mut w, pause);
@@ -685,10 +707,19 @@ impl EngineCore {
     }
 
     fn run(&self, job: Job, threads: usize) -> io::Result<()> {
+        let started = Instant::now();
+        let finished = || {
+            let w = self.worker(job);
+            w.runs.fetch_add(1, Ordering::Relaxed);
+            w.nanos.fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        };
         match job {
             Job::Flush => {
                 if l0_over(&self.snap.load(), 1) {
-                    self.flush_l0(threads)?;
+                    let (worked, _) = self.flush(threads)?;
+                    if worked {
+                        finished();
+                    }
                     self.start(Job::Merge);
                 }
             }
@@ -698,10 +729,23 @@ impl EngineCore {
                 let picked = merge_candidates(&cur, 1);
                 if !picked.is_empty() {
                     self.merge(cur, &picked, threads)?;
+                    finished();
                 }
             }
         }
         Ok(())
+    }
+
+    pub fn background_jobs(&self) -> [JobStats; 2] {
+        [("flush", Job::Flush), ("merge", Job::Merge)].map(|(name, job)| {
+            let w = self.worker(job);
+            JobStats {
+                name,
+                runs: w.runs.load(Ordering::Relaxed),
+                failures: w.failures.load(Ordering::Relaxed),
+                time: Duration::from_nanos(w.nanos.load(Ordering::Relaxed)),
+            }
+        })
     }
 
     /// Refuses writes from now on, and returns once nothing writes to the index's directory any
@@ -784,7 +828,6 @@ pub(crate) mod tests {
     use crate::{IndexSchema, TalonEngine};
     use std::io::Write;
     use std::path::Path;
-    use std::time::Instant;
 
     thread_local! {
         /// Directory syncs and `sync_wal` calls on this thread until one fails, or `None`.
@@ -1236,6 +1279,35 @@ pub(crate) mod tests {
         fs::remove_dir(&blocker).unwrap();
         eng.flush_l0(1).unwrap();
         assert_eq!(year(&eng, 2), Some(1));
+    }
+
+    #[test]
+    fn background_jobs_count_their_runs_and_failures() {
+        let (eng, dir) = setup("jobs");
+        let blocker = dir.0.join("manifest.json.tmp");
+        let merges = || eng.background_jobs()[1];
+        // No merge can start before all the segments are there and none can be published.
+        let held = eng.maintenance.merge_lock.lock();
+        for id in 2..=6 {
+            eng.ingest_segment_from_docs(&[doc(id, 1)], 1).unwrap();
+        }
+        fs::create_dir(&blocker).unwrap();
+        assert_eq!((merges().name, merges().runs, merges().failures), ("merge", 0, 0));
+        drop(held);
+        eng.merge_soon();
+        let until = |done: &dyn Fn() -> bool| {
+            let start = Instant::now();
+            while !done() {
+                assert!(start.elapsed() < Duration::from_secs(20), "{:?}", merges());
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        until(&|| merges().failures > 0);
+        assert_eq!(merges().runs, 0);
+        fs::remove_dir(&blocker).unwrap();
+        until(&|| merges().runs > 0);
+        assert!(merges().time > Duration::ZERO);
+        assert_eq!(eng.segment_count(), 1);
     }
 
     /// Segments that are full by size hold fewer documents than ones full by count. Merging them

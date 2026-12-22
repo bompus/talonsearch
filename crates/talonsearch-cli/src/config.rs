@@ -21,6 +21,8 @@ pub(crate) struct Config {
     pub http: Option<String>,
     pub http_unix: Option<PathBuf>,
     pub cors_origin: Option<String>,
+    pub slow_over: Option<Duration>,
+    pub slow_words: bool,
     pub indexes: Vec<IndexConfig>,
 }
 
@@ -141,12 +143,24 @@ impl Config {
         let http = text("http")?.unwrap_or_else(|| "127.0.0.1:7700".to_owned());
         let http_unix = text("http_unix")?.map(|p| base.join(p));
         let cors_origin = text("cors_origin")?;
+        let slow_over = match top.remove("slow_ms") {
+            None | Some(Value::Null) => talonsearchd::ServerOptions::default().slow_over,
+            Some(Value::String(s)) if s == "none" => None,
+            Some(v) => Some(Duration::from_millis(v.as_u64().ok_or_else(|| {
+                fail("`slow_ms` must be a whole number of milliseconds, or \"none\"")
+            })?)),
+        };
+        let slow_words = match top.remove("slow_words") {
+            None | Some(Value::Null) => false,
+            Some(Value::Bool(b)) => b,
+            Some(_) => return Err(fail("`slow_words` must be true or false")),
+        };
         let Some(Value::Object(raw_indexes)) = top.remove("indexes") else {
             return Err(fail("needs an `indexes` object"));
         };
         if let Some(k) = top.keys().next() {
             return Err(fail(format!(
-                "unknown setting `{k}`; settings are data_dir, http, http_unix, cors_origin, indexes"
+                "unknown setting `{k}`; settings are data_dir, http, http_unix, cors_origin, slow_ms, slow_words, indexes"
             )));
         }
         let mut indexes = Vec::with_capacity(raw_indexes.len());
@@ -177,6 +191,8 @@ impl Config {
             http: (http != "none").then_some(http),
             http_unix,
             cors_origin,
+            slow_over,
+            slow_words,
             indexes,
         })
     }
@@ -300,6 +316,14 @@ mod tests {
         .unwrap();
         assert_eq!(c.data_dir, Path::new("/srv/app/data"));
         assert!(c.http.is_none());
+        assert_eq!((c.slow_over, c.slow_words), (Some(Duration::from_millis(100)), false));
+        let slow = |v: &str| {
+            parse(&format!(r#"{{"slow_ms": {v}, "slow_words": true, "indexes": {{}}}}"#))
+                .map(|c| (c.slow_over, c.slow_words))
+        };
+        assert_eq!(slow("250").unwrap(), (Some(Duration::from_millis(250)), true));
+        assert_eq!(slow("\"none\"").unwrap(), (None, true));
+        assert!(slow("-1").unwrap_err().to_string().contains("whole number"));
         let p = c.index("products").unwrap();
         assert_eq!(p.source.as_ref().unwrap().mode().unwrap(), Mode::Live);
         let q = c.index("pages").unwrap().source.as_ref().unwrap();
