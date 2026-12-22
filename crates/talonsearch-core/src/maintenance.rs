@@ -1382,6 +1382,73 @@ pub(crate) mod tests {
         assert_eq!(ranked(&TalonEngine::open(&dir.0).unwrap()), before);
     }
 
+    /// Segments searched at once raise each other's cutoff. An exact count turns that off, so its
+    /// hits are the ones to expect.
+    #[test]
+    fn segments_searched_together_find_what_each_would_alone() {
+        const WORDS: [&str; 6] = ["leave", "policy", "overtime", "nurse", "shift", "filler"];
+        let (eng, _dir) = setup("together");
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut below = |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % n
+        };
+        for seg in 0..9u64 {
+            let docs: Vec<DocInput> = (0..1500)
+                .map(|i| {
+                    // Half of the segments hold many equal scores, and half hold few.
+                    let most = if seg % 2 == 0 { 4 } else { 60 };
+                    let mut text = |n: u64| {
+                        (0..n).map(|_| WORDS[below(6) as usize]).collect::<Vec<_>>().join(" ")
+                    };
+                    let title = text(2 + i % 3);
+                    let body = text(1 + i % most);
+                    DocInput { id: 100 + (i * 9 + seg) * 7 % 94_500, title, body, ..doc(0, 1) }
+                })
+                .collect();
+            eng.ingest_segment_from_docs(&docs, 1).unwrap();
+        }
+        assert!(eng.segment_count() >= 8);
+        for q in [
+            "leave policy",
+            "leave | policy",
+            "leave policy overtime",
+            "leave | policy | overtime",
+            "\"leave policy\"",
+            "\"leave policy nurse\"",
+            "@(title,code) leave policy",
+            "leave policy -shift",
+            "leave AND policy",
+            "leave AND policy AND overtime",
+            "\"leave leave policy\"",
+            "\"leave policy\"~2",
+        ] {
+            for limit in [1, 7, 20, 300] {
+                let ranked = |need_exact_total, bonus| -> Vec<(u64, f32, Option<String>)> {
+                    let mut req = crate::SearchRequest {
+                        need_exact_total,
+                        enable_proximity_boost: bonus,
+                        ..crate::parser::parse_query(q, limit)
+                    };
+                    if let crate::QueryKind::Phrase { slop, highlight_body, .. } = &mut req.query {
+                        *highlight_body = *slop == 0;
+                    }
+                    let hits = eng.search(&req).hits;
+                    hits.into_iter().map(|h| (h.id, h.score, h.snippet)).collect()
+                };
+                for bonus in [true, false] {
+                    let want = ranked(true, bonus);
+                    assert!(!want.is_empty(), "{q}");
+                    for _ in 0..20 {
+                        assert_eq!(ranked(false, bonus), want, "{q}, limit {limit}, bonus {bonus}");
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn replaced_and_deleted_documents_in_memory_do_not_change_the_order() {
         let of = |id: u64, body: &str| DocInput { id, body: body.into(), ..DocInput::default() };

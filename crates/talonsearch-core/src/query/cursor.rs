@@ -8,9 +8,11 @@ use crate::codec::{
 use crate::dict::TermMeta;
 use crate::memtable::L0Hit;
 use bitpacking::BitPacker4x;
+use parking_lot::Mutex;
 use std::cell::RefCell;
-use std::cmp::Ordering;
+use std::cmp::{Ordering, Reverse};
 use std::collections::BinaryHeap;
+use std::sync::atomic::{AtomicU32, Ordering as AtomicOrdering};
 
 pub(super) struct PosScratchPool {
     pub(super) caches: [DecodedPosBlock; 4],
@@ -825,6 +827,98 @@ pub(super) fn push_top_k(
         }
         if replaced {
             *threshold = threshold.max(heap.peek().unwrap().score);
+        }
+    }
+}
+
+/// Keeps a value that all threads read apart from one they write, so that writes do not slow reads.
+#[repr(align(128))]
+struct Apart<T>(T);
+
+/// The best scores of segments that are searched at the same time.
+pub(super) struct SharedBest {
+    limit: usize,
+    /// Bits of the `limit`-th best score so far, or 0. More bits mean a higher score.
+    last: Apart<AtomicU32>,
+    scores: Apart<Mutex<BinaryHeap<Reverse<u32>>>>,
+}
+
+impl SharedBest {
+    pub(super) fn new(limit: usize) -> Self {
+        Self { limit, last: Apart(AtomicU32::new(0)), scores: Apart(Mutex::new(BinaryHeap::new())) }
+    }
+
+    /// For a segment that knows it holds `limit` docs with at least this score.
+    pub(super) fn raise(&self, score: f32) {
+        if score > 0.0 {
+            self.last.0.fetch_max(score.to_bits(), AtomicOrdering::Relaxed);
+        }
+    }
+
+    fn offer(&self, score: f32) {
+        let bits = score.to_bits();
+        if score <= 0.0 || self.limit == 0 || bits <= self.last.0.load(AtomicOrdering::Relaxed) {
+            return;
+        }
+        let mut scores = self.scores.0.lock();
+        if scores.len() < self.limit {
+            scores.push(Reverse(bits));
+        } else if let Some(mut last) = scores.peek_mut() {
+            if bits > last.0 {
+                *last = Reverse(bits);
+            }
+        }
+        if scores.len() == self.limit {
+            if let Some(&Reverse(last)) = scores.peek() {
+                self.last.0.fetch_max(last, AtomicOrdering::Relaxed);
+            }
+        }
+    }
+}
+
+/// With fewer docs than this to look at in a segment, sharing the cutoff costs more than it saves.
+const FEW_DOCS: u64 = if cfg!(test) { 1 } else { 16_384 };
+
+/// The score a doc has to beat, from outside the segment being searched.
+#[derive(Clone, Copy)]
+pub(super) struct Cutoff<'a> {
+    pub at_start: f32,
+    pub live: Option<&'a SharedBest>,
+}
+
+impl Cutoff<'_> {
+    pub(super) const NONE: Self = Self { at_start: 0.0, live: None };
+
+    /// The same cutoff for a segment with at most this many docs to look at.
+    pub(super) fn for_docs(self, docs: u64) -> Self {
+        if docs < FEW_DOCS {
+            Self { at_start: self.now(), live: None }
+        } else {
+            self
+        }
+    }
+
+    /// The same cutoff for reading the lists of these words.
+    pub(super) fn for_lists(self, metas: &[ScoredMeta]) -> Self {
+        self.for_docs(metas.iter().map(|sm| u64::from(sm.meta.df)).sum())
+    }
+
+    /// Just under the last of the best scores, because an equal doc of another segment can rank
+    /// first.
+    #[inline]
+    pub(super) fn now(self) -> f32 {
+        self.live.map_or(self.at_start, |l| {
+            let last = f32::from_bits(l.last.0.load(AtomicOrdering::Relaxed));
+            self.at_start.max(just_below(last))
+        })
+    }
+
+    /// Counts a doc of this segment towards the cutoff of all of them. Never offer a doc twice:
+    /// the cutoff would then stand for fewer docs than were asked for.
+    #[inline]
+    pub(super) fn offer(self, score: f32) {
+        if let Some(live) = self.live {
+            live.offer(score);
         }
     }
 }

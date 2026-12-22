@@ -7,7 +7,7 @@ mod scorers;
 
 pub use filter::build_filter_bitmap;
 
-use self::cursor::{just_below, InternalHit, ScoredDoc, ScoredMeta};
+use self::cursor::{just_below, Cutoff, InternalHit, ScoredDoc, ScoredMeta, SharedBest};
 use self::expand::{resolve_fuzzy_tids, resolve_infix_tids, resolve_prefix_tids};
 use self::filter::{
     build_excluded_bitmap, compute_facets, merge_into_opt_facets, resolve_filter_cached,
@@ -37,7 +37,6 @@ use rayon::prelude::*;
 use roaring::RoaringBitmap;
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::borrow::Cow;
-use std::sync::atomic::{AtomicU32, Ordering as AtomicOrdering};
 use std::sync::Arc;
 
 /// Maintains a running tie-safe lower bound (1 ULP below the `k`-th highest score) incrementally
@@ -88,8 +87,8 @@ impl RunningThreshold {
 const PARALLEL_SEG_THRESHOLD: usize = 4;
 
 /// Runs a per-segment scorer either serially (for 1–3 segments, avoiding thread-pool overhead)
-/// or in parallel across Rayon threads (for 4+ segments, e.g. multi-million-doc wave indexes)
-/// with lock-free tie-safe cross-segment `AtomicU32` threshold propagation.
+/// or in parallel across Rayon threads (for 4+ segments, e.g. multi-million-doc wave indexes),
+/// which raise each other's [`Cutoff`] as they go.
 #[expect(
     clippy::too_many_arguments,
     clippy::fn_params_excessive_bools,
@@ -117,7 +116,7 @@ fn run_segments_scored<F>(
             &SegmentTombstones,
             Option<&RoaringBitmap>,
             Option<(u32, u32)>,
-            f32,
+            Cutoff<'_>,
             Option<&mut Option<RoaringBitmap>>,
         ) -> (Vec<ScoredDoc>, u64)
         + Sync,
@@ -125,7 +124,7 @@ fn run_segments_scored<F>(
     let search_one = |seg_idx: usize,
                       seg: &MmapSegment,
                       ts: &SegmentTombstones,
-                      seg_threshold: f32|
+                      start: Cutoff<'_>|
      -> (Vec<InternalHit>, u64, Option<FacetCounts>) {
         if seg.meta.doc_count == 0 {
             return (Vec::new(), 0, None);
@@ -142,6 +141,12 @@ fn run_segments_scored<F>(
             Some(CachedFilter::Range(lo, hi)) => Some((*lo, *hi)),
             _ => None,
         };
+        let docs = match &resolved {
+            Some(CachedFilter::Bitmap(bm)) => bm.len(),
+            Some(CachedFilter::Range(lo, hi)) => u64::from(hi - lo) + 1,
+            _ => u64::MAX,
+        };
+        let start = start.for_docs(docs);
         let excl_filter_ts = match &resolved {
             Some(CachedFilter::Exclude(bm)) => Some(ts.with_union_arc(bm)),
             _ => None,
@@ -161,7 +166,7 @@ fn run_segments_scored<F>(
             active_ts,
             filter_bm,
             filter_range,
-            seg_threshold,
+            start,
             need_facets.then_some(&mut facet_bm),
         );
         let seg_hits: Vec<InternalHit> = scored
@@ -184,8 +189,8 @@ fn run_segments_scored<F>(
         r.segments_start(parallel);
     }
     let segment_recorder = recorder.map(Recorder::segments);
-    let run_one = |seg_idx: usize, seg: &MmapSegment, ts: &SegmentTombstones, threshold: f32| {
-        let search = || search_one(seg_idx, seg, ts, threshold);
+    let run_one = |seg_idx: usize, seg: &MmapSegment, ts: &SegmentTombstones, start: Cutoff<'_>| {
+        let search = || search_one(seg_idx, seg, ts, start);
         match segment_recorder {
             None => search(),
             Some(r) => r.time(seg_idx, seg.meta.doc_count, || {
@@ -196,27 +201,18 @@ fn run_segments_scored<F>(
         }
     };
 
-    // When `prefer_parallel` is true and there are enough segments, fan out across all segments
-    // immediately with lock-free `AtomicU32` threshold propagation (zero serial critical path).
     if parallel {
-        let shared_thr = AtomicU32::new(0);
+        let best = SharedBest::new(fetch_limit);
         let per_seg: Vec<(Vec<InternalHit>, u64, Option<FacetCounts>)> = segments
             .par_iter()
             .zip(tombstones.par_iter())
             .enumerate()
             .map(|(seg_idx, (seg, ts))| {
-                let seg_threshold = if can_share_threshold {
-                    f32::from_bits(shared_thr.load(AtomicOrdering::Relaxed))
-                } else {
-                    0.0
-                };
-                let (seg_hits, seg_total, seg_facets) = run_one(seg_idx, seg, ts, seg_threshold);
+                let live = can_share_threshold.then_some(&best);
+                let start = Cutoff { at_start: 0.0, live };
+                let (seg_hits, seg_total, seg_facets) = run_one(seg_idx, seg, ts, start);
                 if can_share_threshold && fetch_limit > 0 && seg_hits.len() >= fetch_limit {
-                    let kth = seg_hits[fetch_limit - 1].score;
-                    if kth > 0.0 {
-                        let safe_bits = just_below(kth).to_bits();
-                        shared_thr.fetch_max(safe_bits, AtomicOrdering::Relaxed);
-                    }
+                    best.raise(seg_hits[fetch_limit - 1].score);
                 }
                 (seg_hits, seg_total, seg_facets)
             })
@@ -237,8 +233,9 @@ fn run_segments_scored<F>(
     let mut running_thr = RunningThreshold::new(if can_share_threshold { fetch_limit } else { 0 });
     for (seg_idx, (seg, ts)) in segments.iter().zip(tombstones).enumerate() {
         // Just under the last kept score: a doc that equals it can still rank first in its place.
-        let seg_threshold = if can_share_threshold { running_thr.lower_bound() } else { 0.0 };
-        let (mut seg_hits, seg_total, seg_facets) = run_one(seg_idx, seg, ts, seg_threshold);
+        let at_start = if can_share_threshold { running_thr.lower_bound() } else { 0.0 };
+        let (mut seg_hits, seg_total, seg_facets) =
+            run_one(seg_idx, seg, ts, Cutoff { at_start, live: None });
         *total_hits += seg_total;
         if can_share_threshold {
             running_thr.push_hits(&seg_hits);
@@ -457,7 +454,7 @@ fn execute_search_multi_inner(
                 &mut total_hits,
                 &mut merged_facets,
                 recorder.as_ref(),
-                |seg_idx, seg, ts, filter_bm, filter_range, seg_threshold, facet_bm_out| {
+                |seg_idx, seg, ts, filter_bm, filter_range, start, facet_bm_out| {
                     if *require_all && has_syn && groups.len() >= 2 {
                         let local_idfs: Vec<f32>;
                         let idfs = if single_clean {
@@ -527,7 +524,7 @@ fn execute_search_multi_inner(
                                 filter_range,
                                 ts,
                                 fetch_limit,
-                                seg_threshold,
+                                start,
                                 req.need_exact_total,
                                 bonus,
                                 facet_bm_out,
@@ -543,7 +540,7 @@ fn execute_search_multi_inner(
                                 filter_range,
                                 ts,
                                 fetch_limit,
-                                seg_threshold,
+                                start,
                                 req.need_exact_total,
                                 bonus,
                                 facet_bm_out,
@@ -604,7 +601,12 @@ fn execute_search_multi_inner(
             };
 
             if !stems.is_empty() {
-                let can_share_thr = !req.need_exact_total && !req.need_facets && !custom_sort;
+                // A high cutoff can end the search after the titles, without a place in the body for
+                // the snippet. Only an exact phrase can be found again there.
+                let can_share_thr = !req.need_exact_total
+                    && !req.need_facets
+                    && !custom_sort
+                    && (*slop == 0 || !*highlight_body);
                 run_segments_scored(
                     segments,
                     tombstones,
@@ -619,7 +621,7 @@ fn execute_search_multi_inner(
                     &mut total_hits,
                     &mut merged_facets,
                     recorder.as_ref(),
-                    |seg_idx, seg, ts, filter_bm, filter_range, seg_threshold, facet_bm_out| {
+                    |seg_idx, seg, ts, filter_bm, filter_range, start, facet_bm_out| {
                         let cm = (!single_clean).then(|| cached_seg_metas[seg_idx].as_slice());
                         search_l1_phrase_scored(
                             seg,
@@ -633,7 +635,7 @@ fn execute_search_multi_inner(
                             filter_range,
                             ts,
                             fetch_limit,
-                            seg_threshold,
+                            start,
                             req.need_exact_total,
                             facet_bm_out,
                         )
@@ -1399,7 +1401,7 @@ fn execute_single_term_fast(
             filter_range,
             active_ts,
             limit,
-            0.0,
+            Cutoff::NONE,
             req.need_exact_total,
             false,
             req.need_facets.then_some(&mut matched_bitmap_for_facets),
@@ -1554,7 +1556,7 @@ fn execute_expanded_multi<FSeg, FL0>(
         total_hits,
         merged_facets,
         recorder,
-        |seg_idx, seg, ts, filter_bm, filter_range, seg_threshold, facet_bm_out| {
+        |seg_idx, seg, ts, filter_bm, filter_range, start, facet_bm_out| {
             let local_metas: Vec<ScoredMeta>;
             let metas: &[ScoredMeta] = if let Some(ref pre) = pre_resolved {
                 &pre[seg_idx]
@@ -1589,7 +1591,7 @@ fn execute_expanded_multi<FSeg, FL0>(
                     filter_range,
                     ts,
                     fetch_limit,
-                    seg_threshold,
+                    start,
                     need_exact_total,
                     false,
                     facet_bm_out,
@@ -1605,7 +1607,7 @@ fn execute_expanded_multi<FSeg, FL0>(
                     filter_range,
                     ts,
                     fetch_limit,
-                    seg_threshold,
+                    start,
                     need_exact_total,
                     false,
                     facet_bm_out,

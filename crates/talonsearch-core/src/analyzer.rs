@@ -521,6 +521,60 @@ fn format_window_multi_opts(
     out
 }
 
+/// Finds a phrase in a text that is read one word at a time.
+struct PhraseFinder<'a> {
+    phrase: &'a [String],
+    /// After a word that does not fit, the end of what matched can still be the start of the
+    /// phrase. `restart[i]` is how many words of it, once `i + 1` had matched.
+    restart: Vec<usize>,
+    /// Where each of the last words starts, as many as the phrase has.
+    starts: Vec<usize>,
+    words: usize,
+    matched: usize,
+}
+
+impl<'a> PhraseFinder<'a> {
+    fn new(phrase: &'a [String]) -> Self {
+        let mut restart = vec![0; phrase.len()];
+        for i in 1..phrase.len() {
+            let mut n = restart[i - 1];
+            while n > 0 && phrase[i] != phrase[n] {
+                n = restart[n - 1];
+            }
+            restart[i] = n + usize::from(phrase[i] == phrase[n]);
+        }
+        Self { phrase, restart, starts: vec![0; phrase.len()], words: 0, matched: 0 }
+    }
+
+    /// Call this for every word, before the others.
+    fn word_at(&mut self, start: usize) {
+        self.starts[self.words % self.phrase.len()] = start;
+        self.words += 1;
+    }
+
+    /// Falls back to the longest match whose next word passes `fits`, or returns `false`.
+    #[inline]
+    fn keep_while_next(&mut self, fits: impl Fn(&str) -> bool) -> bool {
+        while !fits(&self.phrase[self.matched]) {
+            if self.matched == 0 {
+                return false;
+            }
+            self.matched = self.restart[self.matched - 1];
+        }
+        true
+    }
+
+    /// Takes the word's stem, and returns where the phrase starts once it is complete. Stop then.
+    #[inline]
+    fn push(&mut self, stem: &str) -> Option<usize> {
+        if !self.keep_while_next(|want| want == stem) {
+            return None;
+        }
+        self.matched += 1;
+        (self.matched == self.phrase.len()).then(|| self.starts[self.words % self.phrase.len()])
+    }
+}
+
 /// Streaming highlighter returning `Some(window)` when at least one query stem or phrase matches
 /// `text`, or `None` when `text` contains no match (allowing callers to fall back to `title`/`code`).
 /// For multi-term queries (`!is_phrase`), centers on the densest cluster of distinct query terms
@@ -539,8 +593,7 @@ pub fn highlight_snippet_opts(
     let qlen = query_stems.len();
     let mut buf = [0u8; 64];
     let mut matches: Vec<(usize, usize, usize)> = Vec::new();
-    let mut phrase_start_byte = 0usize;
-    let mut matched_prefix = 0usize;
+    let mut phrase = PhraseFinder::new(query_stems);
     let mut found_phrase: Option<(usize, usize)> = None;
 
     for_each_token_span(text, |_tok_idx, s, i| {
@@ -550,20 +603,8 @@ pub fn highlight_snippet_opts(
                 matches.push((s, i, ti));
             }
             if is_phrase && qlen >= 2 {
-                if stem == query_stems[matched_prefix] {
-                    if matched_prefix == 0 {
-                        phrase_start_byte = s;
-                    }
-                    matched_prefix += 1;
-                    if matched_prefix == qlen {
-                        return Some((phrase_start_byte, i));
-                    }
-                } else if stem == query_stems[0] {
-                    phrase_start_byte = s;
-                    matched_prefix = 1;
-                } else {
-                    matched_prefix = 0;
-                }
+                phrase.word_at(s);
+                return phrase.push(stem).map(|from| (from, i));
             }
             None
         };
@@ -694,47 +735,25 @@ pub fn highlight_phrase_exact_opts(
     if text.is_empty() || query_stems.is_empty() {
         return None;
     }
-    let qlen = query_stems.len();
     let ascii_fast = text.is_ascii()
         && matches!(mode, StemmerMode::English | StemmerMode::None)
         && query_stems.iter().all(|s| !s.is_empty() && s.is_ascii());
-    let first_b0 = if ascii_fast { query_stems[0].as_bytes()[0] } else { 0 };
     let analyzer = Analyzer::new(mode);
     let mut buf = [0u8; 64];
-    let mut phrase_start_byte = 0usize;
-    let mut matched_prefix = 0usize;
+    let mut phrase = PhraseFinder::new(query_stems);
     let mut found_match: Option<(usize, usize)> = None;
 
     for_each_token_span(text, |_tok_idx, s, i| {
         let tok_slice = &text[s..i];
+        phrase.word_at(s);
         if ascii_fast {
             let b0 = tok_slice.as_bytes()[0].to_ascii_lowercase();
-            let want = query_stems[matched_prefix].as_bytes()[0];
-            if b0 != want && b0 != first_b0 {
-                matched_prefix = 0;
+            if !phrase.keep_while_next(|want| want.as_bytes()[0] == b0) {
                 return true;
             }
         }
-        let mut check_stem = |stem: &str| -> Option<(usize, usize)> {
-            if stem == query_stems[matched_prefix] {
-                if matched_prefix == 0 {
-                    phrase_start_byte = s;
-                }
-                matched_prefix += 1;
-                if matched_prefix == qlen {
-                    return Some((phrase_start_byte, i));
-                }
-            } else if stem == query_stems[0] {
-                phrase_start_byte = s;
-                matched_prefix = 1;
-                if qlen == 1 {
-                    return Some((s, i));
-                }
-            } else {
-                matched_prefix = 0;
-            }
-            None
-        };
+        let mut check_stem =
+            |stem: &str| -> Option<(usize, usize)> { phrase.push(stem).map(|from| (from, i)) };
 
         let hit = if tok_slice.is_ascii() && tok_slice.len() <= buf.len() {
             let bytes = tok_slice.as_bytes();

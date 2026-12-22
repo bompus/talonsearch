@@ -1,6 +1,6 @@
 use super::cursor::{
     drain_heap_sorted, just_below, max_noncompetitive_q6_with, push_top_k, sum_bound, CursorBuf,
-    PosScratchPool, ScoredDoc, ScoredMeta, POS_SCRATCH,
+    Cutoff, PosScratchPool, ScoredDoc, ScoredMeta, POS_SCRATCH,
 };
 use super::filter::{doc_passes_filter, filter_doc_bounds, select_sorted_docs};
 use super::scorers::TitlePass1Outcome;
@@ -30,7 +30,7 @@ pub(super) fn search_l1_phrase_scored(
     filter_range: Option<(u32, u32)>,
     tombstones: &SegmentTombstones,
     limit: usize,
-    initial_threshold: f32,
+    start: Cutoff<'_>,
     need_exact_total: bool,
     facet_bm_out: Option<&mut Option<RoaringBitmap>>,
 ) -> (Vec<ScoredDoc>, u64) {
@@ -56,8 +56,9 @@ pub(super) fn search_l1_phrase_scored(
     let need_all_matches = need_exact_total || facet_bm_out.is_some() || custom_sort;
     let non_title_max: f32 = metas.iter().map(|sm| sm.max_score).sum();
     let max_possible_score: f32 = non_title_max * 2.5;
-    let seeded = !need_all_matches && initial_threshold > 0.0;
-    if seeded && max_possible_score <= initial_threshold {
+    let start = if need_all_matches { Cutoff::NONE } else { start.for_lists(&metas) };
+    let mut threshold = start.now();
+    if threshold > 0.0 && max_possible_score <= threshold {
         return (Vec::new(), 0);
     }
 
@@ -85,7 +86,6 @@ pub(super) fn search_l1_phrase_scored(
     }
 
     let mut heap: BinaryHeap<ScoredDoc> = BinaryHeap::with_capacity(limit + 1);
-    let mut threshold = if seeded { initial_threshold } else { 0.0f32 };
     let mut total_hits = 0u64;
     let has_tombstones = !tombstones.is_empty();
     let mut facet_acc = (facet_bm_out.is_some() || custom_sort).then(RoaringBitmap::new);
@@ -146,21 +146,24 @@ pub(super) fn search_l1_phrase_scored(
         } else {
             max_possible_score
         };
-        let mut min_q_terms = [0u8; 16];
-        if title_only && seeded {
-            for (ti, c) in cursors.iter().enumerate().take(16) {
-                let others = pass_sum - f64::from(c.term_max_score);
-                min_q_terms[ti] = max_noncompetitive_q6_with(c.term_idf, threshold, |s| {
-                    sum_bound(others + f64::from(s), stems.len()) * 2.5
-                });
-            }
-        }
+        // The word counts that cannot beat `applied`.
+        let (mut min_q_terms, mut applied) = ([0u8; 16], 0.0f32);
         let mut had_title_nonmatch = false;
         // A doc from the title pass can hold the place of an equal one that comes before it.
         let cut = |t: f32| if skip_all_title { just_below(t) } else { t };
 
         'outer: loop {
-            let has_cutoff = seeded || heap.len() == limit;
+            threshold = threshold.max(start.now());
+            let has_cutoff = threshold > 0.0;
+            if title_only && threshold.to_bits() != applied.to_bits() {
+                applied = threshold;
+                for (ti, c) in cursors.iter().enumerate().take(16) {
+                    let others = pass_sum - f64::from(c.term_max_score);
+                    min_q_terms[ti] = max_noncompetitive_q6_with(c.term_idf, applied, |s| {
+                        sum_bound(others + f64::from(s), stems.len()) * 2.5
+                    });
+                }
+            }
             if !need_all_matches && has_cutoff && cut(threshold) >= pass_max_score {
                 break;
             }
@@ -353,8 +356,6 @@ pub(super) fn search_l1_phrase_scored(
                                 if custom_sort {
                                     custom_scores.insert(target, final_score);
                                 } else {
-                                    let prev_thr = threshold;
-                                    let prev_full = heap.len() == limit;
                                     push_top_k(
                                         &mut heap,
                                         &mut threshold,
@@ -364,21 +365,9 @@ pub(super) fn search_l1_phrase_scored(
                                         first_body_pos,
                                         true,
                                     );
-                                    if title_only
-                                        && ((!prev_full && heap.len() == limit)
-                                            || threshold.to_bits() != prev_thr.to_bits())
-                                    {
-                                        for (ti, c) in cursors.iter().enumerate().take(16) {
-                                            let others = pass_sum - f64::from(c.term_max_score);
-                                            min_q_terms[ti] = max_noncompetitive_q6_with(
-                                                c.term_idf,
-                                                threshold,
-                                                |s| {
-                                                    sum_bound(others + f64::from(s), stems.len())
-                                                        * 2.5
-                                                },
-                                            );
-                                        }
+                                    // The title pass may have offered the others already.
+                                    if title_only || skip_all_title || !all_in_title {
+                                        start.offer(final_score);
                                     }
                                 }
                             } else if title_only {
@@ -393,13 +382,13 @@ pub(super) fn search_l1_phrase_scored(
 
             cursors[pass_rarest].next_doc(bp);
         }
-        if (seeded || heap.len() == limit) && threshold > non_title_max {
+        if threshold > non_title_max {
             TitlePass1Outcome::ExactDone
         } else if !had_title_nonmatch {
             TitlePass1Outcome::RunPass2SkipTitle
         } else {
             heap.clear();
-            threshold = if seeded { initial_threshold } else { 0.0 };
+            threshold = start.now();
             total_hits = 0;
             TitlePass1Outcome::RunPass2Full
         }
