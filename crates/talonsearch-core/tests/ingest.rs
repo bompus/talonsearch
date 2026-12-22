@@ -506,14 +506,12 @@ fn only_the_engines_own_files_count_as_index_files() {
     }
 }
 
-/// Every shortcut must return what a full scan returns. `need_exact_total` scans every match, so
-/// comparing with and without it checks skipping, and repeats catch a race between segments.
-#[test]
-fn skipping_never_changes_the_results() {
-    use talonsearch_core::{parser::parse_query, SortBy};
-    let dir = TempDir::new("skipping");
+const STEMS: [&str; 9] =
+    ["oven", "over", "cover", "clover", "rover", "novel", "queen", "mcqueen", "leave"];
+
+/// Six segments of docs made of a few words, with some docs deleted.
+fn wordy_engine(dir: &TempDir) -> TalonEngine {
     let eng = TalonEngine::open_or_create(&dir.0, IndexSchema::default()).unwrap();
-    let stems = ["oven", "over", "cover", "clover", "rover", "novel", "queen", "mcqueen", "leave"];
     let mut seed = 7u64;
     let mut pick = |n: usize| {
         seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
@@ -522,7 +520,7 @@ fn skipping_never_changes_the_results() {
     for part in 0..6u64 {
         let docs = (0..4_200u64).map(|i| {
             let mut words = |n: usize| -> String {
-                (0..n).map(|_| stems[pick(stems.len())]).collect::<Vec<_>>().join(" ")
+                (0..n).map(|_| STEMS[pick(STEMS.len())]).collect::<Vec<_>>().join(" ")
             };
             let (title, body) = (words(2), words(6));
             let id = (part * 4_200 + i) * 7_919 % 1_000_003;
@@ -534,6 +532,16 @@ fn skipping_never_changes_the_results() {
     }
     assert!(eng.segment_count() >= 4, "the parallel path needs several segments");
     eng.delete_batch_live(&(0..300).map(|i| i * 7_919 % 1_000_003).collect::<Vec<_>>()).unwrap();
+    eng
+}
+
+/// Every shortcut must return what a full scan returns. `need_exact_total` scans every match, so
+/// comparing with and without it checks skipping, and repeats catch a race between segments.
+#[test]
+fn skipping_never_changes_the_results() {
+    use talonsearch_core::{parser::parse_query, SortBy};
+    let dir = TempDir::new("skipping");
+    let eng = wordy_engine(&dir);
     let queries = [
         "*ov*",
         "*ueen*",
@@ -564,6 +572,45 @@ fn skipping_never_changes_the_results() {
                     assert_eq!(run(false), want, "{q} {status:?} {sort_by:?}");
                 }
             }
+        }
+    }
+}
+
+/// Scores of many words together must equal the sum of what each word scores alone, and an AND of
+/// substrings must match the docs that each substring matches.
+#[test]
+fn many_words_score_as_the_sum_of_each() {
+    use std::collections::BTreeMap;
+    use talonsearch_core::parser::parse_query;
+    let dir = TempDir::new("windows");
+    let eng = wordy_engine(&dir);
+    for status in [None, Some("active")] {
+        let run = |q: &str| {
+            let mut req = parse_query(q, 1);
+            req.limit = 100_000;
+            req.need_exact_total = true;
+            req.enable_proximity_boost = false;
+            req.filter.status = status.map(str::to_owned);
+            let found = eng.search_unclamped(&req);
+            assert_eq!(found.total_hits as usize, found.hits.len(), "{q}");
+            found.hits.into_iter().map(|h| (h.id, h.score)).collect::<BTreeMap<_, _>>()
+        };
+        for field in ["", "@title ", "@body ", "@(title,code) "] {
+            let mut want: BTreeMap<u64, f32> = BTreeMap::new();
+            for (n, word) in STEMS.iter().enumerate() {
+                for (id, score) in run(&format!("{field}{word}")) {
+                    *want.entry(id).or_default() += score;
+                }
+                let got = run(&format!("{field}{}", STEMS[..=n].join(" | ")));
+                assert!(got.keys().eq(want.keys()), "{field}{n} {status:?}");
+                for (id, score) in &got {
+                    assert!((score - want[id]).abs() < 1e-3, "{field}{n} {id}: {score}");
+                }
+            }
+            let (a, b) = (run(&format!("{field}*over*")), run(&format!("{field}*ueen*")));
+            let both = run(&format!("{field}*over* AND *ueen*"));
+            assert!(both.keys().eq(a.keys().filter(|id| b.contains_key(id))), "{field} {status:?}");
+            assert!(!both.is_empty() && both.len() < a.len());
         }
     }
 }
