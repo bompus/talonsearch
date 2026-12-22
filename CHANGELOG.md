@@ -35,7 +35,7 @@ All notable changes to TalonSearch are documented in this file.
 
 ### Fixed
 
-- SQLite: a row's columns, score and snippet always come from the same version of the document.
+- SQLite: a row's columns, score and snippet always come from the version of the document that matched. A write between the search and reading the columns could change them, or make them NULL, for a `MATCH` with a row ID.
 - **A search could return another tenant's document.** If a document in memory was replaced between matching and building the result, the search returned the new version, even one outside its filter. It now returns the version that matched.
 - **Replaced and deleted documents coming back.** After an index restarted with changes still in its log, flushed them and restarted again, older copies of those documents could reappear in results. Rebuild an index that may have been affected.
 - **Memory use of wide substring searches.** A short query of substrings that match very many different words could take gigabytes. It now takes a few bytes per document, and is faster.

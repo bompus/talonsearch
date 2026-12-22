@@ -1040,6 +1040,7 @@ fn execute_search_multi_inner(
                 let mut snippet = None;
                 let mut doc_out = None;
                 let mut explain_out = None;
+                let include_doc = req.include_docs && req.only_doc.is_none_or(|id| id == h.ext_id);
                 if h.seg_idx == usize::MAX {
                     if let Some(doc) = l0.doc_at(h.internal_doc) {
                         if want_highlight && !highlight_stems.is_empty() {
@@ -1065,13 +1066,13 @@ fn execute_search_multi_inner(
                                 analyzer,
                             ));
                         }
-                        if req.include_docs {
+                        if include_doc {
                             doc_out = Some(doc);
                         }
                     }
                 } else {
                     let seg = &segments[h.seg_idx];
-                    if req.include_docs || req.explain {
+                    if include_doc || req.explain {
                         if let Some(doc) = seg.get_doc_by_internal_id(h.internal_doc) {
                             if want_highlight && !highlight_stems.is_empty() {
                                 snippet = Some(render_snippet_fields(
@@ -1100,7 +1101,7 @@ fn execute_search_multi_inner(
                                     analyzer,
                                 ));
                             }
-                            if req.include_docs {
+                            if include_doc {
                                 doc_out = Some(doc);
                             }
                         }
@@ -1134,7 +1135,12 @@ fn execute_search_multi_inner(
                 (snippet, doc_out, explain_out)
             };
 
-        let mut order: Vec<usize> = (0..page.len()).collect();
+        let mut order: Vec<usize> = match req.only_doc {
+            Some(id) if !want_highlight && !req.explain => {
+                page.iter().position(|h| h.ext_id == id).into_iter().collect()
+            }
+            _ => (0..page.len()).collect(),
+        };
         order.sort_unstable_by_key(|&i| (page[i].seg_idx, page[i].internal_doc));
         for i in order {
             let (sn, doc_out, exp) = hydrate_one(&page[i]);

@@ -360,8 +360,6 @@ struct TalonCursor {
     max_rows: Option<usize>,
     rowid_filter: Option<u64>,
     exhausted: bool,
-    cached_doc_pos: usize,
-    cached_doc: Option<DocInput>,
 }
 
 impl TalonCursor {
@@ -374,15 +372,11 @@ impl TalonCursor {
         self.max_rows = None;
         self.rowid_filter = None;
         self.exhausted = true;
-        self.cached_doc_pos = usize::MAX;
-        self.cached_doc = None;
     }
 
     fn load_next_page(&mut self, engine: &TalonEngine) {
         self.hits.clear();
         self.pos = 0;
-        self.cached_doc_pos = usize::MAX;
-        self.cached_doc = None;
 
         while !self.exhausted {
             let Some(ref mut req) = self.req_template else {
@@ -405,7 +399,7 @@ impl TalonCursor {
             let resp = engine.search_unclamped(req);
             let got = resp.hits.len();
             self.next_offset = self.next_offset.saturating_add(got);
-            let largest = if req.include_docs { 1_024 } else { 65_536 };
+            let largest = if req.include_docs && req.only_doc.is_none() { 1_024 } else { 65_536 };
             self.next_page_size = self.next_page_size.saturating_mul(2).min(largest);
 
             if got == 0 || got < page_limit || self.max_rows.is_some_and(|m| self.next_offset >= m)
@@ -776,8 +770,6 @@ unsafe extern "C" fn x_open(
             max_rows: None,
             rowid_filter: None,
             exhausted: true,
-            cached_doc_pos: usize::MAX,
-            cached_doc: None,
         });
         *pp_cursor = Box::into_raw(cur).cast::<sqlite3_vtab_cursor>();
         SQLITE_OK
@@ -1019,9 +1011,8 @@ unsafe extern "C" fn x_filter(
         }
 
         let need_snippet = (idx_num & IDX_NEED_SNIPPET) != 0;
-        // Read with the search, so that a row's columns, score and snippet are of one version. A
-        // lookup by row ID would read every document it passes.
-        let need_docs = (idx_num & IDX_NEED_DOCS) != 0 && rowid_lookup.is_none();
+        // Read with the search, so that a row's columns, score and snippet are of one version.
+        let need_docs = (idx_num & IDX_NEED_DOCS) != 0;
         let max_rows = pushed_limit.map(|l| l.saturating_add(pushed_offset));
         let parsed = ParsedSearchRequest {
             query: if query.trim().is_empty() {
@@ -1037,7 +1028,9 @@ unsafe extern "C" fn x_filter(
             highlight_body: need_snippet,
             ..ParsedSearchRequest::default()
         };
-        let request = parsed.into_search_request();
+        let mut request = parsed.into_search_request();
+        // A lookup by row ID passes other hits on the way, and needs none of their documents.
+        request.only_doc = rowid_lookup;
         if let Err(msg) = request.check_size() {
             set_vtab_err(a, cur.base.pVtab, &msg);
             return SQLITE_ERROR;
@@ -1114,23 +1107,7 @@ unsafe extern "C" fn x_column(
             }
         }
 
-        let hit_id = hit.id;
-        let doc_ref = if hit.doc.is_some() {
-            hit.doc.as_ref()
-        } else {
-            if cur.cached_doc_pos != cur.pos {
-                let vt = &*cur.base.pVtab.cast::<TalonVtab>();
-                // The document may have changed since the search. A version outside the search's
-                // filter reads as empty.
-                let filter = cur.req_template.as_ref().map(|r| &r.filter);
-                cur.cached_doc =
-                    vt.engine.get_doc(hit_id).filter(|d| filter.is_none_or(|f| f.matches_doc(d)));
-                cur.cached_doc_pos = cur.pos;
-            }
-            cur.cached_doc.as_ref()
-        };
-
-        match (col, doc_ref) {
+        match (col, &hit.doc) {
             (COL_TITLE, Some(d)) => set_str(&d.title),
             (COL_CODE, Some(d)) => set_str(&d.code),
             (COL_BODY, Some(d)) => set_str(&d.body),
@@ -1138,7 +1115,9 @@ unsafe extern "C" fn x_column(
             (COL_CATEGORY, Some(d)) => set_str(&d.category),
             (COL_STATUS, Some(d)) => set_str(&d.status),
             (COL_YEAR, Some(d)) => (a.result_int64)(ctx, i64::from(d.year)),
-            _ => (a.result_null)(ctx),
+            // SQLite said it would not read this column. Reading the document now could give another
+            // version than the one that matched.
+            _ => return SQLITE_ERROR,
         }
         SQLITE_OK
     }))

@@ -303,6 +303,9 @@ pub struct SearchRequest {
     /// Adds a [`SearchProfile`] to the response.
     #[serde(default)]
     pub profile: bool,
+    /// With `include_docs`, reads only this hit's document. For programs that embed the engine.
+    #[serde(skip)]
+    pub only_doc: Option<u64>,
 }
 
 impl Default for SearchRequest {
@@ -329,6 +332,7 @@ impl Default for SearchRequest {
             snippet_chars: None,
             explain: false,
             profile: false,
+            only_doc: None,
         }
     }
 }

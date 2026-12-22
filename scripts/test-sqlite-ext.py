@@ -140,6 +140,32 @@ def main() -> int:
         )
         assert con2.execute("SELECT rowid FROM docs_ro WHERE docs_ro MATCH 'shm'").fetchall() == []
 
+        # A write after the search, before the columns are read, must not change the row: it keeps
+        # the version that matched. `edit` runs between the two.
+        def edit(sql):
+            con.execute(sql)
+            return 1
+
+        con2.create_function("edit", 1, edit)
+        old = ("Race one", "shared raceword body", 41)
+        for where in ("", " AND rowid = 900", " AND rowid = 900 AND tenant_id = 41"):
+            for change in (
+                "UPDATE docs SET title = 'Changed', body = 'other text' WHERE rowid = 900",
+                "UPDATE docs SET tenant_id = 42 WHERE rowid = 900",
+                "DELETE FROM docs WHERE rowid = 900",
+            ):
+                con.execute("DELETE FROM docs WHERE rowid = 900")
+                con.execute(
+                    "INSERT INTO docs(rowid, title, body, tenant_id) VALUES (900, ?, ?, ?)", old
+                )
+                row = con2.execute(
+                    "SELECT edit(?), title, body, tenant_id FROM docs_ro "
+                    f"WHERE docs_ro MATCH 'raceword'{where}",
+                    [change],
+                ).fetchall()
+                assert row == [(1, *old)], f"{where or 'no row ID'}, {change}: {row}"
+        con.execute("DELETE FROM docs WHERE rowid = 900")
+
         con.execute(
             "INSERT INTO docs(rowid, tenant_id, category, status, year, code, title, body) "
             "VALUES (4, 10, 'policy', 'active', 2026, 'HR-4', 'Live Sync Doc', 'Visible via shm')"

@@ -415,6 +415,7 @@ impl FlatSearchBody {
                     snippet_chars: self.snippet_chars,
                     explain: self.explain,
                     profile: self.profile,
+                    only_doc: None,
                 };
                 req.check_size()?;
                 return Ok(req);
