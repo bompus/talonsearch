@@ -1,26 +1,26 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1280" height="320" viewBox="0 0 1280 320" role="img" aria-labelledby="talonsearch-banner-dark-title talonsearch-banner-dark-desc" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif">
-  <title id="talonsearch-banner-dark-title">TalonSearch: Fast full-text search for TypeScript, PHP, Python, Go and SQLite</title>
-  <desc id="talonsearch-banner-dark-desc">TalonSearch banner: Fast full-text search for TypeScript, PHP, Python, Go and SQLite — Zero-Dep SDKs, Embedded · UDS · HTTP, SQLite Extension, Postgres &amp; MySQL CDC.</desc>
+  <title id="talonsearch-banner-dark-title">TalonSearch: Fast full-text search, inside your app or as a server</title>
+  <desc id="talonsearch-banner-dark-desc">TalonSearch banner: Fast full-text search, inside your app or as a server — Syncs from Postgres and MySQL, TypeScript, PHP, Python, Go, SQLite extension, HTTP API.</desc>
   <defs>
     <linearGradient id="talonsearch-banner-dark-bg" x1="0%" y1="0%" x2="100%" y2="100%">
       <stop offset="0%" stop-color="#070b18"/>
       <stop offset="55%" stop-color="#0a1024"/>
       <stop offset="100%" stop-color="#081220"/>
     </linearGradient>
-    <radialGradient id="talonsearch-banner-dark-glow-a" cx="82%" cy="18%" r="48%">
-      <stop offset="0%" stop-color="#14b8a6" stop-opacity="0.16"/>
-      <stop offset="100%" stop-color="#14b8a6" stop-opacity="0"/>
+    <radialGradient id="talonsearch-banner-dark-glow-a" cx="86%" cy="14%" r="50%">
+      <stop offset="0%" stop-color="#5eead4" stop-opacity="0.14"/>
+      <stop offset="100%" stop-color="#5eead4" stop-opacity="0"/>
     </radialGradient>
-    <radialGradient id="talonsearch-banner-dark-glow-b" cx="16%" cy="86%" r="52%">
-      <stop offset="0%" stop-color="#38bdf8" stop-opacity="0.16"/>
-      <stop offset="100%" stop-color="#38bdf8" stop-opacity="0"/>
+    <radialGradient id="talonsearch-banner-dark-glow-b" cx="10%" cy="92%" r="52%">
+      <stop offset="0%" stop-color="#0284c7" stop-opacity="0.18"/>
+      <stop offset="100%" stop-color="#0284c7" stop-opacity="0"/>
     </radialGradient>
     <pattern id="talonsearch-banner-dark-grid" width="40" height="40" patternUnits="userSpaceOnUse">
       <path d="M 40 0 L 0 0 0 40" fill="none" stroke="#94a3b8" stroke-opacity="0.06" stroke-width="1"/>
     </pattern>
     <linearGradient id="talonsearch-banner-dark-brand" x1="0%" y1="0%" x2="100%" y2="0%">
       <stop offset="0%" stop-color="#5eead4"/>
-      <stop offset="52%" stop-color="#34d399"/>
+      <stop offset="50%" stop-color="#34d399"/>
       <stop offset="100%" stop-color="#38bdf8"/>
     </linearGradient>
     <linearGradient id="talonsearch-banner-dark-mark" x1="0%" y1="0%" x2="100%" y2="100%">
@@ -33,24 +33,24 @@
   <rect width="1280" height="320" fill="url(#talonsearch-banner-dark-grid)"/>
   <rect width="1280" height="320" fill="url(#talonsearch-banner-dark-glow-a)"/>
   <rect width="1280" height="320" fill="url(#talonsearch-banner-dark-glow-b)"/>
-  <g transform="translate(88, 68)">
-    <g aria-hidden="true" transform="translate(0, 28)">
-      <polygon points="0,78 55,6 110,78 55,56" fill="url(#talonsearch-banner-dark-mark)"/>
-      <polygon points="18,120 55,68 92,120 55,102" fill="url(#talonsearch-banner-dark-mark)" opacity="0.86"/>
+  <g transform="translate(64, 58)">
+    <g aria-hidden="true" transform="scale(1.0667)" fill="url(#talonsearch-banner-dark-mark)">
+      <polygon points="0,78 55,6 110,78 55,56"/>
+      <polygon points="18,120 55,68 92,120 55,102" opacity="0.86"/>
     </g>
-    <g transform="translate(172, 0)">
-      <text x="0" y="72" font-size="74" font-weight="800" letter-spacing="-2" fill="url(#talonsearch-banner-dark-brand)">TalonSearch</text>
-      <text x="2" y="114" font-size="25" font-weight="400" fill="#cbd5e1">Fast full-text search for TypeScript, PHP, Python, Go and SQLite</text>
-      <g transform="translate(0, 140)">
-      <rect x="0" y="0" width="142" height="34" rx="17" fill="rgba(15, 23, 42, 0.55)" stroke="#94a3b8" stroke-opacity="0.65" stroke-width="1.4"/>
-      <text x="71" y="22" font-size="15.5" font-weight="600" fill="#e2e8f0" text-anchor="middle">Zero-Dep SDKs</text>
-      <rect x="154" y="0" width="212" height="34" rx="17" fill="rgba(15, 23, 42, 0.55)" stroke="#94a3b8" stroke-opacity="0.65" stroke-width="1.4"/>
-      <text x="260" y="22" font-size="15.5" font-weight="600" fill="#e2e8f0" text-anchor="middle">Embedded · UDS · HTTP</text>
-      <rect x="378" y="0" width="162" height="34" rx="17" fill="rgba(15, 23, 42, 0.55)" stroke="#94a3b8" stroke-opacity="0.65" stroke-width="1.4"/>
-      <text x="459" y="22" font-size="15.5" font-weight="600" fill="#e2e8f0" text-anchor="middle">SQLite Extension</text>
-      <rect x="552" y="0" width="204" height="34" rx="17" fill="rgba(15, 23, 42, 0.55)" stroke="#94a3b8" stroke-opacity="0.65" stroke-width="1.4"/>
-      <text x="654" y="22" font-size="15.5" font-weight="600" fill="#e2e8f0" text-anchor="middle">Postgres &amp; MySQL CDC</text>
-      </g>
-    </g>
+  </g>
+  <g transform="translate(228, 127)">
+      <text x="0" y="0" font-size="84" font-weight="800" letter-spacing="-2.27" fill="url(#talonsearch-banner-dark-brand)">TalonSearch</text>
+      <text x="2" y="51" font-size="34" font-weight="400" fill="#cbd5e1">Fast full-text search, inside your app or as a server</text>
+  </g>
+  <g transform="translate(64, 218)">
+    <rect x="0" y="0" width="384" height="44" rx="22" fill="#11182c" stroke="#64748b" stroke-opacity="0.65" stroke-width="1.4"/>
+    <text x="192" y="29" font-size="20" font-weight="600" fill="#e2e8f0" text-anchor="middle">Syncs from Postgres and MySQL</text>
+    <rect x="396" y="0" width="344" height="44" rx="22" fill="#11182c" stroke="#64748b" stroke-opacity="0.65" stroke-width="1.4"/>
+    <text x="568" y="29" font-size="20" font-weight="600" fill="#e2e8f0" text-anchor="middle">TypeScript, PHP, Python, Go</text>
+    <rect x="752" y="0" width="223" height="44" rx="22" fill="#11182c" stroke="#64748b" stroke-opacity="0.65" stroke-width="1.4"/>
+    <text x="863.5" y="29" font-size="20" font-weight="600" fill="#e2e8f0" text-anchor="middle">SQLite extension</text>
+    <rect x="987" y="0" width="154" height="44" rx="22" fill="#11182c" stroke="#64748b" stroke-opacity="0.65" stroke-width="1.4"/>
+    <text x="1064" y="29" font-size="20" font-weight="600" fill="#e2e8f0" text-anchor="middle">HTTP API</text>
   </g>
 </svg>

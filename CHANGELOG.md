@@ -38,6 +38,7 @@ All notable changes to TalonSearch are documented in this file.
 - `min_infix_len` has no effect any more and is still accepted. Substring searches need nothing stored for them.
 - Writing documents is faster. In process, one small document takes 0.003 ms instead of 0.021, and one of 660 bytes 0.010 ms instead of 0.024. Sending the server 100,000 documents, 1,000 at a time, takes 0.57 s instead of 0.74. Highlighted snippets are 1.2 times as fast.
 - `total_hits` without `need_exact_total` can now be lower than the full count for searches in one field, searches with field weights and exclusions, as it already was for plain words.
+- The README banner, social preview and scorecard charts use larger text, and the banner says that TalonSearch runs in an app or as a server and syncs from PostgreSQL and MySQL.
 
 ### Fixed
 

@@ -195,21 +195,29 @@ function makeScorecardSvg(theme: "dark" | "light", large = false): string {
       return `${panel.title}: TalonSearch is number ${sorted.findIndex(isOurs) + 1}.`;
     })
     .join(" ");
-  const W = 960;
-  const panelW = 455;
+  // GitHub scales the chart to the column, so a narrower canvas means larger text at every width.
+  const W = 796;
+  const panelW = 374;
+  const labelW = 156;
+  for (const e of engines) {
+    // 0.545 em a character is the width of the longest name in DejaVu Sans, the widest likely fallback font.
+    if (!isOurs(e) && e.label.length * 12 * 0.545 > labelW) {
+      throw new Error(`${e.label}: the name does not fit the scorecard's label column`);
+    }
+  }
   const rowH = 21;
-  const panelH = 74 + engines.length * rowH + 14;
+  const panelH = 62 + engines.length * rowH + 10;
   const H = 72 + 2 * panelH + 16 + 40;
   const body = panels
     .map((panel, pi) => {
-      const x0 = 16 + (pi % 2) * (panelW + 18);
+      const x0 = 16 + (pi % 2) * (panelW + 16);
       const y0 = 72 + Math.floor(pi / 2) * (panelH + 16);
       const sorted = engines.toSorted((a, b) => panel.value(a) - panel.value(b));
       const values = sorted.map(panel.value);
       const ours = panel.value(engines.find(isOurs)!);
       const max = Math.max(...values);
-      const barX = x0 + 164;
-      const barW = 168;
+      const barX = x0 + labelW + 8;
+      const barW = 84;
       const width = (v: number): number => Math.max(3, (v / max) * barW);
       const rows = sorted
         .map((e, i) => {
@@ -223,7 +231,10 @@ function makeScorecardSvg(theme: "dark" | "light", large = false): string {
               : times < 10
                 ? times.toFixed(1)
                 : Math.round(times).toLocaleString("en-US");
-          return `  <text x="${barX - 8}" y="${y + 12}" text-anchor="end" font-size="12" font-weight="${mine ? 700 : 400}" fill="${mine ? p.text : p.muted}">${esc(mine ? "TalonSearch" : e.label)}</text>
+          const band = mine
+            ? `  <rect x="${x0 + 6}" y="${y - 2}" width="${panelW - 12}" height="${rowH}" rx="5" fill="${p.accent}" fill-opacity="0.16"/>\n`
+            : "";
+          return `${band}  <text x="${barX - 8}" y="${y + 12}" text-anchor="end" font-size="12" font-weight="${mine ? 700 : 400}" fill="${mine ? p.text : p.muted}">${esc(mine ? "TalonSearch" : e.label)}</text>
   <rect x="${barX}" y="${y + 2}" width="${width(v).toFixed(1)}" height="13" rx="3" fill="${mine ? p.accent : p.accent2}" fill-opacity="${mine ? 1 : 0.55}"/>
   <text x="${(barX + width(v) + 6).toFixed(1)}" y="${y + 12.5}" font-size="11.5" font-weight="${mine ? 700 : 500}" fill="${mine ? p.accent : p.text}">${esc(panel.format(v))}</text>
   <text x="${x0 + panelW - 12}" y="${y + 12.5}" text-anchor="end" font-size="11.5" fill="${p.muted}">${mine ? "" : `${factor}×`}</text>`;
