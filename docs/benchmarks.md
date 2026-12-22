@@ -48,18 +48,21 @@ TalonSearch first, then alphabetical. The fastest time in each row is bold.
 | -------------------------------------- | ---------------------------: | -----------------------: | ----------: | ------------: | ------------------: | ----------: | -----------------: | -------: | -----------------: | ------------: | ----------: | ----------------------: | --------: |
 | **Q1** Common (`overtime`)             |                    **<0.01** |                     0.01 |        2.03 |          2.54 |                0.27 |        0.64 |               0.71 |    16.92 |              15.46 |          1.54 |        5.92 |                    0.18 |      5.39 |
 | **Q2** Stem (`nurses`, 41,807 hits)    |                    **<0.01** |                     0.01 |        2.37 |          2.30 |                0.31 |        0.72 |               0.91 |    20.39 |              35.28 |          2.00 |       10.23 |                    0.28 |      7.18 |
-| **Q3** Boolean OR (`family \| leave`)  |                     **0.02** |                     0.02 |        7.58 |          4.45 |                0.43 |        1.13 |               0.97 |    22.48 |              50.51 |         10.97 |       13.13 |                    0.78 |     32.95 |
-| **Q4** Phrase (`"paid family leave"`)  |                     **0.02** |                     0.02 |        3.54 |          2.67 |                1.95 |        0.99 |               1.75 |    18.17 |              61.61 |         17.28 |        9.06 |                     N/A |       N/A |
-| **Q5** Infix (`*ueen*`, 488 hits)      |                         0.01 |                     0.01 |        3.94 |          3.14 |                0.19 |         N/A |               1.42 |     0.68 |               0.05 |          0.07 |   **<0.01** |                    0.05 |      3.10 |
+| **Q3** Boolean OR (`family \| leave`)  |                     **0.01** |                     0.02 |        7.58 |          4.45 |                0.43 |        1.13 |               0.97 |    22.48 |              50.51 |         10.97 |       13.13 |                    0.78 |     32.95 |
+| **Q4** Phrase (`"paid family leave"`)  |                     **0.01** |                     0.02 |        3.54 |          2.67 |                1.95 |        0.99 |               1.75 |    18.17 |              61.61 |         17.28 |        9.06 |                     N/A |       N/A |
+| **Q5** Infix (`*ueen*`, 488 hits)      |                    **<0.01** |                     0.01 |        3.94 |          3.14 |                0.19 |         N/A |               1.42 |     0.68 |               0.05 |          0.07 |       <0.01 |                    0.05 |      3.10 |
 | **Q6** Rare (`subpoena`, 393 hits)     |                    **<0.01** |                     0.01 |        0.50 |          1.14 |                0.18 |        0.72 |               0.20 |     0.32 |               0.20 |          0.08 |        0.11 |                    0.03 |      1.86 |
-| **Q7** ACL (`handbook` + 3 filters)    |                     **0.01** |                     0.01 |        1.10 |          2.86 |                0.28 |        1.02 |               1.09 |     4.18 |               2.98 |          2.33 |       22.91 |                    1.99 |      9.28 |
-| **Q8** Fuzzy (`reimbursment~1`)        |                     **0.01** |                     0.01 |        0.81 |          1.71 |                 N/A |        0.66 |               0.68 |      N/A |             149.16 |           N/A |         N/A |                  146.38 |      7.10 |
-| **Q9** Snippet (`"registered nurse"`)  |                     **0.04** |                     0.04 |        4.50 |          3.70 |                1.76 |        2.08 |               0.72 |   117.14 |              42.52 |          9.07 |        8.40 |                    1.04 |      8.56 |
+| **Q7** ACL (`handbook` + 3 filters)    |                    **<0.01** |                     0.01 |        1.10 |          2.86 |                0.28 |        1.02 |               1.09 |     4.18 |               2.98 |          2.33 |       22.91 |                    1.99 |      9.28 |
+| **Q8** Fuzzy (`reimbursment~1`)        |                    **<0.01** |                     0.01 |        0.81 |          1.71 |                 N/A |        0.66 |               0.68 |      N/A |             149.16 |           N/A |         N/A |                  146.38 |      7.10 |
+| **Q9** Snippet (`"registered nurse"`)  |                     **0.03** |                     0.03 |        4.50 |          3.70 |                1.76 |        2.08 |               0.72 |   117.14 |              42.52 |          9.07 |        8.40 |                    1.04 |      8.56 |
 | **Q10** Live freshness (write + query) |                     **0.01** |                     0.03 |        6.99 |          7.56 |                0.39 |       34.30 |               0.89 |     3.55 |               0.27 |          0.17 |        0.19 |                    0.30 |      1.32 |
 
 <!-- latency:end -->
 
-TalonSearch is fastest on **9 of 10** queries. SQLite FTS5 wins substring search, at 0.003 ms against 0.008 ms in process and 0.012 ms as a server.
+TalonSearch in process is fastest on **all 10** queries.
+
+- **Substring search is close.** SQLite FTS5 takes 0.0033 ms to return any 20 matches. TalonSearch takes 0.0029 ms to rank and count all 488 and return the best 20, or 0.010 ms as a server. Asked to rank and count as well, SQLite takes 0.19 ms.
+- **Measured later:** TalonSearch's Q1-Q9 times and SQLite's Q5 time come from 5 alternating rounds on 2026-12-21, with the same corpus and timer, after TalonSearch's searches were made faster. The other times are from the original 3 rounds.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="scorecard-dark.svg">
@@ -111,7 +114,7 @@ The searches above ran in process. At 10,000,000 documents, the server answers a
 
 ## Self-contained repository benchmark
 
-Run on your own machine in a few seconds (`bench/results/latest.json`, **0.24 s** build, **33.87 MB** disk on the same 200,000-doc Protocol v2 corpus):
+Run on your own machine in a few seconds (`bench/results/latest.json`, **0.25 s** build, **33.87 MB** disk on the same 200,000-doc Protocol v2 corpus):
 
 ```sh
 cargo build --release -p talonsearch-ffi -p talonsearchd

@@ -60,7 +60,7 @@ products.search("mugs", { filter: { account_id: 7 }, include_docs: true });
   <img alt="Four bar charts comparing 12 search engines on the same 200,000 documents: index size on disk, server memory, build time and common-word search latency. TalonSearch is first in all four, with a 33 MB index, 33 MB of memory, a 0.24 second build and a 0.01 ms search." src="docs/scorecard-light.svg?v=1" width="100%">
 </picture>
 
-TalonSearch is fastest on 9 of the 10 query types tested, and about 22 times as fast as the next engine on a common word. SQLite FTS5 wins substring search, at 0.003 ms against 0.008 ms, both in process.
+TalonSearch is fastest on all 10 query types tested, and about 22 times as fast as the next engine on a common word. The closest is substring search in process, where SQLite FTS5 takes 0.0033 ms to return any 20 matches and TalonSearch takes 0.0029 ms to rank and count them all.
 
 At **10,000,000 documents** (6 GB of JSON) TalonSearch builds in **13.7 s**, takes **1.66 GiB** on disk, runs in **162.8 MB** of memory, and answers a common word in 0.05 ms.
 

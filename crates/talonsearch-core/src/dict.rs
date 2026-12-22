@@ -1458,7 +1458,7 @@ impl InfixDict {
         }
     }
 
-    /// Lazily builds and caches a delta-varint 3-gram inverted index mapping every 3-byte window
+    /// Lazily builds and caches a delta-varint inverted index mapping every `width`-byte window (2 or 3)
     /// to the sorted `FC_BLOCK` IDs containing it (zero disk overhead, built once on first body
     /// infix query via `FrontCodedStrings::for_each_in_blocks`).
     pub fn body_block_grams(&self, width: usize) -> &BodyBlockGrams {

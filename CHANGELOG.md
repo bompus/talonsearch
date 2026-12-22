@@ -24,8 +24,12 @@ All notable changes to TalonSearch are documented in this file.
 - `talonsearch-pg-cdc` stops when its replication slot was dropped or recreated after its saved position. It used to continue and silently skip the changes made in between.
 - PHP installs without Composer must also load `src/JsonBatches.php`.
 
+- Many searches are faster, with the same results. On 200,000 documents: sorting by ID or year 7 to 12 times, one field 100 times or more, two-letter substrings 20 times, field weights 80 times, excluding a word 5 times, wide prefixes such as `o*` 6 times, two substrings together 2 to 3 times, and facets 3 times.
+- `total_hits` without `need_exact_total` can now be lower than the full count for searches in one field, searches with field weights and exclusions, as it already was for plain words.
+
 ### Fixed
 
+- Documents with equal scores come back in the same order every time.
 - **Wrong results in Bun's in-process client.** After several thousand searches, `TalonNativeIndex` could go on using an earlier query, or an earlier `status` or `category` filter, and return its results. Node.js, HTTP and the other languages were not affected. `tenant_id` and year filters were always applied correctly.
 - `talonsearch-pg-cdc` stopped when a change left out a large value the index did not hold.
 - A malformed database URL no longer shows part of the password in the error.

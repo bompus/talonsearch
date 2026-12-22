@@ -116,7 +116,7 @@ pub(super) fn resolve_infix_tids(
                 }
             }
         }
-    } else if needle.is_ascii() && infix.surfaces.block_count() >= 64 {
+    } else if needle.is_ascii() && needle.len() >= 2 && infix.surfaces.block_count() >= 64 {
         // Lazy block-level 2- or 3-gram inverted index: intersects only matching FC_BLOCK IDs (~20-50 us
         // on 345k+ surfaces, zero disk overhead).
         let nb = needle.as_bytes();
