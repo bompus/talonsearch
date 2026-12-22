@@ -6,7 +6,7 @@ mod scorers;
 
 pub use filter::build_filter_bitmap;
 
-use self::cursor::{InternalHit, ScoredDoc, ScoredMeta};
+use self::cursor::{just_below, InternalHit, ScoredDoc, ScoredMeta};
 use self::expand::{resolve_fuzzy_tids, resolve_infix_tids, resolve_prefix_tids};
 use self::filter::{
     build_excluded_bitmap, compute_facets, merge_into_opt_facets, resolve_filter_cached,
@@ -75,7 +75,7 @@ impl RunningThreshold {
         }
         let kth = f32::from_bits(self.heap.peek().unwrap().0);
         if kth > 0.0 {
-            f32::from_bits(kth.to_bits().saturating_sub(1))
+            just_below(kth)
         } else {
             0.0
         }
@@ -194,7 +194,7 @@ fn run_segments_scored<F>(
                 if can_share_threshold && fetch_limit > 0 && seg_hits.len() >= fetch_limit {
                     let kth = seg_hits[fetch_limit - 1].score;
                     if kth > 0.0 {
-                        let safe_bits = kth.to_bits().saturating_sub(1);
+                        let safe_bits = just_below(kth).to_bits();
                         shared_thr.fetch_max(safe_bits, AtomicOrdering::Relaxed);
                     }
                 }

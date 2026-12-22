@@ -505,3 +505,65 @@ fn only_the_engines_own_files_count_as_index_files() {
         assert!(!talonsearch_core::is_index_file(n), "{n}");
     }
 }
+
+/// Every shortcut must return what a full scan returns. `need_exact_total` scans every match, so
+/// comparing with and without it checks skipping, and repeats catch a race between segments.
+#[test]
+fn skipping_never_changes_the_results() {
+    use talonsearch_core::{parser::parse_query, SortBy};
+    let dir = TempDir::new("skipping");
+    let eng = TalonEngine::open_or_create(&dir.0, IndexSchema::default()).unwrap();
+    let stems = ["oven", "over", "cover", "clover", "rover", "novel", "queen", "mcqueen", "leave"];
+    let mut seed = 7u64;
+    let mut pick = |n: usize| {
+        seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+        (seed >> 33) as usize % n
+    };
+    for part in 0..6u64 {
+        let docs = (0..4_200u64).map(|i| {
+            let mut words = |n: usize| -> String {
+                (0..n).map(|_| stems[pick(stems.len())]).collect::<Vec<_>>().join(" ")
+            };
+            let (title, body) = (words(2), words(6));
+            let id = (part * 4_200 + i) * 7_919 % 1_000_003;
+            let status = if i % 3 == 0 { "active" } else { "draft" };
+            let year = 2020 + (i % 5) as u32;
+            DocInput { id, title, body, year, status: status.into(), ..DocInput::default() }
+        });
+        eng.upsert(docs.collect()).unwrap();
+    }
+    assert!(eng.segment_count() >= 4, "the parallel path needs several segments");
+    eng.delete_batch_live(&(0..300).map(|i| i * 7_919 % 1_000_003).collect::<Vec<_>>()).unwrap();
+    let queries = [
+        "*ov*",
+        "*ueen*",
+        "@(title,code) *ov*",
+        "@title rover",
+        "@body queen",
+        "@title *ee*",
+        "@(title,code) leave",
+        "ov*",
+        "queen -rover",
+        "queen | clover | novel",
+        "queen AND leave",
+    ];
+    for q in queries {
+        for status in [None, Some("active")] {
+            for sort_by in [SortBy::Relevance, SortBy::IdAsc, SortBy::IdDesc, SortBy::YearDesc] {
+                let run = |exact: bool| {
+                    let mut req = parse_query(q, 25);
+                    req.need_exact_total = exact;
+                    req.sort_by = sort_by;
+                    req.enable_proximity_boost = false;
+                    req.filter.status = status.map(str::to_owned);
+                    let hits = eng.search(&req).hits;
+                    hits.into_iter().map(|h| (h.id, h.score.to_bits())).collect::<Vec<_>>()
+                };
+                let want = run(true);
+                for _ in 0..20 {
+                    assert_eq!(run(false), want, "{q} {status:?} {sort_by:?}");
+                }
+            }
+        }
+    }
+}

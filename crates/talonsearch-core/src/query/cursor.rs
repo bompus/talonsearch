@@ -515,10 +515,15 @@ impl<'a> PostingCursor<'a> {
                 self.current_packed_tf(bp);
                 self.ensure_docs(bp);
                 let live = self.pos_in_block..self.hdr.count();
-                let pairs = self.docs[live.clone()].iter().zip(&self.tfs[live]);
-                out.extend(
-                    pairs.map(|(&d, &f)| (d, f)).filter(|(_, f)| !title_code_only || (f & 1) != 0),
-                );
+                // Write every pair and step past the wanted ones, since which docs qualify is
+                // hard to predict.
+                let mut at = out.len();
+                out.resize(at + live.len(), (0, 0));
+                for (&d, &f) in self.docs[live.clone()].iter().zip(&self.tfs[live]) {
+                    out[at] = (d, f);
+                    at += usize::from(!title_code_only || (f & 1) != 0);
+                }
+                out.truncate(at);
             }
             if !self.advance_block() {
                 return;
@@ -828,6 +833,13 @@ pub(super) fn push_top_k_flags(
             *threshold = threshold.max(heap.peek().unwrap().score);
         }
     }
+}
+
+/// A cutoff slightly under `score`. A score or bound that is a sum of several terms can round a few
+/// steps lower than an equal one summed in another order, and must not be cut for that.
+#[inline]
+pub(super) fn just_below(score: f32) -> f32 {
+    f32::from_bits(score.to_bits().saturating_sub(64))
 }
 
 pub(super) fn drain_heap_sorted(heap: BinaryHeap<ScoredDoc>) -> Vec<ScoredDoc> {

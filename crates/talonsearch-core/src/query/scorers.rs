@@ -1,5 +1,5 @@
 use super::cursor::{
-    drain_heap_sorted, max_noncompetitive_q6_with, push_top_k, push_top_k_flags,
+    drain_heap_sorted, just_below, max_noncompetitive_q6_with, push_top_k, push_top_k_flags,
     threshold_max_noncompetitive_q6, update_kth_cutoff, PosScratchPool, PostingCursor, ScoredDoc,
     ScoredMeta, POS_SCRATCH,
 };
@@ -2377,6 +2377,7 @@ pub(super) fn search_or_bmw(
     let mut heap: BinaryHeap<ScoredDoc> = BinaryHeap::with_capacity(limit + 1);
     let mut threshold = initial_threshold;
     let mut eval_count = 0u64;
+    let mut matched: Vec<(u32, f32)> = Vec::with_capacity(total_terms);
     // Track how many prefix slots in `order` were modified on the previous iteration so we
     // re-insert only those slots into the already-sorted tail instead of scanning all K slots.
     let mut dirty_prefix = 0usize;
@@ -2402,11 +2403,13 @@ pub(super) fn search_or_bmw(
         }
 
         let has_cutoff = seeded || heap.len() == limit;
+        // Bounds and scores add the same terms in different orders, so they round differently.
+        let cutoff = just_below(threshold);
         let mut upper = 0.0f32;
         let mut pivot_pos = None;
         for (pos, &(_, ci)) in order.iter().enumerate() {
             upper += cursors[ci as usize].term_max_score;
-            if upper > threshold || !has_cutoff {
+            if upper > cutoff || !has_cutoff {
                 pivot_pos = Some(pos);
                 break;
             }
@@ -2440,7 +2443,7 @@ pub(super) fn search_or_bmw(
             }
         }
 
-        if has_cutoff && block_max_sum <= threshold {
+        if has_cutoff && block_max_sum <= cutoff {
             let next_target = if p_end + 1 < order.len() {
                 (min_block_end.saturating_add(1)).min(order[p_end + 1].0)
             } else {
@@ -2458,17 +2461,15 @@ pub(super) fn search_or_bmw(
         if order[0].0 == pivot_doc {
             let passes =
                 doc_passes_filter(pivot_doc, filter_bm, filter_range, has_tombstones, tombstones);
-            let mut score = 0.0f32;
-            let mut matched_terms = 0usize;
+            matched.clear();
             let mut fflags = 3u32;
             for slot in &mut order[..=p_end] {
                 if slot.0 == pivot_doc {
                     let c = &mut cursors[slot.1 as usize];
                     if passes {
                         let qtf = c.current_packed_tf(bp);
-                        score += bm25f_score_from_qtf(c.term_idf, qtf);
+                        matched.push((slot.1, bm25f_score_from_qtf(c.term_idf, qtf)));
                         fflags &= qtf & 3;
-                        matched_terms += 1;
                     }
                     c.next_doc(bp);
                     slot.0 = c.current_doc();
@@ -2476,6 +2477,11 @@ pub(super) fn search_or_bmw(
             }
             dirty_prefix = p_end + 1;
             if passes {
+                // `order` depends on what was skipped before. Adding in term order gives a doc the
+                // same score every time.
+                matched.sort_unstable_by_key(|&(term, _)| term);
+                let score: f32 = matched.iter().map(|&(_, part)| part).sum();
+                let matched_terms = matched.len();
                 eval_count += 1;
                 push_top_k_flags(
                     &mut heap,
