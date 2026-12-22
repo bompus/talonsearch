@@ -1,7 +1,7 @@
 <h1 align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/banner-dark.svg?v=3">
-    <img alt="TalonSearch: Fast full-text search for TypeScript, PHP, Python, Go and SQLite" src="docs/assets/banner-light.svg?v=3" width="100%">
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/banner-dark.svg?v=4">
+    <img alt="TalonSearch: Fast full-text search, inside your app or as a server" src="docs/assets/banner-light.svg?v=4" width="100%">
   </picture>
 </h1>
 
@@ -56,8 +56,8 @@ products.search("mugs", { filter: { account_id: 7 }, include_docs: true });
 ## Benchmarks
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/scorecard-dark.svg?v=2">
-  <img alt="Four bar charts comparing 12 search engines on the same 200,000 documents: index size on disk, server memory, build time and common-word search latency. TalonSearch is first in all four, with a 33 MiB index, 33 MiB of memory, a 0.24 second build and a 0.008 ms search." src="docs/scorecard-light.svg?v=2" width="100%">
+  <source media="(prefers-color-scheme: dark)" srcset="docs/scorecard-dark.svg?v=3">
+  <img alt="Four bar charts comparing 12 search engines on the same 200,000 documents: index size on disk, server memory, build time and common-word search latency. TalonSearch is first in all four, with a 33 MiB index, 33 MiB of memory, a 0.24 second build and a 0.008 ms search." src="docs/scorecard-light.svg?v=3" width="100%">
 </picture>
 
 At 200,000 documents, TalonSearch in process is fastest on all 10 query types tested. As a server it is about 22 times as fast as the next engine on a common word. The closest is substring search, where SQLite FTS5 takes 0.0033 ms to return any 20 matches and TalonSearch takes 0.0029 ms to rank and count them all.

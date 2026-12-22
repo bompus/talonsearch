@@ -1,26 +1,26 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1280" height="640" viewBox="0 0 1280 640" role="img" aria-labelledby="talonsearch-social-preview-title talonsearch-social-preview-desc" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif">
-  <title id="talonsearch-social-preview-title">TalonSearch: Fast full-text search for TypeScript, PHP, Python, Go and SQLite</title>
-  <desc id="talonsearch-social-preview-desc">TalonSearch banner: Fast full-text search for TypeScript, PHP, Python, Go and SQLite — Zero-Dep SDKs, Embedded · UDS · HTTP, SQLite Extension, Postgres &amp; MySQL CDC. Written in Rust · In your process or over HTTP · MIT.</desc>
+  <title id="talonsearch-social-preview-title">TalonSearch: Fast full-text search, inside your app or as a server</title>
+  <desc id="talonsearch-social-preview-desc">TalonSearch social preview: Fast full-text search, inside your app or as a server — Syncs from Postgres and MySQL, TypeScript, PHP, Python, Go, SQLite extension, HTTP API. Written in Rust · Clients with no dependencies · MIT.</desc>
   <defs>
     <linearGradient id="talonsearch-social-preview-bg" x1="0%" y1="0%" x2="100%" y2="100%">
       <stop offset="0%" stop-color="#070b18"/>
       <stop offset="55%" stop-color="#0a1024"/>
       <stop offset="100%" stop-color="#081220"/>
     </linearGradient>
-    <radialGradient id="talonsearch-social-preview-glow-a" cx="82%" cy="18%" r="48%">
-      <stop offset="0%" stop-color="#14b8a6" stop-opacity="0.16"/>
-      <stop offset="100%" stop-color="#14b8a6" stop-opacity="0"/>
+    <radialGradient id="talonsearch-social-preview-glow-a" cx="86%" cy="14%" r="50%">
+      <stop offset="0%" stop-color="#5eead4" stop-opacity="0.14"/>
+      <stop offset="100%" stop-color="#5eead4" stop-opacity="0"/>
     </radialGradient>
-    <radialGradient id="talonsearch-social-preview-glow-b" cx="16%" cy="86%" r="52%">
-      <stop offset="0%" stop-color="#38bdf8" stop-opacity="0.16"/>
-      <stop offset="100%" stop-color="#38bdf8" stop-opacity="0"/>
+    <radialGradient id="talonsearch-social-preview-glow-b" cx="10%" cy="92%" r="52%">
+      <stop offset="0%" stop-color="#0284c7" stop-opacity="0.18"/>
+      <stop offset="100%" stop-color="#0284c7" stop-opacity="0"/>
     </radialGradient>
     <pattern id="talonsearch-social-preview-grid" width="40" height="40" patternUnits="userSpaceOnUse">
       <path d="M 40 0 L 0 0 0 40" fill="none" stroke="#94a3b8" stroke-opacity="0.06" stroke-width="1"/>
     </pattern>
     <linearGradient id="talonsearch-social-preview-brand" x1="0%" y1="0%" x2="100%" y2="0%">
       <stop offset="0%" stop-color="#5eead4"/>
-      <stop offset="52%" stop-color="#34d399"/>
+      <stop offset="50%" stop-color="#34d399"/>
       <stop offset="100%" stop-color="#38bdf8"/>
     </linearGradient>
     <linearGradient id="talonsearch-social-preview-mark" x1="0%" y1="0%" x2="100%" y2="100%">
@@ -33,26 +33,29 @@
   <rect width="1280" height="640" fill="url(#talonsearch-social-preview-grid)"/>
   <rect width="1280" height="640" fill="url(#talonsearch-social-preview-glow-a)"/>
   <rect width="1280" height="640" fill="url(#talonsearch-social-preview-glow-b)"/>
-  <g transform="translate(96, 100)">
-    <g aria-hidden="true" transform="translate(0, 0)">
-    <g transform="scale(0.84)">
-      <polygon points="0,78 55,6 110,78 55,56" fill="url(#talonsearch-social-preview-mark)"/>
-      <polygon points="18,120 55,68 92,120 55,102" fill="url(#talonsearch-social-preview-mark)" opacity="0.86"/>
+  <g transform="translate(80, 48)">
+    <g aria-hidden="true" transform="scale(1.1333)" fill="url(#talonsearch-social-preview-mark)">
+      <polygon points="0,78 55,6 110,78 55,56"/>
+      <polygon points="18,120 55,68 92,120 55,102" opacity="0.86"/>
     </g>
-    </g>
-    <text x="0" y="216" font-size="104" font-weight="800" letter-spacing="-2.5" fill="url(#talonsearch-social-preview-brand)">TalonSearch</text>
-    <text x="2" y="272" font-size="34" font-weight="400" fill="#cbd5e1">Fast full-text search for TypeScript, PHP, Python, Go and SQLite</text>
-    <g transform="translate(0, 314)">
-      <rect x="0" y="0" width="168" height="42" rx="21" fill="rgba(15, 23, 42, 0.55)" stroke="#94a3b8" stroke-opacity="0.65" stroke-width="1.4"/>
-      <text x="84" y="27" font-size="18" font-weight="600" fill="#e2e8f0" text-anchor="middle">Zero-Dep SDKs</text>
-      <rect x="180" y="0" width="250" height="42" rx="21" fill="rgba(15, 23, 42, 0.55)" stroke="#94a3b8" stroke-opacity="0.65" stroke-width="1.4"/>
-      <text x="305" y="27" font-size="18" font-weight="600" fill="#e2e8f0" text-anchor="middle">Embedded · UDS · HTTP</text>
-      <rect x="442" y="0" width="191" height="42" rx="21" fill="rgba(15, 23, 42, 0.55)" stroke="#94a3b8" stroke-opacity="0.65" stroke-width="1.4"/>
-      <text x="537.5" y="27" font-size="18" font-weight="600" fill="#e2e8f0" text-anchor="middle">SQLite Extension</text>
-      <rect x="645" y="0" width="241" height="42" rx="21" fill="rgba(15, 23, 42, 0.55)" stroke="#94a3b8" stroke-opacity="0.65" stroke-width="1.4"/>
-      <text x="765.5" y="27" font-size="18" font-weight="600" fill="#e2e8f0" text-anchor="middle">Postgres &amp; MySQL CDC</text>
+    <text x="172" y="114" font-size="128" font-weight="800" letter-spacing="-3.08" fill="url(#talonsearch-social-preview-brand)">TalonSearch</text>
+    <text x="2" y="226" font-size="50" font-weight="400" fill="#cbd5e1">Fast full-text search,</text>
+    <text x="2" y="286" font-size="50" font-weight="400" fill="#cbd5e1">inside your app or as a server</text>
+    <g transform="translate(0, 326)">
+      <g transform="translate(0, 0)">
+        <rect x="0" y="0" width="575" height="60" rx="30" fill="#11182c" stroke="#64748b" stroke-opacity="0.65" stroke-width="1.4"/>
+        <text x="287.5" y="39" font-size="30" font-weight="600" fill="#e2e8f0" text-anchor="middle">Syncs from Postgres and MySQL</text>
+        <rect x="589" y="0" width="516" height="60" rx="30" fill="#11182c" stroke="#64748b" stroke-opacity="0.65" stroke-width="1.4"/>
+        <text x="847" y="39" font-size="30" font-weight="600" fill="#e2e8f0" text-anchor="middle">TypeScript, PHP, Python, Go</text>
+      </g>
+      <g transform="translate(0, 74)">
+        <rect x="0" y="0" width="334" height="60" rx="30" fill="#11182c" stroke="#64748b" stroke-opacity="0.65" stroke-width="1.4"/>
+        <text x="167" y="39" font-size="30" font-weight="600" fill="#e2e8f0" text-anchor="middle">SQLite extension</text>
+        <rect x="348" y="0" width="230" height="60" rx="30" fill="#11182c" stroke="#64748b" stroke-opacity="0.65" stroke-width="1.4"/>
+        <text x="463" y="39" font-size="30" font-weight="600" fill="#e2e8f0" text-anchor="middle">HTTP API</text>
+      </g>
     </g>
   </g>
-  <text x="96" y="586" font-size="21" font-weight="400" fill="#94a3b8">Written in Rust · In your process or over HTTP · MIT</text>
-  <text x="1184" y="586" font-size="21" font-weight="700" fill="#e2e8f0" text-anchor="end">github.com/bompus/talonsearch</text>
+  <text x="80" y="588" font-size="22" font-weight="400" fill="#94a3b8">Written in Rust · Clients with no dependencies · MIT</text>
+  <text x="1200" y="588" font-size="22" font-weight="700" fill="#e2e8f0" text-anchor="end">github.com/bompus/talonsearch</text>
 </svg>
