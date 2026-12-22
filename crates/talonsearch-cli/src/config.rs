@@ -285,7 +285,11 @@ pub(crate) fn refuse_foreign(dir: &Path) -> io::Result<()> {
 
 fn changed_settings(built: &IndexSchema, wanted: &IndexSchema) -> Vec<String> {
     let as_map = |s| match serde_json::to_value(s) {
-        Ok(Value::Object(m)) => m,
+        Ok(Value::Object(mut m)) => {
+            // It has no effect.
+            m.remove("min_infix_len");
+            m
+        }
         _ => Map::new(),
     };
     let (a, b) = (as_map(built), as_map(wanted));
@@ -302,6 +306,15 @@ mod tests {
 
     fn parse(s: &str) -> io::Result<Config> {
         Config::parse(s.as_bytes(), Path::new("/srv/app"))
+    }
+
+    #[test]
+    fn only_settings_that_do_something_need_a_rebuild() {
+        let built = IndexSchema { min_infix_len: None, ..IndexSchema::default() };
+        let mut wanted = IndexSchema::default();
+        assert_eq!(changed_settings(&built, &wanted), Vec::<String>::new());
+        wanted.stemmer = talonsearch_core::schema::StemmerMode::None;
+        assert_eq!(changed_settings(&built, &wanted), ["stemmer"]);
     }
 
     #[test]
