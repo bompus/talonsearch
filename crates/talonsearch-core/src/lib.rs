@@ -2828,6 +2828,54 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn finds_the_same_in_memory_and_in_a_segment() {
+        let dir = std::env::temp_dir().join(format!("talon_same_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let eng = TalonEngine::create_empty(&dir, IndexSchema::default()).unwrap();
+        let doc = |id: u64, title: &str, body: &str| DocInput {
+            id,
+            title: title.into(),
+            body: body.into(),
+            ..DocInput::default()
+        };
+        eng.upsert_batch_live(vec![
+            doc(1, "leave", "leaving early"),
+            doc(2, "ΟΔΟΣ", "ΚΑΛΟΣ"),
+            doc(3, "İstanbul", "plain"),
+            doc(4, "οδος", "small"),
+        ])
+        .unwrap();
+        for place in ["memory", "a segment"] {
+            for (query, want) in [
+                // The body's word is no word of the title, though both have one stem.
+                ("@title *leaving*", vec![]),
+                ("@title *leav*", vec![1]),
+                ("*leaving*", vec![1]),
+                // Every form of the last sigma.
+                ("ΟΔΟΣ", vec![2, 4]),
+                ("ΚΑΛΟΣ", vec![2]),
+                ("ΟΔΟΣ*", vec![2, 4]),
+                ("*ΔΟΣ*", vec![2, 4]),
+                ("ΟΔΟΣ~1", vec![2, 4]),
+                ("\"ΟΔΟΣ\"", vec![2, 4]),
+                ("*eav* *ΔΟΣ*", vec![]),
+                ("plain -ΟΔΟΣ", vec![3]),
+                ("leave | ΟΔΟΣ", vec![1, 2, 4]),
+                ("οδος", vec![2, 4]),
+                ("İstanbul", vec![3]),
+            ] {
+                let found = eng.search(&parse_query(query, 10));
+                let mut ids: Vec<u64> = found.hits.iter().map(|h| h.id).collect();
+                ids.sort_unstable();
+                assert_eq!(ids, want, "{query} in {place}");
+            }
+            eng.flush_l0(1).unwrap();
+        }
+        drop(eng);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     /// With title words as most of the words, and as few of them.
     #[test]
     fn substrings_find_the_same_documents_as_reading_every_word() {

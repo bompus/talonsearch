@@ -1,3 +1,4 @@
+use crate::analyzer::lowercase;
 use crate::doc::{FieldMask, QueryKind, SearchRequest, MAX_SEARCH_LIMIT};
 use rustc_hash::FxHashSet;
 
@@ -99,20 +100,14 @@ pub fn parse_query(input: &str, limit: usize) -> SearchRequest {
                     expect_not = true;
                 } else if expect_not {
                     expect_not = false;
-                    let clean: String = tok
-                        .chars()
-                        .filter(|c| c.is_alphanumeric())
-                        .flat_map(char::to_lowercase)
-                        .collect();
+                    let clean: String = tok.chars().filter(|c| c.is_alphanumeric()).collect();
+                    let clean = lowercase(&clean);
                     if !clean.is_empty() {
                         exclude_terms.push(clean);
                     }
                 } else if let Some(ex) = tok.strip_prefix('-') {
-                    let clean: String = ex
-                        .chars()
-                        .filter(|c| c.is_alphanumeric())
-                        .flat_map(char::to_lowercase)
-                        .collect();
+                    let clean: String = ex.chars().filter(|c| c.is_alphanumeric()).collect();
+                    let clean = lowercase(&clean);
                     if !clean.is_empty() {
                         exclude_terms.push(clean);
                     }
@@ -125,7 +120,7 @@ pub fn parse_query(input: &str, limit: usize) -> SearchRequest {
                 let terms: Vec<String> = inner
                     .split(|c: char| !c.is_alphanumeric())
                     .filter(|s| !s.is_empty())
-                    .map(str::to_lowercase)
+                    .map(lowercase)
                     .collect();
                 return make_req(
                     QueryKind::Phrase { terms, slop, highlight_body: false },
@@ -146,7 +141,7 @@ pub fn parse_query(input: &str, limit: usize) -> SearchRequest {
         && rest.ends_with('*')
         && rest.len() >= 2
     {
-        let pfx = rest[..rest.len() - 1].to_lowercase();
+        let pfx = lowercase(&rest[..rest.len() - 1]);
         if !pfx.is_empty() && pfx.chars().all(char::is_alphanumeric) {
             return make_req(
                 QueryKind::Prefix { prefix: pfx, field_mask, highlight_body: false },
@@ -160,7 +155,7 @@ pub fn parse_query(input: &str, limit: usize) -> SearchRequest {
         if let Some(word) = rest.strip_prefix('~') {
             if !word.is_empty() && !word.contains('~') {
                 return make_req(
-                    QueryKind::Fuzzy { term: word.to_lowercase(), max_dist: 1 },
+                    QueryKind::Fuzzy { term: lowercase(word), max_dist: 1 },
                     Vec::new(),
                     false,
                 );
@@ -170,7 +165,7 @@ pub fn parse_query(input: &str, limit: usize) -> SearchRequest {
             if !word.is_empty() {
                 let max_dist = dist_str.parse::<u8>().unwrap_or(1).clamp(1, 2);
                 return make_req(
-                    QueryKind::Fuzzy { term: word.to_lowercase(), max_dist },
+                    QueryKind::Fuzzy { term: lowercase(word), max_dist },
                     Vec::new(),
                     false,
                 );
@@ -202,7 +197,7 @@ pub fn parse_query(input: &str, limit: usize) -> SearchRequest {
             expect_not = false;
             for part in raw_tok.split(|c: char| !c.is_alphanumeric()) {
                 if !part.is_empty() {
-                    exclude_terms.push(part.to_lowercase());
+                    exclude_terms.push(lowercase(part));
                 }
             }
             continue;
@@ -211,7 +206,7 @@ pub fn parse_query(input: &str, limit: usize) -> SearchRequest {
             if !ex.is_empty() {
                 for part in ex.split(|c: char| !c.is_alphanumeric()) {
                     if !part.is_empty() {
-                        exclude_terms.push(part.to_lowercase());
+                        exclude_terms.push(lowercase(part));
                     }
                 }
                 continue;
@@ -220,7 +215,7 @@ pub fn parse_query(input: &str, limit: usize) -> SearchRequest {
         for sub in raw_tok.split('|') {
             for part in sub.split(|c: char| !c.is_alphanumeric()) {
                 if !part.is_empty() {
-                    terms.push(part.to_lowercase());
+                    terms.push(lowercase(part));
                 }
             }
         }
@@ -274,7 +269,7 @@ fn try_parse_infix_query(rest: &str, field_mask: FieldMask) -> Option<(QueryKind
             expect_not = false;
             for part in raw_tok.split(|c: char| !c.is_alphanumeric()) {
                 if !part.is_empty() {
-                    exclude_terms.push(part.to_lowercase());
+                    exclude_terms.push(lowercase(part));
                 }
             }
             continue;
@@ -283,7 +278,7 @@ fn try_parse_infix_query(rest: &str, field_mask: FieldMask) -> Option<(QueryKind
             if !ex.is_empty() {
                 for part in ex.split(|c: char| !c.is_alphanumeric()) {
                     if !part.is_empty() {
-                        exclude_terms.push(part.to_lowercase());
+                        exclude_terms.push(lowercase(part));
                     }
                 }
                 continue;
@@ -298,7 +293,7 @@ fn try_parse_infix_query(rest: &str, field_mask: FieldMask) -> Option<(QueryKind
             if inner.len() < 2 || inner.contains('*') {
                 return None;
             }
-            let low = inner.to_lowercase();
+            let low = lowercase(inner);
             if seen.insert(low.clone()) {
                 needles.push(low);
             }

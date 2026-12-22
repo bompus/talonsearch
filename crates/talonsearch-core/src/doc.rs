@@ -1,3 +1,4 @@
+use crate::analyzer::lowercase;
 use rustc_hash::FxHashSet;
 use serde::{Deserialize, Deserializer, Serialize};
 
@@ -353,7 +354,7 @@ impl SearchRequest {
     pub fn check_size(&self) -> Result<(), String> {
         // Asking for the same substring twice asks for nothing more.
         let different = |needles: &[String]| {
-            needles.iter().map(|n| n.to_lowercase()).collect::<FxHashSet<_>>().len()
+            needles.iter().map(|n| lowercase(n)).collect::<FxHashSet<_>>().len()
         };
         let (words, most, what) = match &self.query {
             QueryKind::Terms { terms, .. } => (terms.len(), MAX_QUERY_WORDS, "words"),
@@ -464,7 +465,7 @@ impl ParsedSearchRequest {
         if !self.exclude_terms.is_empty() {
             let mut seen: FxHashSet<String> = req.exclude_terms.iter().cloned().collect();
             for t in self.exclude_terms {
-                let low = t.trim().to_lowercase();
+                let low = lowercase(t.trim());
                 if !low.is_empty() && seen.insert(low.clone()) {
                     req.exclude_terms.push(low);
                 }

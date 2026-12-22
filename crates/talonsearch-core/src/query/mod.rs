@@ -21,7 +21,7 @@ use self::scorers::{
 };
 use crate::analyzer::{
     highlight_infix_snippet_opts, highlight_phrase_exact_opts, highlight_prefix_snippet_opts,
-    highlight_snippet_at_pos_opts, highlight_snippet_opts, Analyzer, SnippetOpts,
+    highlight_snippet_at_pos_opts, highlight_snippet_opts, lowercase, Analyzer, SnippetOpts,
 };
 use crate::codec::{bm25f_score_from_qtf, idf, pack_bm25f_tf};
 use crate::dict::{TermMeta, TermStringCache};
@@ -381,7 +381,7 @@ fn execute_search_multi_inner(
             let mut flat_stems: Vec<String> = Vec::with_capacity(terms.len());
             let mut has_syn = false;
             for t in terms {
-                let lower = t.to_lowercase();
+                let lower = lowercase(t);
                 if schema.synonyms.is_empty() {
                     let st = analyzer.stem_lower(&lower).into_owned();
                     if !flat_stems.contains(&st) {
@@ -666,7 +666,7 @@ fn execute_search_multi_inner(
         }
 
         QueryKind::Prefix { prefix, field_mask, highlight_body } => {
-            let lower = prefix.to_lowercase();
+            let lower = lowercase(prefix);
             execute_expanded_multi(
                 segments,
                 tombstones,
@@ -692,7 +692,7 @@ fn execute_search_multi_inner(
         }
 
         QueryKind::Infix { needle, field_mask, highlight_body } => {
-            let lower = needle.to_lowercase();
+            let lower = lowercase(needle);
             execute_expanded_multi(
                 segments,
                 tombstones,
@@ -720,11 +720,8 @@ fn execute_search_multi_inner(
         QueryKind::InfixTerms { needles, require_all, field_mask, highlight_body } => {
             // Asking for the same substring twice asks for nothing more.
             let mut seen = FxHashSet::default();
-            let lowered: Vec<String> = needles
-                .iter()
-                .map(|n| n.to_lowercase())
-                .filter(|n| seen.insert(n.clone()))
-                .collect();
+            let lowered: Vec<String> =
+                needles.iter().map(|n| lowercase(n)).filter(|n| seen.insert(n.clone())).collect();
             if !lowered.is_empty() && (!*require_all || lowered.iter().all(|n| n.len() >= 2)) {
                 if !*require_all || lowered.len() == 1 {
                     execute_expanded_multi(
@@ -786,7 +783,7 @@ fn execute_search_multi_inner(
         }
 
         QueryKind::Fuzzy { term, max_dist } => {
-            let lower = term.to_lowercase();
+            let lower = lowercase(term);
             execute_expanded_multi(
                 segments,
                 tombstones,
@@ -1385,7 +1382,7 @@ fn execute_single_term_fast(
     let lower = if raw_term.bytes().all(|b| !b.is_ascii_uppercase() && b < 0x80) {
         Cow::Borrowed(raw_term)
     } else {
-        Cow::Owned(raw_term.to_lowercase())
+        Cow::Owned(lowercase(raw_term))
     };
     let (hits, total_hits) = if let Some((tid, meta)) =
         analyzer.with_stem_lower(&lower, |stem| seg.dict.lookup_term(stem))

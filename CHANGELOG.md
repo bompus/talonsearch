@@ -41,6 +41,8 @@ All notable changes to TalonSearch are documented in this file.
 
 ### Fixed
 
+- Greek words that end in sigma are found in any form: `ΟΔΟΣ` and `οδος` are one word. Searching for the capitals found nothing before. Build indexes with Greek text again to apply this to documents already in them.
+- A search for part of a word in `@title` or `@code` alone could match a word that is only in the body, when both share a word form and the document was saved to disk.
 - Searches for part of a word missed some documents that were saved to disk: titles and codes with letters outside ASCII, such as `Zürich`, words over 256 bytes, and two-letter searches in titles and codes on an index with `min_infix_len: 3`.
 - A snippet could miss a phrase that starts with a repeated word, such as `"red red blue"` in "red red red blue".
 - Replacing or deleting a document many times in a row lowered the scores of its words, and could change the order of results, until the changes moved from memory to disk.

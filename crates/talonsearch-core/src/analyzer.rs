@@ -83,6 +83,15 @@ fn snowball_algorithm(mode: StemmerMode) -> Option<Algorithm> {
     }
 }
 
+/// The form of a word that is indexed and searched. The two small forms of the Greek sigma become
+/// one, because which of them a capital stands for depends on its place in the word.
+pub fn lowercase(text: &str) -> String {
+    if text.is_ascii() {
+        return text.to_ascii_lowercase();
+    }
+    text.chars().flat_map(char::to_lowercase).map(|c| if c == 'ς' { 'σ' } else { c }).collect()
+}
+
 /// Zero-allocation handle to the thread-local stemmer (or no-op in `StemmerMode::None`).
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Analyzer {
@@ -176,8 +185,7 @@ impl Analyzer {
 
     #[inline]
     pub fn stem_owned(&self, raw: &str) -> String {
-        let lower = if raw.is_ascii() { raw.to_ascii_lowercase() } else { raw.to_lowercase() };
-        self.stem_lower(&lower).into_owned()
+        self.stem_lower(&lowercase(raw)).into_owned()
     }
 
     /// Zero-allocation single-pass ASCII fast-path tokenizer yielding lowercased surface tokens
@@ -246,18 +254,11 @@ impl Analyzer {
     where
         F: FnMut(&str, u32),
     {
-        let mut lower = String::new();
         for tok in tail.split(|c: char| !c.is_alphanumeric()) {
             if tok.is_empty() {
                 continue;
             }
-            lower.clear();
-            for ch in tok.chars() {
-                for lc in ch.to_lowercase() {
-                    lower.push(lc);
-                }
-            }
-            cb(&lower, pos);
+            cb(&lowercase(tok), pos);
             pos += 1;
         }
     }
@@ -695,7 +696,7 @@ pub fn highlight_snippet_opts(
             let lower = unsafe { std::str::from_utf8_unchecked(&buf[..bytes.len()]) };
             analyzer.with_stem_lower(lower, &mut check_stem)
         } else {
-            let lower = tok_slice.to_lowercase();
+            let lower = lowercase(tok_slice);
             analyzer.with_stem_lower(&lower, &mut check_stem)
         };
         if let Some(m) = hit {
@@ -745,7 +746,7 @@ pub fn highlight_prefix_snippet_opts(
             let lower = unsafe { std::str::from_utf8_unchecked(&buf[..bytes.len()]) };
             lower.starts_with(prefix_lower)
         } else {
-            tok_slice.to_lowercase().starts_with(prefix_lower)
+            lowercase(tok_slice).starts_with(prefix_lower)
         };
         if matched {
             matches.push((s, i, 0));
@@ -784,7 +785,7 @@ pub fn highlight_infix_snippet_opts(
             let lower = unsafe { std::str::from_utf8_unchecked(&buf[..bytes.len()]) };
             needles_lower.iter().position(|n| !n.is_empty() && lower.contains(n.as_str()))
         } else {
-            let lower = tok_slice.to_lowercase();
+            let lower = lowercase(tok_slice);
             needles_lower.iter().position(|n| !n.is_empty() && lower.contains(n.as_str()))
         };
         if let Some(ni) = matched_idx {
@@ -841,7 +842,7 @@ pub fn highlight_phrase_exact_opts(
             let lower = unsafe { std::str::from_utf8_unchecked(&buf[..bytes.len()]) };
             analyzer.with_stem_lower(lower, &mut check_stem)
         } else {
-            let lower = tok_slice.to_lowercase();
+            let lower = lowercase(tok_slice);
             analyzer.with_stem_lower(&lower, &mut check_stem)
         };
         if let Some(m) = hit {
