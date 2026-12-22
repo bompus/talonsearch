@@ -63,6 +63,40 @@ pub struct ParsedDbUrl {
     pub ssl_root_cert: Option<PathBuf>,
 }
 
+impl ParsedDbUrl {
+    /// Overwrites each connection option the URL names and leaves the rest. Returns the database,
+    /// which one connector requires and the other does not.
+    pub fn apply_to(
+        self,
+        host: &mut String,
+        port: &mut u16,
+        user: &mut String,
+        password: &mut Option<String>,
+        ssl_mode: &mut SslMode,
+        ssl_root_cert: &mut Option<PathBuf>,
+    ) -> Option<String> {
+        if let Some(h) = self.host {
+            *host = h;
+        }
+        if let Some(p) = self.port {
+            *port = p;
+        }
+        if let Some(u) = self.user {
+            *user = u;
+        }
+        if self.password.is_some() {
+            *password = self.password;
+        }
+        if let Some(mode) = self.ssl_mode {
+            *ssl_mode = mode;
+        }
+        if self.ssl_root_cert.is_some() {
+            *ssl_root_cert = self.ssl_root_cert;
+        }
+        self.database
+    }
+}
+
 /// Decodes `%XX` percent-encoded sequences in a URL component.
 pub fn percent_decode(s: &str) -> String {
     let bytes = s.as_bytes();

@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use talonsearch_cdc_common::{default_cdc_threads, open_mapped_engines, parse_bool_flag};
 use talonsearch_core::schema::IndexSchema;
 use talonsearch_mysql_cdc::wire::{
-    parse_mysql_url, run_replication_stream, MysqlReplConfig, ParsedMysqlUrl, SslMode,
+    parse_mysql_url, run_replication_stream, MysqlReplConfig, SslMode,
 };
 use talonsearch_mysql_cdc::{MysqlCdcProcessor, TableMapping};
 
@@ -47,40 +47,6 @@ fn print_usage() {
     );
 }
 
-#[expect(clippy::too_many_arguments, reason = "applies parsed URL fields to connection options")]
-fn apply_mysql_url(
-    u: ParsedMysqlUrl,
-    host: &mut String,
-    port: &mut u16,
-    user: &mut String,
-    password: &mut Option<String>,
-    database: &mut Option<String>,
-    ssl_mode: &mut SslMode,
-    ssl_root_cert: &mut Option<PathBuf>,
-) {
-    if let Some(h) = u.host {
-        *host = h;
-    }
-    if let Some(p) = u.port {
-        *port = p;
-    }
-    if let Some(usr) = u.user {
-        *user = usr;
-    }
-    if let Some(pw) = u.password {
-        *password = Some(pw);
-    }
-    if let Some(db) = u.database {
-        *database = Some(db);
-    }
-    if let Some(sm) = u.ssl_mode {
-        *ssl_mode = sm;
-    }
-    if let Some(rc) = u.ssl_root_cert {
-        *ssl_root_cert = Some(rc);
-    }
-}
-
 fn main() -> std::io::Result<()> {
     let args: Vec<String> = env::args().collect();
 
@@ -112,16 +78,16 @@ fn main() -> std::io::Result<()> {
 
     if let Ok(db_url) = env::var("MYSQL_URL") {
         if !db_url.is_empty() {
-            apply_mysql_url(
-                parse_mysql_url(&db_url)?,
+            if let Some(db) = parse_mysql_url(&db_url)?.apply_to(
                 &mut host,
                 &mut port,
                 &mut user,
                 &mut password,
-                &mut database,
                 &mut ssl_mode,
                 &mut ssl_root_cert,
-            );
+            ) {
+                database = Some(db);
+            }
         }
     }
     if let Ok(v) = env::var("MYSQL_HOST") {
@@ -194,16 +160,18 @@ fn main() -> std::io::Result<()> {
         };
 
         match flag {
-            "--url" => apply_mysql_url(
-                parse_mysql_url(&take_val("--url"))?,
-                &mut host,
-                &mut port,
-                &mut user,
-                &mut password,
-                &mut database,
-                &mut ssl_mode,
-                &mut ssl_root_cert,
-            ),
+            "--url" => {
+                if let Some(db) = parse_mysql_url(&take_val("--url"))?.apply_to(
+                    &mut host,
+                    &mut port,
+                    &mut user,
+                    &mut password,
+                    &mut ssl_mode,
+                    &mut ssl_root_cert,
+                ) {
+                    database = Some(db);
+                }
+            }
             "--host" => host = take_val("--host"),
             "--port" => {
                 let v = take_val("--port");

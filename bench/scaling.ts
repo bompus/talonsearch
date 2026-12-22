@@ -11,6 +11,7 @@ import path from "node:path";
 import { TalonHttpClient } from "../packages/talonsearch/src/http.ts";
 import { TalonNativeIndex } from "../packages/talonsearch/src/native-bun.ts";
 import { generateProtocolV2Corpus } from "./corpus.ts";
+import { dirSizeBytes, ensureReleaseNative, measureAsyncP50, measureP50 } from "./measure.ts";
 
 const REPO_ROOT = path.resolve(import.meta.dir, "..");
 const DAEMON_BIN = path.join(REPO_ROOT, "target/release/talonsearchd");
@@ -25,25 +26,6 @@ const TIERS = [
   { docs: 10_000_000, label: "10M docs" },
 ] as const;
 
-function ensureReleaseNative(): void {
-  const res = spawnSync("bun", ["scripts/ensure-native.mjs", "--release"], {
-    cwd: REPO_ROOT,
-    stdio: "inherit",
-  });
-  if (res.status !== 0) {
-    throw new Error("failed to build release native binaries");
-  }
-}
-
-function dirSizeBytes(dir: string): number {
-  let total = 0;
-  for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
-    const fp = path.join(dir, e.name);
-    total += e.isDirectory() ? dirSizeBytes(fp) : fs.statSync(fp).size;
-  }
-  return total;
-}
-
 function readRssMB(pid: number): number {
   try {
     const status = fs.readFileSync(`/proc/${pid}/status`, "utf8");
@@ -54,37 +36,11 @@ function readRssMB(pid: number): number {
   }
 }
 
-function measureP50Us(fn: () => void, warmups = 150, runs = 300): number {
-  for (let i = 0; i < warmups; i++) {
-    fn();
-  }
-  const times: number[] = [];
-  for (let i = 0; i < runs; i++) {
-    const t0 = performance.now();
-    fn();
-    times.push((performance.now() - t0) * 1000);
-  }
-  times.sort((a, b) => a - b);
-  return Number((times[Math.floor(times.length / 2)] ?? 0).toFixed(1));
-}
+const measureP50Us = (fn: () => void, warmups = 150, runs = 300) =>
+  Number((measureP50(fn, warmups, runs) * 1000).toFixed(1));
 
-async function measureAsyncP50Us(
-  fn: () => Promise<unknown>,
-  warmups = 30,
-  runs = 150,
-): Promise<number> {
-  for (let i = 0; i < warmups; i++) {
-    await fn();
-  }
-  const times: number[] = [];
-  for (let i = 0; i < runs; i++) {
-    const t0 = performance.now();
-    await fn();
-    times.push((performance.now() - t0) * 1000);
-  }
-  times.sort((a, b) => a - b);
-  return Number((times[Math.floor(times.length / 2)] ?? 0).toFixed(1));
-}
+const measureAsyncP50Us = async (fn: () => Promise<unknown>, warmups = 30, runs = 150) =>
+  Number(((await measureAsyncP50(fn, warmups, runs)) * 1000).toFixed(1));
 
 const BUILDS = 3;
 const ROUNDS = 5;

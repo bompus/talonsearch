@@ -9,6 +9,7 @@ import path from "node:path";
 import { TalonHttpClient } from "../packages/talonsearch/src/http.ts";
 import { TalonNativeIndex } from "../packages/talonsearch/src/native-bun.ts";
 import { generateProtocolV2Corpus } from "./corpus.ts";
+import { dirSizeBytes, ensureReleaseNative, measureAsyncP50, measureP50 } from "./measure.ts";
 
 const REPO_ROOT = path.resolve(import.meta.dir, "..");
 const DAEMON_BIN = path.join(REPO_ROOT, "target/release/talonsearchd");
@@ -18,56 +19,11 @@ const numDocs = docsArgIdx >= 0 ? Number(process.argv[docsArgIdx + 1]) : 50_000;
 const writeLatest = process.argv.includes("--write-latest") || numDocs >= 200_000;
 const threads = Math.max(1, Math.min(12, Math.floor(os.cpus().length / 2)));
 
-function ensureReleaseNative(): void {
-  const res = spawnSync("bun", ["scripts/ensure-native.mjs", "--release"], {
-    cwd: REPO_ROOT,
-    stdio: "inherit",
-  });
-  if (res.status !== 0) {
-    throw new Error("failed to ensure release native binaries before benchmarking");
-  }
-}
+const measureP50Ms = (fn: () => void, warmups = 200, runs = 400) =>
+  Number(measureP50(fn, warmups, runs).toFixed(4));
 
-function dirSizeBytes(dir: string): number {
-  let total = 0;
-  for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
-    const fp = path.join(dir, e.name);
-    total += e.isDirectory() ? dirSizeBytes(fp) : fs.statSync(fp).size;
-  }
-  return total;
-}
-
-function measureP50Ms(fn: () => void, warmups = 200, runs = 400): number {
-  for (let i = 0; i < warmups; i++) {
-    fn();
-  }
-  const times: number[] = [];
-  for (let i = 0; i < runs; i++) {
-    const t0 = performance.now();
-    fn();
-    times.push(performance.now() - t0);
-  }
-  times.sort((a, b) => a - b);
-  return Number((times[Math.floor(times.length / 2)] ?? 0).toFixed(4));
-}
-
-async function measureAsyncP50Ms(
-  fn: () => Promise<unknown>,
-  warmups = 40,
-  runs = 200,
-): Promise<number> {
-  for (let i = 0; i < warmups; i++) {
-    await fn();
-  }
-  const times: number[] = [];
-  for (let i = 0; i < runs; i++) {
-    const t0 = performance.now();
-    await fn();
-    times.push(performance.now() - t0);
-  }
-  times.sort((a, b) => a - b);
-  return Number((times[Math.floor(times.length / 2)] ?? 0).toFixed(4));
-}
+const measureAsyncP50Ms = async (fn: () => Promise<unknown>, warmups = 40, runs = 200) =>
+  Number((await measureAsyncP50(fn, warmups, runs)).toFixed(4));
 
 // Processors that mix fast and slow cores run the same search at two speeds, depending on where the
 // kernel puts this thread. Keeps this thread, and the server it starts, on the fast ones. Threads
