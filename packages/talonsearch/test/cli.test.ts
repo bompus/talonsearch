@@ -68,19 +68,24 @@ function run(cwd: string, args: string[], env: Record<string, string> = {}) {
   };
 }
 
+/** Counts up from a random start, so that no port is given twice in a run. */
+let lastPort = 20_000 + Math.floor(Math.random() * 11_000);
+
 /** Below the ports that systems hand out by themselves, so that nothing takes one while its server
  * restarts. */
 async function freePort(): Promise<number> {
-  for (;;) {
-    const port = 20_000 + Math.floor(Math.random() * 12_000);
-    const free = await new Promise<boolean>((resolve) => {
-      const s = net.createServer().once("error", () => resolve(false));
-      s.listen(port, "127.0.0.1", () => s.close(() => resolve(true)));
+  const port = ++lastPort;
+  const free = await new Promise<boolean>((resolve, reject) => {
+    const s = net.createServer().once("error", (e: NodeJS.ErrnoException) => {
+      if (e.code === "EADDRINUSE") {
+        resolve(false);
+      } else {
+        reject(e);
+      }
     });
-    if (free) {
-      return port;
-    }
-  }
+    s.listen(port, "127.0.0.1", () => s.close(() => resolve(true)));
+  });
+  return free ? port : freePort();
 }
 
 async function until<T>(
