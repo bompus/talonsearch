@@ -1313,3 +1313,30 @@ fn a_hit_is_the_version_that_matched_the_filter() {
         st.store(true, std::sync::atomic::Ordering::Relaxed);
     });
 }
+
+#[test]
+fn building_over_an_existing_index_leaves_it_as_it_was() {
+    let dir = TempDir::new("occupied");
+    let index = dir.0.join("index");
+    let eng = TalonEngine::open_or_create(&index, IndexSchema::default()).unwrap();
+    eng.upsert(vec![doc(1, 1, "flushed")]).unwrap();
+    eng.flush_l0(1).unwrap();
+    eng.upsert(vec![doc(2, 1, "only in the log")]).unwrap();
+    drop(eng);
+    let good = dir.0.join("good.jsonl");
+    std::fs::write(&good, "{\"id\":9,\"title\":\"new\"}\n").unwrap();
+    for input in [good, dir.0.join("missing.jsonl")] {
+        for schema in [IndexSchema::default(), products()] {
+            let e = TalonEngine::build_and_open_with_schema(&input, &index, schema, 1).unwrap_err();
+            assert_eq!(e.kind(), std::io::ErrorKind::AlreadyExists, "{e}");
+        }
+    }
+    let docs = [doc(9, 1, "new")];
+    assert!(
+        TalonEngine::build_from_docs_with_schema(&docs, &index, IndexSchema::default(), 1).is_err()
+    );
+    let eng = TalonEngine::open(&index).unwrap();
+    assert_eq!(eng.get_doc(1).unwrap().title, "flushed");
+    assert_eq!(eng.get_doc(2).unwrap().title, "only in the log");
+    assert!(eng.get_doc(9).is_none());
+}

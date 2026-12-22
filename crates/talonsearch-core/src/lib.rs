@@ -364,19 +364,31 @@ impl TalonEngine {
         Self::open_with_held_lock(root_dir, Some(writer_flock))
     }
 
+    /// Refuses a directory that holds an index, and clears what an unfinished build left. The
+    /// caller holds the writer lock.
+    fn prepare_new(root_dir: &Path) -> std::io::Result<()> {
+        if root_dir.join("manifest.json").exists() {
+            return Err(std::io::Error::new(
+                ErrorKind::AlreadyExists,
+                format!(
+                    "index already exists at '{}'; delete it first, or use another directory",
+                    root_dir.display()
+                ),
+            ));
+        }
+        match fs::remove_file(root_dir.join("l0.wal")) {
+            Err(e) if e.kind() != ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        }
+    }
+
     /// Create a brand-new empty index with the given schema. Fails with `AlreadyExists` if an
     /// index manifest already exists at `root_dir` (use `open_or_create` for idempotent open).
     pub fn create_empty(root_dir: &Path, schema: IndexSchema) -> std::io::Result<Self> {
         schema.validate().map_err(invalid_input)?;
         fs::create_dir_all(root_dir)?;
         let writer_flock = EngineCore::acquire_writer_lock(root_dir)?;
-        if root_dir.join("manifest.json").exists() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::AlreadyExists,
-                format!("index already exists at '{}'", root_dir.display()),
-            ));
-        }
-        let _ = fs::remove_file(root_dir.join("l0.wal"));
+        Self::prepare_new(root_dir)?;
         build_empty_segment(&root_dir.join("seg_1"), &schema)?;
         Self::bootstrap_and_open(root_dir, schema, vec!["seg_1".to_owned()], writer_flock)
     }
@@ -398,6 +410,8 @@ impl TalonEngine {
         }
     }
 
+    /// Builds a new index from a file of NDJSON documents. Fails with `AlreadyExists`, and changes
+    /// nothing, if `root_dir` already holds an index.
     pub fn build_and_open_with_schema(
         jsonl_path: &Path,
         root_dir: &Path,
@@ -407,7 +421,7 @@ impl TalonEngine {
         schema.validate().map_err(invalid_input)?;
         fs::create_dir_all(root_dir)?;
         let writer_flock = EngineCore::acquire_writer_lock(root_dir)?;
-        let _ = fs::remove_file(root_dir.join("l0.wal"));
+        Self::prepare_new(root_dir)?;
         if !schema.is_plain() {
             build_empty_segment(&root_dir.join("seg_1"), &schema)?;
             let eng =
@@ -475,6 +489,8 @@ impl TalonEngine {
         Ok((eng, meta))
     }
 
+    /// Builds a new index from `docs`. Fails with `AlreadyExists`, and changes nothing, if `root_dir`
+    /// already holds an index.
     pub fn build_from_docs_with_schema(
         docs: &[DocInput],
         root_dir: &Path,
@@ -484,7 +500,7 @@ impl TalonEngine {
         schema.validate().map_err(invalid_input)?;
         fs::create_dir_all(root_dir)?;
         let writer_flock = EngineCore::acquire_writer_lock(root_dir)?;
-        let _ = fs::remove_file(root_dir.join("l0.wal"));
+        Self::prepare_new(root_dir)?;
         let meta = build_segment_from_docs(docs, &root_dir.join("seg_1"), &schema, num_threads)?;
         let eng =
             Self::bootstrap_and_open(root_dir, schema, vec!["seg_1".to_owned()], writer_flock)?;
