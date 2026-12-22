@@ -789,6 +789,49 @@ pub(super) fn search_l1_terms_general(
     (out, total)
 }
 
+/// The score of a cursor's current doc for one word of a group, or `None` when the word is not in
+/// the wanted field.
+#[expect(clippy::inline_always, reason = "a call here made required substrings 20% slower")]
+#[inline(always)]
+fn group_word_score(
+    seg: &MmapSegment,
+    bp: BitPacker4x,
+    cursor: &mut PostingCursor<'_>,
+    (pos_cache, pos_vec): (&mut DecodedPosBlock, &mut Vec<u32>),
+    field_mask: FieldMask,
+    fw: Option<FieldWeights>,
+) -> Option<f32> {
+    let qtf = cursor.current_packed_tf(bp);
+    let quick_ok = match field_mask {
+        FieldMask::All | FieldMask::Body => true,
+        FieldMask::TitleAndCode | FieldMask::Code => (qtf & 1) != 0,
+        FieldMask::Title => (qtf & 2) != 0,
+    };
+    if !quick_ok || ((qtf & 1) == 0 && fw.is_some_and(|fw| fw.body <= 0.0)) {
+        return None;
+    }
+    if fw.is_none() && !matches!(field_mask, FieldMask::Code | FieldMask::Body) {
+        return Some(bm25f_score_from_qtf(cursor.term_idf, qtf));
+    }
+    cursor.current_positions(bp, &seg.positions_mmap, pos_cache, pos_vec);
+    let (tf_t, tf_c, tf_b) = count_field_tfs(pos_vec);
+    let mask_ok = match field_mask {
+        FieldMask::All => true,
+        FieldMask::TitleAndCode => tf_t > 0 || tf_c > 0,
+        FieldMask::Title => tf_t > 0,
+        FieldMask::Code => tf_c > 0,
+        FieldMask::Body => tf_b > 0,
+    };
+    if !mask_ok {
+        return None;
+    }
+    let Some(fw) = fw else {
+        return Some(bm25f_score_from_qtf(cursor.term_idf, qtf));
+    };
+    let s = bm25f_weighted_score(cursor.term_idf, tf_t, tf_c, tf_b, fw);
+    (s > 0.0).then_some(s)
+}
+
 /// Strict AND across pre-resolved `ScoredMeta` OR-groups (used by both synonym-AND and multi-term
 /// infix-AND): every group must match at least one of its terms, taking `max(score)` within each
 /// group and summing across groups. Works a [`ScoreWindow`] at a time, rarest group first, so the other
@@ -811,9 +854,6 @@ pub(super) fn search_l1_groups_and(
         return (Vec::new(), 0);
     }
     let fw_sanitized = field_weights.map(FieldWeights::sanitized);
-    let body_weight_zero = fw_sanitized.is_some_and(|fw| fw.body <= 0.0);
-    let need_pos =
-        fw_sanitized.is_some() || matches!(field_mask, FieldMask::Code | FieldMask::Body);
     let has_tombstones = !tombstones.is_empty();
     let bounds = filter_doc_bounds(filter_bm, filter_range);
     let hi_bound = bounds.map_or(u32::MAX, |(_, hi)| hi);
@@ -824,38 +864,6 @@ pub(super) fn search_l1_groups_and(
     order.sort_by_key(|&g| groups[g].iter().map(|m| u64::from(m.meta.df)).sum::<u64>());
     let expected = groups[order[0]].iter().map(|m| u64::from(m.meta.df)).sum();
     let open = |&sm| (PostingCursor::new(&seg.postings_mmap, sm), DecodedPosBlock::default());
-
-    let mut score_current = |cursor: &mut PostingCursor<'_>, pos_cache: &mut DecodedPosBlock| {
-        let qtf = cursor.current_packed_tf(bp);
-        let quick_ok = match field_mask {
-            FieldMask::All | FieldMask::Body => true,
-            FieldMask::TitleAndCode | FieldMask::Code => (qtf & 1) != 0,
-            FieldMask::Title => (qtf & 2) != 0,
-        };
-        if !quick_ok || ((qtf & 1) == 0 && body_weight_zero) {
-            return None;
-        }
-        if !need_pos {
-            return Some(bm25f_score_from_qtf(cursor.term_idf, qtf));
-        }
-        cursor.current_positions(bp, &seg.positions_mmap, pos_cache, &mut pos_vec);
-        let (tf_t, tf_c, tf_b) = count_field_tfs(&pos_vec);
-        let mask_ok = match field_mask {
-            FieldMask::All => true,
-            FieldMask::TitleAndCode => tf_t > 0 || tf_c > 0,
-            FieldMask::Title => tf_t > 0,
-            FieldMask::Code => tf_c > 0,
-            FieldMask::Body => tf_b > 0,
-        };
-        if !mask_ok {
-            return None;
-        }
-        let Some(fw) = fw_sanitized else {
-            return Some(bm25f_score_from_qtf(cursor.term_idf, qtf));
-        };
-        let s = bm25f_weighted_score(cursor.term_idf, tf_t, tf_c, tf_b, fw);
-        (s > 0.0).then_some(s)
-    };
 
     let mut heap: BinaryHeap<ScoredDoc> = BinaryHeap::with_capacity(limit + 1);
     let mut threshold = 0.0f32;
@@ -892,7 +900,14 @@ pub(super) fn search_l1_groups_and(
                         kept[d as usize / 64] & (1 << (d % 64)) != 0
                     };
                     if candidate {
-                        if let Some(sc) = score_current(&mut c, &mut pos_cache) {
+                        if let Some(sc) = group_word_score(
+                            seg,
+                            bp,
+                            &mut c,
+                            (&mut pos_cache, &mut pos_vec),
+                            field_mask,
+                            fw_sanitized,
+                        ) {
                             let best = group.slot(d);
                             *best = best.max(sc);
                         }
@@ -942,7 +957,14 @@ pub(super) fn search_l1_groups_and(
                         kept.has(slot)
                     };
                     if candidate {
-                        if let Some(sc) = score_current(c, pos_cache) {
+                        if let Some(sc) = group_word_score(
+                            seg,
+                            bp,
+                            c,
+                            (pos_cache, &mut pos_vec),
+                            field_mask,
+                            fw_sanitized,
+                        ) {
                             window.raise(slot, sc);
                         }
                         d = c.next_doc(bp);
@@ -2716,23 +2738,26 @@ pub(super) fn search_or_exact(
     let mut threshold = 0.0f32;
     let mut total_hits = 0u64;
     let mut facet_acc = facet_bm_out.is_some().then(|| DocCollector::new(seg, expected));
-    // Calls `hit(doc, score, packed frequency)` for the matches of one list up to doc `last`.
-    let scan = |c: &mut PostingCursor<'_>, last: u32, hit: &mut dyn FnMut(u32, f32, u32)| {
-        let mut d = c.current_doc();
-        while !c.exhausted && d <= last {
-            if doc_passes_filter(d, filter_bm, filter_range, has_tombstones, tombstones) {
-                let qtf = c.current_packed_tf(bp);
-                if field_mask == FieldMask::All || (qtf & 1) != 0 {
-                    hit(d, bm25f_score_from_qtf(c.term_idf, qtf), qtf);
+    // Calls `$hit(doc, score, packed frequency)` for the matches of one list up to doc `$last`.
+    macro_rules! scan {
+        ($cursor:expr, $last:expr, $hit:expr) => {
+            let c = $cursor;
+            let mut d = c.current_doc();
+            while !c.exhausted && d <= $last {
+                if doc_passes_filter(d, filter_bm, filter_range, has_tombstones, tombstones) {
+                    let qtf = c.current_packed_tf(bp);
+                    if field_mask == FieldMask::All || (qtf & 1) != 0 {
+                        $hit(d, bm25f_score_from_qtf(c.term_idf, qtf), qtf);
+                    }
                 }
+                d = c.next_doc(bp);
             }
-            d = c.next_doc(bp);
-        }
-    };
+        };
+    }
 
     if let Some(mut all) = SegmentScores::if_smaller(seg, total_terms, 0) {
         for sm in metas {
-            scan(&mut open(sm), hi_bound, &mut |d, score, _| *all.slot(d) += score);
+            scan!(&mut open(sm), hi_bound, |d, score, _| *all.slot(d) += score);
         }
         all.drain(|d, score| {
             total_hits += 1;
@@ -2757,7 +2782,7 @@ pub(super) fn search_or_exact(
     {
         let last = hi_bound.min(base + WINDOW_LAST);
         for c in &mut cursors {
-            scan(c, last, &mut |d, score, qtf| window.add((d - base) as usize, score, qtf));
+            scan!(c, last, |d: u32, score, qtf| window.add((d - base) as usize, score, qtf));
         }
         window.drain(|slot, score, matched, _| {
             total_hits += 1;

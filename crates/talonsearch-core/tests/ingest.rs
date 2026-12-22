@@ -1185,3 +1185,67 @@ fn a_higher_count_never_scores_less() {
         }
     }
 }
+
+/// Substrings that match hundreds of words, each in a few docs, are read one list at a time. Scores
+/// must be what the words score on their own: added up for one substring, and the best word of each
+/// for several.
+#[test]
+fn wide_substrings_score_as_their_words_do() {
+    use std::collections::BTreeMap;
+    use talonsearch_core::{doc::FieldWeights, parser::parse_query, SortBy};
+    let dir = TempDir::new("wide");
+    let eng = TalonEngine::open_or_create(&dir.0, IndexSchema::default()).unwrap();
+    let docs = (0..600u64).map(|i| {
+        let title = if i % 3 == 0 { format!("ab{i}q") } else { "x".to_owned() };
+        let body = format!("ab{}q ab{i}q cd{}w cd{}w", i % 200, i % 150, (i * 7) % 500);
+        row(i + 1, (i % 4) as u32 + 1, &title, if i % 5 == 0 { "cd9w" } else { "" }, &body)
+    });
+    eng.upsert(docs.collect()).unwrap();
+    eng.flush_l0(2).unwrap();
+    eng.delete_batch_live(&[5, 6, 7, 300]).unwrap();
+    for tenant in [None, Some(2)] {
+        for field in ["", "@title ", "@body ", "@(title,code) "] {
+            for weights in [None, Some(FieldWeights { title: 2.0, code: 3.0, body: 1.0 })] {
+                let run = |q: &str, sort_by: SortBy| {
+                    let mut req = parse_query(&format!("{field}{q}"), 1);
+                    (req.limit, req.need_exact_total, req.need_facets) = (1_000, true, true);
+                    (req.filter.tenant_id, req.field_weights, req.sort_by) =
+                        (tenant, weights, sort_by);
+                    let found = eng.search_unclamped(&req);
+                    let in_tenants: u64 = found.facets.unwrap().tenants.iter().map(|t| t.1).sum();
+                    assert_eq!(found.total_hits as usize, found.hits.len(), "{field}{q}");
+                    assert_eq!(found.total_hits, in_tenants, "{field}{q}");
+                    found.hits.into_iter().map(|h| (h.id, h.score)).collect::<BTreeMap<_, _>>()
+                };
+                let (mut sums, mut best) = (BTreeMap::new(), [BTreeMap::new(), BTreeMap::new()]);
+                for i in 0..600 {
+                    for (g, word) in [format!("ab{i}q"), format!("cd{i}w")].iter().enumerate() {
+                        for (id, score) in run(word, SortBy::Relevance) {
+                            if g == 0 {
+                                *sums.entry(id).or_insert(0.0f32) += score;
+                            }
+                            let top = best[g].entry(id).or_insert(0.0f32);
+                            *top = top.max(score);
+                        }
+                    }
+                }
+                let both: BTreeMap<u64, f32> = best[0]
+                    .iter()
+                    .filter_map(|(id, a)| Some((*id, a + best[1].get(id)?)))
+                    .collect();
+                for (q, want) in [("*ab*", &sums), ("*ab* AND *cd*", &both)] {
+                    let got = run(q, SortBy::Relevance);
+                    assert!(got.keys().eq(want.keys()), "{tenant:?} {field}{q}");
+                    for (id, score) in got {
+                        // One word alone still counts deleted docs in its weight, so not to the last digit.
+                        assert!(
+                            (score - want[&id]).abs() < score * 0.02,
+                            "{field}{q} {id}: {score}"
+                        );
+                    }
+                    assert!(run(q, SortBy::YearDesc).keys().eq(want.keys()), "{field}{q} sorted");
+                }
+            }
+        }
+    }
+}

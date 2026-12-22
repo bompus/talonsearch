@@ -30,6 +30,7 @@ All notable changes to TalonSearch are documented in this file.
 
 ### Fixed
 
+- **Memory use of wide substring searches.** A short query of substrings that match very many different words could take gigabytes. It now takes a few bytes per document, and is faster.
 - Documents with equal scores come back in the same order every time.
 - Documents added in small batches missed the bonus for close words in searches with field weights or limited to one field, and equal scores among them could repeat across pages.
 - In indexes of more than 8 million documents, a word that every document has scored zero, so weighted searches for it found nothing.
