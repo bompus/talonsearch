@@ -1,4 +1,5 @@
 use crate::doc::{FieldMask, QueryKind, SearchRequest, MAX_SEARCH_LIMIT};
+use rustc_hash::FxHashSet;
 
 fn parse_field_spec(spec: &str) -> FieldMask {
     let mut has_title = false;
@@ -250,6 +251,7 @@ fn try_parse_infix_query(rest: &str, field_mask: FieldMask) -> Option<(QueryKind
         return None;
     }
     let mut needles: Vec<String> = Vec::new();
+    let mut seen = FxHashSet::default();
     let mut exclude_terms: Vec<String> = Vec::new();
     let mut saw_or = false;
     let mut expect_not = false;
@@ -297,7 +299,7 @@ fn try_parse_infix_query(rest: &str, field_mask: FieldMask) -> Option<(QueryKind
                 return None;
             }
             let low = inner.to_lowercase();
-            if !needles.contains(&low) {
+            if seen.insert(low.clone()) {
                 needles.push(low);
             }
             matched_any = true;

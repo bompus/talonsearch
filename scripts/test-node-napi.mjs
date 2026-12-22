@@ -69,6 +69,7 @@ try {
 
   idx.delete([2]);
   assert.equal(reader.getDoc(2), null);
+  assert.throws(() => reader.search(`"${"family ".repeat(257)}"`), /the most is 256/);
 
   // Multi-byte UTF-8 JSON payloads spanning the 512-byte Node-API stack boundary must never truncate
   for (let pad = 0; pad < 6; pad++) {

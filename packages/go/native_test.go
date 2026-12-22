@@ -54,6 +54,10 @@ func TestNativeIndexAndLiveShmSync(t *testing.T) {
 	if err != nil || len(fast.Hits) != 1 || fast.Hits[0].ID != 1 || fast.TotalHits != 1 {
 		t.Fatalf("fast Search unexpected: %+v err=%v", fast, err)
 	}
+	_, err = live.Search(`"`+strings.Repeat("family ", 257)+`"`, nil)
+	if err == nil || !strings.Contains(err.Error(), "the most is 256") {
+		t.Fatalf("expected a phrase of 257 words to be refused, got %v", err)
+	}
 
 	// Multi-tenant isolation on fast path
 	other, err := live.Search("family | leave", &SearchOptions{

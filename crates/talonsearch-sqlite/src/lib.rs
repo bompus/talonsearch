@@ -1037,7 +1037,12 @@ unsafe extern "C" fn x_filter(
             highlight_body: need_snippet,
             ..ParsedSearchRequest::default()
         };
-        cur.req_template = Some(parsed.into_search_request());
+        let request = parsed.into_search_request();
+        if let Err(msg) = request.check_size() {
+            set_vtab_err(a, cur.base.pVtab, &msg);
+            return SQLITE_ERROR;
+        }
+        cur.req_template = Some(request);
         cur.max_rows = max_rows;
         cur.rowid_filter = rowid_lookup;
         cur.next_offset = 0;

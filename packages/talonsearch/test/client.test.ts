@@ -127,6 +127,26 @@ describe("talonsearch client transports + hybrid state.shm sync", () => {
       expect(infixHit.hits.length).toBe(1);
       expect(infixHit.hits[0]?.id).toBe(2);
 
+      // A search that asks for too much is refused on every route, and the next one works.
+      const phrase = `"${"family ".repeat(257)}"`;
+      const refused = "257 words in one phrase; the most is 256";
+      expect(() => liveReader.search(phrase)).toThrow(refused);
+      expect(() => liveReader.search(phrase, { need_facets: true })).toThrow(refused);
+      const terms = Array.from({ length: 257 }, () => "family");
+      const structured = { query: { kind: "phrase" as const, terms } };
+      expect(() => liveReader.searchStructured(structured)).toThrow(refused);
+      await expect(http.search("articles", phrase)).rejects.toThrow(refused);
+      const get = await fetch(
+        `http://127.0.0.1:${httpPort}/indexes/articles/search?q=${encodeURIComponent(phrase)}`,
+      );
+      expect([get.status, await get.text()]).toEqual([400, expect.stringContaining(refused)]);
+      const many = await fetch(`http://127.0.0.1:${httpPort}/indexes/articles/msearch`, {
+        method: "POST",
+        body: JSON.stringify([{ q: "family" }, structured]),
+      });
+      expect([many.status, await many.text()]).toEqual([400, expect.stringContaining(refused)]);
+      expect(liveReader.search("nothingmatchesthis").hits).toEqual([]);
+
       // 5. Compact via HTTP -> live native reader atomically swaps to seg_2 via state.shm!
       await http.index("articles").persist();
       expect(() => liveReader.persist()).toThrow("read_only_live");

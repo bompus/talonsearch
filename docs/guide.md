@@ -337,6 +337,8 @@ String syntax (`q`):
 - **Fuzzy edit distance (`1..=2`):** `atendance~1` or `~atendance` (UTF-8 byte distance, max 63 bytes)
 - **Match-all (filter / facet / sort only):** `""` or `*`
 
+One search can have up to `1,024` words or substrings, excluded words included. A phrase can have up to `256` words, and up to `64` substrings can be required together. A larger search is refused with an error that names the limit: HTTP answers `400` with the code `invalid_query`. A highlight tag can have up to `1,024` bytes.
+
 Options & semantics:
 
 - `field_weights: { title, code, body }` overrides index-time weights at query time (decodes per-field positions, so it is slower than default packed scoring).

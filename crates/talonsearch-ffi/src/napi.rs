@@ -520,6 +520,10 @@ unsafe extern "C" fn cb_search_fast(env: NapiEnv, info: NapiCallbackInfo) -> Nap
         }) else {
             return throw_msg(env, "searchFast: query must be a string");
         };
+        let count = match count {
+            Ok(n) => n,
+            Err(e) => return throw_msg(env, &e),
+        };
         let mut out = ptr::null_mut();
         let _ = (fns().create_uint32)(env, count, &mut out);
         out

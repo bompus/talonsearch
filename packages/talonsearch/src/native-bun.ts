@@ -212,6 +212,12 @@ function loadBunBackend(resolvedPath: string): NativeBackend {
         if (qBuf !== queryScratch || stBuf !== statusScratch || catBuf !== categoryScratch) {
           keepAlive(qBuf, stBuf, catBuf);
         }
+        if (count === 0) {
+          const errPtr = syms.talon_last_error();
+          if (errPtr) {
+            throw new Error(`talonsearch: ${new CString(errPtr).toString()}`);
+          }
+        }
         return count;
       };
     },

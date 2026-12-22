@@ -327,6 +327,9 @@ pub fn execute_ffi_command(engine: &TalonEngine, cmd: FfiCommand) -> FfiResponse
                     return FfiResponse::err_code("invalid_field_weights", msg);
                 }
             }
+            if let Err(msg) = request.check_size() {
+                return FfiResponse::err_code("invalid_request", msg);
+            }
             FfiResponse::ok_search(mapped(engine, engine.search(&request)))
         }
         FfiCommand::SearchParsed { req } => {
@@ -335,7 +338,11 @@ pub fn execute_ffi_command(engine: &TalonEngine, cmd: FfiCommand) -> FfiResponse
                     return FfiResponse::err_code("invalid_field_weights", msg);
                 }
             }
-            FfiResponse::ok_search(mapped(engine, engine.search(&req.into_search_request())))
+            let request = req.into_search_request();
+            if let Err(msg) = request.check_size() {
+                return FfiResponse::err_code("invalid_request", msg);
+            }
+            FfiResponse::ok_search(mapped(engine, engine.search(&request)))
         }
         FfiCommand::MultiSearch { requests } => {
             if requests.len() > MAX_MSEARCH_BATCH {
@@ -349,6 +356,9 @@ pub fn execute_ffi_command(engine: &TalonEngine, cmd: FfiCommand) -> FfiResponse
                     if let Err(msg) = fw.validate() {
                         return FfiResponse::err_code("invalid_field_weights", msg);
                     }
+                }
+                if let Err(msg) = r.check_size() {
+                    return FfiResponse::err_code("invalid_request", msg);
                 }
             }
             let out = requests.iter().map(|r| mapped(engine, engine.search(r))).collect();
@@ -476,10 +486,10 @@ pub(crate) fn run_search_fast(
     out_ids: &mut [u64],
     out_scores: &mut [f32],
     out_total: &mut u64,
-) -> u32 {
+) -> Result<u32, String> {
+    *out_total = 0;
     if limit == 0 || out_ids.is_empty() || out_scores.is_empty() {
-        *out_total = 0;
-        return 0;
+        return Ok(0);
     }
     let lim = (limit as usize).clamp(1, FAST_MAX_LIMIT).min(out_ids.len()).min(out_scores.len());
     let mut req = parse_query(&engine.mapper().rewrite_query(q_str), lim);
@@ -502,6 +512,7 @@ pub(crate) fn run_search_fast(
         _ => SortBy::Relevance,
     };
 
+    req.check_size()?;
     let resp = engine.search(&req);
     *out_total = resp.total_hits;
     let n = resp.hits.len().min(lim);
@@ -509,7 +520,7 @@ pub(crate) fn run_search_fast(
         out_ids[i] = hit.id;
         out_scores[i] = hit.score;
     }
-    n as u32
+    Ok(n as u32)
 }
 
 #[expect(unsafe_code, reason = "C-ABI helper converting nullable NUL-terminated UTF-8 pointer")]
@@ -760,6 +771,10 @@ pub unsafe extern "C" fn talon_search_fast(
             scores_slice,
             &mut *out_total,
         )
+        .unwrap_or_else(|e| {
+            set_last_error(e);
+            0
+        })
     })) {
         n
     } else {

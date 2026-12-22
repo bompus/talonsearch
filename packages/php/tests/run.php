@@ -246,6 +246,14 @@ try {
             }
             assertTrue($badFilterRejected, 'FFI rejects unknown filter key');
 
+            $refusal = '';
+            try {
+                $live->search('"' . str_repeat('family ', 257) . '"');
+            } catch (RuntimeException $e) {
+                $refusal = $e->getMessage();
+            }
+            assertTrue(str_contains($refusal, 'the most is 256'), 'FFI refuses a phrase of 257 words');
+
             $infix = $live->search('@(title,code) *ueen*');
             assertTrue(($infix['hits'][0]['id'] ?? 0) === 2, 'FFI infix');
 

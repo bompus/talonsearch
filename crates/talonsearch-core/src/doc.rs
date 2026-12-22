@@ -1,7 +1,16 @@
+use rustc_hash::FxHashSet;
 use serde::{Deserialize, Deserializer, Serialize};
 
 pub const MAX_SEARCH_LIMIT: usize = 1000;
 pub const MAX_SEARCH_OFFSET: usize = 10_000;
+/// Words or substrings in one search, excluded words included.
+pub const MAX_QUERY_WORDS: usize = 1024;
+/// Words in one phrase. Each is checked in every document that has all of them.
+pub const MAX_PHRASE_WORDS: usize = 256;
+/// Substrings that one search can require together. The documents of each are read in full.
+pub const MAX_REQUIRED_SUBSTRINGS: usize = 64;
+/// Bytes in `highlight_pre` or `highlight_post`, which are written around every highlighted word.
+pub const MAX_HIGHLIGHT_TAG_BYTES: usize = 1024;
 
 pub fn deserialize_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
 where
@@ -330,6 +339,41 @@ impl SearchRequest {
     pub fn effective_offset(&self) -> usize {
         self.offset.min(MAX_SEARCH_OFFSET)
     }
+
+    /// Refuses a search that asks for so much at once that it could keep a core busy for minutes.
+    /// Call it on a request that comes from outside the program, before `search`.
+    pub fn check_size(&self) -> Result<(), String> {
+        let (words, most, what) = match &self.query {
+            QueryKind::Terms { terms, .. } => (terms.len(), MAX_QUERY_WORDS, "words"),
+            QueryKind::Phrase { terms, .. } => {
+                (terms.len(), MAX_PHRASE_WORDS, "words in one phrase")
+            }
+            QueryKind::InfixTerms { needles, require_all: true, .. } => {
+                (needles.len(), MAX_REQUIRED_SUBSTRINGS, "substrings that must all match")
+            }
+            QueryKind::InfixTerms { needles, .. } => (needles.len(), MAX_QUERY_WORDS, "substrings"),
+            QueryKind::MatchAll => (0, MAX_QUERY_WORDS, "words"),
+            _ => (1, MAX_QUERY_WORDS, "words"),
+        };
+        if words > most {
+            return Err(format!("the search has {words} {what}; the most is {most}"));
+        }
+        for tag in [&self.highlight_pre, &self.highlight_post].into_iter().flatten() {
+            if tag.len() > MAX_HIGHLIGHT_TAG_BYTES {
+                return Err(format!(
+                    "a highlight tag has {} bytes; the most is {MAX_HIGHLIGHT_TAG_BYTES}",
+                    tag.len()
+                ));
+            }
+        }
+        let all = words + self.exclude_terms.len();
+        if all > MAX_QUERY_WORDS {
+            return Err(format!(
+                "the search has {all} words with the excluded ones; the most is {MAX_QUERY_WORDS}"
+            ));
+        }
+        Ok(())
+    }
 }
 
 /// String-query request shared across FFI and HTTP endpoints (`query` or `q`).
@@ -399,10 +443,13 @@ impl ParsedSearchRequest {
             crate::parser::parse_query(&self.query, self.limit.clamp(1, MAX_SEARCH_LIMIT));
         req.offset = self.offset.min(MAX_SEARCH_OFFSET);
         req.filter = self.filter;
-        for t in self.exclude_terms {
-            let low = t.trim().to_lowercase();
-            if !low.is_empty() && !req.exclude_terms.contains(&low) {
-                req.exclude_terms.push(low);
+        if !self.exclude_terms.is_empty() {
+            let mut seen: FxHashSet<String> = req.exclude_terms.iter().cloned().collect();
+            for t in self.exclude_terms {
+                let low = t.trim().to_lowercase();
+                if !low.is_empty() && seen.insert(low.clone()) {
+                    req.exclude_terms.push(low);
+                }
             }
         }
         req.field_weights = self.field_weights;
@@ -491,6 +538,44 @@ pub struct SearchResponse {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn requests_at_the_limits_pass_and_one_more_is_refused() {
+        let list = |n: usize| (0..n).map(|i| format!("w{i}")).collect::<Vec<_>>();
+        let words = |n, sep: &str| list(n).join(sep);
+        let wrapped =
+            |n, sep: &str| list(n).iter().map(|w| format!("*{w}*")).collect::<Vec<_>>().join(sep);
+        let check = |query: String, exclude: usize| {
+            let r = ParsedSearchRequest {
+                query,
+                exclude_terms: list(exclude),
+                ..ParsedSearchRequest::default()
+            };
+            r.into_search_request().check_size()
+        };
+        for (query, exclude, ok) in [
+            (words(1024, " "), 0, true),
+            (words(1025, " "), 0, false),
+            (words(1000, " "), 24, true),
+            (words(1000, " "), 25, false),
+            (format!("\"{}\"", words(256, " ")), 0, true),
+            (format!("\"{}\"", words(257, " ")), 0, false),
+            (wrapped(64, " "), 0, true),
+            (wrapped(65, " "), 0, false),
+            (wrapped(1024, "|"), 0, true),
+            (wrapped(1025, "|"), 0, false),
+            ("*".to_owned(), 1024, true),
+            ("*".to_owned(), 1025, false),
+        ] {
+            let start: String = query.chars().take(12).collect();
+            assert_eq!(check(query, exclude).is_ok(), ok, "{start} with {exclude} excluded");
+        }
+        // Asking for the same thing again is not asking for more.
+        assert!(check(["*ab* *cd*"; 100].join(" "), 0).is_ok());
+        let tag = |n| SearchRequest { highlight_pre: Some("x".repeat(n)), ..Default::default() };
+        assert!(tag(1024).check_size().is_ok());
+        assert!(tag(1025).check_size().is_err());
+    }
 
     #[test]
     fn doc_input_rejects_unknown_fields() {

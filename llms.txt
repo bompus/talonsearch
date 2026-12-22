@@ -66,6 +66,7 @@ String syntax (`q`):
 - Substring infix: `*ueen*`, `@(title,code) *ueen*`, multi-term infix OR (`*overtime*|*wage*` / `*a* OR *b*`), and multi-term infix AND (`*health* *care*` / `*a* AND *b*`) with optional `-exclude`
 - Fuzzy (edit distance 1–2): `reimbursment~1` or `~reimbursment`
 - Match-all (filter / facet / sort only): `""` or `*`
+- Limits per search, refused with an error beyond them: `1,024` words or substrings (excluded words count), `256` words in a phrase, `64` substrings required together (`*a* *b*`)
 
 Structured `QueryKind` (`kind` is lowercase, NOT `type`):
 - `{ "kind": "terms", "terms": ["family", "leave"], "require_all": false, "field_mask": "all" | "title_and_code" | "title" | "code" | "body", "highlight_body": false }`

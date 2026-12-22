@@ -105,6 +105,12 @@ def main() -> int:
         ).fetchall()
         assert crows == [(1,)], f"expected column filter preserved with JSON filter, got {crows}"
 
+        try:
+            con.execute("SELECT rowid FROM docs WHERE docs MATCH ?", ['"' + "family " * 257 + '"'])
+            raise AssertionError("a phrase of 257 words was not refused")
+        except sqlite3.OperationalError as e:
+            assert "the most is 256" in str(e), e
+
         # Standard SQL JOIN against a relational SQLite table.
         con.execute("CREATE TABLE owners(doc_id INTEGER PRIMARY KEY, owner TEXT)")
         con.execute("INSERT INTO owners VALUES (1, 'Alice'), (3, 'Bob')")

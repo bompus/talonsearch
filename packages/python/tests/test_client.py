@@ -241,6 +241,8 @@ class TalonPythonClientTest(unittest.TestCase):
                         self.assertEqual(other_tenant["hits"], [])
                         with self.assertRaises(RuntimeError):
                             live.search("family", filter={"tenant": 7})
+                        with self.assertRaisesRegex(RuntimeError, "the most is 256"):
+                            live.search('"' + "family " * 257 + '"')
 
                         infix = live.search("@(title,code) *ueen*")
                         self.assertEqual(infix["hits"][0]["id"], 2)

@@ -396,7 +396,7 @@ impl FlatSearchBody {
                         QueryKind::Fuzzy { .. } | QueryKind::MatchAll => {}
                     }
                 }
-                return Ok(SearchRequest {
+                let req = SearchRequest {
                     query: kind,
                     filter: self.filter,
                     exclude_terms: self.exclude_terms,
@@ -412,7 +412,9 @@ impl FlatSearchBody {
                     highlight_post: self.highlight_post,
                     snippet_chars: self.snippet_chars,
                     explain: self.explain,
-                });
+                };
+                req.check_size()?;
+                return Ok(req);
             }
             (None, None) => None,
         };
@@ -422,7 +424,7 @@ impl FlatSearchBody {
                     .to_owned(),
             );
         };
-        Ok(ParsedSearchRequest {
+        let req = ParsedSearchRequest {
             query: q,
             limit,
             offset,
@@ -440,7 +442,9 @@ impl FlatSearchBody {
             snippet_chars: self.snippet_chars,
             explain: self.explain,
         }
-        .into_search_request())
+        .into_search_request();
+        req.check_size()?;
+        Ok(req)
     }
 }
 
@@ -712,7 +716,7 @@ fn parse_get_search_query(qs: &str, mapper: &DocMapper) -> Result<SearchRequest,
     } else {
         None
     };
-    Ok(ParsedSearchRequest {
+    let req = ParsedSearchRequest {
         query: query_str,
         limit,
         offset,
@@ -730,7 +734,9 @@ fn parse_get_search_query(qs: &str, mapper: &DocMapper) -> Result<SearchRequest,
         snippet_chars,
         explain,
     }
-    .into_search_request())
+    .into_search_request();
+    req.check_size()?;
+    Ok(req)
 }
 
 fn write_json_err(buf: &mut Vec<u8>, code: &str, msg: &str) {

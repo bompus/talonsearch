@@ -414,14 +414,16 @@ fn cmd_search(args: &Args, cfg: &Config, words: &[String]) -> io::Result<()> {
     }
     // A live reader works whether or not a server has the index open.
     let eng = TalonEngine::open_read_only_live(&dir)?;
-    let req = ParsedSearchRequest {
+    let request = ParsedSearchRequest {
         query: eng.mapper().rewrite_query(query).into_owned(),
         limit: args.limit.unwrap_or(10),
         include_docs: true,
         need_exact_total: true,
         ..ParsedSearchRequest::default()
-    };
-    let inner = eng.search(&req.into_search_request());
+    }
+    .into_search_request();
+    request.check_size().map_err(fail)?;
+    let inner = eng.search(&request);
     let out = Mapped { mapper: Arc::clone(eng.mapper()), inner };
     print_json(&serde_json::to_value(&out).map_err(io::Error::other)?);
     Ok(())
