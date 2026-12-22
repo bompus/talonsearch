@@ -15,6 +15,8 @@ export type {
   NativeStatsResponse,
   QueryKind,
   ScoreExplain,
+  SearchProfile,
+  SegmentProfile,
   SearchHit,
   SearchRequest,
   SearchResponse,

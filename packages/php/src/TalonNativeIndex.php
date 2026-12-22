@@ -237,11 +237,13 @@ final class TalonNativeIndex
         $highlight = (bool) ($options['highlight_body'] ?? false);
         $includeDocs = (bool) ($options['include_docs'] ?? false);
         $explain = (bool) ($options['explain'] ?? false);
+        $profile = (bool) ($options['profile'] ?? false);
         $sortBy = isset($options['sort_by']) ? (string) $options['sort_by'] : null;
         // The binary fast path takes only these keys and returns only integer IDs; the engine reads
         // (and checks) every other filter.
         $hasExtendedFilter = $this->stringIds || array_diff(array_keys($filter), self::FAST_FILTER_KEYS) !== [];
         $hasExtendedOpts = $explain
+            || $profile
             || isset($options['field_weights'])
             || ($sortBy !== null && $sortBy !== 'relevance')
             || !empty($options['exclude_terms'])
@@ -318,6 +320,7 @@ final class TalonNativeIndex
             'highlight_body' => $highlight,
             'include_docs' => $includeDocs,
             'explain' => $explain,
+            'profile' => $profile,
         ];
         if ($filter !== []) {
             $cmd['filter'] = $filter;

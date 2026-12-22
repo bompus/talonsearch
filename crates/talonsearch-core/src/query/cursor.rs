@@ -1,3 +1,4 @@
+use super::profile::count_doc_block;
 use crate::codec::{
     bm25f_score_from_qtf, decode_block_docs, decode_block_tfs, extract_doc_positions, idf,
     prepare_block_positions, skip_entries_count, skip_table_bytes, BlockHeader, DecodedPosBlock,
@@ -305,6 +306,9 @@ impl<'a> PostingCursor<'a> {
     #[inline]
     fn ensure_docs(&mut self, bp: BitPacker4x) {
         if !self.docs_decoded && !self.exhausted && !self.pulsed {
+            if !self.tfs_decoded {
+                count_doc_block();
+            }
             let payload = &self.postings_slice[self.block_offset + self.hdr.header_bytes()..];
             decode_block_docs(bp, &self.hdr, payload, &mut self.docs);
             self.docs_decoded = true;
@@ -314,6 +318,9 @@ impl<'a> PostingCursor<'a> {
     #[inline]
     fn ensure_tfs(&mut self, bp: BitPacker4x) {
         if !self.tfs_decoded && !self.exhausted && !self.pulsed {
+            if !self.docs_decoded {
+                count_doc_block();
+            }
             let payload = &self.postings_slice[self.block_offset + self.hdr.header_bytes()..];
             decode_block_tfs(bp, &self.hdr, payload, &mut self.tfs);
             self.tfs_decoded = true;

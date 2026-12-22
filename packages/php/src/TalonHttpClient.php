@@ -114,6 +114,7 @@ final class TalonHttpClient
                 'highlight_post',
                 'snippet_chars',
                 'explain',
+                'profile',
             ] as $key
         ) {
             if (array_key_exists($key, $options) && $options[$key] !== null) {

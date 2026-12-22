@@ -300,6 +300,9 @@ pub struct SearchRequest {
     pub snippet_chars: Option<usize>,
     #[serde(default)]
     pub explain: bool,
+    /// Adds a [`SearchProfile`] to the response.
+    #[serde(default)]
+    pub profile: bool,
 }
 
 impl Default for SearchRequest {
@@ -325,6 +328,7 @@ impl Default for SearchRequest {
             highlight_post: None,
             snippet_chars: None,
             explain: false,
+            profile: false,
         }
     }
 }
@@ -418,6 +422,9 @@ pub struct ParsedSearchRequest {
     pub snippet_chars: Option<usize>,
     #[serde(default)]
     pub explain: bool,
+    /// Adds a [`SearchProfile`] to the response.
+    #[serde(default)]
+    pub profile: bool,
 }
 
 impl Default for ParsedSearchRequest {
@@ -439,6 +446,7 @@ impl Default for ParsedSearchRequest {
             highlight_post: None,
             snippet_chars: None,
             explain: false,
+            profile: false,
         }
     }
 }
@@ -468,6 +476,7 @@ impl ParsedSearchRequest {
         req.highlight_post = self.highlight_post;
         req.snippet_chars = self.snippet_chars;
         req.explain = self.explain;
+        req.profile = self.profile;
         if self.highlight_body {
             match &mut req.query {
                 QueryKind::Terms { highlight_body, .. }
@@ -539,6 +548,42 @@ pub struct SearchResponse {
     pub total_hits: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub facets: Option<FacetCounts>,
+    /// Present when the request set `profile`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<Box<SearchProfile>>,
+}
+
+/// Where one search spent its time. The four stages add up to `total_ms`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SearchProfile {
+    pub total_ms: f64,
+    /// Looking up the words, and finding the words that a prefix, substring or typo stands for. With
+    /// one segment and nothing in memory, the segment's own time includes this.
+    pub prepare_ms: f64,
+    pub segments_ms: f64,
+    /// Searching the documents that are still in memory.
+    pub memory_ms: f64,
+    /// Ordering the matches and fetching documents and snippets for the page.
+    pub finish_ms: f64,
+    /// The segments were shared out between threads, so their times can add up to more than
+    /// `segments_ms`.
+    pub parallel: bool,
+    /// Documents in memory.
+    pub memory_docs: usize,
+    pub segments: Vec<SegmentProfile>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SegmentProfile {
+    /// Documents in the segment, deleted ones included.
+    pub docs: u32,
+    pub ms: f64,
+    /// Matches counted. Without `need_exact_total` a search may stop before it has seen them all.
+    pub matched: u64,
+    /// Blocks of up to 128 documents that were read from the words' lists.
+    pub doc_blocks: u64,
+    /// Blocks of word positions that were read, for phrases, closeness and single fields.
+    pub position_blocks: u64,
 }
 
 #[cfg(test)]

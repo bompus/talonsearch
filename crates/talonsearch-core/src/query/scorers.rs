@@ -6,6 +6,7 @@ use super::cursor::{
 use super::filter::{
     doc_passes_filter, filter_doc_bounds, select_sorted_docs, top_k_by_ext_id, DocCollector,
 };
+use super::profile::count_doc_block;
 use crate::codec::{
     bm25f_score_from_qtf, decode_block_docs, decode_block_tfs, from_whole_score, idf,
     skip_entries_count, skip_table_bytes, whole_score, BlockHeader, DecodedPosBlock, BLOCK_LEN,
@@ -1514,6 +1515,7 @@ pub(super) fn search_single_term(
                 }
                 let cnt = hdr.count();
                 let payload = &cursor.postings_slice[cursor.block_offset + hdr.header_bytes()..];
+                count_doc_block();
                 decode_block_docs(bp, &hdr, payload, &mut docs_buf);
                 let need_score = !(non_competitive && field_mask == FieldMask::All);
                 if need_score {
@@ -1671,6 +1673,7 @@ pub(super) fn search_single_term(
         }
         if unfiltered_fast {
             let cnt = hdr.count();
+            count_doc_block();
             decode_block_tfs(bp, &hdr, payload, &mut tfs_buf);
             let mut docs_ready = false;
             let is_consec = hdr.is_consecutive();
@@ -1727,6 +1730,7 @@ pub(super) fn search_single_term(
             let cnt = hdr.count();
             let need_score = !(non_competitive && field_mask == FieldMask::All);
             if rc < (cnt as u64) * 4 {
+                count_doc_block();
                 decode_block_docs(bp, &hdr, payload, &mut docs_buf);
                 if need_score {
                     decode_block_tfs(bp, &hdr, payload, &mut tfs_buf);
@@ -1781,6 +1785,7 @@ pub(super) fn search_single_term(
             {
                 // Broad filter + top-K only: check `qtf > threshold_q6` BEFORE decoding docs or
                 // probing `fbm.contains(d)`, avoiding O(N) `fbm.range` scans on sparse blocks.
+                count_doc_block();
                 decode_block_tfs(bp, &hdr, payload, &mut tfs_buf);
                 let mut docs_ready = false;
                 let is_consec = hdr.is_consecutive();
@@ -1820,6 +1825,7 @@ pub(super) fn search_single_term(
                     }
                 }
             } else {
+                count_doc_block();
                 decode_block_docs(bp, &hdr, payload, &mut docs_buf);
                 if need_score {
                     decode_block_tfs(bp, &hdr, payload, &mut tfs_buf);
@@ -1867,6 +1873,7 @@ pub(super) fn search_single_term(
         {
             // Fast tombstone / exclusion-only path for top-K: filter by `qtf > threshold_q6`
             // BEFORE decoding docs or probing `tombstones.contains(d)`.
+            count_doc_block();
             decode_block_tfs(bp, &hdr, payload, &mut tfs_buf);
             let mut docs_ready = false;
             let is_consec = hdr.is_consecutive();
@@ -1909,6 +1916,7 @@ pub(super) fn search_single_term(
             }
             continue;
         }
+        count_doc_block();
         decode_block_docs(bp, &hdr, payload, &mut docs_buf);
         let need_score = !(non_competitive && field_mask == FieldMask::All);
         if need_score {

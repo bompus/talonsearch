@@ -1365,3 +1365,89 @@ fn a_failed_build_can_be_tried_again_in_the_same_directory() {
         assert_eq!(TalonEngine::open(&index).unwrap().meta().doc_count, 2);
     }
 }
+
+#[test]
+fn a_profile_adds_up_and_changes_no_result() {
+    let dir = TempDir::new("profile");
+    let eng = TalonEngine::open_or_create(&dir.0, IndexSchema::default()).unwrap();
+    for part in 0..3 {
+        let docs = (0..700).map(|i| doc(part * 1000 + i, 1, &format!("common word{} text", i % 7)));
+        eng.upsert(docs.collect()).unwrap();
+        if part < 2 {
+            eng.flush_l0(1).unwrap();
+        }
+    }
+    for q in [
+        "common",
+        "word1 text",
+        "\"common word2\"",
+        "wor*",
+        "*ord3*",
+        "*ord* *ext*",
+        "comon~1",
+        "*",
+    ] {
+        for sort_by in ["relevance", "id_desc"] {
+            let run = |profile: bool| {
+                let req = json!({ "q": q, "sort_by": sort_by, "profile": profile,
+                                  "need_exact_total": true, "need_facets": true });
+                let req: ParsedSearchRequest = serde_json::from_value(req).unwrap();
+                eng.search(&req.into_search_request())
+            };
+            let (mut with, without) = (run(true), run(false));
+            assert!(without.profile.is_none());
+            let p = with.profile.take().unwrap();
+            assert_eq!(json!(with), json!(without), "{q}");
+            let stages = p.prepare_ms + p.segments_ms + p.memory_ms + p.finish_ms;
+            assert!((stages - p.total_ms).abs() < 1e-6, "{q}: {p:?}");
+            assert_eq!((p.segments.len(), p.memory_docs), (2, 700), "{q}: {p:?}");
+            assert!(p.segments.iter().all(|s| s.docs == 700 && s.matched > 0), "{q}: {p:?}");
+            let blocks: u64 = p.segments.iter().map(|s| s.doc_blocks).sum();
+            assert_eq!(blocks > 0, q != "*", "{q}: {p:?}");
+            if q.starts_with('"') {
+                assert!(p.segments.iter().all(|s| s.position_blocks > 0), "{q}: {p:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn searches_that_run_together_keep_their_own_counts() {
+    let dir = TempDir::new("profile_parallel");
+    let eng = TalonEngine::open_or_create(&dir.0, IndexSchema::default()).unwrap();
+    for part in 0..4 {
+        let docs = (0..5_000).map(|i| {
+            let rare = if i % 9 == 0 { "rare" } else { "other" };
+            doc(part * 10_000 + i, 1, &format!("common {rare} text"))
+        });
+        eng.ingest_segment_from_docs(&docs.collect::<Vec<_>>(), 1).unwrap();
+    }
+    assert_eq!(eng.segment_count(), 4);
+    let counts = |q: &str| {
+        let req = json!({ "q": q, "profile": true, "need_exact_total": true });
+        let req: ParsedSearchRequest = serde_json::from_value(req).unwrap();
+        let p = eng.search(&req.into_search_request()).profile.unwrap();
+        (
+            p.parallel,
+            p.segments.iter().map(|s| (s.doc_blocks, s.position_blocks)).collect::<Vec<_>>(),
+        )
+    };
+    let queries = ["common", "\"rare text\"", "common rare"];
+    let alone = queries.map(counts);
+    // Every match of one word scores the same here, so the first block fills the page.
+    assert_eq!(alone[0].1, [(1, 0); 4]);
+    // With two words and an exact count, all 5,000 documents are read, in blocks of 128.
+    assert!(alone[2].1.iter().all(|s| s.0 >= 40), "{alone:?}");
+    assert!(alone[1].0 && alone[1].1.iter().all(|s| s.0 > 0 && s.1 > 0), "{alone:?}");
+    std::thread::scope(|s| {
+        for t in 0..6 {
+            let (counts, alone) = (&counts, &alone);
+            s.spawn(move || {
+                for i in 0..60 {
+                    let q = (t + i) % queries.len();
+                    assert_eq!(counts(queries[q]), alone[q], "{}", queries[q]);
+                }
+            });
+        }
+    });
+}

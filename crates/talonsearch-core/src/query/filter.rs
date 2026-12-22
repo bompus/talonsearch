@@ -1,4 +1,5 @@
 use super::cursor::{drain_heap_sorted, push_top_k, PostingCursor, ScoredDoc, ScoredMeta};
+use super::profile::count_doc_block;
 use crate::codec::{decode_block_docs, BLOCK_LEN};
 use crate::doc::{FacetCounts, FilterSpec, SortBy};
 use crate::segment::{CachedFilter, MmapSegment, SegmentTombstones};
@@ -260,6 +261,7 @@ impl DocCollector {
                 .is_some_and(|fbm| fbm.range_cardinality(hdr.first_doc..=hdr.last_doc) == 0);
             if !skip_block {
                 let payload = &cursor.postings_slice[cursor.block_offset + hdr.header_bytes()..];
+                count_doc_block();
                 decode_block_docs(bp, &hdr, payload, &mut docs_buf);
                 for &d in &docs_buf[..hdr.count()] {
                     if d >= lo && d <= hi && keep(d) {

@@ -184,6 +184,8 @@ type SearchOptions struct {
 	HighlightPost        string        `json:"highlight_post,omitempty"`
 	SnippetChars         int           `json:"snippet_chars,omitempty"`
 	Explain              bool          `json:"explain,omitempty"`
+	// Profile adds SearchResponse.Profile: where the search spent its time.
+	Profile bool `json:"profile,omitempty"`
 }
 
 // SearchHit is one ranked result returned by Search or MultiSearch.
@@ -356,6 +358,8 @@ type SearchResponse struct {
 	Hits      []SearchHit     `json:"hits"`
 	TotalHits uint64          `json:"total_hits"`
 	Facets    json.RawMessage `json:"facets,omitempty"`
+	// Profile is set with SearchOptions.Profile.
+	Profile json.RawMessage `json:"profile,omitempty"`
 }
 
 // SegmentMeta reports aggregate corpus metrics for an index.

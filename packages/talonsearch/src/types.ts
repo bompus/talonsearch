@@ -177,6 +177,8 @@ export interface SearchRequest {
   highlight_post?: string;
   snippet_chars?: number;
   explain?: boolean;
+  /** Adds `profile` to the response: where the search spent its time. */
+  profile?: boolean;
 }
 
 /** Options for string-parsed queries (`search(q, opts)`). */
@@ -196,6 +198,8 @@ export interface SimpleSearchOptions {
   highlight_post?: string;
   snippet_chars?: number;
   explain?: boolean;
+  /** Adds `profile` to the response: where the search spent its time. */
+  profile?: boolean;
 }
 
 /** Per-term breakdown returned when `explain: true`. */
@@ -241,6 +245,36 @@ export interface SearchResponse<D = DocInput, Id extends DocId = number> {
   hits: SearchHit<D, Id>[];
   total_hits: number;
   facets?: FacetCounts;
+  /** Populated when `profile: true` is requested. */
+  profile?: SearchProfile;
+}
+
+/** Where one search spent its time. The four stages add up to `total_ms`. */
+export interface SearchProfile {
+  total_ms: number;
+  /** Looking up words, and finding the words a prefix, substring or typo stands for. With one
+   * segment and nothing in memory, the segment's own time includes this. */
+  prepare_ms: number;
+  segments_ms: number;
+  /** Searching the documents that are still in memory. */
+  memory_ms: number;
+  /** Ordering the matches and fetching documents and snippets. */
+  finish_ms: number;
+  /** The segments were shared out between threads, so their times can add up to more. */
+  parallel: boolean;
+  memory_docs: number;
+  segments: SegmentProfile[];
+}
+
+export interface SegmentProfile {
+  docs: number;
+  ms: number;
+  /** Without `need_exact_total` a search may stop before it has counted them all. */
+  matched: number;
+  /** Blocks of up to 128 documents that were read from the words' lists. */
+  doc_blocks: number;
+  /** Blocks of word positions that were read. */
+  position_blocks: number;
 }
 
 /** Immutable L1 segment summary statistics. */

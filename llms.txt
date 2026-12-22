@@ -78,10 +78,11 @@ Structured `QueryKind` (`kind` is lowercase, NOT `type`):
 - `{ "kind": "match_all" }`
 
 `FilterSpec`: `{ tenant_id?, tenant_ids?, status?, statuses?, exclude_statuses?, category?, categories?, exclude_categories?, year_min?, year_max? }` (unknown keys rejected with `400`).
-`SimpleSearchOptions`: `{ limit?, offset?, filter?, exclude_terms?, field_weights?: { title, code, body }, sort_by?: "relevance" | "year_desc" | "year_asc" | "id_asc" | "id_desc", need_exact_total?, need_facets?, enable_proximity_boost?, highlight_body?, highlight_pre?, highlight_post?, snippet_chars?, include_docs?, explain? }`.
+`SimpleSearchOptions`: `{ limit?, offset?, filter?, exclude_terms?, field_weights?: { title, code, body }, sort_by?: "relevance" | "year_desc" | "year_asc" | "id_asc" | "id_desc", need_exact_total?, need_facets?, enable_proximity_boost?, highlight_body?, highlight_pre?, highlight_post?, snippet_chars?, include_docs?, explain?, profile? }`.
 - `offset` skips the first `offset` ranked hits (clamped `0..10_000`; `limit` clamped `1..1000`).
 - `include_docs: true` attaches the stored `DocInput` onto each `SearchHit.doc` in one round-trip.
 - `explain: true` attaches per-term IDF/field-TF breakdowns onto `SearchHit.explanation`.
+- `profile: true` adds `profile` to the response: milliseconds per stage (`prepare_ms`, `segments_ms`, `memory_ms`, `finish_ms`) and, for each segment, its time, matches and blocks read. `talonsearch/handler` does not accept it.
 
 ## Minimal Snippets
 

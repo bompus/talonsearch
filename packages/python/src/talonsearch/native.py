@@ -288,6 +288,7 @@ class TalonNativeIndex:
         highlight_post: str | None = None,
         snippet_chars: int | None = None,
         explain: bool = False,
+        profile: bool = False,
     ) -> dict[str, Any]:
         h = self._require_handle()
         lim = max(1, int(limit))
@@ -303,6 +304,7 @@ class TalonNativeIndex:
             and not highlight_body
             and not include_docs
             and not explain
+            and not profile
             and not exclude_terms
             and field_weights is None
             and (sort_by is None or sort_by == "relevance")
@@ -374,6 +376,7 @@ class TalonNativeIndex:
             "highlight_body": highlight_body,
             "include_docs": include_docs,
             "explain": explain,
+            "profile": profile,
         }
         if flt:
             cmd["filter"] = flt

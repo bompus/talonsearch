@@ -146,7 +146,29 @@ describe("talonsearch client transports + hybrid state.shm sync", () => {
         body: JSON.stringify([{ q: "family" }, structured]),
       });
       expect([many.status, await many.text()]).toEqual([400, expect.stringContaining(refused)]);
+      for (const res of [
+        liveReader.search("family", { profile: true }),
+        await http.search("articles", "family", { profile: true }),
+      ]) {
+        expect(res.hits[0]?.id).toBe(1);
+        expect(res.profile?.memory_docs).toBe(2);
+        expect(res.profile?.total_ms).toBeGreaterThan(0);
+      }
+      // `profile` in a query string is a filter where the index has a field of that name.
+      const own = { schema: { fields: { id: "sku", title: "name", tenant_id: "profile" } } };
+      await http.createIndex("own", { schema: { ...own.schema, id_type: "string" } });
+      await http.upsert("own", [
+        { sku: "a", name: "Mug", profile: 1 },
+        { sku: "b", name: "Mug", profile: 2 },
+      ]);
+      const mine = await fetch(`http://127.0.0.1:${httpPort}/indexes/own/search?q=mug&profile=1`);
+      expect(await mine.json()).toMatchObject({ hits: [{ id: "a" }], total_hits: 1 });
+      const seen = await http.search("own", "mug", { profile: true });
+      expect([seen.total_hits, seen.profile?.memory_docs]).toEqual([2, 2]);
+      await http.deleteIndex("own");
+
       const app = createTalonHandler(liveReader);
+      expect((await app(new Request("http://app/search?q=family&profile=1"))).status).toBe(400);
       for (const query of ["", "&facets=1"]) {
         const res = await app(
           new Request(`http://app/search?q=${encodeURIComponent(phrase)}${query}`),

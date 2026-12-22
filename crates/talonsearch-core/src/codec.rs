@@ -1,3 +1,4 @@
+use crate::query::profile::count_position_block;
 use crate::schema::IndexSchema;
 use bitpacking::{BitPacker, BitPacker4x};
 use std::cell::RefCell;
@@ -1013,6 +1014,7 @@ pub fn prepare_block_positions(
     doc_count: usize,
     cache: &mut DecodedPosBlock,
 ) {
+    count_position_block();
     let tag = pos_byte_len & !POS_LEN_MASK;
     let blen = (pos_byte_len & POS_LEN_MASK) as usize;
     let start = pos_offset as usize;

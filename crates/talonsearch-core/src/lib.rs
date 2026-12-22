@@ -68,7 +68,8 @@ pub const BUILD_INFO_JSON_Z: &str = concat!(
 
 pub use crate::doc::{
     DocInput, FacetCounts, FieldMask, FieldWeights, FilterSpec, ParsedSearchRequest, QueryKind,
-    ScoreExplain, SearchHit, SearchRequest, SearchResponse, SortBy, TermExplain,
+    ScoreExplain, SearchHit, SearchProfile, SearchRequest, SearchResponse, SegmentProfile, SortBy,
+    TermExplain,
 };
 pub use crate::ingest::{SyncReport, UpdateReport};
 pub use crate::mapping::{DocMapper, DocPatch, DocRef, Mapped};
@@ -1206,6 +1207,7 @@ impl EngineCore {
         if !self.mapper.has_string_ids() {
             return;
         }
+        let started = resp.profile.is_some().then(std::time::Instant::now);
         resp.hits.retain_mut(|h| {
             h.key = match &h.doc {
                 Some(d) => Some(d.key.clone()),
@@ -1213,6 +1215,11 @@ impl EngineCore {
             };
             h.key.is_some()
         });
+        if let (Some(p), Some(t)) = (&mut resp.profile, started) {
+            let ms = t.elapsed().as_secs_f64() * 1e3;
+            p.finish_ms += ms;
+            p.total_ms += ms;
+        }
     }
 
     /// Search without clamping `limit`/`offset` to HTTP/API DoS caps (used by SQLite cursor scans).

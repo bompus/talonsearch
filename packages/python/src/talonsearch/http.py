@@ -123,6 +123,7 @@ class TalonHttpClient:
         highlight_post: str | None = None,
         snippet_chars: int | None = None,
         explain: bool | None = None,
+        profile: bool | None = None,
     ) -> dict[str, Any]:
         payload: dict[str, Any] = {"q": query}
         opts = {
@@ -141,6 +142,7 @@ class TalonHttpClient:
             "highlight_post": highlight_post,
             "snippet_chars": snippet_chars,
             "explain": explain,
+            "profile": profile,
         }
         for k, v in opts.items():
             if v is not None:

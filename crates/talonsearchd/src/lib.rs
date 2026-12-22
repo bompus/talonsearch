@@ -360,6 +360,8 @@ struct FlatSearchBody {
     snippet_chars: Option<usize>,
     #[serde(default)]
     explain: bool,
+    #[serde(default)]
+    profile: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -412,6 +414,7 @@ impl FlatSearchBody {
                     highlight_post: self.highlight_post,
                     snippet_chars: self.snippet_chars,
                     explain: self.explain,
+                    profile: self.profile,
                 };
                 req.check_size()?;
                 return Ok(req);
@@ -441,6 +444,7 @@ impl FlatSearchBody {
             highlight_post: self.highlight_post,
             snippet_chars: self.snippet_chars,
             explain: self.explain,
+            profile: self.profile,
         }
         .into_search_request();
         req.check_size()?;
@@ -573,6 +577,7 @@ fn parse_get_search_query(qs: &str, mapper: &DocMapper) -> Result<SearchRequest,
     let mut highlight_body = false;
     let mut include_docs = false;
     let mut explain = false;
+    let mut profile = false;
     let mut highlight_pre: Option<String> = None;
     let mut highlight_post: Option<String> = None;
     let mut snippet_chars: Option<usize> = None;
@@ -650,6 +655,11 @@ fn parse_get_search_query(qs: &str, mapper: &DocMapper) -> Result<SearchRequest,
             "explain" if !val.is_empty() => {
                 explain = parse_bool_param(raw_k, &val)?;
             }
+            // An index with its own field names may have one called `profile`, and then this is a
+            // filter. Those indexes take the option in a POST body only.
+            "profile" if mapper.is_plain() => {
+                profile = !val.is_empty() && parse_bool_param(raw_k, &val)?;
+            }
             "highlight_pre" if !val.is_empty() => highlight_pre = Some(val),
             "highlight_post" if !val.is_empty() => highlight_post = Some(val),
             "snippet_chars" if !val.is_empty() => {
@@ -695,7 +705,7 @@ fn parse_get_search_query(qs: &str, mapper: &DocMapper) -> Result<SearchRequest,
             }
             other => {
                 return Err(format!(
-                    "unknown query parameter `{other}` (use tenant_id, status, category, year_min, year_max, sort_by, limit, offset, exact_total, facets, proximity, highlight_body, highlight_pre, highlight_post, snippet_chars, include_docs, explain, w_title, w_code, w_body)"
+                    "unknown query parameter `{other}` (use tenant_id, status, category, year_min, year_max, sort_by, limit, offset, exact_total, facets, proximity, highlight_body, highlight_pre, highlight_post, snippet_chars, include_docs, explain, profile, w_title, w_code, w_body)"
                 ));
             }
         }
@@ -733,6 +743,7 @@ fn parse_get_search_query(qs: &str, mapper: &DocMapper) -> Result<SearchRequest,
         highlight_post,
         snippet_chars,
         explain,
+        profile,
     }
     .into_search_request();
     req.check_size()?;
@@ -777,6 +788,7 @@ fn write_search_response_json(
         return;
     }
     if resp.facets.is_some()
+        || resp.profile.is_some()
         || resp
             .hits
             .iter()

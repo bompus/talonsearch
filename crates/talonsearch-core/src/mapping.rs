@@ -982,6 +982,9 @@ impl Serialize for Mapped<SearchResponse> {
         if let Some(f) = &self.inner.facets {
             m.serialize_entry("facets", f)?;
         }
+        if let Some(p) = &self.inner.profile {
+            m.serialize_entry("profile", p)?;
+        }
         m.end()
     }
 }

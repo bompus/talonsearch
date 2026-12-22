@@ -2,6 +2,7 @@ mod cursor;
 mod expand;
 mod filter;
 mod phrase;
+pub(crate) mod profile;
 mod scorers;
 
 pub use filter::build_filter_bitmap;
@@ -13,6 +14,7 @@ use self::filter::{
     seg_doc_year,
 };
 use self::phrase::search_l1_phrase_scored;
+use self::profile::Recorder;
 use self::scorers::{
     search_l1_groups_and, search_l1_match_all, search_l1_metas_scored, search_l1_synonym_and,
     search_l1_terms_general,
@@ -106,6 +108,7 @@ fn run_segments_scored<F>(
     all_hits: &mut Vec<InternalHit>,
     total_hits: &mut u64,
     merged_facets: &mut Option<FacetCounts>,
+    recorder: Option<&Recorder>,
     score_one: F,
 ) where
     F: Fn(
@@ -119,10 +122,10 @@ fn run_segments_scored<F>(
         ) -> (Vec<ScoredDoc>, u64)
         + Sync,
 {
-    let run_one = |seg_idx: usize,
-                   seg: &MmapSegment,
-                   ts: &SegmentTombstones,
-                   seg_threshold: f32|
+    let search_one = |seg_idx: usize,
+                      seg: &MmapSegment,
+                      ts: &SegmentTombstones,
+                      seg_threshold: f32|
      -> (Vec<InternalHit>, u64, Option<FacetCounts>) {
         if seg.meta.doc_count == 0 {
             return (Vec::new(), 0, None);
@@ -176,9 +179,26 @@ fn run_segments_scored<F>(
         (seg_hits, seg_total, seg_facets)
     };
 
+    let parallel = prefer_parallel && segments.len() >= PARALLEL_SEG_THRESHOLD;
+    if let Some(r) = recorder {
+        r.segments_start(parallel);
+    }
+    let segment_recorder = recorder.map(Recorder::segments);
+    let run_one = |seg_idx: usize, seg: &MmapSegment, ts: &SegmentTombstones, threshold: f32| {
+        let search = || search_one(seg_idx, seg, ts, threshold);
+        match segment_recorder {
+            None => search(),
+            Some(r) => r.time(seg_idx, seg.meta.doc_count, || {
+                let found = search();
+                let matched = found.1;
+                (found, matched)
+            }),
+        }
+    };
+
     // When `prefer_parallel` is true and there are enough segments, fan out across all segments
     // immediately with lock-free `AtomicU32` threshold propagation (zero serial critical path).
-    if prefer_parallel && segments.len() >= PARALLEL_SEG_THRESHOLD {
+    if parallel {
         let shared_thr = AtomicU32::new(0);
         let per_seg: Vec<(Vec<InternalHit>, u64, Option<FacetCounts>)> = segments
             .par_iter()
@@ -208,6 +228,9 @@ fn run_segments_scored<F>(
                 merge_into_opt_facets(merged_facets, fc);
             }
         }
+        if let Some(r) = recorder {
+            r.segments_end();
+        }
         return;
     }
 
@@ -224,6 +247,9 @@ fn run_segments_scored<F>(
         if let Some(fc) = seg_facets {
             merge_into_opt_facets(merged_facets, fc);
         }
+    }
+    if let Some(r) = recorder {
+        r.segments_end();
     }
 }
 
@@ -290,8 +316,10 @@ fn execute_search_multi_inner(
     req: &SearchRequest,
     unclamped: bool,
 ) -> SearchResponse {
+    let recorder = req.profile.then(Recorder::new);
     if segments.is_empty() {
-        return SearchResponse { hits: Vec::new(), total_hits: 0, facets: None };
+        let profile = recorder.map(|r| Box::new(r.finish(l0.len())));
+        return SearchResponse { hits: Vec::new(), total_hits: 0, facets: None, profile };
     }
     let limit = if unclamped { req.limit.max(1) } else { req.effective_limit() };
     let offset = if unclamped { req.offset } else { req.effective_offset() };
@@ -302,7 +330,7 @@ fn execute_search_multi_inner(
     let custom_sort = req.sort_by != SortBy::Relevance;
 
     // Zero-allocation fast path for the hottest query shape: 1 segment, empty L0, 1 term, no
-    // synonyms/highlights/docs/offset/exclusions/field_weights/custom-sort/explain (Q1/Q2/Q6/Q7).
+    // synonyms/highlights/docs/offset/exclusions/field_weights/custom-sort/explain/profile (Q1/Q2/Q6/Q7).
     if single_clean
         && !req.include_docs
         && offset == 0
@@ -311,6 +339,7 @@ fn execute_search_multi_inner(
         && req.field_weights.is_none()
         && !custom_sort
         && !req.explain
+        && recorder.is_none()
     {
         if let QueryKind::Terms { terms, require_all, field_mask, highlight_body: false } =
             &req.query
@@ -427,6 +456,7 @@ fn execute_search_multi_inner(
                 &mut all_hits,
                 &mut total_hits,
                 &mut merged_facets,
+                recorder.as_ref(),
                 |seg_idx, seg, ts, filter_bm, filter_range, seg_threshold, facet_bm_out| {
                     if *require_all && has_syn && groups.len() >= 2 {
                         let local_idfs: Vec<f32>;
@@ -588,6 +618,7 @@ fn execute_search_multi_inner(
                     &mut all_hits,
                     &mut total_hits,
                     &mut merged_facets,
+                    recorder.as_ref(),
                     |seg_idx, seg, ts, filter_bm, filter_range, seg_threshold, facet_bm_out| {
                         let cm = (!single_clean).then(|| cached_seg_metas[seg_idx].as_slice());
                         search_l1_phrase_scored(
@@ -653,6 +684,7 @@ fn execute_search_multi_inner(
                 &mut all_hits,
                 &mut total_hits,
                 &mut merged_facets,
+                recorder.as_ref(),
             );
             (vec![lower], HighlightMode::Prefix, *highlight_body)
         }
@@ -678,6 +710,7 @@ fn execute_search_multi_inner(
                 &mut all_hits,
                 &mut total_hits,
                 &mut merged_facets,
+                recorder.as_ref(),
             );
             (vec![lower], HighlightMode::Infix, *highlight_body)
         }
@@ -723,6 +756,7 @@ fn execute_search_multi_inner(
                         &mut all_hits,
                         &mut total_hits,
                         &mut merged_facets,
+                        recorder.as_ref(),
                     );
                 } else {
                     execute_infix_and_multi(
@@ -742,6 +776,7 @@ fn execute_search_multi_inner(
                         &mut all_hits,
                         &mut total_hits,
                         &mut merged_facets,
+                        recorder.as_ref(),
                     );
                 }
             }
@@ -772,6 +807,7 @@ fn execute_search_multi_inner(
                 &mut all_hits,
                 &mut total_hits,
                 &mut merged_facets,
+                recorder.as_ref(),
             );
             (Vec::new(), HighlightMode::Terms, false)
         }
@@ -790,6 +826,7 @@ fn execute_search_multi_inner(
                 &mut all_hits,
                 &mut total_hits,
                 &mut merged_facets,
+                recorder.as_ref(),
                 |_seg_idx, seg, ts, filter_bm, filter_range, _thr, facet_bm_out| {
                     search_l1_match_all(
                         seg,
@@ -820,6 +857,10 @@ fn execute_search_multi_inner(
             (Vec::new(), HighlightMode::Terms, false)
         }
     };
+
+    if let Some(r) = &recorder {
+        r.matching_end();
+    }
 
     let effective_sort =
         if matches!(req.query, QueryKind::MatchAll) && req.sort_by == SortBy::Relevance {
@@ -1104,7 +1145,8 @@ fn execute_search_multi_inner(
     }
 
     let facets = if req.need_facets { Some(merged_facets.unwrap_or_default()) } else { None };
-    SearchResponse { hits, total_hits, facets }
+    let profile = recorder.map(|r| Box::new(r.finish(l0.len())));
+    SearchResponse { hits, total_hits, facets, profile }
 }
 
 fn build_hit_explanation(
@@ -1314,6 +1356,7 @@ fn execute_single_term_fast(
             hits: Vec::new(),
             total_hits: 0,
             facets: req.need_facets.then(FacetCounts::default),
+            profile: None,
         };
     }
     let filter_bm = match &resolved {
@@ -1379,7 +1422,7 @@ fn execute_single_term_fast(
     } else {
         None
     };
-    SearchResponse { hits, total_hits, facets }
+    SearchResponse { hits, total_hits, facets, profile: None }
 }
 
 #[expect(clippy::too_many_arguments, reason = "shared multi-segment Prefix/Infix/Fuzzy helper")]
@@ -1402,6 +1445,7 @@ fn execute_expanded_multi<FSeg, FL0>(
     all_hits: &mut Vec<InternalHit>,
     total_hits: &mut u64,
     merged_facets: &mut Option<FacetCounts>,
+    recorder: Option<&Recorder>,
 ) where
     FSeg: Fn(&MmapSegment) -> Vec<u32> + Sync,
     FL0: Fn(&L0Memtable, &mut FxHashSet<String>),
@@ -1503,6 +1547,7 @@ fn execute_expanded_multi<FSeg, FL0>(
         all_hits,
         total_hits,
         merged_facets,
+        recorder,
         |seg_idx, seg, ts, filter_bm, filter_range, seg_threshold, facet_bm_out| {
             let local_metas: Vec<ScoredMeta>;
             let metas: &[ScoredMeta] = if let Some(ref pre) = pre_resolved {
@@ -1607,6 +1652,7 @@ fn execute_infix_and_multi(
     all_hits: &mut Vec<InternalHit>,
     total_hits: &mut u64,
     merged_facets: &mut Option<FacetCounts>,
+    recorder: Option<&Recorder>,
 ) {
     let custom_sort = sort_by != SortBy::Relevance;
     let need_sort_year = matches!(sort_by, SortBy::YearDesc | SortBy::YearAsc);
@@ -1749,6 +1795,7 @@ fn execute_infix_and_multi(
         all_hits,
         total_hits,
         merged_facets,
+        recorder,
         |seg_idx, seg, ts, filter_bm, filter_range, _thr, facet_bm_out| {
             let local_groups: Vec<Vec<ScoredMeta>>;
             let groups: &[Vec<ScoredMeta>] = if let Some(ref pre) = pre_resolved {
