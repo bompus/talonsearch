@@ -32,6 +32,7 @@ All notable changes to TalonSearch are documented in this file.
 
 - Documents with equal scores come back in the same order every time.
 - **Wrong results in Bun's in-process client.** After several thousand searches, `TalonNativeIndex` could go on using an earlier query, or an earlier `status` or `category` filter, and return its results. Node.js, HTTP and the other languages were not affected. `tenant_id` and year filters were always applied correctly.
+- Bun's in-process client keeps long queries, filters and requests in memory until the engine has read them. Nothing guaranteed that before.
 - `talonsearch-pg-cdc` stopped when a change left out a large value the index did not hold.
 - A malformed database URL no longer shows part of the password in the error.
 - `talonsearch-mysql-cdc` indexed `DECIMAL`, binary `JSON`, `TIME` and `TIMESTAMP` columns as unreadable or empty values when a row changed after the first copy.

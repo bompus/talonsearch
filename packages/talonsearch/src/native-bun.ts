@@ -5,6 +5,7 @@ import {
   TalonNativeIndexBase,
   cstr,
   encodeCStringInto,
+  keepAlive,
   nativeLibFilename,
   type NativeBackend,
   type NativeBuildInfo,
@@ -134,26 +135,36 @@ function loadBunBackend(resolvedPath: string): NativeBackend {
     createEmpty(indexDir, schemaJson) {
       const d = cstr(indexDir);
       const s = cstr(schemaJson);
-      return syms.talon_create_empty(ptr(d), ptr(s));
+      const index = syms.talon_create_empty(ptr(d), ptr(s));
+      keepAlive(d, s);
+      return index;
     },
     openOrCreate(indexDir, schemaJson) {
       const d = cstr(indexDir);
       const s = cstr(schemaJson);
-      return syms.talon_open_or_create(ptr(d), ptr(s));
+      const index = syms.talon_open_or_create(ptr(d), ptr(s));
+      keepAlive(d, s);
+      return index;
     },
     buildAndOpen(jsonlPath, indexDir, schemaJson, threads) {
       const j = cstr(jsonlPath);
       const d = cstr(indexDir);
       const s = cstr(schemaJson);
-      return syms.talon_build_and_open(ptr(j), ptr(d), ptr(s), threads);
+      const index = syms.talon_build_and_open(ptr(j), ptr(d), ptr(s), threads);
+      keepAlive(j, d, s);
+      return index;
     },
     open(indexDir) {
       const d = cstr(indexDir);
-      return syms.talon_open(ptr(d));
+      const index = syms.talon_open(ptr(d));
+      keepAlive(d);
+      return index;
     },
     openReadOnlyLive(indexDir) {
       const d = cstr(indexDir);
-      return syms.talon_open_read_only_live(ptr(d));
+      const index = syms.talon_open_read_only_live(ptr(d));
+      keepAlive(d);
+      return index;
     },
     bindFastSearch(handle, outIds, outScores, outTotal) {
       const h = handle as Pointer;
@@ -172,16 +183,18 @@ function loadBunBackend(resolvedPath: string): NativeBackend {
         const qBuf = encodeCStringInto(query, queryScratch);
         const qPtr = qBuf === queryScratch ? queryScratchPtr : ptr(qBuf);
         let stPtr: Pointer | null = null;
+        let stBuf: Uint8Array = statusScratch;
         if (status !== null) {
-          const stBuf = encodeCStringInto(status, statusScratch);
+          stBuf = encodeCStringInto(status, statusScratch);
           stPtr = stBuf === statusScratch ? statusScratchPtr : ptr(stBuf);
         }
         let catPtr: Pointer | null = null;
+        let catBuf: Uint8Array = categoryScratch;
         if (category !== null) {
-          const catBuf = encodeCStringInto(category, categoryScratch);
+          catBuf = encodeCStringInto(category, categoryScratch);
           catPtr = catBuf === categoryScratch ? categoryScratchPtr : ptr(catBuf);
         }
-        return syms.talon_search_fast(
+        const count = syms.talon_search_fast(
           h,
           qPtr,
           limit,
@@ -195,11 +208,17 @@ function loadBunBackend(resolvedPath: string): NativeBackend {
           scoresPtr,
           totalPtr,
         );
+        // Text too long for the kept buffers is in temporary ones.
+        if (qBuf !== queryScratch || stBuf !== statusScratch || catBuf !== categoryScratch) {
+          keepAlive(qBuf, stBuf, catBuf);
+        }
+        return count;
       };
     },
     execJson(handle, cmdJson) {
       const pBuf = cstr(cmdJson);
       const resPtr = syms.talon_exec_json(handle as Pointer, ptr(pBuf));
+      keepAlive(pBuf);
       if (!resPtr) {
         return null;
       }

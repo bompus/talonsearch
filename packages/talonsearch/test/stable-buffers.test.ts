@@ -58,4 +58,23 @@ for (const [name, Index] of [
       expect(() => ids(bad, { enable_proximity_boost: false })).toThrow(bad);
     }
   });
+
+  test(`${name}: long queries and filters reach the engine whole`, () => {
+    using index = Index.openOrCreate(path.join(tmpDir, `${name}-long`));
+    const [a, b] = ["a".repeat(300), "b".repeat(300)];
+    index.upsert([
+      { id: 1, title: "alpha", status: a, category: b },
+      { id: 2, title: "beta", status: b, category: a },
+    ]);
+    const rest = Array.from({ length: 80 }, (_, i) => ` | none${i}`).join("");
+    for (let i = 0; i < 20_000; i++) {
+      const first = i % 2 === 0;
+      const filter = i % 3 === 0 ? { status: first ? a : b } : { category: first ? b : a };
+      const r = index.search((first ? "alpha" : "beta") + rest, { filter });
+      if (r.hits.length !== 1 || r.hits[0]?.id !== (first ? 1 : 2)) {
+        throw new Error(`search ${i} returned ${JSON.stringify(r.hits)}`);
+      }
+    }
+    expect(index.search(`beta${rest}`).hits[0]?.id).toBe(2);
+  });
 }

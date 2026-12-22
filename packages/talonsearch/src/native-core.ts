@@ -141,9 +141,20 @@ export function cstr(s: string): Uint8Array {
   return Buffer.from(`${s}\0`, "utf8");
 }
 
+/**
+ * Call this after a native call that reads `buffers`. The engine only has their addresses, which do
+ * not stop the garbage collector from freeing them during the call. Reading them here does.
+ */
+export function keepAlive(...buffers: Uint8Array[]): void {
+  for (const b of buffers) {
+    lastByte = b.at(-1) ?? 0;
+  }
+}
+export let lastByte = 0;
+
 export function encodeCStringInto(input: string, scratch: Uint8Array): Uint8Array {
   const maxBytes = input.length * 3 + 1;
-  const buf = maxBytes <= scratch.byteLength ? scratch : new Uint8Array(maxBytes);
+  const buf = maxBytes <= scratch.byteLength ? scratch : new Uint8Array(new ArrayBuffer(maxBytes));
   const { written } = textEncoder.encodeInto(input, buf);
   buf[written] = 0;
   return buf;
