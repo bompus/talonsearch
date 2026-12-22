@@ -940,3 +940,22 @@ fn live_docs_rank_as_they_will_once_written() {
         assert_eq!(after, all, "{:?} weights {}", req.query, req.field_weights.is_some());
     }
 }
+
+/// Two words are scored title matches first, so a later doc can hold the place of an equal one that
+/// comes before it.
+#[test]
+fn a_title_match_does_not_displace_an_equal_earlier_doc() {
+    let title = "apple pear f1 f2 f3 f4 f5 f6 f7 f8 f9";
+    let docs: Vec<DocInput> = (1..=89)
+        .map(|id| match id {
+            1 => row(id, 0, "", "apple pear pear", ""),
+            2 => row(id, 0, title, "one two three", ""),
+            3..=78 => row(id, 0, "", "pear one two", ""),
+            _ => row(id, 0, "", "one two three", ""),
+        })
+        .collect();
+    for q in ["apple AND pear", "apple | pear"] {
+        assert_page(&[&[&docs]], q, 1, None, &[1]);
+        assert_page(&[&[&docs]], q, 2, None, &[1, 2]);
+    }
+}

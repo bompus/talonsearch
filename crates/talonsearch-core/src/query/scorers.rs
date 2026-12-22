@@ -2119,6 +2119,8 @@ pub(super) fn search_or_bmw_2(
         } else {
             u32::MAX
         };
+        // A doc from the title pass can hold the place of an equal one that comes before it.
+        let cut = |t: f32| if skip_both_title { just_below(t) } else { t };
         let pass2_max_prox = if !inline_proximity {
             0.0
         } else if skip_both_title {
@@ -2156,13 +2158,13 @@ pub(super) fn search_or_bmw_2(
 
             if da == db {
                 let max_pair = a.term_max_score + b.term_max_score + pass2_max_prox;
-                if has_cutoff && max_pair <= threshold {
+                if has_cutoff && max_pair <= cut(threshold) {
                     break;
                 }
                 let (bm_a, end_a) = (a.hdr.block_max_score(a.term_idf), a.hdr.last_doc);
                 let (bm_b, end_b) = (b.hdr.block_max_score(b.term_idf), b.hdr.last_doc);
                 let b_prox = block_prox_bound(&a.hdr, &b.hdr);
-                if has_cutoff && bm_a + bm_b + b_prox <= threshold {
+                if has_cutoff && bm_a + bm_b + b_prox <= cut(threshold) {
                     let target = end_a.min(end_b).saturating_add(1).max(da.saturating_add(1));
                     a.advance_to(bp, target);
                     b.advance_to(bp, target);
@@ -2187,7 +2189,7 @@ pub(super) fn search_or_bmw_2(
                             } else {
                                 prox_unit
                             };
-                            if !has_cutoff || base_sc + doc_max_prox > threshold {
+                            if !has_cutoff || base_sc + doc_max_prox > cut(threshold) {
                                 let allowed_fields =
                                     u8::from(both_title) | (u8::from(both_tc) << 1) | 0b100;
                                 a.current_positions(bp, &seg.positions_mmap, pa, sa);
@@ -2209,9 +2211,9 @@ pub(super) fn search_or_bmw_2(
                 }
                 a.next_doc(bp);
                 b.next_doc(bp);
-            } else if !has_cutoff || a.term_max_score > threshold {
+            } else if !has_cutoff || a.term_max_score > cut(threshold) {
                 let (bm_a, end_a) = (a.hdr.block_max_score(a.term_idf), a.hdr.last_doc);
-                if has_cutoff && bm_a <= threshold {
+                if has_cutoff && bm_a <= cut(threshold) {
                     let target = end_a.saturating_add(1).min(db).max(da.saturating_add(1));
                     a.advance_to(bp, target);
                     continue;
@@ -2225,14 +2227,14 @@ pub(super) fn search_or_bmw_2(
             } else {
                 if db == u32::MAX
                     || db > hi_bound
-                    || a.term_max_score + b.term_max_score + pass2_max_prox <= threshold
+                    || a.term_max_score + b.term_max_score + pass2_max_prox <= cut(threshold)
                 {
                     break;
                 }
                 let (bm_a, end_a) = a.shallow_seek_block_max(db);
                 let (bm_b, end_b) = (b.hdr.block_max_score(b.term_idf), b.hdr.last_doc);
                 let b_prox = block_prox_bound(a.shallow_block(db), &b.hdr);
-                if bm_a + bm_b + b_prox <= threshold {
+                if bm_a + bm_b + b_prox <= cut(threshold) {
                     let target = end_a.min(end_b).saturating_add(1).max(db.saturating_add(1));
                     a.advance_to(bp, target);
                     b.advance_to(bp, target);
@@ -2735,6 +2737,8 @@ pub(super) fn search_and_2(
         {
             return;
         }
+        // A doc from the title pass can hold the place of an equal one that comes before it.
+        let cut = |t: f32| if skip_both_title { just_below(t) } else { t };
         let pass2_max_prox = if !inline_proximity {
             0.0
         } else if skip_both_title {
@@ -2772,7 +2776,7 @@ pub(super) fn search_and_2(
             }
             let has_cutoff = seeded || heap.len() == limit;
             if has_cutoff {
-                if c0.term_max_score + c1.term_max_score + pass2_max_prox <= threshold {
+                if c0.term_max_score + c1.term_max_score + pass2_max_prox <= cut(threshold) {
                     break;
                 }
                 let (bm1, end1) = c1.shallow_seek_block_max(target);
@@ -2781,7 +2785,7 @@ pub(super) fn search_and_2(
                 }
                 let bm0 = c0.hdr.block_max_score(c0.term_idf);
                 let b_prox = block_prox_bound(&c0.hdr, c1.shallow_block(target));
-                if bm0 + bm1 + b_prox <= threshold {
+                if bm0 + bm1 + b_prox <= cut(threshold) {
                     let jump = c0.hdr.last_doc.min(end1).saturating_add(1);
                     c0.advance_to(bp, jump);
                     continue;
@@ -2813,7 +2817,7 @@ pub(super) fn search_and_2(
                         } else {
                             prox_unit
                         };
-                        if !has_cutoff || base_sc + doc_max_prox > threshold {
+                        if !has_cutoff || base_sc + doc_max_prox > cut(threshold) {
                             let allowed_fields =
                                 u8::from(both_title) | (u8::from(both_tc) << 1) | 0b100;
                             c0.current_positions(bp, &seg.positions_mmap, p0, s0);
