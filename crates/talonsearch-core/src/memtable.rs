@@ -131,7 +131,7 @@ pub(crate) fn read_wal(path: &Path, from: u64, upto: u64) -> std::io::Result<Vec
 pub struct L0Memtable {
     /// Average field lengths that word counts here are scaled by. They stay the same for as long as
     /// the WAL does, so replaying it gives every document the same score.
-    avgdl: [f32; 3],
+    avgdl: RwLock<[f32; 3]>,
     count: AtomicUsize,
     inner: RwLock<L0Inner>,
     /// `None` for readers. Held from the append until the change is in `inner`, so both take
@@ -165,7 +165,7 @@ impl L0Memtable {
     ) -> std::io::Result<(Self, FxHashSet<u64>, u64)> {
         let mut ids = Vec::new();
         let mut mem = Self {
-            avgdl,
+            avgdl: RwLock::new(avgdl),
             count: AtomicUsize::new(0),
             inner: RwLock::new(L0Inner {
                 docs: Vec::new(),
@@ -244,8 +244,13 @@ impl L0Memtable {
         c
     }
 
-    pub(crate) const fn avgdl(&self) -> [f32; 3] {
-        self.avgdl
+    pub(crate) fn avgdl(&self) -> [f32; 3] {
+        *self.avgdl.read()
+    }
+
+    /// Only while the WAL is empty.
+    pub(crate) fn set_avgdl(&self, avgdl: [f32; 3]) {
+        *self.avgdl.write() = avgdl;
     }
 
     #[inline]
@@ -335,12 +340,13 @@ impl L0Memtable {
     /// Append a batch of CRC32-framed Upserts with a single WAL flush and single memtable lock.
     /// Batches of `>= 64` documents tokenize and serialize in parallel while preserving input order.
     pub fn insert_batch(&self, docs: Vec<DocInput>, schema: &IndexSchema) -> std::io::Result<u64> {
+        let avgdl = self.avgdl();
         let (payloads, prepared): (Vec<WalFrame>, Vec<PreparedL0Doc>) = if docs.len() >= 64 {
             let encoded: std::io::Result<Vec<(WalFrame, PreparedL0Doc)>> = docs
                 .into_par_iter()
                 .map(|doc| {
                     let payload = encode_wal_doc(&doc)?;
-                    let prep = prepare_l0_doc(doc, schema, self.avgdl);
+                    let prep = prepare_l0_doc(doc, schema, avgdl);
                     Ok((payload, prep))
                 })
                 .collect();
@@ -350,8 +356,7 @@ impl L0Memtable {
             for d in &docs {
                 payloads.push(encode_wal_doc(d)?);
             }
-            let prepared =
-                docs.into_iter().map(|doc| prepare_l0_doc(doc, schema, self.avgdl)).collect();
+            let prepared = docs.into_iter().map(|doc| prepare_l0_doc(doc, schema, avgdl)).collect();
             (payloads, prepared)
         };
 
@@ -410,7 +415,7 @@ impl L0Memtable {
     }
 
     fn apply_upsert_in_mem(&self, doc: DocInput, schema: &IndexSchema) {
-        let (doc, surfaces, postings) = prepare_l0_doc(doc, schema, self.avgdl);
+        let (doc, surfaces, postings) = prepare_l0_doc(doc, schema, self.avgdl());
         let mut guard = self.inner.write();
         if apply_prepared_locked(&mut guard, doc, surfaces, postings) {
             self.count.fetch_add(1, Ordering::Release);

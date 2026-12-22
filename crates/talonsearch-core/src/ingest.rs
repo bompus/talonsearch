@@ -52,6 +52,8 @@ pub(crate) struct SyncState {
     held_bytes: usize,
     received: usize,
     report: SyncReport,
+    /// Everything is applied, and only the wait for the disk is left.
+    applied: bool,
 }
 
 /// What a sync changed.
@@ -211,13 +213,14 @@ impl EngineCore {
             held_bytes: 0,
             received: 0,
             report: SyncReport::default(),
+            applied: false,
         });
         Ok(token)
     }
 
     fn with_sync<R>(&self, token: &str, f: impl FnOnce(&mut SyncState) -> R) -> io::Result<R> {
         match self.sync.lock().as_mut() {
-            Some(s) if s.token == token => Ok(f(s)),
+            Some(s) if s.token == token && !s.applied => Ok(f(s)),
             _ => Err(io::Error::new(
                 io::ErrorKind::NotFound,
                 "sync not found: it finished, was cancelled, was replaced by a newer sync, or the server restarted; start it again",
@@ -320,11 +323,27 @@ impl EngineCore {
     }
 
     /// Finishes a sync by deleting documents in scope that were not sent. An empty sync is refused
-    /// unless `allow_empty`, because it usually means the source query failed.
+    /// unless `allow_empty`, because it usually means the source query failed. If only the wait for
+    /// the disk fails, calling it again waits again.
     pub fn sync_commit(&self, token: &str, allow_empty: bool) -> io::Result<SyncReport> {
         self.ensure_writable()?;
+        let applied =
+            self.sync.lock().as_ref().filter(|s| s.applied && s.token == token).map(|s| s.report);
+        let report = match applied {
+            Some(report) => report,
+            None => self.sync_apply(token, allow_empty)?,
+        };
+        self.sync_wal()?;
+        let mut session = self.sync.lock();
+        if session.as_ref().is_some_and(|s| s.token == token) {
+            *session = None;
+        }
+        Ok(report)
+    }
+
+    fn sync_apply(&self, token: &str, allow_empty: bool) -> io::Result<SyncReport> {
         self.make_room()?;
-        let w = self.write_lock.lock();
+        let _w = self.write_lock.lock();
         let scope = self.with_sync(token, |s| s.scope.clone())?;
         let live = self.live_ids(&scope);
         let (stale, mut report) = self.with_sync(token, |s| {
@@ -343,9 +362,10 @@ impl EngineCore {
             self.delete_batch_locked(chunk)?;
         }
         report.deleted = stale.len();
-        *self.sync.lock() = None;
-        drop(w);
-        self.sync_wal()?;
+        self.with_sync(token, |s| {
+            s.report = report;
+            s.applied = true;
+        })?;
         Ok(report)
     }
 

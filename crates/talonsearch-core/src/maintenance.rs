@@ -17,7 +17,7 @@ use crate::{
     aggregate_meta, default_threads, sync_dir, write_tombstone_file, EngineCore, EngineSnapshot,
     ManifestSegment,
 };
-use parking_lot::Mutex;
+use parking_lot::{Condvar, Mutex};
 use roaring::RoaringBitmap;
 use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom};
@@ -26,7 +26,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread::JoinHandle;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 /// Documents in memory start moving to a segment at this many, or at this many WAL bytes.
 const FLUSH_AT_DOCS: usize = 32_768;
@@ -35,8 +35,9 @@ const FLUSH_AT_WAL_BYTES: u64 = 32 * 1024 * 1024;
 const FULL_FACTOR: usize = 8;
 /// A write waits for a merge once this many segments are due for one.
 const MAX_DUE_SEGMENTS: usize = 32;
-/// A background job that failed is not tried again sooner than this.
+/// A background job that failed is tried again after this long, then after twice as long each time.
 const RETRY_AFTER: Duration = Duration::from_secs(1);
+const MAX_RETRY_AFTER: Duration = Duration::from_secs(60);
 /// Bytes written during a flush that are small enough to carry over under the write lock.
 const TAIL_UNDER_LOCK: u64 = 64 * 1024;
 
@@ -49,6 +50,8 @@ const NEXT_WAL: [&str; 2] = ["l0.wal.tmp", "l0.wal.locked.tmp"];
 #[derive(Default)]
 struct Worker {
     state: Mutex<WorkerState>,
+    /// Ends the wait before another attempt.
+    wake: Condvar,
 }
 
 #[derive(Default)]
@@ -56,9 +59,9 @@ struct WorkerState {
     thread: Option<JoinHandle<()>>,
     running: bool,
     wanted: bool,
-    /// Set after a failed run, to the time of the next attempt. If attempts keep failing, writes do
-    /// the work themselves once memory is full, so the caller sees the error.
-    retry_at: Option<Instant>,
+    /// The last run failed and the thread is waiting to try again. If attempts keep failing, writes
+    /// do the work themselves once memory is full, so the caller sees the error.
+    waiting: bool,
 }
 
 #[derive(Default)]
@@ -128,10 +131,29 @@ impl Drop for Built {
     }
 }
 
+/// Files that nothing on disk refers to yet. They are deleted unless they are kept.
+#[derive(Default)]
+pub(crate) struct NewFiles(Vec<PathBuf>);
+
+impl NewFiles {
+    pub(crate) fn keep(&mut self) {
+        self.0.clear();
+    }
+}
+
+impl Drop for NewFiles {
+    fn drop(&mut self) {
+        for f in &self.0 {
+            let _ = fs::remove_file(f);
+        }
+    }
+}
+
 /// The next memtable and its WAL, filled with what is written while a flush runs.
 pub(crate) struct Tail {
     pub(crate) l0: L0Memtable,
-    path: PathBuf,
+    /// Its WAL, until that takes the place of the current one.
+    file: NewFiles,
     source: File,
     copied: u64,
     len: u64,
@@ -145,6 +167,7 @@ pub(crate) struct NextSegments {
     pub(crate) tombstones: Vec<SegmentTombstones>,
     pub(crate) obsolete_files: Vec<PathBuf>,
     pub(crate) obsolete_dirs: Vec<PathBuf>,
+    pub(crate) written: NewFiles,
 }
 
 impl NextSegments {
@@ -155,7 +178,18 @@ impl NextSegments {
             tombstones: Vec::with_capacity(n),
             obsolete_files: Vec::new(),
             obsolete_dirs: Vec::new(),
+            written: NewFiles::default(),
         }
+    }
+
+    pub(crate) fn write_tombstones(
+        &mut self,
+        core: &EngineCore,
+        name: &str,
+        dead: &RoaringBitmap,
+    ) -> io::Result<()> {
+        self.written.0.push(core.root_dir.join(name));
+        write_tombstone_file(&core.root_dir, name, dead)
     }
 
     pub(crate) fn push(
@@ -368,9 +402,10 @@ impl EngineCore {
         let avgdl = aggregate_meta(&segments, &tombstones).avgdl();
         let path = self.root_dir.join(name);
         let _ = fs::remove_file(&path);
+        let file = NewFiles(vec![path.clone()]);
         let (l0, _, _) =
             L0Memtable::open_with_mode(Some(&path), true, u64::MAX, &self.schema, avgdl)?;
-        Ok(Tail { l0, path, source, copied: start.wal_offset, len: 0, ids: Vec::new() })
+        Ok(Tail { l0, file, source, copied: start.wal_offset, len: 0, ids: Vec::new() })
     }
 
     fn extend_tail(&self, tail: &mut Tail, upto: u64) -> io::Result<()> {
@@ -410,8 +445,7 @@ impl EngineCore {
                 next.retire(self, entry);
                 continue;
             }
-            let file =
-                self.persist_kept_tombstone(next_gen, entry, ts, &mut next.obsolete_files)?;
+            let file = self.persist_kept_tombstone(next_gen, entry, ts, &mut next)?;
             next.push(entry.name.clone(), file, Arc::clone(seg), ts.persisted());
         }
         for (name, seg) in &built.segments {
@@ -427,8 +461,9 @@ impl EngineCore {
     }
 
     /// Puts the next WAL in place of the current one.
-    pub(crate) fn replace_wal(&self, tail: Tail) -> io::Result<(L0Memtable, u64)> {
-        fs::rename(&tail.path, self.root_dir.join(WAL))?;
+    pub(crate) fn replace_wal(&self, mut tail: Tail) -> io::Result<(L0Memtable, u64)> {
+        fs::rename(&tail.file.0[0], self.root_dir.join(WAL))?;
+        tail.file.keep();
         sync_dir(&self.root_dir)?;
         Ok((tail.l0, tail.len))
     }
@@ -508,7 +543,7 @@ impl EngineCore {
                         None
                     } else {
                         let file = format!("tomb_{next_gen}_{name}.roar");
-                        write_tombstone_file(&self.root_dir, &file, dead)?;
+                        next.write_tombstones(self, &file, dead)?;
                         Some(file)
                     };
                     let ts = SegmentTombstones::from_bitmap(dead.clone());
@@ -581,11 +616,9 @@ impl EngineCore {
         drop(s);
         if full {
             self.flush_l0(default_threads())?;
-            self.maintenance.flusher.state.lock().retry_at = None;
         }
         if many {
             self.compact_tiered(default_threads())?;
-            self.maintenance.merger.state.lock().retry_at = None;
         }
         Ok(())
     }
@@ -599,9 +632,7 @@ impl EngineCore {
 
     fn start(&self, job: Job) {
         let mut w = self.worker(job).state.lock();
-        if w.retry_at.is_some_and(|t| Instant::now() < t)
-            || self.maintenance.closing.load(Ordering::Acquire)
-        {
+        if self.maintenance.closing.load(Ordering::Acquire) {
             return;
         }
         w.wanted = true;
@@ -615,20 +646,19 @@ impl EngineCore {
             Job::Flush => "talon-flush",
             Job::Merge => "talon-merge",
         };
-        match std::thread::Builder::new().name(name.into()).spawn(move || core.work(job)) {
-            Ok(t) => {
-                w.running = true;
-                if let Some(finished) = w.thread.replace(t) {
-                    let _ = finished.join();
-                }
+        // Without a thread, the next write tries again.
+        if let Ok(t) = std::thread::Builder::new().name(name.into()).spawn(move || core.work(job)) {
+            w.running = true;
+            if let Some(finished) = w.thread.replace(t) {
+                let _ = finished.join();
             }
-            Err(_) => w.retry_at = Some(Instant::now() + RETRY_AFTER),
         }
     }
 
     fn work(&self, job: Job) {
         // Leave half the cores to searches and writes.
         let threads = (default_threads() / 2).max(1);
+        let mut pause = RETRY_AFTER;
         loop {
             {
                 let mut w = self.worker(job).state.lock();
@@ -639,13 +669,17 @@ impl EngineCore {
                 w.wanted = false;
             }
             let done = catch_unwind(AssertUnwindSafe(|| self.run(job, threads)));
-            let mut w = self.worker(job).state.lock();
             if matches!(done, Ok(Ok(()))) {
-                w.retry_at = None;
-            } else {
-                w.retry_at = Some(Instant::now() + RETRY_AFTER);
-                w.running = false;
-                return;
+                pause = RETRY_AFTER;
+                continue;
+            }
+            let mut w = self.worker(job).state.lock();
+            if !self.maintenance.is_closing() {
+                w.wanted = true;
+                w.waiting = true;
+                self.worker(job).wake.wait_for(&mut w, pause);
+                w.waiting = false;
+                pause = (pause * 2).min(MAX_RETRY_AFTER);
             }
         }
     }
@@ -686,17 +720,23 @@ impl EngineCore {
         self.maintenance.closing.store(true, Ordering::Release);
         for job in [Job::Flush, Job::Merge] {
             let thread = self.worker(job).state.lock().thread.take();
+            self.worker(job).wake.notify_all();
             if let Some(t) = thread {
                 let _ = t.join();
             }
         }
     }
 
-    /// Waits until no background job is running or due.
+    /// Waits until no background job is running. One that failed and waits to try again is not.
     #[doc(hidden)]
     pub fn wait_for_maintenance(&self) {
         for job in [Job::Flush, Job::Merge] {
-            while self.worker(job).state.lock().running {
+            loop {
+                let w = self.worker(job).state.lock();
+                if !w.running || w.waiting {
+                    break;
+                }
+                drop(w);
                 std::thread::sleep(Duration::from_millis(1));
             }
         }
@@ -744,9 +784,10 @@ pub(crate) mod tests {
     use crate::{IndexSchema, TalonEngine};
     use std::io::Write;
     use std::path::Path;
+    use std::time::Instant;
 
     thread_local! {
-        /// Directory syncs on this thread until one fails, or `None`.
+        /// Directory syncs and `sync_wal` calls on this thread until one fails, or `None`.
         static SYNCS_LEFT: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
     }
 
@@ -762,7 +803,7 @@ pub(crate) mod tests {
         }
     }
 
-    pub(crate) fn fail_this_dir_sync() -> bool {
+    pub(crate) fn fail_this_sync() -> bool {
         let left = SYNCS_LEFT.get();
         SYNCS_LEFT.set(left.and_then(|n| n.checked_sub(1)));
         left == Some(0)
@@ -810,7 +851,7 @@ pub(crate) mod tests {
         eng.upsert_live(doc(1, 2)).unwrap();
         let cur = eng.snap.load_full();
         eng.extend_tail(&mut tail, cur.wal_offset).unwrap();
-        tail.path = eng.root_dir.join("missing");
+        tail.file.0[0] = eng.root_dir.join("missing");
         assert!(eng.publish_flushed_locked(&cur, built, tail).is_err());
     }
 
@@ -884,6 +925,23 @@ pub(crate) mod tests {
                 assert_eq!(year(&eng, 1), Some(3));
             }
         }
+    }
+
+    #[test]
+    fn a_sync_whose_last_disk_wait_failed_can_be_committed_again() {
+        let (eng, _dir) = setup("commit_again");
+        eng.upsert_live(doc(2, 1)).unwrap();
+        let token = eng.sync_begin(crate::FilterSpec::default()).unwrap();
+        eng.sync_put(&token, vec![doc(1, 2)]).unwrap();
+        SYNCS_LEFT.set(Some(0));
+        assert!(eng.sync_commit(&token, false).is_err());
+        // Someone else's document must survive the second commit.
+        eng.upsert_live(doc(3, 1)).unwrap();
+        assert!(eng.sync_put(&token, vec![doc(4, 1)]).is_err());
+        let report = eng.sync_commit(&token, false).unwrap();
+        assert_eq!((report.written, report.deleted), (1, 1));
+        assert_eq!((year(&eng, 1), year(&eng, 2), year(&eng, 3)), (Some(2), None, Some(1)));
+        assert!(eng.sync_commit(&token, false).is_err());
     }
 
     #[test]
@@ -1030,7 +1088,7 @@ pub(crate) mod tests {
     #[test]
     fn failed_flushes_leave_no_segments_behind() {
         let (eng, dir) = setup("leak");
-        eng.upsert_live(doc(2, 1)).unwrap();
+        eng.upsert_batch_live(vec![doc(1, 2), doc(2, 1)]).unwrap();
         let blocker = dir.0.join("manifest.json.tmp");
         fs::create_dir(&blocker).unwrap();
         for _ in 0..3 {
@@ -1038,6 +1096,12 @@ pub(crate) mod tests {
         }
         assert!(eng.ingest_segment_from_docs(&[doc(3, 1)], 1).is_err());
         assert_eq!(segment_dirs(&dir.0), 1);
+        let left: Vec<_> = fs::read_dir(&dir.0)
+            .unwrap()
+            .map(|f| f.unwrap().file_name().into_string().unwrap())
+            .filter(|n| n.starts_with("tomb_") || n.starts_with("l0.wal."))
+            .collect();
+        assert!(left.is_empty(), "{left:?}");
         fs::remove_dir(&blocker).unwrap();
         eng.flush_l0(1).unwrap();
         assert_eq!(year(&eng, 2), Some(1));
@@ -1170,6 +1234,43 @@ pub(crate) mod tests {
         let took = *took.lock();
         assert!(took > Duration::ZERO && took < Duration::from_millis(900), "{took:?}");
         assert_eq!(year(&eng, 1), Some(3));
+    }
+
+    #[test]
+    fn a_small_write_after_a_bulk_load_scores_like_the_rest() {
+        let (eng, dir) = setup("bulk_scores");
+        let long = |id| DocInput {
+            id,
+            title: "leave".into(),
+            body: "leave ".to_owned() + &"filler ".repeat(400),
+            ..DocInput::default()
+        };
+        eng.ingest_segment_from_docs(&(10..60).map(long).collect::<Vec<_>>(), 1).unwrap();
+        eng.delete_live(1).unwrap();
+        eng.flush_l0(1).unwrap();
+        eng.ingest_segment_from_docs(&[long(60)], 1).unwrap();
+        eng.upsert_live(long(61)).unwrap();
+        let same = |e: &TalonEngine| {
+            let hits = e.search_parsed("leave", 100).hits;
+            assert_eq!(hits.len(), 52);
+            assert!(hits.iter().all(|h| (h.score - hits[0].score).abs() < 1e-3), "{hits:?}");
+        };
+        same(&eng);
+        same(&TalonEngine::open_read_only_live(&dir.0).unwrap());
+        drop(eng);
+        same(&TalonEngine::open(&dir.0).unwrap());
+    }
+
+    #[test]
+    fn closing_does_not_wait_for_the_next_attempt() {
+        let (eng, dir) = setup("close_retry");
+        fs::create_dir(dir.0.join(NEXT_WAL[0])).unwrap();
+        eng.upsert_batch_live((0..FLUSH_AT_DOCS as u64).map(|i| doc(i, 1)).collect()).unwrap();
+        eng.wait_for_maintenance();
+        assert!(eng.maintenance.flusher.state.lock().waiting);
+        let t = Instant::now();
+        drop(eng);
+        assert!(t.elapsed() < Duration::from_millis(800), "{:?}", t.elapsed());
     }
 
     #[test]

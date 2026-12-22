@@ -140,13 +140,16 @@ fn invalid_input(msg: impl Into<String>) -> std::io::Error {
 
 fn write_atomic_durable(dir: &Path, file_name: &str, bytes: &[u8]) -> std::io::Result<()> {
     let tmp = dir.join(format!("{file_name}.tmp"));
-    let dst = dir.join(file_name);
-    {
+    let replaced = (|| {
         let mut f = File::create(&tmp)?;
         f.write_all(bytes)?;
         f.sync_data()?;
+        fs::rename(&tmp, dir.join(file_name))
+    })();
+    if replaced.is_err() {
+        let _ = fs::remove_file(&tmp);
     }
-    fs::rename(&tmp, &dst)?;
+    replaced?;
     sync_dir(dir)
 }
 
@@ -154,7 +157,7 @@ fn write_atomic_durable(dir: &Path, file_name: &str, bytes: &[u8]) -> std::io::R
 /// directory.
 pub(crate) fn sync_dir(dir: &Path) -> std::io::Result<()> {
     #[cfg(test)]
-    if maintenance::tests::fail_this_dir_sync() {
+    if maintenance::tests::fail_this_sync() {
         return Err(std::io::Error::other("injected"));
     }
     if cfg!(unix) {
@@ -506,6 +509,8 @@ impl TalonEngine {
             let s =
                 EngineCore::load_snapshot_from_manifest(root_dir, &schema, Access::Write, None)?;
             let shm = ShmWriter::open_or_create(&shm_path, s.generation, s.wal_offset)?;
+            // The WAL may be new, and syncing its contents does not save its name.
+            sync_dir(root_dir)?;
             (s, Some(shm), None)
         } else {
             let shm = ShmReader::open(&shm_path)?;
@@ -713,6 +718,10 @@ impl EngineCore {
     /// searches go on meanwhile.
     pub fn sync_wal(&self) -> std::io::Result<()> {
         self.ensure_writable()?;
+        #[cfg(test)]
+        if maintenance::tests::fail_this_sync() {
+            return Err(std::io::Error::other("injected"));
+        }
         // Documents that have left this memtable since are in a segment or a WAL already on disk.
         self.snap.load_full().l0.sync_wal()
     }
@@ -942,7 +951,7 @@ impl EngineCore {
     fn commit_generation_locked(
         &self,
         cur: &EngineSnapshot,
-        next: NextSegments,
+        mut next: NextSegments,
         built: &mut Built,
         tail: Option<Tail>,
     ) -> std::io::Result<()> {
@@ -950,34 +959,42 @@ impl EngineCore {
         self.crash_point("before the manifest", Some(cur));
         let generation = cur.generation + 1;
         let meta = aggregate_meta(&next.segments, &next.tombstones);
+        // An empty WAL has no scores to keep, so its next documents use the new averages.
+        let wal_avgdl = match &tail {
+            Some(t) => t.l0.avgdl(),
+            None if cur.wal_offset == 0 => meta.avgdl(),
+            None => cur.l0.avgdl(),
+        };
         let written = Self::write_manifest_atomic(
             &self.root_dir,
             &EngineManifest {
                 generation,
                 segments: next.entries.clone(),
                 next_seg_id: self.maintenance.next_seg_id.load(Ordering::Relaxed),
-                wal_avgdl: Some(tail.as_ref().map_or(&*cur.l0, |t| &t.l0).avgdl()),
+                wal_avgdl: Some(wal_avgdl),
             },
         );
         if let Err(e) = written {
             // The new manifest may be in place all the same, if only the sync after it failed.
             if !Self::read_manifest(&self.root_dir).is_ok_and(|m| m.generation != generation) {
                 built.keep();
+                next.written.keep();
                 self.half_published.store(true, Ordering::Release);
             }
             return Err(e);
         }
         built.keep();
+        next.written.keep();
         self.crash_point("after the manifest", Some(cur));
         // After a crash here, replaying the old WAL over the new segments gives the same documents.
-        let (l0, wal_offset) = match tail {
-            Some(t) => {
-                let (l0, len) = self
-                    .replace_wal(t)
-                    .inspect_err(|_| self.half_published.store(true, Ordering::Release))?;
-                (Arc::new(l0), len)
-            }
-            None => (Arc::clone(&cur.l0), cur.wal_offset),
+        let (l0, wal_offset) = if let Some(t) = tail {
+            let (l0, len) = self
+                .replace_wal(t)
+                .inspect_err(|_| self.half_published.store(true, Ordering::Release))?;
+            (Arc::new(l0), len)
+        } else {
+            cur.l0.set_avgdl(wal_avgdl);
+            (Arc::clone(&cur.l0), cur.wal_offset)
         };
         self.snap.store(Arc::new(EngineSnapshot {
             generation,
@@ -1016,7 +1033,7 @@ impl EngineCore {
         next_gen: u64,
         entry: &ManifestSegment,
         ts: &SegmentTombstones,
-        obsolete_files: &mut Vec<PathBuf>,
+        next: &mut NextSegments,
     ) -> std::io::Result<Option<String>> {
         if !ts.is_dirty() {
             if let Some(ref existing) = entry.tombstone_file {
@@ -1026,14 +1043,14 @@ impl EngineCore {
             }
         }
         if let Some(ref old_tf) = entry.tombstone_file {
-            obsolete_files.push(self.root_dir.join(old_tf));
+            next.obsolete_files.push(self.root_dir.join(old_tf));
         }
         if ts.is_empty() {
             return Ok(None);
         }
         let tf_name = format!("tomb_{next_gen}_{}.roar", entry.name);
         let bm = ts.to_roaring();
-        write_tombstone_file(&self.root_dir, &tf_name, &bm)?;
+        next.write_tombstones(self, &tf_name, &bm)?;
         Ok(Some(tf_name))
     }
 
@@ -1108,7 +1125,7 @@ impl EngineCore {
                 (existing_ts.clone(), None)
             } else if changed || entry.tombstone_file.is_none() {
                 let tf = format!("tomb_{next_gen}_{}.roar", entry.name);
-                write_tombstone_file(&self.root_dir, &tf, &bm)?;
+                next.write_tombstones(self, &tf, &bm)?;
                 if let Some(ref old_tf) = entry.tombstone_file {
                     next.obsolete_files.push(self.root_dir.join(old_tf));
                 }

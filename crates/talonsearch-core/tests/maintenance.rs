@@ -259,9 +259,13 @@ fn a_failed_background_flush_is_tried_again() {
     eng.wait_for_maintenance();
     assert_eq!(eng.l0_len(), 32_768);
     fs::remove_dir(&blocker).unwrap();
-    std::thread::sleep(std::time::Duration::from_millis(1_100));
-    eng.upsert_live(doc(1, 2)).unwrap();
-    eng.wait_for_maintenance();
+    // Without another write.
+    for _ in 0..50 {
+        if eng.l0_len() == 0 {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
     assert_eq!(eng.l0_len(), 0);
-    assert_eq!(eng.get_doc(1).unwrap().year, 2);
+    assert_eq!(eng.get_doc(1).unwrap().year, 1);
 }
