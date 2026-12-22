@@ -1383,6 +1383,33 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn replaced_and_deleted_documents_in_memory_do_not_change_the_order() {
+        let of = |id: u64, body: &str| DocInput { id, body: body.into(), ..DocInput::default() };
+        let (once, _once_dir) = setup("replaced_once");
+        let (often, _often_dir) = setup("replaced_often");
+        for n in 0..40 {
+            often.upsert_live(of(2, "leave policy")).unwrap();
+            often.upsert_live(of(50 + n, "leave policy")).unwrap();
+            often.delete_live(50 + n).unwrap();
+        }
+        for eng in [&once, &often] {
+            eng.upsert_live(of(2, "leave")).unwrap();
+            eng.upsert_live(of(3, "overtime")).unwrap();
+            eng.upsert_live(of(4, "leave overtime")).unwrap();
+            eng.upsert_live(of(5, "policy")).unwrap();
+        }
+        for q in
+            ["leave", "leave | overtime", "leave overtime", "\"leave overtime\"", "leav* | over*"]
+        {
+            let ranked = |e: &TalonEngine| -> Vec<(u64, f32)> {
+                e.search_parsed(q, 50).hits.iter().map(|h| (h.id, h.score)).collect()
+            };
+            assert!(!ranked(&once).is_empty(), "{q}");
+            assert_eq!(ranked(&often), ranked(&once), "{q}");
+        }
+    }
+
+    #[test]
     fn nothing_writes_to_the_directory_of_a_closed_index() {
         for round in 0..20u64 {
             let (eng, dir) = setup("closed");

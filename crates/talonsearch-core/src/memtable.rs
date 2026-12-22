@@ -72,6 +72,17 @@ pub struct L0Inner {
     pub surfaces: FxHashMap<String, (String, bool)>,
 }
 
+impl L0Inner {
+    /// How many documents in `plist` are live. Replaced and deleted ones stay in it until a flush.
+    fn live_df(&self, plist: &[L0Posting]) -> u32 {
+        // Every live document has an entry in `id_to_local`, and no other has.
+        if self.id_to_local.len() == self.docs.len() {
+            return plist.len() as u32;
+        }
+        plist.iter().filter(|p| self.docs[p.local_idx as usize].live).count() as u32
+    }
+}
+
 /// Append side of the write-ahead log.
 struct Wal {
     file: File,
@@ -275,7 +286,8 @@ impl L0Memtable {
         if self.is_empty() {
             return 0;
         }
-        self.inner.read().postings.get(stem).map_or(0, |v| v.len() as u32)
+        let guard = self.inner.read();
+        guard.postings.get(stem).map_or(0, |plist| guard.live_df(plist))
     }
 
     /// Returns once every write that finished before the call is on disk. Searches and writes go on
@@ -498,7 +510,7 @@ impl L0Memtable {
             if let Some(plist) = guard.postings.get(stem) {
                 let term_idf = term_idfs
                     .and_then(|s| s.get(si).copied())
-                    .unwrap_or_else(|| idf(total_corpus_docs.max(1), plist.len() as u32));
+                    .unwrap_or_else(|| idf(total_corpus_docs.max(1), guard.live_df(plist)));
                 idf_sum += term_idf;
                 if do_prox {
                     matched_lists.push(plist.as_slice());
@@ -613,7 +625,7 @@ impl L0Memtable {
                     .iter()
                     .position(|s| s == stem)
                     .and_then(|si| term_idfs.and_then(|s| s.get(si).copied()))
-                    .unwrap_or_else(|| idf(total_corpus_docs.max(1), plist.len() as u32));
+                    .unwrap_or_else(|| idf(total_corpus_docs.max(1), guard.live_df(plist)));
                 for p in plist {
                     if !excluded.is_empty() && excluded.contains(&p.local_idx) {
                         continue;
@@ -710,7 +722,7 @@ impl L0Memtable {
             lists.push(pl.as_slice());
             let tidf = term_idfs
                 .and_then(|s| s.get(si).copied())
-                .unwrap_or_else(|| idf(n_docs, pl.len() as u32));
+                .unwrap_or_else(|| idf(n_docs, guard.live_df(pl)));
             idfs.push(tidf);
         }
         let mut cursors = vec![0usize; lists.len()];

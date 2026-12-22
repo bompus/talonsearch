@@ -36,6 +36,7 @@ All notable changes to TalonSearch are documented in this file.
 
 ### Fixed
 
+- Replacing or deleting a document many times in a row lowered the scores of its words, and could change the order of results, until the changes moved from memory to disk.
 - SQLite: `LIMIT -1`, which means no limit, returned no rows.
 - SQLite: a row's columns, score and snippet always come from the version of the document that matched. A write between the search and reading the columns could change them, or make them NULL, for a `MATCH` with a row ID.
 - **A search could return another tenant's document.** If a document in memory was replaced between matching and building the result, the search returned the new version, even one outside its filter. It now returns the version that matched.
