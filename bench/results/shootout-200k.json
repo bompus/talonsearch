@@ -205,6 +205,18 @@
         "Q8_fuzzy": 147.5359,
         "Q9_snippet": 5.3721,
         "Q10_freshness": 0.297
+      },
+      "measuredLater": {
+        "Q4_phrase": {
+          "date": "2026-12-22",
+          "setting": "phraseto_tsquery filter on the BM25 index",
+          "runs": 3
+        },
+        "Q9_snippet": {
+          "date": "2026-12-22",
+          "setting": "phraseto_tsquery filter on the BM25 index",
+          "runs": 3
+        }
       }
     },
     {
@@ -238,6 +250,13 @@
         "Q8_fuzzy": 1.2979,
         "Q9_snippet": 1.756,
         "Q10_freshness": 0.385
+      },
+      "measuredLater": {
+        "Q8_fuzzy": {
+          "date": "2026-12-22",
+          "setting": "OPTION fuzzy=1, distance=1, with Manticore Buddy 4.4.11",
+          "runs": 3
+        }
       }
     },
     {
@@ -271,6 +290,14 @@
         "Q8_fuzzy": 1.2484,
         "Q9_snippet": 2.08,
         "Q10_freshness": 34.304
+      },
+      "measuredLater": {
+        "Q5_infix": {
+          "date": "2026-12-22",
+          "setting": "--experimental-contains-filter, with title and code filterable",
+          "runs": 3,
+          "indexDiskMB": 534.36
+        }
       }
     },
     {
@@ -436,6 +463,13 @@
         "Q8_fuzzy": 16.3889,
         "Q9_snippet": 117.138,
         "Q10_freshness": 3.549
+      },
+      "measuredLater": {
+        "Q8_fuzzy": {
+          "date": "2026-12-22",
+          "setting": "pgroonga_condition with fuzzy_max_distance_ratio 0.34",
+          "runs": 3
+        }
       }
     }
   ]

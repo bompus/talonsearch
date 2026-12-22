@@ -11,6 +11,8 @@ interface ShootoutEngine {
   license: string;
   highlight?: boolean;
   caps: number;
+  /** Times from a later run, with a setting or query the engine's other figures do not have. */
+  measuredLater?: Record<string, { setting: string; runs: number; indexDiskMB?: number }>;
   buildSec: number;
   indexDiskMB: number;
   steadyRssMB: number;
@@ -34,6 +36,7 @@ function ms(v: number): string {
   return `${v < 1000 ? msCell(v) : Math.round(v).toLocaleString("en-US")} ms`;
 }
 
+const later = (e: ShootoutEngine, key: string): string => (e.measuredLater?.[key] ? "*" : "");
 const isOurs = (e: ShootoutEngine): boolean => e.id.startsWith("talonsearch_");
 
 /** Order for anything covering several measurements: ours first, then alphabetical. */
@@ -58,6 +61,7 @@ const compare = JSON.parse(
       indexDiskMB: number;
       memoryMB: number;
       p50Ms: Record<string, number | null>;
+      measuredLater?: ShootoutEngine["measuredLater"];
     }[];
   }[];
 };
@@ -304,7 +308,7 @@ function makeQueriesSvg(theme: "dark" | "light", large = false): string {
           const v = e.p50Ms[key] ?? null;
           const x = nameW + i * colW;
           const band = v === null ? undefined : bands.find((b) => v < b.below);
-          return `  <rect x="${x + 1.5}" y="${y + 1.5}" width="${colW - 3}" height="${rowH - 3}" rx="4" fill="${band?.color ?? p.barBg}" fill-opacity="${band?.opacity ?? 1}"/><text x="${x + colW / 2}" y="${y + 17.5}" text-anchor="middle" font-size="11.5" font-weight="${mine ? 700 : 400}" fill="${v === null ? p.muted : p.text}">${v === null ? "–" : esc(v < 100 ? msCell(v) : Math.round(v).toLocaleString("en-US"))}</text>`;
+          return `  <rect x="${x + 1.5}" y="${y + 1.5}" width="${colW - 3}" height="${rowH - 3}" rx="4" fill="${band?.color ?? p.barBg}" fill-opacity="${band?.opacity ?? 1}"/><text x="${x + colW / 2}" y="${y + 17.5}" text-anchor="middle" font-size="11.5" font-weight="${mine ? 700 : 400}" fill="${v === null ? p.muted : p.text}">${v === null ? "–" : esc((v < 100 ? msCell(v) : Math.round(v).toLocaleString("en-US")) + later(e, key))}</text>`;
         })
         .join("\n");
       return `  <text x="${nameW - 10}" y="${y + 17.5}" text-anchor="end" font-size="12" font-weight="${mine ? 700 : 400}" fill="${mine ? p.accent : p.text}">${esc(mine ? `TalonSearch, ${where}` : e.label)}</text>
@@ -321,7 +325,7 @@ ${cells}`;
 ${legend}
 ${head}
 ${rows}
-  <text x="16" y="${H - 14}" font-size="11" fill="${p.muted}">SQLite FTS5 also runs in process. The other engines are servers.</text>
+  <text x="16" y="${H - 14}" font-size="11" fill="${p.muted}">SQLite FTS5 also runs in process. The other engines are servers. * Measured later, with a setting that is off by default or a newer query.</text>
   </g>
 </svg>
 `;
@@ -627,11 +631,12 @@ function latencyTable(): string {
   const rows = queries.map(([key, label]) => {
     const vals = shootout.engines.map((e) => e.p50Ms[key] ?? null);
     const best = Math.min(...vals.filter((v) => v !== null));
-    const cells = vals.map((v) => {
+    const cells = vals.map((v, i) => {
       if (v === null) {
         return "N/A";
       }
-      return v === best ? `**${msCell(v)}**` : msCell(v);
+      const mark = later(shootout.engines[i]!, key).replace("*", "\\*");
+      return v === best ? `**${msCell(v)}**` : msCell(v) + mark;
     });
     return `| ${label} | ${cells.join(" | ")} |`;
   });
@@ -715,7 +720,7 @@ function compareTable(docs: number): string {
       const v = e.p50Ms[k] ?? null;
       const text =
         v === null ? "N/A" : v < 1000 ? msCell(v) : Math.round(v).toLocaleString("en-US");
-      return v === best[i] ? `**${text}**` : text;
+      return v === best[i] ? `**${text}**` : text + later(e, k).replace("*", "\\*");
     });
     const mb = (v: number): string => Math.round(v).toLocaleString("en-US");
     return `| ${[name, e.buildSec.toFixed(1), mb(e.indexDiskMB), mb(e.steadyRssMB), ...times].join(" | ")} |`;
