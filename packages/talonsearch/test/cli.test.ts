@@ -386,6 +386,23 @@ function databaseSuite(label: string, start: (dir: string) => Promise<Sql>, stop
         await startServe();
         expect((await products.getDoc(uuid(6)))?.["name"]).toBe("Gap Goblet");
 
+        // A slot that falls too far behind is kept by PostgreSQL but can never be used again.
+        serve?.kill("SIGTERM");
+        await until("third stop", async () => serve?.exitCode !== null || serve.signalCode);
+        db.exec("ALTER SYSTEM SET max_slot_wal_keep_size = '1MB'");
+        db.exec("SELECT pg_reload_conf()");
+        await until("the slot to be lost", async () => {
+          db.exec("SELECT pg_logical_emit_message(false, 'x', 'y'), pg_switch_wal()");
+          db.exec("CHECKPOINT");
+          db.exec("SELECT 1 / count(*) FROM pg_replication_slots WHERE wal_status = 'lost'");
+          return true;
+        });
+        db.exec("ALTER SYSTEM RESET max_slot_wal_keep_size");
+        db.exec("SELECT pg_reload_conf()");
+        db.exec(`INSERT INTO products (id, name) VALUES ('${uuid(8)}', 'Distant Decanter')`);
+        await startServe();
+        expect((await products.getDoc(uuid(8)))?.["name"]).toBe("Distant Decanter");
+
         // The same while serving, without a restart.
         await until("slot drop under a live stream", async () => {
           db.exec("SELECT pg_terminate_backend(active_pid) FROM pg_replication_slots");
@@ -542,6 +559,7 @@ describe.skipIf(!PG_BIN)("PostgreSQL failover", () => {
         });
         const env = { DATABASE_URL: `postgres://app@127.0.0.1:${front}/postgres?sslmode=disable` };
         const s = {
+          dir,
           log: "",
           proc: undefined as ChildProcess | undefined,
           start() {
@@ -569,6 +587,22 @@ describe.skipIf(!PG_BIN)("PostgreSQL failover", () => {
           ),
         ),
       );
+    /** Stops a server and keeps its slot busy, so that it cannot follow when it starts again. */
+    const hold = async (s: (typeof servers)[number] | undefined, slot: string) => {
+      const old = s?.proc;
+      old?.kill("SIGKILL");
+      await until("the kill", async () => old?.signalCode !== null);
+      const holder = spawn(path.join(PG_BIN ?? "", "pg_recvlogical"), [
+        ...["-d", `postgres://app@127.0.0.1:${portA}/postgres`, "-S", slot, "--start"],
+        ...["-f", "/dev/null", "-o", "proto_version=1", "-o", "publication_names=talonsearch"],
+      ]);
+      await until(
+        "the slot to be held",
+        async () =>
+          a.sql(`SELECT active FROM pg_replication_slots WHERE slot_name='${slot}'`) === "t",
+      );
+      return holder;
+    };
     try {
       servers.forEach((s) => s.start());
       await both("the first fill", async (s) => (await s.stale()).length === 0);
@@ -585,18 +619,7 @@ describe.skipIf(!PG_BIN)("PostgreSQL failover", () => {
 
         // While something else holds its slot, a server is behind and says so.
         const [, two] = servers;
-        const old = two?.proc;
-        old?.kill("SIGKILL");
-        await until("the kill", async () => old?.signalCode !== null);
-        const holder = spawn(path.join(PG_BIN ?? "", "pg_recvlogical"), [
-          ...["-d", `postgres://app@127.0.0.1:${portA}/postgres`, "-S", "slot_two", "--start"],
-          ...["-f", "/dev/null", "-o", "proto_version=1", "-o", "publication_names=talonsearch"],
-        ]);
-        await until("the slot to be held", async () => {
-          return (
-            a.sql("SELECT active FROM pg_replication_slots WHERE slot_name='slot_two'") === "t"
-          );
-        });
+        const holder = await hold(two, "slot_two");
         two?.start();
         await until("a longer wait", async () => two?.log.includes("trying again in 4s"));
         expect(await two?.stale()).toEqual(["t"]);
@@ -626,8 +649,14 @@ describe.skipIf(!PG_BIN)("PostgreSQL failover", () => {
       if (loseChanges) {
         // This change reaches the search servers but never the standby.
         await b.ctl("-m", "fast", "stop");
+        // One server gets it by reading the table, before its saved position has moved.
+        const [one] = servers;
+        const holder = await hold(one, "slot_one");
         a.sql("INSERT INTO t VALUES (3, 'Phantom')");
+        fs.writeFileSync(path.join(one?.dir ?? "", "talonsearch-data", ".t.fill"), "again");
+        one?.start();
         await both("the change that will be lost", async (s) => (await s.hits("phantom")) === 1);
+        holder.kill("SIGKILL");
       }
       await a.ctl("-m", "immediate", "stop");
       await both("noticing", async (s) => (await s.stale()).includes("t"));

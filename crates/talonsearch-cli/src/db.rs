@@ -462,9 +462,17 @@ fn follow(
             let server_file = data_dir.join(format!(".pg-{key}.server"));
             let server = pg::server_identity(cfg)?;
             let known = fs::read_to_string(&server_file).ok().and_then(|t| {
-                let (system, timeline) = t.trim().split_once(' ')?;
-                Some((system.to_owned(), timeline.parse::<u32>().ok()?))
+                let mut words = t.split_whitespace();
+                let (system, timeline) = (words.next()?.to_owned(), words.next()?.parse().ok()?);
+                Some((system, timeline, words.next()?.parse::<u64>().ok()?))
             });
+            // How far the tables had been read at the last fill. The saved position is older than
+            // that until the changes made during the fill have been streamed.
+            let mut read_to = known.as_ref().map_or(0, |k| k.2);
+            let remember = |read_to: u64| {
+                let text = format!("{} {} {read_to}", server.system, server.timeline);
+                write_atomic_file(&server_file, text.as_bytes())
+            };
             cfg.expect_server = Some(server.clone());
             let cfg = &*cfg;
             let db = Database::Pg(cfg.clone());
@@ -474,14 +482,14 @@ fn follow(
             let mut lost = None;
             if saved.is_some() && known.is_none() {
                 lost = Some("the position was saved without naming its server");
-            } else if let (Some(saved), Some((system, timeline))) = (saved, &known) {
+            } else if let (Some(saved), Some((system, timeline, _))) = (saved, &known) {
                 if *system != server.system {
                     lost = Some("this is a different database server");
                 } else if *timeline != server.timeline {
                     // Changes this index took after the point where the new primary branched off
                     // were lost in the failover, and new ones reuse their positions.
                     let end = pg::timeline_end(cfg, &server, *timeline)?;
-                    if end.is_none_or(|end| saved > end) {
+                    if end.is_none_or(|end| saved.max(read_to) > end) {
                         lost = Some("the failover lost changes this index already had");
                     }
                 }
@@ -511,18 +519,30 @@ fn follow(
                     }
                 }
             }
-            for l in live.iter().filter(|l| !resume || needs_fill(data_dir, l)) {
-                fill(&db, l, data_dir)?;
+            let to_fill: Vec<_> =
+                live.iter().filter(|l| !resume || needs_fill(data_dir, l)).collect();
+            if !to_fill.is_empty() {
+                // Until the end is known, any failover means reading the tables again.
+                if resume {
+                    remember(u64::MAX)?;
+                }
+                for l in to_fill {
+                    fill(&db, l, data_dir)?;
+                }
+                read_to = pg::log_end(cfg)?;
             }
             let mut p = CdcProcessor::new_multi(entries, Some(ckpt))?;
             if let Some(lsn) = start {
                 p.record_checkpoint(lsn)?;
             }
-            write_atomic_file(
-                &server_file,
-                format!("{} {}", server.system, server.timeline).as_bytes(),
-            )?;
-            pg::run_replication_stream(cfg, &mut p, &mut ready)
+            remember(read_to)?;
+            pg::run_replication_stream(cfg, &mut p, &mut ready).map_err(|e| {
+                if pg::is_slot_lost(&e) {
+                    io::Error::new(io::ErrorKind::ConnectionAborted, e.to_string())
+                } else {
+                    e
+                }
+            })
         }
         Database::Mysql(cfg) => {
             let mut cfg = cfg.clone();
@@ -570,6 +590,11 @@ fn create_slot(db: &Database, slot: &str) -> io::Result<()> {
     let version = db.rows("SELECT current_setting('server_version_num')")?;
     let version = version.first().and_then(|r| r.first()?.as_deref()?.parse::<u32>().ok());
     let failover = if version.is_some_and(|v| v >= 170_000) { ", failover => true" } else { "" };
+    // A slot that fell too far behind stays in the list but can never be used again.
+    db.setup(&format!(
+        "SELECT pg_drop_replication_slot(slot_name) FROM pg_replication_slots WHERE slot_name = {} AND wal_status = 'lost'",
+        quote_literal(slot)
+    ))?;
     let sql = format!(
         "SELECT pg_create_logical_replication_slot({}, 'pgoutput'{failover})",
         quote_literal(slot)

@@ -1089,7 +1089,7 @@ fn check_slot_kept(
         _ => return Ok(()),
     };
     Err(io::Error::new(
-        io::ErrorKind::InvalidData,
+        io::ErrorKind::NotFound,
         format!(
             "replication slot {} {why}, so changes were missed. `talonsearch serve` rereads its tables when started again; for talonsearch-pg-cdc, delete the index and its checkpoint and start with --backfill",
             cfg.slot
@@ -1099,7 +1099,7 @@ fn check_slot_kept(
 
 fn slot_position_sql(cfg: &PgReplConfig) -> String {
     format!(
-        "SELECT COALESCE(confirmed_flush_lsn, '0/0')::text FROM pg_replication_slots WHERE slot_name = '{}'",
+        "SELECT COALESCE(confirmed_flush_lsn, '0/0')::text FROM pg_replication_slots WHERE slot_name = '{}' AND wal_status IS DISTINCT FROM 'lost'",
         cfg.slot
     )
 }
@@ -1179,7 +1179,27 @@ fn parse_timeline_end(history: &str, timeline: u32) -> Option<u64> {
     })
 }
 
-/// How far the replication slot has been acknowledged, or `None` when there is no such slot.
+/// The end of the server's change log. Everything a query could have read lies before it.
+pub fn log_end(cfg: &PgReplConfig) -> io::Result<u64> {
+    let mut stream = connect_pg(cfg, true)?;
+    if let Some(want) = &cfg.expect_server {
+        expect_server(&mut stream, want)?;
+    }
+    let rows = walsender_rows(&mut stream, "SELECT pg_current_wal_insert_lsn()::text")?;
+    slot_position_of(rows.into_iter().next().unwrap_or_default())
+}
+
+/// `true` when the slot was dropped, recreated or invalidated, so the tables must be read again.
+pub fn is_slot_lost(err: &io::Error) -> bool {
+    // 42704: no such slot or publication. 55000: the server deleted changes the slot still needed.
+    let codes = ["(42704)", "(55000)"];
+    err.kind() == io::ErrorKind::NotFound || {
+        let msg = err.to_string();
+        msg.starts_with("START_REPLICATION") && codes.iter().any(|c| msg.contains(c))
+    }
+}
+
+/// How far the replication slot has been acknowledged, or `None` when there is no usable slot.
 pub fn slot_position(cfg: &PgReplConfig) -> io::Result<Option<u64>> {
     validate_pg_ident(&cfg.slot, "slot")?;
     let mut out = None;
@@ -1407,6 +1427,14 @@ mod tests {
         }
         let e = connect_tcp("no-such-host.invalid", 5432).unwrap_err();
         assert!(is_retryable_stream_error(&e), "{e}");
+        for (msg, lost) in [
+            ("START_REPLICATION failed (42704): replication slot \"s\" does not exist", true),
+            ("START_REPLICATION failed (55000): can no longer access replication slot \"s\"", true),
+            ("START_REPLICATION failed (28P01): password auth failed", false),
+            ("query failed (42704): type \"x\" does not exist", false),
+        ] {
+            assert_eq!(is_slot_lost(&io::Error::other(msg)), lost, "{msg}");
+        }
         assert_eq!(next_backoff_ms(500, 30_000), 1_000);
         assert_eq!(next_backoff_ms(20_000, 30_000), 30_000);
 
