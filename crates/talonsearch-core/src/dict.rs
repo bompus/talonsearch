@@ -1,4 +1,5 @@
 use crate::codec::{read_varint, write_varint, BLOCK_LEN, TF_SAT_LUT};
+use crate::segment::load_once;
 use memmap2::Mmap;
 use rayon::prelude::*;
 use rustc_hash::{FxBuildHasher, FxHashMap};
@@ -488,8 +489,7 @@ impl FrontCodedStrings {
         }
     }
 
-    /// Scans blocks sequentially in `[blk_start..blk_end)` with a stack buffer, invoking
-    /// `cb(id, key)` for every key whose byte length falls in `[min_len..=max_len]`.
+    /// `for_each_bytes_in_blocks`, with each key as text.
     pub fn for_each_in_blocks<F>(
         &self,
         blk_start: usize,
@@ -499,6 +499,25 @@ impl FrontCodedStrings {
         mut cb: F,
     ) where
         F: FnMut(u32, &str),
+    {
+        self.for_each_bytes_in_blocks(blk_start, blk_end, min_len, max_len, |id, key| {
+            if let Ok(s) = std::str::from_utf8(key) {
+                cb(id, s);
+            }
+        });
+    }
+
+    /// Scans blocks sequentially in `[blk_start..blk_end)` with a stack buffer, invoking
+    /// `cb(id, key)` for every key whose byte length falls in `[min_len..=max_len]`.
+    pub fn for_each_bytes_in_blocks<F>(
+        &self,
+        blk_start: usize,
+        blk_end: usize,
+        min_len: usize,
+        max_len: usize,
+        mut cb: F,
+    ) where
+        F: FnMut(u32, &[u8]),
     {
         let mut stack_buf = [0u8; 256];
         let mut heap_buf: Vec<u8> = Vec::new();
@@ -524,9 +543,7 @@ impl FrontCodedStrings {
             c += len0;
             if (min_len..=max_len).contains(&len0) {
                 let bytes = if use_heap { heap_buf.as_slice() } else { &stack_buf[..len0] };
-                if let Ok(s) = std::str::from_utf8(bytes) {
-                    cb(base_id as u32, s);
-                }
+                cb(base_id as u32, bytes);
             }
             let mut cur_len = len0;
             for slot in 1..blk_cnt {
@@ -549,9 +566,7 @@ impl FrontCodedStrings {
                 c += slen;
                 if (min_len..=max_len).contains(&full_len) {
                     let bytes = if use_heap { heap_buf.as_slice() } else { &stack_buf[..full_len] };
-                    if let Ok(s) = std::str::from_utf8(bytes) {
-                        cb((base_id + slot) as u32, s);
-                    }
+                    cb((base_id + slot) as u32, bytes);
                 }
             }
         }
@@ -705,17 +720,16 @@ pub fn pack_gram_key(s: &[u8]) -> u32 {
     }
 }
 
-/// Lazy in-memory block-level delta-varint 3-gram inverted index over all `surfaces` (`FC_BLOCK`
-/// IDs instead of surface IDs). Zero bytes on disk; built once on the first `FieldMask::All`
-/// infix query of length >= 3 so arbitrary substring search skips >99.9% of surface blocks.
+/// Delta-varint lists of the blocks of `InfixDict::surfaces` that contain each gram, so a substring
+/// search reads few of them.
 #[derive(Debug)]
-pub struct BodyBlockGrams {
+pub struct BlockGrams {
     keys: Vec<u32>,
     offsets: Vec<u32>,
     postings: Vec<u8>,
 }
 
-impl BodyBlockGrams {
+impl BlockGrams {
     #[inline]
     pub fn lookup_block_bytes(&self, gram_key: u32) -> Option<&[u8]> {
         let idx = self.keys.binary_search(&gram_key).ok()?;
@@ -989,29 +1003,26 @@ fn decode_title_metas_zstd(comp: &[u8]) -> io::Result<Vec<(u32, TermMeta)>> {
     Ok(title_metas)
 }
 
-/// Surface forms and delta-varint n-gram infix index loaded lazily on first infix/fuzzy query (`infix.zst`).
+/// Surface forms loaded lazily on the first prefix, infix or fuzzy query (`infix.zst`).
 #[derive(Debug)]
 pub struct InfixDict {
     pub surfaces: FrontCodedStrings,
+    /// Term ID shifted left by one, with the lowest bit set for surfaces in a title or code.
     pub surface_meta: Vec<u32>,
-    pub gram_keys: Vec<u32>,
-    /// Byte offsets into `gram_postings` (`len == gram_keys.len() + 1`).
-    pub gram_offsets: Vec<u32>,
-    /// Delta-varint encoded sorted surface IDs per gram (3–4× lower RSS than `Vec<u32>`).
-    pub gram_postings: Vec<u8>,
-    /// Lazy block-level 3-gram inverted index over all surfaces (zero disk cost; built once on
-    /// the first `FieldMask::All` infix query of length >= 3).
-    body_block_trigrams: OnceLock<BodyBlockGrams>,
-    body_block_bigrams: OnceLock<BodyBlockGrams>,
+    /// Which blocks of `surfaces` contain each 2- or 3-byte gram: over all surfaces, then over those
+    /// in a title or code. Each is built by the first query that needs it.
+    block_grams: [OnceLock<BlockGrams>; 4],
+    /// Whether surfaces in a title or code get tables of their own. When they are most of the
+    /// surfaces, those tables would be a second copy.
+    title_code_tables: bool,
 }
 
-/// Builds the split `TermDict` (stems + posting/position offsets) and `InfixDict` (surfaces + grams)
+/// Builds the split `TermDict` (stems + posting/position offsets) and `InfixDict` (surfaces)
 /// in parallel without allocating a global `stem -> tid` HashMap, `gram_map`, or query-time block indexes.
 pub fn build_dicts(
     sorted_terms: &[(String, TermMeta, [u8; 3])],
     sorted_title_terms: &[(String, TermMeta)],
     sorted_surfaces: &[(String, Option<String>, bool)],
-    min_infix_len: Option<u8>,
 ) -> (TermDict, InfixDict) {
     let build_term = || {
         let num_terms = sorted_terms.len();
@@ -1083,92 +1094,11 @@ pub fn build_dicts(
             surface_meta.push((tid << 1) | u32::from(*in_tc));
         }
 
-        let build_grams = min_infix_len.is_some();
-        let min_w = min_infix_len.unwrap_or(2).clamp(2, 3) as usize;
-
-        let build_fc = || {
-            FrontCodedStrings::build_from_sorted_for_serialize(
-                kept_surfaces.iter().copied(),
-                kept_surfaces.len(),
-            )
-        };
-        let build_gram_index = || {
-            const CHUNK: usize = 4096;
-            if !build_grams || kept_surfaces.is_empty() {
-                return (Vec::new(), vec![0u32], Vec::new());
-            }
-            // Extract packed `(gram_key << 32) | sid` pairs in parallel, sort once with
-            // `par_sort_unstable`, and delta-varint encode directly (zero HashMap / HashSet).
-            let chunks: Vec<Vec<u64>> = kept_surfaces
-                .par_chunks(CHUNK)
-                .enumerate()
-                .map(|(ci, slice)| {
-                    let base_sid = ci * CHUNK;
-                    let mut out = Vec::with_capacity(slice.len() * 6);
-                    for (j, &surf) in slice.iter().enumerate() {
-                        let sid = base_sid + j;
-                        if (surface_meta[sid] & 1) == 0 || surf.len() < min_w || !surf.is_ascii() {
-                            continue;
-                        }
-                        let b = surf.as_bytes();
-                        let sid64 = sid as u64;
-                        for w in min_w..=3usize {
-                            if b.len() >= w {
-                                for st in 0..=b.len() - w {
-                                    let gk = pack_gram_key(&b[st..st + w]);
-                                    out.push((u64::from(gk) << 32) | sid64);
-                                }
-                            }
-                        }
-                    }
-                    out
-                })
-                .collect();
-            let total_pairs: usize = chunks.iter().map(Vec::len).sum();
-            let mut pairs = Vec::with_capacity(total_pairs);
-            for ch in chunks {
-                pairs.extend_from_slice(&ch);
-            }
-            pairs.par_sort_unstable();
-
-            let mut gram_keys = Vec::with_capacity(16_384);
-            let mut gram_offsets = Vec::with_capacity(16_385);
-            let mut gram_postings = Vec::with_capacity(total_pairs * 2);
-            let mut idx = 0usize;
-            let n = pairs.len();
-            while idx < n {
-                let gk = (pairs[idx] >> 32) as u32;
-                gram_keys.push(gk);
-                gram_offsets.push(gram_postings.len() as u32);
-                let mut prev_sid = 0u32;
-                let mut has_prev = false;
-                while idx < n && ((pairs[idx] >> 32) as u32) == gk {
-                    let sid = pairs[idx] as u32;
-                    idx += 1;
-                    if has_prev && sid == prev_sid {
-                        continue;
-                    }
-                    write_varint(sid - prev_sid, &mut gram_postings);
-                    prev_sid = sid;
-                    has_prev = true;
-                }
-            }
-            gram_offsets.push(gram_postings.len() as u32);
-            (gram_keys, gram_offsets, gram_postings)
-        };
-
-        let (surfaces, (gram_keys, gram_offsets, gram_postings)) =
-            rayon::join(build_fc, build_gram_index);
-
-        InfixDict {
-            surfaces,
-            surface_meta,
-            gram_keys,
-            gram_offsets,
-            gram_postings,
-            body_block_trigrams: OnceLock::new(),
-            body_block_bigrams: OnceLock::new(),
-        }
+        let surfaces = FrontCodedStrings::build_from_sorted_for_serialize(
+            kept_surfaces.iter().copied(),
+            kept_surfaces.len(),
+        );
+        InfixDict::new(surfaces, surface_meta)
     };
 
     rayon::join(build_term, build_infix)
@@ -1446,56 +1376,52 @@ impl TermDict {
 }
 
 impl InfixDict {
+    fn new(surfaces: FrontCodedStrings, surface_meta: Vec<u32>) -> Self {
+        let title_code = surface_meta.iter().filter(|m| **m & 1 != 0).count();
+        let title_code_tables = title_code * 2 < surface_meta.len();
+        Self { surfaces, surface_meta, block_grams: Default::default(), title_code_tables }
+    }
+
     pub fn empty() -> Self {
-        Self {
-            surfaces: FrontCodedStrings::from_raw(0, vec![0], Vec::new()),
-            surface_meta: Vec::new(),
-            gram_keys: Vec::new(),
-            gram_offsets: vec![0],
-            gram_postings: Vec::new(),
-            body_block_trigrams: OnceLock::new(),
-            body_block_bigrams: OnceLock::new(),
-        }
+        Self::new(FrontCodedStrings::from_raw(0, vec![0], Vec::new()), Vec::new())
     }
 
-    /// Lazily builds and caches a delta-varint inverted index mapping every `width`-byte window (2 or 3)
-    /// to the sorted `FC_BLOCK` IDs containing it (zero disk overhead, built once on first body
-    /// infix query via `FrontCodedStrings::for_each_in_blocks`).
-    pub fn body_block_grams(&self, width: usize) -> &BodyBlockGrams {
-        let cell = if width == 2 { &self.body_block_bigrams } else { &self.body_block_trigrams };
-        cell.get_or_init(|| self.build_block_grams(width))
+    /// Maps every `width`-byte window (2 or 3) to the sorted blocks of `surfaces` containing it.
+    /// With `title_code`, a block may be left out when only its other surfaces match.
+    pub fn block_grams(&self, width: usize, title_code: bool) -> &BlockGrams {
+        let title_code = title_code && self.title_code_tables;
+        self.block_grams[usize::from(width == 2) + 2 * usize::from(title_code)]
+            .get_or_init(|| load_once(|| self.build_block_grams(width, title_code)))
     }
 
-    fn build_block_grams(&self, width: usize) -> BodyBlockGrams {
-        let mut gram_map: FxHashMap<u32, Vec<u32>> =
+    fn build_block_grams(&self, width: usize, title_code: bool) -> BlockGrams {
+        // Each gram's list so far, and the last block in it.
+        let mut lists: FxHashMap<u32, (u32, Vec<u8>)> =
             FxHashMap::with_capacity_and_hasher(16_384, FxBuildHasher);
-        self.surfaces.for_each_in_blocks(0, self.surfaces.block_count(), width, 256, |sid, s| {
+        let all = self.surfaces.block_count();
+        self.surfaces.for_each_bytes_in_blocks(0, all, width, usize::MAX, |sid, s| {
+            if title_code && !self.surface_in_title_code(sid) {
+                return;
+            }
             let blk = sid / (FC_BLOCK as u32);
-            for w in s.as_bytes().windows(width) {
-                let gk = pack_gram_key(w);
-                let list = gram_map.entry(gk).or_default();
-                if list.last().copied() != Some(blk) {
-                    list.push(blk);
+            for w in s.windows(width) {
+                let (last, list) = lists.entry(pack_gram_key(w)).or_default();
+                if list.is_empty() || *last != blk {
+                    write_varint(blk - *last, list);
+                    *last = blk;
                 }
             }
         });
-        let mut entries: Vec<(u32, Vec<u32>)> = gram_map.into_iter().collect();
-        entries.sort_unstable_by_key(|(k, _)| *k);
-        let total_posts: usize = entries.iter().map(|(_, v)| v.len()).sum();
-        let mut keys = Vec::with_capacity(entries.len());
-        let mut offsets = Vec::with_capacity(entries.len() + 1);
-        let mut postings = Vec::with_capacity(total_posts * 2);
-        for (k, v) in entries {
-            keys.push(k);
+        let mut lists: Vec<(u32, Vec<u8>)> = lists.into_iter().map(|(k, (_, l))| (k, l)).collect();
+        lists.sort_unstable_by_key(|(k, _)| *k);
+        let mut offsets = Vec::with_capacity(lists.len() + 1);
+        let mut postings = Vec::with_capacity(lists.iter().map(|(_, l)| l.len()).sum());
+        for (_, list) in &lists {
             offsets.push(postings.len() as u32);
-            let mut prev = 0u32;
-            for blk in v {
-                write_varint(blk - prev, &mut postings);
-                prev = blk;
-            }
+            postings.extend_from_slice(list);
         }
         offsets.push(postings.len() as u32);
-        BodyBlockGrams { keys, offsets, postings }
+        BlockGrams { keys: lists.iter().map(|(k, _)| *k).collect(), offsets, postings }
     }
 
     #[inline]
@@ -1508,16 +1434,7 @@ impl InfixDict {
         (self.surface_meta[sid as usize] & 1) != 0
     }
 
-    /// Returns the raw delta-varint encoded posting bytes for `gram_key`.
-    #[inline]
-    pub fn lookup_gram_bytes(&self, gram_key: u32) -> Option<&[u8]> {
-        let idx = self.gram_keys.binary_search(&gram_key).ok()?;
-        let s = self.gram_offsets[idx] as usize;
-        let e = self.gram_offsets[idx + 1] as usize;
-        Some(&self.gram_postings[s..e])
-    }
-
-    /// Decodes a delta-varint gram posting slice into sorted surface IDs.
+    /// Decodes a delta-varint gram posting slice into sorted block IDs.
     #[inline]
     pub fn decode_gram_slice(bytes: &[u8], out: &mut Vec<u32>) {
         out.clear();
@@ -1533,9 +1450,7 @@ impl InfixDict {
         let mut raw = Vec::with_capacity(
             32 + self.surfaces.data.len()
                 + self.surfaces.block_offsets.len() * 2
-                + self.surface_meta.len() * 4
-                + self.gram_keys.len() * 8
-                + self.gram_postings.len(),
+                + self.surface_meta.len() * 4,
         );
         raw.extend_from_slice(&INFIX_DICT_MAGIC.to_le_bytes());
         write_fc(&mut raw, &self.surfaces);
@@ -1552,19 +1467,8 @@ impl InfixDict {
             prev_sm = i64::from(sm);
         }
 
-        raw.extend_from_slice(&(self.gram_keys.len() as u32).to_le_bytes());
-        let mut prev_gk = 0u32;
-        for &gk in &self.gram_keys {
-            write_varint(gk - prev_gk, &mut raw);
-            prev_gk = gk;
-        }
-        for i in 0..self.gram_keys.len() {
-            let s = self.gram_offsets[i];
-            let e = self.gram_offsets[i + 1];
-            write_varint(e - s, &mut raw);
-        }
-        raw.extend_from_slice(&(self.gram_postings.len() as u32).to_le_bytes());
-        raw.extend_from_slice(&self.gram_postings);
+        // An empty gram table. Versions that read one here can do without it.
+        raw.extend_from_slice(&[0u8; 8]);
         zstd::encode_all(raw.as_slice(), DICT_ZSTD_LEVEL)
     }
 
@@ -1599,37 +1503,8 @@ impl InfixDict {
             surface_meta.push(acc_sm as u32);
         }
 
-        let n_grams = read_u32_stream(&mut r)? as usize;
-        let mut gram_keys = Vec::with_capacity(n_grams);
-        let mut acc_gk = 0u32;
-        for _ in 0..n_grams {
-            acc_gk = acc_gk
-                .checked_add(read_varint_stream(&mut r)?)
-                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "gram key overflow"))?;
-            gram_keys.push(acc_gk);
-        }
-        let mut gram_offsets = Vec::with_capacity(n_grams + 1);
-        let mut acc_off = 0u32;
-        gram_offsets.push(0);
-        for _ in 0..n_grams {
-            acc_off = acc_off
-                .checked_add(read_varint_stream(&mut r)?)
-                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "gram off overflow"))?;
-            gram_offsets.push(acc_off);
-        }
-        let gp_len = read_u32_stream(&mut r)? as usize;
-        let mut gram_postings = vec![0u8; gp_len];
-        r.read_exact(&mut gram_postings)?;
-
-        Ok(Self {
-            surfaces,
-            surface_meta,
-            gram_keys,
-            gram_offsets,
-            gram_postings,
-            body_block_trigrams: OnceLock::new(),
-            body_block_bigrams: OnceLock::new(),
-        })
+        // Older segments have a gram table after this. `block_grams` replaces it.
+        Ok(Self::new(surfaces, surface_meta))
     }
 }
 
@@ -1638,11 +1513,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn reads_surfaces_from_a_segment_that_stored_a_gram_table() {
+        let terms = [("leave".to_owned(), TermMeta::new_pulsed(1, 3, 1), [1, 0, 2])];
+        let (_, infix) = build_dicts(&terms, &[], &[("leave".to_owned(), None, true)]);
+        let mut raw = zstd::decode_all(infix.serialize_zstd().unwrap().as_slice()).unwrap();
+        raw.truncate(raw.len() - 8);
+        raw.extend_from_slice(&1u32.to_le_bytes());
+        write_varint(pack_gram_key(b"lea"), &mut raw);
+        write_varint(1, &mut raw);
+        raw.extend_from_slice(&1u32.to_le_bytes());
+        raw.push(0);
+        let old = zstd::encode_all(raw.as_slice(), DICT_ZSTD_LEVEL).unwrap();
+        let read = InfixDict::deserialize_zstd_reader(old.as_slice()).unwrap();
+        assert_eq!(read.surfaces.lookup(b"leave"), Some(0));
+        assert!(read.surface_in_title_code(0));
+    }
+
+    #[test]
     fn lazy_v7_dict_decodes_only_touched_chunk_on_cold_open() {
         let sorted_terms: Vec<(String, TermMeta, [u8; 3])> = (0..3500u32)
             .map(|i| (format!("term_{i:05}"), TermMeta::new_pulsed(i, 3, i), [1, 0, 2]))
             .collect();
-        let (td, _) = build_dicts(&sorted_terms, &[], &[], None);
+        let (td, _) = build_dicts(&sorted_terms, &[], &[]);
         let bytes = td.serialize_zstd().unwrap();
         let tmp = std::env::temp_dir().join(format!("talon_dict_v7_{}.zst", std::process::id()));
         std::fs::write(&tmp, &bytes).unwrap();

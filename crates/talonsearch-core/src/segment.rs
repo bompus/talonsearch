@@ -251,6 +251,19 @@ pub enum CachedFilter {
     Exclude(Arc<RoaringBitmap>),
 }
 
+/// What gives freed memory back to the operating system, for a program whose allocator keeps it.
+/// Called after each part of an index that is unpacked once, on the thread that unpacked it.
+pub static RELEASE_MEMORY: OnceLock<fn()> = OnceLock::new();
+
+/// Runs `load` and gives back what it used on the way.
+pub(crate) fn load_once<T>(load: impl FnOnce() -> T) -> T {
+    let loaded = load();
+    if let Some(release) = RELEASE_MEMORY.get() {
+        release();
+    }
+    loaded
+}
+
 #[cfg(target_env = "gnu")]
 #[expect(unsafe_code, reason = "glibc malloc_trim returns temporary build arenas to the OS")]
 fn trim_allocator() {
@@ -687,7 +700,7 @@ pub fn build_empty_segment(index_dir: &Path, schema: &IndexSchema) -> io::Result
         &mut FxHashMap::default(),
         &mut FxHashMap::default(),
     )?;
-    let (term_dict, infix_dict) = build_dicts(&[], &[], &[], schema.min_infix_len);
+    let (term_dict, infix_dict) = build_dicts(&[], &[], &[]);
     fs::write(index_dir.join("dict.zst"), term_dict.serialize_zstd()?)?;
     fs::write(index_dir.join("infix.zst"), infix_dict.serialize_zstd()?)?;
     let meta = SegmentMeta {
@@ -1109,7 +1122,7 @@ fn finalize_chunks_to_segment(
         || chunks.into_par_iter().for_each(drop),
         || {
             let (term_dict, infix_dict) =
-                build_dicts(&all_terms, &all_title_terms, &sorted_surfaces, schema.min_infix_len);
+                build_dicts(&all_terms, &all_title_terms, &sorted_surfaces);
             let counts = (term_dict.num_terms() as u32, infix_dict.surface_meta.len() as u32);
             let (dz, iz) =
                 rayon::join(|| term_dict.serialize_zstd(), || infix_dict.serialize_zstd());
@@ -3124,7 +3137,7 @@ impl MmapSegment {
     #[inline]
     pub fn roaring(&self) -> &RoaringMaps {
         self.roaring_lazy.get_or_init(|| {
-            decode_roaring_slice(&self.roaring_mmap).unwrap_or_else(|err| {
+            load_once(|| decode_roaring_slice(&self.roaring_mmap)).unwrap_or_else(|err| {
                 eprintln!("talonsearch: failed to decode roaring.bin: {err}");
                 RoaringMaps::default()
             })
@@ -3206,14 +3219,15 @@ impl MmapSegment {
         self.meta.doc_count > 0 && id >= self.min_ext_id && id <= self.max_ext_id
     }
 
-    /// Lazily streams `infix.zst` (surfaces + n-gram table) on first infix/fuzzy query via open fd.
+    /// Lazily streams `infix.zst` on the first prefix, infix or fuzzy query via open fd.
     #[inline]
     pub fn infix(&self) -> &InfixDict {
         self.infix_lazy.get_or_init(|| {
-            match self.infix_file.try_clone().and_then(|mut f| {
+            let load = |mut f: File| {
                 f.seek(SeekFrom::Start(0))?;
                 InfixDict::deserialize_zstd_reader(f)
-            }) {
+            };
+            match load_once(|| self.infix_file.try_clone().and_then(load)) {
                 Ok(d) => d,
                 Err(e) => {
                     eprintln!(

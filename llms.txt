@@ -44,7 +44,6 @@ Without `fields`, documents use these names (`id` required; all others optional 
 ```json
 {
   "stemmer": "english",
-  "min_infix_len": 2,
   "weight_title": 3.0,
   "weight_code": 2.5,
   "weight_body": 1.0,
@@ -53,7 +52,6 @@ Without `fields`, documents use these names (`id` required; all others optional 
 }
 ```
 - `"stemmer"`: `"english"` (default), `"none"`, or any of 18 Snowball languages (`arabic`, `danish`, `dutch`, `finnish`, `french`, `german`, `greek`, `hungarian`, `italian`, `norwegian`, `portuguese`, `romanian`, `russian`, `spanish`, `swedish`, `tamil`, `turkish`).
-- `"min_infix_len"`: `2`, `3`, or `null` (disable infix tables).
 - `"docstore_block_size"`: `4`, `8` (default), or `16` docs compressed per Zstd block.
 
 ## Query Syntax, `QueryKind`, and `FilterSpec`
@@ -90,7 +88,7 @@ Structured `QueryKind` (`kind` is lowercase, NOT `type`):
 ```ts
 import { TalonHttpClient } from "talonsearch";
 const client = new TalonHttpClient({ baseUrl: "http://127.0.0.1:7700" });
-await client.createIndex("articles", { schema: { stemmer: "english", min_infix_len: 2 } });
+await client.createIndex("articles", { schema: { stemmer: "english" } });
 await client.upsert("articles", [{ id: 1, tenant_id: 7, status: "active", year: 2026, title: "Paid Family Leave", body: "..." }]);
 const res = await client.search("articles", '"paid family leave"', { limit: 20, filter: { tenant_id: 7 }, highlight_body: true });
 const doc = await client.getDoc("articles", 1);

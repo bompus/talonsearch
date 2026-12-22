@@ -2828,6 +2828,61 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// With title words as most of the words, and as few of them.
+    #[test]
+    fn substrings_find_the_same_documents_as_reading_every_word() {
+        for title_every in [1usize, 7] {
+            let dir = std::env::temp_dir()
+                .join(format!("talon_substrings_{title_every}_{}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            let mut seed = 7u64;
+            let mut word = || {
+                let mut w = String::new();
+                for _ in 0..4 + seed % 5 {
+                    seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040);
+                    w.push(char::from(b'a' + ((seed >> 33) % 12) as u8));
+                }
+                w
+            };
+            let mut docs: Vec<DocInput> = (0..6000usize)
+                .map(|i| DocInput {
+                    id: i as u64 + 1,
+                    title: if i % title_every == 0 { word() } else { String::new() },
+                    body: word(),
+                    ..DocInput::default()
+                })
+                .collect();
+            docs[0].title = "zürichqxz".into();
+            docs[7].title = format!("{}qxz", "k".repeat(300));
+            docs[9].code = "zzyqxz".into();
+            let schema = IndexSchema { stemmer: StemmerMode::None, ..IndexSchema::default() };
+            let (eng, _) =
+                TalonEngine::build_from_docs_with_schema(&docs, &dir, schema, 2).unwrap();
+            let four = docs[20].body[..4].to_owned();
+            for needle in ["ab", "abc", four.as_str(), "aaa", "zz", "qxz", "üri", "ü"] {
+                for title_only in [false, true] {
+                    let field = if title_only { "@(title,code) " } else { "" };
+                    let want: Vec<u64> = docs
+                        .iter()
+                        .filter(|d| {
+                            d.title.contains(needle)
+                                || d.code.contains(needle)
+                                || (!title_only && d.body.contains(needle))
+                        })
+                        .map(|d| d.id)
+                        .collect();
+                    assert!(title_only || !want.is_empty(), "{needle} is in no document");
+                    let found = eng.search(&parse_query(&format!("{field}*{needle}*"), 1000));
+                    let mut got: Vec<u64> = found.hits.iter().map(|h| h.id).collect();
+                    got.sort_unstable();
+                    assert_eq!(got, want, "{field}*{needle}*, titles {title_every}");
+                }
+            }
+            drop(eng);
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
     #[test]
     fn multi_term_infix_and_or_partial_substrings_and_field_masks() {
         let dir = std::env::temp_dir().join(format!("talon_multi_infix_{}", std::process::id()));

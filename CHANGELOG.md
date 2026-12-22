@@ -34,11 +34,14 @@ All notable changes to TalonSearch are documented in this file.
 
 - Many searches are faster, with the same results. On 200,000 documents: sorting by ID or year 7 to 12 times, one field 100 times or more, two-letter substrings 20 times, field weights 80 times, excluding a word 5 times, wide prefixes such as `o*` 6 times, two substrings together 2 to 3 times, and facets 3 times.
 - Phrases and searches for several words are faster on large indexes, with the same results. On 10,000,000 varied documents in 24 segments, on 24 threads, a phrase of common words takes 0.32 ms instead of 2.46 ms, and two words 0.18 ms instead of 0.87 ms. Searches for one word, a prefix or a typo take as long as before.
+- **The server uses about a third less memory** once a search for part of a word, a prefix or a typo has run: 350 MiB instead of 550 on 10,000,000 documents in 24 segments. Searches take as long as before, except the first one for part of a word after a start, which took 28 ms instead of 18. Indexes from earlier builds work without a rebuild. When several programs read one index, update the readers before the writer: an older reader misses title words over 256 bytes in segments that a new writer saved.
+- `min_infix_len` has no effect any more and is still accepted. Substring searches need nothing stored for them.
 - Writing one small document in process takes 0.005 ms instead of 0.021 ms: it read several system files each time to count the processors.
 - `total_hits` without `need_exact_total` can now be lower than the full count for searches in one field, searches with field weights and exclusions, as it already was for plain words.
 
 ### Fixed
 
+- Searches for part of a word missed some documents that were saved to disk: titles and codes with letters outside ASCII, such as `Zürich`, words over 256 bytes, and two-letter searches in titles and codes on an index with `min_infix_len: 3`.
 - A snippet could miss a phrase that starts with a repeated word, such as `"red red blue"` in "red red red blue".
 - Replacing or deleting a document many times in a row lowered the scores of its words, and could change the order of results, until the changes moved from memory to disk.
 - SQLite: `LIMIT -1`, which means no limit, returned no rows.

@@ -31,7 +31,7 @@ Each immutable segment directory holds mmap-backed files read without copying in
 - **`docids.bin` & `ext_id_perm.bin`:** Flat 4 B/doc `O(1)` internal-to-external ID lookup plus a mmap-backed sorted external-ID permutation for `O(log N)` point lookups (`getDoc`, updates, deletes) without loading into heap RAM.
 - **`docstore.bin`, `docstore.idx`, `docstore.dict`:** Columnar Zstd level-9 docstore in configurable `4 | 8 | 16`-doc blocks (default `8`) with a shared wave-trained dictionary (`docstore.dict`, loaded lazily on first doc fetch/snippet) and zero-alloc mmap block index (`docstore.idx`). Blocks with string IDs or stored fields append two columns, `key` and `extra` (a JSON object); other indexes are byte-identical to before.
 - **`roaring.bin`:** Zstd-compressed Roaring bitmaps for `tenant_id`, `status`, `category`, and `year`, mmap'd and decoded lazily on first filtered, faceted, or year-sorted query.
-- **`infix.zst`:** Front-coded surface forms + delta-varint 2/3-gram title/code postings, decoded lazily on first infix or fuzzy query, plus an on-demand in-memory block-level 3-gram index for full-body infix queries.
+- **`infix.zst`:** Front-coded surface forms, decoded on the first prefix, infix or fuzzy query. The first infix query of each kind also builds a small table of which blocks of 32 surfaces contain each 2- or 3-byte gram. Nothing is stored for it.
 
 ## Write path, LSM tiers, and `state.shm`
 

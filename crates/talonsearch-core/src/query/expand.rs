@@ -1,5 +1,5 @@
 use crate::analyzer::{damerau_levenshtein_bounded, Analyzer};
-use crate::dict::{pack_gram_key, FrontCodedBlockCache, InfixDict};
+use crate::dict::{pack_gram_key, InfixDict};
 use crate::doc::FieldMask;
 use crate::segment::MmapSegment;
 
@@ -68,6 +68,17 @@ pub(super) fn prefix_within_osa(prefix: &[u8], target: &[u8], max_dist: usize) -
     true
 }
 
+/// `str::contains` prepares a search first, which takes longer than comparing a single word.
+#[inline]
+fn contains(word: &[u8], needle: &[u8]) -> bool {
+    let (first, rest) = (needle[0], &needle[1..]);
+    word.len() >= needle.len()
+        && word[..=word.len() - needle.len()]
+            .iter()
+            .enumerate()
+            .any(|(i, &b)| b == first && word[i + 1..].starts_with(rest))
+}
+
 pub(super) fn resolve_infix_tids(
     seg: &MmapSegment,
     needle: &str,
@@ -79,53 +90,15 @@ pub(super) fn resolve_infix_tids(
     }
 
     let infix = seg.infix();
-    if field_mask == FieldMask::TitleAndCode && needle.is_ascii() && !infix.gram_keys.is_empty() {
-        let nb = needle.as_bytes();
-        let w = if nb.len() >= 3 { 3 } else { 2 };
-        let mut raw_lists: Vec<&[u8]> = Vec::new();
-        for start in 0..=nb.len() - w {
-            let gk = pack_gram_key(&nb[start..start + w]);
-            if let Some(ids) = infix.lookup_gram_bytes(gk) {
-                raw_lists.push(ids);
-            } else {
-                return tids;
-            }
-        }
-        raw_lists.sort_unstable_by_key(|l| l.len());
-        let mut first = Vec::new();
-        InfixDict::decode_gram_slice(raw_lists[0], &mut first);
-        let mut surf_cache = FrontCodedBlockCache::default();
-        if first.len() <= 64 || raw_lists.len() == 1 {
-            for &sid in &first {
-                if surf_cache.get(&infix.surfaces, sid).contains(needle) {
-                    tids.push(infix.surface_term_id(sid));
-                }
-            }
-        } else {
-            let mut rest_decoded: Vec<Vec<u32>> = Vec::with_capacity(raw_lists.len() - 1);
-            for raw in &raw_lists[1..] {
-                let mut v = Vec::new();
-                InfixDict::decode_gram_slice(raw, &mut v);
-                rest_decoded.push(v);
-            }
-            for &sid in &first {
-                if rest_decoded.iter().all(|l| l.binary_search(&sid).is_ok())
-                    && surf_cache.get(&infix.surfaces, sid).contains(needle)
-                {
-                    tids.push(infix.surface_term_id(sid));
-                }
-            }
-        }
-    } else if needle.is_ascii() && needle.len() >= 2 && infix.surfaces.block_count() >= 64 {
-        // Lazy block-level 2- or 3-gram inverted index: intersects only matching FC_BLOCK IDs (~20-50 us
-        // on 345k+ surfaces, zero disk overhead).
+    let title_code = field_mask == FieldMask::TitleAndCode;
+    if needle.is_ascii() && infix.surfaces.block_count() >= 64 {
         let nb = needle.as_bytes();
         let width = nb.len().min(3);
-        let bt = infix.body_block_grams(width);
+        let grams = infix.block_grams(width, title_code);
         let mut raw_lists: Vec<&[u8]> = Vec::with_capacity(nb.len() - width + 1);
         for start in 0..=nb.len() - width {
             let gk = pack_gram_key(&nb[start..start + width]);
-            if let Some(blks) = bt.lookup_block_bytes(gk) {
+            if let Some(blks) = grams.lookup_block_bytes(gk) {
                 raw_lists.push(blks);
             } else {
                 return tids;
@@ -147,27 +120,25 @@ pub(super) fn resolve_infix_tids(
         let nb_len = needle.len();
         for blk in cand_blocks {
             let b = blk as usize;
-            infix.surfaces.for_each_in_blocks(b, b + 1, nb_len, 256, |sid, s| {
-                if field_mask == FieldMask::TitleAndCode && !infix.surface_in_title_code(sid) {
-                    return;
-                }
-                if s.contains(needle) {
+            infix.surfaces.for_each_bytes_in_blocks(b, b + 1, nb_len, usize::MAX, |sid, s| {
+                if (!title_code || infix.surface_in_title_code(sid))
+                    && contains(s, needle.as_bytes())
+                {
                     tids.push(infix.surface_term_id(sid));
                 }
             });
         }
     } else {
         let nb_len = needle.len();
-        infix.surfaces.for_each_in_blocks(
+        infix.surfaces.for_each_bytes_in_blocks(
             0,
             infix.surfaces.block_count(),
             nb_len,
-            256,
+            usize::MAX,
             |sid, s| {
-                if field_mask == FieldMask::TitleAndCode && !infix.surface_in_title_code(sid) {
-                    return;
-                }
-                if s.contains(needle) {
+                if (!title_code || infix.surface_in_title_code(sid))
+                    && contains(s, needle.as_bytes())
+                {
                     tids.push(infix.surface_term_id(sid));
                 }
             },

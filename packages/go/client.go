@@ -43,9 +43,10 @@ type Doc struct {
 	Body     string `json:"body,omitempty"`
 }
 
-// Schema configures stemming, infix n-grams, field weights, and query-time synonyms.
+// Schema configures stemming, field weights, and query-time synonyms.
 type Schema struct {
-	Stemmer           string     `json:"stemmer,omitempty"`
+	Stemmer string `json:"stemmer,omitempty"`
+	// Deprecated: has no effect. Substring searches need nothing stored for them.
 	MinInfixLen       *uint8     `json:"min_infix_len,omitempty"`
 	WeightTitle       float32    `json:"weight_title,omitempty"`
 	WeightCode        float32    `json:"weight_code,omitempty"`

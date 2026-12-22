@@ -95,7 +95,7 @@ export type StemmerMode =
 export interface IndexSchema {
   /** Snowball stemmer language (default `"english"`; `"none"` keeps exact surface tokens). */
   stemmer?: StemmerMode;
-  /** Minimum substring length (`2` or `3`) for `*infix*` lookups, or `null` to disable. */
+  /** @deprecated Has no effect: substring searches need nothing stored for them. */
   min_infix_len?: number | null;
   /** BM25F title boost weight (default `3.0`). */
   weight_title?: number;

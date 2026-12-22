@@ -124,14 +124,14 @@ fn is_default<T: Default + PartialEq>(v: &T) -> bool {
     *v == T::default()
 }
 
-/// Per-index schema controlling tokenization, stemming, infix grams, field weights, and synonyms.
+/// Per-index schema controlling tokenization, stemming, field weights, and synonyms.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct IndexSchema {
     #[serde(default)]
     pub stemmer: StemmerMode,
-    /// Minimum infix substring length (e.g. `Some(2)` enables dictionary-side 2/3-gram infix).
-    /// Set to `None` on pure content indexes to skip infix gram storage.
+    /// Has no effect: substring searches need nothing stored for them. Still accepted, because saved
+    /// schemas and callers name it.
     #[serde(default = "default_infix_len")]
     pub min_infix_len: Option<u8>,
     #[serde(default = "default_w_title")]

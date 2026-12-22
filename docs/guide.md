@@ -81,7 +81,6 @@ An empty list matches nothing. Setting the same field twice, through its two nam
 ```json
 {
   "stemmer": "english",
-  "min_infix_len": 2,
   "weight_title": 3.0,
   "weight_code": 2.5,
   "weight_body": 1.0,
@@ -92,7 +91,6 @@ An empty list matches nothing. Setting the same field twice, through its two nam
 
 - `fields`, `stored`, `id_type`, `unknown_fields`: see [Your fields](#your-fields).
 - `"stemmer"`: `"english"` (default), `"none"` (recommended for exact SKU/username/admin indexes), or any of 18 Snowball languages (`arabic`, `danish`, `dutch`, `english`, `finnish`, `french`, `german`, `greek`, `hungarian`, `italian`, `norwegian`, `portuguese`, `romanian`, `russian`, `spanish`, `swedish`, `tamil`, `turkish`).
-- `"min_infix_len"`: `2`, `3`, or `null` to omit 2/3-gram infix tables when `*substring*` search is unused.
 - `"docstore_block_size"`: `4`, `8` (default), or `16` docs per compressed Zstd block to trade snippet/`getDoc` decode latency against disk size.
 
 ## Adding and changing documents
@@ -438,7 +436,7 @@ It works on any index with integer IDs. An index that maps its own field names i
 
 ```sql
 .load ./target/release/libtalonsearch_sqlite
-CREATE VIRTUAL TABLE docs USING talonsearch(path='./data/articles', stemmer='english', min_infix_len=2);
+CREATE VIRTUAL TABLE docs USING talonsearch(path='./data/articles', stemmer='english');
 INSERT INTO docs(rowid, tenant_id, category, status, year, code, title, body)
   VALUES (1, 7, 'law', 'active', 2026, 'LAW-1', 'Paid Family Leave', 'Employees qualify for paid family leave.');
 SELECT rowid, score, title, snippet FROM docs WHERE docs MATCH 'family leave' AND tenant_id = 7 LIMIT 10;

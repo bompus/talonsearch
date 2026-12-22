@@ -37,10 +37,7 @@ use talonsearch_core::{
     default_threads, DocMapper, DocPatch, DocRef, Mapped, SearchResponse, SyncReport, TalonEngine,
 };
 
-#[expect(
-    unsafe_code,
-    reason = "mimalloc mi_collect purges abandoned build-thread arenas to the OS"
-)]
+#[expect(unsafe_code, reason = "mimalloc mi_collect gives freed memory back to the OS")]
 fn purge_allocator() {
     extern "C" {
         fn mi_collect(force: bool);
@@ -2557,6 +2554,7 @@ pub fn serve(opts: ServerOptions) -> std::io::Result<()> {
             "no listener configured: set an HTTP address or a Unix socket path",
         ));
     }
+    let _ = talonsearch_core::segment::RELEASE_MEMORY.set(purge_allocator);
     let reg = Arc::new(IndexRegistry::open(
         data_dir.clone(),
         allow_local_import,

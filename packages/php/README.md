@@ -17,7 +17,7 @@ $client = new TalonHttpClient(
     unixSocket: '/tmp/talonsearch.sock', // omit for TCP http://127.0.0.1:7700
 );
 
-$client->createIndex('articles', ['schema' => ['stemmer' => 'english', 'min_infix_len' => 2]]);
+$client->createIndex('articles', ['schema' => ['stemmer' => 'english']]);
 $client->upsert('articles', [
     ['id' => 1, 'tenant_id' => 7, 'status' => 'active', 'year' => 2026, 'title' => 'Paid Family Leave', 'body' => '...'],
 ]);
