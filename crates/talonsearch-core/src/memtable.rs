@@ -444,11 +444,7 @@ impl L0Memtable {
         } else {
             Self::build_excluded_locals(&guard, exclude_stems)
         };
-        let do_prox = enable_proximity_boost
-            && stems.len() >= 2
-            && stems.len() <= 16
-            && field_weights.is_none()
-            && field_mask == FieldMask::All;
+        let do_prox = enable_proximity_boost && (2..=16).contains(&stems.len());
         let mut idf_sum = 0.0f32;
         let mut doc_scores: FxHashMap<u32, (f32, usize)> = FxHashMap::default();
         let mut matched_lists: Vec<&[L0Posting]> =
@@ -620,13 +616,14 @@ impl L0Memtable {
             group_scores.push(gmap);
         }
 
-        group_scores.sort_unstable_by_key(FxHashMap::len);
+        let fewest = group_scores.iter().min_by_key(|g| g.len()).unwrap();
         let mut total = 0u64;
-        let mut out = Vec::with_capacity(group_scores[0].len().min(limit.max(1)));
-        for (&idx, &sc0) in &group_scores[0] {
-            let mut total_sc = sc0;
+        let mut out = Vec::with_capacity(fewest.len().min(limit.max(1)));
+        for &idx in fewest.keys() {
+            // Added up in the order of the query, as in segments, so that equal docs tie exactly.
+            let mut total_sc = 0.0f32;
             let mut ok = true;
-            for gm in &group_scores[1..] {
+            for gm in &group_scores {
                 if let Some(&sc) = gm.get(&idx) {
                     total_sc += sc;
                 } else {
@@ -734,19 +731,20 @@ impl L0Memtable {
                         accumulate_doc_facets(fc, &entry.doc);
                     }
                     let boost = if in_title { 2.5 } else { 1.0 };
-                    out.push((entry.doc.id, score * boost, first_body_pos, entry.doc.year));
+                    let doc = &entry.doc;
+                    let ck =
+                        (doc.tenant_id, pack_status_key(&doc.status), u32::MAX - doc.year, doc.id);
+                    out.push((doc.id, score * boost, first_body_pos, doc.year, ck));
                 }
             }
         }
-        let cmp = |a: &(u64, f32, Option<u32>, u32), b: &(u64, f32, Option<u32>, u32)| {
-            b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0))
-        };
+        let cmp = |a: &PhraseHit, b: &PhraseHit| b.1.total_cmp(&a.1).then_with(|| a.4.cmp(&b.4));
         if out.len() > limit {
             out.select_nth_unstable_by(limit, cmp);
             out.truncate(limit);
         }
         out.sort_by(cmp);
-        (out, total)
+        (out.into_iter().map(|(id, sc, pos, yr, _)| (id, sc, pos, yr)).collect(), total)
     }
 
     pub fn search_match_all(
@@ -851,6 +849,9 @@ impl L0Memtable {
         }
     }
 }
+
+/// ID, score, first body position, year and canonical order of a phrase match.
+type PhraseHit = (u64, f32, Option<u32>, u32, (u32, u64, u32, u64));
 
 type PreparedL0Doc = (DocInput, FxHashMap<String, (String, bool)>, Vec<(String, u32, Vec<u32>)>);
 

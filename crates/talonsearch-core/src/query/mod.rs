@@ -869,9 +869,12 @@ fn execute_search_multi_inner(
                 {
                     check_len += 1;
                 }
-                let has_cross_seg_tie = all_hits[..check_len].windows(2).any(|w| {
-                    w[0].score.to_bits() == w[1].score.to_bits() && w[0].seg_idx != w[1].seg_idx
-                });
+                // Docs of one segment are stored in canonical order. Live docs are not.
+                let unordered =
+                    |w: &[InternalHit]| w[0].seg_idx != w[1].seg_idx || w[0].seg_idx == usize::MAX;
+                let has_cross_seg_tie = all_hits[..check_len]
+                    .windows(2)
+                    .any(|w| w[0].score.to_bits() == w[1].score.to_bits() && unordered(w));
                 if has_cross_seg_tie {
                     let cluster_key = |h: &InternalHit| -> (u32, u64, u32, u64) {
                         let doc_opt = if h.seg_idx == usize::MAX {
@@ -893,9 +896,7 @@ fn execute_search_multi_inner(
                         while j < all_hits.len() && all_hits[j].score.to_bits() == bits {
                             j += 1;
                         }
-                        if j - i > 1
-                            && all_hits[i..j].windows(2).any(|w| w[0].seg_idx != w[1].seg_idx)
-                        {
+                        if all_hits[i..j].windows(2).any(unordered) {
                             // Each L1 segment's contiguous run is already sorted by canonical
                             // cluster key (internal_doc order). K-way merge only the `need`
                             // winners inside `fetch_limit`, decoding at most `runs + need - 1`

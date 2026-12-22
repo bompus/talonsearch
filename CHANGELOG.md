@@ -31,6 +31,7 @@ All notable changes to TalonSearch are documented in this file.
 ### Fixed
 
 - Documents with equal scores come back in the same order every time.
+- Documents added in small batches missed the bonus for close words in searches with field weights or limited to one field, and equal scores among them could repeat across pages.
 - Equal scores from different index segments could put the wrong document first, and an "any of these words" search could give the bonus for close words to documents that lack one of the words.
 - Documents whose words sit close together could be missing from the first page. Their bonus only went to about 64 candidates, which affected searches with an exact total, facets or field weights, and searches with three or more words. Some of those now take up to about 1 ms longer on 200,000 documents.
 - **Wrong results in Bun's in-process client.** After several thousand searches, `TalonNativeIndex` could go on using an earlier query, or an earlier `status` or `category` filter, and return its results. Node.js, HTTP and the other languages were not affected. `tenant_id` and year filters were always applied correctly.

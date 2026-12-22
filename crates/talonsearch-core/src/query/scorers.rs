@@ -726,7 +726,7 @@ pub(super) fn search_l1_terms_general(
                 }
             });
         } else {
-            let mut window = ScoreWindow::new();
+            let mut window = ScoreWindow::default();
             while let Some(base) =
                 ScoreWindow::next_base(lists.iter().map(|l| l.0.current_doc()), hi_bound)
             {
@@ -808,15 +808,15 @@ pub(super) fn search_l1_groups_and(
     let mut pos_vec: Vec<u32> = Vec::with_capacity(16);
 
     // The rarest group goes first, so the others only look at docs that are still possible.
-    let mut order: Vec<&Vec<ScoredMeta>> = groups.iter().collect();
-    order.sort_by_key(|g| g.iter().map(|m| u64::from(m.meta.df)).sum::<u64>());
-    let expected = order[0].iter().map(|m| u64::from(m.meta.df)).sum();
+    let mut order: Vec<usize> = (0..groups.len()).collect();
+    order.sort_by_key(|&g| groups[g].iter().map(|m| u64::from(m.meta.df)).sum::<u64>());
+    let expected = groups[order[0]].iter().map(|m| u64::from(m.meta.df)).sum();
     let mut lists: Vec<Vec<(PostingCursor<'_>, DecodedPosBlock)>> = order
         .iter()
-        .map(|g| {
+        .map(|&g| {
             let open =
                 |&sm| (PostingCursor::new(&seg.postings_mmap, sm), DecodedPosBlock::default());
-            g.iter().map(open).collect()
+            groups[g].iter().map(open).collect()
         })
         .collect();
 
@@ -857,7 +857,8 @@ pub(super) fn search_l1_groups_and(
     let mut total_hits = 0u64;
     let need_bm = sort_by != SortBy::Relevance || facet_bm_out.is_some();
     let mut facet_acc = need_bm.then(|| DocCollector::new(seg, expected));
-    let (mut sum, mut group) = (ScoreWindow::new(), ScoreWindow::new());
+    let mut windows: Vec<ScoreWindow> = groups.iter().map(|_| ScoreWindow::default()).collect();
+    let mut window = ScoreWindow::default();
     let mut from = bounds.map_or(0, |(lo, _)| lo);
     'windows: loop {
         // No doc before the furthest group's next one can match every group.
@@ -871,6 +872,9 @@ pub(super) fn search_l1_groups_and(
         let base = from & !WINDOW_LAST;
         let last = hi_bound.min(base + WINDOW_LAST);
         for (step, g) in lists.iter_mut().enumerate() {
+            // Each group only looks at the docs that the one before it kept.
+            std::mem::swap(&mut window, &mut windows[order[step]]);
+            let kept = &windows[order[step.saturating_sub(1)]];
             for (c, pos_cache) in g.iter_mut() {
                 let mut d = c.advance_to(bp, from);
                 while !c.exhausted && d <= last {
@@ -878,31 +882,31 @@ pub(super) fn search_l1_groups_and(
                     let candidate = if step == 0 {
                         doc_passes_filter(d, filter_bm, filter_range, has_tombstones, tombstones)
                     } else {
-                        sum.has(slot)
+                        kept.has(slot)
                     };
                     if candidate {
                         if let Some(sc) = score_current(c, pos_cache) {
-                            group.raise(slot, sc);
+                            window.raise(slot, sc);
                         }
                         d = c.next_doc(bp);
                     } else if step == 0 {
                         d = c.next_doc(bp);
                     } else {
-                        match sum.next_slot(slot) {
+                        match kept.first_slot(slot + 1) {
                             Some(next) => d = c.advance_to(bp, base + next as u32),
                             None => break,
                         }
                     }
                 }
             }
-            if step == 0 {
-                std::mem::swap(&mut sum, &mut group);
-            } else {
-                sum.keep_and_add(&mut group);
-            }
+            std::mem::swap(&mut window, &mut windows[order[step]]);
         }
-        sum.drain(|slot, score, _, _| {
-            let d = base + slot;
+        let mut slot = windows[order[order.len() - 1]].first_slot(0);
+        while let Some(at) = slot {
+            slot = windows[order[order.len() - 1]].first_slot(at + 1);
+            // Added up in the order of the query: which group is rarest differs by segment.
+            let score = windows.iter().map(|w| w.scores[at]).sum::<f32>();
+            let d = base + at as u32;
             total_hits += 1;
             if let Some(ref mut fbm) = facet_acc {
                 fbm.insert(d);
@@ -910,7 +914,10 @@ pub(super) fn search_l1_groups_and(
             if sort_by == SortBy::Relevance {
                 push_top_k(&mut heap, &mut threshold, limit, d, score, None, true);
             }
-        });
+        }
+        for window in &mut windows {
+            window.drain(|_, _, _, _| {});
+        }
         if last == hi_bound {
             break;
         }
@@ -2422,15 +2429,17 @@ struct ScoreWindow {
     seen: [u64; WINDOW / 64],
 }
 
-impl ScoreWindow {
-    fn new() -> Self {
+impl Default for ScoreWindow {
+    fn default() -> Self {
         Self {
             scores: Box::new([0.0; WINDOW]),
             matched: Box::new([0; WINDOW]),
             seen: [0; WINDOW / 64],
         }
     }
+}
 
+impl ScoreWindow {
     /// First doc of the window that holds the lowest of `docs`, or `None` when all are past `hi`.
     /// An exhausted cursor reports `u32::MAX`.
     fn next_base(docs: impl Iterator<Item = u32>, hi: u32) -> Option<u32> {
@@ -2457,10 +2466,9 @@ impl ScoreWindow {
         self.scores[slot] = self.scores[slot].max(score);
     }
 
-    /// The first slot after `slot` that has a score.
+    /// The first slot from `from` on that has a score.
     #[inline]
-    fn next_slot(&self, slot: usize) -> Option<usize> {
-        let from = slot + 1;
+    fn first_slot(&self, from: usize) -> Option<usize> {
         let mut i = from / 64;
         let mut bits = self.seen.get(i)? & (u64::MAX << (from % 64));
         while bits == 0 {
@@ -2468,21 +2476,6 @@ impl ScoreWindow {
             bits = *self.seen.get(i)?;
         }
         Some(i * 64 + bits.trailing_zeros() as usize)
-    }
-
-    /// Adds `other` to the docs that are in both, drops the rest and empties `other`.
-    fn keep_and_add(&mut self, other: &mut Self) {
-        for i in 0..self.seen.len() {
-            let mut bits = self.seen[i] | other.seen[i];
-            self.seen[i] &= other.seen[i];
-            other.seen[i] = 0;
-            while bits != 0 {
-                let slot = i * 64 + bits.trailing_zeros() as usize;
-                bits &= bits - 1;
-                let score = std::mem::take(&mut other.scores[slot]);
-                self.scores[slot] = if self.has(slot) { self.scores[slot] + score } else { 0.0 };
-            }
-        }
     }
 
     /// Calls `hit(slot, score, matched terms, field flags all terms share)` in doc order and empties the window.
@@ -2626,7 +2619,7 @@ pub(super) fn search_or_exact(
     let mut total_hits = 0u64;
     let mut facet_acc = facet_bm_out.is_some().then(|| DocCollector::new(seg, expected));
 
-    let mut window = ScoreWindow::new();
+    let mut window = ScoreWindow::default();
     while let Some(base) =
         ScoreWindow::next_base(cursors.iter().map(PostingCursor::current_doc), hi_bound)
     {

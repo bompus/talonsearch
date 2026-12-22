@@ -775,7 +775,7 @@ fn scores_do_not_depend_on_which_word_is_rarest_in_a_segment() {
 /// list, down to the last bit of the scores, with and without a count, facets and weights.
 #[test]
 fn random_pages_are_the_top_of_the_whole_list() {
-    use talonsearch_core::{doc::FieldWeights, parser::parse_query};
+    use talonsearch_core::{doc::FieldWeights, doc::SearchRequest, parser::parse_query};
     let words = ["apple", "pear", "plum", "kiwi", "fig", "x", "y", "z"];
     let seed = std::cell::Cell::new(0u64);
     let pick = |n: usize| {
@@ -787,7 +787,8 @@ fn random_pages_are_the_top_of_the_whole_list() {
         seed.set(round as u64);
         let dir = TempDir::new("random");
         let eng = TalonEngine::open_or_create(&dir.0, IndexSchema::default()).unwrap();
-        for part in 0..=(round % 4) {
+        let parts = round % 4;
+        for part in 0..=parts {
             let docs = (0..700).map(|i| {
                 let text = |most: usize, rare: usize| -> String {
                     let n = if pick(rare) == 0 { 1 + pick(most) } else { 0 };
@@ -803,37 +804,61 @@ fn random_pages_are_the_top_of_the_whole_list() {
                 let id = (part * 700 + i) as u64 + 1;
                 DocInput { tenant_id: (i / 175) as u32, ..row(id, 0, &title, &code, &body) }
             });
-            eng.upsert(docs.collect()).unwrap();
-            eng.flush_l0(2).unwrap();
+            let docs: Vec<DocInput> = docs.collect();
+            if part < parts || round % 3 == 0 {
+                eng.upsert(docs).unwrap();
+                eng.flush_l0(2).unwrap();
+            } else {
+                docs.chunks(50).for_each(|few| {
+                    eng.upsert(few.to_vec()).unwrap();
+                });
+                assert!(eng.l0_len() > 0, "some docs must still be live");
+            }
         }
+        let mut before = Vec::new();
         for _ in 0..150 {
             let n = 2 + pick(3);
             let joiner = [" | ", " AND "][pick(2)];
             let field = ["", "", "@(title,code) ", "@body ", "@title "][pick(5)];
             let chosen: Vec<&str> = (0..n).map(|_| words[pick(words.len())]).collect();
-            let q = format!("{field}{}", chosen.join(joiner));
+            let part = |w: &str| if w.len() > 1 { format!("*{}*", &w[1..3]) } else { "*p*".into() };
+            let q = match pick(8) {
+                0 => format!("\"{} {}\"", chosen[0], chosen[1]),
+                1 => format!("{field}{} AND {}", part(chosen[0]), part(chosen[1])),
+                2 => format!("{field}{}", part(chosen[0])),
+                _ => format!("{field}{}", chosen.join(joiner)),
+            };
             let mut req = parse_query(&q, 1);
             req.filter.tenant_id = [None, Some(pick(4) as u32)][pick(2)];
             req.enable_proximity_boost = pick(5) != 0;
             req.field_weights =
                 (pick(4) == 0).then_some(FieldWeights { title: 2.0, code: 3.0, body: 1.0 });
-            let mut run = |limit: usize, exact: bool, facets: bool| {
+            let run = |req: &mut SearchRequest, limit: usize, exact: bool, facets: bool| {
                 (req.limit, req.need_exact_total, req.need_facets) = (limit, exact, facets);
-                let found = eng.search_unclamped(&req);
+                let found = eng.search_unclamped(req);
                 let hits = found.hits.iter().map(|h| (h.id, h.score.to_bits())).collect::<Vec<_>>();
                 (hits, found.total_hits as usize)
             };
-            let (all, total) = run(100_000, true, false);
+            let (all, total) = run(&mut req, 100_000, true, false);
             assert_eq!(all.len(), total, "{q}");
             for limit in [1, 3, 20] {
                 for (exact, facets) in [(false, false), (true, false), (false, true)] {
-                    let (page, count) = run(limit, exact, facets);
+                    let (page, count) = run(&mut req, limit, exact, facets);
                     let what = format!("round {round} {q} limit {limit} {exact} {facets}");
                     assert_eq!(page, all[..limit.min(total)], "{what}");
                     assert!(count >= page.len() && count <= total, "{what}: {count} of {total}");
                     assert!(!(exact || facets) || count == total, "{what}: {count} of {total}");
                 }
             }
+            before.push((q, req, all));
+        }
+        eng.flush_l0(2).unwrap();
+        for (q, mut req, all) in before {
+            (req.limit, req.need_exact_total, req.need_facets) = (100_000, true, false);
+            // Scores move a little, since each segment has its own average length, but not the docs.
+            let ids = |hits: Vec<u64>| hits.into_iter().collect::<std::collections::BTreeSet<_>>();
+            let after = ids(eng.search_unclamped(&req).hits.iter().map(|h| h.id).collect());
+            assert_eq!(after, ids(all.iter().map(|h| h.0).collect()), "round {round} {q} written");
         }
     }
 }
@@ -862,5 +887,56 @@ fn rounding_does_not_hide_a_better_doc() {
             req.need_exact_total = exact;
             assert_eq!(eng.search(&req).hits[0].id, 129, "{q} {exact}");
         }
+    }
+}
+
+/// Docs of one length, so that nothing about them changes when they move into a segment.
+#[test]
+fn live_docs_rank_as_they_will_once_written() {
+    use talonsearch_core::{doc::FieldWeights, parser::parse_query};
+    let dir = TempDir::new("live");
+    let eng = TalonEngine::open_or_create(&dir.0, IndexSchema::default()).unwrap();
+    let texts = ["apple x pear", "apple pear x", "pear x apple", "x pear apple", "plum pear apple"];
+    let docs = (0..60u64).map(|i| {
+        let pick = |n: u64| texts[(i * n) as usize % texts.len()];
+        row(100 - i, (i % 3) as u32, pick(1), pick(3), pick(7))
+    });
+    eng.upsert(docs.collect()).unwrap();
+    assert_eq!(eng.l0_len(), 60);
+    let weights = FieldWeights { title: 2.0, code: 3.0, body: 1.0 };
+    let mut before = Vec::new();
+    for terms in [
+        "apple | pear",
+        "apple AND pear",
+        "apple | pear | plum",
+        "*ppl* AND *ea*",
+        "\"pear apple\"",
+    ] {
+        for field in ["", "@title ", "@body ", "@code ", "@(title,code) "] {
+            for field_weights in [None, Some(weights)] {
+                if terms.starts_with('"') && !field.is_empty() {
+                    continue;
+                }
+                let mut req = parse_query(&format!("{field}{terms}"), 1);
+                (req.limit, req.field_weights) = (100, field_weights);
+                let run = |req: &_| -> Vec<(u64, u32)> {
+                    eng.search(req).hits.iter().map(|h| (h.id, h.score.to_bits())).collect()
+                };
+                let all = run(&req);
+                for page in 0..all.len() {
+                    (req.offset, req.limit) = (page, 1);
+                    assert_eq!(run(&req), all[page..=page], "{field}{terms} page {page}");
+                }
+                (req.offset, req.limit) = (0, 100);
+                before.push((req, all));
+            }
+        }
+    }
+    eng.flush_l0(2).unwrap();
+    assert_eq!(eng.l0_len(), 0);
+    for (req, all) in before {
+        let after: Vec<u64> = eng.search(&req).hits.iter().map(|h| h.id).collect();
+        let all: Vec<u64> = all.iter().map(|h| h.0).collect();
+        assert_eq!(after, all, "{:?} weights {}", req.query, req.field_weights.is_some());
     }
 }
