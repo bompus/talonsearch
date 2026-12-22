@@ -5,6 +5,7 @@ use crate::codec::{
     SKIP_STRIDE, STRIDE_HAS_TITLE, STRIDE_MAX_QTF_MASK, TF_SAT_LUT,
 };
 use crate::dict::TermMeta;
+use crate::memtable::L0Hit;
 use bitpacking::BitPacker4x;
 use std::cell::RefCell;
 use std::cmp::Ordering;
@@ -93,9 +94,23 @@ pub(super) struct InternalHit {
     pub(super) score: f32,
     /// `usize::MAX` for L0 hits; otherwise index into `segments`.
     pub(super) seg_idx: usize,
+    /// Ordinal in the segment, or slot in L0.
     pub(super) internal_doc: u32,
     pub(super) body_pos: Option<u32>,
     pub(super) sort_year: u32,
+}
+
+impl InternalHit {
+    pub(super) const fn in_memory(h: L0Hit) -> Self {
+        Self {
+            ext_id: h.id,
+            score: h.score,
+            seg_idx: usize::MAX,
+            internal_doc: h.slot,
+            body_pos: h.body_pos,
+            sort_year: h.year,
+        }
+    }
 }
 
 pub(super) struct PostingCursor<'a> {

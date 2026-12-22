@@ -555,16 +555,7 @@ fn execute_search_multi_inner(
                     )
                 };
                 total_hits += l0_total;
-                for (ext_id, score, yr) in l0_hits {
-                    all_hits.push(InternalHit {
-                        ext_id,
-                        score,
-                        seg_idx: usize::MAX,
-                        internal_doc: 0,
-                        body_pos: None,
-                        sort_year: yr,
-                    });
-                }
+                all_hits.extend(l0_hits.into_iter().map(InternalHit::in_memory));
                 if let Some(fc) = l0_fc {
                     merge_into_opt_facets(&mut merged_facets, fc);
                 }
@@ -632,16 +623,7 @@ fn execute_search_multi_inner(
                         l0_fc.as_mut(),
                     );
                     total_hits += l0_total;
-                    for (ext_id, score, body_pos, yr) in l0_hits {
-                        all_hits.push(InternalHit {
-                            ext_id,
-                            score,
-                            seg_idx: usize::MAX,
-                            internal_doc: 0,
-                            body_pos,
-                            sort_year: yr,
-                        });
-                    }
+                    all_hits.extend(l0_hits.into_iter().map(InternalHit::in_memory));
                     if let Some(fc) = l0_fc {
                         merge_into_opt_facets(&mut merged_facets, fc);
                     }
@@ -830,16 +812,7 @@ fn execute_search_multi_inner(
                     l0_fc.as_mut(),
                 );
                 total_hits += l0_total;
-                for (ext_id, score, yr) in l0_hits {
-                    all_hits.push(InternalHit {
-                        ext_id,
-                        score,
-                        seg_idx: usize::MAX,
-                        internal_doc: 0,
-                        body_pos: None,
-                        sort_year: yr,
-                    });
-                }
+                all_hits.extend(l0_hits.into_iter().map(InternalHit::in_memory));
                 if let Some(fc) = l0_fc {
                     merge_into_opt_facets(&mut merged_facets, fc);
                 }
@@ -884,7 +857,7 @@ fn execute_search_multi_inner(
                 if has_cross_seg_tie {
                     let cluster_key = |h: &InternalHit| -> (u32, u64, u32, u64) {
                         let doc_opt = if h.seg_idx == usize::MAX {
-                            l0.get_doc(h.ext_id)
+                            l0.doc_at(h.internal_doc)
                         } else {
                             segments[h.seg_idx].get_doc_by_internal_id(h.internal_doc)
                         };
@@ -1027,7 +1000,7 @@ fn execute_search_multi_inner(
                 let mut doc_out = None;
                 let mut explain_out = None;
                 if h.seg_idx == usize::MAX {
-                    if let Some(doc) = l0.get_doc(h.ext_id) {
+                    if let Some(doc) = l0.doc_at(h.internal_doc) {
                         if want_highlight && !highlight_stems.is_empty() {
                             snippet = Some(render_snippet_fields(
                                 &doc.title,
@@ -1607,16 +1580,7 @@ fn execute_expanded_multi<FSeg, FL0>(
             l0_fc.as_mut(),
         );
         *total_hits += l0_total;
-        for (ext_id, score, yr) in l0_hits {
-            all_hits.push(InternalHit {
-                ext_id,
-                score,
-                seg_idx: usize::MAX,
-                internal_doc: 0,
-                body_pos: None,
-                sort_year: yr,
-            });
-        }
+        all_hits.extend(l0_hits.into_iter().map(InternalHit::in_memory));
         if let Some(fc) = l0_fc {
             merge_into_opt_facets(merged_facets, fc);
         }
@@ -1843,16 +1807,7 @@ fn execute_infix_and_multi(
             l0_fc.as_mut(),
         );
         *total_hits += l0_total;
-        for (ext_id, score, yr) in l0_hits {
-            all_hits.push(InternalHit {
-                ext_id,
-                score,
-                seg_idx: usize::MAX,
-                internal_doc: 0,
-                body_pos: None,
-                sort_year: yr,
-            });
-        }
+        all_hits.extend(l0_hits.into_iter().map(InternalHit::in_memory));
         if let Some(fc) = l0_fc {
             merge_into_opt_facets(merged_facets, fc);
         }

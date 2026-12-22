@@ -1283,3 +1283,38 @@ fn changes_replayed_after_a_restart_still_replace_older_copies() {
     assert_eq!(ids("new"), [1, 2]);
     assert_eq!(ids("old"), [0, 4, 5, 6, 7, 8, 9]);
 }
+
+/// A document that moves to another tenant while a search runs must not be returned to the tenant
+/// whose search matched the version before.
+#[test]
+fn a_hit_is_the_version_that_matched_the_filter() {
+    let dir = TempDir::new("matched");
+    let eng = TalonEngine::open_or_create(&dir.0, IndexSchema::default()).unwrap();
+    let batch = |tenant: u32| -> Vec<DocInput> {
+        (0..40).map(|i| doc(i, tenant, &format!("leave tenant{tenant}"))).collect()
+    };
+    eng.upsert(batch(1)).unwrap();
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    std::thread::scope(|sc| {
+        let (e, st) = (&eng, &stop);
+        for query in [json!("leave"), json!("\"leave tenant1\""), json!("*eave*"), json!("*")] {
+            sc.spawn(move || {
+                while !st.load(std::sync::atomic::Ordering::Relaxed) {
+                    let r = search(
+                        e,
+                        json!({"q": query, "filter": {"tenant_id": 1}, "limit": 40, "include_docs": true, "highlight_body": true}),
+                    )
+                    .unwrap();
+                    for h in r["hits"].as_array().unwrap() {
+                        assert_eq!(h["doc"]["tenant_id"], 1, "{h}");
+                        assert_eq!(h["doc"]["title"], "leave tenant1", "{h}");
+                    }
+                }
+            });
+        }
+        for i in 0..1_500u32 {
+            e.upsert(batch(1 + i % 2)).unwrap();
+        }
+        st.store(true, std::sync::atomic::Ordering::Relaxed);
+    });
+}

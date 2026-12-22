@@ -432,6 +432,11 @@ impl L0Memtable {
         entry.live.then(|| entry.doc.clone())
     }
 
+    /// The document in a slot, which never changes once written.
+    pub fn doc_at(&self, slot: u32) -> Option<DocInput> {
+        self.inner.read().docs.get(slot as usize).map(|d| d.doc.clone())
+    }
+
     pub fn live_ids(&self) -> Vec<u64> {
         self.inner.read().docs.iter().filter(|d| d.live).map(|d| d.doc.id).collect()
     }
@@ -474,7 +479,7 @@ impl L0Memtable {
         total_corpus_docs: u32,
         limit: usize,
         mut facets_out: Option<&mut FacetCounts>,
-    ) -> (Vec<(u64, f32, u32)>, u64) {
+    ) -> (Vec<L0Hit>, u64) {
         if self.is_empty() || stems.is_empty() {
             return (Vec::new(), 0);
         }
@@ -562,20 +567,10 @@ impl L0Memtable {
                 if let Some(ref mut fc) = facets_out {
                     accumulate_doc_facets(fc, doc);
                 }
-                let ck = (doc.tenant_id, pack_status_key(&doc.status), u32::MAX - doc.year, doc.id);
-                out.push((doc.id, sc, doc.year, ck));
+                out.push((L0Hit::new(idx, doc, sc, None), canonical_key(doc)));
             }
         }
-        let cmp = |a: &(u64, f32, u32, (u32, u64, u32, u64)),
-                   b: &(u64, f32, u32, (u32, u64, u32, u64))| {
-            b.1.total_cmp(&a.1).then_with(|| a.3.cmp(&b.3))
-        };
-        if out.len() > limit {
-            out.select_nth_unstable_by(limit, cmp);
-            out.truncate(limit);
-        }
-        out.sort_by(cmp);
-        (out.into_iter().map(|(id, sc, yr, _)| (id, sc, yr)).collect(), total)
+        (best_hits(out, limit), total)
     }
 
     /// Strict AND across synonym groups on L0: every group must match at least one stem.
@@ -595,7 +590,7 @@ impl L0Memtable {
         total_corpus_docs: u32,
         limit: usize,
         mut facets_out: Option<&mut FacetCounts>,
-    ) -> (Vec<(u64, f32, u32)>, u64) {
+    ) -> (Vec<L0Hit>, u64) {
         if self.is_empty() || groups.is_empty() {
             return (Vec::new(), 0);
         }
@@ -677,27 +672,14 @@ impl L0Memtable {
                 if let Some(ref mut fc) = facets_out {
                     accumulate_doc_facets(fc, doc);
                 }
-                let ck = (doc.tenant_id, pack_status_key(&doc.status), u32::MAX - doc.year, doc.id);
-                out.push((doc.id, from_whole_score(total_sc), doc.year, ck));
+                let hit = L0Hit::new(idx, doc, from_whole_score(total_sc), None);
+                out.push((hit, canonical_key(doc)));
             }
         }
-        let cmp = |a: &(u64, f32, u32, (u32, u64, u32, u64)),
-                   b: &(u64, f32, u32, (u32, u64, u32, u64))| {
-            b.1.total_cmp(&a.1).then_with(|| a.3.cmp(&b.3))
-        };
-        if out.len() > limit {
-            out.select_nth_unstable_by(limit, cmp);
-            out.truncate(limit);
-        }
-        out.sort_by(cmp);
-        (out.into_iter().map(|(id, sc, yr, _)| (id, sc, yr)).collect(), total)
+        (best_hits(out, limit), total)
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        clippy::type_complexity,
-        reason = "L0 phrase scorer with slop and exclusions"
-    )]
+    #[expect(clippy::too_many_arguments, reason = "L0 phrase scorer with slop and exclusions")]
     pub fn search_phrase(
         &self,
         stems: &[String],
@@ -708,7 +690,7 @@ impl L0Memtable {
         total_corpus_docs: u32,
         limit: usize,
         mut facets_out: Option<&mut FacetCounts>,
-    ) -> (Vec<(u64, f32, Option<u32>, u32)>, u64) {
+    ) -> (Vec<L0Hit>, u64) {
         if self.is_empty() || stems.is_empty() {
             return (Vec::new(), 0);
         }
@@ -772,19 +754,12 @@ impl L0Memtable {
                     }
                     let boost = if in_title { 2.5 } else { 1.0 };
                     let doc = &entry.doc;
-                    let ck =
-                        (doc.tenant_id, pack_status_key(&doc.status), u32::MAX - doc.year, doc.id);
-                    out.push((doc.id, score * boost, first_body_pos, doc.year, ck));
+                    let hit = L0Hit::new(target, doc, score * boost, first_body_pos);
+                    out.push((hit, canonical_key(doc)));
                 }
             }
         }
-        let cmp = |a: &PhraseHit, b: &PhraseHit| b.1.total_cmp(&a.1).then_with(|| a.4.cmp(&b.4));
-        if out.len() > limit {
-            out.select_nth_unstable_by(limit, cmp);
-            out.truncate(limit);
-        }
-        out.sort_by(cmp);
-        (out.into_iter().map(|(id, sc, pos, yr, _)| (id, sc, pos, yr)).collect(), total)
+        (best_hits(out, limit), total)
     }
 
     pub fn search_match_all(
@@ -794,7 +769,7 @@ impl L0Memtable {
         sort_by: SortBy,
         limit: usize,
         mut facets_out: Option<&mut FacetCounts>,
-    ) -> (Vec<(u64, f32, u32)>, u64) {
+    ) -> (Vec<L0Hit>, u64) {
         if self.is_empty() {
             return (Vec::new(), 0);
         }
@@ -817,13 +792,13 @@ impl L0Memtable {
             if let Some(ref mut fc) = facets_out {
                 accumulate_doc_facets(fc, &entry.doc);
             }
-            out.push((entry.doc.id, 1.0f32, entry.doc.year));
+            out.push(L0Hit::new(idx as u32, &entry.doc, 1.0, None));
         }
-        let cmp = |a: &(u64, f32, u32), b: &(u64, f32, u32)| match sort_by {
-            SortBy::YearDesc => b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)),
-            SortBy::YearAsc => a.2.cmp(&b.2).then_with(|| a.0.cmp(&b.0)),
-            SortBy::IdDesc => b.0.cmp(&a.0),
-            SortBy::Relevance | SortBy::IdAsc => a.0.cmp(&b.0),
+        let cmp = |a: &L0Hit, b: &L0Hit| match sort_by {
+            SortBy::YearDesc => b.year.cmp(&a.year).then_with(|| a.id.cmp(&b.id)),
+            SortBy::YearAsc => a.year.cmp(&b.year).then_with(|| a.id.cmp(&b.id)),
+            SortBy::IdDesc => b.id.cmp(&a.id),
+            SortBy::Relevance | SortBy::IdAsc => a.id.cmp(&b.id),
         };
         if out.len() > limit {
             out.select_nth_unstable_by(limit, cmp);
@@ -890,8 +865,42 @@ impl L0Memtable {
     }
 }
 
-/// ID, score, first body position, year and canonical order of a phrase match.
-type PhraseHit = (u64, f32, Option<u32>, u32, (u32, u64, u32, u64));
+/// A matching document in memory.
+#[derive(Debug, Clone, Copy)]
+pub struct L0Hit {
+    pub id: u64,
+    /// Where the version that matched is. `L0Memtable::doc_at` returns that version even after it
+    /// was replaced or deleted.
+    pub slot: u32,
+    pub score: f32,
+    pub body_pos: Option<u32>,
+    pub year: u32,
+}
+
+impl L0Hit {
+    const fn new(slot: u32, doc: &DocInput, score: f32, body_pos: Option<u32>) -> Self {
+        Self { id: doc.id, slot, score, body_pos, year: doc.year }
+    }
+}
+
+/// Order of documents with equal scores.
+type CanonicalKey = (u32, u64, u32, u64);
+
+fn canonical_key(doc: &DocInput) -> CanonicalKey {
+    (doc.tenant_id, pack_status_key(&doc.status), u32::MAX - doc.year, doc.id)
+}
+
+fn best_hits(mut hits: Vec<(L0Hit, CanonicalKey)>, limit: usize) -> Vec<L0Hit> {
+    let cmp = |a: &(L0Hit, CanonicalKey), b: &(L0Hit, CanonicalKey)| {
+        b.0.score.total_cmp(&a.0.score).then_with(|| a.1.cmp(&b.1))
+    };
+    if hits.len() > limit {
+        hits.select_nth_unstable_by(limit, cmp);
+        hits.truncate(limit);
+    }
+    hits.sort_by(cmp);
+    hits.into_iter().map(|(h, _)| h).collect()
+}
 
 type PreparedL0Doc = (DocInput, FxHashMap<String, (String, bool)>, Vec<(String, u32, Vec<u32>)>);
 

@@ -1111,7 +1111,11 @@ unsafe extern "C" fn x_column(
         } else {
             if cur.cached_doc_pos != cur.pos {
                 let vt = &*cur.base.pVtab.cast::<TalonVtab>();
-                cur.cached_doc = vt.engine.get_doc(hit_id);
+                // The document may have changed since the search. A version outside the search's
+                // filter reads as empty.
+                let filter = cur.req_template.as_ref().map(|r| &r.filter);
+                cur.cached_doc =
+                    vt.engine.get_doc(hit_id).filter(|d| filter.is_none_or(|f| f.matches_doc(d)));
                 cur.cached_doc_pos = cur.pos;
             }
             cur.cached_doc.as_ref()
