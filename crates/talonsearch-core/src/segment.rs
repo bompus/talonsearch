@@ -599,6 +599,14 @@ const SEGMENT_FILES: &[&str] = &[
     "meta.json",
 ];
 
+/// Deletes a segment, but nothing else that may be in its directory.
+pub(crate) fn remove_segment_dir(dir: &Path) {
+    for name in SEGMENT_FILES {
+        let _ = fs::remove_file(dir.join(name));
+    }
+    let _ = fs::remove_dir(dir);
+}
+
 fn sync_one_file(path: &Path) -> io::Result<()> {
     if !path.exists() {
         return Ok(());

@@ -312,6 +312,11 @@ impl L0Memtable {
         Ok(())
     }
 
+    #[cfg(test)]
+    pub(crate) fn is_synced(&self) -> bool {
+        *self.wal_synced.lock() == self.wal_written.load(Ordering::Acquire)
+    }
+
     /// Appends whole frames copied from another WAL and applies them here. Returns the new WAL
     /// length and the IDs the frames wrote or deleted.
     pub(crate) fn append_frames(

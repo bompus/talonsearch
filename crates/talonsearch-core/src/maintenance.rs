@@ -9,8 +9,8 @@
 use crate::doc::DocInput;
 use crate::memtable::L0Memtable;
 use crate::segment::{
-    build_segment_from_docs_with_fallback_dict, compact_segments_into_waves, MmapSegment,
-    SegmentMeta, SegmentTombstones, COMPACT_WAVE_MAX_DOCS,
+    build_segment_from_docs_with_fallback_dict, compact_segments_into_waves, remove_segment_dir,
+    MmapSegment, SegmentMeta, SegmentTombstones, COMPACT_WAVE_MAX_DOCS,
 };
 use crate::{
     default_threads, sync_dir, write_tombstone_file, EngineCore, EngineSnapshot, ManifestSegment,
@@ -24,7 +24,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Documents in memory start moving to a segment at this many, or at this many WAL bytes.
 const FLUSH_AT_DOCS: usize = 32_768;
@@ -33,6 +33,8 @@ const FLUSH_AT_WAL_BYTES: u64 = 32 * 1024 * 1024;
 const FULL_FACTOR: usize = 8;
 /// A write waits for a merge once this many segments are due for one.
 const MAX_DUE_SEGMENTS: usize = 32;
+/// A background job that failed is not tried again sooner than this.
+const RETRY_AFTER: Duration = Duration::from_secs(1);
 /// Bytes written during a flush that are small enough to carry over under the write lock.
 const TAIL_UNDER_LOCK: u64 = 64 * 1024;
 
@@ -52,9 +54,9 @@ struct WorkerState {
     thread: Option<JoinHandle<()>>,
     running: bool,
     wanted: bool,
-    /// The last run failed. Later writes do the work themselves once memory is full, so the caller
-    /// sees the error.
-    failed: bool,
+    /// Set after a failed run, to the time of the next attempt. If attempts keep failing, writes do
+    /// the work themselves once memory is full, so the caller sees the error.
+    retry_at: Option<Instant>,
 }
 
 #[derive(Default)]
@@ -386,8 +388,13 @@ impl EngineCore {
         )?;
         let mut built = Built::open(&self.root_dir, names)?;
 
+        // The sources can hold the only copy on disk of a document whose replacement is still in an
+        // unsynced WAL, so the WAL must be there before they go. The first call leaves the second,
+        // under the lock, little to wait for.
+        self.sync_wal()?;
         let _w = self.write_lock.lock();
         let cur = self.snap.load_full();
+        cur.l0.sync_wal()?;
         let mut places = Vec::with_capacity(picked.len());
         for &i in picked {
             let name = &start.manifest_segments[i].name;
@@ -505,11 +512,11 @@ impl EngineCore {
         drop(s);
         if full {
             self.flush_l0(default_threads())?;
-            self.maintenance.flusher.state.lock().failed = false;
+            self.maintenance.flusher.state.lock().retry_at = None;
         }
         if many {
             self.compact_tiered(default_threads())?;
-            self.maintenance.merger.state.lock().failed = false;
+            self.maintenance.merger.state.lock().retry_at = None;
         }
         Ok(())
     }
@@ -523,7 +530,9 @@ impl EngineCore {
 
     fn start(&self, job: Job) {
         let mut w = self.worker(job).state.lock();
-        if w.failed || self.maintenance.closing.load(Ordering::Acquire) {
+        if w.retry_at.is_some_and(|t| Instant::now() < t)
+            || self.maintenance.closing.load(Ordering::Acquire)
+        {
             return;
         }
         w.wanted = true;
@@ -544,7 +553,7 @@ impl EngineCore {
                     let _ = finished.join();
                 }
             }
-            Err(_) => w.failed = true,
+            Err(_) => w.retry_at = Some(Instant::now() + RETRY_AFTER),
         }
     }
 
@@ -561,9 +570,11 @@ impl EngineCore {
                 w.wanted = false;
             }
             let done = catch_unwind(AssertUnwindSafe(|| self.run(job, threads)));
-            if !matches!(done, Ok(Ok(()))) {
-                let mut w = self.worker(job).state.lock();
-                w.failed = true;
+            let mut w = self.worker(job).state.lock();
+            if matches!(done, Ok(Ok(()))) {
+                w.retry_at = None;
+            } else {
+                w.retry_at = Some(Instant::now() + RETRY_AFTER);
                 w.running = false;
                 return;
             }
@@ -631,8 +642,41 @@ impl EngineCore {
             let ours =
                 name.starts_with("seg_") || name.starts_with("tomb_") || NEXT_WAL.contains(&name);
             if ours && !used(name) {
-                let _ = fs::remove_dir_all(f.path()).or_else(|_| fs::remove_file(f.path()));
+                // Only the files a segment is made of, in case the name is someone else's.
+                if name.starts_with("seg_") {
+                    remove_segment_dir(&f.path());
+                } else {
+                    let _ = fs::remove_file(f.path());
+                }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{IndexSchema, TalonEngine};
+
+    /// A merge drops the old copy of a replaced document, so the new one must be on disk by then.
+    #[test]
+    fn a_merge_puts_newer_copies_on_disk_before_it_drops_older_ones() {
+        let dir = std::env::temp_dir().join(format!("talon_merge_sync_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let eng = TalonEngine::create_empty(&dir, IndexSchema::default()).unwrap();
+        let doc = |id, year| DocInput { id, year, title: "q".into(), ..DocInput::default() };
+        eng.ingest_segment_from_docs(&[doc(1, 1)], 1).unwrap();
+        eng.ingest_segment_from_docs(&[doc(2, 1)], 1).unwrap();
+        for replaced_before in [true, false] {
+            let start = eng.snap.load_full();
+            eng.upsert_live(doc(1, 2)).unwrap();
+            assert!(!eng.snap.load().l0.is_synced());
+            let start = if replaced_before { eng.snap.load_full() } else { start };
+            let all: Vec<usize> = (0..start.segments.len()).collect();
+            eng.merge(&start, &all, 1).unwrap();
+            assert!(eng.snap.load().l0.is_synced());
+        }
+        drop(eng);
+        fs::remove_dir_all(&dir).unwrap();
     }
 }

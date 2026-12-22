@@ -474,7 +474,7 @@ impl TalonEngine {
             (s, Some(shm), None)
         } else {
             let shm = ShmReader::open(&shm_path)?;
-            let s = EngineCore::load_snapshot_for_reader(root_dir, &schema, &shm)?;
+            let s = EngineCore::open_reader_snapshot(root_dir, &schema, &shm)?;
             (s, None, Some(shm))
         };
         let next_seg_id = EngineCore::read_manifest(root_dir)?.effective_next_seg_id();
@@ -574,36 +574,45 @@ impl EngineCore {
         })
     }
 
-    /// Loads a snapshot whose segments and WAL belong together, or `None` while the writer is
-    /// between replacing one and the other.
-    fn load_consistent_snapshot(
+    /// Loads a snapshot for a live reader, or `None` when the writer replaced the segments
+    /// meanwhile.
+    ///
+    /// The writer replaces the manifest, then the WAL, then publishes both versions, and it can
+    /// stall or stop anywhere in between. A new manifest is complete with either WAL, but not under
+    /// which versions it will be published. Such a snapshot keeps the versions published before it
+    /// was read, so the reader loads again as soon as they change.
+    fn load_reader_snapshot(
         root_dir: &Path,
         schema: &IndexSchema,
         shm: &ShmReader,
         prev: Option<(&[ManifestSegment], &[Arc<MmapSegment>])>,
     ) -> std::io::Result<Option<EngineSnapshot>> {
-        // The writer replaces the manifest, then the WAL, then publishes the generation.
-        let published = shm.snapshot_versions().0;
-        let s = Self::load_snapshot_from_manifest(root_dir, schema, false, prev)?;
-        let same =
-            s.generation == published && Self::read_manifest(root_dir)?.generation == published;
-        Ok(same.then_some(s))
+        let (generation, wal_offset) = shm.snapshot_versions();
+        let mut s = Self::load_snapshot_from_manifest(root_dir, schema, false, prev)?;
+        if Self::read_manifest(root_dir)?.generation != s.generation {
+            return Ok(None);
+        }
+        if s.generation != generation {
+            s.generation = generation;
+            s.wal_offset = wal_offset;
+        }
+        Ok(Some(s))
     }
 
-    fn load_snapshot_for_reader(
+    fn open_reader_snapshot(
         root_dir: &Path,
         schema: &IndexSchema,
         shm: &ShmReader,
     ) -> std::io::Result<EngineSnapshot> {
         for _ in 0..100 {
             // An error here can mean the writer has just deleted a file it no longer needs.
-            if let Ok(Some(s)) = Self::load_consistent_snapshot(root_dir, schema, shm, None) {
+            if let Ok(Some(s)) = Self::load_reader_snapshot(root_dir, schema, shm, None) {
                 return Ok(s);
             }
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
-        // The writer stopped between the two. Its old WAL repeats what the segments hold.
-        Self::load_snapshot_from_manifest(root_dir, schema, false, None)
+        Self::load_reader_snapshot(root_dir, schema, shm, None)?
+            .ok_or_else(|| std::io::Error::other("the index kept changing while it was opened"))
     }
 
     fn acquire_writer_lock(root_dir: &Path) -> std::io::Result<File> {
@@ -734,7 +743,7 @@ impl EngineCore {
 
         let wal_path = self.root_dir.join("l0.wal");
         if shm_gen != cur.generation {
-            if let Ok(Some(next_snap)) = Self::load_consistent_snapshot(
+            if let Ok(Some(next_snap)) = Self::load_reader_snapshot(
                 &self.root_dir,
                 &self.schema,
                 shm,

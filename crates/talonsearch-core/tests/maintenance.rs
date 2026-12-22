@@ -5,6 +5,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use talonsearch_core::parser::parse_query;
+use talonsearch_core::shm::ShmWriter;
 use talonsearch_core::{DocInput, IndexSchema, SearchRequest, TalonEngine};
 
 struct TempDir(PathBuf);
@@ -69,6 +70,9 @@ fn a_crash_between_the_new_segment_and_the_new_log_loses_nothing() {
     fs::write(dir.0.join("l0.wal"), wal).unwrap();
     // What a crash during a flush and a merge leaves behind.
     fs::create_dir(dir.0.join("seg_900")).unwrap();
+    fs::write(dir.0.join("seg_900/postings.bin"), b"x").unwrap();
+    fs::create_dir(dir.0.join("seg_901")).unwrap();
+    fs::write(dir.0.join("seg_901/notes.txt"), b"mine").unwrap();
     fs::write(dir.0.join("tomb_9_seg_900.roar"), b"x").unwrap();
     fs::write(dir.0.join("l0.wal.tmp"), b"x").unwrap();
     fs::write(dir.0.join("notes.txt"), b"mine").unwrap();
@@ -82,6 +86,7 @@ fn a_crash_between_the_new_segment_and_the_new_log_loses_nothing() {
         assert!(!dir.0.join(gone).exists(), "{gone}");
     }
     assert!(dir.0.join("notes.txt").exists());
+    assert!(dir.0.join("seg_901/notes.txt").exists());
     eng.compact(2).unwrap();
     check(&eng, &want, 80);
 }
@@ -202,4 +207,61 @@ fn background_jobs_move_documents_out_of_memory() {
     for id in (0..60_000).step_by(97) {
         assert_eq!(eng.get_doc(id).map(|d| u64::from(d.year)), want.get(&id).copied(), "{id}");
     }
+}
+
+/// A reader opened between the new WAL and its publication must not take the old WAL's length for
+/// a position in the new one.
+#[test]
+fn a_reader_opened_during_a_stalled_flush_sees_later_writes() {
+    let dir = TempDir::new("stalled");
+    let eng = open(&dir.0);
+    eng.upsert_live(doc(1, 1)).unwrap();
+    let wal = dir.0.join("l0.wal");
+    let old = fs::read(&wal).unwrap();
+    eng.flush_l0(1).unwrap();
+    // Back to the moment after the manifest was replaced.
+    fs::rename(&wal, dir.0.join("next")).unwrap();
+    fs::write(&wal, &old).unwrap();
+    let shm = ShmWriter::open_or_create(&dir.0.join("state.shm"), 1, old.len() as u64).unwrap();
+    let live = TalonEngine::open_read_only_live(&dir.0).unwrap();
+    assert_eq!(live.get_doc(1).unwrap().year, 1);
+    fs::rename(dir.0.join("next"), &wal).unwrap();
+    shm.publish(2, 0);
+    eng.upsert_live(doc(1, 2)).unwrap();
+    assert_eq!(fs::metadata(&wal).unwrap().len(), old.len() as u64);
+    assert_eq!(live.get_doc(1).unwrap().year, 2);
+}
+
+#[test]
+fn a_reader_catches_up_with_a_writer_that_stopped_before_publishing() {
+    let dir = TempDir::new("missed");
+    let eng = open(&dir.0);
+    eng.upsert_live(doc(1, 1)).unwrap();
+    let live = TalonEngine::open_read_only_live(&dir.0).unwrap();
+    eng.ingest_segment_from_docs(&[doc(1, 2)], 1).unwrap();
+    eng.upsert_live(doc(2, 1)).unwrap();
+    let offset = fs::metadata(dir.0.join("l0.wal")).unwrap().len();
+    eng.flush_l0(1).unwrap();
+    drop(eng);
+    let _shm = ShmWriter::open_or_create(&dir.0.join("state.shm"), 3, offset).unwrap();
+    assert_eq!(live.get_doc(1).unwrap().year, 2);
+    assert_eq!(live.get_doc(2).unwrap().year, 1);
+}
+
+#[test]
+fn a_failed_background_flush_is_tried_again() {
+    let dir = TempDir::new("failed");
+    let eng = open(&dir.0);
+    // The flush cannot create its WAL while a directory has the name.
+    let blocker = dir.0.join("l0.wal.tmp");
+    fs::create_dir(&blocker).unwrap();
+    eng.upsert_batch_live((0..32_768).map(|i| doc(i, 1)).collect()).unwrap();
+    eng.wait_for_maintenance();
+    assert_eq!(eng.l0_len(), 32_768);
+    fs::remove_dir(&blocker).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(1_100));
+    eng.upsert_live(doc(1, 2)).unwrap();
+    eng.wait_for_maintenance();
+    assert_eq!(eng.l0_len(), 0);
+    assert_eq!(eng.get_doc(1).unwrap().year, 2);
 }
