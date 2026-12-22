@@ -30,6 +30,7 @@ All notable changes to TalonSearch are documented in this file.
 
 ### Fixed
 
+- **Replaced and deleted documents coming back.** After an index restarted with changes still in its log, flushed them and restarted again, older copies of those documents could reappear in results. Rebuild an index that may have been affected.
 - **Memory use of wide substring searches.** A short query of substrings that match very many different words could take gigabytes. It now takes a few bytes per document, and is faster.
 - Documents with equal scores come back in the same order every time.
 - Documents added in small batches missed the bonus for close words in searches with field weights or limited to one field, and equal scores among them could repeat across pages.

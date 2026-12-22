@@ -1249,3 +1249,30 @@ fn wide_substrings_score_as_their_words_do() {
         }
     }
 }
+
+/// Changes that were only in the WAL when the index was reopened must outlast the flush after it.
+#[test]
+fn changes_replayed_after_a_restart_still_replace_older_copies() {
+    let dir = TempDir::new("restart");
+    let open = || TalonEngine::open_or_create(&dir.0, IndexSchema::default()).unwrap();
+    let eng = open();
+    eng.upsert((0..10).map(|i| doc(i, 1, "old")).collect()).unwrap();
+    eng.flush_l0(1).unwrap();
+    eng.upsert(vec![doc(1, 1, "new")]).unwrap();
+    eng.flush_l0(1).unwrap();
+    eng.upsert(vec![doc(2, 1, "new")]).unwrap();
+    eng.delete_live(3).unwrap();
+    drop(eng);
+    let eng = open();
+    eng.flush_l0(1).unwrap();
+    drop(eng);
+    let eng = open();
+    assert!(eng.get_doc(3).is_none());
+    let ids = |q: &str| {
+        let mut v: Vec<u64> = eng.search_parsed(q, 20).hits.iter().map(|h| h.id).collect();
+        v.sort_unstable();
+        v
+    };
+    assert_eq!(ids("new"), [1, 2]);
+    assert_eq!(ids("old"), [0, 4, 5, 6, 7, 8, 9]);
+}

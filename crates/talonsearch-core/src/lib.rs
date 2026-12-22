@@ -86,6 +86,7 @@ use crate::shm::{ShmReader, ShmWriter};
 use arc_swap::ArcSwap;
 use parking_lot::Mutex;
 use roaring::RoaringBitmap;
+use rustc_hash::FxHashSet;
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
@@ -232,18 +233,22 @@ fn write_tombstone_file(
     write_atomic_durable(root_dir, file_name, &buf)
 }
 
+/// Marks `ids` as deleted in every segment. A set that grows counts as unsaved, so the next flush
+/// writes it before the WAL that named those documents is dropped.
 fn apply_ext_tombstones(
     segments: &[Arc<MmapSegment>],
-    base_tombstones: &mut [RoaringBitmap],
-    ext_ids: impl IntoIterator<Item = u64>,
-) {
-    for id in ext_ids {
-        for (seg, bm) in segments.iter().zip(base_tombstones.iter_mut()) {
-            if let Some(internal) = seg.find_internal_id_by_ext_id(id) {
-                bm.insert(internal);
-            }
-        }
-    }
+    tombstones: Vec<SegmentTombstones>,
+    ids: &FxHashSet<u64>,
+) -> Vec<SegmentTombstones> {
+    segments
+        .iter()
+        .zip(tombstones)
+        .map(|(seg, ts)| {
+            let dead: Vec<u32> =
+                ids.iter().filter_map(|&id| seg.find_internal_id_by_ext_id(id)).collect();
+            ts.with_added(&dead).unwrap_or(ts)
+        })
+        .collect()
 }
 
 /// TalonSearch core engine: tiered immutable mmap L1 segments + CRC32-WAL L0 memtable + lock-free
@@ -452,10 +457,10 @@ impl TalonEngine {
         let manifest = Self::read_manifest(root_dir)?;
         let generation = manifest.generation;
         let next_seg_id = manifest.effective_next_seg_id();
-        let (manifest_segments, segments, mut base_ts) =
+        let (manifest_segments, segments, base_ts) =
             Self::load_manifest_segments(root_dir, &manifest, prev)?;
         let init_ts: Vec<SegmentTombstones> =
-            base_ts.iter().map(|b| SegmentTombstones::from_bitmap(b.clone())).collect();
+            base_ts.into_iter().map(SegmentTombstones::from_bitmap).collect();
         let init_meta = aggregate_meta(&segments, &init_ts);
 
         let wal_path = root_dir.join("l0.wal");
@@ -467,9 +472,7 @@ impl TalonEngine {
             init_meta.avgdl_code,
             init_meta.avgdl_body,
         )?;
-        apply_ext_tombstones(&segments, &mut base_ts, ext_tombstones);
-        let tombstones: Vec<SegmentTombstones> =
-            base_ts.into_iter().map(SegmentTombstones::from_bitmap).collect();
+        let tombstones = apply_ext_tombstones(&segments, init_ts, &ext_tombstones);
         let meta = aggregate_meta(&segments, &tombstones);
         Ok(EngineSnapshot {
             generation,
