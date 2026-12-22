@@ -55,8 +55,6 @@ pub(super) struct ScoredDoc {
     pub(super) score: f32,
     pub(super) body_pos: Option<u32>,
     pub(super) all_terms_matched: bool,
-    /// Bitwise AND of matched terms' `(in_title << 1) | in_title_code` flags (0..=3).
-    pub(super) field_flags: u8,
 }
 
 impl ScoredDoc {
@@ -67,7 +65,7 @@ impl ScoredDoc {
 
     #[inline]
     pub(super) const fn with_score(doc_id: u32, score: f32) -> Self {
-        Self { doc_id, score, body_pos: None, all_terms_matched: true, field_flags: 0 }
+        Self { doc_id, score, body_pos: None, all_terms_matched: true }
     }
 }
 
@@ -764,27 +762,6 @@ pub(super) fn threshold_max_noncompetitive_q6(term_idf: f32, threshold: f32) -> 
 }
 
 #[inline]
-pub(super) fn update_kth_cutoff(
-    top_scores: &mut BinaryHeap<std::cmp::Reverse<u32>>,
-    kth_cutoff: &mut f32,
-    limit: usize,
-    new_score: f32,
-    old_score: f32,
-) {
-    if top_scores.len() >= limit && new_score > old_score && new_score > *kth_cutoff {
-        if let Some(&std::cmp::Reverse(min_bits)) = top_scores.peek() {
-            if old_score.to_bits() <= min_bits {
-                top_scores.pop();
-                top_scores.push(std::cmp::Reverse(new_score.to_bits()));
-                if let Some(&std::cmp::Reverse(nb)) = top_scores.peek() {
-                    *kth_cutoff = f32::from_bits(nb);
-                }
-            }
-        }
-    }
-}
-
-#[inline]
 pub(super) fn push_top_k(
     heap: &mut BinaryHeap<ScoredDoc>,
     threshold: &mut f32,
@@ -794,21 +771,6 @@ pub(super) fn push_top_k(
     body_pos: Option<u32>,
     all_terms_matched: bool,
 ) {
-    push_top_k_flags(heap, threshold, limit, doc_id, score, body_pos, all_terms_matched, 0);
-}
-
-#[inline]
-#[expect(clippy::too_many_arguments, reason = "hot top-K min-heap insertion with field flags")]
-pub(super) fn push_top_k_flags(
-    heap: &mut BinaryHeap<ScoredDoc>,
-    threshold: &mut f32,
-    limit: usize,
-    doc_id: u32,
-    score: f32,
-    body_pos: Option<u32>,
-    all_terms_matched: bool,
-    field_flags: u8,
-) {
     if limit == 0 {
         return;
     }
@@ -816,7 +778,7 @@ pub(super) fn push_top_k_flags(
         if *threshold > 0.0 && score <= *threshold {
             return;
         }
-        heap.push(ScoredDoc { doc_id, score, body_pos, all_terms_matched, field_flags });
+        heap.push(ScoredDoc { doc_id, score, body_pos, all_terms_matched });
         if heap.len() == limit {
             *threshold = threshold.max(heap.peek().unwrap().score);
         }
@@ -825,7 +787,7 @@ pub(super) fn push_top_k_flags(
         if let Some(mut top) = heap.peek_mut() {
             if score > top.score || (score.to_bits() == top.score.to_bits() && doc_id < top.doc_id)
             {
-                *top = ScoredDoc { doc_id, score, body_pos, all_terms_matched, field_flags };
+                *top = ScoredDoc { doc_id, score, body_pos, all_terms_matched };
                 replaced = true;
             }
         }

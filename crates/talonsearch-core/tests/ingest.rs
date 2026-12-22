@@ -614,3 +614,45 @@ fn many_words_score_as_the_sum_of_each() {
         }
     }
 }
+
+/// Docs whose words sit side by side must come first, even behind hundreds that score higher before
+/// the bonus for that is added, and asking for a count, facets or weights must not change it.
+#[test]
+fn close_words_win_behind_many_better_plain_scores() {
+    use talonsearch_core::{doc::FieldWeights, parser::parse_query};
+    let dir = TempDir::new("closeness");
+    let eng = TalonEngine::open_or_create(&dir.0, IndexSchema::default()).unwrap();
+    let gap = "lorem ipsum dolor amet ".repeat(8);
+    let docs = (1..=6_000u64).map(|id| {
+        let (title, body) = match id {
+            1..=500 => ("apple", format!("apple {gap} pear {gap} plum")),
+            501..=520 => ("fruit", "apple pear plum".to_owned()),
+            _ => ("other", gap.clone()),
+        };
+        DocInput { id, title: title.into(), body, ..DocInput::default() }
+    });
+    eng.upsert(docs.collect()).unwrap();
+    let weights = FieldWeights { title: 2.0, code: 1.0, body: 1.0 };
+    for q in [
+        "apple | pear",
+        "apple AND pear",
+        "apple | pear | plum",
+        "apple AND pear AND plum",
+        "@body apple | pear",
+    ] {
+        for field_weights in [None, Some(weights)] {
+            for (exact, facets) in [(false, false), (true, false), (false, true)] {
+                let mut req = parse_query(q, 20);
+                req.need_exact_total = exact;
+                req.need_facets = facets;
+                req.field_weights = field_weights;
+                let found = eng.search(&req);
+                let mut ids: Vec<u64> = found.hits.iter().map(|h| h.id).collect();
+                ids.sort_unstable();
+                let what = format!("{q} weights:{} {exact} {facets}", field_weights.is_some());
+                assert_eq!(ids, (501..=520).collect::<Vec<_>>(), "{what}");
+                assert!(!(exact || facets) || found.total_hits == 520, "{what}");
+            }
+        }
+    }
+}

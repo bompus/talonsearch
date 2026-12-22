@@ -1,7 +1,7 @@
 use super::cursor::{
-    drain_heap_sorted, just_below, max_noncompetitive_q6_with, push_top_k, push_top_k_flags,
-    threshold_max_noncompetitive_q6, update_kth_cutoff, PosScratchPool, PostingCursor, ScoredDoc,
-    ScoredMeta, POS_SCRATCH,
+    drain_heap_sorted, just_below, max_noncompetitive_q6_with, push_top_k,
+    threshold_max_noncompetitive_q6, PosScratchPool, PostingCursor, ScoredDoc, ScoredMeta,
+    POS_SCRATCH,
 };
 use super::filter::{
     doc_passes_filter, filter_doc_bounds, select_sorted_docs, top_k_by_ext_id, DocCollector,
@@ -354,14 +354,15 @@ pub(super) fn search_l1_terms_general(
     let mut matched_bm = DocCollector::new(seg, if need_bm { expected } else { 0 });
     let mut heap: BinaryHeap<ScoredDoc> = BinaryHeap::with_capacity(limit + 1);
     let can_prune = sort_by == SortBy::Relevance && !need_exact_total && facet_bm_out.is_none();
-    let mut threshold =
-        if can_prune && !(enable_proximity && need_cnt >= 2) { initial_threshold } else { 0.0f32 };
+    // Docs with every word wait here for their bonus instead of competing by plain score.
+    let mut boosted = sort_by == SortBy::Relevance
+        && enable_proximity
+        && (2..=MAX_BOOSTED_TERMS).contains(&need_cnt);
+    let mut found: Vec<(u32, f32, u32)> = Vec::new();
+    // Set when the title alone settles the results, and only the count or facets are missing.
+    let mut settled: Option<Vec<ScoredDoc>> = None;
+    let mut threshold = if can_prune && !boosted { initial_threshold } else { 0.0f32 };
     let mut total = 0u64;
-    let collect_limit = if sort_by == SortBy::Relevance && enable_proximity && need_cnt >= 2 {
-        limit.max(64)
-    } else {
-        limit
-    };
     let exact_fw_ub = |term_idf: f32, mft: Option<[u8; 3]>, fw: FieldWeights| -> f32 {
         let Some([mt, mc, mb]) = mft else {
             return term_idf * 2.200_1;
@@ -389,7 +390,6 @@ pub(super) fn search_l1_terms_general(
         && field_mask == FieldMask::All
         && sort_by == SortBy::Relevance
         && enable_proximity
-        && can_prune
         && limit > 0
     {
         if let Some(fw) = field_weights {
@@ -514,7 +514,12 @@ pub(super) fn search_l1_terms_general(
                     tc0.next_doc(bp);
                 }
                 if (p_heap.len() == limit || initial_threshold > 0.0) && p_thr > non_title_max {
-                    return (drain_heap_sorted(p_heap), p_eval);
+                    let docs = drain_heap_sorted(p_heap);
+                    if can_prune {
+                        return (docs, p_eval);
+                    }
+                    settled = Some(docs);
+                    boosted = false;
                 }
             }
         }
@@ -591,15 +596,17 @@ pub(super) fn search_l1_terms_general(
             if doc_passes_filter(target, filter_bm, filter_range, has_tombstones, tombstones) {
                 let prune_active = can_prune
                     && threshold > 0.0
-                    && (heap.len() == collect_limit
-                        || (!enable_proximity && initial_threshold > 0.0));
+                    && !boosted
+                    && (heap.len() == limit || initial_threshold > 0.0);
                 let mut total_sc = 0.0f32;
+                let mut flags = 3u32;
                 let mut all_ok = true;
                 for (i, c) in cursors.iter_mut().enumerate() {
                     if let Some(sc) =
                         eval_term_doc(c, resolved_metas[i].1, &mut pos_caches[i], &mut pos_vec)
                     {
                         total_sc += sc;
+                        flags &= c.current_packed_tf(bp);
                         if prune_active && total_sc + rem_ub[i] <= threshold {
                             all_ok = false;
                             break;
@@ -614,16 +621,10 @@ pub(super) fn search_l1_terms_general(
                     if need_bm {
                         matched_bm.insert(target);
                     }
-                    if sort_by == SortBy::Relevance {
-                        push_top_k(
-                            &mut heap,
-                            &mut threshold,
-                            collect_limit,
-                            target,
-                            total_sc,
-                            None,
-                            true,
-                        );
+                    if boosted {
+                        found.push((target, total_sc, flags));
+                    } else if sort_by == SortBy::Relevance {
+                        push_top_k(&mut heap, &mut threshold, limit, target, total_sc, None, true);
                     }
                 }
             }
@@ -699,7 +700,7 @@ pub(super) fn search_l1_terms_general(
                         if let Some(sc) =
                             eval_term_doc(cursor, positions_ref, pos_cache, &mut pos_vec)
                         {
-                            $hit(d, sc);
+                            $hit(d, sc, cursor.current_packed_tf(bp));
                         }
                     }
                     cursor.next_doc(bp);
@@ -709,13 +710,13 @@ pub(super) fn search_l1_terms_general(
 
         if let [list] = &mut lists[..] {
             let all = need_cnt == 1;
-            scan!(list, hi_bound, can_prune && all && heap.len() == collect_limit, |d, sc| {
+            scan!(list, hi_bound, can_prune && all && heap.len() == limit, |d, sc, _| {
                 total += 1;
                 if need_bm {
                     matched_bm.insert(d);
                 }
                 if relevance {
-                    push_top_k(&mut heap, &mut threshold, collect_limit, d, sc, None, all);
+                    push_top_k(&mut heap, &mut threshold, limit, d, sc, None, all);
                 }
             });
         } else {
@@ -725,17 +726,21 @@ pub(super) fn search_l1_terms_general(
             {
                 let last = hi_bound.min(base + WINDOW_LAST);
                 for list in &mut lists {
-                    scan!(list, last, false, |d: u32, sc| window.add((d - base) as usize, sc, 0));
+                    scan!(list, last, false, |d: u32, sc, qtf| {
+                        window.add((d - base) as usize, sc, qtf);
+                    });
                 }
-                window.drain(|slot, sc, matched, _| {
+                window.drain(|slot, sc, matched, flags| {
                     let d = base + slot;
                     total += 1;
                     if need_bm {
                         matched_bm.insert(d);
                     }
-                    if relevance {
-                        let all = matched as usize == need_cnt;
-                        push_top_k(&mut heap, &mut threshold, collect_limit, d, sc, None, all);
+                    let all = matched as usize == need_cnt;
+                    if boosted && all {
+                        found.push((d, sc, u32::from(flags)));
+                    } else if relevance {
+                        push_top_k(&mut heap, &mut threshold, limit, d, sc, None, all);
                     }
                 });
             }
@@ -744,42 +749,14 @@ pub(super) fn search_l1_terms_general(
 
     let matched_bm = matched_bm.into_bitmap();
     let out = if sort_by == SortBy::Relevance {
-        let mut docs = drain_heap_sorted(heap);
-        if enable_proximity && need_cnt >= 2 && !docs.is_empty() {
-            let idf_sum: f32 = metas.iter().map(|m| m.term_idf).sum();
-            let prox_unit = 0.85 * idf_sum;
-            let mut cursors: Vec<PostingCursor<'_>> =
-                metas.iter().map(|&m| PostingCursor::new(&seg.postings_mmap, m)).collect();
-            let mut pcaches: Vec<DecodedPosBlock> =
-                (0..metas.len()).map(|_| DecodedPosBlock::default()).collect();
-            let mut pvecs: Vec<Vec<u32>> =
-                (0..metas.len()).map(|_| Vec::with_capacity(8)).collect();
-            docs.sort_unstable_by_key(|sd| sd.doc_id);
-            for sd in &mut docs {
-                if !sd.all_terms_matched {
-                    continue;
-                }
-                let mut all_ok = metas.len() <= 16;
-                for (i, c) in cursors.iter_mut().enumerate() {
-                    if !all_ok {
-                        break;
-                    }
-                    if c.advance_to(bp, sd.doc_id) != sd.doc_id {
-                        all_ok = false;
-                        break;
-                    }
-                    c.current_positions(bp, &seg.positions_mmap, &mut pcaches[i], &mut pvecs[i]);
-                }
-                if all_ok {
-                    let mut slices = [&[][..]; 16];
-                    for (slot, v) in slices.iter_mut().zip(&pvecs) {
-                        *slot = v;
-                    }
-                    if let Some(wf) = best_weighted_proximity_masked(&slices[..need_cnt], 0b111) {
-                        sd.score += prox_unit * wf;
-                    }
-                }
-            }
+        let mut docs = settled.unwrap_or_else(|| drain_heap_sorted(heap));
+        if !found.is_empty() {
+            let mut rarest_first = metas.to_vec();
+            rarest_first.sort_unstable_by_key(|sm| sm.meta.df);
+            let unit = 0.85 * metas.iter().map(|m| m.term_idf).sum::<f32>();
+            let bonus = Bonus { seg, bp, metas: &rarest_first, unit };
+            let cutoff = if can_prune { initial_threshold } else { 0.0 };
+            docs.extend(bonus.best(found, limit, cutoff));
             docs.sort_by(|a, b| b.score.total_cmp(&a.score).then_with(|| a.doc_id.cmp(&b.doc_id)));
             docs.truncate(limit);
         }
@@ -996,6 +973,140 @@ pub(super) fn search_l1_synonym_and(
     )
 }
 
+/// Queries with more words than this get no bonus for words close together.
+const MAX_BOOSTED_TERMS: usize = 16;
+
+/// The best docs that hold every word, scored with the bonus for words close together, and how many
+/// docs were looked at.
+#[expect(clippy::too_many_arguments, reason = "internal query execution helper")]
+fn search_and_boosted(
+    seg: &MmapSegment,
+    bp: BitPacker4x,
+    metas: &[ScoredMeta],
+    field_mask: FieldMask,
+    filter_bm: Option<&RoaringBitmap>,
+    filter_range: Option<(u32, u32)>,
+    tombstones: &SegmentTombstones,
+    limit: usize,
+    initial_threshold: f32,
+) -> (Vec<ScoredDoc>, u64) {
+    let n = metas.len();
+    let has_tombstones = !tombstones.is_empty();
+    let bounds = filter_doc_bounds(filter_bm, filter_range);
+    let hi_bound = bounds.map_or(u32::MAX, |(_, hi)| hi);
+    let mut rarest_first = metas.to_vec();
+    rarest_first.sort_unstable_by_key(|sm| sm.meta.df);
+    let unit = 0.85 * metas.iter().map(|sm| sm.term_idf).sum::<f32>();
+    // Every doc with all the words: its plain score, which fields hold them all, and the most the
+    // bonus could make of it.
+    let mut cursors: Vec<PostingCursor<'_>> =
+        rarest_first.iter().map(|&sm| PostingCursor::new(&seg.postings_mmap, sm)).collect();
+    let mut found: Vec<(u32, f32, u32)> = Vec::new();
+    let mut seen = 0u64;
+    let mut target = bounds.map_or(0, |(lo, _)| lo);
+    'docs: loop {
+        let mut i = 0;
+        while i < n {
+            let d = cursors[i].advance_to(bp, target);
+            if cursors[i].exhausted || d > hi_bound {
+                break 'docs;
+            }
+            i = if d == target { i + 1 } else { usize::from(i == 0) };
+            target = d;
+        }
+        let doc = target;
+        target = doc.saturating_add(1);
+        if !doc_passes_filter(doc, filter_bm, filter_range, has_tombstones, tombstones) {
+            continue;
+        }
+        let (mut score, mut flags) = (0.0f32, 3u32);
+        for c in &mut cursors {
+            let qtf = c.current_packed_tf(bp);
+            score += bm25f_score_from_qtf(c.term_idf, qtf);
+            flags &= qtf;
+        }
+        // Bit 0: every word is in the title or code. Bit 1: every word is in the title.
+        if field_mask == FieldMask::TitleAndCode && flags & 1 == 0 {
+            continue;
+        }
+        seen += 1;
+        if initial_threshold <= 0.0 || Bonus::most(unit, score, flags) > initial_threshold {
+            found.push((doc, score, flags));
+        }
+    }
+
+    let bonus = Bonus { seg, bp, metas: &rarest_first, unit };
+    (bonus.best(found, limit, initial_threshold), seen)
+}
+
+/// The bonus for words close together: up to `unit` times 3 in the title, 2 in the code, 1 in the body.
+struct Bonus<'a> {
+    seg: &'a MmapSegment,
+    bp: BitPacker4x,
+    metas: &'a [ScoredMeta],
+    unit: f32,
+}
+
+impl Bonus<'_> {
+    /// The highest score a doc can reach. In `flags`, bit 0 says that every word is in the title or
+    /// code, and bit 1 that every word is in the title.
+    #[inline]
+    fn most(unit: f32, score: f32, flags: u32) -> f32 {
+        score + unit * (1.0 + flags.count_ones() as f32)
+    }
+
+    /// The best `limit` docs once the bonus is added. `found` holds `(doc, plain score, flags)` for
+    /// docs that have every word.
+    fn best(
+        &self,
+        mut found: Vec<(u32, f32, u32)>,
+        limit: usize,
+        initial_threshold: f32,
+    ) -> Vec<ScoredDoc> {
+        let &Self { seg, bp, metas, unit } = self;
+        let most = |score, flags| Self::most(unit, score, flags);
+        let n = metas.len();
+        // Reading word positions is the slow part. Start with the most promising docs, so that the
+        // cutoff they set rules out many of the others.
+        let first = (limit * 2).max(64).min(found.len());
+        if first < found.len() {
+            found.select_nth_unstable_by(first, |a, b| {
+                most(b.1, b.2).total_cmp(&most(a.1, a.2)).then_with(|| a.0.cmp(&b.0))
+            });
+        }
+        let (first, rest) = found.split_at_mut(first);
+        let mut caches: Vec<DecodedPosBlock> = (0..n).map(|_| DecodedPosBlock::default()).collect();
+        let mut positions: Vec<Vec<u32>> = (0..n).map(|_| Vec::with_capacity(8)).collect();
+        let mut heap: BinaryHeap<ScoredDoc> = BinaryHeap::with_capacity(limit + 1);
+        let mut threshold = initial_threshold;
+        for docs in [first, rest] {
+            docs.sort_unstable_by_key(|&(doc, ..)| doc);
+            let mut cursors: Vec<PostingCursor<'_>> =
+                metas.iter().map(|&sm| PostingCursor::new(&seg.postings_mmap, sm)).collect();
+            caches.fill_with(DecodedPosBlock::default);
+            for &(doc, score, flags) in &*docs {
+                let has_cutoff = heap.len() == limit || initial_threshold > 0.0;
+                if has_cutoff && most(score, flags) < threshold {
+                    continue;
+                }
+                let mut slices = [&[][..]; MAX_BOOSTED_TERMS];
+                for ((c, cache), list) in cursors.iter_mut().zip(&mut caches).zip(&mut positions) {
+                    c.advance_to(bp, doc);
+                    c.current_positions(bp, &seg.positions_mmap, cache, list);
+                }
+                for (slot, list) in slices.iter_mut().zip(&positions) {
+                    *slot = list;
+                }
+                let fields = 0b100 | (flags & 1) << 1 | flags >> 1;
+                let bonus =
+                    best_weighted_proximity_masked(&slices[..n], fields as u8).unwrap_or(0.0);
+                push_top_k(&mut heap, &mut threshold, limit, doc, score + unit * bonus, None, true);
+            }
+        }
+        drain_heap_sorted(heap)
+    }
+}
+
 #[expect(clippy::too_many_arguments, reason = "internal query execution helper")]
 pub(super) fn search_l1_metas_scored(
     seg: &MmapSegment,
@@ -1016,31 +1127,60 @@ pub(super) fn search_l1_metas_scored(
         return (Vec::new(), 0);
     }
 
-    let inline_2_prox = enable_proximity_boost
-        && metas.len() == 2
-        && !need_exact_total
-        && field_mask != FieldMask::TitleAndCode
-        && facet_bm_out.is_none();
-    let collect_limit = if enable_proximity_boost && metas.len() >= 2 && !inline_2_prox {
-        limit.max(64)
-    } else {
-        limit
-    };
-    // Proximity boost can add up to `0.85 * idf_sum * 3.0` to any all-terms hit, so subtract
-    // that upper bound before seeding base BMW/AND pruning (except inline 2-term OR/AND, which
-    // computes exact proximity scores inline against the full `initial_threshold`).
-    let base_threshold = if enable_proximity_boost
-        && metas.len() >= 2
-        && !inline_2_prox
-        && initial_threshold > 0.0
-    {
-        let idf_sum: f32 = metas.iter().map(|sm| sm.term_idf).sum();
-        (initial_threshold - 0.85 * idf_sum * 3.0).max(0.0)
-    } else {
-        initial_threshold
+    let boosted_terms = enable_proximity_boost && (2..=MAX_BOOSTED_TERMS).contains(&metas.len());
+    let count_all = need_exact_total || facet_bm_out.is_some();
+    // Two words have scorers that add the bonus as they go. They skip docs, so an exact count comes
+    // from a second look, without the bonus.
+    let inline_2_prox = boosted_terms && metas.len() == 2 && field_mask != FieldMask::TitleAndCode;
+    if inline_2_prox && count_all {
+        let run = |limit, exact, bonus, facets| {
+            search_l1_metas_scored(
+                seg,
+                bp,
+                metas,
+                require_all,
+                field_mask,
+                filter_bm,
+                filter_range,
+                tombstones,
+                limit,
+                if exact { 0.0 } else { initial_threshold },
+                exact,
+                bonus,
+                facets,
+            )
+        };
+        let (docs, _) = run(limit, false, true, None);
+        return (docs, run(1, true, false, facet_bm_out).1);
+    }
+    // Only docs with every word get the bonus, so those are scored with it first. The rest then
+    // compete by their plain score, against a cutoff that is already high.
+    let boosted = (boosted_terms && !inline_2_prox).then(|| {
+        search_and_boosted(
+            seg,
+            bp,
+            metas,
+            field_mask,
+            filter_bm,
+            filter_range,
+            tombstones,
+            limit,
+            initial_threshold,
+        )
+    });
+    if require_all && facet_bm_out.is_none() {
+        if let Some(found) = boosted {
+            return found;
+        }
+    }
+    let base_threshold = match &boosted {
+        Some((docs, _)) if limit > 0 && docs.len() == limit => {
+            initial_threshold.max(just_below(docs[limit - 1].score))
+        }
+        _ => initial_threshold,
     };
 
-    let (mut scored_docs, total) = if metas.len() == 1 {
+    let (base, total) = if metas.len() == 1 {
         search_single_term(
             seg,
             &seg.postings_mmap,
@@ -1050,7 +1190,7 @@ pub(super) fn search_l1_metas_scored(
             filter_bm,
             filter_range,
             tombstones,
-            collect_limit,
+            limit,
             base_threshold,
             need_exact_total,
             &mut facet_bm_out,
@@ -1071,7 +1211,7 @@ pub(super) fn search_l1_metas_scored(
                 filter_bm,
                 filter_range,
                 tombstones,
-                collect_limit,
+                limit,
                 &mut facet_bm_out,
             )
         } else if metas.len() == 2 {
@@ -1085,7 +1225,7 @@ pub(super) fn search_l1_metas_scored(
                 filter_bm,
                 filter_range,
                 tombstones,
-                collect_limit,
+                limit,
                 base_threshold,
                 inline_2_prox,
             )
@@ -1097,7 +1237,7 @@ pub(super) fn search_l1_metas_scored(
                 filter_bm,
                 filter_range,
                 tombstones,
-                collect_limit,
+                limit,
                 base_threshold,
             )
         }
@@ -1114,7 +1254,7 @@ pub(super) fn search_l1_metas_scored(
             filter_bm,
             filter_range,
             tombstones,
-            collect_limit,
+            limit,
             base_threshold,
             inline_2_prox,
         )
@@ -1127,199 +1267,22 @@ pub(super) fn search_l1_metas_scored(
             filter_bm,
             filter_range,
             tombstones,
-            collect_limit,
+            limit,
             base_threshold,
             need_exact_total,
             &mut facet_bm_out,
         )
     };
 
-    // Exact title-weighted proximity boost with two-pass title-first priority, precomputed
-    // `field_flags` pruning (zero TF re-decodes), and thread-local reusable position buffers.
-    if enable_proximity_boost
-        && !inline_2_prox
-        && metas.len() >= 2
-        && metas.len() <= 16
-        && !scored_docs.is_empty()
-    {
-        let mut kth_cutoff = if scored_docs.len() >= limit {
-            scored_docs[limit - 1].score.max(initial_threshold)
-        } else {
-            initial_threshold
-        };
-        let idf_sum: f32 = metas.iter().map(|sm| sm.term_idf).sum();
-        let field_max_w = |flags: u8| -> f32 {
-            if (flags & 2) != 0 {
-                3.0
-            } else if (flags & 1) != 0 {
-                2.0
-            } else {
-                1.0
-            }
-        };
-        let mut title_docs: Vec<(u32, usize)> = Vec::new();
-        let mut other_docs: Vec<(u32, usize)> = Vec::new();
-        for (i, sd) in scored_docs.iter().enumerate() {
-            if !sd.all_terms_matched {
-                continue;
-            }
-            let max_w = field_max_w(sd.field_flags);
-            if sd.score + 0.85 * idf_sum * max_w < kth_cutoff {
-                continue;
-            }
-            if (sd.field_flags & 2) != 0 {
-                title_docs.push((sd.doc_id, i));
-            } else {
-                other_docs.push((sd.doc_id, i));
-            }
-        }
-        if !title_docs.is_empty() || !other_docs.is_empty() {
-            let mut top_scores: BinaryHeap<std::cmp::Reverse<u32>> =
-                BinaryHeap::with_capacity(limit + 1);
-            for sd in scored_docs.iter().take(limit) {
-                top_scores.push(std::cmp::Reverse(sd.score.to_bits()));
-            }
-            title_docs.sort_unstable_by_key(|&(doc_id, _)| doc_id);
-            other_docs.sort_unstable_by_key(|&(doc_id, _)| doc_id);
-
-            if metas.len() == 2 {
-                let (m0, m1) = if metas[0].meta.df <= metas[1].meta.df {
-                    (metas[0], metas[1])
-                } else {
-                    (metas[1], metas[0])
-                };
-                POS_SCRATCH.with(|cell| {
-                    let mut pool = cell.borrow_mut();
-                    let PosScratchPool { caches, vecs } = &mut *pool;
-                    let (caches_l, caches_r) = caches.split_at_mut(1);
-                    let (vecs_l, vecs_r) = vecs.split_at_mut(1);
-                    let (p0, p1) = (&mut caches_l[0], &mut caches_r[0]);
-                    let (s0, s1) = (&mut vecs_l[0], &mut vecs_r[0]);
-                    // Pass 1: score title-match candidates first so `kth_cutoff` rises immediately.
-                    // Pass 2: skip all body/code candidates when none can beat the raised cutoff.
-                    for docs in [&title_docs, &other_docs] {
-                        let any_live = docs.iter().any(|&(_, sd_idx)| {
-                            let sd = scored_docs[sd_idx];
-                            sd.score + 0.85 * idf_sum * field_max_w(sd.field_flags) >= kth_cutoff
-                        });
-                        if !any_live {
-                            continue;
-                        }
-                        let mut c0 = PostingCursor::new(&seg.postings_mmap, m0);
-                        let mut c1 = PostingCursor::new(&seg.postings_mmap, m1);
-                        for &(doc_id, sd_idx) in docs {
-                            let sd = scored_docs[sd_idx];
-                            let base_sc = sd.score;
-                            let max_w = field_max_w(sd.field_flags);
-                            if kth_cutoff > 0.0 && base_sc + 0.85 * idf_sum * max_w < kth_cutoff {
-                                continue;
-                            }
-                            if c0.advance_to(bp, doc_id) != doc_id
-                                || c1.advance_to(bp, doc_id) != doc_id
-                            {
-                                continue;
-                            }
-                            let both_title = (sd.field_flags & 2) != 0;
-                            let both_tc = (sd.field_flags & 1) != 0;
-                            let allowed_fields =
-                                u8::from(both_title) | (u8::from(both_tc) << 1) | 0b100;
-                            c0.current_positions(bp, &seg.positions_mmap, p0, s0);
-                            c1.current_positions(bp, &seg.positions_mmap, p1, s1);
-                            if let Some(wf) = best_weighted_proximity_masked(
-                                &[s0.as_slice(), s1.as_slice()],
-                                allowed_fields,
-                            ) {
-                                let new_sc = base_sc + 0.85 * idf_sum * wf;
-                                scored_docs[sd_idx].score = new_sc;
-                                update_kth_cutoff(
-                                    &mut top_scores,
-                                    &mut kth_cutoff,
-                                    limit,
-                                    new_sc,
-                                    base_sc,
-                                );
-                            }
-                        }
-                    }
-                });
-            } else {
-                let mut df_order = [0usize; 16];
-                for (i, slot) in df_order.iter_mut().enumerate().take(metas.len()) {
-                    *slot = i;
-                }
-                df_order[..metas.len()].sort_unstable_by_key(|&i| metas[i].meta.df);
-                let mut pos_caches: Vec<DecodedPosBlock> =
-                    (0..metas.len()).map(|_| DecodedPosBlock::default()).collect();
-                let mut pos_scratch: Vec<Vec<u32>> =
-                    (0..metas.len()).map(|_| Vec::with_capacity(8)).collect();
-
-                for docs in [&title_docs, &other_docs] {
-                    let any_live = docs.iter().any(|&(_, sd_idx)| {
-                        let sd = scored_docs[sd_idx];
-                        sd.score + 0.85 * idf_sum * field_max_w(sd.field_flags) >= kth_cutoff
-                    });
-                    if !any_live {
-                        continue;
-                    }
-                    let mut cursors: Vec<PostingCursor<'_>> = metas
-                        .iter()
-                        .map(|&sm| PostingCursor::new(&seg.postings_mmap, sm))
-                        .collect();
-                    for &(doc_id, sd_idx) in docs {
-                        let sd = scored_docs[sd_idx];
-                        let base_sc = sd.score;
-                        let max_w = field_max_w(sd.field_flags);
-                        if kth_cutoff > 0.0 && base_sc + 0.85 * idf_sum * max_w < kth_cutoff {
-                            continue;
-                        }
-                        let mut all_have = true;
-                        for &i in &df_order[..metas.len()] {
-                            if cursors[i].advance_to(bp, doc_id) != doc_id {
-                                all_have = false;
-                                break;
-                            }
-                        }
-                        if !all_have {
-                            continue;
-                        }
-                        let all_title = (sd.field_flags & 2) != 0;
-                        let all_tc = (sd.field_flags & 1) != 0;
-                        let allowed_fields = u8::from(all_title) | (u8::from(all_tc) << 1) | 0b100;
-                        for &i in &df_order[..metas.len()] {
-                            cursors[i].current_positions(
-                                bp,
-                                &seg.positions_mmap,
-                                &mut pos_caches[i],
-                                &mut pos_scratch[i],
-                            );
-                        }
-                        let mut slices = [&[][..]; 16];
-                        for (i, v) in pos_scratch.iter().enumerate() {
-                            slices[i] = v.as_slice();
-                        }
-                        if let Some(wf) =
-                            best_weighted_proximity_masked(&slices[..metas.len()], allowed_fields)
-                        {
-                            let new_sc = base_sc + 0.85 * idf_sum * wf;
-                            scored_docs[sd_idx].score = new_sc;
-                            update_kth_cutoff(
-                                &mut top_scores,
-                                &mut kth_cutoff,
-                                limit,
-                                new_sc,
-                                base_sc,
-                            );
-                        }
-                    }
-                }
-            }
-            scored_docs
-                .sort_by(|a, b| b.score.total_cmp(&a.score).then_with(|| a.doc_id.cmp(&b.doc_id)));
-        }
-        scored_docs.truncate(limit);
+    let Some((mut docs, _)) = boosted else {
+        return (base, total);
+    };
+    if !require_all {
+        docs.extend(base.into_iter().filter(|sd| !sd.all_terms_matched));
+        docs.sort_by(|a, b| b.score.total_cmp(&a.score).then_with(|| a.doc_id.cmp(&b.doc_id)));
+        docs.truncate(limit);
     }
-
-    (scored_docs, total)
+    (docs, total)
 }
 
 #[expect(clippy::too_many_arguments, reason = "internal single-term scorer")]
@@ -1363,13 +1326,7 @@ pub(super) fn search_single_term(
             *slot = Some(bm);
         }
         return (
-            vec![ScoredDoc {
-                doc_id: d,
-                score: sc,
-                body_pos: None,
-                all_terms_matched: true,
-                field_flags: (qtf & 3) as u8,
-            }],
+            vec![ScoredDoc { doc_id: d, score: sc, body_pos: None, all_terms_matched: true }],
             1,
         );
     }
@@ -2038,16 +1995,7 @@ pub(super) fn run_title_pair_pass1(
                         let sc = base_sc + prox_unit * wf;
                         let prev_thr = *threshold;
                         let prev_full = heap.len() == limit;
-                        push_top_k_flags(
-                            heap,
-                            threshold,
-                            limit,
-                            target,
-                            sc,
-                            None,
-                            true,
-                            ((q0 & q1) & 3) as u8,
-                        );
+                        push_top_k(heap, threshold, limit, target, sc, None, true);
                         if (!prev_full && heap.len() == limit)
                             || threshold.to_bits() != prev_thr.to_bits()
                         {
@@ -2234,28 +2182,10 @@ pub(super) fn search_or_bmw_2(
                                 } else {
                                     base_sc
                                 };
-                                push_top_k_flags(
-                                    &mut heap,
-                                    &mut threshold,
-                                    limit,
-                                    da,
-                                    sc,
-                                    None,
-                                    true,
-                                    fflags,
-                                );
+                                push_top_k(&mut heap, &mut threshold, limit, da, sc, None, true);
                             }
                         } else {
-                            push_top_k_flags(
-                                &mut heap,
-                                &mut threshold,
-                                limit,
-                                da,
-                                base_sc,
-                                None,
-                                true,
-                                fflags,
-                            );
+                            push_top_k(&mut heap, &mut threshold, limit, da, base_sc, None, true);
                         }
                     }
                 }
@@ -2425,14 +2355,12 @@ pub(super) fn search_or_bmw(
             let passes =
                 doc_passes_filter(pivot_doc, filter_bm, filter_range, has_tombstones, tombstones);
             matched.clear();
-            let mut fflags = 3u32;
             for slot in &mut order[..=p_end] {
                 if slot.0 == pivot_doc {
                     let c = &mut cursors[slot.1 as usize];
                     if passes {
                         let qtf = c.current_packed_tf(bp);
                         matched.push((slot.1, bm25f_score_from_qtf(c.term_idf, qtf)));
-                        fflags &= qtf & 3;
                     }
                     c.next_doc(bp);
                     slot.0 = c.current_doc();
@@ -2446,7 +2374,7 @@ pub(super) fn search_or_bmw(
                 let score: f32 = matched.iter().map(|&(_, part)| part).sum();
                 let matched_terms = matched.len();
                 eval_count += 1;
-                push_top_k_flags(
+                push_top_k(
                     &mut heap,
                     &mut threshold,
                     limit,
@@ -2454,7 +2382,6 @@ pub(super) fn search_or_bmw(
                     score,
                     None,
                     matched_terms == total_terms,
-                    if matched_terms == total_terms { fflags as u8 } else { 0 },
                 );
             }
         } else {
@@ -2567,7 +2494,7 @@ const SMALL_OR_POSTINGS: u64 = 4096;
 
 /// Scores the union of a few short posting lists, one list after the other. A bit per doc finds the
 /// docs that are in several lists; there are few when the words are variants of one another. Calls
-/// `hit(doc, score, matched_all_terms, field_flags)` once per match, in no particular order, and
+/// `hit(doc, score, matched_all_terms)` once per match, in no particular order, and
 /// returns how many there were. Returns `None`, with nothing scored, when too many docs repeat.
 fn score_small_or(
     seg: &MmapSegment,
@@ -2576,7 +2503,7 @@ fn score_small_or(
     field_mask: FieldMask,
     expected: u64,
     keep: impl Fn(u32) -> bool,
-    mut hit: impl FnMut(u32, f32, bool, u8),
+    mut hit: impl FnMut(u32, f32, bool),
 ) -> Option<u64> {
     let mut postings: Vec<(u32, u32)> = Vec::with_capacity(expected as usize);
     let mut lists: Vec<(std::ops::Range<usize>, f32)> = Vec::with_capacity(metas.len());
@@ -2612,23 +2539,20 @@ fn score_small_or(
                 continue;
             }
             total += 1;
-            let flags = if single { (qtf & 3) as u8 } else { 0 };
-            hit(d, bm25f_score_from_qtf(*idf, qtf), single, flags);
+            hit(d, bm25f_score_from_qtf(*idf, qtf), single);
         }
     }
     for d in repeated.into_iter().filter(|&d| keep(d)) {
-        let (mut score, mut matched, mut flags) = (0.0f32, 0usize, 3u32);
+        let (mut score, mut matched) = (0.0f32, 0usize);
         for (range, idf) in &lists {
             let list = &postings[range.clone()];
             if let Ok(i) = list.binary_search_by_key(&d, |&(doc, _)| doc) {
                 score += bm25f_score_from_qtf(*idf, list[i].1);
-                flags &= list[i].1;
                 matched += 1;
             }
         }
         total += 1;
-        let all = matched == metas.len();
-        hit(d, score, all, if all { flags as u8 } else { 0 });
+        hit(d, score, matched == metas.len());
     }
     Some(total)
 }
@@ -2655,9 +2579,9 @@ pub(super) fn search_or_exact(
     if total_terms <= 8 && expected <= SMALL_OR_POSTINGS && facet_bm_out.is_none() {
         let mut heap: BinaryHeap<ScoredDoc> = BinaryHeap::with_capacity(limit + 1);
         let mut threshold = 0.0f32;
-        let hit = |d, score, all, flags| {
+        let hit = |d, score, all| {
             if heap.len() < limit || score >= threshold {
-                push_top_k_flags(&mut heap, &mut threshold, limit, d, score, None, all, flags);
+                push_top_k(&mut heap, &mut threshold, limit, d, score, None, all);
             }
         };
         let total = if bounds.is_none() && !has_tombstones {
@@ -2709,16 +2633,15 @@ pub(super) fn search_or_exact(
                 d = c.next_doc(bp);
             }
         }
-        window.drain(|slot, score, matched, flags| {
+        window.drain(|slot, score, matched, _| {
             total_hits += 1;
             if let Some(ref mut acc) = facet_acc {
                 acc.insert(base + slot);
             }
             if heap.len() < limit || score > threshold {
                 let all = matched as usize == total_terms;
-                let flags = if all { flags } else { 0 };
                 let d = base + slot;
-                push_top_k_flags(&mut heap, &mut threshold, limit, d, score, None, all, flags);
+                push_top_k(&mut heap, &mut threshold, limit, d, score, None, all);
             }
         });
     }
@@ -2899,28 +2822,10 @@ pub(super) fn search_and_2(
                             } else {
                                 base_sc
                             };
-                            push_top_k_flags(
-                                &mut heap,
-                                &mut threshold,
-                                limit,
-                                target,
-                                sc,
-                                None,
-                                true,
-                                fflags,
-                            );
+                            push_top_k(&mut heap, &mut threshold, limit, target, sc, None, true);
                         }
                     } else {
-                        push_top_k_flags(
-                            &mut heap,
-                            &mut threshold,
-                            limit,
-                            target,
-                            base_sc,
-                            None,
-                            true,
-                            fflags,
-                        );
+                        push_top_k(&mut heap, &mut threshold, limit, target, base_sc, None, true);
                     }
                 }
             }
@@ -3031,14 +2936,12 @@ pub(super) fn search_and(
         if doc_passes_filter(target, filter_bm, filter_range, has_tombstones, tombstones) {
             let mut field_ok = true;
             let mut score = 0.0f32;
-            let mut fflags = 3u32;
             for c in &mut cursors {
                 let qtf = c.current_packed_tf(bp);
                 if field_mask == FieldMask::TitleAndCode && (qtf & 1) == 0 {
                     field_ok = false;
                     break;
                 }
-                fflags &= qtf & 3;
                 score += bm25f_score_from_qtf(c.term_idf, qtf);
             }
             if field_ok {
@@ -3046,16 +2949,7 @@ pub(super) fn search_and(
                 if let Some(ref mut fbm) = facet_acc {
                     fbm.insert(target);
                 }
-                push_top_k_flags(
-                    &mut heap,
-                    &mut threshold,
-                    limit,
-                    target,
-                    score,
-                    None,
-                    true,
-                    fflags as u8,
-                );
+                push_top_k(&mut heap, &mut threshold, limit, target, score, None, true);
             }
         }
 
