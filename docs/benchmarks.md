@@ -62,7 +62,7 @@ TalonSearch first, then alphabetical. The fastest time in each row is bold.
 TalonSearch in process is fastest on **all 10** queries.
 
 - **Substring search is close.** SQLite FTS5 takes 0.0033 ms to return any 20 matches. TalonSearch takes 0.0029 ms to rank and count all 488 and return the best 20, or 0.010 ms as a server. Asked to rank and count as well, SQLite takes 0.19 ms.
-- **Measured later:** TalonSearch's Q1-Q9 times and SQLite's Q5 time come from 5 alternating rounds on 2026-12-21, with the same corpus and timer, after TalonSearch's searches were made faster. The other times are from the original 3 rounds.
+- **Measured later:** TalonSearch's Q1-Q9 times and SQLite's Q5 time come from 5 alternating rounds on 2026-12-21, with the same corpus and timer, after TalonSearch's searches were made faster. Both Q5 times held with the two engines on the same fast core of a processor that mixes fast and slow ones (15 rounds each, ranges of 0.00293 to 0.00299 ms and 0.00328 to 0.00333 ms). The other times are from the original 3 rounds.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="scorecard-dark.svg">
