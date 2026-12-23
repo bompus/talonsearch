@@ -237,6 +237,54 @@ pub fn parse_bool_flag(inline_val: Option<&str>, flag_name: &str) -> bool {
     }
 }
 
+/// The flags of a command line, read one at a time as `--flag value` or `--flag=value`. A value that
+/// is missing or malformed ends the program with status 2.
+#[derive(Debug)]
+pub struct Flags {
+    args: std::vec::IntoIter<String>,
+    flag: String,
+    inline: Option<String>,
+}
+
+impl Flags {
+    /// `args` starts after the program's name.
+    pub fn new(args: Vec<String>) -> Self {
+        Self { args: args.into_iter(), flag: String::new(), inline: None }
+    }
+
+    /// Moves to the next flag and returns its name.
+    pub fn next_flag(&mut self) -> Option<String> {
+        let arg = self.args.next()?;
+        (self.flag, self.inline) = match arg.split_once('=') {
+            Some((flag, value)) => (flag.to_owned(), Some(value.to_owned())),
+            None => (arg, None),
+        };
+        Some(self.flag.clone())
+    }
+
+    /// The current flag's value.
+    pub fn value(&mut self) -> String {
+        self.inline.take().or_else(|| self.args.next()).unwrap_or_else(|| {
+            eprintln!("missing value for {}", self.flag);
+            std::process::exit(2);
+        })
+    }
+
+    /// The current flag's value as a number.
+    pub fn number<T: std::str::FromStr>(&mut self) -> T {
+        let v = self.value();
+        v.parse().unwrap_or_else(|_| {
+            eprintln!("invalid {}: {v}", self.flag);
+            std::process::exit(2);
+        })
+    }
+
+    /// Whether the current flag is on; see `parse_bool_flag`.
+    pub fn is_on(&self) -> bool {
+        parse_bool_flag(self.inline.as_deref(), &self.flag)
+    }
+}
+
 #[derive(Debug)]
 struct NoCertVerifier;
 
@@ -397,6 +445,36 @@ pub fn write_atomic_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
         }
     }
     Ok(())
+}
+
+fn parse_json<T: serde::de::DeserializeOwned>(text: &str) -> io::Result<T> {
+    serde_json::from_str(text).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+}
+
+/// Opens the indexes named in a mapping file, which holds one `TableMapping` or an array of them.
+/// `schema_path` is the schema for indexes that do not exist yet and have none of their own.
+pub fn open_mapping_file(
+    bin_name: &str,
+    base_dir: &Path,
+    mapping_path: &Path,
+    schema_path: Option<&Path>,
+) -> io::Result<Vec<(TableMapping, Arc<TalonEngine>)>> {
+    let raw = fs::read_to_string(mapping_path)?;
+    let mappings: Vec<TableMapping> =
+        if raw.trim_start().starts_with('[') { parse_json(&raw)? } else { vec![parse_json(&raw)?] };
+    let default_schema = match schema_path {
+        Some(p) => parse_json(&fs::read_to_string(p)?)?,
+        None => IndexSchema::default(),
+    };
+    open_mapped_engines(
+        bin_name,
+        base_dir,
+        &default_schema,
+        schema_path.is_some(),
+        mappings,
+        |m| m.index_dir.as_deref(),
+        |m| m.index_schema.as_ref(),
+    )
 }
 
 /// Opens or creates one deduplicated `TalonEngine` per distinct target `index_dir` across

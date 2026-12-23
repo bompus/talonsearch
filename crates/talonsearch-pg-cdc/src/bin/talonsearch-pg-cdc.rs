@@ -1,12 +1,10 @@
 use std::env;
-use std::fs;
 use std::path::PathBuf;
 use talonsearch_cdc_common::{
-    db_env, default_cdc_threads, env_value, open_mapped_engines, parse_bool_flag, ParsedDbUrl,
+    db_env, default_cdc_threads, env_value, open_mapping_file, Flags, ParsedDbUrl,
 };
-use talonsearch_core::schema::IndexSchema;
 use talonsearch_pg_cdc::wire::{parse_pg_url, run_replication_stream, PgReplConfig, SslMode};
-use talonsearch_pg_cdc::{CdcProcessor, TableMapping};
+use talonsearch_pg_cdc::CdcProcessor;
 
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[global_allocator]
@@ -49,10 +47,10 @@ fn print_usage() {
 }
 
 fn main() -> std::io::Result<()> {
-    let args: Vec<String> = env::args().collect();
+    let args: Vec<String> = env::args().skip(1).collect();
 
     // Handle --help / --version before inspecting environment variables so broken DATABASE_URL/PGSSLMODE never block help.
-    for arg in &args[1..] {
+    for arg in &args {
         match arg.as_str() {
             "--version" | "-V" => {
                 println!(
@@ -97,90 +95,37 @@ fn main() -> std::io::Result<()> {
     let mut max_commits: Option<u64> = None;
     let mut print_ready = false;
 
-    let mut i = 1;
-    while i < args.len() {
-        let raw = args[i].as_str();
-        let (flag, inline_val) = match raw.split_once('=') {
-            Some((f, v)) => (f, Some(v)),
-            None => (raw, None),
-        };
-        let mut take_val = |flag_name: &str| -> String {
-            if let Some(v) = inline_val {
-                return v.to_owned();
-            }
-            i += 1;
-            args.get(i).cloned().unwrap_or_else(|| {
-                eprintln!("missing value for {flag_name}");
-                std::process::exit(2);
-            })
-        };
-
-        match flag {
-            "--url" => conn = parse_pg_url(&take_val("--url"))?.or(conn),
-            "--host" => conn.host = Some(take_val("--host")),
-            "--port" => {
-                let v = take_val("--port");
-                conn.port = Some(v.parse::<u16>().unwrap_or_else(|_| {
-                    eprintln!("invalid --port: {v}");
-                    std::process::exit(2);
-                }));
-            }
-            "--user" => conn.user = Some(take_val("--user")),
-            "--password" => conn.password = Some(take_val("--password")),
-            "--database" => conn.database = Some(take_val("--database")),
-            "--sslmode" => conn.ssl_mode = Some(SslMode::parse(&take_val("--sslmode"))?),
-            "--sslrootcert" => conn.ssl_root_cert = Some(PathBuf::from(take_val("--sslrootcert"))),
-            "--slot" => slot = take_val("--slot"),
-            "--publication" => publication = take_val("--publication"),
-            "--create-slot" => create_slot = parse_bool_flag(inline_val, "--create-slot"),
-            "--failover-slot" => failover_slot = parse_bool_flag(inline_val, "--failover-slot"),
-            "--backfill" => backfill = parse_bool_flag(inline_val, "--backfill"),
-            "--reconnect-max-ms" => {
-                let v = take_val("--reconnect-max-ms");
-                reconnect_max_ms = v.parse::<u64>().unwrap_or_else(|_| {
-                    eprintln!("invalid --reconnect-max-ms: {v}");
-                    std::process::exit(2);
-                });
-            }
-            "--max-reconnects" => {
-                let v = take_val("--max-reconnects");
-                max_reconnects = Some(v.parse::<u32>().unwrap_or_else(|_| {
-                    eprintln!("invalid --max-reconnects: {v}");
-                    std::process::exit(2);
-                }));
-            }
-            "--compact-every" => {
-                let v = take_val("--compact-every");
-                compact_every = Some(v.parse::<u64>().unwrap_or_else(|_| {
-                    eprintln!("invalid --compact-every: {v}");
-                    std::process::exit(2);
-                }));
-            }
-            "--threads" => {
-                let v = take_val("--threads");
-                threads = v.parse::<usize>().unwrap_or_else(|_| {
-                    eprintln!("invalid --threads: {v}");
-                    std::process::exit(2);
-                });
-            }
-            "--index-dir" => index_dir = Some(PathBuf::from(take_val("--index-dir"))),
-            "--mapping" => mapping_path = Some(PathBuf::from(take_val("--mapping"))),
-            "--schema" => schema_path = Some(PathBuf::from(take_val("--schema"))),
-            "--checkpoint" => checkpoint_path = Some(PathBuf::from(take_val("--checkpoint"))),
-            "--max-commits" => {
-                let v = take_val("--max-commits");
-                max_commits = Some(v.parse::<u64>().unwrap_or_else(|_| {
-                    eprintln!("invalid --max-commits: {v}");
-                    std::process::exit(2);
-                }));
-            }
-            "--print-ready" => print_ready = parse_bool_flag(inline_val, "--print-ready"),
+    let mut flags = Flags::new(args);
+    while let Some(flag) = flags.next_flag() {
+        match flag.as_str() {
+            "--url" => conn = parse_pg_url(&flags.value())?.or(conn),
+            "--host" => conn.host = Some(flags.value()),
+            "--port" => conn.port = Some(flags.number()),
+            "--user" => conn.user = Some(flags.value()),
+            "--password" => conn.password = Some(flags.value()),
+            "--database" => conn.database = Some(flags.value()),
+            "--sslmode" => conn.ssl_mode = Some(SslMode::parse(&flags.value())?),
+            "--sslrootcert" => conn.ssl_root_cert = Some(PathBuf::from(flags.value())),
+            "--slot" => slot = flags.value(),
+            "--publication" => publication = flags.value(),
+            "--create-slot" => create_slot = flags.is_on(),
+            "--failover-slot" => failover_slot = flags.is_on(),
+            "--backfill" => backfill = flags.is_on(),
+            "--reconnect-max-ms" => reconnect_max_ms = flags.number(),
+            "--max-reconnects" => max_reconnects = Some(flags.number()),
+            "--compact-every" => compact_every = Some(flags.number()),
+            "--threads" => threads = flags.number(),
+            "--index-dir" => index_dir = Some(PathBuf::from(flags.value())),
+            "--mapping" => mapping_path = Some(PathBuf::from(flags.value())),
+            "--schema" => schema_path = Some(PathBuf::from(flags.value())),
+            "--checkpoint" => checkpoint_path = Some(PathBuf::from(flags.value())),
+            "--max-commits" => max_commits = Some(flags.number()),
+            "--print-ready" => print_ready = flags.is_on(),
             other => {
                 eprintln!("unknown argument: {other}\nRun `talonsearch-pg-cdc --help` for usage.");
                 std::process::exit(2);
             }
         }
-        i += 1;
     }
 
     let (Some(idx_dir), Some(map_path)) = (index_dir, mapping_path) else {
@@ -196,31 +141,8 @@ fn main() -> std::io::Result<()> {
         std::process::exit(2);
     }
 
-    let raw_map = fs::read_to_string(&map_path)?;
-    let mappings: Vec<TableMapping> = if raw_map.trim_start().starts_with('[') {
-        serde_json::from_str(&raw_map)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?
-    } else {
-        let single: TableMapping = serde_json::from_str(&raw_map)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-        vec![single]
-    };
-
-    let default_schema: IndexSchema = match schema_path.as_ref() {
-        Some(p) => serde_json::from_str(&fs::read_to_string(p)?)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?,
-        None => IndexSchema::default(),
-    };
-
-    let table_engines = open_mapped_engines(
-        "talonsearch-pg-cdc",
-        &idx_dir,
-        &default_schema,
-        schema_path.is_some(),
-        mappings,
-        |m| m.index_dir.as_deref(),
-        |m| m.index_schema.as_ref(),
-    )?;
+    let table_engines =
+        open_mapping_file("talonsearch-pg-cdc", &idx_dir, &map_path, schema_path.as_deref())?;
 
     let ckpt = checkpoint_path.unwrap_or_else(|| idx_dir.join("lsn.checkpoint"));
     let mut processor = CdcProcessor::new_multi(table_engines, Some(ckpt))?;
