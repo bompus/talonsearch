@@ -40,6 +40,7 @@ All notable changes to TalonSearch are documented in this file.
 - A server no longer takes a Unix socket path from another one that is still running. It stops and says so; before, new connections of the first server went to the second, with their writes. A socket left by a stopped server is still replaced. For this, a server keeps an empty file beside its socket, named like it with `.lock` at the end, which stays there.
 - On Windows, a server given a Unix socket path stops with an error. It used to say `READY` without listening there.
 - A read-only server answers `flush` and `compact` with 403 and `read_only`, like `persist`, instead of 500.
+- **Building an index takes up to an eighth of the memory, and 10 to 20% less time.** On 12 threads, 10,000,000 documents take at most 890 MiB instead of 7,180, and 10.0 s instead of 12.4; 1,000,000 take 740 MiB instead of 1,560, and 1.01 s instead of 1.18. Merging segments takes a third less memory. The index is the same, byte for byte.
 - `min_infix_len` has no effect any more and is still accepted. Substring searches need nothing stored for them.
 - Writing documents is faster. In process, one small document takes 0.003 ms instead of 0.021, and one of 660 bytes 0.010 ms instead of 0.024. Sending the server 100,000 documents, 1,000 at a time, takes 0.57 s instead of 0.74. Highlighted snippets are 1.2 times as fast.
 - `total_hits` without `need_exact_total` can now be lower than the full count for searches in one field, searches with field weights and exclusions, as it already was for plain words.
