@@ -404,6 +404,67 @@ fn mapped_jsonl_build_matches_live_writes() {
     assert!(e.to_string().starts_with("line 2: "), "{e}");
 }
 
+#[test]
+fn a_mapped_build_reads_every_kind_of_line() {
+    let dir = TempDir::new("lines");
+    let path = dir.0.join("in.jsonl");
+    // Enough text to be read in several parts, with a last copy of `big` far from its first.
+    let long = "é".repeat(150_000);
+    let mut text = String::from("\n \t\r\n{\"sku_id\":\"crlf\",\"name\":\"Größe 茶\"}\r\n");
+    text.push_str("[{\"sku_id\":\"a1\"},{\"sku_id\":\"a2\",\"price\":2}]\n[]\n\u{3000}\n");
+    text.push_str("  {\"sku_id\":\"big\",\"price\":\"first\"}\n");
+    for i in 0..70 {
+        text.push_str(&json!({"sku_id": format!("n-{i}"), "price": long}).to_string());
+        text.push_str("\n\n");
+    }
+    text.push_str(
+        "{\"sku_id\":\"big\",\"price\":\"last\"}\n{\"sku_id\":\"end\",\"name\":\"no newline\"}",
+    );
+    std::fs::write(&path, &text).unwrap();
+    let (eng, meta) =
+        TalonEngine::build_and_open_with_schema(&path, &dir.0.join("idx"), products(), 2).unwrap();
+    assert_eq!(meta.doc_count, 75);
+    assert_eq!(get(&eng, "crlf")["name"], "Größe 茶");
+    assert_eq!(get(&eng, "a2")["price"], 2);
+    assert_eq!(get(&eng, "n-69")["price"], long);
+    assert_eq!(get(&eng, "big")["price"], "last");
+    assert_eq!(get(&eng, "end")["name"], "no newline");
+}
+
+#[test]
+fn a_mapped_build_names_the_bad_line() {
+    let dir = TempDir::new("bad_lines");
+    let path = dir.0.join("in.jsonl");
+    let fails = |text: &[u8]| {
+        std::fs::write(&path, text).unwrap();
+        TalonEngine::build_and_open_with_schema(&path, &dir.0.join("idx"), products(), 2)
+            .unwrap_err()
+            .to_string()
+    };
+    for (bad, message) in [
+        ("{\"sku_id\":\r", "invalid JSON document: EOF while parsing a value at line 1 column 10"),
+        ("{\"sku_id\":\"b\"} x", "invalid JSON document: trailing characters at line 1 column 16"),
+        ("7", "document: expected an object, got a number"),
+        ("{\"name\":\"x\"}", "document: missing required field `sku_id`"),
+        (
+            "{\"sku_id\":\"b\",\"nme\":1}",
+            "document (id \"b\"): unknown field `nme`; did you mean `name`?",
+        ),
+        (
+            "[{\"sku_id\":\"b\"},{\"sku_id\":\"c\",\"name\":{}}]",
+            "document 2 (id \"c\"): `name` must be text, not an object",
+        ),
+        ("[{\"sku_id\":\"b\"},3]", "document 2: expected an object, got a number"),
+    ] {
+        let text = format!("\r\n{{\"sku_id\":\"a\"}}\n\n{bad}\n{{\"sku_id\":\"z\"}}\n");
+        assert_eq!(fails(text.as_bytes()), format!("line 4: {message}"));
+    }
+    assert_eq!(
+        fails(b"{\"sku_id\":}\n{\"sku_id\":\"\xff\"}\n"),
+        "stream did not contain valid UTF-8"
+    );
+}
+
 fn doc(id: u64, tenant_id: u32, title: &str) -> DocInput {
     DocInput { id, tenant_id, title: title.into(), ..DocInput::default() }
 }
@@ -1409,6 +1470,9 @@ fn a_failed_build_can_be_tried_again_in_the_same_directory() {
         let index = dir.0.join(format!("index_{n}"));
         let e = TalonEngine::build_and_open_with_schema(bad, &index, products(), 1).unwrap_err();
         assert_ne!(e.kind(), std::io::ErrorKind::AlreadyExists, "{e}");
+        if bad.ends_with("late.jsonl") {
+            assert!(e.to_string().starts_with("line 200011: "), "{e}");
+        }
         assert!(!index.join("manifest.json").exists(), "{}", bad.display());
         let (eng, meta) =
             TalonEngine::build_and_open_with_schema(&good, &index, products(), 1).unwrap();

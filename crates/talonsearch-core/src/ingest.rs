@@ -9,6 +9,7 @@ use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::Serialize;
 use std::io::{self, BufRead};
+use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Batches at least this large skip the WAL and become a segment directly.
@@ -17,6 +18,10 @@ const DIRECT_SEGMENT_MIN_DOCS: usize = 4_096;
 const DIRECT_SEGMENT_MERGE_AT: usize = 12;
 const IMPORT_BATCH_DOCS: usize = 200_000;
 const IMPORT_BATCH_BYTES: usize = 128 * 1024 * 1024;
+/// Text an import holds at once; a batch is read and parsed in parts of this size.
+const IMPORT_READ_BYTES: usize = 8 * 1024 * 1024;
+/// Lines one thread parses at a time.
+const IMPORT_PARSE_LINES: usize = 64;
 const DELETE_CHUNK: usize = 50_000;
 /// Changes a held sync keeps in memory before it starts writing them.
 const HELD_MAX_BYTES: usize = 512 * 1024 * 1024;
@@ -527,40 +532,72 @@ impl EngineCore {
         out
     }
 
+    /// Parses lines of `text` in parallel and appends their documents to `docs` in order.
+    fn parse_lines(
+        &self,
+        text: &str,
+        lines: &[(usize, Range<usize>)],
+        docs: &mut Vec<DocInput>,
+    ) -> io::Result<()> {
+        let parts: Vec<io::Result<Vec<DocInput>>> = lines
+            .par_chunks(IMPORT_PARSE_LINES)
+            .map(|part| {
+                let mut out = Vec::with_capacity(part.len());
+                for (n, at) in part {
+                    self.mapper
+                        .parse_line(&text[at.clone()], &mut out)
+                        .map_err(|e| invalid_input(format!("line {n}: {e}")))?;
+                }
+                Ok(out)
+            })
+            .collect();
+        for part in parts {
+            docs.append(&mut part?);
+        }
+        Ok(())
+    }
+
     /// Reads NDJSON documents in the caller's field names and writes them in large segments.
     /// Returns the number of lines imported.
     pub(crate) fn import_jsonl(&self, mut src: impl BufRead, threads: usize) -> io::Result<usize> {
         self.ensure_writable()?;
         let mut total = 0usize;
         let mut line_no = 0usize;
-        let mut line = String::new();
+        let mut text = String::new();
+        // Line number and place in `text` of each line that is not blank.
+        let mut lines: Vec<(usize, Range<usize>)> = Vec::new();
         let mut done = false;
         while !done {
-            let mut lines: Vec<(usize, String)> = Vec::new();
-            let mut bytes = 0usize;
-            while lines.len() < IMPORT_BATCH_DOCS && bytes < IMPORT_BATCH_BYTES {
-                line.clear();
-                if src.read_line(&mut line)? == 0 {
-                    done = true;
-                    break;
+            let mut docs: Vec<DocInput> = Vec::new();
+            let mut parsed = Ok(());
+            let (mut count, mut bytes) = (0usize, 0usize);
+            while !done && count < IMPORT_BATCH_DOCS && bytes < IMPORT_BATCH_BYTES {
+                text.clear();
+                lines.clear();
+                while count < IMPORT_BATCH_DOCS
+                    && bytes < IMPORT_BATCH_BYTES
+                    && text.len() < IMPORT_READ_BYTES
+                {
+                    let start = text.len();
+                    if src.read_line(&mut text)? == 0 {
+                        done = true;
+                        break;
+                    }
+                    line_no += 1;
+                    if text[start..].trim().is_empty() {
+                        text.truncate(start);
+                    } else {
+                        count += 1;
+                        bytes += text.len() - start;
+                        lines.push((line_no, start..text.len()));
+                    }
                 }
-                line_no += 1;
-                if !line.trim().is_empty() {
-                    bytes += line.len();
-                    lines.push((line_no, std::mem::take(&mut line)));
+                // Text that cannot be read is reported before a bad document in the same batch.
+                if parsed.is_ok() {
+                    parsed = self.parse_lines(&text, &lines, &mut docs);
                 }
             }
-            let docs: Vec<DocInput> = lines
-                .into_par_iter()
-                .map(|(n, l)| {
-                    self.mapper
-                        .parse_docs(l.as_bytes())
-                        .map_err(|e| invalid_input(format!("line {n}: {e}")))
-                })
-                .collect::<io::Result<Vec<_>>>()?
-                .into_iter()
-                .flatten()
-                .collect();
+            parsed?;
             if docs.is_empty() {
                 continue;
             }

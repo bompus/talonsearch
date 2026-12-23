@@ -610,6 +610,17 @@ impl DocMapper {
         }
     }
 
+    /// Appends the documents of one NDJSON line to `out`. Any line but a single valid object goes
+    /// through `parse_docs`, which takes arrays and explains what is wrong.
+    pub(crate) fn parse_line(&self, line: &str, out: &mut Vec<DocInput>) -> Result<(), String> {
+        if let Some(doc) = serde_json::from_str(line).ok().and_then(|m| self.read_doc(&m).ok()) {
+            out.push(doc);
+        } else {
+            out.append(&mut self.parse_docs(line.as_bytes())?);
+        }
+        Ok(())
+    }
+
     /// Converts already-parsed JSON (one document or an array) into documents.
     pub fn docs_from_value(&self, v: Value) -> Result<Vec<DocInput>, String> {
         let items = match v {
