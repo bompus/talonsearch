@@ -39,7 +39,7 @@ struct ResolvedTable {
 pub const SCHEMA_DRIFT: &str = "schema drift detected on";
 /// A restart alone would keep what was indexed from the columns before the change, and a copy into an
 /// index that is kept would leave rows in it that were deleted in the meantime.
-const AFTER_DRIFT: &str = "to go on with talonsearch-mysql-cdc, delete the checkpoint and the indexes it is for, and copy the tables again with --backfill";
+const AFTER_DRIFT: &str = "to go on with talonsearch-mysql-cdc, move its checkpoint and the indexes it is for away, and copy the tables again with --backfill, giving each index the settings of its old schema.json (--schema, or index_schema in the mapping)";
 
 /// JSON kind of a MySQL column type byte.
 pub(crate) const fn mysql_kind(type_byte: u8) -> ColumnKind {
