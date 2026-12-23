@@ -16,6 +16,9 @@ const MAX_LINE: usize = 16 << 10;
 /// The most bytes before a body, interim (1xx) answers included, and the most after its last chunk.
 const MAX_HEAD: usize = 64 << 10;
 const MAX_HEADERS: usize = 100;
+/// The most encrypted bytes in a row that bring no data, such as session tickets and empty records.
+/// One full record is about a quarter of this.
+const MAX_TLS_EXTRA: usize = 64 << 10;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Method {
@@ -113,7 +116,9 @@ impl Client {
     ) -> io::Result<Response<'_>> {
         let mut head = format!("{} {target} HTTP/1.1\r\n", method.as_str());
         if !target.starts_with('/') || !target.bytes().all(|b| b.is_ascii_graphic()) {
-            return Err(invalid_input(format!("invalid request path {target:?}")));
+            // The query may hold a signature.
+            let path = target.split('?').next().unwrap_or_default();
+            return Err(invalid_input(format!("invalid request path or query, path {path:?}")));
         }
         let _ = write!(head, "host: {}\r\n", self.authority);
         for (name, value) in headers {
@@ -121,7 +126,7 @@ impl Client {
             if !is_token(name.as_bytes()) || ours.iter().any(|o| name.eq_ignore_ascii_case(o)) {
                 return Err(invalid_input(format!("invalid request header name {name:?}")));
             }
-            if !is_field_value(value.as_bytes()) {
+            if !is_text(value.as_bytes()) {
                 return Err(invalid_input(format!(
                     "the value of the request header {name} has a line break or control character"
                 )));
@@ -188,8 +193,8 @@ impl Client {
             let answer = read_answer(&mut conn, method)?;
             return Ok((conn, answer));
         };
-        // A server that refuses a request may answer and hang up before it has read all of it.
-        if !is_timeout(&error) {
+        // A server that refuses a request may answer it and then hang up or stop reading.
+        if conn.get_ref().handshake_done() {
             if let Ok(answer) = read_answer(&mut conn, method) {
                 if answer.status >= 300 {
                     return Ok((conn, Answer { keep: false, ..answer }));
@@ -286,9 +291,14 @@ impl Response<'_> {
                 Body::ChunkSize => match chunk_size(&read_line(conn, &mut { MAX_LINE })?)? {
                     0 => {
                         let mut left = MAX_HEAD;
-                        while !read_line(conn, &mut left)?.is_empty() {}
-                        self.finish();
-                        return Ok(0);
+                        loop {
+                            let line = read_line(conn, &mut left)?;
+                            if line.is_empty() {
+                                self.finish();
+                                return Ok(0);
+                            }
+                            parse_header(&line)?;
+                        }
                     }
                     size => self.body = Body::Chunk(size),
                 },
@@ -374,6 +384,7 @@ fn read_answer(conn: &mut impl BufRead, method: Method) -> io::Result<Answer> {
             keep &= status != 204 || matches!(body, Body::Done | Body::UntilClose);
             Body::Done
         } else {
+            keep &= !matches!(body, Body::UntilClose);
             body
         };
         return Ok(Answer { status, headers, body, keep });
@@ -409,6 +420,9 @@ fn read_line(conn: &mut impl BufRead, left: &mut usize) -> io::Result<Vec<u8>> {
     *left -= line.len();
     if line.ends_with(b"\r\n") {
         line.truncate(line.len() - 2);
+        if !is_text(&line) {
+            return Err(bad("the answer has a control character in a line"));
+        }
         Ok(line)
     } else if line.len() == max || line.ends_with(b"\n") {
         Err(bad("the answer has a line that is too long or ends wrongly"))
@@ -434,7 +448,7 @@ fn parse_status(line: &[u8]) -> io::Result<(bool, u16)> {
 fn parse_header(line: &[u8]) -> io::Result<(String, String)> {
     let colon = line.iter().position(|&b| b == b':').unwrap_or(0);
     let (name, value) = line.split_at(colon);
-    if !is_token(name) || !is_field_value(value) {
+    if !is_token(name) {
         return Err(bad("the answer has an invalid header"));
     }
     let text = |bytes| String::from_utf8_lossy(bytes).into_owned();
@@ -456,14 +470,24 @@ fn is_token(name: &[u8]) -> bool {
     !name.is_empty() && name.iter().all(ok)
 }
 
-fn is_field_value(value: &[u8]) -> bool {
-    value.iter().all(|b| *b == b'\t' || !b.is_ascii_control())
+/// Whether these bytes have no line break or other control character except tabs.
+fn is_text(bytes: &[u8]) -> bool {
+    bytes.iter().all(|b| *b == b'\t' || !b.is_ascii_control())
 }
 
 #[derive(Debug)]
 enum Stream {
     Plain(TcpStream),
     Tls(Box<StreamOwned<ClientConnection, TcpStream>>),
+}
+
+impl Stream {
+    fn handshake_done(&self) -> bool {
+        match self {
+            Self::Plain(_) => true,
+            Self::Tls(tls) => !tls.conn.is_handshaking(),
+        }
+    }
 }
 
 /// Whether the server has neither hung up nor sent anything after its last answer.
@@ -488,13 +512,17 @@ impl Read for Stream {
         };
         // `StreamOwned::read` first sends what is waiting, so after a failed write it would not get
         // to an answer that has arrived. The first write has finished the handshake.
+        let mut extra = 0;
         loop {
             match tls.conn.reader().read(buf) {
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
                 Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Err(cut_off()),
                 done => return done,
             }
-            tls.conn.read_tls(&mut tls.sock)?;
+            if extra > MAX_TLS_EXTRA {
+                return Err(bad("the server sends TLS messages without data"));
+            }
+            extra += tls.conn.read_tls(&mut tls.sock)?;
             tls.conn
                 .process_new_packets()
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
@@ -568,19 +596,20 @@ mod tests {
         request
     }
 
-    /// A server that takes one connection per entry, gives its answers one per request, and hangs
-    /// up. It returns the requests.
+    /// A server that takes one connection per entry and gives its answers one per request. It hangs
+    /// up on all of them after the last answer, and returns the requests.
     fn serve(connections: Vec<Vec<String>>) -> (Client, JoinHandle<Vec<String>>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let client = client(&listener, Duration::from_secs(5));
         let server = thread::spawn(move || {
-            let mut requests = Vec::new();
+            let (mut requests, mut open) = (Vec::new(), Vec::new());
             for answers in connections {
                 let mut conn = BufReader::new(listener.accept().unwrap().0);
                 for answer in answers {
                     requests.push(read_request(&mut conn));
                     conn.get_mut().write_all(answer.as_bytes()).unwrap();
                 }
+                open.push(conn);
             }
             requests
         });
@@ -649,7 +678,12 @@ mod tests {
             (Method::Head, "HTTP/1.1 200 OK\r\ncontent-length: 9\r\n\r\n".into(), 200, ""),
             (Method::Head, "HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n".into(), 200, ""),
             (Method::Get, "HTTP/1.1 304 Not Modified\r\ncontent-length: 9\r\n\r\n".into(), 304, ""),
-            (Method::Delete, "HTTP/1.1 204 No Content\r\n\r\n".into(), 204, ""),
+            (
+                Method::Delete,
+                "HTTP/1.1 204 No Content\r\ncontent-length: 9\r\n\r\n".into(),
+                204,
+                "",
+            ),
         ] {
             assert_eq!(fetch_once(method, &answer).unwrap(), (status, body.to_owned()), "{answer}");
         }
@@ -688,7 +722,11 @@ mod tests {
             (head(": secret"), "invalid header"),
             (head("a : secret"), "invalid header"),
             (head("a: b\r\n folded"), "invalid header"),
-            (head("a: b\rsecret"), "invalid header"),
+            (head("a: b\rsecret"), "control character"),
+            ("HTTP/1.1 200 O\rK\r\n\r\n".into(), "control character"),
+            (chunk("1\x0c"), "control character"),
+            (chunk("1;a\rb"), "control character"),
+            (chunk(&format!("0\r\n{OK}")), "invalid header"),
             (head("content-length: 6\r\nContent-Length: 6"), "more than one Content-Length"),
             (head("content-length: 6\r\ncontent-length: 7"), "more than one Content-Length"),
             (head("content-length: 6, 6"), "invalid Content-Length"),
@@ -719,17 +757,26 @@ mod tests {
     fn a_connection_is_reused_only_after_a_complete_answer() {
         let closing = "HTTP/1.1 200 OK\r\nconnection: x, Close\r\ncontent-length: 0\r\n\r\n";
         let old = "HTTP/1.0 200 OK\r\ncontent-length: 0\r\n\r\n";
-        let no_content = "HTTP/1.1 204 No Content\r\ncontent-length: 2\r\n\r\nok";
-        for first in [closing, old, no_content, &format!("{OK}{OK}")] {
+        // Announces a body that has not come yet.
+        let no_content = "HTTP/1.1 204 No Content\r\ncontent-length: 2\r\n\r\n";
+        let two = format!("{OK}{}", OK.replace("ok", "no"));
+        for first in [closing, old, no_content, &two] {
+            // The server keeps the first connection open, but reads nothing more from it.
             let (mut client, server) = serve(vec![vec![first.into()], vec![OK.into()]]);
             fetch(&mut client, Method::Get).unwrap();
             assert_eq!(fetch(&mut client, Method::Get).unwrap(), (200, "ok".into()), "{first}");
             server.join().unwrap();
         }
-        // A body that was not read to its end.
-        let (mut client, server) = serve(vec![vec![OK.into()], vec![OK.into()]]);
-        client.send(Method::Get, "/", &[], None).unwrap().read_exact(&mut [0]).unwrap();
+        // A body that has not come to its end.
+        let part = OK.replace("length: 2", "length: 3");
+        let (mut client, server) = serve(vec![vec![part], vec![OK.into()]]);
+        client.send(Method::Get, "/", &[], None).unwrap().read_exact(&mut [0; 2]).unwrap();
         fetch(&mut client, Method::Get).unwrap();
+        server.join().unwrap();
+        // A body that ended because the server hung up.
+        let (mut client, server) = serve(vec![vec!["HTTP/1.1 200 OK\r\n\r\nok".into()]]);
+        assert_eq!(fetch(&mut client, Method::Get).unwrap().1, "ok");
+        assert!(client.idle.is_none());
         server.join().unwrap();
     }
 
@@ -756,22 +803,28 @@ mod tests {
 
     #[test]
     fn an_early_refusal_is_the_answer() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let mut client = client(&listener, Duration::from_secs(5));
-        let server = thread::spawn(move || {
-            let (mut conn, _) = listener.accept().unwrap();
-            conn.read_exact(&mut [0; 100]).unwrap();
-            conn.write_all(b"HTTP/1.1 403 Forbidden\r\ncontent-length: 2\r\n\r\nno").unwrap();
-        });
-        let mut file = io::repeat(0);
-        let mut response = client.send(Method::Put, "/", &[], Some((&mut file, 1 << 30))).unwrap();
-        assert_eq!(
-            (response.status(), io::read_to_string(&mut response).unwrap()),
-            (403, "no".into())
-        );
-        drop(response);
-        assert!(client.idle.is_none());
-        server.join().unwrap();
+        for hang_up in [true, false] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let mut client = client(&listener, Duration::from_millis(500));
+            let (done, wait) = mpsc::channel::<()>();
+            let server = thread::spawn(move || {
+                let (mut conn, _) = listener.accept().unwrap();
+                conn.read_exact(&mut [0; 100]).unwrap();
+                conn.write_all(b"HTTP/1.1 403 Forbidden\r\ncontent-length: 2\r\n\r\nno").unwrap();
+                if !hang_up {
+                    let _ = wait.recv();
+                }
+            });
+            let mut file = io::repeat(0);
+            let mut response =
+                client.send(Method::Put, "/", &[], Some((&mut file, 1 << 30))).unwrap();
+            assert_eq!(response.status(), 403);
+            assert_eq!(io::read_to_string(&mut response).unwrap(), "no");
+            drop(response);
+            assert!(client.idle.is_none());
+            drop(done);
+            server.join().unwrap();
+        }
     }
 
     #[test]
@@ -816,6 +869,7 @@ mod tests {
             ("/a b", "a", "b"),
             ("/a\r\nb: c", "a", "b"),
             ("a", "a", "b"),
+            ("/a?signature=secret b", "a", "b"),
             ("/", "a\r\nb", "c"),
             ("/", "a:", "b"),
             ("/", "", "b"),
