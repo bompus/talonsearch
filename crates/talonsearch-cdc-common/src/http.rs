@@ -99,6 +99,19 @@ impl Client {
         Ok(Self { authority, host: host.to_owned(), port, tls, timeout, idle: None })
     }
 
+    /// A client for the same server, with no connection yet.
+    #[must_use]
+    pub fn another(&self) -> Self {
+        Self {
+            authority: self.authority.clone(),
+            host: self.host.clone(),
+            port: self.port,
+            tls: self.tls.clone(),
+            timeout: self.timeout,
+            idle: None,
+        }
+    }
+
     /// The value of the `Host` header that every request carries.
     pub fn authority(&self) -> &str {
         &self.authority

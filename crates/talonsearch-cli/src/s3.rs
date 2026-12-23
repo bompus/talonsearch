@@ -28,8 +28,6 @@ const MAX_PAGE: usize = 8 << 20;
 const MAX_LISTING: usize = 256 << 20;
 const MAX_PAGES: usize = 10_000;
 const MAX_REFUSAL: u64 = 64 << 10;
-/// Seconds before the second try of a request, the third, and so on.
-const PAUSES: [u64; 4] = [1, 2, 4, 8];
 /// Services refuse a request that is this far from their own time, or a little further.
 const CLOCK_OFF: u64 = 5 * 60;
 /// What a refusal may say. Any other code is left out, as it could repeat what was sent.
@@ -68,8 +66,6 @@ pub(crate) struct Bucket {
     name: String,
     /// Empty, or with a slash at its end.
     path: String,
-    endpoint: String,
-    ca: Option<PathBuf>,
     client: RefCell<Client>,
     /// Whether the service has ever answered. If not, its address may be wrong.
     reached: Cell<bool>,
@@ -146,17 +142,14 @@ impl Bucket {
                 "{from} must give https://host[:port], or http:// for a server on your own network"
             ))
         })?;
-        let ca = env("AWS_CA_BUNDLE")?.map(PathBuf::from);
-        if ca.is_some() {
-            client = Client::new(&endpoint, ca.as_deref(), TIMEOUT)
+        if let Some(ca) = env("AWS_CA_BUNDLE")? {
+            client = Client::new(&endpoint, Some(&PathBuf::from(ca)), TIMEOUT)
                 .map_err(|e| fail(format!("cannot use AWS_CA_BUNDLE: {e}")))?;
         }
         let keys = Keys::new(region, env)?;
         Ok(Self {
             name: name.to_owned(),
             path,
-            endpoint,
-            ca,
             client: RefCell::new(client),
             reached: Cell::new(false),
             keys,
@@ -165,17 +158,15 @@ impl Bucket {
     }
 
     /// The same with a connection of its own, for another thread.
-    pub(crate) fn another(&self) -> io::Result<Self> {
-        Ok(Self {
+    pub(crate) fn another(&self) -> Self {
+        Self {
             name: self.name.clone(),
             path: self.path.clone(),
-            endpoint: self.endpoint.clone(),
-            ca: self.ca.clone(),
-            client: RefCell::new(Client::new(&self.endpoint, self.ca.as_deref(), TIMEOUT)?),
+            client: RefCell::new(self.client.borrow().another()),
             reached: self.reached.clone(),
             keys: self.keys.clone(),
             pause: self.pause,
-        })
+        }
     }
 
     pub(crate) fn shown(&self, key: &str) -> String {
@@ -190,14 +181,17 @@ impl Bucket {
     /// Gives `sink` the bytes of an object from `have` on, and adds them to `have`. After a broken
     /// connection it goes on from there. Stops soon after `size` bytes, or where the object ends. The
     /// inner error is the one of `sink`. `NotSeekable` means that only the whole object can be had.
+    /// An error of `go_on` ends it between two reads, and before or during a pause.
     pub(crate) fn fetch(
         &self,
         key: &str,
         size: u64,
         have: &mut u64,
+        go_on: &dyn Fn() -> io::Result<()>,
         sink: &mut dyn FnMut(&[u8]) -> io::Result<()>,
     ) -> io::Result<io::Result<()>> {
-        self.retry(|| self.fetch_once(key, size, have, sink)).map_err(|e| self.cannot_read(key, &e))
+        self.retry(go_on, || self.fetch_once(key, size, have, go_on, sink))
+            .map_err(|e| self.cannot_read(key, &e))
     }
 
     fn fetch_once(
@@ -205,6 +199,7 @@ impl Bucket {
         key: &str,
         size: u64,
         have: &mut u64,
+        go_on: &dyn Fn() -> io::Result<()>,
         sink: &mut dyn FnMut(&[u8]) -> io::Result<()>,
     ) -> io::Result<io::Result<()>> {
         let mut client = self.client.borrow_mut();
@@ -223,8 +218,11 @@ impl Bucket {
         }
         let mut buf = vec![0; 64 << 10];
         while *have <= size {
+            go_on()?;
             let n = match answer.read(&mut buf) {
                 Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                // Only the end of the answer is missing, not of the object.
+                Err(_) if *have == size => break,
                 n => n?,
             };
             if n == 0 {
@@ -242,17 +240,25 @@ impl Bucket {
     }
 
     /// Tries again after what may pass: a broken connection, a timeout, 429 or 5xx.
-    fn retry<T>(&self, mut once: impl FnMut() -> io::Result<T>) -> io::Result<T> {
-        for secs in PAUSES {
+    fn retry<T>(
+        &self,
+        go_on: &dyn Fn() -> io::Result<()>,
+        mut once: impl FnMut() -> io::Result<T>,
+    ) -> io::Result<T> {
+        for mut left in pauses() {
+            go_on()?;
             match once() {
-                Err(e) if self.may_pass(e.kind()) => {
-                    // Up to a quarter less or more, so that the threads do not all come back at once.
-                    let part = 750 + RandomState::new().hash_one(secs) % 501;
-                    (self.pause)(Duration::from_millis(secs * part));
-                }
+                Err(e) if self.may_pass(e.kind()) => {}
                 done => return done,
             }
+            while !left.is_zero() {
+                go_on()?;
+                let part = left.min(Duration::from_millis(50));
+                (self.pause)(part);
+                left -= part;
+            }
         }
+        go_on()?;
         once()
     }
 
@@ -307,7 +313,7 @@ impl Bucket {
 
     /// The body of what `object` is, or of the bucket itself when that is empty.
     fn request(&self, object: &str, query: &[(&str, &str)], max: usize) -> io::Result<Vec<u8>> {
-        self.retry(|| {
+        self.retry(&|| Ok(()), || {
             let mut client = self.client.borrow_mut();
             let mut body = Vec::new();
             let answer = self.send(&mut client, object, query, None)?;
@@ -375,7 +381,7 @@ impl Bucket {
         }
         let kind = match status {
             404 if code == "NoSuchKey" => GONE,
-            416 => ErrorKind::NotSeekable,
+            416 if range.is_some() => ErrorKind::NotSeekable,
             429 | 500.. => ErrorKind::ResourceBusy,
             _ => ErrorKind::Other,
         };
@@ -436,6 +442,13 @@ impl Keys {
             self.id
         )
     }
+}
+
+/// Before the second try of a request, the third, and so on: 1, 2, 4 and 8 seconds, each up to a
+/// quarter less or more, so that the threads do not all come back at once.
+fn pauses() -> [Duration; 4] {
+    [1, 2, 4, 8]
+        .map(|secs| Duration::from_millis(secs * (750 + RandomState::new().hash_one(secs) % 501)))
 }
 
 fn hmac_sha256(key: &[u8], text: &str) -> Vec<u8> {
@@ -616,7 +629,7 @@ fn unescape(text: &str) -> io::Result<String> {
 mod tests {
     use super::*;
     use std::io::{BufRead as _, BufReader, Write as _};
-    use std::net::TcpListener;
+    use std::net::{TcpListener, TcpStream};
     use std::thread;
 
     const ID: &str = "AKIAIOSFODNN7EXAMPLE";
@@ -838,40 +851,46 @@ mod tests {
         }
     }
 
-    thread_local!(static PAUSED: RefCell<Vec<Duration>> = const { RefCell::new(Vec::new()) });
+    thread_local!(static PAUSED: Cell<Duration> = const { Cell::new(Duration::ZERO) });
 
     /// Fetches the ten digits from a service that gives these answers and hangs up after each.
-    /// Returns what came, the ranges asked for, and the pause before each further try.
-    fn fetch(answers: Vec<String>) -> (io::Result<String>, Vec<String>, Vec<Duration>) {
+    /// Returns what came, the ranges asked for, and the seconds of all pauses.
+    fn fetch(answers: Vec<String>) -> (io::Result<String>, Vec<String>, f64) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let at = format!("s3://b?endpoint=http://{}", listener.local_addr().unwrap());
+        let address = listener.local_addr().unwrap();
+        let at = format!("s3://b?endpoint=http://{address}");
         let mut bucket = open(&at, &[]).unwrap_or_else(|e| panic!("{e}"));
-        bucket.pause = |time| PAUSED.with_borrow_mut(|all| all.push(time));
+        bucket.pause = |time| PAUSED.set(PAUSED.get() + time);
         PAUSED.take();
         let service = thread::spawn(move || {
-            let ranges = answers.into_iter().map(|answer| {
+            let mut ranges = Vec::new();
+            for answer in answers {
                 let mut conn = BufReader::new(listener.accept().unwrap().0);
                 let (mut line, mut range) = (String::new(), String::new());
                 while line != "\r\n" {
                     line.clear();
-                    conn.read_line(&mut line).unwrap();
+                    if conn.read_line(&mut line).unwrap_or(0) == 0 {
+                        return ranges;
+                    }
                     if let Some(value) = line.strip_prefix("range: bytes=") {
                         value.trim_end().clone_into(&mut range);
                     }
                 }
                 conn.get_mut().write_all(answer.as_bytes()).unwrap();
-                range
-            });
-            ranges.collect::<Vec<_>>()
+                ranges.push(range);
+            }
+            ranges
         });
         let (mut have, mut got) = (0, Vec::new());
-        let done = bucket.fetch("k", 10, &mut have, &mut |part| {
+        let done = bucket.fetch("k", 10, &mut have, &|| Ok(()), &mut |part| {
             got.extend_from_slice(part);
             Ok(())
         });
+        // Ends the service if it still waits for a request.
+        drop(TcpStream::connect(address));
         assert_eq!(have, got.len() as u64);
         let done = done.map(|sunk| sunk.map(|()| String::from_utf8(got).unwrap()).unwrap());
-        (done, service.join().unwrap(), PAUSED.take())
+        (done, service.join().unwrap(), PAUSED.take().as_secs_f64())
     }
 
     fn answer(status: u16, headers: &str, length: usize, body: &str) -> String {
@@ -883,7 +902,7 @@ mod tests {
         let part = |from: usize, body| {
             answer(206, &format!("content-range: bytes {from}-9/10\r\n"), 10 - from, body)
         };
-        let (got, ranges, pauses) = fetch(vec![
+        let (got, ranges, paused) = fetch(vec![
             answer(200, "", 10, "012"),
             part(3, "34"),
             answer(503, "", 0, ""),
@@ -893,23 +912,31 @@ mod tests {
         ]);
         assert_eq!(got.unwrap(), "0123456789");
         assert_eq!(ranges, ["", "3-", "5-", "5-", "7-"]);
-        assert_eq!(pauses.len(), 4);
-        for (pause, secs) in pauses.iter().zip([1.0, 2.0, 4.0, 8.0]) {
-            assert!((0.75..=1.25).contains(&(pause.as_secs_f64() / secs)), "{pauses:?}");
+        assert!((11.25..=18.75).contains(&paused), "{paused}");
+        for (pause, secs) in pauses().iter().zip([1.0, 2.0, 4.0, 8.0]) {
+            assert!((0.75..=1.25).contains(&(pause.as_secs_f64() / secs)), "{pause:?}");
         }
+    }
+
+    #[test]
+    fn needs_only_the_bytes_and_not_the_end_of_the_answer() {
+        let cut = "HTTP/1.1 200 x\r\ntransfer-encoding: chunked\r\n\r\na\r\n0123456789\r\n";
+        let (got, ranges, paused) = fetch(vec![cut.to_owned(), answer(403, "", 0, "")]);
+        assert_eq!((got.unwrap().as_str(), ranges.len(), paused), ("0123456789", 1, 0.0));
     }
 
     #[test]
     fn gives_up_after_five_tries_or_at_once() {
         for status in [429, 500, 599] {
-            let (got, ranges, pauses) = fetch(vec![answer(status, "", 0, ""); 5]);
+            let (got, ranges, _) = fetch(vec![answer(status, "", 0, ""); 6]);
             assert!(got.unwrap_err().to_string().contains(&format!("answered {status}")));
-            assert_eq!((ranges.len(), pauses.len()), (5, 4));
+            assert_eq!(ranges.len(), 5);
         }
         let first = || answer(200, "", 10, "012");
         let range = |r: &str| answer(206, &format!("content-range: {r}\r\n"), 7, "3456789");
         for (answers, kind) in [
             (vec![answer(403, "", 0, "")], ErrorKind::Other),
+            (vec![answer(416, "", 0, "")], ErrorKind::Other),
             (vec![answer(206, "", 10, "0123456789")], ErrorKind::Other),
             (vec![first(), answer(416, "", 0, "")], ErrorKind::NotSeekable),
             (vec![first(), answer(206, "", 7, "3456789")], ErrorKind::NotSeekable),
@@ -918,9 +945,10 @@ mod tests {
             (vec![first(), range("bytes 3-8/10")], ErrorKind::NotSeekable),
         ] {
             let tries = answers.len();
-            let (got, ranges, pauses) = fetch(answers);
+            let more = answer(200, "", 10, "0123456789");
+            let (got, ranges, _) = fetch(answers.into_iter().chain([more]).collect());
             assert_eq!(got.unwrap_err().kind(), kind);
-            assert_eq!((ranges.len(), pauses.len()), (tries, tries - 1));
+            assert_eq!(ranges.len(), tries);
         }
     }
 

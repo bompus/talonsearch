@@ -1,6 +1,7 @@
 // An S3 service for tests, as a process of its own: `bun fake-s3.ts <settings as JSON>` prints its
 // port. It checks every signature from the bytes it received. POST /set changes settings and returns
-// the paths, queries and ranges requested since the last time. GET /held answers once a request is held.
+// the paths, queries and ranges requested since the last time. GET /held answers
+// with the path of the request that is held, once there is one.
 import { createHash, createHmac } from "node:crypto";
 import http from "node:http";
 
@@ -14,6 +15,8 @@ export interface Fault {
   hold?: boolean;
   /** The first byte is another one. */
   flip?: boolean;
+  /** Answers only when this many such requests are open at once. */
+  meet?: number;
 }
 
 export interface Settings {
@@ -138,7 +141,8 @@ if (import.meta.main) {
   let set: Settings = JSON.parse(process.argv[2] ?? "");
   let seen: string[] = [];
   let matched = 0;
-  let held = Promise.withResolvers<void>();
+  let held = Promise.withResolvers<string>();
+  const waiting: (() => void)[] = [];
   const answer = (req: http.IncomingMessage, body: Buffer): [number, string | Buffer, string?] => {
     if (req.url === "/set") {
       set = { ...set, ...JSON.parse(body.toString()) };
@@ -180,7 +184,7 @@ if (import.meta.main) {
     req.on("data", (part: Buffer) => parts.push(part));
     req.on("end", () => {
       if (req.url === "/held") {
-        void held.promise.then(() => res.end());
+        void held.promise.then((url) => res.end(url));
         return;
       }
       const [status, whole, range] = answer(req, Buffer.concat(parts));
@@ -203,18 +207,25 @@ if (import.meta.main) {
       if (range) {
         res.setHeader("Content-Range", range);
       }
-      res.writeHead(fault?.status ?? status);
-      if (!fault?.cut && !fault?.hold) {
-        res.end(data);
-        return;
-      }
-      res.write(data.subarray(0, data.length / 2), () => {
-        if (fault.cut) {
-          res.socket?.end();
-        } else {
-          held.resolve();
+      const send = (): void => {
+        res.writeHead(fault?.status ?? status);
+        if (!fault?.cut && !fault?.hold) {
+          res.end(data);
+          return;
         }
-      });
+        res.write(data.subarray(0, data.length / 2), () => {
+          if (fault.cut) {
+            res.socket?.end();
+          } else {
+            held.resolve(decodeURIComponent(req.url ?? ""));
+          }
+        });
+      };
+      if (!fault?.meet) {
+        send();
+      } else if (waiting.push(send) === fault.meet) {
+        waiting.splice(0).forEach((go) => go());
+      }
     });
   });
   server.listen(0, "127.0.0.1", () => console.log((server.address() as { port: number }).port));

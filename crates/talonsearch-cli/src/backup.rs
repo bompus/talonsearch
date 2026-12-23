@@ -419,12 +419,16 @@ fn is_hash(s: &str) -> bool {
 
 fn copy_hashed(from: &mut dyn Read, to: &mut dyn Write) -> io::Result<String> {
     let mut hash = Context::new(&SHA256);
-    copy_into(&mut hash, from, to)?;
+    read_hashed(&mut hash, from, &mut |part| to.write_all(part))?;
     Ok(hex(hash.finish().as_ref()))
 }
 
-/// Copies up to the end, and adds what it copies to the hash.
-fn copy_into(hash: &mut Context, from: &mut dyn Read, to: &mut dyn Write) -> io::Result<()> {
+/// Reads up to the end, and gives each part to the hash and to `found`.
+fn read_hashed(
+    hash: &mut Context,
+    from: &mut dyn Read,
+    found: &mut dyn FnMut(&[u8]) -> io::Result<()>,
+) -> io::Result<()> {
     let mut buf = vec![0u8; 1 << 20];
     loop {
         let n = match from.read(&mut buf) {
@@ -435,7 +439,7 @@ fn copy_into(hash: &mut Context, from: &mut dyn Read, to: &mut dyn Write) -> io:
             return Ok(());
         }
         hash.update(&buf[..n]);
-        to.write_all(&buf[..n])?;
+        found(&buf[..n])?;
     }
 }
 
@@ -798,8 +802,13 @@ fn is_private(dir: &Path) -> io::Result<bool> {
 /// Deletes what a stopped restore has left in `next` and `backup` does not name.
 fn keep_only(next: &Path, backup: &Backup) -> io::Result<()> {
     let is_named = |name: &str, path: &Path| -> io::Result<bool> {
-        // Never a link, which would be written through.
-        Ok(backup.files.contains_key(name) && fs::symlink_metadata(path)?.is_file())
+        let m = fs::symlink_metadata(path)?;
+        // Writing to a link, or to a file with another name, would change what is elsewhere.
+        #[cfg(unix)]
+        let is_shared = std::os::unix::fs::MetadataExt::nlink(&m) > 1;
+        #[cfg(not(unix))]
+        let is_shared = false;
+        Ok(backup.files.contains_key(name) && m.is_file() && !is_shared)
     };
     for name in names_in(next)? {
         let path = next.join(&name);
@@ -824,13 +833,11 @@ fn keep_only(next: &Path, backup: &Backup) -> io::Result<()> {
 
 /// Fetches the files of a backup, several at once. Stops all when one fails.
 fn fetch_all(next: &Path, bucket: &Bucket, backup: &Backup) -> io::Result<()> {
-    let buckets =
-        (0..CONNECTIONS).map(|_| bucket.another()).collect::<io::Result<Vec<Bucket>>>()?;
     let files = Mutex::new(backup.files.iter());
     let failed = OnceLock::new();
     std::thread::scope(|s| {
-        for bucket in buckets {
-            let (files, failed) = (&files, &failed);
+        for _ in 0..CONNECTIONS {
+            let (bucket, files, failed) = (bucket.another(), &files, &failed);
             s.spawn(move || {
                 while failed.get().is_none() {
                     let file = files.lock().unwrap_or_else(PoisonError::into_inner).next();
@@ -855,20 +862,23 @@ fn fetch(
     failed: &OnceLock<io::Error>,
 ) -> io::Result<()> {
     let mut out = File::options().read(true).write(true).create(true).truncate(false).open(to)?;
+    let go_on = || match failed.get() {
+        Some(_) => Err(io::Error::other("another file could not be fetched")),
+        None => Ok(()),
+    };
     // What is there may be of another backup, or cut off by a power loss. Then all of it is fetched.
     for from_start in [false, true] {
+        go_on()?;
         if from_start || out.metadata()?.len() > file.size {
             out.set_len(0)?;
             out.rewind()?;
         }
         let mut hash = Context::new(&SHA256);
-        copy_into(&mut hash, &mut out, &mut io::sink())?;
+        read_hashed(&mut hash, &mut out, &mut |_| go_on())?;
         let mut have = out.stream_position()?;
         if have < file.size {
-            let done = bucket.fetch(&file_key(&file.sha256), file.size, &mut have, &mut |part| {
-                if failed.get().is_some() {
-                    return Err(io::Error::other("another file could not be fetched"));
-                }
+            let key = file_key(&file.sha256);
+            let done = bucket.fetch(&key, file.size, &mut have, &go_on, &mut |part| {
                 hash.update(part);
                 out.write_all(part)
             });

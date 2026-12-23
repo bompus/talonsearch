@@ -631,7 +631,10 @@ describe("a store in a bucket", () => {
 
   test("gets past a fault in any request", async () => {
     // Four files are fetched at once, so each of these is for another one.
-    const each = [{ cut: true }, { status: 503 }, { status: 500 }, { flip: true }];
+    const each = [{ cut: true }, { status: 503 }, { status: 500 }, { flip: true }].map((fault) => ({
+      ...fault,
+      meet: 4,
+    }));
     await set({ faults: { on: "/files/", each } });
     expectRestored(restore());
     expect((await set({})).some((url) => / bytes=\d+-$/.test(url))).toBe(true);
@@ -650,10 +653,13 @@ describe("a store in a bucket", () => {
   test("goes on after it was killed at any request", async () => {
     await set({ faults: null });
     expectRestored(restore());
-    const count = (await set({})).length;
-    expect(count).toBeGreaterThan(10);
-    let wentOn = 0;
-    for (let k = 0; k < count; k++) {
+    const isFile = (url: string): boolean => url.includes("/files/");
+    const all = await set({});
+    const first = all.findIndex(isFile);
+    const files = newest();
+    const total = all.filter(isFile).length;
+    expect(total).toBeGreaterThan(8);
+    for (let k = 0; k < all.length; k++) {
       const before = filesOf(path.join(dir, "data/notes"));
       await set({ faults: { on: "", each: [...Array(k).fill(null), { hold: true }] } });
       const child = spawn(BIN, ["restore", "notes", from, "--force"], {
@@ -662,15 +668,28 @@ describe("a store in a bucket", () => {
         stdio: "ignore",
       });
       const exited = new Promise((done) => child.once("exit", done));
-      await fetch(`${endpoint}/held`);
+      const held = await (await fetch(`${endpoint}/held`)).text();
+      expect(isFile(held)).toBe(k >= first);
+      const hash = held.split("/").at(-1)!;
+      const half = isFile(held) ? Math.floor(fs.statSync(stored(hash)).size / 2) : 0;
+      if (half > 0) {
+        const names = Object.keys(files).filter((name) => files[name] === hash);
+        await until("half of the file", async () =>
+          names.some((name) => fs.statSync(partial(name)).size === half),
+        );
+      }
       child.kill("SIGKILL");
       await exited;
       expect(filesOf(path.join(dir, "data/notes"))).toEqual(before);
-      wentOn += fs.existsSync(partial()) ? 1 : 0;
       await set({ faults: null });
       expectRestored(restore());
+      const again = (await set({})).filter(isFile);
+      if (half > 0) {
+        expect(again.some((url) => url.endsWith(`${hash} bytes=${half}-`))).toBe(true);
+      }
+      // All that were asked for before this one are there, except for three on other connections.
+      expect(again.length).toBeLessThanOrEqual(total - Math.max(0, k - first - 3));
     }
-    expect(wentOn).toBeGreaterThan(5);
   }, 60_000);
 
   test("keeps only what fits of a stopped restore", async () => {
@@ -735,6 +754,39 @@ describe("a store in a bucket", () => {
     leave();
     expect(run(dir, ["restore", "notes", "saved", "--force"]).code).toBe(0);
     expect(fs.existsSync(partial())).toBe(false);
+  });
+
+  test("stops the other files when one cannot be had", async () => {
+    const [no, busy] = [{ status: 403, meet: 4 }, { status: 503 }];
+    const each = [{ ...busy, meet: 4 }, no, { meet: 4 }, { meet: 4 }, ...Array(60).fill(busy)];
+    await set({ faults: { on: "/files/", each } });
+    expect(restore().err).toContain("answered 403");
+    // Two may have asked for their next file before the refusal was known.
+    expect(
+      (await set({ faults: null })).filter((url) => url.includes("/files/")).length,
+    ).toBeLessThan(7);
+    expectRestored(restore());
+  });
+
+  test.skipIf(process.platform === "win32")("writes to no file that has another name", async () => {
+    const index = path.join(dir, "data/notes");
+    expect(restore("--at", list(["notes"]).json.backups[2].at).code).toBe(0);
+    const before = filesOf(index);
+    const files = newest();
+    expect(before["manifest.json"]).not.toBe(files["manifest.json"]);
+    fs.mkdirSync(partial(), { mode: 0o700 });
+    for (const name of ["l0.wal", "manifest.json"]) {
+      fs.linkSync(path.join(index, name), partial(name));
+    }
+    const last = Object.keys(files)
+      .filter((name) => fs.statSync(stored(files[name]!)).size > 0)
+      .toSorted()
+      .at(-1)!;
+    await set({ objects: { ...settings.objects, [keyOf(files[last]!)]: null } });
+    expect(restore().err).toContain("the backup lacks ");
+    expect(filesOf(index)).toEqual(before);
+    await set({ objects: settings.objects });
+    expectRestored(restore());
   });
 
   test("leaves the index alone when the bucket has a file no more, or a damaged one", async () => {
