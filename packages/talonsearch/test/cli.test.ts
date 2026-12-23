@@ -479,14 +479,16 @@ test("names an address that is in use, and what to do", async () => {
   await new Promise((done) => other.once("listening", done));
   const http = `127.0.0.1:${(other.address() as net.AddressInfo).port}`;
   const dir = project("in-use", { http, indexes: { a: {} } });
+  fs.renameSync(path.join(dir, "talonsearch.json"), path.join(dir, "staging.json"));
   const daemon = path.join(path.dirname(BIN), `talonsearchd${exe}`);
   const args = ["--data-dir", path.join(dir, "daemon"), "--http", http];
   const alone = spawnSync(daemon, args, { encoding: "utf8", timeout: 10_000 });
-  const served = run(dir, ["serve"]);
+  const served = run(dir, ["serve", "--config", "staging.json"]);
   other.close();
   expect([alone.status, served.code]).toEqual([1, 1]);
   for (const err of [alone.stderr, served.err]) {
     expect(err).toContain(`${http} is already in use: stop the program that listens there`);
+    expect(err).not.toContain("talonsearch.json");
   }
 });
 
