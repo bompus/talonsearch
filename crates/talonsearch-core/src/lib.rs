@@ -125,6 +125,9 @@ struct EngineManifest {
     /// own averages apply.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     wal_avgdl: Option<[f32; 3]>,
+    /// See `EngineCore::is_complete`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    complete: Option<String>,
 }
 
 impl EngineManifest {
@@ -335,6 +338,8 @@ pub struct EngineCore {
     /// The manifest on disk is newer than the snapshot in memory, because the step after it failed.
     /// Publishing again would give two different manifests the same generation.
     half_published: AtomicBool,
+    /// What the manifest says. Changes under `write_lock`.
+    complete: Mutex<Option<String>>,
     #[cfg(test)]
     crash_test: Mutex<Option<maintenance::Hook>>,
     me: Weak<Self>,
@@ -373,7 +378,13 @@ impl TalonEngine {
         EngineCore::write_schema(root_dir, &schema)?;
         EngineCore::write_manifest_atomic(
             root_dir,
-            &EngineManifest { generation: 1, segments, next_seg_id, wal_avgdl: None },
+            &EngineManifest {
+                generation: 1,
+                segments,
+                next_seg_id,
+                wal_avgdl: None,
+                complete: None,
+            },
         )?;
         Self::open_with_held_lock(root_dir, Some(writer_flock))
     }
@@ -511,6 +522,7 @@ impl TalonEngine {
                 segments: manifest_segs,
                 next_seg_id,
                 wal_avgdl: None,
+                complete: None,
             },
         )?;
         let eng = Self::open_with_held_lock(root_dir, Some(writer_flock))?;
@@ -563,7 +575,8 @@ impl TalonEngine {
             let s = EngineCore::open_reader_snapshot(root_dir, &schema, &shm)?;
             (s, None, Some(shm))
         };
-        let next_seg_id = EngineCore::read_manifest(root_dir)?.effective_next_seg_id();
+        let manifest = EngineCore::read_manifest(root_dir)?;
+        let next_seg_id = manifest.effective_next_seg_id();
 
         let core = Arc::new_cyclic(|me| EngineCore {
             root_dir: root_dir.to_path_buf(),
@@ -577,6 +590,7 @@ impl TalonEngine {
             shm_reader,
             maintenance: Maintenance::new(next_seg_id),
             half_published: AtomicBool::new(false),
+            complete: Mutex::new(manifest.complete),
             #[cfg(test)]
             crash_test: Mutex::new(None),
             me: Weak::clone(me),
@@ -1048,6 +1062,7 @@ impl EngineCore {
                 segments: next.entries.clone(),
                 next_seg_id: self.maintenance.next_seg_id.load(Ordering::Relaxed),
                 wal_avgdl: Some(wal_avgdl),
+                complete: self.complete.lock().clone(),
             },
         );
         if let Err(e) = written {

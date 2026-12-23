@@ -441,6 +441,8 @@ fn cmd_serve(cfg: &Config) -> io::Result<()> {
             drop(eng); // The server opens it again as an ordinary writable index.
             continue;
         };
+        let db = src.resolved_url().and_then(|u| Database::connect_info(&u));
+        let db = db.map_err(|e| at(idx, &e))?;
         let eng = Arc::new(eng);
         let stale = Arc::new(AtomicBool::new(true));
         managed.push(ManagedIndex {
@@ -448,13 +450,16 @@ fn cmd_serve(cfg: &Config) -> io::Result<()> {
             engine: Arc::clone(&eng),
             stale: Arc::clone(&stale),
         });
-        let item = LiveIndex { name: idx.name.clone(), source: src.clone(), engine: eng, stale };
+        let item = LiveIndex {
+            name: idx.name.clone(),
+            source: src.clone(),
+            engine: eng,
+            rows_id: db.rows_id(src),
+            stale,
+        };
         match (db::group_key(src).map_err(|e| at(idx, &e))?, src.mode()?) {
             (Some(key), _) => live.entry(key).or_default().push(item),
-            (None, Mode::Poll(every)) => {
-                let db = Database::connect_info(&src.resolved_url()?).map_err(|e| at(idx, &e))?;
-                polled.push((item, db, every));
-            }
+            (None, Mode::Poll(every)) => polled.push((item, db, every)),
             (None, Mode::Live) => {}
         }
     }

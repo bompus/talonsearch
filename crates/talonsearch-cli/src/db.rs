@@ -1,6 +1,7 @@
 //! Database access behind the config's `source`: reading rows, listing tables, following changes.
 
 use crate::config::{fail, Mode, Source};
+use serde_json::json;
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fs;
@@ -139,6 +140,17 @@ impl Database {
         }
     }
 
+    /// Names the rows that a login gets from a source. A new password or a failover to another
+    /// address does not change it.
+    pub(crate) fn rows_id(&self, src: &Source) -> String {
+        let (kind, database, user) = match self {
+            Self::Pg(c) => ("pg", Some(&c.database), &c.user),
+            Self::Mysql(c) => ("mysql", c.database.as_ref(), &c.user),
+        };
+        let rows = json!([kind, database, user, src.table, src.query, src.soft_delete]);
+        format!("{:016x}", xxh64(rows.to_string().as_bytes()))
+    }
+
     /// Splits `schema.table`, filling in the connection's default schema.
     fn table_parts(&self, table: &str) -> io::Result<(String, String)> {
         if let Some((s, t)) = table.split_once('.') {
@@ -267,28 +279,36 @@ pub(crate) fn sync_index(
     eng: &TalonEngine,
     allow_empty: bool,
 ) -> io::Result<SyncReport> {
+    let rows = db.rows_id(src);
     // The first fill has nothing to protect, so it writes as it reads. Later ones wait until the
     // whole source has been read, so a failure leaves the last good copy in place.
-    let id = if is_empty(eng) {
+    let id = if !eng.is_complete(&rows) && is_empty(eng) {
         eng.sync_begin(FilterSpec::default())?
     } else {
         eng.sync_begin_held(FilterSpec::default())?
+    };
+    let put = |batch| {
+        // From here on the index may hold rows of two sources, if this one stops halfway.
+        eng.forget_unless_complete(&rows)?;
+        eng.sync_put(&id, batch)
     };
     let run = || {
         let mut batch: Vec<DocInput> = Vec::new();
         db.read_docs(src, eng.mapper(), None, |d| {
             batch.push(d);
             if batch.len() >= SYNC_BATCH {
-                eng.sync_put(&id, std::mem::take(&mut batch))?;
+                put(std::mem::take(&mut batch))?;
             }
             Ok(())
         })?;
-        eng.sync_put(&id, batch)?;
+        put(batch)?;
         eng.sync_commit(&id, allow_empty)
     };
-    run().inspect_err(|_| {
+    let report = run().inspect_err(|_| {
         let _ = eng.sync_abort(&id);
-    })
+    })?;
+    eng.mark_complete(&rows)?;
+    Ok(report)
 }
 
 /// One index kept in step with one table.
@@ -296,6 +316,8 @@ pub(crate) struct LiveIndex {
     pub name: String,
     pub source: Source,
     pub engine: Arc<TalonEngine>,
+    /// `Database::rows_id` of the source.
+    pub rows_id: String,
     /// Set while the index may lag its database.
     pub stale: Arc<AtomicBool>,
 }
@@ -311,43 +333,29 @@ fn table_entry(db: &Database, l: &LiveIndex) -> io::Result<(TableMapping, Arc<Ta
     Ok((m, Arc::clone(&l.engine)))
 }
 
-/// How complete an index is, kept in a file beside it. No file means it was never filled.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Fill {
-    /// A first fill started and did not finish.
-    Partial,
-    /// A later fill started and did not finish. The copy from before it is still there.
-    Again,
-    Whole,
-}
-
+/// This file beside an index has the `rows_id` of its source when the index has all changes up to the
+/// saved position in the database. Otherwise the table must be read before changes are followed.
 fn fill_file(data_dir: &Path, name: &str) -> PathBuf {
     data_dir.join(format!(".{name}.fill"))
 }
 
-fn fill_state(data_dir: &Path, name: &str) -> Option<Fill> {
-    match fs::read_to_string(fill_file(data_dir, name)).ok()?.trim() {
-        "whole" => Some(Fill::Whole),
-        "again" => Some(Fill::Again),
-        _ => Some(Fill::Partial),
-    }
-}
-
 fn needs_fill(data_dir: &Path, l: &LiveIndex) -> bool {
-    is_empty(&l.engine) || fill_state(data_dir, &l.name) != Some(Fill::Whole)
+    // An empty one costs nothing to read again, and may be a copy from before the saved position.
+    is_empty(&l.engine)
+        || !has_copy(l)
+        || !fs::read(fill_file(data_dir, &l.name)).is_ok_and(|state| state == l.rows_id.as_bytes())
 }
 
-/// `true` when the index can answer searches, if perhaps with old results.
-fn has_copy(data_dir: &Path, l: &LiveIndex) -> bool {
-    matches!(fill_state(data_dir, &l.name), Some(Fill::Whole | Fill::Again))
+/// Whether the index can answer searches, if perhaps with old results.
+fn has_copy(l: &LiveIndex) -> bool {
+    l.engine.is_complete(&l.rows_id)
 }
 
 fn fill(db: &Database, l: &LiveIndex, data_dir: &Path) -> io::Result<()> {
     let state = fill_file(data_dir, &l.name);
-    let again = has_copy(data_dir, l);
-    write_atomic_file(&state, if again { b"again" } else { b"partial" })?;
-    // An index that already followed its table also follows it to empty.
-    let r = sync_index(db, &l.source, &l.engine, again)
+    write_atomic_file(&state, b"unfinished")?;
+    // An index that has held its whole table also follows it to empty.
+    let r = sync_index(db, &l.source, &l.engine, has_copy(l))
         .map_err(|e| io::Error::new(e.kind(), format!("index `{}`: {e}", l.name)))?;
     eprintln!(
         "talonsearch: `{}` filled from {}: {} written, {} unchanged, {} deleted",
@@ -357,7 +365,7 @@ fn fill(db: &Database, l: &LiveIndex, data_dir: &Path) -> io::Result<()> {
         r.unchanged,
         r.deleted
     );
-    write_atomic_file(&state, b"whole")
+    write_atomic_file(&state, l.rows_id.as_bytes())
 }
 
 fn is_empty(e: &TalonEngine) -> bool {
@@ -365,8 +373,8 @@ fn is_empty(e: &TalonEngine) -> bool {
 }
 
 /// Follows the database for as long as waiting can fix what goes wrong, answering searches from the
-/// last copy meanwhile. Returns the error when it cannot, or when an index has no copy to answer
-/// from yet.
+/// last copy meanwhile. Returns the error when it cannot, or when an index has never held its whole
+/// table.
 pub(crate) fn keep_following(
     url: &str,
     group: &str,
@@ -398,7 +406,7 @@ pub(crate) fn keep_following(
         } else {
             is_connection_error(&e)
         };
-        if !can_wait || !live.iter().all(|l| has_copy(data_dir, l)) {
+        if !can_wait || !live.iter().all(has_copy) {
             return e;
         }
         if followed {

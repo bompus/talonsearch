@@ -2,7 +2,9 @@
 
 use crate::doc::{DocInput, FilterSpec, QueryKind, SearchRequest, SortBy};
 use crate::mapping::{DocPatch, DocRef};
-use crate::{default_threads, invalid_input, EngineCore, EngineSnapshot, SegmentMeta};
+use crate::{
+    default_threads, invalid_input, EngineCore, EngineManifest, EngineSnapshot, SegmentMeta,
+};
 use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::Serialize;
@@ -343,6 +345,44 @@ impl EngineCore {
             *session = None;
         }
         Ok(report)
+    }
+
+    /// Whether the index has ever held everything that `source` has, a name that the caller gives it.
+    /// The files of the index say so, and with them any copy. A reader knows what was true when it
+    /// opened the index.
+    pub fn is_complete(&self, source: &str) -> bool {
+        self.complete.lock().as_deref() == Some(source)
+    }
+
+    /// Records that the index holds everything that `source` has, once that survives a power loss.
+    pub fn mark_complete(&self, source: &str) -> io::Result<()> {
+        self.sync_wal()?;
+        let _w = self.write_lock.lock();
+        self.ensure_writable()?;
+        if !self.is_complete(source) {
+            self.record_complete(Some(source))?;
+        }
+        Ok(())
+    }
+
+    /// Erases the record of any other source, before `source` changes what the index holds.
+    pub fn forget_unless_complete(&self, source: &str) -> io::Result<()> {
+        let _w = self.write_lock.lock();
+        self.ensure_writable()?;
+        if self.complete.lock().as_deref().is_some_and(|s| s != source) {
+            self.record_complete(None)?;
+        }
+        Ok(())
+    }
+
+    /// The caller holds `write_lock`.
+    fn record_complete(&self, source: Option<&str>) -> io::Result<()> {
+        let complete = source.map(str::to_owned);
+        let manifest =
+            EngineManifest { complete: complete.clone(), ..Self::read_manifest(&self.root_dir)? };
+        Self::write_manifest_atomic(&self.root_dir, &manifest)?;
+        *self.complete.lock() = complete;
+        Ok(())
     }
 
     fn sync_apply(&self, token: &str, allow_empty: bool) -> io::Result<SyncReport> {

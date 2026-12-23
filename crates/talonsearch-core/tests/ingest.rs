@@ -1451,3 +1451,35 @@ fn searches_that_run_together_keep_their_own_counts() {
         }
     });
 }
+
+#[test]
+fn a_complete_index_stays_so_through_merges_and_in_its_files() {
+    let dir = TempDir::new("complete");
+    let open = || TalonEngine::open(&dir.0).unwrap();
+    let doc = |id| DocInput { id, title: "word".into(), ..DocInput::default() };
+    let eng = TalonEngine::create_empty(&dir.0, IndexSchema::default()).unwrap();
+    eng.upsert(vec![doc(1)]).unwrap();
+    eng.compact(1).unwrap();
+    drop(eng);
+    let eng = open();
+    assert!(!eng.is_complete("table"));
+    eng.upsert(vec![doc(2)]).unwrap();
+    eng.mark_complete("table").unwrap();
+    assert!(TalonEngine::open_read_only_live(&dir.0).unwrap().is_complete("table"));
+    drop(eng);
+    let eng = open();
+    assert!(eng.is_complete("table"));
+    eng.upsert(vec![doc(3)]).unwrap();
+    eng.compact(1).unwrap();
+    drop(eng);
+    let eng = open();
+    assert!(eng.is_complete("table"));
+    assert!(!eng.is_complete("another table"));
+    eng.forget_unless_complete("table").unwrap();
+    assert!(eng.is_complete("table"));
+    eng.forget_unless_complete("another table").unwrap();
+    drop(eng);
+    let eng = open();
+    assert!(!eng.is_complete("table"));
+    assert_eq!(eng.sizes().documents, 3);
+}

@@ -328,6 +328,61 @@ function databaseSuite(label: string, start: (dir: string) => Promise<Sql>, stop
         log = "";
         await until(`serve to follow (${log})`, async () => log.includes("following changes"));
       };
+      // What `sync` read can be served while the database is away.
+      const away = { DATABASE_URL: db.url.replace(/:\d+\//, `:${await freePort()}/`) };
+      const alone = spawn(BIN, ["serve"], { cwd: dir, env: { ...process.env, ...away } });
+      try {
+        alone.stderr.on("data", (c) => (log += String(c)));
+        await until("serve to wait", async () => log.includes("answering from the last copy"));
+        await until("a synced row", async () => (await products.search("mug")).total_hits === 1);
+      } finally {
+        const gone = new Promise((done) => alone.once("exit", done));
+        alone.kill();
+        await gone;
+      }
+      // But not the rows of another table than the one the config names now.
+      const moved = (table: string): string =>
+        project(`src-moved-${label}`, {
+          http: "none",
+          http_unix: "s.sock",
+          indexes: { m: { source: { url: "$DATABASE_URL", table } } },
+        });
+      const refuses = (cwd: string, url = away): void => {
+        const r = run(cwd, ["serve"], url);
+        expect([r.code, r.err]).toEqual([1, expect.not.stringContaining("last copy")]);
+      };
+      expect(run(moved("makers"), ["sync"], env).json.indexes[0].written).toBe(1);
+      refuses(moved("notes"));
+      // Nor the rows that another login could read.
+      refuses(moved("makers"), { DATABASE_URL: away.DATABASE_URL.replace("//app", "//intern") });
+      if (pg) {
+        // Nor part of a table, which is what a first read that fails halfway leaves.
+        db.exec(
+          "CREATE VIEW broken AS SELECT g AS id, 'row ' || 1 / (60000 - g) AS title FROM generate_series(1, 70000) g",
+        );
+        const part = project("src-part", {
+          http: "none",
+          http_unix: "s.sock",
+          indexes: { broken: { source: { url: "$DATABASE_URL", table: "broken" } } },
+        });
+        expect(run(part, ["sync"], env).err).toContain("division by zero");
+        expect(run(part, ["search", "broken", "row"]).json.total_hits).toBe(50_000);
+        refuses(part);
+        // The rows that a failed switch has written are not those of the table before it either.
+        db.exec("CREATE TABLE vacant (id int PRIMARY KEY, title text)");
+        const switched = (table: string): string =>
+          project("src-switched", {
+            http: "none",
+            http_unix: "s.sock",
+            indexes: { broken: { source: { url: "$DATABASE_URL", table } } },
+          });
+        expect(run(switched("vacant"), ["sync"], env).code).toBe(0);
+        expect(run(switched("broken"), ["sync"], env).err).toContain("division by zero");
+        refuses(switched("vacant"));
+        db.exec("DROP TABLE vacant");
+        db.exec("DROP VIEW broken");
+      }
+
       await startServe();
 
       db.exec(
@@ -393,19 +448,19 @@ function databaseSuite(label: string, start: (dir: string) => Promise<Sql>, stop
       await until("serve to stop", async () => serve?.exitCode !== null || serve.signalCode);
       db.exec(`INSERT INTO products (id, name) VALUES ('${uuid(5)}', 'Offline Ladle')`);
       db.exec(`DELETE FROM products WHERE id = '${uuid(4)}'`);
-      // The marker says an earlier fill was cut short, so this start must fill again.
-      fs.writeFileSync(path.join(dir, "talonsearch-data", ".products.fill"), "again");
+      // Without this file the changes since are unknown, so this start must fill again.
+      fs.rmSync(path.join(dir, "talonsearch-data", ".products.fill"));
       // A followed table may have been emptied meanwhile, which must not stop the fill.
       db.exec("DELETE FROM notes_big");
-      fs.writeFileSync(path.join(dir, "talonsearch-data", ".notes_big.fill"), "again");
+      fs.rmSync(path.join(dir, "talonsearch-data", ".notes_big.fill"));
       await startServe();
       // The stream repeats the row's insert before its delete.
       await until("the lost row to go", async () => (await found("lived")) === 0);
       await until("offline insert", async () => (await products.getDoc(uuid(5))) !== null);
       await until("offline delete", async () => (await products.getDoc(uuid(4))) === null);
       expect(log).toContain("`products` filled from");
-      expect(fs.readFileSync(path.join(dir, "talonsearch-data", ".products.fill"), "utf8")).toBe(
-        "whole",
+      expect(fs.readFileSync(path.join(dir, "talonsearch-data", ".products.fill"), "utf8")).toMatch(
+        /^[0-9a-f]{16}$/,
       );
 
       if (pg) {
@@ -697,7 +752,7 @@ describe.skipIf(!PG_BIN)("PostgreSQL failover", () => {
         await caughtUp();
         await b.ctl("-m", "fast", "stop");
         a.sql("INSERT INTO t VALUES (3, 'Phantom')");
-        fs.writeFileSync(path.join(one?.dir ?? "", "talonsearch-data", ".t.fill"), "again");
+        fs.rmSync(path.join(one?.dir ?? "", "talonsearch-data", ".t.fill"));
         one?.start();
         await both("the change that will be lost", async (s) => (await s.hits("phantom")) === 1);
         holder.kill("SIGKILL");
