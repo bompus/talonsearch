@@ -121,8 +121,8 @@ function checkFilter(call: string, given: object | undefined): void {
   }
 }
 
-/** The options of a method that opens an index. `names` are those it takes. */
-export function checkOpenOptions(call: string, given: object | undefined, names: string[]): void {
+/** The options of a method that opens or maintains an index. `names` are those it takes. */
+export function checkIndexOptions(call: string, given: object | undefined, names: string[]): void {
   const takes: Names = Object.assign(
     Object.create(null),
     Object.fromEntries(names.map((n) => [n, true])),
@@ -130,6 +130,9 @@ export function checkOpenOptions(call: string, given: object | undefined, names:
   check(call, given, takes, (key) =>
     takes["schema"] && SCHEMA[key] ? `write it as { schema: { ${key}: ... } }` : undefined,
   );
+  if (given && "schema" in given && given.schema) {
+    checkPlain(call, given.schema, "`schema`");
+  }
 }
 
 export function checkSyncOptions(given: object): void {
@@ -143,9 +146,12 @@ export function isPlainObject(value: unknown): value is AnyDoc {
   if (typeof value !== "object" || value === null) {
     return false;
   }
-  const proto: unknown = Object.getPrototypeOf(value);
-  // `Object.prototype` differs between realms, but it is always the end of the chain.
-  return proto === null || Object.getPrototypeOf(proto) === null;
+  const proto = Object.getPrototypeOf(value) as object | null;
+  // `Object.prototype` differs between realms, but it is always the end of the chain and has this.
+  return (
+    proto === null ||
+    (Object.getPrototypeOf(proto) === null && Object.hasOwn(proto, "isPrototypeOf"))
+  );
 }
 
 /** A handler without its `authorize` answers everyone, so one that cannot be called is refused. */

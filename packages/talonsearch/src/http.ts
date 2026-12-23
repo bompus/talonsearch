@@ -1,5 +1,10 @@
 import { assertDocId, syncFilter, takeBatches } from "./batch.ts";
-import { checkClientOptions, checkHttpRequest, checkSearchOptions } from "./options.ts";
+import {
+  checkClientOptions,
+  checkHttpRequest,
+  checkIndexOptions,
+  checkSearchOptions,
+} from "./options.ts";
 import type {
   DocId,
   DocInput,
@@ -456,6 +461,7 @@ export class TalonHttpClient {
     name: string,
     opts?: { schema?: IndexSchema; jsonl_path?: string; threads?: number },
   ): Promise<{ ok: boolean; meta: SegmentMeta }> {
+    checkIndexOptions("createIndex", opts, ["schema", "jsonl_path", "threads"]);
     return this.requestJson("POST", `/indexes/${encodeURIComponent(name)}`, opts ?? {});
   }
 
@@ -562,6 +568,7 @@ export class TalonHttpClient {
     docs: D[],
     opts?: { threads?: number },
   ): Promise<{ ok: boolean; count: number }> {
+    checkIndexOptions("ingestSegment", opts, ["threads"]);
     docs.forEach(assertIdField);
     const qs = opts?.threads
       ? `?mode=segment&threads=${Math.max(1, Math.trunc(opts.threads))}`
@@ -618,6 +625,7 @@ export class TalonHttpClient {
     index: string,
     opts?: { threads?: number },
   ): Promise<{ ok: boolean; meta: SegmentMeta }> {
+    checkIndexOptions("flush", opts, ["threads"]);
     return this.requestJson("POST", `/indexes/${encodeURIComponent(index)}/flush`, opts ?? {});
   }
 
@@ -625,6 +633,7 @@ export class TalonHttpClient {
     index: string,
     opts?: { threads?: number },
   ): Promise<{ ok: boolean; meta: SegmentMeta }> {
+    checkIndexOptions("compact", opts, ["threads"]);
     return this.requestJson("POST", `/indexes/${encodeURIComponent(index)}/compact`, opts ?? {});
   }
 

@@ -2,7 +2,7 @@ import { assertDocId, syncFilter, takeBatches } from "./batch.ts";
 import { readIndexConfig } from "./config.ts";
 import {
   checkHttpRequest,
-  checkOpenOptions,
+  checkIndexOptions,
   checkSearchOptions,
   checkSearchRequest,
 } from "./options.ts";
@@ -614,7 +614,7 @@ export function nativeIndexClass(
       indexDir: string,
       opts?: { schema?: IndexSchema; libPath?: string },
     ): TalonNativeIndex<D, Id> {
-      checkOpenOptions("createEmpty", opts, ["schema", "libPath"]);
+      checkIndexOptions("createEmpty", opts, ["schema", "libPath"]);
       const schemaJson = opts?.schema ? JSON.stringify(opts.schema) : "";
       return TalonNativeIndex.openWith<D, Id>(
         opts?.libPath,
@@ -627,7 +627,7 @@ export function nativeIndexClass(
       indexDir: string,
       opts?: { schema?: IndexSchema; libPath?: string },
     ): TalonNativeIndex<D, Id> {
-      checkOpenOptions("openOrCreate", opts, ["schema", "libPath"]);
+      checkIndexOptions("openOrCreate", opts, ["schema", "libPath"]);
       const schemaJson = opts?.schema ? JSON.stringify(opts.schema) : "";
       return TalonNativeIndex.openWith<D, Id>(
         opts?.libPath,
@@ -640,7 +640,7 @@ export function nativeIndexClass(
       name: string,
       opts?: { config?: string; readOnly?: boolean; libPath?: string },
     ): TalonNativeIndex<D, Id> {
-      checkOpenOptions("fromConfig", opts, ["config", "readOnly", "libPath"]);
+      checkIndexOptions("fromConfig", opts, ["config", "readOnly", "libPath"]);
       const { dir, schema } = readIndexConfig(name, opts?.config);
       const libPath = opts?.libPath;
       return opts?.readOnly
@@ -653,7 +653,7 @@ export function nativeIndexClass(
       indexDir: string,
       opts?: { schema?: IndexSchema; threads?: number; libPath?: string },
     ): TalonNativeIndex<D, Id> {
-      checkOpenOptions("buildAndOpen", opts, ["schema", "threads", "libPath"]);
+      checkIndexOptions("buildAndOpen", opts, ["schema", "threads", "libPath"]);
       const schemaJson = opts?.schema ? JSON.stringify(opts.schema) : "";
       return TalonNativeIndex.openWith<D, Id>(
         opts?.libPath,
@@ -666,7 +666,7 @@ export function nativeIndexClass(
       indexDir: string,
       opts?: { libPath?: string },
     ): TalonNativeIndex<D, Id> {
-      checkOpenOptions("open", opts, ["libPath"]);
+      checkIndexOptions("open", opts, ["libPath"]);
       return TalonNativeIndex.openWith<D, Id>(opts?.libPath, `talon_open(${indexDir})`, (b) =>
         b.open(indexDir),
       );
@@ -676,7 +676,7 @@ export function nativeIndexClass(
       indexDir: string,
       opts?: { libPath?: string },
     ): TalonNativeIndex<D, Id> {
-      checkOpenOptions("openReadOnlyLive", opts, ["libPath"]);
+      checkIndexOptions("openReadOnlyLive", opts, ["libPath"]);
       return TalonNativeIndex.openWith<D, Id>(
         opts?.libPath,
         `talon_open_read_only_live(${indexDir})`,

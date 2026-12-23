@@ -183,7 +183,9 @@ test("objects of a class are refused everywhere, as what they inherit can go unn
   fs.writeFileSync(jsonl, '{"id":1}\n');
   const query = { kind: "match_all" } as const;
   const refused = [];
-  for (const given of [new Right(), new Wrong(), Object.create({ filters: {} }) as object]) {
+  const bare = Object.assign(Object.create(null) as object, { filter: { tenant_id: 7 } });
+  const inheriting = [Object.create({ filters: {} }), Object.create(bare)] as object[];
+  for (const given of [new Right(), new Wrong(), ...inheriting]) {
     refused.push(
       () => index.search("mug", given),
       () => index.searchStructured(given as { query: typeof query }),
@@ -194,6 +196,10 @@ test("objects of a class are refused everywhere, as what they inherit can go unn
       () => client.msearch("docs", [given as { q: string }]),
       () => client.sync("docs", [], given),
       () => new TalonHttpClient(given),
+      () => client.createIndex("docs", given),
+      () => client.flush("docs", given),
+      () => client.compact("docs", given),
+      () => client.ingestSegment("docs", [], given),
       () => TalonNativeIndex.openOrCreate(at, given),
       () => TalonNativeIndex.createEmpty(at, given),
       () => TalonNativeIndex.buildAndOpen(jsonl, at, given),
@@ -203,7 +209,12 @@ test("objects of a class are refused everywhere, as what they inherit can go unn
     );
   }
   const filter = new Tenant() as object;
+  const schema = new Wrong() as object;
   refused.push(
+    () => client.createIndex("docs", { schema }),
+    () => TalonNativeIndex.openOrCreate(at, { schema }),
+    () => TalonNativeIndex.createEmpty(at, { schema }),
+    () => TalonNativeIndex.buildAndOpen(jsonl, at, { schema }),
     () => index.search("mug", { filter }),
     () => index.searchStructured({ query, filter }),
     () => index.msearch([{ q: "mug", filter }]),
