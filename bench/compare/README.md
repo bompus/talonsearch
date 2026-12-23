@@ -37,4 +37,4 @@ bun bench/compare/aggregate.ts results                    # medians, spread and 
 - Compare the match counts that `aggregate.ts` prints before the times. Engines that count every match should agree.
 - `aggregate.ts results --write` replaces the figures of the page. It needs all three sizes. Then run `bun run bench:charts`.
 - `DOCS=1000000 bun bench/compare/sqlite-ranked.ts out.json` times SQLite's part-of-a-word search with ranking and counting.
-- PGroonga misses matches at 10 million documents when `work_mem` is too small, so that size uses 256 MB.
+- PGroonga misses matches at 10 million documents when `work_mem` is too small, so PostgreSQL gets 256 MB.
