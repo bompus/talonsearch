@@ -73,11 +73,12 @@ export async function runTypesenseArm(
   const saved = path.join(runDir, "build.json");
   if (phase === "build") {
     fs.rmSync(runDir, { recursive: true, force: true });
-  } else if (phase === "search") {
-    whenDone(() => fs.rmSync(runDir, { recursive: true, force: true }));
   }
   fs.mkdirSync(path.join(runDir, "data"), { recursive: true });
   await requireFreePort(port);
+  if (phase === "search") {
+    whenDone(() => fs.rmSync(runDir, { recursive: true, force: true }));
+  }
 
   const start = () =>
     startServer(

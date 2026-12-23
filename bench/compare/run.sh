@@ -36,7 +36,9 @@ for ((round = 1; round <= $3; round++)); do
     for engine in $engines; do
       file=$out/$engine-$docs-r$round.json
       [ -e "$file" ] && continue
-      if one "$engine" "$round" "$file" >"${file%.json}.log" 2>&1 && [ -e "$file" ]; then
+      # Under its own name only when it is whole.
+      part=${file%.json}.part.json
+      if one "$engine" "$round" "$part" >"${file%.json}.log" 2>&1 && mv "$part" "$file"; then
         echo "$engine, $docs documents, round $round: done"
       else
         echo "$engine, $docs documents, round $round: FAILED, see ${file%.json}.log" >&2

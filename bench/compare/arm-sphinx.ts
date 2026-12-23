@@ -39,7 +39,7 @@ export async function runSphinxArm(round: number, outFile: string): Promise<ArmR
     confPath,
     `source docs_src {
   type = tsvpipe
-  tsvpipe_command = cat ${sphinxTsv}
+  tsvpipe_command = cat '${sphinxTsv}'
 }
 
 index docs {

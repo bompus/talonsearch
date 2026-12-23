@@ -10,14 +10,22 @@ const med = (x: number[]) => {
   return s.length % 2 ? s[m]! : (s[m - 1]! + s[m]!) / 2;
 };
 const round = (v: number, d: number) => Number(v.toFixed(d));
+/** The sizes, and the runs of each that docs/benchmarks.md states. */
+const RUNS = new Map([
+  [200_000, 3],
+  [1_000_000, 3],
+  [10_000_000, 2],
+]);
 const rs = fs
   .readdirSync(dir)
-  .filter((f) => f.endsWith(".json"))
+  // As run.sh names them, so that a round counts once and a file that was set aside does not.
+  .filter((f) => /^[a-z0-9_]+-\d+-r\d+\.json$/.test(f))
   .map((f) => ({
     // For a file without a date, the day it was written.
     date: localDate(fs.statSync(`${dir}/${f}`).mtime),
     ...JSON.parse(fs.readFileSync(`${dir}/${f}`, "utf8")),
-  }));
+  }))
+  .filter((r) => RUNS.has(r.docCount));
 const Q = [
   "Q1_common",
   "Q2_stem",
@@ -31,12 +39,6 @@ const Q = [
   "Q10_freshness",
 ];
 const ids: Record<string, string> = { talonsearch_server: "talonsearch_daemon" };
-/** The sizes, and the runs of each that docs/benchmarks.md states. */
-const RUNS = new Map([
-  [200_000, 3],
-  [1_000_000, 3],
-  [10_000_000, 2],
-]);
 const ALL = [...RUNS.keys()];
 const sizes = ALL.filter((docs) => rs.some((r) => r.docCount === docs)).map((docs) => ({
   docs,
