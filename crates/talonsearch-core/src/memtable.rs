@@ -459,6 +459,11 @@ impl L0Memtable {
         self.inner.read().docs.get(slot as usize).map(|d| d.doc.clone())
     }
 
+    /// The caller's string ID of the document in a slot.
+    pub fn key_at(&self, slot: u32) -> Option<String> {
+        self.inner.read().docs.get(slot as usize).map(|d| d.doc.key.clone())
+    }
+
     pub fn live_ids(&self) -> Vec<u64> {
         self.inner.read().docs.iter().filter(|d| d.live).map(|d| d.doc.id).collect()
     }

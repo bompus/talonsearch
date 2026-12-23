@@ -1291,44 +1291,22 @@ impl EngineCore {
     pub fn search(&self, req: &SearchRequest) -> SearchResponse {
         self.maybe_refresh_reader();
         let s = self.snap.load();
-        let mut resp = execute_search_multi(&s.segments, &s.tombstones, &s.l0, &self.schema, req);
-        self.fill_keys(&s, &mut resp);
-        resp
-    }
-
-    /// Adds the caller's string ID to each hit on `id_type: "string"` indexes.
-    fn fill_keys(&self, s: &EngineSnapshot, resp: &mut SearchResponse) {
-        if !self.mapper.has_string_ids() {
-            return;
-        }
-        let started = resp.profile.is_some().then(std::time::Instant::now);
-        resp.hits.retain_mut(|h| {
-            h.key = match &h.doc {
-                Some(d) => Some(d.key.clone()),
-                None => Self::get_doc_in_snap(s, h.id).map(|d| d.key),
-            };
-            h.key.is_some()
-        });
-        if let (Some(p), Some(t)) = (&mut resp.profile, started) {
-            let ms = t.elapsed().as_secs_f64() * 1e3;
-            p.finish_ms += ms;
-            p.total_ms += ms;
-        }
+        let keys = self.mapper.has_string_ids();
+        execute_search_multi(&s.segments, &s.tombstones, &s.l0, &self.schema, req, keys)
     }
 
     /// Search without clamping `limit`/`offset` to HTTP/API DoS caps (used by SQLite cursor scans).
     pub fn search_unclamped(&self, req: &SearchRequest) -> SearchResponse {
         self.maybe_refresh_reader();
         let s = self.snap.load();
-        let mut resp = crate::query::execute_search_multi_unclamped(
+        crate::query::execute_search_multi_unclamped(
             &s.segments,
             &s.tombstones,
             &s.l0,
             &self.schema,
             req,
-        );
-        self.fill_keys(&s, &mut resp);
-        resp
+            self.mapper.has_string_ids(),
+        )
     }
 
     pub fn search_parsed(&self, query_str: &str, limit: usize) -> SearchResponse {

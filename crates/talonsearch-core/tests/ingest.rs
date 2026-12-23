@@ -122,6 +122,59 @@ fn mug_out() -> Value {
 }
 
 #[test]
+fn string_ids_belong_to_their_hits_wherever_documents_are() {
+    let dir = TempDir::new("hit_keys");
+    let eng = TalonEngine::open_or_create(&dir.0, products()).unwrap();
+    let row = |i: u32, version: u32| json!({"sku_id": format!("sku-{i}"), "name": format!("Mug v{version} n{i}"), "summary": format!("text {i}")});
+    // Two segments and memory. Each part replaces a third of the one before.
+    for part in 0..3u32 {
+        let rows: Vec<Value> = (part * 60..part * 60 + 90).map(|i| row(i, part)).collect();
+        upsert(&eng, &json!(rows)).unwrap();
+        if part < 2 {
+            eng.flush_l0(1).unwrap();
+        }
+    }
+    eng.delete_live(eng.mapper().parse_id_text("sku-5").unwrap()).unwrap();
+    for sort_by in ["relevance", "id_desc"] {
+        for extra in [
+            json!({}),
+            json!({"highlight_body": true}),
+            json!({"include_docs": true}),
+            json!({"explain": true}),
+        ] {
+            let mut seen = std::collections::BTreeSet::new();
+            for offset in [0, 100, 200] {
+                let mut req = json!({"q": "mug", "limit": 100, "offset": offset, "sort_by": sort_by, "need_exact_total": true});
+                req.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+                let r = search(&eng, req).unwrap();
+                assert_eq!(r["total_hits"], 209);
+                for h in r["hits"].as_array().unwrap() {
+                    let id = h["id"].as_str().unwrap();
+                    assert!(seen.insert(id.to_owned()), "{id} twice");
+                    if let Some(d) = h.get("doc").filter(|d| !d.is_null()) {
+                        assert_eq!(d["sku_id"], id);
+                    }
+                }
+            }
+            assert_eq!(seen.len(), 209);
+            assert!(!seen.contains("sku-5"));
+        }
+    }
+    let each_finds_its_own = || {
+        for i in [0, 59, 60, 89, 90, 149, 150, 209] {
+            let r = search(&eng, json!({"q": format!("n{i}")})).unwrap();
+            assert_eq!(r["hits"][0]["id"], format!("sku-{i}"));
+            assert_eq!(r["hits"].as_array().unwrap().len(), 1);
+        }
+    };
+    each_finds_its_own();
+    eng.flush_l0(1).unwrap();
+    eng.compact(1).unwrap();
+    assert_eq!(eng.segment_count(), 1);
+    each_finds_its_own();
+}
+
+#[test]
 fn update_changes_only_the_fields_sent() {
     let dir = TempDir::new("update");
     let eng = TalonEngine::open_or_create(&dir.0, products()).unwrap();

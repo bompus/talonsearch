@@ -2621,6 +2621,24 @@ fn borrow_body_from_raw(raw: &[u8], target_idx: usize) -> Option<&str> {
     None
 }
 
+/// One document's string ID inside a decompressed block, empty when the block has none.
+fn key_from_raw(raw: &[u8], target_idx: usize) -> Option<String> {
+    if raw.len() < 5 || (raw[0] & 0x80) == 0 {
+        return None;
+    }
+    let count = (raw[0] & 0x7f) as usize;
+    if target_idx >= count {
+        return None;
+    }
+    let mut c = u32::from_le_bytes(raw[1..5].try_into().ok()?) as usize;
+    read_str_col_bytes_at(raw, &mut c, count, target_idx)?; // body
+    if c == raw.len() {
+        return Some(String::new());
+    }
+    let key = read_str_col_bytes_at(raw, &mut c, count, target_idx)?;
+    Some(String::from_utf8_lossy(key).into_owned())
+}
+
 fn read_varint_col_at(raw: &[u8], c: &mut usize, count: usize, target_idx: usize) -> Option<u32> {
     let mut chosen = 0u32;
     for i in 0..count {
@@ -3331,6 +3349,13 @@ impl MmapSegment {
         let slot = doc_idx % bs;
         let ext_id = self.external_id(internal_doc);
         self.with_docstore_block_raw(block_idx, |raw| decode_single_doc_from_raw(raw, slot, ext_id))
+    }
+
+    /// The caller's string ID of a document, without reading the rest of it.
+    pub fn key_by_internal_id(&self, internal_doc: u32) -> Option<String> {
+        let bs = self.docstore_block_size();
+        let doc_idx = internal_doc as usize;
+        self.with_docstore_block_raw(doc_idx / bs, |raw| key_from_raw(raw, doc_idx % bs))
     }
 
     fn with_docstore_block_raw<R>(

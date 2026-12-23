@@ -289,8 +289,9 @@ pub fn execute_search_multi(
     l0: &L0Memtable,
     schema: &IndexSchema,
     req: &SearchRequest,
+    keys: bool,
 ) -> SearchResponse {
-    execute_search_multi_inner(segments, tombstones, l0, schema, req, false)
+    execute_search_multi_inner(segments, tombstones, l0, schema, req, keys, false)
 }
 
 /// Like `execute_search_multi`, without clamping `limit`/`offset` to `MAX_SEARCH_LIMIT`/
@@ -301,8 +302,9 @@ pub fn execute_search_multi_unclamped(
     l0: &L0Memtable,
     schema: &IndexSchema,
     req: &SearchRequest,
+    keys: bool,
 ) -> SearchResponse {
-    execute_search_multi_inner(segments, tombstones, l0, schema, req, true)
+    execute_search_multi_inner(segments, tombstones, l0, schema, req, keys, true)
 }
 
 fn execute_search_multi_inner(
@@ -311,6 +313,7 @@ fn execute_search_multi_inner(
     l0: &L0Memtable,
     schema: &IndexSchema,
     req: &SearchRequest,
+    keys: bool,
     unclamped: bool,
 ) -> SearchResponse {
     let recorder = req.profile.then(Recorder::new);
@@ -327,9 +330,10 @@ fn execute_search_multi_inner(
     let custom_sort = req.sort_by != SortBy::Relevance;
 
     // Zero-allocation fast path for the hottest query shape: 1 segment, empty L0, 1 term, no
-    // synonyms/highlights/docs/offset/exclusions/field_weights/custom-sort/explain/profile (Q1/Q2/Q6/Q7).
+    // synonyms/highlights/docs/string IDs/offset/exclusions/field_weights/custom-sort/explain/profile (Q1/Q2/Q6/Q7).
     if single_clean
         && !req.include_docs
+        && !keys
         && offset == 0
         && schema.synonyms.is_empty()
         && req.exclude_terms.is_empty()
@@ -1030,7 +1034,7 @@ fn execute_search_multi_inner(
 
     // Deferred post-merge highlighting, doc hydration & explanation: touches ONLY the final
     // `<= limit` hits using cache-sorted serial decode to maximize per-thread Zstd block reuse.
-    if (want_highlight || req.include_docs || req.explain) && !page.is_empty() {
+    if (want_highlight || req.include_docs || req.explain || keys) && !page.is_empty() {
         let explain_idfs: Vec<(String, f32)> = if req.explain && !highlight_stems.is_empty() {
             let (idfs, _, _) =
                 lookup_terms_across_segments(segments, l0, total_corpus_docs, &highlight_stems);
@@ -1140,7 +1144,7 @@ fn execute_search_multi_inner(
             };
 
         let mut order: Vec<usize> = match req.only_doc {
-            Some(id) if !want_highlight && !req.explain => {
+            Some(id) if !want_highlight && !req.explain && !keys => {
                 page.iter().position(|h| h.ext_id == id).into_iter().collect()
             }
             _ => (0..page.len()).collect(),
@@ -1148,9 +1152,20 @@ fn execute_search_multi_inner(
         order.sort_unstable_by_key(|&i| (page[i].seg_idx, page[i].internal_doc));
         for i in order {
             let (sn, doc_out, exp) = hydrate_one(&page[i]);
+            if keys {
+                let InternalHit { seg_idx, internal_doc, .. } = page[i];
+                hits[i].key = match &doc_out {
+                    Some(d) => Some(d.key.clone()),
+                    None if seg_idx == usize::MAX => l0.key_at(internal_doc),
+                    None => segments[seg_idx].key_by_internal_id(internal_doc),
+                };
+            }
             hits[i].snippet = sn;
             hits[i].doc = doc_out;
             hits[i].explanation = exp;
+        }
+        if keys {
+            hits.retain(|h| h.key.is_some());
         }
     }
 
