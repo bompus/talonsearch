@@ -103,6 +103,13 @@ function check(
   }
 }
 
+/** For options whose absence opens more: a misspelled member of a class would go unnoticed. */
+function checkPlain(call: string, given: unknown, example: string): void {
+  if (!isPlainObject(given)) {
+    throw new TypeError(`${call}: the options must be a plain object, such as ${example}`);
+  }
+}
+
 /** The options of a method that opens an index. `names` are those it takes. */
 export function checkOpenOptions(call: string, given: object | undefined, names: string[]): void {
   const takes: Names = Object.assign(
@@ -115,6 +122,7 @@ export function checkOpenOptions(call: string, given: object | undefined, names:
 }
 
 export function checkSyncOptions(given: object): void {
+  checkPlain("sync", given, "{ filter }");
   check("sync", given, SYNC, inFilter);
 }
 
@@ -131,11 +139,7 @@ export function isPlainObject(value: unknown): value is AnyDoc {
 
 /** A handler without its `authorize` answers everyone, so one that cannot be called is refused. */
 export function checkHandlerOptions(given: TalonHandlerOptions): void {
-  if (!isPlainObject(given)) {
-    throw new TypeError(
-      "createTalonHandler: the options must be a plain object, such as { authorize }; a misspelled method of a class would go unnoticed",
-    );
-  }
+  checkPlain("createTalonHandler", given, "{ authorize }");
   check("createTalonHandler", given, HANDLER);
   if ("authorize" in given && typeof given.authorize !== "function") {
     throw new TypeError(

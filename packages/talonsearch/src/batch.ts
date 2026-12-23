@@ -1,4 +1,4 @@
-import { checkSyncOptions } from "./options.ts";
+import { checkSyncOptions, isPlainObject } from "./options.ts";
 import type { DocId, SyncOptions } from "./types.ts";
 
 const MAX_BATCH_DOCS = 20_000;
@@ -30,17 +30,23 @@ export function takeBatches(): {
   };
 }
 
-/** `true` when a filter value, or anything inside it, was left without a value. */
+/**
+ * `true` when a filter value, or anything inside it, has no value once it is JSON: that drops
+ * undefined, functions and symbols, and writes null for NaN and the infinities.
+ */
 export function lacksValue(v: unknown): boolean {
-  // JSON writes null for NaN and the infinities.
-  if (v === undefined || v === null || (typeof v === "number" && !Number.isFinite(v))) {
-    return true;
-  }
-  if (typeof v !== "object") {
+  // JSON refuses a bigint by itself.
+  if (typeof v === "string" || typeof v === "boolean" || typeof v === "bigint") {
     return false;
   }
-  const inner = Object.values(v);
-  return (inner.length === 0 && !Array.isArray(v)) || inner.some(lacksValue);
+  if (typeof v === "number") {
+    return !Number.isFinite(v);
+  }
+  if (Array.isArray(v)) {
+    return v.some(lacksValue);
+  }
+  const inner = isPlainObject(v) ? Object.values(v) : [];
+  return inner.length === 0 || inner.some(lacksValue);
 }
 
 /**

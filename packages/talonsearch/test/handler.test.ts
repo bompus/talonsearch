@@ -231,8 +231,9 @@ describe("talonsearch/handler (Fetch + Node adapters)", () => {
       ...[undefined, null, false, true, 0, 7, "", "7", [], [7]],
       ...[new Map([["tenant_id", 7]]), new OtherResponse(), () => ({ tenant_id: 7 })],
       ...[{ filter: null }, { filter: [] }, { filter: true }, { filter: new Map() }],
-      // JSON would write these as null, which is no filter at all.
+      // JSON would drop these or write null, which is no filter at all.
       ...[{ tenant_id: NaN }, { tenant_ids: [Infinity] }, { filter: { tenant_id: NaN } }],
+      ...[{ tenant_id: () => 7 }, { tenant_id: Symbol("7") }],
     ]) {
       expect([decision, await search(decision)]).toEqual([
         decision,

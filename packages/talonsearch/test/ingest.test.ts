@@ -223,13 +223,18 @@ describe("mapped documents, update and sync", () => {
     ]) {
       await expect(http.sync("acl", [{ id: 1, title: "x" }], opts)).rejects.toThrow("filter");
     }
-    // An inherited getter counts as a filter too.
+    // In a class, a misspelled getter would go unnoticed and delete every tenant's documents.
     class Scoped {
-      get filter() {
+      allowEmpty = false;
+      get filters() {
         return { tenant_id: 7 };
       }
     }
-    expect(syncFilter(new Scoped())).toEqual({ tenant_id: 7 });
+    expect(() => syncFilter(new Scoped())).toThrow("the options must be a plain object");
+    for (const tenant_id of [NaN, Infinity, () => 7, Symbol("7"), new Map(), new Date()]) {
+      const opts = { filter: { tenant_id } } as object;
+      expect(() => syncFilter(opts)).toThrow("has no value");
+    }
   });
 
   test("an ID called `get` and text year bounds work over HTTP", async () => {
