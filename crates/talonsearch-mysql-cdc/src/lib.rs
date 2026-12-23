@@ -37,8 +37,9 @@ struct ResolvedTable {
 
 /// How the error starts when a change does not fit the columns that the server had at the start.
 pub const SCHEMA_DRIFT: &str = "schema drift detected on";
-/// A copy into an index that is kept would leave rows in it that were deleted in the meantime.
-const AFTER_DRIFT: &str = "restart CDC after ALTER TABLE; if this comes back, delete the checkpoint and the indexes it is for, and copy the tables again with --backfill";
+/// A restart alone would keep what was indexed from the columns before the change, and a copy into an
+/// index that is kept would leave rows in it that were deleted in the meantime.
+const AFTER_DRIFT: &str = "to go on with talonsearch-mysql-cdc, delete the checkpoint and the indexes it is for, and copy the tables again with --backfill";
 
 /// JSON kind of a MySQL column type byte.
 pub(crate) const fn mysql_kind(type_byte: u8) -> ColumnKind {
