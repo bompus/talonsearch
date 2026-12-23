@@ -1,0 +1,118 @@
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { TalonHttpClient } from "../src/http.ts";
+import { TalonNativeIndex } from "../src/native.ts";
+import type { QueryKind, SimpleSearchOptions } from "../src/types.ts";
+
+let dir = "";
+let index: TalonNativeIndex;
+
+beforeAll(() => {
+  dir = fs.mkdtempSync(path.join(os.tmpdir(), "talon_options_"));
+  index = TalonNativeIndex.openOrCreate(path.join(dir, "docs"));
+  index.upsert([
+    { id: 1, title: "Backpack", body: "A waterproof backpack", category: "outdoor", tenant_id: 7 },
+    { id: 2, title: "Mug", body: "An enamel mug", category: "cups", tenant_id: 8 },
+  ]);
+});
+
+afterAll(() => {
+  index.close();
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+describe("options in the wrong place or misspelled", () => {
+  test("stop an index from being created, and name the right place", () => {
+    const at = path.join(dir, "new");
+    const jsonl = path.join(dir, "docs.jsonl");
+    fs.writeFileSync(jsonl, `{"id":1,"title":"Mug","price":9}\n`);
+    const stored = { stored: ["price"] } as object;
+    const place = "unknown option `stored`; write it as { schema: { stored: ... } }";
+    expect(() => TalonNativeIndex.openOrCreate(at, stored)).toThrow(`openOrCreate: ${place}`);
+    expect(() => TalonNativeIndex.createEmpty(at, stored)).toThrow(`createEmpty: ${place}`);
+    expect(() => TalonNativeIndex.buildAndOpen(jsonl, at, stored)).toThrow(place);
+    expect(() => TalonNativeIndex.openOrCreate(at, { shema: {} } as object)).toThrow(
+      "did you mean `schema`?",
+    );
+    expect(() => TalonNativeIndex.open(at, { schema: {} } as object)).toThrow(
+      "unknown option `schema`; the options are libPath",
+    );
+    // As a writer it would take the lock of the server it should read beside.
+    expect(() => TalonNativeIndex.fromConfig("docs", { read_only: true } as object)).toThrow(
+      "did you mean `readOnly`?",
+    );
+    expect(fs.existsSync(at)).toBe(false);
+  });
+
+  test("stop a search, on the binary path and on the JSON path", () => {
+    const search = (opts: SimpleSearchOptions) => () => index.search("backpack", opts);
+    for (const [wrong, right] of [
+      ["facets", "need_facets"],
+      ["need_facet", "need_facets"],
+      ["needFacets", "need_facets"],
+      ["exact_total", "need_exact_total"],
+      ["proximity", "enable_proximity_boost"],
+      ["highlight", "highlight_body"],
+      ["includeDocs", "include_docs"],
+      ["filters", "filter"],
+      ["sort", "sort_by"],
+      ["limt", "limit"],
+    ] as const) {
+      const message = `search: unknown option \`${wrong}\`; did you mean \`${right}\`?`;
+      expect(search({ [wrong]: true })).toThrow(message);
+      expect(search({ highlight_body: true, [wrong]: true })).toThrow(message);
+    }
+    expect(search({ tenant_id: 7 } as object)).toThrow(
+      "write it as { filter: { tenant_id: ... } }",
+    );
+    expect(search({ toString: 1 } as object)).toThrow(
+      "the options are highlight_body, limit, offset",
+    );
+    expect(() => index.msearch([{ q: "mug", facets: true } as { q: string }])).toThrow(
+      "did you mean `need_facets`?",
+    );
+    expect(index.search("backpack", { limit: 1, need_facets: true }).facets?.categories).toEqual([
+      ["outdoor", 1],
+    ]);
+  });
+
+  test("stop a sync before it can delete anything", async () => {
+    const filters = { filters: { tenant_id: 7 } } as object;
+    expect(() => index.sync([{ id: 1 }], filters)).toThrow("did you mean `filter`?");
+    expect(() => index.sync([], { allow_empty: true } as object)).toThrow(
+      "did you mean `allowEmpty`?",
+    );
+    expect(() => index.sync([{ id: 1 }], { tenant_id: 7 } as object)).toThrow(
+      "write it as { filter: { tenant_id: ... } }",
+    );
+    expect(index.getDoc(2)?.title).toBe("Mug");
+
+    let requests = 0;
+    const client = new TalonHttpClient({
+      fetch: (() => {
+        requests++;
+        return Promise.reject(new Error("no request should be made"));
+      }) as unknown as typeof fetch,
+    });
+    await expect(client.sync("docs", [{ id: 1 }], filters)).rejects.toThrow(
+      "did you mean `filter`?",
+    );
+    expect(requests).toBe(0);
+  });
+});
+
+test("a structured search for part of a word returns snippets", () => {
+  const queries: QueryKind[] = [
+    { kind: "infix", needle: "ackpac", highlight_body: true },
+    { kind: "infix_terms", needles: ["ackpac"], highlight_body: true },
+  ];
+  for (const query of queries) {
+    expect(index.searchStructured({ query }).hits[0]?.snippet).toContain("<mark>backpack</mark>");
+  }
+  const query = { kind: "infix", needle: "ackpac" } as const;
+  expect(() =>
+    index.searchStructured({ query, highlight_body: true } as { query: typeof query }),
+  ).toThrow("write it inside `query`");
+});

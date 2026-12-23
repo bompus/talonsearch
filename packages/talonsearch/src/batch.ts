@@ -1,3 +1,4 @@
+import { checkSyncOptions } from "./options.ts";
 import type { DocId, SyncOptions } from "./types.ts";
 
 const MAX_BATCH_DOCS = 20_000;
@@ -46,6 +47,7 @@ export function lacksValue(v: unknown): boolean {
  * every tenant and delete their documents.
  */
 export function syncFilter(opts: SyncOptions): object {
+  checkSyncOptions(opts);
   if (!("filter" in opts)) {
     return {};
   }

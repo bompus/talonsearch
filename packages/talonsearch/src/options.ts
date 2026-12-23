@@ -1,0 +1,141 @@
+import type {
+  FilterSpec,
+  IndexSchema,
+  SearchRequest,
+  SimpleSearchOptions,
+  SyncOptions,
+} from "./types.ts";
+
+type Names = Record<string, true | undefined>;
+
+/** The option names of `T`, which the compiler keeps complete. No prototype, so `toString` is not one. */
+function namesOf<T>(names: Record<keyof T, true>): Names {
+  return Object.assign(Object.create(null), names) as Names;
+}
+
+const SCHEMA = namesOf<IndexSchema>({
+  stemmer: true,
+  min_infix_len: true,
+  weight_title: true,
+  weight_code: true,
+  weight_body: true,
+  docstore_block_size: true,
+  synonyms: true,
+  fields: true,
+  stored: true,
+  id_type: true,
+  unknown_fields: true,
+});
+const FILTER = namesOf<FilterSpec>({
+  tenant_id: true,
+  tenant_ids: true,
+  status: true,
+  statuses: true,
+  exclude_statuses: true,
+  category: true,
+  categories: true,
+  exclude_categories: true,
+  year_min: true,
+  year_max: true,
+});
+const SYNC = namesOf<SyncOptions>({ filter: true, allowEmpty: true });
+const SHARED = {
+  limit: true,
+  offset: true,
+  filter: true,
+  exclude_terms: true,
+  field_weights: true,
+  sort_by: true,
+  need_exact_total: true,
+  need_facets: true,
+  enable_proximity_boost: true,
+  include_docs: true,
+  highlight_pre: true,
+  highlight_post: true,
+  snippet_chars: true,
+  explain: true,
+  profile: true,
+} as const;
+const SEARCH = namesOf<SimpleSearchOptions>({ highlight_body: true, ...SHARED });
+const STRUCTURED = namesOf<SearchRequest>({ query: true, ...SHARED });
+
+/** Refuses an option that `names` does not have. */
+function check(
+  call: string,
+  given: object | undefined,
+  names: Names,
+  elsewhere?: (key: string) => string | undefined,
+): void {
+  for (const key in given) {
+    if (names[key] === undefined) {
+      const place = elsewhere?.(key);
+      const known = Object.keys(names);
+      const near = closest(key, known);
+      const hint =
+        place ?? (near ? `did you mean \`${near}\`?` : `the options are ${known.join(", ")}`);
+      throw new TypeError(`${call}: unknown option \`${key}\`; ${hint}`);
+    }
+  }
+}
+
+/** The options of a method that opens an index. `names` are those it takes. */
+export function checkOpenOptions(call: string, given: object | undefined, names: string[]): void {
+  const takes: Names = Object.assign(
+    Object.create(null),
+    Object.fromEntries(names.map((n) => [n, true])),
+  );
+  check(call, given, takes, (key) =>
+    takes["schema"] && SCHEMA[key] ? `write it as { schema: { ${key}: ... } }` : undefined,
+  );
+}
+
+export function checkSyncOptions(given: object): void {
+  check("sync", given, SYNC, inFilter);
+}
+
+export function checkSearchOptions(given: object): void {
+  check("search", given, SEARCH, inFilter);
+}
+
+export function checkSearchRequest(given: object): void {
+  check("searchStructured", given, STRUCTURED, (key) =>
+    key === "highlight_body"
+      ? "write it inside `query`, as { query: { kind: ..., highlight_body: true } }"
+      : inFilter(key),
+  );
+}
+
+function inFilter(key: string): string | undefined {
+  return FILTER[key] ? `write it as { filter: { ${key}: ... } }` : undefined;
+}
+
+/** The known name that contains `key`, is contained in it, or is at most two letters away. */
+function closest(key: string, known: string[]): string | undefined {
+  const plain = (s: string): string => s.replace(/[_-]/g, "").toLowerCase();
+  const k = plain(key);
+  let best: string | undefined;
+  let bestDistance = 3;
+  for (const name of known) {
+    const n = plain(name);
+    const part = Math.min(k.length, n.length) >= 4 && (n.includes(k) || k.includes(n));
+    const distance = n === k ? 0 : part ? 1 : editDistance(k, n);
+    if (distance < bestDistance && distance < k.length) {
+      best = name;
+      bestDistance = distance;
+    }
+  }
+  return best;
+}
+
+function editDistance(a: string, b: string): number {
+  let row = Array.from({ length: b.length + 1 }, (_, i) => i);
+  for (let i = 1; i <= a.length; i++) {
+    const next = [i];
+    for (let j = 1; j <= b.length; j++) {
+      const swap = (row[j - 1] ?? 0) + (a[i - 1] === b[j - 1] ? 0 : 1);
+      next.push(Math.min(swap, (row[j] ?? 0) + 1, (next[j - 1] ?? 0) + 1));
+    }
+    row = next;
+  }
+  return row[b.length] ?? 0;
+}

@@ -161,8 +161,14 @@ export type QueryKind =
       highlight_body?: boolean;
     }
   | { kind: "prefix"; prefix: string; field_mask?: FieldMask; highlight_body?: boolean }
-  | { kind: "infix"; needle: string; field_mask?: FieldMask }
-  | { kind: "infix_terms"; needles: string[]; require_all?: boolean; field_mask?: FieldMask }
+  | { kind: "infix"; needle: string; field_mask?: FieldMask; highlight_body?: boolean }
+  | {
+      kind: "infix_terms";
+      needles: string[];
+      require_all?: boolean;
+      field_mask?: FieldMask;
+      highlight_body?: boolean;
+    }
   | { kind: "fuzzy"; term: string; max_dist?: number; field_mask?: FieldMask }
   | { kind: "match_all" };
 

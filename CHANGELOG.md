@@ -48,6 +48,7 @@ All notable changes to TalonSearch are documented in this file.
 - `stats` gives `documents`, the number of documents that a search can find, on disk and in memory. `meta.doc_count` leaves out those in memory, so a new index looked empty.
 - `POST` searches take the short option names of `GET` too: `exact_total`, `facets` and `proximity`. For a misspelled option, the server names the right one.
 - Searches on an index with text IDs (`"id_type": "string"`) are faster, with the same results. For 20 results, 200,000 documents take 0.0136 ms instead of 0.0178, and 10,000,000 take 0.130 ms instead of 0.199; for 100 results on the larger one, half the time. Searches that return whole documents take as long as before.
+- The in-process TypeScript client refuses unknown options and names the right one: `openOrCreate(dir, { stored })` says to write `{ schema: { stored } }` before anything is created, and `search(q, { facets: true })` suggests `need_facets`. Both were ignored. `sync` does the same in process and over HTTP, where `filters` in place of `filter` made it cover the whole index.
 - `min_infix_len` has no effect any more and is still accepted. Substring searches need nothing stored for them.
 - Writing documents is faster. In process, one small document takes 0.003 ms instead of 0.021, and one of 660 bytes 0.010 ms instead of 0.024. Sending the server 100,000 documents, 1,000 at a time, takes 0.57 s instead of 0.74. Highlighted snippets are 1.2 times as fast.
 - `total_hits` without `need_exact_total` can now be lower than the full count for searches in one field, searches with field weights and exclusions, as it already was for plain words.
@@ -56,6 +57,8 @@ All notable changes to TalonSearch are documented in this file.
 ### Fixed
 
 - **After an `ALTER TABLE` on MySQL or MariaDB, another column's text could be indexed without an error,** when a column was dropped and another added. `serve` now reads the tables again when a change no longer fits the columns it knows, where it stopped if only their number had changed; `talonsearch-mysql-cdc` stops. Not every such change can be noticed: the guide says what to do when you replace, rename or move an indexed column.
+- `talonsearch/native` type-checks in a project without the types of Node.js or Bun.
+- The TypeScript types accept `highlight_body` in structured `infix` and `infix_terms` queries, which already returned snippets.
 - Quoted phrases and typo searches stay in the field they name: `@title "paid leave"` and `@title leave~1` also found documents that had the words only in the body. Phrase and fuzzy queries in JSON take `field_mask` too.
 - Quoted phrases follow `field_weights`. They were ranked with the weights of the index, and found in fields that the search gave the weight 0.
 - Greek words that end in sigma are found in any form: `ΟΔΟΣ` and `οδος` are one word. Searching for the capitals found nothing before. Build indexes with Greek text again to apply this to documents already in them.
