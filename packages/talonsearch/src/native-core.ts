@@ -2,6 +2,7 @@ import { assertDocId, syncFilter, takeBatches } from "./batch.ts";
 import { readIndexConfig } from "./config.ts";
 import { checkOpenOptions, checkSearchOptions, checkSearchRequest } from "./options.ts";
 import type {
+  AnyDoc,
   DocId,
   DocInput,
   FilterSpec,
@@ -185,13 +186,17 @@ export class TalonNativeIndexBase<D extends object = DocInput, Id extends DocId 
   private fastSearch: FastSearchInvoker | null;
   /** The binary fast path returns integer IDs, so string-ID indexes always use JSON. */
   private readonly stringIds: boolean;
+  /** The field that holds the ID of a document. */
+  private readonly idField: string;
 
   constructor(backend: NativeBackend, handle: unknown) {
     this.backend = backend;
     this.handle = handle;
     this.fastSearch = backend.bindFastSearch(handle, this.fastIds, this.fastScores, this.fastTotal);
     this.fastSort = backend.buildInfo().fast_sort === true;
-    this.stringIds = this.exec({ op: "stats" }).schema?.id_type === "string";
+    const schema = this.exec({ op: "stats" }).schema;
+    this.stringIds = schema?.id_type === "string";
+    this.idField = schema?.fields?.id ?? "id";
   }
 
   protected static requireHandle(
@@ -366,7 +371,7 @@ export class TalonNativeIndexBase<D extends object = DocInput, Id extends DocId 
     const batches = takeBatches();
     const source = (Symbol.iterator in docs ? docs : [docs]) as Iterable<object>;
     for (const doc of source) {
-      assertDocId((doc as { id?: unknown }).id);
+      assertDocId((doc as AnyDoc)[this.idField]);
       const full = batches.add(doc);
       if (full !== undefined) {
         send(full);
@@ -441,7 +446,7 @@ export class TalonNativeIndexBase<D extends object = DocInput, Id extends DocId 
   /** Bulk-ingest a batch directly into an immutable sorted L1 segment (bypasses L0 WAL). */
   ingestSegment(docs: D[], threads?: number): SegmentMeta {
     for (const d of docs) {
-      assertDocId((d as { id?: unknown }).id);
+      assertDocId((d as AnyDoc)[this.idField]);
     }
     const payload =
       threads !== undefined

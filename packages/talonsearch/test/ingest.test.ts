@@ -7,7 +7,7 @@ import path from "node:path";
 import { createTalonHandler } from "../src/handler.ts";
 import { TalonHttpClient, type TalonIndex } from "../src/http.ts";
 import { TalonNativeIndex } from "../src/native.ts";
-import type { IndexSchema } from "../src/types.ts";
+import type { AnyDoc, IndexSchema } from "../src/types.ts";
 
 const REPO_ROOT = path.resolve(import.meta.dir, "../../..");
 const PORT = 19700 + (process.pid % 1000);
@@ -165,6 +165,44 @@ describe("mapped documents, update and sync", () => {
     using reader = TalonNativeIndex.fromConfig("products", { config, readOnly: true });
     expect(reader.getDoc(1)).toMatchObject({ name: "Mug", price: 3 });
     expect(() => TalonNativeIndex.fromConfig("nope", { config })).toThrow("it has products");
+  });
+
+  test("the ID is checked in the field that the schema names", async () => {
+    const schema: IndexSchema = { fields: { id: "sku" }, stored: ["id"] };
+    using idx = TalonNativeIndex.openOrCreate<AnyDoc>(path.join(tmpDir, "sku"), { schema });
+    // JavaScript has already rounded this number, so it may be the ID of another document.
+    const rounded = { sku: Number.MAX_SAFE_INTEGER + 1, title: "Mug" };
+    const good = { sku: 1, title: "Cup" };
+    for (const write of [
+      () => idx.upsert(rounded),
+      () => idx.upsert([good, rounded]),
+      () => idx.update([rounded]),
+      () => idx.sync([good, rounded]),
+      () => idx.ingestSegment([good, rounded]),
+    ]) {
+      expect(write).toThrow("safe integer");
+    }
+    expect(idx.search("mug | cup").hits).toEqual([]);
+    using text = TalonNativeIndex.openOrCreate<AnyDoc, string>(path.join(tmpDir, "sku_text"), {
+      schema: { ...schema, id_type: "string" },
+    });
+    expect(() => text.upsert(rounded)).toThrow("safe integer");
+
+    // A stored field that is called `id` is not an ID.
+    const stored = [
+      { sku: 1, id: null, title: "Cup" },
+      { sku: 2, id: -1.5, title: "Mug" },
+    ];
+    expect(idx.upsert(stored)).toBe(2);
+    expect(idx.getDoc(2)).toEqual({ sku: 2, id: -1.5, title: "Mug" });
+    expect(idx.ingestSegment([{ sku: 3, id: null, title: "Jug" }]).doc_count).toBeGreaterThan(0);
+
+    await http.createIndex("sku", { schema });
+    expect(await http.upsert("sku", { sku: 1, id: null, title: "Cup" })).toBe(1);
+    await http.ingestSegment("sku", [{ sku: 3, id: null, title: "Jug" }]);
+    expect(await http.getDoc("sku", 3)).toMatchObject({ title: "Jug" });
+    await http.createIndex("plain_id");
+    await expect(http.upsert("plain_id", { id: null, title: "Cup" })).rejects.toThrow("null");
   });
 
   test("async iterables stream over HTTP", async () => {

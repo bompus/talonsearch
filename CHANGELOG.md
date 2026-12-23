@@ -60,6 +60,8 @@ All notable changes to TalonSearch are documented in this file.
 ### Fixed
 
 - **After an `ALTER TABLE` on MySQL or MariaDB, another column's text could be indexed without an error,** when a column was dropped and another added. `serve` now reads the tables again when a change no longer fits the columns it knows, where it stopped if only their number had changed; `talonsearch-mysql-cdc` stops. Not every such change can be noticed: the guide says what to do when you replace, rename or move an indexed column.
+- **TypeScript checks the ID in the field that `fields.id` names,** in process. It checked a field called `id`, so a number above `Number.MAX_SAFE_INTEGER` in another ID field was stored rounded and could replace another document. `TalonHttpClient` does not know the schema and still checks only `id`: send larger IDs as text.
+- A stored field called `id` that is not the ID can be null. The TypeScript clients refused the document.
 - `talonsearch/native` type-checks in a project without the types of Node.js or Bun.
 - The TypeScript types accept `highlight_body` in structured `infix` and `infix_terms` queries, which already returned snippets.
 - Quoted phrases and typo searches stay in the field they name: `@title "paid leave"` and `@title leave~1` also found documents that had the words only in the body. Phrase and fuzzy queries in JSON take `field_mask` too.

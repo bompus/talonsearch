@@ -562,9 +562,7 @@ export class TalonHttpClient {
     docs: D[],
     opts?: { threads?: number },
   ): Promise<{ ok: boolean; count: number }> {
-    for (const d of docs) {
-      assertDocId((d as { id?: unknown }).id);
-    }
+    docs.forEach(assertIdField);
     const qs = opts?.threads
       ? `?mode=segment&threads=${Math.max(1, Math.trunc(opts.threads))}`
       : "?mode=segment";
@@ -659,12 +657,22 @@ export class TalonHttpClient {
   }
 }
 
+/**
+ * Checks the field `id`. This client does not know the schema, which may name another ID field.
+ * `id` can then be null, and where it is the ID the server refuses null.
+ */
+function assertIdField(doc: { id?: unknown }): void {
+  if (doc.id !== null) {
+    assertDocId(doc.id);
+  }
+}
+
 async function* jsonBatches(docs: object): AsyncGenerator<string> {
   const batches = takeBatches();
   const isIterable = Symbol.iterator in docs || Symbol.asyncIterator in docs;
   const source = (isIterable ? docs : [docs]) as Iterable<object> | AsyncIterable<object>;
   for await (const doc of source) {
-    assertDocId((doc as { id?: unknown }).id);
+    assertIdField(doc);
     const full = batches.add(doc);
     if (full !== undefined) {
       yield full;
