@@ -293,24 +293,24 @@ impl Store {
         Ok(backup)
     }
 
-    /// The backups of `index`, oldest first. One that cannot be read is its time and the reason.
-    pub(crate) fn backups(
+    /// Calls `found` with the time and the backup of each of `index`, oldest first, or with why it
+    /// cannot be read. One at a time, as the list of files in each can be long.
+    pub(crate) fn each_backup(
         &self,
         index: &str,
-    ) -> io::Result<Vec<Result<Backup, (String, io::Error)>>> {
+        mut found: impl FnMut(&str, io::Result<Backup>),
+    ) -> io::Result<()> {
         if !talonsearchd::is_valid_index_name(index) {
             return Err(fail(format!("{index:?} is not the name of an index")));
         }
-        let mut all = Vec::new();
         for at in self.times(index)? {
             match self.read(index, &at) {
                 // Deleted a moment ago.
                 Err(e) if e.kind() == ErrorKind::NotFound => {}
-                Err(e) => all.push(Err((at, e))),
-                Ok(b) => all.push(Ok(b)),
+                backup => found(&at, backup),
             }
         }
-        Ok(all)
+        Ok(())
     }
 
     /// Or a wrong path, or a disk that is not mounted, would look like a store without backups.

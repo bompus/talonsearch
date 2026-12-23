@@ -511,10 +511,13 @@ describe("a store in a bucket", () => {
     expect(list([], { AWS_REGION: "here-1" }, `s3://my.bucket/${place}/`).json.backups.length).toBe(
       7,
     );
-    // As if one had been deleted after it was listed.
-    await set({ change: { from: "notes/2020-01-01", to: "notes/2020-01-02" } });
+    // One that was deleted after it was listed is left out, but not if the answer breaks off.
+    const gone = `${place}/indexes/notes/2020-01-01T00-00-00Z.json`;
+    await set({ objects: { ...settings.objects, [gone]: null } });
     expect(list(["notes"]).json.backups.length).toBe(3);
-    await set({ change: null });
+    await set({ change: { from: "</Error>", to: "" } });
+    expect(list(["notes"]).json.backups[0].error).toContain("answered 404");
+    await set({ change: null, objects: settings.objects });
   });
 
   test("says what is wrong, and never a key", async () => {
@@ -543,8 +546,8 @@ describe("a store in a bucket", () => {
     const first = "<NextContinuationToken>+/=&amp;0</NextContinuationToken></ListBucketResult>";
     await set({ change: { from: "</ListBucketResult>", to: first } });
     refused("does not advance");
-    // Only a plain code is repeated.
-    for (const code of [settings.id, settings.token!, "a".repeat(65), "&#27;[2J"]) {
+    // Only a known code is repeated.
+    for (const code of [settings.id, `Invalid${settings.id}`, settings.token!, "&#27;[2J"]) {
       await set({ change: { from: "NoSuchBucket", to: code } });
       refused(`${endpoint.slice(7)} answered 404\n`, {}, "s3://other?region=here-1");
     }

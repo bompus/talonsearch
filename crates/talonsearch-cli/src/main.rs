@@ -515,14 +515,14 @@ fn cmd_list_backups(words: &[String]) -> io::Result<()> {
     };
     let mut out = Vec::new();
     for name in &names {
-        for b in store.backups(name)? {
-            out.push(match b {
+        store.each_backup(name, |at, backup| {
+            out.push(match backup {
                 Ok(b) => json!({
-                    "index": name, "at": b.at, "documents": b.documents, "bytes": b.bytes(),
+                    "index": name, "at": at, "documents": b.documents, "bytes": b.bytes(),
                 }),
-                Err((at, e)) => json!({"index": name, "at": at, "error": e.to_string()}),
+                Err(e) => json!({"index": name, "at": at, "error": e.to_string()}),
             });
-        }
+        })?;
     }
     print_json(&json!({"backups": out}));
     Ok(())

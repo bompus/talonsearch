@@ -2,7 +2,7 @@
 //!
 //! Nothing a service answers is trusted: sizes are limited, and names must be of what was asked for.
 //! No key, token or signature gets into a message: `Keys` cannot be printed, and of a refusal only the
-//! status, the time and a plain code are shown.
+//! status, the time and a code that is known here are shown.
 
 use crate::backup::{hex, time_name};
 use crate::config::fail;
@@ -29,6 +29,29 @@ const MAX_PAGES: usize = 10_000;
 const MAX_REFUSAL: u64 = 64 << 10;
 /// Services refuse a request that is this far from their own time, or a little further.
 const CLOCK_OFF: u64 = 5 * 60;
+/// What a refusal may say. Any other code is left out, as it could repeat what was sent.
+const CODES: [&str; 20] = [
+    "AccessDenied",
+    "AuthorizationHeaderMalformed",
+    "BadRequest",
+    "ExpiredToken",
+    "InternalError",
+    "InvalidAccessKeyId",
+    "InvalidArgument",
+    "InvalidBucketName",
+    "InvalidRequest",
+    "InvalidToken",
+    "MethodNotAllowed",
+    "NoSuchBucket",
+    "NoSuchKey",
+    "NotImplemented",
+    "PermanentRedirect",
+    "RequestTimeTooSkewed",
+    "ServiceUnavailable",
+    "SignatureDoesNotMatch",
+    "SlowDown",
+    "TemporaryRedirect",
+];
 /// The SHA-256 of no body.
 const NO_BODY: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
 
@@ -185,25 +208,22 @@ impl Bucket {
             return Ok(body);
         }
 
-        // The status says enough if the rest does not come.
-        let _ = answer.by_ref().take(MAX_REFUSAL).read_to_end(&mut body);
-        let mut code = String::new();
-        let _ = elements(&body, |path, text| {
-            if path == ["Error", "Code"] {
-                text.clone_into(&mut code);
-            }
-            Ok(())
+        // The status says enough if the rest does not come whole.
+        let mut code = "";
+        let read = answer.by_ref().take(MAX_REFUSAL).read_to_end(&mut body).and_then(|_| {
+            elements(&body, |path, text| {
+                if path == ["Error", "Code"] {
+                    code = CODES.into_iter().find(|known| *known == text).unwrap_or_default();
+                }
+                Ok(())
+            })
         });
-        // It could repeat what was sent.
-        if code.len() > 64
-            || !code.bytes().all(|b| b.is_ascii_alphanumeric())
-            || headers.iter().any(|(_, sent)| sent.contains(&code))
-        {
-            code.clear();
+        if read.is_err() {
+            code = "";
         }
         let mut text = format!("{host} answered {} {code}", answer.status());
         text.truncate(text.trim_end().len());
-        if matches!(&*code, "PermanentRedirect" | "AuthorizationHeaderMalformed") {
+        if matches!(code, "PermanentRedirect" | "AuthorizationHeaderMalformed") {
             text += "; the bucket may be in another `region`";
         }
         let here = now.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();

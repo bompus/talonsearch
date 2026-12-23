@@ -10,8 +10,8 @@ export interface Settings {
   token?: string;
   region: string;
   bucket: string;
-  /** Contents in base64, by key. */
-  objects: Record<string, string>;
+  /** Contents in base64, by key. Null is still listed, but gone. */
+  objects: Record<string, string | null>;
   /** Names in one page of a listing. */
   page: number;
   /** Seconds that its clock is ahead. */
@@ -131,7 +131,7 @@ if (import.meta.main) {
     const key = decodeURIComponent(url.pathname.split("/").slice(2).join("/"));
     const object = set.objects[key];
     const isList = url.searchParams.get("list-type") === "2";
-    const missing = key ? object === undefined : !isList;
+    const missing = key ? object == null : !isList;
     const no =
       refusal(set, req, body) ??
       (missing ? [key ? 404 : 400, key ? "NoSuchKey" : "InvalidArgument"] : null);
@@ -140,9 +140,7 @@ if (import.meta.main) {
       return [status, `<Error><Code>${code}</Code><Message>No: ${code}</Message>${more}</Error>`];
     }
     const good =
-      object === undefined
-        ? listing(set, url.searchParams)
-        : Buffer.from(object, "base64").toString();
+      object == null ? listing(set, url.searchParams) : Buffer.from(object, "base64").toString();
     return [200, good];
   };
   const server = http.createServer((req, res) => {
