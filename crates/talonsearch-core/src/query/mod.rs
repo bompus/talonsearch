@@ -27,7 +27,7 @@ use crate::codec::{bm25f_score_from_qtf, idf, pack_bm25f_tf};
 use crate::dict::{TermMeta, TermStringCache};
 use crate::doc::{
     DocInput, FacetCounts, FieldMask, FieldWeights, FilterSpec, QueryKind, ScoreExplain, SearchHit,
-    SearchRequest, SearchResponse, SortBy, TermExplain,
+    SearchRequest, SearchResponse, SortBy, TermExplain, MAX_SEARCH_LIMIT,
 };
 use crate::memtable::{bm25f_weighted_score, L0Memtable};
 use crate::schema::IndexSchema;
@@ -375,7 +375,8 @@ fn execute_search_multi_inner(
     } else {
         req.exclude_terms.iter().map(|t| analyzer.stem_owned(t)).collect()
     };
-    let mut all_hits: Vec<InternalHit> = Vec::with_capacity(fetch_limit * segments.len().min(4));
+    let room = fetch_limit.min(MAX_SEARCH_LIMIT) * segments.len().min(4);
+    let mut all_hits: Vec<InternalHit> = Vec::with_capacity(room);
     let mut total_hits = 0u64;
     let mut merged_facets: Option<FacetCounts> = None;
 
@@ -1050,7 +1051,8 @@ fn execute_search_multi_inner(
                 let mut explain_out = None;
                 let include_doc = req.include_docs && req.only_doc.is_none_or(|id| id == h.ext_id);
                 if h.seg_idx == usize::MAX {
-                    if let Some(doc) = l0.doc_at(h.internal_doc) {
+                    let needed = want_highlight || include_doc || req.explain;
+                    if let Some(doc) = needed.then(|| l0.doc_at(h.internal_doc)).flatten() {
                         if want_highlight && !highlight_stems.is_empty() {
                             snippet = Some(render_snippet_fields(
                                 &doc.title,
