@@ -45,7 +45,8 @@ COMMANDS:
   search <index> <query>     Run one search and print the result
   backup <dir> [index...]    Save the indexes to a directory, also while they are being served.
                              Files it has already are not copied again
-  backups <dir> [index...]   List the backups in a directory
+  list-backups <dir> [index...]
+                             List the backups in a directory
   restore <index> <dir>      Put the newest backup in place, after checking every file
 
 OPTIONS:
@@ -169,7 +170,7 @@ fn main() -> ExitCode {
             Some("serve") => cmd_serve(&Config::load(&path)?),
             Some("search") => cmd_search(&args, &Config::load(&path)?, rest),
             Some("backup") => cmd_backup(&args, &Config::load(&path)?, rest),
-            Some("backups") => cmd_backups(rest),
+            Some("list-backups") => cmd_list_backups(rest),
             Some("restore") => cmd_restore(&args, &Config::load(&path)?, rest),
             Some(other) => {
                 Err(fail(format!("unknown command `{other}`; see `talonsearch --help`")))
@@ -491,9 +492,9 @@ fn cmd_backup(args: &Args, cfg: &Config, words: &[String]) -> io::Result<()> {
     }
 }
 
-fn cmd_backups(words: &[String]) -> io::Result<()> {
+fn cmd_list_backups(words: &[String]) -> io::Result<()> {
     let [from, names @ ..] = words else {
-        return Err(fail("usage: talonsearch backups <dir> [index...]"));
+        return Err(fail("usage: talonsearch list-backups <dir> [index...]"));
     };
     let store = backup::Store::new(from)?;
     let names = if names.is_empty() { store.indexes()? } else { names.to_vec() };

@@ -1,4 +1,4 @@
-//! `talonsearch backup`, `backups` and `restore`.
+//! `talonsearch backup`, `list-backups` and `restore`.
 //!
 //! A store holds each file once, under the SHA-256 of its content, and one list per backup:
 //!

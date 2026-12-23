@@ -157,7 +157,7 @@ describe("backup and restore", () => {
       server.kill();
       await gone;
     }
-    const list = run(dir, ["backups", "saved"]).json.backups;
+    const list = run(dir, ["list-backups", "saved"]).json.backups;
     expect(list.map((b: { documents: number }) => b.documents)).toEqual([60_000, 59_999]);
 
     expect(run(dir, ["restore", "notes", "saved"]).err).toContain("--force");
@@ -258,7 +258,7 @@ describe("backup and restore", () => {
       [["saved", "../notes"], "is not the name of an index"],
       [["saved", dir], "is not the name of an index"],
     ] as const) {
-      const r = run(dir, ["backups", ...words]);
+      const r = run(dir, ["list-backups", ...words]);
       expect([r.code, r.err]).toEqual([1, expect.stringContaining(why)]);
     }
 
@@ -268,7 +268,7 @@ describe("backup and restore", () => {
     const refused = (file: string, text: string, why: string): void => {
       fs.writeFileSync(path.join(lists, file), text);
       expect(run(dir, ["restore", "notes", "saved", "--force"]).err).toContain(why);
-      expect(run(dir, ["backups", "saved"]).json.backups.at(-1).error).toContain(why);
+      expect(run(dir, ["list-backups", "saved"]).json.backups.at(-1).error).toContain(why);
     };
     refused(name, good.replace('"format":1', '"format":2'), "later version");
     refused(name, good.replace('"documents":4', '"documents":5'), "it is damaged");

@@ -181,7 +181,7 @@ Following a table needs logical replication. On PostgreSQL that is `wal_level = 
 
 ```bash
 talonsearch backup /backups --keep 48          # every index in the config, or name some
-talonsearch backups /backups                   # what is there
+talonsearch list-backups /backups              # what is there
 talonsearch restore products /backups          # the newest; add --at 2026-12-22T17:00 for an older one
 ```
 
