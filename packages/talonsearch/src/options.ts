@@ -84,13 +84,17 @@ const HTTP_REQUEST = namesOf<SearchRequest & SimpleSearchOptions & { q: string }
   ...SHARED,
 });
 
-/** Refuses an option that `names` does not have. */
+/** Refuses an option that `names` does not have, and an object whose members a loop or JSON can miss. */
 function check(
   call: string,
   given: object | undefined,
   names: Names,
   elsewhere?: (key: string) => string | undefined,
 ): void {
+  if (given === undefined) {
+    return;
+  }
+  checkPlain(call, given);
   for (const key in given) {
     if (names[key] === undefined) {
       const place = elsewhere?.(key);
@@ -103,10 +107,17 @@ function check(
   }
 }
 
-/** For options whose absence opens more: a misspelled member of a class would go unnoticed. */
-function checkPlain(call: string, given: unknown, example: string): void {
+/** A misspelled getter of a class would go unnoticed, and JSON leaves out also the right ones. */
+function checkPlain(call: string, given: unknown, what = "the options"): void {
   if (!isPlainObject(given)) {
-    throw new TypeError(`${call}: the options must be a plain object, such as ${example}`);
+    throw new TypeError(`${call}: ${what} must be a plain object, such as { ... }`);
+  }
+}
+
+function checkFilter(call: string, given: object | undefined): void {
+  const filter: unknown = given && "filter" in given ? given.filter : undefined;
+  if (filter !== undefined && filter !== null) {
+    checkPlain(call, filter, "`filter`");
   }
 }
 
@@ -122,8 +133,8 @@ export function checkOpenOptions(call: string, given: object | undefined, names:
 }
 
 export function checkSyncOptions(given: object): void {
-  checkPlain("sync", given, "{ filter }");
   check("sync", given, SYNC, inFilter);
+  checkFilter("sync", given);
 }
 
 /** Anything else, such as `false`, a Map or another library's `Response`, can have parts that no loop
@@ -139,7 +150,6 @@ export function isPlainObject(value: unknown): value is AnyDoc {
 
 /** A handler without its `authorize` answers everyone, so one that cannot be called is refused. */
 export function checkHandlerOptions(given: TalonHandlerOptions): void {
-  checkPlain("createTalonHandler", given, "{ authorize }");
   check("createTalonHandler", given, HANDLER);
   if ("authorize" in given && typeof given.authorize !== "function") {
     throw new TypeError(
@@ -154,6 +164,7 @@ export function checkClientOptions(given: object): void {
 
 export function checkSearchOptions(given: object | undefined): void {
   check("search", given, SEARCH, inFilter);
+  checkFilter("search", given);
 }
 
 export function checkSearchRequest(given: object): void {
@@ -162,11 +173,13 @@ export function checkSearchRequest(given: object): void {
       ? "write it inside `query`, as { query: { kind: ..., highlight_body: true } }"
       : inFilter(key),
   );
+  checkFilter("searchStructured", given);
 }
 
 /** A whole search request to the server, which takes every option beside either kind of query. */
 export function checkHttpRequest(given: object): void {
   check("search", given, HTTP_REQUEST, inFilter);
+  checkFilter("search", given);
 }
 
 function inFilter(key: string): string | undefined {

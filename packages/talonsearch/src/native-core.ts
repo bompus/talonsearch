@@ -1,6 +1,11 @@
 import { assertDocId, syncFilter, takeBatches } from "./batch.ts";
 import { readIndexConfig } from "./config.ts";
-import { checkOpenOptions, checkSearchOptions, checkSearchRequest } from "./options.ts";
+import {
+  checkHttpRequest,
+  checkOpenOptions,
+  checkSearchOptions,
+  checkSearchRequest,
+} from "./options.ts";
 import type {
   AnyDoc,
   DocId,
@@ -357,6 +362,8 @@ export class TalonNativeIndexBase<D extends object = DocInput, Id extends DocId 
   }
 
   msearch(requests: MultiSearchItem[]): { results: SearchResponse<D, Id>[] } {
+    // Before the spread below, which leaves out what a class inherits.
+    requests.forEach(checkHttpRequest);
     const results = requests.map((item) => {
       if ("q" in item) {
         const { q, ...opts } = item;

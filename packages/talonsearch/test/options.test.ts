@@ -152,3 +152,72 @@ test("a structured search for part of a word returns snippets", () => {
     index.searchStructured({ query, highlight_body: true } as { query: typeof query }),
   ).toThrow("write it inside `query`");
 });
+
+test("objects of a class are refused everywhere, as what they inherit can go unnoticed", async () => {
+  class Right {
+    q = "mug";
+    query = { kind: "match_all" } as const;
+    get filter(): object {
+      return { tenant_id: 7 };
+    }
+  }
+  class Wrong {
+    get filters(): object {
+      return { tenant_id: 7 };
+    }
+  }
+  class Tenant {
+    get tenant_id(): number {
+      return 7;
+    }
+  }
+  const sent: unknown[] = [];
+  const client = new TalonHttpClient({
+    fetch: ((url: string) => {
+      sent.push(url);
+      return Promise.resolve(Response.json({ hits: [], results: [], sync_id: "1" }));
+    }) as unknown as typeof fetch,
+  });
+  const at = path.join(dir, "of-a-class");
+  const jsonl = path.join(dir, "of-a-class.jsonl");
+  fs.writeFileSync(jsonl, '{"id":1}\n');
+  const query = { kind: "match_all" } as const;
+  const refused = [];
+  for (const given of [new Right(), new Wrong(), Object.create({ filters: {} }) as object]) {
+    refused.push(
+      () => index.search("mug", given),
+      () => index.searchStructured(given as { query: typeof query }),
+      () => index.msearch([given as { q: string }]),
+      () => index.sync([], given),
+      () => client.search("docs", "mug", given),
+      () => client.searchStructured("docs", given as { query: typeof query }),
+      () => client.msearch("docs", [given as { q: string }]),
+      () => client.sync("docs", [], given),
+      () => new TalonHttpClient(given),
+      () => TalonNativeIndex.openOrCreate(at, given),
+      () => TalonNativeIndex.createEmpty(at, given),
+      () => TalonNativeIndex.buildAndOpen(jsonl, at, given),
+      () => TalonNativeIndex.open(at, given),
+      () => TalonNativeIndex.openReadOnlyLive(at, given),
+      () => TalonNativeIndex.fromConfig("docs", given),
+    );
+  }
+  const filter = new Tenant() as object;
+  refused.push(
+    () => index.search("mug", { filter }),
+    () => index.searchStructured({ query, filter }),
+    () => index.msearch([{ q: "mug", filter }]),
+    () => index.sync([], { filter }),
+    () => client.search("docs", "mug", { filter }),
+    () => client.searchStructured("docs", { query, filter }),
+    () => client.msearch("docs", [{ q: "mug", filter }]),
+    () => client.sync("docs", [], { filter }),
+  );
+  for (const call of refused) {
+    const answer = (async () => call())();
+    await expect(answer, String(call)).rejects.toThrow("must be a plain object");
+  }
+  expect(sent).toEqual([]);
+  expect(fs.existsSync(at)).toBe(false);
+  expect(index.search("mug", { filter: { tenant_id: 8 } }).hits).toHaveLength(1);
+});
