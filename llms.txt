@@ -2,43 +2,135 @@
 
 > Fast full-text search engine for any stack, written in Rust (not needed to use it). Zero-dependency TypeScript/JavaScript, PHP, Python and Go clients, SQLite extension, HTTP/Unix-socket server, live shared-memory readers, and PostgreSQL + MySQL/MariaDB change following (CDC). Small on disk and in memory.
 
-## Entrypoints (npm package `talonsearch`, zero dependencies)
-- `talonsearch` (`TalonHttpClient`, `TalonHttpError`): universal HTTP/UDS `fetch` client for `talonsearchd`. Works on Node >=22.12, Bun, Deno, Workers, browsers (`unix` socket option requires Bun or a custom `fetch`).
-- `talonsearch/handler` (`createTalonHandler`, `createTalonNodeHandler`): Web Fetch handler (Hono, Elysia, `Bun.serve`, Deno, Workers, Next.js, SvelteKit, Remix, Astro, Nitro) and Node `(req, res)` wrapper (Express, Fastify, Koa, `node:http`) with server-side `authorize(req, ctx)` ACL injection.
-- `talonsearch/native` (`TalonNativeIndex`): in-process native client working on **both Bun (`bun:ffi`) and Node.js (zero-dep Node-API `process.dlopen`)** using the same `@talonsearch/<os>-<arch>` shared library. Supports `openOrCreate`, `createEmpty`, `buildAndOpen`, `open`, `openReadOnlyLive` (`state.shm` atomic generation check alongside `talonsearchd` or `talonsearch-pg-cdc`), `search`, `searchStructured`, `msearch`, `getDoc`, `getDocs`, `upsert`, `update`, `sync`, `delete`, `fromConfig`, `ingestSegment`, `flush`, `compact`, and `stats`. Implements `[Symbol.dispose]()`.
-- **Other zero-dependency language clients** (all reusing `libtalonsearch_ffi` C-ABI and/or `talonsearchd` HTTP/UDS):
-  - `packages/php` (`TalonSearch\TalonHttpClient` over `ext-curl` TCP/UDS + `TalonSearch\TalonNativeIndex` over `ext-ffi` with `openReadOnlyLive` `state.shm` sync).
-  - `packages/python` (`talonsearch.TalonHttpClient` over stdlib TCP/UDS + `talonsearch.TalonNativeIndex` over `ctypes` with `open_read_only_live` `state.shm` sync).
-  - `packages/go` (`github.com/bompus/talonsearch/packages/go`, zero-dep pure-Go `net/http` TCP/`WithUnixSocket` client + runtime-`dlopen` `TalonNativeIndex` `OpenReadOnlyLive` `state.shm` reader).
+## Entrypoints (npm package `talonsearch`)
+- `talonsearch/native` (`TalonNativeIndex`): search inside your process, on Bun and Node.js.
+- `talonsearch` (`TalonHttpClient`, `TalonHttpError`): HTTP client for a running server. Node >=22.12, Bun, Deno, Workers, browsers. The `unix` option needs Bun or a custom `fetch`.
+- `talonsearch/handler` (`createTalonHandler` for Web Fetch frameworks, `createTalonNodeHandler` for Express, Fastify and `node:http`): a search route with server-side `authorize(req, ctx)`.
+- Python, PHP and Go have the same two clients. [The calls in each language](docs/guide.md#the-calls-in-each-language) lists the differences. Everything below is TypeScript.
 
-## Writing Documents (same verbs in every client, HTTP and native)
-- `upsert(docs)` replaces whole documents. **Use `update(id, changes)` to change some fields**; a partial `upsert` clears the rest.
-- `sync(docs, { filter?, allowEmpty? })` makes the index match exactly and returns `{ written, unchanged, deleted }`. Do not hand-write stale-ID deletion.
-- `delete(idOrIds)`. Pass lists or iterables; clients batch, and the engine picks the write path.
-- HTTP: `POST` (upsert), `PATCH` (update), `PUT` (replace all) on `/indexes/:name/documents`; sync sessions at `/indexes/:name/sync`.
+## In your process
+Each example is a whole file. `products.jsonl` has one document per line:
+```jsonl products.jsonl
+{"id":1,"name":"Enamel mug","description":"For coffee","tags":["camping","steel"],"kind":"cups","account_id":7,"price":12.5}
+{"id":2,"name":"Tin plate","description":"Light and flat","tags":["camping"],"kind":"plates","account_id":7,"price":8}
+```
+```ts
+import { TalonNativeIndex } from "talonsearch/native";
 
-## Your Field Names
-Index schema settings: `"fields": {"title": "name", "body": ["summary", "notes"], "tenant_id": "account_id"}`, `"stored": ["price"]` (returned, not searched), `"id_type": "string"` (UUIDs), `"unknown_fields": "error" | "ignore" | "store"`. Filters, `@name` queries and returned docs then use your names. Filter forms: value, array, `{"not": ...}`, `{"min": .., "max": ..}` (year).
+type Product = {
+  id: number;
+  name: string;
+  description: string;
+  tags: string[];
+  kind: string;
+  account_id: number;
+  price: number;
+};
+const schema = {
+  // `tags` is searched as part of `body`. `kind` can be filtered and counted, `price` only returned.
+  fields: { title: "name", body: ["description", "tags"], category: "kind", tenant_id: "account_id" },
+  stored: ["description", "tags", "price"],
+};
 
-## `talonsearch.json` + `talonsearch` CLI
-`{"data_dir", "http", "http_unix", "cors_origin", "slow_ms"?, "slow_words"?, "indexes": {"<name>": {<schema settings>, "source": {"url": "$DATABASE_URL", "table" | "query", "every"?, "soft_delete"?, "slot"?, "publication"?}}}}`. Commands: `init [--url]`, `check`, `import <index> <file> [--replace]`, `sync [--rebuild]`, `serve`, `search`, `backup <dir> [index...] [--keep <n>]` (also while serving), `list-backups <dir>`, `restore <index> <dir> [--at <utc time>] [--force]`. JSON on stdout, messages on stderr, exit 1 on failure. `table` follows changes live; `query` or `every` polls.
+// Builds a new index from a file. A directory that already holds an index is refused.
+using products = TalonNativeIndex.buildAndOpen<Product>("products.jsonl", "./built", { schema });
+const found = products.search("camping", {
+  filter: { account_id: 7 },
+  include_docs: true,
+  highlight_body: true,
+  need_facets: true,
+});
+for (const hit of found.hits) {
+  console.log(hit.id, hit.score, hit.snippet, hit.doc?.price);
+}
+console.log(found.total_hits, found.facets?.categories); // facets are [value, count] pairs
+```
+```ts
+import { TalonNativeIndex } from "talonsearch/native";
 
-## Engine Fields (`DocInput`)
-Without `fields`, documents use these names (`id` required; all others optional and accept `null`; unknown fields are rejected with `400`):
-```json
+type Note = { id: number; title: string; body: string };
+
+// Opens the index, or creates it when there is none. One process at a time can write to it.
+using notes = TalonNativeIndex.openOrCreate<Note>("./notes");
+notes.upsert({ id: 1, title: "Leave", body: "Ask your manager" }); // one, or any iterable
+notes.update(1, { body: "Ask HR" }); // changes only the body; upsert would clear the title
+const report = notes.sync([{ id: 2, title: "Travel", body: "Book early" }]); // exactly these
+console.log(report.written, report.unchanged, report.deleted); // 1 0 1
+console.log(notes.getDoc(2)?.title); // Travel
+```
+`using` closes the index at the end of the block. On Node.js before 24, write `const` and call `close()`.
+
+## As a server
+```json talonsearch.json
 {
-  "id": 1001,
-  "tenant_id": 7,
-  "category": "law",
-  "status": "active",
-  "year": 2026,
-  "code": "LAW-1001",
-  "title": "Paid Family Leave",
-  "body": "Full body text indexed at 1.0x and stored for highlighted snippets."
+  "indexes": {
+    "products": {
+      "fields": { "title": "name", "body": ["description", "tags"], "category": "kind", "tenant_id": "account_id" },
+      "stored": ["description", "tags", "price"]
+    }
+  }
 }
 ```
-- Omitting `tenant_id` or `year` (or passing `0`/`null`) leaves them out of facet buckets.
-- Index-time DocID clustering orders segments by `(tenant_id, status, year DESC, id)` so multi-tenant ACL filters resolve in single contiguous ranges.
+```bash
+talonsearch import products products.jsonl   # .jsonl, .json or .csv; before `serve`, which locks the index
+talonsearch serve                            # answers on 127.0.0.1:7700, indexes in ./talonsearch-data
+```
+```ts
+import { TalonHttpClient } from "talonsearch";
+
+const client = new TalonHttpClient({ baseUrl: "http://127.0.0.1:7700" });
+await client.createIndex("articles", { schema: { stemmer: "english" } });
+await client.upsert("articles", [
+  { id: 1, tenant_id: 7, status: "active", year: 2026, title: "Paid Family Leave", body: "..." },
+]);
+const res = await client.search("articles", '"paid family leave"', { filter: { tenant_id: 7 } });
+console.log(res.hits[0]?.id); // 1
+const batch = await client.msearch("articles", [{ q: "family" }, { q: "overtime", limit: 5 }]);
+console.log(batch.results.length); // 2
+```
+```ts
+import { TalonHttpClient } from "talonsearch";
+import { createTalonHandler } from "talonsearch/handler";
+
+const client = new TalonHttpClient({ baseUrl: "http://127.0.0.1:7700" });
+// (req: Request) => Promise<Response>. Take the tenant from your session, never from the caller.
+export const searchHandler = createTalonHandler(
+  { client, index: "articles" },
+  { maxLimit: 50, authorize: () => ({ tenant_id: 7, status: "active" }) },
+);
+```
+```ts
+import { TalonNativeIndex } from "talonsearch/native";
+
+// Reads beside the server that writes, with no network call. Sees its writes at once.
+using articles = TalonNativeIndex.openReadOnlyLive("./talonsearch-data/articles");
+console.log(articles.search("family | leave", { filter: { tenant_id: 7 } }).total_hits); // 1
+```
+
+## Make an Index Match Its Source
+| Source | Call |
+| --- | --- |
+| Rows in your program | `sync(docs, { filter?, allowEmpty? })` returns `{ written, unchanged, deleted }` |
+| A file | `talonsearch import <index> <file> --replace` |
+| PostgreSQL, MySQL, MariaDB | `talonsearch sync`, or `serve` to keep following; needs a `source` in the config |
+| HTTP | `PUT /indexes/:name/documents`, or a session at `/indexes/:name/sync` |
+
+An empty source is refused unless you allow it. `filter` limits what may be deleted. Do not hand-write stale-ID deletion. The SQLite extension is a table to write to and search, not a source.
+
+## Your Fields
+- Searched: `title`, `code`, `body`. Each can join several of your fields, lists of texts included.
+- Filtered, counted in facets: `tenant_id` (whole number), `category`, `status` (text), `year` (number or ISO date). One value each, and no others. Sorting is by relevance, `year` or `id`.
+- `stored` fields are returned, never searched or filtered. Joined fields come back as `body` unless all are `stored`.
+- `"id_type": "string"` accepts UUIDs. `"unknown_fields"`: `"error"` (default), `"ignore"` or `"store"`.
+- Without `fields`, documents use the engine's names; only `id` is required. Filters, `@name` queries and results use your names.
+- Filter forms: value, array, `{"not": ...}`, `{"min": .., "max": ..}` (year).
+- CSV has no types: `stored` values come back as text. Fields, `stored` and `id_type` cannot change later; rebuild.
+
+## Nothing Found?
+1. `search("*", { limit: 1, include_docs: true })`: are there documents, and does the word stand in a field you expect?
+2. Is that field in `fields` under `title`, `code` or `body`? `stats().schema` shows it. `stored` alone is not searched.
+3. Search again without `filter`, then without `@name`.
+4. Part of a word needs `*art*`, a typo `word~1`, the start of a word `wor*`.
 
 ## Index Schema (`IndexSchema`, persisted in `schema.json`)
 ```json
@@ -61,8 +153,8 @@ String syntax (`q`):
 - Field scope prefix: `@title ...`, `@code ...`, `@body ...`, `@(title,code) ...`
 - Exact & slop phrases: `"paid family leave"`, `"family leave"~3` (max slop `32`)
 - Prefix wildcard: `pol*` (or `@title pol*`; supports `highlight_body: true`)
-- Substring infix: `*ueen*`, `@(title,code) *ueen*`, multi-term infix OR (`*overtime*|*wage*` / `*ab* OR *cd*`), and multi-term infix AND (`*health* *care*` / `*ab* AND *cd*`) with optional `-exclude`
-- Fuzzy (edit distance 1–2): `reimbursment~1` or `~reimbursment`
+- Substring infix (at least 2 characters): `*ueen*`, `@(title,code) *ueen*`, multi-term infix OR (`*overtime*|*wage*` / `*ab* OR *cd*`), and multi-term infix AND (`*health* *care*` / `*ab* AND *cd*`) with optional `-exclude`
+- Fuzzy (edit distance 1–2, words up to 63 bytes, no snippets): `reimbursment~1` or `~reimbursment`
 - Match-all (filter / facet / sort only): `""` or `*`
 - Limits per search, refused with an error beyond them: `1,024` words or substrings (excluded words count), `256` words in a phrase, `64` substrings required together (`*ab* *cd*`)
 
@@ -70,82 +162,44 @@ Structured `QueryKind` (`kind` is lowercase, NOT `type`):
 - `{ "kind": "terms", "terms": ["family", "leave"], "require_all": false, "field_mask": "all" | "title_and_code" | "title" | "code" | "body", "highlight_body": false }`
 - `{ "kind": "phrase", "terms": ["paid", "family", "leave"], "slop": 0, "field_mask": "all", "highlight_body": true }`
 - `{ "kind": "prefix", "prefix": "pol", "field_mask": "all" | "title_and_code" | "title" | "code" | "body", "highlight_body": false }`
-- `{ "kind": "infix", "needle": "ueen", "field_mask": "title_and_code" }`
-- `{ "kind": "infix_terms", "needles": ["health", "care"], "require_all": true, "field_mask": "all" }`
+- `{ "kind": "infix", "needle": "ueen", "field_mask": "title_and_code", "highlight_body": false }`
+- `{ "kind": "infix_terms", "needles": ["health", "care"], "require_all": true, "field_mask": "all", "highlight_body": false }`
 - `{ "kind": "fuzzy", "term": "reimbursment", "max_dist": 1, "field_mask": "all" }`
 - `{ "kind": "match_all" }`
 
 `FilterSpec`: `{ tenant_id?, tenant_ids?, status?, statuses?, exclude_statuses?, category?, categories?, exclude_categories?, year_min?, year_max? }` (unknown keys rejected with `400`).
 `SimpleSearchOptions`: `{ limit?, offset?, filter?, exclude_terms?, field_weights?: { title, code, body }, sort_by?: "relevance" | "year_desc" | "year_asc" | "id_asc" | "id_desc", need_exact_total?, need_facets?, enable_proximity_boost?, highlight_body?, highlight_pre?, highlight_post?, snippet_chars?, include_docs?, explain?, profile? }`.
 - `offset` skips the first `offset` ranked hits (clamped `0..10_000`; `limit` clamped `1..1000`).
-- `include_docs: true` attaches the stored `DocInput` onto each `SearchHit.doc` in one round-trip.
-- `explain: true` attaches per-term IDF/field-TF breakdowns onto `SearchHit.explanation`.
-- `profile: true` adds `profile` to the response: milliseconds per stage (`prepare_ms`, `segments_ms`, `memory_ms`, `finish_ms`) and, for each segment, its time, matches and blocks read. `talonsearch/handler` does not accept it.
+- `include_docs: true` adds the stored document to each hit as `doc`.
+- `explain: true` adds the score of each word to each hit as `explanation`.
+- `profile: true` adds `profile` to the response: where the time went. `talonsearch/handler` does not accept it.
+- Unknown options and filter names are errors. In a structured request `highlight_body` goes inside `query`.
 
-## Minimal Snippets
+## `talonsearch.json` + `talonsearch` CLI
+`{"data_dir", "http", "http_unix", "cors_origin", "slow_ms"?, "slow_words"?, "indexes": {"<name>": {<schema settings>, "source": {"url": "$DATABASE_URL", "table" | "query", "every"?, "soft_delete"?, "slot"?, "publication"?}}}}`. Commands: `init [--url]`, `check`, `import <index> <file> [--replace]`, `sync [--rebuild]`, `serve`, `search`, `backup <dir> [index...] [--keep <n>]` (also while serving), `list-backups <dir>`, `restore <index> <dir> [--at <utc time>] [--force]`. JSON on stdout, messages on stderr, exit 1 on failure. `table` follows changes live; `query` or `every` polls. `TalonNativeIndex.fromConfig(name, { readOnly? })` opens an index from it.
 
-### Universal HTTP client
-```ts
-import { TalonHttpClient } from "talonsearch";
-const client = new TalonHttpClient({ baseUrl: "http://127.0.0.1:7700" });
-await client.createIndex("articles", { schema: { stemmer: "english" } });
-await client.upsert("articles", [{ id: 1, tenant_id: 7, status: "active", year: 2026, title: "Paid Family Leave", body: "..." }]);
-const res = await client.search("articles", '"paid family leave"', { limit: 20, filter: { tenant_id: 7 }, highlight_body: true });
-const doc = await client.getDoc("articles", 1);
-const batch = await client.msearch("articles", [{ q: "family" }, { q: "overtime", limit: 5 }]);
-```
+## HTTP Server
+`talonsearchd --data-dir ./data --http 127.0.0.1:7700` serves without a config file; `--read-only-live` reads an index that another program writes. `talonsearchd --help` lists the flags and `TALONSEARCH_*` variables.
 
-### Framework handler with multi-tenant ACL enforcement
-```ts
-import { createTalonHandler } from "talonsearch/handler";
-export const searchHandler = createTalonHandler(
-  { client, index: "articles" },
-  { maxLimit: 50, authorize: () => ({ tenant_id: 7, status: "active" }) },
-);
-```
-
-### Hybrid zero-IPC live reader (Bun AND Node.js)
-```ts
-import { TalonNativeIndex } from "talonsearch/native";
-using idx = TalonNativeIndex.openReadOnlyLive("./data/articles");
-const res = idx.search("family | leave", { limit: 20, filter: { tenant_id: 7 } });
-const doc = idx.getDoc(1);
-```
-
-## Daemon CLI (`talonsearchd`)
-Flags accept `--flag value` or `--flag=value`; env fallbacks `TALONSEARCH_DATA_DIR`, `TALONSEARCH_HTTP`, `TALONSEARCH_HTTP_UNIX`, `TALONSEARCH_CORS_ORIGIN`, `TALONSEARCH_ALLOW_LOCAL_IMPORT`, `TALONSEARCH_READ_ONLY_LIVE`.
-```bash
-talonsearchd --data-dir ./data --http 127.0.0.1:7700 --http-unix /tmp/talonsearch.sock --cors-origin "*" --allow-local-import
-# Co-located HTTP reader alongside talonsearch-pg-cdc (no writer.lock conflict):
-talonsearchd --data-dir ./data --http 127.0.0.1:7700 --read-only-live
-```
-Routes: `GET /`, `GET /health`, `GET /metrics` (Prometheus text), `GET /slow` (last 128 searches over `--slow-ms`, default 100; without the words unless `--slow-words`), `GET /indexes`, `POST|DELETE /indexes/:name`, `GET /indexes/:name/stats`, `GET|POST /indexes/:name/search`, `POST /indexes/:name/msearch` (max 128 items, parallelized via Rayon when `>= 4`), `POST|PATCH|PUT /indexes/:name/documents`, `PATCH /indexes/:name/documents/:id`, `POST /indexes/:name/sync`, `POST|DELETE /indexes/:name/sync/:id`, `POST /indexes/:name/sync/:id/commit`, `POST /indexes/:name/documents/get` (batch `{ "ids": [...] }`), `DELETE /indexes/:name/documents` (batch `{ "ids": [...] }`), `GET|DELETE /indexes/:name/documents/:id`, `POST /indexes/:name/persist` (return once earlier writes survive a power loss), `POST /indexes/:name/flush` (optional `{ "threads": N }`), `POST /indexes/:name/compact` (optional `{ "threads": N }`).
-All error JSON responses include `{"ok":false,"code":"<machine_code>","error":"<message>"}`.
+Routes: `GET /`, `GET /health`, `GET /metrics` (Prometheus text), `GET /slow` (last 128 searches over `--slow-ms`, default 100; without the words unless `--slow-words`), `GET /indexes`, `POST|DELETE /indexes/:name`, `GET /indexes/:name/stats`, `GET|POST /indexes/:name/search`, `POST /indexes/:name/msearch` (max 128 items), `POST|PATCH|PUT /indexes/:name/documents`, `PATCH /indexes/:name/documents/:id`, `POST /indexes/:name/sync`, `POST|DELETE /indexes/:name/sync/:id`, `POST /indexes/:name/sync/:id/commit`, `POST /indexes/:name/documents/get` (batch `{ "ids": [...] }`), `DELETE /indexes/:name/documents` (batch `{ "ids": [...] }`), `GET|DELETE /indexes/:name/documents/:id`, `POST /indexes/:name/persist` (return once earlier writes survive a power loss), `POST /indexes/:name/flush` (optional `{ "threads": N }`), `POST /indexes/:name/compact` (optional `{ "threads": N }`).
+Errors are `{"ok":false,"code":"<machine_code>","error":"<message>"}`.
 
 ## Limits, Durability & Semantics
-- **Document IDs in TypeScript / HTTP:** Rust stores `u64` IDs, while JS/TS enforces `0 <= id <= Number.MAX_SAFE_INTEGER` (`2^53 - 1`, exported as `MAX_SAFE_DOC_ID`) to prevent silent IEEE-754 rounding in JSON and `Number`.
-- **Single-writer OS lock:** Opening an index for writing acquires a non-blocking exclusive OS file lock on `writer.lock`. Multiple co-located `openReadOnlyLive` readers are lock-free and concurrent.
-- **Durability & background work:** A finished write is with the operating system, so it survives a crash of the program but not a power loss. `persist()` returns once every earlier write is on disk. `flush()`, `compact()`, `sync`, manifest and tombstone commits and `talonsearch-pg-cdc` checkpoints also wait for the disk. At `32,768` docs or `32 MiB` of WAL a background thread moves L0 to an immutable sorted segment, and another merges small segments.
-- **Ranking parity:** Multi-segment and L0 queries share global corpus document count and global per-term `df` for BM25F IDF calculation so fresh flushed segments rank identically to compacted segments.
-- **Fast-path vs JSON fallback:** `TalonNativeIndex.search` uses the zero-JSON binary fast path (`talon_search_fast`) when `limit <= 256`, `offset === 0`, and `need_facets`/`highlight_body`/`include_docs` are false; otherwise it transparently uses `talon_exec_json`.
-- **Daemon network boundary:** `talonsearchd` has no built-in authentication and defaults to loopback (`127.0.0.1:7700`). Put `talonsearch/handler` (with `authorize`) or a reverse proxy in front before exposing to browsers or untrusted networks.
+- **No authentication:** the server listens on `127.0.0.1:7700`. Put `talonsearch/handler` (with `authorize`) or a reverse proxy in front before exposing it.
+- **One writer:** opening an index for writing takes a lock. Any number of `openReadOnlyLive` readers work beside it.
+- **Durability:** a finished write survives a crash of the program but not a power loss. `persist()` returns once every earlier write is on disk; `sync` does that itself. Flushing and merging run in the background; you need not call `flush` or `compact`.
+- **IDs in TypeScript / HTTP:** `0 <= id <= Number.MAX_SAFE_INTEGER` (`MAX_SAFE_DOC_ID`).
+- `total_hits` can be too low, because a search stops early. Pass `need_exact_total: true` for page counts.
+- Several words mean OR. Write `a AND b`, or `require_all: true` in a structured query. Several `*parts*` mean AND. Nested parentheses and mixed clauses (`"phrase" AND term`) are not supported.
+- Snippets hold unescaped text and `<mark>...</mark>`: escape before inserting as HTML. `fuzzy` and `match_all` have none.
+- `POST /indexes/:name` with `jsonl_path` needs `--allow-local-import`; an existing index returns `409`.
 
-## PostgreSQL & MySQL/MariaDB CDC CLIs + SQLite Extension
-- **`talonsearch-pg-cdc`:** Reads `DATABASE_URL` and `PG*` env vars; `mapping.json` (object or array): `{ schema, table, id_col, title_col, code_col?, body_col?, tenant_id_col?, category_col?, status_col?, year_col?, index_dir?, index_schema?, backfill_where?, soft_delete_col?, soft_delete_value? }`. Supports `--create-slot`, `--failover-slot` (PG 17+), `--backfill`, `--reconnect-max-ms`, `--max-reconnects`.
-- **`talonsearch-mysql-cdc`:** Pure-Rust MySQL 5.7/8.x & MariaDB 10.x/11.x Binlog v4 RBR streamer (`MYSQL_URL` / `MYSQL_*`, `mysql_native_password` + `caching_sha2_password`, `rustls` TLS, `INFORMATION_SCHEMA` column + `ENUM` introspection, consistent-snapshot `--backfill`, per-table `index_dir`, soft-delete rules, durable `binlog.checkpoint` resume).
-- **`talonsearch-sqlite`:** Loadable SQLite virtual-table extension (`libtalonsearch_sqlite.{so,dylib,dll}`): `CREATE VIRTUAL TABLE docs USING talonsearch(path='./idx', stemmer='english', mode='rw|ro_live')`, `WHERE docs MATCH '...'`, `score`, `snippet`, pushed-down filters, `rowid` point lookup, transactional `INSERT`/`UPDATE`/`DELETE`, and `talonsearch_version()`.
-
-## Common Pitfalls to Avoid
-- `need_exact_total` defaults to `false` across all transports (Block-Max WAND early-terminates for speed; pass `need_exact_total: true` for exact pagination counts).
-- Multi-term unquoted queries default to OR with proximity boost; write uppercase `a AND b` or `require_all: true` for strict intersection, and `-term` or `NOT term` for exclusion. Space-separated multi-infix (`*health* *care*`) defaults to AND; use `*a*|*b*` or `*ab* OR *cd*` for multi-infix OR. Nested parentheses and compound mixed clauses (`"phrase" AND term`) are not supported.
-- Snippets (`highlight_body: true`) highlight `terms` (centered on the densest multi-term cluster wrapping all matched terms), `phrase`, `prefix` (`worktree*`), and `infix`/`infix_terms` queries with unescaped `<mark>...</mark>` by default; `fuzzy` and `match_all` return hits without snippets. Sanitize or escape before inserting as raw HTML.
-- `POST /indexes/:name` with `jsonl_path` requires starting `talonsearchd` with `--allow-local-import`; recreating an existing index returns `409 Conflict`.
-- Unknown filter keys, unknown POST search keys, and unknown GET query parameters return `400 Bad Request` (fail-closed) instead of silently running unfiltered.
-- Contiguous-range ACL pushdown depends on the segment clustering prefix `(tenant_id, status, year DESC, id)`; filters off that prefix automatically use cached Roaring bitmaps with conjunction pushdown (and pure exclusions fold zero-copy into segment tombstones).
-- PostgreSQL CDC requires `wal_level = logical`, `CREATE PUBLICATION`, `REPLICATION` role, and integer PKs (or text PKs with `id_type: "string"`); MySQL/MariaDB CDC requires `binlog_format = ROW`, `binlog_row_image = FULL`, and `REPLICATION SLAVE, REPLICATION CLIENT, SELECT`. Use `--sslrootcert` or `--sslmode no-verify` for self-signed certs. Run `talonsearchd --read-only-live` or `openReadOnlyLive` to read a CDC-owned index.
+## Databases + SQLite
+- `talonsearch serve` with a `source` follows PostgreSQL (`wal_level = logical`, a role with `REPLICATION`) and MySQL/MariaDB (`binlog_format = ROW`, `binlog_row_image = FULL`, `REPLICATION SLAVE, REPLICATION CLIENT, SELECT`). `talonsearch-pg-cdc` and `talonsearch-mysql-cdc` do the same as separate programs with a `mapping.json`: [guide](docs/guide.md#postgresql-pgoutput-logical-replication-cdc).
+- SQLite extension `libtalonsearch_sqlite`: `CREATE VIRTUAL TABLE docs USING talonsearch(path='./idx', stemmer='english', mode='rw|ro_live')`, then `WHERE docs MATCH '...'` with `score`, `snippet` and filters.
 
 ## Full Docs
 - [README.md](README.md) — overview, quick start, and headline benchmarks
-- [docs/guide.md](docs/guide.md) — schema mapping, HTTP API, framework handlers, SQLite, and Postgres/MySQL CDC
-- [docs/benchmarks.md](docs/benchmarks.md) — complete 12-engine, 10-query latency, 10M scaling, and methodology
-- [docs/architecture.md](docs/architecture.md) — workspace layout, `segment-v2.2` / `dict.zst` v7 format, and memory profile
+- [docs/guide.md](docs/guide.md) — every setting, HTTP API, framework handlers, SQLite, and databases
+- [docs/benchmarks.md](docs/benchmarks.md) — 12 engines compared, and the method
+- [docs/architecture.md](docs/architecture.md) — code layout, file format, how searches and writes work

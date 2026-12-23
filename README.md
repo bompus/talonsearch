@@ -25,7 +25,15 @@ Run it inside your app or as a small server. It can fill itself from PostgreSQL,
 ```ts
 import { TalonNativeIndex } from "talonsearch/native"; // Bun or Node.js
 
-using products = TalonNativeIndex.openOrCreate("./products", {
+type Product = {
+  id: number;
+  name: string;
+  description: string;
+  account_id: number;
+  price: number;
+};
+
+using products = TalonNativeIndex.openOrCreate<Product>("./products", {
   schema: {
     fields: { title: "name", body: "description", tenant_id: "account_id" },
     stored: ["price"],
@@ -37,8 +45,8 @@ products.upsert([
 ]);
 products.update(1, { price: 9 }); // changes only the price
 
-products.search("mugs", { filter: { account_id: 7 }, include_docs: true });
-// finds "Enamel mug": "mugs" matches "mug"
+const found = products.search("mugs", { filter: { account_id: 7 }, include_docs: true });
+console.log(found.hits[0]?.doc?.name); // Enamel mug
 ```
 
 **Good fit**
@@ -72,37 +80,53 @@ Releases come with prebuilt packages and programs, so you won't need Rust. The f
 
 ### Inside your app
 
-The example at the top is TypeScript. The other languages work the same way:
+The example at the top is TypeScript. The other languages do the same with the same index:
 
 ```python
 from talonsearch import TalonNativeIndex
 
-with TalonNativeIndex.open_or_create("./products") as index:
-    index.upsert({"id": 1, "title": "Enamel mug", "body": "For camping"})
-    index.search("mugs", include_docs=True)
+schema = {
+    "fields": {"title": "name", "body": "description", "tenant_id": "account_id"},
+    "stored": ["price"],
+}
+mug = {"id": 1, "name": "Enamel mug", "description": "For camping", "account_id": 7, "price": 9}
+
+with TalonNativeIndex.open_or_create("./products", schema=schema) as products:
+    products.upsert(mug)
+    found = products.search("mugs", filter={"account_id": 7}, include_docs=True)
+    print(found["hits"][0]["doc"]["name"])  # Enamel mug
 ```
 
 ```php
-$index = TalonSearch\TalonNativeIndex::openOrCreate('./products');
-$index->upsert(['id' => 1, 'title' => 'Enamel mug', 'body' => 'For camping']);
-$index->search('mugs', ['include_docs' => true]);
+$products = TalonSearch\TalonNativeIndex::openOrCreate('./products', [
+    'fields' => ['title' => 'name', 'body' => 'description', 'tenant_id' => 'account_id'],
+    'stored' => ['price'],
+]);
+$products->upsert(['id' => 1, 'name' => 'Enamel mug', 'description' => 'For camping', 'account_id' => 7, 'price' => 9]);
+$found = $products->search('mugs', ['filter' => ['account_id' => 7], 'include_docs' => true]);
 ```
 
 ```go
-index, err := talonsearch.OpenOrCreateNative("./products", nil)
-index.Upsert(talonsearch.Doc{ID: 1, Title: "Enamel mug", Body: "For camping"})
-index.Search("mugs", &talonsearch.SearchOptions{IncludeDocs: true})
+products, err := talonsearch.OpenOrCreateNative("./products", &talonsearch.NativeOptions{Schema: &talonsearch.Schema{
+	Fields: &talonsearch.FieldMap{Title: talonsearch.Sources{"name"}, Body: talonsearch.Sources{"description"}, TenantID: "account_id"},
+	Stored: []string{"price"},
+}})
+_, err = products.Upsert(map[string]any{"id": 1, "name": "Enamel mug", "description": "For camping", "account_id": 7, "price": 9})
+found, err := products.Search("mugs", &talonsearch.SearchOptions{
+	Filter:      &talonsearch.FilterSpec{Fields: map[string]any{"account_id": 7}},
+	IncludeDocs: true,
+})
 ```
 
 ```sql
-CREATE VIRTUAL TABLE products USING talonsearch(path='./products'); -- in SQLite
+CREATE VIRTUAL TABLE notes USING talonsearch(path='./notes'); -- in SQLite
 ```
 
 ### As a server, filled from your database
 
 Describe your indexes in `talonsearch.json`. `talonsearch init` drafts one from your database when `DATABASE_URL` is set.
 
-```json
+```json talonsearch.json
 {
   "indexes": {
     "products": {
@@ -124,8 +148,10 @@ Search it from any language, or with a plain HTTP request:
 ```ts
 import { TalonHttpClient } from "talonsearch";
 
-const products = new TalonHttpClient().index("products");
-await products.search("enamel mug", { filter: { account_id: 7 }, include_docs: true });
+const client = new TalonHttpClient({ baseUrl: "http://127.0.0.1:7700" });
+const products = client.index("products");
+const found = await products.search("enamel mug", { filter: { account_id: 7 } });
+console.log(found.hits.length); // 1
 ```
 
 ```bash
@@ -144,7 +170,7 @@ cargo build --release --workspace
 
 ## Adding and changing documents
 
-The same calls work in every language, over HTTP and in process:
+The same calls work in every language, over HTTP and in process ([how each language writes them](docs/guide.md#the-calls-in-each-language)):
 
 | Call                  | What it does                                                             |
 | --------------------- | ------------------------------------------------------------------------ |

@@ -53,7 +53,7 @@ products.search("@name mug", { filter: { account_id: 7, state: ["active", "new"]
 ```
 
 - **Joining fields:** `title`, `code` and `body` accept a list. The joined text is one field for searching. Results return it as `body` unless every part is also in `stored`; then they return the parts.
-- **`stored`:** extra fields, of any JSON type, kept with the document and returned with it. They are not searched or filtered.
+- **`stored`:** extra fields, of any JSON type, kept with the document and returned with it. They are not searched or filtered. To search a list of tags, see [searching tags](#searching-tags).
 - **`unknown_fields`:** what happens to a field you neither mapped nor stored. `"error"` (the default) rejects the document, `"ignore"` drops the field, `"store"` keeps it.
 - **`id_type: "string"`:** IDs up to 512 bytes. The index keeps a 64-bit hash of each and checks for clashes; two different IDs with the same hash are refused, never mixed up. Sorting by `id_asc` or `id_desc` is not meaningful for these.
 - **Text identifiers for customers:** `tenant_id` holds whole numbers. If your account IDs are text, map them to `category` or `status`.
@@ -62,6 +62,23 @@ products.search("@name mug", { filter: { account_id: 7, state: ["active", "new"]
 - **Clear names:** a filter field cannot read a name the engine uses for a different filter, such as `category` from `tenant_id`. Creating that index is an error.
 
 These settings are fixed when an index is created. Opening it with different ones is an error, so rebuild the index to change them.
+
+### Searching tags
+
+A product with `"tags": ["hiking", "gear"]` is found by `hiking` only if `tags` is part of a searched field. With every part of `body` in `stored`, results return `tags` as the list it was:
+
+```json
+{
+  "fields": { "body": ["body", "tags"], "category": "kind" },
+  "stored": ["price", "body", "tags"]
+}
+```
+
+| You want to                               | Put the field in                                                        |
+| ----------------------------------------- | ----------------------------------------------------------------------- |
+| Find documents by its words               | `title`, `code` or `body` in `fields`. It can be a text or a list       |
+| Get it back with results, such as a price | `stored`. That alone does not make it searchable                        |
+| Filter on it, count it in facets          | `category`, `status`, `tenant_id` or `year` in `fields`. One value each |
 
 ### Filtering
 
@@ -108,11 +125,38 @@ An empty list matches nothing. Setting the same field twice, through its two nam
 - **Writes that must survive a power loss:** a finished write survives a crash of the program, but a power loss can undo the last few seconds. Call `persist()` (Go: `Persist`) after a write that matters. It returns once everything written before it is on disk. Calls that arrive together share one disk sync, and other writes and searches go on meanwhile. `sync` does this on its own when it finishes.
 - **Updating a joined field:** to change one part, send every part, or list the parts in `stored` so the engine can rebuild the text.
 
+### The calls in each language
+
+| Operation               | TypeScript                      | Python                          | PHP                                 | Go                                                     |
+| ----------------------- | ------------------------------- | ------------------------------- | ----------------------------------- | ------------------------------------------------------ |
+| Open or create          | `openOrCreate(dir, { schema })` | `open_or_create(dir, schema=…)` | `openOrCreate($dir, $schema)`       | `OpenOrCreateNative(dir, &NativeOptions{Schema: …})`   |
+| Build from a file       | `buildAndOpen(file, dir, {…})`  | `build_and_open(file, dir, …)`  | `buildAndOpen($file, $dir, …)`      | `BuildAndOpenNative(file, dir, &NativeOptions{…})`     |
+| Open from the config    | `fromConfig(name)`              | `from_config(name)`             | `fromConfig($name)`                 | `OpenFromConfig(name, "talonsearch.json")`             |
+| The same, for reading   | `{ readOnly: true }`            | `read_only=True`                | `readOnly: true`                    | `OpenReadOnlyFromConfig(name, "talonsearch.json")`     |
+| Update one              | `update(id, changes)`           | `update(id, changes)`           | `update($id, $changes)`             | `Update(id, changes)`                                  |
+| Update many             | `update(docs)`                  | `update(docs)`                  | `update($docs)`                     | `UpdateMany(docs)`                                     |
+| Sync                    | `sync(docs)`                    | `sync(docs)`                    | `sync($docs)`                       | `Sync(docs, nil)`                                      |
+| Sync one customer       | `{ filter: {…} }`               | `filter={…}`                    | `filter: […]`                       | `&SyncOptions{Filter: &FilterSpec{…}}`                 |
+| Let a sync empty it     | `{ allowEmpty: true }`          | `allow_empty=True`              | `allowEmpty: true`                  | `&SyncOptions{AllowEmpty: true}`                       |
+| Count facets            | `{ need_facets: true }`         | `need_facets=True`              | `['need_facets' => true]`           | `&SearchOptions{NeedFacets: true}`                     |
+| Filter on your own name | `{ filter: { account_id: 7 } }` | `filter={"account_id": 7}`      | `['filter' => ['account_id' => 7]]` | `&FilterSpec{Fields: map[string]any{"account_id": 7}}` |
+
+Over HTTP the calls that write or search are the same, with the index name first, and in Go a context before it. In TypeScript, `client.index(name)` leaves out the name.
+
 ### Making an index match its source
 
 ```ts
 const report = await products.sync(allRows()); // { written: 12, unchanged: 48210, deleted: 3 }
 ```
+
+The same from a file or a database, or over HTTP:
+
+| The documents are in           | Use                                                                                                      | To let it empty the index |
+| ------------------------------ | -------------------------------------------------------------------------------------------------------- | ------------------------- |
+| Your program                   | `sync(docs)`                                                                                             | `allowEmpty`              |
+| A file                         | `talonsearch import <index> <file> --replace`                                                            | `--allow-empty`           |
+| A PostgreSQL or MySQL database | `talonsearch sync <index>`, for an index with a [`source`](#talonsearchjson-and-the-talonsearch-command) | `--allow-empty`           |
+| An HTTP request                | `PUT /indexes/:name/documents`, or a session                                                             | `allow_empty`             |
 
 - Unchanged documents are skipped, so running it often is cheap.
 - Nothing is deleted until every document has arrived. If the source fails partway, the old documents stay.
@@ -159,6 +203,8 @@ One file describes every index, and each client can open it too.
 | `talonsearch search <index> <query>` | Runs one search                                                                      |
 
 Results are JSON on stdout and messages go to stderr. A command that fails exits with status 1.
+
+**CSV:** the first line names the fields, and an empty cell means no value. CSV has no types, so a stored field comes back as text: `12.34` becomes `"12.34"`. Use JSONL to keep numbers, booleans and lists. IDs and mapped fields such as `year` are read as numbers where they need to be.
 
 **Settings:** `data_dir` (relative to the file), `http` (`"none"` for no TCP), `http_unix`, `cors_origin`, `slow_ms` and `slow_words` ([slow searches](#finding-slow-searches)), and `indexes`. Each index takes any [schema setting](#indexschema-schemajson) and an optional `source`. A text setting or a source `url` starting with `$` is read from the environment, so passwords stay out of the file.
 
@@ -304,6 +350,8 @@ talonsearchd \
 - Start with `--read-only-live` (`TALONSEARCH_READ_ONLY_LIVE=1`) when serving an index directory owned by `talonsearch-pg-cdc` or `talonsearch-mysql-cdc` (avoids `writer.lock` conflict and syncs live via `state.shm`).
 - HTTP limits: `64 MiB` max body, `64 KiB` max headers, `60 s` total read deadline, `30 s` write timeout, up to `10,000` concurrent idle keep-alive sockets on Unix (`1,024` on Windows); `Transfer-Encoding: chunked` returns `501` (send `Content-Length`). Error JSON always includes `{"ok":false,"code":"<machine_code>","error":"<message>"}`.
 
+`need_exact_total`, `need_facets` and `enable_proximity_boost` have the same names in a query string and in a JSON body. The short forms `exact_total`, `facets` and `proximity` work only in a query string.
+
 | Method & Route                             | Purpose                                                                                                                                                                                                                                                                                                                                   |
 | ------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `GET /`                                    | Service name, version, and supported route list                                                                                                                                                                                                                                                                                           |
@@ -314,7 +362,7 @@ talonsearchd \
 | `POST /indexes/:name`                      | Create empty index or build from `jsonl_path` (`409` if exists; requires `--allow-local-import` for `jsonl_path`)                                                                                                                                                                                                                         |
 | `DELETE /indexes/:name`                    | Unload and remove an index directory                                                                                                                                                                                                                                                                                                      |
 | `GET /indexes/:name/stats`                 | `documents` that a search can find, the schema, `meta` and `segment_count` of the segments, and `l0_docs` still in memory                                                                                                                                                                                                                 |
-| `GET /indexes/:name/search?q=...&limit=20` | Query-string search (`offset`, `tenant_id`, `status`, `category`, `year_min`, `year_max`, `sort_by`, `exact_total`, `facets`, `proximity`, `highlight_body`, `highlight_pre`, `highlight_post`, `snippet_chars`, `include_docs`, `explain`, `profile`, `w_title`, `w_code`, `w_body`)                                                     |
+| `GET /indexes/:name/search?q=...&limit=20` | Query-string search (`offset`, `tenant_id`, `status`, `category`, `year_min`, `year_max`, `sort_by`, `need_exact_total`, `need_facets`, `enable_proximity_boost`, `highlight_body`, `highlight_pre`, `highlight_post`, `snippet_chars`, `include_docs`, `explain`, `profile`, `w_title`, `w_code`, `w_body`)                              |
 | `POST /indexes/:name/search`               | JSON search (`{ "q": "..." }` or structured `{ "query": { "kind": "..." } }`, supports `filter`, `exclude_terms`, `field_weights`, `sort_by`, `limit`, `offset`, `need_exact_total`, `need_facets`, `enable_proximity_boost`, `include_docs`, `highlight_body`, `highlight_pre`, `highlight_post`, `snippet_chars`, `explain`, `profile`) |
 | `POST /indexes/:name/msearch`              | Batch up to 128 searches in one round-trip (`{ "requests": [...] }` or bare JSON array; parallelized via Rayon when `>= 4`)                                                                                                                                                                                                               |
 | `POST /indexes/:name/documents`            | Add or replace: one JSON object, a JSON array, or NDJSON                                                                                                                                                                                                                                                                                  |
