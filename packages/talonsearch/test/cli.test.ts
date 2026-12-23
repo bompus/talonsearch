@@ -89,15 +89,17 @@ async function freePort(): Promise<number> {
   return free ? port : freePort();
 }
 
+/** Asks `fn` again until it has something. `null` counts as nothing, as it is what the `exitCode` and
+ * `signalCode` of a running process are. */
 async function until<T>(
   label: string | (() => string),
-  fn: () => Promise<T | undefined | false>,
+  fn: () => Promise<T | undefined | null | false>,
   seconds = 20,
 ): Promise<T> {
   const deadline = Date.now() + seconds * 1000;
   for (;;) {
     const v = await fn().catch(() => undefined);
-    if (v !== undefined && v !== false) {
+    if (v !== undefined && v !== null && v !== false) {
       return v;
     }
     if (Date.now() > deadline) {
