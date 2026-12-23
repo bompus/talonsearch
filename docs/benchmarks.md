@@ -62,7 +62,7 @@ At 10 million documents, as a server:
 - **Part of a word is the one it loses.** SQLite returns any 20 matches in 0.004 ms. TalonSearch takes 0.16 ms to rank and count all 24,942, or 0.15 ms in process.
 - **Build:** 12.6 s. Elasticsearch is next and takes 2.9 times as long.
 - **Index size:** 1.66 GiB, with the stored text. ParadeDB is next, 21% larger, and keeps the documents in a table that is not counted.
-- **Memory:** 206 MiB as a server, 241 MiB for a process with the library in it. Meilisearch is next with 1,081 MiB, 5.3 times as much as the server.
+- **Memory:** 206 MiB as a server, 241 MiB for a process with the library in it. Meilisearch is next with 1,048 MiB, 5.1 times as much as the server.
 - **Growth:** from 200,000 to 10 million documents, 50 times as many, a common word takes the server 7.4 times as long. In process, without the cost of the connection, it goes from 0.001 to 0.050 ms, 50 times as long. Elasticsearch and Solr hardly slow down (1.04 and 1.45 times) but start at about 1 ms or more. PostgreSQL's own search takes 60 times as long.
 
 ## How this was measured
@@ -75,9 +75,9 @@ Sizes are in MiB (1,048,576 bytes) and GiB (1,024 MiB). The documents come from 
 - **Steps.** Build the index, stop, take its files out of the system's cache, start again, run nine kinds of search, read memory, then write and find new documents. Each engine runs alone. The figures are medians of 3 runs, or 2 at 10 million documents, where a few times are up to 2.5 times as long in one run as in the other.
 - **Memory** is what the engine's processes hold, with shared pages counted once. A Java heap and PostgreSQL's buffers fill to the size they are given, so those figures say more about the settings than about the need.
 - **Index size** leaves out the table that PostgreSQL, its extensions and SQLite keep the documents in. With it, ParadeDB takes 7.9 GiB at 10 million documents and SQLite 17.1 GiB. TalonSearch's figure includes the stored text.
-- **Same questions, not always the same work.** Each engine gets the same ten kinds of search in its own query language, and returns 20 results. Where an engine counts every match, the counts agree at every size for word forms, part of a word, a rare word and the filtered search. In other searches many engines, TalonSearch among them, stop before they have counted every match.
+- **Same questions, not always the same work.** Each engine gets the same ten kinds of search in its own query language, and returns the IDs of 20 results, plus the snippets in the snippet search. Where an engine counts every match, the counts agree at every size for word forms, part of a word, a rare word and the filtered search. In other searches many engines, TalonSearch among them, stop before they have counted every match.
 - **Part of a word:** PostgreSQL, TigerData, ParadeDB, PGroonga, Meilisearch and SQLite return any 20 matches. The others that have it rank the matches first. SQLite's time for ranking and counting them comes from a separate run at 1 million documents.
-- **Settings that are off by default.** Manticore looks for typos with its Buddy helper program, PGroonga with `fuzzy_max_distance_ratio` 0.34, and Meilisearch for parts of words with its experimental `CONTAINS` filter. They were on for the whole run, so the build, size and memory figures include them. `CONTAINS` costs Meilisearch most of all: without it, its index took 16.7 GiB at 10 million documents in an earlier run, not 25.1.
+- **Settings that are off by default.** Manticore looks for typos with its Buddy helper program, PGroonga with `fuzzy_max_distance_ratio` 0.34, and Meilisearch for parts of words with its experimental `CONTAINS` filter. They were on for the whole run, so the build, size and memory figures include them. `CONTAINS` costs Meilisearch most of all: without it, its index took 16.7 GiB at 10 million documents in an earlier run, not 24.9.
 - **Typos.** PGroonga's setting acts only when nothing else matches. It finds `reimbursment` through word forms, so that column shows its ordinary search. For `handbok`, which only the setting finds, it takes 943 ms at 10 million documents, and Manticore 9.8 ms. PostgreSQL and TigerData look for the typo in titles and codes only. SQLite and Sphinx have no typo search of their own. Typesense finds nothing for a phrase [when word forms are on](https://github.com/typesense/typesense/issues/2672).
 - **Not tuned.** The searches run one at a time, on made-up English text, and no engine's experts have checked the settings. The harness is outside this repository; the results are in [bench/results/compare-10m.json](../bench/results/compare-10m.json).
 
@@ -93,20 +93,20 @@ TalonSearch first, then alphabetical. The last column is at 1 million documents.
 | Apache Solr             | 9.11.0                    | Apache-2.0    |    10/10    | None                                                    |                 7.34 ms |
 | Elasticsearch           | 9.6.0                     | ELv2/AGPL     |    10/10    | None                                                    |                 9.65 ms |
 | Manticore Search RT     | 32.1.3                    | GPLv3         |    10/10    | Typo matching needs its Buddy helper program            |                 0.39 ms |
-| Meilisearch             | 1.60.2                    | MIT           |    10/10    | Substring search is experimental and unranked           |               331.85 ms |
+| Meilisearch             | 1.60.2                    | MIT           |    10/10    | Substring search is experimental and unranked           |               321.78 ms |
 | ParadeDB pg_search      | 0.28.3 (PG 19.0)          | AGPL-3.0      |    10/10    | Ties can change order between runs                      |                 0.89 ms |
 | PGroonga                | 4.1.1 / Groonga 16.0.0    | PG/LGPL       |    10/10    | Typo matching only when nothing else matches            |                 3.89 ms |
 | PostgreSQL 19 Core      | 19.0 (tsvector + pg_trgm) | PostgreSQL    |    10/10    | Slow typo matching; ties can change order between runs  |                 0.40 ms |
 | Sphinx Search           | 3.9.1 (plain + RT Q10)    | Prop./GPL     |    9/10     | No typo matching; live updates need a second index type |                 0.17 ms |
 | SQLite FTS5             | 3.54.1 (bun:sqlite)       | Public Domain |    9/10     | No typo matching; filters run after the search          |                 0.17 ms |
 | TigerData pg_textsearch | 1.6.1 + pg_trgm (PG 19.0) | PostgreSQL    |    10/10    | Slow typo matching                                      |                 0.29 ms |
-| Typesense               | 30.2                      | GPLv3         |    9/10     | No phrases with word forms                              |                 0.77 ms |
+| Typesense               | 30.2                      | GPLv3         |    9/10     | No phrases with word forms                              |                 0.57 ms |
 
 <!-- engines:end -->
 
 ## Multi-million-document scaling (200K → 10M docs)
 
-Measured directly with `bun bench/scaling.ts` on the exact same Protocol v2 corpus generator (`~666 B/doc`, seed `20261220`, 12 build threads, `256 MiB` bounded-RAM waves, [bench/results/scaling-10m.json](../bench/results/scaling-10m.json)). Each size is built 3 times and searched in 5 fresh processes and 5 fresh servers, and the table has the medians. It is a separate run from the 12-engine one above, so the times differ a little.
+Measured with `bun bench/scaling.ts`, which times each search with [Tinybench](https://github.com/tinylibs/tinybench), on the exact same Protocol v2 corpus generator (`~666 B/doc`, seed `20261220`, 12 build threads, `256 MiB` bounded-RAM waves, [bench/results/scaling-10m.json](../bench/results/scaling-10m.json)). Each size is built 3 times and searched in 5 fresh processes and 5 fresh servers, and the table has the medians. It is a separate run from the 12-engine one above, so the times differ a little.
 
 Server memory is read with the index files out of the system's cache at the start, so it counts the server's own memory and the parts of the index the searches read. With the files already cached, the system can count more of them, and take them back whenever it needs the memory.
 
@@ -114,15 +114,15 @@ Server memory is read with the index files out of the system's cache at the star
 
 | Documents | Raw JSON (MiB) | Build (s) | Documents per second | Index on disk (MiB) | Server memory (MiB) | Common word (ms) | Boolean OR (ms) | Phrase (ms) | Substring (ms) | Filtered (ms) | Write, then find (ms) |
 | --------: | -------------: | --------: | -------------------: | ------------------: | ------------------: | ---------------: | --------------: | ----------: | -------------: | ------------: | --------------------: |
-| 200K docs |         121.28 |      0.23 |              851,064 |               33.83 |                 8.9 |            0.002 |           0.017 |       0.021 |          0.004 |         0.005 |                 0.008 |
-|   1M docs |         606.82 |      1.15 |              871,840 |              169.18 |                12.5 |            0.025 |           0.047 |       0.059 |          0.031 |         0.027 |                 0.006 |
-| 2.5M docs |       1,520.08 |      2.98 |              840,054 |              423.41 |                25.2 |            0.032 |           0.047 |       0.073 |          0.089 |         0.059 |                 0.006 |
-|   5M docs |       3,042.17 |      5.95 |              840,477 |              847.36 |                41.2 |            0.044 |           0.086 |       0.097 |           0.10 |         0.068 |                 0.007 |
-|  10M docs |       6,086.34 |     11.68 |              856,311 |            1,695.27 |                71.7 |            0.069 |            0.12 |        0.14 |           0.16 |          0.11 |                 0.010 |
+| 200K docs |         121.28 |      0.23 |              858,369 |               33.83 |                 9.0 |            0.002 |           0.017 |       0.021 |          0.004 |         0.005 |                 0.006 |
+|   1M docs |         606.82 |      1.15 |              871,080 |              169.18 |                12.5 |            0.025 |           0.047 |       0.060 |          0.032 |         0.027 |                 0.006 |
+| 2.5M docs |       1,520.08 |      2.84 |              879,972 |              423.41 |                25.2 |            0.031 |           0.046 |       0.068 |          0.078 |         0.055 |                 0.006 |
+|   5M docs |       3,042.17 |      5.70 |              876,732 |              847.36 |                41.4 |            0.044 |           0.066 |       0.095 |          0.098 |         0.070 |                 0.007 |
+|  10M docs |       6,086.34 |     12.26 |              815,528 |            1,695.27 |                71.6 |            0.070 |            0.10 |        0.13 |           0.14 |         0.083 |                 0.009 |
 
 <!-- scaling:end -->
 
-The searches above ran in process. At 10,000,000 documents, the server answers a common word in 0.059 ms, a Boolean OR in 0.14 ms, a phrase in 0.17 ms, a filtered search in 0.13 ms, and 20 highlighted snippets in 0.18 ms. Fetching one document takes 0.002 ms or less in process at every size, and writing one and finding it 0.006 to 0.010 ms.
+The searches above ran in process. At 10,000,000 documents, the server answers a common word in 0.077 ms, a Boolean OR in 0.12 ms, a phrase in 0.14 ms, a filtered search in 0.11 ms, and 20 highlighted snippets in 0.14 ms. Fetching one document takes 0.002 ms or less in process at every size, and writing one and finding it 0.006 to 0.009 ms.
 
 The server's memory is lower here than in the 12-engine run: 12.5 MiB against 27 at 1 million documents, and 72 against 206 at 10 million. Here it is read after five kinds of search, there after nine. The first search for part of a word or with a typo unpacks each segment's word lists into memory, and the server keeps them.
 
@@ -140,14 +140,14 @@ The server's memory is lower here than in the 12-engine run: 12.5 MiB against 27
 | Apache Solr                  |     168.8 |       3,444 |        8,909 |        1.45 |           43.54 |        5.95 |        3.47 |                1.01 |      0.83 |         11.44 |      5.99 |          3.36 |              9.47 |
 | Elasticsearch                |      37.0 |       5,185 |       18,145 |        3.29 |           22.72 |        3.84 |        3.53 |                5.14 |      1.87 |          8.50 |      2.47 |          4.42 |             10.28 |
 | Manticore Search RT          |     414.9 |       7,436 |        1,266 |        5.16 |            7.06 |        9.90 |       55.73 |                0.37 |      0.30 |          8.08 |      6.28 |         28.09 |              0.42 |
-| Meilisearch                  |     148.3 |      25,671 |        1,081 |       11.93 |            8.93 |       14.94 |       12.21 |              246.50 |      2.53 |         10.56 |     15.32 |         20.56 |             2,215 |
+| Meilisearch                  |     142.3 |      25,545 |        1,048 |       11.33 |            8.19 |       13.73 |       11.14 |              237.06 |      1.71 |          7.26 |     11.29 |         10.95 |             2,179 |
 | ParadeDB pg_search           |      45.7 |       2,044 |        3,633 |       13.03 |           15.77 |       15.97 |       35.05 |               25.93 |      0.66 |         18.99 |      8.88 |          9.96 |              0.90 |
 | PGroonga                     |     402.4 |      13,057 |        6,592 |      918.03 |           1,145 |       1,250 |       1,015 |               56.16 |     47.70 |        334.53 |    902.85 |         2,534 |             47.66 |
 | PostgreSQL 19 Core           |     378.5 |       3,412 |        8,433 |       1,053 |           1,346 |       2,019 |       3,284 |                4.24 |     18.80 |        290.57 |     3,047 |         2,427 |              0.24 |
 | Sphinx Search                |     136.2 |      10,465 |        5,405 |       75.69 |           81.07 |      438.26 |      688.12 |                1.56 |      1.52 |        108.21 |       N/A |        346.08 |              0.25 |
 | SQLite FTS5                  |     212.9 |       5,995 |        1,109 |      315.79 |          532.61 |      691.96 |      471.60 |           **0.004** |     16.02 |         1,092 |       N/A |        428.45 |              0.17 |
 | TigerData pg_textsearch      |     120.4 |       4,554 |        4,524 |        1.43 |           13.23 |       34.66 |       49.15 |                4.49 |      0.57 |         18.68 |     3,018 |         32.02 |              0.70 |
-| Typesense                    |     759.7 |      10,175 |        5,705 |      165.61 |          236.93 |      618.78 |         N/A |              112.81 |      5.39 |        308.46 |    166.92 |        306.79 |              0.76 |
+| Typesense                    |     763.4 |      10,209 |        5,698 |      165.40 |          234.37 |      627.51 |         N/A |              112.56 |      4.17 |        306.20 |    164.98 |        309.61 |              1.36 |
 
 <!-- compare-10m:end -->
 
@@ -165,14 +165,14 @@ The server's memory is lower here than in the 12-engine run: 12.5 MiB against 27
 | Apache Solr                  |      13.5 |         336 |        8,850 |        1.43 |            6.40 |        2.31 |        2.62 |                0.48 |      0.42 |          1.95 |      2.51 |          2.88 |              7.34 |
 | Elasticsearch                |       5.5 |         366 |       17,431 |        3.08 |            3.22 |        2.91 |        2.86 |                1.77 |      1.34 |          2.13 |      2.23 |          3.71 |              9.65 |
 | Manticore Search RT          |      40.6 |         743 |          230 |        0.79 |            1.05 |        1.63 |        8.72 |                0.21 |      0.20 |          1.04 |      1.55 |          5.24 |              0.39 |
-| Meilisearch                  |      15.2 |       2,691 |          398 |        2.25 |            1.46 |        2.20 |        1.73 |               35.13 |      0.64 |          1.53 |      2.17 |          2.81 |            331.85 |
+| Meilisearch                  |      14.8 |       2,690 |          401 |        1.79 |            1.64 |        2.39 |        2.38 |               34.20 |      0.76 |          1.73 |      2.40 |          2.52 |            321.78 |
 | ParadeDB pg_search           |       4.0 |         208 |          700 |        2.31 |            3.09 |        4.70 |        7.25 |                3.41 |      0.25 |          3.51 |      1.57 |          1.50 |              0.89 |
 | PGroonga                     |      40.0 |       1,413 |          917 |       83.99 |          101.70 |      116.56 |       95.26 |                2.68 |     13.80 |         24.52 |     86.28 |        254.95 |              3.89 |
 | PostgreSQL 19 Core           |      37.0 |         337 |        1,611 |       93.29 |          148.78 |      219.76 |      316.42 |                0.31 |      1.25 |         20.77 |    753.70 |        218.45 |              0.40 |
 | Sphinx Search                |      13.3 |       1,047 |          758 |        6.92 |            9.24 |       53.83 |       81.76 |                0.21 |      0.17 |         10.76 |       N/A |         42.05 |              0.17 |
 | SQLite FTS5                  |      16.0 |         593 |          584 |       29.59 |           50.50 |       64.92 |       44.53 |           **0.003** |      0.62 |         46.25 |       N/A |         41.19 |              0.17 |
 | TigerData pg_textsearch      |      13.2 |         441 |        1,326 |        0.29 |            1.49 |        3.49 |        9.49 |                0.39 |     0.068 |          3.90 |    764.04 |          8.12 |              0.29 |
-| Typesense                    |      72.2 |       1,205 |        1,554 |       20.04 |           29.00 |      146.24 |         N/A |               12.52 |      2.64 |         31.60 |     18.37 |         37.83 |              0.77 |
+| Typesense                    |      73.6 |       1,206 |        1,678 |       19.07 |           27.66 |      143.34 |         N/A |               11.56 |      0.92 |         30.46 |     18.87 |         37.50 |              0.57 |
 
 <!-- compare-1m:end -->
 
@@ -190,14 +190,14 @@ The server's memory is lower here than in the 12-engine run: 12.5 MiB against 27
 | Apache Solr                  |       3.6 |          52 |        8,830 |        1.00 |            1.65 |        1.49 |        2.00 |                0.32 |      0.33 |          0.72 |      1.26 |          2.65 |              7.69 |
 | Elasticsearch                |       1.7 |          74 |       17,339 |        3.17 |            2.74 |        3.95 |        2.70 |                1.74 |      1.24 |          1.65 |      1.84 |          3.30 |              9.46 |
 | Manticore Search RT          |       8.7 |         149 |          143 |        0.44 |            0.45 |        0.57 |        2.52 |                0.24 |      0.23 |          0.38 |      1.22 |          2.17 |              0.39 |
-| Meilisearch                  |       2.7 |         539 |          268 |        0.98 |            0.87 |        0.94 |        0.94 |               11.04 |      0.55 |          0.75 |      0.79 |          1.99 |            128.78 |
+| Meilisearch                  |       2.6 |         542 |          268 |        0.64 |            0.70 |        0.73 |        0.75 |               10.07 |      0.82 |          1.18 |      1.27 |          1.71 |            116.36 |
 | ParadeDB pg_search           |       1.1 |          45 |          426 |        0.72 |            0.95 |        0.94 |        1.76 |                1.45 |      0.21 |          1.10 |      0.56 |          0.74 |              0.90 |
 | PGroonga                     |       8.5 |         477 |          413 |       18.96 |           24.37 |       26.24 |       21.43 |                0.76 |      0.34 |          4.77 |     21.51 |        120.97 |              4.03 |
 | PostgreSQL 19 Core           |       8.0 |          77 |          479 |       17.60 |           35.59 |       51.17 |       62.17 |               0.054 |      0.20 |          4.82 |    148.48 |         43.23 |              0.24 |
 | Sphinx Search                |       2.7 |         210 |          323 |        1.54 |            2.01 |       11.11 |       17.50 |               0.078 |     0.077 |          2.29 |       N/A |          9.07 |              0.13 |
 | SQLite FTS5                  |       2.8 |         119 |          133 |        5.87 |            9.97 |       12.86 |        8.82 |               0.003 |      0.11 |          7.53 |       N/A |          8.28 |              0.17 |
 | TigerData pg_textsearch      |       3.6 |          90 |          422 |        0.19 |            0.30 |        0.81 |        5.77 |               0.054 |     0.031 |          2.07 |    151.28 |          5.57 |              0.25 |
-| Typesense                    |      14.1 |         267 |          880 |        5.75 |            7.48 |       33.57 |         N/A |                3.57 |      2.32 |         10.17 |      5.84 |          9.07 |              0.77 |
+| Typesense                    |      14.7 |         267 |          892 |        4.65 |            6.17 |       32.86 |         N/A |                2.39 |      0.45 |          9.18 |      4.44 |          8.80 |              0.63 |
 
 <!-- compare-200k:end -->
 
@@ -205,7 +205,7 @@ The server's memory is lower here than in the 12-engine run: 12.5 MiB against 27
 
 ## Self-contained repository benchmark
 
-Run on your own machine in a few seconds (`bench/results/latest.json`, **0.25 s** build, **33.83 MiB** disk on the same 200,000-doc Protocol v2 corpus):
+Run on your own machine in a few seconds (`bench/results/latest.json`, **0.24 s** build, **33.83 MiB** disk on the same 200,000-doc Protocol v2 corpus):
 
 ```sh
 cargo build --release -p talonsearch-ffi -p talonsearchd
@@ -213,7 +213,7 @@ bun run bench:full    # 200k Protocol v2 corpus (121.28 MiB / 127.17 MB JSONL)
 bun run bench:charts  # regenerate all dual-theme SVGs
 ```
 
-In this run, a common word takes 0.001 ms in process, a Boolean OR 0.012 ms, a phrase 0.016 ms and 20 highlighted snippets 0.025 ms. A common word over a Unix socket takes 0.010 ms.
+In this run, a common word takes 0.001 ms in process, a Boolean OR 0.012 ms, a phrase 0.016 ms and 20 highlighted snippets 0.025 ms. A common word over a Unix socket takes 0.009 ms.
 
 ## Notes & limits
 

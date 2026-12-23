@@ -56,13 +56,13 @@ products.search("mugs", { filter: { account_id: 7 }, include_docs: true });
 ## Benchmarks
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/scorecard-dark.svg?v=4">
-  <img alt="Four bar charts comparing 12 search engines on the same 1,000,000 documents: index size on disk, server memory, build time and common-word search time. TalonSearch is first in all four, with a 169 MiB index, 27 MiB of memory, a 1.25 second build and a 0.026 ms search." src="docs/scorecard-light.svg?v=4" width="100%">
+  <source media="(prefers-color-scheme: dark)" srcset="docs/scorecard-dark.svg?v=5">
+  <img alt="Four bar charts comparing 12 search engines on the same 1,000,000 documents: index size on disk, server memory, build time and common-word search time. TalonSearch is first in all four, with a 169 MiB index, 27 MiB of memory, a 1.25 second build and a 0.026 ms search." src="docs/scorecard-light.svg?v=5" width="100%">
 </picture>
 
 At **1,000,000 documents** (607 MiB of JSON), TalonSearch is the fastest of 12 engines on 9 of the 10 kinds of search. On a common word the server is 11 times as fast as the next engine. Part of a word is the one it loses: SQLite FTS5 returns any 20 matches in 0.003 ms. TalonSearch ranks and counts all of them in 0.041 ms, and SQLite needs 1.16 ms for that.
 
-At **10,000,000 documents** (5.9 GiB of JSON) it is still first on 9 of 10, and first in build time, index size and memory. The server builds in **12.6 s**, takes **1.66 GiB** on disk and **206 MiB** of memory, and answers a common word in 0.063 ms. Meilisearch, next in memory, uses 5.3 times as much.
+At **10,000,000 documents** (5.9 GiB of JSON) it is still first on 9 of 10, and first in build time, index size and memory. The server builds in **12.6 s**, takes **1.66 GiB** on disk and **206 MiB** of memory, and answers a common word in 0.063 ms. Meilisearch, next in memory, uses 5.1 times as much.
 
 The chart shows TalonSearch as a server, measured on 2026-12-22. [The benchmarks page](docs/benchmarks.md) has every query for every engine, [what each engine can do](docs/benchmarks.md#what-each-engine-can-do), the versions and settings used, and how to repeat TalonSearch's own runs.
 

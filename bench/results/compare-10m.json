@@ -1,5 +1,11 @@
 {
   "date": "2026-12-22",
+  "sqlitePartOfWord": {
+    "docs": 1000000,
+    "matches": 2545,
+    "any20Ms": 0.0034,
+    "ranked20AndCountMs": 1.1643
+  },
   "engines": [
     {
       "id": "talonsearch_embedded",
@@ -140,21 +146,21 @@
         {
           "id": "meilisearch",
           "runs": 3,
-          "buildSec": 2.654,
-          "indexDiskMB": 539.32,
+          "buildSec": 2.627,
+          "indexDiskMB": 541.51,
           "memoryMB": 268.4,
-          "ownMemoryMB": 188,
+          "ownMemoryMB": 182.3,
           "p50Ms": {
-            "Q1_common": 0.9826,
-            "Q2_stem": 0.8686,
-            "Q3_or": 0.9395,
-            "Q4_phrase": 0.9436,
-            "Q5_infix": 11.0383,
-            "Q6_rare": 0.5461,
-            "Q7_acl": 0.7515,
-            "Q8_fuzzy": 0.7864,
-            "Q9_snippet": 1.9928,
-            "Q10_freshness": 128.781
+            "Q1_common": 0.6395,
+            "Q2_stem": 0.7002,
+            "Q3_or": 0.7349,
+            "Q4_phrase": 0.7507,
+            "Q5_infix": 10.0703,
+            "Q6_rare": 0.8193,
+            "Q7_acl": 1.1788,
+            "Q8_fuzzy": 1.2748,
+            "Q9_snippet": 1.7097,
+            "Q10_freshness": 116.362
           }
         },
         {
@@ -340,21 +346,21 @@
         {
           "id": "typesense",
           "runs": 3,
-          "buildSec": 14.125,
-          "indexDiskMB": 266.77,
-          "memoryMB": 880.2,
-          "ownMemoryMB": 837.2,
+          "buildSec": 14.679,
+          "indexDiskMB": 266.71,
+          "memoryMB": 891.6,
+          "ownMemoryMB": 848.7,
           "p50Ms": {
-            "Q1_common": 5.7458,
-            "Q2_stem": 7.477,
-            "Q3_or": 33.5734,
+            "Q1_common": 4.6533,
+            "Q2_stem": 6.1691,
+            "Q3_or": 32.8605,
             "Q4_phrase": null,
-            "Q5_infix": 3.5684,
-            "Q6_rare": 2.3209,
-            "Q7_acl": 10.1678,
-            "Q8_fuzzy": 5.839,
-            "Q9_snippet": 9.0658,
-            "Q10_freshness": 0.7747
+            "Q5_infix": 2.3869,
+            "Q6_rare": 0.448,
+            "Q7_acl": 9.1755,
+            "Q8_fuzzy": 4.4397,
+            "Q9_snippet": 8.7976,
+            "Q10_freshness": 0.6331
           }
         }
       ]
@@ -405,21 +411,21 @@
         {
           "id": "meilisearch",
           "runs": 3,
-          "buildSec": 15.153,
-          "indexDiskMB": 2690.68,
-          "memoryMB": 397.5,
-          "ownMemoryMB": 187.8,
+          "buildSec": 14.758,
+          "indexDiskMB": 2689.53,
+          "memoryMB": 401.1,
+          "ownMemoryMB": 187.6,
           "p50Ms": {
-            "Q1_common": 2.2492,
-            "Q2_stem": 1.4557,
-            "Q3_or": 2.2031,
-            "Q4_phrase": 1.7309,
-            "Q5_infix": 35.1282,
-            "Q6_rare": 0.6449,
-            "Q7_acl": 1.5326,
-            "Q8_fuzzy": 2.1738,
-            "Q9_snippet": 2.8097,
-            "Q10_freshness": 331.8546
+            "Q1_common": 1.7864,
+            "Q2_stem": 1.6399,
+            "Q3_or": 2.3941,
+            "Q4_phrase": 2.3776,
+            "Q5_infix": 34.2041,
+            "Q6_rare": 0.7552,
+            "Q7_acl": 1.7279,
+            "Q8_fuzzy": 2.3999,
+            "Q9_snippet": 2.5222,
+            "Q10_freshness": 321.7821
           }
         },
         {
@@ -605,21 +611,21 @@
         {
           "id": "typesense",
           "runs": 3,
-          "buildSec": 72.181,
-          "indexDiskMB": 1205.39,
-          "memoryMB": 1553.8,
-          "ownMemoryMB": 1510.9,
+          "buildSec": 73.558,
+          "indexDiskMB": 1205.78,
+          "memoryMB": 1677.7,
+          "ownMemoryMB": 1634.8,
           "p50Ms": {
-            "Q1_common": 20.0352,
-            "Q2_stem": 29.0039,
-            "Q3_or": 146.2408,
+            "Q1_common": 19.0722,
+            "Q2_stem": 27.6574,
+            "Q3_or": 143.3379,
             "Q4_phrase": null,
-            "Q5_infix": 12.5157,
-            "Q6_rare": 2.6352,
-            "Q7_acl": 31.6021,
-            "Q8_fuzzy": 18.3673,
-            "Q9_snippet": 37.8276,
-            "Q10_freshness": 0.774
+            "Q5_infix": 11.5634,
+            "Q6_rare": 0.9236,
+            "Q7_acl": 30.461,
+            "Q8_fuzzy": 18.8737,
+            "Q9_snippet": 37.4986,
+            "Q10_freshness": 0.5715
           }
         }
       ]
@@ -670,21 +676,21 @@
         {
           "id": "meilisearch",
           "runs": 2,
-          "buildSec": 148.252,
-          "indexDiskMB": 25670.74,
-          "memoryMB": 1081.3,
-          "ownMemoryMB": 221.3,
+          "buildSec": 142.34,
+          "indexDiskMB": 25544.96,
+          "memoryMB": 1048,
+          "ownMemoryMB": 203.4,
           "p50Ms": {
-            "Q1_common": 11.9322,
-            "Q2_stem": 8.9324,
-            "Q3_or": 14.9438,
-            "Q4_phrase": 12.211,
-            "Q5_infix": 246.505,
-            "Q6_rare": 2.5337,
-            "Q7_acl": 10.5592,
-            "Q8_fuzzy": 15.3246,
-            "Q9_snippet": 20.5562,
-            "Q10_freshness": 2214.8642
+            "Q1_common": 11.3306,
+            "Q2_stem": 8.1914,
+            "Q3_or": 13.7308,
+            "Q4_phrase": 11.1373,
+            "Q5_infix": 237.0585,
+            "Q6_rare": 1.7141,
+            "Q7_acl": 7.2642,
+            "Q8_fuzzy": 11.2897,
+            "Q9_snippet": 10.9529,
+            "Q10_freshness": 2179.2537
           }
         },
         {
@@ -870,30 +876,24 @@
         {
           "id": "typesense",
           "runs": 2,
-          "buildSec": 759.657,
-          "indexDiskMB": 10175.39,
-          "memoryMB": 5705.2,
-          "ownMemoryMB": 5662,
+          "buildSec": 763.422,
+          "indexDiskMB": 10209.03,
+          "memoryMB": 5698.4,
+          "ownMemoryMB": 5656.4,
           "p50Ms": {
-            "Q1_common": 165.6062,
-            "Q2_stem": 236.9265,
-            "Q3_or": 618.7828,
+            "Q1_common": 165.3999,
+            "Q2_stem": 234.3736,
+            "Q3_or": 627.5142,
             "Q4_phrase": null,
-            "Q5_infix": 112.8115,
-            "Q6_rare": 5.3895,
-            "Q7_acl": 308.4647,
-            "Q8_fuzzy": 166.9244,
-            "Q9_snippet": 306.7892,
-            "Q10_freshness": 0.7551
+            "Q5_infix": 112.558,
+            "Q6_rare": 4.1738,
+            "Q7_acl": 306.2,
+            "Q8_fuzzy": 164.9798,
+            "Q9_snippet": 309.6051,
+            "Q10_freshness": 1.3579
           }
         }
       ]
     }
-  ],
-  "sqlitePartOfWord": {
-    "docs": 1000000,
-    "matches": 2545,
-    "any20Ms": 0.0034,
-    "ranked20AndCountMs": 1.1643
-  }
+  ]
 }
