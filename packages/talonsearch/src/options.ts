@@ -1,6 +1,7 @@
 import type { TalonHandlerOptions } from "./handler.ts";
 import type { HttpClientOptions } from "./http.ts";
 import type {
+  AnyDoc,
   FilterSpec,
   IndexSchema,
   SearchRequest,
@@ -117,8 +118,24 @@ export function checkSyncOptions(given: object): void {
   check("sync", given, SYNC, inFilter);
 }
 
+/** Anything else, such as `false`, a Map or another library's `Response`, can have parts that no loop
+ * over its fields shows. */
+export function isPlainObject(value: unknown): value is AnyDoc {
+  if (typeof value !== "object" || value === null) {
+    return false;
+  }
+  const proto: unknown = Object.getPrototypeOf(value);
+  // `Object.prototype` differs between realms, but it is always the end of the chain.
+  return proto === null || Object.getPrototypeOf(proto) === null;
+}
+
 /** A handler without its `authorize` answers everyone, so one that cannot be called is refused. */
 export function checkHandlerOptions(given: TalonHandlerOptions): void {
+  if (!isPlainObject(given)) {
+    throw new TypeError(
+      "createTalonHandler: the options must be a plain object, such as { authorize }; a misspelled method of a class would go unnoticed",
+    );
+  }
   check("createTalonHandler", given, HANDLER);
   if ("authorize" in given && typeof given.authorize !== "function") {
     throw new TypeError(

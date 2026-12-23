@@ -32,7 +32,8 @@ export function takeBatches(): {
 
 /** `true` when a filter value, or anything inside it, was left without a value. */
 export function lacksValue(v: unknown): boolean {
-  if (v === undefined || v === null) {
+  // JSON writes null for NaN and the infinities.
+  if (v === undefined || v === null || (typeof v === "number" && !Number.isFinite(v))) {
     return true;
   }
   if (typeof v !== "object") {

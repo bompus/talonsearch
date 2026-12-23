@@ -9,7 +9,7 @@
 - Python, PHP and Go have the same two clients. [The calls in each language](docs/guide.md#the-calls-in-each-language) lists the differences. Everything below is TypeScript.
 
 ## In your process
-Each example is a whole file. `products.jsonl` has one document per line:
+Each example is a whole file for Bun or Node.js 24; Node.js 22 has no `using`, so compile it first. `products.jsonl` has one document per line:
 ```jsonl products.jsonl
 {"id":1,"name":"Enamel mug","description":"For coffee","tags":["camping","steel"],"kind":"cups","account_id":7,"price":12.5}
 {"id":2,"name":"Tin plate","description":"Light and flat","tags":["camping"],"kind":"plates","account_id":7,"price":8}
@@ -188,7 +188,7 @@ Errors are `{"ok":false,"code":"<machine_code>","error":"<message>"}`.
 - **No authentication:** the server listens on `127.0.0.1:7700`. Put `talonsearch/handler` (with `authorize`) or a reverse proxy in front before exposing it.
 - **One writer:** opening an index for writing takes a lock. Any number of `openReadOnlyLive` readers work beside it.
 - **Durability:** a finished write survives a crash of the program but not a power loss. `persist()` returns once every earlier write is on disk; `sync` does that itself. Flushing and merging run in the background; you need not call `flush` or `compact`.
-- **IDs in TypeScript / HTTP:** `0 <= id <= Number.MAX_SAFE_INTEGER` (`MAX_SAFE_DOC_ID`). A larger number is refused, but `TalonHttpClient` checks only a field called `id`: with another ID field over HTTP, send larger IDs as text.
+- **IDs in TypeScript / HTTP:** `0 <= id <= Number.MAX_SAFE_INTEGER` (`MAX_SAFE_DOC_ID`). A larger number is refused, but `TalonHttpClient` checks only a field called `id`: with another ID field over HTTP, a larger one is stored rounded. For larger IDs, create the index with `id_type: "string"` and use text everywhere.
 - `total_hits` can be too low, because a search stops early. Pass `need_exact_total: true` for page counts.
 - Several words mean OR. Write `a AND b`, or `require_all: true` in a structured query. Several `*parts*` mean AND. Nested parentheses and mixed clauses (`"phrase" AND term`) are not supported.
 - Snippets hold unescaped text and `<mark>...</mark>`: escape before inserting as HTML. `fuzzy` and `match_all` have none.

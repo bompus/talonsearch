@@ -196,6 +196,17 @@ describe("talonsearch/handler (Fetch + Node adapters)", () => {
         "unknown option `authorise`; did you mean `authorize`?",
       );
       expect(() => make(index, { max_limit: 5 } as object)).toThrow("did you mean `maxLimit`?");
+      class Policy {
+        maxLimit = 50;
+        authorise() {
+          return { tenant_id: 7 };
+        }
+      }
+      for (const options of [new Policy(), () => ({ tenant_id: 7 }), null]) {
+        expect(() => make(index, options as TalonHandlerOptions)).toThrow(
+          "the options must be a plain object",
+        );
+      }
       for (const authorize of [undefined, null, { tenant_id: 7 }]) {
         expect(() => make(index, { authorize } as unknown as TalonHandlerOptions)).toThrow(
           "`authorize` must be a function",
@@ -220,6 +231,8 @@ describe("talonsearch/handler (Fetch + Node adapters)", () => {
       ...[undefined, null, false, true, 0, 7, "", "7", [], [7]],
       ...[new Map([["tenant_id", 7]]), new OtherResponse(), () => ({ tenant_id: 7 })],
       ...[{ filter: null }, { filter: [] }, { filter: true }, { filter: new Map() }],
+      // JSON would write these as null, which is no filter at all.
+      ...[{ tenant_id: NaN }, { tenant_ids: [Infinity] }, { filter: { tenant_id: NaN } }],
     ]) {
       expect([decision, await search(decision)]).toEqual([
         decision,
@@ -237,6 +250,19 @@ describe("talonsearch/handler (Fetch + Node adapters)", () => {
     );
     // The one way to say that a caller may search everything.
     expect((await search({})).hits?.length).toBe(2);
+  });
+
+  test("highlights structured searches for part of a word", async () => {
+    const handler = createTalonHandler(index);
+    for (const query of [
+      { kind: "infix", needle: "eav" },
+      { kind: "infix_terms", needles: ["eav"] },
+    ]) {
+      const body = JSON.stringify({ query, highlight_body: true });
+      const res = await handler(new Request("http://localhost/search", { method: "POST", body }));
+      const { hits } = (await res.json()) as SearchResponse;
+      expect(hits[0]?.snippet).toContain("<mark>");
+    }
   });
 
   test("createTalonNodeHandler works over real node:http server", async () => {

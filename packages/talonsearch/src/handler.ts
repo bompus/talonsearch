@@ -1,6 +1,6 @@
 import { lacksValue } from "./batch.ts";
 import { TalonHttpError, type TalonHttpClient } from "./http.ts";
-import { checkHandlerOptions } from "./options.ts";
+import { checkHandlerOptions, isPlainObject } from "./options.ts";
 import type {
   AnyDoc,
   DocId,
@@ -377,16 +377,6 @@ function pickOverride<K extends keyof FilterSpec>(
   return Object.hasOwn(override, key) && override[key] !== undefined ? override[key] : base[key];
 }
 
-/** Anything else, such as `false`, a Map or another library's `Response`, may show no fields. */
-function isPlainObject(value: unknown): value is AnyDoc {
-  if (typeof value !== "object" || value === null) {
-    return false;
-  }
-  const proto: unknown = Object.getPrototypeOf(value);
-  // `Object.prototype` differs between realms, but it is always the end of the chain.
-  return proto === null || Object.getPrototypeOf(proto) === null;
-}
-
 function mergeFilter(base: FilterSpec, override: unknown): FilterSpec {
   if (!isPlainObject(override)) {
     throw new Error("authorize() must return a plain object as the filter");
@@ -750,7 +740,9 @@ export function createTalonHandler(
             highlightBody &&
             (queryCopy.kind === "terms" ||
               queryCopy.kind === "phrase" ||
-              queryCopy.kind === "prefix")
+              queryCopy.kind === "prefix" ||
+              queryCopy.kind === "infix" ||
+              queryCopy.kind === "infix_terms")
           ) {
             queryCopy.highlight_body = true;
           }

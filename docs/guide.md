@@ -299,6 +299,7 @@ TalonSearch exposes one consistent typed API across three TypeScript entrypoints
 ```ts
 import { createTalonHandler } from "talonsearch/handler";
 import { TalonHttpClient } from "talonsearch";
+import { readSession } from "./session"; // your own
 
 const client = new TalonHttpClient({ baseUrl: "http://127.0.0.1:7700" });
 
@@ -306,12 +307,13 @@ export const searchHandler = createTalonHandler(
   { client, index: "articles" },
   {
     maxLimit: 50,
-    authorize(req) {
-      const tenantId = Number(req.headers.get("x-tenant-id"));
-      if (!tenantId) {
+    async authorize(req) {
+      // The tenant comes from a session that you have checked, never from what the caller sends.
+      const session = await readSession(req.headers.get("cookie"));
+      if (!session) {
         return new Response(JSON.stringify({ ok: false, error: "unauthorized" }), { status: 401 });
       }
-      return { tenant_id: tenantId, status: "active" };
+      return { tenant_id: session.tenantId, status: "active" };
     },
   },
 );

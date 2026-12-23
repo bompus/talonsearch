@@ -23,7 +23,7 @@
 Run it inside your app or as a small server. It can fill itself from PostgreSQL, MySQL or MariaDB and follow their changes. The engine is written in Rust, but you don't need Rust to use it, and the clients have no dependencies.
 
 ```ts
-import { TalonNativeIndex } from "talonsearch/native"; // Bun or Node.js
+import { TalonNativeIndex } from "talonsearch/native"; // Bun or Node.js 24; compile it first for Node.js 22
 
 type Product = {
   id: number;
@@ -111,11 +111,22 @@ products, err := talonsearch.OpenOrCreateNative("./products", &talonsearch.Nativ
 	Fields: &talonsearch.FieldMap{Title: talonsearch.Sources{"name"}, Body: talonsearch.Sources{"description"}, TenantID: "account_id"},
 	Stored: []string{"price"},
 }})
-_, err = products.Upsert(map[string]any{"id": 1, "name": "Enamel mug", "description": "For camping", "account_id": 7, "price": 9})
+if err != nil {
+	log.Fatal(err)
+}
+defer products.Close()
+mug := map[string]any{"id": 1, "name": "Enamel mug", "description": "For camping", "account_id": 7, "price": 9}
+if _, err := products.Upsert(mug); err != nil {
+	log.Fatal(err)
+}
 found, err := products.Search("mugs", &talonsearch.SearchOptions{
 	Filter:      &talonsearch.FilterSpec{Fields: map[string]any{"account_id": 7}},
 	IncludeDocs: true,
 })
+if err != nil {
+	log.Fatal(err)
+}
+fmt.Println(len(found.Hits)) // 1
 ```
 
 ```sql
