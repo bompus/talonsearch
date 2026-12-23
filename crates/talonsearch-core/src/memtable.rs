@@ -600,14 +600,15 @@ impl L0Memtable {
         (best_hits(out, limit), total)
     }
 
-    /// Strict AND across synonym groups on L0: every group must match at least one stem.
+    /// Strict AND across synonym groups on L0: every group must match at least one stem. A group
+    /// names its stems by their positions in `flat_stems`.
     #[expect(
         clippy::too_many_arguments,
         reason = "L0 synonym-group AND scorer matching L1 semantics"
     )]
     pub fn search_synonym_and(
         &self,
-        groups: &[Vec<String>],
+        groups: &[Vec<usize>],
         flat_stems: &[String],
         term_idfs: Option<&[f32]>,
         field_mask: FieldMask,
@@ -629,21 +630,15 @@ impl L0Memtable {
         };
         let fw_sanitized = field_weights.map(FieldWeights::sanitized);
         let mut group_scores: Vec<FxHashMap<u32, f32>> = Vec::with_capacity(groups.len());
-        let idfs: FxHashMap<&str, f32> = flat_stems
-            .iter()
-            .map(String::as_str)
-            .zip(term_idfs.unwrap_or_default().iter().copied())
-            .collect();
 
         for g in groups {
             let mut gmap: FxHashMap<u32, f32> = FxHashMap::default();
-            for stem in g {
-                let Some(plist) = guard.postings.get(stem) else {
+            for &i in g {
+                let Some(plist) = guard.postings.get(&flat_stems[i]) else {
                     continue;
                 };
-                let term_idf = idfs
-                    .get(stem.as_str())
-                    .copied()
+                let term_idf = term_idfs
+                    .and_then(|idfs| idfs.get(i).copied())
                     .unwrap_or_else(|| idf(total_corpus_docs.max(1), guard.live_df(plist)));
                 for p in plist {
                     if !excluded.is_empty() && excluded.contains(&p.local_idx) {

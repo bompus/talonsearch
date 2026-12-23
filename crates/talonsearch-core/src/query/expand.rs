@@ -89,11 +89,11 @@ fn for_each_segment<T: Send>(
 pub(super) struct Expanded {
     /// For each segment, the stems it has for each pattern. Empty when a pattern has none there.
     pub(super) segments: Vec<Vec<Vec<ScoredMeta>>>,
-    /// The same for memory.
-    pub(super) in_memory: Vec<Vec<String>>,
-    /// Every stem in `in_memory`, in order, and its weight.
+    /// Every stem found in memory, in order, and its weight.
     pub(super) memory_stems: Vec<String>,
     pub(super) memory_idfs: Vec<f32>,
+    /// For each pattern, where its stems are in `memory_stems`.
+    pub(super) in_memory: Vec<Vec<usize>>,
 }
 
 /// The different stems that the patterns stand for, each under a number.
@@ -291,15 +291,12 @@ pub(super) fn expand_everywhere(
             lists
         })
         .collect();
-    let texts_of = |numbers: &mut dyn Iterator<Item = &usize>| -> Vec<String> {
-        numbers.map(|&number| stems.texts[number].to_owned()).collect()
-    };
     Expanded {
         segments,
         in_memory: (0..patterns.len())
-            .map(|p| texts_of(&mut from_memory.iter().filter(|&&number| stems.is_of(number, p))))
+            .map(|p| (0..from_memory.len()).filter(|&i| stems.is_of(from_memory[i], p)).collect())
             .collect(),
-        memory_stems: texts_of(&mut from_memory.iter()),
+        memory_stems: from_memory.iter().map(|&n| stems.texts[n].to_owned()).collect(),
         memory_idfs: from_memory.iter().map(|&number| idfs[number]).collect(),
     }
 }

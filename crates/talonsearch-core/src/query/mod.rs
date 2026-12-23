@@ -559,6 +559,9 @@ fn execute_search_multi_inner(
                 let mut l0_fc = req.need_facets.then(FacetCounts::default);
                 let l0_lim = if custom_sort { usize::MAX } else { fetch_limit };
                 let (l0_hits, l0_total) = if *require_all && has_syn && groups.len() >= 2 {
+                    let at = |st: &String| flat_stems.iter().position(|f| f == st);
+                    let groups: Vec<Vec<usize>> =
+                        groups.iter().map(|g| g.iter().filter_map(at).collect()).collect();
                     l0.search_synonym_and(
                         &groups,
                         &flat_stems,
