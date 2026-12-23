@@ -19,7 +19,7 @@ use talonsearch_cdc_common::{
 use talonsearch_core::mapping::xxh64;
 use talonsearch_core::{sync_dir, DocInput, DocMapper, FilterSpec, SyncReport, TalonEngine};
 use talonsearch_mysql_cdc::wire::{self as mysql, MysqlReplConfig, SslMode};
-use talonsearch_mysql_cdc::MysqlCdcProcessor;
+use talonsearch_mysql_cdc::{MysqlCdcProcessor, SCHEMA_DRIFT};
 use talonsearch_pg_cdc::pgoutput::parse_lsn;
 use talonsearch_pg_cdc::wire::{self as pg, PgReplConfig};
 use talonsearch_pg_cdc::CdcProcessor;
@@ -640,15 +640,24 @@ fn follow(
                 fill(&db, group, l, data_dir)?;
             }
             write_atomic_file(&server_file, server.as_bytes())?;
-            if let Some(pos) = start {
-                talonsearch_mysql_cdc::write_checkpoint_atomic(&ckpt, &pos)?;
+            if let Some(pos) = &start {
+                talonsearch_mysql_cdc::write_checkpoint_atomic(&ckpt, pos)?;
             }
+            let just_filled = start.and_then(|_| fs::read(&ckpt).ok());
             let mut p = MysqlCdcProcessor::new_multi(entries, Some(ckpt.clone()))?;
             mysql::run_replication_stream(&cfg, &mut p, &mut ready).map_err(|e| {
-                if !e.to_string().contains(MYSQL_BINLOG_GONE) {
+                let text = e.to_string();
+                let why = if text.contains(MYSQL_BINLOG_GONE) {
+                    "the server deleted the binlog to resume from"
+                } else if text.contains(SCHEMA_DRIFT)
+                    // Reading them once more would end here again.
+                    && (just_filled.is_none() || fs::read(&ckpt).ok() != just_filled)
+                {
+                    "the columns of one have changed"
+                } else {
                     return e;
-                }
-                eprintln!("talonsearch: reading the tables again, because the server deleted the binlog to resume from");
+                };
+                eprintln!("talonsearch: reading the tables again, because {why}");
                 let _ = fs::remove_file(&ckpt);
                 io::Error::new(io::ErrorKind::ConnectionAborted, e.to_string())
             })

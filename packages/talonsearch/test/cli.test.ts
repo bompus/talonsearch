@@ -1020,7 +1020,7 @@ function databaseSuite(label: string, start: (dir: string) => Promise<Sql>, stop
     }, 90_000);
 
     test.skipIf(pg)(
-      "notices that the columns of a table have moved",
+      "reads a table again when its columns have moved",
       async () => {
         db.exec(`CREATE TABLE kinds (id int PRIMARY KEY, title varchar(100), c char(3), e enum('a','b'),
         s set('x','y'), bl blob, vb varbinary(9), bi binary(2), ti tinyint, sm smallint, me mediumint,
@@ -1057,10 +1057,19 @@ function databaseSuite(label: string, start: (dir: string) => Promise<Sql>, stop
         // As many columns as before, in other places.
         db.exec("ALTER TABLE kinds DROP COLUMN c, ADD COLUMN note text");
         db.exec("INSERT INTO kinds (id, title, note) VALUES (2, 'Second', 'new')");
-        await until(one.log, async () => one.p.exitCode !== null);
+        await until(one.log, () => found("second"));
         expect(one.log()).toContain("schema drift detected on shop.kinds");
+        const gone = new Promise((done) => one.p.once("exit", done));
+        one.p.kill("SIGTERM");
+        await gone;
+        // A row from before the next change is still to be read when `serve` knows only the new columns.
+        db.exec("INSERT INTO kinds (id, title) VALUES (3, 'Third')");
+        db.exec("ALTER TABLE kinds MODIFY ti bigint");
+        db.exec("INSERT INTO kinds (id, title) VALUES (4, 'Fourth')");
         const two = start();
-        await until(two.log, () => found("second"));
+        await until(two.log, async () => (await found("third")) && found("fourth"));
+        db.exec("INSERT INTO kinds (id, title) VALUES (5, 'Fifth')");
+        await until(two.log, () => found("fifth"));
         two.p.kill("SIGTERM");
       },
       60_000,

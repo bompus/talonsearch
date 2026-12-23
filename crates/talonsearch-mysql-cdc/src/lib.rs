@@ -35,6 +35,9 @@ struct ResolvedTable {
     layout: RowLayout,
 }
 
+/// How the error starts when a change does not fit the columns that the server had at the start.
+pub const SCHEMA_DRIFT: &str = "schema drift detected on";
+
 /// JSON kind of a MySQL column type byte.
 pub(crate) const fn mysql_kind(type_byte: u8) -> ColumnKind {
     match type_byte {
@@ -499,7 +502,7 @@ impl MysqlCdcProcessor {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     format!(
-                        "schema drift detected on {key}: binlog TABLE_MAP has {} columns but cached metadata has {} (restart CDC after ALTER TABLE)",
+                        "{SCHEMA_DRIFT} {key}: binlog TABLE_MAP has {} columns but cached metadata has {} (restart CDC after ALTER TABLE; if this comes back, delete the checkpoint and copy the table again with --backfill)",
                         tm.column_types.len(),
                         names.len()
                     ),
@@ -512,7 +515,7 @@ impl MysqlCdcProcessor {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
                         format!(
-                            "schema drift detected on {key}: column {name} is {known}, but the binlog has type {sent} in its place (restart CDC after ALTER TABLE)"
+                            "{SCHEMA_DRIFT} {key}: column {name} is {known}, but the binlog has type {sent} in its place (restart CDC after ALTER TABLE; if this comes back, delete the checkpoint and copy the table again with --backfill)"
                         ),
                     ));
                 }
