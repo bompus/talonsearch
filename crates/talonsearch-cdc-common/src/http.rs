@@ -116,9 +116,8 @@ impl Client {
     ) -> io::Result<Response<'_>> {
         let mut head = format!("{} {target} HTTP/1.1\r\n", method.as_str());
         if !target.starts_with('/') || !target.bytes().all(|b| b.is_ascii_graphic()) {
-            // The query may hold a signature.
-            let path = target.split('?').next().unwrap_or_default();
-            return Err(invalid_input(format!("invalid request path or query, path {path:?}")));
+            // Not repeated here: it may hold a signature or a password.
+            return Err(invalid_input("invalid request path".to_owned()));
         }
         let _ = write!(head, "host: {}\r\n", self.authority);
         for (name, value) in headers {
@@ -373,6 +372,10 @@ fn read_answer(conn: &mut impl BufRead, method: Method) -> io::Result<Answer> {
             return Err(bad("the server switched to another protocol"));
         }
         if status < 200 {
+            let of_body = |n: &str| ["content-length", "transfer-encoding"].contains(&n);
+            if headers.iter().any(|(name, _)| of_body(&name.to_ascii_lowercase())) {
+                return Err(bad("an interim answer announces a body"));
+            }
             continue;
         }
         let body = body_of(&headers, http11)?;
@@ -716,6 +719,10 @@ mod tests {
             ("HTTP/1.1 200 OK\n\n".into(), "line"),
             (format!("HTTP/1.1 200 {}", "x".repeat(MAX_LINE)), "too long"),
             ("HTTP/1.1 101 Switching Protocols\r\n\r\n".into(), "another protocol"),
+            (
+                format!("HTTP/1.1 103 Early Hints\r\nContent-Length: 0\r\n\r\n{OK}"),
+                "interim answer",
+            ),
             ("HTTP/1.1 100 Continue\r\n\r\n".repeat(MAX_HEAD / 25 + 1), "too long"),
             (head(&format!("a: {}", "x".repeat(MAX_LINE))), "too long"),
             (head(&vec!["a: b"; MAX_HEADERS + 1].join("\r\n")), "too many headers"),
@@ -872,6 +879,7 @@ mod tests {
             ("/a\r\nb: c", "a", "b"),
             ("a", "a", "b"),
             ("/a?signature=secret b", "a", "b"),
+            ("https://user:secret@example.com/object", "a", "b"),
             ("/", "a\r\nb", "c"),
             ("/", "a:", "b"),
             ("/", "", "b"),
