@@ -1,8 +1,20 @@
 // An S3 service for tests, as a process of its own: `bun fake-s3.ts <settings as JSON>` prints its
 // port. It checks every signature from the bytes it received. POST /set changes settings and returns
-// the paths and queries requested since the last time.
+// the paths, queries and ranges requested since the last time. GET /held answers once a request is held.
 import { createHash, createHmac } from "node:crypto";
 import http from "node:http";
+
+/** What goes wrong with one request. */
+export interface Fault {
+  /** Answers this status. */
+  status?: number;
+  /** Hangs up after half of the body. */
+  cut?: boolean;
+  /** Sends half of the body and then nothing. */
+  hold?: boolean;
+  /** The first byte is another one. */
+  flip?: boolean;
+}
 
 export interface Settings {
   id: string;
@@ -18,6 +30,10 @@ export interface Settings {
   ahead: number;
   /** `from` becomes `to` in every answer. */
   change?: { from: string; to: string } | null;
+  /** For the requests with `on` in their path, in the order they come. */
+  faults?: { on: string; each: (Fault | null)[] } | null;
+  /** What a request for a range gets instead: the whole object, or a part from the byte before. */
+  ranges?: "whole" | "wrong" | null;
 }
 
 const sha256 = (data: string | Buffer): string => createHash("sha256").update(data).digest("hex");
@@ -58,7 +74,9 @@ function refusal(
   if (scope !== `${date.slice(0, 8)}/${set.region}/s3/aws4_request`) {
     return [400, "AuthorizationHeaderMalformed", `<Region>${set.region}</Region>`];
   }
-  const names = Object.keys(req.headers).filter((n) => n === "host" || n.startsWith("x-amz-"));
+  const names = Object.keys(req.headers).filter(
+    (n) => ["host", "range"].includes(n) || n.startsWith("x-amz-"),
+  );
   const canonical = [
     req.method,
     path
@@ -119,14 +137,19 @@ function listing(set: Settings, query: URLSearchParams): string {
 if (import.meta.main) {
   let set: Settings = JSON.parse(process.argv[2] ?? "");
   let seen: string[] = [];
-  const answer = (req: http.IncomingMessage, body: Buffer): [number, string] => {
+  let matched = 0;
+  let held = Promise.withResolvers<void>();
+  const answer = (req: http.IncomingMessage, body: Buffer): [number, string | Buffer, string?] => {
     if (req.url === "/set") {
       set = { ...set, ...JSON.parse(body.toString()) };
       const requests = JSON.stringify(seen);
       seen = [];
+      matched = 0;
+      held = Promise.withResolvers();
       return [200, requests];
     }
-    seen.push(decodeURIComponent(req.url ?? ""));
+    const { range } = req.headers;
+    seen.push(decodeURIComponent(req.url ?? "") + (range ? ` ${range}` : ""));
     const url = new URL(req.url ?? "", "http://localhost");
     const key = decodeURIComponent(url.pathname.split("/").slice(2).join("/"));
     const object = set.objects[key];
@@ -139,18 +162,59 @@ if (import.meta.main) {
       const [status, code, more = ""] = no;
       return [status, `<Error><Code>${code}</Code><Message>No: ${code}</Message>${more}</Error>`];
     }
-    const good =
-      object == null ? listing(set, url.searchParams) : Buffer.from(object, "base64").toString();
-    return [200, good];
+    if (object == null) {
+      return [200, listing(set, url.searchParams)];
+    }
+    const whole = Buffer.from(object, "base64");
+    if (!range || set.ranges === "whole") {
+      return [200, whole];
+    }
+    const start = Number(/^bytes=(\d+)-$/.exec(range)?.[1]) - (set.ranges === "wrong" ? 1 : 0);
+    if (!(start < whole.length)) {
+      return [416, "<Error><Code>InvalidRange</Code></Error>"];
+    }
+    return [206, whole.subarray(start), `bytes ${start}-${whole.length - 1}/${whole.length}`];
   };
   const server = http.createServer((req, res) => {
     const parts: Buffer[] = [];
     req.on("data", (part: Buffer) => parts.push(part));
     req.on("end", () => {
-      const [status, whole] = answer(req, Buffer.concat(parts));
-      const text = set.change ? whole.replaceAll(set.change.from, set.change.to) : whole;
+      if (req.url === "/held") {
+        void held.promise.then(() => res.end());
+        return;
+      }
+      const [status, whole, range] = answer(req, Buffer.concat(parts));
+      const text =
+        set.change && typeof whole === "string"
+          ? whole.replaceAll(set.change.from, set.change.to)
+          : whole;
+      const { on, each } = set.faults ?? { on: "", each: [] };
+      const isFor = req.url !== "/set" && decodeURIComponent(req.url ?? "").includes(on);
+      const fault = isFor ? each[matched++] : null;
+      let data = Buffer.from(text);
+      if (fault?.flip) {
+        data[0]! ^= 1;
+      }
+      if (fault?.status) {
+        data = Buffer.from("<Error><Code>Fault</Code></Error>");
+      }
       res.setHeader("Date", new Date(Date.now() + set.ahead * 1000).toUTCString());
-      res.writeHead(status).end(text);
+      res.setHeader("Content-Length", data.length);
+      if (range) {
+        res.setHeader("Content-Range", range);
+      }
+      res.writeHead(fault?.status ?? status);
+      if (!fault?.cut && !fault?.hold) {
+        res.end(data);
+        return;
+      }
+      res.write(data.subarray(0, data.length / 2), () => {
+        if (fault.cut) {
+          res.socket?.end();
+        } else {
+          held.resolve();
+        }
+      });
     });
   });
   server.listen(0, "127.0.0.1", () => console.log((server.address() as { port: number }).port));

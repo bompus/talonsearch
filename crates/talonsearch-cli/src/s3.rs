@@ -7,14 +7,15 @@
 use crate::backup::{hex, time_name};
 use crate::config::fail;
 use ring::{digest, hmac};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeSet;
 use std::env::{self, VarError};
 use std::fmt::Write as _;
+use std::hash::{BuildHasher as _, RandomState};
 use std::io::{self, ErrorKind, Read as _};
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use talonsearch_cdc_common::http::{Client, Method};
+use talonsearch_cdc_common::http::{Client, Method, Response};
 use talonsearch_cdc_common::percent_decode;
 
 /// For connecting, and for every wait.
@@ -27,6 +28,8 @@ const MAX_PAGE: usize = 8 << 20;
 const MAX_LISTING: usize = 256 << 20;
 const MAX_PAGES: usize = 10_000;
 const MAX_REFUSAL: u64 = 64 << 10;
+/// Seconds before the second try of a request, the third, and so on.
+const PAUSES: [u64; 4] = [1, 2, 4, 8];
 /// Services refuse a request that is this far from their own time, or a little further.
 const CLOCK_OFF: u64 = 5 * 60;
 /// What a refusal may say. Any other code is left out, as it could repeat what was sent.
@@ -52,6 +55,9 @@ const CODES: [&str; 20] = [
     "SlowDown",
     "TemporaryRedirect",
 ];
+/// Of the error for an object that is not there. `NotFound` would pass for a backup that was deleted a
+/// moment ago, and it would go unlisted.
+pub(crate) const GONE: ErrorKind = ErrorKind::StaleNetworkFileHandle;
 /// The SHA-256 of no body.
 const NO_BODY: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
 
@@ -62,8 +68,14 @@ pub(crate) struct Bucket {
     name: String,
     /// Empty, or with a slash at its end.
     path: String,
+    endpoint: String,
+    ca: Option<PathBuf>,
     client: RefCell<Client>,
+    /// Whether the service has ever answered. If not, its address may be wrong.
+    reached: Cell<bool>,
     keys: Keys,
+    /// `thread::sleep`, except in tests.
+    pause: fn(Duration),
 }
 
 impl Bucket {
@@ -134,12 +146,36 @@ impl Bucket {
                 "{from} must give https://host[:port], or http:// for a server on your own network"
             ))
         })?;
-        if let Some(ca) = env("AWS_CA_BUNDLE")? {
-            client = Client::new(&endpoint, Some(&PathBuf::from(ca)), TIMEOUT)
+        let ca = env("AWS_CA_BUNDLE")?.map(PathBuf::from);
+        if ca.is_some() {
+            client = Client::new(&endpoint, ca.as_deref(), TIMEOUT)
                 .map_err(|e| fail(format!("cannot use AWS_CA_BUNDLE: {e}")))?;
         }
         let keys = Keys::new(region, env)?;
-        Ok(Self { name: name.to_owned(), path, client: RefCell::new(client), keys })
+        Ok(Self {
+            name: name.to_owned(),
+            path,
+            endpoint,
+            ca,
+            client: RefCell::new(client),
+            reached: Cell::new(false),
+            keys,
+            pause: std::thread::sleep,
+        })
+    }
+
+    /// The same with a connection of its own, for another thread.
+    pub(crate) fn another(&self) -> io::Result<Self> {
+        Ok(Self {
+            name: self.name.clone(),
+            path: self.path.clone(),
+            endpoint: self.endpoint.clone(),
+            ca: self.ca.clone(),
+            client: RefCell::new(Client::new(&self.endpoint, self.ca.as_deref(), TIMEOUT)?),
+            reached: self.reached.clone(),
+            keys: self.keys.clone(),
+            pause: self.pause,
+        })
     }
 
     pub(crate) fn shown(&self, key: &str) -> String {
@@ -149,6 +185,92 @@ impl Bucket {
     pub(crate) fn get(&self, key: &str) -> io::Result<Vec<u8>> {
         self.request(&format!("{}{key}", self.path), &[], MAX_OBJECT)
             .map_err(|e| self.cannot_read(key, &e))
+    }
+
+    /// Gives `sink` the bytes of an object from `have` on, and adds them to `have`. After a broken
+    /// connection it goes on from there. Stops soon after `size` bytes, or where the object ends. The
+    /// inner error is the one of `sink`. `NotSeekable` means that only the whole object can be had.
+    pub(crate) fn fetch(
+        &self,
+        key: &str,
+        size: u64,
+        have: &mut u64,
+        sink: &mut dyn FnMut(&[u8]) -> io::Result<()>,
+    ) -> io::Result<io::Result<()>> {
+        self.retry(|| self.fetch_once(key, size, have, sink)).map_err(|e| self.cannot_read(key, &e))
+    }
+
+    fn fetch_once(
+        &self,
+        key: &str,
+        size: u64,
+        have: &mut u64,
+        sink: &mut dyn FnMut(&[u8]) -> io::Result<()>,
+    ) -> io::Result<io::Result<()>> {
+        let mut client = self.client.borrow_mut();
+        let range = (*have > 0).then(|| format!("bytes={have}-"));
+        let object = format!("{}{key}", self.path);
+        let mut answer = self.send(&mut client, &object, &[], range.as_deref())?;
+        let mut skip = 0;
+        if answer.status() == 200 {
+            // The whole object, also when a part was asked for.
+            skip = *have;
+        } else if answer.header("content-range")
+            != Some(&*format!("bytes {have}-{}/{size}", size.saturating_sub(1)))
+        {
+            let text = "the service sent another part of the file than was asked for";
+            return Err(io::Error::new(ErrorKind::NotSeekable, text));
+        }
+        let mut buf = vec![0; 64 << 10];
+        while *have <= size {
+            let n = match answer.read(&mut buf) {
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                n => n?,
+            };
+            if n == 0 {
+                break;
+            }
+            let known = skip.min(n as u64);
+            skip -= known;
+            let new = &buf[known as usize..n];
+            if let Err(e) = sink(new) {
+                return Ok(Err(e));
+            }
+            *have += new.len() as u64;
+        }
+        Ok(Ok(()))
+    }
+
+    /// Tries again after what may pass: a broken connection, a timeout, 429 or 5xx.
+    fn retry<T>(&self, mut once: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+        for secs in PAUSES {
+            match once() {
+                Err(e) if self.may_pass(e.kind()) => {
+                    // Up to a quarter less or more, so that the threads do not all come back at once.
+                    let part = 750 + RandomState::new().hash_one(secs) % 501;
+                    (self.pause)(Duration::from_millis(secs * part));
+                }
+                done => return done,
+            }
+        }
+        once()
+    }
+
+    fn may_pass(&self, kind: ErrorKind) -> bool {
+        match kind {
+            ErrorKind::ConnectionReset
+            | ErrorKind::ConnectionAborted
+            | ErrorKind::BrokenPipe
+            | ErrorKind::NotConnected
+            | ErrorKind::UnexpectedEof
+            | ErrorKind::TimedOut
+            | ErrorKind::ResourceBusy => true,
+            ErrorKind::ConnectionRefused
+            | ErrorKind::HostUnreachable
+            | ErrorKind::NetworkUnreachable
+            | ErrorKind::NetworkDown => self.reached.get(),
+            _ => false,
+        }
     }
 
     /// The names right under a key, sorted, or none when nothing is there.
@@ -185,29 +307,47 @@ impl Bucket {
 
     /// The body of what `object` is, or of the bucket itself when that is empty.
     fn request(&self, object: &str, query: &[(&str, &str)], max: usize) -> io::Result<Vec<u8>> {
-        let mut client = self.client.borrow_mut();
+        self.retry(|| {
+            let mut client = self.client.borrow_mut();
+            let mut body = Vec::new();
+            let answer = self.send(&mut client, object, query, None)?;
+            answer.take(max as u64 + 1).read_to_end(&mut body)?;
+            if body.len() > max {
+                return Err(bad(format!("the service sent more than {max} bytes")));
+            }
+            Ok(body)
+        })
+    }
+
+    /// Asks once, and makes an error of every answer but 200, and 206 when `range` is given.
+    fn send<'c>(
+        &self,
+        client: &'c mut Client,
+        object: &str,
+        query: &[(&str, &str)],
+        range: Option<&str>,
+    ) -> io::Result<Response<'c>> {
         let host = client.authority().to_owned();
         let path = format!("/{}/{}", self.name, escape(object, true));
         let query = query_string(query);
         let now = SystemTime::now();
         let stamp = time_name(now).replace('-', "");
-        let mut headers =
-            vec![("host", &*host), ("x-amz-content-sha256", NO_BODY), ("x-amz-date", &stamp)];
+        let mut headers = vec![("host", &*host)];
+        headers.extend(range.map(|r| ("range", r)));
+        headers.extend([("x-amz-content-sha256", NO_BODY), ("x-amz-date", &stamp)]);
         headers.extend(self.keys.token.as_deref().map(|t| ("x-amz-security-token", t)));
         let authorization = self.keys.sign(&stamp, &path, &query, &headers);
         // The client sends `host` itself.
         headers[0] = ("authorization", &authorization);
         let target = if query.is_empty() { path } else { format!("{path}?{query}") };
         let mut answer = client.send(Method::Get, &target, &headers, None)?;
-        let mut body = Vec::new();
-        if answer.status() == 200 {
-            answer.by_ref().take(max as u64 + 1).read_to_end(&mut body)?;
-            if body.len() > max {
-                return Err(bad(format!("{host} sent more than {max} bytes")));
-            }
-            return Ok(body);
+        self.reached.set(true);
+        let status = answer.status();
+        if status == 200 || status == 206 && range.is_some() {
+            return Ok(answer);
         }
 
+        let mut body = Vec::new();
         // The status says enough if the rest does not come whole.
         let mut code = "";
         let read = answer.by_ref().take(MAX_REFUSAL).read_to_end(&mut body).and_then(|_| {
@@ -221,7 +361,7 @@ impl Bucket {
         if read.is_err() {
             code = "";
         }
-        let mut text = format!("{host} answered {} {code}", answer.status());
+        let mut text = format!("{host} answered {status} {code}");
         text.truncate(text.trim_end().len());
         if matches!(code, "PermanentRedirect" | "AuthorizationHeaderMalformed") {
             text += "; the bucket may be in another `region`";
@@ -233,11 +373,18 @@ impl Bucket {
                 let _ = write!(text, "; the clock here says {}, and there {there}", time_name(now));
             }
         }
-        Err(io::Error::other(text))
+        let kind = match status {
+            404 if code == "NoSuchKey" => GONE,
+            416 => ErrorKind::NotSeekable,
+            429 | 500.. => ErrorKind::ResourceBusy,
+            _ => ErrorKind::Other,
+        };
+        Err(io::Error::new(kind, text))
     }
 }
 
 /// Has no `Debug`, so that nothing can print it.
+#[derive(Clone)]
 struct Keys {
     id: String,
     secret: String,
@@ -468,6 +615,9 @@ fn unescape(text: &str) -> io::Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::{BufRead as _, BufReader, Write as _};
+    use std::net::TcpListener;
+    use std::thread;
 
     const ID: &str = "AKIAIOSFODNN7EXAMPLE";
     const SECRET: &str = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY";
@@ -685,6 +835,92 @@ mod tests {
         refused("s3://b", &[("AWS_SECRET_ACCESS_KEY", "")], "AWS_SECRET_ACCESS_KEY is not set");
         for name in ["AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN"] {
             refused("s3://b", &[(name, "hush\n")], &format!("{name} has a line break"));
+        }
+    }
+
+    thread_local!(static PAUSED: RefCell<Vec<Duration>> = const { RefCell::new(Vec::new()) });
+
+    /// Fetches the ten digits from a service that gives these answers and hangs up after each.
+    /// Returns what came, the ranges asked for, and the pause before each further try.
+    fn fetch(answers: Vec<String>) -> (io::Result<String>, Vec<String>, Vec<Duration>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let at = format!("s3://b?endpoint=http://{}", listener.local_addr().unwrap());
+        let mut bucket = open(&at, &[]).unwrap_or_else(|e| panic!("{e}"));
+        bucket.pause = |time| PAUSED.with_borrow_mut(|all| all.push(time));
+        PAUSED.take();
+        let service = thread::spawn(move || {
+            let ranges = answers.into_iter().map(|answer| {
+                let mut conn = BufReader::new(listener.accept().unwrap().0);
+                let (mut line, mut range) = (String::new(), String::new());
+                while line != "\r\n" {
+                    line.clear();
+                    conn.read_line(&mut line).unwrap();
+                    if let Some(value) = line.strip_prefix("range: bytes=") {
+                        value.trim_end().clone_into(&mut range);
+                    }
+                }
+                conn.get_mut().write_all(answer.as_bytes()).unwrap();
+                range
+            });
+            ranges.collect::<Vec<_>>()
+        });
+        let (mut have, mut got) = (0, Vec::new());
+        let done = bucket.fetch("k", 10, &mut have, &mut |part| {
+            got.extend_from_slice(part);
+            Ok(())
+        });
+        assert_eq!(have, got.len() as u64);
+        let done = done.map(|sunk| sunk.map(|()| String::from_utf8(got).unwrap()).unwrap());
+        (done, service.join().unwrap(), PAUSED.take())
+    }
+
+    fn answer(status: u16, headers: &str, length: usize, body: &str) -> String {
+        format!("HTTP/1.1 {status} x\r\n{headers}content-length: {length}\r\n\r\n{body}")
+    }
+
+    #[test]
+    fn goes_on_after_a_broken_connection() {
+        let part = |from: usize, body| {
+            answer(206, &format!("content-range: bytes {from}-9/10\r\n"), 10 - from, body)
+        };
+        let (got, ranges, pauses) = fetch(vec![
+            answer(200, "", 10, "012"),
+            part(3, "34"),
+            answer(503, "", 0, ""),
+            // The whole, although a part was asked for.
+            answer(200, "", 10, "0123456"),
+            part(7, "789"),
+        ]);
+        assert_eq!(got.unwrap(), "0123456789");
+        assert_eq!(ranges, ["", "3-", "5-", "5-", "7-"]);
+        assert_eq!(pauses.len(), 4);
+        for (pause, secs) in pauses.iter().zip([1.0, 2.0, 4.0, 8.0]) {
+            assert!((0.75..=1.25).contains(&(pause.as_secs_f64() / secs)), "{pauses:?}");
+        }
+    }
+
+    #[test]
+    fn gives_up_after_five_tries_or_at_once() {
+        for status in [429, 500, 599] {
+            let (got, ranges, pauses) = fetch(vec![answer(status, "", 0, ""); 5]);
+            assert!(got.unwrap_err().to_string().contains(&format!("answered {status}")));
+            assert_eq!((ranges.len(), pauses.len()), (5, 4));
+        }
+        let first = || answer(200, "", 10, "012");
+        let range = |r: &str| answer(206, &format!("content-range: {r}\r\n"), 7, "3456789");
+        for (answers, kind) in [
+            (vec![answer(403, "", 0, "")], ErrorKind::Other),
+            (vec![answer(206, "", 10, "0123456789")], ErrorKind::Other),
+            (vec![first(), answer(416, "", 0, "")], ErrorKind::NotSeekable),
+            (vec![first(), answer(206, "", 7, "3456789")], ErrorKind::NotSeekable),
+            (vec![first(), range("bytes 2-9/10")], ErrorKind::NotSeekable),
+            (vec![first(), range("bytes 3-9/11")], ErrorKind::NotSeekable),
+            (vec![first(), range("bytes 3-8/10")], ErrorKind::NotSeekable),
+        ] {
+            let tries = answers.len();
+            let (got, ranges, pauses) = fetch(answers);
+            assert_eq!(got.unwrap_err().kind(), kind);
+            assert_eq!((ranges.len(), pauses.len()), (tries, tries - 1));
         }
     }
 

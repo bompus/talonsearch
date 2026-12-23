@@ -47,9 +47,10 @@ COMMANDS:
   backup <dir> [index...]    Save the indexes to a directory, also while they are being served.
                              Files it has already are not copied again
   list-backups <dir> [index...]
-                             List the backups in a directory, or in a copy of one in an S3 bucket:
-                             s3://bucket/path?endpoint=https://host&region=name
+                             List the backups in a directory
   restore <index> <dir>      Put the newest backup in place, after checking every file
+                             These two also read a copy of the directory in an S3 bucket:
+                             s3://bucket/path?endpoint=https://host&region=name
 
 OPTIONS:
   --config <file>            Config file (default: ./talonsearch.json)
@@ -506,7 +507,7 @@ fn cmd_list_backups(words: &[String]) -> io::Result<()> {
     let [from, names @ ..] = words else {
         return Err(fail("usage: talonsearch list-backups <dir or s3://bucket/path> [index...]"));
     };
-    let store = backup::Store::to_list(from)?;
+    let store = backup::Store::to_read(from)?;
     let names = if names.is_empty() {
         store.indexes()?
     } else {
@@ -533,10 +534,10 @@ fn cmd_list_backups(words: &[String]) -> io::Result<()> {
 
 fn cmd_restore(args: &Args, cfg: &Config, words: &[String]) -> io::Result<()> {
     let [name, from] = words else {
-        return Err(fail("usage: talonsearch restore <index> <dir>"));
+        return Err(fail("usage: talonsearch restore <index> <dir or s3://bucket/path>"));
     };
     let idx = cfg.index(name)?;
-    let store = backup::Store::new(from)?;
+    let store = backup::Store::to_read(from)?;
     let found = backup::restore(cfg, idx, &store, args.at.as_deref(), args.force)
         .map_err(|e| at(idx, &e))?;
     print_json(&json!({"index": name, "at": found.at, "documents": found.documents}));

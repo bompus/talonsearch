@@ -441,18 +441,18 @@ describe("a store in a bucket", () => {
     const r = await fetch(`${endpoint}/set`, { method: "POST", body: JSON.stringify(change) });
     return JSON.parse(await r.text());
   };
+  const awsEnv = () => ({
+    AWS_ACCESS_KEY_ID: settings.id,
+    AWS_SECRET_ACCESS_KEY: settings.secret,
+    AWS_SESSION_TOKEN: settings.token!,
+    AWS_ENDPOINT_URL: endpoint,
+    AWS_ENDPOINT_URL_S3: "",
+    AWS_CA_BUNDLE: "",
+    AWS_REGION: "",
+    AWS_DEFAULT_REGION: "",
+  });
   const list = (words: string[] = [], env = {}, at = `s3://my.bucket/${place}?region=here-1`) => {
-    const r = run(dir, ["list-backups", at, ...words], {
-      AWS_ACCESS_KEY_ID: settings.id,
-      AWS_SECRET_ACCESS_KEY: settings.secret,
-      AWS_SESSION_TOKEN: settings.token!,
-      AWS_ENDPOINT_URL: endpoint,
-      AWS_ENDPOINT_URL_S3: "",
-      AWS_CA_BUNDLE: "",
-      AWS_REGION: "",
-      AWS_DEFAULT_REGION: "",
-      ...env,
-    });
+    const r = run(dir, ["list-backups", at, ...words], { ...awsEnv(), ...env });
     const said = r.err + JSON.stringify(r.json);
     // Not in the assertion, which would print them.
     const leaks = [/TESTID/, /Hush/, /Token\+/, /[0-9a-f]{64}/].filter((secret) =>
@@ -469,6 +469,14 @@ describe("a store in a bucket", () => {
       expect(run(dir, ["import", "--", name, "a.jsonl"]).code).toBe(0);
     }
     for (let i = 0; i < 3; i++) {
+      if (i === 2) {
+        const more = Array.from(
+          { length: 30_000 },
+          (_, id) => `{"id":${id + 2},"title":"more ${id}"}`,
+        );
+        fs.writeFileSync(path.join(dir, "b.jsonl"), more.join("\n"));
+        expect(run(dir, ["import", "notes", "b.jsonl"]).code).toBe(0);
+      }
       expect(run(dir, ["backup", "saved"]).code).toBe(0);
     }
     fs.writeFileSync(path.join(dir, "saved/indexes/notes/2020-01-01T00-00-00Z.json"), "{}");
@@ -487,10 +495,12 @@ describe("a store in a bucket", () => {
     settings.objects[`${place}2/indexes/wrong/2020-01-01T00-00-00Z.json`] = "";
     server = spawn(process.execPath, [
       path.join(import.meta.dir, "fake-s3.ts"),
-      JSON.stringify(settings),
+      JSON.stringify({ ...settings, objects: {} }),
     ]);
     const port = await new Promise((done) => server.stdout!.once("data", (d) => done(String(d))));
     endpoint = `http://127.0.0.1:${String(port).trim()}`;
+    // Too much for an argument.
+    await set({ objects: settings.objects });
   }, 30_000);
   afterAll(() => {
     server.kill();
@@ -561,13 +571,208 @@ describe("a store in a bucket", () => {
     }
     await set({ change: null });
 
-    for (const args of [
-      ["backup", "s3://my.bucket"],
-      ["restore", "notes", "s3://my.bucket"],
-    ]) {
-      expect(run(dir, args).err).toContain("`s3://` is not supported yet");
-    }
+    expect(run(dir, ["backup", "s3://my.bucket"]).err).toContain("`s3://` is not supported yet");
     expect(run(dir, ["list-backups", "gs://b"]).err).toContain("`gs://` is not supported yet");
+  });
+
+  const from = `s3://my.bucket/${place}?region=here-1`;
+  const partial = (...name: string[]): string => path.join(dir, "data/.notes.restore", ...name);
+  const restore = (...words: string[]) => {
+    const r = run(dir, ["restore", "notes", from, "--force", ...words], awsEnv());
+    expect([/TESTID/, /Hush/, /Token\+/, /Signature/].some((s) => s.test(r.err))).toBe(false);
+    return r;
+  };
+  /** Hashes by name, of an index and of its newest backup. */
+  const filesOf = (index: string): Record<string, string> =>
+    Object.fromEntries(
+      fs
+        .readdirSync(index, { recursive: true, encoding: "utf8" })
+        .filter((name) => fs.statSync(path.join(index, name)).isFile())
+        .filter((name) => !["state.shm", "writer.lock"].includes(name))
+        .map((name) => {
+          const data = fs.readFileSync(path.join(index, name));
+          return [
+            name.replaceAll("\\", "/"),
+            new Bun.CryptoHasher("sha256").update(data).digest("hex"),
+          ];
+        }),
+    );
+  const newest = (): Record<string, string> => {
+    const lists = path.join(dir, "saved/indexes/notes");
+    const last = fs.readdirSync(lists).toSorted().at(-1)!;
+    const { files } = JSON.parse(fs.readFileSync(path.join(lists, last), "utf8")).backup;
+    return Object.fromEntries(
+      Object.entries(files as Record<string, { sha256: string }>).map(([n, f]) => [n, f.sha256]),
+    );
+  };
+  const stored = (hash: string): string => path.join(dir, "saved/files", hash.slice(0, 2), hash);
+  const keyOf = (hash: string): string => `${place}/files/${hash.slice(0, 2)}/${hash}`;
+  const expectRestored = (r: ReturnType<typeof run>): void => {
+    expect([r.code, r.json?.documents]).toEqual([0, 30_001]);
+    expect(filesOf(path.join(dir, "data/notes"))).toEqual(newest());
+    expect(fs.existsSync(partial())).toBe(false);
+  };
+
+  test("restores what the bucket has, the newest or an older one", async () => {
+    await set({});
+    expectRestored(restore());
+    const asked = await set({});
+    expect(asked.some((url) => url.includes("continuation-token"))).toBe(true);
+    if (process.platform !== "win32") {
+      expect(fs.statSync(path.join(dir, "data/notes")).mode & 0o777).toBe(0o700);
+    }
+    const second = list(["notes"]).json.backups[2].at;
+    expect(restore("--at", second).json).toEqual({ index: "notes", at: second, documents: 1 });
+    expect(restore("--at", "2020-01-01").err).toContain("not a usable backup");
+    expect(run(dir, ["restore", "notes", from], awsEnv()).err).toContain("use --force");
+    expect(run(dir, ["search", "notes", "word"]).json.total_hits).toBe(1);
+    expectRestored(restore());
+  });
+
+  test("gets past a fault in any request", async () => {
+    // Four files are fetched at once, so each of these is for another one.
+    const each = [{ cut: true }, { status: 503 }, { status: 500 }, { flip: true }];
+    await set({ faults: { on: "/files/", each } });
+    expectRestored(restore());
+    expect((await set({})).some((url) => / bytes=\d+-$/.test(url))).toBe(true);
+    for (const ranges of ["whole", "wrong"] as const) {
+      await set({ faults: { on: "/files/", each: [{ cut: true }, { cut: true }] }, ranges });
+      expectRestored(restore());
+    }
+    await set({ ranges: null, faults: { on: "", each: [{ status: 503 }] } });
+    expect(list(["notes"]).json.backups.length).toBe(4);
+    // The list of the backup.
+    await set({ faults: { on: ".json", each: [{ cut: true }] } });
+    expectRestored(restore());
+    await set({ faults: null });
+  }, 30_000);
+
+  test("goes on after it was killed at any request", async () => {
+    await set({ faults: null });
+    expectRestored(restore());
+    const count = (await set({})).length;
+    expect(count).toBeGreaterThan(10);
+    let wentOn = 0;
+    for (let k = 0; k < count; k++) {
+      const before = filesOf(path.join(dir, "data/notes"));
+      await set({ faults: { on: "", each: [...Array(k).fill(null), { hold: true }] } });
+      const child = spawn(BIN, ["restore", "notes", from, "--force"], {
+        cwd: dir,
+        env: { ...process.env, ...awsEnv() },
+        stdio: "ignore",
+      });
+      const exited = new Promise((done) => child.once("exit", done));
+      await fetch(`${endpoint}/held`);
+      child.kill("SIGKILL");
+      await exited;
+      expect(filesOf(path.join(dir, "data/notes"))).toEqual(before);
+      wentOn += fs.existsSync(partial()) ? 1 : 0;
+      await set({ faults: null });
+      expectRestored(restore());
+    }
+    expect(wentOn).toBeGreaterThan(5);
+  }, 60_000);
+
+  test("keeps only what fits of a stopped restore", async () => {
+    const files = newest();
+    const half = (hash: string): Buffer => {
+      const data = fs.readFileSync(stored(hash));
+      return data.subarray(0, data.length / 2);
+    };
+    const [done, cut, wrong, long] = Object.keys(files).filter(
+      (name) => name.includes("/") && fs.statSync(stored(files[name]!)).size > 100,
+    ) as [string, string, string, string];
+    expect(long).toBeDefined();
+    const leave = (mode = 0o700): void => {
+      for (const name of [done, cut, wrong, long]) {
+        fs.mkdirSync(path.dirname(partial(name)), { recursive: true });
+      }
+      fs.chmodSync(partial(), mode);
+      fs.mkdirSync(partial("seg_987654"));
+      fs.writeFileSync(partial("seg_987654/meta.json"), "{}");
+      fs.writeFileSync(partial("state.shm"), "old");
+      fs.copyFileSync(stored(files[done]!), partial(done));
+      fs.writeFileSync(partial(cut), half(files[cut]!));
+      fs.writeFileSync(partial(wrong), half(files[wrong]!).fill(7));
+      fs.writeFileSync(
+        partial(long),
+        Buffer.concat([fs.readFileSync(stored(files[long]!)), half(files[long]!)]),
+      );
+    };
+    const ranges = async (): Promise<string[][]> => {
+      const all = await set({});
+      return [done, cut, wrong, long].map((name) =>
+        all
+          .filter((url) => url.includes(keyOf(files[name]!)))
+          .map((url) => (url.includes(" bytes=") ? "rest" : "whole")),
+      );
+    };
+    leave();
+    await set({});
+    expectRestored(restore());
+    expect(await ranges()).toEqual([[], ["rest"], ["rest", "whole"], ["whole"]]);
+
+    if (process.platform !== "win32") {
+      // Others could have written to it.
+      leave(0o755);
+      expectRestored(restore());
+      expect(await ranges()).toEqual([["whole"], ["whole"], ["whole"], ["whole"]]);
+      // A link is not written through.
+      const outside = path.join(dir, "outside");
+      fs.writeFileSync(outside, "mine");
+      leave();
+      fs.rmSync(partial(cut));
+      fs.symlinkSync(outside, partial(cut));
+      expectRestored(restore());
+      expect(fs.readFileSync(outside, "utf8")).toBe("mine");
+    }
+    leave();
+    fs.writeFileSync(partial("photo.jpg"), "");
+    expect(restore().err).toContain("photo.jpg is not part of");
+    expect(fs.existsSync(partial(done))).toBe(true);
+    fs.rmSync(partial(), { recursive: true });
+    // One from a directory starts afresh and leaves nothing.
+    leave();
+    expect(run(dir, ["restore", "notes", "saved", "--force"]).code).toBe(0);
+    expect(fs.existsSync(partial())).toBe(false);
+  });
+
+  test("leaves the index alone when the bucket has a file no more, or a damaged one", async () => {
+    const files = newest();
+    const index = filesOf(path.join(dir, "data/notes"));
+    const { objects } = settings;
+    const name = Object.keys(files).find((n) => n.endsWith("/docstore.bin"))!;
+    const key = keyOf(files[name]!);
+    const { [key]: good, ...others } = objects;
+    const data = Buffer.from(good!, "base64");
+    const refused = async (without: Settings["objects"], why: string): Promise<void> => {
+      await set({ objects: without });
+      expect(restore().err).toContain(why);
+      expect(filesOf(path.join(dir, "data/notes"))).toEqual(index);
+      expect(fs.existsSync(partial())).toBe(true);
+    };
+    await refused(others, `the backup lacks ${name}: `);
+    const list = Object.keys(objects)
+      .toSorted()
+      .findLast((k) => /notes\/20.*Z\.json$/.test(k))!;
+    await refused({ ...objects, [list]: null }, "the backup lacks its list: ");
+    for (const bad of [
+      data.subarray(0, 9),
+      Buffer.concat([data, data]),
+      Buffer.from(data).fill(1, 0, 1),
+    ]) {
+      // Twice, as the second goes on from what the first has left.
+      for (let i = 0; i < 2; i++) {
+        await refused(
+          { ...others, [key]: bad.toString("base64") },
+          `${name} is damaged in the backup`,
+        );
+      }
+    }
+    await set({ objects, change: null, faults: { on: ".json", each: [{ status: 403 }] } });
+    expect(restore().err).toContain("answered 403");
+    await set({ faults: null });
+    expectRestored(restore());
   });
 });
 
