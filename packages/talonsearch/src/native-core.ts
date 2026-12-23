@@ -147,7 +147,7 @@ export function cstr(s: string): Uint8Array {
  * not stop the garbage collector from freeing them during the call. Reading them here does.
  */
 export function keepAlive(...buffers: Uint8Array[]): void {
-  // Every byte goes into the result, so no read can be skipped as unused.
+  // The last byte of each buffer goes into the result, so no read can be skipped as unused.
   for (const b of buffers) {
     bytesRead = (bytesRead + (b.at(-1) ?? 0) + 1) % MAX_U32;
   }
