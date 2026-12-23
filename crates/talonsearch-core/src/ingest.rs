@@ -572,7 +572,6 @@ impl EngineCore {
             let mut parsed = Ok(());
             let (mut count, mut bytes) = (0usize, 0usize);
             while !done && count < IMPORT_BATCH_DOCS && bytes < IMPORT_BATCH_BYTES {
-                text.clear();
                 lines.clear();
                 while count < IMPORT_BATCH_DOCS
                     && bytes < IMPORT_BATCH_BYTES
@@ -596,6 +595,9 @@ impl EngineCore {
                 if parsed.is_ok() {
                     parsed = self.parse_lines(&text, &lines, &mut docs);
                 }
+                // Keeps the usual size, not that of one very long line.
+                text.clear();
+                text.shrink_to(2 * IMPORT_READ_BYTES);
             }
             parsed?;
             if docs.is_empty() {
