@@ -10,8 +10,10 @@ import {
   PGSHARE,
   PG_ENV,
   loadCorpusMeta,
+  localDate,
   measureQueryTask,
   readFreshDoc,
+  requireAllDocuments,
   readTreeRssMB,
   timeOnceSec,
   type ArmResult,
@@ -277,6 +279,8 @@ jit = off
       indexDiskMB = Number(((Number(sizeRow.idx_bytes) + pgrnBytes) / 1048576).toFixed(2));
       totalDiskMB = Number(((Number(sizeRow.total_bytes) + pgrnBytes) / 1048576).toFixed(2));
     }
+
+    requireAllDocuments((await sql`SELECT count(*)::int AS c FROM docs`)[0].c);
 
     const downAt = performance.now();
     await sql.close();
@@ -828,6 +832,7 @@ jit = off
       arm,
       version: `PostgreSQL 19.0 + ${arm === "pg_native" ? `pg_trgm ${extVer}` : `${arm} ${extVer}`}`,
       round,
+      date: localDate(),
       mode: `shared_buffers=8GB, work_mem=256MB, maintenance_work_mem=2GB, synchronous_commit=off, jit=off (${verRow[0].v.split(" ").slice(0, 2).join(" ")})`,
       corpusSha256: meta.jsonlSha256,
       docCount: meta.docCount,

@@ -7,10 +7,13 @@ import {
   WORK_DIR,
   dirSizeBytes,
   loadCorpusMeta,
+  localDate,
   measureQueryTask,
   readFreshDoc,
+  requireAllDocuments,
   readTreeRssMB,
   timeOnceSec,
+  waitFor,
   waitForHttp,
   runDirectory,
   requireFreePort,
@@ -93,6 +96,15 @@ export async function runTypesenseArm(
   const base = `http://127.0.0.1:${port}`;
   const hdr = { "X-TYPESENSE-API-KEY": API_KEY };
 
+  /** 0 while the server is not ready, which it says with status 503. */
+  const documents = async (): Promise<number> => {
+    const r = await fetch(`${base}/collections/docs`, { headers: hdr });
+    if (!r.ok && r.status !== 503) {
+      throw new Error(`typesense collection: ${r.status} ${await r.text()}`);
+    }
+    return r.ok ? ((await r.json()) as { num_documents: number }).num_documents : 0;
+  };
+
   try {
     let buildSec = 0;
     let memAfterBuild = { hwmMB: 0 };
@@ -138,9 +150,15 @@ export async function runTypesenseArm(
           if (!r.ok) {
             throw new Error(`typesense import failed: ${await r.text()}`);
           }
-          await r.text();
+          // One line for each document. The status is 200 even when some were rejected.
+          const answer = await r.text();
+          if (answer.includes('"success":false')) {
+            const line = answer.split("\n").find((l) => l.includes('"success":false'))!;
+            throw new Error(`typesense rejected a document: ${line.slice(0, 500)}`);
+          }
         }
       });
+      requireAllDocuments(await documents());
       memAfterBuild = readTreeRssMB(proc.pid!);
       indexDiskMB = Number((dirSizeBytes(path.join(runDir, "data")) / 1048576).toFixed(2));
 
@@ -155,15 +173,7 @@ export async function runTypesenseArm(
       proc = start();
       await waitForHttp(`${base}/health`, proc);
     }
-    for (;;) {
-      const c = await fetch(`${base}/collections/docs`, { headers: hdr })
-        .then((r) => r.json())
-        .catch(() => ({}));
-      if ((c as { num_documents?: number }).num_documents === DOCS) {
-        break;
-      }
-      await Bun.sleep(200);
-    }
+    await waitFor("every document", proc, async () => (await documents()) === DOCS, 200);
     const restartSec = Number(((performance.now() - downAt) / 1000).toFixed(1));
 
     async function searchTs(params: Record<string, string>) {
@@ -330,6 +340,7 @@ export async function runTypesenseArm(
       arm: "typesense",
       version: "Typesense 30.2",
       round,
+      date: localDate(),
       mode: "in-memory index + RocksDB persistence (stem=true, infix=true on title+code, facets on ACL fields)",
       corpusSha256: meta.jsonlSha256,
       docCount: meta.docCount,

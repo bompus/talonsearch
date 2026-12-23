@@ -7,8 +7,10 @@ import {
   CORPUS_JSONL,
   WORK_DIR,
   loadCorpusMeta,
+  localDate,
   measureQueryTask,
   readFreshDoc,
+  requireAllDocuments,
   readProcRssMB,
   timeOnceSec,
   type ArmResult,
@@ -86,6 +88,7 @@ export async function runSqliteArm(round: number, outFile: string): Promise<ArmR
     });
 
     const memBuild = readProcRssMB(process.pid);
+    requireAllDocuments((db.query("SELECT COUNT(*) AS c FROM docs").get() as { c: number }).c);
     // Pages in the log are counted once they are in the database.
     db.query("PRAGMA wal_checkpoint(TRUNCATE)").all();
     const totalBytes = fs.statSync(dbPath).size;
@@ -247,6 +250,7 @@ export async function runSqliteArm(round: number, outFile: string): Promise<ArmR
     arm: "sqlite_fts5",
     version: `SQLite ${version} (bun:sqlite, Bun ${Bun.version})`,
     round,
+    date: localDate(),
     mode: "embedded WAL + synchronous=NORMAL + FTS5 porter + FTS5 trigram",
     corpusSha256: meta.jsonlSha256,
     docCount: meta.docCount,

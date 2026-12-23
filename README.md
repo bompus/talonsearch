@@ -64,7 +64,7 @@ At **1,000,000 documents** (607 MiB of JSON), TalonSearch is the fastest of 12 e
 
 At **10,000,000 documents** (5.9 GiB of JSON) it is still first on 9 of 10, and first in build time, index size and memory. The server builds in **12.3 s**, takes **1.66 GiB** on disk and **204 MiB** of memory, and answers a common word in 0.066 ms. Meilisearch, next in memory, uses 5.2 times as much.
 
-The chart shows TalonSearch as a server, measured on 2026-12-22. [The benchmarks page](docs/benchmarks.md) has every query for every engine, [what each engine can do](docs/benchmarks.md#what-each-engine-can-do), the versions and settings used, and how to repeat TalonSearch's own runs.
+The chart shows TalonSearch as a server, measured on 2026-12-23. [The benchmarks page](docs/benchmarks.md) has every query for every engine, [what each engine can do](docs/benchmarks.md#what-each-engine-can-do), the versions and settings used, and how to repeat TalonSearch's own runs.
 
 ## Quick start
 

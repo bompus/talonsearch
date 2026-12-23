@@ -6,10 +6,13 @@ import {
   ENGINES,
   dirSizeBytes,
   loadCorpusMeta,
+  localDate,
   measureQueryTask,
   readFreshDoc,
+  requireAllDocuments,
   readTreeRssMB,
   timeOnceSec,
+  waitFor,
   waitForHttp,
   runDirectory,
   requireFreePort,
@@ -56,18 +59,24 @@ export async function runMeilisearchArm(
   const base = `http://127.0.0.1:${port}`;
   const hdr = { Authorization: `Bearer ${MASTER_KEY}` };
 
-  async function waitTask(taskUid: number): Promise<void> {
-    for (;;) {
-      const r = await fetch(`${base}/tasks/${taskUid}`, { headers: hdr });
-      const j = (await r.json()) as { status: string; error?: unknown };
-      if (j.status === "succeeded") {
-        return;
-      }
-      if (j.status === "failed" || j.status === "canceled") {
-        throw new Error(`Meilisearch task ${taskUid} ${j.status}: ${JSON.stringify(j.error)}`);
-      }
-      await Bun.sleep(15);
+  async function ok(r: Response): Promise<any> {
+    if (!r.ok) {
+      throw new Error(`Meilisearch ${new URL(r.url).pathname}: ${r.status} ${await r.text()}`);
     }
+    return r.json();
+  }
+
+  /** Waits for the task that a write was given. */
+  async function waitTask(task: { taskUid: number }): Promise<void> {
+    const what = `Meilisearch task ${task.taskUid}`;
+    const isDone = async () => {
+      const j = await ok(await fetch(`${base}/tasks/${task.taskUid}`, { headers: hdr }));
+      if (j.status === "failed" || j.status === "canceled") {
+        throw new Error(`${what} ${j.status}: ${JSON.stringify(j.error)}`);
+      }
+      return j.status === "succeeded";
+    };
+    await waitFor(what, proc, isDone, 15);
   }
 
   try {
@@ -79,8 +88,7 @@ export async function runMeilisearchArm(
       headers: { ...hdr, "Content-Type": "application/json" },
       body: JSON.stringify({ uid: "docs", primaryKey: "id" }),
     });
-    const tCreate = (await rCreate.json()) as { taskUid: number };
-    await waitTask(tCreate.taskUid);
+    await waitTask(await ok(rCreate));
 
     const rSet = await fetch(`${base}/indexes/docs/settings`, {
       method: "PATCH",
@@ -91,11 +99,10 @@ export async function runMeilisearchArm(
         localizedAttributes: [{ attributePatterns: ["title", "body"], locales: ["eng"] }],
       }),
     });
-    const tSet = (await rSet.json()) as { taskUid: number };
-    await waitTask(tSet.taskUid);
+    await waitTask(await ok(rSet));
 
     const buildSec = await timeOnceSec("import", async () => {
-      let lastTaskUid = -1;
+      const tasks: { taskUid: number }[] = [];
       for (const lines of corpusBatches(CORPUS_JSONL, 50_000)) {
         const body = lines.join("\n");
         const r = await fetch(`${base}/indexes/docs/documents`, {
@@ -103,16 +110,14 @@ export async function runMeilisearchArm(
           headers: { ...hdr, "Content-Type": "application/x-ndjson" },
           body,
         });
-        if (!r.ok) {
-          throw new Error(`meilisearch upload failed: ${await r.text()}`);
-        }
-        const j = (await r.json()) as { taskUid: number };
-        lastTaskUid = j.taskUid;
+        tasks.push(await ok(r));
       }
-      if (lastTaskUid >= 0) {
-        await waitTask(lastTaskUid);
+      for (const task of tasks) {
+        await waitTask(task);
       }
     });
+    const stats = await ok(await fetch(`${base}/indexes/docs/stats`, { headers: hdr }));
+    requireAllDocuments(stats.numberOfDocuments);
     const memAfterBuild = readTreeRssMB(proc.pid!);
     const indexDiskMB = Number((dirSizeBytes(path.join(runDir, "data")) / 1048576).toFixed(2));
 
@@ -130,25 +135,33 @@ export async function runMeilisearchArm(
         // IDs only, as every other engine is asked for. The default is the whole document.
         body: JSON.stringify({ attributesToRetrieve: ["id"], ...payload }),
       });
-      if (!r.ok) {
-        throw new Error(`meilisearch search failed: ${await r.text()}`);
-      }
-      return (await r.json()) as {
-        estimatedTotalHits?: number;
+      return (await ok(r)) as {
         totalHits?: number;
         hits: Array<{ id: number; _formatted?: { body?: string } }>;
       };
     }
 
+    // A search counts 1,000 matches at most, so that number is not exact.
     const count = (q: string, filter?: string) => ({
-      countFn: async () =>
-        (await searchMeili({ q, filter, matchingStrategy: "all", hitsPerPage: 1, page: 1 }))
-          .totalHits ?? 0,
+      countFn: async () => {
+        const all = { q, filter, matchingStrategy: "all", hitsPerPage: 1, page: 1 };
+        const { totalHits } = await searchMeili(all);
+        return totalHits === 1000 ? undefined : totalHits;
+      },
     });
+    // Fetching documents by a filter has no such limit.
+    const countFiltered = async () => {
+      const r = await fetch(`${base}/indexes/docs/documents/fetch`, {
+        method: "POST",
+        headers: { ...hdr, "Content-Type": "application/json" },
+        body: JSON.stringify({ filter: CONTAINS, fields: ["id"], limit: 1 }),
+      });
+      return (await ok(r)).total;
+    };
     const queries: Record<string, QueryTiming> = {};
     queries.Q1_keyword_common = await measureQueryTask("Q1_keyword_common", async () => {
       const j = await searchMeili({ q: "overtime", limit: 20 });
-      return { supported: true, ids: j.hits.map((h) => h.id), totalHits: j.estimatedTotalHits };
+      return { supported: true, ids: j.hits.map((h) => h.id) };
     });
     queries.Q2_stemming = await measureQueryTask(
       "Q2_stemming",
@@ -160,11 +173,11 @@ export async function runMeilisearchArm(
     );
     queries.Q3_boolean_or = await measureQueryTask("Q3_boolean_or", async () => {
       const j = await searchMeili({ q: "family leave", limit: 20, matchingStrategy: "frequency" });
-      return { supported: true, ids: j.hits.map((h) => h.id), totalHits: j.estimatedTotalHits };
+      return { supported: true, ids: j.hits.map((h) => h.id) };
     });
     queries.Q4_phrase = await measureQueryTask("Q4_phrase", async () => {
       const j = await searchMeili({ q: '"paid family leave"', limit: 20 });
-      return { supported: true, ids: j.hits.map((h) => h.id), totalHits: j.estimatedTotalHits };
+      return { supported: true, ids: j.hits.map((h) => h.id) };
     });
     queries.Q5_infix_admin = await measureQueryTask(
       "Q5_infix_admin",
@@ -173,10 +186,9 @@ export async function runMeilisearchArm(
         return {
           supported: j.hits.length > 0,
           ids: j.hits.map((h) => h.id),
-          totalHits: j.estimatedTotalHits,
         };
       },
-      count("", CONTAINS),
+      { countFn: countFiltered },
     );
     queries.Q6_rare_term = await measureQueryTask(
       "Q6_rare_term",
@@ -203,7 +215,6 @@ export async function runMeilisearchArm(
       return {
         supported: j.hits.length > 0,
         ids: j.hits.map((h) => h.id),
-        totalHits: j.estimatedTotalHits,
       };
     });
     queries.Q9_snippet = await measureQueryTask("Q9_snippet", async () => {
@@ -219,7 +230,6 @@ export async function runMeilisearchArm(
       return {
         supported: true,
         ids: j.hits.map((h) => h.id),
-        totalHits: j.estimatedTotalHits,
         sampleSnippet: j.hits[0]?._formatted?.body,
       };
     });
@@ -236,11 +246,7 @@ export async function runMeilisearchArm(
         headers: { ...hdr, "Content-Type": "application/json" },
         body: JSON.stringify([d]),
       });
-      if (!wr.ok) {
-        throw new Error(`meilisearch write failed: ${await wr.text()}`);
-      }
-      const tj = (await wr.json()) as { taskUid: number };
-      await waitTask(tj.taskUid);
+      await waitTask(await ok(wr));
       const j = await searchMeili({ q: d.token, limit: 5 });
       if (j.hits.length !== 1 || j.hits[0]!.id !== d.id) {
         throw new Error(`meilisearch freshness mismatch for ${d.token}: ${JSON.stringify(j)}`);
@@ -252,6 +258,7 @@ export async function runMeilisearchArm(
       arm: "meilisearch",
       version: "Meilisearch 1.60.2",
       round,
+      date: localDate(),
       mode: "LMDB index (localizedAttributes eng, filterable ACL attrs, title and code for CONTAINS, async task queue)",
       corpusSha256: meta.jsonlSha256,
       docCount: meta.docCount,

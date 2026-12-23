@@ -8,9 +8,11 @@ import {
   dropFromCache,
   measureQueryTask,
   readFreshDoc,
+  requireAllDocuments,
   readTreeRssMB,
   stopProc,
   timeOnceSec,
+  waitFor,
   waitForHttp,
   runDirectory,
   requireFreePort,
@@ -76,26 +78,23 @@ try {
     await load(corpusBatches(CORPUS_JSONL, 5000), 8, async (b) => {
       const r = await j(
         "POST",
-        "/docs/_bulk?filter_path=errors",
+        "/docs/_bulk?filter_path=errors,items.*.error",
         b.map((l) => `{"index":{"_id":"${l.slice(6, l.indexOf(","))}"}}\n${l}\n`).join(""),
         "application/x-ndjson",
       );
       if (r.errors) {
-        throw new Error("bulk errors");
+        throw new Error(`rejected: ${JSON.stringify(r.items).slice(0, 500)}`);
       }
     });
     await j("POST", "/docs/_refresh");
     await j("POST", "/docs/_flush");
   });
-  for (;;) {
-    const s = await j("GET", "/docs/_stats/merge");
-    if (s._all.primaries.merges.current === 0) {
-      break;
-    }
-    await Bun.sleep(1000);
-  }
+  const merged = async () =>
+    (await j("GET", "/docs/_stats/merge"))._all.primaries.merges.current === 0;
+  await waitFor("the merges", proc, merged, 1000);
   await j("POST", "/docs/_flush");
   const n = (await j("GET", "/docs/_count")).count;
+  requireAllDocuments(n);
   const built = readTreeRssMB(proc.pid!);
   const mb = Number((dirSizeBytes(path.join(run, "data")) / 1048576).toFixed(2));
   await j("PUT", "/docs/_settings", {
@@ -119,13 +118,13 @@ try {
         const r = await j("POST", "/docs/_search?request_cache=false", {
           size: 20,
           _source: false,
+          track_total_hits: false,
           query,
           ...extra,
         });
         return {
           supported: true,
           ids: r.hits.hits.map((h: any) => Number(h._id)),
-          totalHits: r.hits.total.value,
           sampleSnippet: r.hits.hits[0]?.highlight?.body?.[0],
         };
       },
@@ -177,6 +176,7 @@ try {
     const r = await j("POST", "/docs/_search", {
       size: 5,
       _source: false,
+      track_total_hits: false,
       query: { match: { body: token } },
     });
     if (r.hits.hits.length !== 1) {

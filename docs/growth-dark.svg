@@ -1,7 +1,7 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 452" width="960" height="452" role="img" aria-labelledby="t d">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 466" width="960" height="466" role="img" aria-labelledby="t d">
   <title id="t">12 engines from 200,000 to 10 million documents</title>
   <desc id="d">Two line charts on scales where each step is ten times the last: the time of a common search, and server memory. The tables on the page have every number.</desc>
-  <rect width="960" height="452" rx="12" fill="#0d1117"/>
+  <rect width="960" height="466" rx="12" fill="#0d1117"/>
   <g font-family="ui-sans-serif,system-ui,-apple-system,Segoe UI,sans-serif">
   <text x="16" y="32" font-size="19" font-weight="700" fill="#e6edf3">12 engines from 200,000 to 10 million documents</text>
   <text x="16" y="53" font-size="12.5" fill="#9198a1">Each line on the scale is ten times the one below it. Lower is better.</text>
@@ -102,6 +102,7 @@
   <polyline points="565.0,367.7 640.3,351.9 748.0,298.7" fill="none" stroke="#3fb950" stroke-opacity="1" stroke-width="3" stroke-linejoin="round"/>
   <path d="M751 298.7L761 349.5" stroke="#9198a1" stroke-opacity="0.6" fill="none"/>
   <text x="765" y="353.5" font-size="11.5" font-weight="700" fill="#3fb950">204 MiB  TalonSearch</text>
-  <text x="16" y="438" font-size="11" fill="#9198a1">Medians of 3 runs, 2 at 10 million, measured 2026-12-23. TalonSearch runs as a server over a Unix socket; SQLite FTS5 runs in process.</text>
+  <text x="16" y="438" font-size="11" fill="#9198a1">Medians of 3 runs, 2 (3 for PGroonga) at 10,000,000 documents, measured 2026-12-23.</text>
+  <text x="16" y="452" font-size="11" fill="#9198a1">TalonSearch runs as a server over a Unix socket; SQLite FTS5 runs in process.</text>
   </g>
 </svg>

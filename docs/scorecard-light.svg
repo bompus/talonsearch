@@ -1,7 +1,7 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 796 776" width="796" height="776" role="img" aria-labelledby="t d">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 796 790" width="796" height="790" role="img" aria-labelledby="t d">
   <title id="t">TalonSearch against 11 search engines on the same 1,000,000 documents</title>
   <desc id="d">Four bar charts, each sorted best to worst: index size on disk, server memory, build time and common-word search latency. Index size on disk: TalonSearch is number 1. Server memory: TalonSearch is number 1. Time to build the index: TalonSearch is number 1. Search for a common word: TalonSearch is number 1.</desc>
-  <rect width="796" height="776" rx="12" fill="#ffffff"/>
+  <rect width="796" height="790" rx="12" fill="#ffffff"/>
   <g font-family="ui-sans-serif,system-ui,-apple-system,Segoe UI,sans-serif">
   <text x="16" y="32" font-size="19" font-weight="700" fill="#1f2328">Same 1,000,000 documents, 12 engines</text>
   <text x="16" y="53" font-size="12.5" fill="#59636e">Each chart is sorted best to worst. Lower is better. × compares with TalonSearch.</text>
@@ -213,6 +213,7 @@
   <rect x="570" y="707" width="84.0" height="13" rx="3" fill="#0969da" fill-opacity="0.55"/>
   <text x="660.0" y="717.5" font-size="11.5" font-weight="500" fill="#1f2328">94.11 ms</text>
   <text x="768" y="717.5" text-anchor="end" font-size="11.5" fill="#59636e">2,914×</text>
-  <text x="16" y="762" font-size="11" fill="#59636e">Medians of 3 isolated runs, measured 2026-12-23. TalonSearch runs as a server over a Unix socket; SQLite FTS5 runs in process.</text>
+  <text x="16" y="762" font-size="11" fill="#59636e">Medians of 3 isolated runs, measured 2026-12-23.</text>
+  <text x="16" y="776" font-size="11" fill="#59636e">TalonSearch runs as a server over a Unix socket; SQLite FTS5 runs in process.</text>
   </g>
 </svg>

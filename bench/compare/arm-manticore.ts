@@ -7,8 +7,10 @@ import {
   ENGINES,
   dirSizeBytes,
   loadCorpusMeta,
+  localDate,
   measureQueryTask,
   readFreshDoc,
+  requireAllDocuments,
   readTreeRssMB,
   timeOnceSec,
   waitForSocket,
@@ -122,6 +124,8 @@ export async function runManticoreArm(
     });
     const memAfterBuild = readTreeRssMB(proc.pid!);
     const indexDiskMB = Number((dirSizeBytes(path.join(runDir, "data")) / 1048576).toFixed(2));
+
+    requireAllDocuments(Number((await q<{ c: number }>("SELECT COUNT(*) AS c FROM docs"))[0]?.c));
 
     const downAt = performance.now();
     await conn.end();
@@ -260,6 +264,7 @@ export async function runManticoreArm(
       arm: "manticore_rt",
       version: "Manticore Search 32.1.3 (9d4cd4df2)",
       round,
+      date: localDate(),
       mode: "RT table (stem_en, min_infix_len=2, expand_keywords=1, rt_mem_limit=512M)",
       corpusSha256: meta.jsonlSha256,
       docCount: meta.docCount,

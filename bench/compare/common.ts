@@ -53,6 +53,8 @@ export interface ArmResult {
   readonly arm: string;
   readonly version: string;
   readonly round: number;
+  /** The day it was measured, in local time: 2026-12-23. */
+  readonly date: string;
   readonly mode: string;
   readonly corpusSha256: string;
   readonly docCount: number;
@@ -197,7 +199,7 @@ export async function measureQueryTask(
   fn: () => Promise<QueryResult> | QueryResult,
   opts?: {
     /** Counts every match, outside the timing. */
-    countFn?: () => Promise<number> | number;
+    countFn?: () => Promise<number | undefined> | number;
   },
 ): Promise<QueryTiming> {
   // 1. Functional verification outside timed region
@@ -319,28 +321,56 @@ export async function requireFreePort(port: number): Promise<void> {
   }
 }
 
-async function waitFor(what: string, p: ChildProcess, isUp: () => Promise<boolean>): Promise<void> {
+/** Asks again while `isDone` says no, for an hour at most. An error, or the server's end, ends it. */
+export async function waitFor(
+  what: string,
+  p: ChildProcess,
+  isDone: () => Promise<boolean>,
+  everyMs = 50,
+): Promise<void> {
   const deadline = Date.now() + 3_600_000;
-  while (!(await isUp().catch(() => false))) {
+  while (!(await isDone())) {
     if (hasEnded(p)) {
-      throw new Error(`the server ended before ${what} answered`);
+      throw new Error(`the server ended while waiting for ${what}`);
     }
     if (Date.now() > deadline) {
       throw new Error(`timed out waiting for ${what}`);
     }
-    await Bun.sleep(50);
+    await Bun.sleep(everyMs);
   }
 }
 
 export function waitForSocket(unix: string, p: ChildProcess): Promise<void> {
-  return waitFor(unix, p, async () => {
-    (await Bun.connect({ unix, socket: { data() {} } })).end();
-    return true;
-  });
+  return waitFor(unix, p, () =>
+    Bun.connect({ unix, socket: { data() {} } }).then(
+      (s) => {
+        s.end();
+        return true;
+      },
+      () => false,
+    ),
+  );
 }
 
 export function waitForHttp(url: string, p: ChildProcess): Promise<void> {
-  return waitFor(url, p, async () => (await fetch(url)).ok);
+  return waitFor(url, p, () =>
+    fetch(url).then(
+      (r) => r.ok,
+      () => false,
+    ),
+  );
+}
+
+/** The day in local time, as `date +%F` prints it. */
+export function localDate(at = new Date()): string {
+  return at.toLocaleDateString("sv");
+}
+
+/** Fails when the engine does not hold every document after the build. */
+export function requireAllDocuments(found: number): void {
+  if (found !== DOCS) {
+    throw new Error(`the engine holds ${found} documents, not ${DOCS}`);
+  }
 }
 
 export function loadCorpusMeta(): { docCount: number; jsonlSha256: string } {

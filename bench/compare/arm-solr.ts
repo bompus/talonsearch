@@ -8,6 +8,7 @@ import {
   dropFromCache,
   measureQueryTask,
   readFreshDoc,
+  requireAllDocuments,
   readTreeRssMB,
   stopProc,
   timeOnceSec,
@@ -131,6 +132,7 @@ try {
     await j("/update?commit=true&waitSearcher=true", "[]");
   });
   const n = (await j("/select?q=*:*&rows=0")).response.numFound;
+  requireAllDocuments(n);
   const built = readTreeRssMB(proc.pid!);
   const at = performance.now();
   await stopProc(proc);
@@ -142,7 +144,8 @@ try {
   // Solr does not stem fuzzy words, so the typo test sends the stem of the misspelled word, as Elasticsearch does by itself.
   const q: Record<string, QueryTiming> = {};
   const ed = { defType: "edismax", qf: "title^5 code^2 body", rows: "20", fl: "id" };
-  const top = { minExactCount: "10000" };
+  // Solr always counts as many as it returns, so a smaller number changes nothing.
+  const top = { minExactCount: "20" };
   const sel = (p: Record<string, string>) => j(`/select?${new URLSearchParams(p)}`);
   const run1 = async (name: string, p: Record<string, string>, exact = false) => {
     q[name] = await measureQueryTask(
@@ -153,7 +156,6 @@ try {
         return {
           supported: true,
           ids,
-          totalHits: r.response.numFound,
           sampleSnippet: r.highlighting?.[ids[0]]?.body?.[0],
         };
       },
@@ -204,7 +206,7 @@ try {
     const d = readFreshDoc(++seq);
     const { token, ...doc } = d;
     await j("/update?softCommit=true&waitSearcher=true", [doc]);
-    const r = await sel({ q: `body:${token}`, rows: "5", fl: "id" });
+    const r = await sel({ ...top, q: `body:${token}`, rows: "5", fl: "id" });
     if (r.response.numFound !== 1) {
       throw new Error("not found");
     }

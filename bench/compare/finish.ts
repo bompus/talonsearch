@@ -1,11 +1,17 @@
 import fs from "node:fs";
-import { type ArmResult, loadCorpusMeta } from "./common.ts";
+import { type ArmResult, loadCorpusMeta, localDate } from "./common.ts";
 export function save(
   out: string,
-  r: Omit<ArmResult, "corpusSha256" | "docCount" | "notes"> & { notes?: string[] },
+  r: Omit<ArmResult, "corpusSha256" | "date" | "docCount" | "notes"> & { notes?: string[] },
 ) {
   const m = loadCorpusMeta();
-  const full = { ...r, corpusSha256: m.jsonlSha256, docCount: m.docCount, notes: r.notes ?? [] };
+  const full: ArmResult = {
+    ...r,
+    date: localDate(),
+    corpusSha256: m.jsonlSha256,
+    docCount: m.docCount,
+    notes: r.notes ?? [],
+  };
   fs.writeFileSync(out, JSON.stringify(full, null, 2) + "\n");
   console.log(
     JSON.stringify({

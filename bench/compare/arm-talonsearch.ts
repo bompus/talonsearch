@@ -12,6 +12,7 @@ import {
   dropFromCache,
   measureQueryTask,
   readFreshDoc,
+  requireAllDocuments,
   readTreeRssMB,
   runDirectory,
   socketDirectory,
@@ -22,7 +23,10 @@ import {
   type QueryTiming,
 } from "./common.ts";
 import { save } from "./finish.ts";
-const DAEMON = path.resolve(import.meta.dir, "../../target/release/talonsearchd");
+const RELEASE = path.resolve(import.meta.dir, "../../target/release");
+const DAEMON = path.join(RELEASE, "talonsearchd");
+// Named, so that no other build is taken from the environment or an installed package.
+const libPath = path.join(RELEASE, "libtalonsearch_ffi.so");
 const [round, kind, out] = [Number(process.argv[2]), process.argv[3]!, process.argv[4]!];
 const name = `ts-${kind}-r${round}`,
   run = process.env.PHASE === "search" ? path.join(WORK_DIR, `run-${name}`) : runDirectory(name),
@@ -101,8 +105,9 @@ const done = (b: any, m: any, queries: any, restartSec?: number) =>
   });
 if (process.env.PHASE === "search") {
   const at = performance.now();
-  const ix = TalonNativeIndex.open(idx);
+  const ix = TalonNativeIndex.open(idx, { libPath });
   const sec = Number(((performance.now() - at) / 1000).toFixed(1));
+  requireAllDocuments(ix.stats().meta.doc_count);
   const { q, m } = await searches(
     (a, o) => ix.search(a, o),
     (r) => ix.searchStructured(r),
@@ -114,7 +119,7 @@ if (process.env.PHASE === "search") {
   process.exit(0);
 }
 const totalSec = await timeOnceSec("build", () => {
-  TalonNativeIndex.buildAndOpen(CORPUS_JSONL, idx, { threads: 12 }).close();
+  TalonNativeIndex.buildAndOpen(CORPUS_JSONL, idx, { threads: 12, libPath }).close();
 });
 const b = {
   totalSec,
@@ -143,6 +148,7 @@ if (kind === "embedded") {
     await waitForSocket(sock, p);
     const sec = Number(((performance.now() - at) / 1000).toFixed(1));
     const h = new TalonHttpClient({ baseUrl: "http://localhost", unix: sock });
+    requireAllDocuments((await h.stats("docs")).meta.doc_count);
     const { q, m } = await searches(
       (a, o) => h.search("docs", a, o),
       (r) => h.searchStructured("docs", r),

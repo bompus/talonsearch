@@ -8,8 +8,10 @@ import {
   WORK_DIR,
   dirSizeBytes,
   loadCorpusMeta,
+  localDate,
   measureQueryTask,
   readFreshDoc,
+  requireAllDocuments,
   readTreeRssMB,
   timeOnceSec,
   waitForSocket,
@@ -121,6 +123,9 @@ searchd {
       const [rows] = await conn!.query(s);
       return rows as T[];
     };
+
+    const status = await q<{ Variable_name: string; Value: string }>("SHOW INDEX docs STATUS");
+    requireAllDocuments(Number(status.find((s) => s.Variable_name === "indexed_documents")?.Value));
 
     const queries: Record<string, QueryTiming> = {};
     queries.Q1_keyword_common = await measureQueryTask("Q1_keyword_common", async () => {
@@ -239,6 +244,7 @@ searchd {
       arm: "sphinx",
       version: "Sphinx 3.9.1 (141d2ea31)",
       round,
+      date: localDate(),
       mode: "plain index (stem_en, min_infix_len=2, expand_keywords=1) + RT table for Q10",
       corpusSha256: meta.jsonlSha256,
       docCount: meta.docCount,

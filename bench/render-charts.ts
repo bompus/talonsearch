@@ -139,6 +139,14 @@ function mib(v: number): string {
   return v >= 1024 ? `${(v / 1024).toFixed(2)} GiB` : `${v.toFixed(0)} MiB`;
 }
 
+/** "2 isolated runs (3 for PGroonga)": what most engines have, then the exceptions. */
+function runs(engines: Engine[], noun: string): string {
+  const counts = engines.map((e) => e.runs).toSorted((a, b) => a - b);
+  const usual = counts[counts.length >> 1]!;
+  const others = engines.filter((e) => e.runs !== usual).map((e) => `${e.runs} for ${e.label}`);
+  return `${usual}${noun}${others.length > 0 ? ` (${others.join(", ")})` : ""}`;
+}
+
 /** Four sorted bar charts in one image: what the README leads with. */
 function makeScorecardSvg(theme: "dark" | "light", docs: number): string {
   const p = PALETTES[theme];
@@ -192,7 +200,7 @@ function makeScorecardSvg(theme: "dark" | "light", docs: number): string {
   }
   const rowH = 21;
   const panelH = 62 + engines.length * rowH + 10;
-  const H = 72 + 2 * panelH + 16 + 40;
+  const H = 72 + 2 * panelH + 16 + 54;
   const body = panels
     .map((panel, pi) => {
       const x0 = 16 + (pi % 2) * (panelW + 16);
@@ -239,7 +247,8 @@ ${rows}`;
   <text x="16" y="32" font-size="19" font-weight="700" fill="${p.text}">Same ${docs.toLocaleString("en-US")} documents, 12 engines</text>
   <text x="16" y="53" font-size="12.5" fill="${p.muted}">Each chart is sorted best to worst. Lower is better. × compares with TalonSearch.</text>
 ${body}
-  <text x="16" y="${H - 14}" font-size="11" fill="${p.muted}">Medians of ${engines[0]!.runs} isolated runs, measured ${esc(compare.date)}. TalonSearch runs as a server over a Unix socket; SQLite FTS5 runs in process.</text>
+  <text x="16" y="${H - 28}" font-size="11" fill="${p.muted}">Medians of ${esc(runs(engines, " isolated runs"))}, measured ${esc(compare.date)}.</text>
+  <text x="16" y="${H - 14}" font-size="11" fill="${p.muted}">TalonSearch runs as a server over a Unix socket; SQLite FTS5 runs in process.</text>
   </g>
 </svg>
 `;
@@ -495,7 +504,15 @@ function makeGrowthSvg(theme: "dark" | "light"): string {
   const W = 960;
   const panelW = 455;
   const panelH = 340;
-  const H = 72 + panelH + 40;
+  const H = 72 + panelH + 54;
+  // The sizes that differ from the first are named.
+  const runCounts = sizes
+    .map((docs, i) => ({ docs, text: runs(at[i]!, i === 0 ? " runs" : "") }))
+    .filter(({ text }, i) => i === 0 || text !== runs(at[0]!, ""))
+    .map(({ docs, text }, i) =>
+      i === 0 ? text : `${text} at ${docs.toLocaleString("en-US")} documents`,
+    )
+    .join(", ");
   const body = panels
     .map((panel, pi) => {
       const x0 = 16 + pi * (panelW + 18);
@@ -566,7 +583,8 @@ ${drawn}`;
   <text x="16" y="32" font-size="19" font-weight="700" fill="${p.text}">12 engines from 200,000 to 10 million documents</text>
   <text x="16" y="53" font-size="12.5" fill="${p.muted}">Each line on the scale is ten times the one below it. Lower is better.</text>
 ${body}
-  <text x="16" y="${H - 14}" font-size="11" fill="${p.muted}">Medians of 3 runs, 2 at 10 million, measured ${esc(compare.date)}. TalonSearch runs as a server over a Unix socket; SQLite FTS5 runs in process.</text>
+  <text x="16" y="${H - 28}" font-size="11" fill="${p.muted}">Medians of ${esc(runCounts)}, measured ${esc(compare.date)}.</text>
+  <text x="16" y="${H - 14}" font-size="11" fill="${p.muted}">TalonSearch runs as a server over a Unix socket; SQLite FTS5 runs in process.</text>
   </g>
 </svg>
 `;
@@ -694,6 +712,22 @@ function emitTable(file: string, marker: string, table: string): void {
   }
 }
 
+/** Puts the date of the comparison after "measured on". */
+function emitDate(file: string): void {
+  const abs = path.join(REPO_ROOT, file);
+  const text = fs.readFileSync(abs, "utf8");
+  const dated = text.replace(
+    /measured on \d{4}-\d\d-\d\d(?: (?:and|to) \d{4}-\d\d-\d\d)?/,
+    `measured on ${compare.date}`,
+  );
+  if (!dated.includes(`measured on ${compare.date}`)) {
+    throw new Error(`${file} does not say when the engines were measured`);
+  }
+  if (dated !== text) {
+    emit(abs, dated);
+  }
+}
+
 for (const theme of ["dark", "light"] as const) {
   emit(path.join(docsDir, `scorecard-${theme}.svg`), makeScorecardSvg(theme, HEADLINE));
   emit(path.join(docsDir, `queries-${theme}.svg`), makeQueriesSvg(theme, HEADLINE));
@@ -702,6 +736,8 @@ for (const theme of ["dark", "light"] as const) {
   emit(path.join(docsDir, `queries-10m-${theme}.svg`), makeQueriesSvg(theme, AT_SCALE));
   emit(path.join(docsDir, `scorecard-10m-${theme}.svg`), makeScorecardSvg(theme, AT_SCALE));
 }
+emitDate("README.md");
+emitDate("docs/benchmarks.md");
 emitTable("docs/benchmarks.md", "engines", featureTable());
 emitTable("docs/benchmarks.md", "scaling", scalingTable());
 emitTable("docs/benchmarks.md", "compare-200k", compareTable(200_000));

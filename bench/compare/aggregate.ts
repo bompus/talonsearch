@@ -1,6 +1,7 @@
 // Medians over the rounds. Prints them with the spread between rounds and the number of matches each
 // engine counted. usage: aggregate.ts <results dir> [--write] (puts them in bench/results/compare-10m.json)
 import fs from "node:fs";
+import { localDate } from "./common.ts";
 const dir = process.argv[2]!;
 const RESULTS = `${import.meta.dir}/../results/compare-10m.json`;
 const med = (x: number[]) => {
@@ -12,7 +13,11 @@ const round = (v: number, d: number) => Number(v.toFixed(d));
 const rs = fs
   .readdirSync(dir)
   .filter((f) => f.endsWith(".json"))
-  .map((f) => JSON.parse(fs.readFileSync(`${dir}/${f}`, "utf8")));
+  .map((f) => ({
+    // For a file without a date, the day it was written.
+    date: localDate(fs.statSync(`${dir}/${f}`).mtime),
+    ...JSON.parse(fs.readFileSync(`${dir}/${f}`, "utf8")),
+  }));
 const Q = [
   "Q1_common",
   "Q2_stem",
@@ -26,7 +31,13 @@ const Q = [
   "Q10_freshness",
 ];
 const ids: Record<string, string> = { talonsearch_server: "talonsearch_daemon" };
-const ALL = [200_000, 1_000_000, 10_000_000];
+/** The sizes, and the runs of each that docs/benchmarks.md states. */
+const RUNS = new Map([
+  [200_000, 3],
+  [1_000_000, 3],
+  [10_000_000, 2],
+]);
+const ALL = [...RUNS.keys()];
 const sizes = ALL.filter((docs) => rs.some((r) => r.docCount === docs)).map((docs) => ({
   docs,
   engines: [...new Set(rs.filter((r) => r.docCount === docs).map((r) => r.arm))]
@@ -87,13 +98,13 @@ for (const s of sizes) {
     );
   }
 }
-console.log("\nhit counts, engines that count in full");
+console.log("\nhit counts");
 for (const s of sizes) {
   for (const k of ["Q2_stem", "Q5_infix", "Q6_rare", "Q7_acl"]) {
     const by: Record<string, string[]> = {};
     for (const e of s.engines) {
       for (const h of e.hits[k] ?? []) {
-        (by[String(h)] ??= []).push(e.id);
+        (by[h ?? "not exact"] ??= []).push(e.id);
       }
     }
     console.log(s.docs, k, JSON.stringify(by));
@@ -110,8 +121,17 @@ if (process.argv.includes("--write")) {
   if (sizes.length !== ALL.length || sizes.some((s) => names(s.engines) !== want)) {
     throw new Error(`--write needs all three sizes of each: ${want}`);
   }
-  // Local time, as `date` prints it.
-  all.date = new Date().toLocaleDateString("sv");
+  const short = sizes.flatMap((s) =>
+    s.engines
+      .filter((e) => e.runs < RUNS.get(s.docs)!)
+      .map((e) => `${e.id} at ${s.docs} has ${e.runs} of ${RUNS.get(s.docs)}`),
+  );
+  if (short.length > 0) {
+    throw new Error(`--write needs more runs: ${short.join(", ")}`);
+  }
+  const days = [...new Set(rs.map((r) => r.date as string))].toSorted();
+  all.date =
+    days.length > 1 ? `${days[0]} ${days.length > 2 ? "to" : "and"} ${days.at(-1)}` : days[0];
   all.sizes = sizes.map((s) => ({
     docs: s.docs,
     engines: s.engines.map(({ spread: _s, hits: _h, ...e }) => e),
