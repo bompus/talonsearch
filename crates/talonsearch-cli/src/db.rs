@@ -651,19 +651,26 @@ fn follow(
             let mut p = MysqlCdcProcessor::new_multi(entries, Some(ckpt.clone()))?;
             mysql::run_replication_stream(&cfg, &mut p, &mut ready).map_err(|e| {
                 let text = e.to_string();
+                let drifted = text.contains(SCHEMA_DRIFT);
                 let why = if text.contains(MYSQL_BINLOG_GONE) {
                     "the server deleted the binlog to resume from"
-                } else if text.contains(SCHEMA_DRIFT)
-                    // Reading them once more would end here again.
-                    && (read_again_at.is_none() || fs::read(&ckpt).ok() != read_again_at)
-                {
-                    drift.set(true);
+                } else if drifted {
                     "the columns of one have changed"
                 } else {
                     return e;
                 };
+                // Reading the tables once more would end here again.
+                let stop =
+                    drifted && read_again_at.is_some() && fs::read(&ckpt).ok() == read_again_at;
+                // Also before stopping, or the next start would go on without reading them.
+                if let Err(e) = fs::remove_file(&ckpt) {
+                    return fail(format!("cannot delete {}: {e}", ckpt.display()));
+                }
+                if stop {
+                    return e;
+                }
+                drift.set(drifted);
                 eprintln!("talonsearch: reading the tables again, because {why}");
-                let _ = fs::remove_file(&ckpt);
                 io::Error::new(io::ErrorKind::ConnectionAborted, e.to_string())
             })
         }
