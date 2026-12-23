@@ -511,13 +511,20 @@ describe("a store in a bucket", () => {
     expect(list([], { AWS_REGION: "here-1" }, `s3://my.bucket/${place}/`).json.backups.length).toBe(
       7,
     );
-    // One that was deleted after it was listed is left out, but not if the answer breaks off.
-    const gone = `${place}/indexes/notes/2020-01-01T00-00-00Z.json`;
-    await set({ objects: { ...settings.objects, [gone]: null } });
-    expect(list(["notes"]).json.backups.length).toBe(3);
-    await set({ change: { from: "</Error>", to: "" } });
-    expect(list(["notes"]).json.backups[0].error).toContain("answered 404");
-    await set({ change: null, objects: settings.objects });
+    // One that was deleted after it was listed, and one with a long name where none may be.
+    const at = `${place}/indexes/notes/2020-01-01T00-00-00Z.json`;
+    for (const [object, why] of [
+      [null, "answered 404 NoSuchKey"],
+      [btoa(`{"format":1,"sha256":"","${"x".repeat(9999)}":1}`), "unknown field `xxx"],
+    ] as const) {
+      await set({ objects: { ...settings.objects, [at]: object } });
+      const { backups } = list(["notes"]).json;
+      expect([backups.length, backups[0].error]).toEqual([4, expect.stringContaining(why)]);
+      expect(backups[0].error.length).toBeLessThan(400);
+    }
+    await set({ objects: { [`${place}/indexes/a.txt`]: "", [`${place}/indexes/notes/`]: "" } });
+    expect(list().err).toContain("no such backups are at s3://");
+    await set({ objects: settings.objects });
   });
 
   test("says what is wrong, and never a key", async () => {
@@ -529,7 +536,7 @@ describe("a store in a bucket", () => {
     refused("403 InvalidAccessKeyId", { AWS_ACCESS_KEY_ID: "TESTID1" });
     refused("another `region`", {}, "s3://my.bucket");
     refused("404 NoSuchBucket", {}, "s3://other?region=here-1");
-    refused("no backups are there", {}, "s3://my.bucket/other?region=here-1");
+    refused("no such backups are at", {}, "s3://my.bucket/other?region=here-1");
     refused("AWS_SECRET_ACCESS_KEY is not set", { AWS_SECRET_ACCESS_KEY: "" });
     refused("AWS_SESSION_TOKEN has a line break", { AWS_SESSION_TOKEN: "Token+\n" });
     refused("AWS_ENDPOINT_URL must give https://", { AWS_ENDPOINT_URL: "127.0.0.1:1" });
@@ -542,9 +549,8 @@ describe("a store in a bucket", () => {
     refused("403 RequestTimeTooSkewed; the clock here says 20");
     await set({ ahead: 0, change: { from: "</IsTruncated>", to: "" } });
     refused("is not the XML of an S3 service");
-    // The last token counts, and it leads to the first page.
-    const first = "<NextContinuationToken>+/=&amp;0</NextContinuationToken></ListBucketResult>";
-    await set({ change: { from: "</ListBucketResult>", to: first } });
+    // The token for the second page leads to the first.
+    await set({ change: { from: "&amp;2<", to: "&amp;0<" } });
     refused("does not advance");
     // Only a known code is repeated.
     for (const code of [settings.id, `Invalid${settings.id}`, settings.token!, "&#27;[2J"]) {

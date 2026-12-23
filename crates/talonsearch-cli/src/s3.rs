@@ -165,20 +165,20 @@ impl Bucket {
         let prefix = format!("{}{key}{slash}", self.path);
         let mut names = BTreeSet::new();
         let mut token: Option<String> = None;
+        let mut seen = BTreeSet::new();
         let mut left = MAX_LISTING;
         for _ in 0..MAX_PAGES {
             let mut query = vec![("list-type", "2"), ("delimiter", "/"), ("prefix", &prefix)];
             query.extend(token.as_deref().map(|t| ("continuation-token", t)));
             let page = self.request("", &query, MAX_PAGE.min(left))?;
             left -= page.len();
-            let next = read_page(&page, &prefix, &mut names)?;
-            if next.is_none() {
+            token = read_page(&page, &prefix, &mut names)?;
+            let Some(next) = &token else {
                 return Ok(names.into_iter().collect());
-            }
-            if next == token {
+            };
+            if !seen.insert(next.clone()) {
                 return Err(bad("the listing does not advance"));
             }
-            token = next;
         }
         Err(bad("the listing does not end"))
     }
@@ -233,8 +233,7 @@ impl Bucket {
                 let _ = write!(text, "; the clock here says {}, and there {there}", time_name(now));
             }
         }
-        let gone = answer.status() == 404 && code == "NoSuchKey";
-        Err(io::Error::new(if gone { ErrorKind::NotFound } else { ErrorKind::Other }, text))
+        Err(io::Error::other(text))
     }
 }
 
@@ -351,13 +350,16 @@ fn read_page(
     let (mut more, mut token) = (None, None);
     elements(page, |path, text| {
         let name = match path {
-            ["ListBucketResult", "IsTruncated"] => {
+            ["ListBucketResult", "IsTruncated"] if more.is_none() => {
                 more = Some(text == "true").filter(|more| *more || text == "false");
                 return Ok(());
             }
-            ["ListBucketResult", "NextContinuationToken"] => {
+            ["ListBucketResult", "NextContinuationToken"] if token.is_none() => {
                 token = Some(unescape(text)?).filter(|t| !t.is_empty());
                 return Ok(());
+            }
+            ["ListBucketResult", "IsTruncated" | "NextContinuationToken"] => {
+                return Err(bad("the listing says twice whether it is complete"));
             }
             ["ListBucketResult", "Contents", "Key"] => unescape(text)?,
             ["ListBucketResult", "CommonPrefixes", "Prefix"] => {
@@ -380,7 +382,7 @@ fn read_page(
         Ok(())
     })?;
     match (more, token) {
-        (Some(false), _) => Ok(None),
+        (Some(false), None) => Ok(None),
         (Some(true), Some(token)) => Ok(Some(token)),
         _ => Err(bad("the answer does not say whether the listing is complete")),
     }
@@ -717,6 +719,8 @@ mod tests {
             "<IsTruncated>yes</IsTruncated>".into(),
             "<IsTruncated>true</IsTruncated>".into(),
             "<IsTruncated>true</IsTruncated><NextContinuationToken/>".into(),
+            "<IsTruncated>false</IsTruncated><NextContinuationToken>a</NextContinuationToken>".into(),
+            "<IsTruncated>true</IsTruncated><IsTruncated>false</IsTruncated>".into(),
             "<IsTruncated>false</IsTruncated></ListBucketResult><ListBucketResult>".into(),
             "<IsTruncated>false</IsTruncated><CommonPrefixes><Prefix>a&amp;b/c</Prefix></CommonPrefixes>".into(),
             "<IsTruncated>false</IsTruncated><!-- -->".into(),

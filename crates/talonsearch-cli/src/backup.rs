@@ -262,7 +262,11 @@ impl Store {
 
     fn read(&self, index: &str, at: &str) -> io::Result<Backup> {
         let key = list_key(index, at);
-        let bad = |e: String| fail(format!("{} is not a usable backup: {e}", self.shown(&key)));
+        let bad = |e: String| {
+            // It can have a name from the list in it, of any length.
+            let e: String = e.chars().take(200).collect();
+            fail(format!("{} is not a usable backup: {e}", self.shown(&key)))
+        };
         let raw = match &self.place {
             Place::Dir(root) => fs::read(path_of(root, &key))?,
             Place::Bucket(bucket) => bucket.get(&key)?,
@@ -305,7 +309,7 @@ impl Store {
         }
         for at in self.times(index)? {
             match self.read(index, &at) {
-                // Deleted a moment ago.
+                // Deleted a moment ago. From a bucket, it is listed with what the service answered.
                 Err(e) if e.kind() == ErrorKind::NotFound => {}
                 backup => found(&at, backup),
             }
@@ -313,17 +317,24 @@ impl Store {
         Ok(())
     }
 
-    /// Or a wrong path, or a disk that is not mounted, would look like a store without backups.
+    /// Or a wrong path, or a disk that is not mounted, would look like a store without backups. For a
+    /// bucket that shows only when all has been listed: see `refuse_nothing`.
     pub(crate) fn refuse_unreadable(&self) -> io::Result<()> {
         match &self.place {
             Place::Dir(root) => fs::read_dir(root)
                 .map(drop)
                 .map_err(|e| fail(format!("cannot read {}: {e}", root.display()))),
-            // Not everything under the path, which may be the whole of a shared bucket.
-            Place::Bucket(bucket) if bucket.names("indexes")?.is_empty() => {
-                Err(fail(format!("cannot read {}: no backups are there", bucket.shown(""))))
-            }
             Place::Bucket(_) => Ok(()),
+        }
+    }
+
+    /// A bucket has no directories, so a path without backups may as well be a wrong one.
+    pub(crate) fn refuse_nothing(&self) -> io::Result<()> {
+        match &self.place {
+            Place::Dir(_) => Ok(()),
+            Place::Bucket(bucket) => {
+                Err(fail(format!("no such backups are at {}", bucket.shown(""))))
+            }
         }
     }
 

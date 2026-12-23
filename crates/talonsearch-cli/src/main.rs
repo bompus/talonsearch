@@ -524,6 +524,9 @@ fn cmd_list_backups(words: &[String]) -> io::Result<()> {
             });
         })?;
     }
+    if out.is_empty() {
+        store.refuse_nothing()?;
+    }
     print_json(&json!({"backups": out}));
     Ok(())
 }
