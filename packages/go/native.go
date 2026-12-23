@@ -641,15 +641,7 @@ func (s *NativeSyncSession) Abort() error {
 
 // IngestSegment writes one batch directly as a segment. Upsert does this itself for large batches.
 func (idx *TalonNativeIndex) IngestSegment(docs any, threads int) (*SegmentMeta, error) {
-	cmd := map[string]any{"op": "ingest_segment", "docs": docs}
-	if threads > 0 {
-		cmd["threads"] = threads
-	}
-	resp, err := idx.execJSON(cmd)
-	if err != nil {
-		return nil, err
-	}
-	return resp.Meta, nil
+	return idx.writeSegment(map[string]any{"op": "ingest_segment", "docs": docs}, threads)
 }
 
 // GetDoc returns (nil, nil) when the document does not exist or has been deleted.
@@ -704,19 +696,15 @@ func (idx *TalonNativeIndex) Persist() error {
 }
 
 func (idx *TalonNativeIndex) Flush(threads int) (*SegmentMeta, error) {
-	cmd := map[string]any{"op": "flush_l0"}
-	if threads > 0 {
-		cmd["threads"] = threads
-	}
-	resp, err := idx.execJSON(cmd)
-	if err != nil {
-		return nil, err
-	}
-	return resp.Meta, nil
+	return idx.writeSegment(map[string]any{"op": "flush_l0"}, threads)
 }
 
 func (idx *TalonNativeIndex) Compact(threads int) (*SegmentMeta, error) {
-	cmd := map[string]any{"op": "compact"}
+	return idx.writeSegment(map[string]any{"op": "compact"}, threads)
+}
+
+// writeSegment runs a command that writes a segment. Without a positive `threads`, the engine chooses.
+func (idx *TalonNativeIndex) writeSegment(cmd map[string]any, threads int) (*SegmentMeta, error) {
 	if threads > 0 {
 		cmd["threads"] = threads
 	}

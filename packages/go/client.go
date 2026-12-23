@@ -769,34 +769,22 @@ func (c *TalonHttpClient) Persist(ctx context.Context, index string) error {
 }
 
 func (c *TalonHttpClient) Flush(ctx context.Context, index string, threads int) (*SegmentMeta, error) {
-	var body any = struct{}{}
-	if threads > 0 {
-		body = struct {
-			Threads int `json:"threads"`
-		}{Threads: threads}
-	}
-	var out struct {
-		OK   bool        `json:"ok"`
-		Meta SegmentMeta `json:"meta"`
-	}
-	if err := c.doJSON(ctx, http.MethodPost, "/indexes/"+url.PathEscape(index)+"/flush", body, &out); err != nil {
-		return nil, err
-	}
-	return &out.Meta, nil
+	return c.maintain(ctx, indexRoute(index, "flush"), threads)
 }
 
 func (c *TalonHttpClient) Compact(ctx context.Context, index string, threads int) (*SegmentMeta, error) {
-	var body any = struct{}{}
+	return c.maintain(ctx, indexRoute(index, "compact"), threads)
+}
+
+func (c *TalonHttpClient) maintain(ctx context.Context, route string, threads int) (*SegmentMeta, error) {
+	body := map[string]any{}
 	if threads > 0 {
-		body = struct {
-			Threads int `json:"threads"`
-		}{Threads: threads}
+		body["threads"] = threads
 	}
 	var out struct {
-		OK   bool        `json:"ok"`
 		Meta SegmentMeta `json:"meta"`
 	}
-	if err := c.doJSON(ctx, http.MethodPost, "/indexes/"+url.PathEscape(index)+"/compact", body, &out); err != nil {
+	if err := c.doJSON(ctx, http.MethodPost, route, body, &out); err != nil {
 		return nil, err
 	}
 	return &out.Meta, nil
