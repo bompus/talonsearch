@@ -8,7 +8,7 @@ mod scorers;
 pub use filter::build_filter_bitmap;
 
 use self::cursor::{just_below, Cutoff, InternalHit, ScoredDoc, ScoredMeta, SharedBest};
-use self::expand::{resolve_fuzzy_tids, resolve_infix_tids, resolve_prefix_tids};
+use self::expand::{expand_everywhere, Expanded, Pattern};
 use self::filter::{
     build_excluded_bitmap, compute_facets, merge_into_opt_facets, resolve_filter_cached,
     seg_doc_year,
@@ -24,18 +24,18 @@ use crate::analyzer::{
     highlight_snippet_at_pos_opts, highlight_snippet_opts, lowercase, Analyzer, SnippetOpts,
 };
 use crate::codec::{bm25f_score_from_qtf, idf, pack_bm25f_tf};
-use crate::dict::{TermMeta, TermStringCache};
+use crate::dict::TermMeta;
 use crate::doc::{
     DocInput, FacetCounts, FieldMask, FieldWeights, FilterSpec, QueryKind, ScoreExplain, SearchHit,
     SearchRequest, SearchResponse, SortBy, TermExplain, MAX_SEARCH_LIMIT,
 };
-use crate::memtable::{bm25f_weighted_score, L0Memtable};
+use crate::memtable::{bm25f_weighted_score, L0Hit, L0Memtable};
 use crate::schema::IndexSchema;
 use crate::segment::{pack_status_key, CachedFilter, MmapSegment, SegmentTombstones};
 use bitpacking::{BitPacker, BitPacker4x};
 use rayon::prelude::*;
 use roaring::RoaringBitmap;
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::FxHashSet;
 use std::borrow::Cow;
 use std::sync::Arc;
 
@@ -587,7 +587,8 @@ fn execute_search_multi_inner(
                     )
                 };
                 total_hits += l0_total;
-                all_hits.extend(l0_hits.into_iter().map(InternalHit::in_memory));
+                all_hits
+                    .extend(l0_hits.into_iter().map(|h| in_memory_like_segments(h, custom_sort)));
                 if let Some(fc) = l0_fc {
                     merge_into_opt_facets(&mut merged_facets, fc);
                 }
@@ -691,8 +692,7 @@ fn execute_search_multi_inner(
                 total_corpus_docs,
                 req.need_exact_total,
                 req.need_facets,
-                |seg| resolve_prefix_tids(seg, &lower, *field_mask),
-                |l0_ref, out| l0_ref.collect_prefix_stems(&lower, *field_mask, out),
+                Pattern::Prefix(&lower),
                 &mut all_hits,
                 &mut total_hits,
                 &mut merged_facets,
@@ -717,8 +717,7 @@ fn execute_search_multi_inner(
                 total_corpus_docs,
                 req.need_exact_total,
                 req.need_facets,
-                |seg| resolve_infix_tids(seg, &lower, *field_mask),
-                |l0_ref, out| l0_ref.collect_infix_stems(&lower, *field_mask, out),
+                Pattern::Parts(std::slice::from_ref(&lower)),
                 &mut all_hits,
                 &mut total_hits,
                 &mut merged_facets,
@@ -748,20 +747,7 @@ fn execute_search_multi_inner(
                         total_corpus_docs,
                         req.need_exact_total,
                         req.need_facets,
-                        |seg| {
-                            let mut tids = Vec::new();
-                            for n in &lowered {
-                                tids.extend(resolve_infix_tids(seg, n, *field_mask));
-                            }
-                            tids.sort_unstable();
-                            tids.dedup();
-                            tids
-                        },
-                        |l0_ref, out| {
-                            for n in &lowered {
-                                l0_ref.collect_infix_stems(n, *field_mask, out);
-                            }
-                        },
+                        Pattern::Parts(&lowered),
                         &mut all_hits,
                         &mut total_hits,
                         &mut merged_facets,
@@ -808,11 +794,7 @@ fn execute_search_multi_inner(
                 total_corpus_docs,
                 req.need_exact_total,
                 req.need_facets,
-                |seg| resolve_fuzzy_tids(seg, analyzer, &lower, *max_dist, *field_mask),
-                |l0_ref, out| {
-                    out.insert(analyzer.stem_lower(&lower).into_owned());
-                    l0_ref.collect_fuzzy_stems(&lower, *max_dist, *field_mask, out);
-                },
+                Pattern::Typo { word: &lower, max_dist: *max_dist, analyzer },
                 &mut all_hits,
                 &mut total_hits,
                 &mut merged_facets,
@@ -1452,8 +1434,18 @@ fn execute_single_term_fast(
     SearchResponse { hits, total_hits, facets, profile: None }
 }
 
+/// Segments score every hit 1 when the order is by year or ID.
+fn in_memory_like_segments(hit: L0Hit, custom_sort: bool) -> InternalHit {
+    let hit = InternalHit::in_memory(hit);
+    if custom_sort {
+        InternalHit { score: 1.0, ..hit }
+    } else {
+        hit
+    }
+}
+
 #[expect(clippy::too_many_arguments, reason = "shared multi-segment Prefix/Infix/Fuzzy helper")]
-fn execute_expanded_multi<FSeg, FL0>(
+fn execute_expanded_multi(
     segments: &[Arc<MmapSegment>],
     tombstones: &[SegmentTombstones],
     l0: &L0Memtable,
@@ -1467,16 +1459,12 @@ fn execute_expanded_multi<FSeg, FL0>(
     total_corpus_docs: u32,
     need_exact_total: bool,
     need_facets: bool,
-    resolve_seg_tids: FSeg,
-    collect_l0_stems: FL0,
+    pattern: Pattern<'_>,
     all_hits: &mut Vec<InternalHit>,
     total_hits: &mut u64,
     merged_facets: &mut Option<FacetCounts>,
     recorder: Option<&Recorder>,
-) where
-    FSeg: Fn(&MmapSegment) -> Vec<u32> + Sync,
-    FL0: Fn(&L0Memtable, &mut FxHashSet<String>),
-{
+) {
     let custom_sort = sort_by != SortBy::Relevance;
     let need_sort_year = matches!(sort_by, SortBy::YearDesc | SortBy::YearAsc);
     let use_general = field_weights.is_some()
@@ -1485,81 +1473,9 @@ fn execute_expanded_multi<FSeg, FL0>(
     let can_share_thr = !need_exact_total && !need_facets && !custom_sort;
     let single_clean = segments.len() == 1 && l0.is_empty();
 
-    // Multi-segment / non-empty-L0 global IDF parity for Prefix/Infix/Fuzzy: resolve expanded tids
-    // across every segment once, sum exact global DF across all segments + L0, then score using
-    // identical global IDFs before and after flushes or compaction.
-    let mut l0_stems_vec: Vec<String> = Vec::new();
-    let mut l0_global_idfs: Vec<f32> = Vec::new();
-    let pre_resolved: Option<Vec<Vec<ScoredMeta>>> = if single_clean {
-        None
-    } else {
-        let per_seg_tids: Vec<Vec<u32>> = if segments.len() >= PARALLEL_SEG_THRESHOLD {
-            segments.par_iter().map(|seg| resolve_seg_tids(seg)).collect()
-        } else {
-            segments.iter().map(|seg| resolve_seg_tids(seg)).collect()
-        };
-        let mut l0_stems_set = FxHashSet::default();
-        if !l0.is_empty() {
-            collect_l0_stems(l0, &mut l0_stems_set);
-        }
-        let mut global_df: FxHashMap<String, u32> = FxHashMap::default();
-        for (seg, tids) in segments.iter().zip(&per_seg_tids) {
-            let mut ts_cache = TermStringCache::default();
-            for &tid in tids {
-                let stem = seg.dict.get_term_cached(tid, &mut ts_cache);
-                let df = seg.dict.term_meta(tid).df;
-                if let Some(slot) = global_df.get_mut(stem) {
-                    *slot = slot.saturating_add(df);
-                } else {
-                    global_df.insert(stem.to_owned(), df);
-                }
-            }
-        }
-        if !l0.is_empty() {
-            for (stem, slot) in &mut global_df {
-                *slot = slot.saturating_add(l0.term_df(stem));
-            }
-            // In the order of a segment's dictionary, so that sums round the same way.
-            let mut l0_stems: Vec<String> = l0_stems_set.into_iter().collect();
-            l0_stems.sort_unstable();
-            for st in l0_stems {
-                if !global_df.contains_key(&st) {
-                    let mut gdf = l0.term_df(&st);
-                    for seg in segments {
-                        if let Some((_, m)) = seg.dict.lookup_term(&st) {
-                            gdf = gdf.saturating_add(m.df);
-                        }
-                    }
-                    global_df.insert(st.clone(), gdf);
-                }
-                l0_stems_vec.push(st);
-            }
-        }
-        let n = total_corpus_docs.max(1);
-        let seg_metas: Vec<Vec<ScoredMeta>> = segments
-            .iter()
-            .zip(&per_seg_tids)
-            .map(|(seg, tids)| {
-                let mut ts_cache = TermStringCache::default();
-                tids.iter()
-                    .map(|&tid| {
-                        let m = seg.dict.term_meta(tid);
-                        let stem = seg.dict.get_term_cached(tid, &mut ts_cache);
-                        let gdf = global_df.get(stem).copied().unwrap_or(m.df).min(n).max(1);
-                        ScoredMeta::with_global_idf(tid, m, idf(n, gdf))
-                    })
-                    .collect()
-            })
-            .collect();
-        l0_global_idfs = l0_stems_vec
-            .iter()
-            .map(|st| {
-                let gdf = global_df.get(st).copied().unwrap_or(1).min(n).max(1);
-                idf(n, gdf)
-            })
-            .collect();
-        Some(seg_metas)
-    };
+    let n = total_corpus_docs.max(1);
+    let expanded =
+        (!single_clean).then(|| expand_everywhere(segments, l0, &[pattern], field_mask, n));
 
     run_segments_scored(
         segments,
@@ -1577,10 +1493,10 @@ fn execute_expanded_multi<FSeg, FL0>(
         recorder,
         |seg_idx, seg, ts, filter_bm, filter_range, start, facet_bm_out| {
             let local_metas: Vec<ScoredMeta>;
-            let metas: &[ScoredMeta] = if let Some(ref pre) = pre_resolved {
-                &pre[seg_idx]
+            let metas: &[ScoredMeta] = if let Some(e) = &expanded {
+                e.segments[seg_idx].first().map_or(&[], Vec::as_slice)
             } else {
-                let tids = resolve_seg_tids(seg);
+                let tids = pattern.tids_in(seg, field_mask);
                 if tids.is_empty() {
                     return (Vec::new(), 0);
                 }
@@ -1588,7 +1504,7 @@ fn execute_expanded_multi<FSeg, FL0>(
                     .iter()
                     .map(|&tid| {
                         let m = seg.dict.term_meta(tid);
-                        let gidf = idf(total_corpus_docs.max(1), m.df.max(1));
+                        let gidf = idf(n, m.df.max(1));
                         ScoredMeta::with_global_idf(tid, m, gidf)
                     })
                     .collect();
@@ -1635,12 +1551,14 @@ fn execute_expanded_multi<FSeg, FL0>(
         },
     );
 
-    if !l0.is_empty() && !l0_stems_vec.is_empty() {
+    if let Some(Expanded { memory_stems, memory_idfs, .. }) =
+        expanded.filter(|e| !e.memory_stems.is_empty())
+    {
         let mut l0_fc = need_facets.then(FacetCounts::default);
         let l0_lim = if custom_sort { usize::MAX } else { fetch_limit };
         let (l0_hits, l0_total) = l0.search_terms(
-            &l0_stems_vec,
-            Some(&l0_global_idfs),
+            &memory_stems,
+            Some(&memory_idfs),
             false,
             field_mask,
             filter,
@@ -1652,7 +1570,7 @@ fn execute_expanded_multi<FSeg, FL0>(
             l0_fc.as_mut(),
         );
         *total_hits += l0_total;
-        all_hits.extend(l0_hits.into_iter().map(InternalHit::in_memory));
+        all_hits.extend(l0_hits.into_iter().map(|h| in_memory_like_segments(h, custom_sort)));
         if let Some(fc) = l0_fc {
             merge_into_opt_facets(merged_facets, fc);
         }
@@ -1686,128 +1604,10 @@ fn execute_infix_and_multi(
     let single_clean = segments.len() == 1 && l0.is_empty();
     let n = total_corpus_docs.max(1);
 
-    let mut l0_groups: Vec<Vec<String>> = Vec::new();
-    let mut l0_flat_stems: Vec<String> = Vec::new();
-    let mut l0_global_idfs: Vec<f32> = Vec::new();
-    let pre_resolved: Option<Vec<Vec<Vec<ScoredMeta>>>> = if single_clean {
-        None
-    } else {
-        let resolve_seg_groups = |seg: &MmapSegment| -> Vec<Vec<u32>> {
-            let mut groups = Vec::with_capacity(needles.len());
-            for needle in needles {
-                let tids = resolve_infix_tids(seg, needle, field_mask);
-                if tids.is_empty() {
-                    return Vec::new();
-                }
-                groups.push(tids);
-            }
-            groups
-        };
-        let per_seg_groups: Vec<Vec<Vec<u32>>> = if segments.len() >= PARALLEL_SEG_THRESHOLD {
-            segments.par_iter().map(|seg| resolve_seg_groups(seg)).collect()
-        } else {
-            segments.iter().map(|seg| resolve_seg_groups(seg)).collect()
-        };
-
-        let mut l0_stems_seen: FxHashSet<String> = FxHashSet::default();
-        if !l0.is_empty() {
-            let mut l0_possible = true;
-            for needle in needles {
-                let mut gset = FxHashSet::default();
-                l0.collect_infix_stems(needle, field_mask, &mut gset);
-                if gset.is_empty() {
-                    l0_possible = false;
-                    break;
-                }
-                let mut gvec: Vec<String> = gset.into_iter().collect();
-                gvec.sort_unstable();
-                for st in &gvec {
-                    l0_stems_seen.insert(st.clone());
-                }
-                l0_groups.push(gvec);
-            }
-            if !l0_possible {
-                l0_groups.clear();
-                l0_stems_seen.clear();
-            }
-        }
-
-        // Sum exact global DF directly from the already-resolved TIDs in every matching segment,
-        // falling back to `lookup_term` ONLY on segments where `seg_grps` was empty (because one
-        // needle missed in that segment while another needle may still have matching terms there).
-        let mut global_df: FxHashMap<String, u32> = FxHashMap::default();
-        let mut empty_seg_indices: Vec<usize> = Vec::new();
-        for (si, (seg, seg_grps)) in segments.iter().zip(&per_seg_groups).enumerate() {
-            if seg_grps.is_empty() {
-                empty_seg_indices.push(si);
-                continue;
-            }
-            let mut seg_unique_tids: FxHashSet<u32> = FxHashSet::default();
-            for g in seg_grps {
-                seg_unique_tids.extend(g.iter().copied());
-            }
-            let mut sorted_tids: Vec<u32> = seg_unique_tids.into_iter().collect();
-            sorted_tids.sort_unstable();
-            let mut ts_cache = TermStringCache::default();
-            for tid in sorted_tids {
-                let mdf = seg.dict.term_meta(tid).df;
-                let stem = seg.dict.get_term_cached(tid, &mut ts_cache);
-                if let Some(slot) = global_df.get_mut(stem) {
-                    *slot = slot.saturating_add(mdf);
-                } else {
-                    global_df.insert(stem.to_owned(), mdf);
-                }
-            }
-        }
-        for st in l0_stems_seen {
-            global_df.entry(st.clone()).or_insert(0);
-            l0_flat_stems.push(st);
-        }
-        if !l0.is_empty() || !empty_seg_indices.is_empty() {
-            for (stem, slot) in &mut global_df {
-                if !l0.is_empty() {
-                    *slot = slot.saturating_add(l0.term_df(stem));
-                }
-                for &si in &empty_seg_indices {
-                    if let Some((_, m)) = segments[si].dict.lookup_term(stem) {
-                        *slot = slot.saturating_add(m.df);
-                    }
-                }
-            }
-        }
-        if !l0_flat_stems.is_empty() {
-            l0_global_idfs = l0_flat_stems
-                .iter()
-                .map(|st| {
-                    let gdf = global_df.get(st).copied().unwrap_or(1).min(n).max(1);
-                    idf(n, gdf)
-                })
-                .collect();
-        }
-
-        let seg_metas: Vec<Vec<Vec<ScoredMeta>>> = segments
-            .iter()
-            .zip(&per_seg_groups)
-            .map(|(seg, seg_grps)| {
-                let mut ts_cache = TermStringCache::default();
-                seg_grps
-                    .iter()
-                    .map(|tids| {
-                        tids.iter()
-                            .map(|&tid| {
-                                let m = seg.dict.term_meta(tid);
-                                let stem = seg.dict.get_term_cached(tid, &mut ts_cache);
-                                let gdf =
-                                    global_df.get(stem).copied().unwrap_or(m.df).min(n).max(1);
-                                ScoredMeta::with_global_idf(tid, m, idf(n, gdf))
-                            })
-                            .collect()
-                    })
-                    .collect()
-            })
-            .collect();
-        Some(seg_metas)
-    };
+    let patterns: Vec<Pattern<'_>> =
+        needles.iter().map(|part| Pattern::Parts(std::slice::from_ref(part))).collect();
+    let expanded =
+        (!single_clean).then(|| expand_everywhere(segments, l0, &patterns, field_mask, n));
 
     run_segments_scored(
         segments,
@@ -1825,12 +1625,12 @@ fn execute_infix_and_multi(
         recorder,
         |seg_idx, seg, ts, filter_bm, filter_range, _thr, facet_bm_out| {
             let local_groups: Vec<Vec<ScoredMeta>>;
-            let groups: &[Vec<ScoredMeta>] = if let Some(ref pre) = pre_resolved {
-                &pre[seg_idx]
+            let groups: &[Vec<ScoredMeta>] = if let Some(e) = &expanded {
+                &e.segments[seg_idx]
             } else {
-                let mut built = Vec::with_capacity(needles.len());
-                for needle in needles {
-                    let tids = resolve_infix_tids(seg, needle, field_mask);
+                let mut built = Vec::with_capacity(patterns.len());
+                for pattern in &patterns {
+                    let tids = pattern.tids_in(seg, field_mask);
                     if tids.is_empty() {
                         return (Vec::new(), 0);
                     }
@@ -1865,13 +1665,15 @@ fn execute_infix_and_multi(
         },
     );
 
-    if !l0.is_empty() && !l0_groups.is_empty() {
+    if let Some(Expanded { in_memory, memory_stems, memory_idfs, .. }) =
+        expanded.filter(|e| !e.memory_stems.is_empty())
+    {
         let mut l0_fc = need_facets.then(FacetCounts::default);
         let l0_lim = if custom_sort { usize::MAX } else { fetch_limit };
         let (l0_hits, l0_total) = l0.search_synonym_and(
-            &l0_groups,
-            &l0_flat_stems,
-            Some(&l0_global_idfs),
+            &in_memory,
+            &memory_stems,
+            Some(&memory_idfs),
             field_mask,
             filter,
             exclude_stems,
@@ -1881,7 +1683,7 @@ fn execute_infix_and_multi(
             l0_fc.as_mut(),
         );
         *total_hits += l0_total;
-        all_hits.extend(l0_hits.into_iter().map(InternalHit::in_memory));
+        all_hits.extend(l0_hits.into_iter().map(|h| in_memory_like_segments(h, custom_sort)));
         if let Some(fc) = l0_fc {
             merge_into_opt_facets(merged_facets, fc);
         }

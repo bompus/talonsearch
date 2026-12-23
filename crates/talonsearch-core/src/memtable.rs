@@ -629,6 +629,11 @@ impl L0Memtable {
         };
         let fw_sanitized = field_weights.map(FieldWeights::sanitized);
         let mut group_scores: Vec<FxHashMap<u32, f32>> = Vec::with_capacity(groups.len());
+        let idfs: FxHashMap<&str, f32> = flat_stems
+            .iter()
+            .map(String::as_str)
+            .zip(term_idfs.unwrap_or_default().iter().copied())
+            .collect();
 
         for g in groups {
             let mut gmap: FxHashMap<u32, f32> = FxHashMap::default();
@@ -636,10 +641,9 @@ impl L0Memtable {
                 let Some(plist) = guard.postings.get(stem) else {
                     continue;
                 };
-                let term_idf = flat_stems
-                    .iter()
-                    .position(|s| s == stem)
-                    .and_then(|si| term_idfs.and_then(|s| s.get(si).copied()))
+                let term_idf = idfs
+                    .get(stem.as_str())
+                    .copied()
                     .unwrap_or_else(|| idf(total_corpus_docs.max(1), guard.live_df(plist)));
                 for p in plist {
                     if !excluded.is_empty() && excluded.contains(&p.local_idx) {
@@ -859,33 +863,32 @@ impl L0Memtable {
         (out, total)
     }
 
-    pub fn collect_prefix_stems(
-        &self,
-        prefix: &str,
-        field_mask: FieldMask,
-        out: &mut FxHashSet<String>,
-    ) {
+    pub(crate) fn words_with_prefix(&self, prefix: &str) -> PrefixWords {
+        let mut out = PrefixWords { text: String::new(), words: Vec::new() };
         if self.is_empty() || prefix.is_empty() {
-            return;
+            return out;
         }
         let guard = self.inner.read();
-        for (surf, (stem, in_tc)) in &guard.surfaces {
-            if field_mask.is_title_or_code() && !*in_tc {
-                continue;
-            }
-            if surf.starts_with(prefix) {
-                out.insert(stem.clone());
+        for (word, (stem, in_title_code)) in &guard.surfaces {
+            if word.starts_with(prefix) {
+                let start = out.text.len();
+                out.text.push_str(word);
+                let middle = out.text.len();
+                out.text.push_str(stem);
+                out.words.push((start..middle, middle..out.text.len(), *in_title_code));
             }
         }
+        out
     }
 
+    /// Adds the stems of the words that contain `needle`, which has two bytes or more.
     pub fn collect_infix_stems(
         &self,
         needle: &str,
         field_mask: FieldMask,
         out: &mut FxHashSet<String>,
     ) {
-        if self.is_empty() {
+        if self.is_empty() || needle.len() < 2 {
             return;
         }
         let guard = self.inner.read();
@@ -918,6 +921,45 @@ impl L0Memtable {
                 out.insert(stem.clone());
             }
         }
+    }
+}
+
+/// The words in memory that start with a prefix.
+pub(crate) struct PrefixWords {
+    text: String,
+    /// Where each word and its stem are in `text`, and whether the word is in a title or code.
+    words: Vec<(Range<usize>, Range<usize>, bool)>,
+}
+
+impl PrefixWords {
+    pub(crate) fn len(&self) -> usize {
+        self.words.len()
+    }
+
+    /// Leaves out all but the first `max` words, and returns those in order.
+    pub(crate) fn first(&mut self, max: usize) -> Vec<&str> {
+        let text = &self.text;
+        if self.words.len() > max {
+            self.words.select_nth_unstable_by_key(max, |(word, ..)| &text[word.clone()]);
+            self.words.truncate(max);
+        }
+        self.words.sort_unstable_by_key(|(word, ..)| &text[word.clone()]);
+        self.words.iter().map(|(word, ..)| &text[word.clone()]).collect()
+    }
+
+    /// The stems of the words up to `last`.
+    pub(crate) fn stems(&self, last: Option<&str>, field_mask: FieldMask) -> FxHashSet<String> {
+        let mut out = FxHashSet::default();
+        for (word, stem, in_title_code) in &self.words {
+            let stem = &self.text[stem.clone()];
+            if (*in_title_code || !field_mask.is_title_or_code())
+                && last.is_none_or(|last| &self.text[word.clone()] <= last)
+                && !out.contains(stem)
+            {
+                out.insert(stem.to_owned());
+            }
+        }
+        out
     }
 }
 

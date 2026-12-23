@@ -1,0 +1,356 @@
+//! A prefix, part of a word or a typo must find the same documents, with the same scores and in the
+//! same order, however those documents are spread over segments and memory.
+
+use std::collections::BTreeSet;
+use std::path::PathBuf;
+use talonsearch_core::analyzer::{damerau_levenshtein_bounded, Analyzer};
+use talonsearch_core::{
+    DocInput, FieldMask, FieldWeights, FilterSpec, IndexSchema, QueryKind, SearchRequest, SortBy,
+    TalonEngine,
+};
+
+/// Words that share a stem, some of which do not start with it.
+const FAMILIES: [&[&str]; 13] = [
+    &["leave", "leaving", "leaves"],
+    &["nurse", "nurses", "nursing", "nursed"],
+    &["run", "running", "runs"],
+    &["policy", "policies"],
+    &["happy", "happier", "happiness"],
+    &["connect", "connected", "connection", "connecting"],
+    &["sky", "skies"],
+    &["die", "dying", "dies"],
+    &["queen", "queens"],
+    &["care", "caring", "cared", "cares"],
+    &["zürich", "zürichs"],
+    &["schedule", "scheduling", "scheduled"],
+    &["queue", "queues", "queued", "queuing"],
+];
+
+/// A prefix stands for this many words at most, the first ones in byte order.
+const MAX_PREFIX_WORDS: usize = 4096;
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(name: &str) -> Self {
+        let p = std::env::temp_dir().join(format!("talon_layouts_{name}_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&p);
+        Self(p)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+struct Rng(u64);
+
+impl Rng {
+    fn below(&mut self, n: usize) -> usize {
+        self.0 = self.0.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963);
+        (self.0 >> 33) as usize % n
+    }
+
+    fn pick<'a, T: ?Sized>(&mut self, of: &[&'a T]) -> &'a T {
+        of[self.below(of.len())]
+    }
+}
+
+/// Every title has 6 words, every code 3 and every body 40, which are also the lengths an empty
+/// index assumes. Scores depend on the average length in a segment, so they can be compared to the
+/// last bit only when all segments have the same.
+fn corpus(rng: &mut Rng, docs: usize, filler: usize) -> Vec<DocInput> {
+    let text = |rng: &mut Rng, words: usize, one_in: usize| {
+        let word = |_| match rng.below(one_in) {
+            0 => {
+                let family = FAMILIES[rng.below(FAMILIES.len())];
+                rng.pick(family).to_owned()
+            }
+            _ => format!("w{:x}k", rng.below(filler) * 40_503 % 65_536),
+        };
+        (0..words).map(word).collect::<Vec<_>>().join(" ")
+    };
+    (1..=docs as u64)
+        .map(|id| DocInput {
+            id,
+            tenant_id: rng.below(3) as u32,
+            category: rng.pick(&["memo", "form"]).to_owned(),
+            status: rng.pick(&["active", "draft"]).to_owned(),
+            year: 2020 + rng.below(4) as u32,
+            title: text(rng, 6, 6),
+            code: text(rng, 3, 6),
+            body: text(rng, 40, 20),
+            ..DocInput::default()
+        })
+        .collect()
+}
+
+/// `parts` go to segments of their own, and what is `live` stays in memory.
+fn index(dir: &TempDir, parts: &[Vec<DocInput>], live: &[DocInput]) -> TalonEngine {
+    let eng = TalonEngine::create_empty(&dir.0, IndexSchema::default()).unwrap();
+    for part in parts {
+        eng.ingest_segment_from_docs(part, 1).unwrap();
+    }
+    if !live.is_empty() {
+        eng.upsert_batch_live(live.to_vec()).unwrap();
+    }
+    assert_eq!((eng.segment_count(), eng.l0_len()), (parts.len().max(1), live.len()));
+    eng
+}
+
+fn split(rng: &mut Rng, docs: &[DocInput], parts: usize) -> Vec<Vec<DocInput>> {
+    let mut out = vec![Vec::new(); parts];
+    for (i, d) in docs.iter().enumerate() {
+        let part = if i < parts { i } else { rng.below(parts) };
+        out[part].push(d.clone());
+    }
+    out
+}
+
+/// One to four letters of a word, or most of it.
+fn piece(rng: &mut Rng, prefix: bool) -> String {
+    let family = FAMILIES[rng.below(FAMILIES.len())];
+    let word: Vec<char> = rng.pick(family).chars().collect();
+    let len = (if rng.below(2) == 0 { 2 + rng.below(3) } else { word.len() - 1 }).min(word.len());
+    let start = if prefix { 0 } else { rng.below(word.len() - len + 1) };
+    word[start..start + len].iter().collect()
+}
+
+fn typo(rng: &mut Rng, changes: u8) -> String {
+    let family = FAMILIES[rng.below(FAMILIES.len())];
+    let mut word: Vec<char> = rng.pick(family).chars().collect();
+    for _ in 0..changes {
+        let at = rng.below(word.len());
+        match rng.below(3) {
+            0 => word[at] = 'x',
+            1 => word.insert(at, 'x'),
+            _ => drop(word.remove(at)),
+        }
+    }
+    word.into_iter().collect()
+}
+
+fn query(rng: &mut Rng, field_mask: FieldMask) -> QueryKind {
+    let highlight_body = false;
+    match rng.below(6) {
+        0 | 1 => {
+            let prefix = if rng.below(4) == 0 { "w".to_owned() } else { piece(rng, true) };
+            QueryKind::Prefix { prefix, field_mask, highlight_body }
+        }
+        2 => {
+            // One letter finds nothing.
+            let needle = if rng.below(10) == 0 { "e".to_owned() } else { piece(rng, false) };
+            QueryKind::Infix { needle, field_mask, highlight_body }
+        }
+        3 => {
+            let needles = (0..2 + rng.below(2)).map(|_| piece(rng, false)).collect();
+            let require_all = rng.below(3) != 0;
+            QueryKind::InfixTerms { needles, require_all, field_mask, highlight_body }
+        }
+        _ => {
+            let max_dist = 1 + rng.below(2) as u8;
+            QueryKind::Fuzzy { term: typo(rng, max_dist), max_dist, field_mask }
+        }
+    }
+}
+
+fn request(rng: &mut Rng) -> SearchRequest {
+    let masks = [
+        FieldMask::All,
+        FieldMask::All,
+        FieldMask::TitleAndCode,
+        FieldMask::Title,
+        FieldMask::Code,
+        FieldMask::Body,
+    ];
+    let field_mask = masks[rng.below(masks.len())];
+    let filter = match rng.below(6) {
+        0 => FilterSpec { status: Some("active".into()), ..FilterSpec::default() },
+        1 => FilterSpec { tenant_id: Some(1), year_min: Some(2021), ..FilterSpec::default() },
+        2 => FilterSpec { exclude_categories: Some(vec!["memo".into()]), ..FilterSpec::default() },
+        _ => FilterSpec::default(),
+    };
+    let sorts =
+        [SortBy::Relevance, SortBy::YearDesc, SortBy::YearAsc, SortBy::IdAsc, SortBy::IdDesc];
+    SearchRequest {
+        query: query(rng, field_mask),
+        filter,
+        exclude_terms: if rng.below(8) == 0 { vec!["running".into()] } else { Vec::new() },
+        field_weights: (rng.below(5) == 0).then_some(FieldWeights {
+            title: 3.0,
+            code: 2.0,
+            body: 0.5,
+        }),
+        sort_by: sorts[rng.below(8).saturating_sub(3)],
+        limit: [3, 10, 1000][rng.below(3)],
+        need_exact_total: rng.below(2) == 0,
+        need_facets: rng.below(6) == 0,
+        ..SearchRequest::default()
+    }
+}
+
+/// A document, and the words of its title, code and body, each with its stem.
+type Read = (DocInput, [BTreeSet<(String, String)>; 3]);
+
+fn read(docs: &[DocInput]) -> Vec<Read> {
+    let analyzer = Analyzer::new(IndexSchema::default().stemmer);
+    let words = |text: &String| {
+        let mut out = BTreeSet::new();
+        analyzer.tokenize_for_each(text, |word, stem, _| {
+            out.insert((word.to_owned(), stem.to_owned()));
+        });
+        out
+    };
+    docs.iter().map(|d| (d.clone(), [&d.title, &d.code, &d.body].map(words))).collect()
+}
+
+/// What `req` must find, from the texts alone: the documents with a stem of a matching word in the
+/// fields searched, where a word matches if it is in any document's.
+fn expected(docs: &[Read], req: &SearchRequest) -> BTreeSet<u64> {
+    let analyzer = Analyzer::new(IndexSchema::default().stemmer);
+    let (QueryKind::Prefix { field_mask, .. }
+    | QueryKind::Infix { field_mask, .. }
+    | QueryKind::InfixTerms { field_mask, .. }
+    | QueryKind::Fuzzy { field_mask, .. }) = &req.query
+    else {
+        unreachable!()
+    };
+    let title_code = !matches!(field_mask, FieldMask::All | FieldMask::Body);
+    let words_in = |fields: std::ops::Range<usize>| -> BTreeSet<&(String, String)> {
+        docs.iter().flat_map(|(_, words)| &words[fields.clone()]).flatten().collect()
+    };
+    let every = words_in(0..3);
+    let listed = if title_code { words_in(0..2) } else { every.clone() };
+    let stems = |matches: &dyn Fn(&str) -> bool| -> BTreeSet<String> {
+        listed.iter().filter(|(w, _)| matches(w)).map(|(_, s)| s.clone()).collect()
+    };
+    let part = |p: &str| if p.len() < 2 { BTreeSet::new() } else { stems(&|w| w.contains(p)) };
+    // A document needs a stem of each set.
+    let wanted: Vec<BTreeSet<String>> = match &req.query {
+        QueryKind::Prefix { prefix, .. } => {
+            let first: BTreeSet<&str> = every
+                .iter()
+                .map(|(w, _)| w.as_str())
+                .filter(|w| w.starts_with(prefix.as_str()))
+                .take(MAX_PREFIX_WORDS)
+                .collect();
+            vec![stems(&|w| first.contains(w))]
+        }
+        QueryKind::Infix { needle, .. } => vec![part(needle)],
+        QueryKind::InfixTerms { needles, require_all: true, .. } => {
+            needles.iter().map(|n| part(n)).collect()
+        }
+        QueryKind::InfixTerms { needles, .. } => {
+            vec![needles.iter().flat_map(|n| part(n)).collect()]
+        }
+        QueryKind::Fuzzy { term, max_dist, .. } => {
+            let mut s = stems(&|w| damerau_levenshtein_bounded(term, w, *max_dist).is_some());
+            s.insert(analyzer.stem_owned(term));
+            vec![s]
+        }
+        _ => unreachable!(),
+    };
+    let fields: &[usize] = match field_mask {
+        FieldMask::All => &[0, 1, 2],
+        FieldMask::TitleAndCode => &[0, 1],
+        FieldMask::Title => &[0],
+        FieldMask::Code => &[1],
+        FieldMask::Body => &[2],
+    };
+    let has =
+        |words: &[BTreeSet<(String, String)>; 3], fields: &[usize], set: &BTreeSet<String>| {
+            fields.iter().any(|&f| words[f].iter().any(|(_, stem)| set.contains(stem)))
+        };
+    let excluded = req.exclude_terms.iter().map(|t| analyzer.stem_owned(t)).collect();
+    docs.iter()
+        .filter(|(d, words)| req.filter.matches_doc(d) && !has(words, &[0, 1, 2], &excluded))
+        .filter(|(_, words)| wanted.iter().all(|set| has(words, fields, set)))
+        .map(|(d, _)| d.id)
+        .collect()
+}
+
+fn check(seed: u64, docs: usize, filler: usize, searches: usize) -> usize {
+    let mut rng = Rng(seed);
+    let docs = corpus(&mut rng, docs, filler);
+    let dirs = ["one", "several", "mixed", "memory", "merged"]
+        .map(|name| TempDir::new(&format!("{seed}_{name}")));
+    let parts = 2 + rng.below(6);
+    let several = split(&mut rng, &docs, parts);
+    let (saved, live) = several.split_at(1 + rng.below(parts - 1));
+    let mut reversed = docs.clone();
+    reversed.reverse();
+    let layouts = [
+        ("one segment", index(&dirs[0], std::slice::from_ref(&docs), &[])),
+        ("several segments", index(&dirs[1], &several, &[])),
+        ("segments and memory", index(&dirs[2], saved, &live.concat())),
+        ("memory", index(&dirs[3], &[], &reversed)),
+        ("merged", index(&dirs[4], saved, &live.concat())),
+    ];
+    layouts[4].1.compact(1).unwrap();
+    assert_eq!((layouts[4].1.segment_count(), layouts[4].1.l0_len()), (1, 0));
+
+    let docs = read(&docs);
+    let mut found_some = 0;
+    for _ in 0..searches {
+        let req = request(&mut rng);
+        let want = expected(&docs, &req);
+        found_some += usize::from(!want.is_empty());
+        let run = |eng: &TalonEngine| {
+            let found = eng.search(&req);
+            let hits: Vec<(u64, u32)> =
+                found.hits.iter().map(|h| (h.id, h.score.to_bits())).collect();
+            let facets = found.facets.map(|f| serde_json::to_value(f).unwrap());
+            (hits, req.need_exact_total.then_some(found.total_hits), facets)
+        };
+        let first = run(&layouts[0].1);
+        for (place, eng) in &layouts {
+            let got = run(eng);
+            let ids: BTreeSet<u64> = got.0.iter().map(|h| h.0).collect();
+            let context =
+                || format!("seed {seed}, {place}: {}", serde_json::to_string(&req).unwrap());
+            assert_eq!(ids.len(), want.len().min(req.limit), "{}", context());
+            assert!(ids.is_subset(&want), "{}", context());
+            assert!(got.1.is_none_or(|n| n == want.len() as u64), "{:?} {}", got.1, context());
+            assert_eq!(got, first, "{}", context());
+        }
+    }
+    found_some
+}
+
+#[test]
+fn few_words() {
+    let found: usize = (0..60).map(|seed| check(seed, 12 + seed as usize, 300, 50)).sum();
+    assert!(found > 2000, "only {found} of 3000 searches find anything");
+}
+
+/// Enough words for the lists of a segment to be searched by their letters, and for a prefix to
+/// stand for more words than one search takes.
+#[test]
+fn many_words() {
+    let found: usize = (100..106).map(|seed| check(seed, 500, 12_000, 60)).sum();
+    assert!(found > 240, "only {found} of 360 searches find anything");
+}
+
+#[test]
+fn words_sorted_by_id_score_one_everywhere() {
+    let docs = corpus(&mut Rng(7), 40, 300);
+    let dir = TempDir::new("sorted");
+    let (saved, live) = docs.split_at(20);
+    let eng = index(&dir, &[saved.to_vec()], live);
+    let req = SearchRequest {
+        query: QueryKind::Terms {
+            terms: vec!["nursing".into()],
+            require_all: true,
+            field_mask: FieldMask::All,
+            highlight_body: false,
+        },
+        sort_by: SortBy::IdAsc,
+        limit: 40,
+        ..SearchRequest::default()
+    };
+    let hits = eng.search(&req).hits;
+    assert!(hits.iter().any(|h| h.id <= 20) && hits.iter().any(|h| h.id > 20));
+    assert!(hits.iter().all(|h| h.score.to_bits() == 1f32.to_bits()));
+}

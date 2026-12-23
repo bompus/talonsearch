@@ -855,6 +855,23 @@ pub(super) fn search_l1_groups_and(
     if groups.is_empty() || groups.iter().any(Vec::is_empty) {
         return (Vec::new(), 0);
     }
+    // Words in titles have lists of their own, which are much shorter.
+    let mut in_titles: Vec<Vec<ScoredMeta>> = Vec::new();
+    let (groups, postings) = if field_mask == FieldMask::Title && field_weights.is_none() {
+        for group in groups {
+            let titles = group.iter().filter_map(|sm| {
+                let meta = seg.resolve_title_meta(sm.tid, sm.meta)?;
+                Some(ScoredMeta::with_global_idf(sm.tid, meta, sm.term_idf))
+            });
+            in_titles.push(titles.collect());
+        }
+        if in_titles.iter().any(Vec::is_empty) {
+            return (Vec::new(), 0);
+        }
+        (in_titles.as_slice(), &seg.title_postings_mmap)
+    } else {
+        (groups, &seg.postings_mmap)
+    };
     let fw_sanitized = field_weights.map(FieldWeights::sanitized);
     let has_tombstones = !tombstones.is_empty();
     let bounds = filter_doc_bounds(filter_bm, filter_range);
@@ -865,7 +882,7 @@ pub(super) fn search_l1_groups_and(
     let mut order: Vec<usize> = (0..groups.len()).collect();
     order.sort_by_key(|&g| groups[g].iter().map(|m| u64::from(m.meta.df)).sum::<u64>());
     let expected = groups[order[0]].iter().map(|m| u64::from(m.meta.df)).sum();
-    let open = |&sm| (PostingCursor::new(&seg.postings_mmap, sm), DecodedPosBlock::default());
+    let open = |&sm| (PostingCursor::new(postings, sm), DecodedPosBlock::default());
 
     let mut heap: BinaryHeap<ScoredDoc> = BinaryHeap::with_capacity(limit + 1);
     let mut threshold = 0.0f32;
