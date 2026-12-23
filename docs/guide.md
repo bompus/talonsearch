@@ -380,7 +380,7 @@ One search can have up to `1,024` words or substrings, excluded words included. 
 
 Options & semantics:
 
-- `field_weights: { title, code, body }` overrides index-time weights at query time (decodes per-field positions, so it is slower than default packed scoring).
+- `field_weights: { title, code, body }` overrides index-time weights at query time. A match only in fields of weight 0 does not count. It is slower, as it reads the position of each word: a quoted phrase in 2.3 million of 10 million documents took 9 ms instead of 0.1.
 - `sort_by`: `"relevance" | "year_desc" | "year_asc" | "id_asc" | "id_desc"`.
 - `total_hits` defaults to early-terminated counts unless `need_exact_total: true`.
 - Empty inclusion filter arrays (`tenant_ids: []`, `statuses: []`, `categories: []`) fail closed with `0` hits. `tenant_id: 0`, `year: 0`, and empty `status`/`category` match literally in filters and sorts while being omitted from facet buckets.
