@@ -1,6 +1,6 @@
 # Bun's memory allocator
 
-The servers and sync programs use the allocator of [Bun](https://github.com/oven-sh/bun/tree/main/src/malloc), because it gives freed memory back soon after a bulk load. The files here are Bun's, from the commit in `UPSTREAM`, with `stable.patch` applied. It replaces two nightly-only thread locals, so that stable Rust builds them, and tells the compiler where the allocator reads what a freed block left behind. Do not edit them by hand.
+The servers and sync programs use the allocator of [Bun](https://github.com/oven-sh/bun/tree/main/src/malloc), because it gives freed memory back soon after a bulk load. The files here are Bun's, from the commit in `UPSTREAM`, with `stable.patch` applied. It replaces two nightly-only thread locals, so that stable Rust builds them, and clears freed memory without reading it first, because Rust does not let a program read bytes that may never have been written. Do not edit them by hand.
 
 - `bun scripts/update-bun-malloc.ts` brings in the newest version. Then run `bun run check`, which includes the tests here, and compare speed and memory before landing it.
 - `bun scripts/update-bun-malloc.ts --check` tells whether the files are still Bun's plus the patch.
