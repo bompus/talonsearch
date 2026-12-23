@@ -488,7 +488,9 @@ test("names an address that is in use, and what to do", async () => {
   expect([alone.status, served.code]).toEqual([1, 1]);
   for (const err of [alone.stderr, served.err]) {
     expect(err).toContain(`${http} is already in use: stop the program that listens there`);
-    expect(err).not.toContain("talonsearch.json");
+    expect(err).toContain(
+      "`--http` of talonsearchd, `http` in the configuration file of talonsearch",
+    );
   }
 });
 

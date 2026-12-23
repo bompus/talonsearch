@@ -2541,7 +2541,8 @@ pub fn serve(opts: ServerOptions) -> std::io::Result<()> {
                 e.kind(),
                 format!(
                     "{addr} is already in use: stop the program that listens there, or choose \
-                     another address (`--http`, or `http` in the configuration file)"
+                     another address (`--http` of talonsearchd, `http` in the configuration file of \
+                     talonsearch)"
                 ),
             ),
             _ => e,
