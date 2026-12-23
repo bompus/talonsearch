@@ -49,6 +49,7 @@ fn print_help() {
            POST   /indexes/:name/sync/:id\n  \
            POST   /indexes/:name/sync/:id/commit\n  \
            DELETE /indexes/:name/sync/:id\n  \
+           POST   /indexes/:name/persist\n  \
            POST   /indexes/:name/flush\n  \
            POST   /indexes/:name/compact",
         env!("CARGO_PKG_VERSION")
@@ -81,7 +82,7 @@ fn slow_ms_or_exit(v: &str, name: &str) -> Option<Duration> {
     Some(Duration::from_millis(ms))
 }
 
-fn main() -> std::io::Result<()> {
+fn main() {
     let args: Vec<String> = env::args().collect();
     let mut data_dir = PathBuf::from(
         env::var("TALONSEARCH_DATA_DIR").unwrap_or_else(|_| "./talonsearch-data".into()),
@@ -143,11 +144,11 @@ fn main() -> std::io::Result<()> {
                     talonsearch_core::VERSION,
                     talonsearch_core::GIT_SHA
                 );
-                return Ok(());
+                return;
             }
             "--help" | "-h" => {
                 print_help();
-                return Ok(());
+                return;
             }
             other => {
                 eprintln!("unknown argument: {other}\nRun `talonsearchd --help` for usage.");
@@ -163,7 +164,7 @@ fn main() -> std::io::Result<()> {
         );
         std::process::exit(2);
     }
-    talonsearchd::serve(ServerOptions {
+    let served = talonsearchd::serve(ServerOptions {
         data_dir,
         http_addr,
         http_unix,
@@ -174,5 +175,9 @@ fn main() -> std::io::Result<()> {
         slow_words,
         managed: Vec::new(),
         until_open: Vec::new(),
-    })
+    });
+    if let Err(e) = served {
+        eprintln!("talonsearchd: {e}");
+        std::process::exit(1);
+    }
 }

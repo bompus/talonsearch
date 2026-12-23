@@ -11,7 +11,7 @@ indent_style = space
 insert_final_newline = true
 trim_trailing_whitespace = true
 
-# Matches printWidth in .oxfmtrc.json and line-length in ruff.toml.
+# Matches printWidth in .oxfmtrc.json.
 [*.{js,mjs,cjs,ts,json,jsonc}]
 max_line_length = 100
 

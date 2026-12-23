@@ -474,6 +474,22 @@ describe("talonsearch command", () => {
   });
 });
 
+test("names an address that is in use, and what to do", async () => {
+  const other = net.createServer().listen(0, "127.0.0.1");
+  await new Promise((done) => other.once("listening", done));
+  const http = `127.0.0.1:${(other.address() as net.AddressInfo).port}`;
+  const dir = project("in-use", { http, indexes: { a: {} } });
+  const daemon = path.join(path.dirname(BIN), `talonsearchd${exe}`);
+  const args = ["--data-dir", path.join(dir, "daemon"), "--http", http];
+  const alone = spawnSync(daemon, args, { encoding: "utf8", timeout: 10_000 });
+  const served = run(dir, ["serve"]);
+  other.close();
+  expect([alone.status, served.code]).toEqual([1, 1]);
+  for (const err of [alone.stderr, served.err]) {
+    expect(err).toContain(`${http} is already in use: stop the program that listens there`);
+  }
+});
+
 describe("rebuild", () => {
   test("puts the old index back after an interrupted rebuild, and never adopts other files", () => {
     const dir = project("recover", { indexes: { a: {}, b: {} } });
@@ -493,6 +509,30 @@ describe("rebuild", () => {
     expect(run(dir, ["import", "a", "a.jsonl", "--rebuild"]).err).toContain("only works with");
   });
 });
+
+/** Runs one of PostgreSQL's programs and returns what it printed. */
+function pgRun(name: string, args: string[]): string {
+  const r = spawnSync(path.join(PG_BIN ?? "", name), args, { encoding: "utf8" });
+  if (r.status !== 0) {
+    throw new Error(`${name}: ${r.stderr}`);
+  }
+  return r.stdout.trim();
+}
+
+/** Makes a throwaway PostgreSQL server in `dir`, not started yet. */
+function pgInit(dir: string, port: number, settings = ""): void {
+  pgRun("initdb", ["-D", dir, "-U", "app", "--auth=trust", "--encoding=UTF8", "--no-sync"]);
+  fs.appendFileSync(
+    path.join(dir, "postgresql.conf"),
+    `listen_addresses='127.0.0.1'\nport=${port}\nunix_socket_directories=''\nwal_level=logical\nfsync=off\n${settings}`,
+  );
+}
+
+function pgCtl(dir: string, ...args: string[]): void {
+  spawnSync(path.join(PG_BIN ?? "", "pg_ctl"), ["-D", dir, "-l", `${dir}.log`, "-w", ...args], {
+    stdio: "ignore",
+  });
+}
 
 interface Sql {
   url: string;
@@ -1090,41 +1130,17 @@ if (PG_BIN) {
     async (d) => {
       dir = d;
       const port = await freePort();
-      const bin = (name: string, args: string[]) => {
-        const r = spawnSync(path.join(PG_BIN, name), args, { encoding: "utf8", stdio: "pipe" });
-        if (r.status !== 0) {
-          throw new Error(`${name}: ${r.stderr}`);
-        }
-        return r.stdout;
-      };
-      bin("initdb", ["-D", dir, "-U", "app", "--auth=trust", "--encoding=UTF8", "--no-sync"]);
-      fs.appendFileSync(
-        path.join(dir, "postgresql.conf"),
-        `listen_addresses='127.0.0.1'\nport=${port}\nunix_socket_directories=''\nwal_level=logical\nfsync=off\n`,
-      );
-      spawnSync(path.join(PG_BIN, "pg_ctl"), ["-D", dir, "-l", `${dir}.log`, "-w", "start"], {
-        stdio: "ignore",
-      });
-      bin("createdb", ["-h", "127.0.0.1", "-p", String(port), "-U", "app", "shop"]);
+      pgInit(dir, port);
+      pgCtl(dir, "start");
+      pgRun("createdb", ["-h", "127.0.0.1", "-p", String(port), "-U", "app", "shop"]);
       const url = `postgres://app@127.0.0.1:${port}/shop`;
-      return { url, exec: (sql) => void bin("psql", [url, "-qv", "ON_ERROR_STOP=1", "-c", sql]) };
+      return { url, exec: (sql) => void pgRun("psql", [url, "-qv", "ON_ERROR_STOP=1", "-c", sql]) };
     },
-    () => spawnSync(path.join(PG_BIN, "pg_ctl"), ["-D", dir, "-m", "immediate", "stop"]),
+    () => pgCtl(dir, "-m", "immediate", "stop"),
   );
 }
 
 describe.skipIf(!PG_BIN)("PostgreSQL failover", () => {
-  const pgRun = (name: string, args: string[]) => {
-    const r = spawnSync(path.join(PG_BIN ?? "", name), args, {
-      encoding: "utf8",
-      stdio: ["ignore", "pipe", "pipe"],
-    });
-    if (r.status !== 0) {
-      throw new Error(`${name}: ${r.stderr}`);
-    }
-    return r.stdout.trim();
-  };
-
   /** Two search servers follow one database through an address that moves to the new primary. */
   async function scenario(label: string, loseChanges: boolean) {
     const [portA, portB, front] = [await freePort(), await freePort(), await freePort()];
@@ -1149,10 +1165,10 @@ describe.skipIf(!PG_BIN)("PostgreSQL failover", () => {
         ]),
     });
     const [a, b] = [node(portA), node(portB)];
-    pgRun("initdb", ["-D", a.dir, "-U", "app", "--auth=trust", "--encoding=UTF8", "--no-sync"]);
-    fs.appendFileSync(
-      path.join(a.dir, "postgresql.conf"),
-      `listen_addresses='127.0.0.1'\nport=${portA}\nunix_socket_directories=''\nwal_level=logical\nfsync=off\nhot_standby_feedback=on\nsync_replication_slots=on\nwal_keep_size=64MB\n`,
+    pgInit(
+      a.dir,
+      portA,
+      "hot_standby_feedback=on\nsync_replication_slots=on\nwal_keep_size=64MB\n",
     );
     await a.ctl("start");
     a.sql("CREATE TABLE t (id int PRIMARY KEY, title text)");
@@ -1323,7 +1339,7 @@ describe.skipIf(!PG_BIN)("PostgreSQL failover", () => {
       open.forEach((s) => s.destroy());
       proxy.close();
       for (const n of [a, b]) {
-        spawnSync(path.join(PG_BIN ?? "", "pg_ctl"), ["-D", n.dir, "-m", "immediate", "stop"]);
+        pgCtl(n.dir, "-m", "immediate", "stop");
       }
     }
   }
@@ -1346,24 +1362,7 @@ describe.skipIf(!PG_BIN)("talonsearch-pg-cdc", () => {
   test("waits for a starting server, and stops when its slot is replaced", async () => {
     const dir = path.join(tmpDir, "db-follower");
     const port = await freePort();
-    const pgRun = (name: string, args: string[]) => {
-      const r = spawnSync(path.join(PG_BIN ?? "", name), args, {
-        encoding: "utf8",
-        stdio: ["ignore", "pipe", "pipe"],
-      });
-      if (r.status !== 0) {
-        throw new Error(`${name}: ${r.stderr}`);
-      }
-    };
-    pgRun("initdb", ["-D", dir, "-U", "app", "--auth=trust", "--encoding=UTF8", "--no-sync"]);
-    fs.appendFileSync(
-      path.join(dir, "postgresql.conf"),
-      `listen_addresses='127.0.0.1'\nport=${port}\nunix_socket_directories=''\nwal_level=logical\nfsync=off\n`,
-    );
-    const pgCtl = (...args: string[]) =>
-      spawnSync(path.join(PG_BIN ?? "", "pg_ctl"), ["-D", dir, "-l", `${dir}.log`, "-w", ...args], {
-        stdio: "ignore",
-      });
+    pgInit(dir, port);
     const url = `postgres://app@127.0.0.1:${port}/postgres`;
     const exec = (sql: string) => pgRun("psql", [url, "-qv", "ON_ERROR_STOP=1", "-c", sql]);
     const mapping = path.join(tmpDir, "follower.json");
@@ -1373,11 +1372,11 @@ describe.skipIf(!PG_BIN)("talonsearch-pg-cdc", () => {
     );
     let follower: ChildProcess | null = null;
     try {
-      pgCtl("start");
+      pgCtl(dir, "start");
       exec("CREATE TABLE t (id int PRIMARY KEY, title text)");
       exec("INSERT INTO t VALUES (1, 'First')");
       exec("CREATE PUBLICATION p FOR TABLE t");
-      pgCtl("-m", "fast", "stop");
+      pgCtl(dir, "-m", "fast", "stop");
 
       let log = "";
       follower = spawn(path.join(path.dirname(BIN), "talonsearch-pg-cdc"), [
@@ -1388,7 +1387,7 @@ describe.skipIf(!PG_BIN)("talonsearch-pg-cdc", () => {
       follower.stdout?.on("data", (c) => (log += String(c)));
       follower.stderr?.on("data", (c) => (log += String(c)));
       await until("a refused connection", async () => log.includes("reconnecting"));
-      pgCtl("start");
+      pgCtl(dir, "start");
       await until("the stream", async () => log.includes("READY"));
 
       await until("the slot to be dropped", async () => {
@@ -1414,7 +1413,7 @@ describe.skipIf(!PG_BIN)("talonsearch-pg-cdc", () => {
       expect(again.stderr).toContain("changes were missed");
     } finally {
       follower?.kill("SIGKILL");
-      pgCtl("-m", "immediate", "stop");
+      pgCtl(dir, "-m", "immediate", "stop");
     }
   }, 60_000);
 });

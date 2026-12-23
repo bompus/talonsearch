@@ -171,6 +171,29 @@ impl IndexRegistry {
         resp
     }
 
+    /// Counts a new connection until the guard is dropped, or answers 503 when there are too many.
+    fn admit(&self, stream: &mut ConnStream) -> Option<ConnGuard> {
+        stream.set_write_timeout(Some(WRITE_TIMEOUT));
+        let prev = self.active_conns.fetch_add(1, Ordering::AcqRel);
+        if prev >= MAX_CONCURRENT_CONNS {
+            self.active_conns.fetch_sub(1, Ordering::AcqRel);
+            let mut resp_buf = Vec::with_capacity(256);
+            let body =
+                b"{\"ok\":false,\"code\":\"server_busy\",\"error\":\"too many concurrent connections\"}";
+            let _ = write_http_response(
+                stream,
+                &mut resp_buf,
+                "503 Service Unavailable",
+                body,
+                true,
+                self.cors_origin.as_deref(),
+                None,
+            );
+            return None;
+        }
+        Some(ConnGuard(Arc::clone(&self.active_conns)))
+    }
+
     fn is_managed(&self, name: &str) -> bool {
         self.managed.iter().any(|m| m.name == name)
     }
@@ -1068,25 +1091,7 @@ impl ServerRuntime {
     }
 
     fn accept_stream(&self, mut stream: ConnStream) {
-        stream.set_write_timeout(Some(WRITE_TIMEOUT));
-        let prev = self.reg.active_conns.fetch_add(1, Ordering::AcqRel);
-        if prev >= MAX_CONCURRENT_CONNS {
-            self.reg.active_conns.fetch_sub(1, Ordering::AcqRel);
-            let mut resp_buf = Vec::with_capacity(256);
-            let body =
-                b"{\"ok\":false,\"code\":\"server_busy\",\"error\":\"too many concurrent connections\"}";
-            let _ = write_http_response(
-                &mut stream,
-                &mut resp_buf,
-                "503 Service Unavailable",
-                body,
-                true,
-                self.reg.cors_origin.as_deref(),
-                None,
-            );
-            return;
-        }
-        let guard = ConnGuard(Arc::clone(&self.reg.active_conns));
+        let Some(guard) = self.reg.admit(&mut stream) else { return };
         stream.set_read_timeout(Some(IDLE_READ_TIMEOUT));
         let reg = Arc::clone(&self.reg);
         thread::spawn(move || {
@@ -1144,25 +1149,7 @@ impl ServerRuntime {
     }
 
     fn accept_stream(&self, mut stream: ConnStream) {
-        stream.set_write_timeout(Some(WRITE_TIMEOUT));
-        let prev = self.reg.active_conns.fetch_add(1, Ordering::AcqRel);
-        if prev >= MAX_CONCURRENT_CONNS {
-            self.reg.active_conns.fetch_sub(1, Ordering::AcqRel);
-            let mut resp_buf = Vec::with_capacity(256);
-            let body =
-                b"{\"ok\":false,\"code\":\"server_busy\",\"error\":\"too many concurrent connections\"}";
-            let _ = write_http_response(
-                &mut stream,
-                &mut resp_buf,
-                "503 Service Unavailable",
-                body,
-                true,
-                self.reg.cors_origin.as_deref(),
-                None,
-            );
-            return;
-        }
-        let guard = ConnGuard(Arc::clone(&self.reg.active_conns));
+        let Some(guard) = self.reg.admit(&mut stream) else { return };
         let conn = ManagedConn {
             reader: BufReader::with_capacity(CONN_BUF_CAP, stream),
             _guard: guard,
@@ -2428,59 +2415,31 @@ fn dispatch_http(
             }
             Err(e) => write_failed(json_buf, "persist_failed", &e),
         },
-        ("POST", Some("flush"), None) => {
+        ("POST", Some(op @ ("flush" | "compact")), None) => {
             let threads = if body.is_empty() {
                 default_threads()
             } else {
                 match serde_json::from_slice::<MaintenanceBody>(body) {
                     Ok(m) => m.threads.max(1),
                     Err(e) => {
-                        write_json_err(
-                            json_buf,
-                            "invalid_body",
-                            &format!("invalid flush body: {e}"),
-                        );
+                        let msg = format!("invalid {op} body: {e}");
+                        write_json_err(json_buf, "invalid_body", &msg);
                         return ("400 Bad Request", None);
                     }
                 }
             };
-            match eng.flush_l0(threads) {
-                Ok(_) => {
-                    let _ = serde_json::to_writer(
-                        &mut *json_buf,
-                        &MetaResp { ok: true, meta: eng.meta() },
-                    );
-                    ("200 OK", None)
-                }
-                Err(e) => {
-                    write_json_err(json_buf, "flush_failed", &e.to_string());
-                    ("500 Internal Server Error", None)
-                }
-            }
-        }
-        ("POST", Some("compact"), None) => {
-            let threads = if body.is_empty() {
-                default_threads()
+            let done = if op == "flush" {
+                eng.flush_l0(threads).map(|_| eng.meta())
             } else {
-                match serde_json::from_slice::<MaintenanceBody>(body) {
-                    Ok(m) => m.threads.max(1),
-                    Err(e) => {
-                        write_json_err(
-                            json_buf,
-                            "invalid_body",
-                            &format!("invalid compact body: {e}"),
-                        );
-                        return ("400 Bad Request", None);
-                    }
-                }
+                eng.compact(threads)
             };
-            match eng.compact(threads) {
+            match done {
                 Ok(meta) => {
                     let _ = serde_json::to_writer(&mut *json_buf, &MetaResp { ok: true, meta });
                     ("200 OK", None)
                 }
                 Err(e) => {
-                    write_json_err(json_buf, "compact_failed", &e.to_string());
+                    write_json_err(json_buf, &format!("{op}_failed"), &e.to_string());
                     ("500 Internal Server Error", None)
                 }
             }
@@ -2577,7 +2536,16 @@ pub fn serve(opts: ServerOptions) -> std::io::Result<()> {
     let mut listeners_desc = Vec::new();
 
     if let Some(addr) = http_addr {
-        let listener = TcpListener::bind(&addr)?;
+        let listener = TcpListener::bind(&addr).map_err(|e| match e.kind() {
+            ErrorKind::AddrInUse => std::io::Error::new(
+                e.kind(),
+                format!(
+                    "{addr} is already in use: stop the program that listens there, or choose \
+                     another address (`--http` for talonsearchd, `http` in talonsearch.json)"
+                ),
+            ),
+            _ => e,
+        })?;
         listeners_desc.push(format!("http://{addr}"));
         let rt_c = Arc::clone(&runtime);
         joins.push(thread::spawn(move || {

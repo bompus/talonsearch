@@ -542,7 +542,6 @@ dependencies = [
  "ring",
  "rustc-hash",
  "rustls",
- "serde",
  "serde_json",
  "talonsearch-cdc-common",
  "talonsearch-core",

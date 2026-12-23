@@ -29,7 +29,6 @@ export function takeBatches(): {
   };
 }
 
-/** Rejects numbers JavaScript cannot hold exactly; string IDs pass through. */
 /** `true` when a filter value, or anything inside it, was left without a value. */
 export function lacksValue(v: unknown): boolean {
   if (v === undefined || v === null) {
@@ -59,6 +58,7 @@ export function syncFilter(opts: SyncOptions): object {
   return filter as object;
 }
 
+/** Rejects numbers JavaScript cannot hold exactly; string IDs pass through. */
 export function assertDocId(id: unknown): asserts id is DocId {
   if (typeof id === "string" || id === undefined) {
     return;

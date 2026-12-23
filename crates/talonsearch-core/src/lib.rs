@@ -2059,9 +2059,9 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         let idx_dir = dir.join("idx");
 
-        // Create >2,500 unique body surfaces (>64 front-coded blocks) to exercise the lazy
-        // 512-bit block Bloom filter, >12 matching infix terms for K>8 heap merge in
-        // `search_or_exact`, non-ASCII tokens with ASCII infixes, and title/code-only snippets.
+        // More than 2,500 different body words (over 64 blocks), so that an infix query looks up its
+        // grams' blocks instead of reading every word. 17 words match `*mmap*`: `café_mmap_utf8`
+        // is indexed as three words. Two documents match only in the title or the code.
         let mut docs = Vec::with_capacity(260);
         for i in 0..250u64 {
             let mut words = Vec::with_capacity(14);
@@ -2116,7 +2116,7 @@ mod tests {
                 .unwrap();
         assert!(meta.unique_surfaces >= 2_500, "must cross 64-block bloom threshold");
 
-        // 1. Body infix `*mmap*` exercises Bloom block skip + K>8 heap merge in `search_or_exact`
+        // 1. Body infix `*mmap*`, through the gram lookup
         let mut inf_req = parse_query("*mmap*", 50);
         inf_req.need_exact_total = true;
         let inf_res = eng.search(&inf_req);

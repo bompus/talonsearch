@@ -17,7 +17,6 @@ getrandom = "0.4"
 ring = "0.17"
 rustc-hash.workspace = true
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
-serde.workspace = true
 serde_json.workspace = true
 talonsearch-cdc-common = { path = "../talonsearch-cdc-common" }
 talonsearch-core = { path = "../talonsearch-core" }

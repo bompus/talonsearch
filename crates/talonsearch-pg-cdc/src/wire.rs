@@ -1224,7 +1224,6 @@ fn run_replication_session(
     check_slot_kept(&mut stream, cfg, processor.last_lsn(), slot_seen)?;
 
     // 1. Optionally create logical replication slot (keeping exported snapshot alive for exact backfill).
-    let mut ran_exact_backfill = false;
     if cfg.create_slot {
         let sql = build_create_slot_sql(&cfg.slot, cfg.failover_slot);
         write_simple_query(&mut stream, &sql)?;
@@ -1256,7 +1255,6 @@ fn run_replication_session(
                 if let Some(Some(snap_name)) = row.get(2) {
                     run_snapshot_backfill(cfg, Some(snap_name), Some(consistent), processor)?;
                     *backfill_done = true;
-                    ran_exact_backfill = true;
                 }
             }
         }
@@ -1264,7 +1262,7 @@ fn run_replication_session(
 
     // Pre-created slot backfill (e.g. Patroni permanent failover slot): run REPEATABLE READ COPY
     // without skipping the slot's confirmed_flush_lsn so concurrent commits replay idempotently.
-    if cfg.backfill && !*backfill_done && !ran_exact_backfill && processor.last_lsn() == 0 {
+    if cfg.backfill && !*backfill_done && processor.last_lsn() == 0 {
         run_snapshot_backfill(cfg, None, None, processor)?;
         *backfill_done = true;
     }

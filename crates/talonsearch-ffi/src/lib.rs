@@ -70,10 +70,6 @@ pub extern "C" fn talon_last_error() -> *const c_char {
     })
 }
 
-fn default_ffi_threads() -> usize {
-    default_threads()
-}
-
 #[derive(Debug, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum FfiCommand {
@@ -96,7 +92,7 @@ pub enum FfiCommand {
     },
     IngestSegment {
         docs: Vec<DocInput>,
-        #[serde(default = "default_ffi_threads")]
+        #[serde(default = "default_threads")]
         threads: usize,
     },
     #[serde(skip)]
@@ -135,11 +131,11 @@ pub enum FfiCommand {
     /// Returns once every write that finished before the call survives a power loss.
     Persist,
     FlushL0 {
-        #[serde(default = "default_ffi_threads")]
+        #[serde(default = "default_threads")]
         threads: usize,
     },
     Compact {
-        #[serde(default = "default_ffi_threads")]
+        #[serde(default = "default_threads")]
         threads: usize,
     },
     Stats,
@@ -266,7 +262,7 @@ fn read_mapped_command(mapper: &DocMapper, mut v: Value) -> Result<FfiCommand, S
             let threads = take("threads")
                 .ok()
                 .and_then(|t| t.as_u64())
-                .map_or_else(default_ffi_threads, |t| t as usize);
+                .map_or_else(default_threads, |t| t as usize);
             Ok(FfiCommand::IngestSegment { docs, threads })
         }
         "update" => {
@@ -573,14 +569,7 @@ pub unsafe extern "C" fn talon_create_empty(
             set_last_error("index_dir must be a non-empty UTF-8 string");
             return std::ptr::null_mut();
         };
-        let raw_schema = match cstr_strict(schema_json) {
-            Ok(s) => s,
-            Err(e) => {
-                set_last_error(e);
-                return std::ptr::null_mut();
-            }
-        };
-        let schema = match parse_schema_str(raw_schema) {
+        let schema = match parse_c_schema(schema_json) {
             Ok(s) => s,
             Err(e) => {
                 set_last_error(e);
