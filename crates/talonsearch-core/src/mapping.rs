@@ -257,7 +257,8 @@ fn year_of(name: &str, v: &Value) -> Result<u32, String> {
     )
 }
 
-fn closest<'a>(name: &str, known: impl Iterator<Item = &'a str>) -> Option<&'a str> {
+/// The one of `known` that `name` is probably a slip for.
+pub fn closest<'a>(name: &str, known: impl Iterator<Item = &'a str>) -> Option<&'a str> {
     let low = name.to_ascii_lowercase();
     known
         .filter_map(|k| {
@@ -754,7 +755,7 @@ impl DocMapper {
                 format!("cannot filter on `{k}`; filterable fields are {}", names.join(", "))
             } else {
                 let hint = closest(k, names.iter().copied().chain(FILTER_KEYS))
-                    .map_or_else(String::new, |c| format!("; did you mean `{c}`?"));
+                    .map_or_else(|| ".".to_owned(), |c| format!("; did you mean `{c}`?"));
                 format!(
                     "unknown filter field `{k}`{hint} Filterable fields are {}",
                     names.join(", ")

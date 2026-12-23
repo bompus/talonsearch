@@ -301,6 +301,8 @@ export interface IndexStatsResponse {
   ok: boolean;
   name: string;
   schema: IndexSchema;
+  /** All documents that a search can find, on disk and in memory. */
+  documents: number;
   meta: SegmentMeta;
   l0_docs: number;
   segment_count: number;
@@ -309,6 +311,8 @@ export interface IndexStatsResponse {
 /** Stats returned by `TalonNativeIndex.stats()`. */
 export interface NativeStatsResponse {
   schema: IndexSchema;
+  /** All documents that a search can find, on disk and in memory. */
+  documents: number;
   meta: SegmentMeta;
   l0_docs: number;
   segment_count: number;

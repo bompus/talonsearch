@@ -24,6 +24,7 @@ interface FfiResponse {
   docs?: unknown;
   schema?: IndexSchema;
   meta?: SegmentMeta;
+  documents?: number;
   l0_docs?: number;
   segment_count?: number;
   count?: number;
@@ -501,6 +502,7 @@ export class TalonNativeIndexBase<D extends object = DocInput, Id extends DocId 
     return {
       schema: r.schema ?? {},
       meta: r.meta,
+      documents: r.documents ?? 0,
       l0_docs: r.l0_docs ?? 0,
       segment_count: r.segment_count ?? 1,
     };

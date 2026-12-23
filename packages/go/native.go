@@ -181,6 +181,7 @@ type ffiResponse struct {
 	Docs         []*Doc          `json:"docs"`
 	Schema       Schema          `json:"schema"`
 	Meta         *SegmentMeta    `json:"meta"`
+	Documents    int             `json:"documents"`
 	L0Docs       int             `json:"l0_docs"`
 	SegmentCount int             `json:"segment_count"`
 	Count        int             `json:"count"`
@@ -728,6 +729,7 @@ func (idx *TalonNativeIndex) Stats() (*StatsResponse, error) {
 		OK:           true,
 		Schema:       resp.Schema,
 		Meta:         meta,
+		Documents:    resp.Documents,
 		L0Docs:       resp.L0Docs,
 		SegmentCount: resp.SegmentCount,
 	}, nil

@@ -74,7 +74,7 @@ pub use crate::doc::{
 };
 pub use crate::ingest::{SyncReport, UpdateReport};
 pub use crate::maintenance::JobStats;
-pub use crate::mapping::{DocMapper, DocPatch, DocRef, Mapped};
+pub use crate::mapping::{closest, DocMapper, DocPatch, DocRef, Mapped};
 pub use crate::schema::{FieldMap, IdType, IndexSchema, Sources, StemmerMode, UnknownFields};
 pub use crate::segment::SegmentMeta;
 

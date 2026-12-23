@@ -181,7 +181,7 @@ func TestClientTCPAndUnixSocket(t *testing.T) {
 		t.Fatalf("Compact failed: %v", err)
 	}
 	stats, err := tcp.Stats(ctx, "articles")
-	if err != nil || stats.Meta.DocCount != 1 {
+	if err != nil || stats.Meta.DocCount != 1 || stats.Documents != 1 {
 		t.Fatalf("Stats unexpected: %+v err=%v", stats, err)
 	}
 

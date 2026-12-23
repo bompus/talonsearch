@@ -34,12 +34,14 @@ use talonsearch_core::doc::{
 use talonsearch_core::schema::IndexSchema;
 use talonsearch_core::segment::SegmentMeta;
 use talonsearch_core::{
-    default_threads, DocMapper, DocPatch, DocRef, Mapped, SearchResponse, SyncReport, TalonEngine,
+    closest, default_threads, DocMapper, DocPatch, DocRef, Mapped, SearchResponse, SyncReport,
+    TalonEngine,
 };
 
 const MAX_HTTP_BODY_BYTES: usize = 64 * 1024 * 1024;
 const MAX_HTTP_HEADER_BYTES: usize = 16 * 1024;
 const MAX_MSEARCH_BATCH: usize = 128;
+const GET_OPTIONS: &str = "q, query, tenant_id, status, category, year_min, year_max, sort_by, limit, offset, exact_total, need_exact_total, facets, need_facets, proximity, enable_proximity_boost, highlight_body, snippets, highlight_pre, highlight_post, snippet_chars, include_docs, explain, profile, w_title, w_code, w_body";
 const METRICS_TYPE: &str = "Content-Type: text/plain; version=0.0.4; charset=utf-8";
 #[cfg(unix)]
 const MAX_CONCURRENT_CONNS: usize = 10_000;
@@ -376,6 +378,7 @@ struct StatsResp<'a> {
     ok: bool,
     name: &'a str,
     schema: &'a IndexSchema,
+    documents: usize,
     meta: SegmentMeta,
     l0_docs: usize,
     segment_count: usize,
@@ -408,13 +411,13 @@ struct FlatSearchBody {
     field_weights: Option<FieldWeights>,
     #[serde(default)]
     sort_by: SortBy,
-    #[serde(default)]
+    #[serde(default, alias = "exact_total")]
     need_exact_total: bool,
-    #[serde(default)]
+    #[serde(default, alias = "facets")]
     need_facets: bool,
-    #[serde(default = "default_proximity")]
+    #[serde(default = "default_proximity", alias = "proximity")]
     enable_proximity_boost: bool,
-    #[serde(default)]
+    #[serde(default, alias = "snippets")]
     highlight_body: bool,
     #[serde(default)]
     include_docs: bool,
@@ -490,7 +493,7 @@ impl FlatSearchBody {
         };
         let Some(q) = text_q else {
             return Err(
-                "search body must include `\"q\": \"<query>\"` or `\"query\": { \"kind\": \"terms\"|\"phrase\"|\"prefix\"|\"infix\"|\"fuzzy\"|\"match_all\", ... }`"
+                "search body must include `\"q\": \"<query>\"` or `\"query\": { \"kind\": \"terms\"|\"phrase\"|\"prefix\"|\"infix\"|\"infix_terms\"|\"fuzzy\"|\"match_all\", ... }`"
                     .to_owned(),
             );
         };
@@ -534,9 +537,17 @@ fn parse_search_json<T: serde::de::DeserializeOwned>(
     let mut v: Value = serde_json::from_slice(body).map_err(|e| e.to_string())?;
     rewrite(&mut v)?;
     if mapper.is_plain() {
-        // Report type errors against the original text, which carries line and column.
+        // Report type errors against the original text, which carries line and column. An unknown
+        // option comes from the translated one: the original may stop at a filter that is right.
         if let Err(e) = serde_json::from_slice::<T>(body) {
-            return serde_json::from_value(v).map_err(|_| e.to_string());
+            return serde_json::from_value(v).map_err(|translated| {
+                let translated = translated.to_string();
+                if spelling_hint(&translated).is_some() {
+                    translated
+                } else {
+                    e.to_string()
+                }
+            });
         }
     }
     serde_json::from_value(v).map_err(|e| e.to_string())
@@ -554,11 +565,21 @@ fn rewrite_msearch(mapper: &DocMapper, v: &mut Value) -> Result<(), String> {
     Ok(())
 }
 
+/// Names the nearest option instead of all of them, for an unknown one that looks like a slip.
+fn spelling_hint(error: &str) -> Option<String> {
+    let (bad, known) = error.strip_prefix("unknown field `")?.split_once('`')?;
+    let near = closest(bad, known.split('`').skip(1).step_by(2))?;
+    Some(format!("unknown field `{bad}`; did you mean `{near}`?"))
+}
+
 fn parse_http_search_body(body: &[u8], mapper: &DocMapper) -> Result<SearchRequest, String> {
     let flat: FlatSearchBody = parse_search_json(body, mapper, |v| mapper.rewrite_search(v)).map_err(|e| {
-        format!(
-            "invalid search JSON: {e}. Expected {{\"q\":\"...\",\"limit\":20}} or {{\"query\":{{\"kind\":\"terms\"|\"phrase\"|\"prefix\"|\"infix\"|\"fuzzy\"|\"match_all\",...}}}}"
-        )
+        let what = spelling_hint(&e).unwrap_or_else(|| {
+            format!(
+                "{e}. Expected {{\"q\":\"...\",\"limit\":20}} or {{\"query\":{{\"kind\":\"terms\"|\"phrase\"|\"prefix\"|\"infix\"|\"infix_terms\"|\"fuzzy\"|\"match_all\",...}}}}"
+            )
+        });
+        format!("invalid search JSON: {what}")
     })?;
     flat.into_search_request()
 }
@@ -771,14 +792,23 @@ fn parse_get_search_query(qs: &str, mapper: &DocMapper) -> Result<SearchRequest,
                 add_mapped_filter(&mut mapped_filter, percent_decode(other)?, val)?;
             }
             other => {
-                return Err(format!(
-                    "unknown query parameter `{other}` (use tenant_id, status, category, year_min, year_max, sort_by, limit, offset, exact_total, facets, proximity, highlight_body, highlight_pre, highlight_post, snippet_chars, include_docs, explain, profile, w_title, w_code, w_body)"
-                ));
+                let hint = closest(other, GET_OPTIONS.split(", ")).map_or_else(
+                    || format!(" (use {GET_OPTIONS})"),
+                    |c| format!("; did you mean `{c}`?"),
+                );
+                return Err(format!("unknown query parameter `{other}`{hint}"));
             }
         }
     }
     if !mapped_filter.is_empty() {
-        filter = mapper.read_filter(Value::Object(mapped_filter))?;
+        filter = mapper.read_filter(Value::Object(mapped_filter)).map_err(|e| {
+            // No field is near, but an option may be.
+            let bad = e.strip_prefix("unknown filter field `").and_then(|e| e.split_once("`. "));
+            let near = bad.and_then(|(k, _)| Some((k, closest(k, GET_OPTIONS.split(", "))?)));
+            near.map_or(e.clone(), |(k, near)| {
+                format!("unknown query parameter `{k}`; did you mean `{near}`?")
+            })
+        })?;
     }
     let query_str = q.map(|s| mapper.rewrite_query(s.trim()).into_owned()).ok_or_else(|| {
         "missing required query parameter `q` (example: GET /indexes/<name>/search?q=overtime&limit=20)"
@@ -2050,13 +2080,15 @@ fn dispatch_http(
 
     match (method, s2, s3) {
         ("GET", Some("stats"), None) => {
+            let sizes = eng.sizes();
             let resp = StatsResp {
                 ok: true,
                 name: idx_name,
                 schema: eng.schema(),
+                documents: sizes.documents,
                 meta: eng.meta(),
-                l0_docs: eng.l0_len(),
-                segment_count: eng.segment_count(),
+                l0_docs: sizes.memory_documents,
+                segment_count: sizes.segments,
             };
             let _ = serde_json::to_writer(&mut *json_buf, &resp);
             ("200 OK", None)

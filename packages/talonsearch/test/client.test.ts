@@ -248,11 +248,13 @@ describe("talonsearch client transports + hybrid state.shm sync", () => {
       const stats = await http.stats("articles");
       expect(stats.ok).toBe(true);
       expect(stats.name).toBe("articles");
+      expect(stats.documents).toBe(1);
       expect(stats.meta.doc_count).toBe(1);
       expect(stats.segment_count).toBe(1);
 
       const nStats = liveReader.stats();
       expect(nStats.meta.doc_count).toBe(1);
+      expect(nStats.documents).toBe(1);
       expect(nStats.l0_docs).toBe(0);
       expect(nStats.segment_count).toBe(1);
 
@@ -301,6 +303,67 @@ describe("talonsearch client transports + hybrid state.shm sync", () => {
       const getJson = (await getRes.json()) as { hits: { id: number; snippet?: string }[] };
       expect(getJson.hits[0]?.id).toBe(1);
       expect(getJson.hits[0]?.snippet).toContain("<mark>family</mark>");
+
+      // The statistics count what is in memory too.
+      await http.upsert("articles", { id: 4, title: "In Memory", body: "Not in a segment yet." });
+      expect(await http.stats("articles")).toMatchObject({ documents: 3, l0_docs: 1 });
+      await http.delete("articles", 4);
+      expect((await http.stats("articles")).documents).toBe(2);
+
+      // The short option names of GET work on POST, and a slip is answered with the right name.
+      const post = async (body: object) => {
+        const url = `http://127.0.0.1:${httpPort}/indexes/articles/search`;
+        const r = await fetch(url, { method: "POST", body: JSON.stringify(body) });
+        type Answer = { facets?: object; hits: { snippet?: string }[]; error?: string };
+        return [r.status, (await r.json()) as Answer] as const;
+      };
+      const short = { q: "family", exact_total: true, facets: true, proximity: false };
+      const [status, found] = await post({ ...short, snippets: true });
+      expect(status).toBe(200);
+      const long = { need_exact_total: true, need_facets: true, enable_proximity_boost: false };
+      const [, same] = await post({ q: "family", ...long, highlight_body: true });
+      expect(found).toEqual(same);
+      expect(found.facets).toBeDefined();
+      expect(found.hits[0]?.snippet).toContain("<mark>");
+      const refusal = async (body: object) => (await post(body))[1].error;
+      expect(await refusal({ ...short, need_facets: false })).toContain("duplicate field");
+      expect(await refusal({ q: "family", limt: 5 })).toBe(
+        "invalid search JSON: unknown field `limt`; did you mean `limit`?",
+      );
+      // A list of states is right, though only after its translation.
+      const filter = { status: ["active", "new"] };
+      for (const slip of [
+        { q: "family", filter, limt: 5 },
+        { q: "family", limt: 5, filter },
+      ]) {
+        expect(await refusal(slip)).toContain("did you mean `limit`?");
+      }
+      expect((await post({ q: "family", filter, limit: 5 }))[0]).toBe(200);
+      const strange = await refusal({ q: "family", something_else: 5 });
+      expect(strange).toContain("expected one of");
+      expect(strange).toContain('"infix_terms"');
+      await http.createIndex("mapped", { schema: { fields: { tenant_id: "account_id" } } });
+      const refusedGet = async (index: string, option: string) => {
+        const url = `http://127.0.0.1:${httpPort}/indexes/${index}/search?q=family&${option}`;
+        return ((await (await fetch(url)).json()) as { error?: string }).error;
+      };
+      for (const index of ["articles", "mapped"]) {
+        for (const [slip, right] of [
+          ["ofset", "offset"],
+          ["snipets", "snippets"],
+          ["qurey", "query"],
+        ]) {
+          expect(await refusedGet(index, `${slip}=5`)).toBe(
+            `unknown query parameter \`${slip}\`; did you mean \`${right}\`?`,
+          );
+        }
+      }
+      expect(await refusedGet("mapped", "account_id=7")).toBeUndefined();
+      expect(await refusedGet("mapped", "acount_id=7")).toContain("did you mean `account_id`?");
+      expect(await refusedGet("mapped", "something_else=7")).toContain(
+        "unknown filter field `something_else`. Filterable fields are account_id",
+      );
+      await http.deleteIndex("mapped");
 
       // Invalid numeric filter returns 400 (never silently drops filter!)
       const badFilter = await fetch(

@@ -504,6 +504,7 @@ class TalonNativeIndex:
         return {
             "schema": res.get("schema"),
             "meta": res.get("meta"),
+            "documents": int(res.get("documents", 0)),
             "l0_docs": int(res.get("l0_docs", 0)),
             "segment_count": int(res.get("segment_count", 0)),
         }

@@ -512,6 +512,7 @@ final class TalonNativeIndex
         return [
             'schema' => $res['schema'] ?? null,
             'meta' => $res['meta'] ?? null,
+            'documents' => (int) ($res['documents'] ?? 0),
             'l0_docs' => (int) ($res['l0_docs'] ?? 0),
             'segment_count' => (int) ($res['segment_count'] ?? 0),
         ];

@@ -16,7 +16,7 @@ use talonsearch_core::parser::parse_query;
 use talonsearch_core::schema::IndexSchema;
 use talonsearch_core::segment::SegmentMeta;
 use talonsearch_core::{
-    default_threads, DocMapper, DocPatch, DocRef, Mapped, SyncReport, TalonEngine,
+    default_threads, DocMapper, DocPatch, DocRef, IndexSizes, Mapped, SyncReport, TalonEngine,
 };
 
 pub(crate) const FAST_MAX_LIMIT: usize = 256;
@@ -157,6 +157,8 @@ pub struct FfiResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub meta: Option<SegmentMeta>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub documents: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub l0_docs: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub segment_count: Option<usize>,
@@ -185,6 +187,7 @@ impl FfiResponse {
             docs: None,
             schema: None,
             meta: None,
+            documents: None,
             l0_docs: None,
             segment_count: None,
             count: None,
@@ -210,17 +213,13 @@ impl FfiResponse {
     fn ok_meta(meta: SegmentMeta) -> Self {
         Self { meta: Some(meta), ..Self::empty_ok() }
     }
-    fn ok_stats(
-        schema: IndexSchema,
-        meta: SegmentMeta,
-        l0_docs: usize,
-        segment_count: usize,
-    ) -> Self {
+    fn ok_stats(schema: IndexSchema, meta: SegmentMeta, sizes: &IndexSizes) -> Self {
         Self {
             schema: Some(schema),
             meta: Some(meta),
-            l0_docs: Some(l0_docs),
-            segment_count: Some(segment_count),
+            documents: Some(sizes.documents),
+            l0_docs: Some(sizes.memory_documents),
+            segment_count: Some(sizes.segments),
             ..Self::empty_ok()
         }
     }
@@ -426,12 +425,9 @@ pub fn execute_ffi_command(engine: &TalonEngine, cmd: FfiCommand) -> FfiResponse
             Ok(meta) => FfiResponse::ok_meta(meta),
             Err(e) => FfiResponse::err(e),
         },
-        FfiCommand::Stats => FfiResponse::ok_stats(
-            engine.schema().clone(),
-            engine.meta(),
-            engine.l0_len(),
-            engine.segment_count(),
-        ),
+        FfiCommand::Stats => {
+            FfiResponse::ok_stats(engine.schema().clone(), engine.meta(), &engine.sizes())
+        }
     }
 }
 

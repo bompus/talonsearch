@@ -387,6 +387,8 @@ type StatsResponse struct {
 	Name         string      `json:"name"`
 	Schema       Schema      `json:"schema"`
 	Meta         SegmentMeta `json:"meta"`
+	// Documents counts all that a search can find, on disk and in memory.
+	Documents    int         `json:"documents"`
 	L0Docs       int         `json:"l0_docs"`
 	SegmentCount int         `json:"segment_count"`
 }
