@@ -328,14 +328,17 @@ impl Store {
         }
     }
 
-    /// A bucket has no directories, so a path without backups may as well be a wrong one.
+    /// A bucket has no directories, so a path without any backup may as well be a wrong one.
     pub(crate) fn refuse_nothing(&self) -> io::Result<()> {
-        match &self.place {
-            Place::Dir(_) => Ok(()),
-            Place::Bucket(bucket) => {
-                Err(fail(format!("no such backups are at {}", bucket.shown(""))))
+        let Place::Bucket(bucket) = &self.place else {
+            return Ok(());
+        };
+        for name in self.indexes()? {
+            if !self.times(&name)?.is_empty() {
+                return Ok(());
             }
         }
+        Err(fail(format!("no backups are at {}", bucket.shown(""))))
     }
 
     pub(crate) fn indexes(&self) -> io::Result<Vec<String>> {

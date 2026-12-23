@@ -522,8 +522,10 @@ describe("a store in a bucket", () => {
       expect([backups.length, backups[0].error]).toEqual([4, expect.stringContaining(why)]);
       expect(backups[0].error.length).toBeLessThan(400);
     }
+    // An index without backups, as in a directory.
+    expect(list(["missing"]).json).toEqual({ backups: [] });
     await set({ objects: { [`${place}/indexes/a.txt`]: "", [`${place}/indexes/notes/`]: "" } });
-    expect(list().err).toContain("no such backups are at s3://");
+    expect(list().err).toContain("no backups are at s3://");
     await set({ objects: settings.objects });
   });
 
@@ -536,7 +538,7 @@ describe("a store in a bucket", () => {
     refused("403 InvalidAccessKeyId", { AWS_ACCESS_KEY_ID: "TESTID1" });
     refused("another `region`", {}, "s3://my.bucket");
     refused("404 NoSuchBucket", {}, "s3://other?region=here-1");
-    refused("no such backups are at", {}, "s3://my.bucket/other?region=here-1");
+    refused("no backups are at", {}, "s3://my.bucket/other?region=here-1");
     refused("AWS_SECRET_ACCESS_KEY is not set", { AWS_SECRET_ACCESS_KEY: "" });
     refused("AWS_SESSION_TOKEN has a line break", { AWS_SESSION_TOKEN: "Token+\n" });
     refused("AWS_ENDPOINT_URL must give https://", { AWS_ENDPOINT_URL: "127.0.0.1:1" });

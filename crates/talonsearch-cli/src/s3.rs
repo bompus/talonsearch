@@ -351,11 +351,11 @@ fn read_page(
     elements(page, |path, text| {
         let name = match path {
             ["ListBucketResult", "IsTruncated"] if more.is_none() => {
-                more = Some(text == "true").filter(|more| *more || text == "false");
+                more = Some(text.to_owned());
                 return Ok(());
             }
             ["ListBucketResult", "NextContinuationToken"] if token.is_none() => {
-                token = Some(unescape(text)?).filter(|t| !t.is_empty());
+                token = Some(unescape(text)?);
                 return Ok(());
             }
             ["ListBucketResult", "IsTruncated" | "NextContinuationToken"] => {
@@ -381,9 +381,9 @@ fn read_page(
         }
         Ok(())
     })?;
-    match (more, token) {
-        (Some(false), None) => Ok(None),
-        (Some(true), Some(token)) => Ok(Some(token)),
+    match (more.as_deref(), token) {
+        (Some("false"), None) => Ok(None),
+        (Some("true"), Some(token)) if !token.is_empty() => Ok(Some(token)),
         _ => Err(bad("the answer does not say whether the listing is complete")),
     }
 }
@@ -721,6 +721,9 @@ mod tests {
             "<IsTruncated>true</IsTruncated><NextContinuationToken/>".into(),
             "<IsTruncated>false</IsTruncated><NextContinuationToken>a</NextContinuationToken>".into(),
             "<IsTruncated>true</IsTruncated><IsTruncated>false</IsTruncated>".into(),
+            "<IsTruncated>yes</IsTruncated><IsTruncated>false</IsTruncated>".into(),
+            "<IsTruncated>true</IsTruncated><NextContinuationToken/><NextContinuationToken>a</NextContinuationToken>".into(),
+            "<IsTruncated>false</IsTruncated><NextContinuationToken/>".into(),
             "<IsTruncated>false</IsTruncated></ListBucketResult><ListBucketResult>".into(),
             "<IsTruncated>false</IsTruncated><CommonPrefixes><Prefix>a&amp;b/c</Prefix></CommonPrefixes>".into(),
             "<IsTruncated>false</IsTruncated><!-- -->".into(),
