@@ -554,6 +554,22 @@ test.skipIf(process.platform === "win32")(
   },
 );
 
+test("a server on port 0 says which port it got", async () => {
+  const dir = project("port-zero", { http: "127.0.0.1:0", indexes: { a: {} } });
+  const p = spawn(BIN, ["serve"], { cwd: dir, stdio: ["ignore", "ignore", "pipe"] });
+  try {
+    const said = await new Promise<string>((done) => {
+      let log = "";
+      p.stderr.on("data", (c: Buffer) => /indexes=\d/.test((log += String(c))) && done(log));
+      p.once("exit", () => done(log));
+    });
+    const url = /http:\/\/127\.0\.0\.1:\d+/.exec(said)?.[0];
+    expect((await fetch(`${url}/health`)).status).toBe(200);
+  } finally {
+    p.kill();
+  }
+});
+
 test("a read-only server refuses flush, compact and persist with 403", async () => {
   const dir = project("read-only", { indexes: { a: {} } });
   fs.writeFileSync(path.join(dir, "a.jsonl"), '{"id":1,"title":"x"}\n');

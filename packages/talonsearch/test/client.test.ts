@@ -339,6 +339,28 @@ describe("talonsearch client transports + hybrid state.shm sync", () => {
         expect(await refusal(slip)).toContain("did you mean `limit`?");
       }
       expect((await post({ q: "family", filter, limit: 5 }))[0]).toBe(200);
+      const batch = async (body: object) => {
+        const to = `http://127.0.0.1:${httpPort}/indexes/articles/msearch`;
+        const r = await fetch(to, { method: "POST", body: JSON.stringify(body) });
+        return ((await r.json()) as { error?: string }).error;
+      };
+      const wrong = [
+        { q: "family", filter },
+        { q: "family", limt: 5 },
+      ];
+      for (const body of [wrong, { requests: wrong }]) {
+        expect(await batch(body)).toBe(
+          "msearch requests[1]: invalid search JSON: unknown field `limt`; did you mean `limit`?",
+        );
+      }
+      expect(await batch({ request: [] })).toContain("invalid msearch JSON");
+      // Names the wrong value, not the list of states, which is right.
+      const five = await batch([{ filter, limit: "five", q: "family" }]);
+      expect(five).toContain(
+        'msearch requests[0]: invalid search JSON: invalid type: string "five"',
+      );
+      const full = Array.from({ length: 127 }, () => ({ q: "family" }));
+      expect(await batch([...full, { limt: 5 }])).toContain("msearch requests[127]");
       const strange = await refusal({ q: "family", something_else: 5 });
       expect(strange).toContain("expected one of");
       expect(strange).toContain('"infix_terms"');

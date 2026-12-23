@@ -553,13 +553,29 @@ fn parse_search_json<T: serde::de::DeserializeOwned>(
     serde_json::from_value(v).map_err(|e| e.to_string())
 }
 
-fn rewrite_msearch(mapper: &DocMapper, v: &mut Value) -> Result<(), String> {
+fn msearch_items(v: &mut Value) -> impl Iterator<Item = (usize, &mut Value)> {
     let items = match v {
         Value::Object(o) => o.get_mut("requests").and_then(Value::as_array_mut),
         Value::Array(a) => Some(a),
         _ => None,
     };
-    for (i, item) in items.into_iter().flatten().enumerate() {
+    items.into_iter().flatten().enumerate()
+}
+
+/// Says what is wrong with the first request of a batch that cannot be read, as for a single one.
+fn wrong_msearch_request(body: &[u8], mapper: &DocMapper) -> Option<String> {
+    let mut v: Value = serde_json::from_slice(body).ok()?;
+    let mut items = msearch_items(&mut v).take(MAX_MSEARCH_BATCH);
+    items.find_map(|(i, item)| {
+        let read = mapper.rewrite_search(item).and_then(|()| {
+            FlatSearchBody::deserialize(&*item).map(drop).map_err(|e| e.to_string())
+        });
+        Some(format!("msearch requests[{i}]: {}", bad_search(&read.err()?)))
+    })
+}
+
+fn rewrite_msearch(mapper: &DocMapper, v: &mut Value) -> Result<(), String> {
+    for (i, item) in msearch_items(v) {
         mapper.rewrite_search(item).map_err(|e| format!("msearch requests[{i}]: {e}"))?;
     }
     Ok(())
@@ -572,15 +588,18 @@ fn spelling_hint(error: &str) -> Option<String> {
     Some(format!("unknown field `{bad}`; did you mean `{near}`?"))
 }
 
+fn bad_search(error: &str) -> String {
+    let what = spelling_hint(error).unwrap_or_else(|| {
+        format!(
+            "{error}. Expected {{\"q\":\"...\",\"limit\":20}} or {{\"query\":{{\"kind\":\"terms\"|\"phrase\"|\"prefix\"|\"infix\"|\"infix_terms\"|\"fuzzy\"|\"match_all\",...}}}}"
+        )
+    });
+    format!("invalid search JSON: {what}")
+}
+
 fn parse_http_search_body(body: &[u8], mapper: &DocMapper) -> Result<SearchRequest, String> {
-    let flat: FlatSearchBody = parse_search_json(body, mapper, |v| mapper.rewrite_search(v)).map_err(|e| {
-        let what = spelling_hint(&e).unwrap_or_else(|| {
-            format!(
-                "{e}. Expected {{\"q\":\"...\",\"limit\":20}} or {{\"query\":{{\"kind\":\"terms\"|\"phrase\"|\"prefix\"|\"infix\"|\"infix_terms\"|\"fuzzy\"|\"match_all\",...}}}}"
-            )
-        });
-        format!("invalid search JSON: {what}")
-    })?;
+    let flat: FlatSearchBody = parse_search_json(body, mapper, |v| mapper.rewrite_search(v))
+        .map_err(|e| bad_search(&e))?;
     flat.into_search_request()
 }
 
@@ -1051,6 +1070,17 @@ impl WorkerScratch {
             resp_buf: Vec::with_capacity(4352),
         }
     }
+
+    /// Gives back what one large request needed. Runs after every request, however it ended.
+    fn trim(&mut self) {
+        for (buf, usual) in
+            [(&mut self.body, 4096), (&mut self.json_buf, 4096), (&mut self.resp_buf, 4352)]
+        {
+            if buf.capacity() > 64 * 1024 {
+                *buf = Vec::with_capacity(usual);
+            }
+        }
+    }
 }
 
 /// Fixed-size worker pool + Unix `poll(2)` idle keep-alive multiplexer.
@@ -1130,7 +1160,9 @@ impl ServerRuntime {
             let mut scratch = WorkerScratch::new();
             while serve_one_http_request(&mut reader, &reg, &mut scratch, false)
                 == ServeOutcome::KeepHot
-            {}
+            {
+                scratch.trim();
+            }
         });
     }
 }
@@ -1230,6 +1262,7 @@ impl ServerRuntime {
                     eprintln!("talonsearchd: recovered from worker panic; closing connection");
                     ServeOutcome::Close
                 });
+                scratch.trim();
                 match outcome {
                     ServeOutcome::KeepHot => {}
                     ServeOutcome::ParkIdle => {
@@ -1740,15 +1773,6 @@ fn serve_one_http_request(
         if close_conn {
             return ServeOutcome::Close;
         }
-        if s.body.capacity() > 64 * 1024 {
-            s.body = Vec::with_capacity(4096);
-        }
-        if s.json_buf.capacity() > 64 * 1024 {
-            s.json_buf = Vec::with_capacity(4096);
-        }
-        if s.resp_buf.capacity() > 64 * 1024 {
-            s.resp_buf = Vec::with_capacity(4352);
-        }
         return ServeOutcome::KeepHot;
     }
 }
@@ -2128,13 +2152,12 @@ fn dispatch_http(
             }) {
                 Ok(m) => m,
                 Err(e) => {
-                    write_json_err(
-                        json_buf,
-                        "invalid_query",
-                        &format!(
+                    let why = wrong_msearch_request(body, mapper).unwrap_or_else(|| {
+                        format!(
                             "invalid msearch JSON: {e}. Expected {{\"requests\":[...]}} or a JSON array"
-                        ),
-                    );
+                        )
+                    });
+                    write_json_err(json_buf, "invalid_query", &why);
                     return refuse(reg);
                 }
             };
@@ -2642,7 +2665,10 @@ pub fn serve(opts: ServerOptions) -> std::io::Result<()> {
 
     // Nothing is served before every address is taken.
     let tcp = http_addr.as_deref().map(listen_tcp).transpose()?;
-    listeners_desc.extend(http_addr.map(|addr| format!("http://{addr}")));
+    // The address in use, which tells the port when port 0 left the choice to the system.
+    if let Some(listener) = &tcp {
+        listeners_desc.push(format!("http://{}", listener.local_addr()?));
+    }
     #[cfg(unix)]
     let unix = http_unix.as_deref().map(listen_unix).transpose()?;
     #[cfg(unix)]

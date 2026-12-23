@@ -39,6 +39,9 @@ All notable changes to TalonSearch are documented in this file.
 - `talonsearchd` and `talonsearch serve` name the address when it is already in use, and say what to do.
 - A server no longer takes a Unix socket path from another one that is still running. It stops and says so; before, new connections of the first server went to the second, with their writes. A socket left by a stopped server is still replaced. For this, a server keeps an empty file beside its socket, named like it with `.lock` at the end, which stays there.
 - On Windows, a server given a Unix socket path stops with an error. It used to say `READY` without listening there.
+- The server gives back the memory of a large request also when the connection ends with it. After 128 requests of 32 MiB, sent 32 at a time, it held 772 MiB for as long as it ran; now it holds 4.5 MiB a few seconds later.
+- `msearch` says which request of a batch cannot be read, and why, with the nearest name for a misspelled option.
+- With port 0, the start message of the server gives the port it got.
 - A read-only server answers `flush` and `compact` with 403 and `read_only`, like `persist`, instead of 500.
 - **Building an index takes up to an eighth of the memory, and 10 to 20% less time.** On 12 threads, 10,000,000 documents take at most 890 MiB instead of 7,180, and 10.0 s instead of 12.4; 1,000,000 take 740 MiB instead of 1,560, and 1.01 s instead of 1.18. Merging segments takes a third less memory. The index is the same, byte for byte.
 - `stats` gives `documents`, the number of documents that a search can find, on disk and in memory. `meta.doc_count` leaves out those in memory, so a new index looked empty.
