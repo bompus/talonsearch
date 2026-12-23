@@ -524,6 +524,11 @@ test.skipIf(process.platform === "win32")(
       expect(second.stdout).not.toContain("READY");
       expect(second.stderr).toContain(`${sock} is already in use: stop the program that listens`);
       expect(await names()).toContain('"a"');
+      // Also when the first one is stopped for a while and answers nobody.
+      first.kill("SIGSTOP");
+      expect(daemon(sock).stderr).toContain(`${sock} is already in use`);
+      first.kill("SIGCONT");
+      expect(await names()).toContain('"a"');
     } finally {
       await kill(first);
     }
@@ -534,6 +539,13 @@ test.skipIf(process.platform === "win32")(
     } finally {
       await kill(next);
     }
+
+    // Another kind of program, which knows nothing of the lock.
+    const other = net.createServer().listen(path.join(dir, "o.sock"));
+    await new Promise((done) => other.once("listening", done));
+    const beside = daemon(path.join(dir, "o.sock"));
+    other.close();
+    expect(beside.stderr).toContain("o.sock is already in use");
 
     const file = path.join(dir, "notes.txt");
     fs.writeFileSync(file, "kept");

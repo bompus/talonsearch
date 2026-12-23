@@ -2518,34 +2518,53 @@ fn listen_tcp(addr: &str) -> std::io::Result<TcpListener> {
     })
 }
 
-/// Listens at `path`. Replaces a socket that a stopped server has left there, and nothing else.
+/// Listens at `path`. Replaces a socket that a stopped server has left there, and nothing else. The
+/// path is this server's while it holds the lock on the file returned, which is never deleted: a
+/// connection alone does not tell, since macOS refuses it also when a server is only slow to accept.
 #[cfg(unix)]
-fn listen_unix(path: &Path) -> std::io::Result<UnixListener> {
-    let fail = |kind, why: &str| Err(std::io::Error::new(kind, format!("{}{why}", path.display())));
-    if let Ok(meta) = fs::symlink_metadata(path) {
-        if !meta.file_type().is_socket() {
-            return fail(ErrorKind::AlreadyExists, " is a file, not a socket: choose another path");
+fn listen_unix(path: &Path) -> std::io::Result<(UnixListener, fs::File)> {
+    let fail = |kind, why: &str| std::io::Error::new(kind, format!("{}{why}", path.display()));
+    let in_use = || {
+        fail(
+            ErrorKind::AddrInUse,
+            " is already in use: stop the program that listens there, or choose another path \
+             (`--http-unix` of talonsearchd, `http_unix` in the configuration file of talonsearch)",
+        )
+    };
+    let is_socket = match fs::symlink_metadata(path) {
+        Ok(meta) if !meta.file_type().is_socket() => {
+            let why = " is a file, not a socket: choose another path";
+            return Err(fail(ErrorKind::AlreadyExists, why));
         }
+        found => found.is_ok(),
+    };
+    let mut lock_path = path.as_os_str().to_owned();
+    lock_path.push(".lock");
+    let lock = fs::File::options()
+        .append(true)
+        .create(true)
+        .open(&lock_path)
+        .map_err(|e| fail(e.kind(), &format!(".lock cannot be opened: {e}")))?;
+    match lock.try_lock() {
+        Ok(()) => {}
+        Err(fs::TryLockError::WouldBlock) => return Err(in_use()),
+        Err(fs::TryLockError::Error(e)) => {
+            return Err(fail(e.kind(), &format!(".lock cannot be locked: {e}")));
+        }
+    }
+    if is_socket {
+        // Another kind of program may listen there.
         match UnixStream::connect(path) {
+            Ok(_) => return Err(in_use()),
             Err(e) if e.kind() == ErrorKind::ConnectionRefused => fs::remove_file(path)?,
             Err(e) if e.kind() == ErrorKind::NotFound => {}
             Err(e) => {
-                let why = format!(
-                    " may be in use ({e}): find out what listens there, or choose another path"
-                );
-                return fail(e.kind(), &why);
-            }
-            Ok(_) => {
-                return fail(
-                    ErrorKind::AddrInUse,
-                    " is already in use: stop the program that listens there, or choose another \
-                     path (`--http-unix` of talonsearchd, `http_unix` in the configuration file of \
-                     talonsearch)",
-                );
+                let why = " may be in use: find out what listens there, or choose another path";
+                return Err(fail(e.kind(), &format!("{why} ({e})")));
             }
         }
     }
-    UnixListener::bind(path)
+    Ok((UnixListener::bind(path)?, lock))
 }
 
 /// Opens every index under `data_dir` and serves HTTP until the listeners stop. Prints `READY` to
@@ -2616,9 +2635,10 @@ pub fn serve(opts: ServerOptions) -> std::io::Result<()> {
     }
 
     #[cfg(unix)]
-    if let Some(listener) = unix {
+    if let Some((listener, lock)) = unix {
         let rt_c = Arc::clone(&runtime);
         joins.push(thread::spawn(move || {
+            let _held = lock;
             for res in listener.incoming() {
                 match res {
                     Ok(stream) => rt_c.accept_stream(ConnStream::Unix(stream)),
