@@ -6,7 +6,7 @@ All notable changes to TalonSearch are documented in this file.
 
 ### Added
 
-- `talonsearch backup`, `list-backups` and `restore`: save indexes to a directory while they are being served, without copying files it has already, and put one back after checking every file.
+- `talonsearch backup`, `list-backups` and `restore`: save indexes to a directory while they are being served, without copying files it has already, and put one back after checking every file. `--keep` deletes old backups, but none of an index that has no documents, such as one that began again on an empty disk.
 - Index settings `fields`, `stored`, `id_type` and `unknown_fields`: map your own field names, keep and return extra fields, and use UUIDs or other text IDs. Searches, filters and results use your names in every client. Existing indexes need no rebuild.
 - `update` changes only the fields you send, and `sync` makes an index match its source, over HTTP (`PATCH`, `PUT` and `/sync` routes) and in process, in TypeScript, Python, PHP and Go.
 - `talonsearch.json` and the `talonsearch` command (`init`, `check`, `import`, `sync`, `serve`, `search`). `serve` fills indexes from PostgreSQL, MySQL or MariaDB, follows their changes or re-runs a query on a timer, and serves HTTP from one process.

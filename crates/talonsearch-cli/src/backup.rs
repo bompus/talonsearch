@@ -73,9 +73,33 @@ impl Backup {
     }
 }
 
-/// A directory with backups. May be on another disk or a network mount.
+/// Where backups are. A key names a file in it, such as `files/3f/3f9a...`.
 pub(crate) struct Store {
-    root: PathBuf,
+    place: Place,
+}
+
+enum Place {
+    /// May be on another disk or a network mount.
+    Dir(PathBuf),
+}
+
+/// Of a key in a directory, or of the directory itself when the key is empty.
+fn path_of(root: &Path, key: &str) -> PathBuf {
+    let mut path = root.to_path_buf();
+    path.extend(Path::new(key));
+    path
+}
+
+fn file_key(sha256: &str) -> String {
+    format!("files/{}/{sha256}", &sha256[..2])
+}
+
+fn lists_key(index: &str) -> String {
+    format!("indexes/{index}")
+}
+
+fn list_key(index: &str, at: &str) -> String {
+    format!("indexes/{index}/{at}.json")
 }
 
 impl Store {
@@ -85,23 +109,30 @@ impl Store {
                 "`{scheme}://` is not supported yet; back up to a directory and copy that"
             )));
         }
-        Ok(Self { root: PathBuf::from(at) })
+        Ok(Self { place: Place::Dir(PathBuf::from(at)) })
+    }
+
+    /// How messages name a key, or the store itself when the key is empty.
+    fn shown(&self, key: &str) -> String {
+        let Place::Dir(root) = &self.place;
+        path_of(root, key).display().to_string()
     }
 
     /// Keeps other backups, and so any deleting, out of the store. Makes an empty or missing
     /// directory a store, and refuses one with other files, as backups delete what they do not need.
     fn lock_for_backup(&self, data_dir: &Path) -> io::Result<File> {
+        let Place::Dir(root) = &self.place;
         // Before anything is created.
-        let root = std::path::absolute(&self.root)?;
-        self.refuse_inside(data_dir, root.ancestors().find_map(|dir| dir.canonicalize().ok()))?;
-        make_dir(&self.root)?;
+        let whole = std::path::absolute(root)?;
+        refuse_inside(data_dir, root, whole.ancestors().find_map(|dir| dir.canonicalize().ok()))?;
+        make_dir(root)?;
         // Now that `..` can be followed.
-        self.refuse_inside(data_dir, Some(root.canonicalize()?))?;
-        let mark = self.root.join(MARK);
-        if !mark.exists() && !names_in(&self.root)?.is_empty() {
+        refuse_inside(data_dir, root, Some(whole.canonicalize()?))?;
+        let mark = root.join(MARK);
+        if !mark.exists() && !names_in(root)?.is_empty() {
             return Err(fail(format!(
                 "{} has other files in it; give a new or an empty directory",
-                self.root.display()
+                root.display()
             )));
         }
         let file = private().read(true).create(true).open(mark)?;
@@ -109,37 +140,32 @@ impl Store {
         Ok(file)
     }
 
-    fn refuse_inside(&self, data_dir: &Path, dir: Option<PathBuf>) -> io::Result<()> {
-        if dir.is_some_and(|dir| data_dir.canonicalize().is_ok_and(|d| dir.starts_with(d))) {
-            return Err(fail(format!(
-                "{} is inside `data_dir`; back up to another directory",
-                self.root.display()
-            )));
-        }
-        Ok(())
-    }
-
     /// Keeps files from being deleted while they are read. A store without the file has none that
     /// deletes, such as a copy on a read-only disk.
     fn lock_for_restore(&self) -> io::Result<Option<File>> {
-        let Ok(file) = File::open(self.root.join(MARK)) else {
+        let Place::Dir(root) = &self.place;
+        let Ok(file) = File::open(root.join(MARK)) else {
             return Ok(None);
         };
         lock(&file, true, "a backup to this directory is running")?;
         Ok(Some(file))
     }
 
-    fn file(&self, sha256: &str) -> PathBuf {
-        self.root.join("files").join(&sha256[..2]).join(sha256)
+    /// The names right under a key, or none when nothing is there.
+    fn names(&self, key: &str) -> io::Result<Vec<String>> {
+        let Place::Dir(root) = &self.place;
+        names_in(&path_of(root, key))
     }
 
-    fn dir_of(&self, index: &str) -> PathBuf {
-        self.root.join("indexes").join(index)
+    fn open(&self, key: &str) -> io::Result<File> {
+        let Place::Dir(root) = &self.place;
+        File::open(path_of(root, key))
     }
 
     /// Writes a new file that `keep` can give its name, and returns its hash.
     fn write_new(&self, from: &mut dyn Read) -> io::Result<String> {
-        let new = self.root.join("new");
+        let Place::Dir(root) = &self.place;
+        let new = root.join("new");
         match fs::remove_file(&new) {
             Err(e) if e.kind() != ErrorKind::NotFound => return Err(e),
             _ => {}
@@ -150,15 +176,37 @@ impl Store {
         Ok(hash)
     }
 
-    /// Gives the new file its name. A power loss can undo that until its directory is synced.
-    fn keep(&self, name: &Path) -> io::Result<()> {
-        make_dir(name.parent().unwrap_or(&self.root))?;
-        fs::rename(self.root.join("new"), name)
+    /// Gives the new file its key. A power loss can undo that until its directory is synced.
+    fn keep(&self, key: &str) -> io::Result<()> {
+        let Place::Dir(root) = &self.place;
+        let path = path_of(root, key);
+        make_dir(path.parent().unwrap_or(root))?;
+        fs::rename(root.join("new"), path)
+    }
+
+    /// Writes the list of a backup, all of whose files are there, so that a power loss cannot leave
+    /// it without one of them.
+    fn put_list(&self, list: &List) -> io::Result<()> {
+        let Place::Dir(root) = &self.place;
+        let backup = &list.backup;
+        let files = root.join("files");
+        // Also those of files that an earlier backup stored, as it may have been stopped before this.
+        let mut dirs: HashSet<PathBuf> =
+            backup.files.values().map(|f| files.join(&f.sha256[..2])).collect();
+        dirs.insert(files);
+        dirs.insert(root.clone());
+        dirs.iter().try_for_each(|d| sync_dir(d))?;
+        self.write_new(&mut serde_json::to_vec(list).map_err(io::Error::other)?.as_slice())?;
+        self.keep(&list_key(&backup.index, &backup.at))?;
+        sync_dir(&path_of(root, &lists_key(&backup.index)))?;
+        sync_dir(&root.join("indexes"))?;
+        sync_dir(root)
     }
 
     /// Whether the store has the file, whole. Reads it when that has not been done for a while.
     fn has(&self, sha256: &str, size: u64) -> io::Result<bool> {
-        let path = self.file(sha256);
+        let Place::Dir(root) = &self.place;
+        let path = path_of(root, &file_key(sha256));
         let Ok(m) = fs::metadata(&path) else {
             return Ok(false);
         };
@@ -180,7 +228,7 @@ impl Store {
     /// When the backups of `index` were taken, oldest first.
     fn times(&self, index: &str) -> io::Result<Vec<String>> {
         let mut times = Vec::new();
-        for name in names_in(&self.dir_of(index))? {
+        for name in self.names(&lists_key(index))? {
             if let Some(at) = name.strip_suffix(".json").filter(|at| is_time_name(at)) {
                 times.push(at.to_owned());
             }
@@ -189,15 +237,13 @@ impl Store {
         Ok(times)
     }
 
-    fn list(&self, index: &str, at: &str) -> PathBuf {
-        self.dir_of(index).join(format!("{at}.json"))
-    }
-
     fn read(&self, index: &str, at: &str) -> io::Result<Backup> {
-        let path = self.list(index, at);
-        let bad = |e: String| fail(format!("{} is not a usable backup: {e}", path.display()));
+        let key = list_key(index, at);
+        let bad = |e: String| fail(format!("{} is not a usable backup: {e}", self.shown(&key)));
+        let mut raw = Vec::new();
+        self.open(&key)?.read_to_end(&mut raw)?;
         let raw: serde_json::Value =
-            serde_json::from_slice(&fs::read(&path)?).map_err(|e| bad(e.to_string()))?;
+            serde_json::from_slice(&raw).map_err(|e| bad(e.to_string()))?;
         if raw["format"].as_u64().is_some_and(|f| f > u64::from(FORMAT)) {
             return Err(bad("it was made by a later version of talonsearch".to_owned()));
         }
@@ -245,14 +291,15 @@ impl Store {
 
     /// Or a wrong path, or a disk that is not mounted, would look like a store without backups.
     fn refuse_unreadable(&self) -> io::Result<()> {
-        fs::read_dir(&self.root)
+        let Place::Dir(root) = &self.place;
+        fs::read_dir(root)
             .map(drop)
-            .map_err(|e| fail(format!("cannot read {}: {e}", self.root.display())))
+            .map_err(|e| fail(format!("cannot read {}: {e}", root.display())))
     }
 
     pub(crate) fn indexes(&self) -> io::Result<Vec<String>> {
         self.refuse_unreadable()?;
-        let mut names = names_in(&self.root.join("indexes"))?;
+        let mut names = self.names("indexes")?;
         names.retain(|n| talonsearchd::is_valid_index_name(n));
         names.sort_unstable();
         Ok(names)
@@ -262,6 +309,7 @@ impl Store {
     /// index has. Returns how many backups went. Nothing goes when any list cannot be read, since
     /// it may be the one that needs a file.
     fn prune(&self, index: &str, keep: usize) -> io::Result<usize> {
+        let Place::Dir(root) = &self.place;
         let mut old = self.times(index)?;
         old.truncate(old.len().saturating_sub(keep));
         if old.is_empty() {
@@ -277,11 +325,11 @@ impl Store {
             }
         }
         for at in &old {
-            fs::remove_file(self.list(index, at))?;
+            fs::remove_file(path_of(root, &list_key(index, at)))?;
         }
         // Before the files go, or a power loss could bring back a list without them.
-        sync_dir(&self.dir_of(index))?;
-        let files = self.root.join("files");
+        sync_dir(&path_of(root, &lists_key(index)))?;
+        let files = root.join("files");
         for start in names_in(&files)? {
             for name in names_in(&files.join(&start))? {
                 if is_hash(&name) && name.starts_with(&start) && !used.contains(&name) {
@@ -291,6 +339,16 @@ impl Store {
         }
         Ok(old.len())
     }
+}
+
+fn refuse_inside(data_dir: &Path, root: &Path, dir: Option<PathBuf>) -> io::Result<()> {
+    if dir.is_some_and(|dir| data_dir.canonicalize().is_ok_and(|d| dir.starts_with(d))) {
+        return Err(fail(format!(
+            "{} is inside `data_dir`; back up to another directory",
+            root.display()
+        )));
+    }
+    Ok(())
 }
 
 /// The names in a directory, or none when there is no such directory.
@@ -489,6 +547,8 @@ pub(crate) fn take(
     }
     drop(known);
     let (backup, stored) = taken?;
+    // An index that was lost and began again would push out every backup that has its documents.
+    let keep = keep.filter(|_| backup.documents > 0);
     let deleted = keep.map_or(Ok(0), |n| store.prune(&idx.name, n)).map_err(|e| {
         fail(format!("saved the backup {}, but could not delete old ones: {e}", backup.at))
     })?;
@@ -541,7 +601,7 @@ fn copy_to_store(
                     )));
                 }
                 if is_new && !store.has(&hash, size)? {
-                    store.keep(&store.file(&hash))?;
+                    store.keep(&file_key(&hash))?;
                     stored += size;
                 }
                 hash
@@ -560,21 +620,8 @@ fn copy_to_store(
         version: format!("{} ({})", talonsearch_core::VERSION, talonsearch_core::GIT_SHA),
         files,
     };
-    // Also those of files that an earlier backup stored, as it may have been stopped before this.
-    let mut dirs: HashSet<PathBuf> = backup
-        .files
-        .values()
-        .filter_map(|f| Some(store.file(&f.sha256).parent()?.to_path_buf()))
-        .collect();
-    dirs.insert(store.root.join("files"));
-    dirs.insert(store.root.clone());
-    dirs.iter().try_for_each(|d| sync_dir(d))?;
     let list = List { format: FORMAT, sha256: backup.sha256()?, backup };
-    store.write_new(&mut serde_json::to_vec(&list).map_err(io::Error::other)?.as_slice())?;
-    store.keep(&store.list(&idx.name, &list.backup.at))?;
-    sync_dir(&store.dir_of(&idx.name))?;
-    sync_dir(&store.root.join("indexes"))?;
-    sync_dir(&store.root)?;
+    store.put_list(&list)?;
     // Only saves time.
     let _ = known.save(&seen);
     Ok((list.backup, stored))
@@ -593,7 +640,7 @@ pub(crate) fn restore(
     let _store = store.lock_for_restore()?;
     let mut times = store.times(&idx.name)?;
     let Some(first) = times.first().cloned() else {
-        return Err(fail(format!("no backup of `{}` in {}", idx.name, store.root.display())));
+        return Err(fail(format!("no backup of `{}` in {}", idx.name, store.shown(""))));
     };
     if let Some(at) = at {
         let wanted = parse_time(at).ok_or_else(|| {
@@ -667,7 +714,8 @@ fn fill(next: &Path, store: &Store, backup: &Backup, idx: &IndexConfig) -> io::R
             fs::create_dir(parent)?;
             dirs.insert(parent.to_path_buf());
         }
-        let mut from = File::open(store.file(&file.sha256))
+        let mut from = store
+            .open(&file_key(&file.sha256))
             .map_err(|e| fail(format!("the backup lacks {name}: {e}")))?;
         let mut out = File::create_new(&to)?;
         if copy_hashed(&mut from, &mut out)? != file.sha256 || out.metadata()?.len() != file.size {

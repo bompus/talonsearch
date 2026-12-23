@@ -218,6 +218,32 @@ describe("backup and restore", () => {
     expect([total(dir, "three"), total(dir, "one")]).toEqual([201, 0]);
   }, 60_000);
 
+  test("deletes no backup of an index that has no documents", () => {
+    const dir = project("backup-empty", config);
+    fs.writeFileSync(path.join(dir, "a.jsonl"), rows(1, 5, "good"));
+    fs.writeFileSync(path.join(dir, "none.jsonl"), "");
+    expect(run(dir, ["import", "notes", "a.jsonl"]).code).toBe(0);
+    expect(run(dir, ["backup", "saved", "notes"]).code).toBe(0);
+    // As on a server that lost its disk and has started again.
+    fs.rmSync(path.join(dir, "data"), { recursive: true });
+    const none = ["import", "notes", "none.jsonl", "--replace", "--allow-empty"];
+    expect(run(dir, none).code).toBe(0);
+    const before = storedFiles(dir);
+    const empty = run(dir, ["backup", "saved", "notes", "--keep", "1"]);
+    expect(empty.json.backups[0]).toMatchObject({ documents: 0, deleted_backups: 0 });
+    expect([empty.code, empty.err]).toEqual([
+      0,
+      expect.stringContaining("`notes` has no documents, so --keep deleted none of its backups"),
+    ]);
+    expect(storedFiles(dir)).toEqual(expect.arrayContaining(before));
+    const list = run(dir, ["list-backups", "saved"]).json.backups;
+    expect(list.map((b: { documents: number }) => b.documents)).toEqual([4, 0]);
+    expect(run(dir, ["restore", "notes", "saved", "--force", "--at", list[0].at]).code).toBe(0);
+    expect(total(dir, "good")).toBe(4);
+    const full = run(dir, ["backup", "saved", "notes", "--keep", "1"]);
+    expect([full.json.backups[0].deleted_backups, full.err]).toEqual([2, ""]);
+  }, 60_000);
+
   test("says what is wrong", () => {
     const dir = project("backup-errors", config);
     fs.mkdirSync(path.join(dir, "saved"));

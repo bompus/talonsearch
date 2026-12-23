@@ -476,10 +476,18 @@ fn cmd_backup(args: &Args, cfg: &Config, words: &[String]) -> io::Result<()> {
     }
     for idx in list {
         match backup::take(cfg, idx, &store, args.keep) {
-            Ok(t) => out.push(json!({
-                "index": idx.name, "at": t.backup.at, "documents": t.backup.documents,
-                "bytes": t.backup.bytes(), "new_bytes": t.stored, "deleted_backups": t.deleted,
-            })),
+            Ok(t) => {
+                if args.keep.is_some() && t.backup.documents == 0 {
+                    eprintln!(
+                        "talonsearch: `{}` has no documents, so --keep deleted none of its backups",
+                        idx.name
+                    );
+                }
+                out.push(json!({
+                    "index": idx.name, "at": t.backup.at, "documents": t.backup.documents,
+                    "bytes": t.backup.bytes(), "new_bytes": t.stored, "deleted_backups": t.deleted,
+                }));
+            }
             // The others are still worth saving.
             Err(e) => failed.push(at(idx, &e).to_string()),
         }
