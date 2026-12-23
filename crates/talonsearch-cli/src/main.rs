@@ -7,6 +7,7 @@ mod config;
 mod csv;
 mod db;
 mod init;
+mod s3;
 
 use crate::config::{fail, Config, IndexConfig, Mode};
 use crate::db::{Database, LiveIndex};
@@ -504,8 +505,13 @@ fn cmd_list_backups(words: &[String]) -> io::Result<()> {
     let [from, names @ ..] = words else {
         return Err(fail("usage: talonsearch list-backups <dir> [index...]"));
     };
-    let store = backup::Store::new(from)?;
-    let names = if names.is_empty() { store.indexes()? } else { names.to_vec() };
+    let store = backup::Store::to_list(from)?;
+    let names = if names.is_empty() {
+        store.indexes()?
+    } else {
+        store.refuse_unreadable()?;
+        names.to_vec()
+    };
     let mut out = Vec::new();
     for name in &names {
         for b in store.backups(name)? {

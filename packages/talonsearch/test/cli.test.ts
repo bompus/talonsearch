@@ -8,6 +8,7 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { TalonHttpClient } from "../src/http.ts";
+import type { Settings } from "./fake-s3.ts";
 
 const REPO_ROOT = path.resolve(import.meta.dir, "../../..");
 const exe = process.platform === "win32" ? ".exe" : "";
@@ -417,6 +418,144 @@ describe("backup and restore", () => {
     expect(run(dir, ["restore", "notes", "saved", "--force"]).code).toBe(0);
     expect(total(dir, "good")).toBe(299);
   }, 60_000);
+});
+
+describe("a store in a bucket", () => {
+  const place = "a b+é&'(1)/%2F~";
+  const settings: Settings = {
+    id: "TESTID0000000EXAMPLE",
+    secret: "Hush/Hush+0123456789",
+    token: "Token+/0123456789==",
+    region: "here-1",
+    bucket: "my.bucket",
+    objects: {},
+    page: 2,
+    ahead: 0,
+  };
+  let dir = "";
+  let server: ChildProcess;
+  let endpoint = "";
+
+  /** Changes the service and returns what has been requested since the last time. */
+  const set = async (change: Partial<Settings>): Promise<string[]> => {
+    const r = await fetch(`${endpoint}/set`, { method: "POST", body: JSON.stringify(change) });
+    return JSON.parse(await r.text());
+  };
+  const list = (words: string[] = [], env = {}, at = `s3://my.bucket/${place}?region=here-1`) => {
+    const r = run(dir, ["list-backups", at, ...words], {
+      AWS_ACCESS_KEY_ID: settings.id,
+      AWS_SECRET_ACCESS_KEY: settings.secret,
+      AWS_SESSION_TOKEN: settings.token!,
+      AWS_ENDPOINT_URL: endpoint,
+      AWS_ENDPOINT_URL_S3: "",
+      AWS_CA_BUNDLE: "",
+      ...env,
+    });
+    const said = r.err + JSON.stringify(r.json);
+    // Not in the assertion, which would print them.
+    const leaks = [/TESTID/, /Hush/, /Token\+/, /[0-9a-f]{64}/].filter((secret) =>
+      secret.test(said),
+    );
+    expect(leaks.length).toBe(0);
+    return r;
+  };
+
+  beforeAll(async () => {
+    dir = project("bucket", { data_dir: "data", indexes: { notes: {}, "-Other_1": {} } });
+    fs.writeFileSync(path.join(dir, "a.jsonl"), '{"id":1,"title":"word"}');
+    for (const name of ["notes", "-Other_1"]) {
+      expect(run(dir, ["import", "--", name, "a.jsonl"]).code).toBe(0);
+    }
+    for (let i = 0; i < 3; i++) {
+      expect(run(dir, ["backup", "saved"]).code).toBe(0);
+    }
+    fs.writeFileSync(path.join(dir, "saved/indexes/notes/2020-01-01T00-00-00Z.json"), "{}");
+    const saved = path.join(dir, "saved");
+    for (const e of fs.readdirSync(saved, { recursive: true, withFileTypes: true })) {
+      if (e.isFile()) {
+        const file = path.join(e.parentPath, e.name);
+        const key = `${place}/${path.relative(saved, file).replaceAll("\\", "/")}`;
+        settings.objects[key] = fs.readFileSync(file).toString("base64");
+      }
+    }
+    // What other tools leave, and a store beside this one.
+    for (const key of ["indexes/", "indexes/notes/", "indexes/notes/<&>.json", "indexes/a.txt"]) {
+      settings.objects[`${place}/${key}`] = "";
+    }
+    settings.objects[`${place}2/indexes/wrong/2020-01-01T00-00-00Z.json`] = "";
+    server = spawn(process.execPath, [
+      path.join(import.meta.dir, "fake-s3.ts"),
+      JSON.stringify(settings),
+    ]);
+    const port = await new Promise((done) => server.stdout!.once("data", (d) => done(String(d))));
+    endpoint = `http://127.0.0.1:${String(port).trim()}`;
+  }, 30_000);
+  afterAll(() => {
+    server.kill();
+  });
+
+  test("lists what the same store in a directory lists, page by page", async () => {
+    const same = (words: string[]): void => {
+      const [bucket, local] = [list(words), run(dir, ["list-backups", "saved", ...words])];
+      const text = JSON.stringify(local.json).replaceAll("saved/", `s3://my.bucket/${place}/`);
+      expect([bucket.code, bucket.err, JSON.stringify(bucket.json)]).toEqual([0, "", text]);
+    };
+    same([]);
+    const seen = await set({});
+    expect(seen.filter((url) => url.includes("continuation-token")).length).toBeGreaterThan(3);
+    expect(seen.filter((url) => url.includes("/files/"))).toEqual([]);
+    same(["notes"]);
+    same(["--", "-Other_1", "none"]);
+    expect(list([], { AWS_REGION: "here-1" }, `s3://my.bucket/${place}/`).json.backups.length).toBe(
+      7,
+    );
+    // As if one had been deleted after it was listed.
+    await set({ change: { from: "notes/2020-01-01", to: "notes/2020-01-02" } });
+    expect(list(["notes"]).json.backups.length).toBe(3);
+    await set({ change: null });
+  });
+
+  test("says what is wrong, and never a key", async () => {
+    const refused = (why: string, env = {}, at?: string): void => {
+      const r = list([], env, at);
+      expect([r.code, r.err]).toEqual([1, expect.stringContaining(why)]);
+    };
+    refused("403 SignatureDoesNotMatch", { AWS_SECRET_ACCESS_KEY: "Hush/other" });
+    refused("403 InvalidAccessKeyId", { AWS_ACCESS_KEY_ID: "TESTID1" });
+    refused("another `region`", {}, "s3://my.bucket");
+    refused("404 NoSuchBucket", {}, "s3://other?region=here-1");
+    refused("nothing is there", {}, "s3://my.bucket/other?region=here-1");
+    refused("AWS_SECRET_ACCESS_KEY is not set", { AWS_SECRET_ACCESS_KEY: "" });
+    refused("AWS_SESSION_TOKEN has a line break", { AWS_SESSION_TOKEN: "Token+\n" });
+    refused("AWS_ENDPOINT_URL must give https://", { AWS_ENDPOINT_URL: "127.0.0.1:1" });
+    const tls = { AWS_ENDPOINT_URL: "https://127.0.0.1:1" };
+    refused("cannot use AWS_CA_BUNDLE: a.jsonl: no PEM", { ...tls, AWS_CA_BUNDLE: "a.jsonl" });
+    refused("cannot use AWS_CA_BUNDLE: gone.pem: ", { ...tls, AWS_CA_BUNDLE: "gone.pem" });
+    refused("127.0.0.1:1: ", tls);
+
+    await set({ ahead: 3600 });
+    refused("403 RequestTimeTooSkewed; the clock here says 20");
+    await set({ ahead: 0, change: { from: "</IsTruncated>", to: "" } });
+    refused("is not the XML of an S3 service");
+    // The last token counts, and it leads to the first page.
+    const first = "<NextContinuationToken>+/=&amp;0</NextContinuationToken></ListBucketResult>";
+    await set({ change: { from: "</ListBucketResult>", to: first } });
+    refused("does not advance");
+    // Only a plain code is repeated.
+    for (const code of [settings.id, settings.token!, "a".repeat(65), "&#27;[2J"]) {
+      await set({ change: { from: "NoSuchBucket", to: code } });
+      refused(`${endpoint.slice(7)} answered 404\n`, {}, "s3://other?region=here-1");
+    }
+    await set({ change: null });
+
+    for (const args of [
+      ["backup", "s3://my.bucket"],
+      ["restore", "notes", "s3://my.bucket"],
+    ]) {
+      expect(run(dir, args).err).toContain("`s3://` is not supported yet");
+    }
+    expect(run(dir, ["list-backups", "gs://b"]).err).toContain("`gs://` is not supported yet");
+  });
 });
 
 describe("talonsearch command", () => {

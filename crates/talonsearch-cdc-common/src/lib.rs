@@ -387,7 +387,7 @@ pub fn parse_pem_certificates(pem_text: &str) -> io::Result<Vec<CertificateDer<'
     if certs.is_empty() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            "no PEM CERTIFICATE blocks found in --sslrootcert file",
+            "no PEM CERTIFICATE blocks found in the file with root certificates",
         ));
     }
     Ok(certs)

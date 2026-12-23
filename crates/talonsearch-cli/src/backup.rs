@@ -14,6 +14,7 @@
 
 use crate::config::{changed_settings, fail, lock, refuse_foreign, Config, IndexConfig};
 use crate::db::forget_position;
+use crate::s3::Bucket;
 use ring::digest::{Context, SHA256};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
@@ -81,6 +82,8 @@ pub(crate) struct Store {
 enum Place {
     /// May be on another disk or a network mount.
     Dir(PathBuf),
+    /// Only for listing.
+    Bucket(Box<Bucket>),
 }
 
 /// Of a key in a directory, or of the directory itself when the key is empty.
@@ -102,26 +105,45 @@ fn list_key(index: &str, at: &str) -> String {
     format!("indexes/{index}/{at}.json")
 }
 
+fn not_yet(scheme: &str) -> io::Error {
+    fail(format!("`{scheme}://` is not supported yet; back up to a directory and copy that"))
+}
+
 impl Store {
     pub(crate) fn new(at: &str) -> io::Result<Self> {
         if let Some((scheme, _)) = at.split_once("://") {
-            return Err(fail(format!(
-                "`{scheme}://` is not supported yet; back up to a directory and copy that"
-            )));
+            return Err(not_yet(scheme));
         }
         Ok(Self { place: Place::Dir(PathBuf::from(at)) })
     }
 
+    /// Also takes a bucket.
+    pub(crate) fn to_list(at: &str) -> io::Result<Self> {
+        if at.starts_with("s3://") {
+            return Ok(Self { place: Place::Bucket(Box::new(Bucket::new(at)?)) });
+        }
+        Self::new(at)
+    }
+
+    fn dir(&self) -> io::Result<&Path> {
+        match &self.place {
+            Place::Dir(root) => Ok(root),
+            Place::Bucket(_) => Err(not_yet("s3")),
+        }
+    }
+
     /// How messages name a key, or the store itself when the key is empty.
     fn shown(&self, key: &str) -> String {
-        let Place::Dir(root) = &self.place;
-        path_of(root, key).display().to_string()
+        match &self.place {
+            Place::Dir(root) => path_of(root, key).display().to_string(),
+            Place::Bucket(bucket) => bucket.shown(key),
+        }
     }
 
     /// Keeps other backups, and so any deleting, out of the store. Makes an empty or missing
     /// directory a store, and refuses one with other files, as backups delete what they do not need.
     fn lock_for_backup(&self, data_dir: &Path) -> io::Result<File> {
-        let Place::Dir(root) = &self.place;
+        let root = self.dir()?;
         // Before anything is created.
         let whole = std::path::absolute(root)?;
         refuse_inside(data_dir, root, whole.ancestors().find_map(|dir| dir.canonicalize().ok()))?;
@@ -143,7 +165,7 @@ impl Store {
     /// Keeps files from being deleted while they are read. A store without the file has none that
     /// deletes, such as a copy on a read-only disk.
     fn lock_for_restore(&self) -> io::Result<Option<File>> {
-        let Place::Dir(root) = &self.place;
+        let root = self.dir()?;
         let Ok(file) = File::open(root.join(MARK)) else {
             return Ok(None);
         };
@@ -153,18 +175,19 @@ impl Store {
 
     /// The names right under a key, or none when nothing is there.
     fn names(&self, key: &str) -> io::Result<Vec<String>> {
-        let Place::Dir(root) = &self.place;
-        names_in(&path_of(root, key))
+        match &self.place {
+            Place::Dir(root) => names_in(&path_of(root, key)),
+            Place::Bucket(bucket) => bucket.names(key),
+        }
     }
 
     fn open(&self, key: &str) -> io::Result<File> {
-        let Place::Dir(root) = &self.place;
-        File::open(path_of(root, key))
+        File::open(path_of(self.dir()?, key))
     }
 
     /// Writes a new file that `keep` can give its name, and returns its hash.
     fn write_new(&self, from: &mut dyn Read) -> io::Result<String> {
-        let Place::Dir(root) = &self.place;
+        let root = self.dir()?;
         let new = root.join("new");
         match fs::remove_file(&new) {
             Err(e) if e.kind() != ErrorKind::NotFound => return Err(e),
@@ -178,7 +201,7 @@ impl Store {
 
     /// Gives the new file its key. A power loss can undo that until its directory is synced.
     fn keep(&self, key: &str) -> io::Result<()> {
-        let Place::Dir(root) = &self.place;
+        let root = self.dir()?;
         let path = path_of(root, key);
         make_dir(path.parent().unwrap_or(root))?;
         fs::rename(root.join("new"), path)
@@ -187,14 +210,14 @@ impl Store {
     /// Writes the list of a backup, all of whose files are there, so that a power loss cannot leave
     /// it without one of them.
     fn put_list(&self, list: &List) -> io::Result<()> {
-        let Place::Dir(root) = &self.place;
+        let root = self.dir()?;
         let backup = &list.backup;
         let files = root.join("files");
         // Also those of files that an earlier backup stored, as it may have been stopped before this.
         let mut dirs: HashSet<PathBuf> =
             backup.files.values().map(|f| files.join(&f.sha256[..2])).collect();
         dirs.insert(files);
-        dirs.insert(root.clone());
+        dirs.insert(root.to_path_buf());
         dirs.iter().try_for_each(|d| sync_dir(d))?;
         self.write_new(&mut serde_json::to_vec(list).map_err(io::Error::other)?.as_slice())?;
         self.keep(&list_key(&backup.index, &backup.at))?;
@@ -205,7 +228,7 @@ impl Store {
 
     /// Whether the store has the file, whole. Reads it when that has not been done for a while.
     fn has(&self, sha256: &str, size: u64) -> io::Result<bool> {
-        let Place::Dir(root) = &self.place;
+        let root = self.dir()?;
         let path = path_of(root, &file_key(sha256));
         let Ok(m) = fs::metadata(&path) else {
             return Ok(false);
@@ -240,8 +263,10 @@ impl Store {
     fn read(&self, index: &str, at: &str) -> io::Result<Backup> {
         let key = list_key(index, at);
         let bad = |e: String| fail(format!("{} is not a usable backup: {e}", self.shown(&key)));
-        let mut raw = Vec::new();
-        self.open(&key)?.read_to_end(&mut raw)?;
+        let raw = match &self.place {
+            Place::Dir(root) => fs::read(path_of(root, &key))?,
+            Place::Bucket(bucket) => bucket.get(&key)?,
+        };
         let raw: serde_json::Value =
             serde_json::from_slice(&raw).map_err(|e| bad(e.to_string()))?;
         if raw["format"].as_u64().is_some_and(|f| f > u64::from(FORMAT)) {
@@ -273,7 +298,6 @@ impl Store {
         &self,
         index: &str,
     ) -> io::Result<Vec<Result<Backup, (String, io::Error)>>> {
-        self.refuse_unreadable()?;
         if !talonsearchd::is_valid_index_name(index) {
             return Err(fail(format!("{index:?} is not the name of an index")));
         }
@@ -290,11 +314,16 @@ impl Store {
     }
 
     /// Or a wrong path, or a disk that is not mounted, would look like a store without backups.
-    fn refuse_unreadable(&self) -> io::Result<()> {
-        let Place::Dir(root) = &self.place;
-        fs::read_dir(root)
-            .map(drop)
-            .map_err(|e| fail(format!("cannot read {}: {e}", root.display())))
+    pub(crate) fn refuse_unreadable(&self) -> io::Result<()> {
+        match &self.place {
+            Place::Dir(root) => fs::read_dir(root)
+                .map(drop)
+                .map_err(|e| fail(format!("cannot read {}: {e}", root.display()))),
+            Place::Bucket(bucket) if bucket.names("")?.is_empty() => {
+                Err(fail(format!("cannot read {}: nothing is there", bucket.shown(""))))
+            }
+            Place::Bucket(_) => Ok(()),
+        }
     }
 
     pub(crate) fn indexes(&self) -> io::Result<Vec<String>> {
@@ -309,7 +338,7 @@ impl Store {
     /// files that no backup of any index has. Returns how many backups went. Nothing goes when any
     /// list cannot be read, since it may be the one that needs a file.
     fn prune(&self, index: &str, keep: usize) -> io::Result<usize> {
-        let Place::Dir(root) = &self.place;
+        let root = self.dir()?;
         let times = self.times(index)?;
         if times.len() <= keep {
             return Ok(0);
@@ -385,10 +414,14 @@ fn copy_hashed(from: &mut dyn Read, to: &mut dyn Write) -> io::Result<String> {
         hash.update(&buf[..n]);
         to.write_all(&buf[..n])?;
     }
-    Ok(hash.finish().as_ref().iter().fold(String::with_capacity(64), |mut s, b| {
+    Ok(hex(hash.finish().as_ref()))
+}
+
+pub(crate) fn hex(bytes: &[u8]) -> String {
+    bytes.iter().fold(String::with_capacity(bytes.len() * 2), |mut s, b| {
         let _ = write!(s, "{b:02x}");
         s
-    }))
+    })
 }
 
 /// For a file that only this user can read, as an index may hold anything.
@@ -458,7 +491,7 @@ fn seen_as(name: &str, path: &Path) -> io::Result<Option<String>> {
 }
 
 /// `2026-12-22T17-00-00Z`: sorts by time, and works as a file name everywhere.
-fn time_name(at: SystemTime) -> String {
+pub(crate) fn time_name(at: SystemTime) -> String {
     let secs = at.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
     let (days, s) = (secs / 86_400, secs % 86_400);
     // Days to a date, counting years from March so that a leap day comes last.
