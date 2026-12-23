@@ -3262,6 +3262,60 @@ impl MmapSegment {
         }
     }
 
+    /// The documents in the order of their IDs, for a segment that does not store that order.
+    fn sorted_perm(&self) -> &[u32] {
+        self.ext_id_perm.get_or_init(|| {
+            let mut p: Vec<u32> = (0..self.meta.doc_count).collect();
+            p.sort_unstable_by_key(|&internal| self.external_id(internal));
+            p
+        })
+    }
+
+    /// Finds many IDs at once. `ids` ascend, each with a number of the caller's; `found` gets that
+    /// number and the document. Reads this segment's IDs in order when that takes fewer steps than
+    /// a search for each.
+    pub fn find_sorted(&self, ids: &[(u64, u32)], mut found: impl FnMut(u32, u32)) {
+        let n = self.meta.doc_count as usize;
+        if n == 0 {
+            return;
+        }
+        let from = ids.partition_point(|&(id, _)| id < self.min_ext_id);
+        let to = ids.partition_point(|&(id, _)| id <= self.max_ext_id);
+        let ids = &ids[from..to];
+        if self.docids_mode == DOCID_MODE_CONSECUTIVE || ids.len() < n / 16 {
+            for &(id, caller) in ids {
+                if let Some(internal) = self.find_internal_id_by_ext_id(id) {
+                    found(caller, internal);
+                }
+            }
+            return;
+        }
+        let perm = (!self.docids_monotonic && self.docids_perm_offset.is_none())
+            .then(|| self.sorted_perm());
+        let at = |rank: usize| {
+            let internal = match perm {
+                Some(p) => p[rank],
+                None if self.docids_monotonic => rank as u32,
+                None => self.mmap_ext_id_perm_at(rank),
+            };
+            (self.external_id(internal), internal)
+        };
+        let mut rank = 0;
+        let (mut here, mut internal) = at(0);
+        for &(id, caller) in ids {
+            while here < id {
+                rank += 1;
+                if rank == n {
+                    return;
+                }
+                (here, internal) = at(rank);
+            }
+            if here == id {
+                found(caller, internal);
+            }
+        }
+    }
+
     /// Resolves an external `u64` ID to its L1 internal doc ordinal in O(1) when consecutive or
     /// O(log N) via direct binary search (monotonic) / lazy 4 B/doc sorted permutation (clustered).
     pub fn find_internal_id_by_ext_id(&self, ext_id: u64) -> Option<u32> {
@@ -3303,11 +3357,7 @@ impl MmapSegment {
             }
             return None;
         }
-        let perm = self.ext_id_perm.get_or_init(|| {
-            let mut p: Vec<u32> = (0..self.meta.doc_count).collect();
-            p.sort_unstable_by_key(|&internal| self.external_id(internal));
-            p
-        });
+        let perm = self.sorted_perm();
         perm.binary_search_by_key(&ext_id, |&internal| self.external_id(internal))
             .ok()
             .map(|idx| perm[idx])

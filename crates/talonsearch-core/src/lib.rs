@@ -89,6 +89,7 @@ use crate::segment::{
 use crate::shm::{ShmReader, ShmWriter};
 use arc_swap::ArcSwap;
 use parking_lot::Mutex;
+use rayon::prelude::*;
 use roaring::RoaringBitmap;
 use rustc_hash::FxHashSet;
 use serde::{Deserialize, Serialize};
@@ -1238,8 +1239,19 @@ impl EngineCore {
         let drop_empty_only = cur.segments.len() == 1 && cur.segments[0].meta.doc_count == 0;
         let mut next = NextSegments::with_capacity(cur.segments.len() + 1);
 
-        for ((entry, seg), existing_ts) in
-            cur.manifest_segments.iter().zip(&cur.segments).zip(&cur.tombstones)
+        let ids = crate::ingest::sorted_ids(docs);
+        let replaced: Vec<Vec<u32>> = cur
+            .segments
+            .par_iter()
+            .map(|seg| {
+                let mut held = Vec::new();
+                seg.find_sorted(&ids, |_, internal| held.push(internal));
+                held
+            })
+            .collect();
+
+        for (((entry, seg), existing_ts), replaced) in
+            cur.manifest_segments.iter().zip(&cur.segments).zip(&cur.tombstones).zip(&replaced)
         {
             if drop_empty_only {
                 next.retire(self, entry);
@@ -1256,12 +1268,8 @@ impl EngineCore {
                 RoaringBitmap::new()
             };
             if ranges_overlap {
-                for d in docs {
-                    if let Some(internal) = seg.find_internal_id_by_ext_id(d.id) {
-                        if bm.insert(internal) {
-                            changed = true;
-                        }
-                    }
+                for &internal in replaced {
+                    changed |= bm.insert(internal);
                 }
             }
             let (ts_next, tf_name) = if !ranges_overlap {

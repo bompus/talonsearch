@@ -89,6 +89,13 @@ pub struct UpdateReport {
     pub missing: Vec<usize>,
 }
 
+/// The IDs of `docs` in ascending order, each with its place in `docs`.
+pub(crate) fn sorted_ids(docs: &[DocInput]) -> Vec<(u64, u32)> {
+    let mut ids: Vec<(u64, u32)> = docs.iter().zip(0..).map(|(d, place)| (d.id, place)).collect();
+    ids.par_sort_unstable();
+    ids
+}
+
 impl EngineCore {
     /// Two different string IDs can share a 64-bit hash. Refuse the write rather than replace the
     /// other document.
@@ -109,15 +116,34 @@ impl EngineCore {
             }
         }
         let snap = self.snap.load();
-        let check = |d: &DocInput| match Self::get_doc_in_snap(&snap, d.id) {
-            Some(cur) if cur.key != d.key => Err(key_clash(&cur.key, &d.key)),
+        let same = |key: Option<String>, d: &DocInput| match key {
+            Some(key) if key != d.key => Err(key_clash(&key, &d.key)),
             _ => Ok(()),
         };
-        if docs.len() >= 256 {
-            docs.par_iter().try_for_each(check)
-        } else {
-            docs.iter().try_for_each(check)
+        if docs.len() < 256 {
+            return docs
+                .iter()
+                .try_for_each(|d| same(Self::get_doc_in_snap(&snap, d.id).map(|cur| cur.key), d));
         }
+        if !snap.l0.is_empty() {
+            docs.par_iter().try_for_each(|d| same(snap.l0.get_doc(d.id).map(|cur| cur.key), d))?;
+        }
+        let ids = sorted_ids(docs);
+        snap.segments.par_iter().zip(&snap.tombstones).try_for_each(|(seg, dead)| {
+            let mut held = Vec::new();
+            seg.find_sorted(&ids, |place, internal| {
+                if !dead.contains(internal) {
+                    held.push((internal, place));
+                }
+            });
+            // In the order of the stored blocks, so that each is unpacked once.
+            held.sort_unstable();
+            held.par_chunks(1024).try_for_each(|part| {
+                part.iter().try_for_each(|&(internal, place)| {
+                    same(seg.key_by_internal_id(internal), &docs[place as usize])
+                })
+            })
+        })
     }
 
     /// Writes documents, replacing any with the same ID. Small batches go through the WAL; large
@@ -571,7 +597,8 @@ impl EngineCore {
             let mut docs: Vec<DocInput> = Vec::new();
             let mut parsed = Ok(());
             let (mut count, mut bytes) = (0usize, 0usize);
-            while !done && count < IMPORT_BATCH_DOCS && bytes < IMPORT_BATCH_BYTES {
+            // A line can hold many documents.
+            while !done && count.max(docs.len()) < IMPORT_BATCH_DOCS && bytes < IMPORT_BATCH_BYTES {
                 lines.clear();
                 while count < IMPORT_BATCH_DOCS
                     && bytes < IMPORT_BATCH_BYTES

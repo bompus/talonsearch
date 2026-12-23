@@ -175,6 +175,34 @@ fn string_ids_belong_to_their_hits_wherever_documents_are() {
 }
 
 #[test]
+fn a_large_batch_replaces_every_older_copy_wherever_it_is() {
+    for id_type in ["integer", "string"] {
+        // IDs in a row, with gaps, and (as strings, by their hash) in no order.
+        for step in [1u64, 3] {
+            let dir = TempDir::new(&format!("replace_{id_type}_{step}"));
+            let schema = serde_json::from_value(json!({ "id_type": id_type })).unwrap();
+            let eng = TalonEngine::open_or_create(&dir.0, schema).unwrap();
+            let rows = |ids: std::ops::Range<u64>, word: &str| -> Value {
+                let id =
+                    |i: u64| if id_type == "string" { json!(format!("d{i}")) } else { json!(i) };
+                ids.map(|i| json!({"id": id(i * step), "title": word})).collect()
+            };
+            upsert(&eng, &rows(0..5_000, "old")).unwrap();
+            upsert(&eng, &rows(5_000..10_000, "old")).unwrap();
+            upsert(&eng, &rows(10_000..10_300, "old")).unwrap();
+            // Most of one segment, a few of the other, and one of those in memory.
+            upsert(&eng, &rows(600..5_020, "new")).unwrap();
+            upsert(&eng, &rows(10_299..14_400, "new")).unwrap();
+            let total = |q: &str| {
+                let r = search(&eng, json!({"q": q, "need_exact_total": true, "limit": 1}));
+                r.unwrap()["total_hits"].as_u64().unwrap()
+            };
+            assert_eq!((total("old"), total("new")), (5_879, 8_521), "{id_type} {step}");
+        }
+    }
+}
+
+#[test]
 fn update_changes_only_the_fields_sent() {
     let dir = TempDir::new("update");
     let eng = TalonEngine::open_or_create(&dir.0, products()).unwrap();
