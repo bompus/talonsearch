@@ -319,8 +319,9 @@ impl Store {
             Place::Dir(root) => fs::read_dir(root)
                 .map(drop)
                 .map_err(|e| fail(format!("cannot read {}: {e}", root.display()))),
-            Place::Bucket(bucket) if bucket.names("")?.is_empty() => {
-                Err(fail(format!("cannot read {}: nothing is there", bucket.shown(""))))
+            // Not everything under the path, which may be the whole of a shared bucket.
+            Place::Bucket(bucket) if bucket.names("indexes")?.is_empty() => {
+                Err(fail(format!("cannot read {}: no backups are there", bucket.shown(""))))
             }
             Place::Bucket(_) => Ok(()),
         }

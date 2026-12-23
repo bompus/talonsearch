@@ -449,6 +449,8 @@ describe("a store in a bucket", () => {
       AWS_ENDPOINT_URL: endpoint,
       AWS_ENDPOINT_URL_S3: "",
       AWS_CA_BUNDLE: "",
+      AWS_REGION: "",
+      AWS_DEFAULT_REGION: "",
       ...env,
     });
     const said = r.err + JSON.stringify(r.json);
@@ -524,7 +526,7 @@ describe("a store in a bucket", () => {
     refused("403 InvalidAccessKeyId", { AWS_ACCESS_KEY_ID: "TESTID1" });
     refused("another `region`", {}, "s3://my.bucket");
     refused("404 NoSuchBucket", {}, "s3://other?region=here-1");
-    refused("nothing is there", {}, "s3://my.bucket/other?region=here-1");
+    refused("no backups are there", {}, "s3://my.bucket/other?region=here-1");
     refused("AWS_SECRET_ACCESS_KEY is not set", { AWS_SECRET_ACCESS_KEY: "" });
     refused("AWS_SESSION_TOKEN has a line break", { AWS_SESSION_TOKEN: "Token+\n" });
     refused("AWS_ENDPOINT_URL must give https://", { AWS_ENDPOINT_URL: "127.0.0.1:1" });

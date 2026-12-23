@@ -94,9 +94,10 @@ function refusal(
 
 function listing(set: Settings, query: URLSearchParams): string {
   const prefix = query.get("prefix") ?? "";
+  const delimiter = query.get("delimiter");
   const found = new Set<string>();
   for (const key of Object.keys(set.objects).filter((k) => k.startsWith(prefix))) {
-    const end = key.indexOf(query.get("delimiter") ?? "/", prefix.length);
+    const end = delimiter ? key.indexOf(delimiter, prefix.length) : -1;
     found.add(end < 0 ? key : key.slice(0, end + 1));
   }
   // A token with characters that must be escaped in XML and in a query.
@@ -129,7 +130,11 @@ if (import.meta.main) {
     const url = new URL(req.url ?? "", "http://localhost");
     const key = decodeURIComponent(url.pathname.split("/").slice(2).join("/"));
     const object = set.objects[key];
-    const no = refusal(set, req, body) ?? (key && object === undefined ? [404, "NoSuchKey"] : null);
+    const isList = url.searchParams.get("list-type") === "2";
+    const missing = key ? object === undefined : !isList;
+    const no =
+      refusal(set, req, body) ??
+      (missing ? [key ? 404 : 400, key ? "NoSuchKey" : "InvalidArgument"] : null);
     if (no) {
       const [status, code, more = ""] = no;
       return [status, `<Error><Code>${code}</Code><Message>No: ${code}</Message>${more}</Error>`];

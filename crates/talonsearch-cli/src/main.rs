@@ -47,7 +47,8 @@ COMMANDS:
   backup <dir> [index...]    Save the indexes to a directory, also while they are being served.
                              Files it has already are not copied again
   list-backups <dir> [index...]
-                             List the backups in a directory
+                             List the backups in a directory, or in a copy of one in an S3 bucket:
+                             s3://bucket/path?endpoint=https://host&region=name
   restore <index> <dir>      Put the newest backup in place, after checking every file
 
 OPTIONS:
@@ -503,7 +504,7 @@ fn cmd_backup(args: &Args, cfg: &Config, words: &[String]) -> io::Result<()> {
 
 fn cmd_list_backups(words: &[String]) -> io::Result<()> {
     let [from, names @ ..] = words else {
-        return Err(fail("usage: talonsearch list-backups <dir> [index...]"));
+        return Err(fail("usage: talonsearch list-backups <dir or s3://bucket/path> [index...]"));
     };
     let store = backup::Store::to_list(from)?;
     let names = if names.is_empty() {

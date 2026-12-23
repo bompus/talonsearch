@@ -65,8 +65,9 @@ impl Bucket {
         if !name.starts_with(|c: char| c.is_ascii_alphanumeric()) || !is_plain(name) {
             return Err(fail("the address must start with s3:// and the name of a bucket"));
         }
+        let has_path = !path.is_empty();
         let mut path = path.strip_suffix('/').unwrap_or(path).to_owned();
-        if !path.is_empty() {
+        if has_path {
             if path.split('/').any(|p| matches!(p, "" | "." | ".."))
                 || path.contains(char::is_control)
             {
@@ -366,7 +367,7 @@ fn read_page(
 }
 
 /// Calls `found` with the path and the raw text of each element that has no others in it. Knows only
-/// the XML that S3 services send: comments, CDATA and document types are errors.
+/// the XML that S3 services send: comments, CDATA, document types and names with a prefix are errors.
 fn elements(xml: &[u8], mut found: impl FnMut(&[&str], &str) -> io::Result<()>) -> io::Result<()> {
     let broken = || bad("the answer is not the XML of an S3 service");
     let mut rest = std::str::from_utf8(xml).map_err(|_| broken())?;
@@ -393,7 +394,7 @@ fn elements(xml: &[u8], mut found: impl FnMut(&[&str], &str) -> io::Result<()>) 
         } else {
             let whole = tag.strip_suffix('/');
             let name = whole.unwrap_or(tag).split_ascii_whitespace().next().unwrap_or_default();
-            let valid = |b: u8| b.is_ascii_alphanumeric() || b":-._".contains(&b);
+            let valid = |b: u8| b.is_ascii_alphanumeric() || b"-._".contains(&b);
             if done || path.len() == 16 || name.is_empty() || !name.bytes().all(valid) {
                 return Err(broken());
             }
@@ -636,6 +637,7 @@ mod tests {
             ("s3://hush:hush/hush@bucket/path", "a user or a key in it"),
             ("s3://hush@bucket", "a user or a key in it"),
             ("s3://b/a//c", "empty parts"),
+            ("s3://b//", "empty parts"),
             ("s3://b/a/../c", "`..`"),
             ("s3://b/a\nc", "control"),
             ("s3://b?hush", "only `endpoint` and `region`"),
@@ -701,6 +703,7 @@ mod tests {
             "<IsTruncated>false</IsTruncated><a></b>".into(),
             "<IsTruncated>false</IsTruncated><a>".into(),
             format!("<IsTruncated>false</IsTruncated>{}{}", "<a>".repeat(16), "</a>".repeat(16)),
+            "<IsTruncated>false</IsTruncated><s:Contents><s:Key>a</s:Key></s:Contents>".into(),
             key("c/x"),
             key("a&amp;b/c/d"),
             key("a&amp;b/&file;"),
