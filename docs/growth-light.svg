@@ -19,42 +19,42 @@
   <text x="92.0" y="396" text-anchor="middle" font-size="10.5" fill="#59636e">200K</text>
   <text x="167.3" y="396" text-anchor="middle" font-size="10.5" fill="#59636e">1M</text>
   <text x="275.0" y="396" text-anchor="middle" font-size="10.5" fill="#59636e">10M</text>
-  <polyline points="92.0,231.2 167.3,206.2 275.0,169.8" fill="none" stroke="#0969da" stroke-opacity="0.5" stroke-width="1.6" stroke-linejoin="round"/>
-  <path d="M278 169.8L288 169.8" stroke="#59636e" stroke-opacity="0.6" fill="none"/>
-  <text x="292" y="173.8" font-size="11.5" font-weight="400" fill="#1f2328">1,053 ms  PostgreSQL 19 Core</text>
-  <polyline points="92.0,230.1 167.3,207.8 275.0,171.9" fill="none" stroke="#0969da" stroke-opacity="0.5" stroke-width="1.6" stroke-linejoin="round"/>
-  <path d="M278 171.9L288 184.8" stroke="#59636e" stroke-opacity="0.6" fill="none"/>
-  <text x="292" y="188.8" font-size="11.5" font-weight="400" fill="#1f2328">918.03 ms  PGroonga</text>
+  <polyline points="92.0,230.0 167.3,206.1 275.0,169.3" fill="none" stroke="#0969da" stroke-opacity="0.5" stroke-width="1.6" stroke-linejoin="round"/>
+  <path d="M278 169.3L288 169.3" stroke="#59636e" stroke-opacity="0.6" fill="none"/>
+  <text x="292" y="173.3" font-size="11.5" font-weight="400" fill="#1f2328">1,091 ms  PostgreSQL 19 Core</text>
+  <polyline points="92.0,229.3 167.3,208.8 275.0,174.9" fill="none" stroke="#0969da" stroke-opacity="0.5" stroke-width="1.6" stroke-linejoin="round"/>
+  <path d="M278 174.9L288 184.3" stroke="#59636e" stroke-opacity="0.6" fill="none"/>
+  <text x="292" y="188.3" font-size="11.5" font-weight="400" fill="#1f2328">747.25 ms  PGroonga</text>
   <polyline points="92.0,247.7 167.3,223.4 275.0,187.9" fill="none" stroke="#0969da" stroke-opacity="0.5" stroke-width="1.6" stroke-linejoin="round"/>
-  <path d="M278 187.9L288 199.8" stroke="#59636e" stroke-opacity="0.6" fill="none"/>
-  <text x="292" y="203.8" font-size="11.5" font-weight="400" fill="#1f2328">315.79 ms  SQLite FTS5</text>
+  <path d="M278 187.9L288 199.3" stroke="#59636e" stroke-opacity="0.6" fill="none"/>
+  <text x="292" y="203.3" font-size="11.5" font-weight="400" fill="#1f2328">315.15 ms  SQLite FTS5</text>
   <polyline points="92.0,251.2 167.3,230.0 275.0,197.6" fill="none" stroke="#0969da" stroke-opacity="0.5" stroke-width="1.6" stroke-linejoin="round"/>
-  <path d="M278 197.6L288 214.8" stroke="#59636e" stroke-opacity="0.6" fill="none"/>
-  <text x="292" y="218.8" font-size="11.5" font-weight="400" fill="#1f2328">165.40 ms  Typesense</text>
-  <polyline points="92.0,267.9 167.3,245.2 275.0,209.3" fill="none" stroke="#0969da" stroke-opacity="0.5" stroke-width="1.6" stroke-linejoin="round"/>
-  <path d="M278 209.3L288 229.8" stroke="#59636e" stroke-opacity="0.6" fill="none"/>
-  <text x="292" y="233.8" font-size="11.5" font-weight="400" fill="#1f2328">75.69 ms  Sphinx Search</text>
-  <polyline points="92.0,279.2 167.3,261.7 275.0,235.7" fill="none" stroke="#0969da" stroke-opacity="0.5" stroke-width="1.6" stroke-linejoin="round"/>
-  <path d="M278 235.7L288 244.8" stroke="#59636e" stroke-opacity="0.6" fill="none"/>
-  <text x="292" y="248.8" font-size="11.5" font-weight="400" fill="#1f2328">13.03 ms  ParadeDB pg_search</text>
-  <polyline points="92.0,281.0 167.3,265.6 275.0,237.8" fill="none" stroke="#0969da" stroke-opacity="0.5" stroke-width="1.6" stroke-linejoin="round"/>
-  <path d="M278 237.8L288 259.8" stroke="#59636e" stroke-opacity="0.6" fill="none"/>
-  <text x="292" y="263.8" font-size="11.5" font-weight="400" fill="#1f2328">11.33 ms  Meilisearch</text>
-  <polyline points="92.0,286.7 167.3,277.8 275.0,249.6" fill="none" stroke="#0969da" stroke-opacity="0.5" stroke-width="1.6" stroke-linejoin="round"/>
-  <path d="M278 249.6L288 274.8" stroke="#59636e" stroke-opacity="0.6" fill="none"/>
-  <text x="292" y="278.8" font-size="11.5" font-weight="400" fill="#1f2328">5.16 ms  Manticore Search RT</text>
-  <polyline points="92.0,257.0 167.3,257.4 275.0,256.4" fill="none" stroke="#0969da" stroke-opacity="0.5" stroke-width="1.6" stroke-linejoin="round"/>
-  <path d="M278 256.4L288 289.8" stroke="#59636e" stroke-opacity="0.6" fill="none"/>
-  <text x="292" y="293.8" font-size="11.5" font-weight="400" fill="#1f2328">3.29 ms  Elasticsearch</text>
-  <polyline points="92.0,274.3 167.3,268.9 275.0,268.8" fill="none" stroke="#0969da" stroke-opacity="0.5" stroke-width="1.6" stroke-linejoin="round"/>
-  <path d="M278 268.8L288 304.8" stroke="#59636e" stroke-opacity="0.6" fill="none"/>
-  <text x="292" y="308.8" font-size="11.5" font-weight="400" fill="#1f2328">1.45 ms  Apache Solr</text>
-  <polyline points="92.0,299.3 167.3,292.8 275.0,268.9" fill="none" stroke="#0969da" stroke-opacity="0.5" stroke-width="1.6" stroke-linejoin="round"/>
-  <path d="M278 268.9L288 319.8" stroke="#59636e" stroke-opacity="0.6" fill="none"/>
-  <text x="292" y="323.8" font-size="11.5" font-weight="400" fill="#1f2328">1.43 ms  TigerData pg_textsearch</text>
-  <polyline points="92.0,345.9 167.3,329.0 275.0,315.7" fill="none" stroke="#1a7f37" stroke-opacity="1" stroke-width="3" stroke-linejoin="round"/>
-  <path d="M278 315.7L288 334.8" stroke="#59636e" stroke-opacity="0.6" fill="none"/>
-  <text x="292" y="338.8" font-size="11.5" font-weight="700" fill="#1a7f37">0.063 ms  TalonSearch</text>
+  <path d="M278 197.6L288 214.3" stroke="#59636e" stroke-opacity="0.6" fill="none"/>
+  <text x="292" y="218.3" font-size="11.5" font-weight="400" fill="#1f2328">165.40 ms  Typesense</text>
+  <polyline points="92.0,268.0 167.3,244.6 275.0,209.3" fill="none" stroke="#0969da" stroke-opacity="0.5" stroke-width="1.6" stroke-linejoin="round"/>
+  <path d="M278 209.3L288 229.3" stroke="#59636e" stroke-opacity="0.6" fill="none"/>
+  <text x="292" y="233.3" font-size="11.5" font-weight="400" fill="#1f2328">75.70 ms  Sphinx Search</text>
+  <polyline points="92.0,279.6 167.3,261.8 275.0,234.5" fill="none" stroke="#0969da" stroke-opacity="0.5" stroke-width="1.6" stroke-linejoin="round"/>
+  <path d="M278 234.5L288 244.3" stroke="#59636e" stroke-opacity="0.6" fill="none"/>
+  <text x="292" y="248.3" font-size="11.5" font-weight="400" fill="#1f2328">14.19 ms  ParadeDB pg_search</text>
+  <polyline points="92.0,282.7 167.3,267.3 275.0,237.8" fill="none" stroke="#0969da" stroke-opacity="0.5" stroke-width="1.6" stroke-linejoin="round"/>
+  <path d="M278 237.8L288 259.3" stroke="#59636e" stroke-opacity="0.6" fill="none"/>
+  <text x="292" y="263.3" font-size="11.5" font-weight="400" fill="#1f2328">11.39 ms  Meilisearch</text>
+  <polyline points="92.0,295.2 167.3,281.9 275.0,253.1" fill="none" stroke="#0969da" stroke-opacity="0.5" stroke-width="1.6" stroke-linejoin="round"/>
+  <path d="M278 253.1L288 274.3" stroke="#59636e" stroke-opacity="0.6" fill="none"/>
+  <text x="292" y="278.3" font-size="11.5" font-weight="400" fill="#1f2328">4.09 ms  Manticore Search RT</text>
+  <polyline points="92.0,256.3 167.3,256.7 275.0,255.7" fill="none" stroke="#0969da" stroke-opacity="0.5" stroke-width="1.6" stroke-linejoin="round"/>
+  <path d="M278 255.7L288 289.3" stroke="#59636e" stroke-opacity="0.6" fill="none"/>
+  <text x="292" y="293.3" font-size="11.5" font-weight="400" fill="#1f2328">3.45 ms  Elasticsearch</text>
+  <polyline points="92.0,271.5 167.3,271.4 275.0,266.5" fill="none" stroke="#0969da" stroke-opacity="0.5" stroke-width="1.6" stroke-linejoin="round"/>
+  <path d="M278 266.5L288 304.3" stroke="#59636e" stroke-opacity="0.6" fill="none"/>
+  <text x="292" y="308.3" font-size="11.5" font-weight="400" fill="#1f2328">1.68 ms  Apache Solr</text>
+  <polyline points="92.0,299.9 167.3,293.4 275.0,268.8" fill="none" stroke="#0969da" stroke-opacity="0.5" stroke-width="1.6" stroke-linejoin="round"/>
+  <path d="M278 268.8L288 319.3" stroke="#59636e" stroke-opacity="0.6" fill="none"/>
+  <text x="292" y="323.3" font-size="11.5" font-weight="400" fill="#1f2328">1.44 ms  TigerData pg_textsearch</text>
+  <polyline points="92.0,346.0 167.3,325.8 275.0,315.1" fill="none" stroke="#1a7f37" stroke-opacity="1" stroke-width="3" stroke-linejoin="round"/>
+  <path d="M278 315.1L288 334.3" stroke="#59636e" stroke-opacity="0.6" fill="none"/>
+  <text x="292" y="338.3" font-size="11.5" font-weight="700" fill="#1a7f37">0.066 ms  TalonSearch</text>
   <rect x="489" y="72" width="455" height="340" rx="10" fill="#f6f8fa" stroke="#d0d7de"/>
   <text x="505" y="98" font-size="15" font-weight="700" fill="#1f2328">Server memory ↓</text>
   <text x="505" y="116" font-size="11.5" fill="#59636e">after nine kinds of search, on settings for a 32 GB server</text>
@@ -68,40 +68,40 @@
   <text x="748.0" y="396" text-anchor="middle" font-size="10.5" fill="#59636e">10M</text>
   <polyline points="565.0,182.0 640.3,181.9 748.0,180.8" fill="none" stroke="#0969da" stroke-opacity="0.5" stroke-width="1.6" stroke-linejoin="round"/>
   <path d="M751 180.8L761 180.8" stroke="#59636e" stroke-opacity="0.6" fill="none"/>
-  <text x="765" y="184.8" font-size="11.5" font-weight="400" fill="#1f2328">17.72 GiB  Elasticsearch</text>
+  <text x="765" y="184.8" font-size="11.5" font-weight="400" fill="#1f2328">17.76 GiB  Elasticsearch</text>
   <polyline points="565.0,199.8 640.3,199.7 748.0,199.5" fill="none" stroke="#0969da" stroke-opacity="0.5" stroke-width="1.6" stroke-linejoin="round"/>
   <path d="M751 199.5L761 199.5" stroke="#59636e" stroke-opacity="0.6" fill="none"/>
-  <text x="765" y="203.5" font-size="11.5" font-weight="400" fill="#1f2328">8.70 GiB  Apache Solr</text>
+  <text x="765" y="203.5" font-size="11.5" font-weight="400" fill="#1f2328">8.71 GiB  Apache Solr</text>
   <polyline points="565.0,276.4 640.3,244.5 748.0,201.0" fill="none" stroke="#0969da" stroke-opacity="0.5" stroke-width="1.6" stroke-linejoin="round"/>
   <path d="M751 201.0L761 214.5" stroke="#59636e" stroke-opacity="0.6" fill="none"/>
   <text x="765" y="218.5" font-size="11.5" font-weight="400" fill="#1f2328">8.24 GiB  PostgreSQL 19 Core</text>
-  <polyline points="565.0,280.2 640.3,259.3 748.0,207.4" fill="none" stroke="#0969da" stroke-opacity="0.5" stroke-width="1.6" stroke-linejoin="round"/>
-  <path d="M751 207.4L761 229.5" stroke="#59636e" stroke-opacity="0.6" fill="none"/>
-  <text x="765" y="233.5" font-size="11.5" font-weight="400" fill="#1f2328">6.44 GiB  PGroonga</text>
+  <polyline points="565.0,280.1 640.3,259.2 748.0,207.5" fill="none" stroke="#0969da" stroke-opacity="0.5" stroke-width="1.6" stroke-linejoin="round"/>
+  <path d="M751 207.5L761 229.5" stroke="#59636e" stroke-opacity="0.6" fill="none"/>
+  <text x="765" y="233.5" font-size="11.5" font-weight="400" fill="#1f2328">6.42 GiB  PGroonga</text>
   <polyline points="565.0,260.0 640.3,243.4 748.0,211.3" fill="none" stroke="#0969da" stroke-opacity="0.5" stroke-width="1.6" stroke-linejoin="round"/>
   <path d="M751 211.3L761 244.5" stroke="#59636e" stroke-opacity="0.6" fill="none"/>
   <text x="765" y="248.5" font-size="11.5" font-weight="400" fill="#1f2328">5.56 GiB  Typesense</text>
-  <polyline points="565.0,286.7 640.3,264.3 748.0,212.7" fill="none" stroke="#0969da" stroke-opacity="0.5" stroke-width="1.6" stroke-linejoin="round"/>
-  <path d="M751 212.7L761 259.5" stroke="#59636e" stroke-opacity="0.6" fill="none"/>
-  <text x="765" y="263.5" font-size="11.5" font-weight="400" fill="#1f2328">5.28 GiB  Sphinx Search</text>
+  <polyline points="565.0,286.5 640.3,264.7 748.0,212.3" fill="none" stroke="#0969da" stroke-opacity="0.5" stroke-width="1.6" stroke-linejoin="round"/>
+  <path d="M751 212.3L761 259.5" stroke="#59636e" stroke-opacity="0.6" fill="none"/>
+  <text x="765" y="263.5" font-size="11.5" font-weight="400" fill="#1f2328">5.35 GiB  Sphinx Search</text>
   <polyline points="565.0,279.7 640.3,249.6 748.0,217.3" fill="none" stroke="#0969da" stroke-opacity="0.5" stroke-width="1.6" stroke-linejoin="round"/>
   <path d="M751 217.3L761 274.5" stroke="#59636e" stroke-opacity="0.6" fill="none"/>
   <text x="765" y="278.5" font-size="11.5" font-weight="400" fill="#1f2328">4.42 GiB  TigerData pg_textsearch</text>
-  <polyline points="565.0,279.4 640.3,266.4 748.0,223.1" fill="none" stroke="#0969da" stroke-opacity="0.5" stroke-width="1.6" stroke-linejoin="round"/>
-  <path d="M751 223.1L761 289.5" stroke="#59636e" stroke-opacity="0.6" fill="none"/>
-  <text x="765" y="293.5" font-size="11.5" font-weight="400" fill="#1f2328">3.55 GiB  ParadeDB pg_search</text>
-  <polyline points="565.0,308.1 640.3,295.6 748.0,250.8" fill="none" stroke="#0969da" stroke-opacity="0.5" stroke-width="1.6" stroke-linejoin="round"/>
-  <path d="M751 250.8L761 304.5" stroke="#59636e" stroke-opacity="0.6" fill="none"/>
+  <polyline points="565.0,279.3 640.3,266.4 748.0,223.2" fill="none" stroke="#0969da" stroke-opacity="0.5" stroke-width="1.6" stroke-linejoin="round"/>
+  <path d="M751 223.2L761 289.5" stroke="#59636e" stroke-opacity="0.6" fill="none"/>
+  <text x="765" y="293.5" font-size="11.5" font-weight="400" fill="#1f2328">3.54 GiB  ParadeDB pg_search</text>
+  <polyline points="565.0,308.2 640.3,295.7 748.0,250.7" fill="none" stroke="#0969da" stroke-opacity="0.5" stroke-width="1.6" stroke-linejoin="round"/>
+  <path d="M751 250.7L761 304.5" stroke="#59636e" stroke-opacity="0.6" fill="none"/>
   <text x="765" y="308.5" font-size="11.5" font-weight="400" fill="#1f2328">1.24 GiB  Manticore Search RT</text>
-  <polyline points="565.0,310.0 640.3,271.1 748.0,254.3" fill="none" stroke="#0969da" stroke-opacity="0.5" stroke-width="1.6" stroke-linejoin="round"/>
+  <polyline points="565.0,309.7 640.3,271.2 748.0,254.3" fill="none" stroke="#0969da" stroke-opacity="0.5" stroke-width="1.6" stroke-linejoin="round"/>
   <path d="M751 254.3L761 319.5" stroke="#59636e" stroke-opacity="0.6" fill="none"/>
   <text x="765" y="323.5" font-size="11.5" font-weight="400" fill="#1f2328">1.08 GiB  SQLite FTS5</text>
-  <polyline points="565.0,291.6 640.3,281.0 748.0,255.8" fill="none" stroke="#0969da" stroke-opacity="0.5" stroke-width="1.6" stroke-linejoin="round"/>
-  <path d="M751 255.8L761 334.5" stroke="#59636e" stroke-opacity="0.6" fill="none"/>
-  <text x="765" y="338.5" font-size="11.5" font-weight="400" fill="#1f2328">1.02 GiB  Meilisearch</text>
-  <polyline points="565.0,367.7 640.3,351.5 748.0,298.5" fill="none" stroke="#1a7f37" stroke-opacity="1" stroke-width="3" stroke-linejoin="round"/>
-  <path d="M751 298.5L761 349.5" stroke="#59636e" stroke-opacity="0.6" fill="none"/>
-  <text x="765" y="353.5" font-size="11.5" font-weight="700" fill="#1a7f37">206 MiB  TalonSearch</text>
-  <text x="16" y="438" font-size="11" fill="#59636e">Medians of 3 runs, 2 at 10 million, measured 2026-12-22. TalonSearch runs as a server over a Unix socket; SQLite FTS5 runs in process.</text>
+  <polyline points="565.0,291.5 640.3,281.0 748.0,255.5" fill="none" stroke="#0969da" stroke-opacity="0.5" stroke-width="1.6" stroke-linejoin="round"/>
+  <path d="M751 255.5L761 334.5" stroke="#59636e" stroke-opacity="0.6" fill="none"/>
+  <text x="765" y="338.5" font-size="11.5" font-weight="400" fill="#1f2328">1.03 GiB  Meilisearch</text>
+  <polyline points="565.0,367.7 640.3,351.9 748.0,298.7" fill="none" stroke="#1a7f37" stroke-opacity="1" stroke-width="3" stroke-linejoin="round"/>
+  <path d="M751 298.7L761 349.5" stroke="#59636e" stroke-opacity="0.6" fill="none"/>
+  <text x="765" y="353.5" font-size="11.5" font-weight="700" fill="#1a7f37">204 MiB  TalonSearch</text>
+  <text x="16" y="438" font-size="11" fill="#59636e">Medians of 3 runs, 2 at 10 million, measured 2026-12-23. TalonSearch runs as a server over a Unix socket; SQLite FTS5 runs in process.</text>
   </g>
 </svg>

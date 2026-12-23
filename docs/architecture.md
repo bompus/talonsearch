@@ -47,4 +47,4 @@ Each immutable segment directory holds mmap-backed files read without copying in
 ## Disk & memory profile
 
 - **Disk (`33.83 MiB` for 200,000 benchmark documents):** `positions.bin` `11.64 MiB`, `postings.bin` `11.45 MiB`, `docstore.bin` `5.85 MiB` (`+ 126 KB` idx/dict), `title_postings.bin` `1.70 MiB` + `title_positions.bin` `0.86 MiB`, `docids.bin` `0.76 MiB`, `ext_id_perm.bin` `0.76 MiB`, `dict.zst` `0.56 MiB` (v7 chunked), `roaring.bin` `0.12 MiB`, `infix.zst` `0.05 MiB`.
-- **Server memory (`talonsearchd`):** 27 MiB at 1,000,000 benchmark documents and 206 MiB across 24 segments at 10,000,000, after queries, with `epoll`/`poll` idle keep-alive multiplexing holding up to 10,000 concurrent idle sockets on Unix (`1,024` on Windows).
+- **Server memory (`talonsearchd`):** 27 MiB at 1,000,000 benchmark documents and 204 MiB across 24 segments at 10,000,000, after queries, with `epoll`/`poll` idle keep-alive multiplexing holding up to 10,000 concurrent idle sockets on Unix (`1,024` on Windows).
