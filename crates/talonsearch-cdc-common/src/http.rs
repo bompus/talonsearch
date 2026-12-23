@@ -122,9 +122,11 @@ impl Client {
         }
         let _ = write!(head, "host: {}\r\n", self.authority);
         for (name, value) in headers {
-            let ours = ["host", "content-length", "transfer-encoding"];
+            // `Connection` too, or the client would have to follow what it says.
+            let ours = ["host", "content-length", "transfer-encoding", "connection"];
             if !is_token(name.as_bytes()) || ours.iter().any(|o| name.eq_ignore_ascii_case(o)) {
-                return Err(invalid_input(format!("invalid request header name {name:?}")));
+                // Not repeated here: it may be a whole line, with its value.
+                return Err(invalid_input("invalid request header name".to_owned()));
             }
             if !is_text(value.as_bytes()) {
                 return Err(invalid_input(format!(
@@ -878,6 +880,8 @@ mod tests {
             ("/", "Host", "b"),
             ("/", "content-length", "1"),
             ("/", "Transfer-Encoding", "chunked"),
+            ("/", "Connection", "close"),
+            ("/", "authorization: secret", "b"),
         ] {
             let error = client.send(Method::Get, target, &[(name, value)], None).unwrap_err();
             assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
