@@ -176,7 +176,20 @@ pub(super) fn expand_everywhere(
     field_mask: FieldMask,
     total_docs: u32,
 ) -> Expanded {
-    let matches: Vec<_> = patterns.iter().map(|p| p.matches(segments, l0, field_mask)).collect();
+    let mut matches = Vec::with_capacity(patterns.len());
+    for pattern in patterns {
+        let (tids, in_memory) = pattern.matches(segments, l0, field_mask);
+        // Every pattern is required, so the others need no look.
+        if in_memory.is_empty() && tids.iter().all(Vec::is_empty) {
+            return Expanded {
+                segments: vec![Vec::new(); segments.len()],
+                in_memory: Vec::new(),
+                memory_stems: Vec::new(),
+                memory_idfs: Vec::new(),
+            };
+        }
+        matches.push((tids, in_memory));
+    }
     let words: usize = matches.iter().flat_map(|(tids, _)| tids).map(Vec::len).sum();
     let many = segments.len() >= PARALLEL_SEG_THRESHOLD;
     // A search can stand for every word of an index, so nothing here is larger than it has to be.
@@ -219,14 +232,6 @@ pub(super) fn expand_everywhere(
         for text in in_memory {
             stems.add(text, pattern);
         }
-    }
-    if stems.of_pattern.iter().any(Vec::is_empty) {
-        return Expanded {
-            segments: vec![Vec::new(); segments.len()],
-            in_memory: Vec::new(),
-            memory_stems: Vec::new(),
-            memory_idfs: Vec::new(),
-        };
     }
 
     let count = stems.texts.len();
