@@ -3,6 +3,7 @@
 use crate::config::{fail, Mode, Source};
 use serde_json::json;
 use std::borrow::Cow;
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::fs;
 use std::hash::BuildHasher as _;
@@ -448,6 +449,7 @@ pub(crate) fn keep_following(
         }
     };
     let mut wait = 1;
+    let drift = Cell::new(false);
     loop {
         let mut followed = false;
         let on_ready = || {
@@ -455,8 +457,8 @@ pub(crate) fn keep_following(
             mark(false);
             ready();
         };
-        let res =
-            Database::connect_info(url).and_then(|db| follow(db, group, live, data_dir, on_ready));
+        let res = Database::connect_info(url)
+            .and_then(|db| follow(db, group, live, data_dir, &drift, on_ready));
         let e = res.err().unwrap_or_else(|| {
             io::Error::new(io::ErrorKind::UnexpectedEof, "the change stream ended")
         });
@@ -482,12 +484,14 @@ pub(crate) fn keep_following(
 
 /// Fills indexes that need it, then follows the database until the connection ends. `ready` runs
 /// once the changes are streaming. Each call checks from the start that the saved position still means
-/// something, because another server may have taken over.
+/// something, because another server may have taken over. `drift` says that the call before this one
+/// ended because the columns of a table had changed.
 fn follow(
     mut db: Database,
     group: &str,
     live: &[LiveIndex],
     data_dir: &Path,
+    drift: &Cell<bool>,
     mut ready: impl FnMut(),
 ) -> io::Result<()> {
     let first = live.first().ok_or_else(|| fail("no live tables"))?;
@@ -640,10 +644,10 @@ fn follow(
                 fill(&db, group, l, data_dir)?;
             }
             write_atomic_file(&server_file, server.as_bytes())?;
-            if let Some(pos) = &start {
-                talonsearch_mysql_cdc::write_checkpoint_atomic(&ckpt, pos)?;
+            if let Some(pos) = start {
+                talonsearch_mysql_cdc::write_checkpoint_atomic(&ckpt, &pos)?;
             }
-            let just_filled = start.and_then(|_| fs::read(&ckpt).ok());
+            let read_again_at = if drift.take() { fs::read(&ckpt).ok() } else { None };
             let mut p = MysqlCdcProcessor::new_multi(entries, Some(ckpt.clone()))?;
             mysql::run_replication_stream(&cfg, &mut p, &mut ready).map_err(|e| {
                 let text = e.to_string();
@@ -651,8 +655,9 @@ fn follow(
                     "the server deleted the binlog to resume from"
                 } else if text.contains(SCHEMA_DRIFT)
                     // Reading them once more would end here again.
-                    && (just_filled.is_none() || fs::read(&ckpt).ok() != just_filled)
+                    && (read_again_at.is_none() || fs::read(&ckpt).ok() != read_again_at)
                 {
+                    drift.set(true);
                     "the columns of one have changed"
                 } else {
                     return e;

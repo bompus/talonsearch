@@ -1022,7 +1022,7 @@ function databaseSuite(label: string, start: (dir: string) => Promise<Sql>, stop
     test.skipIf(pg)(
       "reads a table again when its columns have moved",
       async () => {
-        db.exec(`CREATE TABLE kinds (id int PRIMARY KEY, title varchar(100), c char(3), e enum('a','b'),
+        db.exec(`CREATE TABLE kinds (id int PRIMARY KEY, title varchar(100), old char(3), alt varchar(100), c char(3), e enum('a','b'),
         s set('x','y'), bl blob, vb varbinary(9), bi binary(2), ti tinyint, sm smallint, me mediumint,
         bg bigint unsigned, de decimal(5,2), f float, d double, b bit(3), y year, da date, tm time(3),
         dt datetime(6), ts timestamp NULL, j json, lt longtext)`);
@@ -1050,18 +1050,24 @@ function databaseSuite(label: string, start: (dir: string) => Promise<Sql>, stop
         };
         const one = start();
         await until(one.log, async () => one.log().includes("following changes"));
-        db.exec(`INSERT INTO kinds VALUES (1, 'First', 'abc', 'a', 'x,y', 'bl', 'vb', 'bi', 1, 2, 3, 4,
-        5.25, 6.5, 7.5, b'101', 2026, '2026-12-23', '10:11:12.5', '2026-12-23 10:11:12.5',
-        '2026-12-23 10:11:12', '{"a":1}', 'long')`);
+        // As many columns as before, in other places. The row is the first change since the start.
+        db.exec("ALTER TABLE kinds DROP COLUMN old, ADD COLUMN note text");
+        db.exec("INSERT INTO kinds (id, title, note) VALUES (1, 'First', 'new')");
         await until(one.log, () => found("first"));
-        // As many columns as before, in other places.
-        db.exec("ALTER TABLE kinds DROP COLUMN c, ADD COLUMN note text");
-        db.exec("INSERT INTO kinds (id, title, note) VALUES (2, 'Second', 'new')");
+        const drifts = () => one.log().split("schema drift detected on shop.kinds").length - 1;
+        expect(drifts()).toBe(1);
+        // No type is taken for another one.
+        db.exec(`INSERT INTO kinds VALUES (2, 'Second', 'alt', 'abc', 'a', 'x,y', 'bl', 'vb', 'bi', 1, 2, 3, 4,
+        5.25, 6.5, 7.5, b'101', 2026, '2026-12-23', '10:11:12.5', '2026-12-23 10:11:12.5',
+        '2026-12-23 10:11:12', '{"a":1}', 'long', 'note')`);
         await until(one.log, () => found("second"));
-        expect(one.log()).toContain("schema drift detected on shop.kinds");
-        const gone = new Promise((done) => one.p.once("exit", done));
-        one.p.kill("SIGTERM");
-        await gone;
+        expect(drifts()).toBe(1);
+        const end = async (p: typeof one.p) => {
+          const gone = new Promise((done) => p.once("exit", done));
+          p.kill("SIGTERM");
+          await gone;
+        };
+        await end(one.p);
         // A row from before the next change is still to be read when `serve` knows only the new columns.
         db.exec("INSERT INTO kinds (id, title) VALUES (3, 'Third')");
         db.exec("ALTER TABLE kinds MODIFY ti bigint");
@@ -1070,7 +1076,7 @@ function databaseSuite(label: string, start: (dir: string) => Promise<Sql>, stop
         await until(two.log, async () => (await found("third")) && found("fourth"));
         db.exec("INSERT INTO kinds (id, title) VALUES (5, 'Fifth')");
         await until(two.log, () => found("fifth"));
-        two.p.kill("SIGTERM");
+        await end(two.p);
       },
       60_000,
     );

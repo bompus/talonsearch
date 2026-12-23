@@ -37,6 +37,8 @@ struct ResolvedTable {
 
 /// How the error starts when a change does not fit the columns that the server had at the start.
 pub const SCHEMA_DRIFT: &str = "schema drift detected on";
+/// A copy into an index that is kept would leave rows in it that were deleted in the meantime.
+const AFTER_DRIFT: &str = "restart CDC after ALTER TABLE; if this comes back, delete the checkpoint and the indexes it is for, and copy the tables again with --backfill";
 
 /// JSON kind of a MySQL column type byte.
 pub(crate) const fn mysql_kind(type_byte: u8) -> ColumnKind {
@@ -502,7 +504,7 @@ impl MysqlCdcProcessor {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     format!(
-                        "{SCHEMA_DRIFT} {key}: binlog TABLE_MAP has {} columns but cached metadata has {} (restart CDC after ALTER TABLE; if this comes back, delete the checkpoint and copy the table again with --backfill)",
+                        "{SCHEMA_DRIFT} {key}: binlog TABLE_MAP has {} columns but cached metadata has {} ({AFTER_DRIFT})",
                         tm.column_types.len(),
                         names.len()
                     ),
@@ -515,7 +517,7 @@ impl MysqlCdcProcessor {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
                         format!(
-                            "{SCHEMA_DRIFT} {key}: column {name} is {known}, but the binlog has type {sent} in its place (restart CDC after ALTER TABLE; if this comes back, delete the checkpoint and copy the table again with --backfill)"
+                            "{SCHEMA_DRIFT} {key}: column {name} is {known}, but the binlog has type {sent} in its place ({AFTER_DRIFT})"
                         ),
                     ));
                 }
