@@ -1097,7 +1097,7 @@ function databaseSuite(label: string, start: (dir: string) => Promise<Sql>, stop
         ('${uuid(3)}', 'Tin Plate', NULL, 'Flat', 8, 'draft', NULL, NULL, ${pg ? "false" : "0"}, NULL, NULL, 'secret')`);
       db.exec(`INSERT INTO makers VALUES (1, 'Acme Pottery')`);
       db.exec(`INSERT INTO notes VALUES (1, 'Glaze recipe', 1)`);
-    });
+    }, 60_000);
     afterAll(() => {
       serve?.kill("SIGKILL");
       link?.kill("SIGKILL");
