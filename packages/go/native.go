@@ -290,19 +290,19 @@ func wrapNativeHandle(api *C.talon_api_t, h unsafe.Pointer, errPtr *C.char, op s
 	return idx, nil
 }
 
-func CreateEmptyNative(indexDir string, opts *NativeOptions) (*TalonNativeIndex, error) {
-	var lp string
-	var sc *Schema
-	if opts != nil {
-		lp, sc = opts.LibPath, opts.Schema
-	}
-	api, err := loadNativeAPI(lp)
+// openNative loads the library and wraps the handle that `open` returns. `open` gets C strings that
+// last until it returns, with a nil schema when `opts` has none.
+func openNative(
+	op, indexDir string, opts NativeOptions,
+	open func(api *C.talon_api_t, dir, schema *C.char, errOut **C.char) unsafe.Pointer,
+) (*TalonNativeIndex, error) {
+	api, err := loadNativeAPI(opts.LibPath)
 	if err != nil {
 		return nil, err
 	}
 	cDir := C.CString(indexDir)
 	defer C.free(unsafe.Pointer(cDir))
-	cSchema, err := marshalOptionalSchema(sc)
+	cSchema, err := marshalOptionalSchema(opts.Schema)
 	if err != nil {
 		return nil, err
 	}
@@ -310,95 +310,55 @@ func CreateEmptyNative(indexDir string, opts *NativeOptions) (*TalonNativeIndex,
 		defer C.free(unsafe.Pointer(cSchema))
 	}
 	var cErr *C.char
-	h := C.call_create_empty(api, cDir, cSchema, &cErr)
-	return wrapNativeHandle(api, h, cErr, "CreateEmptyNative")
+	h := open(api, cDir, cSchema, &cErr)
+	return wrapNativeHandle(api, h, cErr, op)
+}
+
+func orDefaults(opts *NativeOptions) NativeOptions {
+	if opts == nil {
+		return NativeOptions{}
+	}
+	return *opts
+}
+
+func CreateEmptyNative(indexDir string, opts *NativeOptions) (*TalonNativeIndex, error) {
+	return openNative("CreateEmptyNative", indexDir, orDefaults(opts),
+		func(api *C.talon_api_t, dir, schema *C.char, errOut **C.char) unsafe.Pointer {
+			return C.call_create_empty(api, dir, schema, errOut)
+		})
 }
 
 func OpenOrCreateNative(indexDir string, opts *NativeOptions) (*TalonNativeIndex, error) {
-	var lp string
-	var sc *Schema
-	if opts != nil {
-		lp, sc = opts.LibPath, opts.Schema
-	}
-	api, err := loadNativeAPI(lp)
-	if err != nil {
-		return nil, err
-	}
-	cDir := C.CString(indexDir)
-	defer C.free(unsafe.Pointer(cDir))
-	cSchema, err := marshalOptionalSchema(sc)
-	if err != nil {
-		return nil, err
-	}
-	if cSchema != nil {
-		defer C.free(unsafe.Pointer(cSchema))
-	}
-	var cErr *C.char
-	h := C.call_open_or_create(api, cDir, cSchema, &cErr)
-	return wrapNativeHandle(api, h, cErr, "OpenOrCreateNative")
+	return openNative("OpenOrCreateNative", indexDir, orDefaults(opts),
+		func(api *C.talon_api_t, dir, schema *C.char, errOut **C.char) unsafe.Pointer {
+			return C.call_open_or_create(api, dir, schema, errOut)
+		})
 }
 
 func BuildAndOpenNative(jsonlPath, indexDir string, opts *NativeOptions) (*TalonNativeIndex, error) {
-	var lp string
-	var sc *Schema
-	var threads int
-	if opts != nil {
-		lp, sc, threads = opts.LibPath, opts.Schema, opts.Threads
-	}
-	api, err := loadNativeAPI(lp)
-	if err != nil {
-		return nil, err
-	}
-	cJsonl := C.CString(jsonlPath)
-	defer C.free(unsafe.Pointer(cJsonl))
-	cDir := C.CString(indexDir)
-	defer C.free(unsafe.Pointer(cDir))
-	cSchema, err := marshalOptionalSchema(sc)
-	if err != nil {
-		return nil, err
-	}
-	if cSchema != nil {
-		defer C.free(unsafe.Pointer(cSchema))
-	}
-	if threads < 0 {
-		threads = 0
-	}
-	var cErr *C.char
-	h := C.call_build_and_open(api, cJsonl, cDir, cSchema, C.uint32_t(threads), &cErr)
-	return wrapNativeHandle(api, h, cErr, "BuildAndOpenNative")
+	o := orDefaults(opts)
+	return openNative("BuildAndOpenNative", indexDir, o,
+		func(api *C.talon_api_t, dir, schema *C.char, errOut **C.char) unsafe.Pointer {
+			cJsonl := C.CString(jsonlPath)
+			defer C.free(unsafe.Pointer(cJsonl))
+			return C.call_build_and_open(api, cJsonl, dir, schema, C.uint32_t(max(o.Threads, 0)), errOut)
+		})
 }
 
+// OpenNative opens an existing index, which has its own schema, so the one in `opts` is not read.
 func OpenNative(indexDir string, opts *NativeOptions) (*TalonNativeIndex, error) {
-	var lp string
-	if opts != nil {
-		lp = opts.LibPath
-	}
-	api, err := loadNativeAPI(lp)
-	if err != nil {
-		return nil, err
-	}
-	cDir := C.CString(indexDir)
-	defer C.free(unsafe.Pointer(cDir))
-	var cErr *C.char
-	h := C.call_open(api, cDir, &cErr)
-	return wrapNativeHandle(api, h, cErr, "OpenNative")
+	return openNative("OpenNative", indexDir, NativeOptions{LibPath: orDefaults(opts).LibPath},
+		func(api *C.talon_api_t, dir, _ *C.char, errOut **C.char) unsafe.Pointer {
+			return C.call_open(api, dir, errOut)
+		})
 }
 
 // OpenReadOnlyLive opens a zero-IPC read-only handle synced live via `state.shm`.
 func OpenReadOnlyLive(indexDir string, opts *NativeOptions) (*TalonNativeIndex, error) {
-	var lp string
-	if opts != nil {
-		lp = opts.LibPath
-	}
-	api, err := loadNativeAPI(lp)
-	if err != nil {
-		return nil, err
-	}
-	cDir := C.CString(indexDir)
-	defer C.free(unsafe.Pointer(cDir))
-	var cErr *C.char
-	h := C.call_open_ro_live(api, cDir, &cErr)
-	return wrapNativeHandle(api, h, cErr, "OpenReadOnlyLive")
+	return openNative("OpenReadOnlyLive", indexDir, NativeOptions{LibPath: orDefaults(opts).LibPath},
+		func(api *C.talon_api_t, dir, _ *C.char, errOut **C.char) unsafe.Pointer {
+			return C.call_open_ro_live(api, dir, errOut)
+		})
 }
 
 // Close releases the native handle (safe to call multiple times).
