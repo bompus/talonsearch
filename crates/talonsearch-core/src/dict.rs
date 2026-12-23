@@ -571,11 +571,11 @@ impl FrontCodedStrings {
         }
     }
 
-    /// Collects up to `max_ids` sorted string IDs whose key starts with `prefix` in O(log B + M).
-    pub fn collect_prefix_ids(&self, prefix: &[u8], max_ids: usize, out: &mut Vec<u32>) {
+    /// Collects the sorted string IDs whose key starts with `prefix` in O(log B + M).
+    pub fn collect_prefix_ids(&self, prefix: &[u8], out: &mut Vec<u32>) {
         out.clear();
         let nb = self.num_blocks();
-        if nb == 0 || prefix.is_empty() || max_ids == 0 {
+        if nb == 0 || prefix.is_empty() {
             return;
         }
         let pfx_u64 = pack_prefix_u64(prefix);
@@ -637,9 +637,6 @@ impl FrontCodedStrings {
                 let bytes = if use_heap { heap_buf.as_slice() } else { &stack_buf[..cur_len] };
                 if bytes.starts_with(prefix) {
                     out.push((base_id + slot) as u32);
-                    if out.len() >= max_ids {
-                        return;
-                    }
                 } else if bytes > prefix {
                     return;
                 }

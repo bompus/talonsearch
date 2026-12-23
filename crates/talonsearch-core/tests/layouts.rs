@@ -26,9 +26,6 @@ const FAMILIES: [&[&str]; 13] = [
     &["queue", "queues", "queued", "queuing"],
 ];
 
-/// A prefix stands for this many words at most, the first ones in byte order.
-const MAX_PREFIX_WORDS: usize = 4096;
-
 struct TempDir(PathBuf);
 
 impl TempDir {
@@ -221,23 +218,14 @@ fn expected(docs: &[Read], req: &SearchRequest) -> BTreeSet<u64> {
     let words_in = |fields: std::ops::Range<usize>| -> BTreeSet<&(String, String)> {
         docs.iter().flat_map(|(_, words)| &words[fields.clone()]).flatten().collect()
     };
-    let every = words_in(0..3);
-    let listed = if title_code { words_in(0..2) } else { every.clone() };
+    let listed = words_in(if title_code { 0..2 } else { 0..3 });
     let stems = |matches: &dyn Fn(&str) -> bool| -> BTreeSet<String> {
         listed.iter().filter(|(w, _)| matches(w)).map(|(_, s)| s.clone()).collect()
     };
     let part = |p: &str| if p.len() < 2 { BTreeSet::new() } else { stems(&|w| w.contains(p)) };
     // A document needs a stem of each set.
     let wanted: Vec<BTreeSet<String>> = match &req.query {
-        QueryKind::Prefix { prefix, .. } => {
-            let first: BTreeSet<&str> = every
-                .iter()
-                .map(|(w, _)| w.as_str())
-                .filter(|w| w.starts_with(prefix.as_str()))
-                .take(MAX_PREFIX_WORDS)
-                .collect();
-            vec![stems(&|w| first.contains(w))]
-        }
+        QueryKind::Prefix { prefix, .. } => vec![stems(&|w| w.starts_with(prefix.as_str()))],
         QueryKind::Infix { needle, .. } => vec![part(needle)],
         QueryKind::InfixTerms { needles, require_all: true, .. } => {
             needles.iter().map(|n| part(n)).collect()
@@ -331,6 +319,41 @@ fn few_words() {
 fn many_words() {
     let found: usize = (100..106).map(|seed| check(seed, 500, 12_000, 60)).sum();
     assert!(found > 240, "only {found} of 360 searches find anything");
+}
+
+#[test]
+fn a_prefix_finds_a_word_after_thousands_of_others() {
+    let dir = TempDir::new("prefix");
+    let doc = |id, tenant_id, title: &str, body: String| DocInput {
+        id,
+        tenant_id,
+        title: title.into(),
+        body,
+        ..DocInput::default()
+    };
+    let many: Vec<String> = (0..5000).map(|i| format!("pa{i:05}")).collect();
+    let docs = [doc(1, 1, "pzzzz", String::new()), doc(2, 2, "other", many.join(" "))];
+    let engine = TalonEngine::create_empty(&dir.0, IndexSchema::default()).unwrap();
+    for (place, flush) in [("memory", false), ("disk", true)] {
+        for d in &docs {
+            engine.upsert_live(d.clone()).unwrap();
+        }
+        if flush {
+            engine.flush_l0(1).unwrap();
+        }
+        let mut req = SearchRequest {
+            query: QueryKind::Prefix {
+                prefix: "p".into(),
+                field_mask: FieldMask::All,
+                highlight_body: false,
+            },
+            need_exact_total: true,
+            ..SearchRequest::default()
+        };
+        assert_eq!(engine.search(&req).total_hits, 2, "{place}");
+        req.filter.tenant_id = Some(1);
+        assert_eq!(engine.search(&req).total_hits, 1, "{place}: another tenant's words");
+    }
 }
 
 #[test]
