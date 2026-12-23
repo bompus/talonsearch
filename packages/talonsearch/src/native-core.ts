@@ -1,4 +1,4 @@
-import { assertDocId, syncFilter, takeBatches } from "./batch.ts";
+import { assertDocId, checkTenant, syncFilter, takeBatches, tenantFilters } from "./batch.ts";
 import { readIndexConfig } from "./config.ts";
 import {
   checkHttpRequest,
@@ -193,6 +193,8 @@ export class TalonNativeIndexBase<D extends object = DocInput, Id extends DocId 
   private readonly stringIds: boolean;
   /** The field that holds the ID of a document. */
   private readonly idField: string;
+  /** The filter keys that name the tenant. */
+  private readonly tenantKeys: string[];
 
   constructor(backend: NativeBackend, handle: unknown) {
     this.backend = backend;
@@ -202,6 +204,7 @@ export class TalonNativeIndexBase<D extends object = DocInput, Id extends DocId 
     const schema = this.exec({ op: "stats" }).schema;
     this.stringIds = schema?.id_type === "string";
     this.idField = schema?.fields?.id ?? "id";
+    this.tenantKeys = tenantFilters(schema);
   }
 
   protected static requireHandle(
@@ -260,6 +263,7 @@ export class TalonNativeIndexBase<D extends object = DocInput, Id extends DocId 
     }
     opts ??= {};
     checkSearchOptions(opts);
+    checkTenant(opts.filter, this.tenantKeys);
     const rawLimit = opts.limit ?? 20;
     const limit = Number.isFinite(rawLimit) ? Math.max(1, Math.trunc(rawLimit)) : 20;
     const offset =
@@ -357,6 +361,7 @@ export class TalonNativeIndexBase<D extends object = DocInput, Id extends DocId 
 
   searchStructured(request: SearchRequest): SearchResponse<D, Id> {
     checkSearchRequest(request);
+    checkTenant(request.filter, this.tenantKeys);
     const r = this.exec({ op: "search", request });
     return (r.search as SearchResponse<D, Id> | undefined) ?? { hits: [], total_hits: 0 };
   }

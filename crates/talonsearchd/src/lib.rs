@@ -28,8 +28,8 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 use talonsearch_core::doc::{
-    DocInput, FieldWeights, FilterSpec, ParsedSearchRequest, QueryKind, SearchRequest, SortBy,
-    MAX_SEARCH_LIMIT, MAX_SEARCH_OFFSET,
+    missing_tenant, DocInput, FieldWeights, FilterSpec, ParsedSearchRequest, QueryKind,
+    SearchRequest, SortBy, MAX_SEARCH_LIMIT, MAX_SEARCH_OFFSET,
 };
 use talonsearch_core::schema::IndexSchema;
 use talonsearch_core::segment::SegmentMeta;
@@ -405,6 +405,10 @@ struct FlatSearchBody {
     offset: usize,
     #[serde(default)]
     filter: FilterSpec,
+    /// Filter keys that the caller named without a value. JavaScript leaves such keys out of JSON,
+    /// and only the server knows which of them is the tenant.
+    #[serde(default)]
+    unset_filters: Vec<String>,
     #[serde(default)]
     exclude_terms: Vec<String>,
     #[serde(default)]
@@ -448,7 +452,10 @@ const fn default_proximity() -> bool {
 }
 
 impl FlatSearchBody {
-    fn into_search_request(self) -> Result<SearchRequest, String> {
+    fn into_search_request(self, mapper: &DocMapper) -> Result<SearchRequest, String> {
+        if let Some(k) = self.unset_filters.iter().find(|k| mapper.is_tenant_filter(k)) {
+            return Err(missing_tenant(k));
+        }
         if let Some(ref fw) = self.field_weights {
             fw.validate().map_err(str::to_owned)?;
         }
@@ -600,7 +607,7 @@ fn bad_search(error: &str) -> String {
 fn parse_http_search_body(body: &[u8], mapper: &DocMapper) -> Result<SearchRequest, String> {
     let flat: FlatSearchBody = parse_search_json(body, mapper, |v| mapper.rewrite_search(v))
         .map_err(|e| bad_search(&e))?;
-    flat.into_search_request()
+    flat.into_search_request(mapper)
 }
 
 fn percent_decode(input: &str) -> Result<String, String> {
@@ -671,6 +678,14 @@ fn add_mapped_filter(f: &mut Map<String, Value>, key: String, val: String) -> Re
     }
 }
 
+/// Takes a filter from a query string. With two values for one, a caller could mean either.
+fn set_once<T>(slot: &mut Option<T>, key: &str, val: T) -> Result<(), String> {
+    match slot.replace(val) {
+        Some(_) => Err(format!("query parameter `{key}` is repeated")),
+        None => Ok(()),
+    }
+}
+
 fn parse_get_search_query(qs: &str, mapper: &DocMapper) -> Result<SearchRequest, String> {
     let mut mapped_filter = Map::new();
     let mut q: Option<String> = None;
@@ -696,6 +711,7 @@ fn parse_get_search_query(qs: &str, mapper: &DocMapper) -> Result<SearchRequest,
         let (raw_k, raw_v) = pair.split_once('=').unwrap_or((pair, ""));
         let val = percent_decode(raw_v)?;
         match raw_k {
+            "tenant_id" if val.is_empty() => return Err(missing_tenant(raw_k)),
             "tenant_id" | "status" | "category" | "year_min" | "year_max"
                 if !mapper.is_plain() && !val.is_empty() =>
             {
@@ -719,16 +735,16 @@ fn parse_get_search_query(qs: &str, mapper: &DocMapper) -> Result<SearchRequest,
                 })?;
                 offset = parsed.min(MAX_SEARCH_OFFSET);
             }
-            "tenant_id" if !val.is_empty() => {
-                filter.tenant_id = Some(parse_u32_param("tenant_id", &val)?);
+            "tenant_id" => {
+                set_once(&mut filter.tenant_id, raw_k, parse_u32_param(raw_k, &val)?)?;
             }
-            "status" if !val.is_empty() => filter.status = Some(val),
-            "category" if !val.is_empty() => filter.category = Some(val),
+            "status" if !val.is_empty() => set_once(&mut filter.status, raw_k, val)?,
+            "category" if !val.is_empty() => set_once(&mut filter.category, raw_k, val)?,
             "year_min" if !val.is_empty() => {
-                filter.year_min = Some(parse_u32_param("year_min", &val)?);
+                set_once(&mut filter.year_min, raw_k, parse_u32_param(raw_k, &val)?)?;
             }
             "year_max" if !val.is_empty() => {
-                filter.year_max = Some(parse_u32_param("year_max", &val)?);
+                set_once(&mut filter.year_max, raw_k, parse_u32_param(raw_k, &val)?)?;
             }
             "sort_by" if !val.is_empty() => {
                 sort_by = match val.as_str() {
@@ -785,7 +801,6 @@ fn parse_get_search_query(qs: &str, mapper: &DocMapper) -> Result<SearchRequest,
             }
             "limit"
             | "offset"
-            | "tenant_id"
             | "status"
             | "category"
             | "year_min"
@@ -2174,7 +2189,7 @@ fn dispatch_http(
             }
             let mut reqs = Vec::with_capacity(raw_reqs.len());
             for (idx, item) in raw_reqs.into_iter().enumerate() {
-                match item.into_search_request() {
+                match item.into_search_request(mapper) {
                     Ok(r) => reqs.push(r),
                     Err(msg) => {
                         write_json_err(

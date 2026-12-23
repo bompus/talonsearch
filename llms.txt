@@ -167,7 +167,7 @@ Structured `QueryKind` (`kind` is lowercase, NOT `type`):
 - `{ "kind": "fuzzy", "term": "reimbursment", "max_dist": 1, "field_mask": "all" }`
 - `{ "kind": "match_all" }`
 
-`FilterSpec`: `{ tenant_id?, tenant_ids?, status?, statuses?, exclude_statuses?, category?, categories?, exclude_categories?, year_min?, year_max? }` (unknown keys rejected with `400`).
+`FilterSpec`: `{ tenant_id?, tenant_ids?, status?, statuses?, exclude_statuses?, category?, categories?, exclude_categories?, year_min?, year_max? }` (unknown keys rejected with `400`). `tenant_id`, `tenant_ids` or your own name for it without a value (`undefined`, `null`, `NaN`, `""`) is an error; leave the key out to search every tenant. Other filters that are `undefined` are left out. In Go, a nil `TenantID` means every tenant.
 `SimpleSearchOptions`: `{ limit?, offset?, filter?, exclude_terms?, field_weights?: { title, code, body }, sort_by?: "relevance" | "year_desc" | "year_asc" | "id_asc" | "id_desc", need_exact_total?, need_facets?, enable_proximity_boost?, highlight_body?, highlight_pre?, highlight_post?, snippet_chars?, include_docs?, explain?, profile? }`.
 - `offset` skips the first `offset` ranked hits (clamped `0..10_000`; `limit` clamped `1..1000`).
 - `include_docs: true` adds the stored document to each hit as `doc`.

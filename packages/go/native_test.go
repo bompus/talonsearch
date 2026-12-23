@@ -69,6 +69,12 @@ func TestNativeIndexAndLiveShmSync(t *testing.T) {
 		t.Fatalf("expected 0 hits for tenant 99, got %+v err=%v", other, err)
 	}
 
+	// A tenant given in Fields can be nil by mistake, which must not mean every tenant.
+	_, err = live.Search("family", &SearchOptions{Filter: &FilterSpec{Fields: map[string]any{"tenant_id": nil}}})
+	if err == nil || !strings.Contains(err.Error(), "filter `tenant_id` has no value") {
+		t.Fatalf("a nil tenant in Fields must be refused, got %v", err)
+	}
+
 	// Compact + verify state.shm swap with highlight_body & include_docs
 	if err := writer.Persist(); err != nil {
 		t.Fatalf("Persist failed: %v", err)

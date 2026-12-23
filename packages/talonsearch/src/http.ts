@@ -1,4 +1,4 @@
-import { assertDocId, syncFilter, takeBatches } from "./batch.ts";
+import { assertDocId, searchBody, syncFilter, takeBatches } from "./batch.ts";
 import {
   checkClientOptions,
   checkHttpRequest,
@@ -645,7 +645,7 @@ export class TalonHttpClient {
     checkSearchOptions(opts);
     return this.requestJson("POST", `/indexes/${encodeURIComponent(index)}/search`, {
       q: query,
-      ...opts,
+      ...searchBody(opts ?? {}),
     });
   }
 
@@ -654,7 +654,11 @@ export class TalonHttpClient {
     req: SearchRequest,
   ): Promise<SearchResponse<D, Id>> {
     checkHttpRequest(req);
-    return this.requestJson("POST", `/indexes/${encodeURIComponent(index)}/search`, req);
+    return this.requestJson(
+      "POST",
+      `/indexes/${encodeURIComponent(index)}/search`,
+      searchBody(req),
+    );
   }
 
   async msearch<D = DocInput, Id extends DocId = number>(
@@ -662,7 +666,9 @@ export class TalonHttpClient {
     requests: MultiSearchItem[],
   ): Promise<{ results: SearchResponse<D, Id>[] }> {
     requests.forEach(checkHttpRequest);
-    return this.requestJson("POST", `/indexes/${encodeURIComponent(index)}/msearch`, { requests });
+    return this.requestJson("POST", `/indexes/${encodeURIComponent(index)}/msearch`, {
+      requests: requests.map(searchBody),
+    });
   }
 }
 

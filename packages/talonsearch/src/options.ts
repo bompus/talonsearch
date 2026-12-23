@@ -188,6 +188,11 @@ export function checkHttpRequest(given: object): void {
   checkFilter("search", given);
 }
 
+/** Whether `key` is one of the engine's own filter keys. */
+export function isEngineFilter(key: string): boolean {
+  return FILTER[key] === true;
+}
+
 function inFilter(key: string): string | undefined {
   return FILTER[key] ? `write it as { filter: { ${key}: ... } }` : undefined;
 }

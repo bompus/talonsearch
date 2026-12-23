@@ -99,6 +99,10 @@ type FieldWeights struct {
 // FilterSpec narrows searches by tenant, status, category, and/or year range.
 // A nil slice omits the filter; a non-nil empty slice (e.g. []uint32{}) serializes as []
 // so TalonSearch fails closed with 0 hits rather than running unfiltered.
+//
+// A nil TenantID or TenantIDs means that no tenant was given, and the search covers every tenant.
+// It cannot be told apart from a tenant that is missing by mistake. Where a tenant must be there,
+// check the pointer first, or give the tenant in Fields, where a nil value is an error.
 type FilterSpec struct {
 	TenantID          *uint32  `json:"tenant_id,omitempty"`
 	TenantIDs         []uint32 `json:"tenant_ids,omitempty"`
@@ -111,7 +115,8 @@ type FilterSpec struct {
 	YearMin           *uint32  `json:"year_min,omitempty"`
 	YearMax           *uint32  `json:"year_max,omitempty"`
 	// Fields filters on your own field names: a value, a slice of values, map[string]any{"not": v},
-	// or map[string]any{"min": a, "max": b} for years. The server rejects a nil value.
+	// or map[string]any{"min": a, "max": b} for years. A nil value for one of them, or for
+	// "tenant_id" or "tenant_ids", is an error.
 	Fields map[string]any `json:"-"`
 }
 

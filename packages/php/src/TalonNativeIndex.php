@@ -241,8 +241,11 @@ final class TalonNativeIndex
         $profile = (bool) ($options['profile'] ?? false);
         $sortBy = isset($options['sort_by']) ? (string) $options['sort_by'] : null;
         // The binary fast path takes only these keys and returns only integer IDs; the engine reads
-        // (and checks) every other filter.
-        $hasExtendedFilter = $this->stringIds || array_diff(array_keys($filter), self::FAST_FILTER_KEYS) !== [];
+        // (and checks) every other filter, and refuses a tenant that is null.
+        $hasTenant = array_key_exists('tenant_id', $filter);
+        $hasExtendedFilter = $this->stringIds
+            || ($hasTenant && $filter['tenant_id'] === null)
+            || array_diff(array_keys($filter), self::FAST_FILTER_KEYS) !== [];
         $hasExtendedOpts = $explain
             || $profile
             || isset($options['field_weights'])
@@ -254,7 +257,6 @@ final class TalonNativeIndex
             || $hasExtendedFilter;
 
         if ($limit <= self::FAST_MAX_LIMIT && $offset === 0 && !$needFacets && !$highlight && !$includeDocs && !$hasExtendedOpts) {
-            $hasTenant = array_key_exists('tenant_id', $filter) && $filter['tenant_id'] !== null;
             $hasYearMin = array_key_exists('year_min', $filter) && $filter['year_min'] !== null;
             $hasYearMax = array_key_exists('year_max', $filter) && $filter['year_max'] !== null;
             $flags = ($needExact ? self::FLAG_EXACT_TOTAL : 0)

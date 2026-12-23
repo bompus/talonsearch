@@ -1,6 +1,6 @@
 use crate::analyzer::lowercase;
 use rustc_hash::FxHashSet;
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{de::Error, Deserialize, Deserializer, Serialize};
 
 pub const MAX_SEARCH_LIMIT: usize = 1000;
 pub const MAX_SEARCH_OFFSET: usize = 10_000;
@@ -19,6 +19,22 @@ where
     D: Deserializer<'de>,
 {
     Ok(Option::deserialize(deserializer)?.unwrap_or_default())
+}
+
+/// The error for a filter that names the tenant without saying which. Reading it as "no filter"
+/// would search every tenant when a caller's variable is empty.
+pub fn missing_tenant(key: &str) -> String {
+    format!("filter `{key}` has no value; leave the key out to cover every tenant")
+}
+
+fn given_tenant<'de, D: Deserializer<'de>>(d: D) -> Result<Option<u32>, D::Error> {
+    let v = Option::deserialize(d)?;
+    v.map(Some).ok_or_else(|| D::Error::custom(missing_tenant("tenant_id")))
+}
+
+fn given_tenants<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Vec<u32>>, D::Error> {
+    let v = Option::deserialize(d)?;
+    v.map(Some).ok_or_else(|| D::Error::custom(missing_tenant("tenant_ids")))
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -149,12 +165,13 @@ impl FieldWeights {
     }
 }
 
+/// In JSON, every field but the tenant can be `null`, which means the same as leaving it out.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FilterSpec {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "given_tenant", skip_serializing_if = "Option::is_none")]
     pub tenant_id: Option<u32>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "given_tenants", skip_serializing_if = "Option::is_none")]
     pub tenant_ids: Option<Vec<u32>>,
     #[serde(default)]
     pub status: Option<String>,

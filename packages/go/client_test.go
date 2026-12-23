@@ -129,6 +129,12 @@ func TestClientTCPAndUnixSocket(t *testing.T) {
 		t.Fatalf("empty TenantIDs slice must fail closed with 0 hits, got %+v err=%v", emptyRes, err)
 	}
 
+	// A tenant given in Fields can be nil by mistake, which must not mean every tenant.
+	_, err = uds.Search(ctx, "articles", "family", &SearchOptions{Filter: &FilterSpec{Fields: map[string]any{"tenant_id": nil}}})
+	if err == nil || !strings.Contains(err.Error(), "filter `tenant_id` has no value") {
+		t.Fatalf("a nil tenant in Fields must be refused, got %v", err)
+	}
+
 	ms, err := uds.MultiSearch(ctx, "articles", []MultiSearchItem{
 		{Q: "family", SearchOptions: SearchOptions{IncludeDocs: true}},
 		{Q: "overtime", SearchOptions: SearchOptions{Limit: 5}},
@@ -259,6 +265,12 @@ func exerciseMapped(t *testing.T, idx mappedIndex) {
 	}
 	if _, err := idx.search("mug", &SearchOptions{Filter: &FilterSpec{Fields: map[string]any{"account_id": nil}}}); err == nil {
 		t.Fatal("a nil filter value must fail closed")
+	}
+	for _, key := range []string{"tenant_id", "tenant_ids"} {
+		_, err := idx.search("mug", &SearchOptions{Filter: &FilterSpec{Fields: map[string]any{key: nil}}})
+		if err == nil || !strings.Contains(err.Error(), "filter `"+key+"` has no value") {
+			t.Fatalf("a nil %s in Fields must be refused: %v", key, err)
+		}
 	}
 	if ok, err := idx.update(mug.UUID, map[string]any{"state": "sold"}); !ok || err != nil {
 		t.Fatalf("update: %v %v", ok, err)

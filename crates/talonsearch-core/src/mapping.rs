@@ -4,7 +4,7 @@
 //! leave the engine, so every transport accepts the same field names, IDs and stored extras.
 
 use crate::analyzer::damerau_levenshtein_bounded;
-use crate::doc::{DocInput, FilterSpec, SearchHit, SearchResponse};
+use crate::doc::{missing_tenant, DocInput, FilterSpec, SearchHit, SearchResponse};
 use crate::schema::{IdType, IndexSchema, UnknownFields};
 use rayon::prelude::*;
 use serde::ser::{SerializeMap, SerializeSeq};
@@ -717,9 +717,30 @@ impl DocMapper {
         serde_json::from_value(Value::Object(out)).map_err(|e| format!("invalid filter: {e}"))
     }
 
+    /// The field that the filter key `k` stands for. An engine key wins only when the caller has not
+    /// given that name to a field.
+    fn filter_slot(&self, k: &str) -> Option<&SlotMap> {
+        let mut slots = self.slots.iter().filter(|m| m.slot.filterable());
+        slots
+            .clone()
+            .find(|m| m.sources[0] == k && m.slot.name() == k)
+            .or_else(|| slots.clone().find(|m| m.sources[0] == k))
+            .or_else(|| slots.find(|m| m.slot.name() == k))
+    }
+
+    /// Whether the filter key `k` says which tenant to search.
+    pub fn is_tenant_filter(&self, k: &str) -> bool {
+        self.filter_slot(k).map_or(k == "tenant_ids", |m| m.slot == Slot::Tenant)
+    }
+
     fn filter_entry(&self, out: &mut Map<String, Value>, k: &str, v: Value) -> Result<(), String> {
         // A blank tenant or year would read as 0, which is a real tenant and no year limit at all.
         let blank = |v: &Value| match v {
+            _ if self.is_tenant_filter(k)
+                && (v.is_null() || v.as_str().is_some_and(|s| s.trim().is_empty())) =>
+            {
+                Err(missing_tenant(k))
+            }
             Value::Null => Err(format!("filter `{k}` cannot be null")),
             Value::String(s) if s.trim().is_empty() => {
                 Err(format!("filter `{k}` needs a number, got an empty string"))
@@ -730,14 +751,7 @@ impl DocMapper {
             Some(_) => Err(format!("filter sets `{key}` twice (once through `{k}`)")),
             None => Ok(()),
         };
-        // An engine key wins only when the caller has not given that name to a field.
-        let field = self
-            .slots
-            .iter()
-            .find(|m| m.slot.filterable() && m.sources[0] == k && m.slot.name() == k)
-            .or_else(|| self.slots.iter().find(|m| m.slot.filterable() && m.sources[0] == k))
-            .or_else(|| self.slots.iter().find(|m| m.slot.filterable() && m.slot.name() == k));
-        let Some(m) = field else {
+        let Some(m) = self.filter_slot(k) else {
             if FILTER_KEYS.contains(&k) {
                 // Query strings and loosely typed callers send numbers as text.
                 let v = match (k, v) {
@@ -751,6 +765,10 @@ impl DocMapper {
                         .map(|t| blank(t).and_then(|()| u32_of(k, t)))
                         .collect::<Result<Vec<_>, _>>()?
                         .into(),
+                    ("tenant_ids", v) => {
+                        blank(&v)?;
+                        v
+                    }
                     (_, v) => v,
                 };
                 return put(k, v);
@@ -776,9 +794,9 @@ impl DocMapper {
         let slot = m.slot;
         let one = |v: &Value| -> Result<Value, String> {
             match slot {
-                _ if v.is_null() => Err(format!("filter `{k}` cannot be null")),
                 Slot::Tenant => blank(v).and_then(|()| u32_of(k, v)).map(Value::from),
                 Slot::Year => blank(v).and_then(|()| year_of(k, v)).map(Value::from),
+                _ if v.is_null() => Err(format!("filter `{k}` cannot be null")),
                 _ => text_of(k, v).map(Value::from),
             }
         };

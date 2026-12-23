@@ -45,7 +45,7 @@ function exerciseMapped(callable $call, string $label): void
     assertTrue($hit['id'] === $mug['uuid'] && $hit['doc']['price'] === 12.5, "{$label}: mapped search");
     assertTrue($call('search', 'mug')['hits'][0]['id'] === $mug['uuid'], "{$label}: default search returns string ID");
     assertTrue($call('search', 'mug', ['filter' => ['account_id' => 8]])['hits'] === [], "{$label}: mapped filter");
-    assertTrue(str_contains($message(fn() => $call('search', 'mug', ['filter' => ['account_id' => null]])), 'null'), "{$label}: null filter fails closed");
+    assertTrue(str_contains($message(fn() => $call('search', 'mug', ['filter' => ['account_id' => null]])), 'filter `account_id` has no value'), "{$label}: null filter fails closed");
     foreach (['facets' => 'did you mean `need_facets`?', 'needFacets' => 'did you mean `need_facets`?', 'filters' => 'did you mean `filter`?', 'limt' => 'did you mean `limit`?', 'tenant_id' => "write it as ['filter' => ['tenant_id' => ...]]", 'x' => 'the options are limit, offset'] as $wrong => $hint) {
         assertTrue(str_contains($message(fn() => $call('search', 'mug', [$wrong => 8])), "unknown option `{$wrong}`; {$hint}"), "{$label}: unknown option {$wrong}");
     }
@@ -306,6 +306,26 @@ try {
                 $badFilterType = true;
             }
             assertTrue($badFilterType, 'FFI rejects non-array filter');
+            $http->createIndex('tenants');
+            $http->upsert('tenants', ['id' => 1, 'title' => 'embedded']);
+            $noTenant = static fn(mixed $v, bool $facets): array => ['filter' => ['tenant_id' => $v], 'need_facets' => $facets];
+            foreach ([[null, false], [null, true], ['', false], ['', true]] as [$tenant, $facets]) {
+                foreach ([
+                    'FFI search' => fn() => $emb->search('embedded', $noTenant($tenant, $facets)),
+                    'FFI sync' => fn() => $emb->sync([], ['tenant_id' => $tenant], true),
+                    'HTTP search' => fn() => $http->search('tenants', 'embedded', $noTenant($tenant, $facets)),
+                    'HTTP sync' => fn() => $http->sync('tenants', [], ['tenant_id' => $tenant], true),
+                ] as $label => $call) {
+                    $refusal = '';
+                    try {
+                        $call();
+                    } catch (\Throwable $e) {
+                        $refusal = $e->getMessage();
+                    }
+                    assertTrue(str_contains($refusal, 'tenant_id'), "{$label} refuses an empty tenant: {$refusal}");
+                }
+            }
+            $http->deleteIndex('tenants');
             $nulBlocked = false;
             try {
                 $emb->search("emb\0edded");

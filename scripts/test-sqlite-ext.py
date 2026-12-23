@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import platform
 import sqlite3
@@ -229,6 +230,19 @@ def main() -> int:
         # Negative / NULL filter predicates fail closed (never match tenant 0 or all rows).
         assert con.execute("SELECT rowid FROM docs WHERE tenant_id = -1").fetchall() == []
         assert con.execute("SELECT rowid FROM docs WHERE year = -5").fetchall() == []
+        for where in ("tenant_id = NULL", "tenant_id IN (NULL)", "tenant_id IS NULL", "filter = NULL"):
+            for match in ("", "docs MATCH 'family' AND "):
+                rows = con.execute(f"SELECT rowid FROM docs WHERE {match}{where}").fetchall()
+                assert rows == [], f"{match}{where} returned {rows}"
+        assert con.execute("SELECT rowid FROM docs WHERE tenant_id = ?", (None,)).fetchall() == []
+        for key in ("tenant_id", "tenant_ids"):
+            try:
+                rows = con.execute(
+                    "SELECT rowid FROM docs WHERE filter = ?", (json.dumps({key: None}),)
+                ).fetchall()
+                raise AssertionError(f"a null {key} in `filter` returned {rows}")
+            except sqlite3.OperationalError as e:
+                assert f"filter `{key}` has no value" in str(e), e
         assert con.execute("SELECT rowid FROM docs WHERE docs MATCH NULL").fetchall() == []
         assert con.execute(
             "SELECT rowid FROM docs WHERE filter = '{\"tenant_id\":10}' AND tenant_id = 20"

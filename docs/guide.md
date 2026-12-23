@@ -91,7 +91,15 @@ Filter with your field name, or with the engine's:
 | `{ "state": { "not": ["draft", "archived"] } }`  | Anything else               |
 | `{ "created_at": { "min": 2024, "max": 2026 } }` | A range of years, inclusive |
 
-An empty list matches nothing. Setting the same field twice, through its two names, is an error, and so is a `null` value for your own field name. In `authorize`, a missing value for any field is an error too, and so is returning nothing, so a missing session value cannot turn into an unfiltered search. Return `{}` where a caller may search everything.
+An empty list matches nothing. Setting the same field twice, through its two names, is an error, and so is a `null` value on an index with your own field names.
+
+**The tenant must have a value when you name it.** A search or sync with `tenant_id`, `tenant_ids` or your own name for it, but without a value, is refused: `undefined`, `null`, `None`, `NaN`, an empty string, or a list with one of these. So `{ "account_id": user.account }` cannot return every customer's documents when `user.account` is missing. Leave the key out to search all of them. In a query string, `account_id=` is refused too, and so is a filter given twice. This does not cover:
+
+- **Other filters.** In JavaScript, one that is `undefined` is left out, so it can be optional. If you keep text identifiers for customers in `category` or `status`, check that you have one before you search.
+- **Go.** A nil `TenantID` or `TenantIDs` in `FilterSpec` means that no tenant was given. Check the pointer first, or give the tenant in `Fields`, where a nil value is an error.
+- **Your own HTTP requests from JavaScript.** `JSON.stringify` drops a key that is `undefined`, and the server cannot see that. `TalonHttpClient` sends the names it dropped in `unset_filters`, beside `filter`, and the server refuses the search if one of them is the tenant: `{ "q": "mug", "filter": {}, "unset_filters": ["account_id"] }`.
+
+In `authorize`, a missing value for any field is an error too, and so is returning nothing, so a missing session value cannot turn into an unfiltered search. Return `{}` where a caller may search everything.
 
 ### `IndexSchema` (`schema.json`)
 

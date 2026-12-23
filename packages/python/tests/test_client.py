@@ -284,6 +284,26 @@ class TalonPythonClientTest(unittest.TestCase):
                             for f in futs:
                                 self.assertEqual(f.result()["hits"][0]["id"], 10)
 
+                        # A tenant without a value never means every tenant.
+                        http.create_index("tenants")
+                        http.upsert("tenants", {"id": 1, "title": "embedded"})
+                        for flt in ({"tenant_id": None}, {"tenant_ids": None}, {"tenant_id": ""}):
+                            key = next(iter(flt))
+                            for call in (
+                                lambda: emb.search("embedded", filter=flt),
+                                lambda: emb.search("embedded", filter=flt, need_facets=True),
+                                lambda: emb.msearch([{"q": "embedded", "filter": flt}]),
+                                lambda: emb.search_structured(
+                                    {"query": {"kind": "match_all"}, "filter": flt}
+                                ),
+                                lambda: emb.sync([], filter=flt, allow_empty=True),
+                                lambda: http.search("tenants", "embedded", filter=flt),
+                                lambda: http.sync("tenants", [], filter=flt, allow_empty=True),
+                            ):
+                                with self.assertRaisesRegex(Exception, key):
+                                    call()
+                        http.delete_index("tenants")
+
                     http.delete_index("articles")
                     self.assertEqual(http.list_indexes(), [])
             finally:

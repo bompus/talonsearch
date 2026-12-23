@@ -608,9 +608,39 @@ fn a_blank_tenant_filter_is_refused_instead_of_meaning_tenant_zero() {
             json!({"year": {"min": ""}}),
             json!({"year": {}}),
         ] {
-            assert!(m.read_filter(f.clone()).is_err(), "{f}");
+            let e = m.read_filter(f.clone()).unwrap_err();
+            let key = f.as_object().unwrap().keys().next().unwrap();
+            let tenant = key.starts_with("tenant");
+            assert_eq!(e.contains(&format!("filter `{key}` has no value")), tenant, "{f}: {e}");
         }
+        assert_eq!(m.read_filter(json!({"tenant_ids": []})).unwrap().tenant_ids, Some(vec![]));
     }
+}
+
+#[test]
+fn a_filter_in_json_can_leave_out_the_tenant_but_not_make_it_null() {
+    for key in ["tenant_id", "tenant_ids"] {
+        let e = serde_json::from_value::<FilterSpec>(json!({ key: null })).unwrap_err();
+        assert!(e.to_string().contains(&format!("filter `{key}` has no value")), "{e}");
+    }
+    assert!(serde_json::from_value::<FilterSpec>(json!({"status": null})).unwrap().is_empty());
+    for f in [FilterSpec::default(), FilterSpec { tenant_id: Some(7), ..FilterSpec::default() }] {
+        let raw = serde_json::to_string(&f).unwrap();
+        assert_eq!(serde_json::from_str::<FilterSpec>(&raw).unwrap(), f, "{raw}");
+    }
+}
+
+#[test]
+fn only_the_name_of_the_tenant_is_a_tenant_filter() {
+    let tenants = |fields: Value| {
+        let schema: IndexSchema = serde_json::from_value(json!({ "fields": fields })).unwrap();
+        let m = talonsearch_core::DocMapper::new(&schema);
+        let keys = ["tenant_id", "tenant_ids", "account_id", "status", "kind", "nope"];
+        keys.into_iter().filter(|k| m.is_tenant_filter(k)).collect::<Vec<_>>()
+    };
+    assert_eq!(tenants(json!({})), ["tenant_id", "tenant_ids"]);
+    let own = json!({"tenant_id": "account_id", "category": "kind"});
+    assert_eq!(tenants(own), ["tenant_id", "tenant_ids", "account_id"]);
 }
 
 #[test]

@@ -295,8 +295,12 @@ class TalonNativeIndex:
         off = max(0, int(offset))
         flt = filter or {}
         # The binary fast path takes only these keys and returns only integer IDs; the engine
-        # reads (and checks) every other filter.
-        fast = not self._string_ids and _FAST_FILTER_KEYS.issuperset(flt)
+        # reads (and checks) every other filter, and refuses a tenant that is None.
+        fast = (
+            not self._string_ids
+            and _FAST_FILTER_KEYS.issuperset(flt)
+            and flt.get("tenant_id", 0) is not None
+        )
         if (
             lim <= _FAST_MAX_LIMIT
             and off == 0
@@ -313,7 +317,7 @@ class TalonNativeIndex:
             and snippet_chars is None
             and fast
         ):
-            has_tenant = flt.get("tenant_id") is not None
+            has_tenant = "tenant_id" in flt
             has_year_min = flt.get("year_min") is not None
             has_year_max = flt.get("year_max") is not None
             flags = (

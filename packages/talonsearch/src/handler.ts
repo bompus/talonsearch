@@ -1,4 +1,4 @@
-import { lacksValue } from "./batch.ts";
+import { lacksValue, missingTenant } from "./batch.ts";
 import { TalonHttpError, type TalonHttpClient } from "./http.ts";
 import { checkHandlerOptions, isPlainObject } from "./options.ts";
 import type {
@@ -132,6 +132,41 @@ function parseStrictUintParam(name: string, raw: string | null): number | undefi
     );
   }
   return n;
+}
+
+/** A filter in the query string. With two values for one, the caller could mean either. */
+function filterParam(params: URLSearchParams, key: string): string | null {
+  if (params.getAll(key).length > 1) {
+    throw new BadRequestError("invalid_filter", `query parameter \`${key}\` is repeated`);
+  }
+  return params.get(key);
+}
+
+function filterFromParams(params: URLSearchParams, filterFields: ReadonlySet<string>): FilterSpec {
+  const out: FilterSpec & AnyDoc = {};
+  for (const key of ["tenant_id", "year_min", "year_max"] as const) {
+    const raw = filterParam(params, key);
+    if (key === "tenant_id" && raw === "") {
+      throw new BadRequestError("invalid_filter", missingTenant(key));
+    }
+    const n = parseStrictUintParam(key, raw);
+    if (n !== undefined) {
+      out[key] = n;
+    }
+  }
+  for (const key of ["status", "category"] as const) {
+    const raw = filterParam(params, key);
+    if (raw) {
+      out[key] = raw;
+    }
+  }
+  for (const key of filterFields) {
+    if (!ALLOWED_GET_PARAMS.has(key) && params.has(key)) {
+      // The backend knows whether this is the tenant. It refuses one that is undefined.
+      out[key] = filterParam(params, key) || undefined;
+    }
+  }
+  return out;
 }
 
 function parseBoolParam(name: string, raw: string | null, defaultValue: boolean): boolean {
@@ -318,8 +353,14 @@ function parseStrictFilterObject(raw: unknown, filterFields: ReadonlySet<string>
   }
   const out: FilterSpec & AnyDoc = {};
   for (const key of filterFields) {
-    if (!ALLOWED_FILTER_KEYS.has(key) && obj[key] !== undefined && obj[key] !== null) {
-      out[key] = obj[key];
+    if (!ALLOWED_FILTER_KEYS.has(key) && Object.hasOwn(obj, key)) {
+      // The backend knows whether this is the tenant. It refuses one that is undefined.
+      out[key] = obj[key] ?? undefined;
+    }
+  }
+  for (const key of ["tenant_id", "tenant_ids"]) {
+    if (obj[key] === null) {
+      throw new BadRequestError("invalid_filter", missingTenant(key));
     }
   }
   for (const key of ["tenant_id", "year_min", "year_max"] as const) {
@@ -345,7 +386,7 @@ function parseStrictFilterObject(raw: unknown, filterFields: ReadonlySet<string>
     }
     out[key] = val;
   }
-  if (obj["tenant_ids"] !== undefined && obj["tenant_ids"] !== null) {
+  if (obj["tenant_ids"] !== undefined) {
     if (!Array.isArray(obj["tenant_ids"])) {
       throw new BadRequestError("invalid_filter", "filter.tenant_ids must be an array of integers");
     }
@@ -369,42 +410,20 @@ function parseStrictFilterObject(raw: unknown, filterFields: ReadonlySet<string>
   return out;
 }
 
-function pickOverride<K extends keyof FilterSpec>(
-  base: FilterSpec,
-  override: FilterSpec,
-  key: K,
-): FilterSpec[K] {
-  return Object.hasOwn(override, key) && override[key] !== undefined ? override[key] : base[key];
-}
-
 function mergeFilter(base: FilterSpec, override: unknown): FilterSpec {
   if (!isPlainObject(override)) {
     throw new Error("authorize() must return a plain object as the filter");
   }
-  const own: AnyDoc = {};
-  for (const [key, value] of Object.entries(override)) {
+  const merged = new Map<string, unknown>(Object.entries(base));
+  // Also the properties that a loop would skip: a filter that goes unnoticed widens the search.
+  for (const key of Object.getOwnPropertyNames(override)) {
+    const value = override[key];
     if (lacksValue(value)) {
       throw new Error(`authorize() returned no value for filter field \`${key}\``);
     }
-    if (!ALLOWED_FILTER_KEYS.has(key)) {
-      own[key] = value;
-    }
+    merged.set(key, value);
   }
-  const engine = override as FilterSpec;
-  return {
-    ...base,
-    ...own,
-    tenant_id: pickOverride(base, engine, "tenant_id"),
-    tenant_ids: pickOverride(base, engine, "tenant_ids"),
-    status: pickOverride(base, engine, "status"),
-    statuses: pickOverride(base, engine, "statuses"),
-    exclude_statuses: pickOverride(base, engine, "exclude_statuses"),
-    category: pickOverride(base, engine, "category"),
-    categories: pickOverride(base, engine, "categories"),
-    exclude_categories: pickOverride(base, engine, "exclude_categories"),
-    year_min: pickOverride(base, engine, "year_min"),
-    year_max: pickOverride(base, engine, "year_max"),
-  };
+  return Object.fromEntries(merged);
 }
 
 async function readBoundedText(req: Request, maxBodyBytes: number): Promise<string | null> {
@@ -549,18 +568,7 @@ export function createTalonHandler(
         simpleQuery = rawQ.trim();
         limit = clampLimit(params.get("limit"), defaultLimit, maxLimit);
         offset = clampOffset(params.get("offset"));
-        filter = {
-          tenant_id: parseStrictUintParam("tenant_id", params.get("tenant_id")),
-          status: params.get("status") || undefined,
-          category: params.get("category") || undefined,
-          year_min: parseStrictUintParam("year_min", params.get("year_min")),
-          year_max: parseStrictUintParam("year_max", params.get("year_max")),
-          ...Object.fromEntries(
-            [...filterFields]
-              .filter((k) => !ALLOWED_GET_PARAMS.has(k) && params.get(k))
-              .map((k) => [k, params.get(k)]),
-          ),
-        };
+        filter = filterFromParams(params, filterFields);
         sortBy = parseStrictSortBy(params.get("sort_by"));
         const rawPre = params.get("highlight_pre");
         if (rawPre !== null && rawPre !== "") {
