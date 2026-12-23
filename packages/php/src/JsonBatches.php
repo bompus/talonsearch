@@ -9,6 +9,15 @@ final class JsonBatches
 {
     private const MAX_DOCS = 20_000;
     private const MAX_BYTES = 16 * 1024 * 1024;
+    private const SEARCH_OPTIONS = [
+        'limit', 'offset', 'filter', 'exclude_terms', 'field_weights', 'sort_by', 'need_exact_total',
+        'need_facets', 'enable_proximity_boost', 'highlight_body', 'include_docs', 'highlight_pre',
+        'highlight_post', 'snippet_chars', 'explain', 'profile',
+    ];
+    private const FILTERS = [
+        'tenant_id', 'tenant_ids', 'status', 'statuses', 'exclude_statuses', 'category', 'categories',
+        'exclude_categories', 'year_min', 'year_max',
+    ];
 
     /**
      * Yields JSON arrays small enough for one request. Accepts one document (an array with string
@@ -37,6 +46,45 @@ final class JsonBatches
         if ($parts !== []) {
             yield '[' . implode(',', $parts) . ']';
         }
+    }
+
+    /**
+     * Refuses a search option that does not exist, and names the right one.
+     *
+     * @param array<mixed> $options
+     */
+    public static function checkSearchOptions(array $options): void
+    {
+        foreach ($options as $name => $_) {
+            if (!in_array($name, self::SEARCH_OPTIONS, true)) {
+                $hint = in_array($name, self::FILTERS, true)
+                    ? "write it as ['filter' => ['{$name}' => ...]]"
+                    : self::closestOption((string) $name);
+                throw new \InvalidArgumentException("search: unknown option `{$name}`; {$hint}");
+            }
+        }
+    }
+
+    /** Names the option that contains `$name`, is contained in it, or is at most two letters away. */
+    private static function closestOption(string $name): string
+    {
+        $plain = static fn(string $s): string => strtolower(str_replace(['_', '-'], '', $s));
+        $given = $plain($name);
+        $best = null;
+        $bestDistance = 3;
+        foreach (self::SEARCH_OPTIONS as $option) {
+            $known = $plain($option);
+            $part = min(strlen($given), strlen($known)) >= 4
+                && (str_contains($known, $given) || str_contains($given, $known));
+            $distance = $given === $known ? 0 : ($part ? 1 : levenshtein($given, $known));
+            if ($distance < $bestDistance && $distance < strlen($given)) {
+                $best = $option;
+                $bestDistance = $distance;
+            }
+        }
+        return $best !== null
+            ? "did you mean `{$best}`?"
+            : 'the options are ' . implode(', ', self::SEARCH_OPTIONS);
     }
 
     /** @param int|string|iterable<int|string> $ids @return list<int|string> */

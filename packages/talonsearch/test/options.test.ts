@@ -103,6 +103,42 @@ describe("options in the wrong place or misspelled", () => {
   });
 });
 
+test("the HTTP client refuses unknown options before it sends anything", async () => {
+  const sent: unknown[] = [];
+  const client = new TalonHttpClient({
+    fetch: ((_url: string, init: RequestInit) => {
+      sent.push(JSON.parse(init.body as string));
+      return Promise.resolve(Response.json({ hits: [], total_hits: 0, results: [] }));
+    }) as unknown as typeof fetch,
+  });
+  expect(() => new TalonHttpClient({ base_url: "http://search:7700" } as object)).toThrow(
+    "TalonHttpClient: unknown option `base_url`; did you mean `baseUrl`?",
+  );
+  const facets = { facets: true } as object;
+  const right = "search: unknown option `facets`; did you mean `need_facets`?";
+  const query = { kind: "match_all" } as const;
+  await expect(client.search("docs", "mug", facets)).rejects.toThrow(right);
+  await expect(client.index("docs").search("mug", facets)).rejects.toThrow(right);
+  await expect(client.searchStructured("docs", { query, ...facets })).rejects.toThrow(right);
+  await expect(client.msearch("docs", [{ q: "mug" }, { q: "mug", ...facets }])).rejects.toThrow(
+    right,
+  );
+  await expect(client.search("docs", "mug", { tenant_id: 7 } as object)).rejects.toThrow(
+    "write it as { filter: { tenant_id: ... } }",
+  );
+  expect(sent).toEqual([]);
+
+  // Over HTTP `query` can be text, and `highlight_body` can stand beside either kind of query.
+  const requests = [
+    { q: "mug", need_facets: true },
+    { query: "mug", highlight_body: true },
+    { query, highlight_body: true },
+  ];
+  await client.msearch("docs", requests as { q: string }[]);
+  await client.search("docs", "mug", { limit: 1 });
+  expect(sent).toEqual([{ requests }, { q: "mug", limit: 1 }]);
+});
+
 test("a structured search for part of a word returns snippets", () => {
   const queries: QueryKind[] = [
     { kind: "infix", needle: "ackpac", highlight_body: true },

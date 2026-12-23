@@ -1,4 +1,5 @@
 import { assertDocId, syncFilter, takeBatches } from "./batch.ts";
+import { checkClientOptions, checkHttpRequest, checkSearchOptions } from "./options.ts";
 import type {
   DocId,
   DocInput,
@@ -352,6 +353,7 @@ export class TalonHttpClient {
   private readonly fetchImpl: typeof fetch;
 
   constructor(options: HttpClientOptions = {}) {
+    checkClientOptions(options);
     const bunGlobal = (globalThis as { Bun?: BunGlobalLike }).Bun;
     if (options.unix && !options.fetch && !bunGlobal) {
       throw new Error(
@@ -633,6 +635,7 @@ export class TalonHttpClient {
     query: string,
     opts?: SimpleSearchOptions,
   ): Promise<SearchResponse<D, Id>> {
+    checkSearchOptions(opts);
     return this.requestJson("POST", `/indexes/${encodeURIComponent(index)}/search`, {
       q: query,
       ...opts,
@@ -643,6 +646,7 @@ export class TalonHttpClient {
     index: string,
     req: SearchRequest,
   ): Promise<SearchResponse<D, Id>> {
+    checkHttpRequest(req);
     return this.requestJson("POST", `/indexes/${encodeURIComponent(index)}/search`, req);
   }
 
@@ -650,6 +654,7 @@ export class TalonHttpClient {
     index: string,
     requests: MultiSearchItem[],
   ): Promise<{ results: SearchResponse<D, Id>[] }> {
+    requests.forEach(checkHttpRequest);
     return this.requestJson("POST", `/indexes/${encodeURIComponent(index)}/msearch`, { requests });
   }
 }

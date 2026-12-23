@@ -223,6 +223,7 @@ final class TalonNativeIndex
     public function search(string $query, array $options = []): array
     {
         $h = $this->requireHandle();
+        JsonBatches::checkSearchOptions($options);
         $limit = max(1, (int) ($options['limit'] ?? 20));
         $offset = max(0, (int) ($options['offset'] ?? 0));
         $rawFilter = $options['filter'] ?? null;

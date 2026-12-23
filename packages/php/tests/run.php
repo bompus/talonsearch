@@ -46,6 +46,11 @@ function exerciseMapped(callable $call, string $label): void
     assertTrue($call('search', 'mug')['hits'][0]['id'] === $mug['uuid'], "{$label}: default search returns string ID");
     assertTrue($call('search', 'mug', ['filter' => ['account_id' => 8]])['hits'] === [], "{$label}: mapped filter");
     assertTrue(str_contains($message(fn() => $call('search', 'mug', ['filter' => ['account_id' => null]])), 'null'), "{$label}: null filter fails closed");
+    foreach (['facets' => 'did you mean `need_facets`?', 'needFacets' => 'did you mean `need_facets`?', 'filters' => 'did you mean `filter`?', 'limt' => 'did you mean `limit`?', 'tenant_id' => "write it as ['filter' => ['tenant_id' => ...]]", 'x' => 'the options are limit, offset'] as $wrong => $hint) {
+        assertTrue(str_contains($message(fn() => $call('search', 'mug', [$wrong => 8])), "unknown option `{$wrong}`; {$hint}"), "{$label}: unknown option {$wrong}");
+    }
+    assertTrue(str_contains($message(fn() => $call('msearch', [['q' => 'mug', 'facets' => true]])), 'did you mean `need_facets`?'), "{$label}: unknown option in msearch");
+    assertTrue(str_contains($message(fn() => $call('searchStructured', ['query' => ['kind' => 'match_all'], 'facets' => true])), 'unknown '), "{$label}: unknown option in searchStructured");
     assertTrue($call('update', $mug['uuid'], ['state' => 'sold']) === ['count' => 1, 'missing' => []], "{$label}: update one");
     assertTrue($call('getDoc', $mug['uuid']) == ['state' => 'sold'] + $mug, "{$label}: update keeps other fields");
     assertTrue($call('update', 'none', ['price' => 1]) === ['count' => 0, 'missing' => ['none']], "{$label}: update missing");

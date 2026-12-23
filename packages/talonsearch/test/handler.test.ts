@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { createTalonHandler, createTalonNodeHandler } from "../src/handler.ts";
 import { TalonNativeIndex } from "../src/native.ts";
+import type { TalonHandlerOptions } from "../src/handler.ts";
 import type { SearchResponse } from "../src/types.ts";
 
 let tmpDir = "";
@@ -186,6 +187,56 @@ describe("talonsearch/handler (Fetch + Node adapters)", () => {
       }),
     );
     expect(badPostExcl.status).toBe(400);
+  });
+
+  test("a misspelled or unusable authorize stops the handler from being made", () => {
+    const authorise = { authorise: () => ({ tenant_id: 7 }) } as object;
+    for (const make of [createTalonHandler, createTalonNodeHandler]) {
+      expect(() => make(index, authorise)).toThrow(
+        "unknown option `authorise`; did you mean `authorize`?",
+      );
+      expect(() => make(index, { max_limit: 5 } as object)).toThrow("did you mean `maxLimit`?");
+      for (const authorize of [undefined, null, { tenant_id: 7 }]) {
+        expect(() => make(index, { authorize } as unknown as TalonHandlerOptions)).toThrow(
+          "`authorize` must be a function",
+        );
+      }
+    }
+  });
+
+  test("an authorize result that is no filter never widens a search", async () => {
+    class OtherResponse {
+      readonly #status = 403;
+      get status() {
+        return this.#status;
+      }
+    }
+    const search = async (decision: unknown) => {
+      const handler = createTalonHandler(index, { authorize: () => decision as object });
+      const res = await handler(new Request("http://localhost/search?q=leave"));
+      return { status: res.status, hits: ((await res.json()) as Partial<SearchResponse>).hits };
+    };
+    for (const decision of [
+      ...[undefined, null, false, true, 0, 7, "", "7", [], [7]],
+      ...[new Map([["tenant_id", 7]]), new OtherResponse(), () => ({ tenant_id: 7 })],
+      ...[{ filter: null }, { filter: [] }, { filter: true }, { filter: new Map() }],
+    ]) {
+      expect([decision, await search(decision)]).toEqual([
+        decision,
+        { status: 500, hits: undefined },
+      ]);
+    }
+    for (const decision of [{ tenantId: 7 }, { filters: { tenant_id: 7 } }, { limits: 5 }]) {
+      const { status, hits } = await search(decision);
+      expect(status).toBeGreaterThanOrEqual(400);
+      expect(hits).toBeUndefined();
+    }
+    expect((await search({ tenant_id: 7 })).hits?.map((h) => h.id)).toEqual([1]);
+    expect((await search(Object.assign(Object.create(null), { tenant_id: 7 }))).hits?.length).toBe(
+      1,
+    );
+    // The one way to say that a caller may search everything.
+    expect((await search({})).hits?.length).toBe(2);
   });
 
   test("createTalonNodeHandler works over real node:http server", async () => {

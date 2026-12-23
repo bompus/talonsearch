@@ -1,3 +1,5 @@
+import type { TalonHandlerOptions } from "./handler.ts";
+import type { HttpClientOptions } from "./http.ts";
 import type {
   FilterSpec,
   IndexSchema,
@@ -39,6 +41,22 @@ const FILTER = namesOf<FilterSpec>({
   year_max: true,
 });
 const SYNC = namesOf<SyncOptions>({ filter: true, allowEmpty: true });
+const HANDLER = namesOf<TalonHandlerOptions>({
+  authorize: true,
+  maxLimit: true,
+  defaultLimit: true,
+  filterFields: true,
+  maxBodyBytes: true,
+  corsOrigin: true,
+  allowIncludeDocs: true,
+});
+const CLIENT = namesOf<HttpClientOptions>({
+  baseUrl: true,
+  unix: true,
+  headers: true,
+  timeoutMs: true,
+  fetch: true,
+});
 const SHARED = {
   limit: true,
   offset: true,
@@ -58,6 +76,12 @@ const SHARED = {
 } as const;
 const SEARCH = namesOf<SimpleSearchOptions>({ highlight_body: true, ...SHARED });
 const STRUCTURED = namesOf<SearchRequest>({ query: true, ...SHARED });
+const HTTP_REQUEST = namesOf<SearchRequest & SimpleSearchOptions & { q: string }>({
+  q: true,
+  query: true,
+  highlight_body: true,
+  ...SHARED,
+});
 
 /** Refuses an option that `names` does not have. */
 function check(
@@ -93,7 +117,21 @@ export function checkSyncOptions(given: object): void {
   check("sync", given, SYNC, inFilter);
 }
 
-export function checkSearchOptions(given: object): void {
+/** A handler without its `authorize` answers everyone, so one that cannot be called is refused. */
+export function checkHandlerOptions(given: TalonHandlerOptions): void {
+  check("createTalonHandler", given, HANDLER);
+  if ("authorize" in given && typeof given.authorize !== "function") {
+    throw new TypeError(
+      "createTalonHandler: `authorize` must be a function; leave it out to answer everyone",
+    );
+  }
+}
+
+export function checkClientOptions(given: object): void {
+  check("TalonHttpClient", given, CLIENT);
+}
+
+export function checkSearchOptions(given: object | undefined): void {
   check("search", given, SEARCH, inFilter);
 }
 
@@ -103,6 +141,11 @@ export function checkSearchRequest(given: object): void {
       ? "write it inside `query`, as { query: { kind: ..., highlight_body: true } }"
       : inFilter(key),
   );
+}
+
+/** A whole search request to the server, which takes every option beside either kind of query. */
+export function checkHttpRequest(given: object): void {
+  check("search", given, HTTP_REQUEST, inFilter);
 }
 
 function inFilter(key: string): string | undefined {

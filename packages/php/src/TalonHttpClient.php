@@ -96,34 +96,10 @@ final class TalonHttpClient
      */
     public function search(string $index, string $query, array $options = []): array
     {
-        $payload = ['q' => $query];
-        foreach (
-            [
-                'limit',
-                'offset',
-                'filter',
-                'exclude_terms',
-                'field_weights',
-                'sort_by',
-                'need_exact_total',
-                'need_facets',
-                'enable_proximity_boost',
-                'highlight_body',
-                'include_docs',
-                'highlight_pre',
-                'highlight_post',
-                'snippet_chars',
-                'explain',
-                'profile',
-            ] as $key
-        ) {
-            if (array_key_exists($key, $options) && $options[$key] !== null) {
-                $val = $options[$key];
-                if ($key === 'filter' && $val === []) {
-                    $val = new \stdClass();
-                }
-                $payload[$key] = $val;
-            }
+        JsonBatches::checkSearchOptions($options);
+        $payload = ['q' => $query] + array_filter($options, static fn(mixed $v): bool => $v !== null);
+        if (($payload['filter'] ?? null) === []) {
+            $payload['filter'] = new \stdClass();
         }
         return $this->requestJson(
             'POST',
@@ -151,6 +127,10 @@ final class TalonHttpClient
      */
     public function msearch(string $index, array $requests): array
     {
+        foreach ($requests as $request) {
+            unset($request['q'], $request['query']);
+            JsonBatches::checkSearchOptions($request);
+        }
         return $this->requestJson(
             'POST',
             '/indexes/' . rawurlencode($index) . '/msearch',

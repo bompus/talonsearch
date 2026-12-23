@@ -91,7 +91,7 @@ Filter with your field name, or with the engine's:
 | `{ "state": { "not": ["draft", "archived"] } }`  | Anything else               |
 | `{ "created_at": { "min": 2024, "max": 2026 } }` | A range of years, inclusive |
 
-An empty list matches nothing. Setting the same field twice, through its two names, is an error, and so is a `null` value for your own field name. In `authorize`, a missing value for any field is an error too, so a missing session value cannot turn into an unfiltered search.
+An empty list matches nothing. Setting the same field twice, through its two names, is an error, and so is a `null` value for your own field name. In `authorize`, a missing value for any field is an error too, and so is returning nothing, so a missing session value cannot turn into an unfiltered search. Return `{}` where a caller may search everything.
 
 ### `IndexSchema` (`schema.json`)
 

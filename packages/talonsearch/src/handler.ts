@@ -1,5 +1,6 @@
 import { lacksValue } from "./batch.ts";
 import { TalonHttpError, type TalonHttpClient } from "./http.ts";
+import { checkHandlerOptions } from "./options.ts";
 import type {
   AnyDoc,
   DocId,
@@ -36,9 +37,7 @@ export type TalonAuthorizeResult =
   | Response
   | FilterSpec
   | AnyDoc
-  | { filter?: FilterSpec | AnyDoc; limit?: number }
-  | undefined
-  | void;
+  | { filter?: FilterSpec | AnyDoc; limit?: number };
 
 export interface TalonHandlerOptions {
   /** Maximum `limit` accepted from callers (default `100`). */
@@ -62,8 +61,9 @@ export interface TalonHandlerOptions {
   /**
    * Server-side auth / multi-tenant ACL hook. Return a `Response` to reject (e.g. 401/403),
    * or return a filter / `{ filter, limit }` whose fields override any client-supplied values. Your
-   * own field names work here too. A field returned as `undefined` or `null` is an error, so a
-   * missing session value cannot turn into an unfiltered search.
+   * own field names work here too. Returning nothing, or a field that is `undefined` or `null`, is
+   * an error, so a missing session value cannot turn into an unfiltered search. Return `{}` to add
+   * no filter.
    */
   authorize?: (
     req: Request,
@@ -377,9 +377,19 @@ function pickOverride<K extends keyof FilterSpec>(
   return Object.hasOwn(override, key) && override[key] !== undefined ? override[key] : base[key];
 }
 
-function mergeFilter(base: FilterSpec, override?: FilterSpec | AnyDoc): FilterSpec {
-  if (!override) {
-    return base;
+/** Anything else, such as `false`, a Map or another library's `Response`, may show no fields. */
+function isPlainObject(value: unknown): value is AnyDoc {
+  if (typeof value !== "object" || value === null) {
+    return false;
+  }
+  const proto: unknown = Object.getPrototypeOf(value);
+  // `Object.prototype` differs between realms, but it is always the end of the chain.
+  return proto === null || Object.getPrototypeOf(proto) === null;
+}
+
+function mergeFilter(base: FilterSpec, override: unknown): FilterSpec {
+  if (!isPlainObject(override)) {
+    throw new Error("authorize() must return a plain object as the filter");
   }
   const own: AnyDoc = {};
   for (const [key, value] of Object.entries(override)) {
@@ -465,9 +475,7 @@ function jsonResponse(
   return new Response(JSON.stringify(payload), { status, headers });
 }
 
-function isFilterOverrideWrapper(
-  value: Exclude<TalonAuthorizeResult, Response | undefined | void>,
-): value is { filter?: FilterSpec | AnyDoc; limit?: number } {
+function isFilterOverrideWrapper(value: AnyDoc): boolean {
   const keys = Object.keys(value);
   const wrapperKeys = keys.filter((k) => k === "filter" || k === "limit").length;
   if (wrapperKeys > 0 && wrapperKeys < keys.length) {
@@ -488,6 +496,7 @@ export function createTalonHandler(
   backend: TalonHandlerBackend,
   options: TalonHandlerOptions = {},
 ): (req: Request) => Promise<Response> {
+  checkHandlerOptions(options);
   const resolved = resolveBackend(backend);
   const maxLimit = Math.max(1, Math.floor(options.maxLimit ?? 100));
   const defaultLimit = clampLimit(options.defaultLimit ?? 20, 20, maxLimit);
@@ -783,7 +792,7 @@ export function createTalonHandler(
       }
 
       if (options.authorize) {
-        const decision = await options.authorize(req, {
+        const decision: unknown = await options.authorize(req, {
           query: simpleQuery,
           request: structuredReq,
           filter,
@@ -803,18 +812,18 @@ export function createTalonHandler(
           }
           return decision;
         }
-        if (decision) {
-          if (isFilterOverrideWrapper(decision)) {
-            if (Object.hasOwn(decision, "filter") && !decision.filter) {
-              throw new Error("authorize() returned `filter` with no value");
-            }
-            filter = mergeFilter(filter, decision.filter);
-            if (decision.limit !== undefined) {
-              limit = clampLimit(decision.limit, defaultLimit, maxLimit);
-            }
-          } else {
-            filter = mergeFilter(filter, decision);
+        if (!isPlainObject(decision)) {
+          throw new Error("authorize() must return a Response or a plain object");
+        }
+        if (isFilterOverrideWrapper(decision)) {
+          if (Object.hasOwn(decision, "filter")) {
+            filter = mergeFilter(filter, decision["filter"]);
           }
+          if (decision["limit"] !== undefined) {
+            limit = clampLimit(decision["limit"], defaultLimit, maxLimit);
+          }
+        } else {
+          filter = mergeFilter(filter, decision);
         }
       }
 
