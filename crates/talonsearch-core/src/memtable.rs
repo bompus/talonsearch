@@ -782,12 +782,15 @@ impl L0Memtable {
                 let found = if field_mask == FieldMask::All && field_weights.is_none() {
                     match_phrase_with_slop(&term_pos, slop)
                 } else {
-                    let keep = |at: &&[u32]| -> Vec<u32> {
-                        let has = |p| field_mask.has(p) && field_weights.is_none_or(|fw| fw.has(p));
-                        at.iter().copied().filter(|&p| has(p)).collect()
-                    };
-                    let wanted: Vec<Vec<u32>> = term_pos.iter().map(keep).collect();
-                    let slices: Vec<&[u32]> = wanted.iter().map(Vec::as_slice).collect();
+                    let has = |p| field_mask.has(p) && field_weights.is_none_or(|fw| fw.has(p));
+                    // A word that the phrase repeats has one list, which is copied once.
+                    let mut wanted: FxHashMap<*const u32, Vec<u32>> = FxHashMap::default();
+                    for at in &term_pos {
+                        let keep = || at.iter().copied().filter(|&p| has(p)).collect();
+                        wanted.entry(at.as_ptr()).or_insert_with(keep);
+                    }
+                    let slices: Vec<&[u32]> =
+                        term_pos.iter().map(|at| wanted[&at.as_ptr()].as_slice()).collect();
                     match_phrase_with_slop(&slices, slop)
                 };
                 if let Some((in_title, first_body_pos)) = found {
