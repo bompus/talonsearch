@@ -551,7 +551,7 @@ test("a read-only server refuses flush, compact and persist with 403", async () 
   const p = spawn(
     path.join(path.dirname(BIN), `talonsearchd${exe}`),
     [...args, "--read-only-live"],
-    { stdio: ["ignore", "pipe", "ignore"] },
+    { env: { ...process.env, TALONSEARCH_HTTP_UNIX: "" }, stdio: ["ignore", "pipe", "ignore"] },
   );
   try {
     await new Promise((done) => p.stdout.once("data", done));

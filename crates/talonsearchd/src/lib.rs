@@ -2505,6 +2505,19 @@ impl Default for ServerOptions {
     }
 }
 
+fn listen_tcp(addr: &str) -> std::io::Result<TcpListener> {
+    TcpListener::bind(addr).map_err(|e| match e.kind() {
+        ErrorKind::AddrInUse => {
+            let why = format!(
+                "{addr} is already in use: stop the program that listens there, or choose another \
+                 address (`--http` of talonsearchd, `http` in the configuration file of talonsearch)"
+            );
+            std::io::Error::new(e.kind(), why)
+        }
+        _ => e,
+    })
+}
+
 /// Listens at `path`. Replaces a socket that a stopped server has left there, and nothing else.
 #[cfg(unix)]
 fn listen_unix(path: &Path) -> std::io::Result<UnixListener> {
@@ -2517,7 +2530,9 @@ fn listen_unix(path: &Path) -> std::io::Result<UnixListener> {
             Err(e) if e.kind() == ErrorKind::ConnectionRefused => fs::remove_file(path)?,
             Err(e) if e.kind() == ErrorKind::NotFound => {}
             Err(e) => {
-                let why = format!(" may be in use ({e}): remove it, or choose another path");
+                let why = format!(
+                    " may be in use ({e}): find out what listens there, or choose another path"
+                );
                 return fail(e.kind(), &why);
             }
             Ok(_) => {
@@ -2574,19 +2589,15 @@ pub fn serve(opts: ServerOptions) -> std::io::Result<()> {
     let mut joins = Vec::new();
     let mut listeners_desc = Vec::new();
 
-    if let Some(addr) = http_addr {
-        let listener = TcpListener::bind(&addr).map_err(|e| match e.kind() {
-            ErrorKind::AddrInUse => std::io::Error::new(
-                e.kind(),
-                format!(
-                    "{addr} is already in use: stop the program that listens there, or choose \
-                     another address (`--http` of talonsearchd, `http` in the configuration file of \
-                     talonsearch)"
-                ),
-            ),
-            _ => e,
-        })?;
-        listeners_desc.push(format!("http://{addr}"));
+    // Nothing is served before every address is taken.
+    let tcp = http_addr.as_deref().map(listen_tcp).transpose()?;
+    listeners_desc.extend(http_addr.map(|addr| format!("http://{addr}")));
+    #[cfg(unix)]
+    let unix = http_unix.as_deref().map(listen_unix).transpose()?;
+    #[cfg(unix)]
+    listeners_desc.extend(http_unix.map(|path| format!("unix://{}", path.display())));
+
+    if let Some(listener) = tcp {
         let rt_c = Arc::clone(&runtime);
         joins.push(thread::spawn(move || {
             for res in listener.incoming() {
@@ -2605,9 +2616,7 @@ pub fn serve(opts: ServerOptions) -> std::io::Result<()> {
     }
 
     #[cfg(unix)]
-    if let Some(sock_path) = http_unix {
-        let listener = listen_unix(&sock_path)?;
-        listeners_desc.push(format!("unix://{}", sock_path.display()));
+    if let Some(listener) = unix {
         let rt_c = Arc::clone(&runtime);
         joins.push(thread::spawn(move || {
             for res in listener.incoming() {
