@@ -1,7 +1,9 @@
 use std::env;
 use std::fs;
 use std::path::PathBuf;
-use talonsearch_cdc_common::{default_cdc_threads, open_mapped_engines, parse_bool_flag};
+use talonsearch_cdc_common::{
+    db_env, default_cdc_threads, env_value, open_mapped_engines, parse_bool_flag, ParsedDbUrl,
+};
 use talonsearch_core::schema::IndexSchema;
 use talonsearch_mysql_cdc::wire::{
     parse_mysql_url, run_replication_stream, MysqlReplConfig, SslMode,
@@ -68,63 +70,19 @@ fn main() -> std::io::Result<()> {
         }
     }
 
-    let mut host = "127.0.0.1".to_owned();
-    let mut port: u16 = 3306;
-    let mut user = "root".to_owned();
-    let mut password: Option<String> = None;
-    let mut database: Option<String> = None;
-    let mut ssl_mode = SslMode::Prefer;
-    let mut ssl_root_cert: Option<PathBuf> = None;
-
-    if let Ok(db_url) = env::var("MYSQL_URL") {
-        if !db_url.is_empty() {
-            if let Some(db) = parse_mysql_url(&db_url)?.apply_to(
-                &mut host,
-                &mut port,
-                &mut user,
-                &mut password,
-                &mut ssl_mode,
-                &mut ssl_root_cert,
-            ) {
-                database = Some(db);
-            }
-        }
+    let mut conn = ParsedDbUrl::default();
+    if let Some(url) = env_value("MYSQL_URL") {
+        conn = parse_mysql_url(&url)?;
     }
-    if let Ok(v) = env::var("MYSQL_HOST") {
-        if !v.is_empty() {
-            host = v;
-        }
-    }
-    if let Ok(v) = env::var("MYSQL_PORT") {
-        if !v.is_empty() {
-            port = v.parse::<u16>().map_err(|_| {
-                std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    format!("invalid MYSQL_PORT: {v}"),
-                )
-            })?;
-        }
-    }
-    if let Ok(v) = env::var("MYSQL_USER") {
-        if !v.is_empty() {
-            user = v;
-        }
-    }
-    if let Ok(v) = env::var("MYSQL_PWD") {
-        if !v.is_empty() {
-            password = Some(v);
-        }
-    }
-    if let Ok(v) = env::var("MYSQL_DATABASE") {
-        if !v.is_empty() {
-            database = Some(v);
-        }
-    }
-    if let Ok(v) = env::var("MYSQL_SSLMODE") {
-        if !v.is_empty() {
-            ssl_mode = SslMode::parse(&v)?;
-        }
-    }
+    conn = db_env([
+        "MYSQL_HOST",
+        "MYSQL_PORT",
+        "MYSQL_USER",
+        "MYSQL_PWD",
+        "MYSQL_DATABASE",
+        "MYSQL_SSLMODE",
+    ])?
+    .or(conn);
 
     let mut server_id: u32 = 947_201;
     let mut binlog_file: Option<String> = None;
@@ -160,31 +118,20 @@ fn main() -> std::io::Result<()> {
         };
 
         match flag {
-            "--url" => {
-                if let Some(db) = parse_mysql_url(&take_val("--url"))?.apply_to(
-                    &mut host,
-                    &mut port,
-                    &mut user,
-                    &mut password,
-                    &mut ssl_mode,
-                    &mut ssl_root_cert,
-                ) {
-                    database = Some(db);
-                }
-            }
-            "--host" => host = take_val("--host"),
+            "--url" => conn = parse_mysql_url(&take_val("--url"))?.or(conn),
+            "--host" => conn.host = Some(take_val("--host")),
             "--port" => {
                 let v = take_val("--port");
-                port = v.parse::<u16>().unwrap_or_else(|_| {
+                conn.port = Some(v.parse::<u16>().unwrap_or_else(|_| {
                     eprintln!("invalid --port: {v}");
                     std::process::exit(2);
-                });
+                }));
             }
-            "--user" => user = take_val("--user"),
-            "--password" => password = Some(take_val("--password")),
-            "--database" => database = Some(take_val("--database")),
-            "--sslmode" => ssl_mode = SslMode::parse(&take_val("--sslmode"))?,
-            "--sslrootcert" => ssl_root_cert = Some(PathBuf::from(take_val("--sslrootcert"))),
+            "--user" => conn.user = Some(take_val("--user")),
+            "--password" => conn.password = Some(take_val("--password")),
+            "--database" => conn.database = Some(take_val("--database")),
+            "--sslmode" => conn.ssl_mode = Some(SslMode::parse(&take_val("--sslmode"))?),
+            "--sslrootcert" => conn.ssl_root_cert = Some(PathBuf::from(take_val("--sslrootcert"))),
             "--server-id" => {
                 let v = take_val("--server-id");
                 server_id = v.parse::<u32>().unwrap_or_else(|_| {
@@ -287,16 +234,16 @@ fn main() -> std::io::Result<()> {
     let ckpt = checkpoint_path.unwrap_or_else(|| idx_dir.join("binlog.checkpoint"));
     let mut processor = MysqlCdcProcessor::new_multi(table_engines, Some(ckpt))?;
     let cfg = MysqlReplConfig {
-        host,
-        port,
-        user,
-        password,
-        database,
+        host: conn.host.unwrap_or_else(|| "127.0.0.1".to_owned()),
+        port: conn.port.unwrap_or(3306),
+        user: conn.user.unwrap_or_else(|| "root".to_owned()),
+        password: conn.password,
+        database: conn.database,
         server_id,
         binlog_file,
         binlog_pos,
-        ssl_mode,
-        ssl_root_cert,
+        ssl_mode: conn.ssl_mode.unwrap_or_default(),
+        ssl_root_cert: conn.ssl_root_cert,
         backfill,
         compact_every,
         threads: threads.max(1),

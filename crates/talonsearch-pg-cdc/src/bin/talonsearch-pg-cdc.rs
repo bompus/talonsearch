@@ -1,7 +1,9 @@
 use std::env;
 use std::fs;
 use std::path::PathBuf;
-use talonsearch_cdc_common::{default_cdc_threads, open_mapped_engines, parse_bool_flag};
+use talonsearch_cdc_common::{
+    db_env, default_cdc_threads, env_value, open_mapped_engines, parse_bool_flag, ParsedDbUrl,
+};
 use talonsearch_core::schema::IndexSchema;
 use talonsearch_pg_cdc::wire::{parse_pg_url, run_replication_stream, PgReplConfig, SslMode};
 use talonsearch_pg_cdc::{CdcProcessor, TableMapping};
@@ -68,68 +70,15 @@ fn main() -> std::io::Result<()> {
         }
     }
 
-    let mut host = "127.0.0.1".to_owned();
-    let mut port: u16 = 5432;
-    let mut user = "postgres".to_owned();
-    let mut password: Option<String> = None;
-    let mut database = "postgres".to_owned();
-    let mut ssl_mode = SslMode::Prefer;
-    let mut ssl_root_cert: Option<PathBuf> = None;
-
+    let mut conn = ParsedDbUrl::default();
     // Precedence: defaults < DATABASE_URL < explicit PG* env vars < CLI flags.
-    if let Ok(db_url) = env::var("DATABASE_URL") {
-        if !db_url.is_empty() {
-            if let Some(db) = parse_pg_url(&db_url)?.apply_to(
-                &mut host,
-                &mut port,
-                &mut user,
-                &mut password,
-                &mut ssl_mode,
-                &mut ssl_root_cert,
-            ) {
-                database = db;
-            }
-        }
+    if let Some(url) = env_value("DATABASE_URL") {
+        conn = parse_pg_url(&url)?;
     }
-    if let Ok(v) = env::var("PGHOST") {
-        if !v.is_empty() {
-            host = v;
-        }
-    }
-    if let Ok(v) = env::var("PGPORT") {
-        if !v.is_empty() {
-            port = v.parse::<u16>().map_err(|_| {
-                std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    format!("invalid PGPORT: {v}"),
-                )
-            })?;
-        }
-    }
-    if let Ok(v) = env::var("PGUSER") {
-        if !v.is_empty() {
-            user = v;
-        }
-    }
-    if let Ok(v) = env::var("PGPASSWORD") {
-        if !v.is_empty() {
-            password = Some(v);
-        }
-    }
-    if let Ok(v) = env::var("PGDATABASE") {
-        if !v.is_empty() {
-            database = v;
-        }
-    }
-    if let Ok(v) = env::var("PGSSLMODE") {
-        if !v.is_empty() {
-            ssl_mode = SslMode::parse(&v)?;
-        }
-    }
-    if let Ok(v) = env::var("PGSSLROOTCERT") {
-        if !v.is_empty() {
-            ssl_root_cert = Some(PathBuf::from(v));
-        }
+    conn =
+        db_env(["PGHOST", "PGPORT", "PGUSER", "PGPASSWORD", "PGDATABASE", "PGSSLMODE"])?.or(conn);
+    if let Some(pem) = env_value("PGSSLROOTCERT") {
+        conn.ssl_root_cert = Some(PathBuf::from(pem));
     }
 
     let mut slot = String::new();
@@ -167,31 +116,20 @@ fn main() -> std::io::Result<()> {
         };
 
         match flag {
-            "--url" => {
-                if let Some(db) = parse_pg_url(&take_val("--url"))?.apply_to(
-                    &mut host,
-                    &mut port,
-                    &mut user,
-                    &mut password,
-                    &mut ssl_mode,
-                    &mut ssl_root_cert,
-                ) {
-                    database = db;
-                }
-            }
-            "--host" => host = take_val("--host"),
+            "--url" => conn = parse_pg_url(&take_val("--url"))?.or(conn),
+            "--host" => conn.host = Some(take_val("--host")),
             "--port" => {
                 let v = take_val("--port");
-                port = v.parse::<u16>().unwrap_or_else(|_| {
+                conn.port = Some(v.parse::<u16>().unwrap_or_else(|_| {
                     eprintln!("invalid --port: {v}");
                     std::process::exit(2);
-                });
+                }));
             }
-            "--user" => user = take_val("--user"),
-            "--password" => password = Some(take_val("--password")),
-            "--database" => database = take_val("--database"),
-            "--sslmode" => ssl_mode = SslMode::parse(&take_val("--sslmode"))?,
-            "--sslrootcert" => ssl_root_cert = Some(PathBuf::from(take_val("--sslrootcert"))),
+            "--user" => conn.user = Some(take_val("--user")),
+            "--password" => conn.password = Some(take_val("--password")),
+            "--database" => conn.database = Some(take_val("--database")),
+            "--sslmode" => conn.ssl_mode = Some(SslMode::parse(&take_val("--sslmode"))?),
+            "--sslrootcert" => conn.ssl_root_cert = Some(PathBuf::from(take_val("--sslrootcert"))),
             "--slot" => slot = take_val("--slot"),
             "--publication" => publication = take_val("--publication"),
             "--create-slot" => create_slot = parse_bool_flag(inline_val, "--create-slot"),
@@ -287,15 +225,15 @@ fn main() -> std::io::Result<()> {
     let ckpt = checkpoint_path.unwrap_or_else(|| idx_dir.join("lsn.checkpoint"));
     let mut processor = CdcProcessor::new_multi(table_engines, Some(ckpt))?;
     let cfg = PgReplConfig {
-        host,
-        port,
-        user,
-        password,
-        database,
+        host: conn.host.unwrap_or_else(|| "127.0.0.1".to_owned()),
+        port: conn.port.unwrap_or(5432),
+        user: conn.user.unwrap_or_else(|| "postgres".to_owned()),
+        password: conn.password,
+        database: conn.database.unwrap_or_else(|| "postgres".to_owned()),
         slot,
         publication,
-        ssl_mode,
-        ssl_root_cert,
+        ssl_mode: conn.ssl_mode.unwrap_or_default(),
+        ssl_root_cert: conn.ssl_root_cert,
         create_slot,
         failover_slot,
         backfill,

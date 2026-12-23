@@ -51,7 +51,8 @@ impl SslMode {
     }
 }
 
-/// Parsed fields extracted from a `postgres://`, `postgresql://`, `mysql://`, or `mariadb://` URL.
+/// Connection options from a `postgres://`, `postgresql://`, `mysql://`, or `mariadb://` URL, or
+/// from environment variables or flags. `None` where the source does not name one.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct ParsedDbUrl {
     pub host: Option<String>,
@@ -64,37 +65,44 @@ pub struct ParsedDbUrl {
 }
 
 impl ParsedDbUrl {
-    /// Overwrites each connection option the URL names and leaves the rest. Returns the database,
-    /// which one connector requires and the other does not.
-    pub fn apply_to(
-        self,
-        host: &mut String,
-        port: &mut u16,
-        user: &mut String,
-        password: &mut Option<String>,
-        ssl_mode: &mut SslMode,
-        ssl_root_cert: &mut Option<PathBuf>,
-    ) -> Option<String> {
-        if let Some(h) = self.host {
-            *host = h;
+    /// Fills in from `base` whatever `self` leaves out.
+    #[must_use]
+    pub fn or(self, base: Self) -> Self {
+        Self {
+            host: self.host.or(base.host),
+            port: self.port.or(base.port),
+            user: self.user.or(base.user),
+            password: self.password.or(base.password),
+            database: self.database.or(base.database),
+            ssl_mode: self.ssl_mode.or(base.ssl_mode),
+            ssl_root_cert: self.ssl_root_cert.or(base.ssl_root_cert),
         }
-        if let Some(p) = self.port {
-            *port = p;
-        }
-        if let Some(u) = self.user {
-            *user = u;
-        }
-        if self.password.is_some() {
-            *password = self.password;
-        }
-        if let Some(mode) = self.ssl_mode {
-            *ssl_mode = mode;
-        }
-        if self.ssl_root_cert.is_some() {
-            *ssl_root_cert = self.ssl_root_cert;
-        }
-        self.database
     }
+}
+
+/// Reads connection options from the environment variables with these names.
+pub fn db_env(
+    [host, port, user, password, database, ssl_mode]: [&str; 6],
+) -> io::Result<ParsedDbUrl> {
+    Ok(ParsedDbUrl {
+        host: env_value(host),
+        port: match env_value(port) {
+            Some(v) => Some(v.parse().map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidInput, format!("invalid {port}: {v}"))
+            })?),
+            None => None,
+        },
+        user: env_value(user),
+        password: env_value(password),
+        database: env_value(database),
+        ssl_mode: env_value(ssl_mode).map(|v| SslMode::parse(&v)).transpose()?,
+        ssl_root_cert: None,
+    })
+}
+
+/// The environment variable's value, or `None` when it is unset or empty.
+pub fn env_value(name: &str) -> Option<String> {
+    std::env::var(name).ok().filter(|v| !v.is_empty())
 }
 
 /// Decodes `%XX` percent-encoded sequences in a URL component.
@@ -470,4 +478,20 @@ pub fn is_connection_error(err: &io::Error) -> bool {
             | K::NetworkDown
             | K::AddrNotAvailable
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_later_source_replaces_only_what_it_names() {
+        let parse = |url| parse_db_url(url, &["db://"], &["sslmode"], &[]).unwrap();
+        let conn = parse("db://a:pw@one:1/x?sslmode=require");
+        let conn = parse("db://two").or(conn);
+        assert_eq!(conn, parse("db://a:pw@two:1/x?sslmode=require"));
+        // An empty password is still a password.
+        let conn = parse("db://b:@:2/y?sslmode=disable").or(conn);
+        assert_eq!(conn, parse("db://b:@two:2/y?sslmode=disable"));
+    }
 }
