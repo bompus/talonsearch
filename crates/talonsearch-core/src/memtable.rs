@@ -707,6 +707,7 @@ impl L0Memtable {
         stems: &[String],
         slop: u32,
         field_mask: FieldMask,
+        field_weights: Option<FieldWeights>,
         term_idfs: Option<&[f32]>,
         filter: &FilterSpec,
         exclude_stems: &[String],
@@ -717,6 +718,14 @@ impl L0Memtable {
         if self.is_empty() || stems.is_empty() {
             return (Vec::new(), 0);
         }
+        let field_weights = field_weights.map(FieldWeights::sanitized);
+        let score_of = |idf: f32, p: &L0Posting| match field_weights {
+            Some(fw) => {
+                let (title, code, body) = count_field_tfs(&p.positions);
+                bm25f_weighted_score(idf, title, code, body, fw)
+            }
+            None => bm25f_score_from_qtf(idf, p.packed_tf),
+        };
         let guard = self.inner.read();
         let excluded = if exclude_stems.is_empty() {
             FxHashSet::default()
@@ -751,7 +760,7 @@ impl L0Memtable {
                 continue;
             }
             let mut matched = true;
-            let mut score = bm25f_score_from_qtf(idfs[0], p0.packed_tf);
+            let mut score = score_of(idfs[0], p0);
             term_pos.clear();
             term_pos.push(&p0.positions);
 
@@ -762,7 +771,7 @@ impl L0Memtable {
                     *c += 1;
                 }
                 if *c < pl.len() && pl[*c].local_idx == target {
-                    score += bm25f_score_from_qtf(idfs[i], pl[*c].packed_tf);
+                    score += score_of(idfs[i], &pl[*c]);
                     term_pos.push(&pl[*c].positions);
                 } else {
                     matched = false;
@@ -770,11 +779,12 @@ impl L0Memtable {
                 }
             }
             if matched {
-                let found = if field_mask == FieldMask::All {
+                let found = if field_mask == FieldMask::All && field_weights.is_none() {
                     match_phrase_with_slop(&term_pos, slop)
                 } else {
                     let keep = |at: &&[u32]| -> Vec<u32> {
-                        at.iter().copied().filter(|&p| field_mask.has(p)).collect()
+                        let has = |p| field_mask.has(p) && field_weights.is_none_or(|fw| fw.has(p));
+                        at.iter().copied().filter(|&p| has(p)).collect()
                     };
                     let wanted: Vec<Vec<u32>> = term_pos.iter().map(keep).collect();
                     let slices: Vec<&[u32]> = wanted.iter().map(Vec::as_slice).collect();

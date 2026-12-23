@@ -6,8 +6,11 @@ use super::filter::{doc_passes_filter, filter_doc_bounds, select_sorted_docs};
 use super::scorers::TitlePass1Outcome;
 use crate::codec::{bm25f_score_from_qtf, DecodedPosBlock};
 use crate::dict::TermMeta;
-use crate::doc::{FieldMask, SortBy};
-use crate::memtable::{has_pair_at_delta, match_exact_phrase, match_phrase_with_slop};
+use crate::doc::{FieldMask, FieldWeights, SortBy};
+use crate::memtable::{
+    bm25f_weighted_score, count_field_tfs, has_pair_at_delta, match_exact_phrase,
+    match_phrase_with_slop,
+};
 use crate::segment::{MmapSegment, SegmentTombstones};
 use bitpacking::BitPacker4x;
 use roaring::RoaringBitmap;
@@ -25,6 +28,7 @@ pub(super) fn search_l1_phrase_scored(
     cached_metas: Option<&[Option<(u32, TermMeta)>]>,
     slop: u32,
     field_mask: FieldMask,
+    field_weights: Option<FieldWeights>,
     sort_by: SortBy,
     global_idfs: Option<&[f32]>,
     filter_bm: Option<&RoaringBitmap>,
@@ -54,7 +58,10 @@ pub(super) fn search_l1_phrase_scored(
     }
 
     let custom_sort = sort_by != SortBy::Relevance;
-    let need_all_matches = need_exact_total || facet_bm_out.is_some() || custom_sort;
+    let field_weights = field_weights.map(FieldWeights::sanitized);
+    // The bounds that let docs be skipped are for the weights the index was built with.
+    let need_all_matches =
+        need_exact_total || facet_bm_out.is_some() || custom_sort || field_weights.is_some();
     let non_title_max: f32 = metas.iter().map(|sm| sm.max_score).sum();
     let max_possible_score: f32 = non_title_max * 2.5;
     let start = if need_all_matches { Cutoff::NONE } else { start.for_lists(&metas) };
@@ -93,8 +100,8 @@ pub(super) fn search_l1_phrase_scored(
     let mut custom_scores: FxHashMap<u32, f32> = FxHashMap::default();
 
     let keep_wanted = |positions: &mut Vec<u32>| {
-        if field_mask != FieldMask::All {
-            positions.retain(|&p| field_mask.has(p));
+        if field_mask != FieldMask::All || field_weights.is_some() {
+            positions.retain(|&p| field_mask.has(p) && field_weights.is_none_or(|fw| fw.has(p)));
         }
     };
     let mut run_phrase_pass = |title_only: bool,
@@ -361,6 +368,21 @@ pub(super) fn search_l1_phrase_scored(
                                 total_hits += 1;
                                 if let Some(ref mut acc) = facet_acc {
                                     acc.insert(target);
+                                }
+                                if let Some(fw) = field_weights {
+                                    score = 0.0;
+                                    for (k, c) in cursors.iter_mut().enumerate() {
+                                        // Again, because words outside the wanted fields count too.
+                                        c.current_positions(
+                                            bp,
+                                            positions_ref,
+                                            &mut pos_caches[k],
+                                            &mut pos_scratch[k],
+                                        );
+                                        let (title, code, body) = count_field_tfs(&pos_scratch[k]);
+                                        score +=
+                                            bm25f_weighted_score(c.term_idf, title, code, body, fw);
+                                    }
                                 }
                                 let final_score = if in_title { score * 2.5 } else { score };
                                 if custom_sort {

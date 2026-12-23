@@ -606,6 +606,7 @@ fn execute_search_multi_inner(
                 let can_share_thr = !req.need_exact_total
                     && !req.need_facets
                     && !custom_sort
+                    && req.field_weights.is_none()
                     && (*slop == 0 || !*highlight_body);
                 run_segments_scored(
                     segments,
@@ -630,6 +631,7 @@ fn execute_search_multi_inner(
                             cm,
                             *slop,
                             *field_mask,
+                            req.field_weights,
                             req.sort_by,
                             global_idfs.as_deref(),
                             filter_bm,
@@ -650,6 +652,7 @@ fn execute_search_multi_inner(
                         &stems,
                         *slop,
                         *field_mask,
+                        req.field_weights,
                         global_idfs.as_deref(),
                         &req.filter,
                         &exclude_stems,

@@ -2462,6 +2462,62 @@ mod tests {
     }
 
     #[test]
+    fn phrases_use_query_time_field_weights() {
+        let dir = std::env::temp_dir().join(format!("talon_phrase_fw_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let doc = |id, title: &str, body: &str| DocInput {
+            id,
+            title: title.into(),
+            body: body.into(),
+            ..DocInput::default()
+        };
+        let docs = [
+            doc(1, "Paid family leave", "Other words entirely."),
+            doc(2, "Handbook", "Paid family leave. Then paid family leave, and paid family leave."),
+            doc(3, "Paid", "The family leave office has paid family leave."),
+        ];
+        let build = |name: &str, docs: &[DocInput]| {
+            let schema = IndexSchema::default();
+            TalonEngine::build_from_docs_with_schema(docs, &dir.join(name), schema, 1).unwrap().0
+        };
+        let on_disk = build("disk", &docs);
+        let in_memory = build("memory", &[]);
+        for d in &docs {
+            in_memory.upsert_live(d.clone()).unwrap();
+        }
+        for (place, eng) in [("disk", &on_disk), ("memory", &in_memory)] {
+            for slop in [0, 2] {
+                let search = |title, body, explain| {
+                    let mut req = SearchRequest { limit: 10, explain, ..parse_query("", 10) };
+                    req.query = QueryKind::Phrase {
+                        terms: vec!["paid".into(), "family".into(), "leave".into()],
+                        slop,
+                        field_mask: FieldMask::All,
+                        highlight_body: false,
+                    };
+                    req.field_weights = Some(FieldWeights { title, code: 0.0, body });
+                    eng.search(&req).hits
+                };
+                let ids = |title, body| -> Vec<u64> {
+                    search(title, body, false).iter().map(|h| h.id).collect()
+                };
+                assert_eq!(ids(9.0, 0.1), [1, 3, 2], "{place}, slop {slop}: title counts most");
+                assert_eq!(ids(0.01, 9.0), [2, 3, 1], "{place}, slop {slop}: body counts most");
+                // As for words: what is only in a field of weight 0 is not found.
+                assert_eq!(ids(1.0, 0.0), [1], "{place}, slop {slop}: title only");
+                assert_eq!(ids(0.0, 1.0), [2, 3], "{place}, slop {slop}: body only");
+                for h in search(9.0, 0.1, true) {
+                    let base = h.explanation.unwrap().base_score;
+                    let boost = if h.id == 1 { 2.5 } else { 1.0 };
+                    assert!((h.score - base * boost).abs() < 1e-4, "{place}: {} {base}", h.score);
+                }
+            }
+        }
+        drop((on_disk, in_memory));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn panel_5adf04c_parity_dedup_tiebreak_and_cliffs() {
         let dir = std::env::temp_dir().join(format!("talon_panel_5adf04c_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);

@@ -137,6 +137,16 @@ impl FieldWeights {
         let clean = |v: f32| if v.is_finite() && v > 0.0 { v } else { 0.0 };
         Self { title: clean(self.title), code: clean(self.code), body: clean(self.body) }
     }
+
+    /// Whether the field of a word at `position`, stored as `(position << 2) | field`, counts.
+    #[inline]
+    pub(crate) fn has(self, position: u32) -> bool {
+        match position & 3 {
+            0 => self.title > 0.0,
+            1 => self.code > 0.0,
+            _ => self.body > 0.0,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
