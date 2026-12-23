@@ -54,7 +54,7 @@ OPTIONS:
   --url <url>                init: database to read tables from
   --force                    init: replace an existing config file
                              restore: replace an existing index
-  --keep <n>                 backup: delete all but the newest n backups of each index
+  --keep <n>                 backup: of each index, delete those older than the newest n
   --at <time>                restore: the newest backup up to this time in UTC, such as 2026-12-22
                              or 2026-12-22T17:00
   --replace                  import: also delete documents the file does not contain

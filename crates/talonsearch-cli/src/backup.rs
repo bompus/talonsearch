@@ -310,25 +310,23 @@ impl Store {
     /// list cannot be read, since it may be the one that needs a file.
     fn prune(&self, index: &str, keep: usize) -> io::Result<usize> {
         let Place::Dir(root) = &self.place;
-        if self.times(index)?.len() <= keep {
+        let times = self.times(index)?;
+        if times.len() <= keep {
             return Ok(0);
         }
-        let mut all = Vec::new();
-        for name in self.indexes()? {
-            for at in self.times(&name)? {
-                all.push(self.read(&name, &at)?);
-            }
-        }
-        // Each index has its oldest first. Empty ones do not count, or those of an index that was
-        // lost and began again would push out the good ones as soon as it has documents.
-        let mut full = all.iter().rev().filter(|b| b.index == index && b.documents > 0);
-        let Some(oldest) = full.nth(keep.saturating_sub(1)).map(|b| b.at.clone()) else {
+        let mut old =
+            times.iter().map(|at| self.read(index, at)).collect::<io::Result<Vec<_>>>()?;
+        // Empty ones do not count, or those of an index that was lost and began again would push out
+        // the good ones as soon as it has documents.
+        let mut full = (0..old.len()).rev().filter(|&i| old[i].documents > 0);
+        let Some(first) = full.nth(keep.saturating_sub(1)).filter(|&i| i > 0) else {
             return Ok(0);
         };
-        let (old, kept): (Vec<_>, Vec<_>) =
-            all.into_iter().partition(|b| b.index == index && b.at < oldest);
-        if old.is_empty() {
-            return Ok(0);
+        let mut kept = old.split_off(first);
+        for name in self.indexes()?.iter().filter(|name| *name != index) {
+            for at in self.times(name)? {
+                kept.push(self.read(name, &at)?);
+            }
         }
         let used: HashSet<_> =
             kept.into_iter().flat_map(|b| b.files.into_values()).map(|f| f.sha256).collect();
