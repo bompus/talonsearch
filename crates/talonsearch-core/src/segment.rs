@@ -601,7 +601,7 @@ fn new_docstore_cctx() -> zstd::zstd_safe::CCtx<'static> {
     cctx
 }
 
-const SEGMENT_FILES: &[&str] = &[
+pub(crate) const SEGMENT_FILES: &[&str] = &[
     "postings.bin",
     "positions.bin",
     "title_postings.bin",
@@ -641,7 +641,8 @@ pub(crate) fn looks_like_segment_dir(dir: &Path) -> bool {
 
 /// Deletes a segment, but nothing else that may be in its directory.
 pub(crate) fn remove_segment_dir(dir: &Path) {
-    for name in SEGMENT_FILES {
+    // Backwards, so that what is left after a crash still looks like a segment.
+    for name in SEGMENT_FILES.iter().rev() {
         let _ = fs::remove_file(dir.join(name));
     }
     let _ = fs::remove_dir(dir);

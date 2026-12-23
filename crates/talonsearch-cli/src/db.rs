@@ -17,7 +17,7 @@ use talonsearch_cdc_common::{
     TableMapping,
 };
 use talonsearch_core::mapping::xxh64;
-use talonsearch_core::{DocInput, DocMapper, FilterSpec, SyncReport, TalonEngine};
+use talonsearch_core::{sync_dir, DocInput, DocMapper, FilterSpec, SyncReport, TalonEngine};
 use talonsearch_mysql_cdc::wire::{self as mysql, MysqlReplConfig, SslMode};
 use talonsearch_mysql_cdc::MysqlCdcProcessor;
 use talonsearch_pg_cdc::pgoutput::parse_lsn;
@@ -337,6 +337,14 @@ fn table_entry(db: &Database, l: &LiveIndex) -> io::Result<(TableMapping, Arc<Ta
 /// saved position in the database. Otherwise the table must be read before changes are followed.
 fn fill_file(data_dir: &Path, name: &str) -> PathBuf {
     data_dir.join(format!(".{name}.fill"))
+}
+
+/// Before an older copy is put in place, which lacks the changes since then.
+pub(crate) fn forget_position(data_dir: &Path, name: &str) -> io::Result<()> {
+    match fs::remove_file(fill_file(data_dir, name)) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        r => r.and_then(|()| sync_dir(data_dir)),
+    }
 }
 
 fn needs_fill(data_dir: &Path, l: &LiveIndex) -> bool {

@@ -2,7 +2,7 @@ use memmap2::{Mmap, MmapMut};
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 const SHM_MAGIC: u64 = 0x544C_5348_4D31_0001;
 const SHM_SIZE: usize = 64;
@@ -73,12 +73,30 @@ impl ShmWriter {
 #[derive(Debug)]
 pub struct ShmReader {
     mmap: Mmap,
+    /// The device and number of the mapped file. The mapping keeps both from being used again.
+    file_id: (u64, u64),
+    replaced: AtomicBool,
+}
+
+/// The same for every file on Windows, which does not move a directory with an open file.
+fn file_id(m: &std::fs::Metadata) -> (u64, u64) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        (m.dev(), m.ino())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = m;
+        (0, 0)
+    }
 }
 
 impl ShmReader {
     pub fn open(path: &Path) -> io::Result<Self> {
         let file = File::open(path)?;
-        if file.metadata()?.len() < SHM_SIZE as u64 {
+        let metadata = file.metadata()?;
+        if metadata.len() < SHM_SIZE as u64 {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "state.shm too small"));
         }
         #[expect(unsafe_code, reason = "read-only mmap of fixed 64-byte state.shm header")]
@@ -87,7 +105,26 @@ impl ShmReader {
         if magic != SHM_MAGIC {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "bad state.shm magic"));
         }
-        Ok(Self { mmap })
+        Ok(Self { mmap, file_id: file_id(&metadata), replaced: AtomicBool::new(false) })
+    }
+
+    /// Whether `path` is still the mapped file. When it is, files read before this call from the
+    /// same directory are not those of an index that was put in its place.
+    pub fn is_still(&self, path: &Path) -> bool {
+        // Missing for a moment while one directory takes the place of the other.
+        let Ok(now) = std::fs::metadata(path) else {
+            return false;
+        };
+        let same = file_id(&now) == self.file_id;
+        if !same {
+            self.replaced.store(true, Ordering::Relaxed);
+        }
+        same
+    }
+
+    /// Whether `is_still` has found another file.
+    pub fn is_replaced(&self) -> bool {
+        self.replaced.load(Ordering::Relaxed)
     }
 
     #[inline]

@@ -173,5 +173,6 @@ fn main() -> std::io::Result<()> {
         slow_over,
         slow_words,
         managed: Vec::new(),
+        until_open: Vec::new(),
     })
 }

@@ -177,6 +177,22 @@ Following a table needs logical replication. On PostgreSQL that is `wal_level = 
 
 `serve` refuses HTTP writes to an index that has a `source`, because the database would overwrite them. While the database is unreachable, `serve` keeps answering from its last copy, retries at least every 30 seconds, and lists the index under `stale` in `GET /health`. It exits only when waiting cannot help, such as a missing table, or when an index has never held its whole table, which `serve` or `talonsearch sync` must have read once; run it under a supervisor that restarts it. A timed source that fails partway changes nothing and tries again. (An index's first fill, and a round that changes more than 512 MB of documents, write as they read.) Database sessions that read a source are read-only.
 
+### Backing up and restoring
+
+```bash
+talonsearch backup /backups --keep 48          # every index in the config, or name some
+talonsearch backups /backups                   # what is there
+talonsearch restore products /backups          # the newest; add --at 2026-12-22T17:00 for an older one
+```
+
+- **`backup` works while the index is being served.** It saves one moment, and writes and searches go on. Run it from cron or a systemd timer as often as you like: most files of an index never change, and those are stored once. 10,000,000 documents (1.7 GiB) took 0.9 seconds the first time and 0.04 seconds after a few writes, on one NVMe disk. If one index cannot be saved, the others still are, and the exit code is 1.
+- **Every backup has all it needs.** `--keep 48` deletes all but the newest 48 of each index, and then the files that none of the others has. It never deletes a file it did not write, and `backup` refuses a directory with other files in it.
+- **Damage is found.** About once a day, `backup` reads again the stored files that the index still has, and replaces those that have changed. `restore` checks every file against its SHA-256.
+- **`restore` leaves the index alone until the copy is whole** and opens. An existing index is only replaced with `--force`. Stop `serve` first: the index must not be open for writing. When `serve` starts again, an index that follows a table reads it again to catch up. Until the database can be reached, it answers from the restored copy, if that copy ever held the whole table. A program that has it open for reading keeps the old files until it opens the index again. On Linux and macOS only the user that runs `restore` can read the new index, whatever the access rights of the one before. The config must have the settings the index had, such as `stemmer`.
+- **Keep the directory on another machine or disk.** It can be a network mount, or a copy made with a tool such as `rclone` or `rsync`. Make such a copy while no `backup` runs. The files hold your documents and are not encrypted. On Linux and macOS only the user that runs `backup` can read them; on Windows they get the rights of the directory you choose.
+
+An interrupted backup is not listed, and the next run continues with what it had copied. Times are in UTC. A later version of TalonSearch can read these backups; an earlier one refuses those it does not know.
+
 ### Several search servers
 
 Run `talonsearch serve` on each server, following the same database, and put a load balancer in front. Each keeps a full copy, so the others go on answering when one stops. They can differ for the moment a change takes to arrive. With a table on PostgreSQL, give each server its own `slot`; a `query` or `every` source needs nothing extra.

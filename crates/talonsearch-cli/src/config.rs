@@ -2,17 +2,29 @@
 
 use serde::Deserialize;
 use serde_json::{Map, Value};
-use std::fs;
+use std::fs::{self, File, TryLockError};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
-use talonsearch_core::{IndexSchema, TalonEngine};
+use talonsearch_core::{sync_dir, IndexSchema, TalonEngine};
 
 const DEFAULT_POLL: Duration = Duration::from_mins(15);
 
 /// A bad config or a refused action. The message is the whole report.
 pub(crate) fn fail(msg: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, msg.into())
+}
+
+/// Locks `file`, waiting a moment for whoever has it.
+pub(crate) fn lock(file: &File, shared: bool, busy: &str) -> io::Result<()> {
+    for _ in 0..100 {
+        match if shared { file.try_lock_shared() } else { file.try_lock() } {
+            Ok(()) => return Ok(()),
+            Err(TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(50)),
+            Err(TryLockError::Error(e)) => return Err(e),
+        }
+    }
+    Err(io::Error::new(io::ErrorKind::WouldBlock, busy))
 }
 
 #[derive(Debug)]
@@ -213,15 +225,30 @@ impl Config {
         self.data_dir.join(format!(".{}.previous", idx.name))
     }
 
+    /// Held while an index is opened for writing, rebuilt or restored, since the last two replace
+    /// its directory and with it the lock of its writer.
+    pub(crate) fn lock(&self, idx: &IndexConfig) -> io::Result<File> {
+        fs::create_dir_all(&self.data_dir)?;
+        let path = self.data_dir.join(format!(".{}.lock", idx.name));
+        let file = File::options().write(true).create(true).truncate(false).open(&path);
+        let file = file.map_err(|e| {
+            io::Error::new(e.kind(), format!("cannot open {}: {e}", path.display()))
+        })?;
+        lock(&file, false, "it is being rebuilt, restored or opened by another process")?;
+        Ok(file)
+    }
+
     /// Finishes or undoes a rebuild that was stopped halfway, and refuses a directory that holds
     /// something other than an index.
     pub(crate) fn recover(&self, idx: &IndexConfig) -> io::Result<()> {
         let (dir, prev) = (self.dir_of(idx), self.previous_of(idx));
         if dir.join("manifest.json").exists() {
             // The new index is in place, so only the cleanup was missed.
-            if prev.join("manifest.json").exists() {
+            if prev.exists() {
                 refuse_foreign(&prev)?;
-                fs::remove_dir_all(&prev)?;
+                // It may have been stopped before this, and until then a power loss can undo it.
+                sync_dir(&self.data_dir)?;
+                remove_previous(&prev);
             }
             return Ok(());
         }
@@ -236,9 +263,54 @@ impl Config {
         Ok(())
     }
 
+    /// Moves the finished index in `next` to the place of `idx`. Stopping halfway leaves the old one
+    /// in `previous_of`, and `recover` puts it back. `old` is the lock that keeps writers out of it.
+    pub(crate) fn swap_in(
+        &self,
+        idx: &IndexConfig,
+        next: &Path,
+        old: Option<File>,
+    ) -> io::Result<()> {
+        let (dir, prev) = (self.dir_of(idx), self.previous_of(idx));
+        for d in [&dir, &prev] {
+            refuse_foreign(d)?;
+        }
+        // Windows does not move a directory with an open file.
+        let old = old.filter(|_| cfg!(unix));
+        if dir.exists() {
+            fs::rename(&dir, &prev)?;
+        }
+        if let Err(e) = fs::rename(next, &dir) {
+            if !prev.exists() || fs::rename(&prev, &dir).is_ok() {
+                return Err(e);
+            }
+            // Another program has made something there. `recover` would take that for the new index
+            // and delete the old one.
+            let kept = self.data_dir.join(format!(".{}.kept", idx.name));
+            let kept = fs::rename(&prev, &kept).map_or(prev, |()| kept);
+            return Err(fail(format!(
+                "another program has created {}; the old index is in {}: {e}",
+                dir.display(),
+                kept.display()
+            )));
+        }
+        sync_dir(&self.data_dir)?;
+        drop(old);
+        if prev.exists() {
+            remove_previous(&prev);
+        }
+        Ok(())
+    }
+
     /// Opens an index for writing, creating it on first use. An existing index must have been
     /// built with the settings the config has now.
     pub(crate) fn open(&self, idx: &IndexConfig) -> io::Result<TalonEngine> {
+        let lock = self.lock(idx)?;
+        self.open_locked(idx, &lock)
+    }
+
+    /// `open` for a caller that holds the lock.
+    pub(crate) fn open_locked(&self, idx: &IndexConfig, _: &File) -> io::Result<TalonEngine> {
         self.recover(idx)?;
         let dir = self.dir_of(idx);
         let fresh = !dir.join("manifest.json").exists();
@@ -264,26 +336,29 @@ impl Config {
     }
 }
 
-/// Fails when a directory about to be replaced holds anything the engine did not write.
-pub(crate) fn refuse_foreign(dir: &Path) -> io::Result<()> {
-    let entries = match fs::read_dir(dir) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
-        entries => entries?,
-    };
-    for e in entries {
-        let name = e?.file_name();
-        if !name.to_str().is_some_and(talonsearch_core::is_index_file) {
-            return Err(fail(format!(
-                "{} holds `{}`, which is not part of a TalonSearch index; move it, or change `data_dir`",
-                dir.display(),
-                name.display()
-            )));
-        }
+/// The new index is in place, so a failure here is only space that the next `recover` frees.
+fn remove_previous(prev: &Path) {
+    if let Err(e) = fs::remove_dir_all(prev) {
+        eprintln!("talonsearch: could not delete the replaced index in {}: {e}", prev.display());
     }
-    Ok(())
 }
 
-fn changed_settings(built: &IndexSchema, wanted: &IndexSchema) -> Vec<String> {
+/// Fails when a directory about to be replaced holds anything the engine did not write.
+pub(crate) fn refuse_foreign(dir: &Path) -> io::Result<()> {
+    // Such as `.notes.restore`. No index has a name like that.
+    let ours = dir.file_name().is_some_and(|n| n.as_encoded_bytes().starts_with(b"."));
+    match talonsearch_core::foreign_file(dir, ours) {
+        Ok(Some(file)) => Err(fail(format!(
+            "{} is not part of a TalonSearch index; move it, or change `data_dir`",
+            file.display()
+        ))),
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    }
+}
+
+/// The settings that differ. The config must have those that an index was built with.
+pub(crate) fn changed_settings(built: &IndexSchema, wanted: &IndexSchema) -> Vec<String> {
     let as_map = |s| match serde_json::to_value(s) {
         Ok(Value::Object(mut m)) => {
             // It has no effect.

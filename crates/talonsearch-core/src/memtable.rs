@@ -165,6 +165,27 @@ impl fmt::Debug for L0Memtable {
     }
 }
 
+/// The tag and content of the frame that `raw` starts with, if it is whole and undamaged.
+fn first_frame(raw: &[u8]) -> Option<(u8, &[u8])> {
+    let head = raw.get(..9)?;
+    let len = u32::from_le_bytes(head[..4].try_into().ok()?) as usize;
+    let crc = u32::from_le_bytes(head[4..8].try_into().ok()?);
+    let payload = raw[9..].get(..len)?;
+    let mut h = Crc32::new();
+    h.update(&head[8..]);
+    h.update(payload);
+    (h.finalize() == crc).then_some((head[8], payload))
+}
+
+/// How many bytes the whole, undamaged frames at the start of a WAL take.
+pub(crate) fn whole_frames(raw: &[u8]) -> usize {
+    let mut c = 0;
+    while let Some((_, payload)) = first_frame(&raw[c..]) {
+        c += 9 + payload.len();
+    }
+    c
+}
+
 impl L0Memtable {
     /// Open or create an L0 memtable. When `writable` is `false`, replays any existing WAL
     /// without opening a write handle (used by `read_only_live` shared-index readers). Bytes from
@@ -222,21 +243,8 @@ impl L0Memtable {
         ids: &mut Vec<u64>,
     ) -> usize {
         let mut c = 0usize;
-        while c + 9 <= raw.len() {
-            let payload_len = u32::from_le_bytes(raw[c..c + 4].try_into().unwrap()) as usize;
-            let expected_crc = u32::from_le_bytes(raw[c + 4..c + 8].try_into().unwrap());
-            let tag = raw[c + 8];
-            if c + 9 + payload_len > raw.len() {
-                break;
-            }
-            let payload = &raw[c + 9..c + 9 + payload_len];
-            let mut h = Crc32::new();
-            h.update(&[tag]);
-            h.update(payload);
-            if h.finalize() != expected_crc {
-                break;
-            }
-            c += 9 + payload_len;
+        while let Some((tag, payload)) = first_frame(&raw[c..]) {
+            c += 9 + payload.len();
             match tag {
                 WAL_TAG_UPSERT | WAL_TAG_UPSERT_EXT => {
                     if let Some(doc) = decode_wal_doc(tag, payload) {

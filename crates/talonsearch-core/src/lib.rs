@@ -21,6 +21,7 @@ pub mod analyzer;
 pub mod codec;
 pub mod dict;
 pub mod doc;
+pub mod freeze;
 mod ingest;
 mod maintenance;
 pub mod mapping;
@@ -163,7 +164,7 @@ fn write_atomic_durable(dir: &Path, file_name: &str, bytes: &[u8]) -> std::io::R
 
 /// Makes renames in `dir` survive a power loss. Does nothing on systems that cannot sync a
 /// directory.
-pub(crate) fn sync_dir(dir: &Path) -> std::io::Result<()> {
+pub fn sync_dir(dir: &Path) -> std::io::Result<()> {
     #[cfg(test)]
     if maintenance::tests::fail_this_sync() {
         return Err(std::io::Error::other("injected"));
@@ -240,18 +241,59 @@ fn aggregate_meta(segments: &[Arc<MmapSegment>], tombstones: &[SegmentTombstones
 /// `true` when the engine itself writes a file of this name at the top of an index directory.
 pub fn is_index_file(name: &str) -> bool {
     let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
-    let segment = |s: &str| s.strip_prefix("seg_").is_some_and(digits);
     // Only the files replaced in one step are first written under a temporary name.
     let whole = name.strip_suffix(".tmp").unwrap_or(name);
     matches!(name, "writer.lock" | "state.shm")
         || name == "l0.wal.locked.tmp"
         || matches!(whole, "manifest.json" | "schema.json" | "l0.wal")
-        || segment(name)
+        || is_segment_name(name)
         || whole
             .strip_prefix("tomb_")
             .and_then(|s| s.strip_suffix(".roar"))
             .and_then(|s| s.split_once('_'))
-            .is_some_and(|(generation, seg)| digits(generation) && segment(seg))
+            .is_some_and(|(generation, seg)| digits(generation) && is_segment_name(seg))
+}
+
+/// `true` when `name`, with `/` between its parts, is a file of an index: one at the top of its
+/// directory, or one in a segment.
+pub fn is_file_of_index(name: &str) -> bool {
+    match name.split_once('/') {
+        Some((dir, file)) => is_segment_name(dir) && segment::SEGMENT_FILES.contains(&file),
+        None => is_index_file(name) && !is_segment_name(name),
+    }
+}
+
+/// The first file in an index directory that the engine did not write. `partial` is for a directory
+/// that copying or deleting may have left with some of an index's files.
+pub fn foreign_file(dir: &Path, partial: bool) -> std::io::Result<Option<PathBuf>> {
+    for e in fs::read_dir(dir)? {
+        let e = e?;
+        let name = e.file_name();
+        let name = name.to_str().unwrap_or("/");
+        let segment = is_segment_name(name);
+        if !is_index_file(name) || e.file_type()?.is_dir() != segment {
+            return Ok(Some(e.path()));
+        }
+        if segment {
+            for f in fs::read_dir(e.path())? {
+                let f = f?;
+                let known =
+                    f.file_name().to_str().is_some_and(|f| segment::SEGMENT_FILES.contains(&f));
+                if !known || f.file_type()?.is_dir() {
+                    return Ok(Some(f.path()));
+                }
+            }
+            if !partial && !segment::looks_like_segment_dir(&e.path()) {
+                return Ok(Some(e.path()));
+            }
+        }
+    }
+    Ok(None)
+}
+
+fn is_segment_name(name: &str) -> bool {
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    name.strip_prefix("seg_").is_some_and(digits)
 }
 
 fn load_tombstone_file(root_dir: &Path, rel: Option<&str>) -> std::io::Result<RoaringBitmap> {
@@ -713,6 +755,9 @@ impl EngineCore {
         if s.generation != generation && shm.snapshot_versions() != (generation, wal_offset) {
             return Ok(None);
         }
+        if !shm.is_still(&root_dir.join("state.shm")) {
+            return Ok(None);
+        }
         s.generation = generation;
         s.wal_offset = wal_offset;
         Ok(Some(s))
@@ -885,6 +930,10 @@ impl EngineCore {
         if cur.generation == shm_gen && cur.wal_offset == shm_wal {
             return;
         }
+        // Another index is in its place now. What was read last is whole, and nothing follows it.
+        if shm.is_replaced() {
+            return;
+        }
         let _guard = self.write_lock.lock();
         let cur = self.snap.load();
         let (shm_gen, shm_wal) = shm.snapshot_versions();
@@ -918,7 +967,8 @@ impl EngineCore {
     fn read_published_wal(&self, from: u64, upto: u64, generation: u64) -> Option<Vec<u8>> {
         let raw = read_wal(&self.root_dir.join("l0.wal"), from, upto).ok()?;
         // The writer replaces the manifest first, so an unchanged one means the same WAL.
-        let same = Self::read_manifest(&self.root_dir).ok()?.generation == generation;
+        let same = Self::read_manifest(&self.root_dir).ok()?.generation == generation
+            && self.shm_reader.as_ref()?.is_still(&self.root_dir.join("state.shm"));
         (same && raw.len() as u64 == upto - from).then_some(raw)
     }
 

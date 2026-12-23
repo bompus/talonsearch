@@ -2495,6 +2495,8 @@ pub struct ServerOptions {
     /// Already-open indexes the caller keeps in step with a database. HTTP writes to them are
     /// refused, because the next change from the database would overwrite them.
     pub managed: Vec<ManagedIndex>,
+    /// Files that are closed once every index is open. The caller's locks, for example.
+    pub until_open: Vec<Arc<fs::File>>,
 }
 
 impl Default for ServerOptions {
@@ -2509,6 +2511,7 @@ impl Default for ServerOptions {
             slow_over: Some(Duration::from_millis(100)),
             slow_words: false,
             managed: Vec::new(),
+            until_open: Vec::new(),
         }
     }
 }
@@ -2526,6 +2529,7 @@ pub fn serve(opts: ServerOptions) -> std::io::Result<()> {
         slow_over,
         slow_words,
         managed,
+        until_open,
     } = opts;
     if http_addr.is_none() && http_unix.is_none() {
         return Err(std::io::Error::new(
@@ -2541,6 +2545,7 @@ pub fn serve(opts: ServerOptions) -> std::io::Result<()> {
         cors_origin,
         SlowLog::new(slow_over, slow_words),
     )?);
+    drop(until_open);
     let runtime = ServerRuntime::start(Arc::clone(&reg))?;
     let mut joins = Vec::new();
     let mut listeners_desc = Vec::new();

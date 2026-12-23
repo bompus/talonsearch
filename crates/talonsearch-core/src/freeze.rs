@@ -1,0 +1,294 @@
+//! A frozen copy of an index, taken while another process may be writing to it.
+
+use crate::memtable::whole_frames;
+use crate::schema::IndexSchema;
+use crate::segment::SEGMENT_FILES;
+use crate::shm::{ShmReader, ShmWriter};
+use crate::{EngineCore, EngineManifest, TalonEngine};
+use std::fs;
+use std::io::{self, ErrorKind, Read};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
+
+/// What [`freeze`] made.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Frozen {
+    pub generation: u64,
+    pub documents: usize,
+    /// Every file of the index, relative to its directory, in order.
+    pub files: Vec<PathBuf>,
+}
+
+/// Creates a directory that only this user can enter, as an index may hold anything.
+pub fn create_private_dir(dir: &Path) -> io::Result<()> {
+    #[cfg_attr(not(unix), expect(unused_mut, reason = "only Unix has a mode to set"))]
+    let mut new = fs::DirBuilder::new();
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut new, 0o700);
+    new.create(dir)
+}
+
+/// Puts the index in `root` as it is now into the new directory `to`, and opens it there to see that
+/// it is whole. Writes to `root` go on meanwhile. The files of its segments never change, so they
+/// are hard links where the file system has them. Later merges in `root` do not touch those.
+pub fn freeze(root: &Path, to: &Path) -> io::Result<Frozen> {
+    for _ in 0..200 {
+        create_private_dir(to)?;
+        let frozen = try_freeze(root, to);
+        if let Ok(Some(done)) = frozen {
+            return Ok(done);
+        }
+        fs::remove_dir_all(to)?;
+        match frozen {
+            // The writer has moved on, and may have deleted a file that was about to be linked.
+            Ok(_) => {}
+            Err(e) if e.kind() == ErrorKind::NotFound && root.join("manifest.json").exists() => {}
+            Err(e) => return Err(e),
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    Err(io::Error::other("the index kept changing while it was copied"))
+}
+
+/// The generation and log length that the writer published last.
+fn published(root: &Path) -> Option<(u64, u64)> {
+    ShmReader::open(&root.join("state.shm")).ok().map(|s| s.snapshot_versions())
+}
+
+fn has_writer(root: &Path) -> bool {
+    fs::File::open(root.join("writer.lock")).is_ok_and(|f| f.try_lock_shared().is_err())
+}
+
+/// The manifest, when it was written, and which file it is.
+fn read_manifest(root: &Path) -> io::Result<(SystemTime, u64, Vec<u8>)> {
+    let path = root.join("manifest.json");
+    let m = fs::metadata(&path)?;
+    #[cfg(unix)]
+    let inode = std::os::unix::fs::MetadataExt::ino(&m);
+    #[cfg(not(unix))]
+    let inode = 0;
+    Ok((m.modified()?, inode, fs::read(path)?))
+}
+
+/// `None` when the writer replaced the segments or the log meanwhile.
+fn try_freeze(root: &Path, to: &Path) -> io::Result<Option<Frozen>> {
+    // Kept open, so that no other file can get its number.
+    let _manifest = fs::File::open(root.join("manifest.json"))?;
+    let read = read_manifest(root)?;
+    let raw_manifest = &read.2;
+    let manifest: EngineManifest = serde_json::from_slice(raw_manifest)
+        .map_err(|e| io::Error::new(ErrorKind::InvalidData, e))?;
+    let before = published(root);
+    fs::write(to.join("manifest.json"), raw_manifest)?;
+    let mut files = vec![PathBuf::from("manifest.json"), PathBuf::from("l0.wal")];
+    if root.join("schema.json").exists() {
+        fs::copy(root.join("schema.json"), to.join("schema.json"))?;
+        files.push("schema.json".into());
+    }
+    for segment in &manifest.segments {
+        fs::create_dir(to.join(&segment.name))?;
+        let mut parts: Vec<PathBuf> = segment.tombstone_file.iter().map(PathBuf::from).collect();
+        for file in SEGMENT_FILES {
+            let file = Path::new(&segment.name).join(file);
+            if root.join(&file).exists() {
+                parts.push(file);
+            }
+        }
+        for file in parts {
+            let (from, to) = (root.join(&file), to.join(&file));
+            fs::hard_link(&from, &to).or_else(|_| fs::copy(&from, &to).map(|_| ()))?;
+            files.push(file);
+        }
+    }
+    files.sort_unstable();
+
+    // The rules of a live reader (`load_reader_snapshot`). Bytes past the published length can belong
+    // to a write that is about to fail. The whole log is right when no writer is left, or when the
+    // writer stands between a new manifest and publishing it, as long as neither changes meanwhile.
+    let length = match before {
+        Some((generation, length))
+            if generation == manifest.generation && !EngineCore::has_more_than(root, length) =>
+        {
+            Some(length)
+        }
+        None if has_writer(root) => return Ok(None),
+        _ => None,
+    };
+    let mut log = Vec::new();
+    match fs::File::open(root.join("l0.wal")) {
+        Ok(f) => f.take(length.unwrap_or(u64::MAX)).read_to_end(&mut log).map(|_| ())?,
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    // The file too: an index that was put in place of this one can have the same generation.
+    if read_manifest(root)? != read || length.is_none() && published(root) != before {
+        return Ok(None);
+    }
+    let whole = whole_frames(&log);
+    // What was published is whole, also when more follows it.
+    let least = before.filter(|b| b.0 == manifest.generation).map_or(0, |b| b.1);
+    if (whole as u64) < least {
+        return Err(io::Error::new(
+            ErrorKind::InvalidData,
+            "l0.wal is damaged, so its newest documents are missing; restore a backup, or open the index for writing to go on without them",
+        ));
+    }
+    // The end of a write that was cut off, which the next writer drops too.
+    log.truncate(whole);
+    fs::write(to.join("l0.wal"), &log)?;
+    let documents = inspect(to)?.documents;
+    Ok(Some(Frozen { generation: manifest.generation, documents, files }))
+}
+
+/// What is in a directory that [`freeze`] made, or a copy of one.
+#[derive(Debug)]
+pub struct Contents {
+    pub generation: u64,
+    pub documents: usize,
+    pub schema: IndexSchema,
+}
+
+/// Opens every segment and reads the log, all of which must be whole. Leaves a `state.shm`, which
+/// readers need.
+pub fn inspect(frozen: &Path) -> io::Result<Contents> {
+    let generation = EngineCore::read_manifest(frozen)?.generation;
+    let log = fs::read(frozen.join("l0.wal"))?;
+    let length = log.len() as u64;
+    if whole_frames(&log) != log.len() {
+        return Err(io::Error::new(ErrorKind::InvalidData, "l0.wal is damaged"));
+    }
+    drop(ShmWriter::open_or_create(&frozen.join("state.shm"), generation, length)?);
+    let opened = TalonEngine::open_read_only_live(frozen)?;
+    let (documents, schema) = (opened.sizes().documents, opened.schema().clone());
+    Ok(Contents { generation, documents, schema })
+}
+
+/// Keeps every writer out of the index in `root` for as long as the result is held, without opening
+/// the index, which may be damaged.
+pub fn lock_out_writers(root: &Path) -> io::Result<fs::File> {
+    EngineCore::acquire_writer_lock(root)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::parser::parse_query;
+    use crate::DocInput;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+    fn doc(id: u64, n: u64) -> DocInput {
+        DocInput {
+            id,
+            title: format!("round{n}"),
+            body: format!("text of {id}"),
+            ..DocInput::default()
+        }
+    }
+
+    /// Both indexes have the same generation, and the second's log is as long as the first's.
+    #[cfg(unix)]
+    #[test]
+    fn a_reader_does_not_mix_in_an_index_that_replaced_its_own() {
+        let dir = std::env::temp_dir().join(format!("talon_replaced_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let make = |name: &str, first: u64| {
+            let eng = TalonEngine::create_empty(&dir.join(name), IndexSchema::default()).unwrap();
+            eng.upsert_batch_live(vec![doc(first, 1)]).unwrap();
+            eng.flush_l0(1).unwrap();
+            eng
+        };
+        let (old, new) = (make("index", 1), make("new", 3));
+        let reader = TalonEngine::open_read_only_live(&dir.join("index")).unwrap();
+        let ids = || {
+            let mut ids: Vec<u64> =
+                reader.search(&parse_query("text", 9)).hits.iter().map(|h| h.id).collect();
+            ids.sort_unstable();
+            ids
+        };
+        assert_eq!(ids(), [1]);
+        old.upsert_batch_live(vec![doc(2, 1)]).unwrap();
+        new.upsert_batch_live(vec![doc(4, 1)]).unwrap();
+        let versions = |name: &str| published(&dir.join(name)).unwrap();
+        assert_eq!(versions("index"), versions("new"));
+        drop((old, new));
+        fs::rename(dir.join("index"), dir.join("previous")).unwrap();
+        assert_eq!(ids(), [1]);
+        fs::rename(dir.join("new"), dir.join("index")).unwrap();
+        assert_eq!(ids(), [1]);
+        assert_eq!(ids(), [1]);
+        let opened_again = TalonEngine::open_read_only_live(&dir.join("index")).unwrap();
+        assert_eq!(opened_again.sizes().documents, 2);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Every write gives all documents one new title, so a copy of any moment has one title.
+    #[test]
+    fn a_copy_under_writes_is_one_moment() {
+        let dir = std::env::temp_dir().join(format!("talon_freeze_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let root = dir.join("index");
+        let eng = TalonEngine::create_empty(&root, IndexSchema::default()).unwrap();
+        eng.upsert_batch_live((1..=300).map(|id| doc(id, 0)).collect()).unwrap();
+        let (stop, rounds) = (AtomicBool::new(false), AtomicU64::new(0));
+        std::thread::scope(|s| {
+            // Also when an assertion fails, or the scope would wait for the writer for good.
+            struct Stop<'a>(&'a AtomicBool);
+            impl Drop for Stop<'_> {
+                fn drop(&mut self) {
+                    self.0.store(true, Ordering::Relaxed);
+                }
+            }
+            let _stop = Stop(&stop);
+            s.spawn(|| {
+                while !stop.load(Ordering::Relaxed) {
+                    let n = rounds.fetch_add(1, Ordering::Relaxed) + 1;
+                    eng.upsert_batch_live((1..=300).map(|id| doc(id, n)).collect()).unwrap();
+                    if n % 3 == 0 {
+                        eng.flush_l0(1).unwrap();
+                    }
+                    if n % 7 == 0 {
+                        eng.compact(1).unwrap();
+                    }
+                }
+            });
+            for i in 0..100 {
+                let last = rounds.load(Ordering::Relaxed);
+                while rounds.load(Ordering::Relaxed) == last {
+                    std::thread::yield_now();
+                }
+                let to = dir.join(format!("copy{i}"));
+                let frozen = freeze(&root, &to).unwrap();
+                assert_eq!(frozen.documents, 300);
+                #[cfg(unix)]
+                assert_eq!(
+                    std::os::unix::fs::PermissionsExt::mode(
+                        &fs::metadata(&to).unwrap().permissions()
+                    ) & 0o777,
+                    0o700
+                );
+                let copy = TalonEngine::open(&to).unwrap();
+                let any = copy.search(&parse_query("text", 1)).hits[0].id;
+                let title = copy.get_doc(any).unwrap().title;
+                let mut same = parse_query(&title, 1);
+                same.need_exact_total = true;
+                assert_eq!(
+                    copy.search(&same).total_hits,
+                    300,
+                    "copy {i} mixes {title} with others"
+                );
+                drop(copy);
+                fs::remove_dir_all(&to).unwrap();
+            }
+        });
+        drop(eng);
+        // With no writer left.
+        assert_eq!(freeze(&root, &dir.join("last")).unwrap().documents, 300);
+        assert_eq!(
+            freeze(&dir.join("none"), &dir.join("x")).unwrap_err().kind(),
+            ErrorKind::NotFound
+        );
+        fs::remove_dir_all(&dir).unwrap();
+    }
+}

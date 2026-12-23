@@ -2,6 +2,7 @@
 //!
 //! Results go to stdout as JSON. Progress and errors go to stderr.
 
+mod backup;
 mod config;
 mod csv;
 mod db;
@@ -42,11 +43,19 @@ COMMANDS:
   sync [index...]            Make indexes match their database source once
   serve                      Create the indexes, keep sources in sync, and serve HTTP
   search <index> <query>     Run one search and print the result
+  backup <dir> [index...]    Save the indexes to a directory, also while they are being served.
+                             Files it has already are not copied again
+  backups <dir> [index...]   List the backups in a directory
+  restore <index> <dir>      Put the newest backup in place, after checking every file
 
 OPTIONS:
   --config <file>            Config file (default: ./talonsearch.json)
   --url <url>                init: database to read tables from
   --force                    init: replace an existing config file
+                             restore: replace an existing index
+  --keep <n>                 backup: delete all but the newest n backups of each index
+  --at <time>                restore: the newest backup up to this time in UTC, such as 2026-12-22
+                             or 2026-12-22T17:00
   --replace                  import: also delete documents the file does not contain
   --rebuild                  sync: build a new index and swap it in, for changed settings
   --allow-empty              sync, import --replace: accept a source with no rows
@@ -61,6 +70,8 @@ struct Args {
     config: Option<PathBuf>,
     url: Option<String>,
     limit: Option<usize>,
+    keep: Option<usize>,
+    at: Option<String>,
     force: bool,
     replace: bool,
     rebuild: bool,
@@ -91,6 +102,20 @@ fn parse_args() -> io::Result<Args> {
             "--limit" => {
                 out.limit =
                     Some(value()?.parse().map_err(|_| fail("--limit needs a whole number"))?);
+            }
+            "--keep" => {
+                out.keep = Some(
+                    value()?
+                        .parse()
+                        .ok()
+                        .filter(|n| *n > 0)
+                        .ok_or_else(|| fail("--keep needs a whole number above 0"))?,
+                );
+            }
+            "--at" => out.at = Some(value()?),
+            // Or `--force=false` would mean `--force`.
+            "--force" | "--replace" | "--rebuild" | "--allow-empty" if inline.is_some() => {
+                return Err(fail(format!("{flag} takes no value; leave it out to turn it off")));
             }
             "--force" => out.force = true,
             "--replace" => out.replace = true,
@@ -137,6 +162,9 @@ fn main() -> ExitCode {
             Some("sync") => cmd_sync(&args, &Config::load(&path)?, rest),
             Some("serve") => cmd_serve(&Config::load(&path)?),
             Some("search") => cmd_search(&args, &Config::load(&path)?, rest),
+            Some("backup") => cmd_backup(&args, &Config::load(&path)?, rest),
+            Some("backups") => cmd_backups(rest),
+            Some("restore") => cmd_restore(&args, &Config::load(&path)?, rest),
             Some(other) => {
                 Err(fail(format!("unknown command `{other}`; see `talonsearch --help`")))
             }
@@ -359,11 +387,15 @@ fn rebuild(
     fill: impl FnOnce(&TalonEngine) -> io::Result<SyncReport>,
 ) -> io::Result<SyncReport> {
     let dir = cfg.dir_of(idx);
-    // Hold the old index open so that no server is writing to it while it is replaced.
+    let _lock = cfg.lock(idx)?;
     cfg.recover(idx)?;
-    let old =
-        if dir.join("manifest.json").exists() { Some(TalonEngine::open(&dir)?) } else { None };
-    let had = old.as_ref().map_or(0, |e| e.meta().doc_count as usize + e.l0_len());
+    let (had, old) = if dir.join("manifest.json").exists() {
+        let had = TalonEngine::open(&dir)?.sizes().documents;
+        // So that no server is writing to it while it is replaced.
+        (had, Some(talonsearch_core::freeze::lock_out_writers(&dir)?))
+    } else {
+        (0, None)
+    };
     let next = cfg.data_dir.join(format!(".{}.rebuild", idx.name));
     let prev = cfg.previous_of(idx);
     // Everything here is deleted once the new index is in place.
@@ -387,18 +419,7 @@ fn rebuild(
     let report = filled.inspect_err(|_| {
         let _ = fs::remove_dir_all(&next);
     })?;
-    drop(old);
-    if dir.exists() {
-        fs::rename(&dir, &prev)?;
-    }
-    // Stopping here leaves the old index in `prev`, and `recover` puts it back.
-    if let Err(e) = fs::rename(&next, &dir) {
-        let _ = fs::rename(&prev, &dir);
-        return Err(e);
-    }
-    if prev.exists() {
-        fs::remove_dir_all(&prev)?;
-    }
+    cfg.swap_in(idx, &next, old)?;
     Ok(report)
 }
 
@@ -430,13 +451,83 @@ fn cmd_search(args: &Args, cfg: &Config, words: &[String]) -> io::Result<()> {
     Ok(())
 }
 
+fn cmd_backup(args: &Args, cfg: &Config, words: &[String]) -> io::Result<()> {
+    let [to, names @ ..] = words else {
+        return Err(fail("usage: talonsearch backup <dir> [index...]"));
+    };
+    let store = backup::Store::new(to)?;
+    let (mut out, mut failed) = (Vec::new(), Vec::new());
+    let mut list: Vec<&IndexConfig> = Vec::new();
+    if names.is_empty() {
+        list.extend(&cfg.indexes);
+    }
+    for name in names {
+        match cfg.index(name) {
+            Ok(idx) => list.push(idx),
+            Err(e) => failed.push(e.to_string()),
+        }
+    }
+    for idx in list {
+        match backup::take(cfg, idx, &store, args.keep) {
+            Ok(t) => out.push(json!({
+                "index": idx.name, "at": t.backup.at, "documents": t.backup.documents,
+                "bytes": t.backup.bytes(), "new_bytes": t.stored, "deleted_backups": t.deleted,
+            })),
+            // The others are still worth saving.
+            Err(e) => failed.push(at(idx, &e).to_string()),
+        }
+    }
+    print_json(&json!({"backups": out}));
+    if failed.is_empty() {
+        Ok(())
+    } else {
+        Err(fail(failed.join("\n")))
+    }
+}
+
+fn cmd_backups(words: &[String]) -> io::Result<()> {
+    let [from, names @ ..] = words else {
+        return Err(fail("usage: talonsearch backups <dir> [index...]"));
+    };
+    let store = backup::Store::new(from)?;
+    let names = if names.is_empty() { store.indexes()? } else { names.to_vec() };
+    let mut out = Vec::new();
+    for name in &names {
+        for b in store.backups(name)? {
+            out.push(match b {
+                Ok(b) => json!({
+                    "index": name, "at": b.at, "documents": b.documents, "bytes": b.bytes(),
+                }),
+                Err((at, e)) => json!({"index": name, "at": at, "error": e.to_string()}),
+            });
+        }
+    }
+    print_json(&json!({"backups": out}));
+    Ok(())
+}
+
+fn cmd_restore(args: &Args, cfg: &Config, words: &[String]) -> io::Result<()> {
+    let [name, from] = words else {
+        return Err(fail("usage: talonsearch restore <index> <dir>"));
+    };
+    let idx = cfg.index(name)?;
+    let store = backup::Store::new(from)?;
+    let found = backup::restore(cfg, idx, &store, args.at.as_deref(), args.force)
+        .map_err(|e| at(idx, &e))?;
+    print_json(&json!({"index": name, "at": found.at, "documents": found.documents}));
+    Ok(())
+}
+
 fn cmd_serve(cfg: &Config) -> io::Result<()> {
     fs::create_dir_all(&cfg.data_dir)?;
     let mut managed: Vec<ManagedIndex> = Vec::new();
     let mut live: BTreeMap<String, Vec<LiveIndex>> = BTreeMap::new();
     let mut polled = Vec::new();
+    let mut locks = Vec::with_capacity(cfg.indexes.len());
     for idx in &cfg.indexes {
-        let eng = cfg.open(idx)?;
+        let lock = cfg.lock(idx).map_err(|e| at(idx, &e))?;
+        let eng = cfg.open_locked(idx, &lock)?;
+        locks.push(Arc::new(lock));
         let Some(src) = &idx.source else {
             drop(eng); // The server opens it again as an ordinary writable index.
             continue;
@@ -507,6 +598,7 @@ fn cmd_serve(cfg: &Config) -> io::Result<()> {
         http_unix: cfg.http_unix.clone(),
         cors_origin: cfg.cors_origin.clone(),
         managed,
+        until_open: locks,
         slow_over: cfg.slow_over,
         slow_words: cfg.slow_words,
         ..ServerOptions::default()

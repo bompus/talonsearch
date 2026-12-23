@@ -479,6 +479,7 @@ name = "talonsearch-cli"
 version = "0.1.0"
 dependencies = [
  "bun_malloc",
+ "ring",
  "serde",
  "serde_json",
  "talonsearch-cdc-common",

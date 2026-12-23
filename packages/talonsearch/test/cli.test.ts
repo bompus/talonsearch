@@ -106,6 +106,277 @@ async function until<T>(
   }
 }
 
+describe("backup and restore", () => {
+  const config = {
+    data_dir: "data",
+    http: "none",
+    http_unix: "s.sock",
+    indexes: { notes: { stemmer: "none" }, other: {} },
+  };
+  const rows = (from: number, to: number, word: string): string =>
+    Array.from({ length: to - from }, (_, i) =>
+      JSON.stringify({ id: from + i, title: `${word} ${from + i}`, body: "text" }),
+    ).join("\n");
+  const total = (dir: string, query: string): number =>
+    run(dir, ["search", "notes", query]).json.total_hits;
+  const storedFiles = (dir: string): string[] =>
+    fs
+      .readdirSync(path.join(dir, "saved/files"), { recursive: true, withFileTypes: true })
+      .filter((e) => e.isFile())
+      .map((e) => path.join(e.parentPath, e.name));
+
+  test("saves an index that is served, only new files the next time, and restores each", async () => {
+    const dir = project("backup-live", config);
+    fs.writeFileSync(path.join(dir, "a.jsonl"), rows(1, 60_001, "first"));
+    expect(run(dir, ["import", "notes", "a.jsonl"]).code).toBe(0);
+    const server = spawn(BIN, ["serve"], { cwd: dir, stdio: "ignore" });
+    try {
+      const client = new TalonHttpClient({
+        baseUrl: "http://localhost",
+        unix: path.join(dir, "s.sock"),
+      });
+      const deadline = Date.now() + 10_000;
+      while (!(await client.health().catch(() => false)) && Date.now() < deadline) {
+        await Bun.sleep(20);
+      }
+      const one = run(dir, ["backup", "saved", "notes"]);
+      expect(one.err).toBe("");
+      expect(one.json.backups[0]).toMatchObject({ index: "notes", documents: 60_000 });
+      expect(one.json.backups[0].new_bytes).toBe(one.json.backups[0].bytes);
+
+      await client.upsert("notes", [{ id: 70_000, title: "second", body: "text" }]);
+      await client.delete("notes", [1, 2]);
+      const two = run(dir, ["backup", "saved", "notes"]);
+      expect(two.json.backups[0].documents).toBe(59_999);
+      expect(two.json.backups[0].new_bytes).toBeLessThan(5_000);
+
+      const busy = run(dir, ["restore", "notes", "saved", "--force"]);
+      expect([busy.code, busy.err]).toEqual([1, expect.stringContaining("already open")]);
+    } finally {
+      const gone = new Promise((done) => server.once("exit", done));
+      server.kill();
+      await gone;
+    }
+    const list = run(dir, ["backups", "saved"]).json.backups;
+    expect(list.map((b: { documents: number }) => b.documents)).toEqual([60_000, 59_999]);
+
+    expect(run(dir, ["restore", "notes", "saved"]).err).toContain("--force");
+    const off = run(dir, ["restore", "notes", "saved", "--force=false", "--at", list[0].at]);
+    expect([off.code, off.err]).toEqual([1, expect.stringContaining("--force takes no value")]);
+    expect(total(dir, "second")).toBe(1);
+    expect(run(dir, ["restore", "notes", "saved", "--force", "--at", list[0].at]).code).toBe(0);
+    expect([total(dir, "first"), total(dir, "second")]).toEqual([60_000, 0]);
+    fs.rmSync(path.join(dir, "data"), { recursive: true });
+    expect(run(dir, ["restore", "notes", "saved"]).json).toMatchObject({ documents: 59_999 });
+    expect([total(dir, "first"), total(dir, "second")]).toEqual([59_998, 1]);
+    expect(run(dir, ["import", "notes", "a.jsonl"]).code).toBe(0);
+    expect(fs.readdirSync(path.join(dir, "data")).toSorted()).toEqual([".notes.lock", "notes"]);
+  }, 60_000);
+
+  test("keeps the index when any file of the backup is damaged or missing", () => {
+    const dir = project("backup-damaged", config);
+    fs.writeFileSync(path.join(dir, "a.jsonl"), rows(1, 500, "good"));
+    expect(run(dir, ["import", "notes", "a.jsonl"]).code).toBe(0);
+    expect(run(dir, ["backup", "saved", "notes"]).code).toBe(0);
+    fs.writeFileSync(path.join(dir, "b.jsonl"), rows(1000, 1010, "newer"));
+    expect(run(dir, ["import", "notes", "b.jsonl"]).code).toBe(0);
+    for (const file of storedFiles(dir)) {
+      const good = fs.readFileSync(file);
+      if (good.length > 0) {
+        const bad = Buffer.from(good);
+        bad[bad.length >> 1]! ^= 1;
+        fs.writeFileSync(file, bad);
+        expect(run(dir, ["restore", "notes", "saved", "--force"]).err).toContain("is damaged");
+      }
+      fs.rmSync(file);
+      expect(run(dir, ["restore", "notes", "saved", "--force"]).err).toContain("the backup lacks");
+      fs.writeFileSync(file, good);
+      expect(total(dir, "newer")).toBe(10);
+    }
+    expect(run(dir, ["restore", "notes", "saved", "--force"]).code).toBe(0);
+    expect([total(dir, "good"), total(dir, "newer")]).toEqual([499, 0]);
+  }, 60_000);
+
+  test("keeps the newest backups, and the files that any backup still needs", () => {
+    const dir = project("backup-keep", config);
+    for (const [i, word] of ["one", "two", "three"].entries()) {
+      fs.writeFileSync(path.join(dir, "a.jsonl"), rows(1, 200 + i, word));
+      expect(run(dir, ["import", "notes", "a.jsonl"]).code).toBe(0);
+      expect(run(dir, ["backup", "saved", "notes"]).code).toBe(0);
+    }
+    const others = ["files/notes.txt", "files/ab/mine", "indexes/notes/mine.json"];
+    fs.mkdirSync(path.join(dir, "saved/files/ab"), { recursive: true });
+    for (const name of others) {
+      fs.writeFileSync(path.join(dir, "saved", name), "mine");
+    }
+    const before = storedFiles(dir).length;
+    const r = run(dir, ["backup", "saved", "notes", "--keep", "1"]);
+    expect(r.json.backups[0].deleted_backups).toBe(3);
+    expect(storedFiles(dir).length).toBeLessThan(before);
+    expect(others.every((name) => fs.existsSync(path.join(dir, "saved", name)))).toBe(true);
+    expect(run(dir, ["restore", "notes", "saved", "--force"]).code).toBe(0);
+    expect([total(dir, "three"), total(dir, "one")]).toEqual([201, 0]);
+  }, 60_000);
+
+  test("says what is wrong", () => {
+    const dir = project("backup-errors", config);
+    fs.mkdirSync(path.join(dir, "saved"));
+    expect(run(dir, ["backup", "saved", "notes"]).err).toContain("has not been built yet");
+    expect(run(dir, ["restore", "notes", "saved"]).err).toContain("no backup of `notes`");
+    expect(run(dir, ["backup", "s3://bucket"]).err).toContain("not supported yet");
+    expect(run(dir, ["backup"]).err).toContain("usage:");
+    expect(run(dir, ["backup", "data/saved", "notes"]).err).toContain("has not been built yet");
+    fs.writeFileSync(path.join(dir, "a.jsonl"), rows(1, 5, "word"));
+    expect(run(dir, ["import", "notes", "a.jsonl"]).code).toBe(0);
+    fs.mkdirSync(path.join(dir, "photos"));
+    fs.writeFileSync(path.join(dir, "photos/new"), "mine");
+    expect(run(dir, ["backup", "photos", "notes"]).err).toContain("has other files in it");
+    expect(fs.readFileSync(path.join(dir, "photos/new"), "utf8")).toBe("mine");
+    expect(run(dir, ["backup", "data/saved", "notes"]).err).toContain("inside `data_dir`");
+    expect(fs.existsSync(path.join(dir, "data/saved"))).toBe(false);
+    // The index that has nothing yet does not keep the other from being saved.
+    const some = run(dir, ["backup", "saved"]);
+    expect([some.code, some.json.backups.length]).toEqual([1, 1]);
+    expect(some.err).toContain("index `other`: it has not been built yet");
+    const known = run(dir, ["backup", "saved", "gone", "notes"]);
+    expect([known.code, known.json.backups.length]).toEqual([1, 1]);
+    expect(known.err).toContain("gone");
+    expect(run(dir, ["backup", "saved", "notes", "--keep", "1"]).code).toBe(0);
+    for (const at of ["", "yesterday", "2026-13-01", "2026"]) {
+      const r = run(dir, ["restore", "notes", "saved", "--force", "--at", at]);
+      expect(r.err).toContain("`--at` must look like");
+    }
+    expect(run(dir, ["restore", "notes", "saved", "--force", "--at", "2020-01-01"]).err).toContain(
+      "the first backup of `notes` is from",
+    );
+
+    for (const [words, why] of [
+      [["missing"], "cannot read missing"],
+      [["missing", "notes"], "cannot read missing"],
+      [["a.jsonl"], "cannot read a.jsonl"],
+      [["a.jsonl", "notes"], "cannot read a.jsonl"],
+      [["saved", "../notes"], "is not the name of an index"],
+      [["saved", dir], "is not the name of an index"],
+    ] as const) {
+      const r = run(dir, ["backups", ...words]);
+      expect([r.code, r.err]).toEqual([1, expect.stringContaining(why)]);
+    }
+
+    const lists = path.join(dir, "saved/indexes/notes");
+    const [name] = fs.readdirSync(lists) as [string];
+    const good = fs.readFileSync(path.join(lists, name), "utf8");
+    const refused = (file: string, text: string, why: string): void => {
+      fs.writeFileSync(path.join(lists, file), text);
+      expect(run(dir, ["restore", "notes", "saved", "--force"]).err).toContain(why);
+      expect(run(dir, ["backups", "saved"]).json.backups.at(-1).error).toContain(why);
+    };
+    refused(name, good.replace('"format":1', '"format":2'), "later version");
+    refused(name, good.replace('"documents":4', '"documents":5'), "it is damaged");
+    refused(name, good.slice(0, -9), "not a usable backup");
+    fs.writeFileSync(path.join(lists, name), good);
+    refused("2099-01-01T00-00-00Z.json", good, "it is the one of `notes` from");
+    fs.rmSync(path.join(lists, "2099-01-01T00-00-00Z.json"));
+    const list = JSON.parse(good);
+    list.backup.files = { "../../evil": list.backup.files["l0.wal"], ...list.backup.files };
+    list.sha256 = new Bun.CryptoHasher("sha256").update(JSON.stringify(list.backup)).digest("hex");
+    refused(name, JSON.stringify(list), "it names the file");
+    expect(total(dir, "word")).toBe(4);
+  }, 60_000);
+
+  test("reads stored files again after a day, and replaces a damaged one", () => {
+    const dir = project("backup-repair", config);
+    fs.writeFileSync(path.join(dir, "a.jsonl"), rows(1, 30_000, "good"));
+    expect(run(dir, ["import", "notes", "a.jsonl"]).code).toBe(0);
+    expect(run(dir, ["backup", "saved", "notes"]).code).toBe(0);
+    const old = new Date(Date.now() - 48 * 3600_000);
+    const [file] = storedFiles(dir).toSorted(
+      (a, b) => fs.statSync(b).size - fs.statSync(a).size,
+    ) as [string];
+    const bad = fs.readFileSync(file);
+    bad[9]! ^= 1;
+    fs.writeFileSync(file, bad);
+    fs.utimesSync(file, old, old);
+    const again = run(dir, ["backup", "saved", "notes"]);
+    expect(again.err).toBe("");
+    expect(again.json.backups[0].new_bytes).toBe(bad.length);
+    expect(run(dir, ["restore", "notes", "saved", "--force"]).code).toBe(0);
+    expect(total(dir, "good")).toBe(29_999);
+  }, 60_000);
+
+  test("restores over a damaged index with --force, and only with the settings it had", () => {
+    const dir = project("backup-over", config);
+    fs.writeFileSync(path.join(dir, "a.jsonl"), rows(1, 300, "good"));
+    expect(run(dir, ["import", "notes", "a.jsonl"]).code).toBe(0);
+    expect(run(dir, ["backup", "saved", "notes"]).code).toBe(0);
+    if (process.platform !== "win32") {
+      const modes = ["saved", "saved/files", "saved/talonsearch-backups"].map(
+        (name) => fs.statSync(path.join(dir, name)).mode & 0o777,
+      );
+      expect([...modes, fs.statSync(storedFiles(dir)[0]!).mode & 0o777]).toEqual([
+        0o700, 0o700, 0o600, 0o600,
+      ]);
+    }
+    if (process.platform !== "win32") {
+      const index = path.join(dir, "data/notes");
+      const restored = (...force: string[]): string => {
+        const r = run(dir, ["restore", "notes", "saved", ...force]);
+        expect([r.code, fs.statSync(index).mode & 0o777]).toEqual([0, 0o700]);
+        return r.err;
+      };
+      fs.chmodSync(index, 0o755);
+      expect(restored("--force")).toContain("only you can read");
+      expect(restored("--force")).toBe("");
+      fs.rmSync(index, { recursive: true });
+      expect(restored()).toBe("");
+      fs.rmSync(index, { recursive: true });
+      fs.mkdirSync(index, { mode: 0o755 });
+      expect(restored()).toBe("");
+    }
+    const save = (stemmer: string): void =>
+      fs.writeFileSync(
+        path.join(dir, "talonsearch.json"),
+        JSON.stringify({ ...config, indexes: { notes: { stemmer } } }),
+      );
+    save("english");
+    expect(run(dir, ["restore", "notes", "saved", "--force"]).err).toContain(
+      "made with a different stemmer",
+    );
+    save("none");
+    expect(total(dir, "good")).toBe(299);
+    // A log that lost its end is not saved as if it were whole.
+    fs.writeFileSync(path.join(dir, "b.jsonl"), rows(1000, 1005, "newer"));
+    expect(run(dir, ["import", "notes", "b.jsonl"]).code).toBe(0);
+    const log = path.join(dir, "data/notes/l0.wal");
+    fs.truncateSync(log, fs.statSync(log).size - 20);
+    expect(run(dir, ["backup", "saved", "notes"]).err).toContain("l0.wal is damaged");
+    // Not even when something follows what was saved.
+    fs.appendFileSync(log, "x".repeat(40));
+    expect(run(dir, ["backup", "saved", "notes"]).err).toContain("l0.wal is damaged");
+    const mine = path.join(dir, "data/notes/seg_90");
+    fs.mkdirSync(mine);
+    fs.writeFileSync(path.join(mine, "notes.txt"), "mine");
+    expect(run(dir, ["restore", "notes", "saved", "--force"]).err).toContain(
+      `${path.join("seg_90", "notes.txt")} is not part of a TalonSearch index`,
+    );
+    fs.renameSync(path.join(mine, "notes.txt"), path.join(mine, "kept"));
+    fs.mkdirSync(path.join(mine, "meta.json"));
+    fs.renameSync(path.join(mine, "kept"), path.join(mine, "meta.json", "notes.txt"));
+    expect(run(dir, ["restore", "notes", "saved", "--force"]).err).toContain(
+      "meta.json is not part",
+    );
+    fs.rmSync(path.join(mine, "meta.json"), { recursive: true });
+    fs.writeFileSync(path.join(mine, "meta.json"), "mine");
+    expect(run(dir, ["restore", "notes", "saved", "--force"]).err).toContain("seg_90 is not part");
+    expect(fs.readFileSync(path.join(mine, "meta.json"), "utf8")).toBe("mine");
+    fs.rmSync(mine, { recursive: true });
+    fs.rmSync(path.join(dir, "data/notes/manifest.json"));
+    expect(run(dir, ["restore", "notes", "saved"]).err).toContain("--force");
+    fs.writeFileSync(path.join(dir, "data/notes/manifest.json"), "{");
+    expect(run(dir, ["restore", "notes", "saved", "--force"]).code).toBe(0);
+    expect(total(dir, "good")).toBe(299);
+  }, 60_000);
+});
+
 describe("talonsearch command", () => {
   test("init, import, search and check without a database", () => {
     const dir = project("files");
@@ -330,16 +601,20 @@ function databaseSuite(label: string, start: (dir: string) => Promise<Sql>, stop
       };
       // What `sync` read can be served while the database is away.
       const away = { DATABASE_URL: db.url.replace(/:\d+\//, `:${await freePort()}/`) };
-      const alone = spawn(BIN, ["serve"], { cwd: dir, env: { ...process.env, ...away } });
-      try {
-        alone.stderr.on("data", (c) => (log += String(c)));
-        await until("serve to wait", async () => log.includes("answering from the last copy"));
-        await until("a synced row", async () => (await products.search("mug")).total_hits === 1);
-      } finally {
-        const gone = new Promise((done) => alone.once("exit", done));
-        alone.kill();
-        await gone;
-      }
+      const serveWithoutDatabase = async (query: string): Promise<void> => {
+        const alone = spawn(BIN, ["serve"], { cwd: dir, env: { ...process.env, ...away } });
+        let said = "";
+        try {
+          alone.stderr.on("data", (c) => (said += String(c)));
+          await until("serve to wait", async () => said.includes("answering from the last copy"));
+          await until("a row", async () => (await products.search(query)).total_hits === 1);
+        } finally {
+          const gone = new Promise((done) => alone.once("exit", done));
+          alone.kill();
+          await gone;
+        }
+      };
+      await serveWithoutDatabase("mug");
       // But not the rows of another table than the one the config names now.
       const moved = (table: string): string =>
         project(`src-moved-${label}`, {
@@ -367,6 +642,9 @@ function databaseSuite(label: string, start: (dir: string) => Promise<Sql>, stop
         });
         expect(run(part, ["sync"], env).err).toContain("division by zero");
         expect(run(part, ["search", "broken", "row"]).json.total_hits).toBe(50_000);
+        refuses(part);
+        expect(run(part, ["backup", "../part-saved"]).code).toBe(0);
+        expect(run(part, ["restore", "broken", "../part-saved", "--force"]).code).toBe(0);
         refuses(part);
         // The rows that a failed switch has written are not those of the table before it either.
         db.exec("CREATE TABLE vacant (id int PRIMARY KEY, title text)");
@@ -443,6 +721,9 @@ function databaseSuite(label: string, start: (dir: string) => Promise<Sql>, stop
       db.exec("INSERT INTO notes_big VALUES ('N3', 'Short lived', 'x', 'y', NULL)");
       await until("a row to lose", async () => (await found("lived")) === 1);
 
+      const saved = path.join(dir, "..", `saved-${label}`);
+      expect(run(dir, ["backup", saved, "products"]).err).toBe("");
+
       // Changes made while the server is down are applied when it returns.
       serve?.kill("SIGTERM");
       await until("serve to stop", async () => serve?.exitCode !== null || serve.signalCode);
@@ -462,6 +743,19 @@ function databaseSuite(label: string, start: (dir: string) => Promise<Sql>, stop
       expect(fs.readFileSync(path.join(dir, "talonsearch-data", ".products.fill"), "utf8")).toMatch(
         /^[0-9a-f]{16}$/,
       );
+
+      // A restored copy is older than the position that the changes are followed from.
+      serve?.kill("SIGTERM");
+      await until("stop to restore", async () => serve?.exitCode !== null || serve.signalCode);
+      expect(run(dir, ["restore", "products", saved, "--force"]).code).toBe(0);
+      expect(run(dir, ["search", "products", "ladle"]).json.total_hits).toBe(0);
+      await serveWithoutDatabase("kettle");
+      await startServe();
+      await until(
+        "the row since the backup",
+        async () => (await products.getDoc(uuid(5))) !== null,
+      );
+      await until("the delete since it", async () => (await products.getDoc(uuid(4))) === null);
 
       if (pg) {
         // A slot recreated under the same name has lost the changes made in between.
