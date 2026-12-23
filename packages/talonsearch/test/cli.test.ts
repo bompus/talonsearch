@@ -1018,6 +1018,53 @@ function databaseSuite(label: string, start: (dir: string) => Promise<Sql>, stop
       fs.writeFileSync(file, JSON.stringify(config));
       expect(run(dir, ["serve"], env).err).toContain("need the same `url`");
     }, 90_000);
+
+    test.skipIf(pg)(
+      "notices that the columns of a table have moved",
+      async () => {
+        db.exec(`CREATE TABLE kinds (id int PRIMARY KEY, title varchar(100), c char(3), e enum('a','b'),
+        s set('x','y'), bl blob, vb varbinary(9), bi binary(2), ti tinyint, sm smallint, me mediumint,
+        bg bigint unsigned, de decimal(5,2), f float, d double, b bit(3), y year, da date, tm time(3),
+        dt datetime(6), ts timestamp NULL, j json, lt longtext)`);
+        const dir = project(`kinds-${label}`, {
+          http: "none",
+          http_unix: "s.sock",
+          indexes: {
+            kinds: {
+              source: { url: "$DATABASE_URL", table: "kinds" },
+            },
+          },
+        });
+        const start = () => {
+          let log = "";
+          const env = { ...process.env, DATABASE_URL: db.url };
+          const p = spawn(BIN, ["serve"], { cwd: dir, env });
+          p.stderr.on("data", (c) => (log += String(c)));
+          serve = p;
+          return { p, log: () => log };
+        };
+        const found = async (q: string): Promise<boolean> => {
+          const url = `http://localhost/indexes/kinds/search?q=${q}`;
+          const r = await fetch(url, { unix: path.join(dir, "s.sock") });
+          return r.ok && ((await r.json()) as { total_hits: number }).total_hits === 1;
+        };
+        const one = start();
+        await until(one.log, async () => one.log().includes("following changes"));
+        db.exec(`INSERT INTO kinds VALUES (1, 'First', 'abc', 'a', 'x,y', 'bl', 'vb', 'bi', 1, 2, 3, 4,
+        5.25, 6.5, 7.5, b'101', 2026, '2026-12-23', '10:11:12.5', '2026-12-23 10:11:12.5',
+        '2026-12-23 10:11:12', '{"a":1}', 'long')`);
+        await until(one.log, () => found("first"));
+        // As many columns as before, in other places.
+        db.exec("ALTER TABLE kinds DROP COLUMN c, ADD COLUMN note text");
+        db.exec("INSERT INTO kinds (id, title, note) VALUES (2, 'Second', 'new')");
+        await until(one.log, async () => one.p.exitCode !== null);
+        expect(one.log()).toContain("schema drift detected on shop.kinds");
+        const two = start();
+        await until(two.log, () => found("second"));
+        two.p.kill("SIGTERM");
+      },
+      60_000,
+    );
   });
 }
 

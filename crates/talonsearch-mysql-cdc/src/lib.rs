@@ -54,6 +54,35 @@ pub fn mysql_kind_by_name(data_type: &str) -> ColumnKind {
     }
 }
 
+/// The type bytes that a binlog can have for a column, from its `INFORMATION_SCHEMA` `COLUMN_TYPE`.
+/// Empty for a type that is not listed here.
+fn binlog_types(column_type: &str) -> &'static [u8] {
+    let name = column_type.split(|c: char| !c.is_ascii_alphabetic()).next().unwrap_or_default();
+    match name.to_ascii_lowercase().as_str() {
+        "tinyint" => &[1],
+        "smallint" => &[2],
+        "int" => &[3],
+        "float" => &[4],
+        "double" => &[5],
+        "timestamp" => &[7, 17],
+        "bigint" => &[8],
+        "mediumint" => &[9],
+        "date" => &[10, 14],
+        "time" => &[11, 19],
+        "datetime" => &[12, 18],
+        "year" => &[13],
+        "bit" => &[16],
+        "decimal" => &[0, 246],
+        // 140 and 141 are MariaDB's compressed columns.
+        "varchar" | "varbinary" => &[15, 141, 253],
+        "char" | "binary" | "enum" | "set" => &[247, 248, 254],
+        "tinytext" | "text" | "mediumtext" | "longtext" | "tinyblob" | "blob" | "mediumblob"
+        | "longblob" => &[140, 249, 250, 251, 252],
+        "json" => &[245],
+        _ => &[],
+    }
+}
+
 fn cell(row: &[RowValue], i: usize) -> Option<Cow<'_, str>> {
     row.get(i).and_then(RowValue::as_text)
 }
@@ -78,6 +107,8 @@ pub struct MysqlCdcProcessor {
     mapping_list: Vec<TableMapping>,
     /// External column lists (`schema.table` -> ordered column names) populated from `INFORMATION_SCHEMA`.
     table_columns: FxHashMap<String, Vec<String>>,
+    /// The `COLUMN_TYPE` of each of those columns, when the server gave it, and its `binlog_types`.
+    table_types: FxHashMap<String, Vec<(String, &'static [u8])>>,
     resolved: FxHashMap<u64, ResolvedTable>,
     pub decoder: BinlogDecoder,
     checkpoint_path: Option<PathBuf>,
@@ -176,6 +207,7 @@ impl MysqlCdcProcessor {
             mappings: map,
             mapping_list,
             table_columns,
+            table_types: FxHashMap::default(),
             resolved: FxHashMap::default(),
             decoder,
             checkpoint_path,
@@ -223,16 +255,22 @@ impl MysqlCdcProcessor {
         &self.mapping_list
     }
 
-    /// Registers ordered column names, unsigned flags, and optional ENUM labels for `schema.table`.
+    /// Registers ordered column names and types (`COLUMN_TYPE`), unsigned flags, and optional ENUM labels for `schema.table`.
     pub fn set_table_metadata(
         &mut self,
         schema: &str,
         table: &str,
         columns: Vec<String>,
+        column_types: Vec<String>,
         unsigned_flags: Vec<bool>,
         enum_labels: Vec<Option<Vec<String>>>,
     ) {
         self.table_columns.insert(format!("{schema}.{table}"), columns);
+        let types = column_types.into_iter().map(|t| {
+            let types = binlog_types(&t);
+            (t, types)
+        });
+        self.table_types.insert(format!("{schema}.{table}"), types.collect());
         self.decoder.set_table_unsigned(schema, table, unsigned_flags);
         self.decoder.set_table_enums(schema, table, enum_labels);
     }
@@ -466,6 +504,18 @@ impl MysqlCdcProcessor {
                         names.len()
                     ),
                 ));
+            }
+            // Without names in the binlog, only a type can show that a position has another column.
+            let known = self.table_types.get(&key).map_or(&[][..], Vec::as_slice);
+            for ((name, (known, types)), &sent) in names.iter().zip(known).zip(&tm.column_types) {
+                if !types.is_empty() && !types.contains(&sent) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "schema drift detected on {key}: column {name} is {known}, but the binlog has type {sent} in its place (restart CDC after ALTER TABLE)"
+                        ),
+                    ));
+                }
             }
             names.as_slice()
         } else {

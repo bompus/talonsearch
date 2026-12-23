@@ -833,6 +833,7 @@ fn introspect_table_columns(
         if let Ok((_, rows)) = conn.query_text(&sql) {
             if !rows.is_empty() {
                 let mut cols = Vec::with_capacity(rows.len());
+                let mut types = Vec::with_capacity(rows.len());
                 let mut unsigned = Vec::with_capacity(rows.len());
                 let mut enums = Vec::with_capacity(rows.len());
                 for r in rows {
@@ -842,8 +843,9 @@ fn introspect_table_columns(
                     cols.push(cname);
                     unsigned.push(ctype_low.contains("unsigned"));
                     enums.push(parse_enum_labels(raw_type));
+                    types.push(raw_type.to_owned());
                 }
-                processor.set_table_metadata(&schema, &table, cols, unsigned, enums);
+                processor.set_table_metadata(&schema, &table, cols, types, unsigned, enums);
             }
         }
     }
