@@ -56,4 +56,6 @@ bun run bench:full             # repeatable 200,000-document benchmark
 
 Tagging `vX.Y.Z` on `main` triggers `.github/workflows/publish.yml`, which verifies version parity across `Cargo.toml`, `packages/talonsearch/package.json` (including `@talonsearch/*` optional dependencies), and `packages/python/pyproject.toml`, builds the 5 native targets and Python wheel, publishes to npm via OIDC trusted publishing, and creates the GitHub Release with `SHA256SUMS.txt`.
 
+The jobs that can publish install no packages. They run `scripts/take-built.ts`, which makes each package folder from the tagged commit and takes only named files from the build jobs. Keep it that way: a dependency that runs in those jobs could publish under our name.
+
 For the Go submodule (`packages/go/go.mod`), also push the submodule tag `packages/go/vX.Y.Z` pointing to the same commit so `go get github.com/bompus/talonsearch/packages/go@vX.Y.Z` resolves cleanly.

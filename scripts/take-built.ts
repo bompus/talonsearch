@@ -1,0 +1,99 @@
+// Makes the folders that a release publishes: this checkout, plus the files that other jobs built.
+// It runs where a token can publish, so it uses no packages and takes built files by name only.
+// Among them, a link could lead to that token, and a `package.json`, `.npmrc` or `.git` would change
+// what npm does.
+//
+//   take-built.ts npm <built> <out>       a folder for each npm package
+//   take-built.ts release <built> <out>   the files of the GitHub release
+//
+// <built> has a folder for each artifact of .github/workflows/publish.yml.
+import fs from "node:fs";
+import path from "node:path";
+
+const root = path.resolve(import.meta.dirname, "..");
+const source = path.join(root, "packages/talonsearch");
+const pkg = JSON.parse(fs.readFileSync(path.join(source, "package.json"), "utf8")) as {
+  name: string;
+  version: string;
+  license: string;
+  repository: { type: string; url: string };
+  optionalDependencies: Record<string, string>;
+};
+const LIBRARIES: Record<string, string> = {
+  linux: "libtalonsearch_ffi.so",
+  darwin: "libtalonsearch_ffi.dylib",
+  win32: "talonsearch_ffi.dll",
+};
+
+const [what, built, out] = process.argv.slice(2);
+if ((what !== "npm" && what !== "release") || !built || !out) {
+  console.error("usage: take-built.ts npm|release <built> <out>");
+  process.exit(2);
+}
+
+function folder(name: string): string {
+  const dir = path.join(String(out), name);
+  fs.mkdirSync(dir, { recursive: true });
+  return dir;
+}
+
+function take(artifact: string, file: string, to: string): void {
+  const dir = path.join(String(built), artifact);
+  const from = path.join(dir, file);
+  const folders = [String(built), dir].every((d) => fs.lstatSync(d).isDirectory());
+  if (!folders || !fs.lstatSync(from).isFile()) {
+    throw new Error(`${from} is not a plain file`);
+  }
+  fs.copyFileSync(from, path.join(to, file));
+}
+
+const natives = Object.keys(pkg.optionalDependencies).map((name) => {
+  const [, platform = "", os = "", cpu = ""] = /^@talonsearch\/((\w+)-(\w+))$/.exec(name) ?? [];
+  const library = LIBRARIES[os];
+  if (!library) {
+    throw new Error(`packages/talonsearch/package.json names an unknown platform: ${name}`);
+  }
+  return { name, platform, os, cpu, library };
+});
+
+if (fs.existsSync(out)) {
+  throw new Error(`${out} exists; name a new folder`);
+}
+if (what === "npm") {
+  for (const { name, platform, os, cpu, library } of natives) {
+    const dir = folder(name);
+    take(`npm-${platform}`, library, dir);
+    fs.copyFileSync(path.join(root, "LICENSE"), path.join(dir, "LICENSE"));
+    const manifest = {
+      name,
+      version: pkg.version,
+      description: `Precompiled native FFI library for TalonSearch (${platform})`,
+      license: pkg.license,
+      repository: pkg.repository,
+      os: [os],
+      cpu: [cpu],
+      files: [library, "LICENSE", "README.md"],
+    };
+    fs.writeFileSync(path.join(dir, "package.json"), `${JSON.stringify(manifest, null, 2)}\n`);
+    fs.writeFileSync(
+      path.join(dir, "README.md"),
+      `# ${name}\n\nPrecompiled native FFI binary (\`${library}\`) for [talonsearch](https://github.com/bompus/talonsearch). Installed automatically as an \`optionalDependency\` of \`talonsearch\`.\n`,
+    );
+  }
+  const dir = folder(pkg.name);
+  for (const file of ["package.json", "README.md", "LICENSE"]) {
+    fs.copyFileSync(path.join(source, file), path.join(dir, file));
+  }
+  const dist = folder(path.join(pkg.name, "dist"));
+  for (const file of fs.readdirSync(path.join(source, "src"))) {
+    const name = path.basename(file, ".ts");
+    take("npm-js", `${name}.js`, dist);
+    take("npm-js", `${name}.d.ts`, dist);
+  }
+} else {
+  const dir = folder("");
+  for (const { platform } of natives) {
+    take(`release-${platform}`, `talonsearch-v${pkg.version}-${platform}.tar.gz`, dir);
+  }
+  take("release-python", `talonsearch-${pkg.version}-py3-none-any.whl`, dir);
+}
