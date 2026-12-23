@@ -60,6 +60,7 @@ OPTIONS:
   --rebuild                  sync: build a new index and swap it in, for changed settings
   --allow-empty              sync, import --replace: accept a source with no rows
   --limit <n>                search: number of results (default 10)
+  --                         What follows is a name or a search, also when it starts with -
   -V, --version              Print the version
   -h, --help                 Print this help
 ";
@@ -82,6 +83,11 @@ fn parse_args() -> io::Result<Args> {
     let mut out = Args::default();
     let mut it = std::env::args().skip(1);
     while let Some(raw) = it.next() {
+        if raw == "--" {
+            // What follows are words, such as the name of the index `-old`.
+            out.words.extend(it);
+            break;
+        }
         if !raw.starts_with('-') || raw == "-" {
             out.words.push(raw);
             continue;

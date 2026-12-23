@@ -505,6 +505,8 @@ fn copy_to_store(
     at: String,
 ) -> io::Result<(Backup, u64)> {
     let (mut files, mut seen, mut stored) = (BTreeMap::new(), BTreeMap::new(), 0);
+    // Only tells which files the store may have already.
+    let last = store.times(&idx.name)?.pop().and_then(|at| store.read(&idx.name, &at).ok());
     for file in &frozen.files {
         let path = frozen_dir.join(file);
         let name = file.to_string_lossy().replace('\\', "/");
@@ -518,14 +520,27 @@ fn copy_to_store(
         let sha256 = match before {
             Some(hash) if store.has(&hash, size)? => hash,
             before => {
-                let hash = store.write_new(&mut File::open(&path)?)?;
+                // One like it is there, so hash it first: a copy of a file that the store has would
+                // need space for nothing.
+                let like = last.as_ref().and_then(|b| b.files.get(&name));
+                let hashed = if like.is_some_and(|f| f.size == size) {
+                    let hash = copy_hashed(&mut File::open(&path)?, &mut io::sink())?;
+                    store.has(&hash, size)?.then_some(hash)
+                } else {
+                    None
+                };
+                let is_new = hashed.is_none();
+                let hash = match hashed {
+                    Some(hash) => hash,
+                    None => store.write_new(&mut File::open(&path)?)?,
+                };
                 if before.is_some_and(|b| b != hash) {
                     return Err(fail(format!(
                         "{} is not what the last backup read, and nothing has written to it: the disk may be failing",
                         dir.join(file).display()
                     )));
                 }
-                if !store.has(&hash, size)? {
+                if is_new && !store.has(&hash, size)? {
                     store.keep(&store.file(&hash))?;
                     stored += size;
                 }

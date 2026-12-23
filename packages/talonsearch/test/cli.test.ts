@@ -283,6 +283,15 @@ describe("backup and restore", () => {
     expect(total(dir, "word")).toBe(4);
   }, 60_000);
 
+  test("takes an index with a dash in front after --", () => {
+    const dir = project("backup-dash", { ...config, indexes: { "-old": {} } });
+    fs.writeFileSync(path.join(dir, "a.jsonl"), rows(1, 5, "word"));
+    expect(run(dir, ["import", "--", "-old", "a.jsonl"]).code).toBe(0);
+    expect(run(dir, ["backup", "saved", "--", "-old"]).json.backups[0].documents).toBe(4);
+    expect(run(dir, ["restore", "--force", "--", "-old", "saved"]).json.documents).toBe(4);
+    expect(run(dir, ["restore", "-old", "saved"]).err).toContain("unknown option -old");
+  });
+
   test("reads stored files again after a day, and replaces a damaged one", () => {
     const dir = project("backup-repair", config);
     fs.writeFileSync(path.join(dir, "a.jsonl"), rows(1, 30_000, "good"));
