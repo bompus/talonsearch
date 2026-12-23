@@ -124,8 +124,9 @@ function parseStrictUintParam(name: string, raw: string | null): number | undefi
   if (raw === null || raw === "") {
     return undefined;
   }
-  const n = Number(raw);
-  if (!Number.isInteger(n) || n < 0 || n > 0xffff_ffff) {
+  // `Number` also reads blanks, as 0, and forms such as 0x7.
+  const n = /^\d+$/.test(raw) ? Number(raw) : NaN;
+  if (!(n <= 0xffff_ffff)) {
     throw new BadRequestError(
       "invalid_filter",
       `invalid \`${name}\` query parameter "${raw}": expected non-negative 32-bit integer`,
@@ -143,10 +144,11 @@ function filterParam(params: URLSearchParams, key: string): string | null {
 }
 
 function filterFromParams(params: URLSearchParams, filterFields: ReadonlySet<string>): FilterSpec {
-  const out: FilterSpec & AnyDoc = {};
+  // No prototype, so that a field called `__proto__` is one like the others.
+  const out = Object.create(null) as FilterSpec & AnyDoc;
   for (const key of ["tenant_id", "year_min", "year_max"] as const) {
     const raw = filterParam(params, key);
-    if (key === "tenant_id" && raw === "") {
+    if (key === "tenant_id" && raw?.trim() === "") {
       throw new BadRequestError("invalid_filter", missingTenant(key));
     }
     const n = parseStrictUintParam(key, raw);
@@ -351,7 +353,8 @@ function parseStrictFilterObject(raw: unknown, filterFields: ReadonlySet<string>
       );
     }
   }
-  const out: FilterSpec & AnyDoc = {};
+  // No prototype, so that a field called `__proto__` is one like the others.
+  const out = Object.create(null) as FilterSpec & AnyDoc;
   for (const key of filterFields) {
     if (!ALLOWED_FILTER_KEYS.has(key) && Object.hasOwn(obj, key)) {
       // The backend knows whether this is the tenant. It refuses one that is undefined.

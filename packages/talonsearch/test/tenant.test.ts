@@ -19,6 +19,7 @@ const INDEXES: Record<string, { schema: IndexSchema; tenant: string }> = {
   oddName: { schema: { fields: { tenant_id: 'Mandant "Nº 1"\n' } }, tenant: 'Mandant "Nº 1"\n' },
   // Every object has something of this name, which is not a filter.
   inherited: { schema: { fields: { tenant_id: "constructor" } }, tenant: "constructor" },
+  proto: { schema: { fields: { tenant_id: "__proto__" } }, tenant: "__proto__" },
 };
 const EMPTY: [string, unknown][] = [
   ["undefined", undefined],
@@ -232,6 +233,7 @@ for (const [name, { tenant }] of Object.entries(INDEXES)) {
         const filter = { [key]: null };
         said.push(
           await refusal(get(`&${k}=`)),
+          await refusal(get(`&${k}=%20+`)),
           await refusal(post({ q: "note", filter })),
           await refusal(post({ query: QUERY, filter })),
         );
