@@ -43,7 +43,7 @@ All notable changes to TalonSearch are documented in this file.
 
 ### Fixed
 
-- **After an `ALTER TABLE` on MySQL or MariaDB, another column's text could be indexed without an error,** when a column was dropped and another added. `serve` now reads the tables again when a change no longer fits the columns it knows, where it stopped if only their number had changed; `talonsearch-mysql-cdc` stops. Two columns of the same type that change places are still not noticed, unless the server names the columns, as MySQL 8.0 and MariaDB 10.5 or later do with `binlog_row_metadata = FULL`.
+- **After an `ALTER TABLE` on MySQL or MariaDB, another column's text could be indexed without an error,** when a column was dropped and another added. `serve` now reads the tables again when a change no longer fits the columns it knows, where it stopped if only their number had changed; `talonsearch-mysql-cdc` stops. Not every such change can be noticed: the guide says what to do when you replace, rename or move an indexed column.
 - Quoted phrases and typo searches stay in the field they name: `@title "paid leave"` and `@title leave~1` also found documents that had the words only in the body. Phrase and fuzzy queries in JSON take `field_mask` too.
 - Greek words that end in sigma are found in any form: `ΟΔΟΣ` and `οδος` are one word. Searching for the capitals found nothing before. Build indexes with Greek text again to apply this to documents already in them.
 - A search for part of a word in `@title` or `@code` alone could match a word that is only in the body, when both share a word form and the document was saved to disk.
