@@ -11,6 +11,7 @@
     "search",
     "zstd"
   ],
+  "homepage": "https://github.com/bompus/talonsearch#readme",
   "license": "MIT",
   "repository": {
     "type": "git",

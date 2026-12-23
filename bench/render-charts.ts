@@ -97,6 +97,8 @@ interface Palette {
   text: string;
   muted: string;
   accent: string;
+  /** Bars and lines of the other engines. */
+  others: string;
   accent2: string;
   warn: string;
   barBg: string;
@@ -110,7 +112,8 @@ const PALETTES: Record<"dark" | "light", Palette> = {
     border: "#30363d",
     text: "#e6edf3",
     muted: "#9198a1",
-    accent: "#3fb950",
+    accent: "#2dd4bf",
+    others: "#6e7681",
     accent2: "#58a6ff",
     warn: "#f0883e",
     barBg: "#21262d",
@@ -122,7 +125,8 @@ const PALETTES: Record<"dark" | "light", Palette> = {
     border: "#d0d7de",
     text: "#1f2328",
     muted: "#59636e",
-    accent: "#1a7f37",
+    accent: "#0f766e",
+    others: "#8c959f",
     accent2: "#0969da",
     warn: "#bc4c00",
     barBg: "#eaeef2",
@@ -228,7 +232,7 @@ function makeScorecardSvg(theme: "dark" | "light", docs: number): string {
             ? `  <rect x="${x0 + 6}" y="${y - 2}" width="${panelW - 12}" height="${rowH}" rx="5" fill="${p.accent}" fill-opacity="0.16"/>\n`
             : "";
           return `${band}  <text x="${barX - 8}" y="${y + 12}" text-anchor="end" font-size="12" font-weight="${mine ? 700 : 400}" fill="${mine ? p.text : p.muted}">${esc(mine ? "TalonSearch" : e.label)}</text>
-  <rect x="${barX}" y="${y + 2}" width="${width(v).toFixed(1)}" height="13" rx="3" fill="${mine ? p.accent : p.accent2}" fill-opacity="${mine ? 1 : 0.55}"/>
+  <rect x="${barX}" y="${y + 2}" width="${width(v).toFixed(1)}" height="13" rx="3" fill="${mine ? p.accent : p.others}"/>
   <text x="${(barX + width(v) + 6).toFixed(1)}" y="${y + 12.5}" font-size="11.5" font-weight="${mine ? 700 : 500}" fill="${mine ? p.accent : p.text}">${esc(panel.format(v))}</text>
   <text x="${x0 + panelW - 12}" y="${y + 12.5}" text-anchor="end" font-size="11.5" fill="${p.muted}">${mine ? "" : `${factor}×`}</text>`;
         })
@@ -559,10 +563,10 @@ function makeGrowthSvg(theme: "dark" | "light"): string {
         .toSorted((a, b) => Number(isOurs(a.e)) - Number(isOurs(b.e)))
         .map(({ e, values, label }) => {
           const mine = isOurs(e);
-          const color = mine ? p.accent : p.accent2;
+          const color = mine ? p.accent : p.others;
           const end = values.at(-1)!;
           const right = left + plotW;
-          return `  <polyline points="${values.map((v, i) => `${x(sizes[i]!).toFixed(1)},${y(v).toFixed(1)}`).join(" ")}" fill="none" stroke="${color}" stroke-opacity="${mine ? 1 : 0.5}" stroke-width="${mine ? 3 : 1.6}" stroke-linejoin="round"/>
+          return `  <polyline points="${values.map((v, i) => `${x(sizes[i]!).toFixed(1)},${y(v).toFixed(1)}`).join(" ")}" fill="none" stroke="${color}" stroke-opacity="${mine ? 1 : 0.7}" stroke-width="${mine ? 3 : 1.6}" stroke-linejoin="round"/>
   <path d="M${right + 3} ${y(end).toFixed(1)}L${right + 13} ${label.toFixed(1)}" stroke="${p.muted}" stroke-opacity="0.6" fill="none"/>
   <text x="${right + 17}" y="${(label + 4).toFixed(1)}" font-size="11.5" font-weight="${mine ? 700 : 400}" fill="${mine ? p.accent : p.text}">${esc(`${panel.format(end)}  ${mine ? "TalonSearch" : e.label}`)}</text>`;
         })
