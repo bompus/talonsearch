@@ -494,6 +494,76 @@ test("names an address that is in use, and what to do", async () => {
   }
 });
 
+test.skipIf(process.platform === "win32")(
+  "never takes a Unix socket from a running server, and replaces one left behind",
+  async () => {
+    const dir = project("socket", { http: "none", http_unix: "s.sock", indexes: { a: {} } });
+    const sock = path.join(dir, "s.sock");
+    const start = async () => {
+      const p = spawn(BIN, ["serve"], { cwd: dir, stdio: ["ignore", "pipe", "ignore"] });
+      await new Promise((done) => p.stdout.once("data", done));
+      return p;
+    };
+    const kill = async (p: ChildProcess) => {
+      const gone = new Promise((done) => p.once("exit", done));
+      p.kill("SIGKILL");
+      await gone;
+    };
+    const names = async () => (await fetch("http://x/indexes", { unix: sock })).text();
+    const daemon = (at: string) =>
+      spawnSync(
+        path.join(path.dirname(BIN), "talonsearchd"),
+        ["--data-dir", path.join(dir, "other"), "--http", "none", "--http-unix", at],
+        { encoding: "utf8", timeout: 10_000 },
+      );
+
+    const first = await start();
+    try {
+      const second = daemon(sock);
+      expect(second.status).toBe(1);
+      expect(second.stdout).not.toContain("READY");
+      expect(second.stderr).toContain(`${sock} is already in use: stop the program that listens`);
+      expect(await names()).toContain('"a"');
+    } finally {
+      await kill(first);
+    }
+    expect(fs.existsSync(sock)).toBe(true);
+    const next = await start();
+    try {
+      expect(await names()).toContain('"a"');
+    } finally {
+      await kill(next);
+    }
+
+    const file = path.join(dir, "notes.txt");
+    fs.writeFileSync(file, "kept");
+    expect(daemon(file).stderr).toContain("is a file, not a socket");
+    expect(fs.readFileSync(file, "utf8")).toBe("kept");
+  },
+);
+
+test("a read-only server refuses flush, compact and persist with 403", async () => {
+  const dir = project("read-only", { indexes: { a: {} } });
+  fs.writeFileSync(path.join(dir, "a.jsonl"), '{"id":1,"title":"x"}\n');
+  expect(run(dir, ["import", "a", "a.jsonl"]).code).toBe(0);
+  const http = `127.0.0.1:${await freePort()}`;
+  const args = ["--data-dir", path.join(dir, "talonsearch-data"), "--http", http];
+  const p = spawn(
+    path.join(path.dirname(BIN), `talonsearchd${exe}`),
+    [...args, "--read-only-live"],
+    { stdio: ["ignore", "pipe", "ignore"] },
+  );
+  try {
+    await new Promise((done) => p.stdout.once("data", done));
+    for (const op of ["flush", "compact", "persist"]) {
+      const r = await fetch(`http://${http}/indexes/a/${op}`, { method: "POST" });
+      expect([op, r.status, await r.json()]).toMatchObject([op, 403, { code: "read_only" }]);
+    }
+  } finally {
+    p.kill("SIGKILL");
+  }
+});
+
 describe("rebuild", () => {
   test("puts the old index back after an interrupted rebuild, and never adopts other files", () => {
     const dir = project("recover", { indexes: { a: {}, b: {} } });
@@ -1145,6 +1215,14 @@ if (PG_BIN) {
 }
 
 describe.skipIf(!PG_BIN)("PostgreSQL failover", () => {
+  const started: string[] = [];
+  const holders: ChildProcess[] = [];
+  // Also after a scenario that failed before it had everything.
+  afterAll(() => {
+    holders.forEach((p) => p.kill("SIGKILL"));
+    started.forEach((dir) => pgCtl(dir, "-m", "immediate", "stop"));
+  });
+
   /** Two search servers follow one database through an address that moves to the new primary. */
   async function scenario(label: string, loseChanges: boolean) {
     const [portA, portB, front] = [await freePort(), await freePort(), await freePort()];
@@ -1174,12 +1252,14 @@ describe.skipIf(!PG_BIN)("PostgreSQL failover", () => {
       portA,
       "hot_standby_feedback=on\nsync_replication_slots=on\nwal_keep_size=64MB\n",
     );
+    started.push(a.dir);
     await a.ctl("start");
     a.sql("CREATE TABLE t (id int PRIMARY KEY, title text)");
     a.sql("INSERT INTO t VALUES (1, 'First')");
     const conn = `host=127.0.0.1 port=${portA} user=app dbname=postgres`;
     pgRun("pg_basebackup", ["-D", b.dir, "-d", conn, "-R", "-C", "-S", "standby", "-c", "fast"]);
     fs.appendFileSync(path.join(b.dir, "postgresql.conf"), `port=${portB}\n`);
+    started.push(b.dir);
     await b.ctl("start");
 
     let target = portA;
@@ -1247,6 +1327,7 @@ describe.skipIf(!PG_BIN)("PostgreSQL failover", () => {
         ...["-d", `postgres://app@127.0.0.1:${portA}/postgres`, "-S", slot, "--start"],
         ...["-f", "/dev/null", "-o", "proto_version=1", "-o", "publication_names=talonsearch"],
       ]);
+      holders.push(holder);
       await until(
         "the slot to be held",
         async () =>
@@ -1342,9 +1423,6 @@ describe.skipIf(!PG_BIN)("PostgreSQL failover", () => {
       servers.forEach((s) => s.proc?.kill("SIGKILL"));
       open.forEach((s) => s.destroy());
       proxy.close();
-      for (const n of [a, b]) {
-        pgCtl(n.dir, "-m", "immediate", "stop");
-      }
     }
   }
 

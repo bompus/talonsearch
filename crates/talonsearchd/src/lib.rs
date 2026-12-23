@@ -1740,7 +1740,8 @@ fn write_failed(json_buf: &mut Vec<u8>, code: &str, e: &std::io::Error) -> HttpR
     let (status, code) = match e.kind() {
         ErrorKind::InvalidInput => ("400 Bad Request", "invalid_document"),
         ErrorKind::NotFound => ("404 Not Found", "sync_not_found"),
-        ErrorKind::PermissionDenied => ("403 Forbidden", "read_only"),
+        // Without a number it is the engine that refuses, not the system.
+        ErrorKind::PermissionDenied if e.raw_os_error().is_none() => ("403 Forbidden", "read_only"),
         _ => ("500 Internal Server Error", code),
     };
     write_json_err(json_buf, code, &e.to_string());
@@ -2438,6 +2439,9 @@ fn dispatch_http(
                     let _ = serde_json::to_writer(&mut *json_buf, &MetaResp { ok: true, meta });
                     ("200 OK", None)
                 }
+                Err(e) if e.kind() == ErrorKind::PermissionDenied => {
+                    write_failed(json_buf, &format!("{op}_failed"), &e)
+                }
                 Err(e) => {
                     write_json_err(json_buf, &format!("{op}_failed"), &e.to_string());
                     ("500 Internal Server Error", None)
@@ -2501,6 +2505,34 @@ impl Default for ServerOptions {
     }
 }
 
+/// Listens at `path`. Replaces a socket that a stopped server has left there, and nothing else.
+#[cfg(unix)]
+fn listen_unix(path: &Path) -> std::io::Result<UnixListener> {
+    let fail = |kind, why: &str| Err(std::io::Error::new(kind, format!("{}{why}", path.display())));
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if !meta.file_type().is_socket() {
+            return fail(ErrorKind::AlreadyExists, " is a file, not a socket: choose another path");
+        }
+        match UnixStream::connect(path) {
+            Err(e) if e.kind() == ErrorKind::ConnectionRefused => fs::remove_file(path)?,
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => {
+                let why = format!(" may be in use ({e}): remove it, or choose another path");
+                return fail(e.kind(), &why);
+            }
+            Ok(_) => {
+                return fail(
+                    ErrorKind::AddrInUse,
+                    " is already in use: stop the program that listens there, or choose another \
+                     path (`--http-unix` of talonsearchd, `http_unix` in the configuration file of \
+                     talonsearch)",
+                );
+            }
+        }
+    }
+    UnixListener::bind(path)
+}
+
 /// Opens every index under `data_dir` and serves HTTP until the listeners stop. Prints `READY` to
 /// stdout once listening.
 pub fn serve(opts: ServerOptions) -> std::io::Result<()> {
@@ -2520,6 +2552,13 @@ pub fn serve(opts: ServerOptions) -> std::io::Result<()> {
         return Err(std::io::Error::new(
             ErrorKind::InvalidInput,
             "no listener configured: set an HTTP address or a Unix socket path",
+        ));
+    }
+    #[cfg(not(unix))]
+    if http_unix.is_some() {
+        return Err(std::io::Error::new(
+            ErrorKind::Unsupported,
+            "this system has no Unix sockets for servers: set an HTTP address and no socket path",
         ));
     }
     let reg = Arc::new(IndexRegistry::open(
@@ -2567,19 +2606,7 @@ pub fn serve(opts: ServerOptions) -> std::io::Result<()> {
 
     #[cfg(unix)]
     if let Some(sock_path) = http_unix {
-        if let Ok(meta) = fs::symlink_metadata(&sock_path) {
-            if !meta.file_type().is_socket() {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::AlreadyExists,
-                    format!(
-                        "refusing to overwrite non-socket path '{}' for --http-unix",
-                        sock_path.display()
-                    ),
-                ));
-            }
-            let _ = fs::remove_file(&sock_path);
-        }
-        let listener = UnixListener::bind(&sock_path)?;
+        let listener = listen_unix(&sock_path)?;
         listeners_desc.push(format!("unix://{}", sock_path.display()));
         let rt_c = Arc::clone(&runtime);
         joins.push(thread::spawn(move || {
