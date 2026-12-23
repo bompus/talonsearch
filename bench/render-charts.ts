@@ -595,7 +595,7 @@ const GAPS: Record<string, string> = {
   pg_search: "Ties can change order between runs",
   pg_textsearch: "Slow typo matching",
   manticore_rt: "Typo matching needs its Buddy helper program",
-  meilisearch: "Substring search is experimental and unranked",
+  meilisearch: "Finds only some forms of a word; substring search is experimental and unranked",
   sphinx: "No typo matching; live updates need a second index type",
   sqlite_fts5: "No typo matching; filters run after the search",
   pg_native: "Slow typo matching; ties can change order between runs",

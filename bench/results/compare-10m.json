@@ -1,5 +1,5 @@
 {
-  "date": "2026-12-23",
+  "date": "2026-12-22 and 2026-12-23",
   "sqlitePartOfWord": {
     "docs": 1000000,
     "matches": 2545,
@@ -106,21 +106,21 @@
         {
           "id": "elasticsearch",
           "runs": 3,
-          "buildSec": 1.703,
-          "indexDiskMB": 74.08,
-          "memoryMB": 17357.4,
-          "ownMemoryMB": 17280.4,
+          "buildSec": 1.683,
+          "indexDiskMB": 74.02,
+          "memoryMB": 17356.8,
+          "ownMemoryMB": 17281.1,
           "p50Ms": {
-            "Q1_common": 3.3238,
-            "Q2_stem": 4.3332,
-            "Q3_or": 2.7795,
-            "Q4_phrase": 2.779,
-            "Q5_infix": 1.6213,
-            "Q6_rare": 1.2053,
-            "Q7_acl": 1.5671,
-            "Q8_fuzzy": 1.8874,
-            "Q9_snippet": 3.2929,
-            "Q10_freshness": 9.0219
+            "Q1_common": 2.5394,
+            "Q2_stem": 1.9668,
+            "Q3_or": 2.3205,
+            "Q4_phrase": 1.8309,
+            "Q5_infix": 1.7611,
+            "Q6_rare": 1.1185,
+            "Q7_acl": 1.4576,
+            "Q8_fuzzy": 1.5228,
+            "Q9_snippet": 2.5373,
+            "Q10_freshness": 9.4332
           }
         },
         {
@@ -246,21 +246,21 @@
         {
           "id": "solr",
           "runs": 3,
-          "buildSec": 3.609,
-          "indexDiskMB": 52.02,
-          "memoryMB": 8835.4,
-          "ownMemoryMB": 8795.9,
+          "buildSec": 3.546,
+          "indexDiskMB": 52.2,
+          "memoryMB": 8840.1,
+          "ownMemoryMB": 8801.8,
           "p50Ms": {
-            "Q1_common": 1.2042,
-            "Q2_stem": 0.886,
-            "Q3_or": 1.4283,
-            "Q4_phrase": 1.9797,
-            "Q5_infix": 0.3481,
-            "Q6_rare": 0.3408,
-            "Q7_acl": 0.7714,
-            "Q8_fuzzy": 1.2627,
-            "Q9_snippet": 2.6261,
-            "Q10_freshness": 7.6194
+            "Q1_common": 0.7958,
+            "Q2_stem": 0.5441,
+            "Q3_or": 0.6267,
+            "Q4_phrase": 0.5851,
+            "Q5_infix": 0.2868,
+            "Q6_rare": 0.2733,
+            "Q7_acl": 0.6132,
+            "Q8_fuzzy": 1.1242,
+            "Q9_snippet": 1.4852,
+            "Q10_freshness": 8.1884
           }
         },
         {
@@ -371,21 +371,21 @@
         {
           "id": "elasticsearch",
           "runs": 3,
-          "buildSec": 5.752,
-          "indexDiskMB": 366.54,
-          "memoryMB": 17424.7,
-          "ownMemoryMB": 17279.8,
+          "buildSec": 5.587,
+          "indexDiskMB": 366.38,
+          "memoryMB": 17412.2,
+          "ownMemoryMB": 17270.5,
           "p50Ms": {
-            "Q1_common": 3.2226,
-            "Q2_stem": 3.1245,
-            "Q3_or": 3.9504,
-            "Q4_phrase": 3.6168,
-            "Q5_infix": 2.5664,
-            "Q6_rare": 1.7154,
-            "Q7_acl": 2.1923,
-            "Q8_fuzzy": 2.0171,
-            "Q9_snippet": 3.8689,
-            "Q10_freshness": 9.2283
+            "Q1_common": 2.31,
+            "Q2_stem": 1.9915,
+            "Q3_or": 2.2514,
+            "Q4_phrase": 1.668,
+            "Q5_infix": 1.3921,
+            "Q6_rare": 0.9175,
+            "Q7_acl": 1.4446,
+            "Q8_fuzzy": 1.564,
+            "Q9_snippet": 2.4845,
+            "Q10_freshness": 9.546
           }
         },
         {
@@ -511,21 +511,21 @@
         {
           "id": "solr",
           "runs": 3,
-          "buildSec": 13.555,
-          "indexDiskMB": 340.56,
-          "memoryMB": 8841,
-          "ownMemoryMB": 8790.2,
+          "buildSec": 13.503,
+          "indexDiskMB": 348.58,
+          "memoryMB": 8843.7,
+          "ownMemoryMB": 8795.4,
           "p50Ms": {
-            "Q1_common": 1.2132,
-            "Q2_stem": 0.9085,
-            "Q3_or": 1.9621,
-            "Q4_phrase": 2.0283,
-            "Q5_infix": 0.3955,
-            "Q6_rare": 0.4822,
-            "Q7_acl": 1.8268,
-            "Q8_fuzzy": 2.3189,
-            "Q9_snippet": 2.7825,
-            "Q10_freshness": 8.0546
+            "Q1_common": 0.8433,
+            "Q2_stem": 0.5712,
+            "Q3_or": 1.1407,
+            "Q4_phrase": 0.72,
+            "Q5_infix": 0.3602,
+            "Q6_rare": 0.3854,
+            "Q7_acl": 0.7159,
+            "Q8_fuzzy": 2.2212,
+            "Q9_snippet": 1.6634,
+            "Q10_freshness": 8.6108
           }
         },
         {
@@ -636,21 +636,21 @@
         {
           "id": "elasticsearch",
           "runs": 2,
-          "buildSec": 38.874,
-          "indexDiskMB": 5182.43,
-          "memoryMB": 18186.9,
-          "ownMemoryMB": 17342.6,
+          "buildSec": 36.709,
+          "indexDiskMB": 5178.47,
+          "memoryMB": 18204.6,
+          "ownMemoryMB": 17354.8,
           "p50Ms": {
-            "Q1_common": 3.4476,
-            "Q2_stem": 3.5779,
-            "Q3_or": 3.5482,
-            "Q4_phrase": 3.6945,
-            "Q5_infix": 5.0025,
-            "Q6_rare": 2.1103,
-            "Q7_acl": 7.2635,
-            "Q8_fuzzy": 2.7447,
-            "Q9_snippet": 4.6326,
-            "Q10_freshness": 10.7575
+            "Q1_common": 3.014,
+            "Q2_stem": 2.4837,
+            "Q3_or": 3.5735,
+            "Q4_phrase": 2.703,
+            "Q5_infix": 1.9802,
+            "Q6_rare": 1.8029,
+            "Q7_acl": 2.422,
+            "Q8_fuzzy": 1.8276,
+            "Q9_snippet": 3.0688,
+            "Q10_freshness": 8.9917
           }
         },
         {
@@ -776,21 +776,21 @@
         {
           "id": "solr",
           "runs": 2,
-          "buildSec": 156.21,
-          "indexDiskMB": 3277.95,
-          "memoryMB": 8923.8,
-          "ownMemoryMB": 8808.5,
+          "buildSec": 165.531,
+          "indexDiskMB": 3467.24,
+          "memoryMB": 8945.7,
+          "ownMemoryMB": 8825.5,
           "p50Ms": {
-            "Q1_common": 1.6776,
-            "Q2_stem": 1.5055,
-            "Q3_or": 6.5107,
-            "Q4_phrase": 3.3656,
-            "Q5_infix": 1.0869,
-            "Q6_rare": 0.6861,
-            "Q7_acl": 3.9734,
-            "Q8_fuzzy": 5.9249,
-            "Q9_snippet": 3.2949,
-            "Q10_freshness": 8.1789
+            "Q1_common": 1.1111,
+            "Q2_stem": 0.8228,
+            "Q3_or": 5.2486,
+            "Q4_phrase": 1.7292,
+            "Q5_infix": 0.8718,
+            "Q6_rare": 0.6359,
+            "Q7_acl": 0.983,
+            "Q8_fuzzy": 5.0716,
+            "Q9_snippet": 2.2854,
+            "Q10_freshness": 9.4556
           }
         },
         {

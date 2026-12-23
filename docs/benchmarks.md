@@ -57,13 +57,13 @@ At 1 million documents, with TalonSearch as a server:
 
 At 10 million documents, as a server:
 
-- **Common word:** 0.066 ms. The next engine, TigerData, takes 22 times as long.
-- **The nine kinds it wins:** the next engine takes from 2.2 times as long (a new document, SQLite) to 39 times (a common word with filters, Solr).
+- **Common word:** 0.066 ms. The next engine, Solr, takes 17 times as long.
+- **The nine kinds it wins:** the next engine takes from 2.2 times as long (a new document, SQLite) to 29 times (either of two words, Elasticsearch).
 - **Part of a word is the one it loses.** SQLite returns any 20 matches in 0.004 ms. TalonSearch ranks all 24,942 first and takes 0.15 ms.
-- **Build:** 12.3 s. Elasticsearch is next and takes 3.2 times as long.
+- **Build:** 12.3 s. Elasticsearch is next and takes 3.0 times as long.
 - **Index size:** 1.66 GiB, with the stored text. ParadeDB is next, 20% larger, and keeps the documents in a table that is not counted.
 - **Memory:** 204 MiB as a server, 223 MiB for a process with the library in it. Meilisearch is next with 1,058 MiB, 5.2 times as much as the server.
-- **Growth:** from 200,000 to 10 million documents, 50 times as many, a common word takes the server 7.9 times as long. In process, without the cost of the connection, it goes from 0.001 to 0.050 ms, 50 times as long. Elasticsearch and Solr hardly slow down (1.04 and 1.39 times) but start at about 1 ms or more. PostgreSQL's own search takes 57 times as long.
+- **Growth:** from 200,000 to 10 million documents, 50 times as many, a common word takes the server 7.9 times as long. In process, without the cost of the connection, it goes from 0.001 to 0.050 ms, 50 times as long. Elasticsearch and Solr hardly slow down (1.2 and 1.4 times) but start at 0.8 ms or more. PostgreSQL's own search takes 57 times as long.
 
 ## How this was measured
 
@@ -72,7 +72,7 @@ All charts, and the tables on this page, are generated from `bench/results/compa
 Sizes are in MiB (1,048,576 bytes) and GiB (1,024 MiB). The documents come from [bench/corpus.ts](../bench/corpus.ts), seed `20261220`, about 666 bytes each: 607 MiB of JSON at 1 million, 5.9 GiB at 10 million.
 
 - **Settings.** Every engine is set up for one server with 32 GB of memory of its own, by its own documentation where that gives a figure. PostgreSQL and its extensions: `shared_buffers` 8 GB, `maintenance_work_mem` 2 GB, 8 index workers. `work_mem` 256 MB, because PGroonga missed matches at 10 million documents with 32 MB. Elasticsearch: 16 GB heap. Solr: 8 GB heap and no result cache. Elasticsearch's searches have `track_total_hits` off and Solr's have `minExactCount` 20, so that neither has to count matches beyond the 20 results. Meilisearch: 21 GiB for indexing. TalonSearch builds with 12 threads and has nothing else to set.
-- **Steps.** Build the index, stop, take its files out of the system's cache, start again, run nine kinds of search, read memory, then write and find new documents. Each engine runs alone. The figures are medians of 3 runs, or 2 at 10 million documents (3 for PGroonga), measured on 2026-12-23. At that size a few times are up to 2.2 times as long in one run as in another. Runs during which other work kept the processors busy were set aside and repeated.
+- **Steps.** Build the index, stop, take its files out of the system's cache, start again, run nine kinds of search, read memory, then write and find new documents. Each engine runs alone. The figures are medians of 3 runs, or 2 at 10 million documents (3 for PGroonga), measured on 2026-12-22 and 2026-12-23. At that size a few times are up to 2.2 times as long in one run as in another. Runs during which other work kept the processors busy were set aside and repeated.
 - **Loading.** TalonSearch, Sphinx and PostgreSQL with its extensions build from a file. SQLite takes rows in its own process. Elasticsearch, Solr and Manticore get the documents from 8 clients at once, Meilisearch and Typesense in large batches from one. The time ends when every document can be found; merges that Elasticsearch does after that are not counted.
 - **Connections.** TalonSearch as a server, PostgreSQL with its extensions, Manticore and Sphinx answer over a Unix socket. Elasticsearch, Solr, Meilisearch and Typesense answer over HTTP on 127.0.0.1; we found no such socket for them. SQLite and TalonSearch in process need no connection.
 - **A new document** is written and then found. No engine is asked to wait until the write is on disk, so a power loss can undo the last ones: PostgreSQL runs with `synchronous_commit` off, SQLite with `synchronous` at `NORMAL`, and Elasticsearch with `index.translog.durability` at `async`. Manticore and Sphinx write to disk once a second by default, and TalonSearch when asked to with `persist()`. For Meilisearch and Typesense we found no such setting. Sphinx puts new documents in a second index and searches both.
@@ -90,20 +90,20 @@ TalonSearch first, then alphabetical. The last column is at 1 million documents.
 
 <!-- engines:start -->
 
-| Engine                  | Version                   | License       | Query types | Gaps                                                    | Finds a new document in |
-| ----------------------- | ------------------------- | ------------- | :---------: | ------------------------------------------------------- | ----------------------: |
-| **TalonSearch**         | **0.1.0**                 | **MIT**       |  **10/10**  | **None**                                                |            **0.020 ms** |
-| Apache Solr             | 9.11.0                    | Apache-2.0    |    10/10    | None                                                    |                 8.05 ms |
-| Elasticsearch           | 9.6.0                     | ELv2/AGPL     |    10/10    | None                                                    |                 9.23 ms |
-| Manticore Search RT     | 32.1.3                    | GPLv3         |    10/10    | Typo matching needs its Buddy helper program            |                 0.36 ms |
-| Meilisearch             | 1.60.2                    | MIT           |    10/10    | Substring search is experimental and unranked           |               321.72 ms |
-| ParadeDB pg_search      | 0.28.3 (PG 19.0)          | AGPL-3.0      |    10/10    | Ties can change order between runs                      |                 0.73 ms |
-| PGroonga                | 4.1.1 / Groonga 16.0.0    | PG/LGPL       |    10/10    | Typo matching only when nothing else matches            |                 3.40 ms |
-| PostgreSQL 19 Core      | 19.0 (tsvector + pg_trgm) | PostgreSQL    |    10/10    | Slow typo matching; ties can change order between runs  |                 0.16 ms |
-| Sphinx Search           | 3.9.1 (plain + RT Q10)    | Prop./GPL     |    9/10     | No typo matching; live updates need a second index type |                 0.16 ms |
-| SQLite FTS5             | 3.54.1 (bun:sqlite)       | Public Domain |    9/10     | No typo matching; filters run after the search          |                0.048 ms |
-| TigerData pg_textsearch | 1.6.1 + pg_trgm (PG 19.0) | PostgreSQL    |    10/10    | Slow typo matching                                      |                 0.12 ms |
-| Typesense               | 30.2                      | GPLv3         |    9/10     | No phrases with word forms                              |                 0.57 ms |
+| Engine                  | Version                   | License       | Query types | Gaps                                                                           | Finds a new document in |
+| ----------------------- | ------------------------- | ------------- | :---------: | ------------------------------------------------------------------------------ | ----------------------: |
+| **TalonSearch**         | **0.1.0**                 | **MIT**       |  **10/10**  | **None**                                                                       |            **0.020 ms** |
+| Apache Solr             | 9.11.0                    | Apache-2.0    |    10/10    | None                                                                           |                 8.61 ms |
+| Elasticsearch           | 9.6.0                     | ELv2/AGPL     |    10/10    | None                                                                           |                 9.55 ms |
+| Manticore Search RT     | 32.1.3                    | GPLv3         |    10/10    | Typo matching needs its Buddy helper program                                   |                 0.36 ms |
+| Meilisearch             | 1.60.2                    | MIT           |    10/10    | Finds only some forms of a word; substring search is experimental and unranked |               321.72 ms |
+| ParadeDB pg_search      | 0.28.3 (PG 19.0)          | AGPL-3.0      |    10/10    | Ties can change order between runs                                             |                 0.73 ms |
+| PGroonga                | 4.1.1 / Groonga 16.0.0    | PG/LGPL       |    10/10    | Typo matching only when nothing else matches                                   |                 3.40 ms |
+| PostgreSQL 19 Core      | 19.0 (tsvector + pg_trgm) | PostgreSQL    |    10/10    | Slow typo matching; ties can change order between runs                         |                 0.16 ms |
+| Sphinx Search           | 3.9.1 (plain + RT Q10)    | Prop./GPL     |    9/10     | No typo matching; live updates need a second index type                        |                 0.16 ms |
+| SQLite FTS5             | 3.54.1 (bun:sqlite)       | Public Domain |    9/10     | No typo matching; filters run after the search                                 |                0.048 ms |
+| TigerData pg_textsearch | 1.6.1 + pg_trgm (PG 19.0) | PostgreSQL    |    10/10    | Slow typo matching                                                             |                 0.12 ms |
+| Typesense               | 30.2                      | GPLv3         |    9/10     | No phrases with word forms                                                     |                 0.57 ms |
 
 <!-- engines:end -->
 
@@ -140,8 +140,8 @@ The server's memory is lower here than in the 12-engine run: 12.5 MiB against 27
 | ---------------------------- | --------: | ----------: | -----------: | ----------: | --------------: | ----------: | ----------: | ------------------: | --------: | ------------: | --------: | ------------: | ----------------: |
 | **TalonSearch (in process)** |      12.5 |       1,695 |          223 |   **0.050** |       **0.063** |    **0.11** |    **0.13** |                0.15 | **0.056** |     **0.082** |  **0.10** |      **0.13** |         **0.009** |
 | **TalonSearch (server)**     |      12.3 |       1,695 |          204 |       0.066 |           0.095 |        0.12 |        0.14 |                0.15 |     0.084 |          0.10 |      0.14 |          0.14 |             0.023 |
-| Apache Solr                  |     156.2 |       3,278 |        8,924 |        1.68 |            1.51 |        6.51 |        3.37 |                1.09 |      0.69 |          3.97 |      5.92 |          3.29 |              8.18 |
-| Elasticsearch                |      38.9 |       5,182 |       18,187 |        3.45 |            3.58 |        3.55 |        3.69 |                5.00 |      2.11 |          7.26 |      2.74 |          4.63 |             10.76 |
+| Apache Solr                  |     165.5 |       3,467 |        8,946 |        1.11 |            0.82 |        5.25 |        1.73 |                0.87 |      0.64 |          0.98 |      5.07 |          2.29 |              9.46 |
+| Elasticsearch                |      36.7 |       5,178 |       18,205 |        3.01 |            2.48 |        3.57 |        2.70 |                1.98 |      1.80 |          2.42 |      1.83 |          3.07 |              8.99 |
 | Manticore Search RT          |      77.7 |       7,438 |        1,270 |        4.09 |            6.16 |        8.82 |       46.61 |                0.37 |      0.28 |          6.36 |      5.70 |         24.84 |              0.44 |
 | Meilisearch                  |     138.7 |      25,624 |        1,058 |       11.39 |            8.47 |       13.79 |       11.28 |              239.80 |      2.00 |          7.27 |     11.28 |         11.10 |             2,188 |
 | ParadeDB pg_search           |      46.4 |       2,043 |        3,621 |       14.19 |           16.15 |       16.65 |       35.15 |               25.90 |      0.66 |         19.83 |      9.25 |         10.40 |              0.72 |
@@ -165,8 +165,8 @@ The server's memory is lower here than in the 12-engine run: 12.5 MiB against 27
 | ---------------------------- | --------: | ----------: | -----------: | ----------: | --------------: | ----------: | ----------: | ------------------: | --------: | ------------: | --------: | ------------: | ----------------: |
 | **TalonSearch (in process)** |       1.2 |         169 |           48 |   **0.017** |       **0.019** |   **0.033** |   **0.058** |               0.031 | **0.020** |     **0.024** | **0.026** |     **0.051** |         **0.006** |
 | **TalonSearch (server)**     |       1.2 |         169 |           27 |       0.032 |           0.036 |       0.041 |       0.067 |               0.039 |     0.035 |         0.043 |     0.035 |         0.060 |             0.020 |
-| Apache Solr                  |      13.6 |         341 |        8,841 |        1.21 |            0.91 |        1.96 |        2.03 |                0.40 |      0.48 |          1.83 |      2.32 |          2.78 |              8.05 |
-| Elasticsearch                |       5.8 |         367 |       17,425 |        3.22 |            3.12 |        3.95 |        3.62 |                2.57 |      1.72 |          2.19 |      2.02 |          3.87 |              9.23 |
+| Apache Solr                  |      13.5 |         349 |        8,844 |        0.84 |            0.57 |        1.14 |        0.72 |                0.36 |      0.39 |          0.72 |      2.22 |          1.66 |              8.61 |
+| Elasticsearch                |       5.6 |         366 |       17,412 |        2.31 |            1.99 |        2.25 |        1.67 |                1.39 |      0.92 |          1.44 |      1.56 |          2.48 |              9.55 |
 | Manticore Search RT          |       8.3 |         743 |          230 |        0.60 |            0.86 |        1.21 |        7.05 |                0.18 |      0.17 |          0.97 |      1.27 |          4.73 |              0.36 |
 | Meilisearch                  |      14.8 |       2,699 |          402 |        1.59 |            1.35 |        2.07 |        1.79 |               33.70 |      0.37 |          1.42 |      2.50 |          2.55 |            321.72 |
 | ParadeDB pg_search           |       4.0 |         208 |          698 |        2.30 |            3.13 |        5.07 |        7.18 |                3.38 |      0.23 |          3.52 |      1.55 |          1.50 |              0.73 |
@@ -190,8 +190,8 @@ The server's memory is lower here than in the 12-engine run: 12.5 MiB against 27
 | ---------------------------- | --------: | ----------: | -----------: | ----------: | --------------: | ----------: | ----------: | ------------------: | --------: | ------------: | --------: | ------------: | ----------------: |
 | **TalonSearch (in process)** |       0.2 |          34 |           63 |   **0.001** |       **0.002** |   **0.012** |   **0.015** |           **0.003** | **0.001** |     **0.003** | **0.004** |     **0.023** |         **0.006** |
 | **TalonSearch (server)**     |       0.3 |          34 |           15 |       0.008 |           0.010 |       0.023 |       0.028 |               0.011 |     0.008 |         0.011 |     0.011 |         0.032 |             0.018 |
-| Apache Solr                  |       3.6 |          52 |        8,835 |        1.20 |            0.89 |        1.43 |        1.98 |                0.35 |      0.34 |          0.77 |      1.26 |          2.63 |              7.62 |
-| Elasticsearch                |       1.7 |          74 |       17,357 |        3.32 |            4.33 |        2.78 |        2.78 |                1.62 |      1.21 |          1.57 |      1.89 |          3.29 |              9.02 |
+| Apache Solr                  |       3.5 |          52 |        8,840 |        0.80 |            0.54 |        0.63 |        0.59 |                0.29 |      0.27 |          0.61 |      1.12 |          1.49 |              8.19 |
+| Elasticsearch                |       1.7 |          74 |       17,357 |        2.54 |            1.97 |        2.32 |        1.83 |                1.76 |      1.12 |          1.46 |      1.52 |          2.54 |              9.43 |
 | Manticore Search RT          |       1.6 |         149 |          142 |        0.25 |            0.29 |        0.47 |        1.97 |                0.17 |      0.17 |          0.28 |      1.09 |          2.04 |              0.35 |
 | Meilisearch                  |       2.7 |         541 |          269 |        0.57 |            0.61 |        0.73 |        1.13 |               10.87 |      0.37 |          0.93 |      1.06 |          1.80 |            129.95 |
 | ParadeDB pg_search           |       1.2 |          45 |          427 |        0.70 |            0.89 |        0.93 |        1.74 |                1.42 |      0.19 |          1.08 |      0.54 |          0.70 |              0.76 |
