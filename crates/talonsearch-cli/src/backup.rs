@@ -305,27 +305,35 @@ impl Store {
         Ok(names)
     }
 
-    /// Deletes all but the newest `keep` backups of `index`, then the files that no backup of any
-    /// index has. Returns how many backups went. Nothing goes when any list cannot be read, since
-    /// it may be the one that needs a file.
+    /// Deletes the backups of `index` that are older than the newest `keep` with documents, then the
+    /// files that no backup of any index has. Returns how many backups went. Nothing goes when any
+    /// list cannot be read, since it may be the one that needs a file.
     fn prune(&self, index: &str, keep: usize) -> io::Result<usize> {
         let Place::Dir(root) = &self.place;
-        let mut old = self.times(index)?;
-        old.truncate(old.len().saturating_sub(keep));
+        if self.times(index)?.len() <= keep {
+            return Ok(0);
+        }
+        let mut all = Vec::new();
+        for name in self.indexes()? {
+            for at in self.times(&name)? {
+                all.push(self.read(&name, &at)?);
+            }
+        }
+        // Each index has its oldest first. Empty ones do not count, or those of an index that was
+        // lost and began again would push out the good ones as soon as it has documents.
+        let mut full = all.iter().rev().filter(|b| b.index == index && b.documents > 0);
+        let Some(oldest) = full.nth(keep.saturating_sub(1)).map(|b| b.at.clone()) else {
+            return Ok(0);
+        };
+        let (old, kept): (Vec<_>, Vec<_>) =
+            all.into_iter().partition(|b| b.index == index && b.at < oldest);
         if old.is_empty() {
             return Ok(0);
         }
-        let mut used = HashSet::new();
-        for name in self.indexes()? {
-            for at in self.times(&name)? {
-                let files = self.read(&name, &at)?.files;
-                if name != index || !old.contains(&at) {
-                    used.extend(files.into_values().map(|f| f.sha256));
-                }
-            }
-        }
-        for at in &old {
-            fs::remove_file(path_of(root, &list_key(index, at)))?;
+        let used: HashSet<_> =
+            kept.into_iter().flat_map(|b| b.files.into_values()).map(|f| f.sha256).collect();
+        for b in &old {
+            fs::remove_file(path_of(root, &list_key(index, &b.at)))?;
         }
         // Before the files go, or a power loss could bring back a list without them.
         sync_dir(&path_of(root, &lists_key(index)))?;

@@ -240,8 +240,15 @@ describe("backup and restore", () => {
     expect(list.map((b: { documents: number }) => b.documents)).toEqual([4, 0]);
     expect(run(dir, ["restore", "notes", "saved", "--force", "--at", list[0].at]).code).toBe(0);
     expect(total(dir, "good")).toBe(4);
-    const full = run(dir, ["backup", "saved", "notes", "--keep", "1"]);
-    expect([full.json.backups[0].deleted_backups, full.err]).toEqual([2, ""]);
+    // The empty one does not count as one of the two.
+    const deleted = ["2", "1"].map((n) => {
+      const full = run(dir, ["backup", "saved", "notes", "--keep", n]);
+      return [full.json.backups[0].deleted_backups, full.err];
+    });
+    expect(deleted).toEqual([
+      [0, ""],
+      [3, ""],
+    ]);
   }, 60_000);
 
   test("says what is wrong", () => {
