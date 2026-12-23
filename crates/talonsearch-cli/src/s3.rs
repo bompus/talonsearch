@@ -401,10 +401,12 @@ fn elements(xml: &[u8], mut found: impl FnMut(&[&str], &str) -> io::Result<()>) 
     while let Some((text, after)) = rest.split_once('<') {
         let (tag, after) = after.split_once('>').ok_or_else(broken)?;
         rest = after;
-        if path.is_empty() && !text.trim().is_empty() {
+        let closes = tag.strip_prefix('/');
+        // Text beside elements would be left out: S3 sends one or the other.
+        if !(text.trim().is_empty() || is_leaf && closes.is_some()) {
             return Err(broken());
         }
-        if let Some(name) = tag.strip_prefix('/') {
+        if let Some(name) = closes {
             if path.last() != Some(&name.trim_end()) {
                 return Err(broken());
             }
@@ -732,6 +734,10 @@ mod tests {
             format!("<IsTruncated>false</IsTruncated>{}{}", "<a>".repeat(16), "</a>".repeat(16)),
             "<IsTruncated>false</IsTruncated><s:Contents><s:Key>a</s:Key></s:Contents>".into(),
             key("c/x"),
+            key("a&amp;b/x<B/>"),
+            key("<B/>a&amp;b/x"),
+            key("a&amp;b/x<B>y</B>"),
+            "<IsTruncated>false</IsTruncated><CommonPrefixes><Prefix>a&amp;b/x/<B/></Prefix></CommonPrefixes>".into(),
             key("a&amp;b/c/d"),
             key("a&amp;b/&file;"),
             key("a&amp;b/&#0;"),
