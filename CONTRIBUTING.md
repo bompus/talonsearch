@@ -58,4 +58,6 @@ Tagging `vX.Y.Z` on `main` triggers `.github/workflows/publish.yml`, which verif
 
 The jobs that can publish install no packages. They run `scripts/take-built.ts`, which makes each package folder from the tagged commit and takes only named files from the build jobs. Keep it that way: a dependency that runs in those jobs could publish under our name.
 
+No development dependency makes code that a release ships. `scripts/build-js.ts` turns `packages/talonsearch/src` into JavaScript with Node alone, in the job that publishes it; the tests compare its output with that of `tsc`, which makes only the `.d.ts` files. The job `build-wheel` builds the Python wheel with the one `setuptools` in `.github/wheel-requirements.txt`, checked by hash. To update it, change the version and the hash there together, from the file list on PyPI.
+
 For the Go submodule (`packages/go/go.mod`), also push the submodule tag `packages/go/vX.Y.Z` pointing to the same commit so `go get github.com/bompus/talonsearch/packages/go@vX.Y.Z` resolves cleanly.

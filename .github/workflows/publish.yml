@@ -1,9 +1,10 @@
 name: Publish
 
 # Runs on version tags `v*`. `verify` and `build-native` run the dependencies and can only read.
+# `build-wheel` can only read too, and installs nothing but a setuptools with a recorded hash.
 # `publish-npm` can publish to npm (OIDC trusted publishing), and `github-release` can write to the
 # repository. Those two install no packages: scripts/take-built.ts of the tagged commit makes what
-# they publish, and takes only named files from the other jobs.
+# they publish, the JavaScript included, and takes only named files from the other jobs.
 on:
   push:
     tags: ["v*"]
@@ -79,16 +80,31 @@ jobs:
       - run: bun run build:pkg
       - uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
         with:
-          name: npm-js
-          path: packages/talonsearch/dist/
+          name: npm-types
+          path: packages/talonsearch/dist/*.d.ts
           if-no-files-found: error
-      - name: Build Python wheel artifact
+      - run: python3 -m unittest discover -s packages/python/tests -v
+
+  build-wheel:
+    needs: verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      sha256: ${{ steps.wheel.outputs.sha256 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build the Python wheel
+        id: wheel
         run: |
           set -euo pipefail
-          mkdir -p dist/release
-          python3 -m pip install --quiet setuptools wheel
-          python3 -m pip wheel --no-deps --no-build-isolation -w dist/release packages/python
-          python3 -m unittest discover -s packages/python/tests -v
+          python3 -m venv "$RUNNER_TEMP/venv"
+          pip="$RUNNER_TEMP/venv/bin/pip"
+          "$pip" install --only-binary :all: --require-hashes -r .github/wheel-requirements.txt
+          "$pip" wheel --no-index --no-deps --no-build-isolation -w dist/release packages/python
+          sha256=$(cat dist/release/*.whl | sha256sum | cut -d ' ' -f 1)
+          echo "sha256=$sha256" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
         with:
           name: release-python
@@ -173,7 +189,7 @@ jobs:
           if-no-files-found: error
 
   publish-npm:
-    needs: build-native
+    needs: [build-native, build-wheel]
     runs-on: ubuntu-latest
     timeout-minutes: 45
     environment: npm
@@ -232,7 +248,7 @@ jobs:
           publish staged/talonsearch
 
   github-release:
-    needs: publish-npm
+    needs: [publish-npm, build-wheel]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -252,6 +268,13 @@ jobs:
           path: ${{ runner.temp }}/built
       - name: Take the release files
         run: node scripts/take-built.ts release "$RUNNER_TEMP/built" staged
+      # Any job of the run can replace an artifact of another, but not its outputs.
+      - name: The wheel is the one that build-wheel made
+        env:
+          SHA256: ${{ needs.build-wheel.outputs.sha256 }}
+        run: |
+          set -euo pipefail
+          echo "$SHA256  $(ls staged/*.whl)" | sha256sum -c
       - name: Create GitHub Release with SHA256SUMS
         env:
           GH_TOKEN: ${{ github.token }}

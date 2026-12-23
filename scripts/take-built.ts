@@ -1,4 +1,5 @@
-// Makes the folders that a release publishes: this checkout, plus the files that other jobs built.
+// Makes the folders that a release publishes: this checkout, the JavaScript made from it here, and
+// the files that other jobs built.
 // It runs where a token can publish, so it uses no packages and takes built files by name only.
 // Among them, a link could lead to that token, and a `package.json`, `.npmrc` or `.git` would change
 // what npm does.
@@ -9,6 +10,7 @@
 // <built> has a folder for each artifact of .github/workflows/publish.yml.
 import fs from "node:fs";
 import path from "node:path";
+import { toJavaScript } from "./build-js.ts";
 
 const root = path.resolve(import.meta.dirname, "..");
 const source = path.join(root, "packages/talonsearch");
@@ -87,8 +89,9 @@ if (what === "npm") {
   const dist = folder(path.join(pkg.name, "dist"));
   for (const file of fs.readdirSync(path.join(source, "src"))) {
     const name = path.basename(file, ".ts");
-    take("npm-js", `${name}.js`, dist);
-    take("npm-js", `${name}.d.ts`, dist);
+    const js = toJavaScript(fs.readFileSync(path.join(source, "src", file), "utf8"));
+    fs.writeFileSync(path.join(dist, `${name}.js`), js);
+    take("npm-types", `${name}.d.ts`, dist);
   }
 } else {
   const dir = folder("");

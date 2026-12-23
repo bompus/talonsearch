@@ -5,7 +5,8 @@ import os from "node:os";
 import path from "node:path";
 import pkg from "../package.json";
 
-const SCRIPT = path.resolve(import.meta.dir, "../../../scripts/take-built.ts");
+const ROOT = path.resolve(import.meta.dir, "../../..");
+const SCRIPT = path.join(ROOT, "scripts/take-built.ts");
 const MODULES = fs
   .readdirSync(path.resolve(import.meta.dir, "../src"))
   .map((file) => file.replace(/\.ts$/, ""));
@@ -34,8 +35,7 @@ function setup() {
     fs.writeFileSync(to, text);
   };
   for (const name of MODULES) {
-    add(`npm-js/${name}.js`);
-    add(`npm-js/${name}.d.ts`);
+    add(`npm-types/${name}.d.ts`);
   }
   for (const [platform, library] of Object.entries(PLATFORMS)) {
     add(`npm-${platform}/${library}`);
@@ -66,11 +66,12 @@ function setup() {
 test("makes the npm packages from the checkout and the named files only", () => {
   const { dir, add, run } = setup();
   // Each of these would change what npm publishes, or where to.
-  for (const name of ["npm-js", "npm-linux-x64"]) {
+  for (const name of ["npm-types", "npm-linux-x64"]) {
     add(`${name}/.npmrc`, "registry=https://example.com/");
     add(`${name}/.git/HEAD`, "ref: /proc/self/environ");
     add(`${name}/package.json`, `{"publishConfig":{"registry":"https://example.com/"}}`);
     add(`${name}/README.md`, "not ours");
+    add(`${name}/http.js`, "not ours");
   }
   const { code, files } = run("npm");
   expect(code).toBe(0);
@@ -83,7 +84,8 @@ test("makes the npm packages from the checkout and the named files only", () => 
 
   const read = (file: string): string => fs.readFileSync(path.join(dir, "out", file), "utf8");
   expect(JSON.parse(read("talonsearch/package.json"))).toEqual(pkg);
-  expect(read("talonsearch/dist/http.js")).toBe("http.js");
+  expect(read("talonsearch/dist/http.d.ts")).toBe("http.d.ts");
+  expect(read("talonsearch/dist/http.js")).toContain("class TalonHttpClient");
   expect(JSON.parse(read("@talonsearch/win32-x64/package.json"))).toMatchObject({
     name: "@talonsearch/win32-x64",
     version: pkg.version,
@@ -92,6 +94,56 @@ test("makes the npm packages from the checkout and the named files only", () => 
     files: ["talonsearch_ffi.dll", "LICENSE", "README.md"],
   });
   expect(read("@talonsearch/linux-x64/README.md")).toContain("Precompiled native FFI binary");
+});
+
+test("makes the JavaScript that tsc makes, and it loads in Node and Bun", () => {
+  const { dir, run } = setup();
+  expect(run("npm").code).toBe(0);
+  const tsc = spawnSync(process.execPath, ["run", "build:pkg", "--outDir", path.join(dir, "tsc")], {
+    cwd: ROOT,
+    encoding: "utf8",
+  });
+  expect(tsc.status, tsc.stdout + tsc.stderr).toBe(0);
+
+  // Printed again without comments and spacing, which is all that may differ. The parser takes no
+  // TypeScript.
+  const js = new Bun.Transpiler({ loader: "js", minifyWhitespace: true });
+  const code = (file: string): string =>
+    js.transformSync(fs.readFileSync(path.join(dir, file), "utf8"));
+  for (const name of MODULES) {
+    const made = code(`out/talonsearch/dist/${name}.js`);
+    expect(made).toBe(code(`tsc/${name}.js`));
+    expect(made).not.toMatch(/from ?"[^"]*\.ts"/);
+  }
+
+  fs.mkdirSync(path.join(dir, "node_modules"));
+  fs.renameSync(path.join(dir, "out/talonsearch"), path.join(dir, "node_modules/talonsearch"));
+  fs.writeFileSync(path.join(dir, "tsc/package.json"), `{"type":"module"}`);
+  fs.writeFileSync(
+    path.join(dir, "load.mjs"),
+    `const [entry, file] = process.argv.slice(2);
+const names = async (from) => Object.keys(await import(from)).join();
+console.log(await names(entry), await names(file));`,
+  );
+  for (const runtime of ["node", process.execPath]) {
+    const bun = runtime !== "node";
+    for (const [entry, target] of Object.entries(pkg.exports)) {
+      // `bun:ffi` is only in Bun.
+      if (entry === "./native/bun" && !bun) {
+        continue;
+      }
+      const file = bun && "bun" in target ? target.bun.default : target.default;
+      const r = spawnSync(
+        runtime,
+        ["load.mjs", path.posix.join("talonsearch", entry), file.replace("./dist", "./tsc")],
+        { cwd: dir, encoding: "utf8" },
+      );
+      expect(r.status, r.stderr).toBe(0);
+      const [made, expected] = r.stdout.trim().split(" ");
+      expect(made).toContain("Talon");
+      expect(made).toBe(expected);
+    }
+  }
 });
 
 test("takes the release files by name", () => {
@@ -107,7 +159,7 @@ test("takes the release files by name", () => {
 
 test.skipIf(process.platform === "win32")("refuses a link and a missing file", () => {
   for (const [what, file] of [
-    ["npm", "npm-js/index.d.ts"],
+    ["npm", "npm-types/index.d.ts"],
     ["npm", "npm-linux-x64/libtalonsearch_ffi.so"],
     ["npm", "npm-linux-x64"],
     ["npm", ""],
