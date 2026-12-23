@@ -8,6 +8,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use talonsearch_cdc_common::ops::{apply_in_order, DocOp, PendingOp};
 use talonsearch_cdc_common::write_atomic_file;
 pub use talonsearch_cdc_common::TableMapping;
 use talonsearch_cdc_common::{Column, ColumnKind, RowLayout, RowReader};
@@ -55,16 +56,6 @@ pub struct CdcStats {
     pub backfilled: u64,
     pub truncates: u64,
     pub last_lsn: u64,
-}
-
-enum DocOp {
-    Upsert(DocInput),
-    Delete(DocRef),
-}
-
-struct PendingOp {
-    engine_idx: usize,
-    op: DocOp,
 }
 
 /// Stateful `pgoutput` logical-replication consumer that maps committed WAL rows into one or more
@@ -248,63 +239,8 @@ impl CdcProcessor {
     }
 
     fn flush_pending(&mut self) -> io::Result<()> {
-        if self.pending.is_empty() {
-            return Ok(());
-        }
         self.pending_idx.clear();
-        let mut cur_eng: Option<usize> = None;
-        let mut upserts: Vec<DocInput> = Vec::new();
-        let mut deletes: Vec<DocRef> = Vec::new();
-        let flush_run = |eng_idx: usize,
-                         engines: &[Arc<TalonEngine>],
-                         wal_dirty: &mut [bool],
-                         upserts: &mut Vec<DocInput>,
-                         deletes: &mut Vec<DocRef>|
-         -> io::Result<()> {
-            if !deletes.is_empty() {
-                engines[eng_idx].delete_refs(deletes)?;
-                deletes.clear();
-                wal_dirty[eng_idx] = true;
-            }
-            if !upserts.is_empty() {
-                engines[eng_idx].upsert_batch_live(std::mem::take(upserts))?;
-                wal_dirty[eng_idx] = true;
-            }
-            Ok(())
-        };
-        for PendingOp { engine_idx, op } in self.pending.drain(..) {
-            if cur_eng.is_some_and(|prev| prev != engine_idx) {
-                flush_run(
-                    cur_eng.unwrap(),
-                    &self.engines,
-                    &mut self.wal_dirty,
-                    &mut upserts,
-                    &mut deletes,
-                )?;
-            }
-            cur_eng = Some(engine_idx);
-            match op {
-                DocOp::Upsert(doc) => {
-                    if !deletes.is_empty() {
-                        self.engines[engine_idx].delete_refs(&deletes)?;
-                        deletes.clear();
-                        self.wal_dirty[engine_idx] = true;
-                    }
-                    upserts.push(doc);
-                }
-                DocOp::Delete(id) => {
-                    if !upserts.is_empty() {
-                        self.engines[engine_idx].upsert_batch_live(std::mem::take(&mut upserts))?;
-                        self.wal_dirty[engine_idx] = true;
-                    }
-                    deletes.push(id);
-                }
-            }
-        }
-        if let Some(eng_idx) = cur_eng {
-            flush_run(eng_idx, &self.engines, &mut self.wal_dirty, &mut upserts, &mut deletes)?;
-        }
-        Ok(())
+        apply_in_order(&self.engines, &mut self.wal_dirty, self.pending.drain(..))
     }
 
     fn apply_or_queue(&mut self, engine_idx: usize, op: DocOp) -> io::Result<()> {

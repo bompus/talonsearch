@@ -1,6 +1,7 @@
 //! Shared TLS, URL parsing, atomic checkpoint persistence, and multi-table `TalonEngine`
 //! bootstrap helpers used by both `talonsearch-pg-cdc` and `talonsearch-mysql-cdc`.
 
+pub mod ops;
 pub mod rows;
 
 pub use crate::rows::{Column, ColumnKind, RowLayout, RowReader, TableMapping};
