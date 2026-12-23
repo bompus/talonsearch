@@ -239,9 +239,10 @@ impl IndexSchema {
             let Some(name) = src.0.first() else { continue };
             let taken = FILTER_KEYS.contains(&name.as_str())
                 || filters.iter().any(|(other, other_src)| {
+                    // For the tenant also when that filter is not used: an empty one must be noticed.
                     *other != slot
                         && other == name
-                        && other_src.0.first().is_some_and(|s| s != name)
+                        && (slot == "tenant_id" || other_src.0.first().is_some_and(|s| s != name))
                 });
             if taken {
                 return Err(format!(

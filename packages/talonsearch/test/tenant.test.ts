@@ -145,7 +145,7 @@ async function refusal(call: () => unknown): Promise<string> {
   }
 }
 
-for (const [name, { tenant }] of Object.entries(INDEXES)) {
+for (const [name, { schema, tenant }] of Object.entries(INDEXES)) {
   test(`${name}: a tenant without a value is refused in every call`, async () => {
     const wrong: string[] = [];
     let tried = 0;
@@ -252,7 +252,8 @@ for (const [name, { tenant }] of Object.entries(INDEXES)) {
           authorize: () => decision,
         });
         const url = `http://x/?q=note&${encodeURIComponent(tenant)}=8`;
-        expect(await answer(await strict(new Request(url)))).toMatchObject({ total_hits: 1 });
+        const mine = { total_hits: 1, hits: [{ id: schema.id_type === "string" ? "7" : 7 }] };
+        expect(await answer(await strict(new Request(url)))).toMatchObject(mine);
       }
     }
   });

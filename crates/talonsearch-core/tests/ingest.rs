@@ -563,6 +563,11 @@ fn a_filter_name_cannot_mean_two_fields() {
     assert!(check(json!({"category": "statuses"})).is_err());
     assert!(check(json!({"category": "status"})).is_ok());
     assert!(check(json!({"code": "tenant_id", "title": "status"})).is_ok());
+    // An empty `status` is left out, so it cannot be the tenant.
+    for name in ["status", "category", "year"] {
+        assert!(check(json!({ "tenant_id": name })).is_err(), "{name}");
+    }
+    assert!(check(json!({"tenant_id": "tenant_id"})).is_ok());
 }
 
 #[test]
