@@ -62,11 +62,24 @@ impl Drop for ConnGuard {
 struct Served {
     engine: Arc<TalonEngine>,
     times: SearchTimes,
+    /// `ManagedIndex::source`.
+    source: Option<String>,
 }
 
 impl Served {
     fn new(engine: Arc<TalonEngine>) -> Arc<Self> {
-        Arc::new(Self { engine, times: SearchTimes::default() })
+        Arc::new(Self { engine, times: SearchTimes::default(), source: None })
+    }
+
+    fn managed(m: &ManagedIndex) -> Arc<Self> {
+        let (engine, source) = (Arc::clone(&m.engine), Some(m.source.clone()));
+        Arc::new(Self { engine, times: SearchTimes::default(), source })
+    }
+
+    /// Whether the index still has to get all that its source has. Until then it may hold part of
+    /// that, or what another source had.
+    fn is_filling(&self) -> bool {
+        self.source.as_deref().is_some_and(|s| !self.engine.is_complete(s))
     }
 }
 
@@ -103,7 +116,7 @@ impl IndexRegistry {
         fs::create_dir_all(&data_dir)?;
         let mut map: FxHashMap<String, Arc<Served>> = FxHashMap::default();
         for m in &managed {
-            let served = Served::new(Arc::clone(&m.engine));
+            let served = Served::managed(m);
             if !is_valid_index_name(&m.name) || map.insert(m.name.clone(), served).is_some() {
                 return Err(std::io::Error::new(
                     ErrorKind::InvalidInput,
@@ -2036,6 +2049,17 @@ fn dispatch_http(
         return ("403 Forbidden", None);
     }
 
+    if matches!(s2, Some("search" | "msearch" | "documents")) && eng.is_filling() {
+        write_json_err(
+            json_buf,
+            "index_filling",
+            &format!(
+                "index '{idx_name}' has not been filled from its database yet; try again later"
+            ),
+        );
+        return ("503 Service Unavailable", None);
+    }
+
     match (method, s2, s3) {
         ("GET", Some("stats"), None) => {
             let resp = StatsResp {
@@ -2473,6 +2497,8 @@ fn dispatch_http(
 pub struct ManagedIndex {
     pub name: String,
     pub engine: Arc<TalonEngine>,
+    /// What fills it, as given to `mark_complete`. Searches are refused until the index is complete.
+    pub source: String,
     /// Set while the index may lag its database. `GET /health` lists such indexes.
     pub stale: Arc<AtomicBool>,
 }

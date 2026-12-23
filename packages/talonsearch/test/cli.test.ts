@@ -471,11 +471,31 @@ function databaseSuite(label: string, start: (dir: string) => Promise<Sql>, stop
   describe(label, () => {
     let db: Sql;
     let serve: ChildProcess | null = null;
+    // Everything goes through this, so that a database can be away without another address.
+    let link: ChildProcess | null = null;
+    let front = 0;
+    const connect = async (): Promise<void> => {
+      const target = /:(\d+)\//.exec(db.url)?.[1];
+      const relay = `require("node:net").createServer((c) => {
+        const up = require("node:net").connect(${target}, "127.0.0.1");
+        for (const [x, y] of [[c, up], [up, c]]) x.on("error", () => {}).on("close", () => y.destroy()).pipe(y);
+      }).listen(${front}, "127.0.0.1", () => console.log("up"))`;
+      const p = spawn(process.execPath, ["-e", relay], { stdio: ["ignore", "pipe", "inherit"] });
+      link = p;
+      await new Promise((done) => p.stdout.once("data", done));
+    };
+    const disconnect = async (): Promise<void> => {
+      const gone = new Promise((done) => link?.once("exit", done));
+      link?.kill("SIGKILL");
+      await gone;
+    };
     const pg = label === "PostgreSQL";
     const uuid = (n: number) => `0198c7a2-7e5b-7c31-9f64-0000000000${String(n).padStart(2, "0")}`;
 
     beforeAll(async () => {
       db = await start(path.join(tmpDir, `db-${label}`));
+      front = await freePort();
+      await connect();
       const json = pg ? "jsonb" : "longtext";
       db.exec(`CREATE TABLE products (
         id ${pg ? "uuid" : "varchar(36)"} PRIMARY KEY, name text NOT NULL, summary text, description text,
@@ -496,12 +516,13 @@ function databaseSuite(label: string, start: (dir: string) => Promise<Sql>, stop
     });
     afterAll(() => {
       serve?.kill("SIGKILL");
+      link?.kill("SIGKILL");
       stop();
     });
 
     test("drafts, checks, syncs and follows", async () => {
       const dir = project(`src-${label}`);
-      const env = { DATABASE_URL: db.url };
+      const env = { DATABASE_URL: db.url.replace(/:\d+\//, `:${front}/`) };
       const drafted = run(dir, ["init"], env);
       expect(drafted.json.indexes.toSorted()).toEqual(["makers", "notes", "notes_big", "products"]);
       expect(drafted.err).toContain("password_hash");
@@ -514,7 +535,7 @@ function databaseSuite(label: string, start: (dir: string) => Promise<Sql>, stop
         table: "products",
         soft_delete: "deleted_at",
       });
-      expect(fs.readFileSync(file, "utf8")).not.toContain(db.url);
+      expect(fs.readFileSync(file, "utf8")).not.toContain(env.DATABASE_URL);
 
       const port = await freePort();
       config.http = `127.0.0.1:${port}`;
@@ -609,9 +630,9 @@ function databaseSuite(label: string, start: (dir: string) => Promise<Sql>, stop
         await until(`serve to follow (${log})`, async () => log.includes("following changes"));
       };
       // What `sync` read can be served while the database is away.
-      const away = { DATABASE_URL: db.url.replace(/:\d+\//, `:${await freePort()}/`) };
       const serveWithoutDatabase = async (query: string): Promise<void> => {
-        const alone = spawn(BIN, ["serve"], { cwd: dir, env: { ...process.env, ...away } });
+        await disconnect();
+        const alone = spawn(BIN, ["serve"], { cwd: dir, env: { ...process.env, ...env } });
         let said = "";
         try {
           alone.stderr.on("data", (c) => (said += String(c)));
@@ -621,24 +642,82 @@ function databaseSuite(label: string, start: (dir: string) => Promise<Sql>, stop
           const gone = new Promise((done) => alone.once("exit", done));
           alone.kill();
           await gone;
+          await connect();
         }
       };
       await serveWithoutDatabase("mug");
       // But not the rows of another table than the one the config names now.
-      const moved = (table: string): string =>
+      const moved = (table: string, every?: string): string =>
         project(`src-moved-${label}`, {
           http: "none",
           http_unix: "s.sock",
-          indexes: { m: { source: { url: "$DATABASE_URL", table } } },
+          indexes: { m: { source: { url: "$DATABASE_URL", table, every } } },
         });
-      const refuses = (cwd: string, url = away): void => {
+      const refuses = async (cwd: string, url = env): Promise<void> => {
+        await disconnect();
         const r = run(cwd, ["serve"], url);
+        await connect();
         expect([r.code, r.err]).toEqual([1, expect.not.stringContaining("last copy")]);
       };
       expect(run(moved("makers"), ["sync"], env).json.indexes[0].written).toBe(1);
-      refuses(moved("notes"));
+      await refuses(moved("notes"));
       // Nor the rows that another login could read.
-      refuses(moved("makers"), { DATABASE_URL: away.DATABASE_URL.replace("//app", "//intern") });
+      await refuses(moved("makers"), {
+        DATABASE_URL: env.DATABASE_URL.replace("//app", "//intern"),
+      });
+
+      // It does not answer from those while it waits for the database either, nor when it reads the
+      // source on a timer and keeps running.
+      await disconnect();
+      const other = await freePort();
+      const silent = await Promise.all(
+        [front, other].map(async (at) => {
+          const s = net.createServer(() => {}).listen(at, "127.0.0.1");
+          await new Promise((done) => s.once("listening", done));
+          return s;
+        }),
+      );
+      const answer = async (
+        table: string,
+        user: string,
+        every?: string,
+        at = front,
+      ): Promise<unknown> => {
+        const cwd = moved(table, every);
+        const url = db.url.replace("//app", `//${user}`).replace(/:\d+\//, `:${at}/`);
+        const waiting = spawn(BIN, ["serve"], {
+          cwd,
+          env: { ...process.env, DATABASE_URL: url },
+          stdio: "ignore",
+        });
+        const ask = (route: string): Promise<Response> =>
+          fetch(`http://localhost/indexes/m/${route}`, { unix: path.join(cwd, "s.sock") });
+        try {
+          const found = await until("an answer", () => ask("search?q="));
+          const one = await ask("documents/1");
+          return [found.status, one.status, ((await found.json()) as { code?: string }).code];
+        } finally {
+          const gone = new Promise((done) => waiting.once("exit", done));
+          waiting.kill();
+          await gone;
+          fs.rmSync(path.join(cwd, "s.sock"), { force: true });
+        }
+      };
+      for (const every of [undefined, "1h"]) {
+        expect(await answer("makers", "app", every)).toEqual([200, 200, undefined]);
+        expect(await answer("makers", "intern", every)).toEqual([503, 503, "index_filling"]);
+        expect(await answer("notes", "app", every)).toEqual([503, 503, "index_filling"]);
+        expect(await answer("makers", "app", every, other)).toEqual([503, 503, "index_filling"]);
+      }
+      // An import that wrote nothing changes nothing about that.
+      expect(run(moved("makers"), ["import", "m", "missing.jsonl"]).code).toBe(1);
+      expect(await answer("makers", "app")).toEqual([200, 200, undefined]);
+      silent.forEach((s) => s.close());
+      await connect();
+      // A file is not what the database has.
+      fs.writeFileSync(path.join(moved("makers"), "m.jsonl"), '{"id":1,"title":"From a file"}');
+      expect(run(moved("makers"), ["import", "m", "m.jsonl"]).code).toBe(0);
+      await refuses(moved("makers"));
       if (pg) {
         // Nor part of a table, which is what a first read that fails halfway leaves.
         db.exec(
@@ -651,10 +730,10 @@ function databaseSuite(label: string, start: (dir: string) => Promise<Sql>, stop
         });
         expect(run(part, ["sync"], env).err).toContain("division by zero");
         expect(run(part, ["search", "broken", "row"]).json.total_hits).toBe(50_000);
-        refuses(part);
+        await refuses(part);
         expect(run(part, ["backup", "../part-saved"]).code).toBe(0);
         expect(run(part, ["restore", "broken", "../part-saved", "--force"]).code).toBe(0);
-        refuses(part);
+        await refuses(part);
         // The rows that a failed switch has written are not those of the table before it either.
         db.exec("CREATE TABLE vacant (id int PRIMARY KEY, title text)");
         const switched = (table: string): string =>
@@ -665,7 +744,7 @@ function databaseSuite(label: string, start: (dir: string) => Promise<Sql>, stop
           });
         expect(run(switched("vacant"), ["sync"], env).code).toBe(0);
         expect(run(switched("broken"), ["sync"], env).err).toContain("division by zero");
-        refuses(switched("vacant"));
+        await refuses(switched("vacant"));
         db.exec("DROP TABLE vacant");
         db.exec("DROP VIEW broken");
       }
@@ -750,7 +829,7 @@ function databaseSuite(label: string, start: (dir: string) => Promise<Sql>, stop
       await until("offline delete", async () => (await products.getDoc(uuid(4))) === null);
       expect(log).toContain("`products` filled from");
       expect(fs.readFileSync(path.join(dir, "talonsearch-data", ".products.fill"), "utf8")).toMatch(
-        /^[0-9a-f]{16}$/,
+        /^[0-9a-f]{16} [0-9a-f]{16}$/,
       );
 
       // A restored copy is older than the position that the changes are followed from.
@@ -841,12 +920,71 @@ function databaseSuite(label: string, start: (dir: string) => Promise<Sql>, stop
       await until("final stop", async () => serve?.exitCode !== null || serve.signalCode);
       expect(run(dir, ["serve"], env).err).toContain("give one of them its own `slot`");
 
-      // Sharing a connection must not lend one login's access to another index.
+      // An index that comes back has missed what the others were told in the meantime.
       delete config.indexes.again;
-      config.indexes.makers.source.url = db.url.replace("//app", "//intern");
+      const { makers } = config.indexes;
+      delete config.indexes.makers;
+      fs.writeFileSync(file, JSON.stringify(config));
+      await startServe();
+      db.exec("INSERT INTO makers VALUES (2, 'Missed Mill')");
+      db.exec(`INSERT INTO products (id, name) VALUES ('${uuid(9)}', 'Passing Pan')`);
+      await until("the change after it", async () => (await products.getDoc(uuid(9))) !== null);
+      const stop = async (): Promise<void> => {
+        serve?.kill("SIGTERM");
+        await until("a stop", async () => serve?.exitCode !== null || serve.signalCode);
+      };
+      await stop();
+      config.indexes.makers = makers;
+      fs.writeFileSync(file, JSON.stringify(config));
+      await startServe();
+      expect((await client.search("makers", "mill")).total_hits).toBe(1);
+      await stop();
+      // It may also have been emptied. Files that are not the server's own stay.
+      delete config.indexes.makers;
+      fs.writeFileSync(file, JSON.stringify(config));
+      const others = [".orders.manual.fill", ".orders.fill"].map((name) =>
+        path.join(dir, "talonsearch-data", name),
+      );
+      others.forEach((f) => fs.writeFileSync(f, "mine"));
+      await startServe();
+      await stop();
+      expect(others.map((f) => fs.readFileSync(f, "utf8"))).toEqual(["mine", "mine"]);
+      db.exec("DELETE FROM makers");
+      config.indexes.makers = makers;
+      fs.writeFileSync(file, JSON.stringify(config));
+      await startServe();
+      expect((await client.search("makers", "")).total_hits).toBe(0);
+      db.exec("INSERT INTO makers VALUES (2, 'Second Mill')");
+      await until(
+        "a new row",
+        async () => (await client.search("makers", "mill")).total_hits === 1,
+      );
+      await stop();
+      if (pg) {
+        // Nor is it up to the position of a slot that it left, or of another publication, when it
+        // comes back before the new one has read it.
+        const point = (more: Record<string, string>): void => {
+          config.indexes.makers = { ...makers, source: { ...makers.source, ...more } };
+          fs.writeFileSync(file, JSON.stringify(config));
+        };
+        point({ slot: "Not-A-Slot" });
+        expect(run(dir, ["serve"], env).err).toContain("slot");
+        db.exec("INSERT INTO makers VALUES (3, 'Moved Mint')");
+        point({});
+        await startServe();
+        expect(log).toContain("`makers` filled from");
+        expect((await client.search("makers", "mint")).total_hits).toBe(1);
+        await stop();
+        point({ publication: "other" });
+        expect(run(dir, ["serve"], env).err).toContain("need the same `publication`");
+        point({});
+      }
+
+      // Sharing a connection must not lend one login's access to another index.
+      config.indexes.makers.source.url = env.DATABASE_URL.replace("//app", "//intern");
       fs.writeFileSync(file, JSON.stringify(config));
       expect(run(dir, ["serve"], env).err).toContain("need the same `url`");
-    }, 60_000);
+    }, 90_000);
   });
 }
 

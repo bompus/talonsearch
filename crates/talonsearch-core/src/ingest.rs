@@ -365,11 +365,18 @@ impl EngineCore {
         Ok(())
     }
 
-    /// Erases the record of any other source, before `source` changes what the index holds.
-    pub fn forget_unless_complete(&self, source: &str) -> io::Result<()> {
-        let _w = self.write_lock.lock();
+    /// Says that what this process writes comes from `source`. Any other write erases the record that
+    /// the index holds everything a source has.
+    pub fn write_from(&self, source: &str) {
+        *self.writes_from.lock() = Some(source.to_owned());
+    }
+
+    /// Comes right before every change of documents, after all that may fail without one. The caller
+    /// holds `write_lock`.
+    pub(crate) fn before_write(&self) -> io::Result<()> {
         self.ensure_writable()?;
-        if self.complete.lock().as_deref().is_some_and(|s| s != source) {
+        let complete = self.complete.lock().clone();
+        if complete.is_some() && complete != *self.writes_from.lock() {
             self.record_complete(None)?;
         }
         Ok(())

@@ -140,15 +140,23 @@ impl Database {
         }
     }
 
-    /// Names the rows that a login gets from a source. A new password or a failover to another
-    /// address does not change it.
+    /// Names the rows that a login gets from a source. A new password does not change it. A new
+    /// address does, because another server can have a table and login of the same names.
     pub(crate) fn rows_id(&self, src: &Source) -> String {
-        let (kind, database, user) = match self {
-            Self::Pg(c) => ("pg", Some(&c.database), &c.user),
-            Self::Mysql(c) => ("mysql", c.database.as_ref(), &c.user),
+        let user = match self {
+            Self::Pg(c) => &c.user,
+            Self::Mysql(c) => &c.user,
         };
-        let rows = json!([kind, database, user, src.table, src.query, src.soft_delete]);
+        let rows = json!([self.identity(), user, src.table, src.query, src.soft_delete]);
         format!("{:016x}", xxh64(rows.to_string().as_bytes()))
+    }
+
+    /// The publication a source is followed through. Only PostgreSQL has them.
+    pub(crate) fn publication<'a>(&self, src: &'a Source) -> &'a str {
+        match self {
+            Self::Pg(_) => src.publication.as_deref().unwrap_or("talonsearch"),
+            Self::Mysql(_) => "",
+        }
     }
 
     /// Splits `schema.table`, filling in the connection's default schema.
@@ -287,21 +295,18 @@ pub(crate) fn sync_index(
     } else {
         eng.sync_begin_held(FilterSpec::default())?
     };
-    let put = |batch| {
-        // From here on the index may hold rows of two sources, if this one stops halfway.
-        eng.forget_unless_complete(&rows)?;
-        eng.sync_put(&id, batch)
-    };
+    // If this one stops halfway, the index may hold rows of two sources.
+    eng.write_from(&rows);
     let run = || {
         let mut batch: Vec<DocInput> = Vec::new();
         db.read_docs(src, eng.mapper(), None, |d| {
             batch.push(d);
             if batch.len() >= SYNC_BATCH {
-                put(std::mem::take(&mut batch))?;
+                eng.sync_put(&id, std::mem::take(&mut batch))?;
             }
             Ok(())
         })?;
-        put(batch)?;
+        eng.sync_put(&id, batch)?;
         eng.sync_commit(&id, allow_empty)
     };
     let report = run().inspect_err(|_| {
@@ -318,6 +323,8 @@ pub(crate) struct LiveIndex {
     pub engine: Arc<TalonEngine>,
     /// `Database::rows_id` of the source.
     pub rows_id: String,
+    /// `Database::publication` of the source.
+    pub publication: String,
     /// Set while the index may lag its database.
     pub stale: Arc<AtomicBool>,
 }
@@ -333,13 +340,14 @@ fn table_entry(db: &Database, l: &LiveIndex) -> io::Result<(TableMapping, Arc<Ta
     Ok((m, Arc::clone(&l.engine)))
 }
 
-/// This file beside an index has the `rows_id` of its source when the index has all changes up to the
-/// saved position in the database. Otherwise the table must be read before changes are followed.
+/// This file beside an index names its source and the group whose saved position in the database it is
+/// up to. Without it, or with other names, the table must be read before changes are followed.
 fn fill_file(data_dir: &Path, name: &str) -> PathBuf {
     data_dir.join(format!(".{name}.fill"))
 }
 
-/// Before an older copy is put in place, which lacks the changes since then.
+/// Before the index misses changes: when an older copy is put in place, or when others of its group are
+/// followed without it.
 pub(crate) fn forget_position(data_dir: &Path, name: &str) -> io::Result<()> {
     match fs::remove_file(fill_file(data_dir, name)) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
@@ -347,11 +355,55 @@ pub(crate) fn forget_position(data_dir: &Path, name: &str) -> io::Result<()> {
     }
 }
 
-fn needs_fill(data_dir: &Path, l: &LiveIndex) -> bool {
+/// Forgets the position of every index in the directory that is not followed now, or not in the same
+/// way, before any group moves on without it.
+pub(crate) fn forget_old_positions(
+    data_dir: &Path,
+    live: &BTreeMap<String, Vec<LiveIndex>>,
+) -> io::Result<()> {
+    let now = |name: &str| {
+        let mut all = live.iter().flat_map(|(group, l)| l.iter().map(move |l| (group, l)));
+        all.find(|(_, l)| l.name == name).map(|(group, l)| position(group, l))
+    };
+    for e in fs::read_dir(data_dir)? {
+        let e = e?;
+        let file = e.file_name();
+        let name = file.to_str().and_then(|f| f.strip_prefix('.')?.strip_suffix(".fill"));
+        let Some(name) = name.filter(|n| talonsearchd::is_valid_index_name(n)) else { continue };
+        let meta = e.metadata()?;
+        if !meta.is_file() || meta.len() != POSITION_LEN {
+            continue;
+        }
+        let had = fs::read(e.path())
+            .map_err(|err| io::Error::new(err.kind(), format!("{}: {err}", e.path().display())))?;
+        if is_position(&had) && now(name).is_none_or(|p| p.as_bytes() != had) {
+            forget_position(data_dir, name)?;
+        }
+    }
+    Ok(())
+}
+
+/// PostgreSQL leaves out the changes from before a table was in the publication that is asked for.
+fn position(group: &str, l: &LiveIndex) -> String {
+    format!("{} {:016x}", l.rows_id, xxh64(format!("{group}#{}", l.publication).as_bytes()))
+}
+
+const POSITION_LEN: u64 = 33;
+
+/// Whether a file holds what `position` returns. Someone else's file may have such a name too.
+fn is_position(file: &[u8]) -> bool {
+    file.len() as u64 == POSITION_LEN
+        && file.iter().enumerate().all(|(i, b)| match i {
+            16 => *b == b' ',
+            _ => b.is_ascii_hexdigit(),
+        })
+}
+
+fn needs_fill(data_dir: &Path, group: &str, l: &LiveIndex) -> bool {
     // An empty one costs nothing to read again, and may be a copy from before the saved position.
     is_empty(&l.engine)
         || !has_copy(l)
-        || !fs::read(fill_file(data_dir, &l.name)).is_ok_and(|state| state == l.rows_id.as_bytes())
+        || !fs::read(fill_file(data_dir, &l.name)).is_ok_and(|p| p == position(group, l).as_bytes())
 }
 
 /// Whether the index can answer searches, if perhaps with old results.
@@ -359,7 +411,7 @@ fn has_copy(l: &LiveIndex) -> bool {
     l.engine.is_complete(&l.rows_id)
 }
 
-fn fill(db: &Database, l: &LiveIndex, data_dir: &Path) -> io::Result<()> {
+fn fill(db: &Database, group: &str, l: &LiveIndex, data_dir: &Path) -> io::Result<()> {
     let state = fill_file(data_dir, &l.name);
     write_atomic_file(&state, b"unfinished")?;
     // An index that has held its whole table also follows it to empty.
@@ -373,7 +425,7 @@ fn fill(db: &Database, l: &LiveIndex, data_dir: &Path) -> io::Result<()> {
         r.unchanged,
         r.deleted
     );
-    write_atomic_file(&state, l.rows_id.as_bytes())
+    write_atomic_file(&state, position(group, l).as_bytes())
 }
 
 fn is_empty(e: &TalonEngine) -> bool {
@@ -449,6 +501,12 @@ fn follow(
             )));
         }
     }
+    if let Some(l) = live.iter().find(|l| l.publication != first.publication) {
+        return Err(fail(format!(
+            "indexes `{}` and `{}` share a replication slot, so they need the same `publication`; or give one of them its own `slot`",
+            first.name, l.name
+        )));
+    }
     for (i, (m, _)) in entries.iter().enumerate() {
         if let Some(j) =
             entries[..i].iter().position(|(o, _)| o.schema == m.schema && o.table == m.table)
@@ -463,8 +521,7 @@ fn follow(
         entries.iter().map(|(m, _)| (m.schema.clone(), m.table.clone())).collect();
     if let Database::Pg(cfg) = &mut db {
         cfg.slot = first.source.slot.clone().unwrap_or_else(|| "talonsearch".to_owned());
-        cfg.publication =
-            first.source.publication.clone().unwrap_or_else(|| "talonsearch".to_owned());
+        first.publication.clone_into(&mut cfg.publication);
         pg::validate_pg_ident(&cfg.slot, "slot")?;
         pg::validate_pg_ident(&cfg.publication, "publication")?;
     }
@@ -534,14 +591,14 @@ fn follow(
                 }
             }
             let to_fill: Vec<_> =
-                live.iter().filter(|l| !resume || needs_fill(data_dir, l)).collect();
+                live.iter().filter(|l| !resume || needs_fill(data_dir, group, l)).collect();
             if !to_fill.is_empty() {
                 // Until the end is known, any failover means reading the tables again.
                 if resume {
                     remember(u64::MAX)?;
                 }
                 for l in to_fill {
-                    fill(&db, l, data_dir)?;
+                    fill(&db, group, l, data_dir)?;
                 }
                 read_to = pg::log_end(cfg)?;
             }
@@ -579,8 +636,8 @@ fn follow(
             let resume = ckpt.exists();
             // Read the position before the rows, so changes made meanwhile are replayed.
             let start = if resume { None } else { Some(mysql::current_position(&cfg)?) };
-            for l in live.iter().filter(|l| !resume || needs_fill(data_dir, l)) {
-                fill(&db, l, data_dir)?;
+            for l in live.iter().filter(|l| !resume || needs_fill(data_dir, group, l)) {
+                fill(&db, group, l, data_dir)?;
             }
             write_atomic_file(&server_file, server.as_bytes())?;
             if let Some(pos) = start {

@@ -1469,17 +1469,55 @@ fn a_complete_index_stays_so_through_merges_and_in_its_files() {
     drop(eng);
     let eng = open();
     assert!(eng.is_complete("table"));
+    eng.write_from("table");
     eng.upsert(vec![doc(3)]).unwrap();
     eng.compact(1).unwrap();
     drop(eng);
     let eng = open();
     assert!(eng.is_complete("table"));
     assert!(!eng.is_complete("another table"));
-    eng.forget_unless_complete("table").unwrap();
+    // Only a write that comes from elsewhere ends that, and every kind of it does.
+    let many = || (0..5_000).map(doc).collect::<Vec<_>>();
+    let writes: [&dyn Fn(&TalonEngine); 5] = [
+        &|e| {
+            e.upsert(vec![doc(4)]).unwrap();
+        },
+        &|e| {
+            e.upsert(many()).unwrap();
+        },
+        &|e| {
+            e.delete_batch_live(&[4]).unwrap();
+        },
+        &|e| {
+            e.ingest_segment_from_docs(&many(), 1).unwrap();
+        },
+        &|e| {
+            e.clear().unwrap();
+        },
+    ];
+    for write in writes {
+        eng.mark_complete("table").unwrap();
+        write(&eng);
+        assert!(!eng.is_complete("table"));
+        assert!(!TalonEngine::open_read_only_live(&dir.0).unwrap().is_complete("table"));
+    }
+    eng.upsert(vec![doc(1)]).unwrap();
+    eng.compact(1).unwrap();
+    eng.mark_complete("table").unwrap();
+    // A large write that fails on the way to disk has changed nothing.
+    let manifest = std::fs::read(dir.0.join("manifest.json")).unwrap();
+    let manifest: serde_json::Value = serde_json::from_slice(&manifest).unwrap();
+    let next = manifest["generation"].as_u64().unwrap() + 1;
+    let segment = manifest["segments"][0]["name"].as_str().unwrap();
+    let blocked = dir.0.join(format!("tomb_{next}_{segment}.roar"));
+    std::fs::create_dir(&blocked).unwrap();
+    eng.upsert(many()).unwrap_err();
+    std::fs::remove_dir(&blocked).unwrap();
     assert!(eng.is_complete("table"));
-    eng.forget_unless_complete("another table").unwrap();
-    drop(eng);
-    let eng = open();
+    assert!(TalonEngine::open_read_only_live(&dir.0).unwrap().is_complete("table"));
+    eng.write_from("another table");
+    eng.upsert(Vec::new()).unwrap();
+    assert!(eng.is_complete("table"));
+    eng.upsert(vec![doc(2)]).unwrap();
     assert!(!eng.is_complete("table"));
-    assert_eq!(eng.sizes().documents, 3);
 }

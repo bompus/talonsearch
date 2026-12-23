@@ -382,6 +382,8 @@ pub struct EngineCore {
     half_published: AtomicBool,
     /// What the manifest says. Changes under `write_lock`.
     complete: Mutex<Option<String>>,
+    /// See `write_from`.
+    writes_from: Mutex<Option<String>>,
     #[cfg(test)]
     crash_test: Mutex<Option<maintenance::Hook>>,
     me: Weak<Self>,
@@ -633,6 +635,7 @@ impl TalonEngine {
             maintenance: Maintenance::new(next_seg_id),
             half_published: AtomicBool::new(false),
             complete: Mutex::new(manifest.complete),
+            writes_from: Mutex::new(None),
             #[cfg(test)]
             crash_test: Mutex::new(None),
             me: Weak::clone(me),
@@ -1051,7 +1054,7 @@ impl EngineCore {
 
     fn upsert_batch_locked(&self, docs: Vec<DocInput>) -> std::io::Result<usize> {
         // Again, because the index may have failed or closed while the caller waited for the lock.
-        self.ensure_writable()?;
+        self.before_write()?;
         let cur = self.snap.load();
         let ids: Vec<u64> = docs.iter().map(|d| d.id).collect();
         let count = docs.len();
@@ -1080,7 +1083,7 @@ impl EngineCore {
     }
 
     fn delete_batch_locked(&self, doc_ids: &[u64]) -> std::io::Result<usize> {
-        self.ensure_writable()?;
+        self.before_write()?;
         let cur = self.snap.load();
         let new_off = cur.l0.delete_batch(doc_ids)?;
         self.publish_wal_mutation(&cur, new_off, doc_ids);
@@ -1279,6 +1282,7 @@ impl EngineCore {
         }
 
         next.push(seg_name, None, new_seg, SegmentTombstones::empty());
+        self.before_write()?;
         self.commit_generation_locked(&cur, next, &mut built, None)?;
         self.sync_note_written(docs.iter().map(|d| &d.id));
         Ok(meta)

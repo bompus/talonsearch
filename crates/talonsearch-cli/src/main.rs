@@ -541,11 +541,13 @@ fn cmd_serve(cfg: &Config) -> io::Result<()> {
         };
         let db = src.resolved_url().and_then(|u| Database::connect_info(&u));
         let db = db.map_err(|e| at(idx, &e))?;
+        eng.write_from(&db.rows_id(src));
         let eng = Arc::new(eng);
         let stale = Arc::new(AtomicBool::new(true));
         managed.push(ManagedIndex {
             name: idx.name.clone(),
             engine: Arc::clone(&eng),
+            source: db.rows_id(src),
             stale: Arc::clone(&stale),
         });
         let item = LiveIndex {
@@ -553,6 +555,7 @@ fn cmd_serve(cfg: &Config) -> io::Result<()> {
             source: src.clone(),
             engine: eng,
             rows_id: db.rows_id(src),
+            publication: db.publication(src).to_owned(),
             stale,
         };
         match (db::group_key(src).map_err(|e| at(idx, &e))?, src.mode()?) {
@@ -561,6 +564,8 @@ fn cmd_serve(cfg: &Config) -> io::Result<()> {
             (None, Mode::Live) => {}
         }
     }
+
+    db::forget_old_positions(&cfg.data_dir, &live)?;
 
     // Any source thread that cannot continue ends the process, so stale results are never served
     // quietly. A supervisor can then restart it.
