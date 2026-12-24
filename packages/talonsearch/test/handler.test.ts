@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { afterAll, beforeAll, describe, expect, spyOn, test } from "bun:test";
 import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
@@ -251,6 +251,107 @@ describe("talonsearch/handler (Fetch + Node adapters)", () => {
     );
     // The one way to say that a caller may search everything.
     expect((await search({})).hits?.length).toBe(2);
+  });
+
+  test("the log says once why an authorize result cannot be used, and the caller does not", async () => {
+    const log = spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const none = (key: string) => `returned no value for filter field \`${key}\``;
+      const secret = "s3cret";
+      for (const [decision, why] of [
+        [undefined, "must return a Response or a plain object"],
+        [false, "must return a Response or a plain object"],
+        [{ filter: secret }, "must return a plain object as the filter"],
+        [{ status: secret, tenant_id: undefined }, none("tenant_id")],
+        [{ status: secret, invalid: null }, none("invalid")],
+        // The engine refuses a blank tenant.
+        [{ status: secret, tenant_id: " " }, none("tenant_id")],
+        [{ filter: { status: secret, tenant_ids: [""] } }, none("tenant_ids")],
+        [{ tenant_id: 7, limit: 5 }, "mixed filter fields"],
+        [{ filter: { status: secret }, limit: 0 }, "a `limit` that is no integer >= 1"],
+        // Nor does this index have these, or take such values.
+        [{ status: secret, tenantId: 7 }, "field `tenantId`, on which this index cannot filter"],
+        [{ title: secret }, "field `title`, on which this index cannot filter"],
+        [{ tenant_id: secret }, "a value for filter field `tenant_id` that cannot be used"],
+        [{ tenant_id: 7n }, "a value for filter field `tenant_id` that cannot be used"],
+        [{ status: { nit: secret } }, "a value for filter field `status` that cannot be used"],
+        [{ status: "x", statuses: secret }, "a value for filter field `statuses` that cannot"],
+      ] as const) {
+        log.mockClear();
+        const handler = createTalonHandler(index, { authorize: () => decision as object });
+        const res = await handler(new Request("http://localhost/search?q=leave"));
+        expect([decision, res.status, await res.json()]).toEqual([
+          decision,
+          500,
+          { ok: false, code: "internal_error", error: "search backend request failed" },
+        ]);
+        expect(log.mock.calls).toEqual([[expect.stringContaining(why)]]);
+        expect(String(log.mock.calls[0])).not.toContain(secret);
+      }
+      // What the caller got wrong is still the caller's to read.
+      log.mockClear();
+      const handler = createTalonHandler(index, { authorize: () => ({ status: "active" }) });
+      const res = await handler(new Request("http://localhost/search?q=leave&tenant_id="));
+      expect([res.status, await res.text()]).toEqual([
+        400,
+        expect.stringContaining("filter `tenant_id` has no value"),
+      ]);
+      expect(log).not.toHaveBeenCalled();
+    } finally {
+      log.mockRestore();
+    }
+  });
+
+  test("an authorize that fails tells the log all and the caller nothing", async () => {
+    const log = spyOn(console, "error").mockImplementation(() => {});
+    const text = "invalid: unknown field s3cret";
+    const fault = (make: () => unknown) => () => {
+      throw make();
+    };
+    try {
+      for (const [error, authorize] of [
+        ...[new Error(text), new TypeError(text), new RangeError(text), text, undefined].flatMap(
+          (e) => [
+            [e, fault(() => e)] as const,
+            [e, () => Promise.reject(e)] as const,
+            [
+              e,
+              () => ({
+                get tenant_id() {
+                  return fault(() => e)() as unknown as number;
+                },
+              }),
+            ] as const,
+          ],
+        ),
+      ]) {
+        const options = { authorize } as TalonHandlerOptions;
+        const node = http.createServer((req, res) => {
+          void createTalonNodeHandler(index, options)(req, res);
+        });
+        await new Promise<void>((resolve) => node.listen(0, "127.0.0.1", resolve));
+        const { port } = node.address() as { port: number };
+        const body = JSON.stringify({ q: "leave" });
+        for (const answer of [
+          () => createTalonHandler(index, options)(new Request("http://localhost/?q=leave")),
+          () => fetch(`http://127.0.0.1:${port}/?q=leave`),
+          () => fetch(`http://127.0.0.1:${port}/`, { method: "POST", body }),
+        ]) {
+          log.mockClear();
+          const res = await answer();
+          expect([res.status, await res.json()]).toEqual([
+            500,
+            { ok: false, code: "internal_error", error: "search backend request failed" },
+          ]);
+          expect(log).toHaveBeenCalledTimes(1);
+          expect(log.mock.calls[0]?.[0]).toBe("talonsearch/handler: authorize() failed");
+          expect(log.mock.calls[0]?.[1]).toBe(error);
+        }
+        node.close();
+      }
+    } finally {
+      log.mockRestore();
+    }
   });
 
   test("highlights structured searches for part of a word", async () => {

@@ -100,7 +100,7 @@ An empty list matches nothing. Setting the same field twice, through its two nam
 - **Go.** A nil `TenantID` or `TenantIDs` in `FilterSpec` means that no tenant was given. Check the pointer first, or give the tenant in `Fields`, where a nil value is an error.
 - **Your own HTTP requests from JavaScript.** `JSON.stringify` drops a key that is `undefined`, and the server cannot see that. `TalonHttpClient` sends the names it dropped in `unset_filters`, beside `filter`, and the server refuses the search if one of them is the tenant: `{ "q": "mug", "filter": {}, "unset_filters": ["account_id"] }`.
 
-In `authorize`, a missing value for any field is an error too, and so is returning nothing, so a missing session value cannot turn into an unfiltered search. Return `{}` where a caller may search everything.
+In `authorize`, a missing value for any field is an error too, and so is returning nothing, so a missing session value cannot turn into an unfiltered search. The caller then gets a general 500, and `console.error` gets the reason; the same happens when `authorize` throws, or returns a field that the index does not have. Return `{}` where a caller may search everything.
 
 ### `IndexSchema` (`schema.json`)
 

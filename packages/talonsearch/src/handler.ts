@@ -1,4 +1,4 @@
-import { lacksValue } from "./batch.ts";
+import { lacksValue, missingTenant } from "./batch.ts";
 import {
   ALLOWED_GET_PARAMS,
   ALLOWED_POST_KEYS,
@@ -77,9 +77,10 @@ export interface TalonHandlerOptions {
   /**
    * Server-side auth / multi-tenant ACL hook. Return a `Response` to reject (e.g. 401/403),
    * or return a filter / `{ filter, limit }` whose fields override any client-supplied values. Your
-   * own field names work here too. Returning nothing, or a field that is `undefined` or `null`, is
-   * an error, so a missing session value cannot turn into an unfiltered search. Return `{}` to add
-   * no filter.
+   * own field names work here too. Returning nothing, a field that is `undefined` or `null`, or one
+   * that the index does not have, is an error, so a missing session value cannot turn into an
+   * unfiltered search. For that, and when this throws, the caller gets a general 500, and
+   * `console.error` the reason. Return `{}` to add no filter.
    */
   authorize?: (
     req: Request,
@@ -128,20 +129,136 @@ function resolveBackend(backend: TalonHandlerBackend): ResolvedBackend {
   };
 }
 
-function mergeFilter(base: FilterSpec, override: unknown): FilterSpec {
-  if (!isPlainObject(override)) {
-    throw new Error("authorize() must return a plain object as the filter");
-  }
+const INTERNAL_ERROR = {
+  ok: false,
+  code: "internal_error",
+  error: "search backend request failed",
+};
+
+/**
+ * `authorize` failed, or returned what cannot be used. The caller gets a general error and the log
+ * the message, which has no filter values, and the `cause`.
+ */
+class AuthorizeError extends Error {}
+
+const noValue = (key: string): string => `returned no value for filter field \`${key}\``;
+const badValue = (key: string): string =>
+  `returned a value for filter field \`${key}\` that cannot be used`;
+
+function mergeFilter(base: FilterSpec, override: AnyDoc): FilterSpec {
   const merged = new Map<string, unknown>(Object.entries(base));
   // Also the properties that a loop would skip: a filter that goes unnoticed widens the search.
   for (const key of Object.getOwnPropertyNames(override)) {
     const value = override[key];
     if (lacksValue(value)) {
-      throw new Error(`authorize() returned no value for filter field \`${key}\``);
+      throw new AuthorizeError(noValue(key));
+    }
+    try {
+      JSON.stringify(value);
+    } catch {
+      throw new AuthorizeError(badValue(key));
     }
     merged.set(key, value);
   }
   return Object.fromEntries(merged);
+}
+
+function isFilterOverrideWrapper(value: AnyDoc): boolean {
+  const keys = Object.keys(value);
+  const wrapperKeys = keys.filter((k) => k === "filter" || k === "limit").length;
+  if (wrapperKeys > 0 && wrapperKeys < keys.length) {
+    throw new AuthorizeError(
+      "mixed filter fields with `filter` or `limit`; return { filter: {...}, limit }",
+    );
+  }
+  return wrapperKeys > 0;
+}
+
+/** What `authorize` allows: the search with its filter, or its own answer. `decided` are the fields it set. */
+async function decide(
+  options: TalonHandlerOptions,
+  req: Request,
+  input: TalonAuthorizeInput,
+  defaultLimit: number,
+  maxLimit: number,
+): Promise<Response | { filter: FilterSpec; limit: number; decided: string[] }> {
+  const { filter: asked, limit: askedLimit } = input;
+  try {
+    const decision: unknown = await options.authorize?.(req, input);
+    if (decision instanceof Response) {
+      return decision;
+    }
+    if (!isPlainObject(decision)) {
+      throw new AuthorizeError("must return a Response or a plain object");
+    }
+    const wrapped = isFilterOverrideWrapper(decision);
+    const override = !wrapped
+      ? decision
+      : Object.hasOwn(decision, "filter")
+        ? decision["filter"]
+        : {};
+    if (!isPlainObject(override)) {
+      throw new AuthorizeError("must return a plain object as the filter");
+    }
+    const filter = mergeFilter(asked, override);
+    const decided = Object.getOwnPropertyNames(override);
+    let limit = askedLimit;
+    if (wrapped && decision["limit"] !== undefined) {
+      try {
+        limit = clampLimit(decision["limit"], defaultLimit, maxLimit);
+      } catch {
+        throw new AuthorizeError("returned a `limit` that is no integer >= 1");
+      }
+    }
+    return { filter, limit, decided };
+  } catch (err) {
+    throw err instanceof AuthorizeError ? err : new AuthorizeError("failed", { cause: err });
+  }
+}
+
+const LIST_FILTERS = new Set([
+  "tenant_ids",
+  "statuses",
+  "exclude_statuses",
+  "categories",
+  "exclude_categories",
+]);
+
+/**
+ * What is wrong with a filter field that `authorize` set, if that is why the backend refused the
+ * search. Only the backend knows the fields of the index. Its text can repeat a value, so it is
+ * neither passed on nor logged.
+ */
+function refusedField(err: unknown, decided: string[]): string | undefined {
+  if (!(err instanceof Error)) {
+    return undefined;
+  }
+  const text = err instanceof TalonHttpError ? err.detail : err.message;
+  // Only the start: further on, it can repeat what the caller sent.
+  const said = text.replace(/^invalid search JSON: /, "");
+  for (const key of decided) {
+    if (said.startsWith(missingTenant(key))) {
+      return noValue(key);
+    }
+    const name = `\`${key}\``;
+    if (
+      said.startsWith(`unknown filter field ${name}`) ||
+      said.startsWith(`cannot filter on ${name}`)
+    ) {
+      return `returned the filter field ${name}, on which this index cannot filter`;
+    }
+    if (
+      [`filter ${name} `, `${name} must be `, `filter.${key} must be `].some((s) =>
+        said.startsWith(s),
+      )
+    ) {
+      return badValue(key);
+    }
+  }
+  const lists = decided.filter((key) => LIST_FILTERS.has(key));
+  return lists.length > 0 && said.startsWith("invalid filter: ")
+    ? badValue(lists.join("`, `"))
+    : undefined;
 }
 
 function makeHeaders(corsOrigin?: string, extra?: Record<string, string>): Headers {
@@ -165,17 +282,6 @@ function jsonResponse(
     ...extra,
   });
   return new Response(JSON.stringify(payload), { status, headers });
-}
-
-function isFilterOverrideWrapper(value: AnyDoc): boolean {
-  const keys = Object.keys(value);
-  const wrapperKeys = keys.filter((k) => k === "filter" || k === "limit").length;
-  if (wrapperKeys > 0 && wrapperKeys < keys.length) {
-    throw new Error(
-      "authorize() mixed filter fields with `filter` or `limit`; return { filter: {...}, limit }",
-    );
-  }
-  return wrapperKeys > 0;
 }
 
 /**
@@ -215,6 +321,7 @@ export function createTalonHandler(
       );
     }
 
+    let decided: string[] = [];
     try {
       let simpleQuery: string | undefined;
       let structuredReq: SearchRequest | undefined;
@@ -475,12 +582,8 @@ export function createTalonHandler(
       }
 
       if (options.authorize) {
-        const decision: unknown = await options.authorize(req, {
-          query: simpleQuery,
-          request: structuredReq,
-          filter,
-          limit,
-        });
+        const input = { query: simpleQuery, request: structuredReq, filter, limit };
+        const decision = await decide(options, req, input, defaultLimit, maxLimit);
         if (decision instanceof Response) {
           if (corsOrigin && !decision.headers.has("access-control-allow-origin")) {
             const headers = new Headers(decision.headers);
@@ -495,19 +598,7 @@ export function createTalonHandler(
           }
           return decision;
         }
-        if (!isPlainObject(decision)) {
-          throw new Error("authorize() must return a Response or a plain object");
-        }
-        if (isFilterOverrideWrapper(decision)) {
-          if (Object.hasOwn(decision, "filter")) {
-            filter = mergeFilter(filter, decision["filter"]);
-          }
-          if (decision["limit"] !== undefined) {
-            limit = clampLimit(decision["limit"], defaultLimit, maxLimit);
-          }
-        } else {
-          filter = mergeFilter(filter, decision);
-        }
+        ({ filter, limit, decided } = decision);
       }
 
       const result =
@@ -532,6 +623,12 @@ export function createTalonHandler(
             });
       return jsonResponse(200, result, corsOrigin);
     } catch (err) {
+      const unusable = err instanceof AuthorizeError ? err.message : refusedField(err, decided);
+      if (unusable !== undefined) {
+        const why = err instanceof AuthorizeError && "cause" in err ? [err.cause] : [];
+        console.error(`talonsearch/handler: authorize() ${unusable}`, ...why);
+        return jsonResponse(500, INTERNAL_ERROR, corsOrigin);
+      }
       if (err instanceof BadRequestError) {
         return jsonResponse(400, { ok: false, code: err.code, error: err.message }, corsOrigin);
       }
@@ -556,11 +653,7 @@ export function createTalonHandler(
           corsOrigin,
         );
       }
-      return jsonResponse(
-        500,
-        { ok: false, code: "internal_error", error: "search backend request failed" },
-        corsOrigin,
-      );
+      return jsonResponse(500, INTERNAL_ERROR, corsOrigin);
     }
   };
 }

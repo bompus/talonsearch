@@ -1,5 +1,5 @@
 import { syncFilter } from "../src/batch.ts";
-import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { afterAll, beforeAll, describe, expect, spyOn, test } from "bun:test";
 import { spawn, type ChildProcess } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
@@ -359,7 +359,49 @@ describe("mapped documents, update and sync", () => {
     expect(await get("&state=sold")).toEqual([200, []]);
     expect((await get("&tenant_id=8"))[0]).toBe(400);
     session = undefined;
+    const log = spyOn(console, "error").mockImplementation(() => {});
     expect((await get(""))[0]).toBe(500);
+    // Only the server knows that `account_id` is the tenant, which cannot be blank.
+    session = "" as unknown as number;
+    expect((await get(""))[0]).toBe(500);
+    const why = "talonsearch/handler: authorize() returned no value for filter field `account_id`";
+    expect(log.mock.calls).toEqual([[why], [why]]);
+    // A field or a value that the index does not take is authorize's fault, or the caller's.
+    const wrong: [object, string][] = [
+      [{ accountId: 7 }, "the filter field `accountId`, on which"],
+      [{ name: "s3cret" }, "the filter field `name`, on which"],
+      [{ account_id: "s3cret" }, "a value for filter field `account_id` that"],
+      [{ statuses: "s3cret" }, "a value for filter field `statuses` that"],
+    ];
+    const ask = async (options: object, qs: string) => {
+      const r = await createTalonHandler(
+        { client: http, index: "acl" },
+        options,
+      )(new Request(`http://x/?q=mug${qs}`));
+      return [r.status, await r.text()] as const;
+    };
+    for (const [decision, reason] of wrong) {
+      log.mockClear();
+      const [status, said] = await ask({ authorize: () => decision }, "");
+      expect([status, said]).toEqual([500, expect.not.stringMatching(/s3cret|accountId|name/)]);
+      expect(log.mock.calls).toEqual([[expect.stringContaining(`returned ${reason}`)]]);
+      expect(String(log.mock.calls)).not.toContain("s3cret");
+    }
+    log.mockClear();
+    const own = {
+      filterFields: ["account_id", "accountId"],
+      authorize: () => ({ state: "active" }),
+    };
+    expect(await ask(own, "&accountId=7")).toEqual([
+      400,
+      expect.stringContaining("unknown filter field `accountId`; did you mean `account_id`?"),
+    ]);
+    expect(await ask(own, "&account_id=abc")).toEqual([
+      400,
+      expect.stringContaining("`account_id` must be a whole number"),
+    ]);
+    expect(log).not.toHaveBeenCalled();
+    log.mockRestore();
 
     // The engine's own names fail closed the same way, and a restriction beside `limit` is refused
     // rather than dropped.
