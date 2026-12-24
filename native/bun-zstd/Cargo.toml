@@ -1,0 +1,22 @@
+# build.ts copies this folder next to a checkout of Bun, so Cargo finds these paths only there.
+[package]
+name = "talonsearch-bunzstd"
+version = "0.0.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[lib]
+crate-type = ["staticlib"]
+
+[dependencies]
+bun_zstd_decoder = { path = "../bun/src/zstd/decoder" }
+bun_zstd_encoder = { path = "../bun/src/zstd/encoder" }
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+# src/lib.rs turns a panic into the failure of one call.
+panic = "unwind"
+
+[workspace]
