@@ -1337,22 +1337,13 @@ fn decode_live_block_batch(
             .into_par_iter()
             .map(|blk_idx| {
                 let base = (blk_idx * block_size) as u32;
-                let docs_in_blk = seg.decode_stored_block(blk_idx).ok_or_else(|| {
+                let live = |slot| dead.is_none_or(|ts| !ts.contains(base + slot as u32));
+                seg.decode_stored_block(blk_idx, live).ok_or_else(|| {
                     io::Error::new(
                         io::ErrorKind::InvalidData,
                         format!("corrupt docstore block {blk_idx} during compaction"),
                     )
-                })?;
-                if dead.is_none_or(SegmentTombstones::is_empty) {
-                    return Ok(docs_in_blk);
-                }
-                let mut live = Vec::with_capacity(docs_in_blk.len());
-                for (slot, d) in docs_in_blk.into_iter().enumerate() {
-                    if dead.is_none_or(|ts| !ts.contains(base + slot as u32)) {
-                        live.push(d);
-                    }
-                }
-                Ok(live)
+                })
             })
             .collect()
     });
@@ -2515,25 +2506,33 @@ fn encode_doc_block_borrowed_into(
     compress_raw_block_into(packer, raw_buf, comp_scratch, out);
 }
 
-fn read_col_strings(raw: &[u8], c: &mut usize, count: usize) -> Option<Vec<String>> {
-    let mut out = Vec::with_capacity(count);
-    for _ in 0..count {
+/// One column of a block, empty in the slots that are not in `live`.
+fn read_col_strings(raw: &[u8], c: &mut usize, live: &[bool]) -> Option<Vec<String>> {
+    let mut out = Vec::with_capacity(live.len());
+    for &live in live {
         if *c >= raw.len() {
             return None;
         }
         let slen = read_varint(raw, c) as usize;
         let bytes = raw.get(*c..*c + slen)?;
         *c += slen;
-        out.push(String::from_utf8_lossy(bytes).into_owned());
+        out.push(if live { String::from_utf8_lossy(bytes).into_owned() } else { String::new() });
     }
     Some(out)
 }
 
-fn decode_all_docs_from_raw(raw: &[u8], base_doc: u32, seg: &MmapSegment) -> Option<Vec<DocInput>> {
+/// The documents of a block whose slot is `live`.
+fn decode_docs_from_raw(
+    raw: &[u8],
+    base_doc: u32,
+    seg: &MmapSegment,
+    live: impl Fn(usize) -> bool,
+) -> Option<Vec<DocInput>> {
     if raw.len() < 5 || (raw[0] & 0x80) == 0 {
         return None;
     }
     let count = (raw[0] & 0x7f) as usize;
+    let live: Vec<bool> = (0..count).map(live).collect();
     let mut c = 5usize;
     let mut tenants = Vec::with_capacity(count);
     for _ in 0..count {
@@ -2543,13 +2542,13 @@ fn decode_all_docs_from_raw(raw: &[u8], base_doc: u32, seg: &MmapSegment) -> Opt
     for _ in 0..count {
         years.push(read_varint(raw, &mut c));
     }
-    let categories = read_col_strings(raw, &mut c, count)?;
-    let statuses = read_col_strings(raw, &mut c, count)?;
-    let titles = read_col_strings(raw, &mut c, count)?;
-    let codes = read_col_strings(raw, &mut c, count)?;
-    let bodies = read_col_strings(raw, &mut c, count)?;
+    let categories = read_col_strings(raw, &mut c, &live)?;
+    let statuses = read_col_strings(raw, &mut c, &live)?;
+    let titles = read_col_strings(raw, &mut c, &live)?;
+    let codes = read_col_strings(raw, &mut c, &live)?;
+    let bodies = read_col_strings(raw, &mut c, &live)?;
     let (mut keys, mut extras) = if c < raw.len() {
-        (read_col_strings(raw, &mut c, count)?, read_col_strings(raw, &mut c, count)?)
+        (read_col_strings(raw, &mut c, &live)?, read_col_strings(raw, &mut c, &live)?)
     } else {
         (vec![String::new(); count], vec![String::new(); count])
     };
@@ -2562,6 +2561,9 @@ fn decode_all_docs_from_raw(raw: &[u8], base_doc: u32, seg: &MmapSegment) -> Opt
         .zip(codes)
         .zip(bodies.into_iter().enumerate())
     {
+        if !live[i] {
+            continue;
+        }
         out.push(DocInput {
             id: seg.external_id(base_doc + i as u32),
             tenant_id: tenants[i],
@@ -3538,9 +3540,16 @@ impl MmapSegment {
         })
     }
 
-    pub fn decode_stored_block(&self, block_idx: usize) -> Option<Vec<DocInput>> {
+    /// The documents of a block whose place in it is `live`.
+    fn decode_stored_block(
+        &self,
+        block_idx: usize,
+        live: impl Fn(usize) -> bool,
+    ) -> Option<Vec<DocInput>> {
         let base_doc = (block_idx * self.docstore_block_size()) as u32;
-        self.with_docstore_block_raw(block_idx, |raw| decode_all_docs_from_raw(raw, base_doc, self))
+        self.with_docstore_block_raw(block_idx, |raw| {
+            decode_docs_from_raw(raw, base_doc, self, live)
+        })
     }
 
     /// Zero-allocation snippet helper: tries `try_body(body)` in O(1) first; only when `body`
