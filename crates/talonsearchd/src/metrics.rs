@@ -188,9 +188,10 @@ pub(crate) fn prometheus(reg: &IndexRegistry) -> String {
         }
     };
     let build = format!(
-        "{{version=\"{}\",git_sha=\"{}\"}}",
+        "{{version=\"{}\",git_sha=\"{}\",zstd=\"{}\"}}",
         talonsearch_core::VERSION,
-        talonsearch_core::GIT_SHA
+        talonsearch_core::GIT_SHA,
+        talonsearch_core::ZSTD
     );
     family("talonsearch_build_info", "gauge", "The running build.", &[(build, 1.0)]);
     let one = |v: u64| [(String::new(), v as f64)];

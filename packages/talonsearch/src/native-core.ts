@@ -114,6 +114,8 @@ export interface NativeBuildInfo {
   git_sha: string;
   build_version: string;
   fast_sort?: boolean;
+  /** The zstd that packs stored documents. Each reads what the other wrote. */
+  zstd?: "bun" | "c";
 }
 
 export interface NativeBackend {

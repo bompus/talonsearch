@@ -18,6 +18,7 @@
 //! ```
 
 pub mod analyzer;
+mod block_zstd;
 pub mod codec;
 pub mod dict;
 pub mod doc;
@@ -36,6 +37,8 @@ pub mod shm;
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Short Git commit SHA (with `-dirty` suffix when built with modified tracked files, or `"unknown"`).
 pub const GIT_SHA: &str = env!("TALONSEARCH_GIT_SHA");
+/// The zstd that packs stored documents: `"bun"` or `"c"`.
+pub const ZSTD: &str = env!("TALONSEARCH_ZSTD");
 /// Combined SemVer + Git build string (e.g. `"0.1.0+a0246c37366e"`).
 pub const BUILD_VERSION: &str =
     concat!(env!("CARGO_PKG_VERSION"), "+", env!("TALONSEARCH_GIT_SHA"));
@@ -52,7 +55,9 @@ pub const BUILD_INFO_JSON: &str = concat!(
     env!("CARGO_PKG_VERSION"),
     "+",
     env!("TALONSEARCH_GIT_SHA"),
-    "\",\"fast_sort\":true}"
+    "\",\"fast_sort\":true,\"zstd\":\"",
+    env!("TALONSEARCH_ZSTD"),
+    "\"}"
 );
 /// NUL-terminated `BUILD_INFO_JSON` for C-ABI `talon_build_info()`.
 pub const BUILD_INFO_JSON_Z: &str = concat!(
@@ -64,7 +69,9 @@ pub const BUILD_INFO_JSON_Z: &str = concat!(
     env!("CARGO_PKG_VERSION"),
     "+",
     env!("TALONSEARCH_GIT_SHA"),
-    "\",\"fast_sort\":true}\0"
+    "\",\"fast_sort\":true,\"zstd\":\"",
+    env!("TALONSEARCH_ZSTD"),
+    "\"}\0"
 );
 
 pub use crate::doc::{

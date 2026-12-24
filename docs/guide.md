@@ -425,7 +425,7 @@ What people searched for is left out of `GET /slow`, because it can be personal 
 | `talonsearch_memory_documents`                                           | Documents in memory, not yet in a segment                                                                                 |
 | `talonsearch_background_runs_total`, `_seconds_total`, `_failures_total` | Background flushes and merges, by `index` and `job`. Failures that keep rising mean the disk is full or cannot be written |
 | `talonsearch_index_stale`                                                | `1` while an index filled from a database may be behind it                                                                |
-| `talonsearch_connections`, `talonsearch_build_info`                      | Open connections, and the running version                                                                                 |
+| `talonsearch_connections`, `talonsearch_build_info`                      | Open connections, and the running version and its `zstd` (`bun` or `c`)                                                   |
 
 ## Query syntax & structured JSON
 

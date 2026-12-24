@@ -1,7 +1,8 @@
 use crate::analyzer::Analyzer;
+use crate::block_zstd::{Buffer, PackDict, Packer, UnpackDict, KEPT_ROOM};
 use crate::codec::{
     encode_posting_list_flat, pack_bm25f_tf, read_varint, write_varint, zstd_decompress_into,
-    EncodeScratch, COLD_ZSTD_LEVEL,
+    EncodeScratch,
 };
 use crate::dict::{build_dicts, InfixDict, TermDict, TermMeta};
 use crate::doc::{deserialize_null_default, DocInput, FilterSpec};
@@ -25,7 +26,6 @@ use std::io::{self, BufWriter, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
-use zstd::dict::{DecoderDictionary, EncoderDictionary};
 
 pub const DOC_STORE_BLOCK_SIZE: usize = 8;
 
@@ -269,14 +269,14 @@ fn trim_allocator() {}
 struct DocBlockCache {
     seg_id: u64,
     block_idx: usize,
-    raw: Vec<u8>,
+    raw: Buffer,
 }
 
 thread_local! {
     static DOC_DECODE_CACHE: RefCell<DocBlockCache> = RefCell::new(DocBlockCache {
         seg_id: 0,
         block_idx: usize::MAX,
-        raw: Vec::with_capacity(32 * 1024),
+        raw: Buffer::with_capacity(32 * 1024),
     });
 }
 
@@ -658,16 +658,6 @@ impl DocIdWriter {
     }
 }
 
-fn new_docstore_cctx() -> zstd::zstd_safe::CCtx<'static> {
-    let mut cctx = zstd::zstd_safe::CCtx::create();
-    let _ = cctx.set_parameter(zstd::zstd_safe::CParameter::CompressionLevel(COLD_ZSTD_LEVEL));
-    // Cap window/hash/chain tables for 6 KiB blocks (~100x less per-thread arena RAM vs default 22)
-    let _ = cctx.set_parameter(zstd::zstd_safe::CParameter::WindowLog(14));
-    let _ = cctx.set_parameter(zstd::zstd_safe::CParameter::HashLog(14));
-    let _ = cctx.set_parameter(zstd::zstd_safe::CParameter::ChainLog(14));
-    cctx
-}
-
 pub(crate) const SEGMENT_FILES: &[&str] = &[
     "postings.bin",
     "positions.bin",
@@ -819,14 +809,13 @@ pub fn build_segments_from_jsonl(
 
     // Multi-wave build: reuse ONE Rayon thread pool and ONE trained Zstd docstore dictionary
     // across all waves to eliminate 25x pool creation, 25x dictionary training, and cross-segment
-    // DecoderDictionary L2 cache thrash on 10M+ queries.
+    // UnpackDict L2 cache thrash on 10M+ queries.
     let threads = (WAVE_TARGET_BYTES / (256 * 1024)).clamp(1, num_threads.max(1));
     let pool =
         rayon::ThreadPoolBuilder::new().num_threads(threads).build().map_err(io::Error::other)?;
     let block_size = schema.normalized_docstore_block_size();
     let shared_dict = train_docstore_dict_from_jsonl(&data[ranges[0].0..ranges[0].1], block_size);
-    let shared_cdict =
-        (!shared_dict.is_empty()).then(|| EncoderDictionary::copy(&shared_dict, COLD_ZSTD_LEVEL));
+    let shared_cdict = (!shared_dict.is_empty()).then(|| PackDict::new(&shared_dict));
     let shared_dict_ref = Some((shared_dict.as_slice(), shared_cdict.as_ref()));
 
     let mut out = Vec::with_capacity(ranges.len());
@@ -869,7 +858,7 @@ fn build_segment_from_jsonl_range(
     schema: &IndexSchema,
     num_threads: usize,
     shared_pool: Option<(&rayon::ThreadPool, usize)>,
-    shared_dict: Option<(&[u8], Option<&EncoderDictionary<'static>>)>,
+    shared_dict: Option<(&[u8], Option<&PackDict>)>,
 ) -> io::Result<SegmentMeta> {
     let data = &source[range.0..range.1];
     fs::create_dir_all(index_dir)?;
@@ -922,15 +911,14 @@ fn build_segment_from_jsonl_range(
     }
 
     let owned_cdict = if shared_dict.is_none() && !owned_dict.is_empty() {
-        Some(EncoderDictionary::copy(&owned_dict, COLD_ZSTD_LEVEL))
+        Some(PackDict::new(&owned_dict))
     } else {
         None
     };
-    let (dict_bytes, docstore_cdict): (&[u8], Option<&EncoderDictionary<'static>>) =
-        match shared_dict {
-            Some((db, cd)) => (db, cd),
-            None => (&owned_dict, owned_cdict.as_ref()),
-        };
+    let (dict_bytes, docstore_cdict): (&[u8], Option<&PackDict>) = match shared_dict {
+        Some((db, cd)) => (db, cd),
+        None => (&owned_dict, owned_cdict.as_ref()),
+    };
     fs::write(index_dir.join("docstore.dict"), dict_bytes)?;
 
     let mut all_keys: Vec<SortLineKey> = Vec::with_capacity(total_k);
@@ -1002,7 +990,7 @@ fn finalize_chunks_to_segment(
     pool: &rayon::ThreadPool,
     threads: usize,
     chunks: Vec<ChunkOutput>,
-    docstore_cdict: Option<&EncoderDictionary<'static>>,
+    docstore_cdict: Option<&PackDict>,
     index_dir: &Path,
     schema: &IndexSchema,
 ) -> io::Result<SegmentMeta> {
@@ -1085,7 +1073,7 @@ fn finalize_chunks_to_segment(
                     docstore_tail.extend(ch.tail_docs.iter());
                 }
                 if !docstore_tail.is_empty() {
-                    let mut cctx = new_docstore_cctx();
+                    let mut packer = Packer::new(docstore_cdict);
                     let mut raw_buf = Vec::with_capacity(block_size * 512);
                     let mut comp_scratch = Vec::with_capacity(block_size * 512);
                     let mut block_out = Vec::with_capacity(block_size * 256);
@@ -1096,8 +1084,7 @@ fn finalize_chunks_to_segment(
                         borrowed_slice.extend(slice.iter().map(|d| DocInputBorrowed::from_doc(d)));
                         block_out.clear();
                         encode_doc_block_borrowed_into(
-                            &mut cctx,
-                            docstore_cdict,
+                            &mut packer,
                             &borrowed_slice,
                             &mut raw_buf,
                             &mut comp_scratch,
@@ -1289,8 +1276,7 @@ pub fn build_segment_from_docs_with_fallback_dict(
     } else {
         fs::write(&dict_dst, [])?;
     }
-    let docstore_cdict =
-        (!zstd_dict.is_empty()).then(|| EncoderDictionary::copy(&zstd_dict, COLD_ZSTD_LEVEL));
+    let docstore_cdict = (!zstd_dict.is_empty()).then(|| PackDict::new(&zstd_dict));
 
     let ranges = partition_count(indices.len(), threads, block_size);
     let chunk_results: Vec<io::Result<ChunkOutput>> = pool.install(|| {
@@ -2215,7 +2201,7 @@ fn process_chunk_sorted_lines(
     data: &[u8],
     keys: &[SortLineKey],
     schema: &IndexSchema,
-    docstore_cdict: Option<&EncoderDictionary<'static>>,
+    docstore_cdict: Option<&PackDict>,
 ) -> io::Result<ChunkOutput> {
     process_chunk_docs(
         keys.len(),
@@ -2239,7 +2225,7 @@ fn process_chunk_docs<'a, I>(
     est_docs: usize,
     docs: I,
     schema: &IndexSchema,
-    docstore_cdict: Option<&EncoderDictionary<'static>>,
+    docstore_cdict: Option<&PackDict>,
 ) -> io::Result<ChunkOutput>
 where
     I: Iterator<Item = io::Result<DocInputBorrowed<'a>>>,
@@ -2252,7 +2238,7 @@ where
     let mut dl_body = Vec::with_capacity(est_docs);
 
     let block_size = schema.normalized_docstore_block_size();
-    let mut cctx = new_docstore_cctx();
+    let mut packer = Packer::new(docstore_cdict);
     let mut docstore_bytes = Vec::with_capacity(est_docs * 32);
     let mut docstore_blocks: Vec<(u64, u32)> = Vec::with_capacity(est_docs / block_size + 1);
     let mut raw_block_buf = Vec::with_capacity(block_size * 512);
@@ -2338,8 +2324,7 @@ where
         if batch.len() == block_size {
             let off = docstore_bytes.len() as u64;
             encode_doc_block_borrowed_into(
-                &mut cctx,
-                docstore_cdict,
+                &mut packer,
                 &batch,
                 &mut raw_block_buf,
                 &mut comp_scratch,
@@ -2503,8 +2488,7 @@ fn pack_doc_block_borrowed(slice: &[DocInputBorrowed<'_>], raw: &mut Vec<u8>) {
 }
 
 fn compress_raw_block_into(
-    cctx: &mut zstd::zstd_safe::CCtx<'static>,
-    cdict: Option<&EncoderDictionary<'static>>,
+    packer: &mut Packer<'_>,
     raw: &[u8],
     comp_scratch: &mut Vec<u8>,
     out: &mut Vec<u8>,
@@ -2512,11 +2496,7 @@ fn compress_raw_block_into(
     let bound = zstd::zstd_safe::compress_bound(raw.len());
     comp_scratch.clear();
     comp_scratch.reserve(bound);
-    let res = match cdict {
-        Some(cd) => cctx.compress_using_cdict(comp_scratch, raw, cd.as_cdict()),
-        None => cctx.compress2(comp_scratch, raw),
-    };
-    if res.is_ok() {
+    if packer.pack(raw, comp_scratch) {
         out.extend_from_slice(comp_scratch);
         return;
     }
@@ -2525,15 +2505,14 @@ fn compress_raw_block_into(
 }
 
 fn encode_doc_block_borrowed_into(
-    cctx: &mut zstd::zstd_safe::CCtx<'static>,
-    cdict: Option<&EncoderDictionary<'static>>,
+    packer: &mut Packer<'_>,
     slice: &[DocInputBorrowed<'_>],
     raw_buf: &mut Vec<u8>,
     comp_scratch: &mut Vec<u8>,
     out: &mut Vec<u8>,
 ) {
     pack_doc_block_borrowed(slice, raw_buf);
-    compress_raw_block_into(cctx, cdict, raw_buf, comp_scratch, out);
+    compress_raw_block_into(packer, raw_buf, comp_scratch, out);
 }
 
 fn read_col_strings(raw: &[u8], c: &mut usize, count: usize) -> Option<Vec<String>> {
@@ -3065,7 +3044,7 @@ pub struct MmapSegment {
     keys_unpacked: AtomicU32,
     docstore_idx: MmapDocstoreIndex,
     docstore_dict_mmap: Option<Mmap>,
-    docstore_ddict_lazy: OnceLock<Option<DecoderDictionary<'static>>>,
+    docstore_ddict_lazy: OnceLock<Option<UnpackDict>>,
     filter_cache: RwLock<FilterMapCache>,
 }
 
@@ -3253,11 +3232,9 @@ impl MmapSegment {
     }
 
     #[inline]
-    fn docstore_ddict(&self) -> Option<&DecoderDictionary<'static>> {
+    fn docstore_ddict(&self) -> Option<&UnpackDict> {
         self.docstore_ddict_lazy
-            .get_or_init(|| {
-                self.docstore_dict_mmap.as_ref().map(|m| DecoderDictionary::copy(&m[..]))
-            })
+            .get_or_init(|| self.docstore_dict_mmap.as_ref().map(|m| UnpackDict::new(&m[..])))
             .as_ref()
     }
 
@@ -3521,15 +3498,15 @@ impl MmapSegment {
         let seg_id = self.seg_id;
         DOC_DECODE_CACHE.with(|cell| {
             let mut cache = cell.borrow_mut();
-            if cache.seg_id != seg_id || cache.block_idx != block_idx {
-                if !zstd_decompress_into(comp, self.docstore_ddict(), &mut cache.raw) {
-                    cache.block_idx = usize::MAX;
-                    return None;
-                }
-                cache.seg_id = seg_id;
-                cache.block_idx = block_idx;
+            let is_there = (cache.seg_id == seg_id && cache.block_idx == block_idx)
+                || zstd_decompress_into(comp, self.docstore_ddict(), &mut cache.raw);
+            cache.seg_id = seg_id;
+            cache.block_idx = if is_there { block_idx } else { usize::MAX };
+            let found = if is_there { f(&cache.raw) } else { None };
+            if cache.raw.capacity() > KEPT_ROOM {
+                (cache.raw, cache.block_idx) = (Buffer::default(), usize::MAX);
             }
-            f(&cache.raw)
+            found
         })
     }
 
@@ -3564,7 +3541,10 @@ impl MmapSegment {
 
 #[cfg(test)]
 mod tests {
-    use super::PackedPostings;
+    use super::{
+        build_segment_from_docs, MmapSegment, PackedPostings, DOC_DECODE_CACHE, KEPT_ROOM,
+    };
+    use crate::{DocInput, IndexSchema};
 
     #[test]
     fn packed_postings_come_back_as_they_were() {
@@ -3596,5 +3576,21 @@ mod tests {
             let kept = &positions[start..start + usize::from(p.pos_len)];
             assert!(kept.iter().zip(entries).all(|(&k, &e)| u64::from(k) == e));
         }
+    }
+
+    #[test]
+    fn no_thread_keeps_the_room_of_a_rare_large_block() {
+        let dir = std::env::temp_dir().join(format!("talon_large_block_{}", std::process::id()));
+        // The first of the two blocks unpacks to 5.6 MB.
+        let body = |id: u64| format!("text {id} ").repeat(if id <= 8 { 100_000 } else { 1 });
+        let docs: Vec<_> =
+            (1..=16).map(|id| DocInput { id, body: body(id), ..Default::default() }).collect();
+        build_segment_from_docs(&docs, &dir, &IndexSchema::default(), 1).unwrap();
+        let segment = MmapSegment::open(&dir).unwrap();
+        for id in [9, 1, 2, 10, 2, 16] {
+            assert_eq!(segment.get_doc_by_internal_id(id - 1).unwrap(), docs[id as usize - 1]);
+            assert!(DOC_DECODE_CACHE.with_borrow(|cache| cache.raw.capacity()) <= KEPT_ROOM);
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

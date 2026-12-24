@@ -1,8 +1,7 @@
+use crate::block_zstd::{unpack, Buffer, UnpackDict};
 use crate::query::profile::count_position_block;
 use crate::schema::IndexSchema;
 use bitpacking::{BitPacker, BitPacker4x};
-use std::cell::RefCell;
-use zstd::dict::DecoderDictionary;
 
 pub const BLOCK_LEN: usize = BitPacker4x::BLOCK_LEN; // 128
 pub const SKIP_STRIDE: u32 = 32;
@@ -12,7 +11,6 @@ pub const STRIDE_HAS_TITLE_CODE: u8 = 0x40;
 pub const STRIDE_HAS_TITLE: u8 = 0x80;
 pub const VARINT_MODE: u8 = 255;
 pub const TF_VARINT_NIBBLE: u8 = 15;
-pub const COLD_ZSTD_LEVEL: i32 = 9;
 
 /// Number of 16-byte skip checkpoints appended for lists with `> SKIP_STRIDE` blocks.
 #[inline]
@@ -59,45 +57,24 @@ const TF_FLAG_DOC_PFOR: u8 = 0x40;
 const TF_FLAG_TF_PFOR: u8 = 0x80;
 const MAX_PFOR_EXC: usize = 32;
 
-thread_local! {
-    static ZSTD_DCTX: RefCell<zstd::zstd_safe::DCtx<'static>> =
-        RefCell::new(zstd::zstd_safe::DCtx::create());
-}
-
-/// Zero-allocation-context zstd decompression into `out`, reusing a thread-local `ZSTD_DCtx`
-/// and optional pre-parsed `ZSTD_DDict` (used for compressed `docstore.bin`).
-pub fn zstd_decompress_into(
+/// Unpacks a block of `docstore.bin` into `out`, with up to 16 MiB of room.
+pub(crate) fn zstd_decompress_into(
     src: &[u8],
-    ddict: Option<&DecoderDictionary<'static>>,
-    out: &mut Vec<u8>,
+    dict: Option<&UnpackDict>,
+    out: &mut Buffer,
 ) -> bool {
     out.clear();
     let expected = match zstd::zstd_safe::get_frame_content_size(src) {
         Ok(Some(sz)) if sz <= 16 * 1024 * 1024 => sz as usize,
         _ => (src.len().saturating_mul(6)).clamp(4096, 512 * 1024),
     };
-    if out.capacity() < expected {
-        out.reserve(expected - out.len());
+    out.reserve(expected);
+    if unpack(src, dict, out) {
+        return true;
     }
-    ZSTD_DCTX.with(|cell| {
-        let mut dctx = cell.borrow_mut();
-        let res = match ddict {
-            Some(dd) => dctx.decompress_using_ddict(out, src, dd.as_ddict()),
-            None => dctx.decompress(out, src),
-        };
-        if res.is_ok() {
-            return true;
-        }
-        out.clear();
-        let bigger = (expected * 4).clamp(64 * 1024, 16 * 1024 * 1024);
-        if out.capacity() < bigger {
-            out.reserve(bigger - out.len());
-        }
-        match ddict {
-            Some(dd) => dctx.decompress_using_ddict(out, src, dd.as_ddict()).is_ok(),
-            None => dctx.decompress(out, src).is_ok(),
-        }
-    })
+    out.clear();
+    out.reserve((expected * 4).clamp(64 * 1024, 16 * 1024 * 1024));
+    unpack(src, dict, out)
 }
 
 /// Precomputed BM25F TF-saturation table for 6-bit log-quantized pseudo-TF (indices 0..64).

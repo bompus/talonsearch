@@ -85,7 +85,33 @@ fn compute_git_sha(manifest_dir: &Path) -> String {
     }
 }
 
+/// `TALONSEARCH_BUN_ZSTD` names the folder with the library that native/bun-zstd/build.ts makes.
+/// Unset or empty, stored documents are packed with the C zstd.
+fn link_bun_zstd() {
+    const LIBRARY: &str = "talonsearch_bunzstd";
+    println!("cargo:rustc-check-cfg=cfg(bun_zstd)");
+    println!("cargo:rerun-if-env-changed=TALONSEARCH_BUN_ZSTD");
+    let dir = std::env::var("TALONSEARCH_BUN_ZSTD").unwrap_or_default();
+    if dir.is_empty() {
+        println!("cargo:rustc-env=TALONSEARCH_ZSTD=c");
+        return;
+    }
+    let file = Path::new(&dir).join(format!("lib{LIBRARY}.a"));
+    assert!(file.is_file(), "TALONSEARCH_BUN_ZSTD is set, but {} does not exist", file.display());
+    let target = std::env::var("TARGET").unwrap_or_default();
+    assert!(
+        target == "x86_64-unknown-linux-gnu",
+        "TALONSEARCH_BUN_ZSTD is set, but there is no such library for {target}"
+    );
+    println!("cargo:rerun-if-changed={}", file.display());
+    println!("cargo:rustc-link-search=native={dir}");
+    println!("cargo:rustc-link-lib=static={LIBRARY}");
+    println!("cargo:rustc-cfg=bun_zstd");
+    println!("cargo:rustc-env=TALONSEARCH_ZSTD=bun");
+}
+
 fn main() {
+    link_bun_zstd();
     println!("cargo:rerun-if-env-changed=TALONSEARCH_GIT_SHA");
     let manifest_dir = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap_or_default());
     if let Some(git_dir) = resolve_git_dir(&manifest_dir) {
