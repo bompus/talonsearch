@@ -64,8 +64,8 @@ console.log(found.hits[0]?.doc?.name); // Enamel mug
 ## Benchmarks
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/scorecard-dark.svg?v=8">
-  <img alt="Four bar charts comparing 12 search engines on the same 1,000,000 documents: index size on disk, server memory, build time and common-word search time. TalonSearch is first in all four, with a 169 MiB index, 27 MiB of memory, a 1.21 second build and a 0.032 ms search." src="docs/scorecard-light.svg?v=8" width="100%">
+  <source media="(prefers-color-scheme: dark)" srcset="docs/scorecard-dark.svg?v=9">
+  <img alt="Four bar charts comparing 12 search engines on the same 1,000,000 documents: index size on disk, server memory, build time and common-word search time. TalonSearch is first in all four, with a 169 MiB index, 27 MiB of memory, a 1.21 second build and a 0.032 ms search." src="docs/scorecard-light.svg?v=9" width="100%">
 </picture>
 
 At **1,000,000 documents** (607 MiB of JSON), TalonSearch is the fastest of 12 engines on 9 of the 10 kinds of search. On a common word the server is 8.7 times as fast as the next engine. Part of a word is the one it loses: SQLite FTS5 returns any 20 matches in 0.003 ms. TalonSearch ranks all of them first and takes 0.039 ms; SQLite needs 1.16 ms to rank and count them.

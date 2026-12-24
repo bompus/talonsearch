@@ -126,7 +126,7 @@ const PALETTES: Record<"dark" | "light", Palette> = {
     text: "#1f2328",
     muted: "#59636e",
     accent: "#0f766e",
-    others: "#8c959f",
+    others: "#6e7681",
     accent2: "#0969da",
     warn: "#bc4c00",
     barBg: "#eaeef2",
