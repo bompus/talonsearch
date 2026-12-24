@@ -12,7 +12,7 @@
 //! A segment never changes, so it is stored once however many backups have it, and every backup is
 //! complete by itself. The list is written last: without it there is no backup.
 
-use crate::config::{changed_settings, fail, lock, refuse_foreign, Config, IndexConfig};
+use crate::config::{changed_settings, fail, in_use, lock, refuse_foreign, Config, IndexConfig};
 use crate::db::forget_position;
 use crate::s3::{Bucket, GONE};
 use ring::digest::{Context, SHA256};
@@ -732,7 +732,7 @@ pub(crate) fn restore(
         if !force {
             return Err(fail(format!("{} exists; use --force to replace it", dir.display())));
         }
-        Some(lock_out_writers(&dir)?)
+        Some(lock_out_writers(&dir).map_err(|e| in_use(&dir, e))?)
     } else {
         None
     };

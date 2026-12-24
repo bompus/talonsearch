@@ -10,6 +10,8 @@ All notable changes to TalonSearch are documented in this file.
 - Index settings `fields`, `stored`, `id_type` and `unknown_fields`: map your own field names, keep and return extra fields, and use UUIDs or other text IDs. Searches, filters and results use your names in every client. Existing indexes need no rebuild.
 - `update` changes only the fields you send, and `sync` makes an index match its source, over HTTP (`PATCH`, `PUT` and `/sync` routes) and in process, in TypeScript, Python, PHP and Go.
 - `talonsearch.json` and the `talonsearch` command (`init`, `check`, `import`, `sync`, `serve`, `search`). `serve` fills indexes from PostgreSQL, MySQL or MariaDB, follows their changes or re-runs a query on a timer, and serves HTTP from one process.
+- `talonsearch search <index> --request <file>`, or `-` for standard input, takes a whole search as JSON, with filters, facets and every other option: the body of `POST /indexes/:name/search`, read and answered as the server does.
+- `talonsearch <command> --help` explains that command, with an example. It printed the whole help.
 - `persist()` in every client, and `POST /indexes/:name/persist`: wait until earlier writes survive a power loss.
 - `profile: true` on a search, in every client and over HTTP: the time spent in each stage and in each segment, and how much was read.
 - `GET /metrics` for Prometheus, and `GET /slow` for the last searches that took 100 ms or longer. Background work that keeps failing now shows up as a count.
@@ -40,6 +42,8 @@ All notable changes to TalonSearch are documented in this file.
 - A server no longer takes a Unix socket path from another one that is still running. It stops and says so; before, new connections of the first server went to the second, with their writes. A socket left by a stopped server is still replaced. For this, a server keeps an empty file beside its socket, named like it with `.lock` at the end, which stays there.
 - On Windows, a server given a Unix socket path stops with an error. It used to say `READY` without listening there.
 - The server gives back the memory of a large request also when the connection ends with it. After 128 requests of 32 MiB, sent 32 at a time, it held 772 MiB for as long as it ran; now it holds 4.5 MiB a few seconds later.
+- `talonsearch import`, `sync` and `restore` say to send documents to the server or to stop it when an index is open for writing elsewhere. They suggested a read-only function of the library.
+- `talonsearch sync <index>` for an index without a `source` names the command that makes it match a file.
 - `msearch` says which request of a batch cannot be read, and why, with the nearest name for a misspelled option.
 - With port 0, the start message of the server gives the port it got.
 - A read-only server answers `flush` and `compact` with 403 and `read_only`, like `persist`, instead of 500.

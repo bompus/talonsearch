@@ -208,9 +208,15 @@ One file describes every index, and each client can open it too.
 | `talonsearch import <index> <file>`  | Loads `.jsonl`, `.json` or `.csv`. `--replace` also deletes documents the file lacks |
 | `talonsearch sync [index...]`        | Makes indexes match their sources once. `--rebuild` applies changed settings         |
 | `talonsearch serve`                  | Creates the indexes, keeps sources in sync, and serves HTTP                          |
-| `talonsearch search <index> <query>` | Runs one search                                                                      |
+| `talonsearch search <index> <query>` | Runs one search. `--request <file>` takes a whole one as JSON                        |
 
-Results are JSON on stdout and messages go to stderr. A command that fails exits with status 1.
+Results are JSON on stdout and messages go to stderr. A command that fails exits with status 1. `talonsearch <command> --help` explains one command, with an example.
+
+**Search with filters, facets and the rest:** `--request` reads the body of `POST /indexes/<index>/search` from a file, or from standard input with `-`. Names, defaults, results and errors are those of the server, but no server has to run. It takes the place of the query and of `--limit`; giving both is an error.
+
+```bash
+echo '{"q":"mug","filter":{"status":"active"},"limit":5}' | talonsearch search products --request -
+```
 
 **CSV:** the first line names the fields, and an empty cell means no value. CSV has no types, so a stored field comes back as text: `12.34` becomes `"12.34"`. Use JSONL to keep numbers, booleans and lists. IDs and mapped fields such as `year` are read as numbers where they need to be.
 

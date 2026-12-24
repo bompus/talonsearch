@@ -150,8 +150,9 @@ impl Config {
             Some(Value::String(s)) => expand_env(&s).map(Some),
             Some(_) => Err(fail(format!("`{k}` must be a string"))),
         };
-        let data_dir =
-            base.join(text("data_dir")?.unwrap_or_else(|| "talonsearch-data".to_owned()));
+        let data_dir = text("data_dir")?.unwrap_or_else(|| "talonsearch-data".to_owned());
+        // `components` leaves out the second `./` of `././talonsearch-data`.
+        let data_dir = base.join(data_dir).components().collect();
         let http = text("http")?.unwrap_or_else(|| "127.0.0.1:7700".to_owned());
         let http_unix = text("http_unix")?.map(|p| base.join(p));
         let cors_origin = text("cors_origin")?;
@@ -315,10 +316,11 @@ impl Config {
         let dir = self.dir_of(idx);
         let fresh = !dir.join("manifest.json").exists();
         let eng = if fresh {
-            TalonEngine::create_empty(&dir, idx.schema.clone())?
+            TalonEngine::create_empty(&dir, idx.schema.clone())
         } else {
-            TalonEngine::open(&dir)?
+            TalonEngine::open(&dir)
         };
+        let eng = eng.map_err(|e| in_use(&dir, e))?;
         let changed = changed_settings(eng.schema(), &idx.schema);
         if changed.is_empty() {
             return Ok(eng);
@@ -334,6 +336,21 @@ impl Config {
             changed.join(", ")
         )))
     }
+}
+
+/// Says what to do when another program has the index in `dir` open for writing. The engine's own
+/// message is for a library user, who may only want to read.
+pub(crate) fn in_use(dir: &Path, e: io::Error) -> io::Error {
+    if e.kind() != io::ErrorKind::WouldBlock {
+        return e;
+    }
+    io::Error::new(
+        e.kind(),
+        format!(
+            "{} is already open for writing in another program, such as `talonsearch serve`; send the documents to that server over HTTP, or stop it first",
+            dir.display()
+        ),
+    )
 }
 
 /// The new index is in place, so a failure here is only space that the next `recover` frees.

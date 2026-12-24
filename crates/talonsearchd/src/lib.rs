@@ -604,7 +604,8 @@ fn bad_search(error: &str) -> String {
     format!("invalid search JSON: {what}")
 }
 
-fn parse_http_search_body(body: &[u8], mapper: &DocMapper) -> Result<SearchRequest, String> {
+/// Reads the body of `POST /indexes/:name/search`. The error is the text for the caller.
+pub fn parse_http_search_body(body: &[u8], mapper: &DocMapper) -> Result<SearchRequest, String> {
     let flat: FlatSearchBody = parse_search_json(body, mapper, |v| mapper.rewrite_search(v))
         .map_err(|e| bad_search(&e))?;
     flat.into_search_request(mapper)

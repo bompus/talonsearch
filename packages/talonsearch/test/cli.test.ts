@@ -56,15 +56,17 @@ function project(name: string, config?: unknown): string {
   return dir;
 }
 
-function run(cwd: string, args: string[], env: Record<string, string> = {}) {
+function run(cwd: string, args: string[], env: Record<string, string> = {}, input = "") {
   const r = spawnSync(BIN, args, {
     cwd,
+    input,
     encoding: "utf8",
     env: { ...process.env, DATABASE_URL: "", ...env },
   });
   return {
     code: r.status,
     err: r.stderr,
+    out: r.stdout,
     json: r.stdout.startsWith("{") ? JSON.parse(r.stdout) : undefined,
   };
 }
@@ -883,6 +885,191 @@ describe("talonsearch command", () => {
     project("changed", { indexes: { a: { stemmer: "none" } } });
     expect(run(dir, ["import", "a", "a.jsonl"]).err).toContain("built with a different stemmer");
   });
+
+  test("sync without a source names the command for a file, which works", () => {
+    const dir = project("no-source", { indexes: { a: {} } });
+    fs.writeFileSync(path.join(dir, "a.jsonl"), '{"id":1,"title":"x"}\n');
+    const r = run(dir, ["sync", "a"]);
+    const command = /`talonsearch (import a <file> --replace)`/.exec(r.err)?.[1];
+    expect([r.code, command]).toEqual([1, "import a <file> --replace"]);
+    const words = command!.replace("<file>", "a.jsonl").split(" ");
+    expect(run(dir, words).json).toMatchObject({ index: "a", written: 1 });
+  });
+
+  test("a request gives the results and the errors of the server", async () => {
+    const http = `127.0.0.1:${await freePort()}`;
+    const dir = project("request", {
+      data_dir: "./data",
+      http,
+      indexes: {
+        plain: {},
+        mapped: {
+          fields: { id: "sku", title: "name", tenant_id: "account" },
+          stored: ["price"],
+          id_type: "string",
+        },
+      },
+    });
+    const save = (name: string, rows: unknown[]) =>
+      fs.writeFileSync(path.join(dir, name), rows.map((r) => JSON.stringify(r)).join("\n"));
+    const ids = Array.from({ length: 30 }, (_, i) => i + 1);
+    const status = (i: number) => (i % 3 === 0 ? "old" : "active");
+    save(
+      "plain.jsonl",
+      ids.map((id) => ({ id, tenant_id: 1, status: status(id), title: `mug ${id}`, body: "tin" })),
+    );
+    save(
+      "mapped.jsonl",
+      ids.map((i) => ({ sku: `m-${i}`, account: i % 2, name: `mug ${i}`, price: i / 4 })),
+    );
+    for (const index of ["plain", "mapped"]) {
+      expect(run(dir, ["import", index, `${index}.jsonl`]).code).toBe(0);
+    }
+    const bodies: Record<string, string[]> = {
+      plain: [
+        '{"q":"mug"}',
+        '{"q":"mug","filter":{"status":"active"},"facets":true,"exact_total":true,"limit":3}',
+        '{"q":"tin","snippets":true,"include_docs":true,"offset":2,"sort_by":"id_desc"}',
+        '{"query":{"kind":"infix","needle":"mu"},"explain":true}',
+        '{"q":"mug","limt":3}',
+        '{"q":"mug","filter":{"tenant_id":null}}',
+        '{"q":"mug","unset_filters":["tenant_id"]}',
+        '{"limit":3}',
+        '{"q":',
+        "",
+      ],
+      mapped: [
+        '{"q":"@name mug","filter":{"account":1},"include_docs":true}',
+        '{"q":"mug","filter":{"acount":1}}',
+        '{"q":"mug","filter":{"account":null}}',
+      ],
+    };
+    const server = spawn(BIN, ["serve"], { cwd: dir, stdio: "ignore" });
+    try {
+      await until("the server", async () => (await fetch(`http://${http}/health`)).ok);
+      const seen = new Set<number>();
+      for (const [index, list] of Object.entries(bodies)) {
+        for (const body of list) {
+          const url = `http://${http}/indexes/${index}/search`;
+          const answer = await fetch(url, { method: "POST", body });
+          const wanted = (await answer.json()) as { error?: string };
+          seen.add(answer.status);
+          fs.writeFileSync(path.join(dir, "body.json"), body);
+          for (const [file, input] of [
+            ["body.json", ""],
+            ["-", body],
+          ] as const) {
+            const r = run(dir, ["search", index, "--request", file], {}, input);
+            const got = r.code === 0 ? r.json : r.err;
+            expect([body, got]).toEqual([
+              body,
+              answer.ok ? wanted : `talonsearch: ${wanted.error}\n`,
+            ]);
+          }
+        }
+      }
+      expect([...seen].toSorted()).toEqual([200, 400]);
+
+      // The server has the index open, so nothing else can write to it.
+      const place = `./${path.join("data", "plain")}`.replaceAll("/", path.sep);
+      for (const words of [
+        ["import", "plain", "plain.jsonl"],
+        ["import", "plain", "plain.jsonl", "--replace"],
+      ]) {
+        const r = run(dir, words);
+        expect(r.code).toBe(1);
+        expect(r.err).toContain(`${place} is already open for writing`);
+        expect(r.err).toContain("send the documents to that server over HTTP, or stop it first");
+        expect(r.err).not.toContain("open_read_only_live");
+      }
+      expect(run(dir, ["backup", "saved", "plain"]).code).toBe(0);
+      const restored = run(dir, ["restore", "plain", "saved", "--force"]);
+      expect([restored.code, restored.err]).toEqual([
+        1,
+        expect.stringContaining(`${place} is already open for writing`),
+      ]);
+    } finally {
+      const gone = new Promise((done) => server.once("exit", done));
+      server.kill("SIGKILL");
+      await gone;
+    }
+  });
+
+  test("a search is a query or a request, not both", () => {
+    const dir = project("one-search", { indexes: { a: {} } });
+    fs.writeFileSync(path.join(dir, "a.jsonl"), '{"id":1,"title":"x"}\n');
+    expect(run(dir, ["import", "a", "a.jsonl"]).code).toBe(0);
+    fs.writeFileSync(path.join(dir, "q.json"), '{"q":"x"}');
+    for (const [words, why] of [
+      [["search", "a", "x", "--request", "q.json"], "as <query> or in --request, not both"],
+      [["search", "a", "--request", "q.json", "--limit", "3"], "put `limit` in the request"],
+      [["search", "a", "--request", '{"q":"x"}'], "--request takes a file, or '-' for stdin"],
+      [["search", "a", "--request"], "--request needs a value"],
+      [["search", "a"], "usage: talonsearch search <index> <query>, or"],
+      [["import", "a", "a.jsonl", "--request", "q.json"], "only works with `talonsearch search`"],
+    ] as const) {
+      const r = run(dir, [...words]);
+      expect([r.code, r.out, r.err]).toEqual([1, "", expect.stringContaining(why)]);
+    }
+    expect(run(dir, ["search", "a", "--request", "q.json"]).json.total_hits).toBe(1);
+  });
+
+  test("--help after a command prints its part of the whole help, and an example that runs", () => {
+    const dir = project("help", { indexes: { products: {} } });
+    const help = (...words: string[]): string => run(dir, [...words, "--help"]).out;
+    const whole = help();
+    expect(run(dir, []).out).toBe(whole);
+    expect(help("nonsense")).toBe(whole);
+    const flags = (text: string) => [...text.matchAll(/^ {2}(--[a-z-]+)/gm)].map((m) => m[1]);
+    const own: Record<string, string[]> = {
+      init: ["--url", "--force"],
+      check: [],
+      import: ["--replace", "--allow-empty"],
+      sync: ["--rebuild", "--allow-empty"],
+      serve: [],
+      search: ["--limit", "--request"],
+      backup: ["--keep"],
+      "list-backups": [],
+      restore: ["--force", "--at"],
+    };
+    const commands = whole.slice(whole.indexOf("COMMANDS:"), whole.indexOf("OPTIONS:"));
+    expect([...commands.matchAll(/^ {2}([a-z-]+)/gm)].map((m) => m[1])).toEqual(Object.keys(own));
+
+    fs.writeFileSync(
+      path.join(dir, "products.jsonl"),
+      '{"id":1,"title":"mug","status":"active"}\n{"id":2,"title":"mug","status":"sold"}\n',
+    );
+    const results: Record<string, unknown> = {};
+    for (const [command, options] of Object.entries(own)) {
+      const part = help(command);
+      expect(help(command, "products")).toBe(part);
+      expect(part).toMatch(new RegExp(`^ {2}${command}\\b`, "m"));
+      expect([command, flags(part)]).toEqual([command, ["--config", ...options]]);
+      const [text, example] = part.split("\nEXAMPLE:\n  ") as [string, string];
+      const about = (line: string) => line.slice(29);
+      const known = new Set(whole.split("\n").flatMap((line) => [line, about(line)]));
+      for (const line of text.split("\n")) {
+        expect(known.has(line) || known.has(about(line))).toBe(true);
+      }
+      // `serve` does not end, `sync` needs a database, and Windows has another shell.
+      if (command === "serve" || command === "sync" || process.platform === "win32") {
+        continue;
+      }
+      const at = command === "init" ? project("help-init") : dir;
+      const PATH = `${path.dirname(BIN)}${path.delimiter}${process.env["PATH"]}`;
+      const env = { ...process.env, DATABASE_URL: "", PATH };
+      const r = spawnSync("sh", ["-c", example], { cwd: at, encoding: "utf8", env });
+      expect(r.status, `${example}\n${r.stderr}`).toBe(0);
+      results[command] = JSON.parse(r.stdout);
+    }
+    expect(help("import")).toContain("stored values come back as text");
+    expect(help("search")).not.toContain("--replace");
+    expect(help("restore")).toContain("restore: replace an existing index");
+    expect(help("restore")).not.toContain("init: replace");
+    if (process.platform !== "win32") {
+      expect(results["search"]).toMatchObject({ hits: [{ id: 1 }], total_hits: 1 });
+    }
+  });
 });
 
 test("names an address that is in use, and what to do", async () => {
@@ -1336,6 +1523,10 @@ function databaseSuite(label: string, start: (dir: string) => Promise<Sql>, stop
       }
 
       await startServe();
+      for (const extra of [[], ["--rebuild"]]) {
+        const busy = run(dir, ["sync", "makers", ...extra], env);
+        expect([busy.code, busy.err]).toEqual([1, expect.stringContaining("or stop it first")]);
+      }
 
       db.exec(
         `INSERT INTO products (id, name, description, account_id, price) VALUES ('${uuid(4)}', 'Copper Kettle', 'Boils fast', 7, 40)`,

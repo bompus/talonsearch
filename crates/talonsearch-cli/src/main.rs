@@ -11,6 +11,7 @@ mod s3;
 
 use crate::config::{fail, Config, IndexConfig, Mode};
 use crate::db::{Database, LiveIndex};
+use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::fs;
@@ -40,7 +41,8 @@ COMMANDS:
                              $DATABASE_URL when there is one
   check [index...]           Check the config and show three rows from each source as they would
                              be indexed. Writes nothing
-  import <index> <file>      Add documents from .jsonl, .json or .csv ('-' reads JSONL from stdin)
+  import <index> <file>      Add documents from .jsonl, .json or .csv ('-' reads JSONL from stdin).
+                             CSV has no types, so stored values come back as text
   sync [index...]            Make indexes match their database source once
   serve                      Create the indexes, keep sources in sync, and serve HTTP
   search <index> <query>     Run one search and print the result
@@ -64,10 +66,71 @@ OPTIONS:
   --rebuild                  sync: build a new index and swap it in, for changed settings
   --allow-empty              sync, import --replace: accept a source with no rows
   --limit <n>                search: number of results (default 10)
+  --request <file>           search: in place of <query> and --limit, a whole search as JSON from a
+                             file ('-' reads stdin). It is what the server takes at
+                             POST /indexes/<index>/search, with the same defaults
   --                         What follows is a name or a search, also when it starts with -
   -V, --version              Print the version
   -h, --help                 Print this help
 ";
+
+/// Each command with an example, which `talonsearch <command> --help` adds to its part of `HELP`.
+const EXAMPLES: &[(&str, &str)] = &[
+    ("init", "talonsearch init"),
+    ("check", "talonsearch check products"),
+    ("import", "talonsearch import products products.jsonl"),
+    ("sync", "talonsearch sync products"),
+    ("serve", "talonsearch serve"),
+    (
+        "search",
+        r#"echo '{"q":"mug","filter":{"status":"active"},"limit":5}' | talonsearch search products --request -"#,
+    ),
+    ("backup", "talonsearch backup ./backups --keep 48"),
+    ("list-backups", "talonsearch list-backups ./backups"),
+    ("restore", "talonsearch restore products ./backups --force"),
+];
+
+/// The lines of `HELP` for one command: all but those of other commands, and of options that name
+/// only other commands in front of a colon.
+fn help_for(command: &str) -> Option<String> {
+    const INDENT: &str = "                             ";
+    let (_, example) = EXAMPLES.iter().find(|(name, _)| *name == command)?;
+    let is_command = |word: &str| EXAMPLES.iter().any(|(name, _)| *name == word);
+    // These two share the lines about buckets.
+    let pair = ["list-backups", "restore"];
+    let is_mine = |w: &str| w == command || (pair.contains(&w) && pair.contains(&command));
+
+    let mut out = String::new();
+    let (mut left, mut keep) = (INDENT, true);
+    for line in HELP.lines() {
+        let mut text = line;
+        if let Some(more) = line.strip_prefix(INDENT) {
+            text = more;
+        } else {
+            let first = line.trim_start().split(' ').next().unwrap_or("");
+            keep = !is_command(first) || is_mine(first);
+            left = "";
+            if let Some((name, about)) = line.split_at_checked(INDENT.len()) {
+                if name.starts_with("  ") && name.ends_with("  ") {
+                    (left, text) = (name, about);
+                }
+            }
+        }
+        // Such as `sync, import --replace: `.
+        if let Some((names, _)) = text.split_once(": ") {
+            let mut names = names.split(", ").map(|n| n.split(' ').next().unwrap_or(""));
+            if names.clone().all(is_command) {
+                keep = names.any(|n| n == command);
+            }
+        }
+        if keep {
+            out.extend([left, text, "\n"]);
+            left = INDENT;
+        }
+    }
+    out.extend(["\nEXAMPLE:\n  ", example, "\n"]);
+    Some(out)
+}
 
 #[derive(Default)]
 struct Args {
@@ -75,6 +138,7 @@ struct Args {
     config: Option<PathBuf>,
     url: Option<String>,
     limit: Option<usize>,
+    request: Option<String>,
     keep: Option<usize>,
     at: Option<String>,
     force: bool,
@@ -113,6 +177,7 @@ fn parse_args() -> io::Result<Args> {
                 out.limit =
                     Some(value()?.parse().map_err(|_| fail("--limit needs a whole number"))?);
             }
+            "--request" => out.request = Some(value()?),
             "--keep" => {
                 out.keep = Some(
                     value()?
@@ -136,13 +201,17 @@ fn parse_args() -> io::Result<Args> {
             other => return Err(fail(format!("unknown option {other}; see `talonsearch --help`"))),
         }
     }
-    if out.rebuild && out.words.first().is_none_or(|w| w != "sync") {
+    let not_for = |command| !out.words.first().is_some_and(|w| w == command || w == "help");
+    if out.rebuild && not_for("sync") {
         return Err(fail("--rebuild only works with `talonsearch sync`"));
+    }
+    if out.request.is_some() && not_for("search") {
+        return Err(fail("--request only works with `talonsearch search`"));
     }
     Ok(out)
 }
 
-fn print_json(v: &Value) {
+fn print_json(v: &impl Serialize) {
     let mut out = io::stdout().lock();
     let _ = serde_json::to_writer_pretty(&mut out, v);
     let _ = writeln!(out);
@@ -155,7 +224,8 @@ fn main() -> ExitCode {
         let rest = args.words.get(1..).unwrap_or(&[]);
         match args.words.first().map(String::as_str) {
             None | Some("help") => {
-                print!("{HELP}");
+                let part = rest.first().and_then(|command| help_for(command));
+                print!("{}", part.as_deref().unwrap_or(HELP));
                 Ok(())
             }
             Some("version") => {
@@ -371,10 +441,12 @@ fn cmd_sync(args: &Args, cfg: &Config, names: &[String]) -> io::Result<()> {
     }
     let mut out = Vec::with_capacity(list.len());
     for idx in list {
-        let src = idx
-            .source
-            .as_ref()
-            .ok_or_else(|| fail(format!("index `{}` has no `source` to sync from", idx.name)))?;
+        let src = idx.source.as_ref().ok_or_else(|| {
+            fail(format!(
+                "index `{0}` has no `source` to sync from; to make it match a file, run `talonsearch import {0} <file> --replace`",
+                idx.name
+            ))
+        })?;
         let db = Database::connect_info(&src.resolved_url()?)?;
         let r = if args.rebuild {
             rebuild(cfg, idx, args.allow_empty, |eng| {
@@ -400,9 +472,10 @@ fn rebuild(
     let _lock = cfg.lock(idx)?;
     cfg.recover(idx)?;
     let (had, old) = if dir.join("manifest.json").exists() {
-        let had = TalonEngine::open(&dir)?.sizes().documents;
+        let in_use = |e| config::in_use(&dir, e);
+        let had = TalonEngine::open(&dir).map_err(in_use)?.sizes().documents;
         // So that no server is writing to it while it is replaced.
-        (had, Some(talonsearch_core::freeze::lock_out_writers(&dir)?))
+        (had, Some(talonsearch_core::freeze::lock_out_writers(&dir).map_err(in_use)?))
     } else {
         (0, None)
     };
@@ -434,9 +507,21 @@ fn rebuild(
 }
 
 fn cmd_search(args: &Args, cfg: &Config, words: &[String]) -> io::Result<()> {
-    let [name, query] = words else {
-        return Err(fail("usage: talonsearch search <index> <query>"));
+    let (name, query) = match (words, &args.request) {
+        ([name, query], None) => (name, query.as_str()),
+        ([name], Some(_)) => (name, ""),
+        ([_, _], Some(_)) => {
+            return Err(fail("give the search as <query> or in --request, not both"));
+        }
+        _ => {
+            return Err(fail(
+                "usage: talonsearch search <index> <query>, or talonsearch search <index> --request <file>",
+            ))
+        }
     };
+    if args.limit.is_some() && args.request.is_some() {
+        return Err(fail("--limit does not go with --request; put `limit` in the request"));
+    }
     let idx = cfg.index(name)?;
     let dir = cfg.dir_of(idx);
     if !dir.join("manifest.json").exists() {
@@ -446,6 +531,21 @@ fn cmd_search(args: &Args, cfg: &Config, words: &[String]) -> io::Result<()> {
     }
     // A live reader works whether or not a server has the index open.
     let eng = TalonEngine::open_read_only_live(&dir)?;
+    let mapped = |inner| Mapped { mapper: Arc::clone(eng.mapper()), inner };
+    if let Some(file) = &args.request {
+        let mut body = Vec::new();
+        let read = if file == "-" {
+            io::stdin().read_to_end(&mut body)
+        } else {
+            fs::File::open(file).and_then(|mut f| f.read_to_end(&mut body))
+        };
+        read.map_err(|e| {
+            fail(format!("cannot read {file}: {e}; --request takes a file, or '-' for stdin"))
+        })?;
+        let request = talonsearchd::parse_http_search_body(&body, eng.mapper()).map_err(fail)?;
+        print_json(&mapped(eng.search(&request)));
+        return Ok(());
+    }
     let request = ParsedSearchRequest {
         query: eng.mapper().rewrite_query(query).into_owned(),
         limit: args.limit.unwrap_or(10),
@@ -455,8 +555,7 @@ fn cmd_search(args: &Args, cfg: &Config, words: &[String]) -> io::Result<()> {
     }
     .into_search_request();
     request.check_size().map_err(fail)?;
-    let inner = eng.search(&request);
-    let out = Mapped { mapper: Arc::clone(eng.mapper()), inner };
+    let out = mapped(eng.search(&request));
     print_json(&serde_json::to_value(&out).map_err(io::Error::other)?);
     Ok(())
 }
