@@ -7,6 +7,7 @@ Thanks for helping improve TalonSearch.
 - Rust toolchain (`rustc`, `cargo`, `rustfmt`, `clippy`)
 - Bun `>= 1.4.4` (formatting, TypeScript checks, tests, and package harness)
 - `shellcheck` and `shfmt` for the shell checks
+- Optional, for [Bun's zstd](#buns-zstd) on Linux x86-64: `git`, `clang++`, binutils and `rustup`
 - Optional, each skipped with a notice when missing: PHP with FFI and curl, Python 3, Go and Node.js for the client tests, and PostgreSQL 17 or later for the database tests
 
 ## Running all checks
@@ -44,6 +45,24 @@ bun run bench:full             # repeatable 200,000-document benchmark
   CARGO_PROFILE_RELEASE_DEBUG=line-tables-only CARGO_PROFILE_RELEASE_STRIP=none cargo build --release --workspace
   ```
   When inspecting `perf.data`, pass `perf report --stdio --no-children --no-inline -g none --sort dso,sym` to avoid inline-expansion stalls on large binaries. When load-testing `talonsearchd` with `oha`, pass `--latency-correction -q <rate>` to prevent coordinated omission.
+
+## Bun's zstd
+
+Stored documents are packed with the C zstd, or on Linux x86-64 with that of Bun, which is faster. Both read and write the same files. You need Bun's only to work on it or to measure speed.
+
+- `cargo build` and `cargo test` use C, and need nothing else.
+- `bun run build:native`, `bun run check` (for the client tests) and `scripts/install-local.sh` use Bun's if they can build it, and say what is missing if they cannot. The first build downloads its source and takes about a minute; after that it comes from `~/.cache/talonsearch/bun-zstd`.
+- `bun native/bun-zstd/build.ts` builds it, installs the Rust nightly it needs with `rustup`, and prints the folder of the library.
+- `TALONSEARCH_BUN_ZSTD` decides for all of them: that folder, or an empty value for C. With a folder that does not work, the build fails.
+
+The Rust tests with each:
+
+```sh
+cargo test --workspace --locked
+TALONSEARCH_BUN_ZSTD="$(bun native/bun-zstd/build.ts)" cargo test --workspace --locked
+```
+
+`"zstd"` in `talon_build_info()` (`TalonNativeIndex.buildInfo()` in TypeScript) and in `talonsearch_build_info` of `GET /metrics` says which one a build has. [native/bun-zstd/README.md](native/bun-zstd/README.md) tells how to update it.
 
 ## Pull requests
 

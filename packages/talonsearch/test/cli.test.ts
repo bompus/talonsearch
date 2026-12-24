@@ -386,13 +386,15 @@ describe("backup and restore", () => {
       bytes: files.reduce((s, [, f]) => s + f.size, 0),
     });
 
-    // Each packed again by another zstd, in one frame.
+    // Each packed again by another zstd, in one frame. A very small one can keep its size.
+    let others = 0;
     for (const [, f] of files.filter(([, f]) => f.packed !== undefined)) {
       const { file, raw } = read(f);
       const packed = Bun.zstdCompressSync(raw, { level: 1 });
-      expect(packed.length).not.toBe(f.packed);
+      others += Number(packed.length !== f.packed);
       fs.writeFileSync(file, packed);
     }
+    expect(others).toBeGreaterThan(5);
     const restored = run(dir, ["restore", "notes", "saved", "--force"]);
     expect([restored.code, restored.json?.documents]).toEqual([0, 120_000]);
     const count = storedFiles(dir).length;

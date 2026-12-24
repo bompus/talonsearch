@@ -74,6 +74,12 @@ jobs:
           esac
       - name: Benchmarks and README numbers are current
         run: bun bench/check-benchmarked.mjs
+      # The tests run on what the release ships.
+      - name: Build Bun's zstd
+        run: |
+          set -euo pipefail
+          dir=$(bun native/bun-zstd/build.ts)
+          echo "TALONSEARCH_BUN_ZSTD=$dir" >> "$GITHUB_ENV"
       - run: bun install --frozen-lockfile
       - run: cargo build --release --locked --workspace
       - run: bun run check
@@ -158,6 +164,18 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        with:
+          bun-version: 1.5.0
+      # Clang is on the runner's image. The script takes everything else at the commits, the nightly
+      # and the crate versions that native/bun-zstd names. A failure here stops the release.
+      - name: Build Bun's zstd
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        run: |
+          set -euo pipefail
+          dir=$(bun native/bun-zstd/build.ts)
+          echo "TALONSEARCH_BUN_ZSTD=$dir" >> "$GITHUB_ENV"
       - name: Build release binaries
         run: cargo build --release --locked --target ${{ matrix.target }} -p talonsearch-ffi -p talonsearch-sqlite -p talonsearchd -p talonsearch-pg-cdc -p talonsearch-mysql-cdc -p talonsearch-cli
       - name: Archive standalone binaries
@@ -167,10 +185,14 @@ jobs:
           bin_dir="target/${{ matrix.target }}/release"
           cp LICENSE "$bin_dir/LICENSE"
           cp crates/bun-malloc/LICENSE "$bin_dir/LICENSE-bun-malloc"
+          licenses=(LICENSE LICENSE-bun-malloc)
+          if [ -n "${TALONSEARCH_BUN_ZSTD:-}" ]; then
+            cp native/bun-zstd/LICENSE "$bin_dir/LICENSE-bun-zstd"
+            licenses+=(LICENSE-bun-zstd)
+          fi
           tar -czf "dist/release/talonsearch-${GITHUB_REF_NAME}-${{ matrix.os }}-${{ matrix.cpu }}.tar.gz" \
             -C "$bin_dir" \
-            LICENSE \
-            LICENSE-bun-malloc \
+            "${licenses[@]}" \
             "talonsearch${{ matrix.ext }}" \
             "talonsearchd${{ matrix.ext }}" \
             "talonsearch-pg-cdc${{ matrix.ext }}" \

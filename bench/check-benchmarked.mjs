@@ -1,7 +1,7 @@
 // Release & docs gate:
 // 1. Verifies README.md and docs/benchmarks.md match bench/results/*.json. (Generated charts and tables
 //    are checked by `bun bench/render-charts.ts --check`.)
-// 2. Unless `--docs` is passed, verifies crates/ and packages/ git tree hashes match bench/results/benchmarked.json.
+// 2. Unless `--docs` is passed, verifies that the git tree hashes of crates/, native/ and packages/ match bench/results/benchmarked.json.
 // Usage: bun bench/check-benchmarked.mjs [--docs | --record]
 import { execFileSync } from "node:child_process";
 import { readdirSync, readFileSync, writeFileSync } from "node:fs";
@@ -84,29 +84,37 @@ if (process.argv.includes("--docs")) {
 }
 
 const cratesTree = gitTree("crates");
+const nativeTree = gitTree("native");
 const packagesTree = gitTree("packages");
 
 if (process.argv.includes("--record")) {
   writeFileSync(
     benchFile,
     `${JSON.stringify(
-      { version, cratesTree, packagesTree, date: new Date().toISOString().slice(0, 10) },
+      {
+        version,
+        cratesTree,
+        nativeTree,
+        packagesTree,
+        date: new Date().toISOString().slice(0, 10),
+      },
       null,
       2,
     )}\n`,
   );
   console.log(
-    `recorded benchmark gate for v${version} (${cratesTree.slice(0, 8)} / ${packagesTree.slice(0, 8)})`,
+    `recorded benchmark gate for v${version} (${cratesTree.slice(0, 8)} / ${nativeTree.slice(0, 8)} / ${packagesTree.slice(0, 8)})`,
   );
 } else {
   const recorded = JSON.parse(readFileSync(benchFile, "utf8"));
   if (
     recorded.version !== version ||
     recorded.cratesTree !== cratesTree ||
+    recorded.nativeTree !== nativeTree ||
     recorded.packagesTree !== packagesTree
   ) {
     console.error(
-      `benchmarks recorded for v${recorded.version} (${recorded.cratesTree}/${recorded.packagesTree}); current is v${version} (${cratesTree}/${packagesTree}). Re-run benchmarks and --record.`,
+      `benchmarks recorded for v${recorded.version} (${recorded.cratesTree}/${recorded.nativeTree}/${recorded.packagesTree}); current is v${version} (${cratesTree}/${nativeTree}/${packagesTree}). Re-run benchmarks and --record.`,
     );
     process.exit(1);
   }

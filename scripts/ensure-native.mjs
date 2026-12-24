@@ -4,6 +4,8 @@
 //   bun scripts/ensure-native.mjs           # accept matching release or quick build; else build release
 //   bun scripts/ensure-native.mjs --quick   # build with [profile.quick] (fast edit-test loop; never benchmark)
 //   bun scripts/ensure-native.mjs --release # require a matching [profile.release] build
+// It uses Bun's zstd where that can be built. TALONSEARCH_BUN_ZSTD in the environment decides instead: empty for
+// the C zstd, or a folder that native/bun-zstd/build.ts printed.
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
@@ -18,6 +20,7 @@ import {
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { buildLibrary, builtLibrary } from "../native/bun-zstd/build.ts";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const wantQuick = process.argv.includes("--quick");
@@ -51,6 +54,8 @@ const mysqlCdcPath = path.join(releaseDir, mysqlCdcName);
 const cliPath = path.join(releaseDir, cliName);
 const stampFile = path.join(releaseDir, ".talonsearch-native.stamp");
 
+const sources = ["crates", "native", "Cargo.toml", "Cargo.lock"];
+
 /** @param {string[]} args */
 function git(args, rejectStderr = false) {
   const r = spawnSync("git", args, {
@@ -69,26 +74,17 @@ function cratesSourceStamp() {
   }
   const base = `${head.toString().trim()}:${tree.toString().trim()}`;
   const untracked = git(
-    [
-      "ls-files",
-      "--others",
-      "--exclude-standard",
-      "-z",
-      "--",
-      "crates",
-      "Cargo.toml",
-      "Cargo.lock",
-    ],
+    ["ls-files", "--others", "--exclude-standard", "-z", "--", ...sources],
     true,
   );
-  const status = git(["status", "--porcelain", "--", "crates", "Cargo.toml", "Cargo.lock"]);
+  const status = git(["status", "--porcelain", "--", ...sources]);
   if (untracked === null || status === null) {
     throw new Error("cannot inspect git status for crates/");
   }
   if (status.length === 0 && untracked.length === 0) {
     return base;
   }
-  const diff = git(["diff", "HEAD", "--binary", "--", "crates", "Cargo.toml", "Cargo.lock"]);
+  const diff = git(["diff", "HEAD", "--binary", "--", ...sources]);
   if (diff === null) {
     throw new Error("cannot read git diff for crates/");
   }
@@ -143,6 +139,9 @@ function findCargo() {
 }
 
 const wantStamp = cratesSourceStamp();
+const chosenZstd = process.env["TALONSEARCH_BUN_ZSTD"];
+/** @param {string | undefined} dir */
+const zstdStamp = (dir) => (dir ? path.basename(dir) : "c");
 const haveBins =
   existsSync(libPath) &&
   existsSync(sqliteLibPath) &&
@@ -154,12 +153,15 @@ const haveBins =
 if (haveBins && wantStamp !== null) {
   let haveStamp = "";
   let haveProfile = "";
+  let haveZstd = "";
   if (existsSync(stampFile)) {
     const parts = readFileSync(stampFile, "utf8").trim().split(/\s+/);
     haveStamp = parts[0] ?? "";
     haveProfile = parts[1] ?? "";
+    haveZstd = parts[2] ?? "";
   }
-  if (haveStamp === wantStamp) {
+  // Binaries with the C zstd stay in use until Bun's library is there.
+  if (haveStamp === wantStamp && haveZstd === zstdStamp(chosenZstd ?? builtLibrary())) {
     if (wantQuick && haveProfile === "quick") {
       process.exit(0);
     }
@@ -212,7 +214,9 @@ const cargoArgs = wantQuick
 console.log(
   `[ensure-native] building talonsearch-ffi + talonsearch-sqlite + talonsearchd + talonsearch-pg-cdc + talonsearch-mysql-cdc + talonsearch (${profile})...`,
 );
-const build = spawnSync(cargo, cargoArgs, { cwd: root, stdio: "inherit" });
+const zstd = chosenZstd ?? (await buildLibrary(true)) ?? "";
+const env = { ...process.env, TALONSEARCH_BUN_ZSTD: zstd };
+const build = spawnSync(cargo, cargoArgs, { cwd: root, env, stdio: "inherit" });
 if (build.status !== 0) {
   process.exit(build.status ?? 1);
 }
@@ -229,5 +233,5 @@ if (wantQuick) {
 }
 
 if (wantStamp !== null) {
-  writeFileSync(stampFile, `${wantStamp} ${profile}\n`);
+  writeFileSync(stampFile, `${wantStamp} ${profile} ${zstdStamp(zstd)}\n`);
 }

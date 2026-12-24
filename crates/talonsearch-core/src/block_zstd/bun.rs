@@ -185,7 +185,8 @@ impl Drop for Tables {
 ///   `REACH_MAX / 2`, mod.rs, line 120. Neither heaps nor mappings of their own are always that close.
 ///
 /// So both are slots of one region, which is a mapping. Where a condition does not hold, blocks are
-/// only read more slowly. Once Bun has neither, a `Vec<u8>` will do for both, as in c.rs.
+/// only read more slowly. Once Bun has neither, a `Vec<u8>` will do for both, as in c.rs. Reported as
+/// <https://github.com/oven-sh/bun/issues/51762>.
 static SLOTS: LazyLock<Mutex<Vec<&'static mut [u8; SLOT]>>> = LazyLock::new(|| {
     let Ok(region) = MmapOptions::new().len(REGION).no_reserve_swap().map_anon() else {
         return Mutex::default();

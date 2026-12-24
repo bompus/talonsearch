@@ -66,6 +66,13 @@ if (what === "npm") {
     const dir = folder(name);
     take(`npm-${platform}`, library, dir);
     fs.copyFileSync(path.join(root, "LICENSE"), path.join(dir, "LICENSE"));
+    const files = [library, "LICENSE", "README.md"];
+    // The one library that publish.yml builds with Bun's zstd.
+    if (platform === "linux-x64") {
+      const notices = "LICENSE-bun-zstd";
+      fs.copyFileSync(path.join(root, "native/bun-zstd/LICENSE"), path.join(dir, notices));
+      files.push(notices);
+    }
     const manifest = {
       name,
       version: pkg.version,
@@ -74,7 +81,7 @@ if (what === "npm") {
       repository: pkg.repository,
       os: [os],
       cpu: [cpu],
-      files: [library, "LICENSE", "README.md"],
+      files,
     };
     fs.writeFileSync(path.join(dir, "package.json"), `${JSON.stringify(manifest, null, 2)}\n`);
     fs.writeFileSync(

@@ -29,6 +29,9 @@ for arg in "$@"; do
       cat <<'EOF'
 Usage: scripts/install-local.sh [--check]
 
+TALONSEARCH_BUN_ZSTD: the folder that native/bun-zstd/build.ts printed, or empty for the C zstd.
+Unset, Bun's zstd is built and used where that is possible.
+
 Builds release talonsearch, talonsearchd, talonsearch-pg-cdc, talonsearch-mysql-cdc,
 libtalonsearch_ffi, and the TypeScript SDK, stages them into:
   ${TALONSEARCH_PREFIX:-$HOME/.local}/share/talonsearch/releases/<git_sha>/
@@ -193,6 +196,12 @@ JOBS="$((VCPUS / 2))"
 if [[ "$JOBS" -lt 1 ]]; then
   JOBS=1
 fi
+
+# Bun's zstd where it can be built, unless the caller chose a library, or C with an empty value.
+if [[ -z "${TALONSEARCH_BUN_ZSTD+set}" ]] && command -v bun >/dev/null 2>&1; then
+  TALONSEARCH_BUN_ZSTD="$(bun native/bun-zstd/build.ts --if-possible)"
+fi
+export TALONSEARCH_BUN_ZSTD="${TALONSEARCH_BUN_ZSTD:-}"
 
 if command -v nice >/dev/null 2>&1; then
   TALONSEARCH_GIT_SHA="$GIT_SHA" nice -n 10 "$CARGO_BIN" build --release --workspace --locked -j "$JOBS"
