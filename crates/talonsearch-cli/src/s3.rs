@@ -179,25 +179,25 @@ impl Bucket {
     }
 
     /// Gives `sink` the bytes of an object from `have` on, and adds them to `have`. After a broken
-    /// connection it goes on from there. Stops soon after `size` bytes, or where the object ends. The
+    /// connection it goes on from there. Stops soon after `max` bytes, or where the object ends. The
     /// inner error is the one of `sink`. `NotSeekable` means that only the whole object can be had.
     /// An error of `go_on` ends it between two reads, and before or during a pause.
     pub(crate) fn fetch(
         &self,
         key: &str,
-        size: u64,
+        max: u64,
         have: &mut u64,
         go_on: &dyn Fn() -> io::Result<()>,
         sink: &mut dyn FnMut(&[u8]) -> io::Result<()>,
     ) -> io::Result<io::Result<()>> {
-        self.retry(go_on, || self.fetch_once(key, size, have, go_on, sink))
+        self.retry(go_on, || self.fetch_once(key, max, have, go_on, sink))
             .map_err(|e| self.cannot_read(key, &e))
     }
 
     fn fetch_once(
         &self,
         key: &str,
-        size: u64,
+        max: u64,
         have: &mut u64,
         go_on: &dyn Fn() -> io::Result<()>,
         sink: &mut dyn FnMut(&[u8]) -> io::Result<()>,
@@ -210,19 +210,17 @@ impl Bucket {
         if answer.status() == 200 {
             // The whole object, also when a part was asked for.
             skip = *have;
-        } else if answer.header("content-range")
-            != Some(&*format!("bytes {have}-{}/{size}", size.saturating_sub(1)))
-        {
+        } else if !answer.header("content-range").is_some_and(|range| is_rest(range, *have)) {
             let text = "the service sent another part of the file than was asked for";
             return Err(io::Error::new(ErrorKind::NotSeekable, text));
         }
         let mut buf = vec![0; 64 << 10];
-        while *have <= size {
+        while *have <= max {
             go_on()?;
             let n = match answer.read(&mut buf) {
                 Err(e) if e.kind() == ErrorKind::Interrupted => continue,
                 // Only the end of the answer is missing, not of the object.
-                Err(_) if *have == size => break,
+                Err(_) if *have == max => break,
                 n => n?,
             };
             if n == 0 {
@@ -449,6 +447,14 @@ impl Keys {
 fn pauses() -> [Duration; 4] {
     [1, 2, 4, 8]
         .map(|secs| Duration::from_millis(secs * (750 + RandomState::new().hash_one(secs) % 501)))
+}
+
+/// Whether a `Content-Range` goes from `have` to the end of the object.
+fn is_rest(range: &str, have: u64) -> bool {
+    let rest = range.strip_prefix(&format!("bytes {have}-")).and_then(|r| r.split_once('/'));
+    rest.is_some_and(|(last, size)| {
+        size.parse::<u64>().is_ok_and(|size| last == size.saturating_sub(1).to_string())
+    })
 }
 
 fn hmac_sha256(key: &[u8], text: &str) -> Vec<u8> {

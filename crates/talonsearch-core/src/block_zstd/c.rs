@@ -27,6 +27,13 @@ impl<'a> Packer<'a> {
         Self { context, dict }
     }
 
+    /// For parts of a file. Higher levels take much longer than copying it.
+    pub(crate) fn for_frames() -> Self {
+        let mut context = CCtx::create();
+        let _ = context.set_parameter(CParameter::CompressionLevel(3));
+        Self { context, dict: None }
+    }
+
     /// Replaces what is in `out`, which has room for `compress_bound(raw.len())`.
     pub(crate) fn pack(&mut self, raw: &[u8], out: &mut Vec<u8>) -> bool {
         match self.dict {

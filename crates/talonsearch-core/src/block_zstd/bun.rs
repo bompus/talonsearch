@@ -98,7 +98,15 @@ pub(crate) struct Packer<'a>(Option<Handle>, PhantomData<&'a PackDict>);
 impl<'a> Packer<'a> {
     pub(crate) fn new(dict: Option<&'a PackDict>) -> Self {
         // With a dictionary, the level fits the tables to it.
-        let (dict, window_log) = dict.map_or((&[][..], TABLE_LOG as i32), |dict| (&dict.0, 0));
+        dict.map_or_else(|| Self::with(&[], TABLE_LOG as i32), |dict| Self::with(&dict.0, 0))
+    }
+
+    /// For parts of a file, which are much larger than blocks.
+    pub(crate) fn for_frames() -> Self {
+        Self::with(&[], 0)
+    }
+
+    fn with(dict: &[u8], window_log: i32) -> Self {
         // SAFETY: the pointer and the length are those of a slice, which is copied.
         let packer =
             unsafe { talon_bunzstd_packer_new(LEVEL, window_log, dict.as_ptr(), dict.len()) };
@@ -115,6 +123,9 @@ impl<'a> Packer<'a> {
         })
     }
 }
+
+// SAFETY: it belongs to no thread, and packing needs it alone.
+unsafe impl Send for Packer<'_> {}
 
 impl Drop for Packer<'_> {
     fn drop(&mut self) {

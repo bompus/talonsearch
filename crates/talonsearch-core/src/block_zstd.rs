@@ -1,4 +1,5 @@
-//! The zstd that packs stored blocks: Bun's where the build was given its library (build.rs), else C.
+//! The zstd that packs stored blocks and backups: Bun's where the build was given its library
+//! (build.rs), else C.
 //! Each reads what the other wrote.
 
 #[cfg(any(test, not(bun_zstd)))]
@@ -6,6 +7,8 @@ mod c;
 
 #[cfg(bun_zstd)]
 mod bun;
+
+pub(crate) mod frames;
 
 #[cfg(bun_zstd)]
 pub(crate) use bun::{unpack, Buffer, PackDict, Packer, UnpackDict};
@@ -23,6 +26,7 @@ const TABLE_LOG: u32 = 14;
 /// With `TALONSEARCH_BUN_ZSTD` set, these compare the two. Otherwise they test C alone.
 #[cfg(test)]
 mod tests {
+    use std::io::{self, Read as _};
     use zstd::zstd_safe::compress_bound;
 
     /// Many blocks with one dictionary, each into this much room.
@@ -32,6 +36,7 @@ mod tests {
         name: &'static str,
         pack: fn(Option<&[u8]>, &[u8]) -> Vec<u8>,
         unpack: Unpack,
+        pack_frame: fn(&[u8]) -> Vec<u8>,
     }
 
     macro_rules! codec {
@@ -55,6 +60,11 @@ mod tests {
                         is_whole.then(|| out.to_vec())
                     };
                     blocks.iter().map(unpack).collect()
+                },
+                pack_frame: |raw| {
+                    let mut out = Vec::with_capacity(compress_bound(raw.len()));
+                    assert!(super::$name::Packer::for_frames().pack(raw, &mut out));
+                    out
                 },
             }
         };
@@ -104,6 +114,36 @@ mod tests {
                     assert_eq!(too_small, [None], "{names:?}");
                 }
             }
+        }
+    }
+
+    fn unpack_frames(packed: &[u8]) -> io::Result<Vec<u8>> {
+        let mut raw = Vec::new();
+        super::frames::unpack_frames(packed)?.read_to_end(&mut raw).map(|_| raw)
+    }
+
+    #[test]
+    fn a_file_is_packed_in_frames_that_any_zstd_reads() {
+        const FRAME: usize = 4 << 20;
+        let raw = text(2 * FRAME / 6, &mut numbers());
+        let mut packer = super::frames::FramePacker::new(2);
+        for len in [0, 1, FRAME - 1, FRAME, FRAME + 1, 2 * FRAME, raw.len()] {
+            let (mut packed, mut read) = (Vec::new(), Vec::new());
+            let raw = &raw[..len];
+            packer.pack(&mut &*raw, &mut packed, &mut |part| read.extend_from_slice(part)).unwrap();
+            assert!(read == raw && packed.len() <= len / 2 + 20, "{len}");
+            let (mut rest, mut frames) = (&packed[..], 0);
+            while !rest.is_empty() {
+                rest = &rest[zstd::zstd_safe::find_frame_compressed_size(rest).unwrap()..];
+                frames += 1;
+            }
+            assert_eq!(frames, len.div_ceil(FRAME));
+            assert!(len == 0 || unpack_frames(&packed).unwrap() == raw, "{len}");
+        }
+        for codec in CODECS {
+            let mut packed = (codec.pack_frame)(&raw[..FRAME]);
+            packed.extend((CODECS[0].pack_frame)(&raw[FRAME..]));
+            assert!(unpack_frames(&packed).unwrap() == raw, "{}", codec.name);
         }
     }
 

@@ -1,9 +1,11 @@
 //! `talonsearch backup`, `list-backups` and `restore`.
 //!
-//! A store holds each file once, under the SHA-256 of its content, and one list per backup:
+//! A store holds each file once, under the SHA-256 of its content, and one list per backup. A file that
+//! zstd makes a tenth smaller or more is stored packed, still under the hash of its content:
 //!
 //! ```text
 //! files/3f/3f9a...                              a file of an index
+//! files/c0/c07b....zst                          one that is packed
 //! indexes/products/2026-12-22T17-00-00Z.json    a backup: the names, sizes and hashes of its files
 //! talonsearch-backups                           makes the directory ours; locked while it is used
 //! new                                           what a backup is writing
@@ -25,16 +27,18 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use talonsearch_core::freeze::{create_private_dir, freeze, inspect, lock_out_writers, Frozen};
-use talonsearch_core::{is_file_of_index, sync_dir};
+use talonsearch_core::{is_file_of_index, sync_dir, unpack_frames, FramePacker};
 
 const FORMAT: u32 = 1;
 /// The file that says a directory is a store.
 const MARK: &str = "talonsearch-backups";
+/// At the end of the name of a packed file.
+const PACKED: &str = ".zst";
 /// A stored file is read again when the last time was longer ago than this. That time is the
 /// modification time of the file.
 const CHECK_EVERY: Duration = Duration::from_hours(24);
-/// How many files are fetched from a bucket at once.
-const CONNECTIONS: usize = 4;
+/// How many files are restored at once.
+const AT_ONCE: usize = 4;
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -59,16 +63,37 @@ pub(crate) struct Backup {
     files: BTreeMap<String, StoredFile>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct StoredFile {
     size: u64,
     sha256: String,
+    /// Its size in the store, if it is packed. It can be another one by now: a later backup that finds
+    /// the file damaged stores it again, perhaps with another zstd.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    packed: Option<u64>,
+}
+
+impl StoredFile {
+    fn name(&self) -> String {
+        format!("{}{}", self.sha256, if self.packed.is_some() { PACKED } else { "" })
+    }
+
+    fn key(&self) -> String {
+        format!("files/{}/{}", &self.sha256[..2], self.name())
+    }
+
+    fn stored(&self) -> u64 {
+        self.packed.unwrap_or(self.size)
+    }
 }
 
 impl Backup {
-    pub(crate) fn bytes(&self) -> u64 {
-        self.files.values().fold(0, |sum, f| sum.saturating_add(f.size))
+    /// The size of the index, and what its files take in the store, where other backups may share them.
+    pub(crate) fn bytes(&self) -> (u64, u64) {
+        self.files.values().fold((0, 0), |(size, stored), f| {
+            (u64::saturating_add(size, f.size), u64::saturating_add(stored, f.stored()))
+        })
     }
 
     fn sha256(&self) -> io::Result<String> {
@@ -94,10 +119,6 @@ fn path_of(root: &Path, key: &str) -> PathBuf {
     let mut path = root.to_path_buf();
     path.extend(Path::new(key));
     path
-}
-
-fn file_key(sha256: &str) -> String {
-    format!("files/{}/{sha256}", &sha256[..2])
 }
 
 fn lists_key(index: &str) -> String {
@@ -187,18 +208,47 @@ impl Store {
         }
     }
 
-    /// Writes a new file that `keep` can give its name, and returns its hash.
-    fn write_new(&self, from: &mut dyn Read) -> io::Result<String> {
-        let root = self.dir()?;
-        let new = root.join("new");
+    /// Creates the file that `keep` gives its name.
+    fn create_new(&self) -> io::Result<File> {
+        let new = self.dir()?.join("new");
         match fs::remove_file(&new) {
             Err(e) if e.kind() != ErrorKind::NotFound => return Err(e),
             _ => {}
         }
-        let mut to = private().create_new(true).open(&new)?;
-        let hash = copy_hashed(from, &mut to)?;
+        private().create_new(true).open(new)
+    }
+
+    /// Writes a new file that `keep` can give its name. `like` is the one of the last backup.
+    fn write_new(
+        &self,
+        from: &mut File,
+        packer: &mut FramePacker,
+        like: Option<&StoredFile>,
+    ) -> io::Result<StoredFile> {
+        let mut to = self.create_new()?;
+        let (mut hash, mut size) = (Context::new(&SHA256), 0);
+        packer.pack(from, &mut to, &mut |part| {
+            hash.update(part);
+            size += part.len() as u64;
+        })?;
+        let sha256 = hex(hash.finish().as_ref());
+        let mut packed = Some(to.stream_position()?).filter(|p| size > 0 && p * 10 <= size * 9);
+        if let Some(like) = like.filter(|f| f.sha256 == sha256) {
+            // It is damaged or gone, and earlier backups look for it in this form.
+            packed = like.packed.and(Some(to.stream_position()?));
+        }
+        if packed.is_none() {
+            from.rewind()?;
+            to.set_len(0)?;
+            to.rewind()?;
+            if copy_hashed(from, &mut to)? != sha256 {
+                return Err(fail(
+                    "a file was not the same when read again: the disk may be failing",
+                ));
+            }
+        }
         to.sync_all()?;
-        Ok(hash)
+        Ok(StoredFile { size, sha256, packed })
     }
 
     /// Gives the new file its key. A power loss can undo that until its directory is synced.
@@ -221,33 +271,45 @@ impl Store {
         dirs.insert(files);
         dirs.insert(root.to_path_buf());
         dirs.iter().try_for_each(|d| sync_dir(d))?;
-        self.write_new(&mut serde_json::to_vec(list).map_err(io::Error::other)?.as_slice())?;
+        let mut new = self.create_new()?;
+        new.write_all(&serde_json::to_vec(list).map_err(io::Error::other)?)?;
+        new.sync_all()?;
         self.keep(&list_key(&backup.index, &backup.at))?;
         sync_dir(&path_of(root, &lists_key(&backup.index)))?;
         sync_dir(&root.join("indexes"))?;
         sync_dir(root)
     }
 
-    /// Whether the store has the file, whole. Reads it when that has not been done for a while.
-    fn has(&self, sha256: &str, size: u64) -> io::Result<bool> {
-        let root = self.dir()?;
-        let path = path_of(root, &file_key(sha256));
-        let Ok(m) = fs::metadata(&path) else {
-            return Ok(false);
-        };
-        if m.len() != size {
-            return Ok(false);
+    /// The file as the store has it, if it is there and whole. Reads it when that has not been done for
+    /// a while, or when it is packed and `like`, the one of the last backup, had another size.
+    fn find(
+        &self,
+        sha256: &str,
+        size: u64,
+        like: Option<&StoredFile>,
+    ) -> io::Result<Option<StoredFile>> {
+        for is_packed in [true, false] {
+            let mut file =
+                StoredFile { size, sha256: sha256.to_owned(), packed: is_packed.then_some(0) };
+            let path = path_of(self.dir()?, &file.key());
+            let Ok(m) = fs::metadata(&path) else {
+                continue;
+            };
+            file.packed = is_packed.then_some(m.len());
+            let is_known = if is_packed { like == Some(&file) } else { m.len() == size };
+            if is_known && m.modified()?.elapsed().is_ok_and(|age| age < CHECK_EVERY) {
+                return Ok(Some(file));
+            }
+            if unpack(File::open(&path)?, &file, &mut io::sink())? {
+                // If this does not work, it is read again the next time.
+                let _ = File::options()
+                    .write(true)
+                    .open(&path)
+                    .and_then(|f| f.set_modified(SystemTime::now()));
+                return Ok(Some(file));
+            }
         }
-        if m.modified()?.elapsed().is_ok_and(|age| age < CHECK_EVERY) {
-            return Ok(true);
-        }
-        if copy_hashed(&mut File::open(&path)?, &mut io::sink())? != sha256 {
-            return Ok(false);
-        }
-        // If this does not work, it is read again the next time.
-        let _ =
-            File::options().write(true).open(&path).and_then(|f| f.set_modified(SystemTime::now()));
-        Ok(true)
+        Ok(None)
     }
 
     /// When the backups of `index` were taken, oldest first.
@@ -375,7 +437,7 @@ impl Store {
             }
         }
         let used: HashSet<_> =
-            kept.into_iter().flat_map(|b| b.files.into_values()).map(|f| f.sha256).collect();
+            kept.into_iter().flat_map(|b| b.files.into_values()).map(|f| f.name()).collect();
         for b in &old {
             fs::remove_file(path_of(root, &list_key(index, &b.at)))?;
         }
@@ -384,7 +446,8 @@ impl Store {
         let files = root.join("files");
         for start in names_in(&files)? {
             for name in names_in(&files.join(&start))? {
-                if is_hash(&name) && name.starts_with(&start) && !used.contains(&name) {
+                let is_ours = is_hash(name.strip_suffix(PACKED).unwrap_or(&name));
+                if is_ours && name.starts_with(&start) && !used.contains(&name) {
                     fs::remove_file(files.join(&start).join(name))?;
                 }
             }
@@ -421,6 +484,22 @@ fn copy_hashed(from: &mut dyn Read, to: &mut dyn Write) -> io::Result<String> {
     let mut hash = Context::new(&SHA256);
     read_hashed(&mut hash, from, &mut |part| to.write_all(part))?;
     Ok(hex(hash.finish().as_ref()))
+}
+
+/// Writes what is in a stored file to `to`, but no more than its size. Returns whether it is whole.
+fn unpack(from: File, file: &StoredFile, to: &mut dyn Write) -> io::Result<bool> {
+    let mut from: Box<dyn Read> =
+        if file.packed.is_some() { Box::new(unpack_frames(from)?) } else { Box::new(from) };
+    let mut read = || -> io::Result<bool> {
+        let mut part = from.by_ref().take(file.size);
+        let is_right = copy_hashed(&mut part, to)? == file.sha256 && part.limit() == 0;
+        Ok(is_right && from.read(&mut [0])? == 0)
+    };
+    match read() {
+        // Of zstd, not of the system.
+        Err(e) if e.raw_os_error().is_none() => Ok(false),
+        done => done,
+    }
 }
 
 /// Reads up to the end, and gives each part to the hash and to `found`.
@@ -632,6 +711,9 @@ fn copy_to_store(
     let (mut files, mut seen, mut stored) = (BTreeMap::new(), BTreeMap::new(), 0);
     // Only tells which files the store may have already.
     let last = store.times(&idx.name)?.pop().and_then(|at| store.read(&idx.name, &at).ok());
+    // The other cores are for searches. This thread reads and hashes meanwhile.
+    let cores = std::thread::available_parallelism().map_or(1, usize::from);
+    let mut packer = FramePacker::new((cores / 4).clamp(1, 4));
     for file in &frozen.files {
         let path = frozen_dir.join(file);
         let name = file.to_string_lossy().replace('\\', "/");
@@ -642,40 +724,40 @@ fn copy_to_store(
             .get(&name)
             .filter(|(s, h)| Some(s) == seen_as.as_ref() && is_hash(h))
             .map(|(_, h)| h.clone());
-        let sha256 = match before {
-            Some(hash) if store.has(&hash, size)? => hash,
-            before => {
-                // One like it is there, so hash it first: a copy of a file that the store has would
-                // need space for nothing.
-                let like = last.as_ref().and_then(|b| b.files.get(&name));
-                let hashed = if like.is_some_and(|f| f.size == size) {
-                    let hash = copy_hashed(&mut File::open(&path)?, &mut io::sink())?;
-                    store.has(&hash, size)?.then_some(hash)
-                } else {
-                    None
-                };
-                let is_new = hashed.is_none();
-                let hash = match hashed {
-                    Some(hash) => hash,
-                    None => store.write_new(&mut File::open(&path)?)?,
-                };
-                if before.is_some_and(|b| b != hash) {
-                    return Err(fail(format!(
-                        "{} is not what the last backup read, and nothing has written to it: the disk may be failing",
-                        dir.join(file).display()
-                    )));
-                }
-                if is_new && !store.has(&hash, size)? {
-                    store.keep(&file_key(&hash))?;
-                    stored += size;
-                }
-                hash
-            }
+        let like = last.as_ref().and_then(|b| b.files.get(&name));
+        let mut found = match &before {
+            Some(hash) => store.find(hash, size, like)?,
+            None => None,
         };
-        if let Some(s) = seen_as {
-            seen.insert(name.clone(), (s, sha256.clone()));
+        // One like it is there, so hash it first: a copy of a file that the store has would need space
+        // for nothing.
+        if found.is_none() && like.is_some_and(|f| f.size == size) {
+            let hash = copy_hashed(&mut File::open(&path)?, &mut io::sink())?;
+            found = store.find(&hash, size, like)?;
         }
-        files.insert(name, StoredFile { size, sha256 });
+        let is_new = found.is_none();
+        let mut stored_file = match found {
+            Some(file) => file,
+            None => store.write_new(&mut File::open(&path)?, &mut packer, like)?,
+        };
+        if before.is_some_and(|b| b != stored_file.sha256) {
+            return Err(fail(format!(
+                "{} is not what the last backup read, and nothing has written to it: the disk may be failing",
+                dir.join(file).display()
+            )));
+        }
+        if is_new {
+            if let Some(same) = store.find(&stored_file.sha256, size, like)? {
+                stored_file = same;
+            } else {
+                store.keep(&stored_file.key())?;
+                stored += stored_file.stored();
+            }
+        }
+        if let Some(s) = seen_as {
+            seen.insert(name.clone(), (s, stored_file.sha256.clone()));
+        }
+        files.insert(name, stored_file);
     }
     let backup = Backup {
         index: idx.name.clone(),
@@ -831,18 +913,27 @@ fn keep_only(next: &Path, backup: &Backup) -> io::Result<()> {
     Ok(())
 }
 
-/// Fetches the files of a backup, several at once. Stops all when one fails.
-fn fetch_all(next: &Path, bucket: &Bucket, backup: &Backup) -> io::Result<()> {
+/// Puts the files of a backup in `next`, several at once. Stops all when one fails.
+fn fetch_all(next: &Path, store: &Store, backup: &Backup) -> io::Result<()> {
     let files = Mutex::new(backup.files.iter());
     let failed = OnceLock::new();
     std::thread::scope(|s| {
-        for _ in 0..CONNECTIONS {
-            let (bucket, files, failed) = (bucket.another(), &files, &failed);
+        for _ in 0..AT_ONCE {
+            let (files, failed) = (&files, &failed);
+            let place = match &store.place {
+                Place::Dir(root) => Place::Dir(root.clone()),
+                Place::Bucket(bucket) => Place::Bucket(Box::new(bucket.another())),
+            };
             s.spawn(move || {
                 while failed.get().is_none() {
                     let file = files.lock().unwrap_or_else(PoisonError::into_inner).next();
                     let Some((name, file)) = file else { break };
-                    if let Err(e) = fetch(&next.join(name), name, file, &bucket, failed) {
+                    let to = next.join(name);
+                    let done = match &place {
+                        Place::Dir(root) => copy(&to, name, file, root),
+                        Place::Bucket(bucket) => fetch(&to, name, file, bucket, failed),
+                    };
+                    if let Err(e) = done {
                         // Only the first counts: the others stop because of it.
                         let _ = failed.set(e);
                     }
@@ -853,7 +944,17 @@ fn fetch_all(next: &Path, bucket: &Bucket, backup: &Backup) -> io::Result<()> {
     failed.into_inner().map_or(Ok(()), Err)
 }
 
-/// Fetches what `to` does not have yet of a file.
+fn copy(to: &Path, name: &str, file: &StoredFile, root: &Path) -> io::Result<()> {
+    let from = File::open(path_of(root, &file.key()))
+        .map_err(|e| fail(format!("the backup lacks {name}: {e}")))?;
+    let mut out = File::create_new(to)?;
+    if !unpack(from, file, &mut out)? {
+        return Err(fail(format!("{name} is damaged in the backup")));
+    }
+    out.sync_all()
+}
+
+/// Fetches what `to` does not have yet of a file. A packed one is unpacked when all of it is there.
 fn fetch(
     to: &Path,
     name: &str,
@@ -861,7 +962,8 @@ fn fetch(
     bucket: &Bucket,
     failed: &OnceLock<io::Error>,
 ) -> io::Result<()> {
-    let mut out = File::options().read(true).write(true).create(true).truncate(false).open(to)?;
+    let new_at = |to| File::options().read(true).write(true).create(true).truncate(false).open(to);
+    let mut out = new_at(to)?;
     let go_on = || match failed.get() {
         Some(_) => Err(io::Error::other("another file could not be fetched")),
         None => Ok(()),
@@ -876,21 +978,33 @@ fn fetch(
         let mut hash = Context::new(&SHA256);
         read_hashed(&mut hash, &mut out, &mut |_| go_on())?;
         let mut have = out.stream_position()?;
-        if have < file.size {
-            let key = file_key(&file.sha256);
-            let done = bucket.fetch(&key, file.size, &mut have, &go_on, &mut |part| {
+        // Also a packed one that was unpacked before.
+        if have == file.size && hex(hash.clone().finish().as_ref()) == file.sha256 {
+            return out.sync_all();
+        }
+        if have < file.stored() {
+            // A packed file is smaller than it was, even if not of the size in the list.
+            let done = bucket.fetch(&file.key(), file.size, &mut have, &go_on, &mut |part| {
                 hash.update(part);
                 out.write_all(part)
             });
             match done {
-                Err(e) if e.kind() == ErrorKind::NotSeekable && !from_start => continue,
+                Err(e) if e.kind() == ErrorKind::NotSeekable && !from_start => {}
                 Err(e) if e.kind() == GONE => {
                     return Err(fail(format!("the backup lacks {name}: {e}")));
                 }
                 done => done??,
             }
         }
-        if have == file.size && hex(hash.finish().as_ref()) == file.sha256 {
+        let is_whole = if file.packed.is_some() {
+            out.rewind()?;
+            fs::remove_file(to)?;
+            let packed = std::mem::replace(&mut out, new_at(to)?);
+            unpack(packed, file, &mut out)?
+        } else {
+            have == file.size && hex(hash.finish().as_ref()) == file.sha256
+        };
+        if is_whole {
             return out.sync_all();
         }
     }
@@ -915,22 +1029,7 @@ fn fill(next: &Path, store: &Store, backup: &Backup, idx: &IndexConfig) -> io::R
             dirs.insert(parent.to_path_buf());
         }
     }
-    match &store.place {
-        Place::Bucket(bucket) => fetch_all(next, bucket, backup)?,
-        Place::Dir(root) => {
-            for (name, file) in &backup.files {
-                let mut from = File::open(path_of(root, &file_key(&file.sha256)))
-                    .map_err(|e| fail(format!("the backup lacks {name}: {e}")))?;
-                let mut out = File::create_new(next.join(name))?;
-                if copy_hashed(&mut from, &mut out)? != file.sha256
-                    || out.metadata()?.len() != file.size
-                {
-                    return Err(fail(format!("{name} is damaged in the backup")));
-                }
-                out.sync_all()?;
-            }
-        }
-    }
+    fetch_all(next, store, backup)?;
     let found = inspect(next)?;
     // Which `inspect` made.
     File::options().write(true).open(next.join("state.shm"))?.sync_all()?;
@@ -953,6 +1052,50 @@ fn fill(next: &Path, store: &Store, backup: &Backup, idx: &IndexConfig) -> io::R
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_stored_file_is_whole_or_refused() {
+        let path = std::env::temp_dir().join(format!("talon_unpack_{}", std::process::id()));
+        let raw: Vec<u8> = (0..60_000u32).flat_map(|i| (i % 977 * 7).to_le_bytes()).collect();
+        let sha256 = copy_hashed(&mut raw.as_slice(), &mut io::sink()).unwrap();
+        let mut packed = Vec::new();
+        FramePacker::new(1).pack(&mut raw.as_slice(), &mut packed, &mut |_| ()).unwrap();
+        for (stored, is_packed) in [(&packed, true), (&raw, false)] {
+            let file = |size| StoredFile {
+                size,
+                sha256: sha256.clone(),
+                packed: is_packed.then_some(stored.len() as u64),
+            };
+            let size = raw.len() as u64;
+            let read = |bytes: &[u8], size| {
+                fs::write(&path, bytes).unwrap();
+                let mut out = Vec::new();
+                let is_whole = unpack(File::open(&path).unwrap(), &file(size), &mut out).unwrap();
+                assert!(out.len() as u64 <= size);
+                assert!(!is_whole || out == raw);
+                is_whole
+            };
+            assert!(read(stored, size));
+            // A list that lies.
+            for wrong in [0, 1, size - 1, size + 1, u64::MAX] {
+                assert!(!read(stored, wrong), "{wrong}");
+            }
+            for len in (0..stored.len()).step_by(stored.len() / 100).chain([stored.len() - 1]) {
+                assert!(!read(&stored[..len], size), "{len}");
+            }
+            for more in [&[0][..], &[7; 3], &[0; 4], &[1; 99], &stored[..5], stored] {
+                assert!(!read(&[stored, more].concat(), size), "{more:?}");
+            }
+            let changed = (0..stored.len()).step_by(stored.len() / 300).filter(|&at| {
+                let mut bytes = stored.clone();
+                bytes[at] ^= 1 << (at % 8);
+                read(&bytes, size)
+            });
+            // A bit that zstd does not look at changes nothing in the file.
+            assert!(changed.count() <= usize::from(is_packed));
+        }
+        fs::remove_file(path).unwrap();
+    }
 
     #[test]
     fn times_are_names_that_sort() {

@@ -147,7 +147,8 @@ describe("backup and restore", () => {
       const one = run(dir, ["backup", "saved", "notes"]);
       expect(one.err).toBe("");
       expect(one.json.backups[0]).toMatchObject({ index: "notes", documents: 60_000 });
-      expect(one.json.backups[0].new_bytes).toBe(one.json.backups[0].bytes);
+      expect(one.json.backups[0].new_bytes).toBe(one.json.backups[0].stored_bytes);
+      expect(one.json.backups[0].stored_bytes).toBeLessThan(one.json.backups[0].bytes * 0.9);
 
       await client.upsert("notes", [{ id: 70_000, title: "second", body: "text" }]);
       await client.delete("notes", [1, 2]);
@@ -318,6 +319,18 @@ describe("backup and restore", () => {
     list.backup.files = { "../../evil": list.backup.files["l0.wal"], ...list.backup.files };
     list.sha256 = new Bun.CryptoHasher("sha256").update(JSON.stringify(list.backup)).digest("hex");
     refused(name, JSON.stringify(list), "it names the file");
+    for (const more of [-1, 1]) {
+      const lie = JSON.parse(good);
+      const [file, entry] = Object.entries<{ size: number; packed?: number }>(
+        lie.backup.files,
+      ).find(([, f]) => f.packed !== undefined)!;
+      entry.size += more;
+      lie.sha256 = new Bun.CryptoHasher("sha256").update(JSON.stringify(lie.backup)).digest("hex");
+      fs.writeFileSync(path.join(lists, name), JSON.stringify(lie));
+      expect(run(dir, ["restore", "notes", "saved", "--force"]).err).toContain(
+        `${file} is damaged in the backup`,
+      );
+    }
     expect(total(dir, "word")).toBe(4);
   }, 60_000);
 
@@ -329,6 +342,79 @@ describe("backup and restore", () => {
     expect(run(dir, ["restore", "--force", "--", "-old", "saved"]).json.documents).toBe(4);
     expect(run(dir, ["restore", "-old", "saved"]).err).toContain("unknown option -old");
   });
+
+  test("packs the files that shrink, and takes what any zstd has packed", () => {
+    const dir = project("backup-packed", config);
+    const lines = Array.from({ length: 120_000 }, (_, i) => {
+      const words = Array.from({ length: 75 }, (_, k) => `w${(i * (k + 7)) % 5003}`);
+      return JSON.stringify({ id: i + 1, title: `good ${i}`, body: words.join(" ") });
+    });
+    fs.writeFileSync(path.join(dir, "a.jsonl"), lines.join("\n"));
+    expect(run(dir, ["import", "notes", "a.jsonl"]).code).toBe(0);
+    const one = run(dir, ["backup", "saved", "notes"]).json.backups[0];
+    const lists = path.join(dir, "saved/indexes/notes");
+    const listed = (at: string): Listed => {
+      const list = JSON.parse(fs.readFileSync(path.join(lists, `${at}.json`), "utf8"));
+      return list.backup.files;
+    };
+    type Listed = Record<string, { size: number; sha256: string; packed?: number }>;
+    const files = Object.entries(listed(one.at));
+    const isPacked = new Set(files.map(([, f]) => f.packed !== undefined));
+    expect([isPacked.has(true), isPacked.has(false)]).toEqual([true, true]);
+    // Larger than one frame.
+    expect(files.some(([, f]) => f.packed && f.size > 4 << 20)).toBe(true);
+    expect(files.find(([name]) => name === "l0.wal")![1]).toMatchObject({ size: 0 });
+    const read = (f: Listed[string]): { file: string; data: Buffer; raw: Uint8Array } => {
+      const name = f.sha256 + (f.packed === undefined ? "" : ".zst");
+      const file = path.join(dir, "saved/files", f.sha256.slice(0, 2), name);
+      const data = fs.readFileSync(file);
+      return { file, data, raw: f.packed === undefined ? data : Bun.zstdDecompressSync(data) };
+    };
+    let total = 0;
+    for (const [name, f] of files) {
+      const { data, raw } = read(f);
+      const original = fs.readFileSync(path.join(dir, "data/notes", name));
+      expect([name, original.equals(raw), f.size]).toEqual([name, true, raw.length]);
+      expect([name, f.packed ?? f.size]).toEqual([name, data.length]);
+      if (f.packed !== undefined) {
+        expect(f.packed).toBeLessThanOrEqual(f.size * 0.9);
+      }
+      total += data.length;
+    }
+    expect(one).toMatchObject({
+      stored_bytes: total,
+      bytes: files.reduce((s, [, f]) => s + f.size, 0),
+    });
+
+    // Each packed again by another zstd, in one frame.
+    for (const [, f] of files.filter(([, f]) => f.packed !== undefined)) {
+      const { file, raw } = read(f);
+      const packed = Bun.zstdCompressSync(raw, { level: 1 });
+      expect(packed.length).not.toBe(f.packed);
+      fs.writeFileSync(file, packed);
+    }
+    const restored = run(dir, ["restore", "notes", "saved", "--force"]);
+    expect([restored.code, restored.json?.documents]).toEqual([0, 120_000]);
+    const count = storedFiles(dir).length;
+    const two = run(dir, ["backup", "saved", "notes"]).json.backups[0];
+    expect([two.new_bytes < 5000, two.bytes === one.bytes]).toEqual([true, true]);
+    expect(two.stored_bytes).not.toBe(one.stored_bytes);
+    expect(storedFiles(dir).length).toBe(count);
+
+    // One that is gone comes back in the form that earlier backups name, also when that is not packed.
+    const last = path.join(lists, `${two.at}.json`);
+    const list = JSON.parse(fs.readFileSync(last, "utf8"));
+    const [name, gone] = Object.entries<Listed[string]>(list.backup.files).find(
+      ([, f]) => f.packed !== undefined,
+    )!;
+    fs.rmSync(read(gone).file);
+    delete gone.packed;
+    list.sha256 = new Bun.CryptoHasher("sha256").update(JSON.stringify(list.backup)).digest("hex");
+    fs.writeFileSync(last, JSON.stringify(list));
+    const three = run(dir, ["backup", "saved", "notes"]).json.backups[0];
+    expect([three.new_bytes, listed(three.at)[name]]).toEqual([gone.size, gone]);
+    expect(run(dir, ["restore", "notes", "saved", "--force", "--at", two.at]).code).toBe(0);
+  }, 60_000);
 
   test("reads stored files again after a day, and replaces a damaged one", () => {
     const dir = project("backup-repair", config);
@@ -609,8 +695,13 @@ describe("a store in a bucket", () => {
       Object.entries(files as Record<string, { sha256: string }>).map(([n, f]) => [n, f.sha256]),
     );
   };
-  const stored = (hash: string): string => path.join(dir, "saved/files", hash.slice(0, 2), hash);
-  const keyOf = (hash: string): string => `${place}/files/${hash.slice(0, 2)}/${hash}`;
+  /** In the store, where packed files have a longer name. */
+  const nameOf = (hash: string): string => {
+    const name = `files/${hash.slice(0, 2)}/${hash}`;
+    return fs.existsSync(path.join(dir, "saved", `${name}.zst`)) ? `${name}.zst` : name;
+  };
+  const stored = (hash: string): string => path.join(dir, "saved", nameOf(hash));
+  const keyOf = (hash: string): string => `${place}/${nameOf(hash)}`;
   const expectRestored = (r: ReturnType<typeof run>): void => {
     expect([r.code, r.json?.documents]).toEqual([0, 30_001]);
     expect(filesOf(path.join(dir, "data/notes"))).toEqual(newest());
@@ -674,7 +765,7 @@ describe("a store in a bucket", () => {
       const exited = new Promise((done) => child.once("exit", done));
       const held = await (await fetch(`${endpoint}/held`)).text();
       expect(isFile(held)).toBe(k >= first);
-      const hash = held.split("/").at(-1)!;
+      const hash = held.split("/").at(-1)!.replace(".zst", "");
       const half = isFile(held) ? Math.floor(fs.statSync(stored(hash)).size / 2) : 0;
       if (half > 0) {
         const names = Object.keys(files).filter((name) => files[name] === hash);
@@ -689,7 +780,7 @@ describe("a store in a bucket", () => {
       expectRestored(restore());
       const again = (await set({})).filter(isFile);
       if (half > 0) {
-        expect(again.some((url) => url.endsWith(`${hash} bytes=${half}-`))).toBe(true);
+        expect(again.some((url) => url.endsWith(`${keyOf(hash)} bytes=${half}-`))).toBe(true);
       }
       // All that were asked for before this one are there, except for three on other connections.
       expect(again.length).toBeLessThanOrEqual(total - Math.max(0, k - first - 3));
@@ -730,10 +821,16 @@ describe("a store in a bucket", () => {
           .map((url) => (url.includes(" bytes=") ? "rest" : "whole")),
       );
     };
+    expect([done, cut, wrong, long].some((n) => stored(files[n]!).endsWith(".zst"))).toBe(true);
     leave();
     await set({});
     expectRestored(restore());
     expect(await ranges()).toEqual([[], ["rest"], ["rest", "whole"], ["whole"]]);
+    // It was unpacked before the restore stopped.
+    leave();
+    fs.copyFileSync(path.join(dir, "data/notes", done), partial(done));
+    expectRestored(restore());
+    expect((await ranges())[0]).toEqual([]);
 
     if (process.platform !== "win32") {
       // Others could have written to it.
@@ -758,6 +855,27 @@ describe("a store in a bucket", () => {
     leave();
     expect(run(dir, ["restore", "notes", "saved", "--force"]).code).toBe(0);
     expect(fs.existsSync(partial())).toBe(false);
+  });
+
+  test("takes files that another zstd has packed since, also after a broken connection", async () => {
+    const objects = { ...settings.objects };
+    const packed = Object.keys(objects).filter((key) => key.endsWith(".zst"));
+    expect(packed.length).toBeGreaterThan(4);
+    for (const key of packed) {
+      const raw = Bun.zstdDecompressSync(Buffer.from(objects[key]!, "base64"));
+      objects[key] = Buffer.from(Bun.zstdCompressSync(raw, { level: 1 })).toString("base64");
+    }
+    await set({
+      objects,
+      faults: { on: ".zst", each: Array.from({ length: 4 }, () => ({ cut: true, meet: 4 })) },
+    });
+    expectRestored(restore());
+    const asked = (await set({})).filter((url) => url.includes(".zst"));
+    const names = Object.values(newest()).filter((hash) => nameOf(hash).endsWith(".zst"));
+    // Each once, and the rest of four.
+    expect(asked.length).toBe(names.length + 4);
+    expect(asked.filter((url) => / bytes=\d+-$/.test(url)).length).toBe(4);
+    await set({ objects: settings.objects, faults: null });
   });
 
   test("stops the other files when one cannot be had", async () => {

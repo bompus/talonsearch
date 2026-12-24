@@ -579,6 +579,7 @@ fn cmd_backup(args: &Args, cfg: &Config, words: &[String]) -> io::Result<()> {
     for idx in list {
         match backup::take(cfg, idx, &store, args.keep) {
             Ok(t) => {
+                let (bytes, stored_bytes) = t.backup.bytes();
                 if args.keep.is_some() && t.backup.documents == 0 {
                     eprintln!(
                         "talonsearch: `{}` has no documents, so --keep deleted none of its backups",
@@ -587,7 +588,8 @@ fn cmd_backup(args: &Args, cfg: &Config, words: &[String]) -> io::Result<()> {
                 }
                 out.push(json!({
                     "index": idx.name, "at": t.backup.at, "documents": t.backup.documents,
-                    "bytes": t.backup.bytes(), "new_bytes": t.stored, "deleted_backups": t.deleted,
+                    "bytes": bytes, "stored_bytes": stored_bytes, "new_bytes": t.stored,
+                    "deleted_backups": t.deleted,
                 }));
             }
             // The others are still worth saving.
@@ -617,9 +619,13 @@ fn cmd_list_backups(words: &[String]) -> io::Result<()> {
     for name in &names {
         store.each_backup(name, |at, backup| {
             out.push(match backup {
-                Ok(b) => json!({
-                    "index": name, "at": at, "documents": b.documents, "bytes": b.bytes(),
-                }),
+                Ok(b) => {
+                    let (bytes, stored_bytes) = b.bytes();
+                    json!({
+                        "index": name, "at": at, "documents": b.documents, "bytes": bytes,
+                        "stored_bytes": stored_bytes,
+                    })
+                }
                 Err(e) => json!({"index": name, "at": at, "error": e.to_string()}),
             });
         })?;

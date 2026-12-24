@@ -37,7 +37,7 @@ pub mod shm;
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Short Git commit SHA (with `-dirty` suffix when built with modified tracked files, or `"unknown"`).
 pub const GIT_SHA: &str = env!("TALONSEARCH_GIT_SHA");
-/// The zstd that packs stored documents: `"bun"` or `"c"`.
+/// The zstd that packs stored documents and backups: `"bun"` or `"c"`.
 pub const ZSTD: &str = env!("TALONSEARCH_ZSTD");
 /// Combined SemVer + Git build string (e.g. `"0.1.0+a0246c37366e"`).
 pub const BUILD_VERSION: &str =
@@ -74,6 +74,7 @@ pub const BUILD_INFO_JSON_Z: &str = concat!(
     "\"}\0"
 );
 
+pub use crate::block_zstd::frames::{unpack_frames, FramePacker};
 pub use crate::doc::{
     Correction, DocInput, FacetCounts, FieldMask, FieldWeights, FilterSpec, ParsedSearchRequest,
     QueryKind, ScoreExplain, SearchHit, SearchProfile, SearchRequest, SearchResponse,
