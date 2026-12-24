@@ -218,7 +218,7 @@ Every index has three searched fields (`title`, `code`, `body`), four filters (`
 ## Search features
 
 - Ranking that weighs title, code and body, and favors words that appear close together
-- `AND`, exclusions, exact and loose phrases, prefixes, substrings and typo matching
+- `AND`, exclusions, exact and loose phrases, prefixes, substrings, typo matching, and correction of misspelled words
 - Word forms in 18 languages, and synonyms
 - Filters, facet counts and sorting
 - Highlighted snippets and score explanations
