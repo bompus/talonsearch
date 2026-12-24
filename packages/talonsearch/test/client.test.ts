@@ -339,6 +339,22 @@ describe("talonsearch client transports + hybrid state.shm sync", () => {
         expect(await refusal(slip)).toContain("did you mean `limit`?");
       }
       expect((await post({ q: "family", filter, limit: 5 }))[0]).toBe(200);
+      // A wrong type is named, not the list beside it. Without such a list, its place is too.
+      const type = 'invalid search JSON: invalid type: string "five", expected usize';
+      expect(await refusal({ q: "family", filter, limit: "five" })).toStartWith(
+        `${type}. Expected`,
+      );
+      expect(await refusal({ q: "family", limit: "five" })).toStartWith(`${type} at line 1 column`);
+      // Inside a structured query, a slip gets the same help.
+      const query = { kind: "phrase", terms: ["paid", "leave"], slpo: 1 };
+      const slop = "invalid search JSON: unknown field `slpo`; did you mean `slop`?";
+      expect(await refusal({ query })).toBe(slop);
+      expect(await refusal({ query, filter })).toBe(slop);
+      expect(await refusal({ query: { kind: "phrase", terms: "paid" } })).toContain(
+        'invalid type: string "paid", expected a sequence',
+      );
+      expect(await refusal({ query: { kind: "phrse", terms: [] } })).toContain("`phrse`");
+      expect(await refusal({ query: 5 })).toContain("expected a string or a structured query");
       const batch = async (body: object) => {
         const to = `http://127.0.0.1:${httpPort}/indexes/articles/msearch`;
         const r = await fetch(to, { method: "POST", body: JSON.stringify(body) });
@@ -353,6 +369,7 @@ describe("talonsearch client transports + hybrid state.shm sync", () => {
           "msearch requests[1]: invalid search JSON: unknown field `limt`; did you mean `limit`?",
         );
       }
+      expect(await batch([{ query }])).toBe(`msearch requests[0]: ${slop}`);
       expect(await batch({ request: [] })).toContain("invalid msearch JSON");
       // Names the wrong value, not the list of states, which is right.
       const five = await batch([{ filter, limit: "five", q: "family" }]);

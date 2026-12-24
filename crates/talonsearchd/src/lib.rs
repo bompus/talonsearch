@@ -9,7 +9,9 @@ use parking_lot::Condvar;
 use parking_lot::Mutex;
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;
-use serde::{Deserialize, Serialize};
+use serde::de::value::MapAccessDeserializer;
+use serde::de::{MapAccess, Visitor};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value};
 #[cfg(unix)]
 use std::collections::VecDeque;
@@ -385,11 +387,34 @@ struct StatsResp<'a> {
 }
 
 /// Fast single-pass search body parser with actionable schema errors.
-#[derive(Debug, Deserialize)]
-#[serde(untagged)]
+#[derive(Debug)]
 enum RawQueryField {
     Text(String),
     Structured(QueryKind),
+}
+
+/// Written out because `#[serde(untagged)]` hides what is wrong inside a structured query.
+impl<'de> Deserialize<'de> for RawQueryField {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct TextOrStructured;
+        impl<'de> Visitor<'de> for TextOrStructured {
+            type Value = RawQueryField;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a string or a structured query")
+            }
+
+            fn visit_str<E: serde::de::Error>(self, text: &str) -> Result<RawQueryField, E> {
+                Ok(RawQueryField::Text(text.to_owned()))
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<RawQueryField, A::Error> {
+                QueryKind::deserialize(MapAccessDeserializer::new(map))
+                    .map(RawQueryField::Structured)
+            }
+        }
+        d.deserialize_any(TextOrStructured)
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -544,15 +569,15 @@ fn parse_search_json<T: serde::de::DeserializeOwned>(
     let mut v: Value = serde_json::from_slice(body).map_err(|e| e.to_string())?;
     rewrite(&mut v)?;
     if mapper.is_plain() {
-        // Report type errors against the original text, which carries line and column. An unknown
-        // option comes from the translated one: the original may stop at a filter that is right.
+        // The original text can stop at a filter that is right once translated. Only when both have
+        // the same error is the original's better: it also says the line and column.
         if let Err(e) = serde_json::from_slice::<T>(body) {
             return serde_json::from_value(v).map_err(|translated| {
-                let translated = translated.to_string();
-                if spelling_hint(&translated).is_some() {
-                    translated
+                let (original, translated) = (e.to_string(), translated.to_string());
+                if original.starts_with(&translated) {
+                    original
                 } else {
-                    e.to_string()
+                    translated
                 }
             });
         }
