@@ -292,8 +292,21 @@ pub fn execute_search_multi(
     req: &SearchRequest,
     keys: bool,
 ) -> SearchResponse {
+    execute_corrected(segments, tombstones, l0, schema, req, keys, false)
+}
+
+/// Runs a search, with its misspelled words corrected when it asks for that.
+fn execute_corrected(
+    segments: &[Arc<MmapSegment>],
+    tombstones: &[SegmentTombstones],
+    l0: &L0Memtable,
+    schema: &IndexSchema,
+    req: &SearchRequest,
+    keys: bool,
+    unclamped: bool,
+) -> SearchResponse {
     let search = |req: &SearchRequest| {
-        execute_search_multi_inner(segments, tombstones, l0, schema, req, keys, false)
+        execute_search_multi_inner(segments, tombstones, l0, schema, req, keys, unclamped)
     };
     if !req.correct_typos {
         return search(req);
@@ -327,7 +340,7 @@ pub fn execute_search_multi_unclamped(
     req: &SearchRequest,
     keys: bool,
 ) -> SearchResponse {
-    execute_search_multi_inner(segments, tombstones, l0, schema, req, keys, true)
+    execute_corrected(segments, tombstones, l0, schema, req, keys, true)
 }
 
 fn execute_search_multi_inner(

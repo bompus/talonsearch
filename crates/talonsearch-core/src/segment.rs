@@ -11,7 +11,7 @@ use crate::schema::IndexSchema;
 #[cfg(unix)]
 use memmap2::Advice;
 use memmap2::Mmap;
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use rayon::prelude::*;
 use roaring::RoaringBitmap;
 use rustc_hash::{FxBuildHasher, FxHashMap};
@@ -25,7 +25,7 @@ use std::hash::{BuildHasher, Hash};
 use std::io::{self, BufWriter, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, LazyLock, OnceLock};
 
 pub const DOC_STORE_BLOCK_SIZE: usize = 8;
 
@@ -3035,7 +3035,7 @@ pub struct MmapSegment {
     /// clustered (non-monotonic) segments. Never allocated for read-only search queries.
     ext_id_perm: OnceLock<Vec<u32>>,
     pub dict: TermDict,
-    infix_file: File,
+    infix_file: Mutex<File>,
     infix_lazy: OnceLock<InfixDict>,
     /// For each letter from a to z, the words that start with it.
     words_from: [OnceLock<Box<FrontCodedStrings>>; 26],
@@ -3055,6 +3055,9 @@ impl fmt::Debug for MmapSegment {
         f.debug_struct("MmapSegment").field("meta", &self.meta).finish_non_exhaustive()
     }
 }
+
+/// Stands in for the words of a segment that cannot be read.
+static NO_WORDS: LazyLock<InfixDict> = LazyLock::new(InfixDict::empty);
 
 impl MmapSegment {
     pub fn open(index_dir: &Path) -> io::Result<Self> {
@@ -3129,7 +3132,7 @@ impl MmapSegment {
 
         let dict = TermDict::open_file(&File::open(index_dir.join("dict.zst"))?)?;
         // Keep open fds / mmaps for lazy files so live readers survive compaction unlinking old dirs.
-        let infix_file = File::open(index_dir.join("infix.zst"))?;
+        let infix_file = Mutex::new(File::open(index_dir.join("infix.zst"))?);
         #[expect(unsafe_code, reason = "read-only mmap of immutable segment metadata files")]
         let (roaring_mmap, docstore_idx_mmap, docstore_dict_mmap) = unsafe {
             let rm = Mmap::map(&File::open(index_dir.join("roaring.bin"))?)?;
@@ -3307,40 +3310,47 @@ impl MmapSegment {
         self.meta.doc_count > 0 && id >= self.min_ext_id && id <= self.max_ext_id
     }
 
+    /// What `read` makes of `infix.zst`, once for all threads. After an error the next call tries
+    /// again, since a disk can recover and an empty list would hide documents.
+    fn load_words<'a, T>(
+        &self,
+        kept: &'a OnceLock<T>,
+        read: impl FnOnce(&File) -> io::Result<T>,
+    ) -> Option<&'a T> {
+        if kept.get().is_none() {
+            // All readers share the position in the file.
+            let file = self.infix_file.lock();
+            if kept.get().is_none() {
+                match (&*file).seek(SeekFrom::Start(0)).and_then(|_| read(&file)) {
+                    Ok(words) => {
+                        let _ = kept.set(words);
+                    }
+                    Err(e) => eprintln!(
+                        "talonsearch: failed to load infix.zst for segment {}: {e}",
+                        self.seg_id
+                    ),
+                }
+            }
+        }
+        kept.get()
+    }
+
     /// The words that start with `letter`, from a to z, and a few that do not. Without the rest of
     /// `infix.zst`, which can be a hundred times as large.
     pub(crate) fn words_from(&self, letter: u8) -> &FrontCodedStrings {
-        self.words_from[usize::from(letter - b'a')].get_or_init(|| {
-            let load = |mut f: File| {
-                f.seek(SeekFrom::Start(0))?;
-                InfixDict::read_words_from(f, letter)
-            };
-            Box::new(self.infix_file.try_clone().and_then(load).unwrap_or_else(|e| {
-                eprintln!("talonsearch: failed to load infix.zst for segment {}: {e}", self.seg_id);
-                InfixDict::empty().surfaces
-            }))
-        })
+        let kept = &self.words_from[usize::from(letter - b'a')];
+        let read = |file: &File| InfixDict::read_words_from(file, letter).map(Box::new);
+        self.load_words(kept, read).map_or(&NO_WORDS.surfaces, |words| &**words)
     }
 
     /// Lazily streams `infix.zst` on the first prefix, infix or fuzzy query via open fd.
     #[inline]
     pub fn infix(&self) -> &InfixDict {
-        self.infix_lazy.get_or_init(|| {
-            let load = |mut f: File| {
-                f.seek(SeekFrom::Start(0))?;
-                InfixDict::deserialize_zstd_reader(f)
-            };
-            match self.infix_file.try_clone().and_then(load) {
-                Ok(d) => d,
-                Err(e) => {
-                    eprintln!(
-                        "talonsearch: failed to load infix.zst for segment {}: {e}",
-                        self.seg_id
-                    );
-                    InfixDict::empty()
-                }
-            }
-        })
+        if let Some(words) = self.infix_lazy.get() {
+            return words;
+        }
+        self.load_words(&self.infix_lazy, |file| InfixDict::deserialize_zstd_reader(file))
+            .unwrap_or(&NO_WORDS)
     }
 
     /// O(1) (~1 ns) external ID lookup directly from mmap with zero decompression.
@@ -3563,6 +3573,74 @@ mod tests {
         build_segment_from_docs, MmapSegment, PackedPostings, DOC_DECODE_CACHE, KEPT_ROOM,
     };
     use crate::{DocInput, IndexSchema};
+    use std::path::PathBuf;
+    use std::sync::Barrier;
+
+    /// A segment with 30,000 words, in a folder of its own.
+    fn segment_with_many_words(name: &str) -> (PathBuf, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("talon_{name}_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut seed = 1u64;
+        let mut letter = || {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_889);
+            char::from(b'a' + ((seed >> 33) % 26) as u8)
+        };
+        let mut word = || (0..10).map(|_| letter()).collect::<String>();
+        let doc = |id| DocInput {
+            id,
+            body: (0..1000).map(|_| word()).collect::<Vec<_>>().join(" "),
+            ..DocInput::default()
+        };
+        let docs: Vec<DocInput> = (1..=30).map(doc).collect();
+        build_segment_from_docs(&docs, &dir, &IndexSchema::default(), 1).unwrap();
+        let words = dir.join("infix.zst");
+        assert!(std::fs::metadata(&words).unwrap().len() > 2 * 64 * 1024);
+        (dir, words)
+    }
+
+    #[test]
+    fn threads_that_load_words_at_the_same_time_all_get_them() {
+        let (dir, _) = segment_with_many_words("words_at_once");
+        // None stands for all words.
+        let load = |seg: &MmapSegment, letter: Option<u8>| {
+            let words = letter.map_or_else(|| &seg.infix().surfaces, |l| seg.words_from(l));
+            (words.count, words.data.clone())
+        };
+        let wanted: Vec<Option<u8>> =
+            (0..12).map(|i| (i % 3 != 0).then_some(b'a' + 2 * i as u8)).collect();
+        let alone: Vec<_> =
+            wanted.iter().map(|&l| load(&MmapSegment::open(&dir).unwrap(), l)).collect();
+        assert!(alone.iter().all(|(count, _)| *count > 500));
+        for round in 0..20 {
+            let cold = MmapSegment::open(&dir).unwrap();
+            let start = Barrier::new(wanted.len());
+            let together: Vec<_> = std::thread::scope(|s| {
+                let run = |&letter| {
+                    let (start, cold) = (&start, &cold);
+                    s.spawn(move || {
+                        start.wait();
+                        load(cold, letter)
+                    })
+                };
+                let threads: Vec<_> = wanted.iter().map(run).collect();
+                threads.into_iter().map(|t| t.join().unwrap()).collect()
+            });
+            assert!(together == alone, "round {round}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn words_that_could_not_be_read_are_read_again() {
+        let (dir, words) = segment_with_many_words("words_again");
+        let right = std::fs::read(&words).unwrap();
+        let seg = MmapSegment::open(&dir).unwrap();
+        std::fs::write(&words, b"broken").unwrap();
+        assert_eq!((seg.infix().surfaces.count, seg.words_from(b'c').count), (0, 0));
+        std::fs::write(&words, right).unwrap();
+        assert!(seg.infix().surfaces.count > 20_000 && seg.words_from(b'c').count > 500);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn packed_postings_come_back_as_they_were() {

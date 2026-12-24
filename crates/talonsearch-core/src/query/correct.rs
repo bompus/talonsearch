@@ -9,13 +9,18 @@ use crate::doc::{Correction, QueryKind, SearchRequest};
 use crate::memtable::L0Memtable;
 use crate::schema::IndexSchema;
 use crate::segment::{MmapSegment, SegmentTombstones};
+use rustc_hash::FxHashSet;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+/// Only the first misspelled words of a search are corrected. A person's search has one or two.
+const MAX_CORRECTED: usize = 3;
 /// Of the other words, the rarest this many decide.
 const MAX_OTHERS: usize = 3;
-/// Of more candidates, only the first in the alphabet are counted.
-const MAX_CANDIDATES: usize = 64;
+/// How many searches count documents for one search, at most, however many words it has. Each has
+/// one or two words. So a search runs 101 at most, itself included, and an `msearch` of 128 runs
+/// 12,928. A word stays as typed when choosing for it could take more counts than are left.
+const MAX_COUNTS: usize = 100;
 
 /// Most short words are one edit from another, and so are codes and numbers. So a word needs six
 /// letters and nothing but letters. Edits are counted in bytes, so the letters are those of ASCII.
@@ -36,13 +41,23 @@ pub(super) fn corrections(
         return Vec::new();
     };
     let analyzer = Analyzer::new(schema.stemmer);
-    // The words that some document has, by their stems, and those to correct.
-    let (mut known, mut unknown) = (BTreeMap::new(), Vec::new());
+    // The stems that no word is taken for, because the search has or excludes them.
+    let mut taken: FxHashSet<String> =
+        req.exclude_terms.iter().map(|t| analyzer.stem_owned(t)).collect();
+    // The rarest words that some document has, and the words to correct.
+    let (mut others, mut unknown): (Vec<(u32, String)>, Vec<String>) = (Vec::new(), Vec::new());
     for word in terms.iter().map(|t| lowercase(t)) {
         let stem = analyzer.stem_owned(&word);
-        if segments.iter().any(|s| s.dict.lookup_term(&stem).is_some()) || l0.term_df(&stem) > 0 {
-            known.insert(stem, word);
-        } else if can_be_typo(&word)
+        let in_segments = segments.iter().filter_map(|s| s.dict.lookup_term(&stem));
+        let docs = in_segments.fold(l0.term_df(&stem), |n, (_, m)| n.saturating_add(m.df));
+        if docs > 0 {
+            if taken.insert(stem) {
+                others.push((docs, word));
+                others.sort_unstable();
+                others.truncate(MAX_OTHERS);
+            }
+        } else if unknown.len() < MAX_CORRECTED
+            && can_be_typo(&word)
             && !unknown.contains(&word)
             && schema.expand_synonyms(&word).len() == 1
         {
@@ -53,7 +68,11 @@ pub(super) fn corrections(
         return Vec::new();
     }
 
+    // One count is for all documents, and one for each of the others.
+    let mut counts_left = MAX_COUNTS - 1 - others.len();
     let documents_with = |words: &[&String]| {
+        #[cfg(test)]
+        COUNTS.set(COUNTS.get() + 1);
         let query = QueryKind::Terms {
             terms: words.iter().map(|w| (*w).clone()).collect(),
             require_all: true,
@@ -63,7 +82,6 @@ pub(super) fn corrections(
         let all = SearchRequest {
             query: if words.is_empty() { QueryKind::MatchAll } else { query },
             filter: req.filter.clone(),
-            exclude_terms: req.exclude_terms.clone(),
             field_weights: req.field_weights,
             need_exact_total: true,
             enable_proximity_boost: false,
@@ -73,10 +91,8 @@ pub(super) fn corrections(
         execute_search_multi_inner(segments, tombstones, l0, schema, &all, false, false).total_hits
     };
     let documents = documents_with(&[]) as f64;
-    let mut others: Vec<(u64, &String)> =
-        known.values().map(|w| (documents_with(&[w]), w)).filter(|o| o.0 > 0).collect();
-    others.sort_unstable();
-    others.truncate(MAX_OTHERS);
+    let others: Vec<(u64, &String)> =
+        others.iter().map(|(_, w)| (documents_with(&[w]), w)).filter(|o| o.0 > 0).collect();
     // How much more often than by chance, how often at all, and how common the word is.
     let score = |word: &String| {
         let having = documents_with(&[word]);
@@ -91,7 +107,7 @@ pub(super) fn corrections(
         }
         (more, shared, having)
     };
-    let correct = |word: String| {
+    let mut correct = |word: String| {
         let most_edits = if word.len() >= 8 { 2 } else { 1 };
         let taken_for = (1..=most_edits).find_map(|edits| {
             // One word for each stem, because a search for either finds the same.
@@ -99,8 +115,9 @@ pub(super) fn corrections(
             for w in near_words(segments, l0, &word, edits) {
                 near.entry(analyzer.stem_owned(&w)).or_insert(w);
             }
-            near.retain(|stem, _| !known.contains_key(stem));
-            let scored = near.into_values().take(MAX_CANDIDATES).map(|w| (score(&w), w));
+            near.retain(|stem, _| !taken.contains(stem));
+            counts_left = counts_left.checked_sub(near.len() * (1 + others.len()))?;
+            let scored = near.into_values().map(|w| (score(&w), w));
             let fits = scored.filter(|((_, shared, having), _)| {
                 *shared > 0 || (others.is_empty() && *having > 0)
             });
@@ -111,7 +128,7 @@ pub(super) fn corrections(
         })?;
         Some(Correction { word, taken_for })
     };
-    unknown.into_iter().filter_map(correct).collect()
+    unknown.into_iter().filter_map(&mut correct).collect()
 }
 
 /// The words at most `edits` from `word` that start with the same letter, in order.
@@ -144,4 +161,67 @@ fn near_words(
     out.sort_unstable();
     out.dedup();
     out
+}
+
+#[cfg(test)]
+thread_local! {
+    static COUNTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{COUNTS, MAX_CORRECTED, MAX_COUNTS};
+    use crate::schema::StemmerMode;
+    use crate::{DocInput, IndexSchema, QueryKind, SearchRequest, TalonEngine};
+
+    /// A word of eight letters for each number. Two of them differ in three letters or more.
+    fn word(n: usize) -> String {
+        let letter = |n: usize| char::from(b'a' + (n % 26) as u8);
+        let (a, b) = (letter(n), letter(n / 26));
+        format!("m{a}{b}{a}{b}{a}{b}m")
+    }
+
+    #[test]
+    fn a_long_search_counts_as_seldom_as_a_short_one() {
+        let dir = std::env::temp_dir().join(format!("talon_counts_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let schema = IndexSchema { stemmer: StemmerMode::None, ..IndexSchema::default() };
+        let engine = TalonEngine::create_empty(&dir, schema).unwrap();
+
+        // The last word has 78 words near it, all known.
+        let near = |i: u8| {
+            let mut w = *b"zzzzzzz";
+            w[1 + usize::from(i) % 6] = b'a' + i / 6;
+            String::from_utf8(w.to_vec()).unwrap()
+        };
+        let mut words: Vec<String> = (0..600).map(word).collect();
+        words.extend((0..78).map(near));
+        let doc = DocInput { id: 1, body: words.join(" "), ..DocInput::default() };
+        engine.upsert_live(doc).unwrap();
+        let run = |terms: Vec<String>| {
+            COUNTS.set(0);
+            let query = QueryKind::Terms {
+                terms,
+                require_all: false,
+                field_mask: crate::FieldMask::All,
+                highlight_body: false,
+            };
+            let req = SearchRequest { query, correct_typos: true, ..SearchRequest::default() };
+            let corrected = engine.search(&req).corrected.len();
+            assert_eq!(engine.search_unclamped(&req).corrected.len(), corrected);
+            (corrected, COUNTS.get() / 2)
+        };
+        // `x` for the last letter.
+        let wrong = |n: usize| format!("{}x", &word(n)[..7]);
+        let misspelled: Vec<String> = (0..1024).map(|n| wrong(n % 600)).collect();
+        assert_eq!(run(misspelled), (MAX_CORRECTED, 1 + MAX_CORRECTED));
+        let mut one: Vec<String> = (1..1024).map(|n| word(1 + n % 599)).collect();
+        one.push(wrong(0));
+        assert_eq!(run(one), (1, 1 + 3 + 4));
+        const { assert!(1 + 78 < MAX_COUNTS && 2 + 78 * 2 > MAX_COUNTS) };
+        assert_eq!(run(vec!["zzzzzzz".into()]), (1, 79));
+        assert_eq!(run(vec!["zzzzzzz".into(), word(1)]), (0, 2));
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
