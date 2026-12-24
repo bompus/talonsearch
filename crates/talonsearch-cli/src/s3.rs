@@ -894,7 +894,7 @@ mod tests {
     }
 
     fn answer(status: u16, headers: &str, length: usize, body: &str) -> String {
-        format!("HTTP/1.1 {status} x\r\n{headers}content-length: {length}\r\n\r\n{body}")
+        format!("HTTP/1.1 {status} x\r\n{headers}connection: close\r\ncontent-length: {length}\r\n\r\n{body}")
     }
 
     #[test]
