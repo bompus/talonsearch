@@ -389,7 +389,7 @@ fn read_file(
         }
         "jsonl" | "ndjson" | "" => {
             let input: Box<dyn BufRead> = if file == "-" {
-                Box::new(BufReader::new(io::stdin()))
+                Box::new(io::stdin().lock())
             } else {
                 Box::new(BufReader::new(open()?))
             };
