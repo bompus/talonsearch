@@ -345,6 +345,10 @@ describe("talonsearch client transports + hybrid state.shm sync", () => {
         `${type}. Expected`,
       );
       expect(await refusal({ q: "family", limit: "five" })).toStartWith(`${type} at line 1 column`);
+      // Also when both would have the same text.
+      expect(await refusal({ filter, q: ["family"] })).toStartWith(
+        "invalid search JSON: invalid type: sequence, expected a string. Expected",
+      );
       // Inside a structured query, a slip gets the same help.
       const query = { kind: "phrase", terms: ["paid", "leave"], slpo: 1 };
       const slop = "invalid search JSON: unknown field `slpo`; did you mean `slop`?";

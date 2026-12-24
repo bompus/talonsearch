@@ -567,20 +567,12 @@ fn parse_search_json<T: serde::de::DeserializeOwned>(
         }
     }
     let mut v: Value = serde_json::from_slice(body).map_err(|e| e.to_string())?;
+    // Only for the error: a plain index reads most right searches above.
+    let given = mapper.is_plain().then(|| v.clone());
     rewrite(&mut v)?;
-    if mapper.is_plain() {
-        // The original text can stop at a filter that is right once translated. Only when both have
-        // the same error is the original's better: it also says the line and column.
-        if let Err(e) = serde_json::from_slice::<T>(body) {
-            return serde_json::from_value(v).map_err(|translated| {
-                let (original, translated) = (e.to_string(), translated.to_string());
-                if original.starts_with(&translated) {
-                    original
-                } else {
-                    translated
-                }
-            });
-        }
+    if given.is_some_and(|given| given == v) {
+        // Nothing was translated, so the text has the same error, with its line and column.
+        return serde_json::from_slice(body).map_err(|e| e.to_string());
     }
     serde_json::from_value(v).map_err(|e| e.to_string())
 }
