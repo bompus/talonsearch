@@ -262,7 +262,7 @@ describe("backup and restore", () => {
     fs.mkdirSync(path.join(dir, "saved"));
     expect(run(dir, ["backup", "saved", "notes"]).err).toContain("has not been built yet");
     expect(run(dir, ["restore", "notes", "saved"]).err).toContain("no backup of `notes`");
-    expect(run(dir, ["backup", "s3://bucket"]).err).toContain("not supported yet");
+    expect(run(dir, ["backup", "gs://bucket"]).err).toContain("`gs://` is not supported");
     expect(run(dir, ["backup"]).err).toContain("usage:");
     expect(run(dir, ["backup", "data/saved", "notes"]).err).toContain("has not been built yet");
     fs.writeFileSync(path.join(dir, "a.jsonl"), rows(1, 5, "word"));
@@ -663,8 +663,7 @@ describe("a store in a bucket", () => {
     }
     await set({ change: null });
 
-    expect(run(dir, ["backup", "s3://my.bucket"]).err).toContain("`s3://` is not supported yet");
-    expect(run(dir, ["list-backups", "gs://b"]).err).toContain("`gs://` is not supported yet");
+    expect(run(dir, ["list-backups", "gs://b"]).err).toContain("`gs://` is not supported");
   });
 
   const from = `s3://my.bucket/${place}?region=here-1`;
@@ -949,6 +948,155 @@ describe("a store in a bucket", () => {
     expect(restore().err).toContain("answered 403");
     await set({ faults: null });
     expectRestored(restore());
+  });
+
+  describe("backup", () => {
+    const to = "s3://my.bucket/new/store?region=here-1";
+    const backup = (...words: string[]) => {
+      const r = run(dir, ["backup", to, "notes", ...words], awsEnv());
+      expect([/TESTID/, /Hush/, /Token\+/, /Signature/].some((s) => s.test(r.err))).toBe(false);
+      return r;
+    };
+    const objects = async (): Promise<Record<string, string>> =>
+      (await fetch(`${endpoint}/objects`)).json() as Promise<Record<string, string>>;
+    /** Every list names only files that are there, with the content that belongs to their names. */
+    const expectWhole = async (backups: number): Promise<void> => {
+      const all = await objects();
+      const sha256 = (data: Uint8Array): string =>
+        new Bun.CryptoHasher("sha256").update(data).digest("hex");
+      const lists = Object.keys(all).filter((key) => key.startsWith("new/store/indexes/"));
+      expect(lists.length).toBe(backups);
+      for (const key of lists) {
+        const { files } = JSON.parse(atob(all[key]!)).backup as {
+          files: Record<string, { size: number; sha256: string; packed?: number }>;
+        };
+        for (const f of Object.values(files)) {
+          const name = `new/store/files/${f.sha256.slice(0, 2)}/${f.sha256}`;
+          const data = Buffer.from(all[f.packed === undefined ? name : `${name}.zst`]!, "base64");
+          expect(data.length).toBe(f.packed ?? f.size);
+          const raw = f.packed === undefined ? data : await Bun.zstdDecompress(data);
+          expect(sha256(raw)).toBe(f.sha256);
+        }
+      }
+    };
+    const leftovers = (): string[] =>
+      fs.readdirSync(path.join(dir, "data")).filter((n) => /\.backup(\.new)?$/.test(n));
+    const add = (id: number): void => {
+      fs.writeFileSync(path.join(dir, "c.jsonl"), `{"id":${id},"title":"added ${id}"}`);
+      expect(run(dir, ["import", "notes", "c.jsonl"]).code).toBe(0);
+    };
+
+    test("stores an index once, and restores it", async () => {
+      await set({ objects: {}, faults: null });
+      const first = backup();
+      expect([first.code, first.err]).toEqual([0, ""]);
+      const [made] = first.json.backups;
+      // Two files of an index can be the same, and are sent once.
+      expect(made.new_bytes).toBeLessThanOrEqual(made.stored_bytes);
+      expect(made.new_bytes).toBeGreaterThan(made.stored_bytes * 0.9);
+      await expectWhole(1);
+      const sent = (await set({})).filter((url) => url.startsWith("PUT "));
+      expect(sent[0]).toBe("PUT /my.bucket/new/store/talonsearch-backups");
+      expect(sent.at(-1)).toBe(`PUT /my.bucket/new/store/indexes/notes/${made.at}.json`);
+      expect(new Set(sent).size).toBe(sent.length);
+
+      // Nothing has changed, so only the list is sent.
+      expect(backup().json.backups[0].new_bytes).toBe(0);
+      expect((await set({})).filter((url) => url.startsWith("PUT ")).length).toBe(1);
+      // Also without what the last one knew of the files.
+      fs.rmSync(path.join(dir, "data/.notes.backup.json"));
+      expect(backup().json.backups[0].new_bytes).toBe(0);
+      const index = filesOf(path.join(dir, "data/notes"));
+      add(40_001);
+      const { new_bytes, stored_bytes } = backup().json.backups[0];
+      expect(new_bytes).toBeGreaterThan(0);
+      expect(new_bytes).toBeLessThan(stored_bytes / 2);
+      await expectWhole(4);
+      expect(leftovers()).toEqual([]);
+
+      const back = run(dir, ["restore", "notes", to, "--force", "--at", made.at], awsEnv());
+      expect([back.code, back.json.documents]).toEqual([0, made.documents]);
+      expect(filesOf(path.join(dir, "data/notes"))).toEqual(index);
+      const listed = run(dir, ["list-backups", to], awsEnv()).json.backups;
+      expect(listed.map((b: { error?: string }) => b.error)).toEqual(Array(4).fill(undefined));
+    }, 30_000);
+
+    test("sends a file again that is missing or cut", async () => {
+      const all = await objects();
+      const files = Object.keys(all).filter((key) => key.includes("/files/"));
+      const large = files.toSorted((a, b) => all[b]!.length - all[a]!.length);
+      const { [large[0]!]: _, ...rest } = all;
+      rest[large[1]!] = btoa("cut");
+      const lists = Object.keys(all).filter((key) => key.includes("/indexes/")).length;
+      await set({ objects: rest });
+      const r = backup();
+      expect([r.code, r.err]).toEqual([0, ""]);
+      expect(r.json.backups[0].new_bytes).toBeGreaterThan(3);
+      await expectWhole(lists + 1);
+    }, 30_000);
+
+    test("gets past a fault in any request, and stops at a refusal", async () => {
+      const faults = [{ status: 503 }, { drop: true }, { status: 500 }];
+      for (const on of ["/files/", "talonsearch-backups", ".json", "list-type"]) {
+        await set({ objects: {}, faults: { on, each: faults.flatMap((f) => [f, null]) } });
+        const r = backup();
+        expect([on, r.code, r.err]).toEqual([on, 0, ""]);
+        await expectWhole(1);
+      }
+      await set({ objects: {}, faults: { on: "/files/", each: [null, null, { status: 403 }] } });
+      const r = backup();
+      expect([r.code, r.err]).toEqual([1, expect.stringMatching(/cannot write .* answered 403/)]);
+      await expectWhole(0);
+      expect(leftovers()).toEqual([]);
+      // What it had sent is used.
+      await set({ faults: null });
+      expect(backup().code).toBe(0);
+      const sent = (await set({})).filter((url) => url.startsWith("PUT "));
+      expect(sent.some((url) => url.endsWith("talonsearch-backups"))).toBe(false);
+      await expectWhole(1);
+    }, 60_000);
+
+    test("leaves no broken backup when it is killed at any request", async () => {
+      await set({ objects: {}, faults: null });
+      expect(backup().code).toBe(0);
+      const total = (await set({})).length;
+      expect(total).toBeGreaterThan(10);
+      for (let k = 0; k < total; k++) {
+        await set({
+          objects: {},
+          faults: { on: "", each: [...Array(k).fill(null), { hold: true }] },
+        });
+        const child = spawn(BIN, ["backup", to, "notes"], {
+          cwd: dir,
+          env: { ...process.env, ...awsEnv() },
+          stdio: "ignore",
+        });
+        const ended = new Promise((done) => child.once("exit", done));
+        const url = await (await fetch(`${endpoint}/held`)).text();
+        child.kill("SIGKILL");
+        await ended;
+        // The last request reads the list back.
+        const done = k === total - 1 ? 1 : 0;
+        expect([
+          url,
+          Object.keys(await objects()).filter((o) => o.endsWith(".json")).length,
+        ]).toEqual([url, done]);
+        await expectWhole(done);
+        await set({ faults: null });
+        expect(backup().code).toBe(0);
+        await expectWhole(done + 1);
+        expect(leftovers()).toEqual([]);
+      }
+    }, 120_000);
+
+    test("refuses a path with other files, and to delete", async () => {
+      const other = { "new/store/photo.jpg": "" };
+      await set({ objects: other });
+      expect(backup().err).toContain("s3://my.bucket/new/store/ has other files in it");
+      expect(backup("--keep", "3").err).toContain("`--keep` does not work with a bucket yet");
+      expect(await objects()).toEqual(other);
+      await set({ objects: settings.objects });
+    });
   });
 });
 

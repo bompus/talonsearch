@@ -1,18 +1,21 @@
 // An S3 service for tests, as a process of its own: `bun fake-s3.ts <settings as JSON>` prints its
 // port. It checks every signature from the bytes it received. POST /set changes settings and returns
-// the paths, queries and ranges requested since the last time. GET /held answers
-// with the path of the request that is held, once there is one.
+// the paths, queries and ranges requested since the last time, with PUT before those that store. GET
+// /held answers with the path of the request that is held, once there is one, and GET /objects with
+// what is stored.
 import { createHash, createHmac } from "node:crypto";
 import http from "node:http";
 
 /** What goes wrong with one request. */
 export interface Fault {
-  /** Answers this status. */
+  /** Answers this status, and stores nothing. */
   status?: number;
   /** Hangs up after half of the body. */
   cut?: boolean;
-  /** Sends half of the body and then nothing. */
+  /** Sends half of the body and then nothing. Of a PUT, answers nothing and stores nothing. */
   hold?: boolean;
+  /** Does what was asked, and hangs up without an answer. */
+  drop?: boolean;
   /** The first byte is another one. */
   flip?: boolean;
   /** Answers only when this many such requests are open at once. */
@@ -130,7 +133,7 @@ function listing(set: Settings, query: URLSearchParams): string {
     const name = escapeXml(key);
     return key !== prefix && key.endsWith("/")
       ? `<CommonPrefixes><Prefix>${name}</Prefix></CommonPrefixes>`
-      : `<Contents><Key>${name}</Key><ETag>&quot;0&quot;</ETag><Size>1</Size></Contents>`;
+      : `<Contents><Key>${name}</Key><ETag>&quot;0&quot;</ETag><Size>${Buffer.from(set.objects[key] ?? "", "base64").length}</Size></Contents>`;
   });
   const more = end < all.length;
   const next = more ? `<NextContinuationToken>+/=&amp;${end}</NextContinuationToken>` : "";
@@ -143,7 +146,11 @@ if (import.meta.main) {
   let matched = 0;
   let held = Promise.withResolvers<string>();
   const waiting: (() => void)[] = [];
-  const answer = (req: http.IncomingMessage, body: Buffer): [number, string | Buffer, string?] => {
+  const answer = (
+    req: http.IncomingMessage,
+    body: Buffer,
+    fault?: Fault | null,
+  ): [number, string | Buffer, string?] => {
     if (req.url === "/set") {
       set = { ...set, ...JSON.parse(body.toString()) };
       const requests = JSON.stringify(seen);
@@ -152,19 +159,31 @@ if (import.meta.main) {
       held = Promise.withResolvers();
       return [200, requests];
     }
+    if (req.url === "/objects") {
+      return [200, JSON.stringify(set.objects)];
+    }
     const { range } = req.headers;
-    seen.push(decodeURIComponent(req.url ?? "") + (range ? ` ${range}` : ""));
+    const isPut = req.method === "PUT";
+    seen.push(
+      (isPut ? "PUT " : "") + decodeURIComponent(req.url ?? "") + (range ? ` ${range}` : ""),
+    );
     const url = new URL(req.url ?? "", "http://localhost");
     const key = decodeURIComponent(url.pathname.split("/").slice(2).join("/"));
     const object = set.objects[key];
     const isList = url.searchParams.get("list-type") === "2";
-    const missing = key ? object == null : !isList;
+    const missing = key ? object == null && !isPut : !isList;
     const no =
       refusal(set, req, body) ??
       (missing ? [key ? 404 : 400, key ? "NoSuchKey" : "InvalidArgument"] : null);
     if (no) {
       const [status, code, more = ""] = no;
       return [status, `<Error><Code>${code}</Code><Message>No: ${code}</Message>${more}</Error>`];
+    }
+    if (isPut) {
+      if (!fault?.status && !fault?.hold) {
+        set.objects[key] = body.toString("base64");
+      }
+      return [200, ""];
     }
     if (object == null) {
       return [200, listing(set, url.searchParams)];
@@ -187,14 +206,23 @@ if (import.meta.main) {
         void held.promise.then((url) => res.end(url));
         return;
       }
-      const [status, whole, range] = answer(req, Buffer.concat(parts));
+      const { on, each } = set.faults ?? { on: "", each: [] };
+      const isOurs = ["/set", "/objects"].includes(req.url ?? "");
+      const isFor = !isOurs && decodeURIComponent(req.url ?? "").includes(on);
+      const fault = isFor ? each[matched++] : null;
+      const [status, whole, range] = answer(req, Buffer.concat(parts), fault);
+      if (fault?.drop) {
+        res.socket?.destroy();
+        return;
+      }
+      if (fault?.hold && req.method === "PUT") {
+        held.resolve(decodeURIComponent(req.url ?? ""));
+        return;
+      }
       const text =
         set.change && typeof whole === "string"
           ? whole.replaceAll(set.change.from, set.change.to)
           : whole;
-      const { on, each } = set.faults ?? { on: "", each: [] };
-      const isFor = req.url !== "/set" && decodeURIComponent(req.url ?? "").includes(on);
-      const fault = isFor ? each[matched++] : null;
       let data = Buffer.from(text);
       if (fault?.flip) {
         data[0]! ^= 1;

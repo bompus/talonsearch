@@ -1,4 +1,4 @@
-//! Reads a store in an S3 bucket.
+//! Reads and writes a store in an S3 bucket.
 //!
 //! Nothing a service answers is trusted: sizes are limited, and names must be of what was asked for.
 //! No key, token or signature gets into a message: `Keys` cannot be printed, and of a refusal only the
@@ -8,11 +8,11 @@ use crate::backup::{hex, time_name};
 use crate::config::fail;
 use ring::{digest, hmac};
 use std::cell::{Cell, RefCell};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::env::{self, VarError};
 use std::fmt::Write as _;
 use std::hash::{BuildHasher as _, RandomState};
-use std::io::{self, ErrorKind, Read as _};
+use std::io::{self, ErrorKind, Read, Seek};
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use talonsearch_cdc_common::http::{Client, Method, Response};
@@ -31,10 +31,12 @@ const MAX_REFUSAL: u64 = 64 << 10;
 /// Services refuse a request that is this far from their own time, or a little further.
 const CLOCK_OFF: u64 = 5 * 60;
 /// What a refusal may say. Any other code is left out, as it could repeat what was sent.
-const CODES: [&str; 20] = [
+const CODES: [&str; 25] = [
     "AccessDenied",
     "AuthorizationHeaderMalformed",
+    "BadDigest",
     "BadRequest",
+    "EntityTooLarge",
     "ExpiredToken",
     "InternalError",
     "InvalidAccessKeyId",
@@ -47,17 +49,23 @@ const CODES: [&str; 20] = [
     "NoSuchKey",
     "NotImplemented",
     "PermanentRedirect",
+    "QuotaExceeded",
     "RequestTimeTooSkewed",
+    "RequestTimeout",
     "ServiceUnavailable",
     "SignatureDoesNotMatch",
     "SlowDown",
     "TemporaryRedirect",
+    "XAmzContentSHA256Mismatch",
 ];
 /// Of the error for an object that is not there. `NotFound` would pass for a backup that was deleted a
 /// moment ago, and it would go unlisted.
 pub(crate) const GONE: ErrorKind = ErrorKind::StaleNetworkFileHandle;
 /// The SHA-256 of no body.
 const NO_BODY: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+
+/// What a request sends: a reader, how many bytes, and their SHA-256.
+type Sent<'a> = (&'a mut dyn Read, u64, &'a str);
 
 type Env<'a> = &'a dyn Fn(&str) -> io::Result<Option<String>>;
 
@@ -178,6 +186,26 @@ impl Bucket {
             .map_err(|e| self.cannot_read(key, &e))
     }
 
+    /// Stores all of `from` as an object, in place of one that is there. The service compares it with
+    /// the hash, and has the whole object or none of it.
+    pub(crate) fn put(
+        &self,
+        key: &str,
+        from: &mut (impl Read + Seek),
+        sha256: &str,
+    ) -> io::Result<()> {
+        let object = format!("{}{key}", self.path);
+        let done = self.retry(&|| Ok(()), || {
+            let size = from.seek(io::SeekFrom::End(0))?;
+            from.rewind()?;
+            let mut client = self.client.borrow_mut();
+            let answer = self.send(&mut client, &object, &[], None, Some((from, size, sha256)))?;
+            // Or the connection could not serve the next request.
+            io::copy(&mut answer.take(MAX_REFUSAL), &mut io::sink()).map(drop)
+        });
+        done.map_err(|e| io::Error::new(e.kind(), format!("cannot write {}: {e}", self.shown(key))))
+    }
+
     /// Gives `sink` the bytes of an object from `have` on, and adds them to `have`. After a broken
     /// connection it goes on from there. Stops soon after `max` bytes, or where the object ends. The
     /// inner error is the one of `sink`. `NotSeekable` means that only the whole object can be had.
@@ -205,7 +233,7 @@ impl Bucket {
         let mut client = self.client.borrow_mut();
         let range = (*have > 0).then(|| format!("bytes={have}-"));
         let object = format!("{}{key}", self.path);
-        let mut answer = self.send(&mut client, &object, &[], range.as_deref())?;
+        let mut answer = self.send(&mut client, &object, &[], range.as_deref(), None)?;
         let mut skip = 0;
         if answer.status() == 200 {
             // The whole object, also when a part was asked for.
@@ -279,28 +307,38 @@ impl Bucket {
 
     /// The names right under a key, sorted, or none when nothing is there.
     pub(crate) fn names(&self, key: &str) -> io::Result<Vec<String>> {
-        self.list(key).map_err(|e| self.cannot_read(key, &e))
+        let found = self.list(key, true).map_err(|e| self.cannot_read(key, &e))?;
+        Ok(found.into_keys().collect())
+    }
+
+    /// The sizes of all objects under a key, however deep, by the last part of their names.
+    pub(crate) fn sizes(&self, key: &str) -> io::Result<BTreeMap<String, u64>> {
+        let found = self.list(key, false).map_err(|e| self.cannot_read(key, &e))?;
+        let last = |name: String| name.rsplit('/').next().unwrap_or_default().to_owned();
+        Ok(found.into_iter().map(|(name, size)| (last(name), size)).collect())
     }
 
     fn cannot_read(&self, key: &str, e: &io::Error) -> io::Error {
         io::Error::new(e.kind(), format!("cannot read {}: {e}", self.shown(key)))
     }
 
-    fn list(&self, key: &str) -> io::Result<Vec<String>> {
+    /// Names after `key`, with sizes: those right under it, or all.
+    fn list(&self, key: &str, only_next: bool) -> io::Result<BTreeMap<String, u64>> {
         let slash = if key.is_empty() { "" } else { "/" };
         let prefix = format!("{}{key}{slash}", self.path);
-        let mut names = BTreeSet::new();
+        let mut names = BTreeMap::new();
         let mut token: Option<String> = None;
         let mut seen = BTreeSet::new();
         let mut left = MAX_LISTING;
         for _ in 0..MAX_PAGES {
-            let mut query = vec![("list-type", "2"), ("delimiter", "/"), ("prefix", &prefix)];
+            let mut query = vec![("list-type", "2"), ("prefix", &prefix)];
+            query.extend(only_next.then_some(("delimiter", "/")));
             query.extend(token.as_deref().map(|t| ("continuation-token", t)));
             let page = self.request("", &query, MAX_PAGE.min(left))?;
             left -= page.len();
-            token = read_page(&page, &prefix, &mut names)?;
+            token = read_page(&page, &prefix, only_next, &mut names)?;
             let Some(next) = &token else {
-                return Ok(names.into_iter().collect());
+                return Ok(names);
             };
             if !seen.insert(next.clone()) {
                 return Err(bad("the listing does not advance"));
@@ -314,7 +352,7 @@ impl Bucket {
         self.retry(&|| Ok(()), || {
             let mut client = self.client.borrow_mut();
             let mut body = Vec::new();
-            let answer = self.send(&mut client, object, query, None)?;
+            let answer = self.send(&mut client, object, query, None, None)?;
             answer.take(max as u64 + 1).read_to_end(&mut body)?;
             if body.len() > max {
                 return Err(bad(format!("the service sent more than {max} bytes")));
@@ -323,28 +361,34 @@ impl Bucket {
         })
     }
 
-    /// Asks once, and makes an error of every answer but 200, and 206 when `range` is given.
+    /// Asks once, or stores `sent`, and makes an error of every answer but 200, and 206 when `range`
+    /// is given.
     fn send<'c>(
         &self,
         client: &'c mut Client,
         object: &str,
         query: &[(&str, &str)],
         range: Option<&str>,
+        sent: Option<Sent>,
     ) -> io::Result<Response<'c>> {
         let host = client.authority().to_owned();
         let path = format!("/{}/{}", self.name, escape(object, true));
         let query = query_string(query);
         let now = SystemTime::now();
         let stamp = time_name(now).replace('-', "");
+        let (method, sha256, body) = match sent {
+            Some((from, size, sha256)) => (Method::Put, sha256, Some((from, size))),
+            None => (Method::Get, NO_BODY, None),
+        };
         let mut headers = vec![("host", &*host)];
         headers.extend(range.map(|r| ("range", r)));
-        headers.extend([("x-amz-content-sha256", NO_BODY), ("x-amz-date", &stamp)]);
+        headers.extend([("x-amz-content-sha256", sha256), ("x-amz-date", &stamp)]);
         headers.extend(self.keys.token.as_deref().map(|t| ("x-amz-security-token", t)));
-        let authorization = self.keys.sign(&stamp, &path, &query, &headers);
+        let authorization = self.keys.sign(&stamp, method, &path, &query, &headers);
         // The client sends `host` itself.
         headers[0] = ("authorization", &authorization);
         let target = if query.is_empty() { path } else { format!("{path}?{query}") };
-        let mut answer = client.send(Method::Get, &target, &headers, None)?;
+        let mut answer = client.send(method, &target, &headers, body)?;
         self.reached.set(true);
         let status = answer.status();
         if status == 200 || status == 206 && range.is_some() {
@@ -380,7 +424,10 @@ impl Bucket {
         let kind = match status {
             404 if code == "NoSuchKey" => GONE,
             416 if range.is_some() => ErrorKind::NotSeekable,
-            429 | 500.. => ErrorKind::ResourceBusy,
+            // The second when what was sent came too slowly.
+            429 | 500.. | 400 if status != 400 || code == "RequestTimeout" => {
+                ErrorKind::ResourceBusy
+            }
             _ => ErrorKind::Other,
         };
         Err(io::Error::new(kind, text))
@@ -417,15 +464,26 @@ impl Keys {
         })
     }
 
-    /// The `authorization` header, by Signature Version 4, of a GET without a body. `path` and
-    /// `query` are escaped, and `headers` are sorted.
-    fn sign(&self, stamp: &str, path: &str, query: &str, headers: &[(&str, &str)]) -> String {
-        let mut request = format!("GET\n{path}\n{query}\n");
+    /// The `authorization` header, by Signature Version 4. `path` and `query` are escaped, and
+    /// `headers` are sorted and have the hash of the body.
+    fn sign(
+        &self,
+        stamp: &str,
+        method: Method,
+        path: &str,
+        query: &str,
+        headers: &[(&str, &str)],
+    ) -> String {
+        let mut request = format!("{}\n{path}\n{query}\n", method.as_str());
+        let mut sha256 = "";
         for (name, value) in headers {
+            if *name == "x-amz-content-sha256" {
+                sha256 = value;
+            }
             let _ = writeln!(request, "{name}:{value}");
         }
         let signed = headers.iter().map(|(name, _)| *name).collect::<Vec<_>>().join(";");
-        let _ = write!(request, "\n{signed}\n{NO_BODY}");
+        let _ = write!(request, "\n{signed}\n{sha256}");
 
         let scope = [&stamp[..8], &self.region, "s3", "aws4_request"];
         let key = scope
@@ -507,46 +565,71 @@ fn http_date(text: &str) -> Option<u64> {
     Some(days.checked_sub(719_469)? * 86_400 + time)
 }
 
-/// Adds the names in one page of a listing, without `prefix`, and returns the token for the next.
+/// Adds the names and sizes in one page of a listing, without `prefix`, and returns the token for the
+/// next. With `only_next`, a name with a slash in it was not asked for.
 fn read_page(
     page: &[u8],
     prefix: &str,
-    names: &mut BTreeSet<String>,
+    only_next: bool,
+    names: &mut BTreeMap<String, u64>,
 ) -> io::Result<Option<String>> {
     let (mut more, mut token) = (None, None);
-    elements(page, |path, text| {
-        let name = match path {
-            ["ListBucketResult", "IsTruncated"] if more.is_none() => {
-                more = Some(text.to_owned());
-                return Ok(());
-            }
-            ["ListBucketResult", "NextContinuationToken"] if token.is_none() => {
-                token = Some(unescape(text)?);
-                return Ok(());
-            }
-            ["ListBucketResult", "IsTruncated" | "NextContinuationToken"] => {
-                return Err(bad("the listing says twice whether it is complete"));
-            }
-            ["ListBucketResult", "Contents", "Key"] => unescape(text)?,
-            ["ListBucketResult", "CommonPrefixes", "Prefix"] => {
-                let mut name = unescape(text)?;
-                if name.pop() != Some('/') {
-                    return Err(bad("the listing has a directory without a slash"));
-                }
-                name
-            }
-            _ => return Ok(()),
+    // Of the object that is being read. One begins where a part comes for the second time.
+    let mut object = (None, None);
+    let mut add = |(name, size): (Option<String>, Option<u64>)| {
+        let name = name.ok_or_else(|| bad("the listing has an object without a name"))?;
+        let size = match size {
+            None if !only_next => return Err(bad("the listing has an object without a size")),
+            size => size.unwrap_or_default(),
         };
         match name.strip_prefix(prefix) {
             // The object that some tools make for an empty directory.
             Some("") => {}
-            Some(name) if !name.contains('/') => {
-                names.insert(name.to_owned());
+            Some(name) if !(only_next && name.contains('/')) => {
+                names.insert(name.to_owned(), size);
             }
             _ => return Err(bad("the listing has a name that was not asked for")),
         }
         Ok(())
+    };
+    elements(page, |path, text| {
+        match path {
+            ["ListBucketResult", "IsTruncated"] if more.is_none() => {
+                more = Some(text.to_owned());
+            }
+            ["ListBucketResult", "NextContinuationToken"] if token.is_none() => {
+                token = Some(unescape(text)?);
+            }
+            ["ListBucketResult", "IsTruncated" | "NextContinuationToken"] => {
+                return Err(bad("the listing says twice whether it is complete"));
+            }
+            ["ListBucketResult", "Contents", "Key"] => {
+                if object.0.is_some() {
+                    add(std::mem::take(&mut object))?;
+                }
+                object.0 = Some(unescape(text)?);
+            }
+            ["ListBucketResult", "Contents", "Size"] => {
+                if object.1.is_some() {
+                    add(std::mem::take(&mut object))?;
+                }
+                let size = text.parse().map_err(|_| bad("the listing has a wrong size"))?;
+                object.1 = Some(size);
+            }
+            ["ListBucketResult", "CommonPrefixes", "Prefix"] if only_next => {
+                let mut name = unescape(text)?;
+                if name.pop() != Some('/') {
+                    return Err(bad("the listing has a directory without a slash"));
+                }
+                add((Some(name), None))?;
+            }
+            _ => {}
+        }
+        Ok(())
     })?;
+    if object != (None, None) {
+        add(object)?;
+    }
     match (more.as_deref(), token) {
         (Some("false"), None) => Ok(None),
         (Some("true"), Some(token)) if !token.is_empty() => Ok(Some(token)),
@@ -656,7 +739,7 @@ mod tests {
                 vec![("host", host), ("x-amz-content-sha256", NO_BODY), ("x-amz-date", stamp)];
             headers.extend(more);
             headers.sort_unstable();
-            keys.sign(stamp, &escape(path, true), &query_string(query), &headers)
+            keys.sign(stamp, Method::Get, &escape(path, true), &query_string(query), &headers)
         };
         assert_eq!(
             sign(aws, "/test.txt", &[], Some(("range", "bytes=0-9"))),
@@ -774,6 +857,26 @@ mod tests {
             let made = sign(host, path, query, more);
             assert!(made.ends_with(&format!("Signature={signature}")), "{host}{path} {query:?}");
         }
+    }
+
+    /// Also from the examples of AWS.
+    #[test]
+    fn signs_what_is_sent() {
+        let region = "us-east-1".to_owned();
+        let keys = Keys { id: ID.into(), secret: SECRET.into(), token: None, region };
+        let sha256 = hex(digest::digest(&digest::SHA256, b"Welcome to Amazon S3.").as_ref());
+        let headers = [
+            ("date", "Fri, 24 May 2013 00:00:00 GMT"),
+            ("host", "examplebucket.s3.amazonaws.com"),
+            ("x-amz-content-sha256", &sha256),
+            ("x-amz-date", "20130524T000000Z"),
+            ("x-amz-storage-class", "REDUCED_REDUNDANCY"),
+        ];
+        let path = escape("/test$file.text", true);
+        let made = keys.sign("20130524T000000Z", Method::Put, &path, "", &headers);
+        assert!(made.ends_with(
+            "Signature=98ad721746da40c64f1a55b78f14c238d841ea1380cd77a1b5971af0ece108bd"
+        ));
     }
 
     fn open(at: &str, set: &[(&str, &str)]) -> Result<Bucket, String> {
@@ -959,10 +1062,44 @@ mod tests {
     }
 
     fn page(inside: &str) -> io::Result<(Vec<String>, Option<String>)> {
-        let mut names = BTreeSet::new();
+        page_of(inside, true).map(|(names, next)| (names.into_keys().collect(), next))
+    }
+
+    fn page_of(
+        inside: &str,
+        only_next: bool,
+    ) -> io::Result<(BTreeMap<String, u64>, Option<String>)> {
+        let mut names = BTreeMap::new();
         let page = format!("<?xml version=\"1.0\"?>\n<ListBucketResult xmlns=\"http://s3/\">{inside}</ListBucketResult>\n");
-        let next = read_page(page.as_bytes(), "a&b/", &mut names)?;
-        Ok((names.into_iter().collect(), next))
+        let next = read_page(page.as_bytes(), "a&b/", only_next, &mut names)?;
+        Ok((names, next))
+    }
+
+    #[test]
+    fn reads_sizes_in_any_order() {
+        let sizes = |inside: &str| {
+            page_of(&format!("<IsTruncated>false</IsTruncated>{inside}"), false)
+                .map(|(names, _)| names.into_iter().collect::<Vec<_>>())
+        };
+        let (key, size) = (|k| format!("<Key>a&amp;b/{k}</Key>"), |n| format!("<Size>{n}</Size>"));
+        let object = |parts: [String; 2]| format!("<Contents>{}</Contents>", parts.concat());
+        for objects in [
+            [object([key("c/d"), size("7")]), object([key("e"), size("0")])],
+            [object([size("7"), key("c/d")]), object([size("0"), key("e")])],
+            [object([key("c/d"), size("7")]), object([size("0"), key("e")])],
+        ] {
+            assert_eq!(sizes(&objects.concat()).unwrap(), [("c/d".into(), 7), ("e".into(), 0)]);
+        }
+        for wrong in [
+            object([key("c"), String::new()]),
+            object([size("1"), String::new()]),
+            object([key("c"), size("-1")]),
+            object([key("c"), size("")]),
+            [object([key("c"), String::new()]), object([key("d"), size("1")])].concat(),
+            object(["<Key>other</Key>".into(), size("1")]),
+        ] {
+            assert!(sizes(&wrong).is_err(), "{wrong}");
+        }
     }
 
     #[test]
@@ -1027,7 +1164,7 @@ mod tests {
             "<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult> more",
             "<ListBucketResult",
         ] {
-            assert!(read_page(whole.as_bytes(), "", &mut BTreeSet::new()).is_err(), "{whole}");
+            assert!(read_page(whole.as_bytes(), "", true, &mut BTreeMap::new()).is_err(), "{whole}");
         }
         assert!(elements(b"<a>\xff</a>", |_, _| Ok(())).is_err());
     }

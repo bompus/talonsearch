@@ -51,7 +51,7 @@ COMMANDS:
   list-backups <dir> [index...]
                              List the backups in a directory
   restore <index> <dir>      Put the newest backup in place, after checking every file
-                             These two also read a copy of the directory in an S3 bucket:
+                             In place of a directory these three take a path in an S3 bucket:
                              s3://bucket/path?endpoint=https://host&region=name
 
 OPTIONS:
@@ -59,7 +59,8 @@ OPTIONS:
   --url <url>                init: database to read tables from
   --force                    init: replace an existing config file
                              restore: replace an existing index
-  --keep <n>                 backup: of each index, delete those older than the newest n
+  --keep <n>                 backup: of each index, delete those older than the newest n. Not in
+                             a bucket
   --at <time>                restore: the newest backup up to this time in UTC, such as 2026-12-22
                              or 2026-12-22T17:00
   --replace                  import: also delete documents the file does not contain
@@ -96,9 +97,9 @@ fn help_for(command: &str) -> Option<String> {
     const INDENT: &str = "                             ";
     let (_, example) = EXAMPLES.iter().find(|(name, _)| *name == command)?;
     let is_command = |word: &str| EXAMPLES.iter().any(|(name, _)| *name == word);
-    // These two share the lines about buckets.
-    let pair = ["list-backups", "restore"];
-    let is_mine = |w: &str| w == command || (pair.contains(&w) && pair.contains(&command));
+    // These share the lines about buckets.
+    let three = ["backup", "list-backups", "restore"];
+    let is_mine = |w: &str| w == command || (three.contains(&w) && three.contains(&command));
 
     let mut out = String::new();
     let (mut left, mut keep) = (INDENT, true);
@@ -562,9 +563,13 @@ fn cmd_search(args: &Args, cfg: &Config, words: &[String]) -> io::Result<()> {
 
 fn cmd_backup(args: &Args, cfg: &Config, words: &[String]) -> io::Result<()> {
     let [to, names @ ..] = words else {
-        return Err(fail("usage: talonsearch backup <dir> [index...]"));
+        return Err(fail("usage: talonsearch backup <dir or s3://bucket/path> [index...]"));
     };
     let store = backup::Store::new(to)?;
+    if args.keep.is_some() {
+        // Before anything is copied.
+        store.dir_to_delete_in()?;
+    }
     let (mut out, mut failed) = (Vec::new(), Vec::new());
     let mut list: Vec<&IndexConfig> = Vec::new();
     if names.is_empty() {
@@ -608,7 +613,7 @@ fn cmd_list_backups(words: &[String]) -> io::Result<()> {
     let [from, names @ ..] = words else {
         return Err(fail("usage: talonsearch list-backups <dir or s3://bucket/path> [index...]"));
     };
-    let store = backup::Store::to_read(from)?;
+    let store = backup::Store::new(from)?;
     let names = if names.is_empty() {
         store.indexes()?
     } else {
@@ -642,7 +647,7 @@ fn cmd_restore(args: &Args, cfg: &Config, words: &[String]) -> io::Result<()> {
         return Err(fail("usage: talonsearch restore <index> <dir or s3://bucket/path>"));
     };
     let idx = cfg.index(name)?;
-    let store = backup::Store::to_read(from)?;
+    let store = backup::Store::new(from)?;
     let found = backup::restore(cfg, idx, &store, args.at.as_deref(), args.force)
         .map_err(|e| at(idx, &e))?;
     print_json(&json!({"index": name, "at": found.at, "documents": found.documents}));

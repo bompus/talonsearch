@@ -8,7 +8,7 @@
 //! files/c0/c07b....zst                          one that is packed
 //! indexes/products/2026-12-22T17-00-00Z.json    a backup: the names, sizes and hashes of its files
 //! talonsearch-backups                           makes the directory ours; locked while it is used
-//! new                                           what a backup is writing
+//! new                                           what a backup is writing, not in a bucket
 //! ```
 //!
 //! A segment never changes, so it is stored once however many backups have it, and every backup is
@@ -110,7 +110,7 @@ pub(crate) struct Store {
 enum Place {
     /// May be on another disk or a network mount.
     Dir(PathBuf),
-    /// Only for listing and restoring.
+    /// Of an S3 service. Nothing in it is ever deleted.
     Bucket(Box<Bucket>),
 }
 
@@ -129,30 +129,29 @@ fn list_key(index: &str, at: &str) -> String {
     format!("indexes/{index}/{at}.json")
 }
 
-fn not_yet(scheme: &str) -> io::Error {
-    fail(format!("`{scheme}://` is not supported yet; back up to a directory and copy that"))
-}
+/// What a bucket has under `files/` when a backup begins, and what that backup adds: sizes by name.
+/// Empty for a directory, where a look at the file tells more.
+type InBucket = BTreeMap<String, u64>;
 
 impl Store {
     pub(crate) fn new(at: &str) -> io::Result<Self> {
-        if let Some((scheme, _)) = at.split_once("://") {
-            return Err(not_yet(scheme));
-        }
-        Ok(Self { place: Place::Dir(PathBuf::from(at)) })
+        let place = match at.split_once("://") {
+            None => Place::Dir(PathBuf::from(at)),
+            Some(("s3", _)) => Place::Bucket(Box::new(Bucket::new(at)?)),
+            Some((scheme, _)) => {
+                return Err(fail(format!(
+                    "`{scheme}://` is not supported; give a directory or s3://bucket/path"
+                )));
+            }
+        };
+        Ok(Self { place })
     }
 
-    /// Also takes a bucket.
-    pub(crate) fn to_read(at: &str) -> io::Result<Self> {
-        if at.starts_with("s3://") {
-            return Ok(Self { place: Place::Bucket(Box::new(Bucket::new(at)?)) });
-        }
-        Self::new(at)
-    }
-
-    fn dir(&self) -> io::Result<&Path> {
+    /// The directory, for what only works in one.
+    pub(crate) fn dir_to_delete_in(&self) -> io::Result<&Path> {
         match &self.place {
             Place::Dir(root) => Ok(root),
-            Place::Bucket(_) => Err(not_yet("s3")),
+            Place::Bucket(_) => Err(fail("`--keep` does not work with a bucket yet; leave it out")),
         }
     }
 
@@ -164,10 +163,25 @@ impl Store {
         }
     }
 
-    /// Keeps other backups, and so any deleting, out of the store. Makes an empty or missing
-    /// directory a store, and refuses one with other files, as backups delete what they do not need.
-    fn lock_for_backup(&self, data_dir: &Path) -> io::Result<File> {
-        let root = self.dir()?;
+    /// Makes an empty or missing directory a store, and refuses one with other files, as backups
+    /// delete what they do not need. The lock keeps other backups, and so any deleting, out of a
+    /// directory. A bucket needs none: its files have the hash of their content as names.
+    fn open_for_backup(&self, data_dir: &Path) -> io::Result<(Option<File>, InBucket)> {
+        let root = match &self.place {
+            Place::Dir(root) => root,
+            Place::Bucket(bucket) => {
+                let names = bucket.names("")?;
+                if names.is_empty() {
+                    put(bucket, MARK, &mut io::empty())?;
+                } else if !names.iter().any(|n| n == MARK) {
+                    return Err(fail(format!(
+                        "{} has other files in it; give a new or an empty path",
+                        bucket.shown("")
+                    )));
+                }
+                return Ok((None, bucket.sizes("files")?));
+            }
+        };
         // Before anything is created.
         let whole = std::path::absolute(root)?;
         refuse_inside(data_dir, root, whole.ancestors().find_map(|dir| dir.canonicalize().ok()))?;
@@ -183,7 +197,7 @@ impl Store {
         }
         let file = private().read(true).create(true).open(mark)?;
         lock(&file, false, "another backup to this directory is running")?;
-        Ok(file)
+        Ok((Some(file), InBucket::new()))
     }
 
     /// Keeps files from being deleted while they are read. A store without the file has none that
@@ -208,82 +222,63 @@ impl Store {
         }
     }
 
-    /// Creates the file that `keep` gives its name.
-    fn create_new(&self) -> io::Result<File> {
-        let new = self.dir()?.join("new");
-        match fs::remove_file(&new) {
-            Err(e) if e.kind() != ErrorKind::NotFound => return Err(e),
-            _ => {}
-        }
-        private().create_new(true).open(new)
-    }
-
-    /// Writes a new file that `keep` can give its name. `like` is the one of the last backup.
-    fn write_new(
-        &self,
-        from: &mut File,
-        packer: &mut FramePacker,
-        like: Option<&StoredFile>,
-    ) -> io::Result<StoredFile> {
-        let mut to = self.create_new()?;
-        let (mut hash, mut size) = (Context::new(&SHA256), 0);
-        packer.pack(from, &mut to, &mut |part| {
-            hash.update(part);
-            size += part.len() as u64;
-        })?;
-        let sha256 = hex(hash.finish().as_ref());
-        let mut packed = Some(to.stream_position()?).filter(|p| size > 0 && p * 10 <= size * 9);
-        if let Some(like) = like.filter(|f| f.sha256 == sha256) {
-            // It is damaged or gone, and earlier backups look for it in this form.
-            packed = like.packed.and(Some(to.stream_position()?));
-        }
-        if packed.is_none() {
-            from.rewind()?;
-            to.set_len(0)?;
-            to.rewind()?;
-            if copy_hashed(from, &mut to)? != sha256 {
-                return Err(fail(
-                    "a file was not the same when read again: the disk may be failing",
-                ));
+    /// Gives the file `new` its key. In a directory, where `new` must be too, a power loss can undo that
+    /// until the directory is synced.
+    fn keep(&self, new: &Path, key: &str) -> io::Result<()> {
+        match &self.place {
+            Place::Dir(root) => {
+                let path = path_of(root, key);
+                make_dir(path.parent().unwrap_or(root))?;
+                fs::rename(new, path)
             }
+            Place::Bucket(bucket) => put(bucket, key, &mut File::open(new)?),
         }
-        to.sync_all()?;
-        Ok(StoredFile { size, sha256, packed })
-    }
-
-    /// Gives the new file its key. A power loss can undo that until its directory is synced.
-    fn keep(&self, key: &str) -> io::Result<()> {
-        let root = self.dir()?;
-        let path = path_of(root, key);
-        make_dir(path.parent().unwrap_or(root))?;
-        fs::rename(root.join("new"), path)
     }
 
     /// Writes the list of a backup, all of whose files are there, so that a power loss cannot leave
     /// it without one of them.
     fn put_list(&self, list: &List) -> io::Result<()> {
-        let root = self.dir()?;
         let backup = &list.backup;
+        let key = list_key(&backup.index, &backup.at);
+        let raw = serde_json::to_vec(list).map_err(io::Error::other)?;
+        let root = match &self.place {
+            Place::Dir(root) => root,
+            Place::Bucket(bucket) => {
+                put(bucket, &key, &mut io::Cursor::new(raw))?;
+                // Without a list that can be read there is no backup.
+                if self.read(&backup.index, &backup.at)?.sha256()? == list.sha256 {
+                    return Ok(());
+                }
+                return Err(fail(format!(
+                    "{} is of another backup, made in the same second; run it again",
+                    bucket.shown(&key)
+                )));
+            }
+        };
         let files = root.join("files");
         // Also those of files that an earlier backup stored, as it may have been stopped before this.
         let mut dirs: HashSet<PathBuf> =
             backup.files.values().map(|f| files.join(&f.sha256[..2])).collect();
         dirs.insert(files);
-        dirs.insert(root.to_path_buf());
+        dirs.insert(root.clone());
         dirs.iter().try_for_each(|d| sync_dir(d))?;
-        let mut new = self.create_new()?;
-        new.write_all(&serde_json::to_vec(list).map_err(io::Error::other)?)?;
-        new.sync_all()?;
-        self.keep(&list_key(&backup.index, &backup.at))?;
+        let new = root.join("new");
+        let mut file = create_new(&new)?;
+        file.write_all(&raw)?;
+        file.sync_all()?;
+        self.keep(&new, &key)?;
         sync_dir(&path_of(root, &lists_key(&backup.index)))?;
         sync_dir(&root.join("indexes"))?;
         sync_dir(root)
     }
 
-    /// The file as the store has it, if it is there and whole. Reads it when that has not been done for
-    /// a while, or when it is packed and `like`, the one of the last backup, had another size.
+    /// The file as the store has it, if it is there and whole. In a directory, reads it when that has
+    /// not been done for a while, or when it is packed and `like`, the one of the last backup, had
+    /// another size. A bucket compares each file with its hash when it is sent, and has all of it or
+    /// nothing, so only the size is looked at there, as another program may have copied it.
     fn find(
         &self,
+        in_bucket: &InBucket,
         sha256: &str,
         size: u64,
         like: Option<&StoredFile>,
@@ -291,7 +286,19 @@ impl Store {
         for is_packed in [true, false] {
             let mut file =
                 StoredFile { size, sha256: sha256.to_owned(), packed: is_packed.then_some(0) };
-            let path = path_of(self.dir()?, &file.key());
+            let Place::Dir(root) = &self.place else {
+                let Some(&stored) = in_bucket.get(&file.name()) else {
+                    continue;
+                };
+                file.packed = is_packed.then_some(stored);
+                let listed = like.filter(|f| f.name() == file.name()).map(StoredFile::stored);
+                // One of a stopped backup is in no list yet.
+                if stored == listed.unwrap_or(if is_packed { stored } else { size }) {
+                    return Ok(Some(file));
+                }
+                continue;
+            };
+            let path = path_of(root, &file.key());
             let Ok(m) = fs::metadata(&path) else {
                 continue;
             };
@@ -417,7 +424,7 @@ impl Store {
     /// files that no backup of any index has. Returns how many backups went. Nothing goes when any
     /// list cannot be read, since it may be the one that needs a file.
     fn prune(&self, index: &str, keep: usize) -> io::Result<usize> {
-        let root = self.dir()?;
+        let root = self.dir_to_delete_in()?;
         let times = self.times(index)?;
         if times.len() <= keep {
             return Ok(0);
@@ -454,6 +461,51 @@ impl Store {
         }
         Ok(old.len())
     }
+}
+
+/// Creates the file that `keep` gives its name.
+fn create_new(new: &Path) -> io::Result<File> {
+    match fs::remove_file(new) {
+        Err(e) if e.kind() != ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
+    private().create_new(true).open(new)
+}
+
+/// Writes a new file that `keep` can give its name. `like` is the one of the last backup.
+fn write_new(
+    new: &Path,
+    from: &mut File,
+    packer: &mut FramePacker,
+    like: Option<&StoredFile>,
+) -> io::Result<StoredFile> {
+    let mut to = create_new(new)?;
+    let (mut hash, mut size) = (Context::new(&SHA256), 0);
+    packer.pack(from, &mut to, &mut |part| {
+        hash.update(part);
+        size += part.len() as u64;
+    })?;
+    let sha256 = hex(hash.finish().as_ref());
+    let mut packed = Some(to.stream_position()?).filter(|p| size > 0 && p * 10 <= size * 9);
+    if let Some(like) = like.filter(|f| f.sha256 == sha256) {
+        // It is damaged or gone, and earlier backups look for it in this form.
+        packed = like.packed.and(Some(to.stream_position()?));
+    }
+    if packed.is_none() {
+        from.rewind()?;
+        to.set_len(0)?;
+        to.rewind()?;
+        if copy_hashed(from, &mut to)? != sha256 {
+            return Err(fail("a file was not the same when read again: the disk may be failing"));
+        }
+    }
+    to.sync_all()?;
+    Ok(StoredFile { size, sha256, packed })
+}
+
+fn put(bucket: &Bucket, key: &str, from: &mut (impl Read + Seek)) -> io::Result<()> {
+    let sha256 = copy_hashed(from, &mut io::sink())?;
+    bucket.put(key, from, &sha256)
 }
 
 fn refuse_inside(data_dir: &Path, root: &Path, dir: Option<PathBuf>) -> io::Result<()> {
@@ -662,7 +714,7 @@ pub(crate) fn take(
     if !dir.join("manifest.json").exists() {
         return Err(fail("it has not been built yet"));
     }
-    let _lock = store.lock_for_backup(&cfg.data_dir)?;
+    let (_lock, mut in_bucket) = store.open_for_backup(&cfg.data_dir)?;
     // Its lock also keeps others from `frozen_dir`, until that is gone.
     let mut known = Known::open(cfg, idx)?;
     let last = store.times(&idx.name)?.pop();
@@ -683,8 +735,19 @@ pub(crate) fn take(
     if frozen_dir.exists() {
         fs::remove_dir_all(&frozen_dir)?;
     }
-    let taken = freeze(&dir, &frozen_dir)
-        .and_then(|frozen| copy_to_store(&dir, &frozen_dir, &frozen, store, &mut known, idx, at));
+    // Renamed into a directory, so it must be on the same disk. From here it is sent to a bucket.
+    let new = match &store.place {
+        Place::Dir(root) => root.join("new"),
+        Place::Bucket(_) => cfg.data_dir.join(format!(".{}.backup.new", idx.name)),
+    };
+    let taken = freeze(&dir, &frozen_dir).and_then(|frozen| {
+        let from = Source { dir: &dir, frozen_dir: &frozen_dir, frozen: &frozen, new: &new };
+        copy_to_store(&from, store, &mut in_bucket, &mut known, idx, at)
+    });
+    if matches!(store.place, Place::Bucket(_)) {
+        // The next backup replaces it.
+        let _ = fs::remove_file(&new);
+    }
     if frozen_dir.exists() {
         // The next backup tries again.
         let _ = fs::remove_dir_all(&frozen_dir);
@@ -699,11 +762,19 @@ pub(crate) fn take(
     Ok(Taken { backup, stored, deleted })
 }
 
+/// What a backup copies.
+struct Source<'a> {
+    dir: &'a Path,
+    frozen_dir: &'a Path,
+    frozen: &'a Frozen,
+    /// Where it writes a file before that gets its key.
+    new: &'a Path,
+}
+
 fn copy_to_store(
-    dir: &Path,
-    frozen_dir: &Path,
-    frozen: &Frozen,
+    &Source { dir, frozen_dir, frozen, new }: &Source,
     store: &Store,
+    in_bucket: &mut InBucket,
     known: &mut Known,
     idx: &IndexConfig,
     at: String,
@@ -726,19 +797,19 @@ fn copy_to_store(
             .map(|(_, h)| h.clone());
         let like = last.as_ref().and_then(|b| b.files.get(&name));
         let mut found = match &before {
-            Some(hash) => store.find(hash, size, like)?,
+            Some(hash) => store.find(in_bucket, hash, size, like)?,
             None => None,
         };
         // One like it is there, so hash it first: a copy of a file that the store has would need space
         // for nothing.
         if found.is_none() && like.is_some_and(|f| f.size == size) {
             let hash = copy_hashed(&mut File::open(&path)?, &mut io::sink())?;
-            found = store.find(&hash, size, like)?;
+            found = store.find(in_bucket, &hash, size, like)?;
         }
         let is_new = found.is_none();
         let mut stored_file = match found {
             Some(file) => file,
-            None => store.write_new(&mut File::open(&path)?, &mut packer, like)?,
+            None => write_new(new, &mut File::open(&path)?, &mut packer, like)?,
         };
         if before.is_some_and(|b| b != stored_file.sha256) {
             return Err(fail(format!(
@@ -747,10 +818,13 @@ fn copy_to_store(
             )));
         }
         if is_new {
-            if let Some(same) = store.find(&stored_file.sha256, size, like)? {
+            if let Some(same) = store.find(in_bucket, &stored_file.sha256, size, like)? {
                 stored_file = same;
             } else {
-                store.keep(&stored_file.key())?;
+                store.keep(new, &stored_file.key())?;
+                if matches!(store.place, Place::Bucket(_)) {
+                    in_bucket.insert(stored_file.name(), stored_file.stored());
+                }
                 stored += stored_file.stored();
             }
         }
