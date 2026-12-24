@@ -1,0 +1,345 @@
+/** Reads and checks what a caller sends to a search route: query parameters and JSON bodies. */
+import { missingTenant } from "./batch.ts";
+import type { AnyDoc, FilterSpec, SimpleSearchOptions } from "./types.ts";
+
+export class BadRequestError extends Error {
+  readonly code: string;
+  constructor(code: string, message: string) {
+    super(message);
+    this.code = code;
+  }
+}
+
+export function parseStrictUintParam(name: string, raw: string | null): number | undefined {
+  if (raw === null || raw === "") {
+    return undefined;
+  }
+  // `Number` also reads blanks, as 0, and forms such as 0x7.
+  const n = /^\d+$/.test(raw) ? Number(raw) : NaN;
+  if (!(n <= 0xffff_ffff)) {
+    throw new BadRequestError(
+      "invalid_filter",
+      `invalid \`${name}\` query parameter "${raw}": expected non-negative 32-bit integer`,
+    );
+  }
+  return n;
+}
+
+/** A filter in the query string. With two values for one, the caller could mean either. */
+function filterParam(params: URLSearchParams, key: string): string | null {
+  if (params.getAll(key).length > 1) {
+    throw new BadRequestError("invalid_filter", `query parameter \`${key}\` is repeated`);
+  }
+  return params.get(key);
+}
+
+export function filterFromParams(
+  params: URLSearchParams,
+  filterFields: ReadonlySet<string>,
+): FilterSpec {
+  // No prototype, so that a field called `__proto__` is one like the others.
+  const out = Object.create(null) as FilterSpec & AnyDoc;
+  for (const key of ["tenant_id", "year_min", "year_max"] as const) {
+    const raw = filterParam(params, key);
+    if (key === "tenant_id" && raw?.trim() === "") {
+      throw new BadRequestError("invalid_filter", missingTenant(key));
+    }
+    const n = parseStrictUintParam(key, raw);
+    if (n !== undefined) {
+      out[key] = n;
+    }
+  }
+  for (const key of ["status", "category"] as const) {
+    const raw = filterParam(params, key);
+    if (raw) {
+      out[key] = raw;
+    }
+  }
+  for (const key of filterFields) {
+    if (!ALLOWED_GET_PARAMS.has(key) && params.has(key)) {
+      // The backend knows whether this is the tenant. It refuses one that is undefined.
+      out[key] = filterParam(params, key) || undefined;
+    }
+  }
+  return out;
+}
+
+export function parseBoolParam(name: string, raw: string | null, defaultValue: boolean): boolean {
+  if (raw === null || raw === "") {
+    return defaultValue;
+  }
+  const lower = raw.toLowerCase();
+  if (lower === "1" || lower === "true") {
+    return true;
+  }
+  if (lower === "0" || lower === "false") {
+    return false;
+  }
+  throw new BadRequestError(
+    "invalid_param",
+    `invalid \`${name}\` query parameter "${raw}": expected true|false|1|0`,
+  );
+}
+
+export function clampLimit(raw: unknown, defaultLimit: number, maxLimit: number): number {
+  if (raw === undefined || raw === null || raw === "") {
+    return Math.min(defaultLimit, maxLimit);
+  }
+  const n = typeof raw === "number" ? raw : typeof raw === "string" ? Number(raw) : Number.NaN;
+  if (!Number.isFinite(n) || !Number.isInteger(n) || n < 1) {
+    throw new BadRequestError("invalid_limit", "invalid `limit`: expected integer >= 1");
+  }
+  return Math.min(n, maxLimit);
+}
+
+export function clampOffset(raw: unknown): number {
+  if (raw === undefined || raw === null || raw === "") {
+    return 0;
+  }
+  const n = typeof raw === "number" ? raw : typeof raw === "string" ? Number(raw) : Number.NaN;
+  if (!Number.isFinite(n) || !Number.isInteger(n) || n < 0 || n > 10_000) {
+    throw new BadRequestError("invalid_offset", "invalid `offset`: expected integer in 0..=10000");
+  }
+  return n;
+}
+
+const ALLOWED_FILTER_KEYS = new Set([
+  "tenant_id",
+  "tenant_ids",
+  "status",
+  "statuses",
+  "exclude_statuses",
+  "category",
+  "categories",
+  "exclude_categories",
+  "year_min",
+  "year_max",
+]);
+export const ALLOWED_GET_PARAMS = new Set([
+  "q",
+  "query",
+  "limit",
+  "offset",
+  "tenant_id",
+  "status",
+  "category",
+  "year_min",
+  "year_max",
+  "sort_by",
+  "exact_total",
+  "need_exact_total",
+  "facets",
+  "need_facets",
+  "proximity",
+  "enable_proximity_boost",
+  "highlight_body",
+  "snippets",
+  "highlight_pre",
+  "highlight_post",
+  "snippet_chars",
+  "w_title",
+  "w_code",
+  "w_body",
+  "include_docs",
+  "explain",
+]);
+export const ALLOWED_POST_KEYS = new Set([
+  "q",
+  "query",
+  "limit",
+  "offset",
+  "filter",
+  "exclude_terms",
+  "field_weights",
+  "sort_by",
+  "need_exact_total",
+  "need_facets",
+  "enable_proximity_boost",
+  "highlight_body",
+  "include_docs",
+  "highlight_pre",
+  "highlight_post",
+  "snippet_chars",
+  "explain",
+]);
+export const ALLOWED_QUERY_KINDS = new Set([
+  "terms",
+  "phrase",
+  "prefix",
+  "infix",
+  "infix_terms",
+  "fuzzy",
+  "match_all",
+]);
+const TEXT_ENCODER = new TextEncoder();
+
+export function parseStrictSortBy(raw: unknown): SimpleSearchOptions["sort_by"] {
+  if (raw === undefined || raw === null || raw === "") {
+    return undefined;
+  }
+  if (typeof raw !== "string") {
+    throw new BadRequestError(
+      "invalid_sort_by",
+      "sort_by must be one of relevance, year_desc, year_asc, id_asc, id_desc",
+    );
+  }
+  switch (raw) {
+    case "relevance":
+      return "relevance";
+    case "year_desc":
+    case "year:desc":
+      return "year_desc";
+    case "year_asc":
+    case "year:asc":
+      return "year_asc";
+    case "id_asc":
+    case "id:asc":
+      return "id_asc";
+    case "id_desc":
+    case "id:desc":
+      return "id_desc";
+    default:
+      throw new BadRequestError(
+        "invalid_sort_by",
+        "sort_by must be one of relevance, year_desc, year_asc, id_asc, id_desc",
+      );
+  }
+}
+
+export function parseStrictWeightParam(name: string, raw: string | null): number | undefined {
+  if (raw === null || raw === "") {
+    return undefined;
+  }
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n < 0) {
+    throw new BadRequestError(
+      "invalid_field_weights",
+      `invalid \`${name}\`: expected finite non-negative number`,
+    );
+  }
+  return n;
+}
+
+export function parseStrictBoolField(name: string, raw: unknown, fallback: boolean): boolean {
+  if (raw === undefined) {
+    return fallback;
+  }
+  if (typeof raw !== "boolean") {
+    throw new BadRequestError("invalid_param", `invalid \`${name}\`: expected boolean`);
+  }
+  return raw;
+}
+
+export function parseStrictFilterObject(
+  raw: unknown,
+  filterFields: ReadonlySet<string>,
+): FilterSpec {
+  if (raw === undefined || raw === null) {
+    return {};
+  }
+  if (typeof raw !== "object" || Array.isArray(raw)) {
+    throw new BadRequestError("invalid_filter", "`filter` must be a JSON object");
+  }
+  const obj = raw as Record<string, unknown>;
+  for (const key of Object.keys(obj)) {
+    if (!ALLOWED_FILTER_KEYS.has(key) && !filterFields.has(key)) {
+      throw new BadRequestError(
+        "invalid_filter",
+        `unknown filter field \`${key}\` (allowed: tenant_id, tenant_ids, status, statuses, exclude_statuses, category, categories, exclude_categories, year_min, year_max)`,
+      );
+    }
+  }
+  // No prototype, so that a field called `__proto__` is one like the others.
+  const out = Object.create(null) as FilterSpec & AnyDoc;
+  for (const key of filterFields) {
+    if (!ALLOWED_FILTER_KEYS.has(key) && Object.hasOwn(obj, key)) {
+      // The backend knows whether this is the tenant. It refuses one that is undefined.
+      out[key] = obj[key] ?? undefined;
+    }
+  }
+  for (const key of ["tenant_id", "tenant_ids"]) {
+    if (obj[key] === null) {
+      throw new BadRequestError("invalid_filter", missingTenant(key));
+    }
+  }
+  for (const key of ["tenant_id", "year_min", "year_max"] as const) {
+    const val = obj[key];
+    if (val === undefined || val === null) {
+      continue;
+    }
+    if (typeof val !== "number" || !Number.isInteger(val) || val < 0 || val > 0xffff_ffff) {
+      throw new BadRequestError(
+        "invalid_filter",
+        `filter.${key} must be a non-negative 32-bit integer`,
+      );
+    }
+    out[key] = val;
+  }
+  for (const key of ["status", "category"] as const) {
+    const val = obj[key];
+    if (val === undefined || val === null) {
+      continue;
+    }
+    if (typeof val !== "string") {
+      throw new BadRequestError("invalid_filter", `filter.${key} must be a string`);
+    }
+    out[key] = val;
+  }
+  if (obj["tenant_ids"] !== undefined) {
+    if (!Array.isArray(obj["tenant_ids"])) {
+      throw new BadRequestError("invalid_filter", "filter.tenant_ids must be an array of integers");
+    }
+    out.tenant_ids = obj["tenant_ids"].map((v) => {
+      if (typeof v !== "number" || !Number.isInteger(v) || v < 0 || v > 0xffff_ffff) {
+        throw new BadRequestError("invalid_filter", "filter.tenant_ids must contain u32 integers");
+      }
+      return v;
+    });
+  }
+  for (const key of ["statuses", "exclude_statuses", "categories", "exclude_categories"] as const) {
+    const val = obj[key];
+    if (val === undefined || val === null) {
+      continue;
+    }
+    if (!Array.isArray(val) || !val.every((x) => typeof x === "string")) {
+      throw new BadRequestError("invalid_filter", `filter.${key} must be an array of strings`);
+    }
+    out[key] = val;
+  }
+  return out;
+}
+
+export async function readBoundedText(req: Request, maxBodyBytes: number): Promise<string | null> {
+  if (!req.body) {
+    const text = await req.text();
+    return TEXT_ENCODER.encode(text).byteLength > maxBodyBytes ? null : text;
+  }
+  const reader = req.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) {
+        break;
+      }
+      if (value && value.byteLength > 0) {
+        total += value.byteLength;
+        if (total > maxBodyBytes) {
+          await reader.cancel().catch(() => {});
+          return null;
+        }
+        chunks.push(value);
+      }
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  const merged = new Uint8Array(total);
+  let off = 0;
+  for (const c of chunks) {
+    merged.set(c, off);
+    off += c.byteLength;
+  }
+  return new TextDecoder().decode(merged);
+}
