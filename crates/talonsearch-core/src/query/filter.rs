@@ -181,17 +181,6 @@ pub fn build_filter_bitmap<'a>(
     Some(Cow::Owned(acc))
 }
 
-/// Resolves the year of an internal doc in `seg` directly from `seg.roaring().years` (no docstore I/O).
-#[inline]
-pub(super) fn seg_doc_year(seg: &MmapSegment, internal_doc: u32) -> u32 {
-    for (&y, bm) in &seg.roaring().years {
-        if bm.contains(internal_doc) {
-            return y;
-        }
-    }
-    0
-}
-
 /// Collects matching docs of one segment. Setting a bit in a plain bit array costs a fraction of
 /// inserting into a compressed bitmap, so large sets are compressed once, at the end.
 pub(super) struct DocCollector {

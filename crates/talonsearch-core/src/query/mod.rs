@@ -11,7 +11,6 @@ use self::cursor::{just_below, Cutoff, InternalHit, ScoredDoc, ScoredMeta, Share
 use self::expand::{expand_everywhere, Expanded, Pattern};
 use self::filter::{
     build_excluded_bitmap, compute_facets, merge_into_opt_facets, resolve_filter_cached,
-    seg_doc_year,
 };
 use self::phrase::search_l1_phrase_scored;
 use self::profile::Recorder;
@@ -177,7 +176,7 @@ fn run_segments_scored<F>(
                 seg_idx,
                 internal_doc: sd.doc_id,
                 body_pos: sd.body_pos,
-                sort_year: if need_sort_year { seg_doc_year(seg, sd.doc_id) } else { 0 },
+                sort_year: if need_sort_year { seg.year(sd.doc_id) } else { 0 },
             })
             .collect();
         let seg_facets = facet_bm.map(|bm| compute_facets(seg, &bm, filter));

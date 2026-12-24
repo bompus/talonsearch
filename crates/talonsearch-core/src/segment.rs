@@ -3213,6 +3213,17 @@ impl MmapSegment {
         })
     }
 
+    /// The year of a document, for a search that sorts by it and so needs the bitmaps anyway.
+    pub(crate) fn year(&self, internal_doc: u32) -> u32 {
+        let maps = self.roaring();
+        let runs = self.sort_runs.get_or_init(|| SortRuns::new(maps, self.meta.doc_count));
+        if let Some(runs) = runs {
+            return SortRuns::at(&runs.years, internal_doc);
+        }
+        let year = maps.years.iter().find(|(_, docs)| docs.contains(internal_doc));
+        year.map_or(0, |(&y, _)| y)
+    }
+
     /// Where a document goes among those with equal scores.
     pub(crate) fn canonical_key(&self, internal_doc: u32) -> Option<CanonicalKey> {
         let docs = self.meta.doc_count;
