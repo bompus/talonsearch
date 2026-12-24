@@ -459,6 +459,11 @@ impl L0Memtable {
         self.inner.read().docs.get(slot as usize).map(|d| d.doc.clone())
     }
 
+    /// Where the document in a slot goes among those with equal scores.
+    pub(crate) fn canonical_key_at(&self, slot: u32) -> Option<CanonicalKey> {
+        self.inner.read().docs.get(slot as usize).map(|d| canonical_key(&d.doc))
+    }
+
     /// The caller's string ID of the document in a slot.
     pub fn key_at(&self, slot: u32) -> Option<String> {
         self.inner.read().docs.get(slot as usize).map(|d| d.doc.key.clone())
@@ -939,10 +944,10 @@ impl L0Hit {
     }
 }
 
-/// Order of documents with equal scores.
-type CanonicalKey = (u32, u64, u32, u64);
+/// Order of documents with equal scores: tenant, status, latest year, ID.
+pub(crate) type CanonicalKey = (u32, u64, u32, u64);
 
-fn canonical_key(doc: &DocInput) -> CanonicalKey {
+pub(crate) fn canonical_key(doc: &DocInput) -> CanonicalKey {
     (doc.tenant_id, pack_status_key(&doc.status), u32::MAX - doc.year, doc.id)
 }
 

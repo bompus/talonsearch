@@ -1,9 +1,10 @@
 //! A prefix, part of a word or a typo must find the same documents, with the same scores and in the
 //! same order, however those documents are spread over segments and memory.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use talonsearch_core::analyzer::{damerau_levenshtein_bounded, Analyzer};
+use talonsearch_core::segment::pack_status_key;
 use talonsearch_core::{
     DocInput, FieldMask, FieldWeights, FilterSpec, IndexSchema, QueryKind, SearchRequest, SortBy,
     TalonEngine,
@@ -376,4 +377,96 @@ fn words_sorted_by_id_score_one_everywhere() {
     let hits = eng.search(&req).hits;
     assert!(hits.iter().any(|h| h.id <= 20) && hits.iter().any(|h| h.id > 20));
     assert!(hits.iter().all(|h| h.score.to_bits() == 1f32.to_bits()));
+}
+
+/// Documents that all have the word `overtime`, with few different scores.
+fn tied(rng: &mut Rng, id: u64, tenants: usize) -> DocInput {
+    const STATUSES: [&str; 6] =
+        ["", "active", "archived", "awaiting approval", "awaiting payment", "awaiting review"];
+    let often = 1 + rng.below(2);
+    DocInput {
+        id,
+        tenant_id: rng.below(tenants) as u32,
+        status: rng.pick(&STATUSES).to_owned(),
+        year: [0, 2020, 2021, u32::MAX][rng.below(4)],
+        title: "one two three four five six".into(),
+        code: "a b c".into(),
+        body: ["overtime ".repeat(often), "word ".repeat(40 - often)].concat(),
+        ..DocInput::default()
+    }
+}
+
+/// Compares pages with an order made from the documents themselves. `every` is the step between the
+/// sizes and offsets of the pages.
+fn check_ties(seed: u64, docs: usize, tenants: usize, parts: usize, live: usize, every: usize) {
+    let mut rng = Rng(seed);
+    let docs: Vec<DocInput> = (1..=docs as u64).map(|id| tied(&mut rng, id, tenants)).collect();
+    let dir = TempDir::new(&format!("ties_{seed}_{parts}_{live}"));
+    let (saved, in_memory) = docs.split_at(if parts == 0 { 0 } else { docs.len() - live });
+    let parts = if parts == 0 { Vec::new() } else { split(&mut rng, saved, parts) };
+    let eng = index(&dir, &parts, in_memory);
+    let mut now: BTreeMap<u64, DocInput> = docs.iter().map(|d| (d.id, d.clone())).collect();
+    for place in ["as added", "with changes in memory", "with changes on disk"] {
+        match place {
+            "as added" => {}
+            "with changes in memory" => {
+                for _ in 0..docs.len() / 5 {
+                    let id = 1 + rng.below(docs.len()) as u64;
+                    if rng.below(3) == 0 {
+                        eng.delete_live(id).unwrap();
+                        now.remove(&id);
+                    } else {
+                        let d = tied(&mut rng, id, tenants);
+                        eng.upsert_live(d.clone()).unwrap();
+                        now.insert(id, d);
+                    }
+                }
+            }
+            _ => drop(eng.flush_l0(1).unwrap()),
+        }
+        let page = |limit: usize, offset: usize| -> Vec<(u64, u32)> {
+            let req = SearchRequest {
+                query: QueryKind::Terms {
+                    terms: vec!["overtime".into()],
+                    require_all: true,
+                    field_mask: FieldMask::All,
+                    highlight_body: false,
+                },
+                limit,
+                offset,
+                ..SearchRequest::default()
+            };
+            eng.search(&req).hits.iter().map(|h| (h.id, h.score.to_bits())).collect()
+        };
+        let mut want = page(1000, 0);
+        assert_eq!(want.len(), now.len());
+        assert_eq!(want.iter().map(|h| h.1).collect::<BTreeSet<_>>().len(), 2);
+        want.sort_by_key(|&(id, score)| {
+            let d = &now[&id];
+            let latest = std::cmp::Reverse(d.year);
+            (std::cmp::Reverse(score), d.tenant_id, pack_status_key(&d.status), latest, id)
+        });
+        for limit in (1..=want.len() + 1).step_by(every) {
+            for offset in (0..=want.len()).step_by(every) {
+                let end = want.len().min(offset + limit);
+                let context = || format!("seed {seed}, {place}: {limit} from {offset}");
+                assert_eq!(page(limit, offset), want[offset..end], "{}", context());
+            }
+        }
+    }
+}
+
+#[test]
+fn equal_scores_come_in_the_order_of_the_documents() {
+    for seed in 0..2 {
+        for (parts, live) in [(0, 0), (1, 0), (1, 9), (2, 0), (2, 9), (7, 0), (7, 9)] {
+            check_ties(seed, 40, 3, parts, live, 1);
+        }
+    }
+}
+
+/// With nearly every document alone in its tenant, a segment has too many runs to list.
+#[test]
+fn equal_scores_of_many_tenants_come_in_the_order_of_the_documents() {
+    check_ties(9, 900, 100_000, 3, 100, 41);
 }

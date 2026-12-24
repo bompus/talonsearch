@@ -29,9 +29,9 @@ use crate::doc::{
     DocInput, FacetCounts, FieldMask, FieldWeights, FilterSpec, QueryKind, ScoreExplain, SearchHit,
     SearchRequest, SearchResponse, SortBy, TermExplain, MAX_SEARCH_LIMIT,
 };
-use crate::memtable::{bm25f_weighted_score, L0Hit, L0Memtable};
+use crate::memtable::{bm25f_weighted_score, CanonicalKey, L0Hit, L0Memtable};
 use crate::schema::IndexSchema;
-use crate::segment::{pack_status_key, CachedFilter, MmapSegment, SegmentTombstones};
+use crate::segment::{CachedFilter, MmapSegment, SegmentTombstones};
 use bitpacking::{BitPacker, BitPacker4x};
 use rayon::prelude::*;
 use roaring::RoaringBitmap;
@@ -890,18 +890,13 @@ fn execute_search_multi_inner(
                     .windows(2)
                     .any(|w| w[0].score.to_bits() == w[1].score.to_bits() && unordered(w));
                 if has_cross_seg_tie {
-                    let cluster_key = |h: &InternalHit| -> (u32, u64, u32, u64) {
-                        let doc_opt = if h.seg_idx == usize::MAX {
-                            l0.doc_at(h.internal_doc)
+                    let cluster_key = |h: &InternalHit| -> CanonicalKey {
+                        let key = if h.seg_idx == usize::MAX {
+                            l0.canonical_key_at(h.internal_doc)
                         } else {
-                            segments[h.seg_idx].get_doc_by_internal_id(h.internal_doc)
+                            segments[h.seg_idx].canonical_key(h.internal_doc)
                         };
-                        match doc_opt {
-                            Some(d) => {
-                                (d.tenant_id, pack_status_key(&d.status), u32::MAX - d.year, d.id)
-                            }
-                            None => (u32::MAX, u64::MAX, u32::MAX, h.ext_id),
-                        }
+                        key.unwrap_or((u32::MAX, u64::MAX, u32::MAX, h.ext_id))
                     };
                     let mut i = 0usize;
                     while i < all_hits.len() && i < fetch_limit {
@@ -913,8 +908,8 @@ fn execute_search_multi_inner(
                         if all_hits[i..j].windows(2).any(unordered) {
                             // Each L1 segment's contiguous run is already sorted by canonical
                             // cluster key (internal_doc order). K-way merge only the `need`
-                            // winners inside `fetch_limit`, decoding at most `runs + need - 1`
-                            // docs instead of all `j - i` tied candidates.
+                            // winners inside `fetch_limit`, looking up at most `runs + need - 1`
+                            // keys instead of those of all `j - i` tied candidates.
                             let need = (fetch_limit - i).min(j - i);
                             let mut runs: Vec<Vec<InternalHit>> = Vec::new();
                             let mut pos = i;
@@ -929,7 +924,7 @@ fn execute_search_multi_inner(
                                     .map(|h| InternalHit { ..*h })
                                     .collect();
                                 if sidx == usize::MAX && run.len() > 1 {
-                                    let mut keyed: Vec<((u32, u64, u32, u64), usize)> = run
+                                    let mut keyed: Vec<(CanonicalKey, usize)> = run
                                         .iter()
                                         .enumerate()
                                         .map(|(ri, h)| (cluster_key(h), ri))

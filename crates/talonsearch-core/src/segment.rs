@@ -5,6 +5,7 @@ use crate::codec::{
 };
 use crate::dict::{build_dicts, InfixDict, TermDict, TermMeta};
 use crate::doc::{deserialize_null_default, DocInput, FilterSpec};
+use crate::memtable::{canonical_key, CanonicalKey};
 use crate::schema::IndexSchema;
 #[cfg(unix)]
 use memmap2::Advice;
@@ -22,7 +23,7 @@ use std::fs::{self, File};
 use std::hash::{BuildHasher, Hash};
 use std::io::{self, BufWriter, Seek, SeekFrom, Write};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use zstd::dict::{DecoderDictionary, EncoderDictionary};
 
@@ -2863,6 +2864,64 @@ fn decode_roaring_slice(file_bytes: &[u8]) -> io::Result<RoaringMaps> {
     Ok(RoaringMaps { tenants, statuses, categories, years })
 }
 
+/// How many sort keys a segment takes from its stored documents before it reads `roaring.bin` to
+/// make `SortRuns`. That takes as long as some hundred keys, so a program that opens an index for
+/// a few searches is better off without.
+const KEYS_UNPACKED: u32 = 256;
+
+/// Tenant, status and year of every document. Documents that have the same follow each other in a
+/// segment, so this holds only the first document of each run, with the value.
+struct SortRuns {
+    tenants: Vec<(u32, u32)>,
+    statuses: Vec<(u32, u64)>,
+    years: Vec<(u32, u32)>,
+}
+
+impl SortRuns {
+    /// `None` when there are so many runs that they would take over half a byte per document, or
+    /// when a document has no value or more than one.
+    fn new(maps: &RoaringMaps, docs: u32) -> Option<Self> {
+        Some(Self {
+            tenants: Self::runs(&maps.tenants, docs, |&t| t)?,
+            statuses: Self::runs(&maps.statuses, docs, |s| pack_status_key(s))?,
+            years: Self::runs(&maps.years, docs, |&y| y)?,
+        })
+    }
+
+    fn runs<K, V>(
+        map: &FxHashMap<K, RoaringBitmap>,
+        docs: u32,
+        value: impl Fn(&K) -> V,
+    ) -> Option<Vec<(u32, V)>> {
+        let most = docs as usize / 64 + 64;
+        let mut found = Vec::new();
+        for (k, bm) in map {
+            let mut docs_of_k = bm.iter();
+            while let Some(range) = docs_of_k.next_range() {
+                if found.len() == most {
+                    return None;
+                }
+                found.push((range, value(k)));
+            }
+        }
+        found.sort_unstable_by_key(|(range, _)| *range.start());
+        let mut next = 0;
+        let mut runs = Vec::with_capacity(found.len());
+        for (range, v) in found {
+            if *range.start() != next {
+                return None;
+            }
+            next = range.end() + 1;
+            runs.push((*range.start(), v));
+        }
+        (next == docs).then_some(runs)
+    }
+
+    fn at<V: Copy>(runs: &[(u32, V)], doc: u32) -> V {
+        runs[runs.partition_point(|&(first, _)| first <= doc) - 1].1
+    }
+}
+
 struct MmapDocstoreIndex {
     mmap: Mmap,
     is_u64: bool,
@@ -3001,6 +3060,9 @@ pub struct MmapSegment {
     infix_lazy: OnceLock<InfixDict>,
     roaring_mmap: Mmap,
     roaring_lazy: OnceLock<RoaringMaps>,
+    sort_runs: OnceLock<Option<SortRuns>>,
+    /// How many sort keys came from stored documents while `sort_runs` was not made.
+    keys_unpacked: AtomicU32,
     docstore_idx: MmapDocstoreIndex,
     docstore_dict_mmap: Option<Mmap>,
     docstore_ddict_lazy: OnceLock<Option<DecoderDictionary<'static>>>,
@@ -3126,6 +3188,8 @@ impl MmapSegment {
             infix_lazy: OnceLock::new(),
             roaring_mmap,
             roaring_lazy: OnceLock::new(),
+            sort_runs: OnceLock::new(),
+            keys_unpacked: AtomicU32::new(0),
             docstore_idx,
             docstore_dict_mmap,
             docstore_ddict_lazy: OnceLock::new(),
@@ -3147,6 +3211,34 @@ impl MmapSegment {
                 RoaringMaps::default()
             })
         })
+    }
+
+    /// Where a document goes among those with equal scores.
+    pub(crate) fn canonical_key(&self, internal_doc: u32) -> Option<CanonicalKey> {
+        let docs = self.meta.doc_count;
+        let runs = match (self.sort_runs.get(), self.roaring_lazy.get()) {
+            (Some(runs), _) => runs.as_ref(),
+            (None, Some(maps)) => self.sort_runs.get_or_init(|| SortRuns::new(maps, docs)).as_ref(),
+            (None, None) if self.keys_unpacked.fetch_add(1, Ordering::Relaxed) < KEYS_UNPACKED => {
+                None
+            }
+            // The runs do not need the bitmaps to stay in memory.
+            (None, None) => self
+                .sort_runs
+                .get_or_init(|| {
+                    SortRuns::new(&decode_roaring_slice(&self.roaring_mmap).ok()?, docs)
+                })
+                .as_ref(),
+        };
+        let Some(runs) = runs else {
+            return self.get_doc_by_internal_id(internal_doc).map(|d| canonical_key(&d));
+        };
+        Some((
+            SortRuns::at(&runs.tenants, internal_doc),
+            SortRuns::at(&runs.statuses, internal_doc),
+            u32::MAX - SortRuns::at(&runs.years, internal_doc),
+            self.external_id(internal_doc),
+        ))
     }
 
     #[inline]
