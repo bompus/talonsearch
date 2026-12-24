@@ -24,32 +24,37 @@ const WAL_TAG_DELETE: u8 = 2;
 const WAL_TAG_UPSERT_EXT: u8 = 3;
 
 #[derive(Serialize, Deserialize)]
-struct WalExtDoc<D> {
+struct WalExtDoc<D, S> {
     doc: D,
     #[serde(default)]
-    key: String,
+    key: S,
     #[serde(default)]
-    extra: String,
+    extra: S,
 }
 
-/// WAL tag and payload of one document.
-type WalFrame = (u8, Vec<u8>);
+/// About how many bytes the frame of `doc` takes: its text, the field names and some escapes.
+fn wal_frame_size(doc: &DocInput) -> usize {
+    let text = doc.title.len() + doc.code.len() + doc.body.len() + doc.key.len() + doc.extra.len();
+    text + text / 16 + 192
+}
 
-fn encode_wal_doc(doc: &DocInput) -> std::io::Result<WalFrame> {
-    let (tag, bytes) = if doc.key.is_empty() && doc.extra.is_empty() {
-        (WAL_TAG_UPSERT, serde_json::to_vec(doc))
-    } else {
-        let ext = WalExtDoc { doc, key: doc.key.clone(), extra: doc.extra.clone() };
-        (WAL_TAG_UPSERT_EXT, serde_json::to_vec(&ext))
-    };
-    Ok((tag, bytes.map_err(std::io::Error::other)?))
+fn push_wal_doc(out: &mut Vec<u8>, doc: &DocInput) -> std::io::Result<()> {
+    if doc.key.is_empty() && doc.extra.is_empty() {
+        return push_wal_frame(out, WAL_TAG_UPSERT, |out| {
+            serde_json::to_writer(out, doc).map_err(std::io::Error::other)
+        });
+    }
+    let ext = WalExtDoc { doc, key: &doc.key, extra: &doc.extra };
+    push_wal_frame(out, WAL_TAG_UPSERT_EXT, |out| {
+        serde_json::to_writer(out, &ext).map_err(std::io::Error::other)
+    })
 }
 
 fn decode_wal_doc(tag: u8, payload: &[u8]) -> Option<DocInput> {
     if tag == WAL_TAG_UPSERT {
         return serde_json::from_slice(payload).ok();
     }
-    let ext: WalExtDoc<DocInput> = serde_json::from_slice(payload).ok()?;
+    let ext: WalExtDoc<DocInput, String> = serde_json::from_slice(payload).ok()?;
     Some(DocInput { key: ext.key, extra: ext.extra, ..ext.doc })
 }
 
@@ -114,14 +119,20 @@ impl Wal {
     }
 }
 
-fn push_wal_frame(out: &mut Vec<u8>, tag: u8, payload: &[u8]) {
-    let mut h = Crc32::new();
-    h.update(&[tag]);
-    h.update(payload);
-    out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
-    out.extend_from_slice(&h.finalize().to_le_bytes());
+/// Adds a frame whose payload is what `write` appends.
+fn push_wal_frame(
+    out: &mut Vec<u8>,
+    tag: u8,
+    write: impl FnOnce(&mut Vec<u8>) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    let start = out.len();
+    out.extend_from_slice(&[0; WAL_FRAME_HEAD - 1]);
     out.push(tag);
-    out.extend_from_slice(payload);
+    write(out)?;
+    let (head, sum) = out[start..].split_at_mut(WAL_FRAME_HEAD - 1);
+    head[..4].copy_from_slice(&(sum.len() as u32 - 1).to_le_bytes());
+    head[4..].copy_from_slice(&crc32fast::hash(sum).to_le_bytes());
+    Ok(())
 }
 
 /// Reads WAL bytes `from..upto`, or up to the end of a shorter file.
@@ -363,30 +374,25 @@ impl L0Memtable {
     /// Batches of `>= 64` documents tokenize and serialize in parallel while preserving input order.
     pub fn insert_batch(&self, docs: Vec<DocInput>, schema: &IndexSchema) -> std::io::Result<u64> {
         let avgdl = self.avgdl();
-        let (payloads, prepared): (Vec<WalFrame>, Vec<PreparedL0Doc>) = if docs.len() >= 64 {
-            let encoded: std::io::Result<Vec<(WalFrame, PreparedL0Doc)>> = docs
+        let (frames, prepared): (Vec<u8>, Vec<PreparedL0Doc>) = if docs.len() >= 64 {
+            let encoded: std::io::Result<Vec<(Vec<u8>, PreparedL0Doc)>> = docs
                 .into_par_iter()
                 .map(|doc| {
-                    let payload = encode_wal_doc(&doc)?;
-                    let prep = prepare_l0_doc(doc, schema, avgdl);
-                    Ok((payload, prep))
+                    let mut frame = Vec::with_capacity(wal_frame_size(&doc));
+                    push_wal_doc(&mut frame, &doc)?;
+                    Ok((frame, prepare_l0_doc(doc, schema, avgdl)))
                 })
                 .collect();
-            encoded?.into_iter().unzip()
+            let (frames, prepared): (Vec<_>, _) = encoded?.into_iter().unzip();
+            (frames.concat(), prepared)
         } else {
-            let mut payloads = Vec::with_capacity(docs.len());
-            for d in &docs {
-                payloads.push(encode_wal_doc(d)?);
+            let mut frames = Vec::with_capacity(docs.iter().map(wal_frame_size).sum());
+            for doc in &docs {
+                push_wal_doc(&mut frames, doc)?;
             }
             let prepared = docs.into_iter().map(|doc| prepare_l0_doc(doc, schema, avgdl)).collect();
-            (payloads, prepared)
+            (frames, prepared)
         };
-
-        let mut frames =
-            Vec::with_capacity(payloads.iter().map(|(_, p)| p.len() + WAL_FRAME_HEAD).sum());
-        for (tag, payload) in payloads {
-            push_wal_frame(&mut frames, tag, &payload);
-        }
         let mut wal = self.wal.lock();
         let new_offset = self.append_wal(&mut wal, &frames)?;
         let mut guard = self.inner.write();
@@ -406,7 +412,10 @@ impl L0Memtable {
     pub fn delete_batch(&self, doc_ids: &[u64]) -> std::io::Result<u64> {
         let mut frames = Vec::with_capacity(doc_ids.len() * (WAL_FRAME_HEAD + 8));
         for id in doc_ids {
-            push_wal_frame(&mut frames, WAL_TAG_DELETE, &id.to_le_bytes());
+            push_wal_frame(&mut frames, WAL_TAG_DELETE, |out| {
+                out.extend_from_slice(&id.to_le_bytes());
+                Ok(())
+            })?;
         }
         let mut wal = self.wal.lock();
         let new_offset = self.append_wal(&mut wal, &frames)?;
@@ -1534,6 +1543,34 @@ pub fn best_weighted_proximity_masked(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Logs of earlier versions are read back, so the bytes of a frame are fixed.
+    #[test]
+    fn a_batch_writes_the_same_log_bytes_in_either_path() {
+        let plain = DocInput { id: 7, title: "Zürich \"a\"\n".into(), ..DocInput::default() };
+        let mapped =
+            DocInput { key: "k-é".into(), extra: r#"{"price":1}"#.into(), ..plain.clone() };
+        let json = r#"{"id":7,"tenant_id":0,"category":"","status":"","year":0,"code":"","title":"Zürich \"a\"\n","body":""}"#;
+        let ext = format!(r#"{{"doc":{json},"key":"k-é","extra":"{{\"price\":1}}"}}"#);
+        let mut pair = Vec::new();
+        for (tag, payload) in [(1, json), (3, ext.as_str())] {
+            let summed = [&[tag], payload.as_bytes()].concat();
+            pair.extend((payload.len() as u32).to_le_bytes());
+            pair.extend(crc32fast::hash(&summed).to_le_bytes());
+            pair.extend(summed);
+        }
+        let path = std::env::temp_dir().join(format!("talon_frames_{}.wal", std::process::id()));
+        for pairs in [1, 40] {
+            let _ = std::fs::remove_file(&path);
+            let schema = IndexSchema::default();
+            let (mem, ..) =
+                L0Memtable::open_with_mode(Some(&path), true, u64::MAX, &schema, [1.0; 3]).unwrap();
+            let docs = (0..pairs).flat_map(|_| [plain.clone(), mapped.clone()]).collect();
+            mem.insert_batch(docs, &schema).unwrap();
+            assert!(std::fs::read(&path).unwrap() == pair.repeat(pairs));
+        }
+        std::fs::remove_file(&path).unwrap();
+    }
 
     #[test]
     fn prepares_words_that_repeat_and_share_a_stem() {
