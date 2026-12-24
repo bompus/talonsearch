@@ -192,6 +192,9 @@ type SearchOptions struct {
 	Explain              bool          `json:"explain,omitempty"`
 	// Profile adds SearchResponse.Profile: where the search spent its time.
 	Profile bool `json:"profile,omitempty"`
+	// CorrectTypos takes words of six letters or more that no document has for near ones. See
+	// SearchResponse.Corrected.
+	CorrectTypos bool `json:"correct_typos,omitempty"`
 }
 
 // SearchHit is one ranked result returned by Search or MultiSearch.
@@ -366,6 +369,14 @@ type SearchResponse struct {
 	Facets    json.RawMessage `json:"facets,omitempty"`
 	// Profile is set with SearchOptions.Profile.
 	Profile json.RawMessage `json:"profile,omitempty"`
+	// Corrected is set with SearchOptions.CorrectTypos, when a word was taken for another one.
+	Corrected []Correction `json:"corrected,omitempty"`
+}
+
+// Correction is a word of the search, in lowercase, that no document has, and what it was taken for.
+type Correction struct {
+	Word     string `json:"word"`
+	TakenFor string `json:"taken_for"`
 }
 
 // SegmentMeta reports aggregate corpus metrics for an index.

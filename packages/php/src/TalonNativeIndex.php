@@ -217,8 +217,8 @@ final class TalonNativeIndex
     }
 
     /**
-     * @param array<string, mixed> $options limit, offset, filter, need_exact_total, need_facets, enable_proximity_boost, highlight_body, include_docs
-     * @return array{hits: list<array<string, mixed>>, total_hits: int, facets?: array<string, mixed>|null}
+     * @param array<string, mixed> $options limit, offset, filter, need_exact_total, need_facets, enable_proximity_boost, highlight_body, include_docs, correct_typos
+     * @return array{hits: list<array<string, mixed>>, total_hits: int, facets?: array<string, mixed>|null, corrected?: list<array{word: string, taken_for: string}>}
      */
     public function search(string $query, array $options = []): array
     {
@@ -239,6 +239,7 @@ final class TalonNativeIndex
         $includeDocs = (bool) ($options['include_docs'] ?? false);
         $explain = (bool) ($options['explain'] ?? false);
         $profile = (bool) ($options['profile'] ?? false);
+        $correctTypos = (bool) ($options['correct_typos'] ?? false);
         $sortBy = isset($options['sort_by']) ? (string) $options['sort_by'] : null;
         // The binary fast path takes only these keys and returns only integer IDs; the engine reads
         // (and checks) every other filter, and refuses a tenant that is null.
@@ -248,6 +249,7 @@ final class TalonNativeIndex
             || array_diff(array_keys($filter), self::FAST_FILTER_KEYS) !== [];
         $hasExtendedOpts = $explain
             || $profile
+            || $correctTypos
             || isset($options['field_weights'])
             || ($sortBy !== null && $sortBy !== 'relevance')
             || !empty($options['exclude_terms'])
@@ -324,6 +326,7 @@ final class TalonNativeIndex
             'include_docs' => $includeDocs,
             'explain' => $explain,
             'profile' => $profile,
+            'correct_typos' => $correctTypos,
         ];
         if ($filter !== []) {
             $cmd['filter'] = $filter;
@@ -333,7 +336,7 @@ final class TalonNativeIndex
                 $cmd[$optKey] = $options[$optKey];
             }
         }
-        /** @var array{hits: list<array<string, mixed>>, total_hits: int, facets?: array<string, mixed>|null} */
+        /** @var array{hits: list<array<string, mixed>>, total_hits: int, facets?: array<string, mixed>|null, corrected?: list<array{word: string, taken_for: string}>} */
         return $this->execJson($cmd)['search'];
     }
 

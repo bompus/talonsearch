@@ -43,6 +43,9 @@ function exerciseMapped(callable $call, string $label): void
     assertTrue($call('getDoc', $mug['uuid']) == $mug, "{$label}: mapped document round trip");
     $hit = $call('search', '@name mug', ['filter' => ['account_id' => 7], 'include_docs' => true])['hits'][0];
     assertTrue($hit['id'] === $mug['uuid'] && $hit['doc']['price'] === 12.5, "{$label}: mapped search");
+    $typo = $call('search', 'enamle mug', ['correct_typos' => true]);
+    assertTrue($typo['corrected'] === [['word' => 'enamle', 'taken_for' => 'enamel']] && $typo['hits'][0]['id'] === $mug['uuid'], "{$label}: corrected search");
+    assertTrue(!isset($call('search', 'enamle mug')['corrected']), "{$label}: correction only when asked");
     assertTrue($call('search', 'mug')['hits'][0]['id'] === $mug['uuid'], "{$label}: default search returns string ID");
     assertTrue($call('search', 'mug', ['filter' => ['account_id' => 8]])['hits'] === [], "{$label}: mapped filter");
     assertTrue(str_contains($message(fn() => $call('search', 'mug', ['filter' => ['account_id' => null]])), 'filter `account_id` has no value'), "{$label}: null filter fails closed");
@@ -258,6 +261,9 @@ try {
                 $refusal = $e->getMessage();
             }
             assertTrue(str_contains($refusal, 'the most is 256'), 'FFI refuses a phrase of 257 words');
+
+            $typo = $live->search('famliy', ['correct_typos' => true]);
+            assertTrue($typo['corrected'][0]['taken_for'] === 'family' && $live->search('famliy')['hits'] === [], 'FFI corrected search');
 
             $infix = $live->search('@(title,code) *ueen*');
             assertTrue(($infix['hits'][0]['id'] ?? 0) === 2, 'FFI infix');

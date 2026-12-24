@@ -325,6 +325,24 @@ describe("talonsearch client transports + hybrid state.shm sync", () => {
       expect(found).toEqual(same);
       expect(found.facets).toBeDefined();
       expect(found.hits[0]?.snippet).toContain("<mark>");
+      const corrected = [{ word: "famliy", taken_for: "family" }];
+      const typo = { q: "famliy", correct_typos: true };
+      const near = await http.search("articles", "famliy", { correct_typos: true });
+      expect(near).toEqual({ ...(await http.search("articles", "family")), corrected });
+      expect(await http.msearch("articles", [typo, { q: "famliy" }])).toMatchObject({
+        results: [near, { total_hits: 0 }],
+      });
+      const asTerms = {
+        query: { kind: "terms" as const, terms: ["famliy"] },
+        correct_typos: true,
+      };
+      expect(await http.searchStructured("articles", asTerms)).toEqual(near);
+      const byGet = `http://127.0.0.1:${httpPort}/indexes/articles/search?q=famliy&correct_typos=1`;
+      expect(await (await fetch(byGet)).json()).toEqual(near);
+      expect(liveReader.search("famliy", { correct_typos: true }).corrected).toEqual(corrected);
+      expect(liveReader.searchStructured(asTerms).corrected).toEqual(corrected);
+      expect(liveReader.msearch([typo]).results[0]?.corrected).toEqual(corrected);
+      expect(liveReader.search("family", { correct_typos: true })).not.toHaveProperty("corrected");
       const refusal = async (body: object) => (await post(body))[1].error;
       expect(await refusal({ ...short, need_facets: false })).toContain("duplicate field");
       expect(await refusal({ q: "family", limt: 5 })).toBe(

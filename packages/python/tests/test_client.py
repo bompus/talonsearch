@@ -53,6 +53,10 @@ class TalonPythonClientTest(unittest.TestCase):
         self.assertEqual((hit["id"], hit["doc"]["price"]), (MUG["uuid"], 12.5))
         self.assertEqual(idx.search("mug")["hits"][0]["id"], MUG["uuid"])
         self.assertEqual(idx.search("mug", filter={"account_id": 8})["hits"], [])
+        corrected = [{"word": "enamle", "taken_for": "enamel"}]
+        typo = idx.search("enamle mug", correct_typos=True)
+        self.assertEqual((typo["corrected"], typo["hits"][0]["id"]), (corrected, MUG["uuid"]))
+        self.assertNotIn("corrected", idx.search("enamle mug"))
         with self.assertRaises(RuntimeError):
             idx.search("mug", filter={"account_id": None})
 
@@ -243,6 +247,10 @@ class TalonPythonClientTest(unittest.TestCase):
                             live.search("family", filter={"tenant": 7})
                         with self.assertRaisesRegex(RuntimeError, "the most is 256"):
                             live.search('"' + "family " * 257 + '"')
+
+                        typo = live.search("famliy", correct_typos=True)
+                        self.assertEqual(typo["corrected"][0]["taken_for"], "family")
+                        self.assertEqual(live.search("famliy")["hits"], [])
 
                         infix = live.search("@(title,code) *ueen*")
                         self.assertEqual(infix["hits"][0]["id"], 2)

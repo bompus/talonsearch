@@ -87,6 +87,12 @@ async function exercise(idx: TalonIndex<Product, string> | TalonNativeIndex<Prod
     .hits[0];
   expect(hit?.id).toBe(MUG.uuid);
   expect(hit?.doc?.price).toBe(12.5);
+  const typo = await idx.search("enamle mug", { correct_typos: true });
+  expect(typo).toMatchObject({
+    hits: [{ id: MUG.uuid }],
+    corrected: [{ word: "enamle", taken_for: "enamel" }],
+  });
+  expect(await idx.search("enamle mug")).not.toHaveProperty("corrected");
   // The default-options path must not leak the hashed internal ID.
   expect((await idx.search("plate")).hits[0]?.id).toBe(PLATE.uuid);
   expect((await idx.search("plate", { filter: { state: { not: "active" } } })).hits).toEqual([]);

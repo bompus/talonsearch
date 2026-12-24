@@ -130,6 +130,27 @@ describe("talonsearch/handler (Fetch + Node adapters)", () => {
     const snipData = (await snipGet.json()) as SearchResponse;
     expect(snipData.hits[0]?.snippet).toContain("<mark>family</mark>");
 
+    // A corrected word, by GET and by POST with text or structured.
+    const typo = { correct_typos: true };
+    const terms = { kind: "terms", terms: ["famliy"] };
+    for (const request of [
+      new Request("http://localhost/search?q=famliy&correct_typos=true"),
+      ...[{ q: "famliy" }, { query: terms }].map(
+        (q) =>
+          new Request("http://localhost/search", {
+            method: "POST",
+            body: JSON.stringify({ ...q, ...typo }),
+          }),
+      ),
+    ]) {
+      expect(await (await handler(request)).json()).toMatchObject({
+        hits: [{ id: 1 }],
+        corrected: [{ word: "famliy", taken_for: "family" }],
+      });
+    }
+    const literal = await handler(new Request("http://localhost/search?q=famliy"));
+    expect(await literal.json()).toEqual({ hits: [], total_hits: 0 });
+
     // 8. Fail-closed unknown GET param, unknown filter key, limit < 1, and include_docs
     const badUnknownParam = await handler(new Request("http://localhost/search?q=family&tenant=7"));
     expect(badUnknownParam.status).toBe(400);

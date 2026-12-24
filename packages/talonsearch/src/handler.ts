@@ -332,6 +332,7 @@ export function createTalonHandler(
       let highlightBody: boolean;
       let includeDocs: boolean;
       let explain = false;
+      let correctTypos = false;
       let sortBy: SimpleSearchOptions["sort_by"];
       let fieldWeights: SimpleSearchOptions["field_weights"];
       let excludeTerms: string[] | undefined;
@@ -399,6 +400,7 @@ export function createTalonHandler(
         );
         includeDocs = parseBoolParam("include_docs", params.get("include_docs"), false);
         explain = parseBoolParam("explain", params.get("explain"), false);
+        correctTypos = parseBoolParam("correct_typos", params.get("correct_typos"), false);
       } else {
         const contentLen = Number(req.headers.get("content-length") ?? "0");
         if (Number.isFinite(contentLen) && contentLen > maxBodyBytes) {
@@ -452,6 +454,7 @@ export function createTalonHandler(
         highlightBody = parseStrictBoolField("highlight_body", body["highlight_body"], false);
         includeDocs = parseStrictBoolField("include_docs", body["include_docs"], false);
         explain = parseStrictBoolField("explain", body["explain"], false);
+        correctTypos = parseStrictBoolField("correct_typos", body["correct_typos"], false);
         sortBy = parseStrictSortBy(body["sort_by"]);
         if (body["field_weights"] !== undefined && body["field_weights"] !== null) {
           if (typeof body["field_weights"] !== "object" || Array.isArray(body["field_weights"])) {
@@ -558,6 +561,7 @@ export function createTalonHandler(
             ...(highlightPost !== undefined ? { highlight_post: highlightPost } : {}),
             ...(snippetChars !== undefined ? { snippet_chars: snippetChars } : {}),
             explain,
+            correct_typos: correctTypos,
           };
         } else {
           throw new BadRequestError(
@@ -618,6 +622,7 @@ export function createTalonHandler(
               ...(highlightPost !== undefined ? { highlight_post: highlightPost } : {}),
               ...(snippetChars !== undefined ? { snippet_chars: snippetChars } : {}),
               explain,
+              correct_typos: correctTypos,
             });
       return jsonResponse(200, result, corsOrigin);
     } catch (err) {

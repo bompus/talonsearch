@@ -260,6 +260,13 @@ func exerciseMapped(t *testing.T, idx mappedIndex) {
 	if res.Hits[0].Key != mug.UUID || got != mug {
 		t.Fatalf("mapped search: %+v %+v", res.Hits[0], got)
 	}
+	for _, ask := range []bool{true, false} {
+		res, err = idx.search("enamle mug", &SearchOptions{CorrectTypos: ask})
+		must(err)
+		if len(res.Hits) != 1 || (len(res.Corrected) == 1) != ask || ask && res.Corrected[0] != (Correction{"enamle", "enamel"}) {
+			t.Fatalf("search with a typo, CorrectTypos %v: %+v", ask, res)
+		}
+	}
 	if res, err = idx.search("mug", nil); err != nil || res.Hits[0].Key != mug.UUID {
 		t.Fatalf("default search must return the string ID: %+v %v", res, err)
 	}

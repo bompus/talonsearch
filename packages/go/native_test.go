@@ -59,6 +59,11 @@ func TestNativeIndexAndLiveShmSync(t *testing.T) {
 		t.Fatalf("expected a phrase of 257 words to be refused, got %v", err)
 	}
 
+	typo, err := live.Search("famliy", &SearchOptions{CorrectTypos: true})
+	if err != nil || len(typo.Hits) != 1 || len(typo.Corrected) != 1 || typo.Corrected[0].TakenFor != "family" {
+		t.Fatalf("corrected Search unexpected: %+v err=%v", typo, err)
+	}
+
 	// Multi-tenant isolation on fast path
 	other, err := live.Search("family | leave", &SearchOptions{
 		Limit:          10,

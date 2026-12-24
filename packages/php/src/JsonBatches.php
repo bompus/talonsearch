@@ -12,7 +12,7 @@ final class JsonBatches
     private const SEARCH_OPTIONS = [
         'limit', 'offset', 'filter', 'exclude_terms', 'field_weights', 'sort_by', 'need_exact_total',
         'need_facets', 'enable_proximity_boost', 'highlight_body', 'include_docs', 'highlight_pre',
-        'highlight_post', 'snippet_chars', 'explain', 'profile',
+        'highlight_post', 'snippet_chars', 'explain', 'profile', 'correct_typos',
     ];
     private const FILTERS = [
         'tenant_id', 'tenant_ids', 'status', 'statuses', 'exclude_statuses', 'category', 'categories',

@@ -74,6 +74,7 @@ const SHARED = {
   snippet_chars: true,
   explain: true,
   profile: true,
+  correct_typos: true,
 } as const;
 const SEARCH = namesOf<SimpleSearchOptions>({ highlight_body: true, ...SHARED });
 const STRUCTURED = namesOf<SearchRequest>({ query: true, ...SHARED });

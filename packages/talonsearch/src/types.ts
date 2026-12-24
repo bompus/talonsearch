@@ -191,6 +191,8 @@ export interface SearchRequest {
   explain?: boolean;
   /** Adds `profile` to the response: where the search spent its time. */
   profile?: boolean;
+  /** Takes words of six letters or more that no document has for near ones. See `corrected`. */
+  correct_typos?: boolean;
 }
 
 /** Options for string-parsed queries (`search(q, opts)`). */
@@ -212,6 +214,8 @@ export interface SimpleSearchOptions {
   explain?: boolean;
   /** Adds `profile` to the response: where the search spent its time. */
   profile?: boolean;
+  /** Takes words of six letters or more that no document has for near ones. See `corrected`. */
+  correct_typos?: boolean;
 }
 
 /** Per-term breakdown returned when `explain: true`. */
@@ -259,12 +263,20 @@ export interface SearchResponse<D = DocInput, Id extends DocId = number> {
   facets?: FacetCounts;
   /** Populated when `profile: true` is requested. */
   profile?: SearchProfile;
+  /** With `correct_typos: true`: the words that no document has, and what each was taken for. */
+  corrected?: Correction[];
+}
+
+/** A word of the search, in lowercase, that was taken for another one. */
+export interface Correction {
+  word: string;
+  taken_for: string;
 }
 
 /** Where one search spent its time. The four stages add up to `total_ms`. */
 export interface SearchProfile {
   total_ms: number;
-  /** Looking up words, and finding the words a prefix, substring or typo stands for. With one
+  /** Looking up and correcting words, and finding the words a prefix, substring or typo stands for. With one
    * segment and nothing in memory, the segment's own time includes this. */
   prepare_ms: number;
   segments_ms: number;

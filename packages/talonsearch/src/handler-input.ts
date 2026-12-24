@@ -142,6 +142,7 @@ export const ALLOWED_GET_PARAMS = new Set([
   "w_body",
   "include_docs",
   "explain",
+  "correct_typos",
 ]);
 export const ALLOWED_POST_KEYS = new Set([
   "q",
@@ -161,6 +162,7 @@ export const ALLOWED_POST_KEYS = new Set([
   "highlight_post",
   "snippet_chars",
   "explain",
+  "correct_typos",
 ]);
 export const ALLOWED_QUERY_KINDS = new Set([
   "terms",
