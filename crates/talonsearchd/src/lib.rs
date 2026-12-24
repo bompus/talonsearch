@@ -43,7 +43,7 @@ use talonsearch_core::{
 const MAX_HTTP_BODY_BYTES: usize = 64 * 1024 * 1024;
 const MAX_HTTP_HEADER_BYTES: usize = 16 * 1024;
 const MAX_MSEARCH_BATCH: usize = 128;
-const GET_OPTIONS: &str = "q, query, tenant_id, status, category, year_min, year_max, sort_by, limit, offset, exact_total, need_exact_total, facets, need_facets, proximity, enable_proximity_boost, highlight_body, snippets, highlight_pre, highlight_post, snippet_chars, include_docs, explain, profile, w_title, w_code, w_body";
+const GET_OPTIONS: &str = "q, query, tenant_id, status, category, year_min, year_max, sort_by, limit, offset, exact_total, need_exact_total, facets, need_facets, proximity, enable_proximity_boost, highlight_body, snippets, highlight_pre, highlight_post, snippet_chars, include_docs, explain, profile, correct_typos, w_title, w_code, w_body";
 const METRICS_TYPE: &str = "Content-Type: text/plain; version=0.0.4; charset=utf-8";
 #[cfg(unix)]
 const MAX_CONCURRENT_CONNS: usize = 10_000;
@@ -460,6 +460,8 @@ struct FlatSearchBody {
     explain: bool,
     #[serde(default)]
     profile: bool,
+    #[serde(default)]
+    correct_typos: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -516,6 +518,7 @@ impl FlatSearchBody {
                     snippet_chars: self.snippet_chars,
                     explain: self.explain,
                     profile: self.profile,
+                    correct_typos: self.correct_typos,
                     only_doc: None,
                 };
                 req.check_size()?;
@@ -547,6 +550,7 @@ impl FlatSearchBody {
             snippet_chars: self.snippet_chars,
             explain: self.explain,
             profile: self.profile,
+            correct_typos: self.correct_typos,
         }
         .into_search_request();
         req.check_size()?;
@@ -718,6 +722,7 @@ fn parse_get_search_query(qs: &str, mapper: &DocMapper) -> Result<SearchRequest,
     let mut include_docs = false;
     let mut explain = false;
     let mut profile = false;
+    let mut correct_typos = false;
     let mut highlight_pre: Option<String> = None;
     let mut highlight_post: Option<String> = None;
     let mut snippet_chars: Option<usize> = None;
@@ -796,6 +801,9 @@ fn parse_get_search_query(qs: &str, mapper: &DocMapper) -> Result<SearchRequest,
             "explain" if !val.is_empty() => {
                 explain = parse_bool_param(raw_k, &val)?;
             }
+            "correct_typos" if !val.is_empty() => {
+                correct_typos = parse_bool_param(raw_k, &val)?;
+            }
             // On an index with a field called `profile`, this is a filter. Such an index takes the
             // option in a POST body only.
             "profile" if !mapper.has_field("profile") => {
@@ -834,6 +842,7 @@ fn parse_get_search_query(qs: &str, mapper: &DocMapper) -> Result<SearchRequest,
             | "snippets"
             | "include_docs"
             | "explain"
+            | "correct_typos"
             | "highlight_pre"
             | "highlight_post"
             | "snippet_chars"
@@ -893,6 +902,7 @@ fn parse_get_search_query(qs: &str, mapper: &DocMapper) -> Result<SearchRequest,
         snippet_chars,
         explain,
         profile,
+        correct_typos,
     }
     .into_search_request();
     req.check_size()?;
@@ -938,6 +948,7 @@ fn write_search_response_json(
     }
     if resp.facets.is_some()
         || resp.profile.is_some()
+        || !resp.corrected.is_empty()
         || resp
             .hits
             .iter()

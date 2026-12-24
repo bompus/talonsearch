@@ -4,7 +4,7 @@ use crate::codec::{
     encode_posting_list_flat, pack_bm25f_tf, read_varint, write_varint, zstd_decompress_into,
     EncodeScratch,
 };
-use crate::dict::{build_dicts, InfixDict, TermDict, TermMeta};
+use crate::dict::{build_dicts, FrontCodedStrings, InfixDict, TermDict, TermMeta};
 use crate::doc::{deserialize_null_default, DocInput, FilterSpec};
 use crate::memtable::{canonical_key, CanonicalKey};
 use crate::schema::IndexSchema;
@@ -3037,6 +3037,8 @@ pub struct MmapSegment {
     pub dict: TermDict,
     infix_file: File,
     infix_lazy: OnceLock<InfixDict>,
+    /// For each letter from a to z, the words that start with it.
+    words_from: [OnceLock<Box<FrontCodedStrings>>; 26],
     roaring_mmap: Mmap,
     roaring_lazy: OnceLock<RoaringMaps>,
     sort_runs: OnceLock<Option<SortRuns>>,
@@ -3165,6 +3167,7 @@ impl MmapSegment {
             dict,
             infix_file,
             infix_lazy: OnceLock::new(),
+            words_from: Default::default(),
             roaring_mmap,
             roaring_lazy: OnceLock::new(),
             sort_runs: OnceLock::new(),
@@ -3302,6 +3305,21 @@ impl MmapSegment {
     #[inline]
     pub fn may_contain_ext_id(&self, id: u64) -> bool {
         self.meta.doc_count > 0 && id >= self.min_ext_id && id <= self.max_ext_id
+    }
+
+    /// The words that start with `letter`, from a to z, and a few that do not. Without the rest of
+    /// `infix.zst`, which can be a hundred times as large.
+    pub(crate) fn words_from(&self, letter: u8) -> &FrontCodedStrings {
+        self.words_from[usize::from(letter - b'a')].get_or_init(|| {
+            let load = |mut f: File| {
+                f.seek(SeekFrom::Start(0))?;
+                InfixDict::read_words_from(f, letter)
+            };
+            Box::new(self.infix_file.try_clone().and_then(load).unwrap_or_else(|e| {
+                eprintln!("talonsearch: failed to load infix.zst for segment {}: {e}", self.seg_id);
+                InfixDict::empty().surfaces
+            }))
+        })
     }
 
     /// Lazily streams `infix.zst` on the first prefix, infix or fuzzy query via open fd.

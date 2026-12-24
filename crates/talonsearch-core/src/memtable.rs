@@ -924,6 +924,11 @@ impl L0Memtable {
             }
         }
     }
+
+    /// The words that `wanted` picks, also those of documents that were replaced or deleted.
+    pub(crate) fn words(&self, wanted: impl Fn(&str) -> bool) -> Vec<String> {
+        self.inner.read().surfaces.keys().filter(|w| wanted(w)).cloned().collect()
+    }
 }
 
 /// A matching document in memory.

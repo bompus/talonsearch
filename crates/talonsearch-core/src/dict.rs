@@ -778,6 +778,11 @@ fn read_varint_stream<R: Read>(r: &mut R) -> io::Result<u32> {
 }
 
 fn read_fc_stream<R: Read>(r: &mut R) -> io::Result<FrontCodedStrings> {
+    let (count, block_offsets, data) = read_fc_parts(r)?;
+    Ok(FrontCodedStrings::from_raw(count, block_offsets, data))
+}
+
+fn read_fc_parts<R: Read>(r: &mut R) -> io::Result<(u32, Vec<u32>, Vec<u8>)> {
     let count = read_u32_stream(r)?;
     let n_off = read_u32_stream(r)? as usize;
     let mut block_offsets = Vec::with_capacity(n_off);
@@ -791,7 +796,7 @@ fn read_fc_stream<R: Read>(r: &mut R) -> io::Result<FrontCodedStrings> {
     let dlen = read_u32_stream(r)? as usize;
     let mut data = vec![0u8; dlen];
     r.read_exact(&mut data)?;
-    Ok(FrontCodedStrings::from_raw(count, block_offsets, data))
+    Ok((count, block_offsets, data))
 }
 
 #[derive(Debug)]
@@ -1371,6 +1376,14 @@ impl TermDict {
     }
 }
 
+fn open_infix<R: Read>(reader: R) -> io::Result<impl Read> {
+    let mut r = BufReader::with_capacity(64 * 1024, zstd::stream::read::Decoder::new(reader)?);
+    if read_u32_stream(&mut r)? != INFIX_DICT_MAGIC {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "bad infix.zst magic"));
+    }
+    Ok(r)
+}
+
 impl InfixDict {
     fn new(surfaces: FrontCodedStrings, surface_meta: Vec<u32>) -> Self {
         let title_code = surface_meta.iter().filter(|m| **m & 1 != 0).count();
@@ -1468,12 +1481,26 @@ impl InfixDict {
         zstd::encode_all(raw.as_slice(), DICT_ZSTD_LEVEL)
     }
 
+    /// The blocks of words that can start with `letter`.
+    pub(crate) fn read_words_from<R: Read>(reader: R, letter: u8) -> io::Result<FrontCodedStrings> {
+        let (count, offsets, data) = read_fc_parts(&mut open_infix(reader)?)?;
+        let blocks = &offsets[..offsets.len() - 1];
+        let first = |at: &u32| {
+            let mut at = *at as usize;
+            (read_varint(&data, &mut at) > 0).then(|| data[at])
+        };
+        let start = blocks.partition_point(|at| first(at) < Some(letter)).saturating_sub(1);
+        let end = blocks.partition_point(|at| first(at) <= Some(letter));
+        let base = offsets[start];
+        Ok(FrontCodedStrings::from_raw(
+            count.min((end * FC_BLOCK) as u32) - (start * FC_BLOCK) as u32,
+            offsets[start..=end].iter().map(|at| at - base).collect(),
+            data[base as usize..offsets[end] as usize].to_vec(),
+        ))
+    }
+
     pub fn deserialize_zstd_reader<R: Read>(reader: R) -> io::Result<Self> {
-        let mut r = BufReader::with_capacity(64 * 1024, zstd::stream::read::Decoder::new(reader)?);
-        let magic = read_u32_stream(&mut r)?;
-        if magic != INFIX_DICT_MAGIC {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "bad infix.zst magic"));
-        }
+        let mut r = open_infix(reader)?;
         let surfaces = read_fc_stream(&mut r)?;
         let sm_len = read_u32_stream(&mut r)? as usize;
         let mut surface_meta = Vec::with_capacity(sm_len);

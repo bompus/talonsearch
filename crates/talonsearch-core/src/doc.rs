@@ -355,6 +355,9 @@ pub struct SearchRequest {
     /// Adds a [`SearchProfile`] to the response.
     #[serde(default)]
     pub profile: bool,
+    /// Takes words of six letters or more that no document has for near ones. See [`Correction`].
+    #[serde(default)]
+    pub correct_typos: bool,
     /// With `include_docs`, reads only this hit's document. For programs that embed the engine.
     #[serde(skip)]
     pub only_doc: Option<u64>,
@@ -384,6 +387,7 @@ impl Default for SearchRequest {
             snippet_chars: None,
             explain: false,
             profile: false,
+            correct_typos: false,
             only_doc: None,
         }
     }
@@ -481,6 +485,9 @@ pub struct ParsedSearchRequest {
     /// Adds a [`SearchProfile`] to the response.
     #[serde(default)]
     pub profile: bool,
+    /// Takes words of six letters or more that no document has for near ones. See [`Correction`].
+    #[serde(default)]
+    pub correct_typos: bool,
 }
 
 impl Default for ParsedSearchRequest {
@@ -503,6 +510,7 @@ impl Default for ParsedSearchRequest {
             snippet_chars: None,
             explain: false,
             profile: false,
+            correct_typos: false,
         }
     }
 }
@@ -533,6 +541,7 @@ impl ParsedSearchRequest {
         req.snippet_chars = self.snippet_chars;
         req.explain = self.explain;
         req.profile = self.profile;
+        req.correct_typos = self.correct_typos;
         if self.highlight_body {
             match &mut req.query {
                 QueryKind::Terms { highlight_body, .. }
@@ -598,7 +607,7 @@ pub struct FacetCounts {
     pub years: Vec<(u32, u64)>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SearchResponse {
     pub hits: Vec<SearchHit>,
     pub total_hits: u64,
@@ -607,13 +616,23 @@ pub struct SearchResponse {
     /// Present when the request set `profile`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile: Option<Box<SearchProfile>>,
+    /// With `correct_typos`: the words that no document has, and what each was taken for.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub corrected: Vec<Correction>,
+}
+
+/// A word of the search that was taken for another one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Correction {
+    pub word: String,
+    pub taken_for: String,
 }
 
 /// Where one search spent its time. The four stages add up to `total_ms`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SearchProfile {
     pub total_ms: f64,
-    /// Looking up the words, and finding the words that a prefix, substring or typo stands for. With
+    /// Looking up and correcting the words, and finding those that a prefix, substring or typo stands for. With
     /// one segment and nothing in memory, the segment's own time includes this.
     pub prepare_ms: f64,
     pub segments_ms: f64,

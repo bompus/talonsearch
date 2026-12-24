@@ -1040,6 +1040,9 @@ impl Serialize for Mapped<SearchResponse> {
         if let Some(p) = &self.inner.profile {
             m.serialize_entry("profile", p)?;
         }
+        if !self.inner.corrected.is_empty() {
+            m.serialize_entry("corrected", &self.inner.corrected)?;
+        }
         m.end()
     }
 }

@@ -76,6 +76,7 @@ struct SlowSearch {
     need_facets: bool,
     include_docs: bool,
     highlight: bool,
+    correct_typos: bool,
     total_hits: u64,
 }
 
@@ -154,6 +155,7 @@ impl SlowLog {
             need_facets: req.need_facets,
             include_docs: req.include_docs,
             highlight,
+            correct_typos: req.correct_typos,
             total_hits,
         };
         let mut kept = self.kept.lock();

@@ -1,4 +1,4 @@
-//! A prefix, part of a word or a typo must find the same documents, with the same scores and in the
+//! A prefix, part of a word, a typo or a corrected word must find the same documents, with the same scores and in the
 //! same order, however those documents are spread over segments and memory.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -260,25 +260,38 @@ fn expected(docs: &[Read], req: &SearchRequest) -> BTreeSet<u64> {
         .collect()
 }
 
+/// The same documents, spread in five ways.
+struct Layouts {
+    engines: [(&'static str, TalonEngine); 5],
+    _dirs: [TempDir; 5],
+}
+
+impl Layouts {
+    fn of(rng: &mut Rng, seed: u64, docs: &[DocInput]) -> Self {
+        let dirs = ["one", "several", "mixed", "memory", "merged"]
+            .map(|name| TempDir::new(&format!("{seed}_{name}")));
+        let parts = 2 + rng.below(6);
+        let several = split(rng, docs, parts);
+        let (saved, live) = several.split_at(1 + rng.below(parts - 1));
+        let mut reversed = docs.to_vec();
+        reversed.reverse();
+        let engines = [
+            ("one segment", index(&dirs[0], &[docs.to_vec()], &[])),
+            ("several segments", index(&dirs[1], &several, &[])),
+            ("segments and memory", index(&dirs[2], saved, &live.concat())),
+            ("memory", index(&dirs[3], &[], &reversed)),
+            ("merged", index(&dirs[4], saved, &live.concat())),
+        ];
+        engines[4].1.compact(1).unwrap();
+        assert_eq!((engines[4].1.segment_count(), engines[4].1.l0_len()), (1, 0));
+        Self { engines, _dirs: dirs }
+    }
+}
+
 fn check(seed: u64, docs: usize, filler: usize, searches: usize) -> usize {
     let mut rng = Rng(seed);
     let docs = corpus(&mut rng, docs, filler);
-    let dirs = ["one", "several", "mixed", "memory", "merged"]
-        .map(|name| TempDir::new(&format!("{seed}_{name}")));
-    let parts = 2 + rng.below(6);
-    let several = split(&mut rng, &docs, parts);
-    let (saved, live) = several.split_at(1 + rng.below(parts - 1));
-    let mut reversed = docs.clone();
-    reversed.reverse();
-    let layouts = [
-        ("one segment", index(&dirs[0], std::slice::from_ref(&docs), &[])),
-        ("several segments", index(&dirs[1], &several, &[])),
-        ("segments and memory", index(&dirs[2], saved, &live.concat())),
-        ("memory", index(&dirs[3], &[], &reversed)),
-        ("merged", index(&dirs[4], saved, &live.concat())),
-    ];
-    layouts[4].1.compact(1).unwrap();
-    assert_eq!((layouts[4].1.segment_count(), layouts[4].1.l0_len()), (1, 0));
+    let layouts = Layouts::of(&mut rng, seed, &docs);
 
     let docs = read(&docs);
     let mut found_some = 0;
@@ -293,8 +306,8 @@ fn check(seed: u64, docs: usize, filler: usize, searches: usize) -> usize {
             let facets = found.facets.map(|f| serde_json::to_value(f).unwrap());
             (hits, req.need_exact_total.then_some(found.total_hits), facets)
         };
-        let first = run(&layouts[0].1);
-        for (place, eng) in &layouts {
+        let first = run(&layouts.engines[0].1);
+        for (place, eng) in &layouts.engines {
             let got = run(eng);
             let ids: BTreeSet<u64> = got.0.iter().map(|h| h.0).collect();
             let context =
@@ -320,6 +333,195 @@ fn few_words() {
 fn many_words() {
     let found: usize = (100..106).map(|seed| check(seed, 500, 12_000, 60)).sum();
     assert!(found > 240, "only {found} of 360 searches find anything");
+}
+
+fn plain(terms: Vec<String>, filter: FilterSpec) -> SearchRequest {
+    let (field_mask, highlight_body) = (FieldMask::All, false);
+    SearchRequest {
+        query: QueryKind::Terms { terms, require_all: false, field_mask, highlight_body },
+        filter,
+        need_exact_total: true,
+        correct_typos: true,
+        ..SearchRequest::default()
+    }
+}
+
+/// What `word` must be taken for, from the texts alone: a near word that is in one document with
+/// another word of the search, if a document that the search may see has any.
+fn near_ones(docs: &[Read], terms: &[String], word: &str, filter: &FilterSpec) -> BTreeSet<String> {
+    let analyzer = Analyzer::new(IndexSchema::default().stemmer);
+    let all: BTreeSet<&(String, String)> = docs.iter().flat_map(|d| &d.1).flatten().collect();
+    let known = |stem: &String| all.iter().any(|(_, s)| s == stem);
+    let stems: Vec<String> = terms.iter().map(|t| analyzer.stem_owned(t)).filter(known).collect();
+    if !word.is_ascii() || word.len() < 6 || known(&analyzer.stem_owned(word)) {
+        return BTreeSet::new();
+    }
+    let has = |d: &Read, stem: &String| d.1.iter().flatten().any(|(_, s)| s == stem);
+    let visible: Vec<&Read> = docs.iter().filter(|d| filter.matches_doc(&d.0)).collect();
+    let others: Vec<&String> =
+        stems.iter().filter(|other| visible.iter().any(|d| has(d, other))).collect();
+    let fits = |stem: &String| {
+        !stems.contains(stem)
+            && visible
+                .iter()
+                .filter(|d| has(d, stem))
+                .any(|d| others.is_empty() || others.iter().any(|other| has(d, other)))
+    };
+    let near = |edits| -> BTreeSet<String> {
+        let is_near = |w: &String| {
+            w.as_bytes()[0] == word.as_bytes()[0]
+                && damerau_levenshtein_bounded(word, w, edits).is_some()
+        };
+        let found = all.iter().filter(|(w, stem)| is_near(w) && fits(stem));
+        found.map(|(w, _)| w.clone()).collect()
+    };
+    let one = near(1);
+    if one.is_empty() && word.len() >= 8 {
+        return near(2);
+    }
+    one
+}
+
+#[test]
+fn a_misspelled_word_is_taken_for_the_same_one_everywhere() {
+    let (mut corrected, mut searches) = (0, 0);
+    for seed in 200..215 {
+        let mut rng = Rng(seed);
+        let count = 20 + 10 * (seed as usize % 7);
+        let docs = corpus(&mut rng, count, 300);
+        let layouts = Layouts::of(&mut rng, seed, &docs);
+        let read = read(&docs);
+        for _ in 0..40 {
+            let word = |rng: &mut Rng| {
+                let family = FAMILIES[rng.below(FAMILIES.len())];
+                rng.pick(family).to_owned()
+            };
+            let mut terms = vec![typo(&mut rng, 1), word(&mut rng), word(&mut rng)];
+            terms.truncate(2 + rng.below(2));
+            let filter = match rng.below(3) {
+                0 => FilterSpec { tenant_id: Some(1), ..FilterSpec::default() },
+                1 => FilterSpec {
+                    exclude_categories: Some(vec!["memo".into()]),
+                    ..FilterSpec::default()
+                },
+                _ => FilterSpec::default(),
+            };
+            let req = plain(terms.clone(), filter.clone());
+            let run = |eng: &TalonEngine, req: &SearchRequest| {
+                let r = eng.search(req);
+                let hits: Vec<_> = r.hits.iter().map(|h| (h.id, h.score.to_bits())).collect();
+                (hits, r.total_hits, r.corrected)
+            };
+            let first = run(&layouts.engines[0].1, &req);
+            for (place, eng) in &layouts.engines {
+                assert_eq!(run(eng, &req), first, "seed {seed}, {place}: {terms:?} {filter:?}");
+            }
+            searches += 1;
+            let want = &first.2;
+            for t in &terms {
+                let near = near_ones(&read, &terms, t, &filter);
+                let got = want.iter().find(|c| c.word == *t).map(|c| &c.taken_for);
+                let context = || format!("seed {seed}: {terms:?} {filter:?} {got:?} {near:?}");
+                assert_eq!(got.is_some(), !near.is_empty(), "{}", context());
+                assert!(got.is_none_or(|got| near.contains(got)), "{}", context());
+            }
+            if !want.is_empty() {
+                corrected += 1;
+                // The same as if the word had been typed.
+                let right = |t: &String| {
+                    want.iter().find(|c| c.word == *t).map_or(t, |c| &c.taken_for).clone()
+                };
+                let typed = plain(terms.iter().map(right).collect(), filter.clone());
+                let typed = run(&layouts.engines[0].1, &typed);
+                assert_eq!((&typed.0, typed.1), (&first.0, first.1), "{terms:?} {want:?}");
+            }
+        }
+    }
+    assert!(corrected > searches / 8, "only {corrected} of {searches} searches");
+}
+
+/// The words that those of `query` were taken for.
+fn taken_for(eng: &TalonEngine, query: &str, tenant_id: Option<u32>) -> Vec<String> {
+    let mut req = talonsearch_core::parser::parse_query(query, 10);
+    req.filter.tenant_id = tenant_id;
+    assert!(eng.search(&req).corrected.is_empty(), "only when asked");
+    req.correct_typos = true;
+    eng.search(&req).corrected.into_iter().map(|c| c.taken_for).collect()
+}
+
+#[test]
+fn the_other_words_choose_among_the_words_near_a_misspelled_one() {
+    const NONE: [&str; 0] = [];
+    let texts = [
+        (1, "horse castle"),
+        (1, "horse castle visits"),
+        (1, "old cattle"),
+        (1, "cattle"),
+        (1, "cattle"),
+        (2, "horse cattle"),
+        (2, "horse cattle"),
+        (2, "horse cattle"),
+        (2, "storm"),
+        (2, "call 5551234 today"),
+    ];
+    let doc = |(id, (tenant_id, title)): (u64, (u32, &str))| DocInput {
+        id,
+        tenant_id,
+        title: title.into(),
+        ..DocInput::default()
+    };
+    let docs: Vec<DocInput> = (1..).zip(texts).map(doc).collect();
+    let dir = TempDir::new("others");
+    let engine = TalonEngine::create_empty(&dir.0, IndexSchema::default()).unwrap();
+    for flush in [false, true] {
+        engine.upsert_batch_live(docs.clone()).unwrap();
+        // A word that a document has is never corrected, and is again once no document has it.
+        engine.upsert_live(doc((99, (1, "caxtle")))).unwrap();
+        assert_eq!(taken_for(&engine, "horse caxtle", None), NONE);
+        engine.delete_live(99).unwrap();
+        if flush {
+            engine.compact(1).unwrap();
+        }
+        // `cattle` is more common, also with `horse`, but not more than chance would give.
+        assert_eq!(taken_for(&engine, "horse caxtle", None), ["castle"]);
+        assert_eq!(taken_for(&engine, "horse caxtle visitts", None), ["castle", "visits"]);
+        // Without another word, the most common.
+        assert_eq!(taken_for(&engine, "caxtle", None), ["cattle"]);
+        assert_eq!(taken_for(&engine, "caxtle visitts", None), ["cattle", "visits"]);
+        // Only what the search may see decides.
+        assert_eq!(taken_for(&engine, "horse caxtle", Some(2)), ["cattle"]);
+        assert_eq!(taken_for(&engine, "horse caxtle -cattle", None), ["castle"]);
+        assert_eq!(taken_for(&engine, "horse caxtle", Some(9)), NONE);
+        for literal in [
+            "paxtle",
+            "storm caxtle",
+            "\"horse caxtle\"",
+            "@title \"horse caxtle\"",
+            "horse -caxtle",
+            "caxtle*",
+            "*caxtle*",
+            "caxtle~1",
+            "horse 5551243",
+            "horse castle5",
+            "horse caxle",
+            "@body horse caxtle",
+        ] {
+            assert_eq!(taken_for(&engine, literal, None), NONE, "{literal}");
+        }
+
+        let mut req =
+            plain(["horse", "Caxtle", "visitts"].map(String::from).into(), FilterSpec::default());
+        let QueryKind::Terms { require_all, highlight_body, .. } = &mut req.query else { panic!() };
+        (*require_all, *highlight_body) = (true, true);
+        req.exclude_terms = vec!["storm".into()];
+        req.field_weights = Some(FieldWeights::default());
+        let hits = engine.search(&req).hits;
+        assert_eq!(hits.iter().map(|h| h.id).collect::<Vec<_>>(), [2]);
+        assert!(hits[0].snippet.as_ref().unwrap().contains("<mark>castle</mark>"), "{hits:?}");
+        // No match in a field of weight 0 counts.
+        req.field_weights = Some(FieldWeights { title: 0.0, ..FieldWeights::default() });
+        assert_eq!(engine.search(&req).corrected, []);
+    }
 }
 
 #[test]

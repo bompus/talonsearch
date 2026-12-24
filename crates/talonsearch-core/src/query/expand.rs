@@ -318,7 +318,7 @@ fn resolve_prefix_tids(seg: &MmapSegment, prefix: &str, field_mask: FieldMask) -
 
 /// Returns true iff `prefix` can be the start of some string within OSA distance `max_dist` of `target`.
 #[inline]
-fn prefix_within_osa(prefix: &[u8], target: &[u8], max_dist: usize) -> bool {
+pub(super) fn prefix_within_osa(prefix: &[u8], target: &[u8], max_dist: usize) -> bool {
     let m = prefix.len();
     if m <= max_dist {
         return true;

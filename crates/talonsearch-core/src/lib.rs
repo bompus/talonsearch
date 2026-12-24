@@ -75,9 +75,9 @@ pub const BUILD_INFO_JSON_Z: &str = concat!(
 );
 
 pub use crate::doc::{
-    DocInput, FacetCounts, FieldMask, FieldWeights, FilterSpec, ParsedSearchRequest, QueryKind,
-    ScoreExplain, SearchHit, SearchProfile, SearchRequest, SearchResponse, SegmentProfile, SortBy,
-    TermExplain,
+    Correction, DocInput, FacetCounts, FieldMask, FieldWeights, FilterSpec, ParsedSearchRequest,
+    QueryKind, ScoreExplain, SearchHit, SearchProfile, SearchRequest, SearchResponse,
+    SegmentProfile, SortBy, TermExplain,
 };
 pub use crate::ingest::{SyncReport, UpdateReport};
 pub use crate::maintenance::JobStats;
