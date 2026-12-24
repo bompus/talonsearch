@@ -46,28 +46,15 @@ unsafe impl GlobalAlloc for Host {
     }
 }
 
-struct Bytes(*mut [u8]);
-impl Drop for Bytes {
-    fn drop(&mut self) {
-        // SAFETY: it came from `Box::into_raw`, and the dictionary that borrowed it is gone.
-        drop(unsafe { Box::from_raw(self.0) });
-    }
-}
+type UnpackDict = Dictionary<'static>;
 
-/// Fields drop in this order, so `parsed` goes before the bytes it borrows.
-pub struct UnpackDict {
-    parsed: Dictionary<'static>,
-    _bytes: Bytes,
-}
-
+/// # Safety
+/// The bytes stay as they are, and where they are, until `talon_bunzstd_dict_free`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn talon_bunzstd_dict_new(from: *const u8, len: usize) -> *mut UnpackDict {
+    let bytes: &'static [u8] = unsafe { slice::from_raw_parts(from, len) };
     caught(ptr::null_mut(), || {
-        let bytes = Bytes(Box::into_raw(unsafe { slice::from_raw_parts(from, len) }.into()));
-        match Dictionary::new(unsafe { &*bytes.0 }) {
-            Ok(parsed) => Box::into_raw(Box::new(UnpackDict { parsed, _bytes: bytes })),
-            Err(_) => ptr::null_mut(),
-        }
+        Dictionary::new(bytes).map_or(ptr::null_mut(), |dict| Box::into_raw(Box::new(dict)))
     })
 }
 
@@ -100,9 +87,7 @@ pub unsafe extern "C" fn talon_bunzstd_unpack(
         unsafe { (&mut *tables, dict.as_ref(), slice::from_raw_parts(from, len)) };
     // Bun takes the memory out of `tables` while it works, so a panic leaves them empty.
     caught(FAILED, || unsafe {
-        with_output(out, room, |out| {
-            decompress_with(tables, from, out, dict.map(|d| &d.parsed)).is_ok()
-        })
+        with_output(out, room, |out| decompress_with(tables, from, out, dict).is_ok())
     })
 }
 

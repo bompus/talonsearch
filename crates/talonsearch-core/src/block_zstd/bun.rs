@@ -2,12 +2,14 @@
 #![expect(unsafe_code, reason = "calls a library with a C interface")]
 
 use super::{LEVEL, TABLE_LOG};
-use memmap2::MmapMut;
+use memmap2::{Advice, MmapMut, MmapOptions};
+use parking_lot::Mutex;
 use std::alloc::{alloc, alloc_zeroed, dealloc, realloc, Layout};
 use std::ffi::c_void;
 use std::marker::PhantomData;
 use std::ops::Deref;
 use std::ptr::{null, NonNull};
+use std::sync::LazyLock;
 
 type Handle = NonNull<c_void>;
 
@@ -123,8 +125,12 @@ impl Drop for Packer<'_> {
     }
 }
 
-/// `None` if the bytes are damaged. Then no block can be read.
-pub(crate) struct UnpackDict(Option<Handle>);
+pub(crate) struct UnpackDict {
+    /// `None` if the bytes are damaged. Then no block can be read.
+    parsed: Option<Handle>,
+    /// `parsed` points into it.
+    _bytes: Buffer,
+}
 
 // SAFETY: a dictionary does not change after it was made.
 unsafe impl Send for UnpackDict {}
@@ -133,14 +139,17 @@ unsafe impl Sync for UnpackDict {}
 
 impl UnpackDict {
     pub(crate) fn new(bytes: &[u8]) -> Self {
-        // SAFETY: the pointer and the length are those of a slice, which is copied.
-        Self(unsafe { talon_bunzstd_dict_new(bytes.as_ptr(), bytes.len()) })
+        let bytes = Buffer::copy(bytes);
+        // SAFETY: the library reads the bytes until `drop` frees the handle. They stay in place when
+        // `Self` moves, nothing writes to them, and they are freed after `drop`, as every field is.
+        let parsed = unsafe { talon_bunzstd_dict_new(bytes.as_ptr(), bytes.len()) };
+        Self { parsed, _bytes: bytes }
     }
 }
 
 impl Drop for UnpackDict {
     fn drop(&mut self) {
-        if let Some(dict) = self.0 {
+        if let Some(dict) = self.parsed {
             // SAFETY: nothing uses it after this.
             unsafe { talon_bunzstd_dict_free(dict) };
         }
@@ -157,33 +166,74 @@ impl Drop for Tables {
     }
 }
 
-/// What blocks are unpacked into: like a `Vec<u8>`, but in a mapping of its own.
+/// Bun's decoder is fast only under two conditions, in src/highway/unzstd/sequences at commit
+/// f4d77acea:
+/// - The output starts at 2 GiB or above: `buffers.out.addr() >= 1 << 31`, x86_64.rs, line 693. Linux
+///   puts mappings above. The heap of a program with a fixed address, such as `bun`, is below.
+/// - The end of the dictionary is less than 512 MiB from the output: `gap.unsigned_abs()` below
+///   `REACH_MAX / 2`, mod.rs, line 120. Neither heaps nor mappings of their own are always that close.
 ///
-/// Bun's decoder uses its AVX2 code only if the output starts at 2 GiB or above:
-/// `buffers.out.addr() >= 1 << 31` in src/highway/unzstd/sequences/x86_64.rs, line 693 at commit
-/// f4d77acea. Linux puts mappings above. The heap of a program with a fixed address, such as `bun`,
-/// is below. Once Bun has no such condition, a `Vec<u8>` will do, as in c.rs.
+/// So both are slots of one region, which is a mapping. Where a condition does not hold, blocks are
+/// only read more slowly. Once Bun has neither, a `Vec<u8>` will do for both, as in c.rs.
+static SLOTS: LazyLock<Mutex<Vec<&'static mut [u8; SLOT]>>> = LazyLock::new(|| {
+    let Ok(region) = MmapOptions::new().len(REGION).no_reserve_swap().map_anon() else {
+        return Mutex::default();
+    };
+    // A huge page would take 2 MiB at the first write. A kernel without them refuses.
+    let _ = region.advise(Advice::NoHugePage);
+    Mutex::new(Box::leak(Box::new(region)).as_chunks_mut().0.iter_mut().collect())
+});
+/// Of the address space. Only pages that are written take memory.
+const REGION: usize = 256 << 20;
+const SLOT: usize = 256 << 10;
+
+enum Place {
+    Slot(&'static mut [u8; SLOT]),
+    /// For more than a slot holds, or when all are taken.
+    Own(MmapMut),
+}
+
+/// What blocks are unpacked into, and what holds a dictionary: like a `Vec<u8>`, but in `SLOTS`.
 #[derive(Default)]
 pub(crate) struct Buffer {
-    map: Option<MmapMut>,
+    place: Option<Place>,
+    room: usize,
     len: usize,
 }
 
 impl Buffer {
     pub(crate) fn with_capacity(room: usize) -> Self {
-        let map = (room > 0).then(|| MmapMut::map_anon(room).expect("out of memory"));
-        Self { map, len: 0 }
+        let slot = if (1..=SLOT).contains(&room) { SLOTS.lock().pop() } else { None };
+        let place = slot.map(Place::Slot).or_else(|| {
+            (room > 0).then(|| Place::Own(MmapMut::map_anon(room).expect("out of memory")))
+        });
+        Self { place, room, len: 0 }
+    }
+
+    fn room_mut(&mut self) -> &mut [u8] {
+        match &mut self.place {
+            Some(Place::Slot(slot)) => &mut slot[..self.room],
+            Some(Place::Own(map)) => map,
+            None => &mut [],
+        }
+    }
+
+    fn copy(bytes: &[u8]) -> Self {
+        let mut copy = Self::with_capacity(bytes.len());
+        copy.room_mut().copy_from_slice(bytes);
+        copy.len = bytes.len();
+        copy
     }
 
     pub(crate) fn capacity(&self) -> usize {
-        self.map.as_ref().map_or(0, |map| map.len())
+        self.room
     }
 
     pub(crate) fn clear(&mut self) {
         self.len = 0;
     }
 
-    /// For an empty buffer. Pages that are never written take no memory.
+    /// For an empty buffer.
     pub(crate) fn reserve(&mut self, room: usize) {
         if self.capacity() < room {
             *self = Self::with_capacity(room.next_power_of_two());
@@ -195,7 +245,25 @@ impl Deref for Buffer {
     type Target = [u8];
 
     fn deref(&self) -> &[u8] {
-        self.map.as_ref().map_or(&[], |map| &map[..self.len])
+        match &self.place {
+            Some(Place::Slot(slot)) => &slot[..self.len],
+            Some(Place::Own(map)) => &map[..self.len],
+            None => &[],
+        }
+    }
+}
+
+impl Drop for Buffer {
+    fn drop(&mut self) {
+        extern "C" {
+            fn madvise(start: *mut c_void, len: usize, advice: i32) -> i32;
+        }
+        const MADV_DONTNEED: i32 = 4;
+        if let Some(Place::Slot(slot)) = self.place.take() {
+            // SAFETY: the slot is ours alone and whole pages. They read as zeros after this.
+            unsafe { madvise(slot.as_mut_ptr().cast(), slot.len(), MADV_DONTNEED) };
+            SLOTS.lock().push(slot);
+        }
     }
 }
 
@@ -207,10 +275,10 @@ pub(crate) fn unpack(packed: &[u8], dict: Option<&UnpackDict>, out: &mut Buffer)
     }
     let dict = match dict {
         None => null(),
-        Some(UnpackDict(Some(dict))) => dict.as_ptr().cast_const(),
-        Some(UnpackDict(None)) => return false,
+        Some(UnpackDict { parsed: Some(dict), .. }) => dict.as_ptr().cast_const(),
+        Some(UnpackDict { parsed: None, .. }) => return false,
     };
-    let room = out.map.as_deref_mut().unwrap_or_default();
+    let room = out.room_mut();
     let len = TABLES.with(|tables| {
         let (from, to) = (packed.as_ptr(), room.as_mut_ptr());
         // SAFETY: only this thread uses the tables, and the pointers and lengths are those of slices.
@@ -219,4 +287,23 @@ pub(crate) fn unpack(packed: &[u8], dict: Option<&UnpackDict>, out: &mut Buffer)
     let is_done = len <= room.len();
     out.len = if is_done { len } else { 0 };
     is_done
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Buffer, SLOT};
+
+    #[test]
+    fn buffers_are_where_the_decoder_is_fast() {
+        let mut all: Vec<_> = (0..100).map(|_| Buffer::copy(&[7; 9000])).collect();
+        all.extend((0..100).map(|_| Buffer::with_capacity(SLOT)));
+        let starts: Vec<_> = all.iter().map(|buffer| buffer.as_ptr() as usize).collect();
+        let (first, last) = (starts.iter().min().unwrap(), starts.iter().max().unwrap());
+        assert!(*first >= 1 << 31 && last + SLOT - first < 512 << 20, "{first:x} {last:x}");
+        // What was given back comes again, empty.
+        drop(all);
+        let mut again = Buffer::with_capacity(SLOT);
+        assert!(again.room_mut().iter().all(|&byte| byte == 0));
+        assert!(Buffer::with_capacity(SLOT + 1).room_mut().len() > SLOT);
+    }
 }
