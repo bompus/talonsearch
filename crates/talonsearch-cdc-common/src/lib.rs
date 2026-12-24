@@ -1,7 +1,6 @@
 //! Shared TLS, URL parsing, atomic checkpoint persistence, and multi-table `TalonEngine`
 //! bootstrap helpers used by both `talonsearch-pg-cdc` and `talonsearch-mysql-cdc`.
 
-pub mod http;
 pub mod ops;
 pub mod rows;
 

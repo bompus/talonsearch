@@ -7,7 +7,6 @@ mod config;
 mod csv;
 mod db;
 mod init;
-mod s3;
 
 use crate::config::{fail, Config, IndexConfig, Mode};
 use crate::db::{Database, LiveIndex};
@@ -51,8 +50,6 @@ COMMANDS:
   list-backups <dir> [index...]
                              List the backups in a directory
   restore <index> <dir>      Put the newest backup in place, after checking every file
-                             These two also read a copy of the directory in an S3 bucket:
-                             s3://bucket/path?endpoint=https://host&region=name
 
 OPTIONS:
   --config <file>            Config file (default: ./talonsearch.json)
@@ -96,9 +93,6 @@ fn help_for(command: &str) -> Option<String> {
     const INDENT: &str = "                             ";
     let (_, example) = EXAMPLES.iter().find(|(name, _)| *name == command)?;
     let is_command = |word: &str| EXAMPLES.iter().any(|(name, _)| *name == word);
-    // These two share the lines about buckets.
-    let pair = ["list-backups", "restore"];
-    let is_mine = |w: &str| w == command || (pair.contains(&w) && pair.contains(&command));
 
     let mut out = String::new();
     let (mut left, mut keep) = (INDENT, true);
@@ -108,7 +102,7 @@ fn help_for(command: &str) -> Option<String> {
             text = more;
         } else {
             let first = line.trim_start().split(' ').next().unwrap_or("");
-            keep = !is_command(first) || is_mine(first);
+            keep = !is_command(first) || first == command;
             left = "";
             if let Some((name, about)) = line.split_at_checked(INDENT.len()) {
                 if name.starts_with("  ") && name.ends_with("  ") {
@@ -606,9 +600,9 @@ fn cmd_backup(args: &Args, cfg: &Config, words: &[String]) -> io::Result<()> {
 
 fn cmd_list_backups(words: &[String]) -> io::Result<()> {
     let [from, names @ ..] = words else {
-        return Err(fail("usage: talonsearch list-backups <dir or s3://bucket/path> [index...]"));
+        return Err(fail("usage: talonsearch list-backups <dir> [index...]"));
     };
-    let store = backup::Store::to_read(from)?;
+    let store = backup::Store::new(from)?;
     let names = if names.is_empty() {
         store.indexes()?
     } else {
@@ -630,19 +624,16 @@ fn cmd_list_backups(words: &[String]) -> io::Result<()> {
             });
         })?;
     }
-    if out.is_empty() {
-        store.refuse_nothing()?;
-    }
     print_json(&json!({"backups": out}));
     Ok(())
 }
 
 fn cmd_restore(args: &Args, cfg: &Config, words: &[String]) -> io::Result<()> {
     let [name, from] = words else {
-        return Err(fail("usage: talonsearch restore <index> <dir or s3://bucket/path>"));
+        return Err(fail("usage: talonsearch restore <index> <dir>"));
     };
     let idx = cfg.index(name)?;
-    let store = backup::Store::to_read(from)?;
+    let store = backup::Store::new(from)?;
     let found = backup::restore(cfg, idx, &store, args.at.as_deref(), args.force)
         .map_err(|e| at(idx, &e))?;
     print_json(&json!({"index": name, "at": found.at, "documents": found.documents}));
