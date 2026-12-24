@@ -248,9 +248,7 @@ function refusedField(err: unknown, decided: string[]): string | undefined {
       return `returned the filter field ${name}, on which this index cannot filter`;
     }
     if (
-      [`filter ${name} `, `${name} must be `, `filter.${key} must be `].some((s) =>
-        said.startsWith(s),
-      )
+      [`filter ${name} `, `${name} must be `, `filter.${key} must `].some((s) => said.startsWith(s))
     ) {
       return badValue(key);
     }

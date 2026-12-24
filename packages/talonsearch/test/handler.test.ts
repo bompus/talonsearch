@@ -275,6 +275,8 @@ describe("talonsearch/handler (Fetch + Node adapters)", () => {
         [{ tenant_id: secret }, "a value for filter field `tenant_id` that cannot be used"],
         [{ tenant_id: 7n }, "a value for filter field `tenant_id` that cannot be used"],
         [{ status: { nit: secret } }, "a value for filter field `status` that cannot be used"],
+        [{ status: `${secret}\0` }, "a value for filter field `status` that cannot be used"],
+        [{ category: `${secret}\0` }, "a value for filter field `category` that cannot be used"],
         [{ status: "x", statuses: secret }, "a value for filter field `statuses` that cannot"],
       ] as const) {
         log.mockClear();
