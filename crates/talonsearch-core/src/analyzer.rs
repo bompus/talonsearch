@@ -92,6 +92,17 @@ pub fn lowercase(text: &str) -> String {
     text.chars().flat_map(char::to_lowercase).map(|c| if c == 'ς' { 'σ' } else { c }).collect()
 }
 
+/// How many bytes the first character of `text` takes, or 0 when it belongs to a word.
+#[cold]
+fn non_word_len(text: &str) -> usize {
+    text.chars().next().filter(|c| !c.is_alphanumeric()).map_or(0, char::len_utf8)
+}
+
+/// The word that `text` starts with.
+fn first_word(text: &str) -> &str {
+    text.split(|c: char| !c.is_alphanumeric()).next().unwrap_or(text)
+}
+
 /// Zero-allocation handle to the thread-local stemmer (or no-op in `StemmerMode::None`).
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Analyzer {
@@ -189,7 +200,7 @@ impl Analyzer {
     }
 
     /// Zero-allocation single-pass ASCII fast-path tokenizer yielding lowercased surface tokens
-    /// and positions without invoking the stemmer (falls back to Unicode only on bytes >= 0x80).
+    /// and positions without invoking the stemmer (only words with bytes >= 0x80 take longer).
     #[inline]
     pub fn tokenize_raw_lower<F>(text: &str, mut cb: F)
     where
@@ -202,12 +213,14 @@ impl Analyzer {
         let mut buf = [0u8; 64];
         let mut long_buf = String::new();
 
-        while i < len {
+        'words: while i < len {
             let mut b = bytes[i];
             while !b.is_ascii_alphanumeric() {
                 if b >= 0x80 {
-                    Self::tokenize_unicode_tail(&text[i..], pos, &mut cb);
-                    return;
+                    match non_word_len(&text[i..]) {
+                        0 => break,
+                        n => i += n - 1,
+                    }
                 }
                 i += 1;
                 if i >= len {
@@ -218,9 +231,12 @@ impl Analyzer {
             let start = i;
             while i < len {
                 let c = bytes[i];
-                if c >= 0x80 {
-                    Self::tokenize_unicode_tail(&text[start..], pos, &mut cb);
-                    return;
+                if c >= 0x80 && non_word_len(&text[i..]) == 0 {
+                    let word = first_word(&text[start..]);
+                    cb(&lowercase(word), pos);
+                    pos += 1;
+                    i = start + word.len();
+                    continue 'words;
                 }
                 if !c.is_ascii_alphanumeric() {
                     break;
@@ -245,20 +261,6 @@ impl Analyzer {
                 }
                 cb(&long_buf, pos);
             }
-            pos += 1;
-        }
-    }
-
-    #[cold]
-    fn tokenize_unicode_tail<F>(tail: &str, mut pos: u32, cb: &mut F)
-    where
-        F: FnMut(&str, u32),
-    {
-        for tok in tail.split(|c: char| !c.is_alphanumeric()) {
-            if tok.is_empty() {
-                continue;
-            }
-            cb(&lowercase(tok), pos);
             pos += 1;
         }
     }
@@ -858,6 +860,32 @@ pub fn highlight_phrase_exact_opts(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every order of three pieces, so each stands first, last, beside a letter and beside a space.
+    #[test]
+    fn words_beside_other_scripts_are_those_of_a_plain_unicode_split() {
+        let long = "Ab9".repeat(30);
+        let scripts = "|,|-|Plain|7|É|é|İstanbul|ıI|ΟΔΟΣ|Σ|ς|e\u{301}|\u{301}|naïve|x²|٣|漢字|かな|。|🙂|👩‍⚕️|’|—|\u{a0}|ß|\u{fb01}";
+        let pieces: Vec<&str> = scripts.split('|').chain([" ", &long]).collect();
+        for a in &pieces {
+            for b in &pieces {
+                for c in &pieces {
+                    let text = format!("{a}{b}{c}");
+                    let want: Vec<String> = text
+                        .split(|c: char| !c.is_alphanumeric())
+                        .filter(|w| !w.is_empty())
+                        .map(lowercase)
+                        .collect();
+                    let mut got = Vec::new();
+                    Analyzer::tokenize_raw_lower(&text, |word, pos| {
+                        assert_eq!(pos as usize, got.len(), "{text:?}");
+                        got.push(word.to_owned());
+                    });
+                    assert_eq!(got, want, "{text:?}");
+                }
+            }
+        }
+    }
 
     /// Through the cache, for more words than it has slots, in languages that take turns.
     #[test]
