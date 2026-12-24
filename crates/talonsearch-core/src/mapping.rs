@@ -15,6 +15,9 @@ use std::sync::Arc;
 
 pub const MAX_KEY_BYTES: usize = 512;
 
+/// `Number.MAX_SAFE_INTEGER`: JavaScript rounds whole numbers above it.
+const MAX_JS_INTEGER: u64 = (1 << 53) - 1;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Slot {
     Id,
@@ -117,6 +120,8 @@ pub struct DocMapper {
     /// Ordered as `SLOTS`.
     slots: Vec<SlotMap>,
     stored: Vec<String>,
+    /// The caller's numbers come from JavaScript.
+    js_numbers: bool,
 }
 
 /// XXH64 of `data` with seed 0: a fixed, documented hash, because string IDs are stored under it.
@@ -318,7 +323,15 @@ impl DocMapper {
             unknown: schema.unknown_fields,
             slots,
             stored: schema.stored.clone(),
+            js_numbers: false,
         }
+    }
+
+    /// The same mapper for input from JavaScript. It refuses a number as an ID when JavaScript may
+    /// have rounded it, since two documents could then have the same one. Text is always exact.
+    #[must_use]
+    pub fn for_javascript(&self) -> Self {
+        Self { js_numbers: true, ..self.clone() }
     }
 
     /// `true` when documents already use the engine's own names and need no translation.
@@ -396,6 +409,12 @@ impl DocMapper {
     /// Resolves an ID value to the engine's `u64` and, for string IDs, the caller's key.
     pub fn parse_id(&self, v: &Value) -> Result<(u64, String), String> {
         let name = self.id_name();
+        #[expect(clippy::cast_precision_loss, reason = "2^53 - 1 is exact as f64")]
+        if self.js_numbers && v.as_f64().is_some_and(|n| n.abs() > MAX_JS_INTEGER as f64) {
+            return Err(format!(
+                "`{name}` {v} is beyond {MAX_JS_INTEGER}, so JavaScript may have rounded it; use text IDs (`\"id_type\": \"string\"`) and send them as strings"
+            ));
+        }
         if self.has_string_ids() {
             let key = match v {
                 Value::String(s) => s.clone(),
@@ -596,7 +615,8 @@ impl DocMapper {
     /// Parses a JSON object, JSON array or NDJSON payload of documents.
     pub fn parse_docs(&self, raw: &[u8]) -> Result<Vec<DocInput>, String> {
         if self.plain {
-            if let Some(docs) = parse_plain_docs(raw) {
+            let exact = |d: &DocInput| !self.js_numbers || d.id <= MAX_JS_INTEGER;
+            if let Some(docs) = parse_plain_docs(raw).filter(|docs| docs.iter().all(exact)) {
                 return Ok(docs);
             }
         }

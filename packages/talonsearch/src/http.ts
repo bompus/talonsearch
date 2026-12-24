@@ -70,6 +70,11 @@ interface BunGlobalLike {
   }): Promise<BunSocketLike>;
 }
 
+/**
+ * Tells the server that the numbers are JavaScript's, so it refuses an ID that may be rounded, also
+ * under your own name for the ID, which this client does not know.
+ */
+const JSON_TYPE = "application/json; numbers=javascript";
 const TEXT_DECODER = new TextDecoder();
 const MAX_POOLED_BODY_BYTES = 60 * 1024;
 
@@ -281,7 +286,7 @@ class BunUnixHttpPool {
     const bodyLen = bodyStr !== undefined ? Buffer.byteLength(bodyStr, "utf8") : 0;
     const payload =
       bodyStr !== undefined
-        ? `${method} ${route} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: ${bodyLen}\r\n${this.extraHeaderBlock}\r\n${bodyStr}`
+        ? `${method} ${route} HTTP/1.1\r\nHost: localhost\r\nContent-Type: ${JSON_TYPE}\r\nContent-Length: ${bodyLen}\r\n${this.extraHeaderBlock}\r\n${bodyStr}`
         : `${method} ${route} HTTP/1.1\r\nHost: localhost\r\n${this.extraHeaderBlock}\r\n`;
 
     const sendOn = async (
@@ -375,7 +380,7 @@ export class TalonHttpClient {
       options.headers && Object.keys(options.headers).length > 0
         ? { ...options.headers }
         : undefined;
-    this.jsonHeaders = { ...options.headers, "content-type": "application/json" };
+    this.jsonHeaders = { ...options.headers, "content-type": JSON_TYPE };
     this.timeoutMs = options.timeoutMs;
     this.fetchImpl = options.fetch ?? globalThis.fetch;
   }
@@ -673,8 +678,8 @@ export class TalonHttpClient {
 }
 
 /**
- * Checks the field `id`. This client does not know the schema, which may name another ID field.
- * `id` can then be null, and where it is the ID the server refuses null.
+ * Checks the field `id`. This client does not know the schema, which may name another ID field; the
+ * server checks that one. `id` can then be null, and where it is the ID the server refuses null.
  */
 function assertIdField(doc: { id?: unknown }): void {
   if (doc.id !== null) {

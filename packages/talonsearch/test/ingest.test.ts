@@ -205,6 +205,68 @@ describe("mapped documents, update and sync", () => {
     await expect(http.upsert("plain_id", { id: null, title: "Cup" })).rejects.toThrow("null");
   });
 
+  test("over HTTP the server refuses an ID that JavaScript may have rounded", async () => {
+    const max = Number.MAX_SAFE_INTEGER;
+    const rounded = { sku: max + 1, title: "Mug" };
+    const good = { sku: max, title: "Cup" };
+    const socket = new TalonHttpClient({ unix: path.join(tmpDir, "s.sock") });
+    const schema: IndexSchema = { fields: { id: "sku" } };
+    await http.createIndex("big", { schema });
+    await http.createIndex("big_text", { schema: { ...schema, id_type: "string" } });
+    const named = `\`sku\` ${max + 1} is beyond ${max}`;
+    for (const client of [http, socket]) {
+      for (const index of ["big", "big_text"]) {
+        for (const write of [
+          () => client.upsert(index, rounded),
+          () => client.upsert(index, [good, rounded]),
+          () => client.upsert(index, { ...rounded, sku: 1e300 }),
+          () => client.update(index, [rounded]),
+          () => client.update(index, String(max + 1), rounded),
+          () => client.sync(index, [good, rounded]),
+          () => client.ingestSegment(index, [good, rounded]),
+        ]) {
+          await expect(write()).rejects.toThrow("JavaScript may have rounded it; use text IDs");
+        }
+        await expect(client.upsert(index, [good, rounded])).rejects.toThrow(named);
+        expect((await client.stats(index)).documents).toBe(0);
+      }
+    }
+    // Text is exact, and so is the largest number.
+    expect(await http.upsert("big", [good, { sku: "9007199254740993", title: "Jug" }])).toBe(2);
+    expect(await http.getDoc("big", "9007199254740993")).toMatchObject({ title: "Jug" });
+    expect(await http.delete("big", ["9007199254740993", max])).toBe(2);
+
+    // Other programs keep all 64 bits, unless they say that their numbers are JavaScript's.
+    await http.createIndex("big_plain");
+    for (const [index, id] of [
+      ["big", "sku"],
+      ["big_plain", "id"],
+    ] as const) {
+      const send = async (type: string, method: string, route: string, body: string) => {
+        const url = `http://127.0.0.1:${PORT}/indexes/${index}/documents${route}`;
+        const r = await fetch(url, { method, body, headers: { "content-type": type } });
+        return [r.status, await r.text()] as const;
+      };
+      const doc = `{"${id}":18446744073709551615,"title":"Pan"}`;
+      const ids = '{"ids":[18446744073709551615]}';
+      for (const [method, route, body] of [
+        ["POST", "", doc],
+        ["POST", "", `[${doc}]`],
+        ["POST", "?mode=segment", `[${doc}]`],
+        ["PUT", "", `[${doc}]`],
+        ["PATCH", "", `[${doc}]`],
+        ["PATCH", "/18446744073709551615", doc],
+        ["POST", "/get", ids],
+        ["DELETE", "", ids],
+      ] as const) {
+        const js = await send("application/json; numbers=javascript", method, route, body);
+        expect(js).toEqual([400, expect.stringContaining("18446744073709551615 is beyond")]);
+        const [status, text] = await send("application/json", method, route, body);
+        expect([method, route, status, text]).toEqual([method, route, 200, text]);
+      }
+    }
+  });
+
   test("async iterables stream over HTTP", async () => {
     await http.createIndex("stream");
     async function* rows() {

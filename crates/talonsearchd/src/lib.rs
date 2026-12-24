@@ -1619,6 +1619,7 @@ fn serve_one_http_request(
         let mut bad_content_length = false;
         let mut is_chunked = false;
         let mut expect_continue = false;
+        let mut js_numbers = false;
         let mut close_conn = version.eq_ignore_ascii_case("HTTP/1.0");
         let mut total_hdr_bytes = s.req_line.len();
 
@@ -1702,6 +1703,8 @@ fn serve_one_http_request(
                     && val.eq_ignore_ascii_case("100-continue")
                 {
                     expect_continue = true;
+                } else if k.eq_ignore_ascii_case("content-type") {
+                    js_numbers |= has_js_numbers(val);
                 } else if k.eq_ignore_ascii_case("connection") {
                     for tok in val.split(',').map(str::trim) {
                         if tok.eq_ignore_ascii_case("close") {
@@ -1772,7 +1775,7 @@ fn serve_one_http_request(
         }
 
         let (status, extra_hdr) =
-            dispatch_http(method, path_only, query_str, &s.body, reg, &mut s.json_buf);
+            dispatch_http(method, path_only, query_str, &s.body, js_numbers, reg, &mut s.json_buf);
         if write_http_response(
             reader.get_mut(),
             &mut s.resp_buf,
@@ -1791,6 +1794,13 @@ fn serve_one_http_request(
         }
         return ServeOutcome::KeepHot;
     }
+}
+
+/// Whether a `Content-Type` such as `application/json; numbers=javascript` says that the numbers in
+/// the body come from JavaScript, which rounds large ones. A parameter of this header needs no CORS
+/// permission of its own, and a server that does not know it ignores it.
+fn has_js_numbers(content_type: &str) -> bool {
+    content_type.split([';', ',']).any(|p| p.trim().eq_ignore_ascii_case("numbers=javascript"))
 }
 
 type HttpReply = (&'static str, Option<&'static str>);
@@ -1871,6 +1881,7 @@ fn dispatch_http(
     path: &str,
     query_str: &str,
     body: &[u8],
+    js_numbers: bool,
     reg: &IndexRegistry,
     json_buf: &mut Vec<u8>,
 ) -> (&'static str, Option<&'static str>) {
@@ -2118,6 +2129,11 @@ fn dispatch_http(
         return ("503 Service Unavailable", None);
     }
 
+    let mapper = if js_numbers && matches!(s2, Some("documents" | "sync")) {
+        &eng.mapper().for_javascript()
+    } else {
+        &**eng.mapper()
+    };
     match (method, s2, s3) {
         ("GET", Some("stats"), None) => {
             let sizes = eng.sizes();
@@ -2215,7 +2231,7 @@ fn dispatch_http(
             ("200 OK", None)
         }
         ("POST", Some("documents"), None) => {
-            let docs = match eng.mapper().parse_docs(body) {
+            let docs = match mapper.parse_docs(body) {
                 Ok(d) => d,
                 Err(e) => return bad_document(json_buf, &e),
             };
@@ -2298,7 +2314,7 @@ fn dispatch_http(
                     }
                 }
             }
-            let docs = match eng.mapper().parse_docs(body) {
+            let docs = match mapper.parse_docs(body) {
                 Ok(d) => d,
                 Err(e) => return bad_document(json_buf, &e),
             };
@@ -2315,7 +2331,6 @@ fn dispatch_http(
             }
         }
         ("PATCH", Some("documents"), id_str) => {
-            let mapper = eng.mapper();
             let patches = match id_str {
                 None => mapper.parse_patches(body),
                 Some(raw) => single_patch(mapper, raw, body).map(|p| vec![p]),
@@ -2394,7 +2409,7 @@ fn dispatch_http(
             }
         }
         ("POST", Some("sync"), Some(id)) => {
-            let docs = match eng.mapper().parse_docs(body) {
+            let docs = match mapper.parse_docs(body) {
                 Ok(d) => d,
                 Err(e) => return bad_document(json_buf, &e),
             };
@@ -2411,7 +2426,7 @@ fn dispatch_http(
             Err(e) => write_failed(json_buf, "sync_failed", &e),
         },
         ("DELETE", Some("documents"), None) => {
-            let ids = match parse_ids_body(eng.mapper(), body) {
+            let ids = match parse_ids_body(mapper, body) {
                 Ok(ids) => ids,
                 Err(e) => {
                     write_json_err(json_buf, "invalid_body", &e);
@@ -2427,7 +2442,7 @@ fn dispatch_http(
             }
         }
         ("POST", Some("documents"), Some("get")) => {
-            let ids = match parse_ids_body(eng.mapper(), body) {
+            let ids = match parse_ids_body(mapper, body) {
                 Ok(ids) => ids,
                 Err(e) => {
                     write_json_err(json_buf, "invalid_body", &e);
