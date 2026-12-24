@@ -637,20 +637,16 @@ export function createTalonHandler(
           corsOrigin,
         );
       }
-      if (err instanceof TypeError || err instanceof RangeError) {
-        return jsonResponse(
-          400,
-          { ok: false, code: "bad_request", error: err.message },
-          corsOrigin,
-        );
+      // An index in this process throws these for a wrong search. A server answers with a status, so
+      // here an error of its client, such as the `TypeError` of `fetch`, means that it did not answer.
+      if (!("client" in backend) && err instanceof Error) {
+        const isWrongValue = err instanceof TypeError || err instanceof RangeError;
+        if (isWrongValue || /invalid|unknown field|missing field/i.test(err.message)) {
+          const code = isWrongValue ? "bad_request" : "invalid_query";
+          return jsonResponse(400, { ok: false, code, error: err.message }, corsOrigin);
+        }
       }
-      if (err instanceof Error && /invalid|unknown field|missing field/i.test(err.message)) {
-        return jsonResponse(
-          400,
-          { ok: false, code: "invalid_query", error: err.message },
-          corsOrigin,
-        );
-      }
+      console.error("talonsearch/handler: the search failed", err);
       return jsonResponse(500, INTERNAL_ERROR, corsOrigin);
     }
   };

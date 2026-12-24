@@ -4,6 +4,7 @@ import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { createTalonHandler, createTalonNodeHandler } from "../src/handler.ts";
+import { TalonHttpClient } from "../src/http.ts";
 import { TalonNativeIndex } from "../src/native.ts";
 import type { TalonHandlerOptions } from "../src/handler.ts";
 import type { SearchResponse } from "../src/types.ts";
@@ -350,6 +351,32 @@ describe("talonsearch/handler (Fetch + Node adapters)", () => {
           expect(log.mock.calls[0]?.[1]).toBe(error);
         }
         node.close();
+      }
+    } finally {
+      log.mockRestore();
+    }
+  });
+
+  test("a server that does not answer is no mistake of the caller", async () => {
+    const log = spyOn(console, "error").mockImplementation(() => {});
+    try {
+      for (const failure of [new TypeError("fetch failed"), new Error("invalid port 7701")]) {
+        const fetch = (() => Promise.reject(failure)) as unknown as typeof globalThis.fetch;
+        const handler = createTalonHandler({ client: new TalonHttpClient({ fetch }), index: "x" });
+        for (const init of [undefined, { method: "POST", body: '{"q":"mug"}' }]) {
+          log.mockClear();
+          const res = await handler(new Request("http://localhost/search?q=mug", init));
+          expect([res.status, await res.json()]).toEqual([
+            500,
+            { ok: false, code: "internal_error", error: "search backend request failed" },
+          ]);
+          expect(log.mock.calls).toEqual([[expect.any(String), failure]]);
+        }
+        log.mockClear();
+        expect((await handler(new Request("http://localhost/search?limit=x&q=a"))).status).toBe(
+          400,
+        );
+        expect(log).not.toHaveBeenCalled();
       }
     } finally {
       log.mockRestore();
