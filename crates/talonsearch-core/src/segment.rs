@@ -314,14 +314,14 @@ struct ChunkPosting {
     local_doc: u32,
     pos_start: u32,
     pos_len: u16,
-    tf_title: u8,
-    tf_code: u8,
+    tf_title: u16,
+    tf_code: u16,
 }
 
 impl ChunkPosting {
     #[inline]
     fn tf_body(self) -> u16 {
-        self.pos_len.saturating_sub(u16::from(self.tf_title) + u16::from(self.tf_code))
+        self.pos_len - self.tf_title - self.tf_code
     }
 }
 
@@ -338,16 +338,15 @@ impl PackedPostings {
     /// Adds a document, later than the ones before it. `entries` hold a position in their low half,
     /// in ascending order.
     fn push(&mut self, local_doc: u32, entries: &[u64]) {
-        let mut tf_title = 0u8;
-        let mut tf_code = 0u8;
+        let entries = &entries[..entries.len().min(usize::from(u16::MAX))];
+        let (mut tf_title, mut tf_code) = (0u32, 0u32);
         for &e in entries {
             match e & 3 {
-                0 => tf_title = tf_title.saturating_add(1),
-                1 => tf_code = tf_code.saturating_add(1),
+                0 => tf_title += 1,
+                1 => tf_code += 1,
                 _ => {}
             }
         }
-        let entries = &entries[..entries.len().min(usize::from(u16::MAX))];
         let in_title_code = tf_title | tf_code != 0;
         let single = entries.len() == 1;
         write_varint(
@@ -356,7 +355,8 @@ impl PackedPostings {
         );
         self.last_doc = local_doc;
         if in_title_code {
-            self.bytes.extend_from_slice(&[tf_title, tf_code]);
+            write_varint(tf_title, &mut self.bytes);
+            write_varint(tf_code, &mut self.bytes);
         }
         if !single {
             write_varint(entries.len() as u32, &mut self.bytes);
@@ -375,10 +375,10 @@ impl PackedPostings {
         while cur < self.bytes.len() {
             let head = read_varint(&self.bytes, &mut cur);
             local_doc += head >> 2;
-            let (mut tf_title, mut tf_code) = (0u8, 0u8);
+            let (mut tf_title, mut tf_code) = (0u16, 0u16);
             if head & 2 != 0 {
-                (tf_title, tf_code) = (self.bytes[cur], self.bytes[cur + 1]);
-                cur += 2;
+                tf_title = read_varint(&self.bytes, &mut cur) as u16;
+                tf_code = read_varint(&self.bytes, &mut cur) as u16;
             }
             let pos_len = if head & 1 != 0 { 1 } else { read_varint(&self.bytes, &mut cur) as u16 };
             let pos_start = positions.len() as u32;
@@ -936,6 +936,8 @@ fn build_segment_from_jsonl_range(
             keep[i] = true;
         } else {
             dup_count += 1;
+            // It is left out, but a line that cannot be read still fails the build.
+            parse_line(data, &all_keys[i])?;
         }
     }
     drop(seen_ids);
@@ -1550,8 +1552,8 @@ fn encode_final_sharded(
                     ch.postings[lid as usize].unpack(&mut pos_flat_buf, |p| {
                         let li = p.local_doc as usize;
                         let tf_b = p.tf_body();
-                        max_tf_t = max_tf_t.max(p.tf_title);
-                        max_tf_c = max_tf_c.max(p.tf_code);
+                        max_tf_t = max_tf_t.max(p.tf_title.min(255) as u8);
+                        max_tf_c = max_tf_c.max(p.tf_code.min(255) as u8);
                         max_tf_b = max_tf_b.max(tf_b.min(255) as u8);
                         let qtf = pack_bm25f_tf(
                             schema,
@@ -2188,28 +2190,20 @@ fn partition_count(total: usize, threads: usize, align: usize) -> Vec<(usize, us
     out
 }
 
+fn parse_line<'a>(data: &'a [u8], key: &SortLineKey) -> io::Result<DocInputBorrowed<'a>> {
+    serde_json::from_slice(&data[key.start..key.end]).map_err(|e| {
+        let why = format!("invalid JSONL document (expected numeric `id` and string fields): {e}");
+        io::Error::new(io::ErrorKind::InvalidData, why)
+    })
+}
+
 fn process_chunk_sorted_lines(
     data: &[u8],
     keys: &[SortLineKey],
     schema: &IndexSchema,
     docstore_cdict: Option<&PackDict>,
 ) -> io::Result<ChunkOutput> {
-    process_chunk_docs(
-        keys.len(),
-        keys.iter().map(|k| {
-            let line = &data[k.start..k.end];
-            serde_json::from_slice::<DocInputBorrowed<'_>>(line).map_err(|e| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!(
-                        "invalid JSONL document (expected numeric `id` and string fields): {e}"
-                    ),
-                )
-            })
-        }),
-        schema,
-        docstore_cdict,
-    )
+    process_chunk_docs(keys.len(), keys.iter().map(|k| parse_line(data, k)), schema, docstore_cdict)
 }
 
 fn process_chunk_docs<'a, I>(
@@ -3673,7 +3667,7 @@ mod tests {
         packed.unpack(&mut positions, |p| got.push(p));
         assert_eq!(got.len(), docs.len());
         for (p, (doc, entries)) in got.iter().zip(&docs) {
-            let count = |field| entries.iter().filter(|&e| e & 3 == field).count().min(255);
+            let count = |field| entries.iter().filter(|&e| e & 3 == field).count();
             assert_eq!(p.local_doc, *doc);
             assert_eq!((usize::from(p.tf_title), usize::from(p.tf_code)), (count(0), count(1)));
             assert_eq!(usize::from(p.pos_len), entries.len().min(65_535));

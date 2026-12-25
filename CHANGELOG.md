@@ -71,6 +71,8 @@ All notable changes to TalonSearch are documented in this file.
 
 ### Fixed
 
+- Building an index from a file refuses a line it cannot read also when a later line has the same ID. It was left out without an error.
+- A word that is in a title or code more than 255 times no longer counts as being in the body too, in an index built from a file or merged.
 - `createTalonHandler` takes what `client.index(name)` returns. It asked the server for an index called `undefined`.
 - A search route over an index in the same process answers a wrong filter value from a caller with 400, as one with a server does, and no longer with 500 and an entry in the log.
 - **After an `ALTER TABLE` on MySQL or MariaDB, another column's text could be indexed without an error,** when a column was dropped and another added. `serve` now reads the tables again when a change no longer fits the columns it knows, where it stopped if only their number had changed; `talonsearch-mysql-cdc` stops. Not every such change can be noticed: the guide says what to do when you replace, rename or move an indexed column.

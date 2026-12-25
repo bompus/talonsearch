@@ -1520,6 +1520,25 @@ fn building_over_an_existing_index_leaves_it_as_it_was() {
     assert!(eng.get_doc(9).is_none());
 }
 
+/// Of two lines with one ID the last counts, but both must be readable.
+#[test]
+fn a_build_refuses_a_malformed_line_that_a_later_one_replaces() {
+    let dir = TempDir::new("replaced");
+    let file = dir.0.join("docs.jsonl");
+    for (n, first, ok) in
+        [(0, r#"{"id":1,"title":"old"}"#, true), (1, r#"{"id":1,"title":5}"#, false)]
+    {
+        std::fs::write(&file, format!("{first}\n{{\"id\":1,\"title\":\"new\"}}\n")).unwrap();
+        let index = dir.0.join(format!("index_{n}"));
+        let built =
+            TalonEngine::build_and_open_with_schema(&file, &index, IndexSchema::default(), 1);
+        assert_eq!(built.is_ok(), ok, "{first}");
+        if let Ok((eng, _)) = built {
+            assert_eq!(eng.get_doc(1).unwrap().title, "new");
+        }
+    }
+}
+
 #[test]
 fn a_failed_build_can_be_tried_again_in_the_same_directory() {
     let dir = TempDir::new("retry");
