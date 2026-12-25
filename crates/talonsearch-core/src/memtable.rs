@@ -63,10 +63,18 @@ fn decode_wal_doc(tag: u8, payload: &[u8]) -> Option<DocInput> {
 #[derive(Debug, Clone, Copy)]
 pub struct L0Posting {
     pub local_idx: u32,
-    pub packed_tf: u32,
-    /// Where its positions are in `L0Inner::positions`.
-    first: u32,
-    count: u32,
+    /// `pack_bm25f_tf` in the low 8 bits, and above them how many positions there are.
+    tf_and_count: u32,
+    /// The position if there is one, as for most, else where they are in `L0Inner::positions`.
+    at: u32,
+}
+
+impl L0Posting {
+    const MAX_POSITIONS: usize = (1 << 24) - 1;
+
+    fn packed_tf(&self) -> u32 {
+        self.tf_and_count & 0xFF
+    }
 }
 
 #[derive(Debug)]
@@ -86,15 +94,17 @@ pub struct L0Inner {
     customer_of: Vec<Option<u32>>,
     pub id_to_local: FxHashMap<u64, u32>,
     pub postings: FxHashMap<String, Vec<L0Posting>>,
-    /// The positions of all postings, one after another. Most have only one, so a list for each
-    /// would take more memory than everything else here.
+    /// The positions of the postings that have several, one after another.
     positions: Vec<u32>,
     pub surfaces: FxHashMap<String, (String, bool)>,
 }
 
 impl L0Inner {
-    fn positions_of(&self, p: &L0Posting) -> &[u32] {
-        &self.positions[p.first as usize..][..p.count as usize]
+    fn positions_of<'a>(&'a self, p: &'a L0Posting) -> &'a [u32] {
+        match (p.tf_and_count >> 8) as usize {
+            1 => std::slice::from_ref(&p.at),
+            count => &self.positions[p.at as usize..][..count],
+        }
     }
 
     /// Marks a replaced or deleted document; returns `true` iff it was live.
@@ -619,8 +629,8 @@ impl L0Memtable {
                     }
                     let pass_mask = match field_mask {
                         FieldMask::All => true,
-                        FieldMask::TitleAndCode => (p.packed_tf & 1) != 0,
-                        FieldMask::Title => (p.packed_tf & 2) != 0,
+                        FieldMask::TitleAndCode => (p.packed_tf() & 1) != 0,
+                        FieldMask::Title => (p.packed_tf() & 2) != 0,
                         FieldMask::Code => guard.positions_of(p).iter().any(|&ep| (ep & 3) == 1),
                         FieldMask::Body => guard.positions_of(p).iter().any(|&ep| (ep & 3) == 2),
                     };
@@ -640,7 +650,7 @@ impl L0Memtable {
                         }
                         s
                     } else {
-                        bm25f_score_from_qtf(term_idf, p.packed_tf)
+                        bm25f_score_from_qtf(term_idf, p.packed_tf())
                     };
                     doc_scores
                         .entry(p.local_idx)
@@ -725,8 +735,8 @@ impl L0Memtable {
                     }
                     let pass_mask = match field_mask {
                         FieldMask::All => true,
-                        FieldMask::TitleAndCode => (p.packed_tf & 1) != 0,
-                        FieldMask::Title => (p.packed_tf & 2) != 0,
+                        FieldMask::TitleAndCode => (p.packed_tf() & 1) != 0,
+                        FieldMask::Title => (p.packed_tf() & 2) != 0,
                         FieldMask::Code => guard.positions_of(p).iter().any(|&ep| (ep & 3) == 1),
                         FieldMask::Body => guard.positions_of(p).iter().any(|&ep| (ep & 3) == 2),
                     };
@@ -745,7 +755,7 @@ impl L0Memtable {
                         }
                         s
                     } else {
-                        bm25f_score_from_qtf(term_idf, p.packed_tf)
+                        bm25f_score_from_qtf(term_idf, p.packed_tf())
                     };
                     gmap.entry(p.local_idx).and_modify(|e| *e = e.max(sc)).or_insert(sc);
                 }
@@ -808,7 +818,7 @@ impl L0Memtable {
                 let (title, code, body) = count_field_tfs(guard.positions_of(p));
                 bm25f_weighted_score(idf, title, code, body, fw)
             }
-            None => bm25f_score_from_qtf(idf, p.packed_tf),
+            None => bm25f_score_from_qtf(idf, p.packed_tf()),
         };
         let excluded = guard.excluded(exclude);
         let mut lists: Vec<&[L0Posting]> = Vec::with_capacity(stems.len());
@@ -1175,9 +1185,16 @@ fn apply_prepared_locked(guard: &mut L0Inner, prepared: PreparedL0Doc) -> bool {
     }
     for (stem, packed_tf, positions) in postings {
         let stem = &text[stem];
-        let (first, count) = (guard.positions.len() as u32, positions.len() as u32);
-        guard.positions.extend(positions);
-        let posting = L0Posting { local_idx, packed_tf, first, count };
+        let positions = &positions[..positions.len().min(L0Posting::MAX_POSITIONS)];
+        let at = if let [only] = positions {
+            *only
+        } else {
+            let at = guard.positions.len() as u32;
+            guard.positions.extend_from_slice(positions);
+            at
+        };
+        let tf_and_count = (positions.len() as u32) << 8 | packed_tf;
+        let posting = L0Posting { local_idx, tf_and_count, at };
         if let Some(list) = guard.postings.get_mut(stem) {
             list.push(posting);
         } else {
