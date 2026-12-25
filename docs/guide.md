@@ -512,6 +512,7 @@ String syntax (`q`):
 
 - **The answer has `did_you_mean`:** the whole search as text with the misspelled words replaced, such as `"@title attendance policy -draft"` for `@title atendance policy -draft`. Everything else stays as typed. Search for it with the same filter and options when someone picks it. Without a suggestion there is no `did_you_mean`.
 - **Which words:** the same as for `correct_typos`, with the same limits. A search with both options is refused.
+- **With a filter,** the suggestion too only has words of documents that the filter allows, spelled as there. As with `correct_typos`, a word that only another customer has is not taken for misspelled.
 - **Which one to use:** `correct_typos` helps people at once, and is sometimes wrong. A wrong suggestion only takes up a line, so `suggest_spelling` also fits where people search for names or product codes.
 - **A structured search** gets its suggestion as text too: `{ "kind": "terms", "terms": ["atendance", "policy"], "field_mask": "title" }` gives `@title attendance policy`. It gets none when no text would stand for its words, such as one with a space in it.
 - **Cost:** a search without the option costs the same as before, and one with nothing to suggest hardly more. With a misspelled word, looking for the right one adds to the search as typed: for searches of two and of four words 0.1 and 0.2 ms on 290,000 forum posts, 0.5 and 1.3 ms on 200,000 generated documents, and 22 and 59 ms on 10,000,000. For one customer among many it was 1.6 ms there.

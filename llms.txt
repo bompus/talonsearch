@@ -176,7 +176,7 @@ Structured `QueryKind` (`kind` is lowercase, NOT `type`):
 - `explain: true` adds the score of each word to each hit as `explanation`.
 - `profile: true` adds `profile` to the response: where the time went. `talonsearch/handler` does not accept it.
 - `correct_typos: true` takes words that no document has for near ones with the same first letter (six letters or more, a to z), and adds `corrected: [{ word, taken_for }]` to the response when it did. Show that to the user. Leave it out where people search for names or product codes.
-- `suggest_spelling: true` leaves the search and its hits as they are, and adds `did_you_mean: "<whole search with such words replaced>"` to the response when there is a better spelling. Show it as a link that searches for that text with the same filter. Not together with `correct_typos` (an error).
+- `suggest_spelling: true` leaves the search and its hits as they are, and adds `did_you_mean: "<whole search with such words replaced>"` to the response when there is a better spelling. Show it as a link that searches for that text with the same filter. Not together with `correct_typos` (an error). With a filter, both options only show words of documents that the filter allows, spelled as there.
 - `complete(q, { limit?, filter? })` completes the last word while someone types (two letters or more) and returns whole searches, best first (5; at most 20). Only words, in that form, of documents that the filter allows. Same call in every client, in process and over HTTP; in a `talonsearch/handler` route add `complete=true` to `q`, and it answers `{ completions }`.
 - Unknown options and filter names are errors. In a structured request `highlight_body` goes inside `query`.
 
