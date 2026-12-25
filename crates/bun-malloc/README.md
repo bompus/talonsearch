@@ -5,4 +5,4 @@ The servers and sync programs use the allocator of [Bun](https://github.com/oven
 - `bun scripts/update-bun-malloc.ts` brings in the newest version. Then run `bun run check`, which includes the tests here, and compare speed and memory before landing it.
 - `bun scripts/update-bun-malloc.ts --check` tells whether the files are still Bun's plus the patch.
 
-Bun's own notes on the design are in [its README](https://github.com/oven-sh/bun/blob/main/src/malloc/README.md). It takes the settings of mimalloc as environment variables, such as `MIMALLOC_ALLOW_THP` and `MIMALLOC_PURGE_DELAY`.
+Bun's own notes on the design are in [its README](https://github.com/oven-sh/bun/blob/main/src/malloc/README.md). It takes the settings of mimalloc as environment variables, such as `MIMALLOC_ALLOW_THP` and `MIMALLOC_PURGE_DELAY`. The servers keep freed memory for 1,000 ms, not the 100 that Bun does, unless `MIMALLOC_PURGE_DELAY` is set.

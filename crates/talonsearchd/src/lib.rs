@@ -2783,9 +2783,26 @@ fn listen_unix(path: &Path) -> std::io::Result<(UnixListener, fs::File)> {
     Ok((UnixListener::bind(path)?, lock))
 }
 
+/// Keeps freed memory for a second before the system gets it back, unless the environment says
+/// otherwise. The allocator's own tenth of a second is over before the next part of a bulk write
+/// asks for memory, and the system then clears each page again.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+fn keep_freed_memory() {
+    let sets_it = |name: &std::ffi::OsStr| {
+        ["MIMALLOC_PURGE_DELAY", "MIMALLOC_RESET_DELAY"]
+            .iter()
+            .any(|n| name.eq_ignore_ascii_case(n))
+    };
+    if !std::env::vars_os().any(|(name, _)| sets_it(&name)) {
+        bun_malloc::Opt::PurgeDelay.set(1000);
+    }
+}
+
 /// Opens every index under `data_dir` and serves HTTP until the listeners stop. Prints `READY` to
 /// stdout once listening.
 pub fn serve(opts: ServerOptions) -> std::io::Result<()> {
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    keep_freed_memory();
     let ServerOptions {
         data_dir,
         http_addr,
