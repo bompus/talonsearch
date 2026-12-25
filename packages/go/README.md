@@ -50,4 +50,4 @@ report, err := client.Sync(ctx, "products", allRows, nil)                    // 
 err = client.Delete(ctx, "products", 4, 5)
 ```
 
-`BeginSync` streams documents from a cursor. Create the index with [`Schema.Fields`](https://github.com/bompus/talonsearch/blob/main/docs/guide.md#your-fields) to use your own field names, then read documents with `GetInto` and `SearchHit.DecodeDoc`.
+`BeginSync` streams documents from a cursor. Create the index with [`Schema.Fields`](https://github.com/bompus/talonsearch/blob/main/docs/fields.md) to use your own field names, then read documents with `GetInto` and `SearchHit.DecodeDoc`.

@@ -1,0 +1,13 @@
+# TalonSearch inside SQLite
+
+`libtalonsearch_sqlite.{so,dylib,dll}` embeds TalonSearch directly inside SQLite (`sqlite3`, Python `sqlite3`, `bun:sqlite`) with zero runtime dependencies. Supports FTS5-style `WHERE <table> MATCH '...'`, `score`, lazy `snippet`, pushed-down Roaring filters (`tenant_id`, `category`, `status`, `year`, `filter` JSON, `sort_by`), `rowid` point lookups, two-phase transactional `INSERT`/`UPDATE`/`DELETE`, relational `JOIN`s, `talonsearch_version()`, and `mode='ro_live'` `state.shm` sync alongside a writer:
+
+It works on any index with integer IDs. An index that maps its own field names is read-only here and shows the engine's names.
+
+```sql
+.load ./target/release/libtalonsearch_sqlite
+CREATE VIRTUAL TABLE docs USING talonsearch(path='./data/articles', stemmer='english');
+INSERT INTO docs(rowid, tenant_id, category, status, year, code, title, body)
+  VALUES (1, 7, 'law', 'active', 2026, 'LAW-1', 'Paid Family Leave', 'Employees qualify for paid family leave.');
+SELECT rowid, score, title, snippet FROM docs WHERE docs MATCH 'family leave' AND tenant_id = 7 LIMIT 10;
+```

@@ -6,7 +6,7 @@
 - `talonsearch/native` (`TalonNativeIndex`): search inside your process, on Bun and Node.js.
 - `talonsearch` (`TalonHttpClient`, `TalonHttpError`): HTTP client for a running server. Node >=22.12, Bun, Deno, Workers, browsers. The `unix` option needs Bun or a custom `fetch`.
 - `talonsearch/handler` (`createTalonHandler` for Web Fetch frameworks, `createTalonNodeHandler` for Express, Fastify and `node:http`): a search route with server-side `authorize(req, ctx)`.
-- Python, PHP and Go have the same two clients. [The calls in each language](docs/guide.md#the-calls-in-each-language) lists the differences. Everything below is TypeScript.
+- Python, PHP and Go have the same two clients. [The calls in each language](docs/documents.md#the-calls-in-each-language) lists the differences. Everything below is TypeScript.
 
 ## In your process
 Each example is a whole file for Bun or Node.js 24; Node.js 22 has no `using`, so compile it first. `products.jsonl` has one document per line:
@@ -200,11 +200,11 @@ Errors are `{"ok":false,"code":"<machine_code>","error":"<message>"}`.
 - `POST /indexes/:name` with `jsonl_path` needs `--allow-local-import`; an existing index returns `409`.
 
 ## Databases + SQLite
-- `talonsearch serve` with a `source` follows PostgreSQL (`wal_level = logical`, a role with `REPLICATION`) and MySQL/MariaDB (`binlog_format = ROW`, `binlog_row_image = FULL`, `REPLICATION SLAVE, REPLICATION CLIENT, SELECT`). `talonsearch-pg-cdc` and `talonsearch-mysql-cdc` do the same as separate programs with a `mapping.json`: [guide](docs/guide.md#postgresql-pgoutput-logical-replication-cdc).
+- `talonsearch serve` with a `source` follows PostgreSQL (`wal_level = logical`, a role with `REPLICATION`) and MySQL/MariaDB (`binlog_format = ROW`, `binlog_row_image = FULL`, `REPLICATION SLAVE, REPLICATION CLIENT, SELECT`). `talonsearch-pg-cdc` and `talonsearch-mysql-cdc` do the same as separate programs with a `mapping.json`: [guide](docs/database-programs.md#postgresql-talonsearch-pg-cdc).
 - SQLite extension `libtalonsearch_sqlite`: `CREATE VIRTUAL TABLE docs USING talonsearch(path='./idx', stemmer='english', mode='rw|ro_live')`, then `WHERE docs MATCH '...'` with `score`, `snippet` and filters.
 
 ## Full Docs
 - [README.md](README.md) — overview, quick start, and headline benchmarks
-- [docs/guide.md](docs/guide.md) — every setting, HTTP API, framework handlers, SQLite, and databases
+- [docs/README.md](docs/README.md) — every page of the documentation: settings, HTTP API, search routes, SQLite, databases, and troubleshooting
 - [docs/benchmarks.md](docs/benchmarks.md) — 12 engines compared, and the method
 - [docs/architecture.md](docs/architecture.md) — code layout, file format, how searches and writes work

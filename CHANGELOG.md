@@ -26,6 +26,7 @@ All notable changes to TalonSearch are documented in this file.
 
 ### Changed
 
+- The guide is one page per topic, with an [overview](docs/README.md), [a first search step by step](docs/first-search.md) and [troubleshooting](docs/troubleshooting.md).
 - One search is limited to 1,024 words or substrings, 256 words in a phrase and 64 substrings required together. A larger one is refused with an error in every client and over HTTP. On 200,000 documents, a single phrase of 50,000 words used to keep a core busy for two minutes.
 - Building an index from a file refuses a directory that already holds an index. It used to delete that index's unsaved changes and overwrite it, even when the file was missing or malformed. A build that fails leaves no index behind, so it can be tried again in the same directory.
 - **Writes no longer wait for merges.** Moving documents from memory to disk and merging segments now happen in the background, and waiting for the disk no longer holds up searches or other writes. With 800,000 documents and constant writes, the longest wait for a write fell from 2.7 seconds to under 30 ms.

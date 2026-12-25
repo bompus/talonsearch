@@ -1,0 +1,127 @@
+# Searching
+
+- **Ranked multi-field search:** BM25F scoring with index-time and query-time `field_weights`, `3×` title-weighted proximity, and `2.5×` title-phrase boosts.
+- **Query operators:** default OR with proximity, explicit `AND`, exclusion (`-term` / `NOT`), field scopes (`@title`, `@code`, `@body`, `@(title,code)`), and match-all (`""` / `*`).
+- **Phrases, prefixes, substrings, and typos:** exact and slop phrases (`"a b"~3`), prefix (`pol*`), single and multi-term infix (`*sub*`, `*ab*|*cd*`, `*ab* *cd*`), edit-distance 1–2 fuzzy (`term~1`), correction of misspelled words (`correct_typos: true`), and "Did you mean" (`suggest_spelling: true`).
+- **18 stemmer languages + synonyms:** Snowball stemmers for European, Arabic, Tamil, and Turkish languages, plus `"none"` for exact SKU/admin matching and query-time synonyms.
+- **Fast filters, facets, and sorting:** `tenant_id` / `tenant_ids`, `status` / `statuses` / `exclude_statuses`, `category` / `categories` / `exclude_categories`, `year_min` / `year_max`, facet counts, and `relevance` / `year_*` / `id_*` sorting.
+- **Snippets, hydration, and explanations:** multi-term cluster snippets (`highlight_body: true`), one-round-trip `include_docs: true`, pagination (`offset`, `need_exact_total`), and `explain: true` score breakdowns.
+- **Live durability:** single-writer `writer.lock`, WAL updates, flushes and merges in the background, and zero-IPC shared-memory live reads.
+
+## Query syntax
+
+- **Keyword / OR (with title-weighted proximity boost):** `family | leave` or `family OR leave`
+- **Boolean AND & exclusion:** `overtime AND california`, `family -overtime`, `policy NOT draft`
+- **Field scope prefix:** `@title ...`, `@code ...`, `@body ...`, `@(title,code) ...`
+- **Exact & slop phrase:** `"paid family leave"`, `"family leave"~3` (max slop `32`)
+- **Prefix wildcard:** `pol*` or `@title pol*` (supports `highlight_body: true`). It stands for every word that starts with it. One letter can be slow in an index with very many different words, such as codes: about 150 ms for `1*` over 1.1 million codes in 10 million documents
+- **Substring infix (`len >= 2`):** `*ueen*`, `@(title,code) *ueen*`, multi-term infix OR (`*overtime*|*wage*` / `*ab* OR *cd*`), and multi-term infix AND (`*health* *care*` / `*ab* AND *cd*`) with optional `-exclude`
+- **Every form of a matching word:** a prefix, substring or typo finds a word with every form of it, as a search without them does: `leavin*`, `*eaving*` and `leavinx~1` match `leaving`, so they also find documents that only have `leave`. One document with `leaving` anywhere in the index is enough for that, also one outside your filter. In a search of `@title` or `@code`, that document must have it in its title or code. `"stemmer": "none"` turns that off. So customers who share an index can sometimes tell that another one uses a certain word, though never see a document outside their filter. Give customers who must not learn even that an index each
+- **Fuzzy edit distance (`1..=2`):** `atendance~1` or `~atendance` (UTF-8 byte distance, max 63 bytes).
+- **Match-all (filter / facet / sort only):** `""` or `*`
+
+## Structured JSON
+
+Structured JSON (`query.kind` is lowercase `"terms" | "phrase" | "prefix" | "infix" | "infix_terms" | "fuzzy" | "match_all"`):
+
+```json
+{
+  "query": { "kind": "phrase", "terms": ["registered", "nurse"], "highlight_body": true },
+  "filter": { "tenant_id": 7, "status": "active", "year_min": 2023 },
+  "limit": 20
+}
+```
+
+## Options
+
+- `field_weights: { title, code, body }` overrides index-time weights at query time. A match only in fields of weight 0 does not count. It is slower, as it reads the position of each word: a quoted phrase in 2.3 million of 10 million documents took 9 ms instead of 0.1.
+- `sort_by`: `"relevance" | "year_desc" | "year_asc" | "id_asc" | "id_desc"`.
+- `total_hits` defaults to early-terminated counts unless `need_exact_total: true`.
+- Empty inclusion filter arrays (`tenant_ids: []`, `statuses: []`, `categories: []`) fail closed with `0` hits. `tenant_id: 0`, `year: 0`, and empty `status`/`category` match literally in filters and sorts while being omitted from facet buckets.
+- Nested parentheses and mixed compound clauses (e.g. `"phrase" AND term`) are not supported; non-alphanumeric punctuation splits tokens.
+- Snippets (`highlight_body: true`) highlight `terms` (centered on the densest multi-term cluster wrapping all matched terms), `phrase`, `prefix`, and `infix`/`infix_terms` queries with `<mark>...</mark>` by default (customizable via `highlight_pre`, `highlight_post`, `snippet_chars`; falls back to `title`/`code` when `body` has no match). Escape or sanitize snippets before inserting as raw HTML.
+
+## Limits
+
+One search can have up to `1,024` words or substrings, excluded words included. A phrase can have up to `256` words, and up to `64` substrings can be required together. A larger search is refused with an error that names the limit: HTTP answers `400` with the code `invalid_query`. A highlight tag can have up to `1,024` bytes.
+
+## Correcting misspelled words
+
+`correct_typos: true` corrects misspelled words in a plain search, such as `atendance policy`. It is off unless a search asks for it.
+
+- **Which words:** those that no document in the index has, with at least six letters, all of them from a to z. Words with digits or accents, quoted phrases, excluded words, prefixes, substrings, `word~1` and words with synonyms stay as typed.
+- **What a word is taken for:** a word one edit away, or two for words of eight letters or more, that starts with the same letter. Of several, the other words of the search choose: the one that shares more documents with them than chance would give. If none shares a document with them, the word stays as typed. A word on its own is taken for the most common one.
+- **With a filter,** only documents that it allows count, and the word is one that such a document has, spelled as there. So customers who share an index never see a word that only others have.
+- **Show it on the page.** The response names each corrected word: `"corrected": [{ "word": "atendance", "taken_for": "attendance" }]`. Write "Showing results for attendance", and offer the search as typed, without the option. Without a correction there is no `corrected`.
+- **When not to use it:** where people search for names, product names or product codes. A right name that is missing from the index can be taken for a word that looks like it. In our test with 7,605 questions and claims that people wrote, 80 were corrected, 14 of them wrongly, about 1 in 6. We chose the rules about the first letter and the length of a word on these same searches, so the share can be higher on yours.
+- **Limits:** the first three misspelled words of a search are corrected, and choosing takes at most 100 short searches of one or two words, however long the search is. Where that is not enough, a word stays as typed.
+- **Cost:** a search without the option costs the same as before. A corrected one looks at several words more: on 10,000,000 documents it took 1.5 to 1.7 times as long as the same search spelled right. The first correction for each first letter also reads that part of the word list: 6 ms and 3 to 13 MiB of memory there, and 2 ms and 3 MiB on 290,000 forum posts.
+- Customers who share an index can sometimes tell that another one uses a certain word, because it is then not corrected.
+
+## Did you mean
+
+`suggest_spelling: true` leaves the search and its results as they are, and says how it would be spelled right: "Did you mean". It is off unless a search asks for it.
+
+- **The answer has `did_you_mean`:** the whole search as text with the misspelled words replaced, such as `"@title attendance policy -draft"` for `@title atendance policy -draft`. Everything else stays as typed. Search for it with the same filter and options when someone picks it. Without a suggestion there is no `did_you_mean`.
+- **Which words:** the same as for `correct_typos`, with the same limits. A search with both options is refused.
+- **With a filter,** the suggestion too only has words of documents that the filter allows, spelled as there. As with `correct_typos`, a word that only another customer has is not taken for misspelled.
+- **Which one to use:** `correct_typos` helps people at once, and is sometimes wrong. A wrong suggestion only takes up a line, so `suggest_spelling` also fits where people search for names or product codes.
+- **A structured search** gets its suggestion as text too: `{ "kind": "terms", "terms": ["atendance", "policy"], "field_mask": "title" }` gives `@title attendance policy`. It gets none when no text would stand for its words, such as one with a space in it.
+- **Cost:** a search without the option costs the same as before, and one with nothing to suggest hardly more. With a misspelled word, looking for the right one adds to the search as typed: for searches of two and of four words 0.1 and 0.2 ms on 290,000 forum posts, 0.5 and 1.3 ms on 200,000 generated documents, and 22 and 59 ms on 10,000,000. For one customer among many it was 1.6 ms there.
+- **How good it is:** in searches made from three collections of texts, each with one misspelled word, the right document was among the first ten for 84, 52 and 84 of 100 as typed, and for 97, 70 and 96 when the suggestion was followed.
+
+## Completing words while someone types
+
+`complete` turns what someone has typed so far into whole searches: `attendance pol` into `attendance policy`. Call it on every key press, and search for the one that is picked.
+
+```ts
+await products.complete("enamel mu", { limit: 5, filter: { account_id: 7 } }); // ["enamel mug"]
+```
+
+- **Everywhere:** `complete(q, { limit, filter })` in TypeScript, Python, PHP and Go, in process and over HTTP, returns a list of texts. `GET` and `POST /indexes/:name/complete` answer `{ "completions": ["attendance policy", ...] }`. In a route of `talonsearch/handler`, add `complete=true` to a search: `/api/search?q=attendance+pol&complete=true`. Your `authorize` applies to it.
+- **Which words:** only the last word is completed, from two letters on, and the rest stays as typed. After a space there is nothing to complete. `limit` is 5 when left out, and 20 at most. A word that is typed in full is not in the list. Of the forms of a word, such as `policy` and `policies`, one is shown, because a search for either finds the same.
+- **Order:** first the words that most documents have, of those that the filter allows. The words before stay as typed and decide nothing, so a completion can find no document that has all of its words.
+- **Filters:** a completion is always a word that stands, in that form, in a document that the filter allows. So nobody is shown a word that only another customer has.
+- **Not completed:** a search that starts with `@field`, and a word with `*` or `~` after it.
+- **Cost:** in our speed test, 99 of 100 calls in process took less than 0.1 ms on 200,000 documents and less than 2 ms on 10,000,000, also those for the first two letters and those for one customer of many. The first call after opening an index took up to 5 ms on 10,000,000 documents. It takes longer when the files of the index have to come from the disk. Very long documents cost more, because the words are read from their texts: with reports of 70 KB each, 4 ms is usual and 9 ms possible.
+- **What it leaves out:** a common word is counted in its first 256 documents, and the rest is estimated from those. In each segment it looks at 65,536 words that start with what was typed, in alphabetical order. Only codes and numbers have more, and one letter more is enough for them.
+
+## Finding related documents
+
+For a "related articles" list, search for the words that a document uses most, without the common words of its language:
+
+```ts
+const COMMON = new Set(
+  "a about after all also an and any are as at be because been before but by can could did do does for from had has have he her here him his how if in into is it its just like many may me more most my new no not now of on one only or other our out over said she should so some such than that the their them then there these they this those through to under up use used using very was we were what when where which who why will with would you your".split(
+    " ",
+  ),
+);
+
+function related(id: number, filter: { tenant_id?: number } = {}) {
+  const doc = index.getDoc(id);
+  if (!doc || (filter.tenant_id !== undefined && doc.tenant_id !== filter.tenant_id)) {
+    return [];
+  }
+  const counts = new Map<string, number>();
+  // The words of the title count three times.
+  const text = `${`${doc.title ?? ""} `.repeat(3)}${doc.body ?? ""}`.toLowerCase();
+  for (const word of text.split(/[^\p{L}\p{N}]+/u)) {
+    if (word.length > 2 && !COMMON.has(word)) {
+      counts.set(word, (counts.get(word) ?? 0) + 1);
+    }
+  }
+  const terms = [...counts].sort((a, b) => b[1] - a[1]).slice(0, 25);
+  if (terms.length === 0) {
+    return [];
+  }
+  const { hits } = index.searchStructured({
+    query: { kind: "terms", terms: terms.map(([word]) => word), require_all: false },
+    filter,
+    limit: 6,
+  });
+  // The document itself is usually the first.
+  return hits.filter((hit) => hit.id !== id).slice(0, 5);
+}
+```
+
+If customers share the index, always pass the `tenant_id`, as in every search. The function also returns nothing for a document of another customer.

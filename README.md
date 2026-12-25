@@ -12,10 +12,11 @@
 
 <p align="center">
   <a href="#quick-start">Quick start</a>&nbsp;·
+  <a href="docs/first-search.md">Make a first search</a>&nbsp;·
   <a href="#adding-and-changing-documents">Load your data</a>&nbsp;·
   <a href="#languages">Pick a language</a>&nbsp;·
   <a href="#benchmarks">Compare speed</a>&nbsp;·
-  <a href="docs/guide.md">Read the guide</a>
+  <a href="docs/README.md">Read the docs</a>
 </p>
 
 **TalonSearch is a fast full-text search engine for any stack.** Use it from TypeScript and JavaScript (Bun, Node.js, Deno, browsers), PHP, Python, Go, SQLite or Rust, or call it over HTTP from anything else. It gives you ranked keyword search, phrases, typo tolerance, substring matching, highlighted snippets and per-customer filters, in an index smaller than a third of your raw data.
@@ -57,7 +58,7 @@ console.log(found.hits[0]?.doc?.name); // Enamel mug
 
 **Not a fit**
 
-- One index split across several machines, or automatic failover for data your app writes straight to TalonSearch. Elasticsearch and Typesense do that. (Fed from a database, [each server keeps its own copy](docs/guide.md#several-search-servers).)
+- One index split across several machines, or automatic failover for data your app writes straight to TalonSearch. Elasticsearch and Typesense do that. (Fed from a database, [each server keeps its own copy](docs/several-servers.md).)
 - Vector or semantic search.
 - Chinese, Japanese or Korean text, which it does not split into words.
 
@@ -179,9 +180,11 @@ Needs Rust 1.100 or later. The in-process library alone needs 1.90. The programs
 cargo build --release --workspace
 ```
 
+Then [make a first search](docs/first-search.md), step by step. If something fails, see [Troubleshooting](docs/troubleshooting.md).
+
 ## Adding and changing documents
 
-The same calls work in every language, over HTTP and in process ([how each language writes them](docs/guide.md#the-calls-in-each-language)):
+The same calls work in every language, over HTTP and in process ([how each language writes them](docs/documents.md#the-calls-in-each-language)):
 
 | Call                  | What it does                                                             |
 | --------------------- | ------------------------------------------------------------------------ |
@@ -194,7 +197,7 @@ The same calls work in every language, over HTTP and in process ([how each langu
 
 ### Your fields
 
-Every index has three searched fields (`title`, `code`, `body`), four filters (`tenant_id`, `category`, `status`, `year`) and an `id`. The `fields` setting maps yours onto them, and searches, filters and results then use your names. `stored` keeps extra fields to return with results, and `"id_type": "string"` accepts UUIDs. [The guide](docs/guide.md#your-fields) covers every setting.
+Every index has three searched fields (`title`, `code`, `body`), four filters (`tenant_id`, `category`, `status`, `year`) and an `id`. The `fields` setting maps yours onto them, and searches, filters and results then use your names. `stored` keeps extra fields to return with results, and `"id_type": "string"` accepts UUIDs. [Your fields](docs/fields.md) covers every setting.
 
 ## Ways to run it
 
@@ -223,7 +226,11 @@ Every index has three searched fields (`title`, `code`, `body`), four filters (`
 - Filters, facet counts and sorting
 - Highlighted snippets and score explanations
 
-[The guide](docs/guide.md#search-features) has the details and the [query syntax](docs/guide.md#query-syntax--structured-json).
+[Searching](docs/searching.md) has the details and the [query syntax](docs/searching.md#query-syntax).
+
+## Documentation
+
+The [overview](docs/README.md) lists every page: filling an index, searching, running the server, backups, and benchmarks.
 
 ## Security
 

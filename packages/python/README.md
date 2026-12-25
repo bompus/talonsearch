@@ -33,4 +33,4 @@ client.sync("products", all_rows)          # the index now matches exactly
 client.delete("products", [4, 5])
 ```
 
-Create the index with [`fields`](https://github.com/bompus/talonsearch/blob/main/docs/guide.md#your-fields) to use your own field names.
+Create the index with [`fields`](https://github.com/bompus/talonsearch/blob/main/docs/fields.md) to use your own field names.

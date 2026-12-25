@@ -1,6 +1,6 @@
 # TalonSearch Architecture & Storage Layout
 
-This document describes TalonSearch's workspace layout, on-disk `segment-v2.2` / `dict.zst` v7 format, and query execution internals. For usage and APIs, see [docs/guide.md](guide.md).
+This document describes TalonSearch's workspace layout, on-disk `segment-v2.2` / `dict.zst` v7 format, and query execution internals. For usage and APIs, see the [documentation](README.md).
 
 ## Workspace layout
 

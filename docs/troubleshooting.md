@@ -1,0 +1,118 @@
+# Troubleshooting
+
+Find the message or the symptom, then do what is under it. Every message that the command prints starts with `talonsearch:`.
+
+## Is the server running?
+
+```bash
+curl http://127.0.0.1:7700/health
+```
+
+An answer that starts with `{"ok":true` means it is, and `indexes` lists what it serves. Names under `stale` may be behind their database. This is the default address; yours is under `http` in `talonsearch.json`.
+
+`Could not connect to server` means that nothing listens there. Start it with `talonsearch serve`, and read what it prints.
+
+## Starting
+
+### `cannot read talonsearch.json: No such file or directory`
+
+The command reads `talonsearch.json` from the folder you are in. Go to the folder that has it, name it with `--config <file>`, or make one with `talonsearch init`.
+
+### `no index ... in the config; it has ...`
+
+The name after the command is not in `talonsearch.json`. The message ends with the names that are.
+
+### `127.0.0.1:7700 is already in use`
+
+Another program listens there, often a `talonsearch serve` that still runs. Stop it, or give this one another address under `http` in `talonsearch.json`.
+
+### `is already open for writing in another program`
+
+One program writes to an index at a time. While `talonsearch serve` runs, send documents to it [over HTTP](documents.md), or stop it before you run `talonsearch import`. To only search the index beside it, [open it read-only](config.md#opening-an-index-from-the-file-in-your-process).
+
+## Loading documents
+
+### `unknown field ...; did you mean ...?`
+
+A document has a field that `talonsearch.json` does not name. The message says which line and which document. If it is a typing mistake, correct it. If you want to keep the field, add it to `fields` or `stored`. To accept all such fields, see [`unknown_fields`](fields.md#mapping-your-names).
+
+### `missing required field` with `id`
+
+Every document needs an `id` that no other document in the index has. If yours has another name, map it: `"fields": { "id": "uuid" }`.
+
+### `must be a non-negative whole number`
+
+IDs are whole numbers unless the index is made for text. For IDs such as `a-1`, add `"id_type": "string"` to the index, delete its folder in `talonsearch-data`, and import again.
+
+### `was built with a different ...`
+
+You changed a setting in `talonsearch.json` after the index was made, and the message names the setting. Settings are fixed when an index is created. Delete the folder that the message names and import the data again. For an index with a `source`, run `talonsearch sync <index> --rebuild` instead.
+
+### `the sync received no documents and would delete all ...`
+
+You asked to replace everything with an empty file or an empty query, which usually means that something went wrong before. Nothing was deleted. If the index should really be empty, add `--allow-empty` ([in your own program](documents.md#making-an-index-match-its-source): `allowEmpty`).
+
+## Following a database
+
+Run `talonsearch check` first. It reads three rows from each source, changes nothing, and shows an `error` for each source that cannot be read.
+
+### `environment variable DATABASE_URL is not set`
+
+The `url` of the source starts with `$`, so it is read from the environment. Set the variable in the shell or service that runs `talonsearch`.
+
+### `Connection refused`
+
+No database answers at the address in `url`. Check the host and the port, and that the database is running.
+
+### `relation "..." does not exist`
+
+The table is not in that database, or it is in another schema. Write the schema too: `"table": "shop.products"`.
+
+### `permission denied to start WAL sender`, or `live sync needs wal_level=logical`
+
+PostgreSQL only sends its changes when it is set up for that. [What each database needs](config.md) is under "Sources". If you cannot change the database, add `"every": "15m"` to the source: the table is then read again every 15 minutes.
+
+### `is filled from its database; change the data there`
+
+An index with a `source` refuses writes over HTTP, with the code `read_only`. Change the row in the database, and the index follows.
+
+### `has not been filled from its database yet`
+
+The first copy of the table is not complete, so searches get `503` with the code `index_filling`. Wait, or read what `talonsearch serve` prints if it takes longer than you expect.
+
+## Searching
+
+### `has not been built; run talonsearch sync or import`
+
+The index is in `talonsearch.json`, but holds nothing yet. Import a file, or start `talonsearch serve` if it has a `source`.
+
+### `index '...' not found`
+
+The server has no index with that name. `curl http://127.0.0.1:7700/indexes` lists those it has.
+
+### `unknown filter field ...`, or `unknown query parameter ...`
+
+You can filter on four fields: those that `fields` maps to `tenant_id`, `category`, `status` and `year`. The message lists their names. In a query string, a misspelled option gives one of these messages too.
+
+### A document I expect is not found
+
+- Look at it: `curl http://127.0.0.1:7700/indexes/products/documents/1`. If it is there, the filter or the words do not match it.
+- A field in `stored` is kept but not searched. To find documents by its words, [put it in `title`, `code` or `body`](fields.md#searching-tags).
+- A word is found in all its forms, but not by a part of it: `mug` does not find "mugshot". [`mug*` and `*shot*`](searching.md#query-syntax) do.
+
+### Too many documents are found
+
+- Words are joined with OR, and the documents that have more of them come first. Write `enamel AND mug` to ask for both.
+- After `@`, only `@title`, `@code`, `@body` and your own names for them choose a field. A misspelled one, such as `@nme mug`, is searched as a word.
+
+### Results have only an ID and a score
+
+Add `include_docs: true` to the search.
+
+### A search route answers `500`
+
+Your `authorize` function threw an error, returned nothing, or returned a filter without a value or with a name that the index does not have. The visitor does not see the reason; it is in the log of your server. See [filtering](fields.md#filtering).
+
+### A search is slow
+
+See [Finding slow searches](slow-searches.md).

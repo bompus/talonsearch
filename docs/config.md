@@ -1,0 +1,74 @@
+# `talonsearch.json` and the `talonsearch` command
+
+One file describes every index, and each client can open it too.
+
+```json
+{
+  "data_dir": "./talonsearch-data",
+  "http": "127.0.0.1:7700",
+  "indexes": {
+    "products": {
+      "fields": { "title": "name", "body": ["summary", "description"] },
+      "stored": ["price"],
+      "source": { "url": "$DATABASE_URL", "table": "products", "soft_delete": "deleted_at" }
+    },
+    "orders": {
+      "fields": { "title": "customer_name", "code": "reference" },
+      "source": {
+        "url": "$DATABASE_URL",
+        "query": "SELECT o.id, o.reference, c.name AS customer_name FROM orders o JOIN customers c ON c.id = o.customer_id",
+        "every": "5m"
+      }
+    }
+  }
+}
+```
+
+| Command                              | What it does                                                                         |
+| ------------------------------------ | ------------------------------------------------------------------------------------ |
+| `talonsearch init [table...]`        | Drafts the file, from the database in `--url` or `$DATABASE_URL` when there is one   |
+| `talonsearch check [index...]`       | Shows three rows from each source as they would be indexed. Writes nothing           |
+| `talonsearch import <index> <file>`  | Loads `.jsonl`, `.json` or `.csv`. `--replace` also deletes documents the file lacks |
+| `talonsearch sync [index...]`        | Makes indexes match their sources once. `--rebuild` applies changed settings         |
+| `talonsearch serve`                  | Creates the indexes, keeps sources in sync, and serves HTTP                          |
+| `talonsearch search <index> <query>` | Runs one search. `--request <file>` takes a whole one as JSON                        |
+
+Results are JSON on stdout and messages go to stderr. A command that fails exits with status 1. `talonsearch <command> --help` explains one command, with an example.
+
+**Search with filters, facets and the rest:** `--request` reads the body of `POST /indexes/<index>/search` from a file, or from standard input with `-`. Names, defaults, results and errors are those of the server, but no server has to run. It takes the place of the query and of `--limit`; giving both is an error.
+
+```bash
+echo '{"q":"mug","filter":{"status":"active"},"limit":5}' | talonsearch search products --request -
+```
+
+**CSV:** the first line names the fields, and an empty cell means no value. CSV has no types, so a stored field comes back as text: `12.34` becomes `"12.34"`. Use JSONL to keep numbers, booleans and lists. IDs and mapped fields such as `year` are read as numbers where they need to be.
+
+**Settings:** `data_dir` (relative to the file), `http` (`"none"` for no TCP), `http_unix`, `cors_origin`, `slow_ms` and `slow_words` ([slow searches](slow-searches.md)), and `indexes`. Each index takes any [schema setting](fields.md#index-settings-schemajson) and an optional `source`. A text setting or a source `url` starting with `$` is read from the environment, so passwords stay out of the file.
+
+**Sources:**
+
+| Setting               | Meaning                                                                                      |
+| --------------------- | -------------------------------------------------------------------------------------------- |
+| `url`                 | `postgres://`, `mysql://` or `mariadb://`                                                    |
+| `table`               | Follows the table: each commit reaches the index as it happens                               |
+| `query`               | Any `SELECT`, for joins and computed columns. Run again every 15 minutes, or as `every` says |
+| `every`               | `30s`, `15m`, `6h` or `1d`. With `table`, re-reads it on a timer instead of following it     |
+| `soft_delete`         | A column marking deleted rows: any value except NULL, empty, `0`, `false` or `no`            |
+| `slot`, `publication` | PostgreSQL names to use, both `talonsearch` by default. Give each server its own `slot`      |
+
+Following a table needs logical replication. On PostgreSQL that is `wal_level = logical` and a role with `REPLICATION`; `serve` creates the slot and the publication. A slot makes PostgreSQL keep changes until they are read, so drop it (`SELECT pg_drop_replication_slot('talonsearch')`) if you stop using it. On MySQL and MariaDB it is `binlog_format = ROW`, `binlog_row_image = FULL`, and `REPLICATION SLAVE` and `REPLICATION CLIENT` rights. With neither, set `every`.
+
+When the columns of a followed MySQL or MariaDB table change, `serve` notices a row that no longer fits them and reads the tables of its group again. It cannot notice every change, such as one column in the place of another of the same type, and `ALTER TABLE` does not send the rows it changes. So when you replace, rename or move a column that is indexed: stop `serve`, change the table, delete the `.mysql-*.checkpoint` files in `data_dir`, and start `serve`, which then reads the tables again.
+
+`serve` refuses HTTP writes to an index that has a `source`, because the database would overwrite them. While the database is unreachable, `serve` keeps answering from its last copy, retries at least every 30 seconds, and lists the index under `stale` in `GET /health`. It exits only when waiting cannot help, such as a missing table, or when an index has never held its whole table, which `serve` or `talonsearch sync` must have read once; run it under a supervisor that restarts it. Until an index has once held everything its source has, searches of it over HTTP get `503` with the code `index_filling`; that also goes for the time after the config names another table, query, database, login or server address. A timed source that fails partway changes nothing and tries again. (An index's first fill, and a round that changes more than 512 MB of documents, write as they read.) Database sessions that read a source are read-only.
+
+## Opening an index from the file in your process
+
+| Language   | Call                                                         |
+| ---------- | ------------------------------------------------------------ |
+| TypeScript | `TalonNativeIndex.fromConfig("products")`                    |
+| Python     | `TalonNativeIndex.from_config("products")`                   |
+| PHP        | `TalonNativeIndex::fromConfig('products')`                   |
+| Go         | `talonsearch.OpenFromConfig("products", "talonsearch.json")` |
+
+One process writes to an index at a time. Beside a running `serve`, open it read-only (`readOnly: true`, `read_only=True`, or Go's `OpenReadOnlyFromConfig`).

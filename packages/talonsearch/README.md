@@ -18,6 +18,6 @@ await products.sync(allRows); // the index now matches exactly
 await products.delete([4, 5]);
 ```
 
-Create the index with [`fields`](https://github.com/bompus/talonsearch/blob/main/docs/guide.md#your-fields) to use your own field names.
+Create the index with [`fields`](https://github.com/bompus/talonsearch/blob/main/docs/fields.md) to use your own field names.
 
-See the [repository README](https://github.com/bompus/talonsearch#readme), [guide](https://github.com/bompus/talonsearch/blob/main/docs/guide.md), and [llms.txt](https://github.com/bompus/talonsearch/blob/main/llms.txt) for full documentation.
+See the [repository README](https://github.com/bompus/talonsearch#readme), [guide](https://github.com/bompus/talonsearch/blob/main/docs/README.md), and [llms.txt](https://github.com/bompus/talonsearch/blob/main/llms.txt) for full documentation.

@@ -1,6 +1,7 @@
-// Copies the examples of README.md and llms.txt into an empty directory, type-checks the TypeScript
-// and runs every block in order. A comment after `console.log(...);` or `print(...)` is what that
-// line must print. A block with a file name after its language is written to that file.
+// Copies the examples of README.md, llms.txt and docs/first-search.md into an empty directory,
+// type-checks the TypeScript and runs every block in order. A comment after `console.log(...);` or
+// `print(...)` is what that line must print. A block with a file name after its language is written
+// to that file.
 import { afterAll, expect, test } from "bun:test";
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import fs from "node:fs";
@@ -88,6 +89,11 @@ function promised(code: string): string[] {
     .filter((text) => !text.startsWith("facets are"));
 }
 
+/** The address that the example with `curl` asks. */
+function searchUrl(blocks: Block[]): string {
+  return /^curl "(.+)"$/m.exec(blocks.map((b) => b.code).join("\n"))?.[1] ?? "";
+}
+
 /** Runs the examples of `doc`, whose config is served with `rows` in it. */
 async function runExamples(doc: string, runtime: string, rows?: [file: string, text: string]) {
   const dir = emptyProject();
@@ -149,12 +155,17 @@ for (const runtime of ["bun", "node"]) {
     ]);
     expect(scripts.map((s) => s.lang)).toEqual(HAS_PYTHON ? ["ts", "python", "ts"] : ["ts", "ts"]);
     expect(scripts.every((s) => promised(s.code).length > 0)).toBe(true);
-    const url = /^curl "(.+)"$/m.exec(blocks.map((b) => b.code).join("\n"))?.[1] ?? "";
-    expect(await (await fetch(url)).json()).toMatchObject({ hits: [{ id: 1 }] });
+    expect(await (await fetch(searchUrl(blocks))).json()).toMatchObject({ hits: [{ id: 1 }] });
   }, 60_000);
 
   test(`the llms.txt examples run with ${runtime}`, async () => {
     const { scripts } = await runExamples("llms.txt", bin);
     expect(scripts).toHaveLength(5);
+  }, 60_000);
+
+  test(`the examples of the first search run with ${runtime}`, async () => {
+    const { blocks, scripts } = await runExamples("docs/first-search.md", bin);
+    expect(scripts.map((s) => promised(s.code).length)).toEqual([1]);
+    expect(await (await fetch(searchUrl(blocks))).json()).toMatchObject({ total_hits: 1 });
   }, 60_000);
 }

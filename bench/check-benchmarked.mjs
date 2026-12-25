@@ -45,16 +45,10 @@ function checkDocsAndCharts() {
     `**${(atScale.indexDiskMB / 1024).toFixed(2)} GiB**`,
     `**${atScale.memoryMB.toFixed(0)} MiB**`,
   ];
-  const charts = readdirSync(new URL("../docs/", import.meta.url)).filter((f) =>
-    f.endsWith(".svg"),
+  const docs = readdirSync(new URL("../docs/", import.meta.url)).filter((f) =>
+    /\.(svg|md)$/.test(f),
   );
-  for (const file of [
-    "README.md",
-    "llms.txt",
-    "docs/benchmarks.md",
-    "docs/guide.md",
-    ...charts.map((f) => `docs/${f}`),
-  ]) {
+  for (const file of ["README.md", "llms.txt", ...docs.map((f) => `docs/${f}`)]) {
     if (/\d\s*µs|microsecond/i.test(readFileSync(new URL(`../${file}`, import.meta.url), "utf8"))) {
       console.error(`${file} shows microseconds; write ms, with three decimals under 0.1`);
       process.exit(1);

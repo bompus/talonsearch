@@ -50,4 +50,4 @@ $client->sync('products', $allRows);              // the index now matches exact
 $client->delete('products', [4, 5]);
 ```
 
-Create the index with [`fields`](https://github.com/bompus/talonsearch/blob/main/docs/guide.md#your-fields) to use your own field names. Without Composer, load every file in `src/`.
+Create the index with [`fields`](https://github.com/bompus/talonsearch/blob/main/docs/fields.md) to use your own field names. Without Composer, load every file in `src/`.
