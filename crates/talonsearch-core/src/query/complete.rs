@@ -7,11 +7,11 @@
 use super::cursor::{PostingCursor, ScoredMeta};
 use super::filter::resolve_filter_cached;
 use super::PARALLEL_SEG_THRESHOLD;
-use crate::analyzer::{lowercase, Analyzer};
+use crate::analyzer::{irregular_singulars, is_irregular_plural, lowercase, Analyzer};
 use crate::dict::{TermMeta, TermStringCache};
 use crate::doc::{DocInput, FilterSpec};
 use crate::memtable::L0Memtable;
-use crate::schema::IndexSchema;
+use crate::schema::{IndexSchema, StemmerMode};
 use crate::segment::{CachedFilter, MmapSegment, SegmentTombstones};
 use bitpacking::{BitPacker, BitPacker4x};
 use rayon::prelude::*;
@@ -181,6 +181,10 @@ pub(crate) fn complete(
         return Vec::new();
     }
     let analyzer = Analyzer::new(schema.stemmer);
+    let english = schema.stemmer == StemmerMode::English;
+    // Only the word `men` itself has the stem of `man`, and not a longer one like `mental`.
+    let stem_of_start =
+        |part: &str| (!english || !is_irregular_plural(part)).then(|| analyzer.stem_owned(part));
     let mut starts = vec![typed.clone()];
     // A stem can be shorter than what was typed, and end otherwise: `running` has the stem `run`,
     // `studying` has `studi`, `making` has `make`, `ability` has `abl`, `dying` has `die`, and
@@ -188,15 +192,17 @@ pub(crate) fn complete(
     let mut short = Vec::new();
     for end in typed.char_indices().map(|(at, _)| at).skip(2).chain([typed.len()]) {
         let part = &typed[..end];
-        short.push(analyzer.stem_owned(part));
+        short.extend(stem_of_start(part));
         for (from, to) in [("", ""), ("", "e"), ("b", "bl"), ("y", "ie"), ("i", "y")] {
             short.extend(part.strip_suffix(from).map(|rest| format!("{rest}{to}")));
         }
     }
-    let stem = analyzer.stem_owned(&typed);
-    if stem != typed && stem.chars().count() >= typed.chars().count() {
-        starts.push(stem);
+    // `people` has the stem of `person`.
+    if english {
+        short.extend(irregular_singulars(&typed).map(|one| analyzer.stem_owned(one)));
     }
+    let longer = |stem: &String| *stem != typed && stem.chars().count() >= typed.chars().count();
+    starts.extend(stem_of_start(&typed).filter(longer));
     // Or it would count twice.
     short.retain(|stem| !starts.iter().any(|start| stem.starts_with(start)));
     short.sort_unstable();

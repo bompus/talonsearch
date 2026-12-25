@@ -7,7 +7,7 @@ All notable changes to TalonSearch are documented in this file.
 ### Added
 
 - `talonsearch backup`, `list-backups` and `restore`: save indexes to a directory while they are being served, compressed and without copying files it has already, and put one back after checking every file. The guide has a script that keeps a copy in an S3 bucket with `rclone`. `--keep` deletes old backups. Those of an index without documents, such as one that began again on an empty disk, do not count and push out none.
-- Index settings `fields`, `stored`, `id_type` and `unknown_fields`: map your own field names, keep and return extra fields, and use UUIDs or other text IDs. Searches, filters and results use your names in every client. Existing indexes need no rebuild.
+- Index settings `fields`, `stored`, `id_type` and `unknown_fields`: map your own field names, keep and return extra fields, and use UUIDs or other text IDs. Searches, filters and results use your names in every client. These settings need no new index.
 - `update` changes only the fields you send, and `sync` makes an index match its source, over HTTP (`PATCH`, `PUT` and `/sync` routes) and in process, in TypeScript, Python, PHP and Go.
 - `talonsearch.json` and the `talonsearch` command (`init`, `check`, `import`, `sync`, `serve`, `search`). `serve` fills indexes from PostgreSQL, MySQL or MariaDB, follows their changes or re-runs a query on a timer, and serves HTTP from one process.
 - `talonsearch search <index> --request <file>`, or `-` for standard input, takes a whole search as JSON, with filters, facets and every other option: the body of `POST /indexes/:name/search`, read and answered as the server does.
@@ -28,6 +28,7 @@ All notable changes to TalonSearch are documented in this file.
 
 ### Changed
 
+- **English indexes must be built again.** A search for `children` now finds `child`, and the other way round, as for 45 more plurals such as `women`, `mice` and `indices`. An index built before finds fewer documents for such a plural until then. Other languages and `"stemmer": "none"` are not affected.
 - The guide is one page per topic, with an [overview](docs/README.md), [a first search step by step](docs/first-search.md) and [troubleshooting](docs/troubleshooting.md).
 - One search is limited to 1,024 words or substrings, 256 words in a phrase and 64 substrings required together. A larger one is refused with an error in every client and over HTTP. On 200,000 documents, a single phrase of 50,000 words used to keep a core busy for two minutes.
 - Building an index from a file refuses a directory that already holds an index. It used to delete that index's unsaved changes and overwrite it, even when the file was missing or malformed. A build that fails leaves no index behind, so it can be tried again in the same directory.

@@ -64,7 +64,7 @@ A second table shows what stands above the right document. Its columns are expla
 - **The document has every word** in `words`, `title`, `body` and `passage`. A ranking that puts documents with more of the words first can only win there. Judge that idea by `judged`, `summary` and `extra`, and by the column `more words below`.
 - **The search uses the document's own form of a word**, except in `form` and `form_irregular`. A ranking that prefers the exact form can only win elsewhere. Those two kinds show the harm.
 - **Random words are not a question.** People choose words that belong together; the test does not know which do.
-- **The rules for forms and the engine's stemmer know the same endings.** `form` therefore looks good. `form_irregular` has the forms that a stemmer does not know.
+- **The rules for forms and the engine's stemmer know the same endings.** `form` therefore looks good. `form_irregular` has forms that a stemmer does not know. The engine knows the plurals among them, such as `children`, and not the verbs.
 - **Joined words are found by spelling.** Some pairs are not the same word (`act in` and `actin`).
 - **Typos are drawn evenly** from four kinds and never hit the first letter. Real typos are not that even.
 - **A forum stands for a customer.** Forums differ more in topic than two offices of one company do.

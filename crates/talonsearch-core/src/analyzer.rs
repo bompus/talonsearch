@@ -146,7 +146,7 @@ impl Analyzer {
         if self.mode == StemmerMode::English {
             return EN_STEMMER.with(|cell| {
                 let st = cell.borrow();
-                let stemmed = st.stem(lower);
+                let stemmed = st.stem(regular(lower));
                 f(stemmed.as_ref())
             });
         }
@@ -171,8 +171,9 @@ impl Analyzer {
         if self.mode == StemmerMode::English {
             return EN_STEMMER.with(|cell| {
                 let st = cell.borrow();
-                match st.stem(lower) {
-                    Cow::Borrowed(s) if s.len() == lower.len() => Cow::Borrowed(lower),
+                let word = regular(lower);
+                match st.stem(word) {
+                    Cow::Borrowed(s) if s.len() == word.len() => Cow::Borrowed(word),
                     Cow::Borrowed(s) => Cow::Owned(s.to_owned()),
                     Cow::Owned(o) => Cow::Owned(o),
                 }
@@ -275,6 +276,75 @@ impl Analyzer {
             self.with_stem_lower(lower, |stem| cb(lower, stem, pos));
         });
     }
+}
+
+/// English plurals that no ending gives, in order, each with its singular. `bases`, `axes` and `media`
+/// are left out, because they are also of `base` and `axe`, or a word of their own.
+const IRREGULAR_PLURALS: [(&str, &str); 46] = [
+    ("analyses", "analysis"),
+    ("antennae", "antenna"),
+    ("appendices", "appendix"),
+    ("bacteria", "bacterium"),
+    ("calves", "calf"),
+    ("children", "child"),
+    ("crises", "crisis"),
+    ("criteria", "criterion"),
+    ("curricula", "curriculum"),
+    ("diagnoses", "diagnosis"),
+    ("elves", "elf"),
+    ("emphases", "emphasis"),
+    ("feet", "foot"),
+    ("fungi", "fungus"),
+    ("geese", "goose"),
+    ("halves", "half"),
+    ("hypotheses", "hypothesis"),
+    ("indices", "index"),
+    ("knives", "knife"),
+    ("larvae", "larva"),
+    ("loaves", "loaf"),
+    ("matrices", "matrix"),
+    ("men", "man"),
+    ("mice", "mouse"),
+    ("nuclei", "nucleus"),
+    ("oases", "oasis"),
+    ("ova", "ovum"),
+    ("oxen", "ox"),
+    ("parentheses", "parenthesis"),
+    ("people", "person"),
+    ("phenomena", "phenomenon"),
+    ("radii", "radius"),
+    ("scarves", "scarf"),
+    ("selves", "self"),
+    ("shelves", "shelf"),
+    ("stimuli", "stimulus"),
+    ("syllabi", "syllabus"),
+    ("syntheses", "synthesis"),
+    ("teeth", "tooth"),
+    ("theses", "thesis"),
+    ("thieves", "thief"),
+    ("vertebrae", "vertebra"),
+    ("vertices", "vertex"),
+    ("wives", "wife"),
+    ("wolves", "wolf"),
+    ("women", "woman"),
+];
+
+/// The singular of an irregular plural, or `lower` itself.
+fn regular(lower: &str) -> &str {
+    let at = IRREGULAR_PLURALS.binary_search_by(|(plural, _)| (*plural).cmp(lower));
+    at.map_or(lower, |i| IRREGULAR_PLURALS[i].1)
+}
+
+/// Whether `lower` is an irregular English plural.
+pub(crate) fn is_irregular_plural(lower: &str) -> bool {
+    regular(lower) != lower
+}
+
+/// The singulars of the irregular English plurals that start with `typed` and are longer.
+pub(crate) fn irregular_singulars(typed: &str) -> impl Iterator<Item = &'static str> + '_ {
+    let first = IRREGULAR_PLURALS.partition_point(|(plural, _)| *plural <= typed);
+    let plurals = IRREGULAR_PLURALS[first..].iter();
+    plurals.take_while(move |(plural, _)| plural.starts_with(typed)).map(|(_, one)| *one)
 }
 
 /// Exact O(L) Optimal String Alignment distance check for `max_dist == 1`.
@@ -867,6 +937,18 @@ mod tests {
     }
 
     /// Through the cache, for more words than it has slots, in languages that take turns.
+    #[test]
+    fn irregular_plurals_have_the_stem_of_their_singular() {
+        assert!(IRREGULAR_PLURALS.is_sorted());
+        let english = Analyzer::new(StemmerMode::English);
+        for (plural, singular) in IRREGULAR_PLURALS {
+            let stem = english.stem_owned(singular);
+            assert_eq!(english.stem_owned(plural), stem);
+            english.with_stem_lower(plural, |s| assert_eq!(s, stem));
+            assert_eq!(Analyzer::new(StemmerMode::None).stem_owned(plural), plural);
+        }
+    }
+
     #[test]
     fn remembered_stems_are_the_stems_the_stemmer_gives() {
         let endings = ["", "s", "ing", "ed", "ation", "ational", "ness", "lich", "ungen", "ement"];

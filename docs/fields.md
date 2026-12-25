@@ -102,5 +102,5 @@ In `authorize`, a missing value for any field is an error too, and so is returni
 ```
 
 - `fields`, `stored`, `id_type`, `unknown_fields`: see [Your fields](#your-fields).
-- `"stemmer"`: `"english"` (default), `"none"` (recommended for exact SKU/username/admin indexes), or any of 18 Snowball languages (`arabic`, `danish`, `dutch`, `english`, `finnish`, `french`, `german`, `greek`, `hungarian`, `italian`, `norwegian`, `portuguese`, `romanian`, `russian`, `spanish`, `swedish`, `tamil`, `turkish`).
+- `"stemmer"`: `"english"` (default), `"none"` (recommended for exact SKU/username/admin indexes), or any of 18 Snowball languages (`arabic`, `danish`, `dutch`, `english`, `finnish`, `french`, `german`, `greek`, `hungarian`, `italian`, `norwegian`, `portuguese`, `romanian`, `russian`, `spanish`, `swedish`, `tamil`, `turkish`). English also knows 46 irregular plurals, such as `children`, `women`, `mice` and `indices`, but not irregular verbs, such as `wrote`: use `synonyms` for those you need.
 - `"docstore_block_size"`: `4`, `8` (default), or `16` docs per compressed Zstd block to trade snippet/`getDoc` decode latency against disk size.

@@ -1009,7 +1009,11 @@ fn completes_until_a_word_is_typed_in_full() {
     let dir = TempDir::new("until");
     let engine = TalonEngine::create_empty(&dir.0, IndexSchema::default()).unwrap();
     let words = "using making hoping caring writing studying copying running changing policies \
-                 capability possibilities dying lying skies";
+                 capability possibilities dying lying skies analyses antennae appendices bacteria calves children \
+                 crises criteria curricula diagnoses elves emphases feet fungi geese halves \
+                 hypotheses indices knives larvae loaves matrices men mice nuclei oases ova \
+                 oxen parentheses people phenomena radii scarves selves shelves stimuli \
+                 syllabi syntheses teeth theses thieves vertebrae vertices wives wolves women";
     for (id, word) in (1..).zip(words.split(' ')) {
         engine.upsert_live(DocInput { id, title: word.into(), ..DocInput::default() }).unwrap();
     }
@@ -1023,6 +1027,29 @@ fn completes_until_a_word_is_typed_in_full() {
                 assert!(got.contains(&word.to_owned()), "{flush} {}: {got:?}", &word[..end]);
             }
         }
+    }
+}
+
+/// `men` has the stem `man`, but no longer word that starts with `men` has one that starts with it.
+#[test]
+fn completes_past_an_irregular_plural() {
+    let dir = TempDir::new("past");
+    let engine = TalonEngine::create_empty(&dir.0, IndexSchema::default()).unwrap();
+    let common =
+        "many manage manner manual manufacture mandate manifest manipulate mankind mansion \
+                  person personnel";
+    let titles = common.split_whitespace().flat_map(|w| [w, w]);
+    let titles = titles.chain("mental mention menu mentor mend peoples".split(' ')).zip(1..);
+    let docs = titles.map(|(t, id)| DocInput { id, title: t.into(), ..DocInput::default() });
+    engine.upsert_batch_live(docs.collect()).unwrap();
+    for flush in [false, true] {
+        if flush {
+            engine.flush_l0(1).unwrap();
+        }
+        let mut men = complete(&engine, "men", &FilterSpec::default(), 5);
+        men.sort_unstable();
+        assert_eq!(men, ["mend", "mental", "mention", "mentor", "menu"], "{flush}");
+        assert_eq!(complete(&engine, "people", &FilterSpec::default(), 1), ["peoples"], "{flush}");
     }
 }
 
@@ -1244,6 +1271,40 @@ fn an_explanation_counts_what_the_search_counts() {
                     assert_eq!(hit.snippet.unwrap(), "<mark>bat</mark>");
                 }
             }
+        }
+    }
+}
+
+#[test]
+fn an_irregular_plural_finds_its_singular_and_the_other_way() {
+    let dir = TempDir::new("plurals");
+    let engine = TalonEngine::create_empty(&dir.0, IndexSchema::default()).unwrap();
+    let titles = ["The child sleeps", "Two children sleep", "Childish"];
+    let docs = titles.iter().zip(1..).map(|(t, id)| DocInput {
+        id,
+        title: (*t).into(),
+        ..DocInput::default()
+    });
+    engine.upsert_batch_live(docs.collect()).unwrap();
+    for flush in [false, true] {
+        if flush {
+            engine.flush_l0(1).unwrap();
+        }
+        for q in ["child", "Children", "\"child sleeps\"", "\"children sleep\""] {
+            let query = q.to_owned();
+            let asked = ParsedSearchRequest {
+                query,
+                highlight_body: true,
+                sort_by: SortBy::IdAsc,
+                ..ParsedSearchRequest::default()
+            };
+            let found = engine.search(&asked.into_search_request(engine.mapper()).unwrap());
+            let ids: Vec<u64> = found.hits.iter().map(|h| h.id).collect();
+            assert_eq!(ids, [1, 2], "{q}, {flush}");
+            assert!(
+                found.hits.iter().all(|h| h.snippet.as_ref().unwrap().contains("<mark>")),
+                "{q}"
+            );
         }
     }
 }
