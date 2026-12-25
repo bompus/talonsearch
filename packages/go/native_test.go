@@ -11,12 +11,10 @@ import (
 
 func TestNativeIndexAndLiveShmSync(t *testing.T) {
 	idxDir := filepath.Join(t.TempDir(), "articles")
-	minInfix := uint8(2)
 	writer, err := OpenOrCreateNative(idxDir, &NativeOptions{
 		Schema: &Schema{
-			Stemmer:     "english",
-			MinInfixLen: &minInfix,
-			Synonyms:    [][]string{{"writeup", "disciplinary"}},
+			Stemmer:  "english",
+			Synonyms: [][]string{{"writeup", "disciplinary"}},
 		},
 	})
 	if err != nil {

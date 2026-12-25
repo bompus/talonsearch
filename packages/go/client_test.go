@@ -88,12 +88,10 @@ func TestClientTCPAndUnixSocket(t *testing.T) {
 		t.Fatalf("Health failed: %v %+v", err, health)
 	}
 
-	minInfix := uint8(2)
 	if _, err := tcp.CreateIndex(ctx, "articles", &CreateIndexOptions{
 		Schema: &Schema{
-			Stemmer:     "english",
-			MinInfixLen: &minInfix,
-			Synonyms:    [][]string{{"writeup", "disciplinary"}},
+			Stemmer:  "english",
+			Synonyms: [][]string{{"writeup", "disciplinary"}},
 		},
 	}); err != nil {
 		t.Fatalf("CreateIndex failed: %v", err)

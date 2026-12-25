@@ -45,9 +45,7 @@ type Doc struct {
 
 // Schema configures stemming, field weights, and query-time synonyms.
 type Schema struct {
-	Stemmer string `json:"stemmer,omitempty"`
-	// Deprecated: has no effect. Substring searches need nothing stored for them.
-	MinInfixLen       *uint8     `json:"min_infix_len,omitempty"`
+	Stemmer           string     `json:"stemmer,omitempty"`
 	WeightTitle       float32    `json:"weight_title,omitempty"`
 	WeightCode        float32    `json:"weight_code,omitempty"`
 	WeightBody        float32    `json:"weight_body,omitempty"`
@@ -454,14 +452,14 @@ type HealthResponse struct {
 
 // StatsResponse is returned by GET /indexes/:name/stats.
 type StatsResponse struct {
-	OK           bool        `json:"ok"`
-	Name         string      `json:"name"`
-	Schema       Schema      `json:"schema"`
-	Meta         SegmentMeta `json:"meta"`
+	OK     bool        `json:"ok"`
+	Name   string      `json:"name"`
+	Schema Schema      `json:"schema"`
+	Meta   SegmentMeta `json:"meta"`
 	// Documents counts all that a search can find, on disk and in memory.
-	Documents    int         `json:"documents"`
-	L0Docs       int         `json:"l0_docs"`
-	SegmentCount int         `json:"segment_count"`
+	Documents    int `json:"documents"`
+	L0Docs       int `json:"l0_docs"`
+	SegmentCount int `json:"segment_count"`
 }
 
 // CreateIndexOptions configures POST /indexes/:name.

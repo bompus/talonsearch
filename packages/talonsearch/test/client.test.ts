@@ -82,7 +82,6 @@ describe("talonsearch client transports + hybrid state.shm sync", () => {
     await http.createIndex("articles", {
       schema: {
         stemmer: "english",
-        min_infix_len: 2,
         synonyms: [["writeup", "disciplinary"]],
       },
     });

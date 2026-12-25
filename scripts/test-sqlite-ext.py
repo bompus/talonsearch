@@ -43,7 +43,7 @@ def main() -> int:
         assert isinstance(ver, str) and "+" in ver, f"unexpected version: {ver!r}"
 
         con.execute(
-            f"CREATE VIRTUAL TABLE docs USING talonsearch(path='{idx}', stemmer='english', min_infix_len=2)"
+            f"CREATE VIRTUAL TABLE docs USING talonsearch(path='{idx}', stemmer='english')"
         )
         con.execute(
             "INSERT INTO docs(rowid, tenant_id, category, status, year, code, title, body) "

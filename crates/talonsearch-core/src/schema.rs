@@ -131,10 +131,6 @@ fn is_default<T: Default + PartialEq>(v: &T) -> bool {
 pub struct IndexSchema {
     #[serde(default)]
     pub stemmer: StemmerMode,
-    /// Has no effect: substring searches need nothing stored for them. Still accepted, because saved
-    /// schemas and callers name it.
-    #[serde(default = "default_infix_len")]
-    pub min_infix_len: Option<u8>,
     #[serde(default = "default_w_title")]
     pub weight_title: f32,
     #[serde(default = "default_w_code")]
@@ -160,10 +156,6 @@ pub struct IndexSchema {
     pub unknown_fields: UnknownFields,
 }
 
-#[expect(clippy::unnecessary_wraps, reason = "serde default fn for Option<u8>")]
-const fn default_infix_len() -> Option<u8> {
-    Some(2)
-}
 const fn default_w_title() -> f32 {
     3.0
 }
@@ -181,7 +173,6 @@ impl Default for IndexSchema {
     fn default() -> Self {
         Self {
             stemmer: StemmerMode::English,
-            min_infix_len: Some(2),
             weight_title: 3.0,
             weight_code: 2.5,
             weight_body: 1.0,
@@ -266,11 +257,6 @@ impl IndexSchema {
             16 => 16,
             _ => 8,
         }
-    }
-
-    /// Preset for admin / identifier / exact-match indexes (no stemming, `min_infix_len = 2`).
-    pub fn exact_infix() -> Self {
-        Self { stemmer: StemmerMode::None, min_infix_len: Some(2), ..Self::default() }
     }
 
     /// Expand a query token with configured single-word synonyms (lowercased).

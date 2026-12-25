@@ -167,7 +167,6 @@ try {
     $http->createIndex('articles', [
         'schema' => [
             'stemmer' => 'english',
-            'min_infix_len' => 2,
             'synonyms' => [['writeup', 'disciplinary']],
         ],
     ]);

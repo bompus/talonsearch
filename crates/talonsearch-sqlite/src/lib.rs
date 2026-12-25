@@ -479,16 +479,6 @@ unsafe fn connect_or_create(
                     return SQLITE_ERROR;
                 }
             },
-            "min_infix_len" => {
-                if val.eq_ignore_ascii_case("none") || val.eq_ignore_ascii_case("null") {
-                    schema.min_infix_len = None;
-                } else if let Ok(n) = val.parse::<u8>() {
-                    schema.min_infix_len = Some(n);
-                } else {
-                    set_err(a, pz_err, &format!("invalid min_infix_len: {val}"));
-                    return SQLITE_ERROR;
-                }
-            }
             "mode" => match val.to_ascii_lowercase().as_str() {
                 "rw" | "read_write" => read_only_live = false,
                 "ro" | "ro_live" | "read_only_live" => read_only_live = true,

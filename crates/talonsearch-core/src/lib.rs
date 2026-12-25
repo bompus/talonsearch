@@ -838,8 +838,9 @@ impl EngineCore {
         if !p.exists() {
             return Ok(IndexSchema::default());
         }
-        serde_json::from_slice(&fs::read(p)?)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+        serde_json::from_slice(&fs::read(&p)?).map_err(|e| {
+            std::io::Error::new(std::io::ErrorKind::InvalidData, format!("{}: {e}", p.display()))
+        })
     }
 
     fn read_manifest(root_dir: &Path) -> std::io::Result<EngineManifest> {
@@ -1479,7 +1480,7 @@ mod tests {
         let (exact_eng, _) = TalonEngine::build_from_docs_with_schema(
             &admin_docs,
             &exact_dir,
-            IndexSchema::exact_infix(),
+            IndexSchema { stemmer: StemmerMode::None, ..IndexSchema::default() },
             2,
         )
         .unwrap();
@@ -3173,11 +3174,7 @@ mod tests {
         let (eng, _) = TalonEngine::build_from_docs_with_schema(
             &docs,
             &dir,
-            IndexSchema {
-                stemmer: StemmerMode::None,
-                min_infix_len: Some(2),
-                ..IndexSchema::default()
-            },
+            IndexSchema { stemmer: StemmerMode::None, ..IndexSchema::default() },
             1,
         )
         .unwrap();
@@ -3263,7 +3260,7 @@ mod tests {
     fn wave1b_cliffs_infix_snippets_l0_proximity_and_clean_compact() {
         let dir = std::env::temp_dir().join(format!("talon_wave1b_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
-        let schema = IndexSchema { min_infix_len: Some(2), ..IndexSchema::default() };
+        let schema = IndexSchema::default();
         let eng = TalonEngine::create_empty(&dir, schema).unwrap();
 
         // 1. L0 proximity boost: adjacent title terms must outrank distant body terms BEFORE flush.

@@ -46,7 +46,7 @@ describe("TalonSearch conformance suite", () => {
 
       // 1. Stemmed content index
       const eng = TalonNativeIndex.buildAndOpen(jsonl, path.join(tmp, "stemmed"), {
-        schema: { stemmer: "english", min_infix_len: 2 },
+        schema: { stemmer: "english" },
         threads: 2,
       });
       try {
@@ -175,7 +175,7 @@ describe("TalonSearch conformance suite", () => {
 
       // 2. Non-stemmed exact index (`stemmer: "none"`)
       const exact = TalonNativeIndex.buildAndOpen(jsonl, path.join(tmp, "exact"), {
-        schema: { stemmer: "none", min_infix_len: 2 },
+        schema: { stemmer: "none" },
         threads: 2,
       });
       try {

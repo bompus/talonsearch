@@ -19,7 +19,6 @@ function namesOf<T>(names: Record<keyof T, true>): Names {
 
 const SCHEMA = namesOf<IndexSchema>({
   stemmer: true,
-  min_infix_len: true,
   weight_title: true,
   weight_code: true,
   weight_body: true,
