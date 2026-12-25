@@ -1,5 +1,6 @@
 // Runs in a thread of its own, so that reading memory takes no time from the writes that are being timed.
-// The first message names the process. Each message is answered with the most own memory it and its children had, in MiB.
+// The first message names the process. Each message is answered with the most own memory that it and its
+// children had since the message before, in MiB.
 import { readTreeRssMB } from "./common.ts";
 declare const self: Worker;
 let pid = 0;
@@ -20,4 +21,5 @@ self.onmessage = (e: MessageEvent<number>) => {
   }
   look();
   postMessage(peakMB);
+  peakMB = 0;
 };

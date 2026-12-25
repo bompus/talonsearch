@@ -206,7 +206,7 @@ export async function measureQueryTask(
 ): Promise<QueryTiming> {
   if (BULK) {
     const none = { name, supported: false, verifiedHits: 0, top5Ids: [], idsHash: "" };
-    return name.startsWith("Q10") ? { ...none, bulk: await bulkWrite(fn) } : none;
+    return name.startsWith("Q10") ? { ...none, bulk: await bulkWrite() } : none;
   }
   // 1. Functional verification outside timed region
   const first = await fn();
@@ -457,20 +457,27 @@ export type BulkDoc = Record<"category" | "status" | "code" | "title" | "body", 
 interface Bulk {
   pid: number;
   write: (docs: BulkDoc[]) => unknown;
+  find: (token: string) => number[] | Promise<number[]>;
   check?: () => unknown;
 }
 let bulk: Bulk | undefined;
 
 /**
- * Says how to write many documents, and in which process the engine runs. Call before Q10 is measured. An
+ * Says how to write many documents, and in which process the engine runs. Call before Q10 is measured.
+ * `find` makes what was written searchable, or waits until it is, and returns the IDs that have the word. An
  * engine that answers before it has read a batch needs `check`, which throws if one failed. It is not timed.
  */
-export function forBulk(pid: number, write: Bulk["write"], check?: Bulk["check"]): void {
-  bulk = { pid, write, check };
+export function forBulk(
+  pid: number,
+  write: Bulk["write"],
+  find: Bulk["find"],
+  check?: Bulk["check"],
+): void {
+  bulk = { pid, write, find, check };
 }
 
-/** Follows the memory of an engine with processes of its own, from now on. */
-async function watchPeak(pid: number): Promise<{ peak: () => Promise<number>; end: () => void }> {
+/** Follows the memory of an engine, from now on. `peak` answers with the most since it was last asked. */
+function watchPeak(pid: number): { peak: () => Promise<number>; end: () => void } {
   const worker = new Worker(new URL("./peak.ts", import.meta.url).href);
   const peak = () =>
     new Promise<number>((resolve, reject) => {
@@ -478,15 +485,14 @@ async function watchPeak(pid: number): Promise<{ peak: () => Promise<number>; en
       worker.onerror = (e) => reject(new Error(e.message));
       worker.postMessage(pid);
     });
-  await peak();
   return { peak, end: () => worker.terminate() };
 }
 
-async function bulkWrite(writeAndFindOne: () => unknown): Promise<BulkWrite> {
+async function bulkWrite(): Promise<BulkWrite> {
   if (!bulk) {
     throw new Error("this engine's script does not say how to write many documents");
   }
-  const { pid, write, check } = bulk;
+  const { pid, write, find, check } = bulk;
   const docs: BulkDoc[] = [];
   for (const line of corpusLines(CORPUS_JSONL)) {
     const doc = JSON.parse(line) as BulkDoc;
@@ -496,40 +502,36 @@ async function bulkWrite(writeAndFindOne: () => unknown): Promise<BulkWrite> {
       break;
     }
   }
-  const isHere = pid === process.pid;
-  const own = () => (isHere ? readProcRssMB(pid) : readTreeRssMB(pid)).ownMB;
-  Bun.gc(true);
-  await Bun.sleep(3000);
-  const beforeMB = own();
-  let peakMB = beforeMB;
-  let ms = 0;
-  let slowestMs = 0;
-  const timed = async (f: () => unknown) => {
-    const at = performance.now();
-    await f();
-    const took = performance.now() - at;
-    ms += took;
-    // An embedded engine is done when it returns, so its memory can be read between two writes.
-    if (isHere) {
-      peakMB = Math.max(peakMB, own());
-    }
-    return took;
-  };
-  const watch = isHere ? undefined : await watchPeak(pid);
+  // A word that no other document has.
+  const { token } = readFreshDoc(0);
+  const last = docs.at(-1)!;
+  last.body += ` ${token}`;
+  const watch = watchPeak(pid);
   try {
+    // An embedded engine shares its process with the watcher, which is then in every figure.
+    await watch.peak();
+    Bun.gc(true);
+    await Bun.sleep(3000);
+    await watch.peak();
+    const beforeMB = readTreeRssMB(pid).ownMB;
+    let slowestMs = 0;
+    const start = performance.now();
     for (let i = 0; i < docs.length; i += 1000) {
-      const batch = docs.slice(i, i + 1000);
-      slowestMs = Math.max(slowestMs, await timed(() => write(batch)));
+      const at = performance.now();
+      await write(docs.slice(i, i + 1000));
+      slowestMs = Math.max(slowestMs, performance.now() - at);
     }
-    await timed(writeAndFindOne);
-    if (watch) {
-      peakMB = Math.max(peakMB, await watch.peak());
+    const found = await find(token);
+    const ms = performance.now() - start;
+    const peakMB = Math.max(beforeMB, await watch.peak());
+    if (found.length !== 1 || Number(found[0]) !== last.id) {
+      throw new Error(`the last document is ${last.id}, found: ${JSON.stringify(found)}`);
     }
+    await check?.();
+    Bun.gc(true);
+    await Bun.sleep(5000);
+    return { ms, slowestMs, beforeMB, peakMB, afterMB: readTreeRssMB(pid).ownMB };
   } finally {
-    watch?.end();
+    watch.end();
   }
-  await check?.();
-  Bun.gc(true);
-  await Bun.sleep(5000);
-  return { ms, slowestMs, beforeMB, peakMB, afterMB: own() };
 }

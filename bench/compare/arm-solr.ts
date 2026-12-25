@@ -203,13 +203,24 @@ try {
   });
   const m = readTreeRssMB(proc.pid!);
   let seq = 0;
-  forBulk(proc.pid!, (docs) => j("/update", docs));
+  const find = async (token: string): Promise<number[]> => {
+    const r = await sel({ ...top, q: `body:${token}`, rows: "5", fl: "id" });
+    return r.response.docs.map((d: any) => Number(d.id));
+  };
+  const visible = "/update?softCommit=true&waitSearcher=true";
+  forBulk(
+    proc.pid!,
+    (docs) => j("/update", docs),
+    async (token) => {
+      await j(visible, "[]");
+      return find(token);
+    },
+  );
   q.Q10_live_freshness = await measureQueryTask("Q10", async () => {
     const d = readFreshDoc(++seq);
     const { token, ...doc } = d;
-    await j("/update?softCommit=true&waitSearcher=true", [doc]);
-    const r = await sel({ ...top, q: `body:${token}`, rows: "5", fl: "id" });
-    if (r.response.numFound !== 1) {
+    await j(visible, [doc]);
+    if ((await find(token)).length !== 1) {
       throw new Error("not found");
     }
     return { supported: true, ids: [d.id], totalHits: 1 };

@@ -76,12 +76,14 @@ async function searches(
   );
   const m = readTreeRssMB(pid);
   let seq = 0;
-  forBulk(pid, put);
+  const find = async (token: string): Promise<number[]> =>
+    (await s(token, { limit: 5 })).hits.map((h: any) => h.id);
+  forBulk(pid, put, find);
   q.Q10_live_freshness = await measureQueryTask("Q10", async () => {
     const { token, ...d } = readFreshDoc(++seq);
     await put(d);
-    const r = await s(token, { limit: 5 });
-    if (r.hits.length !== 1 || r.hits[0].id !== d.id) {
+    const ids = await find(token);
+    if (ids.length !== 1 || ids[0] !== d.id) {
       throw new Error("not found");
     }
     return { supported: true, ids: [d.id], totalHits: 1 };

@@ -10,6 +10,7 @@ import {
   loadCorpusMeta,
   localDate,
   forBulk,
+  type BulkDoc,
   measureQueryTask,
   readFreshDoc,
   requireAllDocuments,
@@ -221,22 +222,24 @@ searchd {
     const daemonMem = readTreeRssMB(proc.pid!);
     let seq = 0;
     const escSql = (s: string) => s.replace(/\\/g, "\\\\").replace(/'/g, "\\'");
-    forBulk(proc.pid!, (docs) =>
+    const find = async (token: string) =>
+      (await q<{ id: number }>(`SELECT id FROM everything WHERE MATCH('${token}') LIMIT 5`)).map(
+        (r) => Number(r.id),
+      );
+    const writeMany = (docs: BulkDoc[]) =>
       q(
         `INSERT INTO docs_rt (id, title, code, body, tenant_id, status, year) VALUES ${docs.map((d) => `(${d.id}, '${escSql(d.title)}', '${escSql(d.code)}', '${escSql(d.body)}', ${d.tenant_id}, '${d.status}', ${d.year})`).join(",")}`,
-      ),
-    );
+      );
+    forBulk(proc.pid!, writeMany, find);
     queries.Q10_live_freshness = await measureQueryTask("Q10_live_freshness", async () => {
       seq++;
       const d = readFreshDoc(seq);
       await q(
         `INSERT INTO docs_rt (id, title, code, body, tenant_id, status, year) VALUES (${d.id}, '${escSql(d.title)}', '${escSql(d.code)}', '${escSql(d.body)}', ${d.tenant_id}, '${d.status}', ${d.year})`,
       );
-      const rows = await q<{ id: number }>(
-        `SELECT id FROM everything WHERE MATCH('${d.token}') LIMIT 5`,
-      );
-      if (rows.length !== 1 || Number(rows[0]!.id) !== d.id) {
-        throw new Error(`sphinx_rt freshness mismatch for ${d.token}: ${JSON.stringify(rows)}`);
+      const ids = await find(d.token);
+      if (ids.length !== 1 || ids[0] !== d.id) {
+        throw new Error(`sphinx_rt freshness mismatch for ${d.token}: ${JSON.stringify(ids)}`);
       }
       return {
         supported: true,

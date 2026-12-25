@@ -9,6 +9,7 @@ import {
   loadCorpusMeta,
   localDate,
   forBulk,
+  type BulkDoc,
   measureQueryTask,
   readFreshDoc,
   requireAllDocuments,
@@ -248,20 +249,24 @@ export async function runManticoreArm(
     // Before the writes, because a fast engine makes many more of them in the same time.
     const memEnd = readTreeRssMB(proc.pid!);
     let seq = 0;
-    forBulk(proc.pid!, (docs) =>
+    const find = async (token: string) =>
+      (await q<{ id: number }>(`SELECT id FROM docs WHERE MATCH('${token}') LIMIT 5`)).map((r) =>
+        Number(r.id),
+      );
+    const writeMany = (docs: BulkDoc[]) =>
       q(
         `INSERT INTO docs (id,title,code,body,tenant_id,status,year) VALUES ${docs.map((d) => `(${d.id},'${esc(d.title)}','${esc(d.code)}','${esc(d.body)}',${d.tenant_id},'${d.status}',${d.year})`).join(",")}`,
-      ),
-    );
+      );
+    forBulk(proc.pid!, writeMany, find);
     queries.Q10_live_freshness = await measureQueryTask("Q10_live_freshness", async () => {
       seq++;
       const d = readFreshDoc(seq);
       await q(
         `INSERT INTO docs (id,title,code,body,tenant_id,status,year) VALUES (${d.id},'${esc(d.title)}','${esc(d.code)}','${esc(d.body)}',${d.tenant_id},'${d.status}',${d.year})`,
       );
-      const rows = await q<{ id: number }>(`SELECT id FROM docs WHERE MATCH('${d.token}') LIMIT 5`);
-      if (rows.length !== 1 || Number(rows[0]!.id) !== d.id) {
-        throw new Error(`manticore freshness mismatch for ${d.token}: ${JSON.stringify(rows)}`);
+      const ids = await find(d.token);
+      if (ids.length !== 1 || ids[0] !== d.id) {
+        throw new Error(`manticore freshness mismatch for ${d.token}: ${JSON.stringify(ids)}`);
       }
       return { supported: true, ids: [d.id], totalHits: 1 };
     });

@@ -240,6 +240,8 @@ export async function runMeilisearchArm(
     const memEnd = readTreeRssMB(proc.pid!);
     let seq = 0;
     const bulkTasks: { taskUid: number }[] = [];
+    const find = async (token: string) =>
+      (await searchMeili({ q: token, limit: 5 })).hits.map((h) => h.id);
     forBulk(
       proc.pid!,
       async (docs) => {
@@ -250,6 +252,11 @@ export async function runMeilisearchArm(
           body,
         });
         bulkTasks.push(await ok(wr));
+      },
+      // Tasks are done in the order of the writes.
+      async (token) => {
+        await waitTask(bulkTasks.at(-1)!);
+        return find(token);
       },
       async () => {
         for (const task of bulkTasks) {
@@ -266,9 +273,9 @@ export async function runMeilisearchArm(
         body: JSON.stringify([d]),
       });
       await waitTask(await ok(wr));
-      const j = await searchMeili({ q: d.token, limit: 5 });
-      if (j.hits.length !== 1 || j.hits[0]!.id !== d.id) {
-        throw new Error(`meilisearch freshness mismatch for ${d.token}: ${JSON.stringify(j)}`);
+      const ids = await find(d.token);
+      if (ids.length !== 1 || ids[0] !== d.id) {
+        throw new Error(`meilisearch freshness mismatch for ${d.token}: ${JSON.stringify(ids)}`);
       }
       return { supported: true, ids: [d.id], totalHits: 1 };
     });

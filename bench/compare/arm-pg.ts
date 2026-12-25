@@ -12,6 +12,7 @@ import {
   loadCorpusMeta,
   localDate,
   forBulk,
+  type BulkDoc,
   measureQueryTask,
   readFreshDoc,
   requireAllDocuments,
@@ -799,12 +800,33 @@ jit = off
     // Before the writes, because a fast engine makes many more of them in the same time.
     const memEnd = readTreeRssMB(postmasterPid);
     let seq = 0;
-    forBulk(postmasterPid, (docs) => {
+    const find = async (token: string): Promise<number[]> => {
+      let rows: { id: number }[];
+      if (arm === "pg_native") {
+        rows =
+          await sql`SELECT id FROM docs WHERE tsv @@ plainto_tsquery('english', ${token}) LIMIT 5`;
+      } else if (arm === "pg_textsearch") {
+        const scored = (await sql`
+            SELECT id, (search_text <@> to_bm25query(${token}, 'docs_bm25_idx')) AS score
+            FROM docs
+            ORDER BY search_text <@> to_bm25query(${token}, 'docs_bm25_idx')
+            LIMIT 5
+          `) as Array<{ id: number; score: number }>;
+        rows = scored.filter((r) => Number(r.score) < 0);
+      } else if (arm === "pg_search") {
+        rows = await sql`SELECT id FROM docs WHERE body ||| ${token} LIMIT 5`;
+      } else {
+        rows = await sql`SELECT id FROM docs WHERE body &@ ${token} LIMIT 5`;
+      }
+      return rows.map((r) => r.id);
+    };
+    const writeMany = (docs: BulkDoc[]) => {
       const lit = (s: string) => `'${s.replace(/'/g, "''")}'`;
       return sql.unsafe(
         `INSERT INTO docs (id, tenant_id, category, status, year, code, title, body) VALUES ${docs.map((d) => `(${d.id},${d.tenant_id},${lit(d.category)},${lit(d.status)},${d.year},${lit(d.code)},${lit(d.title)},${lit(d.body)})`).join(",")}`,
       );
-    });
+    };
+    forBulk(postmasterPid, writeMany, find);
     queries.Q10_live_freshness = await measureQueryTask("Q10_live_freshness", async () => {
       seq++;
       const d = readFreshDoc(seq);
@@ -812,25 +834,9 @@ jit = off
           INSERT INTO docs (id, tenant_id, category, status, year, code, title, body)
           VALUES (${d.id}, ${d.tenant_id}, ${d.category}, ${d.status}, ${d.year}, ${d.code}, ${d.title}, ${d.body})
         `;
-      let rows: { id: number }[];
-      if (arm === "pg_native") {
-        rows =
-          await sql`SELECT id FROM docs WHERE tsv @@ plainto_tsquery('english', ${d.token}) LIMIT 5`;
-      } else if (arm === "pg_textsearch") {
-        const scored = (await sql`
-            SELECT id, (search_text <@> to_bm25query(${d.token}, 'docs_bm25_idx')) AS score
-            FROM docs
-            ORDER BY search_text <@> to_bm25query(${d.token}, 'docs_bm25_idx')
-            LIMIT 5
-          `) as Array<{ id: number; score: number }>;
-        rows = scored.filter((r) => Number(r.score) < 0);
-      } else if (arm === "pg_search") {
-        rows = await sql`SELECT id FROM docs WHERE body ||| ${d.token} LIMIT 5`;
-      } else {
-        rows = await sql`SELECT id FROM docs WHERE body &@ ${d.token} LIMIT 5`;
-      }
-      if (rows.length !== 1 || rows[0]!.id !== d.id) {
-        throw new Error(`${arm} freshness mismatch for ${d.token}: ${JSON.stringify(rows)}`);
+      const ids = await find(d.token);
+      if (ids.length !== 1 || ids[0] !== d.id) {
+        throw new Error(`${arm} freshness mismatch for ${d.token}: ${JSON.stringify(ids)}`);
       }
       return { supported: true, ids: [d.id], totalHits: 1 };
     });

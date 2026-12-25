@@ -235,6 +235,7 @@ export async function runSqliteArm(round: number, outFile: string): Promise<ArmR
     insFts.run(d.id, d.title, d.code, d.body);
     insTri.run(d.id, d.title, d.code);
   });
+  const find = (token: string) => (qFresh.all(token) as { id: number }[]).map((r) => r.id);
   forBulk(
     process.pid,
     db.transaction((docs: BulkDoc[]) => {
@@ -244,14 +245,15 @@ export async function runSqliteArm(round: number, outFile: string): Promise<ArmR
         insTri.run(d.id, d.title, d.code);
       }
     }),
+    find,
   );
   queries.Q10_live_freshness = await measureQueryTask("Q10_live_freshness", () => {
     seq++;
     const d = readFreshDoc(seq);
     writeOneTx(d);
-    const rows = qFresh.all(d.token) as { id: number }[];
-    if (rows.length !== 1 || rows[0]!.id !== d.id) {
-      throw new Error(`sqlite_fts5 freshness mismatch for ${d.token}: ${JSON.stringify(rows)}`);
+    const ids = find(d.token);
+    if (ids.length !== 1 || ids[0] !== d.id) {
+      throw new Error(`sqlite_fts5 freshness mismatch for ${d.token}: ${JSON.stringify(ids)}`);
     }
     return { supported: true, ids: [d.id], totalHits: 1 };
   });

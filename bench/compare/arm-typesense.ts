@@ -9,6 +9,7 @@ import {
   loadCorpusMeta,
   localDate,
   forBulk,
+  type BulkDoc,
   measureQueryTask,
   readFreshDoc,
   requireAllDocuments,
@@ -314,7 +315,16 @@ export async function runTypesenseArm(
     // Before the writes, because a fast engine makes many more of them in the same time.
     const memEnd = readTreeRssMB(proc.pid!);
     let seq = 0;
-    forBulk(proc.pid!, async (docs) => {
+    const find = async (token: string) => {
+      const j = await searchTs({
+        q: token,
+        query_by: "title,body",
+        num_typos: "0",
+        per_page: "5",
+      });
+      return j.hits.map((h) => Number(h.document.id));
+    };
+    const writeMany = async (docs: BulkDoc[]) => {
       const body = docs.map((d) => JSON.stringify({ ...d, id: String(d.id) })).join("\n");
       const r = await fetch(
         `${base}/collections/docs/documents/import?action=create&batch_size=1000`,
@@ -324,7 +334,8 @@ export async function runTypesenseArm(
       if (!r.ok || t.includes('"success":false')) {
         throw new Error(`typesense bulk write failed: ${t.slice(0, 300)}`);
       }
-    });
+    };
+    forBulk(proc.pid!, writeMany, find);
     queries.Q10_live_freshness = await measureQueryTask("Q10_live_freshness", async () => {
       seq++;
       const d = readFreshDoc(seq);
@@ -337,14 +348,9 @@ export async function runTypesenseArm(
         throw new Error(`typesense write failed: ${await wr.text()}`);
       }
       await wr.text();
-      const j = await searchTs({
-        q: d.token,
-        query_by: "title,body",
-        num_typos: "0",
-        per_page: "5",
-      });
-      if (j.found !== 1 || Number(j.hits[0]?.document.id) !== d.id) {
-        throw new Error(`typesense freshness mismatch for ${d.token}: ${JSON.stringify(j)}`);
+      const ids = await find(d.token);
+      if (ids.length !== 1 || ids[0] !== d.id) {
+        throw new Error(`typesense freshness mismatch for ${d.token}: ${JSON.stringify(ids)}`);
       }
       return { supported: true, ids: [d.id], totalHits: 1 };
     });
