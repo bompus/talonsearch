@@ -80,8 +80,12 @@ test("makes the npm packages from the checkout and the named files only", () => 
   );
   const js = MODULES.flatMap((name) => [`dist/${name}.d.ts`, `dist/${name}.js`]);
   const main = ["LICENSE", "README.md", "package.json", ...js].map((f) => `talonsearch/${f}`);
-  const zstd = "@talonsearch/linux-x64/LICENSE-bun-zstd";
-  expect(files).toEqual([...native, zstd, ...main].toSorted());
+  const notices = [
+    "linux-x64/LICENSE-bun-zstd",
+    "linux-x64/LICENSE-bun-malloc",
+    "linux-arm64/LICENSE-bun-malloc",
+  ].map((f) => `@talonsearch/${f}`);
+  expect(files).toEqual([...native, ...notices, ...main].toSorted());
 
   const read = (file: string): string => fs.readFileSync(path.join(dir, "out", file), "utf8");
   expect(JSON.parse(read("talonsearch/package.json"))).toEqual(pkg);

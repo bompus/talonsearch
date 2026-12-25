@@ -67,11 +67,17 @@ if (what === "npm") {
     take(`npm-${platform}`, library, dir);
     fs.copyFileSync(path.join(root, "LICENSE"), path.join(dir, "LICENSE"));
     const files = [library, "LICENSE", "README.md"];
+    const notice = (file: string, from: string): void => {
+      fs.copyFileSync(path.join(root, from), path.join(dir, file));
+      files.push(file);
+    };
+    // The libraries with Bun's allocator in them.
+    if (os === "linux") {
+      notice("LICENSE-bun-malloc", "crates/bun-malloc/LICENSE");
+    }
     // The one library that publish.yml builds with Bun's zstd.
     if (platform === "linux-x64") {
-      const notices = "LICENSE-bun-zstd";
-      fs.copyFileSync(path.join(root, "native/bun-zstd/LICENSE"), path.join(dir, notices));
-      files.push(notices);
+      notice("LICENSE-bun-zstd", "native/bun-zstd/LICENSE");
     }
     const manifest = {
       name,

@@ -20,3 +20,8 @@ parking_lot.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 talonsearch-core = { path = "../talonsearch-core" }
+
+# Bun's allocator. Not on macOS, where it keeps each thread's record in a fixed place that Bun itself
+# uses too when it loads this library.
+[target.'cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))'.dependencies]
+bun_malloc.workspace = true

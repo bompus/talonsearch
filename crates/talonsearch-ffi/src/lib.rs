@@ -20,6 +20,10 @@ use talonsearch_core::{
     default_threads, DocMapper, DocPatch, DocRef, IndexSizes, Mapped, SyncReport, TalonEngine,
 };
 
+#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+#[global_allocator]
+static GLOBAL: bun_malloc::Global = bun_malloc::Global;
+
 pub(crate) const FAST_MAX_LIMIT: usize = 256;
 const MAX_MSEARCH_BATCH: usize = 128;
 

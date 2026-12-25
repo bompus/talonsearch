@@ -108,47 +108,39 @@ pub(crate) unsafe fn reallocate_aligned(
     }
 }
 
-#[unsafe(no_mangle)]
 #[inline(never)]
 pub extern "C" fn mi_malloc(size: usize) -> *mut c_void {
     inlined::malloc(size)
 }
 
-#[unsafe(no_mangle)]
 #[inline(never)]
 pub extern "C" fn mi_zalloc(size: usize) -> *mut c_void {
     block::allocate::<true>(None, size, 1)
 }
 
-#[unsafe(no_mangle)]
 pub extern "C" fn mi_calloc(count: usize, size: usize) -> *mut c_void {
     mi_zalloc(count.saturating_mul(size))
 }
 
-#[unsafe(no_mangle)]
 #[inline(never)]
 pub extern "C" fn mi_malloc_aligned(size: usize, align: usize) -> *mut c_void {
     allocate_aligned::<false>(None, size, align)
 }
 
-#[unsafe(no_mangle)]
 #[inline(never)]
 pub extern "C" fn mi_zalloc_aligned(size: usize, align: usize) -> *mut c_void {
     allocate_aligned::<true>(None, size, align)
 }
 
-#[unsafe(no_mangle)]
 pub extern "C" fn mi_aligned_alloc(align: usize, size: usize) -> *mut c_void {
     mi_malloc_aligned(size, align)
 }
 
-#[unsafe(no_mangle)]
 pub extern "C" fn mi_valloc(size: usize) -> *mut c_void {
     thread::init_process();
     mi_malloc_aligned(size, os::page_size())
 }
 
-#[unsafe(no_mangle)]
 pub extern "C" fn mi_posix_memalign(
     out: Option<&mut core::mem::MaybeUninit<*mut c_void>>,
     align: usize,
@@ -165,7 +157,6 @@ pub extern "C" fn mi_posix_memalign(
     0
 }
 
-#[unsafe(no_mangle)]
 #[inline(never)]
 pub unsafe extern "C" fn mi_free(p: *mut c_void) {
     // SAFETY: caller contract.
@@ -183,7 +174,6 @@ pub unsafe fn mi_free_size_aligned(p: *mut c_void, size: usize, align: usize) {
     }
 }
 
-#[unsafe(no_mangle)]
 #[inline(never)]
 pub unsafe extern "C" fn mi_realloc(p: *mut c_void, size: usize) -> *mut c_void {
     // SAFETY: caller contract.
@@ -205,7 +195,6 @@ pub unsafe fn mi_expand(p: *mut c_void, size: usize) -> *mut c_void {
     }
 }
 
-#[unsafe(no_mangle)]
 #[inline(never)]
 pub unsafe extern "C" fn mi_usable_size(p: *const c_void) -> usize {
     // SAFETY: caller contract.
@@ -218,20 +207,17 @@ pub fn mi_good_size(size: usize) -> usize {
 }
 
 /// Never dereferences `p`.
-#[unsafe(no_mangle)]
 #[inline(never)]
 pub extern "C" fn mi_is_in_heap_region(p: *const c_void) -> bool {
     Page::containing(p.addr()).is_some()
         || arena::containing(p.addr()).is_some_and(|it| it.is_in_use(p.addr()))
 }
 
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn mi_strdup(text: *const c_char) -> *mut c_char {
     // SAFETY: `text` is null or a C string.
     unsafe { mi_strndup(text, isize::MAX as usize) }
 }
 
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn mi_strndup(text: *const c_char, limit: usize) -> *mut c_char {
     unsafe extern "C" {
         fn strnlen(text: *const c_char, limit: usize) -> usize;
@@ -251,12 +237,10 @@ pub unsafe extern "C" fn mi_strndup(text: *const c_char, limit: usize) -> *mut c
     }
 }
 
-#[unsafe(no_mangle)]
 pub extern "C" fn mi_heap_new() -> Option<&'static Heap> {
     mi_heap_new_in_arena(None)
 }
 
-#[unsafe(no_mangle)]
 pub extern "C" fn mi_heap_new_in_arena(arena: Option<&'static Arena>) -> Option<&'static Heap> {
     Heap::new(arena).or_else(|| os::outlast_refusal(0, || Heap::new(arena)))
 }
@@ -350,19 +334,16 @@ pub fn mi_heap_main() -> &'static Heap {
 
 /// # Safety
 /// Neither the heap nor any of its blocks may be used again.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn mi_heap_destroy(heap: &'static Heap) {
     // SAFETY: caller contract.
     unsafe { heap.destroy() }
 }
 
-#[unsafe(no_mangle)]
 #[inline(never)]
 pub extern "C" fn mi_heap_malloc(heap: &'static Heap, size: usize) -> *mut c_void {
     block::allocate::<false>(Some(heap), size, 1)
 }
 
-#[unsafe(no_mangle)]
 #[inline(never)]
 pub extern "C" fn mi_heap_malloc_aligned(
     heap: &'static Heap,
@@ -377,7 +358,6 @@ pub fn mi_heap_zalloc_aligned(heap: &'static Heap, size: usize, align: usize) ->
     allocate_aligned::<true>(Some(heap), size, align)
 }
 
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn mi_heap_realloc(
     heap: &'static Heap,
     p: *mut c_void,
@@ -409,7 +389,6 @@ pub fn mi_heap_allocated_bytes(heap: &'static Heap) -> usize {
 }
 
 /// Releases the calling thread's empty pages. With `force`, gives the system all free slices at once.
-#[unsafe(no_mangle)]
 pub extern "C" fn mi_heap_collect(heap: &'static Heap, force: bool) {
     let me = os::tls::get();
     if me.is_started() {
@@ -423,25 +402,21 @@ pub extern "C" fn mi_heap_collect(heap: &'static Heap, force: bool) {
     }
 }
 
-#[unsafe(no_mangle)]
 pub extern "C" fn mi_collect(force: bool) {
     mi_heap_collect(&MAIN, force);
 }
 
 /// JavaScriptCore only passes this on to `mi_theap_collect`.
-#[unsafe(no_mangle)]
 extern "C" fn mi_theap_get_default() -> &'static Heap {
     &MAIN
 }
 
-#[unsafe(no_mangle)]
 extern "C" fn mi_theap_collect(heap: &'static Heap, force: bool) {
     mi_heap_collect(heap, force);
 }
 
 /// # Safety
 /// The range must be private anonymous memory that stays mapped, is as the arguments say and is used by nothing else.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn mi_manage_os_memory_ex(
     start: *mut c_void,
     size: usize,
@@ -467,7 +442,6 @@ pub unsafe extern "C" fn mi_manage_os_memory_ex(
 }
 
 /// Gives the system the free memory in the calling thread's pages.
-#[unsafe(no_mangle)]
 pub extern "C" fn mi_on_thread_idle() {
     scavenger::sweep_this_thread();
 }
@@ -476,34 +450,28 @@ pub extern "C" fn mi_on_thread_idle() {
 ///
 /// # Safety
 /// After a `true`, the thread must not allocate or free until `mi_on_thread_idle_end`.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn mi_on_thread_idle_start() -> bool {
     scavenger::park(os::tls::get())
 }
 
-#[unsafe(no_mangle)]
 pub extern "C" fn mi_on_thread_idle_end() {
     scavenger::unpark(os::tls::get());
 }
 
-#[unsafe(no_mangle)]
 extern "C" fn mi_option_get(option: u32) -> c_long {
     thread::init_process();
     Opt::from_number(option).map_or(0, |it| it.get() as c_long)
 }
 
-#[unsafe(no_mangle)]
 extern "C" fn mi_option_get_size(option: u32) -> usize {
     thread::init_process();
     Opt::from_number(option).map_or(0, Opt::amount)
 }
 
-#[unsafe(no_mangle)]
 extern "C" fn mi_option_set(option: u32, value: c_long) {
     Opt::from_number(option).inspect(|it| it.set(value as isize));
 }
 
-#[unsafe(no_mangle)]
 extern "C" fn mi_option_set_default(option: u32, value: c_long) {
     Opt::from_number(option).inspect(|it| it.set_from(Source::Default, value as isize));
 }
@@ -522,12 +490,10 @@ extern "C" fn mi_let_exclusive_arenas_fail(on_low_memory: &'static extern "C" fn
     arena::ON_LOW_MEMORY.set(Some(on_low_memory));
 }
 
-#[unsafe(no_mangle)]
 extern "C" fn mi_os_has_overcommit() -> bool {
     os::has_overcommit()
 }
 
-#[unsafe(no_mangle)]
 pub extern "C" fn mi_process_info(
     elapsed_msecs: Option<&mut usize>,
     user_msecs: Option<&mut usize>,
@@ -577,12 +543,10 @@ fn format(write: &dyn Fn(&mut dyn fmt::Write) -> fmt::Result) -> *mut c_char {
     }
 }
 
-#[unsafe(no_mangle)]
 pub extern "C" fn mi_stats_json() -> *mut c_char {
     format(&stats::write_json)
 }
 
-#[unsafe(no_mangle)]
 pub extern "C" fn mi_heap_dump_json(with_blocks: bool, hide_addresses: bool) -> *mut c_char {
     format(&|to| stats::write_dump(to, with_blocks, hide_addresses))
 }

@@ -2,7 +2,7 @@
 //
 //   bun scripts/update-bun-malloc.ts            the newest commit on Bun's main branch
 //   bun scripts/update-bun-malloc.ts <commit>   that commit
-//   bun scripts/update-bun-malloc.ts --check    fail unless the files are UPSTREAM's commit plus the patch
+//   bun scripts/update-bun-malloc.ts --check    fail unless the files are what the above makes of UPSTREAM's commit
 //
 // Ours are Cargo.toml, Cargo.lock, LICENSE, README.md, UPSTREAM and stable.patch. Every other file is replaced.
 // When the patch no longer applies: change the files by hand, then `git diff --no-index` them against Bun's.
@@ -56,6 +56,18 @@ try {
   run(tmp, "git", "checkout", "-q", "FETCH_HEAD");
   const commit = run(tmp, "git", "rev-parse", "HEAD");
   run(tmp, "git", "apply", path.join(crate, "stable.patch"));
+  // Without mimalloc's C names. Our library would export them, and mix with a mimalloc in the program that loads it.
+  // Bun's tests link to the one that stays.
+  const capi = path.join(tmp, "src/malloc/capi.rs");
+  const text = fs.readFileSync(capi, "utf8");
+  const unnamed = text.replaceAll(
+    /^#\[unsafe\(no_mangle\)\]\n(?!.*\bmi_let_exclusive_arenas_fail\b)/gm,
+    "",
+  );
+  if (unnamed.split("#[unsafe(no_mangle)]").length !== 2) {
+    throw new Error("capi.rs exports its names in another way than before; look at it");
+  }
+  fs.writeFileSync(capi, unnamed);
   const next = filesIn(path.join(tmp, "src/malloc"));
   const now = filesIn(crate);
   const changed = [...new Set([...next.keys(), ...now.keys()])].filter(
