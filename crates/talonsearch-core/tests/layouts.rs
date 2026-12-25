@@ -1383,3 +1383,51 @@ fn a_customer_gets_the_scores_of_an_index_of_their_own() {
     places[4].1.compact(1).unwrap();
     compare(&places[3..], &own("after", &after));
 }
+
+/// A sync deletes exactly the documents that its scope allows and that it did not get, wherever
+/// they are, and none that were replaced by one outside its scope.
+#[test]
+fn a_sync_deletes_only_in_its_scope() {
+    let texts = |list: &[&str]| Some(list.iter().map(|&s| s.to_owned()).collect::<Vec<_>>());
+    let all = FilterSpec::default;
+    let scopes = [
+        all(),
+        FilterSpec { tenant_id: Some(1), ..all() },
+        FilterSpec { tenant_id: Some(9), ..all() },
+        FilterSpec { tenant_ids: Some(vec![0, 2]), ..all() },
+        FilterSpec { tenant_ids: Some(Vec::new()), ..all() },
+        FilterSpec { status: Some("draft".into()), ..all() },
+        FilterSpec { statuses: texts(&["active", "none"]), year_max: Some(2022), ..all() },
+        FilterSpec { exclude_statuses: texts(&["active"]), ..all() },
+        FilterSpec { exclude_statuses: texts(&["active", "draft"]), ..all() },
+        FilterSpec { exclude_categories: texts(&["none"]), ..all() },
+        FilterSpec { tenant_id: Some(2), exclude_categories: texts(&["memo"]), ..all() },
+        FilterSpec { category: Some("form".into()), year_min: Some(2021), ..all() },
+    ];
+    for (n, scope) in scopes.iter().enumerate() {
+        let mut rng = Rng(300 + n as u64);
+        let docs = corpus(&mut rng, 240, 12);
+        let (saved, live) = docs.split_at(180);
+        let dir = TempDir::new(&format!("sync_scope_{n}"));
+        let eng = index(&dir, &split(&mut rng, saved, 3), live);
+        // 1 to 30 are replaced, most by one elsewhere; 31 to 40 and 200 to 204 are deleted.
+        let moved = corpus(&mut rng, 30, 12);
+        eng.upsert_batch_live(moved.clone()).unwrap();
+        let gone = |id: u64| (31..=40).contains(&id) || (200..=204).contains(&id);
+        eng.delete_batch_live(&(1..=240).filter(|&id| gone(id)).collect::<Vec<_>>()).unwrap();
+        let mut left: BTreeMap<u64, DocInput> =
+            docs.into_iter().filter(|d| !gone(d.id)).map(|d| (d.id, d)).collect();
+        left.extend(moved.into_iter().map(|d| (d.id, d)));
+
+        let sent = |d: &DocInput| scope.matches_doc(d) && d.id % 3 == 0;
+        let token = eng.sync_begin(scope.clone()).unwrap();
+        eng.sync_put(&token, left.values().filter(|d| sent(d)).cloned().collect()).unwrap();
+        let report = eng.sync_commit(&token, true).unwrap();
+        let before = left.len();
+        left.retain(|_, d| !scope.matches_doc(d) || sent(d));
+        assert_eq!(report.deleted, before - left.len(), "{scope:?}");
+        for id in 1..=240 {
+            assert_eq!(eng.get_doc(id).is_some(), left.contains_key(&id), "{id} {scope:?}");
+        }
+    }
+}

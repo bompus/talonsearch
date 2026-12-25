@@ -366,6 +366,26 @@ pub(super) fn resolve_filter_cached(
     Some(entry)
 }
 
+/// Adds the IDs of the documents in `seg` that `filter` allows.
+pub(crate) fn add_live_ids(
+    seg: &MmapSegment,
+    dead: &SegmentTombstones,
+    filter: &FilterSpec,
+    ids: &mut Vec<u64>,
+) {
+    let mut add = |docs: &mut dyn Iterator<Item = u32>| {
+        ids.extend(docs.filter(|&d| !dead.contains(d)).map(|d| seg.external_id(d)));
+    };
+    let mut all = 0..seg.meta.doc_count;
+    match resolve_filter_cached(seg, filter) {
+        None => add(&mut all),
+        Some(CachedFilter::Empty) => {}
+        Some(CachedFilter::Range(first, last)) => add(&mut (first..=last)),
+        Some(CachedFilter::Bitmap(docs)) => add(&mut docs.iter()),
+        Some(CachedFilter::Exclude(docs)) => add(&mut all.filter(|&d| !docs.contains(d))),
+    }
+}
+
 #[inline]
 pub(super) fn filter_doc_bounds(
     filter_bm: Option<&RoaringBitmap>,

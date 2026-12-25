@@ -1,7 +1,8 @@
 //! Write operations that pick the storage path themselves: upsert, partial update, and sync.
 
-use crate::doc::{DocInput, FilterSpec, QueryKind, SearchRequest, SortBy};
+use crate::doc::{DocInput, FilterSpec};
 use crate::mapping::{DocPatch, DocRef};
+use crate::query::add_live_ids;
 use crate::{
     default_threads, invalid_input, EngineCore, EngineManifest, EngineSnapshot, SegmentMeta,
 };
@@ -535,25 +536,13 @@ impl EngineCore {
         }
     }
 
+    /// The IDs of the documents that `scope` allows.
     fn live_ids(&self, scope: &FilterSpec) -> Vec<u64> {
-        if !scope.is_empty() {
-            let req = SearchRequest {
-                query: QueryKind::MatchAll,
-                filter: scope.clone(),
-                sort_by: SortBy::IdAsc,
-                limit: (self.meta().doc_count as usize + self.l0_len()).max(1),
-                enable_proximity_boost: false,
-                ..SearchRequest::default()
-            };
-            return self.search_unclamped(&req).hits.into_iter().map(|h| h.id).collect();
-        }
         let snap = self.snap.load();
         let s: &EngineSnapshot = &snap;
-        let mut out: Vec<u64> = s.l0.live_ids();
+        let mut out: Vec<u64> = s.l0.live_ids(scope);
         for (seg, dead) in s.segments.iter().zip(&s.tombstones) {
-            out.extend(
-                (0..seg.meta.doc_count).filter(|&d| !dead.contains(d)).map(|d| seg.external_id(d)),
-            );
+            add_live_ids(seg, dead, scope, &mut out);
         }
         out
     }

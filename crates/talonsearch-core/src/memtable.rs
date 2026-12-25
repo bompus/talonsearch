@@ -543,8 +543,11 @@ impl L0Memtable {
         self.inner.read().docs.get(slot as usize).map(|d| d.doc.key.clone())
     }
 
-    pub fn live_ids(&self) -> Vec<u64> {
-        self.inner.read().docs.iter().filter(|d| d.live).map(|d| d.doc.id).collect()
+    /// The IDs of the documents that `filter` allows.
+    pub fn live_ids(&self, filter: &FilterSpec) -> Vec<u64> {
+        let guard = self.inner.read();
+        let allowed = guard.docs.iter().filter(|d| Self::matches_filter(d, filter));
+        allowed.map(|d| d.doc.id).collect()
     }
 
     pub fn snapshot_live_docs(&self) -> Vec<DocInput> {

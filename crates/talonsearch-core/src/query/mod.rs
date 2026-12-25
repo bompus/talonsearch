@@ -10,6 +10,7 @@ mod scorers;
 mod suggest;
 
 pub(crate) use complete::complete;
+pub(crate) use filter::add_live_ids;
 pub use filter::build_filter_bitmap;
 
 use self::cursor::{
