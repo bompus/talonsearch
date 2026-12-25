@@ -23,6 +23,7 @@ use std::fmt;
 use std::fs::{self, File};
 use std::hash::{BuildHasher, Hash};
 use std::io::{self, BufWriter, Seek, SeekFrom, Write};
+use std::ops::Range;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, OnceLock};
@@ -1253,13 +1254,45 @@ pub fn build_segment_from_docs_with_fallback_dict<D: Borrow<DocInput> + Sync>(
         order.par_sort_unstable_by_key(|&(t, st, yr, id, _)| (t, st, yr, id));
     });
     let indices: Vec<usize> = order.into_iter().map(|(_, _, _, _, idx)| idx).collect();
+    let meta = build_ordered(
+        indices.len(),
+        indices.iter().map(|&i| est_doc_raw_bytes(docs[i].borrow()) as u64).sum(),
+        |places| indices[places].iter().map(|&i| Ok(DocInputBorrowed::from_doc(docs[i].borrow()))),
+        index_dir,
+        schema,
+        &pool,
+        threads,
+        fallback_dict_path,
+    )?;
+    drop(pool);
+    if docs.len() >= 10_000 {
+        trim_allocator();
+    }
+    Ok(meta)
+}
 
+/// Builds a segment from `total` documents. `read` gives those at some places of the final order,
+/// so that they need not be in memory all at once.
+#[expect(clippy::too_many_arguments, reason = "what to build, where and with what")]
+fn build_ordered<'a, I>(
+    total: usize,
+    raw_bytes: u64,
+    read: impl Fn(Range<usize>) -> I + Sync,
+    index_dir: &Path,
+    schema: &IndexSchema,
+    pool: &rayon::ThreadPool,
+    threads: usize,
+    fallback_dict_path: Option<&Path>,
+) -> io::Result<SegmentMeta>
+where
+    I: Iterator<Item = io::Result<DocInputBorrowed<'a>>>,
+{
     let block_size = schema.normalized_docstore_block_size();
     let dict_dst = index_dir.join("docstore.dict");
     // Unlink any crash-leftover hard-linked dictionary before writing so an older segment's inode
     // can never be overwritten in place.
     let _ = fs::remove_file(&dict_dst);
-    let mut zstd_dict = train_docstore_dict_from_docs(docs, &indices, block_size);
+    let mut zstd_dict = train_docstore_dict_from_docs(total, &read, block_size)?;
     if !zstd_dict.is_empty() {
         fs::write(&dict_dst, &zstd_dict)?;
     } else if let Some(src_path) = fallback_dict_path {
@@ -1280,40 +1313,26 @@ pub fn build_segment_from_docs_with_fallback_dict<D: Borrow<DocInput> + Sync>(
     }
     let docstore_cdict = (!zstd_dict.is_empty()).then(|| PackDict::new(&zstd_dict));
 
-    let ranges = partition_count(indices.len(), threads, block_size);
+    let ranges = partition_count(total, threads, block_size);
     let chunk_results: Vec<io::Result<ChunkOutput>> = pool.install(|| {
         ranges
             .par_iter()
-            .map(|&(s, e)| {
-                process_chunk_docs(
-                    e - s,
-                    indices[s..e]
-                        .iter()
-                        .map(|&idx| Ok(DocInputBorrowed::from_doc(docs[idx].borrow()))),
-                    schema,
-                    docstore_cdict.as_ref(),
-                )
-            })
+            .map(|&(s, e)| process_chunk_docs(e - s, read(s..e), schema, docstore_cdict.as_ref()))
             .collect()
     });
     let mut chunks = Vec::with_capacity(chunk_results.len());
     for res in chunk_results {
         chunks.push(res?);
     }
-    let meta = finalize_chunks_to_segment(
-        indices.iter().map(|&i| est_doc_raw_bytes(docs[i].borrow()) as u64).sum(),
-        &pool,
+    finalize_chunks_to_segment(
+        raw_bytes,
+        pool,
         threads,
         chunks,
         docstore_cdict.as_ref(),
         index_dir,
         schema,
-    )?;
-    drop(pool);
-    if docs.len() >= 10_000 {
-        trim_allocator();
-    }
-    Ok(meta)
+    )
 }
 
 #[inline]
@@ -2348,31 +2367,30 @@ where
 }
 
 /// Trains a 32 KiB docstore Zstd dictionary from up to 96 strided blocks of in-memory docs.
-fn train_docstore_dict_from_docs<D: Borrow<DocInput>>(
-    docs: &[D],
-    sorted_indices: &[usize],
+fn train_docstore_dict_from_docs<'a, I>(
+    total: usize,
+    read: impl Fn(Range<usize>) -> I,
     block_size: usize,
-) -> Vec<u8> {
+) -> io::Result<Vec<u8>>
+where
+    I: Iterator<Item = io::Result<DocInputBorrowed<'a>>>,
+{
     const TARGET_SAMPLES: usize = 96;
-    let num_blocks = sorted_indices.len() / block_size;
+    let num_blocks = total / block_size;
     if num_blocks < 8 {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     let sample_count = num_blocks.min(TARGET_SAMPLES);
     let step = (num_blocks / sample_count).max(1);
     let mut samples: Vec<Vec<u8>> = Vec::with_capacity(sample_count);
     let mut raw_buf = Vec::with_capacity(block_size * 512);
-    let mut batch: Vec<DocInputBorrowed<'_>> = Vec::with_capacity(block_size);
     for s in 0..sample_count {
         let base = s * step * block_size;
-        batch.clear();
-        for &idx in &sorted_indices[base..base + block_size] {
-            batch.push(DocInputBorrowed::from_doc(docs[idx].borrow()));
-        }
+        let batch = read(base..base + block_size).collect::<io::Result<Vec<_>>>()?;
         pack_doc_block_borrowed(&batch, &mut raw_buf);
         samples.push(raw_buf.clone());
     }
-    zstd::dict::from_samples(&samples, 32 * 1024).unwrap_or_default()
+    Ok(zstd::dict::from_samples(&samples, 32 * 1024).unwrap_or_default())
 }
 
 /// Trains a 32 KiB docstore Zstd dictionary using up to 96 blocks strided evenly across the file.
