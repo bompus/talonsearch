@@ -222,6 +222,9 @@ export interface SimpleSearchOptions {
   /** Leaves such words as they are, and says how to spell the search. See `did_you_mean`. Not together with
    * `correct_typos`. */
   suggest_spelling?: boolean;
+  /** Refuses a query with a sign that has no effect, such as `@titel mug`, an open quote or `mug AND`. The error
+   * says where it is and what to write. For searches that a program writes, not for what people type. */
+  strict_syntax?: boolean;
 }
 
 /** Options for `complete(q, opts)`. */

@@ -126,6 +126,7 @@ class TalonHttpClient:
         profile: bool | None = None,
         correct_typos: bool | None = None,
         suggest_spelling: bool | None = None,
+        strict_syntax: bool | None = None,
     ) -> dict[str, Any]:
         payload: dict[str, Any] = {"q": query}
         opts = {
@@ -147,6 +148,7 @@ class TalonHttpClient:
             "profile": profile,
             "correct_typos": correct_typos,
             "suggest_spelling": suggest_spelling,
+            "strict_syntax": strict_syntax,
         }
         for k, v in opts.items():
             if v is not None:

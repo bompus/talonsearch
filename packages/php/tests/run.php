@@ -48,6 +48,13 @@ function exerciseMapped(callable $call, string $label): void
     assertTrue(!isset($call('search', 'enamle mug')['corrected']), "{$label}: correction only when asked");
     assertTrue($call('search', '@name enamle mug', ['suggest_spelling' => true])['did_you_mean'] === '@name enamel mug', "{$label}: suggested spelling");
     assertTrue(!isset($call('search', 'enamle mug')['did_you_mean']), "{$label}: suggestion only when asked");
+    try {
+        $call('search', '@nme mug', ['strict_syntax' => true]);
+        $refused = '';
+    } catch (RuntimeException $e) {
+        $refused = $e->getMessage();
+    }
+    assertTrue(str_contains($refused, 'did you mean `@name`?'), "{$label}: strict syntax");
     assertTrue($call('complete', 'Enamel mu', ['limit' => 3, 'filter' => ['account_id' => 7]]) === ['Enamel mug'], "{$label}: complete");
     assertTrue($call('complete', 'Enamel mu', ['filter' => ['account_id' => 8]]) === [] && $call('complete', 'mu', ['filter' => []]) === ['mug'], "{$label}: complete with a filter");
     assertTrue(str_contains($message(fn() => $call('complete', 'mu', ['limt' => 3])), 'complete: unknown option `limt`; did you mean `limit`?'), "{$label}: unknown option in complete");

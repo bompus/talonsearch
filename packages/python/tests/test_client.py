@@ -60,6 +60,8 @@ class TalonPythonClientTest(unittest.TestCase):
         meant = idx.search("@name enamle mug", suggest_spelling=True)
         self.assertEqual(meant["did_you_mean"], "@name enamel mug")
         self.assertNotIn("did_you_mean", idx.search("enamle mug"))
+        with self.assertRaisesRegex(RuntimeError, "did you mean `@name`"):
+            idx.search("@nme mug", strict_syntax=True)
         with self.assertRaises(RuntimeError):
             idx.search("mug", filter={"account_id": None})
         self.assertEqual(idx.complete("Enamel mu", limit=3, filter={"account_id": 7}), ["Enamel mug"])

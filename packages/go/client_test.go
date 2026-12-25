@@ -279,6 +279,9 @@ func exerciseMapped(t *testing.T, idx mappedIndex) {
 			t.Fatalf("search with a typo, SuggestSpelling %v: %+v", ask, res)
 		}
 	}
+	if _, err = idx.search("@nme mug", &SearchOptions{StrictSyntax: true}); err == nil || !strings.Contains(err.Error(), "did you mean `@name`?") {
+		t.Fatalf("a misspelled field with StrictSyntax: %v", err)
+	}
 	for account, want := range map[any]string{7: "[Enamel mug]", 8: "[]"} {
 		got, err := idx.complete("Enamel mu", &CompleteOptions{Limit: 3, Filter: &FilterSpec{Fields: map[string]any{"account_id": account}}})
 		must(err)

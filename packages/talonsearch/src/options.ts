@@ -78,7 +78,11 @@ const SHARED = {
   correct_typos: true,
   suggest_spelling: true,
 } as const;
-const SEARCH = namesOf<SimpleSearchOptions>({ highlight_body: true, ...SHARED });
+const SEARCH = namesOf<SimpleSearchOptions>({
+  highlight_body: true,
+  ...SHARED,
+  strict_syntax: true,
+});
 const COMPLETE = namesOf<CompleteOptions>({ limit: true, filter: true });
 const STRUCTURED = namesOf<SearchRequest>({ query: true, ...SHARED });
 const HTTP_REQUEST = namesOf<SearchRequest & SimpleSearchOptions & { q: string }>({
@@ -86,6 +90,7 @@ const HTTP_REQUEST = namesOf<SearchRequest & SimpleSearchOptions & { q: string }
   query: true,
   highlight_body: true,
   ...SHARED,
+  strict_syntax: true,
 });
 
 /** Refuses an option that `names` does not have, and an object whose members a loop or JSON can miss. */

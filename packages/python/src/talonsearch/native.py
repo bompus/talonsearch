@@ -291,6 +291,7 @@ class TalonNativeIndex:
         profile: bool = False,
         correct_typos: bool = False,
         suggest_spelling: bool = False,
+        strict_syntax: bool = False,
     ) -> dict[str, Any]:
         h = self._require_handle()
         lim = max(1, int(limit))
@@ -313,6 +314,7 @@ class TalonNativeIndex:
             and not profile
             and not correct_typos
             and not suggest_spelling
+            and not strict_syntax
             and not exclude_terms
             and field_weights is None
             and (sort_by is None or sort_by == "relevance")
@@ -387,6 +389,7 @@ class TalonNativeIndex:
             "profile": profile,
             "correct_typos": correct_typos,
             "suggest_spelling": suggest_spelling,
+            "strict_syntax": strict_syntax,
         }
         if flt:
             cmd["filter"] = flt

@@ -285,6 +285,7 @@ export class TalonNativeIndexBase<D extends object = DocInput, Id extends DocId 
       !opts.profile &&
       !opts.correct_typos &&
       !opts.suggest_spelling &&
+      !opts.strict_syntax &&
       !opts.field_weights &&
       (sort === 0 || (sort !== undefined && this.fastSort)) &&
       (!opts.exclude_terms || opts.exclude_terms.length === 0) &&
@@ -366,6 +367,7 @@ export class TalonNativeIndexBase<D extends object = DocInput, Id extends DocId 
       profile: opts.profile ?? false,
       correct_typos: opts.correct_typos ?? false,
       suggest_spelling: opts.suggest_spelling ?? false,
+      strict_syntax: opts.strict_syntax ?? false,
     });
     return (r.search as SearchResponse<D, Id> | undefined) ?? { hits: [], total_hits: 0 };
   }

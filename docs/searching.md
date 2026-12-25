@@ -20,6 +20,17 @@
 - **Fuzzy edit distance (`1..=2`):** `atendance~1` or `~atendance` (UTF-8 byte distance, max 63 bytes).
 - **Match-all (filter / facet / sort only):** `""` or `*`
 
+## Checking the syntax
+
+A search never fails on its text, because people type all kinds of things: a sign that makes no sense is left out, and the words are searched. A program or an agent that writes `@titel mug` or `mug AND` gets results that look right and are not. `strict_syntax: true` refuses such a search and says what is wrong:
+
+```text
+invalid search: `titel` at character 2: no field to search in has this name; did you mean `@title`?
+```
+
+- **What it refuses:** fields that do not exist or are not at the start, `title:mug`, quotes without a partner, a phrase next to other words than excluded ones, `AND`, `OR`, `|` or `NOT` without a word, `AND` and `OR` in one search, groups in parentheses, `word~3`, `*a*`, and `*` or `~` where they have no effect.
+- **Where:** in every client and over HTTP, for searches as text. Over HTTP the answer is `400` with the code `invalid_query`. A search route does not take it, as people type there. A structured search has no syntax to check, and is refused with the option.
+
 ## Structured JSON
 
 Structured JSON (`query.kind` is lowercase `"terms" | "phrase" | "prefix" | "infix" | "infix_terms" | "fuzzy" | "match_all"`):

@@ -13,7 +13,7 @@ final class JsonBatches
         'limit', 'offset', 'filter', 'exclude_terms', 'field_weights', 'sort_by', 'need_exact_total',
         'need_facets', 'enable_proximity_boost', 'highlight_body', 'include_docs', 'highlight_pre',
         'highlight_post', 'snippet_chars', 'explain', 'profile', 'correct_typos',
-        'suggest_spelling',
+        'suggest_spelling', 'strict_syntax',
     ];
     private const COMPLETE_OPTIONS = ['limit', 'filter'];
     private const FILTERS = [

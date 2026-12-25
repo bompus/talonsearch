@@ -97,6 +97,8 @@ async function exercise(idx: TalonIndex<Product, string> | TalonNativeIndex<Prod
   const meant = await idx.search("@name Enamle mug", { suggest_spelling: true });
   expect(meant).toMatchObject({ hits: [{ id: MUG.uuid }], did_you_mean: "@name enamel mug" });
   expect(await idx.search("enamle mug")).not.toHaveProperty("did_you_mean");
+  const slip = async () => await idx.search("@nme mug", { strict_syntax: true });
+  await expect(slip()).rejects.toThrow("did you mean `@name`?");
   expect(await idx.complete("Enamel mu", { filter: { account_id: 7 }, limit: 3 })).toEqual([
     "Enamel mug",
   ]);

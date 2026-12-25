@@ -362,6 +362,20 @@ describe("talonsearch client transports + hybrid state.shm sync", () => {
       );
       const refusal = async (body: object) => (await post(body))[1].error;
       expect(await refusal({ ...typo, ...ask })).toContain("choose one");
+      const strict = { strict_syntax: true };
+      const slipped = "invalid search: `titel` at character 2: ";
+      expect(await refusal({ q: "@titel family", ...strict })).toStartWith(slipped);
+      expect(
+        (await fetch(`${base}/indexes/articles/search?q=family+AND&strict_syntax=1`)).status,
+      ).toBe(400);
+      const noText = { ...asTerms, ...strict };
+      const only = "`strict_syntax` is for a search as text";
+      await expect(http.searchStructured("articles", noText)).rejects.toThrow(only);
+      await expect(http.msearch("articles", [noText])).rejects.toThrow(only);
+      expect(() => liveReader.searchStructured(noText)).toThrow("unknown option `strict_syntax`");
+      expect(() => liveReader.search("@titel family", strict)).toThrow(slipped);
+      expect(liveReader.search("@title family", strict).hits[0]?.id).toBe(1);
+      expect(await http.search("articles", "@titel family")).toHaveProperty("hits.0.id", 1);
 
       const whole = ["paid family"];
       expect(await http.complete("articles", "paid fam")).toEqual(whole);

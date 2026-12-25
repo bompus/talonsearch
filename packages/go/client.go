@@ -198,6 +198,10 @@ type SearchOptions struct {
 	// SuggestSpelling leaves such words as they are, and says how to spell the search. See
 	// SearchResponse.DidYouMean. Not together with CorrectTypos.
 	SuggestSpelling bool `json:"suggest_spelling,omitempty"`
+	// StrictSyntax refuses a query with a sign that has no effect, such as "@titel mug", an open quote or
+	// "mug AND". The error says where it is and what to write. For searches that a program writes, not for
+	// what people type.
+	StrictSyntax bool `json:"strict_syntax,omitempty"`
 }
 
 // CompleteOptions configures Complete.

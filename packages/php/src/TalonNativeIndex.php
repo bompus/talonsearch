@@ -217,7 +217,7 @@ final class TalonNativeIndex
     }
 
     /**
-     * @param array<string, mixed> $options limit, offset, filter, need_exact_total, need_facets, enable_proximity_boost, highlight_body, include_docs, correct_typos, suggest_spelling
+     * @param array<string, mixed> $options limit, offset, filter, need_exact_total, need_facets, enable_proximity_boost, highlight_body, include_docs, correct_typos, suggest_spelling, strict_syntax
      * @return array{hits: list<array<string, mixed>>, total_hits: int, facets?: array<string, mixed>|null, corrected?: list<array{word: string, taken_for: string}>, did_you_mean?: string}
      */
     public function search(string $query, array $options = []): array
@@ -241,6 +241,7 @@ final class TalonNativeIndex
         $profile = (bool) ($options['profile'] ?? false);
         $correctTypos = (bool) ($options['correct_typos'] ?? false);
         $suggestSpelling = (bool) ($options['suggest_spelling'] ?? false);
+        $strictSyntax = (bool) ($options['strict_syntax'] ?? false);
         $sortBy = isset($options['sort_by']) ? (string) $options['sort_by'] : null;
         // The binary fast path takes only these keys and returns only integer IDs; the engine reads
         // (and checks) every other filter, and refuses a tenant that is null.
@@ -252,6 +253,7 @@ final class TalonNativeIndex
             || $profile
             || $correctTypos
             || $suggestSpelling
+            || $strictSyntax
             || isset($options['field_weights'])
             || ($sortBy !== null && $sortBy !== 'relevance')
             || !empty($options['exclude_terms'])
@@ -330,6 +332,7 @@ final class TalonNativeIndex
             'profile' => $profile,
             'correct_typos' => $correctTypos,
             'suggest_spelling' => $suggestSpelling,
+            'strict_syntax' => $strictSyntax,
         ];
         if ($filter !== []) {
             $cmd['filter'] = $filter;

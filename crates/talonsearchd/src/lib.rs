@@ -507,6 +507,9 @@ impl FlatSearchBody {
                         QueryKind::Fuzzy { .. } | QueryKind::MatchAll => {}
                     }
                 }
+                if self.strict_syntax {
+                    return Err("`strict_syntax` is for a search as text, in `q`; a structured one has no syntax to check".to_owned());
+                }
                 let req = SearchRequest {
                     query: kind,
                     filter: self.filter,

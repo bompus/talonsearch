@@ -103,7 +103,7 @@ You can filter on four fields: those that `fields` maps to `tenant_id`, `categor
 ### Too many documents are found
 
 - Words are joined with OR, and the documents that have more of them come first. Write `enamel AND mug` to ask for both.
-- After `@`, only `@title`, `@code`, `@body` and your own names for them choose a field. A misspelled one, such as `@nme mug`, is searched as a word.
+- After `@`, only `@title`, `@code`, `@body` and your own names for them choose a field. A misspelled one, such as `@nme mug`, is searched as a word. With [`strict_syntax: true`](searching.md#checking-the-syntax) the search is refused instead, and the error names the right field.
 
 ### Results have only an ID and a score
 
