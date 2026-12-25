@@ -1470,3 +1470,55 @@ fn the_log_is_read_in_the_order_it_was_written() {
     }
     assert_eq!(answers(&eng), before);
 }
+
+/// A merge reads each document from its old place when it writes the new one. Every text must end
+/// up with its own document, also where the order takes from several segments by turns.
+#[test]
+fn a_merge_keeps_every_document_whole() {
+    let mut rng = Rng(61);
+    let mut docs = corpus(&mut rng, 3_000, 40);
+    for d in &mut docs {
+        d.title = format!("{} n{}", d.title, d.id);
+        d.key = format!("key {}", d.id);
+        d.extra = format!("{{\"n\":{}}}", d.id);
+    }
+    let dir = TempDir::new("merge_whole");
+    let eng = index(&dir, &split(&mut rng, &docs, 5), &[]);
+    let mut left: BTreeMap<u64, DocInput> = docs.iter().map(|d| (d.id, d.clone())).collect();
+    // Newer copies, some of another customer, in memory and in a segment of their own.
+    for flush in [true, false] {
+        let newer: Vec<DocInput> = corpus(&mut rng, 400, 40)
+            .into_iter()
+            .map(|d| DocInput { id: 1 + rng.below(3_000) as u64, ..d })
+            .map(|d| (d.id, d))
+            .collect::<BTreeMap<_, _>>()
+            .into_values()
+            .collect();
+        left.extend(newer.iter().map(|d| (d.id, d.clone())));
+        eng.upsert_batch_live(newer).unwrap();
+        if flush {
+            eng.flush_l0(1).unwrap();
+        }
+    }
+    let gone: Vec<u64> = (1..=3_000).filter(|id| id % 11 == 0).collect();
+    eng.delete_batch_live(&gone).unwrap();
+    left.retain(|id, _| id % 11 != 0);
+
+    for threads in [1, 7] {
+        eng.compact(threads).unwrap();
+        assert_eq!((eng.segment_count(), eng.l0_len()), (1, 0));
+        for id in 1..=3_000 {
+            let (got, want) = (eng.get_doc(id), left.get(&id));
+            assert_eq!(serde_json::to_value(&got).unwrap(), serde_json::to_value(want).unwrap());
+            let unseen = |d: &DocInput| (d.key.clone(), d.extra.clone());
+            assert_eq!(got.as_ref().map(unseen), want.map(unseen), "{id}");
+        }
+        // Merged again from what the first merge wrote, with one document more.
+        let one = DocInput {
+            id: 5_000 + threads as u64,
+            title: "one more".into(),
+            ..DocInput::default()
+        };
+        eng.upsert_batch_live(vec![one]).unwrap();
+    }
+}

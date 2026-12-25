@@ -433,6 +433,21 @@ impl<'a> DocInputBorrowed<'a> {
         }
     }
 
+    fn from_owned(d: DocInput) -> Self {
+        Self {
+            id: d.id,
+            tenant_id: d.tenant_id,
+            category: Cow::Owned(d.category),
+            status: Cow::Owned(d.status),
+            year: d.year,
+            code: Cow::Owned(d.code),
+            title: Cow::Owned(d.title),
+            body: Cow::Owned(d.body),
+            key: Cow::Owned(d.key),
+            extra: Cow::Owned(d.extra),
+        }
+    }
+
     fn into_owned(self) -> DocInput {
         DocInput {
             id: self.id,
@@ -1347,37 +1362,103 @@ fn est_doc_raw_bytes(d: &DocInput) -> usize {
         + 64
 }
 
-fn decode_live_block_batch(
-    pool: &rayon::ThreadPool,
-    seg: &MmapSegment,
-    dead: Option<&SegmentTombstones>,
-    start_blk: usize,
-    end_blk: usize,
-) -> io::Result<Vec<DocInput>> {
-    let block_size = seg.docstore_block_size();
-    let batch_results: Vec<io::Result<Vec<DocInput>>> = pool.install(|| {
-        (start_blk..end_blk)
-            .into_par_iter()
-            .map(|blk_idx| {
-                let base = (blk_idx * block_size) as u32;
-                let live = |slot| dead.is_none_or(|ts| !ts.contains(base + slot as u32));
-                seg.decode_stored_block(blk_idx, live).ok_or_else(|| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        format!("corrupt docstore block {blk_idx} during compaction"),
-                    )
-                })
-            })
-            .collect()
-    });
-    let mut out = Vec::with_capacity((end_blk - start_blk) * block_size);
-    for res in batch_results {
-        out.extend(res?);
-    }
-    Ok(out)
+/// What a merge needs to know of a document to put it in its place.
+#[derive(Clone, Copy)]
+struct MergeKey {
+    tenant_id: u32,
+    status_key: u64,
+    year_rev: u32,
+    ext_id: u64,
+    raw_bytes: u32,
+    /// Where it is: the source and its place there.
+    source: u32,
+    doc: u32,
 }
 
-/// Streaming wave-bounded compaction: decodes docstore blocks in parallel batches and flushes each
+/// The live documents of some blocks, in their order.
+fn read_merge_keys(
+    pool: &rayon::ThreadPool,
+    sources: &[Arc<MmapSegment>],
+    source: usize,
+    dead: Option<&SegmentTombstones>,
+    blocks: Range<usize>,
+) -> io::Result<Vec<MergeKey>> {
+    let seg = &sources[source];
+    let of_block = |block: usize| {
+        let base = (block * seg.docstore_block_size()) as u32;
+        let is_live = |slot: usize| dead.is_none_or(|ts| !ts.contains(base + slot as u32));
+        let docs = seg.decode_stored_block(block, is_live).ok_or_else(|| corrupt_block(block))?;
+        let places: Vec<_> = (0..seg.docstore_block_size()).filter(|&slot| is_live(slot)).collect();
+        if docs.len() > places.len() {
+            return Err(corrupt_block(block));
+        }
+        let key = |(d, slot): (DocInput, usize)| MergeKey {
+            tenant_id: d.tenant_id,
+            status_key: pack_status_key(&d.status),
+            year_rev: u32::MAX - d.year,
+            ext_id: d.id,
+            raw_bytes: est_doc_raw_bytes(&d) as u32,
+            source: source as u32,
+            doc: base + slot as u32,
+        };
+        io::Result::Ok(docs.into_iter().zip(places).map(key).collect::<Vec<_>>())
+    };
+    let found: Vec<_> = pool.install(|| blocks.into_par_iter().map(of_block).collect());
+    let mut keys = Vec::new();
+    for of_block in found {
+        keys.extend(of_block?);
+    }
+    Ok(keys)
+}
+
+fn corrupt_block(block: usize) -> io::Error {
+    let why = format!("corrupt docstore block {block} during compaction");
+    io::Error::new(io::ErrorKind::InvalidData, why)
+}
+
+/// Reads documents in the order of `keys`. Those of one source are in the order they have there, so
+/// one unpacked block of each is enough. Of a block, it keeps the live documents between the first
+/// and the last one that `keys` has of the source, so no other part of the merge holds them too.
+fn read_for_merge<'a>(
+    sources: &'a [Arc<MmapSegment>],
+    dead: &'a [SegmentTombstones],
+    keys: &'a [MergeKey],
+) -> impl Iterator<Item = io::Result<DocInputBorrowed<'static>>> + 'a {
+    let mut wanted = vec![(u32::MAX, 0); sources.len()];
+    for key in keys {
+        let (first, last) = &mut wanted[key.source as usize];
+        *first = key.doc.min(*first);
+        *last = key.doc.max(*last);
+    }
+    let mut open: Vec<(usize, Vec<(u32, DocInput)>)> =
+        vec![(usize::MAX, Vec::new()); sources.len()];
+    keys.iter().map(move |key| {
+        let source = key.source as usize;
+        let size = sources[source].docstore_block_size();
+        let block = key.doc as usize / size;
+        let (is_open, docs) = &mut open[source];
+        if *is_open != block {
+            let (first, last) = wanted[source];
+            let base = (block * size) as u32;
+            let is_wanted = |slot: usize| {
+                let doc = base + slot as u32;
+                (first..=last).contains(&doc) && dead.get(source).is_none_or(|d| !d.contains(doc))
+            };
+            // Freed before the next ones are unpacked.
+            *docs = Vec::new();
+            let found = sources[source].decode_stored_block(block, is_wanted);
+            let places = (0..size).filter(|&slot| is_wanted(slot)).map(|slot| base + slot as u32);
+            *docs = places.zip(found.ok_or_else(|| corrupt_block(block))?).collect();
+            *is_open = block;
+        }
+        let at = docs.iter().position(|(doc, _)| *doc == key.doc);
+        let (_, doc) = docs.swap_remove(at.ok_or_else(|| corrupt_block(block))?);
+        Ok(DocInputBorrowed::from_owned(doc))
+    })
+}
+
+/// Streaming wave-bounded compaction: reads the order of the documents from docstore blocks in
+/// parallel batches, and each document again when it is written. Writes each
 /// compacted segment once a wave reaches `COMPACT_WAVE_MAX_DOCS` (~400K docs) or `WAVE_TARGET_BYTES`
 /// (256 MiB raw). Keeps peak compaction RAM bounded at O(1 wave) even at 10M+ docs, while
 /// compacting <= 400K-doc indexes into a single optimal segment. Returns the new segments' names,
@@ -1421,11 +1502,11 @@ pub fn compact_segments_into_waves(
         .build()
         .map_err(io::Error::other)?;
 
-    let mut wave: Vec<DocInput> = Vec::with_capacity(est_total.min(COMPACT_WAVE_MAX_DOCS));
+    let mut wave: Vec<MergeKey> = Vec::with_capacity(est_total.min(COMPACT_WAVE_MAX_DOCS));
     let mut wave_bytes = 0usize;
     let mut emitted: Vec<String> = Vec::new();
 
-    let flush_wave = |wave: &mut Vec<DocInput>,
+    let flush_wave = |wave: &mut Vec<MergeKey>,
                       wave_bytes: &mut usize,
                       emitted: &mut Vec<String>|
      -> io::Result<()> {
@@ -1436,15 +1517,36 @@ pub fn compact_segments_into_waves(
         let seg_dir = root_dir.join(&seg_name);
         // Listed first, so a build that fails is cleaned up too.
         emitted.push(seg_name);
-        build_segment_from_docs_with_fallback_dict(
-            wave,
+        fs::create_dir_all(&seg_dir)?;
+        // Of several versions of a document, the last one stays.
+        let mut seen = rustc_hash::FxHashSet::with_capacity_and_hasher(wave.len(), FxBuildHasher);
+        let mut keys: Vec<MergeKey> =
+            wave.iter().rev().filter(|k| seen.insert(k.ext_id)).copied().collect();
+        drop(seen);
+        let threads = (wave.len() / 512).clamp(1, num_threads.max(1));
+        let is_large = wave.len() >= 10_000;
+        *wave = Vec::new();
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .build()
+            .map_err(io::Error::other)?;
+        pool.install(|| {
+            keys.par_sort_unstable_by_key(|k| (k.tenant_id, k.status_key, k.year_rev, k.ext_id));
+        });
+        build_ordered(
+            keys.len(),
+            keys.iter().map(|k| u64::from(k.raw_bytes)).sum(),
+            |places| read_for_merge(segments, tombstones, &keys[places]),
             &seg_dir,
             schema,
-            num_threads,
+            &pool,
+            threads,
             fallback_dict_path,
         )?;
-        wave.clear();
-        wave.shrink_to(0);
+        drop(pool);
+        if is_large {
+            trim_allocator();
+        }
         *wave_bytes = 0;
         Ok(())
     };
@@ -1462,10 +1564,9 @@ pub fn compact_segments_into_waves(
                     ));
                 }
                 let end_b = (b + DECODE_BATCH_BLOCKS).min(total_blks);
-                let live_batch = decode_live_block_batch(&decode_pool, seg, dead, b, end_b)?;
-                for d in live_batch {
-                    wave_bytes += est_doc_raw_bytes(&d);
-                    wave.push(d);
+                for key in read_merge_keys(&decode_pool, segments, seg_idx, dead, b..end_b)? {
+                    wave_bytes += key.raw_bytes as usize;
+                    wave.push(key);
                     if wave.len() >= COMPACT_WAVE_MAX_DOCS || wave_bytes >= WAVE_TARGET_BYTES {
                         flush_wave(&mut wave, &mut wave_bytes, &mut emitted)?;
                     }
