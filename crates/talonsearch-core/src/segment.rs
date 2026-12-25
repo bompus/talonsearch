@@ -16,7 +16,7 @@ use rayon::prelude::*;
 use roaring::RoaringBitmap;
 use rustc_hash::{FxBuildHasher, FxHashMap};
 use serde::{Deserialize, Serialize};
-use std::borrow::Cow;
+use std::borrow::{Borrow, Cow};
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::fmt;
@@ -1226,8 +1226,8 @@ pub fn build_segment_from_docs(
 
 /// Parallel segment builder that optionally inherits an existing segment's `docstore.dict` via
 /// zero-copy hard link when `docs` has fewer than 8 blocks (`< 128` docs) to train its own dict.
-pub fn build_segment_from_docs_with_fallback_dict(
-    docs: &[DocInput],
+pub fn build_segment_from_docs_with_fallback_dict<D: Borrow<DocInput> + Sync>(
+    docs: &[D],
     index_dir: &Path,
     schema: &IndexSchema,
     num_threads: usize,
@@ -1243,7 +1243,7 @@ pub fn build_segment_from_docs_with_fallback_dict(
 
     let mut seen_ids = rustc_hash::FxHashSet::with_capacity_and_hasher(docs.len(), FxBuildHasher);
     let mut order: Vec<(u32, u64, u32, u64, usize)> = Vec::with_capacity(docs.len());
-    for (idx, d) in docs.iter().enumerate().rev() {
+    for (idx, d) in docs.iter().map(Borrow::borrow).enumerate().rev() {
         if seen_ids.insert(d.id) {
             order.push((d.tenant_id, pack_status_key(&d.status), u32::MAX - d.year, d.id, idx));
         }
@@ -1287,7 +1287,9 @@ pub fn build_segment_from_docs_with_fallback_dict(
             .map(|&(s, e)| {
                 process_chunk_docs(
                     e - s,
-                    indices[s..e].iter().map(|&idx| Ok(DocInputBorrowed::from_doc(&docs[idx]))),
+                    indices[s..e]
+                        .iter()
+                        .map(|&idx| Ok(DocInputBorrowed::from_doc(docs[idx].borrow()))),
                     schema,
                     docstore_cdict.as_ref(),
                 )
@@ -1299,7 +1301,7 @@ pub fn build_segment_from_docs_with_fallback_dict(
         chunks.push(res?);
     }
     let meta = finalize_chunks_to_segment(
-        indices.iter().map(|&i| est_doc_raw_bytes(&docs[i]) as u64).sum(),
+        indices.iter().map(|&i| est_doc_raw_bytes(docs[i].borrow()) as u64).sum(),
         &pool,
         threads,
         chunks,
@@ -2346,8 +2348,8 @@ where
 }
 
 /// Trains a 32 KiB docstore Zstd dictionary from up to 96 strided blocks of in-memory docs.
-fn train_docstore_dict_from_docs(
-    docs: &[DocInput],
+fn train_docstore_dict_from_docs<D: Borrow<DocInput>>(
+    docs: &[D],
     sorted_indices: &[usize],
     block_size: usize,
 ) -> Vec<u8> {
@@ -2365,7 +2367,7 @@ fn train_docstore_dict_from_docs(
         let base = s * step * block_size;
         batch.clear();
         for &idx in &sorted_indices[base..base + block_size] {
-            batch.push(DocInputBorrowed::from_doc(&docs[idx]));
+            batch.push(DocInputBorrowed::from_doc(docs[idx].borrow()));
         }
         pack_doc_block_borrowed(&batch, &mut raw_buf);
         samples.push(raw_buf.clone());

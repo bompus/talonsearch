@@ -19,6 +19,7 @@ use crate::{
 };
 use parking_lot::{Condvar, Mutex};
 use roaring::RoaringBitmap;
+use std::borrow::Borrow;
 use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom};
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -363,10 +364,10 @@ impl EngineCore {
         self.publish_flushed_locked(&cur, built, tail).map(|_| ())
     }
 
-    fn build_flushed(
+    fn build_flushed<D: Borrow<DocInput> + Sync>(
         &self,
         start: &EngineSnapshot,
-        docs: &[DocInput],
+        docs: &[D],
         threads: usize,
     ) -> io::Result<Built> {
         if docs.is_empty() {
@@ -376,10 +377,10 @@ impl EngineCore {
     }
 
     /// Builds one segment from `docs`, which nothing refers to yet.
-    pub(crate) fn build_segment(
+    pub(crate) fn build_segment<D: Borrow<DocInput> + Sync>(
         &self,
         cur: &EngineSnapshot,
-        docs: &[DocInput],
+        docs: &[D],
         threads: usize,
     ) -> io::Result<Built> {
         let name = reserve_segment(&self.root_dir, &self.maintenance.next_seg_id)?;

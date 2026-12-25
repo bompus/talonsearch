@@ -16,6 +16,7 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::ops::Range;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::Arc;
 
 /// Length, checksum and tag before each payload.
 const WAL_FRAME_HEAD: usize = 9;
@@ -70,7 +71,8 @@ pub struct L0Posting {
 
 #[derive(Debug)]
 pub struct L0Doc {
-    pub doc: DocInput,
+    /// Shared with a flush, which reads it while searches go on.
+    pub doc: Arc<DocInput>,
     pub live: bool,
 }
 
@@ -535,12 +537,12 @@ impl L0Memtable {
         let guard = self.inner.read();
         let &idx = guard.id_to_local.get(&doc_id)?;
         let entry = &guard.docs[idx as usize];
-        entry.live.then(|| entry.doc.clone())
+        entry.live.then(|| DocInput::clone(&entry.doc))
     }
 
     /// The document in a slot, which never changes once written.
     pub fn doc_at(&self, slot: u32) -> Option<DocInput> {
-        self.inner.read().docs.get(slot as usize).map(|d| d.doc.clone())
+        self.inner.read().docs.get(slot as usize).map(|d| DocInput::clone(&d.doc))
     }
 
     /// Where the document in a slot goes among those with equal scores.
@@ -560,9 +562,9 @@ impl L0Memtable {
         allowed.map(|d| d.doc.id).collect()
     }
 
-    pub fn snapshot_live_docs(&self) -> Vec<DocInput> {
+    pub fn snapshot_live_docs(&self) -> Vec<Arc<DocInput>> {
         let guard = self.inner.read();
-        guard.docs.iter().filter(|d| d.live).map(|d| d.doc.clone()).collect()
+        guard.docs.iter().filter(|d| d.live).map(|d| Arc::clone(&d.doc)).collect()
     }
 
     pub fn matches_filter(entry: &L0Doc, filter: &FilterSpec) -> bool {
@@ -1040,7 +1042,7 @@ fn best_hits(mut hits: Vec<(L0Hit, CanonicalKey)>, limit: usize) -> Vec<L0Hit> {
 /// A document ready to go into `L0Inner`. Its words and stems are ranges of one string, because most
 /// of them are in the index already and need no copy.
 struct PreparedL0Doc {
-    doc: DocInput,
+    doc: Arc<DocInput>,
     text: String,
     /// Each different word, its stem, and whether it is in the title or code.
     surfaces: Vec<PreparedWord>,
@@ -1143,7 +1145,7 @@ fn prepare_l0_doc(
             (stem, packed_tf, positions)
         })
         .collect();
-    PreparedL0Doc { doc, text, surfaces, postings }
+    PreparedL0Doc { doc: Arc::new(doc), text, surfaces, postings }
 }
 
 /// Inserts a prepared doc under `L0Inner` lock; returns `true` iff live doc count increased by 1.
