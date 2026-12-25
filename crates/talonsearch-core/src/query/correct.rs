@@ -2,13 +2,15 @@
 //! away. The other words of the search say which: the one that shares more documents with them than
 //! chance would give.
 
-use super::execute_search_multi_inner;
 use super::expand::prefix_within_osa;
+use super::filter::{build_excluded_bitmap, resolve_filter_cached};
+use super::{execute_search_multi_inner, PARALLEL_SEG_THRESHOLD};
 use crate::analyzer::{damerau_levenshtein_bounded, lowercase, Analyzer};
 use crate::doc::{Correction, FieldMask, FilterSpec, QueryKind, SearchRequest};
 use crate::memtable::L0Memtable;
 use crate::schema::IndexSchema;
-use crate::segment::{MmapSegment, SegmentTombstones};
+use crate::segment::{CachedFilter, MmapSegment, SegmentTombstones};
+use rayon::prelude::*;
 use rustc_hash::FxHashSet;
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -34,7 +36,8 @@ fn can_be_typo(word: &str) -> bool {
 }
 
 /// The corrections for the words of a plain search. All counts are those of searches with the filter
-/// of `req`, so only documents that the search may see decide, and each word is one that they have.
+/// and the excluded words of `req`, so only documents that the search may find decide, and each word
+/// is one that they have.
 pub(super) fn corrections(
     segments: &[Arc<MmapSegment>],
     tombstones: &[SegmentTombstones],
@@ -47,8 +50,8 @@ pub(super) fn corrections(
     };
     let analyzer = Analyzer::new(schema.stemmer);
     // The stems that no word is taken for, because the search has or excludes them.
-    let mut taken: FxHashSet<String> =
-        req.exclude_terms.iter().map(|t| analyzer.stem_owned(t)).collect();
+    let excluded: Vec<String> = req.exclude_terms.iter().map(|t| analyzer.stem_owned(t)).collect();
+    let mut taken: FxHashSet<String> = excluded.iter().cloned().collect();
     // The rarest words that some document has, and the words to correct.
     let (mut others, mut unknown): (Vec<(u32, String)>, Vec<String>) = (Vec::new(), Vec::new());
     for word in terms.iter().map(|t| lowercase(t)) {
@@ -73,6 +76,11 @@ pub(super) fn corrections(
         return Vec::new();
     }
 
+    // Found once here, not again for each count.
+    let l0_excluded = l0.slots_with_any(&excluded);
+    let without_excluded = without(segments, tombstones, &req.filter, &excluded);
+    let tombstones = without_excluded.as_deref().unwrap_or(tombstones);
+
     // One count is for all documents, and one for each of the others.
     let mut counts_left = MAX_COUNTS - 1 - others.len();
     let documents_with = |words: &[&String]| {
@@ -93,7 +101,9 @@ pub(super) fn corrections(
             limit: 1,
             ..SearchRequest::default()
         };
-        execute_search_multi_inner(segments, tombstones, l0, schema, &all, false, false).total_hits
+        let excluded = Some(&l0_excluded);
+        execute_search_multi_inner(segments, tombstones, l0, excluded, schema, &all, false, false)
+            .total_hits
     };
     let documents = documents_with(&[]) as f64;
     let others: Vec<(u64, &String)> =
@@ -136,11 +146,41 @@ pub(super) fn corrections(
     let mut corrected: Vec<Correction> = unknown.into_iter().filter_map(&mut correct).collect();
     if !req.filter.is_empty() {
         corrected.retain_mut(|c| {
-            let seen = as_documents_write_it(segments, tombstones, l0, schema, &req.filter, c);
+            let filter = &req.filter;
+            let seen =
+                as_documents_write_it(segments, tombstones, l0, &l0_excluded, schema, filter, c);
             seen.map(|w| c.taken_for = w).is_some()
         });
     }
     corrected
+}
+
+/// The tombstones with the documents that have any of the `excluded` stems added, of those that
+/// `filter` lets through. `None` when there is nothing to add.
+fn without(
+    segments: &[Arc<MmapSegment>],
+    tombstones: &[SegmentTombstones],
+    filter: &FilterSpec,
+    excluded: &[String],
+) -> Option<Vec<SegmentTombstones>> {
+    if excluded.is_empty() {
+        return None;
+    }
+    let one = |(seg, deleted): (&Arc<MmapSegment>, &SegmentTombstones)| {
+        let allowed = resolve_filter_cached(seg, filter);
+        let (bitmap, range) = match &allowed {
+            Some(CachedFilter::Empty) => return deleted.clone(),
+            Some(CachedFilter::Bitmap(bm)) => (Some(bm.as_ref()), None),
+            Some(CachedFilter::Range(lo, hi)) => (None, Some((*lo, *hi))),
+            Some(CachedFilter::Exclude(_)) | None => (None, None),
+        };
+        deleted.with_union_bitmap(&build_excluded_bitmap(seg, excluded, bitmap, range))
+    };
+    Some(if segments.len() >= PARALLEL_SEG_THRESHOLD {
+        segments.par_iter().zip(tombstones).map(one).collect()
+    } else {
+        segments.iter().zip(tombstones).map(one).collect()
+    })
 }
 
 /// The form of the word `c` was taken for that is in a document that `filter` lets through, the
@@ -150,6 +190,7 @@ fn as_documents_write_it(
     segments: &[Arc<MmapSegment>],
     tombstones: &[SegmentTombstones],
     l0: &L0Memtable,
+    l0_excluded: &FxHashSet<u32>,
     schema: &IndexSchema,
     filter: &FilterSpec,
     c: &Correction,
@@ -175,8 +216,10 @@ fn as_documents_write_it(
     let mut best: Option<(u8, String)> = None;
     for (offset, limit) in DOCUMENTS_READ {
         (req.offset, req.limit) = (offset, limit);
+        let not = Some(l0_excluded);
         let found =
-            execute_search_multi_inner(segments, tombstones, l0, &schema, &req, false, false).hits;
+            execute_search_multi_inner(segments, tombstones, l0, not, &schema, &req, false, false)
+                .hits;
         for doc in found.into_iter().filter_map(|h| h.doc) {
             for text in [&doc.title, &doc.code, &doc.body] {
                 Analyzer::tokenize_raw_lower(text, |w, _| {

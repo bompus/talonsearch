@@ -8,6 +8,7 @@ use parking_lot::{Mutex, RwLock, RwLockReadGuard};
 use rayon::prelude::*;
 use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet, FxHasher};
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::fmt;
 use std::fs::{File, OpenOptions};
 use std::hash::Hasher;
@@ -88,6 +89,25 @@ impl L0Inner {
         }
         plist.iter().filter(|p| self.docs[p.local_idx as usize].live).count() as u32
     }
+
+    fn excluded<'a>(&self, exclude: L0Exclude<'a>) -> Cow<'a, FxHashSet<u32>> {
+        match exclude {
+            L0Exclude::Slots(slots) => Cow::Borrowed(slots),
+            L0Exclude::Stems(stems) => {
+                let lists = stems.iter().filter_map(|st| self.postings.get(st));
+                Cow::Owned(lists.flatten().map(|p| p.local_idx).collect())
+            }
+        }
+    }
+}
+
+/// Which documents in memory a search leaves out.
+#[derive(Debug, Clone, Copy)]
+pub enum L0Exclude<'a> {
+    /// Those with any of these stems.
+    Stems(&'a [String]),
+    /// Those in these slots, found before with `slots_with_any`, for many searches in a row.
+    Slots(&'a FxHashSet<u32>),
 }
 
 /// Append side of the write-ahead log.
@@ -491,16 +511,9 @@ impl L0Memtable {
         entry.live && filter.matches_doc(&entry.doc)
     }
 
-    fn build_excluded_locals(guard: &L0Inner, exclude_stems: &[String]) -> FxHashSet<u32> {
-        let mut excluded = FxHashSet::default();
-        for st in exclude_stems {
-            if let Some(plist) = guard.postings.get(st) {
-                for p in plist {
-                    excluded.insert(p.local_idx);
-                }
-            }
-        }
-        excluded
+    /// The slots of the documents that have any of `stems`.
+    pub(crate) fn slots_with_any(&self, stems: &[String]) -> FxHashSet<u32> {
+        self.inner.read().excluded(L0Exclude::Stems(stems)).into_owned()
     }
 
     #[expect(
@@ -514,7 +527,7 @@ impl L0Memtable {
         require_all: bool,
         field_mask: FieldMask,
         filter: &FilterSpec,
-        exclude_stems: &[String],
+        exclude: L0Exclude<'_>,
         field_weights: Option<FieldWeights>,
         enable_proximity_boost: bool,
         total_corpus_docs: u32,
@@ -525,11 +538,7 @@ impl L0Memtable {
             return (Vec::new(), 0);
         }
         let guard = self.inner.read();
-        let excluded = if exclude_stems.is_empty() {
-            FxHashSet::default()
-        } else {
-            Self::build_excluded_locals(&guard, exclude_stems)
-        };
+        let excluded = guard.excluded(exclude);
         let do_prox = enable_proximity_boost && (2..=16).contains(&stems.len());
         let mut idf_sum = 0.0f32;
         let mut doc_scores: FxHashMap<u32, (f32, usize)> = FxHashMap::default();
@@ -627,7 +636,7 @@ impl L0Memtable {
         term_idfs: Option<&[f32]>,
         field_mask: FieldMask,
         filter: &FilterSpec,
-        exclude_stems: &[String],
+        exclude: L0Exclude<'_>,
         field_weights: Option<FieldWeights>,
         total_corpus_docs: u32,
         limit: usize,
@@ -637,11 +646,7 @@ impl L0Memtable {
             return (Vec::new(), 0);
         }
         let guard = self.inner.read();
-        let excluded = if exclude_stems.is_empty() {
-            FxHashSet::default()
-        } else {
-            Self::build_excluded_locals(&guard, exclude_stems)
-        };
+        let excluded = guard.excluded(exclude);
         let fw_sanitized = field_weights.map(FieldWeights::sanitized);
         let mut group_scores: Vec<FxHashMap<u32, f32>> = Vec::with_capacity(groups.len());
 
@@ -728,7 +733,7 @@ impl L0Memtable {
         field_weights: Option<FieldWeights>,
         term_idfs: Option<&[f32]>,
         filter: &FilterSpec,
-        exclude_stems: &[String],
+        exclude: L0Exclude<'_>,
         total_corpus_docs: u32,
         limit: usize,
         mut facets_out: Option<&mut FacetCounts>,
@@ -745,11 +750,7 @@ impl L0Memtable {
             None => bm25f_score_from_qtf(idf, p.packed_tf),
         };
         let guard = self.inner.read();
-        let excluded = if exclude_stems.is_empty() {
-            FxHashSet::default()
-        } else {
-            Self::build_excluded_locals(&guard, exclude_stems)
-        };
+        let excluded = guard.excluded(exclude);
         let mut lists: Vec<&[L0Posting]> = Vec::with_capacity(stems.len());
         let mut idfs: Vec<f32> = Vec::with_capacity(stems.len());
         let n_docs = total_corpus_docs.max(1);
@@ -829,7 +830,7 @@ impl L0Memtable {
     pub fn search_match_all(
         &self,
         filter: &FilterSpec,
-        exclude_stems: &[String],
+        exclude: L0Exclude<'_>,
         sort_by: SortBy,
         limit: usize,
         mut facets_out: Option<&mut FacetCounts>,
@@ -838,11 +839,7 @@ impl L0Memtable {
             return (Vec::new(), 0);
         }
         let guard = self.inner.read();
-        let excluded = if exclude_stems.is_empty() {
-            FxHashSet::default()
-        } else {
-            Self::build_excluded_locals(&guard, exclude_stems)
-        };
+        let excluded = guard.excluded(exclude);
         let mut total = 0u64;
         let mut out = Vec::new();
         for (idx, entry) in guard.docs.iter().enumerate() {

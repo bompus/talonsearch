@@ -32,7 +32,7 @@ use crate::doc::{
     DocInput, FacetCounts, FieldMask, FieldWeights, FilterSpec, QueryKind, ScoreExplain, SearchHit,
     SearchRequest, SearchResponse, SortBy, TermExplain, MAX_SEARCH_LIMIT,
 };
-use crate::memtable::{bm25f_weighted_score, CanonicalKey, L0Hit, L0Memtable};
+use crate::memtable::{bm25f_weighted_score, CanonicalKey, L0Exclude, L0Hit, L0Memtable};
 use crate::schema::IndexSchema;
 use crate::segment::{CachedFilter, MmapSegment, SegmentTombstones};
 use bitpacking::{BitPacker, BitPacker4x};
@@ -310,7 +310,7 @@ fn execute_corrected(
     unclamped: bool,
 ) -> SearchResponse {
     let search = |req: &SearchRequest| {
-        execute_search_multi_inner(segments, tombstones, l0, schema, req, keys, unclamped)
+        execute_search_multi_inner(segments, tombstones, l0, None, schema, req, keys, unclamped)
     };
     if !req.correct_typos && !req.suggest_spelling {
         return search(req);
@@ -352,10 +352,14 @@ pub fn execute_search_multi_unclamped(
     execute_corrected(segments, tombstones, l0, schema, req, keys, true)
 }
 
+/// `l0_excluded` names the documents in memory that the search leaves out, in place of those with
+/// the excluded words of `req`.
+#[expect(clippy::too_many_arguments, reason = "the index, the request and how to answer it")]
 fn execute_search_multi_inner(
     segments: &[Arc<MmapSegment>],
     tombstones: &[SegmentTombstones],
     l0: &L0Memtable,
+    l0_excluded: Option<&FxHashSet<u32>>,
     schema: &IndexSchema,
     req: &SearchRequest,
     keys: bool,
@@ -420,6 +424,7 @@ fn execute_search_multi_inner(
     } else {
         req.exclude_terms.iter().map(|t| analyzer.stem_owned(t)).collect()
     };
+    let l0_exclude = l0_excluded.map_or(L0Exclude::Stems(&exclude_stems), L0Exclude::Slots);
     let room = fetch_limit.min(MAX_SEARCH_LIMIT) * segments.len().min(4);
     let mut all_hits: Vec<InternalHit> = Vec::with_capacity(room);
     let mut total_hits = 0u64;
@@ -480,11 +485,15 @@ fn execute_search_multi_inner(
             // For unfiltered single-term queries (`Q1`/`Q2`), segment 0 saturates `seed_kth_score`
             // on the first pass so remaining segments skip in O(1) (~10 ns each) serially without
             // paying Rayon wakeup latency.
-            let prefer_parallel = !single_unfiltered_all
+            // Not when most matches must be read to leave out deleted or excluded documents.
+            let left_out: u64 = tombstones.iter().map(SegmentTombstones::len).sum();
+            let must_read = req.need_exact_total && left_out * 8 >= total_df && left_out > 0;
+            let prefer_parallel = (!single_unfiltered_all || must_read)
                 && non_trivial_work
                 && (segments.len() >= 8
                     || (segments.len() >= PARALLEL_SEG_THRESHOLD
                         && (req.need_facets
+                            || must_read
                             || (req.need_exact_total
                                 && (flat_stems.len() >= 2 || !req.filter.is_empty()))
                             || (*require_all && flat_stems.len() >= 2)
@@ -613,7 +622,7 @@ fn execute_search_multi_inner(
                         Some(&global_idfs),
                         *field_mask,
                         &req.filter,
-                        &exclude_stems,
+                        l0_exclude,
                         req.field_weights,
                         total_corpus_docs,
                         l0_lim,
@@ -626,7 +635,7 @@ fn execute_search_multi_inner(
                         *require_all && !has_syn,
                         *field_mask,
                         &req.filter,
-                        &exclude_stems,
+                        l0_exclude,
                         req.field_weights,
                         req.enable_proximity_boost && !has_syn,
                         total_corpus_docs,
@@ -709,7 +718,7 @@ fn execute_search_multi_inner(
                         req.field_weights,
                         global_idfs.as_deref(),
                         &req.filter,
-                        &exclude_stems,
+                        l0_exclude,
                         total_corpus_docs,
                         l0_lim,
                         l0_fc.as_mut(),
@@ -882,7 +891,7 @@ fn execute_search_multi_inner(
                 let mut l0_fc = req.need_facets.then(FacetCounts::default);
                 let (l0_hits, l0_total) = l0.search_match_all(
                     &req.filter,
-                    &exclude_stems,
+                    l0_exclude,
                     req.sort_by,
                     fetch_limit,
                     l0_fc.as_mut(),
@@ -1605,7 +1614,7 @@ fn execute_expanded_multi(
             false,
             field_mask,
             filter,
-            exclude_stems,
+            L0Exclude::Stems(exclude_stems),
             field_weights,
             false,
             total_corpus_docs,
@@ -1719,7 +1728,7 @@ fn execute_infix_and_multi(
             Some(&memory_idfs),
             field_mask,
             filter,
-            exclude_stems,
+            L0Exclude::Stems(exclude_stems),
             field_weights,
             total_corpus_docs,
             l0_lim,

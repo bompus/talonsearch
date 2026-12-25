@@ -468,6 +468,33 @@ fn taken_for(eng: &TalonEngine, query: &str, tenant_id: Option<u32>) -> Vec<Stri
     eng.search(&req).corrected.into_iter().map(|c| c.taken_for).collect()
 }
 
+/// Most documents with `castle` are ones that the search does not want.
+#[test]
+fn excluded_words_count_when_a_word_is_corrected() {
+    let dir = TempDir::new("excluded");
+    let engine = TalonEngine::create_empty(&dir.0, IndexSchema::default()).unwrap();
+    let doc = |id: u64| {
+        let title = if id <= 90 { "horse castle storm" } else { "horse cattle" };
+        DocInput { id, title: title.into(), tenant_id: 1 + (id % 2) as u32, ..DocInput::default() }
+    };
+    engine.upsert_batch_live((1..=100).map(doc).collect()).unwrap();
+    for flush in [false, true] {
+        if flush {
+            engine.flush_l0(1).unwrap();
+        }
+        for (query, want) in [
+            ("caxtle", "castle"),
+            ("caxtle -storm", "cattle"),
+            ("horse caxtle -storm", "cattle"),
+            ("horse caxtle -one -two -storm", "cattle"),
+        ] {
+            for tenant in [None, Some(1), Some(2)] {
+                assert_eq!(taken_for(&engine, query, tenant), [want], "{query}, {tenant:?}");
+            }
+        }
+    }
+}
+
 #[test]
 fn the_other_words_choose_among_the_words_near_a_misspelled_one() {
     const NONE: [&str; 0] = [];
