@@ -424,6 +424,46 @@ talonsearchd \
 - **Snippets, hydration, and explanations:** multi-term cluster snippets (`highlight_body: true`), one-round-trip `include_docs: true`, pagination (`offset`, `need_exact_total`), and `explain: true` score breakdowns.
 - **Live durability:** single-writer `writer.lock`, WAL updates, flushes and merges in the background, and zero-IPC shared-memory live reads.
 
+### Finding related documents
+
+For a "related articles" list, search for the words that a document uses most, without the common words of its language:
+
+```ts
+const COMMON = new Set(
+  "a about after all also an and any are as at be because been before but by can could did do does for from had has have he her here him his how if in into is it its just like many may me more most my new no not now of on one only or other our out over said she should so some such than that the their them then there these they this those through to under up use used using very was we were what when where which who why will with would you your".split(
+    " ",
+  ),
+);
+
+function related(id: number, filter: { tenant_id?: number } = {}) {
+  const doc = index.getDoc(id);
+  if (!doc || (filter.tenant_id !== undefined && doc.tenant_id !== filter.tenant_id)) {
+    return [];
+  }
+  const counts = new Map<string, number>();
+  // The words of the title count three times.
+  const text = `${`${doc.title ?? ""} `.repeat(3)}${doc.body ?? ""}`.toLowerCase();
+  for (const word of text.split(/[^\p{L}\p{N}]+/u)) {
+    if (word.length > 2 && !COMMON.has(word)) {
+      counts.set(word, (counts.get(word) ?? 0) + 1);
+    }
+  }
+  const terms = [...counts].sort((a, b) => b[1] - a[1]).slice(0, 25);
+  if (terms.length === 0) {
+    return [];
+  }
+  const { hits } = index.searchStructured({
+    query: { kind: "terms", terms: terms.map(([word]) => word), require_all: false },
+    filter,
+    limit: 6,
+  });
+  // The document itself is usually the first.
+  return hits.filter((hit) => hit.id !== id).slice(0, 5);
+}
+```
+
+If customers share the index, always pass the `tenant_id`, as in every search. The function also returns nothing for a document of another customer.
+
 ## Finding slow searches
 
 1. `GET /slow` lists the last 128 searches that took 100 ms or longer, newest first: when, which index, how long, the kind of query, how many words, which filters and options. Change the limit with `--slow-ms` (`TALONSEARCH_SLOW_MS`) of `talonsearchd`, or turn it off with `--slow-ms none`. `talonsearch serve` reads `slow_ms` (a number, or `"none"`) and `slow_words` (`true` or `false`) from `talonsearch.json` instead.
