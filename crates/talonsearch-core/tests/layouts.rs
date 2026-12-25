@@ -6,8 +6,9 @@ use std::path::PathBuf;
 use talonsearch_core::analyzer::{damerau_levenshtein_bounded, Analyzer};
 use talonsearch_core::segment::pack_status_key;
 use talonsearch_core::{
-    CompleteRequest, DocInput, FieldMask, FieldWeights, FilterSpec, IndexSchema, QueryKind,
-    SearchRequest, SortBy, StemmerMode, TalonEngine,
+    CompleteRequest, DocInput, FieldMask, FieldWeights, FilterSpec, IndexSchema,
+    ParsedSearchRequest, QueryKind, SearchRequest, SearchResponse, SortBy, StemmerMode,
+    TalonEngine,
 };
 
 /// Words that share a stem, some of which do not start with it.
@@ -425,6 +426,24 @@ fn a_misspelled_word_is_taken_for_the_same_one_everywhere() {
                 assert_eq!(got.is_some(), !near.is_empty(), "{}", context());
                 assert!(got.is_none_or(|got| near.contains(got)), "{}", context());
             }
+            let asked = SearchRequest { correct_typos: false, suggest_spelling: true, ..req };
+            let literal = SearchRequest { suggest_spelling: false, ..asked.clone() };
+            let text = layouts.engines[0].1.search(&asked).did_you_mean;
+            for (place, eng) in &layouts.engines {
+                let context = format!("seed {seed}, {place}: {terms:?} {filter:?}");
+                assert_eq!(run(eng, &asked), run(eng, &literal), "{context}");
+                assert_eq!(eng.search(&asked).did_you_mean, text, "{context}");
+            }
+            assert_eq!(text.is_some(), !want.is_empty(), "{terms:?} {want:?}");
+            for (word, typed) in text.iter().flat_map(|t| t.split(' ')).zip(&terms) {
+                if word != typed {
+                    let mut seen = read.iter().filter(|d| filter.matches_doc(&d.0));
+                    assert!(
+                        seen.any(|d| d.1.iter().flatten().any(|(w, _)| w == word)),
+                        "seed {seed}: no document that {filter:?} allows has {word:?}"
+                    );
+                }
+            }
             if !want.is_empty() {
                 corrected += 1;
                 // The same as if the word had been typed.
@@ -522,6 +541,100 @@ fn the_other_words_choose_among_the_words_near_a_misspelled_one() {
         req.field_weights = Some(FieldWeights { title: 0.0, ..FieldWeights::default() });
         assert_eq!(engine.search(&req).corrected, []);
     }
+}
+
+fn suggested(eng: &TalonEngine, query: &str, tenant_id: Option<u32>) -> Option<String> {
+    let req = ParsedSearchRequest {
+        query: query.into(),
+        filter: FilterSpec { tenant_id, ..FilterSpec::default() },
+        ..ParsedSearchRequest::default()
+    };
+    let read = |req: ParsedSearchRequest| req.into_search_request(eng.mapper());
+    let typed = eng.search(&read(req.clone()));
+    let asked = eng.search(&read(ParsedSearchRequest { suggest_spelling: true, ..req }));
+    let found = |r: &SearchResponse| r.hits.iter().map(|h| h.id).collect::<Vec<_>>();
+    assert_eq!(typed.did_you_mean, None, "only when asked");
+    assert_eq!((found(&asked), asked.total_hits), (found(&typed), typed.total_hits));
+    assert_eq!(asked.corrected, []);
+    asked.did_you_mean
+}
+
+#[test]
+fn a_suggestion_is_the_search_as_typed_with_the_words_replaced() {
+    let texts = [
+        (1, "horse castle visits"),
+        (1, "travel policy"),
+        (1, "purchase of a boat"),
+        (2, "travel policies"),
+        (2, "acquisition of a harbour"),
+        (1, "recording"),
+        (1, "old recordings of a harbour"),
+    ];
+    let doc = |(id, (tenant_id, title)): (u64, (u32, &str))| DocInput {
+        id,
+        tenant_id,
+        title: title.into(),
+        ..DocInput::default()
+    };
+    let docs: Vec<DocInput> = (1..).zip(texts).map(doc).collect();
+    let dir = TempDir::new("suggest");
+    let synonyms = vec![vec!["purchase".to_owned(), "acquisition".to_owned()]];
+    let schema = IndexSchema { synonyms, ..IndexSchema::default() };
+    let engine = TalonEngine::create_empty(&dir.0, schema).unwrap();
+    for flush in [false, true] {
+        engine.upsert_batch_live(docs.clone()).unwrap();
+        if flush {
+            engine.compact(1).unwrap();
+        }
+        for (typed, want) in [
+            ("horse caxtle", "horse castle"),
+            ("  Horse,  CAXTLE-visits! ", "  Horse,  castle-visits! "),
+            ("caxtle OR caxtle | horse", "castle OR castle | horse"),
+            ("horse AND caxtle AND visitts", "horse AND castle AND visits"),
+            ("@title Caxtle -storm NOT caxtle", "@title castle -storm NOT caxtle"),
+            ("@(title, code) caxtle Énorme \"horse\"", "@(title, code) castle Énorme \"horse\""),
+        ] {
+            assert_eq!(suggested(&engine, typed, None).as_deref(), Some(want), "{typed}");
+        }
+        for right in
+            ["horse castle", "\"horse caxtle\"", "horse -caxtle", "caxtle*", "caxtle~1", "", "*"]
+        {
+            assert_eq!(suggested(&engine, right, None), None, "{right}");
+        }
+
+        // Each customer sees the word as their own documents write it, and none that is only in
+        // those of others.
+        assert_eq!(suggested(&engine, "travel polcies", Some(1)).unwrap(), "travel policy");
+        assert_eq!(suggested(&engine, "travel polcies", Some(2)).unwrap(), "travel policies");
+        // The nearest form, also when it is not in the first document.
+        assert_eq!(suggested(&engine, "recordinngs", Some(1)).unwrap(), "recordings");
+        assert_eq!(suggested(&engine, "caxtle", Some(2)), None);
+        // This customer's document is found by the other word of the group, but does not have it.
+        assert_eq!(suggested(&engine, "acquisitoin", Some(1)), None);
+        assert_eq!(suggested(&engine, "acquisitoin", Some(2)).unwrap(), "acquisition");
+
+        // A structured search has no text of its own.
+        let structured = |terms: &[&str], all, fields| {
+            let mut req = plain(terms.iter().map(|t| (*t).into()).collect(), FilterSpec::default());
+            let QueryKind::Terms { require_all, field_mask, .. } = &mut req.query else { panic!() };
+            (*require_all, *field_mask) = (all, fields);
+            (req.correct_typos, req.suggest_spelling) = (false, true);
+            engine.search(&req).did_you_mean
+        };
+        for (all, fields, want) in [
+            (false, FieldMask::All, "Horse castle"),
+            (true, FieldMask::Title, "@title Horse AND castle"),
+            (false, FieldMask::TitleAndCode, "@(title,code) Horse castle"),
+        ] {
+            assert_eq!(structured(&["Horse", "caxtle"], all, fields).unwrap(), want);
+        }
+        assert_eq!(structured(&["caxtle"], true, FieldMask::All).unwrap(), "castle");
+        // No text stands for these.
+        assert_eq!(structured(&["horse boat", "caxtle"], false, FieldMask::All), None);
+        assert_eq!(structured(&["OR", "caxtle"], false, FieldMask::All), None);
+    }
+    let both = SearchRequest { correct_typos: true, suggest_spelling: true, ..Default::default() };
+    assert!(both.check_size().unwrap_err().contains("choose one"));
 }
 
 #[test]

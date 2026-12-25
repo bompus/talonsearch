@@ -46,6 +46,8 @@ function exerciseMapped(callable $call, string $label): void
     $typo = $call('search', 'enamle mug', ['correct_typos' => true]);
     assertTrue($typo['corrected'] === [['word' => 'enamle', 'taken_for' => 'enamel']] && $typo['hits'][0]['id'] === $mug['uuid'], "{$label}: corrected search");
     assertTrue(!isset($call('search', 'enamle mug')['corrected']), "{$label}: correction only when asked");
+    assertTrue($call('search', '@name enamle mug', ['suggest_spelling' => true])['did_you_mean'] === '@name enamel mug', "{$label}: suggested spelling");
+    assertTrue(!isset($call('search', 'enamle mug')['did_you_mean']), "{$label}: suggestion only when asked");
     assertTrue($call('complete', 'Enamel mu', ['limit' => 3, 'filter' => ['account_id' => 7]]) === ['Enamel mug'], "{$label}: complete");
     assertTrue($call('complete', 'Enamel mu', ['filter' => ['account_id' => 8]]) === [] && $call('complete', 'mu', ['filter' => []]) === ['mug'], "{$label}: complete with a filter");
     assertTrue(str_contains($message(fn() => $call('complete', 'mu', ['limt' => 3])), 'complete: unknown option `limt`; did you mean `limit`?'), "{$label}: unknown option in complete");
@@ -268,6 +270,8 @@ try {
 
             $typo = $live->search('famliy', ['correct_typos' => true]);
             assertTrue($typo['corrected'][0]['taken_for'] === 'family' && $live->search('famliy')['hits'] === [], 'FFI corrected search');
+            $meant = $live->search('famliy', ['suggest_spelling' => true]);
+            assertTrue($meant['did_you_mean'] === 'family' && $meant['hits'] === [], 'FFI suggested spelling');
 
             $infix = $live->search('@(title,code) *ueen*');
             assertTrue(($infix['hits'][0]['id'] ?? 0) === 2, 'FFI infix');

@@ -76,6 +76,7 @@ const SHARED = {
   explain: true,
   profile: true,
   correct_typos: true,
+  suggest_spelling: true,
 } as const;
 const SEARCH = namesOf<SimpleSearchOptions>({ highlight_body: true, ...SHARED });
 const COMPLETE = namesOf<CompleteOptions>({ limit: true, filter: true });

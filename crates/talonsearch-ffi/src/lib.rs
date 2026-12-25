@@ -341,7 +341,7 @@ pub fn execute_ffi_command(engine: &TalonEngine, cmd: FfiCommand) -> FfiResponse
                     return FfiResponse::err_code("invalid_field_weights", msg);
                 }
             }
-            let request = req.into_search_request();
+            let request = req.into_search_request(engine.mapper());
             if let Err(msg) = request.check_size() {
                 return FfiResponse::err_code("invalid_request", msg);
             }

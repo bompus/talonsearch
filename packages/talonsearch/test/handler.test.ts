@@ -148,6 +148,23 @@ describe("talonsearch/handler (Fetch + Node adapters)", () => {
         corrected: [{ word: "famliy", taken_for: "family" }],
       });
     }
+    // The same as a suggestion, which leaves the search as it is.
+    const post = (body: object) =>
+      new Request("http://localhost/search", { method: "POST", body: JSON.stringify(body) });
+    for (const request of [
+      new Request("http://localhost/search?q=famliy&suggest_spelling=true"),
+      post({ q: "famliy", suggest_spelling: true }),
+      post({ query: terms, suggest_spelling: true }),
+    ]) {
+      expect(await (await handler(request)).json()).toEqual({
+        hits: [],
+        total_hits: 0,
+        did_you_mean: "family",
+      });
+    }
+    const both = await handler(post({ q: "famliy", suggest_spelling: true, ...typo }));
+    expect(both.status).toBe(400);
+    expect(await both.json()).toMatchObject({ error: expect.stringContaining("choose one") });
     const literal = await handler(new Request("http://localhost/search?q=famliy"));
     expect(await literal.json()).toEqual({ hits: [], total_hits: 0 });
 
@@ -172,6 +189,8 @@ describe("talonsearch/handler (Fetch + Node adapters)", () => {
     expect(await (await ask("q=paid+&complete=true")).json()).toEqual({ completions: [] });
     for (const given of [
       "q=fam&complete=true&facets=1",
+      "q=fam&complete=true&suggest_spelling=1",
+      { q: "fam", complete: true, correct_typos: true },
       { q: "fam", complete: true, offset: 1 },
       { query: terms, complete: true },
       { q: "fam", complete: "yes" },

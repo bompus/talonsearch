@@ -903,7 +903,7 @@ impl DocMapper {
         Cow::Owned(format!("@({}) {}", scopes.join(","), rest.trim_start()))
     }
 
-    /// Rewrites a JSON search request in place: `filter`, `field_weights` and any query string.
+    /// Rewrites a JSON search request in place: `filter` and `field_weights`.
     pub fn rewrite_search(&self, req: &mut Value) -> Result<(), String> {
         let Value::Object(o) = req else {
             return Ok(());
@@ -911,13 +911,6 @@ impl DocMapper {
         if let Some(f) = o.get_mut("filter") {
             let spec = self.read_filter(f.take())?;
             *f = serde_json::to_value(spec).map_err(|e| e.to_string())?;
-        }
-        for k in ["q", "query"] {
-            if let Some(Value::String(s)) = o.get_mut(k) {
-                if let Cow::Owned(new) = self.rewrite_query(s) {
-                    *s = new;
-                }
-            }
         }
         if let Some(Value::Object(w)) = o.get_mut("field_weights") {
             let mut out = Map::new();
@@ -1042,6 +1035,9 @@ impl Serialize for Mapped<SearchResponse> {
         }
         if !self.inner.corrected.is_empty() {
             m.serialize_entry("corrected", &self.inner.corrected)?;
+        }
+        if let Some(text) = &self.inner.did_you_mean {
+            m.serialize_entry("did_you_mean", text)?;
         }
         m.end()
     }

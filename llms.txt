@@ -170,12 +170,13 @@ Structured `QueryKind` (`kind` is lowercase, NOT `type`):
 - `{ "kind": "match_all" }`
 
 `FilterSpec`: `{ tenant_id?, tenant_ids?, status?, statuses?, exclude_statuses?, category?, categories?, exclude_categories?, year_min?, year_max? }` (unknown keys rejected with `400`). `tenant_id`, `tenant_ids` or your own name for it without a value (`undefined`, `null`, `NaN`, `""`) is an error; leave the key out to search every tenant. Other filters that are `undefined` are left out. In Go, a nil `TenantID` means every tenant.
-`SimpleSearchOptions`: `{ limit?, offset?, filter?, exclude_terms?, field_weights?: { title, code, body }, sort_by?: "relevance" | "year_desc" | "year_asc" | "id_asc" | "id_desc", need_exact_total?, need_facets?, enable_proximity_boost?, highlight_body?, highlight_pre?, highlight_post?, snippet_chars?, include_docs?, explain?, profile?, correct_typos? }`.
+`SimpleSearchOptions`: `{ limit?, offset?, filter?, exclude_terms?, field_weights?: { title, code, body }, sort_by?: "relevance" | "year_desc" | "year_asc" | "id_asc" | "id_desc", need_exact_total?, need_facets?, enable_proximity_boost?, highlight_body?, highlight_pre?, highlight_post?, snippet_chars?, include_docs?, explain?, profile?, correct_typos?, suggest_spelling? }`.
 - `offset` skips the first `offset` ranked hits (clamped `0..10_000`; `limit` clamped `1..1000`).
 - `include_docs: true` adds the stored document to each hit as `doc`.
 - `explain: true` adds the score of each word to each hit as `explanation`.
 - `profile: true` adds `profile` to the response: where the time went. `talonsearch/handler` does not accept it.
 - `correct_typos: true` takes words that no document has for near ones with the same first letter (six letters or more, a to z), and adds `corrected: [{ word, taken_for }]` to the response when it did. Show that to the user. Leave it out where people search for names or product codes.
+- `suggest_spelling: true` leaves the search and its hits as they are, and adds `did_you_mean: "<whole search with such words replaced>"` to the response when there is a better spelling. Show it as a link that searches for that text with the same filter. Not together with `correct_typos` (an error).
 - `complete(q, { limit?, filter? })` completes the last word while someone types (two letters or more) and returns whole searches, best first (5; at most 20). Only words, in that form, of documents that the filter allows. Same call in every client, in process and over HTTP; in a `talonsearch/handler` route add `complete=true` to `q`, and it answers `{ completions }`.
 - Unknown options and filter names are errors. In a structured request `highlight_body` goes inside `query`.
 

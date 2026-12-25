@@ -57,6 +57,9 @@ class TalonPythonClientTest(unittest.TestCase):
         typo = idx.search("enamle mug", correct_typos=True)
         self.assertEqual((typo["corrected"], typo["hits"][0]["id"]), (corrected, MUG["uuid"]))
         self.assertNotIn("corrected", idx.search("enamle mug"))
+        meant = idx.search("@name enamle mug", suggest_spelling=True)
+        self.assertEqual(meant["did_you_mean"], "@name enamel mug")
+        self.assertNotIn("did_you_mean", idx.search("enamle mug"))
         with self.assertRaises(RuntimeError):
             idx.search("mug", filter={"account_id": None})
         self.assertEqual(idx.complete("Enamel mu", limit=3, filter={"account_id": 7}), ["Enamel mug"])
@@ -256,6 +259,8 @@ class TalonPythonClientTest(unittest.TestCase):
                         typo = live.search("famliy", correct_typos=True)
                         self.assertEqual(typo["corrected"][0]["taken_for"], "family")
                         self.assertEqual(live.search("famliy")["hits"], [])
+                        meant = live.search("famliy", suggest_spelling=True)
+                        self.assertEqual((meant["hits"], meant["did_you_mean"]), ([], "family"))
 
                         infix = live.search("@(title,code) *ueen*")
                         self.assertEqual(infix["hits"][0]["id"], 2)

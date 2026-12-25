@@ -1015,11 +1015,7 @@ unsafe extern "C" fn x_filter(
         let need_docs = (idx_num & IDX_NEED_DOCS) != 0;
         let max_rows = pushed_limit.map(|l| l.saturating_add(pushed_offset));
         let parsed = ParsedSearchRequest {
-            query: if query.trim().is_empty() {
-                "*".to_owned()
-            } else {
-                vt.engine.mapper().rewrite_query(&query).into_owned()
-            },
+            query: if query.trim().is_empty() { "*".to_owned() } else { query },
             filter,
             sort_by,
             limit: 20,
@@ -1028,7 +1024,7 @@ unsafe extern "C" fn x_filter(
             highlight_body: need_snippet,
             ..ParsedSearchRequest::default()
         };
-        let mut request = parsed.into_search_request();
+        let mut request = parsed.into_search_request(vt.engine.mapper());
         // A lookup by row ID passes other hits on the way, and needs none of their documents.
         request.only_doc = rowid_lookup;
         if let Err(msg) = request.check_size() {

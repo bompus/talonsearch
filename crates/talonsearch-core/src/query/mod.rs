@@ -6,6 +6,7 @@ mod filter;
 mod phrase;
 pub(crate) mod profile;
 mod scorers;
+mod suggest;
 
 pub(crate) use complete::complete;
 pub use filter::build_filter_bitmap;
@@ -297,7 +298,8 @@ pub fn execute_search_multi(
     execute_corrected(segments, tombstones, l0, schema, req, keys, false)
 }
 
-/// Runs a search, with its misspelled words corrected when it asks for that.
+/// Runs a search, with its misspelled words corrected or a better spelling suggested when it asks
+/// for that.
 fn execute_corrected(
     segments: &[Arc<MmapSegment>],
     tombstones: &[SegmentTombstones],
@@ -310,18 +312,23 @@ fn execute_corrected(
     let search = |req: &SearchRequest| {
         execute_search_multi_inner(segments, tombstones, l0, schema, req, keys, unclamped)
     };
-    if !req.correct_typos {
+    if !req.correct_typos && !req.suggest_spelling {
         return search(req);
     }
     let started = Instant::now();
-    let corrected = correct::corrections(segments, tombstones, l0, schema, req);
-    let mut req = req.clone();
-    if let QueryKind::Terms { terms, .. } = &mut req.query {
-        for term in terms {
-            if let Some(c) = corrected.iter().find(|c| c.word == lowercase(term)) {
-                term.clone_from(&c.taken_for);
+    let mut req = Cow::Borrowed(req);
+    let (mut corrected, mut did_you_mean) = (Vec::new(), None);
+    if req.correct_typos {
+        corrected = correct::corrections(segments, tombstones, l0, schema, &req);
+        if let QueryKind::Terms { terms, .. } = &mut req.to_mut().query {
+            for term in terms {
+                if let Some(c) = corrected.iter().find(|c| c.word == lowercase(term)) {
+                    term.clone_from(&c.taken_for);
+                }
             }
         }
+    } else {
+        did_you_mean = suggest::did_you_mean(segments, tombstones, l0, schema, &req);
     }
     let correcting = started.elapsed().as_secs_f64() * 1e3;
     let mut found = search(&req);
@@ -329,7 +336,7 @@ fn execute_corrected(
         profile.prepare_ms += correcting;
         profile.total_ms += correcting;
     }
-    SearchResponse { corrected, ..found }
+    SearchResponse { corrected, did_you_mean, ..found }
 }
 
 /// Like `execute_search_multi`, without clamping `limit`/`offset` to `MAX_SEARCH_LIMIT`/
@@ -1191,7 +1198,7 @@ fn execute_search_multi_inner(
 
     let facets = if req.need_facets { Some(merged_facets.unwrap_or_default()) } else { None };
     let profile = recorder.map(|r| Box::new(r.finish(l0.len())));
-    SearchResponse { hits, total_hits, facets, profile, corrected: Vec::new() }
+    SearchResponse { hits, total_hits, facets, profile, ..SearchResponse::default() }
 }
 
 fn build_hit_explanation(

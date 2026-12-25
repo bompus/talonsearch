@@ -2960,7 +2960,7 @@ mod tests {
             highlight_post: Some("<<<".into()),
             ..ParsedSearchRequest::default()
         };
-        let r_pfx = eng.search(&parsed_pfx.into_search_request());
+        let r_pfx = eng.search(&parsed_pfx.into_search_request(eng.mapper()));
         let pfx_sn = r_pfx.hits[0].snippet.as_deref().expect("prefix snippet present");
         assert!(
             pfx_sn.contains(">>>worktree<<<") && pfx_sn.contains(">>>worktrees<<<"),

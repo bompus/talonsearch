@@ -77,6 +77,7 @@ struct SlowSearch {
     include_docs: bool,
     highlight: bool,
     correct_typos: bool,
+    suggest_spelling: bool,
     total_hits: u64,
 }
 
@@ -156,6 +157,7 @@ impl SlowLog {
             include_docs: req.include_docs,
             highlight,
             correct_typos: req.correct_typos,
+            suggest_spelling: req.suggest_spelling,
             total_hits,
         };
         let mut kept = self.kept.lock();

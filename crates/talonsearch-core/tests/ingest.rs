@@ -55,7 +55,7 @@ fn search(eng: &TalonEngine, req: Value) -> Result<Value, String> {
     let mut req = req;
     eng.mapper().rewrite_search(&mut req)?;
     let parsed: ParsedSearchRequest = serde_json::from_value(req).map_err(|e| e.to_string())?;
-    let resp: SearchResponse = eng.search(&parsed.into_search_request());
+    let resp: SearchResponse = eng.search(&parsed.into_search_request(eng.mapper()));
     Ok(serde_json::to_value(Mapped { mapper: Arc::clone(eng.mapper()), inner: resp }).unwrap())
 }
 
@@ -109,6 +109,8 @@ fn mapped_documents_round_trip_through_wal_segments_and_compaction() {
     assert_eq!(r["hits"][0]["doc"]["price"], 12.5);
     let r = search(&eng, json!({"q": "plate"})).unwrap();
     assert_eq!(r["hits"][0]["id"], "b-2");
+    let r = search(&eng, json!({"q": "@name enamle  mug", "suggest_spelling": true})).unwrap();
+    assert_eq!(r["did_you_mean"], "@name enamel  mug");
 
     let reader = TalonEngine::open_read_only_live(&dir.0).unwrap();
     upsert(&eng, &json!({"sku_id": "c-3", "name": "Live Ladle", "price": 3})).unwrap();
@@ -1572,7 +1574,7 @@ fn a_profile_adds_up_and_changes_no_result() {
                 let req = json!({ "q": q, "sort_by": sort_by, "profile": profile,
                                   "need_exact_total": true, "need_facets": true });
                 let req: ParsedSearchRequest = serde_json::from_value(req).unwrap();
-                eng.search(&req.into_search_request())
+                eng.search(&req.into_search_request(eng.mapper()))
             };
             let (mut with, without) = (run(true), run(false));
             assert!(without.profile.is_none());
@@ -1606,7 +1608,7 @@ fn searches_that_run_together_keep_their_own_counts() {
     let counts = |q: &str| {
         let req = json!({ "q": q, "profile": true, "need_exact_total": true });
         let req: ParsedSearchRequest = serde_json::from_value(req).unwrap();
-        let p = eng.search(&req.into_search_request()).profile.unwrap();
+        let p = eng.search(&req.into_search_request(eng.mapper())).profile.unwrap();
         (
             p.parallel,
             p.segments.iter().map(|s| (s.doc_blocks, s.position_blocks)).collect::<Vec<_>>(),

@@ -93,6 +93,10 @@ async function exercise(idx: TalonIndex<Product, string> | TalonNativeIndex<Prod
     corrected: [{ word: "enamle", taken_for: "enamel" }],
   });
   expect(await idx.search("enamle mug")).not.toHaveProperty("corrected");
+  // The field is called as the caller calls it.
+  const meant = await idx.search("@name Enamle mug", { suggest_spelling: true });
+  expect(meant).toMatchObject({ hits: [{ id: MUG.uuid }], did_you_mean: "@name enamel mug" });
+  expect(await idx.search("enamle mug")).not.toHaveProperty("did_you_mean");
   expect(await idx.complete("Enamel mu", { filter: { account_id: 7 }, limit: 3 })).toEqual([
     "Enamel mug",
   ]);

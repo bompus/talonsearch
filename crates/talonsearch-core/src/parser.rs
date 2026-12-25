@@ -36,6 +36,15 @@ fn parse_field_spec(spec: &str) -> FieldMask {
 /// - `term1 OR term2` / `term1 | term2` boolean OR
 /// - `term1 AND term2` boolean AND (default for multi-term unquoted queries: OR with proximity boost)
 pub fn parse_query(input: &str, limit: usize) -> SearchRequest {
+    parse_noting_words(input, limit, |_| {})
+}
+
+/// `parse_query` that also gives `on_word` each word of a plain search, as a piece of `input`.
+pub(crate) fn parse_noting_words<'q>(
+    input: &'q str,
+    limit: usize,
+    mut on_word: impl FnMut(&'q str),
+) -> SearchRequest {
     let limit = limit.clamp(1, MAX_SEARCH_LIMIT);
     let mut rest = input.trim();
     let mut field_mask = FieldMask::All;
@@ -215,6 +224,7 @@ pub fn parse_query(input: &str, limit: usize) -> SearchRequest {
         for sub in raw_tok.split('|') {
             for part in sub.split(|c: char| !c.is_alphanumeric()) {
                 if !part.is_empty() {
+                    on_word(part);
                     terms.push(lowercase(part));
                 }
             }

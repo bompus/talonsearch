@@ -193,6 +193,9 @@ export interface SearchRequest {
   profile?: boolean;
   /** Takes words of six letters or more that no document has for near ones. See `corrected`. */
   correct_typos?: boolean;
+  /** Leaves such words as they are, and says how to spell the search. See `did_you_mean`. Not together with
+   * `correct_typos`. */
+  suggest_spelling?: boolean;
 }
 
 /** Options for string-parsed queries (`search(q, opts)`). */
@@ -216,6 +219,9 @@ export interface SimpleSearchOptions {
   profile?: boolean;
   /** Takes words of six letters or more that no document has for near ones. See `corrected`. */
   correct_typos?: boolean;
+  /** Leaves such words as they are, and says how to spell the search. See `did_you_mean`. Not together with
+   * `correct_typos`. */
+  suggest_spelling?: boolean;
 }
 
 /** Options for `complete(q, opts)`. */
@@ -272,6 +278,9 @@ export interface SearchResponse<D = DocInput, Id extends DocId = number> {
   profile?: SearchProfile;
   /** With `correct_typos: true`: the words that no document has, and what each was taken for. */
   corrected?: Correction[];
+  /** With `suggest_spelling: true`: the whole search with its misspelled words replaced, to be searched for with
+   * the same filter. */
+  did_you_mean?: string;
 }
 
 /** A word of the search, in lowercase, that was taken for another one. */

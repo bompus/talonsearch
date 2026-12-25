@@ -63,6 +63,10 @@ func TestNativeIndexAndLiveShmSync(t *testing.T) {
 	if err != nil || len(typo.Hits) != 1 || len(typo.Corrected) != 1 || typo.Corrected[0].TakenFor != "family" {
 		t.Fatalf("corrected Search unexpected: %+v err=%v", typo, err)
 	}
+	meant, err := live.Search("famliy", &SearchOptions{SuggestSpelling: true})
+	if err != nil || len(meant.Hits) != 0 || meant.DidYouMean != "family" {
+		t.Fatalf("suggested spelling unexpected: %+v err=%v", meant, err)
+	}
 
 	// Multi-tenant isolation on fast path
 	other, err := live.Search("family | leave", &SearchOptions{

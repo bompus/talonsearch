@@ -5,7 +5,7 @@
 use super::execute_search_multi_inner;
 use super::expand::prefix_within_osa;
 use crate::analyzer::{damerau_levenshtein_bounded, lowercase, Analyzer};
-use crate::doc::{Correction, QueryKind, SearchRequest};
+use crate::doc::{Correction, FieldMask, FilterSpec, QueryKind, SearchRequest};
 use crate::memtable::L0Memtable;
 use crate::schema::IndexSchema;
 use crate::segment::{MmapSegment, SegmentTombstones};
@@ -21,6 +21,10 @@ const MAX_OTHERS: usize = 3;
 /// one or two words. So a search runs 101 at most, itself included, and an `msearch` of 128 runs
 /// 12,928. A word stays as typed when choosing for it could take more counts than are left.
 const MAX_COUNTS: usize = 100;
+
+/// Which documents are read, at most, to see how the caller's own documents write a word: the first
+/// and how many. The first few nearly always tell.
+const DOCUMENTS_READ: [(usize, usize); 2] = [(0, 3), (3, 27)];
 
 /// Most short words are one edit from another, and so are codes and numbers. So a word needs six
 /// letters and nothing but letters. Edits are counted in bytes, so the letters are those of ASCII.
@@ -129,6 +133,60 @@ pub(super) fn corrections(
         Some(Correction { word, taken_for })
     };
     unknown.into_iter().filter_map(&mut correct).collect()
+}
+
+/// The form of the word `c` was taken for that is in a document that `filter` lets through, the
+/// nearest to what was typed. The index knows which documents have a word in any of its forms, but
+/// not in which, so `c` can name one that only other documents have.
+pub(super) fn as_documents_write_it(
+    segments: &[Arc<MmapSegment>],
+    tombstones: &[SegmentTombstones],
+    l0: &L0Memtable,
+    schema: &IndexSchema,
+    filter: &FilterSpec,
+    c: &Correction,
+) -> Option<String> {
+    // A document that only has a synonym does not have the word.
+    let schema = IndexSchema { synonyms: Vec::new(), ..schema.clone() };
+    let mut req = SearchRequest {
+        query: QueryKind::Terms {
+            terms: vec![c.taken_for.clone()],
+            require_all: false,
+            field_mask: FieldMask::All,
+            highlight_body: false,
+        },
+        filter: filter.clone(),
+        include_docs: true,
+        ..SearchRequest::default()
+    };
+    let analyzer = Analyzer::new(schema.stemmer);
+    let stem = analyzer.stem_owned(&c.taken_for);
+    let letter = c.word.as_bytes()[0];
+    let edits_to = |w: &str| damerau_levenshtein_bounded(&c.word, w, 2).unwrap_or(u8::MAX);
+    let near = edits_to(&c.taken_for);
+    let mut best: Option<(u8, String)> = None;
+    for (offset, limit) in DOCUMENTS_READ {
+        (req.offset, req.limit) = (offset, limit);
+        let found =
+            execute_search_multi_inner(segments, tombstones, l0, &schema, &req, false, false).hits;
+        for doc in found.into_iter().filter_map(|h| h.doc) {
+            for text in [&doc.title, &doc.code, &doc.body] {
+                Analyzer::tokenize_raw_lower(text, |w, _| {
+                    if w.as_bytes()[0] != letter || !analyzer.with_stem_lower(w, |s| s == stem) {
+                        return;
+                    }
+                    let edits = edits_to(w);
+                    if best.as_ref().is_none_or(|(e, b)| (edits, w) < (*e, b.as_str())) {
+                        best = Some((edits, w.to_owned()));
+                    }
+                });
+            }
+            if best.as_ref().is_some_and(|(edits, _)| *edits <= near) {
+                return best.map(|(_, w)| w);
+            }
+        }
+    }
+    best.map(|(_, w)| w)
 }
 
 /// The words at most `edits` from `word` that start with the same letter, in order.

@@ -343,7 +343,25 @@ describe("talonsearch client transports + hybrid state.shm sync", () => {
       expect(liveReader.searchStructured(asTerms).corrected).toEqual(corrected);
       expect(liveReader.msearch([typo]).results[0]?.corrected).toEqual(corrected);
       expect(liveReader.search("family", { correct_typos: true })).not.toHaveProperty("corrected");
+      const meant = { hits: [], total_hits: 0, did_you_mean: "family" };
+      const ask = { suggest_spelling: true };
+      const termsAsked = { query: asTerms.query, ...ask };
+      expect(await http.search("articles", "famliy", ask)).toEqual(meant);
+      expect(await http.searchStructured("articles", termsAsked)).toEqual(meant);
+      expect(await http.msearch("articles", [{ q: "famliy", ...ask }, typo])).toEqual({
+        results: [meant, near],
+      });
+      const getMeant = byGet.replace("correct_typos=1", "suggest_spelling=1");
+      expect(await (await fetch(getMeant)).json()).toEqual(meant);
+      expect(liveReader.search("famliy", ask)).toEqual(meant);
+      expect(liveReader.searchStructured(termsAsked)).toEqual(meant);
+      expect(liveReader.msearch([{ q: "famliy", ...ask }]).results).toEqual([meant]);
+      expect(liveReader.search("family", ask)).not.toHaveProperty("did_you_mean");
+      expect(() => liveReader.search("famliy", { ...ask, correct_typos: true })).toThrow(
+        "choose one",
+      );
       const refusal = async (body: object) => (await post(body))[1].error;
+      expect(await refusal({ ...typo, ...ask })).toContain("choose one");
 
       const whole = ["paid family"];
       expect(await http.complete("articles", "paid fam")).toEqual(whole);
@@ -361,9 +379,11 @@ describe("talonsearch client transports + hybrid state.shm sync", () => {
       for (const [query, body, why] of [
         ["", undefined, "missing required query parameter `q`"],
         ["?q=fam&facets=1", undefined, "unknown query parameter `facets`"],
+        ["?q=fam&suggest_spelling=1", undefined, "unknown query parameter `suggest_spelling`"],
         ["?q=fam&limt=1", undefined, "did you mean `limit`?"],
         ["?q=fam&limit=0", undefined, "must be >= 1"],
         ["", { q: "fam", limt: 1 }, "did you mean `limit`?"],
+        ["", { q: "fam", suggest_spelling: true }, "unknown field `suggest_spelling`"],
         ["", { limit: 1 }, "missing field `q`"],
       ] as [string, object | undefined, string][]) {
         const [status, { error }] = await completions(query, body);

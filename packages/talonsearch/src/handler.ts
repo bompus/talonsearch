@@ -348,6 +348,7 @@ export function createTalonHandler(
       let includeDocs: boolean;
       let explain = false;
       let correctTypos = false;
+      let suggestSpelling = false;
       let complete = false;
       let sortBy: SimpleSearchOptions["sort_by"];
       let fieldWeights: SimpleSearchOptions["field_weights"];
@@ -422,6 +423,7 @@ export function createTalonHandler(
         includeDocs = parseBoolParam("include_docs", params.get("include_docs"), false);
         explain = parseBoolParam("explain", params.get("explain"), false);
         correctTypos = parseBoolParam("correct_typos", params.get("correct_typos"), false);
+        suggestSpelling = parseBoolParam("suggest_spelling", params.get("suggest_spelling"), false);
       } else {
         const contentLen = Number(req.headers.get("content-length") ?? "0");
         if (Number.isFinite(contentLen) && contentLen > maxBodyBytes) {
@@ -480,6 +482,7 @@ export function createTalonHandler(
         includeDocs = parseStrictBoolField("include_docs", body["include_docs"], false);
         explain = parseStrictBoolField("explain", body["explain"], false);
         correctTypos = parseStrictBoolField("correct_typos", body["correct_typos"], false);
+        suggestSpelling = parseStrictBoolField("suggest_spelling", body["suggest_spelling"], false);
         sortBy = parseStrictSortBy(body["sort_by"]);
         if (body["field_weights"] !== undefined && body["field_weights"] !== null) {
           if (typeof body["field_weights"] !== "object" || Array.isArray(body["field_weights"])) {
@@ -588,6 +591,7 @@ export function createTalonHandler(
             ...(snippetChars !== undefined ? { snippet_chars: snippetChars } : {}),
             explain,
             correct_typos: correctTypos,
+            suggest_spelling: suggestSpelling,
           };
         } else {
           throw new BadRequestError(
@@ -653,6 +657,7 @@ export function createTalonHandler(
               ...(snippetChars !== undefined ? { snippet_chars: snippetChars } : {}),
               explain,
               correct_typos: correctTypos,
+              suggest_spelling: suggestSpelling,
             });
       return jsonResponse(200, result, corsOrigin);
     } catch (err) {

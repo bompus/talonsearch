@@ -143,6 +143,7 @@ export const ALLOWED_GET_PARAMS = new Set([
   "include_docs",
   "explain",
   "correct_typos",
+  "suggest_spelling",
   "complete",
 ]);
 export const ALLOWED_POST_KEYS = new Set([
@@ -164,6 +165,7 @@ export const ALLOWED_POST_KEYS = new Set([
   "snippet_chars",
   "explain",
   "correct_typos",
+  "suggest_spelling",
   "complete",
 ]);
 /** What a caller can send with `complete`, beside filters. */

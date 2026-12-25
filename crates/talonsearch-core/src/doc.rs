@@ -1,4 +1,5 @@
 use crate::analyzer::lowercase;
+use crate::mapping::DocMapper;
 use rustc_hash::FxHashSet;
 use serde::{de::Error, Deserialize, Deserializer, Serialize};
 
@@ -359,6 +360,14 @@ pub struct SearchRequest {
     /// Takes words of six letters or more that no document has for near ones. See [`Correction`].
     #[serde(default)]
     pub correct_typos: bool,
+    /// Leaves such words as they are, and says how to spell the search. See
+    /// [`SearchResponse::did_you_mean`]. Not together with `correct_typos`.
+    #[serde(default)]
+    pub suggest_spelling: bool,
+    /// The search as the caller typed it, for `suggest_spelling`. Without it, the text is made from
+    /// `query`.
+    #[serde(skip)]
+    pub typed: Option<String>,
     /// With `include_docs`, reads only this hit's document. For programs that embed the engine.
     #[serde(skip)]
     pub only_doc: Option<u64>,
@@ -389,6 +398,8 @@ impl Default for SearchRequest {
             explain: false,
             profile: false,
             correct_typos: false,
+            suggest_spelling: false,
+            typed: None,
             only_doc: None,
         }
     }
@@ -405,9 +416,13 @@ impl SearchRequest {
         self.offset.min(MAX_SEARCH_OFFSET)
     }
 
-    /// Refuses a search that asks for so much at once that it could keep a core busy for minutes.
+    /// Refuses a search that asks for so much at once that it could keep a core busy for minutes,
+    /// and one whose options contradict each other.
     /// Call it on a request that comes from outside the program, before `search`.
     pub fn check_size(&self) -> Result<(), String> {
+        if self.correct_typos && self.suggest_spelling {
+            return Err("invalid search: it has both `correct_typos` and `suggest_spelling`; choose one, to search for the corrected words or only to suggest them".to_owned());
+        }
         // Asking for the same substring twice asks for nothing more.
         let different = |needles: &[String]| {
             needles.iter().map(|n| lowercase(n)).collect::<FxHashSet<_>>().len()
@@ -518,6 +533,10 @@ pub struct ParsedSearchRequest {
     /// Takes words of six letters or more that no document has for near ones. See [`Correction`].
     #[serde(default)]
     pub correct_typos: bool,
+    /// Leaves such words as they are, and says how to spell the search. See
+    /// [`SearchResponse::did_you_mean`]. Not together with `correct_typos`.
+    #[serde(default)]
+    pub suggest_spelling: bool,
 }
 
 impl Default for ParsedSearchRequest {
@@ -541,14 +560,16 @@ impl Default for ParsedSearchRequest {
             explain: false,
             profile: false,
             correct_typos: false,
+            suggest_spelling: false,
         }
     }
 }
 
 impl ParsedSearchRequest {
-    pub fn into_search_request(self) -> SearchRequest {
-        let mut req =
-            crate::parser::parse_query(&self.query, self.limit.clamp(1, MAX_SEARCH_LIMIT));
+    /// Reads `query`, which can have the caller's names of fields, as `mapper` says.
+    pub fn into_search_request(self, mapper: &DocMapper) -> SearchRequest {
+        let query = mapper.rewrite_query(&self.query);
+        let mut req = crate::parser::parse_query(&query, self.limit.clamp(1, MAX_SEARCH_LIMIT));
         req.offset = self.offset.min(MAX_SEARCH_OFFSET);
         req.filter = self.filter;
         if !self.exclude_terms.is_empty() {
@@ -572,6 +593,8 @@ impl ParsedSearchRequest {
         req.explain = self.explain;
         req.profile = self.profile;
         req.correct_typos = self.correct_typos;
+        req.suggest_spelling = self.suggest_spelling;
+        req.typed = self.suggest_spelling.then_some(self.query);
         if self.highlight_body {
             match &mut req.query {
                 QueryKind::Terms { highlight_body, .. }
@@ -649,6 +672,10 @@ pub struct SearchResponse {
     /// With `correct_typos`: the words that no document has, and what each was taken for.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub corrected: Vec<Correction>,
+    /// With `suggest_spelling`: the whole search with its misspelled words replaced, to be searched
+    /// for with the same filter.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub did_you_mean: Option<String>,
 }
 
 /// A word of the search that was taken for another one.
@@ -707,7 +734,7 @@ mod tests {
                 exclude_terms: list(exclude),
                 ..ParsedSearchRequest::default()
             };
-            r.into_search_request().check_size()
+            r.into_search_request(&DocMapper::new(&crate::IndexSchema::default())).check_size()
         };
         for (query, exclude, ok) in [
             (words(1024, " "), 0, true),

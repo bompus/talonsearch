@@ -195,6 +195,9 @@ type SearchOptions struct {
 	// CorrectTypos takes words of six letters or more that no document has for near ones. See
 	// SearchResponse.Corrected.
 	CorrectTypos bool `json:"correct_typos,omitempty"`
+	// SuggestSpelling leaves such words as they are, and says how to spell the search. See
+	// SearchResponse.DidYouMean. Not together with CorrectTypos.
+	SuggestSpelling bool `json:"suggest_spelling,omitempty"`
 }
 
 // CompleteOptions configures Complete.
@@ -392,6 +395,9 @@ type SearchResponse struct {
 	Profile json.RawMessage `json:"profile,omitempty"`
 	// Corrected is set with SearchOptions.CorrectTypos, when a word was taken for another one.
 	Corrected []Correction `json:"corrected,omitempty"`
+	// DidYouMean is set with SearchOptions.SuggestSpelling, when a word looks misspelled: the whole
+	// search with such words replaced, to be searched for with the same filter.
+	DidYouMean string `json:"did_you_mean,omitempty"`
 }
 
 // Correction is a word of the search, in lowercase, that no document has, and what it was taken for.

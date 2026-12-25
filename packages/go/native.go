@@ -392,7 +392,7 @@ func (idx *TalonNativeIndex) Search(query string, opts *SearchOptions) (*SearchR
 	}
 
 	hasExtendedFilter := o.Filter != nil && (o.Filter.TenantIDs != nil || o.Filter.Statuses != nil || o.Filter.ExcludeStatuses != nil || o.Filter.Categories != nil || o.Filter.ExcludeCategories != nil || len(o.Filter.Fields) > 0)
-	hasExtendedOpts := o.Explain || o.Profile || o.CorrectTypos || o.FieldWeights != nil || (o.SortBy != "" && o.SortBy != "relevance") || len(o.ExcludeTerms) > 0 || o.HighlightPre != "" || o.HighlightPost != "" || o.SnippetChars > 0 || hasExtendedFilter || idx.stringIDs
+	hasExtendedOpts := o.Explain || o.Profile || o.CorrectTypos || o.SuggestSpelling || o.FieldWeights != nil || (o.SortBy != "" && o.SortBy != "relevance") || len(o.ExcludeTerms) > 0 || o.HighlightPre != "" || o.HighlightPost != "" || o.SnippetChars > 0 || hasExtendedFilter || idx.stringIDs
 	if lim <= fastMaxLimit && off == 0 && !o.NeedFacets && !o.HighlightBody && !o.IncludeDocs && !hasExtendedOpts {
 		idx.mu.RLock()
 		defer idx.mu.RUnlock()
@@ -486,6 +486,7 @@ func (idx *TalonNativeIndex) Search(query string, opts *SearchOptions) (*SearchR
 		"explain":                o.Explain,
 		"profile":                o.Profile,
 		"correct_typos":          o.CorrectTypos,
+		"suggest_spelling":       o.SuggestSpelling,
 	}
 	if o.Filter != nil {
 		cmd["filter"] = o.Filter

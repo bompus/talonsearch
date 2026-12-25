@@ -217,8 +217,8 @@ final class TalonNativeIndex
     }
 
     /**
-     * @param array<string, mixed> $options limit, offset, filter, need_exact_total, need_facets, enable_proximity_boost, highlight_body, include_docs, correct_typos
-     * @return array{hits: list<array<string, mixed>>, total_hits: int, facets?: array<string, mixed>|null, corrected?: list<array{word: string, taken_for: string}>}
+     * @param array<string, mixed> $options limit, offset, filter, need_exact_total, need_facets, enable_proximity_boost, highlight_body, include_docs, correct_typos, suggest_spelling
+     * @return array{hits: list<array<string, mixed>>, total_hits: int, facets?: array<string, mixed>|null, corrected?: list<array{word: string, taken_for: string}>, did_you_mean?: string}
      */
     public function search(string $query, array $options = []): array
     {
@@ -240,6 +240,7 @@ final class TalonNativeIndex
         $explain = (bool) ($options['explain'] ?? false);
         $profile = (bool) ($options['profile'] ?? false);
         $correctTypos = (bool) ($options['correct_typos'] ?? false);
+        $suggestSpelling = (bool) ($options['suggest_spelling'] ?? false);
         $sortBy = isset($options['sort_by']) ? (string) $options['sort_by'] : null;
         // The binary fast path takes only these keys and returns only integer IDs; the engine reads
         // (and checks) every other filter, and refuses a tenant that is null.
@@ -250,6 +251,7 @@ final class TalonNativeIndex
         $hasExtendedOpts = $explain
             || $profile
             || $correctTypos
+            || $suggestSpelling
             || isset($options['field_weights'])
             || ($sortBy !== null && $sortBy !== 'relevance')
             || !empty($options['exclude_terms'])
@@ -327,6 +329,7 @@ final class TalonNativeIndex
             'explain' => $explain,
             'profile' => $profile,
             'correct_typos' => $correctTypos,
+            'suggest_spelling' => $suggestSpelling,
         ];
         if ($filter !== []) {
             $cmd['filter'] = $filter;
@@ -336,7 +339,7 @@ final class TalonNativeIndex
                 $cmd[$optKey] = $options[$optKey];
             }
         }
-        /** @var array{hits: list<array<string, mixed>>, total_hits: int, facets?: array<string, mixed>|null, corrected?: list<array{word: string, taken_for: string}>} */
+        /** @var array{hits: list<array<string, mixed>>, total_hits: int, facets?: array<string, mixed>|null, corrected?: list<array{word: string, taken_for: string}>, did_you_mean?: string} */
         return $this->execJson($cmd)['search'];
     }
 

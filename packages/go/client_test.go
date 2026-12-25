@@ -272,6 +272,13 @@ func exerciseMapped(t *testing.T, idx mappedIndex) {
 			t.Fatalf("search with a typo, CorrectTypos %v: %+v", ask, res)
 		}
 	}
+	for _, ask := range []bool{true, false} {
+		res, err = idx.search("@name enamle mug", &SearchOptions{SuggestSpelling: ask})
+		must(err)
+		if len(res.Hits) != 1 || (res.DidYouMean == "@name enamel mug") != ask || !ask && res.DidYouMean != "" {
+			t.Fatalf("search with a typo, SuggestSpelling %v: %+v", ask, res)
+		}
+	}
 	for account, want := range map[any]string{7: "[Enamel mug]", 8: "[]"} {
 		got, err := idx.complete("Enamel mu", &CompleteOptions{Limit: 3, Filter: &FilterSpec{Fields: map[string]any{"account_id": account}}})
 		must(err)
