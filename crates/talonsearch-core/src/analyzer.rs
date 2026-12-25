@@ -391,9 +391,13 @@ fn ascii_char_mask(bytes: &[u8]) -> u64 {
 /// Bounded Optimal String Alignment (Damerau-Levenshtein) distance with O(L) dist-1 fast path.
 #[inline]
 pub fn damerau_levenshtein_bounded(a: &str, b: &str, max_dist: u8) -> Option<u8> {
+    byte_edits_bounded(a.as_bytes(), b.as_bytes(), max_dist)
+}
+
+/// `damerau_levenshtein_bounded`, for words that are not checked to be text.
+#[inline]
+pub(crate) fn byte_edits_bounded(ab: &[u8], bb: &[u8], max_dist: u8) -> Option<u8> {
     let max_dist = max_dist.min(2);
-    let ab = a.as_bytes();
-    let bb = b.as_bytes();
     let alen = ab.len();
     let blen = bb.len();
     let md = max_dist as usize;

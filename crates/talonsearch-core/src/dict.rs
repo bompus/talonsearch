@@ -571,7 +571,12 @@ impl FrontCodedStrings {
                 let slen = read_varint(&self.data, &mut c) as usize;
                 let full_len = shared + slen;
                 if !use_heap && full_len <= stack_buf.len() {
-                    stack_buf[shared..full_len].copy_from_slice(&self.data[c..c + slen]);
+                    // Nearly all are short, and copying a fixed length is faster than calling
+                    // `memcpy`. What it copies too much is overwritten by the next word.
+                    match (stack_buf.get_mut(shared..shared + 16), self.data.get(c..c + 16)) {
+                        (Some(to), Some(from)) if slen <= 16 => to.copy_from_slice(from),
+                        _ => stack_buf[shared..full_len].copy_from_slice(&self.data[c..c + slen]),
+                    }
                     cur_len = full_len;
                 } else {
                     if !use_heap {

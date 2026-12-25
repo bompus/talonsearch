@@ -1,7 +1,7 @@
 use super::cursor::ScoredMeta;
 use super::CustomerRange;
 use super::PARALLEL_SEG_THRESHOLD;
-use crate::analyzer::{damerau_levenshtein_bounded, Analyzer};
+use crate::analyzer::{byte_edits_bounded, Analyzer};
 use crate::codec::idf;
 use crate::dict::{pack_gram_key, InfixDict, TermStringCache};
 use crate::doc::FieldMask;
@@ -560,8 +560,8 @@ fn resolve_fuzzy_tids(
             if cp_len >= 2 && !prefix_within_osa(&cp_buf[..cp_len], bytes, 1) {
                 continue;
             }
-            infix.surfaces.for_each_in_blocks(blk, blk + 1, min_l, max_l, |sid, surf| {
-                if damerau_levenshtein_bounded(lower, surf, 1).is_some() && wanted(sid) {
+            infix.surfaces.for_each_bytes_in_blocks(blk, blk + 1, min_l, max_l, |sid, surf| {
+                if byte_edits_bounded(bytes, surf, 1).is_some() && wanted(sid) {
                     tids.push(infix.surface_term_id(sid));
                 }
             });
@@ -589,20 +589,20 @@ fn resolve_fuzzy_tids(
             if cp_len > 0 && !prefix_within_osa(&cp_buf[..cp_len], bytes, md) {
                 continue;
             }
-            infix.surfaces.for_each_in_blocks(blk, blk + 1, min_l, max_l, |sid, surf| {
-                if damerau_levenshtein_bounded(lower, surf, max_dist).is_some() && wanted(sid) {
+            infix.surfaces.for_each_bytes_in_blocks(blk, blk + 1, min_l, max_l, |sid, surf| {
+                if byte_edits_bounded(bytes, surf, max_dist).is_some() && wanted(sid) {
                     tids.push(infix.surface_term_id(sid));
                 }
             });
         }
     } else {
-        infix.surfaces.for_each_in_blocks(
+        infix.surfaces.for_each_bytes_in_blocks(
             0,
             infix.surfaces.block_count(),
             min_l,
             max_l,
             |sid, surf| {
-                if damerau_levenshtein_bounded(lower, surf, max_dist).is_some() && wanted(sid) {
+                if byte_edits_bounded(bytes, surf, max_dist).is_some() && wanted(sid) {
                     tids.push(infix.surface_term_id(sid));
                 }
             },
