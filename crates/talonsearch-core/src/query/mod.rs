@@ -3,6 +3,7 @@ mod correct;
 mod cursor;
 mod expand;
 mod filter;
+mod no_hits;
 mod phrase;
 pub(crate) mod profile;
 mod scorers;
@@ -312,8 +313,14 @@ fn execute_corrected(
     let search = |req: &SearchRequest| {
         execute_search_multi_inner(segments, tombstones, l0, None, schema, req, keys, unclamped)
     };
+    let explained = |req: &SearchRequest, found: SearchResponse| {
+        let nothing = req.explain && found.total_hits == 0;
+        let count = |r| search(&r).total_hits;
+        let no_hits = nothing.then(|| Box::new(no_hits::explain(schema, req, count)));
+        SearchResponse { no_hits, ..found }
+    };
     if !req.correct_typos && !req.suggest_spelling {
-        return search(req);
+        return explained(req, search(req));
     }
     let started = Instant::now();
     let mut req = Cow::Borrowed(req);
@@ -331,7 +338,7 @@ fn execute_corrected(
         did_you_mean = suggest::did_you_mean(segments, tombstones, l0, schema, &req);
     }
     let correcting = started.elapsed().as_secs_f64() * 1e3;
-    let mut found = search(&req);
+    let mut found = explained(&req, search(&req));
     if let Some(profile) = &mut found.profile {
         profile.prepare_ms += correcting;
         profile.total_ms += correcting;

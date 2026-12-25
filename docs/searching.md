@@ -52,6 +52,29 @@ Structured JSON (`query.kind` is lowercase `"terms" | "phrase" | "prefix" | "inf
 - Nested parentheses and mixed compound clauses (e.g. `"phrase" AND term`) are not supported; non-alphanumeric punctuation splits tokens.
 - Snippets (`highlight_body: true`) highlight `terms` (centered on the densest multi-term cluster wrapping all matched terms), `phrase`, `prefix`, and `infix`/`infix_terms` queries with `<mark>...</mark>` by default (customizable via `highlight_pre`, `highlight_post`, `snippet_chars`; falls back to `title`/`code` when `body` has no match). Escape or sanitize snippets before inserting as raw HTML.
 
+## Why a search found nothing
+
+Add `explain: true`. When nothing is found, the response has `no_hits`:
+
+```json
+{
+  "reason": "no document that the filter allows has `hiking` in name, sku, description",
+  "documents": 412,
+  "words": [
+    { "word": "boots", "documents": 9 },
+    { "word": "hiking", "documents": 0 }
+  ],
+  "fields": ["name", "sku", "description"],
+  "not_searched": ["price", "tags"]
+}
+```
+
+- **`documents`** is how many the filter allows. With `0`, the filter is the reason.
+- **`words`** has the first 16 words or patterns, and how many of those documents have each. With excluded words in the search, `without_excluded` is how many it would find without them.
+- **`not_searched`** names the fields that are only in `stored`: they are kept but not searched.
+- All counts are of documents that the filter allows, so a customer learns nothing about the documents of others.
+- It costs a few searches more, only when nothing is found.
+
 ## Limits
 
 One search can have up to `1,024` words or substrings, excluded words included. A phrase can have up to `256` words, and up to `64` substrings can be required together. A larger search is refused with an error that names the limit: HTTP answers `400` with the code `invalid_query`. A highlight tag can have up to `1,024` bytes.

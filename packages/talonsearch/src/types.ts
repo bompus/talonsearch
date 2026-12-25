@@ -284,6 +284,24 @@ export interface SearchResponse<D = DocInput, Id extends DocId = number> {
   /** With `suggest_spelling: true`: the whole search with its misspelled words replaced, to be searched for with
    * the same filter. */
   did_you_mean?: string;
+  /** With `explain: true`, when the search found nothing: why. */
+  no_hits?: NoHits;
+}
+
+/** Why a search found nothing. All counts are of documents that its filter allows. */
+export interface NoHits {
+  /** The likely reason, in a sentence. */
+  reason: string;
+  /** How many documents the filter allows. */
+  documents: number;
+  /** The first 16 words or patterns of the search, and how many documents have each. */
+  words: { word: string; documents: number }[];
+  /** How many documents the search finds without its excluded words, when it has any. */
+  without_excluded?: number;
+  /** Your names of the fields that were searched. */
+  fields: string[];
+  /** Fields that are only stored, so no search looks in them. */
+  not_searched?: string[];
 }
 
 /** A word of the search, in lowercase, that was taken for another one. */

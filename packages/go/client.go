@@ -402,6 +402,30 @@ type SearchResponse struct {
 	// DidYouMean is set with SearchOptions.SuggestSpelling, when a word looks misspelled: the whole
 	// search with such words replaced, to be searched for with the same filter.
 	DidYouMean string `json:"did_you_mean,omitempty"`
+	// NoHits is set with SearchOptions.Explain, when the search found nothing.
+	NoHits *NoHits `json:"no_hits,omitempty"`
+}
+
+// NoHits says why a search found nothing. All counts are of documents that its filter allows.
+type NoHits struct {
+	// Reason is the likely one, in a sentence.
+	Reason string `json:"reason"`
+	// Documents is how many the filter allows.
+	Documents uint64 `json:"documents"`
+	// Words has the first 16 words or patterns of the search, and how many documents have each.
+	Words []WordCount `json:"words"`
+	// WithoutExcluded is how many documents the search finds without its excluded words, when it has any.
+	WithoutExcluded *uint64 `json:"without_excluded,omitempty"`
+	// Fields has your names of the fields that were searched.
+	Fields []string `json:"fields"`
+	// NotSearched has the fields that are only stored, so no search looks in them.
+	NotSearched []string `json:"not_searched,omitempty"`
+}
+
+// WordCount is a word of a search and how many documents have it.
+type WordCount struct {
+	Word      string `json:"word"`
+	Documents uint64 `json:"documents"`
 }
 
 // Correction is a word of the search, in lowercase, that no document has, and what it was taken for.

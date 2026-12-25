@@ -362,6 +362,16 @@ describe("talonsearch client transports + hybrid state.shm sync", () => {
       );
       const refusal = async (body: object) => (await post(body))[1].error;
       expect(await refusal({ ...typo, ...ask })).toContain("choose one");
+      const explain = { explain: true };
+      const no_hits = {
+        reason: "no document has `hiking` in title, code, body",
+        documents: 2,
+        words: [{ word: "hiking", documents: 0 }],
+        fields: ["title", "code", "body"],
+      };
+      expect(await http.search("articles", "hiking", explain)).toMatchObject({ no_hits });
+      expect(liveReader.search("hiking", explain)).toMatchObject({ no_hits });
+      expect(await http.search("articles", "family", explain)).not.toHaveProperty("no_hits");
       const strict = { strict_syntax: true };
       const slipped = "invalid search: `titel` at character 2: ";
       expect(await refusal({ q: "@titel family", ...strict })).toStartWith(slipped);

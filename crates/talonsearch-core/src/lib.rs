@@ -78,8 +78,8 @@ pub const BUILD_INFO_JSON_Z: &str = concat!(
 pub use crate::block_zstd::frames::{unpack_frames, FramePacker};
 pub use crate::doc::{
     CompleteRequest, Completions, Correction, DocInput, FacetCounts, FieldMask, FieldWeights,
-    FilterSpec, ParsedSearchRequest, QueryKind, ScoreExplain, SearchHit, SearchProfile,
-    SearchRequest, SearchResponse, SegmentProfile, SortBy, TermExplain,
+    FilterSpec, NoHits, ParsedSearchRequest, QueryKind, ScoreExplain, SearchHit, SearchProfile,
+    SearchRequest, SearchResponse, SegmentProfile, SortBy, TermExplain, WordCount,
 };
 pub use crate::ingest::{SyncReport, UpdateReport};
 pub use crate::maintenance::JobStats;

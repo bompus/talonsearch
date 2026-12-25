@@ -279,6 +279,11 @@ func exerciseMapped(t *testing.T, idx mappedIndex) {
 			t.Fatalf("search with a typo, SuggestSpelling %v: %+v", ask, res)
 		}
 	}
+	res, err = idx.search("hiking", &SearchOptions{Explain: true})
+	must(err)
+	if why := res.NoHits; why == nil || why.Words[0] != (WordCount{"hiking", 0}) || !strings.HasPrefix(why.Reason, "no document has `hiking` in name") {
+		t.Fatalf("a search without hits, explained: %+v", why)
+	}
 	if _, err = idx.search("@nme mug", &SearchOptions{StrictSyntax: true}); err == nil || !strings.Contains(err.Error(), "did you mean `@name`?") {
 		t.Fatalf("a misspelled field with StrictSyntax: %v", err)
 	}

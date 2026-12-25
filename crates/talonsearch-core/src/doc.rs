@@ -685,6 +685,34 @@ pub struct SearchResponse {
     /// for with the same filter.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub did_you_mean: Option<String>,
+    /// With `explain`, when the search found nothing: why.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub no_hits: Option<Box<NoHits>>,
+}
+
+/// Why a search found nothing. All counts are of documents that its filter allows.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NoHits {
+    /// The likely reason, in a sentence.
+    pub reason: String,
+    /// How many documents the filter allows.
+    pub documents: u64,
+    /// The first 16 words or patterns of the search, and how many documents have each.
+    pub words: Vec<WordCount>,
+    /// How many documents the search finds without its excluded words, when it has any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub without_excluded: Option<u64>,
+    /// The caller's names of the fields that were searched.
+    pub fields: Vec<String>,
+    /// Fields that are only stored, so no search looks in them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub not_searched: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WordCount {
+    pub word: String,
+    pub documents: u64,
 }
 
 /// A word of the search that was taken for another one.

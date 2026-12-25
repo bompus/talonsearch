@@ -218,7 +218,7 @@ final class TalonNativeIndex
 
     /**
      * @param array<string, mixed> $options limit, offset, filter, need_exact_total, need_facets, enable_proximity_boost, highlight_body, include_docs, correct_typos, suggest_spelling, strict_syntax
-     * @return array{hits: list<array<string, mixed>>, total_hits: int, facets?: array<string, mixed>|null, corrected?: list<array{word: string, taken_for: string}>, did_you_mean?: string}
+     * @return array{hits: list<array<string, mixed>>, total_hits: int, facets?: array<string, mixed>|null, corrected?: list<array{word: string, taken_for: string}>, did_you_mean?: string, no_hits?: array<string, mixed>}
      */
     public function search(string $query, array $options = []): array
     {
@@ -342,7 +342,7 @@ final class TalonNativeIndex
                 $cmd[$optKey] = $options[$optKey];
             }
         }
-        /** @var array{hits: list<array<string, mixed>>, total_hits: int, facets?: array<string, mixed>|null, corrected?: list<array{word: string, taken_for: string}>, did_you_mean?: string} */
+        /** @var array{hits: list<array<string, mixed>>, total_hits: int, facets?: array<string, mixed>|null, corrected?: list<array{word: string, taken_for: string}>, did_you_mean?: string, no_hits?: array<string, mixed>} */
         return $this->execJson($cmd)['search'];
     }
 

@@ -96,6 +96,7 @@ You can filter on four fields: those that `fields` maps to `tenant_id`, `categor
 
 ### A document I expect is not found
 
+- Search with [`explain: true`](searching.md#why-a-search-found-nothing). When nothing is found, the response says why.
 - Look at it: `curl http://127.0.0.1:7700/indexes/products/documents/1`. If it is there, the filter or the words do not match it.
 - A field in `stored` is kept but not searched. To find documents by its words, [put it in `title`, `code` or `body`](fields.md#searching-tags).
 - A word is found in all its forms, but not by a part of it: `mug` does not find "mugshot". [`mug*` and `*shot*`](searching.md#query-syntax) do.

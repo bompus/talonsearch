@@ -1028,6 +1028,7 @@ fn write_search_response_json(
         || resp.profile.is_some()
         || !resp.corrected.is_empty()
         || resp.did_you_mean.is_some()
+        || resp.no_hits.is_some()
         || resp
             .hits
             .iter()

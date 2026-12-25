@@ -1050,6 +1050,9 @@ impl Serialize for Mapped<SearchResponse> {
         if let Some(text) = &self.inner.did_you_mean {
             m.serialize_entry("did_you_mean", text)?;
         }
+        if let Some(why) = &self.inner.no_hits {
+            m.serialize_entry("no_hits", why)?;
+        }
         m.end()
     }
 }

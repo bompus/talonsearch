@@ -15,6 +15,7 @@ export type {
   IndexStatsResponse,
   MultiSearchItem,
   NativeStatsResponse,
+  NoHits,
   QueryKind,
   ScoreExplain,
   SearchProfile,
