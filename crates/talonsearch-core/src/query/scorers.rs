@@ -31,8 +31,8 @@ pub(super) fn search_l1_match_all(
     let effective_sort = if sort_by == SortBy::Relevance { SortBy::IdAsc } else { sort_by };
     // Zero-bitmap fast path when facets are not requested and filter is absent or contiguous:
     // avoids allocating a full `0..doc_count` RoaringBitmap (166 MB -> <1 KB at 10M) for both
-    // IdAsc/IdDesc AND YearDesc/YearAsc, with O(limit) early exit when docids are monotonic or
-    // an ext-ID permutation is already resident.
+    // IdAsc/IdDesc AND YearDesc/YearAsc, with early exit when docids are monotonic or
+    // the range is wide.
     if facet_bm_out.is_none() && filter_bm.is_none() {
         let (lo, hi_excl) = match filter_range {
             Some((lo, hi)) => (lo, hi.saturating_add(1).min(seg.meta.doc_count)),
@@ -88,10 +88,10 @@ pub(super) fn search_l1_match_all(
                 }
                 let n = seg.meta.doc_count as usize;
                 let wide_range = (hi_excl - lo) as usize >= (n >> 2).max(1);
-                if wide_range && seg.has_mmap_ext_id_perm() {
+                if wide_range {
                     if asc {
                         for rank in 0..n {
-                            let d = seg.mmap_ext_id_perm_at(rank);
+                            let d = seg.doc_at_id_rank(rank);
                             if d >= lo && d < hi_excl && (!has_ts || !tombstones.contains(d)) {
                                 out.push(ScoredDoc::unscored(d));
                                 if out.len() >= limit {
@@ -101,7 +101,7 @@ pub(super) fn search_l1_match_all(
                         }
                     } else {
                         for rank in (0..n).rev() {
-                            let d = seg.mmap_ext_id_perm_at(rank);
+                            let d = seg.doc_at_id_rank(rank);
                             if d >= lo && d < hi_excl && (!has_ts || !tombstones.contains(d)) {
                                 out.push(ScoredDoc::unscored(d));
                                 if out.len() >= limit {
@@ -111,30 +111,6 @@ pub(super) fn search_l1_match_all(
                         }
                     }
                     return (out, total);
-                }
-                if wide_range {
-                    if let Some(perm) = seg.ext_id_perm_if_loaded() {
-                        if asc {
-                            for &d in perm {
-                                if d >= lo && d < hi_excl && (!has_ts || !tombstones.contains(d)) {
-                                    out.push(ScoredDoc::unscored(d));
-                                    if out.len() >= limit {
-                                        break;
-                                    }
-                                }
-                            }
-                        } else {
-                            for &d in perm.iter().rev() {
-                                if d >= lo && d < hi_excl && (!has_ts || !tombstones.contains(d)) {
-                                    out.push(ScoredDoc::unscored(d));
-                                    if out.len() >= limit {
-                                        break;
-                                    }
-                                }
-                            }
-                        }
-                        return (out, total);
-                    }
                 }
                 let pairs = top_k_by_ext_id(
                     seg,
@@ -365,10 +341,7 @@ pub(super) fn search_l1_terms_general(
     let mut settled: Option<Vec<ScoredDoc>> = None;
     let mut threshold = if can_prune && !boosted { initial_threshold } else { 0.0f32 };
     let mut total = 0u64;
-    let exact_fw_ub = |term_idf: f32, mft: Option<[u8; 3]>, fw: FieldWeights| -> f32 {
-        let Some([mt, mc, mb]) = mft else {
-            return term_idf * 2.200_1;
-        };
+    let exact_fw_ub = |term_idf: f32, [mt, mc, mb]: [u8; 3], fw: FieldWeights| -> f32 {
         if (mt == 255 && fw.title > 0.0)
             || (mc == 255 && fw.code > 0.0)
             || (mb == 255 && fw.body > 0.0)
@@ -409,8 +382,7 @@ pub(super) fn search_l1_terms_general(
                 let prox_unit = 0.85 * idf_sum;
                 let max_base_sum =
                     exact_fw_ub(m0.term_idf, mft0, fw) + exact_fw_ub(m1.term_idf, mft1, fw);
-                let both_code_possible =
-                    mft0.is_none_or(|m| m[1] > 0) && mft1.is_none_or(|m| m[1] > 0);
+                let both_code_possible = mft0[1] > 0 && mft1[1] > 0;
                 let min_title_wf = if both_code_possible { 2.0 } else { 1.0 };
                 let non_title_max = max_base_sum + prox_unit * min_title_wf;
                 let max_both_title_score = max_base_sum + prox_unit * 3.0;

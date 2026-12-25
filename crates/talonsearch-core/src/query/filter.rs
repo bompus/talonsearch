@@ -519,10 +519,10 @@ pub(super) fn select_sorted_docs(
             // reading every match's ID.
             let docs = u64::from(seg.meta.doc_count);
             let want = (limit as u64).min(matched.len());
-            if seg.has_mmap_ext_id_perm() && want * docs < matched.len() * matched.len() {
+            if !seg.docids_monotonic() && want * docs < matched.len() * matched.len() {
                 let n = docs as usize;
                 return (0..n)
-                    .map(|i| seg.mmap_ext_id_perm_at(if asc { i } else { n - 1 - i }))
+                    .map(|i| seg.doc_at_id_rank(if asc { i } else { n - 1 - i }))
                     .filter(|&d| matched.contains(d))
                     .take(limit)
                     .map(|d| ScoredDoc::with_score(d, score_of(d)))

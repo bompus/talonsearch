@@ -148,9 +148,7 @@ type Found = (u32, u32);
 
 /// Whether some document in `seg` has the stem in the fields searched.
 fn in_fields(seg: &MmapSegment, tid: u32, field_mask: FieldMask) -> bool {
-    let Some([title, code, body]) = seg.dict.max_field_tfs(tid) else {
-        return true;
-    };
+    let [title, code, body] = seg.dict.max_field_tfs(tid);
     match field_mask {
         FieldMask::All => true,
         FieldMask::TitleAndCode => title > 0 || code > 0,

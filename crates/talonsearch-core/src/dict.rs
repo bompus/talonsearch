@@ -761,10 +761,8 @@ impl BlockGrams {
     }
 }
 
-const TERM_DICT_MAGIC: u32 = 0x544C_4E35;
-const TERM_DICT_MAGIC_V6: u32 = 0x544C_4E36;
-const TERM_DICT_MAGIC_V7: u32 = 0x544C_4E37;
-const TERM_DICT_V7_HDR: usize = 32;
+const TERM_DICT_MAGIC: u32 = 0x544C_4E37;
+const TERM_DICT_HDR: usize = 32;
 const INFIX_DICT_MAGIC: u32 = 0x544C_4935;
 
 fn write_fc(buf: &mut Vec<u8>, fc: &FrontCodedStrings) {
@@ -863,10 +861,11 @@ impl DictChunk {
     }
 }
 
+/// The stems of a segment (`dict.zst`), mapped into memory. Opening it unpacks nothing: each chunk is
+/// unpacked by the first search that needs it.
 #[derive(Debug)]
-struct LazyTermDict {
+pub struct TermDict {
     mmap: Mmap,
-    num_terms: u32,
     num_chunks: u32,
     chunk_terms: u32,
     chunk_offsets_start: usize,
@@ -879,23 +878,27 @@ struct LazyTermDict {
     title_metas: OnceLock<Vec<(u32, TermMeta)>>,
 }
 
-impl LazyTermDict {
-    fn from_mmap(mmap: Mmap) -> io::Result<Self> {
-        if mmap.len() < TERM_DICT_V7_HDR {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "truncated dict.zst v7 header"));
+impl TermDict {
+    pub fn open_file(file: &File) -> io::Result<Self> {
+        #[expect(unsafe_code, reason = "read-only mmap of immutable dict.zst segment file")]
+        let mmap = unsafe { Mmap::map(file)? };
+        if mmap.len() < TERM_DICT_HDR {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "truncated dict.zst header"));
         }
-        let num_terms = u32::from_le_bytes(mmap[4..8].try_into().unwrap());
+        if u32::from_le_bytes(mmap[0..4].try_into().unwrap()) != TERM_DICT_MAGIC {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "bad dict.zst magic"));
+        }
         let num_chunks = u32::from_le_bytes(mmap[8..12].try_into().unwrap());
         let chunk_terms = u32::from_le_bytes(mmap[12..16].try_into().unwrap());
         let title_section_offset = u64::from_le_bytes(mmap[16..24].try_into().unwrap()) as usize;
         let title_section_len = u32::from_le_bytes(mmap[24..28].try_into().unwrap()) as usize;
         if chunk_terms == 0 {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "dict.zst v7 zero chunk_terms"));
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "dict.zst zero chunk_terms"));
         }
         let n_off = (num_chunks as usize)
             .checked_add(1)
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "dict.zst chunk overflow"))?;
-        let chunk_offsets_start = TERM_DICT_V7_HDR;
+        let chunk_offsets_start = TERM_DICT_HDR;
         let first_key_offsets_start = chunk_offsets_start
             .checked_add(n_off.checked_mul(4).ok_or_else(|| {
                 io::Error::new(io::ErrorKind::InvalidData, "dict.zst offset table overflow")
@@ -907,10 +910,7 @@ impl LazyTermDict {
             io::Error::new(io::ErrorKind::InvalidData, "dict.zst key table overflow")
         })?;
         if first_keys_start > mmap.len() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "truncated dict.zst v7 directory",
-            ));
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "truncated dict.zst directory"));
         }
         let last_fk_pos = first_key_offsets_start + (num_chunks as usize) * 4;
         let first_keys_bytes_len =
@@ -929,16 +929,12 @@ impl LazyTermDict {
             io::Error::new(io::ErrorKind::InvalidData, "dict.zst title section overflow")
         })?;
         if chunks_end > mmap.len() || title_end > mmap.len() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "truncated dict.zst v7 payload",
-            ));
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "truncated dict.zst payload"));
         }
         let mut chunks = Vec::with_capacity(num_chunks as usize);
         chunks.resize_with(num_chunks as usize, OnceLock::new);
         Ok(Self {
             mmap,
-            num_terms,
             num_chunks,
             chunk_terms,
             chunk_offsets_start,
@@ -992,25 +988,13 @@ impl LazyTermDict {
     }
 }
 
+/// The stems of a segment that is being written.
 #[derive(Debug)]
-struct EagerTermDict {
+pub struct NewTermDict {
     terms: FrontCodedStrings,
     term_metas: Vec<TermMeta>,
     term_max_field_tfs: Vec<[u8; 3]>,
     title_metas: Vec<(u32, TermMeta)>,
-}
-
-#[derive(Debug)]
-enum TermDictInner {
-    Eager(Box<EagerTermDict>),
-    Lazy(Box<LazyTermDict>),
-}
-
-/// Core stem dictionary (`dict.zst`): mmap-backed lazy chunked v7 on disk (`O(1)` open, ~30 µs
-/// per cold chunk) with transparent fallback for legacy single-stream v5/v6 segments.
-#[derive(Debug)]
-pub struct TermDict {
-    inner: TermDictInner,
 }
 
 fn decode_title_metas_zstd(comp: &[u8]) -> io::Result<Vec<(u32, TermMeta)>> {
@@ -1044,13 +1028,13 @@ pub struct InfixDict {
     title_code_tables: bool,
 }
 
-/// Builds the split `TermDict` (stems + posting/position offsets) and `InfixDict` (surfaces)
+/// Builds the split `NewTermDict` (stems + posting/position offsets) and `InfixDict` (surfaces)
 /// in parallel without allocating a global `stem -> tid` HashMap, `gram_map`, or query-time block indexes.
 pub fn build_dicts(
     sorted_terms: &[(String, TermMeta, [u8; 3])],
     sorted_title_terms: &[(String, TermMeta)],
     sorted_surfaces: &[(String, Option<String>, bool)],
-) -> (TermDict, InfixDict) {
+) -> (NewTermDict, InfixDict) {
     let build_term = || {
         let num_terms = sorted_terms.len();
         let mut term_metas = Vec::with_capacity(num_terms);
@@ -1074,14 +1058,7 @@ pub fn build_dicts(
             sorted_terms.iter().map(|(s, _, _)| s.as_str()),
             num_terms,
         );
-        TermDict {
-            inner: TermDictInner::Eager(Box::new(EagerTermDict {
-                terms,
-                term_metas,
-                term_max_field_tfs,
-                title_metas,
-            })),
-        }
+        NewTermDict { terms, term_metas, term_max_field_tfs, title_metas }
     };
 
     let build_infix = || {
@@ -1133,126 +1110,87 @@ pub fn build_dicts(
 
 impl TermDict {
     #[inline]
-    pub fn num_terms(&self) -> usize {
-        match &self.inner {
-            TermDictInner::Eager(e) => e.term_metas.len(),
-            TermDictInner::Lazy(l) => l.num_terms as usize,
-        }
-    }
-
-    #[inline]
     pub fn lookup_term(&self, key: &str) -> Option<(u32, TermMeta)> {
-        match &self.inner {
-            TermDictInner::Eager(e) => {
-                let tid = e.terms.lookup(key.as_bytes())?;
-                Some((tid, e.term_metas[tid as usize]))
-            }
-            TermDictInner::Lazy(l) => {
-                if l.num_chunks == 0 {
-                    return None;
-                }
-                let kb = key.as_bytes();
-                let mut lo = 0usize;
-                let mut hi = l.num_chunks as usize;
-                while lo < hi {
-                    let mid = lo + ((hi - lo) >> 1);
-                    if l.chunk_first_key(mid) <= kb {
-                        lo = mid + 1;
-                    } else {
-                        hi = mid;
-                    }
-                }
-                if lo == 0 {
-                    return None;
-                }
-                let ci = lo - 1;
-                let chunk = l.get_chunk(ci);
-                let local_tid = chunk.terms.lookup(kb)?;
-                let global_tid = (ci as u32) * l.chunk_terms + local_tid;
-                Some((global_tid, chunk.term_metas[local_tid as usize]))
+        let kb = key.as_bytes();
+        let (mut lo, mut hi) = (0, self.num_chunks as usize);
+        while lo < hi {
+            let mid = lo + ((hi - lo) >> 1);
+            if self.chunk_first_key(mid) <= kb {
+                lo = mid + 1;
+            } else {
+                hi = mid;
             }
         }
+        let ci = lo.checked_sub(1)?;
+        let chunk = self.get_chunk(ci);
+        let local_tid = chunk.terms.lookup(kb)?;
+        Some((ci as u32 * self.chunk_terms + local_tid, chunk.term_metas[local_tid as usize]))
     }
 
     /// The ID of the first term that is not before `key`, or how many terms there are.
     pub(crate) fn lower_bound(&self, key: &[u8]) -> u32 {
-        match &self.inner {
-            TermDictInner::Eager(e) => e.terms.lower_bound(key),
-            TermDictInner::Lazy(l) => {
-                let (mut lo, mut hi) = (0, l.num_chunks as usize);
-                while lo < hi {
-                    let mid = lo + ((hi - lo) >> 1);
-                    if l.chunk_first_key(mid) < key {
-                        lo = mid + 1;
-                    } else {
-                        hi = mid;
-                    }
-                }
-                let Some(chunk) = lo.checked_sub(1) else {
-                    return 0;
-                };
-                chunk as u32 * l.chunk_terms + l.get_chunk(chunk).terms.lower_bound(key)
+        let (mut lo, mut hi) = (0, self.num_chunks as usize);
+        while lo < hi {
+            let mid = lo + ((hi - lo) >> 1);
+            if self.chunk_first_key(mid) < key {
+                lo = mid + 1;
+            } else {
+                hi = mid;
             }
         }
+        let Some(chunk) = lo.checked_sub(1) else {
+            return 0;
+        };
+        chunk as u32 * self.chunk_terms + self.get_chunk(chunk).terms.lower_bound(key)
+    }
+
+    /// The chunk that holds a term, and where in it.
+    #[inline]
+    fn chunk_of(&self, tid: u32) -> (&DictChunk, usize) {
+        (self.get_chunk((tid / self.chunk_terms) as usize), (tid % self.chunk_terms) as usize)
     }
 
     #[inline]
     pub fn term_meta(&self, tid: u32) -> TermMeta {
-        match &self.inner {
-            TermDictInner::Eager(e) => e.term_metas[tid as usize],
-            TermDictInner::Lazy(l) => {
-                let ci = (tid / l.chunk_terms) as usize;
-                let li = (tid % l.chunk_terms) as usize;
-                l.get_chunk(ci).term_metas[li]
-            }
-        }
+        let (chunk, i) = self.chunk_of(tid);
+        chunk.term_metas[i]
     }
 
     #[inline]
     pub fn get_term_cached<'a>(&'a self, tid: u32, cache: &'a mut TermStringCache) -> &'a str {
-        match &self.inner {
-            TermDictInner::Eager(e) => cache.fc_cache.get(&e.terms, tid),
-            TermDictInner::Lazy(l) => {
-                let ci = (tid / l.chunk_terms) as usize;
-                let li = tid % l.chunk_terms;
-                if cache.chunk_idx != ci {
-                    cache.fc_cache.reset();
-                    cache.chunk_idx = ci;
-                }
-                cache.fc_cache.get(&l.get_chunk(ci).terms, li)
-            }
+        let ci = (tid / self.chunk_terms) as usize;
+        if cache.chunk_idx != ci {
+            cache.fc_cache.reset();
+            cache.chunk_idx = ci;
         }
+        cache.fc_cache.get(&self.get_chunk(ci).terms, tid % self.chunk_terms)
     }
 
     #[inline]
     pub fn lookup_title_meta(&self, tid: u32) -> Option<TermMeta> {
-        let slice = match &self.inner {
-            TermDictInner::Eager(e) => e.title_metas.as_slice(),
-            TermDictInner::Lazy(l) => l.title_metas(),
-        };
-        slice.binary_search_by_key(&tid, |&(id, _)| id).ok().map(|i| slice[i].1)
+        let metas = self.title_metas();
+        metas.binary_search_by_key(&tid, |&(id, _)| id).ok().map(|i| metas[i].1)
     }
 
+    /// The most often that one document has the term in its title, code and body, 255 for more.
     #[inline]
-    pub fn max_field_tfs(&self, tid: u32) -> Option<[u8; 3]> {
-        match &self.inner {
-            TermDictInner::Eager(e) => e.term_max_field_tfs.get(tid as usize).copied(),
-            TermDictInner::Lazy(l) => {
-                let ci = (tid / l.chunk_terms) as usize;
-                let li = (tid % l.chunk_terms) as usize;
-                l.get_chunk(ci).term_max_field_tfs.get(li).copied()
-            }
-        }
+    pub fn max_field_tfs(&self, tid: u32) -> [u8; 3] {
+        let (chunk, i) = self.chunk_of(tid);
+        chunk.term_max_field_tfs[i]
     }
 
-    /// Serializes `TermDict` into block-indexed lazy-open v7 format (`TERM_DICT_MAGIC_V7`):
-    /// an uncompressed chunk-first-key directory followed by independent Zstd-compressed chunks
-    /// of 1,024 terms and a separate Zstd frame for `title_metas`.
+    /// How many chunks are unpacked.
+    #[cfg(test)]
+    fn decoded_chunk_count(&self) -> usize {
+        self.chunks.iter().filter(|c| c.get().is_some()).count()
+    }
+}
+
+impl NewTermDict {
+    /// The bytes of `dict.zst`: an uncompressed directory with the first key of each chunk, then
+    /// Zstd-compressed chunks of 1,024 terms, and a Zstd frame of its own for `title_metas`.
     pub fn serialize_zstd(&self) -> io::Result<Vec<u8>> {
-        let TermDictInner::Eager(eager) = &self.inner else {
-            return Err(io::Error::other("cannot re-serialize lazy TermDict"));
-        };
-        let EagerTermDict { terms, term_metas, term_max_field_tfs, title_metas } = eager.as_ref();
+        let Self { terms, term_metas, term_max_field_tfs, title_metas } = self;
         let num_terms = term_metas.len();
         let num_chunks = num_terms.div_ceil(DICT_CHUNK_TERMS);
         let total_fc_blocks = terms.block_offsets.len().saturating_sub(1);
@@ -1294,12 +1232,8 @@ impl TermDict {
                 m.write_to(&mut raw);
             }
             for plane in 0..3 {
-                if term_max_field_tfs.len() == num_terms {
-                    for mft in &term_max_field_tfs[start_tid..end_tid] {
-                        raw.push(mft[plane]);
-                    }
-                } else {
-                    raw.resize(raw.len() + cnt, 255);
+                for mft in &term_max_field_tfs[start_tid..end_tid] {
+                    raw.push(mft[plane]);
                 }
             }
             zstd::encode_all(raw.as_slice(), DICT_ZSTD_LEVEL)
@@ -1323,11 +1257,10 @@ impl TermDict {
 
         let total_chunks_bytes: usize = comp_chunks.iter().map(Vec::len).sum();
         let dir_bytes = (num_chunks + 1) * 8 + first_keys.len();
-        let mut out = Vec::with_capacity(
-            TERM_DICT_V7_HDR + dir_bytes + total_chunks_bytes + title_comp.len(),
-        );
-        let title_section_offset = (TERM_DICT_V7_HDR + dir_bytes + total_chunks_bytes) as u64;
-        out.extend_from_slice(&TERM_DICT_MAGIC_V7.to_le_bytes());
+        let mut out =
+            Vec::with_capacity(TERM_DICT_HDR + dir_bytes + total_chunks_bytes + title_comp.len());
+        let title_section_offset = (TERM_DICT_HDR + dir_bytes + total_chunks_bytes) as u64;
+        out.extend_from_slice(&TERM_DICT_MAGIC.to_le_bytes());
         out.extend_from_slice(&(num_terms as u32).to_le_bytes());
         out.extend_from_slice(&(num_chunks as u32).to_le_bytes());
         out.extend_from_slice(&(DICT_CHUNK_TERMS as u32).to_le_bytes());
@@ -1340,7 +1273,7 @@ impl TermDict {
             out.extend_from_slice(&ch_acc.to_le_bytes());
             ch_acc = ch_acc
                 .checked_add(ch.len() as u32)
-                .ok_or_else(|| io::Error::other("dict.zst v7 exceeds 4 GiB"))?;
+                .ok_or_else(|| io::Error::other("dict.zst exceeds 4 GiB"))?;
         }
         out.extend_from_slice(&ch_acc.to_le_bytes());
         for &fko in &first_key_offsets {
@@ -1352,75 +1285,6 @@ impl TermDict {
         }
         out.extend_from_slice(&title_comp);
         Ok(out)
-    }
-
-    /// Opens `dict.zst` via `mmap`: O(1) lazy block-indexed open for v7 (`TERM_DICT_MAGIC_V7`),
-    /// with transparent fallback to eager streaming decode for legacy v5/v6 segments.
-    pub fn open_file(file: &File) -> io::Result<Self> {
-        #[expect(unsafe_code, reason = "read-only mmap of immutable dict.zst segment file")]
-        let mmap = unsafe { Mmap::map(file)? };
-        if mmap.len() >= TERM_DICT_V7_HDR
-            && u32::from_le_bytes(mmap[0..4].try_into().unwrap()) == TERM_DICT_MAGIC_V7
-        {
-            return Ok(Self {
-                inner: TermDictInner::Lazy(Box::new(LazyTermDict::from_mmap(mmap)?)),
-            });
-        }
-        Self::deserialize_zstd_reader(Cursor::new(&mmap[..]))
-    }
-
-    pub fn deserialize_zstd_reader<R: Read>(reader: R) -> io::Result<Self> {
-        let mut r = BufReader::with_capacity(64 * 1024, zstd::stream::read::Decoder::new(reader)?);
-        let magic = read_u32_stream(&mut r)?;
-        if magic != TERM_DICT_MAGIC && magic != TERM_DICT_MAGIC_V6 {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "bad dict.zst magic"));
-        }
-        let terms = read_fc_stream(&mut r)?;
-        let tm_len = read_u32_stream(&mut r)? as usize;
-        let mut term_metas = Vec::with_capacity(tm_len);
-        let mut mbuf = [0u8; TermMeta::BYTES];
-        for _ in 0..tm_len {
-            r.read_exact(&mut mbuf)?;
-            term_metas.push(TermMeta::read_from(&mbuf));
-        }
-        let title_len = read_u32_stream(&mut r)? as usize;
-        let mut title_metas = Vec::with_capacity(title_len);
-        let mut acc_tid = 0u32;
-        for _ in 0..title_len {
-            acc_tid = acc_tid
-                .checked_add(read_varint_stream(&mut r)?)
-                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "title tid overflow"))?;
-            r.read_exact(&mut mbuf)?;
-            title_metas.push((acc_tid, TermMeta::read_from(&mbuf)));
-        }
-        let term_max_field_tfs = if magic == TERM_DICT_MAGIC_V6 {
-            let mut p0 = vec![0u8; tm_len];
-            let mut p1 = vec![0u8; tm_len];
-            let mut p2 = vec![0u8; tm_len];
-            r.read_exact(&mut p0)?;
-            r.read_exact(&mut p1)?;
-            r.read_exact(&mut p2)?;
-            (0..tm_len).map(|i| [p0[i], p1[i], p2[i]]).collect()
-        } else {
-            Vec::new()
-        };
-        Ok(Self {
-            inner: TermDictInner::Eager(Box::new(EagerTermDict {
-                terms,
-                term_metas,
-                term_max_field_tfs,
-                title_metas,
-            })),
-        })
-    }
-
-    /// Number of v7 chunks currently decompressed in memory (`0` immediately after lazy open).
-    #[cfg(test)]
-    pub fn decoded_chunk_count(&self) -> usize {
-        match &self.inner {
-            TermDictInner::Eager(_) => 0,
-            TermDictInner::Lazy(l) => l.chunks.iter().filter(|c| c.get().is_some()).count(),
-        }
     }
 }
 
@@ -1524,8 +1388,6 @@ impl InfixDict {
             prev_sm = i64::from(sm);
         }
 
-        // An empty gram table. Versions that read one here can do without it.
-        raw.extend_from_slice(&[0u8; 8]);
         zstd::encode_all(raw.as_slice(), DICT_ZSTD_LEVEL)
     }
 
@@ -1574,7 +1436,6 @@ impl InfixDict {
             surface_meta.push(acc_sm as u32);
         }
 
-        // Older segments have a gram table after this. `block_grams` replaces it.
         Ok(Self::new(surfaces, surface_meta))
     }
 }
@@ -1584,34 +1445,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn reads_surfaces_from_a_segment_that_stored_a_gram_table() {
-        let terms = [("leave".to_owned(), TermMeta::new_pulsed(1, 3, 1), [1, 0, 2])];
-        let (_, infix) = build_dicts(&terms, &[], &[("leave".to_owned(), None, true)]);
-        let mut raw = zstd::decode_all(infix.serialize_zstd().unwrap().as_slice()).unwrap();
-        raw.truncate(raw.len() - 8);
-        raw.extend_from_slice(&1u32.to_le_bytes());
-        write_varint(pack_gram_key(b"lea"), &mut raw);
-        write_varint(1, &mut raw);
-        raw.extend_from_slice(&1u32.to_le_bytes());
-        raw.push(0);
-        let old = zstd::encode_all(raw.as_slice(), DICT_ZSTD_LEVEL).unwrap();
-        let read = InfixDict::deserialize_zstd_reader(old.as_slice()).unwrap();
-        assert_eq!(read.surfaces.lookup(b"leave"), Some(0));
-        assert!(read.surface_in_title_code(0));
-    }
-
-    #[test]
-    fn lazy_v7_dict_decodes_only_touched_chunk_on_cold_open() {
+    fn a_lookup_unpacks_one_chunk() {
         let sorted_terms: Vec<(String, TermMeta, [u8; 3])> = (0..3500u32)
             .map(|i| (format!("term_{i:05}"), TermMeta::new_pulsed(i, 3, i), [1, 0, 2]))
             .collect();
         let (td, _) = build_dicts(&sorted_terms, &[], &[]);
         let bytes = td.serialize_zstd().unwrap();
-        let tmp = std::env::temp_dir().join(format!("talon_dict_v7_{}.zst", std::process::id()));
+        let tmp = std::env::temp_dir().join(format!("talon_dict_{}.zst", std::process::id()));
         std::fs::write(&tmp, &bytes).unwrap();
 
         let opened = TermDict::open_file(&File::open(&tmp).unwrap()).unwrap();
-        assert_eq!(opened.num_terms(), 3500);
         assert_eq!(opened.decoded_chunk_count(), 0, "cold open must decode 0 chunks");
 
         // Key smaller than first term returns None with 0 chunks decoded.
@@ -1626,7 +1469,7 @@ mod tests {
 
         let mut cache = TermStringCache::default();
         assert_eq!(opened.get_term_cached(2500, &mut cache), "term_02500");
-        assert_eq!(opened.max_field_tfs(2500), Some([1, 0, 2]));
+        assert_eq!(opened.max_field_tfs(2500), [1, 0, 2]);
         assert_eq!(opened.decoded_chunk_count(), 1);
 
         let _ = std::fs::remove_file(&tmp);

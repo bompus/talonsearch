@@ -678,7 +678,7 @@ impl EngineCore {
         let mut tombstones = Vec::with_capacity(entries.len());
         for entry in &entries {
             // Reuse unchanged immutable mmap segments (preserving lazy infix, filter cache, and
-            // ext_id_perm) instead of re-opening and re-decompressing from disk on every flush.
+            // ID order) instead of re-opening and re-decompressing from disk on every flush.
             let reused = prev.and_then(|(prev_entries, prev_segs)| {
                 prev_entries
                     .iter()
@@ -2730,7 +2730,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("talon_perm_fw_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
 
-        // Interleaved tenants force non-monotonic clustered docids.bin with mmap ext_id_perm.
+        // Interleaved tenants force non-monotonic clustered docids.bin that lists the ID order.
         let mut docs = Vec::new();
         for i in 1u64..=80 {
             let tenant = ((80 - i) % 5 + 1) as u32;
@@ -2766,12 +2766,12 @@ mod tests {
         let (eng, _) =
             TalonEngine::build_from_docs_with_schema(&docs, &dir, IndexSchema::default(), 2)
                 .unwrap();
-        assert!(eng.snap.load().segments[0].has_mmap_ext_id_perm());
+        assert!(!eng.snap.load().segments[0].docids_monotonic());
         assert_eq!(eng.get_doc(250).unwrap().id, 250);
         assert_eq!(eng.get_doc(800).unwrap().id, 800);
         assert!(eng.get_doc(9999).is_none());
 
-        // C2 match-all id_asc/id_desc via mmap_ext_id_perm (wide) and narrow tenant filter.
+        // C2 match-all id_asc/id_desc by the listed ID order (wide) and narrow tenant filter.
         let mut r_asc = parse_query("*", 5);
         r_asc.sort_by = SortBy::IdAsc;
         assert_eq!(
@@ -2827,23 +2827,7 @@ mod tests {
             }
         }
 
-        // Backward-compatibility: strip mmap ext_id_perm from docids.bin and clear flag byte 10.
         drop(eng);
-        let docids_path = dir.join("seg_1").join("docids.bin");
-        let mut raw = fs::read(&docids_path).unwrap();
-        assert_eq!(raw[10], 1);
-        raw[10] = 0;
-        raw.truncate(raw.len() - docs.len() * 4);
-        fs::write(&docids_path, &raw).unwrap();
-        let eng_legacy = TalonEngine::open(&dir).unwrap();
-        assert!(!eng_legacy.snap.load().segments[0].has_mmap_ext_id_perm());
-        assert_eq!(eng_legacy.get_doc(250).unwrap().id, 250);
-        assert_eq!(
-            eng_legacy.search(&r_asc).hits.iter().map(|h| h.id).collect::<Vec<_>>(),
-            vec![10, 20, 30, 40, 50]
-        );
-
-        drop(eng_legacy);
         let _ = fs::remove_dir_all(&dir);
     }
 

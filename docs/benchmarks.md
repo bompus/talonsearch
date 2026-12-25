@@ -220,6 +220,6 @@ In this run, a common word takes 0.001 ms in process, a Boolean OR 0.012 ms, a p
 
 ## Notes & limits
 
-- **Storage & execution details:** See [docs/architecture.md](architecture.md) for the `segment-v2.2` / `dict.zst` v7 layout, disk breakdown, and memory architecture.
+- **Storage & execution details:** See [docs/architecture.md](architecture.md) for the `segment-v2.2` / `dict.zst` layout, disk breakdown, and memory architecture.
 - **Q3 ranking note:** TalonSearch's Q3 Boolean OR latency includes its default `3×` title-weighted proximity boost via exact title-first Block-Max WAND.
 - **Limits:** Synthetic English corpora do not replace domain-specific relevance testing or CJK tokenization (18 Snowball stemmers are built in). Contiguous-range ACL pushdown depends on the clustering prefix `(tenant_id, status, year DESC, id)`; filters off that prefix fall back automatically to cached Roaring bitmaps.

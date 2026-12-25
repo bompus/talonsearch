@@ -1,6 +1,6 @@
 # TalonSearch Architecture & Storage Layout
 
-This document describes TalonSearch's workspace layout, on-disk `segment-v2.2` / `dict.zst` v7 format, and query execution internals. For usage and APIs, see the [documentation](README.md).
+This document describes TalonSearch's workspace layout, on-disk `segment-v2.2` / `dict.zst` format, and query execution internals. For usage and APIs, see the [documentation](README.md).
 
 ## Workspace layout
 
@@ -26,7 +26,7 @@ This document describes TalonSearch's workspace layout, on-disk `segment-v2.2` /
 
 Each immutable segment directory holds mmap-backed files read without copying into heap memory until touched:
 
-- **`dict.zst` (v7 block-indexed):** Uncompressed chunk-first-key directory followed by independent Zstd-compressed chunks of 1,024 front-coded stems, 16-byte packed `TermMeta` (`df`, posting/position offsets, `max_q6`, inline `df == 1` singleton pulsing), per-term max field TFs, and a separate lazy Zstd frame for `title_metas`. Opening a segment is `O(1)` (`0` chunks decompressed on cold open; single-query CLI opens decode only the touched 1,024-term chunk). Transparently falls back to legacy v5/v6 single-stream dictionaries.
+- **`dict.zst`:** Uncompressed chunk-first-key directory followed by independent Zstd-compressed chunks of 1,024 front-coded stems, 16-byte packed `TermMeta` (`df`, posting/position offsets, `max_q6`, inline `df == 1` singleton pulsing), per-term max field TFs, and a separate lazy Zstd frame for `title_metas`. Opening a segment is `O(1)` (`0` chunks decompressed on cold open; single-query CLI opens decode only the touched 1,024-term chunk).
 - **`postings.bin` & `title_postings.bin`:** 128-doc blocks with varint-delta block headers, adaptive PFOR-BP128 doc deltas and flipped mixed TFs with SIMD prefix-sum decoding, and stride-32 skip tables storing per-stride `max_qtf` and title/code bitmasks. Documents are clustered at build time by `(tenant_id, status, year DESC, id)` so common multi-tenant ACL filters collapse to contiguous doc-ID ranges.
 - **`positions.bin` & `title_positions.bin`:** Zero-Zstd adaptive PFOR-BP128 unshifted positions with all-single-position and sparse/bitmap tags for fast phrase and proximity checks.
 - **`docids.bin`:** `O(1)` internal-to-external ID lookup: nothing per document when IDs are consecutive, 4 bytes when their range fits in 32 bits, 8 bytes otherwise. When documents are not stored in ID order, a sorted ID permutation (4 bytes per document) follows in the same file, for `O(log N)` point lookups (`getDoc`, updates, deletes) through mmap, without loading into heap RAM.
@@ -47,5 +47,5 @@ Each immutable segment directory holds mmap-backed files read without copying in
 
 ## Disk & memory profile
 
-- **Disk (`33.83 MiB` for 200,000 benchmark documents):** `positions.bin` `11.64 MiB`, `postings.bin` `11.45 MiB`, `docstore.bin` `5.85 MiB` (`+ 126 KB` idx/dict), `title_postings.bin` `1.70 MiB` + `title_positions.bin` `0.86 MiB`, `docids.bin` `1.53 MiB`, `dict.zst` `0.56 MiB` (v7 chunked), `roaring.bin` `0.12 MiB`, `infix.zst` `0.05 MiB`.
+- **Disk (`33.83 MiB` for 200,000 benchmark documents):** `positions.bin` `11.64 MiB`, `postings.bin` `11.45 MiB`, `docstore.bin` `5.85 MiB` (`+ 126 KB` idx/dict), `title_postings.bin` `1.70 MiB` + `title_positions.bin` `0.86 MiB`, `docids.bin` `1.53 MiB`, `dict.zst` `0.56 MiB`, `roaring.bin` `0.12 MiB`, `infix.zst` `0.05 MiB`.
 - **Server memory (`talonsearchd`):** 27 MiB at 1,000,000 benchmark documents and 204 MiB across 24 segments at 10,000,000, after queries, with `epoll`/`poll` idle keep-alive multiplexing holding up to 10,000 concurrent idle sockets on Unix (`1,024` on Windows).

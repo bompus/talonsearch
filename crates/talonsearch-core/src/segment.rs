@@ -30,9 +30,6 @@ use std::sync::{Arc, LazyLock, OnceLock};
 
 pub const DOC_STORE_BLOCK_SIZE: usize = 8;
 
-const fn default_segment_docstore_block_size() -> u16 {
-    DOC_STORE_BLOCK_SIZE as u16
-}
 /// Maximum live docs packed into one compacted segment wave (~256 MiB raw / ~400K docs).
 /// Keeps compaction peak RAM strictly bounded at O(1 wave) even on 10M+ document indexes,
 /// while compacting <= 400K-doc indexes into a single optimal segment.
@@ -289,10 +286,8 @@ pub struct SegmentMeta {
     pub avgdl_body: f32,
     pub unique_stems: u32,
     pub unique_surfaces: u32,
-    #[serde(default = "default_segment_docstore_block_size")]
     pub docstore_block_size: u16,
-    /// Size of the documents before compression. 0 in segments written before it was recorded.
-    #[serde(default)]
+    /// Size of the documents before compression.
     pub raw_bytes: u64,
 }
 
@@ -642,11 +637,10 @@ impl DocIdWriter {
         } else {
             DOCID_MODE_RAW_U64
         };
-        let has_perm = !self.monotonic && doc_count > 0;
         let mut w = BufWriter::with_capacity(256 * 1024, File::create(path)?);
         w.write_all(&DOCID_MAGIC.to_le_bytes())?;
         w.write_all(&doc_count.to_le_bytes())?;
-        w.write_all(&[mode, u8::from(self.monotonic), u8::from(has_perm), 0])?;
+        w.write_all(&[mode, u8::from(self.monotonic), 0, 0])?;
         w.write_all(&min_id.to_le_bytes())?;
         w.write_all(&max_id.to_le_bytes())?;
         w.write_all(&0u32.to_le_bytes())?;
@@ -663,7 +657,7 @@ impl DocIdWriter {
                 }
             }
         }
-        if has_perm {
+        if !self.monotonic {
             let mut perm: Vec<u32> = (0..doc_count).collect();
             perm.par_sort_unstable_by_key(|&internal| self.ids[internal as usize]);
             for internal in perm {
@@ -1202,7 +1196,7 @@ fn finalize_chunks_to_segment(
         || {
             let (term_dict, infix_dict) =
                 build_dicts(&all_terms, &all_title_terms, &sorted_surfaces);
-            let counts = (term_dict.num_terms() as u32, infix_dict.surface_meta.len() as u32);
+            let counts = (all_terms.len() as u32, infix_dict.surface_meta.len() as u32);
             let (dz, iz) =
                 rayon::join(|| term_dict.serialize_zstd(), || infix_dict.serialize_zstd());
             (dz, iz, counts)
@@ -3145,12 +3139,10 @@ pub struct MmapSegment {
     pub docids_mmap: Mmap,
     docids_mode: u8,
     docids_monotonic: bool,
-    docids_perm_offset: Option<usize>,
+    /// Where the documents are listed in the order of their IDs, when that is another order.
+    docids_perm_offset: usize,
     pub min_ext_id: u64,
     pub max_ext_id: u64,
-    /// Lazily constructed sorted permutation (`4 B/doc`, 0 disk) for O(log N) reverse lookup on
-    /// clustered (non-monotonic) segments. Never allocated for read-only search queries.
-    ext_id_perm: OnceLock<Vec<u32>>,
     pub dict: TermDict,
     infix_file: Mutex<File>,
     infix_lazy: OnceLock<InfixDict>,
@@ -3217,7 +3209,6 @@ impl MmapSegment {
         let docids_count = u32::from_le_bytes(docids_mmap[4..8].try_into().unwrap()) as usize;
         let docids_mode = docids_mmap[8];
         let docids_monotonic = docids_mmap[9] != 0;
-        let docids_has_perm = docids_mmap[10] != 0;
         let min_ext_id = u64::from_le_bytes(docids_mmap[12..20].try_into().unwrap());
         let max_ext_id = u64::from_le_bytes(docids_mmap[20..28].try_into().unwrap());
         let needed_docids_len = match docids_mode {
@@ -3226,26 +3217,12 @@ impl MmapSegment {
             DOCID_MODE_RAW_U64 => DOCID_FILE_HDR + docids_count * 8,
             _ => return Err(io::Error::new(io::ErrorKind::InvalidData, "bad docids.bin mode")),
         };
-        if docids_mmap.len() < needed_docids_len || docids_count != meta.doc_count as usize {
+        let order_len = if docids_monotonic { 0 } else { docids_count * 4 };
+        if docids_mmap.len() < needed_docids_len + order_len
+            || docids_count != meta.doc_count as usize
+        {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "truncated docids.bin"));
         }
-        let docids_perm_offset = if docids_has_perm {
-            let perm_end = docids_count
-                .checked_mul(4)
-                .and_then(|n| needed_docids_len.checked_add(n))
-                .ok_or_else(|| {
-                    io::Error::new(io::ErrorKind::InvalidData, "docids.bin perm overflow")
-                })?;
-            if docids_mmap.len() < perm_end {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "truncated docids.bin perm",
-                ));
-            }
-            Some(needed_docids_len)
-        } else {
-            None
-        };
 
         let dict = TermDict::open_file(&File::open(index_dir.join("dict.zst"))?)?;
         // Keep open fds / mmaps for lazy files so live readers survive compaction unlinking old dirs.
@@ -3280,10 +3257,9 @@ impl MmapSegment {
             docids_mmap,
             docids_mode,
             docids_monotonic,
-            docids_perm_offset,
+            docids_perm_offset: needed_docids_len,
             min_ext_id,
             max_ext_id,
-            ext_id_perm: OnceLock::new(),
             dict,
             infix_file,
             infix_lazy: OnceLock::new(),
@@ -3405,19 +3381,10 @@ impl MmapSegment {
         self.docids_monotonic
     }
 
+    /// The document with the `rank`-th smallest ID. Only for a segment that is not `docids_monotonic`.
     #[inline]
-    pub fn ext_id_perm_if_loaded(&self) -> Option<&[u32]> {
-        self.ext_id_perm.get().map(Vec::as_slice)
-    }
-
-    #[inline]
-    pub const fn has_mmap_ext_id_perm(&self) -> bool {
-        self.docids_perm_offset.is_some()
-    }
-
-    #[inline]
-    pub fn mmap_ext_id_perm_at(&self, rank: usize) -> u32 {
-        let base = self.docids_perm_offset.unwrap();
+    pub fn doc_at_id_rank(&self, rank: usize) -> u32 {
+        let base = self.docids_perm_offset;
         let p = base + rank * 4;
         u32::from_le_bytes(self.docids_mmap[p..p + 4].try_into().unwrap())
     }
@@ -3487,15 +3454,6 @@ impl MmapSegment {
         }
     }
 
-    /// The documents in the order of their IDs, for a segment that does not store that order.
-    fn sorted_perm(&self) -> &[u32] {
-        self.ext_id_perm.get_or_init(|| {
-            let mut p: Vec<u32> = (0..self.meta.doc_count).collect();
-            p.sort_unstable_by_key(|&internal| self.external_id(internal));
-            p
-        })
-    }
-
     /// Finds many IDs at once. `ids` ascend, each with a number of the caller's; `found` gets that
     /// number and the document. Reads this segment's IDs in order when that takes fewer steps than
     /// a search for each.
@@ -3515,14 +3473,9 @@ impl MmapSegment {
             }
             return;
         }
-        let perm = (!self.docids_monotonic && self.docids_perm_offset.is_none())
-            .then(|| self.sorted_perm());
         let at = |rank: usize| {
-            let internal = match perm {
-                Some(p) => p[rank],
-                None if self.docids_monotonic => rank as u32,
-                None => self.mmap_ext_id_perm_at(rank),
-            };
+            let internal =
+                if self.docids_monotonic { rank as u32 } else { self.doc_at_id_rank(rank) };
             (self.external_id(internal), internal)
         };
         let mut rank = 0;
@@ -3542,7 +3495,7 @@ impl MmapSegment {
     }
 
     /// Resolves an external `u64` ID to its L1 internal doc ordinal in O(1) when consecutive or
-    /// O(log N) via direct binary search (monotonic) / lazy 4 B/doc sorted permutation (clustered).
+    /// O(log N) with a binary search.
     pub fn find_internal_id_by_ext_id(&self, ext_id: u64) -> Option<u32> {
         if !self.may_contain_ext_id(ext_id) {
             return None;
@@ -3551,41 +3504,18 @@ impl MmapSegment {
             let off = ext_id - self.min_ext_id;
             return (off < u64::from(self.meta.doc_count)).then_some(off as u32);
         }
-        let n = self.meta.doc_count as usize;
-        if self.docids_monotonic {
-            let mut lo = 0usize;
-            let mut hi = n;
-            while lo < hi {
-                let mid = lo + ((hi - lo) >> 1);
-                let v = self.external_id(mid as u32);
-                match v.cmp(&ext_id) {
-                    std::cmp::Ordering::Less => lo = mid + 1,
-                    std::cmp::Ordering::Greater => hi = mid,
-                    std::cmp::Ordering::Equal => return Some(mid as u32),
-                }
+        let (mut lo, mut hi) = (0, self.meta.doc_count as usize);
+        while lo < hi {
+            let mid = lo + ((hi - lo) >> 1);
+            let internal =
+                if self.docids_monotonic { mid as u32 } else { self.doc_at_id_rank(mid) };
+            match self.external_id(internal).cmp(&ext_id) {
+                std::cmp::Ordering::Less => lo = mid + 1,
+                std::cmp::Ordering::Greater => hi = mid,
+                std::cmp::Ordering::Equal => return Some(internal),
             }
-            return None;
         }
-        if let Some(perm_base) = self.docids_perm_offset {
-            let mut lo = 0usize;
-            let mut hi = n;
-            while lo < hi {
-                let mid = lo + ((hi - lo) >> 1);
-                let p = perm_base + mid * 4;
-                let internal = u32::from_le_bytes(self.docids_mmap[p..p + 4].try_into().unwrap());
-                let v = self.external_id(internal);
-                match v.cmp(&ext_id) {
-                    std::cmp::Ordering::Less => lo = mid + 1,
-                    std::cmp::Ordering::Greater => hi = mid,
-                    std::cmp::Ordering::Equal => return Some(internal),
-                }
-            }
-            return None;
-        }
-        let perm = self.sorted_perm();
-        perm.binary_search_by_key(&ext_id, |&internal| self.external_id(internal))
-            .ok()
-            .map(|idx| perm[idx])
+        None
     }
 
     /// Number of compressed blocks in `docstore.bin`.
