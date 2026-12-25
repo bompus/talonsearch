@@ -537,6 +537,9 @@ pub struct ParsedSearchRequest {
     /// [`SearchResponse::did_you_mean`]. Not together with `correct_typos`.
     #[serde(default)]
     pub suggest_spelling: bool,
+    /// Refuses a `query` with a sign that has no effect, such as `@titel mug` or an open quote.
+    #[serde(default)]
+    pub strict_syntax: bool,
 }
 
 impl Default for ParsedSearchRequest {
@@ -561,6 +564,7 @@ impl Default for ParsedSearchRequest {
             profile: false,
             correct_typos: false,
             suggest_spelling: false,
+            strict_syntax: false,
         }
     }
 }
@@ -571,6 +575,9 @@ impl ParsedSearchRequest {
     pub fn into_search_request(self, mapper: &DocMapper) -> Result<SearchRequest, String> {
         let query = mapper.rewrite_query(&self.query);
         let mut req = crate::parser::parse_query(&query, self.limit.clamp(1, MAX_SEARCH_LIMIT));
+        if self.strict_syntax {
+            crate::syntax::check(&self.query, &req, mapper)?;
+        }
         req.offset = self.offset.min(MAX_SEARCH_OFFSET);
         req.filter = self.filter;
         if !self.exclude_terms.is_empty() {

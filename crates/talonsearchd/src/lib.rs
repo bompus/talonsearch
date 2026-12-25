@@ -43,7 +43,7 @@ use talonsearch_core::{
 const MAX_HTTP_BODY_BYTES: usize = 64 * 1024 * 1024;
 const MAX_HTTP_HEADER_BYTES: usize = 16 * 1024;
 const MAX_MSEARCH_BATCH: usize = 128;
-const GET_OPTIONS: &str = "q, query, tenant_id, status, category, year_min, year_max, sort_by, limit, offset, exact_total, need_exact_total, facets, need_facets, proximity, enable_proximity_boost, highlight_body, snippets, highlight_pre, highlight_post, snippet_chars, include_docs, explain, profile, correct_typos, suggest_spelling, w_title, w_code, w_body";
+const GET_OPTIONS: &str = "q, query, tenant_id, status, category, year_min, year_max, sort_by, limit, offset, exact_total, need_exact_total, facets, need_facets, proximity, enable_proximity_boost, highlight_body, snippets, highlight_pre, highlight_post, snippet_chars, include_docs, explain, profile, correct_typos, suggest_spelling, strict_syntax, w_title, w_code, w_body";
 const COMPLETE_OPTIONS: &str = "q, query, tenant_id, status, category, year_min, year_max, limit";
 const METRICS_TYPE: &str = "Content-Type: text/plain; version=0.0.4; charset=utf-8";
 #[cfg(unix)]
@@ -465,6 +465,9 @@ struct FlatSearchBody {
     correct_typos: bool,
     #[serde(default)]
     suggest_spelling: bool,
+    /// Only for `q`: a structured search has no syntax that could be wrong.
+    #[serde(default)]
+    strict_syntax: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -557,6 +560,7 @@ impl FlatSearchBody {
             profile: self.profile,
             correct_typos: self.correct_typos,
             suggest_spelling: self.suggest_spelling,
+            strict_syntax: self.strict_syntax,
         }
         .into_search_request(mapper)
     }
@@ -785,6 +789,7 @@ fn parse_get_search_query(qs: &str, mapper: &DocMapper) -> Result<SearchRequest,
     let mut profile = false;
     let mut correct_typos = false;
     let mut suggest_spelling = false;
+    let mut strict_syntax = false;
     let mut highlight_pre: Option<String> = None;
     let mut highlight_post: Option<String> = None;
     let mut snippet_chars: Option<usize> = None;
@@ -869,6 +874,9 @@ fn parse_get_search_query(qs: &str, mapper: &DocMapper) -> Result<SearchRequest,
             "suggest_spelling" if !val.is_empty() => {
                 suggest_spelling = parse_bool_param(raw_k, &val)?;
             }
+            "strict_syntax" if !val.is_empty() => {
+                strict_syntax = parse_bool_param(raw_k, &val)?;
+            }
             // On an index with a field called `profile`, this is a filter. Such an index takes the
             // option in a POST body only.
             "profile" if !mapper.has_field("profile") => {
@@ -909,6 +917,7 @@ fn parse_get_search_query(qs: &str, mapper: &DocMapper) -> Result<SearchRequest,
             | "explain"
             | "correct_typos"
             | "suggest_spelling"
+            | "strict_syntax"
             | "highlight_pre"
             | "highlight_post"
             | "snippet_chars"
@@ -970,6 +979,7 @@ fn parse_get_search_query(qs: &str, mapper: &DocMapper) -> Result<SearchRequest,
         profile,
         correct_typos,
         suggest_spelling,
+        strict_syntax,
     }
     .into_search_request(mapper)
 }

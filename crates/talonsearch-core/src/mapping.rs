@@ -368,6 +368,17 @@ impl DocMapper {
         out
     }
 
+    /// The names that `@name` in the text of a search can have.
+    pub(crate) fn text_fields(&self) -> Vec<&str> {
+        let text = |m: &&SlotMap| matches!(m.slot, Slot::Title | Slot::Code | Slot::Body);
+        let mut out = Vec::new();
+        for m in self.slots.iter().filter(text) {
+            out.push(m.slot.name());
+            out.extend(m.sources.iter().map(String::as_str).filter(|s| *s != m.slot.name()));
+        }
+        out
+    }
+
     /// Fields to read from a table: `(name, required)`. Names the schema mentions are required;
     /// engine names it leaves out are read only when the table has them.
     pub fn source_columns(&self) -> Vec<(String, bool)> {

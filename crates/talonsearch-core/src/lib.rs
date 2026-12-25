@@ -32,6 +32,7 @@ pub mod query;
 pub mod schema;
 pub mod segment;
 pub mod shm;
+mod syntax;
 
 /// SemVer crate version (`CARGO_PKG_VERSION`).
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

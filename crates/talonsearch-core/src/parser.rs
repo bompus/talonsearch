@@ -109,17 +109,9 @@ pub(crate) fn parse_noting_words<'q>(
                     expect_not = true;
                 } else if expect_not {
                     expect_not = false;
-                    let clean: String = tok.chars().filter(|c| c.is_alphanumeric()).collect();
-                    let clean = lowercase(&clean);
-                    if !clean.is_empty() {
-                        exclude_terms.push(clean);
-                    }
+                    exclude(tok, &mut exclude_terms);
                 } else if let Some(ex) = tok.strip_prefix('-') {
-                    let clean: String = ex.chars().filter(|c| c.is_alphanumeric()).collect();
-                    let clean = lowercase(&clean);
-                    if !clean.is_empty() {
-                        exclude_terms.push(clean);
-                    }
+                    exclude(ex, &mut exclude_terms);
                 } else {
                     tail_ok = false;
                     break;
@@ -204,20 +196,12 @@ pub(crate) fn parse_noting_words<'q>(
         }
         if expect_not {
             expect_not = false;
-            for part in raw_tok.split(|c: char| !c.is_alphanumeric()) {
-                if !part.is_empty() {
-                    exclude_terms.push(lowercase(part));
-                }
-            }
+            exclude(raw_tok, &mut exclude_terms);
             continue;
         }
         if let Some(ex) = raw_tok.strip_prefix('-') {
             if !ex.is_empty() {
-                for part in ex.split(|c: char| !c.is_alphanumeric()) {
-                    if !part.is_empty() {
-                        exclude_terms.push(lowercase(part));
-                    }
-                }
+                exclude(ex, &mut exclude_terms);
                 continue;
             }
         }
@@ -246,6 +230,12 @@ pub(crate) fn parse_noting_words<'q>(
         exclude_terms,
         true,
     )
+}
+
+/// Adds the words of `token`, which punctuation can separate, to the excluded ones.
+fn exclude(token: &str, exclude_terms: &mut Vec<String>) {
+    let words = token.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty());
+    exclude_terms.extend(words.map(lowercase));
 }
 
 /// Parses single-infix (`*needle*`) and multi-term infix (`*a*|*b*` OR, `*a* *b*` / `*a* AND *b*`
@@ -277,20 +267,12 @@ fn try_parse_infix_query(rest: &str, field_mask: FieldMask) -> Option<(QueryKind
         }
         if expect_not {
             expect_not = false;
-            for part in raw_tok.split(|c: char| !c.is_alphanumeric()) {
-                if !part.is_empty() {
-                    exclude_terms.push(lowercase(part));
-                }
-            }
+            exclude(raw_tok, &mut exclude_terms);
             continue;
         }
         if let Some(ex) = raw_tok.strip_prefix('-') {
             if !ex.is_empty() {
-                for part in ex.split(|c: char| !c.is_alphanumeric()) {
-                    if !part.is_empty() {
-                        exclude_terms.push(lowercase(part));
-                    }
-                }
+                exclude(ex, &mut exclude_terms);
                 continue;
             }
         }
@@ -327,4 +309,17 @@ fn try_parse_infix_query(rest: &str, field_mask: FieldMask) -> Option<(QueryKind
         QueryKind::InfixTerms { needles, require_all: !saw_or, field_mask, highlight_body: false },
         exclude_terms,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_query;
+
+    #[test]
+    fn excluded_words_are_split_at_punctuation_after_any_search() {
+        for start in ["mug", "\"red mug\"", "\"red mug\"~2", "*mu* *ed*"] {
+            let req = parse_query(&format!("{start} -E-mail NOT a_b"), 5);
+            assert_eq!(req.exclude_terms, ["e", "mail", "a", "b"], "{start}");
+        }
+    }
 }
