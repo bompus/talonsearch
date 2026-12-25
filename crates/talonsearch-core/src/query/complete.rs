@@ -134,17 +134,21 @@ fn in_memory(
     if l0.is_empty() {
         return Vec::new();
     }
-    let l0 = l0.read();
     let is_asked =
         |stem: &str| starts.iter().any(|s| stem.starts_with(s)) || short.iter().any(|s| s == stem);
-    let words = l0.postings.iter().filter(|(stem, _)| is_asked(stem));
-    let found = words.map(|(stem, docs)| {
-        let docs = docs.iter().map(|p| p.local_idx);
-        let docs = docs.filter(|&d| L0Memtable::matches_filter(&l0.docs[d as usize], filter));
-        let places: Vec<Place> = docs.clone().take(PLACES).map(|doc| (MEMORY, doc)).collect();
-        (stem.clone(), docs.count() as f64, places)
-    });
-    found.filter(|(_, _, places)| !places.is_empty()).collect()
+    let mut found = Vec::new();
+    for part in l0.read().iter() {
+        for (stem, docs) in part.postings.iter().filter(|(stem, _)| is_asked(stem)) {
+            let allowed = |&d: &u32| part.allows(d, filter);
+            let docs = docs.iter().map(|p| p.local_idx).filter(allowed);
+            let slots = docs.clone().map(|d| part.base + d);
+            let places: Vec<Place> = slots.take(PLACES).map(|slot| (MEMORY, slot)).collect();
+            if !places.is_empty() {
+                found.push((stem.clone(), docs.count() as f64, places));
+            }
+        }
+    }
+    found
 }
 
 /// For each stem, the words in some texts that start with what was typed, and how often.

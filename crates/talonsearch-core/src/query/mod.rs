@@ -1214,7 +1214,7 @@ fn execute_search_multi_inner(
                         let averages = [m.avgdl_title, m.avgdl_code, m.avgdl_body];
                         (seg.get_doc_by_internal_id(h.internal_doc), averages)
                     }
-                    None => (l0.doc_at(h.internal_doc), l0.avgdl()),
+                    None => (l0.doc_at(h.internal_doc), l0.avgdl_at(h.internal_doc)),
                 };
                 let Some(doc) = doc else {
                     return (None, None, None);

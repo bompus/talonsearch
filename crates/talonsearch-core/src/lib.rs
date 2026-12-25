@@ -1118,7 +1118,7 @@ impl EngineCore {
         // An empty WAL has no scores to keep, so its next documents use the new averages.
         let (next_l0, next_len) =
             tail.as_ref().map_or((&*cur.l0, cur.wal_offset), |t| (&t.l0, t.len));
-        let wal_avgdl = if next_len == 0 { meta.avgdl() } else { next_l0.avgdl() };
+        let wal_avgdl = if next_len == 0 { meta.avgdl() } else { next_l0.wal_avgdl() };
         let written = Self::write_manifest_atomic(
             &self.root_dir,
             &EngineManifest {
@@ -1146,12 +1146,13 @@ impl EngineCore {
             let (l0, len) = self
                 .replace_wal(t)
                 .inspect_err(|_| self.half_published.store(true, Ordering::Release))?;
-            l0.set_avgdl(wal_avgdl);
             (Arc::new(l0), len)
         } else {
-            cur.l0.set_avgdl(wal_avgdl);
             (Arc::clone(&cur.l0), cur.wal_offset)
         };
+        if wal_offset == 0 {
+            l0.set_avgdl(wal_avgdl);
+        }
         self.snap.store(Arc::new(EngineSnapshot {
             generation,
             wal_offset,

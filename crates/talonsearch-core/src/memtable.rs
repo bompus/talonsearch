@@ -13,10 +13,10 @@ use std::fmt;
 use std::fs::{File, OpenOptions};
 use std::hash::Hasher;
 use std::io::{Read, Seek, SeekFrom, Write};
-use std::ops::Range;
+use std::ops::{Deref, Range};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 /// Length, checksum and tag before each payload.
 const WAL_FRAME_HEAD: usize = 9;
@@ -84,7 +84,7 @@ pub struct L0Doc {
     pub live: bool,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct L0Inner {
     pub docs: Vec<L0Doc>,
     /// Live documents of each customer.
@@ -97,6 +97,8 @@ pub struct L0Inner {
     /// The positions of the postings that have several, one after another.
     positions: Vec<u32>,
     pub surfaces: FxHashMap<String, (String, bool)>,
+    /// The lengths of title, code and body, each added up over `docs`.
+    lengths: [u64; 3],
 }
 
 impl L0Inner {
@@ -119,24 +121,85 @@ impl L0Inner {
         }
         was_live
     }
+}
+
+/// One of the tables in memory, held for reading. Outside of it, a document's slot is `base` plus its
+/// place in the table.
+pub(crate) struct L0Part<'a> {
+    pub(crate) base: u32,
+    /// What has left the table, if it is the older one.
+    left: Option<RwLockReadGuard<'a, Left>>,
+    inner: RwLockReadGuard<'a, L0Inner>,
+}
+
+impl Deref for L0Part<'_> {
+    type Target = L0Inner;
+
+    fn deref(&self) -> &L0Inner {
+        &self.inner
+    }
+}
+
+impl L0Part<'_> {
+    fn is_live(&self, place: u32) -> bool {
+        self.docs[place as usize].live
+            && self.left.as_ref().is_none_or(|left| !left.places[place as usize])
+    }
+
+    /// Whether a search with `filter` may find the document at a place in this table.
+    pub(crate) fn allows(&self, place: u32, filter: &FilterSpec) -> bool {
+        self.is_live(place) && filter.matches_doc(&self.docs[place as usize].doc)
+    }
+
+    fn len(&self) -> usize {
+        self.id_to_local.len() - self.left.as_ref().map_or(0, |left| left.count)
+    }
 
     /// How many documents in `plist` are live. Replaced and deleted ones stay in it until a flush.
     fn live_df(&self, plist: &[L0Posting]) -> u32 {
         // Every live document has an entry in `id_to_local`, and no other has.
-        if self.id_to_local.len() == self.docs.len() {
+        if self.len() == self.docs.len() {
             return plist.len() as u32;
         }
-        plist.iter().filter(|p| self.docs[p.local_idx as usize].live).count() as u32
+        plist.iter().filter(|p| self.is_live(p.local_idx)).count() as u32
     }
 
+    /// How many documents a customer has.
+    fn count_of(&self, customer: u32) -> u32 {
+        let gone = self.left.as_ref().and_then(|left| left.customers.get(&customer));
+        self.customers.get(&customer).map_or(0, |n| n - gone.unwrap_or(&0))
+    }
+
+    /// The slots that a search leaves out.
     fn excluded<'a>(&self, exclude: L0Exclude<'a>) -> Cow<'a, FxHashSet<u32>> {
         match exclude {
             L0Exclude::Slots(slots) => Cow::Borrowed(slots),
             L0Exclude::Stems(stems) => {
                 let lists = stems.iter().filter_map(|st| self.postings.get(st));
-                Cow::Owned(lists.flatten().map(|p| p.local_idx).collect())
+                Cow::Owned(lists.flatten().map(|p| self.base + p.local_idx).collect())
             }
         }
+    }
+}
+
+/// The tables in memory at one moment, the older one first.
+pub(crate) struct L0Parts<'a>([Option<L0Part<'a>>; 2]);
+
+impl<'a> L0Parts<'a> {
+    pub(crate) fn iter(&self) -> impl Iterator<Item = &L0Part<'a>> {
+        self.0.iter().flatten()
+    }
+
+    /// The table that has a slot, and the place there.
+    fn at(&self, slot: u32) -> Option<(&L0Part<'a>, usize)> {
+        let part = self.iter().filter(|p| p.base <= slot).last()?;
+        let place = (slot - part.base) as usize;
+        (place < part.docs.len()).then_some((part, place))
+    }
+
+    /// How many live documents have `stem`.
+    fn live_df(&self, stem: &str) -> u32 {
+        self.iter().map(|p| p.postings.get(stem).map_or(0, |list| p.live_df(list))).sum()
     }
 }
 
@@ -208,25 +271,161 @@ pub(crate) fn read_wal(path: &Path, from: u64, upto: u64) -> std::io::Result<Vec
     Ok(raw)
 }
 
-/// Lock-light mutable L0 memtable + CRC32-framed append-only WAL with crash recovery and live tailing.
-///
-/// Searches take only `inner`, and nothing holds `inner` while it waits for the disk.
-pub struct L0Memtable {
+/// The write-ahead log that both tables in memory write to, or none in a reader.
+#[derive(Default)]
+pub(crate) struct WalLog {
+    /// Held from the append until the change is in memory, so both take changes in the same order.
+    wal: Mutex<Option<Wal>>,
+    /// A second handle on the file, so waiting for the disk needs no lock a write uses.
+    file: Option<File>,
+    /// Bytes handed to the operating system.
+    written: AtomicU64,
+    /// Bytes known to be on disk. Held during the disk sync, so callers that arrive meanwhile share
+    /// the next one.
+    synced: Mutex<u64>,
+}
+
+impl WalLog {
+    /// A log that goes on after the first `len` bytes of `path`, and drops what follows them.
+    pub(crate) fn open(path: &Path, len: u64) -> std::io::Result<Self> {
+        let mut f = OpenOptions::new().create(true).write(true).truncate(false).open(path)?;
+        if f.metadata()?.len() > len {
+            // Truncate torn trailing bytes so subsequent writes remain readable after restart.
+            f.set_len(len)?;
+        }
+        f.seek(SeekFrom::Start(len))?;
+        Ok(Self {
+            file: Some(f.try_clone()?),
+            written: AtomicU64::new(len),
+            wal: Mutex::new(Some(Wal { file: f, len, damaged: false })),
+            synced: Mutex::new(0),
+        })
+    }
+
+    fn append(&self, wal: &mut Option<Wal>, frames: &[u8]) -> std::io::Result<u64> {
+        let Some(w) = wal.as_mut() else {
+            return Ok(0);
+        };
+        w.append(frames)?;
+        self.written.store(w.len, Ordering::Release);
+        Ok(w.len)
+    }
+
+    /// Appends whole frames copied from another log, and returns the new length.
+    pub(crate) fn copy(&self, frames: &[u8]) -> std::io::Result<u64> {
+        if whole_frames(frames) != frames.len() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "the write-ahead log is damaged",
+            ));
+        }
+        self.append(&mut self.wal.lock(), frames)
+    }
+
+    /// Returns once every write that finished before the call is on disk. Searches and writes go on
+    /// meanwhile, and callers that arrive together share one disk sync.
+    pub(crate) fn sync(&self) -> std::io::Result<()> {
+        let Some(file) = &self.file else {
+            return Ok(());
+        };
+        let wanted = self.written.load(Ordering::Acquire);
+        let mut synced = self.synced.lock();
+        if *synced < wanted {
+            let upto = self.written.load(Ordering::Acquire);
+            file.sync_data()?;
+            *synced = upto;
+        }
+        Ok(())
+    }
+}
+
+/// Documents in memory and their words.
+pub(crate) struct L0Table {
     /// Average field lengths that word counts here are scaled by. They stay the same for as long as
-    /// the WAL does, so replaying it gives every document the same score.
+    /// the table has documents.
     avgdl: RwLock<[f32; 3]>,
     count: AtomicUsize,
     inner: RwLock<L0Inner>,
-    /// `None` for readers. Held from the append until the change is in `inner`, so both take
-    /// changes in the same order.
-    wal: Mutex<Option<Wal>>,
-    /// A second handle on the WAL, so waiting for the disk needs no lock a write uses.
-    wal_file: Option<File>,
-    /// Bytes handed to the operating system.
-    wal_written: AtomicU64,
-    /// Bytes known to be on disk. Held during the disk sync, so callers that arrive meanwhile share
-    /// the next one.
-    wal_synced: Mutex<u64>,
+}
+
+impl L0Table {
+    fn new(avgdl: [f32; 3]) -> Self {
+        Self {
+            avgdl: RwLock::new(avgdl),
+            count: AtomicUsize::new(0),
+            inner: RwLock::new(L0Inner::default()),
+        }
+    }
+
+    /// How many documents came in, and the lengths of their fields added up.
+    pub(crate) fn lengths(&self) -> (usize, [u64; 3]) {
+        let inner = self.inner.read();
+        (inner.docs.len(), inner.lengths)
+    }
+
+    pub(crate) fn live_docs(&self) -> Vec<Arc<DocInput>> {
+        let inner = self.inner.read();
+        inner.docs.iter().filter(|d| d.live).map(|d| Arc::clone(&d.doc)).collect()
+    }
+}
+
+/// The table that a flush is moving to a segment. It does not change any more, because searches that
+/// began before the flush read it without the table for new documents.
+pub(crate) struct Older {
+    pub(crate) table: Arc<L0Table>,
+    left: RwLock<Left>,
+    /// How many documents are left here and in the table for new ones. In one number, or one on its
+    /// way from here to there would count twice.
+    live: AtomicUsize,
+    /// How long the log was when the last document came in.
+    pub(crate) wal_end: u64,
+}
+
+/// The documents of a table that were deleted, or replaced by one in the next table, since a flush
+/// began.
+struct Left {
+    /// Whether the document at each place has.
+    places: Vec<bool>,
+    count: usize,
+    /// How many of each customer.
+    customers: FxHashMap<u32, u32>,
+}
+
+impl Left {
+    fn add(&mut self, table: &L0Inner, id: u64) {
+        let Some(&place) = table.id_to_local.get(&id) else {
+            return;
+        };
+        if !std::mem::replace(&mut self.places[place as usize], true) {
+            self.count += 1;
+            let customer = table.docs[place as usize].doc.tenant_id;
+            *self.customers.entry(customer).or_default() += 1;
+        }
+    }
+}
+
+impl Older {
+    /// The IDs of the documents that have left.
+    pub(crate) fn gone(&self) -> Vec<u64> {
+        let left = self.left.read();
+        let table = self.table.inner.read();
+        let docs = table.docs.iter().zip(&left.places);
+        docs.filter(|(_, gone)| **gone).map(|(d, _)| d.doc.id).collect()
+    }
+}
+
+/// The documents in memory and their log.
+///
+/// New ones go into `fresh`. A flush first puts an empty table there and moves the one before it, so
+/// that writes go on meanwhile and nothing is kept twice. Locks are taken in the order `Older::left`,
+/// older table, fresh table. Nothing holds one while it waits for the disk.
+pub struct L0Memtable {
+    fresh: Arc<L0Table>,
+    older: Option<Arc<Older>>,
+    /// The older table until the last flush, while a search that began before its end still reads it
+    /// together with `fresh`.
+    before: Weak<Older>,
+    wal: Arc<WalLog>,
 }
 
 impl fmt::Debug for L0Memtable {
@@ -258,22 +457,54 @@ pub(crate) fn whole_frames(raw: &[u8]) -> usize {
 
 impl L0Memtable {
     pub(crate) fn empty(avgdl: [f32; 3]) -> Self {
+        Self::with_log(avgdl, WalLog::default())
+    }
+
+    pub(crate) fn with_log(avgdl: [f32; 3], log: WalLog) -> Self {
         Self {
-            avgdl: RwLock::new(avgdl),
-            count: AtomicUsize::new(0),
-            inner: RwLock::new(L0Inner {
-                docs: Vec::new(),
-                customers: FxHashMap::default(),
-                customer_of: Vec::new(),
-                id_to_local: FxHashMap::default(),
-                postings: FxHashMap::default(),
-                positions: Vec::new(),
-                surfaces: FxHashMap::default(),
-            }),
-            wal: Mutex::new(None),
-            wal_file: None,
-            wal_written: AtomicU64::new(0),
-            wal_synced: Mutex::new(0),
+            fresh: Arc::new(L0Table::new(avgdl)),
+            older: None,
+            before: Weak::new(),
+            wal: Arc::new(log),
+        }
+    }
+
+    pub(crate) const fn older(&self) -> Option<&Arc<Older>> {
+        self.older.as_ref()
+    }
+
+    /// The table that takes new documents.
+    pub(crate) const fn fresh(&self) -> &Arc<L0Table> {
+        &self.fresh
+    }
+
+    /// The same documents, with an empty table for new ones. `wal_end` is the length of the log. The
+    /// caller keeps writes away, and there is no older table yet.
+    pub(crate) fn split(&self, wal_end: u64, avgdl: [f32; 3]) -> Self {
+        debug_assert!(self.older.is_none(), "two flushes at once");
+        let table = Arc::clone(&self.fresh);
+        let places = vec![false; table.inner.read().docs.len()];
+        let left = RwLock::new(Left { places, count: 0, customers: FxHashMap::default() });
+        Self {
+            fresh: Arc::new(L0Table::new(avgdl)),
+            older: Some(Arc::new(Older {
+                table,
+                left,
+                live: AtomicUsize::new(self.len()),
+                wal_end,
+            })),
+            before: Weak::new(),
+            wal: Arc::clone(&self.wal),
+        }
+    }
+
+    /// Only what came in since `split`, with a log that has only that.
+    pub(crate) fn without_older(&self, log: WalLog) -> Self {
+        Self {
+            fresh: Arc::clone(&self.fresh),
+            older: None,
+            before: self.older.as_ref().map_or_else(Weak::new, Arc::downgrade),
+            wal: Arc::new(log),
         }
     }
 
@@ -295,16 +526,7 @@ impl L0Memtable {
             let raw = read_wal(p, 0, wal_upto)?;
             committed_offset = mem.apply_frames(&raw, schema, &mut ids) as u64;
             if writable {
-                let mut f = OpenOptions::new().create(true).write(true).truncate(false).open(p)?;
-                let file_len = f.metadata()?.len();
-                if file_len > committed_offset {
-                    // Truncate torn trailing bytes so subsequent writes remain readable after restart.
-                    f.set_len(committed_offset)?;
-                }
-                f.seek(SeekFrom::Start(committed_offset))?;
-                mem.wal_file = Some(f.try_clone()?);
-                mem.wal_written = AtomicU64::new(committed_offset);
-                *mem.wal.get_mut() = Some(Wal { file: f, len: committed_offset, damaged: false });
+                mem.wal = Arc::new(WalLog::open(p, committed_offset)?);
             }
         }
 
@@ -345,60 +567,96 @@ impl L0Memtable {
             } else {
                 frames.iter().map(prepare).collect()
             };
-            self.apply_changes(changes, ids);
+            self.apply_changes(changes, |id| ids.push(id));
             if is_last {
                 return c;
             }
         }
     }
 
-    /// In this order, under one lock.
-    fn apply_changes(&self, changes: Vec<Change>, ids: &mut Vec<u64>) {
-        let mut guard = self.inner.write();
-        let (mut added, mut removed) = (0, 0);
+    /// In this order, with both tables locked, so that a search finds each document once.
+    fn apply_changes(&self, changes: impl IntoIterator<Item = Change>, mut on_id: impl FnMut(u64)) {
+        let noted = self.older.clone().or_else(|| self.before.upgrade());
+        let mut older = noted.as_ref().map(|o| (o.left.write(), o.table.inner.read()));
+        let mut fresh = self.fresh.inner.write();
         for change in changes {
-            match change {
+            let id = match change {
                 Change::Upsert(doc) => {
-                    ids.push(doc.doc.id);
-                    added += usize::from(apply_prepared_locked(&mut guard, doc));
+                    let id = doc.doc.id;
+                    apply_prepared_locked(&mut fresh, doc);
+                    id
                 }
                 Change::Delete(id) => {
-                    ids.push(id);
-                    if let Some(slot) = guard.id_to_local.remove(&id) {
-                        removed += usize::from(guard.retire(slot));
+                    if let Some(slot) = fresh.id_to_local.remove(&id) {
+                        fresh.retire(slot);
                     }
+                    id
                 }
-                Change::None => {}
+                Change::None => continue,
+            };
+            on_id(id);
+            if let Some((left, table)) = &mut older {
+                left.add(table, id);
             }
         }
-        self.count.fetch_add(added, Ordering::Release);
-        self.count.fetch_sub(removed, Ordering::Release);
+        let count = fresh.id_to_local.len();
+        self.fresh.count.store(count, Ordering::Release);
+        if let (Some(o), Some((left, table))) = (&noted, &older) {
+            o.live.store(table.id_to_local.len() - left.count + count, Ordering::Release);
+        }
     }
 
+    /// The averages that new documents get.
     pub(crate) fn avgdl(&self) -> [f32; 3] {
-        *self.avgdl.read()
+        *self.fresh.avgdl.read()
+    }
+
+    /// The averages of the document in a slot.
+    pub(crate) fn avgdl_at(&self, slot: u32) -> [f32; 3] {
+        let in_older =
+            self.older.as_ref().filter(|o| (slot as usize) < o.table.inner.read().docs.len());
+        *in_older.map_or(&self.fresh, |o| &o.table).avgdl.read()
+    }
+
+    /// The averages of the documents that the log starts with.
+    pub(crate) fn wal_avgdl(&self) -> [f32; 3] {
+        *self.older.as_ref().map_or(&self.fresh, |o| &o.table).avgdl.read()
     }
 
     /// Only while the WAL is empty.
     pub(crate) fn set_avgdl(&self, avgdl: [f32; 3]) {
-        *self.avgdl.write() = avgdl;
+        *self.fresh.avgdl.write() = avgdl;
+    }
+
+    fn tables(&self) -> impl Iterator<Item = &L0Table> {
+        self.older.iter().map(|o| &*o.table).chain([&*self.fresh])
+    }
+
+    /// Everything in memory at one moment, for as long as no write needs it.
+    pub(crate) fn read(&self) -> L0Parts<'_> {
+        let older = self.older.as_ref().map(|o| {
+            let left = Some(o.left.read());
+            L0Part { base: 0, left, inner: o.table.inner.read() }
+        });
+        let base = older.as_ref().map_or(0, |o| o.docs.len() as u32);
+        L0Parts([older, Some(L0Part { base, left: None, inner: self.fresh.inner.read() })])
     }
 
     #[inline]
     pub fn is_empty(&self) -> bool {
-        self.count.load(Ordering::Acquire) == 0
+        self.len() == 0
     }
 
     #[inline]
     pub fn len(&self) -> usize {
-        self.count.load(Ordering::Acquire)
+        self.older.as_ref().map_or(&self.fresh.count, |o| &o.live).load(Ordering::Acquire)
     }
 
     /// Total allocated slots (live + overwritten dead slots) in L0, used to bound memtable bloat
     /// under repeated hot-key updates.
     #[inline]
     pub fn total_slots(&self) -> usize {
-        self.inner.read().docs.len()
+        self.tables().map(|t| t.inner.read().docs.len()).sum()
     }
 
     #[inline]
@@ -406,8 +664,7 @@ impl L0Memtable {
         if self.is_empty() {
             return 0;
         }
-        let guard = self.inner.read();
-        guard.postings.get(stem).map_or(0, |plist| guard.live_df(plist))
+        self.read().live_df(stem)
     }
 
     /// How many documents a customer has here, and how many of them have each stem.
@@ -420,76 +677,38 @@ impl L0Memtable {
         if self.is_empty() {
             return none();
         }
-        let guard = self.inner.read();
-        let all = guard.customers.get(&customer).copied().unwrap_or(0);
-        if all == 0 {
-            return none();
+        let (mut all, mut with) = none();
+        for part in self.read().iter() {
+            let here = part.count_of(customer);
+            if here == 0 {
+                continue;
+            }
+            all += here;
+            let theirs = |p: &&L0Posting| {
+                part.customer_of[p.local_idx as usize] == Some(customer)
+                    && part.left.as_ref().is_none_or(|left| !left.places[p.local_idx as usize])
+            };
+            for (n, stem) in with.iter_mut().zip(stems) {
+                let list = part.postings.get(stem.as_ref()).map_or(&[][..], Vec::as_slice);
+                *n += list.iter().filter(theirs).count() as u32;
+            }
         }
-        let theirs = |p: &&L0Posting| guard.customer_of[p.local_idx as usize] == Some(customer);
-        let with = |stem: &S| {
-            let list = guard.postings.get(stem.as_ref()).map_or(&[][..], Vec::as_slice);
-            list.iter().filter(theirs).count() as u32
-        };
-        (all, stems.iter().map(with).collect())
+        (all, with)
     }
 
-    /// Returns once every write that finished before the call is on disk. Searches and writes go on
-    /// meanwhile, and callers that arrive together share one disk sync.
+    /// Returns once every write that finished before the call is on disk.
     pub fn sync_wal(&self) -> std::io::Result<()> {
-        let Some(file) = &self.wal_file else {
-            return Ok(());
-        };
-        let wanted = self.wal_written.load(Ordering::Acquire);
-        let mut synced = self.wal_synced.lock();
-        if *synced < wanted {
-            let upto = self.wal_written.load(Ordering::Acquire);
-            file.sync_data()?;
-            *synced = upto;
-        }
-        Ok(())
+        self.wal.sync()
     }
 
     #[cfg(test)]
     pub(crate) fn is_synced(&self) -> bool {
-        self.synced_bytes() == self.wal_written.load(Ordering::Acquire)
+        self.synced_bytes() == self.wal.written.load(Ordering::Acquire)
     }
 
     #[cfg(test)]
     pub(crate) fn synced_bytes(&self) -> u64 {
-        *self.wal_synced.lock()
-    }
-
-    /// Appends whole frames copied from another WAL and applies them here. Returns the new WAL
-    /// length and the IDs the frames wrote or deleted.
-    pub(crate) fn append_frames(
-        &self,
-        raw: &[u8],
-        schema: &IndexSchema,
-    ) -> std::io::Result<(u64, Vec<u64>)> {
-        let mut ids = Vec::new();
-        let used = self.apply_frames(raw, schema, &mut ids);
-        if used != raw.len() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "the write-ahead log is damaged",
-            ));
-        }
-        let mut wal = self.wal.lock();
-        let Some(w) = wal.as_mut() else {
-            return Err(std::io::Error::other("this write-ahead log is read-only"));
-        };
-        w.append(raw)?;
-        self.wal_written.store(w.len, Ordering::Release);
-        Ok((w.len, ids))
-    }
-
-    fn append_wal(&self, wal: &mut Option<Wal>, frames: &[u8]) -> std::io::Result<u64> {
-        let Some(w) = wal.as_mut() else {
-            return Ok(0);
-        };
-        w.append(frames)?;
-        self.wal_written.store(w.len, Ordering::Release);
-        Ok(w.len)
+        *self.wal.synced.lock()
     }
 
     /// Append a batch of CRC32-framed Upserts with a single WAL flush and single memtable lock.
@@ -515,18 +734,9 @@ impl L0Memtable {
             let prepared = docs.into_iter().map(|doc| prepare_l0_doc(doc, schema, avgdl)).collect();
             (frames, prepared)
         };
-        let mut wal = self.wal.lock();
-        let new_offset = self.append_wal(&mut wal, &frames)?;
-        let mut guard = self.inner.write();
-        let mut delta_live: usize = 0;
-        for doc in prepared {
-            if apply_prepared_locked(&mut guard, doc) {
-                delta_live += 1;
-            }
-        }
-        if delta_live > 0 {
-            self.count.fetch_add(delta_live, Ordering::Release);
-        }
+        let mut wal = self.wal.wal.lock();
+        let new_offset = self.wal.append(&mut wal, &frames)?;
+        self.apply_changes(prepared.into_iter().map(Change::Upsert), |_| {});
         Ok(new_offset)
     }
 
@@ -539,20 +749,9 @@ impl L0Memtable {
                 Ok(())
             })?;
         }
-        let mut wal = self.wal.lock();
-        let new_offset = self.append_wal(&mut wal, &frames)?;
-        let mut guard = self.inner.write();
-        let mut removed = 0usize;
-        for &doc_id in doc_ids {
-            if let Some(prev_idx) = guard.id_to_local.remove(&doc_id) {
-                if guard.retire(prev_idx) {
-                    removed += 1;
-                }
-            }
-        }
-        if removed > 0 {
-            self.count.fetch_sub(removed, Ordering::Release);
-        }
+        let mut wal = self.wal.wal.lock();
+        let new_offset = self.wal.append(&mut wal, &frames)?;
+        self.apply_changes(doc_ids.iter().map(|&id| Change::Delete(id)), |_| {});
         Ok(new_offset)
     }
 
@@ -560,46 +759,57 @@ impl L0Memtable {
         if self.is_empty() {
             return None;
         }
-        let guard = self.inner.read();
-        let &idx = guard.id_to_local.get(&doc_id)?;
-        let entry = &guard.docs[idx as usize];
-        entry.live.then(|| DocInput::clone(&entry.doc))
+        let parts = self.read();
+        let found = parts.iter().find_map(|p| {
+            let &place = p.id_to_local.get(&doc_id)?;
+            p.is_live(place).then(|| &p.docs[place as usize])
+        });
+        found.map(|entry| DocInput::clone(&entry.doc))
     }
 
-    /// The document in a slot, which never changes once written.
+    /// What `read` makes of the document in a slot, which never changes once written.
+    fn at<T>(&self, slot: u32, read: impl Fn(&DocInput) -> T) -> Option<T> {
+        self.read().at(slot).map(|(part, place)| read(&part.docs[place].doc))
+    }
+
+    /// The document in a slot.
     pub fn doc_at(&self, slot: u32) -> Option<DocInput> {
-        self.inner.read().docs.get(slot as usize).map(|d| DocInput::clone(&d.doc))
+        self.at(slot, DocInput::clone)
     }
 
     /// Where the document in a slot goes among those with equal scores.
     pub(crate) fn canonical_key_at(&self, slot: u32) -> Option<CanonicalKey> {
-        self.inner.read().docs.get(slot as usize).map(|d| canonical_key(&d.doc))
+        self.at(slot, canonical_key)
     }
 
     /// The caller's string ID of the document in a slot.
     pub fn key_at(&self, slot: u32) -> Option<String> {
-        self.inner.read().docs.get(slot as usize).map(|d| d.doc.key.clone())
+        self.at(slot, |doc| doc.key.clone())
     }
 
     /// The IDs of the documents that `filter` allows.
     pub fn live_ids(&self, filter: &FilterSpec) -> Vec<u64> {
-        let guard = self.inner.read();
-        let allowed = guard.docs.iter().filter(|d| Self::matches_filter(d, filter));
-        allowed.map(|d| d.doc.id).collect()
+        let mut ids = Vec::new();
+        for part in self.read().iter() {
+            let allowed = (0..).zip(&part.docs).filter(|&(place, _)| part.allows(place, filter));
+            ids.extend(allowed.map(|(_, d)| d.doc.id));
+        }
+        ids
     }
 
-    pub fn snapshot_live_docs(&self) -> Vec<Arc<DocInput>> {
-        let guard = self.inner.read();
-        guard.docs.iter().filter(|d| d.live).map(|d| Arc::clone(&d.doc)).collect()
-    }
-
-    pub fn matches_filter(entry: &L0Doc, filter: &FilterSpec) -> bool {
-        entry.live && filter.matches_doc(&entry.doc)
+    pub(crate) fn live_docs(&self) -> Vec<Arc<DocInput>> {
+        let mut docs = Vec::new();
+        for part in self.read().iter() {
+            let live = (0..).zip(&part.docs).filter(|&(place, _)| part.is_live(place));
+            docs.extend(live.map(|(_, d)| Arc::clone(&d.doc)));
+        }
+        docs
     }
 
     /// The slots of the documents that have any of `stems`.
     pub(crate) fn slots_with_any(&self, stems: &[String]) -> FxHashSet<u32> {
-        self.inner.read().excluded(L0Exclude::Stems(stems)).into_owned()
+        let parts = self.read();
+        parts.iter().flat_map(|p| p.excluded(L0Exclude::Stems(stems)).into_owned()).collect()
     }
 
     #[expect(
@@ -623,87 +833,92 @@ impl L0Memtable {
         if self.is_empty() || stems.is_empty() {
             return (Vec::new(), 0);
         }
-        let guard = self.inner.read();
-        let excluded = guard.excluded(exclude);
+        let parts = self.read();
         let do_prox = enable_proximity_boost && (2..=16).contains(&stems.len());
-        let mut idf_sum = 0.0f32;
-        let mut doc_scores: FxHashMap<u32, (f32, usize)> = FxHashMap::default();
-        let mut matched_lists: Vec<&[L0Posting]> =
-            Vec::with_capacity(if do_prox { stems.len() } else { 0 });
-        for (si, stem) in stems.iter().enumerate() {
-            if let Some(plist) = guard.postings.get(stem) {
-                let term_idf = term_idfs
-                    .and_then(|s| s.get(si).copied())
-                    .unwrap_or_else(|| idf(total_corpus_docs.max(1), guard.live_df(plist)));
-                idf_sum += term_idf;
-                if do_prox {
-                    matched_lists.push(plist.as_slice());
-                }
-                for p in plist {
-                    if !excluded.is_empty() && excluded.contains(&p.local_idx) {
-                        continue;
+        let (mut out, mut total) = (Vec::new(), 0u64);
+        for guard in parts.iter() {
+            let excluded = guard.excluded(exclude);
+            let mut idf_sum = 0.0f32;
+            let mut doc_scores: FxHashMap<u32, (f32, usize)> = FxHashMap::default();
+            let mut matched_lists: Vec<&[L0Posting]> =
+                Vec::with_capacity(if do_prox { stems.len() } else { 0 });
+            for (si, stem) in stems.iter().enumerate() {
+                if let Some(plist) = guard.postings.get(stem) {
+                    let term_idf = term_idfs
+                        .and_then(|s| s.get(si).copied())
+                        .unwrap_or_else(|| idf(total_corpus_docs.max(1), parts.live_df(stem)));
+                    idf_sum += term_idf;
+                    if do_prox {
+                        matched_lists.push(plist.as_slice());
                     }
-                    let pass_mask = match field_mask {
-                        FieldMask::All => true,
-                        FieldMask::TitleAndCode => (p.packed_tf() & 1) != 0,
-                        FieldMask::Title => (p.packed_tf() & 2) != 0,
-                        FieldMask::Code => guard.positions_of(p).iter().any(|&ep| (ep & 3) == 1),
-                        FieldMask::Body => guard.positions_of(p).iter().any(|&ep| (ep & 3) == 2),
-                    };
-                    if !pass_mask {
-                        continue;
-                    }
-                    let entry = &guard.docs[p.local_idx as usize];
-                    if !Self::matches_filter(entry, filter) {
-                        continue;
-                    }
-                    let sc = if let Some(fw) = field_weights {
-                        let fw = fw.sanitized();
-                        let (tf_t, tf_c, tf_b) = count_field_tfs(guard.positions_of(p));
-                        let s = bm25f_weighted_score(term_idf, tf_t, tf_c, tf_b, fw);
-                        if s <= 0.0 {
+                    for p in plist {
+                        if !excluded.is_empty() && excluded.contains(&(guard.base + p.local_idx)) {
                             continue;
                         }
-                        s
-                    } else {
-                        bm25f_score_from_qtf(term_idf, p.packed_tf())
-                    };
-                    doc_scores
-                        .entry(p.local_idx)
-                        .and_modify(|e| {
-                            e.0 += sc;
-                            e.1 += 1;
-                        })
-                        .or_insert((sc, 1));
+                        let pass_mask = match field_mask {
+                            FieldMask::All => true,
+                            FieldMask::TitleAndCode => (p.packed_tf() & 1) != 0,
+                            FieldMask::Title => (p.packed_tf() & 2) != 0,
+                            FieldMask::Code => {
+                                guard.positions_of(p).iter().any(|&ep| (ep & 3) == 1)
+                            }
+                            FieldMask::Body => {
+                                guard.positions_of(p).iter().any(|&ep| (ep & 3) == 2)
+                            }
+                        };
+                        if !pass_mask {
+                            continue;
+                        }
+                        if !guard.allows(p.local_idx, filter) {
+                            continue;
+                        }
+                        let sc = if let Some(fw) = field_weights {
+                            let fw = fw.sanitized();
+                            let (tf_t, tf_c, tf_b) = count_field_tfs(guard.positions_of(p));
+                            let s = bm25f_weighted_score(term_idf, tf_t, tf_c, tf_b, fw);
+                            if s <= 0.0 {
+                                continue;
+                            }
+                            s
+                        } else {
+                            bm25f_score_from_qtf(term_idf, p.packed_tf())
+                        };
+                        doc_scores
+                            .entry(p.local_idx)
+                            .and_modify(|e| {
+                                e.0 += sc;
+                                e.1 += 1;
+                            })
+                            .or_insert((sc, 1));
+                    }
                 }
             }
-        }
-        let can_prox = do_prox && matched_lists.len() == stems.len();
-        let mut pos_slices: Vec<&[u32]> =
-            Vec::with_capacity(if can_prox { stems.len() } else { 0 });
-        let mut total = 0u64;
-        let mut out = Vec::with_capacity(doc_scores.len().min(limit.max(1)));
-        for (idx, (mut sc, matched)) in doc_scores {
-            if !require_all || matched == stems.len() {
-                total += 1;
-                if can_prox && matched == stems.len() {
-                    pos_slices.clear();
-                    for pl in &matched_lists {
-                        if let Ok(pi) = pl.binary_search_by_key(&idx, |p| p.local_idx) {
-                            pos_slices.push(guard.positions_of(&pl[pi]));
+            let can_prox = do_prox && matched_lists.len() == stems.len();
+            let mut pos_slices: Vec<&[u32]> =
+                Vec::with_capacity(if can_prox { stems.len() } else { 0 });
+            out.reserve(doc_scores.len().min(limit.max(1)));
+            for (idx, (mut sc, matched)) in doc_scores {
+                if !require_all || matched == stems.len() {
+                    total += 1;
+                    if can_prox && matched == stems.len() {
+                        pos_slices.clear();
+                        for pl in &matched_lists {
+                            if let Ok(pi) = pl.binary_search_by_key(&idx, |p| p.local_idx) {
+                                pos_slices.push(guard.positions_of(&pl[pi]));
+                            }
+                        }
+                        if pos_slices.len() == stems.len() {
+                            if let Some(wf) = best_weighted_proximity_masked(&pos_slices, 0b111) {
+                                sc += 0.85 * idf_sum * wf;
+                            }
                         }
                     }
-                    if pos_slices.len() == stems.len() {
-                        if let Some(wf) = best_weighted_proximity_masked(&pos_slices, 0b111) {
-                            sc += 0.85 * idf_sum * wf;
-                        }
+                    let doc = &guard.docs[idx as usize].doc;
+                    if let Some(ref mut fc) = facets_out {
+                        accumulate_doc_facets(fc, doc);
                     }
+                    out.push((L0Hit::new(guard.base + idx, doc, sc, None), canonical_key(doc)));
                 }
-                let doc = &guard.docs[idx as usize].doc;
-                if let Some(ref mut fc) = facets_out {
-                    accumulate_doc_facets(fc, doc);
-                }
-                out.push((L0Hit::new(idx, doc, sc, None), canonical_key(doc)));
             }
         }
         (best_hits(out, limit), total)
@@ -731,80 +946,86 @@ impl L0Memtable {
         if self.is_empty() || groups.is_empty() {
             return (Vec::new(), 0);
         }
-        let guard = self.inner.read();
-        let excluded = guard.excluded(exclude);
+        let parts = self.read();
         let fw_sanitized = field_weights.map(FieldWeights::sanitized);
-        let mut group_scores: Vec<FxHashMap<u32, f32>> = Vec::with_capacity(groups.len());
+        let (mut out, mut total) = (Vec::new(), 0u64);
+        'parts: for guard in parts.iter() {
+            let excluded = guard.excluded(exclude);
+            let mut group_scores: Vec<FxHashMap<u32, f32>> = Vec::with_capacity(groups.len());
 
-        for g in groups {
-            let mut gmap: FxHashMap<u32, f32> = FxHashMap::default();
-            for &i in g {
-                let Some(plist) = guard.postings.get(&flat_stems[i]) else {
-                    continue;
-                };
-                let term_idf = term_idfs
-                    .and_then(|idfs| idfs.get(i).copied())
-                    .unwrap_or_else(|| idf(total_corpus_docs.max(1), guard.live_df(plist)));
-                for p in plist {
-                    if !excluded.is_empty() && excluded.contains(&p.local_idx) {
+            for g in groups {
+                let mut gmap: FxHashMap<u32, f32> = FxHashMap::default();
+                for &i in g {
+                    let Some(plist) = guard.postings.get(&flat_stems[i]) else {
                         continue;
-                    }
-                    let pass_mask = match field_mask {
-                        FieldMask::All => true,
-                        FieldMask::TitleAndCode => (p.packed_tf() & 1) != 0,
-                        FieldMask::Title => (p.packed_tf() & 2) != 0,
-                        FieldMask::Code => guard.positions_of(p).iter().any(|&ep| (ep & 3) == 1),
-                        FieldMask::Body => guard.positions_of(p).iter().any(|&ep| (ep & 3) == 2),
                     };
-                    if !pass_mask {
-                        continue;
-                    }
-                    let entry = &guard.docs[p.local_idx as usize];
-                    if !Self::matches_filter(entry, filter) {
-                        continue;
-                    }
-                    let sc = if let Some(fw) = fw_sanitized {
-                        let (tf_t, tf_c, tf_b) = count_field_tfs(guard.positions_of(p));
-                        let s = bm25f_weighted_score(term_idf, tf_t, tf_c, tf_b, fw);
-                        if s <= 0.0 {
+                    let term_idf =
+                        term_idfs.and_then(|idfs| idfs.get(i).copied()).unwrap_or_else(|| {
+                            idf(total_corpus_docs.max(1), parts.live_df(&flat_stems[i]))
+                        });
+                    for p in plist {
+                        if !excluded.is_empty() && excluded.contains(&(guard.base + p.local_idx)) {
                             continue;
                         }
-                        s
-                    } else {
-                        bm25f_score_from_qtf(term_idf, p.packed_tf())
-                    };
-                    gmap.entry(p.local_idx).and_modify(|e| *e = e.max(sc)).or_insert(sc);
+                        let pass_mask = match field_mask {
+                            FieldMask::All => true,
+                            FieldMask::TitleAndCode => (p.packed_tf() & 1) != 0,
+                            FieldMask::Title => (p.packed_tf() & 2) != 0,
+                            FieldMask::Code => {
+                                guard.positions_of(p).iter().any(|&ep| (ep & 3) == 1)
+                            }
+                            FieldMask::Body => {
+                                guard.positions_of(p).iter().any(|&ep| (ep & 3) == 2)
+                            }
+                        };
+                        if !pass_mask {
+                            continue;
+                        }
+                        if !guard.allows(p.local_idx, filter) {
+                            continue;
+                        }
+                        let sc = if let Some(fw) = fw_sanitized {
+                            let (tf_t, tf_c, tf_b) = count_field_tfs(guard.positions_of(p));
+                            let s = bm25f_weighted_score(term_idf, tf_t, tf_c, tf_b, fw);
+                            if s <= 0.0 {
+                                continue;
+                            }
+                            s
+                        } else {
+                            bm25f_score_from_qtf(term_idf, p.packed_tf())
+                        };
+                        gmap.entry(p.local_idx).and_modify(|e| *e = e.max(sc)).or_insert(sc);
+                    }
                 }
+                if gmap.is_empty() {
+                    continue 'parts;
+                }
+                group_scores.push(gmap);
             }
-            if gmap.is_empty() {
-                return (Vec::new(), 0);
-            }
-            group_scores.push(gmap);
-        }
 
-        let fewest = group_scores.iter().min_by_key(|g| g.len()).unwrap();
-        let mut total = 0u64;
-        let mut out = Vec::with_capacity(fewest.len().min(limit.max(1)));
-        for &idx in fewest.keys() {
-            // In whole numbers, as in segments, so that equal docs tie exactly in any order.
-            let mut total_sc = 0u128;
-            let mut ok = true;
-            for gm in &group_scores {
-                if let Some(&sc) = gm.get(&idx) {
-                    total_sc += whole_score(sc);
-                } else {
-                    ok = false;
-                    break;
+            let fewest = group_scores.iter().min_by_key(|g| g.len()).unwrap();
+            out.reserve(fewest.len().min(limit.max(1)));
+            for &idx in fewest.keys() {
+                // In whole numbers, as in segments, so that equal docs tie exactly in any order.
+                let mut total_sc = 0u128;
+                let mut ok = true;
+                for gm in &group_scores {
+                    if let Some(&sc) = gm.get(&idx) {
+                        total_sc += whole_score(sc);
+                    } else {
+                        ok = false;
+                        break;
+                    }
                 }
-            }
-            if ok {
-                total += 1;
-                let doc = &guard.docs[idx as usize].doc;
-                if let Some(ref mut fc) = facets_out {
-                    accumulate_doc_facets(fc, doc);
+                if ok {
+                    total += 1;
+                    let doc = &guard.docs[idx as usize].doc;
+                    if let Some(ref mut fc) = facets_out {
+                        accumulate_doc_facets(fc, doc);
+                    }
+                    let hit = L0Hit::new(guard.base + idx, doc, from_whole_score(total_sc), None);
+                    out.push((hit, canonical_key(doc)));
                 }
-                let hit = L0Hit::new(idx, doc, from_whole_score(total_sc), None);
-                out.push((hit, canonical_key(doc)));
             }
         }
         (best_hits(out, limit), total)
@@ -828,85 +1049,86 @@ impl L0Memtable {
             return (Vec::new(), 0);
         }
         let field_weights = field_weights.map(FieldWeights::sanitized);
-        let guard = self.inner.read();
-        let score_of = |idf: f32, p: &L0Posting| match field_weights {
-            Some(fw) => {
-                let (title, code, body) = count_field_tfs(guard.positions_of(p));
-                bm25f_weighted_score(idf, title, code, body, fw)
-            }
-            None => bm25f_score_from_qtf(idf, p.packed_tf()),
-        };
-        let excluded = guard.excluded(exclude);
-        let mut lists: Vec<&[L0Posting]> = Vec::with_capacity(stems.len());
-        let mut idfs: Vec<f32> = Vec::with_capacity(stems.len());
-        let n_docs = total_corpus_docs.max(1);
-        for (si, st) in stems.iter().enumerate() {
-            let Some(pl) = guard.postings.get(st) else {
-                return (Vec::new(), 0);
+        let parts = self.read();
+        let (mut out, mut total) = (Vec::new(), 0u64);
+        'parts: for guard in parts.iter() {
+            let score_of = |idf: f32, p: &L0Posting| match field_weights {
+                Some(fw) => {
+                    let (title, code, body) = count_field_tfs(guard.positions_of(p));
+                    bm25f_weighted_score(idf, title, code, body, fw)
+                }
+                None => bm25f_score_from_qtf(idf, p.packed_tf()),
             };
-            lists.push(pl.as_slice());
-            let tidf = term_idfs
-                .and_then(|s| s.get(si).copied())
-                .unwrap_or_else(|| idf(n_docs, guard.live_df(pl)));
-            idfs.push(tidf);
-        }
-        let mut cursors = vec![0usize; lists.len()];
-        let mut term_pos: Vec<&[u32]> = Vec::with_capacity(stems.len());
-        let mut out = Vec::new();
-        let mut total = 0u64;
-
-        for p0 in lists[0] {
-            let target = p0.local_idx;
-            if !excluded.is_empty() && excluded.contains(&target) {
-                continue;
-            }
-            let entry = &guard.docs[target as usize];
-            if !Self::matches_filter(entry, filter) {
-                continue;
-            }
-            let mut matched = true;
-            let mut score = score_of(idfs[0], p0);
-            term_pos.clear();
-            term_pos.push(guard.positions_of(p0));
-
-            for i in 1..lists.len() {
-                let pl = lists[i];
-                let c = &mut cursors[i];
-                while *c < pl.len() && pl[*c].local_idx < target {
-                    *c += 1;
-                }
-                if *c < pl.len() && pl[*c].local_idx == target {
-                    score += score_of(idfs[i], &pl[*c]);
-                    term_pos.push(guard.positions_of(&pl[*c]));
-                } else {
-                    matched = false;
-                    break;
-                }
-            }
-            if matched {
-                let found = if field_mask == FieldMask::All && field_weights.is_none() {
-                    match_phrase_with_slop(&term_pos, slop)
-                } else {
-                    let has = |p| field_mask.has(p) && field_weights.is_none_or(|fw| fw.has(p));
-                    // A word that the phrase repeats has one list, which is copied once.
-                    let mut wanted: FxHashMap<*const u32, Vec<u32>> = FxHashMap::default();
-                    for at in &term_pos {
-                        let keep = || at.iter().copied().filter(|&p| has(p)).collect();
-                        wanted.entry(at.as_ptr()).or_insert_with(keep);
-                    }
-                    let slices: Vec<&[u32]> =
-                        term_pos.iter().map(|at| wanted[&at.as_ptr()].as_slice()).collect();
-                    match_phrase_with_slop(&slices, slop)
+            let excluded = guard.excluded(exclude);
+            let mut lists: Vec<&[L0Posting]> = Vec::with_capacity(stems.len());
+            let mut idfs: Vec<f32> = Vec::with_capacity(stems.len());
+            let n_docs = total_corpus_docs.max(1);
+            for (si, st) in stems.iter().enumerate() {
+                let Some(pl) = guard.postings.get(st) else {
+                    continue 'parts;
                 };
-                if let Some((in_title, first_body_pos)) = found {
-                    total += 1;
-                    if let Some(ref mut fc) = facets_out {
-                        accumulate_doc_facets(fc, &entry.doc);
+                lists.push(pl.as_slice());
+                let tidf = term_idfs
+                    .and_then(|s| s.get(si).copied())
+                    .unwrap_or_else(|| idf(n_docs, parts.live_df(st)));
+                idfs.push(tidf);
+            }
+            let mut cursors = vec![0usize; lists.len()];
+            let mut term_pos: Vec<&[u32]> = Vec::with_capacity(stems.len());
+            for p0 in lists[0] {
+                let target = p0.local_idx;
+                if !excluded.is_empty() && excluded.contains(&(guard.base + target)) {
+                    continue;
+                }
+                let entry = &guard.docs[target as usize];
+                if !guard.allows(target, filter) {
+                    continue;
+                }
+                let mut matched = true;
+                let mut score = score_of(idfs[0], p0);
+                term_pos.clear();
+                term_pos.push(guard.positions_of(p0));
+
+                for i in 1..lists.len() {
+                    let pl = lists[i];
+                    let c = &mut cursors[i];
+                    while *c < pl.len() && pl[*c].local_idx < target {
+                        *c += 1;
                     }
-                    let boost = if in_title { 2.5 } else { 1.0 };
-                    let doc = &entry.doc;
-                    let hit = L0Hit::new(target, doc, score * boost, first_body_pos);
-                    out.push((hit, canonical_key(doc)));
+                    if *c < pl.len() && pl[*c].local_idx == target {
+                        score += score_of(idfs[i], &pl[*c]);
+                        term_pos.push(guard.positions_of(&pl[*c]));
+                    } else {
+                        matched = false;
+                        break;
+                    }
+                }
+                if matched {
+                    let found = if field_mask == FieldMask::All && field_weights.is_none() {
+                        match_phrase_with_slop(&term_pos, slop)
+                    } else {
+                        let has = |p| field_mask.has(p) && field_weights.is_none_or(|fw| fw.has(p));
+                        // A word that the phrase repeats has one list, which is copied once.
+                        let mut wanted: FxHashMap<*const u32, Vec<u32>> = FxHashMap::default();
+                        for at in &term_pos {
+                            let keep = || at.iter().copied().filter(|&p| has(p)).collect();
+                            wanted.entry(at.as_ptr()).or_insert_with(keep);
+                        }
+                        let slices: Vec<&[u32]> =
+                            term_pos.iter().map(|at| wanted[&at.as_ptr()].as_slice()).collect();
+                        match_phrase_with_slop(&slices, slop)
+                    };
+                    if let Some((in_title, first_body_pos)) = found {
+                        total += 1;
+                        if let Some(ref mut fc) = facets_out {
+                            accumulate_doc_facets(fc, &entry.doc);
+                        }
+                        let boost = if in_title { 2.5 } else { 1.0 };
+                        let doc = &entry.doc;
+                        let hit =
+                            L0Hit::new(guard.base + target, doc, score * boost, first_body_pos);
+                        out.push((hit, canonical_key(doc)));
+                    }
                 }
             }
         }
@@ -924,22 +1146,24 @@ impl L0Memtable {
         if self.is_empty() {
             return (Vec::new(), 0);
         }
-        let guard = self.inner.read();
-        let excluded = guard.excluded(exclude);
         let mut total = 0u64;
         let mut out = Vec::new();
-        for (idx, entry) in guard.docs.iter().enumerate() {
-            if !excluded.is_empty() && excluded.contains(&(idx as u32)) {
-                continue;
+        for part in self.read().iter() {
+            let excluded = part.excluded(exclude);
+            for (place, entry) in (0..).zip(&part.docs) {
+                let slot = part.base + place;
+                if !excluded.is_empty() && excluded.contains(&slot) {
+                    continue;
+                }
+                if !part.allows(place, filter) {
+                    continue;
+                }
+                total += 1;
+                if let Some(ref mut fc) = facets_out {
+                    accumulate_doc_facets(fc, &entry.doc);
+                }
+                out.push(L0Hit::new(slot, &entry.doc, 1.0, None));
             }
-            if !Self::matches_filter(entry, filter) {
-                continue;
-            }
-            total += 1;
-            if let Some(ref mut fc) = facets_out {
-                accumulate_doc_facets(fc, &entry.doc);
-            }
-            out.push(L0Hit::new(idx as u32, &entry.doc, 1.0, None));
         }
         let cmp = |a: &L0Hit, b: &L0Hit| match sort_by {
             SortBy::YearDesc => b.year.cmp(&a.year).then_with(|| a.id.cmp(&b.id)),
@@ -964,8 +1188,7 @@ impl L0Memtable {
         if self.is_empty() || prefix.is_empty() {
             return;
         }
-        let guard = self.inner.read();
-        for (surf, (stem, in_tc)) in &guard.surfaces {
+        for (surf, (stem, in_tc)) in self.read().iter().flat_map(|p| &p.surfaces) {
             if field_mask.is_title_or_code() && !*in_tc {
                 continue;
             }
@@ -985,8 +1208,7 @@ impl L0Memtable {
         if self.is_empty() || needle.len() < 2 {
             return;
         }
-        let guard = self.inner.read();
-        for (surf, (stem, in_tc)) in &guard.surfaces {
+        for (surf, (stem, in_tc)) in self.read().iter().flat_map(|p| &p.surfaces) {
             if field_mask.is_title_or_code() && !*in_tc {
                 continue;
             }
@@ -1006,8 +1228,7 @@ impl L0Memtable {
         if self.is_empty() {
             return;
         }
-        let guard = self.inner.read();
-        for (surf, (stem, in_tc)) in &guard.surfaces {
+        for (surf, (stem, in_tc)) in self.read().iter().flat_map(|p| &p.surfaces) {
             if field_mask.is_title_or_code() && !*in_tc {
                 continue;
             }
@@ -1017,14 +1238,11 @@ impl L0Memtable {
         }
     }
 
-    /// Everything in memory, for as long as no write needs it.
-    pub(crate) fn read(&self) -> RwLockReadGuard<'_, L0Inner> {
-        self.inner.read()
-    }
-
     /// The words that `wanted` picks, also those of documents that were replaced or deleted.
     pub(crate) fn words(&self, wanted: impl Fn(&str) -> bool) -> Vec<String> {
-        self.inner.read().surfaces.keys().filter(|w| wanted(w)).cloned().collect()
+        let parts = self.read();
+        let words = parts.iter().flat_map(|p| p.surfaces.keys()).filter(|w| wanted(w));
+        words.cloned().collect()
     }
 }
 
@@ -1074,6 +1292,8 @@ struct PreparedL0Doc {
     surfaces: Vec<PreparedWord>,
     /// Each different stem, with its packed count and its positions.
     postings: Vec<(Range<usize>, u32, Vec<u32>)>,
+    /// How many words the title, the code and the body have.
+    lengths: [u16; 3],
 }
 
 /// What a frame of the WAL does.
@@ -1182,12 +1402,12 @@ fn prepare_l0_doc(
             (stem, packed_tf, positions)
         })
         .collect();
-    PreparedL0Doc { doc: Arc::new(doc), text, surfaces, postings }
+    PreparedL0Doc { doc: Arc::new(doc), text, surfaces, postings, lengths: field_lens }
 }
 
 /// Inserts a prepared doc under `L0Inner` lock; returns `true` iff live doc count increased by 1.
 fn apply_prepared_locked(guard: &mut L0Inner, prepared: PreparedL0Doc) -> bool {
-    let PreparedL0Doc { doc, text, surfaces, postings } = prepared;
+    let PreparedL0Doc { doc, text, surfaces, postings, lengths } = prepared;
     let doc_id = doc.id;
     let was_live = if let Some(prev_idx) = guard.id_to_local.get(&doc_id).copied() {
         guard.retire(prev_idx)
@@ -1200,6 +1420,9 @@ fn apply_prepared_locked(guard: &mut L0Inner, prepared: PreparedL0Doc) -> bool {
     *guard.customers.entry(doc.tenant_id).or_default() += 1;
     guard.customer_of.push(Some(doc.tenant_id));
     guard.docs.push(L0Doc { doc, live: true });
+    for (sum, n) in guard.lengths.iter_mut().zip(lengths) {
+        *sum += u64::from(n);
+    }
 
     for PreparedWord { word, stem, in_title_code } in surfaces {
         let word = &text[word];

@@ -1,13 +1,13 @@
 //! Moves documents from memory into segments, and small segments into larger ones, while writes and
 //! searches go on.
 //!
-//! Each job works from a snapshot and takes the write lock only to copy the documents in memory
-//! and to publish its result, after carrying over what was written in the meantime.
+//! Each job works from a snapshot and takes the write lock only to give new documents a table of
+//! their own and to publish its result, after carrying over what was written in the meantime.
 //!
 //! Lock order: `merge_lock`, `flush_lock`, `write_lock`.
 
 use crate::doc::DocInput;
-use crate::memtable::L0Memtable;
+use crate::memtable::{L0Memtable, Older, WalLog};
 use crate::segment::{
     build_segment_from_docs_with_fallback_dict, compact_segments_into_waves,
     looks_like_segment_dir, remove_segment_dir, reserve_segment, MmapSegment, SegmentMeta,
@@ -166,15 +166,41 @@ impl Drop for NewFiles {
     }
 }
 
-/// The next memtable and its WAL, filled with what is written while a flush runs.
-pub(crate) struct Tail {
-    pub(crate) l0: L0Memtable,
-    /// Its WAL, until that takes the place of the current one.
+/// The next WAL while a flush fills it with what was written since it began.
+pub(crate) struct NextLog {
+    log: WalLog,
+    /// The file, until it takes the place of the current one.
     file: NewFiles,
     source: File,
     copied: u64,
+    len: u64,
+}
+
+impl NextLog {
+    /// Copies the current WAL up to `upto`.
+    fn extend(&mut self, upto: u64) -> io::Result<()> {
+        if upto <= self.copied {
+            return Ok(());
+        }
+        let mut raw = vec![0u8; (upto - self.copied) as usize];
+        self.source.seek(SeekFrom::Start(self.copied))?;
+        self.source.read_exact(&mut raw)?;
+        self.len = self.log.copy(&raw)?;
+        self.copied = upto;
+        Ok(())
+    }
+
+    fn with(self, l0: impl FnOnce(WalLog) -> L0Memtable) -> Tail {
+        Tail { l0: l0(self.log), file: self.file, len: self.len }
+    }
+}
+
+/// The documents that stay in memory after a flush, and their WAL.
+pub(crate) struct Tail {
+    pub(crate) l0: L0Memtable,
+    /// The WAL, until it takes the place of the current one.
+    file: NewFiles,
     pub(crate) len: u64,
-    ids: Vec<u64>,
 }
 
 /// The parts of a snapshot that a commit replaces.
@@ -296,62 +322,118 @@ impl EngineCore {
 
     /// `flush_l0`, and whether there was anything to do.
     fn flush(&self, num_threads: usize) -> io::Result<(bool, Option<SegmentMeta>)> {
+        let (left_over, worked, meta) = self.flush_next(num_threads)?;
+        if !left_over {
+            return Ok((worked, meta));
+        }
+        let (_, more, newer) = self.flush_next(num_threads)?;
+        Ok((worked || more, newer.or(meta)))
+    }
+
+    /// Moves what a flush that failed has left, or else what is in memory. Also tells which.
+    fn flush_next(&self, num_threads: usize) -> io::Result<(bool, bool, Option<SegmentMeta>)> {
         let flushing = self.maintenance.flush_lock.lock();
         // Checked with the lock held, so that `close` can wait for whoever passed the check.
         self.ensure_writable()?;
-        let (start, docs, source) = {
-            let _w = self.write_lock.lock();
-            let s = self.snap.load_full();
-            let docs = s.l0.snapshot_live_docs();
-            // Opened here, so it stays this WAL even if a bulk write replaces the file.
-            (s, docs, self.open_wal()?)
+        let left = self.snap.load().l0.older().cloned();
+        let left_over = left.is_some();
+        let Some(older) = left.or_else(|| self.split_l0()) else {
+            return Ok((false, false, None));
         };
-        if docs.is_empty() && start.wal_offset == 0 {
-            return Ok((false, None));
-        }
-        let built = self.build_flushed(&start, &docs, num_threads)?;
-        drop(docs);
-        self.crash_point("unlocked", None);
-        let mut tail = self.open_tail(&start, &built, source, NEXT_WAL[0])?;
-        start.l0.sync_wal()?;
-        // Leaves the syncs under the write lock little to wait for. Each pass is shorter than the
-        // one before, unless writes come as fast as it reads them. More passes would then only keep
-        // more documents in memory.
-        let mut before = u64::MAX;
-        loop {
-            let cur = self.snap.load_full();
-            let left = cur.wal_offset.saturating_sub(tail.copied);
-            if !Arc::ptr_eq(&cur.l0, &start.l0) || left <= TAIL_UNDER_LOCK || left > before / 4 * 3
-            {
-                break;
-            }
-            before = left;
-            self.crash_point("carrying over", None);
-            self.extend_tail(&mut tail, cur.wal_offset)?;
-            tail.l0.sync_wal()?;
-            start.l0.sync_wal()?;
-        }
-        let w = self.write_lock.lock();
-        let cur = self.snap.load_full();
-        if !Arc::ptr_eq(&cur.l0, &start.l0) {
-            // A bulk write emptied the memory itself, so everything flushed here is already in a
-            // segment, possibly in a newer version.
-            return Ok((false, None));
-        }
-        self.extend_tail(&mut tail, cur.wal_offset)?;
-        let flushed = self.publish_flushed_locked(&cur, built, tail)?;
-        drop(w);
+        let table = Arc::clone(&older.table);
+        let (worked, meta) = self.flush_older(older, num_threads)?;
         drop(flushing);
         // Freeing this many documents takes a while. Outlive the searches still reading them, so
         // that none of them has to do it.
-        let old = Arc::clone(&start.l0);
-        drop((start, cur));
         for _ in 0..1_000 {
-            if Arc::strong_count(&old) == 1 {
+            if Arc::strong_count(&table) == 1 {
                 break;
             }
             std::thread::sleep(Duration::from_millis(1));
         }
+        Ok((left_over, worked, meta))
+    }
+
+    /// Lets new documents go into an empty table from now on, and returns the one before it.
+    fn split_l0(&self) -> Option<Arc<Older>> {
+        let _w = self.write_lock.lock();
+        let s = self.snap.load_full();
+        if s.l0.is_empty() && s.wal_offset == 0 {
+            return None;
+        }
+        // The averages that the segments will have together with the one to be built.
+        let (docs, lengths) = s.l0.fresh().lengths();
+        let in_segments: f64 = s.segments.iter().map(|x| f64::from(x.meta.doc_count)).sum();
+        let mut avgdl = aggregate_meta(&s.segments, &s.tombstones).avgdl();
+        if docs > 0 {
+            for (avg, sum) in avgdl.iter_mut().zip(lengths) {
+                let all = f64::from(*avg) * in_segments + sum as f64;
+                *avg = (all / (in_segments + docs as f64)) as f32;
+            }
+        }
+        let l0 = Arc::new(s.l0.split(s.wal_offset, avgdl));
+        let older = l0.older().cloned();
+        self.snap.store(Arc::new(EngineSnapshot {
+            generation: s.generation,
+            wal_offset: s.wal_offset,
+            manifest_segments: s.manifest_segments.clone(),
+            segments: s.segments.clone(),
+            tombstones: s.tombstones.clone(),
+            l0,
+            meta: s.meta.clone(),
+        }));
+        older
+    }
+
+    /// Moves the documents of `older` into a segment.
+    fn flush_older(
+        &self,
+        older: Arc<Older>,
+        num_threads: usize,
+    ) -> io::Result<(bool, Option<SegmentMeta>)> {
+        let is_there =
+            |s: &EngineSnapshot| s.l0.older().is_some_and(|now| Arc::ptr_eq(now, &older));
+        let (start, source) = {
+            let _w = self.write_lock.lock();
+            // Opened here, so it stays this WAL even if a bulk write replaces the file.
+            (self.snap.load_full(), self.open_wal()?)
+        };
+        if !is_there(&start) {
+            return Ok((false, None));
+        }
+        let built = self.build_flushed(&start, &older.table.live_docs(), num_threads)?;
+        drop(start);
+        self.crash_point("unlocked", None);
+        let mut next = self.open_next_log(source, older.wal_end, NEXT_WAL[0])?;
+        self.snap.load_full().l0.sync_wal()?;
+        // Leaves the syncs under the write lock little to wait for. Each pass is shorter than the
+        // one before, unless writes come as fast as it copies them.
+        let mut before = u64::MAX;
+        loop {
+            let cur = self.snap.load_full();
+            let left = cur.wal_offset.saturating_sub(next.copied);
+            if !is_there(&cur) || left <= TAIL_UNDER_LOCK || left > before / 4 * 3 {
+                break;
+            }
+            before = left;
+            self.crash_point("carrying over", None);
+            next.extend(cur.wal_offset)?;
+            next.log.sync()?;
+            cur.l0.sync_wal()?;
+        }
+        let _w = self.write_lock.lock();
+        let cur = self.snap.load_full();
+        if !is_there(&cur) {
+            // A bulk write emptied the memory itself, so everything flushed here is already in a
+            // segment, possibly in a newer version.
+            return Ok((false, None));
+        }
+        next.extend(cur.wal_offset)?;
+        let tail = next.with(|log| cur.l0.without_older(log));
+        let gone = older.gone();
+        // From here on only searches hold it, so writes note what leaves it only for them.
+        drop(older);
+        let flushed = self.publish_flushed_locked(&cur, built, tail, &gone)?;
         Ok((true, flushed))
     }
 
@@ -359,13 +441,15 @@ impl EngineCore {
     pub(crate) fn flush_l0_locked(&self, num_threads: usize) -> io::Result<()> {
         self.ensure_writable()?;
         let cur = self.snap.load_full();
-        let docs = cur.l0.snapshot_live_docs();
+        let docs = cur.l0.live_docs();
         if docs.is_empty() && cur.wal_offset == 0 {
             return Ok(());
         }
         let built = self.build_flushed(&cur, &docs, num_threads)?;
-        let tail = self.open_tail(&cur, &built, self.open_wal()?, NEXT_WAL[1])?;
-        self.publish_flushed_locked(&cur, built, tail).map(|_| ())
+        let next = self.open_next_log(self.open_wal()?, cur.wal_offset, NEXT_WAL[1])?;
+        // Its averages are set when it is published, as it is empty.
+        let tail = next.with(|log| L0Memtable::with_log(cur.l0.avgdl(), log));
+        self.publish_flushed_locked(&cur, built, tail, &[]).map(|_| ())
     }
 
     fn build_flushed<D: Borrow<DocInput> + Sync>(
@@ -411,48 +495,22 @@ impl EngineCore {
         File::open(self.root_dir.join(WAL))
     }
 
-    /// Starts an empty memtable that takes over from the end of `source`, the WAL of `start`.
-    fn open_tail(
-        &self,
-        start: &EngineSnapshot,
-        built: &Built,
-        source: File,
-        name: &str,
-    ) -> io::Result<Tail> {
-        let mut segments = start.segments.clone();
-        let mut tombstones = start.tombstones.clone();
-        for (_, seg) in &built.segments {
-            segments.push(Arc::clone(seg));
-            tombstones.push(SegmentTombstones::empty());
-        }
-        let avgdl = aggregate_meta(&segments, &tombstones).avgdl();
+    /// Starts an empty WAL for what follows the first `from` bytes of `source`.
+    fn open_next_log(&self, source: File, from: u64, name: &str) -> io::Result<NextLog> {
         let path = self.root_dir.join(name);
         let _ = fs::remove_file(&path);
         let file = NewFiles(vec![path.clone()]);
-        let (l0, _, _) =
-            L0Memtable::open_with_mode(Some(&path), true, u64::MAX, &self.schema, avgdl)?;
-        Ok(Tail { l0, file, source, copied: start.wal_offset, len: 0, ids: Vec::new() })
+        Ok(NextLog { log: WalLog::open(&path, 0)?, file, source, copied: from, len: 0 })
     }
 
-    fn extend_tail(&self, tail: &mut Tail, upto: u64) -> io::Result<()> {
-        if upto <= tail.copied {
-            return Ok(());
-        }
-        let mut raw = vec![0u8; (upto - tail.copied) as usize];
-        tail.source.seek(SeekFrom::Start(tail.copied))?;
-        tail.source.read_exact(&mut raw)?;
-        let (len, ids) = tail.l0.append_frames(&raw, &self.schema)?;
-        tail.copied = upto;
-        tail.len = len;
-        tail.ids.extend(ids);
-        Ok(())
-    }
-
+    /// Replaces the documents that `built` has by it. `gone` are those of them that a write has
+    /// replaced or deleted since.
     fn publish_flushed_locked(
         &self,
         cur: &EngineSnapshot,
         mut built: Built,
         tail: Tail,
+        gone: &[u64],
     ) -> io::Result<Option<SegmentMeta>> {
         // The next WAL replaces one that may already be on disk, so it must be there first.
         tail.l0.sync_wal()?;
@@ -477,7 +535,7 @@ impl EngineCore {
         for (name, seg) in &built.segments {
             // The next WAL names these documents, so reopening the index marks them again.
             let dead: Vec<u32> =
-                tail.ids.iter().filter_map(|&id| seg.find_internal_id_by_ext_id(id)).collect();
+                gone.iter().filter_map(|&id| seg.find_internal_id_by_ext_id(id)).collect();
             let ts = SegmentTombstones::empty();
             let ts = ts.with_added(&dead).unwrap_or(ts);
             next.push(name.clone(), None, Arc::clone(seg), ts);
@@ -894,13 +952,16 @@ pub(crate) mod tests {
         eng.upsert_live(doc(2, 1)).unwrap();
         eng.sync_wal().unwrap();
         let start = eng.snap.load_full();
-        let built = eng.build_flushed(&start, &start.l0.snapshot_live_docs(), 1).unwrap();
-        let mut tail = eng.open_tail(&start, &built, eng.open_wal().unwrap(), NEXT_WAL[0]).unwrap();
+        let older = eng.split_l0().unwrap();
+        let built = eng.build_flushed(&start, &older.table.live_docs(), 1).unwrap();
+        let mut next =
+            eng.open_next_log(eng.open_wal().unwrap(), older.wal_end, NEXT_WAL[0]).unwrap();
         eng.upsert_live(doc(1, 2)).unwrap();
         let cur = eng.snap.load_full();
-        eng.extend_tail(&mut tail, cur.wal_offset).unwrap();
-        tail.file.0[0] = eng.root_dir.join("missing");
-        assert!(eng.publish_flushed_locked(&cur, built, tail).is_err());
+        next.extend(cur.wal_offset).unwrap();
+        next.file.0[0] = eng.root_dir.join("missing");
+        let tail = next.with(|log| cur.l0.without_older(log));
+        assert!(eng.publish_flushed_locked(&cur, built, tail, &older.gone()).is_err());
     }
 
     /// A merge drops the old copy of a replaced document, so the new one must be on disk by then.
@@ -1561,6 +1622,375 @@ pub(crate) mod tests {
         assert_eq!(batches, 2, "as much is left after the first pass, so there is no second one");
         assert_eq!(eng.snap.load().l0.len() as u64, 100 * batches);
         assert_eq!(eng.search_parsed("leave", 1000).hits.len() as u64, 100 * batches);
+    }
+
+    /// A document of a few common words. All have fields of one length, so that the averages, and with
+    /// them the scores, are the same wherever a document is.
+    fn mixed(id: u64, version: u64) -> DocInput {
+        const WORDS: [&str; 12] = [
+            "leave", "leaves", "leaving", "family", "families", "overtime", "handbook", "nurse",
+            "nurses", "payroll", "policy", "policies",
+        ];
+        let mut n = id * 31 + version * 7_907;
+        let mut words = |count: usize| {
+            let next = std::iter::repeat_with(|| {
+                n = n
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                WORDS[(n >> 33) as usize % WORDS.len()]
+            });
+            next.take(count).collect::<Vec<_>>().join(" ")
+        };
+        DocInput {
+            id,
+            title: words(3),
+            code: words(1),
+            body: format!("{} v{version}", words(9)),
+            // Customer 9 has only the newest.
+            tenant_id: if id > 330 { 9 } else { 1 + (id % 3) as u32 },
+            key: format!("k{id}"),
+            status: ["open", "shut"][(id + version) as usize % 2].into(),
+            category: ["a", "b", "c"][id as usize % 3].into(),
+            year: 2000 + ((id + version) % 20) as u32,
+            ..DocInput::default()
+        }
+    }
+
+    /// Everything that reads the documents in memory, in each of its ways.
+    fn answers(eng: &TalonEngine) -> Vec<String> {
+        use crate::doc::{CompleteRequest, FieldWeights, SortBy};
+        use crate::FilterSpec;
+        let customer = FilterSpec { tenant_id: Some(2), ..FilterSpec::default() };
+        let newest = FilterSpec { tenant_id: Some(9), ..FilterSpec::default() };
+        let open = FilterSpec { status: Some("open".into()), ..FilterSpec::default() };
+        let mut out = Vec::new();
+        for q in [
+            "leave",
+            "family nurse",
+            "family | overtime",
+            "\"family leave\"",
+            "\"nurse policy\"~3",
+            "@title payroll",
+            "@body overtime handbook",
+            "@code nurse",
+            "pol*",
+            "*urs*",
+            "handbok~1",
+            "overtime -nurse",
+            "leave -famil*",
+            "*",
+            "* -payroll",
+            "v3 leave",
+            "\"handbook v3\"",
+            "*eav* *urs*",
+            "manual nurse",
+            "v2",
+            "nothing",
+        ] {
+            for filter in [&FilterSpec::default(), &customer, &newest, &open] {
+                for (sort_by, weighted, limit) in [
+                    (SortBy::Relevance, false, 7),
+                    (SortBy::Relevance, true, 500),
+                    (SortBy::YearDesc, false, 25),
+                    (SortBy::IdAsc, false, 500),
+                ] {
+                    let mut req = crate::parser::parse_query(q, limit);
+                    req.filter = filter.clone();
+                    req.sort_by = sort_by;
+                    req.need_exact_total = true;
+                    req.need_facets = true;
+                    req.include_docs = true;
+                    req.explain = true;
+                    req.field_weights =
+                        weighted.then_some(FieldWeights { title: 3.0, code: 0.5, body: 1.0 });
+                    let found = serde_json::to_string(&eng.search(&req)).unwrap();
+                    out.push(format!("{q} {filter:?} {sort_by:?} {weighted}: {found}"));
+                }
+            }
+        }
+        let mut misspelled = crate::parser::parse_query("overtmie handbokk", 50);
+        for correct in [true, false] {
+            misspelled.correct_typos = correct;
+            misspelled.suggest_spelling = !correct;
+            out.push(serde_json::to_string(&eng.search(&misspelled)).unwrap());
+        }
+        for (q, filter) in [("le", &customer), ("family nur", &open)] {
+            let req = CompleteRequest { q: q.into(), filter: filter.clone(), limit: 5 };
+            out.push(format!("{q}: {:?}", eng.complete(&req).completions));
+        }
+        out.extend((1..=420).map(|id| format!("{id}: {:?}", eng.get_doc(id).map(|d| d.body))));
+        let l0 = Arc::clone(&eng.snap.load().l0);
+        let places = 0..l0.total_slots() as u32;
+        let in_place = |at| (at, l0.key_at(at), l0.doc_at(at).map(|d| d.body));
+        out.extend(places.map(|at| format!("{:?}", in_place(at))));
+        let mut ids = l0.live_ids(&open);
+        ids.sort_unstable();
+        out.push(format!("{ids:?} {:?}", (eng.sizes().documents, eng.sizes().memory_documents)));
+        out
+    }
+
+    fn assert_same(got: &[String], want: &[String], at: &str) {
+        assert_eq!(got.len(), want.len(), "{at}");
+        for (got, want) in got.iter().zip(want) {
+            assert_eq!(got, want, "{at}");
+        }
+    }
+
+    /// While a flush runs, and after one failed, the documents in memory are in two tables. Another
+    /// index with the same writes has them in one.
+    #[test]
+    fn searches_find_the_same_during_a_flush() {
+        let make = |name: &str| {
+            let dir =
+                Dir(std::env::temp_dir().join(format!("talon_unit_{name}_{}", std::process::id())));
+            let _ = fs::remove_dir_all(&dir.0);
+            let schema = IndexSchema {
+                synonyms: vec![vec!["manual".into(), "handbook".into(), "policy".into()]],
+                ..IndexSchema::default()
+            };
+            let eng = TalonEngine::create_empty(&dir.0, schema).unwrap();
+            eng.ingest_segment_from_docs(&(1..=100).map(|id| mixed(id, 1)).collect::<Vec<_>>(), 1)
+                .unwrap();
+            eng.upsert_batch_live((81..=300).map(|id| mixed(id, 2)).collect()).unwrap();
+            eng.delete_batch_live(&[5, 85, 290]).unwrap();
+            (eng, dir)
+        };
+        // New ones, newer versions of some in a segment and of some in memory, and deleted ones of all.
+        let write_more = |eng: &crate::EngineCore, round: u64| {
+            let ids = (40..60).chain(200..240).chain(300 + 40 * round..340 + 40 * round);
+            eng.upsert_batch_live(ids.map(|id| mixed(id, 3 + round)).collect()).unwrap();
+            eng.upsert_live(mixed(290, 3 + round)).unwrap();
+            eng.delete_batch_live(&[7, 45, 150, 151, 210, 305]).unwrap();
+        };
+        let ((one, _dir1), (two, dir2)) = (make("one_table"), make("two_tables"));
+
+        // A flush that cannot open its next log leaves both tables.
+        let blocker = dir2.0.join(NEXT_WAL[0]);
+        fs::create_dir(&blocker).unwrap();
+        assert!(two.flush_l0(1).is_err());
+        assert!(two.snap.load().l0.older().is_some());
+        assert_same(&answers(&two), &answers(&one), "after a flush that failed");
+        write_more(&one, 0);
+        write_more(&two, 0);
+        assert_same(&answers(&two), &answers(&one), "after writes to both tables");
+        let reader = TalonEngine::open_read_only_live(&dir2.0).unwrap();
+        assert_same(&answers(&reader), &answers(&one), "in another process");
+        let copy = Dir(dir2.0.with_extension("copy"));
+        let _ = fs::remove_dir_all(&copy.0);
+        crate::freeze::freeze(&dir2.0, &copy.0).unwrap();
+        let reopened = TalonEngine::open(&copy.0).unwrap();
+        assert_same(&answers(&reopened), &answers(&one), "after a crash");
+        fs::remove_dir(&blocker).unwrap();
+
+        // The next one moves both, and writes go on in each.
+        let flushes = Arc::new(AtomicU64::new(0));
+        let ids = |e: &TalonEngine| {
+            let mut found: Vec<u64> =
+                e.search_parsed("*", 1_000).hits.iter().map(|h| h.id).collect();
+            found.sort_unstable();
+            found
+        };
+        let versions = |e: &TalonEngine| -> Vec<_> {
+            (1..=420).map(|id| e.get_doc(id).map(|d| d.body)).collect()
+        };
+        let hook: Hook = {
+            let flushes = Arc::clone(&flushes);
+            Arc::new(move |eng, at, _| {
+                if at == "unlocked" {
+                    write_more(eng, 1 + flushes.fetch_add(1, Ordering::Relaxed));
+                }
+            })
+        };
+        *two.crash_test.lock() = Some(hook);
+        two.flush_l0(1).unwrap();
+        *two.crash_test.lock() = None;
+        assert_eq!(flushes.load(Ordering::Relaxed), 2);
+        write_more(&one, 1);
+        write_more(&one, 2);
+        for e in [&two, &reader] {
+            assert_eq!((ids(e), versions(e)), (ids(&one), versions(&one)));
+        }
+        assert!(two.snap.load().l0.older().is_none());
+        two.flush_l0(1).unwrap();
+        assert_eq!((two.l0_len(), fs::metadata(dir2.0.join(WAL)).unwrap().len()), (0, 0));
+        drop((two, reader));
+        let two = TalonEngine::open(&dir2.0).unwrap();
+        assert_eq!((ids(&two), versions(&two)), (ids(&one), versions(&one)));
+    }
+
+    /// A search reads the snapshot it began with, whatever is written, flushed and published since.
+    #[test]
+    fn a_search_that_began_before_or_during_a_flush_finds_each_document_once() {
+        let (eng, _dir) = setup("held_snapshots");
+        eng.upsert_batch_live((2..=20).map(|id| doc(id, 1)).collect()).unwrap();
+        let held = |s: &EngineSnapshot, want: &[(u64, u32)]| {
+            let filter = crate::FilterSpec::default();
+            let mut ids = s.l0.live_ids(&filter);
+            ids.sort_unstable();
+            assert_eq!(ids, want.iter().map(|w| w.0).collect::<Vec<_>>());
+            assert_eq!((s.l0.len(), s.l0.term_df("q") as usize), (want.len(), want.len()));
+            for &(id, year) in want {
+                assert_eq!(s.l0.get_doc(id).map(|d| d.year), Some(year), "{id}");
+            }
+        };
+        let before = eng.snap.load_full();
+        let at_first: Vec<_> = (2..=20).map(|id| (id, 1)).collect();
+        let older = eng.split_l0().unwrap();
+        eng.upsert_batch_live(vec![doc(3, 2), doc(30, 2)]).unwrap();
+        eng.delete_live(4).unwrap();
+        held(&before, &at_first);
+
+        let during = eng.snap.load_full();
+        assert!(eng.flush_older(Arc::clone(&older), 1).unwrap().0);
+        eng.upsert_batch_live(vec![doc(3, 3), doc(5, 3), doc(31, 3)]).unwrap();
+        eng.delete_live(6).unwrap();
+        held(&before, &at_first);
+        let now = |id| match id {
+            3 | 5 | 31 => (id, 3),
+            30 => (id, 2),
+            _ => (id, 1),
+        };
+        let mixed: Vec<_> =
+            (2..=20).chain([30, 31]).filter(|id| ![4, 6].contains(id)).map(now).collect();
+        held(&during, &mixed);
+
+        let after = eng.snap.load_full();
+        eng.flush_l0(1).unwrap();
+        eng.upsert_batch_live(vec![doc(3, 4), doc(7, 4), doc(30, 4)]).unwrap();
+        held(&before, &at_first);
+        held(&during, &mixed);
+        held(&after, &[(3, 3), (5, 3), (30, 2), (31, 3)]);
+        assert_eq!(eng.search_parsed("q", 100).hits.len(), 20);
+    }
+
+    #[test]
+    fn searches_miss_nothing_while_the_same_documents_are_written_and_flushed() {
+        let (eng, _dir) = setup("busy_flush");
+        eng.upsert_batch_live((2..=60).map(|id| doc(id, 1)).collect()).unwrap();
+        let done = AtomicBool::new(false);
+        std::thread::scope(|sc| {
+            let searches: Vec<_> = (0..3)
+                .map(|n| {
+                    let (eng, done) = (&eng, &done);
+                    sc.spawn(move || {
+                        let mut rounds = 0u64;
+                        while !done.load(Ordering::Relaxed) {
+                            let mut ids: Vec<u64> =
+                                eng.search_parsed("q", 500).hits.iter().map(|h| h.id).collect();
+                            ids.sort_unstable();
+                            if ids != (1..=60).collect::<Vec<_>>() {
+                                return Err(format!("search {rounds} found {ids:?}"));
+                            }
+                            let id = 1 + (rounds * 7 + n) % 60;
+                            if eng.get_doc(id).is_none() {
+                                return Err(format!("no document {id}, round {rounds}"));
+                            }
+                            rounds += 1;
+                        }
+                        Ok(rounds)
+                    })
+                })
+                .collect();
+            let flushes = sc.spawn(|| {
+                while !done.load(Ordering::Relaxed) {
+                    eng.flush_l0(1).unwrap();
+                }
+            });
+            let end = Instant::now() + Duration::from_millis(600);
+            let mut version = 2;
+            while Instant::now() < end && searches.iter().all(|s| !s.is_finished()) {
+                for ids in [1..=20, 21..=40, 41..=60] {
+                    eng.upsert_batch_live(ids.map(|id| doc(id, version)).collect()).unwrap();
+                }
+                version += 1;
+            }
+            done.store(true, Ordering::Relaxed);
+            flushes.join().unwrap();
+            for s in searches {
+                assert!(s.join().unwrap().unwrap() > 10);
+            }
+        });
+    }
+
+    #[test]
+    fn documents_written_while_only_deletions_are_flushed_are_found() {
+        let (eng, dir) = setup("only_deletions");
+        eng.delete_live(1).unwrap();
+        let older = eng.split_l0().unwrap();
+        eng.upsert_batch_live(vec![doc(2, 2), doc(3, 2)]).unwrap();
+        let hits = eng.search_parsed("q", 10).hits;
+        assert_eq!(hits.iter().map(|h| h.id).collect::<Vec<_>>(), [2, 3]);
+        assert_eq!(eng.snap.load().l0.key_at(0), Some(String::new()));
+        eng.flush_older(Arc::clone(&older), 1).unwrap();
+        assert_eq!((year(&eng, 1), year(&eng, 2), eng.l0_len()), (None, Some(2), 2));
+        drop(eng);
+        let eng = TalonEngine::open(&dir.0).unwrap();
+        assert_eq!((year(&eng, 1), year(&eng, 3), eng.l0_len()), (None, Some(2), 2));
+    }
+
+    /// The manifest that a merge writes goes with a log that still has the documents being flushed.
+    #[test]
+    fn a_merge_during_a_flush_keeps_the_averages_of_the_log() {
+        let (eng, dir) = setup("merge_averages");
+        let sized = |id: u64, words: usize| DocInput {
+            id,
+            body: "leave ".to_owned() + &"filler ".repeat(words),
+            ..DocInput::default()
+        };
+        eng.ingest_segment_from_docs(&(10..20).map(|i| sized(i, 5)).collect::<Vec<_>>(), 1)
+            .unwrap();
+        eng.upsert_batch_live((20..60).map(|i| sized(i, 300 + i as usize)).collect()).unwrap();
+        let older = eng.split_l0().unwrap();
+        let averages = |e: &TalonEngine| e.snap.load().l0.avgdl_at(0);
+        let start = eng.snap.load_full();
+        let all: Vec<usize> = (0..start.segments.len()).collect();
+        eng.merge(start, &all, 1).unwrap();
+        let scores = |e: &TalonEngine| -> Vec<_> {
+            e.search_parsed("leave", 100).hits.iter().map(|h| (h.id, h.score.to_bits())).collect()
+        };
+        let reader = TalonEngine::open_read_only_live(&dir.0).unwrap();
+        assert_eq!((averages(&reader), scores(&reader)), (averages(&eng), scores(&eng)));
+        assert_ne!(averages(&eng), eng.snap.load().l0.avgdl());
+        eng.flush_older(Arc::clone(&older), 1).unwrap();
+        assert_eq!(scores(&reader), scores(&eng));
+    }
+
+    /// It takes both tables, and the flush then has nothing left to do.
+    #[test]
+    fn a_bulk_write_during_a_flush_keeps_the_newest_versions() {
+        let (eng, dir) = setup("bulk_in_flush");
+        eng.upsert_batch_live((2..50).map(|id| doc(id, 1)).collect()).unwrap();
+        let hook: Hook = Arc::new(move |eng, at, _| {
+            if at == "unlocked" {
+                eng.upsert_batch_live((10..20).map(|id| doc(id, 2)).collect()).unwrap();
+                eng.delete_live(30).unwrap();
+                let bulk: Vec<_> = (15..18).map(|id| doc(id, 3)).collect();
+                let locked = eng.write_lock.lock();
+                eng.ingest_segment_locked(&bulk, 1).unwrap();
+                drop(locked);
+                eng.upsert_live(doc(40, 4)).unwrap();
+            }
+        });
+        *eng.crash_test.lock() = Some(hook);
+        assert!(eng.flush_l0(1).unwrap().is_none());
+        *eng.crash_test.lock() = None;
+        let right = |eng: &TalonEngine| {
+            for id in 1..50 {
+                let want = match id {
+                    30 => None,
+                    40 => Some(4),
+                    15..18 => Some(3),
+                    10..20 => Some(2),
+                    _ => Some(1),
+                };
+                assert_eq!(year(eng, id), want, "{id}");
+            }
+            assert_eq!(eng.search_parsed("q", 100).hits.len(), 48);
+        };
+        right(&eng);
+        assert_eq!(eng.l0_len(), 1);
+        drop(eng);
+        right(&TalonEngine::open(&dir.0).unwrap());
     }
 
     #[test]
