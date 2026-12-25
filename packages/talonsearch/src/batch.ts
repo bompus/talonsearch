@@ -1,7 +1,7 @@
 import { checkSyncOptions, isEngineFilter, isPlainObject } from "./options.ts";
 import type { AnyDoc, DocId, IndexSchema, SyncOptions } from "./types.ts";
 
-const MAX_BATCH_DOCS = 20_000;
+export const MAX_BATCH_DOCS = 20_000;
 /** UTF-8 can take three bytes per UTF-16 unit, so this stays under the server's 64 MiB limit. */
 const MAX_BATCH_CHARS = 16 * 1024 * 1024;
 

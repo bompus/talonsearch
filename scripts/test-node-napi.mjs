@@ -95,11 +95,12 @@ try {
   const addon = /** @type {{
     openOrCreate: (dir: string, schema: string) => unknown;
     searchFast: (...args: unknown[]) => number;
-    execJson: (handle: unknown, cmd: string) => string | null;
+    execJson: (handle: unknown, command: unknown) => string | null;
     close: (handle: unknown) => void;
   }} */ (mod.exports);
-  assert.throws(() => addon.execJson(123n, "{}"), TypeError);
-  assert.throws(() => addon.execJson({}, "{}"), TypeError);
+  const command = Buffer.from('{"op":"stats"}\0');
+  assert.throws(() => addon.execJson(123n, command), TypeError);
+  assert.throws(() => addon.execJson({}, command), TypeError);
   const ext = addon.openOrCreate(path.join(tmp, "idx2"), "{}");
   const totalBuf = new BigUint64Array(1);
   assert.throws(
@@ -156,9 +157,20 @@ try {
       ),
     TypeError,
   );
+  assert.throws(() => addon.execJson(ext, '{"op":"stats"}'), TypeError);
+  assert.throws(() => addon.execJson(ext, new Uint8Array(0)), TypeError);
+  assert.throws(() => addon.execJson(ext, new Uint16Array(8)), TypeError);
+  assert.throws(() => addon.execJson(ext, command.subarray(0, -1)), /zero/);
+  assert.throws(() => addon.execJson(ext, Buffer.from('{"op":"stats"}\0\0')), /zero/);
+  assert.throws(() => addon.execJson(ext, new Uint8Array([0xff, 0])), /UTF-8/);
+  assert.match(
+    addon.execJson(ext, Buffer.from('xx{"op":"stats"}\0').subarray(2)) ?? "",
+    /"ok":true/,
+  );
+  assert.match(addon.execJson(ext, command) ?? "", /"ok":true/);
   addon.close(ext);
   addon.close(ext); // idempotent double-close
-  assert.throws(() => addon.execJson(ext, '{"op":"Stats"}'), /closed/i);
+  assert.throws(() => addon.execJson(ext, command), /closed/i);
 
   reader.close();
   idx.close();

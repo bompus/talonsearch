@@ -39,7 +39,7 @@ interface NapiAddon {
     outScores: Float32Array,
     outTotal: BigUint64Array,
   ): number;
-  execJson(handle: unknown, cmdJson: string): string | null;
+  execJson(handle: unknown, command: Uint8Array): string | null;
   close(handle: unknown): void;
   lastError(): string | null;
 }
@@ -159,7 +159,7 @@ function loadNapiBackend(resolvedPath: string): NativeBackend {
           outScores,
           outTotal,
         ),
-    execJson: (handle, cmdJson) => addon.execJson(handle, cmdJson),
+    execJson: (handle, command) => addon.execJson(handle, command),
     close: (handle) => addon.close(handle),
     lastError: () => addon.lastError(),
   };

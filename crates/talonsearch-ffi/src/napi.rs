@@ -43,6 +43,7 @@ const NAPI_STRING: c_int = 4;
 const NAPI_EXTERNAL: c_int = 8;
 
 // Node-API `napi_typedarray_type` enum constants (stable ABI since Node-API v1 / v6).
+const NAPI_UINT8_ARRAY: c_int = 1;
 const NAPI_FLOAT32_ARRAY: c_int = 7;
 const NAPI_BIGUINT64_ARRAY: c_int = 10;
 
@@ -536,7 +537,7 @@ unsafe extern "C" fn cb_exec_json(env: NapiEnv, info: NapiCallbackInfo) -> NapiV
             return throw_msg(env, "execJson: invalid arguments");
         };
         if argc < 2 {
-            return throw_msg(env, "execJson: expected handle and JSON string");
+            return throw_msg(env, "execJson: expected handle and command");
         }
         let Some(ext) = read_external(env, argv[0]) else {
             return throw_type_msg(env, "execJson: invalid or forged index handle");
@@ -545,9 +546,33 @@ unsafe extern "C" fn cb_exec_json(env: NapiEnv, info: NapiCallbackInfo) -> NapiV
         let Some(engine) = guard.as_ref() else {
             return throw_msg(env, "execJson: TalonNativeIndex has been closed");
         };
-        let Some(resp_json) = with_utf8_str(env, argv[1], |raw| exec_json_str(engine, raw)) else {
-            return throw_msg(env, "execJson: cmdJson must be a string");
+        let mut ty = 0;
+        let mut len = 0usize;
+        let mut data = ptr::null_mut();
+        if (fns().get_typedarray_info)(
+            env,
+            argv[1],
+            &mut ty,
+            &mut len,
+            &mut data,
+            ptr::null_mut(),
+            ptr::null_mut(),
+        ) != NAPI_OK
+            || ty != NAPI_UINT8_ARRAY
+            || len == 0
+        {
+            return throw_type_msg(
+                env,
+                "execJson: command must be a Uint8Array with a zero at the end",
+            );
+        }
+        // JavaScript waits for this call, so the bytes stay as they are.
+        let command = std::slice::from_raw_parts(data.cast::<u8>(), len);
+        let text = std::ffi::CStr::from_bytes_with_nul(command).map(std::ffi::CStr::to_str);
+        let Ok(Ok(raw)) = text else {
+            return throw_msg(env, "execJson: command must be UTF-8 with one zero, at the end");
         };
+        let resp_json = exec_json_str(engine, raw);
         let mut out = ptr::null_mut();
         let _ = (fns().create_string_utf8)(
             env,

@@ -155,10 +155,9 @@ export function loadBunBackend(ffi: BunFfi, resolvedPath: string): NativeBackend
         return count;
       };
     },
-    execJson(handle, cmdJson) {
-      const pBuf = cstr(cmdJson);
-      const resPtr = syms.talon_exec_json(handle as Pointer, ptr(pBuf));
-      keepAlive(pBuf);
+    execJson(handle, command) {
+      const resPtr = syms.talon_exec_json(handle as Pointer, ptr(command));
+      keepAlive(command);
       if (!resPtr) {
         return null;
       }

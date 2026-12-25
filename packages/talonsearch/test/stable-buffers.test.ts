@@ -41,6 +41,44 @@ for (const [name, Index] of [
     expect(index.search("beta").total_hits).toBe(1);
   });
 
+  test(`${name}: documents arrive whole when their source writes too, fails, or has large ones`, () => {
+    using index = Index.openOrCreate(path.join(tmpDir, `${name}-from`));
+    using other = Index.openOrCreate(path.join(tmpDir, `${name}-to`));
+    const doc = (id: number) => ({ id, title: `title ${id}`, body: "é🙂".repeat(id * 50) });
+    function* source() {
+      for (let id = 1; id <= 200; id++) {
+        other.upsert([doc(id), doc(id + 1000)]);
+        yield doc(id);
+      }
+    }
+    expect(index.upsert(source())).toBe(200);
+    for (const id of [1, 2, 99, 200]) {
+      expect(index.getDoc(id)).toMatchObject(doc(id));
+      expect(other.getDoc(id + 1000)).toMatchObject(doc(id + 1000));
+    }
+    expect(index.stats().documents).toBe(200);
+    expect(other.stats().documents).toBe(400);
+
+    function* broken() {
+      yield doc(300);
+      throw new Error("source failed");
+    }
+    expect(() => index.upsert(broken())).toThrow("source failed");
+    expect(index.getDoc(300)).toBeNull();
+    expect(index.upsert([])).toBe(0);
+
+    // More than one command holds, and one document that needs a larger buffer by itself.
+    const large = [1, 2, 3, 4].map((id) => ({
+      id,
+      title: "large",
+      body: `${id}é`.repeat(2 ** 21),
+    }));
+    expect(index.upsert(large)).toBe(4);
+    for (const doc of large) {
+      expect(index.getDoc(doc.id)?.body === doc.body).toBe(true);
+    }
+  });
+
   test(`${name}: sorts by ID and year, and refuses an unknown order`, () => {
     using index = Index.openOrCreate(path.join(tmpDir, `${name}-sort`));
     index.upsert([

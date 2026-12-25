@@ -1,4 +1,4 @@
-import { assertDocId, checkTenant, syncFilter, takeBatches, tenantFilters } from "./batch.ts";
+import { assertDocId, checkTenant, MAX_BATCH_DOCS, syncFilter, tenantFilters } from "./batch.ts";
 import { readIndexConfig } from "./config.ts";
 import {
   checkHttpRequest,
@@ -137,7 +137,8 @@ export interface NativeBackend {
     outScores: Float32Array,
     outTotal: BigUint64Array,
   ): FastSearchInvoker;
-  execJson(handle: unknown, cmdJson: string): string | null;
+  /** `command` is JSON as `cstr` makes it: UTF-8 with a zero byte at the end. It is not kept. */
+  execJson(handle: unknown, command: Uint8Array): string | null;
   close(handle: unknown): void;
   lastError(): string | null;
 }
@@ -175,6 +176,63 @@ export function encodeCStringInto(input: string, scratch: Uint8Array): Uint8Arra
   const { written } = textEncoder.encodeInto(input, buf);
   buf[written] = 0;
   return buf;
+}
+
+const MAX_COMMAND_BYTES = 16 * 1024 * 1024;
+const MAX_KEPT_BYTES = 4 * 1024 * 1024;
+let keptBuffer: Uint8Array | undefined;
+
+/**
+ * Sends documents in commands of the form `head`, then a JSON array of them, then `}`. Each document is
+ * written straight into one buffer. The text of a whole batch would stay in memory until the garbage
+ * collector runs, which is many batches later.
+ */
+function sendDocs(docs: Iterable<object>, head: string, send: (command: Uint8Array) => void): void {
+  // Taken, because `docs` can be a generator that writes to an index itself.
+  let buf = keptBuffer ?? new Uint8Array(new ArrayBuffer(64 * 1024));
+  keptBuffer = undefined;
+  const start = textEncoder.encodeInto(`${head}[`, buf).written;
+  let at = start;
+  let count = 0;
+  const flush = () => {
+    // The first replaces a comma.
+    buf[at - 1] = 0x5d; // ]
+    buf[at] = 0x7d; // }
+    buf[at + 1] = 0;
+    send(buf.subarray(0, at + 2));
+    at = start;
+    count = 0;
+  };
+  try {
+    for (const doc of docs) {
+      const json = JSON.stringify(doc);
+      // Three bytes for each UTF-16 unit at most, and the end of the command.
+      const size = json.length * 3 + 3;
+      if (count > 0 && at + size > MAX_COMMAND_BYTES) {
+        flush();
+      }
+      const need = at + size;
+      if (need > buf.length) {
+        const larger = new Uint8Array(new ArrayBuffer(Math.max(need, buf.length * 2)));
+        larger.set(buf.subarray(0, at));
+        buf = larger;
+      }
+      at += textEncoder.encodeInto(json, buf.subarray(at)).written;
+      buf[at] = 0x2c; // ,
+      at += 1;
+      count += 1;
+      if (count === MAX_BATCH_DOCS) {
+        flush();
+      }
+    }
+    if (count > 0) {
+      flush();
+    }
+  } finally {
+    if (buf.length <= MAX_KEPT_BYTES) {
+      keptBuffer = buf;
+    }
+  }
 }
 
 /**
@@ -227,14 +285,14 @@ export class TalonNativeIndexBase<D extends object = DocInput, Id extends DocId 
   }
 
   private exec(payload: unknown): FfiResponse {
-    return this.execRaw(JSON.stringify(payload));
+    return this.execRaw(cstr(JSON.stringify(payload)));
   }
 
-  private execRaw(json: string): FfiResponse {
+  private execRaw(command: Uint8Array): FfiResponse {
     if (!this.handle) {
       throw new Error("TalonNativeIndex handle is closed");
     }
-    const raw = this.backend.execJson(this.handle, json);
+    const raw = this.backend.execJson(this.handle, command);
     if (!raw) {
       throw new Error("talon_exec_json returned null");
     }
@@ -402,19 +460,19 @@ export class TalonNativeIndexBase<D extends object = DocInput, Id extends DocId 
     return this.exec({ op: "complete", q: query, ...opts }).completions ?? [];
   }
 
-  private execBatches(docs: object, send: (docsJson: string) => void): void {
-    const batches = takeBatches();
+  /** Runs a command for one document or many, in batches. `head` is its JSON up to the documents. */
+  private execBatches(docs: object, head: string, done?: (r: FfiResponse) => void): void {
     const source = (Symbol.iterator in docs ? docs : [docs]) as Iterable<object>;
-    for (const doc of source) {
+    sendDocs(this.withIds(source), head, (command) => {
+      const r = this.execRaw(command);
+      done?.(r);
+    });
+  }
+
+  private *withIds(docs: Iterable<object>): Iterable<object> {
+    for (const doc of docs) {
       assertDocId((doc as AnyDoc)[this.idField]);
-      const full = batches.add(doc);
-      if (full !== undefined) {
-        send(full);
-      }
-    }
-    const rest = batches.rest();
-    if (rest !== undefined) {
-      send(rest);
+      yield doc;
     }
   }
 
@@ -424,8 +482,8 @@ export class TalonNativeIndexBase<D extends object = DocInput, Id extends DocId 
    */
   upsert(docs: D | Iterable<D>): number {
     let count = 0;
-    this.execBatches(docs, (json) => {
-      count += this.execRaw(`{"op":"upsert","docs":${json}}`).count ?? 0;
+    this.execBatches(docs, '{"op":"upsert","docs":', (r) => {
+      count += r.count ?? 0;
     });
     return count;
   }
@@ -443,8 +501,7 @@ export class TalonNativeIndexBase<D extends object = DocInput, Id extends DocId 
       return { count: r.count ?? 0, missing: r.missing ?? [] };
     }
     const out: UpdateReport = { count: 0, missing: [] };
-    this.execBatches(idOrDocs, (json) => {
-      const r = this.execRaw(`{"op":"update","docs":${json}}`);
+    this.execBatches(idOrDocs, '{"op":"update","docs":', (r) => {
       out.count += r.count ?? 0;
       out.missing.push(...(r.missing ?? []));
     });
@@ -457,20 +514,19 @@ export class TalonNativeIndexBase<D extends object = DocInput, Id extends DocId 
    * `allowEmpty`. Pass `filter` to limit which documents may be deleted.
    */
   sync(docs: Iterable<D>, opts: SyncOptions = {}): SyncReport {
-    const id = JSON.stringify(this.exec({ op: "sync_begin", filter: syncFilter(opts) }).sync_id);
+    const { sync_id: syncId } = this.exec({ op: "sync_begin", filter: syncFilter(opts) });
+    const id = JSON.stringify(syncId);
     try {
-      this.execBatches(docs, (json) => {
-        this.execRaw(`{"op":"sync_put","sync_id":${id},"docs":${json}}`);
-      });
+      this.execBatches(docs, `{"op":"sync_put","sync_id":${id},"docs":`);
       const allowEmpty = opts.allowEmpty ?? false;
-      const r = this.execRaw(`{"op":"sync_commit","sync_id":${id},"allow_empty":${allowEmpty}}`);
+      const r = this.exec({ op: "sync_commit", sync_id: syncId, allow_empty: allowEmpty });
       if (!r.sync) {
         throw new Error("sync returned no report");
       }
       return r.sync;
     } catch (err) {
       try {
-        this.execRaw(`{"op":"sync_abort","sync_id":${id}}`);
+        this.exec({ op: "sync_abort", sync_id: syncId });
       } catch {
         // The original error matters more, and an abandoned sync deletes nothing.
       }
