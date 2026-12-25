@@ -103,32 +103,6 @@ impl RowValue {
             Self::Bytes(b) => Some(String::from_utf8_lossy(b)),
         }
     }
-
-    pub fn as_u64(&self) -> Option<u64> {
-        match self {
-            Self::Uint(v) => Some(*v),
-            Self::Int(v) => u64::try_from(*v).ok(),
-            Self::Text(s) => s.trim().parse::<u64>().ok(),
-            Self::Bytes(b) => std::str::from_utf8(b).ok()?.trim().parse::<u64>().ok(),
-            Self::Null | Self::Float(_) => None,
-        }
-    }
-
-    pub fn as_u32(&self) -> Option<u32> {
-        match self {
-            Self::Uint(v) => u32::try_from(*v).ok(),
-            Self::Int(v) => u32::try_from(*v).ok(),
-            Self::Text(s) => {
-                let t = s.trim();
-                t.parse::<u32>().ok().or_else(|| t.get(..4).and_then(|p| p.parse::<u32>().ok()))
-            }
-            Self::Bytes(b) => {
-                let s = std::str::from_utf8(b).ok()?.trim();
-                s.parse::<u32>().ok().or_else(|| s.get(..4).and_then(|p| p.parse::<u32>().ok()))
-            }
-            Self::Null | Self::Float(_) => None,
-        }
-    }
 }
 
 #[derive(Debug, Clone)]

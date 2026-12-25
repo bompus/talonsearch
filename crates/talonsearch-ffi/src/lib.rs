@@ -25,7 +25,6 @@ use talonsearch_core::{
 static GLOBAL: bun_malloc::Global = bun_malloc::Global;
 
 pub(crate) const FAST_MAX_LIMIT: usize = 256;
-const MAX_MSEARCH_BATCH: usize = 128;
 
 thread_local! {
     static LAST_ERROR: RefCell<Option<CString>> = const { RefCell::new(None) };
@@ -84,9 +83,6 @@ pub enum FfiCommand {
     SearchParsed {
         #[serde(flatten)]
         req: ParsedSearchRequest,
-    },
-    MultiSearch {
-        requests: Vec<SearchRequest>,
     },
     Complete {
         #[serde(flatten)]
@@ -156,8 +152,6 @@ pub struct FfiResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub search: Option<Mapped<SearchResponse>>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub results: Option<Vec<Mapped<SearchResponse>>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub completions: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub doc: Option<Mapped<DocInput>>,
@@ -193,7 +187,6 @@ impl FfiResponse {
         Self {
             ok: true,
             search: None,
-            results: None,
             completions: None,
             doc: None,
             docs: None,
@@ -212,9 +205,6 @@ impl FfiResponse {
     }
     fn ok_search(search: Mapped<SearchResponse>) -> Self {
         Self { search: Some(search), ..Self::empty_ok() }
-    }
-    fn ok_results(results: Vec<Mapped<SearchResponse>>) -> Self {
-        Self { results: Some(results), ..Self::empty_ok() }
     }
     fn ok_doc(doc: Option<Mapped<DocInput>>) -> Self {
         Self { doc, ..Self::empty_ok() }
@@ -316,12 +306,6 @@ fn read_mapped_command(mapper: &DocMapper, mut v: Value) -> Result<FfiCommand, S
             }
             serde_json::from_value(v).map_err(|e| e.to_string())
         }
-        "multi_search" => {
-            for r in v.get_mut("requests").and_then(Value::as_array_mut).into_iter().flatten() {
-                mapper.rewrite_search(r)?;
-            }
-            serde_json::from_value(v).map_err(|e| e.to_string())
-        }
         _ => serde_json::from_value(v).map_err(|e| e.to_string()),
     }
 }
@@ -350,26 +334,6 @@ pub fn execute_ffi_command(engine: &TalonEngine, cmd: FfiCommand) -> FfiResponse
                 Err(msg) => return FfiResponse::err_code("invalid_request", msg),
             };
             FfiResponse::ok_search(mapped(engine, engine.search(&request)))
-        }
-        FfiCommand::MultiSearch { requests } => {
-            if requests.len() > MAX_MSEARCH_BATCH {
-                return FfiResponse::err_code(
-                    "invalid_request",
-                    format!("msearch batch exceeds maximum of {MAX_MSEARCH_BATCH} requests"),
-                );
-            }
-            for r in &requests {
-                if let Some(ref fw) = r.field_weights {
-                    if let Err(msg) = fw.validate() {
-                        return FfiResponse::err_code("invalid_field_weights", msg);
-                    }
-                }
-                if let Err(msg) = r.check_size() {
-                    return FfiResponse::err_code("invalid_request", msg);
-                }
-            }
-            let out = requests.iter().map(|r| mapped(engine, engine.search(r))).collect();
-            FfiResponse::ok_results(out)
         }
         FfiCommand::Complete { req } => FfiResponse {
             completions: Some(engine.complete(&req).completions),

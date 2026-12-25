@@ -453,7 +453,8 @@ fn parse_json<T: serde::de::DeserializeOwned>(text: &str) -> io::Result<T> {
 }
 
 /// Opens the indexes named in a mapping file, which holds one `TableMapping` or an array of them.
-/// `schema_path` is the schema for indexes that do not exist yet and have none of their own.
+/// Tables with the same index share it. `schema_path` is the schema for indexes that do not exist yet and
+/// have none of their own.
 pub fn open_mapping_file(
     bin_name: &str,
     base_dir: &Path,
@@ -467,34 +468,12 @@ pub fn open_mapping_file(
         Some(p) => parse_json(&fs::read_to_string(p)?)?,
         None => IndexSchema::default(),
     };
-    open_mapped_engines(
-        bin_name,
-        base_dir,
-        &default_schema,
-        schema_path.is_some(),
-        mappings,
-        |m| m.index_dir.as_deref(),
-        |m| m.index_schema.as_ref(),
-    )
-}
-
-/// Opens or creates one deduplicated `TalonEngine` per distinct target `index_dir` across
-/// table mappings, warning if a schema flag is supplied for an already-existing index.
-pub fn open_mapped_engines<T>(
-    bin_name: &str,
-    base_dir: &Path,
-    default_schema: &IndexSchema,
-    has_cli_schema: bool,
-    mappings: Vec<T>,
-    get_dir: impl Fn(&T) -> Option<&str>,
-    get_schema: impl Fn(&T) -> Option<&IndexSchema>,
-) -> io::Result<Vec<(T, Arc<TalonEngine>)>> {
     fs::create_dir_all(base_dir)?;
     let mut opened_engines: HashMap<PathBuf, Arc<TalonEngine>> = HashMap::new();
-    let mut table_engines: Vec<(T, Arc<TalonEngine>)> = Vec::with_capacity(mappings.len());
+    let mut table_engines = Vec::with_capacity(mappings.len());
 
     for m in mappings {
-        let target_dir = match get_dir(&m) {
+        let target_dir = match m.index_dir.as_deref() {
             Some(rel) if !rel.is_empty() => {
                 let p = Path::new(rel);
                 if p.is_absolute() {
@@ -509,7 +488,7 @@ pub fn open_mapped_engines<T>(
             Arc::clone(existing)
         } else {
             let e = if target_dir.join("manifest.json").exists() {
-                if has_cli_schema || get_schema(&m).is_some() {
+                if schema_path.is_some() || m.index_schema.is_some() {
                     eprintln!(
                         "{bin_name}: WARNING — schema config is ignored because index '{}' already exists",
                         target_dir.display()
@@ -517,7 +496,7 @@ pub fn open_mapped_engines<T>(
                 }
                 Arc::new(TalonEngine::open(&target_dir)?)
             } else {
-                let sc = get_schema(&m).cloned().unwrap_or_else(|| default_schema.clone());
+                let sc = m.index_schema.as_ref().unwrap_or(&default_schema).clone();
                 Arc::new(TalonEngine::create_empty(&target_dir, sc)?)
             };
             opened_engines.insert(target_dir, Arc::clone(&e));
