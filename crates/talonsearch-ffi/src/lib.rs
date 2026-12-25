@@ -341,10 +341,10 @@ pub fn execute_ffi_command(engine: &TalonEngine, cmd: FfiCommand) -> FfiResponse
                     return FfiResponse::err_code("invalid_field_weights", msg);
                 }
             }
-            let request = req.into_search_request(engine.mapper());
-            if let Err(msg) = request.check_size() {
-                return FfiResponse::err_code("invalid_request", msg);
-            }
+            let request = match req.into_search_request(engine.mapper()) {
+                Ok(request) => request,
+                Err(msg) => return FfiResponse::err_code("invalid_request", msg),
+            };
             FfiResponse::ok_search(mapped(engine, engine.search(&request)))
         }
         FfiCommand::MultiSearch { requests } => {

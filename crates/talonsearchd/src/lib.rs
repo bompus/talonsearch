@@ -537,7 +537,7 @@ impl FlatSearchBody {
                     .to_owned(),
             );
         };
-        let req = ParsedSearchRequest {
+        ParsedSearchRequest {
             query: q,
             limit,
             offset,
@@ -558,9 +558,7 @@ impl FlatSearchBody {
             correct_typos: self.correct_typos,
             suggest_spelling: self.suggest_spelling,
         }
-        .into_search_request(mapper);
-        req.check_size()?;
-        Ok(req)
+        .into_search_request(mapper)
     }
 }
 
@@ -952,7 +950,7 @@ fn parse_get_search_query(qs: &str, mapper: &DocMapper) -> Result<SearchRequest,
     } else {
         None
     };
-    let req = ParsedSearchRequest {
+    ParsedSearchRequest {
         query: query_str,
         limit,
         offset,
@@ -973,9 +971,7 @@ fn parse_get_search_query(qs: &str, mapper: &DocMapper) -> Result<SearchRequest,
         correct_typos,
         suggest_spelling,
     }
-    .into_search_request(mapper);
-    req.check_size()?;
-    Ok(req)
+    .into_search_request(mapper)
 }
 
 fn write_json_err(buf: &mut Vec<u8>, code: &str, msg: &str) {

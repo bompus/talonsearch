@@ -566,8 +566,9 @@ impl Default for ParsedSearchRequest {
 }
 
 impl ParsedSearchRequest {
-    /// Reads `query`, which can have the caller's names of fields, as `mapper` says.
-    pub fn into_search_request(self, mapper: &DocMapper) -> SearchRequest {
+    /// Reads `query`, which can have the caller's names of fields, as `mapper` says. An error says
+    /// why the search is refused.
+    pub fn into_search_request(self, mapper: &DocMapper) -> Result<SearchRequest, String> {
         let query = mapper.rewrite_query(&self.query);
         let mut req = crate::parser::parse_query(&query, self.limit.clamp(1, MAX_SEARCH_LIMIT));
         req.offset = self.offset.min(MAX_SEARCH_OFFSET);
@@ -607,7 +608,8 @@ impl ParsedSearchRequest {
                 QueryKind::Fuzzy { .. } | QueryKind::MatchAll => {}
             }
         }
-        req
+        req.check_size()?;
+        Ok(req)
     }
 }
 
@@ -734,7 +736,7 @@ mod tests {
                 exclude_terms: list(exclude),
                 ..ParsedSearchRequest::default()
             };
-            r.into_search_request(&DocMapper::new(&crate::IndexSchema::default())).check_size()
+            r.into_search_request(&DocMapper::new(&crate::IndexSchema::default()))
         };
         for (query, exclude, ok) in [
             (words(1024, " "), 0, true),

@@ -576,7 +576,7 @@ fn suggested(eng: &TalonEngine, query: &str, tenant_id: Option<u32>) -> Option<S
         filter: FilterSpec { tenant_id, ..FilterSpec::default() },
         ..ParsedSearchRequest::default()
     };
-    let read = |req: ParsedSearchRequest| req.into_search_request(eng.mapper());
+    let read = |req: ParsedSearchRequest| req.into_search_request(eng.mapper()).unwrap();
     let typed = eng.search(&read(req.clone()));
     let asked = eng.search(&read(ParsedSearchRequest { suggest_spelling: true, ..req }));
     let found = |r: &SearchResponse| r.hits.iter().map(|h| h.id).collect::<Vec<_>>();
