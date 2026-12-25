@@ -19,7 +19,8 @@ const MAX_CORRECTED: usize = 3;
 const MAX_OTHERS: usize = 3;
 /// How many searches count documents for one search, at most, however many words it has. Each has
 /// one or two words. So a search runs 101 at most, itself included, and an `msearch` of 128 runs
-/// 12,928. A word stays as typed when choosing for it could take more counts than are left.
+/// 12,928. A word stays as typed when choosing for it could take more counts than are left. With a
+/// filter, each corrected word takes one or two searches more, which `DOCUMENTS_READ` limits.
 const MAX_COUNTS: usize = 100;
 
 /// Which documents are read, at most, to see how the caller's own documents write a word: the first
@@ -33,7 +34,7 @@ fn can_be_typo(word: &str) -> bool {
 }
 
 /// The corrections for the words of a plain search. All counts are those of searches with the filter
-/// of `req`, so only documents that the search may see decide.
+/// of `req`, so only documents that the search may see decide, and each word is one that they have.
 pub(super) fn corrections(
     segments: &[Arc<MmapSegment>],
     tombstones: &[SegmentTombstones],
@@ -132,13 +133,20 @@ pub(super) fn corrections(
         })?;
         Some(Correction { word, taken_for })
     };
-    unknown.into_iter().filter_map(&mut correct).collect()
+    let mut corrected: Vec<Correction> = unknown.into_iter().filter_map(&mut correct).collect();
+    if !req.filter.is_empty() {
+        corrected.retain_mut(|c| {
+            let seen = as_documents_write_it(segments, tombstones, l0, schema, &req.filter, c);
+            seen.map(|w| c.taken_for = w).is_some()
+        });
+    }
+    corrected
 }
 
 /// The form of the word `c` was taken for that is in a document that `filter` lets through, the
 /// nearest to what was typed. The index knows which documents have a word in any of its forms, but
 /// not in which, so `c` can name one that only other documents have.
-pub(super) fn as_documents_write_it(
+fn as_documents_write_it(
     segments: &[Arc<MmapSegment>],
     tombstones: &[SegmentTombstones],
     l0: &L0Memtable,

@@ -1,6 +1,6 @@
 //! Says how a plain search would be spelled right, and leaves its results as they are.
 
-use super::correct::{as_documents_write_it, corrections};
+use super::correct::corrections;
 use crate::analyzer::lowercase;
 use crate::doc::{FieldMask, QueryKind, SearchRequest};
 use crate::mapping::DocMapper;
@@ -19,13 +19,7 @@ pub(super) fn did_you_mean(
     schema: &IndexSchema,
     req: &SearchRequest,
 ) -> Option<String> {
-    let mut corrected = corrections(segments, tombstones, l0, schema, req);
-    if !req.filter.is_empty() {
-        corrected.retain_mut(|c| {
-            let seen = as_documents_write_it(segments, tombstones, l0, schema, &req.filter, c);
-            seen.map(|w| c.taken_for = w).is_some()
-        });
-    }
+    let corrected = corrections(segments, tombstones, l0, schema, req);
     if corrected.is_empty() {
         return None;
     }

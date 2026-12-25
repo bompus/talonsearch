@@ -347,8 +347,8 @@ fn plain(terms: Vec<String>, filter: FilterSpec) -> SearchRequest {
     }
 }
 
-/// What `word` must be taken for, from the texts alone: a near word that is in one document with
-/// another word of the search, if a document that the search may see has any.
+/// The stems that `word` can be taken for, from the texts alone: those of the near words that are in
+/// one document with another word of the search, if a document that the search may see has any.
 fn near_ones(docs: &[Read], terms: &[String], word: &str, filter: &FilterSpec) -> BTreeSet<String> {
     let analyzer = Analyzer::new(IndexSchema::default().stemmer);
     let all: BTreeSet<&(String, String)> = docs.iter().flat_map(|d| &d.1).flatten().collect();
@@ -374,7 +374,7 @@ fn near_ones(docs: &[Read], terms: &[String], word: &str, filter: &FilterSpec) -
                 && damerau_levenshtein_bounded(word, w, edits).is_some()
         };
         let found = all.iter().filter(|(w, stem)| is_near(w) && fits(stem));
-        found.map(|(w, _)| w.clone()).collect()
+        found.map(|(_, stem)| stem.clone()).collect()
     };
     let one = near(1);
     if one.is_empty() && word.len() >= 8 {
@@ -424,7 +424,14 @@ fn a_misspelled_word_is_taken_for_the_same_one_everywhere() {
                 let got = want.iter().find(|c| c.word == *t).map(|c| &c.taken_for);
                 let context = || format!("seed {seed}: {terms:?} {filter:?} {got:?} {near:?}");
                 assert_eq!(got.is_some(), !near.is_empty(), "{}", context());
-                assert!(got.is_none_or(|got| near.contains(got)), "{}", context());
+                // A word of a document that the search may see.
+                let seen = read.iter().filter(|d| filter.matches_doc(&d.0));
+                let mut seen = seen.flat_map(|d| d.1.iter().flatten());
+                assert!(
+                    got.is_none_or(|got| seen.any(|(w, stem)| w == got && near.contains(stem))),
+                    "{}",
+                    context()
+                );
             }
             let asked = SearchRequest { correct_typos: false, suggest_spelling: true, ..req };
             let literal = SearchRequest { suggest_spelling: false, ..asked.clone() };
@@ -435,22 +442,15 @@ fn a_misspelled_word_is_taken_for_the_same_one_everywhere() {
                 assert_eq!(eng.search(&asked).did_you_mean, text, "{context}");
             }
             assert_eq!(text.is_some(), !want.is_empty(), "{terms:?} {want:?}");
-            for (word, typed) in text.iter().flat_map(|t| t.split(' ')).zip(&terms) {
-                if word != typed {
-                    let mut seen = read.iter().filter(|d| filter.matches_doc(&d.0));
-                    assert!(
-                        seen.any(|d| d.1.iter().flatten().any(|(w, _)| w == word)),
-                        "seed {seed}: no document that {filter:?} allows has {word:?}"
-                    );
-                }
-            }
-            if !want.is_empty() {
+            if let Some(text) = text {
                 corrected += 1;
-                // The same as if the word had been typed.
                 let right = |t: &String| {
                     want.iter().find(|c| c.word == *t).map_or(t, |c| &c.taken_for).clone()
                 };
-                let typed = plain(terms.iter().map(right).collect(), filter.clone());
+                let right: Vec<String> = terms.iter().map(right).collect();
+                assert_eq!(text, right.join(" "));
+                // The same as if the words had been typed.
+                let typed = plain(right, filter.clone());
                 let typed = run(&layouts.engines[0].1, &typed);
                 assert_eq!((&typed.0, typed.1), (&first.0, first.1), "{terms:?} {want:?}");
             }
@@ -604,14 +604,20 @@ fn a_suggestion_is_the_search_as_typed_with_the_words_replaced() {
 
         // Each customer sees the word as their own documents write it, and none that is only in
         // those of others.
-        assert_eq!(suggested(&engine, "travel polcies", Some(1)).unwrap(), "travel policy");
-        assert_eq!(suggested(&engine, "travel polcies", Some(2)).unwrap(), "travel policies");
-        // The nearest form, also when it is not in the first document.
-        assert_eq!(suggested(&engine, "recordinngs", Some(1)).unwrap(), "recordings");
-        assert_eq!(suggested(&engine, "caxtle", Some(2)), None);
-        // This customer's document is found by the other word of the group, but does not have it.
-        assert_eq!(suggested(&engine, "acquisitoin", Some(1)), None);
-        assert_eq!(suggested(&engine, "acquisitoin", Some(2)).unwrap(), "acquisition");
+        for (typed, customer, want) in [
+            ("polcies", 1, Some("policy")),
+            ("polcies", 2, Some("policies")),
+            // The nearest form, also when it is not in the first document.
+            ("recordinngs", 1, Some("recordings")),
+            ("caxtle", 2, None),
+            // The document of customer 1 is found by the other word of the group, but does not have
+            // this one.
+            ("acquisitoin", 1, None),
+            ("acquisitoin", 2, Some("acquisition")),
+        ] {
+            assert_eq!(suggested(&engine, typed, Some(customer)).as_deref(), want, "{typed}");
+            assert_eq!(taken_for(&engine, typed, Some(customer)), Vec::from_iter(want), "{typed}");
+        }
 
         // A structured search has no text of its own.
         let structured = |terms: &[&str], all, fields| {
