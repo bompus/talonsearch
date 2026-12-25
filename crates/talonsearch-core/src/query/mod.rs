@@ -1077,106 +1077,77 @@ fn execute_search_multi_inner(
         } else {
             Vec::new()
         };
-        let [l0_avg_t, l0_avg_c, l0_avg_b] = l0.avgdl();
+        let want_snippet = want_highlight && !highlight_stems.is_empty();
         let hydrate_one =
             |h: &InternalHit| -> (Option<String>, Option<DocInput>, Option<ScoreExplain>) {
-                let mut snippet = None;
-                let mut doc_out = None;
-                let mut explain_out = None;
                 let include_doc = req.include_docs && req.only_doc.is_none_or(|id| id == h.ext_id);
-                if h.seg_idx == usize::MAX {
-                    let needed = want_highlight || include_doc || req.explain;
-                    if let Some(doc) = needed.then(|| l0.doc_at(h.internal_doc)).flatten() {
-                        if want_highlight && !highlight_stems.is_empty() {
-                            snippet = Some(render_snippet_fields(
-                                &doc.title,
-                                &doc.code,
-                                &doc.body,
+                let seg = segments.get(h.seg_idx);
+                // A snippet alone needs only part of a document on disk.
+                if let (Some(seg), true, false) = (seg, want_snippet, include_doc || req.explain) {
+                    let snippet = seg.fetch_stored_snippet_with(
+                        h.internal_doc,
+                        |body| {
+                            render_snippet_body_opt(
+                                body,
                                 h.body_pos,
                                 &highlight_stems,
                                 highlight_mode,
                                 schema.stemmer,
                                 snip_opts,
-                            ));
-                        }
-                        if req.explain {
-                            explain_out = Some(build_hit_explanation(
-                                &doc,
-                                h.score,
-                                &explain_idfs,
-                                schema,
-                                req.field_weights,
-                                (l0_avg_t, l0_avg_c, l0_avg_b),
-                                analyzer,
-                            ));
-                        }
-                        if include_doc {
-                            doc_out = Some(doc);
-                        }
-                    }
-                } else {
-                    let seg = &segments[h.seg_idx];
-                    if include_doc || req.explain {
-                        if let Some(doc) = seg.get_doc_by_internal_id(h.internal_doc) {
-                            if want_highlight && !highlight_stems.is_empty() {
-                                snippet = Some(render_snippet_fields(
-                                    &doc.title,
-                                    &doc.code,
-                                    &doc.body,
-                                    h.body_pos,
-                                    &highlight_stems,
-                                    highlight_mode,
-                                    schema.stemmer,
-                                    snip_opts,
-                                ));
-                            }
-                            if req.explain {
-                                explain_out = Some(build_hit_explanation(
-                                    &doc,
-                                    h.score,
-                                    &explain_idfs,
-                                    schema,
-                                    req.field_weights,
-                                    (
-                                        seg.meta.avgdl_title,
-                                        seg.meta.avgdl_code,
-                                        seg.meta.avgdl_body,
-                                    ),
-                                    analyzer,
-                                ));
-                            }
-                            if include_doc {
-                                doc_out = Some(doc);
-                            }
-                        }
-                    } else if want_highlight && !highlight_stems.is_empty() {
-                        snippet = seg.fetch_stored_snippet_with(
-                            h.internal_doc,
-                            |body| {
-                                render_snippet_body_opt(
-                                    body,
-                                    h.body_pos,
-                                    &highlight_stems,
-                                    highlight_mode,
-                                    schema.stemmer,
-                                    snip_opts,
-                                )
-                            },
-                            |title, code, body| {
-                                render_snippet_fallback(
-                                    title,
-                                    code,
-                                    body,
-                                    &highlight_stems,
-                                    highlight_mode,
-                                    schema.stemmer,
-                                    snip_opts,
-                                )
-                            },
-                        );
-                    }
+                            )
+                        },
+                        |title, code, body| {
+                            render_snippet_fallback(
+                                title,
+                                code,
+                                body,
+                                &highlight_stems,
+                                highlight_mode,
+                                schema.stemmer,
+                                snip_opts,
+                            )
+                        },
+                    );
+                    return (snippet, None, None);
                 }
-                (snippet, doc_out, explain_out)
+                if !(want_snippet || include_doc || req.explain) {
+                    return (None, None, None);
+                }
+                let (doc, averages) = match seg {
+                    Some(seg) => {
+                        let m = &seg.meta;
+                        let averages = [m.avgdl_title, m.avgdl_code, m.avgdl_body];
+                        (seg.get_doc_by_internal_id(h.internal_doc), averages)
+                    }
+                    None => (l0.doc_at(h.internal_doc), l0.avgdl()),
+                };
+                let Some(doc) = doc else {
+                    return (None, None, None);
+                };
+                let snippet = want_snippet.then(|| {
+                    render_snippet_fields(
+                        &doc.title,
+                        &doc.code,
+                        &doc.body,
+                        h.body_pos,
+                        &highlight_stems,
+                        highlight_mode,
+                        schema.stemmer,
+                        snip_opts,
+                    )
+                });
+                let explanation = req.explain.then(|| {
+                    build_hit_explanation(
+                        &doc,
+                        h.score,
+                        &explain_idfs,
+                        schema,
+                        req.field_weights,
+                        averages,
+                        analyzer,
+                    )
+                });
+                (snippet, include_doc.then_some(doc), explanation)
             };
 
         let mut order: Vec<usize> = match req.only_doc {
@@ -1216,7 +1187,7 @@ fn build_hit_explanation(
     term_idfs: &[(String, f32)],
     schema: &IndexSchema,
     field_weights: Option<FieldWeights>,
-    (avgdl_title, avgdl_code, avgdl_body): (f32, f32, f32),
+    [avgdl_title, avgdl_code, avgdl_body]: [f32; 3],
     analyzer: Analyzer,
 ) -> ScoreExplain {
     let mut counts: Vec<(u32, u32, u32)> = vec![(0, 0, 0); term_idfs.len()];

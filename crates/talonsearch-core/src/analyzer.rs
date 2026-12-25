@@ -652,6 +652,21 @@ impl<'a> PhraseFinder<'a> {
     }
 }
 
+/// Calls `f` with `token` in lower case. A short ASCII token needs no allocation.
+#[inline]
+fn with_lower<R>(token: &str, f: impl FnOnce(&str) -> R) -> R {
+    let mut buf = [0u8; 64];
+    match buf.get_mut(..token.len()) {
+        Some(buf) if token.is_ascii() => {
+            buf.copy_from_slice(token.as_bytes());
+            buf.make_ascii_lowercase();
+            #[expect(unsafe_code, reason = "an ASCII token in lower case is valid UTF-8")]
+            f(unsafe { std::str::from_utf8_unchecked(buf) })
+        }
+        _ => f(&lowercase(token)),
+    }
+}
+
 /// Streaming highlighter returning `Some(window)` when at least one query stem or phrase matches
 /// `text`, or `None` when `text` contains no match (allowing callers to fall back to `title`/`code`).
 /// For multi-term queries (`!is_phrase`), centers on the densest cluster of distinct query terms
@@ -668,7 +683,6 @@ pub fn highlight_snippet_opts(
     }
     let analyzer = Analyzer::new(mode);
     let qlen = query_stems.len();
-    let mut buf = [0u8; 64];
     let mut matches: Vec<(usize, usize, usize)> = Vec::new();
     let mut phrase = PhraseFinder::new(query_stems);
     let mut found_phrase: Option<(usize, usize)> = None;
@@ -686,21 +700,7 @@ pub fn highlight_snippet_opts(
             None
         };
 
-        let hit = if tok_slice.is_ascii() && tok_slice.len() <= buf.len() {
-            let bytes = tok_slice.as_bytes();
-            for (dst, &src) in buf[..bytes.len()].iter_mut().zip(bytes) {
-                *dst = src.to_ascii_lowercase();
-            }
-            #[expect(
-                unsafe_code,
-                reason = "ASCII alphanumeric token lowercased into stack buffer is valid UTF-8"
-            )]
-            let lower = unsafe { std::str::from_utf8_unchecked(&buf[..bytes.len()]) };
-            analyzer.with_stem_lower(lower, &mut check_stem)
-        } else {
-            let lower = lowercase(tok_slice);
-            analyzer.with_stem_lower(&lower, &mut check_stem)
-        };
+        let hit = with_lower(tok_slice, |lower| analyzer.with_stem_lower(lower, &mut check_stem));
         if let Some(m) = hit {
             found_phrase = Some(m);
             return false;
@@ -727,7 +727,6 @@ pub fn highlight_prefix_snippet_opts(
     if text.is_empty() || prefix_lower.is_empty() {
         return None;
     }
-    let mut buf = [0u8; 64];
     let mut matches: Vec<(usize, usize, usize)> = Vec::new();
     let pfx_bytes = prefix_lower.as_bytes();
     let pfx_ascii = prefix_lower.is_ascii();
@@ -736,19 +735,8 @@ pub fn highlight_prefix_snippet_opts(
         let matched = if pfx_ascii && tok_slice.is_ascii() {
             tok_slice.len() >= pfx_bytes.len()
                 && tok_slice.as_bytes()[..pfx_bytes.len()].eq_ignore_ascii_case(pfx_bytes)
-        } else if tok_slice.is_ascii() && tok_slice.len() <= buf.len() {
-            let bytes = tok_slice.as_bytes();
-            for (dst, &src) in buf[..bytes.len()].iter_mut().zip(bytes) {
-                *dst = src.to_ascii_lowercase();
-            }
-            #[expect(
-                unsafe_code,
-                reason = "ASCII alphanumeric token lowercased into stack buffer is valid UTF-8"
-            )]
-            let lower = unsafe { std::str::from_utf8_unchecked(&buf[..bytes.len()]) };
-            lower.starts_with(prefix_lower)
         } else {
-            lowercase(tok_slice).starts_with(prefix_lower)
+            !tok_slice.is_ascii() && lowercase(tok_slice).starts_with(prefix_lower)
         };
         if matched {
             matches.push((s, i, 0));
@@ -771,25 +759,12 @@ pub fn highlight_infix_snippet_opts(
     if text.is_empty() || needles_lower.is_empty() {
         return None;
     }
-    let mut buf = [0u8; 64];
     let mut matches: Vec<(usize, usize, usize)> = Vec::new();
     for_each_token_span(text, |_tok_idx, s, i| {
         let tok_slice = &text[s..i];
-        let matched_idx = if tok_slice.is_ascii() && tok_slice.len() <= buf.len() {
-            let bytes = tok_slice.as_bytes();
-            for (dst, &src) in buf[..bytes.len()].iter_mut().zip(bytes) {
-                *dst = src.to_ascii_lowercase();
-            }
-            #[expect(
-                unsafe_code,
-                reason = "ASCII alphanumeric token lowercased into stack buffer is valid UTF-8"
-            )]
-            let lower = unsafe { std::str::from_utf8_unchecked(&buf[..bytes.len()]) };
+        let matched_idx = with_lower(tok_slice, |lower| {
             needles_lower.iter().position(|n| !n.is_empty() && lower.contains(n.as_str()))
-        } else {
-            let lower = lowercase(tok_slice);
-            needles_lower.iter().position(|n| !n.is_empty() && lower.contains(n.as_str()))
-        };
+        });
         if let Some(ni) = matched_idx {
             matches.push((s, i, ni));
         }
@@ -816,7 +791,6 @@ pub fn highlight_phrase_exact_opts(
         && matches!(mode, StemmerMode::English | StemmerMode::None)
         && query_stems.iter().all(|s| !s.is_empty() && s.is_ascii());
     let analyzer = Analyzer::new(mode);
-    let mut buf = [0u8; 64];
     let mut phrase = PhraseFinder::new(query_stems);
     let mut found_match: Option<(usize, usize)> = None;
 
@@ -832,21 +806,7 @@ pub fn highlight_phrase_exact_opts(
         let mut check_stem =
             |stem: &str| -> Option<(usize, usize)> { phrase.push(stem).map(|from| (from, i)) };
 
-        let hit = if tok_slice.is_ascii() && tok_slice.len() <= buf.len() {
-            let bytes = tok_slice.as_bytes();
-            for (dst, &src) in buf[..bytes.len()].iter_mut().zip(bytes) {
-                *dst = src.to_ascii_lowercase();
-            }
-            #[expect(
-                unsafe_code,
-                reason = "ASCII alphanumeric token lowercased into stack buffer is valid UTF-8"
-            )]
-            let lower = unsafe { std::str::from_utf8_unchecked(&buf[..bytes.len()]) };
-            analyzer.with_stem_lower(lower, &mut check_stem)
-        } else {
-            let lower = lowercase(tok_slice);
-            analyzer.with_stem_lower(&lower, &mut check_stem)
-        };
+        let hit = with_lower(tok_slice, |lower| analyzer.with_stem_lower(lower, &mut check_stem));
         if let Some(m) = hit {
             found_match = Some(m);
             return false;
