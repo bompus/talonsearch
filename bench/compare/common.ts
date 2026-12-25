@@ -5,6 +5,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { Bench } from "tinybench";
+import { corpusLines } from "./lines.ts";
 
 /** Where the engines are unpacked and the runs keep their files (see README.md). */
 export const ENGINES = path.resolve(
@@ -47,6 +48,7 @@ export interface QueryTiming {
   readonly meanMs?: number;
   readonly opsPerSec?: number;
   readonly samples?: number;
+  readonly bulk?: BulkWrite;
 }
 
 export interface ArmResult {
@@ -202,6 +204,10 @@ export async function measureQueryTask(
     countFn?: () => Promise<number | undefined> | number;
   },
 ): Promise<QueryTiming> {
+  if (BULK) {
+    const none = { name, supported: false, verifiedHits: 0, top5Ids: [], idsHash: "" };
+    return name.startsWith("Q10") ? { ...none, bulk: await bulkWrite(fn) } : none;
+  }
   // 1. Functional verification outside timed region
   const first = await fn();
   const totalHits = opts?.countFn ? await opts.countFn() : first.totalHits;
@@ -430,4 +436,75 @@ export function readFreshDoc(seq: number): {
     body: `Immediate live search verification document ${token} covering registered nurse overtime and employee handbook compliance.`,
     token,
   };
+}
+
+/** With BULK=1, a run times no searches. It writes 100,000 more documents instead, 1,000 at a time. */
+const BULK = process.env.BULK === "1";
+const BULK_DOCS = 100_000;
+
+export interface BulkWrite {
+  /** From the first write until the last document is found. */
+  readonly ms: number;
+  readonly slowestMs: number;
+  /** The engine's own memory before, at most, and five seconds later. */
+  readonly beforeMB: number;
+  readonly peakMB: number;
+  readonly afterMB: number;
+}
+export type BulkDoc = Record<"category" | "status" | "code" | "title" | "body", string> &
+  Record<"id" | "tenant_id" | "year", number>;
+
+let bulk: { pid: number; write: (docs: BulkDoc[]) => unknown } | undefined;
+
+/** Says how to write many documents, and in which process the engine runs. Call before Q10 is measured. */
+export function forBulk(pid: number, write: (docs: BulkDoc[]) => unknown): void {
+  bulk = { pid, write };
+}
+
+async function bulkWrite(writeAndFindOne: () => unknown): Promise<BulkWrite> {
+  if (!bulk) {
+    throw new Error("this engine's script does not say how to write many documents");
+  }
+  const { pid, write } = bulk;
+  const docs: BulkDoc[] = [];
+  for (const line of corpusLines(CORPUS_JSONL)) {
+    const doc = JSON.parse(line) as BulkDoc;
+    // Past the IDs of every size.
+    docs.push({ ...doc, id: 20_000_000 + doc.id });
+    if (docs.length === BULK_DOCS) {
+      break;
+    }
+  }
+  const isHere = pid === process.pid;
+  const own = () => (isHere ? readProcRssMB(pid) : readTreeRssMB(pid)).ownMB;
+  Bun.gc(true);
+  await Bun.sleep(3000);
+  const beforeMB = own();
+  let peakMB = beforeMB;
+  const look = () => {
+    peakMB = Math.max(peakMB, own());
+  };
+  // Nothing else runs here while an embedded engine writes, so that one is looked at after each write.
+  const timer = isHere ? undefined : setInterval(look, 60);
+  let ms = 0;
+  let slowestMs = 0;
+  for (let i = 0; i < docs.length; i += 1000) {
+    const batch = docs.slice(i, i + 1000);
+    const at = performance.now();
+    await write(batch);
+    const took = performance.now() - at;
+    ms += took;
+    slowestMs = Math.max(slowestMs, took);
+    if (isHere) {
+      look();
+    }
+  }
+  const at = performance.now();
+  await writeAndFindOne();
+  ms += performance.now() - at;
+  look();
+  clearInterval(timer);
+  Bun.gc(true);
+  await Bun.sleep(5000);
+  return { ms, slowestMs, beforeMB, peakMB, afterMB: own() };
 }

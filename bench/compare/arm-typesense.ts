@@ -8,6 +8,7 @@ import {
   dirSizeBytes,
   loadCorpusMeta,
   localDate,
+  forBulk,
   measureQueryTask,
   readFreshDoc,
   requireAllDocuments,
@@ -313,6 +314,17 @@ export async function runTypesenseArm(
     // Before the writes, because a fast engine makes many more of them in the same time.
     const memEnd = readTreeRssMB(proc.pid!);
     let seq = 0;
+    forBulk(proc.pid!, async (docs) => {
+      const body = docs.map((d) => JSON.stringify({ ...d, id: String(d.id) })).join("\n");
+      const r = await fetch(
+        `${base}/collections/docs/documents/import?action=create&batch_size=1000`,
+        { method: "POST", headers: { ...hdr, "Content-Type": "text/plain" }, body },
+      );
+      const t = await r.text();
+      if (!r.ok || t.includes('"success":false')) {
+        throw new Error(`typesense bulk write failed: ${t.slice(0, 300)}`);
+      }
+    });
     queries.Q10_live_freshness = await measureQueryTask("Q10_live_freshness", async () => {
       seq++;
       const d = readFreshDoc(seq);

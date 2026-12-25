@@ -11,6 +11,7 @@ import {
   PG_ENV,
   loadCorpusMeta,
   localDate,
+  forBulk,
   measureQueryTask,
   readFreshDoc,
   requireAllDocuments,
@@ -798,6 +799,12 @@ jit = off
     // Before the writes, because a fast engine makes many more of them in the same time.
     const memEnd = readTreeRssMB(postmasterPid);
     let seq = 0;
+    forBulk(postmasterPid, (docs) => {
+      const lit = (s: string) => `'${s.replace(/'/g, "''")}'`;
+      return sql.unsafe(
+        `INSERT INTO docs (id, tenant_id, category, status, year, code, title, body) VALUES ${docs.map((d) => `(${d.id},${d.tenant_id},${lit(d.category)},${lit(d.status)},${d.year},${lit(d.code)},${lit(d.title)},${lit(d.body)})`).join(",")}`,
+      );
+    });
     queries.Q10_live_freshness = await measureQueryTask("Q10_live_freshness", async () => {
       seq++;
       const d = readFreshDoc(seq);

@@ -8,6 +8,8 @@ import {
   WORK_DIR,
   loadCorpusMeta,
   localDate,
+  type BulkDoc,
+  forBulk,
   measureQueryTask,
   readFreshDoc,
   requireAllDocuments,
@@ -233,6 +235,16 @@ export async function runSqliteArm(round: number, outFile: string): Promise<ArmR
     insFts.run(d.id, d.title, d.code, d.body);
     insTri.run(d.id, d.title, d.code);
   });
+  forBulk(
+    process.pid,
+    db.transaction((docs: BulkDoc[]) => {
+      for (const d of docs) {
+        insDoc.run(d.id, d.tenant_id, d.category, d.status, d.year, d.code, d.title, d.body);
+        insFts.run(d.id, d.title, d.code, d.body);
+        insTri.run(d.id, d.title, d.code);
+      }
+    }),
+  );
   queries.Q10_live_freshness = await measureQueryTask("Q10_live_freshness", () => {
     seq++;
     const d = readFreshDoc(seq);

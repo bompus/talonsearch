@@ -8,6 +8,7 @@ import {
   dirSizeBytes,
   loadCorpusMeta,
   localDate,
+  forBulk,
   measureQueryTask,
   readFreshDoc,
   requireAllDocuments,
@@ -247,6 +248,11 @@ export async function runManticoreArm(
     // Before the writes, because a fast engine makes many more of them in the same time.
     const memEnd = readTreeRssMB(proc.pid!);
     let seq = 0;
+    forBulk(proc.pid!, (docs) =>
+      q(
+        `INSERT INTO docs (id,title,code,body,tenant_id,status,year) VALUES ${docs.map((d) => `(${d.id},'${esc(d.title)}','${esc(d.code)}','${esc(d.body)}',${d.tenant_id},'${d.status}',${d.year})`).join(",")}`,
+      ),
+    );
     queries.Q10_live_freshness = await measureQueryTask("Q10_live_freshness", async () => {
       seq++;
       const d = readFreshDoc(seq);

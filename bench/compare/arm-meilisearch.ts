@@ -7,6 +7,7 @@ import {
   dirSizeBytes,
   loadCorpusMeta,
   localDate,
+  forBulk,
   measureQueryTask,
   readFreshDoc,
   requireAllDocuments,
@@ -238,6 +239,16 @@ export async function runMeilisearchArm(
     // Before the writes, because a fast engine makes many more of them in the same time.
     const memEnd = readTreeRssMB(proc.pid!);
     let seq = 0;
+    forBulk(proc.pid!, async (docs) => {
+      const body = docs.map((d) => JSON.stringify(d)).join("\n");
+      await ok(
+        await fetch(`${base}/indexes/docs/documents`, {
+          method: "POST",
+          headers: { ...hdr, "Content-Type": "application/x-ndjson" },
+          body,
+        }),
+      );
+    });
     queries.Q10_live_freshness = await measureQueryTask("Q10_live_freshness", async () => {
       seq++;
       const d = readFreshDoc(seq);

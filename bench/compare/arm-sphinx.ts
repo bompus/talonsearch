@@ -9,6 +9,7 @@ import {
   dirSizeBytes,
   loadCorpusMeta,
   localDate,
+  forBulk,
   measureQueryTask,
   readFreshDoc,
   requireAllDocuments,
@@ -220,6 +221,11 @@ searchd {
     const daemonMem = readTreeRssMB(proc.pid!);
     let seq = 0;
     const escSql = (s: string) => s.replace(/\\/g, "\\\\").replace(/'/g, "\\'");
+    forBulk(proc.pid!, (docs) =>
+      q(
+        `INSERT INTO docs_rt (id, title, code, body, tenant_id, status, year) VALUES ${docs.map((d) => `(${d.id}, '${escSql(d.title)}', '${escSql(d.code)}', '${escSql(d.body)}', ${d.tenant_id}, '${d.status}', ${d.year})`).join(",")}`,
+      ),
+    );
     queries.Q10_live_freshness = await measureQueryTask("Q10_live_freshness", async () => {
       seq++;
       const d = readFreshDoc(seq);

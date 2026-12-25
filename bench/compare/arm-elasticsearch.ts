@@ -6,6 +6,7 @@ import {
   TYPO,
   dirSizeBytes,
   dropFromCache,
+  forBulk,
   measureQueryTask,
   readFreshDoc,
   requireAllDocuments,
@@ -169,6 +170,13 @@ try {
   });
   const m = readTreeRssMB(proc.pid!);
   let seq = 0;
+  forBulk(proc.pid!, async (docs) => {
+    const body = docs.map((d) => `{"index":{"_id":"${d.id}"}}\n${JSON.stringify(d)}\n`).join("");
+    const r = await j("POST", "/docs/_bulk?filter_path=errors", body, "application/x-ndjson");
+    if (r.errors) {
+      throw new Error("a bulk write was rejected");
+    }
+  });
   q.Q10_live_freshness = await measureQueryTask("Q10", async () => {
     const d = readFreshDoc(++seq);
     const { token, ...doc } = d;

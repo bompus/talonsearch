@@ -6,6 +6,7 @@ import {
   TYPO,
   dirSizeBytes,
   dropFromCache,
+  forBulk,
   measureQueryTask,
   readFreshDoc,
   requireAllDocuments,
@@ -202,6 +203,7 @@ try {
   });
   const m = readTreeRssMB(proc.pid!);
   let seq = 0;
+  forBulk(proc.pid!, (docs) => j("/update", docs));
   q.Q10_live_freshness = await measureQueryTask("Q10", async () => {
     const d = readFreshDoc(++seq);
     const { token, ...doc } = d;

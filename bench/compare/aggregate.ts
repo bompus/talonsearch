@@ -1,7 +1,7 @@
 // Medians over the rounds. Prints them with the spread between rounds and the number of matches each
 // engine counted. usage: aggregate.ts <results dir> [--write] (puts them in bench/results/compare-10m.json)
 import fs from "node:fs";
-import { localDate } from "./common.ts";
+import { type BulkWrite, localDate } from "./common.ts";
 const dir = process.argv[2]!;
 const RESULTS = `${import.meta.dir}/../results/compare-10m.json`;
 const med = (x: number[]) => {
@@ -38,6 +38,31 @@ const Q = [
   "Q9_snippet",
   "Q10_freshness",
 ];
+const bulk = (r: any): BulkWrite | undefined => r.queries.Q10_live_freshness?.bulk;
+if (rs.some(bulk)) {
+  if (!rs.every(bulk) || process.argv.includes("--write")) {
+    throw new Error(`${dir} has runs with BULK=1: keep them apart, and leave out --write`);
+  }
+  for (const docs of [...new Set(rs.map((r) => r.docCount as number))].toSorted((a, b) => a - b)) {
+    const at = rs.filter((r) => r.docCount === docs);
+    const rows = [...new Set(at.map((r) => r.arm as string))].map((arm) => {
+      const runs = at.filter((r) => r.arm === arm).map((r) => bulk(r)!);
+      const n = (f: (b: BulkWrite) => number, d = 0) => round(med(runs.map(f)), d);
+      return {
+        engine: arm,
+        runs: runs.length,
+        seconds: n((b) => b.ms / 1000, 2),
+        slowestMs: n((b) => b.slowestMs),
+        peakMB: n((b) => b.peakMB),
+        addedMB: n((b) => b.peakMB - b.beforeMB),
+        laterMB: n((b) => b.afterMB),
+      };
+    });
+    console.log(`\n100,000 documents written to an index of ${docs}`);
+    console.table(rows.toSorted((a, b) => a.seconds - b.seconds));
+  }
+  process.exit(0);
+}
 const ids: Record<string, string> = { talonsearch_server: "talonsearch_daemon" };
 const ALL = [...RUNS.keys()];
 const sizes = ALL.filter((docs) => rs.some((r) => r.docCount === docs)).map((docs) => ({

@@ -10,6 +10,7 @@ import {
   WORK_DIR,
   dirSizeBytes,
   dropFromCache,
+  forBulk,
   measureQueryTask,
   readFreshDoc,
   requireAllDocuments,
@@ -75,6 +76,7 @@ async function searches(
   );
   const m = readTreeRssMB(pid);
   let seq = 0;
+  forBulk(pid, put);
   q.Q10_live_freshness = await measureQueryTask("Q10", async () => {
     const { token, ...d } = readFreshDoc(++seq);
     await put(d);
