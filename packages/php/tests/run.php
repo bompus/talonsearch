@@ -46,6 +46,10 @@ function exerciseMapped(callable $call, string $label): void
     $typo = $call('search', 'enamle mug', ['correct_typos' => true]);
     assertTrue($typo['corrected'] === [['word' => 'enamle', 'taken_for' => 'enamel']] && $typo['hits'][0]['id'] === $mug['uuid'], "{$label}: corrected search");
     assertTrue(!isset($call('search', 'enamle mug')['corrected']), "{$label}: correction only when asked");
+    assertTrue($call('complete', 'Enamel mu', ['limit' => 3, 'filter' => ['account_id' => 7]]) === ['Enamel mug'], "{$label}: complete");
+    assertTrue($call('complete', 'Enamel mu', ['filter' => ['account_id' => 8]]) === [] && $call('complete', 'mu', ['filter' => []]) === ['mug'], "{$label}: complete with a filter");
+    assertTrue(str_contains($message(fn() => $call('complete', 'mu', ['limt' => 3])), 'complete: unknown option `limt`; did you mean `limit`?'), "{$label}: unknown option in complete");
+    assertTrue(str_contains($message(fn() => $call('complete', 'mu', ['filter' => ['account_id' => null]])), 'filter `account_id` has no value'), "{$label}: null filter in complete fails closed");
     assertTrue($call('search', 'mug')['hits'][0]['id'] === $mug['uuid'], "{$label}: default search returns string ID");
     assertTrue($call('search', 'mug', ['filter' => ['account_id' => 8]])['hits'] === [], "{$label}: mapped filter");
     assertTrue(str_contains($message(fn() => $call('search', 'mug', ['filter' => ['account_id' => null]])), 'filter `account_id` has no value'), "{$label}: null filter fails closed");

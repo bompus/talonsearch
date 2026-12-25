@@ -143,6 +143,7 @@ export const ALLOWED_GET_PARAMS = new Set([
   "include_docs",
   "explain",
   "correct_typos",
+  "complete",
 ]);
 export const ALLOWED_POST_KEYS = new Set([
   "q",
@@ -163,7 +164,10 @@ export const ALLOWED_POST_KEYS = new Set([
   "snippet_chars",
   "explain",
   "correct_typos",
+  "complete",
 ]);
+/** What a caller can send with `complete`, beside filters. */
+const COMPLETE_KEYS = new Set(["q", "query", "limit", "filter", "complete"]);
 export const ALLOWED_QUERY_KINDS = new Set([
   "terms",
   "phrase",
@@ -173,6 +177,15 @@ export const ALLOWED_QUERY_KINDS = new Set([
   "fuzzy",
   "match_all",
 ]);
+/** Refuses the options of a search, which would do nothing. */
+export function checkCompleteKeys(keys: Iterable<string>, filterFields: ReadonlySet<string>): void {
+  for (const key of keys) {
+    if (!COMPLETE_KEYS.has(key) && !ALLOWED_FILTER_KEYS.has(key) && !filterFields.has(key)) {
+      throw new BadRequestError("invalid_param", `\`complete\` does not take \`${key}\``);
+    }
+  }
+}
+
 const TEXT_ENCODER = new TextEncoder();
 
 export function parseStrictSortBy(raw: unknown): SimpleSearchOptions["sort_by"] {

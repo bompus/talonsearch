@@ -4,6 +4,7 @@ import {
   ALLOWED_POST_KEYS,
   ALLOWED_QUERY_KINDS,
   BadRequestError,
+  checkCompleteKeys,
   clampLimit,
   clampOffset,
   filterFromParams,
@@ -19,6 +20,7 @@ import { TalonHttpError, type TalonHttpClient } from "./http.ts";
 import { checkHandlerOptions, isPlainObject } from "./options.ts";
 import type {
   AnyDoc,
+  CompleteOptions,
   DocId,
   FilterSpec,
   SearchRequest,
@@ -32,6 +34,7 @@ type AnySearchResponse = SearchResponse<object, DocId>;
 export interface TalonDirectBackend {
   search(query: string, opts?: SimpleSearchOptions): AnySearchResponse | Promise<AnySearchResponse>;
   searchStructured?(request: SearchRequest): AnySearchResponse | Promise<AnySearchResponse>;
+  complete?(query: string, opts?: CompleteOptions): string[] | Promise<string[]>;
 }
 
 /** Remote `talonsearchd` HTTP backend binding a `TalonHttpClient` to one index name. */
@@ -106,6 +109,7 @@ export interface NodeServerResponseLike {
 interface ResolvedBackend {
   search(query: string, opts: SimpleSearchOptions): Promise<AnySearchResponse>;
   searchStructured(request: SearchRequest): Promise<AnySearchResponse>;
+  complete(query: string, opts: CompleteOptions): Promise<string[]>;
 }
 
 function resolveBackend(backend: TalonHandlerBackend): ResolvedBackend {
@@ -113,6 +117,7 @@ function resolveBackend(backend: TalonHandlerBackend): ResolvedBackend {
     return {
       search: (q, opts) => backend.client.search(backend.index, q, opts),
       searchStructured: (req) => backend.client.searchStructured(backend.index, req),
+      complete: (q, opts) => backend.client.complete(backend.index, q, opts),
     };
   }
   return {
@@ -125,6 +130,15 @@ function resolveBackend(backend: TalonHandlerBackend): ResolvedBackend {
         );
       }
       return backend.searchStructured(req);
+    },
+    complete: async (q, opts) => {
+      if (!backend.complete) {
+        throw new BadRequestError(
+          "unsupported_complete",
+          "configured TalonSearch backend does not complete searches",
+        );
+      }
+      return backend.complete(q, opts);
     },
   };
 }
@@ -235,7 +249,7 @@ function refusedField(err: unknown, decided: string[]): string | undefined {
   }
   const text = err instanceof TalonHttpError ? err.detail : err.message;
   // Only the start: further on, it can repeat what the caller sent.
-  const said = text.replace(/^invalid search JSON: /, "");
+  const said = text.replace(/^invalid (?:search|completion) JSON: /, "");
   for (const key of decided) {
     if (said.startsWith(missingTenant(key))) {
       return noValue(key);
@@ -333,6 +347,7 @@ export function createTalonHandler(
       let includeDocs: boolean;
       let explain = false;
       let correctTypos = false;
+      let complete = false;
       let sortBy: SimpleSearchOptions["sort_by"];
       let fieldWeights: SimpleSearchOptions["field_weights"];
       let excludeTerms: string[] | undefined;
@@ -354,8 +369,13 @@ export function createTalonHandler(
             "missing required query parameter `q` (example: ?q=family+leave&limit=20)",
           );
         }
-        simpleQuery = rawQ.trim();
-        limit = clampLimit(params.get("limit"), defaultLimit, maxLimit);
+        complete = parseBoolParam("complete", params.get("complete"), false);
+        if (complete) {
+          checkCompleteKeys(params.keys(), filterFields);
+        }
+        // After a space there is nothing to complete.
+        simpleQuery = complete ? rawQ : rawQ.trim();
+        limit = clampLimit(params.get("limit"), complete ? 5 : defaultLimit, maxLimit);
         offset = clampOffset(params.get("offset"));
         filter = filterFromParams(params, filterFields);
         sortBy = parseStrictSortBy(params.get("sort_by"));
@@ -441,7 +461,11 @@ export function createTalonHandler(
             throw new BadRequestError("unknown_field", `unknown field '${key}' in POST body`);
           }
         }
-        limit = clampLimit(body["limit"], defaultLimit, maxLimit);
+        complete = parseStrictBoolField("complete", body["complete"], false);
+        if (complete) {
+          checkCompleteKeys(Object.keys(body), filterFields);
+        }
+        limit = clampLimit(body["limit"], complete ? 5 : defaultLimit, maxLimit);
         offset = clampOffset(body["offset"]);
         filter = parseStrictFilterObject(body["filter"], filterFields);
         needExactTotal = parseStrictBoolField("need_exact_total", body["need_exact_total"], false);
@@ -521,8 +545,9 @@ export function createTalonHandler(
               ? body["query"]
               : undefined;
         if (textQ !== undefined) {
-          simpleQuery = textQ.trim();
+          simpleQuery = complete ? textQ : textQ.trim();
         } else if (
+          !complete &&
           body["query"] &&
           typeof body["query"] === "object" &&
           !Array.isArray(body["query"])
@@ -603,6 +628,10 @@ export function createTalonHandler(
         ({ filter, limit, decided } = decision);
       }
 
+      if (complete) {
+        const completions = await resolved.complete(simpleQuery ?? "", { limit, filter });
+        return jsonResponse(200, { completions }, corsOrigin);
+      }
       const result =
         structuredReq !== undefined
           ? await resolved.searchStructured({ ...structuredReq, filter, limit, offset })

@@ -1,11 +1,13 @@
 import { assertDocId, searchBody, syncFilter, takeBatches } from "./batch.ts";
 import {
   checkClientOptions,
+  checkCompleteOptions,
   checkHttpRequest,
   checkIndexOptions,
   checkSearchOptions,
 } from "./options.ts";
 import type {
+  CompleteOptions,
   DocId,
   DocInput,
   IndexSchema,
@@ -392,7 +394,7 @@ export class TalonHttpClient {
   private async requestRaw<T>(method: string, route: string, bodyStr?: string): Promise<T> {
     const hasBody = bodyStr !== undefined;
     if (this.unixPool && (bodyStr === undefined || bodyStr.length <= MAX_POOLED_BODY_BYTES)) {
-      const canRetry = method === "GET" || route.endsWith("/search") || route.endsWith("/msearch");
+      const canRetry = method === "GET" || /\/(m?search|complete)$/.test(route);
       const res = await this.unixPool.request(method, route, bodyStr, this.timeoutMs, canRetry);
       if (res.status >= 200 && res.status < 300) {
         try {
@@ -675,6 +677,17 @@ export class TalonHttpClient {
       requests: requests.map(searchBody),
     });
   }
+
+  /**
+   * Completes the last word of a search while someone types it: `annual le` to `annual leave`.
+   * Returns whole searches, the best first.
+   */
+  async complete(index: string, query: string, opts?: CompleteOptions): Promise<string[]> {
+    checkCompleteOptions(opts);
+    const route = `/indexes/${encodeURIComponent(index)}/complete`;
+    const body = { q: query, ...searchBody(opts ?? {}) };
+    return (await this.requestJson<{ completions: string[] }>("POST", route, body)).completions;
+  }
 }
 
 /**
@@ -763,6 +776,11 @@ export class TalonIndex<D extends object = DocInput, Id extends DocId = number> 
 
   msearch(requests: MultiSearchItem[]): Promise<{ results: SearchResponse<D, Id>[] }> {
     return this.client.msearch<D, Id>(this.name, requests);
+  }
+
+  /** Completes the last word of a search while someone types it. See `TalonHttpClient.complete`. */
+  complete(query: string, opts?: CompleteOptions): Promise<string[]> {
+    return this.client.complete(this.name, query, opts);
   }
 
   stats(): Promise<IndexStatsResponse> {

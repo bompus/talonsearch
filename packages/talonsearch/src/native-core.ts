@@ -2,12 +2,14 @@ import { assertDocId, checkTenant, syncFilter, takeBatches, tenantFilters } from
 import { readIndexConfig } from "./config.ts";
 import {
   checkHttpRequest,
+  checkCompleteOptions,
   checkIndexOptions,
   checkSearchOptions,
   checkSearchRequest,
 } from "./options.ts";
 import type {
   AnyDoc,
+  CompleteOptions,
   DocId,
   DocInput,
   FilterSpec,
@@ -27,6 +29,7 @@ import type {
 interface FfiResponse {
   ok: boolean;
   search?: unknown;
+  completions?: string[];
   doc?: unknown;
   docs?: unknown;
   schema?: IndexSchema;
@@ -381,6 +384,16 @@ export class TalonNativeIndexBase<D extends object = DocInput, Id extends DocId 
       return this.searchStructured(item);
     });
     return { results };
+  }
+
+  /**
+   * Completes the last word of a search while someone types it: `annual le` to `annual leave`.
+   * Returns whole searches, the best first.
+   */
+  complete(query: string, opts: CompleteOptions = {}): string[] {
+    checkCompleteOptions(opts);
+    checkTenant(opts.filter, this.tenantKeys);
+    return this.exec({ op: "complete", q: query, ...opts }).completions ?? [];
   }
 
   private execBatches(docs: object, send: (docsJson: string) => void): void {

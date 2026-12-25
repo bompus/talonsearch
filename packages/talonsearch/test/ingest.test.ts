@@ -93,6 +93,10 @@ async function exercise(idx: TalonIndex<Product, string> | TalonNativeIndex<Prod
     corrected: [{ word: "enamle", taken_for: "enamel" }],
   });
   expect(await idx.search("enamle mug")).not.toHaveProperty("corrected");
+  expect(await idx.complete("Enamel mu", { filter: { account_id: 7 }, limit: 3 })).toEqual([
+    "Enamel mug",
+  ]);
+  expect(await idx.complete("Enamel mu", { filter: { account_id: 8 } })).toEqual([]);
   // The default-options path must not leak the hashed internal ID.
   expect((await idx.search("plate")).hits[0]?.id).toBe(PLATE.uuid);
   expect((await idx.search("plate", { filter: { state: { not: "active" } } })).hits).toEqual([]);

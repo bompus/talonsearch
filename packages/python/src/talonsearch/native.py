@@ -415,6 +415,16 @@ class TalonNativeIndex:
                 results.append(self.search(q, **opts))
         return {"results": results}
 
+    def complete(
+        self, query: str, *, limit: int | None = None, filter: dict[str, Any] | None = None
+    ) -> list[str]:
+        """Complete the last word of a search while someone types it.
+
+        Returns whole searches, the best first: 5, or up to 20 with ``limit``.
+        """
+        cmd = {"op": "complete", "q": query, "limit": limit, "filter": filter}
+        return self._exec_json({k: v for k, v in cmd.items() if v is not None})["completions"]
+
     def upsert(self, docs: Doc | Iterable[Doc]) -> int:
         """Add or replace documents: one dict, a list, or any iterable. Returns how many.
 

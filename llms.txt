@@ -87,6 +87,8 @@ const res = await client.search("articles", '"paid family leave"', { filter: { t
 console.log(res.hits[0]?.id); // 1
 const batch = await client.msearch("articles", [{ q: "family" }, { q: "overtime", limit: 5 }]);
 console.log(batch.results.length); // 2
+const typed = await client.complete("articles", "paid fam", { filter: { tenant_id: 7 } });
+console.log(typed.join()); // paid family
 ```
 ```ts
 import { TalonHttpClient } from "talonsearch";
@@ -174,6 +176,7 @@ Structured `QueryKind` (`kind` is lowercase, NOT `type`):
 - `explain: true` adds the score of each word to each hit as `explanation`.
 - `profile: true` adds `profile` to the response: where the time went. `talonsearch/handler` does not accept it.
 - `correct_typos: true` takes words that no document has for near ones with the same first letter (six letters or more, a to z), and adds `corrected: [{ word, taken_for }]` to the response when it did. Show that to the user. Leave it out where people search for names or product codes.
+- `complete(q, { limit?, filter? })` completes the last word while someone types (two letters or more) and returns whole searches, best first (5; at most 20). Only words, in that form, of documents that the filter allows. Same call in every client, in process and over HTTP; in a `talonsearch/handler` route add `complete=true` to `q`, and it answers `{ completions }`.
 - Unknown options and filter names are errors. In a structured request `highlight_body` goes inside `query`.
 
 ## `talonsearch.json` + `talonsearch` CLI
@@ -182,7 +185,7 @@ Structured `QueryKind` (`kind` is lowercase, NOT `type`):
 ## HTTP Server
 `talonsearchd --data-dir ./data --http 127.0.0.1:7700` serves without a config file; `--read-only-live` reads an index that another program writes. `talonsearchd --help` lists the flags and `TALONSEARCH_*` variables.
 
-Routes: `GET /`, `GET /health`, `GET /metrics` (Prometheus text), `GET /slow` (last 128 searches over `--slow-ms`, default 100; without the words unless `--slow-words`), `GET /indexes`, `POST|DELETE /indexes/:name`, `GET /indexes/:name/stats`, `GET|POST /indexes/:name/search`, `POST /indexes/:name/msearch` (max 128 items), `POST|PATCH|PUT /indexes/:name/documents`, `PATCH /indexes/:name/documents/:id`, `POST /indexes/:name/sync`, `POST|DELETE /indexes/:name/sync/:id`, `POST /indexes/:name/sync/:id/commit`, `POST /indexes/:name/documents/get` (batch `{ "ids": [...] }`), `DELETE /indexes/:name/documents` (batch `{ "ids": [...] }`), `GET|DELETE /indexes/:name/documents/:id`, `POST /indexes/:name/persist` (return once earlier writes survive a power loss), `POST /indexes/:name/flush` (optional `{ "threads": N }`), `POST /indexes/:name/compact` (optional `{ "threads": N }`).
+Routes: `GET /`, `GET /health`, `GET /metrics` (Prometheus text), `GET /slow` (last 128 searches over `--slow-ms`, default 100; without the words unless `--slow-words`), `GET /indexes`, `POST|DELETE /indexes/:name`, `GET /indexes/:name/stats`, `GET|POST /indexes/:name/search`, `POST /indexes/:name/msearch` (max 128 items), `GET|POST /indexes/:name/complete` (`q`, `limit`, filters), `POST|PATCH|PUT /indexes/:name/documents`, `PATCH /indexes/:name/documents/:id`, `POST /indexes/:name/sync`, `POST|DELETE /indexes/:name/sync/:id`, `POST /indexes/:name/sync/:id/commit`, `POST /indexes/:name/documents/get` (batch `{ "ids": [...] }`), `DELETE /indexes/:name/documents` (batch `{ "ids": [...] }`), `GET|DELETE /indexes/:name/documents/:id`, `POST /indexes/:name/persist` (return once earlier writes survive a power loss), `POST /indexes/:name/flush` (optional `{ "threads": N }`), `POST /indexes/:name/compact` (optional `{ "threads": N }`).
 Errors are `{"ok":false,"code":"<machine_code>","error":"<message>"}`.
 
 ## Limits, Durability & Semantics

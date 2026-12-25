@@ -30,8 +30,8 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 use talonsearch_core::doc::{
-    missing_tenant, DocInput, FieldWeights, FilterSpec, ParsedSearchRequest, QueryKind,
-    SearchRequest, SortBy, MAX_SEARCH_LIMIT, MAX_SEARCH_OFFSET,
+    missing_tenant, CompleteRequest, DocInput, FieldWeights, FilterSpec, ParsedSearchRequest,
+    QueryKind, SearchRequest, SortBy, MAX_SEARCH_LIMIT, MAX_SEARCH_OFFSET,
 };
 use talonsearch_core::schema::IndexSchema;
 use talonsearch_core::segment::SegmentMeta;
@@ -44,6 +44,7 @@ const MAX_HTTP_BODY_BYTES: usize = 64 * 1024 * 1024;
 const MAX_HTTP_HEADER_BYTES: usize = 16 * 1024;
 const MAX_MSEARCH_BATCH: usize = 128;
 const GET_OPTIONS: &str = "q, query, tenant_id, status, category, year_min, year_max, sort_by, limit, offset, exact_total, need_exact_total, facets, need_facets, proximity, enable_proximity_boost, highlight_body, snippets, highlight_pre, highlight_post, snippet_chars, include_docs, explain, profile, correct_typos, w_title, w_code, w_body";
+const COMPLETE_OPTIONS: &str = "q, query, tenant_id, status, category, year_min, year_max, limit";
 const METRICS_TYPE: &str = "Content-Type: text/plain; version=0.0.4; charset=utf-8";
 #[cfg(unix)]
 const MAX_CONCURRENT_CONNS: usize = 10_000;
@@ -630,6 +631,63 @@ pub fn parse_http_search_body(body: &[u8], mapper: &DocMapper) -> Result<SearchR
     let flat: FlatSearchBody = parse_search_json(body, mapper, |v| mapper.rewrite_search(v))
         .map_err(|e| bad_search(&e))?;
     flat.into_search_request(mapper)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CompleteBody {
+    #[serde(alias = "query")]
+    q: String,
+    #[serde(default)]
+    limit: Option<usize>,
+    #[serde(default)]
+    filter: FilterSpec,
+    /// As for a search.
+    #[serde(default)]
+    unset_filters: Vec<String>,
+}
+
+fn complete_request(q: &str, filter: FilterSpec, limit: Option<usize>) -> CompleteRequest {
+    let asked = CompleteRequest { filter, ..CompleteRequest::new(q) };
+    CompleteRequest { limit: limit.unwrap_or(asked.limit), ..asked }
+}
+
+/// Reads the body of `POST /indexes/:name/complete`.
+fn parse_complete_body(body: &[u8], mapper: &DocMapper) -> Result<CompleteRequest, String> {
+    let body: CompleteBody = parse_search_json(body, mapper, |v| mapper.rewrite_search(v))
+        .map_err(|e| {
+            let what = spelling_hint(&e)
+                .unwrap_or_else(|| format!("{e}. Expected {{\"q\":\"...\",\"limit\":5}}"));
+            format!("invalid completion JSON: {what}")
+        })?;
+    if let Some(k) = body.unset_filters.iter().find(|k| mapper.is_tenant_filter(k)) {
+        return Err(missing_tenant(k));
+    }
+    Ok(complete_request(&body.q, body.filter, body.limit))
+}
+
+/// Reads the query string of `GET /indexes/:name/complete`, whose filters are those of a search.
+fn parse_get_complete_query(qs: &str, mapper: &DocMapper) -> Result<CompleteRequest, String> {
+    let (mut q, mut has_limit) = (None, false);
+    for pair in qs.split('&').filter(|s| !s.is_empty()) {
+        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+        let is_known = |options: &str| options.split(", ").any(|o| o == k);
+        match k {
+            // With the space at its end, after which there is nothing to complete.
+            "q" | "query" => q = Some(percent_decode(v)?),
+            "limit" => has_limit = !v.is_empty(),
+            "profile" if mapper.has_field(k) => {}
+            _ if is_known(GET_OPTIONS) && !is_known(COMPLETE_OPTIONS) => {
+                return Err(format!("unknown query parameter `{k}` (use {COMPLETE_OPTIONS})"));
+            }
+            _ => {}
+        }
+    }
+    let q = q.ok_or(
+        "missing required query parameter `q` (example: GET /indexes/<name>/complete?q=overt)",
+    )?;
+    let search = parse_get_search_query(qs, mapper)?;
+    Ok(complete_request(&q, search.filter, has_limit.then_some(search.limit)))
 }
 
 fn percent_decode(input: &str) -> Result<String, String> {
@@ -1927,7 +1985,7 @@ fn dispatch_http(
         }
         let _ = write!(
             json_buf,
-            "{{\"ok\":true,\"service\":\"talonsearchd\",\"version\":\"{}\",\"git_sha\":\"{}\",\"routes\":[\"GET /health\",\"GET /metrics\",\"GET /slow\",\"GET /indexes\",\"POST|DELETE /indexes/:name\",\"GET /indexes/:name/stats\",\"GET|POST /indexes/:name/search\",\"POST /indexes/:name/msearch\",\"POST|PUT|PATCH|DELETE /indexes/:name/documents\",\"POST /indexes/:name/documents/get\",\"GET|PATCH|DELETE /indexes/:name/documents/:id\",\"POST /indexes/:name/sync\",\"POST|DELETE /indexes/:name/sync/:id\",\"POST /indexes/:name/sync/:id/commit\",\"POST /indexes/:name/persist\",\"POST /indexes/:name/flush\",\"POST /indexes/:name/compact\"]}}",
+            "{{\"ok\":true,\"service\":\"talonsearchd\",\"version\":\"{}\",\"git_sha\":\"{}\",\"routes\":[\"GET /health\",\"GET /metrics\",\"GET /slow\",\"GET /indexes\",\"POST|DELETE /indexes/:name\",\"GET /indexes/:name/stats\",\"GET|POST /indexes/:name/search\",\"POST /indexes/:name/msearch\",\"GET|POST /indexes/:name/complete\",\"POST|PUT|PATCH|DELETE /indexes/:name/documents\",\"POST /indexes/:name/documents/get\",\"GET|PATCH|DELETE /indexes/:name/documents/:id\",\"POST /indexes/:name/sync\",\"POST|DELETE /indexes/:name/sync/:id\",\"POST /indexes/:name/sync/:id/commit\",\"POST /indexes/:name/persist\",\"POST /indexes/:name/flush\",\"POST /indexes/:name/compact\"]}}",
             talonsearch_core::VERSION,
             talonsearch_core::GIT_SHA
         );
@@ -2077,6 +2135,10 @@ fn dispatch_http(
             "method not allowed; use GET or POST /indexes/:name/search",
             "Allow: GET, POST, OPTIONS",
         )),
+        (Some("complete"), None) if !matches!(method, "GET" | "POST") => Some((
+            "method not allowed; use GET or POST /indexes/:name/complete",
+            "Allow: GET, POST, OPTIONS",
+        )),
         (Some("msearch" | "persist" | "flush" | "compact"), None) if method != "POST" => {
             Some(("method not allowed; use POST", "Allow: POST, OPTIONS"))
         }
@@ -2108,8 +2170,8 @@ fn dispatch_http(
         }
         (
             Some(
-                "stats" | "search" | "msearch" | "documents" | "sync" | "persist" | "flush"
-                | "compact",
+                "stats" | "search" | "msearch" | "complete" | "documents" | "sync" | "persist"
+                | "flush" | "compact",
             ),
             None,
         )
@@ -2146,7 +2208,7 @@ fn dispatch_http(
         return ("403 Forbidden", None);
     }
 
-    if matches!(s2, Some("search" | "msearch" | "documents")) && eng.is_filling() {
+    if matches!(s2, Some("search" | "msearch" | "complete" | "documents")) && eng.is_filling() {
         write_json_err(
             json_buf,
             "index_filling",
@@ -2257,6 +2319,23 @@ fn dispatch_http(
             };
             let _ = serde_json::to_writer(&mut *json_buf, &MultiSearchResp { results });
             ("200 OK", None)
+        }
+        ("GET" | "POST", Some("complete"), None) => {
+            let asked = if method == "GET" {
+                parse_get_complete_query(query_str, eng.mapper())
+            } else {
+                parse_complete_body(body, eng.mapper())
+            };
+            match asked {
+                Ok(asked) => {
+                    let _ = serde_json::to_writer(&mut *json_buf, &eng.complete(&asked));
+                    ("200 OK", None)
+                }
+                Err(msg) => {
+                    write_json_err(json_buf, "invalid_query", &msg);
+                    refuse(reg)
+                }
+            }
         }
         ("POST", Some("documents"), None) => {
             let docs = match mapper.parse_docs(body) {

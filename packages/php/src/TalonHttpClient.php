@@ -139,6 +139,22 @@ final class TalonHttpClient
     }
 
     /**
+     * Completes the last word of a search while someone types it: `annual le` to `annual leave`.
+     * Returns whole searches, the best first.
+     *
+     * @param array<string, mixed> $options limit (5 when left out, 20 at most), filter
+     * @return list<string>
+     */
+    public function complete(string $index, string $query, array $options = []): array
+    {
+        return $this->requestJson(
+            'POST',
+            '/indexes/' . rawurlencode($index) . '/complete',
+            json_encode(JsonBatches::completeRequest($query, $options), JSON_THROW_ON_ERROR),
+        )['completions'];
+    }
+
+    /**
      * Adds or replaces documents: one array with string keys, a list, or any iterable such as a
      * generator. Large inputs are written in batches, so an error partway leaves earlier batches
      * written. Returns how many were written.

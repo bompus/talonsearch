@@ -197,6 +197,27 @@ type SearchOptions struct {
 	CorrectTypos bool `json:"correct_typos,omitempty"`
 }
 
+// CompleteOptions configures Complete.
+type CompleteOptions struct {
+	// Limit is how many completions to return: 5 when it is 0, and 20 at most.
+	Limit  int         `json:"limit,omitempty"`
+	Filter *FilterSpec `json:"filter,omitempty"`
+}
+
+type completeRequest struct {
+	Op string `json:"op,omitempty"`
+	Q  string `json:"q"`
+	CompleteOptions
+}
+
+func newCompleteRequest(op, query string, opts *CompleteOptions) completeRequest {
+	req := completeRequest{Op: op, Q: query}
+	if opts != nil {
+		req.CompleteOptions = *opts
+	}
+	return req
+}
+
 // SearchHit is one ranked result returned by Search or MultiSearch.
 type SearchHit struct {
 	// ID is the document's integer ID, or 0 on an index with string IDs.
@@ -592,6 +613,16 @@ func (c *TalonHttpClient) MultiSearch(ctx context.Context, index string, items [
 		return nil, err
 	}
 	return &out, nil
+}
+
+// Complete completes the last word of a search while someone types it: "annual le" to
+// "annual leave". It returns whole searches, the best first.
+func (c *TalonHttpClient) Complete(ctx context.Context, index, query string, opts *CompleteOptions) ([]string, error) {
+	var out struct {
+		Completions []string `json:"completions"`
+	}
+	err := c.doJSON(ctx, http.MethodPost, indexRoute(index, "complete"), newCompleteRequest("", query, opts), &out)
+	return out.Completions, err
 }
 
 func indexRoute(index, rest string) string {

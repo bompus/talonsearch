@@ -174,6 +174,7 @@ type TalonNativeIndex struct {
 type ffiResponse struct {
 	OK           bool            `json:"ok"`
 	Search       *SearchResponse `json:"search"`
+	Completions  []string        `json:"completions"`
 	Missing      []any           `json:"missing"`
 	SyncID       string          `json:"sync_id"`
 	Sync         *SyncReport     `json:"sync"`
@@ -534,6 +535,16 @@ func (idx *TalonNativeIndex) MultiSearch(items []MultiSearchItem) (*MultiSearchR
 		results[i] = *r
 	}
 	return &MultiSearchResponse{Results: results}, nil
+}
+
+// Complete completes the last word of a search while someone types it: "annual le" to
+// "annual leave". It returns whole searches, the best first.
+func (idx *TalonNativeIndex) Complete(query string, opts *CompleteOptions) ([]string, error) {
+	resp, err := idx.execJSON(newCompleteRequest("complete", query, opts))
+	if err != nil {
+		return nil, err
+	}
+	return resp.Completions, nil
 }
 
 // Upsert adds or replaces documents: one struct or map, or a slice of them. It returns how many

@@ -396,6 +396,7 @@ talonsearchd \
 | `GET /indexes/:name/search?q=...&limit=20` | Query-string search (`offset`, `tenant_id`, `status`, `category`, `year_min`, `year_max`, `sort_by`, `need_exact_total`, `need_facets`, `enable_proximity_boost`, `highlight_body`, `highlight_pre`, `highlight_post`, `snippet_chars`, `include_docs`, `explain`, `profile`, `correct_typos`, `w_title`, `w_code`, `w_body`)                              |
 | `POST /indexes/:name/search`               | JSON search (`{ "q": "..." }` or structured `{ "query": { "kind": "..." } }`, supports `filter`, `exclude_terms`, `field_weights`, `sort_by`, `limit`, `offset`, `need_exact_total`, `need_facets`, `enable_proximity_boost`, `include_docs`, `highlight_body`, `highlight_pre`, `highlight_post`, `snippet_chars`, `explain`, `profile`, `correct_typos`) |
 | `POST /indexes/:name/msearch`              | Batch up to 128 searches in one round-trip (`{ "requests": [...] }` or bare JSON array; parallelized via Rayon when `>= 4`)                                                                                                                                                                                                                                |
+| `GET /indexes/:name/complete?q=...`        | Complete the last word (`limit`, `tenant_id`, `status`, `category`, `year_min`, `year_max`), or `POST` with `{ "q": "...", "limit": 5, "filter": {...} }`                                                                                                                                                                                                  |
 | `POST /indexes/:name/documents`            | Add or replace: one JSON object, a JSON array, or NDJSON                                                                                                                                                                                                                                                                                                   |
 | `PATCH /indexes/:name/documents`           | Change only the fields sent, for one or many documents. Returns `missing` IDs                                                                                                                                                                                                                                                                              |
 | `PATCH /indexes/:name/documents/:id`       | The same for one document (`404` if missing)                                                                                                                                                                                                                                                                                                               |
@@ -528,6 +529,22 @@ Structured JSON (`query.kind` is lowercase `"terms" | "phrase" | "prefix" | "inf
   "limit": 20
 }
 ```
+
+### Completing words while someone types
+
+`complete` turns what someone has typed so far into whole searches: `attendance pol` into `attendance policy`. Call it on every key press, and search for the one that is picked.
+
+```ts
+await products.complete("enamel mu", { limit: 5, filter: { account_id: 7 } }); // ["enamel mug"]
+```
+
+- **Everywhere:** `complete(q, { limit, filter })` in TypeScript, Python, PHP and Go, in process and over HTTP, returns a list of texts. `GET` and `POST /indexes/:name/complete` answer `{ "completions": ["attendance policy", ...] }`. In a route of `talonsearch/handler`, add `complete=true` to a search: `/api/search?q=attendance+pol&complete=true`. Your `authorize` applies to it.
+- **Which words:** only the last word is completed, from two letters on, and the rest stays as typed. After a space there is nothing to complete. `limit` is 5 when left out, and 20 at most. A word that is typed in full is not in the list. Of the forms of a word, such as `policy` and `policies`, one is shown, because a search for either finds the same.
+- **Order:** first the words that most documents have, of those that the filter allows. The words before stay as typed and decide nothing, so a completion can find no document that has all of its words.
+- **Filters:** a completion is always a word that stands, in that form, in a document that the filter allows. So nobody is shown a word that only another customer has.
+- **Not completed:** a search that starts with `@field`, and a word with `*` or `~` after it.
+- **Cost:** in our speed test, 99 of 100 calls in process took less than 0.1 ms on 200,000 documents and less than 2 ms on 10,000,000, also those for the first two letters and those for one customer of many. The first call after opening an index took up to 5 ms on 10,000,000 documents. It takes longer when the files of the index have to come from the disk. Very long documents cost more, because the words are read from their texts: with reports of 70 KB each, 4 ms is usual and 9 ms possible.
+- **What it leaves out:** a common word is counted in its first 256 documents, and the rest is estimated from those. In each segment it looks at 65,536 words that start with what was typed, in alphabetical order. Only codes and numbers have more, and one letter more is enough for them.
 
 ## PostgreSQL `pgoutput` logical-replication CDC
 

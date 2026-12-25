@@ -344,6 +344,31 @@ describe("talonsearch client transports + hybrid state.shm sync", () => {
       expect(liveReader.msearch([typo]).results[0]?.corrected).toEqual(corrected);
       expect(liveReader.search("family", { correct_typos: true })).not.toHaveProperty("corrected");
       const refusal = async (body: object) => (await post(body))[1].error;
+
+      const whole = ["paid family"];
+      expect(await http.complete("articles", "paid fam")).toEqual(whole);
+      expect(liveReader.complete("paid fam")).toEqual(whole);
+      const completions = async (query: string, body?: object) => {
+        const url = `http://127.0.0.1:${httpPort}/indexes/articles/complete${query}`;
+        const r = await fetch(url, body && { method: "POST", body: JSON.stringify(body) });
+        return [r.status, await r.json()] as [number, { completions?: string[]; error?: string }];
+      };
+      expect(await completions("?q=paid+fam&limit=1")).toEqual([200, { completions: whole }]);
+      expect(await completions("", { q: "paid fam" })).toEqual([200, { completions: whole }]);
+      expect(await completions("?q=paid+fam+")).toEqual([200, { completions: [] }]);
+      expect(await completions("?q=fam&tenant_id=12345")).toEqual([200, { completions: [] }]);
+      expect((await completions("?q=pa&limit=1"))[1].completions).toHaveLength(1);
+      for (const [query, body, why] of [
+        ["", undefined, "missing required query parameter `q`"],
+        ["?q=fam&facets=1", undefined, "unknown query parameter `facets`"],
+        ["?q=fam&limt=1", undefined, "did you mean `limit`?"],
+        ["?q=fam&limit=0", undefined, "must be >= 1"],
+        ["", { q: "fam", limt: 1 }, "did you mean `limit`?"],
+        ["", { limit: 1 }, "missing field `q`"],
+      ] as [string, object | undefined, string][]) {
+        const [status, { error }] = await completions(query, body);
+        expect([status, error]).toEqual([400, expect.stringContaining(why)]);
+      }
       expect(await refusal({ ...short, need_facets: false })).toContain("duplicate field");
       expect(await refusal({ q: "family", limt: 5 })).toBe(
         "invalid search JSON: unknown field `limt`; did you mean `limit`?",

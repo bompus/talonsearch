@@ -218,6 +218,13 @@ export interface SimpleSearchOptions {
   correct_typos?: boolean;
 }
 
+/** Options for `complete(q, opts)`. */
+export interface CompleteOptions {
+  /** How many completions to return: 5 when left out, 20 at most. */
+  limit?: number;
+  filter?: FilterSpec | AnyDoc;
+}
+
 /** Per-term breakdown returned when `explain: true`. */
 export interface TermExplain {
   term: string;

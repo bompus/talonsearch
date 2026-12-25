@@ -151,6 +151,41 @@ describe("talonsearch/handler (Fetch + Node adapters)", () => {
     const literal = await handler(new Request("http://localhost/search?q=famliy"));
     expect(await literal.json()).toEqual({ hits: [], total_hits: 0 });
 
+    // Completions, by GET and by POST, and only for the tenant that authorize() names.
+    index.upsert({ id: 3, tenant_id: 99, title: "Paid famine relief" });
+    const ask = (given: string | object) =>
+      handler(
+        typeof given === "string"
+          ? new Request(`http://localhost/search?${given}`)
+          : new Request("http://localhost/search", {
+              method: "POST",
+              body: JSON.stringify(given),
+            }),
+      );
+    for (const given of [
+      "q=paid+fam&complete=true",
+      "q=paid+fam&complete=1&tenant_id=99&limit=3",
+      { q: "paid fam", complete: true, filter: { tenant_id: 99 } },
+    ]) {
+      expect(await (await ask(given)).json()).toEqual({ completions: ["paid family"] });
+    }
+    expect(await (await ask("q=paid+&complete=true")).json()).toEqual({ completions: [] });
+    for (const given of [
+      "q=fam&complete=true&facets=1",
+      { q: "fam", complete: true, offset: 1 },
+      { query: terms, complete: true },
+      { q: "fam", complete: "yes" },
+    ]) {
+      expect((await ask(given)).status).toBe(400);
+    }
+    const without = createTalonHandler({ search: () => ({ hits: [], total_hits: 0 }) });
+    const unsupported = await without(new Request("http://localhost/?q=fam&complete=1"));
+    expect([unsupported.status, await unsupported.json()]).toEqual([
+      400,
+      expect.objectContaining({ code: "unsupported_complete" }),
+    ]);
+    index.delete(3);
+
     // 8. Fail-closed unknown GET param, unknown filter key, limit < 1, and include_docs
     const badUnknownParam = await handler(new Request("http://localhost/search?q=family&tenant=7"));
     expect(badUnknownParam.status).toBe(400);

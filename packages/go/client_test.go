@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"os"
 	"os/exec"
@@ -175,6 +176,9 @@ func TestClientTCPAndUnixSocket(t *testing.T) {
 		search: func(q string, o *SearchOptions) (*SearchResponse, error) {
 			return tcp.Search(ctx, "products", q, o)
 		},
+		complete: func(q string, o *CompleteOptions) ([]string, error) {
+			return tcp.Complete(ctx, "products", q, o)
+		},
 		delete: func(ids ...any) error { return tcp.Delete(ctx, "products", ids...) },
 	})
 	if err := tcp.Delete(ctx, "articles", 2, 3); err != nil {
@@ -230,6 +234,7 @@ type mappedIndex struct {
 	sync       func(docs any, opts *SyncOptions) (*SyncReport, error)
 	getInto    func(id, out any) (bool, error)
 	search     func(q string, opts *SearchOptions) (*SearchResponse, error)
+	complete   func(q string, opts *CompleteOptions) ([]string, error)
 	delete     func(ids ...any) error
 }
 
@@ -266,6 +271,19 @@ func exerciseMapped(t *testing.T, idx mappedIndex) {
 		if len(res.Hits) != 1 || (len(res.Corrected) == 1) != ask || ask && res.Corrected[0] != (Correction{"enamle", "enamel"}) {
 			t.Fatalf("search with a typo, CorrectTypos %v: %+v", ask, res)
 		}
+	}
+	for account, want := range map[any]string{7: "[Enamel mug]", 8: "[]"} {
+		got, err := idx.complete("Enamel mu", &CompleteOptions{Limit: 3, Filter: &FilterSpec{Fields: map[string]any{"account_id": account}}})
+		must(err)
+		if fmt.Sprint(got) != want {
+			t.Fatalf("complete for account %v: %v", account, got)
+		}
+	}
+	if got, err := idx.complete("mu", nil); err != nil || fmt.Sprint(got) != "[mug]" {
+		t.Fatalf("complete: %v %v", got, err)
+	}
+	if _, err := idx.complete("mu", &CompleteOptions{Filter: &FilterSpec{Fields: map[string]any{"account_id": nil}}}); err == nil {
+		t.Fatal("a nil filter value must fail closed in complete")
 	}
 	if res, err = idx.search("mug", nil); err != nil || res.Hits[0].Key != mug.UUID {
 		t.Fatalf("default search must return the string ID: %+v %v", res, err)

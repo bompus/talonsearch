@@ -59,6 +59,11 @@ class TalonPythonClientTest(unittest.TestCase):
         self.assertNotIn("corrected", idx.search("enamle mug"))
         with self.assertRaises(RuntimeError):
             idx.search("mug", filter={"account_id": None})
+        self.assertEqual(idx.complete("Enamel mu", limit=3, filter={"account_id": 7}), ["Enamel mug"])
+        self.assertEqual(idx.complete("Enamel mu", filter={"account_id": 8}), [])
+        self.assertEqual(idx.complete("mu"), ["mug"])
+        with self.assertRaises(RuntimeError):
+            idx.complete("mu", filter={"account_id": None})
 
         self.assertEqual(idx.update(MUG["uuid"], {"state": "sold"}), {"count": 1, "missing": []})
         self.assertEqual(idx.get_doc(MUG["uuid"]), {**MUG, "state": "sold"})

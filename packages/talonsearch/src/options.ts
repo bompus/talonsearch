@@ -2,6 +2,7 @@ import type { TalonHandlerOptions } from "./handler.ts";
 import type { HttpClientOptions } from "./http.ts";
 import type {
   AnyDoc,
+  CompleteOptions,
   FilterSpec,
   IndexSchema,
   SearchRequest,
@@ -77,6 +78,7 @@ const SHARED = {
   correct_typos: true,
 } as const;
 const SEARCH = namesOf<SimpleSearchOptions>({ highlight_body: true, ...SHARED });
+const COMPLETE = namesOf<CompleteOptions>({ limit: true, filter: true });
 const STRUCTURED = namesOf<SearchRequest>({ query: true, ...SHARED });
 const HTTP_REQUEST = namesOf<SearchRequest & SimpleSearchOptions & { q: string }>({
   q: true,
@@ -172,6 +174,11 @@ export function checkClientOptions(given: object): void {
 export function checkSearchOptions(given: object | undefined): void {
   check("search", given, SEARCH, inFilter);
   checkFilter("search", given);
+}
+
+export function checkCompleteOptions(given: object | undefined): void {
+  check("complete", given, COMPLETE, inFilter);
+  checkFilter("complete", given);
 }
 
 export function checkSearchRequest(given: object): void {

@@ -14,6 +14,7 @@ final class JsonBatches
         'need_facets', 'enable_proximity_boost', 'highlight_body', 'include_docs', 'highlight_pre',
         'highlight_post', 'snippet_chars', 'explain', 'profile', 'correct_typos',
     ];
+    private const COMPLETE_OPTIONS = ['limit', 'filter'];
     private const FILTERS = [
         'tenant_id', 'tenant_ids', 'status', 'statuses', 'exclude_statuses', 'category', 'categories',
         'exclude_categories', 'year_min', 'year_max',
@@ -55,24 +56,53 @@ final class JsonBatches
      */
     public static function checkSearchOptions(array $options): void
     {
+        self::check('search', $options, self::SEARCH_OPTIONS);
+    }
+
+    /**
+     * What `complete` sends: the options that were given, after a check of their names.
+     *
+     * @param array<mixed> $options
+     * @return array<mixed>
+     */
+    public static function completeRequest(string $query, array $options): array
+    {
+        self::check('complete', $options, self::COMPLETE_OPTIONS);
+        $request = ['q' => $query] + array_filter($options, static fn(mixed $v): bool => $v !== null);
+        if (($request['filter'] ?? null) === []) {
+            unset($request['filter']);
+        }
+        return $request;
+    }
+
+    /**
+     * @param array<mixed> $options
+     * @param list<string> $known
+     */
+    private static function check(string $call, array $options, array $known): void
+    {
         foreach ($options as $name => $_) {
-            if (!in_array($name, self::SEARCH_OPTIONS, true)) {
+            if (!in_array($name, $known, true)) {
                 $hint = in_array($name, self::FILTERS, true)
                     ? "write it as ['filter' => ['{$name}' => ...]]"
-                    : self::closestOption((string) $name);
-                throw new \InvalidArgumentException("search: unknown option `{$name}`; {$hint}");
+                    : self::closestOption((string) $name, $known);
+                throw new \InvalidArgumentException("{$call}: unknown option `{$name}`; {$hint}");
             }
         }
     }
 
-    /** Names the option that contains `$name`, is contained in it, or is at most two letters away. */
-    private static function closestOption(string $name): string
+    /**
+     * Names the option that contains `$name`, is contained in it, or is at most two letters away.
+     *
+     * @param list<string> $options
+     */
+    private static function closestOption(string $name, array $options): string
     {
         $plain = static fn(string $s): string => strtolower(str_replace(['_', '-'], '', $s));
         $given = $plain($name);
         $best = null;
         $bestDistance = 3;
-        foreach (self::SEARCH_OPTIONS as $option) {
+        foreach ($options as $option) {
             $known = $plain($option);
             $part = min(strlen($given), strlen($known)) >= 4
                 && (str_contains($known, $given) || str_contains($given, $known));
@@ -84,7 +114,7 @@ final class JsonBatches
         }
         return $best !== null
             ? "did you mean `{$best}`?"
-            : 'the options are ' . implode(', ', self::SEARCH_OPTIONS);
+            : 'the options are ' . implode(', ', $options);
     }
 
     /** @param int|string|iterable<int|string> $ids @return list<int|string> */

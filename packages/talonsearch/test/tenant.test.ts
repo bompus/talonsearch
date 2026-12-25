@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, expect, test } from "bun:test";
+import { afterAll, beforeAll, expect, spyOn, test } from "bun:test";
 import { spawn, type ChildProcess } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
@@ -129,11 +129,18 @@ const syncs = (name: string): Record<string, Call> => ({
   "HTTP sync": (filter) => client.sync(name, [], { filter, allowEmpty: true }),
 });
 
+const completes = (name: string): Record<string, Call> => ({
+  "native complete": (filter) => native[name]?.[0]?.complete("no", { filter }),
+  "HTTP complete": (filter) => client.complete(name, "no", { filter }),
+  "HTTP bound complete": (filter) => client.index(name).complete("no", { filter }),
+});
+
 const rawCalls = (name: string): Record<string, Call> => ({
   "raw search": (filter) => raw(`${name}/search`, { q: "note", filter }),
   "raw structured": (filter) => raw(`${name}/search`, { query: QUERY, filter }),
   "raw msearch": (filter) => raw(`${name}/msearch`, { requests: [{ q: "note", filter }] }),
   "raw msearch, list": (filter) => raw(`${name}/msearch`, [{ q: "note", filter }]),
+  "raw complete": (filter) => raw(`${name}/complete`, { q: "no", filter }),
   "raw sync": (filter) => raw(`${name}/sync`, { filter }),
 });
 
@@ -151,7 +158,12 @@ for (const [name, { schema, tenant }] of Object.entries(INDEXES)) {
     let tried = 0;
     for (const key of new Set([tenant, "tenant_id", "tenant_ids"])) {
       for (const [what, value] of EMPTY) {
-        const calls = { ...inProcess(name), ...overHttp(name), ...syncs(name) };
+        const calls = {
+          ...inProcess(name),
+          ...overHttp(name),
+          ...completes(name),
+          ...syncs(name),
+        };
         if ((JSON.stringify(value) as string | undefined) !== undefined) {
           Object.assign(calls, rawCalls(name));
         }
@@ -254,6 +266,35 @@ for (const [name, { schema, tenant }] of Object.entries(INDEXES)) {
         const url = `http://x/?q=note&${encodeURIComponent(tenant)}=8`;
         const mine = { total_hits: 1, hits: [{ id: schema.id_type === "string" ? "7" : 7 }] };
         expect(await answer(await strict(new Request(url)))).toMatchObject(mine);
+      }
+
+      // What it returns by mistake is for the log, whether the route searches or completes.
+      const log = spyOn(console, "error").mockImplementation(() => {});
+      try {
+        for (const decision of [
+          { [tenant]: "s3cret" },
+          { [tenant]: " " },
+          { statuses: "s3cret" },
+          { title: "s3cret" },
+          { noSuchField: 7 },
+        ]) {
+          const wrong = createTalonHandler(backend, { authorize: () => decision });
+          for (const qs of ["q=note", "q=no&complete=true"]) {
+            log.mockClear();
+            const res = await wrong(new Request(`http://x/?${qs}`));
+            expect([label, qs, decision, res.status, await res.json()]).toEqual([
+              label,
+              qs,
+              decision,
+              500,
+              { ok: false, code: "internal_error", error: "search backend request failed" },
+            ]);
+            expect(log.mock.calls).toEqual([[expect.stringContaining("authorize() returned")]]);
+            expect(String(log.mock.calls[0])).not.toContain("s3cret");
+          }
+        }
+      } finally {
+        log.mockRestore();
       }
     }
   });

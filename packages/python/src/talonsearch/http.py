@@ -165,6 +165,22 @@ class TalonHttpClient:
             {"requests": list(requests)},
         )
 
+    def complete(
+        self,
+        index: str,
+        query: str,
+        *,
+        limit: int | None = None,
+        filter: dict[str, Any] | None = None,
+    ) -> list[str]:
+        """Complete the last word of a search while someone types it.
+
+        Returns whole searches, the best first: 5, or up to 20 with ``limit``.
+        """
+        payload = {"q": query, "limit": limit, "filter": filter}
+        payload = {k: v for k, v in payload.items() if v is not None}
+        return self._request_json("POST", self._index_route(index, "complete"), payload)["completions"]
+
     def _index_route(self, index: str, rest: str) -> str:
         return f"/indexes/{urllib.parse.quote(index, safe='')}/{rest}"
 
@@ -302,7 +318,7 @@ class TalonHttpClient:
             raw_body = body.encode("utf-8")
 
         target = f"{self._prefix}{route}"
-        can_retry = method == "GET" or route.endswith("/search") or route.endswith("/msearch")
+        can_retry = method == "GET" or route.endswith(("/search", "/msearch", "/complete"))
         max_attempts = 2 if can_retry else 1
         last_exc: Exception | None = None
         with self._lock:
