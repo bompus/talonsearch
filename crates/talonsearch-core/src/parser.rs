@@ -156,7 +156,12 @@ pub(crate) fn parse_noting_words<'q>(
         if let Some(word) = rest.strip_prefix('~') {
             if !word.is_empty() && !word.contains('~') {
                 return make_req(
-                    QueryKind::Fuzzy { term: lowercase(word), max_dist: 1, field_mask },
+                    QueryKind::Fuzzy {
+                        term: lowercase(word),
+                        max_dist: 1,
+                        field_mask,
+                        highlight_body: false,
+                    },
                     Vec::new(),
                     false,
                 );
@@ -166,7 +171,12 @@ pub(crate) fn parse_noting_words<'q>(
             if !word.is_empty() {
                 let max_dist = dist_str.parse::<u8>().unwrap_or(1).clamp(1, 2);
                 return make_req(
-                    QueryKind::Fuzzy { term: lowercase(word), max_dist, field_mask },
+                    QueryKind::Fuzzy {
+                        term: lowercase(word),
+                        max_dist,
+                        field_mask,
+                        highlight_body: false,
+                    },
                     Vec::new(),
                     false,
                 );

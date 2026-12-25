@@ -776,6 +776,25 @@ pub fn highlight_infix_snippet_opts(
     Some(format_window_multi_opts(text, &matches, needles_lower.len(), opts))
 }
 
+/// Highlights every token whose stem is one of `sorted_stems`.
+pub fn highlight_any_stem_opts(
+    text: &str,
+    sorted_stems: &[String],
+    mode: StemmerMode,
+    opts: SnippetOpts<'_>,
+) -> Option<String> {
+    let analyzer = Analyzer::new(mode);
+    let is_one = |stem: &str| sorted_stems.binary_search_by(|s| s.as_str().cmp(stem)).is_ok();
+    let mut matches: Vec<(usize, usize, usize)> = Vec::new();
+    for_each_token_span(text, |_, start, end| {
+        if with_lower(&text[start..end], |lower| analyzer.with_stem_lower(lower, is_one)) {
+            matches.push((start, end, 0));
+        }
+        true
+    });
+    (!matches.is_empty()).then(|| format_window_multi_opts(text, &matches, 1, opts))
+}
+
 /// Fast exact-phrase-only highlighter with first-byte ASCII pre-filtering (skips ~95% of tokens
 /// without lowercasing or stemming). Returns `None` when the exact phrase does not occur in `text`.
 pub fn highlight_phrase_exact_opts(

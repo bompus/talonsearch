@@ -74,6 +74,7 @@ All notable changes to TalonSearch are documented in this file.
 
 ### Fixed
 
+- A search with a typo, such as `backpak~1`, has highlighted snippets, and `explain` names the words that a prefix, a part of a word or a typo stood for. It gave no snippet, and an explanation without words.
 - Building an index from a file refuses a line it cannot read also when a later line has the same ID. It was left out without an error.
 - A word that is in a title or code more than 255 times no longer counts as being in the body too, in an index built from a file or merged.
 - `createTalonHandler` takes what `client.index(name)` returns. It asked the server for an index called `undefined`.

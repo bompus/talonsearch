@@ -314,8 +314,24 @@ pub enum QueryKind {
         max_dist: u8,
         #[serde(default)]
         field_mask: FieldMask,
+        #[serde(default)]
+        highlight_body: bool,
     },
     MatchAll,
+}
+
+impl QueryKind {
+    pub(crate) const fn field_mask(&self) -> FieldMask {
+        match self {
+            Self::Terms { field_mask, .. }
+            | Self::Phrase { field_mask, .. }
+            | Self::Prefix { field_mask, .. }
+            | Self::Infix { field_mask, .. }
+            | Self::InfixTerms { field_mask, .. }
+            | Self::Fuzzy { field_mask, .. } => *field_mask,
+            Self::MatchAll => FieldMask::All,
+        }
+    }
 }
 
 const fn default_max_dist() -> u8 {
@@ -609,10 +625,11 @@ impl ParsedSearchRequest {
                 | QueryKind::Phrase { highlight_body, .. }
                 | QueryKind::Prefix { highlight_body, .. }
                 | QueryKind::Infix { highlight_body, .. }
-                | QueryKind::InfixTerms { highlight_body, .. } => {
+                | QueryKind::InfixTerms { highlight_body, .. }
+                | QueryKind::Fuzzy { highlight_body, .. } => {
                     *highlight_body = true;
                 }
-                QueryKind::Fuzzy { .. } | QueryKind::MatchAll => {}
+                QueryKind::MatchAll => {}
             }
         }
         req.check_size()?;

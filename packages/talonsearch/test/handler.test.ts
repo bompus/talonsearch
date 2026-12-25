@@ -162,6 +162,11 @@ describe("talonsearch/handler (Fetch + Node adapters)", () => {
         did_you_mean: "family",
       });
     }
+    const fuzzy = { query: { kind: "fuzzy", term: "famliy" }, highlight_body: true };
+    expect(await (await handler(post(fuzzy))).json()).toHaveProperty(
+      "hits.0.snippet",
+      expect.stringMatching(/<mark>family<\/mark>/i),
+    );
     const both = await handler(post({ q: "famliy", suggest_spelling: true, ...typo }));
     expect(both.status).toBe(400);
     expect(await both.json()).toMatchObject({ error: expect.stringContaining("choose one") });

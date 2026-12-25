@@ -169,7 +169,13 @@ export type QueryKind =
       field_mask?: FieldMask;
       highlight_body?: boolean;
     }
-  | { kind: "fuzzy"; term: string; max_dist?: number; field_mask?: FieldMask }
+  | {
+      kind: "fuzzy";
+      term: string;
+      max_dist?: number;
+      field_mask?: FieldMask;
+      highlight_body?: boolean;
+    }
   | { kind: "match_all" };
 
 /** Structured search request accepted by `searchStructured` and `POST /indexes/:name/search`. */

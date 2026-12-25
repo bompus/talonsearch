@@ -503,8 +503,9 @@ impl FlatSearchBody {
                         | QueryKind::Phrase { highlight_body, .. }
                         | QueryKind::Prefix { highlight_body, .. }
                         | QueryKind::Infix { highlight_body, .. }
-                        | QueryKind::InfixTerms { highlight_body, .. } => *highlight_body = true,
-                        QueryKind::Fuzzy { .. } | QueryKind::MatchAll => {}
+                        | QueryKind::InfixTerms { highlight_body, .. }
+                        | QueryKind::Fuzzy { highlight_body, .. } => *highlight_body = true,
+                        QueryKind::MatchAll => {}
                     }
                 }
                 if self.strict_syntax {

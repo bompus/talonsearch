@@ -128,7 +128,7 @@ fn one_by_one(query: &QueryKind) -> (FieldMask, Vec<(String, QueryKind)>) {
             };
             (*field_mask, needles.iter().map(part).collect())
         }
-        QueryKind::Fuzzy { term, max_dist, field_mask } => {
+        QueryKind::Fuzzy { term, max_dist, field_mask, .. } => {
             (*field_mask, vec![(format!("{term}~{max_dist}"), query.clone())])
         }
         QueryKind::MatchAll => (FieldMask::All, Vec::new()),

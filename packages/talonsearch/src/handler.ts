@@ -564,14 +564,7 @@ export function createTalonHandler(
             );
           }
           const queryCopy = { ...rawQ } as SearchRequest["query"];
-          if (
-            highlightBody &&
-            (queryCopy.kind === "terms" ||
-              queryCopy.kind === "phrase" ||
-              queryCopy.kind === "prefix" ||
-              queryCopy.kind === "infix" ||
-              queryCopy.kind === "infix_terms")
-          ) {
+          if (highlightBody && queryCopy.kind !== "match_all") {
             queryCopy.highlight_body = true;
           }
           structuredReq = {

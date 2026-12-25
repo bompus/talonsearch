@@ -362,6 +362,14 @@ describe("talonsearch client transports + hybrid state.shm sync", () => {
       );
       const refusal = async (body: object) => (await post(body))[1].error;
       expect(await refusal({ ...typo, ...ask })).toContain("choose one");
+      const typed = { query: { kind: "fuzzy" as const, term: "famliy", highlight_body: true } };
+      for (const found of [
+        await http.search("articles", "famliy~1", { highlight_body: true }),
+        await http.searchStructured("articles", typed),
+        liveReader.searchStructured(typed),
+      ]) {
+        expect(found.hits[0]?.snippet).toMatch(/<mark>family<\/mark>/i);
+      }
       const explain = { explain: true };
       const no_hits = {
         reason: "no document has `hiking` in title, code, body",

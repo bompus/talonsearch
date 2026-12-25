@@ -94,6 +94,16 @@ pub(super) struct Expanded {
     pub(super) memory_idfs: Vec<f32>,
     /// For each pattern, where its stems are in `memory_stems`.
     pub(super) in_memory: Vec<Vec<usize>>,
+    /// Every stem, in the order of a dictionary, if asked for.
+    pub(super) stems: Vec<Searched>,
+}
+
+/// A stem that was searched for.
+pub(super) struct Searched {
+    pub(super) stem: String,
+    pub(super) idf: f32,
+    /// A bit for each pattern that the stem is of. 0 if it was a word of the search itself.
+    pub(super) patterns: u64,
 }
 
 /// The different stems that the patterns stand for, each under a number.
@@ -157,6 +167,7 @@ pub(super) fn expand_everywhere(
     patterns: &[Pattern<'_>],
     field_mask: FieldMask,
     total_docs: u32,
+    keep_stems: bool,
 ) -> Expanded {
     let mut matches = Vec::with_capacity(patterns.len());
     for pattern in patterns {
@@ -168,6 +179,7 @@ pub(super) fn expand_everywhere(
                 in_memory: Vec::new(),
                 memory_stems: Vec::new(),
                 memory_idfs: Vec::new(),
+                stems: Vec::new(),
             };
         }
         matches.push((tids, in_memory));
@@ -269,6 +281,17 @@ pub(super) fn expand_everywhere(
     }
     let idfs: Vec<f32> =
         stems.dfs.iter().map(|&df| idf(total_docs, df.min(total_docs).max(1))).collect();
+    let mut all_stems = Vec::new();
+    if keep_stems {
+        let of = |number| {
+            let bits = (0..patterns.len().min(64)).filter(|&p| stems.is_of(number, p));
+            bits.fold(0, |all, p| all | 1 << p)
+        };
+        all_stems.extend(stems.texts.iter().zip(&idfs).enumerate().map(
+            |(number, (&stem, &idf))| Searched { stem: stem.to_owned(), idf, patterns: of(number) },
+        ));
+        all_stems.sort_unstable_by(|a, b| a.stem.cmp(&b.stem));
+    }
     let segments = segments
         .iter()
         .zip(in_segments)
@@ -298,6 +321,7 @@ pub(super) fn expand_everywhere(
             .collect(),
         memory_stems: from_memory.iter().map(|&n| stems.texts[n].to_owned()).collect(),
         memory_idfs: from_memory.iter().map(|&number| idfs[number]).collect(),
+        stems: all_stems,
     }
 }
 

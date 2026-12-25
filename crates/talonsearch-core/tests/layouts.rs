@@ -150,7 +150,12 @@ fn query(rng: &mut Rng, field_mask: FieldMask) -> QueryKind {
         }
         _ => {
             let max_dist = 1 + rng.below(2) as u8;
-            QueryKind::Fuzzy { term: typo(rng, max_dist), max_dist, field_mask }
+            QueryKind::Fuzzy {
+                term: typo(rng, max_dist),
+                max_dist,
+                field_mask,
+                highlight_body: false,
+            }
         }
     }
 }
@@ -1122,6 +1127,123 @@ fn completes_words_whose_stem_starts_otherwise() {
         }
         for (typed, want) in [("Hä", "häuser"), ("häuse", "häuser"), ("gär", "gärten")] {
             assert_eq!(complete(&engine, typed, &FilterSpec::default(), 5), [want], "{flush}");
+        }
+    }
+}
+
+/// A prefix, a part or a typo stands for words, and these are what is marked and explained.
+#[test]
+fn a_pattern_marks_and_explains_the_words_it_stands_for() {
+    let dir = TempDir::new("marks");
+    let engine = TalonEngine::create_empty(&dir.0, IndexSchema::default()).unwrap();
+    let doc = |id: u64, title: &str, body: &str| DocInput {
+        id,
+        title: title.into(),
+        body: body.into(),
+        ..DocInput::default()
+    };
+    engine
+        .upsert_batch_live(vec![
+            doc(1, "Red backpack", "Two Backpacks, one BACKPACK and a rucksack."),
+            doc(2, "Blue backpack", "For hiking."),
+            doc(3, "Lamp", "Nothing else."),
+        ])
+        .unwrap();
+    for flush in [false, true] {
+        if flush {
+            engine.flush_l0(1).unwrap();
+        }
+        for q in ["backpak~1", "backpa*", "*ackpac*"] {
+            for include_docs in [false, true] {
+                let query = q.to_owned();
+                let asked = ParsedSearchRequest {
+                    query,
+                    highlight_body: true,
+                    explain: include_docs,
+                    include_docs,
+                    ..ParsedSearchRequest::default()
+                };
+                let found = engine.search(&asked.into_search_request(engine.mapper()).unwrap());
+                let snippet = |id: u64| {
+                    let hit = found.hits.iter().find(|h| h.id == id).unwrap();
+                    (hit.snippet.clone().unwrap(), hit.explanation.clone())
+                };
+                let (first, explained) = snippet(1);
+                let marked =
+                    "Two <mark>Backpacks</mark>, one <mark>BACKPACK</mark> and a rucksack.";
+                assert_eq!(first, marked, "{q}, {flush}");
+                assert_eq!(snippet(2).0, "Blue <mark>backpack</mark>", "{q}, {flush}");
+                assert_eq!(found.hits.len(), 2);
+                assert_eq!(explained.is_some(), include_docs);
+                if let Some(why) = explained {
+                    assert_eq!(why.matched_fields, ["title", "body"], "{q}");
+                    let terms: Vec<_> = why
+                        .terms
+                        .iter()
+                        .map(|t| (t.term.as_str(), t.tf_title, t.tf_body))
+                        .collect();
+                    assert_eq!(terms, [("backpack", 1, 2)], "{q}");
+                    let near = (why.base_score - why.total_score).abs() < why.total_score * 0.02;
+                    assert!(near, "{q}, {flush}: {} of {}", why.base_score, why.total_score);
+                }
+            }
+        }
+    }
+}
+
+/// The scores of the words explained add up to that of the hit.
+#[test]
+fn an_explanation_counts_what_the_search_counts() {
+    let dir = TempDir::new("adds_up");
+    let engine = TalonEngine::create_empty(&dir.0, IndexSchema::default()).unwrap();
+    let texts = [
+        ("cat", "bat"),
+        ("bat", "cat"),
+        ("car", "nothing"),
+        ("one", "health healthy care"),
+        ("two", "healthcare"),
+        ("red mug", "cup"),
+        ("red", "mug"),
+    ];
+    let docs = texts.iter().zip(1..).map(|(&(title, body), id)| DocInput {
+        id,
+        title: title.into(),
+        body: body.into(),
+        ..DocInput::default()
+    });
+    engine.upsert_batch_live(docs.collect()).unwrap();
+    for flush in [false, true] {
+        if flush {
+            engine.flush_l0(1).unwrap();
+        }
+        for (q, fields) in [
+            ("@body cat~1", vec!["body"]),
+            ("@title cat~1", vec!["title"]),
+            ("@body *at*", vec!["body"]),
+            ("@title ca*", vec!["title"]),
+            ("*health* *care*", vec!["body"]),
+            ("*health*|*care*", vec!["body"]),
+            ("@title red | mug", vec!["title"]),
+        ] {
+            let query = q.to_owned();
+            let asked = ParsedSearchRequest {
+                query,
+                explain: true,
+                highlight_body: true,
+                enable_proximity_boost: false,
+                ..ParsedSearchRequest::default()
+            };
+            let found = engine.search(&asked.into_search_request(engine.mapper()).unwrap());
+            assert!(found.hits.len() >= 2, "{q}");
+            for hit in found.hits {
+                let why = hit.explanation.unwrap();
+                let off = (why.base_score - why.total_score).abs() / why.total_score;
+                assert!(off < 0.02, "{q}, document {}, {flush}: {why:?}", hit.id);
+                assert_eq!(why.matched_fields, fields, "{q}");
+                if q == "@title cat~1" && hit.id == 2 {
+                    assert_eq!(hit.snippet.unwrap(), "<mark>bat</mark>");
+                }
+            }
         }
     }
 }

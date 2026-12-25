@@ -13,7 +13,7 @@ pub(crate) use complete::complete;
 pub use filter::build_filter_bitmap;
 
 use self::cursor::{just_below, Cutoff, InternalHit, ScoredDoc, ScoredMeta, SharedBest};
-use self::expand::{expand_everywhere, Expanded, Pattern};
+use self::expand::{expand_everywhere, Expanded, Pattern, Searched};
 use self::filter::{
     build_excluded_bitmap, compute_facets, merge_into_opt_facets, resolve_filter_cached,
 };
@@ -24,8 +24,9 @@ use self::scorers::{
     search_l1_terms_general,
 };
 use crate::analyzer::{
-    highlight_infix_snippet_opts, highlight_phrase_exact_opts, highlight_prefix_snippet_opts,
-    highlight_snippet_at_pos_opts, highlight_snippet_opts, lowercase, Analyzer, SnippetOpts,
+    highlight_any_stem_opts, highlight_infix_snippet_opts, highlight_phrase_exact_opts,
+    highlight_prefix_snippet_opts, highlight_snippet_at_pos_opts, highlight_snippet_opts,
+    lowercase, Analyzer, SnippetOpts,
 };
 use crate::codec::{bm25f_score_from_qtf, idf, pack_bm25f_tf};
 use crate::dict::TermMeta;
@@ -39,7 +40,7 @@ use crate::segment::{CachedFilter, MmapSegment, SegmentTombstones};
 use bitpacking::{BitPacker, BitPacker4x};
 use rayon::prelude::*;
 use roaring::RoaringBitmap;
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashMap, FxHashSet};
 use std::borrow::Cow;
 use std::sync::Arc;
 use std::time::Instant;
@@ -437,6 +438,8 @@ fn execute_search_multi_inner(
     let mut total_hits = 0u64;
     let mut merged_facets: Option<FacetCounts> = None;
 
+    // The words that a prefix, a part or a typo stands for.
+    let mut pattern_stems: Vec<Searched> = Vec::new();
     let (highlight_stems, highlight_mode, want_highlight) = match &req.query {
         QueryKind::Terms { terms, require_all, field_mask, highlight_body } => {
             let mut groups: Vec<Vec<String>> = Vec::with_capacity(terms.len());
@@ -761,6 +764,7 @@ fn execute_search_multi_inner(
                 &mut total_hits,
                 &mut merged_facets,
                 recorder.as_ref(),
+                req.explain.then_some(&mut pattern_stems),
             );
             (vec![lower], HighlightMode::Prefix, *highlight_body)
         }
@@ -786,6 +790,7 @@ fn execute_search_multi_inner(
                 &mut total_hits,
                 &mut merged_facets,
                 recorder.as_ref(),
+                req.explain.then_some(&mut pattern_stems),
             );
             (vec![lower], HighlightMode::Infix, *highlight_body)
         }
@@ -816,6 +821,7 @@ fn execute_search_multi_inner(
                         &mut total_hits,
                         &mut merged_facets,
                         recorder.as_ref(),
+                        req.explain.then_some(&mut pattern_stems),
                     );
                 } else {
                     execute_infix_and_multi(
@@ -836,13 +842,14 @@ fn execute_search_multi_inner(
                         &mut total_hits,
                         &mut merged_facets,
                         recorder.as_ref(),
+                        req.explain.then_some(&mut pattern_stems),
                     );
                 }
             }
             (lowered, HighlightMode::Infix, *highlight_body)
         }
 
-        QueryKind::Fuzzy { term, max_dist, field_mask } => {
+        QueryKind::Fuzzy { term, max_dist, field_mask, highlight_body } => {
             let lower = lowercase(term);
             execute_expanded_multi(
                 segments,
@@ -863,8 +870,10 @@ fn execute_search_multi_inner(
                 &mut total_hits,
                 &mut merged_facets,
                 recorder.as_ref(),
+                (req.explain || *highlight_body).then_some(&mut pattern_stems),
             );
-            (Vec::new(), HighlightMode::Terms, false)
+            let stems = pattern_stems.iter().map(|s| s.stem.clone()).collect();
+            (stems, HighlightMode::Typo(*field_mask), *highlight_body)
         }
 
         QueryKind::MatchAll => {
@@ -1077,13 +1086,19 @@ fn execute_search_multi_inner(
     // Deferred post-merge highlighting, doc hydration & explanation: touches ONLY the final
     // `<= limit` hits using cache-sorted serial decode to maximize per-thread Zstd block reuse.
     if (want_highlight || req.include_docs || req.explain || keys) && !page.is_empty() {
-        let explain_idfs: Vec<(String, f32)> = if req.explain && !highlight_stems.is_empty() {
+        let is_pattern = !matches!(highlight_mode, HighlightMode::Terms | HighlightMode::Phrase);
+        let explained: Vec<Searched> = if is_pattern {
+            pattern_stems
+        } else if req.explain && !highlight_stems.is_empty() {
             let (idfs, _, _) =
                 lookup_terms_across_segments(segments, l0, total_corpus_docs, &highlight_stems);
-            highlight_stems.iter().cloned().zip(idfs).collect()
+            let stems = highlight_stems.iter().cloned().zip(idfs);
+            stems.map(|(stem, idf)| Searched { stem, idf, patterns: 0 }).collect()
         } else {
             Vec::new()
         };
+        let explained_at: FxHashMap<&str, usize> =
+            explained.iter().enumerate().map(|(i, s)| (s.stem.as_str(), i)).collect();
         let want_snippet = want_highlight && !highlight_stems.is_empty();
         let hydrate_one =
             |h: &InternalHit| -> (Option<String>, Option<DocInput>, Option<ScoreExplain>) {
@@ -1147,7 +1162,9 @@ fn execute_search_multi_inner(
                     build_hit_explanation(
                         &doc,
                         h.score,
-                        &explain_idfs,
+                        &explained,
+                        &explained_at,
+                        req.query.field_mask(),
                         schema,
                         req.field_weights,
                         averages,
@@ -1188,54 +1205,42 @@ fn execute_search_multi_inner(
     SearchResponse { hits, total_hits, facets, profile, ..SearchResponse::default() }
 }
 
+#[expect(clippy::too_many_arguments, reason = "the document, the words and how they are weighed")]
 fn build_hit_explanation(
     doc: &DocInput,
     total_score: f32,
-    term_idfs: &[(String, f32)],
+    searched: &[Searched],
+    searched_at: &FxHashMap<&str, usize>,
+    field_mask: FieldMask,
     schema: &IndexSchema,
     field_weights: Option<FieldWeights>,
     [avgdl_title, avgdl_code, avgdl_body]: [f32; 3],
     analyzer: Analyzer,
 ) -> ScoreExplain {
-    let mut counts: Vec<(u32, u32, u32)> = vec![(0, 0, 0); term_idfs.len()];
+    let mut counts = vec![[0u32; 3]; searched.len()];
     let mut field_lens = [0u16; 3];
-    let mut matched_t = false;
-    let mut matched_c = false;
-    let mut matched_b = false;
-    for (field_idx, text) in [&doc.title, &doc.code, &doc.body].into_iter().enumerate() {
+    for (field, text) in [&doc.title, &doc.code, &doc.body].into_iter().enumerate() {
         analyzer.tokenize_for_each(text, |_surf, stem, _pos| {
-            field_lens[field_idx] = field_lens[field_idx].saturating_add(1);
-            for (ti, (qst, _)) in term_idfs.iter().enumerate() {
-                if stem == qst {
-                    match field_idx {
-                        0 => {
-                            counts[ti].0 += 1;
-                            matched_t = true;
-                        }
-                        1 => {
-                            counts[ti].1 += 1;
-                            matched_c = true;
-                        }
-                        _ => {
-                            counts[ti].2 += 1;
-                            matched_b = true;
-                        }
-                    }
-                }
+            field_lens[field] = field_lens[field].saturating_add(1);
+            if let Some(&at) = searched_at.get(stem) {
+                counts[at][field] += 1;
             }
         });
     }
-    let mut terms = Vec::with_capacity(term_idfs.len());
-    let mut base_score = 0.0f32;
-    for ((term, term_idf), (tf_t, tf_c, tf_b)) in term_idfs.iter().zip(counts) {
-        let sc = if let Some(custom_fw) = field_weights {
-            bm25f_weighted_score(*term_idf, tf_t, tf_c, tf_b, custom_fw.sanitized())
-        } else if tf_t > 0 || tf_c > 0 || tf_b > 0 {
+    let explain_one = |s: &Searched| {
+        let [tf_title, tf_code, tf_body] = counts[searched_at[s.stem.as_str()]];
+        let tfs = [tf_title, tf_code, tf_body];
+        // A word counts with all its places, once one of them is in a field that is searched.
+        let score = if !(0..3).any(|f| tfs[f as usize] > 0 && field_mask.has(f)) {
+            0.0
+        } else if let Some(custom_fw) = field_weights {
+            bm25f_weighted_score(s.idf, tf_title, tf_code, tf_body, custom_fw.sanitized())
+        } else {
             let qtf = pack_bm25f_tf(
                 schema,
-                tf_t,
-                tf_c,
-                tf_b,
+                tf_title,
+                tf_code,
+                tf_body,
                 f32::from(field_lens[0]),
                 f32::from(field_lens[1]),
                 f32::from(field_lens[2]),
@@ -1243,30 +1248,36 @@ fn build_hit_explanation(
                 avgdl_code,
                 avgdl_body,
             );
-            bm25f_score_from_qtf(*term_idf, qtf)
-        } else {
-            0.0
+            bm25f_score_from_qtf(s.idf, qtf)
         };
-        base_score += sc;
-        terms.push(TermExplain {
-            term: term.clone(),
-            idf: *term_idf,
-            tf_title: tf_t,
-            tf_code: tf_c,
-            tf_body: tf_b,
-            score: sc,
-        });
-    }
-    let mut matched_fields = Vec::with_capacity(3);
-    if matched_t {
-        matched_fields.push("title".to_owned());
-    }
-    if matched_c {
-        matched_fields.push("code".to_owned());
-    }
-    if matched_b {
-        matched_fields.push("body".to_owned());
-    }
+        TermExplain { term: s.stem.clone(), idf: s.idf, tf_title, tf_code, tf_body, score }
+    };
+    let patterns = searched.iter().fold(0, |all, s| all | s.patterns);
+    // A pattern can stand for thousands of words, of which the document has a few.
+    let found = || searched.iter().zip(&counts).filter(|(_, c)| **c != [0; 3]).map(|(s, _)| s);
+    let terms: Vec<TermExplain> = if patterns == 0 {
+        searched.iter().map(explain_one).collect()
+    } else if patterns.count_ones() > 1 {
+        // Where every pattern is required, the best word for each counts.
+        (0..64)
+            .filter_map(|p| {
+                let of = found().filter(|s| s.patterns >> p & 1 == 1).map(explain_one);
+                of.max_by(|a, b| a.score.total_cmp(&b.score))
+            })
+            .collect()
+    } else {
+        found().map(explain_one).filter(|t| t.score > 0.0).collect()
+    };
+    let base_score: f32 = terms.iter().map(|t| t.score).sum();
+    let matched_fields = ["title", "code", "body"]
+        .into_iter()
+        .zip(0..)
+        .filter(|&(_, f)| {
+            field_mask.has(f)
+                && terms.iter().any(|t| [t.tf_title, t.tf_code, t.tf_body][f as usize] > 0)
+        })
+        .map(|(name, _)| name.to_owned())
+        .collect();
     let boost = (total_score - base_score).max(0.0);
     ScoreExplain {
         total_score,
@@ -1283,6 +1294,8 @@ enum HighlightMode {
     Phrase,
     Prefix,
     Infix,
+    /// The stems of all words within the typo, in the order of a dictionary, and where to look.
+    Typo(FieldMask),
 }
 
 #[inline]
@@ -1307,6 +1320,10 @@ fn render_snippet_body_opt(
             stems.first().and_then(|pfx| highlight_prefix_snippet_opts(body, pfx, opts))
         }
         HighlightMode::Infix => highlight_infix_snippet_opts(body, stems, opts),
+        HighlightMode::Typo(fields) if fields.has(2) => {
+            highlight_any_stem_opts(body, stems, stemmer, opts)
+        }
+        HighlightMode::Typo(_) => None,
         HighlightMode::Terms => highlight_snippet_opts(body, stems, false, stemmer, opts),
     }
 }
@@ -1338,6 +1355,14 @@ fn render_snippet_fallback(
             }
             if let Some(s) = highlight_infix_snippet_opts(code, stems, opts) {
                 return s;
+            }
+        }
+        HighlightMode::Typo(fields) => {
+            for (text, field) in [(title, 0), (code, 1)] {
+                let marked = highlight_any_stem_opts(text, stems, stemmer, opts);
+                if let Some(s) = marked.filter(|_| fields.has(field)) {
+                    return s;
+                }
             }
         }
         HighlightMode::Phrase | HighlightMode::Terms => {
@@ -1494,6 +1519,7 @@ fn execute_expanded_multi(
     total_hits: &mut u64,
     merged_facets: &mut Option<FacetCounts>,
     recorder: Option<&Recorder>,
+    stems_out: Option<&mut Vec<Searched>>,
 ) {
     let custom_sort = sort_by != SortBy::Relevance;
     let need_sort_year = matches!(sort_by, SortBy::YearDesc | SortBy::YearAsc);
@@ -1504,8 +1530,12 @@ fn execute_expanded_multi(
     let single_clean = segments.len() == 1 && l0.is_empty();
 
     let n = total_corpus_docs.max(1);
-    let expanded =
-        (!single_clean).then(|| expand_everywhere(segments, l0, &[pattern], field_mask, n));
+    let keep = stems_out.is_some();
+    let mut expanded = (!single_clean || keep)
+        .then(|| expand_everywhere(segments, l0, &[pattern], field_mask, n, keep));
+    if let (Some(out), Some(e)) = (stems_out, &mut expanded) {
+        *out = std::mem::take(&mut e.stems);
+    }
 
     run_segments_scored(
         segments,
@@ -1628,6 +1658,7 @@ fn execute_infix_and_multi(
     total_hits: &mut u64,
     merged_facets: &mut Option<FacetCounts>,
     recorder: Option<&Recorder>,
+    stems_out: Option<&mut Vec<Searched>>,
 ) {
     let custom_sort = sort_by != SortBy::Relevance;
     let need_sort_year = matches!(sort_by, SortBy::YearDesc | SortBy::YearAsc);
@@ -1636,8 +1667,12 @@ fn execute_infix_and_multi(
 
     let patterns: Vec<Pattern<'_>> =
         needles.iter().map(|part| Pattern::Parts(std::slice::from_ref(part))).collect();
-    let expanded =
-        (!single_clean).then(|| expand_everywhere(segments, l0, &patterns, field_mask, n));
+    let keep = stems_out.is_some();
+    let mut expanded = (!single_clean || keep)
+        .then(|| expand_everywhere(segments, l0, &patterns, field_mask, n, keep));
+    if let (Some(out), Some(e)) = (stems_out, &mut expanded) {
+        *out = std::mem::take(&mut e.stems);
+    }
 
     run_segments_scored(
         segments,

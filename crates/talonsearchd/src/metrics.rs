@@ -133,10 +133,10 @@ impl SlowLog {
                 (needles.len(), *field_mask, *highlight_body)
             }
             QueryKind::Prefix { field_mask, highlight_body, .. }
-            | QueryKind::Infix { field_mask, highlight_body, .. } => {
+            | QueryKind::Infix { field_mask, highlight_body, .. }
+            | QueryKind::Fuzzy { field_mask, highlight_body, .. } => {
                 (1, *field_mask, *highlight_body)
             }
-            QueryKind::Fuzzy { field_mask, .. } => (1, *field_mask, false),
             QueryKind::MatchAll => (0, FieldMask::All, false),
         };
         let mut slow = SlowSearch {

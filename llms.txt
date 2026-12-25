@@ -166,7 +166,7 @@ Structured `QueryKind` (`kind` is lowercase, NOT `type`):
 - `{ "kind": "prefix", "prefix": "pol", "field_mask": "all" | "title_and_code" | "title" | "code" | "body", "highlight_body": false }`
 - `{ "kind": "infix", "needle": "ueen", "field_mask": "title_and_code", "highlight_body": false }`
 - `{ "kind": "infix_terms", "needles": ["health", "care"], "require_all": true, "field_mask": "all", "highlight_body": false }`
-- `{ "kind": "fuzzy", "term": "reimbursment", "max_dist": 1, "field_mask": "all" }`
+- `{ "kind": "fuzzy", "term": "reimbursment", "max_dist": 1, "field_mask": "all", "highlight_body": false }`
 - `{ "kind": "match_all" }`
 
 `FilterSpec`: `{ tenant_id?, tenant_ids?, status?, statuses?, exclude_statuses?, category?, categories?, exclude_categories?, year_min?, year_max? }` (unknown keys rejected with `400`). `tenant_id`, `tenant_ids` or your own name for it without a value (`undefined`, `null`, `NaN`, `""`) is an error; leave the key out to search every tenant. Other filters that are `undefined` are left out. In Go, a nil `TenantID` means every tenant.
@@ -198,7 +198,7 @@ Errors are `{"ok":false,"code":"<machine_code>","error":"<message>"}`.
 - **IDs in TypeScript / HTTP:** `0 <= id <= Number.MAX_SAFE_INTEGER` (`MAX_SAFE_DOC_ID`). A larger number is refused, since JavaScript may have rounded it. For larger IDs, create the index with `id_type: "string"` and use text everywhere. Over HTTP the server does the check, because `TalonHttpClient` sends `Content-Type: application/json; numbers=javascript`; send that too from your own JavaScript. Other clients can use all 64 bits, but JavaScript reads such IDs rounded.
 - `total_hits` can be too low, because a search stops early. Pass `need_exact_total: true` for page counts.
 - Several words mean OR. Write `a AND b`, or `require_all: true` in a structured query. Several `*parts*` mean AND. Nested parentheses and mixed clauses (`"phrase" AND term`) are not supported.
-- Snippets hold unescaped text and `<mark>...</mark>`: escape before inserting as HTML. `fuzzy` and `match_all` have none.
+- Snippets hold unescaped text and `<mark>...</mark>`: escape before inserting as HTML. `match_all` has none.
 - `POST /indexes/:name` with `jsonl_path` needs `--allow-local-import`; an existing index returns `409`.
 
 ## Databases + SQLite
