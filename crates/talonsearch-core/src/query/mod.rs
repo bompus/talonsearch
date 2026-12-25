@@ -1,3 +1,4 @@
+mod complete;
 mod correct;
 mod cursor;
 mod expand;
@@ -6,6 +7,7 @@ mod phrase;
 pub(crate) mod profile;
 mod scorers;
 
+pub(crate) use complete::complete;
 pub use filter::build_filter_bitmap;
 
 use self::cursor::{just_below, Cutoff, InternalHit, ScoredDoc, ScoredMeta, SharedBest};

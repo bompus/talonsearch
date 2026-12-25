@@ -4,6 +4,7 @@ use serde::{de::Error, Deserialize, Deserializer, Serialize};
 
 pub const MAX_SEARCH_LIMIT: usize = 1000;
 pub const MAX_SEARCH_OFFSET: usize = 10_000;
+pub const MAX_COMPLETIONS: usize = 20;
 /// Words or substrings in one search, excluded words included.
 pub const MAX_QUERY_WORDS: usize = 1024;
 /// Words in one phrase. Each is checked in every document that has all of them.
@@ -444,6 +445,35 @@ impl SearchRequest {
         }
         Ok(())
     }
+}
+
+/// Asks for the last word of `q` to be completed. See [`crate::EngineCore::complete`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CompleteRequest {
+    /// What has been typed so far.
+    #[serde(alias = "query")]
+    pub q: String,
+    #[serde(default)]
+    pub filter: FilterSpec,
+    #[serde(default = "default_completions")]
+    pub limit: usize,
+}
+
+const fn default_completions() -> usize {
+    5
+}
+
+impl CompleteRequest {
+    pub fn new(q: &str) -> Self {
+        Self { q: q.to_owned(), filter: FilterSpec::default(), limit: default_completions() }
+    }
+}
+
+/// Whole searches, the best first.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Completions {
+    pub completions: Vec<String>,
 }
 
 /// String-query request shared across FFI and HTTP endpoints (`query` or `q`).

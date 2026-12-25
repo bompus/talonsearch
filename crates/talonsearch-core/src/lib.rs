@@ -76,9 +76,9 @@ pub const BUILD_INFO_JSON_Z: &str = concat!(
 
 pub use crate::block_zstd::frames::{unpack_frames, FramePacker};
 pub use crate::doc::{
-    Correction, DocInput, FacetCounts, FieldMask, FieldWeights, FilterSpec, ParsedSearchRequest,
-    QueryKind, ScoreExplain, SearchHit, SearchProfile, SearchRequest, SearchResponse,
-    SegmentProfile, SortBy, TermExplain,
+    CompleteRequest, Completions, Correction, DocInput, FacetCounts, FieldMask, FieldWeights,
+    FilterSpec, ParsedSearchRequest, QueryKind, ScoreExplain, SearchHit, SearchProfile,
+    SearchRequest, SearchResponse, SegmentProfile, SortBy, TermExplain,
 };
 pub use crate::ingest::{SyncReport, UpdateReport};
 pub use crate::maintenance::JobStats;
@@ -1323,6 +1323,28 @@ impl EngineCore {
             req,
             self.mapper.has_string_ids(),
         )
+    }
+
+    /// Completes the last word of a search while someone types it: `annual le` to `annual leave`.
+    ///
+    /// Only words, in that form, of documents that `filter` allows, those in most such documents
+    /// first. The words before stay as typed and decide nothing. Nothing for fewer than two
+    /// letters, after a space, and for a search that starts with `@field`.
+    pub fn complete(&self, req: &CompleteRequest) -> Completions {
+        self.maybe_refresh_reader();
+        let s = self.snap.load();
+        let (schema, limit) = (&self.schema, req.limit.clamp(1, doc::MAX_COMPLETIONS));
+        Completions {
+            completions: query::complete(
+                &s.segments,
+                &s.tombstones,
+                &s.l0,
+                schema,
+                &req.q,
+                &req.filter,
+                limit,
+            ),
+        }
     }
 
     pub fn search_parsed(&self, query_str: &str, limit: usize) -> SearchResponse {

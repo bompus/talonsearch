@@ -4,7 +4,7 @@ use crate::doc::{DocInput, FacetCounts, FieldMask, FieldWeights, FilterSpec, Sor
 use crate::schema::IndexSchema;
 use crate::segment::pack_status_key;
 use crc32fast::Hasher as Crc32;
-use parking_lot::{Mutex, RwLock};
+use parking_lot::{Mutex, RwLock, RwLockReadGuard};
 use rayon::prelude::*;
 use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet, FxHasher};
 use serde::{Deserialize, Serialize};
@@ -932,6 +932,11 @@ impl L0Memtable {
                 out.insert(stem.clone());
             }
         }
+    }
+
+    /// Everything in memory, for as long as no write needs it.
+    pub(crate) fn read(&self) -> RwLockReadGuard<'_, L0Inner> {
+        self.inner.read()
     }
 
     /// The words that `wanted` picks, also those of documents that were replaced or deleted.

@@ -404,6 +404,27 @@ impl FrontCodedStrings {
         self.lookup_in_block(blk, key)
     }
 
+    /// How many strings come before `key`.
+    fn lower_bound(&self, key: &[u8]) -> u32 {
+        let (mut lo, mut hi) = (0, self.num_blocks());
+        while lo < hi {
+            let mid = lo + ((hi - lo) >> 1);
+            if self.first_key(mid) < key {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        let Some(blk) = lo.checked_sub(1) else {
+            return 0;
+        };
+        let mut before = (blk * FC_BLOCK) as u32;
+        self.for_each_bytes_in_blocks(blk, blk + 1, 0, usize::MAX, |_, s| {
+            before += u32::from(s < key);
+        });
+        before
+    }
+
     #[inline]
     fn lookup_in_block(&self, blk: usize, key: &[u8]) -> Option<u32> {
         let blk_start = blk * FC_BLOCK;
@@ -1144,6 +1165,28 @@ impl TermDict {
                 let local_tid = chunk.terms.lookup(kb)?;
                 let global_tid = (ci as u32) * l.chunk_terms + local_tid;
                 Some((global_tid, chunk.term_metas[local_tid as usize]))
+            }
+        }
+    }
+
+    /// The ID of the first term that is not before `key`, or how many terms there are.
+    pub(crate) fn lower_bound(&self, key: &[u8]) -> u32 {
+        match &self.inner {
+            TermDictInner::Eager(e) => e.terms.lower_bound(key),
+            TermDictInner::Lazy(l) => {
+                let (mut lo, mut hi) = (0, l.num_chunks as usize);
+                while lo < hi {
+                    let mid = lo + ((hi - lo) >> 1);
+                    if l.chunk_first_key(mid) < key {
+                        lo = mid + 1;
+                    } else {
+                        hi = mid;
+                    }
+                }
+                let Some(chunk) = lo.checked_sub(1) else {
+                    return 0;
+                };
+                chunk as u32 * l.chunk_terms + l.get_chunk(chunk).terms.lower_bound(key)
             }
         }
     }

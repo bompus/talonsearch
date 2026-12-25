@@ -10,7 +10,8 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::Path;
 use std::sync::Arc;
 use talonsearch_core::doc::{
-    DocInput, FilterSpec, ParsedSearchRequest, SearchRequest, SearchResponse, SortBy,
+    CompleteRequest, DocInput, FilterSpec, ParsedSearchRequest, SearchRequest, SearchResponse,
+    SortBy,
 };
 use talonsearch_core::parser::parse_query;
 use talonsearch_core::schema::IndexSchema;
@@ -83,6 +84,10 @@ pub enum FfiCommand {
     MultiSearch {
         requests: Vec<SearchRequest>,
     },
+    Complete {
+        #[serde(flatten)]
+        req: CompleteRequest,
+    },
     /// One `doc`, or many in `docs`. The engine picks the write path for the batch size.
     Upsert {
         #[serde(default)]
@@ -149,6 +154,8 @@ pub struct FfiResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub results: Option<Vec<Mapped<SearchResponse>>>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub completions: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub doc: Option<Mapped<DocInput>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub docs: Option<Mapped<Vec<Option<DocInput>>>>,
@@ -183,6 +190,7 @@ impl FfiResponse {
             ok: true,
             search: None,
             results: None,
+            completions: None,
             doc: None,
             docs: None,
             schema: None,
@@ -294,7 +302,7 @@ fn read_mapped_command(mapper: &DocMapper, mut v: Value) -> Result<FfiCommand, S
         }
         "get_doc" => Ok(FfiCommand::GetDoc { id: mapper.parse_ref(&take("id")?)? }),
         "get_docs" => Ok(FfiCommand::GetDocs { ids: mapper.parse_ids(&take("ids")?)? }),
-        "search_parsed" => {
+        "search_parsed" | "complete" => {
             mapper.rewrite_search(&mut v)?;
             serde_json::from_value(v).map_err(|e| e.to_string())
         }
@@ -359,6 +367,10 @@ pub fn execute_ffi_command(engine: &TalonEngine, cmd: FfiCommand) -> FfiResponse
             let out = requests.iter().map(|r| mapped(engine, engine.search(r))).collect();
             FfiResponse::ok_results(out)
         }
+        FfiCommand::Complete { req } => FfiResponse {
+            completions: Some(engine.complete(&req).completions),
+            ..FfiResponse::empty_ok()
+        },
         FfiCommand::Upsert { doc, docs } => {
             let Some(docs) = docs.or_else(|| doc.map(|d| vec![d])) else {
                 return FfiResponse::err("command `upsert` needs `doc` or `docs`");

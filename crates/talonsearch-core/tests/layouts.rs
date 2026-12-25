@@ -6,8 +6,8 @@ use std::path::PathBuf;
 use talonsearch_core::analyzer::{damerau_levenshtein_bounded, Analyzer};
 use talonsearch_core::segment::pack_status_key;
 use talonsearch_core::{
-    DocInput, FieldMask, FieldWeights, FilterSpec, IndexSchema, QueryKind, SearchRequest, SortBy,
-    TalonEngine,
+    CompleteRequest, DocInput, FieldMask, FieldWeights, FilterSpec, IndexSchema, QueryKind,
+    SearchRequest, SortBy, StemmerMode, TalonEngine,
 };
 
 /// Words that share a stem, some of which do not start with it.
@@ -671,4 +671,311 @@ fn equal_scores_come_in_the_order_of_the_documents() {
 #[test]
 fn equal_scores_of_many_tenants_come_in_the_order_of_the_documents() {
     check_ties(9, 900, 100_000, 3, 100, 41);
+}
+
+fn complete(eng: &TalonEngine, q: &str, filter: &FilterSpec, limit: usize) -> Vec<String> {
+    let req = CompleteRequest { filter: filter.clone(), limit, ..CompleteRequest::new(q) };
+    eng.complete(&req).completions
+}
+
+#[test]
+fn completes_to_the_words_of_documents_that_count_everywhere() {
+    let (mut completed, mut asked) = (0, 0);
+    let analyzer = Analyzer::new(IndexSchema::default().stemmer);
+    for seed in 300..315 {
+        let mut rng = Rng(seed);
+        let count = 20 + 10 * (seed as usize % 7);
+        let docs = corpus(&mut rng, count, 300);
+        let layouts = Layouts::of(&mut rng, seed, &docs);
+        let read = read(&docs);
+        for _ in 0..60 {
+            let filter = request(&mut rng).filter;
+            let word = |rng: &mut Rng| {
+                let family = FAMILIES[rng.below(FAMILIES.len())];
+                rng.pick(family)
+            };
+            let typed = if rng.below(5) == 0 { "w1".to_owned() } else { piece(&mut rng, true) };
+            // The words before do not matter.
+            let before = |_| [rng.pick(&["", "-"]), word(&mut rng), " "].concat();
+            let kept: String = (0..2).map(before).collect();
+            // In how many documents that count each stem is, and its words there.
+            let mut want: BTreeMap<&String, (usize, BTreeSet<&String>)> = BTreeMap::new();
+            for d in read.iter().filter(|d| filter.matches_doc(&d.0)) {
+                let words: BTreeSet<_> = d.1.iter().flatten().collect();
+                for stem in words.iter().map(|(_, s)| s).collect::<BTreeSet<_>>() {
+                    want.entry(stem).or_default().0 += 1;
+                }
+                for (w, stem) in words {
+                    if w.starts_with(&typed) && *w != typed {
+                        want.entry(stem).or_default().1.insert(w);
+                    }
+                }
+            }
+            want.retain(|_, (_, words)| !words.is_empty());
+            let mut want: Vec<_> = want.into_iter().map(|(s, (n, words))| (s, n, words)).collect();
+            want.sort_by_key(|&(_, n, _)| std::cmp::Reverse(n));
+
+            // The few documents that are read may have only `typed` itself, or another form of a
+            // stem that starts otherwise.
+            let is_sure = |stem: &String| {
+                let words = read.iter().flat_map(|d| &d.1).flatten().filter(|(_, s)| s == stem);
+                words.into_iter().all(|(w, _)| w.starts_with(&typed) && *w != typed)
+            };
+
+            let q = format!("{kept}{typed}");
+            for (place, eng) in &layouts.engines {
+                let got = complete(eng, &q, &filter, 20);
+                let context = || format!("seed {seed}, {place}: {q:?} {filter:?} {got:?} {want:?}");
+                let mut rest = want.iter();
+                for word in &got {
+                    let word = word.strip_prefix(&kept).expect("the words before");
+                    let next = rest
+                        .find(|(stem, _, _)| **stem == analyzer.stem_owned(word) || is_sure(stem));
+                    let (stem, _, words) = next.unwrap_or_else(|| panic!("{}", context()));
+                    assert_eq!(**stem, analyzer.stem_owned(word), "{}", context());
+                    assert!(words.iter().any(|w| *w == word), "{}", context());
+                }
+                let missing = rest.find(|(stem, _, _)| got.len() < 20 && is_sure(stem));
+                assert!(missing.is_none(), "{}", context());
+                completed += usize::from(!got.is_empty());
+                asked += 1;
+            }
+        }
+    }
+    assert!(completed > asked / 2, "only {completed} of {asked}");
+}
+
+#[test]
+fn completions_show_nothing_that_only_others_have() {
+    const NONE: [&str; 0] = [];
+    let texts = [
+        (1, "attendance policy"),
+        (1, "attendance policy and attic"),
+        (1, "attendance points"),
+        (1, "Using the ATTIC"),
+        (2, "attendance policies"),
+        (2, "attendance polecat"),
+        (2, "attendance polecat, attorney"),
+        (2, "attendance polecat"),
+        (3, "policing"),
+    ];
+    let doc = |(id, (tenant_id, title)): (u64, (u32, &str))| DocInput {
+        id,
+        tenant_id,
+        title: title.into(),
+        ..DocInput::default()
+    };
+    let docs: Vec<DocInput> = (1..).zip(texts).map(doc).collect();
+    let dir = TempDir::new("complete");
+    let engine = TalonEngine::create_empty(&dir.0, IndexSchema::default()).unwrap();
+    for flush in [false, true] {
+        engine.upsert_batch_live(docs.clone()).unwrap();
+        engine.upsert_live(doc((99, (1, "attendance poltergeist")))).unwrap();
+        if flush {
+            engine.flush_l0(1).unwrap();
+        }
+        engine.delete_live(99).unwrap();
+        let of = |tenant: Option<u32>, q: &str| {
+            complete(&engine, q, &FilterSpec { tenant_id: tenant, ..FilterSpec::default() }, 5)
+        };
+        assert_eq!(of(Some(1), "attendance po"), ["attendance policy", "attendance points"]);
+        assert_eq!(of(Some(2), "attendance po"), ["attendance polecat", "attendance policies"]);
+        // The same stem, in a form that only others have.
+        assert_eq!(of(Some(1), "polici"), NONE);
+        assert_eq!(of(Some(2), "polici"), ["policies"]);
+        assert_eq!(of(Some(1), "atto"), NONE);
+        assert_eq!(of(Some(4), "at"), NONE);
+        assert_eq!(of(None, "attendance pole"), ["attendance polecat"]);
+        // As typed, but for the last word.
+        assert_eq!(of(None, " \"Zebra,  ATTI"), [" \"Zebra,  attic"]);
+        assert_eq!(
+            of(None, "polecat -att"),
+            ["polecat -attendance", "polecat -attic", "polecat -attorney"]
+        );
+        for q in ["", "a", "at ", "at-", "@title at", "at*", "*at*", "\"attendance policy\""] {
+            assert_eq!(of(None, q), NONE, "{q}");
+        }
+        assert_eq!(complete(&engine, "at", &FilterSpec::default(), 1), ["attendance"]);
+    }
+}
+
+/// Common words are not counted to the end, and still come in the right order.
+#[test]
+fn completes_in_a_large_segment() {
+    let mut rng = Rng(7);
+    let mut docs: Vec<DocInput> = (0..30_000)
+        .map(|i| {
+            let mut words = vec!["common".to_owned()];
+            for (one_in, word) in [(3, "coffee"), (6, "cobalt"), (12, "cotton"), (200, "comet")] {
+                if rng.below(one_in) == 0 {
+                    words.push(word.into());
+                }
+            }
+            words.extend((i == 17_777).then(|| "rare".to_owned()));
+            words.extend((i % 100 == 77).then(|| "raven".to_owned()));
+            words.push(format!("co{i:05}"));
+            DocInput { id: i + 1, tenant_id: 1, title: words.join(" "), ..DocInput::default() }
+        })
+        .collect();
+    // Right after and before the documents of the first customer, with words of their own.
+    docs.extend((30_000..32_000).map(|i| DocInput {
+        id: i + 1,
+        tenant_id: if i % 2 == 0 { 0 } else { 2 },
+        title: "common cobweb rarity".into(),
+        ..DocInput::default()
+    }));
+    let dir = TempDir::new("large");
+    let engine = index(&dir, &[docs], &[]);
+    let of = |q: &str, tenant| {
+        complete(&engine, q, &FilterSpec { tenant_id: tenant, ..FilterSpec::default() }, 4)
+    };
+    for tenant in [0, 2] {
+        assert_eq!(of("co", Some(tenant)), ["cobweb", "common"]);
+    }
+    for q in ["cobw", "rarit"] {
+        assert_eq!(of(q, None).len(), 1, "{q}");
+        assert_eq!(of(q, Some(1)), [""; 0], "{q}");
+    }
+    assert_eq!(of("co", Some(1)), ["common", "coffee", "cobalt", "cotton"]);
+    assert_eq!(of("ra", Some(1)), ["raven", "rare"]);
+    assert_eq!(of("co17777", Some(1)), [""; 0]);
+    assert_eq!(of("co1777", Some(1)).len(), 4);
+}
+
+#[test]
+fn completes_to_a_form_that_only_new_documents_have() {
+    let dir = TempDir::new("forms");
+    let engine = TalonEngine::create_empty(&dir.0, IndexSchema::default()).unwrap();
+    let doc = |id, title: &str| DocInput { id, title: title.into(), ..DocInput::default() };
+    engine.upsert_batch_live((1..9).map(|id| doc(id, "policy")).collect()).unwrap();
+    engine.flush_l0(1).unwrap();
+    engine.upsert_live(doc(9, "policies")).unwrap();
+    assert_eq!(complete(&engine, "polici", &FilterSpec::default(), 5), ["policies"]);
+}
+
+#[test]
+fn completes_until_a_word_is_typed_in_full() {
+    let dir = TempDir::new("until");
+    let engine = TalonEngine::create_empty(&dir.0, IndexSchema::default()).unwrap();
+    let words = "using making hoping caring writing studying copying running changing policies \
+                 capability possibilities dying lying skies";
+    for (id, word) in (1..).zip(words.split(' ')) {
+        engine.upsert_live(DocInput { id, title: word.into(), ..DocInput::default() }).unwrap();
+    }
+    for flush in [false, true] {
+        if flush {
+            engine.flush_l0(1).unwrap();
+        }
+        for word in words.split(' ') {
+            for end in 2..word.len() {
+                let got = complete(&engine, &word[..end], &FilterSpec::default(), 20);
+                assert!(got.contains(&word.to_owned()), "{flush} {}: {got:?}", &word[..end]);
+            }
+        }
+    }
+}
+
+/// `polici` is the stem of `policy` too, which does not start with it.
+#[test]
+fn counts_the_same_documents_in_memory_and_on_disk() {
+    let dir = TempDir::new("counts");
+    let engine = TalonEngine::create_empty(&dir.0, IndexSchema::default()).unwrap();
+    let mut ids = 1..;
+    let mut add = |words: &[(usize, &str)]| {
+        let titles = words.iter().flat_map(|&(n, word)| std::iter::repeat_n(word, n));
+        let docs = ids.by_ref().zip(titles);
+        let docs = docs.map(|(id, t)| DocInput { id, title: t.into(), ..DocInput::default() });
+        engine.upsert_batch_live(docs.collect()).unwrap();
+    };
+    add(&[(1, "policies"), (10, "policing")]);
+    engine.flush_l0(1).unwrap();
+    add(&[(100, "policy"), (5, "policing")]);
+    assert_eq!(complete(&engine, "polici", &FilterSpec::default(), 5), ["policies", "policing"]);
+}
+
+/// A common word is estimated from its first documents. Those of the filter can be anywhere in a
+/// segment, here every other one of a customer who comes first or last in it.
+#[test]
+fn estimates_a_word_within_what_the_filter_allows() {
+    let dir = TempDir::new("spans");
+    let segment = |word: &str, mine: u64, others: u32, first_id: u64| -> Vec<DocInput> {
+        let doc = |i: u64| {
+            let is_open = i < mine && i % 2 == 0;
+            DocInput {
+                id: first_id + i,
+                tenant_id: if i < mine { 5 } else { others },
+                category: if is_open { "open" } else { "done" }.into(),
+                title: if is_open { word } else { "filler" }.into(),
+                ..DocInput::default()
+            }
+        };
+        (0..20_000).map(doc).collect()
+    };
+    let segments = [segment("cobalt", 800, 9, 1), segment("cotton", 2000, 1, 20_001)];
+    let engine = index(&dir, &segments, &[]);
+    let open =
+        FilterSpec { tenant_id: Some(5), category: Some("open".into()), ..FilterSpec::default() };
+    assert_eq!(complete(&engine, "co", &open, 5), ["cotton", "cobalt"]);
+}
+
+/// A word that stands in the first documents of a segment only is not taken for one of all.
+#[test]
+fn estimates_no_word_above_what_there_is() {
+    let dir = TempDir::new("cluster");
+    let doc = |i: u64| {
+        let word = if i < 300 { "cobalt" } else { "filler" };
+        let title = if i % 50 == 0 { format!("{word} cotton") } else { word.to_owned() };
+        DocInput { id: i + 1, title, ..DocInput::default() }
+    };
+    let engine = index(&dir, &[(0..20_000).map(doc).collect()], &[]);
+    assert_eq!(complete(&engine, "co", &FilterSpec::default(), 5), ["cotton", "cobalt"]);
+}
+
+/// Thousands of documents that do not count come first.
+#[test]
+fn completes_after_many_documents_that_do_not_count() {
+    let dir = TempDir::new("after");
+    let doc = |i: u64| DocInput {
+        id: i + 1,
+        status: if i < 5000 { "archived".into() } else { "open".into() },
+        title: "cobalt".into(),
+        ..DocInput::default()
+    };
+    let engine = index(&dir, &[(0..10_000).map(doc).collect()], &[]);
+    let open =
+        FilterSpec { exclude_statuses: Some(vec!["archived".into()]), ..FilterSpec::default() };
+    assert_eq!(complete(&engine, "co", &open, 5), ["cobalt"]);
+    engine.delete_batch_live(&(1..=5000).collect::<Vec<u64>>()).unwrap();
+    assert_eq!(complete(&engine, "co", &FilterSpec::default(), 5), ["cobalt"]);
+}
+
+#[test]
+fn completes_no_word_of_absurd_length() {
+    let dir = TempDir::new("long");
+    let word = |n: usize| format!("{}ing", "ab".repeat(n));
+    let docs = [30, 200].map(|n| DocInput { id: n as u64, title: word(n), ..DocInput::default() });
+    let engine = index(&dir, &[docs.to_vec()], &[]);
+    let of = |typed: &str| complete(&engine, typed, &FilterSpec::default(), 5);
+    assert_eq!(of(&"ab".repeat(30)).len(), 2);
+    // Each start of a word is looked up, so a very long one would keep a core busy.
+    for typed in ["ab".repeat(40), word(1_000_000)] {
+        assert_eq!(of(&typed), [""; 0]);
+    }
+}
+
+#[test]
+fn completes_words_whose_stem_starts_otherwise() {
+    let dir = TempDir::new("german");
+    let german = IndexSchema { stemmer: StemmerMode::German, ..IndexSchema::default() };
+    let engine = TalonEngine::create_empty(&dir.0, german).unwrap();
+    let title = "Häuser und Gärten".to_owned();
+    engine.upsert_live(DocInput { id: 1, title, ..DocInput::default() }).unwrap();
+    for flush in [false, true] {
+        if flush {
+            engine.flush_l0(1).unwrap();
+        }
+        for (typed, want) in [("Hä", "häuser"), ("häuse", "häuser"), ("gär", "gärten")] {
+            assert_eq!(complete(&engine, typed, &FilterSpec::default(), 5), [want], "{flush}");
+        }
+    }
 }
