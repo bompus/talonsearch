@@ -315,14 +315,18 @@ impl EngineCore {
         let mut tail = self.open_tail(&start, &built, source, NEXT_WAL[0])?;
         start.l0.sync_wal()?;
         // Leaves the syncs under the write lock little to wait for. Each pass is shorter than the
-        // one before unless writes outrun it.
-        for _ in 0..8 {
+        // one before, unless writes come as fast as it reads them. More passes would then only keep
+        // more documents in memory.
+        let mut before = u64::MAX;
+        loop {
             let cur = self.snap.load_full();
-            if !Arc::ptr_eq(&cur.l0, &start.l0)
-                || cur.wal_offset.saturating_sub(tail.copied) <= TAIL_UNDER_LOCK
+            let left = cur.wal_offset.saturating_sub(tail.copied);
+            if !Arc::ptr_eq(&cur.l0, &start.l0) || left <= TAIL_UNDER_LOCK || left > before / 4 * 3
             {
                 break;
             }
+            before = left;
+            self.crash_point("carrying over", None);
             self.extend_tail(&mut tail, cur.wal_offset)?;
             tail.l0.sync_wal()?;
             start.l0.sync_wal()?;
@@ -1532,6 +1536,31 @@ pub(crate) mod tests {
         let took = *took.lock();
         assert!(took > Duration::ZERO && took < Duration::from_millis(900), "{took:?}");
         assert_eq!(year(&eng, 1), Some(3));
+    }
+
+    #[test]
+    fn a_flush_ends_while_writes_keep_coming() {
+        let (eng, _dir) = setup("steady");
+        eng.upsert_live(doc(2, 1)).unwrap();
+        let batches = Arc::new(AtomicU64::new(0));
+        let hook: Hook = {
+            let batches = Arc::clone(&batches);
+            Arc::new(move |eng, at, _| {
+                if matches!(at, "unlocked" | "carrying over") {
+                    let from = 10 + 1000 * batches.fetch_add(1, Ordering::Relaxed);
+                    let body = "leave ".repeat(200);
+                    let more = |id| DocInput { id, body: body.clone(), ..DocInput::default() };
+                    eng.upsert_batch_live((from..from + 100).map(more).collect()).unwrap();
+                }
+            })
+        };
+        *eng.crash_test.lock() = Some(hook);
+        eng.flush_l0(1).unwrap();
+        *eng.crash_test.lock() = None;
+        let batches = batches.load(Ordering::Relaxed);
+        assert_eq!(batches, 2, "as much is left after the first pass, so there is no second one");
+        assert_eq!(eng.snap.load().l0.len() as u64, 100 * batches);
+        assert_eq!(eng.search_parsed("leave", 1000).hits.len() as u64, 100 * batches);
     }
 
     #[test]
