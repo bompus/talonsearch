@@ -454,18 +454,39 @@ export interface BulkWrite {
 export type BulkDoc = Record<"category" | "status" | "code" | "title" | "body", string> &
   Record<"id" | "tenant_id" | "year", number>;
 
-let bulk: { pid: number; write: (docs: BulkDoc[]) => unknown } | undefined;
+interface Bulk {
+  pid: number;
+  write: (docs: BulkDoc[]) => unknown;
+  check?: () => unknown;
+}
+let bulk: Bulk | undefined;
 
-/** Says how to write many documents, and in which process the engine runs. Call before Q10 is measured. */
-export function forBulk(pid: number, write: (docs: BulkDoc[]) => unknown): void {
-  bulk = { pid, write };
+/**
+ * Says how to write many documents, and in which process the engine runs. Call before Q10 is measured. An
+ * engine that answers before it has read a batch needs `check`, which throws if one failed. It is not timed.
+ */
+export function forBulk(pid: number, write: Bulk["write"], check?: Bulk["check"]): void {
+  bulk = { pid, write, check };
+}
+
+/** Follows the memory of an engine with processes of its own, from now on. */
+async function watchPeak(pid: number): Promise<{ peak: () => Promise<number>; end: () => void }> {
+  const worker = new Worker(new URL("./peak.ts", import.meta.url).href);
+  const peak = () =>
+    new Promise<number>((resolve, reject) => {
+      worker.onmessage = (e) => resolve(e.data as number);
+      worker.onerror = (e) => reject(new Error(e.message));
+      worker.postMessage(pid);
+    });
+  await peak();
+  return { peak, end: () => worker.terminate() };
 }
 
 async function bulkWrite(writeAndFindOne: () => unknown): Promise<BulkWrite> {
   if (!bulk) {
     throw new Error("this engine's script does not say how to write many documents");
   }
-  const { pid, write } = bulk;
+  const { pid, write, check } = bulk;
   const docs: BulkDoc[] = [];
   for (const line of corpusLines(CORPUS_JSONL)) {
     const doc = JSON.parse(line) as BulkDoc;
@@ -481,29 +502,33 @@ async function bulkWrite(writeAndFindOne: () => unknown): Promise<BulkWrite> {
   await Bun.sleep(3000);
   const beforeMB = own();
   let peakMB = beforeMB;
-  const look = () => {
-    peakMB = Math.max(peakMB, own());
-  };
-  // Nothing else runs here while an embedded engine writes, so that one is looked at after each write.
-  const timer = isHere ? undefined : setInterval(look, 60);
   let ms = 0;
   let slowestMs = 0;
-  for (let i = 0; i < docs.length; i += 1000) {
-    const batch = docs.slice(i, i + 1000);
+  const timed = async (f: () => unknown) => {
     const at = performance.now();
-    await write(batch);
+    await f();
     const took = performance.now() - at;
     ms += took;
-    slowestMs = Math.max(slowestMs, took);
+    // An embedded engine is done when it returns, so its memory can be read between two writes.
     if (isHere) {
-      look();
+      peakMB = Math.max(peakMB, own());
     }
+    return took;
+  };
+  const watch = isHere ? undefined : await watchPeak(pid);
+  try {
+    for (let i = 0; i < docs.length; i += 1000) {
+      const batch = docs.slice(i, i + 1000);
+      slowestMs = Math.max(slowestMs, await timed(() => write(batch)));
+    }
+    await timed(writeAndFindOne);
+    if (watch) {
+      peakMB = Math.max(peakMB, await watch.peak());
+    }
+  } finally {
+    watch?.end();
   }
-  const at = performance.now();
-  await writeAndFindOne();
-  ms += performance.now() - at;
-  look();
-  clearInterval(timer);
+  await check?.();
   Bun.gc(true);
   await Bun.sleep(5000);
   return { ms, slowestMs, beforeMB, peakMB, afterMB: own() };
