@@ -75,12 +75,30 @@ pub struct L0Doc {
 #[derive(Debug)]
 pub struct L0Inner {
     pub docs: Vec<L0Doc>,
+    /// Live documents of each customer.
+    customers: FxHashMap<u32, u32>,
+    /// The customer of each document in `docs`, `None` once it is replaced or deleted. Counting
+    /// reads this for every match, and a whole document takes longer to reach.
+    customer_of: Vec<Option<u32>>,
     pub id_to_local: FxHashMap<u64, u32>,
     pub postings: FxHashMap<String, Vec<L0Posting>>,
     pub surfaces: FxHashMap<String, (String, bool)>,
 }
 
 impl L0Inner {
+    /// Marks a replaced or deleted document; returns `true` iff it was live.
+    fn retire(&mut self, slot: u32) -> bool {
+        let entry = &mut self.docs[slot as usize];
+        let was_live = std::mem::replace(&mut entry.live, false);
+        self.customer_of[slot as usize] = None;
+        if was_live {
+            if let Some(n) = self.customers.get_mut(&entry.doc.tenant_id) {
+                *n -= 1;
+            }
+        }
+        was_live
+    }
+
     /// How many documents in `plist` are live. Replaced and deleted ones stay in it until a flush.
     fn live_df(&self, plist: &[L0Posting]) -> u32 {
         // Every live document has an entry in `id_to_local`, and no other has.
@@ -218,6 +236,25 @@ pub(crate) fn whole_frames(raw: &[u8]) -> usize {
 }
 
 impl L0Memtable {
+    pub(crate) fn empty(avgdl: [f32; 3]) -> Self {
+        Self {
+            avgdl: RwLock::new(avgdl),
+            count: AtomicUsize::new(0),
+            inner: RwLock::new(L0Inner {
+                docs: Vec::new(),
+                customers: FxHashMap::default(),
+                customer_of: Vec::new(),
+                id_to_local: FxHashMap::default(),
+                postings: FxHashMap::default(),
+                surfaces: FxHashMap::default(),
+            }),
+            wal: Mutex::new(None),
+            wal_file: None,
+            wal_written: AtomicU64::new(0),
+            wal_synced: Mutex::new(0),
+        }
+    }
+
     /// Open or create an L0 memtable. When `writable` is `false`, replays any existing WAL
     /// without opening a write handle (used by `read_only_live` shared-index readers). Bytes from
     /// `wal_upto` on are ignored.
@@ -229,20 +266,7 @@ impl L0Memtable {
         avgdl: [f32; 3],
     ) -> std::io::Result<(Self, FxHashSet<u64>, u64)> {
         let mut ids = Vec::new();
-        let mut mem = Self {
-            avgdl: RwLock::new(avgdl),
-            count: AtomicUsize::new(0),
-            inner: RwLock::new(L0Inner {
-                docs: Vec::new(),
-                id_to_local: FxHashMap::default(),
-                postings: FxHashMap::default(),
-                surfaces: FxHashMap::default(),
-            }),
-            wal: Mutex::new(None),
-            wal_file: None,
-            wal_written: AtomicU64::new(0),
-            wal_synced: Mutex::new(0),
-        };
+        let mut mem = Self::empty(avgdl);
 
         let mut committed_offset = 0u64;
         if let Some(p) = wal_path {
@@ -329,6 +353,29 @@ impl L0Memtable {
         }
         let guard = self.inner.read();
         guard.postings.get(stem).map_or(0, |plist| guard.live_df(plist))
+    }
+
+    /// How many documents a customer has here, and how many of them have each stem.
+    pub(crate) fn customer_counts<S: AsRef<str>>(
+        &self,
+        customer: u32,
+        stems: &[S],
+    ) -> (u32, Vec<u32>) {
+        let none = || (0, vec![0; stems.len()]);
+        if self.is_empty() {
+            return none();
+        }
+        let guard = self.inner.read();
+        let all = guard.customers.get(&customer).copied().unwrap_or(0);
+        if all == 0 {
+            return none();
+        }
+        let theirs = |p: &&L0Posting| guard.customer_of[p.local_idx as usize] == Some(customer);
+        let with = |stem: &S| {
+            let list = guard.postings.get(stem.as_ref()).map_or(&[][..], Vec::as_slice);
+            list.iter().filter(theirs).count() as u32
+        };
+        (all, stems.iter().map(with).collect())
     }
 
     /// Returns once every write that finished before the call is on disk. Searches and writes go on
@@ -443,8 +490,7 @@ impl L0Memtable {
         let mut removed = 0usize;
         for &doc_id in doc_ids {
             if let Some(prev_idx) = guard.id_to_local.remove(&doc_id) {
-                if guard.docs[prev_idx as usize].live {
-                    guard.docs[prev_idx as usize].live = false;
+                if guard.retire(prev_idx) {
                     removed += 1;
                 }
             }
@@ -458,8 +504,7 @@ impl L0Memtable {
     fn apply_delete_in_mem(&self, doc_id: u64) {
         let mut guard = self.inner.write();
         if let Some(prev_idx) = guard.id_to_local.remove(&doc_id) {
-            if guard.docs[prev_idx as usize].live {
-                guard.docs[prev_idx as usize].live = false;
+            if guard.retire(prev_idx) {
                 self.count.fetch_sub(1, Ordering::Release);
             }
         }
@@ -1093,15 +1138,15 @@ fn apply_prepared_locked(guard: &mut L0Inner, prepared: PreparedL0Doc) -> bool {
     let PreparedL0Doc { doc, text, surfaces, postings } = prepared;
     let doc_id = doc.id;
     let was_live = if let Some(prev_idx) = guard.id_to_local.get(&doc_id).copied() {
-        let prev = guard.docs[prev_idx as usize].live;
-        guard.docs[prev_idx as usize].live = false;
-        prev
+        guard.retire(prev_idx)
     } else {
         false
     };
 
     let local_idx = guard.docs.len() as u32;
     guard.id_to_local.insert(doc_id, local_idx);
+    *guard.customers.entry(doc.tenant_id).or_default() += 1;
+    guard.customer_of.push(Some(doc.tenant_id));
     guard.docs.push(L0Doc { doc, live: true });
 
     for PreparedWord { word, stem, in_title_code } in surfaces {

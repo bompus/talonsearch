@@ -575,6 +575,14 @@ impl<'a> PostingCursor<'a> {
         self.cur_doc
     }
 
+    /// How many documents of the list come before `target`. Call with rising targets.
+    pub(super) fn docs_before(&mut self, bp: BitPacker4x, target: u32, df: u32) -> u32 {
+        if self.advance_to(bp, target) == u32::MAX {
+            return df;
+        }
+        self.block_idx * BLOCK_LEN as u32 + self.pos_in_block as u32
+    }
+
     #[inline]
     pub(super) fn advance_to(&mut self, bp: BitPacker4x, target: u32) -> u32 {
         if self.exhausted || self.cur_doc >= target {

@@ -4,6 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use talonsearch_core::analyzer::{damerau_levenshtein_bounded, Analyzer};
+use talonsearch_core::parser::parse_query;
 use talonsearch_core::segment::pack_status_key;
 use talonsearch_core::{
     CompleteRequest, DocInput, FieldMask, FieldWeights, FilterSpec, IndexSchema,
@@ -1307,4 +1308,78 @@ fn an_irregular_plural_finds_its_singular_and_the_other_way() {
             );
         }
     }
+}
+
+/// How rare a word is counts the documents of the customer alone, so what others have changes no
+/// score, wherever the documents are and after some of them are deleted or replaced.
+#[test]
+fn a_customer_gets_the_scores_of_an_index_of_their_own() {
+    let mut rng = Rng(91);
+    let docs = corpus(&mut rng, 900, 12);
+    let layouts = Layouts::of(&mut rng, 91, &docs);
+    let (deleted, moved) = ([3, 4, 5, 6], [7, 8, 9, 10, 11]);
+    let after: Vec<DocInput> = docs
+        .iter()
+        .filter(|d| !deleted.contains(&d.id))
+        .map(|d| {
+            let to = if moved.contains(&d.id) { (d.tenant_id + 1) % 3 } else { d.tenant_id };
+            DocInput { tenant_id: to, ..d.clone() }
+        })
+        .collect();
+    let theirs = |docs: &[DocInput], customer: u32| -> Vec<DocInput> {
+        docs.iter().filter(|d| d.tenant_id == customer).cloned().collect()
+    };
+    let own = |name: &str, docs: &[DocInput]| {
+        [0, 1, 2].map(|c| {
+            let dir = TempDir::new(&format!("own_{name}_{c}"));
+            let eng = index(&dir, &[theirs(docs, c)], &[]);
+            (eng, dir)
+        })
+    };
+    let typed = ["queue", "leaving nurses", "leave AND policy", "\"run queue\"", "\"care die\"~4"];
+    let mut compare = |places: &[(&str, &TalonEngine)], own: &[(TalonEngine, TempDir); 3]| {
+        for i in 0..240 {
+            let customer = rng.below(3) as u32;
+            let mut req = request(&mut rng);
+            if i % 2 == 0 {
+                req.query = parse_query(typed[i / 2 % typed.len()], 1).query;
+            }
+            (req.sort_by, req.exclude_terms) = (SortBy::Relevance, Vec::new());
+            req.filter =
+                FilterSpec { year_min: [None, Some(2021)][i % 2], ..FilterSpec::default() };
+            let run = |eng: &TalonEngine, req: &SearchRequest| -> Vec<(u64, u32)> {
+                eng.search(req).hits.iter().map(|h| (h.id, h.score.to_bits())).collect()
+            };
+            let want = run(&own[customer as usize].0, &req);
+            if i % 4 < 2 {
+                req.filter.tenant_id = Some(customer);
+            } else {
+                req.filter.tenant_ids = Some(vec![customer; 1 + i % 2]);
+            }
+            for (place, eng) in places {
+                assert_eq!(
+                    run(eng, &req),
+                    want,
+                    "{place}: {}",
+                    serde_json::to_string(&req).unwrap()
+                );
+            }
+            req.explain = true;
+            for h in places[0].1.search(&req).hits {
+                let why = h.explanation.unwrap();
+                assert!((why.total_score - h.score).abs() < 1e-3, "{why:?}");
+            }
+        }
+    };
+    let places = layouts.engines.each_ref().map(|(name, eng)| (*name, eng));
+    compare(&places, &own("before", &docs));
+
+    // Segments count deleted documents until they are merged, memory never does.
+    for (_, eng) in &places[3..] {
+        eng.delete_batch_live(&deleted).unwrap();
+        eng.upsert_batch_live(after.iter().filter(|d| moved.contains(&d.id)).cloned().collect())
+            .unwrap();
+    }
+    places[4].1.compact(1).unwrap();
+    compare(&places[3..], &own("after", &after));
 }

@@ -12,7 +12,9 @@ mod suggest;
 pub(crate) use complete::complete;
 pub use filter::build_filter_bitmap;
 
-use self::cursor::{just_below, Cutoff, InternalHit, ScoredDoc, ScoredMeta, SharedBest};
+use self::cursor::{
+    just_below, Cutoff, InternalHit, PostingCursor, ScoredDoc, ScoredMeta, SharedBest,
+};
 use self::expand::{expand_everywhere, Expanded, Pattern, Searched};
 use self::filter::{
     build_excluded_bitmap, compute_facets, merge_into_opt_facets, resolve_filter_cached,
@@ -42,7 +44,7 @@ use rayon::prelude::*;
 use roaring::RoaringBitmap;
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::borrow::Cow;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::time::Instant;
 
 /// Maintains a running tie-safe lower bound (1 ULP below the `k`-th highest score) incrementally
@@ -289,6 +291,59 @@ fn lookup_terms_across_segments(
     (idfs, per_seg, total_df)
 }
 
+/// Where the documents of a customer are in a segment. They follow each other.
+struct CustomerRange<'a> {
+    seg: &'a MmapSegment,
+    first: u32,
+    end: u32,
+}
+
+impl<'a> CustomerRange<'a> {
+    /// The range and how many documents the customer has there.
+    fn of(seg: &'a MmapSegment, customer: u32) -> Option<(Self, u32)> {
+        let docs = seg.roaring().tenants.get(&customer)?;
+        Some((Self { seg, first: docs.min()?, end: docs.max()? + 1 }, docs.len() as u32))
+    }
+
+    /// How many of the customer's documents have the word.
+    fn df(&self, tid: u32, meta: TermMeta) -> u32 {
+        if meta.is_pulsed() {
+            return u32::from((self.first..self.end).contains(&meta.pulsed_doc()));
+        }
+        let bp = BitPacker4x::new();
+        let sm = ScoredMeta::with_global_idf(tid, meta, 1.0);
+        let mut list = PostingCursor::new(&self.seg.postings_mmap, sm);
+        let before = list.docs_before(bp, self.first, meta.df);
+        list.docs_before(bp, self.end, meta.df) - before
+    }
+}
+
+/// Rarity of each word among the documents of one customer.
+fn customer_idfs(
+    segments: &[Arc<MmapSegment>],
+    l0: &L0Memtable,
+    customer: u32,
+    stems: &[String],
+    found: impl Fn(usize, usize) -> Option<(u32, TermMeta)> + Sync,
+) -> Vec<f32> {
+    let (mut all, mut dfs) = l0.customer_counts(customer, stems);
+    let count = |(si, seg): (usize, &Arc<MmapSegment>)| {
+        let (range, docs) = CustomerRange::of(seg, customer)?;
+        let df = |i| found(si, i).map_or(0, |(tid, meta)| range.df(tid, meta));
+        Some((docs, (0..stems.len()).map(df).collect::<Vec<_>>()))
+    };
+    let counts: Vec<_> = if segments.len() * stems.len() >= 32 {
+        segments.par_iter().enumerate().with_min_len(4).map(count).collect()
+    } else {
+        segments.iter().enumerate().map(count).collect()
+    };
+    for (docs, here) in counts.into_iter().flatten() {
+        all += docs;
+        dfs.iter_mut().zip(here).for_each(|(df, n)| *df += n);
+    }
+    dfs.iter().map(|&df| idf(all, df.max(1))).collect()
+}
+
 pub fn execute_search_multi(
     segments: &[Arc<MmapSegment>],
     tombstones: &[SegmentTombstones],
@@ -360,6 +415,8 @@ pub fn execute_search_multi_unclamped(
     execute_corrected(segments, tombstones, l0, schema, req, keys, true)
 }
 
+static NOTHING_IN_MEMORY: LazyLock<L0Memtable> = LazyLock::new(|| L0Memtable::empty([1.0; 3]));
+
 /// `l0_excluded` names the documents in memory that the search leaves out, in place of those with
 /// the excluded words of `req`.
 #[expect(clippy::too_many_arguments, reason = "the index, the request and how to answer it")]
@@ -373,6 +430,8 @@ fn execute_search_multi_inner(
     keys: bool,
     unclamped: bool,
 ) -> SearchResponse {
+    // Memory that is empty now stays empty for this search, also when something is written meanwhile.
+    let l0 = if l0.is_empty() { &*NOTHING_IN_MEMORY } else { l0 };
     let recorder = req.profile.then(Recorder::new);
     if segments.is_empty() {
         let profile = recorder.map(|r| Box::new(r.finish(l0.len())));
@@ -471,11 +530,17 @@ fn execute_search_multi_inner(
                     groups.push(g);
                 }
             }
-            let (global_idfs, cached_seg_metas, total_df) = if single_clean {
+            let single_clean = single_clean && req.filter.one_customer().is_none();
+            let (mut global_idfs, cached_seg_metas, total_df) = if single_clean {
                 (Vec::new(), Vec::new(), 0u64)
             } else {
                 lookup_terms_across_segments(segments, l0, total_corpus_docs, &flat_stems)
             };
+            if let Some(customer) = req.filter.one_customer() {
+                global_idfs = customer_idfs(segments, l0, customer, &flat_stems, |s, i| {
+                    cached_seg_metas[s][i]
+                });
+            }
 
             let use_general = req.field_weights.is_some()
                 || custom_sort
@@ -665,11 +730,15 @@ fn execute_search_multi_inner(
 
         QueryKind::Phrase { terms, slop, field_mask, highlight_body } => {
             let stems: Vec<String> = terms.iter().map(|t| analyzer.stem_owned(t)).collect();
+            let single_clean = single_clean && req.filter.one_customer().is_none();
             let (global_idfs, cached_seg_metas) = if single_clean || stems.is_empty() {
                 (None, Vec::new())
             } else {
-                let (idfs, per_seg, _) =
+                let (mut idfs, per_seg, _) =
                     lookup_terms_across_segments(segments, l0, total_corpus_docs, &stems);
+                if let Some(customer) = req.filter.one_customer() {
+                    idfs = customer_idfs(segments, l0, customer, &stems, |s, i| per_seg[s][i]);
+                }
                 (Some(idfs), per_seg)
             };
 
@@ -1090,8 +1159,11 @@ fn execute_search_multi_inner(
         let explained: Vec<Searched> = if is_pattern {
             pattern_stems
         } else if req.explain && !highlight_stems.is_empty() {
-            let (idfs, _, _) =
+            let (mut idfs, found, _) =
                 lookup_terms_across_segments(segments, l0, total_corpus_docs, &highlight_stems);
+            if let Some(customer) = req.filter.one_customer() {
+                idfs = customer_idfs(segments, l0, customer, &highlight_stems, |s, i| found[s][i]);
+            }
             let stems = highlight_stems.iter().cloned().zip(idfs);
             stems.map(|(stem, idf)| Searched { stem, idf, patterns: 0 }).collect()
         } else {
@@ -1446,7 +1518,15 @@ fn execute_single_term_fast(
     let (hits, total_hits) = if let Some((tid, meta)) =
         analyzer.with_stem_lower(&lower, |stem| seg.dict.lookup_term(stem))
     {
-        let sm = ScoredMeta::local(tid, meta, seg.meta.doc_count);
+        let sm = match req.filter.one_customer() {
+            // Only this segment is searched here, so only it is counted.
+            Some(customer) => {
+                let (df, docs) = CustomerRange::of(seg, customer)
+                    .map_or((0, 0), |(range, docs)| (range.df(tid, meta), docs));
+                ScoredMeta::with_global_idf(tid, meta, idf(docs, df.max(1)))
+            }
+            None => ScoredMeta::local(tid, meta, seg.meta.doc_count),
+        };
         let (scored, total) = search_l1_metas_scored(
             seg,
             bp,
@@ -1531,8 +1611,9 @@ fn execute_expanded_multi(
 
     let n = total_corpus_docs.max(1);
     let keep = stems_out.is_some();
-    let mut expanded = (!single_clean || keep)
-        .then(|| expand_everywhere(segments, l0, &[pattern], field_mask, n, keep));
+    let mut expanded = (!single_clean || keep || filter.one_customer().is_some()).then(|| {
+        expand_everywhere(segments, l0, &[pattern], field_mask, n, filter.one_customer(), keep)
+    });
     if let (Some(out), Some(e)) = (stems_out, &mut expanded) {
         *out = std::mem::take(&mut e.stems);
     }
@@ -1668,8 +1749,9 @@ fn execute_infix_and_multi(
     let patterns: Vec<Pattern<'_>> =
         needles.iter().map(|part| Pattern::Parts(std::slice::from_ref(part))).collect();
     let keep = stems_out.is_some();
-    let mut expanded = (!single_clean || keep)
-        .then(|| expand_everywhere(segments, l0, &patterns, field_mask, n, keep));
+    let mut expanded = (!single_clean || keep || filter.one_customer().is_some()).then(|| {
+        expand_everywhere(segments, l0, &patterns, field_mask, n, filter.one_customer(), keep)
+    });
     if let (Some(out), Some(e)) = (stems_out, &mut expanded) {
         *out = std::mem::take(&mut e.stems);
     }

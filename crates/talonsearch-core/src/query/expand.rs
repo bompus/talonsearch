@@ -1,4 +1,5 @@
 use super::cursor::ScoredMeta;
+use super::CustomerRange;
 use super::PARALLEL_SEG_THRESHOLD;
 use crate::analyzer::{damerau_levenshtein_bounded, Analyzer};
 use crate::codec::idf;
@@ -13,6 +14,8 @@ use std::sync::Arc;
 /// Below this many words, a step over the lists of all segments takes less time than waking
 /// other threads for it.
 const PARALLEL_WORDS: usize = 2048;
+/// The same for counting the documents of one customer, which reads the list of each word.
+const PARALLEL_COUNTS: usize = 64;
 
 /// What a word must look like to match. All text is in lowercase.
 #[derive(Clone, Copy)]
@@ -166,7 +169,8 @@ pub(super) fn expand_everywhere(
     l0: &L0Memtable,
     patterns: &[Pattern<'_>],
     field_mask: FieldMask,
-    total_docs: u32,
+    mut total_docs: u32,
+    customer: Option<u32>,
     keep_stems: bool,
 ) -> Expanded {
     let mut matches = Vec::with_capacity(patterns.len());
@@ -278,6 +282,23 @@ pub(super) fn expand_everywhere(
         }
         // Also in the order of a dictionary, so that sums round the same way.
         from_memory.sort_unstable_by_key(|&number| stems.texts[number]);
+    }
+    if let Some(customer) = customer {
+        (total_docs, stems.dfs) = l0.customer_counts(customer, &stems.texts);
+        let words: usize = in_segments.iter().map(Vec::len).sum();
+        let counts = for_each_segment(segments, many && words > PARALLEL_COUNTS, |i, seg| {
+            let (range, docs) = CustomerRange::of(seg, customer)?;
+            let df = |&(_, tid): &(u32, u32)| range.df(tid, seg.dict.term_meta(tid));
+            Some((docs, in_segments[i].iter().map(df).collect::<Vec<_>>()))
+        });
+        for (here, found) in in_segments.iter().zip(counts) {
+            let Some((docs, dfs)) = found else { continue };
+            total_docs += docs;
+            for (&(number, _), df) in here.iter().zip(dfs) {
+                stems.dfs[number as usize] += df;
+            }
+        }
+        total_docs = total_docs.max(1);
     }
     let idfs: Vec<f32> =
         stems.dfs.iter().map(|&df| idf(total_docs, df.min(total_docs).max(1))).collect();

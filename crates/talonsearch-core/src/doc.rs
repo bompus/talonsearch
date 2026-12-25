@@ -194,6 +194,14 @@ pub struct FilterSpec {
 }
 
 impl FilterSpec {
+    /// The customer, when the filter allows only one.
+    pub(crate) fn one_customer(&self) -> Option<u32> {
+        self.tenant_id.or_else(|| {
+            let (first, others) = self.tenant_ids.as_deref()?.split_first()?;
+            others.iter().all(|t| t == first).then_some(*first)
+        })
+    }
+
     #[inline]
     pub fn is_empty(&self) -> bool {
         self.tenant_id.is_none()
