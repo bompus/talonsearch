@@ -3,7 +3,7 @@ import { spawn, type ChildProcess } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { createTalonHandler } from "../src/handler.ts";
+import { createTalonHandler, type TalonHandlerBackend } from "../src/handler.ts";
 import { TalonHttpClient } from "../src/http.ts";
 import { TalonNativeIndex as BunNativeIndex } from "../src/native-bun.ts";
 import { TalonNativeIndex } from "../src/native.ts";
@@ -230,7 +230,19 @@ for (const [name, { schema, tenant }] of Object.entries(INDEXES)) {
   });
 
   test(`${name}: a search route refuses a caller's tenant without a value`, async () => {
-    const backends = { native: native[name]![0]!, http: { client, index: name } };
+    const index = native[name]![0]!;
+    const wrapped: TalonHandlerBackend & { index: unknown } = {
+      index,
+      search: (q, opts) => index.search(q, opts),
+      searchStructured: (request) => index.searchStructured(request),
+      complete: (q, opts) => index.complete(q, opts),
+    };
+    const backends = {
+      native: index,
+      wrapped,
+      http: { client, index: name },
+      bound: client.index(name),
+    };
     for (const [label, backend] of Object.entries(backends)) {
       const route = createTalonHandler(backend, { filterFields: [tenant] });
       const get = (qs: string) => async () =>
@@ -250,6 +262,8 @@ for (const [name, { schema, tenant }] of Object.entries(INDEXES)) {
           await refusal(post({ query: QUERY, filter })),
         );
         expect(await refusal(get(`&${k}=7&${k}=8`))).toContain("is repeated");
+        const wrong = await route(new Request(`http://x/?q=note&${k}=abc`));
+        expect([label, wrong.status]).toEqual([label, 400]);
         expect([label, await get(`&${k}=7`)()]).toMatchObject([label, { total_hits: 1 }]);
       }
       said.push(await refusal(post({ q: "note", filter: { tenant_ids: null } })));

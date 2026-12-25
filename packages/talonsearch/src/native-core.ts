@@ -28,6 +28,7 @@ import type {
 
 interface FfiResponse {
   ok: boolean;
+  code?: string;
   search?: unknown;
   completions?: string[];
   doc?: unknown;
@@ -239,7 +240,8 @@ export class TalonNativeIndexBase<D extends object = DocInput, Id extends DocId 
     }
     const parsed = JSON.parse(raw) as FfiResponse;
     if (!parsed.ok) {
-      throw new Error(parsed.error ?? "talonsearch native error");
+      const { code, error } = parsed;
+      throw Object.assign(new Error(error ?? "talonsearch native error"), { code });
     }
     return parsed;
   }

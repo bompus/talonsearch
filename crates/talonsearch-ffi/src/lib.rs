@@ -456,7 +456,7 @@ pub(crate) fn exec_json_str(engine: &TalonEngine, raw: &str) -> String {
     );
     let resp = match cmd {
         Ok(cmd) => execute_ffi_command(engine, cmd),
-        Err(e) => FfiResponse::err(e),
+        Err(e) => FfiResponse::err_code("invalid_request", e),
     };
     serde_json::to_string(&resp).unwrap_or_else(|_| "{\"ok\":false}".to_owned())
 }

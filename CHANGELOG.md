@@ -70,6 +70,8 @@ All notable changes to TalonSearch are documented in this file.
 
 ### Fixed
 
+- `createTalonHandler` takes what `client.index(name)` returns. It asked the server for an index called `undefined`.
+- A search route over an index in the same process answers a wrong filter value from a caller with 400, as one with a server does, and no longer with 500 and an entry in the log.
 - **After an `ALTER TABLE` on MySQL or MariaDB, another column's text could be indexed without an error,** when a column was dropped and another added. `serve` now reads the tables again when a change no longer fits the columns it knows, where it stopped if only their number had changed; `talonsearch-mysql-cdc` stops. Not every such change can be noticed: the guide says what to do when you replace, rename or move an indexed column.
 - **TypeScript checks the ID in the field that `fields.id` names,** in process. It checked a field called `id`, so a number above `Number.MAX_SAFE_INTEGER` in another ID field was stored rounded and could replace another document. `TalonHttpClient` does not know the schema, so the server makes this check for it; an older server still checks nothing. For larger IDs, use an index with `id_type: "string"`. Other clients keep all 64 bits.
 - A stored field called `id` that is not the ID can be null. The TypeScript clients refused the document.

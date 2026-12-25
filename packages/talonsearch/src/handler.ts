@@ -113,7 +113,8 @@ interface ResolvedBackend {
 }
 
 function resolveBackend(backend: TalonHandlerBackend): ResolvedBackend {
-  if ("client" in backend) {
+  // One that searches by itself, such as `client.index(name)`, can have a client or an index too.
+  if (!("search" in backend)) {
     return {
       search: (q, opts) => backend.client.search(backend.index, q, opts),
       searchStructured: (req) => backend.client.searchStructured(backend.index, req),
@@ -675,7 +676,8 @@ export function createTalonHandler(
       // here an error of its client, such as the `TypeError` of `fetch`, means that it did not answer.
       if (!("client" in backend) && err instanceof Error) {
         const isWrongValue = err instanceof TypeError || err instanceof RangeError;
-        if (isWrongValue || /invalid|unknown field|missing field/i.test(err.message)) {
+        const isRefused = "code" in err && String(err.code).startsWith("invalid_");
+        if (isWrongValue || isRefused || /invalid|unknown field|missing field/i.test(err.message)) {
           const code = isWrongValue ? "bad_request" : "invalid_query";
           return jsonResponse(400, { ok: false, code, error: err.message }, corsOrigin);
         }
