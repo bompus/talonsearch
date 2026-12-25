@@ -1431,3 +1431,42 @@ fn a_sync_deletes_only_in_its_scope() {
         }
     }
 }
+
+/// Opening an index reads its log on several cores. What was written, replaced and deleted must
+/// still take effect in the order it was written.
+#[test]
+fn the_log_is_read_in_the_order_it_was_written() {
+    let mut rng = Rng(23);
+    let dir = TempDir::new("log_order");
+    let eng = TalonEngine::create_empty(&dir.0, IndexSchema::default()).unwrap();
+    let mut left: BTreeMap<u64, DocInput> = BTreeMap::new();
+    // 5,000 changes of 700 documents, so that most are changed several times within one part.
+    for doc in corpus(&mut rng, 5_000, 40) {
+        let id = 1 + doc.id * 7_919 % 700;
+        if rng.below(4) == 0 {
+            eng.delete_batch_live(&[id]).unwrap();
+            left.remove(&id);
+        } else {
+            let doc = DocInput { id, ..doc };
+            eng.upsert_batch_live(vec![doc.clone()]).unwrap();
+            left.insert(id, doc);
+        }
+    }
+    let answers = |eng: &TalonEngine| -> Vec<Vec<(u64, u32)>> {
+        let of = |q: &str| {
+            let found = eng.search(&parse_query(q, 1_000)).hits;
+            found.iter().map(|h| (h.id, h.score.to_bits())).collect()
+        };
+        ["queue", "leaving nurses", "\"run queue\"", "polic*"].map(of).to_vec()
+    };
+    let before = answers(&eng);
+    assert!(before.iter().any(|hits| hits.len() > 50));
+    drop(eng);
+
+    let eng = TalonEngine::open(&dir.0).unwrap();
+    assert_eq!(eng.l0_len(), left.len());
+    for id in 1..=700 {
+        assert_eq!(eng.get_doc(id).map(|d| d.body), left.get(&id).map(|d| d.body.clone()), "{id}");
+    }
+    assert_eq!(answers(&eng), before);
+}

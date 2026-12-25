@@ -319,27 +319,60 @@ impl L0Memtable {
         schema: &IndexSchema,
         ids: &mut Vec<u64>,
     ) -> usize {
+        let avgdl = self.avgdl();
+        let prepare = |&(tag, payload): &(u8, &[u8])| match tag {
+            WAL_TAG_DELETE => {
+                payload.try_into().map_or(Change::None, |id| Change::Delete(u64::from_le_bytes(id)))
+            }
+            _ => decode_wal_doc(tag, payload)
+                .map_or(Change::None, |doc| Change::Upsert(prepare_l0_doc(doc, schema, avgdl))),
+        };
         let mut c = 0usize;
-        while let Some((tag, payload)) = first_frame(&raw[c..]) {
-            c += 9 + payload.len();
-            match tag {
-                WAL_TAG_UPSERT | WAL_TAG_UPSERT_EXT => {
-                    if let Some(doc) = decode_wal_doc(tag, payload) {
-                        ids.push(doc.id);
-                        self.apply_upsert_in_mem(doc, schema);
-                    }
+        let mut frames = Vec::with_capacity(FRAMES_AT_ONCE);
+        loop {
+            frames.clear();
+            while frames.len() < FRAMES_AT_ONCE {
+                let Some((tag, payload)) = first_frame(&raw[c..]) else { break };
+                c += 9 + payload.len();
+                if !matches!(tag, WAL_TAG_UPSERT | WAL_TAG_UPSERT_EXT | WAL_TAG_DELETE) {
+                    break;
                 }
-                WAL_TAG_DELETE => {
-                    if payload.len() == 8 {
-                        let id = u64::from_le_bytes(payload.try_into().unwrap());
-                        ids.push(id);
-                        self.apply_delete_in_mem(id);
-                    }
-                }
-                _ => break,
+                frames.push((tag, payload));
+            }
+            let is_last = frames.len() < FRAMES_AT_ONCE;
+            let changes: Vec<Change> = if frames.len() >= 64 {
+                frames.par_iter().map(prepare).collect()
+            } else {
+                frames.iter().map(prepare).collect()
+            };
+            self.apply_changes(changes, ids);
+            if is_last {
+                return c;
             }
         }
-        c
+    }
+
+    /// In this order, under one lock.
+    fn apply_changes(&self, changes: Vec<Change>, ids: &mut Vec<u64>) {
+        let mut guard = self.inner.write();
+        let (mut added, mut removed) = (0, 0);
+        for change in changes {
+            match change {
+                Change::Upsert(doc) => {
+                    ids.push(doc.doc.id);
+                    added += usize::from(apply_prepared_locked(&mut guard, doc));
+                }
+                Change::Delete(id) => {
+                    ids.push(id);
+                    if let Some(slot) = guard.id_to_local.remove(&id) {
+                        removed += usize::from(guard.retire(slot));
+                    }
+                }
+                Change::None => {}
+            }
+        }
+        self.count.fetch_add(added, Ordering::Release);
+        self.count.fetch_sub(removed, Ordering::Release);
     }
 
     pub(crate) fn avgdl(&self) -> [f32; 3] {
@@ -521,23 +554,6 @@ impl L0Memtable {
             self.count.fetch_sub(removed, Ordering::Release);
         }
         Ok(new_offset)
-    }
-
-    fn apply_delete_in_mem(&self, doc_id: u64) {
-        let mut guard = self.inner.write();
-        if let Some(prev_idx) = guard.id_to_local.remove(&doc_id) {
-            if guard.retire(prev_idx) {
-                self.count.fetch_sub(1, Ordering::Release);
-            }
-        }
-    }
-
-    fn apply_upsert_in_mem(&self, doc: DocInput, schema: &IndexSchema) {
-        let prepared = prepare_l0_doc(doc, schema, self.avgdl());
-        let mut guard = self.inner.write();
-        if apply_prepared_locked(&mut guard, prepared) {
-            self.count.fetch_add(1, Ordering::Release);
-        }
     }
 
     pub fn get_doc(&self, doc_id: u64) -> Option<DocInput> {
@@ -1059,6 +1075,17 @@ struct PreparedL0Doc {
     /// Each different stem, with its packed count and its positions.
     postings: Vec<(Range<usize>, u32, Vec<u32>)>,
 }
+
+/// What a frame of the WAL does.
+enum Change {
+    Upsert(PreparedL0Doc),
+    Delete(u64),
+    /// A document that cannot be read.
+    None,
+}
+
+/// Frames that are prepared on several cores before they are applied.
+const FRAMES_AT_ONCE: usize = 1024;
 
 struct PreparedWord {
     word: Range<usize>,
