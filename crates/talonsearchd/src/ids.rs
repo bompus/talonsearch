@@ -18,7 +18,9 @@ const PIECE: usize = 64 * 1024;
 const MOST_AT_ONCE: usize = 64;
 /// A client that reads so slowly keeps those for nothing.
 const TIME_TO_READ: Duration = Duration::from_secs(300);
-pub(crate) const PACKED_TYPE: &str = "Content-Type: application/octet-stream";
+/// With what a cache must know: one address has both forms.
+const PACKED_TYPE: &str = "Content-Type: application/octet-stream\r\nVary: Accept";
+const JSON_TYPE: &str = "Content-Type: application/json\r\nVary: Accept";
 
 /// An answer over `PIECE`, of which the first piece is made and others follow.
 pub(crate) struct Answer {
@@ -155,7 +157,7 @@ pub(crate) fn dispatch(
             _place: place,
         });
     }
-    ("200 OK", is_packed.then_some(PACKED_TYPE))
+    ("200 OK", Some(if is_packed { PACKED_TYPE } else { JSON_TYPE }))
 }
 
 impl Answer {
@@ -180,7 +182,7 @@ impl Answer {
         if self.is_packed {
             write!(head, "{PACKED_TYPE}\r\nContent-Length: {}\r\n", self.length)?;
         } else {
-            head.extend(b"Content-Type: application/json\r\n");
+            write!(head, "{JSON_TYPE}\r\n")?;
             if in_chunks {
                 head.extend(b"Transfer-Encoding: chunked\r\n");
             }
@@ -413,6 +415,7 @@ mod tests {
             assert!(head.contains("200 OK") && body.len() == PIECE, "{} {head}", body.len());
             let (head, body) = numbers.get(&format!("q=*&limit={}", most + 1), packed);
             assert!(head.contains(over), "{head}");
+            assert!(places > 0 || head.contains("\r\nVary: Accept\r\n"), "{head}");
             assert!(places > 0 || body.len() == PIECE + 8, "{} {head}", body.len());
             let (head, body) = texts.get("q=*", "");
             assert!(head.contains(over), "{head}");
@@ -439,6 +442,7 @@ mod tests {
         ] {
             let (head, _) = server.get("q=*", accept);
             assert_eq!(head.contains(PACKED_TYPE), is_packed, "{accept}{head}");
+            assert!(head.contains("\r\nVary: Accept\r\n"), "{head}");
         }
     }
 
