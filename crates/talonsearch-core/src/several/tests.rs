@@ -432,6 +432,127 @@ fn several_indexes_answer_as_one_with_their_segments() {
     assert!(found > 900, "only {found} of 1800 searches find anything");
 }
 
+fn first_word(all: &SeveralIndexes<'_>, limit: usize) -> Vec<String> {
+    all.complete(&CompleteRequest { limit, ..CompleteRequest::new("pr") }).completions
+}
+
+#[test]
+fn completes_to_a_word_that_is_common_everywhere_but_first_nowhere() {
+    let dir = TempDir::new("everywhere");
+    let schema = IndexSchema { stemmer: StemmerMode::None, ..IndexSchema::default() };
+    let [a, b, one] = ["a", "b", "one"].map(|n| dir.create(n, &schema));
+    for (part, words) in [(&a, ["prawn", "press"]), (&b, ["proof", "prune"])] {
+        let first = if words[0] == "prawn" { 1 } else { 101 };
+        let docs: Vec<_> = (0..5)
+            .map(|i| DocInput {
+                id: first + i,
+                title: [words[0], words[1], if i < 4 { "printer" } else { "" }].join(" "),
+                ..DocInput::default()
+            })
+            .collect();
+        part.ingest_segment_from_docs(&docs, 1).unwrap();
+        one.ingest_segment_from_docs(&docs, 1).unwrap();
+    }
+    for engines in [vec![("a", &a), ("b", &b)], vec![("b", &b), ("a", &a)], vec![("one", &one)]] {
+        assert_eq!(first_word(&SeveralIndexes::new(engines).unwrap(), 1), ["printer"]);
+    }
+}
+
+/// Every segment and index has words of its own that are common only there. The words that are found
+/// must be in as many documents as the most common ones of a full count.
+#[test]
+fn completes_to_the_most_common_words_of_a_full_count() {
+    let schema = IndexSchema { stemmer: StemmerMode::None, ..IndexSchema::default() };
+    let mut hidden = 0;
+    for seed in 0..12 {
+        let mut rng = Rng(900 + seed);
+        let dir = TempDir::new(&format!("full_{seed}"));
+        let count = 2 + seed as usize % 4;
+        let engines: Vec<_> = NAMES[..count].iter().map(|n| dir.create(n, &schema)).collect();
+        let one = dir.create("one", &schema);
+        let (mut docs, words) = (Vec::new(), 30 + rng.below(200));
+        for part in 0..count * 3 {
+            let favorite = rng.below(words);
+            let title = |rng: &mut Rng| {
+                let word = |_| match rng.below(3) {
+                    0 => rng.below(words),
+                    1 => (favorite + rng.below(6)) % words,
+                    // These are in every part, and seldom among its first.
+                    _ => rng.below(words / 4),
+                };
+                let text = (0..4).map(word).map(|w| {
+                    format!(
+                        "pr{}",
+                        char::from(b'a' + (w % 26) as u8).to_string().repeat(1 + w / 26)
+                    )
+                });
+                text.collect::<Vec<_>>().join(" ")
+            };
+            let new: Vec<_> = (0..20 + rng.below(60) as u64)
+                .map(|i| DocInput {
+                    id: part as u64 * 1000 + i,
+                    tenant_id: rng.below(3) as u32,
+                    title: title(&mut rng),
+                    ..DocInput::default()
+                })
+                .collect();
+            let engine = &engines[part % count];
+            if part >= count * 2 {
+                engine.upsert_batch_live(new.clone()).unwrap();
+                one.upsert_batch_live(new.clone()).unwrap();
+            } else {
+                engine.ingest_segment_from_docs(&new, 1).unwrap();
+                one.ingest_segment_from_docs(&new, 1).unwrap();
+            }
+            docs.push(new);
+        }
+        let mut named: Vec<_> = NAMES.into_iter().zip(&engines).collect();
+        for turn in 0..3 {
+            named.rotate_left(turn);
+            let several = SeveralIndexes::new(named.clone()).unwrap();
+            for tenant_id in [None, Some(1)] {
+                let filter = FilterSpec { tenant_id, ..FilterSpec::default() };
+                let with = |docs: &[DocInput], word: &str| {
+                    let docs = docs.iter().filter(|d| filter.matches_doc(d));
+                    docs.filter(|d| d.title.split(' ').any(|w| w == word)).count()
+                };
+                let mut all: Vec<&str> =
+                    docs.iter().flatten().flat_map(|d| d.title.split(' ')).collect();
+                all.sort_unstable();
+                all.dedup();
+                let total = |word: &str| docs.iter().map(|part| with(part, word)).sum::<usize>();
+                let mut most: Vec<(usize, &str)> = all.iter().map(|w| (total(w), *w)).collect();
+                most.sort_unstable_by(|a, b| b.cmp(a));
+                // Whether the first word is among the first two of no part.
+                let is_first = |part: &Vec<DocInput>| {
+                    let here = with(part, most[0].1);
+                    all.iter().filter(|w| with(part, w) > here).count() < 2
+                };
+                hidden += usize::from(!docs.iter().any(is_first));
+                for limit in [1, 2, 5, 20] {
+                    let req = CompleteRequest {
+                        limit,
+                        filter: filter.clone(),
+                        ..CompleteRequest::new("pr")
+                    };
+                    let want: Vec<usize> =
+                        most.iter().take(limit).map(|m| m.0).filter(|n| *n > 0).collect();
+                    for (place, found) in
+                        [("one", one.complete(&req)), ("several", several.complete(&req))]
+                    {
+                        let got: Vec<usize> = found.completions.iter().map(|w| total(w)).collect();
+                        assert_eq!(
+                            got, want,
+                            "seed {seed}, {place}, {limit}, {tenant_id:?}: {found:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+    assert!(hidden > 0, "no search had its word hidden");
+}
+
 #[test]
 fn an_id_in_two_indexes_is_two_documents() {
     let dir = TempDir::new("ids");

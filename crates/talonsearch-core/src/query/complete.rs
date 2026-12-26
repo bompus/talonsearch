@@ -17,12 +17,20 @@ use bitpacking::{BitPacker, BitPacker4x};
 use rayon::prelude::*;
 use roaring::RoaringBitmap;
 use rustc_hash::FxHashMap;
+use std::cmp::Reverse;
+use std::collections::BinaryHeap;
 use std::sync::Arc;
 
 /// Words of one segment that are looked at. The dictionary holds them in pieces of 1,024.
 const MAX_WORDS: u32 = 65_536;
 /// Documents of a word that are looked at to count it. More are estimated from these.
 const STEPS: usize = 256;
+/// Most words that one segment names, and most times that a word another segment has named is counted.
+/// Codes that are each in one document would otherwise all be compared.
+const MOST_NAMED: usize = 512;
+const MOST_COUNTS: usize = 4_096;
+/// Below this many counts, waking other threads takes longer.
+const PARALLEL_COUNTS: usize = 128;
 /// Documents that one word is read from, at most.
 const PLACES: usize = 4;
 /// Bytes of a word that is completed. Work grows with the square of this, as a stem can end anywhere in it.
@@ -82,46 +90,141 @@ fn count(seg: &MmapSegment, allowed: &RoaringBitmap, word: TermMeta) -> (f64, Ve
     ((share * allowed.len() as f64).min(f64::from(word.df)), places)
 }
 
-/// The best words of a segment whose stem starts with one of `starts`, or is one of `short`.
-fn in_segment(
+/// The words of one segment that could complete the search, those that most documents have first.
+struct Words<'a> {
     at: (usize, usize),
-    seg: &MmapSegment,
-    allowed: &RoaringBitmap,
-    starts: &[String],
-    short: &[String],
-    want: usize,
-) -> Vec<Found> {
-    if allowed.is_empty() {
-        return Vec::new();
-    }
-    let short = short.iter().filter_map(|stem| seg.dict.lookup_term(stem));
-    let mut words: Vec<(u32, u32)> = short.map(|(tid, m)| (m.df, tid)).collect();
-    for start in starts {
-        let first = seg.dict.lower_bound(start.as_bytes());
-        let end = seg.dict.lower_bound(&[start.as_bytes(), &[0xff]].concat());
-        let end = end.min(first.saturating_add(MAX_WORDS));
-        words.extend((first..end).map(|tid| (seg.dict.term_meta(tid).df, tid)));
-    }
-    words.sort_unstable_by(|a, b| b.cmp(a));
-    let mut best: Vec<(f64, u32, Vec<u32>)> = Vec::with_capacity(want + 1);
-    for (docs, tid) in words {
-        let least = best.get(want - 1).map_or(0.0, |b| b.0);
-        // Neither this word nor any after it is in more documents.
-        if f64::from(docs) <= least {
-            break;
+    seg: &'a MmapSegment,
+    allowed: RoaringBitmap,
+    /// In how many documents each is, deleted ones and those that the filter leaves out included, and
+    /// its term ID. The first `next` are counted.
+    all: Vec<(u32, u32)>,
+    next: usize,
+    /// The first `named` have been told, the most common first.
+    counted: Vec<(f64, u32, Vec<u32>)>,
+    named: usize,
+}
+
+impl<'a> Words<'a> {
+    /// Those whose stem starts with one of `starts`, or is one of `short`.
+    fn new(
+        at: (usize, usize),
+        seg: &'a MmapSegment,
+        allowed: RoaringBitmap,
+        starts: &[String],
+        short: &[String],
+    ) -> Self {
+        let mut all = Vec::new();
+        if !allowed.is_empty() {
+            let short = short.iter().filter_map(|stem| seg.dict.lookup_term(stem));
+            all.extend(short.map(|(tid, m)| (m.df, tid)));
+            for start in starts {
+                let first = seg.dict.lower_bound(start.as_bytes());
+                let end = seg.dict.lower_bound(&[start.as_bytes(), &[0xff]].concat());
+                let end = end.min(first.saturating_add(MAX_WORDS));
+                all.extend((first..end).map(|tid| (seg.dict.term_meta(tid).df, tid)));
+            }
+            all.sort_unstable_by(|a, b| b.cmp(a));
         }
-        let (n, places) = count(seg, allowed, seg.dict.term_meta(tid));
-        if n > least {
-            best.insert(best.partition_point(|b| b.0 >= n), (n, tid, places));
-            best.truncate(want);
-        }
+        Self { at, seg, allowed, all, next: 0, counted: Vec::new(), named: 0 }
     }
-    let mut cache = TermStringCache::default();
-    let found = best.into_iter().map(|(n, tid, places)| {
-        let places = places.into_iter().map(|doc| (at.0, at.1, doc)).collect();
-        (seg.dict.get_term_cached(tid, &mut cache).to_owned(), n, places)
-    });
-    found.collect()
+
+    /// Tells more words, until the `want` most common are known.
+    fn name(&mut self, want: usize) -> Vec<Found> {
+        // How many documents each of the `want` most common has, the least on top.
+        let mut best: BinaryHeap<Reverse<OrderedCount>> = BinaryHeap::with_capacity(want + 1);
+        let mut add = |n: f64| {
+            best.push(Reverse(OrderedCount(n)));
+            if best.len() > want {
+                best.pop();
+            }
+            if best.len() < want {
+                0.0
+            } else {
+                best.peek().map_or(0.0, |n| n.0 .0)
+            }
+        };
+        let mut least = self.counted.iter().fold(0.0, |_, w| add(w.0));
+        while let Some(&(docs, tid)) = self.all.get(self.next) {
+            // Neither this word nor any after it is in more documents.
+            if f64::from(docs) <= least {
+                break;
+            }
+            self.next += 1;
+            let (n, places) = count(self.seg, &self.allowed, self.seg.dict.term_meta(tid));
+            if n > 0.0 {
+                least = add(n);
+                self.counted.push((n, tid, places));
+            }
+        }
+        // No word that was counted now is in more documents than one named before.
+        let rest = &mut self.counted[self.named..];
+        let more = rest.len().min(want.saturating_sub(self.named));
+        if more < rest.len() {
+            rest.select_nth_unstable_by(more, |a, b| b.0.total_cmp(&a.0));
+        }
+        rest[..more].sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
+        let new = self.named..self.named + more;
+        self.named = new.end;
+        let mut cache = TermStringCache::default();
+        let named = self.counted[new].iter().map(|(n, tid, places)| {
+            (self.seg.dict.get_term_cached(*tid, &mut cache).to_owned(), *n, self.places(places))
+        });
+        named.collect()
+    }
+
+    fn places(&self, docs: &[u32]) -> Vec<Place> {
+        docs.iter().map(|&doc| (self.at.0, self.at.1, doc)).collect()
+    }
+
+    /// No word that was not named is in more documents than this.
+    fn most_unnamed(&self) -> f64 {
+        let counted = self.counted[self.named..].iter().map(|w| w.0);
+        counted.fold(self.all.get(self.next).map_or(0.0, |w| f64::from(w.0)), f64::max)
+    }
+
+    /// Counts a word that was not named.
+    fn count(&self, stem: &str) -> (f64, Vec<Place>) {
+        self.seg.dict.lookup_term(stem).map_or_else(Default::default, |(_, word)| {
+            let (n, places) = count(self.seg, &self.allowed, word);
+            (n, self.places(&places))
+        })
+    }
+}
+
+/// A count of documents, which is never NaN.
+#[derive(PartialEq)]
+struct OrderedCount(f64);
+
+impl Eq for OrderedCount {}
+
+impl Ord for OrderedCount {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.0.total_cmp(&other.0)
+    }
+}
+
+impl PartialOrd for OrderedCount {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+/// What is known of a word over all segments and memory.
+#[derive(Default)]
+struct Known {
+    /// In about how many documents it is, of those in `segments` and memory.
+    docs: f64,
+    /// The segments that have counted it.
+    segments: Vec<usize>,
+    /// Each with its number in its segment, so that every segment and memory have their turn.
+    places: Vec<(usize, Place)>,
+}
+
+impl Known {
+    fn add(&mut self, docs: f64, places: Vec<Place>) {
+        self.docs += docs;
+        self.places.extend(places.into_iter().enumerate());
+    }
 }
 
 /// The same of the documents in memory, all of them.
@@ -167,8 +270,8 @@ fn read_forms(doc: &DocInput, typed: &str, analyzer: Analyzer, forms: &mut Forms
 }
 
 /// `q` with its last word completed, up to `limit` times.
-pub(crate) fn complete(
-    parts: &[Part<'_>],
+pub(crate) fn complete<'a>(
+    parts: &[Part<'a>],
     schema: &IndexSchema,
     q: &str,
     filter: &FilterSpec,
@@ -219,48 +322,113 @@ pub(crate) fn complete(
             segments.map(move |(s, (seg, deleted))| ((p, s), seg, deleted))
         })
         .collect();
-    let one = |&(at, seg, deleted): &((usize, usize), &Arc<MmapSegment>, &SegmentTombstones)| {
-        in_segment(at, seg, &allowed(seg, filter, deleted), &starts, &short, limit * 2)
-    };
-    let lists: Vec<Vec<Found>> = if segments.len() >= PARALLEL_SEG_THRESHOLD {
-        segments.par_iter().map(one).collect()
+    let mut want = limit * 2;
+    let start =
+        |&(at, seg, deleted): &((usize, usize), &'a Arc<MmapSegment>, &SegmentTombstones)| {
+            let mut words = Words::new(at, seg, allowed(seg, filter, deleted), &starts, &short);
+            let named = words.name(want);
+            (words, named)
+        };
+    let many = segments.len() >= PARALLEL_SEG_THRESHOLD;
+    let (mut segments, mut named): (Vec<Words<'_>>, Vec<Vec<Found>>) = if many {
+        segments.par_iter().map(start).unzip()
     } else {
-        segments.iter().map(one).collect()
+        segments.iter().map(start).unzip()
     };
-    // Each place with its number in its list, so that every segment and memory have their turn.
-    let mut all: FxHashMap<String, (f64, Vec<(usize, Place)>)> = FxHashMap::default();
-    let live = parts.iter().enumerate();
-    let live = live.flat_map(|(p, part)| in_memory(p, part.l0, filter, &starts, &short));
-    for (stem, n, places) in lists.into_iter().flatten().chain(live) {
-        let known = all.entry(stem).or_default();
-        known.0 += n;
-        known.1.extend(places.into_iter().enumerate());
+    let mut all: FxHashMap<String, Known> = FxHashMap::default();
+    for (p, part) in parts.iter().enumerate() {
+        for (stem, n, places) in in_memory(p, part.l0, filter, &starts, &short) {
+            all.entry(stem).or_default().add(n, places);
+        }
     }
-    let mut all: Vec<_> = all.into_iter().collect();
-    all.sort_unstable_by(|(a, (x, _)), (b, (y, _))| y.total_cmp(x).then_with(|| a.cmp(b)));
 
-    let (mut forms, mut out) = (Forms::default(), Vec::new());
-    for (stem, (_, places)) in &mut all {
-        places.sort_by_key(|(nth, _)| *nth);
-        for &(_, (index, segment, doc)) in places.iter().take(PLACES) {
-            if forms.contains_key(stem) {
+    // Each segment names its most common words, and counts those that the others have named. A word
+    // that nobody has named can still be more common than these over all, so more are named until none can.
+    let (mut forms, mut counts) = (Forms::default(), 0);
+    loop {
+        for (i, (stem, n, places)) in
+            named.into_iter().enumerate().flat_map(|(i, l)| l.into_iter().map(move |w| (i, w)))
+        {
+            let known = all.entry(stem).or_default();
+            if !known.segments.contains(&i) {
+                known.segments.push(i);
+                known.add(n, places);
+            }
+        }
+        let unnamed: Vec<f64> = segments.iter().map(Words::most_unnamed).collect();
+        let mut most_left = unnamed.iter().sum::<f64>();
+
+        // Only words that can still be among the first `want` are worth counting everywhere.
+        let mut docs: Vec<f64> = all.values().map(|k| k.docs).collect();
+        let enough = if docs.len() > want {
+            *docs.select_nth_unstable_by(want, |a, b| b.total_cmp(a)).1
+        } else {
+            0.0
+        };
+        let mut open: Vec<(&String, &mut Known, Vec<usize>)> = Vec::new();
+        for (stem, known) in &mut all {
+            let left: Vec<usize> = (0..segments.len())
+                .filter(|i| unnamed[*i] > 0.0 && !known.segments.contains(i))
+                .collect();
+            let most = known.docs + left.iter().map(|&i| unnamed[i]).sum::<f64>();
+            if most < enough {
+                most_left = most_left.max(most);
+            } else if !left.is_empty() {
+                open.push((stem, known, left));
+            }
+        }
+        let asked: usize = open.iter().map(|(_, _, left)| left.len()).sum();
+        counts += asked;
+        let ask = |(stem, known, left): &mut (&String, &mut Known, Vec<usize>)| {
+            for i in left.drain(..) {
+                let (n, places) = segments[i].count(stem);
+                known.segments.push(i);
+                known.add(n, places);
+            }
+        };
+        if asked >= PARALLEL_COUNTS {
+            open.par_iter_mut().for_each(ask);
+        } else {
+            open.iter_mut().for_each(ask);
+        }
+
+        let last = most_left == 0.0 || want >= MOST_NAMED || counts >= MOST_COUNTS;
+        let sure = all.iter().filter(|(_, k)| k.docs > 0.0 && (last || k.docs >= most_left));
+        let mut sure: Vec<_> = sure.collect();
+        sure.sort_unstable_by(|(a, x), (b, y)| y.docs.total_cmp(&x.docs).then_with(|| a.cmp(b)));
+        let mut out = Vec::new();
+        for (stem, known) in sure {
+            let mut places: Vec<_> = known.places.iter().collect();
+            places.sort_by_key(|(nth, _)| *nth);
+            for &&(_, (index, segment, doc)) in places.iter().take(PLACES) {
+                if forms.contains_key(stem) {
+                    break;
+                }
+                let doc = match parts[index].segments.get(segment) {
+                    Some(segment) => segment.get_doc_by_internal_id(doc),
+                    None => parts[index].l0.doc_at(doc),
+                };
+                if let Some(doc) = doc {
+                    read_forms(&doc, &typed, analyzer, &mut forms);
+                }
+            }
+            // The most common form, and of two equally common ones the shorter.
+            let known = forms.get(stem).into_iter().flatten();
+            let best = known.min_by_key(|(word, n)| (Reverse(**n), word.len(), *word));
+            out.extend(best.map(|(word, _)| format!("{before}{word}")));
+            if out.len() == limit {
                 break;
             }
-            let doc = match parts[index].segments.get(segment) {
-                Some(segment) => segment.get_doc_by_internal_id(doc),
-                None => parts[index].l0.doc_at(doc),
-            };
-            if let Some(doc) = doc {
-                read_forms(&doc, &typed, analyzer, &mut forms);
-            }
         }
-        // The most common form, and of two equally common ones the shorter.
-        let known = forms.get(stem).into_iter().flatten();
-        let best = known.min_by_key(|(word, n)| (std::cmp::Reverse(**n), word.len(), *word));
-        out.extend(best.map(|(word, _)| format!("{before}{word}")));
-        if out.len() == limit {
-            break;
+        if last || out.len() == limit {
+            return out;
         }
+        want *= 4;
+        let name = |words: &mut Words<'_>| words.name(want);
+        named = if many {
+            segments.par_iter_mut().map(name).collect()
+        } else {
+            segments.iter_mut().map(name).collect()
+        };
     }
-    out
 }
