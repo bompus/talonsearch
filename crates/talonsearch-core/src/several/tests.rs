@@ -625,6 +625,22 @@ fn an_id_in_two_indexes_is_two_documents() {
                 assert_eq!(hit.doc, engine.get_doc(hit.id));
             }
             assert!(found.hits[0].doc.as_ref().unwrap().title.starts_with(first));
+            for query in ["mug", "\"mug\"", "mu*", "*mug*", "mugg~1"] {
+                let mut req = crate::parser::parse_query(query, 10);
+                match &mut req.query {
+                    QueryKind::Terms { highlight, .. }
+                    | QueryKind::Phrase { highlight, .. }
+                    | QueryKind::Prefix { highlight, .. }
+                    | QueryKind::Infix { highlight, .. }
+                    | QueryKind::Fuzzy { highlight, .. } => *highlight = true,
+                    other => panic!("{other:?}"),
+                }
+                let hits = all.search(&req).hits;
+                let titles: Vec<_> = hits.iter().map(|h| h.highlighted_title.as_deref()).collect();
+                let second = if first == "red" { "blue" } else { "red" };
+                let want = [first, second].map(|color| format!("{color} <mark>mug</mark>"));
+                assert_eq!(titles, want.each_ref().map(|t| Some(t.as_str())), "{query}");
+            }
         }
     }
 }
