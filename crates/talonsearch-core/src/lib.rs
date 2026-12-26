@@ -20,6 +20,8 @@
 pub mod analyzer;
 mod block_zstd;
 pub mod codec;
+#[cfg(test)]
+mod column;
 pub mod dict;
 pub mod doc;
 mod fold;
