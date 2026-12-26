@@ -557,12 +557,19 @@ impl L0Memtable {
         ids: &mut Vec<u64>,
     ) -> usize {
         let avgdl = self.avgdl();
-        let prepare = |&(tag, payload): &(u8, &[u8])| match tag {
-            WAL_TAG_DELETE => {
-                payload.try_into().map_or(Change::None, |id| Change::Delete(u64::from_le_bytes(id)))
+        let prepare = |frames: &[(u8, &[u8])]| {
+            let bytes = frames.iter().map(|(_, payload)| payload.len()).sum();
+            let mut group = Group::new(schema, avgdl, bytes);
+            for &(tag, payload) in frames {
+                if tag != WAL_TAG_DELETE {
+                    if let Some(doc) = decode_wal_doc(tag, payload) {
+                        group.add(doc);
+                    }
+                } else if let Ok(id) = payload.try_into() {
+                    group.changes.push(Change::Delete(u64::from_le_bytes(id)));
+                }
             }
-            _ => decode_wal_doc(tag, payload)
-                .map_or(Change::None, |doc| Change::Upsert(prepare_l0_doc(doc, schema, avgdl))),
+            group.finish()
         };
         let mut c = 0usize;
         let mut frames = Vec::with_capacity(FRAMES_AT_ONCE);
@@ -577,12 +584,12 @@ impl L0Memtable {
                 frames.push((tag, payload));
             }
             let is_last = frames.len() < FRAMES_AT_ONCE;
-            let changes: Vec<Change> = if frames.len() >= 64 {
-                frames.par_iter().map(prepare).collect()
+            let groups = if frames.len() >= 64 {
+                frames.par_chunks(group_size(frames.len())).map(prepare).collect()
             } else {
-                frames.iter().map(prepare).collect()
+                vec![prepare(&frames)]
             };
-            self.apply_changes(changes, |id| ids.push(id));
+            self.apply_changes(groups, |id| ids.push(id));
             if is_last {
                 return c;
             }
@@ -590,30 +597,33 @@ impl L0Memtable {
     }
 
     /// In this order, with both tables locked, so that a search finds each document once.
-    fn apply_changes(&self, changes: impl IntoIterator<Item = Change>, mut on_id: impl FnMut(u64)) {
+    fn apply_changes(&self, groups: Vec<Prepared>, mut on_id: impl FnMut(u64)) {
         let noted = self.older.clone().or_else(|| self.before.upgrade());
         let mut older = noted.as_ref().map(|o| (o.left.write(), o.table.inner.read()));
         let mut fresh = self.fresh.inner.write();
-        let mut new = Vec::new();
-        for change in changes {
-            let id = match change {
-                Change::Upsert(doc) => {
-                    let id = doc.doc.id;
-                    new.push(add_doc(&mut fresh, doc));
-                    id
-                }
-                Change::Delete(id) => {
-                    if let Some(slot) = fresh.id_to_local.remove(&id) {
-                        fresh.retire(slot);
+        let mut new = Vec::with_capacity(groups.len());
+        for Prepared { changes, words } in groups {
+            let mut places = Vec::with_capacity(changes.len());
+            for change in changes {
+                let id = match change {
+                    Change::Upsert(doc, lengths) => {
+                        let id = doc.id;
+                        places.push(add_doc(&mut fresh, doc, lengths));
+                        id
                     }
-                    id
+                    Change::Delete(id) => {
+                        if let Some(slot) = fresh.id_to_local.remove(&id) {
+                            fresh.retire(slot);
+                        }
+                        id
+                    }
+                };
+                on_id(id);
+                if let Some((left, table)) = &mut older {
+                    left.add(table, id);
                 }
-                Change::None => continue,
-            };
-            on_id(id);
-            if let Some((left, table)) = &mut older {
-                left.add(table, id);
             }
+            new.push((places, words));
         }
         add_words(&mut fresh, &new);
         let count = fresh.id_to_local.len();
@@ -732,28 +742,29 @@ impl L0Memtable {
     /// Batches of `>= 64` documents tokenize and serialize in parallel while preserving input order.
     pub fn insert_batch(&self, docs: Vec<DocInput>, schema: &IndexSchema) -> std::io::Result<u64> {
         let avgdl = self.avgdl();
-        let (frames, prepared): (Vec<u8>, Vec<PreparedL0Doc>) = if docs.len() >= 64 {
-            let encoded: std::io::Result<Vec<(Vec<u8>, PreparedL0Doc)>> = docs
-                .into_par_iter()
-                .map(|doc| {
-                    let mut frame = Vec::with_capacity(wal_frame_size(&doc));
-                    push_wal_doc(&mut frame, &doc)?;
-                    Ok((frame, prepare_l0_doc(doc, schema, avgdl)))
-                })
-                .collect();
-            let (frames, prepared): (Vec<_>, _) = encoded?.into_iter().unzip();
-            (frames.concat(), prepared)
-        } else {
-            let mut frames = Vec::with_capacity(docs.iter().map(wal_frame_size).sum());
-            for doc in &docs {
-                push_wal_doc(&mut frames, doc)?;
+        let prepare = |docs: Vec<DocInput>| {
+            let bytes = docs.iter().map(wal_frame_size).sum();
+            let mut frames = Vec::with_capacity(bytes);
+            let mut group = Group::new(schema, avgdl, bytes);
+            for doc in docs {
+                push_wal_doc(&mut frames, &doc)?;
+                group.add(doc);
             }
-            let prepared = docs.into_iter().map(|doc| prepare_l0_doc(doc, schema, avgdl)).collect();
-            (frames, prepared)
+            Ok((frames, group.finish()))
+        };
+        let (frames, groups) = if docs.len() >= 64 {
+            let size = group_size(docs.len());
+            let prepared: std::io::Result<Vec<(Vec<u8>, Prepared)>> =
+                docs.into_par_iter().chunks(size).map(prepare).collect();
+            let (frames, groups): (Vec<_>, _) = prepared?.into_iter().unzip();
+            (frames.concat(), groups)
+        } else {
+            let (frames, group) = prepare(docs)?;
+            (frames, vec![group])
         };
         let mut wal = self.wal.wal.lock();
         let new_offset = self.wal.append(&mut wal, &frames)?;
-        self.apply_changes(prepared.into_iter().map(Change::Upsert), |_| {});
+        self.apply_changes(groups, |_| {});
         Ok(new_offset)
     }
 
@@ -768,7 +779,8 @@ impl L0Memtable {
         }
         let mut wal = self.wal.wal.lock();
         let new_offset = self.wal.append(&mut wal, &frames)?;
-        self.apply_changes(doc_ids.iter().map(|&id| Change::Delete(id)), |_| {});
+        let changes = doc_ids.iter().map(|&id| Change::Delete(id)).collect();
+        self.apply_changes(vec![Prepared { changes, words: Words::default() }], |_| {});
         Ok(new_offset)
     }
 
@@ -1302,32 +1314,38 @@ fn best_hits(mut hits: Vec<(L0Hit, CanonicalKey)>, limit: usize) -> Vec<L0Hit> {
     hits.into_iter().map(|(h, _)| h).collect()
 }
 
-/// A document ready to go into `L0Inner`.
-struct PreparedL0Doc {
-    doc: Arc<DocInput>,
-    words: DocWords,
-    /// How many words the title, the code and the body have.
-    lengths: [u16; 3],
+/// What a write or a frame of the WAL does.
+enum Change {
+    /// The document, and how many words its title, code and body have.
+    Upsert(Arc<DocInput>, [u16; 3]),
+    Delete(u64),
 }
 
-/// The words of a document. Words and stems are ranges of one string, because most of them are in the
-/// index already and need no copy.
-struct DocWords {
+/// Changes that one thread has prepared for `L0Inner`. A group of documents shares its words, so that each
+/// is looked up in the table once and not for every document.
+struct Prepared {
+    changes: Vec<Change>,
+    words: Words,
+}
+
+/// The words of a group of documents. Words and stems are ranges of one string, because most of them are
+/// in the index already and need no copy.
+#[derive(Default)]
+struct Words {
     text: String,
-    /// Each different word, its stem, and whether it is in the title or code.
+    /// Each different word, its stem, and whether it is in a title or code.
     surfaces: Vec<PreparedWord>,
-    /// Each different stem, with its posting for the first document of an empty table.
-    postings: Vec<(Range<usize>, L0Posting)>,
+    stems: Vec<Range<usize>>,
+    /// In order of the stem, then of the document: both their numbers, and the posting for the first
+    /// document of an empty table.
+    postings: Vec<(u32, u32, L0Posting)>,
     /// As in `L0Inner`.
     positions: Vec<u32>,
 }
 
-/// What a frame of the WAL does.
-enum Change {
-    Upsert(PreparedL0Doc),
-    Delete(u64),
-    /// A document that cannot be read.
-    None,
+/// How many documents each thread prepares at a time.
+fn group_size(docs: usize) -> usize {
+    (docs / (2 * crate::default_threads())).clamp(16, 256)
 }
 
 /// Frames that are prepared on several cores before they are applied.
@@ -1358,76 +1376,101 @@ fn number_of<'a>(
     Err(key)
 }
 
-fn prepare_l0_doc(
-    doc: DocInput,
-    schema: &IndexSchema,
-    [avgdl_title, avgdl_code, avgdl_body]: [f32; 3],
-) -> PreparedL0Doc {
-    let analyzer = Analyzer::new(schema.stemmer);
-    // Room for the words of a short text. A long one repeats most of its words.
-    let size = (doc.title.len() + doc.code.len() + doc.body.len()).min(4096);
-    let words = size / 8;
-    let mut text = String::with_capacity(size);
-    let mut surfaces: Vec<PreparedWord> = Vec::with_capacity(words);
-    let mut counted: Vec<(Range<usize>, [u16; 3])> = Vec::with_capacity(words);
-    // Of each word, the number of its stem above its position. One list, because one for each stem
-    // would take many small pieces of memory.
-    let mut found: Vec<u64> = Vec::with_capacity(size / 6);
-    let mut word_numbers: FxHashMap<u64, usize> =
-        FxHashMap::with_capacity_and_hasher(words, FxBuildHasher);
-    let mut stem_numbers = word_numbers.clone();
-    let mut field_lens = [0u16; 3];
+/// Prepares documents one after another.
+struct Group<'a> {
+    schema: &'a IndexSchema,
+    avgdl: [f32; 3],
+    analyzer: Analyzer,
+    word_numbers: FxHashMap<u64, usize>,
+    stem_numbers: FxHashMap<u64, usize>,
+    /// Of each word of a document, the number of its stem above its position. One list, because one for
+    /// each stem would take many small pieces of memory.
+    found: Vec<u64>,
+    docs: u32,
+    changes: Vec<Change>,
+    words: Words,
+}
 
-    for (field_idx, field) in [&doc.title, &doc.code, &doc.body].into_iter().enumerate() {
-        Analyzer::tokenize_raw_lower(field, |word, p| {
-            field_lens[field_idx] = field_lens[field_idx].saturating_add(1);
-            let known = number_of(&word_numbers, word, |n| &text[surfaces[n].word.clone()]);
-            let number = known.unwrap_or_else(|key| {
-                let start = text.len();
-                text.push_str(word);
-                let word_range = start..text.len();
-                let stem = analyzer.with_stem_lower(word, |stem| {
-                    let known = number_of(&stem_numbers, stem, |n| &text[counted[n].0.clone()]);
-                    known.unwrap_or_else(|key| {
-                        let range = if stem == word {
-                            word_range.clone()
-                        } else {
-                            text.push_str(stem);
-                            word_range.end..text.len()
-                        };
-                        stem_numbers.insert(key, counted.len());
-                        counted.push((range, [0; 3]));
-                        counted.len() - 1
-                    })
-                });
-                word_numbers.insert(key, surfaces.len());
-                surfaces.push(PreparedWord { word: word_range, stem, in_title_code: false });
-                surfaces.len() - 1
-            });
-            let surface = &mut surfaces[number];
-            surface.in_title_code |= field_idx != 2;
-            let tf = &mut counted[surface.stem].1[field_idx];
-            *tf = tf.saturating_add(1);
-            found.push((surface.stem as u64) << 32 | u64::from((p << 2) | (field_idx as u32)));
-        });
+impl<'a> Group<'a> {
+    /// `bytes` is how much text will come.
+    fn new(schema: &'a IndexSchema, avgdl: [f32; 3], bytes: usize) -> Self {
+        // Room for the words of a short text. A long one repeats most of its words.
+        let bytes = bytes.min(4096);
+        let words = bytes / 8;
+        Self {
+            schema,
+            avgdl,
+            analyzer: Analyzer::new(schema.stemmer),
+            word_numbers: FxHashMap::with_capacity_and_hasher(words, FxBuildHasher),
+            stem_numbers: FxHashMap::with_capacity_and_hasher(words, FxBuildHasher),
+            found: Vec::with_capacity(bytes / 6),
+            docs: 0,
+            changes: Vec::new(),
+            words: Words {
+                text: String::with_capacity(bytes),
+                surfaces: Vec::with_capacity(words),
+                stems: Vec::with_capacity(words),
+                postings: Vec::with_capacity(words),
+                positions: Vec::with_capacity(words),
+            },
+        }
     }
 
-    found.sort_unstable();
-    let mut positions = Vec::with_capacity(found.len());
-    // Every stem has a position.
-    let postings = std::iter::zip(counted, found.chunk_by(|a, b| a >> 32 == b >> 32))
-        .map(|((stem, tfs), found)| {
+    fn add(&mut self, doc: DocInput) {
+        let Self { analyzer, word_numbers, stem_numbers, found, .. } = self;
+        let Words { text, surfaces, stems, postings, positions } = &mut self.words;
+        found.clear();
+        let mut field_lens = [0u16; 3];
+        for (field_idx, field) in [&doc.title, &doc.code, &doc.body].into_iter().enumerate() {
+            Analyzer::tokenize_raw_lower(field, |word, p| {
+                field_lens[field_idx] = field_lens[field_idx].saturating_add(1);
+                let known = number_of(word_numbers, word, |n| &text[surfaces[n].word.clone()]);
+                let number = known.unwrap_or_else(|key| {
+                    let start = text.len();
+                    text.push_str(word);
+                    let word_range = start..text.len();
+                    let stem = analyzer.with_stem_lower(word, |stem| {
+                        let known = number_of(stem_numbers, stem, |n| &text[stems[n].clone()]);
+                        known.unwrap_or_else(|key| {
+                            let range = if stem == word {
+                                word_range.clone()
+                            } else {
+                                text.push_str(stem);
+                                word_range.end..text.len()
+                            };
+                            stem_numbers.insert(key, stems.len());
+                            stems.push(range);
+                            stems.len() - 1
+                        })
+                    });
+                    word_numbers.insert(key, surfaces.len());
+                    surfaces.push(PreparedWord { word: word_range, stem, in_title_code: false });
+                    surfaces.len() - 1
+                });
+                let surface = &mut surfaces[number];
+                surface.in_title_code |= field_idx != 2;
+                found.push((surface.stem as u64) << 32 | u64::from((p << 2) | (field_idx as u32)));
+            });
+        }
+
+        found.sort_unstable();
+        for found in found.chunk_by(|a, b| a >> 32 == b >> 32) {
+            let mut tfs = [0u32; 3];
+            for f in found {
+                tfs[(f & 3) as usize] += 1;
+            }
+            let [title, code, body] = tfs.map(|n| n.min(u32::from(u16::MAX)));
             let packed_tf = pack_bm25f_tf(
-                schema,
-                u32::from(tfs[0]),
-                u32::from(tfs[1]),
-                u32::from(tfs[2]),
+                self.schema,
+                title,
+                code,
+                body,
                 f32::from(field_lens[0]),
                 f32::from(field_lens[1]),
                 f32::from(field_lens[2]),
-                avgdl_title,
-                avgdl_code,
-                avgdl_body,
+                self.avgdl[0],
+                self.avgdl[1],
+                self.avgdl[2],
             );
             let at = match found {
                 [only] if *only as u32 & L0Posting::MANY == 0 => *only as u32,
@@ -1438,16 +1481,21 @@ fn prepare_l0_doc(
                     at | L0Posting::MANY
                 }
             };
-            (stem, L0Posting { place_and_tf: packed_tf, at })
-        })
-        .collect();
-    let words = DocWords { text, surfaces, postings, positions };
-    PreparedL0Doc { doc: Arc::new(doc), words, lengths: field_lens }
+            let posting = L0Posting { place_and_tf: packed_tf, at };
+            postings.push(((found[0] >> 32) as u32, self.docs, posting));
+        }
+        self.docs += 1;
+        self.changes.push(Change::Upsert(Arc::new(doc), field_lens));
+    }
+
+    fn finish(mut self) -> Prepared {
+        self.words.postings.sort_unstable_by_key(|&(stem, doc, _)| (stem, doc));
+        Prepared { changes: self.changes, words: self.words }
+    }
 }
 
-/// Puts a document into the table, all but its words. Returns its place and its words.
-fn add_doc(table: &mut L0Inner, prepared: PreparedL0Doc) -> (u32, DocWords) {
-    let PreparedL0Doc { doc, words, lengths } = prepared;
+/// Puts a document into the table, all but its words. Returns its place.
+fn add_doc(table: &mut L0Inner, doc: Arc<DocInput>, lengths: [u16; 3]) -> u32 {
     let local_idx = table.docs.len() as u32;
     if let Some(prev) = table.id_to_local.insert(doc.id, local_idx) {
         table.retire(prev);
@@ -1458,7 +1506,7 @@ fn add_doc(table: &mut L0Inner, prepared: PreparedL0Doc) -> (u32, DocWords) {
     for (sum, n) in table.lengths.iter_mut().zip(lengths) {
         *sum += u64::from(n);
     }
-    (local_idx, words)
+    local_idx
 }
 
 /// From how many documents on a second thread saves more than its start costs.
@@ -1466,9 +1514,9 @@ const DOCS_FOR_TWO_THREADS: usize = 256;
 
 /// Puts the words of documents into the table. With many documents on two threads, as the words and
 /// the postings are apart and take about as long.
-fn add_words(table: &mut L0Inner, new: &[(u32, DocWords)]) {
+fn add_words(table: &mut L0Inner, new: &[(Vec<u32>, Words)]) {
     let L0Inner { surfaces, postings, positions, .. } = table;
-    if new.len() < DOCS_FOR_TWO_THREADS {
+    if new.iter().map(|(places, _)| places.len()).sum::<usize>() < DOCS_FOR_TWO_THREADS {
         add_surfaces(surfaces, new);
         add_postings(postings, positions, new);
         return;
@@ -1484,14 +1532,14 @@ fn add_words(table: &mut L0Inner, new: &[(u32, DocWords)]) {
     }
 }
 
-fn add_surfaces(surfaces: &mut FxHashMap<String, (String, bool)>, new: &[(u32, DocWords)]) {
-    for (_, DocWords { text, surfaces: words, postings, .. }) in new {
+fn add_surfaces(surfaces: &mut FxHashMap<String, (String, bool)>, new: &[(Vec<u32>, Words)]) {
+    for (_, Words { text, surfaces: words, stems, .. }) in new {
         for PreparedWord { word, stem, in_title_code } in words {
             let word = &text[word.clone()];
             if let Some(known) = surfaces.get_mut(word) {
                 known.1 |= in_title_code;
             } else {
-                let stem = text[postings[*stem].0.clone()].to_owned();
+                let stem = text[stems[*stem].clone()].to_owned();
                 surfaces.insert(word.to_owned(), (stem, *in_title_code));
             }
         }
@@ -1504,21 +1552,22 @@ const GROW_BY_A_QUARTER_FROM: usize = 1_024;
 fn add_postings(
     lists: &mut FxHashMap<String, Vec<L0Posting>>,
     positions: &mut Vec<u32>,
-    new: &[(u32, DocWords)],
+    new: &[(Vec<u32>, Words)],
 ) {
-    for (local_idx, words) in new {
+    for (places, words) in new {
         let base = positions.len() as u32;
         positions.extend_from_slice(&words.positions);
-        for (stem, posting) in &words.postings {
-            let posting = posting.moved(*local_idx, base);
-            let stem = &words.text[stem.clone()];
+        for new in words.postings.chunk_by(|a, b| a.0 == b.0) {
+            let moved = new.iter().map(|(_, doc, p)| p.moved(places[*doc as usize], base));
+            let stem = &words.text[words.stems[new[0].0 as usize].clone()];
             if let Some(list) = lists.get_mut(stem) {
-                if list.len() == list.capacity() && list.len() >= GROW_BY_A_QUARTER_FROM {
-                    list.reserve_exact(list.len() / 4);
+                let len = list.len() + new.len();
+                if len > list.capacity() && len > GROW_BY_A_QUARTER_FROM {
+                    list.reserve_exact(new.len() + len / 4);
                 }
-                list.push(posting);
+                list.extend(moved);
             } else {
-                lists.insert(stem.to_owned(), vec![posting]);
+                lists.insert(stem.to_owned(), moved.collect());
             }
         }
     }
@@ -1982,12 +2031,15 @@ mod tests {
             body: format!("leaving Zürich leaves happy{}", " a".repeat(70_000)),
             ..DocInput::default()
         };
-        let p = prepare_l0_doc(doc, &IndexSchema::default(), [1.0; 3]).words;
+        let schema = IndexSchema::default();
+        let mut group = Group::new(&schema, [1.0; 3], 0);
+        group.add(doc);
+        let p = group.finish().words;
         let of = |r: &Range<usize>| p.text[r.clone()].to_owned();
         let words: Vec<_> = p
             .surfaces
             .iter()
-            .map(|s| (of(&s.word), of(&p.postings[s.stem].0), s.in_title_code))
+            .map(|s| (of(&s.word), of(&p.stems[s.stem]), s.in_title_code))
             .collect();
         let word = |w: &str, s: &str, title_code| (w.to_owned(), s.to_owned(), title_code);
         assert_eq!(
@@ -2003,8 +2055,11 @@ mod tests {
         );
         let (title, code, body) = (0, 1, 2);
         let table = L0Inner { positions: p.positions.clone(), ..L0Inner::default() };
-        let positions: Vec<_> =
-            p.postings.iter().map(|(s, at)| (of(s), table.positions_of(at))).collect();
+        let positions: Vec<_> = p
+            .postings
+            .iter()
+            .map(|(s, _, at)| (of(&p.stems[*s as usize]), table.positions_of(at)))
+            .collect();
         assert_eq!(positions[0].1, [title, code, body, (2 << 2) | body]);
         assert_eq!(positions[1].1, [(1 << 2) | title, (3 << 2) | body]);
         assert_eq!(positions[3].0, "a");
