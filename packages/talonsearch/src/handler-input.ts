@@ -1,5 +1,6 @@
 /** Reads and checks what a caller sends to a search route: query parameters and JSON bodies. */
 import { missingTenant } from "./batch.ts";
+import { closest } from "./options.ts";
 import type { AnyDoc, FilterSpec, SimpleSearchOptions } from "./types.ts";
 
 export class BadRequestError extends Error {
@@ -117,7 +118,6 @@ const ALLOWED_FILTER_KEYS = new Set([
 ]);
 export const ALLOWED_GET_PARAMS = new Set([
   "q",
-  "query",
   "limit",
   "offset",
   "tenant_id",
@@ -126,14 +126,10 @@ export const ALLOWED_GET_PARAMS = new Set([
   "year_min",
   "year_max",
   "sort_by",
-  "exact_total",
   "need_exact_total",
-  "facets",
   "need_facets",
-  "proximity",
   "enable_proximity_boost",
   "highlight_body",
-  "snippets",
   "highlight_pre",
   "highlight_post",
   "snippet_chars",
@@ -188,38 +184,36 @@ export function checkCompleteKeys(keys: Iterable<string>, filterFields: Readonly
   }
 }
 
+const SORT_ORDERS = ["relevance", "year_desc", "year_asc", "id_asc", "id_desc"] as const;
 const TEXT_ENCODER = new TextEncoder();
 
 export function parseStrictSortBy(raw: unknown): SimpleSearchOptions["sort_by"] {
   if (raw === undefined || raw === null || raw === "") {
     return undefined;
   }
-  if (typeof raw !== "string") {
+  const order = SORT_ORDERS.find((o) => o === raw);
+  if (order === undefined) {
+    const near = typeof raw === "string" ? closest(raw, [...SORT_ORDERS]) : undefined;
     throw new BadRequestError(
       "invalid_sort_by",
-      "sort_by must be one of relevance, year_desc, year_asc, id_asc, id_desc",
+      `sort_by must be one of ${SORT_ORDERS.join(", ")}${near ? `; did you mean \`${near}\`?` : ""}`,
     );
   }
-  switch (raw) {
-    case "relevance":
-      return "relevance";
-    case "year_desc":
-    case "year:desc":
-      return "year_desc";
-    case "year_asc":
-    case "year:asc":
-      return "year_asc";
-    case "id_asc":
-    case "id:asc":
-      return "id_asc";
-    case "id_desc":
-    case "id:desc":
-      return "id_desc";
-    default:
-      throw new BadRequestError(
-        "invalid_sort_by",
-        "sort_by must be one of relevance, year_desc, year_asc, id_asc, id_desc",
-      );
+  return order;
+}
+
+/** Refuses names that are not in `known`, and says which one may be meant. */
+export function checkNames(
+  names: Iterable<string>,
+  known: ReadonlySet<string>,
+  code: string,
+  wrong: (name: string) => string,
+): void {
+  for (const name of names) {
+    if (!known.has(name)) {
+      const near = closest(name, [...known]);
+      throw new BadRequestError(code, wrong(name) + (near ? `; did you mean \`${near}\`?` : ""));
+    }
   }
 }
 

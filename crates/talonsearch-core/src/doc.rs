@@ -491,7 +491,6 @@ impl SearchRequest {
 #[serde(deny_unknown_fields)]
 pub struct CompleteRequest {
     /// What has been typed so far.
-    #[serde(alias = "query")]
     pub q: String,
     #[serde(default)]
     pub filter: FilterSpec,

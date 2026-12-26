@@ -17,7 +17,7 @@ fn print_help() {
          OPTIONS:\n  \
            --data-dir <dir>         Index storage directory (env: TALONSEARCH_DATA_DIR, default: ./talonsearch-data)\n  \
            --http <addr|none>       TCP listen address or 'none' (env: TALONSEARCH_HTTP, default: 127.0.0.1:7700)\n  \
-           --http-unix <path>       Unix domain socket path (alias: --unix-socket; env: TALONSEARCH_HTTP_UNIX)\n  \
+           --http-unix <path>       Unix domain socket path (env: TALONSEARCH_HTTP_UNIX)\n  \
            --cors-origin <origin>   Enable CORS with Access-Control-Allow-Origin (env: TALONSEARCH_CORS_ORIGIN)\n  \
            --allow-local-import     Allow POST /indexes/:name with local jsonl_path (env: TALONSEARCH_ALLOW_LOCAL_IMPORT)\n  \
            --read-only-live         Open indexes via state.shm read_only_live (co-located with talonsearch-pg-cdc; env: TALONSEARCH_READ_ONLY_LIVE)\n  \
@@ -128,7 +128,7 @@ fn main() {
                 let val = take_val("--http");
                 http_addr = if val == "none" { None } else { Some(val) };
             }
-            "--http-unix" | "--unix-socket" => {
+            "--http-unix" => {
                 http_unix = Some(PathBuf::from(take_val(flag)));
             }
             "--cors-origin" => cors_origin = Some(take_val("--cors-origin")),

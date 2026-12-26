@@ -5,6 +5,7 @@ import {
   ALLOWED_QUERY_KINDS,
   BadRequestError,
   checkCompleteKeys,
+  checkNames,
   clampLimit,
   clampOffset,
   filterFromParams,
@@ -315,6 +316,7 @@ export function createTalonHandler(
   const corsOrigin = options.corsOrigin;
   const allowIncludeDocs = options.allowIncludeDocs === true;
   const filterFields = new Set(options.filterFields);
+  const getParams = new Set([...ALLOWED_GET_PARAMS, ...filterFields]);
 
   return async (req: Request): Promise<Response> => {
     const method = req.method.toUpperCase();
@@ -359,12 +361,13 @@ export function createTalonHandler(
 
       if (method === "GET") {
         const params = new URL(req.url, "http://localhost").searchParams;
-        for (const key of params.keys()) {
-          if (!ALLOWED_GET_PARAMS.has(key) && !filterFields.has(key)) {
-            throw new BadRequestError("invalid_param", `unknown query parameter \`${key}\``);
-          }
-        }
-        const rawQ = params.get("q") ?? params.get("query");
+        checkNames(
+          params.keys(),
+          getParams,
+          "invalid_param",
+          (key) => `unknown query parameter \`${key}\``,
+        );
+        const rawQ = params.get("q");
         if (rawQ === null) {
           throw new BadRequestError(
             "missing_query",
@@ -400,26 +403,14 @@ export function createTalonHandler(
             ...(wBody !== undefined ? { body: wBody } : {}),
           };
         }
-        needExactTotal = parseBoolParam(
-          "need_exact_total",
-          params.get("need_exact_total") ?? params.get("exact_total"),
-          false,
-        );
-        needFacets = parseBoolParam(
-          "need_facets",
-          params.get("need_facets") ?? params.get("facets"),
-          false,
-        );
+        needExactTotal = parseBoolParam("need_exact_total", params.get("need_exact_total"), false);
+        needFacets = parseBoolParam("need_facets", params.get("need_facets"), false);
         enableProximityBoost = parseBoolParam(
           "enable_proximity_boost",
-          params.get("enable_proximity_boost") ?? params.get("proximity"),
+          params.get("enable_proximity_boost"),
           true,
         );
-        highlightBody = parseBoolParam(
-          "highlight_body",
-          params.get("highlight_body") ?? params.get("snippets"),
-          false,
-        );
+        highlightBody = parseBoolParam("highlight_body", params.get("highlight_body"), false);
         includeDocs = parseBoolParam("include_docs", params.get("include_docs"), false);
         explain = parseBoolParam("explain", params.get("explain"), false);
         correctTypos = parseBoolParam("correct_typos", params.get("correct_typos"), false);
@@ -459,11 +450,12 @@ export function createTalonHandler(
           throw new BadRequestError("invalid_json", "JSON body must be an object");
         }
         const body = parsed as Record<string, unknown>;
-        for (const key of Object.keys(body)) {
-          if (!ALLOWED_POST_KEYS.has(key)) {
-            throw new BadRequestError("unknown_field", `unknown field '${key}' in POST body`);
-          }
-        }
+        checkNames(
+          Object.keys(body),
+          ALLOWED_POST_KEYS,
+          "unknown_field",
+          (key) => `unknown field \`${key}\` in POST body`,
+        );
         complete = parseStrictBoolField("complete", body["complete"], false);
         if (complete) {
           checkCompleteKeys(Object.keys(body), filterFields);

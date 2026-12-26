@@ -210,8 +210,13 @@ function inFilter(key: string): string | undefined {
   return FILTER[key] ? `write it as { filter: { ${key}: ... } }` : undefined;
 }
 
-/** The known name that contains `key`, is contained in it, or is at most two letters away. */
-function closest(key: string, known: string[]): string | undefined {
+/** The known name that means the same as `key`, contains it, is contained in it, or is at most two
+ * letters away. */
+export function closest(key: string, known: string[]): string | undefined {
+  const same = key === "query" ? "q" : key === "snippets" ? "highlight_body" : key;
+  if (known.includes(same)) {
+    return same;
+  }
   const plain = (s: string): string => s.replace(/[_-]/g, "").toLowerCase();
   const k = plain(key);
   let best: string | undefined;

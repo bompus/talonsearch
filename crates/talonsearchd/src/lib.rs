@@ -43,8 +43,26 @@ use talonsearch_core::{
 const MAX_HTTP_BODY_BYTES: usize = 64 * 1024 * 1024;
 const MAX_HTTP_HEADER_BYTES: usize = 16 * 1024;
 const MAX_MSEARCH_BATCH: usize = 128;
-const GET_OPTIONS: &str = "q, query, tenant_id, status, category, year_min, year_max, sort_by, limit, offset, exact_total, need_exact_total, facets, need_facets, proximity, enable_proximity_boost, highlight_body, snippets, highlight_pre, highlight_post, snippet_chars, include_docs, explain, profile, correct_typos, suggest_spelling, strict_syntax, w_title, w_code, w_body";
-const COMPLETE_OPTIONS: &str = "q, query, tenant_id, status, category, year_min, year_max, limit";
+const GET_OPTIONS: &str = "q, tenant_id, status, category, year_min, year_max, sort_by, limit, offset, need_exact_total, need_facets, enable_proximity_boost, highlight_body, highlight_pre, highlight_post, snippet_chars, include_docs, explain, profile, correct_typos, suggest_spelling, strict_syntax, w_title, w_code, w_body";
+const COMPLETE_OPTIONS: &str = "q, tenant_id, status, category, year_min, year_max, limit";
+
+fn has_option(options: &str, name: &str) -> bool {
+    options.split(", ").any(|o| o == name)
+}
+
+/// The known option that a wrong name stands for: the nearest one, or what it means elsewhere.
+fn meant_option<'a>(bad: &str, known: impl Iterator<Item = &'a str> + Clone) -> Option<&'a str> {
+    let same = match bad {
+        "query" => "q",
+        "snippets" => "highlight_body",
+        _ => bad,
+    };
+    known
+        .clone()
+        .find(|k| *k == same)
+        .or_else(|| closest(bad, known.clone()))
+        .or_else(|| known.clone().find(|k| bad.len() >= 4 && k.contains(bad)))
+}
 const METRICS_TYPE: &str = "Content-Type: text/plain; version=0.0.4; charset=utf-8";
 #[cfg(unix)]
 const MAX_CONCURRENT_CONNS: usize = 10_000;
@@ -441,13 +459,13 @@ struct FlatSearchBody {
     field_weights: Option<FieldWeights>,
     #[serde(default)]
     sort_by: SortBy,
-    #[serde(default, alias = "exact_total")]
+    #[serde(default)]
     need_exact_total: bool,
-    #[serde(default, alias = "facets")]
+    #[serde(default)]
     need_facets: bool,
-    #[serde(default = "default_proximity", alias = "proximity")]
+    #[serde(default = "default_proximity")]
     enable_proximity_boost: bool,
-    #[serde(default, alias = "snippets")]
+    #[serde(default)]
     highlight_body: bool,
     #[serde(default)]
     include_docs: bool,
@@ -624,7 +642,7 @@ fn rewrite_msearch(mapper: &DocMapper, v: &mut Value) -> Result<(), String> {
 /// Names the nearest option instead of all of them, for an unknown one that looks like a slip.
 fn spelling_hint(error: &str) -> Option<String> {
     let (bad, known) = error.strip_prefix("unknown field `")?.split_once('`')?;
-    let near = closest(bad, known.split('`').skip(1).step_by(2))?;
+    let near = meant_option(bad, known.split('`').skip(1).step_by(2))?;
     Some(format!("unknown field `{bad}`; did you mean `{near}`?"))
 }
 
@@ -647,7 +665,6 @@ pub fn parse_http_search_body(body: &[u8], mapper: &DocMapper) -> Result<SearchR
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct CompleteBody {
-    #[serde(alias = "query")]
     q: String,
     #[serde(default)]
     limit: Option<usize>,
@@ -682,22 +699,26 @@ fn parse_get_complete_query(qs: &str, mapper: &DocMapper) -> Result<CompleteRequ
     let (mut q, mut has_limit) = (None, false);
     for pair in qs.split('&').filter(|s| !s.is_empty()) {
         let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
-        let is_known = |options: &str| options.split(", ").any(|o| o == k);
         match k {
             // With the space at its end, after which there is nothing to complete.
-            "q" | "query" => q = Some(percent_decode(v)?),
+            "q" => q = Some(percent_decode(v)?),
             "limit" => has_limit = !v.is_empty(),
             "profile" if mapper.has_field(k) => {}
-            _ if is_known(GET_OPTIONS) && !is_known(COMPLETE_OPTIONS) => {
+            _ if has_option(GET_OPTIONS, k) && !has_option(COMPLETE_OPTIONS, k) => {
                 return Err(format!("unknown query parameter `{k}` (use {COMPLETE_OPTIONS})"));
             }
             _ => {}
         }
     }
-    let q = q.ok_or(
-        "missing required query parameter `q` (example: GET /indexes/<name>/complete?q=overt)",
-    )?;
-    let search = parse_get_search_query(qs, mapper)?;
+    let search = parse_get_search_query(qs, mapper, COMPLETE_OPTIONS);
+    let Some(q) = q else {
+        // Perhaps it was there under another name.
+        return Err(search.err().filter(|e| e.starts_with("unknown")).unwrap_or_else(|| {
+            "missing required query parameter `q` (example: GET /indexes/<name>/complete?q=overt)"
+                .to_owned()
+        }));
+    };
+    let search = search?;
     Ok(complete_request(&q, search.filter, has_limit.then_some(search.limit)))
 }
 
@@ -777,7 +798,12 @@ fn set_once<T>(slot: &mut Option<T>, key: &str, val: T) -> Result<(), String> {
     }
 }
 
-fn parse_get_search_query(qs: &str, mapper: &DocMapper) -> Result<SearchRequest, String> {
+/// `options` are those that an error names.
+fn parse_get_search_query(
+    qs: &str,
+    mapper: &DocMapper,
+    options: &str,
+) -> Result<SearchRequest, String> {
     let mut mapped_filter = Map::new();
     let mut q: Option<String> = None;
     let mut limit = 20usize;
@@ -811,7 +837,7 @@ fn parse_get_search_query(qs: &str, mapper: &DocMapper) -> Result<SearchRequest,
             {
                 add_mapped_filter(&mut mapped_filter, raw_k.to_owned(), val)?;
             }
-            "q" | "query" => q = Some(val),
+            "q" => q = Some(val),
             "limit" if !val.is_empty() => {
                 let parsed = val.parse::<usize>().map_err(|_| {
                     format!("invalid `limit` query parameter {val:?}: expected positive integer")
@@ -843,27 +869,30 @@ fn parse_get_search_query(qs: &str, mapper: &DocMapper) -> Result<SearchRequest,
             "sort_by" if !val.is_empty() => {
                 sort_by = match val.as_str() {
                     "relevance" => SortBy::Relevance,
-                    "year_desc" | "year:desc" => SortBy::YearDesc,
-                    "year_asc" | "year:asc" => SortBy::YearAsc,
-                    "id_asc" | "id:asc" => SortBy::IdAsc,
-                    "id_desc" | "id:desc" => SortBy::IdDesc,
+                    "year_desc" => SortBy::YearDesc,
+                    "year_asc" => SortBy::YearAsc,
+                    "id_asc" => SortBy::IdAsc,
+                    "id_desc" => SortBy::IdDesc,
                     _ => {
-                        return Err(format!(
-                            "invalid `sort_by` query parameter {val:?}: expected relevance|year_desc|year_asc|id_asc|id_desc"
-                        ));
+                        let orders = ["relevance", "year_desc", "year_asc", "id_asc", "id_desc"];
+                        let hint = closest(&val, orders.into_iter()).map_or_else(
+                            || format!("expected {}", orders.join("|")),
+                            |near| format!("did you mean `{near}`?"),
+                        );
+                        return Err(format!("invalid `sort_by` query parameter {val:?}: {hint}"));
                     }
                 };
             }
-            "exact_total" | "need_exact_total" if !val.is_empty() => {
+            "need_exact_total" if !val.is_empty() => {
                 need_exact_total = parse_bool_param(raw_k, &val)?;
             }
-            "facets" | "need_facets" if !val.is_empty() => {
+            "need_facets" if !val.is_empty() => {
                 need_facets = parse_bool_param(raw_k, &val)?;
             }
-            "proximity" | "enable_proximity_boost" if !val.is_empty() => {
+            "enable_proximity_boost" if !val.is_empty() => {
                 enable_proximity_boost = parse_bool_param(raw_k, &val)?;
             }
-            "highlight_body" | "snippets" if !val.is_empty() => {
+            "highlight_body" if !val.is_empty() => {
                 highlight_body = parse_bool_param(raw_k, &val)?;
             }
             "include_docs" if !val.is_empty() => {
@@ -902,38 +931,14 @@ fn parse_get_search_query(qs: &str, mapper: &DocMapper) -> Result<SearchRequest,
             "w_body" if !val.is_empty() => {
                 w_body = Some(parse_non_neg_f32_param("w_body", &val)?);
             }
-            "limit"
-            | "offset"
-            | "status"
-            | "category"
-            | "year_min"
-            | "year_max"
-            | "sort_by"
-            | "exact_total"
-            | "need_exact_total"
-            | "facets"
-            | "need_facets"
-            | "proximity"
-            | "enable_proximity_boost"
-            | "highlight_body"
-            | "snippets"
-            | "include_docs"
-            | "explain"
-            | "correct_typos"
-            | "suggest_spelling"
-            | "strict_syntax"
-            | "highlight_pre"
-            | "highlight_post"
-            | "snippet_chars"
-            | "w_title"
-            | "w_code"
-            | "w_body" => {}
+            // Without a value, the same as left out.
+            _ if raw_k != "profile" && has_option(GET_OPTIONS, raw_k) => {}
             other if !mapper.is_plain() => {
                 add_mapped_filter(&mut mapped_filter, percent_decode(other)?, val)?;
             }
             other => {
-                let hint = closest(other, GET_OPTIONS.split(", ")).map_or_else(
-                    || format!(" (use {GET_OPTIONS})"),
+                let hint = meant_option(other, options.split(", ")).map_or_else(
+                    || format!(" (use {options})"),
                     |c| format!("; did you mean `{c}`?"),
                 );
                 return Err(format!("unknown query parameter `{other}`{hint}"));
@@ -944,7 +949,7 @@ fn parse_get_search_query(qs: &str, mapper: &DocMapper) -> Result<SearchRequest,
         filter = mapper.read_filter(Value::Object(mapped_filter)).map_err(|e| {
             // No field is near, but an option may be.
             let bad = e.strip_prefix("unknown filter field `").and_then(|e| e.split_once("`. "));
-            let near = bad.and_then(|(k, _)| Some((k, closest(k, GET_OPTIONS.split(", "))?)));
+            let near = bad.and_then(|(k, _)| Some((k, meant_option(k, options.split(", "))?)));
             near.map_or(e.clone(), |(k, near)| {
                 format!("unknown query parameter `{k}`; did you mean `{near}`?")
             })
@@ -2262,20 +2267,22 @@ fn dispatch_http(
             let _ = serde_json::to_writer(&mut *json_buf, &resp);
             ("200 OK", None)
         }
-        ("GET", Some("search"), None) => match parse_get_search_query(query_str, eng.mapper()) {
-            Ok(req) => {
-                write_search_response_json(
-                    json_buf,
-                    reg.search(idx_name, &eng, &req),
-                    eng.mapper(),
-                );
-                ("200 OK", None)
+        ("GET", Some("search"), None) => {
+            match parse_get_search_query(query_str, eng.mapper(), GET_OPTIONS) {
+                Ok(req) => {
+                    write_search_response_json(
+                        json_buf,
+                        reg.search(idx_name, &eng, &req),
+                        eng.mapper(),
+                    );
+                    ("200 OK", None)
+                }
+                Err(msg) => {
+                    write_json_err(json_buf, "invalid_query", &msg);
+                    refuse(reg)
+                }
             }
-            Err(msg) => {
-                write_json_err(json_buf, "invalid_query", &msg);
-                refuse(reg)
-            }
-        },
+        }
         ("POST", Some("search"), None) => match parse_http_search_body(body, eng.mapper()) {
             Ok(req) => {
                 write_search_response_json(

@@ -124,7 +124,7 @@ describe("talonsearch/handler (Fetch + Node adapters)", () => {
 
     // 7. GET ?highlight_body=true returns highlighted term snippets
     const snipGet = await handler(
-      new Request("http://localhost/search?query=family&highlight_body=true"),
+      new Request("http://localhost/search?q=family&highlight_body=true"),
     );
     expect(snipGet.status).toBe(200);
     const snipData = (await snipGet.json()) as SearchResponse;
@@ -193,7 +193,7 @@ describe("talonsearch/handler (Fetch + Node adapters)", () => {
     }
     expect(await (await ask("q=paid+&complete=true")).json()).toEqual({ completions: [] });
     for (const given of [
-      "q=fam&complete=true&facets=1",
+      "q=fam&complete=true&need_facets=1",
       "q=fam&complete=true&suggest_spelling=1",
       { q: "fam", complete: true, correct_typos: true },
       { q: "fam", complete: true, offset: 1 },
@@ -243,12 +243,33 @@ describe("talonsearch/handler (Fetch + Node adapters)", () => {
     // 9. GET parity for sort_by, custom snippet tags, field weights, and fail-closed POST types
     const getExtended = await handler(
       new Request(
-        "http://localhost/search?q=family&sort_by=id:desc&highlight_body=true&highlight_pre=[[&highlight_post=]]&w_title=5&w_body=1",
+        "http://localhost/search?q=family&sort_by=id_desc&highlight_body=true&highlight_pre=[[&highlight_post=]]&w_title=5&w_body=1",
       ),
     );
     expect(getExtended.status).toBe(200);
     const getExtendedData = (await getExtended.json()) as SearchResponse;
     expect(getExtendedData.hits[0]?.snippet).toContain("[[");
+
+    for (const [old, name] of [
+      ["query=x", "q"],
+      ["exact_total=1", "need_exact_total"],
+      ["facets=1", "need_facets"],
+      ["proximity=0", "enable_proximity_boost"],
+      ["snippets=1", "highlight_body"],
+      ["sort_by=year:desc", "year_desc"],
+      ["sort_by=id:asc", "id_asc"],
+    ] as const) {
+      const refused = await handler(new Request(`http://localhost/search?q=family&${old}`));
+      expect([refused.status, await refused.json()]).toEqual([
+        400,
+        expect.objectContaining({ error: expect.stringContaining(`did you mean \`${name}\`?`) }),
+      ]);
+    }
+    const oldInBody = await handler(post({ q: "family", facets: true }));
+    expect(await oldInBody.json()).toMatchObject({
+      code: "unknown_field",
+      error: "unknown field `facets` in POST body; did you mean `need_facets`?",
+    });
 
     const badGetSort = await handler(new Request("http://localhost/search?q=family&sort_by=bogus"));
     expect(badGetSort.status).toBe(400);

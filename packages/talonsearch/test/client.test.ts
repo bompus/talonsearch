@@ -220,7 +220,7 @@ describe("talonsearch client transports + hybrid state.shm sync", () => {
 
       const app = createTalonHandler(liveReader);
       expect((await app(new Request("http://app/search?q=family&profile=1"))).status).toBe(400);
-      for (const query of ["", "&facets=1"]) {
+      for (const query of ["", "&need_facets=1"]) {
         const res = await app(
           new Request(`http://app/search?q=${encodeURIComponent(phrase)}${query}`),
         );
@@ -309,20 +309,29 @@ describe("talonsearch client transports + hybrid state.shm sync", () => {
       await http.delete("articles", 4);
       expect((await http.stats("articles")).documents).toBe(2);
 
-      // The short option names of GET work on POST, and a slip is answered with the right name.
+      // An option has one name, and a slip is answered with it.
       const post = async (body: object) => {
         const url = `http://127.0.0.1:${httpPort}/indexes/articles/search`;
         const r = await fetch(url, { method: "POST", body: JSON.stringify(body) });
         type Answer = { facets?: object; hits: { snippet?: string }[]; error?: string };
         return [r.status, (await r.json()) as Answer] as const;
       };
-      const short = { q: "family", exact_total: true, facets: true, proximity: false };
-      const [status, found] = await post({ ...short, snippets: true });
-      expect(status).toBe(200);
       const long = { need_exact_total: true, need_facets: true, enable_proximity_boost: false };
-      const [, same] = await post({ q: "family", ...long, highlight_body: true });
-      expect(found).toEqual(same);
+      const [status, found] = await post({ q: "family", ...long, highlight_body: true });
+      expect(status).toBe(200);
       expect(found.facets).toBeDefined();
+      for (const [other, name] of [
+        ["exact_total", "need_exact_total"],
+        ["facets", "need_facets"],
+        ["proximity", "enable_proximity_boost"],
+        ["snippets", "highlight_body"],
+      ] as const) {
+        const [status, { error }] = await post({ q: "family", [other]: true });
+        expect([status, error]).toEqual([
+          400,
+          `invalid search JSON: unknown field \`${other}\`; did you mean \`${name}\`?`,
+        ]);
+      }
       expect(found.hits[0]?.snippet).toContain("<mark>");
       const corrected = [{ word: "famliy", taken_for: "family" }];
       const typo = { q: "famliy", correct_typos: true };
@@ -416,11 +425,12 @@ describe("talonsearch client transports + hybrid state.shm sync", () => {
         ["", { q: "fam", limt: 1 }, "did you mean `limit`?"],
         ["", { q: "fam", suggest_spelling: true }, "unknown field `suggest_spelling`"],
         ["", { limit: 1 }, "missing field `q`"],
+        ["", { query: "fam" }, "did you mean `q`?"],
+        ["?query=fam", undefined, "unknown query parameter `query`; did you mean `q`?"],
       ] as [string, object | undefined, string][]) {
         const [status, { error }] = await completions(query, body);
         expect([status, error]).toEqual([400, expect.stringContaining(why)]);
       }
-      expect(await refusal({ ...short, need_facets: false })).toContain("duplicate field");
       expect(await refusal({ q: "family", limt: 5 })).toBe(
         "invalid search JSON: unknown field `limt`; did you mean `limit`?",
       );
@@ -487,13 +497,26 @@ describe("talonsearch client transports + hybrid state.shm sync", () => {
       for (const index of ["articles", "mapped"]) {
         for (const [slip, right] of [
           ["ofset", "offset"],
-          ["snipets", "snippets"],
-          ["qurey", "query"],
+          ["exact_total", "need_exact_total"],
+          ["facets", "need_facets"],
+          ["proximity", "enable_proximity_boost"],
+          ["snippets", "highlight_body"],
+          ["query", "q"],
         ]) {
           expect(await refusedGet(index, `${slip}=5`)).toBe(
             `unknown query parameter \`${slip}\`; did you mean \`${right}\`?`,
           );
         }
+      }
+      for (const [slip, right] of [
+        ["year:desc", "year_desc"],
+        ["year:asc", "year_asc"],
+        ["id:desc", "id_desc"],
+        ["id:asc", "id_asc"],
+      ]) {
+        expect(await refusedGet("articles", `sort_by=${slip}`)).toBe(
+          `invalid \`sort_by\` query parameter "${slip}": did you mean \`${right}\`?`,
+        );
       }
       expect(await refusedGet("mapped", "account_id=7")).toBeUndefined();
       expect(await refusedGet("mapped", "acount_id=7")).toContain("did you mean `account_id`?");
