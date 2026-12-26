@@ -51,7 +51,7 @@ use rayon::prelude::*;
 use roaring::RoaringBitmap;
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::borrow::Cow;
-use std::sync::{Arc, LazyLock};
+use std::sync::Arc;
 use std::time::Instant;
 
 /// Maintains a running tie-safe lower bound (1 ULP below the `k`-th highest score) incrementally
@@ -373,11 +373,6 @@ impl<'a> Part<'a> {
         Self { name, segments, tombstones, l0, l0_excluded: None }
     }
 
-    /// Memory that is empty now stays empty for this search, also when something is written meanwhile.
-    fn at_this_moment(self) -> Self {
-        Self { l0: if self.l0.is_empty() { &NOTHING_IN_MEMORY } else { self.l0 }, ..self }
-    }
-
     fn live_docs(&self) -> u32 {
         let live = |(s, ts): (&Arc<MmapSegment>, &SegmentTombstones)| {
             s.meta.doc_count.saturating_sub(ts.len() as u32)
@@ -478,8 +473,6 @@ pub fn execute_search_multi_unclamped(
     execute_corrected(&[Part::new(None, segments, tombstones, l0)], schema, req, keys, true)
 }
 
-static NOTHING_IN_MEMORY: LazyLock<L0Memtable> = LazyLock::new(|| L0Memtable::empty([1.0; 3]));
-
 fn execute_search_multi_inner(
     part: Part<'_>,
     schema: &IndexSchema,
@@ -487,7 +480,6 @@ fn execute_search_multi_inner(
     keys: bool,
     unclamped: bool,
 ) -> SearchResponse {
-    let part = part.at_this_moment();
     let Part { segments, tombstones, l0, .. } = part;
     let recorder = req.profile.then(Recorder::new);
     if segments.is_empty() {

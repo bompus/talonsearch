@@ -311,11 +311,10 @@ pub(super) fn search(
     let ms = || started.elapsed().as_secs_f64() * 1e3;
     let limit = if unclamped { req.limit.max(1) } else { req.effective_limit() };
     let offset = if unclamped { req.offset } else { req.effective_offset() };
-    let parts: Vec<Part<'_>> = parts.iter().map(|p| p.at_this_moment()).collect();
 
     let words = stems_of_words(schema, &req.query);
     let is_pattern = words.is_none();
-    let stems = sent(words.unwrap_or_else(|| stems_of_patterns(&parts, schema, &req.query)));
+    let stems = sent(words.unwrap_or_else(|| stems_of_patterns(parts, schema, &req.query)));
     let customer = req.filter.one_customer();
     let many = is_pattern || (customer.is_some() && parts.len() * stems.all.len() >= 32);
     let count = |part: &Part<'_>| sent(count(*part, customer, &stems.all));
@@ -336,13 +335,13 @@ pub(super) fn search(
         || !req.filter.is_empty()
         || matches!(req.query, QueryKind::MatchAll);
     let fetch_limit = limit.saturating_add(offset);
-    let mut ranked = in_each(&parts, parallel, |p| {
+    let mut ranked = in_each(parts, parallel, |p| {
         let recorder = req.profile.then(Recorder::new);
         let ranked = rank(p, schema, req, Some(&weights), 0, fetch_limit, recorder.as_ref());
         (ranked, recorder.map(|r| r.finish(p.l0.len())))
     });
     let searched = ms();
-    let page = best(&parts, &ranked, effective_sort(req), offset, limit);
+    let page = best(parts, &ranked, effective_sort(req), offset, limit);
     // The same for all indexes, so it is kept once.
     let mut words = SearchedWords::none();
     if let Some((first, _)) = ranked.first_mut() {

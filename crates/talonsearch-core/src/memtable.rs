@@ -17,8 +17,8 @@ use std::hash::Hasher;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::ops::{Deref, Range};
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Weak};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 
 /// Length, checksum and tag before each payload.
 const WAL_FRAME_HEAD: usize = 9;
@@ -97,18 +97,32 @@ impl L0Posting {
 pub struct L0Doc {
     /// Shared with a flush, which reads it while searches go on.
     pub doc: Arc<DocInput>,
-    pub live: bool,
+    /// The change of its table that replaced or deleted it, or `LIVE`.
+    gone: u32,
+    /// Where the version before it is, or `NONE`.
+    before: u32,
 }
 
+const NONE: u32 = u32::MAX;
+/// Later than every change.
+const LIVE: u32 = u32::MAX;
+
+/// Its lock is on another cache line. Every search changes that, and would otherwise take the line from
+/// searches on other cores, which read `docs` for each match.
 #[derive(Debug, Default)]
+#[repr(align(128))]
 pub struct L0Inner {
     pub docs: Vec<L0Doc>,
     /// Live documents of each customer.
     customers: FxHashMap<u32, u32>,
-    /// The customer of each document in `docs`, `None` once it is replaced or deleted. Counting
-    /// reads this for every match, and a whole document takes longer to reach.
-    customer_of: Vec<Option<u32>>,
-    pub id_to_local: FxHashMap<u64, u32>,
+    /// The customer of each document in `docs`. Counting reads this for every match, and a whole
+    /// document takes longer to reach.
+    customer_of: Vec<u32>,
+    /// How many changes there were. A batch is one, so that it is seen whole or not at all.
+    changes: u32,
+    /// Where the last version of each document is, also of a deleted one.
+    id_to_local: FxHashMap<u64, u32>,
+    live: usize,
     pub postings: FxHashMap<String, Vec<L0Posting>>,
     /// For each posting that has several positions, how many, then the positions.
     positions: Vec<u32>,
@@ -129,9 +143,10 @@ impl L0Inner {
     /// Marks a replaced or deleted document; returns `true` iff it was live.
     fn retire(&mut self, slot: u32) -> bool {
         let entry = &mut self.docs[slot as usize];
-        let was_live = std::mem::replace(&mut entry.live, false);
-        self.customer_of[slot as usize] = None;
+        let was_live = entry.gone == LIVE;
         if was_live {
+            entry.gone = self.changes;
+            self.live -= 1;
             if let Some(n) = self.customers.get_mut(&entry.doc.tenant_id) {
                 *n -= 1;
             }
@@ -213,6 +228,15 @@ pub(crate) struct L0Part<'a> {
     /// What has left the table, if it is the older one.
     left: Option<RwLockReadGuard<'a, Left>>,
     inner: RwLockReadGuard<'a, L0Inner>,
+    /// The table has more documents by now if it has got some since.
+    seen_docs: u32,
+    /// How many of them were live then.
+    seen_live: usize,
+    /// The last change that is seen, of the table for new documents.
+    seen_changes: u32,
+    /// A document that this change of its own table took, or an earlier one, is gone. All that took one
+    /// count in the older table, which changes no more.
+    last_gone: u32,
 }
 
 impl Deref for L0Part<'_> {
@@ -223,10 +247,46 @@ impl Deref for L0Part<'_> {
     }
 }
 
+/// Which documents of a table are live for a search.
+struct Live<'a> {
+    docs: &'a [L0Doc],
+    last_gone: u32,
+    left: Option<&'a [u32]>,
+    seen_changes: u32,
+}
+
+impl Live<'_> {
+    #[inline]
+    fn has(&self, place: u32) -> bool {
+        let at = place as usize;
+        self.docs.get(at).is_some_and(|d| d.gone > self.last_gone)
+            && self.left.is_none_or(|left| left[at] > self.seen_changes)
+    }
+}
+
 impl L0Part<'_> {
     fn is_live(&self, place: u32) -> bool {
-        self.docs[place as usize].live
-            && self.left.as_ref().is_none_or(|left| !left.places[place as usize])
+        self.live().has(place)
+    }
+
+    /// For a search that asks about many documents.
+    fn live(&self) -> Live<'_> {
+        Live {
+            docs: &self.docs[..self.seen_docs as usize],
+            last_gone: self.last_gone,
+            left: self.left.as_ref().map(|left| &*left.places),
+            seen_changes: self.seen_changes,
+        }
+    }
+
+    /// Where the document is that `id` had at the moment of this search.
+    fn find(&self, id: u64) -> Option<u32> {
+        let mut place = *self.id_to_local.get(&id)?;
+        // Later versions come first.
+        while place != NONE && place >= self.seen_docs {
+            place = self.docs[place as usize].before;
+        }
+        (place != NONE && self.is_live(place)).then_some(place)
     }
 
     /// Whether a search with `filter` may find the document at a place in this table.
@@ -234,21 +294,28 @@ impl L0Part<'_> {
         self.is_live(place) && filter.matches_doc(&self.docs[place as usize].doc)
     }
 
-    pub(crate) fn len(&self) -> usize {
-        self.id_to_local.len() - self.left.as_ref().map_or(0, |left| left.count)
+    pub(crate) const fn len(&self) -> usize {
+        self.seen_live
     }
 
     /// How many documents in `plist` are live. Replaced and deleted ones stay in it until a flush.
     fn live_df(&self, plist: &[L0Posting]) -> u32 {
-        // Every live document has an entry in `id_to_local`, and no other has.
         if self.len() == self.docs.len() {
             return plist.len() as u32;
         }
-        plist.iter().filter(|p| self.is_live(p.local_idx())).count() as u32
+        let live = self.live();
+        plist.iter().filter(|p| live.has(p.local_idx())).count() as u32
     }
 
     /// How many documents a customer has.
     fn count_of(&self, customer: u32) -> u32 {
+        let now = self.left.as_ref().map_or(self.changes, |left| left.changes);
+        if now != self.seen_changes {
+            // Something was written since this search began.
+            let theirs =
+                (0..self.seen_docs).zip(&self.customer_of).filter(|(_, c)| **c == customer);
+            return theirs.filter(|&(place, _)| self.is_live(place)).count() as u32;
+        }
         let gone = self.left.as_ref().and_then(|left| left.customers.get(&customer));
         self.customers.get(&customer).map_or(0, |n| n - gone.unwrap_or(&0))
     }
@@ -434,22 +501,29 @@ impl WalLog {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Runs on this thread after each step in which a reader takes up many frames.
+    static BETWEEN_STEPS: std::cell::RefCell<Option<Box<dyn Fn()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn between_steps(run: Option<Box<dyn Fn()>>) {
+    BETWEEN_STEPS.set(run);
+}
+
 /// Documents in memory and their words.
 pub(crate) struct L0Table {
     /// Average field lengths that word counts here are scaled by. They stay the same for as long as
     /// the table has documents.
     avgdl: RwLock<[f32; 3]>,
-    count: AtomicUsize,
     inner: RwLock<L0Inner>,
 }
 
 impl L0Table {
     fn new(avgdl: [f32; 3]) -> Self {
-        Self {
-            avgdl: RwLock::new(avgdl),
-            count: AtomicUsize::new(0),
-            inner: RwLock::new(L0Inner::default()),
-        }
+        Self { avgdl: RwLock::new(avgdl), inner: RwLock::new(L0Inner::default()) }
     }
 
     /// How many documents came in, and the lengths of their fields added up.
@@ -460,7 +534,7 @@ impl L0Table {
 
     pub(crate) fn live_docs(&self) -> Vec<Arc<DocInput>> {
         let inner = self.inner.read();
-        inner.docs.iter().filter(|d| d.live).map(|d| Arc::clone(&d.doc)).collect()
+        inner.docs.iter().filter(|d| d.gone == LIVE).map(|d| Arc::clone(&d.doc)).collect()
     }
 }
 
@@ -469,19 +543,23 @@ impl L0Table {
 pub(crate) struct Older {
     pub(crate) table: Arc<L0Table>,
     left: RwLock<Left>,
-    /// How many documents are left here and in the table for new ones. In one number, or one on its
-    /// way from here to there would count twice.
-    live: AtomicUsize,
+    /// How many documents it has.
+    docs: u32,
+    /// How many of them were live when the flush began.
+    live: usize,
     /// How long the log was when the last document came in.
     pub(crate) wal_end: u64,
 }
 
 /// The documents of a table that were deleted, or replaced by one in the next table, since a flush
-/// began.
+/// began. On a cache line of its own, as `L0Inner`.
+#[repr(align(128))]
 struct Left {
-    /// Whether the document at each place has.
-    places: Vec<bool>,
+    /// For the document at each place, the change of the next table that did it, or `LIVE`.
+    places: Vec<u32>,
     count: usize,
+    /// The last change of the next table that this has.
+    changes: u32,
     /// How many of each customer.
     customers: FxHashMap<u32, u32>,
 }
@@ -491,7 +569,8 @@ impl Left {
         let Some(&place) = table.id_to_local.get(&id) else {
             return;
         };
-        if !std::mem::replace(&mut self.places[place as usize], true) {
+        if table.docs[place as usize].gone == LIVE && self.places[place as usize] == LIVE {
+            self.places[place as usize] = self.changes;
             self.count += 1;
             let customer = table.docs[place as usize].doc.tenant_id;
             *self.customers.entry(customer).or_default() += 1;
@@ -505,7 +584,7 @@ impl Older {
         let left = self.left.read();
         let table = self.table.inner.read();
         let docs = table.docs.iter().zip(&left.places);
-        docs.filter(|(_, gone)| **gone).map(|(d, _)| d.doc.id).collect()
+        docs.filter(|(_, left)| **left != LIVE).map(|(d, _)| d.doc.id).collect()
     }
 }
 
@@ -514,13 +593,26 @@ impl Older {
 /// New ones go into `fresh`. A flush first puts an empty table there and moves the one before it, so
 /// that writes go on meanwhile and nothing is kept twice. Locks are taken in the order `Older::left`,
 /// older table, fresh table. Nothing holds one while it waits for the disk.
+///
+/// This is the memory at one moment: `newest` gives it with what was written since. A search takes
+/// many steps, and writes go on between them. It finds what there was when it began.
 pub struct L0Memtable {
     fresh: Arc<L0Table>,
     older: Option<Arc<Older>>,
-    /// The older table until the last flush, while a search that began before its end still reads it
-    /// together with `fresh`.
-    before: Weak<Older>,
     wal: Arc<WalLog>,
+    seen: Seen,
+}
+
+/// How much of the tables belongs to a moment.
+#[derive(Clone, Copy, Default)]
+struct Seen {
+    /// The last change of the table for new documents, how many documents it had then, and how many of
+    /// them were live.
+    changes: u32,
+    docs: u32,
+    live: usize,
+    /// How many had left the older table.
+    left: usize,
 }
 
 impl fmt::Debug for L0Memtable {
@@ -559,9 +651,20 @@ impl L0Memtable {
         Self {
             fresh: Arc::new(L0Table::new(avgdl)),
             older: None,
-            before: Weak::new(),
             wal: Arc::new(log),
+            seen: Seen::default(),
         }
+    }
+
+    /// The memory as it is now.
+    pub(crate) fn newest(&self) -> Self {
+        let left = self.older.as_ref().map_or(0, |o| o.left.read().count);
+        let table = self.fresh.inner.read();
+        let seen =
+            Seen { changes: table.changes, docs: table.docs.len() as u32, live: table.live, left };
+        drop(table);
+        let (fresh, wal) = (Arc::clone(&self.fresh), Arc::clone(&self.wal));
+        Self { fresh, older: self.older.clone(), wal, seen }
     }
 
     pub(crate) const fn older(&self) -> Option<&Arc<Older>> {
@@ -578,29 +681,26 @@ impl L0Memtable {
     pub(crate) fn split(&self, wal_end: u64, avgdl: [f32; 3]) -> Self {
         debug_assert!(self.older.is_none(), "two flushes at once");
         let table = Arc::clone(&self.fresh);
-        let places = vec![false; table.inner.read().docs.len()];
-        let left = RwLock::new(Left { places, count: 0, customers: FxHashMap::default() });
+        let docs = self.seen.docs;
+        let places = vec![LIVE; docs as usize];
+        let left = Left { places, count: 0, changes: 0, customers: FxHashMap::default() };
         Self {
             fresh: Arc::new(L0Table::new(avgdl)),
             older: Some(Arc::new(Older {
                 table,
-                left,
-                live: AtomicUsize::new(self.len()),
+                left: RwLock::new(left),
+                docs,
+                live: self.seen.live,
                 wal_end,
             })),
-            before: Weak::new(),
             wal: Arc::clone(&self.wal),
+            seen: Seen::default(),
         }
     }
 
     /// Only what came in since `split`, with a log that has only that.
     pub(crate) fn without_older(&self, log: WalLog) -> Self {
-        Self {
-            fresh: Arc::clone(&self.fresh),
-            older: None,
-            before: self.older.as_ref().map_or_else(Weak::new, Arc::downgrade),
-            wal: Arc::new(log),
-        }
+        Self { fresh: Arc::clone(&self.fresh), older: None, wal: Arc::new(log), seen: self.seen }
     }
 
     /// Open or create an L0 memtable. When `writable` is `false`, replays any existing WAL
@@ -625,11 +725,11 @@ impl L0Memtable {
             }
         }
 
-        Ok((mem, ids.into_iter().collect(), committed_offset))
+        Ok((mem.newest(), ids.into_iter().collect(), committed_offset))
     }
 
     /// Applies the whole, undamaged frames at the start of `raw`, adds the document IDs they name
-    /// to `ids` and returns how many bytes they take.
+    /// to `ids` and returns how many bytes they take. `newest` has them.
     pub(crate) fn apply_frames(
         &self,
         raw: &[u8],
@@ -670,17 +770,22 @@ impl L0Memtable {
                 vec![prepare(&frames)]
             };
             self.apply_changes(groups, |id| ids.push(id));
+            #[cfg(test)]
+            BETWEEN_STEPS.with_borrow(|run| run.iter().for_each(|run| run()));
             if is_last {
                 return c;
             }
         }
     }
 
-    /// In this order, with both tables locked, so that a search finds each document once.
+    /// In this order, as one change, which only `newest` has.
     fn apply_changes(&self, groups: Vec<Prepared>, mut on_id: impl FnMut(u64)) {
-        let noted = self.older.clone().or_else(|| self.before.upgrade());
-        let mut older = noted.as_ref().map(|o| (o.left.write(), o.table.inner.read()));
+        let mut older = self.older.as_ref().map(|o| (o.left.write(), o.table.inner.read()));
         let mut fresh = self.fresh.inner.write();
+        fresh.changes += 1;
+        if let Some((left, _)) = &mut older {
+            left.changes = fresh.changes;
+        }
         let mut new = Vec::with_capacity(groups.len());
         for Prepared { changes, words } in groups {
             let mut places = Vec::with_capacity(changes.len());
@@ -692,7 +797,7 @@ impl L0Memtable {
                         id
                     }
                     Change::Delete(id) => {
-                        if let Some(slot) = fresh.id_to_local.remove(&id) {
+                        if let Some(&slot) = fresh.id_to_local.get(&id) {
                             fresh.retire(slot);
                         }
                         id
@@ -706,11 +811,6 @@ impl L0Memtable {
             new.push((places, words));
         }
         add_words(&mut fresh, &new);
-        let count = fresh.id_to_local.len();
-        self.fresh.count.store(count, Ordering::Release);
-        if let (Some(o), Some((left, table))) = (&noted, &older) {
-            o.live.store(table.id_to_local.len() - left.count + count, Ordering::Release);
-        }
     }
 
     /// The averages that new documents get.
@@ -720,8 +820,7 @@ impl L0Memtable {
 
     /// The averages of the document in a slot.
     pub(crate) fn avgdl_at(&self, slot: u32) -> [f32; 3] {
-        let in_older =
-            self.older.as_ref().filter(|o| (slot as usize) < o.table.inner.read().docs.len());
+        let in_older = self.older.as_ref().filter(|o| slot < o.docs);
         *in_older.map_or(&self.fresh, |o| &o.table).avgdl.read()
     }
 
@@ -741,12 +840,26 @@ impl L0Memtable {
 
     /// Everything in memory at one moment, for as long as no write needs it.
     pub(crate) fn read(&self) -> L0Parts<'_> {
-        let older = self.older.as_ref().map(|o| {
-            let left = Some(o.left.read());
-            L0Part { base: 0, left, inner: o.table.inner.read() }
+        let seen = self.seen;
+        let older = self.older.as_ref().map(|o| L0Part {
+            base: 0,
+            left: Some(o.left.read()),
+            inner: o.table.inner.read(),
+            seen_docs: o.docs,
+            seen_live: o.live - seen.left,
+            seen_changes: seen.changes,
+            last_gone: LIVE - 1,
         });
-        let base = older.as_ref().map_or(0, |o| o.docs.len() as u32);
-        L0Parts([older, Some(L0Part { base, left: None, inner: self.fresh.inner.read() })])
+        let fresh = L0Part {
+            base: self.older.as_ref().map_or(0, |o| o.docs),
+            left: None,
+            inner: self.fresh.inner.read(),
+            seen_docs: seen.docs,
+            seen_live: seen.live,
+            seen_changes: seen.changes,
+            last_gone: seen.changes,
+        };
+        L0Parts([older, Some(fresh)])
     }
 
     #[inline]
@@ -756,7 +869,7 @@ impl L0Memtable {
 
     #[inline]
     pub fn len(&self) -> usize {
-        self.older.as_ref().map_or(&self.fresh.count, |o| &o.live).load(Ordering::Acquire)
+        self.seen.live + self.older.as_ref().map_or(0, |o| o.live - self.seen.left)
     }
 
     /// Total allocated slots (live + overwritten dead slots) in L0, used to bound memtable bloat
@@ -792,8 +905,7 @@ impl L0Memtable {
             }
             all += here;
             let theirs = |p: &&L0Posting| {
-                part.customer_of[p.local_idx() as usize] == Some(customer)
-                    && part.left.as_ref().is_none_or(|left| !left.places[p.local_idx() as usize])
+                part.customer_of[p.local_idx() as usize] == customer && part.is_live(p.local_idx())
             };
             for (n, stem) in with.iter_mut().zip(stems) {
                 let list = part.postings.get(stem.as_ref()).map_or(&[][..], Vec::as_slice);
@@ -871,10 +983,10 @@ impl L0Memtable {
         }
         let parts = self.read();
         let found = parts.iter().find_map(|p| {
-            let &place = p.id_to_local.get(&doc_id)?;
-            p.is_live(place).then(|| &p.docs[place as usize])
+            let place = p.find(doc_id)?;
+            Some(DocInput::clone(&p.docs[place as usize].doc))
         });
-        found.map(|entry| DocInput::clone(&entry.doc))
+        found
     }
 
     /// What `read` makes of the document in a slot, which never changes once written.
@@ -1441,7 +1553,8 @@ impl<'a> FacetCounter<'a> {
 /// What a search asks of each document in one table.
 struct Wanted<'a> {
     part: &'a L0Part<'a>,
-    all_live: bool,
+    /// `None` when all are.
+    live: Option<Live<'a>>,
     /// `None` when it allows every document.
     filter: Option<&'a FilterSpec>,
     excluded: Vec<bool>,
@@ -1459,7 +1572,7 @@ impl<'a> Wanted<'a> {
     ) -> Self {
         Self {
             part,
-            all_live: part.len() == part.docs.len(),
+            live: (part.len() != part.docs.len()).then(|| part.live()),
             filter: (!filter.is_empty()).then_some(filter),
             excluded: part.excluded(exclude),
             field_mask,
@@ -1470,7 +1583,7 @@ impl<'a> Wanted<'a> {
     #[inline]
     fn allows(&self, place: u32) -> bool {
         !self.excluded.get(place as usize).is_some_and(|&excluded| excluded)
-            && (self.all_live || self.part.is_live(place))
+            && self.live.as_ref().is_none_or(|live| live.has(place))
             && self.filter.is_none_or(|f| f.matches_doc(&self.part.docs[place as usize].doc))
     }
 
@@ -1700,12 +1813,14 @@ impl<'a> Group<'a> {
 /// Puts a document into the table, all but its words. Returns its place.
 fn add_doc(table: &mut L0Inner, doc: Arc<DocInput>, lengths: [u16; 3]) -> u32 {
     let local_idx = table.docs.len() as u32;
-    if let Some(prev) = table.id_to_local.insert(doc.id, local_idx) {
-        table.retire(prev);
+    let before = table.id_to_local.insert(doc.id, local_idx).unwrap_or(NONE);
+    if before != NONE {
+        table.retire(before);
     }
+    table.live += 1;
     *table.customers.entry(doc.tenant_id).or_default() += 1;
-    table.customer_of.push(Some(doc.tenant_id));
-    table.docs.push(L0Doc { doc, live: true });
+    table.customer_of.push(doc.tenant_id);
+    table.docs.push(L0Doc { doc, gone: LIVE, before });
     for (sum, n) in table.lengths.iter_mut().zip(lengths) {
         *sum += u64::from(n);
     }

@@ -36,6 +36,8 @@ mod several;
 pub mod shm;
 mod source;
 mod syntax;
+#[cfg(test)]
+mod views;
 
 /// SemVer crate version (`CARGO_PKG_VERSION`).
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -1066,7 +1068,8 @@ impl EngineCore {
             manifest_segments: cur.manifest_segments.clone(),
             segments: cur.segments.clone(),
             tombstones: next_ts,
-            l0: Arc::clone(&cur.l0),
+            // In one step with the documents that this hides in segments.
+            l0: Arc::new(cur.l0.newest()),
             meta: next_meta,
         }));
     }
@@ -1409,19 +1412,6 @@ impl EngineCore {
     ) -> (Vec<SearchHit>, Option<HitPages>) {
         self.maybe_refresh_reader();
         HitPages::first(self, req, limit)
-    }
-
-    /// The snapshot, and what `look` sees in it while nobody writes. A write changes the documents in
-    /// memory first and then the snapshot. Building a large segment also takes the lock, for longer than
-    /// a search should wait, and changes neither until its end.
-    pub(crate) fn between_writes<T>(
-        &self,
-        look: impl FnOnce(&EngineSnapshot) -> T,
-    ) -> (Arc<EngineSnapshot>, T) {
-        let _no_writes = self.write_lock.try_lock_for(std::time::Duration::from_millis(5));
-        let snap = self.snap.load_full();
-        let seen = look(&snap);
-        (snap, seen)
     }
 
     /// The hits after the last page, and how to read those after them, if there are more.

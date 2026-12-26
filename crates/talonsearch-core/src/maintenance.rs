@@ -380,7 +380,7 @@ impl EngineCore {
     }
 
     /// Lets new documents go into an empty table from now on, and returns the one before it.
-    fn split_l0(&self) -> Option<Arc<Older>> {
+    pub(crate) fn split_l0(&self) -> Option<Arc<Older>> {
         let _w = self.write_lock.lock();
         let s = self.snap.load_full();
         if s.l0.is_empty() && s.wal_offset == 0 {
@@ -456,7 +456,6 @@ impl EngineCore {
         next.extend(cur.wal_offset)?;
         let tail = next.with(|log| cur.l0.without_older(log));
         let gone = older.gone();
-        // From here on only searches hold it, so writes note what leaves it only for them.
         drop(older);
         let flushed = self.publish_flushed_locked(&cur, built, tail, &gone)?;
         Ok((true, flushed))
@@ -1868,20 +1867,16 @@ pub(crate) mod tests {
         eng.upsert_batch_live(vec![doc(3, 3), doc(5, 3), doc(31, 3)]).unwrap();
         eng.delete_live(6).unwrap();
         held(&before, &at_first);
-        let now = |id| match id {
-            3 | 5 | 31 => (id, 3),
-            30 => (id, 2),
-            _ => (id, 1),
-        };
-        let mixed: Vec<_> =
-            (2..=20).chain([30, 31]).filter(|id| ![4, 6].contains(id)).map(now).collect();
-        held(&during, &mixed);
+        let year = |id| if [3, 30].contains(&id) { 2 } else { 1 };
+        let then: Vec<_> =
+            (2..=20).chain([30]).filter(|id| *id != 4).map(|id| (id, year(id))).collect();
+        held(&during, &then);
 
         let after = eng.snap.load_full();
         eng.flush_l0(1).unwrap();
         eng.upsert_batch_live(vec![doc(3, 4), doc(7, 4), doc(30, 4)]).unwrap();
         held(&before, &at_first);
-        held(&during, &mixed);
+        held(&during, &then);
         held(&after, &[(3, 3), (5, 3), (30, 2), (31, 3)]);
         assert_eq!(eng.search_parsed("q", 100).hits.len(), 20);
     }
