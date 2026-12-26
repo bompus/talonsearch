@@ -39,7 +39,7 @@ def ids_request(
 ) -> str:
     """The JSON that asks for the IDs of all documents that a search matches."""
     request = {
-        "q" if isinstance(query, str) else "query": query,
+        **({"q": query} if isinstance(query, str) else {"query": dict(query)}),
         "filter": filter,
         "exclude_terms": exclude_terms,
         "field_weights": field_weights,

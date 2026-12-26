@@ -9,6 +9,7 @@ import time
 import unittest
 from array import array
 from pathlib import Path
+from types import MappingProxyType
 from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -56,6 +57,8 @@ class TalonPythonClientTest(unittest.TestCase):
         self.assertEqual((len(found["ids"]), found["total_hits"]), (3, 5))
         every = idx.search_ids({"kind": "prefix", "prefix": "it"}, filter={"account_id": 0})
         self.assertEqual(sorted(every["ids"]), [f"p-{i}" for i in range(5)])
+        view = MappingProxyType({"kind": "prefix", "prefix": "it"})
+        self.assertEqual(idx.search_ids(view)["total_hits"], 5)
         typo = idx.search_ids("enamle", correct_typos=True)
         corrected = [{"word": "enamle", "taken_for": "enamel"}]
         self.assertEqual(typo, {"ids": [MUG["uuid"]], "total_hits": 1, "corrected": corrected})
