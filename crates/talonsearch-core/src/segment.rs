@@ -880,42 +880,59 @@ pub fn build_segments_from_jsonl(
     num_threads: usize,
 ) -> io::Result<Vec<(String, SegmentMeta)>> {
     fs::create_dir_all(root_dir)?;
-    let mut waves = Waves::open(jsonl_path, WAVE_TARGET_BYTES)?;
-    // One thread pool for all waves.
-    let threads = (waves.current().len() / (256 * 1024)).clamp(1, num_threads.max(1));
-    let pool =
-        rayon::ThreadPoolBuilder::new().num_threads(threads).build().map_err(io::Error::other)?;
-    // Several segments share the dictionary of the first, so that a search unpacks all with one. That
-    // of a single segment is learned beside the first step of its build.
-    let shared_dict = (!waves.is_last()).then(|| {
-        train_docstore_dict_from_jsonl(waves.current(), schema.normalized_docstore_block_size())
-    });
-    let shared_cdict = shared_dict.as_ref().filter(|d| !d.is_empty()).map(|d| PackDict::new(d));
-    let shared_dict = shared_dict.as_deref().map(|dict| (dict, shared_cdict.as_ref()));
+    let mut waves = Waves::open(jsonl_path, WAVE_TARGET_BYTES, sort_keys)?;
+    let threads_for = |bytes: usize| (bytes / (256 * 1024)).clamp(1, num_threads.max(1));
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(threads_for(waves.size_at_most()))
+        .build()
+        .map_err(io::Error::other)?;
+    let mut keys = waves.advance(&pool)?;
+    let threads = threads_for(waves.current().len());
+    // All segments share the dictionary of the first, so that a search unpacks them with one.
+    let mut dict = None;
 
     let mut out = Vec::new();
     loop {
         let name = format!("seg_{}", first_seg_id + out.len() as u64);
         let dir = root_dir.join(&name);
         fs::create_dir_all(&dir)?;
-        let read = read_wave(waves.current(), &dir, schema, &pool, threads, shared_dict)?;
-        let is_last = waves.is_last();
-        let write = || match read {
-            Some((raw, chunks)) => {
-                finalize_chunks_to_segment(raw, &pool, threads, chunks, &dir, schema)
-            }
-            None => build_empty_segment(&dir, schema),
+        let lines = waves.current();
+        let learn = || {
+            let block_size = schema.normalized_docstore_block_size();
+            let learned = train_docstore_dict_from_jsonl(lines, block_size);
+            let ready = (!learned.is_empty()).then(|| PackDict::new(&learned));
+            (learned, ready)
         };
-        // The lines are not needed any more. A packed file is unpacked beside the writing, into the
-        // same memory.
-        let (meta, next) = if waves.advance_takes_time() {
-            pool.join(write, || waves.advance())
+        let (learned, sorted) =
+            pool.join(|| dict.is_none().then(learn), || merge_sort_keys(lines, keys));
+        let (dict, ready) = &*dict.get_or_insert_with(|| learned.unwrap_or_default());
+        let sorted = sorted?;
+        let chunks = if sorted.is_empty() {
+            Vec::new()
         } else {
-            let next = waves.advance();
-            (write(), next)
+            fs::write(dir.join("docstore.dict"), dict)?;
+            split_wave(lines, &sorted, schema, &pool, threads, ready.as_ref())?
+        };
+        let raw = sorted.iter().map(|k| (k.end - k.start) as u64).sum();
+        drop(sorted);
+        let write = || {
+            if chunks.is_empty() {
+                return build_empty_segment(&dir, schema);
+            }
+            finalize_chunks_to_segment(raw, &pool, threads, chunks, &dir, schema)
+        };
+        let is_last = waves.is_last();
+        waves.release();
+        // A packed file is unpacked beside the writing.
+        let (meta, next) = if is_last {
+            (write(), Ok(Vec::new()))
+        } else if waves.is_packed() {
+            pool.join(write, || waves.advance(&pool))
+        } else {
+            (write(), waves.advance(&pool))
         };
         out.push((name, meta?));
-        next?;
+        keys = next?;
         trim_allocator();
         if is_last {
             return Ok(out);
@@ -923,109 +940,57 @@ pub fn build_segments_from_jsonl(
     }
 }
 
-/// Splits the lines of a wave into words. `None` when it has no documents.
-fn read_wave(
+/// Where the documents in some lines of a wave are and what they are sorted by.
+fn sort_keys(lines: &[u8], at: usize) -> io::Result<Vec<SortLineKey>> {
+    let mut keys = extract_sort_keys_slice(lines, 0, lines.len())?;
+    for key in &mut keys {
+        (key.start, key.end) = (key.start + at, key.end + at);
+    }
+    Ok(keys)
+}
+
+/// The keys of all documents of a wave, in the order of the segment. Of several with the same ID only
+/// the last one in the file.
+fn merge_sort_keys(
     data: &[u8],
-    index_dir: &Path,
+    found: Vec<io::Result<Vec<SortLineKey>>>,
+) -> io::Result<Vec<SortLineKey>> {
+    let found = found.into_iter().collect::<io::Result<Vec<_>>>()?;
+    let mut keys = found.concat();
+    drop(found);
+    let mut seen_ids = rustc_hash::FxHashSet::with_capacity_and_hasher(keys.len(), FxBuildHasher);
+    let mut keep = vec![false; keys.len()];
+    for (key, keep) in keys.iter().zip(&mut keep).rev() {
+        *keep = seen_ids.insert(key.ext_id);
+        if !*keep {
+            // It is left out, but a line that cannot be read still fails the build.
+            parse_line(data, key)?;
+        }
+    }
+    if seen_ids.len() < keys.len() {
+        let mut keep = keep.into_iter();
+        keys.retain(|_| keep.next().unwrap_or(true));
+    }
+    drop(seen_ids);
+    keys.par_sort_unstable_by_key(|k| (k.tenant_id, k.status_key, k.year_rev, k.ext_id));
+    Ok(keys)
+}
+
+/// Splits the documents of a wave into words.
+fn split_wave(
+    data: &[u8],
+    keys: &[SortLineKey],
     schema: &IndexSchema,
     pool: &rayon::ThreadPool,
     threads: usize,
-    shared_dict: Option<(&[u8], Option<&PackDict>)>,
-) -> io::Result<Option<(u64, Vec<ChunkOutput>)>> {
-    // Overlap Zstd dictionary training with Pass-1 sort-key extraction in parallel when not shared.
-    let block_size = schema.normalized_docstore_block_size();
-    let raw_slices = split_into_ranges(data, threads);
-    let (owned_dict, per_slice_keys): (Vec<u8>, Vec<io::Result<Vec<SortLineKey>>>) =
-        if shared_dict.is_some() {
-            let keys = pool.install(|| {
-                raw_slices.par_iter().map(|&(s, e)| extract_sort_keys_slice(data, s, e)).collect()
-            });
-            (Vec::new(), keys)
-        } else {
-            pool.install(|| {
-                rayon::join(
-                    || train_docstore_dict_from_jsonl(data, block_size),
-                    || {
-                        raw_slices
-                            .par_iter()
-                            .map(|&(s, e)| extract_sort_keys_slice(data, s, e))
-                            .collect()
-                    },
-                )
-            })
-        };
-
-    // Propagate every parse error BEFORE checking emptiness so malformed JSONL never builds empty.
-    let mut validated: Vec<Vec<SortLineKey>> = Vec::with_capacity(per_slice_keys.len());
-    let mut total_k = 0usize;
-    for r in per_slice_keys {
-        let v = r?;
-        total_k += v.len();
-        validated.push(v);
-    }
-    if total_k == 0 {
-        return Ok(None);
-    }
-
-    let owned_cdict = if shared_dict.is_none() && !owned_dict.is_empty() {
-        Some(PackDict::new(&owned_dict))
-    } else {
-        None
-    };
-    let (dict_bytes, docstore_cdict): (&[u8], Option<&PackDict>) = match shared_dict {
-        Some((db, cd)) => (db, cd),
-        None => (&owned_dict, owned_cdict.as_ref()),
-    };
-    fs::write(index_dir.join("docstore.dict"), dict_bytes)?;
-
-    let mut all_keys: Vec<SortLineKey> = Vec::with_capacity(total_k);
-    for v in validated {
-        all_keys.extend(v);
-    }
-    // Deduplicate duplicate external IDs within the wave (last-write-wins by file order) so
-    // every segment contains at most one internal ordinal per external ID.
-    let mut seen_ids =
-        rustc_hash::FxHashSet::with_capacity_and_hasher(all_keys.len(), FxBuildHasher);
-    let mut keep = vec![false; all_keys.len()];
-    let mut dup_count = 0usize;
-    for i in (0..all_keys.len()).rev() {
-        if seen_ids.insert(all_keys[i].ext_id) {
-            keep[i] = true;
-        } else {
-            dup_count += 1;
-            // It is left out, but a line that cannot be read still fails the build.
-            parse_line(data, &all_keys[i])?;
-        }
-    }
-    drop(seen_ids);
-    if dup_count > 0 {
-        let mut wi = 0usize;
-        for ri in 0..all_keys.len() {
-            if keep[ri] {
-                all_keys[wi] = all_keys[ri];
-                wi += 1;
-            }
-        }
-        all_keys.truncate(wi);
-    }
+    dict: Option<&PackDict>,
+) -> io::Result<Vec<ChunkOutput>> {
+    let chunks = partition_count(keys.len(), threads, schema.normalized_docstore_block_size());
     pool.install(|| {
-        all_keys.par_sort_unstable_by_key(|k| (k.tenant_id, k.status_key, k.year_rev, k.ext_id));
-    });
-    let key_chunks = partition_count(all_keys.len(), threads, block_size);
-    let chunk_results: Vec<io::Result<ChunkOutput>> = pool.install(|| {
-        key_chunks
-            .par_iter()
-            .map(|&(ks, ke)| {
-                process_chunk_sorted_lines(data, &all_keys[ks..ke], schema, docstore_cdict)
-            })
-            .collect()
-    });
-    let mut chunks = Vec::with_capacity(chunk_results.len());
-    for res in chunk_results {
-        chunks.push(res?);
-    }
-    let raw = all_keys.iter().map(|k| (k.end - k.start) as u64).sum();
-    Ok(Some((raw, chunks)))
+        let read = |&(from, to)| process_chunk_sorted_lines(data, &keys[from..to], schema, dict);
+        // The first error in the order of the chunks, whichever thread ends first.
+        chunks.par_iter().map(read).collect::<Vec<_>>().into_iter().collect()
+    })
 }
 
 fn merge_filter_map<K: Eq + Hash + Clone>(
@@ -1829,27 +1794,6 @@ impl<'a> ShardWriter<'a> {
         );
         (terms, title_terms)
     }
-}
-
-/// Where the first line after `from` starts, or the end of `data`.
-fn next_line(data: &[u8], from: usize) -> usize {
-    let rest = data.get(from..).unwrap_or_default();
-    rest.iter().position(|&b| b == b'\n').map_or(data.len(), |off| from + off + 1)
-}
-
-/// Cuts `data` at line ends into up to `count` ranges of about the same size.
-fn split_into_ranges(data: &[u8], count: usize) -> Vec<(usize, usize)> {
-    let mut ranges = Vec::with_capacity(count);
-    let mut start = 0;
-    for i in 1..=count {
-        let near = data.len() * i / count;
-        if near > start {
-            let end = next_line(data, near);
-            ranges.push((start, end));
-            start = end;
-        }
-    }
-    ranges
 }
 
 #[derive(Debug, Clone, Copy)]

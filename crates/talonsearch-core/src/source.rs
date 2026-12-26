@@ -1,6 +1,8 @@
 //! Files that a caller loads, as they are or packed with zstd.
 
-use memmap2::Mmap;
+use memmap2::{Mmap, MmapMut};
+use parking_lot::Mutex;
+use rayon::prelude::*;
 use std::fs::File;
 use std::io::{self, BufReader, Cursor, Read};
 use std::path::Path;
@@ -33,13 +35,17 @@ pub fn unpacked<'a>(mut input: impl Read + Send + 'a) -> io::Result<Box<dyn Read
     Ok(Box::new(whole))
 }
 
+/// What is found in lines that begin at a place in their wave. The lines are whole.
+type Look<T> = fn(lines: &[u8], at: usize) -> T;
+
 /// The lines of a file, a wave at a time. A wave has a little more than the wanted size.
-pub(crate) struct Waves {
+pub(crate) struct Waves<T> {
     lines: Lines,
     target: usize,
     /// The current wave.
     start: usize,
     end: usize,
+    look: Look<T>,
 }
 
 enum Lines {
@@ -47,9 +53,57 @@ enum Lines {
     /// Holds the current wave, and the little that was read after it.
     Packed {
         input: Box<dyn Read + Send>,
-        read: Vec<u8>,
+        room: Room,
         has_ended: bool,
     },
+}
+
+/// Memory for the text of a wave, in large pages where the system has them. It hands those out much
+/// faster than small ones, and only when they are written to.
+#[derive(Default)]
+struct Room {
+    map: Option<MmapMut>,
+    len: usize,
+}
+
+impl Room {
+    fn read(&self) -> &[u8] {
+        self.map.as_ref().map_or(&[], |map| &map[..self.len])
+    }
+
+    /// The memory, with room for `size` bytes, of which the first `len` are read.
+    fn of_size(&mut self, size: usize) -> io::Result<&mut [u8]> {
+        if self.map.as_ref().is_none_or(|map| map.len() < size) {
+            let mut map = MmapMut::map_anon(size.max(self.len * 2))?;
+            #[cfg(target_os = "linux")]
+            let _ = map.advise(memmap2::Advice::HugePage);
+            map[..self.len].copy_from_slice(self.read());
+            self.map = Some(map);
+        }
+        Ok(self.map.as_deref_mut().unwrap_or_default())
+    }
+
+    /// Drops the first bytes and moves the rest to the start.
+    fn drain(&mut self, count: usize) {
+        if let Some(map) = &mut self.map {
+            map.copy_within(count..self.len, 0);
+        }
+        self.len -= count;
+    }
+}
+
+/// Fills `to`, or less of it when the input ends. Returns how much.
+fn fill(input: &mut impl Read, to: &mut [u8]) -> io::Result<usize> {
+    let mut count = 0;
+    while count < to.len() {
+        match input.read(&mut to[count..]) {
+            Ok(0) => break,
+            Ok(n) => count += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(count)
 }
 
 /// Where the first line that begins after `from` begins.
@@ -58,29 +112,41 @@ fn line_after(data: &[u8], from: usize) -> Option<usize> {
     rest.iter().position(|&b| b == b'\n').map(|at| from + at + 1)
 }
 
-impl Waves {
-    /// Opens a file at its first wave.
-    pub(crate) fn open(path: &Path, target: usize) -> io::Result<Self> {
+impl<T: Send> Waves<T> {
+    /// Opens a file, before its first wave.
+    pub(crate) fn open(path: &Path, target: usize, look: Look<T>) -> io::Result<Self> {
         let mut file = File::open(path)?;
         let mut start = Vec::with_capacity(4);
         file.by_ref().take(4).read_to_end(&mut start)?;
         let lines = if start.is_empty() || is_packed(&start) {
             let input = unpacked(BufReader::with_capacity(PIECE, File::open(path)?))?;
-            Lines::Packed { input, read: Vec::new(), has_ended: false }
+            Lines::Packed { input, room: Room::default(), has_ended: start.is_empty() }
         } else {
             #[expect(unsafe_code, reason = "read-only mmap of an input file that nobody writes")]
             Lines::Mapped(unsafe { Mmap::map(&file)? })
         };
-        let mut waves = Self { lines, target, start: 0, end: 0 };
-        waves.advance()?;
-        Ok(waves)
+        Ok(Self { lines, target, start: 0, end: 0, look })
     }
 
-    /// The lines of the current wave. None when the file has none, or after the last.
+    /// How large a wave can be, for all that is known without unpacking the file.
+    pub(crate) fn size_at_most(&self) -> usize {
+        match &self.lines {
+            Lines::Mapped(map) => map.len(),
+            Lines::Packed { has_ended, .. } => {
+                if *has_ended {
+                    0
+                } else {
+                    usize::MAX
+                }
+            }
+        }
+    }
+
+    /// The lines of the current wave. None when the file has none.
     pub(crate) fn current(&self) -> &[u8] {
         match &self.lines {
             Lines::Mapped(map) => &map[self.start..self.end],
-            Lines::Packed { read, .. } => &read[self.start..self.end],
+            Lines::Packed { room, .. } => &room.read()[self.start..self.end],
         }
     }
 
@@ -88,55 +154,115 @@ impl Waves {
     pub(crate) fn is_last(&self) -> bool {
         match &self.lines {
             Lines::Mapped(map) => self.end == map.len(),
-            Lines::Packed { read, has_ended, .. } => *has_ended && self.end == read.len(),
+            Lines::Packed { room, has_ended, .. } => *has_ended && self.end == room.len,
         }
     }
 
-    /// Whether `advance` has something to unpack.
-    pub(crate) fn advance_takes_time(&self) -> bool {
-        matches!(self.lines, Lines::Packed { .. }) && !self.is_last()
+    /// Whether the file is packed, so that the next wave can be unpacked before it is needed.
+    pub(crate) const fn is_packed(&self) -> bool {
+        matches!(self.lines, Lines::Packed { .. })
     }
 
-    /// Goes to the next wave, and gives back the memory of this one.
-    pub(crate) fn advance(&mut self) -> io::Result<()> {
+    /// Gives back the memory of the current wave, or keeps it for the next one.
+    pub(crate) fn release(&mut self) {
         let is_last = self.is_last();
         match &mut self.lines {
-            Lines::Mapped(map) => {
-                release(map, self.start, self.end);
-                self.start = self.end;
-                self.end = line_after(map, self.start + self.target).unwrap_or(map.len());
-            }
-            Lines::Packed { read, .. } if is_last => {
-                *read = Vec::new();
+            Lines::Mapped(map) => release(map, self.start, self.end),
+            Lines::Packed { room, .. } if is_last => {
+                *room = Room::default();
                 self.end = 0;
             }
-            Lines::Packed { input, read, has_ended } => {
-                read.drain(..self.end);
-                let (mut end, mut searched) = (None, self.target);
+            Lines::Packed { .. } => {}
+        }
+    }
+
+    /// Goes to the next wave, and gives what `look` finds in it, in the order of the lines. The lines
+    /// of a packed file are looked at while more of them are unpacked.
+    pub(crate) fn advance(&mut self, pool: &rayon::ThreadPool) -> io::Result<Vec<T>> {
+        let look = self.look;
+        match &mut self.lines {
+            Lines::Mapped(map) => {
+                self.start = self.end;
+                self.end = line_after(map, self.start + self.target).unwrap_or(map.len());
+                let wave = &map[self.start..self.end];
+                let ranges = split_into_ranges(wave, pool.current_num_threads());
+                Ok(pool.install(|| {
+                    ranges.par_iter().map(|&(from, to)| look(&wave[from..to], from)).collect()
+                }))
+            }
+            Lines::Packed { input, room, has_ended } => {
+                room.drain(self.end);
+                let (found, mut seen) = (Mutex::new(Vec::new()), 0);
+                let add = |lines: &[u8], at: usize| {
+                    let new = look(lines, at);
+                    found.lock().push((at, new));
+                };
+                // All lines that end before `target` are of this wave.
+                let (mut len, target) = (room.len, self.target);
+                let mut rest = &mut room.of_size(target + PIECE)?[..target.max(len)];
+                pool.in_place_scope(|scope| {
+                    let add = &add;
+                    while !*has_ended && len < target {
+                        let to = &mut rest[len - seen..];
+                        let wanted = to.len().min(PIECE);
+                        let count = fill(input, &mut to[..wanted])?;
+                        (len, *has_ended) = (len + count, count < wanted);
+                        let read = &rest[..len - seen];
+                        if let Some(end) = read.iter().rposition(|&b| b == b'\n') {
+                            let (lines, later) = rest.split_at_mut(end + 1);
+                            let at = seen;
+                            scope.spawn(move |_| add(lines, at));
+                            (seen, rest) = (at + end + 1, later);
+                        }
+                    }
+                    io::Result::Ok(())
+                })?;
+                room.len = len;
+                let (mut end, mut searched) = (None, target);
                 loop {
                     if end.is_none() {
-                        end = line_after(read, searched);
-                        searched = searched.max(read.len());
+                        end = line_after(room.read(), searched);
+                        searched = searched.max(room.len);
                     }
                     // Up to the start of the next wave, to know whether there is one.
-                    if *has_ended || end.is_some_and(|end| end < read.len()) {
+                    if *has_ended || end.is_some_and(|end| end < room.len) {
                         break;
                     }
-                    if read.len() / LONGEST > self.target.max(PIECE) {
+                    if room.len / LONGEST > target.max(PIECE) {
                         return Err(io::Error::new(
                             io::ErrorKind::InvalidData,
                             "a line of the packed file is too long",
                         ));
                     }
-                    let wanted = self.target.saturating_sub(read.len()) + PIECE;
-                    read.reserve_exact(wanted);
-                    *has_ended = input.take(wanted as u64).read_to_end(read)? < wanted;
+                    let len = room.len;
+                    let count = fill(input, &mut room.of_size(len + PIECE)?[len..len + PIECE])?;
+                    (room.len, *has_ended) = (len + count, count < PIECE);
                 }
-                self.end = end.unwrap_or(read.len());
+                self.end = end.unwrap_or(room.len);
+                if seen < self.end {
+                    add(&room.read()[seen..self.end], seen);
+                }
+                let mut found = found.into_inner();
+                found.sort_unstable_by_key(|(at, _)| *at);
+                Ok(found.into_iter().map(|(_, new)| new).collect())
             }
         }
-        Ok(())
     }
+}
+
+/// Cuts `data` at line ends into up to `count` ranges of about the same size.
+fn split_into_ranges(data: &[u8], count: usize) -> Vec<(usize, usize)> {
+    let mut ranges = Vec::with_capacity(count);
+    let mut start = 0;
+    for i in 1..=count {
+        let near = data.len() * i / count;
+        if near > start {
+            let end = line_after(data, near).unwrap_or(data.len());
+            ranges.push((start, end));
+            start = end;
+        }
+    }
+    ranges
 }
 
 /// Lets the system take back the pages of a file that were read. Without this they count as this
@@ -165,15 +291,23 @@ mod tests {
         path
     }
 
+    /// All waves, after a check that `look` saw each line once, whole and in order.
     fn waves(path: &Path, target: usize) -> std::io::Result<Vec<Vec<u8>>> {
-        let mut waves = Waves::open(path, target)?;
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(3).build().unwrap();
+        let mut waves = Waves::open(path, target, |lines, at| (at, lines.to_vec()))?;
         let mut all = Vec::new();
         loop {
-            all.push(waves.current().to_vec());
+            let mut seen = Vec::new();
+            for (at, lines) in waves.advance(&pool)? {
+                assert_eq!(at, seen.len());
+                assert!(at == 0 || seen.ends_with(b"\n"));
+                seen.extend_from_slice(&lines);
+            }
+            assert_eq!(seen, waves.current());
+            all.push(seen);
             let is_last = waves.is_last();
-            waves.advance()?;
+            waves.release();
             if is_last {
-                assert!(waves.current().is_empty() && waves.is_last());
                 return Ok(all);
             }
         }
