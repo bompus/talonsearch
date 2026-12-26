@@ -604,6 +604,8 @@ class TalonPythonClientTest(unittest.TestCase):
                         hit = emb.search_structured(req)["hits"][0]
                         parts = [p["part"] for p in hit["explanation"]["parts"]]
                         self.assertEqual((hit["id"], parts), (10, ["emb*", "embedded"]))
+                        cut = part("phrase", terms=["mbedd"], open_start=True, open_end=True)
+                        self.assertEqual(emb.search_structured({"query": cut})["hits"][0]["id"], 10)
                         combined["none"] = combined["all"]
                         self.assertEqual(emb.search_structured(req)["hits"], [])
                         self.assertEqual(http.search_structured("articles", req)["hits"], [])

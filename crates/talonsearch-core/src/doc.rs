@@ -319,6 +319,12 @@ pub enum QueryKind {
         terms: Vec<String>,
         #[serde(default)]
         slop: u32,
+        /// The first word may be the end of a longer one, as in `"*foo bar"`.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        open_start: bool,
+        /// The last word may be the start of a longer one, as in `"foo bar*"`.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        open_end: bool,
         #[serde(default)]
         field_mask: FieldMask,
         #[serde(default)]

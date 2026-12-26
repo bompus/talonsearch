@@ -76,6 +76,8 @@ function exerciseMapped(callable $call, string $label): void
     assertTrue(str_contains($message(fn() => $call('msearch', [['q' => 'mug', 'facets' => true]])), 'did you mean `need_facets`?'), "{$label}: unknown option in msearch");
     $start = ['kind' => 'prefix', 'prefix' => 'enam'];
     $phrase = ['kind' => 'phrase', 'terms' => ['mug', 'enamel']];
+    $cut = ['kind' => 'phrase', 'terms' => ['namel', 'mu'], 'open_start' => true, 'open_end' => true];
+    assertTrue($call('searchStructured', ['query' => $cut])['hits'][0]['id'] === $mug['uuid'], "{$label}: phrase that is cut");
     foreach ([[$phrase, $mug['uuid']], [$start, null]] as [$none, $id]) {
         $combined = ['kind' => 'combined', 'all' => [$start], 'none' => [$none], 'prefer' => [$phrase]];
         assertTrue(($call('searchStructured', ['query' => $combined])['hits'][0]['id'] ?? null) === $id, "{$label}: combined search");

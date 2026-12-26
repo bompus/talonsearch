@@ -4,6 +4,7 @@ mod combined_tests;
 mod complete;
 mod correct;
 mod cursor;
+mod cut_phrase;
 mod expand;
 mod filter;
 mod ids;
@@ -874,7 +875,79 @@ fn rank(
             (flat_stems, HighlightMode::Terms, *highlight)
         }
 
-        QueryKind::Phrase { terms, slop, field_mask, highlight } => {
+        QueryKind::Combined { highlight, .. }
+        | QueryKind::Phrase { open_start: true, highlight, .. }
+        | QueryKind::Phrase { open_end: true, highlight, .. } => {
+            let planner = plan::Planner {
+                segments,
+                l0,
+                schema,
+                analyzer,
+                documents: total_corpus_docs,
+                customer: req.filter.one_customer(),
+                weights: req.field_weights,
+                near: req.enable_proximity_boost,
+                keep: req.explain || *highlight,
+            };
+            let mut shown = Vec::new();
+            let plan = planner.plan(&req.query, &mut shown);
+            let sort_by = effective_sort(req);
+            let by_score = sort_by == SortBy::Relevance;
+            let count_all = req.need_exact_total || req.need_facets || !by_score;
+            run_segments_scored(
+                segments,
+                tombstones,
+                &req.filter,
+                &exclude_stems,
+                fetch_limit,
+                !count_all,
+                req.need_facets,
+                need_sort_year,
+                true,
+                &mut all_hits,
+                &mut total_hits,
+                &mut merged_facets,
+                recorder,
+                |seg_idx, seg, ts, filter_bm, filter_range, start, facet_bm_out| {
+                    combined::search_segment(
+                        seg,
+                        seg_idx,
+                        &plan,
+                        sort_by,
+                        filter_bm,
+                        filter_range,
+                        ts,
+                        fetch_limit,
+                        start,
+                        count_all,
+                        facet_bm_out,
+                    )
+                },
+            );
+            if !l0_empty {
+                let mut l0_fc = req.need_facets.then(FacetCounts::default);
+                let (l0_hits, l0_total) = combined::search_memory(
+                    l0,
+                    &plan,
+                    &req.filter,
+                    l0_exclude,
+                    sort_by,
+                    fetch_limit,
+                    l0_fc.as_mut(),
+                );
+                total_hits += l0_total;
+                all_hits.extend(l0_hits.into_iter().map(|h| in_memory_like_segments(h, !by_score)));
+                if let Some(fc) = l0_fc {
+                    merge_into_opt_facets(&mut merged_facets, fc);
+                }
+            }
+            if planner.keep {
+                combined_parts = Some(Box::new(parts::Combined { plan, shown }));
+            }
+            (Vec::new(), HighlightMode::Terms, *highlight)
+        }
+
+        QueryKind::Phrase { terms, slop, field_mask, highlight, .. } => {
             let stems: Vec<String> = terms.iter().map(|t| analyzer.stem_owned(t)).collect();
             let single_clean = single_clean && req.filter.one_customer().is_none();
             let (global_idfs, cached_seg_metas) = if single_clean || stems.is_empty() {
@@ -1093,76 +1166,6 @@ fn rank(
             );
             let stems = pattern_stems.iter().map(|s| s.stem.clone()).collect();
             (stems, HighlightMode::Typo(*field_mask), *highlight)
-        }
-
-        QueryKind::Combined { highlight, .. } => {
-            let planner = plan::Planner {
-                segments,
-                l0,
-                schema,
-                analyzer,
-                documents: total_corpus_docs,
-                customer: req.filter.one_customer(),
-                weights: req.field_weights,
-                near: req.enable_proximity_boost,
-                keep: req.explain || *highlight,
-            };
-            let mut shown = Vec::new();
-            let plan = planner.plan(&req.query, &mut shown);
-            let sort_by = effective_sort(req);
-            let by_score = sort_by == SortBy::Relevance;
-            let count_all = req.need_exact_total || req.need_facets || !by_score;
-            run_segments_scored(
-                segments,
-                tombstones,
-                &req.filter,
-                &exclude_stems,
-                fetch_limit,
-                !count_all,
-                req.need_facets,
-                need_sort_year,
-                true,
-                &mut all_hits,
-                &mut total_hits,
-                &mut merged_facets,
-                recorder,
-                |seg_idx, seg, ts, filter_bm, filter_range, start, facet_bm_out| {
-                    combined::search_segment(
-                        seg,
-                        seg_idx,
-                        &plan,
-                        sort_by,
-                        filter_bm,
-                        filter_range,
-                        ts,
-                        fetch_limit,
-                        start,
-                        count_all,
-                        facet_bm_out,
-                    )
-                },
-            );
-            if !l0_empty {
-                let mut l0_fc = req.need_facets.then(FacetCounts::default);
-                let (l0_hits, l0_total) = combined::search_memory(
-                    l0,
-                    &plan,
-                    &req.filter,
-                    l0_exclude,
-                    sort_by,
-                    fetch_limit,
-                    l0_fc.as_mut(),
-                );
-                total_hits += l0_total;
-                all_hits.extend(l0_hits.into_iter().map(|h| in_memory_like_segments(h, !by_score)));
-                if let Some(fc) = l0_fc {
-                    merge_into_opt_facets(&mut merged_facets, fc);
-                }
-            }
-            if planner.keep {
-                combined_parts = Some(Box::new(parts::Combined { plan, shown }));
-            }
-            (Vec::new(), HighlightMode::Terms, *highlight)
         }
 
         QueryKind::MatchAll => {

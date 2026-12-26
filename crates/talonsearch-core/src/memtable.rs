@@ -1736,6 +1736,24 @@ impl L0Memtable {
         }
     }
 
+    /// Adds the stems of the words that end with `end`.
+    pub(crate) fn collect_end_stems(
+        &self,
+        end: &str,
+        field_mask: FieldMask,
+        out: &mut FxHashSet<String>,
+    ) {
+        if self.is_empty() || end.is_empty() {
+            return;
+        }
+        for part in self.read().iter() {
+            let words = &part.surfaces;
+            for n in (0..part.seen_words).filter(|&n| words.word(n).ends_with(end)) {
+                words.collect(n, field_mask, part.last_gone, out);
+            }
+        }
+    }
+
     /// Adds the stems of the words that contain `needle`, which has two bytes or more.
     pub fn collect_infix_stems(
         &self,

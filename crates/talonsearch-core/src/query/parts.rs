@@ -24,7 +24,8 @@ pub(super) enum Mark {
     /// Every word that has this in it.
     Inside(String),
     Phrase {
-        stems: Vec<String>,
+        /// For each place of the phrase the stems that fit there.
+        words: Vec<Vec<String>>,
         slop: u32,
     },
 }
@@ -52,8 +53,11 @@ pub(super) struct Marker<'a> {
     analyzer: Analyzer,
     /// For each stem the numbers under which it is marked, each with its fields.
     stems: FxHashMap<&'a str, Vec<(usize, FieldMask)>>,
-    /// A number for each stem of a phrase.
-    in_phrases: FxHashMap<&'a str, usize>,
+    /// For each stem the places of phrases that it fits, each with a number.
+    in_phrases: FxHashMap<&'a str, Vec<usize>>,
+    /// For each part the numbers of its places.
+    numbers: Vec<Vec<usize>>,
+    places: usize,
     /// How many different things can be marked.
     count: usize,
 }
@@ -67,7 +71,10 @@ impl<'a> Marker<'a> {
     ) -> Self {
         let weights = req.field_weights.map(FieldWeights::sanitized);
         let mut stems: FxHashMap<&str, Vec<_>> = FxHashMap::default();
-        let mut in_phrases: FxHashMap<&str, usize> = FxHashMap::default();
+        let mut in_phrases: FxHashMap<&str, Vec<usize>> = FxHashMap::default();
+        // The same word in two places is looked for once.
+        let mut single: FxHashMap<&str, usize> = FxHashMap::default();
+        let (mut numbers, mut places) = (vec![Vec::new(); shown.len()], 0);
         // Each part has the number of its place, and each further word of a list one of its own.
         let mut count = shown.len();
         for (part, s) in shown.iter().enumerate() {
@@ -80,10 +87,21 @@ impl<'a> Marker<'a> {
                         stems.entry(&word.stem).or_default().push((number, s.fields));
                     }
                 }
-                Mark::Phrase { stems, .. } => {
-                    for stem in stems {
-                        let number = in_phrases.len();
-                        in_phrases.entry(stem).or_insert(number);
+                Mark::Phrase { words, .. } => {
+                    for words in words {
+                        let known =
+                            if let [one] = &words[..] { single.get(one.as_str()) } else { None };
+                        let number = known.copied().unwrap_or(places);
+                        numbers[part].push(number);
+                        if number == places {
+                            places += 1;
+                            if let [one] = &words[..] {
+                                single.insert(one, number);
+                            }
+                            for stem in words {
+                                in_phrases.entry(stem).or_default().push(number);
+                            }
+                        }
                     }
                 }
                 // They stand for every form of the words that fit.
@@ -94,7 +112,17 @@ impl<'a> Marker<'a> {
                 }
             }
         }
-        Self { shown, opts, weights, analyzer: Analyzer::new(stemmer), stems, in_phrases, count }
+        Self {
+            shown,
+            opts,
+            weights,
+            analyzer: Analyzer::new(stemmer),
+            stems,
+            in_phrases,
+            numbers,
+            places,
+            count,
+        }
     }
 
     /// What to mark in the text of a field: the matches of the parts that looked there.
@@ -106,7 +134,7 @@ impl<'a> Marker<'a> {
         }
         let mut marks: Vec<Found> = Vec::new();
         // For each stem of a phrase its places in the text.
-        let mut places: Vec<Vec<(usize, usize, usize)>> = vec![Vec::new(); self.in_phrases.len()];
+        let mut places: Vec<Vec<(usize, usize, usize)>> = vec![Vec::new(); self.places];
         // The patterns that a word fits as it is written.
         let mut fits: Vec<usize> = Vec::new();
         for_each_token_span(text, |at, start, end| {
@@ -143,7 +171,7 @@ impl<'a> Marker<'a> {
                     let known = self.stems.get(stem).into_iter().flatten();
                     let here = known.filter(|(n, fields)| fields.has(field) && !fits.contains(n));
                     marks.extend(here.map(|(number, _)| (start, end, *number)));
-                    if let Some(&number) = self.in_phrases.get(stem) {
+                    for &number in self.in_phrases.get(stem).into_iter().flatten() {
                         places[number].push((at, start, end));
                     }
                 });
@@ -151,9 +179,8 @@ impl<'a> Marker<'a> {
             true
         });
         for (part, s) in self.shown.iter().enumerate() {
-            if let (Mark::Phrase { stems, slop }, true) = (&s.mark, s.fields.has(field)) {
-                let lists: Vec<_> =
-                    stems.iter().map(|stem| &places[self.in_phrases[stem.as_str()]]).collect();
+            if let (Mark::Phrase { slop, .. }, true) = (&s.mark, s.fields.has(field)) {
+                let lists: Vec<_> = self.numbers[part].iter().map(|&n| &places[n]).collect();
                 let Some((first, others)) = lists.split_first() else { continue };
                 let mut from = 0;
                 for &(at, start, end) in *first {

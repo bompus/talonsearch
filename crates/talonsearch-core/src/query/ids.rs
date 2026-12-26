@@ -383,7 +383,7 @@ enum Wanted {
     /// The same, with the words that patterns stand for. They are looked up in each segment already.
     Found(Expanded),
     Phrase(Vec<String>, u32),
-    /// The parts of a combined search.
+    /// The parts of a combined search, or a phrase with cut ends.
     Planned(Plan),
 }
 
@@ -402,7 +402,9 @@ impl Wanted {
         };
         match &req.query {
             QueryKind::MatchAll => Self::Everything,
-            QueryKind::Combined { .. } => {
+            QueryKind::Combined { .. }
+            | QueryKind::Phrase { open_start: true, .. }
+            | QueryKind::Phrase { open_end: true, .. } => {
                 let planner = Planner {
                     segments,
                     l0,
@@ -922,6 +924,8 @@ mod tests {
                 0 => QueryKind::MatchAll,
                 1 => QueryKind::Phrase {
                     terms: self.words(2),
+                    open_start: self.one_in(3),
+                    open_end: self.one_in(3),
                     slop: self.below(3) as u32,
                     field_mask,
                     highlight,

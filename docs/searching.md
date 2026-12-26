@@ -12,19 +12,20 @@
 
 ## Query syntax
 
-| Typed                                      | Finds                                                                              |
-| ------------------------------------------ | ---------------------------------------------------------------------------------- |
-| `paid leave`                               | any of the words. Documents with both, close together and in the title, come first |
-| `overtime AND california`                  | both words                                                                         |
-| `overtime OR leave`, `overtime \| leave`   | either word                                                                        |
-| `family -overtime`, `policy NOT draft`     | documents without the word, in any field                                           |
-| `"paid family leave"`                      | the words next to each other, in this order                                        |
-| `"family leave"~3`                         | the same with up to 3 words in between, 32 at most                                 |
-| `pol*`                                     | every word that starts with this                                                   |
-| `*ueen*`                                   | every word with this part, of two letters or more                                  |
-| `atendance~1`, `atendance~2`, `~atendance` | the word with one typo, or with two                                                |
-| `@title mug`, `@(title,code) mug`          | the word in these fields: `title`, `code`, `body`, or your names for them          |
-| `*`, or an empty text                      | everything, to filter, sort or count                                               |
+| Typed                                      | Finds                                                                                              |
+| ------------------------------------------ | -------------------------------------------------------------------------------------------------- |
+| `paid leave`                               | any of the words. Documents with both, close together and in the title, come first                 |
+| `overtime AND california`                  | both words                                                                                         |
+| `overtime OR leave`, `overtime \| leave`   | either word                                                                                        |
+| `family -overtime`, `policy NOT draft`     | documents without the word, in any field                                                           |
+| `"paid family leave"`                      | the words next to each other, in this order                                                        |
+| `"family leave"~3`                         | the same with up to 3 words in between, 32 at most                                                 |
+| `"*mily leav*"`                            | this piece of text wherever it stands: the first word can be cut at its start, the last at its end |
+| `pol*`                                     | every word that starts with this                                                                   |
+| `*ueen*`                                   | every word with this part, of two letters or more                                                  |
+| `atendance~1`, `atendance~2`, `~atendance` | the word with one typo, or with two                                                                |
+| `@title mug`, `@(title,code) mug`          | the word in these fields: `title`, `code`, `body`, or your names for them                          |
+| `*`, or an empty text                      | everything, to filter, sort or count                                                               |
 
 All of these go together:
 
@@ -51,6 +52,11 @@ All of these go together:
 More about patterns:
 
 - **Every form of a matching word:** a prefix, substring or typo finds a word with every form of it, as a search without them does: `leavin*`, `*eaving*` and `leavinx~1` match `leaving`, so they also find documents that only have `leave`. One document with `leaving` anywhere in the index is enough for that, also one outside your filter. In a search of `@title` or `@code`, that document must have it in its title or code. `"stemmer": "none"` turns that off. So customers who share an index can sometimes tell that another one uses a certain word, though never see a document outside their filter. Give customers who must not learn even that an index each
+- **A piece of text in quotes:** `"*foo bar*"` finds what `LIKE '%foo bar%'` finds. `"foo bar*"` and `"*foo bar"` leave one end open. Words in the middle stand whole, and a `*` anywhere else in quotes has no effect. One word, `"*foo*"`, is the same as `*foo*`. It differs from `LIKE` in these ways:
+  - Signs, spaces and capitals do not count: `"*foo bar*"` also finds `Foo-Bar` and `foo, bar`.
+  - It finds the other forms of the words too, as every search does: `"*id leave"` finds `paid leaving`, and `"*id leavin*"` finds `paid leave` once `leaving` is in the index. With `"stemmer": "none"` it does not.
+  - A single word that is cut at both ends needs two letters or more.
+  - It can stand beside other parts, with `~3`, and in a field: `@title "*foo bar*" AND nurse`. Beside other parts, each cut end counts as one of the 32 parts; with two or three letters it counts as 4, and with one letter as 8.
 - **One letter can be slow** in an index with very many different words, such as codes: about 150 ms for `1*` over 1.1 million codes in 10 million documents.
 - Typos are counted in UTF-8 bytes, in words of up to 63 bytes.
 
@@ -73,7 +79,7 @@ A search never fails on its signs, because people type all kinds of things: a si
 invalid search: `titel` at character 2: no field to search in has this name; did you mean `@title`?
 ```
 
-- **What it refuses:** fields that do not exist or have nothing after them, `title:mug`, quotes without a partner, `*` inside quotes, `AND`, `OR`, `|` or `NOT` without a word, parentheses without a partner or with nothing in them, `word~3`, `*a*`, `*mug`, and `*` beside words.
+- **What it refuses:** fields that do not exist or have nothing after them, `title:mug`, quotes without a partner, `*` in quotes anywhere but at the start of the first word or the end of the last, `AND`, `OR`, `|` or `NOT` without a word, parentheses without a partner or with nothing in them, `word~3`, `*a*`, `*mug`, and `*` beside words.
 - **What is easy to misread is refused too:** an excluded word right after `OR` or before it, and `a OR b AND NOT c`, which leaves `c` out of all results. Put what belongs together in parentheses.
 - **Where:** in every client and over HTTP, for searches as text. Over HTTP the answer is `400` with the code `invalid_query`. A search route does not take it, as people type there. A structured search has no syntax to check, and is refused with the option.
 
@@ -88,6 +94,8 @@ Structured JSON (`query.kind` is lowercase `"terms" | "phrase" | "prefix" | "inf
   "limit": 20
 }
 ```
+
+A phrase takes `slop` (words in between), and `open_start` and `open_end` for a first or last word that can be cut: `{ "kind": "phrase", "terms": ["mily", "leav"], "open_start": true, "open_end": true }`.
 
 ### Phrases, words and patterns in one search
 

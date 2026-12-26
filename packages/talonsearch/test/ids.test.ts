@@ -63,6 +63,22 @@ test("every client finds all IDs, or as many as it asks for", async () => {
     ["mug", { exclude_terms: ["red"] }, idsWhere((i) => i % 3 !== 0)],
     ["mug", { field_weights: { title: 0, code: 1, body: 1 } }, []],
     ["nothing", undefined, []],
+    ["mug AND (re* OR nothing)", undefined, idsWhere((i) => i % 3 === 0)],
+    [
+      "mug -(re* AND mug)",
+      { filter: { tenant_id: 1 } },
+      idsWhere((i) => i % 3 !== 0 && i % 2 === 1),
+    ],
+    ['"*ed mu*"', undefined, idsWhere((i) => i % 3 === 0)],
+    [
+      {
+        kind: "combined",
+        all: [{ kind: "terms", terms: ["mug"] }],
+        none: [{ kind: "prefix", prefix: "re" }],
+      },
+      undefined,
+      idsWhere((i) => i % 3 !== 0),
+    ],
   ];
   for (const [query, opts, want] of cases) {
     for (const find of [

@@ -140,6 +140,8 @@ impl Rng {
             4 | 5 => QueryKind::Phrase {
                 terms: (0..=self.below(2)).map(|_| self.word()).collect(),
                 slop: self.below(4) as u32 * 3,
+                open_start: false,
+                open_end: false,
                 field_mask,
                 highlight,
             },

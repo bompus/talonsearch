@@ -9,6 +9,7 @@ use crate::doc::{
     SearchRequest, SearchResponse, SortBy,
 };
 use crate::memtable::canonical_key;
+use crate::parser::parse_query;
 use crate::schema::{IndexSchema, StemmerMode};
 use crate::TalonEngine;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -82,7 +83,16 @@ impl Random {
             },
             4 | 5 => {
                 let slop = self.one(&[0, 0, 1, 3]);
-                QueryKind::Phrase { terms: self.words(3), slop, field_mask, highlight }
+                let (mut terms, cut) = (self.words(3), self.below(2) == 0);
+                let (open_start, open_end) = (cut && self.below(3) > 0, cut && self.below(3) > 0);
+                let last = terms.len() - 1;
+                if open_start {
+                    terms[0] = self.one(&["ave", "e", "s", "licy", "bc", "ern"]).to_owned();
+                }
+                if open_end {
+                    terms[last] = self.one(&["mu", "h", "nurs", "ü", "le", "car"]).to_owned();
+                }
+                QueryKind::Phrase { terms, slop, open_start, open_end, field_mask, highlight }
             }
             6 => {
                 let prefix = self.one(&["mu", "polic", "he", "h", "nurs", "ü", "zz"]).to_owned();
@@ -124,6 +134,28 @@ impl Random {
             }
         }
     }
+}
+
+fn phrase_of(terms: Vec<String>) -> QueryKind {
+    QueryKind::Phrase {
+        terms,
+        slop: 0,
+        open_start: false,
+        open_end: false,
+        field_mask: FieldMask::All,
+        highlight: false,
+    }
+}
+
+fn has_phrase(text: &[String], slots: &[FxHashSet<String>], slop: u32) -> bool {
+    (0..text.len()).filter(|&at| slots[0].contains(&text[at])).any(|first| {
+        let mut at = Some(first);
+        for slot in &slots[1..] {
+            let from = at.map_or(text.len(), |at| at + 1);
+            at = (from..text.len()).find(|&i| slot.contains(&text[i]));
+        }
+        at.is_some_and(|at| at <= first + slots.len() - 1 + slop as usize)
+    })
 }
 
 struct World {
@@ -244,20 +276,22 @@ impl World {
                     && (any.is_empty() || any.iter().any(is))
                     && !none.iter().any(|q| self.matches(q, doc, None, false))
             }
-            QueryKind::Phrase { terms, slop, field_mask, .. } => {
-                let stems: Vec<_> = terms.iter().map(|t| self.analyzer().stem_owned(t)).collect();
-                (0..3).filter(|&f| field_mask.has(f as u32) && counts(f)).any(|f| {
-                    let text = &fields[f];
-                    (0..text.len()).filter(|&at| text[at] == stems[0]).any(|first| {
-                        let last = first + stems.len() - 1 + *slop as usize;
-                        let mut at = Some(first);
-                        for stem in &stems[1..] {
-                            let from = at.map_or(text.len(), |at| at + 1);
-                            at = (from..text.len()).find(|&i| text[i] == *stem);
-                        }
-                        at.is_some_and(|at| at <= last)
-                    })
+            // One word that is cut at its end is a pattern, and is looked for as one.
+            QueryKind::Phrase { terms, open_start, open_end: true, field_mask, .. }
+                if terms.len() == 1 =>
+            {
+                let (word, field_mask, highlight) = (terms[0].clone(), *field_mask, false);
+                is(&if *open_start {
+                    QueryKind::Infix { needle: word, field_mask, highlight }
+                } else {
+                    QueryKind::Prefix { prefix: word, field_mask, highlight }
                 })
+            }
+            QueryKind::Phrase { slop, field_mask, .. } => {
+                let slots = self.slots(query);
+                (0..3)
+                    .filter(|&f| field_mask.has(f as u32) && counts(f))
+                    .any(|f| has_phrase(&fields[f], &slots, *slop))
             }
             part => {
                 let mask = part.field_mask();
@@ -273,6 +307,72 @@ impl World {
                     && if each { groups.iter().all(has) } else { groups.iter().any(has) }
             }
         }
+    }
+
+    /// For each place of a phrase the stems that fit there.
+    fn slots(&self, phrase: &QueryKind) -> Vec<FxHashSet<String>> {
+        let QueryKind::Phrase { terms, open_start, open_end, .. } = phrase else { unreachable!() };
+        let slot = |(i, term): (usize, &String)| {
+            let (start, end) = (*open_start && i == 0, *open_end && i + 1 == terms.len());
+            match (start, end) {
+                (false, false) => [self.analyzer().stem_owned(term)].into_iter().collect(),
+                (true, true) => self.pattern(|w| term.len() > 1 && w.contains(term.as_str())),
+                (true, false) => self.pattern(|w| w.ends_with(term.as_str())),
+                (false, true) => self.pattern(|w| w.starts_with(term.as_str())),
+            }
+        };
+        terms.iter().enumerate().map(slot).collect()
+    }
+
+    /// The best word of each place counts, of those in a field that counts, and 2.5 times in the title.
+    fn cut_phrase_scores(&self, phrase: &QueryKind, req: &SearchRequest) -> FxHashMap<u64, f32> {
+        let slots = self.slots(phrase);
+        let QueryKind::Phrase { slop, field_mask, .. } = phrase else { unreachable!() };
+        let weights = req.field_weights.map(|w| [w.title, w.code, w.body]);
+        let counts = |f: usize| field_mask.has(f as u32) && weights.is_none_or(|w| w[f] > 0.0);
+        let stems_of = |doc: &DocInput| {
+            [&doc.title, &doc.code, &doc.body].map(|text| {
+                text.split_whitespace().map(|w| self.analyzer().stem_owned(w)).collect::<Vec<_>>()
+            })
+        };
+        let mut sums: FxHashMap<u64, f32> = FxHashMap::default();
+        for slot in &slots {
+            let mut best: FxHashMap<u64, f32> = FxHashMap::default();
+            for stem in slot {
+                let Some(word) = WORDS.iter().find(|w| self.analyzer().stem_owned(w) == *stem)
+                else {
+                    continue;
+                };
+                // A word with synonyms gives the sum of all, so it is asked for as a phrase, which counts
+                // more in the title.
+                let has_synonyms = self.synonyms && ["lamp", "lantern"].contains(word);
+                let one = if has_synonyms {
+                    phrase_of(vec![(*word).to_owned()])
+                } else {
+                    terms(&[word], false, FieldMask::All)
+                };
+                for (id, score) in self.ask(one, req) {
+                    let fields = stems_of(&self.docs[&id]);
+                    if (0..3).any(|f| counts(f) && fields[f].contains(stem)) {
+                        let in_title = has_synonyms
+                            && fields[0].contains(stem)
+                            && weights.is_none_or(|w| w[0] > 0.0);
+                        let score = if in_title { score / 2.5 } else { score };
+                        let best = best.entry(id).or_default();
+                        *best = best.max(score);
+                    }
+                }
+            }
+            for (id, score) in best {
+                *sums.entry(id).or_default() += score;
+            }
+        }
+        for (id, sum) in &mut sums {
+            if counts(0) && has_phrase(&stems_of(&self.docs[id])[0], &slots, *slop) {
+                *sum *= 2.5;
+            }
+        }
+        sums
     }
 
     /// What each document has for a search of today.
@@ -300,6 +400,9 @@ impl World {
         };
         match query {
             QueryKind::MatchAll => {}
+            QueryKind::Phrase { open_start, open_end, .. } if *open_start || *open_end => {
+                add(self.cut_phrase_scores(query, req));
+            }
             QueryKind::Terms { .. } | QueryKind::Phrase { .. } => add(self.ask(query.clone(), req)),
             QueryKind::Combined { all, any, prefer, .. } => {
                 for part in all.iter().chain(any).chain(prefer) {
@@ -358,13 +461,15 @@ impl World {
         };
         let matched: Vec<&DocInput> = self.docs.values().filter(allowed).collect();
         let simpler = simplified(req).unwrap();
-        let (sums, scored) = if matches!(simpler.query, QueryKind::Combined { .. }) {
-            (self.scores(&simpler.query, req), super::plan::has_score(&simpler.query))
-        } else {
-            let whole = |(id, score)| (id, whole_score(score));
-            let is_all = matches!(simpler.query, QueryKind::MatchAll);
-            (self.ask(simpler.query, req).into_iter().map(whole).collect(), !is_all)
-        };
+        let is_cut = |q: &QueryKind| matches!(q, QueryKind::Phrase { open_start, open_end, .. } if *open_start || *open_end);
+        let (sums, scored) =
+            if matches!(simpler.query, QueryKind::Combined { .. }) || is_cut(&simpler.query) {
+                (self.scores(&simpler.query, req), super::plan::has_score(&simpler.query))
+            } else {
+                let whole = |(id, score)| (id, whole_score(score));
+                let is_all = matches!(simpler.query, QueryKind::MatchAll);
+                (self.ask(simpler.query, req).into_iter().map(whole).collect(), !is_all)
+            };
         let score = |d: &DocInput| {
             if scored {
                 sums.get(&d.id).map_or(0.0, |s| from_whole_score(*s))
@@ -404,7 +509,12 @@ impl World {
                 for (hit, want) in hits.iter().zip(&page) {
                     // A part that requires words with synonyms has a sum of its own, rounded once more.
                     let off = hit.1.to_bits().abs_diff(want.1.to_bits());
-                    let most = u32::from(self.synonyms);
+                    // A cut phrase is asked for word by word here, from scores that were multiplied.
+                    let most = if self.synonyms && text().contains("open_") {
+                        4
+                    } else {
+                        u32::from(self.synonyms)
+                    };
                     assert!(off <= most, "{hit:?} {want:?} {}", text());
                 }
             }
@@ -494,7 +604,14 @@ fn terms(words: &[&str], require_all: bool, field_mask: FieldMask) -> QueryKind 
 
 fn phrase(words: &[&str], slop: u32) -> QueryKind {
     let terms = words.iter().map(|w| (*w).to_owned()).collect();
-    QueryKind::Phrase { terms, slop, field_mask: FieldMask::All, highlight: false }
+    QueryKind::Phrase {
+        terms,
+        slop,
+        open_start: false,
+        open_end: false,
+        field_mask: FieldMask::All,
+        highlight: false,
+    }
 }
 
 fn combined([all, any, none, prefer]: [Vec<QueryKind>; 4]) -> SearchRequest {
@@ -829,5 +946,175 @@ fn any_typed_text_can_be_searched() {
         let found = world.engine.search(&req.unwrap_or_else(|e| panic!("{query:?}: {e}"))).unwrap();
         assert!(found.total_hits >= found.hits.len() as u64, "{query:?}");
         world.engine.complete(&CompleteRequest::new(&query)).unwrap();
+    }
+}
+
+/// `text` as `LIKE` sees it when signs are spaces and capitals are small.
+fn plain(text: &str) -> String {
+    let words = text.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty());
+    words.map(lowercase).collect::<Vec<_>>().join(" ")
+}
+
+/// A cut phrase finds what `LIKE` finds in the same text without signs and capitals. With a stemmer it
+/// finds the other forms of the words too, and never less.
+#[test]
+fn a_cut_phrase_finds_what_like_finds() {
+    let forms = [
+        "leave", "leaves", "leaving", "left", "policy", "policies", "men", "man", "studied",
+        "study", "runs", "running", "class", "classes", "is", "a", "as",
+    ];
+    for (stemmer, seed) in
+        [(StemmerMode::None, 31), (StemmerMode::English, 32), (StemmerMode::German, 33)]
+    {
+        let random = &mut Random(seed);
+        let letters = ["a", "b", "ab", "é", "ß", "7", "A", "É"];
+        let gaps = [" ", " ", " ", "  ", "-", ", ", ". ", "/", "\n", " & ", "_"];
+        let mut text = |most: usize| {
+            let mut text = String::new();
+            for i in 0..=random.below(most) {
+                if i > 0 {
+                    text.push_str(random.one(&gaps));
+                }
+                if random.below(3) == 0 {
+                    text.push_str(random.one(&forms));
+                } else {
+                    (0..=random.below(3)).for_each(|_| text.push_str(random.one(&letters)));
+                }
+            }
+            text
+        };
+        let docs: Vec<DocInput> = (1..=4_000)
+            .map(|id| DocInput { id, title: text(3), body: text(12), ..DocInput::default() })
+            .collect();
+        let dir = std::env::temp_dir().join(format!("talon_like_{seed}_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let schema = IndexSchema { stemmer, ..IndexSchema::default() };
+        let engine = TalonEngine::create_empty(&dir, schema).unwrap();
+        for part in docs.chunks(1_200) {
+            engine.upsert_batch_live(part.to_vec()).unwrap();
+            if part.len() == 1_200 {
+                engine.flush_l0(1).unwrap();
+            }
+        }
+        let texts: Vec<[String; 2]> =
+            docs.iter().map(|d| [&d.title, &d.body].map(|t| format!(" {} ", plain(t)))).collect();
+        let analyzer = Analyzer::new(stemmer);
+        let known: FxHashSet<&str> = texts.iter().flatten().flat_map(|t| t.split(' ')).collect();
+        let (mut more, mut found_any) = (0, 0);
+        for n in 0..1_500 {
+            // A piece of a text, cut anywhere.
+            let from = &texts[random.below(texts.len())][random.below(2)];
+            let chars: Vec<char> = from.chars().collect();
+            let start = random.below(chars.len());
+            let piece: String = chars[start..].iter().take(2 + random.below(14)).collect();
+            let piece = piece.trim();
+            let (open_start, open_end) =
+                [(true, true), (true, true), (true, false), (false, true)][n % 4];
+            if piece.is_empty() || (piece.len() < 2 && open_start && open_end) {
+                continue;
+            }
+            let typed = format!(
+                "\"{}{piece}{}\"",
+                ["", "*"][usize::from(open_start)],
+                ["", "*"][usize::from(open_end)]
+            );
+            let title = n % 5 == 0;
+            let query = if title { format!("@title {typed}") } else { typed };
+            let mut req = parse_query(&query, 1_000);
+            req.limit = 5_000;
+            let mut found: Vec<u64> =
+                engine.search_unclamped(&req).unwrap().hits.iter().map(|h| h.id).collect();
+            found.sort_unstable();
+            let like = format!(
+                "{}{piece}{}",
+                if open_start { "" } else { " " },
+                if open_end { "" } else { " " }
+            );
+            let fields = if title { 0..1 } else { 0..2 };
+            let has = |t: &[String; 2]| t[fields.clone()].iter().any(|t| t.contains(&like));
+            let wanted: Vec<u64> =
+                (1..).zip(&texts).filter(|(_, t)| has(t)).map(|(id, _)| id).collect();
+            if stemmer == StemmerMode::None {
+                assert_eq!(found, wanted, "{query}");
+            } else {
+                // The same with every form of the words that fit.
+                let words: Vec<&str> = piece.split(' ').collect();
+                let fits = |i: usize, w: &str| match (
+                    open_start && i == 0,
+                    open_end && i + 1 == words.len(),
+                ) {
+                    (true, true) => w.contains(words[i]),
+                    (true, false) => w.ends_with(words[i]),
+                    (false, true) => w.starts_with(words[i]),
+                    // As in every phrase, by the stem of what is typed.
+                    (false, false) => analyzer.stem_owned(w) == analyzer.stem_owned(words[i]),
+                };
+                let slots: Vec<FxHashSet<String>> = (0..words.len())
+                    .map(|i| {
+                        known
+                            .iter()
+                            .filter(|w| !w.is_empty() && fits(i, w))
+                            .map(|w| analyzer.stem_owned(w))
+                            .collect()
+                    })
+                    .collect();
+                let forms = |t: &String| {
+                    let stems: Vec<String> =
+                        t.split_whitespace().map(|w| analyzer.stem_owned(w)).collect();
+                    has_phrase(&stems, &slots, 0)
+                };
+                let with_forms: Vec<u64> = (1..)
+                    .zip(&texts)
+                    .filter(|(_, t)| t[fields.clone()].iter().any(forms))
+                    .map(|(id, _)| id)
+                    .collect();
+                assert_eq!(found, with_forms, "{query}");
+                assert!(wanted.iter().all(|id| found.binary_search(id).is_ok()), "{query}");
+                more += found.len() - wanted.len();
+            }
+            found_any += usize::from(!found.is_empty());
+        }
+        assert!(found_any > 1_000, "{found_any}");
+        assert_eq!(more > 0, stemmer != StemmerMode::None);
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[test]
+fn a_cut_phrase_finds_and_marks_other_forms() {
+    let doc = |id, body: &str| DocInput { id, body: body.to_owned(), ..DocInput::default() };
+    let docs = [doc(1, "Unpaid-Leaving nurses"), doc(2, "paid leave"), doc(3, "leave paid")];
+    for flush in [false, true] {
+        let (dir, engine) = engine_with("cut_forms", &docs, flush);
+        for (text, ids) in [
+            ("\"*id leave\"", &[1, 2][..]),
+            ("\"*id leavin*\"", &[1, 2]),
+            ("\"unpaid leave nur*\"", &[1]),
+            ("\"*id nurs*\"~1", &[1]),
+            ("\"*id nurs*\"", &[]),
+            ("\"*zz leav*\"", &[]),
+        ] {
+            let mut req = parse_query(text, 9);
+            req.query.set_highlight(true);
+            req.explain = true;
+            let found = engine.search(&req).unwrap();
+            let mut hits: Vec<u64> = found.hits.iter().map(|h| h.id).collect();
+            hits.sort_unstable();
+            assert_eq!(hits, ids, "{text}");
+            for hit in &found.hits {
+                let snippet = hit.snippet.as_deref().unwrap();
+                assert!(snippet.contains("aid") && snippet.contains("<mark>"), "{snippet}");
+                let parts = &hit.explanation.as_ref().unwrap().parts;
+                assert_eq!((parts[0].part.as_str(), parts[0].score), (text, hit.score));
+            }
+        }
+        let mut none = parse_query("\"*zz leav*\"", 9);
+        none.explain = true;
+        let why = engine.search(&none).unwrap().no_hits.unwrap();
+        assert_eq!(why.reason, "no document has `*zz` in title, code, body");
+        assert_eq!(why.words[1].word, "leav*");
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

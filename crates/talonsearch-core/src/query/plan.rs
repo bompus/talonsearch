@@ -28,6 +28,10 @@ pub(super) enum Look {
     Phrase {
         slop: u32,
     },
+    /// A phrase whose words are in `Part::slots`, of which the first or last stands for many.
+    CutPhrase {
+        slop: u32,
+    },
 }
 
 /// One part of the tree, with its words looked up everywhere.
@@ -39,6 +43,8 @@ pub(super) struct Part {
     pub(super) scored: bool,
     /// The bonus of a list of words that stand close together, before the field counts.
     pub(super) near: Option<f32>,
+    /// For a phrase that is cut, the words of each of its places.
+    pub(super) slots: Vec<Meant>,
     /// For each segment the words that it has. Empty when the part matches nothing there.
     pub(super) segments: Arc<Vec<Vec<ScoredMeta>>>,
     /// The words and how much each counts, to look them up in memory.
@@ -73,6 +79,7 @@ pub(super) struct Planner<'a> {
 #[derive(Clone, PartialEq, Eq, Hash)]
 enum Asked {
     Start(String),
+    End(String),
     Inside(String),
     Typo(String, u8),
 }
@@ -81,6 +88,7 @@ impl Asked {
     fn pattern(&self, analyzer: Analyzer) -> Pattern<'_> {
         match self {
             Self::Start(start) => Pattern::Prefix(start),
+            Self::End(end) => Pattern::End(end),
             Self::Inside(part) => Pattern::Parts(std::slice::from_ref(part)),
             Self::Typo(word, max_dist) => Pattern::Typo { word, max_dist: *max_dist, analyzer },
         }
@@ -89,11 +97,11 @@ impl Asked {
 
 /// The words that one pattern stands for.
 #[derive(Clone)]
-struct Meant {
-    segments: Arc<Vec<Vec<ScoredMeta>>>,
+pub(super) struct Meant {
+    pub(super) segments: Arc<Vec<Vec<ScoredMeta>>>,
     /// Those in memory, and how much they count.
-    stems: Vec<String>,
-    idfs: Vec<f32>,
+    pub(super) stems: Vec<String>,
+    pub(super) idfs: Vec<f32>,
     /// All of them, if they are kept.
     words: Vec<(String, f32)>,
 }
@@ -117,7 +125,12 @@ fn patterns_in(query: &QueryKind, out: &mut Vec<(Asked, FieldMask)>) {
                 patterns_in(part, out);
             }
         }
-        QueryKind::Terms { .. } | QueryKind::Phrase { .. } | QueryKind::MatchAll => {}
+        QueryKind::Phrase { terms, open_start, open_end, .. } => {
+            let [first, last] = [terms.first(), terms.last()].map(|t| t.map(|t| lowercase(t)));
+            out.extend(first.filter(|_| *open_start).map(|t| (Asked::End(t), fields)));
+            out.extend(last.filter(|_| *open_end).map(|t| (Asked::Start(t), fields)));
+        }
+        QueryKind::Terms { .. } | QueryKind::MatchAll => {}
     }
 }
 
@@ -185,6 +198,7 @@ impl Planner<'_> {
             weights: self.weights.map(FieldWeights::sanitized).filter(|_| scored),
             scored,
             near: None,
+            slots: Vec::new(),
             segments: Arc::default(),
             stems: Vec::new(),
             idfs: Vec::new(),
@@ -204,7 +218,7 @@ impl Planner<'_> {
             let words = stems.iter().cloned().zip(idfs.iter().copied());
             let words = words.map(|(stem, idf)| Searched { stem, idf, patterns: 0 }).collect();
             let mark = if let Look::Phrase { slop } = part.look {
-                Mark::Phrase { stems: stems.clone(), slop }
+                Mark::Phrase { words: stems.iter().map(|s| vec![s.clone()]).collect(), slop }
             } else {
                 Mark::Stems
             };
@@ -242,12 +256,59 @@ impl Planner<'_> {
             let mark = match asked {
                 Asked::Start(start) => Mark::Start(start),
                 Asked::Inside(part) => Mark::Inside(part),
-                Asked::Typo(..) => Mark::Stems,
+                // Only a phrase asks for an end.
+                Asked::Typo(..) | Asked::End(_) => Mark::Stems,
             };
             let words = words.into_iter().map(|(stem, idf)| Searched { stem, idf, patterns: 1 });
             out.push(Shown { text: text_of(query), fields, mark, words: words.collect() });
         }
         Plan::Part(Part { segments, stems, idfs, ..self.part(Look::Best, fields, scored) })
+    }
+
+    /// A phrase whose first or last word is cut.
+    fn cut_phrase(
+        &self,
+        query: &QueryKind,
+        scored: bool,
+        patterns: &Patterns,
+        out: &mut Vec<Shown>,
+    ) -> Plan {
+        let QueryKind::Phrase { terms, slop, open_start, open_end, field_mask, .. } = query else {
+            return Plan::Nothing;
+        };
+        let last = terms.len().saturating_sub(1);
+        let mut slots = Vec::with_capacity(terms.len());
+        for (i, term) in terms.iter().enumerate() {
+            let lower = lowercase(term);
+            let asked = if i == 0 && *open_start {
+                Asked::End(lower)
+            } else if i == last && *open_end {
+                Asked::Start(lower)
+            } else {
+                let part = self.part(Look::Any, *field_mask, false);
+                let stems = vec![self.analyzer.stem_owned(term)];
+                let words = self.words(part, stems, String::new(), &mut Vec::new());
+                let Plan::Part(Part { segments, stems, idfs, .. }) = words else {
+                    return Plan::Nothing;
+                };
+                let words = stems.iter().cloned().zip(idfs.iter().copied()).collect();
+                slots.push(Meant { segments, stems, idfs, words });
+                continue;
+            };
+            slots.extend(patterns.get(&(asked, *field_mask)).cloned());
+        }
+        if slots.is_empty() {
+            return Plan::Nothing;
+        }
+        if self.keep && scored {
+            let words = slots.iter().map(|s| s.words.iter().map(|w| w.0.clone()).collect());
+            let mark = Mark::Phrase { words: words.collect(), slop: *slop };
+            let words = slots.iter_mut().flat_map(|s| take(&mut s.words));
+            let words = words.map(|(stem, idf)| Searched { stem, idf, patterns: 1 }).collect();
+            out.push(Shown { text: text_of(query), fields: *field_mask, mark, words });
+        }
+        let look = Look::CutPhrase { slop: *slop };
+        Plan::Part(Part { slots, ..self.part(look, *field_mask, scored) })
     }
 
     fn plan_one(
@@ -296,6 +357,9 @@ impl Planner<'_> {
                 let near = near.then_some(PROXIMITY_SHARE);
                 let part = Part { near, ..self.part(look, *field_mask, scored) };
                 self.words(part, stems, text_of(query), out)
+            }
+            QueryKind::Phrase { open_start, open_end, .. } if *open_start || *open_end => {
+                self.cut_phrase(query, scored, patterns, out)
             }
             QueryKind::Phrase { terms, slop, field_mask, .. } => {
                 let stems = terms.iter().map(|t| self.analyzer.stem_owned(t)).collect();

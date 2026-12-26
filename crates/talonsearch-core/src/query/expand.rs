@@ -23,6 +23,8 @@ const PARALLEL_COUNTS: usize = 64;
 #[derive(Clone, Copy)]
 pub(super) enum Pattern<'a> {
     Prefix(&'a str),
+    /// Words that end with this.
+    End(&'a str),
     /// Any one of these substrings.
     Parts(&'a [String]),
     Typo {
@@ -37,6 +39,7 @@ impl Pattern<'_> {
     pub(super) fn tids_in(self, seg: &MmapSegment, field_mask: FieldMask) -> Vec<u32> {
         match self {
             Self::Prefix(prefix) => resolve_prefix_tids(seg, prefix, field_mask),
+            Self::End(end) => resolve_end_tids(seg, end.as_bytes(), field_mask),
             Self::Parts([part]) => resolve_infix_tids(seg, part, field_mask),
             Self::Parts(parts) => {
                 let mut tids = Vec::new();
@@ -64,6 +67,7 @@ impl Pattern<'_> {
         let mut in_memory = FxHashSet::default();
         match self {
             Self::Prefix(prefix) => l0.collect_prefix_stems(prefix, field_mask, &mut in_memory),
+            Self::End(end) => l0.collect_end_stems(end, field_mask, &mut in_memory),
             Self::Parts(parts) => {
                 for part in parts {
                     l0.collect_infix_stems(part, field_mask, &mut in_memory);
@@ -444,6 +448,33 @@ fn resolve_prefix_tids(seg: &MmapSegment, prefix: &str, field_mask: FieldMask) -
                 tids.push(spelling.term());
             }
         });
+    }
+    tids.sort_unstable();
+    tids.dedup();
+    tids
+}
+
+fn resolve_end_tids(seg: &MmapSegment, end: &[u8], field_mask: FieldMask) -> Vec<u32> {
+    let mut tids: Vec<u32> = Vec::new();
+    if end.is_empty() {
+        return tids;
+    }
+    let infix = seg.infix();
+    let mut find_in = |block: usize| {
+        infix.for_each_in_block(block, end.len()..usize::MAX, |word, spelling| {
+            if word.ends_with(end) && is_in(field_mask, spelling) {
+                tids.push(spelling.term());
+            }
+        });
+    };
+    if end.len() > 1 {
+        let blocks = infix.blocks_with(end, field_mask.is_title_or_code());
+        for block in blocks {
+            find_in(block as usize);
+        }
+    } else {
+        // No table says which blocks have a single letter.
+        (0..infix.block_count()).for_each(find_in);
     }
     tids.sort_unstable();
     tids.dedup();

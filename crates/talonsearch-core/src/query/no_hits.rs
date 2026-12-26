@@ -180,14 +180,22 @@ fn one_by_one(query: &QueryKind) -> (FieldMask, Vec<(String, QueryKind)>) {
             (*field_mask, terms.iter().map(|t| (t.clone(), one(t))).collect())
         }
         // Also as a phrase, because a phrase does not find synonyms.
-        QueryKind::Phrase { terms, field_mask, .. } => {
-            let one = |term: &String| QueryKind::Phrase {
-                terms: vec![term.clone()],
-                slop: 0,
-                field_mask: *field_mask,
-                highlight: false,
+        QueryKind::Phrase { terms, open_start, open_end, field_mask, .. } => {
+            let one = |(i, term): (usize, &String)| {
+                let open_start = *open_start && i == 0;
+                let open_end = *open_end && i + 1 == terms.len();
+                let [start, end] = [open_start, open_end].map(|open| if open { "*" } else { "" });
+                let one = QueryKind::Phrase {
+                    terms: vec![term.clone()],
+                    slop: 0,
+                    open_start,
+                    open_end,
+                    field_mask: *field_mask,
+                    highlight: false,
+                };
+                (format!("{start}{term}{end}"), one)
             };
-            (*field_mask, terms.iter().map(|t| (t.clone(), one(t))).collect())
+            (*field_mask, terms.iter().enumerate().map(one).collect())
         }
         QueryKind::Prefix { prefix, field_mask, .. } => {
             (*field_mask, vec![(format!("{prefix}*"), query.clone())])

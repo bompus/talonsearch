@@ -1,5 +1,6 @@
 //! The shape of a combined search: its limits, and what is no more than a simpler search.
 
+use crate::analyzer::lowercase;
 use crate::doc::{FieldMask, QueryKind, SearchRequest, MAX_PHRASE_WORDS};
 use rustc_hash::FxHashSet;
 use std::mem::{replace, take};
@@ -32,6 +33,16 @@ struct Size {
     phrase_words: usize,
 }
 
+/// How many parts a cut end of a phrase counts as. Few letters stand for so many words that each search
+/// can have only a few such ends.
+fn cut_end(letters: &str) -> usize {
+    match lowercase(letters).chars().count() {
+        0 | 1 => 8,
+        2 | 3 => 4,
+        _ => 1,
+    }
+}
+
 fn add_up(query: &QueryKind, depth: usize, size: &mut Size) -> Result<(), String> {
     if depth > 0 && query.highlights() {
         return Err(
@@ -42,8 +53,16 @@ fn add_up(query: &QueryKind, depth: usize, size: &mut Size) -> Result<(), String
     let QueryKind::Combined { all, any, none, prefer, .. } = query else {
         let words = query.word_count();
         size.words += words;
-        // Each substring reads lists of its own.
-        size.parts += if let QueryKind::InfixTerms { .. } = query { words.max(1) } else { 1 };
+        // Each substring reads lists of its own, and so does each cut end of a phrase.
+        size.parts += match query {
+            QueryKind::InfixTerms { .. } => words.max(1),
+            QueryKind::Phrase { terms, open_start, open_end, .. } => {
+                let start = terms.first().filter(|_| *open_start).map_or(0, |t| cut_end(t));
+                start + terms.last().filter(|_| *open_end).map_or(0, |t| cut_end(t))
+            }
+            .max(1),
+            _ => 1,
+        };
         if let QueryKind::Phrase { .. } = query {
             size.phrase_words += words;
         }
@@ -70,7 +89,7 @@ pub(crate) fn words_in(query: &QueryKind) -> Result<usize, String> {
     add_up(query, 0, &mut size)?;
     let Size { parts, words, phrase_words } = size;
     if parts > MAX_PARTS {
-        return Err(format!("invalid search: it has {parts} parts; the most is {MAX_PARTS}. A phrase, a pattern or a list of words is one part"));
+        return Err(format!("invalid search: it has {parts} parts; the most is {MAX_PARTS}. A phrase, a pattern or a list of words is one part, and an end of a phrase cut with `*` to three letters or fewer is several"));
     }
     if phrase_words > MAX_PHRASE_WORDS {
         return Err(format!(
@@ -158,7 +177,26 @@ fn join_words(list: &mut Vec<QueryKind>, all: bool) {
     *list = joined;
 }
 
+/// A phrase of one word that is cut at its end is a search for the start of a word, and one that is cut
+/// at both ends for a part of it.
+fn simpler_phrase(query: QueryKind) -> QueryKind {
+    match query {
+        QueryKind::Phrase {
+            mut terms, open_start, open_end: true, field_mask, highlight, ..
+        } if terms.len() == 1 => {
+            let word = terms.remove(0);
+            if open_start {
+                QueryKind::Infix { needle: word, field_mask, highlight }
+            } else {
+                QueryKind::Prefix { prefix: word, field_mask, highlight }
+            }
+        }
+        _ => query,
+    }
+}
+
 fn simplify(query: QueryKind) -> QueryKind {
+    let query = simpler_phrase(query);
     let QueryKind::Combined { all, any, none, prefer, .. } = query else {
         return query;
     };
@@ -176,7 +214,9 @@ fn simplify(query: QueryKind) -> QueryKind {
 /// groups. `None` when it is of another kind already.
 pub(crate) fn simplified(req: &SearchRequest) -> Option<SearchRequest> {
     let QueryKind::Combined { highlight, .. } = &req.query else {
-        return None;
+        let is_cut = matches!(&req.query, QueryKind::Phrase { terms, open_end: true, .. } if terms.len() == 1);
+        return is_cut
+            .then(|| SearchRequest { query: simpler_phrase(req.query.clone()), ..req.clone() });
     };
     let mut req = SearchRequest { query: simplify(req.query.clone()), ..req.clone() };
     if let QueryKind::Combined { all, any, none, prefer, .. } = &mut req.query {
@@ -252,8 +292,11 @@ pub(crate) fn text_of(part: &QueryKind) -> String {
     let join = |words: &[String], all| words.join(if all { " AND " } else { " " });
     let text = match part {
         QueryKind::Terms { terms, require_all, .. } => join(terms, *require_all),
-        QueryKind::Phrase { terms, slop: 0, .. } => format!("\"{}\"", terms.join(" ")),
-        QueryKind::Phrase { terms, slop, .. } => format!("\"{}\"~{slop}", terms.join(" ")),
+        QueryKind::Phrase { terms, slop, open_start, open_end, .. } => {
+            let [start, end] = [open_start, open_end].map(|open| if *open { "*" } else { "" });
+            let slop = if *slop == 0 { String::new() } else { format!("~{slop}") };
+            format!("\"{start}{}{end}\"{slop}", terms.join(" "))
+        }
         QueryKind::Prefix { prefix, .. } => format!("{prefix}*"),
         QueryKind::Infix { needle, .. } => format!("*{needle}*"),
         QueryKind::InfixTerms { needles, require_all, .. } => {
@@ -291,7 +334,15 @@ mod tests {
         };
         let parts = |n: usize| json!({ "kind": "infix_terms", "needles": words(n) });
         let any = |parts: Vec<Value>| json!({ "kind": "combined", "any": parts });
+        let cut = |start: &str, end: &str| json!({ "kind": "phrase", "terms": [start, end], "open_start": true, "open_end": true });
         for (query, why) in [
+            (any((0..16).map(|i| cut("mily", &format!("lea{i}"))).collect()), ""),
+            (any((0..17).map(|i| cut("mily", &format!("lea{i}"))).collect()), "34 parts"),
+            (any((0..4).map(|i| cut("ing", &format!("t{i}"))).collect()), ""),
+            (any((0..5).map(|i| cut("ing", &format!("t{i}"))).collect()), "40 parts"),
+            (any(vec![cut("s", "a"), cut("e", "t")]), ""),
+            (any(vec![cut("s", "a"), cut("e", "t"), start(1)]), "33 parts"),
+            (cut("s", "a"), ""),
             (any(starts(32)), ""),
             (any(starts(33)), "33 parts; the most is 32"),
             (json!({ "kind": "combined", "all": starts(16), "none": starts(17) }), "33 parts"),

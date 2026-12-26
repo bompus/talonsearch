@@ -160,6 +160,10 @@ export type QueryKind =
       kind: "phrase";
       terms: string[];
       slop?: number;
+      /** The first word may be the end of a longer one, as in `"*foo bar"`. */
+      open_start?: boolean;
+      /** The last word may be the start of a longer one, as in `"foo bar*"`. */
+      open_end?: boolean;
       field_mask?: FieldMask;
       highlight?: boolean;
     }

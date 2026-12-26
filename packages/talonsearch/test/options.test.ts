@@ -151,6 +151,22 @@ test("a structured search for part of a word returns snippets", () => {
   ).toThrow("write it inside `query`");
 });
 
+test("a phrase can be cut at its ends, in text and in a structured search", () => {
+  const query: QueryKind = {
+    kind: "phrase",
+    terms: ["namel", "mu"],
+    open_start: true,
+    open_end: true,
+    highlight: true,
+  };
+  const { hits } = index.searchStructured({ query });
+  expect(hits.map((h) => [h.id, h.snippet])).toEqual([[2, "An <mark>enamel mug</mark>"]]);
+  const typed = index.search('"*namel mu*"', { strict_syntax: true, highlight: true });
+  expect(typed.hits).toEqual(hits);
+  expect(index.searchStructured({ query: { ...query, open_end: false } }).hits).toEqual([]);
+  expect(() => index.search('"back* pack"', { strict_syntax: true })).toThrow("in quotes, `*`");
+});
+
 test("a combined search has phrases, words and patterns together", () => {
   const query: QueryKind = {
     kind: "combined",

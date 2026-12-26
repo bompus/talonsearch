@@ -6,6 +6,7 @@
 
 use super::cursor::InternalHit;
 use super::cursor::{drain_heap_sorted, push_top_k, Cutoff, PostingCursor, ScoredDoc, ScoredMeta};
+use super::cut_phrase::{CutPhrase, Slot};
 use super::filter::{filter_doc_bounds, select_sorted_docs, DocCollector};
 use super::plan::{Look, Part, Plan};
 use super::scorers::{ScoreWindow, SlotSet, MAX_BOOSTED_TERMS, WINDOW, WINDOW_LAST};
@@ -29,13 +30,13 @@ use std::sync::Arc;
 /// a time, instead of all of them side by side. Each open list takes 1.3 KB.
 const MOST_OPEN: usize = if cfg!(test) { 3 } else { 64 };
 /// Documents in a stretch.
-const STRETCH: u32 = if cfg!(test) { 2 } else { 8 } * WINDOW as u32;
+pub(super) const STRETCH: u32 = if cfg!(test) { 2 } else { 8 } * WINDOW as u32;
 /// Bounds are sums in another order than scores, and either can round. This is more than a sum of
 /// 1,024 words can round by.
 const SLACK: f64 = 1.000_1;
 
 /// A word in the document that its list is at.
-trait Word {
+pub(super) trait Word {
     /// How often the word is in the document, packed with whether it is in the title or code.
     fn tf(&mut self) -> u32;
     fn idf(&self) -> f32;
@@ -44,7 +45,7 @@ trait Word {
 }
 
 /// The documents of a word, in rising order.
-trait List: Word {
+pub(super) trait List: Word {
     /// Goes to the first document from `doc` on, only forward. `u32::MAX` at the end.
     fn seek(&mut self, doc: u32) -> u32;
     fn next(&mut self) -> u32;
@@ -224,9 +225,9 @@ impl List for InMemory<'_> {
 
 /// Which places of a word count, and how much.
 #[derive(Clone, Copy)]
-struct Weigh {
+pub(super) struct Weigh {
     fields: FieldMask,
-    weights: Option<FieldWeights>,
+    pub(super) weights: Option<FieldWeights>,
     scored: bool,
 }
 
@@ -266,7 +267,7 @@ impl Weigh {
     }
 
     #[inline]
-    fn has(self, place: u32) -> bool {
+    pub(super) fn has(self, place: u32) -> bool {
         self.fields.has(place) && self.weights.is_none_or(|w| w.has(place))
     }
 
@@ -376,6 +377,7 @@ enum Lists<'a, L> {
         near: Option<Near<L>>,
     },
     Stretches(Stretches<'a>),
+    Cut(CutPhrase<'a, L>),
     /// Every word must be there. `order` has the rarest first.
     Every {
         lists: Vec<L>,
@@ -540,6 +542,7 @@ impl Reader<'_> {
                     lists.iter_mut().map(|l| l.seek(from)).min().unwrap_or(u32::MAX)
                 }
                 Lists::Stretches(s) => s.next_doc(from),
+                Lists::Cut(phrase) => phrase.next_doc(from),
                 Lists::Every { lists, order, .. } => {
                     let mut at = from;
                     for &i in &*order {
@@ -577,6 +580,7 @@ impl Reader<'_> {
                     sum + near.as_ref().map_or(0.0, |n| f64::from(n.unit) * bonus)
                 }
                 Lists::Stretches(s) => s.top,
+                Lists::Cut(phrase) => phrase.top(),
                 Lists::Every { lists, slop, near, .. } => {
                     let (sum, bonus) = most_together(lists, base, last);
                     match (slop, near) {
@@ -633,6 +637,14 @@ impl Reader<'_> {
                     let at = first + slot;
                     if all.seen[at / 64] >> (at % 64) & 1 != 0 {
                         out.give(slot, whole_score(all.scores[at]));
+                    }
+                });
+            }
+            Node::Part { lists: Lists::Cut(phrase), weigh } => {
+                phrase.read(base, *weigh, &mut self.places);
+                within.each(|slot| {
+                    if let Some(score) = phrase.score(base + slot as u32) {
+                        out.give(slot, whole_score(score));
                     }
                 });
             }
@@ -990,6 +1002,24 @@ fn phrase<L: List>(
     Some(if in_title { score * 2.5 } else { score })
 }
 
+/// The words of each place of a phrase that is cut, and in how many documents they are.
+fn open_cut_phrase<'a, L: List>(
+    slots: Vec<(Slot<'a, L>, u64)>,
+    slop: u32,
+    part: &Part,
+) -> Opened<'a, L> {
+    if slots.iter().any(|(slot, _)| slot.words == 0) {
+        return (Node::Nothing, 0);
+    }
+    let weigh = Weigh { fields: part.fields, weights: part.weights, scored: part.scored };
+    let (slots, docs): (Vec<_>, Vec<u64>) = slots.into_iter().unzip();
+    let mut order: Vec<usize> = (0..slots.len()).collect();
+    order.sort_by_key(|&i| docs[i]);
+    // It reads every list of a stretch at once.
+    let cost = docs.iter().sum();
+    (Node::Part { lists: Lists::Cut(CutPhrase::new(slots, order, slop)), weigh }, cost)
+}
+
 /// Opens the lists of a part in one segment.
 fn open_on_disk<'a>(
     seg: &'a MmapSegment,
@@ -997,6 +1027,16 @@ fn open_on_disk<'a>(
     part: &'a Part,
     shared: &Shared<'_>,
 ) -> Opened<'a, OnDisk<'a>> {
+    if let Look::CutPhrase { slop } = part.look {
+        let words = part.slots.iter().map(|s| &s.segments[at][..]);
+        let words = words.map(|metas: &'a [ScoredMeta]| {
+            let open = Box::new(move |n: usize| OnDisk::new(seg, &metas[n], None));
+            let top = metas.iter().map(|m| m.max_score).fold(0.0, f32::max);
+            let docs = metas.iter().map(|m| u64::from(m.meta.df)).sum();
+            (Slot { open, words: metas.len(), top }, docs)
+        });
+        return open_cut_phrase(words.collect(), slop, part);
+    }
     let bp = BitPacker4x::new();
     let metas = &part.segments[at];
     if metas.is_empty() {
@@ -1053,6 +1093,21 @@ fn open_on_disk<'a>(
 
 /// The same in one of the tables in memory.
 fn open_in_memory<'a>(table: &'a L0Part<'a>, part: &'a Part) -> Opened<'a, InMemory<'a>> {
+    if let Look::CutPhrase { slop } = part.look {
+        let words = part.slots.iter().map(|slot| {
+            let lists = slot.stems.iter().zip(&slot.idfs);
+            let lists =
+                lists.filter_map(|(stem, &idf)| Some((&table.postings.get(stem)?[..], idf)));
+            let lists: Vec<(&'a [L0Posting], f32)> = lists.collect();
+            let (words, docs) = (lists.len(), lists.iter().map(|l| l.0.len() as u64).sum());
+            let open = Box::new(move |n: usize| {
+                let (rest, idf) = lists[n];
+                InMemory { part: table, rest, idf }
+            });
+            (Slot { open, words, top: f32::INFINITY }, docs)
+        });
+        return open_cut_phrase(words.collect(), slop, part);
+    }
     let weigh = Weigh { fields: part.fields, weights: part.weights, scored: part.scored };
     let open = |(stem, &idf): (&String, &f32)| {
         let rest = table.postings.get(stem)?.as_slice();

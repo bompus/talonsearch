@@ -84,6 +84,7 @@ enum Sign<'q> {
     Phrase {
         inner: &'q str,
         slop: u32,
+        open: [bool; 2],
     },
     Prefix(&'q str),
     Part(&'q str),
@@ -231,9 +232,20 @@ impl<'q> Lexer<'q, '_> {
             return false;
         };
         let mut len = inner.len() + 2;
-        if inner.contains('*') {
-            let why = "`*` has no effect in quotes; write `\"red mug\"` for whole words, or `*red* AND mug*` for parts of words";
+        // `"*foo bar*"`: the first word can be cut at its start, the last at its end.
+        let words = inner.trim();
+        let from_star = words.strip_prefix('*').filter(|w| w.starts_with(char::is_alphanumeric));
+        let words = from_star.unwrap_or(words);
+        let to_star = words.strip_suffix('*').filter(|w| w.ends_with(in_word));
+        let words = to_star.unwrap_or(words);
+        let mut open = [from_star.is_some(), to_star.is_some()];
+        if words.contains('*') {
+            let why = "in quotes, `*` works at the start of the first word and at the end of the last, as in `\"*foo bar*\"`";
             self.note(&rest[..len], why);
+        }
+        if open == [true, true] && is_word(words) && lowercase(words).len() == 1 {
+            self.note(&rest[..len], "a part of a word needs two letters or more");
+            open = [false, false];
         }
         let mut slop = 0;
         let tail = rest[len..].trim_start();
@@ -248,7 +260,7 @@ impl<'q> Lexer<'q, '_> {
                 }
             }
         }
-        self.push(Sign::Phrase { inner, slop }, len);
+        self.push(Sign::Phrase { inner, slop, open }, len);
         true
     }
 
@@ -676,18 +688,32 @@ impl<'q> Reader<'q> {
                 }
                 Item::Words { fields, words, group: false }
             }
-            Sign::Phrase { inner, slop } => {
-                let terms: Vec<String> = words(inner).map(as_typed).collect();
+            Sign::Phrase { inner, slop, open: [open_start, open_end] } => {
+                let mut terms: Vec<String> = words(inner).map(as_typed).collect();
                 if terms.is_empty() {
                     return self.note(text, "it has no word to search for");
                 }
-                // A phrase of one word finds what the word finds, and is left out as one.
-                if excluded && terms.len() == 1 {
-                    Item::Words { fields, words: terms, group: false }
-                } else {
-                    let kind = QueryKind::Phrase { terms, slop, field_mask: fields, highlight };
-                    Item::Other { tree: (kind), required: true }
-                }
+                let tree = match (terms.len(), open_start, open_end) {
+                    // A phrase of one word finds what the word finds, and is left out as one.
+                    (1, false, false) if excluded => {
+                        return self.put(Item::Words { fields, words: terms, group: false }, true);
+                    }
+                    (1, true, true) => {
+                        return self.put(Item::Part { fields, needle: terms.remove(0) }, excluded);
+                    }
+                    (1, false, true) => {
+                        QueryKind::Prefix { prefix: terms.remove(0), field_mask: fields, highlight }
+                    }
+                    _ => QueryKind::Phrase {
+                        terms,
+                        slop,
+                        open_start,
+                        open_end,
+                        field_mask: fields,
+                        highlight,
+                    },
+                };
+                Item::Other { tree, required: true }
             }
             Sign::Part(needle) => Item::Part { fields, needle: lowercase(needle) },
             Sign::Prefix(start) => {
@@ -986,6 +1012,18 @@ mod tests {
             ("(\"a b\"~3), (c* OR d)", "(all: \"a b\"~3; prefer: (any: c*, [d]))"),
             ("a* OR a* OR b", "(any: a*, [b])"),
             ("((a* AND ((b))))", "(all: a*, [b])"),
+            ("\"*foo bar*\"", "\"*foo bar*\""),
+            ("\" *Foo-mid Bar* \"~2 -red", "\"*foo mid bar*\"~2 -red"),
+            ("\"foo bar*\"", "\"foo bar*\""),
+            ("\"*foo bar\"", "\"*foo bar\""),
+            ("\"*foo*\"", "*foo*"),
+            ("\"foo*\"", "foo*"),
+            ("\"*foo\"", "\"*foo\""),
+            (
+                "@title \"*foo bar*\" AND x -\"old draf*\"",
+                "(all: @title \"*foo bar*\", [@title x]; none: \"old draf*\")",
+            ),
+            ("\"*foo bar*\" red", "(all: \"*foo bar*\"; prefer: [red])"),
             ("a* AND (b OR c -(d OR e*))", "(all: a*, (any: [b c]; none: [d], e*))"),
         ] {
             assert_eq!(shown(text), tree, "{text}");
@@ -1017,7 +1055,9 @@ mod tests {
             ("a -- b* NOT", "(any: [a], b*)"),
             ("a* --b", "a* -b"),
             ("\"open quote", "[open quote]"),
-            ("\"*foo* bar\"", "\"foo bar\""),
+            ("\"*foo* bar\"", "\"*foo bar\""),
+            ("\"foo * bar\"", "\"foo bar\""),
+            ("\"*a*\"", "\"a\""),
             ("?!", "[]"),
             ("()", "[]"),
             ("-", "[]"),
@@ -1107,9 +1147,12 @@ mod tests {
             ("mug -@title red", "@title", 6, "`-(@title draft)`"),
             ("\"backpack", "\"backpack", 1, "no partner"),
             ("für 5\" mug", "\"", 6, "no partner"),
-            ("\"*foo* bar\"", "\"*foo* bar\"", 1, "`*` has no effect in quotes"),
-            ("@title \"foo bar*\" -red", "\"foo bar*\"", 8, "`*red* AND mug*`"),
-            ("mug -\"old draf*\"", "\"old draf*\"", 6, "`*` has no effect in quotes"),
+            ("\"*foo* bar\"", "\"*foo* bar\"", 1, "in quotes, `*` works at the start"),
+            ("@title \"foo * bar*\" -red", "\"foo * bar*\"", 8, "`\"*foo bar*\"`"),
+            ("mug -\"old* draft\"", "\"old* draft\"", 6, "in quotes, `*` works"),
+            ("\"**foo bar\"", "\"**foo bar\"", 1, "in quotes, `*` works"),
+            ("\"foo bar *\"", "\"foo bar *\"", 1, "in quotes, `*` works"),
+            ("\"*a*\"", "\"*a*\"", 1, "two letters or more"),
             ("\"red mug\"~40", "~40", 10, "up to 32"),
             ("\"red mug\" NOT", "NOT", 11, "a word after it"),
             ("backpack AND", "AND", 10, "a word after it"),

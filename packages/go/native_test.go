@@ -269,6 +269,10 @@ func TestCombinedSearch(t *testing.T) {
 	}
 	phrase := map[string]any{"kind": "phrase", "terms": []string{"paid", "leave"}}
 	nurse := map[string]any{"kind": "prefix", "prefix": "nurs"}
+	cut := map[string]any{"kind": "phrase", "terms": []string{"id", "lea"}, "open_start": true, "open_end": true}
+	if found, err := idx.SearchStructured(map[string]any{"query": cut}); err != nil || len(found.Hits) != 2 {
+		t.Errorf("a cut phrase: %v, %v", found, err)
+	}
 	for list, want := range map[string][]uint64{"all": {1}, "none": {0}, "prefer": {1, 0}} {
 		query := map[string]any{"kind": "combined", "all": []any{phrase}}
 		if list == "all" {
