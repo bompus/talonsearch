@@ -24,7 +24,7 @@ const RAW: u8 = 64;
 /// Largest whole number up to which every one has an `f64` of its own.
 const WHOLE: f64 = 9_007_199_254_740_992.0;
 
-const fn tens(decimals: u8) -> f64 {
+pub(crate) const fn tens(decimals: u8) -> f64 {
     [1.0, 10.0, 100.0, 1e3, 1e4, 1e5, 1e6][decimals as usize]
 }
 
@@ -170,6 +170,11 @@ impl<'a> Column<'a> {
         }
     }
 
+    /// The least of all values.
+    pub(crate) fn least(&self) -> f64 {
+        (0..self.block_count()).map(|block| self.bounds(block).0).fold(f64::INFINITY, f64::min)
+    }
+
     /// The least and the largest value of a block.
     pub(crate) fn bounds(&self, block: usize) -> (f64, f64) {
         let entry = self.entry(block);
@@ -187,6 +192,13 @@ impl<'a> Column<'a> {
         } else {
             let mut low = [0; BLOCK];
             BitPacker4x::new().decompress(data, &mut low, entry.bits.min(NARROW));
+            if entry.decimals == 0 && entry.bits <= NARROW {
+                // Most columns are such, and a division takes longer than all the rest.
+                for (to, distance) in out[..len].iter_mut().zip(low) {
+                    *to = entry.least + f64::from(distance);
+                }
+                return len;
+            }
             let (least, tens) =
                 ((entry.least * tens(entry.decimals)).round(), tens(entry.decimals));
             if entry.bits > NARROW {
@@ -201,6 +213,47 @@ impl<'a> Column<'a> {
             }
         }
         len
+    }
+
+    /// Unpacks a block of whole numbers from 0 on that fit into 32 bits, such as places in a list. Gives
+    /// the least, which has to be added to each of `out`.
+    pub(crate) fn read_places(&self, block: usize, out: &mut [u32; BLOCK]) -> u32 {
+        let entry = self.entry(block);
+        BitPacker4x::new().decompress(&self.data[entry.at..], out, entry.bits.min(NARROW));
+        entry.least as u32
+    }
+
+    /// For each of `edges`, which rise, how many of the values of a block that `wanted` has a bit for
+    /// are the edge or more. `None` when the block is not packed in 32 bits.
+    pub(crate) fn count_from(
+        &self,
+        block: usize,
+        edges: &[f64],
+        wanted: u128,
+        mut each: impl FnMut(usize, u32),
+    ) -> Option<()> {
+        let entry = self.entry(block);
+        if entry.bits > NARROW {
+            return None;
+        }
+        let mut distances = [0; BLOCK];
+        BitPacker4x::new().decompress(&self.data[entry.at..], &mut distances, entry.bits);
+        for (at, &edge) in edges.iter().enumerate() {
+            if edge <= entry.least {
+                each(at, wanted.count_ones());
+            } else if edge <= entry.most {
+                let first = entry.distances(edge, f64::INFINITY).start as u32;
+                let is_from = bits_of(&distances.map(|distance| u8::from(distance >= first)));
+                each(at, (is_from & wanted).count_ones());
+            }
+        }
+        Some(())
+    }
+
+    /// The most decimals that a packed block has. `None` when one is not packed.
+    pub(crate) fn decimals(&self) -> Option<u8> {
+        let of_block = |block| Some(self.entry(block)).filter(|entry| entry.bits != RAW);
+        (0..self.block_count()).try_fold(0, |most, block| Some(of_block(block)?.decimals.max(most)))
     }
 
     /// One value, without its block.

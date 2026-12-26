@@ -80,16 +80,22 @@ fn bits_between(start: usize, first: usize, last: usize) -> u64 {
 }
 
 /// A set with one bit for each document of a segment, in words.
-pub(super) struct Words(pub(super) Vec<u64>);
+pub(crate) struct Words {
+    bits: Vec<u64>,
+    /// Whether each part of 65,536 has any.
+    has_any: Vec<bool>,
+}
 
 impl Words {
-    pub(super) fn of(docs: &RoaringBitmap, count: u32) -> Self {
+    pub(crate) fn of(docs: &RoaringBitmap, count: u32) -> Self {
         let mut words = vec![0; (count as usize).div_ceil(64)];
+        let mut has_any = vec![false; (count as usize).div_ceil(1 << 16)];
         let mut bytes = Vec::with_capacity(docs.serialized_size());
         // Writing to memory cannot fail.
         let _ = docs.serialize_into(&mut bytes);
         let _ = for_each_part(&bytes, |key, _, docs| {
             let base = key << 10;
+            has_any[key] = true;
             match docs {
                 Docs::List(list) => {
                     for doc in list.as_chunks::<2>().0 {
@@ -105,14 +111,17 @@ impl Words {
                 Docs::Runs(runs) => for_each_word(runs, |at, bits| words[base + at] |= bits),
             }
         });
-        Self(words)
+        Self { bits: words, has_any }
     }
 
     /// How many documents of a stored set are in this one.
     pub(super) fn count_in(&self, bytes: &[u8]) -> u64 {
         let mut sum = 0u64;
         let _ = for_each_part(bytes, |key, _, docs| {
-            let words = self.0.get(key << 10..).unwrap_or_default();
+            if self.has_any.get(key) != Some(&true) {
+                return;
+            }
+            let words = &self.bits[key << 10..];
             sum += match docs {
                 Docs::List(list) => {
                     let is_in = |doc: &[u8; 2]| {
@@ -140,7 +149,7 @@ impl Words {
 
     /// The bits of the documents in one block of a column.
     pub(super) fn block(&self, block: usize) -> u128 {
-        let word = |at: usize| u128::from(self.0.get(at).copied().unwrap_or(0));
+        let word = |at: usize| u128::from(self.bits.get(at).copied().unwrap_or(0));
         word(block * 2) | word(block * 2 + 1) << 64
     }
 }
@@ -194,7 +203,7 @@ mod tests {
             };
             for a in &sets {
                 let words = Words::of(a, docs);
-                let found = (0..docs).filter(|&d| words.0[d as usize / 64] >> (d % 64) & 1 == 1);
+                let found = (0..docs).filter(|&d| words.bits[d as usize / 64] >> (d % 64) & 1 == 1);
                 assert!(found.eq(a.iter()));
                 assert_eq!(len(&store(a)), a.len());
                 for b in &sets {

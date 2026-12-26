@@ -8,16 +8,16 @@
 use super::filter::resolve_filter_cached;
 use super::{Gathered, Part, Ranked};
 use crate::doc::{FacetCounts, FilterSpec, SearchRequest, SortBy};
-use crate::own::tally::{finish, having, Tally};
-use crate::own::{FieldCounts, OwnCount, OwnFilter};
+use crate::own::tally::{finish, having, Found, Tally};
+use crate::own::{Few, FieldCounts, OwnCount, OwnFilter};
 use crate::segment::CachedFilter;
 use rayon::prelude::*;
 use roaring::RoaringBitmap;
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 
-/// Below this many documents, waking other threads takes longer than counting.
-const PARALLEL_DOCS: u64 = 20_000;
+/// Below this much work, in documents that are looked at, waking other threads takes longer.
+const PARALLEL_DOCS: u64 = 200_000;
 
 /// Which documents a search found in one index.
 #[derive(Debug, Default)]
@@ -82,7 +82,7 @@ pub(super) fn rank_and_match(
 
 /// What the search found of one field in one segment or in memory.
 enum Source<'a> {
-    Segment(&'a Part<'a>, usize, Cow<'a, RoaringBitmap>),
+    Segment(&'a Part<'a>, usize, Found<'a>),
     Memory(&'a Part<'a>, Cow<'a, [u32]>),
 }
 
@@ -116,7 +116,7 @@ fn sources<'a>(
                 Some(CachedFilter::Bitmap(allowed)) => Cow::Owned(docs & &*allowed),
                 Some(CachedFilter::Exclude(excluded)) => Cow::Owned(docs - &*excluded),
             };
-            all.push(Source::Segment(part, *at, docs));
+            all.push(Source::Segment(part, *at, Found::new(docs, seg.meta.doc_count)));
         }
         if !matched.slots.is_empty() {
             let slots = if others.is_empty() {
@@ -141,10 +141,18 @@ pub(super) fn count(
     }
     let is_counted = |filter: &&OwnFilter| req.facets.iter().any(|c| c.name == filter.field().0);
     let filtered: Vec<&OwnFilter> = req.filter.own.iter().filter(is_counted).collect();
+    // The same documents for every field that no other one narrows.
+    let all = sources(parts, found, &FilterSpec::default());
     let of_field = |wanted: &OwnCount| {
         let others = filtered.iter().filter(|filter| filter.field().0 != wanted.name);
-        let own = others.map(|&filter| filter.clone()).collect();
-        let sources = sources(parts, found, &FilterSpec { own, ..FilterSpec::default() });
+        let own: Few<OwnFilter> = others.map(|&filter| filter.clone()).collect();
+        let narrowed;
+        let sources = if own.is_empty() {
+            &all
+        } else {
+            narrowed = sources(parts, found, &FilterSpec { own, ..FilterSpec::default() });
+            &narrowed
+        };
         let tally = |source| tally(source, wanted);
         let tallies: Vec<Tally<'_>> = if found.iter().map(Matched::len).sum::<u64>() < PARALLEL_DOCS
         {
@@ -155,7 +163,7 @@ pub(super) fn count(
         let counts = finish(wanted, &tallies, |shown| {
             let filter = FilterSpec { own: vec![shown.clone()].into(), ..FilterSpec::default() };
             let having = |source: &Source<'_>| match source {
-                Source::Segment(part, at, docs) => having(&part.segments[*at], docs, shown),
+                Source::Segment(part, at, docs) => having(&part.segments[*at], &docs.docs, shown),
                 Source::Memory(part, slots) => part.l0.passing(slots, &filter).len() as u64,
             };
             sources.par_iter().map(having).sum()

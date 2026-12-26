@@ -214,15 +214,21 @@ pub(crate) enum Period {
 impl Period {
     /// The number of the period that a moment is in. They follow each other.
     pub(super) fn of(self, seconds: f64) -> i64 {
-        let hours = (seconds / 3600.0).floor() as i64;
-        let day = hours.div_euclid(24);
+        if self == Self::Hour {
+            (seconds / 3600.0).floor() as i64
+        } else {
+            self.of_day((seconds / 86_400.0).floor() as i64)
+        }
+    }
+
+    /// The same for a day, by its number since 1970. For all but `Hour`.
+    pub(super) fn of_day(self, day: i64) -> i64 {
         let months = || {
             let (year, month, _) = civil(day);
             year * 12 + month - 1
         };
         match self {
-            Self::Hour => hours,
-            Self::Day => day,
+            Self::Hour | Self::Day => day,
             // 1970 began on a Thursday.
             Self::Week => (day + 3).div_euclid(7),
             Self::Month => months(),

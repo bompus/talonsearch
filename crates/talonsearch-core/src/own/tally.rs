@@ -9,21 +9,30 @@ use super::file::OwnColumn;
 use super::filter::OwnFilter;
 use super::segment::narrow;
 use super::table::Table;
+use super::values::Period;
 use super::FieldKind;
-use crate::column::BLOCK;
+use crate::column::{tens, BLOCK};
 use crate::segment::MmapSegment;
 use rayon::prelude::*;
 use roaring::RoaringBitmap;
+use std::borrow::Cow;
 use std::cmp::Ordering;
+use std::sync::OnceLock;
 
-/// Of a field with at most so many different values, the documents of each value are counted. With
-/// more it is quicker to look at the value of each document.
+/// Of a text field with at most so many different values, the documents of each value are counted.
+/// With more it is quicker to look at the value of each document.
 const SETS_TO_READ: usize = 64;
+/// To read one set takes about as long as to look at so many documents by themselves.
+const DOCS_FOR_A_SET: u64 = 32;
 /// One document by itself costs about as much as so many in a row.
 const ALONE: u64 = 16;
 
 /// Periods that get a table with a count for each.
 const MOST_PERIODS: f64 = 1e6;
+/// Different numbers that get one, such as prices up to 40,000 with their cents.
+const MOST_NUMBERS: f64 = 4e6;
+/// Up to so many edges are compared with a whole block of values at once.
+const EDGES_AT_ONCE: usize = 16;
 
 /// What a tally counted, by the number that stands for it, in order: a value, the place of a text, a
 /// bucket or a period.
@@ -43,6 +52,24 @@ impl Names<'_> {
             Self::Stored(column) => column.text(key as usize),
             Self::Memory(texts) => texts[key as usize].as_bytes(),
         }
+    }
+}
+
+/// The documents of a segment that a search found, for as many fields as are counted.
+pub(crate) struct Found<'a> {
+    pub(crate) docs: Cow<'a, RoaringBitmap>,
+    count: u32,
+    words: OnceLock<Words>,
+}
+
+impl<'a> Found<'a> {
+    /// `count` is how many documents the segment has.
+    pub(crate) const fn new(docs: Cow<'a, RoaringBitmap>, count: u32) -> Self {
+        Self { docs, count, words: OnceLock::new() }
+    }
+
+    fn words(&self) -> &Words {
+        self.words.get_or_init(|| Words::of(&self.docs, self.count))
     }
 }
 
@@ -74,17 +101,32 @@ enum Classes {
     Value,
     /// The number of edges up to it.
     Ranges(Vec<f64>),
-    Period(super::values::Period),
+    /// The kind of period, and the number of the period for each day from the first one on.
+    Period(Period, i64, Vec<f64>),
 }
 
+/// Days that get a table, which is about 270 years.
+const MOST_DAYS: i64 = 100_000;
+
 impl Classes {
-    fn of(by: &By) -> Self {
+    /// For values from `least` up to `most`.
+    fn of(by: &By, least: f64, most: f64) -> Self {
         match by {
             By::Value => Self::Value,
             By::Ranges(edges) => {
                 Self::Ranges(edges.iter().map(|&edge| f64::from_bits(edge)).collect())
             }
-            By::Period(period) => Self::Period(*period),
+            By::Period(period) => {
+                let day = |seconds: f64| (seconds / 86_400.0).floor() as i64;
+                let (first, last) = (day(least), day(most));
+                // With few values, a table for all their days is more work than it saves.
+                let days = if *period != Period::Hour && last - first < MOST_DAYS && least <= most {
+                    (first..=last).map(|day| period.of_day(day) as f64).collect()
+                } else {
+                    Vec::new()
+                };
+                Self::Period(*period, first, days)
+            }
         }
     }
 
@@ -93,7 +135,13 @@ impl Classes {
         match self {
             Self::Value => value,
             Self::Ranges(edges) => edges.partition_point(|&edge| edge <= value) as f64,
-            Self::Period(period) => period.of(value) as f64,
+            Self::Period(period, first, days) => {
+                let day = (value / 86_400.0).floor() as i64 - first;
+                match days.get(day as usize) {
+                    Some(&number) => number,
+                    None => period.of(value) as f64,
+                }
+            }
         }
     }
 }
@@ -148,44 +196,54 @@ impl<'a> Tally<'a> {
     }
 
     /// Counts a field in the documents `docs` of a segment.
-    pub(crate) fn of_segment(
-        seg: &'a MmapSegment,
-        docs: &RoaringBitmap,
-        wanted: &OwnCount,
-    ) -> Self {
+    pub(crate) fn of_segment(seg: &'a MmapSegment, found: &Found<'_>, wanted: &OwnCount) -> Self {
+        let docs = &*found.docs;
         let Some(column) = seg.own().and_then(|own| own.field(wanted.field)) else {
             return Self::default();
         };
-        let classes = Classes::of(&wanted.by);
         let is_text = column.kind() == FieldKind::Text;
+        let bounds = (0..column.values.block_count()).map(|block| column.values.bounds(block));
+        let (least, most) = if matches!(wanted.by, By::Period(_)) {
+            bounds.fold((f64::INFINITY, f64::NEG_INFINITY), |(least, most), (first, last)| {
+                (least.min(first), most.max(last))
+            })
+        } else {
+            (0.0, 0.0)
+        };
+        let classes = Classes::of(&wanted.by, least, most);
         let names = if is_text { Names::Stored(Box::new(column)) } else { Names::None };
-        let is_few = docs.len() * ALONE <= u64::from(column.docs);
-        let use_sets = column.set_count().is_some_and(|sets| sets <= SETS_TO_READ || !is_text);
+        let sets = column.set_count().filter(|&sets| sets <= SETS_TO_READ || !is_text);
+        let is_few = match sets {
+            Some(sets) => docs.len() <= sets as u64 * DOCS_FOR_A_SET,
+            None => docs.len() * ALONE <= u64::from(column.docs),
+        };
         // Several values of a document can be in one bucket.
         let is_apart = column.ends.is_none() || matches!(classes, Classes::Value);
         let tally = if is_few || !is_apart {
             let mut reader = column.reader();
             Self::one_by_one(docs.iter(), &classes, |doc, out| out.extend(reader.read(doc)))
-        } else if use_sets {
-            Self::of_sets(&column, docs, &classes)
+        } else if sets.is_some() {
+            Self::of_sets(&column, found, &classes)
         } else if is_text {
-            Self::of_texts(&column, docs)
+            Self::of_texts(&column, found)
+        } else if let Some(tally) = Self::of_numbers(&column, found, &classes) {
+            tally
         } else if column.ends.is_some() || matches!(classes, Classes::Value) {
             let mut reader = column.reader();
             Self::one_by_one(docs.iter(), &classes, |doc, out| out.extend(reader.read(doc)))
         } else {
-            Self::of_blocks(&column, docs, &classes)
+            Self::of_blocks(&column, found, &classes, most)
         };
         Self { names, ..tally }
     }
 
     /// Counts the documents of each value, which are stored.
-    fn of_sets(column: &OwnColumn<'_>, docs: &RoaringBitmap, classes: &Classes) -> Self {
+    fn of_sets(column: &OwnColumn<'_>, found: &Found<'_>, classes: &Classes) -> Self {
+        let docs = &*found.docs;
         let mut tally = Self { docs: docs.len(), ..Self::default() };
         let has_all = docs.len() == u64::from(column.docs);
-        let words = Words::of(docs, column.docs);
         column.for_each_set(|value, set| {
-            let count = if has_all { len(set) } else { words.count_in(set) };
+            let count = if has_all { len(set) } else { found.words().count_in(set) };
             if count > 0 {
                 tally.lowest = tally.lowest.min(value);
                 tally.highest = value;
@@ -195,96 +253,136 @@ impl<'a> Tally<'a> {
         tally.with_value = if column.ends.is_none() {
             tally.keys.iter().map(|(_, count)| count).sum()
         } else {
-            with_value(column, &words)
+            with_value(column, found.words())
         };
         tally
     }
 
     /// Counts texts, each at its place in a table.
-    fn of_texts(column: &OwnColumn<'_>, docs: &RoaringBitmap) -> Self {
+    fn of_texts(column: &OwnColumn<'_>, found: &Found<'_>) -> Self {
         let mut counts = vec![0u32; column.text_count().unwrap_or(0)];
-        let words = Words::of(docs, column.docs);
-        let mut values = [0.0; BLOCK];
-        if let Some(ends) = column.ends {
-            let mut ends = crate::column::Reader::new(ends);
-            let mut reader = crate::column::Reader::new(column.values);
-            let mut start = 0;
-            for doc in 0..column.docs as usize {
-                let end = ends.get(doc) as usize;
-                if words.0[doc / 64] >> (doc % 64) & 1 == 1 {
-                    (start..end).for_each(|at| counts[reader.get(at) as usize] += 1);
-                }
-                start = end;
+        let (docs, words) = (&*found.docs, found.words());
+        let mut places = [0; BLOCK];
+        for_wanted_values(column, words, docs.len(), |block, mut wanted| {
+            let (least, most) = column.values.bounds(block);
+            if least.to_bits() == most.to_bits() {
+                counts[least as usize] += wanted.count_ones();
+                return;
             }
-        } else {
-            for block in 0..column.values.block_count() {
-                let mut wanted = words.block(block) & column.present_in(block);
-                if wanted == 0 {
-                    continue;
+            let least = column.values.read_places(block, &mut places);
+            if wanted == u128::MAX {
+                for &place in &places {
+                    counts[(least + place) as usize] += 1;
                 }
-                let (least, most) = column.values.bounds(block);
-                if least.to_bits() == most.to_bits() {
-                    counts[least as usize] += wanted.count_ones();
-                    continue;
-                }
-                column.values.read_block(block, &mut values);
-                if wanted == u128::MAX {
-                    for &value in &values {
-                        counts[value as usize] += 1;
-                    }
-                    continue;
-                }
-                while wanted != 0 {
-                    counts[values[wanted.trailing_zeros() as usize] as usize] += 1;
-                    wanted &= wanted - 1;
-                }
+                return;
             }
-        }
-        let with_value = with_value(column, &words);
+            while wanted != 0 {
+                counts[(least + places[wanted.trailing_zeros() as usize]) as usize] += 1;
+                wanted &= wanted - 1;
+            }
+        });
+        let with_value = with_value(column, words);
         let keys = (0..).zip(counts).filter(|(_, count)| *count > 0);
         let keys = keys.map(|(place, count)| (f64::from(place), u64::from(count))).collect();
         Self { docs: docs.len(), with_value, keys, ..Self::default() }
     }
 
-    /// Counts numbers in buckets or periods. A block whose values are all in one is not unpacked.
-    fn of_blocks(column: &OwnColumn<'_>, docs: &RoaringBitmap, classes: &Classes) -> Self {
-        let mut tally = Self { docs: docs.len(), ..Self::default() };
-        let words = Words::of(docs, column.docs);
-        let mut values = [0.0; BLOCK];
-        // Of a period from the first one on.
+    /// Counts each value of a field of numbers in a table, if they are close enough to each other, as
+    /// prices are.
+    fn of_numbers(column: &OwnColumn<'_>, found: &Found<'_>, classes: &Classes) -> Option<Self> {
+        if !matches!(classes, Classes::Value) {
+            return None;
+        }
+        let docs = &*found.docs;
+        let tens = tens(column.values.decimals()?);
         let bounds = (0..column.values.block_count()).map(|block| column.values.bounds(block));
         let (least, most) = bounds
             .fold((f64::INFINITY, f64::NEG_INFINITY), |(least, most), (first, last)| {
                 (least.min(first), most.max(last))
             });
-        let first = classes.key(least);
-        if classes.key(most) - first > MOST_PERIODS {
-            // Hours of thousands of years, of which most have no document.
+        // Each was a whole number when it was packed.
+        let least = (least * tens).round();
+        let size = (most * tens).round() - least + 1.0;
+        // A table that is much larger than the documents takes longer than sorting them.
+        if size.is_nan() || size > MOST_NUMBERS.min(docs.len() as f64 * 8.0) {
+            return None;
+        }
+        let mut counts = vec![0u32; size as usize];
+        let words = found.words();
+        let mut values = [0.0; BLOCK];
+        for_wanted_values(column, words, docs.len(), |block, mut wanted| {
+            column.values.read_block(block, &mut values);
+            while wanted != 0 {
+                let value = values[wanted.trailing_zeros() as usize];
+                counts[(value * tens - least).round() as usize] += 1;
+                wanted &= wanted - 1;
+            }
+        });
+        let keys = (0..).zip(counts).filter(|(_, count)| *count > 0);
+        let value = |at: u32| (least + f64::from(at)) / tens;
+        let keys: Keys = keys.map(|(at, count)| (value(at), u64::from(count))).collect();
+        Some(Self {
+            docs: docs.len(),
+            with_value: with_value(column, words),
+            lowest: keys.first().map_or(f64::INFINITY, |key| key.0),
+            highest: keys.last().map_or(f64::NEG_INFINITY, |key| key.0),
+            keys,
+            names: Names::None,
+        })
+    }
+
+    /// Counts numbers in buckets or periods. A block whose values are all in one is not unpacked.
+    fn of_blocks(column: &OwnColumn<'_>, found: &Found<'_>, classes: &Classes, most: f64) -> Self {
+        let (docs, words) = (&*found.docs, found.words());
+        let mut tally = Self { docs: docs.len(), ..Self::default() };
+        let mut values = [0.0; BLOCK];
+        // The number of the first class, and the count of each from there on.
+        let (first, count) = match classes {
+            Classes::Period(period, _, days) => {
+                let first = days.first().copied();
+                let first = first.unwrap_or_else(|| period.of(column.values.least()) as f64);
+                (first, classes.key(most) - first + 1.0)
+            }
+            Classes::Ranges(edges) => (0.0, edges.len() as f64 + 1.0),
+            Classes::Value => return tally,
+        };
+        if count > MOST_PERIODS {
+            // Hours of hundreds of years, of which most have no document.
             let mut reader = column.reader();
             let values = |doc, out: &mut Vec<f64>| out.extend(reader.read(doc));
             return Self::one_by_one(docs.iter(), classes, values);
         }
-        let mut counts: Vec<u64> = Vec::new();
-        let mut add = |key: f64, count: u32| {
-            let at = (key - first) as usize;
-            if at >= counts.len() {
-                counts.resize(at + 1, 0);
-            }
-            counts[at] += u64::from(count);
-        };
+        let mut counts = vec![0u64; count as usize];
         for block in 0..column.values.block_count() {
             let mut wanted = words.block(block) & column.present_in(block);
             if wanted == 0 {
                 continue;
             }
-            tally.with_value += u64::from(wanted.count_ones());
+            let count = wanted.count_ones();
+            tally.with_value += u64::from(count);
             let (least, most) = column.values.bounds(block);
             let key = classes.key(least);
             let is_one = key.to_bits() == classes.key(most).to_bits();
             let is_known = tally.lowest <= least && most <= tally.highest;
-            if is_one && is_known {
-                add(key, wanted.count_ones());
-                continue;
+            if is_known {
+                if is_one {
+                    counts[(key - first) as usize] += u64::from(count);
+                    continue;
+                }
+                if let Classes::Ranges(edges) = classes {
+                    if edges.len() <= EDGES_AT_ONCE {
+                        // Those from each edge on. All are at least in the lowest range.
+                        let mut from = [0; EDGES_AT_ONCE + 1];
+                        let add = |edge: usize, count| from[edge] = count;
+                        if column.values.count_from(block, edges, wanted, add).is_some() {
+                            counts[0] += u64::from(count - from[0]);
+                            for edge in 0..edges.len() {
+                                counts[edge + 1] += u64::from(from[edge] - from[edge + 1]);
+                            }
+                            continue;
+                        }
+                    }
+                }
             }
             column.values.read_block(block, &mut values);
             while wanted != 0 {
@@ -292,7 +390,7 @@ impl<'a> Tally<'a> {
                 wanted &= wanted - 1;
                 tally.lowest = tally.lowest.min(value);
                 tally.highest = tally.highest.max(value);
-                add(if is_one { key } else { classes.key(value) }, 1);
+                counts[(classes.key(value) - first) as usize] += 1;
             }
         }
         let keys = counts.into_iter().enumerate().filter(|(_, count)| *count > 0);
@@ -305,7 +403,9 @@ impl<'a> Tally<'a> {
         let Some(field) = table.field(wanted.field) else {
             return Self { docs: places.len() as u64, ..Self::default() };
         };
-        let mut tally = Self::one_by_one(places.iter(), &Classes::of(&wanted.by), |&place, out| {
+        // An empty range, as there is no table for a few values.
+        let classes = Classes::of(&wanted.by, 1.0, 0.0);
+        let mut tally = Self::one_by_one(places.iter(), &classes, |&place, out| {
             out.extend(field.of(place as usize));
         });
         if wanted.kind == FieldKind::Text {
@@ -316,6 +416,63 @@ impl<'a> Tally<'a> {
             tally.names = Names::Memory(texts.iter().map(|(text, _)| (*text).to_owned()).collect());
         }
         tally
+    }
+}
+
+/// Calls `each` with every block that has values of the documents, and a bit for each such value. `count`
+/// is how many documents there are.
+fn for_wanted_values(
+    column: &OwnColumn<'_>,
+    words: &Words,
+    count: u64,
+    mut each: impl FnMut(usize, u128),
+) {
+    let Some(ends) = column.ends else {
+        for block in 0..column.values.block_count() {
+            let wanted = words.block(block) & column.present_in(block);
+            if wanted != 0 {
+                each(block, wanted);
+            }
+        }
+        return;
+    };
+    let all = |block: usize| match column.values.len() - block * BLOCK {
+        len if len < BLOCK => (1 << len) - 1,
+        _ => u128::MAX,
+    };
+    if count == u64::from(column.docs) {
+        (0..column.values.block_count()).for_each(|block| each(block, all(block)));
+        return;
+    }
+    let (mut here, mut wanted) = (0, 0u128);
+    let mut of_docs = [0.0; BLOCK];
+    let mut before = 0;
+    for block in 0..ends.block_count() {
+        let mut docs = words.block(block) & column.present_in(block);
+        if docs != 0 {
+            ends.read_block(block, &mut of_docs);
+        }
+        while docs != 0 {
+            let doc = docs.trailing_zeros() as usize;
+            docs &= docs - 1;
+            let mut start = if doc == 0 { before } else { of_docs[doc - 1] as usize };
+            let end = of_docs[doc] as usize;
+            while start < end {
+                if start / BLOCK != here {
+                    if wanted != 0 {
+                        each(here, wanted);
+                    }
+                    (here, wanted) = (start / BLOCK, 0);
+                }
+                let (first, count) = (start % BLOCK, (end - start).min(BLOCK - start % BLOCK));
+                wanted |= u128::MAX >> (BLOCK - count) << first;
+                start += count;
+            }
+        }
+        before = ends.bounds(block).1 as usize;
+    }
+    if wanted != 0 {
+        each(here, wanted);
     }
 }
 
