@@ -1,5 +1,6 @@
 import { assertDocId, checkTenant, MAX_BATCH_DOCS, syncFilter, tenantFilters } from "./batch.ts";
 import { readIndexConfig } from "./config.ts";
+import { NO_ROOM, writeJson } from "./json-bytes.ts";
 import {
   checkHttpRequest,
   checkCompleteOptions,
@@ -179,19 +180,25 @@ export function encodeCStringInto(input: string, scratch: Uint8Array): Uint8Arra
 }
 
 const MAX_COMMAND_BYTES = 16 * 1024 * 1024;
+/** `]`, `}` and the zero that ends a command. */
+const COMMAND_END = 3;
 const MAX_KEPT_BYTES = 4 * 1024 * 1024;
-let keptBuffer: Uint8Array | undefined;
+let keptBuffer: Buffer | undefined;
 
 /**
  * Sends documents in commands of the form `head`, then a JSON array of them, then `}`. Each document is
  * written straight into one buffer. The text of a whole batch would stay in memory until the garbage
  * collector runs, which is many batches later.
  */
-function sendDocs(docs: Iterable<object>, head: string, send: (command: Uint8Array) => void): void {
+export function sendDocs(
+  docs: Iterable<object>,
+  head: string,
+  send: (command: Uint8Array) => void,
+): void {
   // Taken, because `docs` can be a generator that writes to an index itself.
-  let buf = keptBuffer ?? new Uint8Array(new ArrayBuffer(64 * 1024));
+  let buf = keptBuffer ?? Buffer.allocUnsafeSlow(64 * 1024);
   keptBuffer = undefined;
-  const start = textEncoder.encodeInto(`${head}[`, buf).written;
+  const start = buf.write(`${head}[`);
   let at = start;
   let count = 0;
   const flush = () => {
@@ -205,19 +212,22 @@ function sendDocs(docs: Iterable<object>, head: string, send: (command: Uint8Arr
   };
   try {
     for (const doc of docs) {
-      const json = JSON.stringify(doc);
-      // Three bytes for each UTF-16 unit at most, and the end of the command.
-      const size = json.length * 3 + 3;
-      if (count > 0 && at + size > MAX_COMMAND_BYTES) {
-        flush();
+      let end = writeJson(doc, buf, at);
+      while (
+        end === NO_ROOM ||
+        end + COMMAND_END > buf.length ||
+        (count > 0 && end + COMMAND_END > MAX_COMMAND_BYTES)
+      ) {
+        if (count > 0 && buf.length >= MAX_COMMAND_BYTES) {
+          flush();
+        } else {
+          const larger = Buffer.allocUnsafeSlow(buf.length * 2);
+          larger.set(buf.subarray(0, at));
+          buf = larger;
+        }
+        end = writeJson(doc, buf, at);
       }
-      const need = at + size;
-      if (need > buf.length) {
-        const larger = new Uint8Array(new ArrayBuffer(Math.max(need, buf.length * 2)));
-        larger.set(buf.subarray(0, at));
-        buf = larger;
-      }
-      at += textEncoder.encodeInto(json, buf.subarray(at)).written;
+      at = end;
       buf[at] = 0x2c; // ,
       at += 1;
       count += 1;
