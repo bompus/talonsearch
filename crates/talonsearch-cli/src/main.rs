@@ -485,12 +485,16 @@ fn cmd_sync(args: &Args, cfg: &Config, names: &[String]) -> io::Result<()> {
             ))
         })?;
         let db = Database::connect_info(&src.resolved_url()?)?;
+        // Once no server has the index open. The rows read here can be newer than the position that
+        // `serve` saved, and a failover could lose them after it, so `serve` reads the table again.
+        let sync = |eng: &TalonEngine| {
+            db::forget_position(&cfg.data_dir, &idx.name)?;
+            db::sync_index(&db, src, eng, args.allow_empty)
+        };
         let r = if args.rebuild {
-            rebuild(cfg, idx, args.allow_empty, |eng| {
-                db::sync_index(&db, src, eng, args.allow_empty)
-            })
+            rebuild(cfg, idx, args.allow_empty, sync)
         } else {
-            cfg.open(idx).and_then(|eng| db::sync_index(&db, src, &eng, args.allow_empty))
+            cfg.open(idx).and_then(|eng| sync(&eng))
         };
         out.push(report_json(idx, r.map_err(|e| at(idx, &e))?));
     }

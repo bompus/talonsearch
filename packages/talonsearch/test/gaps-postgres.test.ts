@@ -153,4 +153,67 @@ describe.skipIf(!PG_BIN)("PostgreSQL, rare cases", () => {
     await p.says("following changes");
     await p.stop();
   }, 30_000);
+
+  test("a row that only sync read does not outlive a failover that loses it", async () => {
+    const a = await server(
+      "a",
+      "hot_standby_feedback=on\nwal_keep_size=64MB\nsync_replication_slots=on\n",
+    );
+    a.exec("CREATE TABLE t (id int PRIMARY KEY, title text)");
+    a.exec("INSERT INTO t VALUES (1, 'First')");
+    const front = await freePort();
+    let target = a.port;
+    const link = await openLink(front, () => target);
+    const url = `postgres://app@127.0.0.1:${front}/postgres?sslmode=disable`;
+    const b = path.join(tmpDir, "gaps-b");
+    const portB = await freePort();
+    pgRun("pg_basebackup", [
+      "-D",
+      b,
+      "-d",
+      `host=127.0.0.1 port=${a.port} user=app dbname=postgres`,
+      "-R",
+      "-C",
+      "-S",
+      "standby",
+      "-c",
+      "fast",
+    ]);
+    fs.appendFileSync(path.join(b, "postgresql.conf"), `port=${portB}\n`);
+    started.push(b);
+    pgCtl(b, "start");
+    const onB = (sql: string) =>
+      pgRun("psql", [`postgres://app@127.0.0.1:${portB}/postgres`, "-qAtc", sql]);
+    const dir = served("t", "t");
+    let p = start("talonsearch", ["serve"], dir, url);
+    try {
+      await p.says("following changes");
+      a.exec("INSERT INTO t VALUES (2, 'Second')");
+      await until(p.log, async () => titles(dir, "t").length === 2);
+      await until("the slot", async () => {
+        a.exec("SELECT pg_log_standby_snapshot()");
+        onB("SELECT pg_reload_conf()");
+        return (
+          onB("SELECT count(*) FROM pg_replication_slots WHERE synced AND NOT temporary") === "1"
+        );
+      });
+      await p.stop();
+      pgCtl(b, "-m", "fast", "stop");
+      a.exec("INSERT INTO t VALUES (3, 'Phantom')");
+      const sync = start("talonsearch", ["sync"], dir, url);
+      await sync.says('"written": 1');
+      pgCtl(a.dir, "-m", "immediate", "stop");
+      pgCtl(b, "start");
+      pgCtl(b, "promote");
+      target = portB;
+      p = start("talonsearch", ["serve"], dir, url);
+      await p.says("following changes");
+      onB("INSERT INTO t VALUES (4, 'Fourth')");
+      await until(p.log, async () => titles(dir, "t").includes("Fourth"));
+      expect(titles(dir, "t")).toEqual(["First", "Fourth", "Second"]);
+    } finally {
+      await p.stop();
+      link.close();
+    }
+  }, 60_000);
 });
