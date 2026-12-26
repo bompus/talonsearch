@@ -107,6 +107,15 @@ test("without a client the answer is JSON", async () => {
   expect([post.status, await post.text()]).toEqual([400, expect.stringContaining("`offset`")]);
 });
 
+test("a client with an `Accept` of its own gets the same", async () => {
+  for (const name of ["Accept", "accept"]) {
+    const own = new TalonHttpClient({ baseUrl: URL, headers: { [name]: "application/json" } });
+    expect((await own.searchIds("a", "mug", { limit: 2 })).ids).toEqual(
+      Float64Array.of(0, 100_003),
+    );
+  }
+});
+
 test("options that would do nothing are refused", async () => {
   const wrong = { sort_by: "id_asc" } as IdsOptions;
   expect(() => native.searchIds("mug", wrong)).toThrow("searchIds: unknown option `sort_by`");

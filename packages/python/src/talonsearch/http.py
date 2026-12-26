@@ -372,6 +372,9 @@ class TalonHttpClient:
     def _send(self, method: str, route: str, body: str | None, accept: str) -> tuple[str | None, bytes]:
         """Send a request and return the type and the bytes of a good answer."""
         headers = {"Accept": accept, **self._headers}
+        if accept != "application/json":
+            # What reads the answer needs this form, also when the caller has an `Accept` of its own.
+            headers["Accept"] = accept
         raw_body: bytes | None = None
         if body is not None:
             headers["Content-Type"] = "application/json"

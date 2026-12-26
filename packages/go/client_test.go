@@ -142,6 +142,10 @@ func TestClientTCPAndUnixSocket(t *testing.T) {
 		t.Fatalf("MultiSearch unexpected: %+v err=%v", ms, err)
 	}
 
+	own := NewTalonHttpClient(tcp.baseURL, WithHeader("Accept", "application/json"))
+	if found, err := own.SearchIDs(ctx, "articles", "family", nil); err != nil || fmt.Sprint(found.IDs) != "[1]" {
+		t.Fatalf("SearchIDs with an Accept header of its own: %+v err=%v", found, err)
+	}
 	found, err := uds.SearchIDs(ctx, "articles", "family | disciplinary", nil)
 	if err != nil || fmt.Sprint(found.IDs) != "[1 2]" || found.TotalHits != 2 {
 		t.Fatalf("SearchIDs unexpected: %+v err=%v", found, err)
