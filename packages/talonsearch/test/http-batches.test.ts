@@ -97,3 +97,54 @@ test("a generator may use one object again and again", async () => {
   await client.upsert("docs", rows());
   expect(requests.flat().map((d) => d.id)).toEqual([1, 2, 3]);
 });
+
+test("the next batch is made while a request runs, and sent only when that one succeeded", async () => {
+  const events: string[] = [];
+  let closed = false;
+  function* rows() {
+    try {
+      for (let id = 1; id <= 80_000; id++) {
+        if (id % 20_000 === 0) {
+          events.push(`made ${id}`);
+        }
+        yield { id };
+      }
+    } finally {
+      closed = true;
+    }
+  }
+  const client = new TalonHttpClient({
+    fetch: (async (_url: string, init: RequestInit) => {
+      const docs = JSON.parse(init.body as string) as { id: number }[];
+      const last = docs.at(-1)!.id;
+      events.push(`sent ${last}`);
+      await Bun.sleep(100);
+      events.push(`answered ${last}`);
+      return last === 40_000
+        ? Response.json({ ok: false, error: "disk full" }, { status: 500 })
+        : Response.json({ ok: true, count: docs.length });
+    }) as unknown as typeof fetch,
+  });
+  await expect(client.upsert("docs", rows())).rejects.toThrow("disk full");
+  expect(events).toEqual([
+    "made 20000",
+    "sent 20000",
+    "made 40000",
+    "answered 20000",
+    "sent 40000",
+    "made 60000",
+    "answered 40000",
+  ]);
+  await Bun.sleep(0);
+  expect(closed).toBe(true);
+});
+
+test("an error of the source is thrown once what came before it is written", async () => {
+  const { client, requests } = recorder();
+  function* rows() {
+    yield* many(20_000);
+    throw new Error("connection lost");
+  }
+  await expect(client.upsert("docs", rows())).rejects.toThrow("connection lost");
+  expect(requests.map((r) => r.length)).toEqual([20_000]);
+});

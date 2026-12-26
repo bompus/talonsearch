@@ -492,9 +492,9 @@ export class TalonHttpClient {
   ): Promise<number> {
     const route = `/indexes/${encodeURIComponent(index)}/documents`;
     let count = 0;
-    for await (const batch of jsonBatches(docs)) {
+    await sendBatches(docs, async (batch) => {
       count += (await this.requestRaw<{ count: number }>("POST", route, batch)).count;
-    }
+    });
     return count;
   }
 
@@ -530,11 +530,11 @@ export class TalonHttpClient {
       }
     }
     const out: UpdateReport = { count: 0, missing: [] };
-    for await (const batch of jsonBatches(idOrDocs)) {
+    await sendBatches(idOrDocs, async (batch) => {
       const r = await this.requestRaw<UpdateReport>("PATCH", route, batch);
       out.count += r.count;
       out.missing.push(...r.missing);
-    }
+    });
     return out;
   }
 
@@ -554,9 +554,7 @@ export class TalonHttpClient {
     });
     const route = `${base}/${sync_id}`;
     try {
-      for await (const batch of jsonBatches(docs)) {
-        await this.requestRaw("POST", route, batch);
-      }
+      await sendBatches(docs, (batch) => this.requestRaw("POST", route, batch));
       const { written, unchanged, deleted } = await this.requestJson<SyncReport>(
         "POST",
         `${route}/commit`,
@@ -697,6 +695,31 @@ export class TalonHttpClient {
 function assertIdField(doc: { id?: unknown }): void {
   if (doc.id !== null) {
     assertDocId(doc.id);
+  }
+}
+
+/**
+ * Sends one batch after the other. While the server works on one, the text of the next is made, which is
+ * sent only if the one before it succeeded.
+ */
+async function sendBatches(docs: object, send: (batch: string) => Promise<unknown>): Promise<void> {
+  const batches = jsonBatches(docs);
+  try {
+    let next = batches.next();
+    for (;;) {
+      const batch = await next;
+      if (batch.done) {
+        return;
+      }
+      const sent = send(batch.value);
+      next = batches.next();
+      // Thrown above, once what came before it is written.
+      next.catch(() => {});
+      await sent;
+    }
+  } finally {
+    // Lets a generator clean up when a request failed.
+    void batches.return(undefined).catch(() => {});
   }
 }
 
