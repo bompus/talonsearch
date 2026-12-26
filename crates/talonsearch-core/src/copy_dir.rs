@@ -1404,4 +1404,31 @@ mod tests {
             assert_eq!(mode(&to), wanted);
         }
     }
+
+    /// Both hold the same log, one from before a write and one from after it.
+    #[test]
+    fn each_of_two_copies_gets_the_log_that_it_was_promised() {
+        for order in [[1, 2], [2, 1]] {
+            let dir = scratch(&format!("two_{}", order[0]));
+            let leader = TalonEngine::create_empty(&dir.0, IndexSchema::default()).unwrap();
+            // So that the first one is the first in the list, too.
+            for copy in order {
+                leader.copy_log(copy, 0, 0, 0, &mut Vec::new()).unwrap();
+            }
+            let short = leader.copy_state(1, KEEP_FOR).unwrap().unwrap();
+            leader.upsert_batch_live(docs(0..9, 1)).unwrap();
+            let long = leader.copy_state(2, KEEP_FOR).unwrap().unwrap();
+            assert!(short.log == long.log && short.log_len < long.log_len);
+            leader.upsert_batch_live(docs(0..9, 2)).unwrap();
+            leader.flush_l0(1).unwrap();
+            for (copy, state) in [(1, &short), (2, &long)] {
+                let mut raw = Vec::new();
+                let (len, _) = leader.copy_log(copy, state.log, 0, 1 << 20, &mut raw).unwrap();
+                assert_eq!((len, raw.len() as u64), (Some(state.log_len), state.log_len));
+            }
+            // One that was promised nothing has to ask for a state.
+            let (len, _) = leader.copy_log(3, long.log, 0, 1 << 20, &mut Vec::new()).unwrap();
+            assert_eq!(len, None);
+        }
+    }
 }

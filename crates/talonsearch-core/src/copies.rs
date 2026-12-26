@@ -488,7 +488,8 @@ impl EngineCore {
         let found = if log == now.log {
             self.open_copy_log(&mut state, &s)?.map(|l| (l.file, now.log_len))
         } else {
-            state.kept().find(|k| k.log.id == log).map(|k| (Arc::clone(&k.log.file), k.log_len))
+            let kept = state.holder(holder)?.kept.as_ref().filter(|k| k.log.id == log);
+            kept.map(|k| (Arc::clone(&k.log.file), k.log_len))
         };
         drop(state);
         let Some((file, len)) = found else {
