@@ -509,7 +509,26 @@ mod tests {
             assert_eq!(paged, whole, "{q}");
             eng.delete_batch_live(&(9_001..=id).collect::<Vec<_>>()).unwrap();
         }
-        // `men` has the stem of `man`, and no document has it when the search begins.
+        // `leaving` has the stem of `leave`. It gets into a title only after the search has begun.
+        eng.upsert_live(with(9_998, "leave")).unwrap();
+        eng.upsert_live(DocInput { body: "leaving".into(), ..with(9_997, "") }).unwrap();
+        let before = eng.snap.load_full();
+        eng.upsert_live(with(9_996, "leaving")).unwrap();
+        for (state, found) in [(before, 0), (eng.snap.load_full(), 2)] {
+            for q in ["@title leaving*", "@title *eavin*", "@title leavinh~1"] {
+                let (segments, dead) = (&state.segments, &state.tombstones);
+                let req = parse_query(q, 20);
+                let r = crate::query::execute_search_multi(
+                    segments,
+                    dead,
+                    &state.l0,
+                    eng.schema(),
+                    &req,
+                    false,
+                );
+                assert_eq!(r.hits.len(), found, "{q}");
+            }
+        }
         let snap = eng.snap.load_full();
         let mut stems = rustc_hash::FxHashSet::default();
         eng.upsert_live(with(9_999, "policing")).unwrap();

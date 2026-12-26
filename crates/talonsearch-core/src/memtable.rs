@@ -171,7 +171,8 @@ struct Surface {
     /// Where the word ends in `Surfaces::text`, and its stem in `Surfaces::stems`.
     end: usize,
     stem_end: usize,
-    in_title_code: bool,
+    /// The change of the table that brought the word in a title or code, or `LIVE`.
+    titled: u32,
 }
 
 impl Surfaces {
@@ -185,16 +186,16 @@ impl Surfaces {
         &self.stems[before..self.words[n].stem_end]
     }
 
-    fn add(&mut self, word: &str, stem: &str, in_title_code: bool) {
+    fn add(&mut self, word: &str, stem: &str, titled: u32) {
         match number_of(&self.numbers, word, |n| self.word(n)) {
-            Ok(n) => self.words[n].in_title_code |= in_title_code,
+            Ok(n) => self.words[n].titled = self.words[n].titled.min(titled),
             Err(key) => {
                 self.numbers.insert(key, self.words.len());
                 self.text.push('\0');
                 self.text.push_str(word);
                 self.stems.push_str(stem);
                 let (end, stem_end) = (self.text.len(), self.stems.len());
-                self.words.push(Surface { end, stem_end, in_title_code });
+                self.words.push(Surface { end, stem_end, titled });
             }
         }
     }
@@ -212,9 +213,9 @@ impl Surfaces {
         }
     }
 
-    /// Adds the stem of a word, if the word is in a field that is searched.
-    fn collect(&self, n: usize, field_mask: FieldMask, out: &mut FxHashSet<String>) {
-        if (!field_mask.is_title_or_code() || self.words[n].in_title_code)
+    /// Adds the stem of a word, if the word was in a field that is searched after the change `last`.
+    fn collect(&self, n: usize, field_mask: FieldMask, last: u32, out: &mut FxHashSet<String>) {
+        if (!field_mask.is_title_or_code() || self.words[n].titled <= last)
             && !out.contains(self.stem(n))
         {
             out.insert(self.stem(n).to_owned());
@@ -1389,7 +1390,7 @@ impl L0Memtable {
         let start = format!("\0{prefix}");
         for part in self.read().iter() {
             part.surfaces.for_each_with(&start, part.seen_words, |n| {
-                part.surfaces.collect(n, field_mask, out);
+                part.surfaces.collect(n, field_mask, part.last_gone, out);
             });
         }
     }
@@ -1406,7 +1407,7 @@ impl L0Memtable {
         }
         for part in self.read().iter() {
             part.surfaces.for_each_with(needle, part.seen_words, |n| {
-                part.surfaces.collect(n, field_mask, out);
+                part.surfaces.collect(n, field_mask, part.last_gone, out);
             });
         }
     }
@@ -1425,7 +1426,7 @@ impl L0Memtable {
             let words = &part.surfaces;
             for n in 0..part.seen_words {
                 if damerau_levenshtein_bounded(lower, words.word(n), max_dist).is_some() {
-                    words.collect(n, field_mask, out);
+                    words.collect(n, field_mask, part.last_gone, out);
                 }
             }
         }
@@ -1851,27 +1852,30 @@ const DOCS_FOR_TWO_THREADS: usize = 256;
 /// Puts the words of documents into the table. With many documents on two threads, as the words and
 /// the postings are apart and take about as long.
 fn add_words(table: &mut L0Inner, new: &[(Vec<u32>, Words)]) {
-    let L0Inner { surfaces, postings, positions, .. } = table;
+    let L0Inner { surfaces, postings, positions, changes, .. } = table;
+    let change = *changes;
     if new.iter().map(|(places, _)| places.len()).sum::<usize>() < DOCS_FOR_TWO_THREADS {
-        add_surfaces(surfaces, new);
+        add_surfaces(surfaces, new, change);
         add_postings(postings, positions, new);
         return;
     }
     // Not a thread of the pool: while it waits, it could take up a search that waits for this table.
     let started = std::thread::scope(|s| {
-        let other = std::thread::Builder::new().spawn_scoped(s, || add_surfaces(surfaces, new));
+        let other =
+            std::thread::Builder::new().spawn_scoped(s, || add_surfaces(surfaces, new, change));
         add_postings(postings, positions, new);
         other.is_ok()
     });
     if !started {
-        add_surfaces(surfaces, new);
+        add_surfaces(surfaces, new, change);
     }
 }
 
-fn add_surfaces(surfaces: &mut Surfaces, new: &[(Vec<u32>, Words)]) {
+fn add_surfaces(surfaces: &mut Surfaces, new: &[(Vec<u32>, Words)], change: u32) {
     for (_, Words { text, surfaces: words, stems, .. }) in new {
         for PreparedWord { word, stem, in_title_code } in words {
-            surfaces.add(&text[word.clone()], &text[stems[*stem].clone()], *in_title_code);
+            let titled = if *in_title_code { change } else { LIVE };
+            surfaces.add(&text[word.clone()], &text[stems[*stem].clone()], titled);
         }
     }
 }
@@ -2397,7 +2401,8 @@ mod tests {
         let (a, b) = (together.fresh.inner.read(), single.fresh.inner.read());
         let words = |t: &L0Inner| -> std::collections::BTreeMap<String, (String, bool)> {
             let s = &t.surfaces;
-            let word = |n| (s.word(n).to_owned(), (s.stem(n).to_owned(), s.words[n].in_title_code));
+            let word =
+                |n| (s.word(n).to_owned(), (s.stem(n).to_owned(), s.words[n].titled != LIVE));
             (0..s.words.len()).map(word).collect()
         };
         assert_eq!(words(&a), words(&b));
@@ -2433,8 +2438,8 @@ mod tests {
         let mut words = Surfaces::default();
         let all = ["leaving", "ing", "sleeve", "leave", "ingots", "zürich", "le", "singing"];
         for (i, word) in all.iter().enumerate() {
-            words.add(word, word.get(..2).unwrap_or(word), i % 2 == 0);
-            words.add(word, word.get(..2).unwrap_or(word), false);
+            words.add(word, word.get(..2).unwrap_or(word), if i % 2 == 0 { 0 } else { LIVE });
+            words.add(word, word.get(..2).unwrap_or(word), LIVE);
         }
         let found = |letters| {
             let mut found = Vec::new();
@@ -2454,7 +2459,7 @@ mod tests {
         assert!(found("gin").len() == 1 && found("eves").is_empty() && found("xx").is_empty());
         let mut stems = FxHashSet::default();
         words.for_each_with("ing", words.words.len(), |n| {
-            words.collect(n, FieldMask::Title, &mut stems);
+            words.collect(n, FieldMask::Title, 0, &mut stems);
         });
         // The others are only in a body.
         assert_eq!(stems, ["le", "in"].map(str::to_owned).into_iter().collect());
