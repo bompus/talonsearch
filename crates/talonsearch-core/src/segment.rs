@@ -1,9 +1,6 @@
 use crate::analyzer::Analyzer;
 use crate::block_zstd::{Buffer, PackDict, Packer, UnpackDict, KEPT_ROOM};
-use crate::codec::{
-    encode_posting_list_flat, pack_bm25f_tf, read_varint, write_varint, zstd_decompress_into,
-    EncodeScratch,
-};
+use crate::codec::{pack_bm25f_tf, read_varint, write_varint, zstd_decompress_into, ListEncoder};
 use crate::dict::{build_dicts, FrontCodedStrings, InfixDict, TermDict, TermMeta};
 use crate::doc::{deserialize_null_default, DocInput, FilterSpec};
 use crate::memtable::{canonical_key, CanonicalKey};
@@ -308,7 +305,6 @@ impl SegmentMeta {
 #[derive(Clone, Copy)]
 struct ChunkPosting {
     local_doc: u32,
-    pos_start: u32,
     pos_len: u16,
     tf_title: u16,
     tf_code: u16,
@@ -364,8 +360,8 @@ impl PackedPostings {
         }
     }
 
-    /// Calls `each` for every posting, in order, after appending its positions to `positions`.
-    fn unpack(&self, positions: &mut Vec<u32>, mut each: impl FnMut(ChunkPosting)) {
+    /// Calls `each` for every posting, in order, with its positions, which it unpacks to `positions`.
+    fn unpack(&self, positions: &mut Vec<u32>, mut each: impl FnMut(ChunkPosting, &[u32])) {
         let mut cur = 0usize;
         let mut local_doc = 0u32;
         while cur < self.bytes.len() {
@@ -377,13 +373,13 @@ impl PackedPostings {
                 tf_code = read_varint(&self.bytes, &mut cur) as u16;
             }
             let pos_len = if head & 1 != 0 { 1 } else { read_varint(&self.bytes, &mut cur) as u16 };
-            let pos_start = positions.len() as u32;
+            positions.clear();
             let mut pos = 0u32;
             for _ in 0..pos_len {
                 pos += read_varint(&self.bytes, &mut cur);
                 positions.push(pos);
             }
-            each(ChunkPosting { local_doc, pos_start, pos_len, tf_title, tf_code });
+            each(ChunkPosting { local_doc, pos_len, tf_title, tf_code }, positions);
         }
     }
 }
@@ -1634,46 +1630,26 @@ fn encode_final_sharded(
             }
             items.sort_unstable_by(|a, b| a.0.cmp(b.0).then_with(|| a.1.cmp(&b.1)));
 
-            let mut local_metas = Vec::with_capacity(items.len());
-            let mut local_postings = Vec::with_capacity(1 << 18);
-            let mut local_positions = Vec::with_capacity(1 << 18);
-            let mut local_title_metas: Vec<(String, TermMeta)> = Vec::new();
-            let mut local_title_postings: Vec<u8> = Vec::new();
-            let mut local_title_positions: Vec<u8> = Vec::new();
-            let mut enc_scratch = EncodeScratch::default();
+            let mut lists = ListEncoder::default();
+            // The same without what is not in a title, for Pass-1 title-first search.
+            let mut title_lists = ListEncoder::default();
+            let mut positions = Vec::new();
+            let mut metas = Vec::with_capacity(items.len());
+            let mut title_metas = Vec::new();
+            let too_long = |term: &str, len: usize| {
+                let why = format!("term '{term}' postings ({len} B) exceeds 32 MiB segment limit");
+                io::Error::new(io::ErrorKind::InvalidData, why)
+            };
 
-            let mut doc_ids_buf = Vec::with_capacity(2048);
-            let mut packed_tfs_buf = Vec::with_capacity(2048);
-            let mut pos_ranges_buf: Vec<(u32, u32)> = Vec::with_capacity(2048);
-            let mut pos_flat_buf: Vec<u32> = Vec::with_capacity(8192);
-
-            let mut t_doc_ids_buf: Vec<u32> = Vec::new();
-            let mut t_packed_tfs_buf: Vec<u32> = Vec::new();
-            let mut t_pos_ranges_buf: Vec<(u32, u32)> = Vec::new();
-            let mut t_pos_flat_buf: Vec<u32> = Vec::new();
-
-            let mut idx = 0usize;
-            let n = items.len();
-            while idx < n {
-                let term = items[idx].0;
-                let start = idx;
-                idx += 1;
-                while idx < n && items[idx].0 == term {
-                    idx += 1;
-                }
-
-                doc_ids_buf.clear();
-                packed_tfs_buf.clear();
-                pos_ranges_buf.clear();
-                let mut title_doc_count = 0u32;
+            for of_term in items.chunk_by(|a, b| a.0 == b.0) {
+                let term = of_term[0].0;
                 let mut max_tf_t = 0u8;
                 let mut max_tf_c = 0u8;
                 let mut max_tf_b = 0u8;
-                pos_flat_buf.clear();
-                for &(_, ci, lid) in &items[start..idx] {
+                for &(_, ci, lid) in of_term {
                     let ch = &chunks[ci as usize];
                     let base = offsets[ci as usize];
-                    ch.postings[lid as usize].unpack(&mut pos_flat_buf, |p| {
+                    ch.postings[lid as usize].unpack(&mut positions, |p, positions| {
                         let li = p.local_doc as usize;
                         let tf_b = p.tf_body();
                         max_tf_t = max_tf_t.max(p.tf_title.min(255) as u8);
@@ -1691,122 +1667,36 @@ fn encode_final_sharded(
                             avgdl_code,
                             avgdl_body,
                         );
-                        if (qtf & 2) != 0 {
-                            title_doc_count += 1;
+                        let doc = base + p.local_doc;
+                        lists.push(doc, qtf, positions.iter().copied());
+                        if p.tf_title != 0 {
+                            let in_title =
+                                positions.iter().copied().filter(|p| p.trailing_zeros() >= 2);
+                            title_lists.push(doc, qtf, in_title);
                         }
-                        doc_ids_buf.push(base + p.local_doc);
-                        packed_tfs_buf.push(qtf);
-                        pos_ranges_buf.push((p.pos_start, u32::from(p.pos_len)));
                     });
                 }
-
-                if doc_ids_buf.len() == 1 && pos_flat_buf.len() == 1 {
-                    local_metas.push((
-                        term.to_owned(),
-                        TermMeta::new_pulsed(doc_ids_buf[0], packed_tfs_buf[0], pos_flat_buf[0]),
-                        [max_tf_t, max_tf_c, max_tf_b],
-                    ));
-                    continue;
+                // A search reads a word of one place from its own entry, and never looks here.
+                let mut in_one_place = false;
+                if let Some(meta) = lists.finish().map_err(|len| too_long(term, len))? {
+                    in_one_place = meta.is_pulsed();
+                    metas.push((term.to_owned(), meta, [max_tf_t, max_tf_c, max_tf_b]));
                 }
-
-                let df = doc_ids_buf.len() as u32;
-                let p_off = local_postings.len();
-                let pos_off = local_positions.len();
-                let (_block_count, max_q6) = encode_posting_list_flat(
-                    &doc_ids_buf,
-                    &packed_tfs_buf,
-                    &pos_ranges_buf,
-                    &pos_flat_buf,
-                    &mut local_postings,
-                    &mut local_positions,
-                    &mut enc_scratch,
-                );
-                let p_len = local_postings.len() - p_off;
-                if p_len > TermMeta::MAX_POSTINGS_LEN as usize {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        format!("term '{term}' postings ({p_len} B) exceeds 32 MiB segment limit"),
-                    ));
-                }
-                local_metas.push((
-                    term.to_owned(),
-                    TermMeta::new(df, p_off as u32, pos_off as u32, p_len as u32, max_q6),
-                    [max_tf_t, max_tf_c, max_tf_b],
-                ));
-
-                // Emit compact title-only posting/position list for Pass-1 title-first search.
-                if title_doc_count >= 1 {
-                    t_doc_ids_buf.clear();
-                    t_packed_tfs_buf.clear();
-                    t_pos_ranges_buf.clear();
-                    t_pos_flat_buf.clear();
-                    for i in 0..doc_ids_buf.len() {
-                        let qtf = packed_tfs_buf[i];
-                        if (qtf & 2) == 0 {
-                            continue;
-                        }
-                        let (ps, pl) = pos_ranges_buf[i];
-                        let t_start = t_pos_flat_buf.len() as u32;
-                        for &ep in &pos_flat_buf[ps as usize..(ps + pl) as usize] {
-                            if ep.trailing_zeros() >= 2 {
-                                t_pos_flat_buf.push(ep);
-                            }
-                        }
-                        let t_len = t_pos_flat_buf.len() as u32 - t_start;
-                        if t_len > 0 {
-                            t_doc_ids_buf.push(doc_ids_buf[i]);
-                            t_packed_tfs_buf.push(qtf);
-                            t_pos_ranges_buf.push((t_start, t_len));
-                        }
-                    }
-                    if t_doc_ids_buf.len() == 1 && t_pos_flat_buf.len() == 1 {
-                        local_title_metas.push((
-                            term.to_owned(),
-                            TermMeta::new_pulsed(
-                                t_doc_ids_buf[0],
-                                t_packed_tfs_buf[0],
-                                t_pos_flat_buf[0],
-                            ),
-                        ));
-                    } else if !t_doc_ids_buf.is_empty() {
-                        let tp_off = local_title_postings.len();
-                        let tpos_off = local_title_positions.len();
-                        let (_t_blocks, t_max_q6) = encode_posting_list_flat(
-                            &t_doc_ids_buf,
-                            &t_packed_tfs_buf,
-                            &t_pos_ranges_buf,
-                            &t_pos_flat_buf,
-                            &mut local_title_postings,
-                            &mut local_title_positions,
-                            &mut enc_scratch,
-                        );
-                        let tp_len = local_title_postings.len() - tp_off;
-                        if tp_len > TermMeta::MAX_POSTINGS_LEN as usize {
-                            return Err(io::Error::new(
-                                io::ErrorKind::InvalidData,
-                                format!("title term '{term}' postings ({tp_len} B) exceeds limit"),
-                            ));
-                        }
-                        local_title_metas.push((
-                            term.to_owned(),
-                            TermMeta::new(
-                                t_doc_ids_buf.len() as u32,
-                                tp_off as u32,
-                                tpos_off as u32,
-                                tp_len as u32,
-                                t_max_q6,
-                            ),
-                        ));
+                if let Some(meta) = title_lists.finish().map_err(|len| too_long(term, len))? {
+                    if !in_one_place {
+                        title_metas.push((term.to_owned(), meta));
                     }
                 }
             }
+            let (postings, positions) = lists.take();
+            let (title_postings, title_positions) = title_lists.take();
             Ok(ShardEncoded {
-                metas: local_metas,
-                postings: local_postings,
-                positions: local_positions,
-                title_metas: local_title_metas,
-                title_postings: local_title_postings,
-                title_positions: local_title_positions,
+                metas,
+                postings,
+                positions,
+                title_metas,
+                title_postings,
+                title_positions,
             })
         })
         .collect();
@@ -3721,15 +3611,14 @@ mod tests {
         }
         let mut positions = vec![7];
         let mut got = Vec::new();
-        packed.unpack(&mut positions, |p| got.push(p));
+        packed.unpack(&mut positions, |p, kept| got.push((p, kept.to_vec())));
         assert_eq!(got.len(), docs.len());
-        for (p, (doc, entries)) in got.iter().zip(&docs) {
+        for ((p, kept), (doc, entries)) in got.iter().zip(&docs) {
             let count = |field| entries.iter().filter(|&e| e & 3 == field).count();
             assert_eq!(p.local_doc, *doc);
             assert_eq!((usize::from(p.tf_title), usize::from(p.tf_code)), (count(0), count(1)));
             assert_eq!(usize::from(p.pos_len), entries.len().min(65_535));
-            let start = p.pos_start as usize;
-            let kept = &positions[start..start + usize::from(p.pos_len)];
+            assert_eq!(kept.len(), usize::from(p.pos_len));
             assert!(kept.iter().zip(entries).all(|(&k, &e)| u64::from(k) == e));
         }
     }

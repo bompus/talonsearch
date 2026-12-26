@@ -1,4 +1,5 @@
 use crate::block_zstd::{unpack, Buffer, UnpackDict};
+use crate::dict::TermMeta;
 use crate::query::profile::count_position_block;
 use crate::schema::IndexSchema;
 use bitpacking::{BitPacker, BitPacker4x};
@@ -669,33 +670,106 @@ pub fn encode_pfor_pos_block(
     written | tag
 }
 
-pub fn encode_posting_list_flat(
-    doc_ids: &[u32],
-    packed_tfs: &[u32],
-    pos_ranges: &[(u32, u32)],
-    pos_arena: &[u32],
-    postings_out: &mut Vec<u8>,
-    positions_out: &mut Vec<u8>,
-    scratch: &mut EncodeScratch,
-) -> (u32, u8) {
-    let bp = BitPacker4x::new();
+/// Encodes posting lists one after another, and holds only one block of the current list unpacked.
+#[derive(Debug)]
+pub struct ListEncoder {
+    /// The lists that are finished, for `postings.bin` and `positions.bin`.
+    pub postings: Vec<u8>,
+    pub positions: Vec<u8>,
+    /// The documents that are not in a block yet, at most `BLOCK_LEN`.
+    doc_ids: Vec<u32>,
+    packed_tfs: Vec<u32>,
+    pos_ranges: Vec<(u32, u32)>,
+    pos_arena: Vec<u32>,
+    /// Of the current list: its documents, its blocks, where it starts, and its best score.
+    df: u32,
+    block_count: u32,
+    starts: (usize, usize),
+    max_q6: u8,
+    prev_last_doc: u32,
+    scratch: EncodeScratch,
+}
 
-    let list_p_start = postings_out.len();
-    let list_pos_start = positions_out.len();
-    scratch.skip_entries.clear();
-    scratch.stride_max_qtfs.clear();
+impl Default for ListEncoder {
+    fn default() -> Self {
+        Self {
+            postings: Vec::new(),
+            positions: Vec::new(),
+            doc_ids: Vec::with_capacity(BLOCK_LEN),
+            packed_tfs: Vec::with_capacity(BLOCK_LEN),
+            pos_ranges: Vec::with_capacity(BLOCK_LEN),
+            pos_arena: Vec::with_capacity(4 * BLOCK_LEN),
+            df: 0,
+            block_count: 0,
+            starts: (0, 0),
+            max_q6: 0,
+            prev_last_doc: 0,
+            scratch: EncodeScratch::default(),
+        }
+    }
+}
 
-    let mut idx = 0usize;
-    let total = doc_ids.len();
-    let mut block_count = 0u32;
-    let mut term_max_q6 = 0u8;
-    let mut prev_last_doc = 0u32;
+impl ListEncoder {
+    /// Adds a document, later than the ones before it, to the current list.
+    pub fn push(&mut self, doc_id: u32, packed_tf: u32, positions: impl Iterator<Item = u32>) {
+        if self.doc_ids.len() == BLOCK_LEN {
+            self.write_block();
+        }
+        let start = self.pos_arena.len() as u32;
+        self.pos_arena.extend(positions);
+        self.pos_ranges.push((start, self.pos_arena.len() as u32 - start));
+        self.doc_ids.push(doc_id);
+        self.packed_tfs.push(packed_tf);
+        self.df += 1;
+    }
 
-    while idx < total {
-        let rem = total - idx;
-        let cnt = rem.min(BLOCK_LEN);
-        let docs_slice = &doc_ids[idx..idx + cnt];
-        let tfs_slice = &packed_tfs[idx..idx + cnt];
+    /// Ends the current list and begins the next one. `None` when it has no documents. An error with
+    /// its size when it is too large, after which the encoder cannot be used again.
+    pub fn finish(&mut self) -> Result<Option<TermMeta>, usize> {
+        let meta = if self.df == 0 {
+            None
+        } else if self.df == 1 && self.pos_arena.len() == 1 {
+            Some(TermMeta::new_pulsed(self.doc_ids[0], self.packed_tfs[0], self.pos_arena[0]))
+        } else {
+            self.write_block();
+            self.write_skip_table();
+            let (postings, positions) = self.starts;
+            let len = self.postings.len() - postings;
+            if len > TermMeta::MAX_POSTINGS_LEN as usize {
+                return Err(len);
+            }
+            let (df, max_q6) = (self.df, self.max_q6);
+            Some(TermMeta::new(df, postings as u32, positions as u32, len as u32, max_q6))
+        };
+        self.clear_block();
+        self.scratch.skip_entries.clear();
+        self.scratch.stride_max_qtfs.clear();
+        self.starts = (self.postings.len(), self.positions.len());
+        (self.df, self.block_count, self.max_q6, self.prev_last_doc) = (0, 0, 0, 0);
+        Ok(meta)
+    }
+
+    /// The finished lists, for `postings.bin` and `positions.bin`. The next list begins at 0 again.
+    pub fn take(&mut self) -> (Vec<u8>, Vec<u8>) {
+        self.starts = (0, 0);
+        (std::mem::take(&mut self.postings), std::mem::take(&mut self.positions))
+    }
+
+    fn clear_block(&mut self) {
+        self.doc_ids.clear();
+        self.packed_tfs.clear();
+        self.pos_ranges.clear();
+        self.pos_arena.clear();
+    }
+
+    fn write_block(&mut self) {
+        let bp = BitPacker4x::new();
+        let Self { postings: postings_out, positions: positions_out, scratch, .. } = self;
+        let (list_p_start, list_pos_start) = self.starts;
+        let (block_count, prev_last_doc) = (self.block_count, self.prev_last_doc);
+        let docs_slice = &self.doc_ids[..];
+        let tfs_slice = &self.packed_tfs[..];
+        let cnt = docs_slice.len();
 
         let first_doc = docs_slice[0];
         let last_doc = docs_slice[cnt - 1];
@@ -731,15 +805,13 @@ pub fn encode_posting_list_flat(
             *smq = q | flags;
         }
         let q6_u8 = max_q6.min(63) as u8;
-        if q6_u8 > term_max_q6 {
-            term_max_q6 = q6_u8;
-        }
+        self.max_q6 = self.max_q6.max(q6_u8);
 
         let pos_byte_len = encode_pfor_pos_block(
             bp,
             has_title_code,
-            &pos_ranges[idx..idx + cnt],
-            pos_arena,
+            &self.pos_ranges,
+            &self.pos_arena,
             &mut scratch.deltas_scratch,
             &mut scratch.multi_lens,
             positions_out,
@@ -831,24 +903,25 @@ pub fn encode_posting_list_flat(
             postings_out.extend_from_slice(&scratch.scratch_tf_varint);
         }
 
-        prev_last_doc = last_doc;
-        idx += cnt;
-        block_count += 1;
+        self.prev_last_doc = last_doc;
+        self.block_count += 1;
+        self.clear_block();
     }
 
-    // Append trailing skip table: `num_skips * 16` checkpoint bytes followed by `num_skips + 1`
-    // per-stride `max_qtf` bytes (so single-term top-K skips 32-block strides in 1 byte compare).
-    if !scratch.skip_entries.is_empty() {
-        for &(prev_ld, fdoc, rel_boff, rel_poff) in &scratch.skip_entries {
-            postings_out.extend_from_slice(&prev_ld.to_le_bytes());
-            postings_out.extend_from_slice(&fdoc.to_le_bytes());
-            postings_out.extend_from_slice(&rel_boff.to_le_bytes());
-            postings_out.extend_from_slice(&rel_poff.to_le_bytes());
+    /// Appends `num_skips * 16` checkpoint bytes followed by `num_skips + 1` per-stride `max_qtf`
+    /// bytes (so single-term top-K skips 32-block strides in 1 byte compare).
+    fn write_skip_table(&mut self) {
+        let Self { postings, scratch, .. } = self;
+        if !scratch.skip_entries.is_empty() {
+            for &(prev_ld, fdoc, rel_boff, rel_poff) in &scratch.skip_entries {
+                postings.extend_from_slice(&prev_ld.to_le_bytes());
+                postings.extend_from_slice(&fdoc.to_le_bytes());
+                postings.extend_from_slice(&rel_boff.to_le_bytes());
+                postings.extend_from_slice(&rel_poff.to_le_bytes());
+            }
+            postings.extend_from_slice(&scratch.stride_max_qtfs);
         }
-        postings_out.extend_from_slice(&scratch.stride_max_qtfs);
     }
-
-    (block_count, term_max_q6)
 }
 
 #[inline]
@@ -1250,18 +1323,15 @@ mod tests {
             pos_ranges.push((start, pos_arena.len() as u32 - start));
         }
 
-        let mut postings = Vec::new();
-        let mut positions = Vec::new();
-        let mut scratch = EncodeScratch::default();
-        let (block_count, _) = encode_posting_list_flat(
-            &doc_ids,
-            &packed_tfs,
-            &pos_ranges,
-            &pos_arena,
-            &mut postings,
-            &mut positions,
-            &mut scratch,
-        );
+        let mut lists = ListEncoder::default();
+        for ((&doc, &tf), &(start, len)) in doc_ids.iter().zip(&packed_tfs).zip(&pos_ranges) {
+            let of_doc = &pos_arena[start as usize..(start + len) as usize];
+            lists.push(doc, tf, of_doc.iter().copied());
+        }
+        let meta = lists.finish().unwrap().unwrap();
+        assert_eq!(meta.df as usize, doc_ids.len());
+        let (postings, positions) = lists.take();
+        let block_count = doc_ids.len().div_ceil(BLOCK_LEN) as u32;
         assert_eq!(block_count, 3);
 
         let mut off = 0usize;
