@@ -185,12 +185,14 @@ type SearchOptions struct {
 	NeedExactTotal       bool          `json:"need_exact_total,omitempty"`
 	NeedFacets           bool          `json:"need_facets,omitempty"`
 	EnableProximityBoost *bool         `json:"enable_proximity_boost,omitempty"`
-	HighlightBody        bool          `json:"highlight_body,omitempty"`
-	IncludeDocs          bool          `json:"include_docs,omitempty"`
-	HighlightPre         string        `json:"highlight_pre,omitempty"`
-	HighlightPost        string        `json:"highlight_post,omitempty"`
-	SnippetChars         int           `json:"snippet_chars,omitempty"`
-	Explain              bool          `json:"explain,omitempty"`
+	// HighlightBody adds Snippet and HighlightedTitle to each hit.
+	HighlightBody bool   `json:"highlight_body,omitempty"`
+	IncludeDocs   bool   `json:"include_docs,omitempty"`
+	HighlightPre  string `json:"highlight_pre,omitempty"`
+	HighlightPost string `json:"highlight_post,omitempty"`
+	// SnippetChars is the most characters of text in a snippet, from 24 to 4096: 180 when it is 0.
+	SnippetChars int  `json:"snippet_chars,omitempty"`
+	Explain      bool `json:"explain,omitempty"`
 	// Profile adds SearchResponse.Profile: where the search spent its time.
 	Profile bool `json:"profile,omitempty"`
 	// CorrectTypos takes words of six letters or more that no document has for near ones. See
@@ -231,9 +233,12 @@ type SearchHit struct {
 	// ID is the document's integer ID, or 0 on an index with string IDs.
 	ID uint64
 	// Key is the document's ID on an index with string IDs.
-	Key     string
-	Score   float32
+	Key   string
+	Score float32
+	// Snippet is the part of the body with the best matches, marked. It is set with HighlightBody.
 	Snippet string
+	// HighlightedTitle is the whole title, with its matches marked. It is set with HighlightBody.
+	HighlightedTitle string
 	// Doc is set with IncludeDocs. Fields you mapped to other names are only in RawDoc.
 	Doc         *Doc
 	RawDoc      json.RawMessage
@@ -246,13 +251,14 @@ func (h *SearchHit) UnmarshalJSON(b []byte) error {
 		ID          json.RawMessage `json:"id"`
 		Score       float32         `json:"score"`
 		Snippet     string          `json:"snippet"`
+		Title       string          `json:"highlighted_title"`
 		Doc         json.RawMessage `json:"doc"`
 		Explanation json.RawMessage `json:"explanation"`
 	}
 	if err := json.Unmarshal(b, &w); err != nil {
 		return err
 	}
-	*h = SearchHit{Score: w.Score, Snippet: w.Snippet, RawDoc: w.Doc, Explanation: w.Explanation}
+	*h = SearchHit{Score: w.Score, Snippet: w.Snippet, HighlightedTitle: w.Title, RawDoc: w.Doc, Explanation: w.Explanation}
 	if len(w.ID) > 0 && w.ID[0] == '"' {
 		if err := json.Unmarshal(w.ID, &h.Key); err != nil {
 			return err
@@ -275,9 +281,10 @@ func (h SearchHit) MarshalJSON() ([]byte, error) {
 		ID          any             `json:"id"`
 		Score       float32         `json:"score"`
 		Snippet     string          `json:"snippet,omitempty"`
+		Title       string          `json:"highlighted_title,omitempty"`
 		Doc         any             `json:"doc,omitempty"`
 		Explanation json.RawMessage `json:"explanation,omitempty"`
-	}{ID: h.ID, Score: h.Score, Snippet: h.Snippet, Explanation: h.Explanation}
+	}{ID: h.ID, Score: h.Score, Snippet: h.Snippet, Title: h.HighlightedTitle, Explanation: h.Explanation}
 	if h.Key != "" {
 		w.ID = h.Key
 	}

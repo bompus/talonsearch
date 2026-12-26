@@ -6,7 +6,7 @@
 - **Phrases, prefixes, substrings, and typos:** exact and slop phrases (`"a b"~3`), prefix (`pol*`), single and multi-term infix (`*sub*`, `*ab*|*cd*`, `*ab* *cd*`), edit-distance 1–2 fuzzy (`term~1`), correction of misspelled words (`correct_typos: true`), and "Did you mean" (`suggest_spelling: true`).
 - **18 stemmer languages + synonyms:** Snowball stemmers for European, Arabic, Tamil, and Turkish languages, plus `"none"` for exact SKU/admin matching and query-time synonyms.
 - **Fast filters, facets, and sorting:** `tenant_id` / `tenant_ids`, `status` / `statuses` / `exclude_statuses`, `category` / `categories` / `exclude_categories`, `year_min` / `year_max`, facet counts, and `relevance` / `year_*` / `id_*` sorting.
-- **Snippets, hydration, and explanations:** multi-term cluster snippets (`highlight_body: true`), one-round-trip `include_docs: true`, pagination (`offset`, `need_exact_total`), and `explain: true` score breakdowns.
+- **Snippets, hydration, and explanations:** [the best part of the body and the whole title with their matches marked](#snippets-and-highlighted-titles) (`highlight_body: true`), one-round-trip `include_docs: true`, pagination (`offset`, `need_exact_total`), and `explain: true` score breakdowns.
 - **Live durability:** single-writer `writer.lock`, WAL updates, flushes and merges in the background, and zero-IPC shared-memory live reads.
 
 ## Query syntax
@@ -15,7 +15,7 @@
 - **Boolean AND & exclusion:** `overtime AND california`, `family -overtime`, `policy NOT draft`
 - **Field scope prefix:** `@title ...`, `@code ...`, `@body ...`, `@(title,code) ...`
 - **Exact & slop phrase:** `"paid family leave"`, `"family leave"~3` (max slop `32`)
-- **Prefix wildcard:** `pol*` or `@title pol*` (supports `highlight_body: true`). It stands for every word that starts with it. One letter can be slow in an index with very many different words, such as codes: about 150 ms for `1*` over 1.1 million codes in 10 million documents
+- **Prefix wildcard:** `pol*` or `@title pol*`. It stands for every word that starts with it. One letter can be slow in an index with very many different words, such as codes: about 150 ms for `1*` over 1.1 million codes in 10 million documents
 - **Substring infix (`len >= 2`):** `*ueen*`, `@(title,code) *ueen*`, multi-term infix OR (`*overtime*|*wage*` / `*ab* OR *cd*`), and multi-term infix AND (`*health* *care*` / `*ab* AND *cd*`) with optional `-exclude`
 - **Every form of a matching word:** a prefix, substring or typo finds a word with every form of it, as a search without them does: `leavin*`, `*eaving*` and `leavinx~1` match `leaving`, so they also find documents that only have `leave`. One document with `leaving` anywhere in the index is enough for that, also one outside your filter. In a search of `@title` or `@code`, that document must have it in its title or code. `"stemmer": "none"` turns that off. So customers who share an index can sometimes tell that another one uses a certain word, though never see a document outside their filter. Give customers who must not learn even that an index each
 - **Fuzzy edit distance (`1..=2`):** `atendance~1` or `~atendance` (UTF-8 byte distance, max 63 bytes).
@@ -51,7 +51,28 @@ Structured JSON (`query.kind` is lowercase `"terms" | "phrase" | "prefix" | "inf
 - `total_hits` defaults to early-terminated counts unless `need_exact_total: true`.
 - Empty inclusion filter arrays (`tenant_ids: []`, `statuses: []`, `categories: []`) fail closed with `0` hits. `tenant_id: 0`, `year: 0`, and empty `status`/`category` match literally in filters and sorts while being omitted from facet buckets.
 - Nested parentheses and mixed compound clauses (e.g. `"phrase" AND term`) are not supported; non-alphanumeric punctuation splits tokens.
-- Snippets (`highlight_body: true`) highlight `terms` (centered on the densest multi-term cluster wrapping all matched terms), `phrase`, `prefix`, `infix`/`infix_terms`, and `fuzzy` queries with `<mark>...</mark>` by default (customizable via `highlight_pre`, `highlight_post`, `snippet_chars`; falls back to `title`/`code` when `body` has no match). Escape or sanitize snippets before inserting as raw HTML.
+
+## Snippets and highlighted titles
+
+`highlight_body: true` adds to each hit what a results page shows:
+
+```json
+{
+  "id": 1,
+  "score": 7.31,
+  "highlighted_title": "<mark>Parental leave</mark>",
+  "snippet": "...Ask your manager first. Paid <mark>parental leave</mark> is 12 weeks for every employee, and..."
+}
+```
+
+- **`highlighted_title`** is always the whole title, so a page can show it as it is. Without a match it has no marks. It has this name also when your field is called `name`. A document without a title has none.
+- **`snippet`** is the part of the body with the most different words of the search, and among those with the most matches. It starts and ends with whole words, and with the start of a sentence where one is near. `...` stands where text is left out. In Chinese, Japanese, Thai and other scripts without spaces, it can start and end at any character.
+- **Without a match in the body,** the snippet is how the body begins. When only the `code` matches, such as a product number, the snippet is the code with its marks. A document without a body has no snippet otherwise.
+- **What is marked:** every form of a word that the search finds, words with a synonym or a corrected typo, and a phrase as one piece. Marks stand only in fields that were searched: `@title leave` marks nothing in the body. A part of a word (`*ueen*`) marks the whole word, or only its letters in a script without spaces.
+- **`snippet_chars`** is the most characters of text in a snippet, from 24 to 4,096: 180 when left out. The marks and the dots come on top. The title is never cut.
+- **`highlight_pre` and `highlight_post`** replace `<mark>` and `</mark>`.
+- **Escape both before you put them into a page.** They hold the text as it was stored, which can have HTML of its own. Choose marks that no text has, escape, and then replace them with tags.
+- `*` and an empty search have neither.
 
 ## Why a search found nothing
 

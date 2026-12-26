@@ -196,6 +196,7 @@ export interface SearchRequest {
   include_docs?: boolean;
   highlight_pre?: string;
   highlight_post?: string;
+  /** The most characters of text in a snippet, from 24 to 4,096: 180 when left out. */
   snippet_chars?: number;
   explain?: boolean;
   /** Adds `profile` to the response: where the search spent its time. */
@@ -218,10 +219,12 @@ export interface SimpleSearchOptions {
   need_exact_total?: boolean;
   need_facets?: boolean;
   enable_proximity_boost?: boolean;
+  /** Adds `snippet` and `highlighted_title` to each hit. */
   highlight_body?: boolean;
   include_docs?: boolean;
   highlight_pre?: string;
   highlight_post?: string;
+  /** The most characters of text in a snippet, from 24 to 4,096: 180 when left out. */
   snippet_chars?: number;
   explain?: boolean;
   /** Adds `profile` to the response: where the search spent its time. */
@@ -266,7 +269,10 @@ export interface ScoreExplain {
 export interface SearchHit<D = DocInput, Id extends DocId = number> {
   id: Id;
   score: number;
+  /** The part of the body with the best matches, marked, when `highlight_body: true` is requested. */
   snippet?: string;
+  /** The whole title, with its matches marked, when `highlight_body: true` is requested. */
+  highlighted_title?: string;
   /** Populated when `include_docs: true` is requested. */
   doc?: D;
   /** Populated when `explain: true` is requested. */

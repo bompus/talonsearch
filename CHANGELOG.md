@@ -9,7 +9,7 @@ The first release.
 ### Added
 
 - **Search:** words in all their forms, exact phrases, parts of words, prefixes, typos, excluded words, one field only, and any mix of these, ranked by how well a document matches and how close the words are.
-- **Search help:** highlighted snippets, facets, sorting, paging, field weights and synonyms.
+- **Search help:** the title and the best part of the text with their matches marked, facets, sorting, paging, field weights and synonyms.
 - **Languages:** word forms for 18 languages, or none with `"stemmer": "none"`.
 - **Filters:** by customer, status, category and year. A search by one customer ranks by that customer's documents alone, and one whose customer has no value is refused. Go cannot tell a nil `TenantID` from one that was left out, and then searches every customer: check it first.
 - **Spelling:** `correct_typos` searches for the nearest word when nothing has the one typed, `suggest_spelling` gives a "Did you mean", and `complete` finishes the word that someone is typing.

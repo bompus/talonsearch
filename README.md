@@ -224,7 +224,7 @@ Every index has three searched fields (`title`, `code`, `body`), four filters (`
 - `AND`, exclusions, exact and loose phrases, prefixes, substrings, typo matching, correction of misspelled words, and "Did you mean"
 - Word forms in 18 languages, and synonyms
 - Filters, facet counts and sorting
-- Highlighted snippets and score explanations
+- Highlighted titles and snippets, and score explanations
 
 [Searching](docs/searching.md) has the details and the [query syntax](docs/searching.md#query-syntax).
 

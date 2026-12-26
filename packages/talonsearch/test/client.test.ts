@@ -293,6 +293,7 @@ describe("talonsearch client transports + hybrid state.shm sync", () => {
       ]);
       expect(ms.results.length).toBe(2);
       expect(ms.results[0]?.hits[0]?.snippet).toContain("<mark>family</mark>");
+      expect(ms.results[0]?.hits[0]?.highlighted_title).toMatch(/<mark>family<\/mark>/i);
       expect(ms.results[1]?.hits[0]?.id).toBe(3);
 
       const getRes = await fetch(

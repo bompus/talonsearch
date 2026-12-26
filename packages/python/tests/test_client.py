@@ -415,6 +415,7 @@ class TalonPythonClientTest(unittest.TestCase):
                         )
                         self.assertEqual(after["hits"][0]["id"], 1)
                         self.assertIn("<mark>", after["hits"][0]["snippet"])
+                        self.assertIn("<mark>", after["hits"][0]["highlighted_title"])
                         self.assertEqual(after["hits"][0]["doc"]["code"], "LAW-001")
 
                     # Embedded standalone + writer.lock

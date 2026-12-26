@@ -60,7 +60,9 @@ func searchServer() error {
 	if err != nil {
 		return err
 	}
-	fmt.Println(len(res.Hits), res.TotalHits)
+	for _, hit := range res.Hits {
+		fmt.Println(hit.HighlightedTitle, hit.Snippet) // with <mark>...</mark> around the matches
+	}
 	return nil
 }
 ```

@@ -72,10 +72,16 @@ def main() -> int:
 
         # Multi-term MATCH + BM25F score + highlighted snippet.
         rows = con.execute(
-            "SELECT rowid, score, title, snippet FROM docs WHERE docs MATCH 'family leave'"
+            "SELECT rowid, score, title, snippet, highlighted_title FROM docs WHERE docs MATCH 'family leave'"
         ).fetchall()
         assert len(rows) == 1 and rows[0][0] == 1 and rows[0][1] > 0.0
         assert "<mark>family</mark>" in rows[0][3] and "<mark>leave</mark>" in rows[0][3]
+
+        assert rows[0][4].replace("<mark>", "").replace("</mark>", "") == rows[0][2], rows
+        assert "<mark>" in rows[0][4], rows
+        assert con.execute(
+            "SELECT highlighted_title, snippet FROM docs WHERE docs MATCH '*' AND rowid = 1"
+        ).fetchall() == [(None, None)]
 
         # Prefix query snippet + multi-term infix AND/OR.
         prows = con.execute(

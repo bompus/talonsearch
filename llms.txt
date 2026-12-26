@@ -41,7 +41,7 @@ const found = products.search("camping", {
   need_facets: true,
 });
 for (const hit of found.hits) {
-  console.log(hit.id, hit.score, hit.snippet, hit.doc?.price);
+  console.log(hit.id, hit.highlighted_title, hit.snippet, hit.doc?.price);
 }
 console.log(found.total_hits, found.facets?.categories); // facets are [value, count] pairs
 ```
@@ -155,9 +155,9 @@ String syntax (`q`):
 - Explicit AND / exclusion: `overtime AND california`, `family -overtime`, `policy NOT draft`
 - Field scope prefix: `@title ...`, `@code ...`, `@body ...`, `@(title,code) ...`
 - Exact & slop phrases: `"paid family leave"`, `"family leave"~3` (max slop `32`)
-- Prefix wildcard: `pol*` (or `@title pol*`; supports `highlight_body: true`)
+- Prefix wildcard: `pol*` (or `@title pol*`)
 - Substring infix (at least 2 characters): `*ueen*`, `@(title,code) *ueen*`, multi-term infix OR (`*overtime*|*wage*` / `*ab* OR *cd*`), and multi-term infix AND (`*health* *care*` / `*ab* AND *cd*`) with optional `-exclude`
-- Fuzzy (edit distance 1–2, words up to 63 bytes; supports `highlight_body: true`): `reimbursment~1` or `~reimbursment`
+- Fuzzy (edit distance 1–2, words up to 63 bytes): `reimbursment~1` or `~reimbursment`
 - Match-all (filter / facet / sort only): `""` or `*`
 - Limits per search, refused with an error beyond them: `1,024` words or substrings (excluded words count), `256` words in a phrase, `64` substrings required together (`*ab* *cd*`)
 
@@ -199,12 +199,12 @@ Errors are `{"ok":false,"code":"<machine_code>","error":"<message>"}`.
 - **IDs in TypeScript / HTTP:** `0 <= id <= Number.MAX_SAFE_INTEGER` (`MAX_SAFE_DOC_ID`). A larger number is refused, since JavaScript may have rounded it. For larger IDs, create the index with `id_type: "string"` and use text everywhere. Over HTTP the server does the check, because `TalonHttpClient` sends `Content-Type: application/json; numbers=javascript`; send that too from your own JavaScript. Other clients can use all 64 bits, but JavaScript reads such IDs rounded.
 - `total_hits` can be too low, because a search stops early. Pass `need_exact_total: true` for page counts.
 - Several words mean OR. Write `a AND b`, or `require_all: true` in a structured query. Several `*parts*` mean AND. Nested parentheses and mixed clauses (`"phrase" AND term`) are not supported.
-- Snippets hold unescaped text and `<mark>...</mark>`: escape before inserting as HTML. `match_all` has none.
+- `highlight_body: true` adds `highlighted_title` (always the whole title, without marks when it does not match) and `snippet` (the best part of the body, cut at whole words; the start of the body when it does not match, or the code when only that does). Both hold unescaped text and `<mark>...</mark>`: escape before inserting as HTML. `snippet_chars` (24 to 4,096, 180 when left out) counts characters of the text without marks. Marks stand only in the fields that were searched. A document without a title or a body, and `match_all`, have none.
 - `POST /indexes/:name` with `jsonl_path` needs `--allow-local-import`; an existing index returns `409`.
 
 ## Databases + SQLite
 - `talonsearch serve` with a `source` follows PostgreSQL (`wal_level = logical`, a role with `REPLICATION`) and MySQL/MariaDB (`binlog_format = ROW`, `binlog_row_image = FULL`, `REPLICATION SLAVE, REPLICATION CLIENT, SELECT`). `talonsearch-pg-cdc` and `talonsearch-mysql-cdc` do the same as separate programs with a `mapping.json`: [guide](docs/database-programs.md#postgresql-talonsearch-pg-cdc).
-- SQLite extension `libtalonsearch_sqlite`: `CREATE VIRTUAL TABLE docs USING talonsearch(path='./idx', stemmer='english', mode='rw|ro_live')`, then `WHERE docs MATCH '...'` with `score`, `snippet` and filters.
+- SQLite extension `libtalonsearch_sqlite`: `CREATE VIRTUAL TABLE docs USING talonsearch(path='./idx', stemmer='english', mode='rw|ro_live')`, then `WHERE docs MATCH '...'` with `score`, `snippet`, `highlighted_title` and filters.
 
 ## Full Docs
 - [README.md](README.md) — overview, quick start, and headline benchmarks

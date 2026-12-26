@@ -43,7 +43,8 @@ const COL_SCORE: c_int = 8;
 const COL_SNIPPET: c_int = 9;
 const COL_FILTER: c_int = 10;
 const COL_SORT_BY: c_int = 11;
-const COL_TABLE_MATCH: c_int = 12;
+const COL_HIGHLIGHTED_TITLE: c_int = 12;
+const COL_TABLE_MATCH: c_int = 13;
 
 const RESERVED_COL_NAMES: &[&str] = &[
     "title",
@@ -58,6 +59,7 @@ const RESERVED_COL_NAMES: &[&str] = &[
     "snippet",
     "filter",
     "sort_by",
+    "highlighted_title",
 ];
 
 fn build_vtab_schema(table_name: &str) -> std::ffi::CString {
@@ -73,7 +75,8 @@ query HIDDEN TEXT, \
 score HIDDEN REAL, \
 snippet HIDDEN TEXT, \
 filter HIDDEN TEXT, \
-sort_by HIDDEN TEXT";
+sort_by HIDDEN TEXT, \
+highlighted_title HIDDEN TEXT";
     let sql = if !table_name.is_empty()
         && !RESERVED_COL_NAMES.iter().any(|&r| r.eq_ignore_ascii_case(table_name))
     {
@@ -87,7 +90,7 @@ sort_by HIDDEN TEXT";
 }
 
 const IDX_NEED_DOCS: c_int = 1 << 0;
-const IDX_NEED_SNIPPET: c_int = 1 << 1;
+const IDX_NEED_MARKS: c_int = 1 << 1;
 const IDX_BY_ROWID: c_int = 1 << 2;
 const IDX_SORT_SHIFT: c_int = 3;
 const IDX_SORT_MASK: c_int = 0b111 << IDX_SORT_SHIFT;
@@ -528,12 +531,12 @@ unsafe extern "C" fn x_best_index(
         };
         let info = &mut *info;
         let mut idx_num: c_int = 0;
-        // Columns 0..=6 are DocInput fields; column 9 is `snippet`.
+        // Columns 0..=6 are DocInput fields; columns 9 and 12 have marks.
         if (info.colUsed & 0x7F) != 0 {
             idx_num |= IDX_NEED_DOCS;
         }
-        if (info.colUsed & (1u64 << COL_SNIPPET)) != 0 {
-            idx_num |= IDX_NEED_SNIPPET;
+        if (info.colUsed & (1u64 << COL_SNIPPET | 1u64 << COL_HIGHLIGHTED_TITLE)) != 0 {
+            idx_num |= IDX_NEED_MARKS;
         }
 
         let mut tags: Vec<u8> = Vec::new();
@@ -944,7 +947,7 @@ unsafe extern "C" fn x_filter(
             }
         }
 
-        let need_snippet = (idx_num & IDX_NEED_SNIPPET) != 0;
+        let need_marks = (idx_num & IDX_NEED_MARKS) != 0;
         // Read with the search, so that a row's columns, score and snippet are of one version.
         let need_docs = (idx_num & IDX_NEED_DOCS) != 0;
         let parsed = ParsedSearchRequest {
@@ -954,7 +957,7 @@ unsafe extern "C" fn x_filter(
             limit: 20,
             offset: 0,
             include_docs: need_docs,
-            highlight_body: need_snippet,
+            highlight_body: need_marks,
             ..ParsedSearchRequest::default()
         };
         let mut request = match parsed.into_search_request(vt.engine.mapper()) {
@@ -1020,8 +1023,9 @@ unsafe extern "C" fn x_column(
                 (a.result_double)(ctx, f64::from(hit.score));
                 return SQLITE_OK;
             }
-            COL_SNIPPET => {
-                match hit.snippet.as_deref() {
+            COL_SNIPPET | COL_HIGHLIGHTED_TITLE => {
+                let marked = if col == COL_SNIPPET { &hit.snippet } else { &hit.highlighted_title };
+                match marked.as_deref() {
                     Some(s) => set_str(s),
                     None => (a.result_null)(ctx),
                 }

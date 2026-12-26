@@ -344,7 +344,7 @@ func exerciseMapped(t *testing.T, idx mappedIndex) {
 func TestSearchHitKeepsItsJSONShape(t *testing.T) {
 	for _, in := range []string{
 		`{"id":7,"score":1.5,"doc":{"id":7,"title":"x"}}`,
-		`{"id":"a-1","score":2,"snippet":"s"}`,
+		`{"id":"a-1","score":2,"snippet":"s","highlighted_title":"t"}`,
 	} {
 		var h SearchHit
 		if err := json.Unmarshal([]byte(in), &h); err != nil {

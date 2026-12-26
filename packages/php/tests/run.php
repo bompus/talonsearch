@@ -295,6 +295,7 @@ try {
             $after = $live->search('"paid family leave"', ['highlight_body' => true, 'include_docs' => true]);
             assertTrue(($after['hits'][0]['id'] ?? 0) === 1, 'FFI state.shm sees compact');
             assertTrue(str_contains((string) ($after['hits'][0]['snippet'] ?? ''), '<mark>'), 'FFI snippet');
+            assertTrue(str_contains((string) ($after['hits'][0]['highlighted_title'] ?? ''), '<mark>'), 'FFI title');
             assertTrue(($after['hits'][0]['doc']['code'] ?? '') === 'LAW-001', 'FFI include_docs');
 
             // Standalone embedded openOrCreate + single-writer lock verification

@@ -94,7 +94,7 @@ func TestNativeIndexAndLiveShmSync(t *testing.T) {
 		HighlightBody: true,
 		IncludeDocs:   true,
 	})
-	if err != nil || len(after.Hits) != 1 || after.Hits[0].ID != 1 || !strings.Contains(after.Hits[0].Snippet, "<mark>") || after.Hits[0].Doc == nil || after.Hits[0].Doc.Code != "LAW-001" {
+	if err != nil || len(after.Hits) != 1 || after.Hits[0].ID != 1 || !strings.Contains(after.Hits[0].Snippet, "<mark>") || !strings.Contains(after.Hits[0].HighlightedTitle, "<mark>") || after.Hits[0].Doc == nil || after.Hits[0].Doc.Code != "LAW-001" {
 		t.Fatalf("post-compact live Search unexpected: %+v err=%v", after, err)
 	}
 

@@ -23,7 +23,9 @@ with TalonNativeIndex.open_read_only_live("./data/articles") as idx:
 with TalonHttpClient("http://127.0.0.1:7700") as client:
     client.create_index("articles")
     client.upsert("articles", [{"id": 1, "title": "Paid Family Leave", "body": "..."}])
-    hits = client.search("articles", '"paid family leave"', highlight_body=True)
+    res = client.search("articles", '"paid family leave"', highlight_body=True)
+    for hit in res["hits"]:
+        print(hit["highlighted_title"], hit.get("snippet"))  # with <mark>...</mark> around the matches
 ```
 
 ## Adding and changing documents

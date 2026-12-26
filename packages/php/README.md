@@ -30,6 +30,7 @@ $res = $client->search('articles', '"paid family leave"', [
     'filter' => ['tenant_id' => 7, 'status' => 'active'],
     'highlight_body' => true,
 ]);
+$res['hits'][0]['highlighted_title']; // <mark>Paid Family Leave</mark>, and the best part of the body in 'snippet'
 ```
 
 ### In-process & zero-IPC live reader (`ext-ffi`)
