@@ -1,10 +1,12 @@
 //! HTTP/1.1 server for TalonSearch indexes, used by `talonsearchd` and `talonsearch serve`.
 
+mod lists;
 mod metrics;
 mod several;
 #[cfg(test)]
 mod slow;
 
+use crate::lists::TooLong;
 use crate::metrics::{SearchTimes, SlowLog};
 use arc_swap::ArcSwap;
 #[cfg(unix)]
@@ -683,6 +685,9 @@ fn bad_search(error: &str) -> String {
 
 /// Reads the body of `POST /indexes/:name/search`. The error is the text for the caller.
 pub fn parse_http_search_body(body: &[u8], mapper: &DocMapper) -> Result<SearchRequest, String> {
+    if let Some(list) = lists::too_long(body) {
+        return Err(list.to_string());
+    }
     let flat: FlatSearchBody = parse_search_json(body, mapper, |v| mapper.rewrite_search(v))
         .map_err(|e| bad_search(&e))?;
     flat.into_search_request(mapper)
@@ -2409,6 +2414,10 @@ fn dispatch_http(
             }
         },
         ("POST", Some("msearch"), None) => {
+            if let Some(list) = lists::too_long(body) {
+                write_json_err(json_buf, list.code(), &list.to_string());
+                return refuse(reg);
+            }
             let mapper = eng.mapper();
             let parsed: MultiSearchBody = match parse_search_json(body, mapper, |v| {
                 rewrite_msearch(mapper, v)
@@ -2428,11 +2437,8 @@ fn dispatch_http(
                 MultiSearchBody::Wrapped { requests } | MultiSearchBody::Bare(requests) => requests,
             };
             if raw_reqs.len() > MAX_MSEARCH_BATCH {
-                write_json_err(
-                    json_buf,
-                    "batch_too_large",
-                    &format!("msearch batch exceeds maximum of {MAX_MSEARCH_BATCH} requests"),
-                );
+                let long = TooLong::Batch;
+                write_json_err(json_buf, long.code(), &long.to_string());
                 return refuse(reg);
             }
             let mut reqs = Vec::with_capacity(raw_reqs.len());

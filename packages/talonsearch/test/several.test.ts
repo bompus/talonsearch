@@ -148,3 +148,41 @@ test("its times and slow searches are told apart", async () => {
   const slow = (await (await fetch(`${base}/slow`)).json()) as { searches: { index: string }[] };
   expect(slow.searches[0]?.index).toBe("y2025,y2026");
 });
+
+test("reads no more searches or words than a search can have", async () => {
+  const list = (item: string, n: number) => Array(n).fill(item).join(",");
+  // Behind the last item is no JSON, which an answer about it would name.
+  for (const index of ["other", "y2025"]) {
+    const at = `/indexes/${index}`;
+    for (const [route, start, code, error] of [
+      [`${at}/msearch`, `[${list("{}", 129)}`, "batch_too_large", "maximum of 128"],
+      [`${at}/msearch`, `{"requests":[${list("{}", 129)}`, "batch_too_large", "maximum of 128"],
+      [
+        `${at}/msearch`,
+        `[{"exclude_terms":[${list('"a"', 1025)}`,
+        "invalid_query",
+        "`exclude_terms`",
+      ],
+      [
+        `${at}/search`,
+        `{"exclude_terms":[${list('"a"', 1025)}`,
+        "invalid_query",
+        "`exclude_terms`",
+      ],
+      [`${at}/search`, `{"query":{"terms":[${list('"a"', 1025)}`, "invalid_query", "`terms`"],
+      [`${at}/search`, `{"query":{"needles":[${list('"a"', 1025)}`, "invalid_query", "`needles`"],
+    ] as const) {
+      const body = `${start}!!${" ".repeat(2048)}`;
+      const res = await fetch(`${base}${route}`, { method: "POST", body });
+      const refused = (await res.json()) as Answer;
+      expect([res.status, refused.code], start.slice(0, 30)).toEqual([400, code]);
+      expect(refused.error).toContain(error);
+    }
+    const words = Array(1025).fill("a");
+    const together = await search({ indexes: [index], q: "a", exclude_terms: words });
+    expect([together.status, together.code]).toEqual([400, "invalid_query"]);
+    expect(together.error).toContain("`exclude_terms` has more than 1024 words");
+    const most = { requests: Array.from({ length: 128 }, () => ({ q: "overtime", limit: 1 })) };
+    expect((await send("POST", `${at}/msearch`, most)).status).toBe(200);
+  }
+});
