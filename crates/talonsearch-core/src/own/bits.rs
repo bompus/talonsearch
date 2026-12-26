@@ -81,21 +81,26 @@ fn bits_between(start: usize, first: usize, last: usize) -> u64 {
 
 /// A set with one bit for each document of a segment, in words.
 pub(crate) struct Words {
+    /// 1,024 words for each part of 65,536 documents that has some.
     bits: Vec<u64>,
-    /// Whether each part of 65,536 has any.
-    has_any: Vec<bool>,
+    /// Which of these are of each part.
+    places: Vec<Option<usize>>,
 }
 
+const PART_WORDS: usize = 1024;
+
 impl Words {
+    /// `count` is how many documents the segment has.
     pub(crate) fn of(docs: &RoaringBitmap, count: u32) -> Self {
-        let mut words = vec![0; (count as usize).div_ceil(64)];
-        let mut has_any = vec![false; (count as usize).div_ceil(1 << 16)];
+        let mut words = Vec::new();
+        let mut places = vec![None; (count as usize).div_ceil(1 << 16)];
         let mut bytes = Vec::with_capacity(docs.serialized_size());
         // Writing to memory cannot fail.
         let _ = docs.serialize_into(&mut bytes);
         let _ = for_each_part(&bytes, |key, _, docs| {
-            let base = key << 10;
-            has_any[key] = true;
+            let base = words.len();
+            places[key] = Some(base / PART_WORDS);
+            words.resize(base + PART_WORDS, 0);
             match docs {
                 Docs::List(list) => {
                     for doc in list.as_chunks::<2>().0 {
@@ -111,17 +116,20 @@ impl Words {
                 Docs::Runs(runs) => for_each_word(runs, |at, bits| words[base + at] |= bits),
             }
         });
-        Self { bits: words, has_any }
+        Self { bits: words, places }
+    }
+
+    /// The words of a part, unless it has no documents.
+    fn part(&self, key: usize) -> Option<&[u64]> {
+        let at = (*self.places.get(key)?)?;
+        self.bits.get(at * PART_WORDS..(at + 1) * PART_WORDS)
     }
 
     /// How many documents of a stored set are in this one.
     pub(super) fn count_in(&self, bytes: &[u8]) -> u64 {
         let mut sum = 0u64;
         let _ = for_each_part(bytes, |key, _, docs| {
-            if self.has_any.get(key) != Some(&true) {
-                return;
-            }
-            let words = &self.bits[key << 10..];
+            let Some(words) = self.part(key) else { return };
             sum += match docs {
                 Docs::List(list) => {
                     let is_in = |doc: &[u8; 2]| {
@@ -147,10 +155,43 @@ impl Words {
         sum
     }
 
+    /// The documents of a stored set that are in this one.
+    pub(super) fn docs_in(&self, bytes: &[u8]) -> RoaringBitmap {
+        let mut found = RoaringBitmap::new();
+        let _ = for_each_part(bytes, |key, _, docs| {
+            let Some(words) = self.part(key) else { return };
+            let base = (key as u32) << 16;
+            match docs {
+                Docs::List(list) => {
+                    let docs = list.as_chunks::<2>().0.iter().map(|doc| u16::from_le_bytes(*doc));
+                    let is_in = |doc: &u16| words[usize::from(*doc) / 64] >> (doc % 64) & 1 == 1;
+                    // They come in order, after those of the parts before.
+                    let _ = found.append(docs.filter(is_in).map(|doc| base + u32::from(doc)));
+                }
+                Docs::Bits(bits) => {
+                    let pairs = words.iter().zip(bits.as_chunks::<8>().0);
+                    let both = pairs.flat_map(|(w, b)| (w & u64::from_le_bytes(*b)).to_le_bytes());
+                    found |= RoaringBitmap::from_lsb0_bytes(base, &both.collect::<Vec<u8>>());
+                }
+                Docs::Runs(runs) => {
+                    let mut both = vec![0u8; PART_WORDS * 8];
+                    for_each_word(runs, |at, bits| {
+                        let bits = (words[at] & bits).to_le_bytes();
+                        both[at * 8..][..8].iter_mut().zip(bits).for_each(|(to, b)| *to |= b);
+                    });
+                    found |= RoaringBitmap::from_lsb0_bytes(base, &both);
+                }
+            }
+        });
+        found
+    }
+
     /// The bits of the documents in one block of a column.
     pub(super) fn block(&self, block: usize) -> u128 {
-        let word = |at: usize| u128::from(self.bits.get(at).copied().unwrap_or(0));
-        word(block * 2) | word(block * 2 + 1) << 64
+        let of_part = PART_WORDS / 2;
+        let Some(words) = self.part(block / of_part) else { return 0 };
+        let at = block % of_part * 2;
+        u128::from(words[at]) | u128::from(words[at + 1]) << 64
     }
 }
 
@@ -203,11 +244,13 @@ mod tests {
             };
             for a in &sets {
                 let words = Words::of(a, docs);
-                let found = (0..docs).filter(|&d| words.bits[d as usize / 64] >> (d % 64) & 1 == 1);
+                let found =
+                    (0..docs).filter(|&d| words.block(d as usize / 128) >> (d % 128) & 1 == 1);
                 assert!(found.eq(a.iter()));
                 assert_eq!(len(&store(a)), a.len());
                 for b in &sets {
                     assert_eq!(words.count_in(&store(b)), a.intersection_len(b));
+                    assert_eq!(words.docs_in(&store(b)), a & b);
                 }
             }
             let whole = store(&sets[4]);

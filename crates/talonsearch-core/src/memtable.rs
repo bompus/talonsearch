@@ -1458,8 +1458,9 @@ impl L0Memtable {
         let parts = self.read();
         let of_part = |(at, part): (usize, &L0Part<'_>)| {
             let end = parts.iter().nth(at + 1).map_or(u32::MAX, |next| next.base);
-            let here = slots.iter().filter(|slot| (part.base..end).contains(slot));
-            let places: Vec<u32> = here.map(|slot| slot - part.base).collect();
+            let is_here = |slot: &&u32| (part.base..end).contains(slot);
+            let mut places = Vec::with_capacity(slots.len());
+            places.extend(slots.iter().filter(is_here).map(|slot| slot - part.base));
             let has_some = !places.is_empty();
             has_some.then(|| each(part, &TableOrder::new(&part.own, order), places))
         };
@@ -1511,8 +1512,9 @@ impl L0Memtable {
         let parts = self.read();
         let of_part = |(at, part): (usize, &L0Part<'_>)| {
             let end = parts.iter().nth(at + 1).map_or(u32::MAX, |next| next.base);
-            let here = slots.iter().filter(|slot| (part.base..end).contains(slot));
-            let places: Vec<u32> = here.map(|slot| slot - part.base).collect();
+            let is_here = |slot: &&u32| (part.base..end).contains(slot);
+            let mut places = Vec::with_capacity(slots.len());
+            places.extend(slots.iter().filter(is_here).map(|slot| slot - part.base));
             Tally::of_table(&part.own, &places, wanted)
         };
         parts.iter().enumerate().map(of_part).collect()

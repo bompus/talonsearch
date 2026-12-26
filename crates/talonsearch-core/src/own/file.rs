@@ -379,22 +379,19 @@ impl<'a> OwnColumn<'a> {
         self.present.map(|bits| RoaringBitmap::from_lsb0_bytes(0, bits))
     }
 
-    /// Calls `each` with every value that has a stored set and a function that reads it, in order or
-    /// from the last one on, until it says `false`.
+    /// Calls `each` with every value that has a stored set and the bytes of it, in order or from the last
+    /// one on, until it says `false`.
     pub(super) fn for_each_set_until(
         &self,
         backwards: bool,
-        mut each: impl FnMut(f64, &dyn Fn() -> RoaringBitmap) -> bool,
+        mut each: impl FnMut(f64, &'a [u8]) -> bool,
     ) {
         let count = self.set_count().unwrap_or(0);
         for n in 0..count {
             let at = if backwards { count - 1 - n } else { n };
             let value = self.set_values.map_or(at as f64, |values| values.get(at));
-            let read = || {
-                let set = self.set_ends.and_then(|ends| self.sets.get(part_of(ends, at)));
-                read_set(set.unwrap_or_default())
-            };
-            if !each(value, &read) {
+            let set = self.set_ends.and_then(|ends| self.sets.get(part_of(ends, at)));
+            if !each(value, set.unwrap_or_default()) {
                 return;
             }
         }

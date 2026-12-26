@@ -27,13 +27,16 @@ const NO_VALUE: f64 = f64::INFINITY;
 #[derive(Clone, Copy, Debug)]
 struct Entry {
     keys: [f64; super::MAX_SORTS],
+    /// How many keys there are.
+    count: u8,
     tie: u64,
     doc: u32,
 }
 
 impl Ord for Entry {
     fn cmp(&self, other: &Self) -> Ordering {
-        let keys = self.keys.iter().zip(&other.keys);
+        let count = usize::from(self.count);
+        let keys = self.keys[..count].iter().zip(&other.keys[..count]);
         let first = keys.map(|(a, b)| a.total_cmp(b)).find(|order| order.is_ne());
         first.unwrap_or(Ordering::Equal).then_with(|| self.tie.cmp(&other.tie))
     }
@@ -161,7 +164,8 @@ impl<'a> Order<'a> {
     /// the order.
     fn after(&self, key: impl Fn(usize, &SortValue) -> f64) -> Option<Entry> {
         let after = self.after?;
-        let mut entry = Entry { keys: [0.0; super::MAX_SORTS], tie: 0, doc: 0 };
+        let count = self.fields().count() as u8;
+        let mut entry = Entry { keys: [0.0; super::MAX_SORTS], count, tie: 0, doc: 0 };
         for (at, value) in after.iter().enumerate() {
             if let After::Id(id) = value {
                 entry.tie = self.tie(*id, 0);
@@ -216,14 +220,25 @@ impl SortColumn<'_> {
     fn value(&self, doc: u32) -> Option<f64> {
         let (first, last) = self.column.first_and_last(doc)?;
         if self.column.ranks().is_some() && first.to_bits() != last.to_bits() {
-            // The order of the alphabet is another one than that of the column.
-            let mut reader = self.column.reader();
-            let by_rank =
-                |a: &f64, b: &f64| self.rank(*a).total_cmp(&self.rank(*b)).then(a.total_cmp(b));
-            let values = reader.read(doc).iter().copied();
-            return if self.descending { values.max_by(by_rank) } else { values.min_by(by_rank) };
+            return self.deciding(self.column.reader().read(doc));
         }
         Some(if self.descending { last } else { first })
+    }
+
+    /// The same of all values of a document, which are in the order of the column.
+    fn deciding(&self, values: &[f64]) -> Option<f64> {
+        if self.column.ranks().is_none() || values.len() < 2 {
+            return if self.descending { values.last() } else { values.first() }.copied();
+        }
+        // The order of the alphabet is another one.
+        let by_rank =
+            |a: &f64, b: &f64| self.rank(*a).total_cmp(&self.rank(*b)).then(a.total_cmp(b));
+        let values = values.iter().copied();
+        if self.descending {
+            values.max_by(by_rank)
+        } else {
+            values.min_by(by_rank)
+        }
     }
 
     fn key(&self, doc: u32) -> f64 {
@@ -285,27 +300,28 @@ impl<'a> SegmentOrder<'a> {
         for (key, column) in keys.iter_mut().zip(&self.columns).skip(known.len()) {
             *key = column.key(doc);
         }
-        Entry { keys, tie: self.tie(doc), doc }
+        Entry { keys, count: self.columns.len() as u8, tie: self.tie(doc), doc }
     }
 
     /// The first `count` of the documents that were found, in order.
     pub(crate) fn first(&self, found: &Found<'_>, count: usize) -> Vec<u32> {
         let after = self.order.after(|at, value| self.columns[at].key_of(value));
         let Some(first) = self.columns.first() else {
-            let mut best = Best::new(count, after);
-            found.docs.iter().for_each(|doc| best.offer(self.entry(doc, &[])));
-            return docs_of(best);
+            return self.first_by_tie(&found.docs, count, after.map(|after| after.tie));
         };
         let is_plain = first.column.ends.is_none() && first.column.ranks().is_none();
         if is_plain && first.column.has_sets() {
-            return self.first_of_sets(first, &found.docs, count, after);
+            return self.first_of_sets(first, found, count, after);
         }
         let mut best = Best::new(count, after);
         if is_plain {
             self.offer_blocks(first, found.words(), &mut best);
         } else {
+            let mut reader = first.column.reader();
             for doc in found.docs.iter() {
-                let key = first.key(doc);
+                let value = first.deciding(reader.read(doc));
+                let key =
+                    value.map_or(NO_VALUE, |value| directed(first.rank(value), first.descending));
                 if key <= best.limit() {
                     best.offer(self.entry(doc, &[key]));
                 }
@@ -314,20 +330,59 @@ impl<'a> SegmentOrder<'a> {
         docs_of(best)
     }
 
+    /// The first `count` of documents that only their IDs or places tell apart, after one of them.
+    fn first_by_tie(&self, docs: &RoaringBitmap, count: usize, after: Option<u64>) -> Vec<u32> {
+        let Some(descending) = self.order.by_id() else {
+            return docs.iter().take(count).collect();
+        };
+        let is_after = |&doc: &u32| after.is_none_or(|after| self.tie(doc) > after);
+        let all = self.seg.meta.doc_count as usize;
+        if self.seg.docids_monotonic() {
+            let docs = docs.iter();
+            return if descending {
+                docs.rev().filter(is_after).take(count).collect()
+            } else {
+                docs.filter(is_after).take(count).collect()
+            };
+        }
+        // With many documents, going through all in the order of their IDs meets enough of them sooner
+        // than reading the ID of each.
+        let len = docs.len();
+        if after.is_none() && (count as u64).min(len) * (all as u64) < len * len {
+            let in_order =
+                (0..all).map(|n| self.seg.doc_at_id_rank(if descending { all - 1 - n } else { n }));
+            return in_order.filter(|&doc| docs.contains(doc)).take(count).collect();
+        }
+        let mut heap: BinaryHeap<(u64, u32)> = BinaryHeap::with_capacity(count.min(4096) + 1);
+        for doc in docs.iter().filter(is_after) {
+            let tie = self.tie(doc);
+            if heap.len() < count {
+                heap.push((tie, doc));
+            } else if let Some(mut last) = heap.peek_mut() {
+                if tie < last.0 {
+                    *last = (tie, doc);
+                }
+            }
+        }
+        heap.into_sorted_vec().into_iter().map(|(_, doc)| doc).collect()
+    }
+
     /// Goes through the values in order, so that it ends when there are enough documents.
     fn first_of_sets(
         &self,
         first: &SortColumn<'_>,
-        docs: &RoaringBitmap,
+        found: &Found<'_>,
         count: usize,
         after: Option<Entry>,
     ) -> Vec<u32> {
         let mut out = Vec::new();
-        let mut add = |key: f64, docs: RoaringBitmap| {
+        let begins_at = after.map_or(f64::NEG_INFINITY, |after| after.keys[0]);
+        let mut add = |key: f64, docs: &RoaringBitmap| {
             let left = count - out.len();
-            if self.columns.len() == 1 && self.order.by_id().is_none() && after.is_none() {
-                // Any of those with one value will do.
-                out.extend(docs.iter().take(left));
+            if self.columns.len() == 1 {
+                // Only the documents with the value of the last hit can come before it.
+                let after = after.filter(|after| after.keys[0].to_bits() == key.to_bits());
+                out.extend(self.first_by_tie(docs, left, after.map(|after| after.tie)));
             } else {
                 let mut best = Best::new(left, after);
                 docs.iter().for_each(|doc| best.offer(self.entry(doc, &[key])));
@@ -335,18 +390,17 @@ impl<'a> SegmentOrder<'a> {
             }
             out.len() < count
         };
-        let begins_at = after.map_or(f64::NEG_INFINITY, |after| after.keys[0]);
         let mut left = true;
         first.column.for_each_set_until(first.descending, |value, set| {
             let key = directed(value, first.descending);
             if key >= begins_at {
-                left = add(key, set() & docs);
+                left = add(key, &found.words().docs_in(set));
             }
             left
         });
         if left {
             if let Some(present) = first.column.present_docs() {
-                add(NO_VALUE, docs - present);
+                add(NO_VALUE, &(&*found.docs - present));
             }
         }
         out
@@ -452,7 +506,7 @@ pub(crate) struct TableOrder<'a> {
     table: &'a Table,
     order: &'a Order<'a>,
     /// For each text field of the order, the lowercase of its texts, and the place of each in the
-    /// alphabet. Equal ones have the same.
+    /// alphabet. Equal ones have the same. Nothing for the others.
     ranks: Vec<Vec<f64>>,
     lower: Vec<Vec<String>>,
 }
@@ -471,20 +525,21 @@ impl<'a> TableOrder<'a> {
         Self { table, order, ranks, lower }
     }
 
-    fn rank(&self, at: usize, kind: FieldKind, value: f64) -> f64 {
-        if kind == FieldKind::Text {
-            self.ranks[at][value as usize]
-        } else {
-            value
-        }
+    /// The number that decides, of a value in the field at `at` of the order.
+    #[inline]
+    fn rank(&self, at: usize, value: f64) -> f64 {
+        self.ranks[at].get(value as usize).map_or(value, |rank| *rank)
     }
 
     /// The value of the document at a place that decides in the field at `at` of the order.
+    #[inline]
     fn value(&self, at: usize, field: &Field, place: u32, descending: bool) -> Option<f64> {
-        let values = field.of(place as usize).iter().copied();
-        let by_rank = |a: &f64, b: &f64| {
-            self.rank(at, field.kind, *a).total_cmp(&self.rank(at, field.kind, *b))
-        };
+        let values = field.of(place as usize);
+        if values.len() < 2 {
+            return values.first().copied();
+        }
+        let by_rank = |a: &f64, b: &f64| self.rank(at, *a).total_cmp(&self.rank(at, *b));
+        let values = values.iter().copied();
         if descending {
             values.max_by(by_rank)
         } else {
@@ -492,15 +547,10 @@ impl<'a> TableOrder<'a> {
         }
     }
 
-    fn keys(&self, place: u32) -> [f64; super::MAX_SORTS] {
-        let mut keys = [0.0; super::MAX_SORTS];
-        for (at, (field, descending)) in self.order.fields().enumerate() {
-            let value =
-                self.table.field(field).and_then(|field| self.value(at, field, place, descending));
-            keys[at] =
-                value.map_or(NO_VALUE, |value| directed(self.rank(at, field.1, value), descending));
-        }
-        keys
+    #[inline]
+    fn key(&self, at: usize, field: &Field, place: u32, descending: bool) -> f64 {
+        let value = self.value(at, field, place, descending);
+        value.map_or(NO_VALUE, |value| directed(self.rank(at, value), descending))
     }
 
     fn key_of(&self, at: usize, value: &SortValue) -> f64 {
@@ -525,9 +575,26 @@ impl<'a> TableOrder<'a> {
     /// The first `count` of the documents at `places`. `id` gives the ID of one.
     pub(crate) fn first(&self, places: &[u32], count: usize, id: impl Fn(u32) -> u64) -> Vec<u32> {
         let mut best = Best::new(count, self.order.after(|at, value| self.key_of(at, value)));
+        let field = |(field, descending)| Some((self.table.field(field)?, descending));
+        // As in a segment, no document of an index that has no such field.
+        let Some(fields) = self.order.fields().map(field).collect::<Option<Vec<(&Field, bool)>>>()
+        else {
+            return Vec::new();
+        };
         for &place in places {
+            let mut keys = [0.0; super::MAX_SORTS];
+            if let Some(&(first, descending)) = fields.first() {
+                keys[0] = self.key(0, first, place, descending);
+                // Most documents end here, before anything else of them is read.
+                if keys[0] > best.limit() {
+                    continue;
+                }
+            }
+            for (at, &(field, descending)) in fields.iter().enumerate().skip(1) {
+                keys[at] = self.key(at, field, place, descending);
+            }
             let tie = self.order.tie(id(place), u64::from(place));
-            best.offer(Entry { keys: self.keys(place), tie, doc: place });
+            best.offer(Entry { keys, count: fields.len() as u8, tie, doc: place });
         }
         docs_of(best)
     }
