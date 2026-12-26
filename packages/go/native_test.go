@@ -157,3 +157,16 @@ func TestOpenFromConfig(t *testing.T) {
 		t.Fatalf("got %+v ok=%v err=%v", got, ok, err)
 	}
 }
+
+func TestLibraryPathFromTheEnvironment(t *testing.T) {
+	missing := filepath.Join(t.TempDir(), "missing.so")
+	t.Setenv("TALONSEARCH_LIB_PATH", missing)
+	_, err := OpenNative(t.TempDir(), nil)
+	if err == nil || !strings.Contains(err.Error(), "TALONSEARCH_LIB_PATH") || !strings.Contains(err.Error(), missing) {
+		t.Fatalf("got %v", err)
+	}
+	t.Setenv("TALONSEARCH_LIB_PATH", "")
+	if path, err := resolveLibPath(""); err != nil || !strings.Contains(path, "talonsearch_ffi") {
+		t.Fatalf("got %q, %v", path, err)
+	}
+}

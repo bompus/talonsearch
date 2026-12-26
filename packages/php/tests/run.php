@@ -367,6 +367,27 @@ try {
             $reader->close();
             $fromConfig->close();
 
+            $refusalOf = static function (callable $call): string {
+                try {
+                    $call();
+                } catch (\Throwable $e) {
+                    return $e->getMessage();
+                }
+                return 'no error';
+            };
+            $missingLib = $tmpDir . '/missing.so';
+            $libBefore = getenv('TALONSEARCH_LIB_PATH');
+            putenv("TALONSEARCH_LIB_PATH={$missingLib}");
+            $refusal = $refusalOf(static fn() => TalonNativeIndex::version());
+            assertTrue(str_contains($refusal, 'TALONSEARCH_LIB_PATH') && str_contains($refusal, $missingLib), $refusal);
+            putenv('TALONSEARCH_LIB_PATH=');
+            assertTrue(str_contains(TalonNativeIndex::version(), '+'), 'an empty library path means none');
+            putenv($libBefore === false ? 'TALONSEARCH_LIB_PATH' : "TALONSEARCH_LIB_PATH={$libBefore}");
+            $refusal = $refusalOf(static fn() => $emb->getDocs([1, -7]));
+            assertTrue(str_contains($refusal, 'got -7'), $refusal);
+            $refusal = $refusalOf(static fn() => $emb->search('leave', ['filter' => ['year_min' => -5]]));
+            assertTrue(str_contains($refusal, 'got -5'), $refusal);
+
             $emb->close();
             $emb->close(); // idempotent double-close
         } finally {

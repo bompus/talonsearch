@@ -594,7 +594,7 @@ final class TalonNativeIndex
     private static function assertU32(string $field, mixed $val): int
     {
         if (!is_int($val) || $val < 0 || $val > 4294967295) {
-            throw new InvalidArgumentException("filter.{$field} must be an integer in [0, 4294967295]");
+            throw new InvalidArgumentException("filter.{$field} must be an integer in [0, 4294967295], got " . var_export($val, true));
         }
         return $val;
     }
@@ -628,7 +628,10 @@ final class TalonNativeIndex
             return $explicitPath;
         }
         $env = getenv('TALONSEARCH_LIB_PATH');
-        if (is_string($env) && $env !== '' && is_file($env)) {
+        if (is_string($env) && $env !== '') {
+            if (!is_file($env)) {
+                throw new RuntimeException("TALONSEARCH_LIB_PATH names a file that does not exist: {$env}");
+            }
             return $env;
         }
         $fileName = match (PHP_OS_FAMILY) {

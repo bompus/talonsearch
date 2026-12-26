@@ -123,8 +123,10 @@ final class JsonBatches
     {
         $out = [];
         foreach (is_iterable($ids) ? $ids : [$ids] as $id) {
-            if (is_int($id) && $id < 0) {
-                throw new \InvalidArgumentException('Document id must be a non-negative integer or a string');
+            if (!is_string($id) && (!is_int($id) || $id < 0)) {
+                throw new \InvalidArgumentException(
+                    'Document id must be a non-negative integer or a string, got ' . var_export($id, true),
+                );
             }
             $out[] = $id;
         }

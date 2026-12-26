@@ -189,14 +189,15 @@ type ffiResponse struct {
 	Error        string          `json:"error"`
 }
 
-func resolveLibPath(explicit string) string {
+func resolveLibPath(explicit string) (string, error) {
 	if explicit != "" {
-		return explicit
+		return explicit, nil
 	}
 	if env := os.Getenv("TALONSEARCH_LIB_PATH"); env != "" {
-		if _, err := os.Stat(env); err == nil {
-			return env
+		if _, err := os.Stat(env); err != nil {
+			return "", fmt.Errorf("TALONSEARCH_LIB_PATH names a file that cannot be used: %w", err)
 		}
+		return env, nil
 	}
 	name := "libtalonsearch_ffi.so"
 	switch runtime.GOOS {
@@ -229,16 +230,19 @@ func resolveLibPath(explicit string) string {
 	for _, p := range candidates {
 		if _, err := os.Stat(p); err == nil {
 			if abs, err := filepath.Abs(p); err == nil {
-				return abs
+				return abs, nil
 			}
-			return p
+			return p, nil
 		}
 	}
-	return name
+	return name, nil
 }
 
 func loadNativeAPI(explicitPath string) (*C.talon_api_t, error) {
-	resolved := resolveLibPath(explicitPath)
+	resolved, err := resolveLibPath(explicitPath)
+	if err != nil {
+		return nil, err
+	}
 	libMu.Lock()
 	defer libMu.Unlock()
 	if api, ok := loadedLibs[resolved]; ok {

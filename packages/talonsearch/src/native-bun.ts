@@ -2,6 +2,7 @@ import { CString, FFIType, dlopen, ptr } from "bun:ffi";
 import fs from "node:fs";
 import path from "node:path";
 import {
+  libPathFromEnv,
   nativeIndexClass,
   nativeLibFilename,
   type NativeBackend,
@@ -23,7 +24,7 @@ const backendCache = new Map<string, NativeBackend>();
  *
  * Resolution order:
  * 1. Explicit `explicitPath` argument
- * 2. `TALONSEARCH_LIB_PATH` environment variable
+ * 2. `TALONSEARCH_LIB_PATH` environment variable, which must name an existing file
  * 3. Installed `node_modules/@talonsearch/<platform>-<arch>/<file>` (from `process.cwd()`)
  * 4. Local workspace build (`target/release/<file>` from `process.cwd()`)
  * 5. Executable sibling (`<dirname(execPath)>/<file>` or `<dirname(execPath)>/lib/<file>`)
@@ -33,8 +34,8 @@ export function resolveNativeLibraryPath(explicitPath?: string): string {
   if (explicitPath) {
     return explicitPath;
   }
-  const envPath = process.env["TALONSEARCH_LIB_PATH"];
-  if (envPath && fs.existsSync(envPath)) {
+  const envPath = libPathFromEnv();
+  if (envPath) {
     return envPath;
   }
 

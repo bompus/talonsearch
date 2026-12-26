@@ -6,7 +6,8 @@ import os from "node:os";
 import path from "node:path";
 import { createTalonHandler } from "../src/handler.ts";
 import { TalonHttpClient, type TalonIndex } from "../src/http.ts";
-import { TalonNativeIndex } from "../src/native.ts";
+import { resolveNativeLibraryPath as resolveForCompiled } from "../src/native-bun.ts";
+import { resolveNativeLibraryPath, TalonNativeIndex } from "../src/native.ts";
 import type { AnyDoc, IndexSchema } from "../src/types.ts";
 
 const REPO_ROOT = path.resolve(import.meta.dir, "../../..");
@@ -181,6 +182,28 @@ describe("mapped documents, update and sync", () => {
     using reader = TalonNativeIndex.fromConfig("products", { config, readOnly: true });
     expect(reader.getDoc(1)).toMatchObject({ name: "Mug", price: 3 });
     expect(() => TalonNativeIndex.fromConfig("nope", { config })).toThrow("it has products");
+  });
+
+  test("TALONSEARCH_LIB_PATH must name a library that exists", () => {
+    const before = process.env["TALONSEARCH_LIB_PATH"];
+    const missing = path.join(tmpDir, "missing.so");
+    try {
+      for (const resolve of [resolveNativeLibraryPath, resolveForCompiled]) {
+        process.env["TALONSEARCH_LIB_PATH"] = missing;
+        expect(() => resolve()).toThrow(
+          `TALONSEARCH_LIB_PATH names a file that does not exist: ${missing}`,
+        );
+        expect(resolve("given.so")).toBe("given.so");
+        process.env["TALONSEARCH_LIB_PATH"] = "";
+        expect(resolve()).toContain("talonsearch_ffi");
+      }
+    } finally {
+      if (before === undefined) {
+        delete process.env["TALONSEARCH_LIB_PATH"];
+      } else {
+        process.env["TALONSEARCH_LIB_PATH"] = before;
+      }
+    }
   });
 
   test("the ID is checked in the field that the schema names", async () => {

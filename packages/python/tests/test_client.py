@@ -5,11 +5,12 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(REPO_ROOT / "packages" / "python" / "src"))
 
-from talonsearch import TalonHttpClient, TalonHttpError, TalonNativeIndex  # noqa: E402
+from talonsearch import TalonHttpClient, TalonHttpError, TalonNativeIndex, native  # noqa: E402
 
 
 PRODUCTS = {
@@ -108,6 +109,40 @@ class TalonPythonClientTest(unittest.TestCase):
                     self.assertEqual(reader.get_doc(1)["price"], 3)
             with self.assertRaisesRegex(KeyError, "it has products"):
                 TalonNativeIndex.from_config("nope", config=config)
+
+            config.write_text('{"data_dir": "${TALON_TEST_DIR}", "indexes": {"products": {}}}')
+            for env in ({}, {"TALON_TEST_DIR": ""}):
+                with (
+                    mock.patch.dict(os.environ, env),
+                    self.assertRaisesRegex(RuntimeError, "TALON_TEST_DIR is not set"),
+                ):
+                    TalonNativeIndex.from_config("products", config=config)
+
+    def test_library_path_from_the_environment(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="talon_py_lib_") as tmp:
+            missing = str(Path(tmp) / "missing.so")
+            with (
+                mock.patch.dict(os.environ, {"TALONSEARCH_LIB_PATH": missing}),
+                self.assertRaisesRegex(FileNotFoundError, f"TALONSEARCH_LIB_PATH .*{missing}"),
+            ):
+                TalonNativeIndex.version()
+        with mock.patch.dict(os.environ, {"TALONSEARCH_LIB_PATH": ""}):
+            self.assertIn("+", TalonNativeIndex.version())
+
+    def test_library_of_an_installed_release(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="talon_py_home_") as tmp:
+            home = Path(tmp)
+            lib = home / ".local/share/talonsearch/current/lib"
+            lib.mkdir(parents=True)
+            for name in ("libtalonsearch_ffi.so", "libtalonsearch_ffi.dylib", "talonsearch_ffi.dll"):
+                (lib / name).touch()
+            installed_copy = home / "a/b/c/d/native.py"  # Outside of a checkout.
+            with (
+                mock.patch.dict(os.environ, {"TALONSEARCH_LIB_PATH": ""}),
+                mock.patch.object(native, "__file__", str(installed_copy)),
+                mock.patch.object(Path, "home", return_value=home),
+            ):
+                self.assertEqual(Path(native._resolve_library_path(None)).parent, lib)
 
     def test_mapped_native(self) -> None:
         with (

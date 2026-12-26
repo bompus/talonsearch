@@ -3,6 +3,7 @@ import { createRequire } from "node:module";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
+  libPathFromEnv,
   nativeIndexClass,
   nativeLibFilename,
   type NativeBackend,
@@ -53,7 +54,7 @@ function moduleDir(): string {
 /**
  * Resolves the native `talonsearch_ffi` shared library in order:
  * 1. Explicit `libPath` argument
- * 2. `TALONSEARCH_LIB_PATH` environment variable
+ * 2. `TALONSEARCH_LIB_PATH` environment variable, which must name an existing file
  * 3. Versioned release sibling (`../../lib/<file>` alongside an installed `sdk/dist/` release)
  * 4. Precompiled `@talonsearch/<platform>-<arch>` optionalDependency
  * 5. Local workspace build (`target/release/libtalonsearch_ffi.{so,dylib,dll}`)
@@ -63,8 +64,8 @@ export function resolveNativeLibraryPath(explicitPath?: string): string {
   if (explicitPath) {
     return explicitPath;
   }
-  const envPath = process.env["TALONSEARCH_LIB_PATH"];
-  if (envPath && fs.existsSync(envPath)) {
+  const envPath = libPathFromEnv();
+  if (envPath) {
     return envPath;
   }
 

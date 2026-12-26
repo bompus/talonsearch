@@ -28,7 +28,9 @@ def _resolve_library_path(explicit_path: str | None) -> str:
     if explicit_path:
         return explicit_path
     env = os.environ.get("TALONSEARCH_LIB_PATH")
-    if env and os.path.isfile(env):
+    if env:
+        if not os.path.isfile(env):
+            raise FileNotFoundError(f"TALONSEARCH_LIB_PATH names a file that does not exist: {env}")
         return env
     if sys.platform == "darwin":
         filename = "libtalonsearch_ffi.dylib"
@@ -49,6 +51,7 @@ def _resolve_library_path(explicit_path: str | None) -> str:
         )
     candidates.extend(
         (
+            Path.home() / ".local/share/talonsearch/current/lib" / filename,
             Path.home() / ".local" / "lib" / filename,
             Path("/usr/local/lib") / filename,
             Path("/usr/lib") / filename,
@@ -216,7 +219,10 @@ class TalonNativeIndex:
             raise KeyError(f"no index {name!r} in {config}; it has {', '.join(indexes) or 'none'}")
         data_dir = data.get("data_dir") or "talonsearch-data"
         if data_dir.startswith("$"):
-            data_dir = os.environ[data_dir.strip("${}")]
+            variable = data_dir.strip("${}")
+            data_dir = os.environ.get(variable)
+            if not data_dir:
+                raise RuntimeError(f"environment variable {variable} is not set")
         index_dir = Path(config).parent / data_dir / name
         if read_only:
             return cls.open_read_only_live(index_dir, lib_path=lib_path)

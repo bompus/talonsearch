@@ -1,3 +1,4 @@
+import { existsSync } from "node:fs";
 import { assertDocId, checkTenant, MAX_BATCH_DOCS, syncFilter, tenantFilters } from "./batch.ts";
 import { readIndexConfig } from "./config.ts";
 import { NO_ROOM, writeJson } from "./json-bytes.ts";
@@ -152,6 +153,15 @@ export function nativeLibFilename(platform: string = process.platform): string {
     return "talonsearch_ffi.dll";
   }
   return "libtalonsearch_ffi.so";
+}
+
+/** The library that `TALONSEARCH_LIB_PATH` names, or nothing when it is not set or empty. */
+export function libPathFromEnv(): string | undefined {
+  const file = process.env["TALONSEARCH_LIB_PATH"];
+  if (file && !existsSync(file)) {
+    throw new Error(`TALONSEARCH_LIB_PATH names a file that does not exist: ${file}`);
+  }
+  return file || undefined;
 }
 
 export function cstr(s: string): Uint8Array {
