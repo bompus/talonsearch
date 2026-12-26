@@ -265,6 +265,15 @@ describe("talonsearch/handler (Fetch + Node adapters)", () => {
         expect.objectContaining({ error: expect.stringContaining(`did you mean \`${name}\`?`) }),
       ]);
     }
+    // A visitor can send a name of any length, before authorize() sees the request.
+    const long = `limit${"x".repeat(100)}`;
+    for (const search of [`${long}=1`, `sort_by=id_desc${long}`]) {
+      const refused = await handler(new Request(`http://localhost/search?q=family&${search}`));
+      expect([refused.status, await refused.json()]).toEqual([
+        400,
+        expect.objectContaining({ error: expect.not.stringContaining("did you mean") }),
+      ]);
+    }
     const oldInBody = await handler(post({ q: "family", facets: true }));
     expect(await oldInBody.json()).toMatchObject({
       code: "unknown_field",

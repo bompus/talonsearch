@@ -210,9 +210,15 @@ function inFilter(key: string): string | undefined {
   return FILTER[key] ? `write it as { filter: { ${key}: ... } }` : undefined;
 }
 
+/** Longer names get no hint, as anyone who can reach a search route may send one. */
+const MAX_HINTED = 64;
+
 /** The known name that means the same as `key`, contains it, is contained in it, or is at most two
  * letters away. */
 export function closest(key: string, known: string[]): string | undefined {
+  if (key.length > MAX_HINTED) {
+    return undefined;
+  }
   const same = key === "query" ? "q" : key === "snippets" ? "highlight_body" : key;
   if (known.includes(same)) {
     return same;
@@ -224,6 +230,10 @@ export function closest(key: string, known: string[]): string | undefined {
   for (const name of known) {
     const n = plain(name);
     const part = Math.min(k.length, n.length) >= 4 && (n.includes(k) || k.includes(n));
+    // The distance is at least the difference in length.
+    if (!part && Math.abs(k.length - n.length) >= bestDistance) {
+      continue;
+    }
     const distance = n === k ? 0 : part ? 1 : editDistance(k, n);
     if (distance < bestDistance && distance < k.length) {
       best = name;
