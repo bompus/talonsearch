@@ -396,7 +396,7 @@ fn refuse_inside(data_dir: &Path, root: &Path, dir: Option<PathBuf>) -> io::Resu
 }
 
 /// The names in a directory, or none when there is no such directory.
-fn names_in(dir: &Path) -> io::Result<Vec<String>> {
+pub(crate) fn names_in(dir: &Path) -> io::Result<Vec<String>> {
     match fs::read_dir(dir) {
         Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
             Ok(Vec::new())
@@ -732,41 +732,34 @@ pub(crate) fn restore(
     cfg.recover(idx)?;
     let dir = cfg.dir_of(idx);
     // Also one that is damaged.
-    let exists = || names_in(&dir).map(|n| !n.is_empty());
-    let old = if exists()? {
+    let old = if names_in(&dir)?.is_empty() {
+        None
+    } else {
         refuse_foreign(&dir)?;
         if !force {
             return Err(fail(format!("{} exists; use --force to replace it", dir.display())));
         }
         Some(lock_out_writers(&dir).map_err(|e| in_use(&dir, e))?)
-    } else {
-        None
     };
     let next = cfg.data_dir.join(format!(".{}.restore", idx.name));
     refuse_foreign(&next)?;
     if next.exists() {
         fs::remove_dir_all(&next)?;
     }
-    let done = fill(&next, store, &backup, idx).and_then(|()| {
-        if old.is_none() && exists()? {
-            return Err(fail(format!("another program has created {}", dir.display())));
-        }
-        forget_position(&cfg.data_dir, &idx.name)?;
-        let others = old.is_some() && lets_others_in(&dir);
-        cfg.swap_in(idx, &next, old)?;
-        if others {
-            eprintln!(
-                "talonsearch: only you can read the restored `{}` now; other users could read the one before. To let them in, change the access rights of {}",
-                idx.name,
-                dir.display()
-            );
-        }
-        Ok(())
-    });
-    if done.is_err() {
+    fill(&next, store, &backup, idx).inspect_err(|_| {
         let _ = fs::remove_dir_all(&next);
+    })?;
+    forget_position(&cfg.data_dir, &idx.name)?;
+    let others = old.is_some() && lets_others_in(&dir);
+    cfg.swap_in(idx, &next, old)?;
+    if others {
+        eprintln!(
+            "talonsearch: only you can read the restored `{}` now; other users could read the one before. To let them in, change the access rights of {}",
+            idx.name,
+            dir.display()
+        );
     }
-    done.map(|()| backup)
+    Ok(backup)
 }
 
 fn lets_others_in(dir: &Path) -> bool {

@@ -512,8 +512,9 @@ fn rebuild(
     let dir = cfg.dir_of(idx);
     let _lock = cfg.lock(idx)?;
     cfg.recover(idx)?;
+    let in_use = |e| config::in_use(&dir, e);
+    let lock_out = || talonsearch_core::freeze::lock_out_writers(&dir).map_err(in_use);
     let (had, old) = if dir.join("manifest.json").exists() {
-        let in_use = |e| config::in_use(&dir, e);
         let had = match TalonEngine::open(&dir) {
             Ok(eng) => Some(eng.sizes().documents),
             // Damaged, or of another version: a reason to build it again.
@@ -524,9 +525,12 @@ fn rebuild(
             Err(e) => return Err(in_use(e)),
         };
         // So that no server is writing to it while it is replaced.
-        (had, Some(talonsearch_core::freeze::lock_out_writers(&dir).map_err(in_use)?))
-    } else {
+        (had, Some(lock_out()?))
+    } else if backup::names_in(&dir)?.is_empty() {
         (Some(0), None)
+    } else {
+        // What is left of an index, or one that another program is making.
+        (Some(0), Some(lock_out()?))
     };
     let next = cfg.data_dir.join(format!(".{}.rebuild", idx.name));
     let prev = cfg.previous_of(idx);

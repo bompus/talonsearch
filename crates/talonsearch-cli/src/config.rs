@@ -1,5 +1,6 @@
 //! Reads `talonsearch.json`: the server's settings, every index, and where each gets its data.
 
+use crate::backup::names_in;
 use serde::Deserialize;
 use serde_json::{Map, Value};
 use std::fs::{self, File, TryLockError};
@@ -306,6 +307,7 @@ impl Config {
 
     /// Moves the finished index in `new` to the place of `idx`. Stopping halfway leaves the old one
     /// in `previous_of`, and `recover` puts it back. `old` is the lock that keeps writers out of it.
+    /// Without one there was no old index, and one that is there now is left alone, as is `new`.
     pub(crate) fn swap_in(
         &self,
         idx: &IndexConfig,
@@ -313,8 +315,22 @@ impl Config {
         old: Option<File>,
     ) -> io::Result<()> {
         let (dir, prev, next) = (self.dir_of(idx), self.previous_of(idx), self.next_of(idx));
+        stop_point(0);
         for d in [&dir, &prev] {
             refuse_foreign(d)?;
+        }
+        let replaces = old.is_some();
+        let created = || {
+            fail(format!(
+                "another program created `{}` meanwhile, so there are two. The one that was created is in {}, and the one that this command made in {}. To use the second, delete the first or move it to another place, and move the second to where the first was",
+                idx.name,
+                dir.display(),
+                new.display()
+            ))
+        };
+        let is_there = || names_in(&dir).map(|names| !names.is_empty());
+        if !replaces && is_there()? {
+            return Err(created());
         }
         if dir.exists() && prev.exists() {
             return Err(fail(format!(
@@ -327,16 +343,19 @@ impl Config {
         stop_point(1);
         fs::rename(new, &next)?;
         stop_point(2);
-        if dir.exists() {
+        if replaces {
             fs::rename(&dir, &prev).inspect_err(|_| {
                 let _ = fs::rename(&next, new);
             })?;
+        } else {
+            // Fails when something is in it. Windows does not put a directory in place of an empty one.
+            let _ = fs::remove_dir(&dir);
         }
         stop_point(3);
         if let Err(e) = fs::rename(&next, &dir) {
             if !prev.exists() || fs::rename(&prev, &dir).is_ok() {
                 let _ = fs::rename(&next, new);
-                return Err(e);
+                return Err(if !replaces && is_there()? { created() } else { e });
             }
             self.refuse_two(idx)?;
             return Err(e);
@@ -401,13 +420,11 @@ pub(crate) fn in_use(dir: &Path, e: io::Error) -> io::Error {
     )
 }
 
-/// Lets a test stop a swap here, as a kill would.
+/// Lets a test stop a swap here, as a kill would, or do what another program could.
 #[cfg_attr(not(test), expect(clippy::missing_const_for_fn, reason = "only tests use it"))]
 fn stop_point(at: u8) {
     #[cfg(test)]
-    if tests::STOP_AT.get() == at {
-        std::panic::resume_unwind(Box::new("stopped"));
-    }
+    tests::AT_STOP.with_borrow(|f| f(at));
     #[cfg(not(test))]
     let _ = at;
 }
@@ -451,13 +468,13 @@ pub(crate) fn changed_settings(built: &IndexSchema, wanted: &IndexSchema) -> Vec
 mod tests {
     use super::*;
     use crate::backup;
-    use std::cell::Cell;
+    use std::cell::RefCell;
     use std::panic::{catch_unwind, AssertUnwindSafe};
     use talonsearch_core::{DocInput, SyncReport};
 
     thread_local! {
-        /// Which `stop_point` stops.
-        pub(super) static STOP_AT: Cell<u8> = const { Cell::new(0) };
+        /// What each `stop_point` does.
+        pub(super) static AT_STOP: RefCell<Box<dyn Fn(u8)>> = RefCell::new(Box::new(|_| ()));
     }
 
     /// A rebuild or restore of an index of 1 document into one of 2, stopped at each step, with
@@ -489,7 +506,11 @@ mod tests {
             eng.delete_live(3).unwrap();
             drop(eng);
 
-            STOP_AT.set(at);
+            AT_STOP.set(Box::new(move |now| {
+                if now == at {
+                    std::panic::resume_unwind(Box::new("stopped"));
+                }
+            }));
             let stopped = catch_unwind(AssertUnwindSafe(|| {
                 if restore {
                     backup::restore(&cfg, idx, &store, None, true).map(|_| ())
@@ -501,7 +522,7 @@ mod tests {
                     .map(|_| ())
                 }
             }));
-            STOP_AT.set(0);
+            AT_STOP.set(Box::new(|_| ()));
             assert!(stopped.is_err(), "{case}");
 
             let whole = if at <= 3 { 1 } else { 2 };
@@ -537,6 +558,53 @@ mod tests {
                 assert_eq!(count(&cfg.open(idx).unwrap()), whole, "{case}");
             }
             assert!(!prev.exists() && !cfg.next_of(idx).exists(), "{case}");
+        }
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// There is no index when a rebuild or restore begins, and another program creates one before the
+    /// swap or in the middle of it.
+    #[test]
+    fn an_index_that_was_created_meanwhile_stays() {
+        let root = std::env::temp_dir().join(format!("talon_meanwhile_{}", std::process::id()));
+        let doc = |id| DocInput { id, title: "mug".into(), ..DocInput::default() };
+        for (restore, at) in [false, true].into_iter().flat_map(|r| (0..=2).map(move |at| (r, at)))
+        {
+            let case = format!("restore {restore}, created at {at}");
+            let _ = fs::remove_dir_all(&root);
+            fs::create_dir_all(&root).unwrap();
+            let cfg =
+                Config::parse(br#"{"data_dir": "data", "indexes": {"a": {}}}"#, &root).unwrap();
+            let idx = cfg.index("a").unwrap();
+            let dir = cfg.dir_of(idx);
+            let store = backup::Store::new(root.join("saved").to_str().unwrap()).unwrap();
+            cfg.open(idx).unwrap().upsert(vec![doc(1), doc(2)]).unwrap();
+            backup::take(&cfg, idx, &store, None).unwrap();
+            fs::remove_dir_all(&dir).unwrap();
+
+            let theirs = dir.clone();
+            AT_STOP.set(Box::new(move |now| {
+                if now == at {
+                    let eng = TalonEngine::open_or_create(&theirs, IndexSchema::default()).unwrap();
+                    eng.upsert(vec![doc(7)]).unwrap();
+                }
+            }));
+            let done = if restore {
+                backup::restore(&cfg, idx, &store, None, false).map(|_| ())
+            } else {
+                let written = SyncReport { written: 2, ..SyncReport::default() };
+                let fill = |eng: &TalonEngine| eng.upsert(vec![doc(1), doc(2)]).map(|_| written);
+                crate::rebuild(&cfg, idx, false, fill).map(|_| ())
+            };
+            AT_STOP.set(Box::new(|_| ()));
+
+            let new = cfg.data_dir.join(if restore { ".a.restore" } else { ".a.rebuild" });
+            let e = done.expect_err(&case).to_string();
+            for d in [&dir, &new] {
+                assert!(e.contains(&d.display().to_string()), "{case}: {e}");
+            }
+            assert_eq!(cfg.open(idx).unwrap().sizes().documents, 1, "{case}");
+            assert_eq!(TalonEngine::open(&new).unwrap().sizes().documents, 2, "{case}");
         }
         fs::remove_dir_all(&root).unwrap();
     }
