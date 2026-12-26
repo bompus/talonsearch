@@ -1,10 +1,12 @@
 name: Publish
 
 # Runs on version tags `v*`. `verify` and `build-native` run the dependencies and can only read.
-# `build-wheel` can only read too, and installs nothing but a setuptools with a recorded hash.
-# `publish-npm` can publish to npm (OIDC trusted publishing), and `github-release` can write to the
-# repository. Those two install no packages: scripts/take-built.ts of the tagged commit makes what
-# they publish, the JavaScript included, and takes only named files from the other jobs.
+# `build-wheels` can only read too, and installs nothing but a setuptools with a recorded hash.
+# `publish-npm` and `publish-pypi` can publish there (OIDC trusted publishing), `publish-image` can
+# push the server's image to ghcr.io, and `github-release` can write to the repository. Those four
+# install no packages: scripts/take-built.ts of the tagged commit makes what they publish, the
+# JavaScript included, and takes only named files from the other jobs. docker/Dockerfile does the
+# same for the image.
 on:
   push:
     tags: ["v*"]
@@ -91,32 +93,6 @@ jobs:
           if-no-files-found: error
       - run: python3 -m unittest discover -s packages/python/tests -v
 
-  build-wheel:
-    needs: verify
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    outputs:
-      sha256: ${{ steps.wheel.outputs.sha256 }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Build the Python wheel
-        id: wheel
-        run: |
-          set -euo pipefail
-          python3 -m venv "$RUNNER_TEMP/venv"
-          pip="$RUNNER_TEMP/venv/bin/pip"
-          "$pip" install --only-binary :all: --require-hashes -r .github/wheel-requirements.txt
-          "$pip" wheel --no-index --no-deps --no-build-isolation -w dist/release packages/python
-          sha256=$(cat dist/release/*.whl | sha256sum | cut -d ' ' -f 1)
-          echo "sha256=$sha256" >> "$GITHUB_OUTPUT"
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: release-python
-          path: dist/release/
-          if-no-files-found: error
-
   build-native:
     needs: verify
     strategy:
@@ -128,38 +104,31 @@ jobs:
             os: linux
             cpu: x64
             lib: libtalonsearch_ffi.so
-            sqlite_lib: libtalonsearch_sqlite.so
-            ext: ""
           - runner: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
             os: linux
             cpu: arm64
             lib: libtalonsearch_ffi.so
-            sqlite_lib: libtalonsearch_sqlite.so
-            ext: ""
           - runner: macos-15
             target: aarch64-apple-darwin
             os: darwin
             cpu: arm64
             lib: libtalonsearch_ffi.dylib
-            sqlite_lib: libtalonsearch_sqlite.dylib
-            ext: ""
           - runner: macos-15-intel
             target: x86_64-apple-darwin
             os: darwin
             cpu: x64
             lib: libtalonsearch_ffi.dylib
-            sqlite_lib: libtalonsearch_sqlite.dylib
-            ext: ""
           - runner: windows-latest
             target: x86_64-pc-windows-msvc
             os: win32
             cpu: x64
             lib: talonsearch_ffi.dll
-            sqlite_lib: talonsearch_sqlite.dll
-            ext: ".exe"
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 25
+    env:
+      # So that Windows needs no Visual C++ files that are not part of it. Other targets ignore this.
+      CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: -C target-feature=+crt-static
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -178,27 +147,19 @@ jobs:
           echo "TALONSEARCH_BUN_ZSTD=$dir" >> "$GITHUB_ENV"
       - name: Build release binaries
         run: cargo build --release --locked --target ${{ matrix.target }} -p talonsearch-ffi -p talonsearch-sqlite -p talonsearchd -p talonsearch-pg-cdc -p talonsearch-mysql-cdc -p talonsearch-cli
-      - name: Archive standalone binaries
-        shell: bash
+      # The wheels are named after this version (scripts/build-wheels.sh), and the docs give it.
+      - name: Nothing needs a glibc after 2.34
+        if: runner.os == 'Linux'
         run: |
-          mkdir -p dist/release
-          bin_dir="target/${{ matrix.target }}/release"
-          cp LICENSE "$bin_dir/LICENSE"
-          cp crates/bun-malloc/LICENSE "$bin_dir/LICENSE-bun-malloc"
-          licenses=(LICENSE LICENSE-bun-malloc)
-          if [ -n "${TALONSEARCH_BUN_ZSTD:-}" ]; then
-            cp native/bun-zstd/LICENSE "$bin_dir/LICENSE-bun-zstd"
-            licenses+=(LICENSE-bun-zstd)
-          fi
-          tar -czf "dist/release/talonsearch-${GITHUB_REF_NAME}-${{ matrix.os }}-${{ matrix.cpu }}.tar.gz" \
-            -C "$bin_dir" \
-            "${licenses[@]}" \
-            "talonsearch${{ matrix.ext }}" \
-            "talonsearchd${{ matrix.ext }}" \
-            "talonsearch-pg-cdc${{ matrix.ext }}" \
-            "talonsearch-mysql-cdc${{ matrix.ext }}" \
-            "${{ matrix.lib }}" \
-            "${{ matrix.sqlite_lib }}"
+          set -euo pipefail
+          cd "target/${{ matrix.target }}/release"
+          newest=$(objdump -T talonsearch talonsearchd talonsearch-pg-cdc talonsearch-mysql-cdc ./*.so \
+            | grep -oE 'GLIBC_[0-9.]+' | sort -Vu | tail -1)
+          echo "$newest"
+          [ "$(printf '%s\n' "$newest" GLIBC_2.34 | sort -V | tail -1)" = GLIBC_2.34 ]
+      - name: Archive the programs and libraries
+        shell: bash
+        run: bash scripts/make-archive.sh "target/${{ matrix.target }}/release" "${{ matrix.os }}-${{ matrix.cpu }}" dist/release
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-${{ matrix.os }}-${{ matrix.cpu }}
@@ -210,8 +171,39 @@ jobs:
           path: target/${{ matrix.target }}/release/${{ matrix.lib }}
           if-no-files-found: error
 
+  build-wheels:
+    needs: build-native
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      sha256: ${{ steps.wheels.outputs.sha256 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: npm-*
+          # Outside the checkout, so that nothing in it can replace a file there.
+          path: ${{ runner.temp }}/built
+      - name: Build the Python wheels
+        id: wheels
+        run: |
+          set -euo pipefail
+          python3 -m venv "$RUNNER_TEMP/venv"
+          python="$RUNNER_TEMP/venv/bin/python"
+          "$python" -m pip install --only-binary :all: --require-hashes -r .github/wheel-requirements.txt
+          bash scripts/build-wheels.sh "$python" "$RUNNER_TEMP/built" dist/release
+          sha256=$(cat dist/release/*.whl | sha256sum | cut -d ' ' -f 1)
+          echo "sha256=$sha256" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-python
+          path: dist/release/
+          if-no-files-found: error
+
   publish-npm:
-    needs: [build-native, build-wheel]
+    needs: [build-native, build-wheels]
     runs-on: ubuntu-latest
     timeout-minutes: 45
     environment: npm
@@ -269,8 +261,74 @@ jobs:
           publish staged/@talonsearch/*
           publish staged/talonsearch
 
+  publish-pypi:
+    needs: build-wheels
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: pypi
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "26"
+          package-manager-cache: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-python
+          # Outside the checkout, so that nothing in it can replace a file there.
+          path: ${{ runner.temp }}/built/release-python
+      - name: Take the wheels
+        run: node scripts/take-built.ts wheels "$RUNNER_TEMP/built" staged
+      # Any job of the run can replace an artifact of another, but not its outputs.
+      - name: The wheels are those that build-wheels made
+        env:
+          SHA256: ${{ needs.build-wheels.outputs.sha256 }}
+        run: |
+          set -euo pipefail
+          echo "$SHA256  -" > "$RUNNER_TEMP/wheels.sha256"
+          cat staged/*.whl | sha256sum -c "$RUNNER_TEMP/wheels.sha256"
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+        with:
+          packages-dir: staged/
+          # For a rerun after a partial failure.
+          skip-existing: true
+
+  publish-image:
+    needs: build-native
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: release-linux-*
+          # Outside the checkout, so that nothing in it can replace a file there.
+          path: ${{ runner.temp }}/built
+          merge-multiple: true
+      - name: Build the image for both processors, and push it
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          version="${GITHUB_REF_NAME#v}"
+          docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin <<<"$TOKEN"
+          docker buildx create --use
+          docker buildx build --platform linux/amd64,linux/arm64 --build-arg "VERSION=$version" \
+            -t "ghcr.io/$GITHUB_REPOSITORY:$version" -t "ghcr.io/$GITHUB_REPOSITORY:latest" \
+            -f docker/Dockerfile --push "$RUNNER_TEMP/built"
+
   github-release:
-    needs: [publish-npm, build-wheel]
+    needs: [build-wheels, publish-npm, publish-pypi, publish-image]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -291,16 +349,20 @@ jobs:
       - name: Take the release files
         run: node scripts/take-built.ts release "$RUNNER_TEMP/built" staged
       # Any job of the run can replace an artifact of another, but not its outputs.
-      - name: The wheel is the one that build-wheel made
+      - name: The wheels are those that build-wheels made
         env:
-          SHA256: ${{ needs.build-wheel.outputs.sha256 }}
+          SHA256: ${{ needs.build-wheels.outputs.sha256 }}
         run: |
           set -euo pipefail
-          echo "$SHA256  $(ls staged/*.whl)" | sha256sum -c
+          echo "$SHA256  -" > "$RUNNER_TEMP/wheels.sha256"
+          cat staged/*.whl | sha256sum -c "$RUNNER_TEMP/wheels.sha256"
       - name: Create GitHub Release with SHA256SUMS
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          set -euo pipefail
+          # The section of this version in the changelog, without its heading.
+          awk '/^## /{ if (found++) exit; next } found' CHANGELOG.md > "$RUNNER_TEMP/notes.md"
           cd staged
           sha256sum -- * > SHA256SUMS.txt
-          gh release create "$GITHUB_REF_NAME" ./* --verify-tag --title "$GITHUB_REF_NAME" --generate-notes
+          gh release create "$GITHUB_REF_NAME" ./* --verify-tag --title "$GITHUB_REF_NAME" --notes-file "$RUNNER_TEMP/notes.md"

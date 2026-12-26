@@ -42,8 +42,9 @@ def _resolve_library_path(explicit_path: str | None) -> str:
     else:
         filename = "libtalonsearch_ffi.so"
 
+    # The wheel for a platform has the library in it.
     parents = Path(__file__).resolve().parents
-    candidates: list[Path] = []
+    candidates = [parents[0] / filename]
     if len(parents) > 4:
         repo_root = parents[4]
         candidates.extend(
@@ -76,7 +77,8 @@ def _load_library(explicit_path: str | None) -> ctypes.CDLL:
     except OSError as exc:
         raise OSError(
             f"Could not load TalonSearch native library '{resolved}': {exc}. "
-            "Set TALONSEARCH_LIB_PATH or pass lib_path to libtalonsearch_ffi.{so,dylib,dll}."
+            "To install it, see https://github.com/bompus/talonsearch/blob/main/docs/install.md, "
+            "or name it in TALONSEARCH_LIB_PATH or lib_path."
         ) from exc
 
     c_char_p = ctypes.c_char_p

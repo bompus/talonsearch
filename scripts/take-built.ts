@@ -5,7 +5,8 @@
 // what npm does.
 //
 //   take-built.ts npm <built> <out>       a folder for each npm package
-//   take-built.ts release <built> <out>   the files of the GitHub release
+//   take-built.ts wheels <built> <out>    the Python wheels
+//   take-built.ts release <built> <out>   the files of the GitHub release, those wheels included
 //
 // <built> has a folder for each artifact of .github/workflows/publish.yml.
 import fs from "node:fs";
@@ -27,9 +28,19 @@ const LIBRARIES: Record<string, string> = {
   win32: "talonsearch_ffi.dll",
 };
 
+// The platforms in the names of the wheels that scripts/build-wheels.sh makes.
+const WHEELS = [
+  "any",
+  "macosx_10_12_x86_64",
+  "macosx_11_0_arm64",
+  "manylinux_2_34_aarch64",
+  "manylinux_2_34_x86_64",
+  "win_amd64",
+];
+
 const [what, built, out] = process.argv.slice(2);
-if ((what !== "npm" && what !== "release") || !built || !out) {
-  console.error("usage: take-built.ts npm|release <built> <out>");
+if ((what !== "npm" && what !== "wheels" && what !== "release") || !built || !out) {
+  console.error("usage: take-built.ts npm|wheels|release <built> <out>");
   process.exit(2);
 }
 
@@ -108,8 +119,10 @@ if (what === "npm") {
   }
 } else {
   const dir = folder("");
-  for (const { platform } of natives) {
+  for (const { platform } of what === "release" ? natives : []) {
     take(`release-${platform}`, `talonsearch-v${pkg.version}-${platform}.tar.gz`, dir);
   }
-  take("release-python", `talonsearch-${pkg.version}-py3-none-any.whl`, dir);
+  for (const platform of WHEELS) {
+    take("release-python", `talonsearch-${pkg.version}-py3-none-${platform}.whl`, dir);
+  }
 }

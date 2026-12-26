@@ -17,6 +17,14 @@ const PLATFORMS = {
   "linux-x64": "libtalonsearch_ffi.so",
   "win32-x64": "talonsearch_ffi.dll",
 };
+const WHEELS = [
+  "any",
+  "macosx_10_12_x86_64",
+  "macosx_11_0_arm64",
+  "manylinux_2_34_aarch64",
+  "manylinux_2_34_x86_64",
+  "win_amd64",
+].map((platform) => `talonsearch-${pkg.version}-py3-none-${platform}.whl`);
 const dirs: string[] = [];
 
 afterEach(() => {
@@ -41,7 +49,9 @@ function setup() {
     add(`npm-${platform}/${library}`);
     add(`release-${platform}/talonsearch-v${pkg.version}-${platform}.tar.gz`);
   }
-  add(`release-python/talonsearch-${pkg.version}-py3-none-any.whl`);
+  for (const wheel of WHEELS) {
+    add(`release-python/${wheel}`);
+  }
   return {
     dir,
     add,
@@ -157,9 +167,15 @@ test("takes the release files by name", () => {
   const { code, files } = run("release");
   expect(code).toBe(0);
   expect(files).toEqual([
-    `talonsearch-${pkg.version}-py3-none-any.whl`,
+    ...WHEELS,
     ...Object.keys(PLATFORMS).map((p) => `talonsearch-v${pkg.version}-${p}.tar.gz`),
   ]);
+});
+
+test("takes the wheels by name", () => {
+  const { add, run } = setup();
+  add("release-python/other-1.0-py3-none-any.whl");
+  expect(run("wheels")).toMatchObject({ code: 0, files: WHEELS });
 });
 
 test.skipIf(process.platform === "win32")("refuses a link and a missing file", () => {
@@ -168,7 +184,8 @@ test.skipIf(process.platform === "win32")("refuses a link and a missing file", (
     ["npm", "npm-linux-x64/libtalonsearch_ffi.so"],
     ["npm", "npm-linux-x64"],
     ["npm", ""],
-    ["release", `release-python/talonsearch-${pkg.version}-py3-none-any.whl`],
+    ["wheels", `release-python/${WHEELS[0]}`],
+    ["release", `release-python/${WHEELS[0]}`],
   ] as const) {
     const { dir, run } = setup();
     const at = path.join(dir, "built", file);
