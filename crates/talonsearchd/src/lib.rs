@@ -1621,23 +1621,25 @@ struct HeadReader {
 
 impl HeadReader {
     /// Zero-allocation bounded line reader: reuses `out` across every HTTP request line and header.
-    /// When a 2 ms hot keep-alive timeout fires mid-line or while reading headers, `upgrade_timeout`
-    /// widens the socket read timeout to `HEAD_TIMEOUT` and resumes instead of dropping split packets.
-    fn read_line<R: Read>(
+    /// The first wait of an idle connection is as long as the socket says. Each later one lasts for the time
+    /// that is left, and leaves another read timeout behind.
+    fn read_line(
         &mut self,
-        r: &mut BufReader<R>,
+        r: &mut BufReader<ConnStream>,
         out: &mut Vec<u8>,
         may_be_idle: bool,
-        mut upgrade_timeout: impl FnMut(&mut BufReader<R>) -> bool,
     ) -> LineRead {
         out.clear();
         loop {
             let is_idle = may_be_idle && out.is_empty();
             if !is_idle && r.buffer().is_empty() {
                 let now = Instant::now();
-                if now > *self.deadline.get_or_insert(now + HEAD_TIMEOUT) {
+                let deadline = *self.deadline.get_or_insert(now + HEAD_TIMEOUT);
+                let left = deadline.saturating_duration_since(now);
+                if left.is_zero() {
                     return LineRead::TooSlow;
                 }
+                r.get_ref().set_read_timeout(Some(left));
             }
             let buf = match r.fill_buf() {
                 Ok(b) => b,
@@ -1645,10 +1647,8 @@ impl HeadReader {
                     if is_idle {
                         return LineRead::IdleTimeout;
                     }
-                    if upgrade_timeout(r) {
-                        continue;
-                    }
-                    return LineRead::TooSlow;
+                    // The time that is left tells whether that was too long.
+                    continue;
                 }
                 Err(_) => return LineRead::Eof,
             };
@@ -1780,26 +1780,13 @@ fn serve_one_http_request(
     let cors = reg.cors_origin.as_deref();
     let mut head = HeadReader::default();
 
-    for empty_lines in 0..=MAX_EMPTY_LINES {
-        #[cfg(unix)]
-        ensure_read_timeout(reader.get_ref(), timeout_state, use_hot_timeout);
-        #[cfg(not(unix))]
-        let _ = use_hot_timeout;
+    #[cfg(unix)]
+    ensure_read_timeout(reader.get_ref(), timeout_state, use_hot_timeout);
+    #[cfg(not(unix))]
+    let _ = use_hot_timeout;
 
-        let req_line_res = {
-            #[cfg(unix)]
-            let upgrade = |r: &mut BufReader<ConnStream>| -> bool {
-                if *timeout_state == 1 {
-                    ensure_read_timeout(r.get_ref(), timeout_state, false);
-                    true
-                } else {
-                    false
-                }
-            };
-            #[cfg(not(unix))]
-            let upgrade = |_r: &mut BufReader<ConnStream>| -> bool { false };
-            head.read_line(reader, &mut s.req_line, empty_lines == 0, upgrade)
-        };
+    for empty_lines in 0..=MAX_EMPTY_LINES {
+        let req_line_res = head.read_line(reader, &mut s.req_line, empty_lines == 0);
         match req_line_res {
             LineRead::Eof => return ServeOutcome::Close,
             LineRead::IdleTimeout => {
@@ -1840,13 +1827,6 @@ fn serve_one_http_request(
         if line.is_empty() {
             continue;
         }
-        // Only switch to the full idle read timeout if remaining headers didn't arrive in the
-        // same packet (eliminates 2 setsockopt syscalls on 99.9%+ of hot keep-alive requests).
-        #[cfg(unix)]
-        if use_hot_timeout && reader.buffer().is_empty() {
-            ensure_read_timeout(reader.get_ref(), timeout_state, false);
-        }
-
         let mut parts = line.split_whitespace();
         let method = parts.next().unwrap_or("");
         let target = parts.next().unwrap_or("/");
@@ -1862,20 +1842,7 @@ fn serve_one_http_request(
         let mut total_hdr_bytes = s.req_line.len();
 
         loop {
-            let hdr_res = {
-                #[cfg(unix)]
-                let upgrade = |r: &mut BufReader<ConnStream>| -> bool {
-                    if *timeout_state == 1 {
-                        ensure_read_timeout(r.get_ref(), timeout_state, false);
-                        true
-                    } else {
-                        false
-                    }
-                };
-                #[cfg(not(unix))]
-                let upgrade = |_r: &mut BufReader<ConnStream>| -> bool { false };
-                head.read_line(reader, &mut s.hline, false, upgrade)
-            };
+            let hdr_res = head.read_line(reader, &mut s.hline, false);
             match hdr_res {
                 LineRead::Eof | LineRead::IdleTimeout => return ServeOutcome::Close,
                 LineRead::TooSlow => return too_slow(reader, s, cors),
@@ -1999,16 +1966,20 @@ fn serve_one_http_request(
             return ServeOutcome::Close;
         }
 
+        // Requests that came in one piece, which nearly all do, need no system call for this.
+        let waits = head.deadline.is_some() || content_length > reader.buffer().len();
         s.body.clear();
         if content_length > 0 {
-            #[cfg(unix)]
-            if content_length > reader.buffer().len() {
-                *timeout_state = 0;
-            }
             match read_body(reader, &mut s.body, content_length) {
                 BodyRead::Whole => {}
                 BodyRead::TooSlow => return too_slow(reader, s, cors),
                 BodyRead::Eof => return ServeOutcome::Close,
+            }
+        }
+        if waits {
+            #[cfg(unix)]
+            {
+                *timeout_state = 0;
             }
             #[cfg(not(unix))]
             reader.get_ref().set_read_timeout(Some(IDLE_READ_TIMEOUT));

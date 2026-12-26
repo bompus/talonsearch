@@ -1,7 +1,7 @@
 //! Tests that clients which send slowly, or not at all, do not keep the threads that searches need.
 
 use crate::metrics::SlowLog;
-use crate::{ConnStream, IndexRegistry, ServerRuntime};
+use crate::{ConnStream, IndexRegistry, ServerRuntime, HEAD_TIMEOUT};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
@@ -100,6 +100,25 @@ fn slow_clients_do_not_keep_searches_waiting() {
         drop(clients);
         sender.join().unwrap();
     }
+}
+
+/// Also when the last wait for more begins shortly before the time is over.
+#[test]
+fn a_head_gets_no_more_time_than_it_may_take() {
+    let (addr, _dir) = server("head");
+    let took = |_| {
+        let mut s = connect(addr);
+        let started = Instant::now();
+        s.write_all(b"G").unwrap();
+        thread::sleep(HEAD_TIMEOUT * 5 / 6);
+        s.write_all(b"E").unwrap();
+        assert!(answer(s).starts_with("HTTP/1.1 408 "));
+        started.elapsed()
+    };
+    // The shortest of a few, as a busy machine can make any of them late.
+    let shortest = (0..5).map(took).min().unwrap();
+    assert!(shortest >= HEAD_TIMEOUT, "{shortest:?}");
+    assert!(shortest < HEAD_TIMEOUT * 3 / 2, "{shortest:?}");
 }
 
 /// Slower than the network, but fast enough, and with pauses.
