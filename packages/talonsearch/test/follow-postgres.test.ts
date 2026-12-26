@@ -95,6 +95,58 @@ describe.skipIf(!PG_BIN)("talonsearch-pg-cdc", () => {
     }
   }, 60_000);
 
+  test("reads the right row for an ID with backslashes and quotes", async () => {
+    const dir = path.join(tmpDir, "db-ids");
+    const port = await freePort();
+    // With this setting a backslash in a plain literal starts an escape. PostgreSQL 19 has only "on".
+    const version = Number(/ (\d+)/.exec(pgRun("postgres", ["--version"]))?.[1]);
+    pgInit(dir, port, version < 19 ? "standard_conforming_strings=off\n" : "");
+    const url = `postgres://app@127.0.0.1:${port}/postgres`;
+    const exec = (sql: string) => pgRun("psql", [url, "-qv", "ON_ERROR_STOP=1", "-c", sql]);
+    const mapping = path.join(tmpDir, "ids.json");
+    const columns = { id_col: "id", title_col: "title", body_col: "body" };
+    fs.writeFileSync(mapping, JSON.stringify({ schema: "public", table: "t", ...columns }));
+    const index = path.join(tmpDir, "ids-index");
+    TalonNativeIndex.openOrCreate(index, { schema: { id_type: "string" } }).close();
+    let follower: ChildProcess | null = null;
+    try {
+      pgCtl(dir, "start");
+      exec("CREATE TABLE t (id text PRIMARY KEY, title text, body text)");
+      exec("ALTER TABLE t ALTER body SET STORAGE EXTERNAL");
+      // Dollar quotes leave backslashes alone.
+      const ids = ["a\\tb", "a\tb", "a\\'b", "a'b", "a\\"];
+      const rows = ids.map(
+        (id, i) => `($q$${id}$q$, 'old', repeat('filler ', 1000) || 'body${i}')`,
+      );
+      exec(`INSERT INTO t VALUES ${rows.join(", ")}`);
+      exec("CREATE PUBLICATION p FOR TABLE t");
+      let log = "";
+      follower = spawn(path.join(path.dirname(BIN), "talonsearch-pg-cdc"), [
+        ...["--url", url, "--slot", "s", "--publication", "p", "--mapping", mapping],
+        ...["--index-dir", index, "--create-slot", "--print-ready"],
+      ]);
+      follower.stdout?.on("data", (c) => (log += String(c)));
+      follower.stderr?.on("data", (c) => (log += String(c)));
+      await until("the stream", async () => log.includes("READY"));
+
+      // The index was not filled first, so the follower has to read each row.
+      using reader = TalonNativeIndex.openReadOnlyLive<{ body: string }, string>(index);
+      for (const [i, id] of ids.entries()) {
+        exec(`UPDATE t SET title = 'renamed' WHERE id = $q$${id}$q$`);
+        const doc = await until(
+          () => `${JSON.stringify(id)}: ${log}`,
+          async () => reader.getDoc(id),
+          5,
+        );
+        expect([id, doc.body.split(" ").at(-1)]).toEqual([id, `body${i}`]);
+        expect(reader.stats().l0_docs).toBe(i + 1);
+      }
+    } finally {
+      follower?.kill("SIGKILL");
+      pgCtl(dir, "-m", "immediate", "stop");
+    }
+  }, 60_000);
+
   test("waits for a starting server, and stops when its slot is replaced", async () => {
     const dir = path.join(tmpDir, "db-follower");
     const port = await freePort();

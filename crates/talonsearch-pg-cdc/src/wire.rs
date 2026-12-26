@@ -214,13 +214,21 @@ fn write_simple_query(stream: &mut PgStream, sql: &str) -> io::Result<()> {
 }
 
 /// Sends one statement through the extended protocol, which refuses a second one. That keeps a
-/// query from ending the read-only transaction it runs in.
-fn write_single_statement(stream: &mut PgStream, sql: &str) -> io::Result<()> {
+/// query from ending the read-only transaction it runs in. `param` is the text of `$1`, which gets
+/// its type from its place in the statement.
+fn write_single_statement(stream: &mut PgStream, sql: &str, param: Option<&str>) -> io::Result<()> {
     let mut parse = vec![0]; // unnamed statement
     parse.extend_from_slice(sql.as_bytes());
     parse.extend_from_slice(&[0, 0, 0]); // end of text, no parameter types
     write_pg_msg(stream, b'P', &parse)?;
-    write_pg_msg(stream, b'B', &[0; 8])?; // unnamed portal and statement, no parameters, all text
+    let mut bind = vec![0; 4]; // unnamed portal and statement, parameters as text
+    bind.extend_from_slice(&u16::from(param.is_some()).to_be_bytes());
+    if let Some(text) = param {
+        bind.extend_from_slice(&(text.len() as u32).to_be_bytes());
+        bind.extend_from_slice(text.as_bytes());
+    }
+    bind.extend_from_slice(&[0, 0]); // results as text
+    write_pg_msg(stream, b'B', &bind)?;
     write_pg_msg(stream, b'D', b"P\0")?;
     write_pg_msg(stream, b'E', &[0; 5])?; // unnamed portal, no row limit
     write_pg_msg(stream, b'S', &[])
@@ -626,7 +634,7 @@ pub fn query_rows(
     if writable {
         write_simple_query(&mut stream, sql)?;
     } else {
-        write_single_statement(&mut stream, sql)?;
+        write_single_statement(&mut stream, sql, None)?;
     }
     read_rows(&mut stream, on_row)?;
     let _ = stream.write_all(&[b'X', 0, 0, 0, 4]);
@@ -683,13 +691,12 @@ fn fetch_row(
     id: &str,
 ) -> io::Result<Option<DocInput>> {
     let sql = format!(
-        "SELECT * FROM {}.{} WHERE {} = '{}'",
+        "SELECT * FROM {}.{} WHERE {} = $1",
         quote_pg_ident(&m.schema),
         quote_pg_ident(&m.table),
-        quote_pg_ident(reader.id_name()),
-        id.replace('\'', "''")
+        quote_pg_ident(reader.id_name())
     );
-    write_single_statement(stream, &sql)?;
+    write_single_statement(stream, &sql, Some(id))?;
     let mut out = None;
     read_rows(stream, |cols, row| {
         let layout = reader.layout(&m.table, cols, false)?;
