@@ -6,9 +6,10 @@ set -u
 sockets=" "
 for process in /proc/[0-9]*; do
   if [[ "$(cat "$process/comm" 2>/dev/null)" == talonsearch* ]]; then
-    for file in "$process"/fd/*; do
-      sockets+="$(readlink "$file" 2>/dev/null) "
-    done
+    # One program for all of them: there is a file for each open connection.
+    sockets+="$(find "$process/fd" -type l -printf '%l ' 2>/dev/null)"
+    # A Unix socket can have a path from there.
+    cd "$process/cwd" || continue
   fi
 done
 
@@ -36,10 +37,14 @@ while read -r _ local _ state _ _ _ _ _ inode _; do
   fi
 done < <(cat /proc/net/tcp /proc/net/tcp6 2>/dev/null)
 
-# With a Unix socket only, bash cannot ask, so a server that listens has to do.
-while read -r _ _ _ flags _ _ inode _; do
+# With a Unix socket only. Bash cannot open one, but Debian always has Perl.
+while read -r _ _ _ flags _ _ inode path; do
   if [[ "$flags" == 00010000 && "$sockets" == *" socket:[$inode] "* ]]; then
-    exit 0
+    exec perl -MIO::Socket::UNIX -e '
+      my $server = IO::Socket::UNIX->new($ARGV[0]) or do { warn "$ARGV[0]: $!\n"; exit 1 };
+      $server->print("GET /health HTTP/1.0\r\n\r\n");
+      while (<$server>) { exit 0 if /"ok":true/ }
+      exit 1' "$path"
   fi
 done </proc/net/unix
 echo "the server does not listen" >&2

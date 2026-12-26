@@ -109,7 +109,8 @@ This makes the image from the programs that you built, on Linux. On an ARM machi
 cd ~/talonsearch
 bash scripts/make-archive.sh target/release linux-x64 target/image
 docker build --build-arg VERSION=0.1.0 -t talonsearch --build-context health=docker -f docker/Dockerfile target/image
-docker run -d --name talonsearch -p 127.0.0.1:7700:7700 -v talonsearch:/data talonsearch
+docker network create talonsearch
+docker run -d --name talonsearch --network talonsearch -p 127.0.0.1:7700:7700 -v talonsearch:/data talonsearch
 ```
 
 The indexes are in the volume `talonsearch`.
@@ -117,17 +118,19 @@ The indexes are in the volume `talonsearch`.
 **Who can reach it:** the server has no login. Outside a container it listens on loopback only. In this image it listens on every address of the container, because `-p` could not reach it otherwise. Whoever reaches it can read, change and delete every index:
 
 - `-p 127.0.0.1:7700:7700` lets in only programs on this machine. `-p 7700:7700` lets in your whole network.
-- Other containers on the same Docker network can always reach it, with or without `-p`. Give it a network of its own, shared only with your app.
+- Other containers on the same Docker network can always reach it, with or without `-p`. That is why it gets a network of its own here. Add only your app to it.
 - With `--network host` it listens on every address of the machine. Add `-e TALONSEARCH_HTTP=127.0.0.1:7700` there.
 
 ## Remove it
 
 1. Remove the package with the tool that added it.
 2. Delete `~/.local/lib/libtalonsearch_ffi.so`.
-3. Look for your own data in `~/talonsearch`, and move what this prints somewhere else. `schema.json` marks the folder of an index:
+3. Look for your own data in `~/talonsearch`. This prints the folder of each index and each `talonsearch.json`:
 
    ```bash
-   find ~/talonsearch -name node_modules -prune -o \( -name schema.json -o -name talonsearch.json \) -print
+   find ~/talonsearch -name node_modules -prune -o -name schema.json -exec dirname {} \; -o -name talonsearch.json -print
    ```
+
+   Stop the programs that use them, and move each one somewhere else, an index as the whole folder.
 
 4. Delete `~/talonsearch`. Indexes in other folders stay, and so does the Docker volume.

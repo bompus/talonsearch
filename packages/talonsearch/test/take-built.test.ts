@@ -269,3 +269,30 @@ test.skipIf(process.platform === "win32")("refuses a link and a missing file", (
     });
   }
 });
+
+test("finds the wheels of a release candidate, which Python names differently", () => {
+  const { dir, add, digests } = setup();
+  const checkout = path.join(dir, "checkout");
+  for (const file of ["scripts/take-built.ts", "scripts/build-js.ts"]) {
+    fs.mkdirSync(path.join(checkout, "scripts"), { recursive: true });
+    fs.copyFileSync(path.join(ROOT, file), path.join(checkout, file));
+  }
+  const manifest = path.join(checkout, "packages/talonsearch/package.json");
+  fs.mkdirSync(path.dirname(manifest), { recursive: true });
+  fs.writeFileSync(manifest, JSON.stringify({ ...pkg, version: "1.0.0-rc.1" }));
+  const wheels = WHEELS.map((wheel) => wheel.replace(pkg.version, "1.0.0rc1"));
+  for (const wheel of wheels) {
+    add(`release-python/${wheel}`);
+  }
+  const r = spawnSync(
+    "node",
+    [path.join(checkout, "scripts/take-built.ts"), "wheels", "built", "out"],
+    {
+      cwd: dir,
+      encoding: "utf8",
+      env: { ...process.env, SHA256S: digests() },
+    },
+  );
+  expect(r.stderr).toBe("");
+  expect(fs.readdirSync(path.join(dir, "out")).toSorted()).toEqual(wheels.toSorted());
+});

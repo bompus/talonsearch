@@ -368,17 +368,31 @@ jobs:
           set -euo pipefail
           version="${GITHUB_REF_NAME#v}"
           image="ghcr.io/$GITHUB_REPOSITORY"
-          tags=(-t "$image:$version")
+          docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin <<<"$GH_TOKEN"
+          docker buildx create --use
+          # The image says which archives it was made from, so a rerun keeps the one that is there and
+          # never puts other programs under its version.
+          archives=$(cd staged && sha256sum -- * | sha256sum | cut -d' ' -f1)
+          if there=$(docker buildx imagetools inspect --raw "$image:$version" 2> "$RUNNER_TEMP/inspect"); then
+            if [ "$(jq -r '.annotations["talonsearch.archives"]' <<<"$there")" != "$archives" ]; then
+              echo "::error::$image:$version is there already, made from other archives"
+              exit 1
+            fi
+            echo "keep $image:$version (already published)"
+          elif grep -q 'not found' "$RUNNER_TEMP/inspect"; then
+            docker buildx build --platform linux/amd64,linux/arm64 --build-arg "VERSION=$version" \
+              --annotation "index:talonsearch.archives=$archives" \
+              -t "$image:$version" --build-context health=docker -f docker/Dockerfile --push staged
+          else
+            cat "$RUNNER_TEMP/inspect" >&2
+            exit 1
+          fi
           # A rerun of an older release leaves `latest` alone, and so does a version such as 1.0.0-rc.1.
           newest=$(gh api --paginate "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/v" --jq '.[].ref' \
             | sed -nE 's#^refs/tags/v([0-9]+\.[0-9]+\.[0-9]+)$#\1#p' | sort -V | tail -1)
           if [ "$version" = "$newest" ]; then
-            tags+=(-t "$image:latest")
+            docker buildx imagetools create -t "$image:latest" "$image:$version"
           fi
-          docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin <<<"$GH_TOKEN"
-          docker buildx create --use
-          docker buildx build --platform linux/amd64,linux/arm64 --build-arg "VERSION=$version" \
-            "${tags[@]}" --build-context health=docker -f docker/Dockerfile --push staged
 
   github-release:
     needs: [build-native, build-wheels, publish-npm, publish-pypi, publish-image]

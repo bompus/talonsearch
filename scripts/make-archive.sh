@@ -2,7 +2,6 @@
 # Packs the programs and libraries of a build as a release does.
 #   make-archive.sh <folder of the build> <platform> <out>
 # <platform> is linux-x64, linux-arm64, darwin-arm64, darwin-x64 or win32-x64. Prints the archive.
-# With Bun's zstd in the build, TALONSEARCH_BUN_ZSTD is set, and its license goes along.
 set -euo pipefail
 
 if [[ $# -ne 3 ]]; then
@@ -33,7 +32,8 @@ licenses=(LICENSE LICENSE-bun-malloc LICENSE-third-party.txt)
 cp "$root/LICENSE" "$build/LICENSE"
 cp "$root/crates/bun-malloc/LICENSE" "$build/LICENSE-bun-malloc"
 cp "$root/packages/LICENSE-third-party.txt" "$build/"
-if [[ -n "${TALONSEARCH_BUN_ZSTD:-}" ]]; then
+# The one platform that is built with Bun's zstd.
+if [[ "$platform" == linux-x64 ]]; then
   cp "$root/native/bun-zstd/LICENSE" "$build/LICENSE-bun-zstd"
   licenses+=(LICENSE-bun-zstd)
 fi

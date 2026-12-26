@@ -44,6 +44,12 @@ const WHEELS = [
   "win_amd64",
 ];
 
+// Python has its own spelling of a version such as 1.0.0-rc.1, and setuptools names the wheels by it.
+const pythonVersion = pkg.version
+  .replace(/-(alpha|beta|rc)\.(\d+)$/, "$1$2")
+  .replace("alpha", "a")
+  .replace("beta", "b");
+
 const [what, built, out] = process.argv.slice(2);
 const KINDS = ["npm", "libraries", "image", "wheels", "release"];
 if (!what || !KINDS.includes(what) || !built || !out) {
@@ -151,6 +157,6 @@ if (what === "npm") {
     }
   }
   for (const platform of what === "image" ? [] : WHEELS) {
-    take("release-python", `talonsearch-${pkg.version}-py3-none-${platform}.whl`, dir);
+    take("release-python", `talonsearch-${pythonVersion}-py3-none-${platform}.whl`, dir);
   }
 }
