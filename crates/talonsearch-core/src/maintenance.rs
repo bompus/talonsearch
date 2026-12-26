@@ -266,6 +266,10 @@ pub(crate) struct NextSegments {
     pub(crate) obsolete_files: Vec<PathBuf>,
     pub(crate) obsolete_dirs: Vec<PathBuf>,
     pub(crate) written: NewFiles,
+    /// The empty memory, with a log that has a new number, when the segments bring new documents. The
+    /// log goes on in the same file. A copy that knows the old number then takes nothing from it
+    /// before it has these segments, or it would show a later write without them.
+    pub(crate) l0: Option<L0Memtable>,
 }
 
 impl NextSegments {
@@ -277,6 +281,7 @@ impl NextSegments {
             obsolete_files: Vec::new(),
             obsolete_dirs: Vec::new(),
             written: NewFiles::default(),
+            l0: None,
         }
     }
 

@@ -65,8 +65,8 @@ pub struct CopyState {
     pub schema: IndexSchema,
     pub segments: Vec<CopySegment>,
     pub avgdl: [f32; 3],
-    /// A new random number for every log, also when a leader opens the index again. Two logs with the
-    /// same number start with the same bytes.
+    /// A new random number for every log, also when a leader opens the index again, or when documents
+    /// come in without the log. Two logs with the same number start with the same bytes.
     pub log: u64,
     pub log_len: u64,
 }

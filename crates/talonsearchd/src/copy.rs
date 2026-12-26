@@ -757,4 +757,34 @@ mod tests {
         assert_eq!(served.schema().stemmer, StemmerMode::Spanish);
         assert_eq!(served.search_parsed("gato", 9).unwrap().total_hits, 1);
     }
+
+    /// A large batch becomes a segment, which takes a while to arrive. A later write is in the log at once.
+    #[test]
+    fn a_later_write_is_not_shown_before_an_earlier_batch() {
+        let (leader, mut copy, _dir) = leader_and_copy("order");
+        let docs = leader.create_or_build("docs", IndexSchema::default(), None, 1).unwrap();
+        for round in 0..3u64 {
+            // Otherwise the batch replaces the log.
+            docs.flush_l0(1).unwrap();
+            copy.at = None;
+            copy.round().unwrap();
+            let batch: Vec<_> = (100..200).map(|i| doc(round * 1000 + i, "batch")).collect();
+            docs.ingest_segment_from_docs(&batch, 1).unwrap();
+            docs.upsert_live(doc(round + 2, "later")).unwrap();
+            let served = copy.reg.get("docs").unwrap();
+            let seen = || {
+                (
+                    served.get_doc(round * 1000 + 100).unwrap().is_some(),
+                    served.get_doc(round + 2).unwrap(),
+                )
+            };
+            let current = *copy.progress.current.lock();
+            // As it is while files arrive, and between two rounds.
+            assert!(!copy.take_log(round % 2 == 0).unwrap());
+            assert_eq!(seen(), (false, None), "{round}");
+            assert_eq!(*copy.progress.current.lock(), current);
+            copy.round().unwrap();
+            assert!(matches!(seen(), (true, Some(_))), "{round}");
+        }
+    }
 }

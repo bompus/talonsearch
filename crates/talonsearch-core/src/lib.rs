@@ -132,7 +132,7 @@ pub use crate::upgrade::{open_upgraded_aloud, Upgrade};
 use crate::checked::{whole, Damaged};
 use crate::copies::Copies;
 use crate::maintenance::{Built, Maintenance, NextSegments, Tail};
-use crate::memtable::{read_wal, L0Memtable};
+use crate::memtable::{read_wal, L0Memtable, WalLog};
 use crate::parser::parse_query_for;
 use crate::query::execute_search_multi;
 pub use crate::query::{pack_json, push_number, HitPages, MatchingIds};
@@ -1479,7 +1479,7 @@ impl EngineCore {
                 .inspect_err(|_| self.half_published.store(true, Ordering::Release))?;
             (Arc::new(l0), len)
         } else {
-            (Arc::clone(&cur.l0), cur.wal_offset)
+            (next.l0.take().map_or_else(|| Arc::clone(&cur.l0), Arc::new), cur.wal_offset)
         };
         if wal_offset == 0 {
             l0.set_avgdl(wal_avgdl);
@@ -1643,6 +1643,8 @@ impl EngineCore {
 
         next.push(seg_name, None, new_seg, SegmentTombstones::empty());
         self.before_write()?;
+        debug_assert!(cur.wal_offset == 0 && cur.l0.older().is_none(), "no flush before a segment");
+        next.l0 = Some(cur.l0.without_older(WalLog::open(&self.root_dir.join("l0.wal"), 0)?));
         self.commit_generation_locked(&cur, next, &mut built, None)?;
         self.sync_note_written(docs.iter().map(|d| &d.id));
         Ok(meta)
