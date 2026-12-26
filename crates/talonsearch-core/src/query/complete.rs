@@ -25,8 +25,8 @@ use std::sync::Arc;
 const MAX_WORDS: u32 = 65_536;
 /// Documents of a word that are looked at to count it. More are estimated from these.
 const STEPS: usize = 256;
-/// Most words that one segment names, and most times that a word another segment has named is counted.
-/// Codes that are each in one document would otherwise all be compared.
+/// Most words that one segment names, and most times in one call that a segment counts a word that it has
+/// not named. Codes that are each in one document would otherwise all be compared.
 const MOST_NAMED: usize = 512;
 const MOST_COUNTS: usize = 4_096;
 /// Below this many counts, waking other threads takes longer.
@@ -130,6 +130,7 @@ impl<'a> Words<'a> {
 
     /// Tells more words, until the `want` most common are known.
     fn name(&mut self, want: usize) -> Vec<Found> {
+        debug_assert!(want <= MOST_NAMED);
         // How many documents each of the `want` most common has, the least on top.
         let mut best: BinaryHeap<Reverse<OrderedCount>> = BinaryHeap::with_capacity(want + 1);
         let mut add = |n: f64| {
@@ -356,7 +357,8 @@ pub(crate) fn complete<'a>(
             }
         }
         let unnamed: Vec<f64> = segments.iter().map(Words::most_unnamed).collect();
-        let mut most_left = unnamed.iter().sum::<f64>();
+        let all_unnamed = unnamed.iter().sum::<f64>();
+        let mut most_left = all_unnamed;
 
         // Only words that can still be among the first `want` are worth counting everywhere.
         let mut docs: Vec<f64> = all.values().map(|k| k.docs).collect();
@@ -365,37 +367,70 @@ pub(crate) fn complete<'a>(
         } else {
             0.0
         };
-        let mut open: Vec<(&String, &mut Known, Vec<usize>)> = Vec::new();
+        let mut open: Vec<(f64, &String, &mut Known)> = Vec::new();
         for (stem, known) in &mut all {
-            let left: Vec<usize> = (0..segments.len())
-                .filter(|i| unnamed[*i] > 0.0 && !known.segments.contains(i))
-                .collect();
-            let most = known.docs + left.iter().map(|&i| unnamed[i]).sum::<f64>();
+            let seen = known.segments.iter().map(|&i| unnamed[i]).sum::<f64>();
+            let most = known.docs + (all_unnamed - seen);
             if most < enough {
                 most_left = most_left.max(most);
-            } else if !left.is_empty() {
-                open.push((stem, known, left));
+            } else if most > known.docs {
+                open.push((most, stem, known));
             }
         }
-        let asked: usize = open.iter().map(|(_, _, left)| left.len()).sum();
-        counts += asked;
-        let ask = |(stem, known, left): &mut (&String, &mut Known, Vec<usize>)| {
+        // When there are too many of them, those that can be in the most documents.
+        let budget = MOST_COUNTS - counts;
+        let first = |a: &(f64, &String, &mut Known), b: &(f64, &String, &mut Known)| {
+            b.0.total_cmp(&a.0).then(b.2.docs.total_cmp(&a.2.docs)).then_with(|| a.1.cmp(b.1))
+        };
+        if open.len() > budget {
+            open.select_nth_unstable_by(budget, first);
+            most_left = open[budget..].iter().fold(most_left, |most, word| most.max(word.0));
+            open.truncate(budget);
+        }
+        open.sort_unstable_by(first);
+        let mut ask = Vec::new();
+        for (most, stem, known) in open {
+            let is_open = |i: &usize| unnamed[*i] > 0.0 && !known.segments.contains(i);
+            // How many there are at least is enough to see that they do not fit.
+            let room = MOST_COUNTS - counts;
+            let left: Vec<usize> = (0..segments.len()).filter(is_open).take(room + 1).collect();
+            if left.len() > room {
+                // Nor any word after it, which would take the place of one that can be in more.
+                counts = MOST_COUNTS;
+                most_left = most_left.max(most);
+                break;
+            }
+            if !left.is_empty() {
+                counts += left.len();
+                ask.push((stem, known, left));
+            }
+        }
+        debug_assert!(counts <= MOST_COUNTS);
+        let count = |(stem, known, left): &mut (&String, &mut Known, Vec<usize>)| {
             for i in left.drain(..) {
                 let (n, places) = segments[i].count(stem);
                 known.segments.push(i);
                 known.add(n, places);
             }
         };
-        if asked >= PARALLEL_COUNTS {
-            open.par_iter_mut().for_each(ask);
+        if ask.iter().map(|(_, _, left)| left.len()).sum::<usize>() >= PARALLEL_COUNTS {
+            ask.par_iter_mut().for_each(count);
         } else {
-            open.iter_mut().for_each(ask);
+            ask.iter_mut().for_each(count);
         }
 
-        let last = most_left == 0.0 || want >= MOST_NAMED || counts >= MOST_COUNTS;
+        let last = most_left == 0.0 || want == MOST_NAMED || counts == MOST_COUNTS;
         let sure = all.iter().filter(|(_, k)| k.docs > 0.0 && (last || k.docs >= most_left));
         let mut sure: Vec<_> = sure.collect();
-        sure.sort_unstable_by(|(a, x), (b, y)| y.docs.total_cmp(&x.docs).then_with(|| a.cmp(b)));
+        let first = |(a, x): &(&String, &Known), (b, y): &(&String, &Known)| {
+            y.docs.total_cmp(&x.docs).then_with(|| a.cmp(b))
+        };
+        // Of nearly every word a longer form is found, so more are not read.
+        if sure.len() > MOST_NAMED {
+            sure.select_nth_unstable_by(MOST_NAMED, first);
+            sure.truncate(MOST_NAMED);
+        }
+        sure.sort_unstable_by(first);
         let mut out = Vec::new();
         for (stem, known) in sure {
             let mut places: Vec<_> = known.places.iter().collect();
@@ -423,7 +458,7 @@ pub(crate) fn complete<'a>(
         if last || out.len() == limit {
             return out;
         }
-        want *= 4;
+        want = (want * 4).min(MOST_NAMED);
         let name = |words: &mut Words<'_>| words.name(want);
         named = if many {
             segments.par_iter_mut().map(name).collect()

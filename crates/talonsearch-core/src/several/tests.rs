@@ -458,6 +458,45 @@ fn completes_to_a_word_that_is_common_everywhere_but_first_nowhere() {
     }
 }
 
+/// Codes that are each in one document are equally good, so a completion must not compare them all.
+/// `complete` checks in this build that it keeps to its limits.
+#[test]
+fn completes_among_very_many_codes_within_its_limits() {
+    let dir = TempDir::new("codes");
+    let schema = IndexSchema { stemmer: StemmerMode::None, ..IndexSchema::default() };
+    let mut id = 0;
+    let mut codes = |count: usize, common: usize| -> Vec<DocInput> {
+        let doc = |i| {
+            id += 1;
+            let common = if i < common { "abroad" } else { "" };
+            DocInput { id, title: format!("ab{id}x {common}"), ..DocInput::default() }
+        };
+        (0..count).map(doc).collect()
+    };
+    let names: Vec<String> = (0..MAX_INDEXES).map(|i| format!("i{i}")).collect();
+    let engines: Vec<_> = names.iter().map(|n| dir.create(n, &schema)).collect();
+    for engine in &engines {
+        for _ in 0..4 {
+            engine.ingest_segment_from_docs(&codes(45, 2), 1).unwrap();
+        }
+    }
+    let many = SeveralIndexes::new(names.iter().map(String::as_str).zip(&engines).collect());
+    // Four segments, and far more different codes in memory than are counted.
+    let one = dir.create("one", &schema);
+    for _ in 0..4 {
+        one.ingest_segment_from_docs(&codes(600, 2), 1).unwrap();
+    }
+    one.upsert_batch_live(codes(6_000, 1)).unwrap();
+    let one = SeveralIndexes::new(vec![("one", &one)]);
+    for (place, indexes) in [("many", many.unwrap()), ("one", one.unwrap())] {
+        for limit in [1, 5, 15, 20] {
+            let req = CompleteRequest { limit, ..CompleteRequest::new("ab") };
+            let found = indexes.complete(&req).completions;
+            assert_eq!((found.len(), found[0].as_str()), (limit, "abroad"), "{place}, {limit}");
+        }
+    }
+}
+
 /// Every segment and index has words of its own that are common only there. The words that are found
 /// must be in as many documents as the most common ones of a full count.
 #[test]
