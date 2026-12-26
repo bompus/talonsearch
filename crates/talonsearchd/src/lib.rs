@@ -3206,12 +3206,12 @@ pub fn serve(opts: ServerOptions) -> std::io::Result<()> {
     }
     // Before the indexes are opened to search them.
     let is_copy = cluster.as_ref().is_some_and(|c| c.leader().is_some());
-    let copies = if is_copy {
-        fs::create_dir_all(&data_dir)?;
-        copy::open_local(&data_dir)?
-    } else {
-        Vec::new()
-    };
+    fs::create_dir_all(&data_dir)?;
+    // Not by a server that only reads what another program writes.
+    if is_copy || !read_only_live {
+        copy::recover(&data_dir)?;
+    }
+    let copies = if is_copy { copy::open_local(&data_dir)? } else { Vec::new() };
     let reg = Arc::new(IndexRegistry::open(
         data_dir.clone(),
         allow_local_import,

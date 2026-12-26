@@ -561,10 +561,24 @@ pub fn previous_dir(root_dir: &Path) -> std::io::Result<PathBuf> {
 }
 
 /// Fails when a new index in `root_dir` would hide the one that a stopped rebuild or restore has
-/// left in `previous_dir`.
+/// left in `previous_dir`, or the copy that was being replaced.
 fn refuse_set_aside(root_dir: &Path) -> std::io::Result<()> {
+    if root_dir.join("manifest.json").exists() {
+        return Ok(());
+    }
+    let copied = CopyDir::beside(root_dir)?.1;
+    if copied.join("manifest.json").exists() {
+        return Err(std::io::Error::new(
+            ErrorKind::AlreadyExists,
+            format!(
+                "the copy in '{}' was being replaced when its server stopped, and is in '{}'; start the server again to put it back, or to begin a new index, delete that directory",
+                root_dir.display(),
+                copied.display()
+            ),
+        ));
+    }
     let previous = previous_dir(root_dir)?;
-    if root_dir.join("manifest.json").exists() || !previous.join("manifest.json").exists() {
+    if !previous.join("manifest.json").exists() {
         return Ok(());
     }
     let name = root_dir.file_name().unwrap_or_default().display();

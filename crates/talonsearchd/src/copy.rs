@@ -94,10 +94,19 @@ impl Copying {
     }
 }
 
-/// Where a copy with other settings is made before it takes the place of the old one, and where that
-/// one goes for a moment. No index has such a name.
-fn beside(data_dir: &Path, name: &str) -> (PathBuf, PathBuf) {
-    (data_dir.join(format!(".{name}.copy")), data_dir.join(format!(".{name}.copied")))
+/// Puts back the copies that were being replaced when the server stopped. This server may have become
+/// the leader since.
+pub(crate) fn recover(data_dir: &Path) -> io::Result<()> {
+    for entry in fs::read_dir(data_dir)? {
+        let name = entry?.file_name().to_string_lossy().into_owned();
+        let moved = name.strip_prefix('.').and_then(|n| n.strip_suffix(".copied"));
+        if let Some(name) = moved.filter(|n| is_valid_index_name(n)) {
+            if let Err(e) = CopyDir::recover(&data_dir.join(name)) {
+                eprintln!("talonsearchd: cannot clean up after copy '{name}' was replaced: {e}");
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Opens the copies that are here from before, without the leader.
@@ -105,18 +114,11 @@ pub(crate) fn open_local(data_dir: &Path) -> io::Result<Vec<(String, CopyDir)>> 
     let mut names = Vec::new();
     for entry in fs::read_dir(data_dir)? {
         let name = entry?.file_name().to_string_lossy().into_owned();
-        let moved = name.strip_prefix('.').and_then(|n| n.strip_suffix(".copied"));
-        let name = moved.unwrap_or(&name).to_owned();
-        if is_valid_index_name(&name) {
-            if let Err(e) = CopyDir::recover(&data_dir.join(&name), &beside(data_dir, &name).1) {
-                eprintln!("talonsearchd: cannot clean up after copy '{name}' was replaced: {e}");
-            }
+        if is_valid_index_name(&name) && data_dir.join(&name).join("manifest.json").exists() {
             names.push(name);
         }
     }
     names.sort_unstable();
-    names.dedup();
-    names.retain(|n| data_dir.join(n).join("manifest.json").exists());
     let mut dirs = Vec::with_capacity(names.len());
     for name in names {
         match CopyDir::open(&data_dir.join(&name)) {
@@ -445,7 +447,7 @@ impl Copy {
         self.check_settings(&state)?;
         let at = (state.generation, state.log);
         let root = self.reg.data_dir.join(&self.name);
-        let (next, aside) = beside(&self.reg.data_dir, &self.name);
+        let next = CopyDir::beside(&root)?.0;
         if self.dir.is_none() {
             self.dir = Some(CopyDir::open(&root)?);
         }
@@ -473,7 +475,7 @@ impl Copy {
             if tests::FAIL_TO_MOVE.replace(false) {
                 return Err(io::Error::other("injected"));
             }
-            new.move_to(&root, &aside)?;
+            new.move_to(&root)?;
             self.dir = Some(new);
             self.needs_reader = true;
             self.serve()?;

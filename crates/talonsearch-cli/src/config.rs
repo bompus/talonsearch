@@ -9,7 +9,9 @@ use std::fs::{self, File, TryLockError};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
-use talonsearch_core::{delete_index, read_json_object, sync_dir, IndexSchema, TalonEngine};
+use talonsearch_core::{
+    delete_index, read_json_object, sync_dir, CopyDir, IndexSchema, TalonEngine,
+};
 use talonsearchd::ClusterOptions;
 
 /// How often a query is read, or compared with what was followed.
@@ -385,6 +387,8 @@ impl Config {
     /// Finishes or undoes a rebuild that was stopped halfway, and refuses a directory that holds
     /// something other than an index.
     pub(crate) fn recover(&self, idx: &IndexConfig) -> io::Result<()> {
+        // From when this server had copies.
+        CopyDir::recover(&self.dir_of(idx))?;
         self.refuse_two(idx)?;
         let (dir, prev, next) = (self.dir_of(idx), self.previous_of(idx), self.next_of(idx));
         if dir.join("manifest.json").exists() {
@@ -425,7 +429,8 @@ impl Config {
         self.refuse_two(idx)?;
         let dir = self.dir_of(idx);
         let is_there = || dir.join("manifest.json").exists();
-        if !is_there() && self.previous_of(idx).join("manifest.json").exists() {
+        let aside = [self.previous_of(idx), CopyDir::beside(&dir)?.1];
+        if !is_there() && aside.iter().any(|d| d.join("manifest.json").exists()) {
             let _lock = self.lock(idx)?;
             self.recover(idx)?;
         }

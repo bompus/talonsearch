@@ -576,15 +576,25 @@ impl CopyDir {
         }
     }
 
-    /// Puts this copy in the place of the one in `to`, which goes to `aside` for the moment. A stop
+    /// Where a copy with other settings is made before it takes the place of the one in `root`, and where
+    /// that one goes for a moment. No index of a server has such a name.
+    pub fn beside(root: &Path) -> io::Result<(PathBuf, PathBuf)> {
+        let root = std::path::absolute(root)?;
+        let name = root.file_name().unwrap_or_default().to_string_lossy();
+        let with = |end| root.with_file_name(format!(".{name}.{end}"));
+        Ok((with("copy"), with("copied")))
+    }
+
+    /// Puts this copy in the place of the one in `to`, which goes aside for the moment. A stop
     /// halfway leaves the old one there, and [`CopyDir::recover`] puts it back. After an error the old
     /// one is still in place.
-    pub fn move_to(&mut self, to: &Path, aside: &Path) -> io::Result<()> {
+    pub fn move_to(&mut self, to: &Path) -> io::Result<()> {
+        let aside = &Self::beside(to)?.1;
         if let Some(file) = foreign_file(to, true)? {
             return Err(io::Error::other(format!("{} is not part of an index", file.display())));
         }
         // One that could not be deleted the last time.
-        Self::recover(to, aside)?;
+        Self::recover(to)?;
         #[cfg(unix)]
         fs::set_permissions(&self.root, fs::metadata(to)?.permissions())?;
         fs::rename(to, aside)?;
@@ -595,12 +605,14 @@ impl CopyDir {
         // From here on this is the copy in place, and the rest can wait for the next move or start. A
         // power cut can undo the renames until they are synced, and then the old one is needed.
         self.root = to.to_path_buf();
-        let _ = Self::recover(to, aside);
+        let _ = Self::recover(to);
         Ok(())
     }
 
-    /// Finishes or undoes a `move_to` that was stopped.
-    pub fn recover(to: &Path, aside: &Path) -> io::Result<()> {
+    /// Finishes or undoes a `move_to` that was stopped. Call it before an index in `to` is opened or
+    /// made, also by a server that has no copies any more.
+    pub fn recover(to: &Path) -> io::Result<()> {
+        let aside = &Self::beside(to)?.1;
         if !aside.exists() {
             return Ok(());
         }
@@ -608,7 +620,11 @@ impl CopyDir {
             to.parent().map_or(Ok(()), sync_dir)?;
             return fs::remove_dir_all(aside);
         }
-        fs::rename(aside, to)
+        if !aside.join("manifest.json").exists() {
+            return Ok(());
+        }
+        fs::rename(aside, to)?;
+        to.parent().map_or(Ok(()), sync_dir)
     }
 
     /// Deletes a copy that was never put in place.
@@ -1166,7 +1182,7 @@ mod tests {
                 #[cfg(unix)]
                 set_mode(&segment, 0o500).unwrap();
             }
-            let moved = new.move_to(&to, &aside);
+            let moved = new.move_to(&to);
             fail_sync_after(None);
             #[cfg(unix)]
             if n % 2 == 1 {
@@ -1184,8 +1200,16 @@ mod tests {
             assert!(!next.exists());
         }
         drop(copy);
-        CopyDir::recover(&to, &aside).unwrap();
+        CopyDir::recover(&to).unwrap();
         assert!(!aside.exists());
+
+        // Stopped between the two renames, and then opened by what is no copy any more.
+        fs::rename(&to, &aside).unwrap();
+        let refused = TalonEngine::open_or_create(&to, IndexSchema::default()).unwrap_err();
+        assert!(refused.to_string().contains("was being replaced"), "{refused}");
+        assert!(!to.exists());
+        CopyDir::recover(&to).unwrap();
+        assert!(TalonEngine::open(&to).unwrap().get_doc(5).unwrap().is_some());
     }
 
     /// A power cut can take the end of the log, what `state.shm` says about it, or a part of either.
@@ -1352,7 +1376,7 @@ mod tests {
             assert_eq!(mode(&next), 0o700);
             pull(&leader, &mut copy, &mut { usize::MAX }).unwrap();
             assert_eq!(mode(&next), 0o700);
-            copy.move_to(&to, &dir.0.join(".copy.copied")).unwrap();
+            copy.move_to(&to).unwrap();
             assert_eq!(mode(&to), wanted);
         }
     }

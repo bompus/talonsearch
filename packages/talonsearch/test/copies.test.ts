@@ -296,6 +296,8 @@ test("a copy started as the leader takes writes, and the old leader becomes its 
     await leader.stop();
     delete copy.env["TALONSEARCH_LEADER"];
     leader.env["TALONSEARCH_LEADER"] = copy.url;
+    // As it is when a copy stops while one with new settings takes the place of the old one.
+    fs.renameSync(path.join(copy.dir, "docs"), path.join(copy.dir, ".docs.copied"));
     await copy.start();
     await copy.call("POST", "/indexes/docs/documents", docs(200, 240, 9));
     await copy.call("POST", "/indexes/docs/compact");
@@ -350,6 +352,15 @@ test("the command serves a leader and a copy from their files", async () => {
     copy.proc = spawn(bin, ["serve"], { cwd: copy.dir, env, stdio: "ignore" });
     await until("the copy says so", async () =>
       (await health(p)).problem?.includes("a different stemmer than the leader"),
+    );
+    // It becomes the leader, and had stopped while its copy was being replaced.
+    await copy.stop();
+    config(copy.dir, { secret }, { ...at(copy), indexes: { notes } });
+    fs.renameSync(path.join(copy.dir, "data/notes"), path.join(copy.dir, "data/.notes.copied"));
+    copy.proc = spawn(bin, ["serve"], { cwd: copy.dir, env, stdio: "ignore" });
+    await until(
+      "it has its documents",
+      async () => (await copy.call("GET", "/indexes/notes/search?q=mug")).hits.length > 0,
     );
   } finally {
     await endPair(p);
