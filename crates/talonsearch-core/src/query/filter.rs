@@ -551,13 +551,18 @@ pub(super) fn merge_into_opt_facets(dst: &mut Option<FacetCounts>, src: FacetCou
     }
 }
 
-pub(super) fn merge_facet_vec<K: Ord>(dst: &mut Vec<(K, u64)>, src: Vec<(K, u64)>) {
-    for (k, c) in src {
-        match dst.binary_search_by(|(dk, _)| dk.cmp(&k)) {
-            Ok(idx) => dst[idx].1 += c,
-            Err(idx) => dst.insert(idx, (k, c)),
+/// Adds the counts of one sorted list to another.
+fn merge_facet_vec<K: Ord>(dst: &mut Vec<(K, u64)>, src: Vec<(K, u64)>) {
+    dst.extend(src);
+    // This sort finds the two sorted parts and merges them.
+    dst.sort_by(|a, b| a.0.cmp(&b.0));
+    dst.dedup_by(|next, kept| {
+        let same = next.0 == kept.0;
+        if same {
+            kept.1 += next.1;
         }
-    }
+        same
+    });
 }
 
 pub(super) fn merge_facets(dst: &mut FacetCounts, src: FacetCounts) {
@@ -622,4 +627,18 @@ pub(super) fn compute_facets(
         _ => count_facet_filtered(&rm.years, matched, |&k| k != 0),
     };
     FacetCounts { tenants, statuses, categories, years }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn adds_the_counts_of_two_sorted_lists() {
+        let mut counts = vec![("a", 1), ("c", 2), ("d", 3)];
+        merge_facet_vec(&mut counts, vec![("b", 10), ("c", 20), ("e", 30)]);
+        assert_eq!(counts, [("a", 1), ("b", 10), ("c", 22), ("d", 3), ("e", 30)]);
+        merge_facet_vec(&mut counts, Vec::new());
+        assert_eq!(counts.len(), 5);
+    }
 }
