@@ -51,6 +51,11 @@ fn found(engine: &TalonEngine, query: &str) -> Vec<u64> {
     let mut ids: Vec<u64> =
         engine.search(&parse_query(query, 100)).hits.iter().map(|h| h.id).collect();
     ids.sort_unstable();
+    let (mut all, mut matching) = (Vec::new(), engine.search_ids(&parse_query(query, 1), None));
+    while matching.left() > 0 {
+        matching.read_numbers(&mut all);
+    }
+    assert_eq!(all, ids, "{query}");
     ids
 }
 
