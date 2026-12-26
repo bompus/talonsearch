@@ -1021,11 +1021,18 @@ fn open_cut_phrase<'a, L: List>(
     }
     let weigh = Weigh { fields: part.fields, weights: part.weights, scored: part.scored };
     let (slots, docs): (Vec<_>, Vec<u64>) = slots.into_iter().unzip();
-    let mut order: Vec<usize> = (0..slots.len()).collect();
+    // A word that is there twice is read once.
+    let mut first: FxHashMap<&String, usize> = FxHashMap::default();
+    let same = part.slots.iter().enumerate().map(|(i, slot)| match &slot.stems[..] {
+        [stem] => *first.entry(stem).or_insert(i),
+        _ => i,
+    });
+    let same: Vec<usize> = same.collect();
+    let mut order: Vec<usize> = (0..slots.len()).filter(|&i| same[i] == i).collect();
     order.sort_by_key(|&i| docs[i]);
     // It reads every list of a stretch at once.
-    let cost = docs.iter().sum();
-    (Node::Part { lists: Lists::Cut(CutPhrase::new(slots, order, slop)), weigh }, cost)
+    let cost = order.iter().map(|&i| docs[i]).sum();
+    (Node::Part { lists: Lists::Cut(CutPhrase::new(slots, order, same, slop)), weigh }, cost)
 }
 
 /// Opens the lists of a part in one segment.
