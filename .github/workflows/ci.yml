@@ -1,7 +1,7 @@
 name: CI
 
 # While the repository is private, the jobs run only when the workflow is started by hand, because
-# hosted minutes are free only for public repositories. `bun run check` covers the Linux jobs locally.
+# hosted minutes are free only for public repositories. `bun run check` is the Linux job, also locally.
 on:
   push:
     branches: [main]
@@ -16,20 +16,8 @@ permissions:
   contents: read
 
 jobs:
-  rust:
-    name: Rust (fmt, clippy, test)
-    if: ${{ !github.event.repository.private || github.event_name == 'workflow_dispatch' }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Check rustfmt, clippy, and tests
-        run: bash scripts/check-rust.sh
-
-  ts-and-conformance:
-    name: TypeScript, lint, shell, and conformance
+  linux:
+    name: Every check on Linux
     if: ${{ !github.event.repository.private || github.event_name == 'workflow_dispatch' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -57,17 +45,14 @@ jobs:
           chmod +x "$bin/shfmt"
           echo "$bin" >> "$GITHUB_PATH"
       - run: bun install --frozen-lockfile
-      - run: bun run build:native
-      - run: bun run build:pkg
-      - name: Check, with the client tests and the database tests against the runner's PostgreSQL
+      - name: Check, which builds the programs and tests the clients and the runner's PostgreSQL
         run: bun run check
-      - name: Node.js ESM + Node-API native smoke and safety test
+      - name: Load the built package in Node.js
         run: |
           node -e 'import("./packages/talonsearch/dist/index.js").then(async (m) => {
             const h = await import("./packages/talonsearch/dist/handler.js");
             if (typeof m.TalonHttpClient !== "function" || typeof h.createTalonNodeHandler !== "function") process.exit(1);
           })'
-          node scripts/test-node-napi.mjs
       - run: npm pack --dry-run ./packages/talonsearch
 
   cross-platform:
