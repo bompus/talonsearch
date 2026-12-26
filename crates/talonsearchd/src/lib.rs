@@ -16,7 +16,6 @@ use crate::lists::TooLong;
 pub use crate::cluster::ClusterOptions;
 
 use crate::cluster::{Cluster, ClusterHealth};
-use crate::copy::Copying;
 use crate::metrics::{SearchTimes, SlowLog};
 use arc_swap::ArcSwap;
 #[cfg(unix)]
@@ -238,7 +237,7 @@ impl IndexRegistry {
             read_only_live,
             managed,
             cors_origin,
-            cluster: cluster.map(|options| Cluster { options, copying: Copying::default() }),
+            cluster: cluster.map(Cluster::new),
             indexes: ArcSwap::from_pointee(map),
             damaged: Mutex::new(damaged),
             outdated: Mutex::new(outdated),
@@ -1264,8 +1263,12 @@ struct WorkerScratch {
     head: Vec<u8>,
     /// The answer to send with `ServeOutcome::SendIds`.
     ids: Option<ids::Answer>,
-    /// Its thread serves one connection only, and so may wait.
+    /// Its thread serves one connection only, and so may answer copies, once it has a place.
     own_thread: bool,
+    place: Option<cluster::Place>,
+    /// For a thread of its own.
+    #[cfg(unix)]
+    for_own_thread: Option<(cluster::Request, cluster::Place)>,
 }
 
 impl WorkerScratch {
@@ -1278,6 +1281,9 @@ impl WorkerScratch {
             head: Vec::with_capacity(4352),
             ids: None,
             own_thread: false,
+            place: None,
+            #[cfg(unix)]
+            for_own_thread: None,
         }
     }
 
@@ -1373,9 +1379,7 @@ impl ServerRuntime {
                     (ServeOutcome::SendIds, Some(ids)) => {
                         ids.send(reader.get_mut(), reg.cors_origin.as_deref()).unwrap_or(false)
                     }
-                    (outcome, _) => {
-                        matches!(outcome, ServeOutcome::KeepHot | ServeOutcome::OwnThread)
-                    }
+                    (outcome, _) => outcome == ServeOutcome::KeepHot,
                 };
                 if !goes_on {
                     break;
@@ -1496,7 +1500,7 @@ impl ServerRuntime {
                         break;
                     }
                     ServeOutcome::OwnThread => {
-                        self.serve_alone(conn);
+                        self.serve_alone(conn, scratch.for_own_thread.take());
                         break;
                     }
                     ServeOutcome::Close => break,
@@ -1525,17 +1529,24 @@ impl ServerRuntime {
         }
     }
 
-    /// Serves a connection on a thread of its own until it ends.
-    fn serve_alone(&self, mut conn: ManagedConn) {
+    /// Answers a request of a copy, and then serves its connection, on a thread of its own.
+    fn serve_alone(
+        &self,
+        mut conn: ManagedConn,
+        first: Option<(cluster::Request, cluster::Place)>,
+    ) {
+        let Some((request, place)) = first else { return };
         let reg = Arc::clone(&self.reg);
         // Without a thread the connection ends, and the copy connects again.
         let _ = thread::Builder::new().name("talon-copy".into()).spawn(move || {
-            let mut s = WorkerScratch { own_thread: true, ..WorkerScratch::new() };
+            let place = Some(place);
+            let mut s = WorkerScratch { own_thread: true, place, ..WorkerScratch::new() };
             let (reader, timeout) = (&mut conn.reader, &mut conn.timeout_state);
-            while matches!(
-                serve_one_http_request(reader, &reg, &mut s, false, timeout),
-                ServeOutcome::KeepHot | ServeOutcome::OwnThread
-            ) {}
+            let mut outcome = cluster::answer(&reg, &request, reader.get_mut(), &mut s);
+            while outcome == ServeOutcome::KeepHot {
+                s.trim();
+                outcome = serve_one_http_request(reader, &reg, &mut s, false, timeout);
+            }
         });
     }
 
@@ -1691,6 +1702,7 @@ enum ServeOutcome {
     ParkIdle,
     SendIds,
     /// Keep it, but not on a thread that others need.
+    #[cfg(unix)]
     OwnThread,
     Close,
 }
@@ -2065,6 +2077,35 @@ fn serve_one_http_request(
             return ServeOutcome::Close;
         }
         let content_length = content_length.unwrap_or(0);
+        if let Some(cluster) = &reg.cluster {
+            if let Some(path) = path_only.strip_prefix("/cluster/") {
+                let request = cluster::Request {
+                    path: path.to_owned(),
+                    query: query_str.to_owned(),
+                    close: close_conn,
+                };
+                let place = cluster.check(method, authorization.as_deref(), content_length);
+                let place = place.and_then(|()| match s.place.take() {
+                    Some(place) => Ok(place),
+                    None => cluster.place(),
+                });
+                let place = match place {
+                    Ok(place) => place,
+                    Err((status, code, why)) => {
+                        let (out, head) = (reader.get_mut(), &mut s.head);
+                        send_err_close(out, &mut s.json_buf, head, None, status, code, &why);
+                        return ServeOutcome::Close;
+                    }
+                };
+                #[cfg(unix)]
+                if !s.own_thread {
+                    s.for_own_thread = Some((request, place));
+                    return ServeOutcome::OwnThread;
+                }
+                s.place = Some(place);
+                return cluster::answer(reg, &request, reader.get_mut(), s);
+            }
+        }
         let most = if brings_documents(method, path_only) {
             MAX_HTTP_BODY_BYTES
         } else {
@@ -2111,22 +2152,6 @@ fn serve_one_http_request(
             }
             #[cfg(not(unix))]
             reader.get_ref().set_read_timeout(Some(IDLE_READ_TIMEOUT));
-        }
-
-        if let Some(cluster) = &reg.cluster {
-            if let Some(path) = path_only.strip_prefix("/cluster/") {
-                // Copied, since the answer uses the buffer that these are in.
-                let (method, path, query) =
-                    (method.to_owned(), path.to_owned(), query_str.to_owned());
-                let request = cluster::Request {
-                    method: &method,
-                    path: &path,
-                    query: &query,
-                    authorization: authorization.as_deref(),
-                    close: close_conn,
-                };
-                return cluster::answer(reg, cluster, &request, reader.get_mut(), s);
-            }
         }
 
         let (status, extra_hdr) = dispatch_http(

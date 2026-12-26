@@ -1,7 +1,9 @@
 //! Tests that clients which send slowly, or not at all, do not keep the threads that searches need.
 
 use crate::metrics::SlowLog;
-use crate::{read_body, BodyRead, ConnStream, IndexRegistry, ServerRuntime, HEAD_TIMEOUT};
+use crate::{
+    read_body, BodyRead, ClusterOptions, ConnStream, IndexRegistry, ServerRuntime, HEAD_TIMEOUT,
+};
 use std::io::{BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
@@ -19,12 +21,15 @@ impl Drop for Dir {
     }
 }
 
+const SECRET: &str = "the-secret-of-this-test";
+
 fn server(name: &str) -> (SocketAddr, Dir) {
     let dir = std::env::temp_dir().join(format!("talon_slow_{name}_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let slow = SlowLog::new(None, false);
+    let cluster = Some(ClusterOptions::new(SECRET, None).unwrap());
     let reg = Arc::new(
-        IndexRegistry::open(dir.clone(), false, false, Vec::new(), None, slow, None).unwrap(),
+        IndexRegistry::open(dir.clone(), false, false, Vec::new(), None, slow, cluster).unwrap(),
     );
     let docs = reg.create_or_build("docs", IndexSchema::default(), None, 1).unwrap();
     docs.upsert_live(DocInput { id: 1, title: "mug".into(), ..DocInput::default() }).unwrap();
@@ -241,5 +246,92 @@ fn a_long_question_is_refused_with_the_limit() {
     }
     for route in ["/indexes/docs/documents", "/indexes/docs/sync/1", "/indexes/new"] {
         assert!(!ask(route, most + 1).starts_with("HTTP/1.1 413 "), "{route}");
+    }
+}
+
+fn cluster_request(route: &str, secret: &str, more: &str) -> String {
+    format!("GET /cluster/{route} HTTP/1.1\r\nAuthorization: Bearer {secret}\r\n{more}\r\n")
+}
+
+#[test]
+fn the_secret_is_checked_before_a_body_is_read() {
+    let (addr, _dir) = server("unknown");
+    for secret in ["", "wrong", "the-secret-of-this-tesT", "the-secret-of-this-test1"] {
+        let mut s = connect(addr);
+        let started = Instant::now();
+        let request = cluster_request("indexes", secret, "Content-Length: 67108864\r\n");
+        s.write_all(request.as_bytes()).unwrap();
+        let text = answer(s);
+        assert!(text.starts_with("HTTP/1.1 401 "), "{text}");
+        // The body that never comes would take `BODY_WINDOW`.
+        assert!(started.elapsed() < Duration::from_millis(200));
+    }
+    // No copy sends one.
+    let mut s = connect(addr);
+    s.write_all(cluster_request("indexes", SECRET, "Content-Length: 9\r\n").as_bytes()).unwrap();
+    assert!(answer(s).starts_with("HTTP/1.1 400 "));
+}
+
+/// The first request of a connection too, and one that waits for a write or whose answer is not read.
+#[test]
+fn copies_never_use_the_threads_of_searches() {
+    let (addr, _dir) = server("copies");
+    let state = {
+        let mut s = connect(addr);
+        let ask = cluster_request("indexes/docs/state?copy=1", SECRET, "Connection: close\r\n");
+        s.write_all(ask.as_bytes()).unwrap();
+        answer(s)
+    };
+    let number = |name: &str| -> u64 {
+        let at = state.find(&format!("\"{name}\":")).unwrap() + name.len() + 3;
+        let digits = state[at..].bytes().take_while(u8::is_ascii_digit).count();
+        state[at..at + digits].parse().unwrap()
+    };
+    let (generation, log, len) = (number("generation"), number("log"), number("log_len"));
+    let wait = format!(
+        "indexes/docs/log?copy=1&wait=1&generation={generation}&log={log}&from={len}&most=9"
+    );
+    let clients: Vec<_> = (0..40)
+        .map(|_| {
+            let mut s = connect(addr);
+            s.write_all(cluster_request(&wait, SECRET, "").as_bytes()).unwrap();
+            s
+        })
+        .collect();
+    thread::sleep(Duration::from_millis(50));
+    let started = Instant::now();
+    for _ in 0..20 {
+        assert!(search(addr).contains("\"total_hits\":1"));
+    }
+    // Each of them waits for a second.
+    assert!(started.elapsed() < Duration::from_millis(500), "{:?}", started.elapsed());
+    for mut s in clients {
+        let mut head = [0; 15];
+        s.read_exact(&mut head).unwrap();
+        assert_eq!(&head, b"HTTP/1.1 200 OK");
+        assert!(started.elapsed() > Duration::from_millis(700), "it did not wait");
+    }
+}
+
+#[test]
+fn only_so_many_connections_of_copies_are_taken() {
+    let (addr, _dir) = server("many");
+    let ask = |s: &mut TcpStream| {
+        s.write_all(cluster_request("indexes", SECRET, "").as_bytes()).unwrap();
+        let mut head = [0; 12];
+        s.read_exact(&mut head).unwrap();
+        String::from_utf8_lossy(&head).into_owned()
+    };
+    let mut taken: Vec<_> = (0..crate::cluster::MAX_CONNECTIONS).map(|_| connect(addr)).collect();
+    for s in &mut taken {
+        assert_eq!(ask(s), "HTTP/1.1 200");
+    }
+    assert_eq!(ask(&mut connect(addr)), "HTTP/1.1 503");
+    assert!(search(addr).contains("\"total_hits\":1"));
+    drop(taken);
+    let started = Instant::now();
+    while ask(&mut connect(addr)) != "HTTP/1.1 200" {
+        assert!(started.elapsed() < Duration::from_secs(5));
+        thread::sleep(Duration::from_millis(10));
     }
 }

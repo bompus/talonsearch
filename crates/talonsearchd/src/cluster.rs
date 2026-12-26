@@ -8,13 +8,16 @@
 //! ```
 //!
 //! Copies ask, so one that is slow or gone holds nothing up here. A connection that has given the
-//! secret gets a thread of its own, or requests that wait for a write would take those of searches.
+//! secret gets a thread of its own before its first request is answered. An answer can wait for a write,
+//! for a disk or for a copy that reads slowly, and must not take the threads of searches.
 
 use crate::copy::{CopyHealth, Copying};
 use crate::{write_json_err, IndexRegistry, ServeOutcome, Served, WorkerScratch};
 use serde::{Deserialize, Serialize};
 use std::fmt;
+use std::hash::{BuildHasher, RandomState};
 use std::io::{ErrorKind, Write};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use talonsearch_core::{CopyPosition, CopyState, IndexSchema, COPY_FORMAT, KEEP_FOR};
@@ -28,12 +31,19 @@ const WAIT: Duration = Duration::from_secs(1);
 /// Writes that come this shortly after another go into the same answer.
 const GATHER: Duration = Duration::from_millis(1);
 const MIN_SECRET: usize = 16;
+/// Each index of each copy has one, and each has a thread.
+pub(crate) const MAX_CONNECTIONS: usize = if cfg!(test) { 50 } else { 1024 };
 /// Comes before the bytes of a log.
 pub(crate) const LOG_HEAD: usize = 32;
 
 /// What only the servers of a cluster know. It is never shown.
 #[derive(Clone)]
-pub(crate) struct Secret(String);
+pub(crate) struct Secret {
+    text: String,
+    /// Two hashes of it, whose keys are new in each process and known to nobody.
+    keys: [RandomState; 2],
+    hashes: [u64; 2],
+}
 
 impl fmt::Debug for Secret {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -42,20 +52,21 @@ impl fmt::Debug for Secret {
 }
 
 impl Secret {
-    pub(crate) fn header(&self) -> String {
-        format!("Bearer {}", self.0)
+    fn new(text: &str) -> Self {
+        let keys = [RandomState::new(), RandomState::new()];
+        let hashes = keys.each_ref().map(|k| k.hash_one(text));
+        Self { text: text.to_owned(), keys, hashes }
     }
 
-    /// Takes as long for any header of the same length.
+    pub(crate) fn header(&self) -> String {
+        format!("Bearer {}", self.text)
+    }
+
+    /// Only compares hashes. How long that takes says nothing about the secret, not even its length,
+    /// and which hash a guess has is unknown to whoever makes it.
     fn is_in(&self, header: Option<&str>) -> bool {
-        let Some(given) = header.and_then(|h| h.strip_prefix("Bearer ")) else {
-            return false;
-        };
-        let differ = self.0.bytes().zip(given.bytes()).fold(0, |all, (a, b)| {
-            // Or the compiler could stop at the first difference.
-            std::hint::black_box(all | (a ^ b))
-        });
-        differ == 0 && self.0.len() == given.len()
+        let given = header.and_then(|h| h.strip_prefix("Bearer "));
+        given.is_some_and(|given| self.keys.each_ref().map(|k| k.hash_one(given)) == self.hashes)
     }
 }
 
@@ -78,7 +89,7 @@ impl ClusterOptions {
             ));
         }
         let leader = leader.map(leader_url).transpose()?;
-        Ok(Self { secret: Secret(secret.to_owned()), leader, expected: Vec::new() })
+        Ok(Self { secret: Secret::new(secret), leader, expected: Vec::new() })
     }
 
     /// The address of the leader, on a server that has only copies.
@@ -112,6 +123,55 @@ pub(crate) struct Cluster {
     pub(crate) options: ClusterOptions,
     /// Empty on a leader.
     pub(crate) copying: Copying,
+    connections: Arc<AtomicUsize>,
+}
+
+/// One of the connections that copies may have, until it is dropped.
+pub(crate) struct Place(Arc<AtomicUsize>);
+
+impl Drop for Place {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// The status, a code and a text for whoever asked.
+pub(crate) type Refused = (&'static str, &'static str, String);
+
+impl Cluster {
+    pub(crate) fn new(options: ClusterOptions) -> Self {
+        Self { options, copying: Copying::default(), connections: Arc::default() }
+    }
+
+    pub(crate) fn place(&self) -> Result<Place, Refused> {
+        let place = Place(Arc::clone(&self.connections));
+        if self.connections.fetch_add(1, Ordering::AcqRel) < MAX_CONNECTIONS {
+            return Ok(place);
+        }
+        let why = format!("copies have {MAX_CONNECTIONS} connections already, which is the most");
+        Err(("503 Service Unavailable", "too_many_copies", why))
+    }
+
+    /// Whether the head of a request is one that a copy sends. Nothing else of it is read before.
+    pub(crate) fn check(
+        &self,
+        method: &str,
+        authorization: Option<&str>,
+        body_len: usize,
+    ) -> Result<(), Refused> {
+        if !self.options.secret.is_in(authorization) {
+            let why = "this needs the secret of the cluster".to_owned();
+            return Err(("401 Unauthorized", "wrong_secret", why));
+        }
+        if let Some(leader) = self.options.leader() {
+            let why = format!("this server has copies itself; its leader is {leader}");
+            return Err(("409 Conflict", "not_leader", why));
+        }
+        if method != "GET" || body_len > 0 {
+            return Err(("400 Bad Request", "invalid_param", "no copy asks for this".to_owned()));
+        }
+        Ok(())
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -161,12 +221,11 @@ impl<'a> Asked<'a> {
     }
 }
 
-pub(crate) struct Request<'a> {
-    pub(crate) method: &'a str,
+/// A request that `Cluster::check` has let through.
+pub(crate) struct Request {
     /// What follows `/cluster/`.
-    pub(crate) path: &'a str,
-    pub(crate) query: &'a str,
-    pub(crate) authorization: Option<&'a str>,
+    pub(crate) path: String,
+    pub(crate) query: String,
     pub(crate) close: bool,
 }
 
@@ -175,29 +234,21 @@ type Status = (&'static str, &'static str);
 const JSON: &str = "application/json";
 const BYTES: &str = "application/octet-stream";
 
-/// Answers a request for `/cluster/...`.
+/// Answers a request for `/cluster/...`, on a thread that no search needs.
 pub(crate) fn answer(
     reg: &IndexRegistry,
-    cluster: &Cluster,
-    req: &Request<'_>,
+    req: &Request,
     out: &mut impl Write,
     s: &mut WorkerScratch,
 ) -> ServeOutcome {
     s.json_buf.clear();
-    let is_known = cluster.options.secret.is_in(req.authorization);
-    let (status, kind) = if is_known {
-        route(reg, cluster, req, s.own_thread, &mut s.json_buf)
-    } else {
-        write_json_err(&mut s.json_buf, "wrong_secret", "this needs the secret of the cluster");
-        ("401 Unauthorized", JSON)
-    };
-    let close = req.close || !is_known;
+    let (status, kind) = route(reg, req, &mut s.json_buf);
     s.head.clear();
     let _ = write!(
         s.head,
         "HTTP/1.1 {status}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: {}\r\n\r\n",
         s.json_buf.len(),
-        if close { "close" } else { "keep-alive" }
+        if req.close { "close" } else { "keep-alive" }
     );
     // One packet when there is little.
     let sent = if s.json_buf.len() < 64 * 1024 {
@@ -206,29 +257,19 @@ pub(crate) fn answer(
     } else {
         out.write_all(&s.head).and_then(|()| out.write_all(&s.json_buf))
     };
-    if close || sent.is_err() {
+    if req.close || sent.is_err() {
         ServeOutcome::Close
     } else {
-        ServeOutcome::OwnThread
+        ServeOutcome::KeepHot
     }
 }
 
-fn route(
-    reg: &IndexRegistry,
-    cluster: &Cluster,
-    req: &Request<'_>,
-    may_wait: bool,
-    out: &mut Vec<u8>,
-) -> Status {
+fn route(reg: &IndexRegistry, req: &Request, out: &mut Vec<u8>) -> Status {
     let fail = |out: &mut Vec<u8>, status, code: &str, why: &str| {
         write_json_err(out, code, why);
         (status, JSON)
     };
-    if let Some(leader) = cluster.options.leader() {
-        let why = format!("this server has copies itself; its leader is {leader}");
-        return fail(out, "409 Conflict", "not_leader", &why);
-    }
-    let Some(asked) = Asked::parse(req.query).filter(|_| req.method == "GET") else {
+    let Some(asked) = Asked::parse(&req.query) else {
         return fail(out, "400 Bad Request", "invalid_param", "no copy asks for this");
     };
     let mut path = req.path.split('/');
@@ -260,7 +301,7 @@ fn route(
         Some("file") => index
             .copy_file(asked.copy, asked.name, asked.from, asked.most, out)
             .map(|()| ("200 OK", BYTES)),
-        Some("log") => send_log(&index, &asked, may_wait, out),
+        Some("log") => send_log(&index, &asked, out),
         _ => return fail(out, "404 Not Found", "not_found", "route not found"),
     };
     sent.unwrap_or_else(|e| {
@@ -285,18 +326,13 @@ fn send_state(index: &Served, asked: &Asked<'_>, out: &mut Vec<u8>) -> std::io::
     Ok(("200 OK", JSON))
 }
 
-fn send_log(
-    index: &Served,
-    asked: &Asked<'_>,
-    may_wait: bool,
-    out: &mut Vec<u8>,
-) -> std::io::Result<Status> {
+fn send_log(index: &Served, asked: &Asked<'_>, out: &mut Vec<u8>) -> std::io::Result<Status> {
     if asked.wait {
         // A copy waits only when it has every file.
         index.copy_done(asked.copy)?;
         let seen =
             CopyPosition { generation: asked.generation, log: asked.log, log_len: asked.from };
-        if may_wait && index.copy_position() == seen {
+        if index.copy_position() == seen {
             index.wait_for_news(seen, Instant::now() + WAIT);
             if index.copy_position() != seen {
                 std::thread::sleep(GATHER);
