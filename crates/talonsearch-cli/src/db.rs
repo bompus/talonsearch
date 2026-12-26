@@ -692,7 +692,7 @@ fn follow(
                 } else if drifted {
                     "the columns of one have changed"
                 } else if text.contains(READ_AGAIN) {
-                    "one was dropped or replaced"
+                    "one was dropped or replaced, or had a partition changed"
                 } else {
                     return e;
                 };

@@ -180,6 +180,17 @@ fn read_alter(mut r: Reader<'_>, table: Name, out: &mut Ddl) {
                 out.gone.push(table.clone());
                 out.replaced.extend(r.table());
             }
+        } else if r.skip(&["TRUNCATE", "DROP", "EXCHANGE", "CONVERT", "IMPORT", "DISCARD"]) {
+            // Of the table itself, or of another one that takes or gives the rows of a partition.
+            if r.skip(&["PARTITION", "TABLESPACE"]) {
+                out.replaced.push(table.clone());
+            } else if r.skip(&["TABLE"]) {
+                out.replaced.push(table.clone());
+                out.replaced.extend(r.table());
+            }
+        } else if r.skip(&["TABLE"]) {
+            // `EXCHANGE PARTITION p WITH TABLE t` and `CONVERT PARTITION p TO TABLE t`.
+            out.replaced.extend(r.table());
         } else if !r.skip_any() {
             return;
         }
@@ -232,6 +243,13 @@ mod tests {
             ),
             ("ALTER TABLE a RENAME COLUMN x TO y, RENAME KEY k TO l", "", ""),
             ("ALTER TABLE a ADD `RENAME` int", "", ""),
+            ("ALTER TABLE a TRUNCATE PARTITION p, q", "", ".a"),
+            ("ALTER TABLE a DROP PARTITION IF EXISTS p", "", ".a"),
+            ("ALTER TABLE a EXCHANGE PARTITION p WITH TABLE s.b", "", ".a s.b"),
+            ("ALTER TABLE a CONVERT TABLE b TO PARTITION p VALUES LESS THAN (9)", "", ".a .b"),
+            ("ALTER TABLE a CONVERT TO CHARACTER SET utf8mb4, DROP COLUMN x", "", ""),
+            ("ALTER TABLE a REORGANIZE PARTITION p INTO (PARTITION q VALUES IN (1))", "", ""),
+            ("ALTER TABLE a IMPORT TABLESPACE", "", ".a"),
             ("INSERT INTO a VALUES ('DROP TABLE b')", "", ""),
         ] {
             let ddl = read(sql);

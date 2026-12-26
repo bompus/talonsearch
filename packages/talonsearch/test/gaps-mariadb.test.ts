@@ -286,4 +286,39 @@ describe.skipIf(!MARIADB_DIR)("MariaDB, rare cases", () => {
     await until("the end", async () => follow.process.exitCode !== null);
     expect(follow.process.exitCode).not.toBe(0);
   }, 60_000);
+
+  test("rows that leave or come with a partition do so in the index", async () => {
+    const part = (columns: string): string =>
+      `${columns} PARTITION BY RANGE (id) (PARTITION a VALUES LESS THAN (10),
+        PARTITION b VALUES LESS THAN (20), PARTITION c VALUES LESS THAN (30))`;
+    db.exec(`CREATE TABLE parts ${part("(id int PRIMARY KEY, title varchar(20))")}`);
+    db.exec("CREATE TABLE beside (id int PRIMARY KEY, title varchar(20))");
+    db.exec("INSERT INTO parts VALUES (1, 'A'), (11, 'B'), (21, 'C')");
+    db.exec("INSERT INTO beside VALUES (22, 'Beside')");
+    const dir = served("parts", []);
+    const index = path.join(dir, "talonsearch-data/parts");
+    const p = start("talonsearch", ["serve"], dir, db.url);
+    try {
+      await p.says("following changes");
+      for (const [change, left] of [
+        ["TRUNCATE PARTITION a", ["B", "C"]],
+        ["DROP PARTITION b", ["C"]],
+        ["EXCHANGE PARTITION c WITH TABLE beside", ["Beside"]],
+      ] as const) {
+        db.exec(`ALTER TABLE parts ${change}`);
+        await until(
+          () => `${change}, not ${titles(index).join()}: ${p.log()}`,
+          async () => titles(index).join() === left.join(),
+        );
+      }
+      // Several at once, with no change of a row between them.
+      db.exec("ALTER TABLE parts TRUNCATE PARTITION a; ALTER TABLE parts TRUNCATE PARTITION c");
+      await until(p.log, async () => titles(index).length === 0);
+      db.exec("INSERT INTO parts VALUES (2, 'After')");
+      await until(p.log, async () => titles(index).join() === "After");
+      expect(p.process.exitCode).toBeNull();
+    } finally {
+      await p.stop();
+    }
+  }, 60_000);
 });
