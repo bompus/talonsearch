@@ -528,6 +528,8 @@ impl CopyDir {
             if self.published < plan.state.log_len {
                 return Err(io::Error::other("the log is not as far as the new state"));
             }
+            // It has the new version of documents that the new state deletes.
+            self.log.as_ref().map_or(Ok(()), |log| log.file.sync_data())?;
             if let Some(log) = self.log.as_mut().filter(|l| l.received() > self.published) {
                 log.len = self.published;
                 log.undo()?;
