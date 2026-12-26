@@ -239,6 +239,42 @@ describe("backup and restore", () => {
     expect(run(dir, ["restore", "-old", "saved"]).err).toContain("unknown option -old");
   });
 
+  test("orders names with and without milliseconds by their time", () => {
+    const dir = project("backup-names", config);
+    const lists = path.join(dir, "saved/indexes/notes");
+    const names = ["2026-01-01T00-00-00Z", "2026-01-01T00-00-00.500Z", "2026-01-01T00-00-01Z"];
+    for (const [i, name] of names.entries()) {
+      fs.writeFileSync(path.join(dir, "a.jsonl"), rows(1, 3 + i, "word"));
+      expect(run(dir, ["import", "notes", "a.jsonl", "--replace"]).code).toBe(0);
+      const { at } = run(dir, ["backup", "saved", "notes"]).json.backups[0];
+      // As if it had been made at another time.
+      const list = JSON.parse(fs.readFileSync(path.join(lists, `${at}.json`), "utf8"));
+      list.backup.at = name;
+      list.sha256 = new Bun.CryptoHasher("sha256")
+        .update(JSON.stringify(list.backup))
+        .digest("hex");
+      fs.rmSync(path.join(lists, `${at}.json`));
+      fs.writeFileSync(path.join(lists, `${name}.json`), JSON.stringify(list));
+    }
+    const listed = () =>
+      run(dir, ["list-backups", "saved"]).json.backups.map((b: { at: string }) => b.at);
+    expect(listed()).toEqual(names);
+    for (const [at, documents] of [
+      ["2026-01-01T00-00-00.123Z", 2],
+      ["2026-01-01T00-00-00.500Z", 3],
+      ["2026-01-01T00-00-00Z", 3],
+      ["2026-01-01T00-00-01.000Z", 4],
+      ["2026-01-01", 4],
+    ] as const) {
+      const r = run(dir, ["restore", "notes", "saved", "--force", "--at", at]);
+      expect([at, r.code, r.json?.documents]).toEqual([at, 0, documents]);
+    }
+    fs.rmSync(path.join(lists, `${names[2]}.json`));
+    expect(run(dir, ["restore", "notes", "saved", "--force"]).json.documents).toBe(3);
+    expect(run(dir, ["backup", "saved", "notes", "--keep", "2"]).code).toBe(0);
+    expect(listed()).toEqual([names[1], expect.any(String)]);
+  }, 60_000);
+
   test("packs the files that shrink, and takes what any zstd has packed", () => {
     const dir = project("backup-packed", config);
     const lines = Array.from({ length: 120_000 }, (_, i) => {

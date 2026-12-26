@@ -269,7 +269,7 @@ impl Store {
                 times.push(at.to_owned());
             }
         }
-        times.sort_unstable();
+        times.sort_by_cached_key(|at| moment(at));
         Ok(times)
     }
 
@@ -566,6 +566,16 @@ fn is_time_name(s: &str) -> bool {
     matches!(s.len(), 20 | 24) && parse_time(s).is_some_and(|t| s == format!("{t}Z"))
 }
 
+/// What the names of lists are compared by, as some have no milliseconds: `2026-12-22T17-00-00.000`.
+fn moment(name: &str) -> String {
+    let at = name.trim_end_matches('Z');
+    if at.contains('.') {
+        at.to_owned()
+    } else {
+        format!("{at}.000")
+    }
+}
+
 /// What one `backup` did.
 pub(crate) struct Taken {
     pub(crate) backup: Backup,
@@ -590,10 +600,10 @@ pub(crate) fn take(
     let last = store.times(&idx.name)?.pop();
     let mut at = time_name(SystemTime::now());
     if let Some(last) = &last {
-        if *last > at {
+        if moment(last) > moment(&at) {
             return Err(fail(format!("the newest backup is from {last}, after {at}")));
         }
-        while *last == at {
+        while moment(last) == moment(&at) {
             std::thread::sleep(Duration::from_millis(1));
             at = time_name(SystemTime::now());
         }
@@ -715,7 +725,7 @@ pub(crate) fn restore(
             fail(format!("`--at` must look like 2026-12-22 or 2026-12-22T17:00, got {at:?}"))
         })?;
         // What is left out of `at` counts as the end of that day, hour or minute.
-        times.retain(|t| t[..wanted.len()] <= *wanted);
+        times.retain(|t| moment(t)[..wanted.len()] <= *wanted);
     }
     let Some(at) = times.pop() else {
         return Err(fail(format!("the first backup of `{}` is from {first}", idx.name)));
