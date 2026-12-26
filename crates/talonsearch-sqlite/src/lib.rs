@@ -920,6 +920,7 @@ unsafe extern "C" fn x_filter(
                 if let Some(doc) = vt.engine.get_doc(id) {
                     if filter.matches_doc(&doc) {
                         cur.hits.push(SearchHit {
+                            index: None,
                             id,
                             key: None,
                             score: 1.0,

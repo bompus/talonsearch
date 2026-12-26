@@ -1,0 +1,90 @@
+//! Several indexes that are searched as one.
+
+#[cfg(test)]
+mod tests;
+
+use crate::doc::{CompleteRequest, Completions, SearchRequest, SearchResponse, MAX_COMPLETIONS};
+use crate::mapping::DocMapper;
+use crate::query::{complete, execute_corrected, Part};
+use crate::schema::IndexSchema;
+use crate::{EngineSnapshot, TalonEngine};
+use std::sync::Arc;
+
+/// The most indexes in one search.
+pub const MAX_INDEXES: usize = 64;
+
+/// Indexes with the same settings that are searched together, each under a name.
+///
+/// A search finds what one index with all their documents finds. How rare a word is, which words a
+/// prefix, a part or a typo stands for, and how a word is corrected or completed is decided by all of
+/// them together. An ID that two of them have counts as two documents.
+#[derive(Debug)]
+pub struct SeveralIndexes<'a> {
+    names: Vec<&'a str>,
+    engines: Vec<&'a TalonEngine>,
+}
+
+impl<'a> SeveralIndexes<'a> {
+    /// Fails without an index, for one that is named twice, and for ones with different settings.
+    pub fn new(indexes: Vec<(&'a str, &'a TalonEngine)>) -> Result<Self, String> {
+        if indexes.is_empty() || indexes.len() > MAX_INDEXES {
+            return Err(format!(
+                "a search takes 1 to {MAX_INDEXES} indexes; this one names {}",
+                indexes.len()
+            ));
+        }
+        let (names, engines): (Vec<_>, Vec<_>) = indexes.into_iter().unzip();
+        for (i, name) in names.iter().enumerate() {
+            if names[..i].contains(name) {
+                return Err(format!("index '{name}' is named twice"));
+            }
+            if let Some(setting) = engines[0].schema().differs_in(engines[i].schema()) {
+                return Err(format!(
+                    "indexes '{}' and '{name}' cannot be searched together: their `{setting}` differs",
+                    names[0]
+                ));
+            }
+        }
+        Ok(Self { names, engines })
+    }
+
+    /// Reads searches and writes answers for all of them.
+    pub fn mapper(&self) -> &Arc<DocMapper> {
+        self.engines[0].mapper()
+    }
+
+    fn schema(&self) -> &IndexSchema {
+        self.engines[0].schema()
+    }
+
+    /// What each index has now.
+    fn now(&self) -> Vec<Arc<EngineSnapshot>> {
+        let now = |engine: &&TalonEngine| {
+            engine.maybe_refresh_reader();
+            engine.snap.load_full()
+        };
+        self.engines.iter().map(now).collect()
+    }
+
+    /// Like [`crate::EngineCore::search`]. Each hit names its index. Equal scores come in the order of a single
+    /// index, and what is still equal in the order of the indexes.
+    pub fn search(&self, req: &SearchRequest) -> SearchResponse {
+        let now = self.now();
+        let keys = self.mapper().has_string_ids();
+        execute_corrected(&self.parts(&now), self.schema(), req, keys, false)
+    }
+
+    /// Like [`crate::EngineCore::complete`].
+    pub fn complete(&self, req: &CompleteRequest) -> Completions {
+        let now = self.now();
+        let limit = req.limit.clamp(1, MAX_COMPLETIONS);
+        Completions {
+            completions: complete(&self.parts(&now), self.schema(), &req.q, &req.filter, limit),
+        }
+    }
+
+    fn parts<'b>(&'b self, now: &'b [Arc<EngineSnapshot>]) -> Vec<Part<'b>> {
+        let named = self.names.iter().zip(now);
+        named.map(|(name, s)| Part::new(Some(name), &s.segments, &s.tombstones, &s.l0)).collect()
+    }
+}

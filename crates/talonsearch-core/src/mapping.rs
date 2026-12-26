@@ -1053,6 +1053,9 @@ impl Serialize for MappedHits<'_> {
             fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
                 let Self(mapper, h) = self;
                 let mut m = s.serialize_map(None)?;
+                if let Some(index) = &h.index {
+                    m.serialize_entry("index", index)?;
+                }
                 match &h.key {
                     Some(k) => m.serialize_entry("id", k)?,
                     None => m.serialize_entry("id", &h.id)?,

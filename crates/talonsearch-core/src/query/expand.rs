@@ -1,4 +1,5 @@
 use super::cursor::ScoredMeta;
+use super::many::Weights;
 use super::CustomerRange;
 use super::PARALLEL_SEG_THRESHOLD;
 use crate::analyzer::{byte_edits_bounded, Analyzer};
@@ -342,6 +343,92 @@ pub(super) fn expand_everywhere(
         memory_stems: from_memory.iter().map(|&n| stems.texts[n].to_owned()).collect(),
         memory_idfs: from_memory.iter().map(|&number| idfs[number]).collect(),
         stems: all_stems,
+    }
+}
+
+/// The stems that each pattern stands for in one index.
+pub(super) fn stems_of(
+    segments: &[Arc<MmapSegment>],
+    l0: &L0Memtable,
+    patterns: &[Pattern<'_>],
+    field_mask: FieldMask,
+) -> Vec<Vec<String>> {
+    let many = segments.len() >= PARALLEL_SEG_THRESHOLD;
+    let of = |pattern: &Pattern<'_>| {
+        let (tids, in_memory) = pattern.matches(segments, l0, field_mask);
+        let words: usize = tids.iter().map(Vec::len).sum();
+        let texts = for_each_segment(segments, many && words > PARALLEL_WORDS, |i, seg| {
+            let mut cache = TermStringCache::default();
+            let text = |&tid: &u32| seg.dict.get_term_cached(tid, &mut cache).to_owned();
+            tids[i].iter().map(text).collect::<Vec<_>>()
+        });
+        let mut stems: Vec<String> = texts.into_iter().flatten().chain(in_memory).collect();
+        stems.sort_unstable();
+        stems.dedup();
+        stems
+    };
+    patterns.iter().map(of).collect()
+}
+
+/// As `expand_everywhere`, for stems and weights that were found over several indexes.
+pub(super) fn expand_weighed(
+    segments: &[Arc<MmapSegment>],
+    l0: &L0Memtable,
+    weights: &Weights,
+    field_mask: FieldMask,
+    keep_stems: bool,
+) -> Expanded {
+    let (texts, of_pattern) = (&weights.stems.all, &weights.stems.of_pattern);
+    let possible = !of_pattern.iter().any(Vec::is_empty);
+    let words = texts.len() * segments.len();
+    let many = segments.len() >= PARALLEL_SEG_THRESHOLD && words > PARALLEL_WORDS;
+    let segments = for_each_segment(segments, many, |_, seg| {
+        let here: Vec<Option<ScoredMeta>> = texts
+            .iter()
+            .zip(&weights.idfs)
+            .map(|(text, &idf)| {
+                let (tid, meta) = seg.dict.lookup_term(text).filter(|_| possible)?;
+                let counts = in_fields(seg, tid, field_mask);
+                counts.then(|| ScoredMeta::with_global_idf(tid, meta, idf))
+            })
+            .collect();
+        let of = |places: &Vec<usize>| places.iter().filter_map(|&i| here[i]).collect();
+        let lists: Vec<Vec<ScoredMeta>> = of_pattern.iter().map(of).collect();
+        if lists.iter().any(Vec::is_empty) {
+            Vec::new()
+        } else {
+            lists
+        }
+    });
+    let mut from_memory: Vec<usize> = Vec::new();
+    if possible && !l0.is_empty() {
+        from_memory.extend((0..texts.len()).filter(|&i| l0.term_df(&texts[i]) > 0));
+    }
+    let places = |of: &Vec<usize>| {
+        of.iter().filter_map(|i| from_memory.binary_search(i).ok()).collect::<Vec<_>>()
+    };
+    let mut stems = Vec::new();
+    if keep_stems && possible {
+        let mut patterns = vec![0u64; texts.len()];
+        for (pattern, places) in of_pattern.iter().take(64).enumerate() {
+            for &i in places {
+                patterns[i] |= 1 << pattern;
+            }
+        }
+        stems.extend(
+            texts
+                .iter()
+                .zip(&weights.idfs)
+                .zip(patterns)
+                .map(|((stem, &idf), patterns)| Searched { stem: stem.clone(), idf, patterns }),
+        );
+    }
+    Expanded {
+        segments,
+        in_memory: of_pattern.iter().map(places).collect(),
+        memory_stems: from_memory.iter().map(|&i| texts[i].clone()).collect(),
+        memory_idfs: from_memory.iter().map(|&i| weights.idfs[i]).collect(),
+        stems,
     }
 }
 

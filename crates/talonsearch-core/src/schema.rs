@@ -203,6 +203,35 @@ impl IndexSchema {
             && self.unknown_fields == other.unknown_fields
     }
 
+    /// The first setting that differs in `other`, of those that a search or its answer depends on.
+    pub fn differs_in(&self, other: &Self) -> Option<&'static str> {
+        // Without `..`, so that a new setting is decided on here.
+        let Self {
+            stemmer,
+            weight_title,
+            weight_code,
+            weight_body,
+            docstore_block_size: _,
+            synonyms,
+            fields,
+            stored,
+            id_type,
+            unknown_fields,
+        } = self;
+        let same = [
+            ("stemmer", *stemmer == other.stemmer),
+            ("weight_title", weight_title.to_bits() == other.weight_title.to_bits()),
+            ("weight_code", weight_code.to_bits() == other.weight_code.to_bits()),
+            ("weight_body", weight_body.to_bits() == other.weight_body.to_bits()),
+            ("synonyms", *synonyms == other.synonyms),
+            ("fields", *fields == other.fields),
+            ("stored", *stored == other.stored),
+            ("id_type", *id_type == other.id_type),
+            ("unknown_fields", *unknown_fields == other.unknown_fields),
+        ];
+        same.into_iter().find_map(|(name, same)| (!same).then_some(name))
+    }
+
     /// Rejects field maps the engine cannot apply.
     pub fn validate(&self) -> Result<(), String> {
         let f = &self.fields;

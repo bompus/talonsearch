@@ -258,10 +258,11 @@ pub(crate) fn prometheus(reg: &IndexRegistry) -> String {
     let name = "talonsearch_search_seconds";
     let _ = writeln!(
         out,
-        "# HELP {name} Time per search, by index and kind of query.\n# TYPE {name} histogram"
+        "# HELP {name} Time per search, by index and kind of query. Index * is for searches over several together.\n# TYPE {name} histogram"
     );
-    for (index, served) in &indexes {
-        for (kind, h) in KINDS.iter().zip(&served.times.0) {
+    let times = indexes.iter().map(|(name, served)| (name.as_str(), &served.times));
+    for (index, times) in times.chain([(crate::several::NAME, &reg.several)]) {
+        for (kind, h) in KINDS.iter().zip(&times.0) {
             let counts: Vec<u64> = h.buckets.iter().map(|b| b.load(Ordering::Relaxed)).collect();
             let total: u64 = counts.iter().sum();
             if total == 0 {

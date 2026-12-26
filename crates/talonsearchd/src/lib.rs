@@ -1,6 +1,7 @@
 //! HTTP/1.1 server for TalonSearch indexes, used by `talonsearchd` and `talonsearch serve`.
 
 mod metrics;
+mod several;
 
 use crate::metrics::{SearchTimes, SlowLog};
 use arc_swap::ArcSwap;
@@ -121,6 +122,8 @@ struct IndexRegistry {
     managed: Vec<ManagedIndex>,
     cors_origin: Option<String>,
     indexes: ArcSwap<FxHashMap<String, Arc<Served>>>,
+    /// Of searches over several indexes together.
+    several: SearchTimes,
     slow: SlowLog,
     refused: AtomicU64,
     mutate_lock: Mutex<()>,
@@ -178,6 +181,7 @@ impl IndexRegistry {
             managed,
             cors_origin,
             indexes: ArcSwap::from_pointee(map),
+            several: SearchTimes::default(),
             slow,
             refused: AtomicU64::new(0),
             mutate_lock: Mutex::new(()),
@@ -1035,10 +1039,9 @@ fn write_search_response_json(
         || !resp.corrected.is_empty()
         || resp.did_you_mean.is_some()
         || resp.no_hits.is_some()
-        || resp
-            .hits
-            .iter()
-            .any(|h| h.snippet.is_some() || h.doc.is_some() || h.explanation.is_some())
+        || resp.hits.iter().any(|h| {
+            h.index.is_some() || h.snippet.is_some() || h.doc.is_some() || h.explanation.is_some()
+        })
     {
         let _ = serde_json::to_writer(&mut *out, &resp);
         return;
@@ -2038,7 +2041,7 @@ fn dispatch_http(
         }
         let _ = write!(
             json_buf,
-            "{{\"ok\":true,\"service\":\"talonsearchd\",\"version\":\"{}\",\"git_sha\":\"{}\",\"routes\":[\"GET /health\",\"GET /metrics\",\"GET /slow\",\"GET /indexes\",\"POST|DELETE /indexes/:name\",\"GET /indexes/:name/stats\",\"GET|POST /indexes/:name/search\",\"POST /indexes/:name/msearch\",\"GET|POST /indexes/:name/complete\",\"POST|PUT|PATCH|DELETE /indexes/:name/documents\",\"POST /indexes/:name/documents/get\",\"GET|PATCH|DELETE /indexes/:name/documents/:id\",\"POST /indexes/:name/sync\",\"POST|DELETE /indexes/:name/sync/:id\",\"POST /indexes/:name/sync/:id/commit\",\"POST /indexes/:name/persist\",\"POST /indexes/:name/flush\",\"POST /indexes/:name/compact\"]}}",
+            "{{\"ok\":true,\"service\":\"talonsearchd\",\"version\":\"{}\",\"git_sha\":\"{}\",\"routes\":[\"GET /health\",\"GET /metrics\",\"GET /slow\",\"POST /search\",\"POST /complete\",\"GET /indexes\",\"POST|DELETE /indexes/:name\",\"GET /indexes/:name/stats\",\"GET|POST /indexes/:name/search\",\"POST /indexes/:name/msearch\",\"GET|POST /indexes/:name/complete\",\"POST|PUT|PATCH|DELETE /indexes/:name/documents\",\"POST /indexes/:name/documents/get\",\"GET|PATCH|DELETE /indexes/:name/documents/:id\",\"POST /indexes/:name/sync\",\"POST|DELETE /indexes/:name/sync/:id\",\"POST /indexes/:name/sync/:id/commit\",\"POST /indexes/:name/persist\",\"POST /indexes/:name/flush\",\"POST /indexes/:name/compact\"]}}",
             talonsearch_core::VERSION,
             talonsearch_core::GIT_SHA
         );
@@ -2076,6 +2079,9 @@ fn dispatch_http(
         }
         json_buf.extend_from_slice(metrics::prometheus(reg).as_bytes());
         return ("200 OK", Some(METRICS_TYPE));
+    }
+    if path == "/search" || path == "/complete" {
+        return several::dispatch(method, path, query_str, body, reg, json_buf);
     }
     if path == "/indexes" {
         if method != "GET" {

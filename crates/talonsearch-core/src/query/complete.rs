@@ -6,7 +6,7 @@
 
 use super::cursor::{PostingCursor, ScoredMeta};
 use super::filter::resolve_filter_cached;
-use super::PARALLEL_SEG_THRESHOLD;
+use super::{Part, PARALLEL_SEG_THRESHOLD};
 use crate::analyzer::{irregular_singulars, is_irregular_plural, lowercase, Analyzer};
 use crate::dict::{TermMeta, TermStringCache};
 use crate::doc::{DocInput, FilterSpec};
@@ -28,8 +28,8 @@ const PLACES: usize = 4;
 /// Bytes of a word that is completed. Work grows with the square of this, as a stem can end anywhere in it.
 const MAX_TYPED: usize = 64;
 
-/// Where a document is: the number of its segment, or `MEMORY`, and its number there.
-type Place = (usize, u32);
+/// Where a document is: the number of its index, that of its segment, or `MEMORY`, and its number there.
+type Place = (usize, usize, u32);
 const MEMORY: usize = usize::MAX;
 
 /// A stem, in about how many documents that count it is, and some of them.
@@ -84,7 +84,7 @@ fn count(seg: &MmapSegment, allowed: &RoaringBitmap, word: TermMeta) -> (f64, Ve
 
 /// The best words of a segment whose stem starts with one of `starts`, or is one of `short`.
 fn in_segment(
-    number: usize,
+    at: (usize, usize),
     seg: &MmapSegment,
     allowed: &RoaringBitmap,
     starts: &[String],
@@ -118,7 +118,7 @@ fn in_segment(
     }
     let mut cache = TermStringCache::default();
     let found = best.into_iter().map(|(n, tid, places)| {
-        let places = places.into_iter().map(|doc| (number, doc)).collect();
+        let places = places.into_iter().map(|doc| (at.0, at.1, doc)).collect();
         (seg.dict.get_term_cached(tid, &mut cache).to_owned(), n, places)
     });
     found.collect()
@@ -126,6 +126,7 @@ fn in_segment(
 
 /// The same of the documents in memory, all of them.
 fn in_memory(
+    index: usize,
     l0: &L0Memtable,
     filter: &FilterSpec,
     starts: &[String],
@@ -142,7 +143,7 @@ fn in_memory(
             let allowed = |&d: &u32| part.allows(d, filter);
             let docs = docs.iter().map(|&p| p.local_idx()).filter(allowed);
             let slots = docs.clone().map(|d| part.base + d);
-            let places: Vec<Place> = slots.take(PLACES).map(|slot| (MEMORY, slot)).collect();
+            let places: Vec<Place> = slots.take(PLACES).map(|slot| (index, MEMORY, slot)).collect();
             if !places.is_empty() {
                 found.push((stem.clone(), docs.count() as f64, places));
             }
@@ -167,9 +168,7 @@ fn read_forms(doc: &DocInput, typed: &str, analyzer: Analyzer, forms: &mut Forms
 
 /// `q` with its last word completed, up to `limit` times.
 pub(crate) fn complete(
-    segments: &[Arc<MmapSegment>],
-    tombstones: &[SegmentTombstones],
-    l0: &L0Memtable,
+    parts: &[Part<'_>],
     schema: &IndexSchema,
     q: &str,
     filter: &FilterSpec,
@@ -212,19 +211,27 @@ pub(crate) fn complete(
     short.sort_unstable();
     short.dedup();
 
-    let one = |(i, (seg, deleted)): (usize, (&Arc<MmapSegment>, &SegmentTombstones))| {
-        in_segment(i, seg, &allowed(seg, filter, deleted), &starts, &short, limit * 2)
+    let segments: Vec<_> = parts
+        .iter()
+        .enumerate()
+        .flat_map(|(p, part)| {
+            let segments = part.segments.iter().zip(part.tombstones).enumerate();
+            segments.map(move |(s, (seg, deleted))| ((p, s), seg, deleted))
+        })
+        .collect();
+    let one = |&(at, seg, deleted): &((usize, usize), &Arc<MmapSegment>, &SegmentTombstones)| {
+        in_segment(at, seg, &allowed(seg, filter, deleted), &starts, &short, limit * 2)
     };
     let lists: Vec<Vec<Found>> = if segments.len() >= PARALLEL_SEG_THRESHOLD {
-        segments.par_iter().zip(tombstones).enumerate().map(one).collect()
+        segments.par_iter().map(one).collect()
     } else {
-        segments.iter().zip(tombstones).enumerate().map(one).collect()
+        segments.iter().map(one).collect()
     };
     // Each place with its number in its list, so that every segment and memory have their turn.
     let mut all: FxHashMap<String, (f64, Vec<(usize, Place)>)> = FxHashMap::default();
-    for (stem, n, places) in
-        lists.into_iter().flatten().chain(in_memory(l0, filter, &starts, &short))
-    {
+    let live = parts.iter().enumerate();
+    let live = live.flat_map(|(p, part)| in_memory(p, part.l0, filter, &starts, &short));
+    for (stem, n, places) in lists.into_iter().flatten().chain(live) {
         let known = all.entry(stem).or_default();
         known.0 += n;
         known.1.extend(places.into_iter().enumerate());
@@ -235,13 +242,13 @@ pub(crate) fn complete(
     let (mut forms, mut out) = (Forms::default(), Vec::new());
     for (stem, (_, places)) in &mut all {
         places.sort_by_key(|(nth, _)| *nth);
-        for &(_, (segment, doc)) in places.iter().take(PLACES) {
+        for &(_, (index, segment, doc)) in places.iter().take(PLACES) {
             if forms.contains_key(stem) {
                 break;
             }
-            let doc = match segments.get(segment) {
+            let doc = match parts[index].segments.get(segment) {
                 Some(segment) => segment.get_doc_by_internal_id(doc),
-                None => l0.doc_at(doc),
+                None => parts[index].l0.doc_at(doc),
             };
             if let Some(doc) = doc {
                 read_forms(&doc, &typed, analyzer, &mut forms);

@@ -700,6 +700,9 @@ pub struct ScoreExplain {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SearchHit {
+    /// The name of its index, when several were searched. IDs can be the same in two of them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub index: Option<String>,
     pub id: u64,
     /// Caller's string ID on `id_type: "string"` indexes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -779,10 +782,12 @@ pub struct Correction {
 pub struct SearchProfile {
     pub total_ms: f64,
     /// Looking up and correcting the words, and finding those that a prefix, substring or typo stands for. With
-    /// one segment and nothing in memory, the segment's own time includes this.
+    /// one segment and nothing in memory, the segment's own time includes this. Over several indexes,
+    /// also counting the words in all of them.
     pub prepare_ms: f64,
     pub segments_ms: f64,
-    /// Searching the documents that are still in memory.
+    /// Searching the documents that are still in memory. 0 over several indexes, where `segments_ms`
+    /// includes it.
     pub memory_ms: f64,
     /// Ordering the matches and fetching documents and snippets for the page.
     pub finish_ms: f64,

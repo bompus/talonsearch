@@ -1,25 +1,21 @@
 //! Says how a plain search would be spelled right, and leaves its results as they are.
 
 use super::correct::corrections;
+use super::Part;
 use crate::analyzer::lowercase;
 use crate::doc::{FieldMask, QueryKind, SearchRequest};
 use crate::mapping::DocMapper;
-use crate::memtable::L0Memtable;
 use crate::parser::parse_noting_words;
 use crate::schema::IndexSchema;
-use crate::segment::{MmapSegment, SegmentTombstones};
 use std::borrow::Cow;
-use std::sync::Arc;
 
 /// The text of `req` with its misspelled words replaced, if there are any.
 pub(super) fn did_you_mean(
-    segments: &[Arc<MmapSegment>],
-    tombstones: &[SegmentTombstones],
-    l0: &L0Memtable,
+    parts: &[Part<'_>],
     schema: &IndexSchema,
     req: &SearchRequest,
 ) -> Option<String> {
-    let corrected = corrections(segments, tombstones, l0, schema, req);
+    let corrected = corrections(parts, schema, req);
     if corrected.is_empty() {
         return None;
     }

@@ -1,0 +1,471 @@
+//! Several indexes must answer as one with the same documents. In this build, what the steps of such a
+//! search pass on goes through JSON, as it would between servers.
+
+use super::{SeveralIndexes, MAX_INDEXES};
+use crate::analyzer::Analyzer;
+use crate::doc::{
+    CompleteRequest, Completions, DocInput, FieldMask, FieldWeights, FilterSpec, QueryKind,
+    SearchRequest, SearchResponse, SortBy, MAX_COMPLETIONS,
+};
+use crate::memtable::L0Memtable;
+use crate::query::{execute_corrected, Part};
+use crate::{IdType, IndexSchema, StemmerMode, TalonEngine};
+use serde_json::{json, Value};
+use std::path::PathBuf;
+
+/// Some share a stem, and some of these do not start with it.
+const WORDS: [&str; 26] = [
+    "leave",
+    "leaving",
+    "leaves",
+    "nurse",
+    "nurses",
+    "nursing",
+    "running",
+    "runs",
+    "policy",
+    "policies",
+    "happier",
+    "happiness",
+    "connect",
+    "connected",
+    "connection",
+    "skies",
+    "dying",
+    "queen",
+    "caring",
+    "cares",
+    "zürich",
+    "schedule",
+    "scheduled",
+    "queuing",
+    "overtime",
+    "manual",
+];
+const NAMES: [&str; 6] = ["a", "b", "c", "d", "e", "f"];
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(name: &str) -> Self {
+        let p = std::env::temp_dir().join(format!("talon_several_{name}_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&p);
+        Self(p)
+    }
+
+    fn create(&self, name: &str, schema: &IndexSchema) -> TalonEngine {
+        TalonEngine::create_empty(&self.0.join(name), schema.clone()).unwrap()
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+struct Rng(u64);
+
+impl Rng {
+    fn below(&mut self, n: usize) -> usize {
+        self.0 = self.0.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963);
+        (self.0 >> 33) as usize % n
+    }
+
+    fn one_in(&mut self, n: usize) -> bool {
+        self.below(n) == 0
+    }
+
+    fn word(&mut self) -> String {
+        WORDS[self.below(WORDS.len())].to_owned()
+    }
+
+    /// A part of a word, which it starts with if asked for.
+    fn piece(&mut self, start: bool) -> String {
+        let word: Vec<char> = self.word().chars().collect();
+        let len = 2 + self.below(word.len() - 2);
+        let from = if start { 0 } else { self.below(word.len() - len + 1) };
+        word[from..from + len].iter().collect()
+    }
+
+    fn typo(&mut self) -> String {
+        let mut word: Vec<char> = self.word().chars().collect();
+        let at = 1 + self.below(word.len() - 1);
+        match self.below(3) {
+            0 => word[at] = 'x',
+            1 => word.insert(at, 'x'),
+            _ => drop(word.remove(at)),
+        }
+        word.into_iter().collect()
+    }
+
+    /// With `even`, every title has 6 words, every code 3 and every body 40, which an empty index
+    /// assumes. How long fields are on average is counted for each segment, so only then does a score
+    /// not depend on which documents share one.
+    fn doc(&mut self, id: u64, even: bool) -> DocInput {
+        let mut text = |words: usize, known: usize| {
+            let words = if even { words } else { 1 + self.below(words * 2) };
+            let one = |_| match self.below(known) {
+                0 => self.word(),
+                _ => format!("w{:x}k", self.below(300) * 40_503 % 65_536),
+            };
+            (0..words).map(one).collect::<Vec<_>>().join(" ")
+        };
+        let (title, code, body) = (text(6, 5), text(3, 6), text(40, 9));
+        DocInput {
+            id,
+            tenant_id: self.below(3) as u32,
+            category: ["memo", "form"][self.below(2)].to_owned(),
+            status: ["active", "draft", ""][self.below(3)].to_owned(),
+            year: 2020 + self.below(4) as u32,
+            title,
+            code,
+            body,
+            ..DocInput::default()
+        }
+    }
+
+    fn query(&mut self) -> QueryKind {
+        use FieldMask::{All, Body, Code, Title, TitleAndCode};
+        let field_mask = [All, All, All, TitleAndCode, Title, Code, Body][self.below(7)];
+        let highlight_body = self.one_in(4);
+        match self.below(12) {
+            0..=3 => {
+                let mut word = |_| if self.one_in(5) { self.typo() } else { self.word() };
+                let terms = (0..4).map(&mut word).collect::<Vec<_>>();
+                let terms = terms[..=self.below(4)].to_vec();
+                let require_all = self.one_in(3);
+                QueryKind::Terms { terms, require_all, field_mask, highlight_body }
+            }
+            4 | 5 => QueryKind::Phrase {
+                terms: (0..=self.below(2)).map(|_| self.word()).collect(),
+                slop: self.below(4) as u32 * 3,
+                field_mask,
+                highlight_body,
+            },
+            6 | 7 => {
+                let prefix = if self.one_in(5) { "w".to_owned() } else { self.piece(true) };
+                QueryKind::Prefix { prefix, field_mask, highlight_body }
+            }
+            8 => QueryKind::Infix { needle: self.piece(false), field_mask, highlight_body },
+            9 => QueryKind::InfixTerms {
+                needles: (0..2 + self.below(2)).map(|_| self.piece(false)).collect(),
+                require_all: !self.one_in(3),
+                field_mask,
+                highlight_body,
+            },
+            10 => {
+                let max_dist = 1 + self.below(2) as u8;
+                QueryKind::Fuzzy { term: self.typo(), max_dist, field_mask, highlight_body }
+            }
+            _ => QueryKind::MatchAll,
+        }
+    }
+
+    fn filter(&mut self) -> FilterSpec {
+        let none = FilterSpec::default;
+        match self.below(9) {
+            0 => FilterSpec { tenant_id: Some(1), ..none() },
+            1 => FilterSpec { tenant_id: Some(2), year_min: Some(2021), ..none() },
+            2 => FilterSpec { tenant_ids: Some(vec![0, 2]), ..none() },
+            3 => FilterSpec { status: Some("active".into()), year_max: Some(2022), ..none() },
+            4 => FilterSpec { exclude_categories: Some(vec!["memo".into()]), ..none() },
+            // A customer that nobody has.
+            5 if self.one_in(4) => FilterSpec { tenant_id: Some(9), ..none() },
+            _ => none(),
+        }
+    }
+
+    fn request(&mut self) -> SearchRequest {
+        let sorts =
+            [SortBy::YearDesc, SortBy::YearAsc, SortBy::IdAsc, SortBy::IdDesc, SortBy::Relevance];
+        let weights = FieldWeights { title: 3.0, code: 0.0, body: 0.5 };
+        let spelling = self.below(6);
+        SearchRequest {
+            query: self.query(),
+            filter: self.filter(),
+            exclude_terms: if self.one_in(6) { vec![self.word()] } else { Vec::new() },
+            field_weights: self.one_in(5).then_some(weights),
+            sort_by: sorts[self.below(12).min(4)],
+            limit: [1, 3, 10, 1000][self.below(4)],
+            offset: [0, 0, 1, 7, 40][self.below(5)],
+            need_exact_total: self.one_in(2),
+            need_facets: self.one_in(5),
+            enable_proximity_boost: !self.one_in(4),
+            include_docs: self.one_in(6),
+            explain: self.one_in(6),
+            correct_typos: spelling == 0,
+            suggest_spelling: spelling == 1,
+            ..SearchRequest::default()
+        }
+    }
+}
+
+/// All that a search says, without the names of the indexes. Without `need_exact_total`, how many
+/// documents were counted depends on how they are spread, also in one index.
+fn answer(req: &SearchRequest, mut found: SearchResponse) -> Value {
+    if !req.need_exact_total && !req.need_facets {
+        found.total_hits = 0;
+    }
+    for hit in &mut found.hits {
+        hit.index = None;
+    }
+    let bits: Vec<u32> = found.hits.iter().map(|h| h.score.to_bits()).collect();
+    json!([found, bits])
+}
+
+/// One index and several with the same documents in the same state.
+struct Same {
+    one: TalonEngine,
+    several: Vec<TalonEngine>,
+}
+
+impl Same {
+    fn place(&self, id: u64) -> usize {
+        // Some indexes get few documents.
+        (id as usize * 7 % 11) * 5 % self.several.len()
+    }
+
+    fn all(&self) -> SeveralIndexes<'_> {
+        SeveralIndexes::new(NAMES.into_iter().zip(&self.several).collect()).unwrap()
+    }
+
+    fn write(&self, docs: &[DocInput], save: bool) {
+        let write = |engine: &TalonEngine, docs: Vec<DocInput>| {
+            if save {
+                engine.ingest_segment_from_docs(&docs, 1).unwrap();
+            } else {
+                engine.upsert_batch_live(docs).unwrap();
+            }
+        };
+        write(&self.one, docs.to_vec());
+        for (i, engine) in self.several.iter().enumerate() {
+            let theirs: Vec<_> = docs.iter().filter(|d| self.place(d.id) == i).cloned().collect();
+            if !theirs.is_empty() {
+                write(engine, theirs);
+            }
+        }
+    }
+
+    fn delete(&self, id: u64) {
+        self.one.delete_live(id).unwrap();
+        self.several[self.place(id)].delete_live(id).unwrap();
+    }
+
+    fn compact(&self) {
+        for engine in self.several.iter().chain([&self.one]) {
+            engine.compact(1).unwrap();
+        }
+    }
+
+    /// Runs random searches in both. Returns how many found something, and how many words were
+    /// corrected.
+    fn compare(&self, rng: &mut Rng, searches: usize, state: &str) -> (usize, usize) {
+        let all = self.all();
+        let (mut found, mut corrected, mut completed, mut missed) = (0, 0, 0, 0);
+        for _ in 0..searches {
+            let req = rng.request();
+            let context = || format!("{state}: {}", serde_json::to_string(&req).unwrap());
+            let got = all.search(&req);
+            for hit in &got.hits {
+                assert_eq!(hit.index.as_deref(), Some(NAMES[self.place(hit.id)]), "{}", context());
+                let doc = self.one.get_doc(hit.id).unwrap();
+                assert!(req.filter.matches_doc(&doc), "{}", context());
+            }
+            found += usize::from(!got.hits.is_empty());
+            corrected += got.corrected.len() + usize::from(got.did_you_mean.is_some());
+            let want = answer(&req, self.one.search(&req));
+            assert_eq!(answer(&req, got), want, "{}", context());
+
+            let filter = rng.filter();
+            let limit = MAX_COMPLETIONS;
+            let typed = CompleteRequest { filter, limit, ..CompleteRequest::new(&rng.piece(true)) };
+            let stems = |c: Completions| -> Vec<String> {
+                assert!(c.completions.iter().all(|w| w.starts_with(&typed.q)));
+                let analyzer = Analyzer::new(self.one.schema().stemmer);
+                c.completions.iter().map(|w| analyzer.stem_owned(w)).collect()
+            };
+            // Which form of a word is shown, and at times whether, depends on the few documents that
+            // are read for it, also in one index.
+            let (mut got, mut want) =
+                (stems(all.complete(&typed)), stems(self.one.complete(&typed)));
+            let missing = |a: &[String], b: &[String]| a.iter().filter(|w| !b.contains(w)).count();
+            missed += missing(&got, &want) + missing(&want, &got);
+            completed += got.len();
+            let both: Vec<String> = got.iter().filter(|w| want.contains(w)).cloned().collect();
+            got.retain(|w| both.contains(w));
+            want.retain(|w| both.contains(w));
+            assert_eq!(got, want, "{state}: {typed:?}");
+        }
+        assert!(missed * 10 <= completed, "{state}: {missed} of {completed} completions");
+        (found, corrected)
+    }
+}
+
+/// Compares one index with one to six in the states that writes leave them in. Returns how many
+/// searches ran, how many found something, and how many words were corrected.
+fn check(seed: u64) -> [usize; 3] {
+    let mut rng = Rng(seed);
+    let dir = TempDir::new(&format!("same_{seed}"));
+    let synonyms = [["leave", "overtime"], ["nurse", "queen"]].map(|g| g.map(Into::into).to_vec());
+    let schema = IndexSchema {
+        synonyms: if seed % 3 == 0 { synonyms.to_vec() } else { Vec::new() },
+        stemmer: if seed % 5 == 4 { StemmerMode::None } else { StemmerMode::English },
+        ..IndexSchema::default()
+    };
+    let count = 1 + seed as usize % NAMES.len();
+    let same = Same {
+        one: dir.create("one", &schema),
+        several: NAMES[..count].iter().map(|n| dir.create(n, &schema)).collect(),
+    };
+    let mut sums = [0; 3];
+    let mut compare = |rng: &mut Rng, searches: usize, state: &str| {
+        let state = format!("seed {seed}, {count} indexes, {state}");
+        let (found, corrected) = same.compare(rng, searches, &state);
+        sums.iter_mut().zip([searches, found, corrected]).for_each(|(sum, n)| *sum += n);
+    };
+    let docs: Vec<_> = (1..=60 + seed * 6).map(|id| rng.doc(id, true)).collect();
+    let (saved, live) = docs.split_at(docs.len() * 3 / 4);
+    compare(&mut rng, 5, "empty");
+    same.write(live, false);
+    compare(&mut rng, 40, "in memory");
+    let (first, second) = saved.split_at(saved.len() / 2);
+    same.write(first, true);
+    same.write(second, true);
+    compare(&mut rng, 40, "in segments");
+    same.write(&[rng.doc(5000, true)], false);
+    for _ in 0..docs.len() / 5 {
+        let id = 1 + rng.below(docs.len()) as u64;
+        if rng.one_in(2) {
+            same.delete(id);
+        } else {
+            same.write(&[rng.doc(id, true)], false);
+        }
+    }
+    compare(&mut rng, 40, "changed");
+    same.compact();
+    compare(&mut rng, 40, "merged");
+    sums
+}
+
+#[test]
+fn several_indexes_answer_as_one_does() {
+    let threads: Vec<_> = (0..6)
+        .map(|t| std::thread::spawn(move || (0..4).map(|n| check(t + 6 * n)).collect::<Vec<_>>()))
+        .collect();
+    let sums: Vec<_> = threads.into_iter().flat_map(|t| t.join().unwrap()).collect();
+    let [searches, found, corrected] = [0, 1, 2].map(|i| sums.iter().map(|s| s[i]).sum::<usize>());
+    assert!(found * 2 > searches, "only {found} of {searches} searches find anything");
+    assert!(corrected > 50, "only {corrected} of {searches} searches had a word corrected");
+}
+
+/// With texts of any length, a score depends on which documents share a segment. So this compares with
+/// one index that has the very same segments.
+#[test]
+fn several_indexes_answer_as_one_with_their_segments() {
+    let mut found = 0;
+    for seed in 100..112 {
+        let mut rng = Rng(seed);
+        let dir = TempDir::new(&format!("segments_{seed}"));
+        let schema = IndexSchema::default();
+        let several: Vec<_> = NAMES[..4].iter().map(|n| dir.create(n, &schema)).collect();
+        for (i, engine) in several.iter().enumerate() {
+            let first = 1000 * i as u64;
+            for part in 0..=i as u64 % 3 {
+                let ids = first + 100 * part..first + 100 * part + 40;
+                let docs: Vec<_> = ids.map(|id| rng.doc(id, false)).collect();
+                engine.ingest_segment_from_docs(&docs, 1).unwrap();
+            }
+        }
+        // Only the last has some in memory, as documents there cannot be put together afterwards.
+        let live = (3010..3060).map(|id| rng.doc(id, false)).collect();
+        several[3].upsert_batch_live(live).unwrap();
+
+        let all = SeveralIndexes::new(NAMES.into_iter().zip(&several).collect()).unwrap();
+        let now = all.now();
+        let segments: Vec<_> = now.iter().flat_map(|s| &s.segments).cloned().collect();
+        let tombstones: Vec<_> = now.iter().flat_map(|s| &s.tombstones).cloned().collect();
+        let l0: &L0Memtable = &now[3].l0;
+        let one = [Part::new(None, &segments, &tombstones, l0)];
+        for _ in 0..150 {
+            let req = rng.request();
+            let got = all.search(&req);
+            found += usize::from(!got.hits.is_empty());
+            let want = execute_corrected(&one, &schema, &req, false, false);
+            let context = || format!("seed {seed}: {}", serde_json::to_string(&req).unwrap());
+            assert_eq!(answer(&req, got), answer(&req, want), "{}", context());
+        }
+    }
+    assert!(found > 900, "only {found} of 1800 searches find anything");
+}
+
+#[test]
+fn an_id_in_two_indexes_is_two_documents() {
+    let dir = TempDir::new("ids");
+    let schema: IndexSchema = serde_json::from_value(json!({ "id_type": "string" })).unwrap();
+    assert_eq!(schema.id_type, IdType::String);
+    let [a, b] = ["a", "b"].map(|n| dir.create(n, &schema));
+    for (engine, title) in [(&a, "red mug"), (&b, "blue mug")] {
+        let docs = json!([{ "id": "x-1", "title": title }]).to_string();
+        engine.upsert_batch_live(engine.mapper().parse_docs(docs.as_bytes()).unwrap()).unwrap();
+    }
+    for flushed in [false, true] {
+        if flushed {
+            a.flush_l0(1).unwrap();
+            b.flush_l0(1).unwrap();
+        }
+        for (names, first) in [([("a", &a), ("b", &b)], "red"), ([("b", &b), ("a", &a)], "blue")] {
+            let all = SeveralIndexes::new(names.to_vec()).unwrap();
+            let req = SearchRequest {
+                include_docs: true,
+                need_exact_total: true,
+                profile: true,
+                ..crate::parser::parse_query("mug", 10)
+            };
+            let found = all.search(&req);
+            assert_eq!(found.total_hits, 2);
+            let profile = found.profile.unwrap();
+            assert_eq!(profile.memory_docs, if flushed { 0 } else { 2 });
+            assert_eq!(found.hits[0].score.to_bits(), found.hits[1].score.to_bits());
+            for (hit, (name, engine)) in found.hits.iter().zip(names) {
+                assert_eq!((hit.index.as_deref(), hit.key.as_deref()), (Some(name), Some("x-1")));
+                assert_eq!(hit.doc, engine.get_doc(hit.id));
+            }
+            assert!(found.hits[0].doc.as_ref().unwrap().title.starts_with(first));
+        }
+    }
+}
+
+fn refused(indexes: Vec<(&str, &TalonEngine)>) -> String {
+    SeveralIndexes::new(indexes).unwrap_err()
+}
+
+#[test]
+fn refuses_indexes_that_cannot_be_searched_together() {
+    let (dir, plain) = (TempDir::new("refused"), IndexSchema::default());
+    let a = dir.create("a", &plain);
+    let dir = TempDir::new("refused");
+    assert!(refused(Vec::new()).contains("names 0"));
+    assert!(refused(vec![("a", &a); MAX_INDEXES + 1]).contains("1 to 64 indexes"));
+    assert_eq!(refused(vec![("a", &a), ("a", &a)]), "index 'a' is named twice");
+    for (setting, value) in [
+        ("stemmer", json!("german")),
+        ("weight_title", json!(4.0)),
+        ("weight_code", json!(4.0)),
+        ("weight_body", json!(4.0)),
+        ("synonyms", json!([["leave", "holiday"]])),
+        ("fields", json!({ "tenant_id": "clinic" })),
+        ("stored", json!(["price"])),
+        ("id_type", json!("string")),
+        ("unknown_fields", json!("store")),
+    ] {
+        let schema = serde_json::from_value(json!({ setting: value })).unwrap();
+        let b = dir.create(setting, &schema);
+        assert_eq!(
+            refused(vec![("a", &a), ("b", &b)]),
+            format!("indexes 'a' and 'b' cannot be searched together: their `{setting}` differs")
+        );
+    }
+    let blocks = dir.create("blocks", &IndexSchema { docstore_block_size: 16, ..plain });
+    assert!(SeveralIndexes::new(vec![("a", &a), ("blocks", &blocks)]).is_ok());
+}

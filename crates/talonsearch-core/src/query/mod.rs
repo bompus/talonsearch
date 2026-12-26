@@ -3,6 +3,7 @@ mod correct;
 mod cursor;
 mod expand;
 mod filter;
+mod many;
 mod no_hits;
 mod pages;
 mod phrase;
@@ -19,10 +20,11 @@ pub(crate) use scorers::{ScoreWindow, WINDOW, WINDOW_LAST};
 use self::cursor::{
     just_below, Cutoff, InternalHit, PostingCursor, ScoredDoc, ScoredMeta, SharedBest,
 };
-use self::expand::{expand_everywhere, Expanded, Pattern, Searched};
+use self::expand::{expand_everywhere, expand_weighed, Expanded, Pattern, Searched};
 use self::filter::{
     build_excluded_bitmap, compute_facets, merge_into_opt_facets, resolve_filter_cached,
 };
+use self::many::Weights;
 use self::phrase::search_l1_phrase_scored;
 use self::profile::Recorder;
 use self::scorers::{
@@ -349,6 +351,66 @@ fn customer_idfs(
     dfs.iter().map(|&df| idf(all, df.max(1))).collect()
 }
 
+/// What one index has at one moment.
+#[derive(Clone, Copy)]
+pub(crate) struct Part<'a> {
+    /// Told with each hit when several indexes are searched.
+    pub(crate) name: Option<&'a str>,
+    pub(crate) segments: &'a [Arc<MmapSegment>],
+    pub(crate) tombstones: &'a [SegmentTombstones],
+    pub(crate) l0: &'a L0Memtable,
+    /// The documents in memory that a search leaves out, in place of those with its excluded words.
+    pub(crate) l0_excluded: Option<&'a FxHashSet<u32>>,
+}
+
+impl<'a> Part<'a> {
+    pub(crate) const fn new(
+        name: Option<&'a str>,
+        segments: &'a [Arc<MmapSegment>],
+        tombstones: &'a [SegmentTombstones],
+        l0: &'a L0Memtable,
+    ) -> Self {
+        Self { name, segments, tombstones, l0, l0_excluded: None }
+    }
+
+    /// Memory that is empty now stays empty for this search, also when something is written meanwhile.
+    fn at_this_moment(self) -> Self {
+        Self { l0: if self.l0.is_empty() { &NOTHING_IN_MEMORY } else { self.l0 }, ..self }
+    }
+
+    fn live_docs(&self) -> u32 {
+        let live = |(s, ts): (&Arc<MmapSegment>, &SegmentTombstones)| {
+            s.meta.doc_count.saturating_sub(ts.len() as u32)
+        };
+        let saved = self.segments.iter().zip(self.tombstones).map(live).sum::<u32>();
+        saved.saturating_add(self.l0.len() as u32)
+    }
+
+    /// Where a hit goes among those with equal scores.
+    fn canonical_key(&self, h: &InternalHit) -> CanonicalKey {
+        let key = if h.seg_idx == usize::MAX {
+            self.l0.canonical_key_at(h.internal_doc)
+        } else {
+            self.segments[h.seg_idx].canonical_key(h.internal_doc)
+        };
+        key.unwrap_or((u32::MAX, u64::MAX, u32::MAX, h.ext_id))
+    }
+}
+
+/// Searches one index, or several as if they were one.
+fn search_parts(
+    parts: &[Part<'_>],
+    schema: &IndexSchema,
+    req: &SearchRequest,
+    keys: bool,
+    unclamped: bool,
+) -> SearchResponse {
+    match parts {
+        [part] => execute_search_multi_inner(*part, schema, req, keys, unclamped),
+        _ => many::search(parts, schema, req, keys, unclamped),
+    }
+}
+
 pub fn execute_search_multi(
     segments: &[Arc<MmapSegment>],
     tombstones: &[SegmentTombstones],
@@ -357,23 +419,19 @@ pub fn execute_search_multi(
     req: &SearchRequest,
     keys: bool,
 ) -> SearchResponse {
-    execute_corrected(segments, tombstones, l0, schema, req, keys, false)
+    execute_corrected(&[Part::new(None, segments, tombstones, l0)], schema, req, keys, false)
 }
 
 /// Runs a search, with its misspelled words corrected or a better spelling suggested when it asks
 /// for that.
-fn execute_corrected(
-    segments: &[Arc<MmapSegment>],
-    tombstones: &[SegmentTombstones],
-    l0: &L0Memtable,
+pub(crate) fn execute_corrected(
+    parts: &[Part<'_>],
     schema: &IndexSchema,
     req: &SearchRequest,
     keys: bool,
     unclamped: bool,
 ) -> SearchResponse {
-    let search = |req: &SearchRequest| {
-        execute_search_multi_inner(segments, tombstones, l0, None, schema, req, keys, unclamped)
-    };
+    let search = |req: &SearchRequest| search_parts(parts, schema, req, keys, unclamped);
     let explained = |req: &SearchRequest, found: SearchResponse| {
         let nothing = req.explain && found.total_hits == 0;
         let count = |r| search(&r).total_hits;
@@ -387,7 +445,7 @@ fn execute_corrected(
     let mut req = Cow::Borrowed(req);
     let (mut corrected, mut did_you_mean) = (Vec::new(), None);
     if req.correct_typos {
-        corrected = correct::corrections(segments, tombstones, l0, schema, &req);
+        corrected = correct::corrections(parts, schema, &req);
         if let QueryKind::Terms { terms, .. } = &mut req.to_mut().query {
             for term in terms {
                 if let Some(c) = corrected.iter().find(|c| c.word == lowercase(term)) {
@@ -396,7 +454,7 @@ fn execute_corrected(
             }
         }
     } else {
-        did_you_mean = suggest::did_you_mean(segments, tombstones, l0, schema, &req);
+        did_you_mean = suggest::did_you_mean(parts, schema, &req);
     }
     let correcting = started.elapsed().as_secs_f64() * 1e3;
     let mut found = explained(&req, search(&req));
@@ -417,26 +475,20 @@ pub fn execute_search_multi_unclamped(
     req: &SearchRequest,
     keys: bool,
 ) -> SearchResponse {
-    execute_corrected(segments, tombstones, l0, schema, req, keys, true)
+    execute_corrected(&[Part::new(None, segments, tombstones, l0)], schema, req, keys, true)
 }
 
 static NOTHING_IN_MEMORY: LazyLock<L0Memtable> = LazyLock::new(|| L0Memtable::empty([1.0; 3]));
 
-/// `l0_excluded` names the documents in memory that the search leaves out, in place of those with
-/// the excluded words of `req`.
-#[expect(clippy::too_many_arguments, reason = "the index, the request and how to answer it")]
 fn execute_search_multi_inner(
-    segments: &[Arc<MmapSegment>],
-    tombstones: &[SegmentTombstones],
-    l0: &L0Memtable,
-    l0_excluded: Option<&FxHashSet<u32>>,
+    part: Part<'_>,
     schema: &IndexSchema,
     req: &SearchRequest,
     keys: bool,
     unclamped: bool,
 ) -> SearchResponse {
-    // Memory that is empty now stays empty for this search, also when something is written meanwhile.
-    let l0 = if l0.is_empty() { &*NOTHING_IN_MEMORY } else { l0 };
+    let part = part.at_this_moment();
+    let Part { segments, tombstones, l0, .. } = part;
     let recorder = req.profile.then(Recorder::new);
     if segments.is_empty() {
         let profile = recorder.map(|r| Box::new(r.finish(l0.len())));
@@ -450,6 +502,7 @@ fn execute_search_multi_inner(
     // Zero-allocation fast path for the hottest query shape: 1 segment, empty L0, 1 term, no
     // synonyms/highlights/docs/string IDs/offset/exclusions/field_weights/custom-sort/explain/profile (Q1/Q2/Q6/Q7).
     if single_clean
+        && part.name.is_none()
         && !req.include_docs
         && !keys
         && offset == 0
@@ -478,9 +531,8 @@ fn execute_search_multi_inner(
         }
     }
 
-    let ranked =
-        rank(segments, tombstones, l0, l0_excluded, schema, req, offset, limit, recorder.as_ref());
-    let hits = read_hits(segments, l0, schema, req, keys, &ranked.hits, &ranked.words);
+    let ranked = rank(part, schema, req, None, offset, limit, recorder.as_ref());
+    let hits = read_hits(part, schema, req, keys, &ranked.hits, &ranked.words);
     let profile = recorder.map(|r| Box::new(r.finish(l0.len())));
     let Ranked { total_hits, facets, .. } = ranked;
     SearchResponse { hits, total_hits, facets, profile, ..SearchResponse::default() }
@@ -502,6 +554,8 @@ struct SearchedWords {
     want_highlight: bool,
     /// The words that a prefix, a part or a typo stands for.
     pattern_stems: Vec<Searched>,
+    /// The weights of `highlight_stems`, when they do not follow from this index alone.
+    idfs: Option<Vec<f32>>,
     total_corpus_docs: u32,
 }
 
@@ -512,6 +566,7 @@ impl SearchedWords {
             highlight_mode: HighlightMode::Terms,
             want_highlight: false,
             pattern_stems: Vec::new(),
+            idfs: None,
             total_corpus_docs: 0,
         }
     }
@@ -522,35 +577,28 @@ fn documents(segments: &[Arc<MmapSegment>], l0: &L0Memtable) -> usize {
     segments.iter().map(|s| s.meta.doc_count as usize).sum::<usize>() + l0.len()
 }
 
-/// Finds the hits of `req` from `offset` on, `limit` at most. The index has segments.
-#[expect(clippy::too_many_arguments, reason = "the index, the request and which hits of it")]
+/// Finds the hits of `req` from `offset` on, `limit` at most. It weighs the words by `weights`, or
+/// else by how many documents of this index have them.
 fn rank(
-    segments: &[Arc<MmapSegment>],
-    tombstones: &[SegmentTombstones],
-    l0: &L0Memtable,
-    l0_excluded: Option<&FxHashSet<u32>>,
+    part: Part<'_>,
     schema: &IndexSchema,
     req: &SearchRequest,
+    weights: Option<&Weights>,
     offset: usize,
     limit: usize,
     recorder: Option<&Recorder>,
 ) -> Ranked {
+    let Part { segments, tombstones, l0, l0_excluded, .. } = part;
     // Scorers make room for this many hits, and a caller can ask for any number. More than all documents,
     // because writes go on: a batch can come in, and a replaced document is in two places for a moment.
     let most = documents(segments, l0) + 2 * HUGE_BATCH_DOCS;
     let fetch_limit = limit.saturating_add(offset).min(most);
     let l0_empty = l0.is_empty();
-    let single_clean = segments.len() == 1 && l0_empty;
+    let single_clean = segments.len() == 1 && l0_empty && weights.is_none();
     let need_sort_year = matches!(req.sort_by, SortBy::YearDesc | SortBy::YearAsc);
     let custom_sort = req.sort_by != SortBy::Relevance;
 
-    let total_corpus_docs = segments
-        .iter()
-        .zip(tombstones)
-        .map(|(s, ts)| s.meta.doc_count.saturating_sub(ts.len() as u32))
-        .sum::<u32>()
-        .saturating_add(l0.len() as u32)
-        .max(1);
+    let total_corpus_docs = part.live_docs().max(1);
 
     let bp = BitPacker4x::new();
     let analyzer = Analyzer::new(schema.stemmer);
@@ -603,7 +651,9 @@ fn rank(
             } else {
                 lookup_terms_across_segments(segments, l0, total_corpus_docs, &flat_stems)
             };
-            if let Some(customer) = req.filter.one_customer() {
+            if let Some(weights) = weights {
+                global_idfs = weights.of(&flat_stems);
+            } else if let Some(customer) = req.filter.one_customer() {
                 global_idfs = customer_idfs(segments, l0, customer, &flat_stems, |s, i| {
                     cached_seg_metas[s][i]
                 });
@@ -804,7 +854,9 @@ fn rank(
             } else {
                 let (mut idfs, per_seg, _) =
                     lookup_terms_across_segments(segments, l0, total_corpus_docs, &stems);
-                if let Some(customer) = req.filter.one_customer() {
+                if let Some(weights) = weights {
+                    idfs = weights.of(&stems);
+                } else if let Some(customer) = req.filter.one_customer() {
                     idfs = customer_idfs(segments, l0, customer, &stems, |s, i| per_seg[s][i]);
                 }
                 (Some(idfs), per_seg)
@@ -886,6 +938,7 @@ fn rank(
                 segments,
                 tombstones,
                 l0,
+                weights,
                 bp,
                 *field_mask,
                 &req.filter,
@@ -912,6 +965,7 @@ fn rank(
                 segments,
                 tombstones,
                 l0,
+                weights,
                 bp,
                 *field_mask,
                 &req.filter,
@@ -943,6 +997,7 @@ fn rank(
                         segments,
                         tombstones,
                         l0,
+                        weights,
                         bp,
                         *field_mask,
                         &req.filter,
@@ -965,6 +1020,7 @@ fn rank(
                         segments,
                         tombstones,
                         l0,
+                        weights,
                         bp,
                         &lowered,
                         *field_mask,
@@ -992,6 +1048,7 @@ fn rank(
                 segments,
                 tombstones,
                 l0,
+                weights,
                 bp,
                 *field_mask,
                 &req.filter,
@@ -1063,12 +1120,7 @@ fn rank(
         r.matching_end();
     }
 
-    let effective_sort =
-        if matches!(req.query, QueryKind::MatchAll) && req.sort_by == SortBy::Relevance {
-            SortBy::IdAsc
-        } else {
-            req.sort_by
-        };
+    let effective_sort = effective_sort(req);
     if !single_clean || custom_sort {
         match effective_sort {
             SortBy::Relevance => {
@@ -1097,14 +1149,7 @@ fn rank(
                     .windows(2)
                     .any(|w| w[0].score.to_bits() == w[1].score.to_bits() && unordered(w));
                 if has_cross_seg_tie {
-                    let cluster_key = |h: &InternalHit| -> CanonicalKey {
-                        let key = if h.seg_idx == usize::MAX {
-                            l0.canonical_key_at(h.internal_doc)
-                        } else {
-                            segments[h.seg_idx].canonical_key(h.internal_doc)
-                        };
-                        key.unwrap_or((u32::MAX, u64::MAX, u32::MAX, h.ext_id))
-                    };
+                    let cluster_key = |h: &InternalHit| part.canonical_key(h);
                     let mut i = 0usize;
                     while i < all_hits.len() && i < fetch_limit {
                         let bits = all_hits[i].score.to_bits();
@@ -1204,6 +1249,7 @@ fn rank(
     };
     let facets = req.need_facets.then(|| merged_facets.unwrap_or_default());
     let words = SearchedWords {
+        idfs: weights.filter(|_| req.explain).map(|w| w.of(&highlight_stems)),
         highlight_stems,
         highlight_mode,
         want_highlight,
@@ -1213,21 +1259,30 @@ fn rank(
     Ranked { hits: page, total_hits, facets, words }
 }
 
+fn effective_sort(req: &SearchRequest) -> SortBy {
+    if matches!(req.query, QueryKind::MatchAll) && req.sort_by == SortBy::Relevance {
+        SortBy::IdAsc
+    } else {
+        req.sort_by
+    }
+}
+
 /// Reads what `req` wants to know about each hit of a page.
 fn read_hits(
-    segments: &[Arc<MmapSegment>],
-    l0: &L0Memtable,
+    part: Part<'_>,
     schema: &IndexSchema,
     req: &SearchRequest,
     keys: bool,
     page: &[InternalHit],
     words: &SearchedWords,
 ) -> Vec<SearchHit> {
+    let Part { segments, l0, .. } = part;
     let SearchedWords { highlight_stems, pattern_stems, .. } = words;
     let SearchedWords { highlight_mode, want_highlight, total_corpus_docs, .. } = *words;
     let mut hits: Vec<SearchHit> = page
         .iter()
         .map(|h| SearchHit {
+            index: part.name.map(str::to_owned),
             id: h.ext_id,
             key: None,
             score: h.score,
@@ -1253,7 +1308,9 @@ fn read_hits(
         } else if req.explain && !highlight_stems.is_empty() {
             let (mut idfs, found, _) =
                 lookup_terms_across_segments(segments, l0, total_corpus_docs, highlight_stems);
-            if let Some(customer) = req.filter.one_customer() {
+            if let Some(known) = &words.idfs {
+                idfs.clone_from(known);
+            } else if let Some(customer) = req.filter.one_customer() {
                 idfs = customer_idfs(segments, l0, customer, highlight_stems, |s, i| found[s][i]);
             }
             let stems = highlight_stems.iter().cloned().zip(idfs);
@@ -1635,6 +1692,7 @@ fn execute_single_term_fast(
         let hits = scored
             .into_iter()
             .map(|sd| SearchHit {
+                index: None,
                 id: seg.external_id(sd.doc_id),
                 key: None,
                 score: sd.score,
@@ -1674,6 +1732,7 @@ fn execute_expanded_multi(
     segments: &[Arc<MmapSegment>],
     tombstones: &[SegmentTombstones],
     l0: &L0Memtable,
+    weights: Option<&Weights>,
     bp: BitPacker4x,
     field_mask: FieldMask,
     filter: &FilterSpec,
@@ -1697,13 +1756,23 @@ fn execute_expanded_multi(
         || custom_sort
         || matches!(field_mask, FieldMask::Title | FieldMask::Code | FieldMask::Body);
     let can_share_thr = !need_exact_total && !need_facets && !custom_sort;
-    let single_clean = segments.len() == 1 && l0.is_empty();
+    let single_clean = segments.len() == 1 && l0.is_empty() && weights.is_none();
 
     let n = total_corpus_docs.max(1);
     let keep = stems_out.is_some();
-    let mut expanded = (!single_clean || keep || filter.one_customer().is_some()).then(|| {
-        expand_everywhere(segments, l0, &[pattern], field_mask, n, filter.one_customer(), keep)
-    });
+    let mut expanded =
+        (!single_clean || keep || filter.one_customer().is_some()).then(|| match weights {
+            Some(weights) => expand_weighed(segments, l0, weights, field_mask, keep),
+            None => expand_everywhere(
+                segments,
+                l0,
+                &[pattern],
+                field_mask,
+                n,
+                filter.one_customer(),
+                keep,
+            ),
+        });
     if let (Some(out), Some(e)) = (stems_out, &mut expanded) {
         *out = std::mem::take(&mut e.stems);
     }
@@ -1815,6 +1884,7 @@ fn execute_infix_and_multi(
     segments: &[Arc<MmapSegment>],
     tombstones: &[SegmentTombstones],
     l0: &L0Memtable,
+    weights: Option<&Weights>,
     bp: BitPacker4x,
     needles: &[String],
     field_mask: FieldMask,
@@ -1833,15 +1903,25 @@ fn execute_infix_and_multi(
 ) {
     let custom_sort = sort_by != SortBy::Relevance;
     let need_sort_year = matches!(sort_by, SortBy::YearDesc | SortBy::YearAsc);
-    let single_clean = segments.len() == 1 && l0.is_empty();
+    let single_clean = segments.len() == 1 && l0.is_empty() && weights.is_none();
     let n = total_corpus_docs.max(1);
 
     let patterns: Vec<Pattern<'_>> =
         needles.iter().map(|part| Pattern::Parts(std::slice::from_ref(part))).collect();
     let keep = stems_out.is_some();
-    let mut expanded = (!single_clean || keep || filter.one_customer().is_some()).then(|| {
-        expand_everywhere(segments, l0, &patterns, field_mask, n, filter.one_customer(), keep)
-    });
+    let mut expanded =
+        (!single_clean || keep || filter.one_customer().is_some()).then(|| match weights {
+            Some(weights) => expand_weighed(segments, l0, weights, field_mask, keep),
+            None => expand_everywhere(
+                segments,
+                l0,
+                &patterns,
+                field_mask,
+                n,
+                filter.one_customer(),
+                keep,
+            ),
+        });
     if let (Some(out), Some(e)) = (stems_out, &mut expanded) {
         *out = std::mem::take(&mut e.stems);
     }

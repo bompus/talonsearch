@@ -4,10 +4,9 @@
 
 use super::expand::prefix_within_osa;
 use super::filter::{build_excluded_bitmap, resolve_filter_cached};
-use super::{execute_search_multi_inner, PARALLEL_SEG_THRESHOLD};
+use super::{execute_search_multi_inner, search_parts, Part, PARALLEL_SEG_THRESHOLD};
 use crate::analyzer::{damerau_levenshtein_bounded, lowercase, Analyzer};
 use crate::doc::{Correction, FieldMask, FilterSpec, QueryKind, SearchRequest};
-use crate::memtable::L0Memtable;
 use crate::schema::IndexSchema;
 use crate::segment::{CachedFilter, MmapSegment, SegmentTombstones};
 use rayon::prelude::*;
@@ -39,9 +38,7 @@ fn can_be_typo(word: &str) -> bool {
 /// and the excluded words of `req`, so only documents that the search may find decide, and each word
 /// is one that they have.
 pub(super) fn corrections(
-    segments: &[Arc<MmapSegment>],
-    tombstones: &[SegmentTombstones],
-    l0: &L0Memtable,
+    parts: &[Part<'_>],
     schema: &IndexSchema,
     req: &SearchRequest,
 ) -> Vec<Correction> {
@@ -56,8 +53,10 @@ pub(super) fn corrections(
     let (mut others, mut unknown): (Vec<(u32, String)>, Vec<String>) = (Vec::new(), Vec::new());
     for word in terms.iter().map(|t| lowercase(t)) {
         let stem = analyzer.stem_owned(&word);
-        let in_segments = segments.iter().filter_map(|s| s.dict.lookup_term(&stem));
-        let docs = in_segments.fold(l0.term_df(&stem), |n, (_, m)| n.saturating_add(m.df));
+        let in_segments =
+            parts.iter().flat_map(|p| p.segments).filter_map(|s| s.dict.lookup_term(&stem));
+        let in_memory = parts.iter().map(|p| p.l0.term_df(&stem));
+        let docs = in_segments.map(|(_, m)| m.df).chain(in_memory).fold(0, u32::saturating_add);
         if docs > 0 {
             if taken.insert(stem) {
                 others.push((docs, word));
@@ -77,9 +76,19 @@ pub(super) fn corrections(
     }
 
     // Found once here, not again for each count.
-    let l0_excluded = l0.slots_with_any(&excluded);
-    let without_excluded = without(segments, tombstones, &req.filter, &excluded);
-    let tombstones = without_excluded.as_deref().unwrap_or(tombstones);
+    let without_excluded: Vec<_> = parts
+        .iter()
+        .map(|p| (p.l0.slots_with_any(&excluded), without(*p, &req.filter, &excluded)))
+        .collect();
+    let parts: Vec<Part<'_>> = parts
+        .iter()
+        .zip(&without_excluded)
+        .map(|(p, (slots, tombstones))| Part {
+            tombstones: tombstones.as_deref().unwrap_or(p.tombstones),
+            l0_excluded: Some(slots),
+            ..*p
+        })
+        .collect();
 
     // One count is for all documents, and one for each of the others.
     let mut counts_left = MAX_COUNTS - 1 - others.len();
@@ -101,9 +110,8 @@ pub(super) fn corrections(
             limit: 1,
             ..SearchRequest::default()
         };
-        let excluded = Some(&l0_excluded);
-        execute_search_multi_inner(segments, tombstones, l0, excluded, schema, &all, false, false)
-            .total_hits
+        let count = |p| execute_search_multi_inner(p, schema, &all, false, false).total_hits;
+        parts.iter().map(|p| count(*p)).sum::<u64>()
     };
     let documents = documents_with(&[]) as f64;
     let others: Vec<(u64, &String)> =
@@ -127,7 +135,7 @@ pub(super) fn corrections(
         let taken_for = (1..=most_edits).find_map(|edits| {
             // One word for each stem, because a search for either finds the same.
             let mut near = BTreeMap::new();
-            for w in near_words(segments, l0, &word, edits) {
+            for w in near_words(&parts, &word, edits) {
                 near.entry(analyzer.stem_owned(&w)).or_insert(w);
             }
             near.retain(|stem, _| !taken.contains(stem));
@@ -146,9 +154,7 @@ pub(super) fn corrections(
     let mut corrected: Vec<Correction> = unknown.into_iter().filter_map(&mut correct).collect();
     if !req.filter.is_empty() {
         corrected.retain_mut(|c| {
-            let filter = &req.filter;
-            let seen =
-                as_documents_write_it(segments, tombstones, l0, &l0_excluded, schema, filter, c);
+            let seen = as_documents_write_it(&parts, schema, &req.filter, c);
             seen.map(|w| c.taken_for = w).is_some()
         });
     }
@@ -158,14 +164,14 @@ pub(super) fn corrections(
 /// The tombstones with the documents that have any of the `excluded` stems added, of those that
 /// `filter` lets through. `None` when there is nothing to add.
 fn without(
-    segments: &[Arc<MmapSegment>],
-    tombstones: &[SegmentTombstones],
+    part: Part<'_>,
     filter: &FilterSpec,
     excluded: &[String],
 ) -> Option<Vec<SegmentTombstones>> {
     if excluded.is_empty() {
         return None;
     }
+    let Part { segments, tombstones, .. } = part;
     let one = |(seg, deleted): (&Arc<MmapSegment>, &SegmentTombstones)| {
         let allowed = resolve_filter_cached(seg, filter);
         let (bitmap, range) = match &allowed {
@@ -187,10 +193,7 @@ fn without(
 /// nearest to what was typed. The index knows which documents have a word in any of its forms, but
 /// not in which, so `c` can name one that only other documents have.
 fn as_documents_write_it(
-    segments: &[Arc<MmapSegment>],
-    tombstones: &[SegmentTombstones],
-    l0: &L0Memtable,
-    l0_excluded: &FxHashSet<u32>,
+    parts: &[Part<'_>],
     schema: &IndexSchema,
     filter: &FilterSpec,
     c: &Correction,
@@ -216,10 +219,7 @@ fn as_documents_write_it(
     let mut best: Option<(u8, String)> = None;
     for (offset, limit) in DOCUMENTS_READ {
         (req.offset, req.limit) = (offset, limit);
-        let not = Some(l0_excluded);
-        let found =
-            execute_search_multi_inner(segments, tombstones, l0, not, &schema, &req, false, false)
-                .hits;
+        let found = search_parts(parts, &schema, &req, false, false).hits;
         for doc in found.into_iter().filter_map(|h| h.doc) {
             for text in [&doc.title, &doc.code, &doc.body] {
                 Analyzer::tokenize_raw_lower(text, |w, _| {
@@ -241,21 +241,16 @@ fn as_documents_write_it(
 }
 
 /// The words at most `edits` from `word` that start with the same letter, in order.
-fn near_words(
-    segments: &[Arc<MmapSegment>],
-    l0: &L0Memtable,
-    word: &str,
-    edits: u8,
-) -> Vec<String> {
+fn near_words(parts: &[Part<'_>], word: &str, edits: u8) -> Vec<String> {
     let letter = word.as_bytes()[0];
     let is_near = |w: &str| {
         w.as_bytes().first() == Some(&letter)
             && damerau_levenshtein_bounded(word, w, edits).is_some()
     };
-    let mut out = l0.words(is_near);
+    let mut out: Vec<String> = parts.iter().flat_map(|p| p.l0.words(is_near)).collect();
     let most = usize::from(edits);
     let lengths = (word.len() - most, word.len() + most);
-    for infix in segments.iter().map(|s| s.infix()) {
+    for infix in parts.iter().flat_map(|p| p.segments).map(|s| s.infix()) {
         for block in infix.blocks_with_prefix(&[letter]) {
             let (start, len) = infix.common_start(block);
             if infix.has_length(block, lengths.0, lengths.1)

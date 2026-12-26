@@ -1,0 +1,313 @@
+//! One search over several indexes with the same settings, as if their segments and their documents
+//! in memory were those of one.
+//!
+//! Each index searches for itself. How much a word counts depends on how many documents have it, so
+//! that is counted in all of them first:
+//!
+//! 1. For a prefix, a part of a word or a typo, each index says which stems it stands for there.
+//! 2. Each index counts its documents, and those with each stem.
+//! 3. Each index finds its best documents with the sums of these counts.
+//! 4. The best of them all make the page, and each index reads its own documents on it.
+//!
+//! What goes from one step to the next in 1 to 3 names no segment or document, so an index could
+//! also be on another server.
+
+use super::expand::{stems_of, Pattern};
+use super::filter::merge_into_opt_facets;
+use super::profile::Recorder;
+use super::{effective_sort, rank, read_hits, CustomerRange, InternalHit, Part, Ranked};
+use crate::analyzer::{lowercase, Analyzer};
+use crate::codec::idf;
+use crate::doc::{
+    FacetCounts, QueryKind, SearchHit, SearchProfile, SearchRequest, SearchResponse, SortBy,
+};
+use crate::memtable::CanonicalKey;
+use crate::schema::IndexSchema;
+use rayon::prelude::*;
+use rustc_hash::FxHashSet;
+use serde::{Deserialize, Serialize};
+use std::cell::OnceCell;
+use std::cmp::Ordering;
+use std::time::Instant;
+
+/// Below this many documents with a word of the search, waking other threads takes longer.
+const PARALLEL_DOCS: u64 = 4096;
+
+/// The stems that a search looks for, in order.
+#[derive(Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct Stems {
+    pub(super) all: Vec<String>,
+    /// For each prefix, part or typo of the search, where its stems are in `all`, in order.
+    pub(super) of_pattern: Vec<Vec<usize>>,
+}
+
+/// What one index counts, or the sums of several.
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct Counts {
+    /// Of the customer, when the search is for one.
+    documents: u64,
+    /// How many documents have each of the stems.
+    with: Vec<u64>,
+}
+
+/// How much each stem counts in every index of a search.
+pub(super) struct Weights {
+    pub(super) stems: Stems,
+    pub(super) idfs: Vec<f32>,
+}
+
+impl Stems {
+    /// Joins what each index says that each pattern stands for.
+    fn join(found: &[Vec<Vec<String>>], patterns: usize) -> Self {
+        let mut all: Vec<&String> = found.iter().flatten().flatten().collect();
+        all.sort_unstable();
+        all.dedup();
+        let of = |pattern: usize| {
+            let theirs = found.iter().flat_map(|index| &index[pattern]);
+            let mut places: Vec<usize> =
+                theirs.filter_map(|stem| all.binary_search(&stem).ok()).collect();
+            places.sort_unstable();
+            places.dedup();
+            places
+        };
+        let of_pattern = (0..patterns).map(of).collect();
+        Self { all: all.into_iter().cloned().collect(), of_pattern }
+    }
+}
+
+impl Weights {
+    fn new(stems: Stems, counts: &[Counts]) -> Self {
+        let small = |n: u64| u32::try_from(n).unwrap_or(u32::MAX);
+        let documents = small(counts.iter().map(|c| c.documents).sum::<u64>()).max(1);
+        let weight = |i: usize| {
+            let with = small(counts.iter().map(|c| c.with[i]).sum());
+            idf(documents, with.clamp(1, documents))
+        };
+        let idfs = (0..stems.all.len()).map(weight).collect();
+        Self { stems, idfs }
+    }
+
+    pub(super) fn of(&self, stems: &[String]) -> Vec<f32> {
+        let of = |stem| self.stems.all.binary_search(stem).map_or(0.0, |i| self.idfs[i]);
+        stems.iter().map(of).collect()
+    }
+}
+
+/// Each step would pass this between servers. In tests it goes through JSON, as it could there.
+#[cfg(not(test))]
+fn sent<T>(what: T) -> T {
+    what
+}
+
+#[cfg(test)]
+fn sent<T: Serialize + serde::de::DeserializeOwned>(what: T) -> T {
+    serde_json::from_str(&serde_json::to_string(&what).unwrap()).unwrap()
+}
+
+/// Runs a step in each index.
+fn in_each<P: Copy + Sync, T: Send>(
+    parts: &[P],
+    parallel: bool,
+    run: impl Fn(P) -> T + Sync,
+) -> Vec<T> {
+    if parallel {
+        parts.par_iter().map(|&part| run(part)).collect()
+    } else {
+        parts.iter().map(|&part| run(part)).collect()
+    }
+}
+
+/// The stems of a search for words. They follow from the search alone.
+fn stems_of_words(schema: &IndexSchema, query: &QueryKind) -> Option<Stems> {
+    let analyzer = Analyzer::new(schema.stemmer);
+    let mut all: Vec<String> = match query {
+        QueryKind::Terms { terms, .. } => {
+            let words = terms.iter().flat_map(|t| schema.expand_synonyms(&lowercase(t)));
+            words.map(|w| analyzer.stem_lower(&w).into_owned()).collect()
+        }
+        QueryKind::Phrase { terms, .. } => terms.iter().map(|t| analyzer.stem_owned(t)).collect(),
+        QueryKind::MatchAll => Vec::new(),
+        _ => return None,
+    };
+    all.sort_unstable();
+    all.dedup();
+    Some(Stems { all, of_pattern: Vec::new() })
+}
+
+/// The stems that the prefix, the parts or the typo of a search stand for in any index.
+fn stems_of_patterns(parts: &[Part<'_>], schema: &IndexSchema, query: &QueryKind) -> Stems {
+    let (words, together) = match query {
+        QueryKind::Prefix { prefix: word, .. }
+        | QueryKind::Infix { needle: word, .. }
+        | QueryKind::Fuzzy { term: word, .. } => (vec![lowercase(word)], false),
+        QueryKind::InfixTerms { needles, require_all, .. } => {
+            let mut seen = FxHashSet::default();
+            let words = needles.iter().map(|n| lowercase(n)).filter(|n| seen.insert(n.clone()));
+            (words.collect(), *require_all)
+        }
+        _ => (Vec::new(), false),
+    };
+    let patterns: Vec<Pattern<'_>> = match query {
+        QueryKind::Prefix { .. } => vec![Pattern::Prefix(&words[0])],
+        QueryKind::Fuzzy { max_dist, .. } => vec![Pattern::Typo {
+            word: &words[0],
+            max_dist: *max_dist,
+            analyzer: Analyzer::new(schema.stemmer),
+        }],
+        _ if together => words.iter().map(|w| Pattern::Parts(std::slice::from_ref(w))).collect(),
+        _ => vec![Pattern::Parts(&words)],
+    };
+    let fields = query.field_mask();
+    let found = in_each(parts, true, |p| sent(stems_of(p.segments, p.l0, &patterns, fields)));
+    Stems::join(&found, patterns.len())
+}
+
+fn count(part: Part<'_>, customer: Option<u32>, stems: &[String]) -> Counts {
+    let Part { segments, l0, .. } = part;
+    let Some(customer) = customer else {
+        let with = |stem: &String| {
+            let saved = segments.iter().filter_map(|s| s.dict.lookup_term(stem));
+            saved.map(|(_, meta)| u64::from(meta.df)).sum::<u64>() + u64::from(l0.term_df(stem))
+        };
+        let documents = u64::from(part.live_docs());
+        return Counts { documents, with: stems.iter().map(with).collect() };
+    };
+    let (docs, with) = l0.customer_counts(customer, stems);
+    let mut counts =
+        Counts { documents: u64::from(docs), with: with.into_iter().map(u64::from).collect() };
+    for seg in segments {
+        let Some((range, docs)) = CustomerRange::of(seg, customer) else { continue };
+        counts.documents += u64::from(docs);
+        for (n, stem) in counts.with.iter_mut().zip(stems) {
+            let found = seg.dict.lookup_term(stem);
+            *n += found.map_or(0, |(tid, meta)| u64::from(range.df(tid, meta)));
+        }
+    }
+    counts
+}
+
+/// Where the merge is in the hits of one index.
+struct Head<'a> {
+    index: usize,
+    rest: &'a [InternalHit],
+    /// Read only when two scores are equal.
+    key: OnceCell<CanonicalKey>,
+}
+
+/// Which hits of which index make the page, the best first. The hits of each index are in order. Equal
+/// ones come in the order of the indexes.
+fn best(
+    parts: &[Part<'_>],
+    ranked: &[(Ranked, Option<SearchProfile>)],
+    sort: SortBy,
+    offset: usize,
+    limit: usize,
+) -> Vec<(usize, InternalHit)> {
+    let key =
+        |head: &Head<'_>| *head.key.get_or_init(|| parts[head.index].canonical_key(&head.rest[0]));
+    let order = |x: &Head<'_>, y: &Head<'_>| -> Ordering {
+        let (a, b) = (&x.rest[0], &y.rest[0]);
+        let first = match sort {
+            SortBy::Relevance => b.score.total_cmp(&a.score).then_with(|| key(x).cmp(&key(y))),
+            SortBy::YearDesc => (b.sort_year.cmp(&a.sort_year)).then(a.ext_id.cmp(&b.ext_id)),
+            SortBy::YearAsc => (a.sort_year, a.ext_id).cmp(&(b.sort_year, b.ext_id)),
+            SortBy::IdAsc => a.ext_id.cmp(&b.ext_id),
+            SortBy::IdDesc => b.ext_id.cmp(&a.ext_id),
+        };
+        first.then(x.index.cmp(&y.index))
+    };
+    let mut heads: Vec<Head<'_>> = ranked
+        .iter()
+        .enumerate()
+        .filter(|(_, (r, _))| !r.hits.is_empty())
+        .map(|(index, (r, _))| Head { index, rest: &r.hits, key: OnceCell::new() })
+        .collect();
+    let mut page = Vec::new();
+    for n in 0..offset.saturating_add(limit) {
+        let Some(at) = (0..heads.len()).min_by(|&a, &b| order(&heads[a], &heads[b])) else {
+            break;
+        };
+        let head = &mut heads[at];
+        if n >= offset {
+            page.push((head.index, head.rest[0]));
+        }
+        head.rest = &head.rest[1..];
+        head.key = OnceCell::new();
+        if head.rest.is_empty() {
+            heads.swap_remove(at);
+        }
+    }
+    page
+}
+
+/// Searches several indexes.
+pub(super) fn search(
+    parts: &[Part<'_>],
+    schema: &IndexSchema,
+    req: &SearchRequest,
+    keys: bool,
+    unclamped: bool,
+) -> SearchResponse {
+    let started = Instant::now();
+    let ms = || started.elapsed().as_secs_f64() * 1e3;
+    let limit = if unclamped { req.limit.max(1) } else { req.effective_limit() };
+    let offset = if unclamped { req.offset } else { req.effective_offset() };
+    let parts: Vec<Part<'_>> = parts.iter().map(|p| p.at_this_moment()).collect();
+
+    let words = stems_of_words(schema, &req.query);
+    let is_pattern = words.is_none();
+    let stems = sent(words.unwrap_or_else(|| stems_of_patterns(&parts, schema, &req.query)));
+    let customer = req.filter.one_customer();
+    let many = is_pattern || (customer.is_some() && parts.len() * stems.all.len() >= 32);
+    let counts = in_each(&parts, many, |p| sent(count(p, customer, &stems.all)));
+    let matching: u64 = counts.iter().flat_map(|c| &c.with).sum();
+    let weights = Weights::new(stems, &counts);
+    let counted = ms();
+
+    let parallel = is_pattern
+        || matching >= PARALLEL_DOCS
+        || req.need_facets
+        || !req.filter.is_empty()
+        || matches!(req.query, QueryKind::MatchAll);
+    let fetch_limit = limit.saturating_add(offset);
+    let ranked = in_each(&parts, parallel, |p| {
+        let recorder = req.profile.then(Recorder::new);
+        let ranked = rank(p, schema, req, Some(&weights), 0, fetch_limit, recorder.as_ref());
+        (ranked, recorder.map(|r| r.finish(p.l0.len())))
+    });
+    let searched = ms();
+    let page = best(&parts, &ranked, effective_sort(req), offset, limit);
+
+    let (mut total_hits, mut facets, mut own) = (0, None::<FacetCounts>, Vec::new());
+    let mut profiles = Vec::new();
+    for (index, (ranked, profile)) in ranked.into_iter().enumerate() {
+        let here: Vec<InternalHit> =
+            page.iter().filter(|(i, _)| *i == index).map(|(_, hit)| *hit).collect();
+        let read = read_hits(parts[index], schema, req, keys, &here, &ranked.words);
+        own.push(read.into_iter().peekable());
+        total_hits += ranked.total_hits;
+        if let Some(counts) = ranked.facets {
+            merge_into_opt_facets(&mut facets, counts);
+        }
+        profiles.extend(profile);
+    }
+    // `read_hits` leaves out a hit whose document cannot be read.
+    let hits: Vec<SearchHit> = page
+        .iter()
+        .filter_map(|(index, hit)| own[*index].next_if(|h| h.id == hit.ext_id))
+        .collect();
+    let total = ms();
+    let profile = req.profile.then(|| {
+        Box::new(SearchProfile {
+            total_ms: total,
+            prepare_ms: counted,
+            segments_ms: searched - counted,
+            memory_ms: 0.0,
+            finish_ms: total - searched,
+            parallel: parallel || profiles.iter().any(|p| p.parallel),
+            memory_docs: profiles.iter().map(|p| p.memory_docs).sum(),
+            segments: profiles.into_iter().flat_map(|p| p.segments).collect(),
+        })
+    });
+    SearchResponse { hits, total_hits, facets, profile, ..SearchResponse::default() }
+}

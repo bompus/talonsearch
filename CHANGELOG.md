@@ -18,6 +18,7 @@ The first release.
 - **Writes:** `upsert`, `update`, `delete`, and `sync`, which makes an index match its source. `persist` waits until earlier writes survive a power loss. A rejected document is named by position and ID.
 - **In your process:** libraries for TypeScript (Bun and Node.js), Python, PHP and Go, without other dependencies. Other processes can read an index while one writes to it.
 - **As a server:** the same over HTTP, on TCP or a Unix socket, with several indexes, batches of searches, `GET /health`, `GET /metrics` for Prometheus and `GET /slow` for slow searches.
+- **Several indexes together:** `POST /search` and `POST /complete` search up to 64 indexes of a server as if they were one, and each hit names its index. Only over HTTP, not yet in the clients.
 - **From a database:** `talonsearch serve` fills indexes from PostgreSQL, MySQL or MariaDB and follows their changes, also when another server takes over. `talonsearch-pg-cdc` and `talonsearch-mysql-cdc` are programs that copy a table and follow it, without that recovery.
 - **In SQLite:** an extension with `CREATE VIRTUAL TABLE ... USING talonsearch(...)`.
 - **On a web page:** `talonsearch/handler` makes a search route, with an `authorize` function that adds each visitor's filters.

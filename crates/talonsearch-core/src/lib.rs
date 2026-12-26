@@ -32,6 +32,7 @@ pub mod parser;
 pub mod query;
 pub mod schema;
 pub mod segment;
+mod several;
 pub mod shm;
 mod source;
 mod syntax;
@@ -88,6 +89,7 @@ pub use crate::maintenance::{set_memory_sweep, JobStats};
 pub use crate::mapping::{closest, DocMapper, DocPatch, DocRef, Mapped};
 pub use crate::schema::{FieldMap, IdType, IndexSchema, Sources, StemmerMode, UnknownFields};
 pub use crate::segment::SegmentMeta;
+pub use crate::several::{SeveralIndexes, MAX_INDEXES};
 pub use crate::source::{open_unpacked, unpacked};
 
 use crate::maintenance::{Built, Maintenance, NextSegments, Tail};
@@ -1438,9 +1440,7 @@ impl EngineCore {
         let (schema, limit) = (&self.schema, req.limit.clamp(1, doc::MAX_COMPLETIONS));
         Completions {
             completions: query::complete(
-                &s.segments,
-                &s.tombstones,
-                &s.l0,
+                &[query::Part::new(None, &s.segments, &s.tombstones, &s.l0)],
                 schema,
                 &req.q,
                 &req.filter,

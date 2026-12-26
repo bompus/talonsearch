@@ -121,6 +121,25 @@ await products.complete("enamel mu", { limit: 5, filter: { account_id: 7 } }); /
 - **Cost:** in our speed test, 99 of 100 calls in process took less than 0.1 ms on 200,000 documents and less than 2 ms on 10,000,000, also those for the first two letters and those for one customer of many. The first call after opening an index took up to 5 ms on 10,000,000 documents. It takes longer when the files of the index have to come from the disk. Very long documents cost more, because the words are read from their texts: with reports of 70 KB each, 4 ms is usual and 9 ms possible.
 - **What it leaves out:** a common word is counted in its first 256 documents, and the rest is estimated from those. In each segment it looks at 65,536 words that start with what was typed, in alphabetical order. Only codes and numbers have more, and one letter more is enough for them.
 
+## Searching several indexes
+
+`POST /search` searches several indexes of a server as if they were one, for example one index for each year or region. It is only there over HTTP. The body is that of a search in one index, with the names in `indexes`:
+
+```bash
+curl http://127.0.0.1:7700/search \
+  -d '{ "indexes": ["tickets-2025", "tickets-2026"], "q": "invoice", "limit": 10 }'
+# {"hits":[{"index":"tickets-2026","id":7,"score":9.1}, ...],"total_hits":31}
+```
+
+- **What it finds:** what one index with all these documents finds: the same hits, counts and facets. How rare a word is, which words a prefix or typo stands for, a corrected word and a "Did you mean" are decided by all of them together. All options work.
+- **Order:** scores can be compared across the indexes. How long a text is for its kind is measured within each index, or within each part of one, so two results with nearly the same score can change places against one index.
+- **IDs:** each hit says its `index`. An ID that two of the indexes have is two documents, and both are found.
+- **Which indexes:** 1 to `64`, each by its full name. They need the same settings, except for `docstore_block_size`. When one is missing, still being filled or has other settings, the whole search is refused, and the error names it.
+- **Customers:** a filter applies in every index. The caller chooses the indexes, so do not let a visitor's browser reach these two routes. A proxy's rules for `/indexes/...` do not apply to them. `talonsearch/handler` always searches the one index that it was given.
+- **Completing words:** `POST /complete` with `indexes` and `q` does the same for [completions](#completing-words-while-someone-types).
+- **Not possible:** several such searches in one `msearch`.
+- **Cost:** that of one index with as many segments. Counting the words in all indexes first took 0.001 to 0.04 ms with 1,000,000 documents in up to 16 indexes.
+
 ## Finding related documents
 
 For a "related articles" list, search for the words that a document uses most, without the common words of its language:

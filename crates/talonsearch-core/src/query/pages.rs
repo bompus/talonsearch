@@ -3,7 +3,7 @@
 
 use super::cursor::InternalHit;
 use super::filter::{resolve_filter_cached, top_k_by_ext_id};
-use super::{documents, execute_search_multi_inner, rank, read_hits, SearchedWords};
+use super::{documents, execute_search_multi_inner, rank, read_hits, Part, SearchedWords};
 use crate::doc::{DocInput, FilterSpec, QueryKind, SearchHit, SearchRequest, SortBy};
 use crate::memtable::{L0Memtable, L0Part, L0Parts};
 use crate::schema::IndexSchema;
@@ -67,11 +67,11 @@ impl HitPages {
         req.limit = limit.map_or(FIRST_PAGE, |l| l.clamp(1, largest));
         let one_page = limit.is_some_and(|l| l <= largest);
         let search = |snap: &EngineSnapshot, l0: &L0Memtable| {
-            let (segments, dead) = (&snap.segments, &snap.tombstones);
-            if req.offset > 0 && req.offset >= documents(segments, l0) {
+            let part = Part::new(None, &snap.segments, &snap.tombstones, l0);
+            if req.offset > 0 && req.offset >= documents(part.segments, l0) {
                 return Vec::new();
             }
-            execute_search_multi_inner(segments, dead, l0, None, schema, &req, false, true).hits
+            execute_search_multi_inner(part, schema, &req, false, true).hits
         };
         if limit == Some(0) {
             return (Vec::new(), None);
@@ -141,8 +141,9 @@ impl HitPages {
             }
             let none = SearchedWords::none();
             let words = if let Rest::Ranked { words, .. } = &self.rest { words } else { &none };
-            let (segments, l0) = (&self.snap.segments, &self.memory.l0);
-            let hits = read_hits(segments, l0, schema, &self.req, false, &page, words);
+            let EngineSnapshot { segments, tombstones, .. } = &*self.snap;
+            let part = Part::new(None, segments, tombstones, &self.memory.l0);
+            let hits = read_hits(part, schema, &self.req, false, &page, words);
             let ended = ended || self.left == Some(0) || self.req.only_doc.is_some();
             return (hits, (!ended).then_some(self));
         }
@@ -165,7 +166,8 @@ impl HitPages {
             let (segments, dead) = (&self.snap.segments, &self.snap.tombstones);
             let (req, passed) = (&self.req, self.passed);
             let mut ranked = self.memory.search(schema, |l0| {
-                rank(segments, dead, l0, None, schema, req, passed, more, None)
+                let part = Part::new(None, segments, dead, l0);
+                rank(part, schema, req, None, passed, more, None)
             });
             ranked.hits.shrink_to_fit();
             *last = ranked.hits.len() < more;
