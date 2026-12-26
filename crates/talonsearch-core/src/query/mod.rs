@@ -1296,7 +1296,7 @@ fn read_hits(
         highlight_stems,
         pattern_stems,
         highlight_mode,
-        &req.query,
+        req,
         schema.stemmer,
         SnippetOpts::new(pre, post, req.snippet_chars),
     );

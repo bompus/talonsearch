@@ -4,8 +4,8 @@ use std::collections::HashSet;
 use std::path::PathBuf;
 use talonsearch_core::analyzer::{lowercase, words, Analyzer};
 use talonsearch_core::{
-    DocInput, FieldMask, IndexSchema, Mapped, ParsedSearchRequest, QueryKind, SearchHit,
-    SearchRequest, StemmerMode, TalonEngine,
+    DocInput, FieldMask, FieldWeights, IndexSchema, Mapped, ParsedSearchRequest, QueryKind,
+    SearchHit, SearchRequest, StemmerMode, TalonEngine,
 };
 
 struct TempDir(PathBuf);
@@ -503,5 +503,24 @@ fn a_pattern_marks_every_form_of_the_words_it_stands_for() {
         let titles: Vec<String> =
             shown(engine, query, SearchRequest::default()).into_iter().map(|h| h.0).collect();
         assert_eq!(titles, ["<mark>Leaving</mark>", "<mark>Leave</mark> a lamp"]);
+    });
+}
+
+#[test]
+fn a_field_of_weight_0_has_no_marks() {
+    let docs = [doc(1, "Paid leave", "Paid leave 7", "The paid leave.")];
+    in_memory_and_saved("weights", &docs, |engine| {
+        for query in ["\"paid leave\"", "\"paid leave\"~2"] {
+            for (title, code, body, want) in [
+                (1.0, 0.0, 0.0, ("<mark>Paid leave</mark>", "The paid leave.")),
+                (0.0, 1.0, 0.0, ("Paid leave", "<mark>Paid leave</mark> 7")),
+                (0.0, 0.0, 1.0, ("Paid leave", "The <mark>paid leave</mark>.")),
+            ] {
+                let field_weights = Some(FieldWeights { title, code, body });
+                let req = SearchRequest { field_weights, ..SearchRequest::default() };
+                let found = shown(engine, typed(query), req);
+                assert_eq!(found, [(want.0.to_owned(), Some(want.1.to_owned()))], "{query}");
+            }
+        }
     });
 }

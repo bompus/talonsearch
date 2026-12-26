@@ -3,7 +3,7 @@
 use super::expand::Searched;
 use super::{HighlightMode, Marked};
 use crate::analyzer::{for_each_token_span, with_lower, Analyzer};
-use crate::doc::{FieldMask, QueryKind};
+use crate::doc::{FieldMask, FieldWeights, QueryKind, SearchRequest};
 use crate::schema::StemmerMode;
 use crate::snippet::{best_piece, is_word_alone, mark_all, opening, Found, Letters, SnippetOpts};
 use rustc_hash::FxHashMap;
@@ -25,6 +25,8 @@ pub(super) struct Marks<'a> {
     slop: u32,
     /// Only fields that were searched have marks.
     fields: FieldMask,
+    /// No match in a field of weight 0 counts, so it has none either.
+    weights: Option<FieldWeights>,
     analyzer: Analyzer,
     /// The first letters of the stems and of a prefix, a bit for each from a to z and 0 to 9. A word that
     /// starts with another one needs no closer look.
@@ -51,11 +53,11 @@ impl<'a> Marks<'a> {
         words: &'a [String],
         pattern_stems: &'a [Searched],
         mode: HighlightMode,
-        query: &QueryKind,
+        req: &SearchRequest,
         stemmer: StemmerMode,
         opts: SnippetOpts<'a>,
     ) -> Self {
-        let slop = if let QueryKind::Phrase { slop, .. } = query { *slop } else { 0 };
+        let slop = if let QueryKind::Phrase { slop, .. } = req.query { slop } else { 0 };
         // Only the English stemmer and none are known to keep the first letter of a word.
         let kept = matches!(stemmer, StemmerMode::English | StemmerMode::None);
         let first_letters = if kept {
@@ -75,7 +77,8 @@ impl<'a> Marks<'a> {
             first_letters,
             known: RefCell::default(),
             slop: slop.min(MAX_SLOP),
-            fields: query.field_mask(),
+            fields: req.query.field_mask(),
+            weights: req.field_weights.map(FieldWeights::sanitized),
             analyzer: Analyzer::new(stemmer),
             opts,
         }
@@ -105,7 +108,8 @@ impl<'a> Marks<'a> {
     /// The matches in the text of a field. Of a phrase, only those that start in the `reach` bytes
     /// behind the first one.
     fn find(&self, text: &str, field: u32, at: Option<u32>, reach: usize) -> Vec<Found> {
-        if text.is_empty() || self.words.is_empty() || !self.fields.has(field) {
+        let searched = self.fields.has(field) && self.weights.is_none_or(|w| w.has(field));
+        if text.is_empty() || self.words.is_empty() || !searched {
             return Vec::new();
         }
         match self.mode {
