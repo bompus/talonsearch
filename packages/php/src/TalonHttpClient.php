@@ -12,6 +12,9 @@ use RuntimeException;
  */
 final class TalonHttpClient
 {
+    /** The most that the server takes in one `documents/get`. */
+    private const MAX_GET_DOCS = 1000;
+
     private string $baseUrl;
     private ?string $unixSocket;
     private int $timeoutMs;
@@ -271,14 +274,38 @@ final class TalonHttpClient
     }
 
     /**
+     * One entry for each ID, in the same order, and null where there is no document. Asks for more
+     * than 1,000 documents, or for very large ones, in several requests.
+     *
      * @param iterable<int|string> $ids
      * @return list<array<string, mixed>|null>
      */
     public function getDocs(string $index, iterable $ids): array
     {
-        $body = json_encode(['ids' => JsonBatches::ids($ids)], JSON_THROW_ON_ERROR);
-        /** @var list<array<string, mixed>|null> */
-        return $this->requestJson('POST', self::route($index, 'documents/get'), $body)['docs'] ?? [];
+        $docs = [];
+        foreach (array_chunk(JsonBatches::ids($ids), self::MAX_GET_DOCS) ?: [[]] as $some) {
+            array_push($docs, ...$this->getSomeDocs($index, $some));
+        }
+        return $docs;
+    }
+
+    /**
+     * @param list<int|string> $ids
+     * @return list<array<string, mixed>|null>
+     */
+    private function getSomeDocs(string $index, array $ids): array
+    {
+        $body = json_encode(['ids' => $ids], JSON_THROW_ON_ERROR);
+        try {
+            /** @var list<array<string, mixed>|null> */
+            return $this->requestJson('POST', self::route($index, 'documents/get'), $body)['docs'] ?? [];
+        } catch (TalonHttpException $e) {
+            if (count($ids) < 2 || $e->errorCode !== 'answer_too_large') {
+                throw $e;
+            }
+        }
+        $half = intdiv(count($ids), 2);
+        return [...$this->getSomeDocs($index, array_slice($ids, 0, $half)), ...$this->getSomeDocs($index, array_slice($ids, $half))];
     }
 
     /**

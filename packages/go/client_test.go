@@ -160,6 +160,40 @@ func TestClientTCPAndUnixSocket(t *testing.T) {
 		t.Fatalf("GetDocs unexpected: %+v err=%v", batchDocs, err)
 	}
 
+	// More IDs than one call takes, and two documents that are too large for one answer.
+	if _, err := tcp.CreateIndex(ctx, "large", nil); err != nil {
+		t.Fatal(err)
+	}
+	body := strings.Repeat("large ", 1_500_000)
+	if _, err := tcp.Upsert(ctx, "large", []Doc{{ID: 1, Body: body}, {ID: 2, Body: body}}); err != nil {
+		t.Fatal(err)
+	}
+	many := []uint64{1}
+	for range [1500]int{} {
+		many = append(many, 7)
+	}
+	many = append(many, 2, 1)
+	large, err := tcp.GetDocs(ctx, "large", many)
+	if err != nil || len(large) != len(many) {
+		t.Fatalf("GetDocs of many: %d documents, err=%v", len(large), err)
+	}
+	for i, d := range large {
+		if (d == nil) != (many[i] == 7) || d != nil && d.ID != many[i] {
+			t.Fatalf("GetDocs of many: %d at %d", many[i], i)
+		}
+	}
+	if none, err := tcp.GetDocs(ctx, "large", nil); err != nil || len(none) != 0 {
+		t.Fatalf("GetDocs of none: %v err=%v", none, err)
+	}
+	_, err = tcp.Search(ctx, "large", strings.Repeat("a", 5<<20), nil)
+	var refused *TalonHttpError
+	if !errors.As(err, &refused) || refused.Status != 413 || !strings.Contains(err.Error(), "4 MiB at most") {
+		t.Fatalf("a search of 5 MiB: %v", err)
+	}
+	if err := tcp.DeleteIndex(ctx, "large"); err != nil {
+		t.Fatal(err)
+	}
+
 	if _, err := tcp.Upsert(ctx, "articles", []Doc{
 		{ID: 3, TenantID: 7, Category: "policy", Status: "active", Year: 2026, Code: "POL-03", Title: "Travel Policy", Body: "Book early."},
 	}); err != nil {

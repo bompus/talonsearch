@@ -54,6 +54,9 @@ const MAX_HTTP_BODY_BYTES: usize = 64 * 1024 * 1024;
 const MAX_QUESTION_BYTES: usize = 4 * 1024 * 1024;
 const MAX_HTTP_HEADER_BYTES: usize = 16 * 1024;
 const MAX_MSEARCH_BATCH: usize = 128;
+/// Documents that one call gets by their IDs, and bytes of their texts together.
+const MAX_GET_DOCS: usize = 1000;
+const MAX_GET_BYTES: usize = 16 * 1024 * 1024;
 const GET_OPTIONS: &str = "q, tenant_id, status, category, year_min, year_max, sort_by, limit, offset, need_exact_total, need_facets, enable_proximity_boost, highlight, highlight_pre, highlight_post, snippet_chars, include_docs, explain, profile, correct_typos, suggest_spelling, strict_syntax, w_title, w_code, w_body";
 const COMPLETE_OPTIONS: &str = "q, tenant_id, status, category, year_min, year_max, limit";
 
@@ -2768,16 +2771,33 @@ fn dispatch_http(
             }
         }
         ("POST", Some("documents"), Some("get")) => {
+            let too_many = |json_buf: &mut Vec<u8>| {
+                write_json_err(json_buf, TooLong::Ids.code(), &TooLong::Ids.to_string());
+                ("400 Bad Request", None)
+            };
+            if lists::too_many_ids(body).is_some() {
+                return too_many(json_buf);
+            }
             let ids = match parse_ids_body(mapper, body) {
+                Ok(ids) if ids.len() > MAX_GET_DOCS => return too_many(json_buf),
                 Ok(ids) => ids,
                 Err(e) => {
                     write_json_err(json_buf, "invalid_body", &e);
                     return ("400 Bad Request", None);
                 }
             };
+            let Some(docs) = eng.get_refs_within(&ids, MAX_GET_BYTES) else {
+                let most = MAX_GET_BYTES >> 20;
+                write_json_err(
+                    json_buf,
+                    "answer_too_large",
+                    &format!("these documents have more than {most} MiB of text together; get fewer of them in one call"),
+                );
+                return ("413 Payload Too Large", None);
+            };
             let resp = DocsResp {
                 ok: true,
-                docs: Mapped { mapper: Arc::clone(eng.mapper()), inner: eng.get_refs(&ids) },
+                docs: Mapped { mapper: Arc::clone(eng.mapper()), inner: docs },
             };
             let _ = serde_json::to_writer(&mut *json_buf, &resp);
             ("200 OK", None)

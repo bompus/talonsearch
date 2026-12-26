@@ -220,6 +220,19 @@ try {
     assertTrue(($docs[0]['id'] ?? 0) === 1 && ($docs[1]['id'] ?? 0) === 2 && $docs[2] === null, 'getDocs batch');
 
     assertTrue($http->searchIds('articles', 'family | disciplinary') === ['total_hits' => 2, 'ids' => [1, 2]], 'searchIds with numbers');
+    // More IDs than one call takes, and two documents that are too large for one answer.
+    $http->createIndex('large');
+    $http->upsert('large', array_map(static fn(int $id) => ['id' => $id, 'body' => str_repeat('large ', 1_500_000)], [1, 2]));
+    $many = [1, ...array_fill(0, 1500, 7), 2, 1];
+    $large = array_map(static fn(?array $d) => $d['id'] ?? 7, $http->getDocs('large', $many));
+    assertTrue($large === $many && $http->getDocs('large', []) === [], 'getDocs of many and large documents');
+    try {
+        $http->search('large', str_repeat('a', 5 << 20));
+        assertTrue(false, 'a search of 5 MiB is refused');
+    } catch (TalonHttpException $e) {
+        assertTrue($e->status === 413 && str_contains($e->getMessage(), '4 MiB at most'), "a search of 5 MiB: {$e->getMessage()}");
+    }
+    $http->deleteIndex('large');
 
     $http->upsert('articles', [
         [

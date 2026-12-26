@@ -84,6 +84,8 @@ interface BunGlobalLike {
 const JSON_TYPE = "application/json; numbers=javascript";
 const TEXT_DECODER = new TextDecoder();
 const MAX_POOLED_BODY_BYTES = 60 * 1024;
+/** The most that the server takes in one `documents/get`. */
+const MAX_GET_DOCS = 1000;
 
 interface PendingUnixReq {
   resolve: (res: { status: number; statusText: string; body: string }) => void;
@@ -602,14 +604,33 @@ export class TalonHttpClient {
     }
   }
 
+  /**
+   * One entry for each ID, in the same order, and `null` where there is no document. Asks for more
+   * than 1,000 documents, or for very large ones, in several requests.
+   */
   async getDocs<D extends object = DocInput>(index: string, ids: DocId[]): Promise<(D | null)[]> {
     ids.forEach(assertDocId);
-    const resp = await this.requestJson<{ ok: boolean; docs: (D | null)[] }>(
-      "POST",
-      `/indexes/${encodeURIComponent(index)}/documents/get`,
-      { ids },
-    );
-    return resp.docs;
+    const docs: (D | null)[] = [];
+    let at = 0;
+    do {
+      docs.push(...(await this.getSomeDocs<D>(index, ids.slice(at, at + MAX_GET_DOCS))));
+      at += MAX_GET_DOCS;
+    } while (at < ids.length);
+    return docs;
+  }
+
+  private async getSomeDocs<D>(index: string, ids: DocId[]): Promise<(D | null)[]> {
+    const route = `/indexes/${encodeURIComponent(index)}/documents/get`;
+    try {
+      return (await this.requestJson<{ docs: (D | null)[] }>("POST", route, { ids })).docs;
+    } catch (err) {
+      if (ids.length < 2 || !(err instanceof TalonHttpError) || err.code !== "answer_too_large") {
+        throw err;
+      }
+      const half = ids.length >> 1;
+      const first = await this.getSomeDocs<D>(index, ids.slice(0, half));
+      return first.concat(await this.getSomeDocs<D>(index, ids.slice(half)));
+    }
   }
 
   /** Deletes one document or many. IDs that are not stored are ignored. */

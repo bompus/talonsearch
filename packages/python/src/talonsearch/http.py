@@ -17,6 +17,9 @@ from ._batch import Doc, DocId, id_list, ids_request, json_batches, read_ids, va
 # Not only its end, as an index or a document can be called `search`.
 _READ_ROUTE = re.compile(r"/indexes/[^/]+/(search|msearch|complete|ids)")
 
+# The most that the server takes in one `documents/get`.
+_MAX_GET_DOCS = 1000
+
 
 class TalonHttpError(RuntimeError):
     """Typed HTTP error raised by TalonHttpClient on non-2xx responses."""
@@ -297,8 +300,25 @@ class TalonHttpClient:
             raise
 
     def get_docs(self, index: str, ids: Iterable[DocId]) -> list[dict[str, Any] | None]:
+        """One entry for each ID, in the same order, and None where there is no document.
+
+        Asks for more than 1,000 documents, or for very large ones, in several requests.
+        """
+        listed = id_list(ids)
+        docs: list[dict[str, Any] | None] = []
+        for at in range(0, max(len(listed), 1), _MAX_GET_DOCS):
+            docs += self._get_some_docs(index, listed[at : at + _MAX_GET_DOCS])
+        return docs
+
+    def _get_some_docs(self, index: str, ids: list[DocId]) -> list[dict[str, Any] | None]:
         route = self._index_route(index, "documents/get")
-        return self._request_json("POST", route, {"ids": id_list(ids)})["docs"]
+        try:
+            return self._request_json("POST", route, {"ids": ids})["docs"]
+        except TalonHttpError as exc:
+            if len(ids) < 2 or exc.code != "answer_too_large":
+                raise
+        half = len(ids) // 2
+        return self._get_some_docs(index, ids[:half]) + self._get_some_docs(index, ids[half:])
 
     def delete(self, index: str, ids: DocId | Iterable[DocId]) -> int:
         """Delete one document or many. IDs that are not stored are ignored."""

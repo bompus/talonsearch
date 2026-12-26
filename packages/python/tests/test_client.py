@@ -405,6 +405,20 @@ class TalonPythonClientTest(unittest.TestCase):
                     docs = http.get_docs("articles", [1, 2, 999999])
                     self.assertEqual([d["id"] if d else None for d in docs], [1, 2, None])
 
+                    # More IDs than one call takes, and two documents too large for one answer.
+                    http.create_index("large")
+                    http.upsert("large", [{"id": i, "body": "large " * 1_500_000} for i in (1, 2)])
+                    many = [1, *[7] * 1500, 2, 1]
+                    docs = http.get_docs("large", many)
+                    self.assertEqual([d["id"] if d else 7 for d in docs], many)
+                    self.assertEqual(http.get_docs("large", []), [])
+                    for client in (http, uds):
+                        with self.assertRaises(TalonHttpError) as refused:
+                            client.search("large", "a" * (5 << 20))
+                        self.assertEqual(refused.exception.status, 413)
+                        self.assertIn("4 MiB at most", str(refused.exception))
+                    http.delete_index("large")
+
                     http.upsert(
                         "articles",
                         [

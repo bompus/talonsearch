@@ -956,10 +956,25 @@ impl EngineCore {
 
     /// Fetch multiple stored documents by external `u64` IDs under one snapshot load.
     pub fn get_docs(&self, ids: &[u64]) -> Vec<Option<DocInput>> {
+        self.get_docs_within(ids, usize::MAX).unwrap_or_default()
+    }
+
+    /// The same, or `None` when the texts of these documents have more than `most` bytes together. A
+    /// single document is returned however large it is.
+    pub(crate) fn get_docs_within(
+        &self,
+        ids: &[u64],
+        most: usize,
+    ) -> Option<Vec<Option<DocInput>>> {
         self.maybe_refresh_reader();
         let s = self.snap.load();
         let mut docs = Vec::with_capacity(ids.len());
         let mut stored = Vec::new();
+        let mut bytes = 0;
+        let mut fits = |doc: &Option<DocInput>| {
+            bytes += doc.as_ref().map_or(0, DocInput::text_bytes);
+            bytes <= most || ids.len() == 1
+        };
         for (place, &id) in ids.iter().enumerate() {
             let doc = s.l0.get_doc(id);
             if doc.is_none() {
@@ -967,14 +982,20 @@ impl EngineCore {
                     stored.push((segment, internal, place));
                 }
             }
+            if !fits(&doc) {
+                return None;
+            }
             docs.push(doc);
         }
         // In the order of the stored blocks, so that each is unpacked once.
         stored.sort_unstable();
         for (segment, internal, place) in stored {
             docs[place] = s.segments[segment].get_doc_by_internal_id(internal);
+            if !fits(&docs[place]) {
+                return None;
+            }
         }
-        docs
+        Some(docs)
     }
 
     fn get_doc_in_snap(s: &EngineSnapshot, id: u64) -> Option<DocInput> {

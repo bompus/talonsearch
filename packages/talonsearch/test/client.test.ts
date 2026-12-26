@@ -591,6 +591,40 @@ describe("talonsearch client transports + hybrid state.shm sync", () => {
       expect(batchDocs.map((d) => d?.id ?? null)).toEqual([1, 10, null]);
       expect(liveReader.getDocs([1, 10, 999_999]).map((d) => d?.id ?? null)).toEqual([1, 10, null]);
 
+      // More IDs than one call takes, and two documents that are too large for one answer.
+      await http.createIndex("large");
+      await http.upsert(
+        "large",
+        [1, 2].map((id) => ({ id, body: "large ".repeat(1_500_000) })),
+      );
+      const asked = [1, ...Array<number>(1500).fill(7), 2, 1];
+      const large = await http.getDocs("large", asked);
+      expect(large.map((d) => d?.id ?? 7)).toEqual(asked);
+      expect(await http.getDocs("large", [])).toEqual([]);
+      const raw = (ids: number[]) =>
+        fetch(`http://127.0.0.1:${httpPort}/indexes/large/documents/get`, {
+          method: "POST",
+          body: JSON.stringify({ ids }),
+        });
+      for (const [ids, status, code, text] of [
+        [[1, 2], 413, "answer_too_large", "more than 16 MiB"],
+        [[1, 1], 413, "answer_too_large", "more than 16 MiB"],
+        [Array<number>(1001).fill(7), 400, "batch_too_large", "at most 1000 documents"],
+        [Array<number>(5000).fill(7), 400, "batch_too_large", "at most 1000 documents"],
+      ] as const) {
+        const res = await raw([...ids]);
+        expect([res.status, (await res.clone().json()) as { code: string }]).toMatchObject([
+          status,
+          { code },
+        ]);
+        expect(await res.text()).toContain(text);
+      }
+      expect((await raw([2])).status).toBe(200);
+      const tooLong = http.search("large", "a".repeat(5 << 20));
+      await expect(tooLong).rejects.toMatchObject({ status: 413, code: "payload_too_large" });
+      await expect(tooLong).rejects.toThrow("4 MiB at most");
+      await http.deleteIndex("large");
+
       const nativeBatch = liveReader.msearch([
         { q: "family", limit: 2, offset: 1, include_docs: true },
         { q: "pretty", limit: 2 },

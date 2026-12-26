@@ -462,14 +462,20 @@ impl EngineCore {
 
     /// Fetches documents by reference, checking the original ID on string-ID indexes.
     pub fn get_refs(&self, refs: &[DocRef]) -> Vec<Option<DocInput>> {
+        self.get_refs_within(refs, usize::MAX).unwrap_or_default()
+    }
+
+    /// The same, or `None` when the texts of these documents have more than `most` bytes together. A
+    /// single document is returned however large it is.
+    pub fn get_refs_within(&self, refs: &[DocRef], most: usize) -> Option<Vec<Option<DocInput>>> {
         let ids: Vec<u64> = refs.iter().map(|r| r.id).collect();
-        let mut docs = self.get_docs(&ids);
+        let mut docs = self.get_docs_within(&ids, most)?;
         for (doc, r) in docs.iter_mut().zip(refs) {
             if doc.as_ref().is_some_and(|d| !r.names(d)) {
                 *doc = None;
             }
         }
-        docs
+        Some(docs)
     }
 
     /// Deletes documents by reference and returns how many references were accepted.

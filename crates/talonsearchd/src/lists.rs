@@ -1,7 +1,7 @@
 //! Finds a list that is longer than a search may have before the search is read, which would keep all
 //! of the list in memory first.
 
-use crate::MAX_MSEARCH_BATCH;
+use crate::{MAX_GET_DOCS, MAX_MSEARCH_BATCH};
 use serde::de::{DeserializeSeed, Error, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::Deserializer;
 use std::cell::Cell;
@@ -17,6 +17,8 @@ const LEAST_BYTES: usize = 2 * MAX_QUERY_WORDS;
 pub(crate) enum TooLong {
     /// The searches of an `msearch`.
     Batch,
+    /// The IDs of documents to get.
+    Ids,
     /// The words in the field of this name.
     Words(&'static str),
 }
@@ -25,7 +27,7 @@ impl TooLong {
     /// For the `code` of the answer.
     pub(crate) const fn code(self) -> &'static str {
         match self {
-            Self::Batch => "batch_too_large",
+            Self::Batch | Self::Ids => "batch_too_large",
             Self::Words(_) => "invalid_query",
         }
     }
@@ -37,6 +39,10 @@ impl fmt::Display for TooLong {
             Self::Batch => {
                 write!(f, "msearch batch exceeds maximum of {MAX_MSEARCH_BATCH} requests")
             }
+            Self::Ids => write!(
+                f,
+                "one call gets at most {MAX_GET_DOCS} documents, and this one has more IDs; split them over several calls"
+            ),
             Self::Words(field) => write!(
                 f,
                 "invalid search: `{field}` has more than {MAX_QUERY_WORDS} words, which is the most that a search can have"
@@ -48,12 +54,21 @@ impl fmt::Display for TooLong {
 /// The first list in the body of a search or an `msearch` that is too long. Reads no further, and
 /// leaves all other faults to the reader of the search.
 pub(crate) fn too_long(body: &[u8]) -> Option<TooLong> {
+    look(body, At::Body)
+}
+
+/// The same for the IDs of documents to get.
+pub(crate) fn too_many_ids(body: &[u8]) -> Option<TooLong> {
+    look(body, At::Get)
+}
+
+fn look(body: &[u8], at: At) -> Option<TooLong> {
     if body.len() < LEAST_BYTES {
         return None;
     }
     let found = Cell::new(None);
     let mut text = serde_json::Deserializer::from_slice(body);
-    let _ = Look { at: At::Body, found: &found }.deserialize(&mut text);
+    let _ = Look { at, found: &found }.deserialize(&mut text);
     found.get()
 }
 
@@ -65,6 +80,8 @@ enum At {
     Body,
     Search,
     Query,
+    /// A list of IDs, or an object with them in `ids`.
+    Get,
     List(TooLong),
 }
 
@@ -93,6 +110,7 @@ impl<'de> Visitor<'de> for Look<'_> {
         let (list, most, item) = match self.at {
             At::Body => (TooLong::Batch, MAX_MSEARCH_BATCH, Some(At::Search)),
             At::List(list @ TooLong::Batch) => (list, MAX_MSEARCH_BATCH, Some(At::Search)),
+            At::Get | At::List(TooLong::Ids) => (TooLong::Ids, MAX_GET_DOCS, None),
             At::List(list) => (list, MAX_QUERY_WORDS, None),
             At::Search | At::Query => return Err(A::Error::custom("no list")),
         };
@@ -120,6 +138,7 @@ impl<'de> Visitor<'de> for Look<'_> {
                     At::List(TooLong::Words("exclude_terms"))
                 }
                 (At::Body | At::Search, "query") => At::Query,
+                (At::Get, "ids") => At::List(TooLong::Ids),
                 (At::Query, "terms") => At::List(TooLong::Words("terms")),
                 (At::Query, "needles") => At::List(TooLong::Words("needles")),
                 _ => {
@@ -162,6 +181,11 @@ mod tests {
             let body = |n: usize| [&pad, start, &list(item, n), "!"].concat();
             assert_eq!(too_long(body(most + 1).as_bytes()), Some(long), "{start}");
             assert_eq!(too_long(body(most).as_bytes()), None, "{start}");
+        }
+        for start in ["[", "{\"ids\":["] {
+            let body = |n: usize| [&pad, start, &list("7", n), "!"].concat();
+            assert_eq!(too_many_ids(body(1001).as_bytes()), Some(TooLong::Ids), "{start}");
+            assert_eq!(too_many_ids(body(1000).as_bytes()), None, "{start}");
         }
         for other in [
             format!(r#"{{"filter":{{"terms":[{}]}}}}"#, list("\"a\"", 2000)),

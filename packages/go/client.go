@@ -332,6 +332,8 @@ type SyncOptions struct {
 const (
 	maxBatchDocs  = 20_000
 	maxBatchBytes = 16 * 1024 * 1024
+	// The most that the server takes in one documents/get.
+	maxGetDocs = 1000
 )
 
 // eachBatch marshals docs (one document, or a slice) into JSON arrays small enough for one request.
@@ -815,19 +817,42 @@ func (c *TalonHttpClient) GetInto(ctx context.Context, index string, id, out any
 	return err == nil, err
 }
 
-// GetDocs returns one entry per ID, nil where there is no document.
+// GetDocs returns one entry per ID, nil where there is no document. It asks for more than 1,000
+// documents, or for very large ones, in several requests.
 func (c *TalonHttpClient) GetDocs(ctx context.Context, index string, ids []uint64) ([]*Doc, error) {
+	docs := make([]*Doc, 0, len(ids))
+	for {
+		some := ids[:min(len(ids), maxGetDocs)]
+		got, err := c.getSomeDocs(ctx, index, some)
+		if err != nil {
+			return nil, err
+		}
+		docs = append(docs, got...)
+		if ids = ids[len(some):]; len(ids) == 0 {
+			return docs, nil
+		}
+	}
+}
+
+func (c *TalonHttpClient) getSomeDocs(ctx context.Context, index string, ids []uint64) ([]*Doc, error) {
 	if ids == nil {
 		ids = []uint64{}
 	}
 	var out struct {
 		Docs []*Doc `json:"docs"`
 	}
-	body := map[string]any{"ids": ids}
-	if err := c.doJSON(ctx, http.MethodPost, indexRoute(index, "documents/get"), body, &out); err != nil {
+	err := c.doJSON(ctx, http.MethodPost, indexRoute(index, "documents/get"), map[string]any{"ids": ids}, &out)
+	var he *TalonHttpError
+	if len(ids) < 2 || !errors.As(err, &he) || he.Code != "answer_too_large" {
+		return out.Docs, err
+	}
+	half := len(ids) / 2
+	first, err := c.getSomeDocs(ctx, index, ids[:half])
+	if err != nil {
 		return nil, err
 	}
-	return out.Docs, nil
+	rest, err := c.getSomeDocs(ctx, index, ids[half:])
+	return append(first, rest...), err
 }
 
 // Delete removes documents by ID (integers or strings) and ignores IDs that are not stored.
