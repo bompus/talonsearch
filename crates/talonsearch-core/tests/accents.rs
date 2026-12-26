@@ -88,12 +88,35 @@ fn a_correction_names_the_word_as_typed_and_as_documents_write_it() {
     });
 }
 
+fn complete(engine: &TalonEngine, typed: &str) -> Vec<String> {
+    let (q, filter) = (typed.to_owned(), FilterSpec::default());
+    engine.complete(&CompleteRequest { q, filter, limit: 5 }).completions
+}
+
+#[test]
+fn german_words_with_an_e_for_the_dots_are_completed() {
+    let titles = [
+        "Mueller Oesterreich Goethe aktuell Aerger ausgeuebt",
+        "Baeuerin neuer Treue Abenteuer Quelle",
+        // Their stems start as that of `Mueller` does.
+        "Musik muss Museum Mutter Mus murmeln Mut munter",
+    ];
+    everywhere("dots", json!({ "stemmer": "german" }), &titles, |engine| {
+        for word in titles[..2].iter().flat_map(|t| t.split(' ')).map(str::to_lowercase) {
+            for end in 2..word.len() {
+                let typed = &word[..end];
+                let got = complete(engine, typed);
+                assert!(got.contains(&word) || typed == "mu", "{typed}: {got:?}");
+                assert!(got.iter().all(|w| w.starts_with(typed)), "{typed}: {got:?}");
+            }
+        }
+        assert_eq!(complete(engine, "muel"), ["mueller"]);
+        assert_eq!(complete(engine, "aktue"), ["aktuell"]);
+    });
+}
+
 #[test]
 fn a_completion_has_the_accents_that_were_typed_if_a_document_has_them() {
-    let complete = |engine: &TalonEngine, typed: &str| {
-        let (q, filter) = (typed.to_owned(), FilterSpec::default());
-        engine.complete(&CompleteRequest { q, filter, limit: 5 }).completions
-    };
     let titles = ["creme creme", "creme", "crème"];
     everywhere("complete", json!({}), &titles, |engine| {
         for (typed, want) in

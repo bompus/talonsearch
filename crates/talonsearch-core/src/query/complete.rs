@@ -12,7 +12,7 @@ use crate::analyzer::{
 };
 use crate::dict::{TermMeta, TermStringCache};
 use crate::doc::{DocInput, FilterSpec};
-use crate::fold::in_word;
+use crate::fold::{in_word, with_ending};
 use crate::memtable::L0Memtable;
 use crate::schema::{IndexSchema, StemmerMode};
 use crate::segment::{CachedFilter, MmapSegment, SegmentTombstones};
@@ -242,8 +242,10 @@ fn in_memory(
     if l0.is_empty() {
         return Vec::new();
     }
-    let is_asked =
-        |stem: &str| starts.iter().any(|s| stem.starts_with(s)) || short.iter().any(|s| s == stem);
+    let is_asked = |stem: &str| {
+        starts.iter().any(|s| stem.starts_with(s))
+            || short.binary_search_by(|s| s.as_str().cmp(stem)).is_ok()
+    };
     let mut found = Vec::new();
     for part in l0.read().iter() {
         for (stem, docs) in part.postings.iter().filter(|(stem, _)| is_asked(stem)) {
@@ -273,6 +275,27 @@ fn read_forms(doc: &DocInput, typed: &str, analyzer: Analyzer, forms: &mut Forms
             });
         }
     }
+}
+
+/// The words of an index that start with `typed`, as they are spelled there. Each segment gives those of
+/// about `MAX_WORDS` words at most.
+fn spelled_from(parts: &[Part<'_>], typed: &str) -> Vec<String> {
+    let mut found: Vec<String> =
+        parts.iter().flat_map(|part| part.l0.words(|word| word.starts_with(typed))).collect();
+    for infix in parts.iter().flat_map(|part| part.segments).map(|segment| segment.infix()) {
+        let before = found.len();
+        for block in infix.blocks_with_prefix(typed.as_bytes()) {
+            infix.for_each_in_block(block, typed.len()..usize::MAX, |word, _| {
+                if word.starts_with(typed.as_bytes()) {
+                    found.extend(std::str::from_utf8(word).map(str::to_owned));
+                }
+            });
+            if found.len() - before >= MAX_WORDS as usize {
+                break;
+            }
+        }
+    }
+    found
 }
 
 /// The start of a word as it was typed, and without its accents.
@@ -330,6 +353,12 @@ pub(crate) fn complete<'a>(
     // `people` has the stem of `person`.
     if english {
         short.extend(irregular_singulars(&typed).map(|one| analyzer.stem_owned(one)));
+    }
+    // In German, the stem of `mueller` has no `e`, and with a `b` behind it, `ausgeue` has one less too.
+    // Many other words can start as that stem does, so the words are looked for by their spelling.
+    let with_b = format!("{typed}b");
+    if schema.stemmer == StemmerMode::German && with_ending(&with_b, schema.stemmer) != with_b {
+        short.extend(spelled_from(parts, &typed).iter().map(|word| analyzer.stem_owned(word)));
     }
     let longer = |stem: &String| *stem != typed && stem.chars().count() >= typed.chars().count();
     starts.extend(stem_of_start(&typed).filter(longer));
