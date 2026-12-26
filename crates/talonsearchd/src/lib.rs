@@ -529,7 +529,7 @@ struct FlatSearchBody {
 }
 
 #[derive(Debug, Deserialize)]
-#[serde(untagged)]
+#[serde(untagged, deny_unknown_fields)]
 enum MultiSearchBody {
     Wrapped { requests: Vec<FlatSearchBody> },
     Bare(Vec<FlatSearchBody>),

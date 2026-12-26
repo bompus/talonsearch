@@ -75,20 +75,15 @@ pub extern "C" fn talon_last_error() -> *const c_char {
     })
 }
 
+/// Refuses unknown fields, because it does not see that one of them is repeated.
 #[derive(Debug, Deserialize)]
-#[serde(tag = "op", rename_all = "snake_case")]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum FfiCommand {
     Search {
         request: SearchRequest,
     },
-    SearchParsed {
-        #[serde(flatten)]
-        req: ParsedSearchRequest,
-    },
-    Complete {
-        #[serde(flatten)]
-        req: CompleteRequest,
-    },
+    SearchParsed(ParsedSearchRequest),
+    Complete(CompleteRequest),
     /// One `doc`, or many in `docs`. The engine picks the write path for the batch size.
     Upsert {
         #[serde(default)]
@@ -130,7 +125,7 @@ pub enum FfiCommand {
         ids: Vec<DocRef>,
     },
     /// Returns once every write that finished before the call survives a power loss.
-    Persist,
+    Persist {},
     FlushL0 {
         #[serde(default = "default_threads")]
         threads: usize,
@@ -139,7 +134,7 @@ pub enum FfiCommand {
         #[serde(default = "default_threads")]
         threads: usize,
     },
-    Stats,
+    Stats {},
 }
 
 #[derive(Debug, Serialize)]
@@ -311,7 +306,7 @@ pub fn execute_ffi_command(engine: &TalonEngine, cmd: FfiCommand) -> FfiResponse
             }
             FfiResponse::ok_search(mapped(engine, engine.search(&request)))
         }
-        FfiCommand::SearchParsed { req } => {
+        FfiCommand::SearchParsed(req) => {
             if let Some(ref fw) = req.field_weights {
                 if let Err(msg) = fw.validate() {
                     return FfiResponse::err_code("invalid_field_weights", msg);
@@ -323,7 +318,7 @@ pub fn execute_ffi_command(engine: &TalonEngine, cmd: FfiCommand) -> FfiResponse
             };
             FfiResponse::ok_search(mapped(engine, engine.search(&request)))
         }
-        FfiCommand::Complete { req } => FfiResponse {
+        FfiCommand::Complete(req) => FfiResponse {
             completions: Some(engine.complete(&req).completions),
             ..FfiResponse::empty_ok()
         },
@@ -375,7 +370,7 @@ pub fn execute_ffi_command(engine: &TalonEngine, cmd: FfiCommand) -> FfiResponse
             FfiResponse::ok_doc(engine.get_refs(&[id]).remove(0).map(|d| mapped(engine, d)))
         }
         FfiCommand::GetDocs { ids } => FfiResponse::ok_docs(mapped(engine, engine.get_refs(&ids))),
-        FfiCommand::Persist => match engine.sync_wal() {
+        FfiCommand::Persist {} => match engine.sync_wal() {
             Ok(()) => FfiResponse::empty_ok(),
             Err(e) => FfiResponse::err(e),
         },
@@ -387,7 +382,7 @@ pub fn execute_ffi_command(engine: &TalonEngine, cmd: FfiCommand) -> FfiResponse
             Ok(meta) => FfiResponse::ok_meta(meta),
             Err(e) => FfiResponse::err(e),
         },
-        FfiCommand::Stats => {
+        FfiCommand::Stats {} => {
             FfiResponse::ok_stats(engine.schema().clone(), engine.meta(), &engine.sizes())
         }
     }
@@ -903,6 +898,25 @@ mod tests {
                 (r#"{"op":"get_doc","id":1,"id":2}"#.into(), "id"),
                 (r#"{"op":"get_doc","op":"delete","id":1}"#.into(), "op"),
                 (format!(r#"{{"op":"update","id":1,"changes":{twice}}}"#), tenant),
+                (
+                    format!(
+                        r#"{{"op":"search","request":{{"query":{{"kind":"match_all"}}}},"filter":{{"{tenant}":1}},"filter":{{}}}}"#
+                    ),
+                    "filter",
+                ),
+                (r#"{"op":"search_parsed","query":"mug","x":1,"x":2}"#.into(), "x"),
+                (r#"{"op":"complete","q":"mu","x":1,"x":2}"#.into(), "x"),
+                (r#"{"op":"upsert","docs":[],"x":1,"x":2}"#.into(), "x"),
+                (r#"{"op":"sync_put","sync_id":"a","docs":[],"x":1,"x":2}"#.into(), "x"),
+                (r#"{"op":"sync_commit","sync_id":"a","x":1,"x":2}"#.into(), "x"),
+                (r#"{"op":"sync_abort","sync_id":"a","x":1,"x":2}"#.into(), "x"),
+                (r#"{"op":"delete","ids":[1],"x":1,"x":2}"#.into(), "x"),
+                (r#"{"op":"get_doc","id":1,"x":1,"x":2}"#.into(), "x"),
+                (r#"{"op":"get_docs","ids":[1],"x":1,"x":2}"#.into(), "x"),
+                (r#"{"op":"persist","x":1,"x":2}"#.into(), "x"),
+                (r#"{"op":"flush_l0","x":1,"x":2}"#.into(), "x"),
+                (r#"{"op":"compact","x":1,"x":2}"#.into(), "x"),
+                (r#"{"op":"stats","x":1,"x":2}"#.into(), "x"),
                 (
                     format!(r#"{{"op":"upsert","docs":[{{"id":2,"{tenant}":1,"{tenant}":2}}]}}"#),
                     tenant,
