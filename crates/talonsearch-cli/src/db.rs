@@ -1,6 +1,7 @@
 //! Database access behind the config's `source`: reading rows, listing tables, following changes.
 
 use crate::config::{fail, Mode, Source};
+use rustc_hash::FxHashSet;
 use serde_json::json;
 use std::borrow::Cow;
 use std::cell::Cell;
@@ -181,7 +182,8 @@ impl Database {
         }
     }
 
-    /// Reads documents from a source, stopping after `limit` when given.
+    /// Reads documents from a source, stopping after `limit` when given. Fails when a query returns an ID
+    /// again, as a join does without `GROUP BY`: only one of the rows could be kept.
     pub(crate) fn read_docs(
         &self,
         src: &Source,
@@ -217,6 +219,7 @@ impl Database {
             (None, None) => return Err(fail("source needs `table` or `query`")),
         };
         let mut layout: Option<RowLayout> = None;
+        let mut ids: FxHashSet<u64> = FxHashSet::default();
         let mut seen = 0usize;
         let mut enough = false;
         let res = self.query(&sql, |cols, row| {
@@ -233,7 +236,15 @@ impl Database {
             if reader.is_deleted(layout, cell) {
                 return Ok(());
             }
-            on_doc(reader.read_doc(layout, cell)?)
+            let doc = reader.read_doc(layout, cell)?;
+            if src.query.is_some() && !ids.insert(doc.id) {
+                let id = if doc.key.is_empty() { doc.id.to_string() } else { doc.key };
+                return Err(fail(format!(
+                    "the query returns the ID {id} more than once, and an index keeps one row for each; put the rows of an ID together, as with GROUP BY and {}",
+                    if ignore_case { "GROUP_CONCAT" } else { "string_agg" }
+                )));
+            }
+            on_doc(doc)
         });
         if enough {
             Ok(())

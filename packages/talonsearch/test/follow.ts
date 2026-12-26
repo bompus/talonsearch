@@ -551,6 +551,38 @@ export function databaseSuite(
       expect(run(dir, ["serve"], env).err).toContain("need the same `url`");
     }, 90_000);
 
+    test("refuses a query that returns an ID twice", () => {
+      const env = { DATABASE_URL: db.url };
+      db.exec("CREATE TABLE posts (id varchar(9) PRIMARY KEY, title varchar(50))");
+      db.exec("CREATE TABLE tags (post varchar(9), tag varchar(50))");
+      db.exec("INSERT INTO posts VALUES ('p1', 'One'), ('p2', 'Two')");
+      db.exec("INSERT INTO tags VALUES ('p1', 'red'), ('p2', 'green'), ('p2', 'blue')");
+      const together = pg ? "string_agg(tag, ' ')" : "GROUP_CONCAT(tag SEPARATOR ' ')";
+      const joined = (columns: string, group = ""): string =>
+        project(`twice-${label}`, {
+          indexes: {
+            posts: {
+              ...{ id_type: "string", fields: { body: "tags" } },
+              source: {
+                url: "$DATABASE_URL",
+                query: `SELECT p.id, p.title, ${columns} AS tags FROM posts p JOIN tags t ON t.post = p.id ${group}`,
+              },
+            },
+          },
+        });
+      const good = joined(together, "GROUP BY p.id, p.title");
+      expect(run(good, ["check"], env).json.ok).toBe(true);
+      expect(run(good, ["sync"], env).json.indexes[0].written).toBe(2);
+      const bad = joined("tag");
+      const why = "the query returns the ID p2 more than once";
+      expect(run(bad, ["check"], env).json.indexes[0].error).toContain(why);
+      expect(run(bad, ["sync"], env).err).toContain(why);
+      // What was there stays.
+      expect(run(bad, ["search", "posts", "green"]).json.total_hits).toBe(1);
+      expect(run(bad, ["sync", "--rebuild"], env).err).toContain(why);
+      expect(run(bad, ["search", "posts", "blue"]).json.total_hits).toBe(1);
+    }, 30_000);
+
     test.skipIf(pg)(
       "reads a table again when its columns have moved",
       async () => {

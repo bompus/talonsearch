@@ -51,14 +51,14 @@ echo '{"q":"mug","filter":{"status":"active"},"limit":5}' | talonsearch search p
 
 **Sources:**
 
-| Setting               | Meaning                                                                                      |
-| --------------------- | -------------------------------------------------------------------------------------------- |
-| `url`                 | `postgres://`, `mysql://` or `mariadb://`                                                    |
-| `table`               | Follows the table: each commit reaches the index as it happens                               |
-| `query`               | Any `SELECT`, for joins and computed columns. Run again every 15 minutes, or as `every` says |
-| `every`               | `30s`, `15m`, `6h` or `1d`. With `table`, re-reads it on a timer instead of following it     |
-| `soft_delete`         | A column marking deleted rows: any value except NULL, empty, `0`, `false` or `no`            |
-| `slot`, `publication` | PostgreSQL names to use, both `talonsearch` by default. Give each server its own `slot`      |
+| Setting               | Meaning                                                                                                                |
+| --------------------- | ---------------------------------------------------------------------------------------------------------------------- |
+| `url`                 | `postgres://`, `mysql://` or `mariadb://`                                                                              |
+| `table`               | Follows the table: each commit reaches the index as it happens                                                         |
+| `query`               | Any `SELECT`, for joins and computed columns, with one row for each ID. Run again every 15 minutes, or as `every` says |
+| `every`               | `30s`, `15m`, `6h` or `1d`. With `table`, re-reads it on a timer instead of following it                               |
+| `soft_delete`         | A column marking deleted rows: any value except NULL, empty, `0`, `false` or `no`                                      |
+| `slot`, `publication` | PostgreSQL names to use, both `talonsearch` by default. Give each server its own `slot`                                |
 
 Following a table needs logical replication. On PostgreSQL that is `wal_level = logical` and a role with `REPLICATION`; `serve` creates the slot and the publication. The role also runs `pg_control_system()`, `pg_walfile_name(pg_lsn)` and `pg_current_wal_insert_lsn()`, which every role may by default; where that was taken away, the error has the `GRANT` to run. A slot makes PostgreSQL keep changes until they are read, so drop it (`SELECT pg_drop_replication_slot('talonsearch')`) if you stop using it. On MySQL and MariaDB it is `binlog_format = ROW`, `binlog_row_image = FULL`, and `REPLICATION SLAVE` and `REPLICATION CLIENT` rights. The ID of a followed table cannot be a `BINARY(n)` column. With neither, set `every`.
 

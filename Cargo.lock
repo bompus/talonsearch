@@ -480,6 +480,7 @@ version = "0.1.0"
 dependencies = [
  "bun_malloc",
  "ring",
+ "rustc-hash",
  "serde",
  "serde_json",
  "talonsearch-cdc-common",

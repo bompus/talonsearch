@@ -340,8 +340,12 @@ fn cmd_check(cfg: &Config, names: &[String]) -> io::Result<()> {
         };
         let mut sample: Vec<DocInput> = Vec::new();
         let read = src.resolved_url().and_then(|u| Database::connect_info(&u)).and_then(|db| {
-            db.read_docs(src, &mapper, Some(3), |d| {
-                sample.push(d);
+            // All of a query, whose IDs must differ. Those of a table do.
+            let limit = src.query.is_none().then_some(3);
+            db.read_docs(src, &mapper, limit, |d| {
+                if sample.len() < 3 {
+                    sample.push(d);
+                }
                 Ok(())
             })
         });
