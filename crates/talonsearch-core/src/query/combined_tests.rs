@@ -3,7 +3,7 @@
 
 use crate::analyzer::{damerau_levenshtein_bounded, lowercase, Analyzer};
 use crate::codec::{from_whole_score, whole_score};
-use crate::combined::simplified;
+use crate::combined::simpler_phrase;
 use crate::doc::{
     CompleteRequest, DocInput, FieldMask, FieldWeights, FilterSpec, ParsedSearchRequest, QueryKind,
     SearchRequest, SearchResponse, SortBy,
@@ -20,6 +20,14 @@ const WORDS: [&str; 24] = [
     "care", "careful", "nurse", "nursing", "union", "draft", "ab", "abc", "bcd", "handbook",
     "handbok", "über", "lamp", "lantern",
 ];
+
+/// Each is in one document, so its list has a single entry and lies before most filters.
+const RARE: [&str; 12] =
+    ["xba", "xbo", "xda", "xdo", "xfa", "xfo", "xga", "xgo", "xka", "xko", "xma", "xmo"];
+
+fn all_words() -> impl Iterator<Item = &'static str> {
+    WORDS.into_iter().chain(RARE)
+}
 
 struct Random(u64);
 
@@ -73,7 +81,13 @@ impl Random {
         match self.below(10) {
             0..=2 => {
                 let require_all = self.below(3) == 0;
-                QueryKind::Terms { terms: self.words(3), require_all, field_mask, highlight }
+                let mut terms = self.words(3);
+                match self.below(12) {
+                    0 => terms.clear(),
+                    1 => terms.extend_from_within(..),
+                    _ => {}
+                }
+                QueryKind::Terms { terms, require_all, field_mask, highlight }
             }
             3 => QueryKind::Terms {
                 terms: vec![self.word()],
@@ -85,6 +99,10 @@ impl Random {
                 let slop = self.one(&[0, 0, 1, 3]);
                 let (mut terms, cut) = (self.words(3), self.below(2) == 0);
                 let (open_start, open_end) = (cut && self.below(3) > 0, cut && self.below(3) > 0);
+                if cut && self.below(4) == 0 {
+                    let word = self.word();
+                    terms = vec![word; 2 + self.below(3)];
+                }
                 let last = terms.len() - 1;
                 if open_start {
                     terms[0] = self.one(&["ave", "e", "s", "licy", "bc", "ern"]).to_owned();
@@ -95,7 +113,8 @@ impl Random {
                 QueryKind::Phrase { terms, slop, open_start, open_end, field_mask, highlight }
             }
             6 => {
-                let prefix = self.one(&["mu", "polic", "he", "h", "nurs", "ü", "zz"]).to_owned();
+                let prefix =
+                    self.one(&["mu", "polic", "he", "h", "nurs", "ü", "zz", "x", "x"]).to_owned();
                 QueryKind::Prefix { prefix, field_mask, highlight }
             }
             7 => {
@@ -200,7 +219,16 @@ impl World {
         };
         write(vec![every(0)]);
         for n in 0..segments as u64 {
-            write((1..each).map(|i| random.doc((i * 7 + n) * segments as u64 + n + 1)).collect());
+            let ids = (1..each).map(|i| (i * 7 + n) * segments as u64 + n + 1);
+            let mut new: Vec<DocInput> = ids.map(|id| random.doc(id)).collect();
+            if n == 0 {
+                for word in RARE {
+                    let at = random.below(new.len());
+                    new[at].body += " ";
+                    new[at].body += word;
+                }
+            }
+            write(new);
             engine.flush_l0(1).unwrap();
         }
         if in_memory > 0 {
@@ -226,7 +254,7 @@ impl World {
     }
 
     fn pattern(&self, wanted: impl Fn(&str) -> bool) -> FxHashSet<String> {
-        WORDS.iter().filter(|w| wanted(w)).map(|w| self.analyzer().stem_owned(w)).collect()
+        all_words().filter(|w| wanted(w)).map(|w| self.analyzer().stem_owned(w)).collect()
     }
 
     /// The lists of stems of which a document must have one each, for all but phrases.
@@ -339,15 +367,15 @@ impl World {
         for slot in &slots {
             let mut best: FxHashMap<u64, f32> = FxHashMap::default();
             for stem in slot {
-                let Some(word) = WORDS.iter().find(|w| self.analyzer().stem_owned(w) == *stem)
+                let Some(word) = all_words().find(|w| self.analyzer().stem_owned(w) == *stem)
                 else {
                     continue;
                 };
                 // A word with synonyms gives the sum of all, so it is asked for as a phrase, which counts
                 // more in the title.
-                let has_synonyms = self.synonyms && ["lamp", "lantern"].contains(word);
+                let has_synonyms = self.synonyms && ["lamp", "lantern"].contains(&word);
                 let one = if has_synonyms {
-                    phrase_of(vec![(*word).to_owned()])
+                    phrase_of(vec![word.to_owned()])
                 } else {
                     terms(&[word], false, FieldMask::All)
                 };
@@ -400,6 +428,9 @@ impl World {
         };
         match query {
             QueryKind::MatchAll => {}
+            QueryKind::Phrase { terms, open_end: true, .. } if terms.len() == 1 => {
+                return self.scores(&simpler_phrase(query.clone()), req);
+            }
             QueryKind::Phrase { open_start, open_end, .. } if *open_start || *open_end => {
                 add(self.cut_phrase_scores(query, req));
             }
@@ -424,10 +455,10 @@ impl World {
                 for stems in groups {
                     let mut best: FxHashMap<u64, f32> = FxHashMap::default();
                     for stem in stems {
-                        let known = |w: &&&str| self.analyzer().stem_owned(w) == stem;
-                        let Some(word) = WORDS.iter().find(known) else { continue };
+                        let known = |w: &&str| self.analyzer().stem_owned(w) == stem;
+                        let Some(word) = all_words().find(known) else { continue };
                         let one = QueryKind::Terms {
-                            terms: vec![(*word).to_owned()],
+                            terms: vec![word.to_owned()],
                             require_all: false,
                             field_mask: part.field_mask(),
                             highlight: false,
@@ -460,16 +491,8 @@ impl World {
                 && self.matches(query, d, req.field_weights, true)
         };
         let matched: Vec<&DocInput> = self.docs.values().filter(allowed).collect();
-        let simpler = simplified(req).unwrap();
-        let is_cut = |q: &QueryKind| matches!(q, QueryKind::Phrase { open_start, open_end, .. } if *open_start || *open_end);
-        let (sums, scored) =
-            if matches!(simpler.query, QueryKind::Combined { .. }) || is_cut(&simpler.query) {
-                (self.scores(&simpler.query, req), super::plan::has_score(&simpler.query))
-            } else {
-                let whole = |(id, score)| (id, whole_score(score));
-                let is_all = matches!(simpler.query, QueryKind::MatchAll);
-                (self.ask(simpler.query, req).into_iter().map(whole).collect(), !is_all)
-            };
+        // From the query as it was asked: making it simpler must change nothing.
+        let (sums, scored) = (self.scores(query, req), super::plan::has_score(query));
         let score = |d: &DocInput| {
             if scored {
                 sums.get(&d.id).map_or(0.0, |s| from_whole_score(*s))
@@ -518,6 +541,10 @@ impl World {
                     assert!(off <= most, "{hit:?} {want:?} {}", text());
                 }
             }
+            if exact {
+                let explained = SearchRequest { explain: true, ..asked.clone() };
+                self.check_explained(&explained, &found);
+            }
             if exact || facets {
                 assert_eq!(found.total_hits, want.len() as u64, "{}", text());
             }
@@ -538,6 +565,37 @@ impl World {
     }
 }
 
+impl World {
+    /// An explanation changes no result, adds up, and names only what the document has where a part
+    /// that matches looked for it.
+    fn check_explained(&self, req: &SearchRequest, plain: &SearchResponse) {
+        let found = self.engine.search(req).unwrap();
+        let text = || serde_json::to_string(req).unwrap();
+        // In another order than by score, some searches give every hit the score 1.
+        let by_score = req.sort_by == SortBy::Relevance;
+        let score = |score: f32| if by_score { score } else { 1.0 };
+        let hits =
+            |r: &SearchResponse| r.hits.iter().map(|h| (h.id, score(h.score))).collect::<Vec<_>>();
+        assert_eq!(hits(&found), hits(plain), "{}", text());
+        for hit in &found.hits {
+            let explained = hit.explanation.as_ref().unwrap();
+            let is_near = |a: f32, b: f32| (a - b).abs() <= 1e-4 * a.abs().max(b.abs());
+            if super::plan::has_score(&req.query) {
+                let sum: f32 = explained.parts.iter().map(|p| p.score).sum();
+                let total = explained.total_score;
+                assert!(is_near(sum, total), "{sum} {total} {}", text());
+            }
+            if req.sort_by == SortBy::Relevance {
+                assert_eq!(explained.total_score.to_bits(), hit.score.to_bits(), "{}", text());
+            }
+            if explained.parts.iter().all(|p| p.score == 0.0) {
+                assert!(explained.terms.is_empty(), "{explained:?} {}", text());
+                assert!(explained.matched_fields.is_empty(), "{explained:?} {}", text());
+            }
+        }
+    }
+}
+
 /// `trees` random searches of an index.
 fn compare(world: &World, seed: u64, trees: usize) {
     let trees = trees * std::env::var("MORE").map_or(1, |m| m.parse().unwrap());
@@ -554,6 +612,8 @@ fn compare(world: &World, seed: u64, trees: usize) {
                 ..FilterSpec::default()
             },
             3 => FilterSpec { tenant_ids: Some(vec![0, 2]), ..FilterSpec::default() },
+            // Its documents come last.
+            4 => FilterSpec { tenant_id: Some(2), ..FilterSpec::default() },
             _ => FilterSpec::default(),
         };
         let weights = [
@@ -562,8 +622,25 @@ fn compare(world: &World, seed: u64, trees: usize) {
             FieldWeights { title: 0.0, code: 0.0, body: 1.0 },
         ];
         let sorts = [SortBy::YearDesc, SortBy::YearAsc, SortBy::IdAsc, SortBy::IdDesc];
+        let mut query = random.tree(0);
+        // The rare words with documents that come after them.
+        let only_last = filter.tenant_id == Some(2);
+        if only_last && random.below(2) == 0 {
+            let start = QueryKind::Prefix {
+                prefix: "x".to_owned(),
+                field_mask: FieldMask::All,
+                highlight: false,
+            };
+            query = QueryKind::Combined {
+                all: vec![],
+                any: vec![start, random.part(), random.part()],
+                none: vec![],
+                prefer: vec![query],
+                highlight: false,
+            };
+        }
         let req = SearchRequest {
-            query: random.tree(0),
+            query,
             filter,
             exclude_terms: if random.below(6) == 0 { vec![random.word()] } else { Vec::new() },
             field_weights: (random.below(4) == 0).then(|| random.one(&weights)),
@@ -1152,20 +1229,6 @@ fn single_words_before_the_filter_are_passed() {
 }
 
 #[test]
-fn text_with_too_many_parentheses_does_not_find_everything() {
-    let docs = [DocInput { id: 1, body: "mug".into(), ..DocInput::default() }];
-    let (dir, engine) = engine_with("combined_deep", &docs, true);
-    for deep in [9, 33, 5_000] {
-        let text = format!("{}absent* AND b{}", "(a* OR ".repeat(deep), ")".repeat(deep));
-        assert!(engine.search_parsed(&text, 10).unwrap().hits.is_empty(), "{deep}");
-        let text = format!("{}absent*{}", "(".repeat(deep), ")".repeat(deep));
-        assert!(engine.search_parsed(&text, 10).unwrap().hits.is_empty(), "{deep}");
-    }
-    drop(engine);
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[test]
 fn a_json_search_keeps_its_scores_parts_and_spelling_when_it_is_made_simpler() {
     let docs = [
         DocInput { id: 1, body: "leaving leader attendance".into(), ..DocInput::default() },
@@ -1251,24 +1314,6 @@ fn an_explanation_names_a_word_only_where_its_part_looked() {
 }
 
 #[test]
-fn an_explanation_adds_up_in_every_order() {
-    let docs = [DocInput { id: 1, body: "paid leave overtime".into(), ..DocInput::default() }];
-    for flush in [false, true] {
-        let (dir, engine) = engine_with("combined_order", &docs, flush);
-        for sort_by in [SortBy::Relevance, SortBy::IdAsc, SortBy::YearDesc] {
-            let query = parse_query("\"paid leave\" AND over*", 10);
-            let found = engine.search(&SearchRequest { explain: true, sort_by, ..query }).unwrap();
-            let explained = found.hits[0].explanation.as_ref().unwrap();
-            let sum = explained.parts.iter().map(|p| whole_score(p.score)).sum();
-            assert_eq!(explained.total_score, from_whole_score(sum), "{sort_by:?}");
-            assert!(explained.parts.iter().all(|p| p.score > 0.0));
-        }
-        drop(engine);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-}
-
-#[test]
 fn an_excluded_document_corrects_no_word() {
     let doc = |id, title: &str, body: &str| DocInput {
         id,
@@ -1301,6 +1346,38 @@ fn an_excluded_document_corrects_no_word() {
             };
             assert_eq!(run(ask(false)).did_you_mean.as_deref(), want, "{query}");
             assert_eq!(run(ask(true)).corrected.is_empty(), want.is_none(), "{query}");
+        }
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[test]
+fn text_with_too_many_parentheses_does_not_find_everything() {
+    let docs = [DocInput { id: 1, body: "mug".into(), ..DocInput::default() }];
+    let (dir, engine) = engine_with("combined_deep", &docs, true);
+    for deep in [9, 33, 5_000] {
+        let text = format!("{}absent* AND b{}", "(a* OR ".repeat(deep), ")".repeat(deep));
+        assert!(engine.search_parsed(&text, 10).unwrap().hits.is_empty(), "{deep}");
+        let text = format!("{}absent*{}", "(".repeat(deep), ")".repeat(deep));
+        assert!(engine.search_parsed(&text, 10).unwrap().hits.is_empty(), "{deep}");
+    }
+    drop(engine);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn an_explanation_adds_up_in_every_order() {
+    let docs = [DocInput { id: 1, body: "paid leave overtime".into(), ..DocInput::default() }];
+    for flush in [false, true] {
+        let (dir, engine) = engine_with("combined_order", &docs, flush);
+        for sort_by in [SortBy::Relevance, SortBy::IdAsc, SortBy::YearDesc] {
+            let query = parse_query("\"paid leave\" AND over*", 10);
+            let found = engine.search(&SearchRequest { explain: true, sort_by, ..query }).unwrap();
+            let explained = found.hits[0].explanation.as_ref().unwrap();
+            let sum = explained.parts.iter().map(|p| whole_score(p.score)).sum();
+            assert_eq!(explained.total_score, from_whole_score(sum), "{sort_by:?}");
+            assert!(explained.parts.iter().all(|p| p.score > 0.0));
         }
         drop(engine);
         let _ = std::fs::remove_dir_all(&dir);

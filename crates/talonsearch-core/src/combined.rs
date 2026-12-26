@@ -149,7 +149,7 @@ pub(crate) fn combine(mut lists: Lists) -> QueryKind {
 
 /// A phrase of one word that is cut at its end is a search for the start of a word, and one that is cut
 /// at both ends for a part of it.
-fn simpler_phrase(query: QueryKind) -> QueryKind {
+pub(crate) fn simpler_phrase(query: QueryKind) -> QueryKind {
     match query {
         QueryKind::Phrase {
             mut terms, open_start, open_end: true, field_mask, highlight, ..
