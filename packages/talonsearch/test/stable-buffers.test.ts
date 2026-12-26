@@ -141,7 +141,20 @@ for (const [name, Index] of [
         }
       };
       const filters: unknown[] = keys.flatMap((key) => values.map((v) => ({ [key]: v })));
-      filters.push(undefined, null, {}, [], "status", 7);
+      filters.push(undefined, null, {});
+      class Scope {
+        tenant_id = 7;
+      }
+      const none = ["", "status", 0, 7, 0n, NaN, true, false, [], [7], () => 7, Symbol("s")];
+      const objects = [new Map([["tenant_id", 7]]), new Set(), new Scope(), Object.create({})];
+      for (const filter of [...none, ...objects] as object[]) {
+        for (const limit of [256, 257]) {
+          expect(outcome(filter, limit, "relevance")).toContain("`filter` must be a plain object");
+        }
+        expect(() => index.msearch([{ q: "alpha", filter }])).toThrow("must be a plain object");
+        const all = { query: { kind: "match_all" as const }, filter };
+        expect(() => index.searchStructured(all)).toThrow("must be a plain object");
+      }
       filters.push({ tenant_id: 7, category: null }, { status: "acme", year_min: null });
       for (const filter of filters) {
         for (const sort of ["relevance", "id_asc"] as const) {

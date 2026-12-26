@@ -240,7 +240,7 @@ class TalonHttpClient:
         ``allow_empty``. ``filter`` limits which documents may be deleted. Returns
         ``{"written": n, "unchanged": n, "deleted": n}``.
         """
-        body = {"filter": filter} if filter else {}
+        body = {} if filter is None else {"filter": filter}
         sync_id = self._request_json("POST", self._index_route(index, "sync"), body)["sync_id"]
         route = self._index_route(index, f"sync/{sync_id}")
         try:

@@ -1918,6 +1918,9 @@ mod tests {
 
         // 7. Unknown filter key must fail serde deserialization (fail-closed)
         assert!(serde_json::from_str::<FilterSpec>(r#"{"tenant":7}"#).is_err());
+        for not_an_object in ["[]", "[7]", "\"\"", "0", "false", "null"] {
+            assert!(serde_json::from_str::<FilterSpec>(not_an_object).is_err(), "{not_an_object}");
+        }
 
         drop(reader);
         drop(writer);

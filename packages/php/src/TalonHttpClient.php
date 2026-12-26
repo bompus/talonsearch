@@ -97,10 +97,9 @@ final class TalonHttpClient
     public function search(string $index, string $query, array $options = []): array
     {
         JsonBatches::checkSearchOptions($options);
-        $payload = ['q' => $query] + array_filter($options, static fn(mixed $v): bool => $v !== null);
-        if (($payload['filter'] ?? null) === []) {
-            $payload['filter'] = new \stdClass();
-        }
+        $payload = JsonBatches::dropEmptyFilter(
+            ['q' => $query] + array_filter($options, static fn(mixed $v): bool => $v !== null),
+        );
         return $this->requestJson(
             'POST',
             '/indexes/' . rawurlencode($index) . '/search',
@@ -117,7 +116,7 @@ final class TalonHttpClient
         return $this->requestJson(
             'POST',
             '/indexes/' . rawurlencode($index) . '/search',
-            json_encode($request, JSON_THROW_ON_ERROR),
+            json_encode(JsonBatches::dropEmptyFilter($request), JSON_THROW_ON_ERROR),
         );
     }
 
@@ -134,7 +133,7 @@ final class TalonHttpClient
         return $this->requestJson(
             'POST',
             '/indexes/' . rawurlencode($index) . '/msearch',
-            json_encode(['requests' => array_values($requests)], JSON_THROW_ON_ERROR),
+            json_encode(['requests' => array_map(JsonBatches::dropEmptyFilter(...), array_values($requests))], JSON_THROW_ON_ERROR),
         );
     }
 

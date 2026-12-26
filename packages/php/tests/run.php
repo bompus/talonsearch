@@ -351,7 +351,7 @@ try {
                         return $e::class . ': ' . $e->getMessage();
                     }
                 };
-                $filters = [null, [], ['status'], ['tenant_id' => 7, 'category' => null], ['status' => 'acme', 'year_min' => null]];
+                $filters = [null, [], ['status'], [7], '', 'status', 0, 7, 0.0, false, true, new \stdClass(), new \ArrayObject(['tenant_id' => 7]), ['tenant_id' => 7, 'category' => null], ['status' => 'acme', 'year_min' => null]];
                 foreach ($keys as $key) {
                     foreach ($values as $value) {
                         $filters[] = [$key => $value];
@@ -363,6 +363,14 @@ try {
                         assertTrue($fast === $slow, 'FFI filter ' . var_export([$fields, $filter, $order, $fast, $slow], true));
                     }
                 }
+                foreach ([256, 257] as $limit) {
+                    foreach (['', 'status', 0, 7, 0.0, false, true, new \stdClass(), new \ArrayObject(['tenant_id' => 7])] as $filter) {
+                        assertTrue($outcome($filter, $limit, 'id_asc') === 'InvalidArgumentException: filter must be an associative array', 'FFI refuses a filter that is none');
+                    }
+                    assertTrue(str_contains((string) json_encode($outcome([7], $limit, 'id_asc')), 'must be an object, not an array'), 'FFI refuses a list as a filter');
+                }
+                $all = ['query' => ['kind' => 'match_all'], 'filter' => []];
+                assertTrue($one->searchStructured($all)['total_hits'] === 4 && $one->msearch([$all])['results'][0]['total_hits'] === 4, 'FFI takes an empty filter');
                 if ($fields !== []) {
                     assertTrue(str_contains((string) json_encode($outcome(['category' => null], 256, 'relevance')), 'cannot be null'), 'FFI refuses a null filter');
                 }
@@ -386,6 +394,10 @@ try {
             assertTrue($badFilterType, 'FFI rejects non-array filter');
             $http->createIndex('tenants');
             $http->upsert('tenants', ['id' => 1, 'title' => 'embedded']);
+            $all = ['query' => ['kind' => 'match_all'], 'filter' => []];
+            assertTrue($http->searchStructured('tenants', $all)['total_hits'] === 1, 'HTTP takes an empty filter');
+            assertTrue($http->msearch('tenants', [$all])['results'][0]['total_hits'] === 1, 'HTTP takes an empty filter in msearch');
+            assertTrue($http->search('tenants', 'embedded', ['filter' => []])['total_hits'] === 1, 'HTTP takes an empty filter in search');
             $noTenant = static fn(mixed $v, bool $facets): array => ['filter' => ['tenant_id' => $v], 'need_facets' => $facets];
             foreach ([[null, false], [null, true], ['', false], ['', true]] as [$tenant, $facets]) {
                 foreach ([

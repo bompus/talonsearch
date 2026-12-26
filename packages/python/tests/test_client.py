@@ -196,7 +196,15 @@ class TalonPythonClientTest(unittest.TestCase):
 
                 filters: list[object] = [{k: v} for k in keys for v in values]
                 filters += [{"tenant_id": 7, "category": None}, {"status": "acme", "year_min": None}]
-                filters += [None, {}, ["status"], "status", 7]
+                filters += [None, {}]
+                for flt in ("", "status", 0, 7, False, True, 0.0, [], ["status"], [7], (), [{}]):
+                    filters.append(flt)
+                    for limit in (256, 257):
+                        with self.assertRaisesRegex(RuntimeError, "`filter` must be an object"):
+                            idx.search("alpha", filter=flt, limit=limit)
+                    with self.assertRaisesRegex(RuntimeError, "`filter` must be an object"):
+                        idx.sync([{"id": 1, names["title"]: "alpha"}], filter=flt)
+                self.assertEqual(idx.stats()["documents"], len(rows))
                 for flt in filters:
                     for order in ("relevance", "id_asc"):
                         with self.subTest(fields=fields, filter=flt, order=order):
@@ -403,6 +411,13 @@ class TalonPythonClientTest(unittest.TestCase):
                             ]
                             for f in futs:
                                 self.assertEqual(f.result()["hits"][0]["id"], 10)
+
+                        # Nor does a filter that is none.
+                        for flt in ("", 0, False, [], [7]):
+                            with self.assertRaisesRegex(TalonHttpError, "`filter` must be an object"):
+                                http.search("articles", "family", filter=flt)
+                            with self.assertRaisesRegex(TalonHttpError, "`filter` must be an object"):
+                                http.sync("articles", [], filter=flt, allow_empty=True)
 
                         # A tenant without a value never means every tenant.
                         http.create_index("tenants")

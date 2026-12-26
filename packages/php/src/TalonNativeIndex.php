@@ -338,7 +338,7 @@ final class TalonNativeIndex
      */
     public function searchStructured(array $request): array
     {
-        return $this->execJson(['op' => 'search', 'request' => $request])['search'];
+        return $this->execJson(['op' => 'search', 'request' => JsonBatches::dropEmptyFilter($request)])['search'];
     }
 
     /**

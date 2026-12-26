@@ -314,7 +314,7 @@ class TalonNativeIndex:
             raise ValueError("query must not contain NUL bytes")
         lim = max(1, int(limit))
         off = max(0, int(offset))
-        flt = filter or {}
+        flt = {} if filter is None else filter
         sort = _FAST_SORTS.get("relevance" if sort_by is None else sort_by)
         if (
             lim <= _FAST_MAX_LIMIT
@@ -396,7 +396,7 @@ class TalonNativeIndex:
             "suggest_spelling": suggest_spelling,
             "strict_syntax": strict_syntax,
         }
-        if flt:
+        if filter is not None:
             cmd["filter"] = flt
         if exclude_terms:
             cmd["exclude_terms"] = exclude_terms
@@ -480,7 +480,7 @@ class TalonNativeIndex:
         ``allow_empty``. ``filter`` limits which documents may be deleted. Returns
         ``{"written": n, "unchanged": n, "deleted": n}``.
         """
-        sync_id = self._exec_json({"op": "sync_begin", "filter": filter or {}})["sync_id"]
+        sync_id = self._exec_json({"op": "sync_begin", "filter": {} if filter is None else filter})["sync_id"]
         try:
             for batch in json_batches(docs):
                 self._exec_raw(f'{{"op":"sync_put","sync_id":"{sync_id}","docs":{batch}}}')

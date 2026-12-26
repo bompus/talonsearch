@@ -68,7 +68,10 @@ const FAST_SORTS: Record<string, number | undefined> = Object.assign(Object.crea
 });
 const textEncoder = new TextEncoder();
 
-/** Whether the binary call can say exactly this. The engine reads any other filter as JSON. */
+/**
+ * Whether the binary call can say exactly this. The engine reads any other filter as JSON.
+ * `checkSearchOptions` has refused all but plain objects before.
+ */
 function isFastFilter(filter: object | null | undefined): boolean {
   let isFast = true;
   for (const key in filter) {

@@ -1,7 +1,10 @@
 use crate::analyzer::lowercase;
 use crate::mapping::DocMapper;
 use rustc_hash::FxHashSet;
-use serde::{de::Error, Deserialize, Deserializer, Serialize};
+use serde::de::value::MapAccessDeserializer;
+use serde::de::{Error, MapAccess, Visitor};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use std::fmt;
 
 pub const MAX_SEARCH_LIMIT: usize = 1000;
 pub const MAX_SEARCH_OFFSET: usize = 10_000;
@@ -169,7 +172,7 @@ impl FieldWeights {
 
 /// In JSON, every field but the tenant can be `null`, which means the same as leaving it out.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(deny_unknown_fields, remote = "Self")]
 pub struct FilterSpec {
     #[serde(default, deserialize_with = "given_tenant", skip_serializing_if = "Option::is_none")]
     pub tenant_id: Option<u32>,
@@ -191,6 +194,31 @@ pub struct FilterSpec {
     pub year_min: Option<u32>,
     #[serde(default)]
     pub year_max: Option<u32>,
+}
+
+impl Serialize for FilterSpec {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        Self::serialize(self, s)
+    }
+}
+
+/// Serde also takes an array for a struct. Then `[]` would mean no filter, and `[7]` a tenant.
+impl<'de> Deserialize<'de> for FilterSpec {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct Object;
+        impl<'de> Visitor<'de> for Object {
+            type Value = FilterSpec;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("an object of filters")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<FilterSpec, A::Error> {
+                FilterSpec::deserialize(MapAccessDeserializer::new(map))
+            }
+        }
+        d.deserialize_map(Object)
+    }
 }
 
 impl FilterSpec {

@@ -191,6 +191,13 @@ func TestAFilterMeansTheSameWithoutJSON(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
+		// The type of Filter lets only a request of your own have one that is no object.
+		for _, f := range []any{"", "status", 0, 7, false, true, []any{}, []any{7}} {
+			_, err := idx.SearchStructured(map[string]any{"query": map[string]any{"kind": "match_all"}, "filter": f})
+			if err == nil || !strings.Contains(err.Error(), "`filter` must be an object") {
+				t.Errorf("index %d, filter %#v: %v", n, f, err)
+			}
+		}
 		for _, f := range filters {
 			for _, order := range []string{"relevance", "id_asc"} {
 				fast, fastErr := idx.Search("alpha", &SearchOptions{Filter: f, SortBy: order, Limit: 256})

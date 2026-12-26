@@ -372,7 +372,13 @@ describe("talonsearch/handler (Fetch + Node adapters)", () => {
       for (const [decision, why] of [
         [undefined, "must return a Response or a plain object"],
         [false, "must return a Response or a plain object"],
+        ...[null, "", 0, [], new Map()].map(
+          (none) => [none, "must return a Response or a plain object"] as const,
+        ),
         [{ filter: secret }, "must return a plain object as the filter"],
+        ...[undefined, null, "", 0, 7, true, false, [], [7], new Map([["tenant_id", 7]])].map(
+          (filter) => [{ filter }, "must return a plain object as the filter"] as const,
+        ),
         [{ status: secret, tenant_id: undefined }, none("tenant_id")],
         [{ status: secret, invalid: null }, none("invalid")],
         // The engine refuses a blank tenant.

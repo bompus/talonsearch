@@ -69,7 +69,17 @@ final class JsonBatches
     public static function completeRequest(string $query, array $options): array
     {
         self::check('complete', $options, self::COMPLETE_OPTIONS);
-        $request = ['q' => $query] + array_filter($options, static fn(mixed $v): bool => $v !== null);
+        return self::dropEmptyFilter(['q' => $query] + array_filter($options, static fn(mixed $v): bool => $v !== null));
+    }
+
+    /**
+     * An empty PHP array becomes a JSON list, which is no filter for the engine.
+     *
+     * @param array<mixed> $request
+     * @return array<mixed>
+     */
+    public static function dropEmptyFilter(array $request): array
+    {
         if (($request['filter'] ?? null) === []) {
             unset($request['filter']);
         }
