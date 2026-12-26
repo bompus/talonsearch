@@ -4,7 +4,7 @@ use rayon::prelude::*;
 use rustc_hash::{FxBuildHasher, FxHashMap};
 use std::cmp::Ordering;
 use std::fs::File;
-use std::io::{self, BufReader, Cursor, Read};
+use std::io::{self, BufReader, Cursor, Read, Write};
 use std::sync::OnceLock;
 
 pub const FC_BLOCK: usize = 32;
@@ -1251,7 +1251,7 @@ impl NewTermDict {
                     raw.push(mft[plane]);
                 }
             }
-            zstd::encode_all(raw.as_slice(), DICT_ZSTD_LEVEL)
+            pack_checked(&raw)
         };
 
         let comp_chunks: Vec<Vec<u8>> = if num_chunks >= 4 {
@@ -1268,7 +1268,7 @@ impl NewTermDict {
             prev_tid = tid;
             m.write_to(&mut title_raw);
         }
-        let title_comp = zstd::encode_all(title_raw.as_slice(), DICT_ZSTD_LEVEL)?;
+        let title_comp = pack_checked(&title_raw)?;
 
         let total_chunks_bytes: usize = comp_chunks.iter().map(Vec::len).sum();
         let dir_bytes = (num_chunks + 1) * 8 + first_keys.len();
@@ -1301,6 +1301,14 @@ impl NewTermDict {
         out.extend_from_slice(&title_comp);
         Ok(out)
     }
+}
+
+/// Packs words with a checksum, which zstd compares when it unpacks them. A merge takes them over.
+fn pack_checked(raw: &[u8]) -> io::Result<Vec<u8>> {
+    let mut packer = zstd::stream::write::Encoder::new(Vec::new(), DICT_ZSTD_LEVEL)?;
+    packer.include_checksum(true)?;
+    packer.write_all(raw)?;
+    packer.finish()
 }
 
 fn open_infix<R: Read>(reader: R) -> io::Result<impl Read> {
@@ -1403,7 +1411,7 @@ impl InfixDict {
             prev_sm = i64::from(sm);
         }
 
-        zstd::encode_all(raw.as_slice(), DICT_ZSTD_LEVEL)
+        pack_checked(&raw)
     }
 
     /// The blocks of words that can start with `letter`.
@@ -1450,6 +1458,8 @@ impl InfixDict {
             acc_sm += delta;
             surface_meta.push(acc_sm as u32);
         }
+        // The checksum is after the last byte.
+        io::copy(&mut r, &mut io::sink())?;
 
         Ok(Self::new(surfaces, surface_meta))
     }

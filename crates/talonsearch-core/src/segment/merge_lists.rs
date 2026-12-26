@@ -345,7 +345,7 @@ impl SegmentLists<'_> {
             let until = room.next.iter().map(|&(place, _)| place).min().unwrap_or(GONE);
             let (reader, places) = (&mut room.readers[source], &self.places[source]);
             let source_segment = &self.sources[source];
-            while place < until {
+            loop {
                 reader.read_positions(source_segment, &mut room.positions);
                 for &position in &room.positions {
                     room.sum = room.sum.wrapping_add(checksum(place, position));
@@ -354,6 +354,9 @@ impl SegmentLists<'_> {
                 each(place, Counts { title, code, body }, &room.positions);
                 reader.slot += 1;
                 place = reader.find(source_segment, places);
+                if place >= until {
+                    break;
+                }
             }
             if place != GONE {
                 room.next.push((place, source));

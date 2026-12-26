@@ -293,7 +293,7 @@ pub struct SegmentMeta {
     pub raw_bytes: u64,
     /// `WORD_RULES` of the program that built the segment. 0 when it did not say.
     #[serde(default, skip_serializing_if = "is_zero")]
-    pub(crate) word_rules: u32,
+    pub word_rules: u32,
 }
 
 #[expect(clippy::trivially_copy_pass_by_ref, reason = "serde passes a reference")]
@@ -1459,7 +1459,10 @@ where
     let dict_dst = index_dir.join("docstore.dict");
     // Unlink any crash-leftover hard-linked dictionary before writing so an older segment's inode
     // can never be overwritten in place.
-    let _ = fs::remove_file(&dict_dst);
+    match fs::remove_file(&dict_dst) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
     let older = older_dict.and_then(|d| Some((d, fs::read(d.path).ok()?)));
     let is_enough = older.as_ref().is_some_and(|(d, bytes)| d.is_enough && !bytes.is_empty());
     let mut zstd_dict = Vec::new();
@@ -1692,6 +1695,7 @@ pub fn compact_segments_into_waves(
             keys.par_sort_unstable_by_key(|k| (k.tenant_id, k.status_key, k.year_rev, k.ext_id));
         });
         // A merge into several segments would read all lists for each of them.
+        let mut is_built = false;
         if is_last && emitted.len() == 1 {
             let merge = || {
                 merge_lists::build(
@@ -1699,24 +1703,22 @@ pub fn compact_segments_into_waves(
                 )
             };
             match catch_unwind(AssertUnwindSafe(merge)) {
-                Ok(built) => {
-                    if built?.is_some() {
-                        return Ok(());
-                    }
-                }
+                Ok(built) => is_built = built?.is_some(),
                 Err(_) => merge_lists::report("a list is damaged"),
             }
         }
-        build_ordered(
-            keys.len(),
-            keys.iter().map(|k| u64::from(k.raw_bytes)).sum(),
-            |places| read_for_merge(segments, tombstones, &keys[places]),
-            &seg_dir,
-            schema,
-            &pool,
-            threads,
-            older_dict,
-        )?;
+        if !is_built {
+            build_ordered(
+                keys.len(),
+                keys.iter().map(|k| u64::from(k.raw_bytes)).sum(),
+                |places| read_for_merge(segments, tombstones, &keys[places]),
+                &seg_dir,
+                schema,
+                &pool,
+                threads,
+                older_dict,
+            )?;
+        }
         if is_large {
             trim_allocator();
         }
@@ -3824,7 +3826,7 @@ mod tests {
     #[test]
     fn a_merge_notices_one_wrong_byte_in_a_list() {
         let (sources, built) = sources_with("byte", 100..300);
-        for file in ["postings.bin", "positions.bin"] {
+        for file in ["postings.bin", "positions.bin", "infix.zst"] {
             let path = sources.dir.join("seg_0").join(file);
             let right = std::fs::read(&path).unwrap();
             for at in (0..right.len()).step_by(right.len() / 60 + 1) {

@@ -925,17 +925,17 @@ mod tests {
         let text = "Children's running shoes, children RAN; ran-in 24h 3.5 e-mail o'clock état \
                     Équipées naïve straße STRASSE Ελλάδα 東京都 mice geese criteria indices leaves \
                     policies policy's universities relational x2 a_b foo.bar trabajadores niños";
-        let mut hasher = FxHasher::default();
+        let mut hasher = crc32fast::Hasher::new();
         for mode in [StemmerMode::English, StemmerMode::None, StemmerMode::Spanish] {
             let analyzer = Analyzer::new(mode);
             Analyzer::tokenize_raw_lower(text, |word, at| {
-                hasher.write(word.as_bytes());
-                hasher.write_u32(at);
-                analyzer.with_stem_lower(word, |stem| hasher.write(stem.as_bytes()));
+                hasher.update(word.as_bytes());
+                hasher.update(&at.to_le_bytes());
+                analyzer.with_stem_lower(word, |stem| hasher.update(stem.as_bytes()));
             });
         }
         // When this fails, raise `WORD_RULES` and put the new pair here.
-        assert_eq!((WORD_RULES, hasher.finish()), (1, 13_421_097_758_848_573_654));
+        assert_eq!((WORD_RULES, hasher.finalize()), (1, 2_297_221_400));
     }
 
     #[test]
