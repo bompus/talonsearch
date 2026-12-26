@@ -1,8 +1,8 @@
 //! `/indexes/:name/ids`: the IDs of all documents that a search matches.
 
 use crate::{
-    bad_search, parse_get_search_query, push_cors, refuse, refuse_other_options, write_json_err,
-    ConnGuard, HttpReply, IndexRegistry, Served,
+    bad_search, parse_get_search_query, percent_decode, push_cors, refuse, refuse_other_options,
+    write_json_err, ConnGuard, HttpReply, IndexRegistry, Served,
 };
 use std::io::{ErrorKind, Write};
 use std::sync::atomic::Ordering;
@@ -74,7 +74,7 @@ fn read_query(qs: &str, mapper: &DocMapper) -> Result<Asked, String> {
     // Without the limits of a search.
     let (limits, others): (Vec<&str>, Vec<&str>) =
         qs.split('&').partition(|pair| pair.starts_with("limit="));
-    let limit = limits.last().map(|pair| &pair["limit=".len()..]);
+    let limit = limits.last().map(|pair| percent_decode(&pair["limit=".len()..])).transpose()?;
     let limit = limit.filter(|v| !v.is_empty()).map(|v| {
         v.parse().map_err(|_| {
             format!("invalid `limit` query parameter {v:?}: expected unsigned integer")
@@ -461,6 +461,22 @@ mod tests {
         ] {
             let (head, _) = server.get("q=*", accept);
             assert_eq!(head.contains(PACKED_TYPE), is_packed, "{accept}{head}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_limit_in_a_query_string_can_be_encoded() {
+        let docs = (0..5).map(|id| DocInput { id, ..DocInput::default() }).collect();
+        let server = Server::new("encoded", IndexSchema::default(), docs);
+        for (limit, ids) in [("%31", Some(1)), ("1", Some(1)), ("%30", Some(0)), ("", Some(5))] {
+            let (head, body) = server.get(&format!("q=*&limit={limit}"), "");
+            let answer: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(answer["ids"].as_array().map(Vec::len), ids, "{limit}: {head}{answer}");
+        }
+        for limit in ["%3", "%zz", "%2D1", "x"] {
+            let (head, _) = server.get(&format!("q=*&limit={limit}"), "");
+            assert!(head.contains("400 Bad Request"), "{limit}: {head}");
         }
     }
 }
