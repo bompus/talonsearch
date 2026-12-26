@@ -89,12 +89,13 @@ impl<'a> Marks<'a> {
     ///
     /// Without a match in the body, the piece is its beginning, or the code when only that matches.
     pub(super) fn of(&self, title: &str, code: &str, body: &str, at: Option<u32>) -> Marked {
-        let in_title = self.find(title, 0, None);
+        let in_title = self.find(title, 0, None, usize::MAX);
         let marked = (!title.is_empty()).then(|| mark_all(title, &in_title, self.opts));
-        let in_body = self.find(body, 2, at);
+        let max = self.opts.max_chars;
+        let in_body = self.find(body, 2, at, max);
         let mut piece = self.piece(body, &in_body);
         if piece.is_none() && in_title.is_empty() {
-            piece = self.piece(code, &self.find(code, 1, None));
+            piece = self.piece(code, &self.find(code, 1, None, max));
         }
         (piece.or_else(|| opening(body, self.opts)), marked)
     }
@@ -103,8 +104,9 @@ impl<'a> Marks<'a> {
         (!found.is_empty()).then(|| best_piece(text, found, self.words.len(), self.opts))
     }
 
-    /// The matches in the text of a field. No phrase starts before the word `at`.
-    fn find(&self, text: &str, field: u32, at: Option<u32>) -> Vec<Found> {
+    /// The matches in the text of a field, of which `max` characters are shown at most. No phrase starts
+    /// before the word `at`.
+    fn find(&self, text: &str, field: u32, at: Option<u32>, max: usize) -> Vec<Found> {
         let searched = self.fields.has(field) && self.weights.is_none_or(|w| w.has(field));
         if text.is_empty() || self.words.is_empty() || !searched {
             return Vec::new();
@@ -116,10 +118,14 @@ impl<'a> Marks<'a> {
             HighlightMode::Typo(_) => self.stems(text, |stem| {
                 self.words.binary_search_by(|word| word.as_str().cmp(stem)).ok().map(|_| 0)
             }),
-            HighlightMode::Prefix => self.letters(text, |word, letters| word.starts_with(letters)),
+            HighlightMode::Prefix => {
+                self.letters(text, max, |word, letters| word.starts_with(letters))
+            }
             HighlightMode::Infix => {
                 // One letter alone is not looked for.
-                self.letters(text, |word, letters| letters.len() >= 2 && word.contains(letters))
+                self.letters(text, max, |word, letters| {
+                    letters.len() >= 2 && word.contains(letters)
+                })
             }
             HighlightMode::Phrase => {
                 let phrases = |from| {
@@ -153,8 +159,8 @@ impl<'a> Marks<'a> {
     }
 
     /// Every form of a word that fits one of the patterns. In a script without spaces, where a word goes on up to
-    /// the next sign, only the letters of the pattern, and so in a word longer than a snippet.
-    fn letters(&self, text: &str, fits: impl Fn(&str, &str) -> bool) -> Vec<Found> {
+    /// the next sign, only the letters of the pattern, and so in a word longer than `max` characters.
+    fn letters(&self, text: &str, max: usize, fits: impl Fn(&str, &str) -> bool) -> Vec<Found> {
         let mut found = Vec::new();
         let only_start = self.mode == HighlightMode::Prefix;
         for_each_token_span(text, |_, start, end| {
@@ -168,7 +174,7 @@ impl<'a> Marks<'a> {
                     return;
                 };
                 let alone = !word.is_ascii() && word.chars().any(is_word_alone);
-                if !alone && word.len() <= self.opts.max_chars {
+                if !alone && (word.len() <= max || word.chars().count() <= max) {
                     found.push((start, end, kind));
                     return;
                 }

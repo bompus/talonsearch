@@ -399,15 +399,15 @@ fn a_part_of_a_long_word_is_marked_with_all_its_accents() {
     let engine = TalonEngine::create_empty(&dir.0, schema).unwrap();
     // Longer than the snippet, or in a script without spaces.
     let long = "straßenbahnha\u{308}ltestellenüberdachungsträger";
-    let titles = [long, "น้ำดื่มสะอาด", "東京か\u{3099}くせい館", "ÉÉcafé公園", "하\u{11ab}국公"];
-    for (id, title) in (1..).zip(titles) {
-        engine.upsert_live(doc(id, title, "", "")).unwrap();
+    let bodies = [long, "น้ำดื่มสะอาด", "東京か\u{3099}くせい館", "ÉÉcafé公園", "하\u{11ab}국公"];
+    for (id, body) in (1..).zip(bodies) {
+        engine.upsert_live(doc(id, "", "", body)).unwrap();
     }
     for flush in [false, true] {
         if flush {
             engine.flush_l0(1).unwrap();
         }
-        for (query, title) in [
+        for (query, snippet) in [
             ("*haltes*", "straßenbahn<mark>ha\u{308}ltes</mark>tellenüberdachungsträger"),
             ("*sse*", "stra<mark>ße</mark>nbahnha\u{308}ltestellenüberdachungsträger"),
             ("*trager*", "straßenbahnha\u{308}ltestellenüberdachungs<mark>träger</mark>"),
@@ -423,8 +423,12 @@ fn a_part_of_a_long_word_is_marked_with_all_its_accents() {
             let asked =
                 ParsedSearchRequest { snippet_chars: Some(24), ..ParsedSearchRequest::default() };
             let hits = search_with(&engine, query, asked);
-            let shown: Vec<_> = hits.into_iter().filter_map(|h| h.highlighted_title).collect();
-            assert_eq!(shown, [title], "{query}");
+            assert_eq!(hits.len(), 1, "{query}");
+            let shown = hits[0].snippet.as_deref().unwrap();
+            // The long word is cut, but not what is marked of it.
+            let marked = |text: &str| text.split_inclusive("mark>").nth(1).map(str::to_owned);
+            assert_eq!(marked(shown), marked(snippet), "{query}: {shown}");
+            assert!(shown == snippet || snippet.contains("bahn"), "{query}: {shown}");
         }
     }
 }
@@ -579,6 +583,26 @@ fn a_snippet_has_the_place_with_the_most_phrases() {
             let req = SearchRequest { snippet_chars: Some(24), ..SearchRequest::default() };
             let snippet = shown(engine, typed(query), req).remove(0).1.unwrap();
             assert_eq!(snippet.matches("<mark>").count(), 2, "{query}: {snippet}");
+        }
+    });
+}
+
+#[test]
+fn only_a_word_longer_than_the_snippet_is_marked_in_part() {
+    // Of 23, 24 and 25 letters, each of two bytes.
+    let words = [23, 24, 25].map(|n| format!("здравствующ{}", "и".repeat(n - 11)));
+    let docs: Vec<_> = (1..).zip(&words).map(|(id, word)| doc(id, word, "", word)).collect();
+    in_memory_and_saved("long", &docs, |engine| {
+        for query in ["здрав*", "*дравс*"] {
+            for snippet_chars in [Some(24), None] {
+                let req = SearchRequest { snippet_chars, ..SearchRequest::default() };
+                for (word, (title, snippet)) in words.iter().zip(shown(engine, typed(query), req)) {
+                    let whole = format!("<mark>{word}</mark>");
+                    assert_eq!(title, whole, "{query}");
+                    let fits = word.chars().count() <= snippet_chars.unwrap_or(180);
+                    assert_eq!(snippet.unwrap() == whole, fits, "{query} {word}");
+                }
+            }
         }
     });
 }
