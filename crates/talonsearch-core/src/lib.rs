@@ -57,6 +57,7 @@ pub mod shm;
 mod snippet;
 mod source;
 mod syntax;
+mod text_query;
 mod upgrade;
 #[cfg(test)]
 mod views;

@@ -1,6 +1,7 @@
 use crate::analyzer::{as_typed, lowercase, words};
 use crate::doc::{FieldMask, QueryKind, SearchRequest, MAX_SEARCH_LIMIT};
 use crate::fold::in_word;
+use crate::text_query::{self, BuiltIn, Read, Tree};
 use rustc_hash::FxHashSet;
 
 fn parse_field_spec(spec: &str) -> FieldMask {
@@ -47,6 +48,25 @@ pub(crate) fn parse_noting_words<'q>(
     mut on_word: impl FnMut(&'q str),
 ) -> SearchRequest {
     let limit = limit.clamp(1, MAX_SEARCH_LIMIT);
+    if let Some((query, exclude_terms)) = as_written(input, &mut on_word) {
+        let enable_proximity_boost = matches!(query, QueryKind::Terms { .. });
+        return SearchRequest {
+            query,
+            exclude_terms,
+            limit,
+            enable_proximity_boost,
+            ..SearchRequest::default()
+        };
+    }
+    parse_tolerantly(input, limit, on_word)
+}
+
+/// Reads a text with signs that `text_query` understands and a search does not take yet.
+fn parse_tolerantly<'q>(
+    input: &'q str,
+    limit: usize,
+    mut on_word: impl FnMut(&'q str),
+) -> SearchRequest {
     let mut rest = input.trim();
     let mut field_mask = FieldMask::All;
     let make_req = |query: QueryKind, exclude_terms: Vec<String>, enable_proximity_boost: bool| {
@@ -237,6 +257,27 @@ pub(crate) fn parse_noting_words<'q>(
     )
 }
 
+/// The search that a simple text without a wrong sign stands for.
+fn as_written<'q>(
+    text: &'q str,
+    on_word: &mut impl FnMut(&'q str),
+) -> Option<(QueryKind, Vec<String>)> {
+    let read = text_query::read(text, &BuiltIn);
+    let Read { tree: Tree::One(query), exclude_terms, note: None, words, simple: true, pieces } =
+        read
+    else {
+        return None;
+    };
+    // `* *` finds nothing yet.
+    if query == QueryKind::MatchAll && exclude_terms.is_empty() && pieces > 1 {
+        return None;
+    }
+    if matches!(query, QueryKind::Terms { .. }) {
+        words.into_iter().for_each(on_word);
+    }
+    Some((query, exclude_terms))
+}
+
 /// Adds the words of `token`, which punctuation can separate, to the excluded ones.
 fn exclude(token: &str, exclude_terms: &mut Vec<String>) {
     exclude_terms.extend(words(token).map(as_typed));
@@ -317,7 +358,90 @@ fn try_parse_infix_query(rest: &str, field_mask: FieldMask) -> Option<(QueryKind
 
 #[cfg(test)]
 mod tests {
-    use super::parse_query;
+    use super::{as_written, parse_query, parse_tolerantly};
+    use crate::text_query::{read, BuiltIn};
+    use crate::{DocMapper, IndexSchema};
+
+    /// The next number of a fixed row of them.
+    fn next(state: &mut u64) -> usize {
+        *state ^= *state << 13;
+        *state ^= *state >> 7;
+        *state ^= *state << 17;
+        (*state >> 8) as usize
+    }
+
+    /// `text_query` reads what `strict_syntax` lets through as it was always read, and nothing else
+    /// is taken from it yet.
+    #[test]
+    fn simple_texts_are_read_as_before() {
+        const PIECES: [&str; 30] = [
+            "a",
+            "b-c",
+            "B",
+            "-",
+            "NOT",
+            "AND",
+            "OR",
+            "|",
+            "(",
+            ")",
+            "\"",
+            "*",
+            "*hi*",
+            "~",
+            "~1",
+            "*jk",
+            "@title",
+            "@(title,code)",
+            "@Body",
+            "@nope",
+            "title:x",
+            "!",
+            ":)",
+            "f(x)",
+            "\"d e\"",
+            "\"",
+            "é",
+            "@",
+            ",",
+            "not",
+        ];
+        let mapper = DocMapper::new(&IndexSchema::default());
+        let mut passed = 0usize;
+        let mut check = |text: &str| {
+            let (mut words, mut new_words) = (Vec::new(), Vec::new());
+            let old = parse_tolerantly(text, 5, |w| words.push(w));
+            let is_right = crate::syntax::check(text, &old, &mapper).is_ok();
+            let new = as_written(text, &mut |w| new_words.push(w));
+            let why = read(text, &BuiltIn).note.map(|n| (n.piece, n.why));
+            assert_eq!(new.is_some(), is_right, "{text:?}: {why:?}");
+            if let Some(new) = new {
+                assert_eq!(new, (old.query, old.exclude_terms), "{text:?}");
+                assert_eq!(new_words, words, "{text:?}");
+                passed += 1;
+            }
+        };
+        for a in PIECES {
+            for b in PIECES {
+                for c in PIECES {
+                    for gaps in 0..4 {
+                        let gap = |i: usize| if gaps >> i & 1 == 0 { " " } else { "" };
+                        check(&format!("{a}{}{b}{}{c}", gap(0), gap(1)));
+                    }
+                }
+            }
+        }
+        let mut state = 7;
+        for _ in 0..if cfg!(debug_assertions) { 300_000 } else { 5_000_000 } {
+            let mut text = String::new();
+            for _ in 0..3 + next(&mut state) % 7 {
+                text.push_str(PIECES[next(&mut state) % PIECES.len()]);
+                text.push_str(if next(&mut state) % 3 == 0 { "" } else { " " });
+            }
+            check(&text);
+        }
+        assert!(passed > 10_000, "{passed}");
+    }
 
     #[test]
     fn excluded_words_are_split_at_punctuation_after_any_search() {
