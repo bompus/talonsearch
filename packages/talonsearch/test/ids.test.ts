@@ -46,8 +46,8 @@ beforeAll(async () => {
 });
 
 afterAll(() => {
-  native?.close();
-  daemon?.kill("SIGTERM");
+  native.close();
+  daemon.kill("SIGTERM");
   fs.rmSync(dir, { recursive: true, force: true });
 });
 

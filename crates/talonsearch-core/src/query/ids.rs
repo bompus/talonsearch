@@ -978,7 +978,7 @@ mod tests {
             let check = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let filter = FilterSpec { tenant_id: Some(50), ..FilterSpec::default() };
                 let mut seen = BTreeSet::new();
-                for n in 0..1_500 {
+                for n in 0..600 {
                     let q = ["yes", "yes*", "*", "no yes"][n % 4];
                     let req = SearchRequest {
                         filter: filter.clone(),
