@@ -1,4 +1,5 @@
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -123,7 +124,7 @@ class TalonPythonClientTest(unittest.TestCase):
             missing = str(Path(tmp) / "missing.so")
             with (
                 mock.patch.dict(os.environ, {"TALONSEARCH_LIB_PATH": missing}),
-                self.assertRaisesRegex(FileNotFoundError, f"TALONSEARCH_LIB_PATH .*{missing}"),
+                self.assertRaisesRegex(FileNotFoundError, f"TALONSEARCH_LIB_PATH .*{re.escape(missing)}"),
             ):
                 TalonNativeIndex.version()
         with mock.patch.dict(os.environ, {"TALONSEARCH_LIB_PATH": ""}):
