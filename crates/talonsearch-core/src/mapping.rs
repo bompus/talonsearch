@@ -6,6 +6,7 @@
 use crate::analyzer::damerau_levenshtein_bounded;
 use crate::doc::{missing_tenant, DocInput, FilterSpec, SearchHit, SearchResponse};
 use crate::html;
+use crate::json::{read_json, read_json_object};
 use crate::schema::{IdType, IndexSchema, UnknownFields};
 use rayon::prelude::*;
 use serde::ser::{SerializeMap, SerializeSeq};
@@ -603,8 +604,11 @@ impl DocMapper {
             other => Err(format!("{label}: expected an object, got {}", kind_of(&other))),
         };
         if trimmed.starts_with(b"[") {
-            let items: Vec<Value> =
-                serde_json::from_slice(trimmed).map_err(|e| format!("invalid JSON array: {e}"))?;
+            let items = match read_json(trimmed) {
+                Ok(Value::Array(items)) => items,
+                Ok(_) => Vec::new(),
+                Err(e) => return Err(format!("invalid JSON array: {e}")),
+            };
             return items
                 .into_iter()
                 .enumerate()
@@ -619,13 +623,12 @@ impl DocMapper {
                 .filter(|(_, l)| !l.trim_ascii().is_empty())
                 .map(|(i, l)| {
                     let label = format!("line {}", i + 1);
-                    let v = serde_json::from_slice(l).map_err(|e| format!("{label}: {e}"))?;
+                    let v = read_json(l).map_err(|e| format!("{label}: {e}"))?;
                     object(label, v)
                 })
                 .collect();
         }
-        let v =
-            serde_json::from_slice(trimmed).map_err(|e| format!("invalid JSON document: {e}"))?;
+        let v = read_json(trimmed).map_err(|e| format!("invalid JSON document: {e}"))?;
         Ok(vec![object("document".to_owned(), v)?])
     }
 
@@ -662,7 +665,9 @@ impl DocMapper {
     /// Appends the documents of one NDJSON line to `out`. Any line but a single valid object goes
     /// through `parse_docs`, which takes arrays and explains what is wrong.
     pub(crate) fn parse_line(&self, line: &str, out: &mut Vec<DocInput>) -> Result<(), String> {
-        if let Some(doc) = serde_json::from_str(line).ok().and_then(|m| self.read_doc(&m).ok()) {
+        if let Some(doc) =
+            read_json_object(line.as_bytes()).ok().and_then(|m| self.read_doc(&m).ok())
+        {
             out.push(doc);
         } else {
             out.append(&mut self.parse_docs(line.as_bytes())?);

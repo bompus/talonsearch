@@ -39,8 +39,8 @@ use talonsearch_core::doc::{
 use talonsearch_core::schema::IndexSchema;
 use talonsearch_core::segment::SegmentMeta;
 use talonsearch_core::{
-    closest, default_threads, DocMapper, DocPatch, DocRef, Mapped, SearchResponse, SyncReport,
-    TalonEngine,
+    closest, default_threads, read_json, read_json_object, DocMapper, DocPatch, DocRef, Mapped,
+    SearchResponse, SyncReport, TalonEngine, UniqueFields,
 };
 
 const MAX_HTTP_BODY_BYTES: usize = 64 * 1024 * 1024;
@@ -376,7 +376,7 @@ struct MaintenanceBody {
 struct SyncBeginBody {
     /// Limits which documents the sync may delete.
     #[serde(default)]
-    filter: Value,
+    filter: UniqueFields,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -626,7 +626,7 @@ fn parse_search_json<T: serde::de::DeserializeOwned>(
             return Ok(v);
         }
     }
-    let mut v: Value = serde_json::from_slice(body).map_err(|e| e.to_string())?;
+    let mut v = read_json(body).map_err(|e| e.to_string())?;
     // Only for the error: a plain index reads most right searches above.
     let given = mapper.is_plain().then(|| v.clone());
     rewrite(&mut v)?;
@@ -648,7 +648,7 @@ fn msearch_items(v: &mut Value) -> impl Iterator<Item = (usize, &mut Value)> {
 
 /// Says what is wrong with the first request of a batch that cannot be read, as for a single one.
 fn wrong_msearch_request(body: &[u8], mapper: &DocMapper) -> Option<String> {
-    let mut v: Value = serde_json::from_slice(body).ok()?;
+    let mut v = read_json(body).ok()?;
     let mut items = msearch_items(&mut v).take(MAX_MSEARCH_BATCH);
     items.find_map(|(i, item)| {
         let read = mapper.rewrite_search(item).and_then(|()| {
@@ -2057,8 +2057,8 @@ fn write_sync_report(json_buf: &mut Vec<u8>, report: SyncReport) -> HttpReply {
 }
 
 fn parse_ids_body(mapper: &DocMapper, body: &[u8]) -> Result<Vec<DocRef>, String> {
-    let v: Value = serde_json::from_slice(body)
-        .map_err(|e| format!("invalid JSON: {e}. Expected {{\"ids\":[...]}}"))?;
+    let v =
+        read_json(body).map_err(|e| format!("invalid JSON: {e}. Expected {{\"ids\":[...]}}"))?;
     let ids = match v {
         Value::Object(mut o) => {
             o.remove("ids").ok_or_else(|| "missing `ids`. Expected {\"ids\":[...]}".to_owned())?
@@ -2076,8 +2076,7 @@ fn path_id(mapper: &DocMapper, raw: &str) -> Result<DocRef, String> {
 /// Reads a partial document whose ID comes from the URL.
 fn single_patch(mapper: &DocMapper, raw_id: &str, body: &[u8]) -> Result<DocPatch, String> {
     let id_text = percent_decode(&raw_id.replace('+', "%2B"))?;
-    let mut fields: Map<String, Value> =
-        serde_json::from_slice(body).map_err(|e| format!("invalid JSON object: {e}"))?;
+    let mut fields = read_json_object(body).map_err(|e| format!("invalid JSON object: {e}"))?;
     let (id, key) = mapper.parse_id(&Value::String(id_text.clone()))?;
     if let Some(v) = fields.get(mapper.id_name()) {
         if mapper.parse_id(v)?.0 != id {
@@ -2582,7 +2581,7 @@ fn dispatch_http(
                 serde_json::from_slice(body)
                     .map_err(|e| format!("invalid sync body: {e}. Expected {{\"filter\":{{...}}}}"))
             };
-            let scope = match parsed.and_then(|b| eng.mapper().read_filter(b.filter)) {
+            let scope = match parsed.and_then(|b| eng.mapper().read_filter(b.filter.0)) {
                 Ok(s) => s,
                 Err(e) => {
                     write_json_err(json_buf, "invalid_body", &e);

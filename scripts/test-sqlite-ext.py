@@ -236,6 +236,15 @@ def main() -> int:
         # Negative / NULL filter predicates fail closed (never match tenant 0 or all rows).
         assert con.execute("SELECT rowid FROM docs WHERE tenant_id = -1").fetchall() == []
         assert con.execute("SELECT rowid FROM docs WHERE year = -5").fetchall() == []
+        for repeated, field in (
+            ('{"tenant_id":10,"tenant_id":20}', "tenant_id"),
+            ('{"status":"a","status":"b"}', "status"),
+        ):
+            try:
+                rows = con.execute("SELECT rowid FROM docs WHERE filter = ?", (repeated,)).fetchall()
+                raise AssertionError(f"a repeated {field} in `filter` returned {rows}")
+            except sqlite3.OperationalError as e:
+                assert f"duplicate field `{field}` at line 1" in str(e), e
         for where in ("tenant_id = NULL", "tenant_id IN (NULL)", "tenant_id IS NULL", "filter = NULL"):
             for match in ("", "docs MATCH 'family' AND "):
                 rows = con.execute(f"SELECT rowid FROM docs WHERE {match}{where}").fetchall()

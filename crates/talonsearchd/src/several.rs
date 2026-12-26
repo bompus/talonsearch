@@ -7,10 +7,10 @@ use crate::{
     method_not_allowed, parse_complete_body, parse_http_search_body, refuse, spelling_hint,
     write_json_err, write_search_response_json, HttpReply, IndexRegistry,
 };
-use serde::de::{Error, MapAccess, SeqAccess, Visitor};
+use serde::de::{Error, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer};
 use serde_json::value::RawValue;
-use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::fmt;
 use std::time::Instant;
 use talonsearch_core::{SeveralIndexes, MAX_INDEXES};
@@ -49,27 +49,27 @@ impl<'de> Deserialize<'de> for Names {
     }
 }
 
-/// A body: the names in `indexes`, and the rest, which is that of a search in one index. Its fields stay
-/// text here, because that search reads them.
-struct NamesAndRest<'a>(Option<Names>, BTreeMap<String, &'a RawValue>);
+/// A body: the names in `indexes`, and those of its other fields.
+struct NamesAndRest(Option<Names>, BTreeSet<String>);
 
-impl<'de> Deserialize<'de> for NamesAndRest<'de> {
+impl<'de> Deserialize<'de> for NamesAndRest {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         struct Object;
         impl<'de> Visitor<'de> for Object {
-            type Value = NamesAndRest<'de>;
+            type Value = NamesAndRest;
 
             fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
                 f.write_str(EXAMPLE)
             }
 
             fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-                let (mut names, mut rest) = (None, BTreeMap::new());
+                let (mut names, mut rest) = (None, BTreeSet::new());
                 while let Some(key) = map.next_key::<String>()? {
                     let repeated = if key == "indexes" {
                         names.replace(map.next_value()?).is_some()
                     } else {
-                        rest.insert(key.clone(), map.next_value()?).is_some()
+                        let _: IgnoredAny = map.next_value()?;
+                        !rest.insert(key.clone())
                     };
                     if repeated {
                         return Err(A::Error::custom(format!("duplicate field `{key}`")));
@@ -84,17 +84,44 @@ impl<'de> Deserialize<'de> for NamesAndRest<'de> {
 
 const EXAMPLE: &str = r#"{"indexes":["first","second"],"q":"..."}"#;
 
+/// The body with blanks in place of `indexes`, so that an error in the rest names its place in the body.
+fn without_names(body: &[u8]) -> Result<Vec<u8>, String> {
+    #[derive(Deserialize)]
+    struct Body<'a> {
+        #[serde(borrow)]
+        indexes: &'a RawValue,
+    }
+    let Body { indexes } = serde_json::from_slice(body).map_err(|e| e.to_string())?;
+    let list = indexes.get();
+    let from = list.as_ptr().addr() - body.as_ptr().addr();
+    let is_blank = |b: &u8| b.is_ascii_whitespace();
+    // Before the list are a colon and the name, in which no quote can be.
+    let quotes = (0..from).rev().filter(|&i| body[i] == b'"');
+    let mut start = quotes.take(2).last().unwrap_or(from);
+    let mut end = from + list.len();
+    let next = end + body[end..].iter().take_while(|b| is_blank(b)).count();
+    if body.get(next) == Some(&b',') {
+        end = next + 1;
+    } else if let Some(comma) = body[..start].iter().rposition(|b| !is_blank(b)) {
+        // The last field: the comma before it goes, if there is one, but not the brace.
+        start = if body[comma] == b',' { comma } else { start };
+    }
+    let mut rest = body.to_vec();
+    rest[start..end].iter_mut().filter(|b| **b != b'\n').for_each(|b| *b = b' ');
+    Ok(rest)
+}
+
 fn names_and_rest(body: &[u8]) -> Result<(Vec<String>, Vec<u8>), String> {
     let NamesAndRest(names, rest) =
         serde_json::from_slice(body).map_err(|e| format!("invalid search JSON: {e}"))?;
     let Some(Names(names)) = names else {
         let hint = |k: &String| spelling_hint(&format!("unknown field `{k}`, expected `indexes`"));
-        return Err(rest.keys().find_map(hint).map_or_else(
+        return Err(rest.iter().find_map(hint).map_or_else(
             || format!("missing `indexes`; expected {EXAMPLE}"),
             |hint| format!("missing `indexes`: {hint}"),
         ));
     };
-    Ok((names, serde_json::to_vec(&rest).map_err(|e| e.to_string())?))
+    Ok((names, without_names(body)?))
 }
 
 pub(crate) fn dispatch(
@@ -170,11 +197,29 @@ mod tests {
     fn reads_no_more_names_than_a_search_can_have() {
         let body = |names: &str| format!(r#"{{"q":"mug","indexes":[{names}],"limit":3}}"#);
         let (names, rest) = names_and_rest(body(&["\"a\""; 64].join(",")).as_bytes()).unwrap();
-        assert_eq!((names.len(), rest.as_slice()), (64, br#"{"limit":3,"q":"mug"}"#.as_slice()));
+        let read: serde_json::Value = serde_json::from_slice(&rest).unwrap();
+        assert_eq!((names.len(), read), (64, serde_json::json!({ "q": "mug", "limit": 3 })));
         // What follows the 65th name is not read: it is no JSON.
         let endless = ["\"none\"", &",\"none\"".repeat(64), ", then !!"].concat();
         let why = names_and_rest(body(&endless).as_bytes()).unwrap_err();
         assert!(why.contains("a search takes 1 to 64 indexes; this one names more"), "{why}");
+    }
+
+    #[test]
+    fn leaves_the_rest_of_a_body_where_it_was() {
+        for (body, rest) in [
+            (r#"{"indexes":["a"]}"#, "{}"),
+            (r#"{"indexes":["a"],"q":"b"}"#, r#"{"q":"b"}"#),
+            (r#"{"q":"b" , "indexes" : ["a"] }"#, r#"{"q":"b"}"#),
+            (r#"{"q":"\"indexes\":[","indexes":["a"],"z":1}"#, r#"{"q":"\"indexes\":[","z":1}"#),
+            ("{\"q\":1,\n\"\\u0069ndexes\":[\n\"a\"],\"z\":2}", r#"{"q":1,"z":2}"#),
+        ] {
+            let (names, got) = names_and_rest(body.as_bytes()).unwrap();
+            let read = |text: &[u8]| serde_json::from_slice::<serde_json::Value>(text).unwrap();
+            assert_eq!((names.len(), read(&got)), (1, read(rest.as_bytes())), "{body}");
+            let moved = |(b, g): (u8, &u8)| b != *g && (*g != b' ' || b == b'\n');
+            assert!(got.len() == body.len() && !body.bytes().zip(&got).any(moved), "{body}");
+        }
     }
 
     #[test]

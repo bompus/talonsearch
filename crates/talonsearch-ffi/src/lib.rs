@@ -17,7 +17,8 @@ use talonsearch_core::parser::parse_query;
 use talonsearch_core::schema::IndexSchema;
 use talonsearch_core::segment::SegmentMeta;
 use talonsearch_core::{
-    default_threads, DocMapper, DocPatch, DocRef, IndexSizes, Mapped, SyncReport, TalonEngine,
+    default_threads, read_json, DocMapper, DocPatch, DocRef, IndexSizes, Mapped, SyncReport,
+    TalonEngine,
 };
 
 #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
@@ -408,7 +409,7 @@ pub(crate) fn exec_json_str(engine: &TalonEngine, raw: &str) -> String {
     };
     let cmd = typed.map_or_else(
         || {
-            serde_json::from_str::<Value>(raw)
+            read_json(raw.as_bytes())
                 .map_err(|e| e.to_string())
                 .and_then(|v| read_mapped_command(mapper, v))
         },
@@ -799,5 +800,60 @@ pub unsafe extern "C" fn talon_close(handle: *mut TalonEngine) {
         let _ = catch_unwind(AssertUnwindSafe(|| {
             drop(Box::from_raw(handle));
         }));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The clients build this JSON from objects, but a program in C writes it itself.
+    #[test]
+    fn a_command_that_repeats_a_field_is_refused() {
+        let dir = std::env::temp_dir().join(format!("talon_ffi_repeated_{}", std::process::id()));
+        for (name, schema, tenant) in
+            [("plain", "{}", "tenant_id"), ("own", r#"{"fields":{"tenant_id":"shop"}}"#, "shop")]
+        {
+            let _ = std::fs::remove_dir_all(dir.join(name));
+            let schema = parse_schema_str(Some(schema)).unwrap();
+            let engine = TalonEngine::create_empty(&dir.join(name), schema).unwrap();
+            let doc =
+                format!(r#"{{"op":"upsert","docs":[{{"id":1,"{tenant}":1,"title":"mug"}}]}}"#);
+            assert!(exec_json_str(&engine, &doc).contains(r#""ok":true"#));
+            let twice = format!(r#"{{"{tenant}":1,"{tenant}":2}}"#);
+            for (command, field) in [
+                (format!(r#"{{"op":"search_parsed","query":"mug","filter":{twice}}}"#), tenant),
+                (
+                    r#"{"op":"search_parsed","query":"mug","filter":{},"filter":{}}"#.into(),
+                    "filter",
+                ),
+                (
+                    format!(
+                        r#"{{"op":"search","request":{{"query":{{"kind":"match_all"}},"filter":{twice}}}}}"#
+                    ),
+                    tenant,
+                ),
+                (format!(r#"{{"op":"complete","q":"mu","filter":{twice}}}"#), tenant),
+                (format!(r#"{{"op":"sync_begin","filter":{twice}}}"#), tenant),
+                (r#"{"op":"delete","ids":[1],"ids":[]}"#.into(), "ids"),
+                (r#"{"op":"get_doc","id":1,"id":2}"#.into(), "id"),
+                (r#"{"op":"get_doc","op":"delete","id":1}"#.into(), "op"),
+                (format!(r#"{{"op":"update","id":1,"changes":{twice}}}"#), tenant),
+                (
+                    format!(r#"{{"op":"upsert","docs":[{{"id":2,"{tenant}":1,"{tenant}":2}}]}}"#),
+                    tenant,
+                ),
+            ] {
+                let said = exec_json_str(&engine, &command);
+                assert!(
+                    said.contains(&format!("duplicate field `{field}` at line 1")),
+                    "{command}: {said}"
+                );
+            }
+            assert_eq!(engine.sizes().documents, 1);
+            let schema = parse_schema_str(Some(r#"{"fields":{"tenant_id":"a","tenant_id":"b"}}"#));
+            assert!(schema.unwrap_err().contains("duplicate field `tenant_id`"));
+        }
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

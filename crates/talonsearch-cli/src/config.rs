@@ -7,7 +7,7 @@ use std::fs::{self, File, TryLockError};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
-use talonsearch_core::{sync_dir, IndexSchema, TalonEngine};
+use talonsearch_core::{read_json_object, sync_dir, IndexSchema, TalonEngine};
 
 const DEFAULT_POLL: Duration = Duration::from_mins(15);
 
@@ -144,7 +144,7 @@ impl Config {
 
     fn parse(raw: &[u8], base: &Path) -> io::Result<Self> {
         let mut top: Map<String, Value> =
-            serde_json::from_slice(raw).map_err(|e| fail(format!("not valid JSON: {e}")))?;
+            read_json_object(raw).map_err(|e| fail(format!("not valid JSON: {e}")))?;
         top.remove("$schema");
         let mut text = |k: &str| match top.remove(k) {
             None | Some(Value::Null) => Ok(None),
@@ -690,6 +690,8 @@ mod tests {
         for (json, want) in [
             (r#"{"indexs": {}}"#, "needs an `indexes` object"),
             (r#"{"port": 1, "indexes": {}}"#, "unknown setting `port`"),
+            (r#"{"indexes": {}, "indexes": {}}"#, "duplicate field `indexes` at line 1"),
+            (r#"{"indexes": {"a": {"fields": {"id": "x", "id": "y"}}}}"#, "duplicate field `id`"),
             (r#"{"indexes": {"a": {"feilds": {}}}}"#, "index `a`: unknown field `feilds`"),
             (r#"{"indexes": {"a b": {}}}"#, "index `a b`: names are"),
             (r#"{"indexes": {"a": {"source": {"url": "x"}}}}"#, "needs `table` or `query`"),
