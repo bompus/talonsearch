@@ -56,22 +56,61 @@ pub(super) struct Weights {
     pub(super) idfs: Vec<f32>,
 }
 
+/// Different stems, in order, in one text: a pattern can stand for thousands.
+#[derive(Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct StemList {
+    text: String,
+    /// Where each stem ends in `text`.
+    ends: Vec<usize>,
+}
+
+impl StemList {
+    pub(super) fn of(mut stems: Vec<&str>) -> Self {
+        order(&mut stems);
+        let mut list = Self::default();
+        for stem in stems {
+            list.push(stem);
+        }
+        list
+    }
+
+    /// Adds a stem that comes after all others.
+    pub(super) fn push(&mut self, stem: &str) {
+        self.text.push_str(stem);
+        self.ends.push(self.text.len());
+    }
+
+    pub(super) fn iter(&self) -> impl Iterator<Item = &str> {
+        let mut start = 0;
+        self.ends.iter().map(move |&end| &self.text[std::mem::replace(&mut start, end)..end])
+    }
+}
+
+/// Puts stems in order, each once. Quickest for several lists that are in order already.
+fn order(stems: &mut Vec<&str>) {
+    stems.par_sort();
+    stems.dedup();
+}
+
 impl Stems {
     /// Joins what each index says that each pattern stands for.
-    fn join(found: &[Vec<Vec<String>>], patterns: usize) -> Self {
-        let mut all: Vec<&String> = found.iter().flatten().flatten().collect();
-        all.sort_unstable();
-        all.dedup();
+    fn join(found: &[Vec<StemList>], patterns: usize) -> Self {
         let of = |pattern: usize| {
-            let theirs = found.iter().flat_map(|index| &index[pattern]);
-            let mut places: Vec<usize> =
-                theirs.filter_map(|stem| all.binary_search(&stem).ok()).collect();
-            places.sort_unstable();
-            places.dedup();
-            places
+            let mut stems: Vec<&str> =
+                found.iter().flat_map(|index| index[pattern].iter()).collect();
+            order(&mut stems);
+            stems
         };
-        let of_pattern = (0..patterns).map(of).collect();
-        Self { all: all.into_iter().cloned().collect(), of_pattern }
+        let of_pattern: Vec<Vec<&str>> = (0..patterns).map(of).collect();
+        let mut all = of_pattern.concat();
+        order(&mut all);
+        // Both are in order, so each stem is found after the one before.
+        let places = |stems: &Vec<&str>| {
+            let mut rest = all.iter().enumerate();
+            stems.iter().filter_map(|stem| Some(rest.find(|(_, s)| *s == stem)?.0)).collect()
+        };
+        let of_pattern = of_pattern.iter().map(places).collect();
+        Self { all: all.into_iter().map(str::to_owned).collect(), of_pattern }
     }
 }
 

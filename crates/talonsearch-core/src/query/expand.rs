@@ -1,5 +1,5 @@
 use super::cursor::ScoredMeta;
-use super::many::Weights;
+use super::many::{StemList, Weights};
 use super::CustomerRange;
 use super::PARALLEL_SEG_THRESHOLD;
 use crate::analyzer::{byte_edits_bounded, Analyzer};
@@ -352,20 +352,24 @@ pub(super) fn stems_of(
     l0: &L0Memtable,
     patterns: &[Pattern<'_>],
     field_mask: FieldMask,
-) -> Vec<Vec<String>> {
+) -> Vec<StemList> {
     let many = segments.len() >= PARALLEL_SEG_THRESHOLD;
     let of = |pattern: &Pattern<'_>| {
         let (tids, in_memory) = pattern.matches(segments, l0, field_mask);
         let words: usize = tids.iter().map(Vec::len).sum();
-        let texts = for_each_segment(segments, many && words > PARALLEL_WORDS, |i, seg| {
+        let mut lists = for_each_segment(segments, many && words > PARALLEL_WORDS, |i, seg| {
             let mut cache = TermStringCache::default();
-            let text = |&tid: &u32| seg.dict.get_term_cached(tid, &mut cache).to_owned();
-            tids[i].iter().map(text).collect::<Vec<_>>()
+            let mut list = StemList::default();
+            for &tid in &tids[i] {
+                list.push(seg.dict.get_term_cached(tid, &mut cache));
+            }
+            list
         });
-        let mut stems: Vec<String> = texts.into_iter().flatten().chain(in_memory).collect();
-        stems.sort_unstable();
-        stems.dedup();
-        stems
+        if let ([list], true) = (&mut *lists, in_memory.is_empty()) {
+            return std::mem::take(list);
+        }
+        let saved = lists.iter().flat_map(StemList::iter);
+        StemList::of(saved.chain(in_memory.iter().map(String::as_str)).collect())
     };
     patterns.iter().map(of).collect()
 }
