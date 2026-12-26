@@ -606,3 +606,197 @@ fn only_a_word_longer_than_the_snippet_is_marked_in_part() {
         }
     });
 }
+
+/// `text` with the marks that a search for `needles` gives it, worked out without the engine's code
+/// for marks: `stems` are those of all words that fit a needle, and `max` characters are shown.
+fn marks_of_parts(
+    text: &str,
+    needles: &[&str],
+    only_start: bool,
+    stems: &HashSet<String>,
+    max: usize,
+) -> String {
+    let analyzer = Analyzer::new(StemmerMode::English);
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+    for word in words(text) {
+        let at = word.as_ptr().addr() - text.as_ptr().addr();
+        let places: Vec<usize> = word.char_indices().map(|(i, _)| i).chain([word.len()]).collect();
+        let mut letters = Vec::new();
+        for (n, &from) in places.iter().enumerate() {
+            for &to in &places[n + 1..] {
+                let is_one = needles.contains(&lowercase(&word[from..to]).as_str());
+                if is_one && (from == 0 || !only_start) {
+                    letters.push((at + from, at + to));
+                }
+            }
+        }
+        let apart = !word.chars().any(|c| c >= '\u{3000}') && word.chars().count() <= max;
+        if letters.is_empty() || apart {
+            if !letters.is_empty() || stems.contains(&analyzer.stem_owned(word)) {
+                spans.push((at, at + word.len()));
+            }
+            continue;
+        }
+        for (from, to) in letters {
+            match spans.last_mut() {
+                Some(last) if from < last.1 => last.1 = last.1.max(to),
+                _ => spans.push((from, to)),
+            }
+        }
+    }
+    let (mut out, mut at) = (String::new(), 0);
+    for (from, to) in spans {
+        out = out + &text[at..from] + "<mark>" + &text[from..to] + "</mark>";
+        at = to;
+    }
+    out + &text[at..]
+}
+
+#[test]
+fn random_patterns_and_weights_mark_what_a_plain_look_at_each_word_finds() {
+    const TEXTS: [&str; 16] = [
+        "leaving",
+        "Leave",
+        "leaves",
+        "nursing",
+        "nurse",
+        "policy",
+        "policies",
+        "a",
+        "東京都",
+        "大東京都庁",
+        "İ東京",
+        "京都",
+        "здравствующий",
+        "supercalifragilisticexpialidocious",
+        "mice",
+        "mouse",
+    ];
+    let mut dice = Dice(23);
+    let mut text = |most: usize| {
+        let words: Vec<&str> =
+            (0..dice.below(most)).map(|_| TEXTS[dice.below(TEXTS.len())]).collect();
+        words.join(" ")
+    };
+    let docs: Vec<DocInput> = (1..=120).map(|id| doc(id, &text(6), "", &text(9))).collect();
+    let analyzer = Analyzer::new(StemmerMode::English);
+    in_memory_and_saved("oracle", &docs, |engine| {
+        let (mut marked, field_mask, highlight) = (0, FieldMask::All, true);
+        for (needles, only_start) in [
+            (vec!["leavin"], true),
+            (vec!["mic"], true),
+            (vec!["здравс"], true),
+            (vec!["supercali"], true),
+            (vec!["eaving"], false),
+            (vec!["ouse"], false),
+            (vec!["東京"], false),
+            (vec!["東京", "京都"], false),
+            (vec!["京都", "都庁", "olicie"], false),
+            (vec!["agilis", "leave"], false),
+            (vec!["a", "nursin"], false),
+        ] {
+            let fits = |word: &&str| {
+                let word = lowercase(word);
+                let long = needles.iter().filter(|n| only_start || n.len() >= 2);
+                long.into_iter().any(|n| word.starts_with(n) || !only_start && word.contains(n))
+            };
+            let looked_for: Vec<&str> = needles.iter().copied().filter(|n| n.len() >= 2).collect();
+            let texts = docs.iter().flat_map(|d| [&d.title, &d.body]);
+            let fitting = texts.flat_map(|text| words(text)).filter(fits);
+            let stems: HashSet<String> = fitting.map(|w| analyzer.stem_owned(w)).collect();
+            for weights in [None, Some((0.0, 1.0)), Some((1.0, 0.0))] {
+                for max in [24, 4096] {
+                    let query = if only_start {
+                        QueryKind::Prefix { prefix: needles[0].into(), field_mask, highlight }
+                    } else {
+                        let needles = needles.iter().map(|&n| n.into()).collect();
+                        let require_all = false;
+                        QueryKind::InfixTerms { needles, require_all, field_mask, highlight }
+                    };
+                    let field_weights =
+                        weights.map(|(title, body)| FieldWeights { title, code: 1.0, body });
+                    let req = SearchRequest {
+                        query,
+                        field_weights,
+                        limit: 200,
+                        snippet_chars: Some(max),
+                        ..SearchRequest::default()
+                    };
+                    let (in_title, in_body) =
+                        weights.map_or((true, true), |w| (w.0 > 0., w.1 > 0.));
+                    for hit in engine.search(&req).hits {
+                        let doc = &docs[hit.id as usize - 1];
+                        let title = hit.highlighted_title.unwrap_or_default();
+                        let parts = |text: &str, most| {
+                            marks_of_parts(text, &looked_for, only_start, &stems, most)
+                        };
+                        let want = |on: bool, text: &str, most| {
+                            if on {
+                                parts(text, most)
+                            } else {
+                                text.to_owned()
+                            }
+                        };
+                        assert_eq!(title, want(in_title, &doc.title, usize::MAX), "{needles:?}");
+                        let snippet = hit.snippet.unwrap_or_default();
+                        // A longer body can be cut in one of its words.
+                        if doc.body.chars().count() <= max {
+                            assert_eq!(snippet, want(in_body, &doc.body, max), "{needles:?}");
+                        }
+                        marked += title.matches("<mark>").count();
+                    }
+                }
+            }
+        }
+        assert!(marked > 1000, "{marked}");
+    });
+}
+
+#[test]
+fn random_texts_are_shown_where_most_phrases_stand_together() {
+    let mut dice = Dice(5);
+    let docs: Vec<DocInput> = (1..=150)
+        .map(|id| {
+            let words = ["paid", "leave", "paid leave", "for", "everyone", "unpaid"];
+            let all: Vec<&str> = (0..dice.below(120)).map(|_| words[dice.below(6)]).collect();
+            doc(id, "", "", &all.join(" "))
+        })
+        .collect();
+    in_memory_and_saved("together", &docs, |engine| {
+        for (query, slop) in [("\"paid leave\"", 0), ("\"paid leave\"~2", 2)] {
+            for max in [24, 40, 90] {
+                let req = SearchRequest {
+                    query: typed(query),
+                    limit: 200,
+                    snippet_chars: Some(max),
+                    ..SearchRequest::default()
+                };
+                let hits = engine.search(&req).hits;
+                assert!(hits.len() > 100);
+                for hit in hits {
+                    // Where each phrase starts and ends, the first ones first, none over another.
+                    let body = &docs[hit.id as usize - 1].body;
+                    let all: Vec<&str> = body.split(' ').collect();
+                    let place = |word: &str| word.as_ptr().addr() - body.as_ptr().addr();
+                    let mut phrases: Vec<(usize, usize)> = Vec::new();
+                    for (i, word) in all.iter().enumerate().filter(|(_, w)| **w == "paid") {
+                        let near = all[i + 1..].iter().take(slop + 1).find(|w| **w == "leave");
+                        let Some(last) = near else { continue };
+                        if phrases.last().is_none_or(|before| place(word) >= before.1) {
+                            phrases.push((place(word), place(last) + last.len()));
+                        }
+                    }
+                    let within = |&(from, _): &(usize, usize)| {
+                        phrases.iter().filter(|p| p.0 >= from && p.1 <= from + max).count()
+                    };
+                    let most = phrases.iter().map(within).max().unwrap();
+                    // One that goes on behind the snippet is marked as far as it is shown, and so is
+                    // a loose one that starts before it.
+                    let snippet = hit.snippet.unwrap();
+                    let whole = snippet.matches("leave</mark>").count();
+                    assert!(whole == most || slop > 0 && whole > most, "{max}: {snippet}");
+                }
+            }
+        }
+    });
+}
