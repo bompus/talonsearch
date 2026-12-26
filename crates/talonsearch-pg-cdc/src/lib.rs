@@ -1,6 +1,8 @@
+mod limit;
 pub mod pgoutput;
 pub mod wire;
 
+use crate::limit::Limit;
 use crate::pgoutput::{decode_pgoutput, format_lsn, parse_lsn, PgOutputMsg, TupleValue};
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::borrow::Cow;
@@ -8,7 +10,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use talonsearch_cdc_common::ops::{DocOp, Targets, SAVE_EVERY};
 pub use talonsearch_cdc_common::TableMapping;
 use talonsearch_cdc_common::{write_atomic_file, TableEngines};
@@ -17,9 +19,13 @@ use talonsearch_core::doc::DocInput;
 use talonsearch_core::mapping::DocRef;
 
 /// Reads one row's current document from the database, or `None` when the row is gone.
-/// The number is that of the transaction whose change needs it, which the answer must include.
-pub type FetchRow =
-    Arc<dyn Fn(&TableMapping, &RowReader, &str, u32) -> io::Result<Option<DocInput>> + Send + Sync>;
+/// The number is that of the transaction whose change needs it, which the answer must include. With the row
+/// comes a position in the server's log that is not before any change in it.
+pub type FetchRow = Arc<
+    dyn Fn(&TableMapping, &RowReader, &str, u32) -> io::Result<(Option<DocInput>, u64)>
+        + Send
+        + Sync,
+>;
 
 /// Asks the database for the OID of a table, or `None` when there is none.
 /// The number is as for `FetchRow`.
@@ -74,6 +80,11 @@ pub struct CdcProcessor {
     relations: FxHashMap<u32, ResolvedRelation>,
     checkpoint_path: Option<PathBuf>,
     last_save: Option<Instant>,
+    /// The indexes have all changes before this, if not yet on disk.
+    applied: u64,
+    limit: Option<Limit>,
+    /// Where the open transaction was committed.
+    commit_lsn: u64,
     /// Where the last write of `(engine_idx, doc_id)` in the open transaction is, for values that a
     /// change leaves out.
     pending_idx: FxHashMap<(usize, u64), usize>,
@@ -124,6 +135,9 @@ impl CdcProcessor {
             relations: FxHashMap::default(),
             checkpoint_path,
             last_save: None,
+            applied: last_lsn,
+            limit: None,
+            commit_lsn: 0,
             pending_idx: FxHashMap::default(),
             fetch_row: None,
             fetch_oid: None,
@@ -191,19 +205,85 @@ impl CdcProcessor {
         self.stats.last_lsn
     }
 
+    /// Keeps in `path` a limit of how far the indexes may be, for the next start to tell whether a
+    /// failover lost a change that they have. `server` names the system and the timeline, and `read_to` is
+    /// how far they may be already.
+    pub fn set_limit(&mut self, path: PathBuf, server: String, read_to: u64) -> io::Result<()> {
+        self.limit = Some(Limit::new(path, server, read_to)?);
+        Ok(())
+    }
+
+    /// The server sends changes from the saved position on.
+    pub(crate) const fn begin_session(&mut self) {
+        self.applied = self.stats.last_lsn;
+    }
+
+    /// Saves the position, before which the indexes have all changes.
     pub fn record_checkpoint(&mut self, lsn: u64) -> io::Result<()> {
-        // A position after commits that changed no index can wait for a later one. Any other is saved at
-        // once: only so does a failover tell whether it lost a change that an index has.
-        let is_recent = self.last_save.is_some_and(|at| at.elapsed() < SAVE_EVERY);
-        if lsn > self.stats.last_lsn && (self.targets.is_dirty() || !is_recent) {
-            self.last_save = Some(Instant::now());
+        self.applied = self.applied.max(lsn);
+        self.save()
+    }
+
+    /// Notes the position, and saves it unless that was a moment ago. Commits that come fast so share one
+    /// wait for the disk.
+    pub(crate) fn reached(&mut self, lsn: u64) -> io::Result<()> {
+        self.applied = self.applied.max(lsn);
+        if self.last_save.is_some_and(|at| at.elapsed() < SAVE_EVERY) {
+            return Ok(());
+        }
+        self.save()
+    }
+
+    fn save(&mut self) -> io::Result<()> {
+        if self.applied > self.stats.last_lsn {
             self.targets.sync()?;
-            self.stats.last_lsn = lsn;
             if let Some(ref p) = self.checkpoint_path {
-                write_lsn_atomic(p, lsn)?;
+                write_lsn_atomic(p, self.applied)?;
             }
+            self.stats.last_lsn = self.applied;
+            self.last_save = Some(Instant::now());
         }
         Ok(())
+    }
+
+    /// How long to wait for the next message before `save_waiting`, if there is something to save.
+    pub(crate) fn saves_in(&self) -> Option<Duration> {
+        const QUIET: Duration = Duration::from_millis(1);
+        if !self.targets.is_idle() {
+            return None;
+        }
+        if self.applied > self.stats.last_lsn {
+            // The server may have a client wait for the changes of an index, but others can wait.
+            let since = self.last_save.map_or(SAVE_EVERY, |at| at.elapsed());
+            let rest = SAVE_EVERY.saturating_sub(since).max(QUIET);
+            return Some(if self.targets.is_dirty() { QUIET } else { rest });
+        }
+        self.limit.as_ref()?.settles_in(self.applied).map(|wait| wait.max(QUIET))
+    }
+
+    pub(crate) fn save_waiting(&mut self) -> io::Result<()> {
+        self.save()?;
+        match &mut self.limit {
+            Some(l) if l.settles_in(self.applied).is_some_and(|wait| wait.is_zero()) => {
+                l.settle(self.applied)
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Saves all there is when a session ends.
+    pub(crate) fn end_session(&mut self) -> io::Result<()> {
+        self.save()?;
+        // A transaction that was cut off may have emptied an index.
+        match &mut self.limit {
+            Some(l) if self.targets.is_idle() => l.settle(self.applied),
+            _ => Ok(()),
+        }
+    }
+
+    /// Call before the indexes get changes from before `lsn`.
+    fn raise_limit(&mut self, lsn: u64) -> io::Result<()> {
+        self.limit.as_mut().map_or(Ok(()), |l| l.raise(lsn))
     }
 
     /// Process one raw `pgoutput` binary message payload.
@@ -226,7 +306,8 @@ impl CdcProcessor {
 
     pub fn apply_message(&mut self, msg: PgOutputMsg) -> io::Result<()> {
         match msg {
-            PgOutputMsg::Begin { xid, .. } => {
+            PgOutputMsg::Begin { xid, final_lsn, .. } => {
+                self.commit_lsn = final_lsn;
                 self.xid = xid;
                 self.targets.begin();
                 self.pending_idx.clear();
@@ -320,9 +401,12 @@ impl CdcProcessor {
             }
             PgOutputMsg::Commit { end_lsn, .. } => {
                 self.pending_idx.clear();
+                if self.targets.has_pending() {
+                    self.raise_limit(end_lsn)?;
+                }
                 self.targets.commit()?;
                 self.stats.commits += 1;
-                self.record_checkpoint(end_lsn)?;
+                self.reached(end_lsn)?;
             }
             PgOutputMsg::Truncate { rel_ids } => {
                 self.stats.truncates += 1;
@@ -330,6 +414,8 @@ impl CdcProcessor {
                     let Some(engine_idx) = self.relations.get(&rel_id).map(|r| r.engine_idx) else {
                         continue;
                     };
+                    // This does not wait for the end of the transaction.
+                    self.raise_limit(self.commit_lsn)?;
                     if self.targets.clear(engine_idx)? {
                         self.pending_idx.clear();
                     } else {
@@ -426,7 +512,12 @@ impl CdcProcessor {
             // row's current state is at least as new as this change.
             (Err(_), Some(fetch)) => {
                 let key = value(rel.layout.id_index()).unwrap_or_default();
-                fetch(&self.targets.mappings()[rel.mapping], &rel.reader, &key, self.xid)
+                let mapping = &self.targets.mappings()[rel.mapping];
+                let (doc, read_to) = fetch(mapping, &rel.reader, &key, self.xid)?;
+                if let Some(limit) = &self.limit {
+                    limit.has_read_to(read_to);
+                }
+                Ok(doc)
             }
             (Err(e), None) => Err(e),
         }
@@ -813,6 +904,101 @@ mod tests {
         assert!(pages_reader.search_parsed("campus", 5).unwrap().hits.is_empty());
         assert_eq!(users_reader.search_parsed("vanderbilt", 5).unwrap().hits.len(), 1);
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_limit_is_on_disk_before_the_indexes_pass_it() {
+        let dir = std::env::temp_dir().join(format!("talon_pg_limit_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let engine =
+            Arc::new(TalonEngine::create_empty(&dir.join("i"), IndexSchema::default()).unwrap());
+        let map = TableMapping {
+            schema: "public".into(),
+            table: "t".into(),
+            id_col: Some("id".into()),
+            title_col: Some("title".into()),
+            ..TableMapping::default()
+        };
+        let (file, position) = (dir.join("server"), dir.join("position"));
+        let entries = vec![(map, Arc::clone(&engine))];
+        let mut proc = CdcProcessor::new_multi(entries, Some(position.clone())).unwrap();
+        proc.set_limit(file.clone(), "system 1".into(), 50).unwrap();
+        let limit = || {
+            let text = fs::read_to_string(&file).unwrap();
+            text.strip_prefix("system 1 ").unwrap().parse::<u64>().unwrap()
+        };
+        assert_eq!(limit(), 50);
+        let column = |name: &str| pgoutput::ColumnDef {
+            flags: 0,
+            name: name.into(),
+            type_oid: 25,
+            type_mod: -1,
+        };
+        proc.apply_message(PgOutputMsg::Relation {
+            rel_id: 1,
+            namespace: "public".into(),
+            name: "t".into(),
+            replica_identity: b'd',
+            columns: vec![column("id"), column("title")],
+        })
+        .unwrap();
+        let begin = |final_lsn| PgOutputMsg::Begin { final_lsn, commit_ts_us: 0, xid: 1 };
+        let commit = |end_lsn| PgOutputMsg::Commit {
+            flags: 0,
+            commit_lsn: end_lsn,
+            end_lsn,
+            commit_ts_us: 0,
+        };
+        let row = |id: &str, title| vec![TupleValue::Text(id.into()), title];
+        let title = || TupleValue::Text("title".into());
+
+        // While it cannot be raised, nothing is written.
+        fs::create_dir(dir.join("server.tmp")).unwrap();
+        proc.apply_message(begin(90)).unwrap();
+        proc.apply_message(PgOutputMsg::Insert { rel_id: 1, tuple: row("1", title()) }).unwrap();
+        assert!(proc.apply_message(commit(100)).is_err());
+        assert!(engine.get_doc(1).unwrap().is_none());
+        fs::remove_dir(dir.join("server.tmp")).unwrap();
+
+        proc.apply_message(begin(90)).unwrap();
+        proc.apply_message(PgOutputMsg::Insert { rel_id: 1, tuple: row("1", title()) }).unwrap();
+        proc.apply_message(commit(100)).unwrap();
+        assert!(engine.get_doc(1).unwrap().is_some() && limit() > 100);
+        proc.end_session().unwrap();
+        assert_eq!((limit(), proc.last_lsn()), (100, 100));
+
+        // A row that is read from the table may have changes from up to where the log then ended.
+        proc.set_fetch_row(Arc::new(|_, _, _, _| {
+            Ok((Some(DocInput { id: 2, title: "newer".into(), ..DocInput::default() }), 900))
+        }));
+        proc.apply_message(begin(290)).unwrap();
+        proc.apply_message(PgOutputMsg::Update {
+            rel_id: 1,
+            old_tuple: None,
+            new_tuple: row("2", TupleValue::UnchangedToast),
+        })
+        .unwrap();
+        proc.apply_message(commit(300)).unwrap();
+        assert!(engine.get_doc(2).unwrap().is_some() && limit() > 900);
+        proc.end_session().unwrap();
+        assert_eq!((limit(), proc.last_lsn()), (900, 300));
+
+        // An index is emptied before the transaction ends.
+        proc.apply_message(begin(990)).unwrap();
+        proc.apply_message(PgOutputMsg::Truncate { rel_ids: vec![1] }).unwrap();
+        assert!(engine.get_doc(1).unwrap().is_none() && limit() > 990);
+        proc.end_session().unwrap();
+        assert!(limit() > 990 && proc.last_lsn() == 300);
+        // The server sends it again.
+        proc.begin_session();
+        proc.apply_message(begin(990)).unwrap();
+        proc.apply_message(PgOutputMsg::Truncate { rel_ids: vec![1] }).unwrap();
+        proc.apply_message(commit(1000)).unwrap();
+        proc.end_session().unwrap();
+        assert_eq!((limit(), proc.last_lsn()), (1000, 1000));
+        assert_eq!(fs::read_to_string(&position).unwrap(), format_lsn(1000));
+        drop((proc, engine));
         let _ = fs::remove_dir_all(&dir);
     }
 }

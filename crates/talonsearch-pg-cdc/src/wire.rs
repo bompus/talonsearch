@@ -15,7 +15,6 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use talonsearch_cdc_common::net::{keep_connected, DbStream as PgStream};
-use talonsearch_cdc_common::ops::SAVE_EVERY;
 use talonsearch_cdc_common::{
     connect_tcp, is_connection_error, parse_db_url, validate_backfill_where, Column, RowReader,
 };
@@ -944,8 +943,20 @@ impl RowSource {
         reader: &RowReader,
         id: &str,
         xid: u32,
-    ) -> io::Result<Option<DocInput>> {
-        self.read(xid, |stream| fetch_row(stream, m, reader, id))
+    ) -> io::Result<(Option<DocInput>, u64)> {
+        self.read(xid, |stream| {
+            let doc = fetch_row(stream, m, reader, id)?;
+            // After the row, which may be newer than the change that asked for it. Only `serve` compares it.
+            let mut read_to = 0;
+            if self.cfg.expect_server.is_some() {
+                write_single_statement(stream, LOG_END, None)?;
+                read_rows(stream, |_, row| {
+                    read_to = slot_position_of(row)?;
+                    Ok(())
+                })?;
+            }
+            Ok((doc, read_to))
+        })
     }
 
     fn oid(&self, m: &TableMapping, xid: u32) -> io::Result<Option<u32>> {
@@ -1265,7 +1276,8 @@ pub fn run_replication_stream(
             // The next stream may come from another server, which has newer rows.
             rows.close();
             progress.applied = commits_total > before;
-            ended
+            let saved = processor.end_session();
+            ended.and(saved)
         },
     )
 }
@@ -1398,13 +1410,15 @@ fn parse_timeline_end(history: &str, timeline: u32) -> Option<u64> {
     })
 }
 
+const LOG_END: &str = "SELECT pg_current_wal_insert_lsn()::text";
+
 /// The end of the server's change log. Everything a query could have read lies before it.
 pub fn log_end(cfg: &PgReplConfig) -> io::Result<u64> {
     let mut stream = connect_pg(cfg, true)?;
     if let Some(want) = &cfg.expect_server {
         expect_server(&mut stream, IDENTIFY, want)?;
     }
-    let rows = walsender_rows(&mut stream, "SELECT pg_current_wal_insert_lsn()::text")?;
+    let rows = walsender_rows(&mut stream, LOG_END)?;
     slot_position_of(rows.into_iter().next().unwrap_or_default())
 }
 
@@ -1438,6 +1452,7 @@ fn run_replication_session(
     slot_seen: &mut Option<u64>,
     on_stream: &mut dyn FnMut(),
 ) -> io::Result<()> {
+    processor.begin_session();
     let mut stream = connect_pg(cfg, true)?;
     if let Some(want) = &cfg.expect_server {
         expect_server(&mut stream, IDENTIFY, want)?;
@@ -1527,12 +1542,12 @@ fn run_replication_session(
     // 3. Consume CopyData ('d') XLogData + PrimaryKeepalive loop
     let mut written_lsn = processor.last_lsn();
     let mut told = written_lsn;
-    // A position that is not saved yet.
-    let mut waiting = 0;
 
     loop {
-        if waiting > processor.last_lsn() && !stream.is_ready_within(SAVE_EVERY, READ_TIMEOUT)? {
-            processor.record_checkpoint(waiting)?;
+        if let Some(wait) = processor.saves_in() {
+            if !stream.is_ready_within(wait, READ_TIMEOUT)? {
+                processor.save_waiting()?;
+            }
         }
         // At once. The settings can change so that commits wait for this one.
         if processor.last_lsn() > told {
@@ -1566,16 +1581,20 @@ fn run_replication_session(
                         let prev_commits = processor.stats.commits;
                         processor.apply_raw_message(&payload[25..])?;
                         if processor.stats.commits > prev_commits {
-                            waiting = written_lsn;
                             *commits_total += processor.stats.commits - prev_commits;
                             if let Some(every) = cfg.compact_every {
                                 if every > 0 && (*commits_total).is_multiple_of(every) {
                                     processor.targets.compact_all_tiered(cfg.threads.max(1))?;
                                 }
                             }
-                            send_standby_ack(&mut stream, written_lsn, processor.last_lsn())?;
                             if let Some(max_c) = cfg.max_commits {
                                 if *commits_total >= max_c {
+                                    processor.end_session()?;
+                                    send_standby_ack(
+                                        &mut stream,
+                                        written_lsn,
+                                        processor.last_lsn(),
+                                    )?;
                                     stream.write_all(&[b'c', 0, 0, 0, 4, b'X', 0, 0, 0, 4])?;
                                     stream.flush()?;
                                     return Ok(());
@@ -1596,9 +1615,8 @@ fn run_replication_session(
                         // When no transaction is open and no ops are buffered, advance the durable
                         // checkpoint to `wal_end` so PostgreSQL can recycle WAL even while mapped
                         // tables are idle on a busy primary.
-                        if processor.targets.is_idle() && wal_end > processor.last_lsn() {
-                            waiting = wal_end;
-                            processor.record_checkpoint(wal_end)?;
+                        if processor.targets.is_idle() {
+                            processor.reached(wal_end)?;
                         }
                         written_lsn = written_lsn.max(processor.last_lsn());
                         if payload[17] != 0 {

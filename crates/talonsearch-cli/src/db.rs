@@ -613,8 +613,8 @@ fn follow(
                 let (system, timeline) = (words.next()?.to_owned(), words.next()?.parse().ok()?);
                 Some((system, timeline, words.next()?.parse::<u64>().ok()?))
             });
-            // How far the tables had been read at the last fill. The saved position is older than
-            // that until the changes made during the fill have been streamed.
+            // How far the indexes may be, which the saved position does not tell: see `limit.rs` of the
+            // follower.
             let mut read_to = known.as_ref().map_or(0, |k| k.2);
             let remember = |read_to: u64| {
                 let text = format!("{} {} {read_to}", server.system, server.timeline);
@@ -681,7 +681,10 @@ fn follow(
             for (l, oid) in others {
                 save_position(data_dir, group, l, *oid)?;
             }
-            if !to_fill.is_empty() {
+            if to_fill.is_empty() {
+                // After a kill, the limit may still be further than the server's log.
+                read_to = read_to.min(pg::log_end(cfg)?);
+            } else {
                 // Until the end is known, any failover means reading the tables again.
                 if resume {
                     remember(u64::MAX)?;
@@ -702,7 +705,7 @@ fn follow(
             if let Some(lsn) = start {
                 p.record_checkpoint(lsn)?;
             }
-            remember(read_to)?;
+            p.set_limit(server_file, format!("{} {}", server.system, server.timeline), read_to)?;
             pg::run_replication_stream(cfg, &mut p, &mut ready).map_err(|e| {
                 if pg::is_slot_lost(&e) || e.to_string().contains(PG_READ_AGAIN) {
                     io::Error::new(io::ErrorKind::ConnectionAborted, e.to_string())
