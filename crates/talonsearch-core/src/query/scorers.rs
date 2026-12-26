@@ -4,8 +4,8 @@ use super::cursor::{
     POS_SCRATCH,
 };
 use super::filter::{
-    doc_passes_filter, doc_range, filter_doc_bounds, select_sorted_docs, top_k_by_ext_id,
-    DocCollector,
+    doc_passes_filter, doc_range, docs_with_any, filter_doc_bounds, select_sorted_docs,
+    top_k_by_ext_id, DocCollector,
 };
 use super::profile::count_doc_block;
 use crate::codec::{
@@ -316,18 +316,7 @@ pub(super) fn search_l1_terms_general(
         && field_weights.is_none()
         && !(require_all && metas.len() >= 2)
     {
-        let mut matched = DocCollector::new(seg, expected);
-        for &sm in metas {
-            matched.insert_term(
-                seg,
-                bp,
-                sm,
-                filter_bm,
-                filter_range,
-                has_tombstones.then_some(tombstones),
-            );
-        }
-        let matched = matched.into_bitmap();
+        let matched = docs_with_any(seg, bp, metas, filter_bm, filter_range, tombstones);
         let out = select_sorted_docs(seg, &matched, None, sort_by, limit);
         let total = matched.len();
         if let Some(slot) = facet_bm_out {
@@ -1242,7 +1231,17 @@ pub(super) fn search_l1_metas_scored(
             )
         };
         let (docs, _) = run(limit, false, true, None);
-        return (docs, run(1, true, false, facet_bm_out).1);
+        // Few matches are counted faster as they are scored.
+        let few = metas.iter().map(|m| u64::from(m.meta.df)).sum::<u64>() <= SMALL_OR_POSTINGS;
+        if require_all || (few && facet_bm_out.is_none()) {
+            return (docs, run(1, true, false, facet_bm_out).1);
+        }
+        let matched = docs_with_any(seg, bp, metas, filter_bm, filter_range, tombstones);
+        let total = matched.len();
+        if let Some(slot) = facet_bm_out {
+            *slot = Some(matched);
+        }
+        return (docs, total);
     }
     // Only docs with every word get the bonus, so those are scored with it first. The rest then
     // compete by their plain score, against a cutoff that is already high.
@@ -1414,6 +1413,31 @@ pub(super) fn search_single_term(
             vec![ScoredDoc { doc_id: d, score: sc, body_pos: None, all_terms_matched: true }],
             1,
         );
+    }
+
+    if field_mask == FieldMask::All {
+        if let Some(slot) = facet_bm_out.as_deref_mut() {
+            // The best docs are found without reading most of the list. The others only have to be
+            // counted, which needs no scores.
+            let (docs, _) = search_single_term(
+                seg,
+                postings,
+                bp,
+                sm,
+                field_mask,
+                filter_bm,
+                filter_range,
+                tombstones,
+                limit,
+                start,
+                false,
+                &mut None,
+            );
+            let matched = docs_with_any(seg, bp, &[sm], filter_bm, filter_range, tombstones);
+            let total = matched.len();
+            *slot = Some(matched);
+            return (docs, total);
+        }
     }
 
     let bcnt = meta.block_count();

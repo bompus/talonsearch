@@ -198,7 +198,8 @@ impl DocCollector {
     /// `expected` is an upper bound on how many docs will be inserted.
     pub(super) fn new(seg: &MmapSegment, expected: u64) -> Self {
         let docs = seg.meta.doc_count as usize;
-        let bytes = if expected.saturating_mul(64) >= docs as u64 { docs.div_ceil(8) } else { 0 };
+        let bytes =
+            if expected.saturating_mul(64) >= docs as u64 { docs.div_ceil(64) * 8 } else { 0 };
         Self { dense: vec![0; bytes], sparse: RoaringBitmap::new() }
     }
 
@@ -221,23 +222,42 @@ impl DocCollector {
         RoaringBitmap::from_lsb0_bytes(0, &self.dense)
     }
 
-    /// Adds every live doc of a term that passes the filter, without reading term frequencies.
-    pub(super) fn insert_term(
+    /// Adds docs in rising order. The bits of 64 neighbours are put together before they are written,
+    /// because a write that waits for the one before it takes most of the time.
+    fn insert_rising(&mut self, docs: &[u32]) {
+        if self.dense.is_empty() {
+            self.sparse.extend(docs);
+            return;
+        }
+        let (words, _) = self.dense.as_chunks_mut::<8>();
+        let mut write = |at: u32, bits: u64| {
+            let word = &mut words[at as usize];
+            *word = (u64::from_le_bytes(*word) | bits).to_le_bytes();
+        };
+        let (mut at, mut bits) = (docs.first().map_or(0, |d| d / 64), 0u64);
+        for &d in docs {
+            if d / 64 != at {
+                write(at, bits);
+                (at, bits) = (d / 64, 0);
+            }
+            bits |= 1 << (d % 64);
+        }
+        write(at, bits);
+    }
+
+    /// Adds the docs of a term from `lo` to `hi`, without reading term frequencies. Leaves out most of
+    /// those that are not in `filter_bm`.
+    fn insert_term(
         &mut self,
         seg: &MmapSegment,
         bp: BitPacker4x,
         sm: ScoredMeta,
         filter_bm: Option<&RoaringBitmap>,
-        filter_range: Option<(u32, u32)>,
-        tombstones: Option<&SegmentTombstones>,
+        (lo, hi): (u32, u32),
     ) {
-        let (lo, hi) = filter_doc_bounds(filter_bm, filter_range).unwrap_or((0, u32::MAX));
-        let keep = |d: u32| {
-            filter_bm.is_none_or(|bm| bm.contains(d)) && !tombstones.is_some_and(|t| t.contains(d))
-        };
         if sm.meta.is_pulsed() {
             let d = sm.meta.pulsed_doc();
-            if d >= lo && d <= hi && keep(d) {
+            if d >= lo && d <= hi {
                 self.insert(d);
             }
             return;
@@ -256,19 +276,45 @@ impl DocCollector {
                 .is_some_and(|fbm| fbm.range_cardinality(hdr.first_doc..=hdr.last_doc) == 0);
             if !skip_block {
                 let payload = &cursor.postings_slice[cursor.block_offset + hdr.header_bytes()..];
+                let whole = hdr.first_doc >= lo && hdr.last_doc <= hi;
                 count_doc_block();
                 decode_block_docs(bp, &hdr, payload, &mut docs_buf);
-                for &d in &docs_buf[..hdr.count()] {
-                    if d >= lo && d <= hi && keep(d) {
-                        self.insert(d);
-                    }
+                let mut docs = &docs_buf[..hdr.count()];
+                if !whole {
+                    let from = docs.partition_point(|&d| d < lo);
+                    docs = &docs[from..docs.partition_point(|&d| d <= hi)];
                 }
+                self.insert_rising(docs);
             }
             if hdr.last_doc >= hi || !cursor.advance_block() {
                 break;
             }
         }
     }
+}
+
+/// Every live doc that has any of the terms and passes the filter.
+pub(super) fn docs_with_any(
+    seg: &MmapSegment,
+    bp: BitPacker4x,
+    metas: &[ScoredMeta],
+    filter_bm: Option<&RoaringBitmap>,
+    filter_range: Option<(u32, u32)>,
+    tombstones: &SegmentTombstones,
+) -> RoaringBitmap {
+    let bounds = filter_doc_bounds(filter_bm, filter_range).unwrap_or((0, u32::MAX));
+    let mut docs = DocCollector::new(seg, metas.iter().map(|m| u64::from(m.meta.df)).sum());
+    for &sm in metas {
+        docs.insert_term(seg, bp, sm, filter_bm, bounds);
+    }
+    let mut docs = docs.into_bitmap();
+    if let Some(bm) = filter_bm {
+        docs &= bm;
+    }
+    if !tombstones.is_empty() {
+        docs -= tombstones.to_roaring().as_ref();
+    }
+    docs
 }
 
 /// Builds a sparse bitmap containing ONLY documents matching any excluded stem (clipped to
@@ -285,11 +331,8 @@ pub(super) fn build_excluded_bitmap(
         .filter_map(|st| seg.dict.lookup_term(st))
         .map(|(tid, meta)| ScoredMeta::with_global_idf(tid, meta, 1.0))
         .collect();
-    let mut excl = DocCollector::new(seg, metas.iter().map(|m| u64::from(m.meta.df)).sum());
-    for sm in metas {
-        excl.insert_term(seg, BitPacker4x::new(), sm, filter_bm, filter_range, None);
-    }
-    excl.into_bitmap()
+    let none = SegmentTombstones::empty();
+    docs_with_any(seg, BitPacker4x::new(), &metas, filter_bm, filter_range, &none)
 }
 
 /// Returns `Some(excluded_bitmap)` when `filter` contains ONLY `exclude_statuses` and/or
