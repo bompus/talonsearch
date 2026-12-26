@@ -241,6 +241,20 @@ impl IndexSchema {
         same.into_iter().find_map(|(name, same)| (!same).then_some(name))
     }
 
+    /// The names of the settings that differ.
+    pub fn differences(&self, other: &Self) -> Vec<String> {
+        let as_map = |s| match serde_json::to_value(s) {
+            Ok(serde_json::Value::Object(m)) => m,
+            _ => serde_json::Map::new(),
+        };
+        let (a, b) = (as_map(self), as_map(other));
+        let mut keys: Vec<String> =
+            a.keys().chain(b.keys()).filter(|k| a.get(*k) != b.get(*k)).cloned().collect();
+        keys.sort_unstable();
+        keys.dedup();
+        keys
+    }
+
     /// Rejects field maps the engine cannot apply.
     pub fn validate(&self) -> Result<(), String> {
         let f = &self.fields;

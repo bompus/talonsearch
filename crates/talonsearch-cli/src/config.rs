@@ -484,7 +484,7 @@ impl Config {
     }
 
     fn refuse_changed_settings(&self, idx: &IndexConfig, built: &IndexSchema) -> io::Result<()> {
-        let changed = changed_settings(built, &idx.schema);
+        let changed = built.differences(&idx.schema);
         if changed.is_empty() {
             return Ok(());
         }
@@ -548,20 +548,6 @@ pub(crate) fn refuse_foreign(dir: &Path) -> io::Result<()> {
         Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
         _ => Ok(()),
     }
-}
-
-/// The settings that differ. The config must have those that an index was built with.
-pub(crate) fn changed_settings(built: &IndexSchema, wanted: &IndexSchema) -> Vec<String> {
-    let as_map = |s| match serde_json::to_value(s) {
-        Ok(Value::Object(m)) => m,
-        _ => Map::new(),
-    };
-    let (a, b) = (as_map(built), as_map(wanted));
-    let mut keys: Vec<String> =
-        a.keys().chain(b.keys()).filter(|k| a.get(*k) != b.get(*k)).cloned().collect();
-    keys.sort_unstable();
-    keys.dedup();
-    keys
 }
 
 #[cfg(test)]
@@ -734,9 +720,9 @@ mod tests {
     fn only_settings_that_do_something_need_a_rebuild() {
         let built = IndexSchema::default();
         let mut wanted = IndexSchema::default();
-        assert_eq!(changed_settings(&built, &wanted), Vec::<String>::new());
+        assert_eq!(built.differences(&wanted), Vec::<String>::new());
         wanted.stemmer = talonsearch_core::schema::StemmerMode::None;
-        assert_eq!(changed_settings(&built, &wanted), ["stemmer"]);
+        assert_eq!(built.differences(&wanted), ["stemmer"]);
     }
 
     #[test]
