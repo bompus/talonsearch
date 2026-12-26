@@ -560,19 +560,24 @@ impl CopyDir {
     }
 
     /// Puts this copy in the place of the one in `to`, which goes to `aside` for the moment. A stop
-    /// halfway leaves the old one there, and [`CopyDir::recover`] puts it back.
+    /// halfway leaves the old one there, and [`CopyDir::recover`] puts it back. After an error the old
+    /// one is still in place.
     pub fn move_to(&mut self, to: &Path, aside: &Path) -> io::Result<()> {
         if let Some(file) = foreign_file(to, true)? {
             return Err(io::Error::other(format!("{} is not part of an index", file.display())));
         }
+        // One that could not be deleted the last time.
+        Self::recover(to, aside)?;
         fs::rename(to, aside)?;
         if let Err(e) = fs::rename(&self.root, to) {
             fs::rename(aside, to)?;
             return Err(e);
         }
-        to.parent().map_or(Ok(()), sync_dir)?;
+        // From here on this is the copy in place, and the rest can wait for the next move or start. A
+        // power cut can undo the renames until they are synced, and then the old one is needed.
         self.root = to.to_path_buf();
-        fs::remove_dir_all(aside)
+        let _ = Self::recover(to, aside);
+        Ok(())
     }
 
     /// Finishes or undoes a `move_to` that was stopped.
@@ -1003,6 +1008,63 @@ mod tests {
         assert_eq!(sizes(&second), was);
         pull(&second, &mut copy, &mut { usize::MAX }).unwrap();
         assert_eq!(reader.get_doc(1).unwrap().unwrap().title, "cup");
+    }
+
+    /// The index has other settings now. Its copy is made beside the old one and takes its place.
+    #[test]
+    fn a_copy_is_in_place_once_it_has_the_name_whatever_happens_to_the_old_one() {
+        let dir = scratch("in_place");
+        let (to, next, aside) =
+            (dir.0.join("copy"), dir.0.join(".copy.copy"), dir.0.join(".copy.copied"));
+        let leader = |n: u64| {
+            let schema =
+                IndexSchema { docstore_block_size: 4 << (n % 3), ..IndexSchema::default() };
+            let at = dir.0.join(format!("leader{n}"));
+            let leader = TalonEngine::create_empty(&at, schema).unwrap();
+            leader.ingest_segment_from_docs(&docs(0..20, n), 1).unwrap();
+            leader.upsert_batch_live(docs(20..30, n)).unwrap();
+            leader
+        };
+        let mut copy = CopyDir::open(&to).unwrap();
+        pull(&leader(0), &mut copy, &mut { usize::MAX }).unwrap();
+        for n in 1..=4 {
+            let leader = leader(n);
+            let mut new = CopyDir::open(&next).unwrap();
+            pull(&leader, &mut new, &mut { usize::MAX }).unwrap();
+            // The sync after the renames fails, or the old directory cannot be deleted.
+            let segment = to.join(&copy.entries[0].name);
+            #[cfg(unix)]
+            let set_mode = |path: &Path, mode| {
+                fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(mode))
+            };
+            if n % 2 == 0 {
+                // The first one belongs to deleting what the round before has left, if anything: to root
+                // a mode means nothing.
+                fail_sync_after(Some(u32::from(aside.exists())));
+            } else {
+                #[cfg(unix)]
+                set_mode(&segment, 0o500).unwrap();
+            }
+            let moved = new.move_to(&to, &aside);
+            fail_sync_after(None);
+            #[cfg(unix)]
+            if n % 2 == 1 {
+                let _ = set_mode(&aside.join(segment.file_name().unwrap()), 0o700);
+            }
+            moved.unwrap();
+            assert_eq!(new.root(), to);
+            copy = new;
+            // It goes on where it is now.
+            leader.upsert_batch_live(docs(5..25, n + 1)).unwrap();
+            leader.flush_l0(1).unwrap();
+            pull(&leader, &mut copy, &mut { usize::MAX }).unwrap();
+            let reader = TalonEngine::open_read_only_live(&to).unwrap();
+            assert_eq!(content(&reader), content(&leader), "{n}");
+            assert!(!next.exists());
+        }
+        drop(copy);
+        CopyDir::recover(&to, &aside).unwrap();
+        assert!(!aside.exists());
     }
 
     /// A power cut can take the last writes of a leader, but not of its copy.

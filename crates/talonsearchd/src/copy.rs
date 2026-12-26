@@ -86,7 +86,9 @@ pub(crate) fn open_local(data_dir: &Path) -> io::Result<Vec<(String, CopyDir)>> 
         let moved = name.strip_prefix('.').and_then(|n| n.strip_suffix(".copied"));
         let name = moved.unwrap_or(&name).to_owned();
         if is_valid_index_name(&name) {
-            CopyDir::recover(&data_dir.join(&name), &beside(data_dir, &name).1)?;
+            if let Err(e) = CopyDir::recover(&data_dir.join(&name), &beside(data_dir, &name).1) {
+                eprintln!("talonsearchd: cannot clean up after copy '{name}' was replaced: {e}");
+            }
             names.push(name);
         }
     }
