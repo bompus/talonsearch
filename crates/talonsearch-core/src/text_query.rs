@@ -231,6 +231,10 @@ impl<'q> Lexer<'q, '_> {
             return false;
         };
         let mut len = inner.len() + 2;
+        if inner.contains('*') {
+            let why = "`*` has no effect in quotes; write `\"red mug\"` for whole words, or `*red* AND mug*` for parts of words";
+            self.note(&rest[..len], why);
+        }
         let mut slop = 0;
         let tail = rest[len..].trim_start();
         if let Some(digits) = tail.strip_prefix('~') {
@@ -1013,6 +1017,7 @@ mod tests {
             ("a -- b* NOT", "(any: [a], b*)"),
             ("a* --b", "a* -b"),
             ("\"open quote", "[open quote]"),
+            ("\"*foo* bar\"", "\"foo bar\""),
             ("?!", "[]"),
             ("()", "[]"),
             ("-", "[]"),
@@ -1102,6 +1107,9 @@ mod tests {
             ("mug -@title red", "@title", 6, "`-(@title draft)`"),
             ("\"backpack", "\"backpack", 1, "no partner"),
             ("für 5\" mug", "\"", 6, "no partner"),
+            ("\"*foo* bar\"", "\"*foo* bar\"", 1, "`*` has no effect in quotes"),
+            ("@title \"foo bar*\" -red", "\"foo bar*\"", 8, "`*red* AND mug*`"),
+            ("mug -\"old draf*\"", "\"old draf*\"", 6, "`*` has no effect in quotes"),
             ("\"red mug\"~40", "~40", 10, "up to 32"),
             ("\"red mug\" NOT", "NOT", 11, "a word after it"),
             ("backpack AND", "AND", 10, "a word after it"),

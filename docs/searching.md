@@ -73,7 +73,7 @@ A search never fails on its signs, because people type all kinds of things: a si
 invalid search: `titel` at character 2: no field to search in has this name; did you mean `@title`?
 ```
 
-- **What it refuses:** fields that do not exist or have nothing after them, `title:mug`, quotes without a partner, `AND`, `OR`, `|` or `NOT` without a word, parentheses without a partner or with nothing in them, `word~3`, `*a*`, `*mug`, and `*` beside words.
+- **What it refuses:** fields that do not exist or have nothing after them, `title:mug`, quotes without a partner, `*` inside quotes, `AND`, `OR`, `|` or `NOT` without a word, parentheses without a partner or with nothing in them, `word~3`, `*a*`, `*mug`, and `*` beside words.
 - **What is easy to misread is refused too:** an excluded word right after `OR` or before it, and `a OR b AND NOT c`, which leaves `c` out of all results. Put what belongs together in parentheses.
 - **Where:** in every client and over HTTP, for searches as text. Over HTTP the answer is `400` with the code `invalid_query`. A search route does not take it, as people type there. A structured search has no syntax to check, and is refused with the option.
 
