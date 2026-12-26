@@ -25,6 +25,8 @@ fn print_help() {
            --slow-words             Keep what was searched for in GET /slow too; it can be personal data (env: TALONSEARCH_SLOW_WORDS)\n  \
            -V, --version            Print version and exit\n  \
            -h, --help               Print this help and exit\n\n\
+         ENVIRONMENT:\n  \
+           TALONSEARCH_CLUSTER_SECRET  Lets servers that know it copy the indexes of this one. 16 characters or more\n\n\
          ENDPOINTS:\n  \
            GET    /\n  \
            GET    /health\n  \
@@ -107,6 +109,9 @@ fn main() {
         .map_or(ServerOptions::default().slow_over, |v| slow_ms_or_exit(&v, "TALONSEARCH_SLOW_MS"));
     let mut slow_words = parse_env_bool("TALONSEARCH_SLOW_WORDS");
 
+    // Not an option, which every user of the machine could read in the list of processes.
+    let secret = env::var("TALONSEARCH_CLUSTER_SECRET").ok().filter(|s| !s.is_empty());
+
     let mut i = 1;
     while i < args.len() {
         let raw = args[i].as_str();
@@ -170,6 +175,12 @@ fn main() {
         );
         std::process::exit(2);
     }
+    let cluster = secret.map(|secret| {
+        talonsearchd::ClusterOptions::new(&secret, None).unwrap_or_else(|e| {
+            eprintln!("talonsearchd: {e}");
+            std::process::exit(2);
+        })
+    });
     let served = talonsearchd::serve(ServerOptions {
         data_dir,
         http_addr,
@@ -180,6 +191,7 @@ fn main() {
         slow_over,
         slow_words,
         managed: Vec::new(),
+        cluster,
         until_open: Vec::new(),
     });
     if let Err(e) = served {

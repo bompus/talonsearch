@@ -23,8 +23,9 @@ fn server(name: &str) -> (SocketAddr, Dir) {
     let dir = std::env::temp_dir().join(format!("talon_slow_{name}_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let slow = SlowLog::new(None, false);
-    let reg =
-        Arc::new(IndexRegistry::open(dir.clone(), false, false, Vec::new(), None, slow).unwrap());
+    let reg = Arc::new(
+        IndexRegistry::open(dir.clone(), false, false, Vec::new(), None, slow, None).unwrap(),
+    );
     let docs = reg.create_or_build("docs", IndexSchema::default(), None, 1).unwrap();
     docs.upsert_live(DocInput { id: 1, title: "mug".into(), ..DocInput::default() }).unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();

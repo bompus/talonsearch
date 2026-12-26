@@ -1,5 +1,6 @@
 //! HTTP/1.1 server for TalonSearch indexes, used by `talonsearchd` and `talonsearch serve`.
 
+mod cluster;
 mod ids;
 mod lists;
 mod metrics;
@@ -10,6 +11,9 @@ mod slow;
 pub use crate::ids::parse_http_ids_body;
 use crate::lists::TooLong;
 
+pub use crate::cluster::ClusterOptions;
+
+use crate::cluster::Cluster;
 use crate::metrics::{SearchTimes, SlowLog};
 use arc_swap::ArcSwap;
 #[cfg(unix)]
@@ -143,6 +147,7 @@ struct IndexRegistry {
     read_only_live: bool,
     managed: Vec<ManagedIndex>,
     cors_origin: Option<String>,
+    cluster: Option<Cluster>,
     indexes: ArcSwap<FxHashMap<String, Arc<Served>>>,
     /// Why some of the indexes are not served: a file that opening them needs is damaged.
     damaged: Mutex<FxHashMap<String, String>>,
@@ -165,6 +170,7 @@ impl IndexRegistry {
         managed: Vec<ManagedIndex>,
         cors_origin: Option<String>,
         slow: SlowLog,
+        cluster: Option<ClusterOptions>,
     ) -> std::io::Result<Self> {
         fs::create_dir_all(&data_dir)?;
         let mut map: FxHashMap<String, Arc<Served>> = FxHashMap::default();
@@ -229,6 +235,7 @@ impl IndexRegistry {
             read_only_live,
             managed,
             cors_origin,
+            cluster: cluster.map(|options| Cluster { options }),
             indexes: ArcSwap::from_pointee(map),
             damaged: Mutex::new(damaged),
             outdated: Mutex::new(outdated),
@@ -1223,6 +1230,8 @@ struct WorkerScratch {
     head: Vec<u8>,
     /// The answer to send with `ServeOutcome::SendIds`.
     ids: Option<ids::Answer>,
+    /// Its thread serves one connection only, and so may wait.
+    own_thread: bool,
 }
 
 impl WorkerScratch {
@@ -1234,6 +1243,7 @@ impl WorkerScratch {
             json_buf: Vec::with_capacity(4096),
             head: Vec::with_capacity(4352),
             ids: None,
+            own_thread: false,
         }
     }
 
@@ -1321,7 +1331,7 @@ impl ServerRuntime {
         thread::spawn(move || {
             let _guard = guard;
             let mut reader = BufReader::with_capacity(CONN_BUF_CAP, stream);
-            let mut scratch = WorkerScratch::new();
+            let mut scratch = WorkerScratch { own_thread: true, ..WorkerScratch::new() };
             loop {
                 let outcome = serve_one_http_request(&mut reader, &reg, &mut scratch, false);
                 scratch.trim();
@@ -1329,7 +1339,9 @@ impl ServerRuntime {
                     (ServeOutcome::SendIds, Some(ids)) => {
                         ids.send(reader.get_mut(), reg.cors_origin.as_deref()).unwrap_or(false)
                     }
-                    (outcome, _) => outcome == ServeOutcome::KeepHot,
+                    (outcome, _) => {
+                        matches!(outcome, ServeOutcome::KeepHot | ServeOutcome::OwnThread)
+                    }
                 };
                 if !goes_on {
                     break;
@@ -1449,6 +1461,10 @@ impl ServerRuntime {
                         }
                         break;
                     }
+                    ServeOutcome::OwnThread => {
+                        self.serve_alone(conn);
+                        break;
+                    }
                     ServeOutcome::Close => break,
                 }
             }
@@ -1473,6 +1489,20 @@ impl ServerRuntime {
         if let Err(e) = thread::Builder::new().name("ids".to_owned()).spawn(send) {
             talonsearch_core::log!("talonsearchd: no thread for an answer with IDs: {e}");
         }
+    }
+
+    /// Serves a connection on a thread of its own until it ends.
+    fn serve_alone(&self, mut conn: ManagedConn) {
+        let reg = Arc::clone(&self.reg);
+        // Without a thread the connection ends, and the copy connects again.
+        let _ = thread::Builder::new().name("talon-copy".into()).spawn(move || {
+            let mut s = WorkerScratch { own_thread: true, ..WorkerScratch::new() };
+            let (reader, timeout) = (&mut conn.reader, &mut conn.timeout_state);
+            while matches!(
+                serve_one_http_request(reader, &reg, &mut s, false, timeout),
+                ServeOutcome::KeepHot | ServeOutcome::OwnThread
+            ) {}
+        });
     }
 
     #[cfg(target_os = "linux")]
@@ -1626,6 +1656,8 @@ enum ServeOutcome {
     #[cfg(unix)]
     ParkIdle,
     SendIds,
+    /// Keep it, but not on a thread that others need.
+    OwnThread,
     Close,
 }
 
@@ -1885,6 +1917,7 @@ fn serve_one_http_request(
         let mut is_chunked = false;
         let mut expect_continue = false;
         let (mut js_numbers, mut accepted) = (false, ids::Accepted::default());
+        let mut authorization: Option<String> = None;
         let mut close_conn = version.eq_ignore_ascii_case("HTTP/1.0");
         let mut total_hdr_bytes = s.req_line.len();
 
@@ -1957,6 +1990,8 @@ fn serve_one_http_request(
                     js_numbers |= has_js_numbers(val);
                 } else if k.eq_ignore_ascii_case("accept") {
                     accepted.add(val);
+                } else if reg.cluster.is_some() && k.eq_ignore_ascii_case("authorization") {
+                    authorization = Some(val.to_owned());
                 } else if k.eq_ignore_ascii_case("connection") {
                     for tok in val.split(',').map(str::trim) {
                         if tok.eq_ignore_ascii_case("close") {
@@ -2042,6 +2077,22 @@ fn serve_one_http_request(
             }
             #[cfg(not(unix))]
             reader.get_ref().set_read_timeout(Some(IDLE_READ_TIMEOUT));
+        }
+
+        if let Some(cluster) = &reg.cluster {
+            if let Some(path) = path_only.strip_prefix("/cluster/") {
+                // Copied, since the answer uses the buffer that these are in.
+                let (method, path, query) =
+                    (method.to_owned(), path.to_owned(), query_str.to_owned());
+                let request = cluster::Request {
+                    method: &method,
+                    path: &path,
+                    query: &query,
+                    authorization: authorization.as_deref(),
+                    close: close_conn,
+                };
+                return cluster::answer(reg, cluster, &request, reader.get_mut(), s);
+            }
         }
 
         let (status, extra_hdr) = dispatch_http(
@@ -2928,6 +2979,8 @@ pub struct ServerOptions {
     /// Already-open indexes the caller keeps in step with a database. HTTP writes to them are
     /// refused, because the next change from the database would overwrite them.
     pub managed: Vec<ManagedIndex>,
+    /// Lets other servers copy the indexes.
+    pub cluster: Option<ClusterOptions>,
     /// Files that are closed once every index is open. The caller's locks, for example.
     pub until_open: Vec<Arc<fs::File>>,
 }
@@ -2944,6 +2997,7 @@ impl Default for ServerOptions {
             slow_over: Some(Duration::from_millis(100)),
             slow_words: false,
             managed: Vec::new(),
+            cluster: None,
             until_open: Vec::new(),
         }
     }
@@ -3058,6 +3112,7 @@ pub fn serve(opts: ServerOptions) -> std::io::Result<()> {
         slow_over,
         slow_words,
         managed,
+        cluster,
         until_open,
     } = opts;
     if http_addr.is_none() && http_unix.is_none() {
@@ -3073,6 +3128,12 @@ pub fn serve(opts: ServerOptions) -> std::io::Result<()> {
             "this system has no Unix sockets for servers: set an HTTP address and no socket path",
         ));
     }
+    if cluster.is_some() && read_only_live {
+        return Err(std::io::Error::new(
+            ErrorKind::InvalidInput,
+            "a server that reads another process's indexes cannot be part of a cluster: leave out either `--read-only-live` or the cluster settings",
+        ));
+    }
     let reg = Arc::new(IndexRegistry::open(
         data_dir.clone(),
         allow_local_import,
@@ -3080,6 +3141,7 @@ pub fn serve(opts: ServerOptions) -> std::io::Result<()> {
         managed,
         cors_origin,
         SlowLog::new(slow_over, slow_words),
+        cluster,
     )?);
     drop(until_open);
     let runtime = ServerRuntime::start(Arc::clone(&reg))?;
@@ -3097,6 +3159,10 @@ pub fn serve(opts: ServerOptions) -> std::io::Result<()> {
     let unix = http_unix.as_deref().map(listen_unix).transpose()?;
     #[cfg(unix)]
     listeners_desc.extend(http_unix.map(|path| format!("unix://{}", path.display())));
+
+    if reg.cluster.is_some() {
+        cluster::tend(&reg);
+    }
 
     if let Some(listener) = tcp {
         let rt_c = Arc::clone(&runtime);
@@ -3213,7 +3279,8 @@ mod tests {
             source: "table".to_owned(),
             stale: Arc::default(),
         }];
-        let reg = IndexRegistry::open(dir.clone(), false, false, managed, None, slow).unwrap();
+        let reg =
+            IndexRegistry::open(dir.clone(), false, false, managed, None, slow, None).unwrap();
         drop(reg.create_or_build("a", IndexSchema::default(), None, 1).unwrap());
         for (name, is_taken) in [("a", true), ("from_db", false)] {
             let engine = reg.get(name).unwrap();
@@ -3244,7 +3311,8 @@ mod tests {
         index.upsert(index.mapper().parse_docs(br#"[{"id":1}]"#).unwrap()).unwrap();
         drop(index);
         let slow = SlowLog::new(None, false);
-        let reg = IndexRegistry::open(dir.clone(), false, false, Vec::new(), None, slow).unwrap();
+        let reg =
+            IndexRegistry::open(dir.clone(), false, false, Vec::new(), None, slow, None).unwrap();
         let reg = Arc::new(reg);
         let ask = |path: &str, body: &[u8]| -> (String, Value) {
             let (mut out, plain) = (Vec::new(), (false, ids::Accepted::default()));
@@ -3284,7 +3352,8 @@ mod tests {
         drop(TalonEngine::create_empty(&dir.join("a"), IndexSchema::default()).unwrap());
         fs::write(dir.join("a/seg_1/meta.json"), "{}").unwrap();
         let slow = SlowLog::new(None, false);
-        let reg = IndexRegistry::open(dir.clone(), false, false, Vec::new(), None, slow).unwrap();
+        let reg =
+            IndexRegistry::open(dir.clone(), false, false, Vec::new(), None, slow, None).unwrap();
         let status = |hint: &str| reg.write_missing(&mut Vec::new(), "a", hint).0;
         assert_eq!(status(""), "500 Internal Server Error");
         // A directory cannot be deleted as a file.
@@ -3369,6 +3438,7 @@ mod tests {
                 Vec::new(),
                 None,
                 SlowLog::new(None, false),
+                None,
             )
         };
         let reader = Arc::new(open(true).unwrap());

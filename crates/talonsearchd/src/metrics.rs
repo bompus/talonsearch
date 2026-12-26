@@ -223,6 +223,18 @@ pub(crate) fn prometheus(reg: &IndexRegistry) -> String {
     let help = "1 while an index filled from a database may be behind it.";
     family("talonsearch_index_stale", "gauge", help, &stale);
 
+    if reg.cluster.is_some() {
+        let copies: Vec<_> =
+            sizes.iter().zip(&indexes).map(|((l, _), (_, s))| (l.clone(), s.copies())).collect();
+        let of = |value: &dyn Fn(&(usize, u64)) -> f64| -> Vec<(String, f64)> {
+            copies.iter().map(|(l, c)| (l.clone(), value(c))).collect()
+        };
+        let help = "Servers that have asked for this index in the last two minutes.";
+        family("talonsearch_copies", "gauge", help, &of(&|c| c.0 as f64));
+        let help = "Bytes of replaced files that are kept for servers still copying them.";
+        family("talonsearch_kept_for_copies_bytes", "gauge", help, &of(&|c| c.1 as f64));
+    }
+
     let jobs: Vec<_> = indexes
         .iter()
         .flat_map(|(name, s)| {
