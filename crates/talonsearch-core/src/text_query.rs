@@ -849,9 +849,16 @@ pub(crate) fn read<'q>(text: &'q str, names: &dyn FieldNames) -> Read<'q> {
     let whole = List::new(FieldMask::All, text, false);
     let mut reader = Reader { lists: vec![whole], first_note, words: Vec::new() };
     if too_deep {
-        let all = QueryKind::MatchAll;
-        let tree = (0..=MAX_DEPTH)
-            .fold(all, |inner, _| Lists { all: vec![inner], ..Lists::default() }.into_query(false));
+        // `check_size` refuses it, and without that it finds nothing.
+        let nothing = QueryKind::Terms {
+            terms: Vec::new(),
+            require_all: false,
+            field_mask: FieldMask::All,
+            highlight: false,
+        };
+        let tree = (0..=MAX_DEPTH).fold(nothing, |inner, _| {
+            Lists { all: vec![inner], ..Lists::default() }.into_query(false)
+        });
         let (exclude_terms, words) = (Vec::new(), Vec::new());
         return Read { tree, exclude_terms, note: None, words, last_fields: FieldMask::All };
     }

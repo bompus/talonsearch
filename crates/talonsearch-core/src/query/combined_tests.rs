@@ -1155,3 +1155,17 @@ fn single_words_before_the_filter_are_passed() {
     drop(engine);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn text_with_too_many_parentheses_does_not_find_everything() {
+    let docs = [DocInput { id: 1, body: "mug".into(), ..DocInput::default() }];
+    let (dir, engine) = engine_with("combined_deep", &docs, true);
+    for deep in [9, 33, 5_000] {
+        let text = format!("{}absent* AND b{}", "(a* OR ".repeat(deep), ")".repeat(deep));
+        assert!(engine.search_parsed(&text, 10).unwrap().hits.is_empty(), "{deep}");
+        let text = format!("{}absent*{}", "(".repeat(deep), ")".repeat(deep));
+        assert!(engine.search_parsed(&text, 10).unwrap().hits.is_empty(), "{deep}");
+    }
+    drop(engine);
+    let _ = std::fs::remove_dir_all(&dir);
+}
