@@ -118,6 +118,19 @@ export class Server {
     return await res.json();
   }
 
+  /** Writes documents that become a segment of their own. */
+  async segment(index: string, documents: Doc[]) {
+    for (const [route, body] of [
+      ["documents", documents],
+      ["flush", undefined],
+    ] as const) {
+      const res = await this.call("POST", `/indexes/${index}/${route}`, body);
+      if (!res.ok) {
+        throw new Error(`the server refused ${route}: ${JSON.stringify(res)}`);
+      }
+    }
+  }
+
   /** Every document up to `ids`, and what searches find with which scores. */
   async content(index: string, ids: number, scores = true): Promise<string> {
     const all = Array.from({ length: ids }, (_, i) => i + 1);
@@ -127,7 +140,12 @@ export class Server {
     }
     const requests = ["mug", "kettle | pan", '"spoon text"', "round1", "round2", "spo*", "*ettl*"];
     const found = await this.call("POST", `/indexes/${index}/msearch`, {
-      requests: requests.map((q) => ({ q, limit: 1000, exact_total: true, facets: true })),
+      requests: requests.map((q) => ({
+        q,
+        limit: 1000,
+        need_exact_total: true,
+        need_facets: true,
+      })),
     });
     const hits = found.results.map((r: any) => ({
       ...r,

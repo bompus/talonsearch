@@ -21,8 +21,8 @@ async function withPair(name: string, body: (p: Pair) => Promise<void>) {
   try {
     await p.leader.start();
     await p.leader.call("POST", "/indexes/docs");
-    await p.leader.call("POST", "/indexes/docs/documents?mode=segment", docs(1, 200, 1));
-    await p.leader.call("POST", "/indexes/docs/documents?mode=segment", docs(150, 300, 2));
+    await p.leader.segment("docs", docs(1, 200, 1));
+    await p.leader.segment("docs", docs(150, 300, 2));
     await p.leader.call("DELETE", "/indexes/docs/documents", { ids: [5, 6, 160] });
     await p.leader.call("POST", "/indexes/docs/documents", docs(290, 310, 3));
     await body(p);
@@ -151,7 +151,7 @@ test("the leader loses its last writes, is built again, or gets other settings",
     for (const round of [7, 8]) {
       await leader.call("DELETE", "/indexes/docs");
       await leader.call("POST", "/indexes/docs");
-      await leader.call("POST", "/indexes/docs/documents?mode=segment", docs(1, 100, round));
+      await leader.segment("docs", docs(1, 100, round));
       await same(p);
     }
     // Searches go on until the copy with the new settings is whole.
