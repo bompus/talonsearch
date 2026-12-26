@@ -135,21 +135,28 @@ pub(crate) fn push(out: &mut String, c: char) {
 }
 
 /// `word` with `a`, `o` and `u` for `ae`, `oe` and `ue`, which is how `ä`, `ö` and `ü` are written without
-/// their dots. Not where the `u` is part of `au`, `eu` or `qu`, as in `bauen` and `quelle`.
+/// their dots. Not where the `u` is part of `au`, `eu` or `qu`, as in `bauen`, `neuer` and `quelle`. But
+/// `ueb` is `üb` there too: `geuebt` and `kameraueberwachung` are common, and `treuebonus` is not.
 fn umlauts(word: &str) -> Cow<'_, str> {
     if !["ae", "oe", "ue"].iter().any(|two| word.contains(two)) {
         return Cow::Borrowed(word);
     }
     let mut out = String::with_capacity(word.len());
+    // Letters of `out`, so that `aeue` is `aue` as in `bauerin`, and `aee` is `a` as in `europaer`.
     let mut before = [' '; 2];
-    for c in word.chars() {
+    let mut letters = word.chars().peekable();
+    while let Some(c) = letters.next() {
         let is_dots = c == 'e'
-            && (matches!(before[1], 'a' | 'o')
-                || before[1] == 'u' && !matches!(before[0], 'a' | 'e' | 'q'));
+            && match before {
+                [_, 'a' | 'o'] => true,
+                ['q', 'u'] => false,
+                ['a' | 'e', 'u'] => letters.peek() == Some(&'b'),
+                [_, last] => last == 'u',
+            };
         if !is_dots {
             out.push(c);
+            before = [before[1], c];
         }
-        before = [before[1], if is_dots { ' ' } else { c }];
     }
     Cow::Owned(out)
 }

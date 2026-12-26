@@ -108,6 +108,46 @@ fn a_completion_has_the_accents_that_were_typed_if_a_document_has_them() {
     });
 }
 
+/// Pairs from German texts, among them those with three vowels in a row, and `über` and `üben` behind one.
+#[test]
+fn german_words_are_the_same_with_an_e_for_the_dots() {
+    let pairs = [
+        ("Bäuerin", "Baeuerin"),
+        ("Knäuel", "Knaeuel"),
+        ("bäuerlich", "baeuerlich"),
+        ("Allgäuer", "Allgaeuer"),
+        ("Europäer", "Europaeer"),
+        ("säen", "saeen"),
+        ("Trophäe", "Trophaee"),
+        ("Böen", "Boeen"),
+        ("ausgeübt", "ausgeuebt"),
+        ("geübte", "geuebte"),
+        ("Wärmeübertragung", "Waermeuebertragung"),
+        ("Kameraüberwachung", "Kameraueberwachung"),
+        ("auszuüben", "auszuueben"),
+        ("Videoüberwachung", "Videoueberwachung"),
+    ];
+    for (dots, with_e) in pairs {
+        let plain = dots.replace(['ä', 'Ä'], "a").replace('ö', "o").replace('ü', "u");
+        everywhere("pairs", json!({ "stemmer": "german" }), &[dots, with_e, &plain], |engine| {
+            for typed in [dots, with_e, &plain] {
+                assert_eq!(found(engine, typed), [1, 2, 3], "{typed}");
+            }
+        });
+    }
+    // Here the letters are what they look like.
+    let titles = ["neuer", "Steuer", "Frauen", "bauen", "Quelle", "Treue", "Abenteuer"];
+    everywhere("vowels", json!({ "stemmer": "german" }), &titles, |engine| {
+        for (id, title) in (1..).zip(titles) {
+            assert_eq!(found(engine, title), [id], "{title}");
+        }
+        for other in ["neur", "steur", "fraun", "baun", "qulle", "treu", "abenteur"] {
+            let ids = found(engine, other);
+            assert!(ids.is_empty() || other == "treu", "{other} {ids:?}");
+        }
+    });
+}
+
 #[test]
 fn german_vowels_can_be_written_with_an_e() {
     let titles = ["Müller", "Mueller", "Muller", "Größe", "Groesse", "Bauer", "Quelle", "Neue"];
