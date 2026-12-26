@@ -579,11 +579,12 @@ impl L0Memtable {
         let noted = self.older.clone().or_else(|| self.before.upgrade());
         let mut older = noted.as_ref().map(|o| (o.left.write(), o.table.inner.read()));
         let mut fresh = self.fresh.inner.write();
+        let mut new = Vec::new();
         for change in changes {
             let id = match change {
                 Change::Upsert(doc) => {
                     let id = doc.doc.id;
-                    apply_prepared_locked(&mut fresh, doc);
+                    new.push(add_doc(&mut fresh, doc));
                     id
                 }
                 Change::Delete(id) => {
@@ -599,6 +600,7 @@ impl L0Memtable {
                 left.add(table, id);
             }
         }
+        add_words(&mut fresh, &new);
         let count = fresh.id_to_local.len();
         self.fresh.count.store(count, Ordering::Release);
         if let (Some(o), Some((left, table))) = (&noted, &older) {
@@ -1283,10 +1285,17 @@ fn best_hits(mut hits: Vec<(L0Hit, CanonicalKey)>, limit: usize) -> Vec<L0Hit> {
     hits.into_iter().map(|(h, _)| h).collect()
 }
 
-/// A document ready to go into `L0Inner`. Its words and stems are ranges of one string, because most
-/// of them are in the index already and need no copy.
+/// A document ready to go into `L0Inner`.
 struct PreparedL0Doc {
     doc: Arc<DocInput>,
+    words: DocWords,
+    /// How many words the title, the code and the body have.
+    lengths: [u16; 3],
+}
+
+/// The words of a document. Words and stems are ranges of one string, because most of them are in the
+/// index already and need no copy.
+struct DocWords {
     text: String,
     /// Each different word, its stem, and whether it is in the title or code.
     surfaces: Vec<PreparedWord>,
@@ -1294,8 +1303,6 @@ struct PreparedL0Doc {
     postings: Vec<(Range<usize>, L0Posting)>,
     /// The positions of the postings that have several, one after another.
     positions: Vec<u32>,
-    /// How many words the title, the code and the body have.
-    lengths: [u16; 3],
 }
 
 /// What a frame of the WAL does.
@@ -1417,52 +1424,84 @@ fn prepare_l0_doc(
             (stem, L0Posting { local_idx: 0, tf_and_count, at })
         })
         .collect();
-    PreparedL0Doc { doc: Arc::new(doc), text, surfaces, postings, positions, lengths: field_lens }
+    let words = DocWords { text, surfaces, postings, positions };
+    PreparedL0Doc { doc: Arc::new(doc), words, lengths: field_lens }
 }
 
-/// Inserts a prepared doc under `L0Inner` lock; returns `true` iff live doc count increased by 1.
-fn apply_prepared_locked(guard: &mut L0Inner, prepared: PreparedL0Doc) -> bool {
-    let PreparedL0Doc { doc, text, surfaces, postings, positions, lengths } = prepared;
-    let doc_id = doc.id;
-    let was_live = if let Some(prev_idx) = guard.id_to_local.get(&doc_id).copied() {
-        guard.retire(prev_idx)
-    } else {
-        false
-    };
-
-    let local_idx = guard.docs.len() as u32;
-    guard.id_to_local.insert(doc_id, local_idx);
-    *guard.customers.entry(doc.tenant_id).or_default() += 1;
-    guard.customer_of.push(Some(doc.tenant_id));
-    guard.docs.push(L0Doc { doc, live: true });
-    for (sum, n) in guard.lengths.iter_mut().zip(lengths) {
+/// Puts a document into the table, all but its words. Returns its place and its words.
+fn add_doc(table: &mut L0Inner, prepared: PreparedL0Doc) -> (u32, DocWords) {
+    let PreparedL0Doc { doc, words, lengths } = prepared;
+    let local_idx = table.docs.len() as u32;
+    if let Some(prev) = table.id_to_local.insert(doc.id, local_idx) {
+        table.retire(prev);
+    }
+    *table.customers.entry(doc.tenant_id).or_default() += 1;
+    table.customer_of.push(Some(doc.tenant_id));
+    table.docs.push(L0Doc { doc, live: true });
+    for (sum, n) in table.lengths.iter_mut().zip(lengths) {
         *sum += u64::from(n);
     }
+    (local_idx, words)
+}
 
-    for PreparedWord { word, stem, in_title_code } in surfaces {
-        let word = &text[word];
-        if let Some(known) = guard.surfaces.get_mut(word) {
-            known.1 |= in_title_code;
-        } else {
-            let stem = text[postings[stem].0.clone()].to_owned();
-            guard.surfaces.insert(word.to_owned(), (stem, in_title_code));
+/// From how many documents on a second thread saves more than its start costs.
+const DOCS_FOR_TWO_THREADS: usize = 256;
+
+/// Puts the words of documents into the table. With many documents on two threads, as the words and
+/// the postings are apart and take about as long.
+fn add_words(table: &mut L0Inner, new: &[(u32, DocWords)]) {
+    let L0Inner { surfaces, postings, positions, .. } = table;
+    if new.len() < DOCS_FOR_TWO_THREADS {
+        add_surfaces(surfaces, new);
+        add_postings(postings, positions, new);
+        return;
+    }
+    // Not a thread of the pool: while it waits, it could take up a search that waits for this table.
+    let started = std::thread::scope(|s| {
+        let other = std::thread::Builder::new().spawn_scoped(s, || add_surfaces(surfaces, new));
+        add_postings(postings, positions, new);
+        other.is_ok()
+    });
+    if !started {
+        add_surfaces(surfaces, new);
+    }
+}
+
+fn add_surfaces(surfaces: &mut FxHashMap<String, (String, bool)>, new: &[(u32, DocWords)]) {
+    for (_, DocWords { text, surfaces: words, postings, .. }) in new {
+        for PreparedWord { word, stem, in_title_code } in words {
+            let word = &text[word.clone()];
+            if let Some(known) = surfaces.get_mut(word) {
+                known.1 |= in_title_code;
+            } else {
+                let stem = text[postings[*stem].0.clone()].to_owned();
+                surfaces.insert(word.to_owned(), (stem, *in_title_code));
+            }
         }
     }
-    let base = guard.positions.len() as u32;
-    guard.positions.extend_from_slice(&positions);
-    for (stem, posting) in postings {
-        let stem = &text[stem];
-        let mut posting = L0Posting { local_idx, ..posting };
-        if posting.tf_and_count >> 8 != 1 {
-            posting.at += base;
-        }
-        if let Some(list) = guard.postings.get_mut(stem) {
-            list.push(posting);
-        } else {
-            guard.postings.insert(stem.to_owned(), vec![posting]);
+}
+
+fn add_postings(
+    lists: &mut FxHashMap<String, Vec<L0Posting>>,
+    positions: &mut Vec<u32>,
+    new: &[(u32, DocWords)],
+) {
+    for (local_idx, words) in new {
+        let base = positions.len() as u32;
+        positions.extend_from_slice(&words.positions);
+        for (stem, posting) in &words.postings {
+            let mut posting = L0Posting { local_idx: *local_idx, ..*posting };
+            if posting.tf_and_count >> 8 != 1 {
+                posting.at += base;
+            }
+            let stem = &words.text[stem.clone()];
+            if let Some(list) = lists.get_mut(stem) {
+                list.push(posting);
+            } else {
+                lists.insert(stem.to_owned(), vec![posting]);
+            }
         }
     }
-    !was_live
 }
 
 /// Counts `(tf_title, tf_code, tf_body)` directly from `(pos << 2) | field` positions.
@@ -1923,7 +1962,7 @@ mod tests {
             body: format!("leaving Zürich leaves happy{}", " a".repeat(70_000)),
             ..DocInput::default()
         };
-        let p = prepare_l0_doc(doc, &IndexSchema::default(), [1.0; 3]);
+        let p = prepare_l0_doc(doc, &IndexSchema::default(), [1.0; 3]).words;
         let of = |r: &Range<usize>| p.text[r.clone()].to_owned();
         let words: Vec<_> = p
             .surfaces
@@ -1950,6 +1989,41 @@ mod tests {
         assert_eq!(positions[3], ("a".to_owned(), 70_000));
         assert_eq!(p.positions.len(), 70_006);
         assert_eq!(count_field_tfs(&p.positions[..4]), (1, 1, 2));
+    }
+
+    /// A large batch goes in on two threads, and its documents may replace each other.
+    #[test]
+    fn a_large_batch_gives_the_table_of_single_writes() {
+        let doc = |i: u64| DocInput {
+            id: i % 290,
+            tenant_id: (i % 3) as u32,
+            title: format!("Report number{i} leaves"),
+            code: format!("RP-{}", i % 7),
+            body: format!("leaving {} words word leave number{}", "again ".repeat(3), i / 2),
+            ..DocInput::default()
+        };
+        let docs: Vec<DocInput> = (0..DOCS_FOR_TWO_THREADS as u64 + 100).map(doc).collect();
+        let schema = IndexSchema::default();
+        let (together, single) = (L0Memtable::empty([1.0; 3]), L0Memtable::empty([1.0; 3]));
+        together.insert_batch(docs[..50].to_vec(), &schema).unwrap();
+        together.insert_batch(docs[50..].to_vec(), &schema).unwrap();
+        for d in docs {
+            single.insert_batch(vec![d], &schema).unwrap();
+        }
+        let (a, b) = (together.fresh.inner.read(), single.fresh.inner.read());
+        assert_eq!(a.surfaces, b.surfaces);
+        assert_eq!(a.id_to_local, b.id_to_local);
+        assert_eq!((&a.customers, &a.customer_of), (&b.customers, &b.customer_of));
+        assert_eq!(a.lengths, b.lengths);
+        assert_eq!(a.postings.len(), b.postings.len());
+        let read = |t: &L0Inner, stem: &str| -> Vec<(u32, u32, Vec<u32>)> {
+            let list = t.postings[stem].iter();
+            list.map(|p| (p.local_idx, p.packed_tf(), t.positions_of(p).to_vec())).collect()
+        };
+        for stem in a.postings.keys() {
+            assert_eq!(read(&a, stem), read(&b, stem), "{stem}");
+        }
+        assert!(a.postings["again"].len() > DOCS_FOR_TWO_THREADS);
     }
 
     #[test]
