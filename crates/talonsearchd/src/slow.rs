@@ -1,8 +1,8 @@
 //! Tests that clients which send slowly, or not at all, do not keep the threads that searches need.
 
 use crate::metrics::SlowLog;
-use crate::{ConnStream, IndexRegistry, ServerRuntime, HEAD_TIMEOUT};
-use std::io::{Read, Write};
+use crate::{read_body, BodyRead, ConnStream, IndexRegistry, ServerRuntime, HEAD_TIMEOUT};
+use std::io::{BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -163,4 +163,22 @@ fn a_client_is_told_why_its_connection_ends() {
     thread::sleep(Duration::from_millis(800));
     s.write_all(b"\r\nGET /health HTTP/1.1\r\nConnection: close\r\n\r\n").unwrap();
     assert!(answer(s).starts_with("HTTP/1.1 200 "));
+}
+
+/// A client can say that 64 MiB will come, and send nothing.
+#[test]
+fn a_body_takes_memory_as_it_comes() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    for (sent, most) in [(0, 1 << 20), (100, 1 << 20), (5 << 20, 16 << 20)] {
+        let mut client = connect(listener.local_addr().unwrap());
+        let (server, _) = listener.accept().unwrap();
+        // Fails when a busy machine is so late that the server has given up.
+        let sender = thread::spawn(move || client.write_all(&vec![7; sent]));
+        let mut reader = BufReader::with_capacity(4096, ConnStream::Tcp(server));
+        let mut body = Vec::new();
+        assert!(read_body(&mut reader, &mut body, 64 << 20) != BodyRead::Whole);
+        assert!(body.capacity() <= most, "{sent} bytes came, {} are taken", body.capacity());
+        drop(reader);
+        let _ = sender.join().unwrap();
+    }
 }

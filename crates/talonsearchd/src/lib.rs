@@ -1691,11 +1691,11 @@ enum BodyRead {
 }
 
 /// Reads a body of `len` bytes that comes at least as fast as `BODY_LEAST` says. Leaves another read
-/// timeout behind when it had to wait. Memory is only taken for what has come.
+/// timeout behind when it had to wait. Takes 1 MiB of memory at first, and more only as more has come.
 fn read_body(reader: &mut BufReader<ConnStream>, body: &mut Vec<u8>, len: usize) -> BodyRead {
     const STEP: usize = 1024 * 1024;
     body.clear();
-    body.reserve_exact(len);
+    body.reserve_exact(len.min(STEP));
     let here = reader.buffer().len().min(len);
     body.extend_from_slice(&reader.buffer()[..here]);
     reader.consume(here);
