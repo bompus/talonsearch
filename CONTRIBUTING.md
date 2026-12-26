@@ -2,7 +2,7 @@
 
 Thanks for helping improve TalonSearch.
 
-## Prerequisites
+## Setup
 
 - Rust toolchain (`rustc`, `cargo`, `rustfmt`, `clippy`)
 - Bun `>= 1.4.4` (formatting, TypeScript checks, tests, and package harness)
@@ -10,7 +10,7 @@ Thanks for helping improve TalonSearch.
 - Optional, for [Bun's zstd](#buns-zstd) on Linux x86-64: `git`, `clang++`, binutils and `rustup`
 - Optional, each skipped with a notice when missing: PHP with FFI and curl, Python 3, Go and Node.js for the client tests, and PostgreSQL 17 or later for the database tests
 
-## Running all checks
+### Running all checks
 
 Install JS dev dependencies once and run the unified check gate:
 
@@ -66,10 +66,16 @@ TALONSEARCH_BUN_ZSTD="$(bun native/bun-zstd/build.ts)" cargo test --workspace --
 
 ## Pull requests
 
-- Keep changes focused on one topic with tests covering new behavior and edge cases.
-- Keep `## Unreleased` in `CHANGELOG.md` right for users: what is different from the last release, or, before the first one, what TalonSearch does.
-- Never commit private credentials, customer data, or hardcoded home paths.
+- Keep a change to one topic. A bug fix has a test that fails before the fix.
+- A change that users will notice since the last release gets a line under `Unreleased` in [CHANGELOG.md](CHANGELOG.md),
+  or changes the line it belongs to. Before the first release, only a new feature does.
+- Never commit credentials, customer data, or the names or paths of private projects.
+- New behavior and edge cases have tests.
 - Keep `unsafe` blocks minimal and annotated with `#[expect(unsafe_code, reason = "...")]`.
+
+## How changes land
+
+The maintainer lands pull requests, and your commits keep you as their author.
 
 ## Releasing
 
@@ -80,3 +86,7 @@ The jobs that can publish install no packages. They run `scripts/take-built.ts`,
 No development dependency makes code that a release ships. `scripts/build-js.ts` turns `packages/talonsearch/src` into JavaScript with Node alone, in the job that publishes it; the tests compare its output with that of `tsc`, which makes only the `.d.ts` files. The job `build-wheel` builds the Python wheel with the one `setuptools` in `.github/wheel-requirements.txt`, checked by hash. To update it, change the version and the hash there together, from the file list on PyPI.
 
 For the Go submodule (`packages/go/go.mod`), also push the submodule tag `packages/go/vX.Y.Z` pointing to the same commit so `go get github.com/bompus/talonsearch/packages/go@vX.Y.Z` resolves cleanly.
+
+## Conduct
+
+Participation is covered by the [Code of Conduct](CODE_OF_CONDUCT.md).
