@@ -411,9 +411,20 @@ pub fn execute_ffi_command(engine: &TalonEngine, cmd: FfiCommand) -> FfiResponse
     }
 }
 
+/// A large command as the clients write it, whose documents are read on several threads.
+fn read_large_upsert(mapper: &DocMapper, raw: &str) -> Option<FfiCommand> {
+    let docs = raw.strip_prefix(r#"{"op":"upsert","docs":"#)?.strip_suffix('}')?;
+    let docs = mapper.parse_large_array(docs.as_bytes())?;
+    Some(FfiCommand::Upsert { doc: None, docs: Some(docs) })
+}
+
 pub(crate) fn exec_json_str(engine: &TalonEngine, raw: &str) -> String {
     let mapper = engine.mapper();
-    let typed = if mapper.is_plain() { serde_json::from_str::<FfiCommand>(raw).ok() } else { None };
+    let typed = if mapper.is_plain() {
+        read_large_upsert(mapper, raw).or_else(|| serde_json::from_str::<FfiCommand>(raw).ok())
+    } else {
+        None
+    };
     let cmd = typed.map_or_else(
         || {
             serde_json::from_str::<Value>(raw)

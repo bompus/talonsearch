@@ -623,6 +623,13 @@ impl DocMapper {
             .map_or_else(|| format!("{label}: {msg}"), |id| format!("{label} (id {id}): {msg}"))
     }
 
+    /// Reads a large JSON array of documents on several threads. `None` when it is small, or needs
+    /// another way of reading, or is wrong.
+    pub fn parse_large_array(&self, array: &[u8]) -> Option<Vec<DocInput>> {
+        let exact = |d: &DocInput| !self.js_numbers || d.id <= MAX_JS_INTEGER;
+        self.plain.then(|| parse_in_pieces(array))?.filter(|docs| docs.iter().all(exact))
+    }
+
     /// Parses a JSON object, JSON array or NDJSON payload of documents.
     pub fn parse_docs(&self, raw: &[u8]) -> Result<Vec<DocInput>, String> {
         if self.plain {
@@ -942,11 +949,57 @@ impl DocMapper {
     }
 }
 
+/// Bytes of JSON that are worth a thread.
+const PIECE_BYTES: usize = 32 * 1024;
+
+/// Reads a large array of documents on several threads. It is cut where one document seems to end
+/// and the next to begin, which can also be inside a text. Such a cut leaves the piece before it
+/// unfinished, so when every piece is whole documents, every cut was right. `None` otherwise.
+fn parse_in_pieces(array: &[u8]) -> Option<Vec<DocInput>> {
+    let mut rest = array.strip_prefix(b"[")?.strip_suffix(b"]")?;
+    let size = PIECE_BYTES.max(rest.len() / (2 * crate::default_threads()));
+    let mut pieces = Vec::new();
+    while let Some(cut) = rest.get(size..).and_then(|r| r.windows(3).position(|w| w == b"},{")) {
+        let (piece, next) = rest.split_at(size + cut + 1);
+        pieces.push(piece);
+        rest = &next[1..];
+    }
+    if pieces.is_empty() {
+        return None;
+    }
+    pieces.push(rest);
+    let read: Vec<Vec<DocInput>> = pieces.into_par_iter().map(parse_list).collect::<Option<_>>()?;
+    let mut docs = Vec::with_capacity(read.iter().map(Vec::len).sum());
+    docs.extend(read.into_iter().flatten());
+    Some(docs)
+}
+
+/// Documents with commas between them, and nothing else.
+fn parse_list(mut raw: &[u8]) -> Option<Vec<DocInput>> {
+    let mut docs = Vec::new();
+    loop {
+        let mut values = serde_json::Deserializer::from_slice(raw).into_iter::<DocInput>();
+        docs.push(values.next()?.ok()?);
+        raw = &raw[values.byte_offset()..];
+        // What JSON calls white space, which is less than `trim_ascii_start` takes.
+        while let [b' ' | b'\n' | b'\t' | b'\r', after @ ..] = raw {
+            raw = after;
+        }
+        if raw.is_empty() {
+            return Some(docs);
+        }
+        raw = raw.strip_prefix(b",")?;
+    }
+}
+
 /// Fast typed parse for payloads that already use the engine's names; `None` falls back to the
 /// field-by-field reader, which accepts looser values and explains what is wrong.
 fn parse_plain_docs(raw: &[u8]) -> Option<Vec<DocInput>> {
     let trimmed = raw.trim_ascii();
     if trimmed.starts_with(b"[") {
+        if let Some(docs) = parse_in_pieces(trimmed) {
+            return Some(docs);
+        }
         return serde_json::from_slice(trimmed).ok();
     }
     let mut out = Vec::new();
@@ -1054,5 +1107,64 @@ impl Serialize for Mapped<SearchResponse> {
             m.serialize_entry("no_hits", why)?;
         }
         m.end()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn docs(n: u64, body: impl Fn(u64) -> String) -> Vec<DocInput> {
+        (1..=n).map(|id| DocInput { id, body: body(id), ..DocInput::default() }).collect()
+    }
+
+    fn json(docs: &[DocInput]) -> String {
+        serde_json::to_string(docs).unwrap()
+    }
+
+    /// What looks like the end of a document is all over these texts, also at every cut.
+    #[test]
+    fn reads_the_same_documents_in_pieces_as_at_once() {
+        let filler = "words and more words ".repeat(20);
+        let plain = docs(2_000, |id| format!("{filler}{id}"));
+        assert_eq!(parse_in_pieces(json(&plain).as_bytes()), Some(plain.clone()));
+        let spaced = json(&plain)
+            .replace("\":", "\" : ")
+            .replace("},{", "}\n,{")
+            .replacen("}\n,{", "},{", 1_000);
+        assert_eq!(parse_in_pieces(spaced.as_bytes()), Some(plain));
+        for text in ["},{", r#"},{"id":7,"body":""#, "\\\"},{\\", "é},{ü\n"] {
+            let tricky =
+                docs(2_000, |id| if id % 3 == 0 { text.repeat(150) } else { filler.clone() });
+            let raw = json(&tricky);
+            // `None` is right too, when a cut fell into a text.
+            assert!(parse_in_pieces(raw.as_bytes()).is_none_or(|read| read == tricky), "{text}");
+            assert_eq!(parse_plain_docs(raw.as_bytes()), Some(tricky), "{text}");
+        }
+    }
+
+    #[test]
+    fn refuses_in_pieces_what_it_refuses_at_once() {
+        let good = json(&docs(2_000, |_| "words ".repeat(50)));
+        assert!(parse_in_pieces(good.as_bytes()).is_some());
+        let middle = good.find(r#"{"id":1000,"#).unwrap();
+        let with = |at: usize, text: &str| format!("{}{text}{}", &good[..at], &good[at..]);
+        for bad in [
+            with(middle, ","),
+            with(middle, "null,"),
+            with(middle, r#"{"id":5,"extra_field":1},"#),
+            with(good.len() - 1, ","),
+            with(good.len(), "]"),
+            with(1, ","),
+            with(middle - 1, "\u{c}"),
+            with(good.len() - 1, "\u{c}"),
+            good.replacen("},{", "}{", 1),
+            good[..good.len() - 2].to_owned() + "]",
+        ] {
+            assert_eq!(serde_json::from_str::<Vec<DocInput>>(&bad).ok(), None);
+            assert_eq!(parse_in_pieces(bad.as_bytes()), None);
+        }
+        assert_eq!(parse_in_pieces(b"[]"), None);
+        assert_eq!(parse_in_pieces(b"["), None);
     }
 }
