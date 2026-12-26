@@ -35,7 +35,7 @@ fn search(engine: &TalonEngine, query: &str) -> Vec<SearchHit> {
 
 fn search_with(engine: &TalonEngine, query: &str, req: ParsedSearchRequest) -> Vec<SearchHit> {
     let req = ParsedSearchRequest { query: query.to_owned(), highlight: true, ..req };
-    engine.search(&req.into_search_request(engine.mapper()).unwrap()).hits
+    engine.search(&req.into_search_request(engine.mapper()).unwrap()).unwrap().hits
 }
 
 #[test]
@@ -153,7 +153,7 @@ fn a_caller_with_own_names_gets_the_title_under_the_same_name() {
         highlight: true,
         ..ParsedSearchRequest::default()
     };
-    let inner = engine.search(&req.into_search_request(engine.mapper()).unwrap());
+    let inner = engine.search(&req.into_search_request(engine.mapper()).unwrap()).unwrap();
     let json =
         serde_json::to_value(Mapped { mapper: std::sync::Arc::clone(engine.mapper()), inner })
             .unwrap();
@@ -463,7 +463,7 @@ fn shown(
     query: QueryKind,
     req: SearchRequest,
 ) -> Vec<(String, Option<String>)> {
-    let mut hits = engine.search(&SearchRequest { query, ..req }).hits;
+    let mut hits = engine.search(&SearchRequest { query, ..req }).unwrap().hits;
     hits.sort_unstable_by_key(|h| h.id);
     hits.into_iter().map(|h| (h.highlighted_title.unwrap_or_default(), h.snippet)).collect()
 }
@@ -724,7 +724,7 @@ fn random_patterns_and_weights_mark_what_a_plain_look_at_each_word_finds() {
                     };
                     let (in_title, in_body) =
                         weights.map_or((true, true), |w| (w.0 > 0., w.1 > 0.));
-                    for hit in engine.search(&req).hits {
+                    for hit in engine.search(&req).unwrap().hits {
                         let doc = &docs[hit.id as usize - 1];
                         let title = hit.highlighted_title.unwrap_or_default();
                         let parts = |text: &str, most| {
@@ -771,7 +771,7 @@ fn random_texts_are_shown_where_most_phrases_stand_together() {
                     snippet_chars: Some(max),
                     ..SearchRequest::default()
                 };
-                let hits = engine.search(&req).hits;
+                let hits = engine.search(&req).unwrap().hits;
                 assert!(hits.len() > 100);
                 for hit in hits {
                     // Where each phrase starts and ends, the first ones first, none over another.

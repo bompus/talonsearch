@@ -1425,7 +1425,7 @@ mod tests {
         run_replication_stream(&cfg, &mut proc, &mut || {}).unwrap();
         srv.join().unwrap();
 
-        let resp = eng.search(&parse_query("mariadb binlog", 5));
+        let resp = eng.search(&parse_query("mariadb binlog", 5)).unwrap();
         assert_eq!(resp.hits.len(), 1);
         assert_eq!(resp.hits[0].id, 77);
         assert_eq!(proc.checkpoint().file, "mariadb-bin.000007");

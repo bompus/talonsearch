@@ -813,13 +813,13 @@ mod tests {
         ))
         .unwrap();
         // Before XID commit, live readers must not see uncommitted rows.
-        assert!(laws_reader.search(&parse_query("overtime", 5)).hits.is_empty());
+        assert!(laws_reader.search(&parse_query("overtime", 5)).unwrap().hits.is_empty());
         proc.apply_raw_event(&xid_frame(42, 531)).unwrap();
 
         // After XID commit, both live readers see isolated id=1 docs and checkpoint is persisted!
-        assert_eq!(laws_reader.search(&parse_query("overtime", 5)).hits.len(), 1);
-        assert!(laws_reader.get_doc(2).is_none());
-        assert_eq!(guides_reader.search(&parse_query("onboarding", 5)).hits.len(), 1);
+        assert_eq!(laws_reader.search(&parse_query("overtime", 5)).unwrap().hits.len(), 1);
+        assert!(laws_reader.get_doc(2).unwrap().is_none());
+        assert_eq!(guides_reader.search(&parse_query("onboarding", 5)).unwrap().hits.len(), 1);
         assert_eq!(proc.checkpoint().file, "mysql-bin.000001");
         assert_eq!(proc.checkpoint().pos, 531);
 
@@ -842,8 +842,8 @@ mod tests {
         .unwrap();
         proc.apply_raw_event(&xid_frame(43, 831)).unwrap();
 
-        assert!(laws_reader.search(&parse_query("overtime", 5)).hits.is_empty());
-        assert!(guides_reader.search(&parse_query("onboarding", 5)).hits.is_empty());
+        assert!(laws_reader.search(&parse_query("overtime", 5)).unwrap().hits.is_empty());
+        assert!(guides_reader.search(&parse_query("onboarding", 5)).unwrap().hits.is_empty());
         assert_eq!(proc.stats.inserts, 2);
         assert_eq!(proc.stats.deletes, 2);
         assert_eq!(proc.stats.commits, 2);
@@ -874,9 +874,12 @@ mod tests {
             920,
         ))
         .unwrap();
-        assert!(laws_reader.get_doc(50).is_none(), "uncommitted GTID tx row must stay buffered");
+        assert!(
+            laws_reader.get_doc(50).unwrap().is_none(),
+            "uncommitted GTID tx row must stay buffered"
+        );
         proc.apply_raw_event(&xid_frame(44, 951)).unwrap();
-        assert!(laws_reader.get_doc(50).is_some(), "XID must commit GTID tx row");
+        assert!(laws_reader.get_doc(50).unwrap().is_some(), "XID must commit GTID tx row");
         assert_eq!(proc.checkpoint().pos, 951);
 
         // Table-ID reuse by an unmapped table must clear stale resolved mapping and skip rows.
@@ -887,7 +890,7 @@ mod tests {
             1040,
         ))
         .unwrap();
-        assert!(laws_reader.get_doc(999).is_none());
+        assert!(laws_reader.get_doc(999).unwrap().is_none());
 
         // Multi-byte UTF-8 QUERY must not panic on prefix checks.
         proc.apply_raw_event(&query_frame("app", "日本語のコメント付きクエリ", 1080)).unwrap();
@@ -946,7 +949,7 @@ mod tests {
         // A comment in front hides no TRUNCATE.
         proc.apply_raw_event(&fde_crc32_frame()).unwrap();
         proc.apply_raw_event(&query_frame("app", "/* x */ -- y\n truncate t", 50)).unwrap();
-        assert!(engine.get_doc(1).is_none());
+        assert!(engine.get_doc(1).unwrap().is_none());
         drop((proc, engine));
         let _ = fs::remove_dir_all(&dir);
     }
@@ -973,7 +976,7 @@ mod tests {
             proc.apply_raw_event(&table_map_frame(7, "app", "t", &cols, 20))?;
             proc.apply_raw_event(&write_rows_frame(7, &[encode_row(id, "x", "", 0, 0)], 30))?;
             proc.apply_raw_event(&query_frame("app", "XA END X'61',X'',1", 40))?;
-            assert!(engine.get_doc(id as u64).is_none());
+            assert!(engine.get_doc(id as u64).unwrap().is_none());
             let event = [one_phase, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, b'a'];
             proc.apply_raw_event(&make_frame(38, 1_700_000_001, 50, &event, true))
         };
@@ -983,7 +986,7 @@ mod tests {
             refused.contains("XA transaction X'61',X'',1 changes a followed table"),
             "{refused}"
         );
-        assert!(engine.get_doc(1).is_some() && engine.get_doc(2).is_none());
+        assert!(engine.get_doc(1).unwrap().is_some() && engine.get_doc(2).unwrap().is_none());
         drop((proc, engine));
         let _ = fs::remove_dir_all(&dir);
     }

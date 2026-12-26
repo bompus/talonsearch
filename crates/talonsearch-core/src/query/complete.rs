@@ -22,6 +22,7 @@ use roaring::RoaringBitmap;
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
+use std::io;
 use std::sync::Arc;
 
 /// Words of one segment that are looked at. The dictionary holds them in pieces of 1,024.
@@ -324,7 +325,7 @@ pub(crate) fn complete<'a>(
     q: &str,
     filter: &FilterSpec,
     limit: usize,
-) -> Vec<String> {
+) -> io::Result<Vec<String>> {
     let before = q.trim_end_matches(in_word);
     let typed = lowercase(&q[before.len()..]);
     let accents = Accents { plain: &typed, typed: shown(&q[before.len()..]) };
@@ -333,7 +334,7 @@ pub(crate) fn complete<'a>(
         || typed.len() > MAX_TYPED
         || before.trim_start().starts_with('@')
     {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     let analyzer = Analyzer::new(schema.stemmer);
     let english = schema.stemmer == StemmerMode::English;
@@ -498,7 +499,7 @@ pub(crate) fn complete<'a>(
                     break;
                 }
                 let doc = match parts[index].segments.get(segment) {
-                    Some(segment) => segment.get_doc_by_internal_id(doc),
+                    Some(segment) => Some(segment.get_doc_by_internal_id(doc)?),
                     None => parts[index].l0.doc_at(doc),
                 };
                 if let Some(doc) = doc {
@@ -519,7 +520,7 @@ pub(crate) fn complete<'a>(
             }
         }
         if last || out.len() == limit {
-            return out;
+            return Ok(out);
         }
         want = (want * 4).min(MOST_NAMED);
         let name = |words: &mut Words<'_>| words.name(want);

@@ -142,10 +142,10 @@ impl EngineCore {
             Some(key) if key != d.key => Err(key_clash(&key, &d.key)),
             _ => Ok(()),
         };
+        // Writing a document again is how one that cannot be read gets whole.
+        let stored = |id| Self::get_doc_in_snap(&snap, id).ok().flatten().map(|d| d.key);
         if docs.len() < 256 {
-            return docs
-                .iter()
-                .try_for_each(|d| same(Self::get_doc_in_snap(&snap, d.id).map(|cur| cur.key), d));
+            return docs.iter().try_for_each(|d| same(stored(d.id), d));
         }
         if !snap.l0.is_empty() {
             docs.par_iter().try_for_each(|d| same(snap.l0.get_doc(d.id).map(|cur| cur.key), d))?;
@@ -162,7 +162,7 @@ impl EngineCore {
             held.sort_unstable();
             held.par_chunks(1024).try_for_each(|part| {
                 part.iter().try_for_each(|&(internal, place)| {
-                    same(seg.key_by_internal_id(internal), &docs[place as usize])
+                    same(seg.key_by_internal_id(internal).ok(), &docs[place as usize])
                 })
             })
         })
@@ -218,7 +218,7 @@ impl EngineCore {
                     continue;
                 }
                 std::collections::hash_map::Entry::Vacant(e) => {
-                    match Self::get_doc_in_snap(&snap, p.id) {
+                    match Self::get_doc_in_snap(&snap, p.id)? {
                         Some(d) if d.key == p.key => {
                             order.push(p.id);
                             e.insert(d)
@@ -322,7 +322,15 @@ impl EngineCore {
         })??;
         // `None` when unchanged. A document outside the scope belongs to someone else.
         let compare = |d: DocInput| -> Option<io::Result<DocInput>> {
-            match Self::get_doc_in_snap(&snap, d.id) {
+            let stored = match Self::get_doc_in_snap(&snap, d.id) {
+                // Written again, which makes it whole. With a scope, it could be someone else's.
+                Err(_) if scope.is_empty() => None,
+                stored => match stored {
+                    Ok(stored) => stored,
+                    Err(e) => return Some(Err(e)),
+                },
+            };
+            match stored {
                 Some(cur) if cur == d => None,
                 Some(cur) if !scope.matches_doc(&cur) => Some(Err(invalid_input(format!(
                     "document {} already exists outside this sync's scope",
@@ -482,21 +490,21 @@ impl EngineCore {
     }
 
     /// Fetches documents by reference, checking the original ID on string-ID indexes.
-    pub fn get_refs(&self, refs: &[DocRef]) -> Vec<Option<DocInput>> {
+    pub fn get_refs(&self, refs: &[DocRef]) -> io::Result<Vec<Option<DocInput>>> {
         let ids: Vec<u64> = refs.iter().map(|r| r.id).collect();
-        let mut docs = self.get_docs(&ids);
+        let mut docs = self.get_docs(&ids)?;
         for (doc, r) in docs.iter_mut().zip(refs) {
             if doc.as_ref().is_some_and(|d| !r.names(d)) {
                 *doc = None;
             }
         }
-        docs
+        Ok(docs)
     }
 
     /// Adds the documents of [`Self::get_refs`] to `out` as a JSON array, with the caller's field names.
     /// Returns false, and adds nothing, when they have more than `most` bytes of JSON together. A single
     /// document is written however large it is. Holds one document at a time besides the JSON.
-    pub fn write_refs(&self, refs: &[DocRef], most: usize, out: &mut Vec<u8>) -> bool {
+    pub fn write_refs(&self, refs: &[DocRef], most: usize, out: &mut Vec<u8>) -> io::Result<bool> {
         let ids: Vec<u64> = refs.iter().map(|r| r.id).collect();
         let most = if refs.len() == 1 { usize::MAX } else { most };
         let mut json = Vec::new();
@@ -510,9 +518,9 @@ impl EngineCore {
             fits = serde_json::to_writer(UpTo { most, out: &mut json }, &mapped).is_ok();
             places[place] = start..json.len();
             fits
-        });
+        })?;
         if !fits {
-            return false;
+            return Ok(false);
         }
         out.reserve(json.len() + refs.len() + 2);
         out.push(b'[');
@@ -523,7 +531,7 @@ impl EngineCore {
             out.extend_from_slice(&json[place]);
         }
         out.push(b']');
-        true
+        Ok(true)
     }
 
     /// Deletes documents by reference and returns how many references were accepted.
@@ -535,11 +543,11 @@ impl EngineCore {
         self.make_room()?;
         let _w = self.write_lock.lock();
         let snap = self.snap.load();
+        // One that cannot be read has the hash of that ID, and is deleted.
+        let stored = |id| Self::get_doc_in_snap(&snap, id).ok().flatten();
         let ids: Vec<u64> = refs
             .iter()
-            .filter(|r| {
-                r.key.is_empty() || Self::get_doc_in_snap(&snap, r.id).is_none_or(|d| r.names(&d))
-            })
+            .filter(|r| r.key.is_empty() || stored(r.id).is_none_or(|d| r.names(&d)))
             .map(|r| r.id)
             .collect();
         drop(snap);

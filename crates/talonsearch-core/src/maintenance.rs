@@ -959,7 +959,7 @@ pub(crate) mod tests {
     }
 
     fn year(eng: &TalonEngine, id: u64) -> Option<u32> {
-        eng.get_doc(id).map(|d| d.year)
+        eng.get_doc(id).unwrap().map(|d| d.year)
     }
 
     fn segment_dirs(dir: &Path) -> usize {
@@ -1113,7 +1113,7 @@ pub(crate) mod tests {
         *eng.crash_test.lock() = None;
         eng.upsert_live(sized(99, 9)).unwrap();
         let same = |e: &TalonEngine| {
-            let hits = e.search_parsed("leave", 100).hits;
+            let hits = e.search_parsed("leave", 100).unwrap().hits;
             assert_eq!(hits.len(), 31);
             assert!(hits.iter().all(|h| (h.score - hits[0].score).abs() < 1e-3), "{hits:?}");
         };
@@ -1268,7 +1268,7 @@ pub(crate) mod tests {
                 enable_proximity_boost: false,
                 ..crate::parser::parse_query("leave", 5)
             };
-            let hit = e.search(&req).hits.remove(0);
+            let hit = e.search(&req).unwrap().hits.remove(0);
             assert_eq!(hit.id, 3);
             let x = hit.explanation.unwrap();
             assert!((x.base_score - hit.score).abs() < 1e-3, "{x:?}");
@@ -1438,7 +1438,12 @@ pub(crate) mod tests {
         };
         let live = TalonEngine::open_read_only_live(&dir.0).unwrap();
         let ranked = |e: &TalonEngine| -> Vec<(u64, f32)> {
-            e.search_parsed("leave policy", 50).hits.iter().map(|h| (h.id, h.score)).collect()
+            e.search_parsed("leave policy", 50)
+                .unwrap()
+                .hits
+                .iter()
+                .map(|h| (h.id, h.score))
+                .collect()
         };
         let hook: Hook = {
             let n = AtomicU64::new(100);
@@ -1523,7 +1528,7 @@ pub(crate) mod tests {
                     if let crate::QueryKind::Phrase { highlight, .. } = &mut req.query {
                         *highlight = true;
                     }
-                    let hits = eng.search(&req).hits;
+                    let hits = eng.search(&req).unwrap().hits;
                     hits.into_iter().map(|h| (h.id, h.score, h.snippet)).collect()
                 };
                 for bonus in [true, false] {
@@ -1557,7 +1562,7 @@ pub(crate) mod tests {
             ["leave", "leave | overtime", "leave overtime", "\"leave overtime\"", "leav* | over*"]
         {
             let ranked = |e: &TalonEngine| -> Vec<(u64, f32)> {
-                e.search_parsed(q, 50).hits.iter().map(|h| (h.id, h.score)).collect()
+                e.search_parsed(q, 50).unwrap().hits.iter().map(|h| (h.id, h.score)).collect()
             };
             assert!(!ranked(&once).is_empty(), "{q}");
             assert_eq!(ranked(&often), ranked(&once), "{q}");
@@ -1643,7 +1648,7 @@ pub(crate) mod tests {
         let batches = batches.load(Ordering::Relaxed);
         assert_eq!(batches, 2, "as much is left after the first pass, so there is no second one");
         assert_eq!(eng.snap.load().l0.len() as u64, 100 * batches);
-        assert_eq!(eng.search_parsed("leave", 1000).hits.len() as u64, 100 * batches);
+        assert_eq!(eng.search_parsed("leave", 1000).unwrap().hits.len() as u64, 100 * batches);
     }
 
     /// A document of a few common words. All have fields of one length, so that the averages, and with
@@ -1725,7 +1730,7 @@ pub(crate) mod tests {
                     req.explain = true;
                     req.field_weights =
                         weighted.then_some(FieldWeights { title: 3.0, code: 0.5, body: 1.0 });
-                    let found = serde_json::to_string(&eng.search(&req)).unwrap();
+                    let found = serde_json::to_string(&eng.search(&req).unwrap()).unwrap();
                     out.push(format!("{q} {filter:?} {sort_by:?} {weighted}: {found}"));
                 }
             }
@@ -1734,13 +1739,15 @@ pub(crate) mod tests {
         for correct in [true, false] {
             misspelled.correct_typos = correct;
             misspelled.suggest_spelling = !correct;
-            out.push(serde_json::to_string(&eng.search(&misspelled)).unwrap());
+            out.push(serde_json::to_string(&eng.search(&misspelled).unwrap()).unwrap());
         }
         for (q, filter) in [("le", &customer), ("family nur", &open)] {
             let req = CompleteRequest { q: q.into(), filter: filter.clone(), limit: 5 };
-            out.push(format!("{q}: {:?}", eng.complete(&req).completions));
+            out.push(format!("{q}: {:?}", eng.complete(&req).unwrap().completions));
         }
-        out.extend((1..=420).map(|id| format!("{id}: {:?}", eng.get_doc(id).map(|d| d.body))));
+        out.extend(
+            (1..=420).map(|id| format!("{id}: {:?}", eng.get_doc(id).unwrap().map(|d| d.body))),
+        );
         let l0 = Arc::clone(&eng.snap.load().l0);
         let places = 0..l0.total_slots() as u32;
         let in_place = |at| (at, l0.key_at(at), l0.doc_at(at).map(|d| d.body));
@@ -1808,12 +1815,12 @@ pub(crate) mod tests {
         let flushes = Arc::new(AtomicU64::new(0));
         let ids = |e: &TalonEngine| {
             let mut found: Vec<u64> =
-                e.search_parsed("*", 1_000).hits.iter().map(|h| h.id).collect();
+                e.search_parsed("*", 1_000).unwrap().hits.iter().map(|h| h.id).collect();
             found.sort_unstable();
             found
         };
         let versions = |e: &TalonEngine| -> Vec<_> {
-            (1..=420).map(|id| e.get_doc(id).map(|d| d.body)).collect()
+            (1..=420).map(|id| e.get_doc(id).unwrap().map(|d| d.body)).collect()
         };
         let hook: Hook = {
             let flushes = Arc::clone(&flushes);
@@ -1878,7 +1885,7 @@ pub(crate) mod tests {
         held(&before, &at_first);
         held(&during, &then);
         held(&after, &[(3, 3), (5, 3), (30, 2), (31, 3)]);
-        assert_eq!(eng.search_parsed("q", 100).hits.len(), 20);
+        assert_eq!(eng.search_parsed("q", 100).unwrap().hits.len(), 20);
     }
 
     #[test]
@@ -1893,14 +1900,19 @@ pub(crate) mod tests {
                     sc.spawn(move || {
                         let mut rounds = 0u64;
                         while !done.load(Ordering::Relaxed) {
-                            let mut ids: Vec<u64> =
-                                eng.search_parsed("q", 500).hits.iter().map(|h| h.id).collect();
+                            let mut ids: Vec<u64> = eng
+                                .search_parsed("q", 500)
+                                .unwrap()
+                                .hits
+                                .iter()
+                                .map(|h| h.id)
+                                .collect();
                             ids.sort_unstable();
                             if ids != (1..=60).collect::<Vec<_>>() {
                                 return Err(format!("search {rounds} found {ids:?}"));
                             }
                             let id = 1 + (rounds * 7 + n) % 60;
-                            if eng.get_doc(id).is_none() {
+                            if eng.get_doc(id).unwrap().is_none() {
                                 return Err(format!("no document {id}, round {rounds}"));
                             }
                             rounds += 1;
@@ -1936,7 +1948,7 @@ pub(crate) mod tests {
         eng.delete_live(1).unwrap();
         let older = eng.split_l0().unwrap();
         eng.upsert_batch_live(vec![doc(2, 2), doc(3, 2)]).unwrap();
-        let hits = eng.search_parsed("q", 10).hits;
+        let hits = eng.search_parsed("q", 10).unwrap().hits;
         assert_eq!(hits.iter().map(|h| h.id).collect::<Vec<_>>(), [2, 3]);
         assert_eq!(eng.snap.load().l0.key_at(0), Some(String::new()));
         eng.flush_older(Arc::clone(&older), 1).unwrap();
@@ -1964,7 +1976,12 @@ pub(crate) mod tests {
         let all: Vec<usize> = (0..start.segments.len()).collect();
         eng.merge(start, &all, 1).unwrap();
         let scores = |e: &TalonEngine| -> Vec<_> {
-            e.search_parsed("leave", 100).hits.iter().map(|h| (h.id, h.score.to_bits())).collect()
+            e.search_parsed("leave", 100)
+                .unwrap()
+                .hits
+                .iter()
+                .map(|h| (h.id, h.score.to_bits()))
+                .collect()
         };
         let reader = TalonEngine::open_read_only_live(&dir.0).unwrap();
         assert_eq!((averages(&reader), scores(&reader)), (averages(&eng), scores(&eng)));
@@ -2003,7 +2020,7 @@ pub(crate) mod tests {
                 };
                 assert_eq!(year(eng, id), want, "{id}");
             }
-            assert_eq!(eng.search_parsed("q", 100).hits.len(), 48);
+            assert_eq!(eng.search_parsed("q", 100).unwrap().hits.len(), 48);
         };
         right(&eng);
         assert_eq!(eng.l0_len(), 1);
@@ -2026,7 +2043,7 @@ pub(crate) mod tests {
         eng.ingest_segment_from_docs(&[long(60)], 1).unwrap();
         eng.upsert_live(long(61)).unwrap();
         let same = |e: &TalonEngine| {
-            let hits = e.search_parsed("leave", 100).hits;
+            let hits = e.search_parsed("leave", 100).unwrap().hits;
             assert_eq!(hits.len(), 52);
             assert!(hits.iter().all(|h| (h.score - hits[0].score).abs() < 1e-3), "{hits:?}");
         };
@@ -2054,7 +2071,7 @@ pub(crate) mod tests {
         let docs = (0..crate::HUGE_BATCH_DOCS as u64).map(|id| DocInput { id, ..doc(0, 1) });
         eng.upsert_batch_live(docs.collect()).unwrap();
         assert_eq!(eng.snap.load().l0.total_slots(), 0);
-        assert!(eng.get_doc(crate::HUGE_BATCH_DOCS as u64 - 1).is_some());
+        assert!(eng.get_doc(crate::HUGE_BATCH_DOCS as u64 - 1).unwrap().is_some());
     }
 
     #[test]
@@ -2183,7 +2200,7 @@ pub(crate) mod tests {
                     let ctx = format!("seed {seed}, {}, power cut {}", c.at, c.power_cut);
                     assert!(allowed.contains(&got), "{ctx}: document {id} is {got:?}: {allowed:?}");
                     behind += usize::from(got != *allowed.last().unwrap());
-                    let hits = eng.search_parsed("q", 100).hits;
+                    let hits = eng.search_parsed("q", 100).unwrap().hits;
                     let found = hits.iter().filter(|h| h.id == *id).count();
                     assert_eq!(found, usize::from(got.is_some()), "{ctx}: hits for {id}");
                 }

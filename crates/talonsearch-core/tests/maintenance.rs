@@ -54,15 +54,15 @@ fn copy_dir(from: &Path, to: &Path) {
 
 fn count(eng: &TalonEngine) -> usize {
     let req = SearchRequest { need_exact_total: true, ..parse_query("common", 1) };
-    eng.search(&req).total_hits as usize
+    eng.search(&req).unwrap().total_hits as usize
 }
 
 /// Every document found, read back one by one and counted by a search.
 fn check(eng: &TalonEngine, want: &BTreeMap<u64, u64>, ids: u64) {
     for id in 0..ids {
-        let got = eng.get_doc(id).map(|d| u64::from(d.year));
+        let got = eng.get_doc(id).unwrap().map(|d| u64::from(d.year));
         assert_eq!(got, want.get(&id).copied(), "document {id}");
-        let hits = eng.search_parsed(&format!("key{id}"), 10).hits;
+        let hits = eng.search_parsed(&format!("key{id}"), 10).unwrap().hits;
         assert_eq!(hits.len(), usize::from(want.contains_key(&id)), "search for document {id}");
     }
     assert_eq!(count(eng), want.len(), "all documents");
@@ -140,7 +140,10 @@ fn writes_flushes_merges_and_readers_run_together() {
                 let mut seen = vec![0u32; KEPT as usize];
                 while !st.load(Ordering::Relaxed) {
                     for id in 0..KEPT {
-                        let d = reader.get_doc(id).unwrap_or_else(|| panic!("{id} is missing"));
+                        let d = reader
+                            .get_doc(id)
+                            .unwrap()
+                            .unwrap_or_else(|| panic!("{id} is missing"));
                         assert!(d.year >= seen[id as usize], "document {id} went back");
                         seen[id as usize] = d.year;
                     }
@@ -218,7 +221,11 @@ fn background_jobs_move_documents_out_of_memory() {
     let eng = open(&dir.0);
     assert_eq!(count(&eng), want.len());
     for id in (0..60_000).step_by(97) {
-        assert_eq!(eng.get_doc(id).map(|d| u64::from(d.year)), want.get(&id).copied(), "{id}");
+        assert_eq!(
+            eng.get_doc(id).unwrap().map(|d| u64::from(d.year)),
+            want.get(&id).copied(),
+            "{id}"
+        );
     }
 }
 
@@ -229,7 +236,7 @@ fn a_write_that_was_stopped_halfway_is_gone_as_a_whole() {
     let from = dir.0.join("from");
     let eng = open(&from);
     let state = |eng: &TalonEngine| -> Vec<Option<u64>> {
-        let years = (0..6).map(|id| eng.get_doc(id).map(|d| u64::from(d.year)));
+        let years = (0..6).map(|id| eng.get_doc(id).unwrap().map(|d| u64::from(d.year)));
         let state: Vec<_> = years.collect();
         assert_eq!(count(eng), state.iter().flatten().count());
         state
@@ -305,12 +312,12 @@ fn a_reader_opened_during_a_stalled_flush_sees_later_writes() {
     fs::write(&wal, &old).unwrap();
     let shm = ShmWriter::open_or_create(&dir.0.join("state.shm"), 1, old.len() as u64).unwrap();
     let live = TalonEngine::open_read_only_live(&dir.0).unwrap();
-    assert_eq!(live.get_doc(1).unwrap().year, 1);
+    assert_eq!(live.get_doc(1).unwrap().unwrap().year, 1);
     fs::rename(dir.0.join("next"), &wal).unwrap();
     shm.publish(2, 0);
     eng.upsert_live(doc(1, 2)).unwrap();
     assert_eq!(fs::metadata(&wal).unwrap().len(), old.len() as u64);
-    assert_eq!(live.get_doc(1).unwrap().year, 2);
+    assert_eq!(live.get_doc(1).unwrap().unwrap().year, 2);
 }
 
 #[test]
@@ -325,8 +332,8 @@ fn a_reader_catches_up_with_a_writer_that_stopped_before_publishing() {
     eng.flush_l0(1).unwrap();
     drop(eng);
     let _shm = ShmWriter::open_or_create(&dir.0.join("state.shm"), 3, offset).unwrap();
-    assert_eq!(live.get_doc(1).unwrap().year, 2);
-    assert_eq!(live.get_doc(2).unwrap().year, 1);
+    assert_eq!(live.get_doc(1).unwrap().unwrap().year, 2);
+    assert_eq!(live.get_doc(2).unwrap().unwrap().year, 1);
 }
 
 #[test]
@@ -348,5 +355,5 @@ fn a_failed_background_flush_is_tried_again() {
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
     assert_eq!(eng.l0_len(), 0);
-    assert_eq!(eng.get_doc(1).unwrap().year, 1);
+    assert_eq!(eng.get_doc(1).unwrap().unwrap().year, 1);
 }

@@ -616,7 +616,7 @@ fn cmd_search(args: &Args, cfg: &Config, words: &[String]) -> io::Result<()> {
     let mapped = |inner| Mapped { mapper: Arc::clone(eng.mapper()), inner };
     if let Some(body) = body {
         let request = talonsearchd::parse_http_search_body(&body, eng.mapper()).map_err(fail)?;
-        print_json(&mapped(eng.search(&request)));
+        print_json(&mapped(eng.search(&request)?));
         return Ok(());
     }
     let request = ParsedSearchRequest {
@@ -628,7 +628,7 @@ fn cmd_search(args: &Args, cfg: &Config, words: &[String]) -> io::Result<()> {
     }
     .into_search_request(eng.mapper())
     .map_err(fail)?;
-    let out = mapped(eng.search(&request));
+    let out = mapped(eng.search(&request)?);
     print_json(&serde_json::to_value(&out).map_err(io::Error::other)?);
     Ok(())
 }
@@ -645,13 +645,13 @@ fn cmd_ids(args: &Args, cfg: &Config, words: &[String]) -> io::Result<()> {
         .into_search(eng.mapper()),
     };
     let (request, limit) = request.map_err(fail)?;
-    let mut found = eng.search_ids(&request, limit);
+    let mut found = eng.search_ids(&request, limit)?;
     let (total, printed) = (found.total(), found.left());
     let mut out = io::BufWriter::new(io::stdout().lock());
     let (mut numbers, mut texts) = (Vec::new(), Vec::new());
     while found.left() > 0 {
         found.read_numbers(&mut numbers);
-        found.read_texts(&mut texts);
+        found.read_texts(&mut texts)?;
         for id in numbers.drain(..) {
             writeln!(out, "{id}")?;
         }

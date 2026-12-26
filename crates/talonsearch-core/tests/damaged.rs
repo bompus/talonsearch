@@ -1,0 +1,162 @@
+//! A stored document that cannot be read is an error, and never looks as if it were not there.
+
+use serde_json::json;
+use std::path::{Path, PathBuf};
+use talonsearch_core::{
+    CompleteRequest, DocInput, DocRef, FilterSpec, IdsRequest, IndexSchema, ParsedSearchRequest,
+    SearchRequest, SeveralIndexes, TalonEngine,
+};
+
+/// Two blocks of eight documents. Those of the first have `mug`, those of the second `cup`, and all `all`.
+fn docs(engine: &TalonEngine, texts: bool) -> Vec<DocInput> {
+    let doc = |n: u64| {
+        let id = if texts { json!(format!("k{n:02}")) } else { json!(n) };
+        // Stored in the order of the tenants.
+        let word = if n <= 8 { "mug" } else { "cup" };
+        json!({ "id": id, "tenant_id": n, "title": format!("{word} {n}"), "body": "all saucers" })
+    };
+    let all: Vec<_> = (1..=16).map(doc).collect();
+    engine.mapper().parse_docs(json!(all).to_string().as_bytes()).unwrap()
+}
+
+fn damage_first_block(root: &Path) {
+    let segment = std::fs::read_dir(root).unwrap().map(|e| e.unwrap().path());
+    let segment = segment.filter(|p| p.join("docstore.bin").exists()).last().unwrap();
+    let index = std::fs::read(segment.join("docstore.idx")).unwrap();
+    let start = |n: usize| u32::from_le_bytes(index[8 + 4 * n..][..4].try_into().unwrap()) as usize;
+    assert_eq!(index[4], 2, "blocks");
+    let mut stored = std::fs::read(segment.join("docstore.bin")).unwrap();
+    stored[start(0) + 8..start(1)].fill(0xff);
+    std::fs::write(segment.join("docstore.bin"), stored).unwrap();
+}
+
+/// An index whose first block is damaged, and its documents.
+fn damaged(name: &str, texts: bool) -> (PathBuf, TalonEngine, Vec<DocInput>) {
+    let root = std::env::temp_dir().join(format!("talon_damaged_{name}_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let kind = if texts { "string" } else { "integer" };
+    let schema: IndexSchema = serde_json::from_value(json!({ "id_type": kind })).unwrap();
+    let engine = TalonEngine::create_empty(&root, schema).unwrap();
+    let docs = docs(&engine, texts);
+    engine.upsert(docs.clone()).unwrap();
+    engine.flush_l0(1).unwrap();
+    drop(engine);
+    damage_first_block(&root);
+    let engine = TalonEngine::open(&root).unwrap();
+    (root, engine, docs)
+}
+
+fn ask(engine: &TalonEngine, mut req: serde_json::Value) -> SearchRequest {
+    req["limit"] = json!(50);
+    let req: ParsedSearchRequest = serde_json::from_value(req).unwrap();
+    req.into_search_request(engine.mapper()).unwrap()
+}
+
+fn assert_unreadable<T: std::fmt::Debug>(got: std::io::Result<T>, what: &str) {
+    let e = got.map(|_| "an answer").expect_err(what);
+    assert_eq!(e.kind(), std::io::ErrorKind::InvalidData, "{what}: {e}");
+    assert!(e.to_string().contains("cannot be read: block 0 of seg_"), "{what}: {e}");
+}
+
+#[test]
+fn everything_that_needs_a_damaged_document_fails() {
+    for texts in [false, true] {
+        let (root, engine, docs) = damaged(if texts { "texts" } else { "numbers" }, texts);
+        let refs = |ids: std::ops::Range<usize>| -> Vec<DocRef> {
+            docs[ids].iter().map(|d| DocRef { id: d.id, key: d.key.clone() }).collect()
+        };
+        assert_unreadable(engine.get_doc(docs[2].id), "get_doc");
+        assert_unreadable(engine.get_refs(&refs(6..10)), "get_refs");
+        assert_unreadable(engine.write_refs(&refs(6..10), 1 << 20, &mut Vec::new()), "write_refs");
+        assert_eq!(engine.get_docs(&[docs[9].id, 77]).unwrap(), [Some(docs[9].clone()), None]);
+
+        for (more, reads) in [
+            (json!({}), texts),
+            (json!({ "include_docs": true }), true),
+            (json!({ "highlight": true }), true),
+            (json!({ "explain": true }), true),
+        ] {
+            let req = |q: &str| {
+                let mut req = more.clone();
+                req["q"] = json!(q);
+                ask(&engine, req)
+            };
+            for q in ["mug", "all", "*"] {
+                let (got, what) = (engine.search(&req(q)), format!("{q} {more}"));
+                // Without words, there is nothing to mark.
+                if reads && (texts || q != "*" || more.get("highlight").is_none()) {
+                    assert_unreadable(got, &what);
+                } else {
+                    assert_eq!(got.unwrap().hits.len(), if q == "mug" { 8 } else { 16 }, "{what}");
+                }
+            }
+            // The others are not affected.
+            assert_eq!(engine.search(&req("cup")).unwrap().hits.len(), 8, "{more}");
+            let several = SeveralIndexes::new(vec![("a", &engine), ("b", &engine)]);
+            if let Ok(several) = several {
+                assert_eq!(several.search(&req("mug")).is_err(), reads, "{more}");
+            }
+        }
+        let typo = json!({ "q": "saucerz", "correct_typos": true });
+        assert_unreadable(engine.search(&ask(&engine, typo)), "correct_typos");
+        assert_unreadable(engine.complete(&CompleteRequest::new("sauc")), "complete");
+
+        let ids = |q: &str| {
+            let asked = IdsRequest { q: Some(q.to_owned()), ..IdsRequest::default() };
+            let (req, limit) = asked.into_search(engine.mapper()).unwrap();
+            engine.search_ids(&req, limit).unwrap().into_packed()
+        };
+        if texts {
+            assert_unreadable(ids("all"), "ids");
+        } else {
+            // Sixteen numbers, after what comes before them.
+            assert!(ids("all").unwrap().len() > 16);
+        }
+        ids("cup").unwrap();
+
+        let patch = json!([{ "id": docs[0].id, "title": "new" }]);
+        if !texts {
+            let patches = engine.mapper().parse_patches(patch.to_string().as_bytes()).unwrap();
+            assert_unreadable(engine.update(&patches), "update");
+        }
+        engine.upsert(docs[15..].to_vec()).unwrap();
+        assert_unreadable(engine.compact(1), "compact");
+        drop(engine);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+}
+
+#[test]
+fn writing_the_documents_again_makes_the_index_whole() {
+    for texts in [false, true] {
+        for way in ["upsert", "sync", "delete"] {
+            let (root, engine, docs) = damaged(&format!("{way}_{texts}"), texts);
+            let mut left = &docs[..];
+            match way {
+                "upsert" => assert_eq!(engine.upsert(docs[..8].to_vec()).unwrap(), 8),
+                "sync" => {
+                    // It compares with what is stored. Of someone else's documents it cannot tell.
+                    let scope = FilterSpec { tenant_id: Some(1), ..FilterSpec::default() };
+                    let sync = engine.sync_begin(scope).unwrap();
+                    assert_unreadable(engine.sync_put(&sync, docs[..1].to_vec()), "sync_put");
+                    let sync = engine.sync_begin(FilterSpec::default()).unwrap();
+                    let report = engine.sync_put(&sync, docs.clone()).unwrap();
+                    assert_eq!((report.written, report.unchanged), (8, 8));
+                    engine.sync_commit(&sync, false).unwrap();
+                }
+                _ => {
+                    let refs = docs[..8].iter().map(|d| DocRef { id: d.id, key: d.key.clone() });
+                    assert_eq!(engine.delete_refs(&refs.collect::<Vec<_>>()).unwrap(), 8);
+                    left = &docs[8..];
+                }
+            }
+            engine.compact(1).unwrap();
+            let ids: Vec<u64> = left.iter().map(|d| d.id).collect();
+            assert!(engine.get_docs(&ids).unwrap().into_iter().flatten().eq(left.iter().cloned()));
+            let all = ask(&engine, json!({ "q": "all", "include_docs": true, "highlight": true }));
+            assert_eq!(engine.search(&all).unwrap().hits.len(), left.len());
+            drop(engine);
+            std::fs::remove_dir_all(&root).unwrap();
+        }
+    }
+}

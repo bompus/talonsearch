@@ -2,7 +2,7 @@
 
 use crate::{
     bad_search, parse_get_search_query, percent_decode, push_cors, refuse, refuse_other_options,
-    write_json_err, ConnGuard, HttpReply, IndexRegistry, Served,
+    write_failed, write_json_err, ConnGuard, HttpReply, IndexRegistry, Served, INDEX_DAMAGED,
 };
 use std::io::{ErrorKind, Write};
 use std::sync::atomic::Ordering;
@@ -93,9 +93,13 @@ pub fn parse_http_ids_body(
 }
 
 /// Adds the next piece to `out`, which is then no longer than `PIECE`. Returns whether there is more.
-fn next_piece(found: &mut MatchingIds, is_packed: bool, out: &mut Vec<u8>) -> bool {
+fn next_piece(
+    found: &mut MatchingIds,
+    is_packed: bool,
+    out: &mut Vec<u8>,
+) -> std::io::Result<bool> {
     if is_packed {
-        found.write_packed(out, PIECE)
+        Ok(found.write_packed(out, PIECE))
     } else {
         found.write_json(out, PIECE)
     }
@@ -123,7 +127,10 @@ pub(crate) fn dispatch(
         }
     };
     let started = Instant::now();
-    let mut found = index.search_ids(&req, limit);
+    let mut found = match index.search_ids(&req, limit) {
+        Ok(found) => found,
+        Err(e) => return write_failed(out, INDEX_DAMAGED, &e),
+    };
     let took = started.elapsed();
     index.times.add(&req.query, took);
     req.limit = found.left() as usize;
@@ -136,7 +143,11 @@ pub(crate) fn dispatch(
         length = 8 * (head.len() as u64 + found.left());
         out.extend(head.iter().flat_map(|word| word.to_ne_bytes()));
     }
-    if next_piece(&mut found, is_packed, out) {
+    let has_more = match next_piece(&mut found, is_packed, out) {
+        Ok(has_more) => has_more,
+        Err(e) => return write_failed(out, INDEX_DAMAGED, &e),
+    };
+    if has_more {
         let before = reg.id_answers.fetch_add(1, Ordering::AcqRel);
         let place = ConnGuard(Arc::clone(&reg.id_answers));
         if before >= MOST_AT_ONCE {
@@ -224,7 +235,7 @@ impl Answer {
                 break;
             }
             frame.clear();
-            more = next_piece(&mut self.found, self.is_packed, &mut self.piece);
+            more = next_piece(&mut self.found, self.is_packed, &mut self.piece)?;
         }
         Ok(!close)
     }
@@ -269,13 +280,13 @@ mod tests {
         let answer = |is_packed: bool, is_http_10| {
             let asked = br#"{"q":"mug"}"#;
             let (req, limit) = parse_http_ids_body(asked, engine.mapper()).unwrap();
-            let mut found = engine.search_ids(&req, limit);
+            let mut found = engine.search_ids(&req, limit).unwrap();
             let (mut piece, head) = (Vec::new(), found.packed_head());
             let length = 8 * (head.len() as u64 + found.left());
             if is_packed {
                 piece.extend(head.iter().flat_map(|w| w.to_ne_bytes()));
             }
-            assert!(next_piece(&mut found, is_packed, &mut piece));
+            assert!(next_piece(&mut found, is_packed, &mut piece).unwrap());
             let place = ConnGuard(Arc::new(AtomicUsize::new(1)));
             Answer { found, is_packed, length, piece, close: false, is_http_10, _place: place }
         };
@@ -488,11 +499,11 @@ mod tests {
             }
             let (req, limit) = parse_http_ids_body(br#"{"q":"*"}"#, engine.mapper()).unwrap();
             for is_packed in [false, true].into_iter().filter(|p| !p || !texts) {
-                let mut found = engine.search_ids(&req, limit);
+                let mut found = engine.search_ids(&req, limit).unwrap();
                 let (mut all, mut more) = (Vec::new(), true);
                 while more {
                     let mut piece = Vec::new();
-                    more = next_piece(&mut found, is_packed, &mut piece);
+                    more = next_piece(&mut found, is_packed, &mut piece).unwrap();
                     assert!(piece.len() <= PIECE, "{} bytes", piece.len());
                     assert!(!more || piece.len() > PIECE / 2, "{} bytes", piece.len());
                     all.extend(piece);

@@ -12,7 +12,7 @@
 //!     body: "Eligibility handbook for registered nurses.".into(),
 //!     ..DocInput::default()
 //! })?;
-//! let res = eng.search_parsed("family | leave", 10);
+//! let res = eng.search_parsed("family | leave", 10)?;
 //! assert_eq!(res.hits[0].id, 1);
 //! # Ok::<(), std::io::Error>(())
 //! ```
@@ -948,20 +948,21 @@ impl EngineCore {
     }
 
     /// Fetch a stored document by external `u64` ID (checking L0 first, then newest -> oldest L1).
-    pub fn get_doc(&self, id: u64) -> Option<DocInput> {
+    /// An error when it is there and cannot be read, as with all that reads documents.
+    pub fn get_doc(&self, id: u64) -> std::io::Result<Option<DocInput>> {
         self.maybe_refresh_reader();
         let s = self.snap.load();
         Self::get_doc_in_snap(&s, id)
     }
 
     /// Fetch multiple stored documents by external `u64` IDs under one snapshot load.
-    pub fn get_docs(&self, ids: &[u64]) -> Vec<Option<DocInput>> {
+    pub fn get_docs(&self, ids: &[u64]) -> std::io::Result<Vec<Option<DocInput>>> {
         let mut docs = vec![None; ids.len()];
         self.each_doc(ids, |place, doc| {
             docs[place] = doc;
             true
-        });
-        docs
+        })?;
+        Ok(docs)
     }
 
     /// Hands over the document of each ID, or `None`, with its place in `ids`, in the order that reads
@@ -970,7 +971,7 @@ impl EngineCore {
         &self,
         ids: &[u64],
         mut take: impl FnMut(usize, Option<DocInput>) -> bool,
-    ) {
+    ) -> std::io::Result<()> {
         self.maybe_refresh_reader();
         let s = self.snap.load();
         let mut stored = Vec::new();
@@ -983,23 +984,25 @@ impl EngineCore {
                 }
             }
             if !take(place, doc) {
-                return;
+                return Ok(());
             }
         }
         // In the order of the stored blocks, so that each is unpacked once.
         stored.sort_unstable();
         for (segment, internal, place) in stored {
-            if !take(place, s.segments[segment].get_doc_by_internal_id(internal)) {
-                return;
+            if !take(place, Some(s.segments[segment].get_doc_by_internal_id(internal)?)) {
+                return Ok(());
             }
         }
+        Ok(())
     }
 
-    fn get_doc_in_snap(s: &EngineSnapshot, id: u64) -> Option<DocInput> {
-        s.l0.get_doc(id).or_else(|| {
-            let (segment, internal) = Self::find_in_segments(s, id)?;
-            s.segments[segment].get_doc_by_internal_id(internal)
-        })
+    fn get_doc_in_snap(s: &EngineSnapshot, id: u64) -> std::io::Result<Option<DocInput>> {
+        if let Some(doc) = s.l0.get_doc(id) {
+            return Ok(Some(doc));
+        }
+        let found = Self::find_in_segments(s, id);
+        found.map(|(seg, internal)| s.segments[seg].get_doc_by_internal_id(internal)).transpose()
     }
 
     /// The newest segment that holds a live document with this ID, and its place there.
@@ -1403,7 +1406,9 @@ impl EngineCore {
         Ok(meta)
     }
 
-    pub fn search(&self, req: &SearchRequest) -> SearchResponse {
+    /// An error when it needs a stored document that cannot be read: for a snippet, `include_docs` or a
+    /// text ID. Other searches are not affected.
+    pub fn search(&self, req: &SearchRequest) -> std::io::Result<SearchResponse> {
         self.maybe_refresh_reader();
         let s = self.snap.load();
         let keys = self.mapper.has_string_ids();
@@ -1412,7 +1417,9 @@ impl EngineCore {
 
     /// Searches the index as it is now, any number of times, also from several threads. All answers come
     /// from one moment, and a live reader looks for new documents once, not for each search.
-    pub fn search_now(&self) -> impl Fn(&SearchRequest) -> SearchResponse + Sync + '_ {
+    pub fn search_now(
+        &self,
+    ) -> impl Fn(&SearchRequest) -> std::io::Result<SearchResponse> + Sync + '_ {
         self.maybe_refresh_reader();
         let s = self.snap.load_full();
         let keys = self.mapper.has_string_ids();
@@ -1420,7 +1427,7 @@ impl EngineCore {
     }
 
     /// Search without clamping `limit`/`offset` to HTTP/API DoS caps.
-    pub fn search_unclamped(&self, req: &SearchRequest) -> SearchResponse {
+    pub fn search_unclamped(&self, req: &SearchRequest) -> std::io::Result<SearchResponse> {
         self.maybe_refresh_reader();
         let s = self.snap.load();
         crate::query::execute_search_multi_unclamped(
@@ -1443,7 +1450,7 @@ impl EngineCore {
         &self,
         req: SearchRequest,
         limit: Option<usize>,
-    ) -> (Vec<SearchHit>, Option<HitPages>) {
+    ) -> std::io::Result<(Vec<SearchHit>, Option<HitPages>)> {
         self.maybe_refresh_reader();
         HitPages::first(self, req, limit)
     }
@@ -1451,13 +1458,20 @@ impl EngineCore {
     /// Finds the IDs of all documents that `req` matches, `limit` of them at most when there is one. They
     /// are not ranked. Of `req`, only what decides which documents match counts: the query, its filter,
     /// excluded words and field weights, and `correct_typos`.
-    pub fn search_ids(&self, req: &SearchRequest, limit: Option<u64>) -> MatchingIds {
+    pub fn search_ids(
+        &self,
+        req: &SearchRequest,
+        limit: Option<u64>,
+    ) -> std::io::Result<MatchingIds> {
         self.maybe_refresh_reader();
         MatchingIds::find(self, req, limit)
     }
 
     /// The hits after the last page, and how to read those after them, if there are more.
-    pub fn next_hits(&self, pages: HitPages) -> (Vec<SearchHit>, Option<HitPages>) {
+    pub fn next_hits(
+        &self,
+        pages: HitPages,
+    ) -> std::io::Result<(Vec<SearchHit>, Option<HitPages>)> {
         pages.next(&self.schema)
     }
 
@@ -1466,22 +1480,22 @@ impl EngineCore {
     /// Only words, in that form, of documents that `filter` allows, those in most such documents
     /// first. The words before stay as typed and decide nothing. Nothing for fewer than two
     /// letters, after a space, and for a search that starts with `@field`.
-    pub fn complete(&self, req: &CompleteRequest) -> Completions {
+    pub fn complete(&self, req: &CompleteRequest) -> std::io::Result<Completions> {
         self.maybe_refresh_reader();
         let s = self.snap.load();
         let (schema, limit) = (&self.schema, req.limit.clamp(1, doc::MAX_COMPLETIONS));
-        Completions {
+        Ok(Completions {
             completions: query::complete(
                 &[query::Part::new(None, &s.segments, &s.tombstones, &s.l0)],
                 schema,
                 &req.q,
                 &req.filter,
                 limit,
-            ),
-        }
+            )?,
+        })
     }
 
-    pub fn search_parsed(&self, query_str: &str, limit: usize) -> SearchResponse {
+    pub fn search_parsed(&self, query_str: &str, limit: usize) -> std::io::Result<SearchResponse> {
         let req = parse_query(&self.mapper.rewrite_query(query_str), limit);
         self.search(&req)
     }
@@ -1543,13 +1557,13 @@ mod tests {
         let (writer, _) =
             TalonEngine::build_from_docs_with_schema(&docs, &idx_dir, schema, 2).unwrap();
 
-        let r_or = writer.search_parsed("family | leave", 5);
+        let r_or = writer.search_parsed("family | leave", 5).unwrap();
         assert_eq!(r_or.hits[0].id, 2, "Paid Family Leave title adjacency must rank #1");
 
-        let r_phr = writer.search_parsed("\"family leave\"", 5);
+        let r_phr = writer.search_parsed("\"family leave\"", 5).unwrap();
         assert_eq!(r_phr.hits[0].id, 2, "Paid Family Leave exact title phrase must rank #1");
 
-        let r_syn = writer.search_parsed("writeup", 5);
+        let r_syn = writer.search_parsed("writeup", 5).unwrap();
         assert_eq!(r_syn.hits.len(), 1);
         assert_eq!(r_syn.hits[0].id, 3);
 
@@ -1570,17 +1584,17 @@ mod tests {
                 ..DocInput::default()
             })
             .unwrap();
-        let r_live = reader.search_parsed("zqxj9942", 5);
+        let r_live = reader.search_parsed("zqxj9942", 5).unwrap();
         assert_eq!(r_live.hits.len(), 1);
         assert_eq!(r_live.hits[0].id, 99);
 
         writer.delete_live(3).unwrap();
-        let r_del = reader.search_parsed("disciplinary", 5);
+        let r_del = reader.search_parsed("disciplinary", 5).unwrap();
         assert!(r_del.hits.is_empty());
 
         let cmeta = writer.compact(2).unwrap();
         assert_eq!(cmeta.doc_count, 3);
-        let r_comp = reader.search_parsed("zqxj9942", 5);
+        let r_comp = reader.search_parsed("zqxj9942", 5).unwrap();
         assert_eq!(r_comp.hits.len(), 1);
         assert_eq!(r_comp.hits[0].id, 99);
 
@@ -1617,22 +1631,24 @@ mod tests {
         )
         .unwrap();
         assert_eq!(exact_eng.schema().stemmer, StemmerMode::None);
-        let r_exact = exact_eng.search(&SearchRequest {
-            query: QueryKind::Terms {
-                terms: vec!["handbook".into()],
-                require_all: false,
-                field_mask: FieldMask::All,
-                highlight: false,
-            },
-            limit: 10,
-            need_exact_total: true,
-            enable_proximity_boost: false,
-            ..SearchRequest::default()
-        });
+        let r_exact = exact_eng
+            .search(&SearchRequest {
+                query: QueryKind::Terms {
+                    terms: vec!["handbook".into()],
+                    require_all: false,
+                    field_mask: FieldMask::All,
+                    highlight: false,
+                },
+                limit: 10,
+                need_exact_total: true,
+                enable_proximity_boost: false,
+                ..SearchRequest::default()
+            })
+            .unwrap();
         assert_eq!(r_exact.total_hits, 1);
         assert_eq!(r_exact.hits[0].id, 10);
 
-        let r_inf = exact_eng.search_parsed("@(title,code) *ueen*", 10);
+        let r_inf = exact_eng.search_parsed("@(title,code) *ueen*", 10).unwrap();
         assert_eq!(r_inf.total_hits, 1);
         assert_eq!(r_inf.hits[0].id, 10);
 
@@ -1643,7 +1659,7 @@ mod tests {
             f.write_all(&[0x55, 0x00, 0x00, 0x00, 0xba, 0xad]).unwrap();
         }
         let reopened = TalonEngine::open(&idx_dir).unwrap();
-        assert_eq!(reopened.search_parsed("zqxj9942", 5).hits.len(), 1);
+        assert_eq!(reopened.search_parsed("zqxj9942", 5).unwrap().hits.len(), 1);
 
         // Verify torn WAL was truncated so new writes survive another restart!
         let big_id = u64::from(u32::MAX) + 77;
@@ -1660,14 +1676,14 @@ mod tests {
                 ..DocInput::default()
             })
             .unwrap();
-        assert_eq!(reopened.search_parsed("atendance~1", 5).hits[0].id, big_id);
+        assert_eq!(reopened.search_parsed("atendance~1", 5).unwrap().hits[0].id, big_id);
         drop(reopened);
 
         let reopened2 = TalonEngine::open(&idx_dir).unwrap();
-        assert_eq!(reopened2.get_doc(big_id).unwrap().code, "BIG-64");
+        assert_eq!(reopened2.get_doc(big_id).unwrap().unwrap().code, "BIG-64");
         assert_eq!(reopened2.compact(2).unwrap().doc_count, 4);
         reopened2.delete_live(big_id).unwrap();
-        assert!(reopened2.search_parsed("snowflake", 5).hits.is_empty());
+        assert!(reopened2.search_parsed("snowflake", 5).unwrap().hits.is_empty());
         assert_eq!(reopened2.compact(2).unwrap().doc_count, 3);
 
         let _ = fs::remove_dir_all(&dir);
@@ -1728,7 +1744,7 @@ mod tests {
             enable_proximity_boost: false,
             ..SearchRequest::default()
         };
-        let r_acl = writer.search(&acl_req);
+        let r_acl = writer.search(&acl_req).unwrap();
         assert_eq!(r_acl.total_hits, expected_acl);
         assert_eq!(r_acl.facets.as_ref().unwrap().tenants, vec![(3, expected_acl)]);
 
@@ -1774,10 +1790,10 @@ mod tests {
         assert_eq!(writer.l0_len(), 0);
 
         // Live reader sees multi-segment flush + durable tombstones immediately via state.shm.
-        assert!(reader.get_doc(del_id).is_none());
-        assert_eq!(reader.get_doc(1).unwrap().code, "DOC-00001-V2");
-        assert_eq!(reader.search_parsed("uniqueflush9001", 5).hits[0].id, 9_001);
-        let r_acl_after_flush = reader.search(&acl_req);
+        assert!(reader.get_doc(del_id).unwrap().is_none());
+        assert_eq!(reader.get_doc(1).unwrap().unwrap().code, "DOC-00001-V2");
+        assert_eq!(reader.search_parsed("uniqueflush9001", 5).unwrap().hits[0].id, 9_001);
+        let r_acl_after_flush = reader.search(&acl_req).unwrap();
         // -1 deleted, +1 doc #1 moved into tenant 3 active 2025 (if not already there), +1 doc 9001
         let doc1_was_in_acl = initial_docs[0].tenant_id == 3
             && initial_docs[0].status == "active"
@@ -1812,26 +1828,26 @@ mod tests {
         ];
         writer.ingest_segment_from_docs(&batch, 2).unwrap();
         assert_eq!(writer.segment_count(), 3);
-        assert!(reader.search_parsed("uniqueflush9001", 5).hits.is_empty());
-        assert_eq!(reader.search_parsed("uniqueingest9001", 5).hits[0].id, 9_001);
-        assert_eq!(reader.search(&acl_req).total_hits, expected_after_flush + 1);
+        assert!(reader.search_parsed("uniqueflush9001", 5).unwrap().hits.is_empty());
+        assert_eq!(reader.search_parsed("uniqueingest9001", 5).unwrap().hits[0].id, 9_001);
+        assert_eq!(reader.search(&acl_req).unwrap().total_hits, expected_after_flush + 1);
 
         // Reopen from disk BEFORE compact: durable tombstone files must keep deletes & overwrites intact!
         drop(reader);
         drop(writer);
         let reopened = TalonEngine::open(&idx_dir).unwrap();
         assert_eq!(reopened.segment_count(), 3);
-        assert!(reopened.get_doc(del_id).is_none());
-        assert_eq!(reopened.get_doc(9_001).unwrap().code, "DOC-09001-V2");
-        assert!(reopened.search_parsed("uniqueflush9001", 5).hits.is_empty());
-        assert_eq!(reopened.search(&acl_req).total_hits, expected_after_flush + 1);
+        assert!(reopened.get_doc(del_id).unwrap().is_none());
+        assert_eq!(reopened.get_doc(9_001).unwrap().unwrap().code, "DOC-09001-V2");
+        assert!(reopened.search_parsed("uniqueflush9001", 5).unwrap().hits.is_empty());
+        assert_eq!(reopened.search(&acl_req).unwrap().total_hits, expected_after_flush + 1);
 
         // Compact collapses all 3 segments into 1 clean segment with identical counts.
         let compacted = reopened.compact(2).unwrap();
         assert_eq!(reopened.segment_count(), 1);
         assert_eq!(compacted.doc_count, 4_600 - 1 + 2);
-        assert_eq!(reopened.search(&acl_req).total_hits, expected_after_flush + 1);
-        assert!(reopened.get_doc(del_id).is_none());
+        assert_eq!(reopened.search(&acl_req).unwrap().total_hits, expected_after_flush + 1);
+        assert!(reopened.get_doc(del_id).unwrap().is_none());
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -1912,12 +1928,12 @@ mod tests {
         assert_eq!(writer.segment_count(), 2);
 
         // 3. Strict AND with synonyms must require BOTH groups (doc 101 & 102 match only one group).
-        let syn_and = reader.search_parsed("writeup AND california", 10);
+        let syn_and = reader.search_parsed("writeup AND california", 10).unwrap();
         let syn_ids: Vec<u64> = syn_and.hits.iter().map(|h| h.id).collect();
         assert_eq!(syn_ids, vec![1, 2], "synonym AND must intersect groups strictly");
 
         // 4. Cross-segment global IDF parity: scores for "disciplinary | california" match before & after compact!
-        let pre_compact = writer.search_parsed("disciplinary | california", 10);
+        let pre_compact = writer.search_parsed("disciplinary | california", 10).unwrap();
         assert_eq!(pre_compact.hits.len(), 4);
         assert!(
             pre_compact.hits[0].id <= 2 && pre_compact.hits[1].id <= 2,
@@ -1925,22 +1941,24 @@ mod tests {
         );
 
         // 5. offset + include_docs + get_docs + delete_batch_live
-        let page2 = writer.search(&SearchRequest {
-            query: QueryKind::Terms {
-                terms: vec!["policy".into()],
-                require_all: false,
-                field_mask: FieldMask::All,
-                highlight: false,
-            },
-            limit: 2,
-            offset: 2,
-            need_exact_total: true,
-            include_docs: true,
-            ..SearchRequest::default()
-        });
+        let page2 = writer
+            .search(&SearchRequest {
+                query: QueryKind::Terms {
+                    terms: vec!["policy".into()],
+                    require_all: false,
+                    field_mask: FieldMask::All,
+                    highlight: false,
+                },
+                limit: 2,
+                offset: 2,
+                need_exact_total: true,
+                include_docs: true,
+                ..SearchRequest::default()
+            })
+            .unwrap();
         assert_eq!(page2.hits.len(), 2);
         assert!(page2.hits.iter().all(|h| h.doc.is_some()));
-        let fetched = writer.get_docs(&[1, 101, 999_999]);
+        let fetched = writer.get_docs(&[1, 101, 999_999]).unwrap();
         assert_eq!(fetched.len(), 3);
         assert_eq!(fetched[0].as_ref().map(|d| d.id), Some(1));
         assert_eq!(fetched[1].as_ref().map(|d| d.id), Some(101));
@@ -1948,7 +1966,7 @@ mod tests {
 
         // Compact & re-verify exact global-IDF score parity (same 22 live docs across 2 segs -> 1 seg)
         writer.compact(2).unwrap();
-        let post_compact = writer.search_parsed("disciplinary | california", 10);
+        let post_compact = writer.search_parsed("disciplinary | california", 10).unwrap();
         assert_eq!(post_compact.hits.len(), 4);
         assert_eq!(pre_compact.hits[0].id, post_compact.hits[0].id);
         assert!(
@@ -1959,8 +1977,8 @@ mod tests {
         );
 
         writer.delete_batch_live(&[101, 102]).unwrap();
-        assert!(reader.get_doc(101).is_none());
-        assert!(reader.get_doc(102).is_none());
+        assert!(reader.get_doc(101).unwrap().is_none());
+        assert!(reader.get_doc(102).unwrap().is_none());
 
         // 6. Malformed JSONL build must fail loudly, not produce an empty index
         let bad_jsonl = dir.join("bad.jsonl");
@@ -2100,7 +2118,7 @@ mod tests {
 
             // Q1 common keyword (title+body docs 14 & 12 beat body-only doc 10; exact 14 vs 12
             // length-normalized order is pinned on single/compacted segments where avgdl is shared)
-            let q1 = eng.search(&exact("overtime", 10));
+            let q1 = eng.search(&exact("overtime", 10)).unwrap();
             assert_eq!(q1.total_hits, 3, "{stage}: Q1 total");
             if check_exact_q1_tie {
                 assert_eq!(ids(&q1), vec![14, 12, 10], "{stage}: Q1 order");
@@ -2109,26 +2127,26 @@ mod tests {
             }
 
             // Q2 English stemming ("nurses" matches "nurse" & "nurses")
-            let q2 = eng.search(&exact("nurses", 10));
+            let q2 = eng.search(&exact("nurses", 10)).unwrap();
             assert_eq!(q2.total_hits, 3, "{stage}: Q2 total");
             assert_eq!(ids(&q2)[0], 12, "{stage}: Q2 title+body nurse ranks #1");
 
             // Q3 Boolean OR + 3x title-weighted proximity: "Paid Family Leave" (10) beats "Family Military Leave" (11)
-            let q3 = eng.search_parsed("family | leave", 5);
+            let q3 = eng.search_parsed("family | leave", 5).unwrap();
             assert_eq!(ids(&q3)[0], 10, "{stage}: Q3 proximity #1");
             assert_eq!(ids(&q3)[1], 11, "{stage}: Q3 proximity #2");
 
             // Q4 exact phrase + 2.5x title-phrase boost: title phrase (10) beats body-only phrase (15)
-            let q4 = eng.search_parsed("\"paid family leave\"", 5);
+            let q4 = eng.search_parsed("\"paid family leave\"", 5).unwrap();
             assert_eq!(ids(&q4), vec![10, 15], "{stage}: Q4 exact phrase order");
 
             // Q5 infix on @(title,code)
-            let q5 = eng.search(&exact("@(title,code) *ueen*", 5));
+            let q5 = eng.search(&exact("@(title,code) *ueen*", 5)).unwrap();
             assert_eq!(q5.total_hits, 1, "{stage}: Q5 total");
             assert_eq!(ids(&q5), vec![12], "{stage}: Q5 infix id");
 
             // Q6 rare term
-            let q6 = eng.search(&exact("subpoena", 5));
+            let q6 = eng.search(&exact("subpoena", 5)).unwrap();
             assert_eq!(q6.total_hits, 1, "{stage}: Q6 total");
             assert_eq!(ids(&q6), vec![13], "{stage}: Q6 rare id");
 
@@ -2141,7 +2159,7 @@ mod tests {
                 ..FilterSpec::default()
             };
             q7_req.need_facets = true;
-            let q7 = eng.search(&q7_req);
+            let q7 = eng.search(&q7_req).unwrap();
             assert_eq!(q7.total_hits, 3, "{stage}: Q7 total");
             if check_exact_q1_tie {
                 assert_eq!(ids(&q7), vec![12, 17, 11], "{stage}: Q7 ACL order");
@@ -2152,21 +2170,23 @@ mod tests {
             assert_eq!(facets.statuses, vec![("active".into(), 3)], "{stage}: Q7 status facet");
 
             // Q8 fuzzy edit-distance 1
-            let q8 = eng.search_parsed("atendance~1", 5);
+            let q8 = eng.search_parsed("atendance~1", 5).unwrap();
             assert_eq!(ids(&q8), vec![17], "{stage}: Q8 fuzzy id");
 
             // Q9 phrase + snippet highlight
-            let q9 = eng.search(&SearchRequest {
-                query: QueryKind::Phrase {
-                    terms: vec!["registered".into(), "nurse".into()],
-                    slop: 0,
-                    field_mask: FieldMask::All,
-                    highlight: true,
-                },
-                limit: 5,
-                need_exact_total: true,
-                ..SearchRequest::default()
-            });
+            let q9 = eng
+                .search(&SearchRequest {
+                    query: QueryKind::Phrase {
+                        terms: vec!["registered".into(), "nurse".into()],
+                        slop: 0,
+                        field_mask: FieldMask::All,
+                        highlight: true,
+                    },
+                    limit: 5,
+                    need_exact_total: true,
+                    ..SearchRequest::default()
+                })
+                .unwrap();
             assert_eq!(q9.total_hits, 3, "{stage}: Q9 total");
             assert_eq!(ids(&q9)[0], 12, "{stage}: Q9 title phrase #1");
             assert!(
@@ -2175,7 +2195,7 @@ mod tests {
             );
 
             // Q10 synonym strict AND ("writeup AND california" -> only doc 13, never 16 or 10)
-            let q10 = eng.search_parsed("writeup AND california", 5);
+            let q10 = eng.search_parsed("writeup AND california", 5).unwrap();
             assert_eq!(ids(&q10), vec![13], "{stage}: Q10 strict synonym AND");
         };
 
@@ -2272,22 +2292,24 @@ mod tests {
         // 1. Body infix `*mmap*`, through the gram lookup
         let mut inf_req = parse_query("*mmap*", 50);
         inf_req.need_exact_total = true;
-        let inf_res = eng.search(&inf_req);
+        let inf_res = eng.search(&inf_req).unwrap();
         assert_eq!(inf_res.total_hits, 17, "16 ASCII fastmmap + 1 UTF-8 café_mmap_utf8");
         assert!(inf_res.hits.iter().any(|h| h.id == 21), "UTF-8 token containing ASCII infix");
 
         // 2. A phrase only in the title is marked there, and the snippet is the start of the body
-        let pr_res = eng.search(&SearchRequest {
-            query: QueryKind::Phrase {
-                terms: vec!["pull".into(), "request".into()],
-                slop: 0,
-                field_mask: FieldMask::All,
-                highlight: true,
-            },
-            limit: 5,
-            need_exact_total: true,
-            ..SearchRequest::default()
-        });
+        let pr_res = eng
+            .search(&SearchRequest {
+                query: QueryKind::Phrase {
+                    terms: vec!["pull".into(), "request".into()],
+                    slop: 0,
+                    field_mask: FieldMask::All,
+                    highlight: true,
+                },
+                limit: 5,
+                need_exact_total: true,
+                ..SearchRequest::default()
+            })
+            .unwrap();
         assert_eq!(pr_res.total_hits, 1);
         assert_eq!(pr_res.hits[0].id, 9001);
         let marked = |hit: &SearchHit| (hit.highlighted_title.clone(), hit.snippet.clone());
@@ -2296,18 +2318,20 @@ mod tests {
         assert_eq!(snippet.as_deref(), Some("Merged cleanly with all checks passing."));
 
         // 3. Code-only term hit must also fall back to highlighted `code` snippet
-        let code_res = eng.search(&SearchRequest {
-            query: QueryKind::Terms {
-                terms: vec!["zephyr".into()],
-                require_all: false,
-                field_mask: FieldMask::All,
-                highlight: true,
-            },
-            limit: 5,
-            need_exact_total: true,
-            enable_proximity_boost: false,
-            ..SearchRequest::default()
-        });
+        let code_res = eng
+            .search(&SearchRequest {
+                query: QueryKind::Terms {
+                    terms: vec!["zephyr".into()],
+                    require_all: false,
+                    field_mask: FieldMask::All,
+                    highlight: true,
+                },
+                limit: 5,
+                need_exact_total: true,
+                enable_proximity_boost: false,
+                ..SearchRequest::default()
+            })
+            .unwrap();
         assert_eq!(code_res.total_hits, 1);
         assert_eq!(code_res.hits[0].id, 9002);
         let (title, snippet) = marked(&code_res.hits[0]);
@@ -2346,7 +2370,7 @@ mod tests {
         eng.compact(2).unwrap();
         assert_eq!(eng.segment_count(), 1);
         assert_ne!(dict(0), kept, "a merge learns one");
-        assert_eq!(eng.get_doc(3_007), docs(3_007..3_008, "A recipe with beans").pop());
+        assert_eq!(eng.get_doc(3_007).unwrap(), docs(3_007..3_008, "A recipe with beans").pop());
         drop(eng);
         let _ = fs::remove_dir_all(&dir);
     }
@@ -2425,7 +2449,7 @@ mod tests {
         assert_eq!(eng.segment_count(), 4);
         let small_dict_len = fs::metadata(idx_dir.join("seg_2/docstore.dict")).unwrap().len();
         assert_eq!(small_dict_len, base_dict_len, "small flush must inherit base docstore.dict");
-        assert!(eng.get_doc(260).unwrap().body.contains("section 260"));
+        assert!(eng.get_doc(260).unwrap().unwrap().body.contains("section 260"));
 
         // Verify 100% exact bit-for-bit parity between cross-segment threshold pruning
         // (`need_exact_total: false`) and exhaustive multi-segment search (`need_exact_total: true`)
@@ -2444,8 +2468,8 @@ mod tests {
             pruned_req.need_exact_total = false;
             let mut exact_req = parse_query(q, 10);
             exact_req.need_exact_total = true;
-            let pruned_r = eng.search(&pruned_req);
-            let exact_r = eng.search(&exact_req);
+            let pruned_r = eng.search(&pruned_req).unwrap();
+            let exact_r = eng.search(&exact_req).unwrap();
             let p_pairs: Vec<(u64, u32)> =
                 pruned_r.hits.iter().map(|h| (h.id, h.score.to_bits())).collect();
             let e_pairs: Vec<(u64, u32)> =
@@ -2465,9 +2489,9 @@ mod tests {
         eng.compact(2).unwrap();
         assert_eq!(eng.segment_count(), 1);
         assert_eq!(eng.meta().doc_count, pre_live);
-        assert!(eng.get_doc(260).unwrap().body.contains("section 260"));
-        assert!(eng.get_doc(1).unwrap().body.contains("updated override clause"));
-        let post_fam = eng.search_parsed("family", 10);
+        assert!(eng.get_doc(260).unwrap().unwrap().body.contains("section 260"));
+        assert!(eng.get_doc(1).unwrap().unwrap().body.contains("updated override clause"));
+        let post_fam = eng.search_parsed("family", 10).unwrap();
         assert_eq!(post_fam.hits.len(), 10);
         assert!(
             post_fam.hits.iter().all(|h| h.id.is_multiple_of(9)),
@@ -2546,45 +2570,45 @@ mod tests {
         // 1. Query-time field_weights: body-heavy flips ranking over title-heavy!
         let mut fw_title = parse_query("policy", 10);
         fw_title.field_weights = Some(FieldWeights { title: 10.0, code: 0.0, body: 0.1 });
-        let r_t = eng.search(&fw_title);
+        let r_t = eng.search(&fw_title).unwrap();
         assert!(r_t.hits[0].id == 1 || r_t.hits[0].id == 3 || r_t.hits[0].id == 4);
 
         let mut fw_body_only = parse_query("policy", 10);
         fw_body_only.field_weights = Some(FieldWeights { title: 0.0, code: 0.0, body: 5.0 });
-        let r_b = eng.search(&fw_body_only);
+        let r_b = eng.search(&fw_body_only).unwrap();
         assert_eq!(r_b.hits.iter().map(|h| h.id).collect::<Vec<_>>(), vec![2]);
 
         // 2. Prefix query (`pol*`) matches `policy` & `pol` across L1 + L0
-        let r_pfx = eng.search_parsed("pol*", 10);
+        let r_pfx = eng.search_parsed("pol*", 10).unwrap();
         assert_eq!(r_pfx.hits.len(), 4);
 
         // 3. Boolean exclusion (`-term` and `NOT term`)
-        let r_not1 = eng.search_parsed("family -overtime", 10);
+        let r_not1 = eng.search_parsed("family -overtime", 10).unwrap();
         let not1_ids: Vec<u64> = r_not1.hits.iter().map(|h| h.id).collect();
         assert!(not1_ids.contains(&1) && not1_ids.contains(&2));
         assert!(!not1_ids.contains(&3) && !not1_ids.contains(&4));
 
-        let r_not2 = eng.search_parsed("policy NOT draft", 10);
+        let r_not2 = eng.search_parsed("policy NOT draft", 10).unwrap();
         assert!(!r_not2.hits.iter().any(|h| h.id == 3));
 
         // 4. Single-field scoping (@title, @code, @body)
-        let r_ft = eng.search_parsed("@title policy", 10);
+        let r_ft = eng.search_parsed("@title policy", 10).unwrap();
         assert!(!r_ft.hits.iter().any(|h| h.id == 2), "doc 2 only has policy in body");
         assert!(r_ft.hits.iter().any(|h| h.id == 1));
         assert!(r_ft.hits.iter().any(|h| h.id == 4));
 
-        let r_fc = eng.search_parsed("@code alpha", 10);
+        let r_fc = eng.search_parsed("@code alpha", 10).unwrap();
         assert_eq!(r_fc.hits.iter().map(|h| h.id).collect::<Vec<_>>(), vec![1]);
 
-        let r_fb = eng.search_parsed("@body policy", 10);
+        let r_fb = eng.search_parsed("@body policy", 10).unwrap();
         assert_eq!(r_fb.hits.iter().map(|h| h.id).collect::<Vec<_>>(), vec![2]);
 
         // 5. Phrase slop ("family leave"~2 matches doc 2 ("family medical leave", slop 1) & doc 3 ("family approved extended leave", slop 2))
-        let r_exact_p = eng.search_parsed("\"family leave\"", 10);
+        let r_exact_p = eng.search_parsed("\"family leave\"", 10).unwrap();
         assert!(r_exact_p.hits.is_empty());
-        let r_slop_1 = eng.search_parsed("\"family leave\"~1", 10);
+        let r_slop_1 = eng.search_parsed("\"family leave\"~1", 10).unwrap();
         assert_eq!(r_slop_1.hits.iter().map(|h| h.id).collect::<Vec<_>>(), vec![2]);
-        let r_slop_2 = eng.search_parsed("\"family leave\"~2", 10);
+        let r_slop_2 = eng.search_parsed("\"family leave\"~2", 10).unwrap();
         let slop2_ids: Vec<u64> = r_slop_2.hits.iter().map(|h| h.id).collect();
         assert!(slop2_ids.contains(&2) && slop2_ids.contains(&3));
 
@@ -2596,17 +2620,17 @@ mod tests {
             ..FilterSpec::default()
         };
         ma_req.sort_by = SortBy::YearDesc;
-        let r_ma = eng.search(&ma_req);
+        let r_ma = eng.search(&ma_req).unwrap();
         assert_eq!(r_ma.total_hits, 2);
         assert_eq!(r_ma.hits.iter().map(|h| h.id).collect::<Vec<_>>(), vec![1, 2]);
 
         ma_req.sort_by = SortBy::YearAsc;
-        let r_ma_asc = eng.search(&ma_req);
+        let r_ma_asc = eng.search(&ma_req).unwrap();
         assert_eq!(r_ma_asc.hits.iter().map(|h| h.id).collect::<Vec<_>>(), vec![2, 1]);
 
         let mut sort_all = parse_query("*", 10);
         sort_all.sort_by = SortBy::IdDesc;
-        let r_id_desc = eng.search(&sort_all);
+        let r_id_desc = eng.search(&sort_all).unwrap();
         assert_eq!(r_id_desc.hits.iter().map(|h| h.id).collect::<Vec<_>>(), vec![4, 3, 2, 1]);
 
         // 7. Custom snippet tags & explain: true
@@ -2618,7 +2642,7 @@ mod tests {
         if let QueryKind::Terms { ref mut highlight, .. } = exp_req.query {
             *highlight = true;
         }
-        let r_exp = eng.search(&exp_req);
+        let r_exp = eng.search(&exp_req).unwrap();
         assert!(!r_exp.hits.is_empty());
         let h0 = &r_exp.hits[0];
         let sn = h0.snippet.as_deref().unwrap_or("");
@@ -2642,7 +2666,7 @@ mod tests {
             1,
         )
         .unwrap();
-        let es_res = es_eng.search_parsed("trabajador", 5);
+        let es_res = es_eng.search_parsed("trabajador", 5).unwrap();
         assert_eq!(es_res.hits.iter().map(|h| h.id).collect::<Vec<_>>(), vec![100]);
 
         drop(es_eng);
@@ -2685,7 +2709,7 @@ mod tests {
                         highlight: false,
                     };
                     req.field_weights = Some(FieldWeights { title, code: 0.0, body });
-                    eng.search(&req).hits
+                    eng.search(&req).unwrap().hits
                 };
                 let ids = |title, body| -> Vec<u64> {
                     search(title, body, false).iter().map(|h| h.id).collect()
@@ -2759,11 +2783,11 @@ mod tests {
         let (eng, _) =
             TalonEngine::build_from_docs_with_schema(&docs_dup, &dir, schema, 2).unwrap();
         assert_eq!(eng.meta().doc_count, 3, "duplicate id=1 must be deduplicated");
-        assert!(eng.search_parsed("oldcopy", 5).hits.is_empty());
+        assert!(eng.search_parsed("oldcopy", 5).unwrap().hits.is_empty());
 
         // 2. Deterministic composite cluster-key tie-breaking across single-segment, multi-segment
         //    and pagination (`(tenant_id, status, year DESC, id)` -> tenant=1 id=2 before tenant=2 id=1).
-        let r_tie = eng.search_parsed("newcopy", 1);
+        let r_tie = eng.search_parsed("newcopy", 1).unwrap();
         assert_eq!(
             r_tie.hits.iter().map(|h| h.id).collect::<Vec<_>>(),
             vec![2],
@@ -2771,7 +2795,7 @@ mod tests {
         );
         let mut p2 = parse_query("newcopy", 1);
         p2.offset = 1;
-        assert_eq!(eng.search(&p2).hits.iter().map(|h| h.id).collect::<Vec<_>>(), vec![1]);
+        assert_eq!(eng.search(&p2).unwrap().hits.iter().map(|h| h.id).collect::<Vec<_>>(), vec![1]);
 
         // Verify multi-segment cross-segment tie-breaking matches single-segment cluster-key order!
         eng.upsert_batch_live(vec![DocInput {
@@ -2785,7 +2809,7 @@ mod tests {
         }])
         .unwrap();
         eng.flush_l0(2).unwrap();
-        let multi_tie = eng.search_parsed("newcopy", 3);
+        let multi_tie = eng.search_parsed("newcopy", 3).unwrap();
         assert_eq!(
             multi_tie.hits.iter().map(|h| h.id).collect::<Vec<_>>(),
             vec![2, 4, 1],
@@ -2797,9 +2821,9 @@ mod tests {
         // Deleting id=1 must leave zero ghost copies.
         eng.delete_live(1).unwrap();
         eng.flush_l0(2).unwrap();
-        assert!(eng.get_doc(1).is_none());
+        assert!(eng.get_doc(1).unwrap().is_none());
         assert_eq!(
-            eng.search_parsed("newcopy", 5).hits.iter().map(|h| h.id).collect::<Vec<_>>(),
+            eng.search_parsed("newcopy", 5).unwrap().hits.iter().map(|h| h.id).collect::<Vec<_>>(),
             vec![2]
         );
 
@@ -2807,13 +2831,22 @@ mod tests {
         let mut f_zero = parse_query("*", 10);
         f_zero.filter.tenant_id = Some(0);
         f_zero.filter.status = Some(String::new());
-        assert_eq!(eng.search(&f_zero).hits.iter().map(|h| h.id).collect::<Vec<_>>(), vec![3]);
+        assert_eq!(
+            eng.search(&f_zero).unwrap().hits.iter().map(|h| h.id).collect::<Vec<_>>(),
+            vec![3]
+        );
         let mut f_yr = parse_query("*", 10);
         f_yr.filter.year_min = Some(2023);
-        assert_eq!(eng.search(&f_yr).hits.iter().map(|h| h.id).collect::<Vec<_>>(), vec![2]);
+        assert_eq!(
+            eng.search(&f_yr).unwrap().hits.iter().map(|h| h.id).collect::<Vec<_>>(),
+            vec![2]
+        );
         let mut yr_asc = parse_query("*", 10);
         yr_asc.sort_by = SortBy::YearAsc;
-        assert_eq!(eng.search(&yr_asc).hits.iter().map(|h| h.id).collect::<Vec<_>>(), vec![3, 2]);
+        assert_eq!(
+            eng.search(&yr_asc).unwrap().hits.iter().map(|h| h.id).collect::<Vec<_>>(),
+            vec![3, 2]
+        );
 
         // 4. Synonym AND must NOT degenerate to OR in L0 OR with field_weights/single-field mask!
         eng.upsert_batch_live(vec![
@@ -2837,9 +2870,15 @@ mod tests {
         .unwrap();
         let mut syn_l0 = parse_query("writeup AND leave", 10);
         syn_l0.field_weights = Some(FieldWeights { title: 4.0, code: 1.0, body: 1.0 });
-        assert_eq!(eng.search(&syn_l0).hits.iter().map(|h| h.id).collect::<Vec<_>>(), vec![10]);
+        assert_eq!(
+            eng.search(&syn_l0).unwrap().hits.iter().map(|h| h.id).collect::<Vec<_>>(),
+            vec![10]
+        );
         eng.flush_l0(2).unwrap();
-        assert_eq!(eng.search(&syn_l0).hits.iter().map(|h| h.id).collect::<Vec<_>>(), vec![10]);
+        assert_eq!(
+            eng.search(&syn_l0).unwrap().hits.iter().map(|h| h.id).collect::<Vec<_>>(),
+            vec![10]
+        );
 
         // 5. Prefix/Fuzzy global IDF parity before vs after compaction across multiple segments!
         // Put "sharedterm" in two separate clean segments (seg_2 and seg_3) and verify prefix scores
@@ -2864,10 +2903,10 @@ mod tests {
         }])
         .unwrap();
         eng.flush_l0(2).unwrap();
-        let pre_pref = eng.search_parsed("sharedt*", 10);
+        let pre_pref = eng.search_parsed("sharedt*", 10).unwrap();
         assert_eq!(pre_pref.hits.len(), 2);
         eng.compact(2).unwrap();
-        let post_pref = eng.search_parsed("sharedt*", 10);
+        let post_pref = eng.search_parsed("sharedt*", 10).unwrap();
         assert_eq!(pre_pref.hits.len(), post_pref.hits.len());
         assert!(
             (pre_pref.hits[0].score - post_pref.hits[0].score).abs() < 1e-4,
@@ -2879,7 +2918,7 @@ mod tests {
         // 6. Single-term explain decomposition: base_score == total_score, boost == 0.0.
         let mut exp_single = parse_query("newcopy", 5);
         exp_single.explain = true;
-        let r_ex = eng.search(&exp_single);
+        let r_ex = eng.search(&exp_single).unwrap();
         let ex = r_ex.hits[0].explanation.as_ref().unwrap();
         assert!((ex.total_score - ex.base_score).abs() < 1e-5, "explain mismatch: {ex:?}");
         assert_eq!(ex.proximity_or_phrase_boost, 0.0);
@@ -2938,27 +2977,28 @@ mod tests {
             TalonEngine::build_from_docs_with_schema(&docs, &dir, IndexSchema::default(), 2)
                 .unwrap();
         assert!(!eng.snap.load().segments[0].docids_monotonic());
-        assert_eq!(eng.get_doc(250).unwrap().id, 250);
-        assert_eq!(eng.get_doc(800).unwrap().id, 800);
-        assert!(eng.get_doc(9999).is_none());
+        assert_eq!(eng.get_doc(250).unwrap().unwrap().id, 250);
+        assert_eq!(eng.get_doc(800).unwrap().unwrap().id, 800);
+        assert!(eng.get_doc(9999).unwrap().is_none());
 
         // C2 match-all id_asc/id_desc by the listed ID order (wide) and narrow tenant filter.
         let mut r_asc = parse_query("*", 5);
         r_asc.sort_by = SortBy::IdAsc;
         assert_eq!(
-            eng.search(&r_asc).hits.iter().map(|h| h.id).collect::<Vec<_>>(),
+            eng.search(&r_asc).unwrap().hits.iter().map(|h| h.id).collect::<Vec<_>>(),
             vec![10, 20, 30, 40, 50]
         );
         let mut r_desc = parse_query("*", 5);
         r_desc.sort_by = SortBy::IdDesc;
         assert_eq!(
-            eng.search(&r_desc).hits.iter().map(|h| h.id).collect::<Vec<_>>(),
+            eng.search(&r_desc).unwrap().hits.iter().map(|h| h.id).collect::<Vec<_>>(),
             vec![800, 790, 780, 770, 760]
         );
         let mut r_narrow = parse_query("*", 3);
         r_narrow.sort_by = SortBy::IdAsc;
         r_narrow.filter.tenant_id = Some(1);
-        let narrow_ids: Vec<u64> = eng.search(&r_narrow).hits.iter().map(|h| h.id).collect();
+        let narrow_ids: Vec<u64> =
+            eng.search(&r_narrow).unwrap().hits.iter().map(|h| h.id).collect();
         let mut expected_t1: Vec<u64> =
             docs.iter().filter(|d| d.tenant_id == 1).map(|d| d.id).collect();
         expected_t1.sort_unstable();
@@ -2980,8 +3020,8 @@ mod tests {
                 fast.need_exact_total = false;
                 let mut exact = fast.clone();
                 exact.need_exact_total = true;
-                let rf = eng.search(&fast);
-                let re = eng.search(&exact);
+                let rf = eng.search(&fast).unwrap();
+                let re = eng.search(&exact).unwrap();
                 assert_eq!(
                     rf.hits.iter().map(|h| h.id).collect::<Vec<_>>(),
                     re.hits.iter().map(|h| h.id).collect::<Vec<_>>(),
@@ -3033,7 +3073,7 @@ mod tests {
         let mut q_rare = parse_query("bluelake", 10);
         q_rare.filter.exclude_statuses = Some(vec!["injected".into()]);
         q_rare.need_exact_total = true;
-        let r_rare = eng.search(&q_rare);
+        let r_rare = eng.search(&q_rare).unwrap();
         assert_eq!(r_rare.total_hits, 2);
         let mut rare_ids: Vec<u64> = r_rare.hits.iter().map(|h| h.id).collect();
         rare_ids.sort_unstable();
@@ -3042,12 +3082,12 @@ mod tests {
         // 2. Pure exclude_statuses on common term: exact_total=false vs true + facets.
         let mut q_common = parse_query("worktree", 10);
         q_common.filter.exclude_statuses = Some(vec!["injected".into()]);
-        let r_approx = eng.search(&q_common);
+        let r_approx = eng.search(&q_common).unwrap();
         assert_eq!(r_approx.hits.len(), 10);
         assert!(r_approx.hits.iter().all(|h| h.id % 2 == 1));
         q_common.need_exact_total = true;
         q_common.need_facets = true;
-        let r_exact = eng.search(&q_common);
+        let r_exact = eng.search(&q_common).unwrap();
         assert_eq!(r_exact.total_hits, 200);
         assert_eq!(r_exact.facets.as_ref().unwrap().statuses, vec![("other".to_string(), 200)]);
 
@@ -3055,7 +3095,7 @@ mod tests {
         eng.delete_live(5).unwrap();
         let mut q_all = parse_query("*", 5);
         q_all.filter.exclude_statuses = Some(vec!["injected".into()]);
-        let r_all = eng.search(&q_all);
+        let r_all = eng.search(&q_all).unwrap();
         assert_eq!(r_all.total_hits, 199);
         assert_eq!(r_all.hits.iter().map(|h| h.id).collect::<Vec<_>>(), vec![1, 3, 7, 9, 11]);
 
@@ -3063,7 +3103,7 @@ mod tests {
         let mut q_pos = parse_query("bluelake", 10);
         q_pos.filter.category = Some("code".into());
         q_pos.need_exact_total = true;
-        let r_pos = eng.search(&q_pos);
+        let r_pos = eng.search(&q_pos).unwrap();
         // i=5 deleted; i=200 (200%3==2 code), i=395 (395%3==2 code)
         assert_eq!(r_pos.total_hits, 2);
 
@@ -3101,7 +3141,7 @@ mod tests {
         q_multi.highlight_pre = Some(">>>".into());
         q_multi.highlight_post = Some("<<<".into());
         q_multi.snippet_chars = Some(120);
-        let r_multi = eng.search(&q_multi);
+        let r_multi = eng.search(&q_multi).unwrap();
         let sn = r_multi.hits[0].snippet.as_deref().expect("multi-term snippet present");
         assert!(sn.contains(">>>Tank<<<"), "missing Tank highlight: {sn:?}");
         assert!(sn.contains(">>>Dell<<<"), "missing Dell highlight: {sn:?}");
@@ -3117,7 +3157,7 @@ mod tests {
             highlight_post: Some("<<<".into()),
             ..ParsedSearchRequest::default()
         };
-        let r_pfx = eng.search(&parsed_pfx.into_search_request(eng.mapper()).unwrap());
+        let r_pfx = eng.search(&parsed_pfx.into_search_request(eng.mapper()).unwrap()).unwrap();
         let pfx_sn = r_pfx.hits[0].snippet.as_deref().expect("prefix snippet present");
         assert!(
             pfx_sn.contains(">>>worktree<<<") && pfx_sn.contains(">>>worktrees<<<"),
@@ -3166,7 +3206,7 @@ mod tests {
                 for exact in [false, true] {
                     let mut req = parse_query(query, 10);
                     req.need_exact_total = exact;
-                    let found = eng.search(&req);
+                    let found = eng.search(&req).unwrap();
                     let mut ids: Vec<u64> = found.hits.iter().map(|h| h.id).collect();
                     ids.sort_unstable();
                     assert_eq!(ids, want, "{query} in {place}, exact {exact}");
@@ -3225,7 +3265,7 @@ mod tests {
                 // Synonyms, whichever form the settings have.
                 ("road", vec![2, 4, 5]),
             ] {
-                let found = eng.search(&parse_query(query, 10));
+                let found = eng.search(&parse_query(query, 10)).unwrap();
                 let mut ids: Vec<u64> = found.hits.iter().map(|h| h.id).collect();
                 ids.sort_unstable();
                 assert_eq!(ids, want, "{query} in {place}");
@@ -3282,7 +3322,8 @@ mod tests {
                         .map(|d| d.id)
                         .collect();
                     assert!(title_only || !want.is_empty(), "{needle} is in no document");
-                    let found = eng.search(&parse_query(&format!("{field}*{needle}*"), 1000));
+                    let found =
+                        eng.search(&parse_query(&format!("{field}*{needle}*"), 1000)).unwrap();
                     let mut got: Vec<u64> = found.hits.iter().map(|h| h.id).collect();
                     got.sort_unstable();
                     assert_eq!(got, want, "{field}*{needle}*, titles {title_every}");
@@ -3338,7 +3379,7 @@ mod tests {
 
         // 1. Multi-term infix OR (`*overtime*|*wage*` and `*overtime* OR *wage*`)
         for q_str in ["*overtime*|*wage*", "*overtime* | *wage*", "*overtime* OR *wage*"] {
-            let r = eng.search(&parse_query(q_str, 10));
+            let r = eng.search(&parse_query(q_str, 10)).unwrap();
             let mut ids: Vec<u64> = r.hits.iter().map(|h| h.id).collect();
             ids.sort_unstable();
             assert_eq!(ids, vec![1, 2], "query `{q_str}` expected [1, 2], got {ids:?}");
@@ -3346,31 +3387,31 @@ mod tests {
 
         // 2. Multi-term infix AND (`*health* *care*` and `*health* AND *care*`)
         for q_str in ["*health* *care*", "*health* AND *care*"] {
-            let r = eng.search(&parse_query(q_str, 10));
+            let r = eng.search(&parse_query(q_str, 10)).unwrap();
             let mut ids: Vec<u64> = r.hits.iter().map(|h| h.id).collect();
             ids.sort_unstable();
             assert_eq!(ids, vec![1, 4], "query `{q_str}` expected [1, 4], got {ids:?}");
         }
 
         // 3. Partial substrings (`*ealth* *car*` and `*aron* *ueen*`)
-        let r_partial = eng.search(&parse_query("*ealth* *car*", 10));
+        let r_partial = eng.search(&parse_query("*ealth* *car*", 10)).unwrap();
         let mut partial_ids: Vec<u64> = r_partial.hits.iter().map(|h| h.id).collect();
         partial_ids.sort_unstable();
         assert_eq!(partial_ids, vec![1, 4]);
 
-        let r_name = eng.search(&parse_query("*aron* *ueen*", 10));
+        let r_name = eng.search(&parse_query("*aron* *ueen*", 10)).unwrap();
         assert_eq!(r_name.hits.iter().map(|h| h.id).collect::<Vec<_>>(), vec![1]);
 
         // 4. Field mask (`@title *ealth* *car*`, `@(title,code) *aron* *ueen*`)
-        let r_title = eng.search(&parse_query("@title *ealth* *car*", 10));
+        let r_title = eng.search(&parse_query("@title *ealth* *car*", 10)).unwrap();
         let mut title_ids: Vec<u64> = r_title.hits.iter().map(|h| h.id).collect();
         title_ids.sort_unstable();
         assert_eq!(title_ids, vec![1, 4]);
-        let r_tc_miss = eng.search(&parse_query("@(title,code) *aron* *ueen*", 10));
+        let r_tc_miss = eng.search(&parse_query("@(title,code) *aron* *ueen*", 10)).unwrap();
         assert!(r_tc_miss.hits.is_empty(), "aaron/queen only appear in body");
 
         // 5. Exclusion (`*health* *care* -inactive`)
-        let r_excl = eng.search(&parse_query("*health* *care* -inactive", 10));
+        let r_excl = eng.search(&parse_query("*health* *care* -inactive", 10)).unwrap();
         assert_eq!(r_excl.hits.iter().map(|h| h.id).collect::<Vec<_>>(), vec![1]);
 
         // 6. Live L0 upsert + multi-segment parity for both infix OR and infix AND
@@ -3382,19 +3423,19 @@ mod tests {
             ..DocInput::default()
         })
         .unwrap();
-        let r_l0_and = eng.search(&parse_query("*ealth* *car*", 10));
+        let r_l0_and = eng.search(&parse_query("*ealth* *car*", 10)).unwrap();
         let mut l0_and_ids: Vec<u64> = r_l0_and.hits.iter().map(|h| h.id).collect();
         l0_and_ids.sort_unstable();
         assert_eq!(l0_and_ids, vec![1, 4, 5]);
 
-        let r_l0_or = eng.search(&parse_query("*overtime*|*wage*", 10));
+        let r_l0_or = eng.search(&parse_query("*overtime*|*wage*", 10)).unwrap();
         let mut l0_or_ids: Vec<u64> = r_l0_or.hits.iter().map(|h| h.id).collect();
         l0_or_ids.sort_unstable();
         assert_eq!(l0_or_ids, vec![1, 2, 5]);
 
         // Flush L0 -> 2 segments and verify identical results across segments
         eng.flush_l0(1).unwrap();
-        let r_multi_seg = eng.search(&parse_query("*ealth* *car*", 10));
+        let r_multi_seg = eng.search(&parse_query("*ealth* *car*", 10)).unwrap();
         let mut ms_ids: Vec<u64> = r_multi_seg.hits.iter().map(|h| h.id).collect();
         ms_ids.sort_unstable();
         assert_eq!(ms_ids, vec![1, 4, 5]);
@@ -3407,7 +3448,7 @@ mod tests {
             1,
         );
         assert!(blocked.is_err(), "expected writer.lock to refuse concurrent build");
-        assert!(eng.get_doc(1).is_some() && eng.get_doc(99).is_none());
+        assert!(eng.get_doc(1).unwrap().is_some() && eng.get_doc(99).unwrap().is_none());
 
         drop(eng);
         let _ = fs::remove_dir_all(&dir);
@@ -3445,7 +3486,7 @@ mod tests {
             },
         ])
         .unwrap();
-        let l0_prox = eng.search(&parse_query("family leave", 5));
+        let l0_prox = eng.search(&parse_query("family leave", 5)).unwrap();
         assert_eq!(
             l0_prox.hits[0].id, 11,
             "adjacent title L0 doc must rank #1 via proximity boost"
@@ -3483,7 +3524,7 @@ mod tests {
 
         // Multi-segment MatchAll order must match post-compaction single-segment order identically.
         let before_compact_ids: Vec<u64> =
-            eng.search(&parse_query("*", 25)).hits.into_iter().map(|h| h.id).collect();
+            eng.search(&parse_query("*", 25)).unwrap().hits.into_iter().map(|h| h.id).collect();
         assert_eq!(before_compact_ids.len(), 25);
 
         // Broad infix OR (>64 distinct terms matching *broadterm*) hits search_or_exact O(N log K) path.
@@ -3491,7 +3532,7 @@ mod tests {
         if let QueryKind::Infix { ref mut highlight, .. } = broad_req.query {
             *highlight = true;
         }
-        let broad_res = eng.search(&broad_req);
+        let broad_res = eng.search(&broad_req).unwrap();
         assert_eq!(broad_res.hits.len(), 10);
         assert!(
             broad_res.hits[0].snippet.as_deref().is_some_and(|s| s.contains("<mark>broadterm")),
@@ -3504,7 +3545,7 @@ mod tests {
         if let QueryKind::InfixTerms { ref mut highlight, .. } = infix_or.query {
             *highlight = true;
         }
-        let ior_res = eng.search(&infix_or);
+        let ior_res = eng.search(&infix_or).unwrap();
         assert_eq!(ior_res.hits.len(), 5);
         assert!(
             ior_res.hits.iter().all(|h| h.snippet.as_deref().is_some_and(|s| s.contains("<mark>"))),
@@ -3514,7 +3555,7 @@ mod tests {
         // Compact down to 1 segment and confirm exact MatchAll parity + clean no-op second compact.
         eng.compact(1).unwrap();
         let after_compact_ids: Vec<u64> =
-            eng.search(&parse_query("*", 25)).hits.into_iter().map(|h| h.id).collect();
+            eng.search(&parse_query("*", 25)).unwrap().hits.into_iter().map(|h| h.id).collect();
         assert_eq!(
             before_compact_ids, after_compact_ids,
             "k-way multi-segment MatchAll merge must match single-segment canonical order"

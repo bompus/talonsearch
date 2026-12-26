@@ -10,6 +10,7 @@ use crate::segment::{CachedFilter, MmapSegment, SegmentTombstones};
 use crate::{EngineCore, EngineSnapshot};
 use std::cmp::Reverse;
 use std::fmt;
+use std::io;
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -63,18 +64,18 @@ impl HitPages {
         engine: &EngineCore,
         mut req: SearchRequest,
         limit: Option<usize>,
-    ) -> (Vec<SearchHit>, Option<Self>) {
+    ) -> io::Result<(Vec<SearchHit>, Option<Self>)> {
         let schema = engine.schema();
         let largest = if req.include_docs && req.only_doc.is_none() { PAGE } else { LARGE_PAGE };
         req.limit = limit.map_or(FIRST_PAGE, |l| l.clamp(1, largest));
         if limit == Some(0) {
-            return (Vec::new(), None);
+            return Ok((Vec::new(), None));
         }
         let snap = engine.snap.load_full();
         let mut hits = if req.offset > 0 && req.offset >= documents(&snap.segments, &snap.l0) {
             Vec::new()
         } else {
-            execute_search_multi_inner(all_of(&snap), schema, &req, false, true).hits
+            execute_search_multi_inner(all_of(&snap), schema, &req, false, true)?.hits
         };
         let read = hits.len();
         let left = limit.map(|l| l.saturating_sub(read));
@@ -82,11 +83,11 @@ impl HitPages {
         if let Some(id) = req.only_doc {
             hits.retain(|h| h.id == id);
             if !hits.is_empty() {
-                return (hits, None);
+                return Ok((hits, None));
             }
         }
         let Some(after) = after.filter(|_| read == req.limit && left != Some(0)) else {
-            return (hits, None);
+            return Ok((hits, None));
         };
         let by_id = matches!(req.query, QueryKind::MatchAll)
             && req.exclude_terms.is_empty()
@@ -102,10 +103,13 @@ impl HitPages {
         if hits.is_empty() {
             return pages.next(schema);
         }
-        (hits, Some(pages))
+        Ok((hits, Some(pages)))
     }
 
-    pub(crate) fn next(mut self, schema: &IndexSchema) -> (Vec<SearchHit>, Option<Self>) {
+    pub(crate) fn next(
+        mut self,
+        schema: &IndexSchema,
+    ) -> io::Result<(Vec<SearchHit>, Option<Self>)> {
         loop {
             let want = self.left.unwrap_or(self.size).min(self.size);
             self.size = (self.size * 2).min(PAGE);
@@ -123,9 +127,9 @@ impl HitPages {
             }
             let none = SearchedWords::none();
             let words = if let Rest::Ranked { words, .. } = &self.rest { words } else { &none };
-            let hits = read_hits(all_of(&self.snap), schema, &self.req, false, &page, words);
+            let hits = read_hits(all_of(&self.snap), schema, &self.req, false, &page, words)?;
             let ended = ended || self.left == Some(0) || self.req.only_doc.is_some();
-            return (hits, (!ended).then_some(self));
+            return Ok((hits, (!ended).then_some(self)));
         }
     }
 
@@ -406,11 +410,11 @@ mod tests {
         limit: Option<usize>,
         mut between: impl FnMut(),
     ) -> Vec<Row> {
-        let (hits, mut more) = eng.first_hits(req.clone(), limit);
+        let (hits, mut more) = eng.first_hits(req.clone(), limit).unwrap();
         let mut found: Vec<Row> = rows(hits).collect();
         while let Some(pages) = more {
             between();
-            let (hits, after) = eng.next_hits(pages);
+            let (hits, after) = eng.next_hits(pages).unwrap();
             found.extend(rows(hits));
             more = after;
         }
@@ -424,7 +428,7 @@ mod tests {
         for (n, mut req) in requests().into_iter().enumerate() {
             req.include_docs = n % 2 == 0;
             req.limit = 10_000;
-            let whole: Vec<Row> = rows(eng.search_unclamped(&req).hits).collect();
+            let whole: Vec<Row> = rows(eng.search_unclamped(&req).unwrap().hits).collect();
             largest = largest.max(whole.len());
             assert_eq!(all_pages(&eng, &req, None, || ()), whole, "{req:?}");
             for (offset, limit) in [(0, 1_500), (700, 1_100), (5_000, 5_000), (9_999, 3)] {
@@ -525,7 +529,8 @@ mod tests {
                     eng.schema(),
                     &req,
                     false,
-                );
+                )
+                .unwrap();
                 assert_eq!(r.hits.len(), found, "{q}");
             }
         }
@@ -555,16 +560,16 @@ mod tests {
         let (dir, eng) = engine("far");
         for mut req in requests().into_iter().step_by(2) {
             req.limit = 10_000;
-            let whole: Vec<Row> = rows(eng.search_unclamped(&req).hits).collect();
+            let whole: Vec<Row> = rows(eng.search_unclamped(&req).unwrap().hits).collect();
             for far in [6_900, 4_000_000_000_000, usize::MAX] {
                 req.offset = far;
                 for limit in [Some(10), None] {
                     assert_eq!(all_pages(&eng, &req, limit, || ()), [], "{far} {req:?}");
                 }
-                assert!(eng.search_unclamped(&req).hits.is_empty(), "{far} {req:?}");
+                assert!(eng.search_unclamped(&req).unwrap().hits.is_empty(), "{far} {req:?}");
                 req.offset = 0;
                 let limited = SearchRequest { limit: far, ..req.clone() };
-                let found: Vec<Row> = rows(eng.search_unclamped(&limited).hits).collect();
+                let found: Vec<Row> = rows(eng.search_unclamped(&limited).unwrap().hits).collect();
                 assert_eq!(found, whole, "{far} {req:?}");
                 assert_eq!(all_pages(&eng, &req, Some(far), || ()), whole, "{far} {req:?}");
             }
@@ -581,7 +586,7 @@ mod tests {
         for mut req in requests().into_iter().step_by(3) {
             req.include_docs = true;
             req.limit = 10_000;
-            let before: Vec<Row> = rows(eng.search_unclamped(&req).hits).collect();
+            let before: Vec<Row> = rows(eng.search_unclamped(&req).unwrap().hits).collect();
             let mut step = 0;
             let got = all_pages(&eng, &req, None, || {
                 version += 1;
@@ -666,13 +671,13 @@ mod tests {
             for read_all in [true, false] {
                 let kept = Arc::downgrade(&eng.snap.load_full());
                 let table = Arc::downgrade(eng.snap.load().l0.fresh());
-                let (_, more) = eng.first_hits(parse_query(q, 20), None);
+                let (_, more) = eng.first_hits(parse_query(q, 20), None).unwrap();
                 eng.upsert_live(doc(1, 9)).unwrap();
                 assert!(kept.upgrade().is_some());
                 if read_all {
                     let mut more = more;
                     while let Some(pages) = more {
-                        more = eng.next_hits(pages).1;
+                        more = eng.next_hits(pages).unwrap().1;
                     }
                 } else {
                     drop(more);

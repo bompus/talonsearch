@@ -371,14 +371,19 @@ impl CdcProcessor {
         Ok(Some((engine_idx, id, deleted)))
     }
 
-    fn lookup_existing_for_toast(&self, engine_idx: usize, id: &DocRef) -> Option<DocInput> {
+    fn lookup_existing_for_toast(
+        &self,
+        engine_idx: usize,
+        id: &DocRef,
+    ) -> io::Result<Option<DocInput>> {
         if let Some(&idx) = self.pending_idx.get(&(engine_idx, id.id)) {
-            return match self.targets.pending(idx) {
+            return Ok(match self.targets.pending(idx) {
                 DocOp::Upsert(d) if id.names(d) => Some(d.clone()),
                 _ => None,
-            };
+            });
         }
-        self.targets.engines()[engine_idx].get_refs(std::slice::from_ref(id)).remove(0)
+        let stored = self.targets.engines()[engine_idx].get_refs(std::slice::from_ref(id));
+        stored.map(|mut docs| docs.remove(0))
     }
 
     fn tuple_to_doc(
@@ -405,7 +410,7 @@ impl CdcProcessor {
         }
         let kept = self
             .lookup_existing_for_toast(engine_idx, toast_lookup_id.unwrap_or(&id))
-            .ok_or_else(|| {
+            .and_then(|stored| stored.ok_or_else(|| {
                 io::Error::new(
                     io::ErrorKind::InvalidData,
                     format!(
@@ -413,7 +418,7 @@ impl CdcProcessor {
                         if id.key.is_empty() { id.id.to_string() } else { id.key.clone() }
                     ),
                 )
-            })
+            }))
             .and_then(|prev| rel.reader.read_partial(&rel.layout, value, unchanged, &prev));
         match (kept, &self.fetch_row) {
             (Ok(doc), _) => Ok(Some(doc)),
@@ -544,7 +549,7 @@ mod tests {
         commit.extend_from_slice(&0i64.to_be_bytes());
         proc.apply_raw_message(&commit).unwrap();
 
-        let r1 = reader.search_parsed("replication", 5);
+        let r1 = reader.search_parsed("replication", 5).unwrap();
         assert_eq!(r1.hits.len(), 1);
         assert_eq!(r1.hits[0].id, 42);
         assert_eq!(proc.last_lsn(), target_lsn);
@@ -567,15 +572,15 @@ mod tests {
             ],
         );
         proc.apply_raw_message(&upd).unwrap();
-        assert_eq!(reader.search_parsed("dictionary", 5).hits[0].id, 42);
-        assert!(reader.search_parsed("freshness", 5).hits.is_empty());
+        assert_eq!(reader.search_parsed("dictionary", 5).unwrap().hits[0].id, 42);
+        assert!(reader.search_parsed("freshness", 5).unwrap().hits.is_empty());
 
         let mut del = vec![b'D'];
         del.extend_from_slice(&16384u32.to_be_bytes());
         del.push(b'K');
         encode_text_tuple(&mut del, &[Some("42"), None, None, None, None, None, None, None]);
         proc.apply_raw_message(&del).unwrap();
-        assert!(reader.search_parsed("dictionary", 5).hits.is_empty());
+        assert!(reader.search_parsed("dictionary", 5).unwrap().hits.is_empty());
 
         assert_eq!(proc.stats.inserts, 1);
         assert_eq!(proc.stats.updates, 1);
@@ -607,7 +612,7 @@ mod tests {
         );
         proc.apply_raw_message(&ins2).unwrap();
         // Not visible before Commit!
-        assert!(reader.search_parsed("xylophone99", 5).hits.is_empty());
+        assert!(reader.search_parsed("xylophone99", 5).unwrap().hits.is_empty());
 
         let commit2_lsn = parse_lsn("0/16B3800").unwrap();
         let mut c2 = vec![b'C', 0u8];
@@ -615,7 +620,7 @@ mod tests {
         c2.extend_from_slice(&commit2_lsn.to_be_bytes());
         c2.extend_from_slice(&0i64.to_be_bytes());
         proc.apply_raw_message(&c2).unwrap();
-        assert_eq!(reader.search_parsed("xylophone99", 5).hits[0].id, 99);
+        assert_eq!(reader.search_parsed("xylophone99", 5).unwrap().hits[0].id, 99);
 
         // Now send UPDATE with UnchangedToast ('u') on body column!
         proc.apply_message(PgOutputMsg::Update {
@@ -633,7 +638,7 @@ mod tests {
             ],
         })
         .unwrap();
-        assert_eq!(reader.search_parsed("xylophone99", 5).hits[0].id, 99);
+        assert_eq!(reader.search_parsed("xylophone99", 5).unwrap().hits[0].id, 99);
 
         // Malformed tenant_id/year must fail loudly instead of coercing to tenant 0!
         let bad_tenant = proc.apply_message(PgOutputMsg::Insert {
@@ -787,11 +792,11 @@ mod tests {
         .unwrap();
 
         // Both indexes hold independent id=1 docs; soft-deleted id=2 was never indexed.
-        assert_eq!(pages_reader.search_parsed("campus", 5).hits.len(), 1);
-        assert!(pages_reader.search_parsed("deleted", 5).hits.is_empty());
-        assert!(pages_reader.search_parsed("vanderbilt", 5).hits.is_empty());
-        assert_eq!(users_reader.search_parsed("vanderbilt", 5).hits.len(), 1);
-        assert!(users_reader.search_parsed("campus", 5).hits.is_empty());
+        assert_eq!(pages_reader.search_parsed("campus", 5).unwrap().hits.len(), 1);
+        assert!(pages_reader.search_parsed("deleted", 5).unwrap().hits.is_empty());
+        assert!(pages_reader.search_parsed("vanderbilt", 5).unwrap().hits.is_empty());
+        assert_eq!(users_reader.search_parsed("vanderbilt", 5).unwrap().hits.len(), 1);
+        assert!(users_reader.search_parsed("campus", 5).unwrap().hits.is_empty());
         assert_eq!(fs::read_to_string(&ckpt).unwrap(), "0/2000100");
 
         // Flip pages.id=1 to del='t' via UPDATE -> must emit Delete(1) in pages without touching users.id=1.
@@ -805,8 +810,8 @@ mod tests {
             ],
         })
         .unwrap();
-        assert!(pages_reader.search_parsed("campus", 5).hits.is_empty());
-        assert_eq!(users_reader.search_parsed("vanderbilt", 5).hits.len(), 1);
+        assert!(pages_reader.search_parsed("campus", 5).unwrap().hits.is_empty());
+        assert_eq!(users_reader.search_parsed("vanderbilt", 5).unwrap().hits.len(), 1);
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -23,7 +23,8 @@ fn a_batch_of_searches_does_not_stop_a_reader_that_is_behind() {
             if round % 5 == 0 {
                 writer.ingest_segment_from_docs(&[doc(9999)], 1).unwrap();
             }
-            let searches = (0..200).into_par_iter().map(|_| reader.search_parsed("mug", 5));
+            let searches =
+                (0..200).into_par_iter().map(|_| reader.search_parsed("mug", 5).unwrap());
             let least = searches.map(|r| r.total_hits).min();
             assert!(least >= Some(1500), "{least:?}");
         }

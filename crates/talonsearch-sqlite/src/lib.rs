@@ -920,7 +920,14 @@ unsafe extern "C" fn x_filter(
 
         if (idx_num & IDX_BY_ROWID) != 0 {
             if let Some(id) = rowid_lookup {
-                if let Some(doc) = vt.engine.get_doc(id) {
+                let doc = match vt.engine.get_doc(id) {
+                    Ok(doc) => doc,
+                    Err(e) => {
+                        set_vtab_err(a, cur.base.pVtab, &e.to_string());
+                        return SQLITE_ERROR;
+                    }
+                };
+                if let Some(doc) = doc {
                     if filter.matches_doc(&doc) {
                         cur.hits.push(SearchHit {
                             index: None,
@@ -942,8 +949,12 @@ unsafe extern "C" fn x_filter(
         // in O(1) before running any search scan.
         if let Some(id) = rowid_lookup {
             match vt.engine.get_doc(id) {
-                Some(doc) if filter.matches_doc(&doc) => {}
-                _ => return SQLITE_OK,
+                Ok(Some(doc)) if filter.matches_doc(&doc) => {}
+                Ok(_) => return SQLITE_OK,
+                Err(e) => {
+                    set_vtab_err(a, cur.base.pVtab, &e.to_string());
+                    return SQLITE_ERROR;
+                }
             }
         }
 
@@ -971,7 +982,13 @@ unsafe extern "C" fn x_filter(
         request.only_doc = rowid_lookup;
         request.offset = pushed_offset;
         let limit = pushed_limit.map(|l| l.saturating_add(rows_sqlite_skips));
-        (cur.hits, cur.more) = vt.engine.first_hits(request, limit);
+        match vt.engine.first_hits(request, limit) {
+            Ok(page) => (cur.hits, cur.more) = page,
+            Err(e) => {
+                set_vtab_err(a, cur.base.pVtab, &e.to_string());
+                return SQLITE_ERROR;
+            }
+        }
         SQLITE_OK
     }))
     .unwrap_or(SQLITE_ERROR)
@@ -984,8 +1001,17 @@ unsafe extern "C" fn x_next(cursor: *mut sqlite3_vtab_cursor) -> c_int {
         if cur.pos >= cur.hits.len() {
             if let Some(more) = cur.more.take() {
                 let vt = &*cur.base.pVtab.cast::<TalonVtab>();
-                (cur.hits, cur.more) = vt.engine.next_hits(more);
                 cur.pos = 0;
+                match vt.engine.next_hits(more) {
+                    Ok(page) => (cur.hits, cur.more) = page,
+                    Err(e) => {
+                        cur.hits = Vec::new();
+                        if let Some(a) = api() {
+                            set_vtab_err(a, cur.base.pVtab, &e.to_string());
+                        }
+                        return SQLITE_ERROR;
+                    }
+                }
             }
         }
         SQLITE_OK

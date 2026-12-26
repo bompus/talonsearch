@@ -270,15 +270,15 @@ impl Same {
                 req.offset *= 90;
             }
             let context = || format!("{state}: {}", serde_json::to_string(&req).unwrap());
-            let got = all.search(&req);
+            let got = all.search(&req).unwrap();
             for hit in &got.hits {
                 assert_eq!(hit.index.as_deref(), Some(NAMES[self.place(hit.id)]), "{}", context());
-                let doc = self.one.get_doc(hit.id).unwrap();
+                let doc = self.one.get_doc(hit.id).unwrap().unwrap();
                 assert!(req.filter.matches_doc(&doc), "{}", context());
             }
             found += usize::from(!got.hits.is_empty());
             corrected += got.corrected.len() + usize::from(got.did_you_mean.is_some());
-            let want = answer(&req, self.one.search(&req));
+            let want = answer(&req, self.one.search(&req).unwrap());
             assert_eq!(answer(&req, got), want, "{}", context());
 
             let filter = rng.filter();
@@ -292,7 +292,7 @@ impl Same {
             // Which form of a word is shown, and at times whether, depends on the few documents that
             // are read for it, also in one index.
             let (mut got, mut want) =
-                (stems(all.complete(&typed)), stems(self.one.complete(&typed)));
+                (stems(all.complete(&typed).unwrap()), stems(self.one.complete(&typed).unwrap()));
             let missing = |a: &[String], b: &[String]| a.iter().filter(|w| !b.contains(w)).count();
             missed += missing(&got, &want) + missing(&want, &got);
             completed += got.len();
@@ -422,9 +422,9 @@ fn several_indexes_answer_as_one_with_their_segments() {
         let one = [Part::new(None, &segments, &tombstones, l0)];
         for _ in 0..150 {
             let req = rng.request();
-            let got = all.search(&req);
+            let got = all.search(&req).unwrap();
             found += usize::from(!got.hits.is_empty());
-            let want = execute_corrected(&one, &schema, &req, false, false);
+            let want = execute_corrected(&one, &schema, &req, false, false).unwrap();
             let context = || format!("seed {seed}: {}", serde_json::to_string(&req).unwrap());
             assert_eq!(answer(&req, got), answer(&req, want), "{}", context());
         }
@@ -433,7 +433,7 @@ fn several_indexes_answer_as_one_with_their_segments() {
 }
 
 fn first_word(all: &SeveralIndexes<'_>, limit: usize) -> Vec<String> {
-    all.complete(&CompleteRequest { limit, ..CompleteRequest::new("pr") }).completions
+    all.complete(&CompleteRequest { limit, ..CompleteRequest::new("pr") }).unwrap().completions
 }
 
 #[test]
@@ -491,7 +491,7 @@ fn completes_among_very_many_codes_within_its_limits() {
     for (place, indexes) in [("many", many.unwrap()), ("one", one.unwrap())] {
         for limit in [1, 5, 15, 20] {
             let req = CompleteRequest { limit, ..CompleteRequest::new("ab") };
-            let found = indexes.complete(&req).completions;
+            let found = indexes.complete(&req).unwrap().completions;
             assert_eq!((found.len(), found[0].as_str()), (limit, "abroad"), "{place}, {limit}");
         }
     }
@@ -576,9 +576,10 @@ fn completes_to_the_most_common_words_of_a_full_count() {
                     };
                     let want: Vec<usize> =
                         most.iter().take(limit).map(|m| m.0).filter(|n| *n > 0).collect();
-                    for (place, found) in
-                        [("one", one.complete(&req)), ("several", several.complete(&req))]
-                    {
+                    for (place, found) in [
+                        ("one", one.complete(&req).unwrap()),
+                        ("several", several.complete(&req).unwrap()),
+                    ] {
                         let got: Vec<usize> = found.completions.iter().map(|w| total(w)).collect();
                         assert_eq!(
                             got, want,
@@ -615,14 +616,14 @@ fn an_id_in_two_indexes_is_two_documents() {
                 profile: true,
                 ..crate::parser::parse_query("mug", 10)
             };
-            let found = all.search(&req);
+            let found = all.search(&req).unwrap();
             assert_eq!(found.total_hits, 2);
             let profile = found.profile.unwrap();
             assert_eq!(profile.memory_docs, if flushed { 0 } else { 2 });
             assert_eq!(found.hits[0].score.to_bits(), found.hits[1].score.to_bits());
             for (hit, (name, engine)) in found.hits.iter().zip(names) {
                 assert_eq!((hit.index.as_deref(), hit.key.as_deref()), (Some(name), Some("x-1")));
-                assert_eq!(hit.doc, engine.get_doc(hit.id));
+                assert_eq!(hit.doc, engine.get_doc(hit.id).unwrap());
             }
             assert!(found.hits[0].doc.as_ref().unwrap().title.starts_with(first));
             for query in ["mug", "\"mug\"", "mu*", "*mug*", "mugg~1"] {
@@ -635,7 +636,7 @@ fn an_id_in_two_indexes_is_two_documents() {
                     | QueryKind::Fuzzy { highlight, .. } => *highlight = true,
                     other => panic!("{other:?}"),
                 }
-                let hits = all.search(&req).hits;
+                let hits = all.search(&req).unwrap().hits;
                 let titles: Vec<_> = hits.iter().map(|h| h.highlighted_title.as_deref()).collect();
                 let second = if first == "red" { "blue" } else { "red" };
                 let want = [first, second].map(|color| format!("{color} <mark>mug</mark>"));

@@ -31,6 +31,7 @@ use rustc_hash::FxHashSet;
 use serde::{Deserialize, Serialize};
 use std::cell::OnceCell;
 use std::cmp::Ordering;
+use std::io;
 use std::time::Instant;
 
 /// Below this many documents with a word of the search, waking other threads takes longer.
@@ -306,7 +307,7 @@ pub(super) fn search(
     req: &SearchRequest,
     keys: bool,
     unclamped: bool,
-) -> SearchResponse {
+) -> io::Result<SearchResponse> {
     let started = Instant::now();
     let ms = || started.elapsed().as_secs_f64() * 1e3;
     let limit = if unclamped { req.limit.max(1) } else { req.effective_limit() };
@@ -360,7 +361,7 @@ pub(super) fn search(
     for (index, (ranked, profile)) in ranked.into_iter().enumerate() {
         let here: Vec<InternalHit> =
             page.iter().filter(|(i, _)| *i == index).map(|(_, hit)| *hit).collect();
-        let read = read_hits(parts[index], schema, req, keys, &here, &words);
+        let read = read_hits(parts[index], schema, req, keys, &here, &words)?;
         own.push(read.into_iter().peekable());
         total_hits += ranked.total_hits;
         if let Some(counts) = ranked.facets {
@@ -368,7 +369,7 @@ pub(super) fn search(
         }
         profiles.extend(profile);
     }
-    // `read_hits` leaves out a hit whose document cannot be read.
+    // `read_hits` leaves out a hit in memory whose text ID is gone.
     let hits: Vec<SearchHit> = page
         .iter()
         .filter_map(|(index, hit)| own[*index].next_if(|h| h.id == hit.ext_id))
@@ -386,5 +387,5 @@ pub(super) fn search(
             segments: profiles.into_iter().flat_map(|p| p.segments).collect(),
         })
     });
-    SearchResponse { hits, total_hits, facets, profile, ..SearchResponse::default() }
+    Ok(SearchResponse { hits, total_hits, facets, profile, ..SearchResponse::default() })
 }

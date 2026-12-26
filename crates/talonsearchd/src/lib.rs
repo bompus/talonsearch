@@ -215,23 +215,28 @@ impl IndexRegistry {
         })
     }
 
-    fn search(&self, name: &str, index: &Served, req: &SearchRequest) -> SearchResponse {
+    fn search(
+        &self,
+        name: &str,
+        index: &Served,
+        req: &SearchRequest,
+    ) -> std::io::Result<SearchResponse> {
         self.search_with(|req| index.search(req), name, index, req)
     }
 
     fn search_with(
         &self,
-        search: impl Fn(&SearchRequest) -> SearchResponse,
+        search: impl Fn(&SearchRequest) -> std::io::Result<SearchResponse>,
         name: &str,
         index: &Served,
         req: &SearchRequest,
-    ) -> SearchResponse {
+    ) -> std::io::Result<SearchResponse> {
         let started = Instant::now();
-        let resp = search(req);
+        let resp = search(req)?;
         let took = started.elapsed();
         index.times.add(&req.query, took);
         self.slow.add(name, req, took, resp.total_hits);
-        resp
+        Ok(resp)
     }
 
     /// Counts a new connection until the guard is dropped, or answers 503 when there are too many.
@@ -2135,6 +2140,23 @@ fn bad_document(json_buf: &mut Vec<u8>, msg: &str) -> HttpReply {
 }
 
 /// Reports a failed engine write, blaming the request only when the engine did.
+/// The `code` of an answer that needs a part of the index which cannot be read.
+const INDEX_DAMAGED: &str = "index_damaged";
+
+fn write_found(
+    json_buf: &mut Vec<u8>,
+    found: std::io::Result<SearchResponse>,
+    mapper: &Arc<DocMapper>,
+) -> HttpReply {
+    match found {
+        Ok(found) => {
+            write_search_response_json(json_buf, found, mapper);
+            ("200 OK", None)
+        }
+        Err(e) => write_failed(json_buf, INDEX_DAMAGED, &e),
+    }
+}
+
 fn write_failed(json_buf: &mut Vec<u8>, code: &str, e: &std::io::Error) -> HttpReply {
     let (status, code) = match e.kind() {
         ErrorKind::InvalidInput => ("400 Bad Request", "invalid_document"),
@@ -2485,14 +2507,7 @@ fn dispatch_http(
         }
         ("GET", Some("search"), None) => {
             match parse_get_search_query(query_str, eng.mapper(), GET_OPTIONS) {
-                Ok(req) => {
-                    write_search_response_json(
-                        json_buf,
-                        reg.search(idx_name, &eng, &req),
-                        eng.mapper(),
-                    );
-                    ("200 OK", None)
-                }
+                Ok(req) => write_found(json_buf, reg.search(idx_name, &eng, &req), eng.mapper()),
                 Err(msg) => {
                     write_json_err(json_buf, "invalid_query", &msg);
                     refuse(reg)
@@ -2500,14 +2515,7 @@ fn dispatch_http(
             }
         }
         ("POST", Some("search"), None) => match parse_http_search_body(body, eng.mapper()) {
-            Ok(req) => {
-                write_search_response_json(
-                    json_buf,
-                    reg.search(idx_name, &eng, &req),
-                    eng.mapper(),
-                );
-                ("200 OK", None)
-            }
+            Ok(req) => write_found(json_buf, reg.search(idx_name, &eng, &req), eng.mapper()),
             Err(msg) => {
                 write_json_err(json_buf, "invalid_query", &msg);
                 refuse(reg)
@@ -2564,17 +2572,22 @@ fn dispatch_http(
                 }
             }
             let search = eng.search_now();
-            let run = |r: &SearchRequest| Mapped {
-                mapper: Arc::clone(mapper),
-                inner: reg.search_with(&search, idx_name, &eng, r),
+            let run = |r: &SearchRequest| {
+                let found = reg.search_with(&search, idx_name, &eng, r)?;
+                Ok(Mapped { mapper: Arc::clone(mapper), inner: found })
             };
-            let results: Vec<_> = if reqs.len() >= 4 {
+            let results: std::io::Result<Vec<_>> = if reqs.len() >= 4 {
                 reqs.par_iter().map(run).collect()
             } else {
                 reqs.iter().map(run).collect()
             };
-            let _ = serde_json::to_writer(&mut *json_buf, &MultiSearchResp { results });
-            ("200 OK", None)
+            match results {
+                Ok(results) => {
+                    let _ = serde_json::to_writer(&mut *json_buf, &MultiSearchResp { results });
+                    ("200 OK", None)
+                }
+                Err(e) => write_failed(json_buf, INDEX_DAMAGED, &e),
+            }
         }
         ("GET" | "POST", Some("complete"), None) => {
             let asked = if method == "GET" {
@@ -2583,10 +2596,13 @@ fn dispatch_http(
                 parse_complete_body(body, eng.mapper())
             };
             match asked {
-                Ok(asked) => {
-                    let _ = serde_json::to_writer(&mut *json_buf, &eng.complete(&asked));
-                    ("200 OK", None)
-                }
+                Ok(asked) => match eng.complete(&asked) {
+                    Ok(found) => {
+                        let _ = serde_json::to_writer(&mut *json_buf, &found);
+                        ("200 OK", None)
+                    }
+                    Err(e) => write_failed(json_buf, INDEX_DAMAGED, &e),
+                },
                 Err(msg) => {
                     write_json_err(json_buf, "invalid_query", &msg);
                     refuse(reg)
@@ -2781,17 +2797,22 @@ fn dispatch_http(
                 }
             };
             json_buf.extend_from_slice(b"{\"ok\":true,\"docs\":");
-            if !eng.write_refs(&ids, MAX_GET_BYTES, json_buf) {
-                let most = MAX_GET_BYTES >> 20;
-                write_json_err(
-                    json_buf,
-                    "answer_too_large",
-                    &format!("the JSON of these documents has more than {most} MiB; get fewer of them in one call"),
-                );
-                return ("413 Payload Too Large", None);
+            match eng.write_refs(&ids, MAX_GET_BYTES, json_buf) {
+                Ok(true) => {
+                    json_buf.push(b'}');
+                    ("200 OK", None)
+                }
+                Ok(false) => {
+                    let most = MAX_GET_BYTES >> 20;
+                    write_json_err(
+                        json_buf,
+                        "answer_too_large",
+                        &format!("the JSON of these documents has more than {most} MiB; get fewer of them in one call"),
+                    );
+                    ("413 Payload Too Large", None)
+                }
+                Err(e) => write_failed(json_buf, INDEX_DAMAGED, &e),
             }
-            json_buf.push(b'}');
-            ("200 OK", None)
         }
         ("GET", Some("documents"), Some(id_str)) => {
             let id = match path_id(eng.mapper(), id_str) {
@@ -2801,7 +2822,11 @@ fn dispatch_http(
                     return ("400 Bad Request", None);
                 }
             };
-            if let Some(doc) = eng.get_refs(&[id]).remove(0) {
+            let found = match eng.get_refs(&[id]) {
+                Ok(mut docs) => docs.remove(0),
+                Err(e) => return write_failed(json_buf, INDEX_DAMAGED, &e),
+            };
+            if let Some(doc) = found {
                 let _ = serde_json::to_writer(
                     &mut *json_buf,
                     &Mapped { mapper: Arc::clone(eng.mapper()), inner: doc },

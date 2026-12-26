@@ -316,7 +316,7 @@ fn check(seed: u64, docs: usize, filler: usize, searches: usize) -> usize {
         let want = expected(&docs, &req);
         found_some += usize::from(!want.is_empty());
         let run = |eng: &TalonEngine| {
-            let found = eng.search(&req);
+            let found = eng.search(&req).unwrap();
             let hits: Vec<(u64, u32)> =
                 found.hits.iter().map(|h| (h.id, h.score.to_bits())).collect();
             let facets = found.facets.map(|f| serde_json::to_value(f).unwrap());
@@ -425,7 +425,7 @@ fn a_misspelled_word_is_taken_for_the_same_one_everywhere() {
             };
             let req = plain(terms.clone(), filter.clone());
             let run = |eng: &TalonEngine, req: &SearchRequest| {
-                let r = eng.search(req);
+                let r = eng.search(req).unwrap();
                 let hits: Vec<_> = r.hits.iter().map(|h| (h.id, h.score.to_bits())).collect();
                 (hits, r.total_hits, r.corrected)
             };
@@ -453,11 +453,11 @@ fn a_misspelled_word_is_taken_for_the_same_one_everywhere() {
             }
             let asked = SearchRequest { correct_typos: false, suggest_spelling: true, ..req };
             let literal = SearchRequest { suggest_spelling: false, ..asked.clone() };
-            let text = layouts.engines[0].1.search(&asked).did_you_mean;
+            let text = layouts.engines[0].1.search(&asked).unwrap().did_you_mean;
             for (place, eng) in &layouts.engines {
                 let context = format!("seed {seed}, {place}: {terms:?} {filter:?}");
                 assert_eq!(run(eng, &asked), run(eng, &literal), "{context}");
-                assert_eq!(eng.search(&asked).did_you_mean, text, "{context}");
+                assert_eq!(eng.search(&asked).unwrap().did_you_mean, text, "{context}");
             }
             assert_eq!(text.is_some(), !want.is_empty(), "{terms:?} {want:?}");
             if let Some(text) = text {
@@ -481,9 +481,9 @@ fn a_misspelled_word_is_taken_for_the_same_one_everywhere() {
 fn taken_for(eng: &TalonEngine, query: &str, tenant_id: Option<u32>) -> Vec<String> {
     let mut req = talonsearch_core::parser::parse_query(query, 10);
     req.filter.tenant_id = tenant_id;
-    assert!(eng.search(&req).corrected.is_empty(), "only when asked");
+    assert!(eng.search(&req).unwrap().corrected.is_empty(), "only when asked");
     req.correct_typos = true;
-    eng.search(&req).corrected.into_iter().map(|c| c.taken_for).collect()
+    eng.search(&req).unwrap().corrected.into_iter().map(|c| c.taken_for).collect()
 }
 
 /// Most documents with `castle` are ones that the search does not want.
@@ -579,7 +579,7 @@ fn the_other_words_choose_among_the_words_near_a_misspelled_one() {
         (*require_all, *highlight) = (true, true);
         req.exclude_terms = vec!["storm".into()];
         req.field_weights = Some(FieldWeights::default());
-        let hits = engine.search(&req).hits;
+        let hits = engine.search(&req).unwrap().hits;
         assert_eq!(hits.iter().map(|h| h.id).collect::<Vec<_>>(), [2]);
         assert!(
             hits[0].highlighted_title.as_ref().unwrap().contains("<mark>castle</mark>"),
@@ -587,7 +587,7 @@ fn the_other_words_choose_among_the_words_near_a_misspelled_one() {
         );
         // No match in a field of weight 0 counts.
         req.field_weights = Some(FieldWeights { title: 0.0, ..FieldWeights::default() });
-        assert_eq!(engine.search(&req).corrected, []);
+        assert_eq!(engine.search(&req).unwrap().corrected, []);
     }
 }
 
@@ -598,8 +598,8 @@ fn suggested(eng: &TalonEngine, query: &str, tenant_id: Option<u32>) -> Option<S
         ..ParsedSearchRequest::default()
     };
     let read = |req: ParsedSearchRequest| req.into_search_request(eng.mapper()).unwrap();
-    let typed = eng.search(&read(req.clone()));
-    let asked = eng.search(&read(ParsedSearchRequest { suggest_spelling: true, ..req }));
+    let typed = eng.search(&read(req.clone())).unwrap();
+    let asked = eng.search(&read(ParsedSearchRequest { suggest_spelling: true, ..req })).unwrap();
     let found = |r: &SearchResponse| r.hits.iter().map(|h| h.id).collect::<Vec<_>>();
     assert_eq!(typed.did_you_mean, None, "only when asked");
     assert_eq!((found(&asked), asked.total_hits), (found(&typed), typed.total_hits));
@@ -673,7 +673,7 @@ fn a_suggestion_is_the_search_as_typed_with_the_words_replaced() {
             let QueryKind::Terms { require_all, field_mask, .. } = &mut req.query else { panic!() };
             (*require_all, *field_mask) = (all, fields);
             (req.correct_typos, req.suggest_spelling) = (false, true);
-            engine.search(&req).did_you_mean
+            engine.search(&req).unwrap().did_you_mean
         };
         for (all, fields, want) in [
             (false, FieldMask::All, "Horse castle"),
@@ -720,9 +720,9 @@ fn a_prefix_finds_a_word_after_thousands_of_others() {
             need_exact_total: true,
             ..SearchRequest::default()
         };
-        assert_eq!(engine.search(&req).total_hits, 2, "{place}");
+        assert_eq!(engine.search(&req).unwrap().total_hits, 2, "{place}");
         req.filter.tenant_id = Some(1);
-        assert_eq!(engine.search(&req).total_hits, 1, "{place}: another tenant's words");
+        assert_eq!(engine.search(&req).unwrap().total_hits, 1, "{place}: another tenant's words");
     }
 }
 
@@ -743,7 +743,7 @@ fn words_sorted_by_id_score_one_everywhere() {
         limit: 40,
         ..SearchRequest::default()
     };
-    let hits = eng.search(&req).hits;
+    let hits = eng.search(&req).unwrap().hits;
     assert!(hits.iter().any(|h| h.id <= 20) && hits.iter().any(|h| h.id > 20));
     assert!(hits.iter().all(|h| h.score.to_bits() == 1f32.to_bits()));
 }
@@ -805,7 +805,7 @@ fn check_ties(seed: u64, docs: usize, tenants: usize, parts: usize, live: usize,
                 offset,
                 ..SearchRequest::default()
             };
-            eng.search(&req).hits.iter().map(|h| (h.id, h.score.to_bits())).collect()
+            eng.search(&req).unwrap().hits.iter().map(|h| (h.id, h.score.to_bits())).collect()
         };
         let mut want = page(1000, 0);
         assert_eq!(want.len(), now.len());
@@ -842,7 +842,7 @@ fn equal_scores_of_many_tenants_come_in_the_order_of_the_documents() {
 
 fn complete(eng: &TalonEngine, q: &str, filter: &FilterSpec, limit: usize) -> Vec<String> {
     let req = CompleteRequest { filter: filter.clone(), limit, ..CompleteRequest::new(q) };
-    eng.complete(&req).completions
+    eng.complete(&req).unwrap().completions
 }
 
 #[test]
@@ -1208,7 +1208,8 @@ fn a_pattern_marks_and_explains_the_words_it_stands_for() {
                     include_docs,
                     ..ParsedSearchRequest::default()
                 };
-                let found = engine.search(&asked.into_search_request(engine.mapper()).unwrap());
+                let found =
+                    engine.search(&asked.into_search_request(engine.mapper()).unwrap()).unwrap();
                 let snippet = |id: u64| {
                     let hit = found.hits.iter().find(|h| h.id == id).unwrap();
                     (hit.snippet.clone().unwrap(), hit.explanation.clone())
@@ -1284,7 +1285,8 @@ fn an_explanation_counts_what_the_search_counts() {
                 enable_proximity_boost: false,
                 ..ParsedSearchRequest::default()
             };
-            let found = engine.search(&asked.into_search_request(engine.mapper()).unwrap());
+            let found =
+                engine.search(&asked.into_search_request(engine.mapper()).unwrap()).unwrap();
             assert!(found.hits.len() >= 2, "{q}");
             for hit in found.hits {
                 let why = hit.explanation.unwrap();
@@ -1322,7 +1324,8 @@ fn an_irregular_plural_finds_its_singular_and_the_other_way() {
                 sort_by: SortBy::IdAsc,
                 ..ParsedSearchRequest::default()
             };
-            let found = engine.search(&asked.into_search_request(engine.mapper()).unwrap());
+            let found =
+                engine.search(&asked.into_search_request(engine.mapper()).unwrap()).unwrap();
             let ids: Vec<u64> = found.hits.iter().map(|h| h.id).collect();
             assert_eq!(ids, [1, 2], "{q}, {flush}");
             assert!(
@@ -1371,7 +1374,7 @@ fn a_customer_gets_the_scores_of_an_index_of_their_own() {
             req.filter =
                 FilterSpec { year_min: [None, Some(2021)][i % 2], ..FilterSpec::default() };
             let run = |eng: &TalonEngine, req: &SearchRequest| -> Vec<(u64, u32)> {
-                eng.search(req).hits.iter().map(|h| (h.id, h.score.to_bits())).collect()
+                eng.search(req).unwrap().hits.iter().map(|h| (h.id, h.score.to_bits())).collect()
             };
             let want = run(&own[customer as usize].0, &req);
             if i % 4 < 2 {
@@ -1388,7 +1391,7 @@ fn a_customer_gets_the_scores_of_an_index_of_their_own() {
                 );
             }
             req.explain = true;
-            for h in places[0].1.search(&req).hits {
+            for h in places[0].1.search(&req).unwrap().hits {
                 let why = h.explanation.unwrap();
                 assert!((why.total_score - h.score).abs() < 1e-3, "{why:?}");
             }
@@ -1450,7 +1453,11 @@ fn a_sync_deletes_only_in_its_scope() {
         left.retain(|_, d| !scope.matches_doc(d) || sent(d));
         assert_eq!(report.deleted, before - left.len(), "{scope:?}");
         for id in 1..=240 {
-            assert_eq!(eng.get_doc(id).is_some(), left.contains_key(&id), "{id} {scope:?}");
+            assert_eq!(
+                eng.get_doc(id).unwrap().is_some(),
+                left.contains_key(&id),
+                "{id} {scope:?}"
+            );
         }
     }
 }
@@ -1477,7 +1484,7 @@ fn the_log_is_read_in_the_order_it_was_written() {
     }
     let answers = |eng: &TalonEngine| -> Vec<Vec<(u64, u32)>> {
         let of = |q: &str| {
-            let found = eng.search(&parse_query(q, 1_000)).hits;
+            let found = eng.search(&parse_query(q, 1_000)).unwrap().hits;
             found.iter().map(|h| (h.id, h.score.to_bits())).collect()
         };
         ["queue", "leaving nurses", "\"run queue\"", "polic*"].map(of).to_vec()
@@ -1489,7 +1496,11 @@ fn the_log_is_read_in_the_order_it_was_written() {
     let eng = TalonEngine::open(&dir.0).unwrap();
     assert_eq!(eng.l0_len(), left.len());
     for id in 1..=700 {
-        assert_eq!(eng.get_doc(id).map(|d| d.body), left.get(&id).map(|d| d.body.clone()), "{id}");
+        assert_eq!(
+            eng.get_doc(id).unwrap().map(|d| d.body),
+            left.get(&id).map(|d| d.body.clone()),
+            "{id}"
+        );
     }
     assert_eq!(answers(&eng), before);
 }
@@ -1531,7 +1542,7 @@ fn a_merge_keeps_every_document_whole() {
         eng.compact(threads).unwrap();
         assert_eq!((eng.segment_count(), eng.l0_len()), (1, 0));
         for id in 1..=3_000 {
-            let (got, want) = (eng.get_doc(id), left.get(&id));
+            let (got, want) = (eng.get_doc(id).unwrap(), left.get(&id));
             assert_eq!(serde_json::to_value(&got).unwrap(), serde_json::to_value(want).unwrap());
             let unseen = |d: &DocInput| (d.key.clone(), d.extra.clone());
             assert_eq!(got.as_ref().map(unseen), want.map(unseen), "{id}");
@@ -1639,7 +1650,7 @@ fn counts_and_orders_of_common_words_come_from_the_documents() {
                     .filter(|d| !without.iter().any(|w| has(d, w)) && req.filter.matches_doc(d))
                     .collect();
                 let what = format!("{name} {change}: {}", serde_json::to_string(&req).unwrap());
-                let found = eng.search(&req);
+                let found = eng.search(&req).unwrap();
                 assert_eq!(found.total_hits, want.len() as u64, "{what}");
                 let facets = found.facets.as_ref().unwrap();
                 let counts = |of: fn(&DocInput) -> String| {
@@ -1679,7 +1690,11 @@ fn counts_and_orders_of_common_words_come_from_the_documents() {
                 // By score, the page is the same with and without the counts.
                 let ranked = SearchRequest { sort_by: SortBy::Relevance, ..req };
                 let page = SearchRequest { need_facets: false, ..ranked.clone() };
-                assert_eq!(ids(&eng.search(&ranked)), ids(&eng.search(&page)), "{what}");
+                assert_eq!(
+                    ids(&eng.search(&ranked).unwrap()),
+                    ids(&eng.search(&page).unwrap()),
+                    "{what}"
+                );
             }
         }
     }

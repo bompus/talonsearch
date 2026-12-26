@@ -91,7 +91,7 @@ use talonsearch_core::{DocInput, IndexSchema, TalonEngine};
 fn main() -> std::io::Result<()> {
     let notes = TalonEngine::open_or_create(Path::new("notes"), IndexSchema::default())?;
     notes.upsert_live(DocInput { id: 1, title: "Enamel mug".into(), ..DocInput::default() })?;
-    let found = notes.search(&parse_query("mugs", 20));
+    let found = notes.search(&parse_query("mugs", 20))?;
     println!("{}", found.total_hits); // 1
     Ok(())
 }

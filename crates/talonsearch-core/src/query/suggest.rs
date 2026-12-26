@@ -8,19 +8,20 @@ use crate::mapping::DocMapper;
 use crate::parser::parse_noting_words;
 use crate::schema::IndexSchema;
 use std::borrow::Cow;
+use std::io;
 
 /// The text of `req` with its misspelled words replaced, if there are any.
 pub(super) fn did_you_mean(
     parts: &[Part<'_>],
     schema: &IndexSchema,
     req: &SearchRequest,
-) -> Option<String> {
-    let corrected = corrections(parts, schema, req);
+) -> io::Result<Option<String>> {
+    let corrected = corrections(parts, schema, req)?;
     if corrected.is_empty() {
-        return None;
+        return Ok(None);
     }
     let QueryKind::Terms { terms, require_all, field_mask, .. } = &req.query else {
-        return None;
+        return Ok(None);
     };
     let typed = match &req.typed {
         Some(text) => Cow::Borrowed(text),
@@ -35,7 +36,7 @@ pub(super) fn did_you_mean(
             if fields == *field_mask
                 && (all == *require_all || terms.len() == 1)
                 && terms.iter().map(|t| lowercase(t)).eq(t.iter().map(|t| lowercase(t))) => {}
-        _ => return None,
+        _ => return Ok(None),
     }
     let mut text = typed.clone().into_owned();
     for word in words.into_iter().rev() {
@@ -47,7 +48,7 @@ pub(super) fn did_you_mean(
             text.replace_range(start..start + word.len(), &c.taken_for);
         }
     }
-    Some(text)
+    Ok(Some(text))
 }
 
 fn as_text(terms: &[String], require_all: bool, fields: FieldMask) -> String {

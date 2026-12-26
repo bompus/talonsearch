@@ -1418,7 +1418,12 @@ fn read_merge_keys(
     let of_block = |block: usize| {
         let base = (block * seg.docstore_block_size()) as u32;
         let is_live = |slot: usize| dead.is_none_or(|ts| !ts.contains(base + slot as u32));
-        let docs = seg.decode_stored_block(block, is_live).ok_or_else(|| corrupt_block(block))?;
+        let slots = seg.docstore_block_size().min(seg.meta.doc_count.saturating_sub(base) as usize);
+        // Nothing is read of a block without live documents, so a damaged one does not matter.
+        if !(0..slots).any(is_live) {
+            return Ok(Vec::new());
+        }
+        let docs = seg.decode_stored_block(block, is_live)?;
         let places: Vec<_> = (0..seg.docstore_block_size()).filter(|&slot| is_live(slot)).collect();
         if docs.len() > places.len() {
             return Err(corrupt_block(block));
@@ -1479,7 +1484,7 @@ fn read_for_merge<'a>(
             *docs = Vec::new();
             let found = sources[source].decode_stored_block(block, is_wanted);
             let places = (0..size).filter(|&slot| is_wanted(slot)).map(|slot| base + slot as u32);
-            *docs = places.zip(found.ok_or_else(|| corrupt_block(block))?).collect();
+            *docs = places.zip(found?).collect();
             *is_open = block;
         }
         let at = docs.iter().position(|(doc, _)| *doc == key.doc);
@@ -2927,6 +2932,8 @@ fn canonicalize_filter_key(filter: &FilterSpec) -> Cow<'_, FilterSpec> {
 /// Immutable memory-mapped TalonSearch segment (Segment Format v2.2).
 pub struct MmapSegment {
     seg_id: u64,
+    /// The name of its folder.
+    name: String,
     pub meta: SegmentMeta,
     pub postings_mmap: Mmap,
     pub positions_mmap: Mmap,
@@ -3045,6 +3052,7 @@ impl MmapSegment {
         let docstore_idx = MmapDocstoreIndex::from_mmap(docstore_idx_mmap)?;
 
         Ok(Self {
+            name: index_dir.file_name().unwrap_or_default().to_string_lossy().into_owned(),
             seg_id: NEXT_SEGMENT_ID.fetch_add(1, Ordering::Relaxed),
             meta,
             postings_mmap,
@@ -3099,7 +3107,7 @@ impl MmapSegment {
     }
 
     /// Where a document goes among those with equal scores.
-    pub(crate) fn canonical_key(&self, internal_doc: u32) -> Option<CanonicalKey> {
+    pub(crate) fn canonical_key(&self, internal_doc: u32) -> CanonicalKey {
         let docs = self.meta.doc_count;
         let runs = match (self.sort_runs.get(), self.roaring_lazy.get()) {
             (Some(runs), _) => runs.as_ref(),
@@ -3115,15 +3123,30 @@ impl MmapSegment {
                 })
                 .as_ref(),
         };
-        let Some(runs) = runs else {
-            return self.get_doc_by_internal_id(internal_doc).map(|d| canonical_key(&d));
-        };
-        Some((
-            SortRuns::at(&runs.tenants, internal_doc),
-            SortRuns::at(&runs.statuses, internal_doc),
-            u32::MAX - SortRuns::at(&runs.years, internal_doc),
-            self.external_id(internal_doc),
-        ))
+        let ext_id = self.external_id(internal_doc);
+        if let Some(runs) = runs {
+            return (
+                SortRuns::at(&runs.tenants, internal_doc),
+                SortRuns::at(&runs.statuses, internal_doc),
+                u32::MAX - SortRuns::at(&runs.years, internal_doc),
+                ext_id,
+            );
+        }
+        self.get_doc_by_internal_id(internal_doc).map_or_else(
+            // The bitmaps say the same of a document that cannot be read.
+            |_| {
+                let maps = self.roaring();
+                let tenant = maps.tenants.iter().find(|(_, docs)| docs.contains(internal_doc));
+                let status = maps.statuses.iter().find(|(_, docs)| docs.contains(internal_doc));
+                (
+                    tenant.map_or(0, |(&t, _)| t),
+                    pack_status_key(status.map_or("", |(s, _)| s)),
+                    u32::MAX - self.year(internal_doc),
+                    ext_id,
+                )
+            },
+            |d| canonical_key(&d),
+        )
     }
 
     #[inline]
@@ -3304,7 +3327,7 @@ impl MmapSegment {
     }
 
     /// Fetches a stored document in L1 by internal doc ordinal (decoding only the target slot).
-    pub fn get_doc_by_internal_id(&self, internal_doc: u32) -> Option<DocInput> {
+    pub fn get_doc_by_internal_id(&self, internal_doc: u32) -> io::Result<DocInput> {
         let bs = self.docstore_block_size();
         let doc_idx = internal_doc as usize;
         let block_idx = doc_idx / bs;
@@ -3316,7 +3339,7 @@ impl MmapSegment {
     }
 
     /// The caller's string ID of a document, without reading the rest of it.
-    pub fn key_by_internal_id(&self, internal_doc: u32) -> Option<String> {
+    pub fn key_by_internal_id(&self, internal_doc: u32) -> io::Result<String> {
         let bs = self.docstore_block_size();
         let doc_idx = internal_doc as usize;
         self.with_docstore_block_raw(doc_idx / bs, doc_idx % bs, key_from_raw)
@@ -3327,8 +3350,26 @@ impl MmapSegment {
         self.docstore_mmap.get(usize::try_from(off).ok()?..)?.get(..len as usize)
     }
 
-    /// Calls `f` with the unpacked block that has the document in `slot`, and with its place there.
+    /// Calls `f` with the unpacked block that has the document in `slot`, and with its place there. An
+    /// error, never "not there", when the block is damaged.
     fn with_docstore_block_raw<R>(
+        &self,
+        block_idx: usize,
+        slot: usize,
+        f: impl FnOnce(&[u8], usize) -> Option<R>,
+    ) -> io::Result<R> {
+        self.unpack_docstore_block(block_idx, slot, f).ok_or_else(|| {
+            let doc = (block_idx * self.docstore_block_size() + slot) as u32;
+            let id = if doc < self.meta.doc_count { self.external_id(doc) } else { 0 };
+            let name = &self.name;
+            let why = format!(
+                "the stored text of document {id} cannot be read: block {block_idx} of {name}/docstore.bin is damaged; write the document again, or restore the index from a backup"
+            );
+            io::Error::new(io::ErrorKind::InvalidData, why)
+        })
+    }
+
+    fn unpack_docstore_block<R>(
         &self,
         block_idx: usize,
         slot: usize,
@@ -3364,9 +3405,9 @@ impl MmapSegment {
         &self,
         block_idx: usize,
         live: impl Fn(usize) -> bool,
-    ) -> Option<Vec<DocInput>> {
+    ) -> io::Result<Vec<DocInput>> {
         let base_doc = (block_idx * self.docstore_block_size()) as u32;
-        if let Some((lens, _)) = one_by_one(self.packed_block(block_idx)?) {
+        if let Some((lens, _)) = self.packed_block(block_idx).and_then(one_by_one) {
             let live = (0..lens.len()).filter(|&slot| live(slot));
             return live.map(|slot| self.get_doc_by_internal_id(base_doc + slot as u32)).collect();
         }
@@ -3380,7 +3421,7 @@ impl MmapSegment {
         &self,
         internal_doc: u32,
         f: impl FnOnce(&str, &str, &str) -> R,
-    ) -> Option<R> {
+    ) -> io::Result<R> {
         let block_size = self.docstore_block_size();
         let doc = internal_doc as usize;
         self.with_docstore_block_raw(doc / block_size, doc % block_size, |raw, at| {

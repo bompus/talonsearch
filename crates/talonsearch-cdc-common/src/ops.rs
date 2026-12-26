@@ -238,7 +238,7 @@ mod tests {
             ],
         )
         .unwrap();
-        let title = |e: usize, id| engines[e].get_doc(id).map(|d| d.title.clone());
+        let title = |e: usize, id| engines[e].get_doc(id).unwrap().map(|d| d.title.clone());
         assert_eq!(title(0, 1).as_deref(), Some("last"));
         assert_eq!(title(0, 2).as_deref(), Some("kept"));
         assert_eq!(title(0, 3).as_deref(), Some("back"));
@@ -274,17 +274,17 @@ mod tests {
         assert_eq!(targets.write(0, doc(2)).unwrap(), Some(0));
         assert!(!targets.clear(0).unwrap());
         assert!(matches!(targets.pending(0), DocOp::Upsert(d) if d.id == 2));
-        assert!(shared.get_doc(2).is_none());
+        assert!(shared.get_doc(2).unwrap().is_none());
         // Emptying an index of one table comes after the writes before it.
         assert!(targets.clear(1).unwrap());
-        assert!(shared.get_doc(2).is_some() && own.get_doc(1).is_none());
+        assert!(shared.get_doc(2).unwrap().is_some() && own.get_doc(1).unwrap().is_none());
         targets.write(0, doc(3)).unwrap();
         targets.roll_back();
         targets.begin();
         targets.write(0, doc(4)).unwrap();
         targets.commit().unwrap();
         assert!(targets.is_idle());
-        assert!(shared.get_doc(3).is_none() && shared.get_doc(4).is_some());
+        assert!(shared.get_doc(3).unwrap().is_none() && shared.get_doc(4).unwrap().is_some());
         drop((targets, shared, own));
         let _ = std::fs::remove_dir_all(&root);
     }

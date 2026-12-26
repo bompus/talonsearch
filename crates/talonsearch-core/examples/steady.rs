@@ -122,7 +122,7 @@ fn main() -> std::io::Result<()> {
                     let mut s = 1234 + k;
                     timed(st, Duration::from_micros(200), || {
                         let q = format!("{} {}", word(&mut s), word(&mut s));
-                        std::hint::black_box(e.search_parsed(&q, 10));
+                        std::hint::black_box(e.search_parsed(&q, 10).unwrap());
                     })
                 })
             })

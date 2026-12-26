@@ -205,7 +205,7 @@ mod tests {
         let reader = TalonEngine::open_read_only_live(&dir.join("index")).unwrap();
         let ids = || {
             let mut ids: Vec<u64> =
-                reader.search(&parse_query("text", 9)).hits.iter().map(|h| h.id).collect();
+                reader.search(&parse_query("text", 9)).unwrap().hits.iter().map(|h| h.id).collect();
             ids.sort_unstable();
             ids
         };
@@ -272,12 +272,12 @@ mod tests {
                     0o700
                 );
                 let copy = TalonEngine::open(&to).unwrap();
-                let any = copy.search(&parse_query("text", 1)).hits[0].id;
-                let title = copy.get_doc(any).unwrap().title;
+                let any = copy.search(&parse_query("text", 1)).unwrap().hits[0].id;
+                let title = copy.get_doc(any).unwrap().unwrap().title;
                 let mut same = parse_query(&title, 1);
                 same.need_exact_total = true;
                 assert_eq!(
-                    copy.search(&same).total_hits,
+                    copy.search(&same).unwrap().total_hits,
                     300,
                     "copy {i} mixes {title} with others"
                 );

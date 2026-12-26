@@ -14,6 +14,7 @@ use rayon::prelude::*;
 use rustc_hash::FxHashSet;
 use std::cmp::Reverse;
 use std::collections::BTreeMap;
+use std::io;
 use std::sync::Arc;
 
 /// Only the first misspelled words of a search are corrected. A person's search has one or two.
@@ -44,9 +45,9 @@ pub(super) fn corrections(
     parts: &[Part<'_>],
     schema: &IndexSchema,
     req: &SearchRequest,
-) -> Vec<Correction> {
+) -> io::Result<Vec<Correction>> {
     let QueryKind::Terms { terms, field_mask, .. } = &req.query else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
     let analyzer = Analyzer::new(schema.stemmer);
     // The stems that no word is taken for, because the search has or excludes them.
@@ -75,7 +76,7 @@ pub(super) fn corrections(
         }
     }
     if unknown.is_empty() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
 
     // Found once here, not again for each count.
@@ -113,7 +114,10 @@ pub(super) fn corrections(
             limit: 1,
             ..SearchRequest::default()
         };
-        let count = |p| execute_search_multi_inner(p, schema, &all, false, false).total_hits;
+        // Cannot fail, as it reads no document.
+        let count = |p| {
+            execute_search_multi_inner(p, schema, &all, false, false).map_or(0, |r| r.total_hits)
+        };
         parts.iter().map(|p| count(*p)).sum::<u64>()
     };
     let documents = documents_with(&[]) as f64;
@@ -154,17 +158,19 @@ pub(super) fn corrections(
         })?;
         Some(Correction { word, taken_for })
     };
-    let mut corrected: Vec<Correction> = unknown.into_iter().filter_map(&mut correct).collect();
-    corrected.retain_mut(|c| {
-        let seen = as_documents_write_it(&parts, schema, &req.filter, c);
+    let mut corrected = Vec::new();
+    for mut c in unknown.into_iter().filter_map(&mut correct) {
+        let seen = as_documents_write_it(&parts, schema, &req.filter, &c)?;
         // Without a filter, the word is one that every search may show.
-        seen.map(|w| c.taken_for = w).is_some() || req.filter.is_empty()
-    });
+        if seen.map(|w| c.taken_for = w).is_some() || req.filter.is_empty() {
+            corrected.push(c);
+        }
+    }
     for c in &mut corrected {
         let typed = terms.iter().find(|t| lowercase(t) == c.word);
         c.word = typed.map_or_else(String::new, |t| t.to_lowercase());
     }
-    corrected
+    Ok(corrected)
 }
 
 /// The tombstones with the documents that have any of the `excluded` stems added, of those that
@@ -204,7 +210,7 @@ fn as_documents_write_it(
     schema: &IndexSchema,
     filter: &FilterSpec,
     c: &Correction,
-) -> Option<String> {
+) -> io::Result<Option<String>> {
     // A document that only has a synonym does not have the word.
     let schema = IndexSchema { synonyms: Vec::new(), ..schema.clone() };
     let mut req = SearchRequest {
@@ -227,7 +233,7 @@ fn as_documents_write_it(
     let mut forms: BTreeMap<String, (u8, Reverse<u32>)> = BTreeMap::new();
     for (offset, limit) in DOCUMENTS_READ {
         (req.offset, req.limit) = (offset, limit);
-        let found = search_parts(parts, &schema, &req, false, false).hits;
+        let found = search_parts(parts, &schema, &req, false, false)?.hits;
         for doc in found.into_iter().filter_map(|h| h.doc) {
             for text in [&doc.title, &doc.code, &doc.body] {
                 for written in words(text) {
@@ -244,7 +250,7 @@ fn as_documents_write_it(
             break;
         }
     }
-    forms.into_iter().min_by_key(|(_, rank)| *rank).map(|(form, _)| form)
+    Ok(forms.into_iter().min_by_key(|(_, rank)| *rank).map(|(form, _)| form))
 }
 
 /// The words at most `edits` from `word` that start with the same letter, in order.
@@ -320,8 +326,8 @@ mod tests {
                 highlight: false,
             };
             let req = SearchRequest { query, correct_typos: true, ..SearchRequest::default() };
-            let corrected = engine.search(&req).corrected.len();
-            assert_eq!(engine.search_unclamped(&req).corrected.len(), corrected);
+            let corrected = engine.search(&req).unwrap().corrected.len();
+            assert_eq!(engine.search_unclamped(&req).unwrap().corrected.len(), corrected);
             (corrected, COUNTS.get() / 2)
         };
         // `x` for the last letter.

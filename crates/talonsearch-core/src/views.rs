@@ -153,11 +153,11 @@ fn a_live_reader_shows_whole_writes_only() {
         counted.fetch_add(1, Ordering::Relaxed);
         assert_same(&at_step, &was, "between two steps");
     })));
-    let found = reader.search(&parse_query("every", 200));
+    let found = reader.search(&parse_query("every", 200)).unwrap();
     crate::memtable::between_steps(None);
     assert!(steps.load(Ordering::Relaxed) >= 5);
     assert_same(&snap, &before, "after the last step");
     assert_eq!(found.hits.len(), 100);
-    let titles = found.hits.iter().map(|h| reader.get_doc(h.id).unwrap().year);
+    let titles = found.hits.iter().map(|h| reader.get_doc(h.id).unwrap().unwrap().year);
     assert!(titles.into_iter().all(|year| year == 2060));
 }

@@ -8,6 +8,7 @@ use crate::mapping::DocMapper;
 use crate::query::{complete, execute_corrected, Part};
 use crate::schema::IndexSchema;
 use crate::{EngineSnapshot, TalonEngine};
+use std::io;
 use std::sync::Arc;
 
 /// The most indexes in one search.
@@ -68,19 +69,19 @@ impl<'a> SeveralIndexes<'a> {
 
     /// Like [`crate::EngineCore::search`]. Each hit names its index. Equal scores come in the order of a single
     /// index, and what is still equal in the order of the indexes.
-    pub fn search(&self, req: &SearchRequest) -> SearchResponse {
+    pub fn search(&self, req: &SearchRequest) -> io::Result<SearchResponse> {
         let now = self.now();
         let keys = self.mapper().has_string_ids();
         execute_corrected(&self.parts(&now), self.schema(), req, keys, false)
     }
 
     /// Like [`crate::EngineCore::complete`].
-    pub fn complete(&self, req: &CompleteRequest) -> Completions {
+    pub fn complete(&self, req: &CompleteRequest) -> io::Result<Completions> {
         let now = self.now();
         let limit = req.limit.clamp(1, MAX_COMPLETIONS);
-        Completions {
-            completions: complete(&self.parts(&now), self.schema(), &req.q, &req.filter, limit),
-        }
+        let parts = self.parts(&now);
+        let completions = complete(&parts, self.schema(), &req.q, &req.filter, limit)?;
+        Ok(Completions { completions })
     }
 
     fn parts<'b>(&'b self, now: &'b [Arc<EngineSnapshot>]) -> Vec<Part<'b>> {

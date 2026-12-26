@@ -31,16 +31,16 @@ fn doc(id: u64, searched: usize, stored: usize) -> DocInput {
 fn search(engine: &TalonEngine, query: &str, docs: bool) -> Vec<SearchHit> {
     let asked = json!({ "q": query, "limit": 50, "sort_by": "id_asc", "include_docs": docs, "highlight": true });
     let asked: ParsedSearchRequest = serde_json::from_value(asked).unwrap();
-    engine.search(&asked.into_search_request(engine.mapper()).unwrap()).hits
+    engine.search(&asked.into_search_request(engine.mapper()).unwrap()).unwrap().hits
 }
 
 fn check(engine: &TalonEngine, docs: &[DocInput], when: &str) {
     let ids: Vec<u64> = docs.iter().map(|d| d.id).collect();
-    let got = engine.get_docs(&ids);
+    let got = engine.get_docs(&ids).unwrap();
     for (doc, got) in docs.iter().zip(got) {
         // Not `assert_eq`, which would print all of it.
         assert!(got.as_ref() == Some(doc), "{when}: document {} came back changed", doc.id);
-        assert!(engine.get_doc(doc.id).as_ref() == Some(doc), "{when}: {}", doc.id);
+        assert!(engine.get_doc(doc.id).unwrap().as_ref() == Some(doc), "{when}: {}", doc.id);
         let hits = search(engine, &format!("finale{}", doc.id), false);
         let snippet = hits[0].snippet.as_deref().unwrap_or_default();
         assert!(snippet.contains(&format!("<mark>finale{}</mark>", doc.id)), "{when}: {snippet}");

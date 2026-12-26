@@ -55,7 +55,8 @@ fn search(eng: &TalonEngine, req: Value) -> Result<Value, String> {
     let mut req = req;
     eng.mapper().rewrite_search(&mut req)?;
     let parsed: ParsedSearchRequest = serde_json::from_value(req).map_err(|e| e.to_string())?;
-    let resp: SearchResponse = eng.search(&parsed.into_search_request(eng.mapper()).unwrap());
+    let resp: SearchResponse =
+        eng.search(&parsed.into_search_request(eng.mapper()).unwrap()).unwrap();
     Ok(serde_json::to_value(Mapped { mapper: Arc::clone(eng.mapper()), inner: resp }).unwrap())
 }
 
@@ -64,7 +65,7 @@ fn id_of(eng: &TalonEngine, id: &str) -> u64 {
 }
 
 fn get(eng: &TalonEngine, id: &str) -> Value {
-    let doc = eng.get_doc(id_of(eng, id));
+    let doc = eng.get_doc(id_of(eng, id)).unwrap();
     doc.map_or(Value::Null, |d| {
         serde_json::to_value(Mapped { mapper: Arc::clone(eng.mapper()), inner: d }).unwrap()
     })
@@ -238,9 +239,9 @@ fn many_documents_come_back_in_the_order_asked_for_wherever_they_are() {
             Some(doc(id, (id % 7) as u32, &format!("{round} {id}")))
         })
         .collect();
-    assert_eq!(eng.get_docs(&ids), want);
-    assert_eq!(ids.iter().map(|&id| eng.get_doc(id)).collect::<Vec<_>>(), want);
-    assert_eq!(eng.get_docs(&[]), []);
+    assert_eq!(eng.get_docs(&ids).unwrap(), want);
+    assert_eq!(ids.iter().map(|&id| eng.get_doc(id).unwrap()).collect::<Vec<_>>(), want);
+    assert_eq!(eng.get_docs(&[]).unwrap(), []);
 }
 
 #[test]
@@ -279,9 +280,9 @@ fn update_refuses_half_of_a_joined_field_it_cannot_rebuild() {
     upsert(&eng, &json!({"id": 1, "summary": "a", "notes": "b"})).unwrap();
     let e = update(&eng, &json!({"id": 1, "summary": "c"})).unwrap_err();
     assert!(e.contains("also needs `notes`"), "{e}");
-    assert_eq!(eng.get_doc(1).unwrap().body, "a\nb");
+    assert_eq!(eng.get_doc(1).unwrap().unwrap().body, "a\nb");
     update(&eng, &json!({"id": 1, "summary": "c", "notes": "d"})).unwrap();
-    assert_eq!(eng.get_doc(1).unwrap().body, "c\nd");
+    assert_eq!(eng.get_doc(1).unwrap().unwrap().body, "c\nd");
 }
 
 #[test]
@@ -290,7 +291,7 @@ fn update_works_on_plain_indexes() {
     let eng = TalonEngine::open_or_create(&dir.0, IndexSchema::default()).unwrap();
     upsert(&eng, &json!({"id": 1, "tenant_id": 7, "title": "Leave", "body": "long"})).unwrap();
     update(&eng, &json!({"id": 1, "status": "archived"})).unwrap();
-    let d = eng.get_doc(1).unwrap();
+    let d = eng.get_doc(1).unwrap().unwrap();
     assert_eq!((d.tenant_id, d.title.as_str(), d.status.as_str()), (7, "Leave", "archived"));
 }
 
@@ -314,8 +315,8 @@ fn sync_deletes_only_what_is_missing_and_skips_unchanged() {
     eng.sync_put(&t, vec![doc(3, 1, "old"), doc(3, 1, "newer")]).unwrap();
     let r = eng.sync_commit(&t, false).unwrap();
     assert_eq!((r.written, r.unchanged, r.deleted), (2, 1, 3));
-    assert_eq!(eng.get_doc(3).unwrap().title, "newer");
-    assert!(eng.get_doc(4).is_none() && eng.get_doc(100).is_some());
+    assert_eq!(eng.get_doc(3).unwrap().unwrap().title, "newer");
+    assert!(eng.get_doc(4).unwrap().is_none() && eng.get_doc(100).unwrap().is_some());
 
     // Scoped sync leaves the other tenant alone and rejects documents outside the scope.
     let scope = FilterSpec { tenant_id: Some(1), ..FilterSpec::default() };
@@ -323,7 +324,7 @@ fn sync_deletes_only_what_is_missing_and_skips_unchanged() {
     assert!(eng.sync_put(&t, vec![doc(9, 0, "x")]).is_err());
     eng.sync_put(&t, vec![doc(1, 1, "old")]).unwrap();
     assert_eq!(eng.sync_commit(&t, false).unwrap().deleted, 1);
-    assert!(eng.get_doc(3).is_none() && eng.get_doc(2).is_some());
+    assert!(eng.get_doc(3).unwrap().is_none() && eng.get_doc(2).unwrap().is_some());
 
     // An empty sync is refused, stays open, and can be allowed explicitly.
     let t = eng.sync_begin(FilterSpec::default()).unwrap();
@@ -337,7 +338,7 @@ fn sync_deletes_only_what_is_missing_and_skips_unchanged() {
     assert!(eng.sync_put(&old, vec![doc(5, 1, "z")]).is_err());
     eng.sync_abort(&new).unwrap();
     assert!(eng.sync_commit(&new, true).is_err());
-    assert!(eng.get_doc(1).is_some());
+    assert!(eng.get_doc(1).unwrap().is_some());
 }
 
 #[test]
@@ -368,7 +369,7 @@ fn errors_name_the_document_and_the_likely_field() {
     let e =
         upsert(&eng, &json!([{"id": 4, "title": "ok"}, {"id": 5, "titel": "bad"}])).unwrap_err();
     assert_eq!(e, "document 2 (id 5): unknown field `titel`; did you mean `title`?");
-    assert!(eng.get_doc(4).is_none(), "a rejected batch writes nothing");
+    assert!(eng.get_doc(4).unwrap().is_none(), "a rejected batch writes nothing");
     let e = eng.mapper().parse_docs(b"{\"id\":1}\n{\"id\":-2}\n").unwrap_err();
     assert!(e.starts_with("line 2 (id -2): `id` must be"), "{e}");
     let e = upsert(&eng, &json!({"id": UUID})).unwrap_err();
@@ -377,7 +378,7 @@ fn errors_name_the_document_and_the_likely_field() {
     assert!(e.contains("`stored`"), "{e}");
     // Database drivers return integers as strings.
     upsert(&eng, &json!({"id": "12", "tenant_id": "3", "year": "2026-01-02"})).unwrap();
-    let d = eng.get_doc(12).unwrap();
+    let d = eng.get_doc(12).unwrap().unwrap();
     assert_eq!((d.tenant_id, d.year), (3, 2026));
 }
 
@@ -466,7 +467,7 @@ fn an_html_field_is_searched_as_it_is_seen_and_a_stored_one_returned_as_it_came(
     let (built, _) =
         TalonEngine::build_and_open_with_schema(&file, &dir.0.join("b"), shape, 1).unwrap();
     for e in [&eng, &built] {
-        let kept = e.get_doc(1).unwrap();
+        let kept = e.get_doc(1).unwrap().unwrap();
         assert_eq!(kept.title, "Tom & Co");
         assert_eq!(kept.body, "cost 5.50 bo ld\n5 < 6 &amp; <b>");
         assert_eq!(kept.status, "<b>");
@@ -488,14 +489,14 @@ fn an_html_field_is_searched_as_it_is_seen_and_a_stored_one_returned_as_it_came(
     eng.sync_commit(&token, false).unwrap();
     update(&eng, &json!({"id": 1, "notes": "<i>n</i>ew", "size": "<b>"})).unwrap();
     update(&eng, &json!({"id": 1, "name": "<i>n</i>ew"})).unwrap();
-    let kept = eng.get_doc(1).unwrap();
+    let kept = eng.get_doc(1).unwrap().unwrap();
     assert_eq!((kept.title.as_str(), kept.body.as_str()), ("new", "new\n<b>"));
 
     // With the engine's own names.
     let own =
         TalonEngine::open_or_create(&dir.0.join("c"), schema(json!({"html": ["body"]}))).unwrap();
     upsert(&own, &json!([{"id": 1, "title": "<b>", "body": "<b>x</b>"}])).unwrap();
-    let kept = own.get_doc(1).unwrap();
+    let kept = own.get_doc(1).unwrap().unwrap();
     assert_eq!((kept.title.as_str(), kept.body.as_str()), ("<b>", "x"));
     drop(own);
     let other = TalonEngine::open_or_create(&dir.0.join("c"), schema(json!({"html": ["title"]})));
@@ -632,9 +633,9 @@ fn a_sync_never_overwrites_someone_elses_newer_write() {
         eng.sync_put(&t, vec![doc(1, 1, "stale"), doc(2, 1, "stale"), doc(3, 1, "v2")]).unwrap();
         eng.upsert(vec![doc(3, 1, "newest")]).unwrap();
         eng.sync_commit(&t, false).unwrap();
-        assert_eq!(eng.get_doc(1).unwrap().title, "newer");
-        assert!(eng.get_doc(2).is_none());
-        assert_eq!(eng.get_doc(3).unwrap().title, "newest");
+        assert_eq!(eng.get_doc(1).unwrap().unwrap().title, "newer");
+        assert!(eng.get_doc(2).unwrap().is_none());
+        assert_eq!(eng.get_doc(3).unwrap().unwrap().title, "newest");
     }
 }
 
@@ -645,16 +646,16 @@ fn a_held_sync_changes_nothing_until_commit() {
     eng.upsert(vec![doc(1, 1, "old"), doc(2, 1, "old")]).unwrap();
     let t = eng.sync_begin_held(FilterSpec::default()).unwrap();
     eng.sync_put(&t, vec![doc(1, 1, "new"), doc(3, 1, "new")]).unwrap();
-    assert_eq!(eng.get_doc(1).unwrap().title, "old");
+    assert_eq!(eng.get_doc(1).unwrap().unwrap().title, "old");
     eng.sync_abort(&t).unwrap();
-    assert!(eng.get_doc(3).is_none());
+    assert!(eng.get_doc(3).unwrap().is_none());
 
     let t = eng.sync_begin_held(FilterSpec::default()).unwrap();
     eng.sync_put(&t, vec![doc(1, 1, "new"), doc(3, 1, "new")]).unwrap();
     let r = eng.sync_commit(&t, false).unwrap();
     assert_eq!((r.written, r.deleted), (2, 1));
-    assert_eq!(eng.get_doc(1).unwrap().title, "new");
-    assert!(eng.get_doc(2).is_none() && eng.get_doc(3).is_some());
+    assert_eq!(eng.get_doc(1).unwrap().unwrap().title, "new");
+    assert!(eng.get_doc(2).unwrap().is_none() && eng.get_doc(3).unwrap().is_some());
 }
 
 #[test]
@@ -665,8 +666,8 @@ fn a_scoped_sync_cannot_take_another_tenants_document() {
     let t = eng.sync_begin(FilterSpec { tenant_id: Some(7), ..FilterSpec::default() }).unwrap();
     let e = eng.sync_put(&t, vec![doc(4, 7, "mine"), doc(3, 7, "mine")]).unwrap_err();
     assert!(e.to_string().contains("outside this sync's scope"), "{e}");
-    assert_eq!(eng.get_doc(3).unwrap().title, "theirs");
-    assert!(eng.get_doc(4).is_none(), "a refused batch writes nothing");
+    assert_eq!(eng.get_doc(3).unwrap().unwrap().title, "theirs");
+    assert!(eng.get_doc(4).unwrap().is_none(), "a refused batch writes nothing");
 }
 
 #[test]
@@ -691,7 +692,7 @@ fn loose_values_do_not_change_a_plain_index() {
     let dir = TempDir::new("plain_loose");
     let eng = TalonEngine::open_or_create(&dir.0, IndexSchema::default()).unwrap();
     upsert(&eng, &json!({"id": 1, "title": "t", "year": "2026-01-01"})).unwrap();
-    let d = eng.get_doc(1).unwrap();
+    let d = eng.get_doc(1).unwrap().unwrap();
     assert_eq!((d.year, d.extra.as_str()), (2026, ""));
     let f = eng.mapper().read_filter(json!({"year_min": "2020", "tenant_ids": ["7"]})).unwrap();
     assert_eq!((f.year_min, f.tenant_ids), (Some(2020), Some(vec![7])));
@@ -707,8 +708,8 @@ fn a_held_sync_keeps_only_the_last_copy_of_a_repeated_id() {
     eng.sync_put(&t, vec![doc(1, 1, "original"), doc(2, 1, "z")]).unwrap();
     let r = eng.sync_commit(&t, false).unwrap();
     assert_eq!(r.written, 1);
-    assert_eq!(eng.get_doc(1).unwrap().title, "original");
-    assert_eq!(eng.get_doc(2).unwrap().title, "z");
+    assert_eq!(eng.get_doc(1).unwrap().unwrap().title, "original");
+    assert_eq!(eng.get_doc(2).unwrap().unwrap().title, "z");
 }
 
 #[test]
@@ -859,7 +860,7 @@ fn skipping_never_changes_the_results() {
                     req.sort_by = sort_by;
                     req.enable_proximity_boost = false;
                     req.filter.status = status.map(str::to_owned);
-                    let hits = eng.search(&req).hits;
+                    let hits = eng.search(&req).unwrap().hits;
                     hits.into_iter().map(|h| (h.id, h.score.to_bits())).collect::<Vec<_>>()
                 };
                 let want = run(true);
@@ -886,7 +887,7 @@ fn many_words_score_as_the_sum_of_each() {
             req.need_exact_total = true;
             req.enable_proximity_boost = false;
             req.filter.status = status.map(str::to_owned);
-            let found = eng.search_unclamped(&req);
+            let found = eng.search_unclamped(&req).unwrap();
             assert_eq!(found.total_hits as usize, found.hits.len(), "{q}");
             found.hits.into_iter().map(|h| (h.id, h.score)).collect::<BTreeMap<_, _>>()
         };
@@ -941,7 +942,7 @@ fn close_words_win_behind_many_better_plain_scores() {
                 req.need_exact_total = exact;
                 req.need_facets = facets;
                 req.field_weights = field_weights;
-                let found = eng.search(&req);
+                let found = eng.search(&req).unwrap();
                 let mut ids: Vec<u64> = found.hits.iter().map(|h| h.id).collect();
                 ids.sort_unstable();
                 let what = format!("{q} weights:{} {exact} {facets}", field_weights.is_some());
@@ -974,7 +975,7 @@ fn assert_page(
             req.need_exact_total = exact;
             req.need_facets = facets;
             req.filter.tenant_id = tenant;
-            let found = eng.search(&req);
+            let found = eng.search(&req).unwrap();
             let ids: Vec<u64> = found.hits.iter().map(|h| h.id).collect();
             assert_eq!(ids, want, "{q} layout {l} exact {exact} facets {facets}");
             assert!(found.total_hits >= ids.len() as u64, "{q}: {} hits", found.total_hits);
@@ -1059,7 +1060,7 @@ fn scores_do_not_depend_on_which_word_is_rarest_in_a_segment() {
         for bonus in [true, false] {
             let mut req = parse_query(q, 2);
             req.enable_proximity_boost = bonus;
-            let hits = eng.search(&req).hits;
+            let hits = eng.search(&req).unwrap().hits;
             assert_eq!(hits[0].score.to_bits(), hits[1].score.to_bits(), "{q} {bonus}");
             assert!(hits[0].id < hits[1].id, "{q} {bonus}");
         }
@@ -1147,7 +1148,7 @@ fn random_pages_are_the_top_of_the_whole_list() {
             .map(|(title, code, body)| FieldWeights { title, code, body });
             let run = |req: &mut SearchRequest, limit: usize, exact: bool, facets: bool| {
                 (req.limit, req.need_exact_total, req.need_facets) = (limit, exact, facets);
-                let found = eng.search_unclamped(req);
+                let found = eng.search_unclamped(req).unwrap();
                 let hits = found.hits.iter().map(|h| (h.id, h.score.to_bits())).collect::<Vec<_>>();
                 (hits, found.total_hits as usize)
             };
@@ -1169,7 +1170,8 @@ fn random_pages_are_the_top_of_the_whole_list() {
             (req.limit, req.need_exact_total, req.need_facets) = (100_000, true, false);
             // Scores move a little, since each segment has its own average length, but not the docs.
             let ids = |hits: Vec<u64>| hits.into_iter().collect::<std::collections::BTreeSet<_>>();
-            let after = ids(eng.search_unclamped(&req).hits.iter().map(|h| h.id).collect());
+            let after =
+                ids(eng.search_unclamped(&req).unwrap().hits.iter().map(|h| h.id).collect());
             assert_eq!(after, ids(all.iter().map(|h| h.0).collect()), "round {round} {q} written");
         }
     }
@@ -1197,7 +1199,7 @@ fn rounding_does_not_hide_a_better_doc() {
             let mut req = parse_query(q, 1);
             req.enable_proximity_boost = false;
             req.need_exact_total = exact;
-            assert_eq!(eng.search(&req).hits[0].id, 129, "{q} {exact}");
+            assert_eq!(eng.search(&req).unwrap().hits[0].id, 129, "{q} {exact}");
         }
     }
 }
@@ -1232,7 +1234,12 @@ fn live_docs_rank_as_they_will_once_written() {
                 let mut req = parse_query(&format!("{field}{terms}"), 1);
                 (req.limit, req.field_weights) = (100, field_weights);
                 let run = |req: &_| -> Vec<(u64, u32)> {
-                    eng.search(req).hits.iter().map(|h| (h.id, h.score.to_bits())).collect()
+                    eng.search(req)
+                        .unwrap()
+                        .hits
+                        .iter()
+                        .map(|h| (h.id, h.score.to_bits()))
+                        .collect()
                 };
                 let all = run(&req);
                 for page in 0..all.len() {
@@ -1247,7 +1254,7 @@ fn live_docs_rank_as_they_will_once_written() {
     eng.flush_l0(2).unwrap();
     assert_eq!(eng.l0_len(), 0);
     for (req, all) in before {
-        let after: Vec<u64> = eng.search(&req).hits.iter().map(|h| h.id).collect();
+        let after: Vec<u64> = eng.search(&req).unwrap().hits.iter().map(|h| h.id).collect();
         let all: Vec<u64> = all.iter().map(|h| h.0).collect();
         assert_eq!(after, all, "{:?} weights {}", req.query, req.field_weights.is_some());
     }
@@ -1297,7 +1304,7 @@ fn rounding_does_not_hide_a_better_doc_in_a_long_query() {
             let mut req = parse_query(&format!("{field}{words}"), 1);
             req.enable_proximity_boost = false;
             req.need_exact_total = exact;
-            assert_eq!(eng.search(&req).hits[0].id, 129, "{field} {exact}");
+            assert_eq!(eng.search(&req).unwrap().hits[0].id, 129, "{field} {exact}");
         }
     }
 }
@@ -1323,7 +1330,7 @@ fn repeated_substrings_are_looked_up_once() {
         highlight: false,
     };
     let started = std::time::Instant::now();
-    assert_eq!(eng.search(&req).total_hits, 100);
+    assert_eq!(eng.search(&req).unwrap().total_hits, 100);
     assert!(started.elapsed().as_secs() < 5, "{:?}", started.elapsed());
 }
 
@@ -1342,7 +1349,7 @@ fn ids_as_docs_move(docs: [DocInput; 4], req: &talonsearch_core::SearchRequest) 
     let dir = TempDir::new(&format!("move_{:?}", std::thread::current().id()));
     let eng = TalonEngine::open_or_create(&dir.0, IndexSchema::default()).unwrap();
     let [a, b, c, d] = docs;
-    let ids = || eng.search(req).hits.iter().map(|h| h.id).collect::<Vec<_>>();
+    let ids = || eng.search(req).unwrap().hits.iter().map(|h| h.id).collect::<Vec<_>>();
     eng.upsert(vec![a, c]).unwrap();
     eng.flush_l0(2).unwrap();
     eng.upsert(vec![b, d]).unwrap();
@@ -1405,7 +1412,7 @@ fn a_huge_field_weight_does_not_hide_better_docs() {
         req.enable_proximity_boost = false;
         req.need_exact_total = exact;
         req.field_weights = Some(FieldWeights { title: 2e38, code: 1.0, body: 1.0 });
-        let hits = eng.search(&req).hits;
+        let hits = eng.search(&req).unwrap().hits;
         assert_eq!(hits[0].id, 3, "{exact}");
         assert!(hits[0].score.is_finite());
     }
@@ -1453,7 +1460,7 @@ fn extreme_weights_keep_the_order_of_required_groups() {
     let ids = |q: &str, title: f32, body: f32| -> Vec<u64> {
         let mut req = parse_query(q, 2);
         req.field_weights = Some(FieldWeights { title, code: 1.0, body });
-        let hits = eng.search(&req).hits;
+        let hits = eng.search(&req).unwrap().hits;
         assert!(hits.iter().all(|h| h.score > 0.0 && h.score.is_finite()), "{hits:?}");
         hits.iter().map(|h| h.id).collect()
     };
@@ -1506,7 +1513,7 @@ fn wide_substrings_score_as_their_words_do() {
                     (req.limit, req.need_exact_total, req.need_facets) = (1_000, true, true);
                     (req.filter.tenant_id, req.field_weights, req.sort_by) =
                         (tenant, weights, sort_by);
-                    let found = eng.search_unclamped(&req);
+                    let found = eng.search_unclamped(&req).unwrap();
                     let in_tenants: u64 = found.facets.unwrap().tenants.iter().map(|t| t.1).sum();
                     assert_eq!(found.total_hits as usize, found.hits.len(), "{field}{q}");
                     assert_eq!(found.total_hits, in_tenants, "{field}{q}");
@@ -1562,9 +1569,9 @@ fn changes_replayed_after_a_restart_still_replace_older_copies() {
     eng.flush_l0(1).unwrap();
     drop(eng);
     let eng = open();
-    assert!(eng.get_doc(3).is_none());
+    assert!(eng.get_doc(3).unwrap().is_none());
     let ids = |q: &str| {
-        let mut v: Vec<u64> = eng.search_parsed(q, 20).hits.iter().map(|h| h.id).collect();
+        let mut v: Vec<u64> = eng.search_parsed(q, 20).unwrap().hits.iter().map(|h| h.id).collect();
         v.sort_unstable();
         v
     };
@@ -1629,9 +1636,9 @@ fn building_over_an_existing_index_leaves_it_as_it_was() {
         TalonEngine::build_from_docs_with_schema(&docs, &index, IndexSchema::default(), 1).is_err()
     );
     let eng = TalonEngine::open(&index).unwrap();
-    assert_eq!(eng.get_doc(1).unwrap().title, "flushed");
-    assert_eq!(eng.get_doc(2).unwrap().title, "only in the log");
-    assert!(eng.get_doc(9).is_none());
+    assert_eq!(eng.get_doc(1).unwrap().unwrap().title, "flushed");
+    assert_eq!(eng.get_doc(2).unwrap().unwrap().title, "only in the log");
+    assert!(eng.get_doc(9).unwrap().is_none());
 }
 
 /// Of two lines with one ID the last counts, but both must be readable.
@@ -1648,7 +1655,7 @@ fn a_build_refuses_a_malformed_line_that_a_later_one_replaces() {
             TalonEngine::build_and_open_with_schema(&file, &index, IndexSchema::default(), 1);
         assert_eq!(built.is_ok(), ok, "{first}");
         if let Ok((eng, _)) = built {
-            assert_eq!(eng.get_doc(1).unwrap().title, "new");
+            assert_eq!(eng.get_doc(1).unwrap().unwrap().title, "new");
         }
     }
 }
@@ -1707,7 +1714,7 @@ fn a_profile_adds_up_and_changes_no_result() {
                 let req = json!({ "q": q, "sort_by": sort_by, "profile": profile,
                                   "need_exact_total": true, "need_facets": true });
                 let req: ParsedSearchRequest = serde_json::from_value(req).unwrap();
-                eng.search(&req.into_search_request(eng.mapper()).unwrap())
+                eng.search(&req.into_search_request(eng.mapper()).unwrap()).unwrap()
             };
             let (mut with, without) = (run(true), run(false));
             assert!(without.profile.is_none());
@@ -1741,7 +1748,8 @@ fn searches_that_run_together_keep_their_own_counts() {
     let counts = |q: &str| {
         let req = json!({ "q": q, "profile": true, "need_exact_total": true });
         let req: ParsedSearchRequest = serde_json::from_value(req).unwrap();
-        let p = eng.search(&req.into_search_request(eng.mapper()).unwrap()).profile.unwrap();
+        let p =
+            eng.search(&req.into_search_request(eng.mapper()).unwrap()).unwrap().profile.unwrap();
         (
             p.parallel,
             p.segments.iter().map(|s| (s.doc_blocks, s.position_blocks)).collect::<Vec<_>>(),

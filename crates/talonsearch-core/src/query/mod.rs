@@ -52,6 +52,7 @@ use rayon::prelude::*;
 use roaring::RoaringBitmap;
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::borrow::Cow;
+use std::io;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -384,12 +385,12 @@ impl<'a> Part<'a> {
 
     /// Where a hit goes among those with equal scores.
     fn canonical_key(&self, h: &InternalHit) -> CanonicalKey {
-        let key = if h.seg_idx == usize::MAX {
-            self.l0.canonical_key_at(h.internal_doc)
+        if h.seg_idx == usize::MAX {
+            let key = self.l0.canonical_key_at(h.internal_doc);
+            key.unwrap_or((u32::MAX, u64::MAX, u32::MAX, h.ext_id))
         } else {
             self.segments[h.seg_idx].canonical_key(h.internal_doc)
-        };
-        key.unwrap_or((u32::MAX, u64::MAX, u32::MAX, h.ext_id))
+        }
     }
 }
 
@@ -400,7 +401,7 @@ fn search_parts(
     req: &SearchRequest,
     keys: bool,
     unclamped: bool,
-) -> SearchResponse {
+) -> io::Result<SearchResponse> {
     match parts {
         [part] => execute_search_multi_inner(*part, schema, req, keys, unclamped),
         _ => many::search(parts, schema, req, keys, unclamped),
@@ -414,7 +415,7 @@ pub fn execute_search_multi(
     schema: &IndexSchema,
     req: &SearchRequest,
     keys: bool,
-) -> SearchResponse {
+) -> io::Result<SearchResponse> {
     execute_corrected(&[Part::new(None, segments, tombstones, l0)], schema, req, keys, false)
 }
 
@@ -426,32 +427,33 @@ pub(crate) fn execute_corrected(
     req: &SearchRequest,
     keys: bool,
     unclamped: bool,
-) -> SearchResponse {
+) -> io::Result<SearchResponse> {
     let search = |req: &SearchRequest| search_parts(parts, schema, req, keys, unclamped);
     let explained = |req: &SearchRequest, found: SearchResponse| {
         let nothing = req.explain && found.total_hits == 0;
-        let count = |r| search(&r).total_hits;
+        // Cannot fail, as it reads no document.
+        let count = |r| search(&r).map_or(0, |found| found.total_hits);
         let no_hits = nothing.then(|| Box::new(no_hits::explain(schema, req, count)));
         SearchResponse { no_hits, ..found }
     };
     if !req.correct_typos && !req.suggest_spelling {
-        return explained(req, search(req));
+        return Ok(explained(req, search(req)?));
     }
     let started = Instant::now();
     let mut req = Cow::Borrowed(req);
     let (mut corrected, mut did_you_mean) = (Vec::new(), None);
     if req.correct_typos {
-        corrected = correct_words(parts, schema, req.to_mut());
+        corrected = correct_words(parts, schema, req.to_mut())?;
     } else {
-        did_you_mean = suggest::did_you_mean(parts, schema, &req);
+        did_you_mean = suggest::did_you_mean(parts, schema, &req)?;
     }
     let correcting = started.elapsed().as_secs_f64() * 1e3;
-    let mut found = explained(&req, search(&req));
+    let mut found = explained(&req, search(&req)?);
     if let Some(profile) = &mut found.profile {
         profile.prepare_ms += correcting;
         profile.total_ms += correcting;
     }
-    SearchResponse { corrected, did_you_mean, ..found }
+    Ok(SearchResponse { corrected, did_you_mean, ..found })
 }
 
 /// Puts the right words in place of the misspelled ones of a search, and says which.
@@ -459,8 +461,8 @@ fn correct_words(
     parts: &[Part<'_>],
     schema: &IndexSchema,
     req: &mut SearchRequest,
-) -> Vec<Correction> {
-    let corrected = correct::corrections(parts, schema, req);
+) -> io::Result<Vec<Correction>> {
+    let corrected = correct::corrections(parts, schema, req)?;
     if let QueryKind::Terms { terms, .. } = &mut req.query {
         for term in terms {
             if let Some(c) = corrected.iter().find(|c| lowercase(&c.word) == lowercase(term)) {
@@ -468,7 +470,7 @@ fn correct_words(
             }
         }
     }
-    corrected
+    Ok(corrected)
 }
 
 /// Like `execute_search_multi`, without clamping `limit`/`offset` to `MAX_SEARCH_LIMIT`/
@@ -480,7 +482,7 @@ pub fn execute_search_multi_unclamped(
     schema: &IndexSchema,
     req: &SearchRequest,
     keys: bool,
-) -> SearchResponse {
+) -> io::Result<SearchResponse> {
     execute_corrected(&[Part::new(None, segments, tombstones, l0)], schema, req, keys, true)
 }
 
@@ -490,12 +492,12 @@ fn execute_search_multi_inner(
     req: &SearchRequest,
     keys: bool,
     unclamped: bool,
-) -> SearchResponse {
+) -> io::Result<SearchResponse> {
     let Part { segments, tombstones, l0, .. } = part;
     let recorder = req.profile.then(Recorder::new);
     if segments.is_empty() {
         let profile = recorder.map(|r| Box::new(r.finish(l0.len())));
-        return SearchResponse { profile, ..SearchResponse::default() };
+        return Ok(SearchResponse { profile, ..SearchResponse::default() });
     }
     let limit = if unclamped { req.limit.max(1) } else { req.effective_limit() };
     let offset = if unclamped { req.offset } else { req.effective_offset() };
@@ -518,7 +520,7 @@ fn execute_search_multi_inner(
     {
         if let QueryKind::Terms { terms, require_all, field_mask, highlight: false } = &req.query {
             if terms.len() == 1 && matches!(field_mask, FieldMask::All | FieldMask::TitleAndCode) {
-                return execute_single_term_fast(
+                return Ok(execute_single_term_fast(
                     &segments[0],
                     &tombstones[0],
                     schema,
@@ -527,16 +529,16 @@ fn execute_search_multi_inner(
                     *require_all,
                     *field_mask,
                     limit.min(documents(segments, l0)),
-                );
+                ));
             }
         }
     }
 
     let ranked = rank(part, schema, req, None, offset, limit, recorder.as_ref());
-    let hits = read_hits(part, schema, req, keys, &ranked.hits, &ranked.words);
+    let hits = read_hits(part, schema, req, keys, &ranked.hits, &ranked.words)?;
     let profile = recorder.map(|r| Box::new(r.finish(l0.len())));
     let Ranked { total_hits, facets, .. } = ranked;
-    SearchResponse { hits, total_hits, facets, profile, ..SearchResponse::default() }
+    Ok(SearchResponse { hits, total_hits, facets, profile, ..SearchResponse::default() })
 }
 
 /// What a search found, before anything is read from the documents.
@@ -1265,7 +1267,11 @@ fn effective_sort(req: &SearchRequest) -> SortBy {
     }
 }
 
-/// Reads what `req` wants to know about each hit of a page.
+/// What is read of the document of a hit: the marks, the document, and why it was found.
+type ReadDoc = (Marked, Option<DocInput>, Option<ScoreExplain>);
+
+/// Reads what `req` wants to know about each hit of a page. When a document cannot be read, there is no
+/// answer: one without the hit, or with less of it, would look whole.
 fn read_hits(
     part: Part<'_>,
     schema: &IndexSchema,
@@ -1273,7 +1279,7 @@ fn read_hits(
     keys: bool,
     page: &[InternalHit],
     words: &SearchedWords,
-) -> Vec<SearchHit> {
+) -> io::Result<Vec<SearchHit>> {
     let Part { segments, l0, .. } = part;
     let SearchedWords { highlight_stems, pattern_stems, .. } = words;
     let SearchedWords { highlight_mode, want_highlight, total_corpus_docs, .. } = *words;
@@ -1327,7 +1333,7 @@ fn read_hits(
         let explained_at: FxHashMap<&str, usize> =
             explained.iter().enumerate().map(|(i, s)| (s.stem.as_str(), i)).collect();
         let want_marks = want_highlight && !highlight_stems.is_empty();
-        let hydrate_one = |h: &InternalHit| -> (Marked, Option<DocInput>, Option<ScoreExplain>) {
+        let hydrate_one = |h: &InternalHit| -> io::Result<ReadDoc> {
             let include_doc = req.include_docs && req.only_doc.is_none_or(|id| id == h.ext_id);
             let seg = segments.get(h.seg_idx);
             // The marks alone need only part of a document on disk.
@@ -1335,21 +1341,21 @@ fn read_hits(
                 let marked = seg.with_stored_texts(h.internal_doc, |title, code, body| {
                     marks.of(title, code, body, h.body_pos)
                 });
-                return (marked.unwrap_or_default(), None, None);
+                return Ok((marked?, None, None));
             }
             if !(want_marks || include_doc || req.explain) {
-                return (Marked::default(), None, None);
+                return Ok((Marked::default(), None, None));
             }
             let (doc, averages) = match seg {
                 Some(seg) => {
                     let m = &seg.meta;
                     let averages = [m.avgdl_title, m.avgdl_code, m.avgdl_body];
-                    (seg.get_doc_by_internal_id(h.internal_doc), averages)
+                    (Some(seg.get_doc_by_internal_id(h.internal_doc)?), averages)
                 }
                 None => (l0.doc_at(h.internal_doc), l0.avgdl_at(h.internal_doc)),
             };
             let Some(doc) = doc else {
-                return (Marked::default(), None, None);
+                return Ok((Marked::default(), None, None));
             };
             let marked = if want_marks {
                 marks.of(&doc.title, &doc.code, &doc.body, h.body_pos)
@@ -1369,7 +1375,7 @@ fn read_hits(
                     Analyzer::new(schema.stemmer),
                 )
             });
-            (marked, include_doc.then_some(doc), explanation)
+            Ok((marked, include_doc.then_some(doc), explanation))
         };
 
         let mut order: Vec<usize> = match req.only_doc {
@@ -1380,13 +1386,13 @@ fn read_hits(
         };
         order.sort_unstable_by_key(|&i| (page[i].seg_idx, page[i].internal_doc));
         for i in order {
-            let (marked, doc_out, exp) = hydrate_one(&page[i]);
+            let (marked, doc_out, exp) = hydrate_one(&page[i])?;
             if keys {
                 let InternalHit { seg_idx, internal_doc, .. } = page[i];
                 hits[i].key = match &doc_out {
                     Some(d) => Some(d.key.clone()),
                     None if seg_idx == usize::MAX => l0.key_at(internal_doc),
-                    None => segments[seg_idx].key_by_internal_id(internal_doc),
+                    None => Some(segments[seg_idx].key_by_internal_id(internal_doc)?),
                 };
             }
             (hits[i].snippet, hits[i].highlighted_title) = marked;
@@ -1397,7 +1403,7 @@ fn read_hits(
             hits.retain(|h| h.key.is_some());
         }
     }
-    hits
+    Ok(hits)
 }
 
 #[expect(clippy::too_many_arguments, reason = "the document, the words and how they are weighed")]

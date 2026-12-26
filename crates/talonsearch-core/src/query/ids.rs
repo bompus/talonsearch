@@ -20,6 +20,7 @@ use rayon::prelude::*;
 use roaring::RoaringBitmap;
 use serde::Serialize;
 use std::fmt;
+use std::io;
 use std::sync::Arc;
 
 /// IDs that a segment reads at once, and that all together hand out at once.
@@ -73,7 +74,11 @@ impl fmt::Debug for MatchingIds {
 }
 
 impl MatchingIds {
-    pub(crate) fn find(engine: &EngineCore, req: &SearchRequest, limit: Option<u64>) -> Self {
+    pub(crate) fn find(
+        engine: &EngineCore,
+        req: &SearchRequest,
+        limit: Option<u64>,
+    ) -> io::Result<Self> {
         let schema = engine.schema();
         let texts = engine.mapper().has_string_ids();
         let snap = engine.snap.load_full();
@@ -81,7 +86,7 @@ impl MatchingIds {
         let mut req = std::borrow::Cow::Borrowed(req);
         let mut corrected = Vec::new();
         if req.correct_typos {
-            corrected = correct_words(&[all_of(&snap)], schema, req.to_mut());
+            corrected = correct_words(&[all_of(&snap)], schema, req.to_mut())?;
         }
         let analyzer = Analyzer::new(schema.stemmer);
         let excluded: Vec<String> =
@@ -118,7 +123,16 @@ impl MatchingIds {
             }
         };
         let ready = Vec::new().into_iter();
-        Self { total, left, corrected, started: false, follows: false, ready, text_bytes: 40, ids }
+        Ok(Self {
+            total,
+            left,
+            corrected,
+            started: false,
+            follows: false,
+            ready,
+            text_bytes: 40,
+            ids,
+        })
     }
 
     /// How many documents match. More than there are IDs when the caller set a limit.
@@ -151,29 +165,30 @@ impl MatchingIds {
     }
 
     /// Adds the next IDs to `out`, in no order that means anything. None when all were read.
-    pub fn read_texts(&mut self, out: &mut Vec<String>) {
-        let next = self.next_texts(usize::MAX);
+    pub fn read_texts(&mut self, out: &mut Vec<String>) -> io::Result<()> {
+        let next = self.next_texts(usize::MAX)?;
         self.pass_texts(next.len());
         out.extend(next.into_iter().flatten());
+        Ok(())
     }
 
     /// The next text IDs, up to `most` of them and not all. They stay the next ones until `pass_texts`.
-    fn next_texts(&self, most: usize) -> Vec<Option<String>> {
-        let Ids::Texts { segments, memory } = &self.ids else { return Vec::new() };
+    fn next_texts(&self, most: usize) -> io::Result<Vec<Option<String>>> {
+        let Ids::Texts { segments, memory } = &self.ids else { return Ok(Vec::new()) };
         let most = most.min(usize::try_from(self.left).unwrap_or(usize::MAX));
         if let Some((l0, slots)) = memory {
             // Before the others, as they need more memory for as long as they are not read.
             let next = slots.iter().rev().take(most.min(16 * TEXTS));
-            return next.map(|&slot| l0.key_at(slot)).collect();
+            return Ok(next.map(|&slot| l0.key_at(slot)).collect());
         }
-        let Some((seg, docs)) = segments.last() else { return Vec::new() };
+        let Some((seg, docs)) = segments.last() else { return Ok(Vec::new()) };
         // In the order they are stored in, so each block of documents is unpacked once.
         let threads = rayon::current_num_threads().min(most / TEXTS + 1);
         let next: Vec<u32> = docs.iter().take(most.min(TEXTS * threads)).collect();
         if threads == 1 {
-            return next.iter().map(|&d| seg.key_by_internal_id(d)).collect();
+            return next.iter().map(|&d| seg.key_by_internal_id(d).map(Some)).collect();
         }
-        next.par_iter().with_min_len(TEXTS).map(|&d| seg.key_by_internal_id(d)).collect()
+        next.par_iter().with_min_len(TEXTS).map(|&d| seg.key_by_internal_id(d).map(Some)).collect()
     }
 
     /// Goes past the first `count` of `next_texts`.
@@ -205,8 +220,9 @@ impl MatchingIds {
     }
 
     /// Adds the next piece of `{"total_hits":3,"ids":[1,2,3]}` to `out`, which is then no longer than `most`
-    /// bytes. Returns whether there is more. Nothing that did not fit is kept but a few numbers.
-    pub fn write_json(&mut self, out: &mut Vec<u8>, most: usize) -> bool {
+    /// bytes. Returns whether there is more. Nothing that did not fit is kept but a few numbers. After an
+    /// error, the pieces before are not an answer.
+    pub fn write_json(&mut self, out: &mut Vec<u8>, most: usize) -> io::Result<bool> {
         if !std::mem::replace(&mut self.started, true) {
             out.extend(self.head_json());
             out.pop();
@@ -215,14 +231,14 @@ impl MatchingIds {
         // The end needs room, too.
         let most = most - 2;
         let has_more = if self.are_texts() {
-            self.write_texts(out, most)
+            self.write_texts(out, most)?
         } else {
             self.write_numbers(out, most)
         };
         if !has_more {
             out.extend(b"]}");
         }
-        has_more
+        Ok(has_more)
     }
 
     /// Adds an ID as JSON if it fits.
@@ -252,10 +268,10 @@ impl MatchingIds {
         false
     }
 
-    fn write_texts(&mut self, out: &mut Vec<u8>, most: usize) -> bool {
+    fn write_texts(&mut self, out: &mut Vec<u8>, most: usize) -> io::Result<bool> {
         while self.left > 0 {
             // About as many as fit, as those that do not are read again.
-            let next = self.next_texts(most.saturating_sub(out.len()) / self.text_bytes + 1);
+            let next = self.next_texts(most.saturating_sub(out.len()) / self.text_bytes + 1)?;
             let (before, mut written) = (out.len(), 0);
             for text in &next {
                 let fits = text.as_ref().is_none_or(|text| {
@@ -273,10 +289,10 @@ impl MatchingIds {
             }
             self.pass_texts(written);
             if written < next.len() {
-                return true;
+                return Ok(true);
             }
         }
-        false
+        Ok(false)
     }
 
     /// Whether there are numbers in `ready`, after a look for more.
@@ -308,18 +324,18 @@ impl MatchingIds {
     }
 
     /// The whole answer as `packed_head` says. With texts, the JSON has the IDs and none follow.
-    pub fn into_packed(mut self) -> Vec<u64> {
+    pub fn into_packed(mut self) -> io::Result<Vec<u64>> {
         if !self.are_texts() {
             let mut all = self.packed_head();
             all.reserve_exact(self.left as usize + BLOCK);
             while self.left > 0 {
                 self.read_numbers(&mut all);
             }
-            return all;
+            return Ok(all);
         }
         let mut json = Vec::new();
-        while self.write_json(&mut json, usize::MAX) {}
-        pack_json(json)
+        while self.write_json(&mut json, usize::MAX)? {}
+        Ok(pack_json(json))
     }
 }
 
@@ -934,11 +950,11 @@ mod tests {
     }
 
     fn all_pages(eng: &TalonEngine, req: &SearchRequest) -> Vec<u64> {
-        let (hits, mut more) = eng.first_hits(req.clone(), None);
+        let (hits, mut more) = eng.first_hits(req.clone(), None).unwrap();
         let ids = |hits: Vec<SearchHit>| hits.into_iter().map(|h| h.id);
         let mut found: Vec<u64> = ids(hits).collect();
         while let Some(pages) = more {
-            let (hits, after) = eng.next_hits(pages);
+            let (hits, after) = eng.next_hits(pages).unwrap();
             found.extend(ids(hits));
             more = after;
         }
@@ -964,11 +980,11 @@ mod tests {
             for round in 0..3 {
                 for _ in 0..350 {
                     let req = random.request();
-                    let found = eng.search_ids(&req, None);
+                    let found = eng.search_ids(&req, None).unwrap();
                     let (total, words) = (found.total(), found.corrected.clone());
                     let ids = numbers(found);
                     let whole = SearchRequest { limit: usize::MAX, ..req.clone() };
-                    let resp = eng.search_unclamped(&whole);
+                    let resp = eng.search_unclamped(&whole).unwrap();
                     let mut want: Vec<u64> = resp.hits.iter().map(|h| h.id).collect();
                     want.sort_unstable();
                     assert_eq!(ids, want, "{req:?}");
@@ -979,7 +995,7 @@ mod tests {
                     some += usize::from(!ids.is_empty());
                     corrected += usize::from(!resp.corrected.is_empty());
                     let limit = random.below(6_000) as u64;
-                    let limited = eng.search_ids(&req, Some(limit));
+                    let limited = eng.search_ids(&req, Some(limit)).unwrap();
                     assert_eq!(limited.total(), total);
                     assert_eq!(numbers(limited), ids[..ids.len().min(limit as usize)]);
                 }
@@ -1004,20 +1020,25 @@ mod tests {
         for _ in 0..150 {
             let req = random.request();
             let whole = SearchRequest { limit: usize::MAX, ..req.clone() };
-            let want: BTreeSet<String> =
-                eng.search_unclamped(&whole).hits.into_iter().filter_map(|h| h.key).collect();
-            let mut found = eng.search_ids(&req, None);
+            let want: BTreeSet<String> = eng
+                .search_unclamped(&whole)
+                .unwrap()
+                .hits
+                .into_iter()
+                .filter_map(|h| h.key)
+                .collect();
+            let mut found = eng.search_ids(&req, None).unwrap();
             assert_eq!(found.total(), want.len() as u64);
             let mut ids = Vec::new();
             while found.left() > 0 {
-                found.read_texts(&mut ids);
+                found.read_texts(&mut ids).unwrap();
             }
             assert_eq!(ids.len(), want.len());
             assert_eq!(ids.into_iter().collect::<BTreeSet<_>>(), want, "{req:?}");
             let mut few = Vec::new();
-            let mut limited = eng.search_ids(&req, Some(1_100));
+            let mut limited = eng.search_ids(&req, Some(1_100)).unwrap();
             while limited.left() > 0 {
-                limited.read_texts(&mut few);
+                limited.read_texts(&mut few).unwrap();
             }
             assert_eq!(few.len(), want.len().min(1_100));
         }
@@ -1029,13 +1050,13 @@ mod tests {
     fn json_and_the_packed_form_have_the_whole_answer() {
         let (dir, eng) = engine("forms", IndexSchema::default());
         for (q, limit) in [("leave", None), ("*", None), ("*", Some(0)), ("nothing", None)] {
-            let find = || eng.search_ids(&crate::parser::parse_query(q, 20), limit);
+            let find = || eng.search_ids(&crate::parser::parse_query(q, 20), limit).unwrap();
             let (total, want) = (find().total(), numbers(find()));
             let (mut found, mut json) = (find(), Vec::new());
-            while found.write_json(&mut json, 64 * 1024) {}
+            while found.write_json(&mut json, 64 * 1024).unwrap() {}
             let read: serde_json::Value = serde_json::from_slice(&json).unwrap();
             assert_eq!(read, serde_json::json!({ "total_hits": total, "ids": want }));
-            let packed = find().into_packed();
+            let packed = find().into_packed().unwrap();
             let (head, ids) = packed[1..].split_at(packed[0] as usize / 8);
             assert_eq!(ids, want);
             let head: Vec<u8> = head.iter().flat_map(|w| w.to_le_bytes()).collect();
@@ -1079,7 +1100,7 @@ mod tests {
                         filter: filter.clone(),
                         ..crate::parser::parse_query(q, 20)
                     };
-                    let count = numbers(eng.search_ids(&req, None)).len();
+                    let count = numbers(eng.search_ids(&req, None).unwrap()).len();
                     assert!([0, 2_000, 3_000].contains(&count), "{q}: {count}");
                     assert!(n % 4 < 2 || count > 0, "{q}: {count}");
                     seen.insert(count);
@@ -1100,14 +1121,14 @@ mod tests {
         let (dir, eng) = engine("not_copied", schema);
         let shares = || Arc::strong_count(&eng.snap.load().l0);
         let (before, req) = (shares(), crate::parser::parse_query("*", 20));
-        let mut found = eng.search_ids(&req, None);
+        let mut found = eng.search_ids(&req, None).unwrap();
         assert_eq!(shares(), before + 1, "it reads them from the index");
-        let counted = eng.search_ids(&req, Some(0));
+        let counted = eng.search_ids(&req, Some(0)).unwrap();
         assert_eq!((counted.total(), shares()), (found.total(), before + 1), "counting needs none");
         // They come first, so that the memory is not kept for the others.
         let (memory, mut ids) = (eng.l0_len(), Vec::new());
         while ids.len() < memory {
-            found.read_texts(&mut ids);
+            found.read_texts(&mut ids).unwrap();
         }
         assert_eq!((ids.len(), shares()), (memory, before));
         assert!(found.left() > 0);

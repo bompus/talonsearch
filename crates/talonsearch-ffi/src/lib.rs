@@ -18,7 +18,7 @@ use talonsearch_core::schema::IndexSchema;
 use talonsearch_core::segment::SegmentMeta;
 use talonsearch_core::{
     default_threads, pack_json, read_json, DocMapper, DocPatch, DocRef, IdsRequest, IndexSizes,
-    Mapped, SyncReport, TalonEngine,
+    Mapped, MatchingIds, SyncReport, TalonEngine,
 };
 
 #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
@@ -231,6 +231,11 @@ fn mapped<T>(engine: &TalonEngine, inner: T) -> Mapped<T> {
     Mapped { mapper: Arc::clone(engine.mapper()), inner }
 }
 
+/// The answer with what was read, or the error of a stored document that cannot be read.
+fn found<T>(read: std::io::Result<T>, answer: impl FnOnce(T) -> FfiResponse) -> FfiResponse {
+    read.map_or_else(|e| FfiResponse::err_code("index_damaged", e), answer)
+}
+
 fn ok_sync(report: SyncReport) -> FfiResponse {
     FfiResponse { sync: Some(report), ..FfiResponse::empty_ok() }
 }
@@ -304,7 +309,7 @@ pub fn execute_ffi_command(engine: &TalonEngine, cmd: FfiCommand) -> FfiResponse
             if let Err(msg) = request.check_size() {
                 return FfiResponse::err_code("invalid_request", msg);
             }
-            FfiResponse::ok_search(mapped(engine, engine.search(&request)))
+            found(engine.search(&request), |r| FfiResponse::ok_search(mapped(engine, r)))
         }
         FfiCommand::SearchParsed(req) => {
             if let Some(ref fw) = req.field_weights {
@@ -316,12 +321,12 @@ pub fn execute_ffi_command(engine: &TalonEngine, cmd: FfiCommand) -> FfiResponse
                 Ok(request) => request,
                 Err(msg) => return FfiResponse::err_code("invalid_request", msg),
             };
-            FfiResponse::ok_search(mapped(engine, engine.search(&request)))
+            found(engine.search(&request), |r| FfiResponse::ok_search(mapped(engine, r)))
         }
-        FfiCommand::Complete(req) => FfiResponse {
-            completions: Some(engine.complete(&req).completions),
+        FfiCommand::Complete(req) => found(engine.complete(&req), |found| FfiResponse {
+            completions: Some(found.completions),
             ..FfiResponse::empty_ok()
-        },
+        }),
         FfiCommand::Upsert { doc, docs } => {
             let Some(docs) = docs.or_else(|| doc.map(|d| vec![d])) else {
                 return FfiResponse::err("command `upsert` needs `doc` or `docs`");
@@ -367,9 +372,12 @@ pub fn execute_ffi_command(engine: &TalonEngine, cmd: FfiCommand) -> FfiResponse
             }
         }
         FfiCommand::GetDoc { id } => {
-            FfiResponse::ok_doc(engine.get_refs(&[id]).remove(0).map(|d| mapped(engine, d)))
+            let doc = engine.get_refs(&[id]).map(|mut docs| docs.remove(0));
+            found(doc, |doc| FfiResponse::ok_doc(doc.map(|d| mapped(engine, d))))
         }
-        FfiCommand::GetDocs { ids } => FfiResponse::ok_docs(mapped(engine, engine.get_refs(&ids))),
+        FfiCommand::GetDocs { ids } => {
+            found(engine.get_refs(&ids), |docs| FfiResponse::ok_docs(mapped(engine, docs)))
+        }
         FfiCommand::Persist {} => match engine.sync_wal() {
             Ok(()) => FfiResponse::empty_ok(),
             Err(e) => FfiResponse::err(e),
@@ -422,13 +430,16 @@ pub(crate) fn exec_json_str(engine: &TalonEngine, raw: &str) -> String {
 pub(crate) fn search_ids_packed(engine: &TalonEngine, raw: &str) -> Vec<u64> {
     let mapper = engine.mapper();
     let request = IdsRequest::from_json(raw.as_bytes(), mapper);
-    match request.and_then(|r| r.into_search(mapper)) {
-        Ok((request, limit)) => engine.search_ids(&request, limit).into_packed(),
-        Err(e) => {
-            let error = FfiResponse::err_code("invalid_request", e);
-            pack_json(serde_json::to_vec(&error).unwrap_or_default())
+    let error = match request.and_then(|r| r.into_search(mapper)) {
+        Ok((request, limit)) => {
+            match engine.search_ids(&request, limit).and_then(MatchingIds::into_packed) {
+                Ok(ids) => return ids,
+                Err(e) => FfiResponse::err_code("index_damaged", e),
+            }
         }
-    }
+        Err(e) => FfiResponse::err_code("invalid_request", e),
+    };
+    pack_json(serde_json::to_vec(&error).unwrap_or_default())
 }
 
 pub(crate) fn parse_schema_str(raw: Option<&str>) -> Result<IndexSchema, String> {
@@ -487,7 +498,7 @@ pub(crate) fn run_search_fast(
     };
 
     req.check_size()?;
-    let resp = engine.search(&req);
+    let resp = engine.search(&req).map_err(|e| e.to_string())?;
     *out_total = resp.total_hits;
     let n = resp.hits.len().min(lim);
     for (i, hit) in resp.hits.iter().take(n).enumerate() {

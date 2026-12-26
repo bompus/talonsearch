@@ -49,9 +49,10 @@ fn everywhere(
 
 fn found(engine: &TalonEngine, query: &str) -> Vec<u64> {
     let mut ids: Vec<u64> =
-        engine.search(&parse_query(query, 100)).hits.iter().map(|h| h.id).collect();
+        engine.search(&parse_query(query, 100)).unwrap().hits.iter().map(|h| h.id).collect();
     ids.sort_unstable();
-    let (mut all, mut matching) = (Vec::new(), engine.search_ids(&parse_query(query, 1), None));
+    let (mut all, mut matching) =
+        (Vec::new(), engine.search_ids(&parse_query(query, 1), None).unwrap());
     while matching.left() > 0 {
         matching.read_numbers(&mut all);
     }
@@ -67,11 +68,11 @@ fn a_correction_names_the_word_as_typed_and_as_documents_write_it() {
             let query = format!("creme x{typed}");
             let asked = SearchRequest { correct_typos: true, ..parse_query(&query, 10) };
             // The first letter has to be right.
-            assert_eq!(engine.search(&asked).corrected, [], "{query}");
+            assert_eq!(engine.search(&asked).unwrap().corrected, [], "{query}");
 
             let query = format!("creme {typed}x");
             let asked = SearchRequest { correct_typos: true, ..parse_query(&query, 10) };
-            let answer = engine.search(&asked);
+            let answer = engine.search(&asked).unwrap();
             let [c] = answer.corrected.as_slice() else { panic!("{query}: {answer:?}") };
             assert_eq!(
                 (c.word.clone(), c.taken_for.as_str()),
@@ -80,17 +81,20 @@ fn a_correction_names_the_word_as_typed_and_as_documents_write_it() {
             assert_eq!(answer.hits.len(), 3);
 
             let asked = SearchRequest { suggest_spelling: true, ..parse_query(&query, 10) };
-            assert_eq!(engine.search(&asked).did_you_mean.as_deref(), Some("creme brûlée"));
+            assert_eq!(
+                engine.search(&asked).unwrap().did_you_mean.as_deref(),
+                Some("creme brûlée")
+            );
         }
         let nothing = SearchRequest { explain: true, ..parse_query("fiancée", 10) };
-        let why = engine.search(&nothing).no_hits.unwrap().reason;
+        let why = engine.search(&nothing).unwrap().no_hits.unwrap().reason;
         assert!(why.contains("`fiancée`"), "{why}");
     });
 }
 
 fn complete(engine: &TalonEngine, typed: &str) -> Vec<String> {
     let (q, filter) = (typed.to_owned(), FilterSpec::default());
-    engine.complete(&CompleteRequest { q, filter, limit: 5 }).completions
+    engine.complete(&CompleteRequest { q, filter, limit: 5 }).unwrap().completions
 }
 
 #[test]
@@ -196,7 +200,7 @@ fn both_ways_to_write_an_accent_are_one_word_in_what_is_shown() {
     let titles = ["fiancee fiancée fiance\u{301}e soup"];
     everywhere("spelled", json!({}), &titles, |engine| {
         let asked = SearchRequest { correct_typos: true, ..parse_query("fianceex soup", 10) };
-        assert_eq!(engine.search(&asked).corrected[0].taken_for, "fiancée");
+        assert_eq!(engine.search(&asked).unwrap().corrected[0].taken_for, "fiancée");
     });
 }
 
@@ -205,7 +209,7 @@ fn a_word_typed_with_and_without_its_accents_is_counted_once_when_nothing_is_fou
     everywhere("counted", json!({}), &["soup"], |engine| {
         let query = "fiancé fiance fiance\u{301} Fiancé the\u{301}";
         let asked = SearchRequest { explain: true, ..parse_query(query, 10) };
-        let why = engine.search(&asked).no_hits.unwrap();
+        let why = engine.search(&asked).unwrap().no_hits.unwrap();
         let words: Vec<&str> = why.words.iter().map(|w| w.word.as_str()).collect();
         assert_eq!(words, ["fiancé", "the\u{301}"]);
     });

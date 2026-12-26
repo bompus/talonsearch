@@ -5,7 +5,7 @@
 
 use crate::{
     method_not_allowed, parse_complete_body, parse_http_search_body, refuse, spelling_hint,
-    write_json_err, write_search_response_json, HttpReply, IndexRegistry,
+    write_failed, write_found, write_json_err, HttpReply, IndexRegistry, INDEX_DAMAGED,
 };
 use serde::de::{Error, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer};
@@ -168,20 +168,26 @@ pub(crate) fn dispatch(
     let answered = SeveralIndexes::new(found).and_then(|indexes| {
         if path == "/complete" {
             let asked = parse_complete_body(&rest, indexes.mapper())?;
-            let _ = serde_json::to_writer(&mut *out, &indexes.complete(&asked));
-            return Ok(());
+            return Ok(match indexes.complete(&asked) {
+                Ok(found) => {
+                    let _ = serde_json::to_writer(&mut *out, &found);
+                    ("200 OK", None)
+                }
+                Err(e) => write_failed(out, INDEX_DAMAGED, &e),
+            });
         }
         let req = parse_http_search_body(&rest, indexes.mapper())?;
         let started = Instant::now();
-        let resp = indexes.search(&req);
+        let found = indexes.search(&req);
         let took = started.elapsed();
-        reg.several.add(&req.query, took);
-        reg.slow.add(&names.join(","), &req, took, resp.total_hits);
-        write_search_response_json(out, resp, indexes.mapper());
-        Ok(())
+        if let Ok(found) = &found {
+            reg.several.add(&req.query, took);
+            reg.slow.add(&names.join(","), &req, took, found.total_hits);
+        }
+        Ok(write_found(out, found, indexes.mapper()))
     });
     match answered {
-        Ok(()) => ("200 OK", None),
+        Ok(reply) => reply,
         Err(msg) => {
             write_json_err(out, "invalid_query", &msg);
             refuse(reg)

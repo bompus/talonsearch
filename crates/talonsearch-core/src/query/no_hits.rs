@@ -159,7 +159,8 @@ mod tests {
             let mut asked = json!({ "q": q, "filter": filter, "explain": explain });
             engine.mapper().rewrite_search(&mut asked).unwrap();
             let asked: ParsedSearchRequest = serde_json::from_value(asked).unwrap();
-            let inner = engine.search(&asked.into_search_request(engine.mapper()).unwrap());
+            let inner =
+                engine.search(&asked.into_search_request(engine.mapper()).unwrap()).unwrap();
             let mapper = std::sync::Arc::clone(engine.mapper());
             serde_json::to_value(Mapped { mapper, inner }).unwrap()["no_hits"].take()
         };
@@ -227,7 +228,7 @@ mod tests {
                 explain: true,
                 ..parse_query("@title mug", 5)
             };
-            let why = engine.search(&weightless).no_hits.unwrap();
+            let why = engine.search(&weightless).unwrap().no_hits.unwrap();
             assert_eq!(why.reason, "every field to search in has weight 0");
             let none = ask("mug", json!({ "account": 9 }), true);
             assert_eq!(none["reason"], "the filter allows no document");
