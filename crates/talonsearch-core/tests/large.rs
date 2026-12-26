@@ -53,6 +53,22 @@ fn check(engine: &TalonEngine, docs: &[DocInput], when: &str) {
     }
 }
 
+/// The spellings are unpacked in parts of a thousand and more. These four are in one of over 64 MiB.
+#[test]
+fn a_part_of_the_words_can_be_large() {
+    let dir = folder("words");
+    let engine = TalonEngine::create_empty(&dir.join("index"), IndexSchema::default()).unwrap();
+    let word =
+        |id: u64| format!("{}{id}", char::from(b'a' + id as u8).to_string().repeat(17 * MIB));
+    let doc = |id| DocInput { id, title: "mug".into(), body: word(id), ..DocInput::default() };
+    engine.upsert((1..=4).map(doc).collect()).unwrap();
+    let found = || ["mu*", "*ug*"].map(|query| search(&engine, query, false).len());
+    assert_eq!(found(), [4, 4], "in memory");
+    engine.flush_l0(1).unwrap();
+    assert_eq!(found(), [4, 4], "flushed");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// A word can be in a text more often than 16 bits can count.
 #[test]
 fn a_phrase_after_70_000_times_the_same_word_is_found() {

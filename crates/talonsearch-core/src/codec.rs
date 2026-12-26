@@ -59,7 +59,7 @@ const TF_FLAG_TF_PFOR: u8 = 0x80;
 const MAX_PFOR_EXC: usize = 32;
 
 /// Bytes that one packed byte stands for at most: four of them can be a block of 128 KiB.
-const MOST_PER_PACKED_BYTE: usize = 32 * 1024;
+pub(crate) const MOST_PER_PACKED_BYTE: usize = 32 * 1024;
 
 /// Unpacks a block of `docstore.bin` into `out`. Room is made for the size that the block records, unless
 /// so few packed bytes cannot have it. Of that room, only what is written takes memory.

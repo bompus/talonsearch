@@ -6,6 +6,7 @@
 //! blocks that can match: `BlockKeys` says how the words of each block begin and how long they are,
 //! and `Grams` which blocks have three given letters.
 
+use crate::codec::MOST_PER_PACKED_BYTE;
 use crate::codec::{read_varint, write_varint};
 use crate::dict::{pack_checked, pack_prefix_u64, CheckedPacker, FrontCodedStrings, FC_BLOCK};
 use memmap2::Mmap;
@@ -182,8 +183,9 @@ impl InfixDict {
         let packed = self.section(2).get(start..end(at) as usize);
         let packed = packed.ok_or_else(|| damaged("a part is missing"))?;
         let size = zstd::zstd_safe::get_frame_content_size(packed).ok().flatten();
-        let size =
-            size.filter(|&size| size < 1 << 26).ok_or_else(|| damaged("a part has no size"))?;
+        let most = packed.len() as u64 * MOST_PER_PACKED_BYTE as u64;
+        let size = size.filter(|&size| size <= most);
+        let size = size.ok_or_else(|| damaged("a part has no size that it can have"))?;
         let raw = unpacker.decompress(packed, size as usize)?;
         let count = (self.count - at * PART_BLOCKS * FC_BLOCK).min(PART_BLOCKS * FC_BLOCK);
         let mut cur = 0;
