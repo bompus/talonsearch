@@ -21,9 +21,14 @@ use std::fs::{self, File};
 use std::hash::{BuildHasher, Hash, Hasher};
 use std::io::{self, BufWriter, Seek, SeekFrom, Write};
 use std::ops::Range;
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, OnceLock};
+
+mod merge_lists;
+
+use merge_lists::{MergeRoom, SegmentLists};
 
 pub const DOC_STORE_BLOCK_SIZE: usize = 8;
 
@@ -524,38 +529,38 @@ impl<V> ArenaStrMap<V> {
         idx
     }
 
+    fn word(&self, at: usize) -> &str {
+        let (start, end, _) = self.entries[at];
+        std::str::from_utf8(&self.bytes[start as usize..end as usize]).unwrap_or_default()
+    }
+
     fn into_flat(self) -> (Vec<u8>, Vec<(u32, u32, V)>) {
         (self.bytes, self.entries)
     }
 }
 
-struct ChunkOutput {
+/// The stored documents of a chunk, and what filters need of them.
+struct ChunkDocs {
     doc_ids: Vec<u64>,
-    dl_title: Vec<u16>,
-    dl_code: Vec<u16>,
-    dl_body: Vec<u16>,
     docstore_bytes: Vec<u8>,
     docstore_blocks: Vec<(u64, u32)>,
-    term_bytes: Vec<u8>,
-    term_spans: Vec<(u32, u32, ())>,
-    /// The lists of the terms, one after another, and where each ends.
-    postings: Vec<u8>,
-    postings_ends: Vec<u32>,
-    surf_bytes: Vec<u8>,
-    surf_entries: Vec<(u32, u32, (u32, bool))>,
     tenants: FxHashMap<u32, Vec<u32>>,
     statuses: FxHashMap<String, Vec<u32>>,
     categories: FxHashMap<String, Vec<u32>>,
     years: FxHashMap<u32, Vec<u32>>,
 }
 
-impl ChunkOutput {
-    /// The postings of a term.
-    fn list(&self, lid: usize) -> &[u8] {
-        let start = if lid == 0 { 0 } else { self.postings_ends[lid - 1] };
-        &self.postings[start as usize..self.postings_ends[lid] as usize]
-    }
+/// The words of a chunk of documents, or of a segment that is merged.
+#[derive(Default)]
+struct WordTable {
+    term_bytes: Vec<u8>,
+    term_spans: Vec<(u32, u32, ())>,
+    surf_bytes: Vec<u8>,
+    /// Of each spelling: where it is, its term, and whether it is in a title or code.
+    surf_entries: Vec<(u32, u32, (u32, bool))>,
+}
 
+impl WordTable {
     fn term_bytes(&self, lid: usize) -> &[u8] {
         let (st, en, ()) = self.term_spans[lid];
         &self.term_bytes[st as usize..en as usize]
@@ -565,6 +570,62 @@ impl ChunkOutput {
         let (st, en, _) = self.surf_entries[at];
         &self.surf_bytes[st as usize..en as usize]
     }
+}
+
+/// How often a word is in each field of a document.
+struct Counts {
+    title: u16,
+    code: u16,
+    body: u16,
+}
+
+/// The packed postings of the words of a chunk, one after another, and where each ends.
+struct ChunkLists {
+    first_doc: u32,
+    postings: Vec<u8>,
+    ends: Vec<u32>,
+}
+
+/// Where the postings of a new segment come from.
+enum Lists<'a> {
+    Chunks(Vec<ChunkLists>),
+    Segments(SegmentLists<'a>),
+}
+
+impl Lists<'_> {
+    /// Calls `each` for the documents of a word in the order of the new segment, with its positions.
+    /// `of_term` says where the word is in the tables. `room` is kept from one word to the next.
+    fn read(
+        &self,
+        of_term: &[WordRef],
+        room: &mut MergeRoom,
+        mut each: impl FnMut(u32, Counts, &[u32]),
+    ) {
+        let chunks = match self {
+            Self::Chunks(chunks) => chunks,
+            Self::Segments(lists) => return lists.read(of_term, room, each),
+        };
+        for w in of_term {
+            let chunk = &chunks[usize::from(w.chunk)];
+            let lid = w.at as usize;
+            let start = if lid == 0 { 0 } else { chunk.ends[lid - 1] };
+            let list = &chunk.postings[start as usize..chunk.ends[lid] as usize];
+            PackedPostings::unpack(list, &mut room.positions, |p, positions| {
+                let counts = Counts { title: p.tf_title, code: p.tf_code, body: p.tf_body() };
+                each(chunk.first_doc + p.local_doc, counts, positions);
+            });
+        }
+    }
+}
+
+/// What a thread makes of its part of the documents.
+struct ChunkOutput {
+    docs: ChunkDocs,
+    words: WordTable,
+    postings: Vec<u8>,
+    postings_ends: Vec<u32>,
+    /// How many words the title, the code and the body of each document have.
+    lens: Vec<[u16; 3]>,
 }
 
 /// The text of a word, whose bytes come from a `str`.
@@ -586,21 +647,21 @@ struct WordRef {
 
 /// The words of all chunks, split by their hash, so that threads can take a part each.
 struct WordShards<'a, F> {
-    chunks: &'a [ChunkOutput],
+    tables: &'a [WordTable],
     /// The word at a place of a chunk.
     word: F,
     /// Of each chunk, its words by shard, and where each shard ends.
     split: Vec<(Vec<WordRef>, Vec<u32>)>,
 }
 
-impl<'a, F: Fn(&'a ChunkOutput, usize) -> &'a [u8] + Sync> WordShards<'a, F> {
+impl<'a, F: Fn(&'a WordTable, usize) -> &'a [u8] + Sync> WordShards<'a, F> {
     fn new(
-        chunks: &'a [ChunkOutput],
+        tables: &'a [WordTable],
         num_shards: usize,
-        count: impl Fn(&ChunkOutput) -> usize + Sync,
+        count: impl Fn(&WordTable) -> usize + Sync,
         word: F,
     ) -> Self {
-        let split = |(chunk, ch): (usize, &'a ChunkOutput)| {
+        let split = |(chunk, ch): (usize, &'a WordTable)| {
             let shard_of = |at| {
                 // The hash of a `str` of these bytes.
                 let mut hasher = FxBuildHasher.build_hasher();
@@ -634,12 +695,12 @@ impl<'a, F: Fn(&'a ChunkOutput, usize) -> &'a [u8] + Sync> WordShards<'a, F> {
             }
             (words, next)
         };
-        let split = chunks.par_iter().enumerate().map(split).collect();
-        Self { chunks, word, split }
+        let split = tables.par_iter().enumerate().map(split).collect();
+        Self { tables, word, split }
     }
 
     fn word(&self, w: WordRef) -> &'a [u8] {
-        (self.word)(&self.chunks[usize::from(w.chunk)], w.at as usize)
+        (self.word)(&self.tables[usize::from(w.chunk)], w.at as usize)
     }
 
     /// In the order of their bytes.
@@ -1074,9 +1135,9 @@ fn build_segment_from_jsonl_range(
 }
 
 fn merge_filter_map<K: Eq + Hash + Clone>(
-    chunks: &[ChunkOutput],
+    chunks: &[ChunkDocs],
     offsets: &[u32],
-    pick: impl Fn(&ChunkOutput) -> &FxHashMap<K, Vec<u32>>,
+    pick: impl Fn(&ChunkDocs) -> &FxHashMap<K, Vec<u32>>,
     dst: &mut FxHashMap<K, RoaringBitmap>,
 ) {
     for (ci, ch) in chunks.iter().enumerate() {
@@ -1087,6 +1148,7 @@ fn merge_filter_map<K: Eq + Hash + Clone>(
     }
 }
 
+/// Puts the segment together from what the threads made of their documents.
 fn finalize_chunks_to_segment(
     raw_bytes: u64,
     pool: &rayon::ThreadPool,
@@ -1095,21 +1157,43 @@ fn finalize_chunks_to_segment(
     index_dir: &Path,
     schema: &IndexSchema,
 ) -> io::Result<SegmentMeta> {
+    let (mut docs, mut tables, mut lists) = (Vec::new(), Vec::new(), Vec::new());
+    let mut lens = Vec::with_capacity(chunks.iter().map(|c| c.lens.len()).sum());
+    for chunk in chunks {
+        let (postings, ends) = (chunk.postings, chunk.postings_ends);
+        lists.push(ChunkLists { first_doc: lens.len() as u32, postings, ends });
+        lens.extend_from_slice(&chunk.lens);
+        docs.push(chunk.docs);
+        tables.push(chunk.words);
+    }
+    let lists = Lists::Chunks(lists);
+    write_segment(raw_bytes, pool, threads, docs, &lens, tables, lists, index_dir, schema)
+}
+
+/// Writes a segment. `lens` has the word counts of the fields of each document, `tables` the words,
+/// and `lists` their postings.
+#[expect(clippy::too_many_arguments, reason = "the parts of a segment")]
+fn write_segment(
+    raw_bytes: u64,
+    pool: &rayon::ThreadPool,
+    threads: usize,
+    chunks: Vec<ChunkDocs>,
+    lens: &[[u16; 3]],
+    tables: Vec<WordTable>,
+    lists: Lists<'_>,
+    index_dir: &Path,
+    schema: &IndexSchema,
+) -> io::Result<SegmentMeta> {
     let mut docids_builder = DocIdWriter::new();
     let mut global_docs = 0u32;
-    let mut sum_t = 0u64;
-    let mut sum_c = 0u64;
-    let mut sum_b = 0u64;
-
     let mut chunk_offsets = Vec::with_capacity(chunks.len());
     for ch in &chunks {
         chunk_offsets.push(global_docs);
         global_docs += ch.doc_ids.len() as u32;
-        sum_t += ch.dl_title.iter().map(|&v| u64::from(v)).sum::<u64>();
-        sum_c += ch.dl_code.iter().map(|&v| u64::from(v)).sum::<u64>();
-        sum_b += ch.dl_body.iter().map(|&v| u64::from(v)).sum::<u64>();
         docids_builder.push_slice(&ch.doc_ids);
     }
+    let sum = |field: usize| lens.iter().map(|len| u64::from(len[field])).sum::<u64>();
+    let (sum_t, sum_c, sum_b) = (sum(0), sum(1), sum(2));
 
     let avgdl_title = (sum_t as f32) / (global_docs.max(1) as f32);
     let avgdl_code = (sum_c as f32) / (global_docs.max(1) as f32);
@@ -1127,6 +1211,8 @@ fn finalize_chunks_to_segment(
 
     pool.scope(|s| {
         let chunks_ref = &chunks;
+        let tables_ref = &tables;
+        let lists_ref = &lists;
         let offsets_ref = &chunk_offsets;
         let io_slot = &mut io_res;
         let terms_slot = &mut terms_res;
@@ -1184,10 +1270,10 @@ fn finalize_chunks_to_segment(
         // Track B: Fully parallel surface partition + dedup + sort (borrows `&str` until deduped!)
         s.spawn(move |_| {
             let shards = WordShards::new(
-                chunks_ref,
+                tables_ref,
                 num_s,
-                |ch| ch.surf_entries.len(),
-                ChunkOutput::surf_bytes,
+                |table| table.surf_entries.len(),
+                WordTable::surf_bytes,
             );
             let deduped: Vec<Vec<(String, Option<String>, bool)>> = (0..num_s)
                 .into_par_iter()
@@ -1195,10 +1281,10 @@ fn finalize_chunks_to_segment(
                     let mut out = Vec::new();
                     for same in shards.sorted(shard_i).chunk_by(|a, b| shards.cmp(*a, *b).is_eq()) {
                         let entry = |w: &WordRef| {
-                            chunks_ref[usize::from(w.chunk)].surf_entries[w.at as usize].2
+                            tables_ref[usize::from(w.chunk)].surf_entries[w.at as usize].2
                         };
                         let surf = text(shards.word(same[0]));
-                        let stem = chunks_ref[usize::from(same[0].chunk)]
+                        let stem = tables_ref[usize::from(same[0].chunk)]
                             .term_bytes(entry(&same[0]).0 as usize);
                         let stem = (stem != surf.as_bytes()).then(|| text(stem));
                         out.push((surf, stem, same.iter().any(|w| entry(w).1)));
@@ -1220,8 +1306,9 @@ fn finalize_chunks_to_segment(
         s.spawn(move |_| {
             *terms_slot = encode_final_sharded(
                 threads,
-                chunks_ref,
-                offsets_ref,
+                tables_ref,
+                lists_ref,
+                lens,
                 schema,
                 avgdl_title,
                 avgdl_code,
@@ -1236,7 +1323,11 @@ fn finalize_chunks_to_segment(
 
     // Overlap parallel deallocation of `chunks` with `build_dicts` + `serialize_zstd` (~20 ms saved).
     let ((), (dict_zst, infix_zst, (unique_stems, unique_surfaces))) = pool.join(
-        || chunks.into_par_iter().for_each(drop),
+        || {
+            drop(lists);
+            chunks.into_par_iter().for_each(drop);
+            tables.into_par_iter().for_each(drop);
+        },
         || {
             let (term_dict, infix_dict) =
                 build_dicts(&all_terms, &all_title_terms, &sorted_surfaces);
@@ -1336,23 +1427,18 @@ pub fn build_segment_from_docs_with_older_dict<D: Borrow<DocInput> + Sync>(
     Ok(meta)
 }
 
-/// Builds a segment from `total` documents. `read` gives those at some places of the final order,
-/// so that they need not be in memory all at once.
-#[expect(clippy::too_many_arguments, reason = "what to build, where and with what")]
-fn build_ordered<'a, I>(
+/// Writes `docstore.dict`, learned from some of the documents or taken from an older segment, and
+/// gives its bytes.
+fn learn_dict<'a, I>(
     total: usize,
-    raw_bytes: u64,
-    read: impl Fn(Range<usize>) -> I + Sync,
+    read: impl Fn(Range<usize>) -> I,
     index_dir: &Path,
-    schema: &IndexSchema,
-    pool: &rayon::ThreadPool,
-    threads: usize,
+    block_size: usize,
     older_dict: Option<OlderDict<'_>>,
-) -> io::Result<SegmentMeta>
+) -> io::Result<Vec<u8>>
 where
     I: Iterator<Item = io::Result<DocInputBorrowed<'a>>>,
 {
-    let block_size = schema.normalized_docstore_block_size();
     let dict_dst = index_dir.join("docstore.dict");
     // Unlink any crash-leftover hard-linked dictionary before writing so an older segment's inode
     // can never be overwritten in place.
@@ -1372,6 +1458,27 @@ where
         }
         _ => fs::write(&dict_dst, &zstd_dict)?,
     }
+    Ok(zstd_dict)
+}
+
+/// Builds a segment from `total` documents. `read` gives those at some places of the final order,
+/// so that they need not be in memory all at once.
+#[expect(clippy::too_many_arguments, reason = "what to build, where and with what")]
+fn build_ordered<'a, I>(
+    total: usize,
+    raw_bytes: u64,
+    read: impl Fn(Range<usize>) -> I + Sync,
+    index_dir: &Path,
+    schema: &IndexSchema,
+    pool: &rayon::ThreadPool,
+    threads: usize,
+    older_dict: Option<OlderDict<'_>>,
+) -> io::Result<SegmentMeta>
+where
+    I: Iterator<Item = io::Result<DocInputBorrowed<'a>>>,
+{
+    let block_size = schema.normalized_docstore_block_size();
+    let zstd_dict = learn_dict(total, &read, index_dir, block_size, older_dict)?;
     let docstore_cdict = (!zstd_dict.is_empty()).then(|| PackDict::new(&zstd_dict));
 
     let ranges = partition_count(total, threads, block_size);
@@ -1496,7 +1603,8 @@ fn read_for_merge<'a>(
 }
 
 /// Streaming wave-bounded compaction: reads the order of the documents from docstore blocks in
-/// parallel batches, and each document again when it is written. Writes each
+/// parallel batches, and each document again when it is written. A merge into one segment takes the
+/// words from the lists of the old ones, one into several splits the texts again. Writes each
 /// compacted segment once a wave reaches `COMPACT_WAVE_MAX_DOCS` (~400K docs) or `WAVE_TARGET_BYTES`
 /// (256 MiB raw). Keeps peak compaction RAM bounded at O(1 wave) even at 10M+ docs, while
 /// compacting <= 400K-doc indexes into a single optimal segment. Returns the new segments' names,
@@ -1544,7 +1652,8 @@ pub fn compact_segments_into_waves(
 
     let flush_wave = |wave: &mut Vec<MergeKey>,
                       wave_bytes: &mut usize,
-                      emitted: &mut Vec<String>|
+                      emitted: &mut Vec<String>,
+                      is_last: bool|
      -> io::Result<()> {
         if wave.is_empty() {
             return Ok(());
@@ -1565,6 +1674,22 @@ pub fn compact_segments_into_waves(
         pool.install(|| {
             keys.par_sort_unstable_by_key(|k| (k.tenant_id, k.status_key, k.year_rev, k.ext_id));
         });
+        // A merge into several segments would read all lists for each of them.
+        if is_last && emitted.len() == 1 {
+            let merge = || {
+                merge_lists::build(
+                    segments, tombstones, &keys, &seg_dir, schema, &pool, threads, older_dict,
+                )
+            };
+            match catch_unwind(AssertUnwindSafe(merge)) {
+                Ok(built) => {
+                    if built?.is_some() {
+                        return Ok(());
+                    }
+                }
+                Err(_) => merge_lists::report("a list is damaged"),
+            }
+        }
         build_ordered(
             keys.len(),
             keys.iter().map(|k| u64::from(k.raw_bytes)).sum(),
@@ -1599,13 +1724,13 @@ pub fn compact_segments_into_waves(
                     wave_bytes += key.raw_bytes as usize;
                     wave.push(key);
                     if wave.len() >= COMPACT_WAVE_MAX_DOCS || wave_bytes >= WAVE_TARGET_BYTES {
-                        flush_wave(&mut wave, &mut wave_bytes, &mut emitted)?;
+                        flush_wave(&mut wave, &mut wave_bytes, &mut emitted, false)?;
                     }
                 }
                 b = end_b;
             }
         }
-        flush_wave(&mut wave, &mut wave_bytes, &mut emitted)?;
+        flush_wave(&mut wave, &mut wave_bytes, &mut emitted, true)?;
         Ok(())
     })();
 
@@ -1624,8 +1749,9 @@ pub fn compact_segments_into_waves(
 #[expect(clippy::too_many_arguments, reason = "unified sharded encoder pipeline")]
 fn encode_final_sharded(
     threads: usize,
-    chunks: &[ChunkOutput],
-    offsets: &[u32],
+    tables: &[WordTable],
+    source: &Lists<'_>,
+    lens: &[[u16; 3]],
     schema: &IndexSchema,
     avgdl_title: f32,
     avgdl_code: f32,
@@ -1637,7 +1763,7 @@ fn encode_final_sharded(
     let num_shards = (threads * 4).clamp(64, 128);
 
     let shards =
-        WordShards::new(chunks, num_shards, |ch| ch.term_spans.len(), ChunkOutput::term_bytes);
+        WordShards::new(tables, num_shards, |table| table.term_spans.len(), WordTable::term_bytes);
 
     // Each worker takes the next shard, so they are ready about in the order they are written in, and
     // few wait in memory.
@@ -1647,7 +1773,7 @@ fn encode_final_sharded(
         let mut lists = ListEncoder::default();
         // The same without what is not in a title, for Pass-1 title-first search.
         let mut title_lists = ListEncoder::default();
-        let mut positions = Vec::new();
+        let mut room = MergeRoom::default();
         loop {
             let shard_i = next_shard.fetch_add(1, Ordering::Relaxed);
             if shard_i >= num_shards {
@@ -1665,40 +1791,30 @@ fn encode_final_sharded(
                 let mut max_tf_t = 0u8;
                 let mut max_tf_c = 0u8;
                 let mut max_tf_b = 0u8;
-                for w in of_term {
-                    let ch = &chunks[usize::from(w.chunk)];
-                    let base = offsets[usize::from(w.chunk)];
-                    PackedPostings::unpack(
-                        ch.list(w.at as usize),
-                        &mut positions,
-                        |p, positions| {
-                            let li = p.local_doc as usize;
-                            let tf_b = p.tf_body();
-                            max_tf_t = max_tf_t.max(p.tf_title.min(255) as u8);
-                            max_tf_c = max_tf_c.max(p.tf_code.min(255) as u8);
-                            max_tf_b = max_tf_b.max(tf_b.min(255) as u8);
-                            let qtf = pack_bm25f_tf(
-                                schema,
-                                u32::from(p.tf_title),
-                                u32::from(p.tf_code),
-                                u32::from(tf_b),
-                                f32::from(ch.dl_title[li]),
-                                f32::from(ch.dl_code[li]),
-                                f32::from(ch.dl_body[li]),
-                                avgdl_title,
-                                avgdl_code,
-                                avgdl_body,
-                            );
-                            let doc = base + p.local_doc;
-                            lists.push(doc, qtf, positions.iter().copied());
-                            if p.tf_title != 0 {
-                                let in_title =
-                                    positions.iter().copied().filter(|p| p.trailing_zeros() >= 2);
-                                title_lists.push(doc, qtf, in_title);
-                            }
-                        },
+                source.read(of_term, &mut room, |doc, tf, positions| {
+                    max_tf_t = max_tf_t.max(tf.title.min(255) as u8);
+                    max_tf_c = max_tf_c.max(tf.code.min(255) as u8);
+                    max_tf_b = max_tf_b.max(tf.body.min(255) as u8);
+                    let [dl_title, dl_code, dl_body] = lens[doc as usize].map(f32::from);
+                    let qtf = pack_bm25f_tf(
+                        schema,
+                        u32::from(tf.title),
+                        u32::from(tf.code),
+                        u32::from(tf.body),
+                        dl_title,
+                        dl_code,
+                        dl_body,
+                        avgdl_title,
+                        avgdl_code,
+                        avgdl_body,
                     );
-                }
+                    lists.push(doc, qtf, positions.iter().copied());
+                    if tf.title != 0 {
+                        let in_title =
+                            positions.iter().copied().filter(|p| p.trailing_zeros() >= 2);
+                        title_lists.push(doc, qtf, in_title);
+                    }
+                });
                 // A search reads a word of one place from its own entry, and never looks here.
                 let mut in_one_place = false;
                 if let Some(meta) = lists.finish().map_err(|len| too_long(term, len))? {
@@ -2096,6 +2212,75 @@ fn process_chunk_sorted_lines(
     process_chunk_docs(keys.len(), keys.iter().map(|k| parse_line(data, k)), schema, docstore_cdict)
 }
 
+/// Packs the documents of a chunk for `docstore.bin`, in order.
+struct DocPacker<'c, 'a> {
+    docs: ChunkDocs,
+    count: usize,
+    block_size: usize,
+    packer: Packer<'c>,
+    batch: Vec<DocInputBorrowed<'a>>,
+    raw: Vec<u8>,
+    scratch: Vec<u8>,
+}
+
+impl<'c, 'a> DocPacker<'c, 'a> {
+    /// For `count` documents.
+    fn new(count: usize, schema: &IndexSchema, dict: Option<&'c PackDict>) -> Self {
+        let block_size = schema.normalized_docstore_block_size();
+        let docs = ChunkDocs {
+            doc_ids: Vec::with_capacity(count),
+            docstore_bytes: Vec::with_capacity(count * 32),
+            docstore_blocks: Vec::with_capacity(count.div_ceil(block_size)),
+            tenants: FxHashMap::default(),
+            statuses: FxHashMap::default(),
+            categories: FxHashMap::default(),
+            years: FxHashMap::default(),
+        };
+        Self {
+            docs,
+            count,
+            block_size,
+            packer: Packer::new(dict),
+            batch: Vec::with_capacity(block_size),
+            raw: Vec::with_capacity(block_size * 512),
+            scratch: Vec::with_capacity(block_size * 512),
+        }
+    }
+
+    fn add(&mut self, doc: DocInputBorrowed<'a>) {
+        let docs = &mut self.docs;
+        let local_doc = docs.doc_ids.len() as u32;
+        docs.doc_ids.push(doc.id);
+        docs.tenants.entry(doc.tenant_id).or_default().push(local_doc);
+        if let Some(v) = docs.statuses.get_mut(doc.status.as_ref()) {
+            v.push(local_doc);
+        } else {
+            docs.statuses.insert(doc.status.as_ref().to_owned(), vec![local_doc]);
+        }
+        if let Some(v) = docs.categories.get_mut(doc.category.as_ref()) {
+            v.push(local_doc);
+        } else {
+            docs.categories.insert(doc.category.as_ref().to_owned(), vec![local_doc]);
+        }
+        docs.years.entry(doc.year).or_default().push(local_doc);
+
+        self.batch.push(doc);
+        // Only the last chunk of a segment can end with a smaller block.
+        if self.batch.len() == self.block_size || docs.doc_ids.len() == self.count {
+            let off = docs.docstore_bytes.len() as u64;
+            encode_doc_block_borrowed_into(
+                &mut self.packer,
+                &self.batch,
+                &mut self.raw,
+                &mut self.scratch,
+                &mut docs.docstore_bytes,
+            );
+            docs.docstore_blocks.push((off, (docs.docstore_bytes.len() as u64 - off) as u32));
+            self.batch.clear();
+        }
+    }
+}
+
 fn process_chunk_docs<'a, I>(
     count: usize,
     docs: I,
@@ -2106,19 +2291,8 @@ where
     I: Iterator<Item = io::Result<DocInputBorrowed<'a>>>,
 {
     let analyzer = Analyzer::new(schema.stemmer);
-    let est_docs = count.max(64);
-    let mut doc_ids = Vec::with_capacity(est_docs);
-    let mut dl_title = Vec::with_capacity(est_docs);
-    let mut dl_code = Vec::with_capacity(est_docs);
-    let mut dl_body = Vec::with_capacity(est_docs);
-
-    let block_size = schema.normalized_docstore_block_size();
-    let mut packer = Packer::new(docstore_cdict);
-    let mut docstore_bytes = Vec::with_capacity(est_docs * 32);
-    let mut docstore_blocks: Vec<(u64, u32)> = Vec::with_capacity(est_docs / block_size + 1);
-    let mut raw_block_buf = Vec::with_capacity(block_size * 512);
-    let mut comp_scratch = Vec::with_capacity(block_size * 512);
-    let mut batch: Vec<DocInputBorrowed<'_>> = Vec::with_capacity(block_size);
+    let mut packer = DocPacker::new(count, schema, docstore_cdict);
+    let mut lens = Vec::with_capacity(count);
 
     let mut term_map: ArenaStrMap<()> = ArenaStrMap::with_capacity(4096);
     let mut postings: Vec<PackedPostings> = Vec::with_capacity(4096);
@@ -2127,32 +2301,13 @@ where
     // per-string heap allocations during build!
     let mut surface_cache: ArenaStrMap<(u32, bool)> = ArenaStrMap::with_capacity(4096);
 
-    let mut tenants: FxHashMap<u32, Vec<u32>> = FxHashMap::default();
-    let mut statuses: FxHashMap<String, Vec<u32>> = FxHashMap::default();
-    let mut categories: FxHashMap<String, Vec<u32>> = FxHashMap::default();
-    let mut years: FxHashMap<u32, Vec<u32>> = FxHashMap::default();
-
     // Packed u64 sort key: `(tid << 32) | ep` for single-register sort comparisons.
     let mut doc_term_entries: Vec<u64> = Vec::with_capacity(128);
 
     for doc_res in docs {
         let doc = doc_res?;
 
-        let local_doc = doc_ids.len() as u32;
-        doc_ids.push(doc.id);
-        tenants.entry(doc.tenant_id).or_default().push(local_doc);
-        if let Some(v) = statuses.get_mut(doc.status.as_ref()) {
-            v.push(local_doc);
-        } else {
-            statuses.insert(doc.status.as_ref().to_owned(), vec![local_doc]);
-        }
-        if let Some(v) = categories.get_mut(doc.category.as_ref()) {
-            v.push(local_doc);
-        } else {
-            categories.insert(doc.category.as_ref().to_owned(), vec![local_doc]);
-        }
-        years.entry(doc.year).or_default().push(local_doc);
-
+        let local_doc = lens.len() as u32;
         doc_term_entries.clear();
         let mut field_lens = [0u16; 3];
 
@@ -2186,29 +2341,14 @@ where
             });
         }
 
-        dl_title.push(field_lens[0]);
-        dl_code.push(field_lens[1]);
-        dl_body.push(field_lens[2]);
+        lens.push(field_lens);
 
         doc_term_entries.sort_unstable();
         for entries in doc_term_entries.chunk_by(|a, b| a >> 32 == b >> 32) {
             postings[(entries[0] >> 32) as usize].push(local_doc, entries);
         }
 
-        batch.push(doc);
-        // Only the last chunk of a segment can end with a smaller block.
-        if batch.len() == block_size || doc_ids.len() == count {
-            let off = docstore_bytes.len() as u64;
-            encode_doc_block_borrowed_into(
-                &mut packer,
-                &batch,
-                &mut raw_block_buf,
-                &mut comp_scratch,
-                &mut docstore_bytes,
-            );
-            docstore_blocks.push((off, (docstore_bytes.len() as u64 - off) as u32));
-            batch.clear();
-        }
+        packer.add(doc);
     }
 
     let mut lists = Vec::with_capacity(postings.iter().map(|list| list.bytes.len()).sum());
@@ -2223,24 +2363,8 @@ where
     let (term_bytes, term_spans) = term_map.into_flat();
     let (surf_bytes, surf_entries) = surface_cache.into_flat();
 
-    Ok(ChunkOutput {
-        doc_ids,
-        dl_title,
-        dl_code,
-        dl_body,
-        docstore_bytes,
-        docstore_blocks,
-        term_bytes,
-        term_spans,
-        postings: lists,
-        postings_ends,
-        surf_bytes,
-        surf_entries,
-        tenants,
-        statuses,
-        categories,
-        years,
-    })
+    let words = WordTable { term_bytes, term_spans, surf_bytes, surf_entries };
+    Ok(ChunkOutput { docs: packer.docs, words, postings: lists, postings_ends, lens })
 }
 
 /// Trains a 32 KiB docstore Zstd dictionary from up to 96 strided blocks of in-memory docs.
@@ -2618,7 +2742,7 @@ fn write_docstore_index(path: &Path, blocks: &[(u64, u32)]) -> io::Result<()> {
     fs::write(path, &out)
 }
 
-trait RoaringKey: Eq + Hash + Sized {
+trait RoaringKey: Ord + Hash + Sized {
     fn write_key(&self, buf: &mut Vec<u8>);
     fn read_key(buf: &[u8], cur: &mut usize) -> io::Result<Self>;
 }
@@ -2660,7 +2784,10 @@ fn write_roaring_map<K: RoaringKey>(
     map: &mut FxHashMap<K, RoaringBitmap>,
 ) -> io::Result<()> {
     buf.extend_from_slice(&(map.len() as u32).to_le_bytes());
-    for (k, bm) in map.iter_mut() {
+    // In a fixed order, not that of the hash table.
+    let mut sorted: Vec<_> = map.iter_mut().collect();
+    sorted.sort_unstable_by(|a, b| a.0.cmp(b.0));
+    for (k, bm) in sorted {
         bm.optimize();
         k.write_key(buf);
         let sz = bm.serialized_size() as u32;
@@ -3217,6 +3344,13 @@ impl MmapSegment {
             .unwrap_or(&NO_WORDS)
     }
 
+    /// The same, without keeping it.
+    fn read_infix(&self) -> io::Result<InfixDict> {
+        let mut file = self.infix_file.lock();
+        file.seek(SeekFrom::Start(0))?;
+        InfixDict::deserialize_zstd_reader(&*file)
+    }
+
     /// O(1) (~1 ns) external ID lookup directly from mmap with zero decompression.
     #[inline]
     pub fn external_id(&self, internal_doc: u32) -> u64 {
@@ -3404,11 +3538,15 @@ impl MmapSegment {
 #[cfg(test)]
 mod tests {
     use super::{
-        build_segment_from_docs, MmapSegment, PackedPostings, DOC_DECODE_CACHE, KEPT_ROOM,
+        build_segment_from_docs, compact_segments_into_waves, merge_lists, read_merge_keys,
+        MmapSegment, PackedPostings, SegmentTombstones, DOC_DECODE_CACHE, KEPT_ROOM,
     };
     use crate::{DocInput, IndexSchema};
-    use std::path::PathBuf;
-    use std::sync::Barrier;
+    use roaring::RoaringBitmap;
+    use std::collections::{BTreeMap, HashMap};
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::{Arc, Barrier};
 
     /// A segment with 30,000 words, in a folder of its own.
     fn segment_with_many_words(name: &str) -> (PathBuf, PathBuf) {
@@ -3451,21 +3589,202 @@ mod tests {
             })
             .collect();
         let build = |threads| {
-            let name = format!("talon_threads_{threads}_{}", std::process::id());
-            let dir = std::env::temp_dir().join(name);
-            let _ = std::fs::remove_dir_all(&dir);
+            let dir = new_dir(&format!("threads_{threads}"));
             build_segment_from_docs(&docs, &dir, &IndexSchema::default(), threads).unwrap();
-            let files = std::fs::read_dir(&dir).unwrap().map(|f| f.unwrap().path());
-            let read = |f: PathBuf| (f.file_name().unwrap().to_owned(), std::fs::read(f).unwrap());
-            let files: std::collections::BTreeMap<_, _> = files.map(read).collect();
+            let files = files_of(&dir);
             std::fs::remove_dir_all(&dir).unwrap();
             files
         };
         let (one, four) = (build(1), build(4));
         assert!(one.len() > 8);
-        assert_eq!(one.keys().collect::<Vec<_>>(), four.keys().collect::<Vec<_>>());
-        for (name, bytes) in &one {
-            assert!(*bytes == four[name], "{} differs", name.display());
+        assert_same_files(&one, &four, "threads");
+    }
+
+    fn new_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("talon_{name}_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
+
+    type Files = BTreeMap<String, Vec<u8>>;
+
+    fn files_of(dir: &Path) -> Files {
+        let read = |file: PathBuf| {
+            let name = file.file_name().unwrap().to_string_lossy().into_owned();
+            (name, std::fs::read(file).unwrap())
+        };
+        std::fs::read_dir(dir).unwrap().map(|file| read(file.unwrap().path())).collect()
+    }
+
+    fn assert_same_files(want: &Files, got: &Files, case: &str) {
+        assert_eq!(want.keys().collect::<Vec<_>>(), got.keys().collect::<Vec<_>>(), "{case}");
+        for (name, bytes) in want {
+            assert!(*bytes == got[name], "{case}: {name} differs");
+        }
+    }
+
+    /// Segments with random documents, where later ones replace or delete some of the earlier ones.
+    struct Sources {
+        dir: PathBuf,
+        segments: Vec<Arc<MmapSegment>>,
+        dead: Vec<SegmentTombstones>,
+        /// The documents that a merge keeps.
+        live: Vec<DocInput>,
+    }
+
+    fn random_sources(name: &str, seed: u64) -> Sources {
+        let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+        let mut below = move |n: u64| {
+            state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_889);
+            (state >> 33) % n
+        };
+        let dir = new_dir(&format!("{name}_{seed}"));
+        let mut segments = Vec::new();
+        let mut places: Vec<HashMap<u64, u32>> = Vec::new();
+        let mut live: BTreeMap<u64, DocInput> = BTreeMap::new();
+        let mut dead: Vec<RoaringBitmap> = Vec::new();
+        // Around the 128 documents of a block, and more.
+        let sizes = [1, 9, 127, 128, 129, 300, 700];
+        let (count, words) = (1 + below(4), [3, 40, 3000][below(3) as usize]);
+        for at in 0..count {
+            let size = sizes[below(7) as usize];
+            let ids = [size + 5, size * 3][below(2) as usize];
+            let mut docs = BTreeMap::new();
+            for _ in 0..size {
+                let mut text = |most: u64| {
+                    let count = below(most + 1);
+                    let word = |_| {
+                        let start = ["run", "Running", "runs", "runner", "équipé", "x"];
+                        let word = start[below(6) as usize];
+                        // Some are in every document, others in one.
+                        match below(4) {
+                            0 => word.to_owned(),
+                            _ => format!("{word}{}", below(words)),
+                        }
+                    };
+                    (0..count).map(word).collect::<Vec<_>>().join(" ")
+                };
+                let (title, code, body) = (text(3), text(1), text(12));
+                let id = 1 + below(ids);
+                let doc = DocInput {
+                    id,
+                    tenant_id: below(3) as u32,
+                    status: ["", "active", "a long status"][below(3) as usize].into(),
+                    category: ["a", "b"][below(2) as usize].into(),
+                    year: 2000 + below(4) as u32,
+                    title,
+                    code,
+                    body,
+                    ..DocInput::default()
+                };
+                docs.insert(id, doc);
+            }
+            let gone: Vec<u64> = live.keys().copied().filter(|_| below(9) == 0).collect();
+            for id in docs.keys().chain(&gone) {
+                live.remove(id);
+                for (places, dead) in places.iter().zip(&mut dead) {
+                    dead.extend(places.get(id));
+                }
+            }
+            let of_segment: Vec<DocInput> = docs.values().cloned().collect();
+            let path = dir.join(format!("seg_{at}"));
+            build_segment_from_docs(&of_segment, &path, &IndexSchema::default(), 1).unwrap();
+            let segment = MmapSegment::open(&path).unwrap();
+            places
+                .push((0..of_segment.len() as u32).map(|n| (segment.external_id(n), n)).collect());
+            segments.push(Arc::new(segment));
+            dead.push(RoaringBitmap::new());
+            live.extend(docs);
+        }
+        let dead = dead.into_iter().map(SegmentTombstones::from_bitmap).collect();
+        Sources { dir, segments, dead, live: live.into_values().collect() }
+    }
+
+    /// The files of a build from the documents that stay, and of a merge from the word lists if that
+    /// is possible.
+    fn build_and_merge(sources: &Sources) -> (Files, Option<Files>) {
+        let schema = IndexSchema::default();
+        let (built, merged) = (sources.dir.join("built"), sources.dir.join("merged"));
+        build_segment_from_docs(&sources.live, &built, &schema, 1).unwrap();
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(3).build().unwrap();
+        let mut keys = Vec::new();
+        for (at, segment) in sources.segments.iter().enumerate() {
+            let blocks = 0..segment.docstore_block_count();
+            let dead = Some(&sources.dead[at]);
+            keys.extend(read_merge_keys(&pool, &sources.segments, at, dead, blocks).unwrap());
+        }
+        keys.sort_unstable_by_key(|k| (k.tenant_id, k.status_key, k.year_rev, k.ext_id));
+        std::fs::create_dir_all(&merged).unwrap();
+        let (segments, dead) = (&sources.segments, &sources.dead);
+        let meta = merge_lists::build(segments, dead, &keys, &merged, &schema, &pool, 3, None);
+        (files_of(&built), meta.unwrap().map(|_| files_of(&merged)))
+    }
+
+    #[test]
+    fn a_merge_of_word_lists_gives_the_files_of_a_build() {
+        let merge = |seed| {
+            let sources = random_sources("merge", seed);
+            let mut is_from_lists = false;
+            if !sources.live.is_empty() {
+                let (built, merged) = build_and_merge(&sources);
+                is_from_lists = merged.is_some();
+                if let Some(merged) = merged {
+                    assert_same_files(&built, &merged, &format!("seed {seed}"));
+                }
+            }
+            std::fs::remove_dir_all(&sources.dir).unwrap();
+            is_from_lists
+        };
+        let seeds_to_try =
+            std::env::var("TALONSEARCH_MERGE_SEEDS").map_or(100, |n| n.parse().unwrap());
+        let next = AtomicU64::new(1);
+        let some = || {
+            let seeds = std::iter::repeat_with(|| next.fetch_add(1, Ordering::Relaxed));
+            seeds.take_while(|&seed| seed <= seeds_to_try).filter(|&seed| merge(seed)).count()
+        };
+        // Not on threads of Rayon, which begin the next seed while they wait for a build.
+        let merges: usize = std::thread::scope(|scope| {
+            let threads: Vec<_> = (0..8).map(|_| scope.spawn(some)).collect();
+            threads.into_iter().map(|thread| thread.join().unwrap()).sum()
+        });
+        assert!(merges as u64 > seeds_to_try / 2, "{merges}");
+    }
+
+    #[test]
+    fn a_merge_repairs_damaged_word_lists() {
+        for file in ["postings.bin", "positions.bin", "dict.zst", "infix.zst"] {
+            let sources = (1..99)
+                .map(|seed| random_sources("damaged", seed))
+                .find(|s| s.live.len() > 500)
+                .unwrap();
+            let (built, _) = build_and_merge(&sources);
+            for at in 0..sources.segments.len() {
+                let path = sources.dir.join(format!("seg_{at}")).join(file);
+                let mut bytes = std::fs::read(&path).unwrap();
+                // The header of the dictionary is checked when a segment is opened.
+                let from = bytes.len() / 2;
+                bytes[from..].fill(0xff);
+                std::fs::write(&path, bytes).unwrap();
+            }
+            let open = |at| MmapSegment::open(&sources.dir.join(format!("seg_{at}")));
+            let segments: Vec<_> =
+                (0..sources.segments.len()).map(|at| Arc::new(open(at).unwrap())).collect();
+            let root = sources.dir.join("new");
+            std::fs::create_dir_all(&root).unwrap();
+            let names = compact_segments_into_waves(
+                &segments,
+                &sources.dead,
+                &root,
+                &AtomicU64::new(1),
+                &IndexSchema::default(),
+                2,
+                None,
+                &AtomicBool::new(false),
+            )
+            .unwrap();
+            assert_eq!(names.len(), 1);
+            assert_same_files(&built, &files_of(&root.join(&names[0])), file);
+            std::fs::remove_dir_all(&sources.dir).unwrap();
         }
     }
 

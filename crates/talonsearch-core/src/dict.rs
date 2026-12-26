@@ -956,20 +956,35 @@ impl TermDict {
         &self.mmap[self.first_keys_start + s..self.first_keys_start + e]
     }
 
+    fn read_chunk(&self, chunk_idx: usize) -> io::Result<DictChunk> {
+        let p = self.chunk_offsets_start + chunk_idx * 4;
+        let s = u32::from_le_bytes(self.mmap[p..p + 4].try_into().unwrap()) as usize;
+        let e = u32::from_le_bytes(self.mmap[p + 4..p + 8].try_into().unwrap()) as usize;
+        DictChunk::decode_zstd(&self.mmap[self.chunks_data_start + s..self.chunks_data_start + e])
+    }
+
     #[inline]
     fn get_chunk(&self, chunk_idx: usize) -> &DictChunk {
         self.chunks[chunk_idx]
             .get_or_init(|| {
-                let p = self.chunk_offsets_start + chunk_idx * 4;
-                let s = u32::from_le_bytes(self.mmap[p..p + 4].try_into().unwrap()) as usize;
-                let e = u32::from_le_bytes(self.mmap[p + 4..p + 8].try_into().unwrap()) as usize;
-                let comp = &self.mmap[self.chunks_data_start + s..self.chunks_data_start + e];
-                Box::new(DictChunk::decode_zstd(comp).unwrap_or_else(|err| {
+                Box::new(self.read_chunk(chunk_idx).unwrap_or_else(|err| {
                     eprintln!("talonsearch: failed to decode dict.zst chunk {chunk_idx}: {err}");
                     DictChunk::empty()
                 }))
             })
             .as_ref()
+    }
+
+    /// Unpacks all terms, in order and in parts, without keeping them.
+    pub(crate) fn for_each_chunk(
+        &self,
+        mut each: impl FnMut(&FrontCodedStrings, &[TermMeta]),
+    ) -> io::Result<()> {
+        for chunk_idx in 0..self.num_chunks as usize {
+            let chunk = self.read_chunk(chunk_idx)?;
+            each(&chunk.terms, &chunk.term_metas);
+        }
+        Ok(())
     }
 
     #[inline]
