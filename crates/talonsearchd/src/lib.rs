@@ -2713,8 +2713,17 @@ impl Default for ServerOptions {
     }
 }
 
+/// Lets more new connections wait until they are accepted than the 128 of the standard library. With
+/// more at once, a TCP client tries again only after a second. The system can set a lower limit.
+#[cfg(unix)]
+fn let_more_wait(listener: &impl AsRawFd) {
+    #[expect(unsafe_code, reason = "listen(2) again, which only changes how many may wait")]
+    // If this fails, the listener goes on as it was.
+    let _ = unsafe { libc::listen(listener.as_raw_fd(), 4096) };
+}
+
 fn listen_tcp(addr: &str) -> std::io::Result<TcpListener> {
-    TcpListener::bind(addr).map_err(|e| match e.kind() {
+    let listener = TcpListener::bind(addr).map_err(|e| match e.kind() {
         ErrorKind::AddrInUse => {
             let why = format!(
                 "{addr} is already in use: stop the program that listens there, or choose another \
@@ -2723,7 +2732,10 @@ fn listen_tcp(addr: &str) -> std::io::Result<TcpListener> {
             std::io::Error::new(e.kind(), why)
         }
         _ => e,
-    })
+    })?;
+    #[cfg(unix)]
+    let_more_wait(&listener);
+    Ok(listener)
 }
 
 /// Listens at `path`. Replaces a socket that a stopped server has left there, and nothing else. The
@@ -2772,7 +2784,9 @@ fn listen_unix(path: &Path) -> std::io::Result<(UnixListener, fs::File)> {
             }
         }
     }
-    Ok((UnixListener::bind(path)?, lock))
+    let listener = UnixListener::bind(path)?;
+    let_more_wait(&listener);
+    Ok((listener, lock))
 }
 
 /// Keeps freed memory for a second before the system gets it back, unless the environment says
@@ -2928,6 +2942,18 @@ mod tests {
         fn flush(&mut self) -> std::io::Result<()> {
             Ok(())
         }
+    }
+
+    /// Other systems have a lower limit of their own.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn many_connections_at_once_wait_their_turn() {
+        let listener = listen_tcp("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        // Nothing accepts them. One too many would only get a second try after a second.
+        let wait = Duration::from_millis(900);
+        let connect = |_| TcpStream::connect_timeout(&addr, wait).unwrap();
+        assert_eq!((0..400).map(connect).collect::<Vec<_>>().len(), 400);
     }
 
     #[test]
