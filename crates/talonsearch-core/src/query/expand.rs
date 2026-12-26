@@ -163,11 +163,14 @@ fn in_fields(seg: &MmapSegment, tid: u32, field_mask: FieldMask) -> bool {
 /// Finds the stems that `patterns` stand for, over all segments and memory, and then looks each stem
 /// up everywhere. A segment can have a stem without having a word that matches: with `leaving`
 /// elsewhere, `leavin*` finds `leave` here. So what is found does not depend on which documents
-/// share a segment.
+/// share a segment. With `each`, a document needs a word of every pattern, so nothing is found where
+/// one of them has none.
+#[expect(clippy::too_many_arguments, reason = "the index, the patterns and how to count")]
 pub(super) fn expand_everywhere(
     segments: &[Arc<MmapSegment>],
     l0: &L0Memtable,
     patterns: &[Pattern<'_>],
+    each: bool,
     field_mask: FieldMask,
     mut total_docs: u32,
     customer: Option<u32>,
@@ -176,8 +179,8 @@ pub(super) fn expand_everywhere(
     let mut matches = Vec::with_capacity(patterns.len());
     for pattern in patterns {
         let (tids, in_memory) = pattern.matches(segments, l0, field_mask);
-        // Every pattern is required, so the others need no look.
-        if in_memory.is_empty() && tids.iter().all(Vec::is_empty) {
+        // The others need no look.
+        if each && in_memory.is_empty() && tids.iter().all(Vec::is_empty) {
             return Expanded {
                 segments: vec![Vec::new(); segments.len()],
                 in_memory: Vec::new(),
@@ -313,28 +316,30 @@ pub(super) fn expand_everywhere(
         ));
         all_stems.sort_unstable_by(|a, b| a.stem.cmp(&b.stem));
     }
-    let segments = segments
-        .iter()
-        .zip(in_segments)
-        .map(|(seg, mut here)| {
-            // The word that matches can be in a title elsewhere, and the stem only in bodies here.
-            here.retain(|&(_, tid)| in_fields(seg, tid, field_mask));
-            let of = |pattern| -> Vec<ScoredMeta> {
-                here.iter()
-                    .map(|&(number, tid)| (number as usize, tid))
-                    .filter(|&(number, _)| stems.is_of(number, pattern))
-                    .map(|(number, tid)| {
-                        ScoredMeta::with_global_idf(tid, seg.dict().term_meta(tid), idfs[number])
-                    })
-                    .collect()
-            };
-            let lists: Vec<_> = (0..patterns.len()).map(of).collect();
-            if lists.iter().any(Vec::is_empty) {
-                return Vec::new();
-            }
-            lists
-        })
-        .collect();
+    let lists_of = |(seg, mut here): (&Arc<MmapSegment>, Vec<(u32, u32)>)| {
+        // The word that matches can be in a title elsewhere, and the stem only in bodies here.
+        here.retain(|&(_, tid)| in_fields(seg, tid, field_mask));
+        let of = |pattern| -> Vec<ScoredMeta> {
+            here.iter()
+                .map(|&(number, tid)| (number as usize, tid))
+                .filter(|&(number, _)| stems.is_of(number, pattern))
+                .map(|(number, tid)| {
+                    ScoredMeta::with_global_idf(tid, seg.dict().term_meta(tid), idfs[number])
+                })
+                .collect()
+        };
+        let lists: Vec<_> = (0..patterns.len()).map(of).collect();
+        if each && lists.iter().any(Vec::is_empty) {
+            return Vec::new();
+        }
+        lists
+    };
+    let words: usize = in_segments.iter().map(Vec::len).sum();
+    let segments = if many && words * patterns.len() > PARALLEL_WORDS {
+        segments.par_iter().zip(in_segments).map(lists_of).collect()
+    } else {
+        segments.iter().zip(in_segments).map(lists_of).collect()
+    };
     Expanded {
         segments,
         in_memory: (0..patterns.len())

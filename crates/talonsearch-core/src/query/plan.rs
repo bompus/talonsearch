@@ -12,7 +12,8 @@ use crate::doc::{FieldMask, FieldWeights, QueryKind};
 use crate::memtable::L0Memtable;
 use crate::schema::IndexSchema;
 use crate::segment::MmapSegment;
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashMap, FxHashSet};
+use std::mem::take;
 use std::sync::Arc;
 
 /// How the words of a part make a match, and its score.
@@ -39,7 +40,7 @@ pub(super) struct Part {
     /// The bonus of a list of words that stand close together, before the field counts.
     pub(super) near: Option<f32>,
     /// For each segment the words that it has. Empty when the part matches nothing there.
-    pub(super) segments: Vec<Vec<ScoredMeta>>,
+    pub(super) segments: Arc<Vec<Vec<ScoredMeta>>>,
     /// The words and how much each counts, to look them up in memory.
     pub(super) stems: Vec<String>,
     pub(super) idfs: Vec<f32>,
@@ -68,6 +69,58 @@ pub(super) struct Planner<'a> {
     pub(super) keep: bool,
 }
 
+/// A pattern in lowercase, by which its words are kept.
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum Asked {
+    Start(String),
+    Inside(String),
+    Typo(String, u8),
+}
+
+impl Asked {
+    fn pattern(&self, analyzer: Analyzer) -> Pattern<'_> {
+        match self {
+            Self::Start(start) => Pattern::Prefix(start),
+            Self::Inside(part) => Pattern::Parts(std::slice::from_ref(part)),
+            Self::Typo(word, max_dist) => Pattern::Typo { word, max_dist: *max_dist, analyzer },
+        }
+    }
+}
+
+/// The words that one pattern stands for.
+#[derive(Clone)]
+struct Meant {
+    segments: Arc<Vec<Vec<ScoredMeta>>>,
+    /// Those in memory, and how much they count.
+    stems: Vec<String>,
+    idfs: Vec<f32>,
+    /// All of them, if they are kept.
+    words: Vec<(String, f32)>,
+}
+
+/// The patterns of a search, each in its fields.
+type Patterns = FxHashMap<(Asked, FieldMask), Meant>;
+
+fn patterns_in(query: &QueryKind, out: &mut Vec<(Asked, FieldMask)>) {
+    let fields = query.field_mask();
+    match query {
+        QueryKind::Prefix { prefix, .. } => out.push((Asked::Start(lowercase(prefix)), fields)),
+        QueryKind::Infix { needle, .. } => out.push((Asked::Inside(lowercase(needle)), fields)),
+        QueryKind::InfixTerms { needles, .. } => {
+            out.extend(needles.iter().map(|n| (Asked::Inside(lowercase(n)), fields)));
+        }
+        QueryKind::Fuzzy { term, max_dist, .. } => {
+            out.push((Asked::Typo(lowercase(term), *max_dist), fields));
+        }
+        QueryKind::Combined { all, any, none, prefer, .. } => {
+            for part in all.iter().chain(any).chain(none).chain(prefer) {
+                patterns_in(part, out);
+            }
+        }
+        QueryKind::Terms { .. } | QueryKind::Phrase { .. } | QueryKind::MatchAll => {}
+    }
+}
+
 /// Whether some part of `query` gives a score. Without one, all matches are equal.
 pub(super) fn has_score(query: &QueryKind) -> bool {
     match query {
@@ -82,7 +135,47 @@ pub(super) fn has_score(query: &QueryKind) -> bool {
 impl Planner<'_> {
     /// `out` gets the words of the parts that are not left out, in the order of the tree.
     pub(super) fn plan(&self, query: &QueryKind, out: &mut Vec<Shown>) -> Plan {
-        self.plan_one(query, true, out)
+        self.plan_one(query, true, &self.look_up_patterns(query), out)
+    }
+
+    /// Finds the words of all patterns together: a word is looked up once, however many of them it fits.
+    fn look_up_patterns(&self, query: &QueryKind) -> Patterns {
+        let mut asked = Vec::new();
+        patterns_in(query, &mut asked);
+        let mut seen = FxHashSet::default();
+        asked.retain(|a| seen.insert(a.clone()));
+        let mut out = Patterns::default();
+        while let Some(&(_, fields)) = asked.first() {
+            let (same, others): (Vec<_>, Vec<_>) = asked.into_iter().partition(|a| a.1 == fields);
+            asked = others;
+            // `Searched::patterns` has a bit for each of 64.
+            for same in same.chunks(64) {
+                let patterns: Vec<_> = same.iter().map(|(a, _)| a.pattern(self.analyzer)).collect();
+                let mut found = expand_everywhere(
+                    self.segments,
+                    self.l0,
+                    &patterns,
+                    false,
+                    fields,
+                    self.documents,
+                    self.customer,
+                    self.keep,
+                );
+                for (i, key) in same.iter().enumerate() {
+                    let here = |lists: &mut Vec<Vec<_>>| lists.get_mut(i).map(take);
+                    let segments = found.segments.iter_mut().map(|s| here(s).unwrap_or_default());
+                    let segments = Arc::new(segments.collect());
+                    let in_memory = found.in_memory.get(i).into_iter().flatten();
+                    let (stems, idfs) = in_memory
+                        .map(|&n| (found.memory_stems[n].clone(), found.memory_idfs[n]))
+                        .unzip();
+                    let words = found.stems.iter().filter(|s| s.patterns >> i & 1 == 1);
+                    let words = words.map(|s| (s.stem.clone(), s.idf)).collect();
+                    out.insert(key.clone(), Meant { segments, stems, idfs, words });
+                }
+            }
+        }
+        out
     }
 
     fn part(&self, look: Look, fields: FieldMask, scored: bool) -> Part {
@@ -92,7 +185,7 @@ impl Planner<'_> {
             weights: self.weights.map(FieldWeights::sanitized).filter(|_| scored),
             scored,
             near: None,
-            segments: Vec::new(),
+            segments: Arc::default(),
             stems: Vec::new(),
             idfs: Vec::new(),
         }
@@ -129,52 +222,41 @@ impl Planner<'_> {
                 metas.flatten().collect()
             }
         });
-        Plan::Part(Part { near, segments: segments.collect(), stems, idfs, ..part })
+        Plan::Part(Part { near, segments: Arc::new(segments.collect()), stems, idfs, ..part })
     }
 
     fn pattern(
         &self,
-        pattern: Pattern<'_>,
+        asked: Asked,
         query: &QueryKind,
-        fields: FieldMask,
         scored: bool,
+        patterns: &Patterns,
         out: &mut Vec<Shown>,
     ) -> Plan {
-        let keep = self.keep && scored;
-        let found = expand_everywhere(
-            self.segments,
-            self.l0,
-            &[pattern],
-            fields,
-            self.documents,
-            self.customer,
-            keep,
-        );
-        if keep {
-            let mark = match pattern {
-                Pattern::Prefix(start) => Mark::Start(start.to_owned()),
-                Pattern::Parts(parts) => Mark::Inside(parts.concat()),
-                Pattern::Typo { .. } => Mark::Stems,
+        let key = (asked, query.field_mask());
+        let Some(Meant { segments, stems, idfs, words }) = patterns.get(&key).cloned() else {
+            return Plan::Nothing;
+        };
+        let (asked, fields) = key;
+        if self.keep && scored {
+            let mark = match asked {
+                Asked::Start(start) => Mark::Start(start),
+                Asked::Inside(part) => Mark::Inside(part),
+                Asked::Typo(..) => Mark::Stems,
             };
-            out.push(Shown { text: text_of(query), fields, mark, words: found.stems });
+            let words = words.into_iter().map(|(stem, idf)| Searched { stem, idf, patterns: 1 });
+            out.push(Shown { text: text_of(query), fields, mark, words: words.collect() });
         }
-        let first = |mut of: Vec<Vec<ScoredMeta>>| of.pop().unwrap_or_default();
-        Plan::Part(Part {
-            segments: found.segments.into_iter().map(first).collect(),
-            stems: found.memory_stems,
-            idfs: found.memory_idfs,
-            ..self.part(Look::Best, fields, scored)
-        })
+        Plan::Part(Part { segments, stems, idfs, ..self.part(Look::Best, fields, scored) })
     }
 
-    fn plan_one(&self, query: &QueryKind, scored: bool, out: &mut Vec<Shown>) -> Plan {
-        let part_of = |needle: &String, out: &mut Vec<Shown>, fields| {
-            let needle = lowercase(needle);
-            let one =
-                QueryKind::Infix { needle: needle.clone(), field_mask: fields, highlight: false };
-            let parts = Pattern::Parts(std::slice::from_ref(&needle));
-            self.pattern(parts, &one, fields, scored, out)
-        };
+    fn plan_one(
+        &self,
+        query: &QueryKind,
+        scored: bool,
+        patterns: &Patterns,
+        out: &mut Vec<Shown>,
+    ) -> Plan {
         match query {
             QueryKind::Terms { terms, require_all, field_mask, .. } => {
                 let mut groups: Vec<Vec<String>> = Vec::with_capacity(terms.len());
@@ -220,29 +302,35 @@ impl Planner<'_> {
                 let part = self.part(Look::Phrase { slop: *slop }, *field_mask, scored);
                 self.words(part, stems, text_of(query), out)
             }
-            QueryKind::Prefix { prefix, field_mask, .. } => {
-                self.pattern(Pattern::Prefix(&lowercase(prefix)), query, *field_mask, scored, out)
+            QueryKind::Prefix { prefix, .. } => {
+                self.pattern(Asked::Start(lowercase(prefix)), query, scored, patterns, out)
             }
-            QueryKind::Infix { needle, field_mask, .. } => part_of(needle, out, *field_mask),
+            QueryKind::Infix { needle, .. } => {
+                self.pattern(Asked::Inside(lowercase(needle)), query, scored, patterns, out)
+            }
             QueryKind::InfixTerms { needles, require_all, field_mask, .. } => {
                 let mut seen = FxHashSet::default();
-                let different = needles.iter().filter(|n| seen.insert(lowercase(n)));
-                let parts = different.map(|n| part_of(n, out, *field_mask)).collect();
+                let mut parts = Vec::new();
+                for needle in needles.iter().map(|n| lowercase(n)) {
+                    if seen.insert(needle.clone()) {
+                        let (field_mask, highlight) = (*field_mask, false);
+                        let one = QueryKind::Infix { needle, field_mask, highlight };
+                        parts.push(self.plan_one(&one, scored, patterns, out));
+                    }
+                }
                 if *require_all {
                     group(parts, Vec::new(), Vec::new(), Vec::new())
                 } else {
                     group(Vec::new(), parts, Vec::new(), Vec::new())
                 }
             }
-            QueryKind::Fuzzy { term, max_dist, field_mask, .. } => {
-                let word = &lowercase(term);
-                let typo = Pattern::Typo { word, max_dist: *max_dist, analyzer: self.analyzer };
-                self.pattern(typo, query, *field_mask, scored, out)
+            QueryKind::Fuzzy { term, max_dist, .. } => {
+                self.pattern(Asked::Typo(lowercase(term), *max_dist), query, scored, patterns, out)
             }
             QueryKind::MatchAll => Plan::Everything,
             QueryKind::Combined { all, any, none, prefer, .. } => {
                 let mut each = |list: &[QueryKind], scored| -> Vec<Plan> {
-                    list.iter().map(|q| self.plan_one(q, scored, out)).collect()
+                    list.iter().map(|q| self.plan_one(q, scored, patterns, out)).collect()
                 };
                 let (all, any) = (each(all, scored), each(any, scored));
                 // What only raises a document says nothing in a part that is left out.

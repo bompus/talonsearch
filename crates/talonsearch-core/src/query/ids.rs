@@ -398,7 +398,7 @@ impl Wanted {
         let analyzer = Analyzer::new(schema.stemmer);
         let mask = req.query.field_mask();
         let expand = |patterns: &[Pattern<'_>]| {
-            Self::Found(expand_everywhere(segments, l0, patterns, mask, 1, None, false))
+            Self::Found(expand_everywhere(segments, l0, patterns, true, mask, 1, None, false))
         };
         match &req.query {
             QueryKind::MatchAll => Self::Everything,
