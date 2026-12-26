@@ -161,6 +161,28 @@ curl http://127.0.0.1:7700/search \
 - **Not possible:** several such searches in one `msearch`.
 - **Cost:** about that of one index with as many segments. The words are counted in all indexes first, which took 0.001 to 0.04 ms with 1,000,000 documents in up to 16 indexes. It takes longer for a prefix or part that stands for tens of thousands of words: 10 ms for `a*` in 400,000 documents of random words.
 
+## All matching IDs, for your database
+
+A search returns up to 1,000 hits, and pages end after 11,000. `searchIds` returns the IDs of all matching documents in one call, so that your database can filter by its own columns, sort and page:
+
+```ts
+const { ids } = await products.searchIds("enamel mug", { filter: { account_id: 7 } });
+const page = await sql`
+  SELECT * FROM products
+  WHERE id = ANY(${sql.array([...ids], "BIGINT")}) AND stock > 0
+  ORDER BY price LIMIT 20`;
+```
+
+- **Everywhere:** `searchIds` in TypeScript and PHP, `search_ids` in Python and `SearchIDs` in Go, in process and over HTTP at [`/indexes/:name/ids`](http-api.md#all-matching-ids). `talonsearch ids <index> <query>` prints one ID on each line. In TypeScript, PHP and Python a structured search can take the place of the text; in Go it goes in `Structured`.
+- **The same documents** as a search finds with the same text and options, all from one state of the index, also while others write.
+- **Options:** `filter`, `exclude_terms`, `field_weights`, `correct_typos`, `strict_syntax` and `limit`. Any other option of a search is refused, because it would change nothing.
+- **All of them, unless you set a `limit`.** `total_hits` always says how many documents match, so with fewer `ids` than that you do not have all. An answer that breaks off on the way is an error.
+- **Not ranked.** Numbers come in rising order, which databases look up fastest. Text IDs come in no order that means anything. For the best matches first, use `search`.
+- **What you get:** a `Float64Array` in TypeScript, an `array` in Python, a list of `int` in PHP and `[]uint64` in Go. Text IDs are lists of texts.
+- **In the database,** pass them as one value, not as a long `IN (...)`: `id = ANY($1)` in PostgreSQL, `id IN (SELECT value FROM json_each(?))` in SQLite.
+- **Memory:** your program holds 8 bytes for each number, and more for PHP and for texts. The server holds one bit for each document of the index and sends the IDs in pieces.
+- **Strangers:** `talonsearch/handler` does not offer this call. Make a route of your own if your visitors need it, and set a `limit`.
+
 ## Finding related documents
 
 For a "related articles" list, search for the words that a document uses most, without the common words of its language:

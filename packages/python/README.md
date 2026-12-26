@@ -28,6 +28,17 @@ with TalonHttpClient("http://127.0.0.1:7700") as client:
         print(hit["highlighted_title"], hit.get("snippet"))  # with <mark>...</mark> around the matches
 ```
 
+## All matching IDs, for your database
+
+`search_ids` returns every ID that a search matches, not ranked, so that your database can filter, sort and page:
+
+```python
+found = client.search_ids("articles", "family leave", filter={"tenant_id": 7})
+cursor.execute("SELECT * FROM articles WHERE id = ANY(%s) ORDER BY created LIMIT 20", (list(found["ids"]),))
+```
+
+[More about it](https://github.com/bompus/talonsearch/blob/main/docs/searching.md#all-matching-ids-for-your-database).
+
 ## Adding and changing documents
 
 Both clients have the same calls. The HTTP client takes the index name first.

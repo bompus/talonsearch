@@ -44,6 +44,18 @@ $doc = $idx->getDoc(1);
 $idx->close();
 ```
 
+## All matching IDs, for your database
+
+`searchIds` returns every ID that a search matches, not ranked, so that your database can filter, sort and page:
+
+```php
+$found = $client->searchIds('articles', 'family leave', ['filter' => ['tenant_id' => 7]]);
+$rows = $pdo->prepare('SELECT * FROM articles WHERE id = ANY(?::bigint[]) ORDER BY created LIMIT 20');
+$rows->execute(['{' . implode(',', $found['ids']) . '}']);
+```
+
+PHP takes 16 bytes or more for each ID: with millions, set a `limit` or raise `memory_limit`. [More about it](https://github.com/bompus/talonsearch/blob/main/docs/searching.md#all-matching-ids-for-your-database).
+
 ## Adding and changing documents
 
 Both clients have the same calls. The HTTP client takes the index name first.

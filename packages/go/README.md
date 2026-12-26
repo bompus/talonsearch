@@ -67,6 +67,20 @@ func searchServer() error {
 }
 ```
 
+## All matching IDs, for your database
+
+`SearchIDs` returns every ID that a search matches, not ranked, so that your database can filter, sort and page:
+
+```go
+found, err := client.SearchIDs(ctx, "articles", "family leave", nil)
+if err != nil {
+	return err
+}
+rows, err := db.QueryContext(ctx, "SELECT * FROM articles WHERE id = ANY($1) ORDER BY created LIMIT 20", found.IDs)
+```
+
+This driver is pgx, which takes the slice as an array. On an index with string IDs they are in `found.Keys`. [More about it](https://github.com/bompus/talonsearch/blob/main/docs/searching.md#all-matching-ids-for-your-database).
+
 ## Adding and changing documents
 
 Both clients have the same calls. The HTTP client takes a context and the index name first. Documents can be your own structs or maps.

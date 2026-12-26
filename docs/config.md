@@ -32,8 +32,9 @@ One file describes every index, and each client can open it too.
 | `talonsearch sync [index...]`        | Makes indexes match their sources once. `--rebuild` applies changed settings         |
 | `talonsearch serve`                  | Creates the indexes, keeps sources in sync, and serves HTTP                          |
 | `talonsearch search <index> <query>` | Runs one search. `--request <file>` takes a whole one as JSON                        |
+| `talonsearch ids <index> <query>`    | Prints the IDs of all matching documents, one on each line                           |
 
-Results are JSON on stdout and messages go to stderr. The exception is `serve`, which prints the line `READY` on stdout once it answers. A command that fails exits with status 1. So does one with an option that it does not use. `talonsearch <command> --help` explains one command, with an example.
+Results are JSON on stdout and messages go to stderr. The exceptions are `ids` and `serve`, which prints the line `READY` on stdout once it answers. A command that fails exits with status 1. So does one with an option that it does not use. `talonsearch <command> --help` explains one command, with an example.
 
 **Search with filters, facets and the rest:** `--request` reads the body of `POST /indexes/<index>/search` from a file, or from standard input with `-`. Names, defaults, results and errors are those of the server, but no server has to run. It takes the place of the query and of `--limit`; giving both is an error.
 
