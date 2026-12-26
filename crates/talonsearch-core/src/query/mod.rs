@@ -1762,7 +1762,7 @@ fn execute_expanded_multi(
     let keep = stems_out.is_some();
     let mut expanded =
         (!single_clean || keep || filter.one_customer().is_some()).then(|| match weights {
-            Some(weights) => expand_weighed(segments, l0, weights, field_mask, keep),
+            Some(weights) => expand_weighed(segments, l0, weights, field_mask),
             None => expand_everywhere(
                 segments,
                 l0,
@@ -1911,7 +1911,7 @@ fn execute_infix_and_multi(
     let keep = stems_out.is_some();
     let mut expanded =
         (!single_clean || keep || filter.one_customer().is_some()).then(|| match weights {
-            Some(weights) => expand_weighed(segments, l0, weights, field_mask, keep),
+            Some(weights) => expand_weighed(segments, l0, weights, field_mask),
             None => expand_everywhere(
                 segments,
                 l0,

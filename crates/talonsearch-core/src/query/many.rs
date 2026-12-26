@@ -12,10 +12,13 @@
 //! What goes from one step to the next in 1 to 3 names no segment or document, so an index could
 //! also be on another server.
 
-use super::expand::{stems_of, Pattern};
+use super::expand::{stems_of, Pattern, Searched};
 use super::filter::merge_into_opt_facets;
 use super::profile::Recorder;
-use super::{effective_sort, rank, read_hits, CustomerRange, InternalHit, Part, Ranked};
+use super::{
+    effective_sort, rank, read_hits, CustomerRange, HighlightMode, InternalHit, Part, Ranked,
+    SearchedWords,
+};
 use crate::analyzer::{lowercase, Analyzer};
 use crate::codec::idf;
 use crate::doc::{
@@ -114,21 +117,38 @@ impl Stems {
     }
 }
 
+impl Counts {
+    fn add(mut self, other: Self) -> Self {
+        self.documents += other.documents;
+        self.with.iter_mut().zip(other.with).for_each(|(sum, n)| *sum += n);
+        self
+    }
+}
+
 impl Weights {
-    fn new(stems: Stems, counts: &[Counts]) -> Self {
+    fn new(stems: Stems, counts: &Counts) -> Self {
         let small = |n: u64| u32::try_from(n).unwrap_or(u32::MAX);
-        let documents = small(counts.iter().map(|c| c.documents).sum::<u64>()).max(1);
-        let weight = |i: usize| {
-            let with = small(counts.iter().map(|c| c.with[i]).sum());
-            idf(documents, with.clamp(1, documents))
-        };
-        let idfs = (0..stems.all.len()).map(weight).collect();
+        let documents = small(counts.documents).max(1);
+        let weight = |&with: &u64| idf(documents, small(with).clamp(1, documents));
+        let idfs = counts.with.iter().map(weight).collect();
         Self { stems, idfs }
     }
 
     pub(super) fn of(&self, stems: &[String]) -> Vec<f32> {
         let of = |stem| self.stems.all.binary_search(stem).map_or(0.0, |i| self.idfs[i]);
         stems.iter().map(of).collect()
+    }
+
+    /// The stems that the patterns stand for, for an explanation or for highlighting.
+    fn into_searched(self) -> Vec<Searched> {
+        let mut patterns = vec![0u64; self.stems.all.len()];
+        for (pattern, places) in self.stems.of_pattern.iter().take(64).enumerate() {
+            for &i in places {
+                patterns[i] |= 1 << pattern;
+            }
+        }
+        let stems = self.stems.all.into_iter().zip(self.idfs).zip(patterns);
+        stems.map(|((stem, idf), patterns)| Searched { stem, idf, patterns }).collect()
     }
 }
 
@@ -298,8 +318,15 @@ pub(super) fn search(
     let stems = sent(words.unwrap_or_else(|| stems_of_patterns(&parts, schema, &req.query)));
     let customer = req.filter.one_customer();
     let many = is_pattern || (customer.is_some() && parts.len() * stems.all.len() >= 32);
-    let counts = in_each(&parts, many, |p| sent(count(p, customer, &stems.all)));
-    let matching: u64 = counts.iter().flat_map(|c| &c.with).sum();
+    let count = |part: &Part<'_>| sent(count(*part, customer, &stems.all));
+    // Added up as they come, because each is as long as the list of stems.
+    let counts = if many {
+        parts.par_iter().map(count).reduce_with(Counts::add)
+    } else {
+        parts.iter().map(count).reduce(Counts::add)
+    };
+    let counts = counts.unwrap_or_else(|| Counts { documents: 0, with: vec![0; stems.all.len()] });
+    let matching: u64 = counts.with.iter().sum();
     let weights = Weights::new(stems, &counts);
     let counted = ms();
 
@@ -309,20 +336,32 @@ pub(super) fn search(
         || !req.filter.is_empty()
         || matches!(req.query, QueryKind::MatchAll);
     let fetch_limit = limit.saturating_add(offset);
-    let ranked = in_each(&parts, parallel, |p| {
+    let mut ranked = in_each(&parts, parallel, |p| {
         let recorder = req.profile.then(Recorder::new);
         let ranked = rank(p, schema, req, Some(&weights), 0, fetch_limit, recorder.as_ref());
         (ranked, recorder.map(|r| r.finish(p.l0.len())))
     });
     let searched = ms();
     let page = best(&parts, &ranked, effective_sort(req), offset, limit);
+    // The same for all indexes, so it is kept once.
+    let mut words = SearchedWords::none();
+    if let Some((first, _)) = ranked.first_mut() {
+        std::mem::swap(&mut words, &mut first.words);
+    }
+    let is_typo = matches!(words.highlight_mode, HighlightMode::Typo(_));
+    if is_pattern && (req.explain || (is_typo && words.want_highlight)) {
+        words.pattern_stems = weights.into_searched();
+        if is_typo {
+            words.highlight_stems = words.pattern_stems.iter().map(|s| s.stem.clone()).collect();
+        }
+    }
 
     let (mut total_hits, mut facets, mut own) = (0, None::<FacetCounts>, Vec::new());
     let mut profiles = Vec::new();
     for (index, (ranked, profile)) in ranked.into_iter().enumerate() {
         let here: Vec<InternalHit> =
             page.iter().filter(|(i, _)| *i == index).map(|(_, hit)| *hit).collect();
-        let read = read_hits(parts[index], schema, req, keys, &here, &ranked.words);
+        let read = read_hits(parts[index], schema, req, keys, &here, &words);
         own.push(read.into_iter().peekable());
         total_hits += ranked.total_hits;
         if let Some(counts) = ranked.facets {
