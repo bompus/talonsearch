@@ -262,9 +262,13 @@ impl Same {
     /// corrected.
     fn compare(&self, rng: &mut Rng, searches: usize, state: &str) -> (usize, usize) {
         let all = self.all();
+        let large = self.one.sizes().documents > 5000;
         let (mut found, mut corrected, mut completed, mut missed) = (0, 0, 0, 0);
         for _ in 0..searches {
-            let req = rng.request();
+            let mut req = rng.request();
+            if large {
+                req.offset *= 90;
+            }
             let context = || format!("{state}: {}", serde_json::to_string(&req).unwrap());
             let got = all.search(&req);
             for hit in &got.hits {
@@ -295,6 +299,11 @@ impl Same {
             let both: Vec<String> = got.iter().filter(|w| want.contains(w)).cloned().collect();
             got.retain(|w| both.contains(w));
             want.retain(|w| both.contains(w));
+            if large {
+                // A common word is only counted in its first 256 documents of a segment.
+                got.sort_unstable();
+                want.sort_unstable();
+            }
             assert_eq!(got, want, "{state}: {typed:?}");
         }
         assert!(missed * 10 <= completed, "{state}: {missed} of {completed} completions");
@@ -357,6 +366,30 @@ fn several_indexes_answer_as_one_does() {
     let [searches, found, corrected] = [0, 1, 2].map(|i| sums.iter().map(|s| s[i]).sum::<usize>());
     assert!(found * 2 > searches, "only {found} of {searches} searches find anything");
     assert!(corrected > 50, "only {corrected} of {searches} searches had a word corrected");
+}
+
+/// Common words in more documents than one window of scores holds, which are counted in other ways than
+/// few, in memory and in segments, and pages far behind the first.
+#[test]
+fn several_large_indexes_answer_as_one_does() {
+    let mut rng = Rng(77);
+    let dir = TempDir::new("large");
+    let schema = IndexSchema::default();
+    let several = NAMES[..2].iter().map(|n| dir.create(n, &schema)).collect();
+    let same = Same { one: dir.create("one", &schema), several };
+    let docs: Vec<_> = (1..=22_000).map(|id| rng.doc(id, true)).collect();
+    let (saved, live) = docs.split_at(11_000);
+    let mut found = 0;
+    same.write(live, false);
+    assert!(same.several.iter().all(|e| e.l0_len() > 4096));
+    found += same.compare(&mut rng, 120, "large, in memory").0;
+    same.write(saved, true);
+    found += same.compare(&mut rng, 120, "large, in segments and memory").0;
+    for id in (1..=22_000).step_by(9) {
+        same.delete(id);
+    }
+    found += same.compare(&mut rng, 120, "large, with deletions").0;
+    assert!(found > 220, "only {found} of 360 searches find anything");
 }
 
 /// With texts of any length, a score depends on which documents share a segment. So this compares with
