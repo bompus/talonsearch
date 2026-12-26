@@ -22,7 +22,7 @@ use std::sync::mpsc;
 use std::sync::Arc;
 
 /// Length, checksum and tag before each payload.
-const WAL_FRAME_HEAD: usize = 9;
+pub(crate) const WAL_FRAME_HEAD: usize = 9;
 const WAL_TAG_UPSERT: u8 = 1;
 const WAL_TAG_DELETE: u8 = 2;
 /// Upsert carrying a string key or stored extra fields.

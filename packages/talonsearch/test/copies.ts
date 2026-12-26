@@ -166,6 +166,8 @@ export type Fault = "cut" | "half" | "drop" | "mute";
 /** The network between a copy and its leader. */
 export class Network {
   requests = 0;
+  /** The last requests and answers, for a test that fails. */
+  recent: string[] = [];
   /** Bytes of answers that went through. */
   bytes = 0;
   rule: Rule = () => undefined;
@@ -200,6 +202,11 @@ export class Network {
     }
   }
 
+  private note(what: string) {
+    this.recent.push(`${(performance.now() / 1000).toFixed(2)} ${what}`);
+    this.recent.splice(0, this.recent.length - 40);
+  }
+
   close() {
     this.cut();
     this.server.close();
@@ -227,6 +234,7 @@ export class Network {
       request = `${d}`.split("\r\n")[0] ?? "";
       first = true;
       const n = ++this.requests;
+      this.note(`> ${request}`);
       Promise.resolve(this.rule(request, n)).then((f) => {
         fault = f;
         if (f === "cut") {
@@ -238,6 +246,7 @@ export class Network {
     });
     leader.on("data", (d: Buffer) => {
       let part = d;
+      this.note(`< ${`${d.subarray(0, 40)}`.split("\r\n")[0]} ${d.length} ${fault ?? ""}`);
       if (first && this.tamper) {
         part = this.tamper(request, d);
       }
@@ -275,7 +284,12 @@ export async function endPair({ leader, copy, network }: Pair) {
 }
 
 /** Waits until the copy has what the leader has, document by document and score by score. */
-export async function same({ leader, copy }: Pair, index = "docs", ids = 400, seconds = 30) {
+export async function same(
+  { leader, copy, network }: Pair,
+  index = "docs",
+  ids = 400,
+  seconds = 30,
+) {
   const want = await leader.content(index, ids);
   let got = "";
   await until(
@@ -287,7 +301,7 @@ export async function same({ leader, copy }: Pair, index = "docs", ids = 400, se
     seconds,
   ).catch((e: unknown) => {
     throw new Error(
-      `${String(e)}\ncopy: ${got.slice(0, 300)}\nleader: ${want.slice(0, 300)}\n${copy.log}`,
+      `${String(e)}\ncopy: ${got.slice(0, 300)}\nleader: ${want.slice(0, 300)}\n${copy.log}\n${network.recent.join("\n")}`,
     );
   });
 }

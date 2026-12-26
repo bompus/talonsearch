@@ -5,7 +5,7 @@
 //! Copies only read, and nothing here waits for one. Without a copy, a commit takes one free lock.
 
 use crate::mapping::xxh64;
-use crate::memtable::whole_frames;
+use crate::memtable::{whole_frames, WAL_FRAME_HEAD};
 use crate::schema::IndexSchema;
 use crate::segment::{remove_segment_dir, SEGMENT_FILES};
 use crate::{is_segment_name, log_path, EngineCore, EngineSnapshot, ManifestSegment};
@@ -29,6 +29,9 @@ pub const KEEP_FOR: Duration = Duration::from_secs(120);
 /// Replaced files that are kept may take this much, or as much as the index if that is more.
 const KEEP_BYTES: u64 = if cfg!(test) { 64 * 1024 } else { 1 << 30 };
 const MAX_COPIES: usize = 256;
+/// More than an index of a billion documents has, whose large segments have 400,000. A copy makes a
+/// directory for each before it fetches the first file.
+const MAX_SEGMENTS: usize = 4096;
 const SUM_BLOCK: usize = 1 << 20;
 /// More than any log grows to. A copy reads a log into memory.
 const MAX_LOG_BYTES: u64 = 4 << 30;
@@ -76,6 +79,9 @@ impl CopyState {
     /// Refuses what no index has. A copy calls it before it uses any of this.
     pub(crate) fn check(&self) -> io::Result<()> {
         let mut seen = FxHashSet::default();
+        if self.segments.len() > MAX_SEGMENTS {
+            return Err(untrusted(format_args!("{} segments", self.segments.len())));
+        }
         for s in &self.segments {
             if !is_segment_name(&s.name) || !seen.insert(&s.name) {
                 return Err(untrusted(format_args!("a segment named {:?}", short(&s.name))));
@@ -130,7 +136,7 @@ fn is_tombstone_name(name: &str) -> bool {
 /// files apart. It does not stand up to someone who makes two files with the same sum on purpose.
 pub(crate) fn file_sum(path: &Path) -> io::Result<(u64, u64)> {
     let mut file = File::open(path)?;
-    let mut block = vec![0; (file.metadata()?.len() as usize).clamp(1, SUM_BLOCK)];
+    let mut block = vec![0; file.metadata()?.len().clamp(1, SUM_BLOCK as u64) as usize];
     let (mut size, mut sums) = (0, Vec::new());
     loop {
         let mut n = 0;
@@ -534,6 +540,11 @@ impl EngineCore {
         gone.into_iter().for_each(Replaced::remove);
     }
 
+    #[cfg(test)]
+    pub(crate) fn copies_forget_sums(&self) {
+        self.copies.state.lock().sums.clear();
+    }
+
     /// How many copies follow this index, and how many bytes of replaced files are kept for them.
     pub fn copies(&self) -> (usize, u64) {
         let state = self.copies.state.lock();
@@ -569,8 +580,14 @@ impl Frames {
             write(&self.start[..whole])?;
             self.start.drain(..whole);
         }
-        if self.start.len() > MAX_ENTRY_BYTES || self.added > MAX_LOG_BYTES {
+        if self.added > MAX_LOG_BYTES {
             return Err(untrusted("a log without an end"));
+        }
+        // Would be gone if it was whole and right. Waiting for more would not help.
+        if let Some(len) = self.start.first_chunk().map(|n| u32::from_le_bytes(*n) as usize) {
+            if len > MAX_ENTRY_BYTES || self.start.len() >= WAL_FRAME_HEAD + len {
+                return Err(untrusted("a damaged log"));
+            }
         }
         Ok(())
     }

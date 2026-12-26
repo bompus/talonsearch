@@ -52,6 +52,8 @@ A copy fetches the leader's indexes to its own disk, follows every write, and an
 
 **What is copied:** every index of the leader with its settings, also one that is created later. An index in the `indexes` of a copy must have the settings of the leader's, or it is not copied and `problem` names the difference. The leader reads its `source`; a copy ignores it.
 
+**What is not copied:** more than 1,024 indexes, and on Windows and macOS a second index whose name differs only in upper and lower case, or on Windows one named like a device, such as `aux`. `problem` or the log of the copy says so.
+
 **An index with the same name that is already on a copy is replaced** by the leader's. One that the leader deletes stays on the copies, because a leader that has lost its disk looks the same. To delete it there too, stop the copy and delete its folder in `data_dir`.
 
 **When a copy is slow or gone,** the leader does not wait for it. It keeps files that a copy is still fetching for two minutes after the last request, and no more than 1 GiB or the size of the index.

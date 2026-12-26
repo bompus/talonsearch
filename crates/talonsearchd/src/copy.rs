@@ -12,6 +12,7 @@ use serde::Serialize;
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, ErrorKind, Write};
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -25,8 +26,10 @@ const LONGEST_PAUSE: Duration = Duration::from_secs(5);
 const LOOK_FOR_INDEXES: Duration = Duration::from_secs(2);
 const MAX_NAMES_BYTES: usize = 1 << 20;
 const MAX_STATE_BYTES: usize = 16 << 20;
-/// Each index takes a thread and a connection.
+/// Each index takes a thread and a connection, also one that the leader does not have any more.
 const MAX_INDEXES: usize = 1024;
+/// Whether the names of files usually differ in more than upper and lower case here.
+const FOLDS_CASE: bool = cfg!(any(windows, target_os = "macos"));
 
 /// How one copy is doing.
 #[derive(Default)]
@@ -56,6 +59,25 @@ pub(crate) struct Copying(Mutex<BTreeMap<String, Arc<Progress>>>);
 impl Copying {
     pub(crate) fn has(&self, name: &str) -> bool {
         self.0.lock().contains_key(name)
+    }
+
+    /// Why an index of the leader cannot have a directory here, if it cannot. `on_windows` and
+    /// `folds_case` say what kind of system this is.
+    fn refusal(&self, name: &str, on_windows: bool, folds_case: bool) -> Option<String> {
+        let devices = ["con", "prn", "aux", "nul"];
+        let lower = name.to_ascii_lowercase();
+        let port = lower.strip_prefix("com").or_else(|| lower.strip_prefix("lpt"));
+        let is_port = port.is_some_and(|n| n.len() == 1 && n.as_bytes()[0].is_ascii_digit());
+        if on_windows && (devices.contains(&&*lower) || is_port) {
+            return Some("Windows keeps this name for a device".to_owned());
+        }
+        let known = self.0.lock();
+        let other = known.keys().find(|k| folds_case && k.eq_ignore_ascii_case(name))?;
+        Some(format!("this system takes its name for that of index '{other}'"))
+    }
+
+    fn is_full(&self) -> bool {
+        self.0.lock().len() >= MAX_INDEXES
     }
 
     pub(crate) fn health(&self) -> Vec<CopyHealth> {
@@ -120,13 +142,25 @@ pub(crate) fn start(reg: &Arc<IndexRegistry>, dirs: Vec<(String, CopyDir)>) {
             let names = client.get("/cluster/indexes", MAX_NAMES_BYTES).and_then(|raw| {
                 check_format(&raw)?;
                 let names: Names = serde_json::from_slice(&raw)?;
-                if names.indexes.len() > MAX_INDEXES {
-                    return Err(io::Error::other(format!(
-                        "the leader has {} indexes; copies work for up to {MAX_INDEXES}",
-                        names.indexes.len()
-                    )));
+                for name in names.indexes {
+                    if !is_valid_index_name(&name) || cluster.copying.has(&name) {
+                        continue;
+                    }
+                    if cluster.copying.is_full() {
+                        return Err(io::Error::other(format!(
+                            "copies work for up to {MAX_INDEXES} indexes; '{name}' is not copied"
+                        )));
+                    }
+                    if let Some(why) = cluster.copying.refusal(&name, cfg!(windows), FOLDS_CASE) {
+                        eprintln!("talonsearchd: index '{name}' cannot be copied: {why}");
+                        let refused =
+                            Progress { problem: Mutex::new(Some(why)), ..Progress::default() };
+                        cluster.copying.0.lock().insert(name, Arc::new(refused));
+                        continue;
+                    }
+                    follow(&reg, name, None);
                 }
-                Ok(names.indexes)
+                Ok(())
             });
             let now = names.as_ref().err().map(ToString::to_string);
             if now != problem {
@@ -135,11 +169,6 @@ pub(crate) fn start(reg: &Arc<IndexRegistry>, dirs: Vec<(String, CopyDir)>) {
                     None => eprintln!("talonsearchd: {leader} answers again"),
                 }
                 problem = now;
-            }
-            for name in names.unwrap_or_default() {
-                if is_valid_index_name(&name) && !cluster.copying.has(&name) {
-                    follow(&reg, name, None);
-                }
             }
             thread::sleep(LOOK_FOR_INDEXES);
         }
@@ -254,7 +283,7 @@ impl Copy {
     fn run(mut self) {
         let (mut pause, mut fetched) = (FIRST_PAUSE, 0);
         loop {
-            match self.round() {
+            match self.guarded_round() {
                 Ok(()) => {
                     pause = FIRST_PAUSE;
                     if self.progress.problem.lock().take().is_some() {
@@ -284,6 +313,16 @@ impl Copy {
                 }
             }
         }
+    }
+
+    /// A round in which a panic, too, is only something to try again. Otherwise nothing would follow the
+    /// leader any more, while searches went on.
+    fn guarded_round(&mut self) -> io::Result<()> {
+        catch_unwind(AssertUnwindSafe(|| self.round())).unwrap_or_else(|_| {
+            // It is read from the disk again.
+            self.dir = None;
+            Err(io::Error::other("following failed in a way that it should not; see the log"))
+        })
     }
 
     fn round(&mut self) -> io::Result<()> {
@@ -335,7 +374,17 @@ impl Copy {
         };
         let taken = loop {
             let Some(dir) = &mut self.dir else { return Ok(false) };
-            if let Err(e) = dir.add_log(part.bytes()) {
+            let had = dir.log_position().map_or(len, |(_, from)| from);
+            let left = len.checked_sub(had).filter(|left| part.bytes().len() as u64 <= *left);
+            let Some(left) = left else {
+                break Err(io::Error::new(
+                    ErrorKind::InvalidData,
+                    "the leader sent more log than it has",
+                ));
+            };
+            // Little is not worth asking the system each time. It says so itself when it is too much.
+            let room = if left > PART as u64 { check_space(dir.root(), left) } else { Ok(()) };
+            if let Err(e) = room.and_then(|()| dir.add_log(part.bytes())) {
                 break Err(e);
             }
             let from = dir.log_position().map_or(len, |(_, from)| from);
@@ -430,6 +479,8 @@ impl Copy {
         if !self.needs_reader {
             return Ok(());
         }
+        #[cfg(test)]
+        assert!(!tests::PANIC_TO_SERVE.replace(false), "injected");
         #[cfg(test)]
         if tests::FAIL_TO_SERVE.replace(false) {
             return Err(io::Error::other("injected"));
@@ -546,6 +597,8 @@ mod tests {
     thread_local! {
         /// The next attempt on this thread to open a copy for searches fails.
         pub(super) static FAIL_TO_SERVE: Cell<bool> = const { Cell::new(false) };
+        /// The same, with a panic.
+        pub(super) static PANIC_TO_SERVE: Cell<bool> = const { Cell::new(false) };
     }
 
     struct Dir(PathBuf);
@@ -586,6 +639,40 @@ mod tests {
 
     fn doc(id: u64, title: &str) -> DocInput {
         DocInput { id, title: title.into(), ..DocInput::default() }
+    }
+
+    #[test]
+    fn a_panic_does_not_end_the_following() {
+        let (leader, mut copy, _dir) = leader_and_copy("panic");
+        let docs = leader.create_or_build("docs", IndexSchema::default(), None, 1).unwrap();
+        docs.upsert_live(doc(1, "one")).unwrap();
+        PANIC_TO_SERVE.set(true);
+        assert!(copy.guarded_round().unwrap_err().to_string().contains("see the log"));
+        copy.at = None;
+        copy.guarded_round().unwrap();
+        docs.upsert_live(doc(2, "two")).unwrap();
+        copy.guarded_round().unwrap();
+        assert_eq!(copy.reg.get("docs").unwrap().get_doc(2).unwrap().unwrap().title, "two");
+    }
+
+    #[test]
+    fn names_that_the_system_cannot_tell_apart_are_not_copied() {
+        let copying = Copying::default();
+        for name in ["docs", "aux1", "Notes"] {
+            assert_eq!(copying.refusal(name, true, true), None, "{name}");
+            copying.0.lock().insert(name.to_owned(), Arc::default());
+        }
+        for name in ["DOCS", "Docs", "notes"] {
+            assert!(copying.refusal(name, false, true).is_some(), "{name}");
+            assert_eq!(copying.refusal(name, false, false), None, "{name}");
+        }
+        for name in ["CON", "nul", "Com1", "LPT9", "aux"] {
+            assert!(copying.refusal(name, true, false).is_some(), "{name}");
+            assert_eq!(copying.refusal(name, false, true), None, "{name}");
+        }
+        for name in ["com", "com10", "console", "lptx"] {
+            assert_eq!(copying.refusal(name, true, true), None, "{name}");
+        }
     }
 
     #[test]

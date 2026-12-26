@@ -327,15 +327,16 @@ impl CopyDir {
         Ok(&self.sums[name])
     }
 
-    /// Finds an unfinished segment among `here`. The first file that is fetched tells what a segment is
-    /// going to be.
-    fn find_unfinished(&self, files: &[CopyFile], here: &[String]) -> Option<String> {
-        let meta = files.iter().find(|f| f.name == "meta.json")?;
-        let is_it = |name: &&String| {
-            let path = self.root.join(name).join(&meta.name);
-            file_sum(&path).is_ok_and(|s| s == (meta.size, meta.sum))
-        };
-        here.iter().filter(|n| !self.is_used(n)).find(is_it).cloned()
+    /// The segments among `here` that no reader uses, by their `meta.json`. It is fetched first, and so
+    /// tells what an unfinished segment is going to be.
+    fn unfinished(&self, here: &[String]) -> FxHashMap<(u64, u64), Vec<String>> {
+        let mut found: FxHashMap<_, Vec<String>> = FxHashMap::default();
+        for name in here.iter().filter(|n| !self.is_used(n)) {
+            if let Ok(meta) = file_sum(&self.root.join(name).join("meta.json")) {
+                found.entry(meta).or_default().push(name.clone());
+            }
+        }
+        found
     }
 
     /// Whether readers use the segment.
@@ -349,7 +350,11 @@ impl CopyDir {
             let dir = self.root.join(name);
             let has_size =
                 |f: &CopyFile| fs::metadata(dir.join(&f.name)).is_ok_and(|m| m.len() == f.size);
-            if self.is_used(name) && files.iter().all(has_size) && self.sums_of(name)? == files {
+            let may_be = match self.sums.get(name) {
+                Some(known) => known == files,
+                None => files.iter().all(has_size),
+            };
+            if self.is_used(name) && may_be && self.sums_of(name)? == files {
                 return Ok(Some(name.clone()));
             }
         }
@@ -376,12 +381,14 @@ impl CopyDir {
         for e in fs::read_dir(&self.root)? {
             here.extend(e?.file_name().into_string().ok().filter(|n| is_segment_name(n)));
         }
+        let mut unfinished = self.unfinished(&here);
         let mut entries = Vec::with_capacity(state.segments.len());
         let mut missing = Vec::new();
         for s in &state.segments {
             let mut found = self.find_used(&s.files, &here)?;
             if found.is_none() {
-                found = self.find_unfinished(&s.files, &here);
+                let meta = s.files.iter().find(|f| f.name == "meta.json");
+                found = meta.and_then(|m| unfinished.get_mut(&(m.size, m.sum))?.pop());
             }
             let name = match found {
                 Some(name) => name,
@@ -483,7 +490,7 @@ impl CopyDir {
             if self.published < plan.state.log_len {
                 return Err(io::Error::other("the log is not as far as the new state"));
             }
-            if let Some(log) = self.log.as_mut().filter(|l| l.len > self.published) {
+            if let Some(log) = self.log.as_mut().filter(|l| l.received() > self.published) {
                 log.len = self.published;
                 log.undo()?;
             }
@@ -605,7 +612,7 @@ mod tests {
     use super::*;
     use crate::maintenance::tests::fail_sync_after;
     use crate::parser::parse_query;
-    use crate::{DocInput, TalonEngine, KEEP_FOR};
+    use crate::{CopySegment, DocInput, TalonEngine, KEEP_FOR};
     use std::time::Duration;
 
     const COPY: u64 = 7;
@@ -931,6 +938,12 @@ mod tests {
         bad.push(Box::new(|s| s.segments.push(s.segments[0].clone())));
         bad.push(Box::new(|s| s.segments[0].files.retain(|f| f.name != "meta.json")));
         bad.push(Box::new(|s| s.segments[0].files.iter_mut().for_each(|f| f.size = u64::MAX / 2)));
+        bad.push(Box::new(|s| {
+            let one = s.segments[0].clone();
+            s.segments = (1..=4097)
+                .map(|n| CopySegment { name: format!("seg_{n}"), ..one.clone() })
+                .collect();
+        }));
         bad.push(Box::new(|s| s.log_len = u64::MAX));
         bad.push(Box::new(|s| s.avgdl[1] = f32::INFINITY));
         bad.push(Box::new(|s| s.schema.stored = vec![String::new()]));
@@ -963,17 +976,21 @@ mod tests {
         let (len, _) = leader.copy_log(COPY, log, from, 1 << 20, &mut raw).unwrap();
         let mut wrong = raw.clone();
         wrong[40] ^= 1;
-        copy.add_log(&wrong).unwrap();
+        // Found as soon as the entry is there, and nothing of it stays.
+        let damaged = copy.add_log(&wrong).unwrap_err();
+        assert!(damaged.to_string().contains("damaged log"), "{damaged}");
+        assert_eq!(copy.log_position().unwrap(), (log, from));
+        for never_whole in [&u32::MAX.to_le_bytes()[..], &(600u32 << 20).to_le_bytes()] {
+            assert_eq!(copy.add_log(never_whole).unwrap_err().kind(), ErrorKind::InvalidData);
+        }
+        // Whole, but it is not all.
+        copy.add_log(&raw[..raw.len() - 1]).unwrap();
         copy.publish(len.unwrap()).unwrap_err();
         let (_, again) = copy.log_position().unwrap();
         copy.add_log(&raw[(again - from) as usize..]).unwrap();
         copy.publish(len.unwrap()).unwrap();
         let reader = TalonEngine::open_read_only_live(&to).unwrap();
         assert_eq!(content(&reader), content(&leader));
-        // An entry that never ends.
-        copy.add_log(&u32::MAX.to_le_bytes()).unwrap();
-        let more = (0..99).find_map(|_| copy.add_log(&vec![7; 1 << 16]).err());
-        assert_eq!(more.unwrap().kind(), ErrorKind::InvalidData);
         // The leader gives nothing but files of the index.
         for name in
             ["writer.lock", "manifest.json", "../leader/manifest.json", "seg_1", "seg_1/../x"]
@@ -1047,6 +1064,41 @@ mod tests {
         assert_eq!(sizes(&second), was);
         pull(&second, &mut copy, &mut { usize::MAX }).unwrap();
         assert_eq!(reader.get_doc(1).unwrap().unwrap().title, "cup");
+    }
+
+    /// The checksums are right, so the leader has them like this.
+    #[test]
+    fn a_state_that_does_not_open_never_replaces_one_that_does() {
+        let dir = scratch("not_open");
+        let (at, to) = (dir.0.join("leader"), dir.0.join("copy"));
+        let leader = TalonEngine::create_empty(&at, IndexSchema::default()).unwrap();
+        leader.ingest_segment_from_docs(&docs(0..20, 1), 1).unwrap();
+        let mut copy = CopyDir::open(&to).unwrap();
+        pull(&leader, &mut copy, &mut { usize::MAX }).unwrap();
+        let before = content(&leader);
+        let reader = TalonEngine::open_read_only_live(&to).unwrap();
+        leader.upsert_batch_live(docs(10..40, 2)).unwrap();
+        leader.flush_l0(1).unwrap();
+        let entries = EngineCore::read_manifest(&at).unwrap().segments;
+        let last = at.join(&entries.last().unwrap().name);
+        let tomb = at.join(entries[0].tombstone_file.as_ref().unwrap());
+        for file in [last.join("docids.bin"), last.join("roaring.bin"), last.join("dict.zst"), tomb]
+        {
+            let right = fs::read(&file).unwrap();
+            fs::write(&file, vec![b'x'; right.len()]).unwrap();
+            // Another process of the leader, which reads its files anew.
+            leader.copies_forget_sums();
+            pull(&leader, &mut copy, &mut { usize::MAX }).unwrap_err();
+            copy.load().unwrap();
+            copy.remove_unused();
+            assert_eq!(content(&reader), before, "{}", file.display());
+            let new = TalonEngine::open_read_only_live(&to).unwrap();
+            assert_eq!(content(&new), before, "{}", file.display());
+            fs::write(&file, right).unwrap();
+        }
+        leader.copies_forget_sums();
+        pull(&leader, &mut copy, &mut { usize::MAX }).unwrap();
+        assert_eq!(content(&reader), content(&leader));
     }
 
     /// The index has other settings now. Its copy is made beside the old one and takes its place.

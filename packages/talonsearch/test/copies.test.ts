@@ -221,6 +221,21 @@ test("only a server with the secret can copy, and it takes nothing that is wrong
     await same(p, "docs", 400, 60);
     expect(damaged.size).toBeGreaterThan(20);
 
+    // More of the log than the leader says there is.
+    let more = 0;
+    network.tamper = (request, answer) => {
+      const text = answer.toString("latin1");
+      if (!request.includes("/log") || !text.includes("Content-Length: 32\r\n") || more++ > 0) {
+        return answer;
+      }
+      const longer = text.replace("Content-Length: 32\r\n", "Content-Length: 82\r\n");
+      return Buffer.from(longer + "x".repeat(50), "latin1");
+    };
+    await until("the copy says so", async () => copy.log.includes("more log than it has"));
+    network.tamper = undefined;
+    await leader.call("POST", "/indexes/docs/documents", docs(3, 9, 7));
+    await same(p);
+
     // A file that has gone bad on the disk of the copy comes again when that starts.
     await copy.stop();
     const manifest = path.join(copy.dir, "docs/manifest.json");
