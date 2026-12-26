@@ -90,9 +90,10 @@ impl StoredFile {
 impl Backup {
     /// The size of the index, and what its files take in the store, where other backups may share them.
     pub(crate) fn bytes(&self) -> (u64, u64) {
-        self.files.values().fold((0, 0), |(size, stored), f| {
-            (u64::saturating_add(size, f.size), u64::saturating_add(stored, f.stored()))
-        })
+        let size = self.files.values().map(|f| f.size).fold(0, u64::saturating_add);
+        // Segments can share a dictionary, which is stored once.
+        let files: BTreeMap<_, _> = self.files.values().map(|f| (f.name(), f.stored())).collect();
+        (size, files.into_values().fold(0, u64::saturating_add))
     }
 
     fn sha256(&self) -> io::Result<String> {

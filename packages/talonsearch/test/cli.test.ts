@@ -369,19 +369,20 @@ describe("backup and restore", () => {
       const data = fs.readFileSync(file);
       return { file, data, raw: f.packed === undefined ? data : Bun.zstdDecompressSync(data) };
     };
-    let total = 0;
+    // Two segments can have the same dictionary, which is stored once.
+    const sizes = new Map<string, number>();
     for (const [name, f] of files) {
-      const { data, raw } = read(f);
+      const { file, data, raw } = read(f);
       const original = fs.readFileSync(path.join(dir, "data/notes", name));
       expect([name, original.equals(raw), f.size]).toEqual([name, true, raw.length]);
       expect([name, f.packed ?? f.size]).toEqual([name, data.length]);
       if (f.packed !== undefined) {
         expect(f.packed).toBeLessThanOrEqual(f.size * 0.9);
       }
-      total += data.length;
+      sizes.set(file, data.length);
     }
     expect(one).toMatchObject({
-      stored_bytes: total,
+      stored_bytes: [...sizes.values()].reduce((s, n) => s + n, 0),
       bytes: files.reduce((s, [, f]) => s + f.size, 0),
     });
 
