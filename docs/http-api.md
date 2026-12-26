@@ -8,7 +8,7 @@ talonsearchd \
   --cors-origin https://app.example.com
 ```
 
-- **No built-in authentication:** `talonsearchd` binds `127.0.0.1` by default and exposes index/document write routes without auth. Keep it on loopback or a local Unix socket, or put `talonsearch/handler` or an authenticated reverse proxy in front ([SECURITY.md](../SECURITY.md)).
+- **No built-in authentication:** `talonsearchd` binds `127.0.0.1` by default ([not in the Docker image](install.md#the-server-in-docker)) and exposes index/document write routes without auth. Keep it on loopback or a local Unix socket, or put `talonsearch/handler` or an authenticated reverse proxy in front ([SECURITY.md](../SECURITY.md)).
 - Start with `--read-only-live` (`TALONSEARCH_READ_ONLY_LIVE=1`) when serving an index directory owned by `talonsearch-pg-cdc` or `talonsearch-mysql-cdc` (avoids `writer.lock` conflict and syncs live via `state.shm`).
 - HTTP limits: `64 MiB` max body, `64 KiB` max headers, `60 s` total read deadline, `30 s` write timeout, up to `10,000` concurrent idle keep-alive sockets on Unix (`1,024` on Windows); `Transfer-Encoding: chunked` returns `501` (send `Content-Length`). Error JSON always includes `{"ok":false,"code":"<machine_code>","error":"<message>"}`.
 

@@ -234,7 +234,7 @@ The [overview](docs/README.md) lists every page: filling an index, searching, ru
 
 ## Security
 
-`talonsearchd` has no built-in authentication and binds `127.0.0.1:7700` by default. Keep it on loopback or a local Unix socket, or front it with `talonsearch/handler` (using `authorize` to enforce per-tenant ACLs) or an authenticated reverse proxy. See [SECURITY.md](SECURITY.md) for reporting vulnerabilities.
+`talonsearchd` has no built-in authentication and binds `127.0.0.1:7700` by default. In the Docker image it listens on every address of the container, so other containers on its network can reach it, and with `--network host` the machine's network can too: [who can reach it](docs/install.md#the-server-in-docker). Keep it on loopback or a local Unix socket, or front it with `talonsearch/handler` (using `authorize` to enforce per-tenant ACLs) or an authenticated reverse proxy. See [SECURITY.md](SECURITY.md) for reporting vulnerabilities.
 
 ## Development
 

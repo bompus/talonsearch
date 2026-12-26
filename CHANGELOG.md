@@ -23,3 +23,4 @@ The first release.
 - **On a web page:** `talonsearch/handler` makes a search route, with an `authorize` function that adds each visitor's filters.
 - **`talonsearch` command:** `init`, `check`, `import`, `sync`, `serve` and `search`, set up by one `talonsearch.json`. `import` reads JSON, JSONL and CSV, also packed with zstd.
 - **Backups:** `backup`, `list-backups` and `restore`, while an index is being served.
+- **Ready to install:** the engine is in the npm package and in the Python wheels for Linux, macOS and Windows. The server is also a Docker image, `ghcr.io/bompus/talonsearch`, for x86-64 and ARM. Archives have the programs, and the library that PHP and Go load.

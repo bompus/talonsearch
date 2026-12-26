@@ -17,29 +17,51 @@ package main
 import (
 	"context"
 	"fmt"
+	"log"
+
 	talonsearch "github.com/bompus/talonsearch/packages/go"
 )
 
 func main() {
-	// Option A: Zero-IPC live reader synced via state.shm (requires CGO_ENABLED=1 + libtalonsearch_ffi)
-	live, err := talonsearch.OpenReadOnlyLive("./data/articles", nil)
-	if err == nil {
-		defer live.Close()
-		tenant7 := uint32(7)
-		res, _ := live.Search("family | leave", &talonsearch.SearchOptions{
-			Limit:  20,
-			Filter: &talonsearch.FilterSpec{TenantID: &tenant7, Status: "active"},
-		})
-		fmt.Println(len(res.Hits), res.TotalHits)
+	if err := searchLive(); err != nil {
+		log.Println("in process:", err)
 	}
+	if err := searchServer(); err != nil {
+		log.Println("over HTTP:", err)
+	}
+}
 
-	// Option B: Pure-Go zero-CGO HTTP/1.1 or Unix socket client
+// Option A: Zero-IPC live reader synced via state.shm (requires CGO_ENABLED=1 + libtalonsearch_ffi)
+func searchLive() error {
+	live, err := talonsearch.OpenReadOnlyLive("./data/articles", nil)
+	if err != nil {
+		return err
+	}
+	defer live.Close()
+	tenant7 := uint32(7)
+	res, err := live.Search("family | leave", &talonsearch.SearchOptions{
+		Limit:  20,
+		Filter: &talonsearch.FilterSpec{TenantID: &tenant7, Status: "active"},
+	})
+	if err != nil {
+		return err
+	}
+	fmt.Println(len(res.Hits), res.TotalHits)
+	return nil
+}
+
+// Option B: Pure-Go zero-CGO HTTP/1.1 or Unix socket client
+func searchServer() error {
 	client := talonsearch.NewTalonHttpClient("", talonsearch.WithUnixSocket("/tmp/talonsearch.sock"))
 	defer client.Close()
-	res, _ := client.Search(context.Background(), "articles", `"paid family leave"`, &talonsearch.SearchOptions{
+	res, err := client.Search(context.Background(), "articles", `"paid family leave"`, &talonsearch.SearchOptions{
 		HighlightBody: true,
 	})
+	if err != nil {
+		return err
+	}
 	fmt.Println(len(res.Hits), res.TotalHits)
+	return nil
 }
 ```
 

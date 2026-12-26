@@ -8,7 +8,13 @@ cd ~/talonsearch
 cargo build --release --workspace
 ```
 
-The programs `talonsearch` and `talonsearchd` are now in `~/talonsearch/target/release`. They need no installation: run them from there, or copy them to a folder in your `PATH`.
+The programs `talonsearch` and `talonsearchd` are now in `~/talonsearch/target/release`. They need no installation. Call them by that path from the folder of your project, or copy them to a folder in your `PATH`.
+
+Keep your data out of `~/talonsearch`, so that you can delete or replace that folder. A program puts its indexes in the folder it is started in, unless you name another:
+
+```bash
+~/talonsearch/target/release/talonsearchd --data-dir ~/talonsearch-data
+```
 
 ## The library
 
@@ -16,10 +22,14 @@ To search inside your app, TalonSearch loads one file: `libtalonsearch_ffi.so` o
 
 ```bash
 mkdir -p ~/.local/lib
-cp ~/talonsearch/target/release/libtalonsearch_ffi.so ~/.local/lib/ # macOS: libtalonsearch_ffi.dylib
+cd ~/.local/lib
+cp ~/talonsearch/target/release/libtalonsearch_ffi.so new.so # macOS: .dylib in place of .so
+mv new.so libtalonsearch_ffi.so
 ```
 
-`/usr/local/lib` works too, in every language but TypeScript, and is the place for a PHP or Python web server that runs as another user. If the file is somewhere else, set `TALONSEARCH_LIB_PATH` to its path. Copy it again whenever you update TalonSearch, because the library and the client belong to the same version.
+Do the same after each update of TalonSearch, because the library and the client belong to the same version. Don't copy straight over the old file: a program that has it open can crash. If you used `scripts/install-local.sh`, run that again instead; it has a folder for each version.
+
+`/usr/local/lib` works too, in every language but TypeScript, and is the place for a PHP or Python web server that runs as another user. If the file is somewhere else, set `TALONSEARCH_LIB_PATH` to its path.
 
 An app that only talks to a server does not need the library.
 
@@ -91,6 +101,33 @@ fn main() -> std::io::Result<()> {
 
 Load `~/talonsearch/target/release/libtalonsearch_sqlite` as an extension: [TalonSearch inside SQLite](sqlite.md).
 
+## The server in Docker
+
+This makes the image from the programs that you built, on Linux. On an ARM machine, write `linux-arm64`:
+
+```bash
+cd ~/talonsearch
+bash scripts/make-archive.sh target/release linux-x64 target/image
+docker build --build-arg VERSION=0.1.0 -t talonsearch --build-context health=docker -f docker/Dockerfile target/image
+docker run -d --name talonsearch -p 127.0.0.1:7700:7700 -v talonsearch:/data talonsearch
+```
+
+The indexes are in the volume `talonsearch`.
+
+**Who can reach it:** the server has no login. Outside a container it listens on loopback only. In this image it listens on every address of the container, because `-p` could not reach it otherwise. Whoever reaches it can read, change and delete every index:
+
+- `-p 127.0.0.1:7700:7700` lets in only programs on this machine. `-p 7700:7700` lets in your whole network.
+- Other containers on the same Docker network can always reach it, with or without `-p`. Give it a network of its own, shared only with your app.
+- With `--network host` it listens on every address of the machine. Add `-e TALONSEARCH_HTTP=127.0.0.1:7700` there.
+
 ## Remove it
 
-Remove the package with the tool that added it, then delete `~/.local/lib/libtalonsearch_ffi.so` and `~/talonsearch`. Your indexes are in the folders that you chose for them.
+1. Remove the package with the tool that added it.
+2. Delete `~/.local/lib/libtalonsearch_ffi.so`.
+3. Look for your own data in `~/talonsearch`, and move what this prints somewhere else. `schema.json` marks the folder of an index:
+
+   ```bash
+   find ~/talonsearch -name node_modules -prune -o \( -name schema.json -o -name talonsearch.json \) -print
+   ```
+
+4. Delete `~/talonsearch`. Indexes in other folders stay, and so does the Docker volume.
