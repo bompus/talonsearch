@@ -11,3 +11,5 @@ INSERT INTO docs(rowid, tenant_id, category, status, year, code, title, body)
   VALUES (1, 7, 'law', 'active', 2026, 'LAW-1', 'Paid Family Leave', 'Employees qualify for paid family leave.');
 SELECT rowid, score, title, snippet FROM docs WHERE docs MATCH 'family leave' AND tenant_id = 7 LIMIT 10;
 ```
+
+A statement reads the table as it was when it began. Writes before its last row, by this connection or another process, do not add, repeat or skip a row. A join, or `IN` on a column, can read the table more than once, each time as it is then.

@@ -276,6 +276,61 @@ def main() -> int:
         ).fetchall()
         assert len(lim_rows) == 1150, f"expected 1150 rows with LIMIT 1150, got {len(lim_rows)}"
 
+        # OFFSET counts the rows that the statement finds, also with conditions that SQLite checks itself.
+        for where, order in (
+            ("tenant_id = 77", ""),
+            ("docs MATCH 'bulkmarker'", ""),
+            ("docs MATCH 'bulkmarker'", " ORDER BY rowid DESC"),
+            ("docs MATCH 'bulkmarker'", " ORDER BY title DESC"),
+            ("docs MATCH 'bulkmarker' AND title LIKE '%7%'", ""),
+            ("docs MATCH 'bulkmarker' AND rowid % 2 = 0", " ORDER BY rowid"),
+            ("tenant_id IN (10, 77)", ""),
+        ):
+            sql = f"SELECT rowid, title FROM docs WHERE {where}{order}"
+            rows = con.execute(sql).fetchall()
+            for limit, offset in ((5, 0), (5, 3), (1100, 40), (-1, 300), (10, 5000)):
+                got = con.execute(f"{sql} LIMIT {limit} OFFSET {offset}").fetchall()
+                end = None if limit < 0 else offset + limit
+                assert got == rows[offset:end], f"{sql} LIMIT {limit} OFFSET {offset}"
+        assert con.execute("SELECT rowid FROM docs WHERE rowid = 1 LIMIT 1 OFFSET 1").fetchall() == []
+        # The parts of a UNION ALL share one OFFSET.
+        parts = "SELECT rowid FROM docs WHERE tenant_id = 10 UNION ALL SELECT rowid FROM docs WHERE tenant_id = 77"
+        rows = con.execute(parts).fetchall()
+        for offset in (1, 3, 20, 700):
+            got = con.execute(f"{parts} LIMIT 5 OFFSET {offset}").fetchall()
+            assert got == rows[offset : offset + 5], f"UNION ALL OFFSET {offset}: {got}"
+
+        # Writes by either connection while a statement is read change none of its rows.
+        new_id = 3000
+        for sql in (
+            "SELECT rowid, title FROM {t} WHERE tenant_id = 77",
+            "SELECT rowid, title FROM {t} WHERE tenant_id = 77 ORDER BY rowid DESC",
+            "SELECT rowid, score, title FROM {t} WHERE {t} MATCH 'bulkmarker'",
+            "SELECT rowid, year, title FROM {t} WHERE {t} MATCH 'bulkmarker' ORDER BY year",
+        ):
+            for reader, table in ((con, "docs"), (con2, "docs_ro")):
+                before = reader.execute(sql.format(t=table)).fetchall()
+                assert len(before) > 1200, len(before)
+                cur = reader.execute(sql.format(t=table))
+                rows = cur.fetchmany(10)
+                last = before[-1][0]
+                con.execute("UPDATE docs SET title = title || '!', year = 2030 WHERE rowid = ?", (last,))
+                con.execute("DELETE FROM docs WHERE rowid = ?", (before[-2][0],))
+                con.execute(
+                    "INSERT INTO docs(rowid, tenant_id, title, body) VALUES (?, 77, 'New', 'bulkmarker')",
+                    (new_id,),
+                )
+                new_id += 1
+                rows += cur.fetchall()
+                assert rows == before, f"{sql} on {table}"
+                after = reader.execute(sql.format(t=table)).fetchall()
+                assert after != before and len(after) == len(before), f"{sql} on {table}"
+
+        # A statement that is not read to its end.
+        cur = con.execute("SELECT rowid FROM docs WHERE docs MATCH 'bulkmarker'")
+        assert len(cur.fetchmany(300)) == 300
+        cur.close()
+
         con2.close()
         con.close()
 
