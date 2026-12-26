@@ -278,9 +278,11 @@ impl MysqlCdcProcessor {
                     self.commit_tx(header.next_position)?;
                 } else if trimmed.eq_ignore_ascii_case("ROLLBACK") {
                     self.targets.roll_back();
-                } else if trimmed.get(..8).is_some_and(|p| p.eq_ignore_ascii_case("TRUNCATE")) {
+                } else if let Some(sql) = Some(skip_gap(trimmed))
+                    .filter(|s| s.get(..8).is_some_and(|p| p.eq_ignore_ascii_case("TRUNCATE")))
+                {
                     self.stats.truncates += 1;
-                    self.apply_truncate(&schema, trimmed)?;
+                    self.apply_truncate(&schema, sql)?;
                 }
             }
             BinlogEvent::Xid { .. } => {
@@ -461,21 +463,22 @@ impl MysqlCdcProcessor {
     }
 }
 
-/// Reads the table, and its database when given, from `TRUNCATE [TABLE] [db.]name`.
-fn truncate_target(sql: &str) -> Option<(Option<String>, String)> {
-    /// Skips white space and comments.
-    fn gap(mut s: &str) -> &str {
-        loop {
-            s = s.trim_start();
-            if let Some(rest) = s.strip_prefix("/*") {
-                s = rest.split_once("*/").map_or("", |(_, after)| after);
-            } else if s.starts_with('#') || s.starts_with("-- ") {
-                s = s.split_once('\n').map_or("", |(_, after)| after);
-            } else {
-                return s;
-            }
+/// Skips white space and comments.
+fn skip_gap(mut s: &str) -> &str {
+    loop {
+        s = s.trim_start();
+        if let Some(rest) = s.strip_prefix("/*") {
+            s = rest.split_once("*/").map_or("", |(_, after)| after);
+        } else if s.starts_with('#') || s.starts_with("-- ") {
+            s = s.split_once('\n').map_or("", |(_, after)| after);
+        } else {
+            return s;
         }
     }
+}
+
+/// Reads the table, and its database when given, from `TRUNCATE [TABLE] [db.]name`.
+fn truncate_target(sql: &str) -> Option<(Option<String>, String)> {
     /// Reads one name, quoted or plain, and returns what follows it.
     fn name(s: &str) -> Option<(String, &str)> {
         let quote = s.chars().next().filter(|c| matches!(c, '`' | '"'));
@@ -501,23 +504,23 @@ fn truncate_target(sql: &str) -> Option<(Option<String>, String)> {
             rest = more;
         }
     }
-    let after = gap(gap(sql).get(8..)?);
+    let after = skip_gap(skip_gap(sql).get(8..)?);
     // `TRUNCATE table` empties a table only when a name follows, so the word is never the name.
     let word = name(after).filter(|(w, _)| w.eq_ignore_ascii_case("TABLE"));
     let after = match word {
-        Some((_, rest)) if !after.starts_with(['`', '"']) => gap(rest),
+        Some((_, rest)) if !after.starts_with(['`', '"']) => skip_gap(rest),
         _ => after,
     };
     let (first, rest) = name(after)?;
-    let (db, table, rest) = match gap(rest).strip_prefix('.') {
+    let (db, table, rest) = match skip_gap(rest).strip_prefix('.') {
         Some(rest) => {
-            let (table, rest) = name(gap(rest))?;
+            let (table, rest) = name(skip_gap(rest))?;
             (Some(first), table, rest)
         }
         None => (None, first, rest),
     };
     // Anything else touching the name means it was not read whole.
-    let whole = rest.is_empty() || rest.starts_with([';', '/', '#']) || gap(rest) != rest;
+    let whole = rest.is_empty() || rest.starts_with([';', '/', '#']) || skip_gap(rest) != rest;
     whole.then_some((db, table))
 }
 
@@ -920,7 +923,7 @@ mod tests {
             Arc::new(TalonEngine::create_empty(&dir.join("i"), IndexSchema::default()).unwrap());
         let map =
             TableMapping { schema: "app".into(), table: "t".into(), ..TableMapping::default() };
-        let proc = MysqlCdcProcessor::new_multi(
+        let mut proc = MysqlCdcProcessor::new_multi(
             vec![(map, Arc::clone(&engine))],
             Some(dir.join("binlog.checkpoint")),
         )
@@ -933,6 +936,11 @@ mod tests {
         assert_eq!(proc.copy_from(at(30)).unwrap(), at(20));
         proc.end_copy().unwrap();
         assert_eq!(proc.copy_from(at(40)).unwrap(), at(40));
+
+        // A comment in front hides no TRUNCATE.
+        proc.apply_raw_event(&fde_crc32_frame()).unwrap();
+        proc.apply_raw_event(&query_frame("app", "/* x */ -- y\n truncate t", 50)).unwrap();
+        assert!(engine.get_doc(1).is_none());
         drop((proc, engine));
         let _ = fs::remove_dir_all(&dir);
     }

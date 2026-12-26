@@ -162,6 +162,23 @@ describe.skipIf(!MARIADB_DIR)("MariaDB, rare cases", () => {
     }
   }, 30_000);
 
+  test("a TRUNCATE after a comment empties the index too", async () => {
+    db.exec("CREATE TABLE tagged (id int PRIMARY KEY, title text)");
+    db.exec("INSERT INTO tagged VALUES (1, 'Gone')");
+    const dir = served("tagged", []);
+    const p = start("talonsearch", ["serve"], dir, db.url);
+    try {
+      await p.says("following changes");
+      db.exec("/* app:shop */ TRUNCATE TABLE tagged");
+      db.exec("INSERT INTO tagged VALUES (2, 'Later')");
+      const index = path.join(dir, "talonsearch-data/tagged");
+      await until(p.log, async () => documents(index)["2"]);
+      expect(titles(index)).toEqual(["Later"]);
+    } finally {
+      await p.stop();
+    }
+  }, 30_000);
+
   test("a bit column that marks deleted rows reads the same in a copy", async () => {
     db.exec("CREATE TABLE flagged (id int PRIMARY KEY, title text, deleted bit(1))");
     db.exec("INSERT INTO flagged VALUES (1, 'Kept', b'0'), (2, 'Hidden', b'1')");
