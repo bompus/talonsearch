@@ -182,18 +182,45 @@ impl Database {
         }
     }
 
-    /// Reads documents from a source, stopping after `limit` when given. Fails when a query returns an ID
-    /// again, as a join does without `GROUP BY`: only one of the rows could be kept.
+    /// Whether the name in `table` is that of a view, which may return an ID more than once, as a query may.
+    fn is_view(&self, schema: &str, table: &str) -> io::Result<bool> {
+        let (schema, table) = (quote_literal(schema), quote_literal(table));
+        let views = match self {
+            Self::Pg(_) => format!(
+                "SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
+                 WHERE n.nspname = {schema} AND c.relname = {table} AND c.relkind IN ('v', 'm')"
+            ),
+            Self::Mysql(_) => format!(
+                "SELECT 1 FROM INFORMATION_SCHEMA.VIEWS \
+                 WHERE TABLE_SCHEMA = {schema} AND TABLE_NAME = {table}"
+            ),
+        };
+        Ok(!self.rows(&views)?.is_empty())
+    }
+
+    /// Reads documents from a source, stopping after `limit` when given. A query or a view is read to its
+    /// end, and fails when it returns an ID again, as a join does without `GROUP BY`: only one of the rows
+    /// could be kept.
     pub(crate) fn read_docs(
         &self,
         src: &Source,
         mapper: &Arc<DocMapper>,
-        limit: Option<usize>,
+        mut limit: Option<usize>,
         mut on_doc: impl FnMut(DocInput) -> io::Result<()>,
     ) -> io::Result<()> {
         let reader = RowReader::for_index(mapper, src.soft_delete.clone());
         let ignore_case = matches!(self, Self::Mysql(_));
         let label = src.describe();
+        let has_unique_ids = match (&src.query, &src.table) {
+            (None, Some(t)) => {
+                let (schema, table) = self.table_parts(t)?;
+                !self.is_view(&schema, &table)?
+            }
+            _ => false,
+        };
+        if !has_unique_ids {
+            limit = None;
+        }
         let sql = match (&src.query, &src.table) {
             (Some(q), _) => q.trim().trim_end_matches(';').to_owned(),
             (None, Some(t)) => {
@@ -237,10 +264,10 @@ impl Database {
                 return Ok(());
             }
             let doc = reader.read_doc(layout, cell)?;
-            if src.query.is_some() && !ids.insert(doc.id) {
+            if !has_unique_ids && !ids.insert(doc.id) {
                 let id = if doc.key.is_empty() { doc.id.to_string() } else { doc.key };
                 return Err(fail(format!(
-                    "the query returns the ID {id} more than once, and an index keeps one row for each; put the rows of an ID together, as with GROUP BY and {}",
+                    "{label} returns the ID {id} more than once, and an index keeps one row for each; put the rows of an ID together, as with GROUP BY and {}",
                     if ignore_case { "GROUP_CONCAT" } else { "string_agg" }
                 )));
             }

@@ -574,13 +574,31 @@ export function databaseSuite(
       expect(run(good, ["check"], env).json.ok).toBe(true);
       expect(run(good, ["sync"], env).json.indexes[0].written).toBe(2);
       const bad = joined("tag");
-      const why = "the query returns the ID p2 more than once";
+      const why = "returns the ID p2 more than once";
       expect(run(bad, ["check"], env).json.indexes[0].error).toContain(why);
       expect(run(bad, ["sync"], env).err).toContain(why);
       // What was there stays.
       expect(run(bad, ["search", "posts", "green"]).json.total_hits).toBe(1);
       expect(run(bad, ["sync", "--rebuild"], env).err).toContain(why);
       expect(run(bad, ["search", "posts", "blue"]).json.total_hits).toBe(1);
+
+      // The same as a view.
+      db.exec(
+        "CREATE VIEW tagged AS SELECT p.id, p.title, t.tag AS tags FROM posts p JOIN tags t ON t.post = p.id",
+      );
+      const view = project(`twice-view-${label}`, {
+        indexes: {
+          posts: {
+            ...{ id_type: "string", fields: { body: "tags" } },
+            source: { url: "$DATABASE_URL", table: "tagged", every: "1h" },
+          },
+        },
+      });
+      expect(run(view, ["check"], env).json.indexes[0].error).toContain(`table tagged ${why}`);
+      expect(run(view, ["sync"], env).err).toContain(why);
+      db.exec("DELETE FROM tags WHERE tag = 'blue'");
+      expect(run(view, ["check"], env).json.ok).toBe(true);
+      expect(run(view, ["sync"], env).json.indexes[0].written).toBe(2);
     }, 30_000);
 
     test.skipIf(pg)(

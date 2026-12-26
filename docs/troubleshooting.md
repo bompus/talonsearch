@@ -58,7 +58,7 @@ You asked to replace everything with an empty file or an empty query, which usua
 
 ## Following a database
 
-Run `talonsearch check` first. It reads three rows from each source, changes nothing, and shows an `error` for each source that cannot be read. Of a `query` it reads all rows, to find an ID that comes twice.
+Run `talonsearch check` first. It reads three rows from each source, changes nothing, and shows an `error` for each source that cannot be read. Of a `query` or a view it reads all rows, to find an ID that comes twice.
 
 ### `environment variable DATABASE_URL is not set`
 
