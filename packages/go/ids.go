@@ -20,9 +20,9 @@ type IDsOptions struct {
 	// CorrectTypos and StrictSyntax do what they do in SearchOptions.
 	CorrectTypos bool `json:"correct_typos,omitempty"`
 	StrictSyntax bool `json:"strict_syntax,omitempty"`
-	// Limit is the most IDs to return, and all when it is 0. When fewer come back than TotalHits, you do
-	// not have all of them.
-	Limit int `json:"limit,omitempty"`
+	// Limit is the most IDs to return: all when it is nil, and none when it points to 0, which only counts.
+	// When fewer come back than TotalHits, you do not have all of them.
+	Limit *uint64 `json:"limit,omitempty"`
 }
 
 // MatchingIDs has the IDs of the documents that a search matches, not ranked.

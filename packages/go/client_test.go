@@ -341,12 +341,15 @@ func exerciseMapped(t *testing.T, idx mappedIndex) {
 	if _, err := idx.complete("mu", &CompleteOptions{Filter: &FilterSpec{Fields: map[string]any{"account_id": nil}}}); err == nil {
 		t.Fatal("a nil filter value must fail closed in complete")
 	}
-	found, err := idx.searchIDs("item", &IDsOptions{Limit: 2})
-	must(err)
-	if len(found.Keys) != 2 || found.IDs != nil || found.TotalHits != 3 {
-		t.Fatalf("some of the matching IDs: %+v", found)
+	zero, two := uint64(0), uint64(2)
+	for want, limit := range map[int]*uint64{0: &zero, 2: &two, 3: nil} {
+		found, err := idx.searchIDs("item", &IDsOptions{Limit: limit})
+		must(err)
+		if len(found.Keys) != want || found.IDs != nil || found.TotalHits != 3 {
+			t.Fatalf("%d of the matching IDs: %+v", want, found)
+		}
 	}
-	found, err = idx.searchIDs("", &IDsOptions{Structured: map[string]any{"kind": "prefix", "prefix": "enam"}})
+	found, err := idx.searchIDs("", &IDsOptions{Structured: map[string]any{"kind": "prefix", "prefix": "enam"}})
 	if err != nil || fmt.Sprint(found.Keys) != "["+mug.UUID+"]" {
 		t.Fatalf("all matching IDs: %+v %v", found, err)
 	}
