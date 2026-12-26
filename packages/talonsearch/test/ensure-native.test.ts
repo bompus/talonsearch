@@ -3,6 +3,7 @@ import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { withoutGitVariables } from "../../../scripts/git-env.ts";
 import { nativeLibFilename } from "../src/native-core.ts";
 
 const ROOT = path.resolve(import.meta.dir, "../../..");
@@ -35,7 +36,9 @@ test.skipIf(process.platform === "win32")("a release build after a quick one is 
   const cargo = path.join(dir, "cargo.mjs");
   fs.writeFileSync(cargo, CARGO, { mode: 0o755 });
   const run = (cmd: string, args: string[]) => {
-    const env = { ...process.env, CARGO_BIN: cargo, TALONSEARCH_BUN_ZSTD: "" };
+    // From a Git hook, these would name the repository of the hook.
+    const own = withoutGitVariables(process.env);
+    const env = { ...own, CARGO_BIN: cargo, TALONSEARCH_BUN_ZSTD: "" };
     const r = spawnSync(cmd, args, { cwd: dir, env, encoding: "utf8" });
     expect(r.status, `${cmd} ${args.join(" ")}\n${r.stdout}${r.stderr}`).toBe(0);
   };
