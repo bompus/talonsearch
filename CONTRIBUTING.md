@@ -28,7 +28,9 @@ bun run check
 5. `scripts/check-rust.sh` (`cargo fmt --check`, `cargo clippy --all-targets --locked -- -D warnings`, `cargo test --locked`)
 6. `scripts/ensure-native.mjs` (verifies `target/release` binaries match current `crates/` source stamp before TS tests)
 7. `scripts/check-clients.sh` (PHP, Python and Go clients, SQLite extension and Node-API package)
-8. `bun test packages/talonsearch/test/ conformance/` (TypeScript client, hybrid sync, and conformance tests)
+8. `bench/check-benchmarked.mjs --docs` (figures in the README and docs match the recorded benchmark)
+9. `bench/render-charts.ts --check` (charts match it too)
+10. `bun test packages/talonsearch/test/ conformance/` (TypeScript client, hybrid sync, and conformance tests)
 
 These run separately:
 

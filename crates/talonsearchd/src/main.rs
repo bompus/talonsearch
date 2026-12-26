@@ -37,6 +37,8 @@ fn print_help() {
            GET    /indexes/:name/search?q=<query>&limit=20\n  \
            POST   /indexes/:name/search\n  \
            POST   /indexes/:name/msearch\n  \
+           GET    /indexes/:name/complete?q=<text>\n  \
+           POST   /indexes/:name/complete\n  \
            POST   /indexes/:name/documents\n  \
            PATCH  /indexes/:name/documents\n  \
            PUT    /indexes/:name/documents[?allow_empty=true]\n  \

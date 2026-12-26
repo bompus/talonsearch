@@ -156,7 +156,7 @@ String syntax (`q`):
 - Exact & slop phrases: `"paid family leave"`, `"family leave"~3` (max slop `32`)
 - Prefix wildcard: `pol*` (or `@title pol*`; supports `highlight_body: true`)
 - Substring infix (at least 2 characters): `*ueen*`, `@(title,code) *ueen*`, multi-term infix OR (`*overtime*|*wage*` / `*ab* OR *cd*`), and multi-term infix AND (`*health* *care*` / `*ab* AND *cd*`) with optional `-exclude`
-- Fuzzy (edit distance 1–2, words up to 63 bytes, no snippets): `reimbursment~1` or `~reimbursment`
+- Fuzzy (edit distance 1–2, words up to 63 bytes; supports `highlight_body: true`): `reimbursment~1` or `~reimbursment`
 - Match-all (filter / facet / sort only): `""` or `*`
 - Limits per search, refused with an error beyond them: `1,024` words or substrings (excluded words count), `256` words in a phrase, `64` substrings required together (`*ab* *cd*`)
 

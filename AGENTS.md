@@ -32,7 +32,7 @@ Before every version bump, re-run the benchmarks on the code being released
 (`bun run bench:quick` or the full isolated benchmark protocol), regenerate the
 dual-theme SVG charts (`bun run bench:charts`), verify README figures match
 `bench/results/latest.json`, then record the run with
-`node bench/check-benchmarked.mjs --record`. Commit the record together with the
+`bun bench/check-benchmarked.mjs --record`. Commit the record together with the
 change it covers, not on its own. The publish workflow runs the same script
 without the flag and stops when the recorded version, source tree hashes, or
 README headline numbers differ from what is being tagged.
