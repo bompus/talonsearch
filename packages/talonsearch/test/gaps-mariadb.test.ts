@@ -232,4 +232,58 @@ describe.skipIf(!MARIADB_DIR)("MariaDB, rare cases", () => {
       other.process.kill("SIGKILL");
     }
   }, 60_000);
+
+  test("a table that was dropped, made again or replaced has only its new rows", async () => {
+    const make = (table: string, columns = "id int PRIMARY KEY, title text"): void =>
+      db.exec(`CREATE OR REPLACE TABLE ${table} (${columns})`);
+    make("again");
+    db.exec("INSERT INTO again VALUES (1, 'Gone')");
+    const dir = served("again", []);
+    const index = path.join(dir, "talonsearch-data/again");
+    const p = start("talonsearch", ["serve"], dir, db.url);
+    const has = async (...wanted: string[]): Promise<void> => {
+      await until(
+        () => `${wanted.join()}, not ${titles(index).join()}: ${p.log()}`,
+        async () => titles(index).join() === wanted.join(),
+      );
+    };
+    try {
+      await p.says("following changes");
+      db.exec("DROP TABLE again");
+      await has();
+      // The columns have changed places too, which their number does not show.
+      make("again", "title varchar(9), id int PRIMARY KEY");
+      db.exec("INSERT INTO again VALUES ('Made', 2)");
+      await has("Made");
+      db.exec("INSERT INTO again VALUES ('More', 3)");
+      await has("Made", "More");
+
+      // As tools that change a table's columns do it. The binlog has the rows under another name.
+      make("again_new");
+      db.exec("INSERT INTO again_new VALUES (4, 'Swapped')");
+      db.exec("RENAME TABLE again TO again_old, again_new TO again");
+      await has("Swapped");
+      db.exec("INSERT INTO again_old VALUES ('Archived', 5)");
+      db.exec("INSERT INTO again VALUES (6, 'Then')");
+      await has("Swapped", "Then");
+      db.exec("ALTER TABLE again RENAME TO again_away");
+      await has();
+      db.exec("ALTER TABLE again_away RENAME TO again");
+      await has("Swapped", "Then");
+      expect(p.process.exitCode).toBeNull();
+    } finally {
+      await p.stop();
+    }
+
+    // The program for one table alone cannot read it again by itself.
+    const alone = project("gaps-replaced");
+    const args = [...follower(alone, db.url, "again"), "--backfill"];
+    const follow = start("talonsearch-mysql-cdc", args, alone);
+    await follow.says("READY");
+    make("again_new");
+    db.exec("RENAME TABLE again TO again_older, again_new TO again");
+    await follow.says("shop.again was replaced (to go on with talonsearch-mysql-cdc, move");
+    await until("the end", async () => follow.process.exitCode !== null);
+    expect(follow.process.exitCode).not.toBe(0);
+  }, 60_000);
 });

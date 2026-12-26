@@ -1,8 +1,10 @@
 pub mod binlog;
+mod ddl;
 mod values;
 pub mod wire;
 
 use crate::binlog::{BinlogDecoder, BinlogEvent, EventHeader, RowValue, TableMapInfo};
+use crate::ddl::Ddl;
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
@@ -37,6 +39,8 @@ struct ResolvedTable {
 
 /// How the error starts when a change does not fit the columns that the server had at the start.
 pub const SCHEMA_DRIFT: &str = "schema drift detected on";
+/// How the error starts when a table got rows, or lost some, that the binlog does not have.
+pub const READ_AGAIN: &str = "a table must be read again:";
 /// A restart alone would keep what was indexed from the columns before the change, and a copy into an
 /// index that is kept would leave rows in it that were deleted in the meantime.
 const AFTER_DRIFT: &str = "to go on with talonsearch-mysql-cdc, move its checkpoint and the indexes it is for away, and copy the tables again with --backfill, giving each index the settings of its old schema.json (--schema, or index_schema in the mapping); then restart the programs that read them";
@@ -113,6 +117,8 @@ pub struct MysqlCdcProcessor {
     table_columns: FxHashMap<String, Vec<String>>,
     /// The `COLUMN_TYPE` of each of those columns, when the server gave it, and its `binlog_types`.
     table_types: FxHashMap<String, Vec<(String, &'static [u8])>>,
+    /// Tables that were dropped since their columns were read.
+    gone: FxHashSet<String>,
     resolved: FxHashMap<u64, ResolvedTable>,
     pub decoder: BinlogDecoder,
     checkpoint_path: Option<PathBuf>,
@@ -155,6 +161,7 @@ impl MysqlCdcProcessor {
             targets,
             table_columns,
             table_types: FxHashMap::default(),
+            gone: FxHashSet::default(),
             resolved: FxHashMap::default(),
             decoder,
             checkpoint_path,
@@ -212,6 +219,7 @@ impl MysqlCdcProcessor {
         unsigned_flags: Vec<bool>,
         labels: Vec<Option<Vec<String>>>,
     ) {
+        self.gone.remove(&format!("{schema}.{table}"));
         self.table_columns.insert(format!("{schema}.{table}"), columns);
         let types = column_types.into_iter().map(|t| {
             let types = binlog_types(&t);
@@ -278,11 +286,11 @@ impl MysqlCdcProcessor {
                     self.commit_tx(header.next_position)?;
                 } else if trimmed.eq_ignore_ascii_case("ROLLBACK") {
                     self.targets.roll_back();
-                } else if let Some(sql) = Some(skip_gap(trimmed))
-                    .filter(|s| s.get(..8).is_some_and(|p| p.eq_ignore_ascii_case("TRUNCATE")))
-                {
+                } else if let Some(table) = ddl::truncate_target(trimmed) {
                     self.stats.truncates += 1;
-                    self.apply_truncate(&schema, sql)?;
+                    self.apply_truncate(&table?.key(&schema))?;
+                } else {
+                    self.apply_ddl(&schema, &ddl::read(trimmed))?;
                 }
             }
             BinlogEvent::Xid { .. } => {
@@ -347,15 +355,31 @@ impl MysqlCdcProcessor {
         Ok(())
     }
 
-    fn apply_truncate(&mut self, schema: &str, sql: &str) -> io::Result<()> {
-        let Some((db, name)) = truncate_target(sql) else {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("cannot tell which table this empties: {sql}"),
-            ));
-        };
-        let key = format!("{}.{name}", db.as_deref().unwrap_or(schema));
-        let Some((_, engine_idx)) = self.targets.table(&key) else {
+    /// The binlog has no rows for what these statements do to a table.
+    fn apply_ddl(&mut self, schema: &str, ddl: &Ddl) -> io::Result<()> {
+        let is_followed = |key: &String| self.targets.table(key).is_some();
+        // Before anything is emptied, so that searches keep the old rows until the new ones are read.
+        if let Some(key) = ddl.replaced.iter().map(|n| n.key(schema)).find(is_followed) {
+            return Err(read_again(&format!("{key} was replaced")));
+        }
+        let mut gone: Vec<String> =
+            ddl.gone.iter().map(|n| n.key(schema)).filter(is_followed).collect();
+        if let Some(db) = &ddl.dropped_database {
+            let of_db = self.targets.mappings().iter().filter(|m| m.schema == *db);
+            gone.extend(of_db.map(|m| format!("{}.{}", m.schema, m.table)));
+        }
+        for key in gone {
+            let Some((_, engine_idx)) = self.targets.table(&key) else { continue };
+            if !self.targets.clear(engine_idx)? {
+                return Err(read_again(&format!("{key} was dropped, and shares its index")));
+            }
+            self.gone.insert(key);
+        }
+        Ok(())
+    }
+
+    fn apply_truncate(&mut self, key: &str) -> io::Result<()> {
+        let Some((_, engine_idx)) = self.targets.table(key) else {
             return Ok(());
         };
         if !self.targets.clear(engine_idx)? {
@@ -393,6 +417,8 @@ impl MysqlCdcProcessor {
         };
         let cols_slice: &[String] = if let Some(ref names) = tm.column_names {
             names.as_slice()
+        } else if self.gone.contains(&key) {
+            return Err(read_again(&format!("{key} was dropped and made again")));
         } else if let Some(names) = self.table_columns.get(&key) {
             if names.len() != tm.column_types.len() {
                 return Err(io::Error::new(
@@ -463,65 +489,8 @@ impl MysqlCdcProcessor {
     }
 }
 
-/// Skips white space and comments.
-fn skip_gap(mut s: &str) -> &str {
-    loop {
-        s = s.trim_start();
-        if let Some(rest) = s.strip_prefix("/*") {
-            s = rest.split_once("*/").map_or("", |(_, after)| after);
-        } else if s.starts_with('#') || s.starts_with("-- ") {
-            s = s.split_once('\n').map_or("", |(_, after)| after);
-        } else {
-            return s;
-        }
-    }
-}
-
-/// Reads the table, and its database when given, from `TRUNCATE [TABLE] [db.]name`.
-fn truncate_target(sql: &str) -> Option<(Option<String>, String)> {
-    /// Reads one name, quoted or plain, and returns what follows it.
-    fn name(s: &str) -> Option<(String, &str)> {
-        let quote = s.chars().next().filter(|c| matches!(c, '`' | '"'));
-        let Some(q) = quote else {
-            let end = s
-                .find(|c: char| {
-                    c.is_ascii() && !(c.is_ascii_alphanumeric() || matches!(c, '_' | '$'))
-                })
-                .unwrap_or(s.len());
-            return (end > 0).then(|| (s[..end].to_owned(), &s[end..]));
-        };
-        let mut out = String::new();
-        let mut rest = &s[1..];
-        loop {
-            let at = rest.find(q)?;
-            out.push_str(&rest[..at]);
-            rest = &rest[at + 1..];
-            // A doubled quote stands for the quote itself.
-            let Some(more) = rest.strip_prefix(q) else {
-                return (!out.is_empty()).then_some((out, rest));
-            };
-            out.push(q);
-            rest = more;
-        }
-    }
-    let after = skip_gap(skip_gap(sql).get(8..)?);
-    // `TRUNCATE table` empties a table only when a name follows, so the word is never the name.
-    let word = name(after).filter(|(w, _)| w.eq_ignore_ascii_case("TABLE"));
-    let after = match word {
-        Some((_, rest)) if !after.starts_with(['`', '"']) => skip_gap(rest),
-        _ => after,
-    };
-    let (first, rest) = name(after)?;
-    let (db, table, rest) = match skip_gap(rest).strip_prefix('.') {
-        Some(rest) => {
-            let (table, rest) = name(skip_gap(rest))?;
-            (Some(first), table, rest)
-        }
-        None => (None, first, rest),
-    };
-    // Anything else touching the name means it was not read whole.
-    let whole = rest.is_empty() || rest.starts_with([';', '/', '#']) || skip_gap(rest) != rest;
-    whole.then_some((db, table))
+fn read_again(why: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, format!("{READ_AGAIN} {why} ({AFTER_DRIFT})"))
 }
 
 fn read_checkpoint(path: &Path) -> io::Result<Option<BinlogCheckpoint>> {
@@ -715,30 +684,6 @@ mod tests {
 
     fn xid_frame(xid: u64, next_pos: u32) -> Vec<u8> {
         make_frame(EVENT_XID, 1_700_000_003, next_pos, &xid.to_le_bytes(), true)
-    }
-
-    #[test]
-    fn truncate_names_the_right_table() {
-        let t =
-            |sql: &str| truncate_target(sql).map(|(d, n)| format!("{}|{n}", d.unwrap_or_default()));
-        for (sql, want) in [
-            ("TRUNCATE audit", "|audit"),
-            ("truncate table audit;", "|audit"),
-            ("TRUNCATE TABLE `audit log`", "|audit log"),
-            ("TRUNCATE `a``b` . `c.d`", "a`b|c.d"),
-            ("TRUNCATE TABLE shop.audit WAIT 5", "shop|audit"),
-            ("TRUNCATE /* nightly */ TABLE\n-- old\n audit", "|audit"),
-            ("TRUNCATE `table`", "|table"),
-        ] {
-            assert_eq!(t(sql).as_deref(), Some(want), "{sql}");
-        }
-        assert_eq!(
-            t("TRUNCATE TABLE products\u{2013}archive").as_deref(),
-            Some("|products\u{2013}archive")
-        );
-        assert_eq!(t("TRUNCATE TABLE products-archive"), None);
-        assert_eq!(t("TRUNCATE TABLE `open"), None);
-        assert_eq!(t("TRUNCATE"), None);
     }
 
     #[test]

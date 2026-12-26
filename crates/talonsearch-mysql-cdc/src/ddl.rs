@@ -1,0 +1,269 @@
+//! Reads from a statement in the binlog which tables it empties or replaces without sending their rows.
+
+use std::io;
+
+/// A table as a statement names it. Without `db`, it is in the database of the statement.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Name {
+    pub db: Option<String>,
+    pub table: String,
+}
+
+impl Name {
+    /// `schema.table`, for a statement that ran in the database `schema`.
+    pub(crate) fn key(&self, schema: &str) -> String {
+        format!("{}.{}", self.db.as_deref().unwrap_or(schema), self.table)
+    }
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct Ddl {
+    /// Tables that no longer exist, or were made again without rows.
+    pub gone: Vec<Name>,
+    /// Tables with rows that the binlog does not have, or without some that it does not delete.
+    pub replaced: Vec<Name>,
+    pub dropped_database: Option<String>,
+}
+
+/// Skips white space and comments.
+fn skip_gap(mut s: &str) -> &str {
+    loop {
+        s = s.trim_start();
+        if let Some(rest) = s.strip_prefix("/*") {
+            s = rest.split_once("*/").map_or("", |(_, after)| after);
+        } else if s.starts_with('#') || s.starts_with("-- ") {
+            s = s.split_once('\n').map_or("", |(_, after)| after);
+        } else {
+            return s;
+        }
+    }
+}
+
+/// Reads one name, quoted or plain, and returns what follows it.
+fn name(s: &str) -> Option<(String, &str)> {
+    let quote = s.chars().next().filter(|c| matches!(c, '`' | '"'));
+    let Some(q) = quote else {
+        let end = s
+            .find(|c: char| c.is_ascii() && !(c.is_ascii_alphanumeric() || matches!(c, '_' | '$')))
+            .unwrap_or(s.len());
+        return (end > 0).then(|| (s[..end].to_owned(), &s[end..]));
+    };
+    let mut out = String::new();
+    let mut rest = &s[1..];
+    loop {
+        let at = rest.find(q)?;
+        out.push_str(&rest[..at]);
+        rest = &rest[at + 1..];
+        // A doubled quote stands for the quote itself.
+        let Some(more) = rest.strip_prefix(q) else {
+            return (!out.is_empty()).then_some((out, rest));
+        };
+        out.push(q);
+        rest = more;
+    }
+}
+
+/// Reads `name` or `database.name`.
+fn table_name(s: &str) -> Option<(Name, &str)> {
+    let (first, rest) = name(s)?;
+    let Some(after) = skip_gap(rest).strip_prefix('.') else {
+        return Some((Name { db: None, table: first }, rest));
+    };
+    let (table, rest) = name(skip_gap(after))?;
+    Some((Name { db: Some(first), table }, rest))
+}
+
+/// What is left of a statement.
+struct Reader<'a>(&'a str);
+
+impl Reader<'_> {
+    /// Skips the next word if it is one of `words`, and not a quoted name.
+    fn skip(&mut self, words: &[&str]) -> bool {
+        let s = skip_gap(self.0);
+        match name(s).filter(|_| !s.starts_with(['`', '"'])) {
+            Some((w, rest)) if words.iter().any(|k| w.eq_ignore_ascii_case(k)) => {
+                self.0 = rest;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn skip_if_exists(&mut self) {
+        if self.skip(&["IF"]) {
+            self.skip(&["EXISTS"]);
+        }
+    }
+
+    fn comma(&mut self) -> bool {
+        let rest = skip_gap(self.0).strip_prefix(',');
+        self.0 = rest.unwrap_or(self.0);
+        rest.is_some()
+    }
+
+    fn table(&mut self) -> Option<Name> {
+        let (name, rest) = table_name(skip_gap(self.0))?;
+        self.0 = rest;
+        Some(name)
+    }
+
+    /// Skips one name, text or sign. Returns whether there was one.
+    fn skip_any(&mut self) -> bool {
+        let s = skip_gap(self.0);
+        let Some(first) = s.chars().next() else {
+            return false;
+        };
+        self.0 = if first == '\'' {
+            let mut escaped = false;
+            let end = s[1..].find(|c| {
+                let ends = c == '\'' && !escaped;
+                escaped = c == '\\' && !escaped;
+                ends
+            });
+            end.map_or("", |i| &s[i + 2..])
+        } else {
+            name(s).map_or(&s[first.len_utf8()..], |(_, rest)| rest)
+        };
+        true
+    }
+}
+
+pub(crate) fn read(sql: &str) -> Ddl {
+    let mut out = Ddl::default();
+    let mut r = Reader(sql);
+    if r.skip(&["DROP"]) {
+        if r.skip(&["DATABASE", "SCHEMA"]) {
+            r.skip_if_exists();
+            out.dropped_database = name(skip_gap(r.0)).map(|(db, _)| db);
+        } else if r.skip(&["TABLE", "TABLES"]) {
+            r.skip_if_exists();
+            out.gone.extend(r.table());
+            while r.comma() {
+                out.gone.extend(r.table());
+            }
+        }
+    } else if r.skip(&["CREATE"]) {
+        if r.skip(&["OR"]) && r.skip(&["REPLACE"]) && r.skip(&["TABLE"]) {
+            out.gone.extend(r.table());
+        }
+    } else if r.skip(&["RENAME"]) {
+        if r.skip(&["TABLE", "TABLES"]) {
+            r.skip_if_exists();
+            out.gone.extend(r.table());
+            loop {
+                if r.skip(&["TO"]) {
+                    out.replaced.extend(r.table());
+                } else if r.comma() {
+                    out.gone.extend(r.table());
+                } else if !r.skip_any() {
+                    break;
+                }
+            }
+        }
+    } else if r.skip(&["ALTER"]) {
+        while r.skip(&["ONLINE", "IGNORE"]) {}
+        if r.skip(&["TABLE"]) {
+            r.skip_if_exists();
+            if let Some(table) = r.table() {
+                read_alter(r, table, &mut out);
+            }
+        }
+    }
+    out
+}
+
+fn read_alter(mut r: Reader<'_>, table: Name, out: &mut Ddl) {
+    loop {
+        if r.skip(&["RENAME"]) {
+            r.skip(&["TO", "AS"]);
+            if !r.skip(&["COLUMN", "INDEX", "KEY"]) {
+                out.gone.push(table.clone());
+                out.replaced.extend(r.table());
+            }
+        } else if !r.skip_any() {
+            return;
+        }
+    }
+}
+
+/// Reads the table from `TRUNCATE [TABLE] [db.]name`, or returns `None` for another statement.
+pub(crate) fn truncate_target(sql: &str) -> Option<io::Result<Name>> {
+    let mut r = Reader(sql);
+    r.skip(&["TRUNCATE"]).then(|| {
+        // `TRUNCATE table` empties a table only when a name follows, so the word is never the name.
+        r.skip(&["TABLE"]);
+        let read = table_name(skip_gap(r.0));
+        // Anything else touching the name means it was not read whole.
+        let is_whole = |rest: &str| {
+            rest.is_empty() || rest.starts_with([';', '/', '#']) || skip_gap(rest) != rest
+        };
+        read.filter(|(_, rest)| is_whole(rest)).map(|(name, _)| name).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("cannot tell which table this empties: {sql}"),
+            )
+        })
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn shown(names: &[Name]) -> String {
+        names.iter().map(|n| n.key("")).collect::<Vec<_>>().join(" ")
+    }
+
+    #[test]
+    fn a_statement_names_the_tables_it_changes() {
+        for (sql, gone, replaced) in [
+            ("DROP TABLE a", ".a", ""),
+            ("/* x */ drop table if exists `a b`, s.`c` /* generated by server */", ".a b s.c", ""),
+            ("DROP TEMPORARY TABLE a", "", ""),
+            ("DROP INDEX a ON b", "", ""),
+            ("CREATE OR REPLACE TABLE a (id int)", ".a", ""),
+            ("CREATE TABLE a (id int)", "", ""),
+            ("RENAME TABLE a TO b, s.c WAIT 5 TO a", ".a s.c", ".b .a"),
+            ("ALTER TABLE a RENAME b", ".a", ".b"),
+            (
+                "ALTER IGNORE TABLE s.a ADD x int COMMENT 'it\\'s RENAME q', RENAME TO b",
+                "s.a",
+                ".b",
+            ),
+            ("ALTER TABLE a RENAME COLUMN x TO y, RENAME KEY k TO l", "", ""),
+            ("ALTER TABLE a ADD `RENAME` int", "", ""),
+            ("INSERT INTO a VALUES ('DROP TABLE b')", "", ""),
+        ] {
+            let ddl = read(sql);
+            assert_eq!((&*shown(&ddl.gone), &*shown(&ddl.replaced)), (gone, replaced), "{sql}");
+        }
+        assert_eq!(read("DROP DATABASE IF EXISTS `s`").dropped_database.as_deref(), Some("s"));
+    }
+
+    #[test]
+    fn truncate_names_the_right_table() {
+        let t = |sql: &str| {
+            let name = truncate_target(sql).expect("a TRUNCATE").ok()?;
+            Some(format!("{}|{}", name.db.unwrap_or_default(), name.table))
+        };
+        for (sql, want) in [
+            ("TRUNCATE audit", "|audit"),
+            ("truncate table audit;", "|audit"),
+            ("TRUNCATE TABLE `audit log`", "|audit log"),
+            ("TRUNCATE `a``b` . `c.d`", "a`b|c.d"),
+            ("TRUNCATE TABLE shop.audit WAIT 5", "shop|audit"),
+            ("TRUNCATE /* nightly */ TABLE\n-- old\n audit", "|audit"),
+            ("TRUNCATE `table`", "|table"),
+        ] {
+            assert_eq!(t(sql).as_deref(), Some(want), "{sql}");
+        }
+        assert_eq!(
+            t("TRUNCATE TABLE products\u{2013}archive").as_deref(),
+            Some("|products\u{2013}archive")
+        );
+        assert_eq!(t("TRUNCATE TABLE products-archive"), None);
+        assert_eq!(t("TRUNCATE TABLE `open"), None);
+        assert_eq!(t("TRUNCATE"), None);
+        assert!(truncate_target("DROP TABLE a").is_none());
+    }
+}
