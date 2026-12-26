@@ -1,26 +1,37 @@
 //! Finds what a search matched in the title, code and body of a hit, to mark it.
 
+use super::expand::Searched;
 use super::{HighlightMode, Marked};
 use crate::analyzer::{for_each_token_span, with_lower, Analyzer};
 use crate::doc::{FieldMask, QueryKind};
 use crate::schema::StemmerMode;
 use crate::snippet::{best_piece, is_word_alone, mark_all, opening, Found, Letters, SnippetOpts};
+use rustc_hash::FxHashMap;
+use std::cell::RefCell;
 
 /// The most words that a loose phrase can have between its own, as in `match_phrase_with_slop`.
 const MAX_SLOP: u32 = 32;
+
+/// The most words that a page remembers.
+const MAX_KNOWN: usize = 1 << 16;
 
 /// What to mark in the hits of one search, and how.
 pub(super) struct Marks<'a> {
     /// Stems, or the letters of patterns.
     words: &'a [String],
+    /// The stems that a prefix or a part stands for, in order. They find every form of a word.
+    pattern_stems: &'a [Searched],
     mode: HighlightMode,
     slop: u32,
     /// Only fields that were searched have marks.
     fields: FieldMask,
     analyzer: Analyzer,
-    /// The first letters of the stems or of a prefix, a bit for each from a to z and 0 to 9. A word that
+    /// The first letters of the stems and of a prefix, a bit for each from a to z and 0 to 9. A word that
     /// starts with another one needs no closer look.
     first_letters: u64,
+    /// The words of a page that no pattern fits as they are written, and the pattern of their stem.
+    /// Long texts repeat them.
+    known: RefCell<FxHashMap<Box<str>, Option<usize>>>,
     opts: SnippetOpts<'a>,
 }
 
@@ -38,6 +49,7 @@ fn letter_bit(letter: u8) -> u64 {
 impl<'a> Marks<'a> {
     pub(super) fn new(
         words: &'a [String],
+        pattern_stems: &'a [Searched],
         mode: HighlightMode,
         query: &QueryKind,
         stemmer: StemmerMode,
@@ -46,15 +58,22 @@ impl<'a> Marks<'a> {
         let slop = if let QueryKind::Phrase { slop, .. } = query { *slop } else { 0 };
         // Only the English stemmer and none are known to keep the first letter of a word.
         let kept = matches!(stemmer, StemmerMode::English | StemmerMode::None);
-        let first_letters = if kept || mode == HighlightMode::Prefix {
-            words.iter().fold(0, |all, word| all | letter_bit(word.bytes().next().unwrap_or(0)))
+        let first_letters = if kept {
+            let first = |word: &String| letter_bit(word.bytes().next().unwrap_or(0));
+            // The stems of a pattern are also those of the words that fit it as they are written.
+            let letters = words.iter().filter(|_| mode != HighlightMode::Infix).map(first);
+            letters
+                .chain(pattern_stems.iter().map(|s| first(&s.stem)))
+                .fold(0, |all, bit| all | bit)
         } else {
             u64::MAX
         };
         Self {
             words,
+            pattern_stems,
             mode,
             first_letters,
+            known: RefCell::default(),
             slop: slop.min(MAX_SLOP),
             fields: query.field_mask(),
             analyzer: Analyzer::new(stemmer),
@@ -98,7 +117,8 @@ impl<'a> Marks<'a> {
             }),
             HighlightMode::Prefix => self.letters(text, |word, letters| word.starts_with(letters)),
             HighlightMode::Infix => {
-                self.letters(text, |word, letters| !letters.is_empty() && word.contains(letters))
+                // One letter alone is not looked for.
+                self.letters(text, |word, letters| letters.len() >= 2 && word.contains(letters))
             }
             HighlightMode::Phrase => {
                 let phrases = |from| {
@@ -131,18 +151,19 @@ impl<'a> Marks<'a> {
         found
     }
 
-    /// Every word that fits one of the patterns. In a script without spaces, where a word goes on up to
+    /// Every form of a word that fits one of the patterns. In a script without spaces, where a word goes on up to
     /// the next sign, only the letters of the pattern, and so in a word longer than a snippet.
     fn letters(&self, text: &str, fits: impl Fn(&str, &str) -> bool) -> Vec<Found> {
         let mut found = Vec::new();
         let only_start = self.mode == HighlightMode::Prefix;
         for_each_token_span(text, |_, start, end| {
-            if only_start && self.first_letters & letter_bit(text.as_bytes()[start]) == 0 {
+            if self.first_letters & letter_bit(text.as_bytes()[start]) == 0 {
                 return true;
             }
             let word = &text[start..end];
             with_lower(word, |lower| {
                 let Some(kind) = self.words.iter().position(|letters| fits(lower, letters)) else {
+                    found.extend(self.pattern_of(lower).map(|kind| (start, end, kind)));
                     return;
                 };
                 let alone = !word.is_ascii() && word.chars().any(is_word_alone);
@@ -167,6 +188,22 @@ impl<'a> Marks<'a> {
             true
         });
         found
+    }
+
+    /// The pattern that stands for the stem of `lower`.
+    fn pattern_of(&self, lower: &str) -> Option<usize> {
+        if let Some(&kind) = self.known.borrow().get(lower) {
+            return kind;
+        }
+        let kind = self.analyzer.with_stem_lower(lower, |stem| {
+            let at = self.pattern_stems.binary_search_by(|s| s.stem.as_str().cmp(stem)).ok()?;
+            Some(self.pattern_stems[at].patterns.trailing_zeros() as usize % self.words.len())
+        });
+        let mut known = self.known.borrow_mut();
+        if known.len() < MAX_KNOWN {
+            known.insert(lower.into(), kind);
+        }
+        kind
     }
 
     /// Every place with the words of the phrase one after another, from the word `from` on.

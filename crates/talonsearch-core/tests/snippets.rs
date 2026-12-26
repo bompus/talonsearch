@@ -1,9 +1,11 @@
 //! The marks in snippets and titles, for every kind of search, in memory and in segments.
 
+use std::collections::HashSet;
 use std::path::PathBuf;
 use talonsearch_core::analyzer::{lowercase, words, Analyzer};
 use talonsearch_core::{
-    DocInput, IndexSchema, Mapped, ParsedSearchRequest, SearchHit, StemmerMode, TalonEngine,
+    DocInput, FieldMask, IndexSchema, Mapped, ParsedSearchRequest, QueryKind, SearchHit,
+    SearchRequest, StemmerMode, TalonEngine,
 };
 
 struct TempDir(PathBuf);
@@ -342,6 +344,12 @@ fn every_word_that_matches_is_marked_whole_however_its_accents_are_written() {
         engine.flush_l0(1).unwrap();
         engine.upsert_batch_live(docs[100..].to_vec()).unwrap();
         let analyzer = Analyzer::new(stemmer);
+        // A pattern stands for every form of the words that fit it somewhere.
+        let stems_that = |fits: &dyn Fn(&str) -> bool| -> HashSet<String> {
+            let texts = docs.iter().flat_map(|d| [&d.title, &d.body]);
+            let fitting = texts.flat_map(|text| words(text)).filter(|w| fits(&lowercase(w)));
+            fitting.map(|w| analyzer.stem_owned(w)).collect()
+        };
         let mut marked = 0;
         for word in [
             "école",
@@ -357,21 +365,22 @@ fn every_word_that_matches_is_marked_whole_however_its_accents_are_written() {
             let stem = analyzer.stem_owned(word);
             let start = lowercase(&word.chars().take(3).collect::<String>());
             let part = lowercase(&word.chars().skip(1).collect::<String>());
+            let of_start = stems_that(&|w| w.starts_with(&start));
+            let of_part = stems_that(&|w| w.contains(&part));
             let searches: [(String, Fits<'_>); 4] = [
                 (word.to_owned(), Box::new(|w| analyzer.stem_owned(w) == stem)),
                 (
                     format!("{word} paid"),
                     Box::new(|w| [&stem, "paid"].contains(&analyzer.stem_owned(w).as_str())),
                 ),
-                (format!("{start}*"), Box::new(|w| lowercase(w).starts_with(&start))),
-                (format!("*{part}*"), Box::new(|w| lowercase(w).contains(&part))),
+                (format!("{start}*"), Box::new(|w| of_start.contains(&analyzer.stem_owned(w)))),
+                (format!("*{part}*"), Box::new(|w| of_part.contains(&analyzer.stem_owned(w)))),
             ];
             for (query, fits) in searches {
                 let all = ParsedSearchRequest { limit: 200, ..ParsedSearchRequest::default() };
                 for hit in search_with(&engine, &query, all) {
                     let title = hit.highlighted_title.unwrap_or_default();
                     let whole = &docs[hit.id as usize - 1].title;
-                    // A pattern finds each form of a word, and marks those that fit it.
                     assert_eq!(title, with_marks(whole, &fits), "{stemmer:?} {query}");
                     let snippet = hit.snippet.unwrap_or_default();
                     assert_eq!(snippet, with_marks(&unmarked(&snippet), &fits), "{query}");
@@ -442,4 +451,57 @@ fn a_letter_in_html_is_found_and_marked_however_it_is_written() {
     ] {
         assert_eq!(search(&engine, query)[0].snippet.as_deref(), Some(want), "{query}");
     }
+}
+
+/// What each hit shows, in the order of the IDs: its title, and its snippet if it has one.
+fn shown(
+    engine: &TalonEngine,
+    query: QueryKind,
+    req: SearchRequest,
+) -> Vec<(String, Option<String>)> {
+    let mut hits = engine.search(&SearchRequest { query, ..req }).hits;
+    hits.sort_unstable_by_key(|h| h.id);
+    hits.into_iter().map(|h| (h.highlighted_title.unwrap_or_default(), h.snippet)).collect()
+}
+
+fn typed(query: &str) -> QueryKind {
+    let req = ParsedSearchRequest {
+        query: query.to_owned(),
+        highlight: true,
+        ..ParsedSearchRequest::default()
+    };
+    req.into_search_request(&talonsearch_core::DocMapper::new(&IndexSchema::default()))
+        .unwrap()
+        .query
+}
+
+/// Runs `check` with `docs` in memory, and then in a segment.
+fn in_memory_and_saved(name: &str, docs: &[DocInput], check: impl Fn(&TalonEngine)) {
+    let dir = TempDir::new(name);
+    let engine = TalonEngine::create_empty(&dir.0, IndexSchema::default()).unwrap();
+    engine.upsert_batch_live(docs.to_vec()).unwrap();
+    check(&engine);
+    engine.flush_l0(1).unwrap();
+    check(&engine);
+}
+
+#[test]
+fn a_pattern_marks_every_form_of_the_words_it_stands_for() {
+    let docs = [doc(1, "Leaving", "", ""), doc(2, "Leave a lamp", "", "They leave.")];
+    in_memory_and_saved("forms", &docs, |engine| {
+        for query in ["leavin*", "*eaving*", "*eaving* *leav*", "leavingg~1"] {
+            let want = [
+                ("<mark>Leaving</mark>".to_owned(), None),
+                ("<mark>Leave</mark> a lamp".to_owned(), Some("They <mark>leave</mark>.".into())),
+            ];
+            assert_eq!(shown(engine, typed(query), SearchRequest::default()), want, "{query}");
+        }
+        // One letter is too short to look for, so it is not marked either.
+        let needles = vec!["a".into(), "leave".into()];
+        let (require_all, field_mask, highlight) = (false, FieldMask::All, true);
+        let query = QueryKind::InfixTerms { needles, require_all, field_mask, highlight };
+        let titles: Vec<String> =
+            shown(engine, query, SearchRequest::default()).into_iter().map(|h| h.0).collect();
+        assert_eq!(titles, ["<mark>Leaving</mark>", "<mark>Leave</mark> a lamp"]);
+    });
 }

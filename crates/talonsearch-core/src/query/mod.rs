@@ -952,7 +952,7 @@ fn rank(
                 &mut total_hits,
                 &mut merged_facets,
                 recorder,
-                req.explain.then_some(&mut pattern_stems),
+                (req.explain || *highlight).then_some(&mut pattern_stems),
             );
             (vec![lower], HighlightMode::Prefix, *highlight)
         }
@@ -979,7 +979,7 @@ fn rank(
                 &mut total_hits,
                 &mut merged_facets,
                 recorder,
-                req.explain.then_some(&mut pattern_stems),
+                (req.explain || *highlight).then_some(&mut pattern_stems),
             );
             (vec![lower], HighlightMode::Infix, *highlight)
         }
@@ -1011,7 +1011,7 @@ fn rank(
                         &mut total_hits,
                         &mut merged_facets,
                         recorder,
-                        req.explain.then_some(&mut pattern_stems),
+                        (req.explain || *highlight).then_some(&mut pattern_stems),
                     );
                 } else {
                     execute_infix_and_multi(
@@ -1033,7 +1033,7 @@ fn rank(
                         &mut total_hits,
                         &mut merged_facets,
                         recorder,
-                        req.explain.then_some(&mut pattern_stems),
+                        (req.explain || *highlight).then_some(&mut pattern_stems),
                     );
                 }
             }
@@ -1294,6 +1294,7 @@ fn read_hits(
     let (pre, post) = (req.highlight_pre.as_deref(), req.highlight_post.as_deref());
     let marks = Marks::new(
         highlight_stems,
+        pattern_stems,
         highlight_mode,
         &req.query,
         schema.stemmer,
@@ -1305,9 +1306,11 @@ fn read_hits(
     if (want_highlight || req.include_docs || req.explain || keys) && !page.is_empty() {
         let is_pattern = !matches!(highlight_mode, HighlightMode::Terms | HighlightMode::Phrase);
         let words_of_terms: Vec<Searched>;
-        let explained: &[Searched] = if is_pattern {
+        let explained: &[Searched] = if !req.explain {
+            &[]
+        } else if is_pattern {
             pattern_stems
-        } else if req.explain && !highlight_stems.is_empty() {
+        } else if !highlight_stems.is_empty() {
             let (mut idfs, found, _) =
                 lookup_terms_across_segments(segments, l0, total_corpus_docs, highlight_stems);
             if let Some(known) = &words.idfs {

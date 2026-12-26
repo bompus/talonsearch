@@ -348,7 +348,7 @@ pub(super) fn search(
         std::mem::swap(&mut words, &mut first.words);
     }
     let is_typo = matches!(words.highlight_mode, HighlightMode::Typo(_));
-    if is_pattern && (req.explain || (is_typo && words.want_highlight)) {
+    if is_pattern && (req.explain || words.want_highlight) {
         words.pattern_stems = weights.into_searched();
         if is_typo {
             words.highlight_stems = words.pattern_stems.iter().map(|s| s.stem.clone()).collect();
