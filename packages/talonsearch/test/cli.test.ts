@@ -694,6 +694,23 @@ describe("talonsearch command", () => {
     expect(run(dir, ["search", "a", "--request", "q.json"]).json.total_hits).toBe(1);
   });
 
+  test("an option that the command does not use is refused", () => {
+    const dir = project("wrong-option", { indexes: { a: {} } });
+    fs.writeFileSync(path.join(dir, "a.jsonl"), '{"id":1,"title":"x"}\n');
+    for (const [words, why] of [
+      [["restore", "a", "saved", "--keep", "3"], "`talonsearch restore` does not take --keep"],
+      [["backup", "saved", "--at=2026"], "`talonsearch backup` does not take --at"],
+      [["check", "--limit", "3"], "only works with `talonsearch search`"],
+      [["sync", "--force"], "only works with `talonsearch init` and `talonsearch restore`"],
+      [["import", "a", "a.jsonl", "--allow-empty"], "only together with --replace"],
+      [["serve", "a"], "takes no names"],
+    ] as const) {
+      const r = run(dir, [...words]);
+      expect([r.code, r.out, r.err]).toEqual([1, "", expect.stringContaining(why)]);
+    }
+    expect(fs.existsSync(path.join(dir, "talonsearch-data"))).toBe(false);
+  });
+
   test("--help after a command prints its part of the whole help, and an example that runs", () => {
     const dir = project("help", { indexes: { products: {} } });
     const help = (...words: string[]): string => run(dir, [...words, "--help"]).out;

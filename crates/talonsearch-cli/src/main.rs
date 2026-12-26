@@ -87,6 +87,19 @@ const EXAMPLES: &[(&str, &str)] = &[
     ("restore", "talonsearch restore products ./backups --force"),
 ];
 
+/// The commands that use each option. The others refuse it.
+const USED_BY: &[(&str, &[&str])] = &[
+    ("--url", &["init"]),
+    ("--force", &["init", "restore"]),
+    ("--keep", &["backup"]),
+    ("--at", &["restore"]),
+    ("--replace", &["import"]),
+    ("--rebuild", &["sync"]),
+    ("--allow-empty", &["sync", "import"]),
+    ("--limit", &["search"]),
+    ("--request", &["search"]),
+];
+
 /// The lines of `HELP` for one command: all but those of other commands, and of options that name
 /// only other commands in front of a colon.
 fn help_for(command: &str) -> Option<String> {
@@ -144,6 +157,7 @@ struct Args {
 fn parse_args() -> io::Result<Args> {
     let mut out = Args::default();
     let mut it = std::env::args().skip(1);
+    let mut given = Vec::new();
     while let Some(raw) = it.next() {
         if raw == "--" {
             // What follows are words, such as the name of the index `-old`.
@@ -194,13 +208,26 @@ fn parse_args() -> io::Result<Args> {
             "--help" | "-h" => out.words.insert(0, "help".to_owned()),
             other => return Err(fail(format!("unknown option {other}; see `talonsearch --help`"))),
         }
+        given.push(flag);
     }
-    let not_for = |command| !out.words.first().is_some_and(|w| w == command || w == "help");
-    if out.rebuild && not_for("sync") {
-        return Err(fail("--rebuild only works with `talonsearch sync`"));
+    let command = out.words.first().map_or("", String::as_str);
+    if EXAMPLES.iter().any(|(name, _)| *name == command) {
+        for (option, commands) in USED_BY {
+            if given.iter().any(|g| g == option) && !commands.contains(&command) {
+                return Err(fail(format!(
+                    "`talonsearch {command}` does not take {option}, which only works with `talonsearch {}`",
+                    commands.join("` and `talonsearch ")
+                )));
+            }
+        }
     }
-    if out.request.is_some() && not_for("search") {
-        return Err(fail("--request only works with `talonsearch search`"));
+    if command == "import" && out.allow_empty && !out.replace {
+        return Err(fail("`talonsearch import` takes --allow-empty only together with --replace"));
+    }
+    if command == "serve" && out.words.len() > 1 {
+        return Err(fail(
+            "`talonsearch serve` takes no names; it serves every index in the config",
+        ));
     }
     Ok(out)
 }
@@ -744,4 +771,20 @@ fn cmd_serve(cfg: &Config) -> io::Result<()> {
         let _ = stop.send(e.unwrap_or_else(|| io::Error::other("the server stopped")));
     });
     Err(stopped.recv().unwrap_or_else(|_| io::Error::other("the server stopped")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_help_of_a_command_shows_the_options_it_takes() {
+        for (command, _) in EXAMPLES {
+            let help = help_for(command).unwrap();
+            for (option, commands) in USED_BY {
+                let shown = help.lines().any(|l| l.starts_with(&format!("  {option} ")));
+                assert_eq!(shown, commands.contains(command), "{command} {option}");
+            }
+        }
+    }
 }
