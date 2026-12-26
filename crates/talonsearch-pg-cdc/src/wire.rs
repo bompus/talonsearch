@@ -11,7 +11,7 @@ use std::borrow::Cow;
 use std::io::{self, Read, Write};
 use std::num::NonZeroU32;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use talonsearch_cdc_common::net::{keep_connected, DbStream as PgStream};
 use talonsearch_cdc_common::{
@@ -620,8 +620,21 @@ pub fn query_rows(
     cfg: &PgReplConfig,
     sql: &str,
     writable: bool,
-    mut on_row: impl FnMut(&[Column], Vec<Option<String>>) -> io::Result<()>,
+    on_row: impl FnMut(&[Column], Vec<Option<String>>) -> io::Result<()>,
 ) -> io::Result<()> {
+    let mut stream = open_session(cfg, writable)?;
+    if writable {
+        write_simple_query(&mut stream, sql)?;
+    } else {
+        write_single_statement(&mut stream, sql)?;
+    }
+    read_rows(&mut stream, on_row)?;
+    let _ = stream.write_all(&[b'X', 0, 0, 0, 4]);
+    let _ = stream.flush();
+    Ok(())
+}
+
+fn open_session(cfg: &PgReplConfig, writable: bool) -> io::Result<PgStream> {
     let mut stream = connect_pg(cfg, false)?;
     // A query may think for longer than the replication read timeout before its first row.
     stream.set_read_timeout(None)?;
@@ -633,14 +646,18 @@ pub fn query_rows(
             )));
         }
     }
-    if writable {
-        write_simple_query(&mut stream, sql)?;
-    } else {
-        write_single_statement(&mut stream, sql)?;
-    }
+    Ok(stream)
+}
+
+/// Passes on the rows of a query that was sent. Afterwards the session is ready for another query,
+/// but not after an error.
+fn read_rows(
+    stream: &mut PgStream,
+    mut on_row: impl FnMut(&[Column], Vec<Option<String>>) -> io::Result<()>,
+) -> io::Result<()> {
     let mut cols: Vec<Column> = Vec::new();
     loop {
-        let (tag, payload) = read_pg_frame(&mut stream)?;
+        let (tag, payload) = read_pg_frame(stream)?;
         match tag {
             b'T' => cols = parse_row_description(&payload),
             b'D' => {
@@ -652,18 +669,15 @@ pub fn query_rows(
                 let (code, msg) = parse_error_response(&payload);
                 return Err(io::Error::other(format!("query failed ({code}): {msg}")));
             }
-            b'Z' => break,
+            b'Z' => return Ok(()),
             _ => {}
         }
     }
-    let _ = stream.write_all(&[b'X', 0, 0, 0, 4]);
-    let _ = stream.flush();
-    Ok(())
 }
 
 /// Reads one row by primary key, for changes that leave out a value the index does not hold.
 fn fetch_row(
-    cfg: &PgReplConfig,
+    stream: &mut PgStream,
     m: &TableMapping,
     reader: &RowReader,
     id: &str,
@@ -675,8 +689,9 @@ fn fetch_row(
         quote_pg_ident(reader.id_name()),
         id.replace('\'', "''")
     );
+    write_single_statement(stream, &sql)?;
     let mut out = None;
-    query_rows(cfg, &sql, false, |cols, row| {
+    read_rows(stream, |cols, row| {
         let layout = reader.layout(&m.table, cols, false)?;
         let cell = |i: usize| row.get(i).and_then(|v| v.as_deref()).map(Cow::Borrowed);
         if !reader.is_deleted(&layout, cell) {
@@ -685,6 +700,52 @@ fn fetch_row(
         Ok(())
     })?;
     Ok(out)
+}
+
+/// How long the connection for single rows stays open without a read. A firewall or the server may
+/// drop one that waits for much longer.
+const ROW_SESSION_IDLE: Duration = Duration::from_secs(10);
+
+/// Reads single rows over one connection, which opens with the first.
+struct RowSource {
+    cfg: PgReplConfig,
+    /// The open session, and when it was last used.
+    session: Mutex<Option<(PgStream, Instant)>>,
+}
+
+impl RowSource {
+    fn session(&self) -> MutexGuard<'_, Option<(PgStream, Instant)>> {
+        self.session.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn fetch(
+        &self,
+        m: &TableMapping,
+        reader: &RowReader,
+        id: &str,
+    ) -> io::Result<Option<DocInput>> {
+        self.close_idle();
+        let mut session = self.session();
+        // A session that failed is gone. A new one tells whether the row is at fault.
+        if let Some((mut stream, _)) = session.take() {
+            if let Ok(doc) = fetch_row(&mut stream, m, reader, id) {
+                *session = Some((stream, Instant::now()));
+                return Ok(doc);
+            }
+        }
+        let mut stream = open_session(&self.cfg, false)?;
+        let doc = fetch_row(&mut stream, m, reader, id)?;
+        *session = Some((stream, Instant::now()));
+        Ok(doc)
+    }
+
+    fn close_idle(&self) {
+        self.session().take_if(|(_, used)| used.elapsed() >= ROW_SESSION_IDLE);
+    }
+
+    fn close(&self) {
+        *self.session() = None;
+    }
 }
 
 fn parse_row_description(payload: &[u8]) -> Vec<Column> {
@@ -915,8 +976,9 @@ pub fn run_replication_stream(
     validate_pg_ident(&cfg.slot, "slot")?;
     validate_pg_ident(&cfg.publication, "publication")?;
 
-    let row_cfg = cfg.clone();
-    processor.set_fetch_row(Arc::new(move |m, reader, id| fetch_row(&row_cfg, m, reader, id)));
+    let rows = Arc::new(RowSource { cfg: cfg.clone(), session: Mutex::default() });
+    let source = Arc::clone(&rows);
+    processor.set_fetch_row(Arc::new(move |m, reader, id| source.fetch(m, reader, id)));
 
     let mut backfill_done = processor.last_lsn() > 0;
     let mut commits_total = 0u64;
@@ -931,6 +993,7 @@ pub fn run_replication_stream(
             let ended = run_replication_session(
                 cfg,
                 processor,
+                &rows,
                 &mut backfill_done,
                 &mut commits_total,
                 &mut slot_seen,
@@ -939,6 +1002,8 @@ pub fn run_replication_stream(
                     on_stream();
                 },
             );
+            // The next stream may come from another server, which has newer rows.
+            rows.close();
             progress.applied = commits_total > before;
             ended
         },
@@ -1096,6 +1161,7 @@ pub fn slot_position(cfg: &PgReplConfig) -> io::Result<Option<u64>> {
 fn run_replication_session(
     cfg: &PgReplConfig,
     processor: &mut CdcProcessor,
+    rows: &RowSource,
     backfill_done: &mut bool,
     commits_total: &mut u64,
     slot_seen: &mut Option<u64>,
@@ -1186,6 +1252,7 @@ fn run_replication_session(
 
     loop {
         let Some((tag, payload)) = read_pg_frame_opt(&mut stream, true)? else {
+            rows.close_idle();
             send_standby_ack(&mut stream, written_lsn, processor.last_lsn())?;
             continue;
         };
@@ -1228,6 +1295,7 @@ fn run_replication_session(
                         }
                     }
                     b'k' => {
+                        rows.close_idle();
                         if payload.len() < 18 {
                             return Err(io::Error::new(
                                 io::ErrorKind::InvalidData,
