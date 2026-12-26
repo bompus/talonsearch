@@ -3,7 +3,11 @@
 
 use super::cursor::InternalHit;
 use super::filter::{resolve_filter_cached, top_k_by_ext_id};
-use super::{documents, execute_search_multi_inner, rank, read_hits, Part, SearchedWords};
+use super::sorted::{unsorted, SortedHit};
+use super::{
+    add_sort_values, documents, execute_search_multi_inner, rank, read_hits, sort_one, Part,
+    SearchedWords,
+};
 use crate::combined::simplified;
 use crate::doc::{QueryKind, SearchHit, SearchRequest, SortBy};
 use crate::memtable::TableFilter;
@@ -46,6 +50,12 @@ enum Rest {
     /// Hits that are ranked already. When they are used up, there are more unless these were the last.
     Ranked {
         hits: std::vec::IntoIter<InternalHit>,
+        words: SearchedWords,
+        last: bool,
+    },
+    /// The same for an order by own fields.
+    Sorted {
+        hits: std::vec::IntoIter<SortedHit>,
         words: SearchedWords,
         last: bool,
     },
@@ -96,9 +106,13 @@ impl HitPages {
         };
         let by_id = matches!(req.query, QueryKind::MatchAll)
             && req.exclude_terms.is_empty()
+            && req.sort.is_empty()
             && !matches!(req.sort_by, SortBy::YearAsc | SortBy::YearDesc);
         let rest = if by_id {
             Rest::After(after)
+        } else if !req.sort.is_empty() {
+            let none = Vec::new().into_iter();
+            Rest::Sorted { hits: none, words: SearchedWords::none(), last: false }
         } else {
             Rest::Ranked { hits: Vec::new().into_iter(), words: SearchedWords::none(), last: false }
         };
@@ -118,12 +132,16 @@ impl HitPages {
         loop {
             let want = self.left.unwrap_or(self.size).min(self.size);
             self.size = (self.size * 2).min(PAGE);
-            let mut page = self.take(want, schema);
+            let (mut page, sorted) = self.take(want, schema);
             self.passed += page.len();
             if let Some(left) = &mut self.left {
                 *left -= page.len();
             }
-            let ended = page.len() < want && !matches!(self.rest, Rest::Ranked { last: false, .. });
+            let goes_on = matches!(
+                self.rest,
+                Rest::Ranked { last: false, .. } | Rest::Sorted { last: false, .. }
+            );
+            let ended = page.len() < want && !goes_on;
             if let Some(id) = self.req.only_doc {
                 page.retain(|h| h.ext_id == id);
                 if page.is_empty() && !ended {
@@ -131,27 +149,48 @@ impl HitPages {
                 }
             }
             let none = SearchedWords::none();
-            let words = if let Rest::Ranked { words, .. } = &self.rest { words } else { &none };
-            let hits = read_hits(all_of(&self.snap), schema, &self.req, false, &page, words)?;
+            let words = match &self.rest {
+                Rest::Ranked { words, .. } | Rest::Sorted { words, .. } => words,
+                _ => &none,
+            };
+            let mut hits = read_hits(all_of(&self.snap), schema, &self.req, false, &page, words)?;
+            add_sort_values(&mut hits, &sorted, &self.req);
             let ended = ended || self.left == Some(0) || self.req.only_doc.is_some();
             return Ok((hits, (!ended).then_some(self)));
         }
     }
 
-    /// The next `want` hits. Fewer only at the end, or before `Rest::Ranked` ranks more.
-    fn take(&mut self, want: usize, schema: &IndexSchema) -> Vec<InternalHit> {
+    /// The next `want` hits, with their values when they are sorted by own fields. Fewer only at the end,
+    /// or before `Rest::Ranked` ranks more.
+    fn take(&mut self, want: usize, schema: &IndexSchema) -> (Vec<InternalHit>, Vec<SortedHit>) {
+        // Without a limit twice as many as all before, so that a search which goes on ranks seldom,
+        // and one that stops soon ranks few hits for nothing.
+        let more = self.left.unwrap_or(self.passed.saturating_mul(2)).min(MOST_KEPT);
+        if let Rest::Sorted { hits, words, last } = &mut self.rest {
+            if hits.len() == 0 && !*last {
+                let (part, req) = (all_of(&self.snap), &self.req);
+                let mut ranked = rank(part, schema, &unsorted(req), None, 0, 1, None);
+                let matched = [std::mem::take(&mut ranked.matched)];
+                let next = sort_one(part, schema, req, &matched, self.passed, more);
+                *last = next.len() < more;
+                (*hits, *words) = (next.into_iter(), ranked.words);
+            }
+            let sorted: Vec<SortedHit> = hits.take(want).collect();
+            return (sorted.iter().map(|sorted| sorted.hit).collect(), sorted);
+        }
+        (self.take_ranked(want, more, schema), Vec::new())
+    }
+
+    fn take_ranked(&mut self, want: usize, more: usize, schema: &IndexSchema) -> Vec<InternalHit> {
         if let Rest::After(id) = self.rest {
             self.rest = Rest::ById(ById::after(id, &self.snap, &self.req));
         }
         let (hits, words, last) = match &mut self.rest {
             Rest::Ranked { hits, words, last } => (hits, words, last),
             Rest::ById(hits) => return hits.take(want).collect(),
-            Rest::After(_) => return Vec::new(),
+            Rest::After(_) | Rest::Sorted { .. } => return Vec::new(),
         };
         if hits.len() == 0 && !*last {
-            // Without a limit twice as many as all before, so that a search which goes on ranks seldom,
-            // and one that stops soon ranks few hits for nothing.
-            let more = self.left.unwrap_or(self.passed.saturating_mul(2)).min(MOST_KEPT);
             let (req, passed) = (&self.req, self.passed);
             let mut ranked = rank(all_of(&self.snap), schema, req, None, passed, more, None);
             ranked.hits.shrink_to_fit();

@@ -71,8 +71,9 @@ fn everything(s: &EngineSnapshot) -> Vec<String> {
         "*ettl* AND *ound*",
         "",
     ];
-    let asked = json!({ "facets": ["color", { "field": "price", "buckets": [5, 20] }] });
-    let facets = DocMapper::new(&schema).read_search(asked).facets;
+    let asked = json!({ "sort": ["-color", "price"], "facets": ["color", { "field": "price", "buckets": [5, 20] }] });
+    let asked = DocMapper::new(&schema).read_search(asked);
+    let (facets, sort) = (asked.facets, asked.sort);
     let mut out = Vec::new();
     for q in typed.iter().chain(&more) {
         for (filter, sort_by) in [
@@ -93,6 +94,10 @@ fn everything(s: &EngineSnapshot) -> Vec<String> {
                 suggest_spelling: true,
                 ..parse_query(q, 50)
             };
+            let sorted = SearchRequest { sort: sort.clone(), ..req.clone() };
+            let r =
+                execute_search_multi(&s.segments, &s.tombstones, &s.l0, &schema, &sorted, false);
+            out.push(format!("{q} sorted {:?} {r:?}", req.filter));
             let r = execute_search_multi(&s.segments, &s.tombstones, &s.l0, &schema, &req, false);
             out.push(format!("{q} {:?} {r:?}", req.filter));
         }

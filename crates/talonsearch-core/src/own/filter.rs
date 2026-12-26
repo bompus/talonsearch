@@ -143,6 +143,15 @@ impl Check {
         Self { how: How::Any, spans: Vec::new() }
     }
 
+    /// The condition to have a number in one of `spans`, which are in order and apart.
+    pub(super) const fn any_of(spans: Vec<(f64, f64)>) -> Self {
+        Self { how: How::Any, spans }
+    }
+
+    pub(super) fn without_value() -> Self {
+        Self { how: How::None, spans: vec![ANY_VALUE] }
+    }
+
     /// Whether it lets through those that `has_any` is wrong for.
     pub(super) const fn is_exclusion(&self) -> bool {
         matches!(self.how, How::None)

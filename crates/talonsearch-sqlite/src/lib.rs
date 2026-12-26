@@ -949,6 +949,7 @@ unsafe extern "C" fn x_filter(
                             highlighted_title: None,
                             doc: Some(doc),
                             explanation: None,
+                            sort: None,
                         });
                     }
                 }

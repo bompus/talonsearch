@@ -11,17 +11,21 @@ mod few;
 pub(crate) mod file;
 mod filter;
 pub(crate) mod inner;
+pub(crate) mod order;
 pub(crate) mod segment;
+mod sort;
 mod table;
 pub(crate) mod tally;
 mod values;
 
-pub(crate) use counts::read_counts;
+pub(crate) use counts::{read_counts, to_value};
 pub use counts::{FieldCounts, LeftOut, OwnCount, RangeCount, ValueCount};
 pub use counts::{MAX_COUNTED_FIELDS, MAX_COUNTS};
 pub use few::Few;
 pub use filter::OwnFilter;
 pub(crate) use filter::{read_filter, Check};
+pub(crate) use sort::{read_after, read_sort, SortBy};
+pub use sort::{After, OwnSort, MAX_SORTS};
 pub(crate) use table::Table;
 pub(crate) use values::{check, read_new, sort_key_of, SortKey};
 

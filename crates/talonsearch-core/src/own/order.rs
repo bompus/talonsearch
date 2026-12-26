@@ -1,0 +1,571 @@
+//! Finds the first documents of a segment, or of a table in memory, in the order of own fields.
+//!
+//! Every document has a key for each field: its number, or the place of its text in the alphabet, the
+//! other way round for a descending order. Without a value it is infinite, and so the last either way.
+
+use super::bits::Words;
+use super::file::OwnColumn;
+use super::filter::Check;
+use super::segment::narrow_by;
+use super::sort::{After, OwnSort, SortBy};
+use super::table::{Field, Table};
+use super::tally::Found;
+use super::FieldKind;
+use crate::analyzer::lowercase;
+use crate::column::BLOCK;
+use crate::segment::MmapSegment;
+use roaring::RoaringBitmap;
+use std::borrow::Cow;
+use std::cmp::Ordering;
+use std::collections::BinaryHeap;
+
+/// The key of a document without a value.
+const NO_VALUE: f64 = f64::INFINITY;
+
+/// A document with its keys. `tie` decides between equal ones: the ID, or in a search with scores its
+/// place, as those are put in the order of relevance later.
+#[derive(Clone, Copy, Debug)]
+struct Entry {
+    keys: [f64; super::MAX_SORTS],
+    tie: u64,
+    doc: u32,
+}
+
+impl Ord for Entry {
+    fn cmp(&self, other: &Self) -> Ordering {
+        let keys = self.keys.iter().zip(&other.keys);
+        let first = keys.map(|(a, b)| a.total_cmp(b)).find(|order| order.is_ne());
+        first.unwrap_or(Ordering::Equal).then_with(|| self.tie.cmp(&other.tie))
+    }
+}
+
+impl PartialOrd for Entry {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl PartialEq for Entry {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other).is_eq()
+    }
+}
+
+impl Eq for Entry {}
+
+/// The first entries of many.
+struct Best {
+    count: usize,
+    after: Option<Entry>,
+    heap: BinaryHeap<Entry>,
+}
+
+impl Best {
+    fn new(count: usize, after: Option<Entry>) -> Self {
+        Self { count, after, heap: BinaryHeap::with_capacity(count.min(4096) + 1) }
+    }
+
+    /// No entry with a larger first key is wanted.
+    #[inline]
+    fn limit(&self) -> f64 {
+        match self.heap.peek() {
+            Some(last) if self.heap.len() == self.count => last.keys[0],
+            _ => f64::INFINITY,
+        }
+    }
+
+    #[inline]
+    fn offer(&mut self, entry: Entry) {
+        if self.after.is_some_and(|after| entry <= after) {
+            return;
+        }
+        if self.heap.len() < self.count {
+            self.heap.push(entry);
+        } else if let Some(mut last) = self.heap.peek_mut() {
+            if entry < *last {
+                *last = entry;
+            }
+        }
+    }
+}
+
+/// A value to sort by, as all segments and tables compare it.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum SortValue {
+    None,
+    Number(f64),
+    /// In lowercase, and as the document has it.
+    Text(String, String),
+}
+
+impl SortValue {
+    /// Those without a value are the last in both directions.
+    pub(crate) fn order(&self, other: &Self, descending: bool) -> Ordering {
+        let order = match (self, other) {
+            (Self::None, Self::None) => return Ordering::Equal,
+            (Self::None, _) => return Ordering::Greater,
+            (_, Self::None) => return Ordering::Less,
+            (Self::Number(a), Self::Number(b)) => a.total_cmp(b),
+            (Self::Text(a, _), Self::Text(b, _)) => a.cmp(b),
+            // One field has one kind.
+            _ => Ordering::Equal,
+        };
+        if descending {
+            order.reverse()
+        } else {
+            order
+        }
+    }
+
+    fn of_after(after: &After) -> Self {
+        match after {
+            After::Number(bits) => Self::Number(f64::from_bits(*bits)),
+            After::Text(text) => Self::Text(lowercase(text), text.clone()),
+            After::None | After::Id(_) => Self::None,
+        }
+    }
+}
+
+/// What a search is sorted by.
+pub(crate) struct Order<'a> {
+    pub(crate) sorts: &'a [OwnSort],
+    pub(crate) after: Option<&'a [After]>,
+    /// Whether equal documents come by relevance. In a search for all documents they come by ID.
+    pub(crate) has_scores: bool,
+}
+
+impl<'a> Order<'a> {
+    /// The name and kind of each field, and its direction.
+    fn fields(&self) -> impl Iterator<Item = ((&'a str, FieldKind), bool)> + 'a {
+        self.sorts.iter().filter_map(|sort| match &sort.by {
+            SortBy::Field(name, kind) => Some(((name.as_str(), *kind), sort.descending)),
+            SortBy::Id => None,
+        })
+    }
+
+    /// Whether IDs decide between equal documents, and in which direction.
+    pub(crate) fn by_id(&self) -> Option<bool> {
+        let last = self.sorts.last().filter(|sort| sort.by == SortBy::Id);
+        last.map(|sort| sort.descending).or((!self.has_scores).then_some(false))
+    }
+
+    fn tie(&self, id: u64, place: u64) -> u64 {
+        match self.by_id() {
+            None => place,
+            Some(false) => id,
+            Some(true) => !id,
+        }
+    }
+
+    /// The entry that all wanted ones come after. `key` gives that of a value of the field at a place in
+    /// the order.
+    fn after(&self, key: impl Fn(usize, &SortValue) -> f64) -> Option<Entry> {
+        let after = self.after?;
+        let mut entry = Entry { keys: [0.0; super::MAX_SORTS], tie: 0, doc: 0 };
+        for (at, value) in after.iter().enumerate() {
+            if let After::Id(id) = value {
+                entry.tie = self.tie(*id, 0);
+            } else {
+                entry.keys[at] = key(at, &SortValue::of_after(value));
+            }
+        }
+        Some(entry)
+    }
+}
+
+const fn directed(number: f64, descending: bool) -> f64 {
+    if descending {
+        -number
+    } else {
+        number
+    }
+}
+
+/// Where a text would be among sorted ones: the number of an equal one, or between two.
+fn place_among(count: usize, is_before: impl Fn(usize) -> Ordering) -> f64 {
+    let (mut from, mut to) = (0, count);
+    while from < to {
+        let middle = from.midpoint(to);
+        match is_before(middle) {
+            Ordering::Less => from = middle + 1,
+            Ordering::Greater => to = middle,
+            Ordering::Equal => return middle as f64,
+        }
+    }
+    from as f64 - 0.5
+}
+
+/// One field of the order in a segment.
+struct SortColumn<'a> {
+    column: OwnColumn<'a>,
+    descending: bool,
+}
+
+impl SortColumn<'_> {
+    fn text(&self, place: usize) -> Cow<'_, str> {
+        String::from_utf8_lossy(self.column.text(place))
+    }
+
+    /// The number that decides, of a value in the column.
+    #[inline]
+    fn rank(&self, value: f64) -> f64 {
+        self.column.ranks().map_or(value, |ranks| ranks.get(value as usize))
+    }
+
+    /// The value of a document that decides: the lowest, or the highest in a descending order.
+    fn value(&self, doc: u32) -> Option<f64> {
+        let (first, last) = self.column.first_and_last(doc)?;
+        if self.column.ranks().is_some() && first.to_bits() != last.to_bits() {
+            // The order of the alphabet is another one than that of the column.
+            let mut reader = self.column.reader();
+            let by_rank =
+                |a: &f64, b: &f64| self.rank(*a).total_cmp(&self.rank(*b)).then(a.total_cmp(b));
+            let values = reader.read(doc).iter().copied();
+            return if self.descending { values.max_by(by_rank) } else { values.min_by(by_rank) };
+        }
+        Some(if self.descending { last } else { first })
+    }
+
+    fn key(&self, doc: u32) -> f64 {
+        self.value(doc).map_or(NO_VALUE, |value| directed(self.rank(value), self.descending))
+    }
+
+    /// The key that a value has or would have here.
+    fn key_of(&self, value: &SortValue) -> f64 {
+        let rank = match value {
+            SortValue::None => return NO_VALUE,
+            SortValue::Number(number) => *number,
+            SortValue::Text(text, _) => {
+                let count = self.column.text_count().unwrap_or(0);
+                let lower = |place: usize| lowercase(&self.text(place));
+                if let Some(ranks) = self.column.ranks() {
+                    // They are in no order, so all are compared.
+                    let (mut before, mut equal) = (f64::NEG_INFINITY, None);
+                    for place in 0..count {
+                        match lower(place).as_str().cmp(text) {
+                            Ordering::Less => before = before.max(ranks.get(place)),
+                            Ordering::Equal => equal = Some(ranks.get(place)),
+                            Ordering::Greater => {}
+                        }
+                    }
+                    equal.unwrap_or(before.max(-1.0) + 0.5)
+                } else {
+                    place_among(count, |place| lower(place).as_str().cmp(text))
+                }
+            }
+        };
+        directed(rank, self.descending)
+    }
+}
+
+/// The order of a search in one segment.
+pub(crate) struct SegmentOrder<'a> {
+    seg: &'a MmapSegment,
+    order: &'a Order<'a>,
+    columns: Vec<SortColumn<'a>>,
+}
+
+impl<'a> SegmentOrder<'a> {
+    /// `None` when a field cannot be read.
+    pub(crate) fn new(seg: &'a MmapSegment, order: &'a Order<'a>) -> Option<Self> {
+        let column = |(field, descending)| {
+            Some(SortColumn { column: seg.own()?.column_of(field)?, descending })
+        };
+        Some(Self { seg, order, columns: order.fields().map(column).collect::<Option<_>>()? })
+    }
+
+    fn tie(&self, doc: u32) -> u64 {
+        self.order.tie(self.seg.external_id(doc), u64::from(doc))
+    }
+
+    /// The entry of a document whose keys up to `known` are given.
+    fn entry(&self, doc: u32, known: &[f64]) -> Entry {
+        let mut keys = [0.0; super::MAX_SORTS];
+        keys[..known.len()].copy_from_slice(known);
+        for (key, column) in keys.iter_mut().zip(&self.columns).skip(known.len()) {
+            *key = column.key(doc);
+        }
+        Entry { keys, tie: self.tie(doc), doc }
+    }
+
+    /// The first `count` of the documents that were found, in order.
+    pub(crate) fn first(&self, found: &Found<'_>, count: usize) -> Vec<u32> {
+        let after = self.order.after(|at, value| self.columns[at].key_of(value));
+        let Some(first) = self.columns.first() else {
+            let mut best = Best::new(count, after);
+            found.docs.iter().for_each(|doc| best.offer(self.entry(doc, &[])));
+            return docs_of(best);
+        };
+        let is_plain = first.column.ends.is_none() && first.column.ranks().is_none();
+        if is_plain && first.column.has_sets() {
+            return self.first_of_sets(first, &found.docs, count, after);
+        }
+        let mut best = Best::new(count, after);
+        if is_plain {
+            self.offer_blocks(first, found.words(), &mut best);
+        } else {
+            for doc in found.docs.iter() {
+                let key = first.key(doc);
+                if key <= best.limit() {
+                    best.offer(self.entry(doc, &[key]));
+                }
+            }
+        }
+        docs_of(best)
+    }
+
+    /// Goes through the values in order, so that it ends when there are enough documents.
+    fn first_of_sets(
+        &self,
+        first: &SortColumn<'_>,
+        docs: &RoaringBitmap,
+        count: usize,
+        after: Option<Entry>,
+    ) -> Vec<u32> {
+        let mut out = Vec::new();
+        let mut add = |key: f64, docs: RoaringBitmap| {
+            let left = count - out.len();
+            if self.columns.len() == 1 && self.order.by_id().is_none() && after.is_none() {
+                // Any of those with one value will do.
+                out.extend(docs.iter().take(left));
+            } else {
+                let mut best = Best::new(left, after);
+                docs.iter().for_each(|doc| best.offer(self.entry(doc, &[key])));
+                out.extend(docs_of(best));
+            }
+            out.len() < count
+        };
+        let begins_at = after.map_or(f64::NEG_INFINITY, |after| after.keys[0]);
+        let mut left = true;
+        first.column.for_each_set_until(first.descending, |value, set| {
+            let key = directed(value, first.descending);
+            if key >= begins_at {
+                left = add(key, set() & docs);
+            }
+            left
+        });
+        if left {
+            if let Some(present) = first.column.present_docs() {
+                add(NO_VALUE, docs - present);
+            }
+        }
+        out
+    }
+
+    /// Offers the documents that can still get among the best. Whole blocks are passed over by their
+    /// lowest or highest value.
+    fn offer_blocks(&self, first: &SortColumn<'_>, words: &Words, best: &mut Best) {
+        let column = &first.column;
+        let begins_at = best.after.map_or(f64::NEG_INFINITY, |after| after.keys[0]);
+        let mut values = [0.0; BLOCK];
+        let mut without = Vec::new();
+        for block in 0..column.values.block_count() {
+            let found = words.block(block);
+            let mut wanted = found & column.present_in(block);
+            if found != wanted {
+                without.push((block, found & !wanted));
+            }
+            if wanted == 0 {
+                continue;
+            }
+            let (least, most) = column.values.bounds(block);
+            let (nearest, farthest) =
+                if first.descending { (-most, -least) } else { (least, most) };
+            if nearest > best.limit() || farthest < begins_at {
+                continue;
+            }
+            column.values.read_block(block, &mut values);
+            while wanted != 0 {
+                let at = wanted.trailing_zeros();
+                wanted &= wanted - 1;
+                let key = directed(values[at as usize], first.descending);
+                if key <= best.limit() {
+                    best.offer(self.entry((block * BLOCK) as u32 + at, &[key]));
+                }
+            }
+        }
+        if best.limit() < NO_VALUE {
+            return;
+        }
+        for (block, mut docs) in without {
+            while docs != 0 {
+                let doc = (block * BLOCK) as u32 + docs.trailing_zeros();
+                docs &= docs - 1;
+                best.offer(self.entry(doc, &[NO_VALUE]));
+            }
+        }
+    }
+
+    /// The values that a document is sorted by.
+    pub(crate) fn values(&self, doc: u32) -> Vec<SortValue> {
+        let value = |column: &SortColumn<'_>| match column.value(doc) {
+            None => SortValue::None,
+            Some(value) if column.column.kind() == FieldKind::Text => {
+                let text = column.text(value as usize).into_owned();
+                SortValue::Text(lowercase(&text), text)
+            }
+            Some(value) => SortValue::Number(value),
+        };
+        self.columns.iter().map(value).collect()
+    }
+
+    /// Those of `docs` that have the same `values`.
+    pub(crate) fn equal(&self, values: &[SortValue], docs: &RoaringBitmap) -> RoaringBitmap {
+        let mut checks = Vec::new();
+        let mut keys = Vec::new();
+        for (column, value) in self.columns.iter().zip(values) {
+            let key = column.key_of(value);
+            keys.push(key);
+            // Which of several values decides is only known for one document after another.
+            if column.column.ends.is_some() {
+                continue;
+            }
+            let rank = directed(key, column.descending);
+            let check = if *value == SortValue::None {
+                Check::without_value()
+            } else if let Some(ranks) = column.column.ranks() {
+                let places =
+                    (0..ranks.len()).filter(|&at| ranks.get(at).to_bits() == rank.to_bits());
+                Check::any_of(places.map(|at| (at as f64, at as f64)).collect())
+            } else {
+                Check::any_of(vec![(rank, rank)])
+            };
+            checks.push((column.column, check));
+        }
+        let found = narrow_by(self.seg.meta.doc_count, checks, Some(docs.clone()));
+        if self.columns.iter().all(|column| column.column.ends.is_none()) {
+            return found;
+        }
+        let is_equal = |doc: &u32| {
+            self.columns.iter().zip(&keys).all(|(c, key)| c.key(*doc).to_bits() == key.to_bits())
+        };
+        found.iter().filter(is_equal).collect()
+    }
+}
+
+fn docs_of(best: Best) -> Vec<u32> {
+    best.heap.into_sorted_vec().into_iter().map(|entry| entry.doc).collect()
+}
+
+/// The order of a search in one table in memory.
+pub(crate) struct TableOrder<'a> {
+    table: &'a Table,
+    order: &'a Order<'a>,
+    /// For each text field of the order, the lowercase of its texts, and the place of each in the
+    /// alphabet. Equal ones have the same.
+    ranks: Vec<Vec<f64>>,
+    lower: Vec<Vec<String>>,
+}
+
+impl<'a> TableOrder<'a> {
+    pub(crate) fn new(table: &'a Table, order: &'a Order<'a>) -> Self {
+        let (mut ranks, mut lower) = (Vec::new(), Vec::new());
+        for (field, _) in order.fields() {
+            let texts = table.field(field).filter(|field| field.kind == FieldKind::Text);
+            let texts: Vec<String> = texts.map_or_else(Vec::new, |field| {
+                (0..field.texts.len()).map(|at| lowercase(field.texts.text(at))).collect()
+            });
+            ranks.push(ranks_of(&texts));
+            lower.push(texts);
+        }
+        Self { table, order, ranks, lower }
+    }
+
+    fn rank(&self, at: usize, kind: FieldKind, value: f64) -> f64 {
+        if kind == FieldKind::Text {
+            self.ranks[at][value as usize]
+        } else {
+            value
+        }
+    }
+
+    /// The value of the document at a place that decides in the field at `at` of the order.
+    fn value(&self, at: usize, field: &Field, place: u32, descending: bool) -> Option<f64> {
+        let values = field.of(place as usize).iter().copied();
+        let by_rank = |a: &f64, b: &f64| {
+            self.rank(at, field.kind, *a).total_cmp(&self.rank(at, field.kind, *b))
+        };
+        if descending {
+            values.max_by(by_rank)
+        } else {
+            values.min_by(by_rank)
+        }
+    }
+
+    fn keys(&self, place: u32) -> [f64; super::MAX_SORTS] {
+        let mut keys = [0.0; super::MAX_SORTS];
+        for (at, (field, descending)) in self.order.fields().enumerate() {
+            let value =
+                self.table.field(field).and_then(|field| self.value(at, field, place, descending));
+            keys[at] =
+                value.map_or(NO_VALUE, |value| directed(self.rank(at, field.1, value), descending));
+        }
+        keys
+    }
+
+    fn key_of(&self, at: usize, value: &SortValue) -> f64 {
+        let descending = self.order.sorts[at].descending;
+        match value {
+            SortValue::None => NO_VALUE,
+            SortValue::Number(number) => directed(*number, descending),
+            SortValue::Text(text, _) => {
+                let (mut before, mut equal) = (-1.0f64, None);
+                for (lower, &rank) in self.lower[at].iter().zip(&self.ranks[at]) {
+                    match lower.cmp(text) {
+                        Ordering::Less => before = before.max(rank),
+                        Ordering::Equal => equal = Some(rank),
+                        Ordering::Greater => {}
+                    }
+                }
+                directed(equal.unwrap_or(before + 0.5), descending)
+            }
+        }
+    }
+
+    /// The first `count` of the documents at `places`. `id` gives the ID of one.
+    pub(crate) fn first(&self, places: &[u32], count: usize, id: impl Fn(u32) -> u64) -> Vec<u32> {
+        let mut best = Best::new(count, self.order.after(|at, value| self.key_of(at, value)));
+        for &place in places {
+            let tie = self.order.tie(id(place), u64::from(place));
+            best.offer(Entry { keys: self.keys(place), tie, doc: place });
+        }
+        docs_of(best)
+    }
+
+    /// The values that the document at a place is sorted by.
+    pub(crate) fn values(&self, place: u32) -> Vec<SortValue> {
+        let value = |(at, (field, descending)): (usize, ((&str, FieldKind), bool))| {
+            let Some(field) = self.table.field(field) else { return SortValue::None };
+            match self.value(at, field, place, descending) {
+                None => SortValue::None,
+                Some(value) if field.kind == FieldKind::Text => {
+                    let text = field.texts.text(value as usize).to_owned();
+                    SortValue::Text(self.lower[at][value as usize].clone(), text)
+                }
+                Some(value) => SortValue::Number(value),
+            }
+        };
+        self.order.fields().enumerate().map(value).collect()
+    }
+
+    /// Whether the document at a place has the same `values`.
+    pub(crate) fn is_equal(&self, place: u32, values: &[SortValue]) -> bool {
+        let same = |(a, b): (&SortValue, &SortValue)| a.order(b, false).is_eq();
+        self.values(place).iter().zip(values).all(same)
+    }
+}
+
+/// The place of each text in the alphabet, from 0 on. Equal ones have the same.
+pub(super) fn ranks_of(texts: &[String]) -> Vec<f64> {
+    let mut order: Vec<usize> = (0..texts.len()).collect();
+    order.sort_unstable_by(|&a, &b| texts[a].cmp(&texts[b]));
+    let mut ranks = vec![0.0; texts.len()];
+    let mut rank = 0.0;
+    for (at, &text) in order.iter().enumerate() {
+        if at > 0 && texts[order[at - 1]] != texts[text] {
+            rank += 1.0;
+        }
+        ranks[text] = rank;
+    }
+    ranks
+}

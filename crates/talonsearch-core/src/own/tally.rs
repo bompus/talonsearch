@@ -70,7 +70,7 @@ impl<'a> Found<'a> {
         Self { docs, count, words: OnceLock::new() }
     }
 
-    fn words(&self) -> &Words {
+    pub(super) fn words(&self) -> &Words {
         self.words.get_or_init(|| Words::of(&self.docs, self.count))
     }
 }

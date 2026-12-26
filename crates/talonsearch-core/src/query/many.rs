@@ -17,6 +17,7 @@ use super::expand::{stems_of, Pattern, Searched};
 use super::filter::merge_into_opt_facets;
 use super::plan;
 use super::profile::Recorder;
+use super::sorted::Only;
 use super::{
     effective_sort, rank, read_hits, CustomerRange, HighlightMode, InternalHit, Part, Ranked,
     SearchedWords,
@@ -458,19 +459,39 @@ pub(super) fn search(
         || !req.filter.is_empty()
         || matches!(req.query, QueryKind::MatchAll);
     let fetch_limit = limit.saturating_add(offset);
-    let mut ranked = in_each(parts, parallel, |p| {
+    let found = in_each(parts, parallel, |p| {
         let recorder = req.profile.then(Recorder::new);
-        let (mut ranked, matched) = rank_and_match(
+        let (mut ranked, to_count) = rank_and_match(
             req,
-            |req| rank(p, schema, req, Some(&weights), 0, fetch_limit, recorder.as_ref()),
+            |req| {
+                let limit = if req.sort.is_empty() { fetch_limit } else { 1 };
+                rank(p, schema, req, Some(&weights), 0, limit, recorder.as_ref())
+            },
             |req| rank(p, schema, req, Some(&weights), 0, 1, None),
         );
-        ranked.matched = Some(Box::new(matched));
-        (ranked, recorder.map(|r| r.finish(p.l0.len())))
+        let matched = std::mem::take(&mut ranked.matched);
+        ((ranked, recorder.map(|r| r.finish(p.l0.len()))), (matched, to_count))
     });
+    let (mut ranked, matched): (Vec<_>, Vec<_>) = found.into_iter().unzip();
+    let (matched, to_count): (Vec<_>, Vec<_>) = matched.into_iter().unzip();
+    let has_own = !schema.disk_order.is_empty();
+    let mut sorted = Vec::new();
+    let page = if req.sort.is_empty() {
+        best(parts, &ranked, effective_sort(req), offset, limit, has_own)
+    } else {
+        let scored = super::sorted::scored(req);
+        sorted = super::sorted::page(parts, &matched, req, offset, limit, &|only, count| {
+            let restricted: Vec<(Part<'_>, &Only)> = parts.iter().copied().zip(only).collect();
+            let ranked = in_each(&restricted, parallel, |(part, only)| {
+                let (segments, slots) = (Some(&only.segments[..]), Some(&only.not_slots));
+                let part = Part { only: segments, l0_excluded: slots, ..part };
+                (rank(part, schema, &scored, Some(&weights), 0, count, None), None)
+            });
+            best(parts, &ranked, SortBy::Relevance, 0, count, has_own)
+        });
+        sorted.iter().map(|sorted| (sorted.index, sorted.hit)).collect()
+    };
     let searched = ms();
-    let page =
-        best(parts, &ranked, effective_sort(req), offset, limit, !schema.disk_order.is_empty());
     // Each index has its own lists of the words.
     let mut combined: Vec<_> =
         ranked.iter_mut().map(|(ranked, _)| ranked.words.combined.take()).collect();
@@ -490,9 +511,8 @@ pub(super) fn search(
     }
 
     let (mut total_hits, mut facets, mut own) = (0, None::<FacetCounts>, Vec::new());
-    let matched: Vec<_> =
-        ranked.iter_mut().map(|(r, _)| *r.matched.take().unwrap_or_default()).collect();
-    let counts = super::counts::count(parts, &matched, req);
+    let to_count: Option<Vec<_>> = to_count.into_iter().collect();
+    let counts = super::counts::count(parts, to_count.as_ref().unwrap_or(&matched), req);
     let mut profiles = Vec::new();
     for (index, (ranked, profile)) in ranked.into_iter().enumerate() {
         let here: Vec<InternalHit> =
@@ -507,10 +527,17 @@ pub(super) fn search(
         profiles.extend(profile);
     }
     // `read_hits` leaves out a hit in memory whose text ID is gone.
-    let hits: Vec<SearchHit> = page
-        .iter()
-        .filter_map(|(index, hit)| own[*index].next_if(|h| h.id == hit.ext_id))
-        .collect();
+    let mut hits: Vec<SearchHit> = Vec::with_capacity(page.len());
+    for (at, (index, hit)) in page.iter().enumerate() {
+        let Some(mut read) = own[*index].next_if(|h| h.id == hit.ext_id) else { continue };
+        // One at a time, because two indexes can have the same ID.
+        super::add_sort_values(
+            std::slice::from_mut(&mut read),
+            sorted.get(at..=at).unwrap_or_default(),
+            req,
+        );
+        hits.push(read);
+    }
     let total = ms();
     let profile = req.profile.then(|| {
         Box::new(SearchProfile {

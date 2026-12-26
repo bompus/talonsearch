@@ -47,7 +47,8 @@ fn room(hit: &SearchHit) -> usize {
 }
 
 fn write_hit(out: &mut Vec<u8>, hit: &SearchHit, mapper: &DocMapper) {
-    let SearchHit { index, id, key, score, snippet, highlighted_title, doc, explanation } = hit;
+    let SearchHit { index, id, key, score, snippet, highlighted_title, sort, doc, explanation } =
+        hit;
     out.push(b'{');
     if let Some(index) = index {
         write_text(out, "\"index\":", index);
@@ -78,6 +79,7 @@ fn write_hit(out: &mut Vec<u8>, hit: &SearchHit, mapper: &DocMapper) {
         }
     }
     write_some(out, ",\"explanation\":", explanation.as_ref());
+    write_some(out, ",\"sort\":", sort.as_ref());
     out.push(b'}');
 }
 
@@ -206,6 +208,7 @@ mod tests {
             score,
             snippet: some(2),
             highlighted_title: some(3),
+            sort: has(12).then(|| vec![json!(text), json!(null), json!(0.1), json!(u64::MAX)]),
             doc: has(4).then_some(doc),
             explanation: has(5).then(|| from_value(explanation).unwrap()),
         };
@@ -233,7 +236,7 @@ mod tests {
 
     #[test]
     fn an_answer_is_written_as_serde_writes_it() {
-        const PARTS: usize = 1 << 12;
+        const PARTS: usize = 1 << 13;
         let mappers = [
             "{}",
             r#"{"id_type":"string"}"#,

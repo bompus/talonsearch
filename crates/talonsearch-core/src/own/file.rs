@@ -14,8 +14,10 @@
 //! text is its place in the sorted list of the different texts. A field with few different values also
 //! has the set of documents of each, which answers a filter or a count without the column.
 
+use super::order::ranks_of;
 use super::table::{Field, Table};
 use super::{DiskOrder, FieldKind};
+use crate::analyzer::lowercase;
 use crate::checked::{Checked, Damaged};
 use crate::column::{self, Column, Reader, BLOCK};
 use crate::schema::IndexSchema;
@@ -60,9 +62,12 @@ enum Is {
     SetEnds = 7,
     /// The column of the different values that have these sets, in order. Only for numbers.
     SetValues = 8,
+    /// The column of the place of each text in the alphabet, without regard to capitals, if that is
+    /// not the order of `Texts`. Texts that differ only in capitals have the same.
+    Ranks = 9,
 }
 
-const PARTS: usize = 9;
+const PARTS: usize = 10;
 
 /// The parts of a field that are written, in the order of the file.
 type Parts = Vec<(Is, Vec<u8>)>;
@@ -143,6 +148,10 @@ fn pack_field(kind: FieldKind, docs: u32, tables: Vec<Field>) -> io::Result<Part
         }
         parts.push((Is::Texts, bytes));
         parts.push((Is::TextEnds, column::pack(&ends)?));
+        let lower: Vec<String> = texts.par_iter().map(|text| lowercase(text)).collect();
+        if !lower.is_sorted_by(|a, b| a < b) {
+            parts.push((Is::Ranks, column::pack(&ranks_of(&lower))?));
+        }
     }
     drop(texts);
     let has_several =
@@ -318,6 +327,7 @@ impl OwnFile {
             sets: part(Is::Sets).unwrap_or_default(),
             set_ends: column(Is::SetEnds),
             set_values: column(Is::SetValues),
+            ranks: column(Is::Ranks),
         })
     }
 
@@ -340,6 +350,7 @@ pub(crate) struct OwnColumn<'a> {
     sets: &'a [u8],
     set_ends: Option<Column<'a>>,
     set_values: Option<Column<'a>>,
+    ranks: Option<Column<'a>>,
 }
 
 /// Where a part begins and ends, of several that follow each other.
@@ -357,6 +368,36 @@ impl<'a> OwnColumn<'a> {
     /// How many different texts there are, in a field of texts.
     pub(super) fn text_count(&self) -> Option<usize> {
         self.text_ends.map(|ends| ends.len())
+    }
+
+    pub(super) const fn ranks(&self) -> Option<Column<'a>> {
+        self.ranks
+    }
+
+    /// The documents that have a value, unless all have one.
+    pub(super) fn present_docs(&self) -> Option<RoaringBitmap> {
+        self.present.map(|bits| RoaringBitmap::from_lsb0_bytes(0, bits))
+    }
+
+    /// Calls `each` with every value that has a stored set and a function that reads it, in order or
+    /// from the last one on, until it says `false`.
+    pub(super) fn for_each_set_until(
+        &self,
+        backwards: bool,
+        mut each: impl FnMut(f64, &dyn Fn() -> RoaringBitmap) -> bool,
+    ) {
+        let count = self.set_count().unwrap_or(0);
+        for n in 0..count {
+            let at = if backwards { count - 1 - n } else { n };
+            let value = self.set_values.map_or(at as f64, |values| values.get(at));
+            let read = || {
+                let set = self.set_ends.and_then(|ends| self.sets.get(part_of(ends, at)));
+                read_set(set.unwrap_or_default())
+            };
+            if !each(value, &read) {
+                return;
+            }
+        }
     }
 
     /// The bytes of the text at a place in the sorted list.

@@ -1207,6 +1207,30 @@ impl DocMapper {
         }
     }
 
+    /// Reads `sort` and `after`.
+    fn rewrite_sort(&self, req: &mut Map<String, Value>) -> Result<(), String> {
+        let sorts = match req.get("sort") {
+            None | Some(Value::Null) => Vec::new(),
+            Some(given) => own::read_sort(&self.own, self.id_name(), given)?,
+        };
+        if req.contains_key("sort") {
+            if req.get("sort_by").is_some_and(|by| !by.is_null()) {
+                return Err("a search takes `sort` or `sort_by`, not both".to_owned());
+            }
+            req.insert("sort".to_owned(), own::inner::to_value(&sorts)?);
+        }
+        let Some(after) = req.remove("after").filter(|after| !after.is_null()) else {
+            return Ok(());
+        };
+        if req.get("offset").and_then(Value::as_u64).is_some_and(|offset| offset > 0) {
+            return Err("a search takes `after` or `offset`, not both".to_owned());
+        }
+        let id = |v: &Value| self.parse_id(v).map(|(id, _)| id);
+        let after = own::read_after(&sorts, &after, self.js_numbers, id)?;
+        req.insert("after".to_owned(), own::inner::to_value(&after)?);
+        Ok(())
+    }
+
     /// As every way to search does, for a request without a text.
     #[cfg(test)]
     pub(crate) fn read_search(&self, mut req: Value) -> crate::doc::ParsedSearchRequest {
@@ -1215,7 +1239,7 @@ impl DocMapper {
         serde_json::from_value(req).unwrap()
     }
 
-    /// Rewrites a JSON search request in place: `filter`, `facets` and `field_weights`.
+    /// Rewrites a JSON search request in place: `filter`, `facets`, `sort`, `after` and `field_weights`.
     pub fn rewrite_search(&self, req: &mut Value) -> Result<(), String> {
         let Value::Object(o) = req else {
             return Ok(());
@@ -1226,9 +1250,9 @@ impl DocMapper {
         }
         if let Some(facets) = o.get_mut("facets") {
             let counts = own::read_counts(&self.own, facets, self.js_numbers)?;
-            *facets = own::inner::serialize(&counts, serde_json::value::Serializer)
-                .map_err(|e| e.to_string())?;
+            *facets = own::inner::to_value(&counts)?;
         }
+        self.rewrite_sort(o)?;
         if let Some(Value::Object(w)) = o.get_mut("field_weights") {
             let mut out = Map::new();
             for (k, v) in std::mem::take(w) {
@@ -1395,6 +1419,9 @@ impl Serialize for MappedHits<'_> {
                 }
                 if let Some(ex) = &h.explanation {
                     m.serialize_entry("explanation", ex)?;
+                }
+                if let Some(sort) = &h.sort {
+                    m.serialize_entry("sort", sort)?;
                 }
                 m.end()
             }

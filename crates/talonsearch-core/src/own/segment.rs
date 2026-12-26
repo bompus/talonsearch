@@ -38,6 +38,15 @@ pub(crate) fn narrow(
         };
         checks.push(found);
     }
+    narrow_by(docs, checks, among)
+}
+
+/// As `narrow`, by conditions on columns of a segment with `docs` documents.
+pub(super) fn narrow_by(
+    docs: u32,
+    mut checks: Vec<(OwnColumn<'_>, Check)>,
+    among: Option<RoaringBitmap>,
+) -> RoaringBitmap {
     // The cheap ones first, and those that leave out before those that let through nearly all.
     for is_first in [
         |(column, _): &(OwnColumn<'_>, Check)| column.has_sets(),

@@ -6,6 +6,7 @@
 //! then narrowed by the filters on the other counted ones.
 
 use super::filter::resolve_filter_cached;
+use super::sorted::unsorted;
 use super::{Gathered, Part, Ranked};
 use crate::doc::{FacetCounts, FilterSpec, SearchRequest, SortBy};
 use crate::own::tally::{finish, having, Found, Tally};
@@ -45,6 +46,8 @@ pub(super) fn searches(req: &SearchRequest) -> (Cow<'_, SearchRequest>, Option<S
     let wide = SearchRequest {
         filter: FilterSpec { own, ..req.filter.clone() },
         sort_by: SortBy::IdAsc,
+        sort: Few::NONE,
+        after: Few::NONE,
         limit: 1,
         offset: 0,
         need_exact_total: false,
@@ -57,27 +60,22 @@ pub(super) fn searches(req: &SearchRequest) -> (Cow<'_, SearchRequest>, Option<S
 }
 
 /// Runs the searches for one index: `first` finds the hits, and `second`, if it is needed, only the
-/// documents to count, beside it. Gives the documents that the search counts.
+/// documents to count, beside it. Gives these, when they are not the ones that the first found.
 pub(super) fn rank_and_match(
     req: &SearchRequest,
     first: impl FnOnce(&SearchRequest) -> Ranked,
     second: impl FnOnce(&SearchRequest) -> Ranked + Send,
-) -> (Ranked, Matched) {
-    if req.facets.is_empty() {
-        return (first(req), Matched::default());
-    }
+) -> (Ranked, Option<Matched>) {
     let (hits, wide) = searches(req);
     let Some(wide) = wide else {
-        let mut ranked = first(&hits);
-        let matched = *ranked.matched.take().unwrap_or_default();
-        return (ranked, matched);
+        return (first(&unsorted(&hits)), None);
     };
     let mut matched = Matched::default();
     let ranked = rayon::in_place_scope(|scope| {
-        scope.spawn(|_| matched = *second(&wide).matched.unwrap_or_default());
-        first(&hits)
+        scope.spawn(|_| matched = second(&wide).matched);
+        first(&unsorted(&hits))
     });
-    (ranked, matched)
+    (ranked, Some(matched))
 }
 
 /// What the search found of one field in one segment or in memory.
@@ -177,12 +175,13 @@ pub(super) fn count(
     })
 }
 
-impl Gathered {
+impl<'a> Gathered<'a> {
     /// For a search that wants the counts of the built-in fields, the documents it finds, or neither.
-    pub(super) fn new(req: &SearchRequest) -> Self {
+    pub(super) fn new(req: &SearchRequest, only: Option<&'a [RoaringBitmap]>) -> Self {
         Self {
+            only,
             built_in: req.need_facets.then(FacetCounts::default),
-            matched: (!req.facets.is_empty()).then(Box::default),
+            matched: (!req.facets.is_empty() || !req.sort.is_empty()).then(Matched::default),
         }
     }
 

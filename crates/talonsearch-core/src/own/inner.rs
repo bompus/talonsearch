@@ -3,7 +3,7 @@
 //! A caller names fields, and [`crate::DocMapper`] makes these forms from that. A caller never writes
 //! them itself. So they carry a number that only this process knows, and without it they are refused.
 
-use super::{Few, OwnCount, OwnFilter};
+use super::{After, Few, OwnCount, OwnFilter, OwnSort};
 use serde::de::{DeserializeOwned, Error};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::hash::{BuildHasher, RandomState};
@@ -28,6 +28,18 @@ impl Inner for OwnCount {
     }
 }
 
+impl Inner for OwnSort {
+    fn refused<E: Error>() -> E {
+        E::custom("`sort` takes names of fields")
+    }
+}
+
+impl Inner for After {
+    fn refused<E: Error>() -> E {
+        E::custom("`after` takes the values that the last hit has in `sort`")
+    }
+}
+
 /// The list is a text of its own, so that a list of each kind is read and written by one function only and not
 /// by one for each way that a request comes in.
 #[derive(Serialize, Deserialize)]
@@ -39,6 +51,10 @@ struct Made {
 pub(crate) fn serialize<T: Inner, S: Serializer>(list: &[T], s: S) -> Result<S::Ok, S::Error> {
     let list = serde_json::to_string(list).map_err(serde::ser::Error::custom)?;
     Made { by: *MADE_HERE, list }.serialize(s)
+}
+
+pub(crate) fn to_value<T: Inner>(list: &[T]) -> Result<serde_json::Value, String> {
+    serialize(list, serde_json::value::Serializer).map_err(|e| e.to_string())
 }
 
 pub(crate) fn deserialize<'de, T: Inner, D: Deserializer<'de>>(d: D) -> Result<Few<T>, D::Error> {

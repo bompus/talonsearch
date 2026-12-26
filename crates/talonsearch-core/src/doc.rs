@@ -1,13 +1,14 @@
 use crate::analyzer::lowercase;
 use crate::combined;
 use crate::mapping::{try_parse_extra, DocMapper};
-use crate::own::{Few, FieldCounts, OwnCount, OwnFilter};
+use crate::own::{After, Few, FieldCounts, OwnCount, OwnFilter, OwnSort};
 use crate::parser::request_of;
 use crate::text_query;
 use rustc_hash::FxHashSet;
 use serde::de::value::MapAccessDeserializer;
 use serde::de::{Error, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use serde_json::Value;
 use std::collections::BTreeMap;
 use std::fmt;
 
@@ -489,6 +490,12 @@ pub struct SearchRequest {
     /// Own fields whose values are counted. [`DocMapper::rewrite_search`] makes them.
     #[serde(default, skip_serializing_if = "Few::is_empty", with = "crate::own::inner")]
     pub facets: Few<OwnCount>,
+    /// The order of the hits by own fields, instead of `sort_by`. [`DocMapper::rewrite_search`] makes it.
+    #[serde(default, skip_serializing_if = "Few::is_empty", with = "crate::own::inner")]
+    pub sort: Few<OwnSort>,
+    /// Begins after a hit with these values in `sort`, which has to end with the ID.
+    #[serde(default, skip_serializing_if = "Few::is_empty", with = "crate::own::inner")]
+    pub after: Few<After>,
     #[serde(default = "default_proximity_boost")]
     pub enable_proximity_boost: bool,
     #[serde(default)]
@@ -543,6 +550,8 @@ impl Default for SearchRequest {
             need_exact_total: false,
             need_facets: false,
             facets: Few::NONE,
+            sort: Few::NONE,
+            after: Few::NONE,
             enable_proximity_boost: default_proximity_boost(),
             include_docs: false,
             highlight_pre: None,
@@ -675,6 +684,12 @@ pub struct ParsedSearchRequest {
     /// Own fields whose values are counted. [`DocMapper::rewrite_search`] makes them.
     #[serde(default, skip_serializing_if = "Few::is_empty", with = "crate::own::inner")]
     pub facets: Few<OwnCount>,
+    /// The order of the hits by own fields, instead of `sort_by`. [`DocMapper::rewrite_search`] makes it.
+    #[serde(default, skip_serializing_if = "Few::is_empty", with = "crate::own::inner")]
+    pub sort: Few<OwnSort>,
+    /// Begins after a hit with these values in `sort`, which has to end with the ID.
+    #[serde(default, skip_serializing_if = "Few::is_empty", with = "crate::own::inner")]
+    pub after: Few<After>,
     #[serde(default = "default_proximity_boost")]
     pub enable_proximity_boost: bool,
     #[serde(default)]
@@ -718,6 +733,8 @@ impl Default for ParsedSearchRequest {
             need_exact_total: false,
             need_facets: false,
             facets: Few::NONE,
+            sort: Few::NONE,
+            after: Few::NONE,
             enable_proximity_boost: default_proximity_boost(),
             highlight: false,
             include_docs: false,
@@ -758,6 +775,8 @@ impl ParsedSearchRequest {
         req.need_exact_total = self.need_exact_total;
         req.need_facets = self.need_facets;
         req.facets = self.facets;
+        req.sort = self.sort;
+        req.after = self.after;
         req.enable_proximity_boost = self.enable_proximity_boost;
         req.include_docs = self.include_docs;
         req.highlight_pre = self.highlight_pre;
@@ -834,6 +853,9 @@ pub struct SearchHit {
     pub doc: Option<DocInput>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub explanation: Option<ScoreExplain>,
+    /// The values of the document that `sort` took, one for each part of it. `after` takes them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sort: Option<Vec<Value>>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

@@ -2,11 +2,12 @@
 //! documents are spread over segments and memory.
 
 use serde_json::{json, Map, Value};
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use talonsearch_core::{
     freeze, CompleteRequest, DocInput, DocMapper, FieldKind, FilterSpec, IndexSchema,
-    ParsedSearchRequest, SearchRequest, SeveralIndexes, TalonEngine,
+    ParsedSearchRequest, SearchHit, SearchRequest, SeveralIndexes, TalonEngine,
 };
 
 struct TempDir(PathBuf);
@@ -118,7 +119,9 @@ impl Field {
                 0 => json!(format!("value {n} of a longer kind")),
                 1 => json!(n),
                 2 => json!(format!("Ä{n}")),
-                _ => json!(format!("{n:x}")),
+                // The same in capitals and without.
+                3 => json!(format!("a{n:X}")),
+                _ => json!(format!("A{:x}", n - 1)),
             },
             "number" if n % 3 > 0 => json!(self.number(rng)),
             "number" if n % 41 == 40 => {
@@ -568,6 +571,129 @@ fn assert_counts(
     }
 }
 
+/// A search with its own way of asking, read as a server reads it.
+fn read(engine: &TalonEngine, mut asked: Value) -> SearchRequest {
+    engine.mapper().rewrite_search(&mut asked).unwrap();
+    let parsed: talonsearch_core::ParsedSearchRequest = serde_json::from_value(asked).unwrap();
+    parsed.into_search_request(engine.mapper()).unwrap()
+}
+
+/// Random orders give what sorting every document gives, on every page.
+fn assert_sorted(
+    rng: &mut Rng,
+    engine: &TalonEngine,
+    docs: &Docs,
+    fields: &[Field],
+    filter: &Map<String, Value>,
+) {
+    let mut by: Vec<(&Field, bool)> = Vec::new();
+    for _ in 0..rng.below(4) {
+        let field = &fields[rng.below(fields.len())];
+        if !by.iter().any(|(f, _)| f.name == field.name) {
+            by.push((field, rng.one_in(2)));
+        }
+    }
+    let mut sort: Vec<String> =
+        by.iter().map(|(f, down)| format!("{}{}", if *down { "-" } else { "" }, f.name)).collect();
+    let end = ["", "relevance", "id", "-id"][rng.below(if by.is_empty() { 1 } else { 4 })];
+    let end = if by.is_empty() { ["id", "-id"][rng.below(2)] } else { end };
+    sort.extend((!end.is_empty()).then(|| end.to_owned()));
+    let word = ["*", "common", "rare | common"][rng.below(3)];
+    let asked = json!({ "query": word, "filter": filter, "sort": sort });
+    let with = |more: Value| {
+        let mut asked = asked.clone();
+        for (key, value) in more.as_object().unwrap() {
+            asked[key] = value.clone();
+        }
+        read(engine, asked)
+    };
+
+    // Equal ones come as in a search by relevance.
+    let relevance = json!({ "query": word, "filter": filter, "limit": 1000 });
+    let by_relevance = SearchRequest { limit: 100_000, ..read(engine, relevance) };
+    let ranked = engine.search_unclamped(&by_relevance).unwrap().hits;
+    // The value that decides: the lowest, or the highest the other way round.
+    let value = |id: u64, field: &Field, down: bool| -> Option<Plain> {
+        let has = list_of(docs[&id].0.get(&field.name).unwrap_or(&Value::Null));
+        let has = has.iter().filter_map(|v| Some(plain(field.kind, v)?.0));
+        let order = |a: &Plain, b: &Plain| compare(a, b).then(a.partial_cmp(b).unwrap());
+        if down {
+            has.max_by(order)
+        } else {
+            has.min_by(order)
+        }
+    };
+    let mut right: Vec<u64> = ranked.iter().map(|hit| hit.id).collect();
+    right.sort_by(|&a, &b| {
+        let orders =
+            by.iter().map(|&(field, down)| match (value(a, field, down), value(b, field, down)) {
+                (None, None) => Ordering::Equal,
+                (None, _) => Ordering::Greater,
+                (_, None) => Ordering::Less,
+                (Some(a), Some(b)) if down => compare(&b, &a),
+                (Some(a), Some(b)) => compare(&a, &b),
+            });
+        let by_values = orders.into_iter().find(|order| order.is_ne());
+        by_values.unwrap_or(match end {
+            "id" => a.cmp(&b),
+            "-id" => b.cmp(&a),
+            _ => Ordering::Equal,
+        })
+    });
+    let ids = |hits: &[SearchHit]| -> Vec<u64> { hits.iter().map(|hit| hit.id).collect() };
+
+    let (offset, limit) = ([0, 0, 1, 7, 300][rng.below(5)], [1, 5, 20, 1000][rng.below(4)]);
+    let page = engine
+        .search(&with(json!({ "offset": offset, "limit": limit, "need_exact_total": true })))
+        .unwrap();
+    let wanted: Vec<u64> = right.iter().skip(offset).take(limit).copied().collect();
+    assert_eq!(ids(&page.hits), wanted, "{asked} from {offset}, {limit}");
+    assert_eq!(page.total_hits as usize, right.len(), "{asked}");
+    for hit in &page.hits {
+        let mut values: Vec<Value> = by
+            .iter()
+            .map(|&(field, down)| {
+                value(hit.id, field, down).map_or(Value::Null, |v| shown(field.kind, &v))
+            })
+            .collect();
+        match end {
+            "id" | "-id" => values.push(json!(hit.id)),
+            _ => {}
+        }
+        assert_eq!(hit.sort.as_ref(), Some(&values), "{asked}: {}", hit.id);
+    }
+
+    // The pages of an embedding program, which are of one moment.
+    let (mut hits, mut more) = engine.first_hits(with(json!({ "limit": 20 })), None).unwrap();
+    while let Some(pages) = more {
+        let next = engine.next_hits(pages).unwrap();
+        hits.extend(next.0);
+        more = next.1;
+    }
+    assert_eq!(ids(&hits), right, "{asked} page by page");
+
+    if end.ends_with("id") {
+        let limit = [70, 400, 1000][rng.below(3)];
+        let (mut all, mut after) = (Vec::new(), Value::Null);
+        loop {
+            let hits =
+                engine.search(&with(json!({ "limit": limit, "after": after }))).unwrap().hits;
+            all.extend(ids(&hits));
+            let Some(last) = hits.last().filter(|_| hits.len() == limit) else { break };
+            after = json!(last.sort);
+        }
+        assert_eq!(all, right, "{asked} after {limit} each");
+    }
+}
+
+/// Texts without regard to capitals.
+fn compare(a: &Plain, b: &Plain) -> Ordering {
+    match (a, b) {
+        (Plain::Text(a), Plain::Text(b)) => a.to_lowercase().cmp(&b.to_lowercase()),
+        _ => a.partial_cmp(b).unwrap(),
+    }
+}
+
 /// `order` says which fields order the documents on disk.
 fn schema(fields: &[Field], order: &[usize]) -> IndexSchema {
     let filters: Vec<String> =
@@ -696,12 +822,17 @@ fn round_of_changes(root: &Path, seed: u64) {
             assert_finds(&engine, &docs, &fields, &filter);
             assert_counts(&mut rng, &engine, &docs, &fields, &filter);
         }
+        for _ in 0..6 {
+            let filter = random_filter(&mut rng, &fields);
+            assert_sorted(&mut rng, &engine, &docs, &fields, &filter);
+        }
         let mut scope = random_filter(&mut rng, &fields);
         for field in fields.iter().filter(|field| field.kind == "number") {
             let range = field.range(&mut rng);
             let filter = Map::from_iter([(field.name.clone(), range)]);
             assert_finds(&engine, &docs, &fields, &filter);
             assert_counts(&mut rng, &engine, &docs, &fields, &filter);
+            assert_sorted(&mut rng, &engine, &docs, &fields, &filter);
             if rng.one_in(2) {
                 scope = filter;
             }
@@ -731,6 +862,7 @@ fn round_of_changes(root: &Path, seed: u64) {
     assert_finds(&reader, &docs, &fields, &filter);
     assert_finds(&copy, &docs, &fields, &filter);
     assert_counts(&mut rng, &reader, &docs, &fields, &filter);
+    assert_sorted(&mut rng, &reader, &docs, &fields, &filter);
 }
 
 const PRODUCTS: &str = r#"{"filters": {"brand": "text", "tags": "text", "price": "number", "created_at": "date", "in_stock": "boolean"}}"#;
@@ -927,6 +1059,129 @@ fn counts_of_texts_that_are_stored_together() {
     for _ in 0..40 {
         assert_counts(&mut rng, &engine, &docs, &fields, &Map::new());
     }
+}
+
+/// Many equal lowest and highest values among many different ones, and texts that differ only in capitals
+/// while all others are in the order of their bytes.
+#[test]
+fn many_equal_values_are_in_the_order_of_the_ids() {
+    let dir = TempDir::new("equal");
+    let field =
+        |name: &str, kind| Field { name: name.into(), kind, ..Field::random(&mut Rng(1), 0) };
+    let fields = [field("price", "number"), field("brand", "text")];
+    let engine = TalonEngine::create_empty(&dir.at("index"), schema(&fields, &[])).unwrap();
+    let mut rng = Rng(4);
+    let mut docs = Docs::new();
+    for id in 0..6_000u64 {
+        let price = [0.0, 9e6, rng.below(500_000) as f64][rng.below(3)];
+        let doc = json!({
+            "id": id * 7 % 6_000, "title": "common", "status": "", "year": 1, "tenant_id": rng.below(9),
+            "price": price, "brand": (["ACME", "Acme", "Bolt", "Core"][rng.below(4)]),
+        });
+        let doc = doc.as_object().unwrap().clone();
+        let read = engine.mapper().read_doc(&doc).unwrap();
+        docs.insert(read.id, (doc, read));
+    }
+    engine.upsert(docs.values().map(|(_, read)| read.clone()).collect()).unwrap();
+    let ids = |sort: &[&str], limit: usize| -> Vec<u64> {
+        let asked = json!({ "query": "*", "sort": sort, "limit": limit });
+        engine.search(&read(&engine, asked)).unwrap().hits.iter().map(|hit| hit.id).collect()
+    };
+    let right = |by: &dyn Fn(u64) -> (f64, String), down: bool, limit: usize| -> Vec<u64> {
+        let mut all: Vec<u64> = docs.keys().copied().collect();
+        all.sort_by(|&a, &b| {
+            let order = by(a).partial_cmp(&by(b)).unwrap();
+            if down {
+                order.reverse().then(b.cmp(&a))
+            } else {
+                order.then(a.cmp(&b))
+            }
+        });
+        all.truncate(limit);
+        all
+    };
+    let price = |id: u64| (docs[&id].0["price"].as_f64().unwrap(), String::new());
+    let brand = |id: u64| (0.0, docs[&id].0["brand"].as_str().unwrap().to_lowercase());
+    for limit in [1, 20, 900] {
+        assert_eq!(ids(&["price", "id"], limit), right(&price, false, limit));
+        assert_eq!(ids(&["-price", "-id"], limit), right(&price, true, limit));
+        assert_eq!(ids(&["brand", "id"], limit), right(&brand, false, limit));
+        assert_eq!(ids(&["-brand", "-id"], limit), right(&brand, true, limit));
+    }
+}
+
+/// A page that begins after the last hit of the one before neither repeats nor skips a document, while
+/// others come, go and change.
+#[test]
+fn pages_after_a_hit_stay_whole_while_documents_are_written() {
+    let dir = TempDir::new("pages");
+    let engine = products(&dir.at("index"), 4_000);
+    let mut rng = Rng(11);
+    for sort in
+        [json!(["price", "id"]), json!(["-brand", "-id"]), json!(["tags", "in_stock", "id"])]
+    {
+        let (mut seen, mut after) = (Vec::new(), Value::Null);
+        loop {
+            let asked = json!({ "query": "*", "sort": sort, "limit": 150, "after": after, "filter": { "tenant_id": 1 } });
+            let hits = engine.search(&read(&engine, asked)).unwrap().hits;
+            seen.extend(hits.iter().map(|hit| hit.id));
+            let Some(last) = hits.last() else { break };
+            after = json!(last.sort);
+            // Those of customer 1 stay as they are. New ones of theirs come with other IDs.
+            let ids: Vec<u64> =
+                (0..30).map(|_| rng.below(4_000) as u64).filter(|id| id % 3 != 1).collect();
+            engine.delete_batch_live(&ids[..10]).unwrap();
+            let new: Vec<Value> = ids[10..]
+                .iter()
+                .map(|&id| {
+                    let mut doc = product(id + 7);
+                    doc["id"] = json!(if id % 2 == 0 { id } else { id + 100_000 });
+                    doc["tenant_id"] = json!(if id % 2 == 0 { 2 } else { 1 });
+                    doc
+                })
+                .collect();
+            engine
+                .upsert(engine.mapper().parse_docs(&serde_json::to_vec(&new).unwrap()).unwrap())
+                .unwrap();
+            if rng.one_in(5) {
+                engine.flush_l0(2).unwrap();
+            }
+        }
+        let stayed: Vec<u64> = seen.iter().copied().filter(|id| *id < 4_000).collect();
+        let once: BTreeSet<u64> = stayed.iter().copied().collect();
+        assert_eq!((stayed.len(), once.len()), (1_333, 1_333), "{sort}");
+    }
+}
+
+#[test]
+fn orders_that_do_not_fit_are_refused_by_name() {
+    let dir = TempDir::new("sorts");
+    let engine = products(&dir.at("index"), 3);
+    for (asked, wanted) in [
+        (json!({ "sort": ["prise"] }), "`sort` names `prise`, which is not in `filters`; it takes brand, tags, price, created_at, in_stock, id, relevance, with `-`"),
+        (json!({ "sort": 1 }), "`sort` must be an array of fields, not a number"),
+        (json!({ "sort": [["price"]] }), "`sort` takes names of fields, not an array"),
+        (json!({ "sort": ["price", "-price"] }), "`sort` has `price` twice"),
+        (json!({ "sort": ["id", "price"] }), "`sort` has more after `id`"),
+        (json!({ "sort": ["relevance", "price"] }), "`sort` has more after `relevance`"),
+        (json!({ "sort": ["-relevance"] }), "not `-relevance`"),
+        (json!({ "sort": ["price"], "sort_by": "id_asc" }), "`sort` or `sort_by`, not both"),
+        (json!({ "sort": ["price"], "after": [1] }), "`after` needs a `sort` that ends with `id`"),
+        (json!({ "after": [1] }), "`after` needs a `sort`"),
+        (json!({ "sort": ["price", "id"], "after": [1] }), "`after` takes the 2 values that the last hit has in `sort`, got [1]"),
+        (json!({ "sort": ["price", "id"], "after": ["x", 1] }), "`after`: `price` must be a number"),
+        (json!({ "sort": ["price", "id"], "after": [1, "x"] }), "`id` must be a non-negative whole number"),
+        (json!({ "sort": ["price", "id"], "after": [1, 1], "offset": 5 }), "`after` or `offset`, not both"),
+    ] {
+        let error = engine.mapper().rewrite_search(&mut asked.clone()).unwrap_err();
+        assert!(error.contains(wanted), "{asked}: {error}");
+    }
+    let ids = |sort: Value| -> Vec<u64> {
+        let hits =
+            engine.search(&read(&engine, json!({ "query": "thing", "sort": sort }))).unwrap().hits;
+        hits.iter().map(|hit| hit.id).collect()
+    };
+    assert_eq!((ids(json!("-price")), ids(json!(["relevance"]))), (vec![2, 1, 0], ids(json!([]))));
 }
 
 #[test]
@@ -1202,6 +1457,14 @@ fn a_caller_cannot_write_what_the_mapper_makes() {
     let inner = r#"{"name": "brand", "kind": "text", "limit": 3, "by": "value"}"#;
     let error = read(&format!(r#"{{"query": "x", "facets": [{inner}]}}"#)).unwrap_err();
     assert!(error.to_string().contains("`facets`"), "{error}");
+    for inner in [
+        r#""sort": [{"by": "id", "descending": false}]"#,
+        r#""sort": [{"by": {"field": ["price", "number"]}, "descending": true}]"#,
+        r#""after": ["none"]"#,
+    ] {
+        let error = read(&format!(r#"{{"query": "x", {inner}}}"#)).unwrap_err().to_string();
+        assert!(error.contains(&inner[..inner.len().min(6)].replace('"', "`")[..5]), "{error}");
+    }
     assert!(read(r#"{"query": "x"}"#).is_ok());
 }
 

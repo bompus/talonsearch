@@ -337,6 +337,21 @@ impl Same {
             };
             with_own(rng, &mut req.filter);
             if self.has_own() && rng.one_in(2) {
+                let sorts = [
+                    json!({ "sort": ["price"] }),
+                    json!({ "sort": ["-color", "price"] }),
+                    json!({ "sort": ["color", "-id"] }),
+                    json!({ "sort": ["price", "-id"], "after": [0.5, 40] }),
+                    json!({ "sort": ["-color", "id"], "after": ["Green", 40] }),
+                ];
+                let asked = all.mapper().read_search(sorts[rng.below(5)].clone());
+                if !asked.after.is_empty() {
+                    req.offset = 0;
+                }
+                (req.sort, req.after) = (asked.sort, asked.after);
+                req.sort_by = SortBy::Relevance;
+            }
+            if self.has_own() && rng.one_in(2) {
                 let facets = [
                     json!(["color"]),
                     json!([{ "field": "color", "limit": 1 }, { "field": "price", "limit": 2 }]),

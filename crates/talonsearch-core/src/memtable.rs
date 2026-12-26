@@ -1,6 +1,7 @@
 use crate::analyzer::{damerau_levenshtein_bounded, Analyzer};
 use crate::codec::{bm25f_score_from_qtf, from_whole_score, idf, pack_bm25f_tf, whole_score};
 use crate::doc::{DocInput, FacetCounts, FieldMask, FieldWeights, FilterSpec, SortBy};
+use crate::own::order::{Order as SortOrder, SortValue, TableOrder};
 use crate::own::tally::Tally;
 use crate::own::{Check, OwnCount, SortKey, Table};
 use crate::query::{ScoreWindow, WINDOW, WINDOW_LAST};
@@ -1445,6 +1446,64 @@ impl L0Memtable {
             at.is_some_and(|(part, checks)| part.own.passes(slot - part.base, checks))
         };
         slots.iter().copied().filter(passes).collect()
+    }
+
+    /// Calls `each` with every table, its order and the places there of some slots.
+    fn in_order<T>(
+        &self,
+        slots: &[u32],
+        order: &SortOrder<'_>,
+        mut each: impl FnMut(&L0Part<'_>, &TableOrder<'_>, Vec<u32>) -> T,
+    ) -> Vec<T> {
+        let parts = self.read();
+        let of_part = |(at, part): (usize, &L0Part<'_>)| {
+            let end = parts.iter().nth(at + 1).map_or(u32::MAX, |next| next.base);
+            let here = slots.iter().filter(|slot| (part.base..end).contains(slot));
+            let places: Vec<u32> = here.map(|slot| slot - part.base).collect();
+            let has_some = !places.is_empty();
+            has_some.then(|| each(part, &TableOrder::new(&part.own, order), places))
+        };
+        parts.iter().enumerate().filter_map(of_part).collect()
+    }
+
+    /// Of the documents in `slots` the first `count` of each table in an order of own fields: the slot,
+    /// the ID, and the values that they are sorted by.
+    pub(crate) fn first_in_order(
+        &self,
+        slots: &[u32],
+        order: &SortOrder<'_>,
+        count: usize,
+    ) -> Vec<(u32, u64, Vec<SortValue>)> {
+        let lists = self.in_order(slots, order, |part, in_order, places| {
+            let id = |place: u32| part.docs[place as usize].doc.id;
+            let first = in_order.first(&places, count, id);
+            let one = |place| (part.base + place, id(place), in_order.values(place));
+            first.into_iter().map(one).collect::<Vec<_>>()
+        });
+        lists.concat()
+    }
+
+    /// Those of `slots` whose documents have the same values in the order.
+    pub(crate) fn equal_in_order(
+        &self,
+        slots: &[u32],
+        order: &SortOrder<'_>,
+        values: &[SortValue],
+    ) -> Vec<u32> {
+        let lists = self.in_order(slots, order, |part, in_order, places| {
+            let equal = places.into_iter().filter(|&place| in_order.is_equal(place, values));
+            equal.map(|place| part.base + place).collect::<Vec<_>>()
+        });
+        lists.concat()
+    }
+
+    /// The values that the document in a slot is sorted by.
+    pub(crate) fn values_in_order(
+        &self,
+        slot: u32,
+        order: &SortOrder<'_>,
+    ) -> Option<Vec<SortValue>> {
+        self.in_order(&[slot], order, |_, in_order, places| in_order.values(places[0])).pop()
     }
 
     /// Counts an own field in the documents in `slots`, once for each table.
