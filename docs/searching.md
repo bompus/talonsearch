@@ -47,7 +47,7 @@ All of these go together:
 - **What is excluded is left out of the whole list it stands in.** For one side of an `OR`, use parentheses: `nurse OR (doctor -intern)`.
 - **`@field` holds until the next `@field` or the closing parenthesis.** `@(title,code,body)` goes back to all fields. Excluded parts are looked for in every field; `-(@title draft)` looks only in the title.
 - **Punctuation inside a word splits it.** `e-mail AND policy` needs `e`, `mail` and `policy`.
-- **In a search of only words,** parentheses are punctuation too: `shoes (red blue)` is three words, and `handbook -(memo form)` leaves out only `memo`. Write `-memo -form`.
+- **In a search of only words,** parentheses are punctuation too, except around what is excluded: `shoes (red blue)` is three words, and `handbook -(memo form)` finds `handbook` without either of the others.
 
 More about patterns:
 

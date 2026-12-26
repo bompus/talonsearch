@@ -124,12 +124,14 @@ const fn mask_of([title, code, body]: [bool; 3]) -> FieldMask {
 }
 
 /// Whether `text` is a search as people have always typed it: words, or a phrase, or `*parts*`, and
-/// excluded words. Brackets are punctuation there, as in `f(x)`, and so are quotes after a phrase.
+/// excluded words. Brackets are punctuation there, as in `f(x)`, and so are quotes inside a word after
+/// a phrase. A group or a phrase that is left out makes a text more than that.
 fn is_simple(text: &str, phrase_first: bool) -> bool {
     if text.matches('"').count() % 2 == 1 {
         return false;
     }
     let (mut and, mut or, mut brackets, mut not) = (false, false, false, false);
+    let mut in_group = false;
     let (mut words, mut signs, mut parts, mut stars) = (false, false, false, false);
     for token in text.split_whitespace() {
         and |= token == "AND";
@@ -148,10 +150,16 @@ fn is_simple(text: &str, phrase_first: bool) -> bool {
         {
             return false;
         }
+        let (opened, closed) = (token.matches('(').count(), token.matches(')').count());
+        if in_group && closed > opened {
+            return false;
+        }
         if excluded {
-            if token.contains('*') {
+            let bare = token.trim_start_matches('-');
+            if token.contains('*') || bare.starts_with('"') {
                 return false;
             }
+            in_group |= bare.starts_with('(') && opened > closed;
         } else if phrase_first {
             return false;
         } else {
@@ -979,6 +987,10 @@ mod tests {
                 "handbook -\"old draft\" -(memo form)",
                 "(any: [handbook]; none: \"old draft\") -memo -form",
             ),
+            ("handbook -(memo form)", "[handbook] -memo -form"),
+            ("-(memo form) handbook NOT (old draft)", "[handbook] -memo -form -old -draft"),
+            ("\"paid leave\" -\"e-mail\"", "(all: \"paid leave\"; none: \"e mail\")"),
+            ("\"paid leave\" -\"mail\" -x", "\"paid leave\" -mail -x"),
             ("handbook -draf* -(memo AND form)", "(any: [handbook]; none: draf*, [memo & form])"),
             (
                 "@title handbook AND @body california",
@@ -1046,6 +1058,8 @@ mod tests {
             ("@nosuchfield mug", "[nosuchfield mug]"),
             ("mug @nosuchfield*", "[mug nosuchfield]"),
             ("shoes (red blue)", "[shoes red blue]"),
+            ("shoes -(red blue", "[shoes blue] -red"),
+            ("\"a b\" -c\"d\"", "\"a b\" -c -d"),
             ("*a* mug", "[a mug]"),
             ("mug *", "[mug]"),
             ("*mug", "[mug]"),
@@ -1233,7 +1247,9 @@ mod tests {
             let (and, or, part) = (signs(&["AND"]), signs(&["OR", "|"]), signs(&["*hi*"]));
             let words = signs(&["a", "b-c", "f(x)", "h)"]);
             // These have groups, or two kinds of parts.
-            if (and && or)
+            let left_out = text.find("-(e").is_some_and(|at| text[at..].contains(" h)"));
+            if left_out
+                || (and && or)
                 || (part && (words || text.contains("NOT *")))
                 || ((and || or) && signs(&["h)"]))
             {
