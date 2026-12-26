@@ -66,7 +66,8 @@ impl HitPages {
         let largest = if req.include_docs && req.only_doc.is_none() { PAGE } else { LARGE_PAGE };
         req.limit = limit.map_or(FIRST_PAGE, |l| l.clamp(1, largest));
         let (segments, dead) = (&snap.segments, &snap.tombstones);
-        if req.offset > 0 && req.offset >= documents(segments, &snap.l0) {
+        let past_all = req.offset > 0 && req.offset >= documents(segments, &snap.l0);
+        if limit == Some(0) || past_all {
             return (Vec::new(), None);
         }
         let mut hits =
@@ -500,6 +501,18 @@ mod tests {
             }
         }
         assert!(largest > 4 * PAGE);
+        drop(eng);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_limit_of_zero_finds_nothing() {
+        let (dir, eng) = engine("zero");
+        for req in [parse_query("*", 20), parse_query("policy", 20)] {
+            assert_eq!(all_pages(&eng, &req, Some(0), || ()), []);
+            let one = SearchRequest { only_doc: Some(5), ..req };
+            assert_eq!(all_pages(&eng, &one, Some(0), || ()), []);
+        }
         drop(eng);
         let _ = std::fs::remove_dir_all(&dir);
     }
