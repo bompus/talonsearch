@@ -1,0 +1,147 @@
+//! Tests that clients which send slowly, or not at all, do not keep the threads that searches need.
+
+use crate::metrics::SlowLog;
+use crate::{ConnStream, IndexRegistry, ServerRuntime};
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::thread;
+use std::time::{Duration, Instant};
+use talonsearch_core::{DocInput, IndexSchema};
+
+struct Dir(PathBuf);
+
+impl Drop for Dir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn server(name: &str) -> (SocketAddr, Dir) {
+    let dir = std::env::temp_dir().join(format!("talon_slow_{name}_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let slow = SlowLog::new(None, false);
+    let reg =
+        Arc::new(IndexRegistry::open(dir.clone(), false, false, Vec::new(), None, slow).unwrap());
+    let docs = reg.create_or_build("docs", IndexSchema::default(), None, 1).unwrap();
+    docs.upsert_live(DocInput { id: 1, title: "mug".into(), ..DocInput::default() }).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let runtime = ServerRuntime::start(reg).unwrap();
+    thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            runtime.accept_stream(ConnStream::Tcp(stream));
+        }
+    });
+    (addr, Dir(dir))
+}
+
+fn connect(addr: SocketAddr) -> TcpStream {
+    let s = TcpStream::connect(addr).unwrap();
+    s.set_nodelay(true).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+    s
+}
+
+fn answer(mut s: TcpStream) -> String {
+    let mut text = Vec::new();
+    // A server that has closed the connection may have reset it after its answer.
+    let _ = s.read_to_end(&mut text);
+    String::from_utf8_lossy(&text).into_owned()
+}
+
+fn search(addr: SocketAddr) -> String {
+    let mut s = connect(addr);
+    let get = b"GET /indexes/docs/search?q=mug HTTP/1.1\r\nConnection: close\r\n\r\n";
+    s.write_all(get).unwrap();
+    answer(s)
+}
+
+/// More of each kind than there are threads. Each sends `first`, then `more` now and then.
+#[test]
+fn slow_clients_do_not_keep_searches_waiting() {
+    let post = "POST /indexes/docs/documents HTTP/1.1\r\nContent-Length: 67108864\r\n\r\n";
+    for (kind, first, more) in [
+        ("line", "G", "G"),
+        ("headers", "GET / HTTP/1.1\r\n", "X: y\r\n"),
+        ("header", "GET / HTTP/1.1\r\nX: ", "y"),
+        ("empty", "\r\n", "\r\n"),
+        ("body", post, "x"),
+        ("silent", post, ""),
+    ] {
+        let (addr, _dir) = server(kind);
+        let clients: Vec<_> = (0..40)
+            .map(|_| {
+                let mut s = connect(addr);
+                s.write_all(first.as_bytes()).unwrap();
+                s
+            })
+            .collect();
+        let sending: Vec<_> = clients.iter().map(|s| s.try_clone().unwrap()).collect();
+        let done = Arc::new(AtomicBool::new(false));
+        let is_done = Arc::clone(&done);
+        let sender = thread::spawn(move || {
+            while !is_done.load(Ordering::Relaxed) {
+                for mut s in &sending {
+                    // Fails once the server has closed the connection.
+                    let _ = s.write_all(more.as_bytes());
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+        });
+        thread::sleep(Duration::from_millis(100));
+        let started = Instant::now();
+        assert!(search(addr).contains("\"total_hits\":1"), "{kind}");
+        let took = started.elapsed();
+        assert!(took < Duration::from_secs(4), "{kind}: {took:?}");
+        done.store(true, Ordering::Relaxed);
+        drop(clients);
+        sender.join().unwrap();
+    }
+}
+
+/// Slower than the network, but fast enough, and with pauses.
+#[test]
+fn an_honest_slow_upload_works() {
+    let (addr, _dir) = server("honest");
+    let text = "word ".repeat(700_000);
+    let body = format!("{{\"id\":2,\"title\":\"mug\",\"body\":\"{text}\"}}");
+    let head = "POST /indexes/docs/documents HTTP/1.1\r\nConnection: close\r\n";
+    let head = format!("{head}Content-Length: {}\r\n\r\n", body.len());
+    let mut s = connect(addr);
+    let send = |s: &mut TcpStream, part: &str| {
+        s.write_all(part.as_bytes()).unwrap();
+        thread::sleep(Duration::from_millis(100));
+    };
+    // In two parts, after an empty line.
+    send(&mut s, "\r\n");
+    send(&mut s, &head[..50]);
+    send(&mut s, &head[50..]);
+    let started = Instant::now();
+    for part in body.as_bytes().chunks(320 * 1024) {
+        send(&mut s, std::str::from_utf8(part).unwrap());
+    }
+    assert!(started.elapsed() > Duration::from_secs(1));
+    assert!(answer(s).contains("\"count\":1"));
+    assert!(search(addr).contains("\"total_hits\":2"));
+}
+
+#[test]
+fn a_client_is_told_why_its_connection_ends() {
+    let (addr, _dir) = server("told");
+    for start in
+        ["GET / HT", "POST /indexes/docs/documents HTTP/1.1\r\nContent-Length: 9\r\n\r\nabc"]
+    {
+        let mut s = connect(addr);
+        s.write_all(start.as_bytes()).unwrap();
+        let text = answer(s);
+        assert!(text.starts_with("HTTP/1.1 408 ") && text.contains("request_too_slow"), "{text}");
+    }
+    // One that has not begun a request may take its time.
+    let mut s = connect(addr);
+    thread::sleep(Duration::from_millis(800));
+    s.write_all(b"\r\nGET /health HTTP/1.1\r\nConnection: close\r\n\r\n").unwrap();
+    assert!(answer(s).starts_with("HTTP/1.1 200 "));
+}
