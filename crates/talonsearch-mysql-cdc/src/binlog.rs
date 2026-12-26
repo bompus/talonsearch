@@ -116,8 +116,10 @@ pub struct TableMapInfo {
     pub column_names: Option<Vec<String>>,
     /// Per-column unsigned hint (from `TABLE_MAP` optional metadata or external `INFORMATION_SCHEMA`).
     pub unsigned_flags: Vec<bool>,
-    /// Optional 1-based ENUM value labels per column (populated from `INFORMATION_SCHEMA.COLUMNS`).
-    pub enum_labels: Vec<Option<Vec<String>>>,
+    /// Whether the event itself said which columns are unsigned.
+    pub has_signedness: bool,
+    /// The names of an `ENUM` or `SET` column, from the event or `INFORMATION_SCHEMA.COLUMNS`.
+    pub labels: Vec<Option<Vec<String>>>,
 }
 
 #[derive(Debug, Clone)]
@@ -248,7 +250,7 @@ pub struct BinlogDecoder {
     /// Optional external unsigned flags per `schema.table` (populated from `INFORMATION_SCHEMA`).
     pub table_unsigned: FxHashMap<String, Vec<bool>>,
     /// Optional external ENUM value labels per `schema.table` (populated from `INFORMATION_SCHEMA`).
-    pub table_enums: FxHashMap<String, Vec<Option<Vec<String>>>>,
+    pub table_labels: FxHashMap<String, Vec<Option<Vec<String>>>>,
 }
 
 impl BinlogDecoder {
@@ -267,8 +269,8 @@ impl BinlogDecoder {
     }
 
     /// Registers 1-based ENUM value labels per column for `schema.table`.
-    pub fn set_table_enums(&mut self, schema: &str, table: &str, enums: Vec<Option<Vec<String>>>) {
-        self.table_enums.insert(format!("{schema}.{table}"), enums);
+    pub fn set_table_labels(&mut self, schema: &str, table: &str, enums: Vec<Option<Vec<String>>>) {
+        self.table_labels.insert(format!("{schema}.{table}"), enums);
     }
 
     /// Decodes one complete Binlog v4 event frame (starting at the 19-byte header).
@@ -362,14 +364,18 @@ impl BinlogDecoder {
                 let is_tracked =
                     self.tracked_tables.as_ref().is_none_or(|tracked| tracked.contains(&key));
                 if is_tracked {
+                    // What the event says is right for its rows. The columns read from the server may
+                    // have moved since.
                     if let Some(ext_u) = self.table_unsigned.get(&key) {
-                        if ext_u.len() == tm.column_types.len() {
+                        if !tm.has_signedness && ext_u.len() == tm.column_types.len() {
                             tm.unsigned_flags.clone_from(ext_u);
                         }
                     }
-                    if let Some(ext_e) = self.table_enums.get(&key) {
-                        if ext_e.len() == tm.column_types.len() {
-                            tm.enum_labels.clone_from(ext_e);
+                    if let Some(known) = self.table_labels.get(&key) {
+                        if tm.labels.iter().all(Option::is_none)
+                            && known.len() == tm.column_types.len()
+                        {
+                            tm.labels.clone_from(known);
                         }
                     }
                     self.table_maps.insert(tm.table_id, tm.clone());
@@ -618,8 +624,11 @@ fn decode_table_map(payload: &[u8]) -> Result<TableMapInfo, DecodeError> {
     let null_bm_len = col_count.div_ceil(8);
     let _null_bitmap = r.read_bytes(null_bm_len)?;
 
-    // Optional metadata (MySQL 8.0+): parse SIGNEDNESS (0x01) and COLUMN_NAME (0x04) if present.
+    // Optional metadata: SIGNEDNESS (0x01), and with binlog_row_metadata=FULL also COLUMN_NAME (0x04),
+    // SET_STR_VALUE (0x05) and ENUM_STR_VALUE (0x06).
     let mut unsigned_flags = vec![false; col_count];
+    let mut has_signedness = false;
+    let mut labels = vec![None; col_count];
     let mut column_names: Option<Vec<String>> = None;
     while r.remaining() > 0 {
         let field_type = r.read_u8()?;
@@ -628,6 +637,7 @@ fn decode_table_map(payload: &[u8]) -> Result<TableMapInfo, DecodeError> {
         match field_type {
             0x01 => {
                 // SIGNEDNESS bitmap (MSB-first per byte over numeric columns only).
+                has_signedness = true;
                 let mut bit_idx = 0usize;
                 for (ci, &ct) in column_types.iter().enumerate() {
                     if is_numeric_signedness_col(ct) {
@@ -651,6 +661,22 @@ fn decode_table_map(payload: &[u8]) -> Result<TableMapInfo, DecodeError> {
                     column_names = Some(names);
                 }
             }
+            0x05 | 0x06 => {
+                // For each such column, how many names it has, then the names.
+                let kind = if field_type == 0x05 { MYSQL_TYPE_SET } else { MYSQL_TYPE_ENUM };
+                let mut nr = Reader::new(field_data);
+                let columns = column_types.iter().zip(&column_meta).zip(&mut labels);
+                for ((&ct, &meta), labels) in columns {
+                    if ct == kind || (ct == MYSQL_TYPE_STRING && (meta >> 8) as u8 == kind) {
+                        let mut names = Vec::new();
+                        for _ in 0..nr.read_lenenc_int()? {
+                            let len = nr.read_lenenc_int()? as usize;
+                            names.push(String::from_utf8_lossy(nr.read_bytes(len)?).into_owned());
+                        }
+                        *labels = Some(names);
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -663,7 +689,8 @@ fn decode_table_map(payload: &[u8]) -> Result<TableMapInfo, DecodeError> {
         column_meta,
         column_names,
         unsigned_flags,
-        enum_labels: vec![None; col_count],
+        has_signedness,
+        labels,
     })
 }
 
@@ -679,6 +706,7 @@ const fn is_numeric_signedness_col(ct: u8) -> bool {
             | MYSQL_TYPE_DOUBLE
             | MYSQL_TYPE_NEWDECIMAL
             | MYSQL_TYPE_DECIMAL
+            | MYSQL_TYPE_YEAR
     )
 }
 
@@ -717,10 +745,30 @@ fn decode_single_row(
         let ct = tm.column_types[i];
         let meta = tm.column_meta[i];
         let unsigned = tm.unsigned_flags.get(i).copied().unwrap_or(false);
-        let enum_lbls = tm.enum_labels.get(i).and_then(|o| o.as_deref());
-        vals.push(decode_field_value(r, ct, meta, unsigned, enum_lbls)?);
+        let labels = tm.labels.get(i).and_then(|o| o.as_deref());
+        vals.push(decode_field_value(r, ct, meta, unsigned, labels)?);
     }
     Ok(vals)
+}
+
+/// The name of an `ENUM` value as a query gives it. 0 stands for a value that was not allowed.
+fn enum_value(v: u64, labels: Option<&[String]>) -> RowValue {
+    match (v, labels) {
+        (0, Some(_)) => RowValue::Text(String::new()),
+        (_, Some(l)) if v <= l.len() as u64 => RowValue::Text(l[v as usize - 1].clone()),
+        _ => RowValue::Uint(v),
+    }
+}
+
+/// The names of a `SET` value as a query gives them. Each has a bit, the first the lowest.
+fn set_value(bytes: &[u8], labels: Option<&[String]>) -> RowValue {
+    let bits = bytes.iter().rev().fold(0u64, |v, b| (v << 8) | u64::from(*b));
+    let Some(labels) = labels else {
+        return RowValue::Uint(bits);
+    };
+    let has = |i: usize| i < 64 && bits & (1 << i) != 0;
+    let names = labels.iter().enumerate().filter(|(i, _)| has(*i)).map(|(_, l)| l.as_str());
+    RowValue::Text(names.collect::<Vec<_>>().join(","))
 }
 
 fn decode_field_value(
@@ -728,7 +776,7 @@ fn decode_field_value(
     col_type: u8,
     meta: u16,
     unsigned: bool,
-    enum_labels: Option<&[String]>,
+    labels: Option<&[String]>,
 ) -> Result<RowValue, DecodeError> {
     match col_type {
         MYSQL_TYPE_NULL => Ok(RowValue::Null),
@@ -879,22 +927,9 @@ fn decode_field_value(
                         2 => u64::from(r.read_u16_le()?),
                         _ => return Err(DecodeError(format!("unsupported ENUM len {max_len}"))),
                     };
-                    if let Some(label) = enum_labels
-                        .and_then(|l| v.checked_sub(1).and_then(|idx| l.get(idx as usize)))
-                    {
-                        Ok(RowValue::Text(label.clone()))
-                    } else {
-                        Ok(RowValue::Uint(v))
-                    }
+                    Ok(enum_value(v, labels))
                 }
-                MYSQL_TYPE_SET => {
-                    let b = r.read_bytes(max_len)?;
-                    let mut v = 0u64;
-                    for (i, &byte) in b.iter().enumerate().take(8) {
-                        v |= u64::from(byte) << (i * 8);
-                    }
-                    Ok(RowValue::Uint(v))
-                }
+                MYSQL_TYPE_SET => Ok(set_value(r.read_bytes(max_len)?, labels)),
                 _ => {
                     let len = if max_len < 256 {
                         usize::from(r.read_u8()?)
@@ -912,16 +947,11 @@ fn decode_field_value(
                 2 => u64::from(r.read_u16_le()?),
                 n => return Err(DecodeError(format!("unsupported ENUM size {n}"))),
             };
-            Ok(RowValue::Uint(v))
+            Ok(enum_value(v, labels))
         }
         MYSQL_TYPE_SET => {
             let n = usize::from(meta & 0xFF);
-            let b = r.read_bytes(n)?;
-            let mut v = 0u64;
-            for (i, &byte) in b.iter().enumerate().take(8) {
-                v |= u64::from(byte) << (i * 8);
-            }
-            Ok(RowValue::Uint(v))
+            Ok(set_value(r.read_bytes(n)?, labels))
         }
         MYSQL_TYPE_BIT => {
             let nbits = usize::from((meta >> 8) * 8 + (meta & 0xFF));
@@ -987,4 +1017,38 @@ const fn fsp_byte_len(fsp: u8) -> usize {
 const fn decimal_part_bytes(digits: usize) -> usize {
     const DIG2BYTES: [usize; 10] = [0, 1, 1, 2, 2, 3, 3, 4, 4, 4];
     (digits / 9) * 4 + DIG2BYTES[digits % 9]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_table_map_says_what_its_rows_mean() {
+        // year, int unsigned, int, enum('a','b'), set('x','y','z')
+        let mut p = vec![7, 0, 0, 0, 0, 0, 0, 0, 1, b's', 0, 1, b't', 0, 5];
+        p.extend([MYSQL_TYPE_YEAR, MYSQL_TYPE_LONG, MYSQL_TYPE_LONG]);
+        p.extend([MYSQL_TYPE_STRING, MYSQL_TYPE_STRING]);
+        p.extend([4, MYSQL_TYPE_ENUM, 1, MYSQL_TYPE_SET, 1]);
+        p.push(0); // no column can be NULL
+                   // The year has a bit of its own, and is unsigned.
+        p.extend([0x01, 1, 0b1100_0000]);
+        p.extend([0x05, 7, 3, 1, b'x', 1, b'y', 1, b'z']);
+        p.extend([0x06, 5, 2, 1, b'a', 1, b'b']);
+        let tm = decode_table_map(&p).unwrap();
+        assert!(tm.has_signedness);
+        assert_eq!(tm.unsigned_flags, [true, true, false, false, false]);
+
+        let row = [0, 126, 255, 255, 255, 255, 255, 255, 255, 255, 2, 0b101];
+        let row = decode_single_row(&mut Reader::new(&row), &tm, &[0xFF]).unwrap();
+        let text = |i: usize| row[i].as_text().unwrap().into_owned();
+        assert_eq!([0, 1, 2, 3, 4].map(text), ["2026", "4294967295", "-1", "b", "x,z"]);
+
+        let names = ["a".to_owned(), "b".to_owned()];
+        assert_eq!(enum_value(0, Some(&names)), RowValue::Text(String::new()));
+        assert_eq!(enum_value(3, Some(&names)), RowValue::Uint(3));
+        assert_eq!(enum_value(1, None), RowValue::Uint(1));
+        assert_eq!(set_value(&[0], Some(&names)), RowValue::Text(String::new()));
+        assert_eq!(set_value(&[0, 1], None), RowValue::Uint(256));
+    }
 }

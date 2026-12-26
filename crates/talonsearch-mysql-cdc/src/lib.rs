@@ -210,7 +210,7 @@ impl MysqlCdcProcessor {
         columns: Vec<String>,
         column_types: Vec<String>,
         unsigned_flags: Vec<bool>,
-        enum_labels: Vec<Option<Vec<String>>>,
+        labels: Vec<Option<Vec<String>>>,
     ) {
         self.table_columns.insert(format!("{schema}.{table}"), columns);
         let types = column_types.into_iter().map(|t| {
@@ -219,7 +219,7 @@ impl MysqlCdcProcessor {
         });
         self.table_types.insert(format!("{schema}.{table}"), types.collect());
         self.decoder.set_table_unsigned(schema, table, unsigned_flags);
-        self.decoder.set_table_enums(schema, table, enum_labels);
+        self.decoder.set_table_labels(schema, table, labels);
     }
 
     /// Fsyncs every dirty engine's WAL before atomically persisting the new binlog checkpoint.

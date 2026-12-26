@@ -667,15 +667,12 @@ fn validate_sql_ident(name: &str, label: &str) -> io::Result<()> {
     Ok(())
 }
 
-fn parse_enum_labels(column_type: &str) -> Option<Vec<String>> {
-    let trimmed = column_type.trim();
-    if trimmed.len() < 7
-        || !trimmed.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("enum("))
-        || !trimmed.ends_with(')')
-    {
+/// The names in `enum('a','b')` or `set('a','b')`.
+fn parse_labels(column_type: &str) -> Option<Vec<String>> {
+    let (kind, inner) = column_type.trim().strip_suffix(')')?.split_once('(')?;
+    if !kind.eq_ignore_ascii_case("enum") && !kind.eq_ignore_ascii_case("set") {
         return None;
     }
-    let inner = &trimmed[5..trimmed.len() - 1];
     let bytes = inner.as_bytes();
     let mut labels = Vec::new();
     let mut i = 0usize;
@@ -770,17 +767,17 @@ fn introspect_table_columns(
                 let mut cols = Vec::with_capacity(rows.len());
                 let mut types = Vec::with_capacity(rows.len());
                 let mut unsigned = Vec::with_capacity(rows.len());
-                let mut enums = Vec::with_capacity(rows.len());
+                let mut labels = Vec::with_capacity(rows.len());
                 for r in rows {
                     let cname = r.first().and_then(Clone::clone).unwrap_or_default();
                     let raw_type = r.get(1).and_then(|o| o.as_deref()).unwrap_or("");
                     let ctype_low = raw_type.to_ascii_lowercase();
                     cols.push(cname);
                     unsigned.push(ctype_low.contains("unsigned"));
-                    enums.push(parse_enum_labels(raw_type));
+                    labels.push(parse_labels(raw_type));
                     types.push(raw_type.to_owned());
                 }
-                processor.set_table_metadata(&schema, &table, cols, types, unsigned, enums);
+                processor.set_table_metadata(&schema, &table, cols, types, unsigned, labels);
             }
         }
     }

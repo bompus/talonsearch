@@ -74,4 +74,91 @@ describe.skipIf(!MARIADB_DIR)("MariaDB, rare cases", () => {
       await p.stop();
     }
   }, 30_000);
+
+  /** `serve` for one table whose columns are all stored. */
+  const served = (table: string, columns: string[]): string =>
+    project(`gaps-${table}`, {
+      http: "none",
+      http_unix: "s.sock",
+      indexes: { [table]: { stored: columns, source: { url: "$DATABASE_URL", table } } },
+    });
+
+  test("columns that moved keep their values when the binlog names them", async () => {
+    db.exec("SET GLOBAL binlog_row_metadata = FULL");
+    const p = { now: undefined as ReturnType<typeof start> | undefined };
+    try {
+      db.exec(`CREATE TABLE moved (id int PRIMARY KEY, title text, y year, a int unsigned, b int,
+        f float, e enum('red','green'), g enum('left','right'), s set('x','y'), v set('p','q'))`);
+      const dir = served("moved", ["a", "b", "e", "g", "s", "v"]);
+      p.now = start("talonsearch", ["serve"], dir, db.url);
+      await p.now.says("following changes");
+      const row = "'Row', 2026, 4000000000, -5, 1.5, 'green', 'left', 'x,y', 'q'";
+      await p.now.stop();
+      db.exec(`INSERT INTO moved VALUES (1, ${row})`);
+      db.exec(`ALTER TABLE moved MODIFY a int unsigned AFTER b,
+        MODIFY e enum('red','green') AFTER g, MODIFY s set('x','y') AFTER v`);
+      p.now = start("talonsearch", ["serve"], dir, db.url);
+      const index = path.join(dir, "talonsearch-data/moved");
+      await until(p.now.log, async () => documents(index)["1"]);
+      const wanted = { a: 4000000000, b: -5, e: "green", g: "left", s: "x,y", v: "q" };
+      expect(documents(index)["1"]).toMatchObject(wanted);
+    } finally {
+      await p.now?.stop();
+      db.exec("SET GLOBAL binlog_row_metadata = NO_LOG");
+    }
+  }, 30_000);
+
+  test("a copied row and a followed one read the same", async () => {
+    const types: Record<string, string> = {
+      ti: "tinyint",
+      bo: "tinyint(1)",
+      bu: "bigint unsigned",
+      de: "decimal(8,3)",
+      f: "float",
+      d: "double",
+      bi: "bit(9)",
+      ye: "year",
+      da: "date",
+      tm: "time(2)",
+      dt: "datetime(3)",
+      ts: "timestamp NULL",
+      ch: "char(5)",
+      vc: "varchar(300)",
+      bn: "binary(3)",
+      e: "enum('it''s','b')",
+      s: "set('x','y y','z')",
+      j: "json",
+      tx: "text",
+    };
+    const names = Object.keys(types);
+    db.exec(
+      `CREATE TABLE typed (id int PRIMARY KEY, title text, ${names.map((n) => `${n} ${types[n]}`).join(", ")})`,
+    );
+    const rows = [
+      `-3, 1, 18446744073709551615, -12.5, 0.1, 1e20, b'101000001', 2026, '2026-12-26', '-10:11:12.5', '2026-12-26 10:11:12.125', '2026-12-26 10:11:12', 'ab', 'vc', 'abc', 'it''s', 'x,z', '{"a": 1}', 'tx'`,
+      `0, 0, 0, 0, 0, 0, 0, 1970, '0000-00-00', 0, '0000-00-00', '0000-00-00', '', '', 'abc', '', '', '[]', ''`,
+    ];
+    const insert = (from: number): void =>
+      db.exec(
+        `SET SESSION sql_mode = ''; INSERT INTO typed VALUES ${rows.map((r, i) => `(${from + i}, 'Row', ${r})`).join(", ")}`,
+      );
+    insert(1);
+    const dir = served("typed", names);
+    const p = start("talonsearch", ["serve"], dir, db.url);
+    try {
+      await p.says("following changes");
+      insert(3);
+      const index = path.join(dir, "talonsearch-data/typed");
+      await until(p.log, async () => documents(index)["4"]);
+      const all = documents(index);
+      for (const [copied, followed] of [
+        ["1", "3"],
+        ["2", "4"],
+      ] as const) {
+        expect({ ...all[followed], id: 0 }).toEqual({ ...all[copied], id: 0 });
+      }
+    } finally {
+      await p.stop();
+    }
+  }, 30_000);
 });
