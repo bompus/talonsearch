@@ -8,7 +8,7 @@ use parking_lot::{Mutex, RwLock, RwLockReadGuard};
 use rayon::prelude::*;
 use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet, FxHasher};
 use serde::{Deserialize, Serialize};
-use std::borrow::Cow;
+use std::borrow::{Borrow, Cow};
 use std::fmt;
 use std::fs::{File, OpenOptions};
 use std::hash::Hasher;
@@ -1816,25 +1816,25 @@ pub fn has_pair_at_delta(pos_a: &[u32], pos_b: &[u32], delta: i32) -> bool {
     false
 }
 
-fn inc_facet<K: Ord>(vec: &mut Vec<(K, u64)>, key: K) {
-    match vec.binary_search_by(|(k, _)| k.cmp(&key)) {
+fn inc_facet<K: Borrow<Q>, Q: Ord + ToOwned<Owned = K> + ?Sized>(vec: &mut Vec<(K, u64)>, key: &Q) {
+    match vec.binary_search_by(|(k, _)| k.borrow().cmp(key)) {
         Ok(idx) => vec[idx].1 += 1,
-        Err(idx) => vec.insert(idx, (key, 1)),
+        Err(idx) => vec.insert(idx, (key.to_owned(), 1)),
     }
 }
 
 fn accumulate_doc_facets(fc: &mut FacetCounts, doc: &DocInput) {
     if doc.tenant_id != 0 {
-        inc_facet(&mut fc.tenants, doc.tenant_id);
+        inc_facet(&mut fc.tenants, &doc.tenant_id);
     }
     if !doc.status.is_empty() {
-        inc_facet(&mut fc.statuses, doc.status.clone());
+        inc_facet(&mut fc.statuses, doc.status.as_str());
     }
     if !doc.category.is_empty() {
-        inc_facet(&mut fc.categories, doc.category.clone());
+        inc_facet(&mut fc.categories, doc.category.as_str());
     }
     if doc.year != 0 {
-        inc_facet(&mut fc.years, doc.year);
+        inc_facet(&mut fc.years, &doc.year);
     }
 }
 
