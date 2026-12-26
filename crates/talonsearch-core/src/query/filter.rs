@@ -368,8 +368,9 @@ pub(super) fn build_excluded_bitmap(
 }
 
 /// Returns `Some(excluded_bitmap)` when `filter` contains ONLY `exclude_statuses`,
-/// `exclude_categories` and own fields that leave out some documents (no positive tenant/status/category/year constraints), avoiding a full
-/// `0..doc_count` inclusion bitmap allocation.
+/// `exclude_categories` and own fields that leave out some documents (no positive
+/// tenant/status/category/year constraints), avoiding a full `0..doc_count` inclusion bitmap
+/// allocation.
 fn build_pure_exclusion_bitmap(seg: &MmapSegment, filter: &FilterSpec) -> Option<RoaringBitmap> {
     let has_positive = filter.tenant_id.is_some()
         || filter.tenant_ids.is_some()
