@@ -18,6 +18,7 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::ops::{Deref, Range};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc;
 use std::sync::Arc;
 
 /// Length, checksum and tag before each payload.
@@ -766,30 +767,45 @@ impl L0Memtable {
             group.finish()
         };
         let mut c = 0usize;
-        let mut frames = Vec::with_capacity(FRAMES_AT_ONCE);
-        loop {
-            frames.clear();
-            while frames.len() < FRAMES_AT_ONCE {
-                let Some((tag, payload)) = first_frame(&raw[c..]) else { break };
-                c += 9 + payload.len();
-                if !matches!(tag, WAL_TAG_UPSERT | WAL_TAG_UPSERT_EXT | WAL_TAG_DELETE) {
-                    break;
-                }
-                frames.push((tag, payload));
+        let mut frames = Vec::new();
+        while let Some((tag, payload)) = first_frame(&raw[c..]) {
+            c += 9 + payload.len();
+            if !matches!(tag, WAL_TAG_UPSERT | WAL_TAG_UPSERT_EXT | WAL_TAG_DELETE) {
+                break;
             }
-            let is_last = frames.len() < FRAMES_AT_ONCE;
-            let groups = if frames.len() >= 64 {
-                frames.par_chunks(group_size(frames.len())).map(prepare).collect()
-            } else {
-                vec![prepare(&frames)]
-            };
-            self.apply_changes(groups, |id| ids.push(id));
+            frames.push((tag, payload));
+        }
+        let mut apply = |group| {
+            self.apply_changes(vec![group], |id| ids.push(id));
             #[cfg(test)]
             BETWEEN_STEPS.with_borrow(|run| run.iter().for_each(|run| run()));
-            if is_last {
-                return c;
+        };
+        let size = group_size(frames.len());
+        let helpers = (crate::default_threads() / 2).min(frames.len() / 64).min(8);
+        // Not on the shared pool. The caller holds a lock that searches on its threads may wait for, and
+        // while it waited for the pool, it could take up such a search itself.
+        std::thread::scope(|s| {
+            // Each helper prepares every so many-th group, a few ahead of what is applied.
+            let start = |first| {
+                let (send, prepared) = mpsc::sync_channel(4);
+                let mine = frames.chunks(size).skip(first).step_by(helpers);
+                let work = move || {
+                    for group in mine {
+                        if send.send(prepare(group)).is_err() {
+                            break;
+                        }
+                    }
+                };
+                std::thread::Builder::new().spawn_scoped(s, work).is_ok().then_some(prepared)
+            };
+            let started: Vec<_> = (0..helpers).map(start).collect();
+            for (n, group) in frames.chunks(size).enumerate() {
+                let helper = started.get(n % helpers.max(1)).and_then(Option::as_ref);
+                // By itself when there was no thread for it.
+                apply(helper.and_then(|h| h.recv().ok()).unwrap_or_else(|| prepare(group)));
             }
-        }
+        });
+        c
     }
 
     /// In this order, as one change, which only `newest` has.
@@ -1682,9 +1698,6 @@ struct Words {
 fn group_size(docs: usize) -> usize {
     (docs / (2 * crate::default_threads())).clamp(16, 256)
 }
-
-/// Frames that are prepared on several cores before they are applied.
-const FRAMES_AT_ONCE: usize = 1024;
 
 struct PreparedWord {
     word: Range<usize>,
