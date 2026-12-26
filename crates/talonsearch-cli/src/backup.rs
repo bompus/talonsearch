@@ -590,10 +590,7 @@ pub(crate) fn take(
     store: &Store,
     keep: Option<usize>,
 ) -> io::Result<Taken> {
-    let dir = cfg.dir_of(idx);
-    if !dir.join("manifest.json").exists() {
-        return Err(fail("it has not been built yet"));
-    }
+    let dir = cfg.built(idx)?.ok_or_else(|| fail("it has not been built yet"))?;
     let _lock = store.lock_for_backup(&cfg.data_dir)?;
     // Its lock also keeps others from `frozen_dir`, until that is gone.
     let mut known = Known::open(cfg, idx)?;

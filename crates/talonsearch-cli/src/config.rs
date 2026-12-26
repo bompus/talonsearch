@@ -264,6 +264,18 @@ impl Config {
         Ok(())
     }
 
+    /// Where the index is, for a command that only reads it, or nothing when it was never built. Puts
+    /// back one that a stopped rebuild or restore left aside.
+    pub(crate) fn built(&self, idx: &IndexConfig) -> io::Result<Option<PathBuf>> {
+        let dir = self.dir_of(idx);
+        let is_there = || dir.join("manifest.json").exists();
+        if !is_there() && self.previous_of(idx).join("manifest.json").exists() {
+            let _lock = self.lock(idx)?;
+            self.recover(idx)?;
+        }
+        Ok(is_there().then_some(dir))
+    }
+
     /// Moves the finished index in `next` to the place of `idx`. Stopping halfway leaves the old one
     /// in `previous_of`, and `recover` puts it back. `old` is the lock that keeps writers out of it.
     pub(crate) fn swap_in(

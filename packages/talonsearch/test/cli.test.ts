@@ -833,10 +833,15 @@ describe("rebuild", () => {
     fs.writeFileSync(path.join(dir, "a.jsonl"), '{"id":1,"title":"kept"}\n');
     expect(run(dir, ["import", "a", "a.jsonl"]).code).toBe(0);
     const data = path.join(dir, "talonsearch-data");
-    fs.renameSync(path.join(data, "a"), path.join(data, ".a.previous"));
     fs.writeFileSync(path.join(dir, "a.jsonl"), '{"id":2,"title":"added"}\n');
-    const r = run(dir, ["import", "a", "a.jsonl"]);
-    expect(r.err).toContain("restored `a`");
+    for (const command of [
+      ["search", "a", "kept"],
+      ["backup", path.join(dir, "backups"), "a"],
+      ["import", "a", "a.jsonl"],
+    ]) {
+      fs.renameSync(path.join(data, "a"), path.join(data, ".a.previous"));
+      expect(run(dir, command).err).toContain("restored `a`");
+    }
     expect(run(dir, ["search", "a", "kept"]).json.total_hits).toBe(1);
 
     fs.mkdirSync(path.join(data, "b"));

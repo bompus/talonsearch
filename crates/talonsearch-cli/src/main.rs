@@ -563,12 +563,9 @@ fn cmd_search(args: &Args, cfg: &Config, words: &[String]) -> io::Result<()> {
         return Err(fail("--limit does not go with --request; put `limit` in the request"));
     }
     let idx = cfg.index(name)?;
-    let dir = cfg.dir_of(idx);
-    if !dir.join("manifest.json").exists() {
-        return Err(fail(format!(
-            "index `{name}` has not been built; run `talonsearch sync` or `import`"
-        )));
-    }
+    let dir = cfg.built(idx).map_err(|e| at(idx, &e))?.ok_or_else(|| {
+        fail(format!("index `{name}` has not been built; run `talonsearch sync` or `import`"))
+    })?;
     // A live reader works whether or not a server has the index open.
     let eng = TalonEngine::open_read_only_live(&dir)?;
     let mapped = |inner| Mapped { mapper: Arc::clone(eng.mapper()), inner };
