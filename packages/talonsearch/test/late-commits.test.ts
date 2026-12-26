@@ -6,6 +6,7 @@ import path from "node:path";
 import { freePort, project, tmpDir, until } from "./cli.ts";
 import { documents, start } from "./link.ts";
 import { MARIADB_DIR, MYSQL_DIR, startMariaDb, startMySql, type MariaDb } from "./mariadb.ts";
+import { PG_BIN, pgCtl, pgInit, pgRun } from "./postgres.ts";
 
 /** `serve` for one table. */
 const served = (name: string, table: string, more: object = {}): string =>
@@ -127,3 +128,89 @@ for (const [label, home, open] of [
     }, 60_000);
   });
 }
+
+describe.skipIf(!PG_BIN)("PostgreSQL, a commit that is not visible yet", () => {
+  let dir = "";
+  let url = "";
+  const exec = (sql: string) => pgRun("psql", [url, "-qAtv", "ON_ERROR_STOP=1", "-c", sql]);
+  beforeAll(async () => {
+    dir = path.join(tmpDir, "late-pg");
+    const port = await freePort();
+    pgInit(dir, port);
+    pgCtl(dir, "start");
+    url = `postgres://app@127.0.0.1:${port}/postgres`;
+  }, 60_000);
+  afterAll(() => pgCtl(dir, "-m", "immediate", "stop"));
+
+  /** Whether commits wait for a standby, which there is none of. */
+  const wait = async (on: boolean): Promise<void> => {
+    exec(`ALTER SYSTEM SET synchronous_standby_names = '${on ? "none" : ""}'`);
+    exec("SELECT pg_reload_conf()");
+    await Bun.sleep(300);
+  };
+  const hold = async (sql: string): Promise<() => Promise<unknown>> => {
+    await wait(true);
+    const using = new Bun.SQL(url, { max: 1 });
+    const done = using.unsafe(sql).then(() => using.close());
+    await Bun.sleep(500);
+    return async () => {
+      await wait(false);
+      await done;
+    };
+  };
+  const slot = (name: string, table: string, more: object = {}): string =>
+    project(`late-${name}`, {
+      ...{ http: "none", http_unix: "s.sock" },
+      indexes: {
+        [table]: {
+          ...more,
+          source: { url: "$DATABASE_URL", table, slot: name, publication: name },
+        },
+      },
+    });
+
+  test("is not lost when one row is read for a value that was left out", async () => {
+    exec("CREATE TABLE big (id int PRIMARY KEY, title text, intro text, body text)");
+    exec("ALTER TABLE big ALTER body SET STORAGE EXTERNAL");
+    exec("INSERT INTO big VALUES (1, 'Row', 'before', repeat('long ', 2000))");
+    // Joined, so that one part alone cannot be put in.
+    const at = slot("late_row", "big", { fields: { title: "title", body: ["intro", "body"] } });
+    const p = start("talonsearch", ["serve"], at, url);
+    const body = () =>
+      String(documents(path.join(at, "talonsearch-data/big"))["1"]?.["body"]).slice(0, 5);
+    try {
+      await p.says("following changes");
+      const release = await hold("UPDATE big SET intro = 'after'");
+      await Bun.sleep(1000);
+      await release();
+      exec("INSERT INTO big VALUES (2, 'Then', '', '')");
+      await until(p.log, async () => titles(at, "big").includes("Then"));
+      expect(body()).toBe("after");
+    } finally {
+      await wait(false);
+      await p.stop();
+    }
+  }, 60_000);
+
+  test("is not taken for a change of a former table", async () => {
+    exec("CREATE TABLE swap (id int PRIMARY KEY, title text)");
+    exec("INSERT INTO swap VALUES (1, 'Former')");
+    const at = slot("late_swap", "swap");
+    const p = start("talonsearch", ["serve"], at, url);
+    try {
+      await p.says("following changes");
+      const release = await hold(`BEGIN; ALTER TABLE swap RENAME TO swap_old;
+        CREATE TABLE swap (id int PRIMARY KEY, title text);
+        ALTER PUBLICATION late_swap ADD TABLE swap; INSERT INTO swap VALUES (2, 'New'); COMMIT`);
+      await Bun.sleep(1000);
+      await release();
+      await until(
+        () => `New, not ${titles(at, "swap").join()}: ${p.log()}`,
+        async () => titles(at, "swap").join() === "New",
+      );
+    } finally {
+      await wait(false);
+      await p.stop();
+    }
+  }, 60_000);
+});

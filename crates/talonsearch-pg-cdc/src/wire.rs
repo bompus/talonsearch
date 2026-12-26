@@ -11,6 +11,7 @@ use std::borrow::Cow;
 use std::io::{self, Read, Write};
 use std::num::NonZeroU32;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use talonsearch_cdc_common::net::{keep_connected, DbStream as PgStream};
@@ -710,8 +711,14 @@ fn missing_right(cfg: &PgReplConfig, e: io::Error) -> io::Error {
 
 /// The OID of a table, which another one of the same name does not have.
 pub fn table_oid(cfg: &PgReplConfig, schema: &str, table: &str) -> io::Result<Option<u32>> {
+    let mut stream = open_session(cfg, false)?;
+    write_single_statement(&mut stream, &table_oid_sql(schema, table), None)?;
+    read_oid(&mut stream)
+}
+
+fn read_oid(stream: &mut PgStream) -> io::Result<Option<u32>> {
     let mut oid = None;
-    query_rows(cfg, &table_oid_sql(schema, table), false, |_, row| {
+    read_rows(stream, |_, row| {
         oid = row.into_iter().next().flatten().and_then(|v| v.parse().ok());
         Ok(())
     })?;
@@ -767,6 +774,42 @@ fn fetch_row(
     Ok(out)
 }
 
+/// How long a change that was sent may take to become visible, before the connection for the changes
+/// would end for lack of an answer. The change is then sent again.
+const VISIBLE_WITHIN: Duration = Duration::from_secs(20);
+
+/// Waits until queries see what the transaction did. The server sends the changes of a commit before
+/// that, for as long as it waits for a standby.
+fn wait_until_visible(stream: &mut PgStream, xid: u32) -> io::Result<()> {
+    let sql = "SELECT pg_snapshot_xmax(s)::text, \
+               array_to_string(ARRAY(SELECT pg_snapshot_xip(s)), ' ') FROM pg_current_snapshot() s";
+    // Of the 64 bits, a change has the lower half.
+    let low = |text: Option<&str>| text.unwrap_or("").parse::<u64>().unwrap_or(0) as u32;
+    let started = Instant::now();
+    loop {
+        write_single_statement(stream, sql, None)?;
+        let mut is_visible = false;
+        read_rows(stream, |_, row| {
+            let cell = |i: usize| row.get(i).and_then(|v| v.as_deref());
+            let running = cell(1).unwrap_or("").split(' ').any(|x| low(Some(x)) == xid);
+            // Numbers start again from the beginning, so only their distance tells which is later.
+            let is_later = xid.wrapping_sub(low(cell(0))) < 1 << 31;
+            is_visible = !running && !is_later;
+            Ok(())
+        })?;
+        if is_visible {
+            return Ok(());
+        }
+        if started.elapsed() > VISIBLE_WITHIN {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "a committed change is not visible yet, as while the server waits for a standby",
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 /// How long the connection for single rows stays open without a read. A firewall or the server may
 /// drop one that waits for much longer.
 const ROW_SESSION_IDLE: Duration = Duration::from_secs(10);
@@ -776,6 +819,8 @@ struct RowSource {
     cfg: PgReplConfig,
     /// The open session, and when it was last used.
     session: Mutex<Option<(PgStream, Instant)>>,
+    /// The last transaction that was found visible. It stays so for every later query.
+    visible: AtomicU32,
 }
 
 impl RowSource {
@@ -788,20 +833,44 @@ impl RowSource {
         m: &TableMapping,
         reader: &RowReader,
         id: &str,
+        xid: u32,
     ) -> io::Result<Option<DocInput>> {
+        self.read(xid, |stream| fetch_row(stream, m, reader, id))
+    }
+
+    fn oid(&self, m: &TableMapping, xid: u32) -> io::Result<Option<u32>> {
+        self.read(xid, |stream| {
+            write_single_statement(stream, &table_oid_sql(&m.schema, &m.table), None)?;
+            read_oid(stream)
+        })
+    }
+
+    /// Reads once the changes of the transaction `xid` are visible.
+    fn read<T>(&self, xid: u32, ask: impl Fn(&mut PgStream) -> io::Result<T>) -> io::Result<T> {
+        let ask = |stream: &mut PgStream| {
+            if self.visible.load(Ordering::Relaxed) != xid {
+                wait_until_visible(stream, xid)?;
+                self.visible.store(xid, Ordering::Relaxed);
+            }
+            ask(stream)
+        };
         self.close_idle();
         let mut session = self.session();
         // A session that failed is gone. A new one tells whether the row is at fault.
         if let Some((mut stream, _)) = session.take() {
-            if let Ok(doc) = fetch_row(&mut stream, m, reader, id) {
-                *session = Some((stream, Instant::now()));
-                return Ok(doc);
+            match ask(&mut stream) {
+                Ok(found) => {
+                    *session = Some((stream, Instant::now()));
+                    return Ok(found);
+                }
+                Err(e) if e.kind() == io::ErrorKind::TimedOut => return Err(e),
+                Err(_) => {}
             }
         }
         let mut stream = open_session(&self.cfg, false)?;
-        let doc = fetch_row(&mut stream, m, reader, id)?;
+        let found = ask(&mut stream)?;
         *session = Some((stream, Instant::now()));
-        Ok(doc)
+        Ok(found)
     }
 
     fn close_idle(&self) {
@@ -1045,11 +1114,15 @@ pub fn run_replication_stream(
     validate_pg_ident(&cfg.slot, "slot")?;
     validate_pg_ident(&cfg.publication, "publication")?;
 
-    let rows = Arc::new(RowSource { cfg: cfg.clone(), session: Mutex::default() });
+    let rows = Arc::new(RowSource {
+        cfg: cfg.clone(),
+        session: Mutex::default(),
+        visible: AtomicU32::default(),
+    });
     let source = Arc::clone(&rows);
-    processor.set_fetch_row(Arc::new(move |m, reader, id| source.fetch(m, reader, id)));
-    let oid_cfg = cfg.clone();
-    processor.set_fetch_oid(Arc::new(move |m| table_oid(&oid_cfg, &m.schema, &m.table)));
+    processor.set_fetch_row(Arc::new(move |m, reader, id, xid| source.fetch(m, reader, id, xid)));
+    let source = Arc::clone(&rows);
+    processor.set_fetch_oid(Arc::new(move |m, xid| source.oid(m, xid)));
 
     let mut backfill_done = processor.last_lsn() > 0;
     let mut commits_total = 0u64;

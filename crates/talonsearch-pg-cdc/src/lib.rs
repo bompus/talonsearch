@@ -16,11 +16,13 @@ use talonsearch_core::doc::DocInput;
 use talonsearch_core::mapping::DocRef;
 
 /// Reads one row's current document from the database, or `None` when the row is gone.
+/// The number is that of the transaction whose change needs it, which the answer must include.
 pub type FetchRow =
-    Arc<dyn Fn(&TableMapping, &RowReader, &str) -> io::Result<Option<DocInput>> + Send + Sync>;
+    Arc<dyn Fn(&TableMapping, &RowReader, &str, u32) -> io::Result<Option<DocInput>> + Send + Sync>;
 
 /// Asks the database for the OID of a table, or `None` when there is none.
-pub type FetchOid = Arc<dyn Fn(&TableMapping) -> io::Result<Option<u32>> + Send + Sync>;
+/// The number is as for `FetchRow`.
+pub type FetchOid = Arc<dyn Fn(&TableMapping, u32) -> io::Result<Option<u32>> + Send + Sync>;
 
 /// How the error starts when the name of a table belongs to another one, whose rows were not all sent.
 pub const READ_AGAIN: &str = "a table must be read again:";
@@ -75,6 +77,8 @@ pub struct CdcProcessor {
     pending_idx: FxHashMap<(usize, u64), usize>,
     fetch_row: Option<FetchRow>,
     fetch_oid: Option<FetchOid>,
+    /// The number of the open transaction.
+    xid: u32,
     /// The OIDs of the tables whose rows the indexes have, by `schema.table`.
     oids: FxHashMap<String, u32>,
     /// Those of `oids` that a table had when streaming started. Its index may have the rows of a former
@@ -120,6 +124,7 @@ impl CdcProcessor {
             pending_idx: FxHashMap::default(),
             fetch_row: None,
             fetch_oid: None,
+            xid: 0,
             oids: FxHashMap::default(),
             assumed: FxHashSet::default(),
             stats: CdcStats { last_lsn, ..CdcStats::default() },
@@ -165,7 +170,7 @@ impl CdcProcessor {
         let now = match &self.fetch_oid {
             // The changes of a former table are still to come, so the index has its rows.
             _ if was_assumed => None,
-            Some(fetch) => fetch(&self.targets.mappings()[mapping])?,
+            Some(fetch) => fetch(&self.targets.mappings()[mapping], self.xid)?,
             None => None,
         };
         if now == Some(oid) {
@@ -214,7 +219,8 @@ impl CdcProcessor {
 
     pub fn apply_message(&mut self, msg: PgOutputMsg) -> io::Result<()> {
         match msg {
-            PgOutputMsg::Begin { .. } => {
+            PgOutputMsg::Begin { xid, .. } => {
+                self.xid = xid;
                 self.targets.begin();
                 self.pending_idx.clear();
             }
@@ -408,7 +414,7 @@ impl CdcProcessor {
             // row's current state is at least as new as this change.
             (Err(_), Some(fetch)) => {
                 let key = value(rel.layout.id_index()).unwrap_or_default();
-                fetch(&self.targets.mappings()[rel.mapping], &rel.reader, &key)
+                fetch(&self.targets.mappings()[rel.mapping], &rel.reader, &key, self.xid)
             }
             (Err(e), None) => Err(e),
         }
