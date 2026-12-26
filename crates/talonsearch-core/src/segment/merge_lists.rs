@@ -99,7 +99,7 @@ pub(super) fn build(
                 field += 1;
                 len
             }));
-            packer.add(doc);
+            packer.add(doc, &schema.filters)?;
         }
         in_texts.fetch_add(sum, Ordering::Relaxed);
         Ok((packer.docs, lens))

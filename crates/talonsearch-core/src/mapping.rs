@@ -7,6 +7,7 @@ use crate::analyzer::damerau_levenshtein_bounded;
 use crate::doc::{missing_tenant, DocInput, FilterSpec, SearchHit, SearchResponse};
 use crate::html;
 use crate::json::{read_json, read_json_object};
+use crate::own::{self, OwnFields};
 use crate::schema::{IdType, IndexSchema, UnknownFields};
 use rayon::prelude::*;
 use serde::ser::{SerializeMap, SerializeSeq};
@@ -18,7 +19,7 @@ use std::sync::Arc;
 pub const MAX_KEY_BYTES: usize = 512;
 
 /// `Number.MAX_SAFE_INTEGER`: JavaScript rounds whole numbers above it.
-const MAX_JS_INTEGER: u64 = (1 << 53) - 1;
+pub(crate) const MAX_JS_INTEGER: u64 = (1 << 53) - 1;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Slot {
@@ -124,6 +125,7 @@ pub struct DocMapper {
     stored: Vec<String>,
     /// Fields that hold HTML.
     html: Vec<String>,
+    own: OwnFields,
     /// The caller's numbers come from JavaScript.
     js_numbers: bool,
 }
@@ -180,7 +182,7 @@ pub fn xxh64(data: &[u8]) -> u64 {
     h ^ (h >> 32)
 }
 
-const fn kind_of(v: &Value) -> &'static str {
+pub(crate) const fn kind_of(v: &Value) -> &'static str {
     match v {
         Value::Null => "null",
         Value::Bool(_) => "a boolean",
@@ -283,7 +285,7 @@ pub fn closest<'a>(name: &str, known: impl Iterator<Item = &'a str>) -> Option<&
         .map(|(_, k)| k)
 }
 
-fn parse_extra(extra: &str) -> Map<String, Value> {
+pub(crate) fn parse_extra(extra: &str) -> Map<String, Value> {
     if extra.is_empty() {
         return Map::new();
     }
@@ -330,6 +332,7 @@ impl DocMapper {
             slots,
             stored: schema.stored.clone(),
             html: schema.html.clone(),
+            own: schema.filters.clone(),
             js_numbers: false,
         }
     }
@@ -367,8 +370,9 @@ impl DocMapper {
     /// Every field name a document may carry, without duplicates.
     pub fn known_fields(&self) -> Vec<&str> {
         let mut out: Vec<&str> = Vec::new();
-        for name in self.slots.iter().flat_map(|m| &m.sources).chain(&self.stored) {
-            if !out.contains(&name.as_str()) {
+        let given = self.slots.iter().flat_map(|m| &m.sources).chain(&self.stored);
+        for name in given.map(String::as_str).chain(self.own.iter().map(|(name, _)| name)) {
+            if !out.contains(&name) {
                 out.push(name);
             }
         }
@@ -394,11 +398,13 @@ impl DocMapper {
             .slots
             .iter()
             .flat_map(|m| m.sources.iter().map(|s| (s, m.mapped || m.slot == Slot::Id)))
-            .chain(self.stored.iter().map(|s| (s, true)));
+            .map(|(s, required)| (s.as_str(), required))
+            .chain(self.stored.iter().map(|s| (s.as_str(), true)))
+            .chain(self.own.iter().map(|(s, _)| (s, true)));
         for (name, required) in mentioned {
             match out.iter_mut().find(|(n, _)| n == name) {
                 Some(have) => have.1 |= required,
-                None => out.push((name.clone(), required)),
+                None => out.push((name.to_owned(), required)),
             }
         }
         out
@@ -415,7 +421,7 @@ impl DocMapper {
         let hint = closest(bad, known.iter().copied()).map_or_else(
             || {
                 format!(
-                    "; this index accepts {}. Map it in `fields`, list it in `stored`, or set `unknown_fields` to \"ignore\" or \"store\"",
+                    "; this index accepts {}. Map it in `fields`, list it in `stored` or `filters`, or set `unknown_fields` to \"ignore\" or \"store\"",
                     known.join(", ")
                 )
             },
@@ -501,13 +507,22 @@ impl DocMapper {
     /// `true` when `name` is returned from the stored extras rather than an engine field.
     fn keeps(&self, name: &str) -> bool {
         self.stored.iter().any(|s| s == name)
+            || self.own.find(name).is_some()
             || (self.unknown == UnknownFields::Store
                 && !self.slots.iter().any(|m| m.sources.iter().any(|s| s == name)))
+    }
+
+    /// Checks the values of own fields that a document or a part of one has.
+    fn check_own(&self, doc: &Map<String, Value>) -> Result<(), String> {
+        self.own.iter().try_for_each(|(name, kind)| {
+            doc.get(name).map_or(Ok(()), |v| own::check(name, kind, v, self.js_numbers))
+        })
     }
 
     /// Converts one caller document.
     pub fn read_doc(&self, src: &Map<String, Value>) -> Result<DocInput, String> {
         self.check_known(src)?;
+        self.check_own(src)?;
         let id_name = self.id_name();
         let id_val =
             src.get(id_name).ok_or_else(|| format!("missing required field `{id_name}`"))?;
@@ -546,6 +561,7 @@ impl DocMapper {
         patch: &Map<String, Value>,
     ) -> Result<(), String> {
         self.check_known(patch)?;
+        self.check_own(patch)?;
         let mut extra = parse_extra(&doc.extra);
         for (k, v) in patch {
             if self.keeps(k) {
@@ -756,6 +772,8 @@ impl DocMapper {
     ///
     /// Engine keys (`tenant_ids`, `year_min`, ...) pass through. Any filterable field name also
     /// takes a value, an array of values, `{"not": ...}`, or `{"min": .., "max": ..}` for years.
+    /// The fields in `filters` also take `{"all": [..]}` and `{"exists": true}`, and numbers and
+    /// dates `min` and `max`.
     pub fn read_filter(&self, v: Value) -> Result<FilterSpec, String> {
         let Value::Object(src) = v else {
             return if v.is_null() {
@@ -805,6 +823,14 @@ impl DocMapper {
             Some(_) => Err(format!("filter sets `{key}` twice (once through `{k}`)")),
             None => Ok(()),
         };
+        if let Some(found) = own::read_filter(&self.own, k, &v, self.js_numbers) {
+            let found = serde_json::to_value(found?).map_err(|e| e.to_string())?;
+            let all = out.entry("own").or_insert_with(|| Value::Array(Vec::new()));
+            if let (Value::Array(all), Value::Array(mut found)) = (all, found) {
+                all.append(&mut found);
+            }
+            return Ok(());
+        }
         let Some(m) = self.filter_slot(k) else {
             if FILTER_KEYS.contains(&k) {
                 // Query strings and loosely typed callers send numbers as text.
@@ -832,6 +858,7 @@ impl DocMapper {
                 .iter()
                 .filter(|m| m.slot.filterable())
                 .map(|m| m.sources[0].as_str())
+                .chain(self.own.iter().map(|(name, _)| name))
                 .collect();
             let known = self.known_fields();
             return Err(if known.contains(&k) {

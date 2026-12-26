@@ -1,5 +1,6 @@
 use crate::analyzer::lowercase;
 use crate::mapping::FILTER_KEYS;
+use crate::own::OwnFields;
 use serde::{Deserialize, Serialize};
 
 /// Per-index stemming configuration (18 Snowball languages + `none`).
@@ -154,6 +155,9 @@ pub struct IndexSchema {
     /// for each name such as `&amp;`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub html: Vec<String>,
+    /// Fields of your own that a search can filter by, with their kinds.
+    #[serde(default, skip_serializing_if = "OwnFields::is_empty")]
+    pub filters: OwnFields,
     #[serde(default, skip_serializing_if = "is_default")]
     pub id_type: IdType,
     #[serde(default, skip_serializing_if = "is_default")]
@@ -185,6 +189,7 @@ impl Default for IndexSchema {
             fields: FieldMap::default(),
             stored: Vec::new(),
             html: Vec::new(),
+            filters: OwnFields::default(),
             id_type: IdType::Integer,
             unknown_fields: UnknownFields::Error,
         }
@@ -197,15 +202,17 @@ impl IndexSchema {
         self.fields.is_empty()
             && self.stored.is_empty()
             && self.html.is_empty()
+            && self.filters.is_empty()
             && self.id_type == IdType::Integer
             && self.unknown_fields == UnknownFields::Error
     }
 
-    /// `true` when `other` reads documents the same way (same mapping, IDs, stored and HTML fields).
+    /// `true` when `other` reads documents the same way (same mapping, IDs, stored, HTML and own fields).
     pub fn same_document_shape(&self, other: &Self) -> bool {
         self.fields == other.fields
             && self.stored == other.stored
             && self.html == other.html
+            && self.filters == other.filters
             && self.id_type == other.id_type
             && self.unknown_fields == other.unknown_fields
     }
@@ -223,6 +230,7 @@ impl IndexSchema {
             synonyms,
             fields,
             stored,
+            filters,
             id_type,
             unknown_fields,
         } = self;
@@ -235,6 +243,7 @@ impl IndexSchema {
             ("html", *html == other.html),
             ("fields", *fields == other.fields),
             ("stored", *stored == other.stored),
+            ("filters", *filters == other.filters),
             ("id_type", *id_type == other.id_type),
             ("unknown_fields", *unknown_fields == other.unknown_fields),
         ];
@@ -298,7 +307,21 @@ impl IndexSchema {
                 searched.join(", ")
             ));
         }
-        Ok(())
+        self.filters.validate(|name| {
+            let is_id = name == "id" || f.id.0.first().is_some_and(|id| id == name);
+            let known = |(slot, src): &(&str, &Sources)| {
+                *slot == name || src.0.first().is_some_and(|src| src == name)
+            };
+            if is_id {
+                return Some(format!("`{name}` is the ID of the documents"));
+            }
+            // The value is compared as it was sent, but a caller knows what a reader sees of it.
+            if self.html.iter().any(|html| html == name) {
+                return Some("a field in `html` cannot be one to filter by; add its plain text to your documents under another name".to_owned());
+            }
+            let is_known = FILTER_KEYS.contains(&name) || filters.iter().any(known);
+            is_known.then(|| format!("searches can filter by `{name}` already; leave it out here"))
+        })
     }
 
     /// Returns the normalized docstore Zstd block size (`4`, `8`, or `16`; defaults to `8`).

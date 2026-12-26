@@ -1,0 +1,161 @@
+//! Fields of the caller's own that a search can be narrowed by, such as a brand or a price.
+//!
+//! The settings name them with their kind. A document keeps their values as it was sent, in
+//! `DocInput::extra`, and from there they are read once for each table in memory (`table`) and for each
+//! segment (`file`). There every value is a number: a text is its place in a list of texts, a date its
+//! seconds since 1970, and yes and no are 1 and 0. So all filters end as ranges of numbers (`filter`).
+
+pub(crate) mod file;
+mod filter;
+pub(crate) mod segment;
+mod table;
+mod values;
+
+pub use filter::OwnFilter;
+pub(crate) use filter::{read_filter, Check};
+pub(crate) use table::Table;
+pub(crate) use values::{check, sort_key_of, SortKey};
+
+use serde::de::{Error, MapAccess, Visitor};
+use serde::ser::SerializeMap;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use std::fmt;
+
+/// Fields that an index can have in `filters`.
+pub const MAX_OWN_FIELDS: usize = 128;
+/// Bytes of one text value.
+pub const MAX_TEXT_VALUE_BYTES: usize = 4096;
+/// Different values that one document can have in one field.
+pub const MAX_VALUES_PER_FIELD: usize = 4096;
+
+/// How many fields of the settings, from the first on, order the documents in a segment.
+pub(crate) const SORTED_BY: usize = 2;
+
+/// What the values of a field are.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[repr(u8)]
+pub enum FieldKind {
+    Text = 1,
+    Number = 2,
+    Date = 3,
+    Boolean = 4,
+}
+
+impl FieldKind {
+    const ALL: [(&'static str, Self); 4] = [
+        ("text", Self::Text),
+        ("number", Self::Number),
+        ("date", Self::Date),
+        ("boolean", Self::Boolean),
+    ];
+
+    /// Whether `min` and `max` make sense.
+    const fn has_ranges(self) -> bool {
+        matches!(self, Self::Number | Self::Date)
+    }
+}
+
+/// The caller's fields to filter by, in the order of the settings:
+/// `{ "brand": "text", "price": "number", "created_at": "date", "in_stock": "boolean" }`.
+///
+/// Documents of one customer are stored in the order of the first two, which makes filters on them the
+/// fastest.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OwnFields(Vec<(String, FieldKind)>);
+
+impl<const N: usize> From<[(&str, FieldKind); N]> for OwnFields {
+    fn from(fields: [(&str, FieldKind); N]) -> Self {
+        Self(fields.map(|(name, kind)| (name.to_owned(), kind)).into())
+    }
+}
+
+impl OwnFields {
+    pub const fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub const fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    /// The fields in their order.
+    pub fn iter(&self) -> impl Iterator<Item = (&str, FieldKind)> + Clone {
+        self.0.iter().map(|(name, kind)| (name.as_str(), *kind))
+    }
+
+    /// The place and the kind of the field `name`.
+    pub(crate) fn find(&self, name: &str) -> Option<(usize, FieldKind)> {
+        let at = self.0.iter().position(|(own, _)| own == name)?;
+        Some((at, self.0[at].1))
+    }
+
+    /// `is_taken` says of a name what it already stands for.
+    pub(crate) fn validate(&self, is_taken: impl Fn(&str) -> Option<String>) -> Result<(), String> {
+        if self.len() > MAX_OWN_FIELDS {
+            return Err(format!(
+                "`filters` has {} fields; the most is {MAX_OWN_FIELDS}",
+                self.len()
+            ));
+        }
+        for (name, _) in self.iter() {
+            if name.is_empty() {
+                return Err("field names in `filters` cannot be empty".to_owned());
+            }
+            // `sort` will take these: the score, and `-` before a name for the other direction.
+            if name == "relevance" || name.starts_with('-') {
+                return Err(format!(
+                    "`filters.{name}`: a field cannot be named `relevance` or begin with `-`; rename it in your data"
+                ));
+            }
+            if let Some(why) = is_taken(name) {
+                return Err(format!("`filters.{name}`: {why}"));
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Serialize for OwnFields {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        let mut map = s.serialize_map(Some(self.len()))?;
+        for (name, kind) in &self.0 {
+            map.serialize_entry(name, kind)?;
+        }
+        map.end()
+    }
+}
+
+/// Keeps the order, and names the field that is wrong.
+impl<'de> Deserialize<'de> for OwnFields {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct Fields;
+        impl<'de> Visitor<'de> for Fields {
+            type Value = OwnFields;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str(
+                    r#"`filters` as an object such as { "brand": "text", "price": "number" }"#,
+                )
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<OwnFields, A::Error> {
+                let mut fields = OwnFields::default();
+                while let Some((name, given)) = map.next_entry::<String, serde_json::Value>()? {
+                    let known = FieldKind::ALL.iter().find(|(kind, _)| given == *kind);
+                    let Some(&(_, kind)) = known else {
+                        return Err(A::Error::custom(format!(
+                            r#"`filters.{name}` takes "text", "number", "date" or "boolean", not {given}"#
+                        )));
+                    };
+                    if fields.find(&name).is_some() {
+                        return Err(A::Error::custom(format!("`filters` has `{name}` twice")));
+                    }
+                    fields.0.push((name, kind));
+                }
+                Ok(fields)
+            }
+        }
+        d.deserialize_map(Fields)
+    }
+}

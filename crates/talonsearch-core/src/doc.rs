@@ -1,5 +1,6 @@
 use crate::analyzer::lowercase;
-use crate::mapping::DocMapper;
+use crate::mapping::{parse_extra, DocMapper};
+use crate::own::OwnFilter;
 use rustc_hash::FxHashSet;
 use serde::de::value::MapAccessDeserializer;
 use serde::de::{Error, MapAccess, Visitor};
@@ -202,6 +203,9 @@ pub struct FilterSpec {
     pub year_min: Option<u32>,
     #[serde(default)]
     pub year_max: Option<u32>,
+    /// Conditions on the caller's own fields. [`DocMapper::read_filter`] makes them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub own: Vec<OwnFilter>,
 }
 
 impl Serialize for FilterSpec {
@@ -250,10 +254,20 @@ impl FilterSpec {
             && self.exclude_categories.is_none()
             && self.year_min.is_none()
             && self.year_max.is_none()
+            && self.own.is_empty()
     }
 
     /// Evaluates every predicate in this `FilterSpec` against a single document.
     pub fn matches_doc(&self, doc: &DocInput) -> bool {
+        self.matches_built_in(doc)
+            && (self.own.is_empty() || {
+                let extra = parse_extra(&doc.extra);
+                self.own.iter().all(|own| own.passes(&extra))
+            })
+    }
+
+    /// The same without the conditions on own fields.
+    pub(crate) fn matches_built_in(&self, doc: &DocInput) -> bool {
         if let Some(t) = self.tenant_id {
             if doc.tenant_id != t {
                 return false;

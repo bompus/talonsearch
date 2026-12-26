@@ -1,0 +1,569 @@
+//! Reads the values of own fields from JSON.
+
+use super::{FieldKind, OwnFields, MAX_TEXT_VALUE_BYTES, MAX_VALUES_PER_FIELD, SORTED_BY};
+use crate::mapping::{kind_of, MAX_JS_INTEGER};
+use crate::segment::pack_status_key;
+use serde::de::{DeserializeSeed, IgnoredAny, MapAccess, Visitor};
+use serde_json::Value;
+use std::borrow::Cow;
+use std::fmt;
+
+/// Numbers from here on are taken for milliseconds since 1970, and smaller ones for seconds. As
+/// seconds it is the year 5138, as milliseconds March 1973.
+const MILLISECONDS_FROM: f64 = 1e11;
+/// The first and the last number that can be a date: with the limit above, seconds and milliseconds
+/// reach from March 1973 to 5138. A year, a day as 20260101, a time in microseconds, and 0 or -1 for no
+/// date are all outside.
+const FIRST_DATE: f64 = 1e8;
+const LAST_DATE: f64 = 1e14;
+
+const DAY: i64 = 86_400_000;
+
+/// The values of one field of a document, each once and in order. Without any, it has none.
+#[derive(Debug, PartialEq)]
+pub(crate) enum Values<'a> {
+    Texts(Vec<Cow<'a, str>>),
+    Numbers(Vec<f64>),
+}
+
+/// The number that a value stands for, and with a date without a time the last moment of it. `None` for
+/// a value that is empty, an error for one that is something else.
+type Moment = Result<Option<(f64, f64)>, String>;
+
+/// What JavaScript may have rounded, as in `DocMapper::parse_id`.
+fn is_rounded(value: &Value, js: bool) -> bool {
+    js && value.as_f64().is_some_and(|n| n.abs() > MAX_JS_INTEGER as f64)
+}
+
+fn rounded(value: &Value) -> String {
+    format!(
+        "is {value}, which is beyond {MAX_JS_INTEGER}, so JavaScript may have rounded it; send it as text to a field of the kind \"text\""
+    )
+}
+
+/// A number, or a text of one, as database drivers send decimals.
+fn number(value: &Value) -> Moment {
+    let wrong = || format!("must be a number, got {value}");
+    let written = match value {
+        Value::Number(n) => n.to_string(),
+        Value::String(s) => s.trim().to_owned(),
+        _ => return Err(wrong()),
+    };
+    if written.is_empty() {
+        return Ok(None);
+    }
+    let is_number =
+        written.bytes().all(|b| matches!(b, b'0'..=b'9' | b'.' | b'-' | b'+' | b'e' | b'E'));
+    let read = written.parse::<f64>().ok().filter(|n| is_number && n.is_finite());
+    let read = read.ok_or_else(wrong)?;
+    // A whole number is refused when others next to it would become the same one.
+    let whole = written.parse::<i128>();
+    if whole.is_ok_and(|whole| read as i128 != whole) || (whole_digits(&written) > 38) {
+        return Err(format!(
+            "is {written}, which has more digits than a number keeps exactly; use a field of the kind \"text\""
+        ));
+    }
+    // -0 is 0.
+    let read = read + 0.0;
+    Ok(Some((read, read)))
+}
+
+/// The digits of a whole number that was written out.
+fn whole_digits(written: &str) -> usize {
+    let digits = written.trim_start_matches(['-', '+']);
+    if digits.bytes().all(|b| b.is_ascii_digit()) {
+        digits.len()
+    } else {
+        0
+    }
+}
+
+fn boolean(value: &Value) -> Moment {
+    let is_true = match value {
+        Value::Bool(b) => *b,
+        // Databases without a kind of their own for it send 0 and 1, or a letter.
+        Value::Number(n) if n.as_f64() == Some(1.0) => true,
+        Value::Number(n) if n.as_f64() == Some(0.0) => false,
+        Value::String(s) => match s.trim() {
+            "" => return Ok(None),
+            "true" | "t" | "1" => true,
+            "false" | "f" | "0" => false,
+            _ => return Err(format!("must be true or false, got {value}")),
+        },
+        _ => return Err(format!("must be true or false, got {value}")),
+    };
+    let number = f64::from(u8::from(is_true));
+    Ok(Some((number, number)))
+}
+
+/// Days from 1970 to a date, by the rules that calendars have now.
+const fn days(year: i64, month: i64, day: i64) -> i64 {
+    // Years that begin in March, so that a leap day is the last.
+    let year = if month <= 2 { year - 1 } else { year };
+    let of_year = (153 * ((month + 9) % 12) + 2) / 5 + day - 1;
+    365 * year + year.div_euclid(4) - year.div_euclid(100) + year.div_euclid(400) + of_year
+        - 719_468
+}
+
+/// The first and the last millisecond of a year, a month, a day or a moment: `2026`, `2026-03`,
+/// `2026-03-01`, `2026-03-01T09:30`, `2026-03-01 09:30:00.123+02:00`. UTC when it names no zone.
+fn iso(text: &str) -> Option<(i64, i64)> {
+    struct Rest<'a>(&'a [u8]);
+    impl Rest<'_> {
+        fn digits(&mut self, count: usize) -> Option<i64> {
+            let (digits, rest) = self.0.split_at_checked(count)?;
+            self.0 = rest;
+            let all = digits.iter().all(u8::is_ascii_digit);
+            all.then(|| digits.iter().fold(0, |n, d| n * 10 + i64::from(d - b'0')))
+        }
+
+        fn skip(&mut self, wanted: &[u8]) -> bool {
+            let found = self.0.first().is_some_and(|b| wanted.contains(b));
+            self.0 = &self.0[usize::from(found)..];
+            found
+        }
+    }
+
+    let mut rest = Rest(text.as_bytes());
+    let year = rest.digits(4)?;
+    if rest.0.is_empty() {
+        return Some((days(year, 1, 1) * DAY, days(year + 1, 1, 1) * DAY - 1));
+    }
+    let month = rest.skip(b"-").then(|| rest.digits(2))??;
+    if !(1..=12).contains(&month) {
+        return None;
+    }
+    let first = days(year, month, 1);
+    let next_month = days(year + month / 12, month % 12 + 1, 1);
+    if rest.0.is_empty() {
+        return Some((first * DAY, next_month * DAY - 1));
+    }
+    let day = rest.skip(b"-").then(|| rest.digits(2))??;
+    if !(1..=next_month - first).contains(&day) {
+        return None;
+    }
+    let start = (first + day - 1) * DAY;
+    if rest.0.is_empty() {
+        return Some((start, start + DAY - 1));
+    }
+    let hour = rest.skip(b"Tt ").then(|| rest.digits(2))??;
+    let minute = rest.skip(b":").then(|| rest.digits(2))??;
+    let (mut second, mut thousandths) = (0, 0);
+    if rest.skip(b":") {
+        second = rest.digits(2)?;
+        if rest.skip(b".,") {
+            let count = rest.0.iter().take_while(|b| b.is_ascii_digit()).count();
+            let (digits, after) = rest.0.split_at(count);
+            rest.0 = after;
+            // Finer ones are cut off.
+            let digit = |at| digits.get(at).map_or(0, |d: &u8| i64::from(d - b'0'));
+            thousandths = digit(0) * 100 + digit(1) * 10 + digit(2);
+            if count == 0 {
+                return None;
+            }
+        }
+    }
+    // A leap second is the 60th.
+    if hour > 23 || minute > 59 || second > 60 {
+        return None;
+    }
+    let mut at = start + ((hour * 60 + minute) * 60 + second) * 1000 + thousandths;
+    if rest.0.is_empty() || rest.0.eq_ignore_ascii_case(b"z") {
+        return Some((at, at));
+    }
+    rest.skip(b" ");
+    let is_west = rest.0.starts_with(b"-");
+    let hours = rest.skip(b"+-").then(|| rest.digits(2))??;
+    rest.skip(b":");
+    let minutes = if rest.0.is_empty() { 0 } else { rest.digits(2)? };
+    if !rest.0.is_empty() || hours > 23 || minutes > 59 {
+        return None;
+    }
+    let ahead = (hours * 60 + minutes) * 60_000;
+    at += if is_west { ahead } else { -ahead };
+    Some((at, at))
+}
+
+/// A date in seconds since 1970, to the millisecond.
+fn date(value: &Value) -> Moment {
+    let seconds = |ms: i64| ms as f64 / 1000.0;
+    let wrong = |why: &str| Err(format!("must be a date, got {value}; {why}"));
+    let text = match value {
+        Value::String(s) => s.trim(),
+        Value::Number(_) => "",
+        _ => return wrong("send it as \"2026-03-01\" or \"2026-03-01T09:30:00Z\""),
+    };
+    if value.is_string() && text.is_empty() {
+        return Ok(None);
+    }
+    let written = value.as_f64().or_else(|| {
+        let is_number = text.len() != 4 && text.bytes().all(|b| b.is_ascii_digit() || b == b'.');
+        is_number.then(|| text.parse().ok())?
+    });
+    let Some(number) = written else {
+        return match iso(text) {
+            Some((first, last)) => Ok(Some((seconds(first), seconds(last)))),
+            None => wrong("send it as \"2026-03-01\" or \"2026-03-01T09:30:00Z\""),
+        };
+    };
+    if !(FIRST_DATE..LAST_DATE).contains(&number) {
+        return wrong(
+            "a number is a date only as the seconds or milliseconds since 1970 of a day after March 1973; send others as \"1970-01-31\", and null for none",
+        );
+    }
+    let ms = if number < MILLISECONDS_FROM { number * 1000.0 } else { number };
+    let at = seconds(ms.round() as i64);
+    Ok(Some((at, at)))
+}
+
+/// A text value. Numbers and yes or no are taken as they are written.
+fn text(value: &Value) -> Result<Cow<'_, str>, String> {
+    let text = match value {
+        Value::String(s) => Cow::Borrowed(s.as_str()),
+        Value::Number(_) | Value::Bool(_) => Cow::Owned(value.to_string()),
+        _ => return Err(format!("must be text, not {}", kind_of(value))),
+    };
+    if text.len() > MAX_TEXT_VALUE_BYTES {
+        return Err(format!(
+            "has a value of {} bytes; the most is {MAX_TEXT_VALUE_BYTES}",
+            text.len()
+        ));
+    }
+    Ok(text)
+}
+
+/// The first and the last number that a value given to a filter stands for. A date without a time is
+/// all of that day, month or year. `None` when it is empty.
+pub(super) fn span(kind: FieldKind, value: &Value, js: bool) -> Moment {
+    if is_rounded(value, js) {
+        return Err(rounded(value));
+    }
+    match kind {
+        FieldKind::Date => date(value),
+        FieldKind::Boolean => boolean(value),
+        _ => number(value),
+    }
+}
+
+/// A text given to a filter.
+pub(super) fn text_of(value: &Value, js: bool) -> Result<String, String> {
+    if is_rounded(value, js) {
+        return Err(rounded(value));
+    }
+    text(value).map(Cow::into_owned)
+}
+
+/// The values that a document has in a field: one, a list of them, or none. Null and empty text are no
+/// values. The error does not name the field.
+pub(crate) fn read(kind: FieldKind, value: &Value, js: bool) -> Result<Values<'_>, String> {
+    let list = if let Value::Array(list) = value { list } else { std::slice::from_ref(value) };
+    let given = list.iter().filter(|v| !v.is_null());
+    let (values, count) = if kind == FieldKind::Text {
+        let mut texts = Vec::with_capacity(list.len());
+        for value in given {
+            if is_rounded(value, js) {
+                return Err(rounded(value));
+            }
+            let text = text(value)?;
+            if !text.is_empty() {
+                texts.push(text);
+            }
+        }
+        texts.sort_unstable();
+        texts.dedup();
+        let count = texts.len();
+        (Values::Texts(texts), count)
+    } else {
+        let mut numbers = Vec::with_capacity(list.len());
+        for value in given {
+            let Some((first, last)) = span(kind, value, js)? else { continue };
+            if kind == FieldKind::Date && is_no_day(first, last) {
+                return Err(format!("must be a date, got {value}; it needs a day"));
+            }
+            numbers.push(first);
+        }
+        numbers.sort_unstable_by(f64::total_cmp);
+        numbers.dedup();
+        let count = numbers.len();
+        (Values::Numbers(numbers), count)
+    };
+    if count > MAX_VALUES_PER_FIELD {
+        return Err(format!(
+            "has {count} different values in one document; the most is {MAX_VALUES_PER_FIELD}"
+        ));
+    }
+    Ok(values)
+}
+
+/// Whether a date is a whole month or year.
+fn is_no_day(first: f64, last: f64) -> bool {
+    last - first > 86_400.0
+}
+
+/// Checks a value of the field `name` in a document.
+pub(crate) fn check(name: &str, kind: FieldKind, value: &Value, js: bool) -> Result<(), String> {
+    read(kind, value, js).map(drop).map_err(|why| format!("`{name}` {why}"))
+}
+
+/// Calls `each` with the place and the values of every own field that `extra` has, the JSON of
+/// `DocInput::extra`. Passes over what cannot be read, and gives the first reason.
+pub(crate) fn read_extra(
+    fields: &OwnFields,
+    extra: &str,
+    each: impl FnMut(usize, Values<'_>),
+) -> Result<(), String> {
+    struct Extra<'a, F> {
+        fields: &'a OwnFields,
+        each: F,
+    }
+    impl<'de, F: FnMut(usize, Values<'_>)> DeserializeSeed<'de> for Extra<'_, F> {
+        type Value = Result<(), String>;
+
+        fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+            d.deserialize_map(self)
+        }
+    }
+    impl<'de, F: FnMut(usize, Values<'_>)> Visitor<'de> for Extra<'_, F> {
+        type Value = Result<(), String>;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("an object")
+        }
+
+        fn visit_map<A: MapAccess<'de>>(mut self, mut map: A) -> Result<Self::Value, A::Error> {
+            let mut done = Ok(());
+            while let Some(name) = map.next_key::<Name<'de>>()? {
+                let Some((at, kind)) = self.fields.find(&name.0) else {
+                    map.next_value::<IgnoredAny>()?;
+                    continue;
+                };
+                match read(kind, &map.next_value()?, false) {
+                    Ok(values) => (self.each)(at, values),
+                    Err(why) if done.is_ok() => done = Err(format!("`{}` {why}", name.0)),
+                    Err(_) => {}
+                }
+            }
+            Ok(done)
+        }
+    }
+    #[derive(serde::Deserialize)]
+    struct Name<'a>(#[serde(borrow)] Cow<'a, str>);
+
+    if fields.is_empty() || extra.is_empty() {
+        return Ok(());
+    }
+    let mut json = serde_json::Deserializer::from_str(extra);
+    Extra { fields, each }
+        .deserialize(&mut json)
+        .unwrap_or_else(|e| Err(format!("the extra fields of a document cannot be read: {e}")))
+}
+
+/// Where a document goes among those with the same customer, status and year: by its first two own
+/// fields. Texts that are equal are together, numbers and dates begin with the largest.
+pub(crate) type SortKey = [u64; SORTED_BY];
+
+/// The part of a key for a field. `text` and `number` are the first text and the largest number of the
+/// document, if it has one.
+pub(super) fn text_key(text: &str) -> u64 {
+    pack_status_key(text)
+}
+
+/// As `text_key`. What has no value is the last.
+pub(super) fn number_key(number: Option<f64>) -> u64 {
+    number.map_or(u64::MAX, |number| {
+        let bits = number.to_bits();
+        // In the order of the numbers, then the other way round.
+        !(if bits >> 63 == 0 { bits | 1 << 63 } else { !bits })
+    })
+}
+
+/// The key of a document without values.
+pub(super) fn empty_key(kinds: impl Iterator<Item = FieldKind>) -> SortKey {
+    let mut key = SortKey::default();
+    for (part, kind) in key.iter_mut().zip(kinds) {
+        *part = if kind == FieldKind::Text { text_key("") } else { number_key(None) };
+    }
+    key
+}
+
+/// The key of a document with these extra fields.
+pub(crate) fn sort_key_of(fields: &OwnFields, extra: &str) -> SortKey {
+    let mut key = empty_key(fields.iter().map(|(_, kind)| kind));
+    let add = |at: usize, values: Values<'_>| {
+        let Some(part) = key.get_mut(at) else { return };
+        match values {
+            Values::Texts(texts) => *part = text_key(texts.first().map_or("", |t| t)),
+            Values::Numbers(numbers) => *part = number_key(numbers.last().copied()),
+        }
+    };
+    // What cannot be read was refused when the document came in.
+    let _ = read_extra(fields, extra, add);
+    key
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn one(kind: FieldKind, value: Value) -> Result<f64, String> {
+        match read(kind, &value, false)? {
+            Values::Numbers(numbers) if numbers.len() == 1 => Ok(numbers[0]),
+            other => Err(format!("{other:?}")),
+        }
+    }
+
+    #[test]
+    fn dates_are_read_as_text_seconds_and_milliseconds() {
+        let at = 1_772_357_400.0; // 2026-03-01T09:30:00Z
+        for same in [
+            json!("2026-03-01T09:30:00Z"),
+            json!("2026-03-01 09:30"),
+            json!("2026-03-01T09:30:00.000z"),
+            json!("2026-03-01 11:30:00+02"),
+            json!("2026-03-01T04:00:00-05:30"),
+            json!("2026-03-01 04:00:00 -0530"),
+            json!(1_772_357_400),
+            json!("1772357400"),
+            json!(1_772_357_400_000_u64),
+        ] {
+            assert_eq!(one(FieldKind::Date, same.clone()), Ok(at), "{same}");
+        }
+        for (text, seconds) in [
+            ("1970-01-01", 0.0),
+            ("1969-12-31T23:59:59.5Z", -0.5),
+            ("2000-02-29", 951_782_400.0),
+            ("0000-03-01", -62_162_035_200.0),
+            ("9999-12-31", 253_402_214_400.0),
+            ("2026-03-01T09:30:00.123456Z", at + 0.123),
+        ] {
+            assert_eq!(one(FieldKind::Date, json!(text)), Ok(seconds), "{text}");
+        }
+        for wrong in [
+            json!(2026),
+            json!(20_260_301),
+            json!("20260301"),
+            json!(0),
+            json!(-1),
+            json!(1_772_357_400_000_000_u64),
+            json!("2026"),
+            json!("2026-03"),
+            json!("2026-02-29"),
+            json!("2026-13-01"),
+            json!("0000-00-00"),
+            json!("2026-03-01T"),
+            json!("2026-03-01T24:00"),
+            json!("2026-03-01T09:30:00."),
+            json!("2026-03-01T09:30:00+"),
+            json!("2026-03-01T09:30:00+02:00x"),
+            json!("03/01/2026"),
+            json!("yesterday"),
+            json!("é026-03-01"),
+            json!(true),
+            json!({}),
+        ] {
+            assert!(one(FieldKind::Date, wrong.clone()).is_err(), "{wrong}");
+        }
+    }
+
+    /// Against a count of the days one by one.
+    #[test]
+    fn days_follow_the_calendar() {
+        let mut at = days(1, 1, 1);
+        for year in 1..=2400i64 {
+            let is_leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+            let lengths =
+                [31, if is_leap { 29 } else { 28 }, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+            for (month, length) in (1..).zip(lengths) {
+                assert_eq!(days(year, month, 1), at, "{year}-{month}");
+                at += length;
+                assert_eq!(days(year, month, length), at - 1);
+            }
+        }
+        assert_eq!(days(1970, 1, 1), 0);
+    }
+
+    #[test]
+    fn a_date_without_a_time_is_all_of_it_in_a_filter() {
+        let span = |text: &str| span(FieldKind::Date, &json!(text), false).unwrap().unwrap();
+        assert_eq!(span("1970-01-01"), (0.0, 86_399.999));
+        assert_eq!(span("1970-01"), (0.0, 31.0 * 86_400.0 - 0.001));
+        assert_eq!(span("1970"), (0.0, 365.0 * 86_400.0 - 0.001));
+        assert_eq!(span("1970-12").1, span("1970").1);
+        assert_eq!(span("1970-01-01T00:00"), (0.0, 0.0));
+    }
+
+    #[test]
+    fn numbers_are_exact_or_refused() {
+        for (given, number) in [
+            (json!(12.5), 12.5),
+            (json!("12.50"), 12.5),
+            (json!(" -3 "), -3.0),
+            (json!(0.1), 0.1),
+            (json!("1e3"), 1000.0),
+            (json!(9_007_199_254_740_992_u64), 9_007_199_254_740_992.0),
+            (json!("123456789012345678901234567890e10"), 1.234_567_890_123_456_8e39),
+        ] {
+            assert_eq!(one(FieldKind::Number, given.clone()), Ok(number), "{given}");
+        }
+        assert_eq!(one(FieldKind::Number, json!(-0.0)).unwrap().to_bits(), 0);
+        for wrong in [
+            json!(9_007_199_254_740_993_u64),
+            json!("9007199254740993"),
+            json!("1234567890123456789012345678901234567890"),
+            json!("12,5"),
+            json!("inf"),
+            json!("NaN"),
+            json!("1e999"),
+            json!("€5"),
+            json!(true),
+            json!([[1]]),
+        ] {
+            assert!(one(FieldKind::Number, wrong.clone()).is_err(), "{wrong}");
+        }
+        let from_js = |kind, value: Value| read(kind, &value, true).map(drop);
+        assert!(from_js(FieldKind::Number, json!(9_007_199_254_740_991_u64)).is_ok());
+        for kind in [FieldKind::Number, FieldKind::Text] {
+            let refused = from_js(kind, json!(9_007_199_254_740_992_u64)).unwrap_err();
+            assert!(refused.contains("rounded"), "{refused}");
+        }
+        assert!(from_js(FieldKind::Text, json!("9007199254740993")).is_ok());
+    }
+
+    #[test]
+    fn lists_have_each_value_once_and_empty_ones_are_none() {
+        let list = json!(["b", null, "a", "", "b", 7, true]);
+        let texts = ["7", "a", "b", "true"].map(Cow::from).to_vec();
+        assert_eq!(read(FieldKind::Text, &list, false), Ok(Values::Texts(texts)));
+        let list = json!([3, "1", null, "", 3.0]);
+        assert_eq!(read(FieldKind::Number, &list, false), Ok(Values::Numbers(vec![1.0, 3.0])));
+        let list = json!([true, "f", 1, "0"]);
+        assert_eq!(read(FieldKind::Boolean, &list, false), Ok(Values::Numbers(vec![0.0, 1.0])));
+        for none in [json!(null), json!(""), json!([]), json!([null, ""])] {
+            for (_, kind) in FieldKind::ALL {
+                let count = match read(kind, &none, false).unwrap() {
+                    Values::Texts(texts) => texts.len(),
+                    Values::Numbers(numbers) => numbers.len(),
+                };
+                assert_eq!(count, 0, "{none}");
+            }
+        }
+    }
+
+    #[test]
+    fn documents_at_the_limits_pass_and_one_more_is_refused() {
+        let text = |bytes: usize| read(FieldKind::Text, &json!("x".repeat(bytes)), false).is_ok();
+        assert!(text(MAX_TEXT_VALUE_BYTES) && !text(MAX_TEXT_VALUE_BYTES + 1));
+        let list =
+            |n: usize| read(FieldKind::Number, &json!((0..n).collect::<Vec<_>>()), false).is_ok();
+        assert!(list(MAX_VALUES_PER_FIELD) && !list(MAX_VALUES_PER_FIELD + 1));
+        assert!(read(FieldKind::Number, &json!(vec![1; 10_000]), false).is_ok());
+    }
+
+    #[test]
+    fn the_keys_of_numbers_begin_with_the_largest() {
+        let numbers = [1e300, 5.5, 5.0, 0.0, -1.0, -2.5, f64::MIN];
+        let keys: Vec<u64> = numbers.iter().map(|&n| number_key(Some(n))).collect();
+        assert!(keys.is_sorted() && *keys.last().unwrap() < number_key(None));
+    }
+}

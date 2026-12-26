@@ -13,7 +13,7 @@ use crate::analyzer::{
 use crate::dict::{TermMeta, TermStringCache};
 use crate::doc::{DocInput, FilterSpec};
 use crate::fold::in_word;
-use crate::memtable::L0Memtable;
+use crate::memtable::{L0Memtable, TableFilter};
 use crate::schema::{IndexSchema, StemmerMode};
 use crate::segment::{CachedFilter, MmapSegment, SegmentTombstones};
 use bitpacking::{BitPacker, BitPacker4x};
@@ -246,8 +246,9 @@ fn in_memory(
         |stem: &str| starts.iter().any(|s| stem.starts_with(s)) || short.iter().any(|s| s == stem);
     let mut found = Vec::new();
     for part in l0.read().iter() {
+        let filter = TableFilter::new(part, filter);
         for (stem, docs) in part.postings.iter().filter(|(stem, _)| is_asked(stem)) {
-            let allowed = |&d: &u32| part.allows(d, filter);
+            let allowed = |&d: &u32| part.allows(d, &filter);
             let docs = docs.iter().map(|&p| p.local_idx()).filter(allowed);
             let slots = docs.clone().map(|d| part.base + d);
             let places: Vec<Place> = slots.take(PLACES).map(|slot| (index, MEMORY, slot)).collect();

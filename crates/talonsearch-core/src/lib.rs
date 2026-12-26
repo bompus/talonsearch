@@ -20,7 +20,6 @@
 pub mod analyzer;
 mod block_zstd;
 pub mod codec;
-#[cfg(test)]
 mod column;
 pub mod dict;
 pub mod doc;
@@ -34,6 +33,7 @@ mod json;
 mod maintenance;
 pub mod mapping;
 pub mod memtable;
+pub mod own;
 pub mod parser;
 pub mod query;
 pub mod schema;
@@ -98,6 +98,7 @@ pub use crate::ingest::{SyncReport, UpdateReport};
 pub use crate::json::{read_json, read_json_object, UniqueFields};
 pub use crate::maintenance::{set_memory_sweep, JobStats};
 pub use crate::mapping::{closest, DocMapper, DocPatch, DocRef, Mapped};
+pub use crate::own::{FieldKind, OwnFields};
 pub use crate::schema::{FieldMap, IdType, IndexSchema, Sources, StemmerMode, UnknownFields};
 pub use crate::segment::SegmentMeta;
 pub use crate::several::{SeveralIndexes, MAX_INDEXES};
@@ -267,6 +268,7 @@ fn aggregate_meta(segments: &[Arc<MmapSegment>], tombstones: &[SegmentTombstones
             .map_or(segment::DOC_STORE_BLOCK_SIZE as u16, |s| s.meta.docstore_block_size),
         raw_bytes,
         word_rules: 0,
+        own_fields: 0,
     }
 }
 
@@ -531,7 +533,7 @@ impl TalonEngine {
             let eng = Self::open(root_dir)?;
             if !schema.is_plain() && !schema.same_document_shape(&eng.schema) {
                 return Err(invalid_input(format!(
-                    "index '{}' was created with a different `fields`, `stored`, `html`, `id_type` or `unknown_fields`; rebuild it to change them",
+                    "index '{}' was created with a different `fields`, `stored`, `html`, `filters`, `id_type` or `unknown_fields`; rebuild it to change them",
                     root_dir.display()
                 )));
             }

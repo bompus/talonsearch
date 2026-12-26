@@ -1,6 +1,7 @@
 use crate::analyzer::{damerau_levenshtein_bounded, Analyzer};
 use crate::codec::{bm25f_score_from_qtf, from_whole_score, idf, pack_bm25f_tf, whole_score};
 use crate::doc::{DocInput, FacetCounts, FieldMask, FieldWeights, FilterSpec, SortBy};
+use crate::own::{Check, SortKey, Table};
 use crate::query::{ScoreWindow, WINDOW, WINDOW_LAST};
 use crate::schema::IndexSchema;
 use crate::segment::pack_status_key;
@@ -134,6 +135,8 @@ pub struct L0Inner {
     surfaces: Surfaces,
     /// The lengths of title, code and body, each added up over `docs`.
     lengths: [u64; 3],
+    /// The own fields of `docs`.
+    own: Table,
 }
 
 impl L0Inner {
@@ -157,6 +160,32 @@ impl L0Inner {
             }
         }
         was_live
+    }
+
+    fn canonical_key(&self, place: u32) -> CanonicalKey {
+        canonical_key(&self.docs[place as usize].doc, self.own.sort_key(place))
+    }
+}
+
+/// A filter as one table reads it.
+pub(crate) struct TableFilter<'a> {
+    /// `None` when it allows every document.
+    filter: Option<&'a FilterSpec>,
+    own: Vec<Check>,
+}
+
+impl<'a> TableFilter<'a> {
+    pub(crate) fn new(table: &L0Inner, filter: &'a FilterSpec) -> Self {
+        Self { filter: (!filter.is_empty()).then_some(filter), own: table.own.checks(filter) }
+    }
+
+    /// Whether it allows the document at a place in the table it was made for.
+    #[inline]
+    pub(crate) fn allows(&self, table: &L0Inner, place: u32) -> bool {
+        self.filter.is_none_or(|filter| {
+            filter.matches_built_in(&table.docs[place as usize].doc)
+                && (self.own.is_empty() || table.own.passes(place, &self.own))
+        })
     }
 }
 
@@ -298,9 +327,9 @@ impl L0Part<'_> {
         (place != NONE && self.is_live(place)).then_some(place)
     }
 
-    /// Whether a search with `filter` may find the document at a place in this table.
-    pub(crate) fn allows(&self, place: u32, filter: &FilterSpec) -> bool {
-        self.is_live(place) && filter.matches_doc(&self.docs[place as usize].doc)
+    /// Whether a search may find the document at a place in this table. `filter` is made for it.
+    pub(crate) fn allows(&self, place: u32, filter: &TableFilter<'_>) -> bool {
+        self.is_live(place) && filter.allows(self, place)
     }
 
     pub(crate) const fn len(&self) -> usize {
@@ -778,7 +807,8 @@ impl L0Memtable {
             for &(tag, payload) in frames {
                 if tag != WAL_TAG_DELETE {
                     if let Some(doc) = decode_wal_doc(tag, payload) {
-                        group.add(doc);
+                        // It was read when the log took it.
+                        let _ = group.add(doc);
                     }
                 } else if let Ok(id) = payload.try_into() {
                     group.changes.push(Change::Delete(u64::from_le_bytes(id)));
@@ -829,7 +859,8 @@ impl L0Memtable {
             left.changes = fresh.changes;
         }
         let mut new = Vec::with_capacity(groups.len());
-        for Prepared { changes, words } in groups {
+        for Prepared { changes, words, own } in groups {
+            fresh.own.append(&own);
             let mut places = Vec::with_capacity(changes.len());
             for change in changes {
                 let id = match change {
@@ -987,7 +1018,7 @@ impl L0Memtable {
             for doc in docs {
                 left -= 1;
                 push_wal_doc(&mut frames, &doc, if left > 0 { WAL_MORE } else { 0 })?;
-                group.add(doc);
+                group.add(doc)?;
             }
             Ok((frames, group.finish()))
         };
@@ -1023,7 +1054,10 @@ impl L0Memtable {
         let mut wal = self.wal.wal.lock();
         let new_offset = self.wal.append(&mut wal, &frames)?;
         let changes = doc_ids.iter().map(|&id| Change::Delete(id)).collect();
-        self.apply_changes(vec![Prepared { changes, words: Words::default() }], |_| {});
+        self.apply_changes(
+            vec![Prepared { changes, words: Words::default(), own: Table::default() }],
+            |_| {},
+        );
         Ok(new_offset)
     }
 
@@ -1051,7 +1085,7 @@ impl L0Memtable {
 
     /// Where the document in a slot goes among those with equal scores.
     pub(crate) fn canonical_key_at(&self, slot: u32) -> Option<CanonicalKey> {
-        self.at(slot, canonical_key)
+        self.read().at(slot).map(|(part, place)| part.canonical_key(place as u32))
     }
 
     /// The caller's string ID of the document in a slot.
@@ -1063,7 +1097,8 @@ impl L0Memtable {
     pub fn live_ids(&self, filter: &FilterSpec) -> Vec<u64> {
         let mut ids = Vec::new();
         for part in self.read().iter() {
-            let allowed = (0..).zip(&part.docs).filter(|&(place, _)| part.allows(place, filter));
+            let filter = TableFilter::new(part, filter);
+            let allowed = (0..).zip(&part.docs).filter(|&(place, _)| part.allows(place, &filter));
             ids.extend(allowed.map(|(_, d)| d.doc.id));
         }
         ids
@@ -1150,7 +1185,7 @@ impl L0Memtable {
                         score += near * factor;
                     }
                 }
-                page.offer(part.base + place, doc, score, None);
+                page.offer(part, place, score, None);
             };
             if let [(list, idf)] = lists[..] {
                 for &p in list {
@@ -1262,7 +1297,7 @@ impl L0Memtable {
                         if let Some(facets) = &mut facets {
                             facets.add(doc);
                         }
-                        page.offer(part.base + place, doc, from_whole_score(score), None);
+                        page.offer(part, place, from_whole_score(score), None);
                     }
                 }
             }
@@ -1365,7 +1400,7 @@ impl L0Memtable {
                             facets.add(doc);
                         }
                         let boost = if in_title { 2.5 } else { 1.0 };
-                        page.offer(guard.base + target, doc, score * boost, first_body_pos);
+                        page.offer(guard, target, score * boost, first_body_pos);
                     }
                 }
             }
@@ -1399,7 +1434,7 @@ impl L0Memtable {
                     if let Some(facets) = &mut facets {
                         facets.add(&entry.doc);
                     }
-                    page.offer(part.base + place, &entry.doc, 1.0, None);
+                    page.offer(part, place, 1.0, None);
                 }
             }
         }
@@ -1492,11 +1527,12 @@ impl L0Hit {
     }
 }
 
-/// Order of documents with equal scores: tenant, status, latest year, ID.
-pub(crate) type CanonicalKey = (u32, u64, u32, u64);
+/// Order of documents with equal scores: tenant, status, latest year, the first own fields, ID.
+pub(crate) type CanonicalKey = (u32, u64, u32, SortKey, u64);
 
-pub(crate) fn canonical_key(doc: &DocInput) -> CanonicalKey {
-    (doc.tenant_id, pack_status_key(&doc.status), u32::MAX - doc.year, doc.id)
+/// The key of a document. `own` is that of its own fields.
+pub(crate) fn canonical_key(doc: &DocInput, own: SortKey) -> CanonicalKey {
+    (doc.tenant_id, pack_status_key(&doc.status), u32::MAX - doc.year, own, doc.id)
 }
 
 /// The best `limit` hits so far, in the order asked for.
@@ -1531,13 +1567,14 @@ impl Page {
     }
 
     #[inline]
-    fn offer(&mut self, slot: u32, doc: &DocInput, score: f32, body_pos: Option<u32>) {
+    fn offer(&mut self, part: &L0Part<'_>, place: u32, score: f32, body_pos: Option<u32>) {
         if !self.takes(score) {
             return;
         }
         let by_score = self.sort_by == SortBy::Relevance;
-        let key = if by_score { canonical_key(doc) } else { CanonicalKey::default() };
-        let hit = (L0Hit::new(slot, doc, score, body_pos), key);
+        let key = if by_score { part.canonical_key(place) } else { CanonicalKey::default() };
+        let doc = &part.docs[place as usize].doc;
+        let hit = (L0Hit::new(part.base + place, doc, score, body_pos), key);
         if self.last.is_some_and(|last| self.order(&hit, &last) == Order::Greater) {
             return;
         }
@@ -1608,8 +1645,7 @@ struct Wanted<'a> {
     part: &'a L0Part<'a>,
     /// `None` when all are.
     live: Option<Live<'a>>,
-    /// `None` when it allows every document.
-    filter: Option<&'a FilterSpec>,
+    filter: TableFilter<'a>,
     excluded: Vec<bool>,
     field_mask: FieldMask,
     field_weights: Option<FieldWeights>,
@@ -1626,7 +1662,7 @@ impl<'a> Wanted<'a> {
         Self {
             part,
             live: (part.len() != part.docs.len()).then(|| part.live()),
-            filter: (!filter.is_empty()).then_some(filter),
+            filter: TableFilter::new(part, filter),
             excluded: part.excluded(exclude),
             field_mask,
             field_weights: field_weights.map(FieldWeights::sanitized),
@@ -1637,7 +1673,7 @@ impl<'a> Wanted<'a> {
     fn allows(&self, place: u32) -> bool {
         !self.excluded.get(place as usize).is_some_and(|&excluded| excluded)
             && self.live.as_ref().is_none_or(|live| live.has(place))
-            && self.filter.is_none_or(|f| f.matches_doc(&self.part.docs[place as usize].doc))
+            && self.filter.allows(self.part, place)
     }
 
     /// The score of a word in a document, unless the document or the field it is in is not wanted.
@@ -1695,6 +1731,8 @@ enum Change {
 struct Prepared {
     changes: Vec<Change>,
     words: Words,
+    /// The own fields of the documents in `changes`.
+    own: Table,
 }
 
 /// The words of a group of documents. Words and stems are ranges of one string, because most of them are
@@ -1755,6 +1793,7 @@ struct Group<'a> {
     docs: u32,
     changes: Vec<Change>,
     words: Words,
+    own: Table,
 }
 
 impl<'a> Group<'a> {
@@ -1772,6 +1811,7 @@ impl<'a> Group<'a> {
             found: Vec::with_capacity(bytes / 6),
             docs: 0,
             changes: Vec::new(),
+            own: Table::default(),
             words: Words {
                 text: String::with_capacity(bytes),
                 surfaces: Vec::with_capacity(words),
@@ -1782,7 +1822,9 @@ impl<'a> Group<'a> {
         }
     }
 
-    fn add(&mut self, doc: DocInput) {
+    /// Leaves out own fields that cannot be read, and says so.
+    fn add(&mut self, doc: DocInput) -> std::io::Result<()> {
+        let own = self.own.push(&self.schema.filters, &doc.extra);
         let Self { analyzer, word_numbers, stem_numbers, found, .. } = self;
         let Words { text, surfaces, stems, postings, positions } = &mut self.words;
         found.clear();
@@ -1852,11 +1894,12 @@ impl<'a> Group<'a> {
         }
         self.docs += 1;
         self.changes.push(Change::Upsert(Arc::new(doc), field_lens));
+        own
     }
 
     fn finish(mut self) -> Prepared {
         self.words.postings.sort_unstable_by_key(|&(stem, doc, _)| (stem, doc));
-        Prepared { changes: self.changes, words: self.words }
+        Prepared { changes: self.changes, words: self.words, own: self.own }
     }
 }
 
@@ -2380,7 +2423,7 @@ mod tests {
         };
         let schema = IndexSchema::default();
         let mut group = Group::new(&schema, [1.0; 3], 0);
-        group.add(doc);
+        group.add(doc).unwrap();
         let p = group.finish().words;
         let of = |r: &Range<usize>| p.text[r.clone()].to_owned();
         let words: Vec<_> = p

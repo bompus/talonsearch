@@ -1,6 +1,7 @@
 //! A frozen copy of an index, taken while another process may be writing to it.
 
 use crate::memtable::whole_writes;
+use crate::own::file::OwnFile;
 use crate::schema::IndexSchema;
 use crate::segment::SEGMENT_FILES;
 use crate::shm::{ShmReader, ShmWriter};
@@ -162,6 +163,8 @@ pub fn inspect(frozen: &Path) -> io::Result<Contents> {
     drop(log);
     drop(ShmWriter::open_or_create(&frozen.join("state.shm"), generation, length)?);
     let opened = TalonEngine::open_read_only_live(frozen)?;
+    let segments = &opened.snap.load().segments;
+    segments.iter().filter_map(|segment| segment.own()).try_for_each(OwnFile::check)?;
     let (documents, schema) = (opened.sizes().documents, opened.schema().clone());
     Ok(Contents { generation, documents, schema })
 }

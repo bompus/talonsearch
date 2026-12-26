@@ -1,0 +1,359 @@
+//! What a search asks of the caller's own fields.
+
+use super::values::{self, span, text_of, Values};
+use super::{FieldKind, OwnFields};
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+
+/// Which documents a condition lets through, by their values.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum How {
+    /// Those with one of the wanted values.
+    Any,
+    /// Those with all of them.
+    All,
+    /// Those with none of them, also when they have no value.
+    None,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Wanted {
+    Texts(Vec<String>),
+    /// From a number up to and including another one, each as its bits: JSON has no infinity, and
+    /// filters are compared.
+    Numbers(Vec<(u64, u64)>),
+}
+
+/// One condition on a field of the caller's own. [`crate::DocMapper::read_filter`] makes them.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OwnFilter {
+    name: String,
+    /// Its place in the settings.
+    field: usize,
+    kind: FieldKind,
+    how: How,
+    wanted: Wanted,
+}
+
+/// Every value there is.
+const ANY_VALUE: (f64, f64) = (f64::NEG_INFINITY, f64::INFINITY);
+
+impl OwnFilter {
+    /// Whether it lets through all but some documents.
+    pub(crate) const fn is_exclusion(&self) -> bool {
+        matches!(self.how, How::None)
+    }
+
+    pub(crate) const fn field(&self) -> usize {
+        self.field
+    }
+
+    /// About how much memory it takes.
+    pub(crate) fn size(&self) -> usize {
+        let wanted = match &self.wanted {
+            Wanted::Texts(texts) => texts.iter().map(|t| size_of::<String>() + t.len()).sum(),
+            Wanted::Numbers(spans) => size_of_val(spans.as_slice()),
+        };
+        size_of::<Self>() + self.name.len() + wanted
+    }
+
+    /// Whether a document with these extra fields passes. Reads them again for every call, so
+    /// this is only for documents that are not in a table yet.
+    pub(crate) fn passes(&self, extra: &Map<String, Value>) -> bool {
+        let values = values::read(self.kind, extra.get(&self.name).unwrap_or(&Value::Null), false);
+        match values {
+            Ok(Values::Texts(texts)) => {
+                let places: Vec<f64> = (0..texts.len()).map(|at| at as f64).collect();
+                let find = |text: &str| texts.binary_search_by(|t| (**t).cmp(text)).ok();
+                Check::new(self, find).passes(&places)
+            }
+            Ok(Values::Numbers(numbers)) => Check::new(self, |_| None).passes(&numbers),
+            Err(_) => false,
+        }
+    }
+}
+
+/// A condition on the numbers of one table or segment.
+#[derive(Debug)]
+pub(crate) struct Check {
+    pub(super) field: usize,
+    how: How,
+    /// In order and apart, but for `All`.
+    pub(super) spans: Vec<(f64, f64)>,
+}
+
+/// A text that no document has. No number is in this.
+const NOWHERE: (f64, f64) = (f64::NAN, f64::NAN);
+
+impl Check {
+    /// `find` gives the number that stands for a text.
+    pub(super) fn new(filter: &OwnFilter, find: impl Fn(&str) -> Option<usize>) -> Self {
+        let mut spans: Vec<(f64, f64)> = match &filter.wanted {
+            Wanted::Texts(texts) => {
+                let place = |text: &String| find(text).map_or(NOWHERE, |at| (at as f64, at as f64));
+                texts.iter().map(place).collect()
+            }
+            Wanted::Numbers(spans) => {
+                spans.iter().map(|&(a, b)| (f64::from_bits(a), f64::from_bits(b))).collect()
+            }
+        };
+        if filter.how != How::All {
+            spans.retain(|(from, to)| from <= to);
+            spans.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+            spans.dedup_by(|next, kept| {
+                let touch = next.0 <= kept.1;
+                if touch {
+                    kept.1 = kept.1.max(next.1);
+                }
+                touch
+            });
+        }
+        Self { field: filter.field, how: filter.how, spans }
+    }
+
+    /// Whether it lets through those that `has_any` is wrong for.
+    pub(super) const fn is_exclusion(&self) -> bool {
+        matches!(self.how, How::None)
+    }
+
+    pub(super) const fn wants_all(&self) -> bool {
+        matches!(self.how, How::All)
+    }
+
+    /// Whether the number is one that is wanted. Not for `All`.
+    #[inline]
+    pub(super) fn wants(&self, number: f64) -> bool {
+        if let [(from, to)] = self.spans[..] {
+            return from <= number && number <= to;
+        }
+        let after = self.spans.partition_point(|&(from, _)| from <= number);
+        after > 0 && number <= self.spans[after - 1].1
+    }
+
+    /// Whether a document with these values passes.
+    #[inline]
+    pub(crate) fn passes(&self, values: &[f64]) -> bool {
+        match self.how {
+            How::Any => values.iter().any(|&value| self.wants(value)),
+            How::None => !values.iter().any(|&value| self.wants(value)),
+            How::All => {
+                self.spans.iter().all(|&(from, to)| values.iter().any(|&v| from <= v && v <= to))
+            }
+        }
+    }
+}
+
+/// Reads what a filter wants of the field `name`: a value, a list of which one is enough, or an
+/// object with `all`, `not`, `min`, `max` and `exists`, of which all must hold.
+pub(crate) fn read_filter(
+    fields: &OwnFields,
+    name: &str,
+    given: &Value,
+    js: bool,
+) -> Option<Result<Vec<OwnFilter>, String>> {
+    let (field, kind) = fields.find(name)?;
+    let read = Reading { name, field, kind, js };
+    Some(read.conditions(given).map_err(|why| format!("filter `{name}` {why}")))
+}
+
+struct Reading<'a> {
+    name: &'a str,
+    field: usize,
+    kind: FieldKind,
+    js: bool,
+}
+
+impl Reading<'_> {
+    fn conditions(&self, given: &Value) -> Result<Vec<OwnFilter>, String> {
+        let Value::Object(given) = given else {
+            return Ok(vec![self.condition(How::Any, given)?]);
+        };
+        if given.is_empty() {
+            return Err(self.takes());
+        }
+        let mut found = Vec::new();
+        for (key, value) in given {
+            match key.as_str() {
+                "all" => {
+                    let all = self.condition(How::All, value)?;
+                    if matches!(value, Value::Array(list) if list.is_empty()) {
+                        return Err("needs at least one value in `all`".to_owned());
+                    }
+                    found.push(all);
+                }
+                "not" => found.push(self.condition(How::None, value)?),
+                "exists" => {
+                    let Value::Bool(exists) = value else {
+                        return Err(format!("takes true or false for `exists`, not {value}"));
+                    };
+                    let how = if *exists { How::Any } else { How::None };
+                    found.push(self.with(how, numbers([ANY_VALUE])));
+                }
+                "min" | "max" if self.kind.has_ranges() => {}
+                _ => return Err(self.takes()),
+            }
+        }
+        if let (None, None) = (given.get("min"), given.get("max")) {
+            return Ok(found);
+        }
+        let end = |key: &str| given.get(key).map(|value| self.span(value)).transpose();
+        let from = end("min")?.map_or(ANY_VALUE.0, |span| span.0);
+        let to = end("max")?.map_or(ANY_VALUE.1, |span| span.1);
+        found.push(self.with(How::Any, numbers([(from, to)])));
+        Ok(found)
+    }
+
+    fn takes(&self) -> String {
+        let range = if self.kind.has_ranges() { ", {\"min\": .., \"max\": ..}" } else { "" };
+        format!(
+            "takes a value, an array of values{range}, {{\"all\": [..]}}, {{\"not\": [..]}} or {{\"exists\": true}}"
+        )
+    }
+
+    fn with(&self, how: How, wanted: Wanted) -> OwnFilter {
+        OwnFilter { name: self.name.to_owned(), field: self.field, kind: self.kind, how, wanted }
+    }
+
+    fn condition(&self, how: How, value: &Value) -> Result<OwnFilter, String> {
+        let list = if let Value::Array(list) = value { list } else { std::slice::from_ref(value) };
+        let wanted = if self.kind == FieldKind::Text {
+            let mut texts = list.iter().map(|v| self.text(v)).collect::<Result<Vec<_>, _>>()?;
+            texts.sort_unstable();
+            texts.dedup();
+            Wanted::Texts(texts)
+        } else {
+            let spans = list.iter().map(|v| self.span(v)).collect::<Result<Vec<_>, _>>()?;
+            numbers(spans)
+        };
+        Ok(self.with(how, wanted))
+    }
+
+    fn text(&self, value: &Value) -> Result<String, String> {
+        if value.is_null() || value == "" {
+            return Err(empty(value));
+        }
+        text_of(value, self.js)
+    }
+
+    fn span(&self, value: &Value) -> Result<(f64, f64), String> {
+        if value.is_null() {
+            return Err(empty(value));
+        }
+        span(self.kind, value, self.js)?.ok_or_else(|| empty(value))
+    }
+}
+
+/// Reading it as "no filter" would find too much when a caller's variable is empty.
+fn empty(value: &Value) -> String {
+    let what = if value.is_null() { "null" } else { "an empty text" };
+    format!("cannot be {what}; {{\"exists\": false}} finds the documents without a value")
+}
+
+fn numbers(spans: impl IntoIterator<Item = (f64, f64)>) -> Wanted {
+    let bits = |(from, to): (f64, f64)| (from.to_bits(), to.to_bits());
+    let mut spans: Vec<_> = spans.into_iter().map(bits).collect();
+    spans.sort_unstable();
+    spans.dedup();
+    Wanted::Numbers(spans)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn fields() -> OwnFields {
+        [
+            ("tags", FieldKind::Text),
+            ("price", FieldKind::Number),
+            ("made", FieldKind::Date),
+            ("sold", FieldKind::Boolean),
+        ]
+        .into()
+    }
+
+    fn read(name: &str, given: &Value) -> Result<Vec<OwnFilter>, String> {
+        read_filter(&fields(), name, given, false).unwrap()
+    }
+
+    #[test]
+    fn a_document_passes_when_every_condition_holds() {
+        let doc = json!({"tags": ["new", "sale"], "price": 12.5, "made": "2026-03-01T09:30:00Z", "sold": false});
+        let none = json!({"title": "x"});
+        for (name, given, passes, none_passes) in [
+            ("tags", json!("sale"), true, false),
+            ("tags", json!(["old", "sale"]), true, false),
+            ("tags", json!([]), false, false),
+            ("tags", json!({"all": ["sale", "new"]}), true, false),
+            ("tags", json!({"all": ["sale", "old"]}), false, false),
+            ("tags", json!({"not": "old"}), true, true),
+            ("tags", json!({"not": ["old", "new"]}), false, true),
+            ("tags", json!({"not": []}), true, true),
+            ("tags", json!({"all": ["sale"], "not": ["new"]}), false, false),
+            ("tags", json!({"exists": true}), true, false),
+            ("tags", json!({"exists": false}), false, true),
+            ("price", json!(12.5), true, false),
+            ("price", json!("12.50"), true, false),
+            ("price", json!({"min": 12.5}), true, false),
+            ("price", json!({"min": 12.6}), false, false),
+            ("price", json!({"min": 10, "max": 12}), false, false),
+            ("price", json!({"min": 20, "max": 10}), false, false),
+            ("price", json!({"min": 10, "max": 20, "not": 12.5}), false, false),
+            ("made", json!("2026-03-01"), true, false),
+            ("made", json!({"max": "2026-02"}), false, false),
+            ("made", json!({"max": "2026-03"}), true, false),
+            ("made", json!(["2025", "2026"]), true, false),
+            ("sold", json!(false), true, false),
+            ("sold", json!([true]), false, false),
+        ] {
+            let found = read(name, &given).unwrap();
+            let check = |doc: &Value| found.iter().all(|f| f.passes(doc.as_object().unwrap()));
+            assert_eq!((check(&doc), check(&none)), (passes, none_passes), "{name}: {given}");
+            let again: Vec<OwnFilter> =
+                serde_json::from_value(serde_json::to_value(&found).unwrap()).unwrap();
+            assert_eq!(again, found, "{given} as JSON");
+        }
+    }
+
+    #[test]
+    fn errors_name_the_field_and_what_it_takes() {
+        for (name, given, wanted) in [
+            (
+                "tags",
+                json!({"min": 1}),
+                "filter `tags` takes a value, an array of values, {\"all\"",
+            ),
+            (
+                "price",
+                json!({"from": 1}),
+                "filter `price` takes a value, an array of values, {\"min\"",
+            ),
+            ("tags", json!({}), "filter `tags` takes a value"),
+            ("tags", json!({"all": []}), "filter `tags` needs at least one value in `all`"),
+            ("tags", json!(null), "filter `tags` cannot be null; {\"exists\": false}"),
+            ("tags", json!([""]), "filter `tags` cannot be an empty text"),
+            ("tags", json!({"exists": 1}), "filter `tags` takes true or false for `exists`, not 1"),
+            ("price", json!("cheap"), "filter `price` must be a number, got \"cheap\""),
+            ("price", json!({"min": null}), "filter `price` cannot be null"),
+            ("price", json!(""), "filter `price` cannot be an empty text"),
+            ("made", json!("soon"), "filter `made` must be a date, got \"soon\""),
+            ("made", json!(2026), "filter `made` must be a date, got 2026; a number is"),
+            ("sold", json!("maybe"), "filter `sold` must be true or false"),
+        ] {
+            let error = read(name, &given).unwrap_err();
+            assert!(error.starts_with(wanted), "{given}: {error}");
+        }
+        assert!(read_filter(&fields(), "colour", &json!(1), false).is_none());
+    }
+
+    #[test]
+    fn equal_filters_are_written_alike() {
+        let same = |a: Value, b: Value| assert_eq!(read("tags", &a), read("tags", &b));
+        same(json!(["b", "a", "b"]), json!(["a", "b"]));
+        same(json!("a"), json!(["a"]));
+        assert_eq!(read("price", &json!([2, 1.0])), read("price", &json!([1, 2.0, 2])));
+    }
+}

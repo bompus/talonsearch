@@ -43,6 +43,7 @@ use crate::doc::{
     ScoreExplain, SearchHit, SearchRequest, SearchResponse, SortBy, TermExplain, MAX_SEARCH_LIMIT,
 };
 use crate::memtable::{bm25f_weighted_score, CanonicalKey, L0Exclude, L0Hit, L0Memtable};
+use crate::own::SortKey;
 use crate::schema::IndexSchema;
 use crate::segment::{CachedFilter, MmapSegment, SegmentTombstones};
 use crate::snippet::SnippetOpts;
@@ -389,7 +390,7 @@ impl<'a> Part<'a> {
         } else {
             self.segments[h.seg_idx].canonical_key(h.internal_doc)
         };
-        key.unwrap_or((u32::MAX, u64::MAX, u32::MAX, h.ext_id))
+        key.unwrap_or((u32::MAX, u64::MAX, u32::MAX, SortKey::default(), h.ext_id))
     }
 }
 
