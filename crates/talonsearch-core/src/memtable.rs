@@ -1875,6 +1875,7 @@ fn year_and_id(year: u32, id: u64) -> u128 {
     u128::from(year) << 64 | u128::from(id)
 }
 
+#[inline]
 fn page_key(doc: &DocInput) -> PageKey {
     (doc.tenant_id, pack_status_key(&doc.status), u32::MAX - doc.year, doc.id)
 }
@@ -1890,6 +1891,13 @@ fn own_order(parts: &L0Parts<'_>, a: (u32, &PageKey), b: (u32, &PageKey)) -> Ord
         .cmp(&(b_key.0, b_key.1, b_key.2))
         .then_with(|| own(a).cmp(&own(b)))
         .then_with(|| a_key.3.cmp(&b_key.3))
+}
+
+/// `Page::is_after` among equal scores, with own fields.
+#[cold]
+#[inline(never)]
+fn comes_after(parts: &L0Parts<'_>, slot: u32, doc: &DocInput, last: &(L0Hit, PageKey)) -> bool {
+    own_order(parts, (slot, &page_key(doc)), (last.0.slot, &last.1)) == Order::Greater
 }
 
 /// The best `limit` hits so far, in the order asked for.
@@ -1933,19 +1941,27 @@ impl<'a> Page<'a> {
     /// and reading it back at once takes longer than all the rest of a search of all documents.
     #[inline]
     fn is_after(&self, last: &(L0Hit, PageKey), slot: u32, doc: &DocInput, score: f32) -> bool {
-        let (last, last_key) = last;
+        let (hit, last_key) = last;
         match self.sort_by {
-            SortBy::Relevance => {
-                let order = last.score.total_cmp(&score).then_with(|| match self.own {
-                    None => page_key(doc).cmp(last_key),
-                    Some(parts) => own_order(parts, (slot, &page_key(doc)), (last.slot, last_key)),
-                });
-                order == Order::Greater
-            }
-            SortBy::YearDesc => year_and_id(!doc.year, doc.id) > year_and_id(!last.year, last.id),
-            SortBy::YearAsc => year_and_id(doc.year, doc.id) > year_and_id(last.year, last.id),
-            SortBy::IdAsc => doc.id > last.id,
-            SortBy::IdDesc => doc.id < last.id,
+            // `takes` left out the lower scores. Many documents of a search tie.
+            SortBy::Relevance if score > hit.score => false,
+            SortBy::Relevance => match self.own {
+                None => {
+                    // One part after another, as the first ones mostly differ.
+                    let &(customer, status, year, id) = last_key;
+                    let by_customer = doc.tenant_id.cmp(&customer);
+                    let order = by_customer
+                        .then_with(|| pack_status_key(&doc.status).cmp(&status))
+                        .then_with(|| (u32::MAX - doc.year).cmp(&year))
+                        .then_with(|| doc.id.cmp(&id));
+                    order == Order::Greater
+                }
+                Some(parts) => comes_after(parts, slot, doc, last),
+            },
+            SortBy::YearDesc => year_and_id(!doc.year, doc.id) > year_and_id(!hit.year, hit.id),
+            SortBy::YearAsc => year_and_id(doc.year, doc.id) > year_and_id(hit.year, hit.id),
+            SortBy::IdAsc => doc.id > hit.id,
+            SortBy::IdDesc => doc.id < hit.id,
         }
     }
 
