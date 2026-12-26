@@ -550,3 +550,13 @@ fn long_marks_do_not_make_an_answer_huge() {
         assert_eq!(snippet.matches("mug").count() * 14, snippet.matches('+').count());
     });
 }
+
+#[test]
+fn matches_that_overlap_have_one_mark() {
+    let docs = [doc(1, "東京都", "", "大東京都庁と京都")];
+    in_memory_and_saved("overlap", &docs, |engine| {
+        let found = shown(engine, typed("*東京* *京都*"), SearchRequest::default());
+        let snippet = "大<mark>東京都</mark>庁と<mark>京都</mark>";
+        assert_eq!(found, [("<mark>東京都</mark>".into(), Some(snippet.into()))]);
+    });
+}

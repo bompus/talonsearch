@@ -36,7 +36,7 @@ impl<'a> SnippetOpts<'a> {
 }
 
 /// Where something to mark starts and ends in a text, and which of the things searched for it is.
-/// Lists of them are in the order of the text. Where two overlap, the first one is marked.
+/// Lists of them are in the order of the text. Where some overlap, they get one mark.
 pub(crate) type Found = (usize, usize, usize);
 
 /// All of `text` with its marks.
@@ -68,27 +68,29 @@ pub(crate) fn opening(text: &str, opts: SnippetOpts<'_>) -> Option<String> {
 }
 
 fn render(text: &str, from: usize, to: usize, found: &[Found], opts: SnippetOpts<'_>) -> String {
-    let first = found.partition_point(|&(start, ..)| start < from);
-    // A match that starts before the piece can end in it.
-    let first = first.saturating_sub(1);
-    let last = found.partition_point(|&(start, ..)| start < to).max(first);
-    let found = &found[first..last];
+    // What is marked of the piece. Matches that overlap have one mark together.
+    let mut marked: Vec<(usize, usize)> = Vec::new();
     let mark = opts.pre.len() + opts.post.len();
-    let mut left = MAX_MARK_BYTES / mark.max(1);
-    let mut out = String::with_capacity(to - from + found.len().min(left) * mark + 6);
+    let most = MAX_MARK_BYTES / mark.max(1);
+    for &(start, end, _) in found.iter().take_while(|&&(start, ..)| start < to) {
+        let (start, end) = (start.max(from), past_marks(text, end).min(to));
+        if start >= end {
+            continue;
+        }
+        if let Some(last) = marked.last_mut().filter(|last| start < last.1) {
+            last.1 = last.1.max(end);
+        } else if marked.len() < most {
+            marked.push((start, end));
+        } else {
+            break;
+        }
+    }
+    let mut out = String::with_capacity(to - from + marked.len() * mark + 6);
     if !text[..from].trim_start().is_empty() {
         out.push_str("...");
     }
     let mut at = from;
-    for &(start, end, _) in found {
-        let (start, end) = (start.max(from), past_marks(text, end).min(to));
-        if start < at || start >= end {
-            continue;
-        }
-        if left == 0 {
-            break;
-        }
-        left -= 1;
+    for (start, end) in marked {
         out.push_str(&text[at..start]);
         out.push_str(opts.pre);
         out.push_str(&text[start..end]);
