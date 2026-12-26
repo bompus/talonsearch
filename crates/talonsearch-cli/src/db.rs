@@ -717,8 +717,16 @@ fn follow(
             let db = Database::Mysql(cfg.clone());
             let resume = ckpt.exists();
             // Read the position before the rows, so changes made meanwhile are replayed.
-            let start = if resume { None } else { Some(mysql::current_position(&cfg)?) };
-            for l in live.iter().filter(|l| !resume || needs_fill(data_dir, group, l, None)) {
+            let start = if resume { None } else { Some(mysql::visible_position(&cfg)?) };
+            let is_to_fill = |l: &&LiveIndex| !resume || needs_fill(data_dir, group, l, None);
+            let to_fill: Vec<_> = live.iter().filter(is_to_fill).collect();
+            if resume && !to_fill.is_empty() {
+                // Changes before the saved position are not sent again.
+                if let Some(saved) = talonsearch_mysql_cdc::read_checkpoint(&ckpt)? {
+                    mysql::wait_until_visible(&cfg, &saved)?;
+                }
+            }
+            for l in to_fill {
                 fill(&db, group, l, data_dir, None)?;
             }
             write_atomic_file(&server_file, server.as_bytes())?;

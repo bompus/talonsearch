@@ -524,7 +524,7 @@ fn read_again(why: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, format!("{READ_AGAIN} {why} ({AFTER_DRIFT})"))
 }
 
-fn read_checkpoint(path: &Path) -> io::Result<Option<BinlogCheckpoint>> {
+pub fn read_checkpoint(path: &Path) -> io::Result<Option<BinlogCheckpoint>> {
     let raw = match fs::read(path) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         raw => raw?,

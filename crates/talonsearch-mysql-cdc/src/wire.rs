@@ -7,6 +7,7 @@ use crate::binlog::MYSQL_TYPE_BIT;
 use crate::{mysql_kind, BinlogCheckpoint, MysqlCdcProcessor, TableMapping};
 use ring::digest;
 use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
 use std::io::{self, Read, Write};
 use std::path::PathBuf;
 use std::time::Duration;
@@ -566,6 +567,81 @@ impl MysqlConn {
         self.write_packet(0, &p)
     }
 
+    /// See the function of this name.
+    fn visible_position(&mut self) -> io::Result<BinlogCheckpoint> {
+        // MariaDB knows the position of a snapshot.
+        self.exec_cmd("SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ")?;
+        self.exec_cmd("START TRANSACTION WITH CONSISTENT SNAPSHOT")?;
+        let of_snapshot = self.status("binlog_snapshot_%")?;
+        self.exec_cmd("COMMIT")?;
+        let value = |name: &str| of_snapshot.get(name).filter(|v| !v.is_empty());
+        if let (Some(file), Some(pos)) =
+            (value("binlog_snapshot_file"), value("binlog_snapshot_position"))
+        {
+            if let Ok(pos) = pos.parse() {
+                return Ok(BinlogCheckpoint { file: file.clone(), pos, gtid: None });
+            }
+        }
+        let end = self.show_master_status()?;
+        self.wait_for_commits()?;
+        Ok(end)
+    }
+
+    /// Waits until MySQL shows every commit that is in the binlog now.
+    fn wait_for_commits(&mut self) -> io::Result<()> {
+        let mut waited = Waited::default();
+        let (_, rows) = self.query_text("SELECT @@global.gtid_mode")?;
+        if rows.first().and_then(|r| r.first()?.as_deref()) == Some("ON") {
+            // A transaction has its GTID from before it is written until others see it.
+            let began = self.owned_gtids()?;
+            while !began.is_disjoint(&self.owned_gtids()?) {
+                waited.a_moment();
+            }
+            return Ok(());
+        }
+        // Without GTIDs, MySQL only counts the commits that wait for a standby, which end in order.
+        let mut count = || -> io::Result<(u64, u64)> {
+            let status = self.status("rpl_semi_sync_%")?;
+            let sum = |ends: &[&str]| {
+                let of = |(name, _): &(&String, &String)| ends.iter().any(|e| name.ends_with(e));
+                status.iter().filter(of).filter_map(|(_, v)| v.parse::<u64>().ok()).sum()
+            };
+            Ok((sum(&["_wait_sessions"]), sum(&["_yes_tx", "_no_tx"])))
+        };
+        let (waiting, ended) = count()?;
+        loop {
+            let (now, ended_now) = count()?;
+            if now == 0 || ended_now >= ended + waiting {
+                break;
+            }
+            waited.a_moment();
+        }
+        // The rest of a commit takes no time worth naming, but nothing says when it is done.
+        std::thread::sleep(Duration::from_secs(1));
+        Ok(())
+    }
+
+    /// Each as `uuid:number#thread`, from `uuid:7#45:8#46, uuid:3#47`.
+    fn owned_gtids(&mut self) -> io::Result<HashSet<String>> {
+        let (_, rows) = self.query_text("SELECT @@global.gtid_owned")?;
+        let text = rows.into_iter().next().and_then(|r| r.into_iter().next()?).unwrap_or_default();
+        Ok(text
+            .split(',')
+            .filter_map(|of_one| of_one.trim().split_once(':'))
+            .flat_map(|(uuid, all)| all.split(':').map(move |n| format!("{uuid}:{n}")))
+            .collect())
+    }
+
+    /// Status variables by their name in small letters.
+    fn status(&mut self, pattern: &str) -> io::Result<HashMap<String, String>> {
+        let (_, rows) = self.query_text(&format!("SHOW STATUS LIKE '{pattern}'"))?;
+        let pair = |row: Vec<Option<String>>| {
+            let mut row = row.into_iter();
+            Some((row.next()??.to_ascii_lowercase(), row.next()??))
+        };
+        Ok(rows.into_iter().filter_map(pair).collect())
+    }
+
     fn show_master_status(&mut self) -> io::Result<BinlogCheckpoint> {
         // MySQL 8.4 removed SHOW MASTER STATUS in favor of SHOW BINARY LOG STATUS.
         let res = self
@@ -750,9 +826,40 @@ fn connect_expected(cfg: &MysqlReplConfig) -> io::Result<MysqlConn> {
     Ok(conn)
 }
 
-/// The server's current binlog position.
-pub fn current_position(cfg: &MysqlReplConfig) -> io::Result<BinlogCheckpoint> {
-    connect_expected(cfg)?.show_master_status()
+/// A binlog position before which every later query sees all changes. The end of the binlog is not such a
+/// one: a commit is in it before others see it, for as long as the server waits for a standby.
+pub fn visible_position(cfg: &MysqlReplConfig) -> io::Result<BinlogCheckpoint> {
+    connect_expected(cfg)?.visible_position()
+}
+
+/// Waits until queries see all changes before a position that was followed to.
+pub fn wait_until_visible(cfg: &MysqlReplConfig, to: &BinlogCheckpoint) -> io::Result<()> {
+    let place = |c: &BinlogCheckpoint| (c.file.len(), c.file.clone(), c.pos);
+    let mut conn = connect_expected(cfg)?;
+    let mut waited = Waited::default();
+    // A position past the end is of a binlog that was started again, which following it will tell.
+    while place(&conn.show_master_status()?) >= place(to)
+        && place(&conn.visible_position()?) < place(to)
+    {
+        waited.a_moment();
+    }
+    Ok(())
+}
+
+/// Says after a while why nothing happens.
+#[derive(Default)]
+struct Waited(u32);
+
+impl Waited {
+    fn a_moment(&mut self) {
+        std::thread::sleep(Duration::from_millis(50));
+        self.0 += 1;
+        if self.0 == 100 {
+            eprintln!(
+                "talonsearch: waiting for changes that the database has committed but does not show yet, as while it waits for a standby"
+            );
+        }
+    }
 }
 
 /// Quotes any identifier for use in SQL.
@@ -830,7 +937,7 @@ fn run_consistent_backfill(
     // Capture binlog position BEFORE starting the REPEATABLE READ snapshot so any concurrent
     // commits between capture and snapshot start are replayed idempotently (at-least-once)
     // instead of being silently skipped.
-    let snap_ckpt = processor.copy_from(conn.show_master_status()?)?;
+    let snap_ckpt = processor.copy_from(conn.visible_position()?)?;
     conn.exec_cmd(SQL_UTC)?;
     conn.exec_cmd("SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ")?;
     conn.exec_cmd("START TRANSACTION WITH CONSISTENT SNAPSHOT")?;
