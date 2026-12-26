@@ -524,3 +524,29 @@ fn a_field_of_weight_0_has_no_marks() {
         }
     });
 }
+
+#[test]
+fn long_marks_do_not_make_an_answer_huge() {
+    let title = "mug ".repeat(20_000);
+    let docs = [doc(1, title.trim(), "", &title)];
+    in_memory_and_saved("huge", &docs, |engine| {
+        let marks = |tag: &str| SearchRequest {
+            highlight_pre: Some(tag.into()),
+            highlight_post: Some(tag.into()),
+            snippet_chars: Some(4096),
+            ..SearchRequest::default()
+        };
+        let [(marked, Some(snippet))] = &shown(engine, typed("mug"), marks(&"+".repeat(1024)))[..]
+        else {
+            panic!()
+        };
+        assert!(marked.len() < title.len() + 40_000, "{}", marked.len());
+        assert!(snippet.len() < 4096 + 40_000, "{}", snippet.len());
+        assert_eq!(marked.replace('+', ""), title.trim());
+        // With ordinary marks, everything in the longest snippet has them.
+        let [(_, Some(snippet))] = &shown(engine, typed("mug"), marks("+++++++"))[..] else {
+            panic!()
+        };
+        assert_eq!(snippet.matches("mug").count() * 14, snippet.matches('+').count());
+    });
+}

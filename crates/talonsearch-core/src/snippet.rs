@@ -7,6 +7,9 @@ use std::ops::Range;
 /// The longest and shortest snippet that can be asked for, in characters.
 const MAX_CHARS: usize = 4096;
 const MIN_CHARS: usize = 24;
+/// Bytes of marks in one title or snippet. What is found behind them has none. `<mark>` fits 2,520 times,
+/// more often than there can be words in the longest snippet.
+const MAX_MARK_BYTES: usize = 32 * 1024;
 
 /// What is written around a match, and how long a snippet can be.
 #[derive(Debug, Clone, Copy)]
@@ -70,8 +73,9 @@ fn render(text: &str, from: usize, to: usize, found: &[Found], opts: SnippetOpts
     let first = first.saturating_sub(1);
     let last = found.partition_point(|&(start, ..)| start < to).max(first);
     let found = &found[first..last];
-    let marks = found.len() * (opts.pre.len() + opts.post.len());
-    let mut out = String::with_capacity(to - from + marks + 6);
+    let mark = opts.pre.len() + opts.post.len();
+    let mut left = MAX_MARK_BYTES / mark.max(1);
+    let mut out = String::with_capacity(to - from + found.len().min(left) * mark + 6);
     if !text[..from].trim_start().is_empty() {
         out.push_str("...");
     }
@@ -81,6 +85,10 @@ fn render(text: &str, from: usize, to: usize, found: &[Found], opts: SnippetOpts
         if start < at || start >= end {
             continue;
         }
+        if left == 0 {
+            break;
+        }
+        left -= 1;
         out.push_str(&text[at..start]);
         out.push_str(opts.pre);
         out.push_str(&text[start..end]);
