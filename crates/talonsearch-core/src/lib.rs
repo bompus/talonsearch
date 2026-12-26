@@ -655,6 +655,7 @@ impl TalonEngine {
                 )));
             }
         }
+        copy_dir::remove_logs_of_copies(root_dir, &root_dir.join("l0.wal"))?;
         for name in ["state.shm", "l0.wal"] {
             match fs::remove_file(root_dir.join(name)) {
                 Err(e) if e.kind() != ErrorKind::NotFound => {

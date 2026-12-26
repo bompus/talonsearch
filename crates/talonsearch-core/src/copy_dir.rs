@@ -35,11 +35,28 @@ pub(crate) fn take_over(root: &Path) -> io::Result<()> {
         return Ok(()); // Opening it says why.
     };
     let (own, usual) = (log_path(root, manifest.generation), root.join("l0.wal"));
+    remove_logs_of_copies(root, &own)?;
     if own == usual {
         Ok(())
     } else {
         fs::rename(own, usual)
     }
+}
+
+/// Deletes the logs that are named after a generation, except `keep`. One that a copy had only begun
+/// would be taken for the log of the index as soon as that reaches its generation.
+pub(crate) fn remove_logs_of_copies(root: &Path, keep: &Path) -> io::Result<()> {
+    for f in fs::read_dir(root)? {
+        let f = f?;
+        let name = f.file_name();
+        if name.to_str().is_some_and(|n| n.starts_with("l0_") && is_index_file(n)) {
+            let path = f.path();
+            if path != keep {
+                remove_if_there(&path)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Waits until the files of a segment are on disk. All at once, as the disk then waits once for many.
@@ -1429,6 +1446,63 @@ mod tests {
             // One that was promised nothing has to ask for a state.
             let (len, _) = leader.copy_log(3, long.log, 0, 1 << 20, &mut Vec::new()).unwrap();
             assert_eq!(len, None);
+        }
+    }
+
+    /// Stopped after each step of the first copy, before there is anything to search.
+    #[test]
+    fn a_new_index_has_nothing_of_a_first_copy_that_was_stopped() {
+        let dir = scratch("begun");
+        let (at, to) = (dir.0.join("leader"), dir.0.join("copy"));
+        let leader = TalonEngine::create_empty(&at, IndexSchema::default()).unwrap();
+        leader.ingest_segment_from_docs(&docs(0..20, 1), 1).unwrap();
+        leader.upsert_batch_live(docs(10..30, 2)).unwrap();
+        for stop in 1.. {
+            let _ = fs::remove_dir_all(&to);
+            let mut copy = CopyDir::open(&to).unwrap();
+            if pull(&leader, &mut copy, &mut { stop }).unwrap() {
+                assert!(stop > 5);
+                break;
+            }
+            drop(copy);
+            for _ in 0..2 {
+                let new = TalonEngine::open_or_create(&to, IndexSchema::default()).unwrap();
+                assert_eq!(new.sizes().documents, 0, "stopped at step {stop}");
+            }
+        }
+    }
+
+    /// A copy is stopped at each step of the next state, and then its server takes the writes.
+    #[test]
+    fn a_new_leader_keeps_its_writes_whatever_the_copy_was_doing() {
+        let dir = scratch("promoted");
+        let (at, to) = (dir.0.join("leader"), dir.0.join("copy"));
+        for stop in 1.. {
+            for d in [&at, &to] {
+                let _ = fs::remove_dir_all(d);
+            }
+            let leader = TalonEngine::create_empty(&at, IndexSchema::default()).unwrap();
+            leader.upsert_batch_live(docs(0..30, 1)).unwrap();
+            let mut copy = CopyDir::open(&to).unwrap();
+            pull(&leader, &mut copy, &mut { usize::MAX }).unwrap();
+            leader.flush_l0(1).unwrap();
+            leader.upsert_batch_live(docs(20..40, 2)).unwrap();
+            let done = pull(&leader, &mut copy, &mut { stop }).unwrap();
+            drop(copy);
+            let mut now = TalonEngine::open(&to).unwrap();
+            for round in 3..6 {
+                now.upsert_batch_live(docs(0..20, round)).unwrap();
+                now.flush_l0(1).unwrap();
+                now.upsert_batch_live(docs(10..25, round + 10)).unwrap();
+                let wanted = content(&now);
+                assert_eq!(content(&TalonEngine::open_read_only_live(&to).unwrap()), wanted);
+                drop(now);
+                now = TalonEngine::open(&to).unwrap();
+                assert_eq!(content(&now), wanted, "stopped at step {stop}, round {round}");
+            }
+            if done {
+                break;
+            }
         }
     }
 }
