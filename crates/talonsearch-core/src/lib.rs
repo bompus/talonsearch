@@ -92,6 +92,7 @@ use crate::maintenance::{Built, Maintenance, NextSegments, Tail};
 use crate::memtable::{read_wal, L0Memtable};
 use crate::parser::parse_query;
 use crate::query::execute_search_multi;
+pub use crate::query::HitPages;
 use crate::segment::{
     build_empty_segment, build_segment_from_docs, build_segments_from_jsonl, remove_segment_dir,
     MmapSegment, SegmentTombstones, DICT_SAMPLE_BLOCKS,
@@ -1335,7 +1336,7 @@ impl EngineCore {
         execute_search_multi(&s.segments, &s.tombstones, &s.l0, &self.schema, req, keys)
     }
 
-    /// Search without clamping `limit`/`offset` to HTTP/API DoS caps (used by SQLite cursor scans).
+    /// Search without clamping `limit`/`offset` to HTTP/API DoS caps.
     pub fn search_unclamped(&self, req: &SearchRequest) -> SearchResponse {
         self.maybe_refresh_reader();
         let s = self.snap.load();
@@ -1347,6 +1348,26 @@ impl EngineCore {
             req,
             self.mapper.has_string_ids(),
         )
+    }
+
+    /// Starts to read the hits of a search page by page, `limit` of them or all, without the limits of
+    /// `search` and without the caller's string IDs. The pages after the first come from
+    /// [`next_hits`](Self::next_hits), and all of them from the index as it is now. Until the last page
+    /// or until it is dropped, a [`HitPages`] keeps this state of the index in memory and on disk.
+    ///
+    /// With `only_doc`, there is at most one hit, that document.
+    pub fn first_hits(
+        &self,
+        req: SearchRequest,
+        limit: Option<usize>,
+    ) -> (Vec<SearchHit>, Option<HitPages>) {
+        self.maybe_refresh_reader();
+        HitPages::first(self.snap.load_full(), &self.schema, req, limit)
+    }
+
+    /// The hits after the last page, and how to read those after them, if there are more.
+    pub fn next_hits(&self, pages: HitPages) -> (Vec<SearchHit>, Option<HitPages>) {
+        pages.next(&self.schema)
     }
 
     /// Completes the last word of a search while someone types it: `annual le` to `annual leave`.

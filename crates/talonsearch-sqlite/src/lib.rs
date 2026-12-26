@@ -25,11 +25,9 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::PathBuf;
 use std::ptr;
 use std::sync::atomic::{AtomicPtr, Ordering};
-use talonsearch_core::doc::{
-    DocInput, FilterSpec, ParsedSearchRequest, SearchHit, SearchRequest, SortBy,
-};
+use talonsearch_core::doc::{DocInput, FilterSpec, ParsedSearchRequest, SearchHit, SortBy};
 use talonsearch_core::schema::{IndexSchema, StemmerMode};
-use talonsearch_core::TalonEngine;
+use talonsearch_core::{HitPages, TalonEngine};
 
 static SQLITE_API: AtomicPtr<sqlite3_api_routines> = AtomicPtr::new(ptr::null_mut());
 
@@ -115,7 +113,13 @@ const TAG_YEAR_LT: u8 = b'l';
 const TAG_FILTER_JSON: u8 = b'f';
 const TAG_SORT_BY: u8 = b'o';
 const TAG_LIMIT: u8 = b'k';
+/// The rows to leave out here, and those that SQLite leaves out itself.
 const TAG_OFFSET: u8 = b'p';
+const TAG_OFFSET_OF_SQLITE: u8 = b'P';
+
+/// The parts of a `UNION ALL` share one OFFSET. Before this version, SQLite also gives it to a table that
+/// is only one of them.
+const SQLITE_KEEPS_SHARED_OFFSETS: c_int = 3_046_000;
 
 #[inline]
 unsafe fn api() -> Option<&'static sqlite3_api_routines> {
@@ -354,72 +358,9 @@ struct TalonCursor {
     base: sqlite3_vtab_cursor,
     hits: Vec<SearchHit>,
     pos: usize,
-    req_template: Option<SearchRequest>,
-    next_offset: usize,
-    next_page_size: usize,
-    max_rows: Option<usize>,
-    rowid_filter: Option<u64>,
-    exhausted: bool,
-}
-
-impl TalonCursor {
-    fn reset(&mut self) {
-        self.hits.clear();
-        self.pos = 0;
-        self.req_template = None;
-        self.next_offset = 0;
-        self.next_page_size = 256;
-        self.max_rows = None;
-        self.rowid_filter = None;
-        self.exhausted = true;
-    }
-
-    fn load_next_page(&mut self, engine: &TalonEngine) {
-        self.hits.clear();
-        self.pos = 0;
-
-        while !self.exhausted {
-            let Some(ref mut req) = self.req_template else {
-                self.exhausted = true;
-                return;
-            };
-            let page_limit = match self.max_rows {
-                Some(m) => {
-                    let rem = m.saturating_sub(self.next_offset);
-                    if rem == 0 {
-                        self.exhausted = true;
-                        return;
-                    }
-                    rem.min(self.next_page_size)
-                }
-                None => self.next_page_size,
-            };
-            req.offset = self.next_offset;
-            req.limit = page_limit;
-            let resp = engine.search_unclamped(req);
-            let got = resp.hits.len();
-            self.next_offset = self.next_offset.saturating_add(got);
-            let largest = if req.include_docs && req.only_doc.is_none() { 1_024 } else { 65_536 };
-            self.next_page_size = self.next_page_size.saturating_mul(2).min(largest);
-
-            if got == 0 || got < page_limit || self.max_rows.is_some_and(|m| self.next_offset >= m)
-            {
-                self.exhausted = true;
-            }
-
-            if let Some(target_id) = self.rowid_filter {
-                if let Some(found) = resp.hits.into_iter().find(|h| h.id == target_id) {
-                    self.hits.push(found);
-                    self.exhausted = true;
-                    return;
-                }
-                continue;
-            }
-
-            self.hits = resp.hits;
-            return;
-        }
-    }
+    /// The hits after `hits`, if there are more. Holds the state of the index that the statement reads,
+    /// so it goes as soon as the last row is read or the statement ends.
+    more: Option<HitPages>,
 }
 
 fn unquote_arg(s: &str) -> &str {
@@ -710,9 +651,8 @@ unsafe extern "C" fn x_best_index(
         // Only push LIMIT/OFFSET down when every WHERE constraint is enforced by us,
         // ORDER BY is absent or natively satisfied, and we are not scanning for a single rowid
         // inside a MATCH query.
-        let can_push_limit = all_where_omitted
-            && !(has_rowid && has_query)
-            && (info.nOrderBy == 0 || info.orderByConsumed != 0);
+        let can_push_limit =
+            all_where_omitted && !has_rowid && (info.nOrderBy == 0 || info.orderByConsumed != 0);
         if can_push_limit {
             if let Some(li) = limit_idx {
                 let usage = &mut *info.aConstraintUsage.offset(li as isize);
@@ -725,8 +665,9 @@ unsafe extern "C" fn x_best_index(
                 let usage = &mut *info.aConstraintUsage.offset(oi as isize);
                 argc += 1;
                 usage.argvIndex = argc;
-                usage.omit = 0;
-                tags.push(TAG_OFFSET);
+                let ours = (a.libversion_number)() >= SQLITE_KEEPS_SHARED_OFFSETS;
+                usage.omit = u8::from(ours);
+                tags.push(if ours { TAG_OFFSET } else { TAG_OFFSET_OF_SQLITE });
             }
         }
 
@@ -754,12 +695,7 @@ unsafe extern "C" fn x_open(
             base: sqlite3_vtab_cursor { pVtab: vtab },
             hits: Vec::new(),
             pos: 0,
-            req_template: None,
-            next_offset: 0,
-            next_page_size: 256,
-            max_rows: None,
-            rowid_filter: None,
-            exhausted: true,
+            more: None,
         });
         *pp_cursor = Box::into_raw(cur).cast::<sqlite3_vtab_cursor>();
         SQLITE_OK
@@ -790,7 +726,9 @@ unsafe extern "C" fn x_filter(
         };
         let cur = &mut *cursor.cast::<TalonCursor>();
         let vt = &mut *cur.base.pVtab.cast::<TalonVtab>();
-        cur.reset();
+        cur.hits.clear();
+        cur.pos = 0;
+        cur.more = None;
 
         let tags = if idx_str.is_null() { &[][..] } else { CStr::from_ptr(idx_str).to_bytes() };
 
@@ -806,6 +744,7 @@ unsafe extern "C" fn x_filter(
         };
         let mut pushed_limit: Option<usize> = None;
         let mut pushed_offset: usize = 0;
+        let mut rows_sqlite_skips: usize = 0;
 
         // First pass: parse & intersect JSON `filter` predicates so explicit column predicates
         // always AND-intersect cleanly regardless of SQLite's constraint ordering.
@@ -957,10 +896,12 @@ unsafe extern "C" fn x_filter(
                         v => pushed_limit = usize::try_from(v).ok(),
                     }
                 }
-                TAG_OFFSET => {
-                    let v = (a.value_int64)(val);
-                    if v > 0 {
-                        pushed_offset = v as usize;
+                TAG_OFFSET | TAG_OFFSET_OF_SQLITE => {
+                    let v = usize::try_from((a.value_int64)(val)).unwrap_or(0);
+                    if tag == TAG_OFFSET {
+                        pushed_offset = v;
+                    } else {
+                        rows_sqlite_skips = v;
                     }
                 }
                 _ => {}
@@ -1003,7 +944,6 @@ unsafe extern "C" fn x_filter(
         let need_snippet = (idx_num & IDX_NEED_SNIPPET) != 0;
         // Read with the search, so that a row's columns, score and snippet are of one version.
         let need_docs = (idx_num & IDX_NEED_DOCS) != 0;
-        let max_rows = pushed_limit.map(|l| l.saturating_add(pushed_offset));
         let parsed = ParsedSearchRequest {
             query: if query.trim().is_empty() { "*".to_owned() } else { query },
             filter,
@@ -1023,16 +963,9 @@ unsafe extern "C" fn x_filter(
         };
         // A lookup by row ID passes other hits on the way, and needs none of their documents.
         request.only_doc = rowid_lookup;
-        cur.req_template = Some(request);
-        cur.max_rows = max_rows;
-        cur.rowid_filter = rowid_lookup;
-        cur.next_offset = 0;
-        cur.next_page_size = match max_rows {
-            Some(m) => m.clamp(1, if need_docs { 1_024 } else { 4_096 }),
-            None => 256,
-        };
-        cur.exhausted = false;
-        cur.load_next_page(&vt.engine);
+        request.offset = pushed_offset;
+        let limit = pushed_limit.map(|l| l.saturating_add(rows_sqlite_skips));
+        (cur.hits, cur.more) = vt.engine.first_hits(request, limit);
         SQLITE_OK
     }))
     .unwrap_or(SQLITE_ERROR)
@@ -1042,9 +975,12 @@ unsafe extern "C" fn x_next(cursor: *mut sqlite3_vtab_cursor) -> c_int {
     catch_unwind(AssertUnwindSafe(|| {
         let cur = &mut *cursor.cast::<TalonCursor>();
         cur.pos += 1;
-        if cur.pos >= cur.hits.len() && !cur.exhausted {
-            let vt = &*cur.base.pVtab.cast::<TalonVtab>();
-            cur.load_next_page(&vt.engine);
+        if cur.pos >= cur.hits.len() {
+            if let Some(more) = cur.more.take() {
+                let vt = &*cur.base.pVtab.cast::<TalonVtab>();
+                (cur.hits, cur.more) = vt.engine.next_hits(more);
+                cur.pos = 0;
+            }
         }
         SQLITE_OK
     }))

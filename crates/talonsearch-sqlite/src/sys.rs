@@ -131,7 +131,7 @@ pub struct sqlite3_api_routines {
     pub interruptx: *const c_void,             // 64
     pub last_insert_rowid: *const c_void,      // 65
     pub libversion: *const c_void,             // 66
-    pub libversion_number: *const c_void,      // 67
+    pub libversion_number: unsafe extern "C" fn() -> c_int, // 67
     pub malloc: unsafe extern "C" fn(c_int) -> *mut c_void, // 68
     pub mprintf: *const c_void,                // 69
     pub open: *const c_void,                   // 70

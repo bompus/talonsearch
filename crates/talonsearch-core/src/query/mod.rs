@@ -4,6 +4,7 @@ mod cursor;
 mod expand;
 mod filter;
 mod no_hits;
+mod pages;
 mod phrase;
 pub(crate) mod profile;
 mod scorers;
@@ -12,6 +13,7 @@ mod suggest;
 pub(crate) use complete::complete;
 pub(crate) use filter::add_live_ids;
 pub use filter::build_filter_bitmap;
+pub use pages::HitPages;
 
 use self::cursor::{
     just_below, Cutoff, InternalHit, PostingCursor, ScoredDoc, ScoredMeta, SharedBest,
@@ -404,7 +406,7 @@ fn execute_corrected(
 }
 
 /// Like `execute_search_multi`, without clamping `limit`/`offset` to `MAX_SEARCH_LIMIT`/
-/// `MAX_SEARCH_OFFSET` (for embedded SQLite cursor scans / aggregations).
+/// `MAX_SEARCH_OFFSET`.
 pub fn execute_search_multi_unclamped(
     segments: &[Arc<MmapSegment>],
     tombstones: &[SegmentTombstones],
@@ -440,10 +442,7 @@ fn execute_search_multi_inner(
     }
     let limit = if unclamped { req.limit.max(1) } else { req.effective_limit() };
     let offset = if unclamped { req.offset } else { req.effective_offset() };
-    let fetch_limit = limit.saturating_add(offset);
-    let l0_empty = l0.is_empty();
-    let single_clean = segments.len() == 1 && l0_empty;
-    let need_sort_year = matches!(req.sort_by, SortBy::YearDesc | SortBy::YearAsc);
+    let single_clean = segments.len() == 1 && l0.is_empty();
     let custom_sort = req.sort_by != SortBy::Relevance;
 
     // Zero-allocation fast path for the hottest query shape: 1 segment, empty L0, 1 term, no
@@ -477,6 +476,64 @@ fn execute_search_multi_inner(
         }
     }
 
+    let ranked =
+        rank(segments, tombstones, l0, l0_excluded, schema, req, offset, limit, recorder.as_ref());
+    let hits = read_hits(segments, l0, schema, req, keys, &ranked.hits, &ranked.words);
+    let profile = recorder.map(|r| Box::new(r.finish(l0.len())));
+    let Ranked { total_hits, facets, .. } = ranked;
+    SearchResponse { hits, total_hits, facets, profile, ..SearchResponse::default() }
+}
+
+/// What a search found, before anything is read from the documents.
+struct Ranked {
+    /// The hits asked for, in order.
+    hits: Vec<InternalHit>,
+    total_hits: u64,
+    facets: Option<FacetCounts>,
+    words: SearchedWords,
+}
+
+/// What `read_hits` needs to know about the words of a search.
+struct SearchedWords {
+    highlight_stems: Vec<String>,
+    highlight_mode: HighlightMode,
+    want_highlight: bool,
+    /// The words that a prefix, a part or a typo stands for.
+    pattern_stems: Vec<Searched>,
+    total_corpus_docs: u32,
+}
+
+impl SearchedWords {
+    const fn none() -> Self {
+        Self {
+            highlight_stems: Vec::new(),
+            highlight_mode: HighlightMode::Terms,
+            want_highlight: false,
+            pattern_stems: Vec::new(),
+            total_corpus_docs: 0,
+        }
+    }
+}
+
+/// Finds the hits of `req` from `offset` on, `limit` at most. The index has segments.
+#[expect(clippy::too_many_arguments, reason = "the index, the request and which hits of it")]
+fn rank(
+    segments: &[Arc<MmapSegment>],
+    tombstones: &[SegmentTombstones],
+    l0: &L0Memtable,
+    l0_excluded: Option<&FxHashSet<u32>>,
+    schema: &IndexSchema,
+    req: &SearchRequest,
+    offset: usize,
+    limit: usize,
+    recorder: Option<&Recorder>,
+) -> Ranked {
+    let fetch_limit = limit.saturating_add(offset);
+    let l0_empty = l0.is_empty();
+    let single_clean = segments.len() == 1 && l0_empty;
+    let need_sort_year = matches!(req.sort_by, SortBy::YearDesc | SortBy::YearAsc);
+    let custom_sort = req.sort_by != SortBy::Relevance;
+
     let total_corpus_docs = segments
         .iter()
         .zip(tombstones)
@@ -498,7 +555,6 @@ fn execute_search_multi_inner(
     let mut total_hits = 0u64;
     let mut merged_facets: Option<FacetCounts> = None;
 
-    // The words that a prefix, a part or a typo stands for.
     let mut pattern_stems: Vec<Searched> = Vec::new();
     let (highlight_stems, highlight_mode, want_highlight) = match &req.query {
         QueryKind::Terms { terms, require_all, field_mask, highlight_body } => {
@@ -588,7 +644,7 @@ fn execute_search_multi_inner(
                 &mut all_hits,
                 &mut total_hits,
                 &mut merged_facets,
-                recorder.as_ref(),
+                recorder,
                 |seg_idx, seg, ts, filter_bm, filter_range, start, facet_bm_out| {
                     if *require_all && has_syn && groups.len() >= 2 {
                         let local_idfs: Vec<f32>;
@@ -764,7 +820,7 @@ fn execute_search_multi_inner(
                     &mut all_hits,
                     &mut total_hits,
                     &mut merged_facets,
-                    recorder.as_ref(),
+                    recorder,
                     |seg_idx, seg, ts, filter_bm, filter_range, start, facet_bm_out| {
                         let cm = (!single_clean).then(|| cached_seg_metas[seg_idx].as_slice());
                         search_l1_phrase_scored(
@@ -833,7 +889,7 @@ fn execute_search_multi_inner(
                 &mut all_hits,
                 &mut total_hits,
                 &mut merged_facets,
-                recorder.as_ref(),
+                recorder,
                 req.explain.then_some(&mut pattern_stems),
             );
             (vec![lower], HighlightMode::Prefix, *highlight_body)
@@ -859,7 +915,7 @@ fn execute_search_multi_inner(
                 &mut all_hits,
                 &mut total_hits,
                 &mut merged_facets,
-                recorder.as_ref(),
+                recorder,
                 req.explain.then_some(&mut pattern_stems),
             );
             (vec![lower], HighlightMode::Infix, *highlight_body)
@@ -890,7 +946,7 @@ fn execute_search_multi_inner(
                         &mut all_hits,
                         &mut total_hits,
                         &mut merged_facets,
-                        recorder.as_ref(),
+                        recorder,
                         req.explain.then_some(&mut pattern_stems),
                     );
                 } else {
@@ -911,7 +967,7 @@ fn execute_search_multi_inner(
                         &mut all_hits,
                         &mut total_hits,
                         &mut merged_facets,
-                        recorder.as_ref(),
+                        recorder,
                         req.explain.then_some(&mut pattern_stems),
                     );
                 }
@@ -939,7 +995,7 @@ fn execute_search_multi_inner(
                 &mut all_hits,
                 &mut total_hits,
                 &mut merged_facets,
-                recorder.as_ref(),
+                recorder,
                 (req.explain || *highlight_body).then_some(&mut pattern_stems),
             );
             let stems = pattern_stems.iter().map(|s| s.stem.clone()).collect();
@@ -960,7 +1016,7 @@ fn execute_search_multi_inner(
                 &mut all_hits,
                 &mut total_hits,
                 &mut merged_facets,
-                recorder.as_ref(),
+                recorder,
                 |_seg_idx, seg, ts, filter_bm, filter_range, _thr, facet_bm_out| {
                     search_l1_match_all(
                         seg,
@@ -992,7 +1048,7 @@ fn execute_search_multi_inner(
         }
     };
 
-    if let Some(r) = &recorder {
+    if let Some(r) = recorder {
         r.matching_end();
     }
 
@@ -1135,6 +1191,29 @@ fn execute_search_multi_inner(
     } else {
         all_hits.into_iter().skip(offset).take(limit).collect()
     };
+    let facets = req.need_facets.then(|| merged_facets.unwrap_or_default());
+    let words = SearchedWords {
+        highlight_stems,
+        highlight_mode,
+        want_highlight,
+        pattern_stems,
+        total_corpus_docs,
+    };
+    Ranked { hits: page, total_hits, facets, words }
+}
+
+/// Reads what `req` wants to know about each hit of a page.
+fn read_hits(
+    segments: &[Arc<MmapSegment>],
+    l0: &L0Memtable,
+    schema: &IndexSchema,
+    req: &SearchRequest,
+    keys: bool,
+    page: &[InternalHit],
+    words: &SearchedWords,
+) -> Vec<SearchHit> {
+    let SearchedWords { highlight_stems, pattern_stems, .. } = words;
+    let SearchedWords { highlight_mode, want_highlight, total_corpus_docs, .. } = *words;
     let mut hits: Vec<SearchHit> = page
         .iter()
         .map(|h| SearchHit {
@@ -1157,18 +1236,20 @@ fn execute_search_multi_inner(
     // `<= limit` hits using cache-sorted serial decode to maximize per-thread Zstd block reuse.
     if (want_highlight || req.include_docs || req.explain || keys) && !page.is_empty() {
         let is_pattern = !matches!(highlight_mode, HighlightMode::Terms | HighlightMode::Phrase);
-        let explained: Vec<Searched> = if is_pattern {
+        let words_of_terms: Vec<Searched>;
+        let explained: &[Searched] = if is_pattern {
             pattern_stems
         } else if req.explain && !highlight_stems.is_empty() {
             let (mut idfs, found, _) =
-                lookup_terms_across_segments(segments, l0, total_corpus_docs, &highlight_stems);
+                lookup_terms_across_segments(segments, l0, total_corpus_docs, highlight_stems);
             if let Some(customer) = req.filter.one_customer() {
-                idfs = customer_idfs(segments, l0, customer, &highlight_stems, |s, i| found[s][i]);
+                idfs = customer_idfs(segments, l0, customer, highlight_stems, |s, i| found[s][i]);
             }
             let stems = highlight_stems.iter().cloned().zip(idfs);
-            stems.map(|(stem, idf)| Searched { stem, idf, patterns: 0 }).collect()
+            words_of_terms = stems.map(|(stem, idf)| Searched { stem, idf, patterns: 0 }).collect();
+            &words_of_terms
         } else {
-            Vec::new()
+            &[]
         };
         let explained_at: FxHashMap<&str, usize> =
             explained.iter().enumerate().map(|(i, s)| (s.stem.as_str(), i)).collect();
@@ -1185,7 +1266,7 @@ fn execute_search_multi_inner(
                             render_snippet_body_opt(
                                 body,
                                 h.body_pos,
-                                &highlight_stems,
+                                highlight_stems,
                                 highlight_mode,
                                 schema.stemmer,
                                 snip_opts,
@@ -1196,7 +1277,7 @@ fn execute_search_multi_inner(
                                 title,
                                 code,
                                 body,
-                                &highlight_stems,
+                                highlight_stems,
                                 highlight_mode,
                                 schema.stemmer,
                                 snip_opts,
@@ -1225,7 +1306,7 @@ fn execute_search_multi_inner(
                         &doc.code,
                         &doc.body,
                         h.body_pos,
-                        &highlight_stems,
+                        highlight_stems,
                         highlight_mode,
                         schema.stemmer,
                         snip_opts,
@@ -1235,13 +1316,13 @@ fn execute_search_multi_inner(
                     build_hit_explanation(
                         &doc,
                         h.score,
-                        &explained,
+                        explained,
                         &explained_at,
                         req.query.field_mask(),
                         schema,
                         req.field_weights,
                         averages,
-                        analyzer,
+                        Analyzer::new(schema.stemmer),
                     )
                 });
                 (snippet, include_doc.then_some(doc), explanation)
@@ -1272,10 +1353,7 @@ fn execute_search_multi_inner(
             hits.retain(|h| h.key.is_some());
         }
     }
-
-    let facets = if req.need_facets { Some(merged_facets.unwrap_or_default()) } else { None };
-    let profile = recorder.map(|r| Box::new(r.finish(l0.len())));
-    SearchResponse { hits, total_hits, facets, profile, ..SearchResponse::default() }
+    hits
 }
 
 #[expect(clippy::too_many_arguments, reason = "the document, the words and how they are weighed")]
