@@ -10,7 +10,7 @@ use crate::doc::{
 use crate::memtable::L0Memtable;
 use crate::parser::parse_query;
 use crate::query::{execute_corrected, Part};
-use crate::{IdType, IndexSchema, StemmerMode, TalonEngine};
+use crate::{FieldKind, IdType, IndexSchema, OwnFields, StemmerMode, TalonEngine};
 use serde_json::{json, Value};
 use std::path::PathBuf;
 
@@ -272,7 +272,19 @@ impl Same {
         SeveralIndexes::new(NAMES.into_iter().zip(&self.several).collect()).unwrap()
     }
 
+    /// Whether the documents have own fields.
+    fn has_own(&self) -> bool {
+        !self.one.schema().filters.is_empty()
+    }
+
     fn write(&self, docs: &[DocInput], save: bool) {
+        let own = |doc: &DocInput| {
+            let n = doc.body.len() + doc.title.len();
+            let colors = [json!(null), json!("red"), json!(["blue", "red"]), json!("green")];
+            let extra = json!({ "color": colors[n % 4], "price": (n % 7) as f64 / 4.0 });
+            DocInput { extra: extra.to_string(), ..doc.clone() }
+        };
+        let docs = &if self.has_own() { docs.iter().map(own).collect() } else { docs.to_vec() };
         let write = |engine: &TalonEngine, docs: Vec<DocInput>| {
             if save {
                 engine.ingest_segment_from_docs(&docs, 1).unwrap();
@@ -280,7 +292,7 @@ impl Same {
                 engine.upsert_batch_live(docs).unwrap();
             }
         };
-        write(&self.one, docs.to_vec());
+        write(&self.one, docs.clone());
         for (i, engine) in self.several.iter().enumerate() {
             let theirs: Vec<_> = docs.iter().filter(|d| self.place(d.id) == i).cloned().collect();
             if !theirs.is_empty() {
@@ -311,6 +323,19 @@ impl Same {
             if large {
                 req.offset *= 90;
             }
+            let own = [
+                json!({ "color": "red" }),
+                json!({ "color": { "not": ["blue"] }, "price": { "min": 0.5 } }),
+                json!({ "price": { "max": 1 } }),
+                json!({}),
+            ];
+            let with_own = |rng: &mut Rng, filter: &mut FilterSpec| {
+                if self.has_own() {
+                    let read = all.mapper().read_filter(own[rng.below(4)].clone());
+                    filter.own = read.unwrap().own;
+                }
+            };
+            with_own(rng, &mut req.filter);
             let context = || format!("{state}: {}", serde_json::to_string(&req).unwrap());
             let got = all.search(&req).unwrap();
             for hit in &got.hits {
@@ -323,7 +348,8 @@ impl Same {
             let want = answer(&req, self.one.search(&req).unwrap());
             assert_eq!(answer(&req, got), want, "{}", context());
 
-            let filter = rng.filter();
+            let mut filter = rng.filter();
+            with_own(rng, &mut filter);
             let limit = MAX_COMPLETIONS;
             let typed = CompleteRequest { filter, limit, ..CompleteRequest::new(&rng.piece(true)) };
             let stems = |c: Completions| -> Vec<String> {
@@ -362,6 +388,11 @@ fn check(seed: u64) -> [usize; 3] {
     let schema = IndexSchema {
         synonyms: if seed % 3 == 0 { synonyms.to_vec() } else { Vec::new() },
         stemmer: if seed % 5 == 4 { StemmerMode::None } else { StemmerMode::English },
+        filters: if seed % 2 == 0 {
+            [("price", FieldKind::Number), ("color", FieldKind::Text)].into()
+        } else {
+            OwnFields::default()
+        },
         ..IndexSchema::default()
     };
     let count = 1 + seed as usize % NAMES.len();
@@ -709,6 +740,7 @@ fn refuses_indexes_that_cannot_be_searched_together() {
         ("fields", json!({ "tenant_id": "clinic" })),
         ("stored", json!(["price"])),
         ("html", json!(["body"])),
+        ("filters", json!({"price": "number"})),
         ("id_type", json!("string")),
         ("unknown_fields", json!("store")),
     ] {

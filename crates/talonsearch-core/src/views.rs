@@ -3,10 +3,19 @@
 use crate::doc::{CompleteRequest, DocInput, FilterSpec, SortBy};
 use crate::parser::parse_query;
 use crate::query::{complete, execute_search_multi, Part};
-use crate::{EngineCore, EngineSnapshot, IndexSchema, SearchRequest, TalonEngine};
+use crate::{
+    DocMapper, EngineCore, EngineSnapshot, FieldKind, IndexSchema, SearchRequest, TalonEngine,
+};
+use serde_json::json;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
+
+/// With own fields, which have to be read as of the same moment.
+fn schema() -> IndexSchema {
+    let filters = [("color", FieldKind::Text), ("price", FieldKind::Number)].into();
+    IndexSchema { filters, ..IndexSchema::default() }
+}
 
 struct Dir(PathBuf);
 
@@ -19,7 +28,7 @@ impl Drop for Dir {
 fn index(name: &str) -> (TalonEngine, Dir) {
     let dir = std::env::temp_dir().join(format!("talon_views_{name}_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
-    (TalonEngine::create_empty(&dir, IndexSchema::default()).unwrap(), Dir(dir))
+    (TalonEngine::create_empty(&dir, schema()).unwrap(), Dir(dir))
 }
 
 /// Of each round every document has words that no other round has, and all have some in common.
@@ -33,6 +42,12 @@ fn docs(ids: std::ops::Range<u64>, round: u32) -> Vec<DocInput> {
         year: 2000 + round,
         code: "EVERY".into(),
         title: format!("{word}s round{round}"),
+        // New colors with each round, and ones that come back.
+        extra: format!(
+            r#"{{"color": ["c{}", "r{round}"], "price": {}}}"#,
+            id % 3,
+            u64::from(round) + id
+        ),
         body: format!("some {word} text {}", "again ".repeat((id % 4) as usize)),
         ..DocInput::default()
     })
@@ -41,7 +56,8 @@ fn docs(ids: std::ops::Range<u64>, round: u32) -> Vec<DocInput> {
 
 /// What each kind of search finds, with documents, scores, counts and completions.
 fn everything(s: &EngineSnapshot) -> Vec<String> {
-    let schema = IndexSchema::default();
+    let schema = schema();
+    let own = |filter| DocMapper::new(&schema).read_filter(filter).unwrap();
     let one = FilterSpec { tenant_id: Some(1), ..FilterSpec::default() };
     let typed = ["every", "kettle", "saucer", "kett*", "sauc*", "*ettl*", "*auce*", "round*"];
     let more = [
@@ -61,6 +77,8 @@ fn everything(s: &EngineSnapshot) -> Vec<String> {
             (FilterSpec::default(), SortBy::Relevance),
             (FilterSpec::default(), SortBy::YearDesc),
             (one.clone(), SortBy::Relevance),
+            (own(json!({ "color": ["r1", "c2"], "price": { "min": 3 } })), SortBy::Relevance),
+            (own(json!({ "color": { "not": "c1" } })), SortBy::IdDesc),
         ] {
             let req = SearchRequest {
                 filter,
@@ -73,7 +91,7 @@ fn everything(s: &EngineSnapshot) -> Vec<String> {
                 ..parse_query(q, 50)
             };
             let r = execute_search_multi(&s.segments, &s.tombstones, &s.l0, &schema, &req, false);
-            out.push(format!("{q} {} {r:?}", req.filter.tenant_id.is_some()));
+            out.push(format!("{q} {:?} {r:?}", req.filter));
         }
     }
     for q in ["kett", "sauc", "rou", "some ke", "some sa"] {
