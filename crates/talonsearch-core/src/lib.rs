@@ -36,6 +36,8 @@ mod block_zstd;
 mod body;
 mod checked;
 pub mod codec;
+#[cfg(test)]
+mod column;
 pub mod combined;
 pub mod dict;
 pub mod doc;
