@@ -151,17 +151,8 @@ fn follow(reg: &Arc<IndexRegistry>, name: String, dir: Option<CopyDir>) {
     let Some(leader) = cluster.options.leader().map(str::to_owned) else { return };
     let progress = Arc::new(Progress::default());
     cluster.copying.0.lock().insert(name.clone(), Arc::clone(&progress));
-    let copy = Copy {
-        client: Client::new(leader, cluster.options.secret.clone()),
-        reg: Arc::clone(reg),
-        // Random, so that a leader does not take two copies for one.
-        id: std::hash::BuildHasher::hash_one(&std::hash::RandomState::new(), 0),
-        name,
-        dir,
-        at: None,
-        progress,
-        fetched: 0,
-    };
+    let client = Client::new(leader, cluster.options.secret.clone());
+    let copy = Copy::new(client, Arc::clone(reg), name, dir, progress);
     thread::spawn(move || copy.run());
 }
 
@@ -227,6 +218,9 @@ struct Copy {
     progress: Arc<Progress>,
     /// Files that have arrived whole.
     fetched: u64,
+    /// The directory in place has no reader for searches yet. They may still use the one of a directory
+    /// that is gone.
+    needs_reader: bool,
 }
 
 /// What the leader says about its log.
@@ -245,6 +239,18 @@ impl LogPart {
 }
 
 impl Copy {
+    fn new(
+        client: Client,
+        reg: Arc<IndexRegistry>,
+        name: String,
+        dir: Option<CopyDir>,
+        progress: Arc<Progress>,
+    ) -> Self {
+        // Random, so that a leader does not take two copies for one.
+        let id = std::hash::BuildHasher::hash_one(&std::hash::RandomState::new(), 0);
+        Self { client, reg, id, name, dir, at: None, progress, fetched: 0, needs_reader: false }
+    }
+
     fn run(mut self) {
         let (mut pause, mut fetched) = (FIRST_PAUSE, 0);
         loop {
@@ -281,6 +287,8 @@ impl Copy {
     }
 
     fn round(&mut self) -> io::Result<()> {
+        // Before anything that needs the leader.
+        self.serve()?;
         if self.at.is_none() {
             self.take_state()?;
         }
@@ -398,11 +406,9 @@ impl Copy {
                 CopyDir::open(&next)?.delete()?;
             }
             let plan = dir.plan(state)?;
-            let first = !dir.has_state();
             self.fetch_and_finish(plan, None)?;
-            if first || self.reg.get(&self.name).is_none() {
-                self.serve(&root)?;
-            }
+            self.needs_reader = self.reg.get(&self.name).is_none();
+            self.serve()?;
             self.show()?;
         } else {
             // Readers keep the settings that they were opened with, so they need a new directory.
@@ -411,7 +417,8 @@ impl Copy {
             self.fetch_and_finish(plan, Some(&mut new))?;
             new.move_to(&root, &aside)?;
             self.dir = Some(new);
-            self.serve(&root)?;
+            self.needs_reader = true;
+            self.serve()?;
         }
         self.at = Some(at);
         *self.progress.current.lock() = Some(asked);
@@ -419,9 +426,18 @@ impl Copy {
     }
 
     /// Opens the copy for searches, in place of the one with other settings if there is one.
-    fn serve(&self, root: &Path) -> io::Result<()> {
-        let engine = Arc::new(TalonEngine::open_read_only_live(root)?);
+    fn serve(&mut self) -> io::Result<()> {
+        if !self.needs_reader {
+            return Ok(());
+        }
+        #[cfg(test)]
+        if tests::FAIL_TO_SERVE.replace(false) {
+            return Err(io::Error::other("injected"));
+        }
+        let root = self.reg.data_dir.join(&self.name);
+        let engine = Arc::new(TalonEngine::open_read_only_live(&root)?);
         self.reg.put(&self.name, Served::new(engine));
+        self.needs_reader = false;
         Ok(())
     }
 
@@ -514,5 +530,84 @@ impl Copy {
         f.finish()?;
         self.fetched += 1;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cluster::Cluster;
+    use crate::metrics::SlowLog;
+    use crate::{ConnStream, ServerRuntime};
+    use std::cell::Cell;
+    use std::net::TcpListener;
+    use talonsearch_core::{DocInput, IndexSchema};
+
+    thread_local! {
+        /// The next attempt on this thread to open a copy for searches fails.
+        pub(super) static FAIL_TO_SERVE: Cell<bool> = const { Cell::new(false) };
+    }
+
+    struct Dir(PathBuf);
+
+    impl Drop for Dir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn registry(dir: &Path, leader: Option<&str>) -> Arc<IndexRegistry> {
+        let options = ClusterOptions::new("the-secret-of-this-test", leader).unwrap();
+        let (dir, slow) = (dir.to_path_buf(), SlowLog::new(None, false));
+        let is_copy = leader.is_some();
+        let reg = IndexRegistry::open(dir, false, is_copy, Vec::new(), None, slow, Some(options));
+        Arc::new(reg.unwrap())
+    }
+
+    /// A leader in this process, and what keeps one of its indexes like it. Nothing runs by itself.
+    fn leader_and_copy(name: &str) -> (Arc<IndexRegistry>, Copy, Dir) {
+        let dir = std::env::temp_dir().join(format!("talon_puller_{name}_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let leader = registry(&dir.join("leader"), None);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let runtime = ServerRuntime::start(Arc::clone(&leader)).unwrap();
+        thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                runtime.accept_stream(ConnStream::Tcp(stream));
+            }
+        });
+        let reg = registry(&dir.join("copy"), Some(&url));
+        let Cluster { options, .. } = reg.cluster.as_ref().unwrap();
+        let client = Client::new(url, options.secret.clone());
+        let copy = Copy::new(client, Arc::clone(&reg), "docs".into(), None, Arc::default());
+        (leader, copy, Dir(dir))
+    }
+
+    fn doc(id: u64, title: &str) -> DocInput {
+        DocInput { id, title: title.into(), ..DocInput::default() }
+    }
+
+    #[test]
+    fn a_reader_that_could_not_be_replaced_is_replaced_later() {
+        let (leader, mut copy, _dir) = leader_and_copy("reader");
+        for (round, block) in [4u16, 8, 16].into_iter().enumerate() {
+            let schema = IndexSchema { docstore_block_size: block, ..IndexSchema::default() };
+            leader.delete("docs").unwrap();
+            let docs = leader.create_or_build("docs", schema, None, 1).unwrap();
+            docs.upsert_live(doc(1, &format!("round{round}"))).unwrap();
+            // Of the first copy, or of one with other settings than the one before.
+            copy.at = None;
+            FAIL_TO_SERVE.set(true);
+            assert!(copy.round().unwrap_err().to_string().contains("injected"));
+            copy.at = None;
+            copy.round().unwrap();
+            docs.upsert_live(doc(2, &format!("later{round}"))).unwrap();
+            copy.round().unwrap();
+            let served = copy.reg.get("docs").unwrap();
+            assert_eq!(served.schema().docstore_block_size, block);
+            assert_eq!(served.get_doc(1).unwrap().unwrap().title, format!("round{round}"));
+            assert_eq!(served.get_doc(2).unwrap().unwrap().title, format!("later{round}"));
+        }
     }
 }
