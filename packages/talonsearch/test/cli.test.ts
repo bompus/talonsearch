@@ -753,6 +753,19 @@ describe("talonsearch command", () => {
   });
 });
 
+test("an ID with a line break is refused, as two lines would look like two IDs", () => {
+  const products = { id_type: "string", fields: { id: "sku", title: "name" } };
+  const dir = project("line-break", { indexes: { products } });
+  for (const sku of ["part\n42", "part\r\n42", "part\r"]) {
+    fs.writeFileSync(path.join(dir, "p.jsonl"), JSON.stringify({ sku, name: "Kettle" }));
+    expect(run(dir, ["import", "products", "p.jsonl", "--replace"]).json.written).toBe(1);
+    const refused = run(dir, ["ids", "products", "kettle"]);
+    expect([refused.code, refused.out]).toEqual([1, ""]);
+    expect(refused.err).toContain(`the ID ${JSON.stringify(sku)} has a line break`);
+    expect(refused.err).toContain("/indexes/products/ids");
+  }
+});
+
 test("names an address that is in use, and what to do", async () => {
   const other = net.createServer().listen(0, "127.0.0.1");
   await new Promise((done) => other.once("listening", done));

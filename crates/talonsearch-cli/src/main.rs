@@ -656,6 +656,13 @@ fn cmd_ids(args: &Args, cfg: &Config, words: &[String]) -> io::Result<()> {
             writeln!(out, "{id}")?;
         }
         for id in texts.drain(..) {
+            if id.contains(['\n', '\r']) {
+                let name = &words[0];
+                return Err(fail(format!(
+                    "the ID {} has a line break, so it cannot be one line of this list; the IDs before it, if any, are not all. Get them as JSON from the server, at /indexes/{name}/ids",
+                    json!(id)
+                )));
+            }
             writeln!(out, "{id}")?;
         }
     }

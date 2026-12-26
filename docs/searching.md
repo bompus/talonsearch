@@ -173,7 +173,7 @@ const page = await sql`
   ORDER BY price LIMIT 20`;
 ```
 
-- **Everywhere:** `searchIds` in TypeScript and PHP, `search_ids` in Python and `SearchIDs` in Go, in process and over HTTP at [`/indexes/:name/ids`](http-api.md#all-matching-ids). `talonsearch ids <index> <query>` prints one ID on each line. In TypeScript, PHP and Python a structured search can take the place of the text; in Go it goes in `Structured`.
+- **Everywhere:** `searchIds` in TypeScript and PHP, `search_ids` in Python and `SearchIDs` in Go, in process and over HTTP at [`/indexes/:name/ids`](http-api.md#all-matching-ids). `talonsearch ids <index> <query>` prints one ID on each line. It fails on a text ID with a line break; the JSON of the server has those too. In TypeScript, PHP and Python a structured search can take the place of the text; in Go it goes in `Structured`.
 - **One index at a time.** For [several indexes](#searching-several-indexes) call it once for each, as their IDs are of different tables.
 - **The same documents** as a search finds with the same text and options, all from one state of the index, also while others write.
 - **Options:** `filter`, `exclude_terms`, `field_weights`, `correct_typos`, `strict_syntax` and `limit`. Any other option of a search is refused, because it would change nothing.
