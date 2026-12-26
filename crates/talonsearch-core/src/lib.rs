@@ -33,6 +33,7 @@ pub mod query;
 pub mod schema;
 pub mod segment;
 pub mod shm;
+mod source;
 mod syntax;
 
 /// SemVer crate version (`CARGO_PKG_VERSION`).
@@ -87,6 +88,7 @@ pub use crate::maintenance::{set_memory_sweep, JobStats};
 pub use crate::mapping::{closest, DocMapper, DocPatch, DocRef, Mapped};
 pub use crate::schema::{FieldMap, IdType, IndexSchema, Sources, StemmerMode, UnknownFields};
 pub use crate::segment::SegmentMeta;
+pub use crate::source::unpacked;
 
 use crate::maintenance::{Built, Maintenance, NextSegments, Tail};
 use crate::memtable::{read_wal, L0Memtable};
@@ -508,7 +510,7 @@ impl TalonEngine {
         let writer_flock = EngineCore::acquire_writer_lock(root_dir)?;
         Self::prepare_new(root_dir)?;
         if !schema.is_plain() {
-            let input = std::io::BufReader::new(File::open(jsonl_path)?);
+            let input = std::io::BufReader::new(source::unpacked(File::open(jsonl_path)?)?);
             build_empty_segment(&root_dir.join("seg_1"), &schema)?;
             let eng =
                 Self::bootstrap_and_open(root_dir, schema, vec!["seg_1".to_owned()], writer_flock)?;

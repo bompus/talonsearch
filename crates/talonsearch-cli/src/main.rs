@@ -40,7 +40,8 @@ COMMANDS:
                              $DATABASE_URL when there is one
   check [index...]           Check the config and show three rows from each source as they would
                              be indexed. Writes nothing
-  import <index> <file>      Add documents from .jsonl, .json or .csv ('-' reads JSONL from stdin).
+  import <index> <file>      Add documents from .jsonl, .json or .csv, plain or packed
+                             with zstd (.jsonl.zst). '-' reads JSONL from stdin.
                              CSV has no types, so stored values come back as text
   sync [index...]            Make indexes match their database source once
   serve                      Create the indexes, keep sources in sync, and serve HTTP
@@ -380,9 +381,15 @@ fn read_file(
     mut on_batch: impl FnMut(Vec<DocInput>) -> io::Result<()>,
 ) -> io::Result<()> {
     const BATCH: usize = 50_000;
-    let ext = Path::new(file).extension().and_then(|e| e.to_str()).unwrap_or("");
-    let ext = ext.to_ascii_lowercase();
-    let open = || fs::File::open(file).map_err(|e| fail(format!("cannot read {file}: {e}")));
+    let name = file.to_ascii_lowercase();
+    let ext = Path::new(name.strip_suffix(".zst").unwrap_or(&name)).extension();
+    let ext = ext.and_then(|e| e.to_str()).unwrap_or("");
+    let open = || {
+        let input: Box<dyn Read + Send> =
+            if file == "-" { Box::new(io::stdin()) } else { Box::new(fs::File::open(file)?) };
+        talonsearch_core::unpacked(input)
+    };
+    let open = || open().map_err(|e| fail(format!("cannot read {file}: {e}")));
     let mut batch: Vec<DocInput> = Vec::new();
     let mut push = |d: Vec<DocInput>, flush: bool| {
         batch.extend(d);
@@ -391,7 +398,7 @@ fn read_file(
         }
         Ok(())
     };
-    match ext.as_str() {
+    match ext {
         "csv" => {
             let mut rows = csv::Reader::new(BufReader::new(open()?));
             let header = rows.next_row()?.ok_or_else(|| fail(format!("{file} is empty")))?;
@@ -419,12 +426,7 @@ fn read_file(
             push(mapper.parse_docs(&raw).map_err(|e| fail(format!("{file}: {e}")))?, false)?;
         }
         "jsonl" | "ndjson" | "" => {
-            let input: Box<dyn BufRead> = if file == "-" {
-                Box::new(io::stdin().lock())
-            } else {
-                Box::new(BufReader::new(open()?))
-            };
-            for (i, line) in input.lines().enumerate() {
+            for (i, line) in BufReader::new(open()?).lines().enumerate() {
                 let line = line?;
                 if line.trim().is_empty() {
                     continue;

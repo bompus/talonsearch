@@ -21,5 +21,5 @@ The first release.
 - **From a database:** `talonsearch serve` fills indexes from PostgreSQL, MySQL or MariaDB and follows their changes, also when another server takes over. `talonsearch-pg-cdc` and `talonsearch-mysql-cdc` are programs that copy a table and follow it, without that recovery.
 - **In SQLite:** an extension with `CREATE VIRTUAL TABLE ... USING talonsearch(...)`.
 - **On a web page:** `talonsearch/handler` makes a search route, with an `authorize` function that adds each visitor's filters.
-- **`talonsearch` command:** `init`, `check`, `import`, `sync`, `serve` and `search`, set up by one `talonsearch.json`.
+- **`talonsearch` command:** `init`, `check`, `import`, `sync`, `serve` and `search`, set up by one `talonsearch.json`. `import` reads JSON, JSONL and CSV, also packed with zstd.
 - **Backups:** `backup`, `list-backups` and `restore`, while an index is being served.

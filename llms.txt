@@ -72,7 +72,7 @@ console.log(notes.getDoc(2)?.title); // Travel
 }
 ```
 ```bash
-talonsearch import products products.jsonl   # .jsonl, .json or .csv; before `serve`, which locks the index
+talonsearch import products products.jsonl   # .jsonl, .json or .csv, also with .zst; before `serve`, which locks the index
 talonsearch serve                            # answers on 127.0.0.1:7700, indexes in ./talonsearch-data
 ```
 ```ts

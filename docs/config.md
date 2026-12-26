@@ -41,6 +41,8 @@ Results are JSON on stdout and messages go to stderr. The exception is `serve`, 
 echo '{"q":"mug","filter":{"status":"active"},"limit":5}' | talonsearch search products --request -
 ```
 
+**Packed files:** `talonsearch import products products.jsonl.zst` reads a file that is packed with zstd, without unpacking it to disk first. So does building an index from a file in the clients (`buildAndOpen`).
+
 **CSV:** the first line names the fields, and an empty cell means no value. CSV has no types, so a stored field comes back as text: `12.34` becomes `"12.34"`. Use JSONL to keep numbers, booleans and lists. IDs and mapped fields such as `year` are read as numbers where they need to be.
 
 **Settings:** `data_dir` (relative to the file), `http` (`"none"` for no TCP), `http_unix`, `cors_origin`, `slow_ms` and `slow_words` ([slow searches](slow-searches.md)), and `indexes`. Each index takes any [schema setting](fields.md#index-settings-schemajson) and an optional `source`. A text setting or a source `url` starting with `$` is read from the environment, so passwords stay out of the file.

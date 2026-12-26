@@ -481,6 +481,12 @@ describe("talonsearch command", () => {
       unchanged: 0,
       deleted: 1,
     });
+    const packed = Bun.zstdCompressSync("sku,name\nk-1,Kettle\n");
+    fs.writeFileSync(path.join(dir, "k.csv.zst"), packed);
+    expect(run(dir, ["import", "products", "k.csv.zst"]).json.written).toBe(1);
+    expect(run(dir, ["search", "products", "kettle"]).json.hits[0].id).toBe("k-1");
+    fs.writeFileSync(path.join(dir, "cut.jsonl.zst"), packed.subarray(0, -3));
+    expect(run(dir, ["import", "products", "cut.jsonl.zst"]).code).toBe(1);
     fs.writeFileSync(path.join(dir, "bad.jsonl"), '{"sku":"a"}\n{"sku":"b","nam":"x"}\n');
     const bad = run(dir, ["import", "products", "bad.jsonl"]);
     expect(bad.code).toBe(1);

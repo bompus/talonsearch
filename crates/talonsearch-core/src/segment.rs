@@ -6,6 +6,7 @@ use crate::doc::{deserialize_null_default, DocInput, FilterSpec};
 use crate::infix::InfixDict;
 use crate::memtable::{canonical_key, CanonicalKey};
 use crate::schema::IndexSchema;
+use crate::source::Waves;
 #[cfg(unix)]
 use memmap2::Advice;
 use memmap2::Mmap;
@@ -868,7 +869,7 @@ pub fn build_empty_segment(index_dir: &Path, schema: &IndexSchema) -> io::Result
     Ok(meta)
 }
 
-/// Bounded-RAM parallel builder from a JSONL file into one or more tiered immutable segments.
+/// Bounded-RAM parallel builder from a JSONL file, plain or packed with zstd, into one or more tiered immutable segments.
 /// Files `<= 256 MiB` emit a single optimal segment; larger files split cleanly into aligned
 /// sorted segments without temporary spill files.
 pub fn build_segments_from_jsonl(
@@ -879,100 +880,58 @@ pub fn build_segments_from_jsonl(
     num_threads: usize,
 ) -> io::Result<Vec<(String, SegmentMeta)>> {
     fs::create_dir_all(root_dir)?;
-    let file = File::open(jsonl_path)?;
-    if file.metadata()?.len() == 0 {
-        let name = format!("seg_{first_seg_id}");
-        let meta = build_empty_segment(&root_dir.join(&name), schema)?;
-        return Ok(vec![(name, meta)]);
-    }
-    #[expect(unsafe_code, reason = "read-only mmap of immutable input JSONL file during build")]
-    let mmap = unsafe { Mmap::map(&file)? };
-    let data: &[u8] = &mmap;
-    let ranges = ranges_of_size(data, WAVE_TARGET_BYTES);
-    if ranges.len() == 1 {
-        let seg_name = format!("seg_{first_seg_id}");
-        let meta = build_segment_from_jsonl_range(
-            &mmap,
-            ranges[0],
-            &root_dir.join(&seg_name),
-            schema,
-            num_threads,
-            None,
-            None,
-        )?;
-        trim_allocator();
-        drop(mmap);
-        return Ok(vec![(seg_name, meta)]);
-    }
-
-    // Multi-wave build: reuse ONE Rayon thread pool and ONE trained Zstd docstore dictionary
-    // across all waves to eliminate 25x pool creation, 25x dictionary training, and cross-segment
-    // UnpackDict L2 cache thrash on 10M+ queries.
-    let threads = (WAVE_TARGET_BYTES / (256 * 1024)).clamp(1, num_threads.max(1));
+    let mut waves = Waves::open(jsonl_path, WAVE_TARGET_BYTES)?;
+    // One thread pool for all waves.
+    let threads = (waves.current().len() / (256 * 1024)).clamp(1, num_threads.max(1));
     let pool =
         rayon::ThreadPoolBuilder::new().num_threads(threads).build().map_err(io::Error::other)?;
-    let block_size = schema.normalized_docstore_block_size();
-    let shared_dict = train_docstore_dict_from_jsonl(&data[ranges[0].0..ranges[0].1], block_size);
-    let shared_cdict = (!shared_dict.is_empty()).then(|| PackDict::new(&shared_dict));
-    let shared_dict_ref = Some((shared_dict.as_slice(), shared_cdict.as_ref()));
+    // Several segments share the dictionary of the first, so that a search unpacks all with one. That
+    // of a single segment is learned beside the first step of its build.
+    let shared_dict = (!waves.is_last()).then(|| {
+        train_docstore_dict_from_jsonl(waves.current(), schema.normalized_docstore_block_size())
+    });
+    let shared_cdict = shared_dict.as_ref().filter(|d| !d.is_empty()).map(|d| PackDict::new(d));
+    let shared_dict = shared_dict.as_deref().map(|dict| (dict, shared_cdict.as_ref()));
 
-    let mut out = Vec::with_capacity(ranges.len());
-    for (idx, &range) in ranges.iter().enumerate() {
-        let seg_name = format!("seg_{}", first_seg_id + idx as u64);
-        let meta = build_segment_from_jsonl_range(
-            &mmap,
-            range,
-            &root_dir.join(&seg_name),
-            schema,
-            num_threads,
-            Some((&pool, threads)),
-            shared_dict_ref,
-        )?;
-        out.push((seg_name, meta));
+    let mut out = Vec::new();
+    loop {
+        let name = format!("seg_{}", first_seg_id + out.len() as u64);
+        let dir = root_dir.join(&name);
+        fs::create_dir_all(&dir)?;
+        let read = read_wave(waves.current(), &dir, schema, &pool, threads, shared_dict)?;
+        let is_last = waves.is_last();
+        let write = || match read {
+            Some((raw, chunks)) => {
+                finalize_chunks_to_segment(raw, &pool, threads, chunks, &dir, schema)
+            }
+            None => build_empty_segment(&dir, schema),
+        };
+        // The lines are not needed any more. A packed file is unpacked beside the writing, into the
+        // same memory.
+        let (meta, next) = if waves.advance_takes_time() {
+            pool.join(write, || waves.advance())
+        } else {
+            let next = waves.advance();
+            (write(), next)
+        };
+        out.push((name, meta?));
+        next?;
         trim_allocator();
+        if is_last {
+            return Ok(out);
+        }
     }
-    drop(mmap);
-    Ok(out)
 }
 
-/// Lets the system take back the pages of a source file that a build has read. Without this they
-/// count as this process's memory until the build ends.
-#[cfg(target_os = "linux")]
-#[expect(unsafe_code, reason = "a read-only file mapping reads the same bytes again if touched")]
-fn release_source(source: &Mmap, (start, end): (usize, usize)) {
-    // SAFETY: the mapping is never written, so there are no changes to lose.
-    let _ = unsafe {
-        source.unchecked_advise_range(memmap2::UncheckedAdvice::DontNeed, start, end - start)
-    };
-}
-
-#[cfg(not(target_os = "linux"))]
-fn release_source(_: &Mmap, _: (usize, usize)) {}
-
-fn build_segment_from_jsonl_range(
-    source: &Mmap,
-    range: (usize, usize),
+/// Splits the lines of a wave into words. `None` when it has no documents.
+fn read_wave(
+    data: &[u8],
     index_dir: &Path,
     schema: &IndexSchema,
-    num_threads: usize,
-    shared_pool: Option<(&rayon::ThreadPool, usize)>,
+    pool: &rayon::ThreadPool,
+    threads: usize,
     shared_dict: Option<(&[u8], Option<&PackDict>)>,
-) -> io::Result<SegmentMeta> {
-    let data = &source[range.0..range.1];
-    fs::create_dir_all(index_dir)?;
-    let owned_pool = if shared_pool.is_none() {
-        let t = (data.len() / (256 * 1024)).clamp(1, num_threads.max(1));
-        Some((rayon::ThreadPoolBuilder::new().num_threads(t).build().map_err(io::Error::other)?, t))
-    } else {
-        None
-    };
-    let (pool, threads) = if let Some((p, t)) = shared_pool {
-        (p, t)
-    } else {
-        let (p, t) = owned_pool.as_ref().unwrap();
-        (p, *t)
-    };
-
+) -> io::Result<Option<(u64, Vec<ChunkOutput>)>> {
     // Overlap Zstd dictionary training with Pass-1 sort-key extraction in parallel when not shared.
     let block_size = schema.normalized_docstore_block_size();
     let raw_slices = split_into_ranges(data, threads);
@@ -1005,7 +964,7 @@ fn build_segment_from_jsonl_range(
         validated.push(v);
     }
     if total_k == 0 {
-        return build_empty_segment(index_dir, schema);
+        return Ok(None);
     }
 
     let owned_cdict = if shared_dict.is_none() && !owned_dict.is_empty() {
@@ -1065,10 +1024,8 @@ fn build_segment_from_jsonl_range(
     for res in chunk_results {
         chunks.push(res?);
     }
-    release_source(source, range);
     let raw = all_keys.iter().map(|k| (k.end - k.start) as u64).sum();
-    drop(all_keys);
-    finalize_chunks_to_segment(raw, pool, threads, chunks, index_dir, schema)
+    Ok(Some((raw, chunks)))
 }
 
 fn merge_filter_map<K: Eq + Hash + Clone>(
@@ -1878,18 +1835,6 @@ impl<'a> ShardWriter<'a> {
 fn next_line(data: &[u8], from: usize) -> usize {
     let rest = data.get(from..).unwrap_or_default();
     rest.iter().position(|&b| b == b'\n').map_or(data.len(), |off| from + off + 1)
-}
-
-/// Cuts `data` at line ends into ranges of a little more than `target` bytes.
-fn ranges_of_size(data: &[u8], target: usize) -> Vec<(usize, usize)> {
-    let mut ranges = Vec::with_capacity(data.len() / target + 1);
-    let mut start = 0;
-    while start < data.len() {
-        let end = next_line(data, start + target);
-        ranges.push((start, end));
-        start = end;
-    }
-    ranges
 }
 
 /// Cuts `data` at line ends into up to `count` ranges of about the same size.
