@@ -112,7 +112,12 @@ impl<'de> Visitor<'de> for Look<'_> {
             At::List(list @ TooLong::Batch) => (list, MAX_MSEARCH_BATCH, Some(At::Search)),
             At::Get | At::List(TooLong::Ids) => (TooLong::Ids, MAX_GET_DOCS, None),
             At::List(list) => (list, MAX_QUERY_WORDS, None),
-            At::Search | At::Query => return Err(A::Error::custom("no list")),
+            // serde also reads a search from a list of its values, and one of them is a list of words.
+            At::Search => (TooLong::Words("exclude_terms"), MAX_QUERY_WORDS, Some(At::Search)),
+            At::Query => {
+                while items.next_element::<IgnoredAny>()?.is_some() {}
+                return Ok(());
+            }
         };
         for count in 0.. {
             let more = match item {
@@ -139,8 +144,9 @@ impl<'de> Visitor<'de> for Look<'_> {
                 }
                 (At::Body | At::Search, "query") => At::Query,
                 (At::Get, "ids") => At::List(TooLong::Ids),
-                (At::Query, "terms") => At::List(TooLong::Words("terms")),
-                (At::Query, "needles") => At::List(TooLong::Words("needles")),
+                // In a list of values, the query has no name.
+                (At::Search | At::Query, "terms") => At::List(TooLong::Words("terms")),
+                (At::Search | At::Query, "needles") => At::List(TooLong::Words("needles")),
                 _ => {
                     fields.next_value::<IgnoredAny>()?;
                     continue;
@@ -151,7 +157,24 @@ impl<'de> Visitor<'de> for Look<'_> {
         Ok(())
     }
 
-    // `query` can be a text, and any field can be wrong.
+    // Any field can hold a value of the wrong kind. The look goes on after it: an error here would
+    // leave the lists that follow to the reader, which keeps all of them.
+    fn visit_bool<E>(self, _: bool) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_i64<E>(self, _: i64) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_u64<E>(self, _: u64) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_f64<E>(self, _: f64) -> Result<(), E> {
+        Ok(())
+    }
+
     fn visit_str<E>(self, _: &str) -> Result<(), E> {
         Ok(())
     }
@@ -182,6 +205,23 @@ mod tests {
             assert_eq!(too_long(body(most + 1).as_bytes()), Some(long), "{start}");
             assert_eq!(too_long(body(most).as_bytes()), None, "{start}");
         }
+        // A value of the wrong kind before the list.
+        for (start, item, most, long) in [
+            ("[0,", "{}", 127, TooLong::Batch),
+            ("[[],", "{}", 127, TooLong::Batch),
+            ("{\"requests\":[true,", "{}", 127, TooLong::Batch),
+            ("{\"query\":0,\"exclude_terms\":[", "\"a\"", 1024, TooLong::Words("exclude_terms")),
+            ("{\"query\":[],\"exclude_terms\":[", "\"a\"", 1024, TooLong::Words("exclude_terms")),
+            ("{\"exclude_terms\":1,\"query\":{\"terms\":[", "\"a\"", 1024, TooLong::Words("terms")),
+            // A search as a list of its values.
+            ("[null,{\"kind\":\"terms\",\"terms\":[", "\"a\"", 1024, TooLong::Words("terms")),
+            ("[[null,{\"kind\":\"terms\",\"terms\":[", "\"a\"", 1024, TooLong::Words("terms")),
+            ("[[null,null,1,0,{},[],[", "\"a\"", 1024, TooLong::Words("exclude_terms")),
+        ] {
+            let body = |n: usize| [&pad, start, &list(item, n), "!"].concat();
+            assert_eq!(too_long(body(most + 1).as_bytes()), Some(long), "{start}");
+            assert_eq!(too_long(body(most).as_bytes()), None, "{start}");
+        }
         for start in ["[", "{\"ids\":["] {
             let body = |n: usize| [&pad, start, &list("7", n), "!"].concat();
             assert_eq!(too_many_ids(body(1001).as_bytes()), Some(TooLong::Ids), "{start}");
@@ -193,6 +233,102 @@ mod tests {
             format!(r#"{{"exclude_terms":null,"query":null,"x":[{}]}}"#, list("1", 2000)),
         ] {
             assert_eq!(too_long(other.as_bytes()), None, "{other}");
+        }
+    }
+
+    struct Rng(u64);
+
+    impl Rng {
+        fn below(&mut self, n: usize) -> usize {
+            self.0 =
+                self.0.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963);
+            (self.0 >> 33) as usize % n
+        }
+
+        /// Any JSON, also where a search has something else.
+        fn json(&mut self, depth: usize) -> String {
+            let scalars = [
+                "0",
+                "-7",
+                "1.5",
+                "1e300",
+                "true",
+                "false",
+                "null",
+                "\"\"",
+                "\"a\\n\\u00e9\"",
+                "[]",
+                "{}",
+            ];
+            let kind = self.below(if depth == 0 { 6 } else { 9 });
+            let count = self.below(4);
+            match kind {
+                0..=5 => scalars[self.below(scalars.len())].to_owned(),
+                6 => format!("[{}]", self.many(count, |r| r.json(depth - 1))),
+                _ => format!("{{{}}}", self.many(count, |r| r.field(depth - 1))),
+            }
+        }
+
+        fn field(&mut self, depth: usize) -> String {
+            let names = ["q", "query", "terms", "needles", "exclude_terms", "requests", "ids", "x"];
+            format!("\"{}\" : {}", names[self.below(names.len())], self.json(depth))
+        }
+
+        fn many(&mut self, count: usize, mut one: impl FnMut(&mut Self) -> String) -> String {
+            (0..count).map(|_| one(self)).collect::<Vec<_>>().join(",")
+        }
+
+        /// Up to three fields, then `last`.
+        fn after_fields(&mut self, last: &str) -> String {
+            let before = self.below(4);
+            let before = self.many(before, |r| r.field(3) + ",").replace(",,", ",");
+            format!("{{{before}{last}")
+        }
+    }
+
+    /// Whatever comes before a list that is too long, it is found at its first item too many. Nothing
+    /// after that item is JSON.
+    #[test]
+    fn finds_a_long_list_after_any_json() {
+        let mut rng = Rng(5);
+        for round in 0..2_000 {
+            let item = |rng: &mut Rng| rng.json(1);
+            let is_get = round % 7 == 0;
+            let (most, long, start) = match rng.below(4) {
+                _ if is_get => (MAX_GET_DOCS, TooLong::Ids, rng.after_fields("\"ids\":[")),
+                0 => (MAX_MSEARCH_BATCH, TooLong::Batch, "[".to_owned()),
+                1 => (MAX_MSEARCH_BATCH, TooLong::Batch, rng.after_fields("\"requests\":[")),
+                2 => {
+                    let long = TooLong::Words("exclude_terms");
+                    (MAX_QUERY_WORDS, long, rng.after_fields("\"exclude_terms\":["))
+                }
+                _ => {
+                    let name = ["terms", "needles"][rng.below(2)];
+                    let query = rng.after_fields(&format!("\"{name}\":["));
+                    (
+                        MAX_QUERY_WORDS,
+                        TooLong::Words(name),
+                        rng.after_fields(&format!("\"query\":{query}")),
+                    )
+                }
+            };
+            // A search can stand alone or among others.
+            let count = rng.below(5);
+            let others = rng.many(count, |r| r.json(3) + ",").replace(",,", ",");
+            let start = match (long, rng.below(3)) {
+                (TooLong::Words(_), 0) => format!("[{others}{start}"),
+                (TooLong::Words(_), 1) => {
+                    rng.after_fields(&format!("\"requests\":[{others}{start}"))
+                }
+                _ => start,
+            };
+            let body = |rng: &mut Rng, n: usize| {
+                [&" ".repeat(LEAST_BYTES), &start, &rng.many(n, item), "!"].concat()
+            };
+            let find = if is_get { too_many_ids } else { too_long };
+            let (more, all) = (body(&mut rng, most + 1), body(&mut rng, most));
+            assert_eq!(find(more.as_bytes()), Some(long), "{}", more.trim_start());
+            assert_eq!(find(all.as_bytes()), None, "{}", all.trim_start());
         }
     }
 }
