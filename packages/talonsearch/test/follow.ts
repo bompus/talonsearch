@@ -584,6 +584,35 @@ export function databaseSuite(
     }, 30_000);
 
     test.skipIf(pg)(
+      "gets all of a GROUP_CONCAT",
+      () => {
+        db.exec("CREATE TABLE parts (id int, n int, part text)");
+        // 2 MB, past the limit of MariaDB too.
+        const part = "REPEAT('word ', 13000)";
+        db.exec(
+          `INSERT INTO parts VALUES ${Array.from({ length: 32 }, (_, i) => `(1, ${i}, CONCAT('part${i} ', ${part}))`).join(", ")}`,
+        );
+        const dir = project(`parts-${label}`, {
+          indexes: {
+            parts: {
+              source: {
+                url: "$DATABASE_URL",
+                query:
+                  "SELECT id, 'All' AS title, GROUP_CONCAT(part ORDER BY n SEPARATOR ' ') AS body FROM parts GROUP BY id",
+              },
+            },
+          },
+        });
+        expect(run(dir, ["sync"], { DATABASE_URL: db.url }).json.indexes[0].written).toBe(1);
+        // Without the document, which is too long to print.
+        const request = JSON.stringify({ q: "part0 AND part31" });
+        const found = run(dir, ["search", "parts", "--request", "-"], {}, request);
+        expect(found.json.total_hits).toBe(1);
+      },
+      30_000,
+    );
+
+    test.skipIf(pg)(
       "reads a table again when its columns have moved",
       async () => {
         db.exec(`CREATE TABLE kinds (id int PRIMARY KEY, title varchar(100), old char(3), alt varchar(100), c char(3), e enum('a','b'),

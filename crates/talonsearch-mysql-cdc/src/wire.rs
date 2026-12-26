@@ -880,6 +880,8 @@ pub fn query_rows(
     conn.stream.set_read_timeout(None)?;
     conn.exec_cmd(SQL_UTC)?;
     conn.exec_cmd("SET SESSION TRANSACTION READ ONLY")?;
+    // Past its limit, by default 1,024 bytes on MySQL, GROUP_CONCAT cuts text without an error.
+    conn.exec_cmd("SET SESSION group_concat_max_len = @@max_allowed_packet")?;
     conn.query_text_stream(sql, on_row).map(|_| ())
 }
 
