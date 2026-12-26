@@ -2,6 +2,7 @@
 
 use crate::checked::check_whole;
 use crate::memtable::whole_writes;
+use crate::own::file::OwnFile;
 use crate::schema::IndexSchema;
 use crate::segment::SEGMENT_FILES;
 use crate::shm::{ShmReader, ShmWriter};
@@ -170,6 +171,8 @@ pub fn inspect(frozen: &Path) -> io::Result<Contents> {
     let opened = TalonEngine::open_read_only_live(frozen)?;
     // One that is cut or missing does not keep an index from being opened.
     opened.snap.load().segments.iter().try_for_each(|seg| seg.check_found())?;
+    let segments = &opened.snap.load().segments;
+    segments.iter().filter_map(|segment| segment.own()).try_for_each(OwnFile::check)?;
     let (documents, schema) = (opened.sizes().documents, opened.schema().clone());
     Ok(Contents { generation, documents, schema })
 }

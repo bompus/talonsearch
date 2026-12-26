@@ -51,6 +51,7 @@ use crate::doc::{
     ScoreExplain, SearchHit, SearchRequest, SearchResponse, SortBy, TermExplain, MAX_SEARCH_LIMIT,
 };
 use crate::memtable::{bm25f_weighted_score, CanonicalKey, L0Exclude, L0Hit, L0Memtable};
+use crate::own::SortKey;
 use crate::schema::IndexSchema;
 use crate::segment::{CachedFilter, MmapSegment, SegmentTombstones};
 use crate::snippet::SnippetOpts;
@@ -407,7 +408,7 @@ impl<'a> Part<'a> {
     fn canonical_key(&self, h: &InternalHit) -> (CanonicalKey, u32) {
         if h.seg_idx == usize::MAX {
             let key = self.l0.canonical_key_at(h.internal_doc);
-            (key.unwrap_or((u32::MAX, u64::MAX, u32::MAX, h.ext_id)), 0)
+            (key.unwrap_or((u32::MAX, u64::MAX, u32::MAX, SortKey::default(), h.ext_id)), 0)
         } else {
             self.segments[h.seg_idx].canonical_key(h.internal_doc)
         }
@@ -1327,7 +1328,7 @@ fn order_equal(part: Part<'_>, hits: &mut [InternalHit], need: usize) {
         *hit = run.rest[0];
         run.rest = &run.rest[1..];
         match run.rest.first() {
-            Some(next) if next.internal_doc < run.alike_to => run.key.3 = next.ext_id,
+            Some(next) if next.internal_doc < run.alike_to => run.key.4 = next.ext_id,
             Some(next) => (run.key, run.alike_to) = key(next),
             None => {
                 runs.swap_remove(first);

@@ -1,0 +1,128 @@
+//! The own fields of documents in memory, and of those that a segment is made of.
+
+use super::filter::Check;
+use super::values::{empty_key, number_key, read_extra, text_key, SortKey, Values};
+use super::{FieldKind, OwnFields};
+use crate::doc::FilterSpec;
+use crate::segment::ArenaStrMap;
+use std::io;
+
+/// The values of some documents, a list for each field. Nothing when the index has no own fields.
+#[derive(Debug, Default)]
+pub(crate) struct Table {
+    pub(super) fields: Vec<Field>,
+}
+
+#[derive(Debug)]
+pub(super) struct Field {
+    pub(super) kind: FieldKind,
+    /// The different texts, in no order.
+    pub(super) texts: ArenaStrMap<()>,
+    /// The values of one document after another, in their order. Of a text its place in `texts`.
+    pub(super) values: Vec<f64>,
+    /// Where those of each document end.
+    pub(super) ends: Vec<u32>,
+}
+
+impl Field {
+    pub(super) fn of(&self, place: usize) -> &[f64] {
+        let start = place.checked_sub(1).map_or(0, |before| self.ends[before]);
+        &self.values[start as usize..self.ends[place] as usize]
+    }
+
+    fn number_of(&mut self, text: &str) -> usize {
+        self.texts.get_idx(text).unwrap_or_else(|| self.texts.insert(text, ()))
+    }
+}
+
+impl Table {
+    fn begin(&mut self, kinds: impl Iterator<Item = FieldKind>) {
+        if self.fields.is_empty() {
+            let new = |kind| Field {
+                kind,
+                texts: ArenaStrMap::with_capacity(0),
+                values: Vec::new(),
+                ends: Vec::new(),
+            };
+            self.fields = kinds.map(new).collect();
+        }
+    }
+
+    /// Adds a document with these extra fields. After an error it has what could be read.
+    pub(crate) fn push(&mut self, fields: &OwnFields, extra: &str) -> io::Result<()> {
+        if fields.is_empty() {
+            return Ok(());
+        }
+        self.begin(fields.iter().map(|(_, kind)| kind));
+        let mut is_full = false;
+        let done = read_extra(fields, extra, |at, values| {
+            let field = &mut self.fields[at];
+            match values {
+                Values::Texts(texts) => {
+                    for text in texts {
+                        let number = field.number_of(&text);
+                        field.values.push(number as f64);
+                    }
+                }
+                Values::Numbers(numbers) => field.values.extend(numbers),
+            }
+        });
+        for field in &mut self.fields {
+            // Leaves room for the longest document that can follow.
+            is_full |= field.values.len() > (u32::MAX / 2) as usize || field.texts.is_full();
+            field.ends.push(field.values.len() as u32);
+        }
+        if is_full {
+            return Err(io::Error::other("too many values of own fields at once"));
+        }
+        done.map_err(crate::invalid_input)
+    }
+
+    /// Adds the documents of another table after its own.
+    pub(crate) fn append(&mut self, other: &Self) {
+        self.begin(other.fields.iter().map(|field| field.kind));
+        for (field, new) in self.fields.iter_mut().zip(&other.fields) {
+            let base = field.values.len() as u32;
+            if new.kind == FieldKind::Text {
+                let texts = (0..new.texts.len()).map(|at| new.texts.text(at));
+                let numbers: Vec<f64> = texts.map(|text| field.number_of(text) as f64).collect();
+                field.values.extend(new.values.iter().map(|&value| numbers[value as usize]));
+            } else {
+                field.values.extend_from_slice(&new.values);
+            }
+            field.ends.extend(new.ends.iter().map(|end| base + end));
+        }
+    }
+
+    /// The conditions of a filter for the documents here.
+    pub(crate) fn checks(&self, filter: &FilterSpec) -> Vec<Check> {
+        let texts = |field: usize| self.fields.get(field).map(|field| &field.texts);
+        let check = |own| Check::new(own, |text| texts(own.field())?.get_idx(text));
+        filter.own.iter().map(check).collect()
+    }
+
+    /// Whether the document at a place passes all of `checks`.
+    #[inline]
+    pub(crate) fn passes(&self, place: u32, checks: &[Check]) -> bool {
+        checks.iter().all(|check| {
+            let field = self.fields.get(check.field);
+            check.passes(field.map_or(&[], |field| field.of(place as usize)))
+        })
+    }
+
+    /// As `sort_key_of` the document at a place.
+    pub(crate) fn sort_key(&self, place: u32) -> SortKey {
+        let mut key = empty_key(self.fields.iter().map(|field| field.kind));
+        for (part, field) in key.iter_mut().zip(&self.fields) {
+            let values = field.of(place as usize);
+            match (field.kind, values.first(), values.last()) {
+                (FieldKind::Text, Some(&first), _) => {
+                    *part = text_key(field.texts.text(first as usize));
+                }
+                (_, _, Some(&last)) => *part = number_key(Some(last)),
+                _ => {}
+            }
+        }
+        key
+    }
+}

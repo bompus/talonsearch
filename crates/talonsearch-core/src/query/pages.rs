@@ -6,6 +6,7 @@ use super::filter::{resolve_filter_cached, top_k_by_ext_id};
 use super::{documents, execute_search_multi_inner, rank, read_hits, Part, SearchedWords};
 use crate::combined::simplified;
 use crate::doc::{QueryKind, SearchHit, SearchRequest, SortBy};
+use crate::memtable::TableFilter;
 use crate::schema::IndexSchema;
 use crate::segment::{CachedFilter, MmapSegment, SegmentTombstones};
 use crate::{EngineCore, EngineSnapshot};
@@ -219,8 +220,9 @@ impl ById {
         }
         let mut in_memory: Vec<IdAndDoc> = Vec::new();
         for part in snap.l0.read().iter() {
+            let filter = TableFilter::new(part, &req.filter);
             let ids = (0..).zip(&part.docs).map(|(place, d)| (d.doc.id, place));
-            let wanted = ids.filter(|&(id, p)| is_after(id) && part.allows(p, &req.filter));
+            let wanted = ids.filter(|&(id, p)| is_after(id) && part.allows(p, &filter));
             in_memory.extend(wanted.map(|(id, place)| (id, part.base + place)));
         }
         in_memory.sort_unstable();

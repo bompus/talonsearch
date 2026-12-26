@@ -3,6 +3,7 @@ use super::profile::count_doc_block;
 use crate::checked::Checked;
 use crate::codec::{decode_block_docs, for_each_run, BLOCK_LEN};
 use crate::doc::{FacetCounts, FilterSpec, SortBy};
+use crate::own::{self, OwnFilter};
 use crate::segment::{CachedFilter, MmapSegment, SegmentTombstones};
 use bitpacking::{BitPacker, BitPacker4x};
 use roaring::RoaringBitmap;
@@ -17,8 +18,21 @@ pub(super) fn doc_range(docs: std::ops::Range<u32>) -> RoaringBitmap {
     all
 }
 
-/// Smallest-bitmap-first filter intersection (cached per segment in `resolve_filter_cached`).
+/// The documents that a filter allows, or `None` for all (cached per segment in
+/// `resolve_filter_cached`).
 pub fn build_filter_bitmap<'a>(
+    seg: &'a MmapSegment,
+    filter: &FilterSpec,
+) -> Option<Cow<'a, RoaringBitmap>> {
+    let built_in = build_built_in_bitmap(seg, filter);
+    if filter.own.is_empty() {
+        return built_in;
+    }
+    Some(Cow::Owned(own::segment::narrow(seg, &filter.own, built_in.map(Cow::into_owned))))
+}
+
+/// Smallest-bitmap-first intersection of all conditions but those on own fields.
+fn build_built_in_bitmap<'a>(
     seg: &'a MmapSegment,
     filter: &FilterSpec,
 ) -> Option<Cow<'a, RoaringBitmap>> {
@@ -354,8 +368,8 @@ pub(super) fn build_excluded_bitmap(
     docs_with_any(seg, BitPacker4x::new(), &metas, filter_bm, filter_range, &none)
 }
 
-/// Returns `Some(excluded_bitmap)` when `filter` contains ONLY `exclude_statuses` and/or
-/// `exclude_categories` (no positive tenant/status/category/year constraints), avoiding a full
+/// Returns `Some(excluded_bitmap)` when `filter` contains ONLY `exclude_statuses`,
+/// `exclude_categories` and own fields that leave out some documents (no positive tenant/status/category/year constraints), avoiding a full
 /// `0..doc_count` inclusion bitmap allocation.
 fn build_pure_exclusion_bitmap(seg: &MmapSegment, filter: &FilterSpec) -> Option<RoaringBitmap> {
     let has_positive = filter.tenant_id.is_some()
@@ -365,17 +379,19 @@ fn build_pure_exclusion_bitmap(seg: &MmapSegment, filter: &FilterSpec) -> Option
         || filter.category.is_some()
         || filter.categories.is_some()
         || filter.year_min.is_some()
-        || filter.year_max.is_some();
+        || filter.year_max.is_some()
+        || !filter.own.iter().all(OwnFilter::is_exclusion);
     if has_positive {
         return None;
     }
     let has_exclusions = filter.exclude_statuses.as_ref().is_some_and(|v| !v.is_empty())
-        || filter.exclude_categories.as_ref().is_some_and(|v| !v.is_empty());
+        || filter.exclude_categories.as_ref().is_some_and(|v| !v.is_empty())
+        || !filter.own.is_empty();
     if !has_exclusions {
         return None;
     }
+    let mut excl = own::segment::excluded(seg, &filter.own)?;
     let rm = seg.roaring();
-    let mut excl = RoaringBitmap::new();
     if let Some(ref ex_s) = filter.exclude_statuses {
         for s in ex_s {
             if let Some(bm) = rm.statuses.get(s) {

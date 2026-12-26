@@ -8,7 +8,7 @@ use bitpacking::{BitPacker, BitPacker4x};
 use std::io;
 use std::ops::Range;
 
-const BLOCK: usize = BitPacker4x::BLOCK_LEN;
+pub(crate) const BLOCK: usize = BitPacker4x::BLOCK_LEN;
 /// The bytes of a block's entry in the table: the least and the largest value, where its bytes are, how
 /// many bits a distance has, and how many decimals the values have.
 const ENTRY: usize = 8 + 8 + 4 + 1 + 1;
@@ -68,12 +68,13 @@ impl Entry {
     }
 }
 
-/// Packs the values of all documents, in order. None is NaN, and -0 is 0.
-pub(crate) fn pack(values: &[f64]) -> Vec<u8> {
+/// Packs values, in order. None is NaN, and -0 is 0.
+pub(crate) fn pack(values: &[f64]) -> io::Result<Vec<u8>> {
+    let too_many = |_| io::Error::other("a field has too many values for one segment");
     let packer = BitPacker4x::new();
     let blocks = values.len().div_ceil(BLOCK);
     let mut out = Vec::with_capacity(4 + blocks * ENTRY + values.len() * 2);
-    out.extend_from_slice(&(values.len() as u32).to_le_bytes());
+    out.extend_from_slice(&u32::try_from(values.len()).map_err(too_many)?.to_le_bytes());
     let mut data = Vec::new();
     for block in values.chunks(BLOCK) {
         let least = block.iter().copied().fold(f64::INFINITY, f64::min);
@@ -88,7 +89,7 @@ pub(crate) fn pack(values: &[f64]) -> Vec<u8> {
         };
         let packed =
             (0..=MOST_DECIMALS).find_map(|decimals| Some((decimals, distances(decimals)?)));
-        let at = data.len() as u32;
+        let at = u32::try_from(data.len()).map_err(too_many)?;
         let (bits, decimals) = if let Some((decimals, distances)) = packed {
             let bits = packer.num_bits(&distances);
             data.resize(data.len() + BLOCK / 8 * usize::from(bits), 0);
@@ -106,7 +107,7 @@ pub(crate) fn pack(values: &[f64]) -> Vec<u8> {
         out.extend_from_slice(&[bits, decimals]);
     }
     out.extend_from_slice(&data);
-    out
+    Ok(out)
 }
 
 /// The packed values, in memory or in a mapped file.
@@ -122,12 +123,16 @@ fn damaged() -> io::Error {
 }
 
 impl<'a> Column<'a> {
-    pub(crate) fn open(bytes: &'a [u8]) -> io::Result<Self> {
-        let (len, rest) = bytes.split_first_chunk().ok_or_else(damaged)?;
+    /// Bytes that `open` has taken before.
+    pub(crate) fn opened(bytes: &'a [u8]) -> Option<Self> {
+        let (len, rest) = bytes.split_first_chunk()?;
         let len = u32::from_le_bytes(*len) as usize;
-        let (entries, data) =
-            rest.split_at_checked(len.div_ceil(BLOCK) * ENTRY).ok_or_else(damaged)?;
-        let column = Self { len, entries, data };
+        let (entries, data) = rest.split_at_checked(len.div_ceil(BLOCK) * ENTRY)?;
+        Some(Self { len, entries, data })
+    }
+
+    pub(crate) fn open(bytes: &'a [u8]) -> io::Result<Self> {
+        let column = Self::opened(bytes).ok_or_else(damaged)?;
         // So that no search reads past the end.
         let mut end = 0;
         for block in 0..column.block_count() {
@@ -142,7 +147,7 @@ impl<'a> Column<'a> {
             }
             end += bytes;
         }
-        if end == data.len() {
+        if end == column.data.len() {
             Ok(column)
         } else {
             Err(damaged())
@@ -224,13 +229,15 @@ impl<'a> Column<'a> {
         entry.value((distance & ((1 << bits) - 1)) as u32)
     }
 
-    /// For each value a bit that says whether it is from `from` up to and including `to`.
-    pub(crate) fn in_range(&self, from: f64, to: f64) -> Vec<u64> {
-        let mut found = vec![0; self.len.div_ceil(64)];
+    /// Sets the bit of each value of some blocks that is from `from` up to and including `to`. `found`
+    /// has two words for each block.
+    pub(crate) fn find_range(&self, from: f64, to: f64, blocks: Range<usize>, found: &mut [u64]) {
         let mut distances = [0; BLOCK];
-        for block in 0..self.block_count() {
+        for (block, words) in blocks.zip(found.as_chunks_mut::<2>().0) {
             let (entry, len) = (self.entry(block), self.block_len(block));
-            if entry.most < from || entry.least > to {
+            // Also when a bound is NaN, which stands for a value that is not there.
+            let is_near = entry.most >= from && entry.least <= to;
+            if !is_near {
                 continue;
             }
             let all = if len == BLOCK { !0u128 } else { (1 << len) - 1 };
@@ -241,18 +248,48 @@ impl<'a> Column<'a> {
                 let is_in = |value: &[u8; 8]| (from..=to).contains(&f64::from_le_bytes(*value));
                 values.enumerate().fold(0, |bits, (at, v)| bits | u128::from(is_in(v)) << at)
             } else {
-                BitPacker4x::new().decompress(&self.data[entry.at..], &mut distances, entry.bits);
                 let Range { start, end } = entry.distances(from, to);
-                let is_in = |distance: u32| (start..end).contains(&u64::from(distance));
-                let bits = distances.iter().enumerate();
-                bits.fold(0, |bits, (at, &d)| bits | u128::from(is_in(d)) << at) & all
+                if start >= end {
+                    continue;
+                }
+                BitPacker4x::new().decompress(&self.data[entry.at..], &mut distances, entry.bits);
+                let (first, last) = (start as u32, (end - 1 - start) as u32);
+                bits_of(&distances.map(|d| u8::from(d.wrapping_sub(first) <= last))) & all
             };
-            found[block * 2] = bits as u64;
-            if let Some(high) = found.get_mut(block * 2 + 1) {
-                *high = (bits >> 64) as u64;
-            }
+            words[0] |= bits as u64;
+            words[1] |= (bits >> 64) as u64;
         }
-        found
+    }
+}
+
+/// One bit for each byte, which is 0 or 1.
+fn bits_of(bytes: &[u8; BLOCK]) -> u128 {
+    let eights = bytes.as_chunks::<8>().0.iter().enumerate();
+    eights.fold(0, |bits, (at, eight)| {
+        // Moves the lowest bit of each byte into the highest byte.
+        let byte = u64::from_le_bytes(*eight).wrapping_mul(0x0102_0408_1020_4080) >> 56;
+        bits | u128::from(byte) << (at * 8)
+    })
+}
+
+/// Reads single values of a column that are mostly close to each other.
+pub(crate) struct Reader<'a> {
+    column: Column<'a>,
+    block: usize,
+    values: [f64; BLOCK],
+}
+
+impl<'a> Reader<'a> {
+    pub(crate) const fn new(column: Column<'a>) -> Self {
+        Self { column, block: usize::MAX, values: [0.0; BLOCK] }
+    }
+
+    pub(crate) fn get(&mut self, at: usize) -> f64 {
+        if at / BLOCK != self.block {
+            self.block = at / BLOCK;
+            self.column.read_block(self.block, &mut self.values);
+        }
+        self.values[at % BLOCK]
     }
 }
 
@@ -296,7 +333,7 @@ mod tests {
     fn values_come_back_as_they_were() {
         for (name, values) in kinds() {
             for len in [0, 1, 127, 128, 129, 1000] {
-                let bytes = pack(&values[..len]);
+                let bytes = pack(&values[..len]).unwrap();
                 let column = Column::open(&bytes).unwrap();
                 assert_eq!(column.len(), len);
                 let mut read = Vec::new();
@@ -321,7 +358,7 @@ mod tests {
     fn a_range_finds_what_a_plain_comparison_finds() {
         let mut below = numbers(3);
         for (name, values) in kinds() {
-            let bytes = pack(&values);
+            let bytes = pack(&values).unwrap();
             let column = Column::open(&bytes).unwrap();
             for round in 0..300 {
                 let mut bound = || {
@@ -337,9 +374,11 @@ mod tests {
                 let (from, to) = match round {
                     0 => (f64::NEG_INFINITY, f64::INFINITY),
                     1 => (f64::INFINITY, f64::NEG_INFINITY),
+                    2 => (f64::NAN, f64::NAN),
                     _ => (bound(), bound()),
                 };
-                let found = column.in_range(from, to);
+                let mut found = vec![0; column.block_count() * 2];
+                column.find_range(from, to, 0..column.block_count(), &mut found);
                 for (at, &value) in values.iter().enumerate() {
                     let is_found = found[at / 64] >> (at % 64) & 1 == 1;
                     assert_eq!(
@@ -356,7 +395,8 @@ mod tests {
     fn usual_values_take_few_bytes() {
         let size = |wanted: &str| {
             let (_, values) = kinds().into_iter().find(|(name, _)| *name == wanted).unwrap();
-            (pack(&values).len() - 4 - values.len().div_ceil(BLOCK) * ENTRY) as f64 / 1000.0
+            (pack(&values).unwrap().len() - 4 - values.len().div_ceil(BLOCK) * ENTRY) as f64
+                / 1000.0
         };
         assert!(size("prices") < 2.6 && size("dates") < 3.7 && size("yes or no") < 0.2);
         assert!(size("one value") == 0.0 && size("thirds") <= 8.1);
@@ -365,13 +405,14 @@ mod tests {
     #[test]
     fn damaged_bytes_are_refused_or_give_other_values() {
         let (_, values) = kinds().swap_remove(9);
-        let right = pack(&values);
+        let right = pack(&values).unwrap();
         for at in 0..right.len() {
             for bit in [1, 128] {
                 let mut bytes = right.clone();
                 bytes[at] ^= bit;
                 if let Ok(column) = Column::open(&bytes) {
-                    let _ = column.in_range(1.0, 7.0);
+                    let blocks = 0..column.block_count();
+                    column.find_range(1.0, 7.0, blocks, &mut vec![0; column.block_count() * 2]);
                     (0..column.len()).for_each(|at| _ = column.get(at));
                 }
             }

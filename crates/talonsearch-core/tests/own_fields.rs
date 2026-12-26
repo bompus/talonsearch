@@ -1,0 +1,717 @@
+//! Filters on the caller's own fields find what a plain look at every document finds, however the
+//! documents are spread over segments and memory.
+
+use serde_json::{json, Map, Value};
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+use talonsearch_core::{
+    freeze, DocInput, DocMapper, FieldKind, FilterSpec, IndexSchema, SearchRequest, TalonEngine,
+};
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(name: &str) -> Self {
+        let p = std::env::temp_dir().join(format!("talon_own_{name}_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&p);
+        std::fs::create_dir_all(&p).unwrap();
+        Self(p)
+    }
+
+    fn at(&self, name: &str) -> PathBuf {
+        self.0.join(name)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+struct Rng(u64);
+
+impl Rng {
+    fn below(&mut self, n: usize) -> usize {
+        self.0 = self.0.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963);
+        (self.0 >> 33) as usize % n
+    }
+
+    fn one_in(&mut self, n: usize) -> bool {
+        self.below(n) == 0
+    }
+}
+
+/// A field of random documents: how its values are made, and how often a document has none or several.
+#[derive(Clone)]
+struct Field {
+    name: String,
+    kind: &'static str,
+    /// How many different values it can have.
+    different: usize,
+    none_in: usize,
+    several_in: usize,
+}
+
+impl Field {
+    fn random(rng: &mut Rng, at: usize) -> Self {
+        let often = [1, 2, 10, 1_000_000];
+        Self {
+            // In no order, so that the order of the settings is another one than that of the names.
+            name: format!("{}{at}", ["m", "a", "z", "ü \"x\""][rng.below(4)]),
+            kind: ["text", "number", "date", "boolean"][rng.below(4)],
+            different: [1, 3, 40, 1_500, 1_000_000][rng.below(5)],
+            none_in: often[rng.below(4)] + 1,
+            several_in: often[rng.below(4)] + 1,
+        }
+    }
+
+    /// A value as a program could send it.
+    fn value(&self, rng: &mut Rng) -> Value {
+        let n = rng.below(self.different);
+        match self.kind {
+            "text" => match n % 5 {
+                0 => json!(format!("value {n} of a longer kind")),
+                1 => json!(n),
+                2 => json!(format!("Ä{n}")),
+                _ => json!(format!("{n:x}")),
+            },
+            "number" => match rng.below(4) {
+                0 => json!((n as f64 / 100.0).to_string()),
+                1 if n % 7 == 0 => json!(n as f64 * 1.7e200),
+                2 if n % 11 == 0 => json!(-(n as i64)),
+                _ => json!(n as f64 / 100.0),
+            },
+            "date" => {
+                let seconds = 1_600_000_000 + n as u64 * 977;
+                match rng.below(3) {
+                    0 => json!(seconds),
+                    1 => json!(seconds * 1000 + n as u64 % 1000),
+                    _ => json!(format!(
+                        "20{:02}-{:02}-{:02}T10:00:00+02:00",
+                        n % 90,
+                        n % 12 + 1,
+                        n % 28 + 1
+                    )),
+                }
+            }
+            _ => [json!(n % 2 == 0), json!(n % 2), json!(["f", "t"][n % 2])][rng.below(3)].clone(),
+        }
+    }
+
+    fn values(&self, rng: &mut Rng) -> Value {
+        if rng.one_in(self.none_in) {
+            return [json!(null), json!([]), json!(""), json!([null])][rng.below(4)].clone();
+        }
+        if rng.one_in(self.several_in) {
+            return (0..rng.below(6)).map(|_| self.value(rng)).collect();
+        }
+        self.value(rng)
+    }
+
+    fn filter(&self, rng: &mut Rng) -> Value {
+        let list = |rng: &mut Rng| -> Value {
+            let count = [0, 1, 1, 2, 3, 12][rng.below(6)];
+            (0..count).map(|_| self.value(rng)).collect()
+        };
+        let ranges = matches!(self.kind, "number" | "date");
+        match rng.below(8) {
+            0 => json!({ "exists": rng.one_in(2) }),
+            1 => list(rng),
+            2 => json!({ "not": list(rng) }),
+            3 => json!({ "all": [self.value(rng), self.value(rng)] }),
+            4 => json!({ "all": [self.value(rng)], "not": [self.value(rng)] }),
+            5 | 6 if ranges => {
+                let mut range = json!({});
+                if !rng.one_in(3) {
+                    range["min"] = self.value(rng);
+                }
+                if range == json!({}) || !rng.one_in(3) {
+                    range["max"] = self.value(rng);
+                }
+                range
+            }
+            7 if self.kind == "date" => json!(["2020-09", "2021", "2020-09-13"][rng.below(3)]),
+            _ => self.value(rng),
+        }
+    }
+}
+
+/// The plain reading of a value, on its own and not with the code of the engine. Dates in milliseconds.
+#[derive(Debug, Clone, PartialEq, PartialOrd)]
+enum Plain {
+    Number(f64),
+    Text(String),
+}
+
+fn days_before(year: i64, month: i64, day: i64) -> i64 {
+    let is_leap = |y: i64| y % 4 == 0 && (y % 100 != 0 || y % 400 == 0);
+    let mut days: i64 = (1970..year).map(|y| if is_leap(y) { 366 } else { 365 }).sum();
+    let february = if is_leap(year) { 29 } else { 28 };
+    let months = [31, february, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+    days += months[..month as usize - 1].iter().sum::<i64>();
+    days + day - 1
+}
+
+/// The first and the last value that `value` stands for.
+fn plain(kind: &str, value: &Value) -> Option<(Plain, Plain)> {
+    let written = match value {
+        Value::Null => return None,
+        Value::String(s) if s.is_empty() => return None,
+        Value::String(s) => s.clone(),
+        other => other.to_string(),
+    };
+    let numbers = |a: f64, b: f64| Some((Plain::Number(a), Plain::Number(b)));
+    match kind {
+        "text" => Some((Plain::Text(written.clone()), Plain::Text(written))),
+        "number" => {
+            let n: f64 = written.parse().unwrap();
+            numbers(n + 0.0, n + 0.0)
+        }
+        "boolean" => {
+            let n = f64::from(matches!(written.as_str(), "true" | "1" | "t"));
+            numbers(n, n)
+        }
+        _ if value.is_number() => {
+            let n: f64 = written.parse().unwrap();
+            let n = if n < 1e11 { n * 1000.0 } else { n };
+            numbers(n, n)
+        }
+        _ => {
+            let part =
+                |at: std::ops::Range<usize>| written.get(at).map(|s| s.parse::<i64>().unwrap());
+            let (year, month, day) = (part(0..4).unwrap(), part(5..7), part(8..10));
+            let day_of = |y, m, d| days_before(y, m, d) as f64 * 86_400_000.0;
+            let start = day_of(year, month.unwrap_or(1), day.unwrap_or(1));
+            match (month, day) {
+                _ if written.len() > 10 => {
+                    numbers(start + 8.0 * 3_600_000.0, start + 8.0 * 3_600_000.0)
+                }
+                (Some(_), Some(_)) => numbers(start, start + 86_399_999.0),
+                (Some(12) | None, _) => numbers(start, day_of(year + 1, 1, 1) - 1.0),
+                (Some(m), None) => numbers(start, day_of(year, m + 1, 1) - 1.0),
+            }
+        }
+    }
+}
+
+fn list_of(value: &Value) -> Vec<Value> {
+    value.as_array().cloned().unwrap_or_else(|| vec![value.clone()])
+}
+
+/// Whether a document passes a filter on one field, by the words of the documentation.
+fn passes(kind: &str, has: &Value, wanted: &Value) -> bool {
+    let has: Vec<Plain> = list_of(has).iter().filter_map(|v| plain(kind, v)).map(|v| v.0).collect();
+    let is = |wanted: &Value| {
+        let (from, to) = plain(kind, wanted).unwrap();
+        has.iter().any(|v| from <= *v && *v <= to)
+    };
+    let Value::Object(wanted) = wanted else {
+        return list_of(wanted).iter().any(is);
+    };
+    let range = (wanted.get("min"), wanted.get("max"));
+    let in_range = |v: &Plain| {
+        range.0.is_none_or(|min| plain(kind, min).unwrap().0 <= *v)
+            && range.1.is_none_or(|max| *v <= plain(kind, max).unwrap().1)
+    };
+    wanted.get("exists").is_none_or(|exists| *exists == json!(!has.is_empty()))
+        && wanted.get("all").is_none_or(|all| list_of(all).iter().all(is))
+        && wanted.get("not").is_none_or(|not| !list_of(not).iter().any(is))
+        && (range == (None, None) || has.iter().any(in_range))
+}
+
+/// Every document as it was sent, and as the engine reads it.
+type Docs = BTreeMap<u64, (Map<String, Value>, DocInput)>;
+
+fn has_all(doc: &Map<String, Value>, fields: &[Field], filter: &Map<String, Value>) -> bool {
+    filter.iter().all(|(name, wanted)| match name.as_str() {
+        "tenant_id" | "status" => doc[name] == *wanted,
+        "year_min" => doc["year"].as_u64() >= wanted.as_u64(),
+        _ => {
+            let kind = fields.iter().find(|f| f.name == *name).unwrap().kind;
+            passes(kind, doc.get(name).unwrap_or(&Value::Null), wanted)
+        }
+    })
+}
+
+fn random_filter(rng: &mut Rng, fields: &[Field]) -> Map<String, Value> {
+    let mut filter = Map::new();
+    if rng.one_in(3) {
+        filter.insert("tenant_id".into(), json!(rng.below(4)));
+    }
+    if rng.one_in(6) {
+        filter.insert("status".into(), json!(["open", "done"][rng.below(2)]));
+    }
+    if rng.one_in(6) {
+        filter.insert("year_min".into(), json!(2020 + rng.below(4)));
+    }
+    for _ in 0..rng.below(4) {
+        let field = &fields[rng.below(fields.len())];
+        filter.insert(field.name.clone(), field.filter(rng));
+    }
+    filter
+}
+
+fn request(engine: &TalonEngine, query: &str, filter: &Value, sort: &str) -> SearchRequest {
+    let mut wanted = json!({
+        "query": query, "filter": filter, "limit": 1000, "need_exact_total": true, "sort_by": sort,
+    });
+    engine.mapper().rewrite_search(&mut wanted).unwrap();
+    let parsed: talonsearch_core::ParsedSearchRequest = serde_json::from_value(wanted).unwrap();
+    parsed.into_search_request(engine.mapper()).unwrap()
+}
+
+/// What a search finds must be the documents that pass, for every way that a search takes.
+fn assert_finds(engine: &TalonEngine, docs: &Docs, fields: &[Field], filter: &Map<String, Value>) {
+    let given = Value::Object(filter.clone());
+    let read: FilterSpec = engine.mapper().read_filter(given.clone()).unwrap();
+    let mut right: BTreeSet<u64> = BTreeSet::new();
+    for (&id, (doc, read_doc)) in docs {
+        let is_right = has_all(doc, fields, filter);
+        // The engine's own look at one document, which a sync takes for its scope.
+        if id % 5 == 0 {
+            assert_eq!(read.matches_doc(read_doc), is_right, "{given} on {doc:?}");
+        }
+        if is_right {
+            right.insert(id);
+        }
+    }
+    let has = |id: &&u64, word: &str| docs[*id].0["title"].as_str().unwrap().contains(word);
+    for (query, sort) in [
+        ("*", "relevance"),
+        ("common", "relevance"),
+        ("rare", "relevance"),
+        ("*", "id_asc"),
+        ("common | rare", "id_desc"),
+    ] {
+        let found = engine.search(&request(engine, query, &given, sort)).unwrap();
+        let wanted: Vec<u64> = match query {
+            "*" => right.iter().copied().collect(),
+            "common | rare" => {
+                right.iter().filter(|id| has(id, "common") || has(id, "rare")).copied().collect()
+            }
+            word => right.iter().filter(|id| has(id, word)).copied().collect(),
+        };
+        assert_eq!(found.total_hits as usize, wanted.len(), "{query} {sort} {given}");
+        let ids: BTreeSet<u64> = found.hits.iter().map(|hit| hit.id).collect();
+        assert_eq!(ids.len(), wanted.len().min(1000));
+        assert!(ids.iter().all(|id| wanted.binary_search(id).is_ok()), "{query} {sort} {given}");
+    }
+}
+
+fn schema(fields: &[Field]) -> IndexSchema {
+    let filters: Vec<String> =
+        fields.iter().map(|f| format!("{}: \"{}\"", json!(f.name), f.kind)).collect();
+    serde_json::from_str(&format!("{{\"filters\": {{{}}}}}", filters.join(", "))).unwrap()
+}
+
+fn random_doc(rng: &mut Rng, id: u64, fields: &[Field]) -> Map<String, Value> {
+    let mut doc = json!({
+        "id": id,
+        "title": if rng.one_in(20) { "rare common" } else if rng.one_in(3) { "other" } else { "common" },
+        "tenant_id": rng.below(4),
+        "status": (["open", "done"][rng.below(2)]),
+        "year": 2020 + rng.below(5),
+    });
+    for field in fields {
+        if !rng.one_in(9) {
+            doc[&field.name] = field.values(rng);
+        }
+    }
+    doc.as_object().unwrap().clone()
+}
+
+#[test]
+fn filters_find_what_a_look_at_every_document_finds() {
+    let dir = TempDir::new("random");
+    let threads: Vec<_> = (0..14u64)
+        .map(|part| {
+            let root = dir.at(&part.to_string());
+            std::thread::spawn(move || {
+                for round in 0..3 {
+                    round_of_changes(&root.join(round.to_string()), part * 100 + round);
+                }
+            })
+        })
+        .collect();
+    for thread in threads {
+        thread.join().unwrap();
+    }
+}
+
+/// Random settings, documents and changes, and random filters after every step.
+fn round_of_changes(root: &Path, seed: u64) {
+    let mut rng = Rng(seed);
+    let count = [1, 2, 3, 8][rng.below(4)];
+    let fields: Vec<Field> = (0..count).map(|at| Field::random(&mut rng, at)).collect();
+    std::fs::create_dir_all(root).unwrap();
+    let mut docs = Docs::new();
+    let mapper = DocMapper::new(&schema(&fields));
+    let new = |rng: &mut Rng, docs: &mut Docs, count: usize| -> Vec<u8> {
+        let ids = 6_000;
+        let mut new = Vec::new();
+        for _ in 0..count {
+            let id = rng.below(ids) as u64;
+            new.push(random_doc(rng, id, &fields));
+        }
+        for doc in &new {
+            docs.insert(doc["id"].as_u64().unwrap(), (doc.clone(), mapper.read_doc(doc).unwrap()));
+        }
+        serde_json::to_vec(&new).unwrap()
+    };
+    let lines = |json: Vec<u8>| {
+        let docs: Vec<Value> = serde_json::from_slice(&json).unwrap();
+        docs.iter().map(Value::to_string).collect::<Vec<_>>().join("\n")
+    };
+    let first = [0, 700, 3_000][rng.below(3)];
+    let file = root.join("docs.jsonl");
+    std::fs::write(&file, lines(new(&mut rng, &mut docs, first))).unwrap();
+    let path = root.join("index");
+    let built = TalonEngine::build_and_open_with_schema(&file, &path, schema(&fields), 3);
+    let mut engine = built.unwrap().0;
+    for step in 0..9 {
+        match step {
+            0 => {}
+            // In memory.
+            1 | 5 => {
+                let count = 1 + rng.below(900);
+                let docs = new(&mut rng, &mut docs, count);
+                engine.upsert(engine.mapper().parse_docs(&docs).unwrap()).unwrap();
+            }
+            2 | 6 => {
+                engine.flush_l0(3).unwrap();
+            }
+            3 => {
+                let gone: Vec<u64> = (0..rng.below(800)).map(|_| rng.below(6_000) as u64).collect();
+                engine.delete_batch_live(&gone).unwrap();
+                docs.retain(|id, _| !gone.contains(id));
+            }
+            4 => {
+                let mut changes = Vec::new();
+                for _ in 0..rng.below(300) {
+                    let id = rng.below(6_000) as u64;
+                    let field = &fields[rng.below(fields.len())];
+                    let Some((doc, read)) = docs.get_mut(&id) else { continue };
+                    let value = field.values(&mut rng);
+                    doc.insert(field.name.clone(), value.clone());
+                    *read = mapper.read_doc(doc).unwrap();
+                    changes.push(json!({ "id": id, &field.name: value }));
+                }
+                if !changes.is_empty() {
+                    let changes = serde_json::to_vec(&changes).unwrap();
+                    engine.update(&engine.mapper().parse_patches(&changes).unwrap()).unwrap();
+                }
+            }
+            7 => {
+                engine.compact(3).unwrap();
+            }
+            _ => {
+                let docs = new(&mut rng, &mut docs, 100);
+                engine.upsert(engine.mapper().parse_docs(&docs).unwrap()).unwrap();
+                drop(engine);
+                engine = TalonEngine::open(&path).unwrap();
+            }
+        }
+        for _ in 0..12 {
+            let filter = random_filter(&mut rng, &fields);
+            assert_finds(&engine, &docs, &fields, &filter);
+        }
+    }
+    for (id, (doc, _)) in docs.iter().take(50) {
+        let hit = engine
+            .search(&request(&engine, "*", &json!({ "tenant_id": doc["tenant_id"] }), "id_asc"))
+            .unwrap();
+        assert!(hit.total_hits > 0);
+        let stored = talonsearch_core::Mapped {
+            mapper: engine.mapper().clone(),
+            inner: engine.get_doc(*id).unwrap().unwrap(),
+        };
+        let stored = serde_json::to_value(&stored).unwrap();
+        for field in &fields {
+            assert_eq!(stored.get(&field.name), doc.get(&field.name), "comes back as it was sent");
+        }
+    }
+    // A reader beside the writer, and a copy.
+    let reader = TalonEngine::open_read_only_live(&path).unwrap();
+    let frozen = freeze::freeze(&path, &root.join("copy")).unwrap();
+    assert_eq!(frozen.documents, docs.len());
+    let copy = TalonEngine::open(&root.join("copy")).unwrap();
+    let filter = random_filter(&mut rng, &fields);
+    assert_finds(&reader, &docs, &fields, &filter);
+    assert_finds(&copy, &docs, &fields, &filter);
+}
+
+const PRODUCTS: &str = r#"{"filters": {"brand": "text", "tags": "text", "price": "number", "created_at": "date", "in_stock": "boolean"}}"#;
+
+fn products(dir: &Path, count: u64) -> TalonEngine {
+    let engine = TalonEngine::create_empty(dir, serde_json::from_str(PRODUCTS).unwrap()).unwrap();
+    write(&engine, 0..count);
+    engine
+}
+
+fn product(id: u64) -> Value {
+    json!({
+        "id": id, "title": format!("thing {id}"), "tenant_id": id % 3, "brand": format!("brand {}", id % 7),
+        "tags": ([json!(["new"]), json!(["new", "sale"]), json!([])][id as usize % 3]), "price": id as f64 / 4.0,
+        "created_at": 1_700_000_000 + id * 1000, "in_stock": id % 2 == 0,
+    })
+}
+
+fn write(engine: &TalonEngine, ids: std::ops::Range<u64>) {
+    let docs = serde_json::to_vec(&ids.map(product).collect::<Vec<_>>()).unwrap();
+    engine.upsert(engine.mapper().parse_docs(&docs).unwrap()).unwrap();
+}
+
+fn count(engine: &TalonEngine, filter: Value) -> u64 {
+    engine.search(&request(engine, "*", &filter, "relevance")).unwrap().total_hits
+}
+
+#[test]
+fn settings_that_cannot_work_are_refused_by_name() {
+    let read = |filters: &str| -> Result<(), String> {
+        let schema =
+            format!(r#"{{"fields": {{"id": "sku", "status": "state"}}, "filters": {filters}}}"#);
+        serde_json::from_str::<IndexSchema>(&schema).map_err(|e| e.to_string())?.validate()
+    };
+    for (filters, wanted) in [
+        (
+            r#"{"price": "float"}"#,
+            r#"`filters.price` takes "text", "number", "date" or "boolean", not "float""#,
+        ),
+        (r#"{"price": 1}"#, "`filters.price` takes"),
+        (r#"{"a": "text", "a": "text"}"#, "`filters` has `a` twice"),
+        (r#"["brand"]"#, "`filters` as an object such as"),
+        (r#"{"": "text"}"#, "cannot be empty"),
+        (r#"{"sku": "text"}"#, "`filters.sku`: `sku` is the ID"),
+        (r#"{"id": "text"}"#, "`filters.id`: `id` is the ID"),
+        (
+            r#"{"tenant_id": "number"}"#,
+            "`filters.tenant_id`: searches can filter by `tenant_id` already",
+        ),
+        (r#"{"tenant_ids": "number"}"#, "`filters.tenant_ids`: searches"),
+        (r#"{"state": "text"}"#, "`filters.state`: searches"),
+        (r#"{"year": "number"}"#, "`filters.year`: searches"),
+        (r#"{"relevance": "number"}"#, "`filters.relevance`"),
+        (r#"{"-price": "number"}"#, "`filters.-price`"),
+    ] {
+        let error = read(filters).unwrap_err();
+        assert!(error.contains(wanted), "{filters}: {error}");
+    }
+    let many = |n: usize| {
+        let fields: Vec<String> = (0..n).map(|i| format!(r#""f{i}": "text""#)).collect();
+        read(&format!("{{{}}}", fields.join(",")))
+    };
+    assert_eq!(many(128), Ok(()));
+    assert_eq!(many(129).unwrap_err(), "`filters` has 129 fields; the most is 128");
+    // A field that is searched can also be one to filter by.
+    assert_eq!(read(r#"{"title": "text", "brand": "text"}"#), Ok(()));
+}
+
+#[test]
+fn documents_and_filters_that_do_not_fit_are_refused_by_name() {
+    let dir = TempDir::new("refused");
+    let engine = products(&dir.at("index"), 10);
+    for (doc, wanted) in [
+        (json!({"id": 1, "price": "cheap"}), "(id 1): `price` must be a number, got \"cheap\""),
+        (json!({"id": 1, "created_at": 2024}), "`created_at` must be a date, got 2024"),
+        (json!({"id": 1, "in_stock": "maybe"}), "`in_stock` must be true or false"),
+        (json!({"id": 1, "brand": {"name": "x"}}), "`brand` must be text, not an object"),
+        (
+            json!({"id": 1, "brand": "x".repeat(4097)}),
+            "`brand` has a value of 4097 bytes; the most is 4096",
+        ),
+        (
+            json!({"id": 1, "price": 9_007_199_254_740_993_u64}),
+            "`price` is 9007199254740993, which has more digits",
+        ),
+        (json!({"id": 1, "brnad": "x"}), "unknown field `brnad`; did you mean `brand`?"),
+    ] {
+        let error = engine.mapper().parse_docs(&serde_json::to_vec(&[&doc]).unwrap()).unwrap_err();
+        assert!(error.contains(wanted), "{error}");
+        let patch = engine.mapper().parse_patches(&serde_json::to_vec(&[&doc]).unwrap()).unwrap();
+        assert!(engine
+            .update(&patch)
+            .unwrap_err()
+            .to_string()
+            .contains(&wanted.replace("(id 1): ", "")));
+    }
+    let js = engine.mapper().for_javascript();
+    let rounded = js.parse_docs(br#"[{"id": 1, "brand": 9007199254740992}]"#).unwrap_err();
+    assert!(rounded.contains("`brand`") && rounded.contains("rounded"), "{rounded}");
+    assert!(js.read_filter(json!({"price": 1e17})).unwrap_err().contains("rounded"));
+    let refused = |filter: Value| engine.mapper().read_filter(filter).unwrap_err();
+    assert!(refused(json!({"pirce": 1}))
+        .contains("unknown filter field `pirce`; did you mean `price`?"));
+    assert!(refused(json!({"title": 1})).contains("cannot filter on `title`; filterable fields are tenant_id, category, status, year, brand, tags, price, created_at, in_stock"));
+    assert!(refused(json!({"own": []})).contains("unknown filter field `own`"));
+
+    // A program that writes documents without the mapper gets the same answer, and nothing is written.
+    let mut doc = engine.get_doc(3).unwrap().unwrap();
+    doc.extra = r#"{"price": "cheap"}"#.into();
+    let before = engine.sizes().documents;
+    for error in [
+        engine.upsert(vec![doc.clone()]).unwrap_err(),
+        engine.ingest_segment_from_docs(&[doc], 1).unwrap_err(),
+    ] {
+        assert!(error.to_string().contains("`price` must be a number"), "{error}");
+    }
+    assert_eq!((engine.sizes().documents, count(&engine, json!({"price": 0.75}))), (before, 1));
+}
+
+#[test]
+fn an_index_opens_only_with_the_same_own_fields_in_the_same_order() {
+    let dir = TempDir::new("reopen");
+    let path = dir.at("index");
+    drop(products(&path, 5));
+    let open = |filters: &str| {
+        TalonEngine::open_or_create(&path, serde_json::from_str(filters).unwrap()).map(drop)
+    };
+    open(PRODUCTS).unwrap();
+    open("{}").unwrap();
+    let other = open(r#"{"filters": {"brand": "text"}}"#).unwrap_err();
+    assert!(other.to_string().contains("`filters`"), "{other}");
+    assert_eq!(
+        TalonEngine::open(&path).unwrap().schema().filters.iter().last(),
+        Some(("in_stock", FieldKind::Boolean))
+    );
+}
+
+#[test]
+fn a_sync_deletes_only_what_its_filter_allows() {
+    let dir = TempDir::new("sync");
+    let engine = products(&dir.at("index"), 6_000);
+    write(&engine, 5_900..6_100);
+    let scope = json!({"brand": "brand 3", "price": {"max": 1000}});
+    let scoped = count(&engine, scope.clone());
+    let token = engine.sync_begin(engine.mapper().read_filter(scope).unwrap()).unwrap();
+    let docs = |ids: &[u64]| {
+        let docs: Vec<Value> = ids.iter().map(|&id| product(id)).collect();
+        engine.mapper().parse_docs(&serde_json::to_vec(&docs).unwrap()).unwrap()
+    };
+    assert!(engine.sync_put(&token, docs(&[4])).unwrap_err().to_string().contains("outside"));
+    assert_eq!(engine.sync_put(&token, docs(&[3, 10])).unwrap().unchanged, 2);
+    let report = engine.sync_commit(&token, false).unwrap();
+    assert_eq!(report.deleted as u64, scoped - 2);
+    assert_eq!(engine.sizes().documents as u64, 6_100 - scoped + 2);
+    assert_eq!(
+        count(&engine, json!({"brand": "brand 3"})),
+        2 + count(&engine, json!({"brand": "brand 3", "price": {"min": 1000.25}}))
+    );
+}
+
+/// Documents with the same score come in the order of the disk, wherever they are.
+#[test]
+fn equal_documents_keep_their_order_in_memory_and_in_segments() {
+    let dir = TempDir::new("order");
+    let schema = r#"{"filters": {"price": "number", "brand": "text", "x": "text"}}"#;
+    let ids = |engine: &TalonEngine| -> Vec<u64> {
+        let hits = engine.search(&request(engine, "same", &json!({}), "relevance")).unwrap().hits;
+        hits.iter().map(|hit| hit.id).collect()
+    };
+    let mut rng = Rng(5);
+    let docs: Vec<Value> = (0..900u64)
+        .map(|id| {
+            json!({
+                "id": id, "title": "same", "tenant_id": rng.below(2), "status": (["", "open"][rng.below(2)]),
+                "price": ([json!(null), json!(-1), json!(0.5), json!([3, 7]), json!(5)][rng.below(5)]),
+                "brand": ([json!(null), json!("a long name of a brand"), json!(["b", "a"]), json!("b")][rng.below(4)]),
+                "x": rng.below(100),
+            })
+        })
+        .collect();
+    let open = |name: &str| {
+        TalonEngine::create_empty(&dir.at(name), serde_json::from_str(schema).unwrap()).unwrap()
+    };
+    let add = |engine: &TalonEngine, docs: &[Value]| {
+        engine
+            .upsert(engine.mapper().parse_docs(&serde_json::to_vec(docs).unwrap()).unwrap())
+            .unwrap();
+    };
+    let memory = open("memory");
+    add(&memory, &docs);
+    let wanted = ids(&memory);
+    let place = |v: &Value| match v {
+        Value::Null => (2, 0.0),
+        Value::Array(_) => (1, -7.0),
+        v => (1, -v.as_f64().unwrap()),
+    };
+    let head = |id: u64| {
+        let doc = &docs[id as usize];
+        (doc["tenant_id"].as_u64(), doc["status"] != "", place(&doc["price"]))
+    };
+    assert_eq!(wanted.len(), 900);
+    assert!(wanted.windows(2).all(|w| head(w[0]) <= head(w[1])));
+    let parts = open("parts");
+    for part in docs.chunks(250) {
+        add(&parts, part);
+        if part.len() == 250 {
+            parts.flush_l0(2).unwrap();
+        }
+    }
+    assert_eq!(ids(&parts), wanted);
+    parts.compact(2).unwrap();
+    assert_eq!(ids(&parts), wanted);
+}
+
+/// Of the first segment of an index.
+fn file_of(index: &Path, name: &str) -> PathBuf {
+    let mut dirs: Vec<PathBuf> = std::fs::read_dir(index)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.is_dir())
+        .collect();
+    dirs.sort();
+    dirs[0].join(name)
+}
+
+#[test]
+fn an_index_without_own_fields_has_no_file_for_them() {
+    let dir = TempDir::new("plain");
+    let engine = TalonEngine::create_empty(&dir.at("index"), IndexSchema::default()).unwrap();
+    engine.upsert(engine.mapper().parse_docs(br#"[{"id": 1, "title": "x"}]"#).unwrap()).unwrap();
+    engine.compact(1).unwrap();
+    let root = dir.at("index");
+    assert!(!file_of(&root, "fields.bin").exists());
+    assert!(!std::fs::read_to_string(file_of(&root, "meta.json")).unwrap().contains("own"));
+    assert!(!std::fs::read_to_string(root.join("schema.json")).unwrap().contains("filters"));
+}
+
+#[test]
+fn damage_is_noticed_and_a_merge_repairs_it() {
+    let dir = TempDir::new("damage");
+    let root = dir.at("index");
+    let engine = products(&root, 4_200);
+    let all = json!({"brand": {"not": "brand 1"}, "tags": {"not": "sale"}, "price": {"min": 0}, "created_at": {"exists": true}, "in_stock": [true, false]});
+    let right = count(&engine, all.clone());
+    drop(engine);
+    let path = file_of(&root, "fields.bin");
+    let bytes = std::fs::read(&path).unwrap();
+    let mut rng = Rng(9);
+    // Every byte of a small file is tried beside the code that reads it.
+    for round in 0..16 {
+        let mut wrong = bytes.clone();
+        let at = if round < 4 { round * 40 } else { rng.below(bytes.len()) };
+        wrong[at] ^= 1 << rng.below(8);
+        std::fs::write(&path, &wrong).unwrap();
+        // A segment that opens has a right head. Then no document passes a condition on the damaged
+        // field, not even one that leaves out others.
+        if let Ok(engine) = TalonEngine::open_read_only_live(&root) {
+            assert_eq!(count(&engine, all.clone()), 0, "at {at}");
+        }
+        freeze::inspect(&root).unwrap_err();
+    }
+    for len in [0, 3, 19, 100, bytes.len() - 1] {
+        std::fs::write(&path, &bytes[..len]).unwrap();
+        TalonEngine::open(&root).unwrap_err();
+    }
+    std::fs::remove_file(&path).unwrap();
+    assert!(TalonEngine::open(&root).unwrap_err().to_string().contains("fields.bin"));
+    let mut wrong = bytes.clone();
+    wrong[bytes.len() - 5] ^= 4;
+    std::fs::write(&path, &wrong).unwrap();
+    let engine = TalonEngine::open(&root).unwrap();
+    // A second segment, so that there is something to merge.
+    write(&engine, 0..1);
+    engine.compact(2).unwrap();
+    assert_eq!(count(&engine, all), right);
+}

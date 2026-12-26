@@ -1331,7 +1331,7 @@ pub(super) fn search_memory(
                 if let Some(facets) = &mut facets {
                     facets.add(doc);
                 }
-                page.offer(table.base + place, doc, from_whole_score(sum), None);
+                page.offer(table, place, from_whole_score(sum), None);
             },
         );
     }

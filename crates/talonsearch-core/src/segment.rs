@@ -8,6 +8,8 @@ use crate::dict::{build_dicts, TermDict, TermMeta};
 use crate::doc::{deserialize_null_default, DocInput, FilterSpec};
 use crate::infix::InfixDict;
 use crate::memtable::{canonical_key, CanonicalKey};
+use crate::own::file::OwnFile;
+use crate::own::{self, sort_key_of, OwnFields, SortKey, Table};
 use crate::schema::IndexSchema;
 use crate::source::Waves;
 use parking_lot::{Mutex, RwLock};
@@ -313,6 +315,9 @@ pub struct SegmentMeta {
     /// Whether the segment was written with `sums.bin`, so that one without it is damaged.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) has_sums: bool,
+    /// How many own fields the segment has, which are in `fields.bin`.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub own_fields: u32,
 }
 
 #[expect(clippy::trivially_copy_pass_by_ref, reason = "serde passes a reference")]
@@ -407,7 +412,8 @@ impl<'a> DocInputBorrowed<'a> {
 
 /// Contiguous byte-arena open-addressed string map (`O(1)` lookup, zero per-string `String`
 /// heap allocations or drops; eliminates ~1M+ `malloc`/`free` calls during segment builds).
-struct ArenaStrMap<V> {
+#[derive(Debug)]
+pub(crate) struct ArenaStrMap<V> {
     bytes: Vec<u8>,
     entries: Vec<(u32, u32, V)>,
     /// Power-of-two linear-probing table storing `entry_idx + 1` (`0` = empty).
@@ -415,7 +421,7 @@ struct ArenaStrMap<V> {
 }
 
 impl<V> ArenaStrMap<V> {
-    fn with_capacity(cap_entries: usize) -> Self {
+    pub(crate) fn with_capacity(cap_entries: usize) -> Self {
         let slots = (cap_entries.max(64) * 2).next_power_of_two();
         Self {
             bytes: Vec::with_capacity(cap_entries * 10),
@@ -430,7 +436,7 @@ impl<V> ArenaStrMap<V> {
     }
 
     #[inline]
-    fn get_idx(&self, s: &str) -> Option<usize> {
+    pub(crate) fn get_idx(&self, s: &str) -> Option<usize> {
         let sb = s.as_bytes();
         let mask = self.table.len() - 1;
         let mut slot = Self::hash_str(sb) & mask;
@@ -469,7 +475,7 @@ impl<V> ArenaStrMap<V> {
     }
 
     #[inline]
-    fn insert(&mut self, s: &str, val: V) -> usize {
+    pub(crate) fn insert(&mut self, s: &str, val: V) -> usize {
         if (self.entries.len() + 1) * 2 >= self.table.len() {
             self.grow();
         }
@@ -488,6 +494,21 @@ impl<V> ArenaStrMap<V> {
         idx
     }
 
+    pub(crate) const fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// The word at a place.
+    pub(crate) fn text(&self, at: usize) -> &str {
+        let (start, end, _) = self.entries[at];
+        text(&self.bytes[start as usize..end as usize])
+    }
+
+    /// Whether another word may have no room, as places in `bytes` have 32 bits.
+    pub(crate) const fn is_full(&self) -> bool {
+        self.bytes.len() > (u32::MAX / 2) as usize
+    }
+
     fn into_flat(self) -> (Vec<u8>, Vec<(u32, u32, V)>) {
         (self.bytes, self.entries)
     }
@@ -502,6 +523,7 @@ struct ChunkDocs {
     statuses: FxHashMap<String, Vec<u32>>,
     categories: FxHashMap<String, Vec<u32>>,
     years: FxHashMap<u32, Vec<u32>>,
+    own: Table,
 }
 
 /// The words of a chunk of documents, or of a segment that is merged.
@@ -787,6 +809,7 @@ pub(crate) const SEGMENT_FILES: &[&str] = &[
     "roaring.bin",
     "dict.zst",
     "infix.zst",
+    own::file::FILE,
     "meta.json",
     // Of the files above, so it comes last.
     "sums.bin",
@@ -864,6 +887,9 @@ pub fn build_empty_segment(index_dir: &Path, schema: &IndexSchema) -> io::Result
         &mut FxHashMap::default(),
         &mut FxHashMap::default(),
     )?;
+    if !schema.filters.is_empty() {
+        own::file::write(index_dir, &schema.filters, 0, Vec::new())?;
+    }
     let (term_dict, infix_dict) = build_dicts(&[], &[], &[]);
     fs::write(index_dir.join("dict.zst"), term_dict.serialize_zstd()?)?;
     fs::write(index_dir.join("infix.zst"), infix_dict.pack()?)?;
@@ -878,6 +904,7 @@ pub fn build_empty_segment(index_dir: &Path, schema: &IndexSchema) -> io::Result
         raw_bytes: 0,
         word_rules: WORD_RULES,
         has_sums: true,
+        own_fields: schema.filters.len() as u32,
     };
     fs::write(
         index_dir.join("meta.json"),
@@ -1098,7 +1125,7 @@ fn write_segment(
     raw_bytes: u64,
     pool: &rayon::ThreadPool,
     threads: usize,
-    chunks: Vec<ChunkDocs>,
+    mut chunks: Vec<ChunkDocs>,
     lens: &[[u16; 3]],
     tables: Vec<WordTable>,
     lists: Lists<'_>,
@@ -1128,6 +1155,8 @@ fn write_segment(
     let num_s = (threads * 2).clamp(16, 64);
     let block_size = schema.normalized_docstore_block_size();
     let mut io_res: io::Result<()> = Ok(());
+    let mut own_res: io::Result<()> = Ok(());
+    let own: Vec<Table> = chunks.iter_mut().map(|ch| std::mem::take(&mut ch.own)).collect();
     let mut terms_res: io::Result<EncodedTermsResult<'_>> = Ok((Vec::new(), Vec::new()));
     let mut sorted_surfaces = SortedSpellings::new();
 
@@ -1138,6 +1167,13 @@ fn write_segment(
         let io_slot = &mut io_res;
         let terms_slot = &mut terms_res;
         let surf_slot = &mut sorted_surfaces;
+
+        if !schema.filters.is_empty() {
+            let own_slot = &mut own_res;
+            s.spawn(move |_| {
+                *own_slot = own::file::write(index_dir, &schema.filters, global_docs, own);
+            });
+        }
 
         // Track A: Filter maps + docids + docstore + roaring writes
         s.spawn(move |_| {
@@ -1217,6 +1253,7 @@ fn write_segment(
     });
 
     io_res?;
+    own_res?;
     let (all_terms, all_title_terms) = terms_res?;
 
     let ((), (dict_zst, infix_zst, (unique_stems, unique_surfaces))) = pool.join(
@@ -1243,6 +1280,7 @@ fn write_segment(
         raw_bytes,
         word_rules: WORD_RULES,
         has_sums: true,
+        own_fields: schema.filters.len() as u32,
     };
     fs::write(
         index_dir.join("meta.json"),
@@ -1301,8 +1339,15 @@ pub fn build_segment_from_docs_with_older_dict<D: Borrow<DocInput> + Sync>(
         }
     }
     drop(seen_ids);
+    let own = &schema.filters;
     pool.install(|| {
-        order.par_sort_unstable_by_key(|&(t, st, yr, id, _)| (t, st, yr, id));
+        if own.is_empty() {
+            order.par_sort_unstable_by_key(|&(t, st, yr, id, _)| (t, st, yr, id));
+            return;
+        }
+        let key = |doc: &D| sort_key_of(own, &doc.borrow().extra);
+        let own: Vec<SortKey> = docs.par_iter().map(key).collect();
+        order.par_sort_unstable_by_key(|&(t, st, yr, id, idx)| (t, st, yr, own[idx], id));
     });
     let indices: Vec<usize> = order.into_iter().map(|(_, _, _, _, idx)| idx).collect();
     let meta = build_ordered(
@@ -1422,14 +1467,15 @@ fn texts_of(segments: &[Arc<MmapSegment>]) -> Vec<&StoredSegment> {
     segments.iter().map(|segment| &***segment).collect()
 }
 
-/// The live documents of some blocks, in their order.
+/// The live documents of some blocks, in their order, and with own fields the key of each.
 fn read_merge_keys(
     pool: &rayon::ThreadPool,
+    own: &OwnFields,
     sources: &[&StoredSegment],
     source: usize,
     dead: Option<&SegmentTombstones>,
     blocks: Range<usize>,
-) -> io::Result<Vec<MergeKey>> {
+) -> io::Result<(Vec<MergeKey>, Vec<SortKey>)> {
     let seg = &sources[source];
     let of_block = |block: usize| {
         let base = (block * seg.docstore_block_size()) as u32;
@@ -1437,7 +1483,7 @@ fn read_merge_keys(
         let slots = seg.slots(block);
         // Nothing is read of a block without live documents, so a damaged one does not matter.
         if !(0..slots).any(is_live) {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), Vec::new()));
         }
         let docs = seg.decode_stored_block(block, is_live)?;
         let places: Vec<_> = (0..slots).filter(|&slot| is_live(slot)).collect();
@@ -1453,14 +1499,18 @@ fn read_merge_keys(
             source: source as u32,
             doc: base + slot as u32,
         };
-        io::Result::Ok(docs.into_iter().zip(places).map(key).collect::<Vec<_>>())
+        let keyed = if own.is_empty() { &[] } else { &docs[..] };
+        let own: Vec<_> = keyed.iter().map(|d| sort_key_of(own, &d.extra)).collect();
+        io::Result::Ok((docs.into_iter().zip(places).map(key).collect::<Vec<_>>(), own))
     };
     let found: Vec<_> = pool.install(|| blocks.into_par_iter().map(of_block).collect());
-    let mut keys = Vec::new();
+    let (mut keys, mut own) = (Vec::new(), Vec::new());
     for of_block in found {
-        keys.extend(of_block?);
+        let (of_block, of_own) = of_block?;
+        keys.extend(of_block);
+        own.extend(of_own);
     }
-    Ok(keys)
+    Ok((keys, own))
 }
 
 fn corrupt_block(block: usize) -> io::Error {
@@ -1585,10 +1635,13 @@ fn into_waves(
         rayon::ThreadPoolBuilder::new().num_threads(threads).build().map_err(io::Error::other)?;
 
     let mut wave: Vec<MergeKey> = Vec::with_capacity(est_total.min(COMPACT_WAVE_MAX_DOCS));
+    // The keys of its own fields for each of `wave`, or nothing when the index has none.
+    let mut wave_own: Vec<SortKey> = Vec::new();
     let mut wave_bytes = 0usize;
     let mut emitted: Vec<String> = Vec::new();
 
     let flush_wave = |wave: &mut Vec<MergeKey>,
+                      wave_own: &mut Vec<SortKey>,
                       wave_bytes: &mut usize,
                       emitted: &mut Vec<String>,
                       span: Range<(usize, u32)>|
@@ -1603,15 +1656,26 @@ fn into_waves(
         fs::create_dir_all(&seg_dir)?;
         // Of several versions of a document, the last one stays.
         let mut seen = rustc_hash::FxHashSet::with_capacity_and_hasher(wave.len(), FxBuildHasher);
-        let mut keys: Vec<MergeKey> =
-            wave.iter().rev().filter(|k| seen.insert(k.ext_id)).copied().collect();
+        let newest = wave.iter().enumerate().rev().filter(|(_, k)| seen.insert(k.ext_id));
+        let (mut keys, mut own_keys) = (Vec::new(), Vec::new());
+        if wave_own.is_empty() {
+            keys = newest.map(|(_, k)| *k).collect();
+        } else {
+            own_keys = newest.map(|(at, k)| (wave_own[at], *k)).collect();
+        }
         drop(seen);
         let threads = (wave.len() / 512).clamp(1, threads);
         let is_large = wave.len() >= 10_000;
-        *wave = Vec::new();
+        (*wave, *wave_own) = (Vec::new(), Vec::new());
         pool.install(|| {
-            keys.par_sort_unstable_by_key(|k| (k.tenant_id, k.status_key, k.year_rev, k.ext_id));
+            keys.par_sort_unstable_by_key(|k: &MergeKey| {
+                (k.tenant_id, k.status_key, k.year_rev, k.ext_id)
+            });
+            own_keys.par_sort_unstable_by_key(|(own, k): &(SortKey, MergeKey)| {
+                (k.tenant_id, k.status_key, k.year_rev, *own, k.ext_id)
+            });
         });
+        keys.extend(own_keys.into_iter().map(|(_, k)| k));
         let merge = || {
             let Some(lists) = lists else { return Ok(None) };
             merge_lists::build(
@@ -1658,19 +1722,30 @@ fn into_waves(
                     ));
                 }
                 let end_b = (b + DECODE_BATCH_BLOCKS).min(total_blks);
-                for key in read_merge_keys(&pool, segments, seg_idx, dead, b..end_b)? {
+                let (keys, own) =
+                    read_merge_keys(&pool, &schema.filters, segments, seg_idx, dead, b..end_b)?;
+                let mut own = own.into_iter();
+                for key in keys {
                     wave_bytes += key.raw_bytes as usize;
                     wave.push(key);
+                    wave_own.extend(own.next());
                     if wave.len() >= COMPACT_WAVE_MAX_DOCS || wave_bytes >= WAVE_TARGET_BYTES {
                         let end = (seg_idx, key.doc + 1);
-                        flush_wave(&mut wave, &mut wave_bytes, &mut emitted, start..end)?;
+                        flush_wave(
+                            &mut wave,
+                            &mut wave_own,
+                            &mut wave_bytes,
+                            &mut emitted,
+                            start..end,
+                        )?;
                         start = end;
                     }
                 }
                 b = end_b;
             }
         }
-        flush_wave(&mut wave, &mut wave_bytes, &mut emitted, start..(segments.len(), 0))?;
+        let end = (segments.len(), 0);
+        flush_wave(&mut wave, &mut wave_own, &mut wave_bytes, &mut emitted, start..end)?;
         Ok(())
     })();
 
@@ -2144,6 +2219,7 @@ impl<'c, 'a> DocPacker<'c, 'a> {
             statuses: FxHashMap::default(),
             categories: FxHashMap::default(),
             years: FxHashMap::default(),
+            own: Table::default(),
         };
         Self {
             docs,
@@ -2156,8 +2232,9 @@ impl<'c, 'a> DocPacker<'c, 'a> {
         }
     }
 
-    fn add(&mut self, doc: DocInputBorrowed<'a>) -> io::Result<()> {
+    fn add(&mut self, doc: DocInputBorrowed<'a>, own: &OwnFields) -> io::Result<()> {
         let docs = &mut self.docs;
+        docs.own.push(own, &doc.extra)?;
         let local_doc = docs.doc_ids.len() as u32;
         docs.doc_ids.push(doc.id);
         docs.tenants.entry(doc.tenant_id).or_default().push(local_doc);
@@ -2260,7 +2337,7 @@ where
             postings.push((entries[0] >> 32) as usize, local_doc, entries)?;
         }
 
-        packer.add(doc)?;
+        packer.add(doc, &schema.filters)?;
     }
 
     let (term_bytes, term_spans) = term_map.into_flat();
@@ -3016,7 +3093,7 @@ fn filter_spec_approx_bytes(f: &FilterSpec) -> usize {
             b += s.len();
         }
     }
-    b
+    b + f.own.iter().map(own::OwnFilter::size).sum::<usize>()
 }
 
 fn canonicalize_filter_key(filter: &FilterSpec) -> Cow<'_, FilterSpec> {
@@ -3066,6 +3143,7 @@ pub struct MmapSegment {
     /// How many sort keys came from stored documents while `sort_runs` was not made.
     keys_unpacked: AtomicU32,
     filter_cache: RwLock<FilterMapCache>,
+    own: Option<OwnFile>,
 }
 
 /// The documents of a segment and their IDs, without the words that a search needs. `export` reads
@@ -3142,6 +3220,9 @@ impl MmapSegment {
         let dict = TermDict::open(dict_file).map_err(|e| sums.told("dict.zst", &e));
         let infix = InfixDict::open(infix_file).map_err(|e| sums.told("infix.zst", &e));
         let roaring_file = open("roaring.bin")?;
+        let (own_fields, docs) = (stored.meta.own_fields as usize, stored.meta.doc_count);
+        let own =
+            (own_fields > 0).then(|| OwnFile::open(index_dir, own_fields, docs)).transpose()?;
 
         Ok(Self {
             stored,
@@ -3161,6 +3242,7 @@ impl MmapSegment {
                 order: VecDeque::with_capacity(FILTER_CACHE_CAP),
                 total_bytes: 0,
             }),
+            own,
         })
     }
 
@@ -3185,6 +3267,11 @@ impl MmapSegment {
             || self.dict.as_ref().map_or(true, |d| !d.is_whole())
             || self.infix.as_ref().map_or(true, |i| !i.is_whole())
             || lists.into_iter().any(|file| file.all().is_err())
+    }
+
+    /// The values of the own fields, if the index has some.
+    pub(crate) const fn own(&self) -> Option<&OwnFile> {
+        self.own.as_ref()
     }
 
     /// Lazily decodes `roaring.bin` on first filtered, faceted, or year-sorted query (0 ms / 0 B
@@ -3235,13 +3322,19 @@ impl MmapSegment {
                 .get_or_init(|| SortRuns::new(&read_roaring(&self.roaring_file, false).ok()?, docs))
                 .as_ref(),
         };
+        let own = || {
+            let own = self.own.as_ref();
+            own.and_then(|own| own::segment::sort_key(own, internal_doc)).unwrap_or_default()
+        };
         let ext_id = self.external_id(internal_doc);
         if let Some(runs) = runs {
             let (tenant, tenant_to) = SortRuns::run(&runs.tenants, internal_doc);
             let (status, status_to) = SortRuns::run(&runs.statuses, internal_doc);
             let (year, year_to) = SortRuns::run(&runs.years, internal_doc);
-            let alike_to = tenant_to.min(status_to).min(year_to);
-            return ((tenant, status, u32::MAX - year, ext_id), alike_to);
+            // The own fields can differ from one document to the next.
+            let alike_to =
+                if self.own.is_some() { 0 } else { tenant_to.min(status_to).min(year_to) };
+            return ((tenant, status, u32::MAX - year, own(), ext_id), alike_to);
         }
         let key = self.get_doc_by_internal_id(internal_doc).map_or_else(
             // The bitmaps say the same of a document that cannot be read.
@@ -3253,10 +3346,11 @@ impl MmapSegment {
                     tenant.map_or(0, |(&t, _)| t),
                     pack_status_key(status.map_or("", |(s, _)| s)),
                     u32::MAX - self.year(internal_doc),
+                    own(),
                     ext_id,
                 )
             },
-            |d| canonical_key(&d),
+            |d| canonical_key(&d, own()),
         );
         (key, 0)
     }
@@ -3920,7 +4014,9 @@ mod tests {
         for (at, segment) in segments.iter().enumerate() {
             let blocks = 0..segment.docstore_block_count();
             let texts = super::texts_of(segments);
-            keys.extend(read_merge_keys(&pool, &texts, at, Some(&dead[at]), blocks).unwrap());
+            let own = crate::OwnFields::default();
+            let dead = Some(&dead[at]);
+            keys.extend(read_merge_keys(&pool, &own, &texts, at, dead, blocks).unwrap().0);
         }
         assert_eq!(keys.len(), sources.live.len());
         let (mut first, mut start) = (0, (0, 0));
