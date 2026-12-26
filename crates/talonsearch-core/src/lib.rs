@@ -1051,7 +1051,7 @@ impl EngineCore {
     }
 
     /// Atomically append a batch of upserts under one lock and one WAL/SHM publish.
-    /// Past 20,480 docs or 32 MiB of WAL, a background thread moves L0 to a new segment.
+    /// Past 32,768 docs or 32 MiB of WAL, a background thread moves L0 to a new segment.
     pub fn upsert_batch_live(&self, docs: Vec<DocInput>) -> std::io::Result<usize> {
         self.ensure_writable()?;
         if docs.is_empty() {

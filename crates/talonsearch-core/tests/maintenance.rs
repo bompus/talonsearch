@@ -255,9 +255,9 @@ fn a_failed_background_flush_is_tried_again() {
     // The flush cannot create its WAL while a directory has the name.
     let blocker = dir.0.join("l0.wal.tmp");
     fs::create_dir(&blocker).unwrap();
-    eng.upsert_batch_live((0..20_480).map(|i| doc(i, 1)).collect()).unwrap();
+    eng.upsert_batch_live((0..32_768).map(|i| doc(i, 1)).collect()).unwrap();
     eng.wait_for_maintenance();
-    assert_eq!(eng.l0_len(), 20_480);
+    assert_eq!(eng.l0_len(), 32_768);
     fs::remove_dir(&blocker).unwrap();
     // Without another write.
     for _ in 0..50 {
