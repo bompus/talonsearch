@@ -43,24 +43,45 @@ export function run(cwd: string, args: string[], env: Record<string, string> = {
   };
 }
 
-/** Counts up from a start that no other test file running now has, so that no port is given twice. */
-let lastPort = 21_000 + (process.pid % 50) * 200;
-
-/** Below the ports that systems hand out by themselves, so that nothing takes one while its server
- * restarts. */
-export async function freePort(): Promise<number> {
-  const port = ++lastPort;
-  const free = await new Promise<boolean>((resolve, reject) => {
+/** Listens on a port until the process ends or `close` is called, unless something else does. */
+function listenOn(port: number): Promise<net.Server | undefined> {
+  return new Promise((resolve, reject) => {
     const s = net.createServer().once("error", (e: NodeJS.ErrnoException) => {
       if (e.code === "EADDRINUSE") {
-        resolve(false);
+        resolve(undefined);
       } else {
         reject(e);
       }
     });
-    s.listen(port, "127.0.0.1", () => s.close(() => resolve(true)));
+    s.listen(port, "127.0.0.1", () => resolve(s.unref()));
   });
-  return free ? port : freePort();
+}
+
+let lastPort = 0;
+let claim: Promise<unknown> | undefined;
+
+/** Takes 200 ports for this process alone, by keeping the first one. Below the ports that systems hand
+ * out by themselves, so that nothing takes one while its server restarts. */
+async function claimPorts(): Promise<void> {
+  for (let i = 0; i < 50; i++) {
+    const first = 21_000 + ((process.pid + i) % 50) * 200;
+    if (await listenOn(first)) {
+      lastPort = first;
+      return;
+    }
+  }
+  throw new Error("no 200 free ports from 21,000 to 31,000");
+}
+
+export async function freePort(): Promise<number> {
+  await (claim ??= claimPorts());
+  const port = ++lastPort;
+  const free = await listenOn(port);
+  if (!free) {
+    return freePort();
+  }
+  await new Promise((done) => free.close(done));
+  return port;
 }
 
 /** Asks `fn` again until it has something. `null` counts as nothing, as it is what the `exitCode` and

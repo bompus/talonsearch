@@ -92,7 +92,7 @@ export async function startMySql(dir: string, port: number, gtids = false): Prom
       ...["--log-bin=bin", "--server-id=1"],
       ...(gtids ? ["--gtid-mode=ON", "--enforce-gtid-consistency=ON"] : []),
     ],
-    { stdio: "ignore", env },
+    { stdio: ["ignore", "ignore", fs.openSync(`${dir}.log`, "w")], env },
   );
   const sql = (text: string, db: string[] = ["shop"]) => {
     const r = spawnSync(
@@ -104,13 +104,16 @@ export async function startMySql(dir: string, port: number, gtids = false): Prom
       throw new Error(r.stderr);
     }
   };
-  await until("mysqld", async () => {
+  const said = () => fs.readFileSync(`${dir}.log`, "utf8").slice(-1500);
+  // Longer than others need, as it starts with much to write.
+  const isUp = async (): Promise<boolean> => {
     sql(
       "CREATE DATABASE IF NOT EXISTS shop; CREATE USER IF NOT EXISTS app@'127.0.0.1' IDENTIFIED BY 'pw'; GRANT ALL ON *.* TO app@'127.0.0.1';",
       [],
     );
     return true;
-  });
+  };
+  await until(() => `mysqld: ${said()}`, isUp, 60);
   return {
     url: `mysql://app:pw@127.0.0.1:${port}/shop?sslmode=no-verify`,
     exec: (text) => sql(text),

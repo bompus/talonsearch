@@ -47,7 +47,9 @@ export function pgInit(dir: string, port: number, settings = ""): void {
 }
 
 export function pgCtl(dir: string, ...args: string[]): void {
-  spawnSync(path.join(PG_BIN ?? "", "pg_ctl"), ["-D", dir, "-l", `${dir}.log`, "-w", ...args], {
-    stdio: "ignore",
-  });
+  const all = ["-D", dir, "-l", `${dir}.log`, "-w", ...args];
+  const r = spawnSync(path.join(PG_BIN ?? "", "pg_ctl"), all, { stdio: "ignore" });
+  if (args[0] === "start" && r.status !== 0) {
+    throw new Error(`pg_ctl start: ${fs.readFileSync(`${dir}.log`, "utf8").slice(-2000)}`);
+  }
 }
