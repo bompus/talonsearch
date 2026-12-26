@@ -1261,14 +1261,36 @@ struct WorkerScratch {
     body: Vec<u8>,
     json_buf: Vec<u8>,
     head: Vec<u8>,
-    /// The answer to send with `ServeOutcome::SendIds`.
-    ids: Option<ids::Answer>,
-    /// Its thread serves one connection only, and so may answer copies, once it has a place.
-    own_thread: bool,
+    /// What to answer with `ServeOutcome::OwnThread`.
+    slow: Option<Slow>,
+    /// Of a connection of a copy.
     place: Option<cluster::Place>,
-    /// For a thread of its own.
-    #[cfg(unix)]
-    for_own_thread: Option<(cluster::Request, cluster::Place)>,
+}
+
+/// An answer that can take long, because its client reads slowly or waits for a write.
+enum Slow {
+    Ids(ids::Answer),
+    Copy(cluster::Request, cluster::Place),
+}
+
+impl Slow {
+    fn answer(
+        self,
+        reg: &IndexRegistry,
+        out: &mut ConnStream,
+        s: &mut WorkerScratch,
+    ) -> ServeOutcome {
+        match self {
+            Self::Ids(ids) => match ids.send(out, reg.cors_origin.as_deref()) {
+                Ok(true) => ServeOutcome::KeepHot,
+                _ => ServeOutcome::Close,
+            },
+            Self::Copy(request, place) => {
+                s.place = Some(place);
+                cluster::answer(reg, &request, out, s)
+            }
+        }
+    }
 }
 
 impl WorkerScratch {
@@ -1279,11 +1301,8 @@ impl WorkerScratch {
             body: Vec::with_capacity(4096),
             json_buf: Vec::with_capacity(4096),
             head: Vec::with_capacity(4352),
-            ids: None,
-            own_thread: false,
+            slow: None,
             place: None,
-            #[cfg(unix)]
-            for_own_thread: None,
         }
     }
 
@@ -1371,21 +1390,18 @@ impl ServerRuntime {
         thread::spawn(move || {
             let mut guard = Some(guard);
             let mut reader = BufReader::with_capacity(CONN_BUF_CAP, stream);
-            let mut scratch = WorkerScratch { own_thread: true, ..WorkerScratch::new() };
+            let mut scratch = WorkerScratch::new();
             loop {
-                let outcome = serve_one_http_request(&mut reader, &reg, &mut scratch, false);
+                let mut outcome = serve_one_http_request(&mut reader, &reg, &mut scratch, false);
+                if let Some(slow) = scratch.slow.take() {
+                    outcome = slow.answer(&reg, reader.get_mut(), &mut scratch);
+                }
                 scratch.trim();
                 if scratch.place.is_some() {
                     // Connections of copies have a limit of their own, and take no room of others.
                     guard = None;
                 }
-                let goes_on = match (outcome, scratch.ids.take()) {
-                    (ServeOutcome::SendIds, Some(ids)) => {
-                        ids.send(reader.get_mut(), reg.cors_origin.as_deref()).unwrap_or(false)
-                    }
-                    (outcome, _) => outcome == ServeOutcome::KeepHot,
-                };
-                if !goes_on {
+                if outcome != ServeOutcome::KeepHot {
                     break;
                 }
             }
@@ -1498,14 +1514,10 @@ impl ServerRuntime {
                         self.park_idle(conn);
                         break;
                     }
-                    ServeOutcome::SendIds => {
-                        if let Some(ids) = scratch.ids.take() {
-                            self.send_ids(conn, ids);
-                        }
-                        break;
-                    }
                     ServeOutcome::OwnThread => {
-                        self.serve_alone(conn, scratch.for_own_thread.take());
+                        if let Some(slow) = scratch.slow.take() {
+                            self.answer_alone(conn, slow);
+                        }
                         break;
                     }
                     ServeOutcome::Close => break,
@@ -1515,44 +1527,34 @@ impl ServerRuntime {
         }
     }
 
-    /// Sends a large answer from a thread of its own, so that a client that reads slowly keeps no worker.
-    fn send_ids(self: &Arc<Self>, mut conn: ManagedConn, ids: ids::Answer) {
+    /// Answers on a thread of its own, so that a client that reads slowly, or a copy that waits for a
+    /// write, keeps no worker. The connection then goes back to the workers, or stays if it is a copy's.
+    fn answer_alone(self: &Arc<Self>, mut conn: ManagedConn, slow: Slow) {
         let rt = Arc::clone(self);
-        let send = move || {
-            let cors = rt.reg.cors_origin.as_deref();
-            if ids.send(conn.reader.get_mut(), cors).unwrap_or(false) {
-                if conn.reader.buffer().is_empty() {
-                    rt.park_idle(conn);
-                } else {
+        let work = move || {
+            let (mut slow, mut s) = (Some(slow), WorkerScratch::new());
+            loop {
+                let (reader, timeout) = (&mut conn.reader, &mut conn.timeout_state);
+                let outcome = match slow.take() {
+                    Some(slow) => slow.answer(&rt.reg, reader.get_mut(), &mut s),
+                    None => serve_one_http_request(reader, &rt.reg, &mut s, false, timeout),
+                };
+                s.trim();
+                match outcome {
+                    ServeOutcome::OwnThread => slow = s.slow.take(),
+                    ServeOutcome::KeepHot if s.place.is_some() => {}
+                    ServeOutcome::KeepHot if conn.reader.buffer().is_empty() => {
+                        return rt.park_idle(conn);
+                    }
                     // The next request is here already, which the poller would not see.
-                    rt.enqueue_work(conn);
+                    ServeOutcome::KeepHot => return rt.enqueue_work(conn),
+                    ServeOutcome::ParkIdle | ServeOutcome::Close => return,
                 }
             }
         };
-        if let Err(e) = thread::Builder::new().name("ids".to_owned()).spawn(send) {
-            talonsearch_core::log!("talonsearchd: no thread for an answer with IDs: {e}");
+        if let Err(e) = thread::Builder::new().name("talon-slow".into()).spawn(work) {
+            talonsearch_core::log!("talonsearchd: no thread for a slow answer: {e}");
         }
-    }
-
-    /// Answers a request of a copy, and then serves its connection, on a thread of its own.
-    fn serve_alone(
-        &self,
-        mut conn: ManagedConn,
-        first: Option<(cluster::Request, cluster::Place)>,
-    ) {
-        let Some((request, place)) = first else { return };
-        let reg = Arc::clone(&self.reg);
-        // Without a thread the connection ends, and the copy connects again.
-        let _ = thread::Builder::new().name("talon-copy".into()).spawn(move || {
-            let place = Some(place);
-            let mut s = WorkerScratch { own_thread: true, place, ..WorkerScratch::new() };
-            let (reader, timeout) = (&mut conn.reader, &mut conn.timeout_state);
-            let mut outcome = cluster::answer(&reg, &request, reader.get_mut(), &mut s);
-            while outcome == ServeOutcome::KeepHot {
-                s.trim();
-                outcome = serve_one_http_request(reader, &reg, &mut s, false, timeout);
-            }
-        });
     }
 
     #[cfg(target_os = "linux")]
@@ -1705,9 +1707,7 @@ enum ServeOutcome {
     KeepHot,
     #[cfg(unix)]
     ParkIdle,
-    SendIds,
-    /// Keep it, but not on a thread that others need.
-    #[cfg(unix)]
+    /// `WorkerScratch::slow` has the answer, which can take long.
     OwnThread,
     Close,
 }
@@ -2102,13 +2102,8 @@ fn serve_one_http_request(
                         return ServeOutcome::Close;
                     }
                 };
-                #[cfg(unix)]
-                if !s.own_thread {
-                    s.for_own_thread = Some((request, place));
-                    return ServeOutcome::OwnThread;
-                }
-                s.place = Some(place);
-                return cluster::answer(reg, &request, reader.get_mut(), s);
+                s.slow = Some(Slow::Copy(request, place));
+                return ServeOutcome::OwnThread;
             }
         }
         let most = if brings_documents(method, path_only) {
@@ -2159,6 +2154,7 @@ fn serve_one_http_request(
             reader.get_ref().set_read_timeout(Some(IDLE_READ_TIMEOUT));
         }
 
+        let mut ids = None;
         let (status, extra_hdr) = dispatch_http(
             method,
             path_only,
@@ -2167,14 +2163,15 @@ fn serve_one_http_request(
             (js_numbers, accepted),
             reg,
             &mut s.json_buf,
-            &mut s.ids,
+            &mut ids,
         );
         // Before the client has the answer, after which it may commit.
         drop(arriving);
-        if let Some(ids) = &mut s.ids {
+        if let Some(mut ids) = ids {
             ids.close = close_conn;
             ids.is_http_10 = version.eq_ignore_ascii_case("HTTP/1.0");
-            return ServeOutcome::SendIds;
+            s.slow = Some(Slow::Ids(ids));
+            return ServeOutcome::OwnThread;
         }
         if write_http_response(
             reader.get_mut(),
