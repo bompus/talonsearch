@@ -178,6 +178,22 @@ test("takes the wheels by name", () => {
   expect(run("wheels")).toMatchObject({ code: 0, files: WHEELS });
 });
 
+test("Bun finds the library of the installed package from any folder", () => {
+  const { dir, run } = setup();
+  expect(run("npm").code).toBe(0);
+  fs.renameSync(path.join(dir, "out"), path.join(dir, "node_modules"));
+  const dist = path.join(dir, "node_modules/talonsearch/dist/native-bun.js");
+  const platform = `${process.platform}-${process.arch}`;
+  const elsewhere = path.join(dir, "elsewhere");
+  fs.mkdirSync(elsewhere);
+  const r = spawnSync(
+    process.execPath,
+    ["-p", `(await import(${JSON.stringify(dist)})).resolveNativeLibraryPath()`],
+    { cwd: elsewhere, encoding: "utf8", env: { ...process.env, TALONSEARCH_LIB_PATH: "" } },
+  );
+  expect(r.stdout.trim(), r.stderr).toContain(path.join("node_modules", "@talonsearch", platform));
+});
+
 test.skipIf(process.platform === "win32")("refuses a link and a missing file", () => {
   for (const [what, file] of [
     ["npm", "npm-types/index.d.ts"],

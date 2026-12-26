@@ -25,7 +25,8 @@ const backendCache = new Map<string, NativeBackend>();
  * Resolution order:
  * 1. Explicit `explicitPath` argument
  * 2. `TALONSEARCH_LIB_PATH` environment variable, which must name an existing file
- * 3. Installed `node_modules/@talonsearch/<platform>-<arch>/<file>` (from `process.cwd()`)
+ * 3. Installed `@talonsearch/<platform>-<arch>`, found from this file, then from `process.cwd()`
+ *    for a program made with `bun build --compile`
  * 4. Local workspace build (`target/release/<file>` from `process.cwd()`)
  * 5. Executable sibling (`<dirname(execPath)>/<file>` or `<dirname(execPath)>/lib/<file>`)
  * 6. User-installed atomic release (`${TALONSEARCH_PREFIX:-$HOME/.local}/share/talonsearch/current/lib/<file>` / `~/.local/lib/<file>`)
@@ -43,6 +44,11 @@ export function resolveNativeLibraryPath(explicitPath?: string): string {
   const pkgDir = `${process.platform}-${process.arch}`;
   const cwd = process.cwd();
 
+  try {
+    return Bun.resolveSync(`@talonsearch/${pkgDir}/${file}`, import.meta.dir);
+  } catch {
+    // Not installed next to this file, or this file is inside a compiled program.
+  }
   const nmCandidate = path.join(cwd, "node_modules", "@talonsearch", pkgDir, file);
   if (fs.existsSync(nmCandidate)) {
     return nmCandidate;
