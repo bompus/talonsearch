@@ -3,7 +3,7 @@
 use crate::{build_tls_config, SslMode};
 use rustls::pki_types::ServerName;
 use rustls::{ClientConnection, StreamOwned};
-use std::io::{self, BufReader, Read, Write};
+use std::io::{self, BufRead as _, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -57,6 +57,23 @@ impl DbStream {
         let conn = ClientConnection::new(config, name).map_err(io::Error::other)?;
         let tls = Transport::Tls(Box::new(StreamOwned::new(conn, tcp)));
         Ok(Self(BufReader::with_capacity(READ_BUFFER, tls)))
+    }
+
+    /// Whether something can be read within `wait`, which the end of the connection counts as.
+    /// Afterwards a read waits for `timeout` again.
+    pub fn is_ready_within(&mut self, wait: Duration, timeout: Duration) -> io::Result<bool> {
+        if !self.0.buffer().is_empty() {
+            return Ok(true);
+        }
+        self.set_read_timeout(Some(wait))?;
+        let is_ready = match self.0.fill_buf() {
+            Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => {
+                false
+            }
+            read => read.map(|_| true)?,
+        };
+        self.set_read_timeout(Some(timeout))?;
+        Ok(is_ready)
     }
 
     pub fn set_read_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {

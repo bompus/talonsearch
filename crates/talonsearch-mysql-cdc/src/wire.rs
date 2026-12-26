@@ -12,6 +12,7 @@ use std::io::{self, Read, Write};
 use std::path::PathBuf;
 use std::time::Duration;
 use talonsearch_cdc_common::net::{keep_connected, DbStream};
+use talonsearch_cdc_common::ops::SAVE_EVERY;
 use talonsearch_cdc_common::{
     connect_tcp, is_connection_error, parse_db_url, validate_backfill_where, Column, ColumnKind,
     RowLayout,
@@ -20,6 +21,7 @@ pub use talonsearch_cdc_common::{ParsedDbUrl as ParsedMysqlUrl, SslMode};
 use talonsearch_core::doc::DocInput;
 
 const BACKFILL_SEGMENT_BATCH: usize = 65_536;
+const READ_TIMEOUT: Duration = Duration::from_secs(60);
 /// The binlog stores `TIMESTAMP` in UTC, so copied rows must show it in UTC too.
 const SQL_UTC: &str = "SET SESSION time_zone = '+00:00'";
 const MAX_PACKET_PAYLOAD: usize = 0x00FF_FFFF;
@@ -215,7 +217,7 @@ impl MysqlConn {
     fn connect(cfg: &MysqlReplConfig) -> io::Result<Self> {
         let tcp = connect_tcp(&cfg.host, cfg.port)?;
         tcp.set_nodelay(true)?;
-        tcp.set_read_timeout(Some(Duration::from_secs(60)))?;
+        tcp.set_read_timeout(Some(READ_TIMEOUT))?;
         tcp.set_write_timeout(Some(Duration::from_secs(30)))?;
 
         let mut conn = Self {
@@ -1056,6 +1058,9 @@ fn run_replication_session(
                 return Ok(());
             }
         }
+        if !processor.is_saved() && !conn.stream.is_ready_within(SAVE_EVERY, READ_TIMEOUT)? {
+            processor.save_checkpoint()?;
+        }
         let Some((pkt, _)) = conn.read_packet_opt(true)? else {
             continue;
         };
@@ -1123,7 +1128,9 @@ pub fn run_replication_stream(
                 },
             );
             progress.applied = processor.stats.commits > before;
-            ended
+            // Also after an error, or it would look as if nothing had come since the last save.
+            let saved = processor.save_checkpoint();
+            ended.and(saved)
         },
     )
 }

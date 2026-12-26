@@ -517,7 +517,8 @@ export function databaseSuite(
       config.indexes.makers = makers;
       fs.writeFileSync(file, JSON.stringify(config));
       await startServe();
-      expect((await client.search("makers", "")).total_hits).toBe(0);
+      // The changes of the last moment before the stop are sent again, and end as they did.
+      await until("no row", async () => (await client.search("makers", "")).total_hits === 0);
       db.exec("INSERT INTO makers VALUES (2, 'Second Mill')");
       await until(
         "a new row",

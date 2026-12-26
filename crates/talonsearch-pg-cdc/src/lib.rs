@@ -8,7 +8,8 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use talonsearch_cdc_common::ops::{DocOp, Targets};
+use std::time::Instant;
+use talonsearch_cdc_common::ops::{DocOp, Targets, SAVE_EVERY};
 pub use talonsearch_cdc_common::TableMapping;
 use talonsearch_cdc_common::{write_atomic_file, TableEngines};
 use talonsearch_cdc_common::{Column, ColumnKind, RowLayout, RowReader};
@@ -72,6 +73,7 @@ pub struct CdcProcessor {
     pub(crate) targets: Targets,
     relations: FxHashMap<u32, ResolvedRelation>,
     checkpoint_path: Option<PathBuf>,
+    last_save: Option<Instant>,
     /// Where the last write of `(engine_idx, doc_id)` in the open transaction is, for values that a
     /// change leaves out.
     pending_idx: FxHashMap<(usize, u64), usize>,
@@ -121,6 +123,7 @@ impl CdcProcessor {
             targets,
             relations: FxHashMap::default(),
             checkpoint_path,
+            last_save: None,
             pending_idx: FxHashMap::default(),
             fetch_row: None,
             fetch_oid: None,
@@ -189,7 +192,11 @@ impl CdcProcessor {
     }
 
     pub fn record_checkpoint(&mut self, lsn: u64) -> io::Result<()> {
-        if lsn > self.stats.last_lsn {
+        // A position after commits that changed no index can wait for a later one. Any other is saved at
+        // once: only so does a failover tell whether it lost a change that an index has.
+        let is_recent = self.last_save.is_some_and(|at| at.elapsed() < SAVE_EVERY);
+        if lsn > self.stats.last_lsn && (self.targets.is_dirty() || !is_recent) {
+            self.last_save = Some(Instant::now());
             self.targets.sync()?;
             self.stats.last_lsn = lsn;
             if let Some(ref p) = self.checkpoint_path {

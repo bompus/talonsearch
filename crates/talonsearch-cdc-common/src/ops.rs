@@ -4,6 +4,7 @@ use crate::{RowReader, TableEngines, TableMapping};
 use std::collections::HashMap;
 use std::io;
 use std::sync::Arc;
+use std::time::Duration;
 use talonsearch_core::doc::DocInput;
 use talonsearch_core::mapping::DocRef;
 use talonsearch_core::TalonEngine;
@@ -60,6 +61,9 @@ fn apply_in_order(
     }
     write(batch_engine, &mut upserts, &mut deletes)
 }
+
+/// How long a position may wait to be saved while more commits arrive. Each save waits for the disk.
+pub const SAVE_EVERY: Duration = Duration::from_millis(100);
 
 /// The indexes that mapped tables go to, and the open transaction.
 #[derive(Debug)]
@@ -165,6 +169,11 @@ impl Targets {
         self.engines[engine_idx].clear()?;
         self.wal_dirty[engine_idx] = true;
         Ok(true)
+    }
+
+    /// Whether there are writes that may not be on disk yet.
+    pub fn is_dirty(&self) -> bool {
+        self.wal_dirty.contains(&true)
     }
 
     /// Puts every write on disk. A position is saved only after that.

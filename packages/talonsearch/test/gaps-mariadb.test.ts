@@ -365,4 +365,91 @@ describe.skipIf(!MARIADB_DIR)("MariaDB, rare cases", () => {
     expect(p.process.exitCode).not.toBe(0);
     expect(p.log()).toContain("shop.padded: the ID column id is binary(4)");
   }, 30_000);
+
+  test("the position is saved soon after the last change", async () => {
+    db.exec("CREATE TABLE quiet (id int PRIMARY KEY, title text)");
+    const dir = served("quiet", []);
+    const p = start("talonsearch", ["serve"], dir, db.url);
+    const data = path.join(dir, "talonsearch-data");
+    try {
+      await p.says("following changes");
+      const file = fs.readdirSync(data).find((f) => f.endsWith(".checkpoint")) ?? "";
+      const saved = (): string => fs.readFileSync(path.join(data, file), "utf8");
+      for (let i = 1; i <= 5; i++) {
+        const before = saved();
+        db.exec(
+          `INSERT INTO quiet VALUES (${2 * i}, 'One'); INSERT INTO quiet VALUES (${2 * i + 1}, 'Two')`,
+        );
+        await until(
+          "the row",
+          async () => String(2 * i + 1) in documents(path.join(data, "quiet")),
+        );
+        await Bun.sleep(400);
+        const now = saved();
+        expect(now).not.toBe(before);
+        await Bun.sleep(150);
+        expect(saved()).toBe(now);
+      }
+    } finally {
+      await p.stop();
+    }
+    const again = start("talonsearch", ["serve"], dir, db.url);
+    await again.says("following changes");
+    expect(Object.keys(documents(path.join(data, "quiet")))).toHaveLength(10);
+    await again.stop();
+  }, 30_000);
+
+  test("a program killed again and again while rows change ends with the right ones", async () => {
+    db.exec("CREATE TABLE storm (id int PRIMARY KEY, title varchar(20))");
+    db.exec("CREATE TABLE storm_other (id int PRIMARY KEY, n int)");
+    db.exec("INSERT INTO storm_other VALUES (1, 0)");
+    const dir = served("storm", []);
+    const index = path.join(dir, "talonsearch-data/storm");
+    const sql = new Bun.SQL(db.url.replace(/\?.*/, ""), { max: 3 });
+    let isOver = false;
+    let n = 0;
+    const write = async (): Promise<void> => {
+      while (!isOver) {
+        const id = 1 + Math.floor(Math.random() * 300);
+        const change = ++n % 4;
+        await sql.unsafe(
+          change === 0
+            ? `DELETE FROM storm WHERE id = ${id}`
+            : change === 1
+              ? "UPDATE storm_other SET n = n + 1"
+              : `REPLACE INTO storm VALUES (${id}, 'v${n}')`,
+        );
+      }
+    };
+    let p = start("talonsearch", ["serve"], dir, db.url);
+    try {
+      await p.says("following changes");
+      const writers = [write(), write()];
+      for (let i = 0; i < 6; i++) {
+        await Bun.sleep(200 + Math.random() * 300);
+        const gone = new Promise((done) => p.process.once("exit", done));
+        p.process.kill("SIGKILL");
+        await gone;
+        p = start("talonsearch", ["serve"], dir, db.url);
+        await p.says("following changes");
+        expect(p.log()).not.toContain("filled from");
+      }
+      isOver = true;
+      await Promise.all(writers);
+      await sql.unsafe("REPLACE INTO storm VALUES (1000, 'last')");
+      await until(p.log, async () => "1000" in documents(index));
+      const rows = (await sql.unsafe("SELECT id, title FROM storm")) as {
+        id: number;
+        title: string;
+      }[];
+      const byId = (pairs: [string, unknown][]) => Object.fromEntries(pairs);
+      expect(byId(Object.entries(documents(index)).map(([id, d]) => [id, d["title"]]))).toEqual(
+        byId(rows.map(({ id, title }) => [String(id), title])),
+      );
+    } finally {
+      isOver = true;
+      await p.stop();
+      await sql.close();
+    }
+  }, 60_000);
 });

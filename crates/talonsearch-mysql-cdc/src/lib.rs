@@ -12,7 +12,8 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use talonsearch_cdc_common::ops::{DocOp, Targets};
+use std::time::Instant;
+use talonsearch_cdc_common::ops::{DocOp, Targets, SAVE_EVERY};
 pub use talonsearch_cdc_common::TableMapping;
 use talonsearch_cdc_common::{write_atomic_file, TableEngines};
 use talonsearch_cdc_common::{Column, ColumnKind, RowLayout, RowReader};
@@ -125,6 +126,8 @@ pub struct MysqlCdcProcessor {
     pub decoder: BinlogDecoder,
     checkpoint_path: Option<PathBuf>,
     checkpoint: BinlogCheckpoint,
+    is_saved: bool,
+    last_save: Option<Instant>,
     current_file: String,
     current_gtid: Option<String>,
     pub stats: CdcStats,
@@ -169,6 +172,8 @@ impl MysqlCdcProcessor {
             decoder,
             checkpoint_path,
             checkpoint,
+            is_saved: true,
+            last_save: None,
             current_file,
             current_gtid,
             stats: CdcStats::default(),
@@ -233,18 +238,38 @@ impl MysqlCdcProcessor {
         self.decoder.set_table_labels(schema, table, labels);
     }
 
-    /// Fsyncs every dirty engine's WAL before atomically persisting the new binlog checkpoint.
+    /// Goes on from this position, and saves it.
     pub fn record_checkpoint(&mut self, ckpt: BinlogCheckpoint) -> io::Result<()> {
         if ckpt.file.is_empty() || ckpt.pos == 0 {
             return Ok(());
         }
-        self.targets.sync()?;
+        self.note_checkpoint(ckpt);
+        self.save_checkpoint()
+    }
+
+    fn note_checkpoint(&mut self, ckpt: BinlogCheckpoint) {
         self.current_file.clone_from(&ckpt.file);
         self.current_gtid.clone_from(&ckpt.gtid);
         self.checkpoint = ckpt;
+        self.is_saved = false;
+    }
+
+    pub const fn is_saved(&self) -> bool {
+        self.is_saved
+    }
+
+    /// Fsyncs every dirty engine's WAL before atomically persisting the binlog checkpoint. Changes after
+    /// the saved one are applied again after a stop, which changes nothing.
+    pub fn save_checkpoint(&mut self) -> io::Result<()> {
+        if self.is_saved || self.checkpoint.file.is_empty() {
+            return Ok(());
+        }
+        self.targets.sync()?;
         if let Some(ref p) = self.checkpoint_path {
             write_checkpoint_atomic(p, &self.checkpoint)?;
         }
+        self.is_saved = true;
+        self.last_save = Some(Instant::now());
         Ok(())
     }
 
@@ -427,16 +452,20 @@ impl MysqlCdcProcessor {
         self.reached(next_position)
     }
 
-    /// Saves a position in the current file, unless a transaction is open.
+    /// Notes a position in the current file, unless a transaction is open, and saves it now and then.
     fn reached(&mut self, next_position: u32) -> io::Result<()> {
-        if !self.targets.is_idle() || next_position == 0 {
+        if !self.targets.is_idle() || next_position == 0 || self.current_file.is_empty() {
             return Ok(());
         }
-        self.record_checkpoint(BinlogCheckpoint {
+        self.note_checkpoint(BinlogCheckpoint {
             file: self.current_file.clone(),
             pos: u64::from(next_position),
             gtid: self.current_gtid.clone(),
-        })
+        });
+        if self.last_save.is_some_and(|at| at.elapsed() < SAVE_EVERY) {
+            return Ok(());
+        }
+        self.save_checkpoint()
     }
 
     fn resolve_table_map(&mut self, tm: &TableMapInfo) -> io::Result<()> {
@@ -820,6 +849,7 @@ mod tests {
         assert_eq!(proc.stats.commits, 2);
 
         // Reload checkpoint from disk to verify atomic persistence.
+        proc.save_checkpoint().unwrap();
         let reloaded = MysqlCdcProcessor::new_multi(
             vec![(make_map("laws", "laws"), Arc::clone(&laws_eng))],
             Some(ckpt),
@@ -956,5 +986,32 @@ mod tests {
         assert!(engine.get_doc(1).is_some() && engine.get_doc(2).is_none());
         drop((proc, engine));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn commits_that_come_fast_do_not_each_wait_for_the_disk() {
+        let dir = std::env::temp_dir().join(format!("talon_mysql_save_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let file = dir.join("binlog.checkpoint");
+        let mut proc = MysqlCdcProcessor::new_multi(Vec::new(), Some(file.clone())).unwrap();
+        proc.apply_raw_event(&rotate_frame("bin.1", 4, 0)).unwrap();
+        proc.apply_raw_event(&fde_crc32_frame()).unwrap();
+        let saved = || read_checkpoint(&file).unwrap().unwrap().pos;
+        let (began, mut saves, mut last) = (Instant::now(), 0, 0);
+        for pos in 1..=2_000u32 {
+            proc.apply_raw_event(&xid_frame(1, 100 + pos)).unwrap();
+            assert_eq!(proc.checkpoint().pos, u64::from(100 + pos));
+            if saved() != last {
+                (saves, last) = (saves + 1, saved());
+            }
+        }
+        assert!(saves <= 1 + began.elapsed().as_millis() / SAVE_EVERY.as_millis(), "{saves}");
+        std::thread::sleep(SAVE_EVERY);
+        proc.apply_raw_event(&xid_frame(1, 9_000)).unwrap();
+        assert_eq!(saved(), 9_000);
+        proc.apply_raw_event(&xid_frame(1, 9_100)).unwrap();
+        proc.save_checkpoint().unwrap();
+        assert_eq!(saved(), 9_100);
+        fs::remove_dir_all(&dir).unwrap();
     }
 }
