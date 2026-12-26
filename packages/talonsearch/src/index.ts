@@ -12,6 +12,7 @@ export type {
   FieldWeights,
   FilterSpec,
   IdsOptions,
+  IdsQuery,
   IndexSchema,
   IndexStatsResponse,
   MatchingIds,

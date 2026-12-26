@@ -18,11 +18,11 @@ import type {
   DocInput,
   FilterSpec,
   IdsOptions,
+  IdsQuery,
   IndexSchema,
   MatchingIds,
   MultiSearchItem,
   NativeStatsResponse,
-  QueryKind,
   SearchHit,
   SearchRequest,
   SearchResponse,
@@ -471,7 +471,7 @@ export class TalonNativeIndexBase<D extends object = DocInput, Id extends DocId 
    * Finds the IDs of all documents that a search matches, for a database that filters, sorts and pages
    * them itself. Takes a search as text or a structured one. They are not ranked: numbers rise.
    */
-  searchIds(query: string | QueryKind, opts: IdsOptions = {}): MatchingIds<Id> {
+  searchIds(query: string | IdsQuery, opts: IdsOptions = {}): MatchingIds<Id> {
     checkIdsOptions(opts);
     checkTenant(opts.filter, this.tenantKeys);
     // Refuses values that JSON would drop.

@@ -68,6 +68,9 @@ impl IdsRequest {
                 return Err("`strict_syntax` is for a search as text, in `q`; a structured one has no syntax to check".to_owned());
             }
             (None, Some(query)) => {
+                if query.marks_matches() {
+                    return Err("`highlight` has no effect here, as the answer has only IDs; leave it out".to_owned());
+                }
                 let request = SearchRequest {
                     query,
                     filter: parsed.filter,

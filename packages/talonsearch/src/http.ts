@@ -13,11 +13,11 @@ import type {
   DocId,
   DocInput,
   IdsOptions,
+  IdsQuery,
   IndexSchema,
   IndexStatsResponse,
   MatchingIds,
   MultiSearchItem,
-  QueryKind,
   SearchRequest,
   SearchResponse,
   SegmentMeta,
@@ -684,7 +684,7 @@ export class TalonHttpClient {
    */
   async searchIds<Id extends DocId = number>(
     index: string,
-    query: string | QueryKind,
+    query: string | IdsQuery,
     opts?: IdsOptions,
   ): Promise<MatchingIds<Id>> {
     checkIdsOptions(opts);
@@ -837,7 +837,7 @@ export class TalonIndex<D extends object = DocInput, Id extends DocId = number> 
   }
 
   /** Finds the IDs of all documents that a search matches. See `TalonHttpClient.searchIds`. */
-  searchIds(query: string | QueryKind, opts?: IdsOptions): Promise<MatchingIds<Id>> {
+  searchIds(query: string | IdsQuery, opts?: IdsOptions): Promise<MatchingIds<Id>> {
     return this.client.searchIds<Id>(this.name, query, opts);
   }
 

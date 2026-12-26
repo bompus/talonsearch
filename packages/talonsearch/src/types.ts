@@ -260,6 +260,9 @@ export interface IdsOptions {
   limit?: number;
 }
 
+/** A structured search for `searchIds`, which has no snippets that could be marked. */
+export type IdsQuery<Q = QueryKind> = Q extends QueryKind ? Omit<Q, "highlight"> : never;
+
 /** The IDs of the documents that a search matches, not ranked. */
 export interface MatchingIds<Id extends DocId = number> {
   /** Numbers in rising order. Text IDs come in no order that means anything. */

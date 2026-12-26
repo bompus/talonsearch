@@ -7,7 +7,7 @@ import path from "node:path";
 import { createTalonHandler } from "../src/handler.ts";
 import { TalonHttpClient } from "../src/http.ts";
 import { TalonNativeIndex } from "../src/native-bun.ts";
-import type { IdsOptions, QueryKind } from "../src/types.ts";
+import type { IdsOptions, IdsQuery } from "../src/types.ts";
 
 const BIN = path.resolve(import.meta.dir, "../../../target/release/talonsearchd");
 const PORT = 19_700 + (process.pid % 1000);
@@ -57,7 +57,7 @@ const idsWhere = (has: (i: number) => boolean): number[] =>
     .map((i) => i * 100_003);
 
 test("every client finds all IDs, or as many as it asks for", async () => {
-  const cases: [string | QueryKind, IdsOptions | undefined, number[]][] = [
+  const cases: [string | IdsQuery, IdsOptions | undefined, number[]][] = [
     ["mug", undefined, idsWhere(() => true)],
     ["red", { filter: { tenant_id: 1 } }, idsWhere((i) => i % 3 === 0 && i % 2 === 1)],
     [{ kind: "prefix", prefix: "re" }, {}, idsWhere((i) => i % 3 === 0)],
@@ -111,6 +111,16 @@ test("options that would do nothing are refused", async () => {
   const wrong = { sort_by: "id_asc" } as IdsOptions;
   expect(() => native.searchIds("mug", wrong)).toThrow("searchIds: unknown option `sort_by`");
   await expect(http.searchIds("a", "mug", wrong)).rejects.toThrow("unknown option `sort_by`");
+  const kinds: IdsQuery[] = [
+    { kind: "terms", terms: ["mug"] },
+    { kind: "prefix", prefix: "mu" },
+  ];
+  for (const kind of kinds) {
+    const marked = { ...kind, highlight: true };
+    expect(() => native.searchIds(marked)).toThrow("`highlight`");
+    await expect(http.searchIds("a", marked)).rejects.toThrow("`highlight`");
+    expect(native.searchIds(kind).total_hits).toBe(DOCS);
+  }
   expect(() => native.searchIds("@titel mug", { strict_syntax: true })).toThrow("`@title`");
   await expect(http.searchIds("a", "@titel mug", { strict_syntax: true })).rejects.toThrow(
     "`@title`",

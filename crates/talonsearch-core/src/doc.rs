@@ -357,6 +357,19 @@ pub enum QueryKind {
 }
 
 impl QueryKind {
+    /// Whether the search asks for snippets.
+    pub(crate) const fn marks_matches(&self) -> bool {
+        match self {
+            Self::Terms { highlight: marks, .. }
+            | Self::Phrase { highlight: marks, .. }
+            | Self::Prefix { highlight: marks, .. }
+            | Self::Infix { highlight: marks, .. }
+            | Self::InfixTerms { highlight: marks, .. }
+            | Self::Fuzzy { highlight: marks, .. } => *marks,
+            Self::MatchAll => false,
+        }
+    }
+
     pub(crate) const fn field_mask(&self) -> FieldMask {
         match self {
             Self::Terms { field_mask, .. }
