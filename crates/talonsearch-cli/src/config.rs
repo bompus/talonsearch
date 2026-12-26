@@ -238,10 +238,10 @@ impl Config {
         // In this order, a swap that goes on meanwhile is not taken for one that was stopped.
         if prev.exists() && dir.join("manifest.json").exists() && self.next_of(idx).exists() {
             return Err(fail(format!(
-                "another program created `{}` while a rebuild or restore was replacing it, so there are two. To get back the index from before, type `rm -r \"{}\"`. To keep the one that was created, type `rm -r \"{}\"`. Then run this again",
+                "another program created `{}` while a rebuild or restore was replacing it, so there are two. The one from before is in {}, and the one that was created in {}. Delete the one that you do not want, or move it to another place, and run this again",
                 idx.name,
-                dir.display(),
-                prev.display()
+                prev.display(),
+                dir.display()
             )));
         }
         Ok(())
@@ -478,7 +478,7 @@ mod tests {
             let _ = fs::remove_dir_all(&root);
             fs::create_dir_all(&root).unwrap();
             let cfg =
-                Config::parse(br#"{"data_dir": "data", "indexes": {"a": {}}}"#, &root).unwrap();
+                Config::parse(br#"{"data_dir": "data$1", "indexes": {"a": {}}}"#, &root).unwrap();
             let idx = cfg.index("a").unwrap();
             let (dir, prev) = (cfg.dir_of(idx), cfg.previous_of(idx));
             assert_eq!(talonsearch_core::previous_dir(&dir).unwrap(), prev);
@@ -514,8 +514,11 @@ mod tests {
                 fs::rename(root.join("theirs"), &dir).unwrap();
                 for _ in 0..2 {
                     let e = cfg.open(idx).expect_err(&case).to_string();
-                    assert!(e.contains(&format!("rm -r \"{}\"", dir.display())), "{case}: {e}");
-                    assert!(e.contains(&format!("rm -r \"{}\"", prev.display())), "{case}: {e}");
+                    let old = format!("The one from before is in {}, and", prev.display());
+                    let created = format!("the one that was created in {}. Delete", dir.display());
+                    assert!(e.contains(&old) && e.contains(&created), "{case}: {e}");
+                    // A shell would replace the `$1` of the path.
+                    assert!(!e.contains("rm "), "{case}: {e}");
                     assert_eq!(cfg.built(idx).unwrap_err().to_string(), e);
                 }
                 fs::remove_dir_all(if keep_theirs { &prev } else { &dir }).unwrap();
