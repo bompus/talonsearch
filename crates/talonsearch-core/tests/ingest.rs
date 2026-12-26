@@ -208,6 +208,42 @@ fn a_large_batch_replaces_every_older_copy_wherever_it_is() {
 }
 
 #[test]
+fn many_documents_come_back_in_the_order_asked_for_wherever_they_are() {
+    let dir = TempDir::new("get_docs");
+    let eng = TalonEngine::create_empty(&dir.0.join("index"), IndexSchema::default()).unwrap();
+    let write = |ids: std::ops::Range<u64>, round: &str| {
+        // Tenants take turns, so that IDs in order are not in the order of the stored blocks.
+        let docs = ids.map(|id| doc(id, (id % 7) as u32, &format!("{round} {id}"))).collect();
+        eng.upsert(docs).unwrap();
+    };
+    write(0..1000, "first");
+    eng.flush_l0(1).unwrap();
+    write(500..700, "second");
+    eng.flush_l0(1).unwrap();
+    write(650..750, "third");
+    eng.delete_batch_live(&[3, 510, 660]).unwrap();
+    assert_eq!(eng.segment_count(), 2);
+
+    // Every ID below 1100 twice, in no order.
+    let ids: Vec<u64> = (0..2200).map(|i| i * 7919 % 1100).collect();
+    let want: Vec<Option<DocInput>> = ids
+        .iter()
+        .map(|&id| {
+            let round = match id {
+                3 | 510 | 660 | 1000.. => return None,
+                650..750 => "third",
+                500..650 => "second",
+                _ => "first",
+            };
+            Some(doc(id, (id % 7) as u32, &format!("{round} {id}")))
+        })
+        .collect();
+    assert_eq!(eng.get_docs(&ids), want);
+    assert_eq!(ids.iter().map(|&id| eng.get_doc(id)).collect::<Vec<_>>(), want);
+    assert_eq!(eng.get_docs(&[]), []);
+}
+
+#[test]
 fn update_changes_only_the_fields_sent() {
     let dir = TempDir::new("update");
     let eng = TalonEngine::open_or_create(&dir.0, products()).unwrap();

@@ -921,22 +921,38 @@ impl EngineCore {
     pub fn get_docs(&self, ids: &[u64]) -> Vec<Option<DocInput>> {
         self.maybe_refresh_reader();
         let s = self.snap.load();
-        ids.iter().map(|&id| Self::get_doc_in_snap(&s, id)).collect()
+        let mut docs = Vec::with_capacity(ids.len());
+        let mut stored = Vec::new();
+        for (place, &id) in ids.iter().enumerate() {
+            let doc = s.l0.get_doc(id);
+            if doc.is_none() {
+                if let Some((segment, internal)) = Self::find_in_segments(&s, id) {
+                    stored.push((segment, internal, place));
+                }
+            }
+            docs.push(doc);
+        }
+        // In the order of the stored blocks, so that each is unpacked once.
+        stored.sort_unstable();
+        for (segment, internal, place) in stored {
+            docs[place] = s.segments[segment].get_doc_by_internal_id(internal);
+        }
+        docs
     }
 
     fn get_doc_in_snap(s: &EngineSnapshot, id: u64) -> Option<DocInput> {
-        if let Some(doc) = s.l0.get_doc(id) {
-            return Some(doc);
-        }
-        for (seg, ts) in s.segments.iter().zip(&s.tombstones).rev() {
-            if let Some(internal) = seg.find_internal_id_by_ext_id(id) {
-                if ts.contains(internal) {
-                    continue;
-                }
-                return seg.get_doc_by_internal_id(internal);
-            }
-        }
-        None
+        s.l0.get_doc(id).or_else(|| {
+            let (segment, internal) = Self::find_in_segments(s, id)?;
+            s.segments[segment].get_doc_by_internal_id(internal)
+        })
+    }
+
+    /// The newest segment that holds a live document with this ID, and its place there.
+    fn find_in_segments(s: &EngineSnapshot, id: u64) -> Option<(usize, u32)> {
+        s.segments.iter().zip(&s.tombstones).enumerate().rev().find_map(|(i, (seg, dead))| {
+            let internal = seg.find_internal_id_by_ext_id(id)?;
+            (!dead.contains(internal)).then_some((i, internal))
+        })
     }
 
     pub fn is_read_only(&self) -> bool {
