@@ -2576,6 +2576,10 @@ impl SlotSet {
         self.0.iter().all(|word| *word == 0)
     }
 
+    pub(super) fn count(&self) -> usize {
+        self.0.iter().map(|word| word.count_ones() as usize).sum()
+    }
+
     #[inline]
     pub(super) fn remove(&mut self, slot: usize) {
         self.0[slot / 64] &= !(1 << (slot % 64));

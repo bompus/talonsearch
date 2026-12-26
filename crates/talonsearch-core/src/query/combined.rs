@@ -20,6 +20,7 @@ use crate::memtable::{
 use crate::segment::{MmapSegment, SegmentTombstones};
 use bitpacking::{BitPacker, BitPacker4x};
 use roaring::RoaringBitmap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use std::cell::Cell;
 use std::collections::BinaryHeap;
 use std::sync::Arc;
@@ -52,6 +53,10 @@ trait List: Word {
     fn most(&mut self, base: u32, last: u32) -> (f32, u32);
     /// The highest score of any document.
     fn top(&self) -> f32;
+    /// The number of its word among those of `Shared`.
+    fn shared(&self) -> Option<usize> {
+        None
+    }
 }
 
 const NO_BOUND: (u32, f32, u32) = (u32::MAX, 0.0, 0);
@@ -65,6 +70,20 @@ struct OnDisk<'a> {
     cache: Option<Box<DecodedPosBlock>>,
     /// The window that `most` was asked for last, and its answer. The cursor cannot look back.
     bound: (u32, f32, u32),
+    shared: Option<usize>,
+}
+
+impl<'a> OnDisk<'a> {
+    fn new(seg: &'a MmapSegment, meta: &ScoredMeta, shared: Option<usize>) -> Self {
+        Self {
+            cursor: PostingCursor::new(&seg.postings, *meta),
+            bp: BitPacker4x::new(),
+            positions: &seg.positions,
+            cache: None,
+            bound: NO_BOUND,
+            shared,
+        }
+    }
 }
 
 impl Word for OnDisk<'_> {
@@ -118,6 +137,10 @@ impl List for OnDisk<'_> {
 
     fn top(&self) -> f32 {
         self.cursor.term_max_score
+    }
+
+    fn shared(&self) -> Option<usize> {
+        self.shared
     }
 }
 
@@ -300,7 +323,14 @@ impl Stretches<'_> {
             }
             let cursor = PostingCursor::new(self.postings, *meta);
             let (bp, positions) = (self.bp, self.positions);
-            let mut list = OnDisk { cursor, bp, positions, cache: cache.take(), bound: NO_BOUND };
+            let mut list = OnDisk {
+                cursor,
+                bp,
+                positions,
+                cache: cache.take(),
+                bound: NO_BOUND,
+                shared: None,
+            };
             let mut doc = list.seek(start.max(*next));
             while doc < end {
                 if let Some(score) = weigh.word(&mut list, places) {
@@ -437,17 +467,63 @@ impl Found {
     }
 }
 
+/// Common words that several lists have, each with a number. Where scores need the places of a word,
+/// they are found once for all these lists.
+#[derive(Default)]
+struct Shared<'a> {
+    numbers: FxHashMap<(u32, FieldMask), usize>,
+    lists: Vec<SharedList<'a>>,
+}
+
+/// The scores of one word in one window. They come from a list of its own, because those of the parts
+/// can be further on in the window.
+struct SharedList<'a> {
+    list: OnDisk<'a>,
+    /// One more than the first document of the window, 0 before any.
+    window: u32,
+    /// Each document with the field flags of the word and its score.
+    found: Vec<(u16, u8, f32)>,
+}
+
+/// With fewer documents to look at in a window, each list looks for itself.
+const FEW_SLOTS: usize = if cfg!(test) { 1 } else { WINDOW / 4 };
+
+fn shared_words<'a>(seg: &'a MmapSegment, at: usize, plan: &Plan) -> Shared<'a> {
+    let mut parts = Vec::new();
+    parts_in(plan, &mut parts);
+    let mut known = FxHashSet::default();
+    let mut shared = Shared::default();
+    for part in parts {
+        let needs_places =
+            part.weights.is_some() || matches!(part.fields, FieldMask::Code | FieldMask::Body);
+        if part.look != Look::Any || !part.scored || !needs_places {
+            continue;
+        }
+        for meta in &part.segments[at] {
+            let key = (meta.tid, part.fields);
+            let is_common = meta.meta.df >= seg.meta.doc_count / 16;
+            if is_common && !known.insert(key) && !shared.numbers.contains_key(&key) {
+                shared.numbers.insert(key, shared.lists.len());
+                let list = OnDisk::new(seg, meta, None);
+                shared.lists.push(SharedList { list, window: 0, found: Vec::new() });
+            }
+        }
+    }
+    shared
+}
+
 /// Buffers that are used again for every window.
 #[derive(Default)]
-struct Reader {
+struct Reader<'a> {
     spare: Vec<Found>,
     window: ScoreWindow,
     places: Vec<u32>,
     all_places: Vec<Vec<u32>>,
     parts: Vec<f32>,
+    shared: Vec<SharedList<'a>>,
 }
 
-impl Reader {
+impl Reader<'_> {
     fn take(&mut self) -> Found {
         let mut found = self.spare.pop().unwrap_or_else(Found::new);
         found.seen = SlotSet::default();
@@ -591,6 +667,27 @@ impl Reader {
         within: &SlotSet,
     ) {
         let Some(first) = within.first_from(0) else { return };
+        if let Some(number) = list.shared().filter(|_| within.count() >= FEW_SLOTS) {
+            let shared = &mut self.shared[number];
+            if shared.window != base + 1 {
+                shared.window = base + 1;
+                shared.found.clear();
+                let list = &mut shared.list;
+                let mut doc = list.seek(base);
+                while doc <= last {
+                    if let Some(score) = weigh.word(list, &mut self.places) {
+                        shared.found.push(((doc - base) as u16, (list.tf() & 3) as u8, score));
+                    }
+                    doc = list.next();
+                }
+            }
+            for &(slot, fields, score) in &shared.found {
+                if within.has(slot.into()) {
+                    self.window.add(slot.into(), score, fields.into());
+                }
+            }
+            return;
+        }
         let mut doc = list.seek(base + first as u32);
         // Most searches need only a look at what is packed with the frequency.
         let bits = match weigh.fields {
@@ -894,7 +991,12 @@ fn phrase<L: List>(
 }
 
 /// Opens the lists of a part in one segment.
-fn open_on_disk<'a>(seg: &'a MmapSegment, at: usize, part: &'a Part) -> Opened<'a, OnDisk<'a>> {
+fn open_on_disk<'a>(
+    seg: &'a MmapSegment,
+    at: usize,
+    part: &'a Part,
+    shared: &Shared<'_>,
+) -> Opened<'a, OnDisk<'a>> {
     let bp = BitPacker4x::new();
     let metas = &part.segments[at];
     if metas.is_empty() {
@@ -902,12 +1004,10 @@ fn open_on_disk<'a>(seg: &'a MmapSegment, at: usize, part: &'a Part) -> Opened<'
     }
     let weigh = Weigh { fields: part.fields, weights: part.weights, scored: part.scored };
     let cost = metas.iter().map(|m| u64::from(m.meta.df));
-    let open = |m: &ScoredMeta| OnDisk {
-        cursor: PostingCursor::new(&seg.postings, *m),
-        bp,
-        positions: &seg.positions,
-        cache: None,
-        bound: NO_BOUND,
+    let can_share = part.look == Look::Any && part.scored;
+    let open = |m: &ScoredMeta| {
+        let number = shared.numbers.get(&(m.tid, part.fields)).copied();
+        OnDisk::new(seg, m, number.filter(|_| can_share))
     };
     let (lists, cost) = match part.look {
         Look::Every | Look::Phrase { .. } => {
@@ -1009,8 +1109,9 @@ pub(super) fn search_segment(
 ) -> (Vec<ScoredDoc>, u64) {
     let (lo, hi) = filter_doc_bounds(filter_bm, filter_range).unwrap_or((0, u32::MAX));
     let hi = hi.min(seg.meta.doc_count - 1);
-    let (mut root, _) = open_plan(plan, &mut |part| open_on_disk(seg, at, part));
-    let mut reader = Reader::default();
+    let shared = shared_words(seg, at, plan);
+    let (mut root, _) = open_plan(plan, &mut |part| open_on_disk(seg, at, part, &shared));
+    let mut reader = Reader { shared: shared.lists, ..Reader::default() };
     let by_score = sort_by == SortBy::Relevance;
     let collect = facet_bm_out.is_some() || !by_score;
     let mut matched = collect.then(|| DocCollector::new(seg, u64::MAX));
@@ -1167,7 +1268,7 @@ pub(super) fn score_parts(
     for hits in order.chunk_by(|&a, &b| page[a].seg_idx == page[b].seg_idx) {
         let at = page[hits[0]].seg_idx;
         if let Some(seg) = segments.get(at) {
-            let nodes = parts.iter().map(|p| open_on_disk(seg, at, p).0);
+            let nodes = parts.iter().map(|p| open_on_disk(seg, at, p, &Shared::default()).0);
             let hits = hits.iter().map(|&i| (page[i].internal_doc, i));
             reader.score_each(nodes.collect(), hits.collect(), &mut scores);
             continue;
