@@ -1522,3 +1522,142 @@ fn a_merge_keeps_every_document_whole() {
         eng.upsert_batch_live(vec![one]).unwrap();
     }
 }
+
+/// Words that nearly every document has are read another way than rare ones, and so are all documents.
+#[test]
+fn counts_and_orders_of_common_words_come_from_the_documents() {
+    // How many of 1,000 documents have each word.
+    const WORDS: [(&str, usize); 6] =
+        [("every", 1_000), ("most", 975), ("half", 500), ("tenth", 100), ("rare", 5), ("none", 0)];
+    let mut rng = Rng(11);
+    let doc = |rng: &mut Rng, id: u64| DocInput {
+        id,
+        tenant_id: [rng.below(3), rng.below(900)][rng.below(2)] as u32,
+        category: rng.pick(&["", "memo", "form"]).to_owned(),
+        status: rng.pick(&["", "active", "draft"]).to_owned(),
+        year: [0, 2020, 2021, 2022][rng.below(4)],
+        body: WORDS
+            .iter()
+            .map(|(word, share)| match rng.below(1_000) {
+                n if n < *share => format!("{word} ").repeat(1 + n % 3),
+                _ => String::new(),
+            })
+            .collect(),
+        ..DocInput::default()
+    };
+    // In one segment IDs are in the order of the documents, in the others not.
+    let docs: Vec<DocInput> = (1..=2_000).map(|id| doc(&mut rng, id)).collect();
+    let same = |d: &DocInput| DocInput { tenant_id: 1, status: "active".into(), ..d.clone() };
+    for (name, docs, parts, live) in [
+        ("common_rising", docs.iter().map(same).collect(), 1, 0),
+        ("common_one", docs.clone(), 1, 0),
+        ("common_several", docs.clone(), 5, 700),
+        ("common_memory", docs.clone(), 1, 1_990),
+    ] {
+        let dir = TempDir::new(name);
+        let (saved, in_memory) = docs.split_at(docs.len() - live);
+        let eng = index(&dir, &split(&mut rng, saved, parts), in_memory);
+        let mut now: BTreeMap<u64, DocInput> = docs.iter().map(|d| (d.id, d.clone())).collect();
+        for change in ["none", "some", "on disk"] {
+            match change {
+                "none" => {}
+                "some" => {
+                    for _ in 0..300 {
+                        let id = 1 + rng.below(docs.len()) as u64;
+                        if rng.below(2) == 0 {
+                            eng.delete_live(id).unwrap();
+                            now.remove(&id);
+                        } else {
+                            let d = doc(&mut rng, id);
+                            eng.upsert_live(d.clone()).unwrap();
+                            now.insert(id, d);
+                        }
+                    }
+                }
+                _ => drop(eng.flush_l0(1).unwrap()),
+            }
+            for _ in 0..100 {
+                let mut words: Vec<String> =
+                    (0..rng.below(4)).map(|_| WORDS[rng.below(6)].0.to_owned()).collect();
+                words.dedup();
+                let without = (rng.below(4) == 0).then(|| WORDS[2 + rng.below(4)].0.to_owned());
+                let filter = match rng.below(6) {
+                    0 => FilterSpec { tenant_id: Some(1), ..FilterSpec::default() },
+                    1 => FilterSpec { status: Some("active".into()), ..FilterSpec::default() },
+                    2 => FilterSpec {
+                        exclude_categories: Some(vec!["memo".into()]),
+                        year_min: Some(2020),
+                        ..FilterSpec::default()
+                    },
+                    _ => FilterSpec::default(),
+                };
+                let query = if words.is_empty() {
+                    QueryKind::MatchAll
+                } else {
+                    let (field_mask, highlight_body) = (FieldMask::All, false);
+                    let terms = words.clone();
+                    QueryKind::Terms { terms, require_all: false, field_mask, highlight_body }
+                };
+                let sort_by = [SortBy::YearDesc, SortBy::YearAsc, SortBy::IdAsc, SortBy::IdDesc]
+                    [rng.below(4)];
+                let req = SearchRequest {
+                    query,
+                    filter,
+                    sort_by,
+                    exclude_terms: without.iter().cloned().collect(),
+                    limit: [1, 10, 1_000][rng.below(3)],
+                    need_facets: true,
+                    ..SearchRequest::default()
+                };
+                let has = |d: &DocInput, word: &String| d.body.contains(word.as_str());
+                let mut want: Vec<&DocInput> = now
+                    .values()
+                    .filter(|d| words.is_empty() || words.iter().any(|w| has(d, w)))
+                    .filter(|d| !without.iter().any(|w| has(d, w)) && req.filter.matches_doc(d))
+                    .collect();
+                let what = format!("{name} {change}: {}", serde_json::to_string(&req).unwrap());
+                let found = eng.search(&req);
+                assert_eq!(found.total_hits, want.len() as u64, "{what}");
+                let facets = found.facets.as_ref().unwrap();
+                let counts = |of: fn(&DocInput) -> String| {
+                    let mut n = BTreeMap::<String, u64>::new();
+                    for d in &want {
+                        *n.entry(of(d)).or_default() += 1;
+                    }
+                    n.remove("");
+                    n.remove("0");
+                    n
+                };
+                let text =
+                    |of: &[(u32, u64)]| of.iter().map(|(k, n)| (k.to_string(), *n)).collect();
+                assert_eq!(counts(|d| d.tenant_id.to_string()), text(&facets.tenants), "{what}");
+                assert_eq!(counts(|d| d.year.to_string()), text(&facets.years), "{what}");
+                assert_eq!(
+                    counts(|d| d.status.clone()).into_iter().collect::<Vec<_>>(),
+                    facets.statuses
+                );
+                assert_eq!(
+                    counts(|d| d.category.clone()).into_iter().collect::<Vec<_>>(),
+                    facets.categories
+                );
+                assert!(facets.tenants.is_sorted_by_key(|t| t.0), "{what}");
+                match sort_by {
+                    SortBy::YearDesc => want.sort_by_key(|d| std::cmp::Reverse(d.year)),
+                    SortBy::YearAsc => want.sort_by_key(|d| d.year),
+                    SortBy::IdDesc => want.reverse(),
+                    _ => {}
+                }
+                let ids = |found: &SearchResponse| -> Vec<(u64, u32)> {
+                    found.hits.iter().map(|h| (h.id, h.score.to_bits())).collect()
+                };
+                let want: Vec<_> =
+                    want.iter().take(req.limit).map(|d| (d.id, 1f32.to_bits())).collect();
+                assert_eq!(ids(&found), want, "{what}");
+                // By score, the page is the same with and without the counts.
+                let ranked = SearchRequest { sort_by: SortBy::Relevance, ..req };
+                let page = SearchRequest { need_facets: false, ..ranked.clone() };
+                assert_eq!(ids(&eng.search(&ranked)), ids(&eng.search(&page)), "{what}");
+            }
+        }
+    }
+}

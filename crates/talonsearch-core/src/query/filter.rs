@@ -10,6 +10,12 @@ use std::borrow::Cow;
 use std::collections::BinaryHeap;
 use std::sync::Arc;
 
+pub(super) fn doc_range(docs: std::ops::Range<u32>) -> RoaringBitmap {
+    let mut all = RoaringBitmap::new();
+    all.insert_range(docs);
+    all
+}
+
 /// Smallest-bitmap-first filter intersection (cached per segment in `resolve_filter_cached`).
 pub fn build_filter_bitmap<'a>(
     seg: &'a MmapSegment,
@@ -131,7 +137,7 @@ pub fn build_filter_bitmap<'a>(
         has_year = false;
         a
     } else if has_exclusions {
-        RoaringBitmap::from_sorted_iter(0..seg.meta.doc_count).unwrap_or_default()
+        doc_range(0..seg.meta.doc_count)
     } else {
         return None;
     };
@@ -572,9 +578,10 @@ pub(super) fn merge_facets(dst: &mut FacetCounts, src: FacetCounts) {
     merge_facet_vec(&mut dst.years, src.years);
 }
 
-pub(super) fn count_facet_filtered<K: Clone + Ord>(
+/// `matched` is `None` when every doc matches.
+fn count_facet_filtered<K: Clone + Ord>(
     map: &FxHashMap<K, RoaringBitmap>,
-    matched: &RoaringBitmap,
+    matched: Option<&RoaringBitmap>,
     include_key: impl Fn(&K) -> bool,
 ) -> Vec<(K, u64)> {
     let mut out: Vec<(K, u64)> = map
@@ -583,7 +590,7 @@ pub(super) fn count_facet_filtered<K: Clone + Ord>(
             if !include_key(k) {
                 return None;
             }
-            let c = bm.intersection_len(matched);
+            let c = matched.map_or_else(|| bm.len(), |matched| bm.intersection_len(matched));
             (c > 0).then(|| (k.clone(), c))
         })
         .collect();
@@ -601,6 +608,7 @@ pub(super) fn compute_facets(
         return FacetCounts::default();
     }
     let rm = seg.roaring();
+    let matched = (mlen < u64::from(seg.meta.doc_count)).then_some(matched);
     let tenants = match filter.tenant_id {
         Some(t) if t != 0 => vec![(t, mlen)],
         Some(_) => Vec::new(),

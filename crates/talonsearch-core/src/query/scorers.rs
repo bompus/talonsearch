@@ -4,7 +4,8 @@ use super::cursor::{
     POS_SCRATCH,
 };
 use super::filter::{
-    doc_passes_filter, filter_doc_bounds, select_sorted_docs, top_k_by_ext_id, DocCollector,
+    doc_passes_filter, doc_range, filter_doc_bounds, select_sorted_docs, top_k_by_ext_id,
+    DocCollector,
 };
 use super::profile::count_doc_block;
 use crate::codec::{
@@ -18,6 +19,7 @@ use crate::segment::{MmapSegment, SegmentTombstones};
 use bitpacking::BitPacker4x;
 use roaring::RoaringBitmap;
 use std::collections::BinaryHeap;
+use std::ops::Range;
 
 pub(super) fn search_l1_match_all(
     seg: &MmapSegment,
@@ -28,154 +30,159 @@ pub(super) fn search_l1_match_all(
     limit: usize,
     facet_bm_out: Option<&mut Option<RoaringBitmap>>,
 ) -> (Vec<ScoredDoc>, u64) {
-    let effective_sort = if sort_by == SortBy::Relevance { SortBy::IdAsc } else { sort_by };
-    // Zero-bitmap fast path when facets are not requested and filter is absent or contiguous:
-    // avoids allocating a full `0..doc_count` RoaringBitmap (166 MB -> <1 KB at 10M) for both
-    // IdAsc/IdDesc AND YearDesc/YearAsc, with early exit when docids are monotonic or
-    // the range is wide.
-    if facet_bm_out.is_none() && filter_bm.is_none() {
-        let (lo, hi_excl) = match filter_range {
-            Some((lo, hi)) => (lo, hi.saturating_add(1).min(seg.meta.doc_count)),
-            None => (0, seg.meta.doc_count),
-        };
-        let has_ts = !tombstones.is_empty();
-        let dead_in_range = if !has_ts {
-            0u64
-        } else if lo == 0 && hi_excl == seg.meta.doc_count {
-            tombstones.len()
-        } else {
-            let mut dead = 0u64;
-            tombstones.for_each_sorted(|td| {
-                if td >= hi_excl {
-                    return false;
-                }
-                if td >= lo {
-                    dead += 1;
-                }
-                true
-            });
-            dead
-        };
-        let total = u64::from(hi_excl.saturating_sub(lo)).saturating_sub(dead_in_range);
-        if total == 0 || limit == 0 {
-            return (Vec::new(), total);
-        }
-        match effective_sort {
-            SortBy::IdAsc | SortBy::IdDesc => {
-                let asc = effective_sort == SortBy::IdAsc;
-                let mut out = Vec::with_capacity(limit.min(total as usize));
-                if seg.docids_monotonic() {
-                    if asc {
-                        for d in lo..hi_excl {
-                            if !has_ts || !tombstones.contains(d) {
-                                out.push(ScoredDoc::unscored(d));
-                                if out.len() >= limit {
-                                    break;
-                                }
-                            }
-                        }
-                    } else {
-                        for d in (lo..hi_excl).rev() {
-                            if !has_ts || !tombstones.contains(d) {
-                                out.push(ScoredDoc::unscored(d));
-                                if out.len() >= limit {
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                    return (out, total);
-                }
-                let n = seg.meta.doc_count as usize;
-                let wide_range = (hi_excl - lo) as usize >= (n >> 2).max(1);
-                if wide_range {
-                    if asc {
-                        for rank in 0..n {
-                            let d = seg.doc_at_id_rank(rank);
-                            if d >= lo && d < hi_excl && (!has_ts || !tombstones.contains(d)) {
-                                out.push(ScoredDoc::unscored(d));
-                                if out.len() >= limit {
-                                    break;
-                                }
-                            }
-                        }
-                    } else {
-                        for rank in (0..n).rev() {
-                            let d = seg.doc_at_id_rank(rank);
-                            if d >= lo && d < hi_excl && (!has_ts || !tombstones.contains(d)) {
-                                out.push(ScoredDoc::unscored(d));
-                                if out.len() >= limit {
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                    return (out, total);
-                }
-                let pairs = top_k_by_ext_id(
-                    seg,
-                    (lo..hi_excl).filter(|&d| !has_ts || !tombstones.contains(d)),
-                    limit,
-                    asc,
-                );
-                for (_, d) in pairs {
-                    out.push(ScoredDoc::unscored(d));
-                }
-                return (out, total);
+    let sort_by = if sort_by == SortBy::Relevance { SortBy::IdAsc } else { sort_by };
+    let Some(bm) = filter_bm else {
+        let end = seg.meta.doc_count;
+        let docs = filter_range.map_or(0..end, |(lo, hi)| lo..hi.saturating_add(1).min(end));
+        if let Some(slot) = facet_bm_out {
+            let mut matched = doc_range(docs.clone());
+            if !tombstones.is_empty() {
+                matched -= tombstones.to_roaring().as_ref();
             }
-            SortBy::YearDesc | SortBy::YearAsc => {
-                let rm = seg.roaring();
-                let mut years: Vec<u32> = rm.years.keys().copied().collect();
-                if effective_sort == SortBy::YearDesc {
-                    years.sort_unstable_by(|a, b| b.cmp(a));
-                } else {
-                    years.sort_unstable();
-                }
-                let mut out = Vec::with_capacity(limit.min(total as usize));
-                let mono = seg.docids_monotonic();
-                for y in years {
-                    if out.len() >= limit {
-                        break;
-                    }
-                    let Some(ybm) = rm.years.get(&y) else {
-                        continue;
-                    };
-                    let rem = limit - out.len();
-                    let range_iter =
-                        ybm.range(lo..hi_excl).filter(|&d| !has_ts || !tombstones.contains(d));
-                    if mono {
-                        for d in range_iter.take(rem) {
-                            out.push(ScoredDoc::unscored(d));
-                        }
-                    } else {
-                        for (_, d) in top_k_by_ext_id(seg, range_iter, rem, true) {
-                            out.push(ScoredDoc::unscored(d));
-                        }
-                    }
-                }
-                return (out, total);
-            }
-            SortBy::Relevance => {}
+            *slot = Some(matched);
         }
-    }
-
-    let mut matched = if let Some(bm) = filter_bm {
-        bm.clone()
-    } else if let Some((lo, hi)) = filter_range {
-        RoaringBitmap::from_sorted_iter(lo..=hi).unwrap_or_default()
-    } else {
-        RoaringBitmap::from_sorted_iter(0..seg.meta.doc_count).unwrap_or_default()
+        return match_range(seg, sort_by, docs, tombstones, limit);
     };
+    let mut matched = bm.clone();
     if !tombstones.is_empty() {
-        let base_bm = tombstones.to_roaring();
-        matched -= base_bm.as_ref();
+        matched -= tombstones.to_roaring().as_ref();
     }
     let total = matched.len();
-    let out = select_sorted_docs(seg, &matched, None, effective_sort, limit);
+    let out = select_sorted_docs(seg, &matched, None, sort_by, limit);
     if let Some(slot) = facet_bm_out {
         *slot = Some(matched);
     }
     (out, total)
+}
+
+/// The first `limit` live docs of a range in an order other than by score, and how many there are.
+/// Needs no bitmap of the range, and ends early when IDs rise with docs or the range is wide.
+fn match_range(
+    seg: &MmapSegment,
+    sort_by: SortBy,
+    Range { start: lo, end: hi_excl }: Range<u32>,
+    tombstones: &SegmentTombstones,
+    limit: usize,
+) -> (Vec<ScoredDoc>, u64) {
+    let has_ts = !tombstones.is_empty();
+    let dead_in_range = if !has_ts {
+        0u64
+    } else if lo == 0 && hi_excl == seg.meta.doc_count {
+        tombstones.len()
+    } else {
+        let mut dead = 0u64;
+        tombstones.for_each_sorted(|td| {
+            if td >= hi_excl {
+                return false;
+            }
+            if td >= lo {
+                dead += 1;
+            }
+            true
+        });
+        dead
+    };
+    let total = u64::from(hi_excl.saturating_sub(lo)).saturating_sub(dead_in_range);
+    if total == 0 || limit == 0 {
+        return (Vec::new(), total);
+    }
+    match sort_by {
+        SortBy::IdAsc | SortBy::IdDesc => {
+            let asc = sort_by == SortBy::IdAsc;
+            let mut out = Vec::with_capacity(limit.min(total as usize));
+            if seg.docids_monotonic() {
+                if asc {
+                    for d in lo..hi_excl {
+                        if !has_ts || !tombstones.contains(d) {
+                            out.push(ScoredDoc::unscored(d));
+                            if out.len() >= limit {
+                                break;
+                            }
+                        }
+                    }
+                } else {
+                    for d in (lo..hi_excl).rev() {
+                        if !has_ts || !tombstones.contains(d) {
+                            out.push(ScoredDoc::unscored(d));
+                            if out.len() >= limit {
+                                break;
+                            }
+                        }
+                    }
+                }
+                return (out, total);
+            }
+            let n = seg.meta.doc_count as usize;
+            let wide_range = (hi_excl - lo) as usize >= (n >> 2).max(1);
+            if wide_range {
+                if asc {
+                    for rank in 0..n {
+                        let d = seg.doc_at_id_rank(rank);
+                        if d >= lo && d < hi_excl && (!has_ts || !tombstones.contains(d)) {
+                            out.push(ScoredDoc::unscored(d));
+                            if out.len() >= limit {
+                                break;
+                            }
+                        }
+                    }
+                } else {
+                    for rank in (0..n).rev() {
+                        let d = seg.doc_at_id_rank(rank);
+                        if d >= lo && d < hi_excl && (!has_ts || !tombstones.contains(d)) {
+                            out.push(ScoredDoc::unscored(d));
+                            if out.len() >= limit {
+                                break;
+                            }
+                        }
+                    }
+                }
+                return (out, total);
+            }
+            let pairs = top_k_by_ext_id(
+                seg,
+                (lo..hi_excl).filter(|&d| !has_ts || !tombstones.contains(d)),
+                limit,
+                asc,
+            );
+            for (_, d) in pairs {
+                out.push(ScoredDoc::unscored(d));
+            }
+            (out, total)
+        }
+        SortBy::YearDesc | SortBy::YearAsc => {
+            let rm = seg.roaring();
+            let mut years: Vec<u32> = rm.years.keys().copied().collect();
+            if sort_by == SortBy::YearDesc {
+                years.sort_unstable_by(|a, b| b.cmp(a));
+            } else {
+                years.sort_unstable();
+            }
+            let mut out = Vec::with_capacity(limit.min(total as usize));
+            let mono = seg.docids_monotonic();
+            for y in years {
+                if out.len() >= limit {
+                    break;
+                }
+                let Some(ybm) = rm.years.get(&y) else {
+                    continue;
+                };
+                let rem = limit - out.len();
+                let range_iter =
+                    ybm.range(lo..hi_excl).filter(|&d| !has_ts || !tombstones.contains(d));
+                if mono {
+                    for d in range_iter.take(rem) {
+                        out.push(ScoredDoc::unscored(d));
+                    }
+                } else {
+                    for (_, d) in top_k_by_ext_id(seg, range_iter, rem, true) {
+                        out.push(ScoredDoc::unscored(d));
+                    }
+                }
+            }
+            (out, total)
+        }
+        SortBy::Relevance => unreachable!(),
+    }
 }
 
 /// General exact scorer supporting single-field masks (`Title`/`Code`/`Body`), query-time
