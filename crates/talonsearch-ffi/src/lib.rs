@@ -519,9 +519,16 @@ unsafe fn cstr_non_empty<'a>(p: *const c_char) -> Option<&'a str> {
     cstr_strict(p).ok().flatten().filter(|s| !s.is_empty())
 }
 
+/// Only Bun's allocator has memory to give back for each thread.
+pub(crate) fn set_memory_sweep() {
+    #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+    talonsearch_core::set_memory_sweep(bun_malloc::mi_on_thread_idle);
+}
+
 fn box_or_null(res: std::io::Result<TalonEngine>) -> *mut TalonEngine {
     match res {
         Ok(eng) => {
+            set_memory_sweep();
             clear_last_error();
             Box::into_raw(Box::new(eng))
         }

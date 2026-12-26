@@ -82,7 +82,7 @@ pub use crate::doc::{
     SearchRequest, SearchResponse, SegmentProfile, SortBy, TermExplain, WordCount,
 };
 pub use crate::ingest::{SyncReport, UpdateReport};
-pub use crate::maintenance::JobStats;
+pub use crate::maintenance::{set_memory_sweep, JobStats};
 pub use crate::mapping::{closest, DocMapper, DocPatch, DocRef, Mapped};
 pub use crate::schema::{FieldMap, IdType, IndexSchema, Sources, StemmerMode, UnknownFields};
 pub use crate::segment::SegmentMeta;

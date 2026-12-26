@@ -24,7 +24,7 @@ use std::io::{self, Read, Seek, SeekFrom};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -48,6 +48,27 @@ const WAL: &str = "l0.wal";
 /// The next WAL while a flush prepares it. A flush under the write lock can overlap one that is
 /// not, so it uses the second name.
 const NEXT_WAL: [&str; 2] = ["l0.wal.tmp", "l0.wal.locked.tmp"];
+
+/// Makes the calling thread give the memory it has freed back to the system.
+static SWEEP: OnceLock<extern "C" fn()> = OnceLock::new();
+/// Whether threads of the shared pool have prepared documents.
+pub(crate) static POOL_HAS_WRITTEN: AtomicBool = AtomicBool::new(false);
+
+/// Says how a thread gives the memory it has freed back to the system, for an allocator that keeps it
+/// for each thread. It runs after a flush, on the threads that wrote, and must not panic.
+pub fn set_memory_sweep(sweep: extern "C" fn()) {
+    let _ = SWEEP.set(sweep);
+}
+
+/// Nothing waits for the threads of the pool, which may be busy.
+fn sweep_memory() {
+    if let Some(&sweep) = SWEEP.get() {
+        if POOL_HAS_WRITTEN.load(Ordering::Relaxed) {
+            rayon::spawn_broadcast(move |_| sweep());
+        }
+        sweep();
+    }
+}
 
 /// A background job that runs at most once at a time.
 #[derive(Default)]
@@ -353,6 +374,8 @@ impl EngineCore {
             }
             std::thread::sleep(Duration::from_millis(1));
         }
+        drop(table);
+        sweep_memory();
         Ok((left_over, worked, meta))
     }
 

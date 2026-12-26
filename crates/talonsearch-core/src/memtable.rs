@@ -753,6 +753,7 @@ impl L0Memtable {
             Ok((frames, group.finish()))
         };
         let (frames, groups) = if docs.len() >= 64 {
+            crate::maintenance::POOL_HAS_WRITTEN.store(true, Ordering::Relaxed);
             let size = group_size(docs.len());
             let prepared: std::io::Result<Vec<(Vec<u8>, Prepared)>> =
                 docs.into_par_iter().chunks(size).map(prepare).collect();

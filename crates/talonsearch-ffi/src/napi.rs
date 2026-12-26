@@ -17,7 +17,7 @@
 
 use crate::{
     clear_last_error, exec_json_str, parse_schema_str, run_search_fast, set_last_error,
-    take_last_error_string, FAST_MAX_LIMIT,
+    set_memory_sweep, take_last_error_string, FAST_MAX_LIMIT,
 };
 use parking_lot::RwLock;
 use std::ffi::{CStr, CString};
@@ -276,6 +276,7 @@ unsafe fn read_u32(env: NapiEnv, val: NapiValue) -> Option<u32> {
 unsafe fn wrap_engine_result(env: NapiEnv, res: std::io::Result<TalonEngine>) -> NapiValue {
     match res {
         Ok(eng) => {
+            set_memory_sweep();
             clear_last_error();
             let boxed = Box::into_raw(Box::new(ExternalEngine {
                 magic: EXTERNAL_MAGIC,

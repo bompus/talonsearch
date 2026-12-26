@@ -2802,7 +2802,10 @@ fn keep_freed_memory() {
 /// stdout once listening.
 pub fn serve(opts: ServerOptions) -> std::io::Result<()> {
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-    keep_freed_memory();
+    {
+        keep_freed_memory();
+        talonsearch_core::set_memory_sweep(bun_malloc::mi_on_thread_idle);
+    }
     let ServerOptions {
         data_dir,
         http_addr,
