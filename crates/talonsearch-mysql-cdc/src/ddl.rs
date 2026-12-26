@@ -197,6 +197,30 @@ fn read_alter(mut r: Reader<'_>, table: Name, out: &mut Ddl) {
     }
 }
 
+/// An XA statement, which can hold the rows of a transaction back until much later.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Xa {
+    Start,
+    /// `XA COMMIT` or `XA ROLLBACK` of a prepared transaction.
+    End {
+        xid: String,
+        is_commit: bool,
+    },
+}
+
+pub(crate) fn read_xa(sql: &str) -> Option<Xa> {
+    let mut r = Reader(sql);
+    if !r.skip(&["XA"]) {
+        return None;
+    }
+    if r.skip(&["START", "BEGIN"]) {
+        return Some(Xa::Start);
+    }
+    let is_commit = r.skip(&["COMMIT"]);
+    (is_commit || r.skip(&["ROLLBACK"]))
+        .then(|| Xa::End { xid: r.0.split_whitespace().collect(), is_commit })
+}
+
 /// Reads the table from `TRUNCATE [TABLE] [db.]name`, or returns `None` for another statement.
 pub(crate) fn truncate_target(sql: &str) -> Option<io::Result<Name>> {
     let mut r = Reader(sql);
@@ -256,6 +280,16 @@ mod tests {
             assert_eq!((&*shown(&ddl.gone), &*shown(&ddl.replaced)), (gone, replaced), "{sql}");
         }
         assert_eq!(read("DROP DATABASE IF EXISTS `s`").dropped_database.as_deref(), Some("s"));
+    }
+
+    #[test]
+    fn xa_statements_name_their_transaction() {
+        assert_eq!(read_xa("XA START X'61',X'',1"), Some(Xa::Start));
+        let xid = "X'61',X'',1".to_owned();
+        let end = |is_commit| Some(Xa::End { xid: xid.clone(), is_commit });
+        assert_eq!(read_xa("XA COMMIT X'61',X'',1"), end(true));
+        assert_eq!(read_xa("xa rollback X'61', X'', 1"), end(false));
+        assert_eq!(read_xa("XA END X'61',X'',1"), None);
     }
 
     #[test]

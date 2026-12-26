@@ -321,4 +321,37 @@ describe.skipIf(!MARIADB_DIR)("MariaDB, rare cases", () => {
       await p.stop();
     }
   }, 60_000);
+
+  test("an XA transaction stops the program only when it changes a followed table", async () => {
+    db.exec("CREATE TABLE phases (id int PRIMARY KEY, title text)");
+    db.exec("CREATE TABLE phases_other (id int PRIMARY KEY)");
+    const dir = served("phases", []);
+    const index = path.join(dir, "talonsearch-data/phases");
+    const xa = (id: string, change: string, end: string): void =>
+      db.exec(`XA START '${id}'; ${change}; XA END '${id}'; ${end}`);
+    let p = start("talonsearch", ["serve"], dir, db.url);
+    try {
+      await p.says("following changes");
+      const other = "INSERT INTO phases_other VALUES";
+      xa("a", `${other} (1)`, "XA PREPARE 'a'; XA COMMIT 'a'");
+      xa("b", `${other} (2)`, "XA PREPARE 'b'; XA ROLLBACK 'b'");
+      xa("c", "INSERT INTO phases VALUES (1, 'One phase')", "XA COMMIT 'c' ONE PHASE");
+      await until(p.log, async () => titles(index).join() === "One phase");
+      expect(p.log()).not.toContain("XA");
+
+      xa("d", "INSERT INTO phases VALUES (2, 'Two phases')", "XA PREPARE 'd'; XA COMMIT 'd'");
+      await until(p.log, async () => p.process.exitCode !== null);
+      expect(p.log()).toContain("the XA transaction X'64',X'',1 changes a followed table");
+      // As it says.
+      const data = path.join(dir, "talonsearch-data");
+      const saved = fs.readdirSync(data).filter((f) => /^\.mysql-.*\.checkpoint$/.test(f));
+      expect(saved).toHaveLength(1);
+      saved.forEach((f) => fs.rmSync(path.join(data, f)));
+      p = start("talonsearch", ["serve"], dir, db.url);
+      await p.says("following changes");
+      expect(titles(index)).toEqual(["One phase", "Two phases"]);
+    } finally {
+      await p.stop();
+    }
+  }, 60_000);
 });

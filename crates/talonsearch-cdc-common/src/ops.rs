@@ -114,6 +114,10 @@ impl Targets {
         !self.in_tx && self.pending.is_empty()
     }
 
+    pub const fn has_pending(&self) -> bool {
+        !self.pending.is_empty()
+    }
+
     /// Starts a transaction and forgets one that was not finished.
     pub fn begin(&mut self) {
         self.in_tx = true;

@@ -12,7 +12,7 @@
 
 use crate::values::{binary_json, decimal, fraction, utc_datetime};
 use rustc_hash::{FxHashMap, FxHashSet};
-use std::fmt;
+use std::fmt::{self, Write as _};
 
 pub const EVENT_HEADER_LEN: usize = 19;
 
@@ -30,6 +30,7 @@ pub const EVENT_WRITE_ROWS_V2: u8 = 30;
 pub const EVENT_UPDATE_ROWS_V2: u8 = 31;
 pub const EVENT_DELETE_ROWS_V2: u8 = 32;
 pub const EVENT_GTID: u8 = 33;
+pub const EVENT_XA_PREPARE: u8 = 38;
 pub const EVENT_PARTIAL_UPDATE_ROWS_V2: u8 = 39;
 pub const EVENT_TRANSACTION_PAYLOAD: u8 = 40;
 pub const EVENT_HEARTBEAT_V2: u8 = 41;
@@ -134,17 +135,49 @@ pub struct EventHeader {
 
 #[derive(Debug, Clone)]
 pub enum BinlogEvent {
-    FormatDescription { binlog_version: u16, server_version: String, checksum: ChecksumAlg },
-    Rotate { next_position: u64, next_file: String },
-    Query { schema: String, query: String },
-    Xid { xid: u64 },
-    Gtid { gtid: String, starts_tx: bool },
+    FormatDescription {
+        binlog_version: u16,
+        server_version: String,
+        checksum: ChecksumAlg,
+    },
+    Rotate {
+        next_position: u64,
+        next_file: String,
+    },
+    Query {
+        schema: String,
+        query: String,
+    },
+    Xid {
+        xid: u64,
+    },
+    /// The rows before it wait for an `XA COMMIT`, unless it is all in `one_phase`. `xid` is as in that
+    /// statement.
+    XaPrepare {
+        xid: String,
+        one_phase: bool,
+    },
+    Gtid {
+        gtid: String,
+        starts_tx: bool,
+    },
     TableMap(TableMapInfo),
-    WriteRows { table_id: u64, rows: Vec<Vec<RowValue>> },
-    UpdateRows { table_id: u64, rows: Vec<(Vec<RowValue>, Vec<RowValue>)> },
-    DeleteRows { table_id: u64, rows: Vec<Vec<RowValue>> },
+    WriteRows {
+        table_id: u64,
+        rows: Vec<Vec<RowValue>>,
+    },
+    UpdateRows {
+        table_id: u64,
+        rows: Vec<(Vec<RowValue>, Vec<RowValue>)>,
+    },
+    DeleteRows {
+        table_id: u64,
+        rows: Vec<Vec<RowValue>>,
+    },
     Heartbeat,
-    Ignored { event_type: u8 },
+    Ignored {
+        event_type: u8,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -354,6 +387,7 @@ impl BinlogDecoder {
             EVENT_ROTATE => decode_rotate(payload)?,
             EVENT_QUERY => decode_query(payload)?,
             EVENT_XID => decode_xid(payload)?,
+            EVENT_XA_PREPARE => decode_xa_prepare(payload)?,
             EVENT_GTID => decode_mysql_gtid(payload)?,
             EVENT_MARIADB_GTID => decode_mariadb_gtid(payload, header.server_id)?,
             EVENT_TABLE_MAP => {
@@ -552,6 +586,22 @@ fn decode_xid(payload: &[u8]) -> Result<BinlogEvent, DecodeError> {
     let mut r = Reader::new(payload);
     let xid = r.read_u64_le()?;
     Ok(BinlogEvent::Xid { xid })
+}
+
+fn decode_xa_prepare(payload: &[u8]) -> Result<BinlogEvent, DecodeError> {
+    let mut r = Reader::new(payload);
+    let one_phase = r.read_u8()? != 0;
+    let format = r.read_u32_le()?;
+    let gtrid_len = r.read_u32_le()? as usize;
+    let bqual_len = r.read_u32_le()? as usize;
+    let mut part = |len| {
+        Ok(r.read_bytes(len)?.iter().fold(String::new(), |mut out, b| {
+            let _ = write!(out, "{b:02x}");
+            out
+        }))
+    };
+    let xid = format!("X'{}',X'{}',{format}", part(gtrid_len)?, part(bqual_len)?);
+    Ok(BinlogEvent::XaPrepare { xid, one_phase })
 }
 
 fn decode_mysql_gtid(payload: &[u8]) -> Result<BinlogEvent, DecodeError> {

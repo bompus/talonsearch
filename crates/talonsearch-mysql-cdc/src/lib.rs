@@ -117,6 +117,8 @@ pub struct MysqlCdcProcessor {
     table_columns: FxHashMap<String, Vec<String>>,
     /// The `COLUMN_TYPE` of each of those columns, when the server gave it, and its `binlog_types`.
     table_types: FxHashMap<String, Vec<(String, &'static [u8])>>,
+    /// Prepared XA transactions that change no followed table.
+    prepared: FxHashSet<String>,
     /// Tables that were dropped since their columns were read.
     gone: FxHashSet<String>,
     resolved: FxHashMap<u64, ResolvedTable>,
@@ -161,6 +163,7 @@ impl MysqlCdcProcessor {
             targets,
             table_columns,
             table_types: FxHashMap::default(),
+            prepared: FxHashSet::default(),
             gone: FxHashSet::default(),
             resolved: FxHashMap::default(),
             decoder,
@@ -286,6 +289,8 @@ impl MysqlCdcProcessor {
                     self.commit_tx(header.next_position)?;
                 } else if trimmed.eq_ignore_ascii_case("ROLLBACK") {
                     self.targets.roll_back();
+                } else if let Some(xa) = ddl::read_xa(trimmed) {
+                    self.apply_xa(xa);
                 } else if let Some(table) = ddl::truncate_target(trimmed) {
                     self.stats.truncates += 1;
                     self.apply_truncate(&table?.key(&schema))?;
@@ -293,8 +298,20 @@ impl MysqlCdcProcessor {
                     self.apply_ddl(&schema, &ddl::read(trimmed))?;
                 }
             }
-            BinlogEvent::Xid { .. } => {
+            BinlogEvent::Xid { .. } | BinlogEvent::XaPrepare { one_phase: true, .. } => {
                 self.commit_tx(header.next_position)?;
+            }
+            BinlogEvent::XaPrepare { xid, .. } => {
+                if self.targets.has_pending() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::Unsupported,
+                        format!(
+                            "the XA transaction {xid} changes a followed table, which is not supported, because its rows are sent before it is committed. Change these tables in ordinary transactions, or set `every` on the source. To go on once `XA RECOVER` lists none: with `talonsearch serve`, delete the .mysql-*.checkpoint files in `data_dir`; {AFTER_DRIFT}"
+                        ),
+                    ));
+                }
+                self.targets.roll_back();
+                self.prepared.insert(xid);
             }
             BinlogEvent::TableMap(tm) => {
                 self.resolve_table_map(&tm)?;
@@ -353,6 +370,20 @@ impl MysqlCdcProcessor {
             }
         }
         Ok(())
+    }
+
+    fn apply_xa(&mut self, xa: ddl::Xa) {
+        match xa {
+            ddl::Xa::Start => self.targets.begin(),
+            ddl::Xa::End { xid, is_commit } => {
+                self.targets.roll_back();
+                if !self.prepared.remove(&xid) && is_commit {
+                    eprintln!(
+                        "talonsearch-mysql-cdc: WARNING — the XA transaction {xid} was prepared before its changes were followed; if it changed a followed table, read that again"
+                    );
+                }
+            }
+        }
     }
 
     /// The binlog has no rows for what these statements do to a table.
@@ -886,6 +917,43 @@ mod tests {
         proc.apply_raw_event(&fde_crc32_frame()).unwrap();
         proc.apply_raw_event(&query_frame("app", "/* x */ -- y\n truncate t", 50)).unwrap();
         assert!(engine.get_doc(1).is_none());
+        drop((proc, engine));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// MySQL writes `XA START` as a statement, and `one_phase` for a transaction that is complete.
+    #[test]
+    fn rows_of_an_xa_transaction_wait_for_its_commit() {
+        let dir = std::env::temp_dir().join(format!("talon_mysql_xa_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let engine = Arc::new(TalonEngine::create_empty(&dir, IndexSchema::default()).unwrap());
+        let map = TableMapping {
+            schema: "app".into(),
+            table: "t".into(),
+            id_col: Some("id".into()),
+            title_col: Some("title".into()),
+            ..TableMapping::default()
+        };
+        let entries = vec![(map, Arc::clone(&engine))];
+        let mut proc = MysqlCdcProcessor::new_multi(entries, None).unwrap();
+        proc.apply_raw_event(&fde_crc32_frame()).unwrap();
+        let mut xa = |id: i32, one_phase: u8| {
+            let cols = ["id", "title", "body", "tenant_id", "del"];
+            proc.apply_raw_event(&query_frame("app", "XA START X'61',X'',1", 10))?;
+            proc.apply_raw_event(&table_map_frame(7, "app", "t", &cols, 20))?;
+            proc.apply_raw_event(&write_rows_frame(7, &[encode_row(id, "x", "", 0, 0)], 30))?;
+            proc.apply_raw_event(&query_frame("app", "XA END X'61',X'',1", 40))?;
+            assert!(engine.get_doc(id as u64).is_none());
+            let event = [one_phase, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, b'a'];
+            proc.apply_raw_event(&make_frame(38, 1_700_000_001, 50, &event, true))
+        };
+        xa(1, 1).unwrap();
+        let refused = xa(2, 0).unwrap_err().to_string();
+        assert!(
+            refused.contains("XA transaction X'61',X'',1 changes a followed table"),
+            "{refused}"
+        );
+        assert!(engine.get_doc(1).is_some() && engine.get_doc(2).is_none());
         drop((proc, engine));
         let _ = fs::remove_dir_all(&dir);
     }
