@@ -182,3 +182,31 @@ fn a_body_takes_memory_as_it_comes() {
         let _ = sender.join().unwrap();
     }
 }
+
+/// A client reads the answer only once it has sent everything.
+#[test]
+fn a_long_question_is_refused_with_the_limit() {
+    let (addr, _dir) = server("question");
+    let ask = |route: &str, size: usize| {
+        let mut s = connect(addr);
+        let body = format!("{{\"q\":\"mug\"{}}}", " ".repeat(size - 11));
+        let head = format!("POST {route} HTTP/1.1\r\nConnection: close\r\nContent-Length: {size}");
+        s.write_all(format!("{head}\r\n\r\n{body}").as_bytes()).unwrap();
+        answer(s)
+    };
+    let most = 4 << 20;
+    assert!(ask("/indexes/docs/search", most).contains("\"total_hits\":1"));
+    for route in ["search", "complete", "msearch", "documents/get"] {
+        for size in [most + 1, 60 << 20] {
+            let text = ask(&format!("/indexes/docs/{route}"), size);
+            assert!(text.starts_with("HTTP/1.1 413 "), "{route}: {text}");
+            assert!(text.contains("4 MiB at most"), "{route}: {text}");
+        }
+    }
+    for route in ["/search", "/complete", "/indexes/docs/flush", "/nothing"] {
+        assert!(ask(route, most + 1).starts_with("HTTP/1.1 413 "), "{route}");
+    }
+    for route in ["/indexes/docs/documents", "/indexes/docs/sync/1", "/indexes/new"] {
+        assert!(!ask(route, most + 1).starts_with("HTTP/1.1 413 "), "{route}");
+    }
+}

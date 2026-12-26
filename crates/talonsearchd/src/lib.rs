@@ -49,6 +49,9 @@ use talonsearch_core::{
 };
 
 const MAX_HTTP_BODY_BYTES: usize = 64 * 1024 * 1024;
+/// For requests that bring no documents. A list can take far more memory than its text.
+/// A filter with 100,000 customers takes about 1 MiB, and 100,000 UUIDs take less than 4.
+const MAX_QUESTION_BYTES: usize = 4 * 1024 * 1024;
 const MAX_HTTP_HEADER_BYTES: usize = 16 * 1024;
 const MAX_MSEARCH_BATCH: usize = 128;
 const GET_OPTIONS: &str = "q, tenant_id, status, category, year_min, year_max, sort_by, limit, offset, need_exact_total, need_facets, enable_proximity_boost, highlight, highlight_pre, highlight_post, snippet_chars, include_docs, explain, profile, correct_typos, suggest_spelling, strict_syntax, w_title, w_code, w_body";
@@ -1784,6 +1787,23 @@ fn read_body(reader: &mut BufReader<ConnStream>, body: &mut Vec<u8>, len: usize)
     BodyRead::Whole
 }
 
+/// Reads what a client still sends after its request was refused, for a second at most. Many read the
+/// answer only once they have sent everything, and closing the connection earlier would lose it.
+fn discard_body(reader: &mut BufReader<ConnStream>, mut left: usize) {
+    let end = Instant::now() + Duration::from_secs(1);
+    while left > 0 {
+        let time = end.saturating_duration_since(Instant::now());
+        if time.is_zero() {
+            return;
+        }
+        reader.get_ref().set_read_timeout(Some(time));
+        let Ok(got @ 1..) = reader.fill_buf().map(<[u8]>::len) else { return };
+        let got = got.min(left);
+        reader.consume(got);
+        left -= got;
+    }
+}
+
 fn send_err_close<W: Write>(
     w: &mut W,
     json_buf: &mut Vec<u8>,
@@ -2004,7 +2024,12 @@ fn serve_one_http_request(
             return ServeOutcome::Close;
         }
         let content_length = content_length.unwrap_or(0);
-        if content_length > MAX_HTTP_BODY_BYTES {
+        let most = if brings_documents(method, path_only) {
+            MAX_HTTP_BODY_BYTES
+        } else {
+            MAX_QUESTION_BYTES
+        };
+        if content_length > most {
             send_err_close(
                 reader.get_mut(),
                 &mut s.json_buf,
@@ -2012,8 +2037,11 @@ fn serve_one_http_request(
                 cors,
                 "413 Payload Too Large",
                 "payload_too_large",
-                "payload exceeds 64 MiB limit",
+                &format!("the body of this request may have {} MiB at most", most >> 20),
             );
+            if !expect_continue {
+                discard_body(reader, content_length.min(MAX_HTTP_BODY_BYTES));
+            }
             return ServeOutcome::Close;
         }
         if expect_continue
@@ -2077,6 +2105,17 @@ fn serve_one_http_request(
     }
     // Only empty lines.
     ServeOutcome::Close
+}
+
+/// Whether a request writes documents, or makes an index, whose settings can have many synonyms.
+fn brings_documents(method: &str, path: &str) -> bool {
+    let mut parts = path.trim_start_matches('/').split('/');
+    let route = (parts.next(), parts.next(), parts.next(), parts.next());
+    match route {
+        (Some("indexes"), _, Some("documents"), Some("get")) => method != "POST",
+        (Some("indexes"), Some(_), None | Some("documents" | "sync"), _) => true,
+        _ => false,
+    }
 }
 
 /// Whether a `Content-Type` such as `application/json; numbers=javascript` says that the numbers in
