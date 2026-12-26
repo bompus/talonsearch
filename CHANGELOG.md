@@ -6,8 +6,6 @@ What changed for users between releases of TalonSearch.
 
 The first release.
 
-If you already use a build from before it: take `min_infix_len` out of your code, your config and the `schema.json` of each index, and build indexes with English or Greek text again.
-
 ### Added
 
 - **Search:** words in all their forms, exact phrases, parts of words, prefixes, typos, excluded words, one field only, and any mix of these, ranked by how well a document matches and how close the words are.
