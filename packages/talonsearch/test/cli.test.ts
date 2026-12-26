@@ -312,8 +312,8 @@ describe("backup and restore", () => {
     refused(name, good.replace('"documents":4', '"documents":5'), "it is damaged");
     refused(name, good.slice(0, -9), "not a usable backup");
     fs.writeFileSync(path.join(lists, name), good);
-    refused("2099-01-01T00-00-00Z.json", good, "it is the one of `notes` from");
-    fs.rmSync(path.join(lists, "2099-01-01T00-00-00Z.json"));
+    refused("2099-01-01T00-00-00.000Z.json", good, "it is the one of `notes` from");
+    fs.rmSync(path.join(lists, "2099-01-01T00-00-00.000Z.json"));
     const list = JSON.parse(good);
     list.backup.files = { "../../evil": list.backup.files["l0.wal"], ...list.backup.files };
     list.sha256 = new Bun.CryptoHasher("sha256").update(JSON.stringify(list.backup)).digest("hex");

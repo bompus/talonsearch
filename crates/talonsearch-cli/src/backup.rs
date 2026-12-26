@@ -4,11 +4,11 @@
 //! zstd makes a tenth smaller or more is stored packed, still under the hash of its content:
 //!
 //! ```text
-//! files/3f/3f9a...                              a file of an index
-//! files/c0/c07b....zst                          one that is packed
-//! indexes/products/2026-12-22T17-00-00Z.json    a backup: the names, sizes and hashes of its files
-//! talonsearch-backups                           makes the directory ours; locked while it is used
-//! new                                           what a backup is writing
+//! files/3f/3f9a...                                a file of an index
+//! files/c0/c07b....zst                            one that is packed
+//! indexes/products/2026-12-22T17-00-00.000Z.json  a backup: the names, sizes and hashes of its files
+//! talonsearch-backups                             makes the directory ours; locked while it is used
+//! new                                             what a backup is writing
 //! ```
 //!
 //! A segment never changes, so it is stored once however many backups have it, and every backup is
@@ -514,9 +514,10 @@ fn seen_as(name: &str, path: &Path) -> io::Result<Option<String>> {
     Ok(Some(format!("{inode}-{changed}-{}", m.len())))
 }
 
-/// `2026-12-22T17-00-00Z`: sorts by time, and works as a file name everywhere.
+/// `2026-12-22T17-00-00.000Z`: sorts by time, and works as a file name everywhere.
 fn time_name(at: SystemTime) -> String {
-    let secs = at.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
+    let since = at.duration_since(UNIX_EPOCH).unwrap_or_default();
+    let (secs, ms) = (since.as_secs(), since.subsec_millis());
     let (days, s) = (secs / 86_400, secs % 86_400);
     // Days to a date, counting years from March so that a leap day comes last.
     let z = days + 719_468;
@@ -526,15 +527,16 @@ fn time_name(at: SystemTime) -> String {
     let mp = (5 * doy + 2) / 153;
     let (day, month) = (doy - (153 * mp + 2) / 5 + 1, if mp < 10 { mp + 3 } else { mp - 9 });
     let year = yoe + era * 400 + u64::from(month <= 2);
-    format!("{year:04}-{month:02}-{day:02}T{:02}-{:02}-{:02}Z", s / 3600, s / 60 % 60, s % 60)
+    let (hour, minute, second) = (s / 3600, s / 60 % 60, s % 60);
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}-{minute:02}-{second:02}.{ms:03}Z")
 }
 
 /// Reads a time in UTC such as `2026-12-22`, `2026-12-22T17:00` or the name of a list, and returns
 /// the start of the list names it stands for.
 fn parse_time(s: &str) -> Option<String> {
     let s = s.strip_suffix('Z').filter(|s| s.len() > 10).unwrap_or(s);
-    let form = b"0000-00-00T00-00-00";
-    let fits = matches!(s.len(), 10 | 13 | 16 | 19)
+    let form = b"0000-00-00T00-00-00.000";
+    let fits = matches!(s.len(), 10 | 13 | 16 | 19 | 23)
         && s.bytes().zip(form).enumerate().all(|(i, (b, f))| match f {
             b'0' => b.is_ascii_digit(),
             b'-' if i > 10 => matches!(b, b':' | b'-'),
@@ -559,8 +561,9 @@ fn parse_time(s: &str) -> Option<String> {
     valid.then(|| s.replace(':', "-"))
 }
 
+/// Also a name without milliseconds, or `prune` would delete the files of such a backup.
 fn is_time_name(s: &str) -> bool {
-    s.len() == 20 && parse_time(s).is_some_and(|t| s == format!("{t}Z"))
+    matches!(s.len(), 20 | 24) && parse_time(s).is_some_and(|t| s == format!("{t}Z"))
 }
 
 /// What one `backup` did.
@@ -590,9 +593,8 @@ pub(crate) fn take(
         if *last > at {
             return Err(fail(format!("the newest backup is from {last}, after {at}")));
         }
-        // Names go by the second.
         while *last == at {
-            std::thread::sleep(Duration::from_millis(50));
+            std::thread::sleep(Duration::from_millis(1));
             at = time_name(SystemTime::now());
         }
     }
@@ -883,18 +885,19 @@ mod tests {
 
     #[test]
     fn times_are_names_that_sort() {
-        let at = |s| time_name(UNIX_EPOCH + Duration::from_secs(s));
+        let at = |s: u64| time_name(UNIX_EPOCH + Duration::from_millis(s * 1000 + s % 1000));
         for (secs, name) in [
-            (0, "1970-01-01T00-00-00Z"),
-            (951_782_399, "2000-02-28T23-59-59Z"),
-            (951_782_400, "2000-02-29T00-00-00Z"),
-            (1_798_761_599, "2026-12-31T23-59-59Z"),
-            (1_798_761_600, "2027-01-01T00-00-00Z"),
-            (4_107_542_400, "2100-03-01T00-00-00Z"),
+            (0, "1970-01-01T00-00-00.000Z"),
+            (951_782_399, "2000-02-28T23-59-59.399Z"),
+            (951_782_400, "2000-02-29T00-00-00.400Z"),
+            (1_798_761_599, "2026-12-31T23-59-59.599Z"),
+            (1_798_761_600, "2027-01-01T00-00-00.600Z"),
+            (4_107_542_400, "2100-03-01T00-00-00.400Z"),
         ] {
             assert_eq!(at(secs), name);
             assert!(is_time_name(name));
         }
+        assert!(is_time_name("2026-12-22T17-00-00Z"));
     }
 
     #[test]
@@ -904,6 +907,7 @@ mod tests {
             ("2026-12-22T17", "2026-12-22T17"),
             ("2026-12-22T17:05Z", "2026-12-22T17-05"),
             ("2026-12-22T17-05-09Z", "2026-12-22T17-05-09"),
+            ("2026-12-22T17:05:09.120Z", "2026-12-22T17-05-09.120"),
         ] {
             assert_eq!(parse_time(given).as_deref(), Some(start), "{given}");
         }
@@ -921,6 +925,7 @@ mod tests {
             "2026-12-22T1",
             "2026-12-22 17:00",
             "2026-12-22T17:60",
+            "2026-12-22T17:05:09.1",
             "yesterday",
             "2026-12-2é",
         ] {
