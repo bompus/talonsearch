@@ -210,7 +210,17 @@ fn parse_args() -> io::Result<Args> {
         }
         given.push(flag);
     }
-    let command = out.words.first().map_or("", String::as_str);
+    let Some(command) = out.words.first() else {
+        if let Some((option, commands)) = USED_BY.iter().find(|(o, _)| given.iter().any(|g| g == o))
+        {
+            return Err(fail(format!(
+                "{option} needs a command: `talonsearch {}`",
+                commands.join("` or `talonsearch ")
+            )));
+        }
+        return Ok(out);
+    };
+    let command = command.as_str();
     if EXAMPLES.iter().any(|(name, _)| *name == command) {
         for (option, commands) in USED_BY {
             if given.iter().any(|g| g == option) && !commands.contains(&command) {

@@ -601,11 +601,18 @@ describe("talonsearch command", () => {
       [["sync", "--force"], "only works with `talonsearch init` and `talonsearch restore`"],
       [["import", "a", "a.jsonl", "--allow-empty"], "only together with --replace"],
       [["serve", "a"], "takes no names"],
+      [["--rebuild"], "--rebuild needs a command: `talonsearch sync`"],
+      [["--request=q.json"], "--request needs a command: `talonsearch search`"],
+      [["--force", "--config", "x"], "`talonsearch init` or `talonsearch restore`"],
     ] as const) {
       const r = run(dir, [...words]);
       expect([r.code, r.out, r.err]).toEqual([1, "", expect.stringContaining(why)]);
     }
     expect(fs.existsSync(path.join(dir, "talonsearch-data"))).toBe(false);
+    const help = run(dir, []);
+    expect([help.code, help.out]).toEqual([0, expect.stringContaining("USAGE:")]);
+    expect(run(dir, ["--keep", "3", "--help"])).toEqual(help);
+    expect(run(dir, ["check", "--keep", "3", "--help"]).out).toContain("talonsearch check");
   });
 
   test("--help after a command prints its part of the whole help, and an example that runs", () => {
