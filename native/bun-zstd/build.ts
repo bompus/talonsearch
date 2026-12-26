@@ -158,8 +158,6 @@ export async function buildLibrary(
       console.error(`https://github.com/oven-sh/bun/compare/${before}...${commit}`);
     }
     const rust = ["build", "--release", "--locked", "--target", target];
-    const compilers = [run(crate, "rustup", ...cargo, ...rust)];
-
     const bindings = path.join(bun, "src/jsc/bindings");
     // Highway compiles this code for SSE2, SSSE3 and AVX2 here. Bun's own build has no copy for SSE2,
     // because Bun needs a newer processor than these programs do. Without the one for SSSE3, each
@@ -171,6 +169,8 @@ export async function buildLibrary(
       const list = match(code, /(#define HWY_DISABLED_TARGETS \()/, `the processors of ${name}`);
       fs.writeFileSync(file, code.replace(list, `${list}HWY_SSSE3 | `));
     }
+    const compilers = [run(crate, "rustup", ...cargo, ...rust)];
+
     const objects = [
       ...["zstd", "zstd_ladder", "zstd_stages"].map((n) => `${bindings}/highway_${n}.cpp`),
       `${highway}/hwy/targets.cc`,
