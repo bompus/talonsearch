@@ -5,7 +5,7 @@ use crate::memtable::whole_writes;
 use crate::schema::IndexSchema;
 use crate::segment::SEGMENT_FILES;
 use crate::shm::{ShmReader, ShmWriter};
-use crate::{EngineCore, EngineManifest, TalonEngine};
+use crate::{log_path, EngineCore, EngineManifest, TalonEngine};
 use std::fs;
 use std::io::{self, ErrorKind, Read};
 use std::path::{Path, PathBuf};
@@ -113,7 +113,8 @@ fn try_freeze(root: &Path, to: &Path) -> io::Result<Option<Frozen>> {
     // writer stands between a new manifest and publishing it, as long as neither changes meanwhile.
     let length = match before {
         Some((generation, length))
-            if generation == manifest.generation && !EngineCore::has_more_than(root, length) =>
+            if generation == manifest.generation
+                && !EngineCore::has_more_than(root, generation, length) =>
         {
             Some(length)
         }
@@ -121,7 +122,7 @@ fn try_freeze(root: &Path, to: &Path) -> io::Result<Option<Frozen>> {
         _ => None,
     };
     let mut log = Vec::new();
-    match fs::File::open(root.join("l0.wal")) {
+    match fs::File::open(log_path(root, manifest.generation)) {
         Ok(f) => f.take(length.unwrap_or(u64::MAX)).read_to_end(&mut log).map(|_| ())?,
         Err(e) if e.kind() == ErrorKind::NotFound => {}
         Err(e) => return Err(e),

@@ -86,8 +86,11 @@ pub(crate) fn remove_unused(root_dir: &std::path::Path, used: impl Fn(&str) -> b
         let Some(name) = name.to_str().filter(|n| crate::is_index_file(n)) else {
             continue;
         };
-        let ours =
-            name.starts_with("seg_") || name.starts_with("tomb_") || NEXT_WAL.contains(&name);
+        let ours = name.starts_with("seg_")
+            || name.starts_with("tomb_")
+            || NEXT_WAL.contains(&name)
+            // Of a copy, whose own log has the usual name by now.
+            || name.starts_with("l0_");
         if ours && !used(name) {
             // Only the files a segment is made of, in case the name is someone else's.
             if name.starts_with("seg_") {
@@ -952,6 +955,11 @@ pub(crate) mod tests {
         if let Some(f) = BEFORE_READING_WAL.take() {
             f();
         }
+    }
+
+    /// Lets the directory sync after the next `n` on this thread fail.
+    pub(crate) fn fail_sync_after(n: Option<u32>) {
+        SYNCS_LEFT.set(n);
     }
 
     pub(crate) fn fail_this_sync() -> bool {

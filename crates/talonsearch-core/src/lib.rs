@@ -36,6 +36,8 @@ mod body;
 mod checked;
 pub mod codec;
 pub mod combined;
+mod copies;
+mod copy_dir;
 pub mod dict;
 pub mod doc;
 mod export;
@@ -106,6 +108,8 @@ pub const BUILD_INFO_JSON_Z: &str = concat!(
 pub use crate::block_zstd::frames::{unpack_frames, FramePacker};
 pub use crate::body::{CompleteBody, SearchBody};
 pub use crate::checked::is_damaged;
+pub use crate::copies::{CopyFile, CopyPosition, CopySegment, CopyState, COPY_FORMAT, KEEP_FOR};
+pub use crate::copy_dir::{CopyDir, CopyPlan, Fetch};
 pub use crate::doc::{
     CompleteRequest, Completions, Correction, DocInput, FacetCounts, FieldMask, FieldWeights,
     FilterSpec, NoHits, ParsedSearchRequest, PartExplain, QueryKind, ScoreExplain, SearchHit,
@@ -126,14 +130,15 @@ pub use crate::source::{open_unpacked, unpacked};
 pub use crate::upgrade::{open_upgraded_aloud, Upgrade};
 
 use crate::checked::{whole, Damaged};
+use crate::copies::Copies;
 use crate::maintenance::{Built, Maintenance, NextSegments, Tail};
 use crate::memtable::{read_wal, L0Memtable};
 use crate::parser::parse_query_for;
 use crate::query::execute_search_multi;
 pub use crate::query::{pack_json, push_number, HitPages, MatchingIds};
 use crate::segment::{
-    build_empty_segment, build_segment_from_docs, build_segments_from_jsonl, remove_segment_dir,
-    MmapSegment, SegmentTombstones, DICT_SAMPLE_BLOCKS,
+    build_empty_segment, build_segment_from_docs, build_segments_from_jsonl, MmapSegment,
+    SegmentTombstones, DICT_SAMPLE_BLOCKS,
 };
 use crate::shm::{ShmReader, ShmWriter};
 use arc_swap::ArcSwap;
@@ -318,6 +323,7 @@ pub fn is_index_file(name: &str) -> bool {
     let whole = name.strip_suffix(".tmp").unwrap_or(name);
     matches!(name, "writer.lock" | "state.shm")
         || matches!(name, "l0.wal.locked.tmp" | memtable::LOG_AGAIN)
+        || name.strip_prefix("l0_").and_then(|s| s.strip_suffix(".wal")).is_some_and(digits)
         || matches!(whole, "manifest.json" | "schema.json" | "l0.wal")
         || is_segment_name(name)
         || whole
@@ -362,6 +368,17 @@ pub fn foreign_file(dir: &Path, partial: bool) -> std::io::Result<Option<PathBuf
         }
     }
     Ok(None)
+}
+
+/// The log that goes with a generation. A copy of another server's index names it after the generation,
+/// so that both change in one step. Every other index has one name for all of them.
+fn log_path(root_dir: &Path, generation: u64) -> PathBuf {
+    let own = root_dir.join(format!("l0_{generation}.wal"));
+    if own.exists() {
+        own
+    } else {
+        root_dir.join("l0.wal")
+    }
 }
 
 fn is_segment_name(name: &str) -> bool {
@@ -479,6 +496,7 @@ pub struct EngineCore {
     shm_writer: Option<ShmWriter>,
     shm_reader: Option<ShmReader>,
     maintenance: Maintenance,
+    copies: Copies,
     /// The manifest on disk is newer than the snapshot in memory, because the step after it failed.
     /// Publishing again would give two different manifests the same generation.
     half_published: AtomicBool,
@@ -791,6 +809,7 @@ impl TalonEngine {
         }
         let shm_path = root_dir.join("state.shm");
         let (snapshot, shm_writer, shm_reader) = if writable {
+            copy_dir::take_over(root_dir)?;
             let mut s =
                 EngineCore::load_snapshot_from_manifest(root_dir, &schema, Access::Write, None)?;
             // The WAL may be new, or may have replaced another just before a failure. Its name must
@@ -826,6 +845,7 @@ impl TalonEngine {
             shm_writer,
             shm_reader,
             maintenance: Maintenance::new(next_seg_id),
+            copies: Copies::default(),
             half_published: AtomicBool::new(false),
             complete: Mutex::new(manifest.complete),
             writes_from: Mutex::new(None),
@@ -905,7 +925,7 @@ impl EngineCore {
         if matches!(access, Access::Read(..)) {
             maintenance::tests::before_reading_wal();
         }
-        let wal_path = root_dir.join("l0.wal");
+        let wal_path = log_path(root_dir, generation);
         let (l0, ext_tombstones, wal_offset) = L0Memtable::open_with_mode(
             Some(&wal_path),
             matches!(access, Access::Write),
@@ -932,7 +952,7 @@ impl EngineCore {
         match access {
             // Bytes past the published offset can belong to a write that is about to fail.
             Access::Read(g, offset)
-                if g == generation && !Self::has_more_than(root_dir, offset) =>
+                if g == generation && !Self::has_more_than(root_dir, g, offset) =>
             {
                 offset
             }
@@ -1016,8 +1036,8 @@ impl EngineCore {
 
     /// Whether the WAL goes on past the published `offset` with no writer that could still take
     /// those bytes back. A power loss can undo the last published offsets, but not synced writes.
-    fn has_more_than(root_dir: &Path, offset: u64) -> bool {
-        fs::metadata(root_dir.join("l0.wal")).is_ok_and(|m| m.len() > offset)
+    fn has_more_than(root_dir: &Path, generation: u64, offset: u64) -> bool {
+        fs::metadata(log_path(root_dir, generation)).is_ok_and(|m| m.len() > offset)
             && File::open(root_dir.join("writer.lock")).is_ok_and(|f| f.try_lock_shared().is_ok())
     }
 
@@ -1208,6 +1228,15 @@ impl EngineCore {
         self.shm_reader.is_some()
     }
 
+    /// Reads what the writer has published, now instead of in the next search. Returns whether that
+    /// worked; if not, searches go on with what was read before.
+    pub fn catch_up(&self) -> bool {
+        let has_read = whole(|| self.maybe_refresh_reader()).is_ok();
+        let s = self.snap.load();
+        let is_current = |r: &ShmReader| r.snapshot_versions() == (s.generation, s.wal_offset);
+        has_read && self.shm_reader.as_ref().is_none_or(is_current)
+    }
+
     /// Fast ~1 ns check for `read_only_live` readers against `state.shm`.
     fn maybe_refresh_reader(&self) -> std::io::Result<()> {
         let Some(ref shm) = self.shm_reader else {
@@ -1261,7 +1290,7 @@ impl EngineCore {
     /// WAL bytes `from..upto`, or `None` when they are not there or the WAL no longer belongs to
     /// `generation`.
     fn read_published_wal(&self, from: u64, upto: u64, generation: u64) -> Option<Vec<u8>> {
-        let raw = read_wal(&self.root_dir.join("l0.wal"), from, upto).ok()?;
+        let raw = read_wal(&log_path(&self.root_dir, generation), from, upto).ok()?;
         // The writer replaces the manifest first, so an unchanged one means the same WAL.
         let same = Self::read_manifest(&self.root_dir).ok()?.generation == generation
             && self.shm_reader.as_ref()?.is_still(&self.root_dir.join("state.shm"));
@@ -1327,6 +1356,7 @@ impl EngineCore {
         if let Some(ref shm) = self.shm_writer {
             shm.publish_wal_offset(new_off);
         }
+        self.copies.news();
     }
 
     pub fn upsert_live(&self, doc: DocInput) -> std::io::Result<()> {
@@ -1453,12 +1483,8 @@ impl EngineCore {
         if let Some(ref shm) = self.shm_writer {
             shm.publish(generation, wal_offset);
         }
-        for f in next.obsolete_files {
-            let _ = fs::remove_file(f);
-        }
-        for d in next.obsolete_dirs {
-            remove_segment_dir(&d);
-        }
+        self.copies.discard(generation, next.obsolete_files, next.obsolete_dirs);
+        self.copies.news();
         Ok(())
     }
 

@@ -1,6 +1,6 @@
 use memmap2::{Mmap, MmapMut};
 use std::fs::{File, OpenOptions};
-use std::io;
+use std::io::{self, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
@@ -23,7 +23,8 @@ impl ShmWriter {
         let file =
             OpenOptions::new().read(true).write(true).create(true).truncate(false).open(path)?;
         if file.metadata()?.len() < SHM_SIZE as u64 {
-            file.set_len(SHM_SIZE as u64)?;
+            // Not `set_len`: a full disk would then end the process at the first write to the map.
+            (&file).write_all(&[0; SHM_SIZE])?;
         }
         #[expect(unsafe_code, reason = "mmap state.shm fixed 64-byte atomic coordination header")]
         let mut mmap = unsafe { MmapMut::map_mut(&file)? };

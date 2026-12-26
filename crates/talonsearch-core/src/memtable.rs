@@ -476,6 +476,8 @@ pub(crate) fn read_wal(path: &Path, from: u64, upto: u64) -> std::io::Result<Vec
 /// The write-ahead log that both tables in memory write to, or none in a reader.
 #[derive(Default)]
 pub(crate) struct WalLog {
+    /// Random, so that no other log has it, not even that of another process.
+    id: u64,
     /// Held from the append until the change is in memory, so both take changes in the same order.
     wal: Mutex<Option<Wal>>,
     /// Bytes handed to the operating system.
@@ -520,6 +522,7 @@ impl WalLog {
         }
         f.seek(SeekFrom::Start(len))?;
         Ok(Self {
+            id: std::hash::BuildHasher::hash_one(&std::hash::RandomState::new(), 0),
             written: AtomicU64::new(len),
             synced: Mutex::new(OnDisk { file: Some(f.try_clone()?), ..OnDisk::default() }),
             wal: Mutex::new(Some(Wal { file: f, len, damaged: false, place: Place::Next })),
@@ -952,6 +955,16 @@ pub(crate) fn whole_writes(raw: &[u8]) -> usize {
     frames_of_writes(raw).1
 }
 
+/// How many bytes the whole, undamaged frames at the start of a WAL take, also those of a write whose
+/// end is missing.
+pub(crate) fn whole_frames(raw: &[u8]) -> usize {
+    let mut at = 0;
+    while let Some((_, payload)) = first_frame(&raw[at..]) {
+        at += WAL_FRAME_HEAD + payload.len();
+    }
+    at
+}
+
 impl L0Memtable {
     pub(crate) fn empty(avgdl: [f32; 3]) -> Self {
         Self::with_log(avgdl, WalLog::default())
@@ -980,6 +993,10 @@ impl L0Memtable {
         drop(table);
         let (fresh, wal) = (Arc::clone(&self.fresh), Arc::clone(&self.wal));
         Self { fresh, older: self.older.clone(), wal, seen }
+    }
+
+    pub(crate) fn log_id(&self) -> u64 {
+        self.wal.id
     }
 
     pub(crate) const fn older(&self) -> Option<&Arc<Older>> {

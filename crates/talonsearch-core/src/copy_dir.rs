@@ -1,0 +1,1059 @@
+//! The directory of a copy of another server's index.
+//!
+//! Live readers open it like any other: a manifest, segments, a log and `state.shm`. [`CopyDir`] is
+//! what a writer is elsewhere. It holds the writer's lock, but takes no documents, only files and log
+//! bytes that the leader has.
+//!
+//! Generations and segments have numbers of their own here, never the leader's. So an index that the
+//! leader has built again, restored or reopened after a power cut is the next generation like any
+//! other, and two segments of the leader that have had the same name cannot be mixed up. What is here
+//! already is found by its checksums.
+//!
+//! A new state changes three things: segments, deletions and log. The manifest names the first two, and
+//! its generation is in the name of the log (`log_path`), so one rename replaces all of them. Stopping
+//! at any point leaves the state before or after it.
+
+use crate::copies::{file_sum, segment_sums, CopyFile, CopyState, Frames};
+use crate::memtable::whole_writes;
+use crate::segment::{looks_like_segment_dir, remove_segment_dir, reserve_segment, MmapSegment};
+use crate::shm::{ShmReader, ShmWriter};
+use crate::{
+    foreign_file, is_index_file, is_segment_name, load_tombstone_file, log_path, sync_dir,
+    EngineCore, EngineManifest, IndexSchema, ManifestSegment,
+};
+use rustc_hash::{FxHashMap, FxHashSet};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, ErrorKind, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// Gives the log of a copy the name that a writer uses, when the directory of a copy is opened to write
+/// to it. The caller holds the writer's lock.
+pub(crate) fn take_over(root: &Path) -> io::Result<()> {
+    let Ok(manifest) = EngineCore::read_manifest(root) else {
+        return Ok(()); // Opening it says why.
+    };
+    let (own, usual) = (log_path(root, manifest.generation), root.join("l0.wal"));
+    if own == usual {
+        Ok(())
+    } else {
+        fs::rename(own, usual)
+    }
+}
+
+/// Waits until the files of a segment are on disk. All at once, as the disk then waits once for many.
+fn sync_files(dir: &Path, files: &[CopyFile]) -> io::Result<()> {
+    let sync = |f: &CopyFile| File::options().write(true).open(dir.join(&f.name))?.sync_data();
+    std::thread::scope(|s| {
+        let all: Vec<_> = files.iter().map(|f| s.spawn(move || sync(f))).collect();
+        all.into_iter().try_for_each(|one| {
+            one.join().unwrap_or_else(|_| Err(io::Error::other("a file could not be synced")))
+        })
+    })?;
+    sync_dir(dir)
+}
+
+fn remove_if_there(path: &Path) -> io::Result<()> {
+    match fs::remove_file(path) {
+        Err(e) if e.kind() != ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    }
+}
+
+/// A log that grows by what the leader sends.
+struct CopyLog {
+    /// The leader's number for it, or `None` when it was here before this process.
+    id: Option<u64>,
+    file: File,
+    /// Whole frames in the file. The last ones can be of a write whose end has not arrived.
+    len: u64,
+    frames: Frames,
+}
+
+impl CopyLog {
+    /// Goes on after the first `len` bytes of `path`.
+    fn open(path: &Path, id: Option<u64>, len: u64) -> io::Result<Self> {
+        let mut file = OpenOptions::new().create(true).write(true).truncate(false).open(path)?;
+        file.set_len(len)?;
+        file.seek(SeekFrom::Start(len))?;
+        Ok(Self { id, file, len, frames: Frames::default() })
+    }
+
+    /// How many bytes of the leader's log have arrived.
+    fn received(&self) -> u64 {
+        self.len + self.frames.left() as u64
+    }
+
+    /// Writes the whole frames, or on an error leaves the file as it was.
+    fn add(&mut self, part: &[u8]) -> io::Result<()> {
+        let (file, len) = (&mut self.file, &mut self.len);
+        let added = self.frames.add(part, |whole| {
+            file.write_all(whole)?;
+            *len += whole.len() as u64;
+            Ok(())
+        });
+        if added.is_err() {
+            self.undo()?;
+        }
+        added
+    }
+
+    /// Forgets the start of a frame, and what a failed write may have left.
+    fn undo(&mut self) -> io::Result<()> {
+        self.frames.clear();
+        self.file.set_len(self.len)?;
+        self.file.seek(SeekFrom::Start(self.len)).map(drop)
+    }
+
+    /// Whether everything up to `len` is here and whole.
+    fn is_whole(&mut self, len: u64) -> io::Result<()> {
+        if self.len == len && self.frames.left() == 0 {
+            return Ok(());
+        }
+        self.undo()?;
+        Err(io::Error::new(ErrorKind::InvalidData, "the log arrived damaged"))
+    }
+}
+
+/// A file that has to come from the leader.
+#[derive(Debug, Clone)]
+pub struct Fetch {
+    /// Its name at the leader, relative to the index.
+    pub name: String,
+    pub size: u64,
+    sum: u64,
+    /// Made only of names that this program knows, never of one that was sent.
+    path: PathBuf,
+}
+
+impl Fetch {
+    /// How much of it is here already, from an attempt that was cut off.
+    pub fn received(&self) -> u64 {
+        fs::metadata(&self.path).map_or(0, |m| m.len())
+    }
+
+    /// Opens the file to write the rest of it.
+    pub fn open(&self) -> io::Result<File> {
+        OpenOptions::new().create(true).append(true).open(&self.path)
+    }
+
+    /// Checks the whole file. A damaged one is deleted.
+    pub fn finish(&self) -> io::Result<()> {
+        if file_sum(&self.path)? == (self.size, self.sum) {
+            return Ok(());
+        }
+        fs::remove_file(&self.path)?;
+        Err(io::Error::new(ErrorKind::InvalidData, format!("{} arrived damaged", self.name)))
+    }
+}
+
+/// How to get from what is here to a state of the leader.
+pub struct CopyPlan {
+    state: CopyState,
+    entries: Vec<ManifestSegment>,
+    /// The files that are not here yet.
+    pub missing: Vec<Fetch>,
+    /// The new log, or `None` while the one that is here goes on.
+    log: Option<CopyLog>,
+}
+
+impl std::fmt::Debug for CopyPlan {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CopyPlan").field("missing", &self.missing).finish_non_exhaustive()
+    }
+}
+
+impl CopyPlan {
+    pub const fn state(&self) -> &CopyState {
+        &self.state
+    }
+
+    /// Bytes that still have to come, the log included.
+    pub fn bytes_missing(&self) -> u64 {
+        let files = self.missing.iter().map(|f| f.size.saturating_sub(f.received()));
+        files.fold(self.log_missing().map_or(0, |(_, n)| n), u64::saturating_add)
+    }
+
+    /// Where the new log goes on and how many bytes are missing, or `None` when it is all here.
+    pub fn log_missing(&self) -> Option<(u64, u64)> {
+        let received = self.log.as_ref()?.received();
+        let left = self.state.log_len.saturating_sub(received);
+        (left > 0).then_some((received, left))
+    }
+
+    pub fn add_log(&mut self, part: &[u8]) -> io::Result<()> {
+        self.log.as_mut().map_or(Ok(()), |log| log.add(part))
+    }
+
+    /// Whether the log that is here goes on. It must be published as far as that of the new state before
+    /// `finish`.
+    pub const fn keeps_log(&self) -> bool {
+        self.log.is_none()
+    }
+}
+
+/// A copy's directory, open to change it.
+pub struct CopyDir {
+    root: PathBuf,
+    /// Keeps out writers and other copies.
+    _lock: File,
+    /// `None` until there is a first state.
+    shm: Option<ShmWriter>,
+    /// 0 until there is a first state.
+    generation: u64,
+    entries: Vec<ManifestSegment>,
+    next_seg_id: AtomicU64,
+    log: Option<CopyLog>,
+    /// How much of the log readers may use.
+    published: u64,
+    /// The checksums of segments that are here.
+    sums: FxHashMap<String, Vec<CopyFile>>,
+}
+
+impl std::fmt::Debug for CopyDir {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CopyDir").field("root", &self.root).finish_non_exhaustive()
+    }
+}
+
+impl CopyDir {
+    /// Opens a directory that has a copy or an index, or makes an empty one. What it has can be read as
+    /// soon as this returns, however long ago the leader was seen.
+    pub fn open(root: &Path) -> io::Result<Self> {
+        fs::create_dir_all(root)?;
+        // Before anything in it is deleted.
+        if let Some(file) = foreign_file(root, true)? {
+            return Err(io::Error::new(
+                ErrorKind::AlreadyExists,
+                format!("{} is not part of an index; move it away", file.display()),
+            ));
+        }
+        let lock = EngineCore::acquire_writer_lock(root)?;
+        let mut dir = Self {
+            root: root.to_path_buf(),
+            _lock: lock,
+            shm: None,
+            generation: 0,
+            entries: Vec::new(),
+            next_seg_id: AtomicU64::new(1),
+            log: None,
+            published: 0,
+            sums: FxHashMap::default(),
+        };
+        dir.load()?;
+        Ok(dir)
+    }
+
+    /// Takes up what is on disk. Call it after an error of `finish`, which can come before or after the
+    /// new state was in place.
+    pub fn load(&mut self) -> io::Result<()> {
+        let manifest = match EngineCore::read_manifest(&self.root) {
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+            m => m?,
+        };
+        let path = log_path(&self.root, manifest.generation);
+        let raw = match fs::read(&path) {
+            Err(e) if e.kind() == ErrorKind::NotFound => Vec::new(),
+            raw => raw?,
+        };
+        let mut len = whole_writes(&raw) as u64;
+        let shm_path = self.root.join("state.shm");
+        // Past this can be a part of the writes that the leader made in one step.
+        if let Some((generation, published)) =
+            ShmReader::open(&shm_path).ok().map(|s| s.snapshot_versions())
+        {
+            if generation == manifest.generation {
+                len = len.min(published);
+            }
+        }
+        drop(raw);
+        self.log = Some(CopyLog::open(&path, None, len)?);
+        // The rename may not have reached the disk yet, and what it replaced is about to go.
+        sync_dir(&self.root)?;
+        self.shm = Some(ShmWriter::open_or_create(&shm_path, manifest.generation, len)?);
+        self.published = len;
+        self.generation = manifest.generation;
+        self.next_seg_id = AtomicU64::new(
+            manifest.effective_next_seg_id().max(self.next_seg_id.load(Ordering::Relaxed)),
+        );
+        self.entries = manifest.segments;
+        Ok(())
+    }
+
+    /// Whether there is anything to search.
+    pub const fn has_state(&self) -> bool {
+        self.generation > 0
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    pub fn schema(&self) -> io::Result<IndexSchema> {
+        EngineCore::read_schema(&self.root)
+    }
+
+    /// The leader's number of the log that is followed, and how much of it is here.
+    pub fn log_position(&self) -> Option<(u64, u64)> {
+        let log = self.log.as_ref()?;
+        Some((log.id?, log.received()))
+    }
+
+    /// How much of the log readers may use.
+    pub const fn published(&self) -> u64 {
+        self.published
+    }
+
+    /// Adds bytes of the log. Readers do not see them before `publish`.
+    pub fn add_log(&mut self, part: &[u8]) -> io::Result<()> {
+        self.log.as_mut().map_or(Ok(()), |log| log.add(part))
+    }
+
+    /// Lets readers use the log up to `len`, where a write of the leader ends.
+    pub fn publish(&mut self, len: u64) -> io::Result<()> {
+        if let (Some(log), Some(shm)) = (&mut self.log, &self.shm) {
+            log.is_whole(len)?;
+            shm.publish_wal_offset(len);
+            self.published = len;
+        }
+        Ok(())
+    }
+
+    fn sums_of(&mut self, name: &str) -> io::Result<&[CopyFile]> {
+        if !self.sums.contains_key(name) {
+            let sums = segment_sums(&self.root.join(name))?;
+            self.sums.insert(name.to_owned(), sums);
+        }
+        Ok(&self.sums[name])
+    }
+
+    /// Finds an unfinished segment among `here`. The first file that is fetched tells what a segment is
+    /// going to be.
+    fn find_unfinished(&self, files: &[CopyFile], here: &[String]) -> Option<String> {
+        let meta = files.iter().find(|f| f.name == "meta.json")?;
+        let is_it = |name: &&String| {
+            let path = self.root.join(name).join(&meta.name);
+            file_sum(&path).is_ok_and(|s| s == (meta.size, meta.sum))
+        };
+        here.iter().filter(|n| !self.is_used(n)).find(is_it).cloned()
+    }
+
+    /// Whether readers use the segment.
+    fn is_used(&self, name: &str) -> bool {
+        self.entries.iter().any(|e| e.name == name)
+    }
+
+    /// Finds a segment that readers use already. Reads only files of the right size.
+    fn find_used(&mut self, files: &[CopyFile], here: &[String]) -> io::Result<Option<String>> {
+        for name in here {
+            let dir = self.root.join(name);
+            let has_size =
+                |f: &CopyFile| fs::metadata(dir.join(&f.name)).is_ok_and(|m| m.len() == f.size);
+            if self.is_used(name) && files.iter().all(has_size) && self.sums_of(name)? == files {
+                return Ok(Some(name.clone()));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Whether a file has to be fetched. Deletes one that is another.
+    fn is_missing(path: &Path, f: &CopyFile) -> io::Result<bool> {
+        match fs::metadata(path) {
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(true),
+            Ok(m) if m.len() < f.size => return Ok(true),
+            Ok(m) if m.len() == f.size && file_sum(path)? == (f.size, f.sum) => return Ok(false),
+            Err(e) => return Err(e),
+            Ok(_) => {}
+        }
+        fs::remove_file(path)?;
+        Ok(true)
+    }
+
+    /// Finds out what is missing for `state`. Nothing that readers use changes.
+    pub fn plan(&mut self, state: CopyState) -> io::Result<CopyPlan> {
+        state.check()?;
+        let mut here = Vec::new();
+        for e in fs::read_dir(&self.root)? {
+            here.extend(e?.file_name().into_string().ok().filter(|n| is_segment_name(n)));
+        }
+        let mut entries = Vec::with_capacity(state.segments.len());
+        let mut missing = Vec::new();
+        for s in &state.segments {
+            let mut found = self.find_used(&s.files, &here)?;
+            if found.is_none() {
+                found = self.find_unfinished(&s.files, &here);
+            }
+            let name = match found {
+                Some(name) => name,
+                None => reserve_segment(&self.root, &self.next_seg_id)?,
+            };
+            here.retain(|n| *n != name);
+            if !self.is_used(&name) {
+                let dir = self.root.join(&name);
+                // So that what a stopped copy leaves looks like a segment, whose last file is this one.
+                OpenOptions::new().create(true).append(true).open(dir.join("postings.bin"))?;
+                for file in fs::read_dir(&dir)? {
+                    let file = file?;
+                    if !s.files.iter().any(|f| file.file_name() == *f.name) {
+                        fs::remove_file(file.path())?;
+                    }
+                }
+                let mut files: Vec<&CopyFile> = s.files.iter().collect();
+                files.sort_by_key(|f| f.name != "meta.json");
+                for f in files {
+                    let path = dir.join(&f.name);
+                    if Self::is_missing(&path, f)? {
+                        missing.push(Fetch {
+                            name: format!("{}/{}", s.name, f.name),
+                            size: f.size,
+                            sum: f.sum,
+                            path,
+                        });
+                    }
+                }
+            }
+            let tombstone_file = match &s.deleted {
+                None => None,
+                Some(d) => {
+                    let old = self.entries.iter().find(|e| e.name == name);
+                    let old = old.and_then(|e| e.tombstone_file.clone());
+                    let same = |t: &String| {
+                        file_sum(&self.root.join(t)).is_ok_and(|s| s == (d.size, d.sum))
+                    };
+                    Some(old.filter(same).map_or_else(
+                        || {
+                            let new = format!("tomb_{}_{name}.roar", self.generation + 1);
+                            let path = self.root.join(&new);
+                            if Self::is_missing(&path, d)? {
+                                let (size, sum) = (d.size, d.sum);
+                                missing.push(Fetch { name: d.name.clone(), size, sum, path });
+                            }
+                            io::Result::Ok(new)
+                        },
+                        Ok,
+                    )?)
+                }
+            };
+            entries.push(ManifestSegment { name, tombstone_file });
+        }
+        // Of an earlier plan that was given up.
+        for name in here.iter().filter(|n| !self.is_used(n)) {
+            remove_segment_dir(&self.root.join(name));
+        }
+        let same_log = self.log.as_ref().is_some_and(|l| l.id == Some(state.log));
+        let log = if same_log {
+            None
+        } else {
+            let path = self.root.join(format!("l0_{}.wal", self.generation + 1));
+            // Not emptied: it can be a link to the log that readers use, from a `finish` that failed.
+            remove_if_there(&path)?;
+            Some(CopyLog::open(&path, Some(state.log), 0)?)
+        };
+        Ok(CopyPlan { state, entries, missing, log })
+    }
+
+    /// Puts the new state in place, once everything that was missing is here.
+    pub fn finish(&mut self, mut plan: CopyPlan) -> io::Result<()> {
+        let generation = self.generation + 1;
+        // Read as a reader will, so that a bad file is found while the old state is still there.
+        for (entry, sent) in plan.entries.iter().zip(&plan.state.segments) {
+            let dir = self.root.join(&entry.name);
+            if !self.is_used(&entry.name) {
+                sync_files(&dir, &sent.files)?;
+                MmapSegment::open(&dir).map_err(|e| {
+                    let why = "a segment arrived whole but cannot be read, so the leader may run another version";
+                    io::Error::new(e.kind(), format!("{why}: {e}"))
+                })?;
+                self.sums.insert(entry.name.clone(), sent.files.clone());
+            }
+            if let Some(name) = &entry.tombstone_file {
+                load_tombstone_file(&self.root, Some(name))?;
+                File::options().write(true).open(self.root.join(name))?.sync_data()?;
+            }
+        }
+        let path = self.root.join(format!("l0_{generation}.wal"));
+        let mut new_log = plan.log.take();
+        let len = if let Some(log) = &mut new_log {
+            log.is_whole(plan.state.log_len)?;
+            log.file.sync_data()?;
+            log.len
+        } else {
+            // The log goes on, and both states share it. The deletions of the new one can be those of
+            // writes up to here.
+            if self.published < plan.state.log_len {
+                return Err(io::Error::other("the log is not as far as the new state"));
+            }
+            if let Some(log) = self.log.as_mut().filter(|l| l.len > self.published) {
+                log.len = self.published;
+                log.undo()?;
+            }
+            let old = log_path(&self.root, self.generation);
+            remove_if_there(&path)?;
+            if fs::hard_link(&old, &path).is_err() {
+                fs::copy(&old, &path)?;
+                File::options().write(true).open(&path)?.sync_data()?;
+                let id = Some(plan.state.log);
+                new_log = Some(CopyLog::open(&path, id, self.published)?);
+            }
+            self.published
+        };
+        if self.generation == 0 {
+            EngineCore::write_schema(&self.root, &plan.state.schema)?;
+        }
+        // The files must have their names before the manifest does.
+        sync_dir(&self.root)?;
+        let shm = match self.shm.take() {
+            Some(shm) => shm,
+            None => ShmWriter::open_or_create(&self.root.join("state.shm"), 0, 0)?,
+        };
+        let shm = self.shm.insert(shm);
+        EngineCore::write_manifest_atomic(
+            &self.root,
+            &EngineManifest {
+                generation,
+                segments: plan.entries.clone(),
+                next_seg_id: self.next_seg_id.load(Ordering::Relaxed),
+                wal_avgdl: Some(plan.state.avgdl),
+                complete: None,
+            },
+        )?;
+        shm.publish(generation, len);
+        if let Some(log) = new_log {
+            self.log = Some(log);
+        }
+        self.published = len;
+        self.generation = generation;
+        self.entries = plan.entries;
+        self.remove_unused();
+        Ok(())
+    }
+
+    /// Stops using the log that is followed, whose next state then comes with a new one.
+    pub const fn forget_log(&mut self) {
+        if let Some(log) = &mut self.log {
+            log.id = None;
+        }
+    }
+
+    /// Deletes what the state in place does not need.
+    pub fn remove_unused(&mut self) {
+        let mut used: FxHashSet<&str> = FxHashSet::default();
+        for e in &self.entries {
+            used.extend([e.name.as_str()]);
+            used.extend(e.tombstone_file.as_deref());
+        }
+        self.sums.retain(|name, _| used.contains(name.as_str()));
+        let log = log_path(&self.root, self.generation);
+        for f in fs::read_dir(&self.root).into_iter().flatten().flatten() {
+            let (name, path) = (f.file_name(), f.path());
+            let Some(name) = name.to_str().filter(|n| is_index_file(n) && !used.contains(n)) else {
+                continue;
+            };
+            if is_segment_name(name) {
+                if f.file_type().is_ok_and(|t| t.is_dir()) && looks_like_segment_dir(&path) {
+                    remove_segment_dir(&path);
+                }
+            } else if name.starts_with("tomb_") || name.starts_with("l0") && path != log {
+                let _ = fs::remove_file(path);
+            }
+        }
+    }
+
+    /// Puts this copy in the place of the one in `to`, which goes to `aside` for the moment. A stop
+    /// halfway leaves the old one there, and [`CopyDir::recover`] puts it back.
+    pub fn move_to(&mut self, to: &Path, aside: &Path) -> io::Result<()> {
+        if let Some(file) = foreign_file(to, true)? {
+            return Err(io::Error::other(format!("{} is not part of an index", file.display())));
+        }
+        fs::rename(to, aside)?;
+        if let Err(e) = fs::rename(&self.root, to) {
+            fs::rename(aside, to)?;
+            return Err(e);
+        }
+        to.parent().map_or(Ok(()), sync_dir)?;
+        self.root = to.to_path_buf();
+        fs::remove_dir_all(aside)
+    }
+
+    /// Finishes or undoes a `move_to` that was stopped.
+    pub fn recover(to: &Path, aside: &Path) -> io::Result<()> {
+        if !aside.exists() {
+            return Ok(());
+        }
+        if to.join("manifest.json").exists() {
+            to.parent().map_or(Ok(()), sync_dir)?;
+            return fs::remove_dir_all(aside);
+        }
+        fs::rename(aside, to)
+    }
+
+    /// Deletes a copy that was never put in place.
+    pub fn delete(self) -> io::Result<()> {
+        let root = self.root.clone();
+        drop(self);
+        fs::remove_dir_all(root)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::maintenance::tests::fail_sync_after;
+    use crate::parser::parse_query;
+    use crate::{DocInput, TalonEngine, KEEP_FOR};
+    use std::time::Duration;
+
+    const COPY: u64 = 7;
+    const WORDS: [&str; 5] = ["mug", "plate", "spoon", "kettle", "pan"];
+
+    type Change = Box<dyn Fn(&mut CopyState)>;
+
+    struct Dir(PathBuf);
+
+    impl Drop for Dir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn scratch(name: &str) -> Dir {
+        let dir = std::env::temp_dir().join(format!("talon_copy_{name}_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        Dir(dir)
+    }
+
+    fn doc(id: u64, round: u64) -> DocInput {
+        let word = |n: u64| WORDS[(n % 5) as usize];
+        DocInput {
+            id,
+            title: format!("{} {}", word(id), word(round)),
+            body: format!("round{round} {}", word(id / 5 + round)).repeat((id % 3 + 1) as usize),
+            year: 2000 + round as u32,
+            ..DocInput::default()
+        }
+    }
+
+    fn docs(ids: std::ops::Range<u64>, round: u64) -> Vec<DocInput> {
+        ids.map(|id| doc(id, round)).collect()
+    }
+
+    /// Every document, and what searches find with which scores.
+    fn content(eng: &TalonEngine) -> String {
+        let docs = eng.get_docs(&(0..1000).collect::<Vec<_>>()).unwrap();
+        let hits: Vec<_> = WORDS
+            .iter()
+            .map(|w| {
+                let mut req = parse_query(w, 1000);
+                req.need_exact_total = true;
+                let r = eng.search(&req).unwrap();
+                (r.total_hits, r.hits.iter().map(|h| (h.id, h.score)).collect::<Vec<_>>())
+            })
+            .collect();
+        format!("{docs:?} {hits:?}")
+    }
+
+    /// Brings `copy` to where `leader` is. Stops after `steps` steps, each of which is something that
+    /// arrives or is changed, and then returns false.
+    fn pull(leader: &TalonEngine, copy: &mut CopyDir, steps: &mut usize) -> io::Result<bool> {
+        let mut step = || {
+            *steps = steps.saturating_sub(1);
+            *steps > 0
+        };
+        let state = leader.copy_state(COPY, KEEP_FOR)?.unwrap();
+        let mut plan = copy.plan(state)?;
+        for f in plan.missing.clone() {
+            f.open()?;
+            while f.received() < f.size {
+                if !step() {
+                    return Ok(false);
+                }
+                let mut part = Vec::new();
+                leader.copy_file(COPY, &f.name, f.received(), 2_000, &mut part)?;
+                f.open()?.write_all(&part)?;
+            }
+            f.finish()?;
+        }
+        while let Some((from, left)) = plan.log_missing() {
+            if !step() {
+                return Ok(false);
+            }
+            let mut part = Vec::new();
+            let log = plan.state().log;
+            leader.copy_log(COPY, log, from, left.min(900) as usize, &mut part)?;
+            plan.add_log(&part)?;
+        }
+        if plan.keeps_log() {
+            let len = plan.state().log_len;
+            let (log, from) = copy.log_position().unwrap();
+            let mut part = Vec::new();
+            leader.copy_log(COPY, log, from, (len - from) as usize, &mut part)?;
+            copy.add_log(&part)?;
+            copy.publish(len)?;
+        }
+        if !step() {
+            return Ok(false);
+        }
+        copy.finish(plan)?;
+        leader.copy_done(COPY)?;
+        Ok(true)
+    }
+
+    /// Changes that a copy has to follow, by turns.
+    fn change(leader: TalonEngine, root: &Path, round: u64) -> TalonEngine {
+        match round % 7 {
+            0 => drop(leader.upsert_batch_live(docs(0..40, round)).unwrap()),
+            1 => drop(leader.flush_l0(1).unwrap()),
+            2 => {
+                leader.delete_batch_live(&(10..20).collect::<Vec<_>>()).unwrap();
+                leader.upsert_batch_live(docs(30..60, round)).unwrap();
+            }
+            3 => drop(leader.ingest_segment_from_docs(&docs(50..90, round), 1).unwrap()),
+            4 => {
+                leader.upsert_batch_live(docs(85..95, round)).unwrap();
+                leader.flush_l0(1).unwrap();
+                leader.upsert_batch_live(docs(0..3, round)).unwrap();
+            }
+            5 => drop(leader.compact(1).unwrap()),
+            // Built again, with the same names, generations and lengths as before.
+            _ => {
+                drop(leader);
+                fs::remove_dir_all(root).unwrap();
+                let new = TalonEngine::create_empty(root, IndexSchema::default()).unwrap();
+                new.upsert_batch_live(docs(0..40, round)).unwrap();
+                return new;
+            }
+        }
+        leader
+    }
+
+    #[test]
+    fn a_copy_stopped_at_any_step_is_whole_and_goes_on() {
+        let dir = scratch("steps");
+        let (at, to) = (dir.0.join("leader"), dir.0.join("copy"));
+        let mut leader = TalonEngine::create_empty(&at, IndexSchema::default()).unwrap();
+        let mut before: Option<String> = None;
+        let (mut reader, mut stops) = (None, 0);
+        for round in 0..21 {
+            leader = change(leader, &at, round);
+            let wanted = content(&leader);
+            for stop in 1.. {
+                let mut copy = CopyDir::open(&to).unwrap();
+                let done = pull(&leader, &mut copy, &mut { stop }).unwrap();
+                if copy.has_state() {
+                    let reader = reader
+                        .get_or_insert_with(|| TalonEngine::open_read_only_live(&to).unwrap());
+                    let wanted = if done { Some(&wanted) } else { before.as_ref() };
+                    assert_eq!(Some(&content(reader)), wanted, "round {round}, stopped at {stop}");
+                    let new = TalonEngine::open_read_only_live(&to).unwrap();
+                    assert_eq!(Some(&content(&new)), wanted, "round {round}, stopped at {stop}");
+                }
+                if done {
+                    break;
+                }
+                stops += 1;
+            }
+            before = Some(wanted);
+        }
+        assert!(stops > 60, "{stops}");
+        // Nothing is left of what was replaced, and the directory can become the one of a writer.
+        assert_eq!(foreign_file(&to, false).unwrap(), None);
+        drop(reader);
+        let was = content(&leader);
+        let writer = TalonEngine::open(&to).unwrap();
+        assert_eq!(content(&writer), was);
+        writer.upsert_live(doc(500, 1)).unwrap();
+        writer.flush_l0(1).unwrap();
+        drop(writer);
+        assert!(TalonEngine::open(&to).unwrap().get_doc(500).unwrap().is_some());
+        assert_eq!(fs::read_dir(&to).unwrap().count(), {
+            let segments = EngineCore::read_manifest(&to).unwrap().segments;
+            5 + segments.len() + segments.iter().filter(|s| s.tombstone_file.is_some()).count()
+        });
+    }
+
+    #[test]
+    fn an_error_while_the_state_changes_leaves_the_old_or_the_new_one() {
+        let dir = scratch("errors");
+        let (at, to) = (dir.0.join("leader"), dir.0.join("copy"));
+        let mut leader = TalonEngine::create_empty(&at, IndexSchema::default()).unwrap();
+        let mut copy = CopyDir::open(&to).unwrap();
+        assert!(pull(&leader, &mut copy, &mut { usize::MAX }).unwrap());
+        let reader = TalonEngine::open_read_only_live(&to).unwrap();
+        let mut before = content(&leader);
+        let mut failures = 0;
+        for round in 0..14 {
+            leader = change(leader, &at, round);
+            let wanted = content(&leader);
+            for n in 0.. {
+                fail_sync_after(Some(n));
+                let done = pull(&leader, &mut copy, &mut { usize::MAX });
+                fail_sync_after(None);
+                if done.is_ok() {
+                    break;
+                }
+                failures += 1;
+                copy.load().unwrap();
+                let got = content(&reader);
+                assert!(got == before || got == wanted, "round {round}, sync {n}");
+            }
+            assert_eq!(content(&reader), wanted, "round {round}");
+            before = wanted;
+        }
+        assert!(failures > 20, "{failures}");
+    }
+
+    #[test]
+    fn files_stay_for_a_copy_but_not_for_long_and_not_too_many() {
+        let dir = scratch("keep");
+        let at = dir.0.join("leader");
+        let leader = TalonEngine::create_empty(&at, IndexSchema::default()).unwrap();
+        leader.ingest_segment_from_docs(&docs(0..50, 1), 1).unwrap();
+        leader.upsert_batch_live(docs(60..70, 1)).unwrap();
+        let read = |copy: u64, state: &CopyState| -> io::Result<()> {
+            for s in &state.segments {
+                for f in &s.files {
+                    let mut raw = Vec::new();
+                    let name = format!("{}/{}", s.name, f.name);
+                    leader.copy_file(copy, &name, 0, usize::MAX, &mut raw)?;
+                    assert_eq!(raw.len() as u64, f.size);
+                }
+            }
+            let mut raw = Vec::new();
+            let (len, _) = leader.copy_log(copy, state.log, 0, usize::MAX, &mut raw)?;
+            assert_eq!(len, Some(state.log_len));
+            assert_eq!(whole_writes(&raw) as u64, state.log_len);
+            Ok(())
+        };
+        let state = leader.copy_state(1, KEEP_FOR).unwrap().unwrap();
+        leader.compact(1).unwrap();
+        // The merge has replaced both the segment and the log.
+        assert!(leader.copies().1 > 0);
+        read(1, &state).unwrap();
+        leader.forget_idle_copies(KEEP_FOR);
+        read(1, &state).unwrap();
+        // A second copy that starts later does not need them.
+        leader.copy_state(2, KEEP_FOR).unwrap().unwrap();
+        leader.copy_done(1).unwrap();
+        assert_eq!(leader.copies(), (2, 0));
+        assert_eq!(read(1, &state).unwrap_err().kind(), ErrorKind::NotFound);
+
+        // A copy that is gone.
+        let state = leader.copy_state(1, KEEP_FOR).unwrap().unwrap();
+        leader.upsert_batch_live(docs(0..5, 2)).unwrap();
+        leader.compact(1).unwrap();
+        read(1, &state).unwrap();
+        std::thread::sleep(Duration::from_millis(5));
+        leader.forget_idle_copies(Duration::from_millis(1));
+        assert_eq!(leader.copies(), (0, 0));
+        assert_eq!(read(1, &state).unwrap_err().kind(), ErrorKind::NotFound);
+
+        // One that is slow, while merges replace more than may be kept.
+        let state = leader.copy_state(1, KEEP_FOR).unwrap().unwrap();
+        let mut most = 0;
+        for round in 0..60 {
+            leader.upsert_batch_live(docs(0..300, round)).unwrap();
+            leader.compact(1).unwrap();
+            most = most.max(leader.copies().1);
+        }
+        assert!((40_000..=64 * 1024).contains(&most), "{most}");
+        assert_eq!(read(1, &state).unwrap_err().kind(), ErrorKind::NotFound);
+        assert!(leader.copies().1 <= 64 * 1024);
+    }
+
+    #[test]
+    fn what_no_leader_has_is_refused_before_anything_is_written() {
+        let dir = scratch("untrusted");
+        let (at, to) = (dir.0.join("leader"), dir.0.join("copy"));
+        let leader = TalonEngine::create_empty(&at, IndexSchema::default()).unwrap();
+        leader.ingest_segment_from_docs(&docs(0..50, 1), 1).unwrap();
+        leader.delete_live(1).unwrap();
+        leader.flush_l0(1).unwrap();
+        let good = leader.copy_state(COPY, KEEP_FOR).unwrap().unwrap();
+        assert!(good.segments[0].deleted.is_some());
+        let mut copy = CopyDir::open(&to).unwrap();
+        let files = |dir: &Path| fs::read_dir(dir).unwrap().count();
+        let before = files(&to);
+        let mut bad: Vec<Change> = Vec::new();
+        for name in ["../x", "seg_1/..", "seg_", "seg_1/../../x", "/etc", "", "seg_1\0", "seg_١"] {
+            bad.push(Box::new(move |s| name.clone_into(&mut s.segments[0].name)));
+            bad.push(Box::new(move |s| name.clone_into(&mut s.segments[0].files[0].name)));
+            bad.push(Box::new(move |s| {
+                name.clone_into(&mut s.segments[0].deleted.as_mut().unwrap().name);
+            }));
+        }
+        bad.push(Box::new(|s| s.segments[0].files[0].name = "manifest.json".into()));
+        bad.push(Box::new(|s| s.segments[0].files[0] = s.segments[0].files[1].clone()));
+        bad.push(Box::new(|s| s.segments.push(s.segments[0].clone())));
+        bad.push(Box::new(|s| s.segments[0].files.retain(|f| f.name != "meta.json")));
+        bad.push(Box::new(|s| s.segments[0].files.iter_mut().for_each(|f| f.size = u64::MAX / 2)));
+        bad.push(Box::new(|s| s.log_len = u64::MAX));
+        bad.push(Box::new(|s| s.avgdl[1] = f32::INFINITY));
+        bad.push(Box::new(|s| s.schema.stored = vec![String::new()]));
+        for (i, change) in bad.iter().enumerate() {
+            let mut state = good.clone();
+            change(&mut state);
+            assert_eq!(copy.plan(state).unwrap_err().kind(), ErrorKind::InvalidData, "{i}");
+            assert_eq!(files(&to), before, "{i}");
+        }
+        // One wrong byte.
+        let plan = copy.plan(good.clone()).unwrap();
+        for f in &plan.missing {
+            let mut raw = Vec::new();
+            leader.copy_file(COPY, &f.name, 0, usize::MAX, &mut raw).unwrap();
+            let mut wrong = raw.clone();
+            if let Some(b) = wrong.last_mut() {
+                *b ^= 1;
+                f.open().unwrap().write_all(&wrong).unwrap();
+                f.finish().unwrap_err();
+            }
+            f.open().unwrap().write_all(&raw).unwrap();
+            f.finish().unwrap();
+        }
+        copy.finish(plan).unwrap();
+        assert!(!to.join("seg_1").join("x").exists() && !dir.0.join("x").exists());
+        // The log, too.
+        leader.upsert_batch_live(docs(0..3, 5)).unwrap();
+        let (log, from) = copy.log_position().unwrap();
+        let mut raw = Vec::new();
+        let (len, _) = leader.copy_log(COPY, log, from, 1 << 20, &mut raw).unwrap();
+        let mut wrong = raw.clone();
+        wrong[40] ^= 1;
+        copy.add_log(&wrong).unwrap();
+        copy.publish(len.unwrap()).unwrap_err();
+        let (_, again) = copy.log_position().unwrap();
+        copy.add_log(&raw[(again - from) as usize..]).unwrap();
+        copy.publish(len.unwrap()).unwrap();
+        let reader = TalonEngine::open_read_only_live(&to).unwrap();
+        assert_eq!(content(&reader), content(&leader));
+        // An entry that never ends.
+        copy.add_log(&u32::MAX.to_le_bytes()).unwrap();
+        let more = (0..99).find_map(|_| copy.add_log(&vec![7; 1 << 16]).err());
+        assert_eq!(more.unwrap().kind(), ErrorKind::InvalidData);
+        // The leader gives nothing but files of the index.
+        for name in
+            ["writer.lock", "manifest.json", "../leader/manifest.json", "seg_1", "seg_1/../x"]
+        {
+            let got = leader.copy_file(COPY, name, 0, 10, &mut Vec::new());
+            assert_eq!(got.unwrap_err().kind(), ErrorKind::NotFound, "{name}");
+        }
+    }
+
+    #[test]
+    fn a_new_plan_leaves_the_log_that_readers_use() {
+        let dir = scratch("linked");
+        let (at, to) = (dir.0.join("leader"), dir.0.join("copy"));
+        let leader = TalonEngine::create_empty(&at, IndexSchema::default()).unwrap();
+        leader.ingest_segment_from_docs(&docs(20..30, 1), 1).unwrap();
+        leader.ingest_segment_from_docs(&docs(30..40, 1), 1).unwrap();
+        leader.upsert_batch_live(docs(0..9, 1)).unwrap();
+        let mut copy = CopyDir::open(&to).unwrap();
+        pull(&leader, &mut copy, &mut { usize::MAX }).unwrap();
+        // Another list of segments with the same log. It fails when that already has its next name.
+        let state = leader.copy_state(COPY, KEEP_FOR).unwrap().unwrap();
+        let plan = copy.plan(state).unwrap();
+        fail_sync_after(Some(0));
+        copy.finish(plan).unwrap_err();
+        fail_sync_after(None);
+        assert!(to.join("l0_2.wal").exists());
+        let before = content(&leader);
+        leader.upsert_batch_live(docs(0..5, 2)).unwrap();
+        leader.flush_l0(1).unwrap();
+        assert!(!pull(&leader, &mut copy, &mut { 2 }).unwrap());
+        assert_eq!(content(&TalonEngine::open_read_only_live(&to).unwrap()), before);
+
+        // Whole frames, but of a write whose end has not arrived.
+        pull(&leader, &mut copy, &mut { usize::MAX }).unwrap();
+        let before = content(&leader);
+        leader.upsert_batch_live(docs(0..5, 3)).unwrap();
+        let mut raw = Vec::new();
+        let (log, from) = copy.log_position().unwrap();
+        leader.copy_log(COPY, log, from, 1 << 20, &mut raw).unwrap();
+        copy.add_log(&raw[..raw.len() - 1]).unwrap();
+        assert!(copy.log.as_ref().unwrap().len > copy.published());
+        drop(copy);
+        drop(CopyDir::open(&to).unwrap());
+        assert_eq!(content(&TalonEngine::open_read_only_live(&to).unwrap()), before);
+    }
+
+    #[test]
+    fn a_segment_of_the_same_size_and_name_is_another() {
+        let dir = scratch("same_size");
+        let (at, to) = (dir.0.join("leader"), dir.0.join("copy"));
+        let build = |title: &str| {
+            let _ = fs::remove_dir_all(&at);
+            let leader = TalonEngine::create_empty(&at, IndexSchema::default()).unwrap();
+            let one = DocInput { id: 1, title: title.into(), ..DocInput::default() };
+            leader.ingest_segment_from_docs(&[one], 1).unwrap();
+            leader
+        };
+        let sizes = |eng: &TalonEngine| {
+            let state = eng.copy_state(COPY, KEEP_FOR).unwrap().unwrap();
+            let s = &state.segments[0];
+            (s.name.clone(), s.files.iter().map(|f| f.size).collect::<Vec<_>>())
+        };
+        let mut copy = CopyDir::open(&to).unwrap();
+        let first = build("mug");
+        let was = sizes(&first);
+        pull(&first, &mut copy, &mut { usize::MAX }).unwrap();
+        let reader = TalonEngine::open_read_only_live(&to).unwrap();
+        assert_eq!(reader.get_doc(1).unwrap().unwrap().title, "mug");
+        drop(first);
+        let second = build("cup");
+        assert_eq!(sizes(&second), was);
+        pull(&second, &mut copy, &mut { usize::MAX }).unwrap();
+        assert_eq!(reader.get_doc(1).unwrap().unwrap().title, "cup");
+    }
+
+    /// A power cut can take the last writes of a leader, but not of its copy.
+    #[test]
+    fn a_leader_with_a_shorter_log_is_followed_back() {
+        let dir = scratch("shorter");
+        let (at, to) = (dir.0.join("leader"), dir.0.join("copy"));
+        let leader = TalonEngine::create_empty(&at, IndexSchema::default()).unwrap();
+        leader.upsert_batch_live(docs(0..5, 1)).unwrap();
+        let short = fs::metadata(at.join("l0.wal")).unwrap().len();
+        leader.upsert_batch_live(docs(5..9, 1)).unwrap();
+        let mut copy = CopyDir::open(&to).unwrap();
+        pull(&leader, &mut copy, &mut { usize::MAX }).unwrap();
+        let reader = TalonEngine::open_read_only_live(&to).unwrap();
+        assert!(reader.get_doc(8).unwrap().is_some());
+        drop(leader);
+        File::options().write(true).open(at.join("l0.wal")).unwrap().set_len(short).unwrap();
+        let leader = TalonEngine::open(&at).unwrap();
+        // As long as before, with other documents.
+        leader.upsert_batch_live(docs(15..19, 1)).unwrap();
+        pull(&leader, &mut copy, &mut { usize::MAX }).unwrap();
+        assert!(reader.get_doc(8).unwrap().is_none() && reader.get_doc(18).unwrap().is_some());
+        assert_eq!(content(&reader), content(&leader));
+    }
+
+    #[test]
+    fn waiting_ends_with_a_write() {
+        let dir = scratch("wait");
+        let leader = TalonEngine::create_empty(&dir.0.join("a"), IndexSchema::default()).unwrap();
+        let far = std::time::Instant::now() + Duration::from_secs(60);
+        std::thread::scope(|s| {
+            let waiter = s.spawn(|| {
+                let mut seen = leader.copy_position();
+                let mut woken = 0;
+                while seen.log_len == 0 || seen.generation < 3 {
+                    leader.wait_for_news(seen, far);
+                    let now = leader.copy_position();
+                    assert_ne!(now, seen);
+                    (seen, woken) = (now, woken + 1);
+                }
+                woken
+            });
+            for i in 0..2000 {
+                leader.upsert_live(doc(i, 1)).unwrap();
+            }
+            leader.flush_l0(1).unwrap();
+            leader.compact(1).unwrap();
+            leader.ingest_segment_from_docs(&docs(0..9, 2), 1).unwrap();
+            leader.upsert_live(doc(1, 3)).unwrap();
+            assert!(waiter.join().unwrap() >= 1);
+        });
+        assert!(far.saturating_duration_since(std::time::Instant::now()) > Duration::from_secs(30));
+    }
+}
