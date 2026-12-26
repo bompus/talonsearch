@@ -8,7 +8,7 @@ use parking_lot::{Mutex, RwLock, RwLockReadGuard};
 use rayon::prelude::*;
 use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet, FxHasher};
 use serde::{Deserialize, Serialize};
-use std::borrow::{Borrow, Cow};
+use std::borrow::Cow;
 use std::fmt;
 use std::fs::{File, OpenOptions};
 use std::hash::Hasher;
@@ -858,7 +858,7 @@ impl L0Memtable {
         enable_proximity_boost: bool,
         total_corpus_docs: u32,
         limit: usize,
-        mut facets_out: Option<&mut FacetCounts>,
+        facets_out: Option<&mut FacetCounts>,
     ) -> (Vec<L0Hit>, u64) {
         if self.is_empty() || stems.is_empty() {
             return (Vec::new(), 0);
@@ -866,6 +866,7 @@ impl L0Memtable {
         let parts = self.read();
         let do_prox = enable_proximity_boost && (2..=16).contains(&stems.len());
         let (mut out, mut total) = (Vec::new(), 0u64);
+        let mut facets = facets_out.is_some().then(FacetCounter::default);
         for guard in parts.iter() {
             let excluded = guard.excluded(exclude);
             let mut idf_sum = 0.0f32;
@@ -945,12 +946,15 @@ impl L0Memtable {
                         }
                     }
                     let doc = &guard.docs[idx as usize].doc;
-                    if let Some(ref mut fc) = facets_out {
-                        accumulate_doc_facets(fc, doc);
+                    if let Some(facets) = &mut facets {
+                        facets.add(doc);
                     }
                     out.push((L0Hit::new(guard.base + idx, doc, sc, None), canonical_key(doc)));
                 }
             }
+        }
+        if let (Some(out), Some(facets)) = (facets_out, facets) {
+            *out = facets.finish();
         }
         (best_hits(out, limit), total)
     }
@@ -972,7 +976,7 @@ impl L0Memtable {
         field_weights: Option<FieldWeights>,
         total_corpus_docs: u32,
         limit: usize,
-        mut facets_out: Option<&mut FacetCounts>,
+        facets_out: Option<&mut FacetCounts>,
     ) -> (Vec<L0Hit>, u64) {
         if self.is_empty() || groups.is_empty() {
             return (Vec::new(), 0);
@@ -980,6 +984,7 @@ impl L0Memtable {
         let parts = self.read();
         let fw_sanitized = field_weights.map(FieldWeights::sanitized);
         let (mut out, mut total) = (Vec::new(), 0u64);
+        let mut facets = facets_out.is_some().then(FacetCounter::default);
         'parts: for guard in parts.iter() {
             let excluded = guard.excluded(exclude);
             let mut group_scores: Vec<FxHashMap<u32, f32>> = Vec::with_capacity(groups.len());
@@ -1052,13 +1057,16 @@ impl L0Memtable {
                 if ok {
                     total += 1;
                     let doc = &guard.docs[idx as usize].doc;
-                    if let Some(ref mut fc) = facets_out {
-                        accumulate_doc_facets(fc, doc);
+                    if let Some(facets) = &mut facets {
+                        facets.add(doc);
                     }
                     let hit = L0Hit::new(guard.base + idx, doc, from_whole_score(total_sc), None);
                     out.push((hit, canonical_key(doc)));
                 }
             }
+        }
+        if let (Some(out), Some(facets)) = (facets_out, facets) {
+            *out = facets.finish();
         }
         (best_hits(out, limit), total)
     }
@@ -1075,7 +1083,7 @@ impl L0Memtable {
         exclude: L0Exclude<'_>,
         total_corpus_docs: u32,
         limit: usize,
-        mut facets_out: Option<&mut FacetCounts>,
+        facets_out: Option<&mut FacetCounts>,
     ) -> (Vec<L0Hit>, u64) {
         if self.is_empty() || stems.is_empty() {
             return (Vec::new(), 0);
@@ -1083,6 +1091,7 @@ impl L0Memtable {
         let field_weights = field_weights.map(FieldWeights::sanitized);
         let parts = self.read();
         let (mut out, mut total) = (Vec::new(), 0u64);
+        let mut facets = facets_out.is_some().then(FacetCounter::default);
         'parts: for guard in parts.iter() {
             let score_of = |idf: f32, p: &L0Posting| match field_weights {
                 Some(fw) => {
@@ -1152,8 +1161,8 @@ impl L0Memtable {
                     };
                     if let Some((in_title, first_body_pos)) = found {
                         total += 1;
-                        if let Some(ref mut fc) = facets_out {
-                            accumulate_doc_facets(fc, &entry.doc);
+                        if let Some(facets) = &mut facets {
+                            facets.add(&entry.doc);
                         }
                         let boost = if in_title { 2.5 } else { 1.0 };
                         let doc = &entry.doc;
@@ -1164,6 +1173,9 @@ impl L0Memtable {
                 }
             }
         }
+        if let (Some(out), Some(facets)) = (facets_out, facets) {
+            *out = facets.finish();
+        }
         (best_hits(out, limit), total)
     }
 
@@ -1173,14 +1185,15 @@ impl L0Memtable {
         exclude: L0Exclude<'_>,
         sort_by: SortBy,
         limit: usize,
-        mut facets_out: Option<&mut FacetCounts>,
+        facets_out: Option<&mut FacetCounts>,
     ) -> (Vec<L0Hit>, u64) {
         if self.is_empty() {
             return (Vec::new(), 0);
         }
-        let mut total = 0u64;
-        let mut out = Vec::new();
-        for part in self.read().iter() {
+        let parts = self.read();
+        let (mut out, mut total) = (Vec::new(), 0u64);
+        let mut facets = facets_out.is_some().then(FacetCounter::default);
+        for part in parts.iter() {
             let excluded = part.excluded(exclude);
             for (place, entry) in (0..).zip(&part.docs) {
                 let slot = part.base + place;
@@ -1191,8 +1204,8 @@ impl L0Memtable {
                     continue;
                 }
                 total += 1;
-                if let Some(ref mut fc) = facets_out {
-                    accumulate_doc_facets(fc, &entry.doc);
+                if let Some(facets) = &mut facets {
+                    facets.add(&entry.doc);
                 }
                 out.push(L0Hit::new(slot, &entry.doc, 1.0, None));
             }
@@ -1208,6 +1221,9 @@ impl L0Memtable {
             out.truncate(limit);
         }
         out.sort_by(cmp);
+        if let (Some(out), Some(facets)) = (facets_out, facets) {
+            *out = facets.finish();
+        }
         (out, total)
     }
 
@@ -1313,6 +1329,43 @@ fn best_hits(mut hits: Vec<(L0Hit, CanonicalKey)>, limit: usize) -> Vec<L0Hit> {
     }
     hits.sort_by(cmp);
     hits.into_iter().map(|(h, _)| h).collect()
+}
+
+/// Counts the documents of each value that a search can be narrowed to.
+#[derive(Default)]
+struct FacetCounter<'a> {
+    tenants: FxHashMap<u32, u64>,
+    statuses: FxHashMap<&'a str, u64>,
+    categories: FxHashMap<&'a str, u64>,
+    years: FxHashMap<u32, u64>,
+}
+
+impl<'a> FacetCounter<'a> {
+    fn add(&mut self, doc: &'a DocInput) {
+        *self.tenants.entry(doc.tenant_id).or_default() += 1;
+        *self.statuses.entry(&doc.status).or_default() += 1;
+        *self.categories.entry(&doc.category).or_default() += 1;
+        *self.years.entry(doc.year).or_default() += 1;
+    }
+
+    /// In order, without the documents that have no value.
+    fn finish(self) -> FacetCounts {
+        fn sorted<K: Ord + Default, T>(
+            counts: FxHashMap<K, u64>,
+            own: impl Fn(K) -> T,
+        ) -> Vec<(T, u64)> {
+            let mut counts: Vec<(K, u64)> =
+                counts.into_iter().filter(|(k, _)| *k != K::default()).collect();
+            counts.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+            counts.into_iter().map(|(k, n)| (own(k), n)).collect()
+        }
+        FacetCounts {
+            tenants: sorted(self.tenants, |k| k),
+            statuses: sorted(self.statuses, str::to_owned),
+            categories: sorted(self.categories, str::to_owned),
+            years: sorted(self.years, |k| k),
+        }
+    }
 }
 
 /// What a write or a frame of the WAL does.
@@ -1814,28 +1867,6 @@ pub fn has_pair_at_delta(pos_a: &[u32], pos_b: &[u32], delta: i32) -> bool {
         }
     }
     false
-}
-
-fn inc_facet<K: Borrow<Q>, Q: Ord + ToOwned<Owned = K> + ?Sized>(vec: &mut Vec<(K, u64)>, key: &Q) {
-    match vec.binary_search_by(|(k, _)| k.borrow().cmp(key)) {
-        Ok(idx) => vec[idx].1 += 1,
-        Err(idx) => vec.insert(idx, (key.to_owned(), 1)),
-    }
-}
-
-fn accumulate_doc_facets(fc: &mut FacetCounts, doc: &DocInput) {
-    if doc.tenant_id != 0 {
-        inc_facet(&mut fc.tenants, &doc.tenant_id);
-    }
-    if !doc.status.is_empty() {
-        inc_facet(&mut fc.statuses, doc.status.as_str());
-    }
-    if !doc.category.is_empty() {
-        inc_facet(&mut fc.categories, doc.category.as_str());
-    }
-    if doc.year != 0 {
-        inc_facet(&mut fc.years, &doc.year);
-    }
 }
 
 /// Register-only 2-term proximity merge (zero stack arrays; hot path for 2-term OR and AND).
