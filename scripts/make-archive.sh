@@ -29,9 +29,10 @@ case "$platform" in
 esac
 
 version="$(awk -F '"' '/^version[[:space:]]*=/ { print $2; exit }' "$root/Cargo.toml")"
-licenses=(LICENSE LICENSE-bun-malloc)
+licenses=(LICENSE LICENSE-bun-malloc LICENSE-third-party.txt)
 cp "$root/LICENSE" "$build/LICENSE"
 cp "$root/crates/bun-malloc/LICENSE" "$build/LICENSE-bun-malloc"
+cp "$root/packages/LICENSE-third-party.txt" "$build/"
 if [[ -n "${TALONSEARCH_BUN_ZSTD:-}" ]]; then
   cp "$root/native/bun-zstd/LICENSE" "$build/LICENSE-bun-zstd"
   licenses+=(LICENSE-bun-zstd)

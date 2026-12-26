@@ -4,7 +4,7 @@
   "type": "module",
   "scripts": {
     "check": "bun scripts/git-env.ts bun run check:steps",
-    "check:steps": "bun fmt --no-script --check && oxlint --deny-warnings . && bun --check --tsconfig-override tsconfig.json && git ls-files -z '*.sh' '*.bash' | xargs -0 -r bun scripts/check-shell-keys.ts && git ls-files -z '*.sh' '*.bash' | xargs -0 -r shfmt -i 2 -bn -ci -d && git ls-files -z '*.sh' '*.bash' | xargs -0 -r shellcheck && bash scripts/check-rust.sh && bun scripts/ensure-native.mjs && bash scripts/check-clients.sh && bun bench/check-benchmarked.mjs --docs && bun bench/render-charts.ts --check && bun test --parallel packages/talonsearch/test/ conformance/",
+    "check:steps": "bun fmt --no-script --check && oxlint --deny-warnings . && bun --check --tsconfig-override tsconfig.json && git ls-files -z '*.sh' '*.bash' | xargs -0 -r bun scripts/check-shell-keys.ts && git ls-files -z '*.sh' '*.bash' | xargs -0 -r shfmt -i 2 -bn -ci -d && git ls-files -z '*.sh' '*.bash' | xargs -0 -r shellcheck && bash scripts/check-rust.sh && bun scripts/third-party-licenses.ts --check && bun scripts/ensure-native.mjs && bash scripts/check-clients.sh && bun bench/check-benchmarked.mjs --docs && bun bench/render-charts.ts --check && bun test --parallel packages/talonsearch/test/ conformance/",
     "fmt": "bun fmt --no-script",
     "build:native": "bun scripts/ensure-native.mjs --release",
     "build:native:quick": "bun scripts/ensure-native.mjs --quick",
