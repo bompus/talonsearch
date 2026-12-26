@@ -638,6 +638,17 @@ mod tests {
         Dir(dir)
     }
 
+    fn copy_all(from: &Path, to: &Path) {
+        fs::create_dir_all(to).unwrap();
+        for f in fs::read_dir(from).unwrap().map(Result::unwrap) {
+            if f.path().is_dir() {
+                copy_all(&f.path(), &to.join(f.file_name()));
+            } else {
+                fs::copy(f.path(), to.join(f.file_name())).unwrap();
+            }
+        }
+    }
+
     fn doc(id: u64, round: u64) -> DocInput {
         let word = |n: u64| WORDS[(n % 5) as usize];
         DocInput {
@@ -1033,6 +1044,13 @@ mod tests {
         copy.add_log(&raw[..raw.len() - 1]).unwrap();
         assert!(copy.log.as_ref().unwrap().len > copy.published());
         drop(copy);
+        // Whoever opens it next: a reader, a backup, or a server that this copy becomes the leader of.
+        assert_eq!(content(&TalonEngine::open_read_only_live(&to).unwrap()), before);
+        let (saved, promoted) = (dir.0.join("saved"), dir.0.join("promoted"));
+        crate::freeze::freeze(&to, &saved).unwrap();
+        assert_eq!(content(&TalonEngine::open(&saved).unwrap()), before);
+        copy_all(&to, &promoted);
+        assert_eq!(content(&TalonEngine::open(&promoted).unwrap()), before);
         drop(CopyDir::open(&to).unwrap());
         assert_eq!(content(&TalonEngine::open_read_only_live(&to).unwrap()), before);
     }
@@ -1195,9 +1213,9 @@ mod tests {
                 Some((generation + 1, last)),
                 Some(&then),
             ),
-            // Whole entries, as a leader has them after a power cut, but not all of the last write.
-            ("the log ends in an entry", &whole[..half], Some((generation + 1, last)), None),
-            ("its end was never written", &zeros, Some((generation + 1, last)), None),
+            // Whole entries, but not all of the last write.
+            ("the log ends in an entry", &whole[..half], Some((generation + 1, last)), Some(&then)),
+            ("its end was never written", &zeros, Some((generation + 1, last)), Some(&then)),
             ("the log is gone", &[], Some((generation + 1, last)), None),
         ];
         for (what, log_bytes, versions, want) in cuts {
