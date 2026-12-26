@@ -423,7 +423,11 @@ fn push_wal_frame(
     out.push(tag);
     write(out)?;
     let (head, sum) = out[start..].split_at_mut(WAL_FRAME_HEAD - 1);
-    head[..4].copy_from_slice(&(sum.len() as u32 - 1).to_le_bytes());
+    let len = u32::try_from(sum.len() - 1).map_err(|_| {
+        let why = "a document has more than 4 GiB of text";
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, why)
+    })?;
+    head[..4].copy_from_slice(&len.to_le_bytes());
     head[4..].copy_from_slice(&crc32fast::hash(sum).to_le_bytes());
     Ok(())
 }

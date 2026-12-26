@@ -35,6 +35,12 @@ use merge_lists::{MergeRoom, SegmentLists};
 use packed_lists::PackedLists;
 
 pub const DOC_STORE_BLOCK_SIZE: usize = 8;
+/// Bytes of text from which the documents of a block are packed one by one, so that a small one is read
+/// without its large neighbours.
+const LARGE_BLOCK: usize = 1 << 20;
+/// Starts a block of documents that are packed one by one, where another has the magic number of zstd.
+/// Then come their number in one byte, the packed length of each in four, and the documents.
+const ONE_BY_ONE_MAGIC: [u8; 4] = *b"TDS1";
 
 /// Maximum live docs packed into one compacted segment wave (~256 MiB raw / ~400K docs).
 /// Keeps compaction peak RAM strictly bounded at O(1 wave) even on 10M+ document indexes,
@@ -273,6 +279,8 @@ fn trim_allocator() {}
 struct DocBlockCache {
     seg_id: u64,
     block_idx: usize,
+    /// The document it has, in a block where they are packed one by one.
+    alone: Option<usize>,
     raw: Buffer,
 }
 
@@ -280,6 +288,7 @@ thread_local! {
     static DOC_DECODE_CACHE: RefCell<DocBlockCache> = RefCell::new(DocBlockCache {
         seg_id: 0,
         block_idx: usize::MAX,
+        alone: None,
         raw: Buffer::with_capacity(32 * 1024),
     });
 }
@@ -1419,7 +1428,7 @@ fn read_merge_keys(
             status_key: pack_status_key(&d.status),
             year_rev: u32::MAX - d.year,
             ext_id: d.id,
-            raw_bytes: est_doc_raw_bytes(&d) as u32,
+            raw_bytes: u32::try_from(est_doc_raw_bytes(&d)).unwrap_or(u32::MAX),
             source: source as u32,
             doc: base + slot as u32,
         };
@@ -2093,7 +2102,7 @@ impl<'c, 'a> DocPacker<'c, 'a> {
         }
     }
 
-    fn add(&mut self, doc: DocInputBorrowed<'a>) {
+    fn add(&mut self, doc: DocInputBorrowed<'a>) -> io::Result<()> {
         let docs = &mut self.docs;
         let local_doc = docs.doc_ids.len() as u32;
         docs.doc_ids.push(doc.id);
@@ -2120,10 +2129,12 @@ impl<'c, 'a> DocPacker<'c, 'a> {
                 &mut self.raw,
                 &mut self.scratch,
                 &mut docs.docstore_bytes,
-            );
-            docs.docstore_blocks.push((off, (docs.docstore_bytes.len() as u64 - off) as u32));
+            )?;
+            let packed = docs.docstore_bytes.len() as u64 - off;
+            docs.docstore_blocks.push((off, u32::try_from(packed).map_err(|_| too_much_text())?));
             self.batch.clear();
         }
+        Ok(())
     }
 }
 
@@ -2195,7 +2206,7 @@ where
             postings.push((entries[0] >> 32) as usize, local_doc, entries)?;
         }
 
-        packer.add(doc);
+        packer.add(doc)?;
     }
 
     let (term_bytes, term_spans) = term_map.into_flat();
@@ -2225,8 +2236,10 @@ where
     for s in 0..sample_count {
         let base = s * step * block_size;
         let batch = read(base..base + block_size).collect::<io::Result<Vec<_>>>()?;
-        pack_doc_block_borrowed(&batch, &mut raw_buf);
-        samples.push(raw_buf.clone());
+        if !is_large_block(&batch) {
+            pack_doc_block_borrowed(&batch, &mut raw_buf);
+            samples.push(raw_buf.clone());
+        }
     }
     Ok(zstd::dict::from_samples(&samples, 32 * 1024).unwrap_or_default())
 }
@@ -2267,7 +2280,7 @@ fn train_docstore_dict_from_jsonl(data: &[u8], block_size: usize) -> Vec<u8> {
                 batch.push(doc);
             }
         }
-        if batch.len() == block_size {
+        if batch.len() == block_size && !is_large_block(&batch) {
             pack_doc_block_borrowed(&batch, &mut raw_buf);
             samples.push(raw_buf.clone());
         }
@@ -2346,15 +2359,55 @@ fn compress_raw_block_into(
     out.extend_from_slice(&fallback);
 }
 
+fn text_bytes(doc: &DocInputBorrowed<'_>) -> usize {
+    let DocInputBorrowed { category, status, code, title, body, key, extra, .. } = doc;
+    [category, status, code, title, body, key, extra].map(|text| text.len()).iter().sum()
+}
+
+fn is_large_block(docs: &[DocInputBorrowed<'_>]) -> bool {
+    docs.iter().map(text_bytes).sum::<usize>() > LARGE_BLOCK
+}
+
+fn too_much_text() -> io::Error {
+    let why = "a document, or eight that are stored together, has more than 4 GiB of text";
+    io::Error::new(io::ErrorKind::InvalidInput, why)
+}
+
 fn encode_doc_block_borrowed_into(
     packer: &mut Packer<'_>,
     slice: &[DocInputBorrowed<'_>],
     raw_buf: &mut Vec<u8>,
     comp_scratch: &mut Vec<u8>,
     out: &mut Vec<u8>,
-) {
-    pack_doc_block_borrowed(slice, raw_buf);
-    compress_raw_block_into(packer, raw_buf, comp_scratch, out);
+) -> io::Result<()> {
+    // Lengths are stored in four bytes. What else a block has is far less than 1 MiB.
+    if slice.iter().any(|doc| text_bytes(doc) > u32::MAX as usize - LARGE_BLOCK) {
+        return Err(too_much_text());
+    }
+    if slice.len() == 1 || !is_large_block(slice) {
+        pack_doc_block_borrowed(slice, raw_buf);
+        compress_raw_block_into(packer, raw_buf, comp_scratch, out);
+        return Ok(());
+    }
+    out.extend(ONE_BY_ONE_MAGIC);
+    out.push(slice.len() as u8);
+    let lens = out.len();
+    out.resize(lens + 4 * slice.len(), 0);
+    for (i, doc) in slice.iter().enumerate() {
+        let start = out.len();
+        pack_doc_block_borrowed(std::slice::from_ref(doc), raw_buf);
+        compress_raw_block_into(packer, raw_buf, comp_scratch, out);
+        let len = u32::try_from(out.len() - start).map_err(|_| too_much_text())?;
+        out[lens + 4 * i..][..4].copy_from_slice(&len.to_le_bytes());
+    }
+    Ok(())
+}
+
+/// The packed lengths of the documents in a block, if they are packed one by one, and the documents.
+fn one_by_one(block: &[u8]) -> Option<(&[[u8; 4]], &[u8])> {
+    let (&count, rest) = block.strip_prefix(&ONE_BY_ONE_MAGIC)?.split_first()?;
+    let (lens, docs) = rest.split_at_checked(4 * usize::from(count))?;
+    Some((lens.as_chunks().0, docs))
 }
 
 /// One column of a block, empty in the slots that are not in `live`.
@@ -3257,31 +3310,48 @@ impl MmapSegment {
         let block_idx = doc_idx / bs;
         let slot = doc_idx % bs;
         let ext_id = self.external_id(internal_doc);
-        self.with_docstore_block_raw(block_idx, |raw| decode_single_doc_from_raw(raw, slot, ext_id))
+        self.with_docstore_block_raw(block_idx, slot, |raw, at| {
+            decode_single_doc_from_raw(raw, at, ext_id)
+        })
     }
 
     /// The caller's string ID of a document, without reading the rest of it.
     pub fn key_by_internal_id(&self, internal_doc: u32) -> Option<String> {
         let bs = self.docstore_block_size();
         let doc_idx = internal_doc as usize;
-        self.with_docstore_block_raw(doc_idx / bs, |raw| key_from_raw(raw, doc_idx % bs))
+        self.with_docstore_block_raw(doc_idx / bs, doc_idx % bs, key_from_raw)
     }
 
+    fn packed_block(&self, block_idx: usize) -> Option<&[u8]> {
+        let (off, len) = self.docstore_idx.get(block_idx)?;
+        self.docstore_mmap.get(usize::try_from(off).ok()?..)?.get(..len as usize)
+    }
+
+    /// Calls `f` with the unpacked block that has the document in `slot`, and with its place there.
     fn with_docstore_block_raw<R>(
         &self,
         block_idx: usize,
-        f: impl FnOnce(&[u8]) -> Option<R>,
+        slot: usize,
+        f: impl FnOnce(&[u8], usize) -> Option<R>,
     ) -> Option<R> {
-        let (off, len) = self.docstore_idx.get(block_idx)?;
-        let comp = &self.docstore_mmap[off as usize..off as usize + len as usize];
+        let mut comp = self.packed_block(block_idx)?;
+        let (mut alone, mut at) = (None, slot);
+        if let Some((lens, docs)) = one_by_one(comp) {
+            let mut lens = lens.iter().map(|&len| u32::from_le_bytes(len) as usize);
+            let start = lens.by_ref().take(slot).sum();
+            comp = docs.get(start..)?.get(..lens.next()?)?;
+            (alone, at) = (Some(slot), 0);
+        }
         let seg_id = self.seg_id;
         DOC_DECODE_CACHE.with(|cell| {
             let mut cache = cell.borrow_mut();
-            let is_there = (cache.seg_id == seg_id && cache.block_idx == block_idx)
-                || zstd_decompress_into(comp, self.docstore_ddict(), &mut cache.raw);
-            cache.seg_id = seg_id;
+            let is_open =
+                (cache.seg_id, cache.block_idx, cache.alone) == (seg_id, block_idx, alone);
+            let is_there =
+                is_open || zstd_decompress_into(comp, self.docstore_ddict(), &mut cache.raw);
+            (cache.seg_id, cache.alone) = (seg_id, alone);
             cache.block_idx = if is_there { block_idx } else { usize::MAX };
-            let found = if is_there { f(&cache.raw) } else { None };
+            let found = if is_there { f(&cache.raw, at) } else { None };
             if cache.raw.capacity() > KEPT_ROOM {
                 (cache.raw, cache.block_idx) = (Buffer::default(), usize::MAX);
             }
@@ -3296,7 +3366,11 @@ impl MmapSegment {
         live: impl Fn(usize) -> bool,
     ) -> Option<Vec<DocInput>> {
         let base_doc = (block_idx * self.docstore_block_size()) as u32;
-        self.with_docstore_block_raw(block_idx, |raw| {
+        if let Some((lens, _)) = one_by_one(self.packed_block(block_idx)?) {
+            let live = (0..lens.len()).filter(|&slot| live(slot));
+            return live.map(|slot| self.get_doc_by_internal_id(base_doc + slot as u32)).collect();
+        }
+        self.with_docstore_block_raw(block_idx, 0, |raw, _| {
             decode_docs_from_raw(raw, base_doc, self, live)
         })
     }
@@ -3308,8 +3382,8 @@ impl MmapSegment {
         f: impl FnOnce(&str, &str, &str) -> R,
     ) -> Option<R> {
         let block_size = self.docstore_block_size();
-        let at = internal_doc as usize % block_size;
-        self.with_docstore_block_raw(internal_doc as usize / block_size, |raw| {
+        let doc = internal_doc as usize;
+        self.with_docstore_block_raw(doc / block_size, doc % block_size, |raw, at| {
             let (title, code) = borrow_title_and_code_from_raw(raw, at)?;
             Some(f(title, code, borrow_body_from_raw(raw, at)?))
         })
@@ -3319,8 +3393,8 @@ impl MmapSegment {
 #[cfg(test)]
 mod tests {
     use super::{
-        build_segment_from_docs, compact_segments_into_waves, merge_lists, read_merge_keys,
-        MergeKey, MmapSegment, SegmentTombstones, DOC_DECODE_CACHE, KEPT_ROOM,
+        build_segment_from_docs, compact_segments_into_waves, merge_lists, one_by_one,
+        read_merge_keys, MergeKey, MmapSegment, SegmentTombstones, DOC_DECODE_CACHE, KEPT_ROOM,
     };
     use crate::{DocInput, IndexSchema};
     use roaring::RoaringBitmap;
@@ -3749,10 +3823,38 @@ mod tests {
     }
 
     #[test]
+    fn a_small_document_is_read_without_its_large_neighbours() {
+        let dir = std::env::temp_dir().join(format!("talon_neighbours_{}", std::process::id()));
+        // One large document in the first block. The second is as small as most, and the third ends early.
+        let body = |id: u64| format!("text {id} ").repeat(if id == 3 { 500_000 } else { 9 });
+        let docs: Vec<_> =
+            (1..=19).map(|id| DocInput { id, body: body(id), ..Default::default() }).collect();
+        build_segment_from_docs(&docs, &dir, &IndexSchema::default(), 1).unwrap();
+        let segment = MmapSegment::open(&dir).unwrap();
+        let blocks: Vec<_> = (0..3).map(|b| segment.packed_block(b).unwrap()).collect();
+        assert_eq!(
+            blocks.iter().map(|b| one_by_one(b).is_some()).collect::<Vec<_>>(),
+            [true, false, false]
+        );
+        for id in [1, 3, 2, 8, 9, 3, 19, 17] {
+            assert_eq!(segment.get_doc_by_internal_id(id - 1).unwrap(), docs[id as usize - 1]);
+            let unpacked = DOC_DECODE_CACHE.with_borrow(|cache| cache.raw.len());
+            assert!(id == 3 || unpacked < 2_000, "{id}: {unpacked}");
+        }
+        for block in 0..3 {
+            let of_block = &docs[block * 8..docs.len().min(block * 8 + 8)];
+            assert_eq!(segment.decode_stored_block(block, |_| true).unwrap(), of_block);
+            let last = segment.decode_stored_block(block, |slot| slot == 2).unwrap();
+            assert_eq!(last, of_block[2..3]);
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn no_thread_keeps_the_room_of_a_rare_large_block() {
         let dir = std::env::temp_dir().join(format!("talon_large_block_{}", std::process::id()));
-        // The first of the two blocks unpacks to 5.6 MB.
-        let body = |id: u64| format!("text {id} ").repeat(if id <= 8 { 100_000 } else { 1 });
+        // The first two unpack to 5.6 MB each.
+        let body = |id: u64| format!("text {id} ").repeat(if id <= 2 { 800_000 } else { 1 });
         let docs: Vec<_> =
             (1..=16).map(|id| DocInput { id, body: body(id), ..Default::default() }).collect();
         build_segment_from_docs(&docs, &dir, &IndexSchema::default(), 1).unwrap();
