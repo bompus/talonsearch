@@ -1249,3 +1249,21 @@ fn an_explanation_names_a_word_only_where_its_part_looked() {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+#[test]
+fn an_explanation_adds_up_in_every_order() {
+    let docs = [DocInput { id: 1, body: "paid leave overtime".into(), ..DocInput::default() }];
+    for flush in [false, true] {
+        let (dir, engine) = engine_with("combined_order", &docs, flush);
+        for sort_by in [SortBy::Relevance, SortBy::IdAsc, SortBy::YearDesc] {
+            let query = parse_query("\"paid leave\" AND over*", 10);
+            let found = engine.search(&SearchRequest { explain: true, sort_by, ..query }).unwrap();
+            let explained = found.hits[0].explanation.as_ref().unwrap();
+            let sum = explained.parts.iter().map(|p| whole_score(p.score)).sum();
+            assert_eq!(explained.total_score, from_whole_score(sum), "{sort_by:?}");
+            assert!(explained.parts.iter().all(|p| p.score > 0.0));
+        }
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

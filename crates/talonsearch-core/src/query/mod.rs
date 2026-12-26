@@ -43,7 +43,7 @@ use self::scorers::{
 };
 use crate::analyzer::{lowercase, Analyzer};
 use crate::checked::whole;
-use crate::codec::{bm25f_score_from_qtf, idf, pack_bm25f_tf};
+use crate::codec::{bm25f_score_from_qtf, from_whole_score, idf, pack_bm25f_tf, whole_score};
 use crate::combined::{change_words, simplified};
 use crate::dict::TermMeta;
 use crate::doc::{
@@ -1490,9 +1490,18 @@ fn read_hits(
             let explanation = req.explain.then(|| {
                 let of_words = combined.as_ref().map(|c| c.fields_of(&of_parts[i]));
                 let everywhere = [0, 1, 2].map(|f| req.query.field_mask().has(f));
+                // In another order than by score, a hit does not have its score.
+                let is_scored = effective_sort(req) == SortBy::Relevance
+                    || combined.is_none()
+                    || !plan::has_score(&req.query);
+                let total_score = if is_scored {
+                    h.score
+                } else {
+                    from_whole_score(of_parts[i].iter().map(|p| whole_score(p.score)).sum())
+                };
                 build_hit_explanation(
                     &doc,
-                    h.score,
+                    total_score,
                     explained,
                     &explained_at,
                     |stem| match &of_words {
