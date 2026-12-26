@@ -703,7 +703,8 @@ function assertIdField(doc: { id?: unknown }): void {
  * sent only if the one before it succeeded.
  */
 async function sendBatches(docs: object, send: (batch: string) => Promise<unknown>): Promise<void> {
-  const batches = jsonBatches(docs);
+  const reading = { stopped: false };
+  const batches = jsonBatches(docs, reading);
   try {
     let next = batches.next();
     for (;;) {
@@ -718,12 +719,13 @@ async function sendBatches(docs: object, send: (batch: string) => Promise<unknow
       await sent;
     }
   } finally {
-    // Lets a generator clean up when a request failed.
-    void batches.return(undefined).catch(() => {});
+    // When a request failed, the source is read no further and is closed before the caller hears of it.
+    reading.stopped = true;
+    await batches.return(undefined).catch(() => {});
   }
 }
 
-async function* jsonBatches(docs: object): AsyncGenerator<string> {
+async function* jsonBatches(docs: object, reading: { stopped: boolean }): AsyncGenerator<string> {
   if (Array.isArray(docs)) {
     yield* arrayBatches(docs as object[], assertIdField);
     return;
@@ -732,6 +734,9 @@ async function* jsonBatches(docs: object): AsyncGenerator<string> {
   const isIterable = Symbol.iterator in docs || Symbol.asyncIterator in docs;
   const source = (isIterable ? docs : [docs]) as Iterable<object> | AsyncIterable<object>;
   for await (const doc of source) {
+    if (reading.stopped) {
+      return;
+    }
     assertIdField(doc);
     const full = batches.add(doc);
     if (full !== undefined) {

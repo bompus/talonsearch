@@ -135,8 +135,37 @@ test("the next batch is made while a request runs, and sent only when that one s
     "made 60000",
     "answered 40000",
   ]);
-  await Bun.sleep(0);
   expect(closed).toBe(true);
+});
+
+test("a failed request stops a source that is still being read, and closes it first", async () => {
+  let made = 0;
+  let closed = false;
+  async function* rows() {
+    try {
+      for (;;) {
+        made++;
+        if (made > 20_000) {
+          await Bun.sleep(1);
+        }
+        yield { id: made };
+      }
+    } finally {
+      await Bun.sleep(10);
+      closed = true;
+    }
+  }
+  const client = new TalonHttpClient({
+    fetch: (async () => {
+      await Bun.sleep(20);
+      return Response.json({ ok: false, error: "disk full" }, { status: 500 });
+    }) as unknown as typeof fetch,
+  });
+  await expect(client.upsert("docs", rows())).rejects.toThrow("disk full");
+  expect(closed).toBe(true);
+  // The second batch was begun, and given up long before it was full.
+  expect(made).toBeGreaterThan(20_000);
+  expect(made).toBeLessThan(21_000);
 });
 
 test("an error of the source is thrown once what came before it is written", async () => {
