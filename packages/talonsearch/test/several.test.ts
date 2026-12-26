@@ -129,6 +129,12 @@ test("refuses the whole search when one index cannot be searched", async () => {
   }
   expect((await send("GET", "/search")).status).toBe(405);
   expect((await send("POST", "/search?limit=3", { q, indexes: ["y2025"] })).status).toBe(400);
+  for (const route of ["/search", "/complete"]) {
+    const body = '{"indexes":["y2025"],"q":"over","filter":{"shop":1},"filter":{}}';
+    const res = await fetch(`${base}${route}`, { method: "POST", body });
+    expect(res.status).toBe(400);
+    expect(await res.text()).toContain("duplicate field `filter`");
+  }
   // A path names one index, and a search there cannot add another.
   expect((await send("POST", "/indexes/y2025,secret/search", { q })).status).toBe(404);
   const inside = await send("POST", "/indexes/y2025/search", { q, indexes: ["secret"] });

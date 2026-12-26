@@ -9,7 +9,8 @@ use crate::{
 };
 use serde::de::{Error, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer};
-use serde_json::{Map, Value};
+use serde_json::value::RawValue;
+use std::collections::BTreeMap;
 use std::fmt;
 use std::time::Instant;
 use talonsearch_core::{SeveralIndexes, MAX_INDEXES};
@@ -48,26 +49,30 @@ impl<'de> Deserialize<'de> for Names {
     }
 }
 
-/// A body: the names in `indexes`, and the rest, which is that of a search in one index.
-struct NamesAndRest(Option<Names>, Map<String, Value>);
+/// A body: the names in `indexes`, and the rest, which is that of a search in one index. Its fields stay
+/// text here, because that search reads them.
+struct NamesAndRest<'a>(Option<Names>, BTreeMap<String, &'a RawValue>);
 
-impl<'de> Deserialize<'de> for NamesAndRest {
+impl<'de> Deserialize<'de> for NamesAndRest<'de> {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         struct Object;
         impl<'de> Visitor<'de> for Object {
-            type Value = NamesAndRest;
+            type Value = NamesAndRest<'de>;
 
             fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
                 f.write_str(EXAMPLE)
             }
 
-            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<NamesAndRest, A::Error> {
-                let (mut names, mut rest) = (None, Map::new());
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let (mut names, mut rest) = (None, BTreeMap::new());
                 while let Some(key) = map.next_key::<String>()? {
-                    if key != "indexes" {
-                        rest.insert(key, map.next_value()?);
-                    } else if names.replace(map.next_value()?).is_some() {
-                        return Err(A::Error::duplicate_field("indexes"));
+                    let repeated = if key == "indexes" {
+                        names.replace(map.next_value()?).is_some()
+                    } else {
+                        rest.insert(key.clone(), map.next_value()?).is_some()
+                    };
+                    if repeated {
+                        return Err(A::Error::custom(format!("duplicate field `{key}`")));
                     }
                 }
                 Ok(NamesAndRest(names, rest))
@@ -170,7 +175,19 @@ mod tests {
         let endless = ["\"none\"", &",\"none\"".repeat(64), ", then !!"].concat();
         let why = names_and_rest(body(&endless).as_bytes()).unwrap_err();
         assert!(why.contains("a search takes 1 to 64 indexes; this one names more"), "{why}");
-        let twice = names_and_rest(br#"{"indexes":["a"],"indexes":["b"],"q":"mug"}"#).unwrap_err();
-        assert!(twice.contains("duplicate field `indexes`"), "{twice}");
+    }
+
+    #[test]
+    fn refuses_a_field_that_is_repeated() {
+        for (field, first, second) in [
+            ("indexes", r#"["b"]"#, r#"["b"]"#),
+            ("q", r#""mug""#, r#""cup""#),
+            ("filter", r#"{"tenant_id":1}"#, "{}"),
+            ("unset_filters", r#"["tenant_id"]"#, "[]"),
+        ] {
+            let body = format!(r#"{{"indexes":["a"],"{field}":{first},"{field}":{second}}}"#);
+            let why = names_and_rest(body.as_bytes()).unwrap_err();
+            assert!(why.contains(&format!("duplicate field `{field}`")), "{why}");
+        }
     }
 }

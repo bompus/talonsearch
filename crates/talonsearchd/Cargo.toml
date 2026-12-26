@@ -17,7 +17,7 @@ parking_lot.workspace = true
 rayon.workspace = true
 rustc-hash.workspace = true
 serde.workspace = true
-serde_json.workspace = true
+serde_json = { workspace = true, features = ["raw_value"] }
 talonsearch-core = { path = "../talonsearch-core" }
 
 [target.'cfg(unix)'.dependencies]
