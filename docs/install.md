@@ -125,12 +125,12 @@ The indexes are in the volume `talonsearch`.
 
 1. Remove the package with the tool that added it.
 2. Delete `~/.local/lib/libtalonsearch_ffi.so`.
-3. Look for your own data in `~/talonsearch`. This prints the folder of each index and each [backup store](backups.md), and each `talonsearch.json`:
+3. Look for your own files in `~/talonsearch`, such as indexes, backups and a `talonsearch.json`. This prints everything that is not from this repository:
 
    ```bash
-   find ~/talonsearch -name node_modules -prune -o \( -name schema.json -o -name talonsearch-backups \) -exec dirname {} \; -o -name talonsearch.json -print
+   git -C ~/talonsearch status --short --ignored
    ```
 
-   Stop the programs that use them, and move each one somewhere else, a folder as a whole.
+   The folders `target`, `node_modules`, `dist` and `__pycache__` come from building and running it. Stop the programs that use the others, and move those somewhere else, each folder as a whole.
 
 4. Delete `~/talonsearch`. Indexes in other folders stay, and so does the Docker volume.

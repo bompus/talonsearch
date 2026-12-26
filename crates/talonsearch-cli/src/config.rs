@@ -247,6 +247,15 @@ impl Config {
     }
 
     fn two(&self, idx: &IndexConfig) -> io::Error {
+        if !self.dir_of(idx).join("manifest.json").exists() {
+            // Opening these files would make a new index of them.
+            return fail(format!(
+                "the files in {} are not a whole index, as there is no manifest.json, while a rebuild or restore of `{}` that was stopped left the index from before in {}. If a program is still copying an index there, wait for its end and run this again. If not, move those files to another place and run this again, which puts back the index from before",
+                self.dir_of(idx).display(),
+                idx.name,
+                self.previous_of(idx).display()
+            ));
+        }
         fail(format!(
             "another program created `{}` while a rebuild or restore was replacing it, so there are two. The one from before is in {}, and the one that was created in {}. Delete the one that you do not want, or move it to another place, and run this again",
             idx.name,
@@ -548,12 +557,13 @@ mod tests {
                     }
                     for e in [cfg.open(idx).map(|_| ()), cfg.built(idx).map(|_| ())] {
                         let e = e.expect_err(&case).to_string();
-                        assert!(e.contains("so there are two"), "{case}: {e}");
+                        assert!(e.contains("are not a whole index"), "{case}: {e}");
                     }
                     assert!(dir.join("l0.wal").exists() && prev.exists(), "{case}");
                 }
                 fs::rename(&aside, &next).unwrap();
-                fs::remove_dir_all(&dir).unwrap();
+                // What the message says to do.
+                fs::rename(&dir, root.join("begun")).unwrap();
                 drop(
                     TalonEngine::create_empty(&root.join("theirs"), IndexSchema::default())
                         .unwrap(),
