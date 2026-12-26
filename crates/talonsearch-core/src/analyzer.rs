@@ -121,11 +121,6 @@ impl Analyzer {
     }
 
     #[inline]
-    pub(crate) const fn mode(self) -> StemmerMode {
-        self.mode
-    }
-
-    #[inline]
     pub fn with_stem_lower<R>(&self, lower: &str, f: impl FnOnce(&str) -> R) -> R {
         if lower.len() < 3 || self.mode == StemmerMode::None {
             return f(lower);
@@ -590,6 +585,8 @@ mod tests {
         for (plural, singular) in IRREGULAR_PLURALS {
             let stem = english.stem_owned(singular);
             assert_eq!(english.stem_owned(plural), stem);
+            // The marks of a snippet rely on this.
+            assert_eq!(plural.as_bytes()[0], stem.as_bytes()[0]);
             english.with_stem_lower(plural, |s| assert_eq!(s, stem));
             assert_eq!(Analyzer::new(StemmerMode::None).stem_owned(plural), plural);
         }

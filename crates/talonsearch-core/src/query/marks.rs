@@ -18,7 +18,20 @@ pub(super) struct Marks<'a> {
     /// Only fields that were searched have marks.
     fields: FieldMask,
     analyzer: Analyzer,
+    /// The first letters of the stems or of a prefix, a bit for each from a to z and 0 to 9. A word that
+    /// starts with another one needs no closer look.
+    first_letters: u64,
     opts: SnippetOpts<'a>,
+}
+
+/// The bit of `letter` in `first_letters`, or all of them for one that is not ASCII.
+fn letter_bit(letter: u8) -> u64 {
+    match letter {
+        b'0'..=b'9' => 1 << (letter - b'0'),
+        b'a'..=b'z' => 1 << (letter - b'a' + 10),
+        b'A'..=b'Z' => 1 << (letter - b'A' + 10),
+        _ => u64::MAX,
+    }
 }
 
 impl<'a> Marks<'a> {
@@ -30,9 +43,17 @@ impl<'a> Marks<'a> {
         opts: SnippetOpts<'a>,
     ) -> Self {
         let slop = if let QueryKind::Phrase { slop, .. } = query { *slop } else { 0 };
+        // Only the English stemmer and none are known to keep the first letter of a word.
+        let kept = matches!(stemmer, StemmerMode::English | StemmerMode::None);
+        let first_letters = if kept || mode == HighlightMode::Prefix {
+            words.iter().fold(0, |all, word| all | letter_bit(word.bytes().next().unwrap_or(0)))
+        } else {
+            u64::MAX
+        };
         Self {
             words,
             mode,
+            first_letters,
             slop: slop.min(MAX_SLOP),
             fields: query.field_mask(),
             analyzer: Analyzer::new(stemmer),
@@ -98,6 +119,9 @@ impl<'a> Marks<'a> {
     fn stems(&self, text: &str, kind: impl Fn(&str) -> Option<usize>) -> Vec<Found> {
         let mut found = Vec::new();
         for_each_token_span(text, |_, start, end| {
+            if self.first_letters & letter_bit(text.as_bytes()[start]) == 0 {
+                return true;
+            }
             let known =
                 with_lower(&text[start..end], |lower| self.analyzer.with_stem_lower(lower, &kind));
             found.extend(known.map(|kind| (start, end, kind)));
@@ -110,7 +134,11 @@ impl<'a> Marks<'a> {
     /// the next sign, only the letters of the pattern, and so in a word longer than a snippet.
     fn letters(&self, text: &str, fits: impl Fn(&str, &str) -> bool) -> Vec<Found> {
         let mut found = Vec::new();
+        let only_start = self.mode == HighlightMode::Prefix;
         for_each_token_span(text, |_, start, end| {
+            if only_start && self.first_letters & letter_bit(text.as_bytes()[start]) == 0 {
+                return true;
+            }
             let word = &text[start..end];
             with_lower(word, |lower| {
                 let Some(kind) = self.words.iter().position(|letters| fits(lower, letters)) else {
@@ -126,7 +154,6 @@ impl<'a> Marks<'a> {
                     if !fits(lower, letters) {
                         continue;
                     }
-                    let only_start = matches!(self.mode, HighlightMode::Prefix);
                     let places = lower.match_indices(letters.as_str());
                     for (at, _) in places.take(if only_start { 1 } else { usize::MAX }) {
                         // A letter can have another length in lower case, and then its place is not known.
@@ -148,10 +175,8 @@ impl<'a> Marks<'a> {
 
     /// Every place with the words of the phrase one after another, from the word `from` on.
     fn exact_phrases(&self, text: &str, from: usize, reach: usize) -> Vec<Found> {
-        // A word whose first letter does not fit needs no stem. Only English and no stemmer keep it.
-        let by_letter = matches!(self.analyzer.mode(), StemmerMode::English | StemmerMode::None)
-            && text.is_ascii()
-            && self.words.iter().all(|word| !word.is_empty() && word.is_ascii());
+        // A word whose first letter does not fit needs no stem.
+        let by_letter = self.first_letters != u64::MAX;
         let mut phrase = PhraseFinder::new(self.words);
         let mut found: Vec<Found> = Vec::new();
         for_each_token_span(text, |at, start, end| {
@@ -163,11 +188,10 @@ impl<'a> Marks<'a> {
             }
             let word = &text[start..end];
             phrase.word_at(start);
-            if by_letter {
-                let letter = word.as_bytes()[0].to_ascii_lowercase();
-                if !phrase.keep_while_next(|want| want.as_bytes()[0] == letter) {
-                    return true;
-                }
+            let letter = word.as_bytes()[0].to_ascii_lowercase();
+            let fits = |want: &str| want.as_bytes()[0] == letter;
+            if by_letter && letter.is_ascii() && !phrase.keep_while_next(fits) {
+                return true;
             }
             let from = with_lower(word, |lower| {
                 self.analyzer.with_stem_lower(lower, |stem| phrase.push(stem))
@@ -214,6 +238,9 @@ impl<'a> Marks<'a> {
         for_each_token_span(text, |at, start, end| {
             if at < from {
                 return true;
+            }
+            if self.first_letters & letter_bit(text.as_bytes()[start]) == 0 {
+                return check(&words, at);
             }
             let known =
                 with_lower(&text[start..end], |lower| self.analyzer.with_stem_lower(lower, number));
