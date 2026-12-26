@@ -33,6 +33,10 @@ const GATHER: Duration = Duration::from_millis(1);
 const MIN_SECRET: usize = 16;
 /// Each index of each copy has one, and each has a thread.
 pub(crate) const MAX_CONNECTIONS: usize = if cfg!(test) { 50 } else { 1024 };
+/// The most that one copy follows. Each index takes a connection and a thread on both servers, also one
+/// that the leader does not have any more. The copy has one more to look for new indexes, and the
+/// leader can take a moment to see that one is gone.
+pub(crate) const MAX_INDEXES: usize = MAX_CONNECTIONS - 24;
 /// Comes before the bytes of a log.
 pub(crate) const LOG_HEAD: usize = 32;
 

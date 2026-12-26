@@ -4,7 +4,7 @@
 //! read the copy's directory as a live reader reads that of a writer, so they never wait for the leader.
 //! Whatever fails is tried again, and until it works searches find the last whole state.
 
-use crate::cluster::{ClusterOptions, Names, LOG_HEAD, PART};
+use crate::cluster::{ClusterOptions, Names, LOG_HEAD, MAX_INDEXES, PART};
 use crate::fetch::{again, is_again, shown, Client};
 use crate::{is_valid_index_name, IndexRegistry, Served};
 use parking_lot::Mutex;
@@ -26,8 +26,6 @@ const LONGEST_PAUSE: Duration = Duration::from_secs(5);
 const LOOK_FOR_INDEXES: Duration = Duration::from_secs(2);
 const MAX_NAMES_BYTES: usize = 1 << 20;
 const MAX_STATE_BYTES: usize = 16 << 20;
-/// Each index takes a thread and a connection, also one that the leader does not have any more.
-const MAX_INDEXES: usize = 1024;
 /// Whether the names of files usually differ in more than upper and lower case here.
 const FOLDS_CASE: bool = cfg!(any(windows, target_os = "macos"));
 

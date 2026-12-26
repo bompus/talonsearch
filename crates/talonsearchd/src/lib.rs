@@ -1369,12 +1369,16 @@ impl ServerRuntime {
         stream.set_read_timeout(Some(IDLE_READ_TIMEOUT));
         let reg = Arc::clone(&self.reg);
         thread::spawn(move || {
-            let _guard = guard;
+            let mut guard = Some(guard);
             let mut reader = BufReader::with_capacity(CONN_BUF_CAP, stream);
             let mut scratch = WorkerScratch { own_thread: true, ..WorkerScratch::new() };
             loop {
                 let outcome = serve_one_http_request(&mut reader, &reg, &mut scratch, false);
                 scratch.trim();
+                if scratch.place.is_some() {
+                    // Connections of copies have a limit of their own, and take no room of others.
+                    guard = None;
+                }
                 let goes_on = match (outcome, scratch.ids.take()) {
                     (ServeOutcome::SendIds, Some(ids)) => {
                         ids.send(reader.get_mut(), reg.cors_origin.as_deref()).unwrap_or(false)
@@ -1385,6 +1389,7 @@ impl ServerRuntime {
                     break;
                 }
             }
+            drop(guard);
         });
     }
 }
