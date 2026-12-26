@@ -30,6 +30,53 @@ export function takeBatches(): {
   };
 }
 
+/** About how long the text of a document is. Quotes and control characters inside its texts add to it. */
+function charsOf(doc: object): number {
+  let chars = 0;
+  // Faster than `Object.entries`, which makes a list for each document.
+  for (const key in doc) {
+    const v = (doc as AnyDoc)[key];
+    if (typeof v === "string") {
+      chars += v.length;
+    } else if (typeof v === "object" && v !== null) {
+      chars += String(JSON.stringify(v)).length;
+    }
+    chars += 16;
+  }
+  return chars;
+}
+
+/**
+ * The same for an array, which can be made into text many documents at a time. That takes less time
+ * than one by one, and the server waits less. Not for other iterables: they may hand out one object
+ * again and again.
+ */
+export function* arrayBatches(
+  docs: readonly object[],
+  check: (doc: object) => void,
+): Generator<string> {
+  let most = MAX_BATCH_DOCS;
+  for (let at = 0; at < docs.length;) {
+    let end = at;
+    for (let chars = 0; end < docs.length && end - at < most; end++) {
+      const doc = docs[end]!;
+      check(doc);
+      chars += charsOf(doc);
+      if (chars > MAX_BATCH_CHARS && end > at) {
+        break;
+      }
+    }
+    const json = JSON.stringify(docs.slice(at, end));
+    if (json.length > MAX_BATCH_CHARS && end - at > 1) {
+      most = (end - at) >> 1;
+      continue;
+    }
+    yield json;
+    at = end;
+    most = MAX_BATCH_DOCS;
+  }
+}
+
 /**
  * `true` when a filter value, or anything inside it, has no value once it is JSON: that drops
  * undefined, functions and symbols, and writes null for NaN and the infinities.

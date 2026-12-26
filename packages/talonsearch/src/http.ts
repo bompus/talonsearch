@@ -1,4 +1,4 @@
-import { assertDocId, searchBody, syncFilter, takeBatches } from "./batch.ts";
+import { arrayBatches, assertDocId, searchBody, syncFilter, takeBatches } from "./batch.ts";
 import {
   checkClientOptions,
   checkCompleteOptions,
@@ -701,6 +701,10 @@ function assertIdField(doc: { id?: unknown }): void {
 }
 
 async function* jsonBatches(docs: object): AsyncGenerator<string> {
+  if (Array.isArray(docs)) {
+    yield* arrayBatches(docs as object[], assertIdField);
+    return;
+  }
   const batches = takeBatches();
   const isIterable = Symbol.iterator in docs || Symbol.asyncIterator in docs;
   const source = (isIterable ? docs : [docs]) as Iterable<object> | AsyncIterable<object>;
