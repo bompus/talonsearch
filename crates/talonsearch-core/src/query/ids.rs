@@ -46,7 +46,11 @@ pub struct MatchingIds {
 
 enum Ids {
     Numbers(Vec<Source>),
-    Texts { segments: Vec<(Arc<MmapSegment>, RoaringBitmap)>, memory: Vec<String> },
+    Texts {
+        segments: Vec<(Arc<MmapSegment>, RoaringBitmap)>,
+        /// The documents in memory, and the slots of those that match.
+        memory: Option<(Arc<L0Memtable>, Vec<u32>)>,
+    },
 }
 
 /// What comes before the IDs in an answer.
@@ -91,10 +95,15 @@ impl MatchingIds {
             segments.iter().zip(dead).enumerate().map(search).collect()
         };
         let total = found.iter().map(|(_, docs)| docs.len()).sum::<u64>() + memory.len() as u64;
+        let left = limit.map_or(total, |l| l.min(total));
         let ids = match memory {
-            InMemory::Texts(memory) => {
+            // Counting alone keeps nothing.
+            InMemory::Texts(_) if left == 0 => Ids::Texts { segments: Vec::new(), memory: None },
+            InMemory::Numbers(_) if left == 0 => Ids::Numbers(Vec::new()),
+            InMemory::Texts(slots) => {
                 // The last comes first, as they are taken from the end.
                 let segments = found.into_iter().rev().filter(|(_, docs)| !docs.is_empty());
+                let memory = (!slots.is_empty()).then(|| (Arc::clone(l0), slots));
                 Ids::Texts { segments: segments.collect(), memory }
             }
             InMemory::Numbers(ids) => {
@@ -104,7 +113,6 @@ impl MatchingIds {
                 Ids::Numbers(sources)
             }
         };
-        let left = limit.map_or(total, |l| l.min(total));
         Self { total, left, corrected, started: false, ids }
     }
 
@@ -142,7 +150,14 @@ impl MatchingIds {
         let Ids::Texts { segments, memory } = &mut self.ids else { return };
         let start = out.len();
         while self.left > 0 && out.len() == start {
-            if let Some((seg, docs)) = segments.last_mut() {
+            if let Some((l0, slots)) = memory {
+                // Before the others, as they need more memory for as long as they are not read.
+                let next = slots.split_off(slots.len().saturating_sub(16 * TEXTS));
+                out.extend(next.into_iter().filter_map(|slot| l0.key_at(slot)));
+                if slots.is_empty() {
+                    *memory = None;
+                }
+            } else if let Some((seg, docs)) = segments.last_mut() {
                 // In the order they are stored in, so each block of documents is unpacked once.
                 let threads = rayon::current_num_threads().min(self.left as usize / TEXTS + 1);
                 let next: Vec<u32> = docs.iter().take(TEXTS * threads).collect();
@@ -160,10 +175,8 @@ impl MatchingIds {
                     let read: Vec<_> = next.par_chunks(TEXTS).map(read).collect();
                     out.extend(read.into_iter().flatten());
                 }
-            } else if memory.is_empty() {
-                self.left = 0;
             } else {
-                out.extend(memory.split_off(memory.len().saturating_sub(BLOCK)));
+                self.left = 0;
             }
             let most = usize::try_from(self.left).unwrap_or(usize::MAX);
             out.truncate(start.saturating_add(most));
@@ -319,17 +332,17 @@ impl Wanted {
     }
 }
 
-/// The IDs of the matching documents in memory.
+/// The matching documents in memory: their IDs, or where those are when they are texts.
 enum InMemory {
     Numbers(Vec<u64>),
-    Texts(Vec<String>),
+    Texts(Vec<u32>),
 }
 
 impl InMemory {
     const fn len(&self) -> usize {
         match self {
             Self::Numbers(ids) => ids.len(),
-            Self::Texts(ids) => ids.len(),
+            Self::Texts(slots) => slots.len(),
         }
     }
 }
@@ -392,7 +405,7 @@ fn in_memory(
         Wanted::Found(found) => with_words(&found.in_memory, &found.memory_stems),
     };
     if texts {
-        InMemory::Texts(hits.iter().filter_map(|h| l0.key_at(h.slot)).collect())
+        InMemory::Texts(hits.iter().map(|h| h.slot).collect())
     } else {
         InMemory::Numbers(hits.iter().map(|h| h.id).collect())
     }
@@ -992,6 +1005,28 @@ mod tests {
             check.unwrap();
         });
         drop(eng);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Those of the documents in memory, that is. Many answers can be under way for long.
+    #[test]
+    fn text_ids_are_not_copied_before_they_are_read() {
+        let schema = IndexSchema { id_type: IdType::String, ..IndexSchema::default() };
+        let (dir, eng) = engine("not_copied", schema);
+        let shares = || Arc::strong_count(&eng.snap.load().l0);
+        let (before, req) = (shares(), crate::parser::parse_query("*", 20));
+        let mut found = eng.search_ids(&req, None);
+        assert_eq!(shares(), before + 1, "it reads them from the index");
+        let counted = eng.search_ids(&req, Some(0));
+        assert_eq!((counted.total(), shares()), (found.total(), before + 1), "counting needs none");
+        // They come first, so that the memory is not kept for the others.
+        let (memory, mut ids) = (eng.l0_len(), Vec::new());
+        while ids.len() < memory {
+            found.read_texts(&mut ids);
+        }
+        assert_eq!((ids.len(), shares()), (memory, before));
+        assert!(found.left() > 0);
+        drop((found, eng));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
