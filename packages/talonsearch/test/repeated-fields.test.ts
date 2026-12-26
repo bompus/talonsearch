@@ -90,6 +90,7 @@ function requests(name: keyof typeof INDEXES): [string, string, string, string][
     ...[...searches, ...options].map(named(`${at}/msearch`, '{"requests":[{"q":"mug"},{', "}]}")),
     ...searches.map(named(`${at}/msearch`, "[{", "}]")),
     ["POST", `${at}/msearch`, '{"requests":[{"q":"mug"}],"requests":[]}', "requests"],
+    ...[...searches, ...options.slice(0, 3)].map(named(`${at}/ids`, "{", "}")),
     ...searches.map(named(`${at}/complete`, "{", "}")),
     ...[...searches, ...options].map(named("/search", `{"indexes":["${name}"],`, "}")),
     ...searches.map(named("/complete", "{", `,"indexes":["${name}"]}`)),
