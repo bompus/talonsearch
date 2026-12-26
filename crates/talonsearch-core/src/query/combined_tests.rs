@@ -1118,3 +1118,40 @@ fn a_cut_phrase_finds_and_marks_other_forms() {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+/// More words than are read one by one, two of them in a single document beside the first one that
+/// the filter lets through.
+#[test]
+fn single_words_before_the_filter_are_passed() {
+    let edge = u64::from(super::combined::STRETCH);
+    let doc = |id: u64| {
+        let word = |n: u64| format!("w{}{}", char::from(b'a' + n as u8), "q");
+        DocInput {
+            id,
+            tenant_id: if id < edge { 1 } else { 2 },
+            body: match id {
+                _ if id + 1 == edge => "wbefore".into(),
+                _ if id == edge => "wfirst".into(),
+                _ if id > edge => word(id % 9),
+                _ => word(id % 9) + " other",
+            },
+            ..DocInput::default()
+        }
+    };
+    let (dir, engine) =
+        engine_with("combined_single", &(0..edge + 20).map(doc).collect::<Vec<_>>(), true);
+    let start =
+        QueryKind::Prefix { prefix: "w".into(), field_mask: FieldMask::All, highlight: false };
+    let req = SearchRequest {
+        filter: FilterSpec { tenant_id: Some(2), ..FilterSpec::default() },
+        sort_by: SortBy::IdAsc,
+        need_exact_total: true,
+        limit: 100,
+        ..combined([vec![start], vec![], vec![phrase(&["zz"], 0)], vec![]])
+    };
+    let found = engine.search(&req).unwrap();
+    let ids: Vec<u64> = found.hits.iter().map(|h| h.id).collect();
+    assert_eq!(ids, (edge..edge + 20).collect::<Vec<_>>());
+    drop(engine);
+    let _ = std::fs::remove_dir_all(&dir);
+}

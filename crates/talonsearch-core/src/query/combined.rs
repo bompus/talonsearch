@@ -316,8 +316,11 @@ impl Stretches<'_> {
                 continue;
             }
             if meta.meta.is_pulsed() {
-                if let Some(score) = weigh.word(&mut Once(meta), places) {
-                    give((*next - start) as usize, score);
+                // It is before `start` when nothing asked for the stretch that has it.
+                if let Some(slot) = next.checked_sub(start) {
+                    if let Some(score) = weigh.word(&mut Once(meta), places) {
+                        give(slot as usize, score);
+                    }
                 }
                 *next = u32::MAX;
                 continue;
