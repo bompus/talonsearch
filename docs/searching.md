@@ -26,7 +26,7 @@
 
 A word is the same with and without accents, in every language and every kind of search: `creme brulee`, `"crème brûlée"`, `cre*`, `*rul*` and `creme~1` all find `Crème brûlée`. There is nothing to set.
 
-- **What is shown stays as written:** documents, snippets, completions and corrected words have the accents of your documents.
+- **What is shown stays as written:** documents, snippets, completions and corrected words have the accents of your documents. Texts can hold `é` as one character or as an `e` and an accent; completions and corrected words always have it as one.
 - **Letters without a plain form:** `ø` is read as `o`, `đ` as `d`, `ł` as `l`, `ı` as `i`, `ß` as `ss`, `æ` as `ae`, `œ` as `oe` and `þ` as `th`.
 - **German:** with `"stemmer": "german"`, `mueller` also finds `Müller`. This works for whole words, not for `muell*` or `*uell*`.
 - **Other scripts:** the accents of Greek, the vowel signs of Hebrew and Arabic and the stress marks of Russian do not count either, and `ё` is `е`. Marks that make another letter do count, such as those of `й`, `が` and the scripts of India.

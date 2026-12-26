@@ -7,6 +7,7 @@ use super::filter::{build_excluded_bitmap, resolve_filter_cached};
 use super::{execute_search_multi_inner, search_parts, Part, PARALLEL_SEG_THRESHOLD};
 use crate::analyzer::{damerau_levenshtein_bounded, lowercase, with_lower, words, Analyzer};
 use crate::doc::{Correction, FieldMask, FilterSpec, QueryKind, SearchRequest};
+use crate::fold::shown;
 use crate::schema::IndexSchema;
 use crate::segment::{CachedFilter, MmapSegment, SegmentTombstones};
 use rayon::prelude::*;
@@ -232,7 +233,7 @@ fn as_documents_write_it(
                 for written in words(text) {
                     with_lower(written, |w| {
                         if w.as_bytes()[0] == letter && analyzer.with_stem_lower(w, |s| s == stem) {
-                            let known = forms.entry(written.to_lowercase());
+                            let known = forms.entry(shown(written));
                             known.or_insert_with(|| (edits_to(w), Reverse(0))).1 .0 += 1;
                         }
                     });

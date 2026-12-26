@@ -172,6 +172,35 @@ fn german_words_are_the_same_with_an_e_for_the_dots() {
 }
 
 #[test]
+fn both_ways_to_write_an_accent_are_one_word_in_what_is_shown() {
+    let [apart, other] = ["cre\u{300}me", "cre\u{302}me"];
+    // What is typed, the documents, and what is shown, which has the accent in one character.
+    for (name, titles, typed, want) in [
+        ("apart", vec!["creme", "creme", apart], "crè", "crème"),
+        ("whole", vec!["crême", "crême", "crème"], "cre\u{300}", "crème"),
+        ("both", vec!["crême", other, "crème"], "cre", "crême"),
+        // Two spellings of one word are more than one of another.
+        ("sum", vec!["creme", "creme", "crème", apart, "crème"], "cr", "crème"),
+        ("two", vec!["ma", "mậu", "ma\u{323}\u{302}u", "ma\u{302}\u{323}u"], "mậ", "mậu"),
+        ("greek", vec!["καλημερα", "καλημε\u{301}ρα"], "καλημέ", "καλημέρα"),
+        ("cyrillic", vec!["елка", "е\u{308}лка"], "ёл", "ёлка"),
+        ("korean", vec!["한국어", "\u{1112}\u{1161}\u{11ab}국어"], "한국", "한국어"),
+        // Unicode has no such letter in one character.
+        ("none", vec!["xylo", "x\u{304}ylo"], "x\u{304}y", "x\u{304}ylo"),
+    ] {
+        let schema = json!({ "stemmer": "none" });
+        everywhere(name, schema, &[titles.join(" ").as_str()], |engine| {
+            assert_eq!(complete(engine, typed), [want], "{name}");
+        });
+    }
+    let titles = ["fiancee fiancée fiance\u{301}e soup"];
+    everywhere("spelled", json!({}), &titles, |engine| {
+        let asked = SearchRequest { correct_typos: true, ..parse_query("fianceex soup", 10) };
+        assert_eq!(engine.search(&asked).corrected[0].taken_for, "fiancée");
+    });
+}
+
+#[test]
 fn german_vowels_can_be_written_with_an_e() {
     let titles = ["Müller", "Mueller", "Muller", "Größe", "Groesse", "Bauer", "Quelle", "Neue"];
     everywhere("german", json!({ "stemmer": "german" }), &titles, |engine| {

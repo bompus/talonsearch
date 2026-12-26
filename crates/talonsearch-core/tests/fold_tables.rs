@@ -9,6 +9,7 @@
 use std::fmt::Write as _;
 use unicode_general_category::{get_general_category, GeneralCategory as G};
 use unicode_normalization::char::{canonical_combining_class, compose, decompose_canonical};
+use unicode_normalization::UnicodeNormalization;
 
 /// Letters that Unicode does not take apart, with the letter that people type for them.
 const STROKES: [(char, char); 12] = [
@@ -36,6 +37,18 @@ fn parts(c: char) -> Vec<char> {
 fn letter(c: char) -> Option<char> {
     let parts = parts(c);
     (parts.len() > 1).then(|| parts[0])
+}
+
+/// Whether `c` is another letter without its marks. `plain` in src/fold.rs has the exceptions.
+fn keeps_mark(c: char) -> bool {
+    let first = parts(c)[0];
+    let is_exception = matches!(c, 'ѐ' | 'ё' | 'آ' | 'أ' | 'إ' | '\u{3d3}' | '\u{3d4}');
+    let is_korean = ('가'..='힣').contains(&c);
+    c >= '\u{250}'
+        && !is_exception
+        && !is_korean
+        && !first.is_ascii()
+        && !('α'..='ω').contains(&first)
 }
 
 fn is_small(c: char) -> bool {
@@ -113,15 +126,29 @@ fn tables() -> String {
     letters(&mut out, about, "GREEK", 0x390, 0x3d0, &greek);
     letters(&mut out, "The same from U+1F00 on.", "GREEK_MORE", 0x1f00, 0x2000, &greek);
 
+    let mut whole = Vec::new();
+    for c in chars(0xc0, 0x2000).filter(|&c| is_small(c) && canonical_combining_class(c) == 0) {
+        let parts = parts(c);
+        if parts.len() < 2 || keeps_mark(c) || !std::iter::once(c).nfc().eq([c]) {
+            continue;
+        }
+        let marks: Vec<String> = parts[1..].iter().map(|m| escaped(*m)).collect();
+        let marks = marks.concat().replace('\'', "");
+        whole.push(format!("{}{marks}={c} ", parts[0]));
+    }
+    out.push_str("\n/// Letters that lose their marks: the plain letter, its marks in the order of Unicode, `=`,\n");
+    out.push_str("/// and all in one character. A space is before and behind each.\n");
+    out.push_str("pub(super) const WHOLE: &str = \"\\\n    \\x20\\\n");
+    for line in whole.chunks(6) {
+        writeln!(out, "    {}\\", line.concat()).unwrap();
+    }
+    out.push_str("\";\n");
+
     let hebrew = 0xfb1d..0xfb4f;
-    // `plain` in src/fold.rs has them.
-    let has_plain = ['ѐ', 'ё', 'آ', 'أ', 'إ', '\u{3d3}', '\u{3d4}'];
     let (mut pairs, mut pointed) = (Vec::new(), Vec::new());
     for c in chars(0x250, 0xe_0000).filter(|c| c.is_alphanumeric() && is_small(*c)) {
         let parts = parts(c);
-        let is_korean = ('가'..='힣').contains(&c);
-        let plain = parts[0].is_ascii() || ('α'..='ω').contains(&parts[0]);
-        if parts.len() < 2 || is_korean || plain || has_plain.contains(&c) {
+        if parts.len() < 2 || !keeps_mark(c) {
             continue;
         }
         if hebrew.contains(&(c as u32)) {

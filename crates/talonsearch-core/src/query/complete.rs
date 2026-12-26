@@ -12,7 +12,7 @@ use crate::analyzer::{
 };
 use crate::dict::{TermMeta, TermStringCache};
 use crate::doc::{DocInput, FilterSpec};
-use crate::fold::{in_word, with_ending};
+use crate::fold::{in_word, is_mark, shown, with_ending};
 use crate::memtable::L0Memtable;
 use crate::schema::{IndexSchema, StemmerMode};
 use crate::segment::{CachedFilter, MmapSegment, SegmentTombstones};
@@ -270,7 +270,7 @@ fn read_forms(doc: &DocInput, typed: &str, analyzer: Analyzer, forms: &mut Forms
             with_lower(written, |word| {
                 if word.len() > typed.len() && word.starts_with(typed) {
                     let known = forms.entry(analyzer.stem_lower(word).into_owned()).or_default();
-                    *known.entry(written.to_lowercase()).or_default() += 1;
+                    *known.entry(shown(written)).or_default() += 1;
                 }
             });
         }
@@ -311,7 +311,9 @@ impl Accents<'_> {
         if self.typed == self.plain || word.starts_with(&self.typed) {
             return 0;
         }
-        1 + u8::from(word.starts_with(self.plain))
+        // Not every letter with an accent can be one character.
+        let is_plain = |rest: &str| !rest.starts_with(is_mark);
+        1 + u8::from(word.strip_prefix(self.plain).is_some_and(is_plain))
     }
 }
 
@@ -325,7 +327,7 @@ pub(crate) fn complete<'a>(
 ) -> Vec<String> {
     let before = q.trim_end_matches(in_word);
     let typed = lowercase(&q[before.len()..]);
-    let accents = Accents { plain: &typed, typed: q[before.len()..].to_lowercase() };
+    let accents = Accents { plain: &typed, typed: shown(&q[before.len()..]) };
     // A word can be missing in the field that `@title` asks for.
     if typed.chars().nth(1).is_none()
         || typed.len() > MAX_TYPED

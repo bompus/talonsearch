@@ -5,9 +5,10 @@
 //! the vowel points of Hebrew and Arabic. It stays where it makes another letter: `й`, `が`, and the
 //! scripts of India and South East Asia. The tables are made by `tests/fold_tables.rs`.
 
+use crate::analyzer::as_typed;
 use crate::schema::StemmerMode;
 use std::borrow::Cow;
-use tables::{GREEK, GREEK_MORE, HEBREW, LATIN, LATIN_MORE, MARKS, PAIRS};
+use tables::{GREEK, GREEK_MORE, HEBREW, LATIN, LATIN_MORE, MARKS, PAIRS, WHOLE};
 
 #[rustfmt::skip]
 mod tables;
@@ -134,6 +135,64 @@ pub(crate) fn push(out: &mut String, c: char) {
     }
 }
 
+/// `word` in lower case with its accents, to be shown. A letter with marks of their own becomes one
+/// character where there is one, so that both ways to write a word look the same to a program too.
+pub(crate) fn shown(word: &str) -> String {
+    let lower = as_typed(word);
+    // Korean and Kirat Rai have letters that are put together from others.
+    let is_part = |c| is_mark(c) || matches!(c, '\u{1161}'..='\u{11ff}' | '\u{16d67}');
+    if !lower.contains(is_part) {
+        return lower;
+    }
+    let mut out = String::with_capacity(lower.len());
+    let mut rest = lower.as_str();
+    while let Some(letter) = rest.chars().next() {
+        let marks = &rest[letter.len_utf8()..];
+        let end = marks.find(|c| !is_mark(c)).unwrap_or(marks.len());
+        rest = &marks[end..];
+        let letter =
+            out.chars().next_back().and_then(|last| joined(last, letter)).map_or(letter, |whole| {
+                out.pop();
+                whole
+            });
+        add_whole(&mut out, letter, &marks[..end]);
+    }
+    out
+}
+
+/// Adds `letter` with its `marks` to `out`.
+fn add_whole(out: &mut String, letter: char, marks: &str) {
+    // The letter can have some of its marks already.
+    let own = WHOLE.find(&format!("={letter} ")).filter(|_| !marks.is_empty()).map(|at| {
+        let start = WHOLE[..at].rfind(' ').map_or(0, |space| space + 1);
+        &WHOLE[start..at]
+    });
+    let mut parts: Vec<char> = own.map_or_else(|| vec![letter], |own| own.chars().collect());
+    parts.extend(marks.chars());
+    // Marks that touch a letter, stand below it, above it, or under a Greek one. Only the order of those
+    // in one place says something.
+    parts[1..].sort_by_key(|mark| match *mark as u32 {
+        0x327 | 0x328 => 0,
+        0x31b => 1,
+        0x316..=0x333 => 2,
+        0x345 => 4,
+        _ => 3,
+    });
+    let key = format!(" {}=", parts.iter().collect::<String>());
+    if let Some(at) = WHOLE.find(&key).filter(|_| parts.len() > 1) {
+        out.extend(WHOLE[at + key.len()..].chars().next());
+        return;
+    }
+    let mut last = letter;
+    for mark in marks.chars() {
+        last = joined(last, mark).unwrap_or_else(|| {
+            out.push(last);
+            mark
+        });
+    }
+    out.push(last);
+}
+
 /// `word` with `a`, `o` and `u` for `ae`, `oe` and `ue`, which is how `ä`, `ö` and `ü` are written without
 /// their dots. Not where the `u` is part of `au`, `eu` or `qu`, as in `bauen`, `neuer` and `quelle`. But
 /// `ueb` is `üb` there too: `geuebt` and `kameraueberwachung` are common, and `treuebonus` is not.
@@ -229,7 +288,7 @@ pub(crate) fn with_ending(word: &str, mode: StemmerMode) -> Cow<'_, str> {
 
 #[cfg(test)]
 mod tests {
-    use super::{in_word, is_dropped};
+    use super::{in_word, is_dropped, shown};
     use crate::analyzer::lowercase;
     use unicode_general_category::{get_general_category, GeneralCategory as G};
     use unicode_normalization::UnicodeNormalization;
@@ -252,6 +311,22 @@ mod tests {
         let letters = all().filter(|&c| c.is_alphanumeric() && !is_second(c));
         let wrong: String = letters.filter(differs).collect();
         assert_eq!(wrong, "");
+    }
+
+    #[test]
+    fn a_letter_is_shown_in_one_character_if_there_is_one() {
+        let is_small = |c: &char| c.is_alphanumeric() && c.to_lowercase().eq([*c]);
+        for c in all().filter(is_small) {
+            // Another number for the same letter, from old character sets, stays as it is, and so do the
+            // points of Hebrew.
+            let whole = format!("x{c}");
+            let apart: String = whole.nfd().collect();
+            let is_twin = whole.nfc().ne(whole.chars()) && whole.nfc().count() == 2;
+            if !is_twin && !matches!(c, '\u{fb1d}'..='\u{fb4e}') {
+                assert_eq!(shown(&whole), whole, "{c:?}");
+                assert_eq!(shown(&apart), whole, "{c:?} {apart:?}");
+            }
+        }
     }
 
     #[test]
