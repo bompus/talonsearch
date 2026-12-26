@@ -99,7 +99,7 @@ pub(super) fn corrections(
             terms: words.iter().map(|w| (*w).clone()).collect(),
             require_all: true,
             field_mask: *field_mask,
-            highlight_body: false,
+            highlight: false,
         };
         let all = SearchRequest {
             query: if words.is_empty() { QueryKind::MatchAll } else { query },
@@ -205,7 +205,7 @@ fn as_documents_write_it(
             terms: vec![c.taken_for.clone()],
             require_all: false,
             field_mask: FieldMask::All,
-            highlight_body: false,
+            highlight: false,
         },
         filter: filter.clone(),
         include_docs: true,
@@ -310,7 +310,7 @@ mod tests {
                 terms,
                 require_all: false,
                 field_mask: crate::FieldMask::All,
-                highlight_body: false,
+                highlight: false,
             };
             let req = SearchRequest { query, correct_typos: true, ..SearchRequest::default() };
             let corrected = engine.search(&req).corrected.len();

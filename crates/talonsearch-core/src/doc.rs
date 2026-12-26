@@ -310,7 +310,7 @@ pub enum QueryKind {
         #[serde(default)]
         field_mask: FieldMask,
         #[serde(default)]
-        highlight_body: bool,
+        highlight: bool,
     },
     Phrase {
         terms: Vec<String>,
@@ -319,21 +319,21 @@ pub enum QueryKind {
         #[serde(default)]
         field_mask: FieldMask,
         #[serde(default)]
-        highlight_body: bool,
+        highlight: bool,
     },
     Prefix {
         prefix: String,
         #[serde(default)]
         field_mask: FieldMask,
         #[serde(default)]
-        highlight_body: bool,
+        highlight: bool,
     },
     Infix {
         needle: String,
         #[serde(default)]
         field_mask: FieldMask,
         #[serde(default)]
-        highlight_body: bool,
+        highlight: bool,
     },
     InfixTerms {
         needles: Vec<String>,
@@ -342,7 +342,7 @@ pub enum QueryKind {
         #[serde(default)]
         field_mask: FieldMask,
         #[serde(default)]
-        highlight_body: bool,
+        highlight: bool,
     },
     Fuzzy {
         term: String,
@@ -351,7 +351,7 @@ pub enum QueryKind {
         #[serde(default)]
         field_mask: FieldMask,
         #[serde(default)]
-        highlight_body: bool,
+        highlight: bool,
     },
     MatchAll,
 }
@@ -433,7 +433,7 @@ impl Default for SearchRequest {
                 terms: Vec::new(),
                 require_all: false,
                 field_mask: FieldMask::All,
-                highlight_body: false,
+                highlight: false,
             },
             filter: FilterSpec::default(),
             exclude_terms: Vec::new(),
@@ -568,7 +568,7 @@ pub struct ParsedSearchRequest {
     #[serde(default = "default_proximity_boost")]
     pub enable_proximity_boost: bool,
     #[serde(default)]
-    pub highlight_body: bool,
+    pub highlight: bool,
     #[serde(default)]
     pub include_docs: bool,
     #[serde(default)]
@@ -608,7 +608,7 @@ impl Default for ParsedSearchRequest {
             need_exact_total: false,
             need_facets: false,
             enable_proximity_boost: default_proximity_boost(),
-            highlight_body: false,
+            highlight: false,
             include_docs: false,
             highlight_pre: None,
             highlight_post: None,
@@ -656,15 +656,15 @@ impl ParsedSearchRequest {
         req.correct_typos = self.correct_typos;
         req.suggest_spelling = self.suggest_spelling;
         req.typed = self.suggest_spelling.then_some(self.query);
-        if self.highlight_body {
+        if self.highlight {
             match &mut req.query {
-                QueryKind::Terms { highlight_body, .. }
-                | QueryKind::Phrase { highlight_body, .. }
-                | QueryKind::Prefix { highlight_body, .. }
-                | QueryKind::Infix { highlight_body, .. }
-                | QueryKind::InfixTerms { highlight_body, .. }
-                | QueryKind::Fuzzy { highlight_body, .. } => {
-                    *highlight_body = true;
+                QueryKind::Terms { highlight, .. }
+                | QueryKind::Phrase { highlight, .. }
+                | QueryKind::Prefix { highlight, .. }
+                | QueryKind::Infix { highlight, .. }
+                | QueryKind::InfixTerms { highlight, .. }
+                | QueryKind::Fuzzy { highlight, .. } => {
+                    *highlight = true;
                 }
                 QueryKind::MatchAll => {}
             }
@@ -865,7 +865,7 @@ mod tests {
                         .collect(),
                     require_all,
                     field_mask: FieldMask::All,
-                    highlight_body: false,
+                    highlight: false,
                 },
                 exclude_terms: list(exclude),
                 ..Default::default()

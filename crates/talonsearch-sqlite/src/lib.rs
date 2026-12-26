@@ -957,7 +957,7 @@ unsafe extern "C" fn x_filter(
             limit: 20,
             offset: 0,
             include_docs: need_docs,
-            highlight_body: need_marks,
+            highlight: need_marks,
             ..ParsedSearchRequest::default()
         };
         let mut request = match parsed.into_search_request(vt.engine.mapper()) {

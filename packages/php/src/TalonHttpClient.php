@@ -91,7 +91,7 @@ final class TalonHttpClient
     }
 
     /**
-     * @param array<string, mixed> $options limit, offset, filter, need_exact_total, need_facets, enable_proximity_boost, highlight_body, include_docs, correct_typos, suggest_spelling, strict_syntax
+     * @param array<string, mixed> $options limit, offset, filter, need_exact_total, need_facets, enable_proximity_boost, highlight, include_docs, correct_typos, suggest_spelling, strict_syntax
      * @return array<string, mixed>
      */
     public function search(string $index, string $query, array $options = []): array

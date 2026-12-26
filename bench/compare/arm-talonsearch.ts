@@ -69,7 +69,7 @@ async function searches(
   await go("Q8_typo_fuzzy", () => s(`${TYPO}~1`));
   await go("Q9_snippet", () =>
     st({
-      query: { kind: "phrase", terms: ["registered", "nurse"], highlight_body: true },
+      query: { kind: "phrase", terms: ["registered", "nurse"], highlight: true },
       limit: 20,
     }),
   );

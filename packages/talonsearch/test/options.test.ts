@@ -54,7 +54,7 @@ describe("options in the wrong place or misspelled", () => {
       ["needFacets", "need_facets"],
       ["exact_total", "need_exact_total"],
       ["proximity", "enable_proximity_boost"],
-      ["highlight", "highlight_body"],
+      ["highlight_body", "highlight"],
       ["includeDocs", "include_docs"],
       ["filters", "filter"],
       ["sort", "sort_by"],
@@ -62,14 +62,12 @@ describe("options in the wrong place or misspelled", () => {
     ] as const) {
       const message = `search: unknown option \`${wrong}\`; did you mean \`${right}\`?`;
       expect(search({ [wrong]: true })).toThrow(message);
-      expect(search({ highlight_body: true, [wrong]: true })).toThrow(message);
+      expect(search({ highlight: true, [wrong]: true })).toThrow(message);
     }
     expect(search({ tenant_id: 7 } as object)).toThrow(
       "write it as { filter: { tenant_id: ... } }",
     );
-    expect(search({ toString: 1 } as object)).toThrow(
-      "the options are highlight_body, limit, offset",
-    );
+    expect(search({ toString: 1 } as object)).toThrow("the options are highlight, limit, offset");
     expect(() => index.msearch([{ q: "mug", facets: true } as { q: string }])).toThrow(
       "did you mean `need_facets`?",
     );
@@ -128,11 +126,11 @@ test("the HTTP client refuses unknown options before it sends anything", async (
   );
   expect(sent).toEqual([]);
 
-  // Over HTTP `query` can be text, and `highlight_body` can stand beside either kind of query.
+  // Over HTTP `query` can be text, and `highlight` can stand beside either kind of query.
   const requests = [
     { q: "mug", need_facets: true },
-    { query: "mug", highlight_body: true },
-    { query, highlight_body: true },
+    { query: "mug", highlight: true },
+    { query, highlight: true },
   ];
   await client.msearch("docs", requests as { q: string }[]);
   await client.search("docs", "mug", { limit: 1 });
@@ -141,15 +139,15 @@ test("the HTTP client refuses unknown options before it sends anything", async (
 
 test("a structured search for part of a word returns snippets", () => {
   const queries: QueryKind[] = [
-    { kind: "infix", needle: "ackpac", highlight_body: true },
-    { kind: "infix_terms", needles: ["ackpac"], highlight_body: true },
+    { kind: "infix", needle: "ackpac", highlight: true },
+    { kind: "infix_terms", needles: ["ackpac"], highlight: true },
   ];
   for (const query of queries) {
     expect(index.searchStructured({ query }).hits[0]?.snippet).toContain("<mark>backpack</mark>");
   }
   const query = { kind: "infix", needle: "ackpac" } as const;
   expect(() =>
-    index.searchStructured({ query, highlight_body: true } as { query: typeof query }),
+    index.searchStructured({ query, highlight: true } as { query: typeof query }),
   ).toThrow("write it inside `query`");
 });
 

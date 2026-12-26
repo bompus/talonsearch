@@ -154,30 +154,30 @@ export type QueryKind =
       terms: string[];
       require_all?: boolean;
       field_mask?: FieldMask;
-      highlight_body?: boolean;
+      highlight?: boolean;
     }
   | {
       kind: "phrase";
       terms: string[];
       slop?: number;
       field_mask?: FieldMask;
-      highlight_body?: boolean;
+      highlight?: boolean;
     }
-  | { kind: "prefix"; prefix: string; field_mask?: FieldMask; highlight_body?: boolean }
-  | { kind: "infix"; needle: string; field_mask?: FieldMask; highlight_body?: boolean }
+  | { kind: "prefix"; prefix: string; field_mask?: FieldMask; highlight?: boolean }
+  | { kind: "infix"; needle: string; field_mask?: FieldMask; highlight?: boolean }
   | {
       kind: "infix_terms";
       needles: string[];
       require_all?: boolean;
       field_mask?: FieldMask;
-      highlight_body?: boolean;
+      highlight?: boolean;
     }
   | {
       kind: "fuzzy";
       term: string;
       max_dist?: number;
       field_mask?: FieldMask;
-      highlight_body?: boolean;
+      highlight?: boolean;
     }
   | { kind: "match_all" };
 
@@ -220,7 +220,7 @@ export interface SimpleSearchOptions {
   need_facets?: boolean;
   enable_proximity_boost?: boolean;
   /** Adds `snippet` and `highlighted_title` to each hit. */
-  highlight_body?: boolean;
+  highlight?: boolean;
   include_docs?: boolean;
   highlight_pre?: string;
   highlight_post?: string;
@@ -269,9 +269,9 @@ export interface ScoreExplain {
 export interface SearchHit<D = DocInput, Id extends DocId = number> {
   id: Id;
   score: number;
-  /** The part of the body with the best matches, marked, when `highlight_body: true` is requested. */
+  /** The part of the body with the best matches, marked, when `highlight: true` is requested. */
   snippet?: string;
-  /** The whole title, with its matches marked, when `highlight_body: true` is requested. */
+  /** The whole title, with its matches marked, when `highlight: true` is requested. */
   highlighted_title?: string;
   /** Populated when `include_docs: true` is requested. */
   doc?: D;

@@ -112,9 +112,9 @@ func TestClientTCPAndUnixSocket(t *testing.T) {
 
 	tenant7 := uint32(7)
 	res, err := uds.Search(ctx, "articles", "writeup", &SearchOptions{
-		Filter:        &FilterSpec{TenantID: &tenant7, Status: "active"},
-		HighlightBody: true,
-		IncludeDocs:   true,
+		Filter:      &FilterSpec{TenantID: &tenant7, Status: "active"},
+		Highlight:   true,
+		IncludeDocs: true,
 	})
 	if err != nil || len(res.Hits) != 1 || res.Hits[0].ID != 2 || res.Hits[0].Doc == nil || res.Hits[0].Doc.Code != "MCQUEEN-02" {
 		t.Fatalf("UDS Search unexpected: %+v err=%v", res, err)

@@ -346,7 +346,7 @@ export function createTalonHandler(
       let needExactTotal: boolean;
       let needFacets: boolean;
       let enableProximityBoost: boolean;
-      let highlightBody: boolean;
+      let highlight: boolean;
       let includeDocs: boolean;
       let explain = false;
       let correctTypos = false;
@@ -410,7 +410,7 @@ export function createTalonHandler(
           params.get("enable_proximity_boost"),
           true,
         );
-        highlightBody = parseBoolParam("highlight_body", params.get("highlight_body"), false);
+        highlight = parseBoolParam("highlight", params.get("highlight"), false);
         includeDocs = parseBoolParam("include_docs", params.get("include_docs"), false);
         explain = parseBoolParam("explain", params.get("explain"), false);
         correctTypos = parseBoolParam("correct_typos", params.get("correct_typos"), false);
@@ -470,7 +470,7 @@ export function createTalonHandler(
           body["enable_proximity_boost"],
           true,
         );
-        highlightBody = parseStrictBoolField("highlight_body", body["highlight_body"], false);
+        highlight = parseStrictBoolField("highlight", body["highlight"], false);
         includeDocs = parseStrictBoolField("include_docs", body["include_docs"], false);
         explain = parseStrictBoolField("explain", body["explain"], false);
         correctTypos = parseStrictBoolField("correct_typos", body["correct_typos"], false);
@@ -556,8 +556,8 @@ export function createTalonHandler(
             );
           }
           const queryCopy = { ...rawQ } as SearchRequest["query"];
-          if (highlightBody && queryCopy.kind !== "match_all") {
-            queryCopy.highlight_body = true;
+          if (highlight && queryCopy.kind !== "match_all") {
+            queryCopy.highlight = true;
           }
           structuredReq = {
             query: queryCopy,
@@ -635,7 +635,7 @@ export function createTalonHandler(
               need_exact_total: needExactTotal,
               need_facets: needFacets,
               enable_proximity_boost: enableProximityBoost,
-              highlight_body: highlightBody,
+              highlight,
               include_docs: includeDocs,
               ...(highlightPre !== undefined ? { highlight_pre: highlightPre } : {}),
               ...(highlightPost !== undefined ? { highlight_post: highlightPost } : {}),

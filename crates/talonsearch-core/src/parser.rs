@@ -124,7 +124,7 @@ pub(crate) fn parse_noting_words<'q>(
                     .map(lowercase)
                     .collect();
                 return make_req(
-                    QueryKind::Phrase { terms, slop, field_mask, highlight_body: false },
+                    QueryKind::Phrase { terms, slop, field_mask, highlight: false },
                     exclude_terms,
                     false,
                 );
@@ -145,7 +145,7 @@ pub(crate) fn parse_noting_words<'q>(
         let pfx = lowercase(&rest[..rest.len() - 1]);
         if !pfx.is_empty() && pfx.chars().all(char::is_alphanumeric) {
             return make_req(
-                QueryKind::Prefix { prefix: pfx, field_mask, highlight_body: false },
+                QueryKind::Prefix { prefix: pfx, field_mask, highlight: false },
                 Vec::new(),
                 false,
             );
@@ -160,7 +160,7 @@ pub(crate) fn parse_noting_words<'q>(
                         term: lowercase(word),
                         max_dist: 1,
                         field_mask,
-                        highlight_body: false,
+                        highlight: false,
                     },
                     Vec::new(),
                     false,
@@ -175,7 +175,7 @@ pub(crate) fn parse_noting_words<'q>(
                         term: lowercase(word),
                         max_dist,
                         field_mask,
-                        highlight_body: false,
+                        highlight: false,
                     },
                     Vec::new(),
                     false,
@@ -236,7 +236,7 @@ pub(crate) fn parse_noting_words<'q>(
     }
 
     make_req(
-        QueryKind::Terms { terms, require_all, field_mask, highlight_body: false },
+        QueryKind::Terms { terms, require_all, field_mask, highlight: false },
         exclude_terms,
         true,
     )
@@ -311,12 +311,12 @@ fn try_parse_infix_query(rest: &str, field_mask: FieldMask) -> Option<(QueryKind
     }
     if needles.len() == 1 {
         return Some((
-            QueryKind::Infix { needle: needles.pop().unwrap(), field_mask, highlight_body: false },
+            QueryKind::Infix { needle: needles.pop().unwrap(), field_mask, highlight: false },
             exclude_terms,
         ));
     }
     Some((
-        QueryKind::InfixTerms { needles, require_all: !saw_or, field_mask, highlight_body: false },
+        QueryKind::InfixTerms { needles, require_all: !saw_or, field_mask, highlight: false },
         exclude_terms,
     ))
 }

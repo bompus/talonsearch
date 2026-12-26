@@ -575,7 +575,7 @@ describe("talonsearch command", () => {
       plain: [
         '{"q":"mug"}',
         '{"q":"mug","filter":{"status":"active"},"need_facets":true,"need_exact_total":true,"limit":3}',
-        '{"q":"tin","highlight_body":true,"include_docs":true,"offset":2,"sort_by":"id_desc"}',
+        '{"q":"tin","highlight":true,"include_docs":true,"offset":2,"sort_by":"id_desc"}',
         '{"query":{"kind":"infix","needle":"mu"},"explain":true}',
         '{"q":"mug","limt":3}',
         '{"q":"mug","filter":{"tenant_id":null}}',

@@ -6,7 +6,7 @@
 - **Phrases, prefixes, substrings, and typos:** exact and slop phrases (`"a b"~3`), prefix (`pol*`), single and multi-term infix (`*sub*`, `*ab*|*cd*`, `*ab* *cd*`), edit-distance 1–2 fuzzy (`term~1`), correction of misspelled words (`correct_typos: true`), and "Did you mean" (`suggest_spelling: true`).
 - **18 stemmer languages + synonyms:** Snowball stemmers for European, Arabic, Tamil, and Turkish languages, plus `"none"` for exact SKU/admin matching and query-time synonyms.
 - **Fast filters, facets, and sorting:** `tenant_id` / `tenant_ids`, `status` / `statuses` / `exclude_statuses`, `category` / `categories` / `exclude_categories`, `year_min` / `year_max`, facet counts, and `relevance` / `year_*` / `id_*` sorting.
-- **Snippets, hydration, and explanations:** [the best part of the body and the whole title with their matches marked](#snippets-and-highlighted-titles) (`highlight_body: true`), one-round-trip `include_docs: true`, pagination (`offset`, `need_exact_total`), and `explain: true` score breakdowns.
+- **Snippets, hydration, and explanations:** [the best part of the body and the whole title with their matches marked](#snippets-and-highlighted-titles) (`highlight: true`), one-round-trip `include_docs: true`, pagination (`offset`, `need_exact_total`), and `explain: true` score breakdowns.
 - **Live durability:** single-writer `writer.lock`, WAL updates, flushes and merges in the background, and zero-IPC shared-memory live reads.
 
 ## Query syntax
@@ -38,7 +38,7 @@ Structured JSON (`query.kind` is lowercase `"terms" | "phrase" | "prefix" | "inf
 
 ```json
 {
-  "query": { "kind": "phrase", "terms": ["registered", "nurse"], "highlight_body": true },
+  "query": { "kind": "phrase", "terms": ["registered", "nurse"], "highlight": true },
   "filter": { "tenant_id": 7, "status": "active", "year_min": 2023 },
   "limit": 20
 }
@@ -54,7 +54,7 @@ Structured JSON (`query.kind` is lowercase `"terms" | "phrase" | "prefix" | "inf
 
 ## Snippets and highlighted titles
 
-`highlight_body: true` adds to each hit what a results page shows:
+`highlight: true` adds to each hit what a results page shows:
 
 ```json
 {

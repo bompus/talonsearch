@@ -286,9 +286,9 @@ describe("talonsearch client transports + hybrid state.shm sync", () => {
       await http.flush("articles");
       expect(liveReader.getDoc(3)?.title).toBe("Pretty Printed Doc");
 
-      // Multi-search batch (/msearch) and term highlight_body snippets
+      // Multi-search batch (/msearch) and term highlight snippets
       const ms = await http.msearch("articles", [
-        { q: "family", highlight_body: true },
+        { q: "family", highlight: true },
         { q: "pretty", limit: 5 },
       ]);
       expect(ms.results.length).toBe(2);
@@ -297,7 +297,7 @@ describe("talonsearch client transports + hybrid state.shm sync", () => {
       expect(ms.results[1]?.hits[0]?.id).toBe(3);
 
       const getRes = await fetch(
-        `http://127.0.0.1:${httpPort}/indexes/articles/search?q=family&highlight_body=true`,
+        `http://127.0.0.1:${httpPort}/indexes/articles/search?q=family&highlight=true`,
       );
       expect(getRes.status).toBe(200);
       const getJson = (await getRes.json()) as { hits: { id: number; snippet?: string }[] };
@@ -318,14 +318,14 @@ describe("talonsearch client transports + hybrid state.shm sync", () => {
         return [r.status, (await r.json()) as Answer] as const;
       };
       const long = { need_exact_total: true, need_facets: true, enable_proximity_boost: false };
-      const [status, found] = await post({ q: "family", ...long, highlight_body: true });
+      const [status, found] = await post({ q: "family", ...long, highlight: true });
       expect(status).toBe(200);
       expect(found.facets).toBeDefined();
       for (const [other, name] of [
         ["exact_total", "need_exact_total"],
         ["facets", "need_facets"],
         ["proximity", "enable_proximity_boost"],
-        ["snippets", "highlight_body"],
+        ["snippets", "highlight"],
       ] as const) {
         const [status, { error }] = await post({ q: "family", [other]: true });
         expect([status, error]).toEqual([
@@ -371,9 +371,9 @@ describe("talonsearch client transports + hybrid state.shm sync", () => {
       );
       const refusal = async (body: object) => (await post(body))[1].error;
       expect(await refusal({ ...typo, ...ask })).toContain("choose one");
-      const typed = { query: { kind: "fuzzy" as const, term: "famliy", highlight_body: true } };
+      const typed = { query: { kind: "fuzzy" as const, term: "famliy", highlight: true } };
       for (const found of [
-        await http.search("articles", "famliy~1", { highlight_body: true }),
+        await http.search("articles", "famliy~1", { highlight: true }),
         await http.searchStructured("articles", typed),
         liveReader.searchStructured(typed),
       ]) {
@@ -501,7 +501,7 @@ describe("talonsearch client transports + hybrid state.shm sync", () => {
           ["exact_total", "need_exact_total"],
           ["facets", "need_facets"],
           ["proximity", "enable_proximity_boost"],
-          ["snippets", "highlight_body"],
+          ["snippets", "highlight"],
           ["query", "q"],
         ]) {
           expect(await refusedGet(index, `${slip}=5`)).toBe(

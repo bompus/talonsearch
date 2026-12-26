@@ -83,7 +83,7 @@ func TestNativeIndexAndLiveShmSync(t *testing.T) {
 		t.Fatalf("a nil tenant in Fields must be refused, got %v", err)
 	}
 
-	// Compact + verify state.shm swap with highlight_body & include_docs
+	// Compact + verify state.shm swap with highlight & include_docs
 	if err := writer.Persist(); err != nil {
 		t.Fatalf("Persist failed: %v", err)
 	}
@@ -91,8 +91,8 @@ func TestNativeIndexAndLiveShmSync(t *testing.T) {
 		t.Fatalf("Compact failed: %v", err)
 	}
 	after, err := live.Search(`"paid family leave"`, &SearchOptions{
-		HighlightBody: true,
-		IncludeDocs:   true,
+		Highlight:   true,
+		IncludeDocs: true,
 	})
 	if err != nil || len(after.Hits) != 1 || after.Hits[0].ID != 1 || !strings.Contains(after.Hits[0].Snippet, "<mark>") || !strings.Contains(after.Hits[0].HighlightedTitle, "<mark>") || after.Hits[0].Doc == nil || after.Hits[0].Doc.Code != "LAW-001" {
 		t.Fatalf("post-compact live Search unexpected: %+v err=%v", after, err)

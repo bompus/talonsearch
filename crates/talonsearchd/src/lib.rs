@@ -46,7 +46,7 @@ use talonsearch_core::{
 const MAX_HTTP_BODY_BYTES: usize = 64 * 1024 * 1024;
 const MAX_HTTP_HEADER_BYTES: usize = 16 * 1024;
 const MAX_MSEARCH_BATCH: usize = 128;
-const GET_OPTIONS: &str = "q, tenant_id, status, category, year_min, year_max, sort_by, limit, offset, need_exact_total, need_facets, enable_proximity_boost, highlight_body, highlight_pre, highlight_post, snippet_chars, include_docs, explain, profile, correct_typos, suggest_spelling, strict_syntax, w_title, w_code, w_body";
+const GET_OPTIONS: &str = "q, tenant_id, status, category, year_min, year_max, sort_by, limit, offset, need_exact_total, need_facets, enable_proximity_boost, highlight, highlight_pre, highlight_post, snippet_chars, include_docs, explain, profile, correct_typos, suggest_spelling, strict_syntax, w_title, w_code, w_body";
 const COMPLETE_OPTIONS: &str = "q, tenant_id, status, category, year_min, year_max, limit";
 
 fn has_option(options: &str, name: &str) -> bool {
@@ -57,7 +57,7 @@ fn has_option(options: &str, name: &str) -> bool {
 fn meant_option<'a>(bad: &str, known: impl Iterator<Item = &'a str> + Clone) -> Option<&'a str> {
     let same = match bad {
         "query" => "q",
-        "snippets" => "highlight_body",
+        "snippets" => "highlight",
         _ => bad,
     };
     known
@@ -492,7 +492,7 @@ struct FlatSearchBody {
     #[serde(default = "default_proximity")]
     enable_proximity_boost: bool,
     #[serde(default)]
-    highlight_body: bool,
+    highlight: bool,
     #[serde(default)]
     include_docs: bool,
     #[serde(default)]
@@ -541,14 +541,14 @@ impl FlatSearchBody {
         let text_q = match (self.q, self.query) {
             (Some(q), _) | (None, Some(RawQueryField::Text(q))) => Some(q),
             (None, Some(RawQueryField::Structured(mut kind))) => {
-                if self.highlight_body {
+                if self.highlight {
                     match &mut kind {
-                        QueryKind::Terms { highlight_body, .. }
-                        | QueryKind::Phrase { highlight_body, .. }
-                        | QueryKind::Prefix { highlight_body, .. }
-                        | QueryKind::Infix { highlight_body, .. }
-                        | QueryKind::InfixTerms { highlight_body, .. }
-                        | QueryKind::Fuzzy { highlight_body, .. } => *highlight_body = true,
+                        QueryKind::Terms { highlight, .. }
+                        | QueryKind::Phrase { highlight, .. }
+                        | QueryKind::Prefix { highlight, .. }
+                        | QueryKind::Infix { highlight, .. }
+                        | QueryKind::InfixTerms { highlight, .. }
+                        | QueryKind::Fuzzy { highlight, .. } => *highlight = true,
                         QueryKind::MatchAll => {}
                     }
                 }
@@ -599,7 +599,7 @@ impl FlatSearchBody {
             need_exact_total: self.need_exact_total,
             need_facets: self.need_facets,
             enable_proximity_boost: self.enable_proximity_boost,
-            highlight_body: self.highlight_body,
+            highlight: self.highlight,
             include_docs: self.include_docs,
             highlight_pre: self.highlight_pre,
             highlight_post: self.highlight_post,
@@ -839,7 +839,7 @@ fn parse_get_search_query(
     let mut need_exact_total = false;
     let mut need_facets = false;
     let mut enable_proximity_boost = true;
-    let mut highlight_body = false;
+    let mut highlight = false;
     let mut include_docs = false;
     let mut explain = false;
     let mut profile = false;
@@ -918,8 +918,8 @@ fn parse_get_search_query(
             "enable_proximity_boost" if !val.is_empty() => {
                 enable_proximity_boost = parse_bool_param(raw_k, &val)?;
             }
-            "highlight_body" if !val.is_empty() => {
-                highlight_body = parse_bool_param(raw_k, &val)?;
+            "highlight" if !val.is_empty() => {
+                highlight = parse_bool_param(raw_k, &val)?;
             }
             "include_docs" if !val.is_empty() => {
                 include_docs = parse_bool_param(raw_k, &val)?;
@@ -1005,7 +1005,7 @@ fn parse_get_search_query(
         need_exact_total,
         need_facets,
         enable_proximity_boost,
-        highlight_body,
+        highlight,
         include_docs,
         highlight_pre,
         highlight_post,

@@ -28,7 +28,7 @@ $client->upsert('articles', [
 $res = $client->search('articles', '"paid family leave"', [
     'limit' => 20,
     'filter' => ['tenant_id' => 7, 'status' => 'active'],
-    'highlight_body' => true,
+    'highlight' => true,
 ]);
 $res['hits'][0]['highlighted_title']; // <mark>Paid Family Leave</mark>, and the best part of the body in 'snippet'
 ```

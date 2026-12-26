@@ -79,7 +79,7 @@ const SHARED = {
   suggest_spelling: true,
 } as const;
 const SEARCH = namesOf<SimpleSearchOptions>({
-  highlight_body: true,
+  highlight: true,
   ...SHARED,
   strict_syntax: true,
 });
@@ -88,7 +88,7 @@ const STRUCTURED = namesOf<SearchRequest>({ query: true, ...SHARED });
 const HTTP_REQUEST = namesOf<SearchRequest & SimpleSearchOptions & { q: string }>({
   q: true,
   query: true,
-  highlight_body: true,
+  highlight: true,
   ...SHARED,
   strict_syntax: true,
 });
@@ -189,8 +189,8 @@ export function checkCompleteOptions(given: object | undefined): void {
 
 export function checkSearchRequest(given: object): void {
   check("searchStructured", given, STRUCTURED, (key) =>
-    key === "highlight_body"
-      ? "write it inside `query`, as { query: { kind: ..., highlight_body: true } }"
+    key === "highlight"
+      ? "write it inside `query`, as { query: { kind: ..., highlight: true } }"
       : inFilter(key),
   );
   checkFilter("searchStructured", given);
@@ -220,7 +220,7 @@ export function closest(key: string, known: string[]): string | undefined {
   if (key.length > MAX_HINTED) {
     return undefined;
   }
-  const same = key === "query" ? "q" : key === "snippets" ? "highlight_body" : key;
+  const same = key === "query" ? "q" : key === "snippets" ? "highlight" : key;
   if (known.includes(same)) {
     return same;
   }

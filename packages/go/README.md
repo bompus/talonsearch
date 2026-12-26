@@ -55,7 +55,7 @@ func searchServer() error {
 	client := talonsearch.NewTalonHttpClient("", talonsearch.WithUnixSocket("/tmp/talonsearch.sock"))
 	defer client.Close()
 	res, err := client.Search(context.Background(), "articles", `"paid family leave"`, &talonsearch.SearchOptions{
-		HighlightBody: true,
+		Highlight: true,
 	})
 	if err != nil {
 		return err

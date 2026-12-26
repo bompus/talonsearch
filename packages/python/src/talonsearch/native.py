@@ -300,7 +300,7 @@ class TalonNativeIndex:
         need_exact_total: bool = False,
         need_facets: bool = False,
         enable_proximity_boost: bool = True,
-        highlight_body: bool = False,
+        highlight: bool = False,
         include_docs: bool = False,
         highlight_pre: str | None = None,
         highlight_post: str | None = None,
@@ -322,7 +322,7 @@ class TalonNativeIndex:
             lim <= _FAST_MAX_LIMIT
             and off == 0
             and not need_facets
-            and not highlight_body
+            and not highlight
             and not include_docs
             and not explain
             and not profile
@@ -390,7 +390,7 @@ class TalonNativeIndex:
             "need_exact_total": need_exact_total,
             "need_facets": need_facets,
             "enable_proximity_boost": enable_proximity_boost,
-            "highlight_body": highlight_body,
+            "highlight": highlight,
             "include_docs": include_docs,
             "explain": explain,
             "profile": profile,

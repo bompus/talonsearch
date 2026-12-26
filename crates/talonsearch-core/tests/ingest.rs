@@ -143,7 +143,7 @@ fn string_ids_belong_to_their_hits_wherever_documents_are() {
     for sort_by in ["relevance", "id_desc"] {
         for extra in [
             json!({}),
-            json!({"highlight_body": true}),
+            json!({"highlight": true}),
             json!({"include_docs": true}),
             json!({"explain": true}),
         ] {
@@ -1320,7 +1320,7 @@ fn repeated_substrings_are_looked_up_once() {
         needles,
         require_all: true,
         field_mask: FieldMask::All,
-        highlight_body: false,
+        highlight: false,
     };
     let started = std::time::Instant::now();
     assert_eq!(eng.search(&req).total_hits, 100);
@@ -1377,7 +1377,7 @@ fn substring_scores_do_not_depend_on_where_docs_are() {
             needles: needles.into_iter().map(str::to_owned).collect(),
             require_all: true,
             field_mask: FieldMask::All,
-            highlight_body: false,
+            highlight: false,
         };
         // The order in which live words were added up changed from run to run.
         for _ in 0..20 {
@@ -1590,7 +1590,7 @@ fn a_hit_is_the_version_that_matched_the_filter() {
                 while !st.load(std::sync::atomic::Ordering::Relaxed) {
                     let r = search(
                         e,
-                        json!({"q": query, "filter": {"tenant_id": 1}, "limit": 40, "include_docs": true, "highlight_body": true}),
+                        json!({"q": query, "filter": {"tenant_id": 1}, "limit": 40, "include_docs": true, "highlight": true}),
                     )
                     .unwrap();
                     for h in r["hits"].as_array().unwrap() {

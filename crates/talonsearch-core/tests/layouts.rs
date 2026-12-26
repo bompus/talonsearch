@@ -133,30 +133,25 @@ fn typo(rng: &mut Rng, changes: u8) -> String {
 }
 
 fn query(rng: &mut Rng, field_mask: FieldMask) -> QueryKind {
-    let highlight_body = false;
+    let highlight = false;
     match rng.below(6) {
         0 | 1 => {
             let prefix = if rng.below(4) == 0 { "w".to_owned() } else { piece(rng, true) };
-            QueryKind::Prefix { prefix, field_mask, highlight_body }
+            QueryKind::Prefix { prefix, field_mask, highlight }
         }
         2 => {
             // One letter finds nothing.
             let needle = if rng.below(10) == 0 { "e".to_owned() } else { piece(rng, false) };
-            QueryKind::Infix { needle, field_mask, highlight_body }
+            QueryKind::Infix { needle, field_mask, highlight }
         }
         3 => {
             let needles = (0..2 + rng.below(2)).map(|_| piece(rng, false)).collect();
             let require_all = rng.below(3) != 0;
-            QueryKind::InfixTerms { needles, require_all, field_mask, highlight_body }
+            QueryKind::InfixTerms { needles, require_all, field_mask, highlight }
         }
         _ => {
             let max_dist = 1 + rng.below(2) as u8;
-            QueryKind::Fuzzy {
-                term: typo(rng, max_dist),
-                max_dist,
-                field_mask,
-                highlight_body: false,
-            }
+            QueryKind::Fuzzy { term: typo(rng, max_dist), max_dist, field_mask, highlight: false }
         }
     }
 }
@@ -343,9 +338,9 @@ fn many_words() {
 }
 
 fn plain(terms: Vec<String>, filter: FilterSpec) -> SearchRequest {
-    let (field_mask, highlight_body) = (FieldMask::All, false);
+    let (field_mask, highlight) = (FieldMask::All, false);
     SearchRequest {
-        query: QueryKind::Terms { terms, require_all: false, field_mask, highlight_body },
+        query: QueryKind::Terms { terms, require_all: false, field_mask, highlight },
         filter,
         need_exact_total: true,
         correct_typos: true,
@@ -563,8 +558,8 @@ fn the_other_words_choose_among_the_words_near_a_misspelled_one() {
 
         let mut req =
             plain(["horse", "Caxtle", "visitts"].map(String::from).into(), FilterSpec::default());
-        let QueryKind::Terms { require_all, highlight_body, .. } = &mut req.query else { panic!() };
-        (*require_all, *highlight_body) = (true, true);
+        let QueryKind::Terms { require_all, highlight, .. } = &mut req.query else { panic!() };
+        (*require_all, *highlight) = (true, true);
         req.exclude_terms = vec!["storm".into()];
         req.field_weights = Some(FieldWeights::default());
         let hits = engine.search(&req).hits;
@@ -703,7 +698,7 @@ fn a_prefix_finds_a_word_after_thousands_of_others() {
             query: QueryKind::Prefix {
                 prefix: "p".into(),
                 field_mask: FieldMask::All,
-                highlight_body: false,
+                highlight: false,
             },
             need_exact_total: true,
             ..SearchRequest::default()
@@ -725,7 +720,7 @@ fn words_sorted_by_id_score_one_everywhere() {
             terms: vec!["nursing".into()],
             require_all: true,
             field_mask: FieldMask::All,
-            highlight_body: false,
+            highlight: false,
         },
         sort_by: SortBy::IdAsc,
         limit: 40,
@@ -787,7 +782,7 @@ fn check_ties(seed: u64, docs: usize, tenants: usize, parts: usize, live: usize,
                     terms: vec!["overtime".into()],
                     require_all: true,
                     field_mask: FieldMask::All,
-                    highlight_body: false,
+                    highlight: false,
                 },
                 limit,
                 offset,
@@ -1189,7 +1184,7 @@ fn a_pattern_marks_and_explains_the_words_it_stands_for() {
                 let query = q.to_owned();
                 let asked = ParsedSearchRequest {
                     query,
-                    highlight_body: true,
+                    highlight: true,
                     explain: include_docs,
                     include_docs,
                     ..ParsedSearchRequest::default()
@@ -1266,7 +1261,7 @@ fn an_explanation_counts_what_the_search_counts() {
             let asked = ParsedSearchRequest {
                 query,
                 explain: true,
-                highlight_body: true,
+                highlight: true,
                 enable_proximity_boost: false,
                 ..ParsedSearchRequest::default()
             };
@@ -1304,7 +1299,7 @@ fn an_irregular_plural_finds_its_singular_and_the_other_way() {
             let query = q.to_owned();
             let asked = ParsedSearchRequest {
                 query,
-                highlight_body: true,
+                highlight: true,
                 sort_by: SortBy::IdAsc,
                 ..ParsedSearchRequest::default()
             };
@@ -1603,9 +1598,9 @@ fn counts_and_orders_of_common_words_come_from_the_documents() {
                 let query = if words.is_empty() {
                     QueryKind::MatchAll
                 } else {
-                    let (field_mask, highlight_body) = (FieldMask::All, false);
+                    let (field_mask, highlight) = (FieldMask::All, false);
                     let terms = words.clone();
-                    QueryKind::Terms { terms, require_all: false, field_mask, highlight_body }
+                    QueryKind::Terms { terms, require_all: false, field_mask, highlight }
                 };
                 let sort_by = [SortBy::YearDesc, SortBy::YearAsc, SortBy::IdAsc, SortBy::IdDesc]
                     [rng.below(4)];

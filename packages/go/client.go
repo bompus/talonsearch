@@ -185,8 +185,8 @@ type SearchOptions struct {
 	NeedExactTotal       bool          `json:"need_exact_total,omitempty"`
 	NeedFacets           bool          `json:"need_facets,omitempty"`
 	EnableProximityBoost *bool         `json:"enable_proximity_boost,omitempty"`
-	// HighlightBody adds Snippet and HighlightedTitle to each hit.
-	HighlightBody bool   `json:"highlight_body,omitempty"`
+	// Highlight adds Snippet and HighlightedTitle to each hit.
+	Highlight     bool   `json:"highlight,omitempty"`
 	IncludeDocs   bool   `json:"include_docs,omitempty"`
 	HighlightPre  string `json:"highlight_pre,omitempty"`
 	HighlightPost string `json:"highlight_post,omitempty"`
@@ -235,9 +235,9 @@ type SearchHit struct {
 	// Key is the document's ID on an index with string IDs.
 	Key   string
 	Score float32
-	// Snippet is the part of the body with the best matches, marked. It is set with HighlightBody.
+	// Snippet is the part of the body with the best matches, marked. It is set with Highlight.
 	Snippet string
-	// HighlightedTitle is the whole title, with its matches marked. It is set with HighlightBody.
+	// HighlightedTitle is the whole title, with its matches marked. It is set with Highlight.
 	HighlightedTitle string
 	// Doc is set with IncludeDocs. Fields you mapped to other names are only in RawDoc.
 	Doc         *Doc

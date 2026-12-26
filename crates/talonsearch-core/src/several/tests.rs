@@ -128,35 +128,35 @@ impl Rng {
     fn query(&mut self) -> QueryKind {
         use FieldMask::{All, Body, Code, Title, TitleAndCode};
         let field_mask = [All, All, All, TitleAndCode, Title, Code, Body][self.below(7)];
-        let highlight_body = self.one_in(4);
+        let highlight = self.one_in(4);
         match self.below(12) {
             0..=3 => {
                 let mut word = |_| if self.one_in(5) { self.typo() } else { self.word() };
                 let terms = (0..4).map(&mut word).collect::<Vec<_>>();
                 let terms = terms[..=self.below(4)].to_vec();
                 let require_all = self.one_in(3);
-                QueryKind::Terms { terms, require_all, field_mask, highlight_body }
+                QueryKind::Terms { terms, require_all, field_mask, highlight }
             }
             4 | 5 => QueryKind::Phrase {
                 terms: (0..=self.below(2)).map(|_| self.word()).collect(),
                 slop: self.below(4) as u32 * 3,
                 field_mask,
-                highlight_body,
+                highlight,
             },
             6 | 7 => {
                 let prefix = if self.one_in(5) { "w".to_owned() } else { self.piece(true) };
-                QueryKind::Prefix { prefix, field_mask, highlight_body }
+                QueryKind::Prefix { prefix, field_mask, highlight }
             }
-            8 => QueryKind::Infix { needle: self.piece(false), field_mask, highlight_body },
+            8 => QueryKind::Infix { needle: self.piece(false), field_mask, highlight },
             9 => QueryKind::InfixTerms {
                 needles: (0..2 + self.below(2)).map(|_| self.piece(false)).collect(),
                 require_all: !self.one_in(3),
                 field_mask,
-                highlight_body,
+                highlight,
             },
             10 => {
                 let max_dist = 1 + self.below(2) as u8;
-                QueryKind::Fuzzy { term: self.typo(), max_dist, field_mask, highlight_body }
+                QueryKind::Fuzzy { term: self.typo(), max_dist, field_mask, highlight }
             }
             _ => QueryKind::MatchAll,
         }

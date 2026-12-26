@@ -504,9 +504,7 @@ fn execute_search_multi_inner(
         && !req.explain
         && recorder.is_none()
     {
-        if let QueryKind::Terms { terms, require_all, field_mask, highlight_body: false } =
-            &req.query
-        {
+        if let QueryKind::Terms { terms, require_all, field_mask, highlight: false } = &req.query {
             if terms.len() == 1 && matches!(field_mask, FieldMask::All | FieldMask::TitleAndCode) {
                 return execute_single_term_fast(
                     &segments[0],
@@ -606,7 +604,7 @@ fn rank(
 
     let mut pattern_stems: Vec<Searched> = Vec::new();
     let (highlight_stems, highlight_mode, want_highlight) = match &req.query {
-        QueryKind::Terms { terms, require_all, field_mask, highlight_body } => {
+        QueryKind::Terms { terms, require_all, field_mask, highlight } => {
             let mut groups: Vec<Vec<String>> = Vec::with_capacity(terms.len());
             let mut flat_stems: Vec<String> = Vec::with_capacity(terms.len());
             let mut has_syn = false;
@@ -834,10 +832,10 @@ fn rank(
                     merge_into_opt_facets(&mut merged_facets, fc);
                 }
             }
-            (flat_stems, HighlightMode::Terms, *highlight_body)
+            (flat_stems, HighlightMode::Terms, *highlight)
         }
 
-        QueryKind::Phrase { terms, slop, field_mask, highlight_body } => {
+        QueryKind::Phrase { terms, slop, field_mask, highlight } => {
             let stems: Vec<String> = terms.iter().map(|t| analyzer.stem_owned(t)).collect();
             let single_clean = single_clean && req.filter.one_customer().is_none();
             let (global_idfs, cached_seg_metas) = if single_clean || stems.is_empty() {
@@ -917,10 +915,10 @@ fn rank(
                     }
                 }
             }
-            (stems, HighlightMode::Phrase, *highlight_body)
+            (stems, HighlightMode::Phrase, *highlight)
         }
 
-        QueryKind::Prefix { prefix, field_mask, highlight_body } => {
+        QueryKind::Prefix { prefix, field_mask, highlight } => {
             let lower = lowercase(prefix);
             execute_expanded_multi(
                 segments,
@@ -944,10 +942,10 @@ fn rank(
                 recorder,
                 req.explain.then_some(&mut pattern_stems),
             );
-            (vec![lower], HighlightMode::Prefix, *highlight_body)
+            (vec![lower], HighlightMode::Prefix, *highlight)
         }
 
-        QueryKind::Infix { needle, field_mask, highlight_body } => {
+        QueryKind::Infix { needle, field_mask, highlight } => {
             let lower = lowercase(needle);
             execute_expanded_multi(
                 segments,
@@ -971,10 +969,10 @@ fn rank(
                 recorder,
                 req.explain.then_some(&mut pattern_stems),
             );
-            (vec![lower], HighlightMode::Infix, *highlight_body)
+            (vec![lower], HighlightMode::Infix, *highlight)
         }
 
-        QueryKind::InfixTerms { needles, require_all, field_mask, highlight_body } => {
+        QueryKind::InfixTerms { needles, require_all, field_mask, highlight } => {
             // Asking for the same substring twice asks for nothing more.
             let mut seen = FxHashSet::default();
             let lowered: Vec<String> =
@@ -1027,10 +1025,10 @@ fn rank(
                     );
                 }
             }
-            (lowered, HighlightMode::Infix, *highlight_body)
+            (lowered, HighlightMode::Infix, *highlight)
         }
 
-        QueryKind::Fuzzy { term, max_dist, field_mask, highlight_body } => {
+        QueryKind::Fuzzy { term, max_dist, field_mask, highlight } => {
             let lower = lowercase(term);
             execute_expanded_multi(
                 segments,
@@ -1052,10 +1050,10 @@ fn rank(
                 &mut total_hits,
                 &mut merged_facets,
                 recorder,
-                (req.explain || *highlight_body).then_some(&mut pattern_stems),
+                (req.explain || *highlight).then_some(&mut pattern_stems),
             );
             let stems = pattern_stems.iter().map(|s| s.stem.clone()).collect();
-            (stems, HighlightMode::Typo(*field_mask), *highlight_body)
+            (stems, HighlightMode::Typo(*field_mask), *highlight)
         }
 
         QueryKind::MatchAll => {

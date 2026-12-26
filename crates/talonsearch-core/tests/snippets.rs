@@ -31,7 +31,7 @@ fn search(engine: &TalonEngine, query: &str) -> Vec<SearchHit> {
 }
 
 fn search_with(engine: &TalonEngine, query: &str, req: ParsedSearchRequest) -> Vec<SearchHit> {
-    let req = ParsedSearchRequest { query: query.to_owned(), highlight_body: true, ..req };
+    let req = ParsedSearchRequest { query: query.to_owned(), highlight: true, ..req };
     engine.search(&req.into_search_request(engine.mapper()).unwrap()).hits
 }
 
@@ -147,7 +147,7 @@ fn a_caller_with_own_names_gets_the_title_under_the_same_name() {
     engine.upsert_batch_live(engine.mapper().parse_docs(docs).unwrap()).unwrap();
     let req = ParsedSearchRequest {
         query: "camping".into(),
-        highlight_body: true,
+        highlight: true,
         ..ParsedSearchRequest::default()
     };
     let inner = engine.search(&req.into_search_request(engine.mapper()).unwrap());

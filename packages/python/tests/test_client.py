@@ -335,7 +335,7 @@ class TalonPythonClientTest(unittest.TestCase):
                     )
                     self.assertEqual(up, 2)
 
-                    syn = uds.search("articles", "writeup", highlight_body=True)
+                    syn = uds.search("articles", "writeup", highlight=True)
                     self.assertEqual(syn["hits"][0]["id"], 2)
 
                     ms = uds.msearch(
@@ -411,7 +411,7 @@ class TalonPythonClientTest(unittest.TestCase):
                         http.persist("articles")
                         http.compact("articles")
                         after = live.search(
-                            '"paid family leave"', highlight_body=True, include_docs=True
+                            '"paid family leave"', highlight=True, include_docs=True
                         )
                         self.assertEqual(after["hits"][0]["id"], 1)
                         self.assertIn("<mark>", after["hits"][0]["snippet"])

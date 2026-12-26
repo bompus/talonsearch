@@ -59,7 +59,7 @@ describe("TalonSearch conformance suite", () => {
 
         // Exact phrase + <mark> snippet highlight
         const phr = eng.searchStructured({
-          query: { kind: "phrase", terms: ["paid", "family", "leave"], highlight_body: true },
+          query: { kind: "phrase", terms: ["paid", "family", "leave"], highlight: true },
           limit: 5,
           need_exact_total: true,
         });
@@ -101,7 +101,7 @@ describe("TalonSearch conformance suite", () => {
         const bodyHeavy = eng.search("leave", {
           field_weights: { title: 0, code: 0, body: 10 },
           explain: true,
-          highlight_body: true,
+          highlight: true,
           highlight_pre: "[[",
           highlight_post: "]]",
         });

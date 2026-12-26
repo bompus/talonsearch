@@ -1520,8 +1520,8 @@ pub(crate) mod tests {
                         enable_proximity_boost: bonus,
                         ..crate::parser::parse_query(q, limit)
                     };
-                    if let crate::QueryKind::Phrase { highlight_body, .. } = &mut req.query {
-                        *highlight_body = true;
+                    if let crate::QueryKind::Phrase { highlight, .. } = &mut req.query {
+                        *highlight = true;
                     }
                     let hits = eng.search(&req).hits;
                     hits.into_iter().map(|h| (h.id, h.score, h.snippet)).collect()

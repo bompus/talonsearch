@@ -196,7 +196,7 @@ try {
     ]);
     assertTrue($up === 2, 'upsert 2 docs');
 
-    $synHit = $uds->search('articles', 'writeup', ['highlight_body' => true]);
+    $synHit = $uds->search('articles', 'writeup', ['highlight' => true]);
     assertTrue(($synHit['hits'][0]['id'] ?? 0) === 2, 'UDS synonym match');
 
     $ms = $uds->msearch('articles', [
@@ -292,7 +292,7 @@ try {
 
             $http->persist('articles');
             $http->compact('articles');
-            $after = $live->search('"paid family leave"', ['highlight_body' => true, 'include_docs' => true]);
+            $after = $live->search('"paid family leave"', ['highlight' => true, 'include_docs' => true]);
             assertTrue(($after['hits'][0]['id'] ?? 0) === 1, 'FFI state.shm sees compact');
             assertTrue(str_contains((string) ($after['hits'][0]['snippet'] ?? ''), '<mark>'), 'FFI snippet');
             assertTrue(str_contains((string) ($after['hits'][0]['highlighted_title'] ?? ''), '<mark>'), 'FFI title');

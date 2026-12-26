@@ -86,13 +86,13 @@ describe("talonsearch/handler (Fetch + Node adapters)", () => {
     expect(denied.status).toBe(403);
     expect(denied.headers.get("access-control-allow-origin")).toBe("https://app.example.com");
 
-    // 4. POST structured phrase with highlight_body
+    // 4. POST structured phrase with highlight
     const postResp = await handler(
       new Request("http://localhost/search", {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({
-          query: { kind: "phrase", terms: ["family", "leave"], highlight_body: true },
+          query: { kind: "phrase", terms: ["family", "leave"], highlight: true },
           filter: { tenant_id: 99 },
           limit: 5,
         }),
@@ -122,10 +122,8 @@ describe("talonsearch/handler (Fetch + Node adapters)", () => {
     );
     expect(badPostFilter.status).toBe(400);
 
-    // 7. GET ?highlight_body=true returns highlighted term snippets
-    const snipGet = await handler(
-      new Request("http://localhost/search?q=family&highlight_body=true"),
-    );
+    // 7. GET ?highlight=true returns highlighted term snippets
+    const snipGet = await handler(new Request("http://localhost/search?q=family&highlight=true"));
     expect(snipGet.status).toBe(200);
     const snipData = (await snipGet.json()) as SearchResponse;
     expect(snipData.hits[0]?.snippet).toContain("<mark>family</mark>");
@@ -162,7 +160,7 @@ describe("talonsearch/handler (Fetch + Node adapters)", () => {
         did_you_mean: "family",
       });
     }
-    const fuzzy = { query: { kind: "fuzzy", term: "famliy" }, highlight_body: true };
+    const fuzzy = { query: { kind: "fuzzy", term: "famliy" }, highlight: true };
     expect(await (await handler(post(fuzzy))).json()).toHaveProperty(
       "hits.0.snippet",
       expect.stringMatching(/<mark>family<\/mark>/i),
@@ -243,7 +241,7 @@ describe("talonsearch/handler (Fetch + Node adapters)", () => {
     // 9. GET parity for sort_by, custom snippet tags, field weights, and fail-closed POST types
     const getExtended = await handler(
       new Request(
-        "http://localhost/search?q=family&sort_by=id_desc&highlight_body=true&highlight_pre=[[&highlight_post=]]&w_title=5&w_body=1",
+        "http://localhost/search?q=family&sort_by=id_desc&highlight=true&highlight_pre=[[&highlight_post=]]&w_title=5&w_body=1",
       ),
     );
     expect(getExtended.status).toBe(200);
@@ -255,7 +253,7 @@ describe("talonsearch/handler (Fetch + Node adapters)", () => {
       ["exact_total=1", "need_exact_total"],
       ["facets=1", "need_facets"],
       ["proximity=0", "enable_proximity_boost"],
-      ["snippets=1", "highlight_body"],
+      ["snippets=1", "highlight"],
       ["sort_by=year:desc", "year_desc"],
       ["sort_by=id:asc", "id_asc"],
     ] as const) {
@@ -505,7 +503,7 @@ describe("talonsearch/handler (Fetch + Node adapters)", () => {
       { kind: "infix", needle: "eav" },
       { kind: "infix_terms", needles: ["eav"] },
     ]) {
-      const body = JSON.stringify({ query, highlight_body: true });
+      const body = JSON.stringify({ query, highlight: true });
       const res = await handler(new Request("http://localhost/search", { method: "POST", body }));
       const { hits } = (await res.json()) as SearchResponse;
       expect(hits[0]?.snippet).toContain("<mark>");

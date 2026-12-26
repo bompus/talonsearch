@@ -1591,7 +1591,7 @@ mod tests {
                 terms: vec!["handbook".into()],
                 require_all: false,
                 field_mask: FieldMask::All,
-                highlight_body: false,
+                highlight: false,
             },
             limit: 10,
             need_exact_total: true,
@@ -1683,7 +1683,7 @@ mod tests {
                 terms: vec!["handbook".into()],
                 require_all: false,
                 field_mask: FieldMask::All,
-                highlight_body: false,
+                highlight: false,
             },
             filter: FilterSpec {
                 tenant_id: Some(3),
@@ -1899,7 +1899,7 @@ mod tests {
                 terms: vec!["policy".into()],
                 require_all: false,
                 field_mask: FieldMask::All,
-                highlight_body: false,
+                highlight: false,
             },
             limit: 2,
             offset: 2,
@@ -2130,7 +2130,7 @@ mod tests {
                     terms: vec!["registered".into(), "nurse".into()],
                     slop: 0,
                     field_mask: FieldMask::All,
-                    highlight_body: true,
+                    highlight: true,
                 },
                 limit: 5,
                 need_exact_total: true,
@@ -2251,7 +2251,7 @@ mod tests {
                 terms: vec!["pull".into(), "request".into()],
                 slop: 0,
                 field_mask: FieldMask::All,
-                highlight_body: true,
+                highlight: true,
             },
             limit: 5,
             need_exact_total: true,
@@ -2270,7 +2270,7 @@ mod tests {
                 terms: vec!["zephyr".into()],
                 require_all: false,
                 field_mask: FieldMask::All,
-                highlight_body: true,
+                highlight: true,
             },
             limit: 5,
             need_exact_total: true,
@@ -2584,8 +2584,8 @@ mod tests {
         exp_req.highlight_pre = Some("<b>".into());
         exp_req.highlight_post = Some("</b>".into());
         exp_req.snippet_chars = Some(80);
-        if let QueryKind::Terms { ref mut highlight_body, .. } = exp_req.query {
-            *highlight_body = true;
+        if let QueryKind::Terms { ref mut highlight, .. } = exp_req.query {
+            *highlight = true;
         }
         let r_exp = eng.search(&exp_req);
         assert!(!r_exp.hits.is_empty());
@@ -2651,7 +2651,7 @@ mod tests {
                         terms: vec!["paid".into(), "family".into(), "leave".into()],
                         slop,
                         field_mask: FieldMask::All,
-                        highlight_body: false,
+                        highlight: false,
                     };
                     req.field_weights = Some(FieldWeights { title, code: 0.0, body });
                     eng.search(&req).hits
@@ -3064,8 +3064,8 @@ mod tests {
 
         // 1. Multi-term Terms query must center on the densest cluster and wrap ALL matched terms.
         let mut q_multi = parse_query("Tank Dell rejected stale", 5);
-        if let QueryKind::Terms { ref mut highlight_body, .. } = q_multi.query {
-            *highlight_body = true;
+        if let QueryKind::Terms { ref mut highlight, .. } = q_multi.query {
+            *highlight = true;
         }
         q_multi.highlight_pre = Some(">>>".into());
         q_multi.highlight_post = Some("<<<".into());
@@ -3077,11 +3077,11 @@ mod tests {
         assert!(sn.contains(">>>rejected<<<"), "missing rejected highlight: {sn:?}");
         assert!(sn.contains(">>>stale<<<"), "missing stale highlight: {sn:?}");
 
-        // 2. Prefix query (`worktree*`) with highlight_body must produce a highlighted snippet.
+        // 2. Prefix query (`worktree*`) with highlight must produce a highlighted snippet.
         let parsed_pfx = ParsedSearchRequest {
             query: "worktree*".into(),
             limit: 5,
-            highlight_body: true,
+            highlight: true,
             highlight_pre: Some(">>>".into()),
             highlight_post: Some("<<<".into()),
             ..ParsedSearchRequest::default()
@@ -3455,27 +3455,27 @@ mod tests {
 
         // Broad infix OR (>64 distinct terms matching *broadterm*) hits search_or_exact O(N log K) path.
         let mut broad_req = parse_query("*broadterm*", 10);
-        if let QueryKind::Infix { ref mut highlight_body, .. } = broad_req.query {
-            *highlight_body = true;
+        if let QueryKind::Infix { ref mut highlight, .. } = broad_req.query {
+            *highlight = true;
         }
         let broad_res = eng.search(&broad_req);
         assert_eq!(broad_res.hits.len(), 10);
         assert!(
             broad_res.hits[0].snippet.as_deref().is_some_and(|s| s.contains("<mark>broadterm")),
-            "Infix highlight_body must emit <mark> snippet: {:?}",
+            "Infix highlight must emit <mark> snippet: {:?}",
             broad_res.hits[0].snippet
         );
 
-        // Multi-term infix OR & AND snippets (`highlight_body: true`).
+        // Multi-term infix OR & AND snippets (`highlight: true`).
         let mut infix_or = parse_query("*overtime*|*wage*", 5);
-        if let QueryKind::InfixTerms { ref mut highlight_body, .. } = infix_or.query {
-            *highlight_body = true;
+        if let QueryKind::InfixTerms { ref mut highlight, .. } = infix_or.query {
+            *highlight = true;
         }
         let ior_res = eng.search(&infix_or);
         assert_eq!(ior_res.hits.len(), 5);
         assert!(
             ior_res.hits.iter().all(|h| h.snippet.as_deref().is_some_and(|s| s.contains("<mark>"))),
-            "InfixTerms highlight_body must return snippets for every hit"
+            "InfixTerms highlight must return snippets for every hit"
         );
 
         // Compact down to 1 segment and confirm exact MatchAll parity + clean no-op second compact.

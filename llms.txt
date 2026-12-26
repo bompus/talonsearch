@@ -37,7 +37,7 @@ using products = TalonNativeIndex.buildAndOpen<Product>("products.jsonl", "./bui
 const found = products.search("camping", {
   filter: { account_id: 7 },
   include_docs: true,
-  highlight_body: true,
+  highlight: true,
   need_facets: true,
 });
 for (const hit of found.hits) {
@@ -162,16 +162,16 @@ String syntax (`q`):
 - Limits per search, refused with an error beyond them: `1,024` words or substrings (excluded words count), `256` words in a phrase, `64` substrings required together (`*ab* *cd*`)
 
 Structured `QueryKind` (`kind` is lowercase, NOT `type`):
-- `{ "kind": "terms", "terms": ["family", "leave"], "require_all": false, "field_mask": "all" | "title_and_code" | "title" | "code" | "body", "highlight_body": false }`
-- `{ "kind": "phrase", "terms": ["paid", "family", "leave"], "slop": 0, "field_mask": "all", "highlight_body": true }`
-- `{ "kind": "prefix", "prefix": "pol", "field_mask": "all" | "title_and_code" | "title" | "code" | "body", "highlight_body": false }`
-- `{ "kind": "infix", "needle": "ueen", "field_mask": "title_and_code", "highlight_body": false }`
-- `{ "kind": "infix_terms", "needles": ["health", "care"], "require_all": true, "field_mask": "all", "highlight_body": false }`
-- `{ "kind": "fuzzy", "term": "reimbursment", "max_dist": 1, "field_mask": "all", "highlight_body": false }`
+- `{ "kind": "terms", "terms": ["family", "leave"], "require_all": false, "field_mask": "all" | "title_and_code" | "title" | "code" | "body", "highlight": false }`
+- `{ "kind": "phrase", "terms": ["paid", "family", "leave"], "slop": 0, "field_mask": "all", "highlight": true }`
+- `{ "kind": "prefix", "prefix": "pol", "field_mask": "all" | "title_and_code" | "title" | "code" | "body", "highlight": false }`
+- `{ "kind": "infix", "needle": "ueen", "field_mask": "title_and_code", "highlight": false }`
+- `{ "kind": "infix_terms", "needles": ["health", "care"], "require_all": true, "field_mask": "all", "highlight": false }`
+- `{ "kind": "fuzzy", "term": "reimbursment", "max_dist": 1, "field_mask": "all", "highlight": false }`
 - `{ "kind": "match_all" }`
 
 `FilterSpec`: `{ tenant_id?, tenant_ids?, status?, statuses?, exclude_statuses?, category?, categories?, exclude_categories?, year_min?, year_max? }` (unknown keys rejected with `400`). `tenant_id`, `tenant_ids` or your own name for it without a value (`undefined`, `null`, `NaN`, `""`) is an error; leave the key out to search every tenant. Other filters that are `undefined` are left out. In Go, a nil `TenantID` means every tenant.
-`SimpleSearchOptions`: `{ limit?, offset?, filter?, exclude_terms?, field_weights?: { title, code, body }, sort_by?: "relevance" | "year_desc" | "year_asc" | "id_asc" | "id_desc", need_exact_total?, need_facets?, enable_proximity_boost?, highlight_body?, highlight_pre?, highlight_post?, snippet_chars?, include_docs?, explain?, profile?, correct_typos?, suggest_spelling?, strict_syntax? }`.
+`SimpleSearchOptions`: `{ limit?, offset?, filter?, exclude_terms?, field_weights?: { title, code, body }, sort_by?: "relevance" | "year_desc" | "year_asc" | "id_asc" | "id_desc", need_exact_total?, need_facets?, enable_proximity_boost?, highlight?, highlight_pre?, highlight_post?, snippet_chars?, include_docs?, explain?, profile?, correct_typos?, suggest_spelling?, strict_syntax? }`.
 - `offset` skips the first `offset` ranked hits (clamped `0..10_000`; `limit` clamped `1..1000`).
 - `include_docs: true` adds the stored document to each hit as `doc`.
 - `explain: true` adds the score of each word to each hit as `explanation`. When nothing is found, it adds `no_hits: { reason, documents, words: [{ word, documents }], without_excluded?, fields, not_searched? }` to the response: the likely reason in a sentence, and counts of documents that the filter allows.
@@ -181,7 +181,7 @@ Structured `QueryKind` (`kind` is lowercase, NOT `type`):
 - `suggest_spelling: true` leaves the search and its hits as they are, and adds `did_you_mean: "<whole search with such words replaced>"` to the response when there is a better spelling. Show it as a link that searches for that text with the same filter. Not together with `correct_typos` (an error). With a filter, both options only show words of documents that the filter allows, spelled as there.
 - `strict_syntax: true` (with `q`, not in a structured request or a `talonsearch/handler` route) refuses a query with a sign that has no effect: an unknown `@field`, `title:mug`, an open quote, a dangling `AND`, `OR` or `NOT`, `AND` with `OR`, `(a OR b)`, `word~3`, `*a*`. Without it the signs are left out and the words searched. Set it whenever your code writes the query; the error names the piece, its place and what to write.
 - `complete(q, { limit?, filter? })` completes the last word while someone types (two letters or more) and returns whole searches, best first (5; at most 20). Only words, in that form, of documents that the filter allows. Same call in every client, in process and over HTTP; in a `talonsearch/handler` route add `complete=true` to `q`, and it answers `{ completions }`.
-- Unknown options and filter names are errors. In a structured request `highlight_body` goes inside `query`.
+- Unknown options and filter names are errors. In a structured request `highlight` goes inside `query`.
 
 ## `talonsearch.json` + `talonsearch` CLI
 `{"data_dir", "http", "http_unix", "cors_origin", "slow_ms"?, "slow_words"?, "indexes": {"<name>": {<schema settings>, "source": {"url": "$DATABASE_URL", "table" | "query", "every"?, "soft_delete"?, "slot"?, "publication"?}}}}`. Commands: `init [--url]`, `check`, `import <index> <file> [--replace]`, `sync [--rebuild]`, `serve`, `search <index> <query> [--limit <n>]` or `search <index> --request <file or ->` (the JSON body of `POST /indexes/:name/search`), `backup <dir> [index...] [--keep <n>]` (also while serving; files are stored as zstd where that saves a tenth; `bytes` is the size of the index, `stored_bytes` of its files in the backup, `new_bytes` of those added), `list-backups <dir>`, `restore <index> <dir> [--at <utc time>] [--force]`. JSON on stdout (`serve` prints the line `READY` once it answers), messages on stderr, exit 1 on failure or for an option that the command does not use. `talonsearch <command> --help` has an example. `table` follows changes live; `query` or `every` polls. `TalonNativeIndex.fromConfig(name, { readOnly? })` opens an index from it.
@@ -199,7 +199,7 @@ Errors are `{"ok":false,"code":"<machine_code>","error":"<message>"}`.
 - **IDs in TypeScript / HTTP:** `0 <= id <= Number.MAX_SAFE_INTEGER` (`MAX_SAFE_DOC_ID`). A larger number is refused, since JavaScript may have rounded it. For larger IDs, create the index with `id_type: "string"` and use text everywhere. Over HTTP the server does the check, because `TalonHttpClient` sends `Content-Type: application/json; numbers=javascript`; send that too from your own JavaScript. Other clients can use all 64 bits, but JavaScript reads such IDs rounded.
 - `total_hits` can be too low, because a search stops early. Pass `need_exact_total: true` for page counts.
 - Several words mean OR. Write `a AND b`, or `require_all: true` in a structured query. Several `*parts*` mean AND. Nested parentheses and mixed clauses (`"phrase" AND term`) are not supported.
-- `highlight_body: true` adds `highlighted_title` (always the whole title, without marks when it does not match) and `snippet` (the best part of the body, cut at whole words; the start of the body when it does not match, or the code when only that does). Both hold unescaped text and `<mark>...</mark>`: escape before inserting as HTML. `snippet_chars` (24 to 4,096, 180 when left out) counts characters of the text without marks. Marks stand only in the fields that were searched. A document without a title or a body, and `match_all`, have none.
+- `highlight: true` adds `highlighted_title` (always the whole title, without marks when it does not match) and `snippet` (the best part of the body, cut at whole words; the start of the body when it does not match, or the code when only that does). Both hold unescaped text and `<mark>...</mark>`: escape before inserting as HTML. `snippet_chars` (24 to 4,096, 180 when left out) counts characters of the text without marks. Marks stand only in the fields that were searched. A document without a title or a body, and `match_all`, have none.
 - `POST /indexes/:name` with `jsonl_path` needs `--allow-local-import`; an existing index returns `409`.
 
 ## Databases + SQLite

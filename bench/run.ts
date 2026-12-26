@@ -76,7 +76,7 @@ async function run(): Promise<void> {
       fuzzy_typo_ms: measureP50Ms(() => native.search("reimbursment~1")),
       snippet_ms: measureP50Ms(() =>
         native.searchStructured({
-          query: { kind: "phrase", terms: ["registered", "nurse"], highlight_body: true },
+          query: { kind: "phrase", terms: ["registered", "nurse"], highlight: true },
           limit: 20,
         }),
       ),

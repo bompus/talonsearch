@@ -97,7 +97,7 @@ fn one_by_one(query: &QueryKind) -> (FieldMask, Vec<(String, QueryKind)>) {
                 terms: vec![term.clone()],
                 require_all: false,
                 field_mask: *field_mask,
-                highlight_body: false,
+                highlight: false,
             };
             (*field_mask, terms.iter().map(|t| (t.clone(), one(t))).collect())
         }
@@ -107,7 +107,7 @@ fn one_by_one(query: &QueryKind) -> (FieldMask, Vec<(String, QueryKind)>) {
                 terms: vec![term.clone()],
                 slop: 0,
                 field_mask: *field_mask,
-                highlight_body: false,
+                highlight: false,
             };
             (*field_mask, terms.iter().map(|t| (t.clone(), one(t))).collect())
         }
@@ -122,7 +122,7 @@ fn one_by_one(query: &QueryKind) -> (FieldMask, Vec<(String, QueryKind)>) {
                 let one = QueryKind::Infix {
                     needle: needle.clone(),
                     field_mask: *field_mask,
-                    highlight_body: false,
+                    highlight: false,
                 };
                 (format!("*{needle}*"), one)
             };

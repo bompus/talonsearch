@@ -211,7 +211,7 @@ final class TalonNativeIndex
     }
 
     /**
-     * @param array<string, mixed> $options limit, offset, filter, need_exact_total, need_facets, enable_proximity_boost, highlight_body, include_docs, correct_typos, suggest_spelling, strict_syntax
+     * @param array<string, mixed> $options limit, offset, filter, need_exact_total, need_facets, enable_proximity_boost, highlight, include_docs, correct_typos, suggest_spelling, strict_syntax
      * @return array{hits: list<array<string, mixed>>, total_hits: int, facets?: array<string, mixed>|null, corrected?: list<array{word: string, taken_for: string}>, did_you_mean?: string, no_hits?: array<string, mixed>}
      */
     public function search(string $query, array $options = []): array
@@ -232,7 +232,7 @@ final class TalonNativeIndex
         $needExact = (bool) ($options['need_exact_total'] ?? false);
         $needFacets = (bool) ($options['need_facets'] ?? false);
         $proximity = (bool) ($options['enable_proximity_boost'] ?? true);
-        $highlight = (bool) ($options['highlight_body'] ?? false);
+        $highlight = (bool) ($options['highlight'] ?? false);
         $includeDocs = (bool) ($options['include_docs'] ?? false);
         $explain = (bool) ($options['explain'] ?? false);
         $profile = (bool) ($options['profile'] ?? false);
@@ -312,7 +312,7 @@ final class TalonNativeIndex
             'need_exact_total' => $needExact,
             'need_facets' => $needFacets,
             'enable_proximity_boost' => $proximity,
-            'highlight_body' => $highlight,
+            'highlight' => $highlight,
             'include_docs' => $includeDocs,
             'explain' => $explain,
             'profile' => $profile,

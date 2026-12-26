@@ -86,7 +86,7 @@ function searchRound(idxDir: string, docs: number) {
     Q9_snippet: measureP50Us(
       () =>
         native.searchStructured({
-          query: { kind: "phrase", terms: ["registered", "nurse"], highlight_body: true },
+          query: { kind: "phrase", terms: ["registered", "nurse"], highlight: true },
           limit: 20,
         }),
       30,
@@ -156,7 +156,7 @@ async function serverRound(tmp: string, dataDir: string) {
       Q9_snippet: await measureAsyncP50Us(
         () =>
           http.searchStructured("bench", {
-            query: { kind: "phrase", terms: ["registered", "nurse"], highlight_body: true },
+            query: { kind: "phrase", terms: ["registered", "nurse"], highlight: true },
             limit: 20,
           }),
         20,

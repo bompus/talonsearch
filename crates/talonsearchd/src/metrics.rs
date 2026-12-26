@@ -125,18 +125,16 @@ impl SlowLog {
             return;
         }
         let (words, fields, highlight) = match &req.query {
-            QueryKind::Terms { terms, field_mask, highlight_body, .. }
-            | QueryKind::Phrase { terms, field_mask, highlight_body, .. } => {
-                (terms.len(), *field_mask, *highlight_body)
+            QueryKind::Terms { terms, field_mask, highlight, .. }
+            | QueryKind::Phrase { terms, field_mask, highlight, .. } => {
+                (terms.len(), *field_mask, *highlight)
             }
-            QueryKind::InfixTerms { needles, field_mask, highlight_body, .. } => {
-                (needles.len(), *field_mask, *highlight_body)
+            QueryKind::InfixTerms { needles, field_mask, highlight, .. } => {
+                (needles.len(), *field_mask, *highlight)
             }
-            QueryKind::Prefix { field_mask, highlight_body, .. }
-            | QueryKind::Infix { field_mask, highlight_body, .. }
-            | QueryKind::Fuzzy { field_mask, highlight_body, .. } => {
-                (1, *field_mask, *highlight_body)
-            }
+            QueryKind::Prefix { field_mask, highlight, .. }
+            | QueryKind::Infix { field_mask, highlight, .. }
+            | QueryKind::Fuzzy { field_mask, highlight, .. } => (1, *field_mask, *highlight),
             QueryKind::MatchAll => (0, FieldMask::All, false),
         };
         let mut slow = SlowSearch {
@@ -308,7 +306,7 @@ mod tests {
             query: QueryKind::Prefix {
                 prefix: word.to_owned(),
                 field_mask: FieldMask::Title,
-                highlight_body: false,
+                highlight: false,
             },
             filter: FilterSpec { tenant_id: Some(7), ..FilterSpec::default() },
             ..SearchRequest::default()
