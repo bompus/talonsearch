@@ -20,13 +20,15 @@ const MOST_AT_ONCE: usize = 64;
 const TIME_TO_READ: Duration = Duration::from_secs(300);
 pub(crate) const PACKED_TYPE: &str = "Content-Type: application/octet-stream";
 
-/// A large answer, of which the first piece is made.
+/// An answer over `PIECE`, of which the first piece is made.
 pub(crate) struct Answer {
     found: MatchingIds,
     is_packed: bool,
     /// How long the packed form is.
     length: u64,
     piece: Vec<u8>,
+    /// Whether others follow the first piece.
+    more: bool,
     /// Set by the request that asks.
     pub(crate) close: bool,
     pub(crate) is_http_10: bool,
@@ -111,7 +113,8 @@ pub(crate) fn dispatch(
         length = 8 * (head.len() as u64 + found.left());
         out.extend(head.iter().flat_map(|word| word.to_ne_bytes()));
     }
-    if next_piece(&mut found, is_packed, out) {
+    let more = next_piece(&mut found, is_packed, out);
+    if more || out.len() > PIECE {
         let before = reg.id_answers.fetch_add(1, Ordering::AcqRel);
         let place = ConnGuard(Arc::clone(&reg.id_answers));
         if before >= MOST_AT_ONCE {
@@ -127,6 +130,7 @@ pub(crate) fn dispatch(
             is_packed,
             length,
             piece: std::mem::take(out),
+            more,
             close: false,
             is_http_10: false,
             _place: place,
@@ -179,8 +183,7 @@ impl Answer {
             }
             Ok(())
         };
-        // The first piece is only made when others follow.
-        let mut more = true;
+        let mut more = self.more;
         // In one piece with what goes around it, as TCP can hold small writes back.
         let mut frame = head;
         loop {
@@ -210,7 +213,7 @@ impl Answer {
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
-    use talonsearch_core::{DocInput, IndexSchema, TalonEngine};
+    use talonsearch_core::{DocInput, IdType, IndexSchema, TalonEngine};
 
     /// What a client gets: the head, and the body without what goes around its chunks.
     fn read(raw: &[u8]) -> (String, Vec<u8>) {
@@ -253,7 +256,17 @@ mod tests {
             }
             assert!(next_piece(&mut found, is_packed, &mut piece));
             let place = ConnGuard(Arc::new(AtomicUsize::new(1)));
-            Answer { found, is_packed, length, piece, close: false, is_http_10, _place: place }
+            let more = true;
+            Answer {
+                found,
+                is_packed,
+                length,
+                piece,
+                more,
+                close: false,
+                is_http_10,
+                _place: place,
+            }
         };
         let mut out = Vec::new();
         assert!(answer(false, false).send(&mut out, Some("https://a.test")).unwrap());
@@ -326,5 +339,76 @@ mod tests {
             assert!(gave_up.elapsed() < Duration::from_secs(2), "{:?}", gave_up.elapsed());
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A server that is asked over sockets of its own, with an index `a`.
+    #[cfg(unix)]
+    struct Server {
+        reg: Arc<IndexRegistry>,
+        runtime: Arc<crate::ServerRuntime>,
+        dir: std::path::PathBuf,
+    }
+
+    #[cfg(unix)]
+    impl Server {
+        fn new(name: &str, schema: IndexSchema, docs: Vec<DocInput>) -> Self {
+            let dir = std::env::temp_dir().join(format!("talon_{name}_{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            let slow = crate::metrics::SlowLog::new(None, false);
+            let reg = IndexRegistry::open(dir.clone(), false, false, Vec::new(), None, slow);
+            let reg = Arc::new(reg.unwrap());
+            let index = reg.create_or_build("a", schema, None, 1).unwrap();
+            index.upsert_batch_live(docs).unwrap();
+            index.flush_l0(1).unwrap();
+            let runtime = crate::ServerRuntime::start(Arc::clone(&reg)).unwrap();
+            Self { reg, runtime, dir }
+        }
+
+        /// The head and the body of the answer to `GET /indexes/a/ids`.
+        fn get(&self, query: &str, header: &str) -> (String, Vec<u8>) {
+            use std::io::Read;
+            let (mut client, server) = std::os::unix::net::UnixStream::pair().unwrap();
+            self.runtime.accept_stream(crate::ConnStream::Unix(server));
+            let head = format!("GET /indexes/a/ids?{query} HTTP/1.1\r\nConnection: close\r\n");
+            client.write_all(format!("{head}{header}\r\n").as_bytes()).unwrap();
+            let mut raw = Vec::new();
+            client.read_to_end(&mut raw).unwrap();
+            read(&raw)
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for Server {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    /// Also one whose last piece is what makes it large, as it can keep a thread as long as any other.
+    #[cfg(unix)]
+    #[test]
+    fn every_answer_over_64_kib_needs_a_place() {
+        let packed = "Accept: application/octet-stream\r\n";
+        let docs = (0..9_000).map(|id| DocInput { id, ..DocInput::default() }).collect();
+        let numbers = Server::new("places", IndexSchema::default(), docs);
+        let key = |i| format!("{i:0>500}");
+        let docs = (0..300).map(|i| DocInput { id: i, key: key(i), ..DocInput::default() });
+        let schema = IndexSchema { id_type: IdType::String, ..IndexSchema::default() };
+        let texts = Server::new("places_texts", schema, docs.collect());
+        // 32 bytes come before the IDs.
+        let most = (PIECE - 32) / 8;
+        for (places, over) in [(0, "200 OK"), (MOST_AT_ONCE, "503 Service Unavailable")] {
+            numbers.reg.id_answers.store(places, Ordering::Relaxed);
+            texts.reg.id_answers.store(places, Ordering::Relaxed);
+            let (head, body) = numbers.get(&format!("q=*&limit={most}"), packed);
+            assert!(head.contains("200 OK") && body.len() == PIECE, "{} {head}", body.len());
+            let (head, body) = numbers.get(&format!("q=*&limit={}", most + 1), packed);
+            assert!(head.contains(over), "{head}");
+            assert!(places > 0 || body.len() == PIECE + 8, "{} {head}", body.len());
+            let (head, body) = texts.get("q=*", "");
+            assert!(head.contains(over), "{head}");
+            let answer: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert!(places > 0 || answer["ids"].as_array().unwrap().len() == 300);
+        }
     }
 }

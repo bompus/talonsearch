@@ -24,8 +24,9 @@ use std::sync::Arc;
 
 /// IDs that a segment hands out at once.
 const BLOCK: usize = 4_096;
-/// Documents whose text IDs one thread reads at once.
-const TEXTS: usize = 512;
+/// Documents whose text IDs one thread reads at once. Each can have 512 bytes, and so many for each
+/// thread are in memory for every answer under way.
+const TEXTS: usize = 64;
 /// With fewer matches than one in this many documents, sorting them is faster than going through all
 /// documents in the order of their IDs.
 const FEW: u64 = 64;
