@@ -1388,3 +1388,45 @@ fn an_explanation_adds_up_in_every_order() {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+#[test]
+fn a_pattern_marks_every_form_of_its_words_and_nothing_in_a_field_without_weight() {
+    let docs = [DocInput {
+        id: 1,
+        title: "Leaving early".into(),
+        body: "They leave, and leavings stay".into(),
+        ..DocInput::default()
+    }];
+    for flush in [false, true] {
+        let (dir, engine) = engine_with("combined_forms", &docs, flush);
+        let weights = FieldWeights { title: 1.0, code: 1.0, body: 0.0 };
+        for (query, field_weights, title, body) in [
+            (
+                "leavin* AND earl*",
+                None,
+                "<mark>Leaving</mark> <mark>early</mark>",
+                "They <mark>leave</mark>, and <mark>leavings</mark> stay",
+            ),
+            (
+                "@body *eavin* AND the*",
+                None,
+                "Leaving early",
+                "<mark>They</mark> <mark>leave</mark>, and <mark>leavings</mark> stay",
+            ),
+            (
+                "leavin* AND earl*",
+                Some(weights),
+                "<mark>Leaving</mark> <mark>early</mark>",
+                "They leave, and leavings stay",
+            ),
+        ] {
+            let mut req = SearchRequest { field_weights, ..parse_query(query, 10) };
+            req.query.set_highlight(true);
+            let hit = engine.search(&req).unwrap().hits.remove(0);
+            assert_eq!(hit.highlighted_title.as_deref(), Some(title), "{query}");
+            assert_eq!(hit.snippet.as_deref(), Some(body), "{query}");
+        }
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
