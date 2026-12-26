@@ -1,6 +1,7 @@
 use crate::analyzer::{damerau_levenshtein_bounded, Analyzer};
 use crate::codec::{bm25f_score_from_qtf, from_whole_score, idf, pack_bm25f_tf, whole_score};
 use crate::doc::{DocInput, FacetCounts, FieldMask, FieldWeights, FilterSpec, SortBy};
+use crate::query::{ScoreWindow, WINDOW, WINDOW_LAST};
 use crate::schema::IndexSchema;
 use crate::segment::pack_status_key;
 use crc32fast::Hasher as Crc32;
@@ -8,7 +9,7 @@ use parking_lot::{Mutex, RwLock, RwLockReadGuard};
 use rayon::prelude::*;
 use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet, FxHasher};
 use serde::{Deserialize, Serialize};
-use std::borrow::Cow;
+use std::cmp::Ordering as Order;
 use std::fmt;
 use std::fs::{File, OpenOptions};
 use std::hash::Hasher;
@@ -185,15 +186,27 @@ impl L0Part<'_> {
         self.customers.get(&customer).map_or(0, |n| n - gone.unwrap_or(&0))
     }
 
-    /// The slots that a search leaves out.
-    fn excluded<'a>(&self, exclude: L0Exclude<'a>) -> Cow<'a, FxHashSet<u32>> {
+    /// Whether a search leaves out the document at each place. Empty when it leaves out none.
+    fn excluded(&self, exclude: L0Exclude<'_>) -> Vec<bool> {
+        let mut out = Vec::new();
+        let mut add = |place: u32| {
+            if out.is_empty() {
+                out.resize(self.docs.len(), false);
+            }
+            if let Some(excluded) = out.get_mut(place as usize) {
+                *excluded = true;
+            }
+        };
         match exclude {
-            L0Exclude::Slots(slots) => Cow::Borrowed(slots),
+            L0Exclude::Slots(slots) => {
+                slots.iter().filter_map(|slot| slot.checked_sub(self.base)).for_each(add);
+            }
             L0Exclude::Stems(stems) => {
                 let lists = stems.iter().filter_map(|st| self.postings.get(st));
-                Cow::Owned(lists.flatten().map(|p| self.base + p.local_idx()).collect())
+                lists.flatten().for_each(|p| add(p.local_idx()));
             }
         }
+        out
     }
 }
 
@@ -838,8 +851,12 @@ impl L0Memtable {
 
     /// The slots of the documents that have any of `stems`.
     pub(crate) fn slots_with_any(&self, stems: &[String]) -> FxHashSet<u32> {
-        let parts = self.read();
-        parts.iter().flat_map(|p| p.excluded(L0Exclude::Stems(stems)).into_owned()).collect()
+        let mut slots = FxHashSet::default();
+        for part in self.read().iter() {
+            let lists = stems.iter().filter_map(|st| part.postings.get(st));
+            slots.extend(lists.flatten().map(|p| part.base + p.local_idx()));
+        }
+        slots
     }
 
     #[expect(
@@ -857,6 +874,7 @@ impl L0Memtable {
         field_weights: Option<FieldWeights>,
         enable_proximity_boost: bool,
         total_corpus_docs: u32,
+        sort_by: SortBy,
         limit: usize,
         facets_out: Option<&mut FacetCounts>,
     ) -> (Vec<L0Hit>, u64) {
@@ -865,98 +883,85 @@ impl L0Memtable {
         }
         let parts = self.read();
         let do_prox = enable_proximity_boost && (2..=16).contains(&stems.len());
-        let (mut out, mut total) = (Vec::new(), 0u64);
+        let (mut page, mut total) = (Page::new(sort_by, limit), 0u64);
         let mut facets = facets_out.is_some().then(FacetCounter::default);
-        for guard in parts.iter() {
-            let excluded = guard.excluded(exclude);
-            let mut idf_sum = 0.0f32;
-            let mut doc_scores: FxHashMap<u32, (f32, usize)> = FxHashMap::default();
-            let mut matched_lists: Vec<&[L0Posting]> =
-                Vec::with_capacity(if do_prox { stems.len() } else { 0 });
-            for (si, stem) in stems.iter().enumerate() {
-                if let Some(plist) = guard.postings.get(stem) {
-                    let term_idf = term_idfs
-                        .and_then(|s| s.get(si).copied())
-                        .unwrap_or_else(|| idf(total_corpus_docs.max(1), parts.live_df(stem)));
-                    idf_sum += term_idf;
-                    if do_prox {
-                        matched_lists.push(plist.as_slice());
-                    }
-                    for p in plist {
-                        if !excluded.is_empty() && excluded.contains(&(guard.base + p.local_idx()))
-                        {
-                            continue;
-                        }
-                        let pass_mask = match field_mask {
-                            FieldMask::All => true,
-                            FieldMask::TitleAndCode => (p.packed_tf() & 1) != 0,
-                            FieldMask::Title => (p.packed_tf() & 2) != 0,
-                            FieldMask::Code => {
-                                guard.positions_of(p).iter().any(|&ep| (ep & 3) == 1)
-                            }
-                            FieldMask::Body => {
-                                guard.positions_of(p).iter().any(|&ep| (ep & 3) == 2)
-                            }
-                        };
-                        if !pass_mask {
-                            continue;
-                        }
-                        if !guard.allows(p.local_idx(), filter) {
-                            continue;
-                        }
-                        let sc = if let Some(fw) = field_weights {
-                            let fw = fw.sanitized();
-                            let (tf_t, tf_c, tf_b) = count_field_tfs(guard.positions_of(p));
-                            let s = bm25f_weighted_score(term_idf, tf_t, tf_c, tf_b, fw);
-                            if s <= 0.0 {
-                                continue;
-                            }
-                            s
-                        } else {
-                            bm25f_score_from_qtf(term_idf, p.packed_tf())
-                        };
-                        doc_scores
-                            .entry(p.local_idx())
-                            .and_modify(|e| {
-                                e.0 += sc;
-                                e.1 += 1;
-                            })
-                            .or_insert((sc, 1));
-                    }
-                }
+        for part in parts.iter() {
+            let wanted = Wanted::new(part, filter, exclude, field_mask, field_weights);
+            let list = |(i, stem): (usize, &String)| {
+                let list = part.postings.get(stem)?;
+                let known = term_idfs.and_then(|idfs| idfs.get(i).copied());
+                let new = || idf(total_corpus_docs.max(1), parts.live_df(stem));
+                Some((list.as_slice(), known.unwrap_or_else(new)))
+            };
+            let lists: Vec<Rest<'_>> = stems.iter().enumerate().filter_map(list).collect();
+            if lists.is_empty() || (require_all && lists.len() < stems.len()) {
+                continue;
             }
-            let can_prox = do_prox && matched_lists.len() == stems.len();
-            let mut pos_slices: Vec<&[u32]> =
-                Vec::with_capacity(if can_prox { stems.len() } else { 0 });
-            out.reserve(doc_scores.len().min(limit.max(1)));
-            for (idx, (mut sc, matched)) in doc_scores {
-                if !require_all || matched == stems.len() {
-                    total += 1;
-                    if can_prox && matched == stems.len() {
-                        pos_slices.clear();
-                        for pl in &matched_lists {
-                            if let Ok(pi) = pl.binary_search_by_key(&idx, |&p| p.local_idx()) {
-                                pos_slices.push(guard.positions_of(&pl[pi]));
-                            }
-                        }
-                        if pos_slices.len() == stems.len() {
-                            if let Some(wf) = best_weighted_proximity_masked(&pos_slices, 0b111) {
-                                sc += 0.85 * idf_sum * wf;
-                            }
-                        }
-                    }
-                    let doc = &guard.docs[idx as usize].doc;
-                    if let Some(facets) = &mut facets {
-                        facets.add(doc);
-                    }
-                    out.push((L0Hit::new(guard.base + idx, doc, sc, None), canonical_key(doc)));
+            // The most that words close together add: this times 3, in the title.
+            let near = 0.85 * lists.iter().map(|(_, idf)| idf).sum::<f32>();
+            let can_prox = do_prox && lists.len() == stems.len();
+            let mut positions: Vec<&[u32]> = Vec::new();
+            let mut hit = |place: u32, mut score: f32, matched: usize| {
+                if require_all && matched < stems.len() {
+                    return;
                 }
+                total += 1;
+                let doc = &part.docs[place as usize].doc;
+                if let Some(facets) = &mut facets {
+                    facets.add(doc);
+                }
+                if can_prox && matched == stems.len() && page.takes(score + near * 3.0) {
+                    positions.clear();
+                    for (list, _) in &lists {
+                        if let Ok(i) = list.binary_search_by_key(&place, |p| p.local_idx()) {
+                            positions.push(part.positions_of(&list[i]));
+                        }
+                    }
+                    if let Some(factor) = best_weighted_proximity_masked(&positions, 0b111) {
+                        score += near * factor;
+                    }
+                }
+                page.offer(part.base + place, doc, score, None);
+            };
+            if let [(list, idf)] = lists[..] {
+                for &p in list {
+                    if let Some(score) = wanted.score(p, idf) {
+                        hit(p.local_idx(), score, 1);
+                    }
+                }
+                continue;
+            }
+            if lists.iter().map(|(list, _)| list.len()).sum::<usize>() <= FEW_POSTINGS {
+                let mut found: Vec<(u32, f32)> = Vec::with_capacity(FEW_POSTINGS);
+                for &(list, idf) in &lists {
+                    let scored = |&p: &L0Posting| Some((p.local_idx(), wanted.score(p, idf)?));
+                    found.extend(list.iter().filter_map(scored));
+                }
+                // Keeps the order of the words, because the last bits of a sum depend on it.
+                found.sort_by_key(|&(place, _)| place);
+                for of_doc in found.chunk_by(|a, b| a.0 == b.0) {
+                    hit(of_doc[0].0, of_doc.iter().map(|f| f.1).sum(), of_doc.len());
+                }
+                continue;
+            }
+            let mut rest = lists.clone();
+            let mut window = ScoreWindow::default();
+            while let Some(base) = next_window(rest.iter()) {
+                for list in &mut rest {
+                    let idf = list.1;
+                    for &p in take_window(list, base) {
+                        if let Some(score) = wanted.score(p, idf) {
+                            window.add((p.local_idx() - base) as usize, score, 0);
+                        }
+                    }
+                }
+                window.drain(|slot, score, matched, _| hit(base + slot, score, matched as usize));
             }
         }
         if let (Some(out), Some(facets)) = (facets_out, facets) {
             *out = facets.finish();
         }
-        (best_hits(out, limit), total)
+        (page.finish(), total)
     }
 
     /// Strict AND across synonym groups on L0: every group must match at least one stem. A group
@@ -975,6 +980,7 @@ impl L0Memtable {
         exclude: L0Exclude<'_>,
         field_weights: Option<FieldWeights>,
         total_corpus_docs: u32,
+        sort_by: SortBy,
         limit: usize,
         facets_out: Option<&mut FacetCounts>,
     ) -> (Vec<L0Hit>, u64) {
@@ -982,93 +988,60 @@ impl L0Memtable {
             return (Vec::new(), 0);
         }
         let parts = self.read();
-        let fw_sanitized = field_weights.map(FieldWeights::sanitized);
-        let (mut out, mut total) = (Vec::new(), 0u64);
+        let (mut page, mut total) = (Page::new(sort_by, limit), 0u64);
         let mut facets = facets_out.is_some().then(FacetCounter::default);
-        'parts: for guard in parts.iter() {
-            let excluded = guard.excluded(exclude);
-            let mut group_scores: Vec<FxHashMap<u32, f32>> = Vec::with_capacity(groups.len());
-
-            for g in groups {
-                let mut gmap: FxHashMap<u32, f32> = FxHashMap::default();
-                for &i in g {
-                    let Some(plist) = guard.postings.get(&flat_stems[i]) else {
-                        continue;
-                    };
-                    let term_idf =
-                        term_idfs.and_then(|idfs| idfs.get(i).copied()).unwrap_or_else(|| {
-                            idf(total_corpus_docs.max(1), parts.live_df(&flat_stems[i]))
-                        });
-                    for p in plist {
-                        if !excluded.is_empty() && excluded.contains(&(guard.base + p.local_idx()))
-                        {
-                            continue;
-                        }
-                        let pass_mask = match field_mask {
-                            FieldMask::All => true,
-                            FieldMask::TitleAndCode => (p.packed_tf() & 1) != 0,
-                            FieldMask::Title => (p.packed_tf() & 2) != 0,
-                            FieldMask::Code => {
-                                guard.positions_of(p).iter().any(|&ep| (ep & 3) == 1)
-                            }
-                            FieldMask::Body => {
-                                guard.positions_of(p).iter().any(|&ep| (ep & 3) == 2)
-                            }
-                        };
-                        if !pass_mask {
-                            continue;
-                        }
-                        if !guard.allows(p.local_idx(), filter) {
-                            continue;
-                        }
-                        let sc = if let Some(fw) = fw_sanitized {
-                            let (tf_t, tf_c, tf_b) = count_field_tfs(guard.positions_of(p));
-                            let s = bm25f_weighted_score(term_idf, tf_t, tf_c, tf_b, fw);
-                            if s <= 0.0 {
-                                continue;
-                            }
-                            s
-                        } else {
-                            bm25f_score_from_qtf(term_idf, p.packed_tf())
-                        };
-                        gmap.entry(p.local_idx()).and_modify(|e| *e = e.max(sc)).or_insert(sc);
-                    }
-                }
-                if gmap.is_empty() {
-                    continue 'parts;
-                }
-                group_scores.push(gmap);
+        for part in parts.iter() {
+            let wanted = Wanted::new(part, filter, exclude, field_mask, field_weights);
+            let list = |&i: &usize| {
+                let list = part.postings.get(&flat_stems[i])?;
+                let known = term_idfs.and_then(|idfs| idfs.get(i).copied());
+                let new = || idf(total_corpus_docs.max(1), parts.live_df(&flat_stems[i]));
+                Some((list.as_slice(), known.unwrap_or_else(new)))
+            };
+            let mut lists: Vec<Vec<Rest<'_>>> =
+                groups.iter().map(|g| g.iter().filter_map(list).collect()).collect();
+            if lists.iter().any(Vec::is_empty) {
+                continue;
             }
-
-            let fewest = group_scores.iter().min_by_key(|g| g.len()).unwrap();
-            out.reserve(fewest.len().min(limit.max(1)));
-            for &idx in fewest.keys() {
-                // In whole numbers, as in segments, so that equal docs tie exactly in any order.
-                let mut total_sc = 0u128;
-                let mut ok = true;
-                for gm in &group_scores {
-                    if let Some(&sc) = gm.get(&idx) {
-                        total_sc += whole_score(sc);
-                    } else {
-                        ok = false;
-                        break;
+            let mut window = ScoreWindow::default();
+            // For each document of a window, how many groups it has so far, and the sum of their scores.
+            // In whole numbers, as in segments, so that equal docs tie exactly in any order.
+            let mut sums = vec![(0usize, 0u128); WINDOW];
+            while let Some(base) = next_window(lists.iter().flatten()) {
+                for (before, group) in lists.iter_mut().enumerate() {
+                    for list in group {
+                        let idf = list.1;
+                        for &p in take_window(list, base) {
+                            let slot = (p.local_idx() - base) as usize;
+                            if sums[slot].0 == before {
+                                if let Some(score) = wanted.score(p, idf) {
+                                    window.raise(slot, score);
+                                }
+                            }
+                        }
                     }
+                    window.drain(|slot, score, _, _| {
+                        let sum = &mut sums[slot as usize];
+                        *sum = (before + 1, sum.1 + whole_score(score));
+                    });
                 }
-                if ok {
-                    total += 1;
-                    let doc = &guard.docs[idx as usize].doc;
-                    if let Some(facets) = &mut facets {
-                        facets.add(doc);
+                for (place, sum) in (base..).zip(&mut sums) {
+                    let (matched, score) = std::mem::take(sum);
+                    if matched == groups.len() {
+                        total += 1;
+                        let doc = &part.docs[place as usize].doc;
+                        if let Some(facets) = &mut facets {
+                            facets.add(doc);
+                        }
+                        page.offer(part.base + place, doc, from_whole_score(score), None);
                     }
-                    let hit = L0Hit::new(guard.base + idx, doc, from_whole_score(total_sc), None);
-                    out.push((hit, canonical_key(doc)));
                 }
             }
         }
         if let (Some(out), Some(facets)) = (facets_out, facets) {
             *out = facets.finish();
         }
-        (best_hits(out, limit), total)
+        (page.finish(), total)
     }
 
     #[expect(clippy::too_many_arguments, reason = "L0 phrase scorer with slop and exclusions")]
@@ -1082,6 +1055,7 @@ impl L0Memtable {
         filter: &FilterSpec,
         exclude: L0Exclude<'_>,
         total_corpus_docs: u32,
+        sort_by: SortBy,
         limit: usize,
         facets_out: Option<&mut FacetCounts>,
     ) -> (Vec<L0Hit>, u64) {
@@ -1090,7 +1064,7 @@ impl L0Memtable {
         }
         let field_weights = field_weights.map(FieldWeights::sanitized);
         let parts = self.read();
-        let (mut out, mut total) = (Vec::new(), 0u64);
+        let (mut page, mut total) = (Page::new(sort_by, limit), 0u64);
         let mut facets = facets_out.is_some().then(FacetCounter::default);
         'parts: for guard in parts.iter() {
             let score_of = |idf: f32, p: &L0Posting| match field_weights {
@@ -1100,7 +1074,7 @@ impl L0Memtable {
                 }
                 None => bm25f_score_from_qtf(idf, p.packed_tf()),
             };
-            let excluded = guard.excluded(exclude);
+            let wanted = Wanted::new(guard, filter, exclude, field_mask, field_weights);
             let mut lists: Vec<&[L0Posting]> = Vec::with_capacity(stems.len());
             let mut idfs: Vec<f32> = Vec::with_capacity(stems.len());
             let n_docs = total_corpus_docs.max(1);
@@ -1118,11 +1092,7 @@ impl L0Memtable {
             let mut term_pos: Vec<&[u32]> = Vec::with_capacity(stems.len());
             for p0 in lists[0] {
                 let target = p0.local_idx();
-                if !excluded.is_empty() && excluded.contains(&(guard.base + target)) {
-                    continue;
-                }
-                let entry = &guard.docs[target as usize];
-                if !guard.allows(target, filter) {
+                if !wanted.allows(target) {
                     continue;
                 }
                 let mut matched = true;
@@ -1161,14 +1131,12 @@ impl L0Memtable {
                     };
                     if let Some((in_title, first_body_pos)) = found {
                         total += 1;
+                        let doc = &guard.docs[target as usize].doc;
                         if let Some(facets) = &mut facets {
-                            facets.add(&entry.doc);
+                            facets.add(doc);
                         }
                         let boost = if in_title { 2.5 } else { 1.0 };
-                        let doc = &entry.doc;
-                        let hit =
-                            L0Hit::new(guard.base + target, doc, score * boost, first_body_pos);
-                        out.push((hit, canonical_key(doc)));
+                        page.offer(guard.base + target, doc, score * boost, first_body_pos);
                     }
                 }
             }
@@ -1176,7 +1144,7 @@ impl L0Memtable {
         if let (Some(out), Some(facets)) = (facets_out, facets) {
             *out = facets.finish();
         }
-        (best_hits(out, limit), total)
+        (page.finish(), total)
     }
 
     pub fn search_match_all(
@@ -1191,40 +1159,25 @@ impl L0Memtable {
             return (Vec::new(), 0);
         }
         let parts = self.read();
-        let (mut out, mut total) = (Vec::new(), 0u64);
+        let sort_by = if sort_by == SortBy::Relevance { SortBy::IdAsc } else { sort_by };
+        let (mut page, mut total) = (Page::new(sort_by, limit), 0u64);
         let mut facets = facets_out.is_some().then(FacetCounter::default);
         for part in parts.iter() {
-            let excluded = part.excluded(exclude);
+            let wanted = Wanted::new(part, filter, exclude, FieldMask::All, None);
             for (place, entry) in (0..).zip(&part.docs) {
-                let slot = part.base + place;
-                if !excluded.is_empty() && excluded.contains(&slot) {
-                    continue;
+                if wanted.allows(place) {
+                    total += 1;
+                    if let Some(facets) = &mut facets {
+                        facets.add(&entry.doc);
+                    }
+                    page.offer(part.base + place, &entry.doc, 1.0, None);
                 }
-                if !part.allows(place, filter) {
-                    continue;
-                }
-                total += 1;
-                if let Some(facets) = &mut facets {
-                    facets.add(&entry.doc);
-                }
-                out.push(L0Hit::new(slot, &entry.doc, 1.0, None));
             }
         }
-        let cmp = |a: &L0Hit, b: &L0Hit| match sort_by {
-            SortBy::YearDesc => b.year.cmp(&a.year).then_with(|| a.id.cmp(&b.id)),
-            SortBy::YearAsc => a.year.cmp(&b.year).then_with(|| a.id.cmp(&b.id)),
-            SortBy::IdDesc => b.id.cmp(&a.id),
-            SortBy::Relevance | SortBy::IdAsc => a.id.cmp(&b.id),
-        };
-        if out.len() > limit {
-            out.select_nth_unstable_by(limit, cmp);
-            out.truncate(limit);
-        }
-        out.sort_by(cmp);
         if let (Some(out), Some(facets)) = (facets_out, facets) {
             *out = facets.finish();
         }
-        (out, total)
+        (page.finish(), total)
     }
 
     pub fn collect_prefix_stems(
@@ -1319,16 +1272,71 @@ pub(crate) fn canonical_key(doc: &DocInput) -> CanonicalKey {
     (doc.tenant_id, pack_status_key(&doc.status), u32::MAX - doc.year, doc.id)
 }
 
-fn best_hits(mut hits: Vec<(L0Hit, CanonicalKey)>, limit: usize) -> Vec<L0Hit> {
-    let cmp = |a: &(L0Hit, CanonicalKey), b: &(L0Hit, CanonicalKey)| {
-        b.0.score.total_cmp(&a.0.score).then_with(|| a.1.cmp(&b.1))
-    };
-    if hits.len() > limit {
-        hits.select_nth_unstable_by(limit, cmp);
-        hits.truncate(limit);
+/// The best `limit` hits so far, in the order asked for.
+struct Page {
+    sort_by: SortBy,
+    limit: usize,
+    hits: Vec<(L0Hit, CanonicalKey)>,
+    /// The last hit of a full page. Whatever comes after it needs no look.
+    last: Option<(L0Hit, CanonicalKey)>,
+}
+
+impl Page {
+    const fn new(sort_by: SortBy, limit: usize) -> Self {
+        Self { sort_by, limit, hits: Vec::new(), last: None }
     }
-    hits.sort_by(cmp);
-    hits.into_iter().map(|(h, _)| h).collect()
+
+    fn order(&self, a: &(L0Hit, CanonicalKey), b: &(L0Hit, CanonicalKey)) -> Order {
+        let ((a, a_key), (b, b_key)) = (a, b);
+        match self.sort_by {
+            SortBy::Relevance => b.score.total_cmp(&a.score).then_with(|| a_key.cmp(b_key)),
+            SortBy::YearDesc => b.year.cmp(&a.year).then_with(|| a.id.cmp(&b.id)),
+            SortBy::YearAsc => a.year.cmp(&b.year).then_with(|| a.id.cmp(&b.id)),
+            SortBy::IdAsc => a.id.cmp(&b.id),
+            SortBy::IdDesc => b.id.cmp(&a.id),
+        }
+    }
+
+    /// Whether a hit with this score can still get on the page.
+    #[inline]
+    fn takes(&self, score: f32) -> bool {
+        self.sort_by != SortBy::Relevance || self.last.is_none_or(|(last, _)| score >= last.score)
+    }
+
+    #[inline]
+    fn offer(&mut self, slot: u32, doc: &DocInput, score: f32, body_pos: Option<u32>) {
+        if !self.takes(score) {
+            return;
+        }
+        let by_score = self.sort_by == SortBy::Relevance;
+        let key = if by_score { canonical_key(doc) } else { CanonicalKey::default() };
+        let hit = (L0Hit::new(slot, doc, score, body_pos), key);
+        if self.last.is_some_and(|last| self.order(&hit, &last) == Order::Greater) {
+            return;
+        }
+        self.hits.push(hit);
+        if self.hits.len() >= self.limit.saturating_mul(2).max(64) {
+            self.cut();
+            self.last = self.hits.iter().copied().max_by(|a, b| self.order(a, b));
+        }
+    }
+
+    /// Leaves the best `limit` hits, in any order.
+    fn cut(&mut self) {
+        if self.hits.len() > self.limit {
+            let mut hits = std::mem::take(&mut self.hits);
+            hits.select_nth_unstable_by(self.limit, |a, b| self.order(a, b));
+            hits.truncate(self.limit);
+            self.hits = hits;
+        }
+    }
+
+    fn finish(mut self) -> Vec<L0Hit> {
+        self.cut();
+        let mut hits = std::mem::take(&mut self.hits);
+        hits.sort_by(|a, b| self.order(a, b));
+        hits.into_iter().map(|(hit, _)| hit).collect()
+    }
 }
 
 /// Counts the documents of each value that a search can be narrowed to.
@@ -1366,6 +1374,85 @@ impl<'a> FacetCounter<'a> {
             years: sorted(self.years, |k| k),
         }
     }
+}
+
+/// What a search asks of each document in one table.
+struct Wanted<'a> {
+    part: &'a L0Part<'a>,
+    all_live: bool,
+    /// `None` when it allows every document.
+    filter: Option<&'a FilterSpec>,
+    excluded: Vec<bool>,
+    field_mask: FieldMask,
+    field_weights: Option<FieldWeights>,
+}
+
+impl<'a> Wanted<'a> {
+    fn new(
+        part: &'a L0Part<'a>,
+        filter: &'a FilterSpec,
+        exclude: L0Exclude<'_>,
+        field_mask: FieldMask,
+        field_weights: Option<FieldWeights>,
+    ) -> Self {
+        Self {
+            part,
+            all_live: part.len() == part.docs.len(),
+            filter: (!filter.is_empty()).then_some(filter),
+            excluded: part.excluded(exclude),
+            field_mask,
+            field_weights: field_weights.map(FieldWeights::sanitized),
+        }
+    }
+
+    #[inline]
+    fn allows(&self, place: u32) -> bool {
+        !self.excluded.get(place as usize).is_some_and(|&excluded| excluded)
+            && (self.all_live || self.part.is_live(place))
+            && self.filter.is_none_or(|f| f.matches_doc(&self.part.docs[place as usize].doc))
+    }
+
+    /// The score of a word in a document, unless the document or the field it is in is not wanted.
+    #[inline]
+    fn score(&self, p: L0Posting, term_idf: f32) -> Option<f32> {
+        let in_field = |field| self.part.positions_of(&p).iter().any(|&at| at & 3 == field);
+        let in_fields = match self.field_mask {
+            FieldMask::All => true,
+            FieldMask::TitleAndCode => p.packed_tf() & 1 != 0,
+            FieldMask::Title => p.packed_tf() & 2 != 0,
+            FieldMask::Code => in_field(1),
+            FieldMask::Body => in_field(2),
+        };
+        if !in_fields || !self.allows(p.local_idx()) {
+            return None;
+        }
+        let Some(weights) = self.field_weights else {
+            return Some(bm25f_score_from_qtf(term_idf, p.packed_tf()));
+        };
+        let (title, code, body) = count_field_tfs(self.part.positions_of(&p));
+        let score = bm25f_weighted_score(term_idf, title, code, body, weights);
+        (score > 0.0).then_some(score)
+    }
+}
+
+/// Up to this many postings in all are sorted in less time than a `ScoreWindow` takes to make.
+const FEW_POSTINGS: usize = 64;
+
+/// The rest of a word's list, and the weight of the word.
+type Rest<'a> = (&'a [L0Posting], f32);
+
+/// The first place of the window that holds the next document of any list.
+fn next_window<'a>(lists: impl Iterator<Item = &'a Rest<'a>>) -> Option<u32> {
+    let next = lists.map(|(list, _)| list.first().map_or(u32::MAX, |p| p.local_idx()));
+    ScoreWindow::next_base(next, u32::MAX)
+}
+
+/// Takes the postings of the window that starts at `base` from a list.
+fn take_window<'a>(list: &mut Rest<'a>, base: u32) -> &'a [L0Posting] {
+    let (here, rest) =
+        list.0.split_at(list.0.partition_point(|p| p.local_idx() <= base + WINDOW_LAST));
+    list.0 = rest;
+    here
 }
 
 /// What a write or a frame of the WAL does.

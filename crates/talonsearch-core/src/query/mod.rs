@@ -14,6 +14,7 @@ pub(crate) use complete::complete;
 pub(crate) use filter::add_live_ids;
 pub use filter::build_filter_bitmap;
 pub use pages::HitPages;
+pub(crate) use scorers::{ScoreWindow, WINDOW, WINDOW_LAST};
 
 use self::cursor::{
     just_below, Cutoff, InternalHit, PostingCursor, ScoredDoc, ScoredMeta, SharedBest,
@@ -752,7 +753,6 @@ fn rank(
 
             if !l0_empty && !flat_stems.is_empty() {
                 let mut l0_fc = req.need_facets.then(FacetCounts::default);
-                let l0_lim = if custom_sort { usize::MAX } else { fetch_limit };
                 let (l0_hits, l0_total) = if *require_all && has_syn && groups.len() >= 2 {
                     let at = |st: &String| flat_stems.iter().position(|f| f == st);
                     let groups: Vec<Vec<usize>> =
@@ -766,7 +766,8 @@ fn rank(
                         l0_exclude,
                         req.field_weights,
                         total_corpus_docs,
-                        l0_lim,
+                        req.sort_by,
+                        fetch_limit,
                         l0_fc.as_mut(),
                     )
                 } else {
@@ -780,7 +781,8 @@ fn rank(
                         req.field_weights,
                         req.enable_proximity_boost && !has_syn,
                         total_corpus_docs,
-                        l0_lim,
+                        req.sort_by,
+                        fetch_limit,
                         l0_fc.as_mut(),
                     )
                 };
@@ -855,7 +857,6 @@ fn rank(
 
                 if !l0_empty {
                     let mut l0_fc = req.need_facets.then(FacetCounts::default);
-                    let l0_lim = if custom_sort { usize::MAX } else { fetch_limit };
                     let (l0_hits, l0_total) = l0.search_phrase(
                         &stems,
                         *slop,
@@ -865,7 +866,8 @@ fn rank(
                         &req.filter,
                         l0_exclude,
                         total_corpus_docs,
-                        l0_lim,
+                        req.sort_by,
+                        fetch_limit,
                         l0_fc.as_mut(),
                     );
                     total_hits += l0_total;
@@ -1784,7 +1786,6 @@ fn execute_expanded_multi(
         expanded.filter(|e| !e.memory_stems.is_empty())
     {
         let mut l0_fc = need_facets.then(FacetCounts::default);
-        let l0_lim = if custom_sort { usize::MAX } else { fetch_limit };
         let (l0_hits, l0_total) = l0.search_terms(
             &memory_stems,
             Some(&memory_idfs),
@@ -1795,7 +1796,8 @@ fn execute_expanded_multi(
             field_weights,
             false,
             total_corpus_docs,
-            l0_lim,
+            sort_by,
+            fetch_limit,
             l0_fc.as_mut(),
         );
         *total_hits += l0_total;
@@ -1904,7 +1906,6 @@ fn execute_infix_and_multi(
         expanded.filter(|e| !e.memory_stems.is_empty())
     {
         let mut l0_fc = need_facets.then(FacetCounts::default);
-        let l0_lim = if custom_sort { usize::MAX } else { fetch_limit };
         let (l0_hits, l0_total) = l0.search_synonym_and(
             &in_memory,
             &memory_stems,
@@ -1914,7 +1915,8 @@ fn execute_infix_and_multi(
             L0Exclude::Stems(exclude_stems),
             field_weights,
             total_corpus_docs,
-            l0_lim,
+            sort_by,
+            fetch_limit,
             l0_fc.as_mut(),
         );
         *total_hits += l0_total;

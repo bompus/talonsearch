@@ -2553,8 +2553,8 @@ impl SegmentScores {
 const MAX_SKIPPING_TERMS: usize = 5;
 
 /// Docs scored together by [`ScoreWindow`]. Its arrays stay inside the CPU's first-level cache.
-const WINDOW: usize = 4096;
-const WINDOW_LAST: u32 = WINDOW as u32 - 1;
+pub(crate) const WINDOW: usize = 4096;
+pub(crate) const WINDOW_LAST: u32 = WINDOW as u32 - 1;
 
 /// A bit for each doc of a window.
 #[derive(Clone, Copy)]
@@ -2592,7 +2592,7 @@ impl SlotSet {
 
 /// Scores for `WINDOW` consecutive docs in flat arrays, so that adding one term's score to a doc
 /// needs neither a hash table nor a merge of all the lists.
-struct ScoreWindow {
+pub(crate) struct ScoreWindow {
     scores: Box<[f32; WINDOW]>,
     /// Matched terms, above two bits: a bit is set when some term is *not* in the title, or not in
     /// the title or code.
@@ -2613,13 +2613,13 @@ impl Default for ScoreWindow {
 impl ScoreWindow {
     /// First doc of the window that holds the lowest of `docs`, or `None` when all are past `hi`.
     /// An exhausted cursor reports `u32::MAX`.
-    fn next_base(docs: impl Iterator<Item = u32>, hi: u32) -> Option<u32> {
+    pub(crate) fn next_base(docs: impl Iterator<Item = u32>, hi: u32) -> Option<u32> {
         let doc = docs.min()?;
         (doc != u32::MAX && doc <= hi).then_some(doc & !WINDOW_LAST)
     }
 
     #[inline]
-    fn add(&mut self, slot: usize, score: f32, field_flags: u32) {
+    pub(crate) fn add(&mut self, slot: usize, score: f32, field_flags: u32) {
         self.seen.insert(slot);
         self.scores[slot] += score;
         self.matched[slot] = (self.matched[slot] + 4) | (!field_flags & 3);
@@ -2627,13 +2627,13 @@ impl ScoreWindow {
 
     /// Keeps the highest score a doc is given instead of their sum.
     #[inline]
-    fn raise(&mut self, slot: usize, score: f32) {
+    pub(crate) fn raise(&mut self, slot: usize, score: f32) {
         self.seen.insert(slot);
         self.scores[slot] = self.scores[slot].max(score);
     }
 
     /// Calls `hit(slot, score, matched terms, field flags all terms share)` in doc order and empties the window.
-    fn drain(&mut self, mut hit: impl FnMut(u32, f32, u32, u8)) {
+    pub(crate) fn drain(&mut self, mut hit: impl FnMut(u32, f32, u32, u8)) {
         for (i, word) in self.seen.0.iter_mut().enumerate() {
             let mut bits = std::mem::take(word);
             while bits != 0 {
