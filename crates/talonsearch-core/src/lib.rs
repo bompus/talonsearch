@@ -426,6 +426,33 @@ impl fmt::Debug for EngineCore {
 
 type LoadedSegments = (Vec<ManifestSegment>, Vec<Arc<MmapSegment>>, Vec<RoaringBitmap>);
 
+/// Where the `talonsearch` command keeps the index in `root_dir` while it puts a new one in its place.
+pub fn previous_dir(root_dir: &Path) -> std::io::Result<PathBuf> {
+    let root_dir = std::path::absolute(root_dir)?;
+    let mut name = std::ffi::OsString::from(".");
+    name.push(root_dir.file_name().unwrap_or_default());
+    name.push(".previous");
+    Ok(root_dir.with_file_name(name))
+}
+
+/// Fails when a new index in `root_dir` would hide the one that a stopped rebuild or restore has
+/// left in `previous_dir`.
+fn refuse_set_aside(root_dir: &Path) -> std::io::Result<()> {
+    let previous = previous_dir(root_dir)?;
+    if root_dir.join("manifest.json").exists() || !previous.join("manifest.json").exists() {
+        return Ok(());
+    }
+    let name = root_dir.file_name().unwrap_or_default().display();
+    Err(std::io::Error::new(
+        ErrorKind::AlreadyExists,
+        format!(
+            "a rebuild or restore of '{}' was stopped halfway, or is still running, and the index is in '{}'; to put it back, type `talonsearch search {name} word` where talonsearch.json is, or to begin a new one, delete that directory",
+            root_dir.display(),
+            previous.display()
+        ),
+    ))
+}
+
 impl TalonEngine {
     fn bootstrap_and_open(
         root_dir: &Path,
@@ -452,9 +479,13 @@ impl TalonEngine {
         Self::open_with_held_lock(root_dir, Some(writer_flock))
     }
 
-    /// Refuses a directory that holds an index, and clears what an unfinished build left. The
-    /// caller holds the writer lock.
-    fn prepare_new(root_dir: &Path) -> std::io::Result<()> {
+    /// Makes the directory of a new index, takes its writer lock, and clears what an unfinished build
+    /// left. Refuses a directory that holds an index, or whose index is set aside.
+    fn claim_new(root_dir: &Path) -> std::io::Result<File> {
+        // Also before the directory is made, which would be in the way of the index set aside.
+        refuse_set_aside(root_dir)?;
+        fs::create_dir_all(root_dir)?;
+        let writer_flock = EngineCore::acquire_writer_lock(root_dir)?;
         if root_dir.join("manifest.json").exists() {
             return Err(std::io::Error::new(
                 ErrorKind::AlreadyExists,
@@ -464,9 +495,10 @@ impl TalonEngine {
                 ),
             ));
         }
+        refuse_set_aside(root_dir)?;
         match fs::remove_file(root_dir.join("l0.wal")) {
             Err(e) if e.kind() != ErrorKind::NotFound => Err(e),
-            _ => Ok(()),
+            _ => Ok(writer_flock),
         }
     }
 
@@ -474,9 +506,7 @@ impl TalonEngine {
     /// index manifest already exists at `root_dir` (use `open_or_create` for idempotent open).
     pub fn create_empty(root_dir: &Path, schema: IndexSchema) -> std::io::Result<Self> {
         schema.validate().map_err(invalid_input)?;
-        fs::create_dir_all(root_dir)?;
-        let writer_flock = EngineCore::acquire_writer_lock(root_dir)?;
-        Self::prepare_new(root_dir)?;
+        let writer_flock = Self::claim_new(root_dir)?;
         build_empty_segment(&root_dir.join("seg_1"), &schema)?;
         Self::bootstrap_and_open(root_dir, schema, vec!["seg_1".to_owned()], writer_flock)
     }
@@ -507,9 +537,7 @@ impl TalonEngine {
         num_threads: usize,
     ) -> std::io::Result<(Self, SegmentMeta)> {
         schema.validate().map_err(invalid_input)?;
-        fs::create_dir_all(root_dir)?;
-        let writer_flock = EngineCore::acquire_writer_lock(root_dir)?;
-        Self::prepare_new(root_dir)?;
+        let writer_flock = Self::claim_new(root_dir)?;
         if !schema.is_plain() {
             let input = std::io::BufReader::new(source::open_unpacked(jsonl_path)?);
             build_empty_segment(&root_dir.join("seg_1"), &schema)?;
@@ -602,9 +630,7 @@ impl TalonEngine {
         num_threads: usize,
     ) -> std::io::Result<(Self, SegmentMeta)> {
         schema.validate().map_err(invalid_input)?;
-        fs::create_dir_all(root_dir)?;
-        let writer_flock = EngineCore::acquire_writer_lock(root_dir)?;
-        Self::prepare_new(root_dir)?;
+        let writer_flock = Self::claim_new(root_dir)?;
         let meta = build_segment_from_docs(docs, &root_dir.join("seg_1"), &schema, num_threads)?;
         let eng =
             Self::bootstrap_and_open(root_dir, schema, vec!["seg_1".to_owned()], writer_flock)?;

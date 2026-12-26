@@ -5,6 +5,7 @@ import fs from "node:fs";
 import net from "node:net";
 import path from "node:path";
 import { TalonHttpClient } from "../src/http.ts";
+import { TalonNativeIndex } from "../src/native-bun.ts";
 import { BIN, exe, freePort, project, run, until } from "./cli.ts";
 
 describe("backup and restore", () => {
@@ -865,6 +866,7 @@ describe("rebuild", () => {
     fs.writeFileSync(path.join(dir, "a.jsonl"), '{"id":1,"title":"kept"}\n');
     expect(run(dir, ["import", "a", "a.jsonl"]).code).toBe(0);
     const data = path.join(dir, "talonsearch-data");
+    const config = path.join(dir, "talonsearch.json");
     fs.writeFileSync(path.join(dir, "a.jsonl"), '{"id":2,"title":"added"}\n');
     for (const command of [
       ["search", "a", "kept"],
@@ -872,6 +874,9 @@ describe("rebuild", () => {
       ["import", "a", "a.jsonl"],
     ]) {
       fs.renameSync(path.join(data, "a"), path.join(data, ".a.previous"));
+      expect(() => TalonNativeIndex.fromConfig("a", { config })).toThrow(
+        "talonsearch search a word",
+      );
       expect(run(dir, command).err).toContain("restored `a`");
     }
     expect(run(dir, ["search", "a", "kept"]).json.total_hits).toBe(1);

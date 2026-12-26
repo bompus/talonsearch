@@ -226,6 +226,27 @@ impl Config {
         self.data_dir.join(format!(".{}.previous", idx.name))
     }
 
+    /// The finished new index, until it is in place. While it is there, what is in `dir_of` is not it.
+    fn next_of(&self, idx: &IndexConfig) -> PathBuf {
+        self.data_dir.join(format!(".{}.next", idx.name))
+    }
+
+    /// Fails when another program created the index while the old one was set aside, since either can
+    /// have documents that the other lacks.
+    fn refuse_two(&self, idx: &IndexConfig) -> io::Result<()> {
+        let (dir, prev) = (self.dir_of(idx), self.previous_of(idx));
+        // In this order, a swap that goes on meanwhile is not taken for one that was stopped.
+        if prev.exists() && dir.join("manifest.json").exists() && self.next_of(idx).exists() {
+            return Err(fail(format!(
+                "another program created `{}` while a rebuild or restore was replacing it, so there are two. To get back the index from before, type `rm -r \"{}\"`. To keep the one that was created, type `rm -r \"{}\"`. Then run this again",
+                idx.name,
+                dir.display(),
+                prev.display()
+            )));
+        }
+        Ok(())
+    }
+
     /// Held while an index is opened for writing, rebuilt or restored, since the last two replace
     /// its directory and with it the lock of its writer.
     pub(crate) fn lock(&self, idx: &IndexConfig) -> io::Result<File> {
@@ -242,7 +263,8 @@ impl Config {
     /// Finishes or undoes a rebuild that was stopped halfway, and refuses a directory that holds
     /// something other than an index.
     pub(crate) fn recover(&self, idx: &IndexConfig) -> io::Result<()> {
-        let (dir, prev) = (self.dir_of(idx), self.previous_of(idx));
+        self.refuse_two(idx)?;
+        let (dir, prev, next) = (self.dir_of(idx), self.previous_of(idx), self.next_of(idx));
         if dir.join("manifest.json").exists() {
             // The new index is in place, so only the cleanup was missed.
             if prev.exists() {
@@ -251,15 +273,20 @@ impl Config {
                 sync_dir(&self.data_dir)?;
                 remove_previous(&prev);
             }
-            return Ok(());
-        }
-        refuse_foreign(&dir)?;
-        if prev.join("manifest.json").exists() {
-            if dir.exists() {
-                fs::remove_dir_all(&dir)?;
+        } else {
+            refuse_foreign(&dir)?;
+            if prev.join("manifest.json").exists() {
+                if dir.exists() {
+                    fs::remove_dir_all(&dir)?;
+                }
+                fs::rename(&prev, &dir)?;
+                eprintln!("talonsearch: restored `{}` after an interrupted rebuild", idx.name);
             }
-            fs::rename(&prev, &dir)?;
-            eprintln!("talonsearch: restored `{}` after an interrupted rebuild", idx.name);
+        }
+        // Last, as it tells whose index is in `dir`.
+        if next.exists() {
+            refuse_foreign(&next)?;
+            fs::remove_dir_all(&next)?;
         }
         Ok(())
     }
@@ -267,6 +294,7 @@ impl Config {
     /// Where the index is, for a command that only reads it, or nothing when it was never built. Puts
     /// back one that a stopped rebuild or restore left aside.
     pub(crate) fn built(&self, idx: &IndexConfig) -> io::Result<Option<PathBuf>> {
+        self.refuse_two(idx)?;
         let dir = self.dir_of(idx);
         let is_there = || dir.join("manifest.json").exists();
         if !is_there() && self.previous_of(idx).join("manifest.json").exists() {
@@ -276,42 +304,50 @@ impl Config {
         Ok(is_there().then_some(dir))
     }
 
-    /// Moves the finished index in `next` to the place of `idx`. Stopping halfway leaves the old one
+    /// Moves the finished index in `new` to the place of `idx`. Stopping halfway leaves the old one
     /// in `previous_of`, and `recover` puts it back. `old` is the lock that keeps writers out of it.
     pub(crate) fn swap_in(
         &self,
         idx: &IndexConfig,
-        next: &Path,
+        new: &Path,
         old: Option<File>,
     ) -> io::Result<()> {
-        let (dir, prev) = (self.dir_of(idx), self.previous_of(idx));
+        let (dir, prev, next) = (self.dir_of(idx), self.previous_of(idx), self.next_of(idx));
         for d in [&dir, &prev] {
             refuse_foreign(d)?;
         }
-        // Windows does not move a directory with an open file.
-        let old = old.filter(|_| cfg!(unix));
-        if dir.exists() {
-            fs::rename(&dir, &prev)?;
-        }
-        if let Err(e) = fs::rename(next, &dir) {
-            if !prev.exists() || fs::rename(&prev, &dir).is_ok() {
-                return Err(e);
-            }
-            // Another program has made something there. `recover` would take that for the new index
-            // and delete the old one.
-            let kept = self.data_dir.join(format!(".{}.kept", idx.name));
-            let kept = fs::rename(&prev, &kept).map_or(prev, |()| kept);
+        if dir.exists() && prev.exists() {
             return Err(fail(format!(
-                "another program has created {}; the old index is in {}: {e}",
-                dir.display(),
-                kept.display()
+                "{} is left from an earlier rebuild or restore; delete it and try again",
+                prev.display()
             )));
         }
+        // Windows does not move a directory with an open file.
+        let old = old.filter(|_| cfg!(unix));
+        stop_point(1);
+        fs::rename(new, &next)?;
+        stop_point(2);
+        if dir.exists() {
+            fs::rename(&dir, &prev).inspect_err(|_| {
+                let _ = fs::rename(&next, new);
+            })?;
+        }
+        stop_point(3);
+        if let Err(e) = fs::rename(&next, &dir) {
+            if !prev.exists() || fs::rename(&prev, &dir).is_ok() {
+                let _ = fs::rename(&next, new);
+                return Err(e);
+            }
+            self.refuse_two(idx)?;
+            return Err(e);
+        }
+        stop_point(4);
         sync_dir(&self.data_dir)?;
         drop(old);
         if prev.exists() {
             remove_previous(&prev);
         }
+        stop_point(5);
         Ok(())
     }
 
@@ -365,6 +401,17 @@ pub(crate) fn in_use(dir: &Path, e: io::Error) -> io::Error {
     )
 }
 
+/// Lets a test stop a swap here, as a kill would.
+#[cfg_attr(not(test), expect(clippy::missing_const_for_fn, reason = "only tests use it"))]
+fn stop_point(at: u8) {
+    #[cfg(test)]
+    if tests::STOP_AT.get() == at {
+        std::panic::resume_unwind(Box::new("stopped"));
+    }
+    #[cfg(not(test))]
+    let _ = at;
+}
+
 /// The new index is in place, so a failure here is only space that the next `recover` frees.
 fn remove_previous(prev: &Path) {
     if let Err(e) = fs::remove_dir_all(prev) {
@@ -403,6 +450,93 @@ pub(crate) fn changed_settings(built: &IndexSchema, wanted: &IndexSchema) -> Vec
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::backup;
+    use std::cell::Cell;
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+    use talonsearch_core::{DocInput, SyncReport};
+
+    thread_local! {
+        /// Which `stop_point` stops.
+        pub(super) static STOP_AT: Cell<u8> = const { Cell::new(0) };
+    }
+
+    /// A rebuild or restore of an index of 1 document into one of 2, stopped at each step, with
+    /// another program that opens or makes the index before the command runs again.
+    #[test]
+    fn a_stopped_swap_never_loses_an_index() {
+        let root = std::env::temp_dir().join(format!("talon_swap_{}", std::process::id()));
+        let docs = |ids: std::ops::Range<u64>| -> Vec<DocInput> {
+            ids.map(|id| DocInput { id, title: "mug".into(), ..DocInput::default() }).collect()
+        };
+        let count = |eng: &TalonEngine| eng.sizes().documents;
+        for (restore, at, keep_theirs) in
+            [false, true].into_iter().flat_map(|r| (1..=5).map(move |at| (r, at, None))).chain(
+                [false, true].into_iter().flat_map(|r| [(r, 3, Some(false)), (r, 3, Some(true))]),
+            )
+        {
+            let case = format!("restore {restore}, stopped at {at}, theirs {keep_theirs:?}");
+            let _ = fs::remove_dir_all(&root);
+            fs::create_dir_all(&root).unwrap();
+            let cfg =
+                Config::parse(br#"{"data_dir": "data", "indexes": {"a": {}}}"#, &root).unwrap();
+            let idx = cfg.index("a").unwrap();
+            let (dir, prev) = (cfg.dir_of(idx), cfg.previous_of(idx));
+            assert_eq!(talonsearch_core::previous_dir(&dir).unwrap(), prev);
+            let store = backup::Store::new(root.join("saved").to_str().unwrap()).unwrap();
+            let eng = cfg.open(idx).unwrap();
+            eng.upsert(docs(2..4)).unwrap();
+            backup::take(&cfg, idx, &store, None).unwrap();
+            eng.delete_live(3).unwrap();
+            drop(eng);
+
+            STOP_AT.set(at);
+            let stopped = catch_unwind(AssertUnwindSafe(|| {
+                if restore {
+                    backup::restore(&cfg, idx, &store, None, true).map(|_| ())
+                } else {
+                    crate::rebuild(&cfg, idx, false, |eng| {
+                        eng.upsert(docs(2..4))
+                            .map(|_| SyncReport { written: 2, ..SyncReport::default() })
+                    })
+                    .map(|_| ())
+                }
+            }));
+            STOP_AT.set(0);
+            assert!(stopped.is_err(), "{case}");
+
+            let whole = if at <= 3 { 1 } else { 2 };
+            if let Some(keep_theirs) = keep_theirs {
+                // Such as a copy of the files, which nothing can refuse.
+                drop(
+                    TalonEngine::create_empty(&root.join("theirs"), IndexSchema::default())
+                        .unwrap(),
+                );
+                fs::rename(root.join("theirs"), &dir).unwrap();
+                for _ in 0..2 {
+                    let e = cfg.open(idx).expect_err(&case).to_string();
+                    assert!(e.contains(&format!("rm -r \"{}\"", dir.display())), "{case}: {e}");
+                    assert!(e.contains(&format!("rm -r \"{}\"", prev.display())), "{case}: {e}");
+                    assert_eq!(cfg.built(idx).unwrap_err().to_string(), e);
+                }
+                fs::remove_dir_all(if keep_theirs { &prev } else { &dir }).unwrap();
+                assert_eq!(count(&cfg.open(idx).unwrap()), usize::from(!keep_theirs), "{case}");
+            } else {
+                let theirs = TalonEngine::open_or_create(&dir, IndexSchema::default());
+                if at == 3 {
+                    let e = theirs.expect_err(&case).to_string();
+                    assert!(e.contains("talonsearch search a word"), "{case}: {e}");
+                    assert!(TalonEngine::create_empty(&dir, IndexSchema::default()).is_err());
+                    assert!(!dir.exists(), "{case}");
+                } else {
+                    assert_eq!(count(&theirs.unwrap()), whole, "{case}");
+                }
+                assert_eq!(cfg.built(idx).unwrap(), Some(dir), "{case}");
+                assert_eq!(count(&cfg.open(idx).unwrap()), whole, "{case}");
+            }
+            assert!(!prev.exists() && !cfg.next_of(idx).exists(), "{case}");
+        }
+        fs::remove_dir_all(&root).unwrap();
+    }
 
     fn parse(s: &str) -> io::Result<Config> {
         Config::parse(s.as_bytes(), Path::new("/srv/app"))
