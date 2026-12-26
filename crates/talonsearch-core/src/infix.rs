@@ -19,9 +19,9 @@ use zstd::bulk::Decompressor;
 
 const MAGIC: u32 = 0x544C_4936;
 const PART_BLOCKS: usize = 8;
-/// How many numbers the header has: the magic, how many spellings there are, and how long each of
-/// the sections is that follow it.
-const HEADER: usize = 9;
+/// How many numbers the header has: the magic, a checksum of the rest of the header and the first
+/// section, how many spellings there are, and how long each of the sections is that follow it.
+const HEADER: usize = 10;
 
 /// A spelling's term, shifted left by one, with the lowest bit set for one in a title or code.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -121,17 +121,20 @@ impl InfixDict {
             let why = "infix.zst is of another version; build the index again";
             return Err(io::Error::new(io::ErrorKind::InvalidData, why));
         }
-        let count = number(1)? as usize;
+        let count = number(2)? as usize;
         let mut sections: [Range<usize>; 7] = Default::default();
         let mut start = HEADER * 4;
         for (at, section) in sections.iter_mut().enumerate() {
-            let end = start + number(at + 2)? as usize;
+            let end = start + number(at + 3)? as usize;
             *section = start..end;
             start = end;
         }
         let parts = count.div_ceil(PART_BLOCKS * FC_BLOCK);
         if start != mmap.len() || sections[0].len() != parts * 4 {
             return Err(damaged("its length is wrong"));
+        }
+        if number(1)? != crc32fast::hash(&mmap[8..sections[0].end]) {
+            return Err(damaged("its header is not what was written"));
         }
         let parts = std::iter::repeat_with(OnceLock::new).take(parts).collect();
         Ok(Self { mmap, count, sections, keys: OnceLock::new(), parts, grams: Default::default() })
@@ -286,7 +289,12 @@ impl InfixDict {
     fn grams(&self, table: usize) -> &Grams {
         let read = || {
             let raw = zstd::decode_all(self.section(3 + 2 * table))?;
-            let (mut cur, mut key, mut end) = (0, 0, 0);
+            // The lists themselves are not packed.
+            let sum = crc32fast::hash(self.section(4 + 2 * table)).to_le_bytes();
+            if raw.get(..4).is_some_and(|wanted| wanted != sum) {
+                return Err(damaged("the lists of its letters are not what was written"));
+            }
+            let (mut cur, mut key, mut end) = (4, 0, 0);
             let mut grams = Grams::default();
             while cur < raw.len() {
                 key += read_varint(&raw, &mut cur);
@@ -397,13 +405,17 @@ impl NewInfixDict {
         }
         let mut out = Vec::with_capacity(HEADER * 4 + total);
         out.extend_from_slice(&MAGIC.to_le_bytes());
+        out.extend_from_slice(&[0; 4]);
         out.extend_from_slice(&(self.len() as u32).to_le_bytes());
         for section in &sections {
             out.extend_from_slice(&(section.len() as u32).to_le_bytes());
         }
+        let checked = 8..HEADER * 4 + sections[0].len();
         for section in sections {
             out.extend_from_slice(&section);
         }
+        let sum = crc32fast::hash(&out[checked]);
+        out[4..8].copy_from_slice(&sum.to_le_bytes());
         Ok(out)
     }
 
@@ -478,7 +490,8 @@ impl NewInfixDict {
             (lengths, lists)
         };
         let packed: Vec<_> = all.par_chunk_by(|a, b| a.0 >> 10 == b.0 >> 10).map(pack).collect();
-        let (mut keys, mut lists, mut before) = (Vec::new(), Vec::new(), 0);
+        // First the checksum of the lists.
+        let (mut keys, mut lists, mut before) = (vec![0; 4], Vec::new(), 0);
         for (lengths, some) in packed {
             for (key, length) in lengths {
                 write_varint(key - before, &mut keys);
@@ -487,6 +500,7 @@ impl NewInfixDict {
             }
             lists.extend_from_slice(&some);
         }
+        keys[..4].copy_from_slice(&crc32fast::hash(&lists).to_le_bytes());
         Ok((pack_checked(&keys)?, lists))
     }
 
@@ -576,11 +590,14 @@ mod tests {
         (0..count).map(&mut word).collect()
     }
 
-    fn open(words: &BTreeMap<Vec<u8>, Spelling>, name: &str) -> InfixDict {
+    fn bytes_of(words: &BTreeMap<Vec<u8>, Spelling>) -> Vec<u8> {
         let text: Vec<_> = words.keys().map(|w| std::str::from_utf8(w).unwrap()).collect();
-        let new = NewInfixDict::new(&text, words.values().copied().collect());
+        NewInfixDict::new(&text, words.values().copied().collect()).pack().unwrap()
+    }
+
+    fn open(words: &BTreeMap<Vec<u8>, Spelling>, name: &str) -> InfixDict {
         let path = std::env::temp_dir().join(format!("talon_{name}_{}", std::process::id()));
-        std::fs::write(&path, new.pack().unwrap()).unwrap();
+        std::fs::write(&path, bytes_of(words)).unwrap();
         let infix = InfixDict::open_file(&File::open(&path).unwrap()).unwrap();
         std::fs::remove_file(&path).unwrap();
         infix
@@ -633,6 +650,38 @@ mod tests {
                 assert_eq!(infix.lookup(word), Some(*spelling));
             }
         }
+    }
+
+    #[test]
+    fn one_wrong_byte_is_noticed() {
+        let all = words(300, 3);
+        let right = bytes_of(&all);
+        let path = std::env::temp_dir().join(format!("talon_infix_byte_{}", std::process::id()));
+        for at in 4..right.len() {
+            let mut bytes = right.clone();
+            bytes[at] ^= 1;
+            std::fs::write(&path, bytes).unwrap();
+            let Ok(infix) = InfixDict::open_file(&File::open(&path).unwrap()) else {
+                continue;
+            };
+            let mut seen = 0;
+            let read = infix.for_each(|word, spelling| {
+                assert_eq!(all.get(word), Some(&spelling), "byte {at}");
+                seen += 1;
+            });
+            // Not all bytes are of the spellings themselves.
+            assert!(read.is_err() || seen == all.len(), "byte {at}");
+            let has = |block: &u32| {
+                let mut has = false;
+                infix.for_each_in_block(*block as usize, 0..usize::MAX, |w, _| {
+                    has |= w.windows(2).any(|w| w == b"ab");
+                });
+                has
+            };
+            let blocks = infix.blocks_with(b"ab", false);
+            assert!(blocks.is_empty() || read.is_err() || blocks.iter().all(has), "byte {at}");
+        }
+        std::fs::remove_file(&path).unwrap();
     }
 
     #[test]

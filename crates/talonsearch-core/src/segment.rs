@@ -3776,7 +3776,7 @@ mod tests {
             let path = sources.dir.join("seg_0").join(file);
             let right = std::fs::read(&path).unwrap();
             // A segment with another header is not opened.
-            let start = if file == "infix.zst" { 36 } else { 0 };
+            let start = if file == "infix.zst" { 40 + 4 * parts_of(&right) } else { 0 };
             for at in (start..right.len()).step_by(right.len() / 60 + 1) {
                 let mut bytes = right.clone();
                 bytes[at] ^= 1;
@@ -3848,6 +3848,11 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// How many parts the bytes of `infix.zst` have.
+    fn parts_of(infix: &[u8]) -> usize {
+        (u32::from_le_bytes(infix[8..12].try_into().unwrap()) as usize).div_ceil(256)
+    }
+
     /// The spellings that start with a letter, or all.
     fn words_of(seg: &MmapSegment, letter: Option<u8>) -> Vec<Vec<u8>> {
         let infix = seg.infix();
@@ -3874,7 +3879,8 @@ mod tests {
             std::io::Write::write_all(&mut file, bytes).unwrap();
         };
         let mut broken = right.clone();
-        broken[36..].fill(0xff);
+        let start = 40 + 4 * parts_of(&right);
+        broken[start..].fill(0xff);
         overwrite(&broken);
         assert!(words_of(&seg, None).is_empty() && words_of(&seg, Some(b'c')).is_empty());
         assert_eq!(seg.infix().blocks_with(b"abc", false).len(), 0);

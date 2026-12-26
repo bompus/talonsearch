@@ -467,11 +467,19 @@ fn rebuild(
     cfg.recover(idx)?;
     let (had, old) = if dir.join("manifest.json").exists() {
         let in_use = |e| config::in_use(&dir, e);
-        let had = TalonEngine::open(&dir).map_err(in_use)?.sizes().documents;
+        let had = match TalonEngine::open(&dir) {
+            Ok(eng) => Some(eng.sizes().documents),
+            // Damaged, or of another version: a reason to build it again.
+            Err(e) if e.kind() == io::ErrorKind::InvalidData => {
+                eprintln!("talonsearch: building `{}` again, which cannot be read: {e}", idx.name);
+                None
+            }
+            Err(e) => return Err(in_use(e)),
+        };
         // So that no server is writing to it while it is replaced.
         (had, Some(talonsearch_core::freeze::lock_out_writers(&dir).map_err(in_use)?))
     } else {
-        (0, None)
+        (Some(0), None)
     };
     let next = cfg.data_dir.join(format!(".{}.rebuild", idx.name));
     let prev = cfg.previous_of(idx);
@@ -484,7 +492,8 @@ fn rebuild(
     }
     let eng = TalonEngine::create_empty(&next, idx.schema.clone())?;
     let filled = fill(&eng).and_then(|r| {
-        if had > 0 && r.written == 0 && !allow_empty {
+        if had != Some(0) && r.written == 0 && !allow_empty {
+            let had = had.map_or("some".to_owned(), |had| had.to_string());
             return Err(fail(format!(
                 "the source returned no documents, and the index holds {had}; pass --allow-empty if that is intended"
             )));
