@@ -1892,7 +1892,7 @@ fn serve_one_http_request(
         let mut bad_content_length = false;
         let mut is_chunked = false;
         let mut expect_continue = false;
-        let (mut js_numbers, mut takes_packed) = (false, false);
+        let (mut js_numbers, mut accepted) = (false, ids::Accepted::default());
         let mut close_conn = version.eq_ignore_ascii_case("HTTP/1.0");
         let mut total_hdr_bytes = s.req_line.len();
 
@@ -1964,7 +1964,7 @@ fn serve_one_http_request(
                 } else if k.eq_ignore_ascii_case("content-type") {
                     js_numbers |= has_js_numbers(val);
                 } else if k.eq_ignore_ascii_case("accept") {
-                    takes_packed |= val.contains("application/octet-stream");
+                    accepted.add(val);
                 } else if k.eq_ignore_ascii_case("connection") {
                     for tok in val.split(',').map(str::trim) {
                         if tok.eq_ignore_ascii_case("close") {
@@ -2047,7 +2047,7 @@ fn serve_one_http_request(
             path_only,
             query_str,
             &s.body,
-            (js_numbers, takes_packed),
+            (js_numbers, accepted),
             reg,
             &mut s.json_buf,
             &mut s.ids,
@@ -2165,7 +2165,7 @@ fn dispatch_http(
     path: &str,
     query_str: &str,
     body: &[u8],
-    (js_numbers, takes_packed): (bool, bool),
+    (js_numbers, accepted): (bool, ids::Accepted),
     reg: &IndexRegistry,
     json_buf: &mut Vec<u8>,
     ids: &mut Option<ids::Answer>,
@@ -2483,7 +2483,7 @@ fn dispatch_http(
                 return refuse(reg);
             }
             let asked = if method == "GET" { Err(query_str) } else { Ok(body) };
-            ids::dispatch(reg, (idx_name, &eng), asked, takes_packed, json_buf, ids)
+            ids::dispatch(reg, (idx_name, &eng), asked, accepted, json_buf, ids)
         }
         ("POST", Some("msearch"), None) => {
             if let Some(list) = lists::too_long(body) {
@@ -3167,7 +3167,7 @@ mod tests {
                 let mut seen = 0;
                 while seen < 40 {
                     let path = "/indexes/a/msearch";
-                    let plain = (false, false);
+                    let plain = (false, ids::Accepted::default());
                     dispatch_http("POST", path, "", &body, plain, &reader, &mut out, &mut None);
                     let found: Value = serde_json::from_slice(&out).unwrap();
                     let total = |r: &Value| r["total_hits"].as_u64().unwrap();

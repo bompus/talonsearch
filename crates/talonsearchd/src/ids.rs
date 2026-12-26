@@ -35,6 +35,37 @@ pub(crate) struct Answer {
     _place: ConnGuard,
 }
 
+/// How much a client wants each form of an answer, from its `Accept` headers.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Accepted {
+    packed: f32,
+    json: f32,
+}
+
+impl Accepted {
+    /// Reads one header, such as `application/json, application/octet-stream;q=0.5`.
+    pub(crate) fn add(&mut self, header: &str) {
+        for range in header.split(',') {
+            let mut parts = range.split(';').map(str::trim);
+            let name = parts.next().unwrap_or("");
+            let wanted = if name.eq_ignore_ascii_case("application/octet-stream") {
+                &mut self.packed
+            } else if name.eq_ignore_ascii_case("application/json") {
+                &mut self.json
+            } else {
+                continue;
+            };
+            let weight = parts.find_map(|p| p.strip_prefix("q=").or_else(|| p.strip_prefix("Q=")));
+            *wanted = weight.map_or(1.0, |q| q.parse().unwrap_or(0.0));
+        }
+    }
+
+    /// Only for a client that names the packed form, and does not like JSON better.
+    fn is_packed(self) -> bool {
+        self.packed > 0.0 && self.packed >= self.json
+    }
+}
+
 /// The search, and the most IDs to return.
 type Asked = (SearchRequest, Option<u64>);
 
@@ -83,7 +114,7 @@ pub(crate) fn dispatch(
     reg: &IndexRegistry,
     (name, index): (&str, &Served),
     asked: Result<&[u8], &str>,
-    takes_packed: bool,
+    accepted: Accepted,
     out: &mut Vec<u8>,
     large: &mut Option<Answer>,
 ) -> HttpReply {
@@ -106,7 +137,7 @@ pub(crate) fn dispatch(
     req.limit = found.left() as usize;
     reg.slow.add(name, &req, took, found.total());
 
-    let is_packed = takes_packed && !found.are_texts();
+    let is_packed = accepted.is_packed() && !found.are_texts();
     let mut length = 0;
     if is_packed {
         let head = found.packed_head();
@@ -409,6 +440,27 @@ mod tests {
             assert!(head.contains(over), "{head}");
             let answer: serde_json::Value = serde_json::from_slice(&body).unwrap();
             assert!(places > 0 || answer["ids"].as_array().unwrap().len() == 300);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_answer_has_the_form_that_the_client_takes() {
+        let doc = DocInput { id: 7, ..DocInput::default() };
+        let server = Server::new("accept", IndexSchema::default(), vec![doc]);
+        for (accept, is_packed) in [
+            ("", false),
+            ("Accept: */*\r\n", false),
+            ("Accept: application/octet-stream\r\n", true),
+            ("accept: text/html, Application/Octet-Stream ; q=0.5\r\n", true),
+            ("Accept: application/json, application/octet-stream;q=0\r\n", false),
+            ("Accept: application/json, application/octet-stream;q=0.5\r\n", false),
+            ("Accept: application/json;q=0.5\r\nAccept: application/octet-stream\r\n", true),
+            ("Accept: application/octet-stream;q=0.000\r\n", false),
+            ("Accept: application/octet-streams\r\n", false),
+        ] {
+            let (head, _) = server.get("q=*", accept);
+            assert_eq!(head.contains(PACKED_TYPE), is_packed, "{accept}{head}");
         }
     }
 }
