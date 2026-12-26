@@ -240,7 +240,7 @@ impl<'q> Lexer<'q, '_> {
         let mut len = inner.len() + 2;
         // `"*foo bar*"`: the first word can be cut at its start, the last at its end.
         let words = inner.trim();
-        let from_star = words.strip_prefix('*').filter(|w| w.starts_with(char::is_alphanumeric));
+        let from_star = words.strip_prefix('*').filter(|w| w.starts_with(in_word));
         let words = from_star.unwrap_or(words);
         let to_star = words.strip_suffix('*').filter(|w| w.ends_with(in_word));
         let words = to_star.unwrap_or(words);

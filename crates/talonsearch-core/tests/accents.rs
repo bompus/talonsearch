@@ -121,6 +121,37 @@ fn german_words_with_an_e_for_the_dots_are_completed() {
 }
 
 #[test]
+fn phrases_with_cut_ends_and_combined_searches_find_every_spelling() {
+    let titles = [
+        "crème brûlée menü",
+        "cre\u{300}me bru\u{302}le\u{301}e menu\u{308}",
+        "creme brulee menu",
+        "crème caramel",
+        "हिन्दी भाषा",
+    ];
+    everywhere("combined", json!({}), &titles, |engine| {
+        for (query, ids) in [
+            ("\"*rème brûl*\"", &[1, 2, 3][..]),
+            ("\"*reme bru\u{302}l*\"", &[1, 2, 3]),
+            ("\"*lée menü\"", &[1, 2, 3]),
+            ("\"*ûlée crè*\"", &[]),
+            ("\"*न्दी भा*\"", &[5]),
+            ("\"crème brûlée\" OR *áram*", &[1, 2, 3, 4]),
+            ("crème AND NOT \"brûlée mén*\"", &[4]),
+            ("(BRÛLÉE OR caramel) AND cre\u{300}*", &[1, 2, 3, 4]),
+            ("crème AND brûlxe~1", &[1, 2, 3]),
+            ("crème -(mênu AND brûlée)", &[4]),
+        ] {
+            assert_eq!(found(engine, query), ids, "{query}");
+        }
+        let query = parse_query("\"crème brûlée\" OR Carámxl", 10);
+        let answer = engine.search(&SearchRequest { correct_typos: true, ..query }).unwrap();
+        let words: Vec<_> = answer.corrected.iter().map(|c| (&*c.word, &*c.taken_for)).collect();
+        assert_eq!(words, [("carámxl", "caramel")]);
+    });
+}
+
+#[test]
 fn a_completion_has_the_accents_that_were_typed_if_a_document_has_them() {
     let titles = ["creme creme", "creme", "crème"];
     everywhere("complete", json!({}), &titles, |engine| {

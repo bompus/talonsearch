@@ -254,7 +254,10 @@ impl World {
     }
 
     fn pattern(&self, wanted: impl Fn(&str) -> bool) -> FxHashSet<String> {
-        all_words().filter(|w| wanted(w)).map(|w| self.analyzer().stem_owned(w)).collect()
+        all_words()
+            .filter(|w| wanted(&lowercase(w)))
+            .map(|w| self.analyzer().stem_owned(w))
+            .collect()
     }
 
     /// The lists of stems of which a document must have one each, for all but phrases.
@@ -268,14 +271,15 @@ impl World {
                 (terms.iter().map(|t| self.stems(t, positive)).collect(), *require_all)
             }
             QueryKind::Prefix { prefix, .. } => {
-                (vec![self.pattern(|w| w.starts_with(prefix.as_str()))], true)
+                (vec![self.pattern(|w| w.starts_with(&lowercase(prefix)))], true)
             }
             QueryKind::Infix { needle, .. } => (vec![infix(needle)], true),
             QueryKind::InfixTerms { needles, require_all, .. } => {
                 (needles.iter().map(infix).collect(), *require_all)
             }
             QueryKind::Fuzzy { term, max_dist, .. } => {
-                let near = |w: &str| damerau_levenshtein_bounded(term, w, *max_dist).is_some();
+                let near =
+                    |w: &str| damerau_levenshtein_bounded(&lowercase(term), w, *max_dist).is_some();
                 let mut stems = self.pattern(near);
                 stems.insert(self.analyzer().stem_owned(term));
                 (vec![stems], true)
@@ -341,6 +345,7 @@ impl World {
     fn slots(&self, phrase: &QueryKind) -> Vec<FxHashSet<String>> {
         let QueryKind::Phrase { terms, open_start, open_end, .. } = phrase else { unreachable!() };
         let slot = |(i, term): (usize, &String)| {
+            let term = &lowercase(term);
             let (start, end) = (*open_start && i == 0, *open_end && i + 1 == terms.len());
             match (start, end) {
                 (false, false) => [self.analyzer().stem_owned(term)].into_iter().collect(),

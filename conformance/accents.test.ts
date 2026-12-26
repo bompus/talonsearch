@@ -56,6 +56,15 @@ const EVERY_SPELLING: Search[] = [
   ['"brûlée crème"', {}, []],
   ['"crème résumé"~2', {}, ACCENTED],
   ["bistró", {}, ACCENTED],
+  ['"*rème brûl*"', {}, ACCENTED],
+  ['"*rûlée crè*"', {}, []],
+  ['@title "josé muñ*"', {}, ACCENTED],
+  ['"*sé"', {}, ACCENTED],
+  ['"crème brûlée" AND (josé OR xyz*)', {}, ACCENTED],
+  ['"*rème brûl*" AND NOT résu*', {}, []],
+  ["@title muñoz AND @code café AND @body *ésum*", {}, ACCENTED],
+  ['crème -"José Muñoz"', {}, []],
+  ["crème AND résxmé~1 AND bistró", {}, ACCENTED],
   ["crème -josé", {}, []],
   ["crème NOT café", {}, []],
   ["crème", { exclude_terms: ["Brûlée"] }, []],
@@ -69,6 +78,9 @@ const EVERY_SPELLING: Search[] = [
   ["*osé*", { highlight: true }, ACCENTED],
   ["joxé~1", { highlight: true }, ACCENTED],
   ['"José Muñoz"', { highlight: true }, ACCENTED],
+  ['"*rème brûl*"', { highlight: true }, ACCENTED],
+  ['"*osé muñ*"', { highlight: true }, ACCENTED],
+  ["crème AND (*rèm* | crè*)", { highlight: true }, ACCENTED],
 ];
 const ONE_SPELLING: Search[] = [
   // Filters compare exactly.
@@ -79,6 +91,9 @@ const ONE_SPELLING: Search[] = [
   ["हिन्*", {}, [4]],
   ["*न्द*", {}, [4]],
   ['"हिन्दी भाषा"', {}, [4]],
+  ['"*न्दी भा*"', {}, [4]],
+  ['"*िन्दी भाषा"', {}, [4]],
+  ["हिन्* AND கல்லூரி", {}, [4]],
   ["हिन", {}, [5]],
   ["கல்லூரி", {}, [4]],
   ["கல்*", {}, [4]],
@@ -88,6 +103,7 @@ const ONE_SPELLING: Search[] = [
   ["cooperate", {}, [6]],
   ["résumme crème", { correct_typos: true }, ACCENTED],
   ["résumme crème", { suggest_spelling: true }, ACCENTED],
+  ['"crème brûlée" résumme', { correct_typos: true }, ACCENTED],
 ];
 const SEARCHES: Search[] = [
   ...[(s: string) => s, plain, apart].flatMap((f) =>
@@ -103,6 +119,25 @@ const STRUCTURED = [(s: string) => s, plain, apart].flatMap((f) => [
   { query: { kind: "terms" as const, terms: [f("Crème"), f("Brûlée")], require_all: true } },
   { query: { kind: "phrase" as const, terms: [f("Crème"), f("Brûlée")] } },
   { query: { kind: "prefix" as const, prefix: f("Crè") } },
+  {
+    query: {
+      kind: "phrase" as const,
+      terms: [f("RÈME"), f("Brûl")],
+      open_start: true,
+      open_end: true,
+    },
+  },
+  {
+    query: {
+      kind: "combined" as const,
+      all: [
+        { kind: "phrase" as const, terms: [f("Crème"), f("Brûlée")] },
+        { kind: "terms" as const, terms: [f("José")], field_mask: "title" as const },
+      ],
+      none: [{ kind: "prefix" as const, prefix: f("Éxy") }],
+      prefer: [{ kind: "infix" as const, needle: f("Ésum") }],
+    },
+  },
   { query: { kind: "infix" as const, needle: f("Rûl") } },
   {
     query: { kind: "infix_terms" as const, needles: [f("Rûl"), f("Rèm")], require_all: true },
