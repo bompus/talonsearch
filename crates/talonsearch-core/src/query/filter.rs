@@ -1,6 +1,6 @@
 use super::cursor::{drain_heap_sorted, push_top_k, PostingCursor, ScoredDoc, ScoredMeta};
 use super::profile::count_doc_block;
-use crate::codec::{decode_block_docs, BLOCK_LEN};
+use crate::codec::{decode_block_docs, for_each_run, BLOCK_LEN};
 use crate::doc::{FacetCounts, FilterSpec, SortBy};
 use crate::segment::{CachedFilter, MmapSegment, SegmentTombstones};
 use bitpacking::{BitPacker, BitPacker4x};
@@ -245,6 +245,19 @@ impl DocCollector {
         write(at, bits);
     }
 
+    /// Adds `len` docs from `first` on. Only for a dense set.
+    fn insert_run(&mut self, first: u32, len: u32) {
+        let (words, _) = self.dense.as_chunks_mut::<8>();
+        let (mut at, end) = (first, first + len);
+        while at < end {
+            let word = &mut words[at as usize / 64];
+            let next = (at / 64 + 1) * 64;
+            let bits = u64::MAX << (at % 64) & u64::MAX >> (next.max(end) - end);
+            *word = (u64::from_le_bytes(*word) | bits).to_le_bytes();
+            at = next;
+        }
+    }
+
     /// Adds the docs of a term from `lo` to `hi`, without reading term frequencies. Leaves out most of
     /// those that are not in `filter_bm`.
     fn insert_term(
@@ -276,15 +289,20 @@ impl DocCollector {
                 .is_some_and(|fbm| fbm.range_cardinality(hdr.first_doc..=hdr.last_doc) == 0);
             if !skip_block {
                 let payload = &cursor.postings_slice[cursor.block_offset + hdr.header_bytes()..];
-                let whole = hdr.first_doc >= lo && hdr.last_doc <= hi;
                 count_doc_block();
-                decode_block_docs(bp, &hdr, payload, &mut docs_buf);
-                let mut docs = &docs_buf[..hdr.count()];
-                if !whole {
-                    let from = docs.partition_point(|&d| d < lo);
-                    docs = &docs[from..docs.partition_point(|&d| d <= hi)];
+                let whole = hdr.first_doc >= lo && hdr.last_doc <= hi;
+                let in_runs = whole
+                    && !self.dense.is_empty()
+                    && for_each_run(&hdr, payload, |first, len| self.insert_run(first, len));
+                if !in_runs {
+                    decode_block_docs(bp, &hdr, payload, &mut docs_buf);
+                    let mut docs = &docs_buf[..hdr.count()];
+                    if !whole {
+                        let from = docs.partition_point(|&d| d < lo);
+                        docs = &docs[from..docs.partition_point(|&d| d <= hi)];
+                    }
+                    self.insert_rising(docs);
                 }
-                self.insert_rising(docs);
             }
             if hdr.last_doc >= hi || !cursor.advance_block() {
                 break;
@@ -691,5 +709,18 @@ mod tests {
         assert_eq!(counts, [("a", 1), ("b", 10), ("c", 22), ("d", 3), ("e", 30)]);
         merge_facet_vec(&mut counts, Vec::new());
         assert_eq!(counts.len(), 5);
+    }
+
+    #[test]
+    fn runs_and_lists_of_docs_set_the_same_bits() {
+        for (first, len) in [(0, 128), (1, 63), (60, 8), (64, 64), (63, 1), (130, 126), (5, 200)] {
+            let empty =
+                || DocCollector { dense: vec![0; 256], sparse: RoaringBitmap::from([1_000]) };
+            let (mut run, mut list) = (empty(), empty());
+            run.insert_run(first, len);
+            list.insert_rising(&(first..first + len).collect::<Vec<_>>());
+            assert_eq!(run.dense, list.dense);
+            assert!(run.into_bitmap().iter().eq(first..first + len));
+        }
     }
 }

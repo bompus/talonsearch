@@ -982,6 +982,30 @@ pub fn decode_block_docs(
     }
 }
 
+/// Calls `run` with the first doc and the length of each run of consecutive docs of a block, where
+/// that takes no unpacking: in blocks that leave out few docs. Returns `false` for all others.
+#[inline]
+pub(crate) fn for_each_run(
+    hdr: &BlockHeader,
+    block_payload: &[u8],
+    mut run: impl FnMut(u32, u32),
+) -> bool {
+    if hdr.doc_bits != 0 {
+        return false;
+    }
+    let gaps = if hdr.has_doc_pfor() { block_payload[1] } else { 0 };
+    let (mut first, mut from, mut at) = (hdr.first_doc, 0u32, 2usize);
+    for _ in 0..gaps {
+        let place = u32::from(block_payload[at]);
+        at += 1;
+        run(first, place - from);
+        first += place - from + read_varint(block_payload, &mut at);
+        from = place;
+    }
+    run(first, BLOCK_LEN as u32 - from);
+    true
+}
+
 #[inline]
 pub fn decode_block_tfs(
     bp: BitPacker4x,
@@ -1382,5 +1406,37 @@ mod tests {
         assert_eq!(doc_idx, total_docs);
         assert_eq!(off, postings.len());
         assert_eq!(pos_off as usize, positions.len());
+    }
+
+    #[test]
+    fn runs_of_a_block_are_its_docs() {
+        // Each block has more gaps than the one before, and the last ones too many for runs.
+        let mut lists = ListEncoder::default();
+        let mut doc = 7;
+        for block in 0..40 {
+            for place in 0..BLOCK_LEN {
+                let every = if block > 35 { 2 } else { BLOCK_LEN.div_ceil(block + 1) };
+                let gap = if place % every == 1 { 1 + block % 36 * 40 } else { 0 };
+                doc += 1 + gap as u32;
+                lists.push(doc, 4, [2].into_iter());
+            }
+        }
+        lists.finish().unwrap().unwrap();
+        let (postings, _) = lists.take();
+        let (mut off, mut prev_last, mut blocks) = (0, 0, 0);
+        for block in 0..40 {
+            let hdr = BlockHeader::read_from(&postings[off..], prev_last, block == 0);
+            let payload = &postings[off + hdr.header_bytes()..];
+            let mut docs = [0u32; BLOCK_LEN];
+            decode_block_docs(BitPacker4x::new(), &hdr, payload, &mut docs);
+            let mut runs = Vec::new();
+            if for_each_run(&hdr, payload, |first, len| runs.extend(first..first + len)) {
+                assert_eq!(runs, docs);
+                blocks += 1;
+            }
+            off += hdr.total_bytes(payload);
+            prev_last = hdr.last_doc;
+        }
+        assert!((3..40).contains(&blocks), "{blocks}");
     }
 }
