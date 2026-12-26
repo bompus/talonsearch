@@ -53,6 +53,37 @@ fn check(engine: &TalonEngine, docs: &[DocInput], when: &str) {
     }
 }
 
+/// A word can be in a text more often than 16 bits can count.
+#[test]
+fn a_phrase_after_70_000_times_the_same_word_is_found() {
+    let dir = folder("phrase");
+    let engine = TalonEngine::create_empty(&dir.join("index"), IndexSchema::default()).unwrap();
+    let text = |id: u64| format!("{}rare{id} common{id} common finale", "common ".repeat(70_000));
+    let doc = |id| DocInput { id, body: text(id), title: text(id), ..DocInput::default() };
+    let mut scores = Vec::new();
+    let mut check = |when: &str| {
+        for (query, found) in
+            [("common finale", 3), ("rare2 common2 common", 1), ("common rare2", 1)]
+        {
+            for field in ["", "@title "] {
+                let hits = search(&engine, &format!("{field}\"{query}\""), false);
+                assert_eq!(hits.len(), found, "{when}: {field}{query}");
+            }
+        }
+        scores.push(search(&engine, "common", false)[0].score);
+    };
+    engine.upsert((1..=3).map(doc).collect()).unwrap();
+    check("in memory");
+    engine.flush_l0(1).unwrap();
+    check("flushed");
+    // The last document is replaced, so there is something to merge.
+    engine.upsert(vec![doc(3)]).unwrap();
+    engine.compact(1).unwrap();
+    check("merged");
+    assert!(scores.iter().all(|s| (s - scores[0]).abs() < 1e-3), "{scores:?}");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 #[test]
 fn documents_of_many_mib_come_back_from_everywhere() {
     let schema: IndexSchema =

@@ -117,7 +117,8 @@ pub(super) fn build(
     let lists = Lists::Segments(lists);
     let meta =
         write_segment(raw_bytes, pool, threads, docs, &lens, tables, lists, index_dir, schema)?;
-    // Also when a document has a word more than 65,535 times, as the lists leave the rest out.
+    // Also when a list leaves out places after the first 65,535 of a word in one document, as those of
+    // an earlier version do.
     if in_lists.into_inner() != in_texts.into_inner() {
         report("they do not fit the texts");
         return Ok(None);
@@ -416,7 +417,7 @@ impl SegmentLists<'_> {
                 for &position in &room.positions {
                     room.sum = room.sum.wrapping_add(checksum(place, position));
                 }
-                let [title, code, body] = count_fields(&room.positions).map(|n| n as u16);
+                let [title, code, body] = count_fields(&room.positions);
                 reader.found |= if title | code != 0 { IS_THERE | IN_TITLE } else { IS_THERE };
                 each(place, Counts { title, code, body }, &room.positions);
                 reader.slot += 1;

@@ -84,7 +84,6 @@ impl PackedLists {
     /// Adds a document to a list, later than the ones before it. `entries` hold a position in their
     /// low half, in ascending order.
     pub(super) fn push(&mut self, list: usize, local_doc: u32, entries: &[u64]) -> io::Result<()> {
-        let entries = &entries[..entries.len().min(usize::from(u16::MAX))];
         let (mut tf_title, mut tf_code) = (0u32, 0u32);
         for &e in entries {
             match e & 3 {
@@ -188,12 +187,12 @@ impl PackedLists {
         while cur < bytes.len() {
             let head = read_varint(bytes, &mut cur);
             local_doc += head >> 2;
-            let (mut tf_title, mut tf_code) = (0u16, 0u16);
+            let (mut tf_title, mut tf_code) = (0, 0);
             if head & 2 != 0 {
-                tf_title = read_varint(bytes, &mut cur) as u16;
-                tf_code = read_varint(bytes, &mut cur) as u16;
+                tf_title = read_varint(bytes, &mut cur);
+                tf_code = read_varint(bytes, &mut cur);
             }
-            let pos_len = if head & 1 != 0 { 1 } else { read_varint(bytes, &mut cur) as u16 };
+            let pos_len = if head & 1 != 0 { 1 } else { read_varint(bytes, &mut cur) };
             positions.clear();
             let mut pos = 0u32;
             for _ in 0..pos_len {
@@ -238,9 +237,9 @@ mod tests {
                 let (doc, entries) = left.next().unwrap();
                 let count = |field| entries.iter().filter(|&e| e & 3 == field).count();
                 assert_eq!(p.local_doc, *doc);
-                assert_eq!((usize::from(p.tf_title), usize::from(p.tf_code)), (count(0), count(1)));
-                assert_eq!(usize::from(p.pos_len), entries.len().min(65_535));
-                assert_eq!(kept.len(), usize::from(p.pos_len));
+                assert_eq!((p.tf_title as usize, p.tf_code as usize), (count(0), count(1)));
+                assert_eq!(p.pos_len as usize, entries.len());
+                assert_eq!(kept.len(), entries.len());
                 assert!(kept.iter().zip(entries).all(|(&k, &e)| u64::from(k) == e));
             });
             assert!(left.next().is_none());

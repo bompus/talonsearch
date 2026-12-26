@@ -331,14 +331,14 @@ impl SegmentMeta {
 #[derive(Clone, Copy)]
 struct ChunkPosting {
     local_doc: u32,
-    pos_len: u16,
-    tf_title: u16,
-    tf_code: u16,
+    pos_len: u32,
+    tf_title: u32,
+    tf_code: u32,
 }
 
 impl ChunkPosting {
     #[inline]
-    fn tf_body(self) -> u16 {
+    fn tf_body(self) -> u32 {
         self.pos_len - self.tf_title - self.tf_code
     }
 }
@@ -522,9 +522,9 @@ impl WordTable {
 
 /// How often a word is in each field of a document.
 struct Counts {
-    title: u16,
-    code: u16,
-    body: u16,
+    title: u32,
+    code: u32,
+    body: u32,
 }
 
 /// Where the postings of a new segment come from.
@@ -1691,9 +1691,10 @@ fn encode_final_sharded<'a>(
                     let [dl_title, dl_code, dl_body] = lens[doc as usize].map(f32::from);
                     let qtf = pack_bm25f_tf(
                         schema,
-                        u32::from(tf.title),
-                        u32::from(tf.code),
-                        u32::from(tf.body),
+                        // As for documents in memory, and as the lengths of the fields.
+                        tf.title.min(u32::from(u16::MAX)),
+                        tf.code.min(u32::from(u16::MAX)),
+                        tf.body.min(u32::from(u16::MAX)),
                         dl_title,
                         dl_code,
                         dl_body,
@@ -3768,7 +3769,7 @@ mod tests {
         sources.dead.push(SegmentTombstones::empty());
         sources.live.extend(of_segment);
         let (built, from_lists) = build_and_merge(&sources);
-        assert!(from_lists.is_none(), "the lists have only 65,535 of the 70,000 places");
+        assert!(from_lists.is_some(), "the lists have all 70,000 places");
         assert_same_files(&built, &merge_again(&sources), "a repeated word");
     }
 
