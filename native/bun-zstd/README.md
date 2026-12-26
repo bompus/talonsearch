@@ -10,3 +10,5 @@
 `bun native/bun-zstd/build.ts --update` moves `BUN_COMMIT` and `Cargo.lock` to the newest commit of Bun, or to one that you name, and builds it. Then run the Rust tests with it, which compare it with the C zstd, and measure speed and size before landing it.
 
 A panic in Bun's code counts as a damaged block when one is read. When one is packed, the C zstd packs the rest of that chunk instead.
+
+The library holds its vector code twice, for processors with AVX2 and for all others. `nm -C <the .a file> | grep -oE 'N_(SSE2|SSSE3|SSE4|AVX2)' | sort | uniq -c` counts the functions of each. A new processor never runs the older copy, so test that one in a debugger: call `hwy::SetSupportedTargetsForTest(0x5000)` before the first use, and see with a breakpoint which one runs.

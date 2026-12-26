@@ -438,21 +438,6 @@ impl<'a> DocInputBorrowed<'a> {
             extra: Cow::Owned(d.extra),
         }
     }
-
-    fn into_owned(self) -> DocInput {
-        DocInput {
-            id: self.id,
-            tenant_id: self.tenant_id,
-            category: self.category.into_owned(),
-            status: self.status.into_owned(),
-            year: self.year,
-            code: self.code.into_owned(),
-            title: self.title.into_owned(),
-            body: self.body.into_owned(),
-            key: self.key.into_owned(),
-            extra: self.extra.into_owned(),
-        }
-    }
 }
 
 /// Contiguous byte-arena open-addressed string map (`O(1)` lookup, zero per-string `String`
@@ -550,7 +535,6 @@ struct ChunkOutput {
     dl_body: Vec<u16>,
     docstore_bytes: Vec<u8>,
     docstore_blocks: Vec<(u64, u32)>,
-    tail_docs: Vec<DocInput>,
     term_bytes: Vec<u8>,
     term_spans: Vec<(u32, u32, ())>,
     postings: Vec<PackedPostings>,
@@ -792,11 +776,7 @@ pub fn build_segments_from_jsonl(
     #[expect(unsafe_code, reason = "read-only mmap of immutable input JSONL file during build")]
     let mmap = unsafe { Mmap::map(&file)? };
     let data: &[u8] = &mmap;
-    let ranges = if data.len() <= WAVE_TARGET_BYTES {
-        vec![(0, data.len())]
-    } else {
-        split_aligned_byte_ranges(data, WAVE_TARGET_BYTES, 1)
-    };
+    let ranges = ranges_of_size(data, WAVE_TARGET_BYTES);
     if ranges.len() == 1 {
         let seg_name = format!("seg_{first_seg_id}");
         let meta = build_segment_from_jsonl_range(
@@ -883,7 +863,7 @@ fn build_segment_from_jsonl_range(
 
     // Overlap Zstd dictionary training with Pass-1 sort-key extraction in parallel when not shared.
     let block_size = schema.normalized_docstore_block_size();
-    let raw_slices = split_aligned_byte_ranges_count(data, threads, 1);
+    let raw_slices = split_into_ranges(data, threads);
     let (owned_dict, per_slice_keys): (Vec<u8>, Vec<io::Result<Vec<SortLineKey>>>) =
         if shared_dict.is_some() {
             let keys = pool.install(|| {
@@ -976,7 +956,7 @@ fn build_segment_from_jsonl_range(
     release_source(source, range);
     let raw = all_keys.iter().map(|k| (k.end - k.start) as u64).sum();
     drop(all_keys);
-    finalize_chunks_to_segment(raw, pool, threads, chunks, docstore_cdict, index_dir, schema)
+    finalize_chunks_to_segment(raw, pool, threads, chunks, index_dir, schema)
 }
 
 fn merge_filter_map<K: Eq + Hash + Clone>(
@@ -998,7 +978,6 @@ fn finalize_chunks_to_segment(
     pool: &rayon::ThreadPool,
     threads: usize,
     mut chunks: Vec<ChunkOutput>,
-    docstore_cdict: Option<&PackDict>,
     index_dir: &Path,
     schema: &IndexSchema,
 ) -> io::Result<SegmentMeta> {
@@ -1069,40 +1048,12 @@ fn finalize_chunks_to_segment(
                 );
                 let mut docstore_offset = 0u64;
                 let mut docstore_blocks: Vec<(u64, u32)> = Vec::new();
-                let mut docstore_tail: Vec<&DocInput> = Vec::with_capacity(block_size);
-
                 for ch in chunks_ref {
-                    if docstore_tail.is_empty() && !ch.docstore_blocks.is_empty() {
-                        for &(rel_off, blen) in &ch.docstore_blocks {
-                            docstore_blocks.push((docstore_offset + rel_off, blen));
-                        }
-                        docstore_writer.write_all(&ch.docstore_bytes)?;
-                        docstore_offset += ch.docstore_bytes.len() as u64;
+                    for &(rel_off, blen) in &ch.docstore_blocks {
+                        docstore_blocks.push((docstore_offset + rel_off, blen));
                     }
-                    docstore_tail.extend(ch.tail_docs.iter());
-                }
-                if !docstore_tail.is_empty() {
-                    let mut packer = Packer::new(docstore_cdict);
-                    let mut raw_buf = Vec::with_capacity(block_size * 512);
-                    let mut comp_scratch = Vec::with_capacity(block_size * 512);
-                    let mut block_out = Vec::with_capacity(block_size * 256);
-                    let mut borrowed_slice: Vec<DocInputBorrowed<'_>> =
-                        Vec::with_capacity(block_size);
-                    for slice in docstore_tail.chunks(block_size) {
-                        borrowed_slice.clear();
-                        borrowed_slice.extend(slice.iter().map(|d| DocInputBorrowed::from_doc(d)));
-                        block_out.clear();
-                        encode_doc_block_borrowed_into(
-                            &mut packer,
-                            &borrowed_slice,
-                            &mut raw_buf,
-                            &mut comp_scratch,
-                            &mut block_out,
-                        );
-                        docstore_blocks.push((docstore_offset, block_out.len() as u32));
-                        docstore_writer.write_all(&block_out)?;
-                        docstore_offset += block_out.len() as u64;
-                    }
+                    docstore_writer.write_all(&ch.docstore_bytes)?;
+                    docstore_offset += ch.docstore_bytes.len() as u64;
                 }
                 docids_builder.write_to_file(&index_dir.join("docids.bin"))?;
                 docstore_writer.flush()?;
@@ -1339,15 +1290,7 @@ where
     for res in chunk_results {
         chunks.push(res?);
     }
-    finalize_chunks_to_segment(
-        raw_bytes,
-        pool,
-        threads,
-        chunks,
-        docstore_cdict.as_ref(),
-        index_dir,
-        schema,
-    )
+    finalize_chunks_to_segment(raw_bytes, pool, threads, chunks, index_dir, schema)
 }
 
 #[inline]
@@ -1496,11 +1439,9 @@ pub fn compact_segments_into_waves(
         return Ok(vec![empty_segment()?]);
     }
 
-    let decode_threads = num_threads.clamp(1, 16);
-    let decode_pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(decode_threads)
-        .build()
-        .map_err(io::Error::other)?;
+    let threads = (est_total / 512).clamp(1, num_threads.max(1));
+    let pool =
+        rayon::ThreadPoolBuilder::new().num_threads(threads).build().map_err(io::Error::other)?;
 
     let mut wave: Vec<MergeKey> = Vec::with_capacity(est_total.min(COMPACT_WAVE_MAX_DOCS));
     let mut wave_bytes = 0usize;
@@ -1523,13 +1464,9 @@ pub fn compact_segments_into_waves(
         let mut keys: Vec<MergeKey> =
             wave.iter().rev().filter(|k| seen.insert(k.ext_id)).copied().collect();
         drop(seen);
-        let threads = (wave.len() / 512).clamp(1, num_threads.max(1));
+        let threads = (wave.len() / 512).clamp(1, threads);
         let is_large = wave.len() >= 10_000;
         *wave = Vec::new();
-        let pool = rayon::ThreadPoolBuilder::new()
-            .num_threads(threads)
-            .build()
-            .map_err(io::Error::other)?;
         pool.install(|| {
             keys.par_sort_unstable_by_key(|k| (k.tenant_id, k.status_key, k.year_rev, k.ext_id));
         });
@@ -1543,7 +1480,6 @@ pub fn compact_segments_into_waves(
             threads,
             older_dict,
         )?;
-        drop(pool);
         if is_large {
             trim_allocator();
         }
@@ -1564,7 +1500,7 @@ pub fn compact_segments_into_waves(
                     ));
                 }
                 let end_b = (b + DECODE_BATCH_BLOCKS).min(total_blks);
-                for key in read_merge_keys(&decode_pool, segments, seg_idx, dead, b..end_b)? {
+                for key in read_merge_keys(&pool, segments, seg_idx, dead, b..end_b)? {
                     wave_bytes += key.raw_bytes as usize;
                     wave.push(key);
                     if wave.len() >= COMPACT_WAVE_MAX_DOCS || wave_bytes >= WAVE_TARGET_BYTES {
@@ -1793,108 +1729,34 @@ impl ShardWriter {
     }
 }
 
-/// Splits `data` into byte ranges of approximately `target_bytes`, aligning every non-final
-/// boundary to an exact multiple of `align_lines` non-empty lines for lockstep 16-doc compression.
-fn split_aligned_byte_ranges(
-    data: &[u8],
-    target_bytes: usize,
-    align_lines: usize,
-) -> Vec<(usize, usize)> {
-    let total = data.len();
-    if total == 0 {
-        return Vec::new();
-    }
-    if align_lines <= 1 {
-        // O(waves) newline-aligned jump — avoids a serial full-file byte scan on multi-GB inputs.
-        let mut ranges = Vec::with_capacity(total / target_bytes.max(1) + 1);
-        let mut start = 0usize;
-        while start < total {
-            let target = start.saturating_add(target_bytes);
-            if target >= total {
-                ranges.push((start, total));
-                break;
-            }
-            let end = match data[target..].iter().position(|&b| b == b'\n') {
-                Some(off) => target + off + 1,
-                None => total,
-            };
-            ranges.push((start, end));
-            start = end;
-        }
-        return ranges;
-    }
-    let mut ranges = Vec::new();
-    let mut start = 0usize;
-    let mut pos = 0usize;
-    let mut non_empty = 0usize;
-    while pos < total {
-        let line_start = pos;
-        pos = match data[pos..].iter().position(|&b| b == b'\n') {
-            Some(off) => pos + off,
-            None => total,
-        };
-        let has_content = pos > line_start && data[line_start..pos].iter().any(|&b| b > b' ');
-        if pos < total {
-            pos += 1;
-        }
-        if has_content {
-            non_empty += 1;
-            if pos - start >= target_bytes && non_empty.is_multiple_of(align_lines) && pos < total {
-                ranges.push((start, pos));
-                start = pos;
-                non_empty = 0;
-            }
-        }
-    }
-    if start < total {
-        ranges.push((start, total));
+/// Where the first line after `from` starts, or the end of `data`.
+fn next_line(data: &[u8], from: usize) -> usize {
+    let rest = data.get(from..).unwrap_or_default();
+    rest.iter().position(|&b| b == b'\n').map_or(data.len(), |off| from + off + 1)
+}
+
+/// Cuts `data` at line ends into ranges of a little more than `target` bytes.
+fn ranges_of_size(data: &[u8], target: usize) -> Vec<(usize, usize)> {
+    let mut ranges = Vec::with_capacity(data.len() / target + 1);
+    let mut start = 0;
+    while start < data.len() {
+        let end = next_line(data, start + target);
+        ranges.push((start, end));
+        start = end;
     }
     ranges
 }
 
-/// Splits `data` into up to `count` ranges aligned to multiples of `align_lines` non-empty lines.
-/// Uses an O(`count`) byte-offset jump when `align_lines == 1`, avoiding a serial full-file scan.
-fn split_aligned_byte_ranges_count(
-    data: &[u8],
-    count: usize,
-    align_lines: usize,
-) -> Vec<(usize, usize)> {
-    let total = data.len();
-    if total == 0 {
-        return Vec::new();
-    }
-    let n = count.max(1);
-    if align_lines <= 1 {
-        let mut ranges = Vec::with_capacity(n);
-        let mut start = 0usize;
-        for i in 1..n {
-            let approx = (total * i) / n;
-            if approx <= start {
-                continue;
-            }
-            if approx >= total {
-                break;
-            }
-            let next_nl = match data[approx..].iter().position(|&b| b == b'\n') {
-                Some(off) => approx + off + 1,
-                None => total,
-            };
-            if next_nl > start {
-                ranges.push((start, next_nl));
-                start = next_nl;
-            }
-        }
-        if start < total {
-            ranges.push((start, total));
-        }
-        return ranges;
-    }
-    let target = (total / n).max(1);
-    let mut ranges = split_aligned_byte_ranges(data, target, align_lines);
-    while ranges.len() > n {
-        let last = ranges.pop().unwrap();
-        if let Some(prev) = ranges.last_mut() {
-            prev.1 = last.1;
+/// Cuts `data` at line ends into up to `count` ranges of about the same size.
+fn split_into_ranges(data: &[u8], count: usize) -> Vec<(usize, usize)> {
+    let mut ranges = Vec::with_capacity(count);
+    let mut start = 0;
+    for i in 1..=count {
+        let near = data.len() * i / count;
+        if near > start {
+            let end = next_line(data, near);
+            ranges.push((start, end));
+            start = end;
         }
     }
     ranges
@@ -2163,7 +2025,7 @@ fn process_chunk_sorted_lines(
 }
 
 fn process_chunk_docs<'a, I>(
-    est_docs: usize,
+    count: usize,
     docs: I,
     schema: &IndexSchema,
     docstore_cdict: Option<&PackDict>,
@@ -2172,7 +2034,7 @@ where
     I: Iterator<Item = io::Result<DocInputBorrowed<'a>>>,
 {
     let analyzer = Analyzer::new(schema.stemmer);
-    let est_docs = est_docs.max(64);
+    let est_docs = count.max(64);
     let mut doc_ids = Vec::with_capacity(est_docs);
     let mut dl_title = Vec::with_capacity(est_docs);
     let mut dl_code = Vec::with_capacity(est_docs);
@@ -2262,7 +2124,8 @@ where
         }
 
         batch.push(doc);
-        if batch.len() == block_size {
+        // Only the last chunk of a segment can end with a smaller block.
+        if batch.len() == block_size || doc_ids.len() == count {
             let off = docstore_bytes.len() as u64;
             encode_doc_block_borrowed_into(
                 &mut packer,
@@ -2276,8 +2139,6 @@ where
         }
     }
 
-    let tail_docs: Vec<DocInput> = batch.into_iter().map(DocInputBorrowed::into_owned).collect();
-
     let (term_bytes, term_spans) = term_map.into_flat();
     let (surf_bytes, surf_entries) = surface_cache.into_flat();
 
@@ -2288,7 +2149,6 @@ where
         dl_body,
         docstore_bytes,
         docstore_blocks,
-        tail_docs,
         term_bytes,
         term_spans,
         postings,
