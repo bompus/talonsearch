@@ -138,7 +138,7 @@ curl http://127.0.0.1:7700/search \
 - **Customers:** a filter applies in every index. The caller chooses the indexes, so do not let a visitor's browser reach these two routes. A proxy's rules for `/indexes/...` do not apply to them. `talonsearch/handler` always searches the one index that it was given.
 - **Completing words:** `POST /complete` with `indexes` and `q` does the same for [completions](#completing-words-while-someone-types).
 - **Not possible:** several such searches in one `msearch`.
-- **Cost:** that of one index with as many segments. Counting the words in all indexes first took 0.001 to 0.04 ms with 1,000,000 documents in up to 16 indexes.
+- **Cost:** about that of one index with as many segments. The words are counted in all indexes first, which took 0.001 to 0.04 ms with 1,000,000 documents in up to 16 indexes. It takes longer for a prefix or part that stands for tens of thousands of words: 10 ms for `a*` in 400,000 documents of random words.
 
 ## Finding related documents
 
