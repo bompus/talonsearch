@@ -1577,7 +1577,7 @@ fn comes_after(parts: &L0Parts<'_>, slot: u32, doc: &DocInput, last: &(L0Hit, Pa
 
 /// The best `limit` hits so far, in the order asked for.
 struct Page<'a> {
-    /// The tables, when they have own fields.
+    /// The tables, when own fields order the documents.
     own: Option<&'a L0Parts<'a>>,
     sort_by: SortBy,
     limit: usize,
@@ -1588,7 +1588,7 @@ struct Page<'a> {
 
 impl<'a> Page<'a> {
     fn new(parts: &'a L0Parts<'a>, sort_by: SortBy, limit: usize) -> Self {
-        let own = parts.iter().any(|part| !part.own.is_empty()).then_some(parts);
+        let own = parts.iter().any(|part| part.own.is_ordered()).then_some(parts);
         Self { own, sort_by, limit, hits: Vec::new(), last: None }
     }
 
@@ -1897,7 +1897,7 @@ impl<'a> Group<'a> {
 
     /// Leaves out own fields that cannot be read, and says so.
     fn add(&mut self, doc: DocInput) -> std::io::Result<()> {
-        let own = self.own.push(&self.schema.filters, &doc.extra);
+        let own = self.own.push(self.schema, &doc.extra);
         let Self { analyzer, word_numbers, stem_numbers, found, .. } = self;
         let Words { text, surfaces, stems, postings, positions } = &mut self.words;
         found.clear();

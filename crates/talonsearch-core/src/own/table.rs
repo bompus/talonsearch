@@ -2,14 +2,16 @@
 
 use super::filter::Check;
 use super::values::{empty_key, number_key, read_extra, text_key, SortKey, Values};
-use super::{FieldKind, OwnFields};
+use super::{DiskOrder, FieldKind};
 use crate::doc::FilterSpec;
+use crate::schema::IndexSchema;
 use crate::segment::ArenaStrMap;
 use std::io;
 
 /// The values of some documents, a list for each field. Nothing when the index has no own fields.
 #[derive(Debug, Default)]
 pub(crate) struct Table {
+    order: DiskOrder,
     pub(super) fields: Vec<Field>,
 }
 
@@ -36,8 +38,9 @@ impl Field {
 }
 
 impl Table {
-    fn begin(&mut self, kinds: impl Iterator<Item = FieldKind>) {
+    fn begin(&mut self, kinds: impl Iterator<Item = FieldKind>, order: DiskOrder) {
         if self.fields.is_empty() {
+            self.order = order;
             let new = |kind| Field {
                 kind,
                 texts: ArenaStrMap::with_capacity(0),
@@ -48,16 +51,20 @@ impl Table {
         }
     }
 
-    pub(crate) const fn is_empty(&self) -> bool {
-        self.fields.is_empty()
+    /// Whether own fields decide where a document goes among equal ones.
+    pub(crate) const fn is_ordered(&self) -> bool {
+        self.order[0].is_some()
     }
 
     /// Adds a document with these extra fields. After an error it has what could be read.
-    pub(crate) fn push(&mut self, fields: &OwnFields, extra: &str) -> io::Result<()> {
+    pub(crate) fn push(&mut self, schema: &IndexSchema, extra: &str) -> io::Result<()> {
+        let fields = &schema.filters;
         if fields.is_empty() {
             return Ok(());
         }
-        self.begin(fields.iter().map(|(_, kind)| kind));
+        if self.fields.is_empty() {
+            self.begin(fields.iter().map(|(_, kind)| kind), schema.disk_places());
+        }
         let mut is_full = false;
         let done = read_extra(fields, extra, |at, values| {
             let field = &mut self.fields[at];
@@ -84,7 +91,7 @@ impl Table {
 
     /// Adds the documents of another table after its own.
     pub(crate) fn append(&mut self, other: &Self) {
-        self.begin(other.fields.iter().map(|field| field.kind));
+        self.begin(other.fields.iter().map(|field| field.kind), other.order);
         for (field, new) in self.fields.iter_mut().zip(&other.fields) {
             let base = field.values.len() as u32;
             if new.kind == FieldKind::Text {
@@ -116,17 +123,14 @@ impl Table {
 
     /// As `sort_key_of` the document at a place.
     pub(crate) fn sort_key(&self, place: u32) -> SortKey {
-        let mut key = empty_key(self.fields.iter().map(|field| field.kind));
-        for (part, field) in key.iter_mut().zip(&self.fields) {
+        self.order.map(|at| {
+            let Some(field) = at.and_then(|at| self.fields.get(at)) else { return 0 };
             let values = field.of(place as usize);
             match (field.kind, values.first(), values.last()) {
-                (FieldKind::Text, Some(&first), _) => {
-                    *part = text_key(field.texts.text(first as usize));
-                }
-                (_, _, Some(&last)) => *part = number_key(Some(last)),
-                _ => {}
+                (FieldKind::Text, Some(&first), _) => text_key(field.texts.text(first as usize)),
+                (_, _, Some(&last)) => number_key(Some(last)),
+                (kind, ..) => empty_key(kind),
             }
-        }
-        key
+        })
     }
 }

@@ -299,10 +299,14 @@ fn assert_finds(engine: &TalonEngine, docs: &Docs, fields: &[Field], filter: &Ma
     }
 }
 
-fn schema(fields: &[Field]) -> IndexSchema {
+/// `order` says which fields order the documents on disk.
+fn schema(fields: &[Field], order: &[usize]) -> IndexSchema {
     let filters: Vec<String> =
         fields.iter().map(|f| format!("{}: \"{}\"", json!(f.name), f.kind)).collect();
-    serde_json::from_str(&format!("{{\"filters\": {{{}}}}}", filters.join(", "))).unwrap()
+    let mut schema: IndexSchema =
+        serde_json::from_str(&format!("{{\"filters\": {{{}}}}}", filters.join(", "))).unwrap();
+    schema.disk_order = order.iter().map(|&at| fields[at].name.clone()).collect();
+    schema
 }
 
 fn random_doc(rng: &mut Rng, id: u64, fields: &[Field]) -> Map<String, Value> {
@@ -346,7 +350,13 @@ fn round_of_changes(root: &Path, seed: u64) {
     let fields: Vec<Field> = (0..count).map(|at| Field::random(&mut rng, at)).collect();
     std::fs::create_dir_all(root).unwrap();
     let mut docs = Docs::new();
-    let mapper = DocMapper::new(&schema(&fields));
+    let order = match rng.below(4) {
+        0 => vec![],
+        1 if count > 1 => vec![count - 1, 0],
+        _ => vec![rng.below(count)],
+    };
+    let schema = schema(&fields, &order);
+    let mapper = DocMapper::new(&schema);
     let new = |rng: &mut Rng, docs: &mut Docs, count: usize| -> Vec<u8> {
         let ids = 6_000;
         let mut new = Vec::new();
@@ -367,7 +377,7 @@ fn round_of_changes(root: &Path, seed: u64) {
     let file = root.join("docs.jsonl");
     std::fs::write(&file, lines(new(&mut rng, &mut docs, first))).unwrap();
     let path = root.join("index");
-    let built = TalonEngine::build_and_open_with_schema(&file, &path, schema(&fields), 3);
+    let built = TalonEngine::build_and_open_with_schema(&file, &path, schema, 3);
     let mut engine = built.unwrap().0;
     for step in 0..9 {
         match step {
@@ -506,6 +516,22 @@ fn settings_that_cannot_work_are_refused_by_name() {
     };
     assert_eq!(many(128), Ok(()));
     assert_eq!(many(129).unwrap_err(), "`filters` has 129 fields; the most is 128");
+    let order = |order: &str| -> Result<(), String> {
+        let schema = format!(
+            r#"{{"filters": {{"brand": "text", "price": "number", "size": "text"}}, "disk_order": {order}}}"#
+        );
+        serde_json::from_str::<IndexSchema>(&schema).unwrap().validate()
+    };
+    assert!(order(r#"["price", "brand"]"#).is_ok() && order("[]").is_ok());
+    for (names, wanted) in [
+        (r#"["pirce"]"#, "`disk_order` names `pirce`, which is not in `filters`; it takes up to 2 of brand, price, size"),
+        (r#"["price", "price"]"#, "`disk_order` names `price` twice"),
+        (r#"["price", "brand", "size"]"#, "`disk_order` has 3 names; the most is 2"),
+    ] {
+        assert_eq!(order(names).unwrap_err(), wanted);
+    }
+    let alone: IndexSchema = serde_json::from_str(r#"{"disk_order": ["price"]}"#).unwrap();
+    assert!(alone.validate().unwrap_err().contains("the index has no `filters`"));
     // A field that is searched can also be one to filter by.
     assert_eq!(read(r#"{"title": "text", "brand": "text"}"#), Ok(()));
 }
@@ -562,7 +588,7 @@ fn documents_and_filters_that_do_not_fit_are_refused_by_name() {
 }
 
 #[test]
-fn an_index_opens_only_with_the_same_own_fields_in_the_same_order() {
+fn an_index_opens_only_with_the_same_own_fields_and_order() {
     let dir = TempDir::new("reopen");
     let path = dir.at("index");
     drop(products(&path, 5));
@@ -571,6 +597,8 @@ fn an_index_opens_only_with_the_same_own_fields_in_the_same_order() {
     };
     open(PRODUCTS).unwrap();
     open("{}").unwrap();
+    let other = open(&PRODUCTS.replace("}}", r#"}, "disk_order": ["price"]}"#)).unwrap_err();
+    assert!(other.to_string().contains("`disk_order`"), "{other}");
     let other = open(r#"{"filters": {"brand": "text"}}"#).unwrap_err();
     assert!(other.to_string().contains("`filters`"), "{other}");
     assert_eq!(
@@ -606,7 +634,7 @@ fn a_sync_deletes_only_what_its_filter_allows() {
 #[test]
 fn equal_documents_keep_their_order_in_memory_and_in_segments() {
     let dir = TempDir::new("order");
-    let schema = r#"{"filters": {"price": "number", "brand": "text", "x": "text"}}"#;
+    let schema = r#"{"filters": {"x": "text", "brand": "text", "price": "number"}, "disk_order": ["price", "brand"]}"#;
     let ids = |engine: &TalonEngine| -> Vec<u64> {
         let hits = engine.search(&request(engine, "same", &json!({}), "relevance")).hits;
         hits.iter().map(|hit| hit.id).collect()
@@ -677,6 +705,25 @@ fn an_index_without_own_fields_has_no_file_for_them() {
     assert!(!file_of(&root, "fields.bin").exists());
     assert!(!std::fs::read_to_string(file_of(&root, "meta.json")).unwrap().contains("own"));
     assert!(!std::fs::read_to_string(root.join("schema.json")).unwrap().contains("filters"));
+}
+
+#[test]
+fn only_a_disk_order_moves_documents() {
+    let dir = TempDir::new("moves");
+    let docs: Vec<Value> =
+        (1..=100).map(|id| json!({ "id": id, "title": "x", "price": id * 7 % 10 })).collect();
+    let docs = serde_json::to_vec(&docs).unwrap();
+    // The size of the IDs, which take no room when they are consecutive.
+    let ids = |name: &str, order: &[&str]| {
+        let filters = [("price", FieldKind::Number)].into();
+        let disk_order = order.iter().map(|&name| name.into()).collect();
+        let schema = IndexSchema { filters, disk_order, ..IndexSchema::default() };
+        let engine = TalonEngine::create_empty(&dir.at(name), schema).unwrap();
+        engine.upsert(engine.mapper().parse_docs(&docs).unwrap()).unwrap();
+        engine.compact(1).unwrap();
+        std::fs::metadata(file_of(&dir.at(name), "docids.bin")).unwrap().len()
+    };
+    assert_eq!((ids("plain", &[]), ids("ordered", &["price"])), (32, 32 + 8 * 100));
 }
 
 #[test]

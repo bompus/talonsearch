@@ -6,7 +6,7 @@ use crate::doc::{deserialize_null_default, DocInput, FilterSpec};
 use crate::infix::InfixDict;
 use crate::memtable::{canonical_key, CanonicalKey};
 use crate::own::file::OwnFile;
-use crate::own::{self, sort_key_of, OwnFields, SortKey, Table};
+use crate::own::{self, sort_key_of, SortKey, Table};
 use crate::schema::IndexSchema;
 use crate::source::Waves;
 #[cfg(unix)]
@@ -871,7 +871,7 @@ pub fn build_empty_segment(index_dir: &Path, schema: &IndexSchema) -> io::Result
         &mut FxHashMap::default(),
     )?;
     if !schema.filters.is_empty() {
-        own::file::write(index_dir, &schema.filters, 0, Vec::new())?;
+        own::file::write(index_dir, schema, 0, Vec::new())?;
     }
     let (term_dict, infix_dict) = build_dicts(&[], &[], &[]);
     fs::write(index_dir.join("dict.zst"), term_dict.serialize_zstd()?)?;
@@ -1152,7 +1152,7 @@ fn write_segment(
         if !schema.filters.is_empty() {
             let own_slot = &mut own_res;
             s.spawn(move |_| {
-                *own_slot = own::file::write(index_dir, &schema.filters, global_docs, own);
+                *own_slot = own::file::write(index_dir, schema, global_docs, own);
             });
         }
 
@@ -1318,13 +1318,13 @@ pub fn build_segment_from_docs_with_older_dict<D: Borrow<DocInput> + Sync>(
         }
     }
     drop(seen_ids);
-    let own = &schema.filters;
     pool.install(|| {
-        if own.is_empty() {
+        if schema.disk_order.is_empty() {
             order.par_sort_unstable_by_key(|&(t, st, yr, id, _)| (t, st, yr, id));
             return;
         }
-        let key = |doc: &D| sort_key_of(own, &doc.borrow().extra);
+        let order_by = schema.disk_places();
+        let key = |doc: &D| sort_key_of(&schema.filters, order_by, &doc.borrow().extra);
         let own: Vec<SortKey> = docs.par_iter().map(key).collect();
         order.par_sort_unstable_by_key(|&(t, st, yr, id, idx)| (t, st, yr, own[idx], id));
     });
@@ -1442,16 +1442,17 @@ struct MergeKey {
     doc: u32,
 }
 
-/// The live documents of some blocks, in their order, and with own fields the key of each.
+/// The live documents of some blocks, in their order, and with `disk_order` the key of each.
 fn read_merge_keys(
     pool: &rayon::ThreadPool,
-    own: &OwnFields,
+    schema: &IndexSchema,
     sources: &[Arc<MmapSegment>],
     source: usize,
     dead: Option<&SegmentTombstones>,
     blocks: Range<usize>,
 ) -> io::Result<(Vec<MergeKey>, Vec<SortKey>)> {
     let seg = &sources[source];
+    let order = schema.disk_places();
     let of_block = |block: usize| {
         let base = (block * seg.docstore_block_size()) as u32;
         let is_live = |slot: usize| dead.is_none_or(|ts| !ts.contains(base + slot as u32));
@@ -1469,8 +1470,9 @@ fn read_merge_keys(
             source: source as u32,
             doc: base + slot as u32,
         };
-        let keyed = if own.is_empty() { &[] } else { &docs[..] };
-        let own: Vec<_> = keyed.iter().map(|d| sort_key_of(own, &d.extra)).collect();
+        let keyed = if schema.disk_order.is_empty() { &[] } else { &docs[..] };
+        let key_of = |d: &DocInput| sort_key_of(&schema.filters, order, &d.extra);
+        let own: Vec<_> = keyed.iter().map(key_of).collect();
         io::Result::Ok((docs.into_iter().zip(places).map(key).collect::<Vec<_>>(), own))
     };
     let found: Vec<_> = pool.install(|| blocks.into_par_iter().map(of_block).collect());
@@ -1574,7 +1576,7 @@ pub fn compact_segments_into_waves(
         rayon::ThreadPoolBuilder::new().num_threads(threads).build().map_err(io::Error::other)?;
 
     let mut wave: Vec<MergeKey> = Vec::with_capacity(est_total.min(COMPACT_WAVE_MAX_DOCS));
-    // The keys of its own fields for each of `wave`, or nothing when the index has none.
+    // The keys of its own fields for each of `wave`, or nothing without `disk_order`.
     let mut wave_own: Vec<SortKey> = Vec::new();
     let mut wave_bytes = 0usize;
     let mut emitted: Vec<String> = Vec::new();
@@ -1661,7 +1663,7 @@ pub fn compact_segments_into_waves(
                 }
                 let end_b = (b + DECODE_BATCH_BLOCKS).min(total_blks);
                 let (keys, own) =
-                    read_merge_keys(&pool, &schema.filters, segments, seg_idx, dead, b..end_b)?;
+                    read_merge_keys(&pool, schema, segments, seg_idx, dead, b..end_b)?;
                 let mut own = own.into_iter();
                 for key in keys {
                     wave_bytes += key.raw_bytes as usize;
@@ -2169,9 +2171,9 @@ impl<'c, 'a> DocPacker<'c, 'a> {
         }
     }
 
-    fn add(&mut self, doc: DocInputBorrowed<'a>, own: &OwnFields) -> io::Result<()> {
+    fn add(&mut self, doc: DocInputBorrowed<'a>, schema: &IndexSchema) -> io::Result<()> {
         let docs = &mut self.docs;
-        docs.own.push(own, &doc.extra)?;
+        docs.own.push(schema, &doc.extra)?;
         let local_doc = docs.doc_ids.len() as u32;
         docs.doc_ids.push(doc.id);
         docs.tenants.entry(doc.tenant_id).or_default().push(local_doc);
@@ -2273,7 +2275,7 @@ where
             postings.push((entries[0] >> 32) as usize, local_doc, entries)?;
         }
 
-        packer.add(doc, &schema.filters)?;
+        packer.add(doc, schema)?;
     }
 
     let (term_bytes, term_spans) = term_map.into_flat();
@@ -3604,9 +3606,9 @@ mod tests {
         let mut keys = Vec::new();
         for (at, segment) in segments.iter().enumerate() {
             let blocks = 0..segment.docstore_block_count();
-            let own = crate::OwnFields::default();
+            let schema = IndexSchema::default();
             let dead = Some(&dead[at]);
-            keys.extend(read_merge_keys(&pool, &own, segments, at, dead, blocks).unwrap().0);
+            keys.extend(read_merge_keys(&pool, &schema, segments, at, dead, blocks).unwrap().0);
         }
         assert_eq!(keys.len(), sources.live.len());
         let (mut first, mut start) = (0, (0, 0));

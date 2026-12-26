@@ -221,15 +221,16 @@ fn to_docs(mut words: Vec<u64>, first: usize, present: Option<&[u8]>) -> Roaring
 
 /// As `sort_key_of` a document. `None` when it cannot be read.
 pub(crate) fn sort_key(own: &OwnFile, doc: u32) -> Option<SortKey> {
-    let kinds = own.kinds();
-    let mut key = empty_key(kinds.clone());
-    for (at, (part, kind)) in key.iter_mut().zip(kinds).enumerate() {
+    let mut key = SortKey::default();
+    for (part, field) in key.iter_mut().zip(own.order) {
+        let Some(at) = field else { continue };
         let column = own.field(at)?;
-        let Some((first, last)) = column.first_and_last(doc) else { continue };
-        *part = if kind == FieldKind::Text {
-            text_key(std::str::from_utf8(column.text(first as usize)).unwrap_or_default())
-        } else {
-            number_key(Some(last))
+        *part = match column.first_and_last(doc) {
+            None => empty_key(column.kind()),
+            Some((first, _)) if column.kind() == FieldKind::Text => {
+                text_key(std::str::from_utf8(column.text(first as usize)).unwrap_or_default())
+            }
+            Some((_, last)) => number_key(Some(last)),
         };
     }
     Some(key)

@@ -1,6 +1,8 @@
 //! Reads the values of own fields from JSON.
 
-use super::{FieldKind, OwnFields, MAX_TEXT_VALUE_BYTES, MAX_VALUES_PER_FIELD, SORTED_BY};
+use super::{
+    DiskOrder, FieldKind, OwnFields, MAX_TEXT_VALUE_BYTES, MAX_VALUES_PER_FIELD, SORTED_BY,
+};
 use crate::mapping::{kind_of, MAX_JS_INTEGER};
 use crate::segment::pack_status_key;
 use serde::de::{DeserializeSeed, IgnoredAny, MapAccess, Visitor};
@@ -358,17 +360,18 @@ pub(crate) fn read_extra(
         .unwrap_or_else(|e| Err(format!("the extra fields of a document cannot be read: {e}")))
 }
 
-/// Where a document goes among those with the same customer, status and year: by its first two own
-/// fields. Texts that are equal are together, numbers and dates begin with the largest.
+/// Where a document goes among those with the same customer, status and year: by its fields in
+/// `disk_order`. Texts that are equal are together, numbers and dates begin with the largest. All 0
+/// without that setting.
 pub(crate) type SortKey = [u64; SORTED_BY];
 
-/// The part of a key for a field. `text` and `number` are the first text and the largest number of the
-/// document, if it has one.
+/// The part of a key for the first text and the largest number of a document. Without a value it is the
+/// first among texts and the last among numbers.
 pub(super) fn text_key(text: &str) -> u64 {
     pack_status_key(text)
 }
 
-/// As `text_key`. What has no value is the last.
+/// As `text_key`.
 pub(super) fn number_key(number: Option<f64>) -> u64 {
     number.map_or(u64::MAX, |number| {
         let bits = number.to_bits();
@@ -377,23 +380,24 @@ pub(super) fn number_key(number: Option<f64>) -> u64 {
     })
 }
 
-/// The key of a document without values.
-pub(super) fn empty_key(kinds: impl Iterator<Item = FieldKind>) -> SortKey {
-    let mut key = SortKey::default();
-    for (part, kind) in key.iter_mut().zip(kinds) {
-        *part = if kind == FieldKind::Text { text_key("") } else { number_key(None) };
+/// The part for a document without a value.
+pub(super) fn empty_key(kind: FieldKind) -> u64 {
+    if kind == FieldKind::Text {
+        text_key("")
+    } else {
+        number_key(None)
     }
-    key
 }
 
 /// The key of a document with these extra fields.
-pub(crate) fn sort_key_of(fields: &OwnFields, extra: &str) -> SortKey {
-    let mut key = empty_key(fields.iter().map(|(_, kind)| kind));
+pub(crate) fn sort_key_of(fields: &OwnFields, order: DiskOrder, extra: &str) -> SortKey {
+    let kinds: Vec<FieldKind> = fields.iter().map(|(_, kind)| kind).collect();
+    let mut key = order.map(|field| field.map_or(0, |at| empty_key(kinds[at])));
     let add = |at: usize, values: Values<'_>| {
-        let Some(part) = key.get_mut(at) else { return };
+        let Some(part) = order.iter().position(|field| *field == Some(at)) else { return };
         match values {
-            Values::Texts(texts) => *part = text_key(texts.first().map_or("", |t| t)),
-            Values::Numbers(numbers) => *part = number_key(numbers.last().copied()),
+            Values::Texts(texts) => key[part] = text_key(texts.first().map_or("", |t| t)),
+            Values::Numbers(numbers) => key[part] = number_key(numbers.last().copied()),
         }
     };
     // What cannot be read was refused when the document came in.
