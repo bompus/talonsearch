@@ -1,6 +1,7 @@
 //! How a caller asks for the IDs of all matching documents, over HTTP and through the C library.
 
 use crate::doc::{missing_tenant, FieldWeights, FilterSpec, ParsedSearchRequest, QueryKind};
+use crate::json::read_json;
 use crate::mapping::DocMapper;
 use crate::SearchRequest;
 use serde::Deserialize;
@@ -37,7 +38,7 @@ pub struct IdsRequest {
 impl IdsRequest {
     /// Reads JSON whose filters and weights can have the caller's own names of fields.
     pub fn from_json(raw: &[u8], mapper: &DocMapper) -> Result<Self, String> {
-        let mut request = serde_json::from_slice(raw).map_err(|e| e.to_string())?;
+        let mut request = read_json(raw).map_err(|e| e.to_string())?;
         mapper.rewrite_search(&mut request)?;
         serde_json::from_value(request).map_err(|e| e.to_string())
     }

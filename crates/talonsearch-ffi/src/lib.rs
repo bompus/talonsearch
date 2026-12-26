@@ -17,8 +17,8 @@ use talonsearch_core::parser::parse_query;
 use talonsearch_core::schema::IndexSchema;
 use talonsearch_core::segment::SegmentMeta;
 use talonsearch_core::{
-    default_threads, read_json, DocMapper, DocPatch, DocRef, IndexSizes, Mapped, SyncReport,
-    TalonEngine,
+    default_threads, pack_json, read_json, DocMapper, DocPatch, DocRef, IdsRequest, IndexSizes,
+    Mapped, SyncReport, TalonEngine,
 };
 
 #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
@@ -422,6 +422,20 @@ pub(crate) fn exec_json_str(engine: &TalonEngine, raw: &str) -> String {
     serde_json::to_string(&resp).unwrap_or_else(|_| "{\"ok\":false}".to_owned())
 }
 
+/// Answers an [`IdsRequest`] in JSON with [`talonsearch_core::MatchingIds::into_packed`], or with an error
+/// in the same form.
+pub(crate) fn search_ids_packed(engine: &TalonEngine, raw: &str) -> Vec<u64> {
+    let mapper = engine.mapper();
+    let request = IdsRequest::from_json(raw.as_bytes(), mapper);
+    match request.and_then(|r| r.into_search(mapper)) {
+        Ok((request, limit)) => engine.search_ids(&request, limit).into_packed(),
+        Err(e) => {
+            let error = FfiResponse::err_code("invalid_request", e);
+            pack_json(serde_json::to_vec(&error).unwrap_or_default())
+        }
+    }
+}
+
 pub(crate) fn parse_schema_str(raw: Option<&str>) -> Result<IndexSchema, String> {
     let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
         return Ok(IndexSchema::default());
@@ -786,6 +800,56 @@ pub unsafe extern "C" fn talon_exec_json(
 pub unsafe extern "C" fn talon_free_str(ptr: *mut c_char) {
     if !ptr.is_null() {
         drop(CString::from_raw(ptr));
+    }
+}
+
+/// Finds the IDs of all documents that a search matches. `request_json` has `q` or `query`, and may have
+/// `filter`, `exclude_terms`, `field_weights`, `correct_typos`, `strict_syntax` and `limit`.
+///
+/// Returns `out_len` numbers. The first says how many bytes of JSON follow, which end at a whole number of
+/// 8 bytes: `{"total_hits":3}` and then the IDs, one number each, in rising order. With text IDs the JSON
+/// has them, in `ids`, and nothing follows. After an error it is `{"ok":false,"code":"...","error":"..."}`.
+/// Null only when a pointer is null or the engine panicked; `talon_last_error` says which.
+///
+/// # Safety
+/// `handle` must be a live pointer returned by `talon_*`, `request_json` a valid NUL-terminated UTF-8
+/// string, and `out_len` valid for writing one `u64`. Free the result with `talon_free_ids`.
+#[no_mangle]
+#[expect(unsafe_code, reason = "C-ABI FFI entry point")]
+pub unsafe extern "C" fn talon_search_ids(
+    handle: *mut TalonEngine,
+    request_json: *const c_char,
+    out_len: *mut u64,
+) -> *mut u64 {
+    if handle.is_null() || request_json.is_null() || out_len.is_null() {
+        set_last_error("null pointer passed to talon_search_ids");
+        return std::ptr::null_mut();
+    }
+    *out_len = 0;
+    let found = catch_unwind(AssertUnwindSafe(|| match cstr_strict(request_json) {
+        Ok(raw) => search_ids_packed(&*handle, raw.unwrap_or("")),
+        Err(e) => pack_json(serde_json::to_vec(&FfiResponse::err(e)).unwrap_or_default()),
+    }));
+    let Ok(found) = found else {
+        set_last_error("internal panic inside talon_search_ids");
+        return std::ptr::null_mut();
+    };
+    clear_last_error();
+    let found = found.into_boxed_slice();
+    *out_len = found.len() as u64;
+    Box::into_raw(found).cast::<u64>()
+}
+
+/// Free what `talon_search_ids` returned, with the length that it gave.
+///
+/// # Safety
+/// `ids` must be null or a pointer returned by `talon_search_ids` that has not been freed, and `len` its
+/// length.
+#[no_mangle]
+#[expect(unsafe_code, reason = "C-ABI FFI array free")]
+pub unsafe extern "C" fn talon_free_ids(ids: *mut u64, len: u64) {
+    if !ids.is_null() {
+        drop(Box::from_raw(std::ptr::slice_from_raw_parts_mut(ids, len as usize)));
     }
 }
 

@@ -16,8 +16,8 @@
 #![expect(clippy::borrow_as_ptr, reason = "Node-API C-ABI out-parameters take raw pointers")]
 
 use crate::{
-    clear_last_error, exec_json_str, parse_schema_str, run_search_fast, set_last_error,
-    set_memory_sweep, take_last_error_string, FAST_MAX_LIMIT,
+    clear_last_error, exec_json_str, parse_schema_str, run_search_fast, search_ids_packed,
+    set_last_error, set_memory_sweep, take_last_error_string, FAST_MAX_LIMIT,
 };
 use parking_lot::RwLock;
 use std::ffi::{CStr, CString};
@@ -148,6 +148,8 @@ define_napi_fns! {
         unsafe extern "C" fn(NapiEnv, NapiValue, *mut c_int) -> NapiStatus,
     get_typedarray_info => c"napi_get_typedarray_info":
         unsafe extern "C" fn(NapiEnv, NapiValue, *mut c_int, *mut usize, *mut *mut c_void, *mut NapiValue, *mut usize) -> NapiStatus,
+    create_arraybuffer => c"napi_create_arraybuffer":
+        unsafe extern "C" fn(NapiEnv, usize, *mut *mut c_void, *mut NapiValue) -> NapiStatus,
     throw_error => c"napi_throw_error":
         unsafe extern "C" fn(NapiEnv, *const c_char, *const c_char) -> NapiStatus,
     throw_type_error => c"napi_throw_type_error":
@@ -532,56 +534,86 @@ unsafe extern "C" fn cb_search_fast(env: NapiEnv, info: NapiCallbackInfo) -> Nap
     })
 }
 
+/// Runs `answer` with the engine and the text of a command: `(handle, command)`, where `command` is a
+/// `Uint8Array` with a zero at the end.
+unsafe fn with_command(
+    env: NapiEnv,
+    info: NapiCallbackInfo,
+    name: &str,
+    answer: impl FnOnce(&TalonEngine, &str) -> NapiValue,
+) -> NapiValue {
+    let Some((argv, argc)) = get_args::<2>(env, info) else {
+        return throw_msg(env, &format!("{name}: invalid arguments"));
+    };
+    if argc < 2 {
+        return throw_msg(env, &format!("{name}: expected handle and command"));
+    }
+    let Some(ext) = read_external(env, argv[0]) else {
+        return throw_type_msg(env, &format!("{name}: invalid or forged index handle"));
+    };
+    let guard = ext.slot.read();
+    let Some(engine) = guard.as_ref() else {
+        return throw_msg(env, &format!("{name}: TalonNativeIndex has been closed"));
+    };
+    let mut ty = 0;
+    let mut len = 0usize;
+    let mut data = ptr::null_mut();
+    if (fns().get_typedarray_info)(
+        env,
+        argv[1],
+        &mut ty,
+        &mut len,
+        &mut data,
+        ptr::null_mut(),
+        ptr::null_mut(),
+    ) != NAPI_OK
+        || ty != NAPI_UINT8_ARRAY
+        || len == 0
+    {
+        let what = format!("{name}: command must be a Uint8Array with a zero at the end");
+        return throw_type_msg(env, &what);
+    }
+    // JavaScript waits for this call, so the bytes stay as they are.
+    let command = std::slice::from_raw_parts(data.cast::<u8>(), len);
+    let text = CStr::from_bytes_with_nul(command).map(CStr::to_str);
+    let Ok(Ok(raw)) = text else {
+        let what = format!("{name}: command must be UTF-8 with one zero, at the end");
+        return throw_msg(env, &what);
+    };
+    answer(engine, raw)
+}
+
 unsafe extern "C" fn cb_exec_json(env: NapiEnv, info: NapiCallbackInfo) -> NapiValue {
     guard_napi(env, || {
-        let Some((argv, argc)) = get_args::<2>(env, info) else {
-            return throw_msg(env, "execJson: invalid arguments");
-        };
-        if argc < 2 {
-            return throw_msg(env, "execJson: expected handle and command");
-        }
-        let Some(ext) = read_external(env, argv[0]) else {
-            return throw_type_msg(env, "execJson: invalid or forged index handle");
-        };
-        let guard = ext.slot.read();
-        let Some(engine) = guard.as_ref() else {
-            return throw_msg(env, "execJson: TalonNativeIndex has been closed");
-        };
-        let mut ty = 0;
-        let mut len = 0usize;
-        let mut data = ptr::null_mut();
-        if (fns().get_typedarray_info)(
-            env,
-            argv[1],
-            &mut ty,
-            &mut len,
-            &mut data,
-            ptr::null_mut(),
-            ptr::null_mut(),
-        ) != NAPI_OK
-            || ty != NAPI_UINT8_ARRAY
-            || len == 0
-        {
-            return throw_type_msg(
+        with_command(env, info, "execJson", |engine, raw| {
+            let resp_json = exec_json_str(engine, raw);
+            let mut out = ptr::null_mut();
+            let _ = (fns().create_string_utf8)(
                 env,
-                "execJson: command must be a Uint8Array with a zero at the end",
+                resp_json.as_ptr().cast::<c_char>(),
+                resp_json.len(),
+                &mut out,
             );
-        }
-        // JavaScript waits for this call, so the bytes stay as they are.
-        let command = std::slice::from_raw_parts(data.cast::<u8>(), len);
-        let text = std::ffi::CStr::from_bytes_with_nul(command).map(std::ffi::CStr::to_str);
-        let Ok(Ok(raw)) = text else {
-            return throw_msg(env, "execJson: command must be UTF-8 with one zero, at the end");
-        };
-        let resp_json = exec_json_str(engine, raw);
-        let mut out = ptr::null_mut();
-        let _ = (fns().create_string_utf8)(
-            env,
-            resp_json.as_ptr().cast::<c_char>(),
-            resp_json.len(),
-            &mut out,
-        );
-        out
+            out
+        })
+    })
+}
+
+/// Returns an `ArrayBuffer` with what `talon_search_ids` gives.
+unsafe extern "C" fn cb_search_ids(env: NapiEnv, info: NapiCallbackInfo) -> NapiValue {
+    guard_napi(env, || {
+        with_command(env, info, "searchIds", |engine, raw| {
+            let found = search_ids_packed(engine, raw);
+            let bytes = size_of_val(&*found);
+            let (mut data, mut out) = (ptr::null_mut(), ptr::null_mut());
+            if (fns().create_arraybuffer)(env, bytes, &mut data, &mut out) != NAPI_OK
+                || data.is_null()
+            {
+                return throw_msg(env, "searchIds: no memory for the IDs");
+            }
+            ptr::copy_nonoverlapping(found.as_ptr().cast::<u8>(), data.cast::<u8>(), bytes);
+            out
+        })
     })
 }
 
@@ -636,7 +668,7 @@ pub unsafe extern "C" fn napi_register_module_v1(env: NapiEnv, exports: NapiValu
     let Some(f) = init_napi_fns() else {
         return ptr::null_mut();
     };
-    let methods: [(&CStr, NapiCallback); 11] = [
+    let methods: [(&CStr, NapiCallback); 12] = [
         (c"version", cb_version),
         (c"buildInfo", cb_build_info),
         (c"createEmpty", cb_create_empty),
@@ -646,6 +678,7 @@ pub unsafe extern "C" fn napi_register_module_v1(env: NapiEnv, exports: NapiValu
         (c"openReadOnlyLive", cb_open_read_only_live),
         (c"searchFast", cb_search_fast),
         (c"execJson", cb_exec_json),
+        (c"searchIds", cb_search_ids),
         (c"close", cb_close),
         (c"lastError", cb_last_error),
     ];

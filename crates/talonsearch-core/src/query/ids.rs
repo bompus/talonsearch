@@ -162,7 +162,7 @@ impl MatchingIds {
             } else if memory.is_empty() {
                 self.left = 0;
             } else {
-                out.append(memory);
+                out.extend(memory.split_off(memory.len().saturating_sub(BLOCK)));
             }
             let most = usize::try_from(self.left).unwrap_or(usize::MAX);
             out.truncate(start.saturating_add(most));
@@ -620,7 +620,7 @@ impl Source {
         Self { ahead, at: 0, rest }
     }
 
-    /// Reads the next block once the last one is used up. Returns the last ID known of, or `None` when
+    /// Reads the next block once the last one is used up. Returns the last ID to hand out now, or `None` when
     /// none follow it.
     fn look_ahead(&mut self) -> Option<u64> {
         if self.at == self.ahead.len() {
@@ -646,10 +646,12 @@ impl Source {
                 self.rest = Rest::Nothing;
             }
         }
-        if matches!(self.rest, Rest::Nothing) {
-            None
-        } else {
-            self.ahead.last().copied()
+        let ahead = &self.ahead[self.at..];
+        match self.rest {
+            // A long list is also handed out in blocks.
+            Rest::Nothing if ahead.len() <= BLOCK => None,
+            Rest::Nothing => Some(ahead[BLOCK - 1]),
+            _ => ahead.last().copied(),
         }
     }
 }

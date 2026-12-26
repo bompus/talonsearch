@@ -1,12 +1,15 @@
 //! HTTP/1.1 server for TalonSearch indexes, used by `talonsearchd` and `talonsearch serve`.
 
+mod ids;
 mod lists;
 mod metrics;
 mod several;
 #[cfg(test)]
 mod slow;
 
+pub use crate::ids::parse_http_ids_body;
 use crate::lists::TooLong;
+
 use crate::metrics::{SearchTimes, SlowLog};
 use arc_swap::ArcSwap;
 #[cfg(unix)]
@@ -41,8 +44,8 @@ use talonsearch_core::doc::{
 use talonsearch_core::schema::IndexSchema;
 use talonsearch_core::segment::SegmentMeta;
 use talonsearch_core::{
-    closest, default_threads, read_json, read_json_object, DocMapper, DocPatch, DocRef, Mapped,
-    SearchResponse, SyncReport, TalonEngine, UniqueFields,
+    closest, default_threads, push_number, read_json, read_json_object, DocMapper, DocPatch,
+    DocRef, Mapped, SearchResponse, SyncReport, TalonEngine, UniqueFields,
 };
 
 const MAX_HTTP_BODY_BYTES: usize = 64 * 1024 * 1024;
@@ -142,6 +145,8 @@ struct IndexRegistry {
     refused: AtomicU64,
     mutate_lock: Mutex<()>,
     active_conns: Arc<AtomicUsize>,
+    /// Large answers of `ids` under way.
+    id_answers: Arc<AtomicUsize>,
 }
 
 impl IndexRegistry {
@@ -200,6 +205,7 @@ impl IndexRegistry {
             refused: AtomicU64::new(0),
             mutate_lock: Mutex::new(()),
             active_conns: Arc::new(AtomicUsize::new(0)),
+            id_answers: Arc::new(AtomicUsize::new(0)),
         })
     }
 
@@ -725,8 +731,20 @@ fn parse_complete_body(body: &[u8], mapper: &DocMapper) -> Result<CompleteReques
     Ok(complete_request(&body.q, body.filter, body.limit))
 }
 
+/// Refuses the options of a search that are not in `options`.
+fn refuse_other_options(qs: &str, mapper: &DocMapper, options: &str) -> Result<(), String> {
+    let keys = qs.split('&').map(|pair| pair.split_once('=').map_or(pair, |(k, _)| k));
+    // On an index with a field called `profile`, this is a filter.
+    let mut other = keys.filter(|&k| k != "profile" || !mapper.has_field(k));
+    match other.find(|&k| has_option(GET_OPTIONS, k) && !has_option(options, k)) {
+        Some(k) => Err(format!("unknown query parameter `{k}` (use {options})")),
+        None => Ok(()),
+    }
+}
+
 /// Reads the query string of `GET /indexes/:name/complete`, whose filters are those of a search.
 fn parse_get_complete_query(qs: &str, mapper: &DocMapper) -> Result<CompleteRequest, String> {
+    refuse_other_options(qs, mapper, COMPLETE_OPTIONS)?;
     let (mut q, mut has_limit) = (None, false);
     for pair in qs.split('&').filter(|s| !s.is_empty()) {
         let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
@@ -734,10 +752,6 @@ fn parse_get_complete_query(qs: &str, mapper: &DocMapper) -> Result<CompleteRequ
             // With the space at its end, after which there is nothing to complete.
             "q" => q = Some(percent_decode(v)?),
             "limit" => has_limit = !v.is_empty(),
-            "profile" if mapper.has_field(k) => {}
-            _ if has_option(GET_OPTIONS, k) && !has_option(COMPLETE_OPTIONS, k) => {
-                return Err(format!("unknown query parameter `{k}` (use {COMPLETE_OPTIONS})"));
-            }
             _ => {}
         }
     }
@@ -1033,21 +1047,6 @@ fn write_json_err(buf: &mut Vec<u8>, code: &str, msg: &str) {
     buf.push(b'}');
 }
 
-#[inline]
-fn push_u64_ascii(out: &mut Vec<u8>, mut n: u64) {
-    let mut digits = [0u8; 20];
-    let mut p = digits.len();
-    loop {
-        p -= 1;
-        digits[p] = b'0' + (n % 10) as u8;
-        n /= 10;
-        if n == 0 {
-            break;
-        }
-    }
-    out.extend_from_slice(&digits[p..]);
-}
-
 /// Fast zero-visitor JSON writer for plain `SearchResponse` (no snippets, docs, or facets —
 /// ~90% of search traffic); falls back to `serde_json::to_writer` when extra fields are present.
 #[inline]
@@ -1079,13 +1078,13 @@ fn write_search_response_json(
             out.push(b',');
         }
         out.extend_from_slice(b"{\"id\":");
-        push_u64_ascii(out, h.id);
+        push_number(out, h.id);
         out.extend_from_slice(b",\"score\":");
         let _ = serde_json::to_writer(&mut *out, &h.score);
         out.push(b'}');
     }
     out.extend_from_slice(b"],\"total_hits\":");
-    push_u64_ascii(out, resp.total_hits);
+    push_number(out, resp.total_hits);
     out.push(b'}');
 }
 
@@ -1110,6 +1109,15 @@ fn write_both(out: &mut impl Write, head: &mut Vec<u8>, body: &[u8]) -> std::io:
     Ok(())
 }
 
+fn push_cors(head: &mut Vec<u8>, origin: Option<&str>) {
+    if let Some(origin) = origin {
+        let _ = write!(
+            head,
+            "Access-Control-Allow-Origin: {origin}\r\nAccess-Control-Allow-Methods: GET, POST, PUT, PATCH, DELETE, OPTIONS\r\nAccess-Control-Allow-Headers: content-type, authorization\r\n"
+        );
+    }
+}
+
 fn write_http_response<W: Write>(
     out: &mut W,
     head: &mut Vec<u8>,
@@ -1124,7 +1132,7 @@ fn write_http_response<W: Write>(
         head.extend_from_slice(
             b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ",
         );
-        push_u64_ascii(head, body.len() as u64);
+        push_number(head, body.len() as u64);
         head.extend_from_slice(b"\r\nConnection: keep-alive\r\n\r\n");
         return write_both(out, head, body);
     }
@@ -1134,15 +1142,10 @@ fn write_http_response<W: Write>(
         "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: {conn}\r\n",
         body.len()
     );
-    if extra_header != Some(METRICS_TYPE) {
+    if extra_header.is_none_or(|h| !h.starts_with("Content-Type: ")) {
         head.extend_from_slice(b"Content-Type: application/json\r\n");
     }
-    if let Some(origin) = cors_origin {
-        let _ = write!(
-            head,
-            "Access-Control-Allow-Origin: {origin}\r\nAccess-Control-Allow-Methods: GET, POST, PUT, PATCH, DELETE, OPTIONS\r\nAccess-Control-Allow-Headers: content-type, authorization\r\n"
-        );
-    }
+    push_cors(head, cors_origin);
     if let Some(h) = extra_header {
         head.extend_from_slice(h.as_bytes());
         head.extend_from_slice(b"\r\n");
@@ -1245,6 +1248,8 @@ struct WorkerScratch {
     body: Vec<u8>,
     json_buf: Vec<u8>,
     head: Vec<u8>,
+    /// The answer to send with `ServeOutcome::SendIds`.
+    ids: Option<ids::Answer>,
 }
 
 impl WorkerScratch {
@@ -1255,6 +1260,7 @@ impl WorkerScratch {
             body: Vec::with_capacity(4096),
             json_buf: Vec::with_capacity(4096),
             head: Vec::with_capacity(4352),
+            ids: None,
         }
     }
 
@@ -1343,10 +1349,18 @@ impl ServerRuntime {
             let _guard = guard;
             let mut reader = BufReader::with_capacity(CONN_BUF_CAP, stream);
             let mut scratch = WorkerScratch::new();
-            while serve_one_http_request(&mut reader, &reg, &mut scratch, false)
-                == ServeOutcome::KeepHot
-            {
+            loop {
+                let outcome = serve_one_http_request(&mut reader, &reg, &mut scratch, false);
                 scratch.trim();
+                let goes_on = match (outcome, scratch.ids.take()) {
+                    (ServeOutcome::SendIds, Some(ids)) => {
+                        ids.send(reader.get_mut(), reg.cors_origin.as_deref()).unwrap_or(false)
+                    }
+                    (outcome, _) => outcome == ServeOutcome::KeepHot,
+                };
+                if !goes_on {
+                    break;
+                }
             }
         });
     }
@@ -1413,7 +1427,7 @@ impl ServerRuntime {
         }
     }
 
-    fn worker_loop(&self) {
+    fn worker_loop(self: &Arc<Self>) {
         let mut scratch = WorkerScratch::new();
         loop {
             let mut conn = {
@@ -1454,10 +1468,35 @@ impl ServerRuntime {
                         self.park_idle(conn);
                         break;
                     }
+                    ServeOutcome::SendIds => {
+                        if let Some(ids) = scratch.ids.take() {
+                            self.send_ids(conn, ids);
+                        }
+                        break;
+                    }
                     ServeOutcome::Close => break,
                 }
             }
             self.busy_workers.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+
+    /// Sends a large answer from a thread of its own, so that a client that reads slowly keeps no worker.
+    fn send_ids(self: &Arc<Self>, mut conn: ManagedConn, ids: ids::Answer) {
+        let rt = Arc::clone(self);
+        let send = move || {
+            let cors = rt.reg.cors_origin.as_deref();
+            if ids.send(conn.reader.get_mut(), cors).unwrap_or(false) {
+                if conn.reader.buffer().is_empty() {
+                    rt.park_idle(conn);
+                } else {
+                    // The next request is here already, which the poller would not see.
+                    rt.enqueue_work(conn);
+                }
+            }
+        };
+        if let Err(e) = thread::Builder::new().name("ids".to_owned()).spawn(send) {
+            eprintln!("talonsearchd: no thread for an answer with IDs: {e}");
         }
     }
 
@@ -1611,6 +1650,7 @@ enum ServeOutcome {
     KeepHot,
     #[cfg(unix)]
     ParkIdle,
+    SendIds,
     Close,
 }
 
@@ -1852,7 +1892,7 @@ fn serve_one_http_request(
         let mut bad_content_length = false;
         let mut is_chunked = false;
         let mut expect_continue = false;
-        let mut js_numbers = false;
+        let (mut js_numbers, mut takes_packed) = (false, false);
         let mut close_conn = version.eq_ignore_ascii_case("HTTP/1.0");
         let mut total_hdr_bytes = s.req_line.len();
 
@@ -1923,6 +1963,8 @@ fn serve_one_http_request(
                     expect_continue = true;
                 } else if k.eq_ignore_ascii_case("content-type") {
                     js_numbers |= has_js_numbers(val);
+                } else if k.eq_ignore_ascii_case("accept") {
+                    takes_packed |= val.contains("application/octet-stream");
                 } else if k.eq_ignore_ascii_case("connection") {
                     for tok in val.split(',').map(str::trim) {
                         if tok.eq_ignore_ascii_case("close") {
@@ -2000,8 +2042,21 @@ fn serve_one_http_request(
             reader.get_ref().set_read_timeout(Some(IDLE_READ_TIMEOUT));
         }
 
-        let (status, extra_hdr) =
-            dispatch_http(method, path_only, query_str, &s.body, js_numbers, reg, &mut s.json_buf);
+        let (status, extra_hdr) = dispatch_http(
+            method,
+            path_only,
+            query_str,
+            &s.body,
+            (js_numbers, takes_packed),
+            reg,
+            &mut s.json_buf,
+            &mut s.ids,
+        );
+        if let Some(ids) = &mut s.ids {
+            ids.close = close_conn;
+            ids.is_http_10 = version.eq_ignore_ascii_case("HTTP/1.0");
+            return ServeOutcome::SendIds;
+        }
         if write_http_response(
             reader.get_mut(),
             &mut s.head,
@@ -2103,14 +2158,17 @@ fn method_not_allowed(
     ("405 Method Not Allowed", Some(allow))
 }
 
+/// Writes an answer to `json_buf`, except a large one with IDs, which goes to `ids`.
+#[expect(clippy::too_many_arguments, reason = "the request, the server and where the answer goes")]
 fn dispatch_http(
     method: &str,
     path: &str,
     query_str: &str,
     body: &[u8],
-    js_numbers: bool,
+    (js_numbers, takes_packed): (bool, bool),
     reg: &IndexRegistry,
     json_buf: &mut Vec<u8>,
+    ids: &mut Option<ids::Answer>,
 ) -> (&'static str, Option<&'static str>) {
     json_buf.clear();
     if method == "OPTIONS" {
@@ -2126,7 +2184,7 @@ fn dispatch_http(
         }
         let _ = write!(
             json_buf,
-            "{{\"ok\":true,\"service\":\"talonsearchd\",\"version\":\"{}\",\"git_sha\":\"{}\",\"routes\":[\"GET /health\",\"GET /metrics\",\"GET /slow\",\"POST /search\",\"POST /complete\",\"GET /indexes\",\"POST|DELETE /indexes/:name\",\"GET /indexes/:name/stats\",\"GET|POST /indexes/:name/search\",\"POST /indexes/:name/msearch\",\"GET|POST /indexes/:name/complete\",\"POST|PUT|PATCH|DELETE /indexes/:name/documents\",\"POST /indexes/:name/documents/get\",\"GET|PATCH|DELETE /indexes/:name/documents/:id\",\"POST /indexes/:name/sync\",\"POST|DELETE /indexes/:name/sync/:id\",\"POST /indexes/:name/sync/:id/commit\",\"POST /indexes/:name/persist\",\"POST /indexes/:name/flush\",\"POST /indexes/:name/compact\"]}}",
+            "{{\"ok\":true,\"service\":\"talonsearchd\",\"version\":\"{}\",\"git_sha\":\"{}\",\"routes\":[\"GET /health\",\"GET /metrics\",\"GET /slow\",\"POST /search\",\"POST /complete\",\"GET /indexes\",\"POST|DELETE /indexes/:name\",\"GET /indexes/:name/stats\",\"GET|POST /indexes/:name/search\",\"POST /indexes/:name/msearch\",\"GET|POST /indexes/:name/complete\",\"GET|POST /indexes/:name/ids\",\"POST|PUT|PATCH|DELETE /indexes/:name/documents\",\"POST /indexes/:name/documents/get\",\"GET|PATCH|DELETE /indexes/:name/documents/:id\",\"POST /indexes/:name/sync\",\"POST|DELETE /indexes/:name/sync/:id\",\"POST /indexes/:name/sync/:id/commit\",\"POST /indexes/:name/persist\",\"POST /indexes/:name/flush\",\"POST /indexes/:name/compact\"]}}",
             talonsearch_core::VERSION,
             talonsearch_core::GIT_SHA
         );
@@ -2283,6 +2341,10 @@ fn dispatch_http(
             "method not allowed; use GET or POST /indexes/:name/complete",
             "Allow: GET, POST, OPTIONS",
         )),
+        (Some("ids"), None) if !matches!(method, "GET" | "POST") => Some((
+            "method not allowed; use GET or POST /indexes/:name/ids",
+            "Allow: GET, POST, OPTIONS",
+        )),
         (Some("msearch" | "persist" | "flush" | "compact"), None) if method != "POST" => {
             Some(("method not allowed; use POST", "Allow: POST, OPTIONS"))
         }
@@ -2314,8 +2376,8 @@ fn dispatch_http(
         }
         (
             Some(
-                "stats" | "search" | "msearch" | "complete" | "documents" | "sync" | "persist"
-                | "flush" | "compact",
+                "stats" | "search" | "msearch" | "complete" | "ids" | "documents" | "sync"
+                | "persist" | "flush" | "compact",
             ),
             None,
         )
@@ -2352,7 +2414,9 @@ fn dispatch_http(
         return ("403 Forbidden", None);
     }
 
-    if matches!(s2, Some("search" | "msearch" | "complete" | "documents")) && eng.is_filling() {
+    if matches!(s2, Some("search" | "msearch" | "complete" | "ids" | "documents"))
+        && eng.is_filling()
+    {
         write_json_err(
             json_buf,
             "index_filling",
@@ -2413,6 +2477,14 @@ fn dispatch_http(
                 refuse(reg)
             }
         },
+        ("GET" | "POST", Some("ids"), None) => {
+            if let Some(list) = lists::too_long(body) {
+                write_json_err(json_buf, list.code(), &list.to_string());
+                return refuse(reg);
+            }
+            let asked = if method == "GET" { Err(query_str) } else { Ok(body) };
+            ids::dispatch(reg, (idx_name, &eng), asked, takes_packed, json_buf, ids)
+        }
         ("POST", Some("msearch"), None) => {
             if let Some(list) = lists::too_long(body) {
                 write_json_err(json_buf, list.code(), &list.to_string());
@@ -3095,7 +3167,8 @@ mod tests {
                 let mut seen = 0;
                 while seen < 40 {
                     let path = "/indexes/a/msearch";
-                    dispatch_http("POST", path, "", &body, false, &reader, &mut out);
+                    let plain = (false, false);
+                    dispatch_http("POST", path, "", &body, plain, &reader, &mut out, &mut None);
                     let found: Value = serde_json::from_slice(&out).unwrap();
                     let total = |r: &Value| r["total_hits"].as_u64().unwrap();
                     let totals: Vec<u64> =

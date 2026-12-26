@@ -21,7 +21,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 use std::thread;
 use talonsearch_core::{
-    default_threads, DocInput, DocMapper, Mapped, ParsedSearchRequest, SyncReport, TalonEngine,
+    default_threads, DocInput, DocMapper, IdsRequest, Mapped, ParsedSearchRequest, SyncReport,
+    TalonEngine,
 };
 use talonsearchd::{ManagedIndex, ServerOptions};
 
@@ -46,6 +47,7 @@ COMMANDS:
   sync [index...]            Make indexes match their database source once
   serve                      Create the indexes, keep sources in sync, and serve HTTP
   search <index> <query>     Run one search and print the result
+  ids <index> <query>        Print the IDs of all documents that a search matches, one on each line
   backup <dir> [index...]    Save the indexes to a directory, also while they are being served.
                              Files it has already are not copied again
   list-backups <dir> [index...]
@@ -64,9 +66,10 @@ OPTIONS:
   --rebuild                  sync: build a new index and swap it in, for changed settings
   --allow-empty              sync, import --replace: accept a source with no rows
   --limit <n>                search: number of results (default 10)
-  --request <file>           search: in place of <query> and --limit, a whole search as JSON from a
-                             file ('-' reads stdin). It is what the server takes at
-                             POST /indexes/<index>/search, with the same defaults
+                             ids: print no more than this
+  --request <file>           search, ids: in place of <query> and --limit, a whole search as JSON from
+                             a file ('-' reads stdin). It is what the server takes at
+                             POST /indexes/<index>/search or /ids, with the same defaults
   --                         What follows is a name or a search, also when it starts with -
   -V, --version              Print the version
   -h, --help                 Print this help
@@ -83,6 +86,7 @@ const EXAMPLES: &[(&str, &str)] = &[
         "search",
         r#"echo '{"q":"mug","filter":{"status":"active"},"limit":5}' | talonsearch search products --request -"#,
     ),
+    ("ids", "talonsearch ids products mug"),
     ("backup", "talonsearch backup ./backups --keep 48"),
     ("list-backups", "talonsearch list-backups ./backups"),
     ("restore", "talonsearch restore products ./backups --force"),
@@ -97,8 +101,8 @@ const USED_BY: &[(&str, &[&str])] = &[
     ("--replace", &["import"]),
     ("--rebuild", &["sync"]),
     ("--allow-empty", &["sync", "import"]),
-    ("--limit", &["search"]),
-    ("--request", &["search"]),
+    ("--limit", &["search", "ids"]),
+    ("--request", &["search", "ids"]),
 ];
 
 /// The lines of `HELP` for one command: all but those of other commands, and of options that name
@@ -274,6 +278,7 @@ fn main() -> ExitCode {
             Some("sync") => cmd_sync(&args, &Config::load(&path)?, rest),
             Some("serve") => cmd_serve(&Config::load(&path)?),
             Some("search") => cmd_search(&args, &Config::load(&path)?, rest),
+            Some("ids") => cmd_ids(&args, &Config::load(&path)?, rest),
             Some("backup") => cmd_backup(&args, &Config::load(&path)?, rest),
             Some("list-backups") => cmd_list_backups(rest),
             Some("restore") => cmd_restore(&args, &Config::load(&path)?, rest),
@@ -564,7 +569,14 @@ fn rebuild(
     Ok(report)
 }
 
-fn cmd_search(args: &Args, cfg: &Config, words: &[String]) -> io::Result<()> {
+/// Opens the index that `command` names first, and reads the search in `--request` if there is one. The
+/// text of the search is empty then.
+fn search_args<'a>(
+    command: &str,
+    args: &Args,
+    cfg: &Config,
+    words: &'a [String],
+) -> io::Result<(TalonEngine, &'a str, Option<Vec<u8>>)> {
     let (name, query) = match (words, &args.request) {
         ([name, query], None) => (name, query.as_str()),
         ([name], Some(_)) => (name, ""),
@@ -572,9 +584,9 @@ fn cmd_search(args: &Args, cfg: &Config, words: &[String]) -> io::Result<()> {
             return Err(fail("give the search as <query> or in --request, not both"));
         }
         _ => {
-            return Err(fail(
-                "usage: talonsearch search <index> <query>, or talonsearch search <index> --request <file>",
-            ))
+            return Err(fail(format!(
+                "usage: talonsearch {command} <index> <query>, or talonsearch {command} <index> --request <file>",
+            )))
         }
     };
     if args.limit.is_some() && args.request.is_some() {
@@ -586,17 +598,23 @@ fn cmd_search(args: &Args, cfg: &Config, words: &[String]) -> io::Result<()> {
     })?;
     // A live reader works whether or not a server has the index open.
     let eng = TalonEngine::open_read_only_live(&dir)?;
+    let Some(file) = &args.request else { return Ok((eng, query, None)) };
+    let mut body = Vec::new();
+    let read = if file == "-" {
+        io::stdin().read_to_end(&mut body)
+    } else {
+        fs::File::open(file).and_then(|mut f| f.read_to_end(&mut body))
+    };
+    read.map_err(|e| {
+        fail(format!("cannot read {file}: {e}; --request takes a file, or '-' for stdin"))
+    })?;
+    Ok((eng, query, Some(body)))
+}
+
+fn cmd_search(args: &Args, cfg: &Config, words: &[String]) -> io::Result<()> {
+    let (eng, query, body) = search_args("search", args, cfg, words)?;
     let mapped = |inner| Mapped { mapper: Arc::clone(eng.mapper()), inner };
-    if let Some(file) = &args.request {
-        let mut body = Vec::new();
-        let read = if file == "-" {
-            io::stdin().read_to_end(&mut body)
-        } else {
-            fs::File::open(file).and_then(|mut f| f.read_to_end(&mut body))
-        };
-        read.map_err(|e| {
-            fail(format!("cannot read {file}: {e}; --request takes a file, or '-' for stdin"))
-        })?;
+    if let Some(body) = body {
         let request = talonsearchd::parse_http_search_body(&body, eng.mapper()).map_err(fail)?;
         print_json(&mapped(eng.search(&request)));
         return Ok(());
@@ -612,6 +630,39 @@ fn cmd_search(args: &Args, cfg: &Config, words: &[String]) -> io::Result<()> {
     .map_err(fail)?;
     let out = mapped(eng.search(&request));
     print_json(&serde_json::to_value(&out).map_err(io::Error::other)?);
+    Ok(())
+}
+
+fn cmd_ids(args: &Args, cfg: &Config, words: &[String]) -> io::Result<()> {
+    let (eng, query, body) = search_args("ids", args, cfg, words)?;
+    let request = match body {
+        Some(body) => talonsearchd::parse_http_ids_body(&body, eng.mapper()),
+        None => IdsRequest {
+            q: Some(query.to_owned()),
+            limit: args.limit.map(|n| n as u64),
+            ..IdsRequest::default()
+        }
+        .into_search(eng.mapper()),
+    };
+    let (request, limit) = request.map_err(fail)?;
+    let mut found = eng.search_ids(&request, limit);
+    let (total, printed) = (found.total(), found.left());
+    let mut out = io::BufWriter::new(io::stdout().lock());
+    let (mut numbers, mut texts) = (Vec::new(), Vec::new());
+    while found.left() > 0 {
+        found.read_numbers(&mut numbers);
+        found.read_texts(&mut texts);
+        for id in numbers.drain(..) {
+            writeln!(out, "{id}")?;
+        }
+        for id in texts.drain(..) {
+            writeln!(out, "{id}")?;
+        }
+    }
+    out.flush()?;
+    if printed < total {
+        eprintln!("talonsearch: these are {printed} of {total} IDs, because of the limit");
+    }
     Ok(())
 }
 

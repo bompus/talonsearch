@@ -474,6 +474,15 @@ describe("talonsearch command", () => {
     const hit = run(dir, ["search", "products", "@summary camping"]).json.hits[0];
     expect(hit.id).toBe("m-1");
     expect(hit.doc.price).toBe("12.50");
+    expect(run(dir, ["ids", "products", "mug | plate"]).out.split("\n").toSorted()).toEqual([
+      "",
+      "m-1",
+      "p-1",
+    ]);
+    const one = run(dir, ["ids", "products", "mug | plate", "--limit", "1"]);
+    expect([one.code, one.out.length, one.err]).toEqual([0, 4, expect.stringContaining("1 of 2")]);
+    const asked = '{"q":"camping","field_weights":{"name":0}}';
+    expect(run(dir, ["ids", "products", "--request", "-"], {}, asked).out).toBe("m-1\n");
 
     fs.writeFileSync(path.join(dir, "p.jsonl"), '{"sku":"m-1","name":"Enamel Mug XL"}\n');
     expect(run(dir, ["import", "products", "p.jsonl", "--replace"]).json).toEqual({
@@ -698,6 +707,7 @@ describe("talonsearch command", () => {
       sync: ["--rebuild", "--allow-empty"],
       serve: [],
       search: ["--limit", "--request"],
+      ids: ["--limit", "--request"],
       backup: ["--keep"],
       "list-backups": [],
       restore: ["--force", "--at"],
@@ -730,7 +740,7 @@ describe("talonsearch command", () => {
       const env = { ...process.env, DATABASE_URL: "", PATH };
       const r = spawnSync("sh", ["-c", example], { cwd: at, encoding: "utf8", env });
       expect(r.status, `${example}\n${r.stderr}`).toBe(0);
-      results[command] = JSON.parse(r.stdout);
+      results[command] = command === "ids" ? r.stdout : JSON.parse(r.stdout);
     }
     expect(help("import")).toContain("stored values come back as text");
     expect(help("search")).not.toContain("--replace");
@@ -738,6 +748,7 @@ describe("talonsearch command", () => {
     expect(help("restore")).not.toContain("init: replace");
     if (process.platform !== "win32") {
       expect(results["search"]).toMatchObject({ hits: [{ id: 1 }], total_hits: 1 });
+      expect(results["ids"]).toBe("1\n2\n");
     }
   });
 });
