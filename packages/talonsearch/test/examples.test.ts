@@ -94,6 +94,10 @@ function searchUrl(blocks: Block[]): string {
   return /^curl "(.+)"$/m.exec(blocks.map((b) => b.code).join("\n"))?.[1] ?? "";
 }
 
+function nodeMajor(): number {
+  return Number.parseInt(run("node", ["-p", "process.versions.node"], ROOT), 10);
+}
+
 /** Runs the examples of `doc`, whose config is served with `rows` in it. */
 async function runExamples(doc: string, runtime: string, rows?: [file: string, text: string]) {
   const dir = emptyProject();
@@ -128,14 +132,18 @@ async function runExamples(doc: string, runtime: string, rows?: [file: string, t
     fs.writeFileSync(path.join(dir, name), code);
   }
   const typescript = scripts.filter((s) => s.lang === "ts").map((s) => s.name);
-  const strict = "--noEmit --strict --module preserve --target esnext".split(" ");
+  // Node.js 22 does not know `using`, so README.md says to compile the examples for it.
+  const compile = runtime === "node" && nodeMajor() < 24;
+  const output = compile ? "--target es2022 --lib esnext,dom" : "--noEmit --target esnext";
+  const strict = `${output} --strict --module preserve`.split(" ");
   run(
     process.execPath,
     [path.join(ROOT, "node_modules/typescript/bin/tsc"), ...strict, ...typescript],
     dir,
   );
   for (const { lang, name, code } of scripts) {
-    const printed = run(lang === "ts" ? runtime : "python3", [name], dir)
+    const file = compile ? name.replace(/ts$/, "js") : name;
+    const printed = run(lang === "ts" ? runtime : "python3", [file], dir)
       .trim()
       .split("\n");
     for (const line of promised(code)) {
