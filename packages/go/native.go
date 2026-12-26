@@ -658,11 +658,6 @@ func (s *NativeSyncSession) Abort() error {
 	return err
 }
 
-// IngestSegment writes one batch directly as a segment. Upsert does this itself for large batches.
-func (idx *TalonNativeIndex) IngestSegment(docs any, threads int) (*SegmentMeta, error) {
-	return idx.writeSegment(map[string]any{"op": "ingest_segment", "docs": docs}, threads)
-}
-
 // GetDoc returns (nil, nil) when the document does not exist or has been deleted.
 func (idx *TalonNativeIndex) GetDoc(id uint64) (*Doc, error) {
 	var out Doc

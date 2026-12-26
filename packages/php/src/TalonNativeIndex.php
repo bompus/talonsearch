@@ -457,21 +457,6 @@ final class TalonNativeIndex
         }
     }
 
-    /**
-     * Writes one batch directly as a segment. `upsert` does this itself for large batches.
-     *
-     * @param list<array<string, mixed>> $docs
-     * @return array<string, mixed>
-     */
-    public function ingestSegment(array $docs, int $threads = 0): array
-    {
-        $cmd = ['op' => 'ingest_segment', 'docs' => array_values($docs)];
-        if ($threads > 0) {
-            $cmd['threads'] = $threads;
-        }
-        return $this->execJson($cmd)['meta'];
-    }
-
     /** @return array<string, mixed>|null */
     public function getDoc(int|string $id): ?array
     {

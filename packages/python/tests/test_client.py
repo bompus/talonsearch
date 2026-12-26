@@ -247,7 +247,7 @@ class TalonPythonClientTest(unittest.TestCase):
                     docs = http.get_docs("articles", [1, 2, 999999])
                     self.assertEqual([d["id"] if d else None for d in docs], [1, 2, None])
 
-                    http.ingest_segment(
+                    http.upsert(
                         "articles",
                         [
                             {
@@ -256,13 +256,13 @@ class TalonPythonClientTest(unittest.TestCase):
                                 "category": "policy",
                                 "status": "active",
                                 "year": 2026,
-                                "code": "SEG-03",
-                                "title": "Segment Ingest Policy",
-                                "body": "Direct immutable segment ingest.",
+                                "code": "POL-03",
+                                "title": "Travel Policy",
+                                "body": "Book early.",
                             }
                         ],
                     )
-                    self.assertEqual(http.get_doc("articles", 3)["code"], "SEG-03")
+                    self.assertEqual(http.get_doc("articles", 3)["code"], "POL-03")
 
                     with self.assertRaises(TalonHttpError) as ctx:
                         http.search("articles", "family", filter={"tenant": 7})

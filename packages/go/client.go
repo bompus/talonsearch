@@ -781,21 +781,6 @@ func (s *SyncSession) Abort(ctx context.Context) error {
 	return s.client.doJSON(ctx, http.MethodDelete, s.route, nil, nil)
 }
 
-// IngestSegment writes one batch directly as a segment. Upsert does this itself for large batches.
-func (c *TalonHttpClient) IngestSegment(ctx context.Context, index string, docs any, threads int) (int, error) {
-	route := indexRoute(index, "documents?mode=segment")
-	if threads > 0 {
-		route += "&threads=" + strconv.Itoa(threads)
-	}
-	var out struct {
-		Count int `json:"count"`
-	}
-	if err := c.doJSON(ctx, http.MethodPost, route, docs, &out); err != nil {
-		return 0, err
-	}
-	return out.Count, nil
-}
-
 // GetDoc returns (nil, nil) when the document does not exist or has been deleted.
 func (c *TalonHttpClient) GetDoc(ctx context.Context, index string, id uint64) (*Doc, error) {
 	var out Doc

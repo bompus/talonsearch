@@ -211,19 +211,19 @@ try {
     $docs = $http->getDocs('articles', [1, 2, 999999]);
     assertTrue(($docs[0]['id'] ?? 0) === 1 && ($docs[1]['id'] ?? 0) === 2 && $docs[2] === null, 'getDocs batch');
 
-    $http->ingestSegment('articles', [
+    $http->upsert('articles', [
         [
             'id' => 3,
             'tenant_id' => 7,
             'category' => 'policy',
             'status' => 'active',
             'year' => 2026,
-            'code' => 'SEG-03',
-            'title' => 'Segment Ingest Policy',
-            'body' => 'Direct immutable segment ingest.',
+            'code' => 'POL-03',
+            'title' => 'Travel Policy',
+            'body' => 'Book early.',
         ],
     ]);
-    assertTrue(($http->getDoc('articles', 3)['code'] ?? '') === 'SEG-03', 'ingestSegment');
+    assertTrue(($http->getDoc('articles', 3)['code'] ?? '') === 'POL-03', 'upsert');
 
     // Typed 400 error on unknown filter key
     $got400 = false;

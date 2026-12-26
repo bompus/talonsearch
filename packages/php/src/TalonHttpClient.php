@@ -238,22 +238,6 @@ final class TalonHttpClient
         return ['written' => (int) $res['written'], 'unchanged' => (int) $res['unchanged'], 'deleted' => (int) $res['deleted']];
     }
 
-    /**
-     * Writes one batch directly as a segment. `upsert` does this itself for large batches.
-     *
-     * @param list<array<string, mixed>> $docs
-     * @return array<string, mixed>
-     */
-    public function ingestSegment(string $index, array $docs, ?int $threads = null): array
-    {
-        $qs = 'mode=segment' . ($threads !== null ? '&threads=' . max(1, $threads) : '');
-        return $this->requestJson(
-            'POST',
-            self::route($index, 'documents?' . $qs),
-            json_encode(array_values($docs), JSON_THROW_ON_ERROR),
-        );
-    }
-
     /** @return array<string, mixed>|null */
     public function getDoc(string $index, int|string $id): ?array
     {

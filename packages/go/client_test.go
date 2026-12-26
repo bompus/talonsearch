@@ -155,10 +155,10 @@ func TestClientTCPAndUnixSocket(t *testing.T) {
 		t.Fatalf("GetDocs unexpected: %+v err=%v", batchDocs, err)
 	}
 
-	if _, err := tcp.IngestSegment(ctx, "articles", []Doc{
-		{ID: 3, TenantID: 7, Category: "policy", Status: "active", Year: 2026, Code: "SEG-03", Title: "Segment Ingest Policy", Body: "Direct immutable segment ingest."},
-	}, 1); err != nil {
-		t.Fatalf("IngestSegment failed: %v", err)
+	if _, err := tcp.Upsert(ctx, "articles", []Doc{
+		{ID: 3, TenantID: 7, Category: "policy", Status: "active", Year: 2026, Code: "POL-03", Title: "Travel Policy", Body: "Book early."},
+	}); err != nil {
+		t.Fatalf("Upsert failed: %v", err)
 	}
 	if _, err := tcp.CreateIndex(ctx, "products", &CreateIndexOptions{Schema: productSchema}); err != nil {
 		t.Fatal(err)

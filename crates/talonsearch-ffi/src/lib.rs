@@ -95,11 +95,6 @@ pub enum FfiCommand {
         #[serde(default)]
         docs: Option<Vec<DocInput>>,
     },
-    IngestSegment {
-        docs: Vec<DocInput>,
-        #[serde(default = "default_threads")]
-        threads: usize,
-    },
     #[serde(skip)]
     Update {
         patches: Vec<DocPatch>,
@@ -258,14 +253,6 @@ fn read_mapped_command(mapper: &DocMapper, mut v: Value) -> Result<FfiCommand, S
             let docs = take("docs").or_else(|_| take("doc"))?;
             Ok(FfiCommand::Upsert { doc: None, docs: Some(mapper.docs_from_value(docs)?) })
         }
-        "ingest_segment" => {
-            let docs = mapper.docs_from_value(take("docs")?)?;
-            let threads = take("threads")
-                .ok()
-                .and_then(|t| t.as_u64())
-                .map_or_else(default_threads, |t| t as usize);
-            Ok(FfiCommand::IngestSegment { docs, threads })
-        }
         "update" => {
             let docs = if let Ok(id) = take("id") {
                 let mut changes = take("changes")?;
@@ -345,12 +332,6 @@ pub fn execute_ffi_command(engine: &TalonEngine, cmd: FfiCommand) -> FfiResponse
             };
             match engine.upsert(docs) {
                 Ok(n) => FfiResponse::ok_count(n),
-                Err(e) => FfiResponse::err(e),
-            }
-        }
-        FfiCommand::IngestSegment { docs, threads } => {
-            match engine.ingest_segment_from_docs(&docs, threads.max(1)) {
-                Ok(meta) => FfiResponse::ok_meta(meta),
                 Err(e) => FfiResponse::err(e),
             }
         }

@@ -199,7 +199,6 @@ test("objects of a class are refused everywhere, as what they inherit can go unn
       () => client.createIndex("docs", given),
       () => client.flush("docs", given),
       () => client.compact("docs", given),
-      () => client.ingestSegment("docs", [], given),
       () => TalonNativeIndex.openOrCreate(at, given),
       () => TalonNativeIndex.createEmpty(at, given),
       () => TalonNativeIndex.buildAndOpen(jsonl, at, given),

@@ -554,22 +554,6 @@ export class TalonNativeIndexBase<D extends object = DocInput, Id extends DocId 
     }
   }
 
-  /** Bulk-ingest a batch directly into an immutable sorted L1 segment (bypasses L0 WAL). */
-  ingestSegment(docs: D[], threads?: number): SegmentMeta {
-    for (const d of docs) {
-      assertDocId((d as AnyDoc)[this.idField]);
-    }
-    const payload =
-      threads !== undefined
-        ? { op: "ingest_segment", docs, threads }
-        : { op: "ingest_segment", docs };
-    const r = this.exec(payload);
-    if (!r.meta) {
-      throw new Error("ingestSegment returned no metadata");
-    }
-    return r.meta;
-  }
-
   getDoc(id: Id): D | null {
     assertDocId(id);
     return (this.exec({ op: "get_doc", id }).doc as D | undefined) ?? null;

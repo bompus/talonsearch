@@ -217,7 +217,6 @@ describe("mapped documents, update and sync", () => {
       () => idx.upsert([good, rounded]),
       () => idx.update([rounded]),
       () => idx.sync([good, rounded]),
-      () => idx.ingestSegment([good, rounded]),
     ]) {
       expect(write).toThrow("safe integer");
     }
@@ -234,11 +233,11 @@ describe("mapped documents, update and sync", () => {
     ];
     expect(idx.upsert(stored)).toBe(2);
     expect(idx.getDoc(2)).toEqual({ sku: 2, id: -1.5, title: "Mug" });
-    expect(idx.ingestSegment([{ sku: 3, id: null, title: "Jug" }]).doc_count).toBeGreaterThan(0);
+    expect(idx.upsert([{ sku: 3, id: null, title: "Jug" }])).toBe(1);
 
     await http.createIndex("sku", { schema });
     expect(await http.upsert("sku", { sku: 1, id: null, title: "Cup" })).toBe(1);
-    await http.ingestSegment("sku", [{ sku: 3, id: null, title: "Jug" }]);
+    await http.upsert("sku", [{ sku: 3, id: null, title: "Jug" }]);
     expect(await http.getDoc("sku", 3)).toMatchObject({ title: "Jug" });
     await http.createIndex("plain_id");
     await expect(http.upsert("plain_id", { id: null, title: "Cup" })).rejects.toThrow("null");
@@ -262,7 +261,6 @@ describe("mapped documents, update and sync", () => {
           () => client.update(index, [rounded]),
           () => client.update(index, String(max + 1), rounded),
           () => client.sync(index, [good, rounded]),
-          () => client.ingestSegment(index, [good, rounded]),
         ]) {
           await expect(write()).rejects.toThrow("JavaScript may have rounded it; use text IDs");
         }
@@ -291,7 +289,6 @@ describe("mapped documents, update and sync", () => {
       for (const [method, route, body] of [
         ["POST", "", doc],
         ["POST", "", `[${doc}]`],
-        ["POST", "?mode=segment", `[${doc}]`],
         ["PUT", "", `[${doc}]`],
         ["PATCH", "", `[${doc}]`],
         ["PATCH", "/18446744073709551615", doc],

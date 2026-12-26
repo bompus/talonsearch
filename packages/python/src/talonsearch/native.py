@@ -495,13 +495,6 @@ class TalonNativeIndex:
                 pass
             raise
 
-    def ingest_segment(self, docs: list[dict[str, Any]], *, threads: int = 0) -> dict[str, Any]:
-        """Write one batch directly as a segment. ``upsert`` does this itself for large batches."""
-        cmd: dict[str, Any] = {"op": "ingest_segment", "docs": list(docs)}
-        if threads > 0:
-            cmd["threads"] = int(threads)
-        return self._exec_json(cmd)["meta"]
-
     def get_doc(self, doc_id: DocId) -> dict[str, Any] | None:
         return self._exec_json({"op": "get_doc", "id": validate_doc_id(doc_id)}).get("doc")
 

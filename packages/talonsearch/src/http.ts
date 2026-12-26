@@ -567,20 +567,6 @@ export class TalonHttpClient {
     }
   }
 
-  /** Bulk-ingest a batch directly as a sorted immutable L1 segment (bypasses L0 WAL). */
-  async ingestSegment<D extends object = DocInput>(
-    index: string,
-    docs: D[],
-    opts?: { threads?: number },
-  ): Promise<{ ok: boolean; count: number }> {
-    checkIndexOptions("ingestSegment", opts, ["threads"]);
-    docs.forEach(assertIdField);
-    const qs = opts?.threads
-      ? `?mode=segment&threads=${Math.max(1, Math.trunc(opts.threads))}`
-      : "?mode=segment";
-    return this.requestJson("POST", `/indexes/${encodeURIComponent(index)}/documents${qs}`, docs);
-  }
-
   async getDoc<D extends object = DocInput>(index: string, id: DocId): Promise<D | null> {
     assertDocId(id);
     try {

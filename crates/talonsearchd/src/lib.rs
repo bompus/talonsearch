@@ -2373,56 +2373,16 @@ fn dispatch_http(
                 Err(e) => return bad_document(json_buf, &e),
             };
 
-            let mut mode = None;
-            let mut ingest_threads = default_threads();
-            for pair in query_str.split('&').filter(|s| !s.is_empty()) {
-                let Some((k, v)) = pair.split_once('=') else {
-                    write_json_err(
-                        json_buf,
-                        "invalid_param",
-                        &format!("unknown query parameter `{pair}`"),
-                    );
-                    return ("400 Bad Request", None);
-                };
-                match k {
-                    "mode" if v == "segment" || v == "wal" => mode = Some(v),
-                    "mode" => {
-                        write_json_err(
-                            json_buf,
-                            "invalid_param",
-                            "invalid `mode` parameter: expected `wal` or `segment`",
-                        );
-                        return ("400 Bad Request", None);
-                    }
-                    "threads" => match v.parse::<usize>() {
-                        Ok(t) if t >= 1 => ingest_threads = t,
-                        _ => {
-                            write_json_err(
-                                json_buf,
-                                "invalid_param",
-                                "invalid `threads` parameter: expected positive integer",
-                            );
-                            return ("400 Bad Request", None);
-                        }
-                    },
-                    _ => {
-                        write_json_err(
-                            json_buf,
-                            "invalid_param",
-                            &format!("unknown query parameter `{k}`"),
-                        );
-                        return ("400 Bad Request", None);
-                    }
-                }
+            if let Some(pair) = query_str.split('&').find(|s| !s.is_empty()) {
+                let name = pair.split('=').next().unwrap_or(pair);
+                write_json_err(
+                    json_buf,
+                    "invalid_param",
+                    &format!("unknown query parameter `{name}`"),
+                );
+                return ("400 Bad Request", None);
             }
-            let n = docs.len();
-            // Without `mode`, the engine picks the write path from the batch size.
-            let res = match mode {
-                Some("segment") => eng.ingest_segment_from_docs(&docs, ingest_threads).map(|_| n),
-                Some(_) => eng.upsert_batch_live(docs),
-                None => eng.upsert(docs),
-            };
-            match res {
+            match eng.upsert(docs) {
                 Ok(n) => {
                     let _ = write!(json_buf, "{{\"ok\":true,\"count\":{n}}}");
                     ("200 OK", None)

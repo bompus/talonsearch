@@ -255,13 +255,6 @@ class TalonHttpClient:
             raise
         return {k: res[k] for k in ("written", "unchanged", "deleted")}
 
-    def ingest_segment(
-        self, index: str, docs: list[dict[str, Any]], *, threads: int | None = None
-    ) -> dict[str, Any]:
-        """Write one batch directly as a segment. ``upsert`` does this itself for large batches."""
-        qs = "mode=segment" + (f"&threads={max(1, int(threads))}" if threads is not None else "")
-        return self._request_json("POST", self._index_route(index, f"documents?{qs}"), list(docs))
-
     def get_doc(self, index: str, doc_id: DocId) -> dict[str, Any] | None:
         path = urllib.parse.quote(str(validate_doc_id(doc_id)), safe="")
         try:

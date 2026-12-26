@@ -541,11 +541,19 @@ describe("talonsearch client transports + hybrid state.shm sync", () => {
       // Negative limit must safely clamp to 1 instead of wrapping u32!
       expect(liveReader.search("family", { limit: -5 }).hits.length).toBe(1);
 
-      // 8. New APIs: GET /, offset, include_docs, getDocs, deleteBatch, ingestSegment, native msearch, fail-closed 400s
+      // 8. New APIs: GET /, offset, include_docs, getDocs, deleteBatch, native msearch, fail-closed 400s
+      const withParameter = await fetch(`${base}/indexes/articles/documents?mode=segment`, {
+        method: "POST",
+        body: '{"id":12}',
+      });
+      expect([withParameter.status, await withParameter.json()]).toEqual([
+        400,
+        expect.objectContaining({ error: "unknown query parameter `mode`" }),
+      ]);
       const rootInfo = await fetch(`http://127.0.0.1:${httpPort}/`);
       expect(rootInfo.status).toBe(200);
 
-      await http.ingestSegment("articles", [
+      await http.upsert("articles", [
         {
           id: 10,
           tenant_id: 7,
@@ -554,7 +562,7 @@ describe("talonsearch client transports + hybrid state.shm sync", () => {
           year: 2026,
           code: "SEG-10",
           title: "Family Medical Act",
-          body: "Ingested segment doc ten.",
+          body: "Doc ten.",
         },
         {
           id: 11,
@@ -564,7 +572,7 @@ describe("talonsearch client transports + hybrid state.shm sync", () => {
           year: 2026,
           code: "SEG-11",
           title: "Family Leave Addendum",
-          body: "Ingested segment doc eleven.",
+          body: "Doc eleven.",
         },
       ]);
 

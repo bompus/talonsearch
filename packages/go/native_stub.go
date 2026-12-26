@@ -65,9 +65,6 @@ func (*NativeSyncSession) Commit(bool) (*SyncReport, error) {
 }
 func (*NativeSyncSession) Abort() error { return errNativeRequiresCGO }
 
-func (*TalonNativeIndex) IngestSegment(any, int) (*SegmentMeta, error) {
-	return nil, errNativeRequiresCGO
-}
 func (*TalonNativeIndex) GetDoc(uint64) (*Doc, error)       { return nil, errNativeRequiresCGO }
 func (*TalonNativeIndex) GetInto(any, any) (bool, error)    { return false, errNativeRequiresCGO }
 func (*TalonNativeIndex) GetDocs([]uint64) ([]*Doc, error)  { return nil, errNativeRequiresCGO }
