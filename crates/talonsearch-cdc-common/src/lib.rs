@@ -279,7 +279,23 @@ impl ServerCertVerifier for NoCertVerifier {
     }
 }
 
-fn decode_base64_pem(input: &str) -> io::Result<Vec<u8>> {
+const BASE64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+pub fn encode_base64(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for part in bytes.chunks(3) {
+        let bits =
+            part.iter().fold(0u32, |bits, &b| bits << 8 | u32::from(b)) << (8 * (3 - part.len()));
+        for i in 0..4 {
+            let at = (bits >> (18 - 6 * i)) as usize & 63;
+            out.push(if i <= part.len() { char::from(BASE64[at]) } else { '=' });
+        }
+    }
+    out
+}
+
+/// Skips white space, and `=` wherever it is.
+pub fn decode_base64(input: &str) -> io::Result<Vec<u8>> {
     let mut out = Vec::with_capacity((input.len() * 3) / 4);
     let mut buf = 0u32;
     let mut bits = 0u8;
@@ -292,10 +308,7 @@ fn decode_base64_pem(input: &str) -> io::Result<Vec<u8>> {
             b'/' => 63,
             b'=' | b'\r' | b'\n' | b' ' | b'\t' => continue,
             _ => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "invalid base64 byte in PEM certificate",
-                ));
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid base64"));
             }
         };
         buf = (buf << 6) | u32::from(val);
@@ -319,7 +332,7 @@ pub fn parse_pem_certificates(pem_text: &str) -> io::Result<Vec<CertificateDer<'
             in_cert = true;
             b64.clear();
         } else if trimmed == "-----END CERTIFICATE-----" && in_cert {
-            let der = decode_base64_pem(&b64)?;
+            let der = decode_base64(&b64)?;
             certs.push(CertificateDer::from(der));
             in_cert = false;
             b64.clear();
@@ -505,6 +518,27 @@ pub fn is_connection_error(err: &io::Error) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn base64_has_the_values_of_its_standard() {
+        // RFC 4648, section 10, and both signs that are not letters or digits.
+        for (raw, text) in [
+            (&b""[..], ""),
+            (b"f", "Zg=="),
+            (b"fo", "Zm8="),
+            (b"foo", "Zm9v"),
+            (b"foob", "Zm9vYg=="),
+            (b"fooba", "Zm9vYmE="),
+            (b"foobar", "Zm9vYmFy"),
+            (b"\xfb\xff\xfe", "+//+"),
+        ] {
+            assert_eq!(encode_base64(raw), text);
+            assert_eq!(decode_base64(text).unwrap(), raw);
+        }
+        let all: Vec<u8> = (0..=255).collect();
+        assert_eq!(decode_base64(&encode_base64(&all)).unwrap(), all);
+        assert!(decode_base64("Zm9v-").is_err());
+    }
 
     #[test]
     fn a_backfill_condition_cannot_end_its_query() {

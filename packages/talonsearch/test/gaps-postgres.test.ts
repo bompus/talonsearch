@@ -391,4 +391,29 @@ describe.skipIf(!PG_BIN)("PostgreSQL, rare cases", () => {
     p = await follow(off, "alone_off");
     await stopsBecauseReplaced(p);
   }, 60_000);
+
+  test("signs in with a password", async () => {
+    const own = await server("password");
+    own.exec("CREATE TABLE secret (id int PRIMARY KEY, title text)");
+    own.exec("INSERT INTO secret VALUES (1, 'Row')");
+    own.exec("ALTER ROLE app PASSWORD 'p w/ä'");
+    fs.writeFileSync(
+      path.join(own.dir, "pg_hba.conf"),
+      "host all,replication all all scram-sha-256",
+    );
+    pgCtl(own.dir, "reload");
+    const as = (password: string): string =>
+      own.url.replace("app@", `app:${encodeURIComponent(password)}@`);
+    const dir = served("password", "secret");
+    const wrong = start("talonsearch", ["serve"], dir, as("other"));
+    await wrong.says("password authentication failed");
+    await wrong.stop();
+    const p = start("talonsearch", ["serve"], dir, as("p w/ä"));
+    try {
+      await p.says("following changes");
+      expect(titles(dir, "secret")).toEqual(["Row"]);
+    } finally {
+      await p.stop();
+    }
+  }, 30_000);
 });

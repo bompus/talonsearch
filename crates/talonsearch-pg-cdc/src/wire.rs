@@ -4,8 +4,7 @@
 
 use crate::pgoutput::{format_lsn, parse_lsn};
 use crate::{pg_kind, CdcProcessor, TableMapping};
-use base64::engine::general_purpose::STANDARD as B64;
-use base64::Engine;
+use ring::rand::{SecureRandom as _, SystemRandom};
 use ring::{digest, hmac, pbkdf2};
 use std::borrow::Cow;
 use std::io::{self, Read, Write};
@@ -16,7 +15,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use talonsearch_cdc_common::net::{keep_connected, DbStream as PgStream};
 use talonsearch_cdc_common::{
-    connect_tcp, is_connection_error, parse_db_url, validate_backfill_where, Column, RowReader,
+    connect_tcp, decode_base64, encode_base64, is_connection_error, parse_db_url,
+    validate_backfill_where, Column, RowReader,
 };
 pub use talonsearch_cdc_common::{ParsedDbUrl as ParsedPgUrl, SslMode};
 use talonsearch_core::doc::DocInput;
@@ -326,9 +326,10 @@ fn pbkdf2_hmac_sha256(password: &[u8], salt: &[u8], iterations: u32) -> [u8; 32]
 
 fn generate_client_nonce() -> io::Result<String> {
     let mut raw = [0u8; 18];
-    getrandom::fill(&mut raw)
-        .map_err(|e| io::Error::other(format!("OS CSPRNG failed for SCRAM nonce: {e}")))?;
-    Ok(B64.encode(raw))
+    SystemRandom::new()
+        .fill(&mut raw)
+        .map_err(|_| io::Error::other("the system gave no random bytes for the SCRAM nonce"))?;
+    Ok(encode_base64(&raw))
 }
 
 fn scram_sha256_auth(stream: &mut PgStream, password: &str, mechanisms: &[u8]) -> io::Result<()> {
@@ -397,9 +398,7 @@ fn scram_sha256_auth(stream: &mut PgStream, password: &str, mechanisms: &[u8]) -
             "invalid SCRAM nonce/iterations",
         ));
     }
-    let salt = B64
-        .decode(salt_b64)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+    let salt = decode_base64(salt_b64)?;
 
     let salted_pw = pbkdf2_hmac_sha256(password.as_bytes(), &salt, iters);
     let client_key = hmac_sha256(&salted_pw, b"Client Key");
@@ -416,8 +415,8 @@ fn scram_sha256_auth(stream: &mut PgStream, password: &str, mechanisms: &[u8]) -
     for idx in 0..32 {
         proof[idx] = client_key[idx] ^ client_sig[idx];
     }
-    let expected_server_sig = B64.encode(hmac_sha256(&server_key, auth_msg.as_bytes()));
-    let client_final = format!("{client_final_no_proof},p={}", B64.encode(proof));
+    let expected_server_sig = encode_base64(hmac_sha256(&server_key, auth_msg.as_bytes()).as_ref());
+    let client_final = format!("{client_final_no_proof},p={}", encode_base64(&proof));
 
     // Send SASLResponse ('p')
     write_pg_msg(stream, b'p', client_final.as_bytes())?;
@@ -1747,7 +1746,7 @@ mod tests {
         assert_eq!(ack.len(), 39);
 
         // RFC 7677 SCRAM-SHA-256 test vector check (PBKDF2-HMAC-SHA256)
-        let salt = B64.decode("W22ZaJ0SNY7soEsUEjb6gQ==").unwrap();
+        let salt = decode_base64("W22ZaJ0SNY7soEsUEjb6gQ==").unwrap();
         let dk = pbkdf2_hmac_sha256(b"pencil", &salt, 4096);
         let client_key = hmac_sha256(&dk, b"Client Key");
         let stored_key: [u8; 32] =
@@ -1758,7 +1757,7 @@ mod tests {
         for i in 0..32 {
             proof[i] = client_key[i] ^ client_sig[i];
         }
-        assert_eq!(B64.encode(proof), "dHzbZapWIk4jUhN+Ute9ytag9zjfMHgsqmmiz7AndVQ=");
+        assert_eq!(encode_base64(&proof), "dHzbZapWIk4jUhN+Ute9ytag9zjfMHgsqmmiz7AndVQ=");
 
         // PostgreSQL CSV parser handles quotes, escaped quotes, commas, and \N NULLs
         let row = parse_pg_csv_row("42,\"Title, \"\"Quoted\"\"\",\\N,body,7,law,active,2026\n");
