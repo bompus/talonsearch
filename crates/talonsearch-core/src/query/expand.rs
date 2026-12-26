@@ -384,26 +384,35 @@ pub(super) fn stems_of(
 }
 
 /// As `expand_everywhere`, for stems and weights that were found over several indexes. The stems for an
-/// explanation come from `Weights::into_searched`, once for all indexes.
+/// explanation come from `Weights::into_searched`, once for all indexes. `of_pattern` says for each
+/// pattern where its stems are among those of `weights`.
 pub(super) fn expand_weighed(
     segments: &[Arc<MmapSegment>],
     l0: &L0Memtable,
     weights: &Weights,
+    of_pattern: &[Vec<usize>],
+    each: bool,
     field_mask: FieldMask,
 ) -> Expanded {
-    let (texts, of_pattern) = (&weights.stems.all, &weights.stems.of_pattern);
-    let possible = !of_pattern.iter().any(Vec::is_empty);
-    let words = texts.len() * segments.len();
+    let texts = &weights.stems.all;
+    let mut wanted = of_pattern.concat();
+    if of_pattern.len() > 1 {
+        wanted.sort_unstable();
+        wanted.dedup();
+    }
+    if each && of_pattern.iter().any(Vec::is_empty) {
+        wanted.clear();
+    }
+    let words = wanted.len() * segments.len();
     let many = segments.len() >= PARALLEL_SEG_THRESHOLD && words > PARALLEL_WORDS;
     let segments = for_each_segment(segments, many, |_, seg| {
         // Only what is here, because the other indexes can have many more.
-        let find = |(number, text): (usize, &String)| {
-            let (tid, meta) = seg.dict().lookup_term(text)?;
+        let find = |&number: &usize| {
+            let (tid, meta) = seg.dict().lookup_term(&texts[number])?;
             let counts = in_fields(seg, tid, field_mask);
             counts.then(|| (number, ScoredMeta::with_global_idf(tid, meta, weights.idfs[number])))
         };
-        let texts = if possible { &texts[..] } else { &[] };
-        let here: Vec<(usize, ScoredMeta)> = texts.iter().enumerate().filter_map(find).collect();
+        let here: Vec<(usize, ScoredMeta)> = wanted.iter().filter_map(find).collect();
         let of = |places: &Vec<usize>| {
             // Both are in order.
             let mut rest = places.iter().copied().peekable();
@@ -414,15 +423,15 @@ pub(super) fn expand_weighed(
             here.iter().filter(is_of).map(|&(_, meta)| meta).collect()
         };
         let lists: Vec<Vec<ScoredMeta>> = of_pattern.iter().map(of).collect();
-        if lists.iter().any(Vec::is_empty) {
+        if each && lists.iter().any(Vec::is_empty) {
             Vec::new()
         } else {
             lists
         }
     });
     let mut from_memory: Vec<usize> = Vec::new();
-    if possible && !l0.is_empty() {
-        from_memory.extend((0..texts.len()).filter(|&i| l0.term_df(&texts[i]) > 0));
+    if !l0.is_empty() {
+        from_memory.extend(wanted.iter().copied().filter(|&i| l0.term_df(&texts[i]) > 0));
     }
     let places = |of: &Vec<usize>| {
         of.iter().filter_map(|i| from_memory.binary_search(i).ok()).collect::<Vec<_>>()

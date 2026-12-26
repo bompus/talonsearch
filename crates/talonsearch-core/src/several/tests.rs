@@ -125,11 +125,34 @@ impl Rng {
         }
     }
 
+    /// One kind of search, a phrase with cut ends, or some of these together.
     fn query(&mut self) -> QueryKind {
+        if !self.one_in(4) {
+            return self.simple_query();
+        }
+        let mut query = self.tree(0);
+        query.set_highlight(self.one_in(3));
+        query
+    }
+
+    fn tree(&mut self, depth: usize) -> QueryKind {
+        if depth > 3 || (depth > 0 && !self.one_in(4)) {
+            let mut query = self.simple_query();
+            query.set_highlight(false);
+            return query;
+        }
+        let mut list = |min: usize, most: usize| -> Vec<QueryKind> {
+            (0..min + self.below(most)).map(|_| self.tree(depth + 1)).collect()
+        };
+        let (all, any, none, prefer) = (list(0, 2), list(1, 3), list(0, 2), list(0, 3));
+        QueryKind::Combined { all, any, none, prefer, highlight: false }
+    }
+
+    fn simple_query(&mut self) -> QueryKind {
         use FieldMask::{All, Body, Code, Title, TitleAndCode};
         let field_mask = [All, All, All, TitleAndCode, Title, Code, Body][self.below(7)];
         let highlight = self.one_in(4);
-        match self.below(12) {
+        match self.below(13) {
             0..=3 => {
                 let mut word = |_| if self.one_in(5) { self.typo() } else { self.word() };
                 let terms = (0..4).map(&mut word).collect::<Vec<_>>();
@@ -159,6 +182,22 @@ impl Rng {
             10 => {
                 let max_dist = 1 + self.below(2) as u8;
                 QueryKind::Fuzzy { term: self.typo(), max_dist, field_mask, highlight }
+            }
+            11 => {
+                let end: Vec<char> = self.word().chars().rev().take(1 + self.below(4)).collect();
+                let (first, last) = (end.into_iter().rev().collect(), self.piece(true));
+                let mut terms = vec![first, last];
+                if self.one_in(3) {
+                    terms.insert(1, self.word());
+                }
+                QueryKind::Phrase {
+                    terms,
+                    slop: self.below(3) as u32 * 3,
+                    open_start: true,
+                    open_end: !self.one_in(4),
+                    field_mask,
+                    highlight,
+                }
             }
             _ => QueryKind::MatchAll,
         }
@@ -366,7 +405,7 @@ fn several_indexes_answer_as_one_does() {
         .collect();
     let sums: Vec<_> = threads.into_iter().flat_map(|t| t.join().unwrap()).collect();
     let [searches, found, corrected] = [0, 1, 2].map(|i| sums.iter().map(|s| s[i]).sum::<usize>());
-    assert!(found * 2 > searches, "only {found} of {searches} searches find anything");
+    assert!(found * 5 > searches * 2, "only {found} of {searches} searches find anything");
     assert!(corrected > 50, "only {corrected} of {searches} searches had a word corrected");
 }
 

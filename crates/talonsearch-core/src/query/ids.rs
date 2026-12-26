@@ -414,6 +414,7 @@ impl Wanted {
                     customer: None,
                     weights: req.field_weights,
                     near: false,
+                    counted: None,
                     keep: false,
                 };
                 Self::Planned(planner.plan(&req.query, &mut Vec::new()))

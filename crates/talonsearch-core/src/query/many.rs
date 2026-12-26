@@ -14,6 +14,7 @@
 
 use super::expand::{stems_of, Pattern, Searched};
 use super::filter::merge_into_opt_facets;
+use super::plan;
 use super::profile::Recorder;
 use super::{
     effective_sort, rank, read_hits, CustomerRange, HighlightMode, InternalHit, Part, Ranked,
@@ -188,17 +189,56 @@ fn stems_of_words(schema: &IndexSchema, query: &QueryKind) -> Option<Stems> {
             let words = terms.iter().flat_map(|t| schema.expand_synonyms(&lowercase(t)));
             words.map(|w| analyzer.stem_lower(&w).into_owned()).collect()
         }
-        QueryKind::Phrase { terms, .. } => terms.iter().map(|t| analyzer.stem_owned(t)).collect(),
+        QueryKind::Phrase { terms, open_start: false, open_end: false, .. } => {
+            terms.iter().map(|t| analyzer.stem_owned(t)).collect()
+        }
         QueryKind::MatchAll => Vec::new(),
-        _ => return None,
+        QueryKind::Prefix { .. }
+        | QueryKind::Infix { .. }
+        | QueryKind::InfixTerms { .. }
+        | QueryKind::Fuzzy { .. }
+        | QueryKind::Phrase { .. }
+        | QueryKind::Combined { .. } => return None,
     };
     all.sort_unstable();
     all.dedup();
     Some(Stems { all, of_pattern: Vec::new() })
 }
 
+/// Whether `Planner` looks up the words of a search. It has whole words and patterns together.
+const fn is_planned(query: &QueryKind) -> bool {
+    matches!(query, QueryKind::Combined { .. } | QueryKind::Phrase { .. })
+}
+
+/// The stems of its whole words, and those that each of its patterns stands for in any index.
+fn stems_of_tree(parts: &[Part<'_>], schema: &IndexSchema, query: &QueryKind) -> Stems {
+    let patterns = plan::different_patterns(query);
+    let mut found = in_each(parts, true, |p| {
+        let of = |(asked, fields): &(plan::Asked, _)| {
+            let pattern = asked.pattern(Analyzer::new(schema.stemmer));
+            stems_of(p.segments, p.l0, &[pattern], *fields)
+        };
+        sent(patterns.iter().flat_map(of).collect::<Vec<StemList>>())
+    });
+    // The whole words are one more list, which belongs to no pattern.
+    let mut words = Vec::new();
+    plan::stems_of_words(query, schema, &mut words);
+    for lists in &mut found {
+        lists.push(StemList::default());
+    }
+    if let Some(list) = found.first_mut().and_then(|lists| lists.last_mut()) {
+        *list = StemList::of(words.iter().map(String::as_str).collect());
+    }
+    let mut stems = Stems::join(&found, patterns.len() + 1);
+    stems.of_pattern.pop();
+    stems
+}
+
 /// The stems that the prefix, the parts or the typo of a search stand for in any index.
 fn stems_of_patterns(parts: &[Part<'_>], schema: &IndexSchema, query: &QueryKind) -> Stems {
+    if is_planned(query) {
+        return stems_of_tree(parts, schema, query);
+    }
     let (words, together) = match query {
         QueryKind::Prefix { prefix: word, .. }
         | QueryKind::Infix { needle: word, .. }
@@ -394,13 +434,16 @@ pub(super) fn search(
     });
     let searched = ms();
     let page = best(parts, &ranked, effective_sort(req), offset, limit);
-    // The same for all indexes, so it is kept once.
+    // Each index has its own lists of the words.
+    let mut combined: Vec<_> =
+        ranked.iter_mut().map(|(ranked, _)| ranked.words.combined.take()).collect();
+    // The rest is the same for all indexes, so it is kept once.
     let mut words = SearchedWords::none();
     if let Some((first, _)) = ranked.first_mut() {
         std::mem::swap(&mut words, &mut first.words);
     }
     let is_typo = matches!(words.highlight_mode, HighlightMode::Typo(_));
-    if is_pattern && (req.explain || words.want_highlight) {
+    if is_pattern && !is_planned(&req.query) && (req.explain || words.want_highlight) {
         words.pattern_stems = weights.into_searched();
         if is_typo {
             words.highlight_stems = words.pattern_stems.iter().map(|s| s.stem.clone()).collect();
@@ -414,6 +457,7 @@ pub(super) fn search(
     for (index, (ranked, profile)) in ranked.into_iter().enumerate() {
         let here: Vec<InternalHit> =
             page.iter().filter(|(i, _)| *i == index).map(|(_, hit)| *hit).collect();
+        words.combined = combined[index].take();
         let read = read_hits(parts[index], schema, req, keys, &here, &words)?;
         own.push(read.into_iter().peekable());
         total_hits += ranked.total_hits;

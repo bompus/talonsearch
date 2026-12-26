@@ -887,6 +887,7 @@ fn rank(
                 customer: req.filter.one_customer(),
                 weights: req.field_weights,
                 near: req.enable_proximity_boost,
+                counted: weights,
                 keep: req.explain || *highlight,
             };
             let mut shown = Vec::new();
@@ -1771,7 +1772,9 @@ fn execute_expanded_multi(
     let keep = stems_out.is_some();
     let mut expanded =
         (!single_clean || keep || filter.one_customer().is_some()).then(|| match weights {
-            Some(weights) => expand_weighed(segments, l0, weights, field_mask),
+            Some(weights) => {
+                expand_weighed(segments, l0, weights, &weights.stems.of_pattern, true, field_mask)
+            }
             None => expand_everywhere(
                 segments,
                 l0,
@@ -1921,7 +1924,9 @@ fn execute_infix_and_multi(
     let keep = stems_out.is_some();
     let mut expanded =
         (!single_clean || keep || filter.one_customer().is_some()).then(|| match weights {
-            Some(weights) => expand_weighed(segments, l0, weights, field_mask),
+            Some(weights) => {
+                expand_weighed(segments, l0, weights, &weights.stems.of_pattern, true, field_mask)
+            }
             None => expand_everywhere(
                 segments,
                 l0,

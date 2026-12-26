@@ -2,7 +2,8 @@
 //! where they are and how much they count.
 
 use super::cursor::ScoredMeta;
-use super::expand::{expand_everywhere, Pattern, Searched};
+use super::expand::{expand_everywhere, expand_weighed, Pattern, Searched};
+use super::many::Weights;
 use super::parts::{Mark, Shown};
 use super::scorers::{MAX_BOOSTED_TERMS, PROXIMITY_SHARE};
 use super::{customer_idfs, lookup_terms_across_segments};
@@ -71,13 +72,15 @@ pub(super) struct Planner<'a> {
     pub(super) weights: Option<FieldWeights>,
     /// Whether words that stand close together raise a document.
     pub(super) near: bool,
+    /// The words of the search and how much each counts, when that was found over several indexes.
+    pub(super) counted: Option<&'a Weights>,
     /// Also gives the words of each pattern, for snippets and explanations.
     pub(super) keep: bool,
 }
 
 /// A pattern in lowercase, by which its words are kept.
 #[derive(Clone, PartialEq, Eq, Hash)]
-enum Asked {
+pub(super) enum Asked {
     Start(String),
     End(String),
     Inside(String),
@@ -85,7 +88,7 @@ enum Asked {
 }
 
 impl Asked {
-    fn pattern(&self, analyzer: Analyzer) -> Pattern<'_> {
+    pub(super) fn pattern(&self, analyzer: Analyzer) -> Pattern<'_> {
         match self {
             Self::Start(start) => Pattern::Prefix(start),
             Self::End(end) => Pattern::End(end),
@@ -134,6 +137,40 @@ fn patterns_in(query: &QueryKind, out: &mut Vec<(Asked, FieldMask)>) {
     }
 }
 
+/// The different patterns of a search, each with its fields.
+pub(super) fn different_patterns(query: &QueryKind) -> Vec<(Asked, FieldMask)> {
+    let mut asked = Vec::new();
+    patterns_in(query, &mut asked);
+    let mut seen = FxHashSet::default();
+    asked.retain(|a| seen.insert(a.clone()));
+    asked
+}
+
+/// The stems of all whole words of a search.
+pub(super) fn stems_of_words(query: &QueryKind, schema: &IndexSchema, out: &mut Vec<String>) {
+    let analyzer = Analyzer::new(schema.stemmer);
+    match query {
+        QueryKind::Terms { terms, .. } => {
+            for word in terms.iter().flat_map(|t| schema.expand_synonyms(&lowercase(t))) {
+                out.push(analyzer.stem_lower(&word).into_owned());
+            }
+        }
+        QueryKind::Phrase { terms, .. } => {
+            out.extend(terms.iter().map(|t| analyzer.stem_owned(t)));
+        }
+        QueryKind::Combined { all, any, none, prefer, .. } => {
+            for part in all.iter().chain(any).chain(none).chain(prefer) {
+                stems_of_words(part, schema, out);
+            }
+        }
+        QueryKind::Prefix { .. }
+        | QueryKind::Infix { .. }
+        | QueryKind::InfixTerms { .. }
+        | QueryKind::Fuzzy { .. }
+        | QueryKind::MatchAll => {}
+    }
+}
+
 /// Whether some part of `query` gives a score. Without one, all matches are equal.
 pub(super) fn has_score(query: &QueryKind) -> bool {
     match query {
@@ -153,28 +190,33 @@ impl Planner<'_> {
 
     /// Finds the words of all patterns together: a word is looked up once, however many of them it fits.
     fn look_up_patterns(&self, query: &QueryKind) -> Patterns {
-        let mut asked = Vec::new();
-        patterns_in(query, &mut asked);
-        let mut seen = FxHashSet::default();
-        asked.retain(|a| seen.insert(a.clone()));
+        let mut asked: Vec<_> = different_patterns(query).into_iter().enumerate().collect();
         let mut out = Patterns::default();
-        while let Some(&(_, fields)) = asked.first() {
-            let (same, others): (Vec<_>, Vec<_>) = asked.into_iter().partition(|a| a.1 == fields);
+        while let Some(&(_, (_, fields))) = asked.first() {
+            let (same, others): (Vec<_>, Vec<_>) =
+                asked.into_iter().partition(|(_, a)| a.1 == fields);
             asked = others;
             // `Searched::patterns` has a bit for each of 64.
             for same in same.chunks(64) {
-                let patterns: Vec<_> = same.iter().map(|(a, _)| a.pattern(self.analyzer)).collect();
-                let mut found = expand_everywhere(
-                    self.segments,
-                    self.l0,
-                    &patterns,
-                    false,
-                    fields,
-                    self.documents,
-                    self.customer,
-                    self.keep,
-                );
-                for (i, key) in same.iter().enumerate() {
+                let mut found = if let Some(counted) = self.counted {
+                    let places = same.iter().map(|(n, _)| counted.stems.of_pattern[*n].clone());
+                    let places: Vec<Vec<usize>> = places.collect();
+                    expand_weighed(self.segments, self.l0, counted, &places, false, fields)
+                } else {
+                    let patterns: Vec<_> =
+                        same.iter().map(|(_, (a, _))| a.pattern(self.analyzer)).collect();
+                    expand_everywhere(
+                        self.segments,
+                        self.l0,
+                        &patterns,
+                        false,
+                        fields,
+                        self.documents,
+                        self.customer,
+                        self.keep,
+                    )
+                };
+                for (i, (number, key)) in same.iter().enumerate() {
                     let here = |lists: &mut Vec<Vec<_>>| lists.get_mut(i).map(take);
                     let segments = found.segments.iter_mut().map(|s| here(s).unwrap_or_default());
                     let segments = Arc::new(segments.collect());
@@ -183,7 +225,11 @@ impl Planner<'_> {
                         .map(|&n| (found.memory_stems[n].clone(), found.memory_idfs[n]))
                         .unzip();
                     let words = found.stems.iter().filter(|s| s.patterns >> i & 1 == 1);
-                    let words = words.map(|s| (s.stem.clone(), s.idf)).collect();
+                    let mut words: Vec<_> = words.map(|s| (s.stem.clone(), s.idf)).collect();
+                    if let Some(counted) = self.counted.filter(|_| self.keep) {
+                        let of = |&n: &usize| (counted.stems.all[n].clone(), counted.idfs[n]);
+                        words.extend(counted.stems.of_pattern[*number].iter().map(of));
+                    }
                     out.insert(key.clone(), Meant { segments, stems, idfs, words });
                 }
             }
@@ -211,7 +257,9 @@ impl Planner<'_> {
         }
         let (mut idfs, found, _) =
             lookup_terms_across_segments(self.segments, self.l0, self.documents, &stems);
-        if let Some(customer) = self.customer {
+        if let Some(counted) = self.counted {
+            idfs = counted.of(&stems);
+        } else if let Some(customer) = self.customer {
             idfs = customer_idfs(self.segments, self.l0, customer, &stems, |seg, i| found[seg][i]);
         }
         if self.keep && part.scored {
