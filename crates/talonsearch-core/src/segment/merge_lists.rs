@@ -309,6 +309,8 @@ pub(super) struct MergeRoom {
     /// The new place of the next document of each reader that has one, and its source.
     next: Vec<(u32, usize)>,
     pub(super) positions: Vec<u32>,
+    /// A list that is in pieces, put together.
+    pub(super) list: Vec<u8>,
     sum: u64,
 }
 

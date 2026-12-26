@@ -28,8 +28,10 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering}
 use std::sync::{Arc, OnceLock};
 
 mod merge_lists;
+mod packed_lists;
 
 use merge_lists::{MergeRoom, SegmentLists};
+use packed_lists::PackedLists;
 
 pub const DOC_STORE_BLOCK_SIZE: usize = 8;
 
@@ -331,74 +333,6 @@ impl ChunkPosting {
     }
 }
 
-/// The postings of one term in one chunk, packed because a build holds all of a wave's at once. Each
-/// is a varint of `doc delta << 2 | in title or code << 1 | single position`, the title and code
-/// counts if it has any, the number of positions if not one, and the position deltas.
-#[derive(Default)]
-struct PackedPostings {
-    bytes: Vec<u8>,
-    last_doc: u32,
-}
-
-impl PackedPostings {
-    /// Adds a document, later than the ones before it. `entries` hold a position in their low half,
-    /// in ascending order.
-    fn push(&mut self, local_doc: u32, entries: &[u64]) {
-        let entries = &entries[..entries.len().min(usize::from(u16::MAX))];
-        let (mut tf_title, mut tf_code) = (0u32, 0u32);
-        for &e in entries {
-            match e & 3 {
-                0 => tf_title += 1,
-                1 => tf_code += 1,
-                _ => {}
-            }
-        }
-        let in_title_code = tf_title | tf_code != 0;
-        let single = entries.len() == 1;
-        write_varint(
-            (local_doc - self.last_doc) << 2 | u32::from(in_title_code) << 1 | u32::from(single),
-            &mut self.bytes,
-        );
-        self.last_doc = local_doc;
-        if in_title_code {
-            write_varint(tf_title, &mut self.bytes);
-            write_varint(tf_code, &mut self.bytes);
-        }
-        if !single {
-            write_varint(entries.len() as u32, &mut self.bytes);
-        }
-        let mut prev = 0u32;
-        for &e in entries {
-            write_varint(e as u32 - prev, &mut self.bytes);
-            prev = e as u32;
-        }
-    }
-
-    /// Calls `each` for every posting in the `bytes` of a list, in order, with its positions, which it
-    /// unpacks to `positions`.
-    fn unpack(bytes: &[u8], positions: &mut Vec<u32>, mut each: impl FnMut(ChunkPosting, &[u32])) {
-        let mut cur = 0usize;
-        let mut local_doc = 0u32;
-        while cur < bytes.len() {
-            let head = read_varint(bytes, &mut cur);
-            local_doc += head >> 2;
-            let (mut tf_title, mut tf_code) = (0u16, 0u16);
-            if head & 2 != 0 {
-                tf_title = read_varint(bytes, &mut cur) as u16;
-                tf_code = read_varint(bytes, &mut cur) as u16;
-            }
-            let pos_len = if head & 1 != 0 { 1 } else { read_varint(bytes, &mut cur) as u16 };
-            positions.clear();
-            let mut pos = 0u32;
-            for _ in 0..pos_len {
-                pos += read_varint(bytes, &mut cur);
-                positions.push(pos);
-            }
-            each(ChunkPosting { local_doc, pos_len, tf_title, tf_code }, positions);
-        }
-    }
-}
-
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct DocInputBorrowed<'a> {
@@ -588,16 +522,10 @@ struct Counts {
     body: u16,
 }
 
-/// The packed postings of the words of a chunk, one after another, and where each ends.
-struct ChunkLists {
-    first_doc: u32,
-    postings: Vec<u8>,
-    ends: Vec<u32>,
-}
-
 /// Where the postings of a new segment come from.
 enum Lists<'a> {
-    Chunks(Vec<ChunkLists>),
+    /// Of each chunk its first document and the postings of its words.
+    Chunks(Vec<(u32, PackedLists)>),
     Segments(SegmentLists<'a>),
 }
 
@@ -615,13 +543,11 @@ impl Lists<'_> {
             Self::Segments(lists) => return lists.read(of_term, room, each),
         };
         for w in of_term {
-            let chunk = &chunks[usize::from(w.chunk)];
-            let lid = w.at as usize;
-            let start = if lid == 0 { 0 } else { chunk.ends[lid - 1] };
-            let list = &chunk.postings[start as usize..chunk.ends[lid] as usize];
-            PackedPostings::unpack(list, &mut room.positions, |p, positions| {
+            let (first_doc, lists) = &chunks[usize::from(w.chunk)];
+            let MergeRoom { list, positions, .. } = &mut *room;
+            lists.read(w.at as usize, list, positions, |p, positions| {
                 let counts = Counts { title: p.tf_title, code: p.tf_code, body: p.tf_body() };
-                each(chunk.first_doc + p.local_doc, counts, positions);
+                each(first_doc + p.local_doc, counts, positions);
             });
         }
     }
@@ -638,15 +564,14 @@ impl Lists<'_> {
 struct ChunkOutput {
     docs: ChunkDocs,
     words: WordTable,
-    postings: Vec<u8>,
-    postings_ends: Vec<u32>,
+    postings: PackedLists,
     /// How many words the title, the code and the body of each document have.
     lens: Vec<[u16; 3]>,
 }
 
 /// The text of a word, whose bytes come from a `str`.
-fn text(word: &[u8]) -> String {
-    std::str::from_utf8(word).unwrap_or_default().to_owned()
+fn text(word: &[u8]) -> &str {
+    std::str::from_utf8(word).unwrap_or_default()
 }
 
 /// A term or spelling of a chunk, in few bytes, because a merge sorts millions of them.
@@ -745,16 +670,16 @@ impl<'a, F: Fn(&'a WordTable, usize) -> &'a [u8] + Sync> WordShards<'a, F> {
     }
 }
 
-struct ShardEncoded {
-    metas: Vec<(String, TermMeta, [u8; 3])>,
+struct ShardEncoded<'a> {
+    metas: Vec<(&'a str, TermMeta, [u8; 3])>,
     postings: Vec<u8>,
     positions: Vec<u8>,
-    title_metas: Vec<(String, TermMeta)>,
+    title_metas: Vec<(&'a str, TermMeta)>,
     title_postings: Vec<u8>,
     title_positions: Vec<u8>,
 }
 
-type EncodedTermsResult = (Vec<(String, TermMeta, [u8; 3])>, Vec<(String, TermMeta)>);
+type EncodedTermsResult<'a> = (Vec<(&'a str, TermMeta, [u8; 3])>, Vec<(&'a str, TermMeta)>);
 
 /// Flat O(1) `docids.bin` writer: stores zero payload bytes when consecutive, `[u32]` offsets
 /// relative to `min_ext_id` when span fits in `u32`, or raw `[u64]` otherwise.
@@ -1177,8 +1102,7 @@ fn finalize_chunks_to_segment(
     let (mut docs, mut tables, mut lists) = (Vec::new(), Vec::new(), Vec::new());
     let mut lens = Vec::with_capacity(chunks.iter().map(|c| c.lens.len()).sum());
     for chunk in chunks {
-        let (postings, ends) = (chunk.postings, chunk.postings_ends);
-        lists.push(ChunkLists { first_doc: lens.len() as u32, postings, ends });
+        lists.push((lens.len() as u32, chunk.postings));
         lens.extend_from_slice(&chunk.lens);
         docs.push(chunk.docs);
         tables.push(chunk.words);
@@ -1216,18 +1140,17 @@ fn write_segment(
     let avgdl_code = (sum_c as f32) / (global_docs.max(1) as f32);
     let avgdl_body = (sum_b as f32) / (global_docs.max(1) as f32);
 
-    // Run 3 completely independent finalization tracks concurrently on `pool`:
+    // Run two independent finalization tracks concurrently on `pool`:
     // Track A: Roaring filter merge + `docids.bin` + `docstore.bin`/`.idx` + `roaring.bin` I/O
-    // Track B: Parallel surface hash-partition, dedup, and sort (zero serial string clones)
-    // Track C: Parallel sharded postings/positions encoding (`postings.bin`, `positions.bin`)
+    // Track B: Parallel surface hash-partition, dedup, and sort (zero serial string clones), then
+    // parallel sharded postings/positions encoding (`postings.bin`, `positions.bin`)
     let num_s = (threads * 2).clamp(16, 64);
     let block_size = schema.normalized_docstore_block_size();
     let mut io_res: io::Result<()> = Ok(());
-    let mut terms_res: io::Result<EncodedTermsResult> = Ok((Vec::new(), Vec::new()));
-    let mut sorted_surfaces: Vec<(String, Option<String>, bool)> = Vec::new();
+    let mut terms_res: io::Result<EncodedTermsResult<'_>> = Ok((Vec::new(), Vec::new()));
+    let mut sorted_surfaces: Vec<(&str, Option<&str>, bool)> = Vec::new();
 
     pool.scope(|s| {
-        let chunks_ref = &chunks;
         let tables_ref = &tables;
         let lists_ref = &lists;
         let offsets_ref = &chunk_offsets;
@@ -1243,6 +1166,7 @@ fn write_segment(
             let mut years_bm: FxHashMap<u32, RoaringBitmap> = FxHashMap::default();
 
             rayon::scope(|rs| {
+                let chunks_ref = &chunks;
                 let (t_bm, st_bm, cat_bm, y_bm) =
                     (&mut tenants_bm, &mut statuses_bm, &mut categories_bm, &mut years_bm);
                 rs.spawn(move |_| {
@@ -1264,7 +1188,7 @@ fn write_segment(
                 );
                 let mut docstore_offset = 0u64;
                 let mut docstore_blocks: Vec<(u64, u32)> = Vec::new();
-                for ch in chunks_ref {
+                for ch in chunks {
                     for &(rel_off, blen) in &ch.docstore_blocks {
                         docstore_blocks.push((docstore_offset + rel_off, blen));
                     }
@@ -1292,7 +1216,7 @@ fn write_segment(
                 |table| table.surf_entries.len(),
                 WordTable::surf_bytes,
             );
-            let deduped: Vec<Vec<(String, Option<String>, bool)>> = (0..num_s)
+            let deduped: Vec<Vec<(&str, Option<&str>, bool)>> = (0..num_s)
                 .into_par_iter()
                 .map(|shard_i| {
                     let mut out = Vec::new();
@@ -1310,17 +1234,17 @@ fn write_segment(
                 })
                 .collect();
 
+            drop(shards);
             let total_deduped: usize = deduped.iter().map(Vec::len).sum();
             let mut merged = Vec::with_capacity(total_deduped);
             for shard in deduped {
                 merged.extend(shard);
             }
-            merged.par_sort_unstable_by(|a, b| a.0.cmp(&b.0));
+            merged.par_sort_unstable_by(|a, b| a.0.cmp(b.0));
             *surf_slot = merged;
-        });
 
-        // Track C: Parallel sharded postings/positions encoding
-        s.spawn(move |_| {
+            // Then the sharded postings and positions, so that only one of the two tables of sorted
+            // words is in memory.
             *terms_slot = encode_final_sharded(
                 threads,
                 tables_ref,
@@ -1338,13 +1262,8 @@ fn write_segment(
     io_res?;
     let (all_terms, all_title_terms) = terms_res?;
 
-    // Overlap parallel deallocation of `chunks` with `build_dicts` + `serialize_zstd` (~20 ms saved).
     let ((), (dict_zst, infix_zst, (unique_stems, unique_surfaces))) = pool.join(
-        || {
-            drop(lists);
-            chunks.into_par_iter().for_each(drop);
-            tables.into_par_iter().for_each(drop);
-        },
+        || drop(lists),
         || {
             let (term_dict, infix_dict) =
                 build_dicts(&all_terms, &all_title_terms, &sorted_surfaces);
@@ -1766,9 +1685,9 @@ pub fn compact_segments_into_waves(
 }
 
 #[expect(clippy::too_many_arguments, reason = "unified sharded encoder pipeline")]
-fn encode_final_sharded(
+fn encode_final_sharded<'a>(
     threads: usize,
-    tables: &[WordTable],
+    tables: &'a [WordTable],
     source: &Lists<'_>,
     lens: &[[u16; 3]],
     schema: &IndexSchema,
@@ -1776,7 +1695,7 @@ fn encode_final_sharded(
     avgdl_code: f32,
     avgdl_body: f32,
     index_dir: &Path,
-) -> io::Result<EncodedTermsResult> {
+) -> io::Result<EncodedTermsResult<'a>> {
     // Fine-grained sharding (4× threads, 64..=128) eliminates Zipfian tail-straggler shards where
     // several top-frequency terms collide onto a single core.
     let num_shards = (threads * 4).clamp(64, 128);
@@ -1807,7 +1726,7 @@ fn encode_final_sharded(
             };
 
             for of_term in shards.sorted(shard_i).chunk_by(|a, b| shards.cmp(*a, *b).is_eq()) {
-                let term = &text(shards.word(of_term[0]));
+                let term = text(shards.word(of_term[0]));
                 let mut max_tf_t = 0u8;
                 let mut max_tf_c = 0u8;
                 let mut max_tf_b = 0u8;
@@ -1839,11 +1758,11 @@ fn encode_final_sharded(
                 let mut in_one_place = false;
                 if let Some(meta) = lists.finish().map_err(|len| too_long(term, len))? {
                     in_one_place = meta.is_pulsed();
-                    metas.push((term.to_owned(), meta, [max_tf_t, max_tf_c, max_tf_b]));
+                    metas.push((term, meta, [max_tf_t, max_tf_c, max_tf_b]));
                 }
                 if let Some(meta) = title_lists.finish().map_err(|len| too_long(term, len))? {
                     if !in_one_place {
-                        title_metas.push((term.to_owned(), meta));
+                        title_metas.push((term, meta));
                     }
                 }
             }
@@ -1864,18 +1783,18 @@ fn encode_final_sharded(
 }
 
 /// Writes the shards of a segment one after another, in their order, as soon as each is ready.
-struct ShardWriter {
+struct ShardWriter<'a> {
     /// `postings.bin`, `positions.bin`, `title_postings.bin` and `title_positions.bin`, and how long
     /// each is.
     files: [(File, u64); 4],
     next: usize,
     /// Shards that were ready before the one that is next.
-    early: BTreeMap<usize, ShardEncoded>,
-    terms: Vec<(String, TermMeta, [u8; 3])>,
-    title_terms: Vec<(String, TermMeta)>,
+    early: BTreeMap<usize, ShardEncoded<'a>>,
+    terms: Vec<(&'a str, TermMeta, [u8; 3])>,
+    title_terms: Vec<(&'a str, TermMeta)>,
 }
 
-impl ShardWriter {
+impl<'a> ShardWriter<'a> {
     fn create(index_dir: &Path) -> io::Result<Self> {
         let file = |name| io::Result::Ok((File::create(index_dir.join(name))?, 0));
         Ok(Self {
@@ -1892,7 +1811,7 @@ impl ShardWriter {
         })
     }
 
-    fn add(&mut self, at: usize, shard: ShardEncoded) -> io::Result<()> {
+    fn add(&mut self, at: usize, shard: ShardEncoded<'a>) -> io::Result<()> {
         self.early.insert(at, shard);
         while let Some(shard) = self.early.remove(&self.next) {
             self.next += 1;
@@ -1927,11 +1846,11 @@ impl ShardWriter {
         Ok(())
     }
 
-    fn finish(self) -> EncodedTermsResult {
+    fn finish(self) -> EncodedTermsResult<'a> {
         let (mut terms, mut title_terms) = (self.terms, self.title_terms);
         rayon::join(
-            || terms.par_sort_unstable_by(|a, b| a.0.cmp(&b.0)),
-            || title_terms.par_sort_unstable_by(|a, b| a.0.cmp(&b.0)),
+            || terms.par_sort_unstable_by(|a, b| a.0.cmp(b.0)),
+            || title_terms.par_sort_unstable_by(|a, b| a.0.cmp(b.0)),
         );
         (terms, title_terms)
     }
@@ -2315,7 +2234,7 @@ where
     let mut lens = Vec::with_capacity(count);
 
     let mut term_map: ArenaStrMap<()> = ArenaStrMap::with_capacity(4096);
-    let mut postings: Vec<PackedPostings> = Vec::with_capacity(4096);
+    let mut postings = PackedLists::default();
 
     // Surface -> (local_term_id, in_title_code): eliminates ~99.5% of Snowball calls and all
     // per-string heap allocations during build!
@@ -2348,9 +2267,7 @@ where
                         if let Some(id) = term_map.get_idx(stem) {
                             id as u32
                         } else {
-                            let id = term_map.insert(stem, ()) as u32;
-                            postings.push(PackedPostings::default());
-                            id
+                            term_map.insert(stem, ()) as u32
                         }
                     });
                     surface_cache.insert(surf, (tid, in_tc));
@@ -2362,29 +2279,23 @@ where
         }
 
         lens.push(field_lens);
+        while postings.len() < term_map.entries.len() {
+            postings.add_list();
+        }
 
         doc_term_entries.sort_unstable();
         for entries in doc_term_entries.chunk_by(|a, b| a >> 32 == b >> 32) {
-            postings[(entries[0] >> 32) as usize].push(local_doc, entries);
+            postings.push((entries[0] >> 32) as usize, local_doc, entries)?;
         }
 
         packer.add(doc);
     }
 
-    let mut lists = Vec::with_capacity(postings.iter().map(|list| list.bytes.len()).sum());
-    let mut postings_ends = Vec::with_capacity(postings.len());
-    for list in postings {
-        lists.extend_from_slice(&list.bytes);
-        let end = u32::try_from(lists.len());
-        postings_ends.push(end.map_err(|_| {
-            io::Error::new(io::ErrorKind::InvalidData, "the postings of one thread exceed 4 GiB")
-        })?);
-    }
     let (term_bytes, term_spans) = term_map.into_flat();
     let (surf_bytes, surf_entries) = surface_cache.into_flat();
 
     let words = WordTable { term_bytes, term_spans, surf_bytes, surf_entries };
-    Ok(ChunkOutput { docs: packer.docs, words, postings: lists, postings_ends, lens })
+    Ok(ChunkOutput { docs: packer.docs, words, postings, lens })
 }
 
 /// Trains a 32 KiB docstore Zstd dictionary from up to 96 strided blocks of in-memory docs.
@@ -3505,7 +3416,7 @@ impl MmapSegment {
 mod tests {
     use super::{
         build_segment_from_docs, compact_segments_into_waves, merge_lists, read_merge_keys,
-        MmapSegment, PackedPostings, SegmentTombstones, DOC_DECODE_CACHE, KEPT_ROOM,
+        MmapSegment, SegmentTombstones, DOC_DECODE_CACHE, KEPT_ROOM,
     };
     use crate::{DocInput, IndexSchema};
     use roaring::RoaringBitmap;
@@ -3888,39 +3799,6 @@ mod tests {
         assert!(words_of(&seg, None).len() > 20_000 && words_of(&seg, Some(b'c')).len() > 500);
         assert_ne!(seg.infix().blocks_with(b"abc", false).len(), 0);
         let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn packed_postings_come_back_as_they_were() {
-        let entry = |position: u32, field: u32| u64::from(position << 2 | field);
-        let body = |n: u32| (0..n).map(|p| entry(p, 2)).collect::<Vec<_>>();
-        let docs = [
-            (0, vec![entry(0, 0)]),
-            (1, vec![entry(3, 2)]),
-            (2, vec![entry(0, 0), entry(0, 1), entry(0, 2), entry(40, 2), entry(1 << 29, 2)]),
-            (300_000, (0..300).map(|p| entry(p, p % 2)).chain([entry(300, 0)]).collect()),
-            (300_001, (0..300).map(|p| entry(p, 0)).collect()),
-            (300_002, body(u32::from(u16::MAX))),
-            (300_003, body(70_000)),
-        ];
-        let mut packed = PackedPostings::default();
-        for (doc, entries) in &docs {
-            packed.push(*doc, entries);
-        }
-        let mut positions = vec![7];
-        let mut got = Vec::new();
-        PackedPostings::unpack(&packed.bytes, &mut positions, |p, kept| {
-            got.push((p, kept.to_vec()));
-        });
-        assert_eq!(got.len(), docs.len());
-        for ((p, kept), (doc, entries)) in got.iter().zip(&docs) {
-            let count = |field| entries.iter().filter(|&e| e & 3 == field).count();
-            assert_eq!(p.local_doc, *doc);
-            assert_eq!((usize::from(p.tf_title), usize::from(p.tf_code)), (count(0), count(1)));
-            assert_eq!(usize::from(p.pos_len), entries.len().min(65_535));
-            assert_eq!(kept.len(), usize::from(p.pos_len));
-            assert!(kept.iter().zip(entries).all(|(&k, &e)| u64::from(k) == e));
-        }
     }
 
     #[test]

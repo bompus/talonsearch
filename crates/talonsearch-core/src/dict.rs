@@ -808,9 +808,9 @@ fn decode_title_metas_zstd(comp: &[u8]) -> io::Result<Vec<(u32, TermMeta)>> {
 /// Builds the split `NewTermDict` (stems + posting/position offsets) and `NewInfixDict` (surfaces)
 /// in parallel without allocating a global `stem -> tid` HashMap, `gram_map`, or query-time block indexes.
 pub fn build_dicts(
-    sorted_terms: &[(String, TermMeta, [u8; 3])],
-    sorted_title_terms: &[(String, TermMeta)],
-    sorted_surfaces: &[(String, Option<String>, bool)],
+    sorted_terms: &[(&str, TermMeta, [u8; 3])],
+    sorted_title_terms: &[(&str, TermMeta)],
+    sorted_surfaces: &[(&str, Option<&str>, bool)],
 ) -> (NewTermDict, NewInfixDict) {
     let build_term = || {
         let num_terms = sorted_terms.len();
@@ -823,16 +823,16 @@ pub fn build_dicts(
         let mut title_metas = Vec::with_capacity(sorted_title_terms.len());
         let mut cur = 0usize;
         for (tname, tmeta) in sorted_title_terms {
-            while cur < num_terms && sorted_terms[cur].0.as_str() < tname.as_str() {
+            while cur < num_terms && sorted_terms[cur].0 < *tname {
                 cur += 1;
             }
-            if cur < num_terms && sorted_terms[cur].0.as_str() == tname.as_str() {
+            if cur < num_terms && sorted_terms[cur].0 == *tname {
                 title_metas.push((cur as u32, *tmeta));
                 cur += 1;
             }
         }
         let terms = FrontCodedStrings::build_from_sorted_for_serialize(
-            sorted_terms.iter().map(|(s, _, _)| s.as_str()),
+            sorted_terms.iter().map(|(s, _, _)| *s),
             num_terms,
         );
         NewTermDict { terms, term_metas, term_max_field_tfs, title_metas }
@@ -850,10 +850,10 @@ pub fn build_dicts(
             // falling back to binary search only for stemmed surfaces (`Some(stem)`).
             let tid = match stem_opt {
                 None => {
-                    while term_cur < n_terms && sorted_terms[term_cur].0.as_str() < surf.as_str() {
+                    while term_cur < n_terms && sorted_terms[term_cur].0 < *surf {
                         term_cur += 1;
                     }
-                    if term_cur < n_terms && sorted_terms[term_cur].0.as_str() == surf.as_str() {
+                    if term_cur < n_terms && sorted_terms[term_cur].0 == *surf {
                         let id = term_cur as u32;
                         term_cur += 1;
                         id
@@ -862,16 +862,14 @@ pub fn build_dicts(
                     }
                 }
                 Some(stem) => {
-                    if let Ok(idx) =
-                        sorted_terms.binary_search_by(|(t, _, _)| t.as_str().cmp(stem.as_str()))
-                    {
+                    if let Ok(idx) = sorted_terms.binary_search_by(|(t, _, _)| t.cmp(stem)) {
                         idx as u32
                     } else {
                         continue;
                     }
                 }
             };
-            kept_surfaces.push(surf.as_str());
+            kept_surfaces.push(surf);
             surface_meta.push(Spelling::new(tid, *in_tc));
         }
 
@@ -1097,8 +1095,10 @@ mod tests {
 
     #[test]
     fn a_lookup_unpacks_one_chunk() {
-        let sorted_terms: Vec<(String, TermMeta, [u8; 3])> = (0..3500u32)
-            .map(|i| (format!("term_{i:05}"), TermMeta::new_pulsed(i, 3, i), [1, 0, 2]))
+        let names: Vec<String> = (0..3500).map(|i| format!("term_{i:05}")).collect();
+        let sorted_terms: Vec<(&str, TermMeta, [u8; 3])> = (0u32..)
+            .zip(&names)
+            .map(|(i, name)| (name.as_str(), TermMeta::new_pulsed(i, 3, i), [1, 0, 2]))
             .collect();
         let (td, _) = build_dicts(&sorted_terms, &[], &[]);
         let bytes = td.serialize_zstd().unwrap();
