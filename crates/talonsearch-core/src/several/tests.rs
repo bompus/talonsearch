@@ -665,6 +665,7 @@ fn refuses_indexes_that_cannot_be_searched_together() {
         ("synonyms", json!([["leave", "holiday"]])),
         ("fields", json!({ "tenant_id": "clinic" })),
         ("stored", json!(["price"])),
+        ("html", json!(["body"])),
         ("id_type", json!("string")),
         ("unknown_fields", json!("store")),
     ] {

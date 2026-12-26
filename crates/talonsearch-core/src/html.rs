@@ -255,7 +255,7 @@ impl Page<'_> {
             let Some(rest) = bytes[at..].strip_prefix(b"/") else { continue };
             let Some((found, rest)) = rest.split_at_checked(name.len()) else { break };
             if found.eq_ignore_ascii_case(name)
-                && !rest.first().is_some_and(u8::is_ascii_alphanumeric)
+                && rest.first().is_none_or(|b| b" \t\n\r\x0c/>".contains(b))
             {
                 let end = at + 1 + name.len();
                 return Some(self.tag_end(end).unwrap_or(end));
@@ -426,6 +426,9 @@ mod tests {
             ("<script>one", "one"),
             ("<style>one</styles> <script>x</script", "one"),
             ("<script>x</script two <b>three</b>", "two three"),
+            (r#"<script>const s = "</script" + ">"; hidden();</script><p>ok</p>"#, "ok"),
+            (r#"<style>.a { content: "</style"; color: red }</style><p>ok</p>"#, "ok"),
+            ("<script>x = '</script-template>'; hidden();</script><p>ok</p>", "ok"),
             ("<b", "<b"),
             ("<", "<"),
             ("</", "</"),
