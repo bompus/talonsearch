@@ -156,6 +156,8 @@ impl CdcProcessor {
                 self.pending_idx.clear();
             }
             PgOutputMsg::Relation { rel_id, namespace, name, columns, .. } => {
+                // It may be mapped under the name it had until now.
+                self.relations.remove(&rel_id);
                 let key = format!("{namespace}.{name}");
                 if let Some((reader, engine_idx)) = self.targets.table(&key) {
                     let have: Vec<Column> = columns

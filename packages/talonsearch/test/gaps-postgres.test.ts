@@ -1,0 +1,68 @@
+// Rare cases of following PostgreSQL, in which a change could be skipped or a deleted row stay.
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import path from "node:path";
+import { freePort, project, tmpDir, until } from "./cli.ts";
+import { documents, start } from "./link.ts";
+import { PG_BIN, pgCtl, pgInit, pgRun } from "./postgres.ts";
+
+describe.skipIf(!PG_BIN)("PostgreSQL, rare cases", () => {
+  const started: string[] = [];
+  const server = async (name: string, settings = "") => {
+    const dir = path.join(tmpDir, `gaps-${name}`);
+    const port = await freePort();
+    pgInit(dir, port, settings);
+    started.push(dir);
+    pgCtl(dir, "start");
+    const url = `postgres://app@127.0.0.1:${port}/postgres`;
+    return {
+      ...{ dir, port, url },
+      exec: (sql: string) => pgRun("psql", [url, "-qAtv", "ON_ERROR_STOP=1", "-c", sql]),
+    };
+  };
+  let db: Awaited<ReturnType<typeof server>>;
+  beforeAll(async () => {
+    db = await server("db");
+  }, 60_000);
+  afterAll(() => started.forEach((dir) => pgCtl(dir, "-m", "immediate", "stop")));
+
+  /** `serve` for tables that share a slot of their own. */
+  const served = (slot: string, ...tables: string[]): string =>
+    project(`gaps-${slot}`, {
+      ...{ http: "none", http_unix: "s.sock" },
+      indexes: Object.fromEntries(
+        tables.map((table) => [
+          table,
+          { source: { url: "$DATABASE_URL", table, slot, publication: slot } },
+        ]),
+      ),
+    });
+  const titles = (dir: string, index: string): unknown[] =>
+    Object.values(documents(path.join(dir, "talonsearch-data", index)))
+      .map((d) => d["title"])
+      .toSorted();
+
+  test("a renamed table no longer writes to the index of its old name", async () => {
+    db.exec("CREATE TABLE live (id int PRIMARY KEY, title text)");
+    db.exec("CREATE TABLE beside (id int PRIMARY KEY, title text)");
+    db.exec("INSERT INTO live VALUES (1, 'First')");
+    const dir = served("renamed", "live", "beside");
+    const p = start("talonsearch", ["serve"], dir, db.url);
+    try {
+      await p.says("following changes");
+      db.exec("INSERT INTO live VALUES (2, 'Second')");
+      await until(p.log, async () => titles(dir, "live").length === 2);
+      db.exec("ALTER TABLE live RENAME TO archive");
+      db.exec("CREATE TABLE live (id int PRIMARY KEY, title text)");
+      db.exec("ALTER PUBLICATION renamed ADD TABLE live");
+      db.exec("INSERT INTO live VALUES (3, 'Third')");
+      db.exec("TRUNCATE archive");
+      db.exec("INSERT INTO archive VALUES (4, 'Archived')");
+      db.exec("INSERT INTO beside VALUES (1, 'Last')");
+      await until(p.log, async () => titles(dir, "beside").length === 1);
+      expect(titles(dir, "live")).toContain("Third");
+      expect(titles(dir, "live")).not.toContain("Archived");
+    } finally {
+      await p.stop();
+    }
+  }, 30_000);
+});
