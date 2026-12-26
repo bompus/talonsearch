@@ -17,7 +17,7 @@ use crate::copies::{file_sum, segment_sums, CopyFile, CopyState, Frames};
 use crate::freeze::create_private_dir;
 use crate::memtable::whole_writes;
 use crate::segment::{looks_like_segment_dir, remove_segment_dir, reserve_segment, MmapSegment};
-use crate::shm::{ShmReader, ShmWriter};
+use crate::shm::ShmWriter;
 use crate::{
     delete_index, foreign_file, is_index_file, is_segment_name, load_tombstone_file, log_path,
     sync_dir, EngineCore, EngineManifest, IndexSchema, ManifestSegment,
@@ -299,21 +299,17 @@ impl CopyDir {
             Err(e) if e.kind() == ErrorKind::NotFound => Vec::new(),
             raw => raw?,
         };
-        let mut len = whole_writes(&raw) as u64;
-        let shm_path = self.root.join("state.shm");
-        // Past this can be a part of the writes that the leader made in one step.
-        if let Some((generation, published)) =
-            ShmReader::open(&shm_path).ok().map(|s| s.snapshot_versions())
-        {
-            if generation == manifest.generation {
-                len = len.min(published);
-            }
-        }
+        // Also what was not published yet: each whole write is one that the leader had.
+        let len = whole_writes(&raw) as u64;
         drop(raw);
         self.log = Some(CopyLog::open(&path, None, len)?);
         // The rename may not have reached the disk yet, and what it replaced is about to go.
         sync_dir(&self.root)?;
-        self.shm = Some(ShmWriter::open_or_create(&shm_path, manifest.generation, len)?);
+        self.shm = Some(ShmWriter::open_or_create(
+            &self.root.join("state.shm"),
+            manifest.generation,
+            len,
+        )?);
         self.published = len;
         self.generation = manifest.generation;
         self.next_seg_id = AtomicU64::new(
@@ -1290,7 +1286,7 @@ mod tests {
                 "the header is older than the log",
                 &whole,
                 Some((generation + 1, earlier)),
-                Some(&then),
+                Some(&now),
             ),
             ("it is of the state before", &whole, Some((generation, earlier)), Some(&now)),
             ("it is empty", &whole, None, Some(&now)),
