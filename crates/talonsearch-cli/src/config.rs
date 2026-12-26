@@ -7,7 +7,7 @@ use std::fs::{self, File, TryLockError};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
-use talonsearch_core::{read_json_object, sync_dir, IndexSchema, TalonEngine};
+use talonsearch_core::{delete_index, read_json_object, sync_dir, IndexSchema, TalonEngine};
 
 const DEFAULT_POLL: Duration = Duration::from_mins(15);
 
@@ -450,7 +450,7 @@ fn stop_point(at: u8) {
 
 /// The new index is in place, so a failure here is only space that the next `recover` frees.
 fn remove_previous(prev: &Path) {
-    if let Err(e) = fs::remove_dir_all(prev) {
+    if let Err(e) = delete_index(prev) {
         eprintln!("talonsearch: could not delete the replaced index in {}: {e}", prev.display());
     }
 }

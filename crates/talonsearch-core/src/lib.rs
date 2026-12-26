@@ -437,6 +437,16 @@ impl fmt::Debug for EngineCore {
 
 type LoadedSegments = (Vec<ManifestSegment>, Vec<Arc<MmapSegment>>, Vec<RoaringBitmap>);
 
+/// Deletes the directory of an index, which must be closed. The manifest goes first: what a stop halfway
+/// leaves is then no index, and not one without some of its documents or settings.
+pub fn delete_index(root_dir: &Path) -> std::io::Result<()> {
+    match fs::remove_file(root_dir.join("manifest.json")) {
+        Err(e) if e.kind() != ErrorKind::NotFound => return Err(e),
+        _ => sync_dir(root_dir)?,
+    }
+    fs::remove_dir_all(root_dir)
+}
+
 /// Where the `talonsearch` command keeps the index in `root_dir` while it puts a new one in its place.
 pub fn previous_dir(root_dir: &Path) -> std::io::Result<PathBuf> {
     let root_dir = std::path::absolute(root_dir)?;

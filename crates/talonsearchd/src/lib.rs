@@ -44,8 +44,8 @@ use talonsearch_core::doc::{
 use talonsearch_core::schema::IndexSchema;
 use talonsearch_core::segment::SegmentMeta;
 use talonsearch_core::{
-    closest, default_threads, push_number, read_json, read_json_object, DocMapper, DocPatch,
-    DocRef, Mapped, SearchResponse, SyncReport, TalonEngine, UniqueFields,
+    closest, default_threads, delete_index, push_number, read_json, read_json_object, DocMapper,
+    DocPatch, DocRef, Mapped, SearchResponse, SyncReport, TalonEngine, UniqueFields,
 };
 
 const MAX_HTTP_BODY_BYTES: usize = 64 * 1024 * 1024;
@@ -359,7 +359,7 @@ impl IndexRegistry {
         }
         let dir = self.data_dir.join(name);
         if dir.exists() {
-            fs::remove_dir_all(dir)?;
+            delete_index(&dir)?;
         }
         Ok(true)
     }
@@ -3210,6 +3210,45 @@ mod tests {
                 assert_eq!(out.got[end..], body);
             }
         }
+    }
+
+    /// A server that is killed, or an error, can leave some of the files. They must not become an index
+    /// again, whose settings may be gone already.
+    #[cfg(unix)]
+    #[test]
+    fn what_is_left_of_a_deleted_index_is_no_index() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("talon_deleted_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let open = || {
+            let slow = SlowLog::new(None, false);
+            IndexRegistry::open(dir.clone(), false, false, Vec::new(), None, slow).unwrap()
+        };
+        let schema = IndexSchema {
+            stemmer: talonsearch_core::StemmerMode::German,
+            ..IndexSchema::default()
+        };
+        let reg = open();
+        for name in ["a", "b", "c", "d"] {
+            drop(reg.create_or_build(name, schema.clone(), None, 1).unwrap());
+            // Its files cannot be deleted, so the rest may be or may not.
+            let segment = dir.join(name).join("seg_1");
+            fs::set_permissions(&segment, fs::Permissions::from_mode(0o500)).unwrap();
+            let _ = reg.delete(name);
+            if segment.exists() {
+                fs::set_permissions(&segment, fs::Permissions::from_mode(0o700)).unwrap();
+            }
+        }
+        drop(reg);
+        let reg = open();
+        assert_eq!(reg.list(), Vec::<String>::new());
+        let new = reg.create_or_build("a", schema, None, 1).unwrap();
+        assert_eq!(
+            (new.schema().stemmer, new.sizes().documents),
+            (talonsearch_core::StemmerMode::German, 0)
+        );
+        drop((reg, new));
+        let _ = fs::remove_dir_all(&dir);
     }
 
     /// While a live reader takes up new documents, too. The batches must not wait for each other then.
