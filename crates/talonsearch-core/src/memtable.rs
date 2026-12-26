@@ -199,12 +199,13 @@ impl Surfaces {
         }
     }
 
-    /// Calls `found` with the number of each word that has `letters`, where a zero byte stands for the
-    /// start of a word.
-    fn for_each_with(&self, letters: &str, mut found: impl FnMut(usize)) {
+    /// Calls `found` with the number of each of the first `seen` words that has `letters`, where a zero
+    /// byte stands for the start of a word.
+    fn for_each_with(&self, letters: &str, seen: usize, mut found: impl FnMut(usize)) {
         let finder = memmem::Finder::new(letters);
+        let end = seen.checked_sub(1).map_or(0, |last| self.words[last].end);
         let mut from = 0;
-        while let Some(at) = finder.find(&self.text.as_bytes()[from..]) {
+        while let Some(at) = finder.find(&self.text.as_bytes()[from..end]) {
             let n = self.words.partition_point(|w| w.end <= from + at);
             found(n);
             from = self.words[n].end;
@@ -232,6 +233,8 @@ pub(crate) struct L0Part<'a> {
     seen_docs: u32,
     /// How many of them were live then.
     seen_live: usize,
+    /// And how many different words. A later one could have the stem of an earlier document.
+    seen_words: usize,
     /// The last change that is seen, of the table for new documents.
     seen_changes: u32,
     /// A document that this change of its own table took, or an earlier one, is gone. All that took one
@@ -547,6 +550,8 @@ pub(crate) struct Older {
     docs: u32,
     /// How many of them were live when the flush began.
     live: usize,
+    /// How many different words it has.
+    words: usize,
     /// How long the log was when the last document came in.
     pub(crate) wal_end: u64,
 }
@@ -611,6 +616,8 @@ struct Seen {
     changes: u32,
     docs: u32,
     live: usize,
+    /// How many different words that table had.
+    words: usize,
     /// How many had left the older table.
     left: usize,
 }
@@ -660,8 +667,13 @@ impl L0Memtable {
     pub(crate) fn newest(&self) -> Self {
         let left = self.older.as_ref().map_or(0, |o| o.left.read().count);
         let table = self.fresh.inner.read();
-        let seen =
-            Seen { changes: table.changes, docs: table.docs.len() as u32, live: table.live, left };
+        let seen = Seen {
+            changes: table.changes,
+            docs: table.docs.len() as u32,
+            live: table.live,
+            words: table.surfaces.words.len(),
+            left,
+        };
         drop(table);
         let (fresh, wal) = (Arc::clone(&self.fresh), Arc::clone(&self.wal));
         Self { fresh, older: self.older.clone(), wal, seen }
@@ -691,6 +703,7 @@ impl L0Memtable {
                 left: RwLock::new(left),
                 docs,
                 live: self.seen.live,
+                words: self.seen.words,
                 wal_end,
             })),
             wal: Arc::clone(&self.wal),
@@ -847,6 +860,7 @@ impl L0Memtable {
             inner: o.table.inner.read(),
             seen_docs: o.docs,
             seen_live: o.live - seen.left,
+            seen_words: o.words,
             seen_changes: seen.changes,
             last_gone: LIVE - 1,
         });
@@ -856,6 +870,7 @@ impl L0Memtable {
             inner: self.fresh.inner.read(),
             seen_docs: seen.docs,
             seen_live: seen.live,
+            seen_words: seen.words,
             seen_changes: seen.changes,
             last_gone: seen.changes,
         };
@@ -1373,7 +1388,9 @@ impl L0Memtable {
         }
         let start = format!("\0{prefix}");
         for part in self.read().iter() {
-            part.surfaces.for_each_with(&start, |n| part.surfaces.collect(n, field_mask, out));
+            part.surfaces.for_each_with(&start, part.seen_words, |n| {
+                part.surfaces.collect(n, field_mask, out);
+            });
         }
     }
 
@@ -1388,7 +1405,9 @@ impl L0Memtable {
             return;
         }
         for part in self.read().iter() {
-            part.surfaces.for_each_with(needle, |n| part.surfaces.collect(n, field_mask, out));
+            part.surfaces.for_each_with(needle, part.seen_words, |n| {
+                part.surfaces.collect(n, field_mask, out);
+            });
         }
     }
 
@@ -1404,7 +1423,7 @@ impl L0Memtable {
         }
         for part in self.read().iter() {
             let words = &part.surfaces;
-            for n in 0..words.words.len() {
+            for n in 0..part.seen_words {
                 if damerau_levenshtein_bounded(lower, words.word(n), max_dist).is_some() {
                     words.collect(n, field_mask, out);
                 }
@@ -1415,8 +1434,7 @@ impl L0Memtable {
     /// The words that `wanted` picks, also those of documents that were replaced or deleted.
     pub(crate) fn words(&self, wanted: impl Fn(&str) -> bool) -> Vec<String> {
         let parts = self.read();
-        let words = parts.iter().map(|p| &p.surfaces);
-        let words = words.flat_map(|s| (0..s.words.len()).map(|n| s.word(n)));
+        let words = parts.iter().flat_map(|p| (0..p.seen_words).map(|n| p.surfaces.word(n)));
         words.filter(|w| wanted(w)).map(str::to_owned).collect()
     }
 }
@@ -2420,7 +2438,7 @@ mod tests {
         }
         let found = |letters| {
             let mut found = Vec::new();
-            words.for_each_with(letters, |n| found.push(words.word(n)));
+            words.for_each_with(letters, words.words.len(), |n| found.push(words.word(n)));
             found
         };
         assert_eq!(found("ing"), ["leaving", "ing", "ingots", "singing"]);
@@ -2428,9 +2446,16 @@ mod tests {
         assert_eq!(found("\0le"), ["leaving", "leave", "le"]);
         assert_eq!(found("ü"), ["zürich"]);
         assert_eq!(found("gi"), ["singing"]);
+        let mut early = Vec::new();
+        words.for_each_with("ing", 1, |n| early.push(words.word(n)));
+        assert_eq!(early, ["leaving"]);
+        words.for_each_with("ing", 0, |n| early.push(words.word(n)));
+        assert_eq!(early.len(), 1);
         assert!(found("gin").len() == 1 && found("eves").is_empty() && found("xx").is_empty());
         let mut stems = FxHashSet::default();
-        words.for_each_with("ing", |n| words.collect(n, FieldMask::Title, &mut stems));
+        words.for_each_with("ing", words.words.len(), |n| {
+            words.collect(n, FieldMask::Title, &mut stems);
+        });
         // The others are only in a body.
         assert_eq!(stems, ["le", "in"].map(str::to_owned).into_iter().collect());
     }

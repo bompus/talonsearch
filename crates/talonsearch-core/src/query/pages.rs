@@ -446,6 +446,79 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Batches move one document out of a customer and another in, so each state has exactly one.
+    #[test]
+    fn a_scan_beside_writes_sees_whole_batches() {
+        let (dir, eng) = engine("batches");
+        let batch = |round: u64| -> Vec<DocInput> {
+            let place = |id: u64| if (id + round).is_multiple_of(2) { 77 } else { 78 };
+            // More documents make the step between memory and segments a long one.
+            let others = (100_000..101_000).map(|id| doc(id, round));
+            [1, 2]
+                .map(|id| DocInput { tenant_id: place(id), ..doc(id, round) })
+                .into_iter()
+                .chain(others)
+                .collect()
+        };
+        eng.upsert_batch_live(batch(0)).unwrap();
+        eng.flush_l0(1).unwrap();
+        let done = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|threads| {
+            threads.spawn(|| {
+                for round in 1..=60 {
+                    eng.upsert_batch_live(batch(round)).unwrap();
+                }
+                done.store(true, std::sync::atomic::Ordering::Release);
+            });
+            let filter = FilterSpec { tenant_id: Some(77), ..FilterSpec::default() };
+            let req = SearchRequest { filter, ..parse_query("*", 20) };
+            while !done.load(std::sync::atomic::Ordering::Acquire) {
+                for limit in [Some(5), None] {
+                    assert_eq!(all_pages(&eng, &req, limit, || ()).len(), 1);
+                }
+            }
+        });
+        drop(eng);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A pattern stands for the same words on every page, also for one that only a deleted document
+    /// had, and not for one that came later.
+    #[test]
+    fn a_pattern_means_the_same_on_every_page() {
+        let dir = std::env::temp_dir().join(format!("talon_pages_words_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let eng = TalonEngine::open_or_create(&dir, IndexSchema::default()).unwrap();
+        let with =
+            |id: u64, title: &str| DocInput { id, title: title.into(), ..DocInput::default() };
+        let titles = |id: u64| if id % 2 == 0 { "policy" } else { "menu man" };
+        eng.upsert_batch_live((1..=3_000).map(|id| with(id, titles(id))).collect()).unwrap();
+        // It has the stem of `policy`.
+        eng.upsert_live(with(9_000, "policies")).unwrap();
+        eng.delete_live(9_000).unwrap();
+        for q in ["policie*", "menu*"] {
+            let req = parse_query(q, 20);
+            let whole = all_pages(&eng, &req, None, || ());
+            assert_eq!(whole.len(), 1_500, "{q}");
+            let mut id = 9_000;
+            let paged = all_pages(&eng, &req, None, || {
+                id += 1;
+                eng.upsert_live(with(id, "unrelated menus men")).unwrap();
+            });
+            assert!(id > 9_001);
+            assert_eq!(paged, whole, "{q}");
+            eng.delete_batch_live(&(9_001..=id).collect::<Vec<_>>()).unwrap();
+        }
+        // `men` has the stem of `man`, and no document has it when the search begins.
+        let snap = eng.snap.load_full();
+        let mut stems = rustc_hash::FxHashSet::default();
+        eng.upsert_live(with(9_999, "policing")).unwrap();
+        snap.l0.collect_infix_stems("licing", parse_query("x", 1).query.field_mask(), &mut stems);
+        assert!(stems.is_empty(), "{stems:?}");
+        drop(eng);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn a_limit_of_zero_finds_nothing() {
         let (dir, eng) = engine("zero");
