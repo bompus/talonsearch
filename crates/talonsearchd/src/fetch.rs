@@ -2,7 +2,7 @@
 //! read or allocate more than was asked for, and no answer takes longer than `WHOLE_ANSWER`.
 
 use crate::cluster::Secret;
-use std::io::{self, BufRead, BufReader, ErrorKind, Read, Write};
+use std::io::{self, BufRead, BufReader, ErrorKind, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::time::{Duration, Instant};
 
@@ -11,9 +11,9 @@ const CONNECT: Duration = Duration::from_secs(5);
 const SILENCE: Duration = Duration::from_secs(10);
 /// Shorter than a leader keeps files (`KEEP_FOR`).
 const WHOLE_ANSWER: Duration = Duration::from_secs(90);
-/// A leader closes connections that are idle for longer than a minute.
-const MAX_IDLE: Duration = Duration::from_secs(20);
-const MAX_HEAD: u64 = 16 * 1024;
+/// Well before a leader closes an idle connection (`HEAD_TIMEOUT`).
+const MAX_IDLE: Duration = Duration::from_secs(5);
+const MAX_HEAD: usize = 16 * 1024;
 const MAX_ERROR: usize = 16 * 1024;
 
 pub(crate) struct Client {
@@ -125,13 +125,34 @@ impl Client {
     }
 }
 
-fn next_line(head: &mut impl BufRead, line: &mut String) -> io::Result<()> {
-    line.clear();
-    head.read_line(line)?;
-    if line.ends_with('\n') {
-        Ok(())
-    } else {
-        Err(ErrorKind::UnexpectedEof.into())
+/// What has come and is not used yet. Fails at the end, and once an answer has taken too long.
+fn next_part(conn: &mut impl BufRead, deadline: Instant) -> io::Result<&[u8]> {
+    if Instant::now() > deadline {
+        return Err(ErrorKind::TimedOut.into());
+    }
+    let part = conn.fill_buf()?;
+    if part.is_empty() {
+        return Err(ErrorKind::UnexpectedEof.into());
+    }
+    Ok(part)
+}
+
+/// Reads a line of the head, of which `left` bytes may still come.
+fn next_line(conn: &mut impl BufRead, left: &mut usize, deadline: Instant) -> io::Result<String> {
+    let mut line = Vec::new();
+    loop {
+        let part = next_part(conn, deadline)?;
+        let end = part.iter().position(|&b| b == b'\n');
+        let n = end.map_or(part.len(), |at| at + 1);
+        if n > *left {
+            return Err(invalid("a long head"));
+        }
+        line.extend_from_slice(&part[..n]);
+        conn.consume(n);
+        *left -= n;
+        if end.is_some() {
+            return String::from_utf8(line).map_err(|_| invalid("a bad header"));
+        }
     }
 }
 
@@ -141,19 +162,14 @@ fn read_answer(
     most: usize,
     deadline: Instant,
 ) -> io::Result<(u16, bool, Vec<u8>)> {
-    let mut head = conn.take(MAX_HEAD);
-    let mut line = String::new();
-    next_line(&mut head, &mut line)?;
-    let status = line
+    let mut left = MAX_HEAD;
+    let status = next_line(conn, &mut left, deadline)?
         .strip_prefix("HTTP/1.1 ")
         .and_then(|l| l.get(..3)?.parse::<u16>().ok())
         .ok_or_else(|| invalid("something else than HTTP/1.1"))?;
     let (mut len, mut keep) = (None, true);
     loop {
-        match next_line(&mut head, &mut line) {
-            Err(_) if head.limit() == 0 => return Err(invalid("a long head")),
-            read => read?,
-        }
+        let line = next_line(conn, &mut left, deadline)?;
         let text = line.trim_end();
         if text.is_empty() {
             break;
@@ -171,13 +187,7 @@ fn read_answer(
     }
     let mut body = Vec::with_capacity(len.min(1 << 20));
     while body.len() < len {
-        if Instant::now() > deadline {
-            return Err(ErrorKind::TimedOut.into());
-        }
-        let part = conn.fill_buf()?;
-        if part.is_empty() {
-            return Err(ErrorKind::UnexpectedEof.into());
-        }
+        let part = next_part(conn, deadline)?;
         let n = part.len().min(len - body.len());
         body.extend_from_slice(&part[..n]);
         conn.consume(n);
@@ -213,5 +223,27 @@ mod tests {
             assert_eq!(read(raw).unwrap_err(), want, "{:?}", &raw[..raw.len().min(60)]);
         }
         assert_eq!(shown("a\r\nb\u{1b}[31m"), "ab[31m");
+    }
+
+    /// Each byte comes soon enough, but all of them together would take a minute.
+    #[test]
+    fn an_answer_that_drips_ends_at_the_deadline() {
+        struct Drip(&'static [u8]);
+        impl io::Read for Drip {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                std::thread::sleep(Duration::from_millis(4));
+                buf[0] = self.0.first().copied().unwrap_or(b'x');
+                self.0 = self.0.get(1..).unwrap_or(&[]);
+                Ok(1)
+            }
+        }
+        for start in ["", "HTTP/1.1 200 OK\r\n", "HTTP/1.1 200 OK\r\nContent-Length: 9999\r\n\r\n"]
+        {
+            let mut conn = BufReader::new(Drip(start.as_bytes()));
+            let started = Instant::now();
+            let got = read_answer(&mut conn, 9999, started + Duration::from_millis(300));
+            assert_eq!(got.unwrap_err().kind(), ErrorKind::TimedOut, "{start}");
+            assert!(started.elapsed() < Duration::from_secs(2));
+        }
     }
 }
