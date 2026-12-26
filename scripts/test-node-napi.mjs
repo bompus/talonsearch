@@ -20,17 +20,13 @@ const libName =
       : "libtalonsearch_ffi.so";
 const libPath = path.join(root, "target", "release", libName);
 
-// In a process of its own, where a worker is the first to load the library, and ends.
-const workerEnd = spawnSync(
-  process.execPath,
-  [
-    path.join(root, "packages/talonsearch/test/worker-end.mjs"),
-    path.join(root, "packages/talonsearch/dist/native.js"),
-    libPath,
-  ],
-  { stdio: "inherit" },
-);
-assert.deepEqual([workerEnd.status, workerEnd.signal], [0, null]);
+// Each in a process of its own, where a worker is the first to load the library, and ends.
+for (const end of ["return", "exit", "terminate"]) {
+  const program = path.join(root, "packages/talonsearch/test/worker-end.mjs");
+  const client = path.join(root, "packages/talonsearch/dist/native.js");
+  const run = spawnSync(process.execPath, [program, client, libPath, end], { stdio: "inherit" });
+  assert.deepEqual([run.status, run.signal], [0, null], `the first worker's end: ${end}`);
+}
 
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "talon_node_napi_"));
 try {

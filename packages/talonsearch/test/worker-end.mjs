@@ -1,7 +1,7 @@
 // A worker loads the library first and ends, then the main thread and other workers go on writing and
 // searching. An allocator that ties its state to the thread that loaded it crashes here. It has to be
 // the whole program, so that nothing loads the library before that worker.
-// usage: worker-end.mjs <client module> <library>
+// usage: worker-end.mjs <client module> <library> <how that worker ends: return, exit or terminate>
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -34,10 +34,9 @@ async function writeAndSearch(client, libPath) {
   }
 }
 
-/** @param {"return" | "exit" | "terminate"} end */
-function runWorker(end) {
+/** @param {string} client @param {string} libPath @param {string} end */
+function runWorker(client, libPath, end) {
   return new Promise((resolve, reject) => {
-    const [client, libPath] = process.argv.slice(2);
     const worker = new Worker(new URL(import.meta.url), { workerData: { end, client, libPath } });
     let done = false;
     worker.on("error", reject);
@@ -45,6 +44,8 @@ function runWorker(end) {
       done = true;
       if (end === "terminate") {
         void worker.terminate();
+      } else if (end === "exit") {
+        worker.postMessage("exit");
       }
     });
     worker.on("exit", () =>
@@ -54,25 +55,22 @@ function runWorker(end) {
 }
 
 if (isMainThread) {
-  const [client, libPath] = process.argv.slice(2);
-  if (!client || !libPath) {
-    throw new Error("usage: worker-end.mjs <client module> <library>");
+  const [client, libPath, first] = process.argv.slice(2);
+  const ends = ["return", "exit", "terminate"];
+  if (!client || !libPath || !first || !ends.includes(first)) {
+    throw new Error("usage: worker-end.mjs <client module> <library> <return | exit | terminate>");
   }
-  for (const end of /** @type {const} */ (["return", "exit", "terminate"])) {
-    await runWorker(end);
-    await writeAndSearch(client, libPath);
-    await Promise.all([runWorker("return"), runWorker("exit"), runWorker("terminate")]);
-  }
+  await runWorker(client, libPath, first);
+  await writeAndSearch(client, libPath);
+  await Promise.all(ends.map((end) => runWorker(client, libPath, end)));
   await writeAndSearch(client, libPath);
   console.log("every worker ended, and the library still works");
 } else {
   const { end, client, libPath } = workerData;
   await writeAndSearch(client, libPath);
-  parentPort?.postMessage("done");
-  if (end === "exit") {
-    // A message may be lost when the worker exits at once.
-    setTimeout(() => process.exit(0), 20);
-  } else if (end === "terminate") {
-    setInterval(() => {}, 1000);
+  if (end !== "return") {
+    // Keeps the worker until the main thread ends it, or has the message and asks it to exit.
+    parentPort?.on("message", () => process.exit(0));
   }
+  parentPort?.postMessage("done");
 }
