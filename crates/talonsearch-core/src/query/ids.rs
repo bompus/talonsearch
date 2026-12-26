@@ -205,11 +205,7 @@ impl MatchingIds {
     /// The start of the packed form, in whole numbers of 8 bytes: how many bytes of JSON follow, then
     /// `head_json` with spaces after it. The IDs come next, 8 bytes each. All low byte first.
     pub fn packed_head(&self) -> Vec<u64> {
-        let mut head = self.head_json();
-        head.resize(head.len().next_multiple_of(8), b' ');
-        let (words, _) = head.as_chunks::<8>();
-        let words = words.iter().map(|w| u64::from_ne_bytes(*w));
-        std::iter::once((head.len() as u64).to_le()).chain(words).collect()
+        pack_json(self.head_json())
     }
 
     /// The whole answer as `packed_head` says. With texts, the JSON has the IDs and none follow.

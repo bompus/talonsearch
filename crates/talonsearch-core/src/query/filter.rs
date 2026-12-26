@@ -258,8 +258,8 @@ impl DocCollector {
         }
     }
 
-    /// Adds the docs of a term, whose list is in `postings`, from `lo` to `hi`, without reading term frequencies. Leaves out most of
-    /// those that are not in `filter_bm`.
+    /// Adds the docs of a term from `lo` to `hi`, without reading term frequencies. Its list is in
+    /// `postings`. Leaves out most of those that are not in `filter_bm`.
     pub(super) fn insert_term(
         &mut self,
         postings: &[u8],
