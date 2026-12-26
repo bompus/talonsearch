@@ -4,7 +4,7 @@ use memmap2::{Mmap, MmapMut};
 use parking_lot::Mutex;
 use rayon::prelude::*;
 use std::fs::File;
-use std::io::{self, BufReader, Cursor, Read};
+use std::io::{self, BufReader, Cursor, Read, Seek};
 use std::path::Path;
 
 /// What is read at once beyond the size that is wanted.
@@ -33,6 +33,29 @@ pub fn unpacked<'a>(mut input: impl Read + Send + 'a) -> io::Result<Box<dyn Read
         return Ok(Box::new(zstd::Decoder::new(whole)?));
     }
     Ok(Box::new(whole))
+}
+
+/// As `unpacked`, for a file. One whose name says that it is packed has to be, or a file that lost all
+/// of its content on the way would count as one without documents.
+pub fn open_unpacked(path: &Path) -> io::Result<Box<dyn Read + Send>> {
+    let mut file = File::open(path)?;
+    starts_packed(path, &mut file)?;
+    file.rewind()?;
+    unpacked(file)
+}
+
+/// Whether the file is packed, by its first bytes, which it reads.
+fn starts_packed(path: &Path, file: &mut File) -> io::Result<bool> {
+    let mut start = Vec::with_capacity(4);
+    file.take(4).read_to_end(&mut start)?;
+    let packed = is_packed(&start);
+    if !packed && path.extension().is_some_and(|e| e.eq_ignore_ascii_case("zst")) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("{} is not packed with zstd, or its start is missing", path.display()),
+        ));
+    }
+    Ok(packed)
 }
 
 /// What is found in lines that begin at a place in their wave. The lines are whole.
@@ -116,11 +139,11 @@ impl<T: Send> Waves<T> {
     /// Opens a file, before its first wave.
     pub(crate) fn open(path: &Path, target: usize, look: Look<T>) -> io::Result<Self> {
         let mut file = File::open(path)?;
-        let mut start = Vec::with_capacity(4);
-        file.by_ref().take(4).read_to_end(&mut start)?;
-        let lines = if start.is_empty() || is_packed(&start) {
+        let is_packed = starts_packed(path, &mut file)?;
+        let is_empty = file.metadata()?.len() == 0;
+        let lines = if is_packed || is_empty {
             let input = unpacked(BufReader::with_capacity(PIECE, File::open(path)?))?;
-            Lines::Packed { input, room: Room::default(), has_ended: start.is_empty() }
+            Lines::Packed { input, room: Room::default(), has_ended: is_empty }
         } else {
             #[expect(unsafe_code, reason = "read-only mmap of an input file that nobody writes")]
             Lines::Mapped(unsafe { Mmap::map(&file)? })
@@ -281,7 +304,7 @@ fn release(_: &Mmap, _: usize, _: usize) {}
 
 #[cfg(test)]
 mod tests {
-    use super::{unpacked, Waves};
+    use super::{open_unpacked, unpacked, Waves};
     use std::io::{Read, Write};
     use std::path::{Path, PathBuf};
 
@@ -335,6 +358,21 @@ mod tests {
                 std::fs::remove_file(path).unwrap();
             }
         }
+    }
+
+    #[test]
+    fn a_file_named_as_packed_has_to_be() {
+        let packed = zstd::encode_all(&b""[..], 1).unwrap();
+        let path = file("named", b"").with_extension("jsonl.ZST");
+        for (bytes, is_right) in
+            [(&packed[..0], false), (&packed[..1], false), (&packed[..3], false), (&packed, true)]
+        {
+            std::fs::write(&path, bytes).unwrap();
+            assert_eq!(waves(&path, 10).is_ok(), is_right, "{bytes:?}");
+            let read = open_unpacked(&path).and_then(|mut f| f.read_to_end(&mut Vec::new()));
+            assert_eq!(read.is_ok(), is_right, "{bytes:?}");
+        }
+        std::fs::remove_file(&path).unwrap();
     }
 
     #[test]

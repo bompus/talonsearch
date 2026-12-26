@@ -385,9 +385,10 @@ fn read_file(
     let ext = Path::new(name.strip_suffix(".zst").unwrap_or(&name)).extension();
     let ext = ext.and_then(|e| e.to_str()).unwrap_or("");
     let open = || {
-        let input: Box<dyn Read + Send> =
-            if file == "-" { Box::new(io::stdin()) } else { Box::new(fs::File::open(file)?) };
-        talonsearch_core::unpacked(input)
+        if file == "-" {
+            return talonsearch_core::unpacked(io::stdin());
+        }
+        talonsearch_core::open_unpacked(Path::new(file))
     };
     let open = || open().map_err(|e| fail(format!("cannot read {file}: {e}")));
     let mut batch: Vec<DocInput> = Vec::new();

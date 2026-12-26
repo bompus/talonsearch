@@ -487,6 +487,10 @@ describe("talonsearch command", () => {
     expect(run(dir, ["search", "products", "kettle"]).json.hits[0].id).toBe("k-1");
     fs.writeFileSync(path.join(dir, "cut.jsonl.zst"), packed.subarray(0, -3));
     expect(run(dir, ["import", "products", "cut.jsonl.zst"]).code).toBe(1);
+    fs.writeFileSync(path.join(dir, "lost.jsonl.zst"), "");
+    const replace = ["import", "products", "lost.jsonl.zst", "--replace", "--allow-empty"];
+    expect(run(dir, replace).err).toContain("not packed with zstd");
+    expect(run(dir, ["search", "products", "kettle"]).json.total_hits).toBe(1);
     fs.writeFileSync(path.join(dir, "bad.jsonl"), '{"sku":"a"}\n{"sku":"b","nam":"x"}\n');
     const bad = run(dir, ["import", "products", "bad.jsonl"]);
     expect(bad.code).toBe(1);
