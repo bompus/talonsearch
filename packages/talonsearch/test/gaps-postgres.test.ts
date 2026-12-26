@@ -65,4 +65,29 @@ describe.skipIf(!PG_BIN)("PostgreSQL, rare cases", () => {
       await p.stop();
     }
   }, 30_000);
+
+  test("a table that was dropped and made again is read again", async () => {
+    db.exec("CREATE TABLE again (id int PRIMARY KEY, title text)");
+    db.exec("CREATE TABLE other (id int PRIMARY KEY, title text)");
+    db.exec("INSERT INTO again VALUES (1, 'Gone')");
+    const dir = served("made_again", "again", "other");
+    let p = start("talonsearch", ["serve"], dir, db.url);
+    try {
+      await p.says("following changes");
+      db.exec("DROP TABLE again");
+      db.exec("CREATE TABLE again (id int PRIMARY KEY, title text)");
+      db.exec("INSERT INTO again VALUES (2, 'New')");
+      // Another table moves the slot past it.
+      db.exec("INSERT INTO other VALUES (1, 'Other')");
+      await until(p.log, async () => titles(dir, "other").length === 1);
+      await p.stop();
+      p = start("talonsearch", ["serve"], dir, db.url);
+      await p.says("following changes");
+      db.exec("INSERT INTO again VALUES (3, 'Later')");
+      await until(p.log, async () => titles(dir, "again").includes("Later"));
+      expect(titles(dir, "again")).toEqual(["Later", "New"]);
+    } finally {
+      await p.stop();
+    }
+  }, 30_000);
 });

@@ -551,7 +551,11 @@ fn follow(
             cfg.expect_server = Some(server.clone());
             let cfg = &*cfg;
             let db = Database::Pg(cfg.clone());
-            prepare_publication(&db, &cfg.publication, &tables)?;
+            // A table that has left the publication, as by being made again, had changes that were
+            // not sent. It is read again, also when this ends before that.
+            prepare_publication(&db, &cfg.publication, &tables, &|table| {
+                forget_position(data_dir, &live[table].name)
+            })?;
             let saved = fs::read_to_string(&ckpt).ok().and_then(|t| parse_lsn(&t).ok());
             // Why the saved position cannot be used, if there is one.
             let mut lost = None;
@@ -701,11 +705,13 @@ fn create_slot(db: &Database, slot: &str) -> io::Result<()> {
     })
 }
 
-/// Makes sure the publication exists and covers every table.
+/// Makes sure the publication exists and covers every table. Calls `before_adding` with the position of
+/// each that it does not.
 fn prepare_publication(
     db: &Database,
     publication: &str,
     tables: &[(String, String)],
+    before_adding: &dyn Fn(usize) -> io::Result<()>,
 ) -> io::Result<()> {
     let name = quote_literal(publication);
     // The statement that is still needed, if any.
@@ -715,16 +721,17 @@ fn prepare_publication(
         let covered: Vec<Row> = db.rows(&format!(
             "SELECT schemaname, tablename FROM pg_publication_tables WHERE pubname = {name}"
         ))?;
-        let missing: Vec<String> = tables
-            .iter()
-            .filter(|(s, t)| {
-                !covered.iter().any(|r| {
-                    r.first().and_then(|v| v.as_deref()) == Some(s)
-                        && r.get(1).and_then(|v| v.as_deref()) == Some(t)
-                })
-            })
-            .map(|(s, t)| format!("{}.{}", db.quote(s), db.quote(t)))
-            .collect();
+        let mut missing: Vec<String> = Vec::new();
+        for (i, (s, t)) in tables.iter().enumerate() {
+            let is_covered = covered.iter().any(|r| {
+                r.first().and_then(|v| v.as_deref()) == Some(s)
+                    && r.get(1).and_then(|v| v.as_deref()) == Some(t)
+            });
+            if !is_covered {
+                before_adding(i)?;
+                missing.push(format!("{}.{}", db.quote(s), db.quote(t)));
+            }
+        }
         let verb = if exists { "ALTER" } else { "CREATE" };
         let clause = if exists { "ADD" } else { "FOR" };
         Ok((!missing.is_empty()).then(|| {
