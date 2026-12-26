@@ -161,6 +161,15 @@ export async function buildLibrary(
     const compilers = [run(crate, "rustup", ...cargo, ...rust)];
 
     const bindings = path.join(bun, "src/jsc/bindings");
+    // Bun compiles this code three times: for SSE2, SSSE3 and AVX2. Without the one for SSSE3, each
+    // program is 320 KB smaller, and processors that have no AVX2 use the one for SSE2, which packs to
+    // the same format. The list is in the source, where it overrides a flag of the compiler.
+    for (const name of ["zstd_ladder", "zstd_stages"]) {
+      const file = path.join(bindings, `highway_${name}.cpp`);
+      const code = fs.readFileSync(file, "utf8");
+      const list = match(code, /(#define HWY_DISABLED_TARGETS \()/, `the processors of ${name}`);
+      fs.writeFileSync(file, code.replace(list, `${list}HWY_SSSE3 | `));
+    }
     const objects = [
       ...["zstd", "zstd_ladder", "zstd_stages"].map((n) => `${bindings}/highway_${n}.cpp`),
       `${highway}/hwy/targets.cc`,
