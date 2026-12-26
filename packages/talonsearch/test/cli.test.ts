@@ -501,6 +501,28 @@ describe("talonsearch command", () => {
     expect(run(dir, ["search", "nope", "x"]).err).toContain("no index `nope`");
   });
 
+  test("a JSON array that is broken near its end changes nothing", () => {
+    const dir = project("json-array", { data_dir: "data", indexes: { notes: {} } });
+    const array = JSON.stringify(
+      Array.from({ length: 60_000 }, (_, i) => ({ id: i + 1, title: `Note ${i + 1}` })),
+    );
+    const total = (): number => run(dir, ["search", "notes", "note"]).json.total_hits;
+    fs.writeFileSync(path.join(dir, "a.json"), array);
+    expect(run(dir, ["import", "notes", "a.json"]).json.written).toBe(60_000);
+    const other = array.replaceAll("Note", "Other");
+    for (const [broken, why] of [
+      [other.slice(0, -2), "invalid JSON array"],
+      [`${other.slice(0, -1)},{"title":"x"}]`, "document 60001"],
+    ] as const) {
+      fs.writeFileSync(path.join(dir, "b.json"), broken);
+      for (const replace of [[], ["--replace"]]) {
+        const r = run(dir, ["import", "notes", "b.json", ...replace]);
+        expect([r.code, r.err]).toEqual([1, expect.stringContaining(why)]);
+        expect(total()).toBe(60_000);
+      }
+    }
+  }, 60_000);
+
   test("refuses to run on settings the index was not built with", () => {
     const dir = project("changed", { indexes: { a: {} } });
     fs.writeFileSync(path.join(dir, "a.jsonl"), '{"id":1,"title":"x"}\n');

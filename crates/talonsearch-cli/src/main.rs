@@ -424,7 +424,10 @@ fn read_file(
         "json" => {
             let mut raw = Vec::new();
             open()?.read_to_end(&mut raw)?;
-            push(mapper.parse_docs(&raw).map_err(|e| fail(format!("{file}: {e}")))?, false)?;
+            let docs = mapper.parse_docs(&raw).map_err(|e| fail(format!("{file}: {e}")))?;
+            // `push` writes, which needs room of its own.
+            drop(raw);
+            push(docs, false)?;
         }
         "jsonl" | "ndjson" | "" => {
             for (i, line) in BufReader::new(open()?).lines().enumerate() {
