@@ -15,6 +15,7 @@ import {
   mkdirSync,
   readFileSync,
   readlinkSync,
+  rmSync,
   writeFileSync,
 } from "node:fs";
 import os from "node:os";
@@ -224,12 +225,12 @@ if (build.status !== 0) {
 if (wantQuick) {
   const quickDir = path.join(root, "target", "quick");
   mkdirSync(releaseDir, { recursive: true });
-  copyFileSync(path.join(quickDir, libName), libPath);
-  copyFileSync(path.join(quickDir, sqliteLibName), sqliteLibPath);
-  copyFileSync(path.join(quickDir, daemonName), daemonPath);
-  copyFileSync(path.join(quickDir, cdcName), cdcPath);
-  copyFileSync(path.join(quickDir, mysqlCdcName), mysqlCdcPath);
-  copyFileSync(path.join(quickDir, cliName), cliPath);
+  for (const to of [libPath, sqliteLibPath, daemonPath, cdcPath, mysqlCdcPath, cliPath]) {
+    // Cargo's own copy of the release build can be the same file under a second name, and Cargo
+    // would take what is written into it for that build.
+    rmSync(to, { force: true });
+    copyFileSync(path.join(quickDir, path.basename(to)), to);
+  }
 }
 
 if (wantStamp !== null) {

@@ -1,0 +1,51 @@
+import { afterAll, expect, test } from "bun:test";
+import { spawnSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { nativeLibFilename } from "../src/native-core.ts";
+
+const ROOT = path.resolve(import.meta.dir, "../../..");
+const dir = fs.mkdtempSync(path.join(os.tmpdir(), "talon_ensure_"));
+afterAll(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+// Like Cargo, it builds a profile once, and links the result to the place where people look for it.
+const CARGO = `#!${process.execPath}
+import fs from "node:fs";
+const profile = process.argv.includes("quick") ? "quick" : "release";
+const names = [${JSON.stringify(nativeLibFilename())}, "talonsearch", "talonsearchd",
+  "talonsearch-pg-cdc", "talonsearch-mysql-cdc",
+  ${JSON.stringify(nativeLibFilename().replace("_ffi", "_sqlite"))}];
+fs.mkdirSync("target/" + profile + "/deps", { recursive: true });
+for (const name of names) {
+  const built = "target/" + profile + "/deps/" + name;
+  if (!fs.existsSync(built)) fs.writeFileSync(built, profile);
+  fs.rmSync("target/" + profile + "/" + name, { force: true });
+  fs.linkSync(built, "target/" + profile + "/" + name);
+}
+`;
+
+test.skipIf(process.platform === "win32")("a release build after a quick one is a release", () => {
+  for (const file of ["scripts/ensure-native.mjs", "native/bun-zstd/build.ts"]) {
+    fs.cpSync(path.join(ROOT, file), path.join(dir, file));
+  }
+  fs.mkdirSync(path.join(dir, "crates"));
+  fs.writeFileSync(path.join(dir, "crates/lib.rs"), "");
+  fs.writeFileSync(path.join(dir, ".gitignore"), "target\ncargo.mjs\n");
+  const cargo = path.join(dir, "cargo.mjs");
+  fs.writeFileSync(cargo, CARGO, { mode: 0o755 });
+  const run = (cmd: string, args: string[]) => {
+    const env = { ...process.env, CARGO_BIN: cargo, TALONSEARCH_BUN_ZSTD: "" };
+    const r = spawnSync(cmd, args, { cwd: dir, env, encoding: "utf8" });
+    expect(r.status, `${cmd} ${args.join(" ")}\n${r.stdout}${r.stderr}`).toBe(0);
+  };
+  run("git", ["init", "-q"]);
+  run("git", ["add", "."]);
+  const author = ["-c", "user.name=t", "-c", "user.email=t@example.com"];
+  run("git", [...author, "commit", "-qm", "first"]);
+  for (const profile of ["release", "quick", "release"]) {
+    run(process.execPath, ["scripts/ensure-native.mjs", `--${profile}`]);
+    const built = fs.readFileSync(path.join(dir, "target/release", nativeLibFilename()), "utf8");
+    expect(built).toBe(profile);
+  }
+});
