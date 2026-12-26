@@ -3,8 +3,9 @@ use super::CustomerRange;
 use super::PARALLEL_SEG_THRESHOLD;
 use crate::analyzer::{byte_edits_bounded, Analyzer};
 use crate::codec::idf;
-use crate::dict::{pack_gram_key, InfixDict, TermStringCache};
+use crate::dict::TermStringCache;
 use crate::doc::FieldMask;
+use crate::infix::Spelling;
 use crate::memtable::L0Memtable;
 use crate::segment::MmapSegment;
 use rayon::prelude::*;
@@ -346,17 +347,24 @@ pub(super) fn expand_everywhere(
 
 fn resolve_prefix_tids(seg: &MmapSegment, prefix: &str, field_mask: FieldMask) -> Vec<u32> {
     let infix = seg.infix();
-    let mut sids = Vec::with_capacity(64);
-    infix.surfaces.collect_prefix_ids(prefix.as_bytes(), &mut sids);
-    let tc_only = field_mask.is_title_or_code();
-    let mut tids: Vec<u32> = sids
-        .into_iter()
-        .filter(|&sid| !tc_only || infix.surface_in_title_code(sid))
-        .map(|sid| infix.surface_term_id(sid))
-        .collect();
+    let mut tids = Vec::with_capacity(64);
+    if prefix.is_empty() {
+        return tids;
+    }
+    for block in infix.blocks_with_prefix(prefix.as_bytes()) {
+        infix.for_each_in_block(block, prefix.len()..usize::MAX, |word, spelling| {
+            if word.starts_with(prefix.as_bytes()) && is_in(field_mask, spelling) {
+                tids.push(spelling.term());
+            }
+        });
+    }
     tids.sort_unstable();
     tids.dedup();
     tids
+}
+
+fn is_in(field_mask: FieldMask, spelling: Spelling) -> bool {
+    !field_mask.is_title_or_code() || spelling.in_title_code()
 }
 
 /// Returns true iff `prefix` can be the start of some string within OSA distance `max_dist` of `target`.
@@ -416,107 +424,17 @@ fn resolve_infix_tids(seg: &MmapSegment, needle: &str, field_mask: FieldMask) ->
         return tids;
     }
 
-    let infix = seg.infix();
-    let title_code = field_mask.is_title_or_code();
-    if needle.is_ascii() && infix.surfaces.block_count() >= 64 {
-        let nb = needle.as_bytes();
-        let width = nb.len().min(3);
-        let grams = infix.block_grams(width, title_code);
-        let mut raw_lists: Vec<&[u8]> = Vec::with_capacity(nb.len() - width + 1);
-        for start in 0..=nb.len() - width {
-            let gk = pack_gram_key(&nb[start..start + width]);
-            if let Some(blks) = grams.lookup_block_bytes(gk) {
-                raw_lists.push(blks);
-            } else {
-                return tids;
+    let (infix, needle) = (seg.infix(), needle.as_bytes());
+    for block in infix.blocks_with(needle, field_mask.is_title_or_code()) {
+        infix.for_each_in_block(block as usize, needle.len()..usize::MAX, |word, spelling| {
+            if is_in(field_mask, spelling) && contains(word, needle) {
+                tids.push(spelling.term());
             }
-        }
-        raw_lists.sort_unstable_by_key(|l| l.len());
-        let mut cand_blocks = Vec::new();
-        InfixDict::decode_gram_slice(raw_lists[0], &mut cand_blocks);
-        if cand_blocks.len() > 8 && raw_lists.len() > 1 {
-            let mut scratch = Vec::new();
-            for raw in &raw_lists[1..] {
-                InfixDict::decode_gram_slice(raw, &mut scratch);
-                cand_blocks.retain(|blk| scratch.binary_search(blk).is_ok());
-                if cand_blocks.len() <= 4 {
-                    break;
-                }
-            }
-        }
-        let nb_len = needle.len();
-        for blk in cand_blocks {
-            let b = blk as usize;
-            infix.surfaces.for_each_bytes_in_blocks(b, b + 1, nb_len, usize::MAX, |sid, s| {
-                if (!title_code || infix.surface_in_title_code(sid))
-                    && contains(s, needle.as_bytes())
-                {
-                    tids.push(infix.surface_term_id(sid));
-                }
-            });
-        }
-    } else {
-        let nb_len = needle.len();
-        infix.surfaces.for_each_bytes_in_blocks(
-            0,
-            infix.surfaces.block_count(),
-            nb_len,
-            usize::MAX,
-            |sid, s| {
-                if (!title_code || infix.surface_in_title_code(sid))
-                    && contains(s, needle.as_bytes())
-                {
-                    tids.push(infix.surface_term_id(sid));
-                }
-            },
-        );
+        });
     }
     tids.sort_unstable();
     tids.dedup();
     tids
-}
-
-fn probe_dist1_byte0(
-    infix: &InfixDict,
-    wanted: impl Fn(u32) -> bool,
-    bytes: &[u8],
-    sub_buf: &mut [u8],
-    ins_buf: &mut [u8],
-    tids: &mut Vec<u32>,
-) {
-    let blen = bytes.len();
-    if blen >= 2 {
-        if let Some(sid) = infix.surfaces.lookup(&bytes[1..]).filter(|&s| wanted(s)) {
-            tids.push(infix.surface_term_id(sid));
-        }
-        if bytes[0] != bytes[1] {
-            sub_buf[0] = bytes[1];
-            sub_buf[1] = bytes[0];
-            sub_buf[2..blen].copy_from_slice(&bytes[2..]);
-            if let Some(sid) = infix.surfaces.lookup(&sub_buf[..blen]).filter(|&s| wanted(s)) {
-                tids.push(infix.surface_term_id(sid));
-            }
-        }
-    }
-    sub_buf[1..blen].copy_from_slice(&bytes[1..]);
-    ins_buf[1..=blen].copy_from_slice(bytes);
-    let fb = &infix.surfaces.first_byte_blocks;
-    for c in (b'a'..=b'z').chain(b'0'..=b'9') {
-        let (s, e) = fb[c as usize];
-        if s >= e {
-            continue;
-        }
-        if c != bytes[0] {
-            sub_buf[0] = c;
-            if let Some(sid) = infix.surfaces.lookup(&sub_buf[..blen]).filter(|&s| wanted(s)) {
-                tids.push(infix.surface_term_id(sid));
-            }
-        }
-        ins_buf[0] = c;
-        if let Some(sid) = infix.surfaces.lookup(&ins_buf[..=blen]).filter(|&s| wanted(s)) {
-            tids.push(infix.surface_term_id(sid));
-        }
-    }
 }
 
 fn resolve_fuzzy_tids(
@@ -536,75 +454,35 @@ fn resolve_fuzzy_tids(
     });
 
     let infix = seg.infix();
-    let wanted = |sid: u32| !field_mask.is_title_or_code() || infix.surface_in_title_code(sid);
-    if infix.surfaces.is_empty() {
-        return tids;
-    }
-
-    let min_l = lower.len().saturating_sub(max_dist as usize);
-    let max_l = lower.len() + max_dist as usize;
-    let bytes = lower.as_bytes();
-
-    if max_dist == 1 && !bytes.is_empty() && lower.is_ascii() && infix.surfaces.len() >= 1024 {
-        // Exact first-byte bucket with L2-resident 8-byte common-prefix OSA pruning (zero
-        // `self.data` dereferences on skipped blocks) + stack-allocated byte-0 probes skipping
-        // absent first bytes in O(1).
-        let (b_lo, b_hi) = infix.surfaces.block_range_for_first_byte(bytes[0]);
-        for blk in b_lo..b_hi {
-            if !infix.surfaces.block_len_overlaps(blk, min_l, max_l) {
-                continue;
+    let (bytes, most) = (lower.as_bytes(), usize::from(max_dist));
+    let lengths = lower.len().saturating_sub(most)..lower.len() + most + 1;
+    let mut find_in = |block: usize| {
+        infix.for_each_in_block(block, lengths.clone(), |word, spelling| {
+            if byte_edits_bounded(bytes, word, max_dist).is_some() && is_in(field_mask, spelling) {
+                tids.push(spelling.term());
             }
-            let (cp_buf, cp_len) = infix.surfaces.block_common_prefix_fast(blk);
-            if cp_len >= 2 && !prefix_within_osa(&cp_buf[..cp_len], bytes, 1) {
-                continue;
+        });
+    };
+    let can_have = |block: usize| {
+        let (start, len) = infix.common_start(block);
+        infix.has_length(block, lengths.start, lengths.end - 1)
+            && prefix_within_osa(&start[..len], bytes, most)
+    };
+    if max_dist == 1 && lower.is_ascii() && bytes.len() > 2 {
+        // One mistake is either after the first letter, or it leaves all the other letters in place,
+        // or it swaps the first two.
+        let same_letter = infix.blocks_with_prefix(&bytes[..1]);
+        same_letter.clone().filter(|&block| can_have(block)).for_each(&mut find_in);
+        for block in infix.blocks_with(&bytes[1..], field_mask.is_title_or_code()) {
+            if !same_letter.contains(&(block as usize)) {
+                find_in(block as usize);
             }
-            infix.surfaces.for_each_bytes_in_blocks(blk, blk + 1, min_l, max_l, |sid, surf| {
-                if byte_edits_bounded(bytes, surf, 1).is_some() && wanted(sid) {
-                    tids.push(infix.surface_term_id(sid));
-                }
-            });
         }
-
-        if bytes.len() <= 63 {
-            let mut sub_buf = [0u8; 64];
-            let mut ins_buf = [0u8; 64];
-            probe_dist1_byte0(infix, wanted, bytes, &mut sub_buf, &mut ins_buf, &mut tids);
-        } else {
-            let mut sub_buf = vec![0u8; bytes.len()];
-            let mut ins_buf = vec![0u8; bytes.len() + 1];
-            probe_dist1_byte0(infix, wanted, bytes, &mut sub_buf, &mut ins_buf, &mut tids);
-        }
-    } else if lower.is_ascii() && infix.surfaces.block_count() >= 64 {
-        // Exact block-level common-prefix OSA pruning for d=2 and short d=1: skips >99% of blocks
-        // without decompressing them and without extra RAM.
-        let md = max_dist as usize;
-        let nb = infix.surfaces.block_count();
-        for blk in 0..nb {
-            if !infix.surfaces.block_len_overlaps(blk, min_l, max_l) {
-                continue;
-            }
-            let (cp_buf, cp_len) = infix.surfaces.block_common_prefix_fast(blk);
-            if cp_len > 0 && !prefix_within_osa(&cp_buf[..cp_len], bytes, md) {
-                continue;
-            }
-            infix.surfaces.for_each_bytes_in_blocks(blk, blk + 1, min_l, max_l, |sid, surf| {
-                if byte_edits_bounded(bytes, surf, max_dist).is_some() && wanted(sid) {
-                    tids.push(infix.surface_term_id(sid));
-                }
-            });
-        }
+        let mut swapped = bytes.to_vec();
+        swapped.swap(0, 1);
+        tids.extend(infix.lookup(&swapped).filter(|&s| is_in(field_mask, s)).map(Spelling::term));
     } else {
-        infix.surfaces.for_each_bytes_in_blocks(
-            0,
-            infix.surfaces.block_count(),
-            min_l,
-            max_l,
-            |sid, surf| {
-                if byte_edits_bounded(bytes, surf, max_dist).is_some() && wanted(sid) {
-                    tids.push(infix.surface_term_id(sid));
-                }
-            },
-        );
+        (0..infix.block_count()).filter(|&block| can_have(block)).for_each(find_in);
     }
     tids.sort_unstable();
     tids.dedup();

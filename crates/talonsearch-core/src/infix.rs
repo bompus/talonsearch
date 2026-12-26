@@ -1,0 +1,649 @@
+//! The spellings of a segment (`infix.zst`), for searches of the start or a part of a word and for
+//! words with typing mistakes.
+//!
+//! The file is mapped into memory and holds the spellings in order, in blocks of 32 and parts of
+//! `PART_BLOCKS` blocks. Each part is packed on its own, and a search unpacks only the parts with
+//! blocks that can match: `BlockKeys` says how the words of each block begin and how long they are,
+//! and `Grams` which blocks have three given letters.
+
+use crate::codec::{read_varint, write_varint};
+use crate::dict::{pack_checked, pack_prefix_u64, CheckedPacker, FrontCodedStrings, FC_BLOCK};
+use memmap2::Mmap;
+use rayon::prelude::*;
+use rustc_hash::FxHashMap;
+use std::fs::File;
+use std::io;
+use std::ops::Range;
+use std::sync::{LazyLock, OnceLock};
+use zstd::bulk::Decompressor;
+
+const MAGIC: u32 = 0x544C_4936;
+const PART_BLOCKS: usize = 8;
+/// How many numbers the header has: the magic, how many spellings there are, and how long each of
+/// the sections is that follow it.
+const HEADER: usize = 9;
+
+/// A spelling's term, shifted left by one, with the lowest bit set for one in a title or code.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Spelling(u32);
+
+impl Spelling {
+    pub const fn new(term: u32, in_title_code: bool) -> Self {
+        Self(term << 1 | in_title_code as u32)
+    }
+
+    pub const fn term(self) -> u32 {
+        self.0 >> 1
+    }
+
+    pub const fn in_title_code(self) -> bool {
+        self.0 & 1 != 0
+    }
+}
+
+#[derive(Debug)]
+struct Part {
+    words: FrontCodedStrings,
+    of_words: Vec<Spelling>,
+}
+
+/// What is known of each block without unpacking it.
+#[derive(Debug, Default)]
+struct BlockKeys {
+    /// The first 8 bytes of the first word.
+    first: Vec<u64>,
+    shortest: Vec<u8>,
+    longest: Vec<u8>,
+}
+
+/// Which blocks have a word with three given bytes in a row. A word ends with a 0, so that its last
+/// two bytes are found too.
+#[derive(Debug, Default)]
+struct Grams {
+    keys: Vec<u32>,
+    /// Where the list of each key ends in the file. A list has the distances of its blocks.
+    ends: Vec<u32>,
+}
+
+fn gram(bytes: &[u8]) -> u32 {
+    u32::from_be_bytes([0, bytes[0], bytes[1], bytes[2]])
+}
+
+fn damaged(what: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, format!("infix.zst is damaged: {what}"))
+}
+
+/// The spellings of an open segment.
+#[derive(Debug)]
+pub struct InfixDict {
+    mmap: Mmap,
+    count: usize,
+    /// Where the sections are: the ends of the parts, the keys of the blocks, the parts, and twice
+    /// the keys of grams and their lists.
+    sections: [Range<usize>; 7],
+    keys: OnceLock<BlockKeys>,
+    parts: Vec<OnceLock<Box<Part>>>,
+    grams: [OnceLock<Grams>; 2],
+}
+
+/// Stands in for a section that cannot be read. It is not kept, so the next search tries again.
+static NO_KEYS: LazyLock<BlockKeys> = LazyLock::new(BlockKeys::default);
+static NO_GRAMS: LazyLock<Grams> = LazyLock::new(Grams::default);
+
+fn kept<'a, T>(
+    kept: &'a OnceLock<T>,
+    read: impl FnOnce() -> io::Result<T>,
+    instead: Option<&'a T>,
+) -> Option<&'a T> {
+    if kept.get().is_none() {
+        match read() {
+            Ok(value) => {
+                let _ = kept.set(value);
+            }
+            Err(e) => {
+                eprintln!("talonsearch: cannot read the spellings of a segment: {e}");
+                return instead;
+            }
+        }
+    }
+    kept.get()
+}
+
+impl InfixDict {
+    pub fn open_file(file: &File) -> io::Result<Self> {
+        #[expect(unsafe_code, reason = "read-only mmap of an immutable segment file")]
+        let mmap = unsafe { Mmap::map(file)? };
+        let number = |at: usize| {
+            let bytes = mmap.get(at * 4..at * 4 + 4).ok_or_else(|| damaged("it is too short"))?;
+            io::Result::Ok(u32::from_le_bytes(bytes.try_into().unwrap()))
+        };
+        if number(0)? != MAGIC {
+            let why = "infix.zst is of another version; build the index again";
+            return Err(io::Error::new(io::ErrorKind::InvalidData, why));
+        }
+        let count = number(1)? as usize;
+        let mut sections: [Range<usize>; 7] = Default::default();
+        let mut start = HEADER * 4;
+        for (at, section) in sections.iter_mut().enumerate() {
+            let end = start + number(at + 2)? as usize;
+            *section = start..end;
+            start = end;
+        }
+        let parts = count.div_ceil(PART_BLOCKS * FC_BLOCK);
+        if start != mmap.len() || sections[0].len() != parts * 4 {
+            return Err(damaged("its length is wrong"));
+        }
+        let parts = std::iter::repeat_with(OnceLock::new).take(parts).collect();
+        Ok(Self { mmap, count, sections, keys: OnceLock::new(), parts, grams: Default::default() })
+    }
+
+    fn section(&self, at: usize) -> &[u8] {
+        &self.mmap[self.sections[at].clone()]
+    }
+
+    pub const fn block_count(&self) -> usize {
+        self.count.div_ceil(FC_BLOCK)
+    }
+
+    pub const fn len(&self) -> usize {
+        self.count
+    }
+
+    pub const fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+
+    fn keys(&self) -> &BlockKeys {
+        let read = || {
+            let raw = zstd::decode_all(self.section(1))?;
+            let blocks = self.block_count();
+            if raw.len() != blocks * 10 {
+                return Err(damaged("the list of its blocks has a wrong length"));
+            }
+            let (first, lengths) = raw.split_at(blocks * 8);
+            let (shortest, longest) = lengths.split_at(blocks);
+            let first = first.as_chunks().0.iter().map(|b| u64::from_be_bytes(*b));
+            Ok(BlockKeys {
+                first: first.collect(),
+                shortest: shortest.to_vec(),
+                longest: longest.to_vec(),
+            })
+        };
+        kept(&self.keys, read, Some(&NO_KEYS)).unwrap_or(&NO_KEYS)
+    }
+
+    fn read_part(&self, unpacker: &mut Decompressor<'_>, at: usize) -> io::Result<Part> {
+        let ends = self.section(0);
+        let end = |at: usize| u32::from_le_bytes(ends[at * 4..at * 4 + 4].try_into().unwrap());
+        let start = if at == 0 { 0 } else { end(at - 1) as usize };
+        let packed = self.section(2).get(start..end(at) as usize);
+        let packed = packed.ok_or_else(|| damaged("a part is missing"))?;
+        let size = zstd::zstd_safe::get_frame_content_size(packed).ok().flatten();
+        let size =
+            size.filter(|&size| size < 1 << 26).ok_or_else(|| damaged("a part has no size"))?;
+        let raw = unpacker.decompress(packed, size as usize)?;
+        let count = (self.count - at * PART_BLOCKS * FC_BLOCK).min(PART_BLOCKS * FC_BLOCK);
+        let mut cur = 0;
+        let mut block_ends = vec![0];
+        for _ in 0..count.div_ceil(FC_BLOCK) {
+            block_ends.push(block_ends[block_ends.len() - 1] + read_varint(&raw, &mut cur));
+        }
+        let words_end = cur + block_ends[block_ends.len() - 1] as usize;
+        let words = raw[cur..words_end].to_vec();
+        cur = words_end;
+        let mut before = 0i32;
+        let mut spelling = || {
+            let n = read_varint(&raw, &mut cur);
+            before = before.wrapping_add((n >> 1) as i32 ^ -((n & 1) as i32));
+            Spelling(before as u32)
+        };
+        let of_words = (0..count).map(|_| spelling()).collect();
+        Ok(Part { words: FrontCodedStrings::from_raw(count as u32, block_ends, words), of_words })
+    }
+
+    fn part(&self, at: usize) -> Option<&Part> {
+        let read = || self.read_part(&mut Decompressor::new()?, at).map(Box::new);
+        kept(&self.parts[at], read, None).map(|part| &**part)
+    }
+
+    /// Calls `each` for the words of a block that have a length in `lengths`, in order.
+    #[inline]
+    pub fn for_each_in_block(
+        &self,
+        block: usize,
+        lengths: Range<usize>,
+        mut each: impl FnMut(&[u8], Spelling),
+    ) {
+        if let Some(part) = self.part(block / PART_BLOCKS) {
+            let (block, longest) = (block % PART_BLOCKS, lengths.end.saturating_sub(1));
+            let each = |at: u32, word: &[u8]| each(word, part.of_words[at as usize]);
+            part.words.for_each_bytes_in_blocks(block, block + 1, lengths.start, longest, each);
+        }
+    }
+
+    /// All spellings in order, without keeping them unpacked.
+    pub(crate) fn for_each(&self, mut each: impl FnMut(&[u8], Spelling)) -> io::Result<()> {
+        let mut unpacker = Decompressor::new()?;
+        for at in 0..self.parts.len() {
+            let part = self.read_part(&mut unpacker, at)?;
+            part.words.for_each_bytes_in_blocks(0, PART_BLOCKS, 0, usize::MAX, |at, word| {
+                each(word, part.of_words[at as usize]);
+            });
+        }
+        Ok(())
+    }
+
+    /// Whether a block has a word with a length from `shortest` to `longest`.
+    #[inline]
+    pub fn has_length(&self, block: usize, shortest: usize, longest: usize) -> bool {
+        let keys = self.keys();
+        keys.shortest.get(block).is_some_and(|&least| {
+            usize::from(least) <= longest && shortest.min(255) <= usize::from(keys.longest[block])
+        })
+    }
+
+    /// Up to 8 bytes that all words of a block begin with, and how many they are.
+    #[inline]
+    pub fn common_start(&self, block: usize) -> ([u8; 8], usize) {
+        let first = &self.keys().first;
+        let (Some(a), Some(b)) = (first.get(block), first.get(block + 1)) else {
+            return ([0; 8], 0);
+        };
+        let bytes = a.to_be_bytes();
+        let same = ((a ^ b).leading_zeros() / 8) as usize;
+        (bytes, bytes[..same].iter().position(|&b| b == 0).unwrap_or(same))
+    }
+
+    /// The blocks that can have words from `from` up to and including `to`, by their first 8 bytes.
+    fn blocks_between(&self, from: u64, to: u64) -> Range<usize> {
+        let first = &self.keys().first;
+        let start = first.partition_point(|&key| key < from).saturating_sub(1);
+        start..first.partition_point(|&key| key <= to)
+    }
+
+    /// The blocks that can have words starting with `prefix`.
+    pub fn blocks_with_prefix(&self, prefix: &[u8]) -> Range<usize> {
+        let from = pack_prefix_u64(prefix);
+        let rest = u64::MAX.checked_shr(8 * prefix.len() as u32).unwrap_or(0);
+        self.blocks_between(from, from | rest)
+    }
+
+    pub fn lookup(&self, word: &[u8]) -> Option<Spelling> {
+        let key = pack_prefix_u64(word);
+        let mut found = None;
+        for block in self.blocks_between(key, key) {
+            if self.has_length(block, word.len(), word.len()) {
+                self.for_each_in_block(block, word.len()..word.len() + 1, |other, spelling| {
+                    if other == word {
+                        found = Some(spelling);
+                    }
+                });
+            }
+        }
+        found
+    }
+
+    fn grams(&self, table: usize) -> &Grams {
+        let read = || {
+            let raw = zstd::decode_all(self.section(3 + 2 * table))?;
+            let (mut cur, mut key, mut end) = (0, 0, 0);
+            let mut grams = Grams::default();
+            while cur < raw.len() {
+                key += read_varint(&raw, &mut cur);
+                end += read_varint(&raw, &mut cur);
+                grams.keys.push(key);
+                grams.ends.push(end);
+            }
+            if end as usize != self.sections[4 + 2 * table].len() {
+                return Err(damaged("the lists of its letters have a wrong length"));
+            }
+            Ok(grams)
+        };
+        kept(&self.grams[table], read, Some(&NO_GRAMS)).unwrap_or(&NO_GRAMS)
+    }
+
+    /// The blocks that can have a word with `part`, which has two bytes or more, in order. With
+    /// `title_code`, a block may be left out if only words of other fields have it.
+    pub fn blocks_with(&self, part: &[u8], title_code: bool) -> Vec<u32> {
+        // Without a table of their own, words in a title or code are most of the words.
+        let table = usize::from(title_code && !self.sections[5].is_empty());
+        let (grams, lists) = (self.grams(table), self.section(4 + 2 * table));
+        let list = |at: usize| {
+            let start = if at == 0 { 0 } else { grams.ends[at - 1] };
+            &lists[start as usize..grams.ends[at] as usize]
+        };
+        let unpack = |list: &[u8], blocks: &mut Vec<u32>| {
+            let (mut cur, mut block) = (0, 0);
+            while cur < list.len() {
+                block += read_varint(list, &mut cur);
+                blocks.push(block);
+            }
+        };
+        let mut blocks = Vec::new();
+        if let [a, b] = *part {
+            let from = gram(&[a, b, 0]);
+            let start = grams.keys.partition_point(|&key| key < from);
+            let end = grams.keys.partition_point(|&key| key <= from | 0xff);
+            (start..end).for_each(|at| unpack(list(at), &mut blocks));
+            blocks.sort_unstable();
+            blocks.dedup();
+            return blocks;
+        }
+        let found: Option<Vec<&[u8]>> =
+            part.windows(3).map(|w| grams.keys.binary_search(&gram(w)).ok().map(list)).collect();
+        let Some(mut found) = found else {
+            return blocks;
+        };
+        found.sort_unstable_by_key(|list| list.len());
+        unpack(found[0], &mut blocks);
+        let mut others = Vec::new();
+        for list in &found[1..] {
+            // To look through a few blocks takes less time than another list.
+            if blocks.len() <= 8 {
+                break;
+            }
+            others.clear();
+            unpack(list, &mut others);
+            blocks.retain(|block| others.binary_search(block).is_ok());
+        }
+        blocks
+    }
+}
+
+/// The spellings of a segment that is being written.
+#[derive(Debug)]
+pub struct NewInfixDict {
+    words: FrontCodedStrings,
+    of_words: Vec<Spelling>,
+}
+
+/// The grams of some of the blocks, in order, each with the end of its blocks in `blocks`.
+struct SomeGrams {
+    keys: Vec<(u32, u32)>,
+    blocks: Vec<u32>,
+}
+
+impl NewInfixDict {
+    /// From words in order.
+    pub(crate) fn new(words: &[&str], of_words: Vec<Spelling>) -> Self {
+        let mut words = FrontCodedStrings::build_from_sorted_for_serialize(words, words.len());
+        words.rebuild_block_index();
+        Self { words, of_words }
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.of_words.len()
+    }
+
+    /// The bytes of `infix.zst`.
+    pub fn pack(&self) -> io::Result<Vec<u8>> {
+        let in_title = self.of_words.iter().filter(|s| s.in_title_code()).count();
+        // Where most are in a title or code, a table for them would be a second copy.
+        let has_title_table = in_title * 2 < self.len();
+        let ((parts, keys), (all, titles)) = rayon::join(
+            || rayon::join(|| self.pack_parts(), || self.pack_keys()),
+            || {
+                let titles =
+                    || if has_title_table { self.pack_grams(true) } else { Ok(<_>::default()) };
+                rayon::join(|| self.pack_grams(false), titles)
+            },
+        );
+        let (ends, parts) = parts?;
+        let (all, titles) = (all?, titles?);
+        let sections = [ends, keys?, parts, all.0, all.1, titles.0, titles.1];
+        let total = sections.iter().map(Vec::len).sum::<usize>();
+        if u32::try_from(total).is_err() {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "the spellings exceed 4 GiB"));
+        }
+        let mut out = Vec::with_capacity(HEADER * 4 + total);
+        out.extend_from_slice(&MAGIC.to_le_bytes());
+        out.extend_from_slice(&(self.len() as u32).to_le_bytes());
+        for section in &sections {
+            out.extend_from_slice(&(section.len() as u32).to_le_bytes());
+        }
+        for section in sections {
+            out.extend_from_slice(&section);
+        }
+        Ok(out)
+    }
+
+    /// Where each part ends, and the parts.
+    fn pack_parts(&self) -> io::Result<(Vec<u8>, Vec<u8>)> {
+        let offsets = &self.words.block_offsets;
+        let part = |(at, of_words): (usize, &[Spelling])| {
+            let blocks = at * PART_BLOCKS..at * PART_BLOCKS + of_words.len().div_ceil(FC_BLOCK);
+            let mut raw = Vec::new();
+            for block in blocks.clone() {
+                write_varint(offsets[block + 1] - offsets[block], &mut raw);
+            }
+            let words = offsets[blocks.start] as usize..offsets[blocks.end] as usize;
+            raw.extend_from_slice(&self.words.data[words]);
+            let mut before = 0i32;
+            for spelling in of_words {
+                let step = (spelling.0 as i32).wrapping_sub(before);
+                write_varint((step << 1 ^ step >> 31) as u32, &mut raw);
+                before = spelling.0 as i32;
+            }
+            raw
+        };
+        let parts = self.of_words.par_chunks(PART_BLOCKS * FC_BLOCK).enumerate();
+        let packed = CheckedPacker::pack_all(parts, part)?;
+        let (mut ends, mut parts) = (Vec::with_capacity(packed.len() * 4), Vec::new());
+        for part in packed {
+            parts.extend_from_slice(&part);
+            ends.extend_from_slice(&(parts.len() as u32).to_le_bytes());
+        }
+        Ok((ends, parts))
+    }
+
+    fn pack_keys(&self) -> io::Result<Vec<u8>> {
+        let words = &self.words;
+        let mut raw: Vec<u8> =
+            words.first_key_u64.iter().flat_map(|key| key.to_be_bytes()).collect();
+        raw.extend_from_slice(&words.block_min_len);
+        raw.extend_from_slice(&words.block_max_len);
+        pack_checked(&raw)
+    }
+
+    /// The keys with the length of each list, and the lists.
+    fn pack_grams(&self, title_code: bool) -> io::Result<(Vec<u8>, Vec<u8>)> {
+        const BLOCKS: usize = 512;
+        let blocks = self.words.block_count();
+        let of_some = |start: usize| self.grams_of(start..(start + BLOCKS).min(blocks), title_code);
+        let some: Vec<SomeGrams> =
+            (0..blocks).into_par_iter().step_by(BLOCKS).map(of_some).collect();
+        let mut all: Vec<(u32, u32, &[u32])> = Vec::new();
+        for (at, of_some) in some.iter().enumerate() {
+            let mut start = 0;
+            all.extend(of_some.keys.iter().map(|&(key, end)| {
+                (
+                    key,
+                    at as u32,
+                    &of_some.blocks[std::mem::replace(&mut start, end as usize)..end as usize],
+                )
+            }));
+        }
+        all.par_sort_unstable_by_key(|&(key, at, _)| (key, at));
+        // The lists of the keys that share their first bits, and how long each is.
+        let pack = |some: &[(u32, u32, &[u32])]| {
+            let (mut lengths, mut lists) = (Vec::new(), Vec::new());
+            for of_key in some.chunk_by(|a, b| a.0 == b.0) {
+                let (start, mut last) = (lists.len(), 0);
+                for &block in of_key.iter().flat_map(|(_, _, blocks)| *blocks) {
+                    write_varint(block - last, &mut lists);
+                    last = block;
+                }
+                lengths.push((of_key[0].0, (lists.len() - start) as u32));
+            }
+            (lengths, lists)
+        };
+        let packed: Vec<_> = all.par_chunk_by(|a, b| a.0 >> 10 == b.0 >> 10).map(pack).collect();
+        let (mut keys, mut lists, mut before) = (Vec::new(), Vec::new(), 0);
+        for (lengths, some) in packed {
+            for (key, length) in lengths {
+                write_varint(key - before, &mut keys);
+                write_varint(length, &mut keys);
+                before = key;
+            }
+            lists.extend_from_slice(&some);
+        }
+        Ok((pack_checked(&keys)?, lists))
+    }
+
+    fn grams_of(&self, blocks: Range<usize>, title_code: bool) -> SomeGrams {
+        // Each gram gets a number when it is first seen. `found` has the numbers in each block, one
+        // block after another, and a list is counted before it is filled, so nothing is sorted but
+        // the grams themselves.
+        let mut numbers: FxHashMap<u32, u32> = FxHashMap::default();
+        let mut grams: Vec<Gram> = Vec::new();
+        let (mut found, mut ends) = (Vec::new(), Vec::with_capacity(blocks.len()));
+        let mut ended = Vec::new();
+        for block in blocks.clone() {
+            self.words.for_each_bytes_in_blocks(block, block + 1, 2, usize::MAX, |at, word| {
+                if title_code && !self.of_words[at as usize].in_title_code() {
+                    return;
+                }
+                ended.clear();
+                ended.extend_from_slice(word);
+                ended.push(0);
+                for window in ended.windows(3) {
+                    let key = gram(window);
+                    let number = *numbers.entry(key).or_insert_with(|| {
+                        grams.push(Gram { key, last: u32::MAX, count: 0 });
+                        grams.len() as u32 - 1
+                    });
+                    let gram = &mut grams[number as usize];
+                    if gram.last != block as u32 {
+                        gram.last = block as u32;
+                        gram.count += 1;
+                        found.push(number);
+                    }
+                }
+            });
+            ends.push(found.len());
+        }
+        let mut order: Vec<u32> = (0..grams.len() as u32).collect();
+        order.sort_unstable_by_key(|&number| grams[number as usize].key);
+        let mut keys = Vec::with_capacity(grams.len());
+        let mut next = vec![0; grams.len()];
+        let mut end = 0;
+        for number in order {
+            let gram = &grams[number as usize];
+            next[number as usize] = end as usize;
+            end += gram.count;
+            keys.push((gram.key, end));
+        }
+        let mut lists = vec![0; found.len()];
+        let mut start = 0;
+        for (block, end) in blocks.zip(ends) {
+            for &number in &found[start..end] {
+                let to = &mut next[number as usize];
+                lists[*to] = block as u32;
+                *to += 1;
+            }
+            start = end;
+        }
+        SomeGrams { keys, blocks: lists }
+    }
+}
+
+struct Gram {
+    key: u32,
+    /// The last block that has it, and how many do.
+    last: u32,
+    count: u32,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{InfixDict, NewInfixDict, Spelling};
+    use std::collections::BTreeMap;
+    use std::fs::File;
+
+    /// Words of few letters, so that many share their start or a part, some of them long.
+    fn words(count: u64, seed: u64) -> BTreeMap<Vec<u8>, Spelling> {
+        let mut state = seed;
+        let mut below = |n: u64| {
+            state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_889);
+            (state >> 33) % n
+        };
+        let letters = ["a", "b", "c", "d", "x", "7", "é", "東"];
+        let mut word = |n: u64| {
+            let length = if n % 97 == 0 { 300 } else { 1 + below(11) };
+            let word: String = (0..length).map(|_| letters[below(8) as usize]).collect();
+            (word.into_bytes(), Spelling::new(below(5000) as u32, below(4) == 0))
+        };
+        (0..count).map(&mut word).collect()
+    }
+
+    fn open(words: &BTreeMap<Vec<u8>, Spelling>, name: &str) -> InfixDict {
+        let text: Vec<_> = words.keys().map(|w| std::str::from_utf8(w).unwrap()).collect();
+        let new = NewInfixDict::new(&text, words.values().copied().collect());
+        let path = std::env::temp_dir().join(format!("talon_{name}_{}", std::process::id()));
+        std::fs::write(&path, new.pack().unwrap()).unwrap();
+        let infix = InfixDict::open_file(&File::open(&path).unwrap()).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        infix
+    }
+
+    #[test]
+    fn a_search_of_some_blocks_finds_the_words_of_all() {
+        // Around the 32 words of a block, the 256 of a part and the 16,384 that one thread takes.
+        for count in [0, 1, 2, 31, 32, 33, 255, 256, 257, 3000, 40_000] {
+            let mut all = words(count * 2, count + 1);
+            while all.len() > count as usize {
+                all.pop_last();
+            }
+            let infix = open(&all, &format!("infix_{count}"));
+            assert_eq!(infix.len(), all.len());
+            let mut seen = Vec::new();
+            infix.for_each(|word, spelling| seen.push((word.to_vec(), spelling))).unwrap();
+            assert!(seen.iter().map(|(w, s)| (w, s)).eq(&all), "{count}");
+
+            let parts = ["ab", "7x", "abc", "é", "東a", "xx7d", "abcdabcd", "zz", "\u{e9}é", "d7"];
+            for part in parts.map(str::as_bytes) {
+                for title_code in [false, true] {
+                    let is_wanted = |s: &Spelling| !title_code || s.in_title_code();
+                    let find = |blocks: Vec<usize>, matches: &dyn Fn(&[u8]) -> bool| {
+                        let mut found = Vec::new();
+                        for block in blocks {
+                            infix.for_each_in_block(block, 0..usize::MAX, |word, s| {
+                                if matches(word) && is_wanted(&s) {
+                                    found.push(word.to_vec());
+                                }
+                            });
+                        }
+                        found
+                    };
+                    let want = |matches: &dyn Fn(&[u8]) -> bool| -> Vec<Vec<u8>> {
+                        let of_word = all.iter().filter(|(w, s)| matches(w) && is_wanted(s));
+                        of_word.map(|(w, _)| w.clone()).collect()
+                    };
+                    let contains = |w: &[u8]| w.windows(part.len()).any(|at| at == part);
+                    let blocks = infix.blocks_with(part, title_code);
+                    let blocks = blocks.into_iter().map(|b| b as usize).collect();
+                    assert_eq!(find(blocks, &contains), want(&contains), "{count} {part:?}");
+                    let starts = |w: &[u8]| w.starts_with(part);
+                    let blocks = infix.blocks_with_prefix(part).collect();
+                    assert_eq!(find(blocks, &starts), want(&starts), "{count} {part:?}");
+                }
+                assert_eq!(infix.lookup(part), all.get(part).copied());
+            }
+            for (word, spelling) in all.iter().step_by(all.len() / 200 + 1) {
+                assert_eq!(infix.lookup(word), Some(*spelling));
+            }
+        }
+    }
+
+    #[test]
+    fn a_search_unpacks_few_parts() {
+        let infix = open(&words(40_000, 5), "infix_parts");
+        let unpacked = || infix.parts.iter().filter(|part| part.get().is_some()).count();
+        assert!(infix.parts.len() > 100 && unpacked() == 0);
+        assert!(infix.lookup(b"no such word").is_none() && unpacked() <= 1);
+        for block in infix.blocks_with_prefix(b"abcd") {
+            infix.for_each_in_block(block, 4..usize::MAX, |_, _| {});
+        }
+        assert!((1..5).contains(&unpacked()), "{}", unpacked());
+    }
+}

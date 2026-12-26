@@ -170,12 +170,10 @@ fn read_words(source: &MmapSegment) -> io::Result<(WordTable, Vec<TermMeta>)> {
         });
         metas.extend_from_slice(of_terms);
     })?;
-    let infix = source.read_infix()?;
-    infix.surfaces.for_each_bytes_in_blocks(0, usize::MAX, 0, usize::MAX, |id, word| {
+    source.infix().for_each(|word, spelling| {
         let (start, end) = add(&mut table.surf_bytes, word);
-        let of = (infix.surface_term_id(id), infix.surface_in_title_code(id));
-        table.surf_entries.push((start, end, of));
-    });
+        table.surf_entries.push((start, end, (spelling.term(), spelling.in_title_code())));
+    })?;
     Ok((table, metas))
 }
 

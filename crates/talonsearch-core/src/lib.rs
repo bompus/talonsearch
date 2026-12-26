@@ -23,6 +23,7 @@ pub mod codec;
 pub mod dict;
 pub mod doc;
 pub mod freeze;
+pub mod infix;
 mod ingest;
 mod maintenance;
 pub mod mapping;

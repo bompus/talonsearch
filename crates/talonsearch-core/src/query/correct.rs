@@ -255,12 +255,14 @@ fn near_words(
     let mut out = l0.words(is_near);
     let most = usize::from(edits);
     let lengths = (word.len() - most, word.len() + most);
-    for list in segments.iter().map(|s| s.words_from(letter)) {
-        for block in 0..list.block_count() {
-            let (start, len) = list.block_common_prefix_fast(block);
-            if prefix_within_osa(&start[..len], word.as_bytes(), most) {
-                list.for_each_in_blocks(block, block + 1, lengths.0, lengths.1, |_, w| {
-                    if is_near(w) {
+    for infix in segments.iter().map(|s| s.infix()) {
+        for block in infix.blocks_with_prefix(&[letter]) {
+            let (start, len) = infix.common_start(block);
+            if infix.has_length(block, lengths.0, lengths.1)
+                && prefix_within_osa(&start[..len], word.as_bytes(), most)
+            {
+                infix.for_each_in_block(block, lengths.0..lengths.1 + 1, |w, _| {
+                    if let Some(w) = std::str::from_utf8(w).ok().filter(|w| is_near(w)) {
                         out.push(w.to_owned());
                     }
                 });
