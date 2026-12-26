@@ -490,6 +490,8 @@ impl Copy {
         let at = (state.generation, state.log);
         let root = self.reg.data_dir.join(&self.name);
         let next = CopyDir::beside(&root)?.0;
+        // When the last replacement failed in the middle and could not be undone.
+        CopyDir::recover(&root)?;
         if self.dir.is_none() {
             self.dir = Some(CopyDir::open(&root)?);
         }
@@ -874,5 +876,21 @@ mod tests {
                 .iter()
                 .all(|n| copy.reg.get(n).unwrap().get_doc(2).unwrap().is_some())
         });
+    }
+
+    /// The old copy was moved away, and neither the new one nor the old one could be moved in.
+    #[test]
+    fn a_copy_that_lost_its_place_gets_it_back() {
+        let (leader, mut copy, dir) = leader_and_copy("place");
+        let docs = leader.create_or_build("docs", IndexSchema::default(), None, 1).unwrap();
+        docs.upsert_live(doc(1, "one")).unwrap();
+        copy.round().unwrap();
+        let root = dir.0.join("copy/docs");
+        fs::rename(&root, CopyDir::beside(&root).unwrap().1).unwrap();
+        copy.at = None;
+        docs.upsert_live(doc(2, "two")).unwrap();
+        copy.round().unwrap();
+        assert!(copy.reg.get("docs").unwrap().get_doc(2).unwrap().is_some());
+        assert!(TalonEngine::open_read_only_live(&root).unwrap().get_doc(2).unwrap().is_some());
     }
 }
