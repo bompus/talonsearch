@@ -60,20 +60,34 @@ fn decode_wal_doc(tag: u8, payload: &[u8]) -> Option<DocInput> {
     Some(DocInput { key: ext.key, extra: ext.extra, ..ext.doc })
 }
 
+/// A document that has a word. There are about 60 for each document, so it takes only 8 bytes.
 #[derive(Debug, Clone, Copy)]
 pub struct L0Posting {
-    pub local_idx: u32,
-    /// `pack_bm25f_tf` in the low 8 bits, and above them how many positions there are.
-    tf_and_count: u32,
-    /// The position if there is one, as for most, else where they are in `L0Inner::positions`.
+    /// `pack_bm25f_tf` in the low 8 bits, and above them the place of the document in its table. No table
+    /// gets 2^24 places: `make_room` empties a full one, and `HUGE_BATCH_DOCS` limits a batch.
+    place_and_tf: u32,
+    /// The position if there is one, as for most. Else `MANY` and where `L0Inner::positions` has their
+    /// number, which they follow.
     at: u32,
 }
 
 impl L0Posting {
-    const MAX_POSITIONS: usize = (1 << 24) - 1;
+    const MANY: u32 = 1 << 31;
 
-    fn packed_tf(&self) -> u32 {
-        self.tf_and_count & 0xFF
+    /// The place of the document in its table.
+    pub const fn local_idx(self) -> u32 {
+        self.place_and_tf >> 8
+    }
+
+    const fn packed_tf(self) -> u32 {
+        self.place_and_tf & 0xFF
+    }
+
+    /// The posting of a document at `place`, whose own positions begin at `base` in the table.
+    fn moved(self, place: u32, base: u32) -> Self {
+        debug_assert!(place < 1 << 24);
+        let at = if self.at & Self::MANY == 0 { self.at } else { self.at + base };
+        Self { place_and_tf: place << 8 | self.packed_tf(), at }
     }
 }
 
@@ -94,7 +108,7 @@ pub struct L0Inner {
     customer_of: Vec<Option<u32>>,
     pub id_to_local: FxHashMap<u64, u32>,
     pub postings: FxHashMap<String, Vec<L0Posting>>,
-    /// The positions of the postings that have several, one after another.
+    /// For each posting that has several positions, how many, then the positions.
     positions: Vec<u32>,
     pub surfaces: FxHashMap<String, (String, bool)>,
     /// The lengths of title, code and body, each added up over `docs`.
@@ -103,10 +117,11 @@ pub struct L0Inner {
 
 impl L0Inner {
     fn positions_of<'a>(&'a self, p: &'a L0Posting) -> &'a [u32] {
-        match (p.tf_and_count >> 8) as usize {
-            1 => std::slice::from_ref(&p.at),
-            count => &self.positions[p.at as usize..][..count],
+        if p.at & L0Posting::MANY == 0 {
+            return std::slice::from_ref(&p.at);
         }
+        let at = (p.at & !L0Posting::MANY) as usize;
+        &self.positions[at + 1..][..self.positions[at] as usize]
     }
 
     /// Marks a replaced or deleted document; returns `true` iff it was live.
@@ -161,7 +176,7 @@ impl L0Part<'_> {
         if self.len() == self.docs.len() {
             return plist.len() as u32;
         }
-        plist.iter().filter(|p| self.is_live(p.local_idx)).count() as u32
+        plist.iter().filter(|p| self.is_live(p.local_idx())).count() as u32
     }
 
     /// How many documents a customer has.
@@ -176,7 +191,7 @@ impl L0Part<'_> {
             L0Exclude::Slots(slots) => Cow::Borrowed(slots),
             L0Exclude::Stems(stems) => {
                 let lists = stems.iter().filter_map(|st| self.postings.get(st));
-                Cow::Owned(lists.flatten().map(|p| self.base + p.local_idx).collect())
+                Cow::Owned(lists.flatten().map(|p| self.base + p.local_idx()).collect())
             }
         }
     }
@@ -687,8 +702,8 @@ impl L0Memtable {
             }
             all += here;
             let theirs = |p: &&L0Posting| {
-                part.customer_of[p.local_idx as usize] == Some(customer)
-                    && part.left.as_ref().is_none_or(|left| !left.places[p.local_idx as usize])
+                part.customer_of[p.local_idx() as usize] == Some(customer)
+                    && part.left.as_ref().is_none_or(|left| !left.places[p.local_idx() as usize])
             };
             for (n, stem) in with.iter_mut().zip(stems) {
                 let list = part.postings.get(stem.as_ref()).map_or(&[][..], Vec::as_slice);
@@ -854,7 +869,8 @@ impl L0Memtable {
                         matched_lists.push(plist.as_slice());
                     }
                     for p in plist {
-                        if !excluded.is_empty() && excluded.contains(&(guard.base + p.local_idx)) {
+                        if !excluded.is_empty() && excluded.contains(&(guard.base + p.local_idx()))
+                        {
                             continue;
                         }
                         let pass_mask = match field_mask {
@@ -871,7 +887,7 @@ impl L0Memtable {
                         if !pass_mask {
                             continue;
                         }
-                        if !guard.allows(p.local_idx, filter) {
+                        if !guard.allows(p.local_idx(), filter) {
                             continue;
                         }
                         let sc = if let Some(fw) = field_weights {
@@ -886,7 +902,7 @@ impl L0Memtable {
                             bm25f_score_from_qtf(term_idf, p.packed_tf())
                         };
                         doc_scores
-                            .entry(p.local_idx)
+                            .entry(p.local_idx())
                             .and_modify(|e| {
                                 e.0 += sc;
                                 e.1 += 1;
@@ -905,7 +921,7 @@ impl L0Memtable {
                     if can_prox && matched == stems.len() {
                         pos_slices.clear();
                         for pl in &matched_lists {
-                            if let Ok(pi) = pl.binary_search_by_key(&idx, |p| p.local_idx) {
+                            if let Ok(pi) = pl.binary_search_by_key(&idx, |&p| p.local_idx()) {
                                 pos_slices.push(guard.positions_of(&pl[pi]));
                             }
                         }
@@ -966,7 +982,8 @@ impl L0Memtable {
                             idf(total_corpus_docs.max(1), parts.live_df(&flat_stems[i]))
                         });
                     for p in plist {
-                        if !excluded.is_empty() && excluded.contains(&(guard.base + p.local_idx)) {
+                        if !excluded.is_empty() && excluded.contains(&(guard.base + p.local_idx()))
+                        {
                             continue;
                         }
                         let pass_mask = match field_mask {
@@ -983,7 +1000,7 @@ impl L0Memtable {
                         if !pass_mask {
                             continue;
                         }
-                        if !guard.allows(p.local_idx, filter) {
+                        if !guard.allows(p.local_idx(), filter) {
                             continue;
                         }
                         let sc = if let Some(fw) = fw_sanitized {
@@ -996,7 +1013,7 @@ impl L0Memtable {
                         } else {
                             bm25f_score_from_qtf(term_idf, p.packed_tf())
                         };
-                        gmap.entry(p.local_idx).and_modify(|e| *e = e.max(sc)).or_insert(sc);
+                        gmap.entry(p.local_idx()).and_modify(|e| *e = e.max(sc)).or_insert(sc);
                     }
                 }
                 if gmap.is_empty() {
@@ -1078,7 +1095,7 @@ impl L0Memtable {
             let mut cursors = vec![0usize; lists.len()];
             let mut term_pos: Vec<&[u32]> = Vec::with_capacity(stems.len());
             for p0 in lists[0] {
-                let target = p0.local_idx;
+                let target = p0.local_idx();
                 if !excluded.is_empty() && excluded.contains(&(guard.base + target)) {
                     continue;
                 }
@@ -1094,10 +1111,10 @@ impl L0Memtable {
                 for i in 1..lists.len() {
                     let pl = lists[i];
                     let c = &mut cursors[i];
-                    while *c < pl.len() && pl[*c].local_idx < target {
+                    while *c < pl.len() && pl[*c].local_idx() < target {
                         *c += 1;
                     }
-                    if *c < pl.len() && pl[*c].local_idx == target {
+                    if *c < pl.len() && pl[*c].local_idx() == target {
                         score += score_of(idfs[i], &pl[*c]);
                         term_pos.push(guard.positions_of(&pl[*c]));
                     } else {
@@ -1301,7 +1318,7 @@ struct DocWords {
     surfaces: Vec<PreparedWord>,
     /// Each different stem, with its posting for the first document of an empty table.
     postings: Vec<(Range<usize>, L0Posting)>,
-    /// The positions of the postings that have several, one after another.
+    /// As in `L0Inner`.
     positions: Vec<u32>,
 }
 
@@ -1412,16 +1429,16 @@ fn prepare_l0_doc(
                 avgdl_code,
                 avgdl_body,
             );
-            let found = &found[..found.len().min(L0Posting::MAX_POSITIONS)];
-            let at = if let [only] = found {
-                *only as u32
-            } else {
-                let at = positions.len() as u32;
-                positions.extend(found.iter().map(|&f| f as u32));
-                at
+            let at = match found {
+                [only] if *only as u32 & L0Posting::MANY == 0 => *only as u32,
+                _ => {
+                    let at = positions.len() as u32;
+                    positions.push(found.len() as u32);
+                    positions.extend(found.iter().map(|&f| f as u32));
+                    at | L0Posting::MANY
+                }
             };
-            let tf_and_count = (found.len() as u32) << 8 | packed_tf;
-            (stem, L0Posting { local_idx: 0, tf_and_count, at })
+            (stem, L0Posting { place_and_tf: packed_tf, at })
         })
         .collect();
     let words = DocWords { text, surfaces, postings, positions };
@@ -1481,6 +1498,9 @@ fn add_surfaces(surfaces: &mut FxHashMap<String, (String, bool)>, new: &[(u32, D
     }
 }
 
+/// A list this long grows by a quarter and not to twice its size. The long ones take most of the memory.
+const GROW_BY_A_QUARTER_FROM: usize = 1_024;
+
 fn add_postings(
     lists: &mut FxHashMap<String, Vec<L0Posting>>,
     positions: &mut Vec<u32>,
@@ -1490,12 +1510,12 @@ fn add_postings(
         let base = positions.len() as u32;
         positions.extend_from_slice(&words.positions);
         for (stem, posting) in &words.postings {
-            let mut posting = L0Posting { local_idx: *local_idx, ..*posting };
-            if posting.tf_and_count >> 8 != 1 {
-                posting.at += base;
-            }
+            let posting = posting.moved(*local_idx, base);
             let stem = &words.text[stem.clone()];
             if let Some(list) = lists.get_mut(stem) {
+                if list.len() == list.capacity() && list.len() >= GROW_BY_A_QUARTER_FROM {
+                    list.reserve_exact(list.len() / 4);
+                }
                 list.push(posting);
             } else {
                 lists.insert(stem.to_owned(), vec![posting]);
@@ -1982,13 +2002,14 @@ mod tests {
             ]
         );
         let (title, code, body) = (0, 1, 2);
+        let table = L0Inner { positions: p.positions.clone(), ..L0Inner::default() };
         let positions: Vec<_> =
-            p.postings.iter().map(|(s, at)| (of(s), at.tf_and_count >> 8)).collect();
-        assert_eq!(p.positions[..4], [title, code, body, (2 << 2) | body]);
-        assert_eq!(p.positions[4..6], [(1 << 2) | title, (3 << 2) | body]);
-        assert_eq!(positions[3], ("a".to_owned(), 70_000));
-        assert_eq!(p.positions.len(), 70_006);
-        assert_eq!(count_field_tfs(&p.positions[..4]), (1, 1, 2));
+            p.postings.iter().map(|(s, at)| (of(s), table.positions_of(at))).collect();
+        assert_eq!(positions[0].1, [title, code, body, (2 << 2) | body]);
+        assert_eq!(positions[1].1, [(1 << 2) | title, (3 << 2) | body]);
+        assert_eq!(positions[3].0, "a");
+        assert_eq!(positions[3].1.len(), 70_000);
+        assert_eq!(count_field_tfs(positions[0].1), (1, 1, 2));
     }
 
     /// A large batch goes in on two threads, and its documents may replace each other.
@@ -2018,7 +2039,7 @@ mod tests {
         assert_eq!(a.postings.len(), b.postings.len());
         let read = |t: &L0Inner, stem: &str| -> Vec<(u32, u32, Vec<u32>)> {
             let list = t.postings[stem].iter();
-            list.map(|p| (p.local_idx, p.packed_tf(), t.positions_of(p).to_vec())).collect()
+            list.map(|p| (p.local_idx(), p.packed_tf(), t.positions_of(p).to_vec())).collect()
         };
         for stem in a.postings.keys() {
             assert_eq!(read(&a, stem), read(&b, stem), "{stem}");

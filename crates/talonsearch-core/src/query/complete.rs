@@ -140,7 +140,7 @@ fn in_memory(
     for part in l0.read().iter() {
         for (stem, docs) in part.postings.iter().filter(|(stem, _)| is_asked(stem)) {
             let allowed = |&d: &u32| part.allows(d, filter);
-            let docs = docs.iter().map(|p| p.local_idx).filter(allowed);
+            let docs = docs.iter().map(|&p| p.local_idx()).filter(allowed);
             let slots = docs.clone().map(|d| part.base + d);
             let places: Vec<Place> = slots.take(PLACES).map(|slot| (MEMORY, slot)).collect();
             if !places.is_empty() {

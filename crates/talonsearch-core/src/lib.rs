@@ -110,6 +110,10 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 
+/// So many documents never go into memory at once, not even from several writers together: a table there
+/// has room for 2^24.
+const HUGE_BATCH_DOCS: usize = 1 << 18;
+
 /// Default worker thread count derived from host parallelism (never hardcoded to 4).
 pub fn default_threads() -> usize {
     // Linux reads several files to answer, which takes longer than writing a small document.
@@ -1051,11 +1055,15 @@ impl EngineCore {
     }
 
     /// Atomically append a batch of upserts under one lock and one WAL/SHM publish.
-    /// Past 32,768 docs or 32 MiB of WAL, a background thread moves L0 to a new segment.
+    /// Past 32,768 docs or 32 MiB of WAL, a background thread moves L0 to a new segment. A huge batch
+    /// becomes a segment right away.
     pub fn upsert_batch_live(&self, docs: Vec<DocInput>) -> std::io::Result<usize> {
         self.ensure_writable()?;
         if docs.is_empty() {
             return Ok(0);
+        }
+        if docs.len() >= HUGE_BATCH_DOCS {
+            return self.upsert(docs);
         }
         self.make_room()?;
         let _w = self.write_lock.lock();

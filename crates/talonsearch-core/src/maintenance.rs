@@ -2031,6 +2031,15 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_huge_batch_never_goes_into_memory() {
+        let (eng, _dir) = setup("huge");
+        let docs = (0..crate::HUGE_BATCH_DOCS as u64).map(|id| DocInput { id, ..doc(0, 1) });
+        eng.upsert_batch_live(docs.collect()).unwrap();
+        assert_eq!(eng.snap.load().l0.total_slots(), 0);
+        assert!(eng.get_doc(crate::HUGE_BATCH_DOCS as u64 - 1).is_some());
+    }
+
+    #[test]
     fn bulk_writes_wait_for_overdue_merges() {
         let (eng, _dir) = setup("bulk");
         for id in 2..=40 {
