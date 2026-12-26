@@ -48,6 +48,10 @@ impl Table {
         }
     }
 
+    pub(crate) const fn is_empty(&self) -> bool {
+        self.fields.is_empty()
+    }
+
     /// Adds a document with these extra fields. After an error it has what could be read.
     pub(crate) fn push(&mut self, fields: &OwnFields, extra: &str) -> io::Result<()> {
         if fields.is_empty() {

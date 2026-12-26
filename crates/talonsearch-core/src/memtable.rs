@@ -184,8 +184,14 @@ impl<'a> TableFilter<'a> {
     pub(crate) fn allows(&self, table: &L0Inner, place: u32) -> bool {
         self.filter.is_none_or(|filter| {
             filter.matches_built_in(&table.docs[place as usize].doc)
-                && (self.own.is_empty() || table.own.passes(place, &self.own))
+                && (self.own.is_empty() || self.allows_own(table, place))
         })
+    }
+
+    /// Apart, so that the loops over documents stay small without it.
+    #[inline(never)]
+    fn allows_own(&self, table: &L0Inner, place: u32) -> bool {
+        table.own.passes(place, &self.own)
     }
 }
 
@@ -1147,7 +1153,7 @@ impl L0Memtable {
         }
         let parts = self.read();
         let do_prox = enable_proximity_boost && (2..=16).contains(&stems.len());
-        let (mut page, mut total) = (Page::new(sort_by, limit), 0u64);
+        let (mut page, mut total) = (Page::new(&parts, sort_by, limit), 0u64);
         let mut facets = facets_out.is_some().then(FacetCounter::default);
         for part in parts.iter() {
             let wanted = Wanted::new(part, filter, exclude, field_mask, field_weights);
@@ -1185,7 +1191,7 @@ impl L0Memtable {
                         score += near * factor;
                     }
                 }
-                page.offer(part, place, score, None);
+                page.offer(part.base + place, doc, score, None);
             };
             if let [(list, idf)] = lists[..] {
                 for &p in list {
@@ -1252,7 +1258,7 @@ impl L0Memtable {
             return (Vec::new(), 0);
         }
         let parts = self.read();
-        let (mut page, mut total) = (Page::new(sort_by, limit), 0u64);
+        let (mut page, mut total) = (Page::new(&parts, sort_by, limit), 0u64);
         let mut facets = facets_out.is_some().then(FacetCounter::default);
         for part in parts.iter() {
             let wanted = Wanted::new(part, filter, exclude, field_mask, field_weights);
@@ -1297,7 +1303,7 @@ impl L0Memtable {
                         if let Some(facets) = &mut facets {
                             facets.add(doc);
                         }
-                        page.offer(part, place, from_whole_score(score), None);
+                        page.offer(part.base + place, doc, from_whole_score(score), None);
                     }
                 }
             }
@@ -1328,7 +1334,7 @@ impl L0Memtable {
         }
         let field_weights = field_weights.map(FieldWeights::sanitized);
         let parts = self.read();
-        let (mut page, mut total) = (Page::new(sort_by, limit), 0u64);
+        let (mut page, mut total) = (Page::new(&parts, sort_by, limit), 0u64);
         let mut facets = facets_out.is_some().then(FacetCounter::default);
         'parts: for guard in parts.iter() {
             let score_of = |idf: f32, p: &L0Posting| match field_weights {
@@ -1400,7 +1406,7 @@ impl L0Memtable {
                             facets.add(doc);
                         }
                         let boost = if in_title { 2.5 } else { 1.0 };
-                        page.offer(guard, target, score * boost, first_body_pos);
+                        page.offer(guard.base + target, doc, score * boost, first_body_pos);
                     }
                 }
             }
@@ -1424,7 +1430,7 @@ impl L0Memtable {
         }
         let parts = self.read();
         let sort_by = if sort_by == SortBy::Relevance { SortBy::IdAsc } else { sort_by };
-        let (mut page, mut total) = (Page::new(sort_by, limit), 0u64);
+        let (mut page, mut total) = (Page::new(&parts, sort_by, limit), 0u64);
         let mut facets = facets_out.is_some().then(FacetCounter::default);
         for part in parts.iter() {
             let wanted = Wanted::new(part, filter, exclude, FieldMask::All, None);
@@ -1434,7 +1440,7 @@ impl L0Memtable {
                     if let Some(facets) = &mut facets {
                         facets.add(&entry.doc);
                     }
-                    page.offer(part, place, 1.0, None);
+                    page.offer(part.base + place, &entry.doc, 1.0, None);
                 }
             }
         }
@@ -1535,24 +1541,56 @@ pub(crate) fn canonical_key(doc: &DocInput, own: SortKey) -> CanonicalKey {
     (doc.tenant_id, pack_status_key(&doc.status), u32::MAX - doc.year, own, doc.id)
 }
 
-/// The best `limit` hits so far, in the order asked for.
-struct Page {
-    sort_by: SortBy,
-    limit: usize,
-    hits: Vec<(L0Hit, CanonicalKey)>,
-    /// The last hit of a full page. Whatever comes after it needs no look.
-    last: Option<(L0Hit, CanonicalKey)>,
+/// `CanonicalKey` without the own fields, so that a search of an index without any carries no more
+/// than it needs.
+type PageKey = (u32, u64, u32, u64);
+
+/// One number, because years that differ at random make two comparisons slow.
+fn year_and_id(year: u32, id: u64) -> u128 {
+    u128::from(year) << 64 | u128::from(id)
 }
 
-impl Page {
-    const fn new(sort_by: SortBy, limit: usize) -> Self {
-        Self { sort_by, limit, hits: Vec::new(), last: None }
+fn page_key(doc: &DocInput) -> PageKey {
+    (doc.tenant_id, pack_status_key(&doc.status), u32::MAX - doc.year, doc.id)
+}
+
+/// The order of two slots as their `CanonicalKey` gives it. Apart from the loops that it is called in,
+/// which are slower with it.
+#[cold]
+#[inline(never)]
+fn own_order(parts: &L0Parts<'_>, a: (u32, &PageKey), b: (u32, &PageKey)) -> Order {
+    let own = |slot| parts.at(slot).map(|(part, place)| part.own.sort_key(place as u32));
+    let ((a, a_key), (b, b_key)) = (a, b);
+    (a_key.0, a_key.1, a_key.2)
+        .cmp(&(b_key.0, b_key.1, b_key.2))
+        .then_with(|| own(a).cmp(&own(b)))
+        .then_with(|| a_key.3.cmp(&b_key.3))
+}
+
+/// The best `limit` hits so far, in the order asked for.
+struct Page<'a> {
+    /// The tables, when they have own fields.
+    own: Option<&'a L0Parts<'a>>,
+    sort_by: SortBy,
+    limit: usize,
+    hits: Vec<(L0Hit, PageKey)>,
+    /// The last hit of a full page. Whatever comes after it needs no look.
+    last: Option<(L0Hit, PageKey)>,
+}
+
+impl<'a> Page<'a> {
+    fn new(parts: &'a L0Parts<'a>, sort_by: SortBy, limit: usize) -> Self {
+        let own = parts.iter().any(|part| !part.own.is_empty()).then_some(parts);
+        Self { own, sort_by, limit, hits: Vec::new(), last: None }
     }
 
-    fn order(&self, a: &(L0Hit, CanonicalKey), b: &(L0Hit, CanonicalKey)) -> Order {
+    fn order(&self, a: &(L0Hit, PageKey), b: &(L0Hit, PageKey)) -> Order {
         let ((a, a_key), (b, b_key)) = (a, b);
         match self.sort_by {
-            SortBy::Relevance => b.score.total_cmp(&a.score).then_with(|| a_key.cmp(b_key)),
+            SortBy::Relevance => b.score.total_cmp(&a.score).then_with(|| match self.own {
+                None => a_key.cmp(b_key),
+                Some(parts) => own_order(parts, (a.slot, a_key), (b.slot, b_key)),
+            }),
             SortBy::YearDesc => b.year.cmp(&a.year).then_with(|| a.id.cmp(&b.id)),
             SortBy::YearAsc => a.year.cmp(&b.year).then_with(|| a.id.cmp(&b.id)),
             SortBy::IdAsc => a.id.cmp(&b.id),
@@ -1566,18 +1604,37 @@ impl Page {
         self.sort_by != SortBy::Relevance || self.last.is_none_or(|(last, _)| score >= last.score)
     }
 
+    /// Whether a document comes after `last`. Most do, so no hit is made for them: writing one to memory
+    /// and reading it back at once takes longer than all the rest of a search of all documents.
     #[inline]
-    fn offer(&mut self, part: &L0Part<'_>, place: u32, score: f32, body_pos: Option<u32>) {
+    fn is_after(&self, last: &(L0Hit, PageKey), slot: u32, doc: &DocInput, score: f32) -> bool {
+        let (last, last_key) = last;
+        match self.sort_by {
+            SortBy::Relevance => {
+                let order = last.score.total_cmp(&score).then_with(|| match self.own {
+                    None => page_key(doc).cmp(last_key),
+                    Some(parts) => own_order(parts, (slot, &page_key(doc)), (last.slot, last_key)),
+                });
+                order == Order::Greater
+            }
+            SortBy::YearDesc => year_and_id(!doc.year, doc.id) > year_and_id(!last.year, last.id),
+            SortBy::YearAsc => year_and_id(doc.year, doc.id) > year_and_id(last.year, last.id),
+            SortBy::IdAsc => doc.id > last.id,
+            SortBy::IdDesc => doc.id < last.id,
+        }
+    }
+
+    #[inline]
+    fn offer(&mut self, slot: u32, doc: &DocInput, score: f32, body_pos: Option<u32>) {
         if !self.takes(score) {
             return;
         }
-        let by_score = self.sort_by == SortBy::Relevance;
-        let key = if by_score { part.canonical_key(place) } else { CanonicalKey::default() };
-        let doc = &part.docs[place as usize].doc;
-        let hit = (L0Hit::new(part.base + place, doc, score, body_pos), key);
-        if self.last.is_some_and(|last| self.order(&hit, &last) == Order::Greater) {
+        if self.last.as_ref().is_some_and(|last| self.is_after(last, slot, doc, score)) {
             return;
         }
+        let key =
+            if self.sort_by == SortBy::Relevance { page_key(doc) } else { PageKey::default() };
+        let hit = (L0Hit::new(slot, doc, score, body_pos), key);
         self.hits.push(hit);
         if self.hits.len() >= self.limit.saturating_mul(2).max(64) {
             self.cut();
