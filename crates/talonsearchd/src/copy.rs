@@ -461,7 +461,7 @@ impl Copy {
             self.show()?;
         } else {
             // Readers keep the settings that they were opened with, so they need a new directory.
-            let mut new = CopyDir::open(&next)?;
+            let mut new = CopyDir::open_private(&next)?;
             let plan = new.plan(state)?;
             self.fetch_and_finish(plan, Some(&mut new))?;
             new.move_to(&root, &aside)?;

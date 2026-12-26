@@ -14,6 +14,7 @@
 //! at any point leaves the state before or after it.
 
 use crate::copies::{file_sum, segment_sums, CopyFile, CopyState, Frames};
+use crate::freeze::create_private_dir;
 use crate::memtable::whole_writes;
 use crate::segment::{looks_like_segment_dir, remove_segment_dir, reserve_segment, MmapSegment};
 use crate::shm::{ShmReader, ShmWriter};
@@ -242,6 +243,15 @@ impl CopyDir {
         };
         dir.load()?;
         Ok(dir)
+    }
+
+    /// The same for a copy that will take the place of another. Only this user can enter it until
+    /// `move_to`, as the one that it replaces may be closed to others.
+    pub fn open_private(root: &Path) -> io::Result<Self> {
+        match create_private_dir(root) {
+            Err(e) if e.kind() != ErrorKind::AlreadyExists => Err(e),
+            _ => Self::open(root),
+        }
     }
 
     /// Takes up what is on disk. Call it after an error of `finish`, which can come before or after the
@@ -575,6 +585,8 @@ impl CopyDir {
         }
         // One that could not be deleted the last time.
         Self::recover(to, aside)?;
+        #[cfg(unix)]
+        fs::set_permissions(&self.root, fs::metadata(to)?.permissions())?;
         fs::rename(to, aside)?;
         if let Err(e) = fs::rename(&self.root, to) {
             fs::rename(aside, to)?;
@@ -1322,5 +1334,26 @@ mod tests {
             assert!(waiter.join().unwrap() >= 1);
         });
         assert!(far.saturating_duration_since(std::time::Instant::now()) > Duration::from_secs(30));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_new_directory_is_open_to_no_more_users_than_the_old_one() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = scratch("rights");
+        let (at, to, next) = (dir.0.join("leader"), dir.0.join("copy"), dir.0.join(".copy.copy"));
+        let leader = TalonEngine::create_empty(&at, IndexSchema::default()).unwrap();
+        leader.upsert_batch_live(docs(0..9, 1)).unwrap();
+        let mode = |dir: &Path| fs::metadata(dir).unwrap().permissions().mode() & 0o777;
+        pull(&leader, &mut CopyDir::open(&to).unwrap(), &mut { usize::MAX }).unwrap();
+        for wanted in [0o700, 0o750, 0o755] {
+            fs::set_permissions(&to, fs::Permissions::from_mode(wanted)).unwrap();
+            let mut copy = CopyDir::open_private(&next).unwrap();
+            assert_eq!(mode(&next), 0o700);
+            pull(&leader, &mut copy, &mut { usize::MAX }).unwrap();
+            assert_eq!(mode(&next), 0o700);
+            copy.move_to(&to, &dir.0.join(".copy.copied")).unwrap();
+            assert_eq!(mode(&to), wanted);
+        }
     }
 }
