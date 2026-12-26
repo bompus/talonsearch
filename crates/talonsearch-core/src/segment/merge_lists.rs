@@ -9,7 +9,7 @@ use super::{
     DocPacker, Lists, MergeKey, MmapSegment, OlderDict, SegmentMeta, SegmentTombstones, WordRef,
     WordTable,
 };
-use crate::analyzer::Analyzer;
+use crate::analyzer::{Analyzer, WORD_RULES};
 use crate::block_zstd::PackDict;
 use crate::codec::{
     decode_block_docs, extract_doc_positions, prepare_block_positions, BlockHeader,
@@ -23,7 +23,7 @@ use rayon::prelude::*;
 use std::fmt::Display;
 use std::io;
 use std::path::Path;
-use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 /// The new place of a document that is left out.
@@ -43,8 +43,12 @@ pub(super) fn build(
     older_dict: Option<OlderDict<'_>>,
 ) -> io::Result<Option<SegmentMeta>> {
     let docs: usize = sources.iter().map(|s| s.meta.doc_count as usize).sum();
-    // The texts of the others are split.
-    if docs - keys.len() > keys.len() / 2 {
+    let is_current = |s: &Arc<MmapSegment>| s.meta.word_rules == WORD_RULES;
+    // The texts of the documents that go are split. A `WordRef` counts the sources in 16 bits.
+    let can_merge = docs - keys.len() <= keys.len() / 2
+        && u16::try_from(sources.len()).is_ok()
+        && sources.iter().all(is_current);
+    if !can_merge {
         return Ok(None);
     }
     let Some(places) = new_places(sources, keys) else {
@@ -69,24 +73,32 @@ pub(super) fn build(
             return Ok(None);
         }
     };
-    let lists = SegmentLists { sources, metas, places };
+    let (in_lists, in_texts) = (AtomicU64::new(0), AtomicU64::new(0));
+    let lists = SegmentLists { sources, metas, places, sum: &in_lists };
     let dict = (!dict.is_empty()).then(|| PackDict::new(&dict));
     let pack = |&(start, end): &(usize, usize)| {
         let mut packer = DocPacker::new(end - start, schema, dict.as_ref());
         let mut lens = Vec::with_capacity(end - start);
-        for doc in read(start..end) {
+        let mut sum = 0u64;
+        for (place, doc) in (start as u32..).zip(read(start..end)) {
             let doc = doc?;
             let fields = [&*doc.title, &*doc.code, &*doc.body];
             if spellings.left.load(Ordering::Relaxed) > 0 {
                 spellings.find_in(fields);
             }
+            let mut field = 0;
             lens.push(fields.map(|text| {
                 let mut len = 0u16;
-                Analyzer::tokenize_raw_lower(text, |_, _| len = len.saturating_add(1));
+                Analyzer::tokenize_raw_lower(text, |_, at| {
+                    len = len.saturating_add(1);
+                    sum = sum.wrapping_add(checksum(place, at << 2 | field));
+                });
+                field += 1;
                 len
             }));
             packer.add(doc);
         }
+        in_texts.fetch_add(sum, Ordering::Relaxed);
         Ok((packer.docs, lens))
     };
     let ranges = partition_count(keys.len(), threads, block_size);
@@ -101,7 +113,23 @@ pub(super) fn build(
     spellings.remove_gone(&mut tables);
     let raw_bytes = keys.iter().map(|k| u64::from(k.raw_bytes)).sum();
     let lists = Lists::Segments(lists);
-    write_segment(raw_bytes, pool, threads, docs, &lens, tables, lists, index_dir, schema).map(Some)
+    let meta =
+        write_segment(raw_bytes, pool, threads, docs, &lens, tables, lists, index_dir, schema)?;
+    // Also when a document has a word more than 65,535 times, as the lists leave the rest out.
+    if in_lists.into_inner() != in_texts.into_inner() {
+        report("they do not fit the texts");
+        return Ok(None);
+    }
+    Ok(Some(meta))
+}
+
+/// Of one word of a document, given by its position as the lists have it. Each word is in one list, so
+/// the sum over all lists is that over all texts, unless a list is damaged.
+#[inline]
+fn checksum(place: u32, position: u32) -> u64 {
+    let key = u64::from(place) << 32 | u64::from(position);
+    let mixed = (key ^ 0x9e37_79b9_7f4a_7c15).wrapping_mul(0xd6e8_feb8_6659_fd93);
+    (mixed ^ mixed >> 32).wrapping_mul(0xd6e8_feb8_6659_fd93)
 }
 
 /// The texts are enough to build all lists again, so a merge goes on, and repairs the index.
@@ -158,6 +186,8 @@ pub(super) struct SegmentLists<'a> {
     metas: Vec<Vec<TermMeta>>,
     /// For each source, the new place of each document.
     places: Vec<Vec<u32>>,
+    /// The `checksum` of all that was read.
+    sum: &'a AtomicU64,
 }
 
 /// Reads one list, a block at a time.
@@ -281,9 +311,15 @@ pub(super) struct MergeRoom {
     /// The new place of the next document of each reader that has one, and its source.
     next: Vec<(u32, usize)>,
     pub(super) positions: Vec<u32>,
+    sum: u64,
 }
 
 impl SegmentLists<'_> {
+    /// As `Lists::finish`.
+    pub(super) fn finish(&self, room: &MergeRoom) {
+        self.sum.fetch_add(room.sum, Ordering::Relaxed);
+    }
+
     /// As `Lists::read`.
     #[inline]
     pub(super) fn read(
@@ -311,6 +347,9 @@ impl SegmentLists<'_> {
             let source_segment = &self.sources[source];
             while place < until {
                 reader.read_positions(source_segment, &mut room.positions);
+                for &position in &room.positions {
+                    room.sum = room.sum.wrapping_add(checksum(place, position));
+                }
                 let [title, code, body] = count_fields(&room.positions).map(|n| n as u16);
                 each(place, Counts { title, code, body }, &room.positions);
                 reader.slot += 1;

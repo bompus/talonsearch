@@ -249,6 +249,7 @@ fn aggregate_meta(segments: &[Arc<MmapSegment>], tombstones: &[SegmentTombstones
             .first()
             .map_or(segment::DOC_STORE_BLOCK_SIZE as u16, |s| s.meta.docstore_block_size),
         raw_bytes,
+        word_rules: 0,
     }
 }
 

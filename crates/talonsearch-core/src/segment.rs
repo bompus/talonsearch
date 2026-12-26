@@ -1,4 +1,4 @@
-use crate::analyzer::Analyzer;
+use crate::analyzer::{Analyzer, WORD_RULES};
 use crate::block_zstd::{Buffer, PackDict, Packer, UnpackDict, KEPT_ROOM};
 use crate::codec::{pack_bm25f_tf, read_varint, write_varint, zstd_decompress_into, ListEncoder};
 use crate::dict::{build_dicts, FrontCodedStrings, InfixDict, TermDict, TermMeta};
@@ -291,6 +291,14 @@ pub struct SegmentMeta {
     pub docstore_block_size: u16,
     /// Size of the documents before compression.
     pub raw_bytes: u64,
+    /// `WORD_RULES` of the program that built the segment. 0 when it did not say.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub(crate) word_rules: u32,
+}
+
+#[expect(clippy::trivially_copy_pass_by_ref, reason = "serde passes a reference")]
+const fn is_zero(n: &u32) -> bool {
+    *n == 0
 }
 
 impl SegmentMeta {
@@ -616,6 +624,13 @@ impl Lists<'_> {
             });
         }
     }
+
+    /// To call when a thread has read its last word.
+    fn finish(&self, room: &MergeRoom) {
+        if let Self::Segments(lists) = self {
+            lists.finish(room);
+        }
+    }
 }
 
 /// What a thread makes of its part of the documents.
@@ -922,6 +937,7 @@ pub fn build_empty_segment(index_dir: &Path, schema: &IndexSchema) -> io::Result
         unique_surfaces: 0,
         docstore_block_size: schema.normalized_docstore_block_size() as u16,
         raw_bytes: 0,
+        word_rules: WORD_RULES,
     };
     fs::write(
         index_dir.join("meta.json"),
@@ -1349,6 +1365,7 @@ fn write_segment(
         unique_surfaces,
         docstore_block_size: block_size as u16,
         raw_bytes,
+        word_rules: WORD_RULES,
     };
     fs::write(
         index_dir.join("meta.json"),
@@ -1777,6 +1794,7 @@ fn encode_final_sharded(
         loop {
             let shard_i = next_shard.fetch_add(1, Ordering::Relaxed);
             if shard_i >= num_shards {
+                source.finish(&room);
                 return Ok::<_, io::Error>(());
             }
             let mut metas = Vec::new();
@@ -3544,6 +3562,7 @@ mod tests {
     use crate::{DocInput, IndexSchema};
     use roaring::RoaringBitmap;
     use std::collections::{BTreeMap, HashMap};
+    use std::ops::Range;
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::sync::{Arc, Barrier};
@@ -3630,6 +3649,12 @@ mod tests {
         dead: Vec<SegmentTombstones>,
         /// The documents that a merge keeps.
         live: Vec<DocInput>,
+    }
+
+    impl Drop for Sources {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
     }
 
     fn random_sources(name: &str, seed: u64) -> Sources {
@@ -3732,7 +3757,6 @@ mod tests {
                     assert_same_files(&built, &merged, &format!("seed {seed}"));
                 }
             }
-            std::fs::remove_dir_all(&sources.dir).unwrap();
             is_from_lists
         };
         let seeds_to_try =
@@ -3750,14 +3774,41 @@ mod tests {
         assert!(merges as u64 > seeds_to_try / 2, "{merges}");
     }
 
+    /// A merge as the engine does it, of the segments as they are on disk now.
+    fn merge_again(sources: &Sources) -> Files {
+        let open = |at| MmapSegment::open(&sources.dir.join(format!("seg_{at}"))).unwrap();
+        let segments: Vec<_> = (0..sources.segments.len()).map(|at| Arc::new(open(at))).collect();
+        let root = sources.dir.join("new");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let names = compact_segments_into_waves(
+            &segments,
+            &sources.dead,
+            &root,
+            &AtomicU64::new(1),
+            &IndexSchema::default(),
+            2,
+            None,
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        assert_eq!(names.len(), 1);
+        files_of(&root.join(&names[0]))
+    }
+
+    fn sources_with(name: &str, docs: Range<usize>) -> (Sources, Files) {
+        let mut all = (1..99).map(|seed| random_sources(name, seed));
+        let is_wanted =
+            |s: &Sources| docs.contains(&s.live.len()) && build_and_merge(s).1.is_some();
+        let sources = all.find(is_wanted).unwrap();
+        let built = files_of(&sources.dir.join("built"));
+        (sources, built)
+    }
+
     #[test]
     fn a_merge_repairs_damaged_word_lists() {
         for file in ["postings.bin", "positions.bin", "dict.zst", "infix.zst"] {
-            let sources = (1..99)
-                .map(|seed| random_sources("damaged", seed))
-                .find(|s| s.live.len() > 500)
-                .unwrap();
-            let (built, _) = build_and_merge(&sources);
+            let (sources, built) = sources_with("damaged", 500..9999);
             for at in 0..sources.segments.len() {
                 let path = sources.dir.join(format!("seg_{at}")).join(file);
                 let mut bytes = std::fs::read(&path).unwrap();
@@ -3766,26 +3817,53 @@ mod tests {
                 bytes[from..].fill(0xff);
                 std::fs::write(&path, bytes).unwrap();
             }
-            let open = |at| MmapSegment::open(&sources.dir.join(format!("seg_{at}")));
-            let segments: Vec<_> =
-                (0..sources.segments.len()).map(|at| Arc::new(open(at).unwrap())).collect();
-            let root = sources.dir.join("new");
-            std::fs::create_dir_all(&root).unwrap();
-            let names = compact_segments_into_waves(
-                &segments,
-                &sources.dead,
-                &root,
-                &AtomicU64::new(1),
-                &IndexSchema::default(),
-                2,
-                None,
-                &AtomicBool::new(false),
-            )
-            .unwrap();
-            assert_eq!(names.len(), 1);
-            assert_same_files(&built, &files_of(&root.join(&names[0])), file);
-            std::fs::remove_dir_all(&sources.dir).unwrap();
+            assert_same_files(&built, &merge_again(&sources), file);
         }
+    }
+
+    #[test]
+    fn a_merge_notices_one_wrong_byte_in_a_list() {
+        let (sources, built) = sources_with("byte", 100..300);
+        for file in ["postings.bin", "positions.bin"] {
+            let path = sources.dir.join("seg_0").join(file);
+            let right = std::fs::read(&path).unwrap();
+            for at in (0..right.len()).step_by(right.len() / 60 + 1) {
+                let mut bytes = right.clone();
+                bytes[at] ^= 1;
+                std::fs::write(&path, bytes).unwrap();
+                assert_same_files(&built, &merge_again(&sources), &format!("{file} at {at}"));
+            }
+            std::fs::write(&path, right).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_merge_keeps_the_length_of_a_document_that_repeats_a_word() {
+        let mut sources = random_sources("repeats", 1);
+        let doc = |id, body: String| DocInput { id, body, ..DocInput::default() };
+        let of_segment = [doc(9000, "again ".repeat(70_000)), doc(9001, "again once".into())];
+        let path = sources.dir.join(format!("seg_{}", sources.segments.len()));
+        build_segment_from_docs(&of_segment, &path, &IndexSchema::default(), 1).unwrap();
+        sources.segments.push(Arc::new(MmapSegment::open(&path).unwrap()));
+        sources.dead.push(SegmentTombstones::empty());
+        sources.live.extend(of_segment);
+        let (built, from_lists) = build_and_merge(&sources);
+        assert!(from_lists.is_none(), "the lists have only 65,535 of the 70,000 places");
+        assert_same_files(&built, &merge_again(&sources), "a repeated word");
+    }
+
+    #[test]
+    fn a_merge_splits_the_texts_of_segments_with_other_words() {
+        let (sources, built) = sources_with("rules", 100..300);
+        let path = sources.dir.join("seg_0/meta.json");
+        let meta = std::fs::read_to_string(&path).unwrap();
+        let of_older = meta.replace("\"word_rules\": 1", "\"word_rules\": 0");
+        assert_ne!(meta, of_older);
+        std::fs::write(&path, of_older).unwrap();
+        // As an older program could have written it: another word in the place of each spelling.
+        std::fs::copy(sources.dir.join("built/dict.zst"), sources.dir.join("seg_0/dict.zst"))
+            .unwrap();
+        assert_same_files(&built, &merge_again(&sources), "older words");
     }
 
     #[test]

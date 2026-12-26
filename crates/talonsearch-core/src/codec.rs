@@ -1192,6 +1192,8 @@ pub fn prepare_block_positions(
         }
     };
 
+    // Two bytes hold at most 128 places. A damaged count must not reserve gigabytes for them.
+    assert!(total_pos as usize <= slice.len() * 64, "a position block is damaged");
     cache.total_positions = total_pos as usize;
     cache.stream_cursor = start + c;
     cache.deltas.reserve(cache.total_positions);

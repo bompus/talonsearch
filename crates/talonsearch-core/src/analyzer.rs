@@ -11,6 +11,11 @@ thread_local! {
     static EXTRA_STEMMER: RefCell<Option<(StemmerMode, Stemmer)>> = const { RefCell::new(None) };
 }
 
+/// Which rules made the words of a segment. A merge takes over the word lists of segments with the
+/// same number, and splits the texts of others again. Raise it with every change of the words or stems
+/// that a text gives.
+pub(crate) const WORD_RULES: u32 = 1;
+
 /// Longest word that `RecentStems` keeps, in bytes.
 const STEM_CACHE_WORD: usize = 23;
 const STEM_CACHE_SLOTS: usize = 2048;
@@ -915,6 +920,24 @@ mod tests {
     use super::*;
 
     /// Every order of three pieces, so each stands first, last, beside a letter and beside a space.
+    #[test]
+    fn other_words_or_stems_get_a_new_number() {
+        let text = "Children's running shoes, children RAN; ran-in 24h 3.5 e-mail o'clock état \
+                    Équipées naïve straße STRASSE Ελλάδα 東京都 mice geese criteria indices leaves \
+                    policies policy's universities relational x2 a_b foo.bar trabajadores niños";
+        let mut hasher = FxHasher::default();
+        for mode in [StemmerMode::English, StemmerMode::None, StemmerMode::Spanish] {
+            let analyzer = Analyzer::new(mode);
+            Analyzer::tokenize_raw_lower(text, |word, at| {
+                hasher.write(word.as_bytes());
+                hasher.write_u32(at);
+                analyzer.with_stem_lower(word, |stem| hasher.write(stem.as_bytes()));
+            });
+        }
+        // When this fails, raise `WORD_RULES` and put the new pair here.
+        assert_eq!((WORD_RULES, hasher.finish()), (1, 13_421_097_758_848_573_654));
+    }
+
     #[test]
     fn words_beside_other_scripts_are_those_of_a_plain_unicode_split() {
         let long = "Ab9".repeat(30);
