@@ -398,7 +398,8 @@ export class TalonHttpClient {
 
   private async requestRaw<T>(method: string, route: string, bodyStr?: string): Promise<T> {
     if (this.unixPool && (bodyStr === undefined || bodyStr.length <= MAX_POOLED_BODY_BYTES)) {
-      const canRetry = method === "GET" || /\/(m?search|complete)$/.test(route);
+      // Not only the end of the route, as an index can be called `search`.
+      const canRetry = method === "GET" || /^\/indexes\/[^/]+\/(m?search|complete)$/.test(route);
       const res = await this.unixPool.request(method, route, bodyStr, this.timeoutMs, canRetry);
       if (res.status >= 200 && res.status < 300) {
         try {

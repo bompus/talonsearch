@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import http.client
 import json
+import re
 import socket
 import threading
 import urllib.parse
@@ -11,6 +12,10 @@ from collections.abc import Iterable, Mapping
 from typing import Any
 
 from ._batch import Doc, DocId, id_list, ids_request, json_batches, read_ids, validate_doc_id
+
+
+# Not only its end, as an index or a document can be called `search`.
+_READ_ROUTE = re.compile(r"/indexes/[^/]+/(search|msearch|complete|ids)")
 
 
 class TalonHttpError(RuntimeError):
@@ -353,7 +358,7 @@ class TalonHttpClient:
             raw_body = body.encode("utf-8")
 
         target = f"{self._prefix}{route}"
-        can_retry = method == "GET" or route.endswith(("/search", "/msearch", "/complete", "/ids"))
+        can_retry = method == "GET" or (method == "POST" and _READ_ROUTE.fullmatch(route) is not None)
         max_attempts = 2 if can_retry else 1
         last_exc: Exception | None = None
         with self._lock:

@@ -163,6 +163,37 @@ test("clients that do not read keep nobody else waiting", async () => {
   expect((await unix.searchIds("big", "*")).ids.length).toBe(600_000);
 }, 30_000);
 
+test("only reads are sent again over a Unix socket", async () => {
+  // It answers the first request of a connection, and closes at the second.
+  const got: string[] = [];
+  const server = net.createServer((socket) => {
+    let count = 0;
+    socket.on("data", (data) => {
+      got.push(String(data).split(" HTTP")[0]!);
+      count += 1;
+      if (count === 1) {
+        socket.write("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}");
+      } else {
+        socket.end();
+      }
+    });
+  });
+  const sock = path.join(dir, "again.sock");
+  await new Promise<void>((resolve) => server.listen(sock, resolve));
+  for (const [call, sent] of [
+    [(c: TalonHttpClient) => c.search("a", "x"), 2],
+    [(c: TalonHttpClient) => c.createIndex("search"), 1],
+    [(c: TalonHttpClient) => c.deleteIndex("complete"), 1],
+  ] as const) {
+    const client = new TalonHttpClient({ unix: sock });
+    await client.health();
+    got.length = 0;
+    await call(client).catch(() => {});
+    expect(got.length, got.join()).toBe(sent);
+  }
+  server.close();
+});
+
 test("an answer that breaks off is an error", async () => {
   const raw = Buffer.from(
     await (

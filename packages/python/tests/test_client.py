@@ -263,6 +263,42 @@ class TalonPythonClientTest(unittest.TestCase):
             thread.join(10)
             client.close()
 
+    def test_only_reads_are_sent_again(self) -> None:
+        """Also for an index or a document that is called like a route."""
+        with socket.socket() as server:
+            server.bind(("127.0.0.1", 0))
+            server.listen()
+            got: list[str] = []
+
+            def serve() -> None:
+                while True:
+                    connection, _ = server.accept()
+                    with connection:
+                        request = connection.recv(65536).split(b" HTTP")[0].decode()
+                        got.append(request)
+                    # Its second attempt, too.
+                    if got[-2:] == ["GET /health"] * 2:
+                        return
+
+            thread = threading.Thread(target=serve, daemon=True)
+            thread.start()
+            client = TalonHttpClient(f"http://127.0.0.1:{server.getsockname()[1]}", timeout=5)
+            for call, sent in [
+                (lambda: client.search_ids("a", "mug"), ["POST /indexes/a/ids"] * 2),
+                (lambda: client.search("ids", "mug"), ["POST /indexes/ids/search"] * 2),
+                (lambda: client.create_index("ids"), ["POST /indexes/ids"]),
+                (lambda: client.create_index("search"), ["POST /indexes/search"]),
+                (lambda: client.delete_index("ids"), ["DELETE /indexes/ids"]),
+                (lambda: client.update("a", "ids", {"x": 1}), ["PATCH /indexes/a/documents/ids"]),
+            ]:
+                got.clear()
+                with self.assertRaises(ConnectionError):
+                    call()
+                self.assertEqual(got, sent)
+            with self.assertRaises(ConnectionError):
+                client.health()
+            thread.join(5)
+
     def test_mapped_native(self) -> None:
         with (
             tempfile.TemporaryDirectory(prefix="talon_py_map_") as tmp,
