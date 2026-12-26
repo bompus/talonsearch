@@ -8,7 +8,7 @@
 | `delete(ids)`         | `DELETE /indexes/:name/documents`            | Ignores IDs that are not stored                     |
 | `sync(docs)`          | `PUT /indexes/:name/documents`, or a session | Afterwards the index holds exactly these documents  |
 
-- **Many documents:** pass a list or anything you can loop over, such as a generator over a database cursor. TypeScript over HTTP also takes async iterables; Go takes slices, and `BeginSync` for streaming. Large inputs are sent in batches. Each batch is written completely or not at all.
+- **Many documents:** pass a list or anything you can loop over, such as a generator over a database cursor. TypeScript over HTTP also takes async iterables; Go takes slices, and `BeginSync` for streaming. Large inputs are sent in batches. Each batch is written completely or not at all, also when the program or the computer stops halfway.
 - **You don't choose a write path:** small batches go through the write-ahead log and large ones become an index segment directly. `flush` and `compact` exist for benchmarks and special cases.
 - **Writes that must survive a power loss:** a finished write survives a crash of the program, but a power loss can undo the last few seconds. Call `persist()` (Go: `Persist`) after a write that matters. It returns once everything written before it is on disk. Calls that arrive together share one disk sync, and other writes and searches go on meanwhile. `sync` does this on its own when it finishes.
 - **Updating a joined field:** to change one part, send every part, or list the parts in `stored` so the engine can rebuild the text.

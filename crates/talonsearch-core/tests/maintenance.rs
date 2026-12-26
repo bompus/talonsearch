@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use talonsearch_core::freeze::freeze;
 use talonsearch_core::parser::parse_query;
 use talonsearch_core::shm::ShmWriter;
 use talonsearch_core::{DocInput, IndexSchema, SearchRequest, TalonEngine};
@@ -37,6 +38,18 @@ fn doc(id: u64, version: u64) -> DocInput {
 
 fn open(dir: &Path) -> TalonEngine {
     TalonEngine::open_or_create(dir, IndexSchema::default()).unwrap()
+}
+
+fn copy_dir(from: &Path, to: &Path) {
+    fs::create_dir_all(to).unwrap();
+    for entry in fs::read_dir(from).unwrap().map(Result::unwrap) {
+        let to = to.join(entry.file_name());
+        if entry.path().is_dir() {
+            copy_dir(&entry.path(), &to);
+        } else {
+            fs::copy(entry.path(), to).unwrap();
+        }
+    }
 }
 
 fn count(eng: &TalonEngine) -> usize {
@@ -207,6 +220,74 @@ fn background_jobs_move_documents_out_of_memory() {
     for id in (0..60_000).step_by(97) {
         assert_eq!(eng.get_doc(id).map(|d| u64::from(d.year)), want.get(&id).copied(), "{id}");
     }
+}
+
+/// A process or a computer can stop at any byte of a write. Then none of that write may be left.
+#[test]
+fn a_write_that_was_stopped_halfway_is_gone_as_a_whole() {
+    let dir = TempDir::new("halves");
+    let from = dir.0.join("from");
+    let eng = open(&from);
+    let state = |eng: &TalonEngine| -> Vec<Option<u64>> {
+        let years = (0..6).map(|id| eng.get_doc(id).map(|d| u64::from(d.year)));
+        let state: Vec<_> = years.collect();
+        assert_eq!(count(eng), state.iter().flatten().count());
+        state
+    };
+    // Some of what the writes replace and delete is in a segment.
+    eng.ingest_segment_from_docs(&[doc(0, 1), doc(1, 1), doc(2, 1)], 1).unwrap();
+    let log = from.join("l0.wal");
+    let mut ends = vec![(0, state(&eng))];
+    let with_key = DocInput { key: "k".into(), extra: r#"{"a":1}"#.into(), ..doc(4, 2) };
+    for write in 0..4 {
+        match write {
+            0 => drop(eng.upsert_batch_live(vec![doc(0, 2), doc(3, 2), with_key.clone()]).unwrap()),
+            1 => drop(eng.delete_batch_live(&[1, 3, 0]).unwrap()),
+            2 => eng.upsert_live(doc(1, 3)).unwrap(),
+            _ => drop(eng.upsert_batch_live(vec![doc(5, 4), doc(2, 4)]).unwrap()),
+        }
+        ends.push((fs::metadata(&log).unwrap().len() as usize, state(&eng)));
+    }
+    drop(eng);
+    let generation = freeze(&from, &dir.0.join("frozen")).unwrap().generation;
+    let whole = fs::read(&log).unwrap();
+    let check_cut = |cut: usize, to: &Path| {
+        // After a power loss, there can be zeros where the rest was.
+        for zeros in [0, whole.len() - cut] {
+            let left = [&whole[..cut], &vec![0; zeros]].concat();
+            // Zeros can be what was there.
+            let same = left.iter().zip(&whole).take_while(|(a, b)| a == b).count();
+            let (_, wanted) = ends.iter().rfind(|(end, _)| *end <= same).unwrap();
+            let _ = fs::remove_dir_all(to);
+            copy_dir(&from, &to.join("ix"));
+            let ix = to.join("ix");
+            fs::write(ix.join("l0.wal"), &left).unwrap();
+            // The writer had published all of it before the power was lost, or none of it.
+            for published in [whole.len() as u64, 0] {
+                drop(ShmWriter::open_or_create(&ix.join("state.shm"), generation, published));
+                let live = TalonEngine::open_read_only_live(&ix).unwrap();
+                assert_eq!(state(&live), *wanted, "a reader, {cut}, {zeros}, {published}");
+            }
+            if cut % 7 == 0 {
+                freeze(&ix, &to.join("backup")).unwrap();
+                assert_eq!(state(&open(&to.join("backup"))), *wanted, "a backup, {cut}, {zeros}");
+            }
+            let eng = open(&ix);
+            assert_eq!(state(&eng), *wanted, "the writer, {cut}, {zeros}");
+            if cut % 7 == 0 {
+                eng.upsert_live(doc(3, 9)).unwrap();
+                let after = state(&eng);
+                drop(eng);
+                assert_eq!(state(&open(&ix)), after, "what was written next, {cut}, {zeros}");
+            }
+        }
+    };
+    std::thread::scope(|threads| {
+        for first in 0..8 {
+            let (check_cut, to, all) = (&check_cut, dir.0.join(first.to_string()), whole.len());
+            threads.spawn(move || (first..=all).step_by(8).for_each(|cut| check_cut(cut, &to)));
+        }
+    });
 }
 
 /// A reader opened between the new WAL and its publication must not take the old WAL's length for

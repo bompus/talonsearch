@@ -1,6 +1,6 @@
 //! A frozen copy of an index, taken while another process may be writing to it.
 
-use crate::memtable::whole_frames;
+use crate::memtable::whole_writes;
 use crate::schema::IndexSchema;
 use crate::segment::SEGMENT_FILES;
 use crate::shm::{ShmReader, ShmWriter};
@@ -124,7 +124,7 @@ fn try_freeze(root: &Path, to: &Path) -> io::Result<Option<Frozen>> {
     if read_manifest(root)? != read || length.is_none() && published(root) != before {
         return Ok(None);
     }
-    let whole = whole_frames(&log);
+    let whole = whole_writes(&log);
     // What was published is whole, also when more follows it.
     let least = before.filter(|b| b.0 == manifest.generation).map_or(0, |b| b.1);
     if (whole as u64) < least {
@@ -156,7 +156,7 @@ pub fn inspect(frozen: &Path) -> io::Result<Contents> {
     let generation = EngineCore::read_manifest(frozen)?.generation;
     let log = fs::read(frozen.join("l0.wal"))?;
     let length = log.len() as u64;
-    if whole_frames(&log) != log.len() {
+    if whole_writes(&log) != log.len() {
         return Err(io::Error::new(ErrorKind::InvalidData, "l0.wal is damaged"));
     }
     drop(log);

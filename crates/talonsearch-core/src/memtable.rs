@@ -27,6 +27,9 @@ const WAL_TAG_UPSERT: u8 = 1;
 const WAL_TAG_DELETE: u8 = 2;
 /// Upsert carrying a string key or stored extra fields.
 const WAL_TAG_UPSERT_EXT: u8 = 3;
+/// Added to the tag of each frame of a write but the last. What is left of a write that was stopped
+/// halfway ends in such a frame, and is not read.
+const WAL_MORE: u8 = 0x80;
 
 #[derive(Serialize, Deserialize)]
 struct WalExtDoc<D, S> {
@@ -43,14 +46,15 @@ fn wal_frame_size(doc: &DocInput) -> usize {
     text + text / 16 + 192
 }
 
-fn push_wal_doc(out: &mut Vec<u8>, doc: &DocInput) -> std::io::Result<()> {
+/// `more` is `WAL_MORE`, or 0 for the last document of a write.
+fn push_wal_doc(out: &mut Vec<u8>, doc: &DocInput, more: u8) -> std::io::Result<()> {
     if doc.key.is_empty() && doc.extra.is_empty() {
-        return push_wal_frame(out, WAL_TAG_UPSERT, |out| {
+        return push_wal_frame(out, WAL_TAG_UPSERT | more, |out| {
             serde_json::to_writer(out, doc).map_err(std::io::Error::other)
         });
     }
     let ext = WalExtDoc { doc, key: &doc.key, extra: &doc.extra };
-    push_wal_frame(out, WAL_TAG_UPSERT_EXT, |out| {
+    push_wal_frame(out, WAL_TAG_UPSERT_EXT | more, |out| {
         serde_json::to_writer(out, &ext).map_err(std::io::Error::other)
     })
 }
@@ -388,7 +392,7 @@ struct Wal {
 }
 
 impl Wal {
-    /// Hands whole frames to the operating system, or leaves the file as it was.
+    /// Hands whole writes to the operating system, or leaves the file as it was.
     fn append(&mut self, frames: &[u8]) -> std::io::Result<()> {
         if self.damaged {
             return Err(std::io::Error::other(
@@ -478,9 +482,9 @@ impl WalLog {
         Ok(w.len)
     }
 
-    /// Appends whole frames copied from another log, and returns the new length.
+    /// Appends whole writes copied from another log, and returns the new length.
     pub(crate) fn copy(&self, frames: &[u8]) -> std::io::Result<u64> {
-        if whole_frames(frames) != frames.len() {
+        if whole_writes(frames) != frames.len() {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
                 "the write-ahead log is damaged",
@@ -632,23 +636,39 @@ impl fmt::Debug for L0Memtable {
 
 /// The tag and content of the frame that `raw` starts with, if it is whole and undamaged.
 fn first_frame(raw: &[u8]) -> Option<(u8, &[u8])> {
-    let head = raw.get(..9)?;
+    let head = raw.get(..WAL_FRAME_HEAD)?;
     let len = u32::from_le_bytes(head[..4].try_into().ok()?) as usize;
     let crc = u32::from_le_bytes(head[4..8].try_into().ok()?);
-    let payload = raw[9..].get(..len)?;
+    let payload = raw[WAL_FRAME_HEAD..].get(..len)?;
     let mut h = Crc32::new();
     h.update(&head[8..]);
     h.update(payload);
     (h.finalize() == crc).then_some((head[8], payload))
 }
 
-/// How many bytes the whole, undamaged frames at the start of a WAL take.
-pub(crate) fn whole_frames(raw: &[u8]) -> usize {
-    let mut c = 0;
-    while let Some((_, payload)) = first_frame(&raw[c..]) {
-        c += 9 + payload.len();
+/// The tags and contents of the frames of all whole, undamaged writes at the start of a WAL, and how
+/// many bytes they take.
+fn frames_of_writes(raw: &[u8]) -> (Vec<(u8, &[u8])>, usize) {
+    let (mut frames, mut at) = (Vec::new(), 0);
+    let mut whole = (0, 0);
+    while let Some((tag, payload)) = first_frame(&raw[at..]) {
+        let kind = tag & !WAL_MORE;
+        if !matches!(kind, WAL_TAG_UPSERT | WAL_TAG_UPSERT_EXT | WAL_TAG_DELETE) {
+            break;
+        }
+        frames.push((kind, payload));
+        at += WAL_FRAME_HEAD + payload.len();
+        if tag == kind {
+            whole = (frames.len(), at);
+        }
     }
-    c
+    frames.truncate(whole.0);
+    (frames, whole.1)
+}
+
+/// How many bytes the whole, undamaged writes at the start of a WAL take.
+pub(crate) fn whole_writes(raw: &[u8]) -> usize {
+    frames_of_writes(raw).1
 }
 
 impl L0Memtable {
@@ -743,7 +763,7 @@ impl L0Memtable {
         Ok((mem.newest(), ids.into_iter().collect(), committed_offset))
     }
 
-    /// Applies the whole, undamaged frames at the start of `raw`, adds the document IDs they name
+    /// Applies the whole, undamaged writes at the start of `raw`, adds the document IDs they name
     /// to `ids` and returns how many bytes they take. `newest` has them.
     pub(crate) fn apply_frames(
         &self,
@@ -766,15 +786,7 @@ impl L0Memtable {
             }
             group.finish()
         };
-        let mut c = 0usize;
-        let mut frames = Vec::new();
-        while let Some((tag, payload)) = first_frame(&raw[c..]) {
-            c += 9 + payload.len();
-            if !matches!(tag, WAL_TAG_UPSERT | WAL_TAG_UPSERT_EXT | WAL_TAG_DELETE) {
-                break;
-            }
-            frames.push((tag, payload));
-        }
+        let (frames, len) = frames_of_writes(raw);
         let mut apply = |group| {
             self.apply_changes(vec![group], |id| ids.push(id));
             #[cfg(test)]
@@ -805,7 +817,7 @@ impl L0Memtable {
                 apply(helper.and_then(|h| h.recv().ok()).unwrap_or_else(|| prepare(group)));
             }
         });
-        c
+        len
     }
 
     /// In this order, as one change, which only `newest` has.
@@ -966,25 +978,30 @@ impl L0Memtable {
     /// Batches of `>= 64` documents tokenize and serialize in parallel while preserving input order.
     pub fn insert_batch(&self, docs: Vec<DocInput>, schema: &IndexSchema) -> std::io::Result<u64> {
         let avgdl = self.avgdl();
-        let prepare = |docs: Vec<DocInput>| {
+        // `after` is how many documents of the batch follow these.
+        let prepare = |docs: Vec<DocInput>, after: usize| {
             let bytes = docs.iter().map(wal_frame_size).sum();
             let mut frames = Vec::with_capacity(bytes);
             let mut group = Group::new(schema, avgdl, bytes);
+            let mut left = after + docs.len();
             for doc in docs {
-                push_wal_doc(&mut frames, &doc)?;
+                left -= 1;
+                push_wal_doc(&mut frames, &doc, if left > 0 { WAL_MORE } else { 0 })?;
                 group.add(doc);
             }
             Ok((frames, group.finish()))
         };
         let (frames, groups) = if docs.len() >= 64 {
             crate::maintenance::POOL_HAS_WRITTEN.store(true, Ordering::Relaxed);
-            let size = group_size(docs.len());
+            let (all, size) = (docs.len(), group_size(docs.len()));
+            let after = |n: usize| all.saturating_sub((n + 1) * size);
+            let groups = docs.into_par_iter().chunks(size).enumerate();
             let prepared: std::io::Result<Vec<(Vec<u8>, Prepared)>> =
-                docs.into_par_iter().chunks(size).map(prepare).collect();
+                groups.map(|(n, docs)| prepare(docs, after(n))).collect();
             let (frames, groups): (Vec<_>, _) = prepared?.into_iter().unzip();
             (frames.concat(), groups)
         } else {
-            let (frames, group) = prepare(docs)?;
+            let (frames, group) = prepare(docs, 0)?;
             (frames, vec![group])
         };
         let mut wal = self.wal.wal.lock();
@@ -996,8 +1013,9 @@ impl L0Memtable {
     /// Append a batch of CRC32-framed Deletes under one WAL flush and one memtable lock.
     pub fn delete_batch(&self, doc_ids: &[u64]) -> std::io::Result<u64> {
         let mut frames = Vec::with_capacity(doc_ids.len() * (WAL_FRAME_HEAD + 8));
-        for id in doc_ids {
-            push_wal_frame(&mut frames, WAL_TAG_DELETE, |out| {
+        for (n, id) in doc_ids.iter().enumerate() {
+            let more = if n + 1 < doc_ids.len() { WAL_MORE } else { 0 };
+            push_wal_frame(&mut frames, WAL_TAG_DELETE | more, |out| {
                 out.extend_from_slice(&id.to_le_bytes());
                 Ok(())
             })?;
@@ -2327,13 +2345,16 @@ mod tests {
             DocInput { key: "k-é".into(), extra: r#"{"price":1}"#.into(), ..plain.clone() };
         let json = r#"{"id":7,"tenant_id":0,"category":"","status":"","year":0,"code":"","title":"Zürich \"a\"\n","body":""}"#;
         let ext = format!(r#"{{"doc":{json},"key":"k-é","extra":"{{\"price\":1}}"}}"#);
-        let mut pair = Vec::new();
-        for (tag, payload) in [(1, json), (3, ext.as_str())] {
-            let summed = [&[tag], payload.as_bytes()].concat();
-            pair.extend((payload.len() as u32).to_le_bytes());
-            pair.extend(crc32fast::hash(&summed).to_le_bytes());
-            pair.extend(summed);
-        }
+        let pair = |last| {
+            let mut pair = Vec::new();
+            for (tag, payload) in [(0x81, json), (if last { 3 } else { 0x83 }, ext.as_str())] {
+                let summed = [&[tag], payload.as_bytes()].concat();
+                pair.extend((payload.len() as u32).to_le_bytes());
+                pair.extend(crc32fast::hash(&summed).to_le_bytes());
+                pair.extend(summed);
+            }
+            pair
+        };
         let path = std::env::temp_dir().join(format!("talon_frames_{}.wal", std::process::id()));
         for pairs in [1, 40] {
             let _ = std::fs::remove_file(&path);
@@ -2342,7 +2363,8 @@ mod tests {
                 L0Memtable::open_with_mode(Some(&path), true, u64::MAX, &schema, [1.0; 3]).unwrap();
             let docs = (0..pairs).flat_map(|_| [plain.clone(), mapped.clone()]).collect();
             mem.insert_batch(docs, &schema).unwrap();
-            assert!(std::fs::read(&path).unwrap() == pair.repeat(pairs));
+            let wanted = [pair(false).repeat(pairs - 1), pair(true)].concat();
+            assert!(std::fs::read(&path).unwrap() == wanted);
         }
         std::fs::remove_file(&path).unwrap();
     }

@@ -195,7 +195,7 @@ Errors are `{"ok":false,"code":"<machine_code>","error":"<message>"}`.
 ## Limits, Durability & Semantics
 - **No authentication:** the server listens on `127.0.0.1:7700`. Put `talonsearch/handler` (with `authorize`) or a reverse proxy in front before exposing it.
 - **One writer:** opening an index for writing takes a lock. Any number of `openReadOnlyLive` readers work beside it.
-- **Durability:** a finished write survives a crash of the program but not a power loss. `persist()` returns once every earlier write is on disk; `sync` does that itself. Flushing and merging run in the background; you need not call `flush` or `compact`.
+- **Durability:** a finished write survives a crash of the program but not a power loss. One that was stopped halfway leaves nothing behind. `persist()` returns once every earlier write is on disk; `sync` does that itself. Flushing and merging run in the background; you need not call `flush` or `compact`.
 - **IDs in TypeScript / HTTP:** `0 <= id <= Number.MAX_SAFE_INTEGER` (`MAX_SAFE_DOC_ID`). A larger number is refused, since JavaScript may have rounded it. For larger IDs, create the index with `id_type: "string"` and use text everywhere. Over HTTP the server does the check, because `TalonHttpClient` sends `Content-Type: application/json; numbers=javascript`; send that too from your own JavaScript. Other clients can use all 64 bits, but JavaScript reads such IDs rounded.
 - `total_hits` can be too low, because a search stops early. Pass `need_exact_total: true` for page counts.
 - Several words mean OR. Write `a AND b`, or `require_all: true` in a structured query. Several `*parts*` mean AND. Nested parentheses and mixed clauses (`"phrase" AND term`) are not supported.
