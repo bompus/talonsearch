@@ -55,6 +55,11 @@ impl UnpackDict {
 /// What blocks are unpacked into.
 pub(crate) type Buffer = Vec<u8>;
 
+/// For an empty buffer. Fails when there is no memory for it.
+pub(crate) fn make_room(out: &mut Buffer, room: usize) -> bool {
+    out.try_reserve(room).is_ok()
+}
+
 /// Replaces what is in `out` and writes no more than its capacity.
 pub(crate) fn unpack(packed: &[u8], dict: Option<&UnpackDict>, out: &mut Buffer) -> bool {
     thread_local! {

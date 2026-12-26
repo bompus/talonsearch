@@ -213,13 +213,31 @@ pub(crate) struct Buffer {
     len: usize,
 }
 
+/// For an empty buffer. Fails when there is no memory for it.
+pub(crate) fn make_room(out: &mut Buffer, room: usize) -> bool {
+    if out.capacity() >= room {
+        return true;
+    }
+    let Some(more) = room.checked_next_power_of_two().and_then(Buffer::new) else {
+        return false;
+    };
+    *out = more;
+    true
+}
+
 impl Buffer {
-    pub(crate) fn with_capacity(room: usize) -> Self {
+    fn new(room: usize) -> Option<Self> {
         let slot = if (1..=SLOT).contains(&room) { SLOTS.lock().pop() } else { None };
-        let place = slot.map(Place::Slot).or_else(|| {
-            (room > 0).then(|| Place::Own(MmapMut::map_anon(room).expect("out of memory")))
-        });
-        Self { place, room, len: 0 }
+        let place = match slot {
+            Some(slot) => Some(Place::Slot(slot)),
+            None if room > 0 => Some(Place::Own(MmapMut::map_anon(room).ok()?)),
+            None => None,
+        };
+        Some(Self { place, room, len: 0 })
+    }
+
+    pub(crate) fn with_capacity(room: usize) -> Self {
+        Self::new(room).expect("out of memory")
     }
 
     fn room_mut(&mut self) -> &mut [u8] {
@@ -243,13 +261,6 @@ impl Buffer {
 
     pub(crate) fn clear(&mut self) {
         self.len = 0;
-    }
-
-    /// For an empty buffer.
-    pub(crate) fn reserve(&mut self, room: usize) {
-        if self.capacity() < room {
-            *self = Self::with_capacity(room.next_power_of_two());
-        }
     }
 }
 

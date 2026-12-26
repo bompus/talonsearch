@@ -11,13 +11,12 @@ mod bun;
 pub(crate) mod frames;
 
 #[cfg(bun_zstd)]
-pub(crate) use bun::{unpack, Buffer, PackDict, Packer, UnpackDict};
+pub(crate) use bun::{make_room, unpack, Buffer, PackDict, Packer, UnpackDict};
 #[cfg(not(bun_zstd))]
-pub(crate) use c::{unpack, Buffer, PackDict, Packer, UnpackDict};
+pub(crate) use c::{make_room, unpack, Buffer, PackDict, Packer, UnpackDict};
 
-/// A `Buffer` with more room is freed after its use, so that no thread keeps 16 MiB for a rare block.
-/// With C, that is never.
-pub(crate) const KEPT_ROOM: usize = if cfg!(bun_zstd) { 4 << 20 } else { isize::MAX as usize };
+/// A `Buffer` with more room is freed after its use, so that no thread keeps the room of a rare large block.
+pub(crate) const KEPT_ROOM: usize = 4 << 20;
 
 const LEVEL: i32 = 9;
 /// Blocks are about 6 KiB. Larger tables would take 100 times the memory in each thread.

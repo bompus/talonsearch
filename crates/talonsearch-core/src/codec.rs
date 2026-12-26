@@ -1,4 +1,4 @@
-use crate::block_zstd::{unpack, Buffer, UnpackDict};
+use crate::block_zstd::{make_room, unpack, Buffer, UnpackDict};
 use crate::dict::TermMeta;
 use crate::query::profile::count_position_block;
 use crate::schema::IndexSchema;
@@ -58,24 +58,35 @@ const TF_FLAG_DOC_PFOR: u8 = 0x40;
 const TF_FLAG_TF_PFOR: u8 = 0x80;
 const MAX_PFOR_EXC: usize = 32;
 
-/// Unpacks a block of `docstore.bin` into `out`, with up to 16 MiB of room.
+/// Bytes that one packed byte stands for at most: four of them can be a block of 128 KiB.
+const MOST_PER_PACKED_BYTE: usize = 32 * 1024;
+
+/// Unpacks a block of `docstore.bin` into `out`. Room is made for the size that the block records, unless
+/// so few packed bytes cannot have it. Of that room, only what is written takes memory.
 pub(crate) fn zstd_decompress_into(
     src: &[u8],
     dict: Option<&UnpackDict>,
     out: &mut Buffer,
 ) -> bool {
     out.clear();
-    let expected = match zstd::zstd_safe::get_frame_content_size(src) {
-        Ok(Some(sz)) if sz <= 16 * 1024 * 1024 => sz as usize,
-        _ => (src.len().saturating_mul(6)).clamp(4096, 512 * 1024),
-    };
-    out.reserve(expected);
-    if unpack(src, dict, out) {
-        return true;
+    let most = src.len().saturating_mul(MOST_PER_PACKED_BYTE);
+    if let Ok(Some(size)) = zstd::zstd_safe::get_frame_content_size(src) {
+        let size = usize::try_from(size).unwrap_or(usize::MAX);
+        return size <= most && make_room(out, size) && unpack(src, dict, out);
     }
-    out.clear();
-    out.reserve((expected * 4).clamp(64 * 1024, 16 * 1024 * 1024));
-    unpack(src, dict, out)
+    // A block that records no size.
+    let mut room = src.len().saturating_mul(6).clamp(4096, 512 * 1024);
+    while make_room(out, room) {
+        if unpack(src, dict, out) {
+            return true;
+        }
+        if room >= most {
+            break;
+        }
+        out.clear();
+        room = room.saturating_mul(4).min(most);
+    }
+    false
 }
 
 /// Precomputed BM25F TF-saturation table for 6-bit log-quantized pseudo-TF (indices 0..64).
@@ -1299,6 +1310,7 @@ pub fn extract_doc_positions(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::block_zstd::Packer;
 
     #[test]
     fn a_word_in_every_doc_still_scores() {
@@ -1438,5 +1450,36 @@ mod tests {
             prev_last = hdr.last_doc;
         }
         assert!((3..40).contains(&blocks), "{blocks}");
+    }
+
+    /// Blocks of any size come back, also those that an earlier version wrote. A block that is damaged, or
+    /// records a size that it cannot have, does not.
+    #[test]
+    fn unpacks_large_blocks_and_refuses_a_size_that_a_block_cannot_have() {
+        let mut out = Buffer::default();
+        let mut packer = Packer::new(None);
+        for (text, times) in [("a", 17 << 20), ("some words, ", 2 << 20), ("x", 1)] {
+            let raw = text.repeat(times).into_bytes();
+            let mut packed = Vec::with_capacity(zstd::zstd_safe::compress_bound(raw.len()));
+            assert!(packer.pack(&raw, &mut packed));
+            // The second records no size.
+            let packed = [packed, zstd::encode_all(&raw[..], 3).unwrap()];
+            assert_eq!(zstd::zstd_safe::get_frame_content_size(&packed[1]).ok().flatten(), None);
+            for packed in &packed {
+                assert!(zstd_decompress_into(packed, None, &mut out), "{times}");
+                assert!(out[..] == raw[..], "{times}");
+                assert!(!zstd_decompress_into(&packed[..packed.len() - 1], None, &mut out));
+            }
+        }
+        // One packed byte, and a size of 1 GiB or of 2^60 in 8 bytes.
+        for size in [1u64 << 30, 1 << 60] {
+            let mut lie = vec![0x28, 0xb5, 0x2f, 0xfd, 0xe0];
+            lie.extend(size.to_le_bytes());
+            lie.extend([0x0b, 0, 0, b'a']);
+            assert_eq!(zstd::zstd_safe::get_frame_content_size(&lie).unwrap(), Some(size));
+            let mut out = Buffer::default();
+            assert!(!zstd_decompress_into(&lie, None, &mut out));
+            assert_eq!(out.capacity(), 0);
+        }
     }
 }
