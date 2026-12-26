@@ -112,14 +112,15 @@ test("refuses the whole search when one index cannot be searched", async () => {
   for (const [body, status, code, error] of [
     [{ q }, 400, "invalid_query", "missing `indexes`; expected"],
     [{ q, index: ["y2025"] }, 400, "invalid_query", "did you mean `indexes`?"],
-    [{ q, indexes: "y2025" }, 400, "invalid_query", "must be a list of names"],
+    [{ q, indexes: "y2025" }, 400, "invalid_query", "expected `indexes` to be a list of names"],
     [{ q, indexes: [] }, 400, "invalid_query", "1 to 64 indexes"],
+    [{ q, indexes: Array(65).fill("gone") }, 400, "invalid_query", "1 to 64 indexes"],
     [{ q, indexes: ["y2025", "y2025"] }, 400, "invalid_query", "'y2025' is named twice"],
     [{ q, indexes: ["y2025", "other"] }, 400, "invalid_query", "their `fields` differs"],
     [{ q, indexes: ["y2025", "gone"] }, 404, "index_not_found", "'gone' not found"],
     [{ q, indexes: ["y20*"] }, 404, "index_not_found", "'y20*' not found"],
     [{ q, indexes: ["y2025"], limt: 3 }, 400, "invalid_query", "did you mean `limit`?"],
-    [["y2025"], 400, "invalid_query", "invalid JSON object"],
+    [["y2025"], 400, "invalid_query", 'expected {"indexes":['],
   ] as const) {
     const refused = await search(body);
     expect([refused.status, refused.code]).toEqual([status, code]);

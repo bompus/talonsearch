@@ -7,30 +7,89 @@ use crate::{
     method_not_allowed, parse_complete_body, parse_http_search_body, refuse, spelling_hint,
     write_json_err, write_search_response_json, HttpReply, IndexRegistry,
 };
+use serde::de::{Error, MapAccess, SeqAccess, Visitor};
+use serde::{Deserialize, Deserializer};
 use serde_json::{Map, Value};
+use std::fmt;
 use std::time::Instant;
-use talonsearch_core::SeveralIndexes;
+use talonsearch_core::{SeveralIndexes, MAX_INDEXES};
 
 /// The index that their times are under in `GET /metrics`. It cannot be the name of an index.
 pub(crate) const NAME: &str = "*";
 
-/// Splits a body into the names in `indexes` and the rest, which is that of a search in one index.
-fn names_and_rest(body: &[u8]) -> Result<(Vec<String>, Vec<u8>), String> {
-    let mut fields: Map<String, Value> =
-        serde_json::from_slice(body).map_err(|e| format!("invalid JSON object: {e}"))?;
-    let example = r#"expected {"indexes":["first","second"],"q":"..."}"#;
-    let names = fields.remove("indexes").ok_or_else(|| {
-        match fields
-            .keys()
-            .find_map(|k| spelling_hint(&format!("unknown field `{k}`, expected `indexes`")))
-        {
-            Some(hint) => format!("missing `indexes`: {hint}"),
-            None => format!("missing `indexes`; {example}"),
+/// The names in `indexes`. Reading stops at the first one too many.
+struct Names(Vec<String>);
+
+impl<'de> Deserialize<'de> for Names {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct List;
+        impl<'de> Visitor<'de> for List {
+            type Value = Names;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("`indexes` to be a list of names")
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut list: A) -> Result<Names, A::Error> {
+                let mut names = Vec::new();
+                while let Some(name) = list.next_element()? {
+                    if names.len() == MAX_INDEXES {
+                        let why = format!(
+                            "a search takes 1 to {MAX_INDEXES} indexes; this one names more"
+                        );
+                        return Err(A::Error::custom(why));
+                    }
+                    names.push(name);
+                }
+                Ok(Names(names))
+            }
         }
-    })?;
-    let names = serde_json::from_value(names)
-        .map_err(|_| format!("`indexes` must be a list of names; {example}"))?;
-    Ok((names, serde_json::to_vec(&fields).map_err(|e| e.to_string())?))
+        d.deserialize_seq(List)
+    }
+}
+
+/// A body: the names in `indexes`, and the rest, which is that of a search in one index.
+struct NamesAndRest(Option<Names>, Map<String, Value>);
+
+impl<'de> Deserialize<'de> for NamesAndRest {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct Object;
+        impl<'de> Visitor<'de> for Object {
+            type Value = NamesAndRest;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str(EXAMPLE)
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<NamesAndRest, A::Error> {
+                let (mut names, mut rest) = (None, Map::new());
+                while let Some(key) = map.next_key::<String>()? {
+                    if key != "indexes" {
+                        rest.insert(key, map.next_value()?);
+                    } else if names.replace(map.next_value()?).is_some() {
+                        return Err(A::Error::duplicate_field("indexes"));
+                    }
+                }
+                Ok(NamesAndRest(names, rest))
+            }
+        }
+        d.deserialize_map(Object)
+    }
+}
+
+const EXAMPLE: &str = r#"{"indexes":["first","second"],"q":"..."}"#;
+
+fn names_and_rest(body: &[u8]) -> Result<(Vec<String>, Vec<u8>), String> {
+    let NamesAndRest(names, rest) =
+        serde_json::from_slice(body).map_err(|e| format!("invalid search JSON: {e}"))?;
+    let Some(Names(names)) = names else {
+        let hint = |k: &String| spelling_hint(&format!("unknown field `{k}`, expected `indexes`"));
+        return Err(rest.keys().find_map(hint).map_or_else(
+            || format!("missing `indexes`; expected {EXAMPLE}"),
+            |hint| format!("missing `indexes`: {hint}"),
+        ));
+    };
+    Ok((names, serde_json::to_vec(&rest).map_err(|e| e.to_string())?))
 }
 
 pub(crate) fn dispatch(
@@ -95,5 +154,23 @@ pub(crate) fn dispatch(
             write_json_err(out, "invalid_query", &msg);
             refuse(reg)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_no_more_names_than_a_search_can_have() {
+        let body = |names: &str| format!(r#"{{"q":"mug","indexes":[{names}],"limit":3}}"#);
+        let (names, rest) = names_and_rest(body(&["\"a\""; 64].join(",")).as_bytes()).unwrap();
+        assert_eq!((names.len(), rest.as_slice()), (64, br#"{"limit":3,"q":"mug"}"#.as_slice()));
+        // What follows the 65th name is not read: it is no JSON.
+        let endless = ["\"none\"", &",\"none\"".repeat(64), ", then !!"].concat();
+        let why = names_and_rest(body(&endless).as_bytes()).unwrap_err();
+        assert!(why.contains("a search takes 1 to 64 indexes; this one names more"), "{why}");
+        let twice = names_and_rest(br#"{"indexes":["a"],"indexes":["b"],"q":"mug"}"#).unwrap_err();
+        assert!(twice.contains("duplicate field `indexes`"), "{twice}");
     }
 }
