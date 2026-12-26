@@ -223,16 +223,32 @@ pub(crate) fn prometheus(reg: &IndexRegistry) -> String {
     let help = "1 while an index filled from a database may be behind it.";
     family("talonsearch_index_stale", "gauge", help, &stale);
 
-    if reg.cluster.is_some() {
-        let copies: Vec<_> =
-            sizes.iter().zip(&indexes).map(|((l, _), (_, s))| (l.clone(), s.copies())).collect();
-        let of = |value: &dyn Fn(&(usize, u64)) -> f64| -> Vec<(String, f64)> {
-            copies.iter().map(|(l, c)| (l.clone(), value(c))).collect()
-        };
-        let help = "Servers that have asked for this index in the last two minutes.";
-        family("talonsearch_copies", "gauge", help, &of(&|c| c.0 as f64));
-        let help = "Bytes of replaced files that are kept for servers still copying them.";
-        family("talonsearch_kept_for_copies_bytes", "gauge", help, &of(&|c| c.1 as f64));
+    if let Some(cluster) = &reg.cluster {
+        if reg.leader().is_some() {
+            let copies = cluster.copying.health();
+            let label = |index: &str| format!("{{index=\"{index}\"}}");
+            let behind: Vec<_> =
+                copies.iter().filter_map(|c| Some((label(&c.index), c.behind_seconds?))).collect();
+            let help = "The copy has every write that the leader had taken this long ago.";
+            family("talonsearch_copy_behind_seconds", "gauge", help, &behind);
+            let failures: Vec<_> =
+                copies.iter().map(|c| (label(&c.index), c.failures as f64)).collect();
+            let help = "Times that following the leader failed. Each is tried again.";
+            family("talonsearch_copy_failures_total", "counter", help, &failures);
+        } else {
+            let copies: Vec<_> = sizes
+                .iter()
+                .zip(&indexes)
+                .map(|((l, _), (_, s))| (l.clone(), s.copies()))
+                .collect();
+            let of = |value: &dyn Fn(&(usize, u64)) -> f64| -> Vec<(String, f64)> {
+                copies.iter().map(|(l, c)| (l.clone(), value(c))).collect()
+            };
+            let help = "Servers that have asked for this index in the last two minutes.";
+            family("talonsearch_copies", "gauge", help, &of(&|c| c.0 as f64));
+            let help = "Bytes of replaced files that are kept for servers still copying them.";
+            family("talonsearch_kept_for_copies_bytes", "gauge", help, &of(&|c| c.1 as f64));
+        }
     }
 
     let jobs: Vec<_> = indexes

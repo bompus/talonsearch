@@ -10,16 +10,17 @@
 //! Copies ask, so one that is slow or gone holds nothing up here. A connection that has given the
 //! secret gets a thread of its own, or requests that wait for a write would take those of searches.
 
+use crate::copy::{CopyHealth, Copying};
 use crate::{write_json_err, IndexRegistry, ServeOutcome, Served, WorkerScratch};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::io::{ErrorKind, Write};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use talonsearch_core::{CopyPosition, CopyState, COPY_FORMAT, KEEP_FOR};
+use talonsearch_core::{CopyPosition, CopyState, IndexSchema, COPY_FORMAT, KEEP_FOR};
 
 /// The most that one answer has of a file or a log.
-const PART: usize = 4 << 20;
+pub(crate) const PART: usize = 4 << 20;
 /// How long a leader reads files for their checksums before it asks the copy to come back.
 const STATE_WITHIN: Duration = Duration::from_secs(3);
 /// How long a leader waits for a write before it says that there was none.
@@ -28,7 +29,7 @@ const WAIT: Duration = Duration::from_secs(1);
 const GATHER: Duration = Duration::from_millis(1);
 const MIN_SECRET: usize = 16;
 /// Comes before the bytes of a log.
-const LOG_HEAD: usize = 32;
+pub(crate) const LOG_HEAD: usize = 32;
 
 /// What only the servers of a cluster know. It is never shown.
 #[derive(Clone)]
@@ -41,6 +42,10 @@ impl fmt::Debug for Secret {
 }
 
 impl Secret {
+    pub(crate) fn header(&self) -> String {
+        format!("Bearer {}", self.0)
+    }
+
     /// Takes as long for any header of the same length.
     fn is_in(&self, header: Option<&str>) -> bool {
         let Some(given) = header.and_then(|h| h.strip_prefix("Bearer ")) else {
@@ -60,6 +65,8 @@ pub struct ClusterOptions {
     pub(crate) secret: Secret,
     /// `http://host:port` of the leader, or `None` on the leader itself.
     leader: Option<String>,
+    /// Settings that copied indexes must have. One with others is not copied.
+    pub expected: Vec<(String, IndexSchema)>,
 }
 
 impl ClusterOptions {
@@ -71,7 +78,7 @@ impl ClusterOptions {
             ));
         }
         let leader = leader.map(leader_url).transpose()?;
-        Ok(Self { secret: Secret(secret.to_owned()), leader })
+        Ok(Self { secret: Secret(secret.to_owned()), leader, expected: Vec::new() })
     }
 
     /// The address of the leader, on a server that has only copies.
@@ -103,13 +110,15 @@ fn leader_url(given: &str) -> Result<String, String> {
 /// This server's part in a cluster.
 pub(crate) struct Cluster {
     pub(crate) options: ClusterOptions,
+    /// Empty on a leader.
+    pub(crate) copying: Copying,
 }
 
-#[derive(Serialize)]
-struct Names {
-    format: u32,
-    version: String,
-    indexes: Vec<String>,
+#[derive(Serialize, Deserialize)]
+pub(crate) struct Names {
+    pub(crate) format: u32,
+    pub(crate) version: String,
+    pub(crate) indexes: Vec<String>,
 }
 
 /// A copy reads `state` only when it knows `format`.
@@ -312,6 +321,27 @@ pub(crate) fn tend(reg: &Arc<IndexRegistry>) {
             index.forget_idle_copies(KEEP_FOR);
         }
     });
+}
+
+/// For `GET /health`.
+#[derive(Debug, Serialize)]
+pub(crate) struct ClusterHealth<'a> {
+    role: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    leader: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    copies: Option<Vec<CopyHealth>>,
+}
+
+impl Cluster {
+    pub(crate) fn health(&self) -> ClusterHealth<'_> {
+        let leader = self.options.leader();
+        ClusterHealth {
+            role: if leader.is_some() { "copy" } else { "leader" },
+            leader,
+            copies: leader.map(|_| self.copying.health()),
+        }
+    }
 }
 
 #[cfg(test)]

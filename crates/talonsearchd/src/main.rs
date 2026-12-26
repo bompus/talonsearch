@@ -22,11 +22,12 @@ fn print_help() {
            --allow-local-import     Allow POST /indexes/:name with local jsonl_path (env: TALONSEARCH_ALLOW_LOCAL_IMPORT)\n  \
            --read-only-live         Open indexes via state.shm read_only_live (while another program writes to them; env: TALONSEARCH_READ_ONLY_LIVE)\n  \
            --slow-ms <ms|none>      Keep searches this slow for GET /slow (env: TALONSEARCH_SLOW_MS, default: 100)\n  \
+           --leader <url>           Keep copies of the indexes of the server there, such as http://10.0.0.1:7700, and refuse writes (env: TALONSEARCH_LEADER)\n  \
            --slow-words             Keep what was searched for in GET /slow too; it can be personal data (env: TALONSEARCH_SLOW_WORDS)\n  \
            -V, --version            Print version and exit\n  \
            -h, --help               Print this help and exit\n\n\
          ENVIRONMENT:\n  \
-           TALONSEARCH_CLUSTER_SECRET  Lets servers that know it copy the indexes of this one. 16 characters or more\n\n\
+           TALONSEARCH_CLUSTER_SECRET  What a leader and its copies share, 16 characters or more. Alone, it lets servers that know it copy the indexes of this one\n\n\
          ENDPOINTS:\n  \
            GET    /\n  \
            GET    /health\n  \
@@ -109,6 +110,7 @@ fn main() {
         .map_or(ServerOptions::default().slow_over, |v| slow_ms_or_exit(&v, "TALONSEARCH_SLOW_MS"));
     let mut slow_words = parse_env_bool("TALONSEARCH_SLOW_WORDS");
 
+    let mut leader = env::var("TALONSEARCH_LEADER").ok().filter(|s| !s.is_empty());
     // Not an option, which every user of the machine could read in the list of processes.
     let secret = env::var("TALONSEARCH_CLUSTER_SECRET").ok().filter(|s| !s.is_empty());
 
@@ -138,6 +140,7 @@ fn main() {
             "--http-unix" => {
                 http_unix = Some(PathBuf::from(take_val(flag)));
             }
+            "--leader" => leader = Some(take_val("--leader")),
             "--cors-origin" => cors_origin = Some(take_val("--cors-origin")),
             "--allow-local-import" => {
                 allow_local_import = parse_cli_bool(inline_val, "--allow-local-import");
@@ -175,12 +178,22 @@ fn main() {
         );
         std::process::exit(2);
     }
-    let cluster = secret.map(|secret| {
-        talonsearchd::ClusterOptions::new(&secret, None).unwrap_or_else(|e| {
-            eprintln!("talonsearchd: {e}");
+    let cluster = match (secret, leader) {
+        (None, None) => None,
+        (None, Some(_)) => {
+            eprintln!("talonsearchd: --leader needs the secret of the leader in TALONSEARCH_CLUSTER_SECRET");
             std::process::exit(2);
-        })
-    });
+        }
+        (Some(secret), leader) => {
+            match talonsearchd::ClusterOptions::new(&secret, leader.as_deref()) {
+                Ok(options) => Some(options),
+                Err(e) => {
+                    eprintln!("talonsearchd: {e}");
+                    std::process::exit(2);
+                }
+            }
+        }
+    };
     let served = talonsearchd::serve(ServerOptions {
         data_dir,
         http_addr,

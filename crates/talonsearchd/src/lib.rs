@@ -1,6 +1,8 @@
 //! HTTP/1.1 server for TalonSearch indexes, used by `talonsearchd` and `talonsearch serve`.
 
 mod cluster;
+mod copy;
+mod fetch;
 mod ids;
 mod lists;
 mod metrics;
@@ -13,7 +15,8 @@ use crate::lists::TooLong;
 
 pub use crate::cluster::ClusterOptions;
 
-use crate::cluster::Cluster;
+use crate::cluster::{Cluster, ClusterHealth};
+use crate::copy::Copying;
 use crate::metrics::{SearchTimes, SlowLog};
 use arc_swap::ArcSwap;
 #[cfg(unix)]
@@ -235,7 +238,7 @@ impl IndexRegistry {
             read_only_live,
             managed,
             cors_origin,
-            cluster: cluster.map(|options| Cluster { options }),
+            cluster: cluster.map(|options| Cluster { options, copying: Copying::default() }),
             indexes: ArcSwap::from_pointee(map),
             damaged: Mutex::new(damaged),
             outdated: Mutex::new(outdated),
@@ -246,6 +249,20 @@ impl IndexRegistry {
             active_conns: Arc::new(AtomicUsize::new(0)),
             id_answers: Arc::new(AtomicUsize::new(0)),
         })
+    }
+
+    /// The server that takes the writes, when this one has only copies.
+    fn leader(&self) -> Option<&str> {
+        self.cluster.as_ref()?.options.leader()
+    }
+
+    /// Serves an index under `name`, in place of the one before.
+    fn put(&self, name: &str, index: Arc<Served>) {
+        let _guard = self.mutate_lock.lock();
+        let mut next = (**self.indexes.load()).clone();
+        next.insert(name.to_owned(), index);
+        self.indexes.store(Arc::new(next));
+        self.damaged.lock().remove(name);
     }
 
     fn search(
@@ -325,6 +342,7 @@ impl IndexRegistry {
         // It may have come in since.
         let is_in = || self.indexes.load().contains_key(name);
         let (code, why) = match outdated.or_else(|| is_in().then_some(Outdated::Upgrading)) {
+            None if self.leader().is_some() => return self.write_not_copied(out, name),
             None => {
                 write_json_err(out, "index_not_found", &format!("index '{name}' not found{hint}"));
                 return ("404 Not Found", None);
@@ -341,6 +359,20 @@ impl IndexRegistry {
         let msg = format!("index '{name}' was made by an earlier version of TalonSearch and {why}");
         write_json_err(out, code, &msg);
         ("503 Service Unavailable", None)
+    }
+
+    /// The answer of a server with copies for an index that it does not have, or not yet.
+    fn write_not_copied(&self, out: &mut Vec<u8>, name: &str) -> HttpReply {
+        // Known from the leader, or not.
+        let is_known = self.cluster.as_ref().is_some_and(|c| c.copying.has(name));
+        let (status, code, why) = if is_known {
+            ("503 Service Unavailable", "index_copying", "is still being copied from the leader")
+        } else {
+            ("404 Not Found", "index_not_found", "is not here; create it at the leader")
+        };
+        let leader = self.leader().unwrap_or_default();
+        write_json_err(out, code, &format!("index '{name}' {why}, {leader}"));
+        (status, None)
     }
 
     fn outdated(&self, is_upgrading: bool) -> Vec<String> {
@@ -594,6 +626,8 @@ struct HealthResp<'a> {
     /// Made by an earlier version, and not built again: this server only reads, or it failed.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     outdated: Vec<String>,
+    #[serde(flatten, skip_serializing_if = "Option::is_none")]
+    cluster: Option<ClusterHealth<'a>>,
 }
 
 #[derive(Debug, Serialize)]
@@ -2306,6 +2340,7 @@ fn dispatch_http(
             stale: reg.stale(),
             upgrading: reg.outdated(true),
             outdated: reg.outdated(false),
+            cluster: reg.cluster.as_ref().map(Cluster::health),
         };
         let _ = serde_json::to_writer(&mut *json_buf, &resp);
         return ("200 OK", None);
@@ -2357,6 +2392,21 @@ fn dispatch_http(
         return ("404 Not Found", None);
     }
     let idx_name = s1.unwrap();
+
+    let writes = match s2 {
+        None => matches!(method, "POST" | "DELETE"),
+        Some("documents") => method != "GET" && (method != "POST" || s3 != Some("get")),
+        Some("sync" | "persist" | "flush" | "compact") => true,
+        _ => false,
+    };
+    if let Some(leader) = reg.leader().filter(|_| writes) {
+        let error =
+            format!("this server has a copy of the index; send writes to the leader, {leader}");
+        let refused =
+            serde_json::json!({"ok": false, "code": "read_only", "error": error, "leader": leader});
+        let _ = serde_json::to_writer(&mut *json_buf, &refused);
+        return ("403 Forbidden", None);
+    }
 
     if s2.is_none() && s3.is_none() {
         return match method {
@@ -2498,12 +2548,7 @@ fn dispatch_http(
         return reg.write_missing(json_buf, idx_name, &hint);
     };
 
-    let writes = match s2 {
-        Some("documents") => method != "GET" && (method != "POST" || s3 != Some("get")),
-        Some("sync") => true,
-        _ => false,
-    };
-    if writes && reg.is_managed(idx_name) {
+    if writes && matches!(s2, Some("documents" | "sync")) && reg.is_managed(idx_name) {
         write_json_err(
             json_buf,
             "read_only",
@@ -2979,7 +3024,7 @@ pub struct ServerOptions {
     /// Already-open indexes the caller keeps in step with a database. HTTP writes to them are
     /// refused, because the next change from the database would overwrite them.
     pub managed: Vec<ManagedIndex>,
-    /// Lets other servers copy the indexes.
+    /// Lets other servers copy the indexes, or makes this one keep copies.
     pub cluster: Option<ClusterOptions>,
     /// Files that are closed once every index is open. The caller's locks, for example.
     pub until_open: Vec<Arc<fs::File>>,
@@ -3134,10 +3179,18 @@ pub fn serve(opts: ServerOptions) -> std::io::Result<()> {
             "a server that reads another process's indexes cannot be part of a cluster: leave out either `--read-only-live` or the cluster settings",
         ));
     }
+    // Before the indexes are opened to search them.
+    let is_copy = cluster.as_ref().is_some_and(|c| c.leader().is_some());
+    let copies = if is_copy {
+        fs::create_dir_all(&data_dir)?;
+        copy::open_local(&data_dir)?
+    } else {
+        Vec::new()
+    };
     let reg = Arc::new(IndexRegistry::open(
         data_dir.clone(),
         allow_local_import,
-        read_only_live,
+        read_only_live || is_copy,
         managed,
         cors_origin,
         SlowLog::new(slow_over, slow_words),
@@ -3160,7 +3213,9 @@ pub fn serve(opts: ServerOptions) -> std::io::Result<()> {
     #[cfg(unix)]
     listeners_desc.extend(http_unix.map(|path| format!("unix://{}", path.display())));
 
-    if reg.cluster.is_some() {
+    if is_copy {
+        copy::start(&reg, copies);
+    } else if reg.cluster.is_some() {
         cluster::tend(&reg);
     }
 

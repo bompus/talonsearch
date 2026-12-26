@@ -1,0 +1,516 @@
+//! Keeps copies of a leader's indexes in this server's data directory.
+//!
+//! One thread for each index asks the leader for its files, then for what comes next in its log. Searches
+//! read the copy's directory as a live reader reads that of a writer, so they never wait for the leader.
+//! Whatever fails is tried again, and until it works searches find the last whole state.
+
+use crate::cluster::{ClusterOptions, Names, LOG_HEAD, PART};
+use crate::fetch::{again, is_again, shown, Client};
+use crate::{is_valid_index_name, IndexRegistry, Served};
+use parking_lot::Mutex;
+use serde::Serialize;
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::{self, ErrorKind, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::thread;
+use std::time::{Duration, Instant};
+use talonsearch_core::{CopyDir, CopyPlan, CopyState, Fetch, TalonEngine, COPY_FORMAT, VERSION};
+
+const FIRST_PAUSE: Duration = Duration::from_millis(100);
+const LONGEST_PAUSE: Duration = Duration::from_secs(5);
+/// How often a copy asks for indexes that are new.
+const LOOK_FOR_INDEXES: Duration = Duration::from_secs(2);
+const MAX_NAMES_BYTES: usize = 1 << 20;
+const MAX_STATE_BYTES: usize = 16 << 20;
+/// Each index takes a thread and a connection.
+const MAX_INDEXES: usize = 1024;
+
+/// How one copy is doing.
+#[derive(Default)]
+struct Progress {
+    /// Everything that the leader had at this moment is here.
+    current: Mutex<Option<Instant>>,
+    problem: Mutex<Option<String>>,
+    failures: AtomicU64,
+}
+
+#[derive(Debug, Serialize)]
+pub(crate) struct CopyHealth {
+    pub(crate) index: String,
+    /// The copy has every write that the leader had taken this long ago. `None` when the leader has not
+    /// been seen since this server started.
+    pub(crate) behind_seconds: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    problem: Option<String>,
+    #[serde(skip)]
+    pub(crate) failures: u64,
+}
+
+/// The copies that this server keeps or is making, by the name of the index.
+#[derive(Default)]
+pub(crate) struct Copying(Mutex<BTreeMap<String, Arc<Progress>>>);
+
+impl Copying {
+    pub(crate) fn has(&self, name: &str) -> bool {
+        self.0.lock().contains_key(name)
+    }
+
+    pub(crate) fn health(&self) -> Vec<CopyHealth> {
+        let of = |(name, p): (&String, &Arc<Progress>)| CopyHealth {
+            index: name.clone(),
+            behind_seconds: p.current.lock().map(|at| {
+                // Whole milliseconds: more would only be noise.
+                at.elapsed().as_millis() as f64 / 1e3
+            }),
+            problem: p.problem.lock().clone(),
+            failures: p.failures.load(Ordering::Relaxed),
+        };
+        self.0.lock().iter().map(of).collect()
+    }
+}
+
+/// Where a copy with other settings is made before it takes the place of the old one, and where that
+/// one goes for a moment. No index has such a name.
+fn beside(data_dir: &Path, name: &str) -> (PathBuf, PathBuf) {
+    (data_dir.join(format!(".{name}.copy")), data_dir.join(format!(".{name}.copied")))
+}
+
+/// Opens the copies that are here from before, without the leader.
+pub(crate) fn open_local(data_dir: &Path) -> io::Result<Vec<(String, CopyDir)>> {
+    let mut names = Vec::new();
+    for entry in fs::read_dir(data_dir)? {
+        let name = entry?.file_name().to_string_lossy().into_owned();
+        let moved = name.strip_prefix('.').and_then(|n| n.strip_suffix(".copied"));
+        let name = moved.unwrap_or(&name).to_owned();
+        if is_valid_index_name(&name) {
+            CopyDir::recover(&data_dir.join(&name), &beside(data_dir, &name).1)?;
+            names.push(name);
+        }
+    }
+    names.sort_unstable();
+    names.dedup();
+    names.retain(|n| data_dir.join(n).join("manifest.json").exists());
+    let mut dirs = Vec::with_capacity(names.len());
+    for name in names {
+        match CopyDir::open(&data_dir.join(&name)) {
+            Ok(dir) => dirs.push((name, dir)),
+            Err(e) => eprintln!("talonsearchd: skipping copy '{name}': {e}"),
+        }
+    }
+    Ok(dirs)
+}
+
+/// Starts to follow the leader, for the copies in `dirs` and every index that it has or gets.
+pub(crate) fn start(reg: &Arc<IndexRegistry>, dirs: Vec<(String, CopyDir)>) {
+    for (name, dir) in dirs {
+        follow(reg, name, Some(dir));
+    }
+    let reg = Arc::clone(reg);
+    thread::spawn(move || {
+        let Some(cluster) = &reg.cluster else { return };
+        let Some(leader) = cluster.options.leader().map(str::to_owned) else { return };
+        let mut client = Client::new(leader.clone(), cluster.options.secret.clone());
+        let mut problem = None;
+        loop {
+            let names = client.get("/cluster/indexes", MAX_NAMES_BYTES).and_then(|raw| {
+                check_format(&raw)?;
+                let names: Names = serde_json::from_slice(&raw)?;
+                if names.indexes.len() > MAX_INDEXES {
+                    return Err(io::Error::other(format!(
+                        "the leader has {} indexes; copies work for up to {MAX_INDEXES}",
+                        names.indexes.len()
+                    )));
+                }
+                Ok(names.indexes)
+            });
+            let now = names.as_ref().err().map(ToString::to_string);
+            if now != problem {
+                match &now {
+                    Some(e) => eprintln!("talonsearchd: {e}"),
+                    None => eprintln!("talonsearchd: {leader} answers again"),
+                }
+                problem = now;
+            }
+            for name in names.unwrap_or_default() {
+                if is_valid_index_name(&name) && !cluster.copying.has(&name) {
+                    follow(&reg, name, None);
+                }
+            }
+            thread::sleep(LOOK_FOR_INDEXES);
+        }
+    });
+}
+
+fn follow(reg: &Arc<IndexRegistry>, name: String, dir: Option<CopyDir>) {
+    let Some(cluster) = &reg.cluster else { return };
+    let Some(leader) = cluster.options.leader().map(str::to_owned) else { return };
+    let progress = Arc::new(Progress::default());
+    cluster.copying.0.lock().insert(name.clone(), Arc::clone(&progress));
+    let copy = Copy {
+        client: Client::new(leader, cluster.options.secret.clone()),
+        reg: Arc::clone(reg),
+        // Random, so that a leader does not take two copies for one.
+        id: std::hash::BuildHasher::hash_one(&std::hash::RandomState::new(), 0),
+        name,
+        dir,
+        at: None,
+        progress,
+        fetched: 0,
+    };
+    thread::spawn(move || copy.run());
+}
+
+/// The number of the format is read first, as nothing else may mean the same in another one.
+fn check_format(raw: &[u8]) -> io::Result<()> {
+    let bad = |e: String| io::Error::new(ErrorKind::InvalidData, e);
+    let v: serde_json::Value =
+        serde_json::from_slice(raw).map_err(|e| bad(format!("the leader sent bad JSON: {e}")))?;
+    if v["format"].as_u64() == Some(u64::from(COPY_FORMAT)) {
+        return Ok(());
+    }
+    let other = shown(v["version"].as_str().unwrap_or("another version"));
+    Err(bad(format!(
+        "the leader runs TalonSearch {other}, whose files {VERSION} cannot copy: install the same version on both servers"
+    )))
+}
+
+fn no_space(e: &io::Error) -> bool {
+    matches!(e.kind(), ErrorKind::StorageFull | ErrorKind::QuotaExceeded)
+}
+
+/// Bytes that a program without special rights can still write to the disk of `path`.
+#[cfg(unix)]
+fn free_bytes(path: &Path) -> Option<u64> {
+    use std::os::unix::ffi::OsStrExt;
+    let path = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
+    #[expect(unsafe_code, reason = "statvfs fills a struct of plain numbers")]
+    // SAFETY: the path ends with a zero byte, and the struct is valid when all of it is zero.
+    let fs = unsafe {
+        let mut fs: libc::statvfs = std::mem::zeroed();
+        (libc::statvfs(path.as_ptr(), &raw mut fs) == 0).then_some(fs)
+    }?;
+    #[allow(clippy::useless_conversion, reason = "the types differ between systems")]
+    Some(u64::from(fs.f_bavail).saturating_mul(u64::from(fs.f_frsize)))
+}
+
+#[cfg(not(unix))]
+fn free_bytes(_: &Path) -> Option<u64> {
+    None
+}
+
+fn check_space(dir: &Path, needed: u64) -> io::Result<()> {
+    let free = free_bytes(dir).unwrap_or(u64::MAX);
+    if free / 20 * 19 >= needed {
+        return Ok(());
+    }
+    let mib = |n: u64| n.div_ceil(1 << 20);
+    Err(io::Error::new(
+        ErrorKind::StorageFull,
+        format!("the disk is too full: {} MiB have to come, {} are free", mib(needed), mib(free)),
+    ))
+}
+
+/// Keeps one index like the leader's.
+struct Copy {
+    client: Client,
+    reg: Arc<IndexRegistry>,
+    id: u64,
+    name: String,
+    dir: Option<CopyDir>,
+    /// The leader's generation and log that are here, or `None` when a new state has to come.
+    at: Option<(u64, u64)>,
+    progress: Arc<Progress>,
+    /// Files that have arrived whole.
+    fetched: u64,
+}
+
+/// What the leader says about its log.
+struct LogPart {
+    raw: Vec<u8>,
+    /// How long the log is that was asked for, or `None` when it is gone.
+    len: Option<u64>,
+    /// Where the leader is now.
+    now: (u64, u64),
+}
+
+impl LogPart {
+    fn bytes(&self) -> &[u8] {
+        &self.raw[LOG_HEAD..]
+    }
+}
+
+impl Copy {
+    fn run(mut self) {
+        let (mut pause, mut fetched) = (FIRST_PAUSE, 0);
+        loop {
+            match self.round() {
+                Ok(()) => {
+                    pause = FIRST_PAUSE;
+                    if self.progress.problem.lock().take().is_some() {
+                        eprintln!("talonsearchd: copy '{}' follows again", self.name);
+                    }
+                }
+                Err(e) if is_again(&e) => {
+                    self.at = None;
+                    thread::sleep(FIRST_PAUSE);
+                }
+                Err(e) => {
+                    self.at = None;
+                    self.progress.failures.fetch_add(1, Ordering::Relaxed);
+                    let problem = Some(e.to_string());
+                    let mut last = self.progress.problem.lock();
+                    if *last != problem {
+                        eprintln!("talonsearchd: copy '{}': {e}", self.name);
+                        *last = problem;
+                    }
+                    drop(last);
+                    if self.fetched > fetched {
+                        // It goes on, so a bad network need not make it slow as well.
+                        (pause, fetched) = (FIRST_PAUSE, self.fetched);
+                    }
+                    thread::sleep(pause);
+                    pause = (pause * 2).min(LONGEST_PAUSE);
+                }
+            }
+        }
+    }
+
+    fn round(&mut self) -> io::Result<()> {
+        if self.at.is_none() {
+            self.take_state()?;
+        }
+        self.take_log(true).map(drop)
+    }
+
+    /// The route for `what`. More of its query can follow.
+    fn path(&self, what: &str) -> String {
+        format!("/cluster/indexes/{}/{what}?copy={}", self.name, self.id)
+    }
+
+    fn get_log(&mut self, log: u64, from: u64, most: u64, wait: bool) -> io::Result<LogPart> {
+        let most = most.min(PART as u64);
+        let wait = match self.at.filter(|_| wait) {
+            Some((generation, _)) => format!("&wait=1&generation={generation}"),
+            None => String::new(),
+        };
+        let path = format!("{}&log={log}&from={from}&most={most}{wait}", self.path("log"));
+        let raw = self.client.get(&path, LOG_HEAD + most as usize)?;
+        let mut head = raw.as_chunks::<8>().0.iter().map(|n| u64::from_le_bytes(*n));
+        let mut next = || {
+            let short = || io::Error::new(ErrorKind::InvalidData, "the leader sent half an answer");
+            head.next().ok_or_else(short)
+        };
+        let (len, now) = (next()?, (next()?, next()?));
+        next()?;
+        Ok(LogPart { raw, len: Some(len).filter(|l| *l != u64::MAX), now })
+    }
+
+    /// Takes what is new in the log, up to where the leader was when it answered first. With `wait`, the
+    /// leader waits a second for something new. Returns whether the leader still writes to this log.
+    fn take_log(&mut self, wait: bool) -> io::Result<bool> {
+        let asked = Instant::now();
+        let position = self.dir.as_ref().and_then(CopyDir::log_position);
+        let Some((log, from)) = position else {
+            self.at = None;
+            return Ok(false);
+        };
+        let mut part = self.get_log(log, from, u64::MAX, wait)?;
+        let now = part.now;
+        let Some(len) = part.len else {
+            self.at = None;
+            return Ok(false);
+        };
+        let taken = loop {
+            let Some(dir) = &mut self.dir else { return Ok(false) };
+            if let Err(e) = dir.add_log(part.bytes()) {
+                break Err(e);
+            }
+            let from = dir.log_position().map_or(len, |(_, from)| from);
+            if from >= len {
+                // Only here does a write of the leader end for certain.
+                break if len == dir.published() { Ok(()) } else { dir.publish(len) };
+            }
+            if part.bytes().is_empty() {
+                break Err(io::Error::new(ErrorKind::InvalidData, "the leader sent no more log"));
+            }
+            part = self.get_log(log, from, len - from, false)?;
+        };
+        if let Err(e) = taken {
+            // More of it would not make it right.
+            if let Some(dir) = self.dir.as_mut().filter(|_| e.kind() == ErrorKind::InvalidData) {
+                dir.forget_log();
+            }
+            return Err(e);
+        }
+        self.show()?;
+        // Also after a merge, which changes no document.
+        let goes_on = now.1 == log;
+        if goes_on {
+            *self.progress.current.lock() = Some(asked);
+        }
+        self.at.take_if(|at| *at != now);
+        Ok(goes_on)
+    }
+
+    /// Lets the reader that answers searches take up what is new, before a search has to wait for it.
+    fn show(&self) -> io::Result<()> {
+        match self.reg.get(&self.name) {
+            Some(served) if !served.catch_up() => {
+                Err(io::Error::other("the new files cannot be read; searches use the old ones"))
+            }
+            _ => Ok(()),
+        }
+    }
+
+    fn get_state(&mut self) -> io::Result<CopyState> {
+        #[derive(serde::Deserialize)]
+        struct Answer {
+            state: CopyState,
+        }
+        let raw = self.client.get(&self.path("state"), MAX_STATE_BYTES)?;
+        check_format(&raw)?;
+        let answer: Answer = serde_json::from_slice(&raw).map_err(|e| {
+            let e = shown(&e.to_string());
+            io::Error::new(ErrorKind::InvalidData, format!("the leader sent a bad state: {e}"))
+        })?;
+        Ok(answer.state)
+    }
+
+    /// Copies what is missing of the leader's index, then puts it in place.
+    fn take_state(&mut self) -> io::Result<()> {
+        let asked = Instant::now();
+        let state = self.get_state()?;
+        self.check_settings(&state)?;
+        let at = (state.generation, state.log);
+        let root = self.reg.data_dir.join(&self.name);
+        let (next, aside) = beside(&self.reg.data_dir, &self.name);
+        if self.dir.is_none() {
+            self.dir = Some(CopyDir::open(&root)?);
+        }
+        let Some(dir) = &mut self.dir else { return Ok(()) };
+        if !dir.has_state() || dir.schema()?.differences(&state.schema).is_empty() {
+            if next.exists() {
+                CopyDir::open(&next)?.delete()?;
+            }
+            let plan = dir.plan(state)?;
+            let first = !dir.has_state();
+            self.fetch_and_finish(plan, None)?;
+            if first || self.reg.get(&self.name).is_none() {
+                self.serve(&root)?;
+            }
+            self.show()?;
+        } else {
+            // Readers keep the settings that they were opened with, so they need a new directory.
+            let mut new = CopyDir::open(&next)?;
+            let plan = new.plan(state)?;
+            self.fetch_and_finish(plan, Some(&mut new))?;
+            new.move_to(&root, &aside)?;
+            self.dir = Some(new);
+            self.serve(&root)?;
+        }
+        self.at = Some(at);
+        *self.progress.current.lock() = Some(asked);
+        Ok(())
+    }
+
+    /// Opens the copy for searches, in place of the one with other settings if there is one.
+    fn serve(&self, root: &Path) -> io::Result<()> {
+        let engine = Arc::new(TalonEngine::open_read_only_live(root)?);
+        self.reg.put(&self.name, Served::new(engine));
+        Ok(())
+    }
+
+    fn check_settings(&self, state: &CopyState) -> io::Result<()> {
+        let expected = self.options().expected.iter().find(|(name, _)| *name == self.name);
+        let differ = expected.map_or_else(Vec::new, |(_, s)| s.differences(&state.schema));
+        if differ.is_empty() {
+            return Ok(());
+        }
+        Err(io::Error::new(
+            ErrorKind::InvalidInput,
+            format!("this server's config has a different {} than the leader", differ.join(", ")),
+        ))
+    }
+
+    fn options(&self) -> &ClusterOptions {
+        // Only a server with these options makes copies.
+        &self.reg.cluster.as_ref().expect("a copy without a cluster").options
+    }
+
+    /// `new` is the directory that `plan` is for, when it is not the one in use.
+    fn fetch_and_finish(
+        &mut self,
+        plan: CopyPlan,
+        mut new: Option<&mut CopyDir>,
+    ) -> io::Result<()> {
+        let done = self.fetch_all(plan, new.as_deref().map(|d| d.root().to_path_buf()));
+        let done = done.and_then(|plan| {
+            let dir = new.as_deref_mut().or(self.dir.as_mut());
+            dir.map_or(Ok(()), |dir| dir.finish(plan).inspect_err(|_| drop(dir.load())))
+        });
+        if let Err(e) = &done {
+            if no_space(e) {
+                // Or the disk would stay full for everything else on this server.
+                if let Some(dir) = new.or(self.dir.as_mut()) {
+                    dir.remove_unused();
+                }
+            }
+        }
+        done
+    }
+
+    fn fetch_all(&mut self, mut plan: CopyPlan, new: Option<PathBuf>) -> io::Result<CopyPlan> {
+        let needed = plan.bytes_missing();
+        let root = new.clone().unwrap_or_else(|| self.reg.data_dir.join(&self.name));
+        check_space(&root, needed)?;
+        // After a merge the log goes on, so searches can have new writes before all files are here.
+        let mut goes_on = new.is_none() && plan.keeps_log();
+        for f in std::mem::take(&mut plan.missing) {
+            self.fetch_file(&f, &mut goes_on)?;
+        }
+        while let Some((from, left)) = plan.log_missing() {
+            let part = self.get_log(plan.state().log, from, left, false)?;
+            if part.len.is_none() || part.bytes().is_empty() {
+                return Err(again());
+            }
+            plan.add_log(part.bytes())?;
+        }
+        if plan.keeps_log() {
+            let wanted = plan.state().log_len;
+            while self.dir.as_ref().is_some_and(|d| d.published() < wanted) {
+                let before = self.dir.as_ref().map(CopyDir::published);
+                self.take_log(false)?;
+                if self.dir.as_ref().map(CopyDir::published) == before {
+                    return Err(again());
+                }
+            }
+        }
+        Ok(plan)
+    }
+
+    fn fetch_file(&mut self, f: &Fetch, goes_on: &mut bool) -> io::Result<()> {
+        let mut file = f.open()?;
+        let mut from = f.received();
+        while from < f.size {
+            let most = (f.size - from).min(PART as u64);
+            let path = format!("{}&name={}&from={from}&most={most}", self.path("file"), f.name);
+            let part = self.client.get(&path, most as usize)?;
+            if part.is_empty() {
+                return Err(io::Error::new(ErrorKind::InvalidData, "the leader sent a short file"));
+            }
+            file.write_all(&part)?;
+            from += part.len() as u64;
+            if *goes_on {
+                // Not after a flush, which replaces the log. The next state has the new one.
+                *goes_on = self.take_log(false)?;
+            }
+        }
+        drop(file);
+        f.finish()?;
+        self.fetched += 1;
+        Ok(())
+    }
+}
