@@ -8,22 +8,28 @@ import (
 	"strings"
 )
 
-// readIndexConfig reads one index's directory and schema from a talonsearch.json.
-func readIndexConfig(name, configPath string) (string, *Schema, error) {
+// readIndexConfig reads one index's directory and schema from a talonsearch.json. The schema stays as
+// it is written: a Schema would lose a setting it does not know, and one that is 0.
+func readIndexConfig(name, configPath string) (string, json.RawMessage, error) {
 	raw, err := os.ReadFile(configPath)
 	if err != nil {
 		return "", nil, err
 	}
 	var config struct {
-		DataDir string             `json:"data_dir"`
-		Indexes map[string]*Schema `json:"indexes"`
+		DataDir string                                `json:"data_dir"`
+		Indexes map[string]map[string]json.RawMessage `json:"indexes"`
 	}
 	if err := json.Unmarshal(raw, &config); err != nil {
 		return "", nil, fmt.Errorf("%s: %w", configPath, err)
 	}
-	schema := config.Indexes[name]
-	if schema == nil {
+	entry := config.Indexes[name]
+	if entry == nil {
 		return "", nil, fmt.Errorf("no index %q in %s", name, configPath)
+	}
+	delete(entry, "source")
+	schema, err := json.Marshal(entry)
+	if err != nil {
+		return "", nil, err
 	}
 	dir := config.DataDir
 	if dir == "" {
@@ -47,7 +53,7 @@ func OpenFromConfig(name, configPath string) (*TalonNativeIndex, error) {
 	if err != nil {
 		return nil, err
 	}
-	return OpenOrCreateNative(dir, &NativeOptions{Schema: schema})
+	return OpenOrCreateNative(dir, &NativeOptions{schemaJSON: schema})
 }
 
 // OpenReadOnlyFromConfig opens an index that a server or another process writes to.

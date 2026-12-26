@@ -150,6 +150,8 @@ type NativeOptions struct {
 	LibPath string
 	Schema  *Schema
 	Threads int
+	// Takes the place of Schema: that of a talonsearch.json, as it is written.
+	schemaJSON json.RawMessage
 }
 
 type fastScratch struct {
@@ -263,11 +265,14 @@ func loadNativeAPI(explicitPath string) (*C.talon_api_t, error) {
 	return api, nil
 }
 
-func marshalOptionalSchema(s *Schema) (*C.char, error) {
-	if s == nil {
+func marshalOptionalSchema(opts NativeOptions) (*C.char, error) {
+	if opts.schemaJSON != nil {
+		return C.CString(string(opts.schemaJSON)), nil
+	}
+	if opts.Schema == nil {
 		return nil, nil
 	}
-	raw, err := json.Marshal(s)
+	raw, err := json.Marshal(opts.Schema)
 	if err != nil {
 		return nil, err
 	}
@@ -308,7 +313,7 @@ func openNative(
 	}
 	cDir := C.CString(indexDir)
 	defer C.free(unsafe.Pointer(cDir))
-	cSchema, err := marshalOptionalSchema(opts.Schema)
+	cSchema, err := marshalOptionalSchema(opts)
 	if err != nil {
 		return nil, err
 	}

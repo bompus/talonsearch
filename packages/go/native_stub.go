@@ -2,7 +2,10 @@
 
 package talonsearch
 
-import "errors"
+import (
+	"encoding/json"
+	"errors"
+)
 
 var errNativeRequiresCGO = errors.New(
 	"talonsearch.TalonNativeIndex requires CGO_ENABLED=1 (or use NewTalonHttpClient with WithUnixSocket for zero-CGO builds)",
@@ -13,6 +16,8 @@ type NativeOptions struct {
 	LibPath string
 	Schema  *Schema
 	Threads int
+	// Takes the place of Schema: that of a talonsearch.json, as it is written.
+	schemaJSON json.RawMessage
 }
 
 // TalonNativeIndex stub compiled when CGO_ENABLED=0 so pure-Go HTTP/UDS builds require no C toolchain.

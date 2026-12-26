@@ -158,6 +158,33 @@ func TestOpenFromConfig(t *testing.T) {
 	}
 }
 
+func TestOpenFromConfigDropsNoSetting(t *testing.T) {
+	open := func(settings string) (*TalonNativeIndex, error) {
+		config := filepath.Join(t.TempDir(), "talonsearch.json")
+		if err := os.WriteFile(config, []byte(`{"indexes": {"products": `+settings+`}}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return OpenFromConfig("products", config)
+	}
+	for _, unknown := range []string{"stemer", "Stemmer"} {
+		idx, err := open(`{"` + unknown + `": "none"}`)
+		if err == nil {
+			idx.Close()
+		}
+		if err == nil || !strings.Contains(err.Error(), "unknown field `"+unknown+"`") {
+			t.Errorf("%s: got %v", unknown, err)
+		}
+	}
+	idx, err := open(`{"weight_body": 0}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer idx.Close()
+	if stats, err := idx.Stats(); err != nil || stats.Schema.WeightBody != 0 {
+		t.Errorf("got %+v err=%v", stats, err)
+	}
+}
+
 func TestLibraryPathFromTheEnvironment(t *testing.T) {
 	missing := filepath.Join(t.TempDir(), "missing.so")
 	t.Setenv("TALONSEARCH_LIB_PATH", missing)
