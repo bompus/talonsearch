@@ -1,7 +1,8 @@
 // Rare cases of following PostgreSQL, in which a change could be skipped or a deleted row stay.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import fs from "node:fs";
 import path from "node:path";
-import { freePort, project, tmpDir, until } from "./cli.ts";
+import { freePort, project, run, tmpDir, until } from "./cli.ts";
 import { documents, start } from "./link.ts";
 import { PG_BIN, pgCtl, pgInit, pgRun } from "./postgres.ts";
 
@@ -89,5 +90,26 @@ describe.skipIf(!PG_BIN)("PostgreSQL, rare cases", () => {
     } finally {
       await p.stop();
     }
+  }, 30_000);
+
+  test("a file of someone else is neither overwritten nor deleted", async () => {
+    db.exec("CREATE TABLE mine (id int PRIMARY KEY, title text)");
+    db.exec("INSERT INTO mine VALUES (1, 'Row')");
+    const dir = served("mine", "mine");
+    const env = { DATABASE_URL: db.url };
+    expect(run(dir, ["sync"], env).code).toBe(0);
+    expect(run(dir, ["backup", "saved"]).code).toBe(0);
+    const file = path.join(dir, "talonsearch-data/.mine.fill");
+    fs.writeFileSync(file, "mine");
+    expect(run(dir, ["restore", "mine", "saved", "--force"]).code).toBe(0);
+    expect(fs.readFileSync(file, "utf8")).toBe("mine");
+    const refused = start("talonsearch", ["serve"], dir, db.url);
+    await refused.says(".mine.fill is needed for index `mine`");
+    await until("the end", async () => refused.process.exitCode !== null);
+    expect(fs.readFileSync(file, "utf8")).toBe("mine");
+    fs.rmSync(file);
+    const p = start("talonsearch", ["serve"], dir, db.url);
+    await p.says("following changes");
+    await p.stop();
   }, 30_000);
 });

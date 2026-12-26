@@ -347,12 +347,34 @@ fn fill_file(data_dir: &Path, name: &str) -> PathBuf {
     data_dir.join(format!(".{name}.fill"))
 }
 
+/// Whether an index has a file with the name of `fill_file`, and whether that is one.
+enum FillFile {
+    None,
+    Ours,
+    Foreign,
+}
+
+fn look_at_fill_file(data_dir: &Path, name: &str) -> io::Result<FillFile> {
+    let path = fill_file(data_dir, name);
+    if path.is_dir() {
+        return Ok(FillFile::Foreign);
+    }
+    match fs::read(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(FillFile::None),
+        Ok(file) if file == UNFINISHED || is_position(&file) => Ok(FillFile::Ours),
+        r => r.map(|_| FillFile::Foreign),
+    }
+}
+
 /// Before the index misses changes: when an older copy is put in place, or when others of its group are
 /// followed without it.
 pub(crate) fn forget_position(data_dir: &Path, name: &str) -> io::Result<()> {
-    match fs::remove_file(fill_file(data_dir, name)) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-        r => r.and_then(|()| sync_dir(data_dir)),
+    match look_at_fill_file(data_dir, name)? {
+        FillFile::Ours => {
+            fs::remove_file(fill_file(data_dir, name))?;
+            sync_dir(data_dir)
+        }
+        FillFile::None | FillFile::Foreign => Ok(()),
     }
 }
 
@@ -390,6 +412,8 @@ fn position(group: &str, l: &LiveIndex) -> String {
 }
 
 const POSITION_LEN: u64 = 33;
+/// In place of a position while a table is read.
+const UNFINISHED: &[u8] = b"unfinished";
 
 /// Whether a file holds what `position` returns. Someone else's file may have such a name too.
 fn is_position(file: &[u8]) -> bool {
@@ -414,7 +438,14 @@ fn has_copy(l: &LiveIndex) -> bool {
 
 fn fill(db: &Database, group: &str, l: &LiveIndex, data_dir: &Path) -> io::Result<()> {
     let state = fill_file(data_dir, &l.name);
-    write_atomic_file(&state, b"unfinished")?;
+    if matches!(look_at_fill_file(data_dir, &l.name)?, FillFile::Foreign) {
+        return Err(fail(format!(
+            "{} is needed for index `{}`, but it has something else; move it to another place",
+            state.display(),
+            l.name
+        )));
+    }
+    write_atomic_file(&state, UNFINISHED)?;
     // An index that has held its whole table also follows it to empty.
     let r = sync_index(db, &l.source, &l.engine, has_copy(l))
         .map_err(|e| io::Error::new(e.kind(), format!("index `{}`: {e}", l.name)))?;
