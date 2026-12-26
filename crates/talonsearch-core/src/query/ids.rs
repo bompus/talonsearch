@@ -1,0 +1,998 @@
+//! Finds the IDs of all documents that a search matches, without ranking them.
+
+use super::cursor::{PostingCursor, ScoredMeta};
+use super::expand::{expand_everywhere, Expanded, Pattern};
+use super::filter::{
+    build_excluded_bitmap, doc_range, filter_doc_bounds, resolve_filter_cached, DocCollector,
+};
+use super::pages::all_of;
+use super::phrase::search_l1_phrase_scored;
+use super::{correct_words, Cutoff, PARALLEL_SEG_THRESHOLD};
+use crate::analyzer::{lowercase, Analyzer};
+use crate::codec::DecodedPosBlock;
+use crate::doc::{Correction, FieldMask, FieldWeights, QueryKind, SearchRequest, SortBy};
+use crate::memtable::{count_field_tfs, L0Exclude, L0Hit, L0Memtable};
+use crate::schema::IndexSchema;
+use crate::segment::{CachedFilter, MmapSegment, SegmentTombstones};
+use crate::EngineCore;
+use bitpacking::{BitPacker, BitPacker4x};
+use rayon::prelude::*;
+use roaring::RoaringBitmap;
+use serde::Serialize;
+use std::fmt;
+use std::sync::Arc;
+
+/// IDs that a segment hands out at once.
+const BLOCK: usize = 4_096;
+/// Documents whose text IDs one thread reads at once.
+const TEXTS: usize = 512;
+/// With fewer matches than one in this many documents, sorting them is faster than going through all
+/// documents in the order of their IDs.
+const FEW: u64 = 64;
+/// With so many more documents in a list than are still possible, each of those is looked up in it.
+const LEAP: u64 = 32;
+
+/// The IDs of all documents that a search matches, from one state of the index. Keeps a bit for each
+/// document and works the IDs out as they are read. Until it is dropped, that state stays on disk.
+pub struct MatchingIds {
+    total: u64,
+    left: u64,
+    corrected: Vec<Correction>,
+    /// Whether `write_json` has begun.
+    started: bool,
+    ids: Ids,
+}
+
+enum Ids {
+    Numbers(Vec<Source>),
+    Texts { segments: Vec<(Arc<MmapSegment>, RoaringBitmap)>, memory: Vec<String> },
+}
+
+/// What comes before the IDs in an answer.
+#[derive(Serialize)]
+struct Head<'a> {
+    total_hits: u64,
+    #[serde(skip_serializing_if = "<[_]>::is_empty")]
+    corrected: &'a [Correction],
+}
+
+impl fmt::Debug for MatchingIds {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut f = f.debug_struct("MatchingIds");
+        f.field("total", &self.total).field("left", &self.left).finish_non_exhaustive()
+    }
+}
+
+impl MatchingIds {
+    pub(crate) fn find(engine: &EngineCore, req: &SearchRequest, limit: Option<u64>) -> Self {
+        let schema = engine.schema();
+        let texts = engine.mapper().has_string_ids();
+        let snap = engine.snap.load_full();
+        let (segments, dead, l0) = (&snap.segments, &snap.tombstones, &snap.l0);
+        let mut req = std::borrow::Cow::Borrowed(req);
+        let mut corrected = Vec::new();
+        if req.correct_typos {
+            corrected = correct_words(&[all_of(&snap)], schema, req.to_mut());
+        }
+        let analyzer = Analyzer::new(schema.stemmer);
+        let excluded: Vec<String> =
+            req.exclude_terms.iter().map(|t| analyzer.stem_owned(t)).collect();
+        let wanted = Wanted::of(&req, schema, segments, l0);
+        let memory = in_memory(&wanted, &req, l0, &excluded, texts);
+
+        let search = |(i, (seg, dead)): (usize, (&Arc<MmapSegment>, &SegmentTombstones))| {
+            (Arc::clone(seg), matching_docs(&wanted, &req, i, seg, dead, &excluded))
+        };
+        let parts = segments.par_iter().zip(dead).enumerate();
+        let found: Vec<_> = if segments.len() >= PARALLEL_SEG_THRESHOLD {
+            parts.map(search).collect()
+        } else {
+            segments.iter().zip(dead).enumerate().map(search).collect()
+        };
+        let total = found.iter().map(|(_, docs)| docs.len()).sum::<u64>() + memory.len() as u64;
+        let ids = match memory {
+            InMemory::Texts(memory) => {
+                // The last comes first, as they are taken from the end.
+                let segments = found.into_iter().rev().filter(|(_, docs)| !docs.is_empty());
+                Ids::Texts { segments: segments.collect(), memory }
+            }
+            InMemory::Numbers(ids) => {
+                let segments = found.into_iter().filter(|(_, docs)| !docs.is_empty());
+                let mut sources: Vec<Source> = segments.map(|(s, d)| Source::of(s, d)).collect();
+                sources.push(Source { ahead: ids, at: 0, rest: Rest::Nothing });
+                Ids::Numbers(sources)
+            }
+        };
+        let left = limit.map_or(total, |l| l.min(total));
+        Self { total, left, corrected, started: false, ids }
+    }
+
+    /// How many documents match. More than there are IDs when the caller set a limit.
+    pub const fn total(&self) -> u64 {
+        self.total
+    }
+
+    /// How many IDs are still to be read.
+    pub const fn left(&self) -> u64 {
+        self.left
+    }
+
+    /// Whether the IDs are texts, for `read_texts`. Otherwise they are numbers, for `read_numbers`.
+    pub const fn are_texts(&self) -> bool {
+        matches!(self.ids, Ids::Texts { .. })
+    }
+
+    /// Adds the next IDs to `out`, in rising order. None when all were read.
+    pub fn read_numbers(&mut self, out: &mut Vec<u64>) {
+        let Ids::Numbers(sources) = &mut self.ids else { return };
+        if self.left == 0 {
+            return;
+        }
+        let start = out.len();
+        merge_block(sources, out);
+        let most = usize::try_from(self.left).unwrap_or(usize::MAX);
+        out.truncate(start.saturating_add(most));
+        debug_assert!(out.len() > start);
+        self.left -= (out.len() - start) as u64;
+    }
+
+    /// Adds the next IDs to `out`, in no order that means anything. None when all were read.
+    pub fn read_texts(&mut self, out: &mut Vec<String>) {
+        let Ids::Texts { segments, memory } = &mut self.ids else { return };
+        let start = out.len();
+        while self.left > 0 && out.len() == start {
+            if let Some((seg, docs)) = segments.last_mut() {
+                // In the order they are stored in, so each block of documents is unpacked once.
+                let threads = rayon::current_num_threads().min(self.left as usize / TEXTS + 1);
+                let next: Vec<u32> = docs.iter().take(TEXTS * threads).collect();
+                let Some(&last) = next.last() else {
+                    segments.pop();
+                    continue;
+                };
+                docs.remove_range(..=last);
+                let read = |docs: &[u32]| -> Vec<String> {
+                    docs.iter().filter_map(|&d| seg.key_by_internal_id(d)).collect()
+                };
+                if threads == 1 {
+                    out.extend(read(&next));
+                } else {
+                    let read: Vec<_> = next.par_chunks(TEXTS).map(read).collect();
+                    out.extend(read.into_iter().flatten());
+                }
+            } else if memory.is_empty() {
+                self.left = 0;
+            } else {
+                out.append(memory);
+            }
+            let most = usize::try_from(self.left).unwrap_or(usize::MAX);
+            out.truncate(start.saturating_add(most));
+        }
+        self.left -= (out.len() - start) as u64;
+    }
+
+    /// What comes before the IDs, as in `{"total_hits":3}`, with the corrected words if there are any.
+    pub fn head_json(&self) -> Vec<u8> {
+        let head = Head { total_hits: self.total, corrected: &self.corrected };
+        serde_json::to_vec(&head).unwrap_or_default()
+    }
+
+    /// Adds the next piece of `{"total_hits":3,"ids":[1,2,3]}` to `out`. Returns whether there is more.
+    pub fn write_json(&mut self, out: &mut Vec<u8>) -> bool {
+        let mut between = b"," as &[u8];
+        if !std::mem::replace(&mut self.started, true) {
+            out.extend(self.head_json());
+            out.pop();
+            out.extend(b",\"ids\":[");
+            between = b"";
+        }
+        let (mut numbers, mut texts) = (Vec::new(), Vec::new());
+        self.read_numbers(&mut numbers);
+        self.read_texts(&mut texts);
+        for n in numbers {
+            out.extend(std::mem::replace(&mut between, b","));
+            push_number(out, n);
+        }
+        for text in texts {
+            out.extend(std::mem::replace(&mut between, b","));
+            let _ = serde_json::to_writer(&mut *out, &text);
+        }
+        if self.left == 0 {
+            out.extend(b"]}");
+        }
+        self.left > 0
+    }
+
+    /// The start of the packed form, in whole numbers of 8 bytes: how many bytes of JSON follow, then
+    /// `head_json` with spaces after it. The IDs come next, 8 bytes each. All low byte first.
+    pub fn packed_head(&self) -> Vec<u64> {
+        let mut head = self.head_json();
+        head.resize(head.len().next_multiple_of(8), b' ');
+        let (words, _) = head.as_chunks::<8>();
+        let words = words.iter().map(|w| u64::from_ne_bytes(*w));
+        std::iter::once((head.len() as u64).to_le()).chain(words).collect()
+    }
+
+    /// The whole answer as `packed_head` says. With texts, the JSON has the IDs and none follow.
+    pub fn into_packed(mut self) -> Vec<u64> {
+        if !self.are_texts() {
+            let mut all = self.packed_head();
+            all.reserve_exact(self.left as usize + BLOCK);
+            while self.left > 0 {
+                self.read_numbers(&mut all);
+            }
+            return all;
+        }
+        let mut json = Vec::new();
+        while self.write_json(&mut json) {}
+        pack_json(json)
+    }
+}
+
+/// An answer in the packed form that is only JSON.
+pub fn pack_json(mut json: Vec<u8>) -> Vec<u64> {
+    json.resize(json.len().next_multiple_of(8), b' ');
+    let (words, _) = json.as_chunks::<8>();
+    let words = words.iter().map(|w| u64::from_ne_bytes(*w));
+    std::iter::once((json.len() as u64).to_le()).chain(words).collect()
+}
+
+/// Writes a whole number as text.
+#[inline]
+pub fn push_number(out: &mut Vec<u8>, mut n: u64) {
+    let mut digits = [0u8; 20];
+    let mut p = digits.len();
+    loop {
+        p -= 1;
+        digits[p] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    out.extend_from_slice(&digits[p..]);
+}
+
+/// What a document must have to match.
+enum Wanted {
+    Everything,
+    Nothing,
+    /// One word of each of these groups.
+    Words(Vec<Vec<String>>),
+    /// The same, with the words that patterns stand for. They are looked up in each segment already.
+    Found(Expanded),
+    Phrase(Vec<String>, u32),
+}
+
+impl Wanted {
+    /// Reads the words as `rank` does.
+    fn of(
+        req: &SearchRequest,
+        schema: &IndexSchema,
+        segments: &[Arc<MmapSegment>],
+        l0: &L0Memtable,
+    ) -> Self {
+        let analyzer = Analyzer::new(schema.stemmer);
+        let mask = req.query.field_mask();
+        let expand = |patterns: &[Pattern<'_>]| {
+            Self::Found(expand_everywhere(segments, l0, patterns, mask, 1, None, false))
+        };
+        match &req.query {
+            QueryKind::MatchAll => Self::Everything,
+            QueryKind::Phrase { terms, .. } if terms.is_empty() => Self::Nothing,
+            QueryKind::Phrase { terms, slop, .. } => {
+                Self::Phrase(terms.iter().map(|t| analyzer.stem_owned(t)).collect(), *slop)
+            }
+            QueryKind::Terms { terms, .. } if terms.is_empty() => Self::Nothing,
+            QueryKind::Terms { terms, require_all, .. } => {
+                let stems = |term: &String| {
+                    let words = schema.expand_synonyms(&lowercase(term));
+                    words.iter().map(|w| analyzer.stem_lower(w).into_owned()).collect()
+                };
+                let mut groups: Vec<Vec<String>> = terms.iter().map(stems).collect();
+                if !*require_all {
+                    groups = vec![groups.concat()];
+                }
+                for group in &mut groups {
+                    group.sort_unstable();
+                    group.dedup();
+                }
+                Self::Words(groups)
+            }
+            QueryKind::Prefix { prefix, .. } => expand(&[Pattern::Prefix(&lowercase(prefix))]),
+            QueryKind::Infix { needle, .. } => expand(&[Pattern::Parts(&[lowercase(needle)])]),
+            QueryKind::InfixTerms { needles, require_all, .. } => {
+                let mut parts: Vec<String> = needles.iter().map(|n| lowercase(n)).collect();
+                parts.sort_unstable();
+                parts.dedup();
+                if parts.is_empty() || *require_all && parts.iter().any(|n| n.len() < 2) {
+                    return Self::Nothing;
+                }
+                let each: Vec<_> = if *require_all {
+                    parts.iter().map(|p| Pattern::Parts(std::slice::from_ref(p))).collect()
+                } else {
+                    vec![Pattern::Parts(&parts)]
+                };
+                expand(&each)
+            }
+            QueryKind::Fuzzy { term, max_dist, .. } => {
+                let (word, max_dist) = (&*lowercase(term), *max_dist);
+                expand(&[Pattern::Typo { word, max_dist, analyzer }])
+            }
+        }
+    }
+}
+
+/// The IDs of the matching documents in memory.
+enum InMemory {
+    Numbers(Vec<u64>),
+    Texts(Vec<String>),
+}
+
+impl InMemory {
+    const fn len(&self) -> usize {
+        match self {
+            Self::Numbers(ids) => ids.len(),
+            Self::Texts(ids) => ids.len(),
+        }
+    }
+}
+
+fn in_memory(
+    wanted: &Wanted,
+    req: &SearchRequest,
+    l0: &L0Memtable,
+    excluded: &[String],
+    texts: bool,
+) -> InMemory {
+    let (mask, weights, filter) = (req.query.field_mask(), req.field_weights, &req.filter);
+    let (excluded, order, all) = (L0Exclude::Stems(excluded), SortBy::IdAsc, usize::MAX);
+    let with_words = |groups: &[Vec<usize>], stems: &[String]| {
+        // Every word weighs the same, as nobody sees the scores.
+        let idfs = vec![1.0; stems.len()];
+        l0.search_synonym_and(
+            groups,
+            stems,
+            Some(&idfs),
+            mask,
+            filter,
+            excluded,
+            weights,
+            1,
+            order,
+            all,
+            None,
+        )
+        .0
+    };
+    let hits: Vec<L0Hit> = match wanted {
+        Wanted::Nothing => Vec::new(),
+        Wanted::Everything => l0.search_match_all(filter, excluded, order, all, None).0,
+        Wanted::Phrase(stems, slop) => {
+            let idfs = vec![1.0; stems.len()];
+            l0.search_phrase(
+                stems,
+                *slop,
+                mask,
+                weights,
+                Some(&idfs),
+                filter,
+                excluded,
+                1,
+                order,
+                all,
+                None,
+            )
+            .0
+        }
+        Wanted::Words(groups) => {
+            let stems = groups.concat();
+            let mut places = 0..stems.len();
+            let groups: Vec<_> =
+                groups.iter().map(|g| places.by_ref().take(g.len()).collect()).collect();
+            with_words(&groups, &stems)
+        }
+        Wanted::Found(found) if found.memory_stems.is_empty() => Vec::new(),
+        Wanted::Found(found) => with_words(&found.in_memory, &found.memory_stems),
+    };
+    if texts {
+        InMemory::Texts(hits.iter().filter_map(|h| l0.key_at(h.slot)).collect())
+    } else {
+        InMemory::Numbers(hits.iter().map(|h| h.id).collect())
+    }
+}
+
+/// The live documents of a segment that match.
+fn matching_docs(
+    wanted: &Wanted,
+    req: &SearchRequest,
+    seg_idx: usize,
+    seg: &MmapSegment,
+    dead: &SegmentTombstones,
+    excluded: &[String],
+) -> RoaringBitmap {
+    let filter = resolve_filter_cached(seg, &req.filter);
+    let (mut allowed, mut range, mut also_dead) = (None, None, None);
+    match &filter {
+        None => {}
+        Some(CachedFilter::Empty) => return RoaringBitmap::new(),
+        Some(CachedFilter::Range(first, last)) => range = Some((*first, *last)),
+        Some(CachedFilter::Bitmap(docs)) => allowed = Some(&**docs),
+        Some(CachedFilter::Exclude(docs)) => also_dead = Some(dead.with_union_arc(docs)),
+    }
+    let dead = also_dead.as_ref().unwrap_or(dead);
+    let fields = Fields { mask: req.query.field_mask(), weights: req.field_weights };
+    let with_words = |groups: &[Vec<ScoredMeta>]| {
+        // The rarest group goes first, so the others only look at documents that are still possible.
+        let docs_of = |g: &[ScoredMeta]| g.iter().map(|sm| u64::from(sm.meta.df)).sum::<u64>();
+        let mut order: Vec<&[ScoredMeta]> = groups.iter().map(Vec::as_slice).collect();
+        order.sort_by_key(|g| docs_of(g));
+        let Some((first, others)) = order.split_first() else { return RoaringBitmap::new() };
+        let mut docs = docs_with_word(seg, first, fields, allowed, range);
+        if !dead.is_empty() {
+            docs -= &*dead.to_roaring();
+        }
+        for group in others {
+            if docs.is_empty() {
+                break;
+            }
+            docs = docs_with_word(seg, group, fields, Some(&docs), None);
+        }
+        docs
+    };
+    let mut docs = match wanted {
+        Wanted::Nothing => return RoaringBitmap::new(),
+        Wanted::Everything => {
+            let all = || {
+                let end = seg.meta.doc_count;
+                doc_range(range.map_or(0..end, |(first, last)| first..(last + 1).min(end)))
+            };
+            let docs = allowed.cloned().unwrap_or_else(all);
+            if dead.is_empty() {
+                docs
+            } else {
+                docs - &*dead.to_roaring()
+            }
+        }
+        Wanted::Words(groups) => {
+            let find = |stem: &String| {
+                let (tid, meta) = seg.dict.lookup_term(stem)?;
+                Some(ScoredMeta::with_global_idf(tid, meta, 1.0))
+            };
+            let groups: Vec<Vec<ScoredMeta>> =
+                groups.iter().map(|g| g.iter().filter_map(find).collect()).collect();
+            with_words(&groups)
+        }
+        Wanted::Found(found) => with_words(&found.segments[seg_idx]),
+        Wanted::Phrase(stems, slop) => {
+            let mut docs = None;
+            search_l1_phrase_scored(
+                seg,
+                BitPacker4x::new(),
+                stems,
+                None,
+                *slop,
+                fields.mask,
+                fields.weights,
+                SortBy::Relevance,
+                None,
+                allowed,
+                range,
+                dead,
+                1,
+                Cutoff::NONE,
+                true,
+                Some(&mut docs),
+            );
+            docs.unwrap_or_default()
+        }
+    };
+    if !excluded.is_empty() && !docs.is_empty() {
+        docs -= build_excluded_bitmap(seg, excluded, Some(&docs), None);
+    }
+    docs
+}
+
+/// Where a word must be to count.
+#[derive(Clone, Copy)]
+struct Fields {
+    mask: FieldMask,
+    /// A document counts when one of its words is in a field that weighs something.
+    weights: Option<FieldWeights>,
+}
+
+impl Fields {
+    /// Whether the word of a list is in the right field of the document that the list is at.
+    fn have(
+        self,
+        seg: &MmapSegment,
+        bp: BitPacker4x,
+        list: &mut PostingCursor<'_>,
+        (block, positions): (&mut DecodedPosBlock, &mut Vec<u32>),
+    ) -> bool {
+        // Bit 0 says that the word is in the title or code, and bit 1 that it is in the title.
+        let packed = list.current_packed_tf(bp);
+        match (self.mask, self.weights) {
+            (FieldMask::All, None) => return true,
+            (FieldMask::TitleAndCode, None) => return packed & 1 != 0,
+            (FieldMask::Title, None) => return packed & 2 != 0,
+            _ => {}
+        }
+        let counts = if packed & 1 == 0 {
+            [0, 0, 1]
+        } else {
+            list.current_positions(bp, &seg.positions_mmap, block, positions);
+            count_field_tfs(positions).into()
+        };
+        let any = |has: &dyn Fn(u32) -> bool| (0..3).any(|f| counts[f as usize] > 0 && has(f));
+        any(&|f| self.mask.has(f)) && self.weights.is_none_or(|w| any(&|f| w.has(f)))
+    }
+}
+
+/// The documents with any of these words in the right field, of those in `allowed` and `range`.
+fn docs_with_word(
+    seg: &MmapSegment,
+    words: &[ScoredMeta],
+    fields: Fields,
+    allowed: Option<&RoaringBitmap>,
+    range: Option<(u32, u32)>,
+) -> RoaringBitmap {
+    let bp = BitPacker4x::new();
+    let plain = fields.weights.is_none();
+    let by_title = plain && fields.mask == FieldMask::Title;
+    let postings: &[u8] = if by_title { &seg.title_postings_mmap } else { &seg.postings_mmap };
+    let every = plain && matches!(fields.mask, FieldMask::All | FieldMask::Title);
+    let possible = allowed.map_or(u64::MAX, RoaringBitmap::len);
+    let bounds = filter_doc_bounds(allowed, range).unwrap_or((0, u32::MAX));
+    let expected = words.iter().map(|sm| u64::from(sm.meta.df)).sum();
+    let mut docs = DocCollector::new(seg, expected);
+    let mut positions = Vec::new();
+    for &(mut word) in words {
+        if by_title {
+            // Words in titles have lists of their own.
+            let Some(meta) = seg.resolve_title_meta(word.tid, word.meta) else { continue };
+            word = ScoredMeta::with_global_idf(word.tid, meta, 1.0);
+        }
+        let leap = possible.saturating_mul(LEAP) < u64::from(word.meta.df);
+        if every && !leap {
+            docs.insert_term(postings, bp, word, allowed, bounds);
+            continue;
+        }
+        let mut block = DecodedPosBlock::default();
+        let mut list = PostingCursor::new(postings, word);
+        let mut has = |list: &mut PostingCursor<'_>| {
+            every || fields.have(seg, bp, list, (&mut block, &mut positions))
+        };
+        if let Some(allowed) = allowed.filter(|_| leap) {
+            for doc in allowed {
+                let at = list.advance_to(bp, doc);
+                if list.exhausted {
+                    break;
+                }
+                if at == doc && has(&mut list) {
+                    docs.insert(doc);
+                }
+            }
+            continue;
+        }
+        let mut doc = list.advance_to(bp, bounds.0);
+        while !list.exhausted && doc <= bounds.1 {
+            if allowed.is_none_or(|a| a.contains(doc)) && has(&mut list) {
+                docs.insert(doc);
+            }
+            doc = list.next_doc(bp);
+        }
+    }
+    let docs = docs.into_bitmap();
+    match allowed {
+        Some(allowed) => docs & allowed,
+        None => docs,
+    }
+}
+
+/// The matching IDs of a segment or of memory, in rising order.
+struct Source {
+    /// The next IDs, from `at` on.
+    ahead: Vec<u64>,
+    at: usize,
+    rest: Rest,
+}
+
+/// Where the IDs after `ahead` come from.
+enum Rest {
+    Nothing,
+    /// The documents of a segment that are in the order of their IDs.
+    InOrder(Arc<MmapSegment>, roaring::bitmap::IntoIter),
+    /// Those of any other, from this place in the order of the IDs on.
+    ByRank(Arc<MmapSegment>, RoaringBitmap, usize),
+}
+
+impl Source {
+    fn of(seg: Arc<MmapSegment>, docs: RoaringBitmap) -> Self {
+        let (mut ahead, mut rest) = (Vec::new(), Rest::Nothing);
+        if seg.docids_monotonic() {
+            rest = Rest::InOrder(seg, docs.into_iter());
+        } else if docs.len() * FEW < u64::from(seg.meta.doc_count) {
+            ahead.extend(docs.iter().map(|d| seg.external_id(d)));
+            ahead.sort_unstable();
+        } else {
+            rest = Rest::ByRank(seg, docs, 0);
+        }
+        Self { ahead, at: 0, rest }
+    }
+
+    /// Reads the next block once the last one is used up. Returns the last ID known of, or `None` when
+    /// none follow it.
+    fn look_ahead(&mut self) -> Option<u64> {
+        if self.at == self.ahead.len() {
+            self.at = 0;
+            self.ahead.clear();
+            match &mut self.rest {
+                Rest::Nothing => {}
+                Rest::InOrder(seg, docs) => {
+                    self.ahead.extend(docs.take(BLOCK).map(|d| seg.external_id(d)));
+                }
+                Rest::ByRank(seg, docs, rank) => {
+                    let end = seg.meta.doc_count as usize;
+                    while *rank < end && self.ahead.len() < BLOCK {
+                        let doc = seg.doc_at_id_rank(*rank);
+                        *rank += 1;
+                        if docs.contains(doc) {
+                            self.ahead.push(seg.external_id(doc));
+                        }
+                    }
+                }
+            }
+            if self.ahead.len() < BLOCK {
+                self.rest = Rest::Nothing;
+            }
+        }
+        if matches!(self.rest, Rest::Nothing) {
+            None
+        } else {
+            self.ahead.last().copied()
+        }
+    }
+}
+
+/// Adds the next IDs of all sources to `out`, in rising order: up to the first ID after which a source
+/// has not looked yet.
+fn merge_block(sources: &mut Vec<Source>, out: &mut Vec<u64>) {
+    let start = out.len();
+    let upto = sources.iter_mut().filter_map(Source::look_ahead).min().unwrap_or(u64::MAX);
+    let mut from = 0;
+    for source in sources.iter_mut() {
+        let next = &source.ahead[source.at..];
+        let next = &next[..next.partition_point(|&id| id <= upto)];
+        if !next.is_empty() {
+            from += 1;
+            source.at += next.len();
+            out.extend(next);
+        }
+    }
+    if from > 1 {
+        out[start..].sort_unstable();
+    }
+    sources.retain(|s| s.at < s.ahead.len() || !matches!(s.rest, Rest::Nothing));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::doc::{DocInput, FilterSpec, SearchHit};
+    use crate::schema::IdType;
+    use crate::TalonEngine;
+    use std::collections::BTreeSet;
+    use std::path::PathBuf;
+
+    const WORDS: [&str; 12] = [
+        "leave",
+        "leaving",
+        "policy",
+        "policies",
+        "nurse",
+        "overtime",
+        "handbook",
+        "remote",
+        "ab12",
+        "attendance",
+        "vacation",
+        "holiday",
+    ];
+
+    /// The same numbers in every run.
+    struct Random(u64);
+
+    impl Random {
+        fn below(&mut self, most: usize) -> usize {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            (self.0 >> 11) as usize % most
+        }
+
+        fn one_in(&mut self, n: usize) -> bool {
+            self.below(n) == 0
+        }
+
+        fn word(&mut self) -> String {
+            // Some words are in most documents and some in few.
+            let most = self.below(WORDS.len()) + 1;
+            WORDS[self.below(most)].to_owned()
+        }
+
+        fn words(&mut self, most: usize) -> Vec<String> {
+            (0..=self.below(most)).map(|_| self.word()).collect()
+        }
+
+        fn doc(&mut self, id: u64) -> DocInput {
+            let (title, code) = (self.words(2).join(" "), self.words(1).concat());
+            let body =
+                (0..=self.below(3)).flat_map(|_| self.words(5)).collect::<Vec<_>>().join(" ");
+            let one_of = |n: usize, all: &[&str]| all[n % all.len()].to_owned();
+            DocInput {
+                id,
+                key: format!("key-{id}"),
+                title: if self.one_in(4) { String::new() } else { title },
+                code: if self.one_in(2) { String::new() } else { code },
+                body,
+                tenant_id: self.below(4) as u32,
+                status: one_of(self.below(3), &["active", "draft", ""]),
+                category: one_of(self.below(2), &["law", "job"]),
+                year: 2020 + self.below(5) as u32,
+                ..DocInput::default()
+            }
+        }
+
+        fn mask(&mut self) -> FieldMask {
+            use FieldMask::{All, Body, Code, Title, TitleAndCode};
+            [All, All, All, Title, Code, Body, TitleAndCode][self.below(7)]
+        }
+
+        fn query(&mut self) -> QueryKind {
+            let (field_mask, highlight, require_all) = (self.mask(), false, self.one_in(2));
+            let word = self.word();
+            let start = self.below(3);
+            let part = word[start..(start + 1 + self.below(3)).min(word.len())].to_owned();
+            match self.below(8) {
+                0 => QueryKind::MatchAll,
+                1 => QueryKind::Phrase {
+                    terms: self.words(2),
+                    slop: self.below(3) as u32,
+                    field_mask,
+                    highlight,
+                },
+                2 => {
+                    let prefix = word[..=self.below(4)].to_owned();
+                    QueryKind::Prefix { prefix, field_mask, highlight }
+                }
+                3 => QueryKind::Infix { needle: part, field_mask, highlight },
+                4 => {
+                    let needles = [part, self.word()[1..4].to_owned(), "a".repeat(self.below(3))];
+                    let needles = needles[..=self.below(3)].to_vec();
+                    QueryKind::InfixTerms { needles, require_all, field_mask, highlight }
+                }
+                5 => {
+                    let max_dist = self.below(3) as u8;
+                    let term = word.replacen('a', "", 1);
+                    QueryKind::Fuzzy { term, max_dist, field_mask, highlight }
+                }
+                _ => {
+                    let mut terms = self.words(3);
+                    if self.one_in(6) {
+                        terms.push("atendance".to_owned());
+                    }
+                    QueryKind::Terms { terms, require_all, field_mask, highlight }
+                }
+            }
+        }
+
+        fn request(&mut self) -> SearchRequest {
+            let text = |t: &str| t.to_owned();
+            let filter = match self.below(8) {
+                0 => FilterSpec { tenant_id: Some(self.below(5) as u32), ..Default::default() },
+                1 => FilterSpec { tenant_ids: Some(vec![0, 3]), ..Default::default() },
+                2 => {
+                    FilterSpec { year_min: Some(2021), year_max: Some(2023), ..Default::default() }
+                }
+                3 => {
+                    FilterSpec { exclude_statuses: Some(vec![text("draft")]), ..Default::default() }
+                }
+                4 => FilterSpec {
+                    tenant_id: Some(1),
+                    category: Some(text("law")),
+                    status: Some(text("")),
+                    ..Default::default()
+                },
+                5 => FilterSpec { statuses: Some(Vec::new()), ..Default::default() },
+                _ => FilterSpec::default(),
+            };
+            let mut weight = || [0.0, 0.0, 1.0, 2.5][self.below(4)];
+            let weights = FieldWeights { title: weight(), code: weight(), body: weight() };
+            SearchRequest {
+                query: self.query(),
+                filter,
+                exclude_terms: if self.one_in(4) { self.words(1) } else { Vec::new() },
+                field_weights: self.one_in(4).then_some(weights),
+                correct_typos: self.one_in(2),
+                ..SearchRequest::default()
+            }
+        }
+    }
+
+    /// Several segments, two with their IDs out of order, replaced and deleted documents, and documents
+    /// in memory.
+    fn engine(name: &str, schema: IndexSchema) -> (PathBuf, TalonEngine) {
+        let dir = std::env::temp_dir().join(format!("talon_ids_{name}_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let eng = TalonEngine::open_or_create(&dir, schema).unwrap();
+        let mut random = Random(77);
+        for part in 0..5 {
+            let ids = (0..1_500 - part * 250).map(|i| i * 5 + part);
+            eng.upsert_batch_live(ids.map(|i| random.doc(i)).collect()).unwrap();
+            eng.flush_l0(1).unwrap();
+        }
+        eng.upsert_batch_live((0..700).map(|i| random.doc(i * 13)).collect()).unwrap();
+        eng.delete_batch_live(&(0..400).map(|i| i * 17 + 1).collect::<Vec<_>>()).unwrap();
+        (dir, eng)
+    }
+
+    fn all_pages(eng: &TalonEngine, req: &SearchRequest) -> Vec<u64> {
+        let (hits, mut more) = eng.first_hits(req.clone(), None);
+        let ids = |hits: Vec<SearchHit>| hits.into_iter().map(|h| h.id);
+        let mut found: Vec<u64> = ids(hits).collect();
+        while let Some(pages) = more {
+            let (hits, after) = eng.next_hits(pages);
+            found.extend(ids(hits));
+            more = after;
+        }
+        found.sort_unstable();
+        found
+    }
+
+    fn numbers(mut found: MatchingIds) -> Vec<u64> {
+        let mut ids = Vec::new();
+        while found.left() > 0 {
+            found.read_numbers(&mut ids);
+        }
+        ids
+    }
+
+    #[test]
+    fn they_are_those_of_all_pages_of_the_search() {
+        let synonyms = vec![vec!["leave".to_owned(), "vacation".to_owned(), "holiday".to_owned()]];
+        for (name, synonyms) in [("plain", Vec::new()), ("synonyms", synonyms)] {
+            let (dir, eng) = engine(name, IndexSchema { synonyms, ..IndexSchema::default() });
+            let mut random = Random(5);
+            let (mut some, mut corrected) = (0, 0);
+            for round in 0..3 {
+                for _ in 0..350 {
+                    let req = random.request();
+                    let found = eng.search_ids(&req, None);
+                    let (total, words) = (found.total(), found.corrected.clone());
+                    let ids = numbers(found);
+                    let whole = SearchRequest { limit: usize::MAX, ..req.clone() };
+                    let resp = eng.search_unclamped(&whole);
+                    let mut want: Vec<u64> = resp.hits.iter().map(|h| h.id).collect();
+                    want.sort_unstable();
+                    assert_eq!(ids, want, "{req:?}");
+                    assert_eq!((total, &words), (ids.len() as u64, &resp.corrected), "{req:?}");
+                    if resp.corrected.is_empty() {
+                        assert_eq!(ids, all_pages(&eng, &req), "{req:?}");
+                    }
+                    some += usize::from(!ids.is_empty());
+                    corrected += usize::from(!resp.corrected.is_empty());
+                    let limit = random.below(6_000) as u64;
+                    let limited = eng.search_ids(&req, Some(limit));
+                    assert_eq!(limited.total(), total);
+                    assert_eq!(numbers(limited), ids[..ids.len().min(limit as usize)]);
+                }
+                // Then with nothing in memory, and with one segment.
+                if round == 0 {
+                    eng.flush_l0(1).unwrap();
+                } else {
+                    eng.compact(1).unwrap();
+                }
+            }
+            assert!(some > 600 && corrected > 5, "{some} {corrected}");
+            drop(eng);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn text_ids_are_those_of_the_search() {
+        let schema = IndexSchema { id_type: IdType::String, ..IndexSchema::default() };
+        let (dir, eng) = engine("texts", schema);
+        let mut random = Random(9);
+        for _ in 0..150 {
+            let req = random.request();
+            let whole = SearchRequest { limit: usize::MAX, ..req.clone() };
+            let want: BTreeSet<String> =
+                eng.search_unclamped(&whole).hits.into_iter().filter_map(|h| h.key).collect();
+            let mut found = eng.search_ids(&req, None);
+            assert_eq!(found.total(), want.len() as u64);
+            let mut ids = Vec::new();
+            while found.left() > 0 {
+                found.read_texts(&mut ids);
+            }
+            assert_eq!(ids.len(), want.len());
+            assert_eq!(ids.into_iter().collect::<BTreeSet<_>>(), want, "{req:?}");
+            let mut few = Vec::new();
+            let mut limited = eng.search_ids(&req, Some(1_100));
+            while limited.left() > 0 {
+                limited.read_texts(&mut few);
+            }
+            assert_eq!(few.len(), want.len().min(1_100));
+        }
+        drop(eng);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn json_and_the_packed_form_have_the_whole_answer() {
+        let (dir, eng) = engine("forms", IndexSchema::default());
+        for (q, limit) in [("leave", None), ("*", None), ("*", Some(0)), ("nothing", None)] {
+            let find = || eng.search_ids(&crate::parser::parse_query(q, 20), limit);
+            let (total, want) = (find().total(), numbers(find()));
+            let (mut found, mut json) = (find(), Vec::new());
+            while found.write_json(&mut json) {}
+            let read: serde_json::Value = serde_json::from_slice(&json).unwrap();
+            assert_eq!(read, serde_json::json!({ "total_hits": total, "ids": want }));
+            let packed = find().into_packed();
+            let (head, ids) = packed[1..].split_at(packed[0] as usize / 8);
+            assert_eq!(ids, want);
+            let head: Vec<u8> = head.iter().flat_map(|w| w.to_le_bytes()).collect();
+            let head: serde_json::Value = serde_json::from_slice(&head).unwrap();
+            assert_eq!(head, serde_json::json!({ "total_hits": total }));
+        }
+        drop(eng);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Another thread moves a customer between two states, in batches so large that a search can meet
+    /// one half written.
+    #[test]
+    fn an_answer_is_of_one_state_while_another_thread_writes() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let (dir, eng) = engine("thread", IndexSchema::default());
+        let all = |word: &str| -> Vec<DocInput> {
+            let doc =
+                |id| DocInput { id, title: word.to_owned(), tenant_id: 50, ..Default::default() };
+            (0..3_000).map(|i| doc(i * 2)).collect()
+        };
+        let gone: Vec<u64> = (0..3_000).step_by(3).map(|i| i * 2).collect();
+        eng.upsert_batch_live(all("yes")).unwrap();
+        let (done, flushes) = (AtomicBool::new(false), 40);
+        std::thread::scope(|threads| {
+            threads.spawn(|| {
+                for n in (0..).take_while(|_| !done.load(Ordering::Relaxed)) {
+                    eng.upsert_batch_live(all(["no", "yes"][n % 2])).unwrap();
+                    eng.delete_batch_live(&gone).unwrap();
+                    if n % flushes == 0 {
+                        eng.flush_l0(1).unwrap();
+                    }
+                }
+            });
+            let check = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let filter = FilterSpec { tenant_id: Some(50), ..FilterSpec::default() };
+                let mut seen = BTreeSet::new();
+                for n in 0..1_500 {
+                    let q = ["yes", "yes*", "*", "no yes"][n % 4];
+                    let req = SearchRequest {
+                        filter: filter.clone(),
+                        ..crate::parser::parse_query(q, 20)
+                    };
+                    let count = numbers(eng.search_ids(&req, None)).len();
+                    assert!([0, 2_000, 3_000].contains(&count), "{q}: {count}");
+                    assert!(n % 4 < 2 || count > 0, "{q}: {count}");
+                    seen.insert(count);
+                }
+                assert!(seen.len() > 1, "{seen:?}");
+            }));
+            done.store(true, Ordering::Relaxed);
+            check.unwrap();
+        });
+        drop(eng);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

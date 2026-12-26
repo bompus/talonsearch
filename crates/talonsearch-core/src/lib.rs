@@ -24,6 +24,7 @@ pub mod dict;
 pub mod doc;
 pub mod freeze;
 mod html;
+mod ids_request;
 pub mod infix;
 mod ingest;
 mod json;
@@ -89,6 +90,7 @@ pub use crate::doc::{
     FilterSpec, NoHits, ParsedSearchRequest, QueryKind, ScoreExplain, SearchHit, SearchProfile,
     SearchRequest, SearchResponse, SegmentProfile, SortBy, TermExplain, WordCount,
 };
+pub use crate::ids_request::IdsRequest;
 pub use crate::ingest::{SyncReport, UpdateReport};
 pub use crate::json::{read_json, read_json_object, UniqueFields};
 pub use crate::maintenance::{set_memory_sweep, JobStats};
@@ -102,7 +104,7 @@ use crate::maintenance::{Built, Maintenance, NextSegments, Tail};
 use crate::memtable::{read_wal, L0Memtable};
 use crate::parser::parse_query;
 use crate::query::execute_search_multi;
-pub use crate::query::HitPages;
+pub use crate::query::{pack_json, push_number, HitPages, MatchingIds};
 use crate::segment::{
     build_empty_segment, build_segment_from_docs, build_segments_from_jsonl, remove_segment_dir,
     MmapSegment, SegmentTombstones, DICT_SAMPLE_BLOCKS,
@@ -1425,6 +1427,14 @@ impl EngineCore {
     ) -> (Vec<SearchHit>, Option<HitPages>) {
         self.maybe_refresh_reader();
         HitPages::first(self, req, limit)
+    }
+
+    /// Finds the IDs of all documents that `req` matches, `limit` of them at most when there is one. They
+    /// are not ranked. Of `req`, only what decides which documents match counts: the query, its filter,
+    /// excluded words and field weights, and `correct_typos`.
+    pub fn search_ids(&self, req: &SearchRequest, limit: Option<u64>) -> MatchingIds {
+        self.maybe_refresh_reader();
+        MatchingIds::find(self, req, limit)
     }
 
     /// The hits after the last page, and how to read those after them, if there are more.

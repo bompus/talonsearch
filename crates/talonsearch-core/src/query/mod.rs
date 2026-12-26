@@ -3,6 +3,7 @@ mod correct;
 mod cursor;
 mod expand;
 mod filter;
+mod ids;
 mod many;
 mod marks;
 mod no_hits;
@@ -15,6 +16,7 @@ mod suggest;
 pub(crate) use complete::complete;
 pub(crate) use filter::add_live_ids;
 pub use filter::build_filter_bitmap;
+pub use ids::{pack_json, push_number, MatchingIds};
 pub use pages::HitPages;
 pub(crate) use scorers::{ScoreWindow, WINDOW, WINDOW_LAST};
 
@@ -37,8 +39,8 @@ use crate::analyzer::{lowercase, Analyzer};
 use crate::codec::{bm25f_score_from_qtf, idf, pack_bm25f_tf};
 use crate::dict::TermMeta;
 use crate::doc::{
-    DocInput, FacetCounts, FieldMask, FieldWeights, FilterSpec, QueryKind, ScoreExplain, SearchHit,
-    SearchRequest, SearchResponse, SortBy, TermExplain, MAX_SEARCH_LIMIT,
+    Correction, DocInput, FacetCounts, FieldMask, FieldWeights, FilterSpec, QueryKind,
+    ScoreExplain, SearchHit, SearchRequest, SearchResponse, SortBy, TermExplain, MAX_SEARCH_LIMIT,
 };
 use crate::memtable::{bm25f_weighted_score, CanonicalKey, L0Exclude, L0Hit, L0Memtable};
 use crate::schema::IndexSchema;
@@ -439,14 +441,7 @@ pub(crate) fn execute_corrected(
     let mut req = Cow::Borrowed(req);
     let (mut corrected, mut did_you_mean) = (Vec::new(), None);
     if req.correct_typos {
-        corrected = correct::corrections(parts, schema, &req);
-        if let QueryKind::Terms { terms, .. } = &mut req.to_mut().query {
-            for term in terms {
-                if let Some(c) = corrected.iter().find(|c| c.word == lowercase(term)) {
-                    term.clone_from(&c.taken_for);
-                }
-            }
-        }
+        corrected = correct_words(parts, schema, req.to_mut());
     } else {
         did_you_mean = suggest::did_you_mean(parts, schema, &req);
     }
@@ -457,6 +452,23 @@ pub(crate) fn execute_corrected(
         profile.total_ms += correcting;
     }
     SearchResponse { corrected, did_you_mean, ..found }
+}
+
+/// Puts the right words in place of the misspelled ones of a search, and says which.
+fn correct_words(
+    parts: &[Part<'_>],
+    schema: &IndexSchema,
+    req: &mut SearchRequest,
+) -> Vec<Correction> {
+    let corrected = correct::corrections(parts, schema, req);
+    if let QueryKind::Terms { terms, .. } = &mut req.query {
+        for term in terms {
+            if let Some(c) = corrected.iter().find(|c| c.word == lowercase(term)) {
+                term.clone_from(&c.taken_for);
+            }
+        }
+    }
+    corrected
 }
 
 /// Like `execute_search_multi`, without clamping `limit`/`offset` to `MAX_SEARCH_LIMIT`/

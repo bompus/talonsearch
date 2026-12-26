@@ -54,7 +54,7 @@ impl fmt::Debug for HitPages {
     }
 }
 
-fn all_of(snap: &EngineSnapshot) -> Part<'_> {
+pub(super) fn all_of(snap: &EngineSnapshot) -> Part<'_> {
     Part::new(None, &snap.segments, &snap.tombstones, &snap.l0)
 }
 

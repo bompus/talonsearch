@@ -258,11 +258,11 @@ impl DocCollector {
         }
     }
 
-    /// Adds the docs of a term from `lo` to `hi`, without reading term frequencies. Leaves out most of
+    /// Adds the docs of a term, whose list is in `postings`, from `lo` to `hi`, without reading term frequencies. Leaves out most of
     /// those that are not in `filter_bm`.
-    fn insert_term(
+    pub(super) fn insert_term(
         &mut self,
-        seg: &MmapSegment,
+        postings: &[u8],
         bp: BitPacker4x,
         sm: ScoredMeta,
         filter_bm: Option<&RoaringBitmap>,
@@ -276,7 +276,7 @@ impl DocCollector {
             return;
         }
         let mut docs_buf = [0u32; BLOCK_LEN];
-        let mut cursor = PostingCursor::new(&seg.postings_mmap, sm);
+        let mut cursor = PostingCursor::new(postings, sm);
         if lo > 0 && !cursor.seek_block(lo) {
             return;
         }
@@ -323,7 +323,7 @@ pub(super) fn docs_with_any(
     let bounds = filter_doc_bounds(filter_bm, filter_range).unwrap_or((0, u32::MAX));
     let mut docs = DocCollector::new(seg, metas.iter().map(|m| u64::from(m.meta.df)).sum());
     for &sm in metas {
-        docs.insert_term(seg, bp, sm, filter_bm, bounds);
+        docs.insert_term(&seg.postings_mmap, bp, sm, filter_bm, bounds);
     }
     let mut docs = docs.into_bitmap();
     if let Some(bm) = filter_bm {
