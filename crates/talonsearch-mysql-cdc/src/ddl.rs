@@ -178,6 +178,8 @@ fn read_alter(mut r: Reader<'_>, table: Name, out: &mut Ddl) {
             r.skip(&["TO", "AS"]);
             if !r.skip(&["COLUMN", "INDEX", "KEY"]) {
                 out.gone.push(table.clone());
+                // Without a database, this is in the default one of the session, not in that of
+                // `table`. Both servers refuse it when there is none.
                 out.replaced.extend(r.table());
             }
         } else if r.skip(&["TRUNCATE", "DROP", "EXCHANGE", "CONVERT", "IMPORT", "DISCARD"]) {
