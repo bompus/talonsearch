@@ -151,6 +151,58 @@ func TestSortedSearchesAreTheSameWithoutJSON(t *testing.T) {
 	}
 }
 
+func TestAFilterMeansTheSameWithoutJSON(t *testing.T) {
+	num := func(n uint32) *uint32 { return &n }
+	filters := []*FilterSpec{
+		nil, {}, {TenantID: num(0)}, {TenantID: num(7)}, {TenantIDs: []uint32{}}, {TenantIDs: []uint32{7}},
+		{YearMin: num(0)}, {YearMin: num(2024)}, {YearMax: num(2023)}, {Statuses: []string{}}, {Categories: []string{"acme"}},
+	}
+	for _, s := range []string{" ", "active", "acme", "7", "a\x00b"} {
+		filters = append(filters, &FilterSpec{Status: s}, &FilterSpec{Category: s}, &FilterSpec{Status: s, TenantID: num(7)})
+	}
+	for _, key := range []string{"tenant_id", "status", "category", "year", "year_min", "customer", "account", "kind", "nothing"} {
+		for _, v := range []any{nil, "", "active", "7", 7, 1.5, true, []string{"active"}, map[string]any{"min": 2024}} {
+			filters = append(filters, &FilterSpec{Fields: map[string]any{key: v}})
+		}
+	}
+	mapped := &FieldMap{Title: Sources{"name"}, TenantID: "account", Category: "customer"}
+	for n, fields := range []*FieldMap{{}, mapped} {
+		idx, err := OpenOrCreateNative(filepath.Join(t.TempDir(), "filters"), &NativeOptions{Schema: &Schema{Fields: fields}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer idx.Close()
+		own := func(mine, engine string) string {
+			if mine == "" {
+				return engine
+			}
+			return mine
+		}
+		title := "title"
+		if len(fields.Title) > 0 {
+			title = fields.Title[0]
+		}
+		for i, row := range [][3]any{{"active", "acme", 7}, {"acme", "active", 8}, {"", "", 0}, {"true", "7", 1}} {
+			doc := map[string]any{"id": i, title: "alpha", "year": 2023 + i%2}
+			doc["status"] = row[0]
+			doc[own(fields.Category, "category")] = row[1]
+			doc[own(fields.TenantID, "tenant_id")] = row[2]
+			if _, err := idx.Upsert(doc); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for _, f := range filters {
+			for _, order := range []string{"relevance", "id_asc"} {
+				fast, fastErr := idx.Search("alpha", &SearchOptions{Filter: f, SortBy: order, Limit: 256})
+				slow, slowErr := idx.Search("alpha", &SearchOptions{Filter: f, SortBy: order, Limit: 257})
+				if !reflect.DeepEqual(fast, slow) || !reflect.DeepEqual(fastErr, slowErr) {
+					t.Errorf("index %d, filter %+v, %s: got %+v %v, want %+v %v", n, f, order, fast, fastErr, slow, slowErr)
+				}
+			}
+		}
+	}
+}
+
 func TestNativeMappedDocuments(t *testing.T) {
 	idx, err := OpenOrCreateNative(filepath.Join(t.TempDir(), "products"), &NativeOptions{Schema: productSchema})
 	if err != nil {

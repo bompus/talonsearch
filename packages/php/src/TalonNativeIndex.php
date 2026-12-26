@@ -23,7 +23,8 @@ final class TalonNativeIndex
     private const FLAG_HAS_YEAR_MAX = 16;
     /** In the bits above the flags. */
     private const FAST_SORTS = ['relevance' => 0, 'id_asc' => 32, 'id_desc' => 64, 'year_desc' => 96, 'year_asc' => 128];
-    private const FAST_FILTER_KEYS = ['tenant_id', 'status', 'category', 'year_min', 'year_max'];
+    private const FAST_NUMBERS = ['tenant_id' => true, 'year_min' => true, 'year_max' => true];
+    private const FAST_TEXTS = ['status' => true, 'category' => true];
 
     private const CDEF = <<<'C'
         typedef struct TalonEngine TalonEngine;
@@ -225,6 +226,9 @@ final class TalonNativeIndex
         }
         /** @var array<string, mixed> $filter */
         $filter = $rawFilter ?? [];
+        if (str_contains($query, "\0")) {
+            throw new InvalidArgumentException('query must not contain NUL bytes');
+        }
         $needExact = (bool) ($options['need_exact_total'] ?? false);
         $needFacets = (bool) ($options['need_facets'] ?? false);
         $proximity = (bool) ($options['enable_proximity_boost'] ?? true);
@@ -236,12 +240,8 @@ final class TalonNativeIndex
         $suggestSpelling = (bool) ($options['suggest_spelling'] ?? false);
         $strictSyntax = (bool) ($options['strict_syntax'] ?? false);
         $sort = self::FAST_SORTS[(string) ($options['sort_by'] ?? 'relevance')] ?? null;
-        // The binary fast path takes only these keys and returns only integer IDs; the engine reads
-        // (and checks) every other filter, and refuses a tenant that is null.
-        $hasTenant = array_key_exists('tenant_id', $filter);
-        $hasExtendedFilter = $this->stringIds
-            || ($hasTenant && $filter['tenant_id'] === null)
-            || array_diff(array_keys($filter), self::FAST_FILTER_KEYS) !== [];
+        // The binary fast path returns only integer IDs.
+        $hasExtendedFilter = $this->stringIds || !self::isFastFilter($filter);
         $hasExtendedOpts = $explain
             || $profile
             || $correctTypos
@@ -256,28 +256,20 @@ final class TalonNativeIndex
             || $hasExtendedFilter;
 
         if ($limit <= self::FAST_MAX_LIMIT && $offset === 0 && !$needFacets && !$highlight && !$includeDocs && !$hasExtendedOpts) {
-            $hasYearMin = array_key_exists('year_min', $filter) && $filter['year_min'] !== null;
-            $hasYearMax = array_key_exists('year_max', $filter) && $filter['year_max'] !== null;
+            $hasTenant = isset($filter['tenant_id']);
+            $hasYearMin = isset($filter['year_min']);
+            $hasYearMax = isset($filter['year_max']);
             $flags = $sort
                 | ($needExact ? self::FLAG_EXACT_TOTAL : 0)
                 | ($proximity ? self::FLAG_PROXIMITY : 0)
                 | ($hasTenant ? self::FLAG_HAS_TENANT : 0)
                 | ($hasYearMin ? self::FLAG_HAS_YEAR_MIN : 0)
                 | ($hasYearMax ? self::FLAG_HAS_YEAR_MAX : 0);
-            $tenantId = $hasTenant ? self::assertU32('tenant_id', $filter['tenant_id']) : 0;
-            $yearMin = $hasYearMin ? self::assertU32('year_min', $filter['year_min']) : 0;
-            $yearMax = $hasYearMax ? self::assertU32('year_max', $filter['year_max']) : 0;
-            $status = array_key_exists('status', $filter) && $filter['status'] !== null ? (string) $filter['status'] : null;
-            $category = array_key_exists('category', $filter) && $filter['category'] !== null ? (string) $filter['category'] : null;
-            if (str_contains($query, "\0")) {
-                throw new InvalidArgumentException('query must not contain NUL bytes');
-            }
-            if ($status !== null && str_contains($status, "\0")) {
-                throw new InvalidArgumentException('filter.status must not contain NUL bytes');
-            }
-            if ($category !== null && str_contains($category, "\0")) {
-                throw new InvalidArgumentException('filter.category must not contain NUL bytes');
-            }
+            $tenantId = $filter['tenant_id'] ?? 0;
+            $yearMin = $filter['year_min'] ?? 0;
+            $yearMax = $filter['year_max'] ?? 0;
+            $status = $filter['status'] ?? null;
+            $category = $filter['category'] ?? null;
 
             $n = (int) $this->ffi->talon_search_fast(
                 $h,
@@ -570,12 +562,22 @@ final class TalonNativeIndex
         return new self($ffi, $handle);
     }
 
-    private static function assertU32(string $field, mixed $val): int
+    /**
+     * Whether the binary call can say exactly this. The engine reads any other filter as JSON.
+     *
+     * @param array<mixed> $filter
+     */
+    private static function isFastFilter(array $filter): bool
     {
-        if (!is_int($val) || $val < 0 || $val > 4294967295) {
-            throw new InvalidArgumentException("filter.{$field} must be an integer in [0, 4294967295], got " . var_export($val, true));
+        foreach ($filter as $key => $val) {
+            $isFast = isset(self::FAST_NUMBERS[$key])
+                ? is_int($val) && $val >= 0 && $val <= 4294967295
+                : isset(self::FAST_TEXTS[$key]) && is_string($val) && !str_contains($val, "\0");
+            if (!$isFast) {
+                return false;
+            }
         }
-        return $val;
+        return true;
     }
 
     private static function loadLibrary(?string $explicitPath): FFI

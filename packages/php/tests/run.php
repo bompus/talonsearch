@@ -326,6 +326,49 @@ try {
             }
             assertTrue(str_contains($refusal, 'unknown variant `newest`'), 'FFI refuses an unknown order');
 
+            // A filter means the same with JSON and without.
+            $values = [null, '', ' ', 'active', 'acme', '7', '2024', "a\0b", 0, 7, 2024, -1, 2 ** 32, 1.5, 7.0, NAN, true, false,
+                [], [7], ['active'], [null], ['not' => 'active'], ['min' => 2024], ['min' => null]];
+            $keys = ['tenant_id', 'tenant_ids', 'status', 'statuses', 'category', 'year', 'year_min', 'year_max', 'customer', 'account', 'kind', 'nothing'];
+            foreach ([[], ['title' => 'name', 'tenant_id' => 'account', 'category' => 'customer']] as $n => $fields) {
+                $one = TalonNativeIndex::openOrCreate("{$tmpDir}/filters{$n}", $fields === [] ? null : ['fields' => $fields]);
+                foreach ([['active', 'acme', 7], ['acme', 'active', 8], ['', '', 0], ['true', '7', 1]] as $i => [$status, $category, $tenant]) {
+                    $one->upsert([
+                        'id' => $i,
+                        $fields['title'] ?? 'title' => 'alpha',
+                        $fields['status'] ?? 'status' => $status,
+                        $fields['category'] ?? 'category' => $category,
+                        $fields['tenant_id'] ?? 'tenant_id' => $tenant,
+                        'year' => 2023 + $i % 2,
+                    ]);
+                }
+                $outcome = static function (mixed $filter, int $limit, string $order) use ($one): mixed {
+                    try {
+                        $found = $one->search('alpha', ['filter' => $filter, 'limit' => $limit, 'sort_by' => $order]);
+                        // JSON has fewer digits.
+                        return [array_map(static fn(array $h): array => [$h['id'], round($h['score'], 5)], $found['hits']), $found['total_hits']];
+                    } catch (\Throwable $e) {
+                        return $e::class . ': ' . $e->getMessage();
+                    }
+                };
+                $filters = [null, [], ['status'], ['tenant_id' => 7, 'category' => null], ['status' => 'acme', 'year_min' => null]];
+                foreach ($keys as $key) {
+                    foreach ($values as $value) {
+                        $filters[] = [$key => $value];
+                    }
+                }
+                foreach ($filters as $filter) {
+                    foreach (['relevance', 'id_asc'] as $order) {
+                        [$fast, $slow] = [$outcome($filter, 256, $order), $outcome($filter, 257, $order)];
+                        assertTrue($fast === $slow, 'FFI filter ' . var_export([$fields, $filter, $order, $fast, $slow], true));
+                    }
+                }
+                if ($fields !== []) {
+                    assertTrue(str_contains((string) json_encode($outcome(['category' => null], 256, 'relevance')), 'cannot be null'), 'FFI refuses a null filter');
+                }
+                $one->close();
+            }
+
             // Clone must be prohibited (prevents double-free), non-array filter must fail closed, NUL rejected
             $cloneBlocked = false;
             try {

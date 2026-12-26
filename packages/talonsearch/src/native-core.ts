@@ -54,7 +54,8 @@ const FLAG_HAS_TENANT = 4;
 const FLAG_HAS_YEAR_MIN = 8;
 const FLAG_HAS_YEAR_MAX = 16;
 const MAX_U32 = 0xffff_ffff;
-const FAST_FILTER_KEYS = new Set(["tenant_id", "status", "category", "year_min", "year_max"]);
+const FAST_NUMBERS = new Set(["tenant_id", "year_min", "year_max"]);
+const FAST_TEXTS = new Set(["status", "category"]);
 /** High half of the first integer past `Number.MAX_SAFE_INTEGER`. */
 const UNSAFE_HIGH = 0x20_0000;
 /** The flag bits for each sort order. No prototype, so names like `toString` are not found. */
@@ -67,29 +68,29 @@ const FAST_SORTS: Record<string, number | undefined> = Object.assign(Object.crea
 });
 const textEncoder = new TextEncoder();
 
-function assertU32Filter(name: string, val: unknown): number {
-  if (typeof val !== "number" || !Number.isInteger(val) || val < 0 || val > MAX_U32) {
-    throw new RangeError(
-      `filter.${name} must be an integer in [0, ${MAX_U32}], got ${String(val)}`,
-    );
-  }
-  return val;
-}
-
-/** The binary fast path takes only these keys; the engine reads (and checks) any other filter. */
-function isFastFilter(filter: unknown): boolean {
-  if (filter === undefined) {
-    return true;
-  }
-  if (!filter || typeof filter !== "object" || Array.isArray(filter)) {
-    throw new TypeError("filter must be a plain object");
-  }
+/** Whether the binary call can say exactly this. The engine reads any other filter as JSON. */
+function isFastFilter(filter: object | null | undefined): boolean {
+  let isFast = true;
   for (const key in filter) {
-    if (!FAST_FILTER_KEYS.has(key) && (filter as Record<string, unknown>)[key] !== undefined) {
-      return false;
+    const v = (filter as Record<string, unknown>)[key];
+    if (v === undefined) {
+      continue;
+    }
+    if (typeof v === "string") {
+      if (v.includes("\0")) {
+        throw new RangeError(`filter.${key} must not contain NUL bytes`);
+      }
+      isFast &&= FAST_TEXTS.has(key);
+    } else if (typeof v === "number" && Number.isFinite(v)) {
+      isFast &&= FAST_NUMBERS.has(key) && Number.isInteger(v) && v >= 0 && v <= MAX_U32;
+    } else if (typeof v === "number" || typeof v === "function" || typeof v === "symbol") {
+      // JSON would drop it, or make it null, and the search would find too much.
+      throw new TypeError(`filter.${key} cannot be ${String(v)}`);
+    } else {
+      isFast = false;
     }
   }
-  return true;
+  return isFast;
 }
 
 /** Reads the 64-bit integer in `slot`, which the engine writes low half first. */
@@ -349,7 +350,9 @@ export class TalonNativeIndexBase<D extends object = DocInput, Id extends DocId 
     const limit = Number.isFinite(rawLimit) ? Math.max(1, Math.trunc(rawLimit)) : 20;
     const offset =
       opts.offset && Number.isFinite(opts.offset) ? Math.max(0, Math.trunc(opts.offset)) : 0;
-    const f = opts.filter as FilterSpec | undefined;
+    const f = opts.filter as FilterSpec | null | undefined;
+    // Before the other options, as it also refuses some values.
+    const isFast = isFastFilter(f);
     const sort = FAST_SORTS[opts.sort_by ?? "relevance"];
     if (
       !opts.need_facets &&
@@ -367,7 +370,7 @@ export class TalonNativeIndexBase<D extends object = DocInput, Id extends DocId 
       !opts.highlight_post &&
       opts.snippet_chars === undefined &&
       !this.stringIds &&
-      isFastFilter(f) &&
+      isFast &&
       offset === 0 &&
       limit <= FAST_MAX_LIMIT
     ) {
@@ -382,28 +385,16 @@ export class TalonNativeIndexBase<D extends object = DocInput, Id extends DocId 
       let yearMin = 0;
       let yearMax = 0;
       if (f?.tenant_id !== undefined) {
-        tenantId = assertU32Filter("tenant_id", f.tenant_id);
+        tenantId = f.tenant_id;
         flags |= FLAG_HAS_TENANT;
       }
       if (f?.year_min !== undefined) {
-        yearMin = assertU32Filter("year_min", f.year_min);
+        yearMin = f.year_min;
         flags |= FLAG_HAS_YEAR_MIN;
       }
       if (f?.year_max !== undefined) {
-        yearMax = assertU32Filter("year_max", f.year_max);
+        yearMax = f.year_max;
         flags |= FLAG_HAS_YEAR_MAX;
-      }
-      if (f?.status !== undefined && typeof f.status !== "string") {
-        throw new TypeError("filter.status must be a string");
-      }
-      if (f?.category !== undefined && typeof f.category !== "string") {
-        throw new TypeError("filter.category must be a string");
-      }
-      if (f?.status?.includes("\0")) {
-        throw new RangeError("filter.status must not contain NUL bytes");
-      }
-      if (f?.category?.includes("\0")) {
-        throw new RangeError("filter.category must not contain NUL bytes");
       }
 
       const count = this.fastSearch(

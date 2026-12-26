@@ -405,7 +405,10 @@ func (idx *TalonNativeIndex) Search(query string, opts *SearchOptions) (*SearchR
 		prox = *o.EnableProximityBoost
 	}
 
-	hasExtendedFilter := o.Filter != nil && (o.Filter.TenantIDs != nil || o.Filter.Statuses != nil || o.Filter.ExcludeStatuses != nil || o.Filter.Categories != nil || o.Filter.ExcludeCategories != nil || len(o.Filter.Fields) > 0)
+	if strings.IndexByte(query, 0) >= 0 {
+		return nil, errors.New("query must not contain NUL bytes")
+	}
+	hasExtendedFilter := o.Filter != nil && (strings.IndexByte(o.Filter.Status, 0) >= 0 || strings.IndexByte(o.Filter.Category, 0) >= 0 || o.Filter.TenantIDs != nil || o.Filter.Statuses != nil || o.Filter.ExcludeStatuses != nil || o.Filter.Categories != nil || o.Filter.ExcludeCategories != nil || len(o.Filter.Fields) > 0)
 	sort, canSort := fastSorts[o.SortBy]
 	hasExtendedOpts := o.Explain || o.Profile || o.CorrectTypos || o.SuggestSpelling || o.StrictSyntax || o.FieldWeights != nil || !canSort || len(o.ExcludeTerms) > 0 || o.HighlightPre != "" || o.HighlightPost != "" || o.SnippetChars > 0 || hasExtendedFilter || idx.stringIDs
 	if lim <= fastMaxLimit && off == 0 && !o.NeedFacets && !o.HighlightBody && !o.IncludeDocs && !hasExtendedOpts {
@@ -437,22 +440,13 @@ func (idx *TalonNativeIndex) Search(query string, opts *SearchOptions) (*SearchR
 				ymax = *o.Filter.YearMax
 			}
 			if o.Filter.Status != "" {
-				if strings.IndexByte(o.Filter.Status, 0) >= 0 {
-					return nil, errors.New("filter.status must not contain NUL bytes")
-				}
 				cStatus = C.CString(o.Filter.Status)
 				defer C.free(unsafe.Pointer(cStatus))
 			}
 			if o.Filter.Category != "" {
-				if strings.IndexByte(o.Filter.Category, 0) >= 0 {
-					return nil, errors.New("filter.category must not contain NUL bytes")
-				}
 				cCat = C.CString(o.Filter.Category)
 				defer C.free(unsafe.Pointer(cCat))
 			}
-		}
-		if strings.IndexByte(query, 0) >= 0 {
-			return nil, errors.New("query must not contain NUL bytes")
 		}
 		cQ := C.CString(query)
 		defer C.free(unsafe.Pointer(cQ))

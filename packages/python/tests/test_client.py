@@ -159,6 +159,57 @@ class TalonPythonClientTest(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "unknown variant `newest`"):
                 idx.search("alpha", sort_by="newest")
 
+    def test_a_filter_means_the_same_without_json(self) -> None:
+        values = [None, "", " ", "active", "acme", "7", "2024", "a\x00b", 0, 7, 2024, -1, 2**32, 1.5]
+        values += [7.0, float("nan"), True, False, [], [7], ["active"], [None]]
+        values += [{}, {"not": "active"}, {"min": 2024}, {"min": None}]
+        keys = ["tenant_id", "tenant_ids", "status", "statuses", "category", "year", "year_min"]
+        keys += ["year_max", "customer", "account", "kind", "nothing"]
+        mapped = {"title": "name", "tenant_id": "account", "category": "customer"}
+        for fields in ({}, mapped):
+            names = {k: fields.get(k, k) for k in ("title", "tenant_id", "status", "category")}
+            with (
+                tempfile.TemporaryDirectory(prefix="talon_py_filter_") as tmp,
+                TalonNativeIndex.open_or_create(Path(tmp) / "idx", schema={"fields": fields}) as idx,
+            ):
+                rows = [("active", "acme", 7), ("acme", "active", 8), ("", "", 0), ("true", "7", 1)]
+                idx.upsert(
+                    {
+                        "id": i,
+                        names["title"]: "alpha",
+                        names["status"]: status,
+                        names["category"]: category,
+                        names["tenant_id"]: tenant,
+                        "year": 2023 + i % 2,
+                    }
+                    for i, (status, category, tenant) in enumerate(rows)
+                )
+
+                def outcome(flt: object, limit: int, order: str) -> object:
+                    try:
+                        found = idx.search("alpha", filter=flt, limit=limit, sort_by=order)
+                        # JSON has fewer digits.
+                        hits = [(h["id"], round(h["score"], 5)) for h in found["hits"]]
+                        return hits, found["total_hits"]
+                    except Exception as e:
+                        return repr(e)
+
+                filters: list[object] = [{k: v} for k in keys for v in values]
+                filters += [{"tenant_id": 7, "category": None}, {"status": "acme", "year_min": None}]
+                filters += [None, {}, ["status"], "status", 7]
+                for flt in filters:
+                    for order in ("relevance", "id_asc"):
+                        with self.subTest(fields=fields, filter=flt, order=order):
+                            fast, slow = (outcome(flt, limit, order) for limit in (256, 257))
+                            self.assertEqual(fast, slow)
+                # Ordinary filters still go without JSON.
+                flt = {"tenant_id": 7, "status": "active", "category": "acme", "year_min": 1}
+                with mock.patch.object(idx, "_exec_json", side_effect=AssertionError("used JSON")):
+                    self.assertEqual(idx.search("alpha", filter=flt)["hits"][0]["id"], 0)
+                if fields:
+                    with self.assertRaisesRegex(RuntimeError, "`category` cannot be null"):
+                        idx.search("alpha", filter={"category": None})
+
     def test_mapped_native(self) -> None:
         with (
             tempfile.TemporaryDirectory(prefix="talon_py_map_") as tmp,

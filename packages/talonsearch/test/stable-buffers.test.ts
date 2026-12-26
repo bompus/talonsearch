@@ -98,6 +98,63 @@ for (const [name, Index] of [
     }
   });
 
+  test(`${name}: a filter means the same with JSON and without`, () => {
+    // JSON for `limit` 257.
+    const values: unknown[] = [undefined, null, "", " ", "active", "acme", "7", "2024", "a\0b"];
+    values.push(0, 7, 2024, -1, 2 ** 32, 1.5, NaN, Infinity, 7n, true, false, () => 7, Symbol("s"));
+    values.push([], [7], ["active"], [null], {}, { not: "active" }, { min: 2024 }, { min: null });
+    const keys = ["tenant_id", "tenant_ids", "status", "statuses", "category", "year"];
+    keys.push("year_min", "year_max", "customer", "account", "kind", "nothing");
+    const mapped = { title: "name", tenant_id: "account", category: "customer" };
+    for (const [n, fields] of [{}, mapped].entries()) {
+      const own = (slot: string): string => (fields as Record<string, string>)[slot] ?? slot;
+      using index = Index.openOrCreate(path.join(tmpDir, `${name}-filters-${n}`), {
+        schema: { fields },
+      });
+      const rows = [
+        ["active", "acme", 7],
+        ["acme", "active", 8],
+        ["", "", 0],
+        ["true", "7", 1],
+      ];
+      index.upsert(
+        rows.map(([status, category, tenant], id) => ({
+          id,
+          [own("title")]: "alpha",
+          [own("status")]: status,
+          [own("category")]: category,
+          [own("tenant_id")]: tenant,
+          year: 2023 + (id % 2),
+        })) as never[],
+      );
+      const outcome = (
+        filter: unknown,
+        limit: number,
+        sort_by: "relevance" | "id_asc",
+      ): unknown => {
+        try {
+          const r = index.search("alpha", { filter: filter as object, limit, sort_by });
+          // JSON has fewer digits.
+          return [r.total_hits, r.hits.map((h) => [h.id, Math.fround(h.score)])];
+        } catch (e) {
+          return String(e);
+        }
+      };
+      const filters: unknown[] = keys.flatMap((key) => values.map((v) => ({ [key]: v })));
+      filters.push(undefined, null, {}, [], "status", 7);
+      filters.push({ tenant_id: 7, category: null }, { status: "acme", year_min: null });
+      for (const filter of filters) {
+        for (const sort of ["relevance", "id_asc"] as const) {
+          const [fast, slow] = [outcome(filter, 256, sort), outcome(filter, 257, sort)];
+          expect({ n, filter, sort, found: fast }).toEqual({ n, filter, sort, found: slow });
+        }
+      }
+      if (n > 0) {
+        expect(outcome({ category: null }, 256, "relevance")).toContain("cannot be null");
+      }
+    }
+  });
+
   test(`${name}: long queries and filters reach the engine whole`, () => {
     using index = Index.openOrCreate(path.join(tmpDir, `${name}-long`));
     const [a, b] = ["a".repeat(300), "b".repeat(300)];

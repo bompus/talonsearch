@@ -21,7 +21,8 @@ _FLAG_HAS_YEAR_MIN = 8
 _FLAG_HAS_YEAR_MAX = 16
 # In the bits above the flags.
 _FAST_SORTS = {"relevance": 0, "id_asc": 32, "id_desc": 64, "year_desc": 96, "year_asc": 128}
-_FAST_FILTER_KEYS = frozenset({"tenant_id", "status", "category", "year_min", "year_max"})
+_FAST_NUMBERS = frozenset({"tenant_id", "year_min", "year_max"})
+_FAST_TEXTS = frozenset({"status", "category"})
 
 _LIB_CACHE: dict[str, ctypes.CDLL] = {}
 
@@ -135,10 +136,17 @@ def _load_library(explicit_path: str | None) -> ctypes.CDLL:
     return lib
 
 
-def _validate_u32(name: str, val: Any) -> int:
-    if isinstance(val, bool) or not isinstance(val, int) or val < 0 or val > 0xFFFF_FFFF:
-        raise ValueError(f"filter.{name} must be an integer in [0, 4294967295], got {val!r}")
-    return val
+def _is_fast_filter(flt: Any) -> bool:
+    """Whether the binary call can say exactly this. The engine reads any other filter as JSON."""
+    if not isinstance(flt, dict):
+        return False
+    for key, val in flt.items():
+        if key in _FAST_NUMBERS:
+            if type(val) is not int or not 0 <= val <= 0xFFFF_FFFF:
+                return False
+        elif key not in _FAST_TEXTS or type(val) is not str or "\x00" in val:
+            return False
+    return True
 
 
 class TalonNativeIndex:
@@ -302,16 +310,11 @@ class TalonNativeIndex:
         strict_syntax: bool = False,
     ) -> dict[str, Any]:
         h = self._require_handle()
+        if "\x00" in query:
+            raise ValueError("query must not contain NUL bytes")
         lim = max(1, int(limit))
         off = max(0, int(offset))
         flt = filter or {}
-        # The binary fast path takes only these keys and returns only integer IDs; the engine
-        # reads (and checks) every other filter, and refuses a tenant that is None.
-        fast = (
-            not self._string_ids
-            and _FAST_FILTER_KEYS.issuperset(flt)
-            and flt.get("tenant_id", 0) is not None
-        )
         sort = _FAST_SORTS.get("relevance" if sort_by is None else sort_by)
         if (
             lim <= _FAST_MAX_LIMIT
@@ -330,11 +333,13 @@ class TalonNativeIndex:
             and highlight_pre is None
             and highlight_post is None
             and snippet_chars is None
-            and fast
+            # The binary call returns integer IDs.
+            and not self._string_ids
+            and _is_fast_filter(flt)
         ):
             has_tenant = "tenant_id" in flt
-            has_year_min = flt.get("year_min") is not None
-            has_year_max = flt.get("year_max") is not None
+            has_year_min = "year_min" in flt
+            has_year_max = "year_max" in flt
             flags = (
                 sort
                 | (_FLAG_EXACT_TOTAL if need_exact_total else 0)
@@ -343,21 +348,11 @@ class TalonNativeIndex:
                 | (_FLAG_HAS_YEAR_MIN if has_year_min else 0)
                 | (_FLAG_HAS_YEAR_MAX if has_year_max else 0)
             )
-            tenant_id = _validate_u32("tenant_id", flt["tenant_id"]) if has_tenant else 0
-            year_min = _validate_u32("year_min", flt["year_min"]) if has_year_min else 0
-            year_max = _validate_u32("year_max", flt["year_max"]) if has_year_max else 0
+            tenant_id = flt.get("tenant_id", 0)
+            year_min = flt.get("year_min", 0)
+            year_max = flt.get("year_max", 0)
             st = flt.get("status")
             cat = flt.get("category")
-            if st is not None and not isinstance(st, str):
-                raise TypeError("filter.status must be a string")
-            if cat is not None and not isinstance(cat, str):
-                raise TypeError("filter.category must be a string")
-            if "\x00" in query:
-                raise ValueError("query must not contain NUL bytes")
-            if st is not None and "\x00" in st:
-                raise ValueError("filter.status must not contain NUL bytes")
-            if cat is not None and "\x00" in cat:
-                raise ValueError("filter.category must not contain NUL bytes")
             with self._lock:
                 h = self._require_handle()
                 n = self._lib.talon_search_fast(
