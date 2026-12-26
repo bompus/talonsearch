@@ -1,6 +1,7 @@
 // Cross-platform Node.js smoke & safety test for zero-dep Node-API (`process.dlopen`),
 // `state.shm` live reader sync, `writer.lock` single-writer enforcement, and TypedArray/handle guards.
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -18,6 +19,18 @@ const libName =
       ? "talonsearch_ffi.dll"
       : "libtalonsearch_ffi.so";
 const libPath = path.join(root, "target", "release", libName);
+
+// In a process of its own, where a worker is the first to load the library, and ends.
+const workerEnd = spawnSync(
+  process.execPath,
+  [
+    path.join(root, "packages/talonsearch/test/worker-end.mjs"),
+    path.join(root, "packages/talonsearch/dist/native.js"),
+    libPath,
+  ],
+  { stdio: "inherit" },
+);
+assert.deepEqual([workerEnd.status, workerEnd.signal], [0, null]);
 
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "talon_node_napi_"));
 try {
