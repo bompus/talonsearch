@@ -424,6 +424,24 @@ pub fn build_tls_config(
     Ok(Arc::new(builder.with_root_certificates(roots).with_no_client_auth()))
 }
 
+/// Refuses a `backfill_where` that is empty or could end the query it is put into.
+pub fn validate_backfill_where(expr: &str) -> io::Result<()> {
+    let trimmed = expr.trim();
+    if trimmed.is_empty()
+        || trimmed.contains(';')
+        || trimmed.contains("--")
+        || trimmed.contains("/*")
+        || trimmed.contains("*/")
+        || trimmed.contains('\0')
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("unsafe or empty backfill_where expression: {expr:?}"),
+        ));
+    }
+    Ok(())
+}
+
 /// Persists `bytes` atomically (`write` -> `sync_all` -> `rename` -> parent dir `sync_all`).
 pub fn write_atomic_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
     if let Some(parent) = path.parent() {
@@ -541,6 +559,14 @@ pub fn is_connection_error(err: &io::Error) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_backfill_condition_cannot_end_its_query() {
+        assert!(validate_backfill_where("del = false").is_ok());
+        for bad in ["", "   ", "a = 0; DROP TABLE x", "a = 0 --", "a /*", "a */ b", "a\0"] {
+            assert!(validate_backfill_where(bad).is_err(), "{bad:?}");
+        }
+    }
 
     #[test]
     fn a_later_source_replaces_only_what_it_names() {

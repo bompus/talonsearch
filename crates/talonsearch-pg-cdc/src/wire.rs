@@ -17,7 +17,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use talonsearch_cdc_common::{
-    build_tls_config, connect_tcp, is_connection_error, parse_db_url, Column, RowReader,
+    build_tls_config, connect_tcp, is_connection_error, parse_db_url, validate_backfill_where,
+    Column, RowReader,
 };
 pub use talonsearch_cdc_common::{ParsedDbUrl as ParsedPgUrl, SslMode};
 use talonsearch_core::doc::DocInput;
@@ -636,23 +637,6 @@ pub fn parse_pg_csv_row(line: &str) -> Vec<Option<String>> {
         break;
     }
     cols
-}
-
-fn validate_backfill_where(expr: &str) -> io::Result<()> {
-    let trimmed = expr.trim();
-    if trimmed.is_empty()
-        || trimmed.contains(';')
-        || trimmed.contains("--")
-        || trimmed.contains("/*")
-        || trimmed.contains("*/")
-        || trimmed.contains('\0')
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("unsafe or empty backfill_where expression: {expr:?}"),
-        ));
-    }
-    Ok(())
 }
 
 fn build_backfill_copy_sql(m: &TableMapping, select: &[Column]) -> io::Result<String> {
@@ -1459,8 +1443,6 @@ mod tests {
         assert!(copy_sql.contains("\"ti\"\"tle\""));
         assert!(copy_sql.contains("\"del\""));
         assert!(copy_sql.contains("WHERE (del = false)"));
-        assert!(validate_backfill_where("del = false; DROP TABLE pages").is_err());
-        assert!(validate_backfill_where("   ").is_err());
 
         let msg = encode_startup_message("postgres", "app", true);
         let len = u32::from_be_bytes([msg[0], msg[1], msg[2], msg[3]]) as usize;

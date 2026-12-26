@@ -111,8 +111,7 @@ fn main() -> std::io::Result<()> {
 
     // After the flags, so that a broken variable never blocks --help. Flags win over PG* variables,
     // and those over DATABASE_URL.
-    let mut vars =
-        db_env(["PGHOST", "PGPORT", "PGUSER", "PGPASSWORD", "PGDATABASE", "PGSSLMODE"])?;
+    let mut vars = db_env(["PGHOST", "PGPORT", "PGUSER", "PGPASSWORD", "PGDATABASE", "PGSSLMODE"])?;
     vars.ssl_root_cert = env_value("PGSSLROOTCERT").map(PathBuf::from);
     conn = conn.or(vars);
     if let Some(url) = env_value("DATABASE_URL") {

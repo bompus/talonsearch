@@ -14,7 +14,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 use talonsearch_cdc_common::{
-    build_tls_config, connect_tcp, is_connection_error, parse_db_url, Column, ColumnKind, RowLayout,
+    build_tls_config, connect_tcp, is_connection_error, parse_db_url, validate_backfill_where,
+    Column, ColumnKind, RowLayout,
 };
 pub use talonsearch_cdc_common::{ParsedDbUrl as ParsedMysqlUrl, SslMode};
 use talonsearch_core::doc::DocInput;
@@ -718,16 +719,6 @@ fn validate_sql_ident(name: &str, label: &str) -> io::Result<()> {
     Ok(())
 }
 
-fn validate_backfill_where(expr: &str) -> io::Result<()> {
-    if expr.contains(';') || expr.contains("--") || expr.contains("/*") || expr.contains('\0') {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("unsafe SQL characters in backfill_where: {expr:?}"),
-        ));
-    }
-    Ok(())
-}
-
 fn parse_enum_labels(column_type: &str) -> Option<Vec<String>> {
     let trimmed = column_type.trim();
     if trimmed.len() < 7
@@ -1123,8 +1114,6 @@ mod tests {
         assert_eq!(u.password.as_deref(), Some("p@ss"));
         assert_eq!(u.database.as_deref(), Some("hr"));
         assert_eq!(u.ssl_mode, Some(SslMode::Require));
-        assert!(validate_backfill_where("del = 0").is_ok());
-        assert!(validate_backfill_where("del = 0; DROP TABLE x").is_err());
     }
 
     fn write_pkt(s: &mut TcpStream, seq: u8, payload: &[u8]) {
