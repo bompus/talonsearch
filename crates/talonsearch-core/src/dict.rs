@@ -744,7 +744,7 @@ impl TermDict {
         self.chunks[chunk_idx]
             .get_or_init(|| {
                 Box::new(self.read_chunk(chunk_idx).unwrap_or_else(|err| {
-                    eprintln!("talonsearch: failed to decode dict.zst chunk {chunk_idx}: {err}");
+                    crate::log!("talonsearch: failed to decode dict.zst chunk {chunk_idx}: {err}");
                     DictChunk::empty()
                 }))
             })
@@ -772,7 +772,7 @@ impl TermDict {
             let comp = &self.mmap
                 [self.title_section_offset..self.title_section_offset + self.title_section_len];
             decode_title_metas_zstd(comp).unwrap_or_else(|err| {
-                eprintln!("talonsearch: failed to decode dict.zst title_metas: {err}");
+                crate::log!("talonsearch: failed to decode dict.zst title_metas: {err}");
                 Vec::new()
             })
         })

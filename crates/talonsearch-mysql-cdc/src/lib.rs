@@ -403,7 +403,7 @@ impl MysqlCdcProcessor {
             ddl::Xa::End { xid, is_commit } => {
                 self.targets.roll_back();
                 if !self.prepared.remove(&xid) && is_commit {
-                    eprintln!(
+                    talonsearch_core::log!(
                         "talonsearch-mysql-cdc: WARNING — the XA transaction {xid} was prepared before its changes were followed; if it changed a followed table, read that again"
                     );
                 }
@@ -439,7 +439,7 @@ impl MysqlCdcProcessor {
             return Ok(());
         };
         if !self.targets.clear(engine_idx)? {
-            eprintln!(
+            talonsearch_core::log!(
                 "talonsearch-mysql-cdc: TRUNCATE on {key} is not mirrored, because its index also holds other tables; rebuild the index"
             );
         }

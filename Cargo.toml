@@ -41,6 +41,8 @@ too_many_lines = "allow"
 struct_excessive_bools = "allow"
 doc_markdown = "allow"
 needless_pass_by_value = "allow"
+# `talonsearch_core::log!` goes on when stderr cannot be written.
+print_stderr = "warn"
 
 [profile.release]
 # Never set `panic = "abort"`: talonsearch-ffi uses `catch_unwind` across C-ABI and Node-API boundaries.

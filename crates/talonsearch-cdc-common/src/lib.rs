@@ -466,7 +466,7 @@ pub fn open_mapping_file(
         } else {
             let e = if target_dir.join("manifest.json").exists() {
                 if schema_path.is_some() || m.index_schema.is_some() {
-                    eprintln!(
+                    talonsearch_core::log!(
                         "{bin_name}: WARNING — schema config is ignored because index '{}' already exists",
                         target_dir.display()
                     );

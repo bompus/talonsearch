@@ -67,7 +67,7 @@ fn parse_cli_bool(inline_val: Option<&str>, flag: &str) -> bool {
         None | Some("true" | "1") => true,
         Some("false" | "0") => false,
         Some(other) => {
-            eprintln!("invalid value for {flag}: {other} (expected true|false)");
+            talonsearch_core::log!("invalid value for {flag}: {other} (expected true|false)");
             std::process::exit(2);
         }
     }
@@ -78,7 +78,9 @@ fn slow_ms_or_exit(v: &str, name: &str) -> Option<Duration> {
         return None;
     }
     let ms = v.parse::<u64>().unwrap_or_else(|_| {
-        eprintln!("invalid value for {name}: {v} (expected whole milliseconds or none)");
+        talonsearch_core::log!(
+            "invalid value for {name}: {v} (expected whole milliseconds or none)"
+        );
         std::process::exit(2);
     });
     Some(Duration::from_millis(ms))
@@ -118,7 +120,7 @@ fn main() {
             }
             i += 1;
             args.get(i).cloned().unwrap_or_else(|| {
-                eprintln!("missing value for {flag_name}");
+                talonsearch_core::log!("missing value for {flag_name}");
                 std::process::exit(2);
             })
         };
@@ -153,7 +155,9 @@ fn main() {
                 return;
             }
             other => {
-                eprintln!("unknown argument: {other}\nRun `talonsearchd --help` for usage.");
+                talonsearch_core::log!(
+                    "unknown argument: {other}\nRun `talonsearchd --help` for usage."
+                );
                 std::process::exit(2);
             }
         }
@@ -161,7 +165,7 @@ fn main() {
     }
 
     if http_addr.is_none() && http_unix.is_none() {
-        eprintln!(
+        talonsearch_core::log!(
             "talonsearchd: no listener configured (specify --http <addr> or --http-unix <path>)"
         );
         std::process::exit(2);
@@ -179,7 +183,7 @@ fn main() {
         until_open: Vec::new(),
     });
     if let Err(e) = served {
-        eprintln!("talonsearchd: {e}");
+        talonsearch_core::log!("talonsearchd: {e}");
         std::process::exit(1);
     }
 }

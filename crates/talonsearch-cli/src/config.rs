@@ -300,7 +300,10 @@ impl Config {
                     fs::remove_dir(&dir)?;
                 }
                 fs::rename(&prev, &dir)?;
-                eprintln!("talonsearch: restored `{}` after an interrupted rebuild", idx.name);
+                talonsearch_core::log!(
+                    "talonsearch: restored `{}` after an interrupted rebuild",
+                    idx.name
+                );
             }
         }
         // Last, as it tells whose index is in `dir`.
@@ -451,7 +454,10 @@ fn stop_point(at: u8) {
 /// The new index is in place, so a failure here is only space that the next `recover` frees.
 fn remove_previous(prev: &Path) {
     if let Err(e) = delete_index(prev) {
-        eprintln!("talonsearch: could not delete the replaced index in {}: {e}", prev.display());
+        talonsearch_core::log!(
+            "talonsearch: could not delete the replaced index in {}: {e}",
+            prev.display()
+        );
     }
 }
 

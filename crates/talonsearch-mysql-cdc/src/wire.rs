@@ -857,7 +857,7 @@ impl Waited {
         std::thread::sleep(Duration::from_millis(50));
         self.0 += 1;
         if self.0 == 100 {
-            eprintln!(
+            talonsearch_core::log!(
                 "talonsearch: waiting for changes that the database has committed but does not show yet, as while it waits for a standby"
             );
         }
@@ -1075,7 +1075,7 @@ fn run_replication_session(
                     accepted = true;
                     on_stream();
                     if cfg.print_ready && !*printed_ready {
-                        println!("READY");
+                        let _ = writeln!(std::io::stdout(), "READY");
                         let _ = io::stdout().flush();
                         *printed_ready = true;
                     }

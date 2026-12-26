@@ -866,7 +866,7 @@ fn wait_for_running(stream: &mut PgStream) -> io::Result<()> {
         }
         if !is_said && started.elapsed() >= Duration::from_secs(5) {
             is_said = true;
-            eprintln!(
+            talonsearch_core::log!(
                 "talonsearch: waiting for open transactions to end before a table is read, as the database may have committed changes that it does not show yet"
             );
         }
@@ -1211,7 +1211,7 @@ fn run_snapshot_backfill(
     if total_loaded > 0 {
         processor.targets.compact_all(threads)?;
         processor.stats.backfilled += total_loaded;
-        eprintln!(
+        talonsearch_core::log!(
             "talonsearch-pg-cdc: backfilled {total_loaded} docs across {} engine(s) in {:.1} ms",
             processor.targets.engines().len(),
             started.elapsed().as_secs_f64() * 1000.0,
@@ -1528,13 +1528,21 @@ fn run_replication_session(
         }
     }
 
-    eprintln!(
+    talonsearch_core::log!(
         "talonsearch-pg-cdc: streaming {}:{} db={} slot={} pub={} from lsn={start_lsn}",
-        cfg.host, cfg.port, cfg.database, cfg.slot, cfg.publication
+        cfg.host,
+        cfg.port,
+        cfg.database,
+        cfg.slot,
+        cfg.publication
     );
     on_stream();
     if cfg.print_ready {
-        println!("READY lsn={start_lsn} backfilled={}", processor.stats.backfilled);
+        let _ = writeln!(
+            std::io::stdout(),
+            "READY lsn={start_lsn} backfilled={}",
+            processor.stats.backfilled
+        );
         let _ = io::stdout().flush();
     }
 

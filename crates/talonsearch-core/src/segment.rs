@@ -3097,7 +3097,7 @@ impl MmapSegment {
                     "{}/roaring.bin is damaged ({err}), so no filter, count of values or order by year can be right; restore the index from a backup, or build it again",
                     self.name
                 );
-                eprintln!("talonsearch: {why}");
+                crate::log!("talonsearch: {why}");
                 let _ = self.roaring_damage.set(why);
                 RoaringMaps::default()
             })

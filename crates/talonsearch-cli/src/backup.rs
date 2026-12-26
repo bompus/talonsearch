@@ -753,7 +753,7 @@ pub(crate) fn restore(
     let others = old.is_some() && lets_others_in(&dir);
     cfg.swap_in(idx, &next, old)?;
     if others {
-        eprintln!(
+        talonsearch_core::log!(
             "talonsearch: only you can read the restored `{}` now; other users could read the one before. To let them in, change the access rights of {}",
             idx.name,
             dir.display()

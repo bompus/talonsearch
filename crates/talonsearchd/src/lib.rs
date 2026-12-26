@@ -193,7 +193,7 @@ impl IndexRegistry {
                             map.insert(name.to_owned(), Served::new(Arc::new(eng)));
                         }
                         Err(e) => {
-                            eprintln!("talonsearchd: skipping index '{name}': {e}");
+                            talonsearch_core::log!("talonsearchd: skipping index '{name}': {e}");
                         }
                     }
                 }
@@ -1463,7 +1463,9 @@ impl ServerRuntime {
                     )
                 }))
                 .unwrap_or_else(|_| {
-                    eprintln!("talonsearchd: recovered from worker panic; closing connection");
+                    talonsearch_core::log!(
+                        "talonsearchd: recovered from worker panic; closing connection"
+                    );
                     ServeOutcome::Close
                 });
                 scratch.trim();
@@ -1501,7 +1503,7 @@ impl ServerRuntime {
             }
         };
         if let Err(e) = thread::Builder::new().name("ids".to_owned()).spawn(send) {
-            eprintln!("talonsearchd: no thread for an answer with IDs: {e}");
+            talonsearch_core::log!("talonsearchd: no thread for an answer with IDs: {e}");
         }
     }
 
@@ -3111,7 +3113,9 @@ pub fn serve(opts: ServerOptions) -> std::io::Result<()> {
                         rt_c.accept_stream(ConnStream::Tcp(stream));
                     }
                     Err(e) => {
-                        eprintln!("talonsearchd: TCP accept error ({e}); backing off 10ms");
+                        talonsearch_core::log!(
+                            "talonsearchd: TCP accept error ({e}); backing off 10ms"
+                        );
                         thread::sleep(Duration::from_millis(10));
                     }
                 }
@@ -3128,7 +3132,9 @@ pub fn serve(opts: ServerOptions) -> std::io::Result<()> {
                 match res {
                     Ok(stream) => rt_c.accept_stream(ConnStream::Unix(stream)),
                     Err(e) => {
-                        eprintln!("talonsearchd: Unix accept error ({e}); backing off 10ms");
+                        talonsearch_core::log!(
+                            "talonsearchd: Unix accept error ({e}); backing off 10ms"
+                        );
                         thread::sleep(Duration::from_millis(10));
                     }
                 }
@@ -3136,7 +3142,7 @@ pub fn serve(opts: ServerOptions) -> std::io::Result<()> {
         }));
     }
 
-    eprintln!(
+    talonsearch_core::log!(
         "talonsearchd {} ({}) listening on {} (data-dir={}, indexes={})",
         talonsearch_core::VERSION,
         talonsearch_core::GIT_SHA,
@@ -3144,7 +3150,7 @@ pub fn serve(opts: ServerOptions) -> std::io::Result<()> {
         data_dir.display(),
         reg.list().len()
     );
-    println!("READY");
+    let _ = writeln!(std::io::stdout(), "READY");
     let _ = std::io::stdout().flush();
 
     for j in joins {

@@ -290,7 +290,7 @@ fn main() -> ExitCode {
     match run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
-            eprintln!("talonsearch: {e}");
+            talonsearch_core::log!("talonsearch: {e}");
             ExitCode::FAILURE
         }
     }
@@ -312,7 +312,7 @@ fn cmd_init(args: &Args, path: &Path, tables: &[String]) -> io::Result<()> {
     let names: Vec<&String> =
         draft["indexes"].as_object().into_iter().flat_map(|m| m.keys()).collect();
     print_json(&json!({"config": path.display().to_string(), "indexes": names}));
-    eprintln!("Next: edit {}, then run `talonsearch check`", path.display());
+    talonsearch_core::log!("Next: edit {}, then run `talonsearch check`", path.display());
     Ok(())
 }
 
@@ -526,7 +526,10 @@ fn rebuild(
             Ok(eng) => Some(eng.sizes().documents),
             // Damaged, or of another version: a reason to build it again.
             Err(e) if e.kind() == io::ErrorKind::InvalidData => {
-                eprintln!("talonsearch: building `{}` again, which cannot be read: {e}", idx.name);
+                talonsearch_core::log!(
+                    "talonsearch: building `{}` again, which cannot be read: {e}",
+                    idx.name
+                );
                 None
             }
             Err(e) => return Err(in_use(e)),
@@ -666,7 +669,9 @@ fn cmd_ids(args: &Args, cfg: &Config, words: &[String]) -> io::Result<()> {
     }
     out.flush()?;
     if printed < total {
-        eprintln!("talonsearch: these are {printed} of {total} IDs, because of the limit");
+        talonsearch_core::log!(
+            "talonsearch: these are {printed} of {total} IDs, because of the limit"
+        );
     }
     Ok(())
 }
@@ -692,7 +697,7 @@ fn cmd_backup(args: &Args, cfg: &Config, words: &[String]) -> io::Result<()> {
             Ok(t) => {
                 let (bytes, stored_bytes) = t.backup.bytes();
                 if args.keep.is_some() && t.backup.documents == 0 {
-                    eprintln!(
+                    talonsearch_core::log!(
                         "talonsearch: `{}` has no documents, so --keep deleted none of its backups",
                         idx.name
                     );
@@ -810,7 +815,7 @@ fn cmd_serve(cfg: &Config) -> io::Result<()> {
             let names: Vec<String> = group.iter().map(|l| l.name.clone()).collect();
             let names = names.join(", ");
             let e = db::keep_following(&url, &key, &group, &dir, || {
-                eprintln!("talonsearch: following changes for {names}");
+                talonsearch_core::log!("talonsearch: following changes for {names}");
             });
             let _ = stop.send(io::Error::new(e.kind(), format!("live sync for {names}: {e}")));
         });
@@ -820,13 +825,16 @@ fn cmd_serve(cfg: &Config) -> io::Result<()> {
             let res = db::sync_index(&db, &item.source, &item.engine, false);
             item.stale.store(res.is_err(), Ordering::Relaxed);
             match res {
-                Ok(r) if r.written + r.deleted > 0 => eprintln!(
+                Ok(r) if r.written + r.deleted > 0 => talonsearch_core::log!(
                     "talonsearch: `{}` synced: {} written, {} unchanged, {} deleted",
-                    item.name, r.written, r.unchanged, r.deleted
+                    item.name,
+                    r.written,
+                    r.unchanged,
+                    r.deleted
                 ),
                 Ok(_) => {}
                 // The last good copy stays in place and the next round tries again.
-                Err(e) => eprintln!(
+                Err(e) => talonsearch_core::log!(
                     "talonsearch: `{}` could not sync: {e}; trying again in {}s",
                     item.name,
                     every.as_secs()

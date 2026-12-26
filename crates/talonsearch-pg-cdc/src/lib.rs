@@ -419,7 +419,7 @@ impl CdcProcessor {
                     if self.targets.clear(engine_idx)? {
                         self.pending_idx.clear();
                     } else {
-                        eprintln!(
+                        talonsearch_core::log!(
                             "talonsearch-pg-cdc: WARNING — TRUNCATE on relation {rel_id} is not mirrored, because its index also holds other tables; rebuild the index"
                         );
                     }

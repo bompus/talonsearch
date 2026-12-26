@@ -35,7 +35,7 @@ impl Flags {
     /// The current flag's value.
     pub fn value(&mut self) -> String {
         self.inline.take().or_else(|| self.args.next()).unwrap_or_else(|| {
-            eprintln!("missing value for {}", self.flag);
+            talonsearch_core::log!("missing value for {}", self.flag);
             exit(2);
         })
     }
@@ -44,7 +44,7 @@ impl Flags {
     pub fn number<T: std::str::FromStr>(&mut self) -> T {
         let v = self.value();
         v.parse().unwrap_or_else(|_| {
-            eprintln!("invalid {}: {v}", self.flag);
+            talonsearch_core::log!("invalid {}: {v}", self.flag);
             exit(2);
         })
     }
@@ -55,7 +55,7 @@ impl Flags {
             None | Some("true" | "1") => true,
             Some("false" | "0") => false,
             Some(other) => {
-                eprintln!("invalid boolean value for {}: {other}", self.flag);
+                talonsearch_core::log!("invalid boolean value for {}: {other}", self.flag);
                 exit(2);
             }
         }
@@ -80,7 +80,7 @@ pub struct Program {
 impl Program {
     /// Ends the program with status 2.
     pub fn refuse(&self, why: &str) -> ! {
-        eprintln!("{why}\nRun `{} --help` for usage.", self.name);
+        talonsearch_core::log!("{why}\nRun `{} --help` for usage.", self.name);
         exit(2);
     }
 }

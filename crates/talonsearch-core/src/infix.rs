@@ -102,7 +102,7 @@ fn kept<'a, T>(
                 let _ = kept.set(value);
             }
             Err(e) => {
-                eprintln!("talonsearch: cannot read the spellings of a segment: {e}");
+                crate::log!("talonsearch: cannot read the spellings of a segment: {e}");
                 return instead;
             }
         }

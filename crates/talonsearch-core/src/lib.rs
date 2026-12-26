@@ -17,6 +17,19 @@
 //! # Ok::<(), std::io::Error>(())
 //! ```
 
+/// Writes a line to stderr, like `eprintln!`, but goes on when that fails. `eprintln!` ends the thread
+/// then, as on a full disk or when the program that read the lines is gone. A server would take no more
+/// connections, or follow its database no longer.
+#[macro_export]
+macro_rules! log {
+    ($($what:tt)*) => { $crate::write_log(format_args!($($what)*)) };
+}
+
+#[doc(hidden)]
+pub fn write_log(text: std::fmt::Arguments<'_>) {
+    let _ = std::io::stderr().write_all(format!("{text}\n").as_bytes());
+}
+
 pub mod analyzer;
 mod block_zstd;
 pub mod codec;

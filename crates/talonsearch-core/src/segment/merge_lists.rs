@@ -137,7 +137,7 @@ fn checksum(place: u32, position: u32) -> u64 {
 
 /// The texts are enough to build all lists again, so a merge goes on, and repairs the index.
 pub(super) fn report(why: impl Display) {
-    eprintln!(
+    crate::log!(
         "talonsearch: merging from the texts of the documents, not from the word lists: {why}"
     );
 }

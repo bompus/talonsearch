@@ -516,7 +516,7 @@ fn fill(
     // An index that has held its whole table also follows it to empty.
     let r = sync_index(db, &l.source, &l.engine, has_copy(l))
         .map_err(|e| io::Error::new(e.kind(), format!("index `{}`: {e}", l.name)))?;
-    eprintln!(
+    talonsearch_core::log!(
         "talonsearch: `{}` filled from {}: {} written, {} unchanged, {} deleted",
         l.name,
         l.source.describe(),
@@ -573,7 +573,7 @@ pub(crate) fn keep_following(
         if followed {
             wait = 1;
         }
-        eprintln!(
+        talonsearch_core::log!(
             "talonsearch: lost the database ({e}); answering from the last copy and trying again in {wait}s"
         );
         thread::sleep(Duration::from_secs(wait));
@@ -690,7 +690,7 @@ fn follow(
             }
             let resume = saved.is_some() && lost.is_none();
             if let (Some(why), Some(_)) = (lost, saved) {
-                eprintln!("talonsearch: reading the tables again, because {why}");
+                talonsearch_core::log!("talonsearch: reading the tables again, because {why}");
             }
             // Taken before the rows are read, so changes made meanwhile are replayed.
             let start = if resume { None } else { pg::slot_position(cfg)? };
@@ -753,7 +753,7 @@ fn follow(
             cfg.expect_server = Some(server.clone());
             // Two servers' binlogs have unrelated positions, even when they hold the same rows.
             if ckpt.exists() && !fs::read_to_string(&server_file).is_ok_and(|s| s == server) {
-                eprintln!(
+                talonsearch_core::log!(
                     "talonsearch: reading the tables again, because another server took over"
                 );
                 fs::remove_file(&ckpt)?;
@@ -802,7 +802,7 @@ fn follow(
                     return e;
                 }
                 drift.set(drifted);
-                eprintln!("talonsearch: reading the tables again, because {why}");
+                talonsearch_core::log!("talonsearch: reading the tables again, because {why}");
                 io::Error::new(io::ErrorKind::ConnectionAborted, e.to_string())
             })
         }

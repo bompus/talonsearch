@@ -114,13 +114,13 @@ pub(crate) fn draft(db: Option<&Database>, only: &[String]) -> io::Result<Value>
             let implied = matches!(db, Database::Mysql(_)) || schema == "public";
             let shown = if implied { table.clone() } else { full };
             let Some((index, unused)) = suggest(&shown, &cols) else {
-                eprintln!(
+                talonsearch_core::log!(
                     "skipped {shown}: it needs a one-column primary key and a title or name column"
                 );
                 continue;
             };
             if !unused.is_empty() {
-                eprintln!("{shown}: not included: {}", unused.join(", "));
+                talonsearch_core::log!("{shown}: not included: {}", unused.join(", "));
             }
             let mut name = index_name(&table);
             if indexes.contains_key(&name) {

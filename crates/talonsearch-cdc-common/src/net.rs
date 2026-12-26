@@ -146,7 +146,9 @@ pub fn keep_connected(
             return Err(e);
         }
         tries = tries.saturating_add(1);
-        eprintln!("{program}: disconnected ({e}); reconnecting in {wait_ms} ms (attempt {tries})");
+        talonsearch_core::log!(
+            "{program}: disconnected ({e}); reconnecting in {wait_ms} ms (attempt {tries})"
+        );
         std::thread::sleep(Duration::from_millis(wait_ms));
         wait_ms = wait_ms.saturating_mul(2).min(max_wait_ms.max(FIRST_WAIT_MS));
     }
