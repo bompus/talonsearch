@@ -5,10 +5,10 @@ use super::cursor::InternalHit;
 use super::filter::{resolve_filter_cached, top_k_by_ext_id};
 use super::{documents, execute_search_multi_inner, rank, read_hits, SearchedWords};
 use crate::doc::{DocInput, FilterSpec, QueryKind, SearchHit, SearchRequest, SortBy};
-use crate::memtable::{L0Memtable, L0Part};
+use crate::memtable::{L0Memtable, L0Part, L0Parts};
 use crate::schema::IndexSchema;
 use crate::segment::{CachedFilter, MmapSegment, SegmentTombstones};
-use crate::EngineSnapshot;
+use crate::{EngineCore, EngineSnapshot};
 use std::cmp::Reverse;
 use std::fmt;
 use std::ops::Range;
@@ -58,21 +58,42 @@ impl fmt::Debug for HitPages {
 
 impl HitPages {
     pub(crate) fn first(
-        snap: Arc<EngineSnapshot>,
-        schema: &IndexSchema,
+        engine: &EngineCore,
         mut req: SearchRequest,
         limit: Option<usize>,
     ) -> (Vec<SearchHit>, Option<Self>) {
+        let schema = engine.schema();
         let largest = if req.include_docs && req.only_doc.is_none() { PAGE } else { LARGE_PAGE };
         req.limit = limit.map_or(FIRST_PAGE, |l| l.clamp(1, largest));
-        let (segments, dead) = (&snap.segments, &snap.tombstones);
-        let past_all = req.offset > 0 && req.offset >= documents(segments, &snap.l0);
-        if limit == Some(0) || past_all {
+        let one_page = limit.is_some_and(|l| l <= largest);
+        let search = |snap: &EngineSnapshot, l0: &L0Memtable| {
+            let (segments, dead) = (&snap.segments, &snap.tombstones);
+            if req.offset > 0 && req.offset >= documents(segments, l0) {
+                return Vec::new();
+            }
+            execute_search_multi_inner(segments, dead, l0, None, schema, &req, false, true).hits
+        };
+        if limit == Some(0) {
             return (Vec::new(), None);
         }
-        let mut hits =
-            execute_search_multi_inner(segments, dead, &snap.l0, None, schema, &req, false, true)
-                .hits;
+        // More pages need the documents in memory as they are for the first one. Which these are takes a
+        // while to note, so that waits until there are more, unless something is written meanwhile.
+        let (mut snap, before) = if one_page {
+            (engine.snap.load_full(), (0, 0))
+        } else {
+            engine.between_writes(|s| counts(&s.l0.read()))
+        };
+        let mut hits = search(&snap, &snap.l0);
+        let mut memory = None;
+        let is_there = |hits: &[SearchHit]| hits.iter().any(|h| req.only_doc == Some(h.id));
+        if !one_page && hits.len() == req.limit && !is_there(&hits) {
+            let mut noted = Memory::of(&snap.l0);
+            if noted.counts != before {
+                (snap, noted) = engine.between_writes(|s| Memory::of(&s.l0));
+                hits = noted.search(schema, |l0| search(&snap, l0));
+            }
+            memory = Some(noted);
+        }
         let read = hits.len();
         let left = limit.map(|l| l.saturating_sub(read));
         let after = hits.last().map(|h| h.id);
@@ -82,7 +103,7 @@ impl HitPages {
                 return (hits, None);
             }
         }
-        let Some(after) = after.filter(|_| read == req.limit && left != Some(0)) else {
+        let (Some(after), Some(memory)) = (after.filter(|_| read == req.limit), memory) else {
             return (hits, None);
         };
         let by_id = matches!(req.query, QueryKind::MatchAll)
@@ -93,7 +114,6 @@ impl HitPages {
         } else {
             Rest::Ranked { hits: Vec::new().into_iter(), words: SearchedWords::none(), last: false }
         };
-        let memory = Memory::of(&snap.l0);
         let passed = req.offset.saturating_add(read);
         let size = (read * 2).min(PAGE);
         let pages = Self { snap, memory, req, passed, left, size, rest };
@@ -143,9 +163,10 @@ impl HitPages {
             // and one that stops soon ranks few hits for nothing.
             let more = self.left.unwrap_or(self.passed.saturating_mul(2)).min(MOST_KEPT);
             let (segments, dead) = (&self.snap.segments, &self.snap.tombstones);
-            let l0 = self.memory.as_it_was(schema);
-            let mut ranked =
-                rank(segments, dead, l0, None, schema, &self.req, self.passed, more, None);
+            let (req, passed) = (&self.req, self.passed);
+            let mut ranked = self.memory.search(schema, |l0| {
+                rank(segments, dead, l0, None, schema, req, passed, more, None)
+            });
             ranked.hits.shrink_to_fit();
             *last = ranked.hits.len() < more;
             *hits = ranked.hits.into_iter();
@@ -155,64 +176,83 @@ impl HitPages {
     }
 }
 
+/// How many slots and documents there are. Every write changes one of them: a new document takes a slot,
+/// and a deletion without one leaves fewer documents.
+fn counts(parts: &L0Parts<'_>) -> (usize, usize) {
+    parts.iter().fold((0, 0), |(slots, docs), p| (slots + p.docs.len(), docs + p.len()))
+}
+
 /// The documents in memory when the first page was read. Later writes go to the same table.
 struct Memory {
     l0: Arc<L0Memtable>,
-    /// How many slots and documents `l0` had, and which slots had a document that can be found.
-    /// `None` when nothing writes to `l0`.
-    then: Option<(usize, usize, Vec<bool>)>,
+    counts: (usize, usize),
+    /// Which slots had a document that can be found. `None` for a table of our own, where all have.
+    found: Option<Vec<bool>>,
 }
 
 impl Memory {
     fn of(l0: &Arc<L0Memtable>) -> Self {
-        if l0.is_empty() {
-            return Self { l0: Arc::new(L0Memtable::empty([1.0; 3])), then: None };
+        let parts = l0.read();
+        let counts = counts(&parts);
+        let (slots, documents) = counts;
+        if documents == 0 {
+            return Self { l0: Arc::new(L0Memtable::empty([1.0; 3])), counts, found: None };
         }
-        let (slots, documents) = (l0.total_slots(), l0.len());
         let mut found = vec![true; slots];
         if documents != slots {
             let any = FilterSpec::default();
-            for part in l0.read().iter() {
+            for part in parts.iter() {
                 let of_part = found.iter_mut().skip(part.base as usize);
                 of_part.zip(0..part.docs.len() as u32).for_each(|(f, p)| *f = part.allows(p, &any));
             }
         }
-        Self { l0: Arc::clone(l0), then: Some((slots, documents, found)) }
+        Self { l0: Arc::clone(l0), counts, found: Some(found) }
     }
 
     /// Calls `each` with every document of that time and its slot, one list for each table.
     fn tables<T>(&self, each: impl Fn(u32, &DocInput) -> Option<T>) -> Vec<Vec<T>> {
-        let Some((.., found)) = &self.then else {
-            return Vec::new();
-        };
+        let was_found =
+            |slot| self.found.as_ref().is_none_or(|found| found.get(slot) == Some(&true));
         let of_table = |part: &L0Part<'_>| {
             let slots = (part.base..).zip(&part.docs);
-            let then = slots.filter(|&(slot, _)| found.get(slot as usize) == Some(&true));
+            let then = slots.filter(|&(slot, _)| was_found(slot as usize));
             then.filter_map(|(slot, d)| each(slot, &d.doc)).collect()
         };
         self.l0.read().iter().map(of_table).collect()
     }
 
-    /// For another ranking, which counts words. After a write, that needs the table without it.
-    fn as_it_was(&mut self, schema: &IndexSchema) -> &L0Memtable {
-        let l0 = &self.l0;
-        let written = |t: &(usize, usize, Vec<bool>)| (l0.total_slots(), l0.len()) != (t.0, t.1);
-        if self.then.as_ref().is_some_and(written) {
-            let mut tables = self.tables(|_, doc| Some(doc.clone())).into_iter();
-            // Each table weighs its words by averages of its own.
-            let mut copy = L0Memtable::empty(l0.wal_avgdl());
-            let first = tables.next().unwrap_or_default();
-            let mut done = copy.insert_batch(first, schema);
-            if let Some(second) = tables.next() {
-                copy = copy.split(0, l0.avgdl());
-                done = done.and_then(|_| copy.insert_batch(second, schema));
+    fn is_written(&self) -> bool {
+        self.found.is_some() && counts(&self.l0.read()) != self.counts
+    }
+
+    /// Runs a search, which counts words, on the documents of that time. After a write, also one that
+    /// came during the search, that needs a table without it.
+    fn search<T>(&mut self, schema: &IndexSchema, search: impl Fn(&L0Memtable) -> T) -> T {
+        if !self.is_written() {
+            let found = search(&self.l0);
+            if !self.is_written() {
+                return found;
             }
-            // It fails only when a log does, and the copy has none.
-            debug_assert!(done.is_ok());
-            self.l0 = Arc::new(copy);
-            self.then = None;
         }
-        &self.l0
+        self.copy(schema);
+        search(&self.l0)
+    }
+
+    fn copy(&mut self, schema: &IndexSchema) {
+        let l0 = &self.l0;
+        let mut tables = self.tables(|_, doc| Some(doc.clone())).into_iter();
+        // Each table weighs its words by averages of its own.
+        let mut copy = L0Memtable::empty(l0.wal_avgdl());
+        let first = tables.next().unwrap_or_default();
+        let mut done = copy.insert_batch(first, schema);
+        if let Some(second) = tables.next() {
+            copy = copy.split(0, l0.avgdl());
+            done = done.and_then(|_| copy.insert_batch(second, schema));
+        }
+        // It fails only when a log does, and the copy has none.
+        debug_assert!(done.is_ok());
+        self.l0 = Arc::new(copy);
+        self.found = None;
     }
 }
 
@@ -571,7 +611,7 @@ mod tests {
 
     /// While a flush is under way there are two tables, each with averages of its own.
     #[test]
-    fn memory_as_it_was_has_both_tables() {
+    fn a_copy_of_memory_has_both_tables() {
         let schema = IndexSchema::default();
         let docs = |ids: Range<u64>, version| ids.map(|i| doc(i, version)).collect::<Vec<_>>();
         let first = L0Memtable::empty([3.0, 1.0, 20.0]);
@@ -602,12 +642,70 @@ mod tests {
         let before = seen(&l0);
         assert!(before.2 > 20 && before.3 == 88);
         let mut memory = Memory::of(&l0);
-        assert!(std::ptr::eq(memory.as_it_was(&schema), Arc::as_ptr(&l0)), "nothing was written");
+        assert_eq!(memory.search(&schema, seen), before);
+        assert!(Arc::ptr_eq(&memory.l0, &l0), "nothing was written");
         l0.insert_batch(docs(10..20, 2), &schema).unwrap();
         l0.insert_batch(docs(200..230, 2), &schema).unwrap();
         l0.delete_batch(&[30, 70]).unwrap();
         assert_ne!(seen(&l0), before);
-        assert_eq!(seen(memory.as_it_was(&schema)), before);
+        assert_eq!(memory.search(&schema, seen), before);
+    }
+
+    /// Another thread replaces all documents of a customer, or deletes some of them, over and over.
+    #[test]
+    fn all_pages_are_of_one_state_while_another_thread_writes() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let (dir, eng) = engine("thread");
+        let all = |version| -> Vec<DocInput> {
+            (0..900).map(|i| DocInput { tenant_id: 50, ..doc(i * 7, version) }).collect()
+        };
+        let policies = |version: u64| {
+            let has = |d: &DocInput| d.title.contains("policy") || d.body.contains("policy");
+            all(version).iter().filter(|d| has(d)).map(|d| d.id).collect::<Vec<_>>()
+        };
+        let gone: Vec<u64> = (0..900).step_by(9).map(|i| i * 7).collect();
+        eng.upsert_batch_live(all(100)).unwrap();
+        let filter = FilterSpec { tenant_id: Some(50), ..FilterSpec::default() };
+        let done = AtomicBool::new(false);
+        std::thread::scope(|threads| {
+            threads.spawn(|| {
+                for version in (101..).take_while(|_| !done.load(Ordering::Relaxed)) {
+                    eng.upsert_batch_live(all(version)).unwrap();
+                    eng.delete_batch_live(&gone).unwrap();
+                }
+            });
+            let check = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                for n in 0..240 {
+                    let (q, sort_by) = [
+                        ("*", SortBy::IdAsc),
+                        ("policy", SortBy::Relevance),
+                        ("*", SortBy::IdDesc),
+                        ("policy", SortBy::YearDesc),
+                    ][n % 4];
+                    let mut req = parse_query(q, 20);
+                    (req.filter, req.sort_by, req.include_docs) = (filter.clone(), sort_by, true);
+                    let found = all_pages(&eng, &req, None, std::thread::yield_now);
+                    let version =
+                        |r: &Row| r.2.as_ref().unwrap().rsplit(' ').next().unwrap().to_owned();
+                    let first = version(&found[0]);
+                    assert!(found.iter().all(|r| version(r) == first), "{n}: two versions");
+                    let mut ids: Vec<u64> = found.iter().map(|r| r.0).collect();
+                    ids.sort_unstable();
+                    let every = if q == "*" {
+                        (0..900).map(|i| i * 7).collect()
+                    } else {
+                        policies(first.parse().unwrap())
+                    };
+                    let left: Vec<u64> =
+                        every.iter().copied().filter(|i| !gone.contains(i)).collect();
+                    assert!(ids == every || ids == left, "{n}: {} of {}", ids.len(), every.len());
+                }
+            }));
+            done.store(true, Ordering::Relaxed);
+            check.unwrap();
+        });
+        drop(eng);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

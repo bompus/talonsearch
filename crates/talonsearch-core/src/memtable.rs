@@ -166,7 +166,7 @@ impl L0Part<'_> {
         self.is_live(place) && filter.matches_doc(&self.docs[place as usize].doc)
     }
 
-    fn len(&self) -> usize {
+    pub(crate) fn len(&self) -> usize {
         self.id_to_local.len() - self.left.as_ref().map_or(0, |left| left.count)
     }
 
