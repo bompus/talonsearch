@@ -35,6 +35,7 @@ pub mod schema;
 pub mod segment;
 mod several;
 pub mod shm;
+mod snippet;
 mod source;
 mod syntax;
 #[cfg(test)]
@@ -2244,7 +2245,7 @@ mod tests {
         assert_eq!(inf_res.total_hits, 17, "16 ASCII fastmmap + 1 UTF-8 café_mmap_utf8");
         assert!(inf_res.hits.iter().any(|h| h.id == 21), "UTF-8 token containing ASCII infix");
 
-        // 2. Title-only phrase hit must still produce a highlighted <mark> snippet
+        // 2. A phrase only in the title is marked there, and the snippet is the start of the body
         let pr_res = eng.search(&SearchRequest {
             query: QueryKind::Phrase {
                 terms: vec!["pull".into(), "request".into()],
@@ -2258,8 +2259,10 @@ mod tests {
         });
         assert_eq!(pr_res.total_hits, 1);
         assert_eq!(pr_res.hits[0].id, 9001);
-        let sn = pr_res.hits[0].snippet.as_deref().unwrap_or("");
-        assert!(sn.contains("<mark>pull request</mark>"), "got snippet: {sn:?}");
+        let marked = |hit: &SearchHit| (hit.highlighted_title.clone(), hit.snippet.clone());
+        let (title, snippet) = marked(&pr_res.hits[0]);
+        assert_eq!(title.as_deref(), Some("Review <mark>pull request</mark> workflow"));
+        assert_eq!(snippet.as_deref(), Some("Merged cleanly with all checks passing."));
 
         // 3. Code-only term hit must also fall back to highlighted `code` snippet
         let code_res = eng.search(&SearchRequest {
@@ -2276,8 +2279,9 @@ mod tests {
         });
         assert_eq!(code_res.total_hits, 1);
         assert_eq!(code_res.hits[0].id, 9002);
-        let csn = code_res.hits[0].snippet.as_deref().unwrap_or("");
-        assert!(csn.contains("<mark>zephyr</mark>"), "got snippet: {csn:?}");
+        let (title, snippet) = marked(&code_res.hits[0]);
+        assert_eq!(title.as_deref(), Some("Module index"));
+        assert_eq!(snippet.as_deref(), Some("src/<mark>zephyr</mark>_bridge.rs"));
 
         drop(eng);
         let _ = fs::remove_dir_all(&dir);

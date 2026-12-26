@@ -402,6 +402,7 @@ pub struct SearchRequest {
     pub highlight_pre: Option<String>,
     #[serde(default)]
     pub highlight_post: Option<String>,
+    /// The most characters of text in a snippet, from 24 to 4,096: 180 when left out.
     #[serde(default)]
     pub snippet_chars: Option<usize>,
     #[serde(default)]
@@ -574,6 +575,7 @@ pub struct ParsedSearchRequest {
     pub highlight_pre: Option<String>,
     #[serde(default)]
     pub highlight_post: Option<String>,
+    /// The most characters of text in a snippet, from 24 to 4,096: 180 when left out.
     #[serde(default)]
     pub snippet_chars: Option<usize>,
     #[serde(default)]
@@ -708,8 +710,12 @@ pub struct SearchHit {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key: Option<String>,
     pub score: f32,
+    /// The part of the body with the best matches, marked. See [`ParsedSearchRequest::highlight`].
     #[serde(skip_serializing_if = "Option::is_none")]
     pub snippet: Option<String>,
+    /// The whole title, with its matches marked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub highlighted_title: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub doc: Option<DocInput>,
     #[serde(skip_serializing_if = "Option::is_none")]

@@ -1080,6 +1080,9 @@ impl Serialize for MappedHits<'_> {
                 if let Some(snippet) = &h.snippet {
                     m.serialize_entry("snippet", snippet)?;
                 }
+                if let Some(title) = &h.highlighted_title {
+                    m.serialize_entry("highlighted_title", title)?;
+                }
                 if let Some(doc) = &h.doc {
                     m.serialize_entry("doc", &mapper.write_doc(doc))?;
                 }

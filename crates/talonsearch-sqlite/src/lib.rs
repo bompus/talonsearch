@@ -925,6 +925,7 @@ unsafe extern "C" fn x_filter(
                             key: None,
                             score: 1.0,
                             snippet: None,
+                            highlighted_title: None,
                             doc: Some(doc),
                             explanation: None,
                         });

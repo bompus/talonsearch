@@ -569,7 +569,10 @@ fn the_other_words_choose_among_the_words_near_a_misspelled_one() {
         req.field_weights = Some(FieldWeights::default());
         let hits = engine.search(&req).hits;
         assert_eq!(hits.iter().map(|h| h.id).collect::<Vec<_>>(), [2]);
-        assert!(hits[0].snippet.as_ref().unwrap().contains("<mark>castle</mark>"), "{hits:?}");
+        assert!(
+            hits[0].highlighted_title.as_ref().unwrap().contains("<mark>castle</mark>"),
+            "{hits:?}"
+        );
         // No match in a field of weight 0 counts.
         req.field_weights = Some(FieldWeights { title: 0.0, ..FieldWeights::default() });
         assert_eq!(engine.search(&req).corrected, []);
@@ -1200,7 +1203,13 @@ fn a_pattern_marks_and_explains_the_words_it_stands_for() {
                 let marked =
                     "Two <mark>Backpacks</mark>, one <mark>BACKPACK</mark> and a rucksack.";
                 assert_eq!(first, marked, "{q}, {flush}");
-                assert_eq!(snippet(2).0, "Blue <mark>backpack</mark>", "{q}, {flush}");
+                assert_eq!(snippet(2).0, "For hiking.", "{q}, {flush}");
+                let titles = [1, 2].map(|id| {
+                    let hit = found.hits.iter().find(|h| h.id == id).unwrap();
+                    hit.highlighted_title.clone().unwrap()
+                });
+                let marked = ["Red <mark>backpack</mark>", "Blue <mark>backpack</mark>"];
+                assert_eq!(titles, marked, "{q}, {flush}");
                 assert_eq!(found.hits.len(), 2);
                 assert_eq!(explained.is_some(), include_docs);
                 if let Some(why) = explained {
@@ -1269,7 +1278,7 @@ fn an_explanation_counts_what_the_search_counts() {
                 assert!(off < 0.02, "{q}, document {}, {flush}: {why:?}", hit.id);
                 assert_eq!(why.matched_fields, fields, "{q}");
                 if q == "@title cat~1" && hit.id == 2 {
-                    assert_eq!(hit.snippet.unwrap(), "<mark>bat</mark>");
+                    assert_eq!(hit.highlighted_title.unwrap(), "<mark>bat</mark>");
                 }
             }
         }
@@ -1303,7 +1312,7 @@ fn an_irregular_plural_finds_its_singular_and_the_other_way() {
             let ids: Vec<u64> = found.hits.iter().map(|h| h.id).collect();
             assert_eq!(ids, [1, 2], "{q}, {flush}");
             assert!(
-                found.hits.iter().all(|h| h.snippet.as_ref().unwrap().contains("<mark>")),
+                found.hits.iter().all(|h| h.highlighted_title.as_ref().unwrap().contains("<mark>")),
                 "{q}"
             );
         }

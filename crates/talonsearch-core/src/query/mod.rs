@@ -4,6 +4,7 @@ mod cursor;
 mod expand;
 mod filter;
 mod many;
+mod marks;
 mod no_hits;
 mod pages;
 mod phrase;
@@ -25,17 +26,14 @@ use self::filter::{
     build_excluded_bitmap, compute_facets, merge_into_opt_facets, resolve_filter_cached,
 };
 use self::many::Weights;
+use self::marks::Marks;
 use self::phrase::search_l1_phrase_scored;
 use self::profile::Recorder;
 use self::scorers::{
     search_l1_groups_and, search_l1_match_all, search_l1_metas_scored, search_l1_synonym_and,
     search_l1_terms_general,
 };
-use crate::analyzer::{
-    highlight_any_stem_opts, highlight_infix_snippet_opts, highlight_phrase_exact_opts,
-    highlight_prefix_snippet_opts, highlight_snippet_at_pos_opts, highlight_snippet_opts,
-    lowercase, Analyzer, SnippetOpts,
-};
+use crate::analyzer::{lowercase, Analyzer};
 use crate::codec::{bm25f_score_from_qtf, idf, pack_bm25f_tf};
 use crate::dict::TermMeta;
 use crate::doc::{
@@ -45,6 +43,7 @@ use crate::doc::{
 use crate::memtable::{bm25f_weighted_score, CanonicalKey, L0Exclude, L0Hit, L0Memtable};
 use crate::schema::IndexSchema;
 use crate::segment::{CachedFilter, MmapSegment, SegmentTombstones};
+use crate::snippet::SnippetOpts;
 use crate::HUGE_BATCH_DOCS;
 use bitpacking::{BitPacker, BitPacker4x};
 use rayon::prelude::*;
@@ -855,13 +854,10 @@ fn rank(
             };
 
             if !stems.is_empty() {
-                // A high cutoff can end the search after the titles, without a place in the body for
-                // the snippet. Only an exact phrase can be found again there.
                 let can_share_thr = !req.need_exact_total
                     && !req.need_facets
                     && !custom_sort
-                    && req.field_weights.is_none()
-                    && (*slop == 0 || !*highlight_body);
+                    && req.field_weights.is_none();
                 run_segments_scored(
                     segments,
                     tombstones,
@@ -1279,16 +1275,20 @@ fn read_hits(
             key: None,
             score: h.score,
             snippet: None,
+            highlighted_title: None,
             doc: None,
             explanation: None,
         })
         .collect();
 
-    let snip_opts = SnippetOpts {
-        pre: req.highlight_pre.as_deref().unwrap_or("<mark>"),
-        post: req.highlight_post.as_deref().unwrap_or("</mark>"),
-        max_chars: req.snippet_chars.unwrap_or(180),
-    };
+    let (pre, post) = (req.highlight_pre.as_deref(), req.highlight_post.as_deref());
+    let marks = Marks::new(
+        highlight_stems,
+        highlight_mode,
+        &req.query,
+        schema.stemmer,
+        SnippetOpts::new(pre, post, req.snippet_chars),
+    );
 
     // Deferred post-merge highlighting, doc hydration & explanation: touches ONLY the final
     // `<= limit` hits using cache-sorted serial decode to maximize per-thread Zstd block reuse.
@@ -1313,80 +1313,51 @@ fn read_hits(
         };
         let explained_at: FxHashMap<&str, usize> =
             explained.iter().enumerate().map(|(i, s)| (s.stem.as_str(), i)).collect();
-        let want_snippet = want_highlight && !highlight_stems.is_empty();
-        let hydrate_one =
-            |h: &InternalHit| -> (Option<String>, Option<DocInput>, Option<ScoreExplain>) {
-                let include_doc = req.include_docs && req.only_doc.is_none_or(|id| id == h.ext_id);
-                let seg = segments.get(h.seg_idx);
-                // A snippet alone needs only part of a document on disk.
-                if let (Some(seg), true, false) = (seg, want_snippet, include_doc || req.explain) {
-                    let snippet = seg.fetch_stored_snippet_with(
-                        h.internal_doc,
-                        |body| {
-                            render_snippet_body_opt(
-                                body,
-                                h.body_pos,
-                                highlight_stems,
-                                highlight_mode,
-                                schema.stemmer,
-                                snip_opts,
-                            )
-                        },
-                        |title, code, body| {
-                            render_snippet_fallback(
-                                title,
-                                code,
-                                body,
-                                highlight_stems,
-                                highlight_mode,
-                                schema.stemmer,
-                                snip_opts,
-                            )
-                        },
-                    );
-                    return (snippet, None, None);
-                }
-                if !(want_snippet || include_doc || req.explain) {
-                    return (None, None, None);
-                }
-                let (doc, averages) = match seg {
-                    Some(seg) => {
-                        let m = &seg.meta;
-                        let averages = [m.avgdl_title, m.avgdl_code, m.avgdl_body];
-                        (seg.get_doc_by_internal_id(h.internal_doc), averages)
-                    }
-                    None => (l0.doc_at(h.internal_doc), l0.avgdl_at(h.internal_doc)),
-                };
-                let Some(doc) = doc else {
-                    return (None, None, None);
-                };
-                let snippet = want_snippet.then(|| {
-                    render_snippet_fields(
-                        &doc.title,
-                        &doc.code,
-                        &doc.body,
-                        h.body_pos,
-                        highlight_stems,
-                        highlight_mode,
-                        schema.stemmer,
-                        snip_opts,
-                    )
+        let want_marks = want_highlight && !highlight_stems.is_empty();
+        let hydrate_one = |h: &InternalHit| -> (Marked, Option<DocInput>, Option<ScoreExplain>) {
+            let include_doc = req.include_docs && req.only_doc.is_none_or(|id| id == h.ext_id);
+            let seg = segments.get(h.seg_idx);
+            // The marks alone need only part of a document on disk.
+            if let (Some(seg), true, false) = (seg, want_marks, include_doc || req.explain) {
+                let marked = seg.with_stored_texts(h.internal_doc, |title, code, body| {
+                    marks.of(title, code, body, h.body_pos)
                 });
-                let explanation = req.explain.then(|| {
-                    build_hit_explanation(
-                        &doc,
-                        h.score,
-                        explained,
-                        &explained_at,
-                        req.query.field_mask(),
-                        schema,
-                        req.field_weights,
-                        averages,
-                        Analyzer::new(schema.stemmer),
-                    )
-                });
-                (snippet, include_doc.then_some(doc), explanation)
+                return (marked.unwrap_or_default(), None, None);
+            }
+            if !(want_marks || include_doc || req.explain) {
+                return (Marked::default(), None, None);
+            }
+            let (doc, averages) = match seg {
+                Some(seg) => {
+                    let m = &seg.meta;
+                    let averages = [m.avgdl_title, m.avgdl_code, m.avgdl_body];
+                    (seg.get_doc_by_internal_id(h.internal_doc), averages)
+                }
+                None => (l0.doc_at(h.internal_doc), l0.avgdl_at(h.internal_doc)),
             };
+            let Some(doc) = doc else {
+                return (Marked::default(), None, None);
+            };
+            let marked = if want_marks {
+                marks.of(&doc.title, &doc.code, &doc.body, h.body_pos)
+            } else {
+                Marked::default()
+            };
+            let explanation = req.explain.then(|| {
+                build_hit_explanation(
+                    &doc,
+                    h.score,
+                    explained,
+                    &explained_at,
+                    req.query.field_mask(),
+                    schema,
+                    req.field_weights,
+                    averages,
+                    Analyzer::new(schema.stemmer),
+                )
+            });
+            (marked, include_doc.then_some(doc), explanation)
+        };
 
         let mut order: Vec<usize> = match req.only_doc {
             Some(id) if !want_highlight && !req.explain && !keys => {
@@ -1396,7 +1367,7 @@ fn read_hits(
         };
         order.sort_unstable_by_key(|&i| (page[i].seg_idx, page[i].internal_doc));
         for i in order {
-            let (sn, doc_out, exp) = hydrate_one(&page[i]);
+            let (marked, doc_out, exp) = hydrate_one(&page[i]);
             if keys {
                 let InternalHit { seg_idx, internal_doc, .. } = page[i];
                 hits[i].key = match &doc_out {
@@ -1405,7 +1376,7 @@ fn read_hits(
                     None => segments[seg_idx].key_by_internal_id(internal_doc),
                 };
             }
-            hits[i].snippet = sn;
+            (hits[i].snippet, hits[i].highlighted_title) = marked;
             hits[i].doc = doc_out;
             hits[i].explanation = exp;
         }
@@ -1499,6 +1470,9 @@ fn build_hit_explanation(
     }
 }
 
+/// The snippet and the title with marks.
+type Marked = (Option<String>, Option<String>);
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum HighlightMode {
     Terms,
@@ -1507,108 +1481,6 @@ enum HighlightMode {
     Infix,
     /// The stems of all words within the typo, in the order of a dictionary, and where to look.
     Typo(FieldMask),
-}
-
-#[inline]
-fn render_snippet_body_opt(
-    body: &str,
-    body_pos: Option<u32>,
-    stems: &[String],
-    mode: HighlightMode,
-    stemmer: crate::schema::StemmerMode,
-    opts: SnippetOpts<'_>,
-) -> Option<String> {
-    match mode {
-        HighlightMode::Phrase => {
-            // Phrase queries carry exact `body_pos` whenever decoded from full positions. When `None`
-            // (e.g. Pass-1 title-only index hit or title/code-only match), verify exact phrase in
-            // `body` via first-byte-filtered scan before falling back to `title`/`code`.
-            body_pos
-                .and_then(|pos| highlight_snippet_at_pos_opts(body, pos, stems.len(), opts))
-                .or_else(|| highlight_phrase_exact_opts(body, stems, stemmer, opts))
-        }
-        HighlightMode::Prefix => {
-            stems.first().and_then(|pfx| highlight_prefix_snippet_opts(body, pfx, opts))
-        }
-        HighlightMode::Infix => highlight_infix_snippet_opts(body, stems, opts),
-        HighlightMode::Typo(fields) if fields.has(2) => {
-            highlight_any_stem_opts(body, stems, stemmer, opts)
-        }
-        HighlightMode::Typo(_) => None,
-        HighlightMode::Terms => highlight_snippet_opts(body, stems, false, stemmer, opts),
-    }
-}
-
-#[inline]
-fn render_snippet_fallback(
-    title: &str,
-    code: &str,
-    body: &str,
-    stems: &[String],
-    mode: HighlightMode,
-    stemmer: crate::schema::StemmerMode,
-    opts: SnippetOpts<'_>,
-) -> String {
-    match mode {
-        HighlightMode::Prefix => {
-            if let Some(pfx) = stems.first() {
-                if let Some(s) = highlight_prefix_snippet_opts(title, pfx, opts) {
-                    return s;
-                }
-                if let Some(s) = highlight_prefix_snippet_opts(code, pfx, opts) {
-                    return s;
-                }
-            }
-        }
-        HighlightMode::Infix => {
-            if let Some(s) = highlight_infix_snippet_opts(title, stems, opts) {
-                return s;
-            }
-            if let Some(s) = highlight_infix_snippet_opts(code, stems, opts) {
-                return s;
-            }
-        }
-        HighlightMode::Typo(fields) => {
-            for (text, field) in [(title, 0), (code, 1)] {
-                let marked = highlight_any_stem_opts(text, stems, stemmer, opts);
-                if let Some(s) = marked.filter(|_| fields.has(field)) {
-                    return s;
-                }
-            }
-        }
-        HighlightMode::Phrase | HighlightMode::Terms => {
-            let is_phrase = mode == HighlightMode::Phrase;
-            if let Some(s) = highlight_snippet_opts(title, stems, is_phrase, stemmer, opts) {
-                return s;
-            }
-            if let Some(s) = highlight_snippet_opts(code, stems, is_phrase, stemmer, opts) {
-                return s;
-            }
-            if is_phrase {
-                if let Some(s) = highlight_snippet_opts(body, stems, true, stemmer, opts) {
-                    return s;
-                }
-            }
-        }
-    }
-    let src = if body.is_empty() { title } else { body };
-    src.chars().take(opts.max_chars.clamp(24, 4096)).collect()
-}
-
-#[inline]
-#[expect(clippy::too_many_arguments, reason = "snippet helper takes doc fields and options")]
-fn render_snippet_fields(
-    title: &str,
-    code: &str,
-    body: &str,
-    body_pos: Option<u32>,
-    stems: &[String],
-    mode: HighlightMode,
-    stemmer: crate::schema::StemmerMode,
-    opts: SnippetOpts<'_>,
-) -> String {
-    render_snippet_body_opt(body, body_pos, stems, mode, stemmer, opts)
-        .unwrap_or_else(|| render_snippet_fallback(title, code, body, stems, mode, stemmer, opts))
 }
 
 /// Zero-allocation fast path for single-term queries on a clean single segment (Q1/Q2/Q6/Q7).
@@ -1689,6 +1561,7 @@ fn execute_single_term_fast(
                 key: None,
                 score: sd.score,
                 snippet: None,
+                highlighted_title: None,
                 doc: None,
                 explanation: None,
             })

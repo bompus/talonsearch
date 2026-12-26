@@ -2507,8 +2507,7 @@ fn read_str_col_bytes_at<'a>(
     chosen
 }
 
-/// Zero-allocation lookup for `(title, code)` inside an already-decompressed columnar block, used
-/// only when a query hit had no match in `body` so snippet highlighting falls back to title/code.
+/// Zero-allocation lookup for `(title, code)` inside an already-decompressed columnar block.
 fn borrow_title_and_code_from_raw(raw: &[u8], target_idx: usize) -> Option<(&str, &str)> {
     if raw.len() < 5 || (raw[0] & 0x80) == 0 {
         return None;
@@ -3295,26 +3294,17 @@ impl MmapSegment {
         })
     }
 
-    /// Zero-allocation snippet helper: tries `try_body(body)` in O(1) first; only when `body`
-    /// contains no match (a title/code-only hit) does it borrow `(title, code)` from the same
-    /// cached decompressed block without re-decompressing.
-    pub fn fetch_stored_snippet_with<R>(
+    /// Calls `f` with the title, code and body of a document, without a copy of them.
+    pub(crate) fn with_stored_texts<R>(
         &self,
         internal_doc: u32,
-        try_body: impl FnOnce(&str) -> Option<R>,
-        fallback_tc: impl FnOnce(&str, &str, &str) -> R,
+        f: impl FnOnce(&str, &str, &str) -> R,
     ) -> Option<R> {
-        let bs = self.docstore_block_size();
-        let block_idx = (internal_doc as usize) / bs;
-        let offset_in_block = (internal_doc as usize) % bs;
-        self.with_docstore_block_raw(block_idx, |raw| {
-            let body = borrow_body_from_raw(raw, offset_in_block)?;
-            if let Some(res) = try_body(body) {
-                return Some(res);
-            }
-            let (title, code) =
-                borrow_title_and_code_from_raw(raw, offset_in_block).unwrap_or(("", ""));
-            Some(fallback_tc(title, code, body))
+        let block_size = self.docstore_block_size();
+        let at = internal_doc as usize % block_size;
+        self.with_docstore_block_raw(internal_doc as usize / block_size, |raw| {
+            let (title, code) = borrow_title_and_code_from_raw(raw, at)?;
+            Some(f(title, code, borrow_body_from_raw(raw, at)?))
         })
     }
 }

@@ -1,0 +1,549 @@
+//! Cuts the best piece out of a text, at whole words, and marks what was found in it.
+
+/// The longest and shortest snippet that can be asked for, in characters.
+const MAX_CHARS: usize = 4096;
+const MIN_CHARS: usize = 24;
+
+/// What is written around a match, and how long a snippet can be.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct SnippetOpts<'a> {
+    pre: &'a str,
+    post: &'a str,
+    /// Characters of the text. The marks and the dots come on top.
+    pub(crate) max_chars: usize,
+}
+
+impl<'a> SnippetOpts<'a> {
+    /// `<mark>` and 180 characters, where nothing else is asked for.
+    pub(crate) fn new(
+        pre: Option<&'a str>,
+        post: Option<&'a str>,
+        max_chars: Option<usize>,
+    ) -> Self {
+        Self {
+            pre: pre.unwrap_or("<mark>"),
+            post: post.unwrap_or("</mark>"),
+            max_chars: max_chars.unwrap_or(180).clamp(MIN_CHARS, MAX_CHARS),
+        }
+    }
+}
+
+/// Where something to mark starts and ends in a text, and which of the things searched for it is.
+/// Lists of them are in the order of the text. Where two overlap, the first one is marked.
+pub(crate) type Found = (usize, usize, usize);
+
+/// All of `text` with its marks.
+pub(crate) fn mark_all(text: &str, found: &[Found], opts: SnippetOpts<'_>) -> String {
+    render(text, 0, text.len(), found, opts)
+}
+
+/// The piece of `text` with the most different things of `found`, which are numbered below `kinds`,
+/// and among those with the most matches.
+pub(crate) fn best_piece(
+    text: &str,
+    found: &[Found],
+    kinds: usize,
+    opts: SnippetOpts<'_>,
+) -> String {
+    let (first, last) = best_cluster(text, found, kinds, opts.max_chars);
+    let (start, least, end) = (found[first].0, found[first].1, found[last].1);
+    let least = past_marks(text, least);
+    let (from, to) = around(text, start, least, past_marks(text, end).max(least), opts.max_chars);
+    render(text, from, to, found, opts)
+}
+
+/// How `text` begins, or `None` when it is blank.
+pub(crate) fn opening(text: &str, opts: SnippetOpts<'_>) -> Option<String> {
+    let from = text.len() - text.trim_start().len();
+    let first = text[from..].chars().next()?;
+    let to = last_cut(text, from + first.len_utf8(), forward(text, from, opts.max_chars));
+    Some(render(text, from, to, &[], opts))
+}
+
+fn render(text: &str, from: usize, to: usize, found: &[Found], opts: SnippetOpts<'_>) -> String {
+    let first = found.partition_point(|&(start, ..)| start < from);
+    // A match that starts before the piece can end in it.
+    let first = first.saturating_sub(1);
+    let last = found.partition_point(|&(start, ..)| start < to).max(first);
+    let found = &found[first..last];
+    let marks = found.len() * (opts.pre.len() + opts.post.len());
+    let mut out = String::with_capacity(to - from + marks + 6);
+    if !text[..from].trim_start().is_empty() {
+        out.push_str("...");
+    }
+    let mut at = from;
+    for &(start, end, _) in found {
+        let (start, end) = (start.max(from), past_marks(text, end).min(to));
+        if start < at || start >= end {
+            continue;
+        }
+        out.push_str(&text[at..start]);
+        out.push_str(opts.pre);
+        out.push_str(&text[start..end]);
+        out.push_str(opts.post);
+        at = end;
+    }
+    out.push_str(&text[at..to]);
+    if !text[to..].trim_end().is_empty() {
+        out.push_str("...");
+    }
+    out
+}
+
+/// The first and the last match of the best run that fits into `max` characters.
+fn best_cluster(text: &str, found: &[Found], kinds: usize, max: usize) -> (usize, usize) {
+    if found.len() < 2 {
+        return (0, 0);
+    }
+    // How many characters stand before each match, and how many it has itself.
+    let ascii = text.is_ascii();
+    let mut read = (0, 0);
+    let chars: Vec<(usize, usize)> = found
+        .iter()
+        .map(|&(start, end, _)| {
+            if ascii {
+                return (start, end - start);
+            }
+            read = (start, read.1 + text[read.0..start].chars().count());
+            (read.1, text[start..past_marks(text, end)].chars().count())
+        })
+        .collect();
+    let mut counts = vec![0u32; kinds.max(1)];
+    let mut different = 0;
+    let mut from = 0;
+    let mut best = ((0, 0, usize::MAX), (0, 0));
+    for (to, &(_, _, kind)) in found.iter().enumerate() {
+        different += usize::from(counts[kind] == 0);
+        counts[kind] += 1;
+        let ends = chars[to].0 + chars[to].1;
+        while from < to && ends - chars[from].0 > max {
+            let left = &mut counts[found[from].2];
+            *left -= 1;
+            different -= usize::from(*left == 0);
+            from += 1;
+        }
+        let (matches, span) = (to - from + 1, ends - chars[from].0);
+        let (most, more, less) = best.0;
+        if (different, matches, less) > (most, more, span) {
+            best = ((different, matches, span), (from, to));
+        }
+    }
+    best.1
+}
+
+/// The piece of `max` characters at most around what stands from `start` to `end`: with some text
+/// before it, from the start of a sentence where one is near, and more behind it. Where there is no
+/// room for whole words, it can lose its last matches, but not the first, which ends at `least`.
+fn around(text: &str, start: usize, least: usize, end: usize, max: usize) -> (usize, usize) {
+    let chars = |from: usize, to: usize| text[from..to].chars().count();
+    let full = forward(text, start, max);
+    if full < end {
+        // It does not fit, such as a very long word or phrase.
+        let first = text[start..].chars().next().map_or(0, char::len_utf8);
+        return (start, last_cut(text, start + first, full));
+    }
+    let room = max - chars(start, end);
+    let behind = forward(text, end, room);
+    let unused = if behind == text.len() { room - chars(end, behind) } else { 0 };
+    let from = first_sentence(text, back(text, start, unused.max(room / 2)), start)
+        .or_else(|| first_word(text, back(text, start, unused.max(room / 3)), start))
+        .or_else(|| last_word(text, back(text, start, max - chars(start, least)), start))
+        .unwrap_or(start);
+    (from, last_cut(text, least, forward(text, from, max)))
+}
+
+/// The place `n` characters before `at`, or the start of the text.
+fn back(text: &str, at: usize, n: usize) -> usize {
+    text[..at].char_indices().rev().take(n).last().map_or(at, |(i, _)| i)
+}
+
+/// The place `n` characters behind `at`, or the end of the text.
+fn forward(text: &str, at: usize, n: usize) -> usize {
+    text[at..].char_indices().nth(n).map_or(text.len(), |(i, _)| at + i)
+}
+
+/// Where the first sentence, line or text starts that starts from `lowest` to `at`.
+fn first_sentence(text: &str, lowest: usize, at: usize) -> Option<usize> {
+    let lowest = if text[..lowest].trim_start().is_empty() { 0 } else { lowest };
+    let mut ended = lowest == 0;
+    let mut spaced = ended;
+    let mut before = None;
+    for (i, c) in text[lowest..].char_indices() {
+        if lowest + i > at {
+            break;
+        }
+        match c {
+            '。' | '！' | '？' | '\n' => (ended, spaced) = (true, true),
+            _ if c.is_whitespace() => spaced = ended,
+            '」' | '』' | '）' | '》' | '”' | '’' if ended => {}
+            _ if ended && spaced => {
+                // `e.g. this` and a line that was only broken go on in small letters.
+                if lowest == 0 && before.is_none() || !c.is_lowercase() {
+                    return Some(lowest + i);
+                }
+                (ended, spaced) = (false, false);
+            }
+            '.' | '!' | '?' | '…' => (ended, spaced) = (true, false),
+            '"' | '\'' | '»' | ')' | ']' if ended => {}
+            _ => ended = false,
+        }
+        if !c.is_whitespace() {
+            before = Some(c);
+        }
+    }
+    None
+}
+
+/// Where a text can be cut.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum Cut {
+    /// Inside what a reader sees as one letter.
+    Never,
+    /// Inside a word.
+    Letter,
+    /// Between signs that belong together, as in `e-mail` or an address.
+    Sign,
+    /// Between words.
+    Word,
+}
+
+fn cut_between(before: char, next: char) -> Cut {
+    if before.is_whitespace() || next.is_whitespace() {
+        return Cut::Word;
+    }
+    if before.is_ascii() && next.is_ascii() {
+        let inside = before.is_ascii_alphanumeric() && next.is_ascii_alphanumeric();
+        return if inside { Cut::Letter } else { Cut::Sign };
+    }
+    let joins = |c| matches!(c, '\u{200d}' | '\u{1039}' | '\u{17d2}' | 'เ'..='ไ' | 'ເ'..='ໄ');
+    let flag = |c| matches!(c, '\u{1f1e6}'..='\u{1f1ff}');
+    if goes_on(next) || joins(before) || (flag(before) && flag(next)) {
+        Cut::Never
+    } else if is_word_alone(next) || (is_word_alone(before) && next.is_alphanumeric()) {
+        Cut::Word
+    } else if before.is_alphanumeric() && next.is_alphanumeric() {
+        Cut::Letter
+    } else {
+        Cut::Sign
+    }
+}
+
+/// Whether `c` belongs to the letter or sign before it, such as an accent of its own, a skin tone, or
+/// a vowel that Thai, Lao, Burmese and Khmer write behind a letter.
+fn goes_on(c: char) -> bool {
+    if c.is_ascii() || c.is_whitespace() {
+        return false;
+    }
+    match c {
+        // Skin tones and Korean vowels, then Thai, Lao, Burmese and Khmer.
+        '\u{1f3fb}'..='\u{1f3ff}'
+        | '\u{1160}'..='\u{11ff}'
+        | 'ะ'
+        | 'า'
+        | 'ำ'
+        | 'ๅ'
+        | 'ະ'
+        | 'າ'
+        | 'ຳ'
+        | '\u{102b}'
+        | '\u{102c}'
+        | '\u{1031}'
+        | '\u{1038}'
+        | '\u{17b6}'
+        | '\u{17be}'..='\u{17c8}' => true,
+        // For letters that are not ASCII, this escapes just those that extend others and those that
+        // cannot be seen.
+        _ => c.escape_debug().len() > 1,
+    }
+}
+
+/// Whether `c` is of a script that is written without spaces, where a text can be cut anywhere.
+pub(crate) fn is_word_alone(c: char) -> bool {
+    matches!(c,
+        '\u{0e00}'..='\u{0eff}' // Thai and Lao
+        | '\u{1000}'..='\u{109f}' // Burmese
+        | '\u{1780}'..='\u{17ff}' // Khmer
+        | '\u{3005}'..='\u{3007}' | '\u{3041}'..='\u{30ff}' | '\u{31f0}'..='\u{31ff}' // Japanese
+        | '\u{3400}'..='\u{4dbf}' | '\u{4e00}'..='\u{9fff}' | '\u{f900}'..='\u{faff}' // Chinese
+        | '\u{ff66}'..='\u{ff9f}' | '\u{20000}'..='\u{3ffff}')
+}
+
+/// Where the word that ends at `end` really ends: an accent can be a character of its own behind it.
+fn past_marks(text: &str, end: usize) -> usize {
+    if text.as_bytes().get(end).is_none_or(u8::is_ascii) {
+        return end;
+    }
+    text[end..].char_indices().find(|&(_, c)| !goes_on(c)).map_or(text.len(), |(i, _)| end + i)
+}
+
+/// Whether a word starts at `at`.
+fn is_word_start(text: &str, at: usize) -> bool {
+    let next = text[at..].chars().next().filter(|c| !c.is_whitespace());
+    let before = text[..at].chars().next_back();
+    next.is_some_and(|c| before.is_none_or(|b| cut_between(b, c) == Cut::Word))
+}
+
+/// The first place from `lowest` to `at` where a word starts.
+fn first_word(text: &str, lowest: usize, at: usize) -> Option<usize> {
+    let places = text[lowest..at].char_indices().map(|(i, _)| lowest + i);
+    places.chain([at]).find(|&i| is_word_start(text, i))
+}
+
+/// The last such place.
+fn last_word(text: &str, lowest: usize, at: usize) -> Option<usize> {
+    let mut places = text[lowest..at].char_indices().rev().map(|(i, _)| lowest + i);
+    places.find(|&i| is_word_start(text, i))
+}
+
+/// The last place from `lowest` to `most` where a word ends, without the space behind it. In a word
+/// that is longer than that, the last place where a letter ends.
+fn last_cut(text: &str, lowest: usize, most: usize) -> usize {
+    let mut best = (Cut::Never, most);
+    let mut next = text[most..].chars().next();
+    let mut at = most;
+    while at >= lowest {
+        let Some(c) = text[..at].chars().next_back() else { break };
+        let cut = next.map_or(Cut::Word, |next| cut_between(c, next));
+        if cut > best.0 && !c.is_whitespace() {
+            best = (cut, at);
+            if best.0 == Cut::Word {
+                break;
+            }
+        }
+        next = Some(c);
+        at -= c.len_utf8();
+    }
+    best.1
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Numbers that look random and are the same in every run.
+    struct Dice(u64);
+
+    impl Dice {
+        fn below(&mut self, n: usize) -> usize {
+            self.0 = self.0.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_889);
+            (self.0 >> 33) as usize % n
+        }
+
+        fn one<'a>(&mut self, of: &[&'a str]) -> &'a str {
+            of[self.below(of.len())]
+        }
+    }
+
+    /// `text` in pieces of what a reader sees as one sign, and joined with nothing between.
+    const SIGNS: [&str; 23] = [
+        "a",
+        "Z",
+        "7",
+        "é",
+        "e\u{301}",
+        "ß",
+        "漢",
+        "字",
+        "かき",
+        "。",
+        "กำ",
+        "ที่",
+        "เก",
+        "👩🏽\u{200d}⚕\u{fe0f}",
+        "🙂",
+        ".",
+        "! ",
+        " ",
+        " ",
+        "\n",
+        "\u{a0}",
+        "-",
+        "한",
+    ];
+    const WORDS: [&str; 13] = [
+        "🇩🇪🇫🇷",
+        "leave",
+        "a",
+        "policy",
+        "Überstunden",
+        "e\u{301}te\u{301}",
+        "naïve",
+        "24.5",
+        "don't",
+        "e-mail",
+        "Москва",
+        "🙂",
+        "O(n)",
+    ];
+
+    fn opts(max_chars: usize) -> SnippetOpts<'static> {
+        SnippetOpts { pre: "⟦", post: "⟧", max_chars }
+    }
+
+    /// Checks what holds for every snippet, and returns where it stands in `text`.
+    fn check(text: &str, snippet: &str, max: usize) -> (usize, usize) {
+        let mut open = false;
+        let mut last = ' ';
+        for c in snippet.chars() {
+            match c {
+                '⟦' => assert!(!std::mem::replace(&mut open, true), "{snippet:?}"),
+                '⟧' => assert!(std::mem::replace(&mut open, false) && last != '⟦', "{snippet:?}"),
+                _ => {}
+            }
+            last = c;
+        }
+        assert!(!open, "{snippet:?}");
+        let plain = snippet.replace(['⟦', '⟧'], "");
+        // The text can have dots of its own.
+        for (front, back) in [(3, 3), (3, 0), (0, 3), (0, 0)] {
+            let dots = |n: usize| if n > 0 { "..." } else { "" };
+            let Some(piece) = plain.strip_prefix(dots(front)) else { continue };
+            let Some(piece) = piece.strip_suffix(dots(back)) else { continue };
+            for (from, _) in text.char_indices().filter(|&(i, _)| text[i..].starts_with(piece)) {
+                let to = from + piece.len();
+                if text[..from].trim_start().is_empty() == (front == 0)
+                    && text[to..].trim_end().is_empty() == (back == 0)
+                {
+                    assert!(piece.chars().count() <= max, "{snippet:?}");
+                    return (from, to);
+                }
+            }
+        }
+        panic!("{snippet:?} is not a piece of {text:?}");
+    }
+
+    /// Some of the words of `text`, in order.
+    fn some_words(text: &str, dice: &mut Dice) -> Vec<Found> {
+        let mut found = Vec::new();
+        let one_in = 1 + dice.below(12);
+        crate::analyzer::for_each_token_span(text, |_, start, end| {
+            if dice.below(one_in) == 0 {
+                found.push((start, end, dice.below(3)));
+            }
+            true
+        });
+        found
+    }
+
+    #[test]
+    fn snippets_of_words_are_cut_between_words() {
+        let mut dice = Dice(1);
+        let (mut cut, mut sentences) = (0, 0);
+        for _ in 0..20_000 {
+            let mut text = String::new();
+            for _ in 0..dice.below(120) {
+                text += dice.one(&WORDS);
+                text += dice.one(&[" ", " ", " ", " ", ". ", ", ", "\n", "  "]);
+            }
+            let max = 24 + dice.below(200);
+            let found = some_words(&text, &mut dice);
+            let snippet = if found.is_empty() {
+                let Some(opening) = opening(&text, opts(max)) else {
+                    assert_eq!(text.trim(), "");
+                    continue;
+                };
+                opening
+            } else {
+                best_piece(&text, &found, 3, opts(max))
+            };
+            let (from, to) = check(&text, &snippet, max);
+            assert_eq!(snippet.contains('⟦'), !found.is_empty(), "{snippet:?} of {text:?}");
+            assert!(
+                from == 0 || text[..from].ends_with(char::is_whitespace),
+                "{snippet:?} of {text:?}, {max}"
+            );
+            assert!(to == text.len() || text[to..].starts_with(char::is_whitespace), "{snippet:?}");
+            cut += usize::from(from > 0 && to < text.len());
+            sentences += usize::from(text[..from].ends_with(". "));
+            if !found.is_empty() {
+                let whole = mark_all(&text, &found, opts(max));
+                assert_eq!(check(&text, &whole, text.len()), (0, text.len()));
+                assert_eq!(whole.matches('⟦').count(), found.len());
+            }
+        }
+        assert!(cut > 5_000 && sentences > 2_000, "{cut}, {sentences}");
+    }
+
+    #[test]
+    fn snippets_of_any_text_are_never_cut_inside_a_sign() {
+        let mut dice = Dice(2);
+        for _ in 0..20_000 {
+            // Of few different signs, so that some texts have no space, or are one long word.
+            let signs: Vec<&str> = (0..=dice.below(8)).map(|_| dice.one(&SIGNS)).collect();
+            let pieces: Vec<&str> = (0..dice.below(300)).map(|_| dice.one(&signs)).collect();
+            let text = pieces.concat();
+            let max = 24 + dice.below(60);
+            let mut found = some_words(&text, &mut dice);
+            // A phrase, and words that lie over each other.
+            if found.len() > 3 {
+                let (first, last) = (found[0], found[dice.below(found.len())]);
+                found.insert(0, (first.0, last.1, 0));
+            }
+            let snippet = if found.is_empty() {
+                let Some(opening) = opening(&text, opts(max)) else { continue };
+                opening
+            } else {
+                best_piece(&text, &found, 3, opts(max))
+            };
+            check(&text, &snippet, max);
+            assert_eq!(snippet.contains('⟦'), !found.is_empty(), "{snippet:?} of {text:?}");
+            let mut rest = snippet.replace(['⟦', '⟧'], "");
+            if !text.contains('.') {
+                rest = rest.replace("...", "");
+            }
+            // It is whole signs, but for the spaces at its ends.
+            let mut whole = rest.as_str();
+            while let Some(sign) = signs
+                .iter()
+                .flat_map(|s| [*s, s.trim_end()])
+                .find(|s| whole.starts_with(*s) && !s.is_empty())
+            {
+                whole = &whole[sign.len()..];
+            }
+            let ends = ["かき", "กำ", "เก", "ที่"];
+            assert!(
+                whole.is_empty() || ends.iter().any(|s| signs.contains(s)),
+                "{whole:?} is left of {snippet:?} of {text:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_snippet_starts_with_a_sentence_where_one_is_near() {
+        let piece = |text: &str, word: &str, max| {
+            let at = text.find(word).unwrap();
+            best_piece(text, &[(at, at + word.len(), 0)], 1, opts(max))
+        };
+        let text = "Staff handbook, part 4. Paid leave is granted after twelve months. Ask your manager \
+                    first, e.g. in the weekly talk. Unpaid leave needs a letter to the personnel office.";
+        assert_eq!(
+            piece(text, "manager", 60),
+            "...Ask your ⟦manager⟧ first, e.g. in the weekly talk. Unpaid..."
+        );
+        assert_eq!(
+            piece(text, "weekly", 60),
+            "...e.g. in the ⟦weekly⟧ talk. Unpaid leave needs a letter to the..."
+        );
+        assert_eq!(piece(text, "part", 40), "Staff handbook, ⟦part⟧ 4. Paid leave is...");
+        // Near the end, the room behind goes to the front.
+        assert_eq!(piece(text, "office", 50), "...leave needs a letter to the personnel ⟦office⟧.");
+        assert_eq!(
+            piece("第一条。员工每年有二十天年假。请先问经理。", "年假", 24),
+            "第一条。员工每年有二十天⟦年假⟧。请先问经理。"
+        );
+    }
+
+    #[test]
+    fn a_word_longer_than_the_snippet_is_cut_between_letters() {
+        let long = "e\u{301}".repeat(200);
+        let snippet = best_piece(&long, &[(0, long.len(), 0)], 1, opts(25));
+        assert_eq!(snippet, format!("⟦{}⟧...", "e\u{301}".repeat(12)));
+        let address = format!("see https://example.com/{}/leave/end now", "x".repeat(90));
+        let at = address.find("leave").unwrap();
+        assert_eq!(best_piece(&address, &[(at, at + 5, 0)], 1, opts(24)), "...⟦leave⟧/end now");
+        assert_eq!(
+            opening(&long[..300], opts(24)).unwrap(),
+            format!("{}...", "e\u{301}".repeat(12))
+        );
+    }
+}
