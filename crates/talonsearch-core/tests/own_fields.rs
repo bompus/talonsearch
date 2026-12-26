@@ -686,10 +686,11 @@ fn assert_sorted(
     }
 }
 
-/// Texts without regard to capitals.
+/// Texts without regard to capitals and accents, of which the documents here have only one.
 fn compare(a: &Plain, b: &Plain) -> Ordering {
+    let letters = |text: &str| text.to_lowercase().replace('ä', "a");
     match (a, b) {
-        (Plain::Text(a), Plain::Text(b)) => a.to_lowercase().cmp(&b.to_lowercase()),
+        (Plain::Text(a), Plain::Text(b)) => letters(a).cmp(&letters(b)),
         _ => a.partial_cmp(b).unwrap(),
     }
 }
@@ -1107,6 +1108,36 @@ fn many_equal_values_are_in_the_order_of_the_ids() {
         assert_eq!(ids(&["-price", "-id"], limit), right(&price, true, limit));
         assert_eq!(ids(&["brand", "id"], limit), right(&brand, false, limit));
         assert_eq!(ids(&["-brand", "-id"], limit), right(&brand, true, limit));
+    }
+}
+
+/// A reader looks for a word with an accent beside the same letters without one. For a count and a filter
+/// it is another value.
+#[test]
+fn accents_do_not_matter_for_the_order_but_make_another_value() {
+    let dir = TempDir::new("accents");
+    let schema = r#"{"filters": {"job": "text"}}"#;
+    let engine =
+        TalonEngine::create_empty(&dir.at("index"), serde_json::from_str(schema).unwrap()).unwrap();
+    let jobs = ["Zebra", "Ärzte", "Arzt", "Öl", "Café", "Cafe", "Oper", "Ångström", "cafés"];
+    let docs: Vec<Value> =
+        (1..).zip(jobs).map(|(id, job)| json!({ "id": id, "title": "x", "job": job })).collect();
+    let docs = engine.mapper().parse_docs(&serde_json::to_vec(&docs).unwrap()).unwrap();
+    engine.upsert(docs).unwrap();
+    for place in ["in memory", "in a segment"] {
+        let asked = json!({ "query": "*", "sort": ["job", "id"], "facets": ["job"] });
+        let found = engine.search(&read(&engine, asked)).unwrap();
+        let order: Vec<&str> =
+            found.hits.iter().map(|hit| hit.sort.as_ref().unwrap()[0].as_str().unwrap()).collect();
+        let wanted = ["Ångström", "Arzt", "Ärzte", "Café", "Cafe", "cafés", "Öl", "Oper", "Zebra"];
+        assert_eq!(order, wanted, "{place}");
+        let counts = found.counts.unwrap()["job"].values.clone().unwrap();
+        assert!(counts.len() == jobs.len() && counts.iter().all(|c| c.count == 1), "{counts:?}");
+        let page = json!({ "query": "*", "sort": ["job", "id"], "after": ["CAFÉ", 5] });
+        let next = engine.search(&read(&engine, page)).unwrap().hits;
+        assert_eq!(next[0].id, 6, "{place}");
+        assert_eq!(count(&engine, json!({ "job": "Cafe" })), 1);
+        engine.flush_l0(1).unwrap();
     }
 }
 

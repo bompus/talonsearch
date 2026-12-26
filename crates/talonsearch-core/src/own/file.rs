@@ -62,8 +62,8 @@ enum Is {
     SetEnds = 7,
     /// The column of the different values that have these sets, in order. Only for numbers.
     SetValues = 8,
-    /// The column of the place of each text in the alphabet, without regard to capitals, if that is
-    /// not the order of `Texts`. Texts that differ only in capitals have the same.
+    /// The column of the place of each text in the alphabet, without regard to capitals and accents, if
+    /// that is not the order of `Texts`. Texts that differ only in these have the same.
     Ranks = 9,
 }
 

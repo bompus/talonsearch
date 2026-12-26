@@ -2,6 +2,9 @@
 //!
 //! Every document has a key for each field: its number, or the place of its text in the alphabet, the
 //! other way round for a descending order. Without a value it is infinite, and so the last either way.
+//!
+//! Texts are compared as words are searched, in lower case and without accents, because a reader looks for
+//! "Ärzte" beside "Arzt" and not after "Zebra".
 
 use super::bits::Words;
 use super::file::OwnColumn;
@@ -97,7 +100,7 @@ impl Best {
 pub(crate) enum SortValue {
     None,
     Number(f64),
-    /// In lowercase, and as the document has it.
+    /// In lower case without accents, and as the document has it.
     Text(String, String),
 }
 
@@ -505,7 +508,7 @@ fn docs_of(best: Best) -> Vec<u32> {
 pub(crate) struct TableOrder<'a> {
     table: &'a Table,
     order: &'a Order<'a>,
-    /// For each text field of the order, the lowercase of its texts, and the place of each in the
+    /// For each text field of the order, the texts as they are compared, and the place of each in the
     /// alphabet. Equal ones have the same. Nothing for the others.
     ranks: Vec<Vec<f64>>,
     lower: Vec<Vec<String>>,
