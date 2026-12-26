@@ -1,0 +1,214 @@
+//! What a combined search shows of its parts: marks in a snippet, and the score of each part.
+
+use super::combined::score_parts;
+use super::cursor::InternalHit;
+use super::expand::Searched;
+use super::marks::{is_marked_whole, marked};
+use super::plan::Plan;
+use super::Marked;
+use crate::analyzer::{for_each_token_span, with_lower, Analyzer};
+use crate::doc::{FieldMask, FieldWeights, PartExplain, SearchRequest};
+use crate::memtable::L0Memtable;
+use crate::schema::StemmerMode;
+use crate::segment::MmapSegment;
+use crate::snippet::{Found, Parts, SnippetOpts};
+use rustc_hash::{FxHashMap, FxHashSet};
+use std::sync::Arc;
+
+/// What is marked of a part.
+pub(super) enum Mark {
+    /// Every word with one of its stems.
+    Stems,
+    /// Every word that starts with this.
+    Start(String),
+    /// Every word that has this in it.
+    Inside(String),
+    Phrase {
+        stems: Vec<String>,
+        slop: u32,
+    },
+}
+
+/// A part that is not left out, as `Planner` went over it.
+pub(super) struct Shown {
+    pub(super) text: String,
+    pub(super) fields: FieldMask,
+    pub(super) mark: Mark,
+    pub(super) words: Vec<Searched>,
+}
+
+/// The plan of a search and its parts, for the hits of a page.
+pub(super) struct Combined {
+    pub(super) plan: Plan,
+    pub(super) shown: Vec<Shown>,
+}
+
+/// Finds what to mark in a text.
+pub(super) struct Marker<'a> {
+    shown: &'a [Shown],
+    opts: SnippetOpts<'a>,
+    /// No match in a field of weight 0 counts, so it has none either.
+    weights: Option<FieldWeights>,
+    analyzer: Analyzer,
+    /// For each stem the numbers under which it is marked, each with its fields.
+    stems: FxHashMap<&'a str, Vec<(usize, FieldMask)>>,
+    /// A number for each stem of a phrase.
+    in_phrases: FxHashMap<&'a str, usize>,
+    /// How many different things can be marked.
+    count: usize,
+}
+
+impl<'a> Marker<'a> {
+    pub(super) fn new(
+        shown: &'a [Shown],
+        req: &SearchRequest,
+        stemmer: StemmerMode,
+        opts: SnippetOpts<'a>,
+    ) -> Self {
+        let weights = req.field_weights.map(FieldWeights::sanitized);
+        let mut stems: FxHashMap<&str, Vec<_>> = FxHashMap::default();
+        let mut in_phrases: FxHashMap<&str, usize> = FxHashMap::default();
+        // Each part has the number of its place, and each further word of a list one of its own.
+        let mut count = shown.len();
+        for (part, s) in shown.iter().enumerate() {
+            match &s.mark {
+                Mark::Stems => {
+                    let is_list = s.words.first().is_some_and(|w| w.patterns == 0);
+                    for (i, word) in s.words.iter().enumerate() {
+                        let number = if is_list && i > 0 { count } else { part };
+                        count += usize::from(number == count);
+                        stems.entry(&word.stem).or_default().push((number, s.fields));
+                    }
+                }
+                Mark::Phrase { stems, .. } => {
+                    for stem in stems {
+                        let number = in_phrases.len();
+                        in_phrases.entry(stem).or_insert(number);
+                    }
+                }
+                // They stand for every form of the words that fit.
+                Mark::Start(_) | Mark::Inside(_) => {
+                    for word in &s.words {
+                        stems.entry(&word.stem).or_default().push((part, s.fields));
+                    }
+                }
+            }
+        }
+        Self { shown, opts, weights, analyzer: Analyzer::new(stemmer), stems, in_phrases, count }
+    }
+
+    /// What to mark in the text of a field: the matches of the parts that looked there.
+    fn find(&self, text: &str, field: u32, max: usize) -> Vec<Found> {
+        if !self.weights.is_none_or(|w| w.has(field))
+            || !self.shown.iter().any(|s| s.fields.has(field))
+        {
+            return Vec::new();
+        }
+        let mut marks: Vec<Found> = Vec::new();
+        // For each stem of a phrase its places in the text.
+        let mut places: Vec<Vec<(usize, usize, usize)>> = vec![Vec::new(); self.in_phrases.len()];
+        // The patterns that a word fits as it is written.
+        let mut fits: Vec<usize> = Vec::new();
+        for_each_token_span(text, |at, start, end| {
+            fits.clear();
+            with_lower(&text[start..end], |word| {
+                for (part, s) in self.shown.iter().enumerate() {
+                    let (letters, once) = match &s.mark {
+                        Mark::Start(letters) if word.starts_with(letters.as_str()) => {
+                            (letters, true)
+                        }
+                        Mark::Inside(letters)
+                            if letters.len() >= 2 && word.contains(letters.as_str()) =>
+                        {
+                            (letters, false)
+                        }
+                        _ => continue,
+                    };
+                    if !s.fields.has(field) {
+                        continue;
+                    }
+                    fits.push(part);
+                    let (written, before) = (&text[start..end], marks.len());
+                    if !is_marked_whole(written, max) {
+                        let one = Parts::new(std::iter::once((part, letters.as_str())));
+                        one.find_in(written, once, |(from, to, _)| {
+                            marks.push((start + from, start + to, part));
+                        });
+                    }
+                    if marks.len() == before {
+                        marks.push((start, end, part));
+                    }
+                }
+                self.analyzer.with_stem_lower(word, |stem| {
+                    let known = self.stems.get(stem).into_iter().flatten();
+                    let here = known.filter(|(n, fields)| fields.has(field) && !fits.contains(n));
+                    marks.extend(here.map(|(number, _)| (start, end, *number)));
+                    if let Some(&number) = self.in_phrases.get(stem) {
+                        places[number].push((at, start, end));
+                    }
+                });
+            });
+            true
+        });
+        for (part, s) in self.shown.iter().enumerate() {
+            if let (Mark::Phrase { stems, slop }, true) = (&s.mark, s.fields.has(field)) {
+                let lists: Vec<_> =
+                    stems.iter().map(|stem| &places[self.in_phrases[stem.as_str()]]).collect();
+                let Some((first, others)) = lists.split_first() else { continue };
+                let mut from = 0;
+                for &(at, start, end) in *first {
+                    // Phrases do not overlap themselves.
+                    if start < from {
+                        continue;
+                    }
+                    let most = at + others.len() + (*slop).min(32) as usize;
+                    let last = others.iter().try_fold((at, start, end), |before, list| {
+                        let next = list.partition_point(|p| p.0 <= before.0);
+                        list.get(next).copied().filter(|p| p.0 <= most)
+                    });
+                    if let Some((_, _, end)) = last {
+                        marks.push((start, end, part));
+                        from = end;
+                    }
+                }
+            }
+        }
+        // Of two that start together the longer one is marked.
+        marks.sort_unstable_by_key(|&(start, end, number)| (start, std::cmp::Reverse(end), number));
+        marks
+    }
+
+    /// The snippet and the title of a document with marks.
+    pub(super) fn of(&self, title: &str, code: &str, body: &str) -> Marked {
+        marked(title, code, body, self.count, self.opts, |text, field, max, out| {
+            self.find(text, field, max).into_iter().for_each(out);
+        })
+    }
+}
+
+impl Combined {
+    /// Every word of the parts once. A document is only explained with those that it has.
+    pub(super) fn words(&self) -> Vec<Searched> {
+        let mut seen = FxHashSet::default();
+        let words = self.shown.iter().flat_map(|s| &s.words);
+        let words = words.filter(|w| seen.insert(w.stem.as_str()));
+        words.map(|w| Searched { stem: w.stem.clone(), idf: w.idf, patterns: 1 }).collect()
+    }
+
+    /// What each part gave to each hit of a page.
+    pub(super) fn explain(
+        &self,
+        segments: &[Arc<MmapSegment>],
+        l0: &L0Memtable,
+        page: &[InternalHit],
+    ) -> Vec<Vec<PartExplain>> {
+        let scores = score_parts(&self.plan, segments, l0, page);
+        let of_hit = |scores: Vec<(bool, f32)>| {
+            let parts = self.shown.iter().zip(scores);
+            parts
+                .map(|(s, (matched, score))| PartExplain { part: s.text.clone(), matched, score })
+                .collect()
+        };
+        scores.into_iter().map(of_hit).collect()
+    }
+}

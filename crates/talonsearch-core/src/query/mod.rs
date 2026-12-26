@@ -1,3 +1,6 @@
+mod combined;
+#[cfg(test)]
+mod combined_tests;
 mod complete;
 mod correct;
 mod cursor;
@@ -8,7 +11,9 @@ mod many;
 mod marks;
 mod no_hits;
 mod pages;
+mod parts;
 mod phrase;
+mod plan;
 pub(crate) mod profile;
 mod scorers;
 mod suggest;
@@ -38,6 +43,7 @@ use self::scorers::{
 use crate::analyzer::{lowercase, Analyzer};
 use crate::checked::whole;
 use crate::codec::{bm25f_score_from_qtf, idf, pack_bm25f_tf};
+use crate::combined::{change_words, simplified};
 use crate::dict::TermMeta;
 use crate::doc::{
     Correction, DocInput, FacetCounts, FieldMask, FieldWeights, FilterSpec, QueryKind,
@@ -439,6 +445,8 @@ pub(crate) fn execute_corrected(
     keys: bool,
     unclamped: bool,
 ) -> io::Result<SearchResponse> {
+    let simpler = simplified(req);
+    let req = simpler.as_ref().unwrap_or(req);
     let search = |req: &SearchRequest| search_parts(parts, schema, req, keys, unclamped);
     let explained = |req: &SearchRequest, found: SearchResponse| {
         let nothing = req.explain && found.total_hits == 0;
@@ -474,13 +482,11 @@ fn correct_words(
     req: &mut SearchRequest,
 ) -> io::Result<Vec<Correction>> {
     let corrected = correct::corrections(parts, schema, req)?;
-    if let QueryKind::Terms { terms, .. } = &mut req.query {
-        for term in terms {
-            if let Some(c) = corrected.iter().find(|c| correct::is_of(c, term)) {
-                term.clone_from(&c.taken_for);
-            }
+    change_words(&mut req.query, &mut |word| {
+        if let Some(c) = corrected.iter().find(|c| correct::is_of(c, word)) {
+            word.clone_from(&c.taken_for);
         }
-    }
+    });
     Ok(corrected)
 }
 
@@ -574,6 +580,7 @@ struct SearchedWords {
     parts_of_stems: Vec<usize>,
     /// The weights of `highlight_stems`, when they do not follow from this index alone.
     idfs: Option<Vec<f32>>,
+    combined: Option<Box<parts::Combined>>,
     total_corpus_docs: u32,
 }
 
@@ -586,6 +593,7 @@ impl SearchedWords {
             pattern_stems: Vec::new(),
             parts_of_stems: Vec::new(),
             idfs: None,
+            combined: None,
             total_corpus_docs: 0,
         }
     }
@@ -633,6 +641,7 @@ fn rank(
     let mut merged_facets: Option<FacetCounts> = None;
 
     let mut pattern_stems: Vec<Searched> = Vec::new();
+    let mut combined_parts = None;
     let (highlight_stems, highlight_mode, want_highlight) = match &req.query {
         QueryKind::Terms { terms, require_all, field_mask, highlight } => {
             let mut groups: Vec<Vec<String>> = Vec::with_capacity(terms.len());
@@ -1086,6 +1095,76 @@ fn rank(
             (stems, HighlightMode::Typo(*field_mask), *highlight)
         }
 
+        QueryKind::Combined { highlight, .. } => {
+            let planner = plan::Planner {
+                segments,
+                l0,
+                schema,
+                analyzer,
+                documents: total_corpus_docs,
+                customer: req.filter.one_customer(),
+                weights: req.field_weights,
+                near: req.enable_proximity_boost,
+                keep: req.explain || *highlight,
+            };
+            let mut shown = Vec::new();
+            let plan = planner.plan(&req.query, &mut shown);
+            let sort_by = effective_sort(req);
+            let by_score = sort_by == SortBy::Relevance;
+            let count_all = req.need_exact_total || req.need_facets || !by_score;
+            run_segments_scored(
+                segments,
+                tombstones,
+                &req.filter,
+                &exclude_stems,
+                fetch_limit,
+                !count_all,
+                req.need_facets,
+                need_sort_year,
+                true,
+                &mut all_hits,
+                &mut total_hits,
+                &mut merged_facets,
+                recorder,
+                |seg_idx, seg, ts, filter_bm, filter_range, start, facet_bm_out| {
+                    combined::search_segment(
+                        seg,
+                        seg_idx,
+                        &plan,
+                        sort_by,
+                        filter_bm,
+                        filter_range,
+                        ts,
+                        fetch_limit,
+                        start,
+                        count_all,
+                        facet_bm_out,
+                    )
+                },
+            );
+            if !l0_empty {
+                let mut l0_fc = req.need_facets.then(FacetCounts::default);
+                let (l0_hits, l0_total) = combined::search_memory(
+                    l0,
+                    &plan,
+                    &req.filter,
+                    l0_exclude,
+                    sort_by,
+                    fetch_limit,
+                    l0_fc.as_mut(),
+                );
+                total_hits += l0_total;
+                all_hits.extend(l0_hits.into_iter().map(|h| in_memory_like_segments(h, !by_score)));
+                if let Some(fc) = l0_fc {
+                    merge_into_opt_facets(&mut merged_facets, fc);
+                }
+            }
+            if planner.keep {
+                combined_parts = Some(Box::new(parts::Combined { plan, shown }));
+            }
+            (Vec::new(), HighlightMode::Terms, *highlight)
+        }
+
         QueryKind::MatchAll => {
             run_segments_scored(
                 segments,
@@ -1136,9 +1215,8 @@ fn rank(
         r.matching_end();
     }
 
-    let effective_sort = effective_sort(req);
     if !single_clean || custom_sort {
-        match effective_sort {
+        match effective_sort(req) {
             SortBy::Relevance => {
                 // Sort descending by score; if equal-score hits span multiple segments/L0, break
                 // ties by the exact canonical clustering key `(tenant_id, status_key, year_rev, id)`
@@ -1277,13 +1355,15 @@ fn rank(
         want_highlight,
         pattern_stems,
         parts_of_stems,
+        combined: combined_parts,
         total_corpus_docs,
     };
     Ranked { hits: page, total_hits, facets, words }
 }
 
+/// The order of the hits. Where no part of a search gives a score, it is that of the IDs.
 fn effective_sort(req: &SearchRequest) -> SortBy {
-    if matches!(req.query, QueryKind::MatchAll) && req.sort_by == SortBy::Relevance {
+    if req.sort_by == SortBy::Relevance && !plan::has_score(&req.query) {
         SortBy::IdAsc
     } else {
         req.sort_by
@@ -1304,7 +1384,7 @@ fn read_hits(
     words: &SearchedWords,
 ) -> io::Result<Vec<SearchHit>> {
     let Part { segments, l0, .. } = part;
-    let SearchedWords { highlight_stems, pattern_stems, .. } = words;
+    let SearchedWords { highlight_stems, pattern_stems, combined, .. } = words;
     let SearchedWords { highlight_mode, want_highlight, total_corpus_docs, .. } = *words;
     let mut hits: Vec<SearchHit> = page
         .iter()
@@ -1321,6 +1401,7 @@ fn read_hits(
         .collect();
 
     let (pre, post) = (req.highlight_pre.as_deref(), req.highlight_post.as_deref());
+    let snippet = SnippetOpts::new(pre, post, req.snippet_chars);
     let marks = Marks::new(
         highlight_stems,
         pattern_stems,
@@ -1328,7 +1409,7 @@ fn read_hits(
         highlight_mode,
         req,
         schema.stemmer,
-        SnippetOpts::new(pre, post, req.snippet_chars),
+        snippet,
     );
 
     // Deferred post-merge highlighting, doc hydration & explanation: touches ONLY the final
@@ -1340,6 +1421,9 @@ fn read_hits(
             &[]
         } else if is_pattern {
             pattern_stems
+        } else if let Some(combined) = combined.as_ref() {
+            words_of_terms = combined.words();
+            &words_of_terms
         } else if !highlight_stems.is_empty() {
             let (mut idfs, found, _) =
                 lookup_terms_across_segments(segments, l0, total_corpus_docs, highlight_stems);
@@ -1356,14 +1440,24 @@ fn read_hits(
         };
         let explained_at: FxHashMap<&str, usize> =
             explained.iter().enumerate().map(|(i, s)| (s.stem.as_str(), i)).collect();
-        let want_marks = want_highlight && !highlight_stems.is_empty();
+        let marker = combined.as_ref().filter(|_| want_highlight);
+        let marker = marker.map(|c| parts::Marker::new(&c.shown, req, schema.stemmer, snippet));
+        let want_marks = marker.is_some() || (want_highlight && !highlight_stems.is_empty());
+        let marked = |title: &str, code: &str, body: &str, at: Option<u32>| match &marker {
+            Some(marker) => marker.of(title, code, body),
+            None => marks.of(title, code, body, at),
+        };
+        let mut of_parts = combined
+            .as_ref()
+            .filter(|_| req.explain)
+            .map_or_else(Vec::new, |c| c.explain(segments, l0, page));
         let hydrate_one = |h: &InternalHit| -> io::Result<ReadDoc> {
             let include_doc = req.include_docs && req.only_doc.is_none_or(|id| id == h.ext_id);
             let seg = segments.get(h.seg_idx);
             // The marks alone need only part of a document on disk.
             if let (Some(seg), true, false) = (seg, want_marks, include_doc || req.explain) {
                 let marked = seg.with_stored_texts(h.internal_doc, |title, code, body| {
-                    marks.of(title, code, body, h.body_pos)
+                    marked(title, code, body, h.body_pos)
                 });
                 return Ok((marked?, None, None));
             }
@@ -1382,7 +1476,7 @@ fn read_hits(
                 return Ok((Marked::default(), None, None));
             };
             let marked = if want_marks {
-                marks.of(&doc.title, &doc.code, &doc.body, h.body_pos)
+                marked(&doc.title, &doc.code, &doc.body, h.body_pos)
             } else {
                 Marked::default()
             };
@@ -1422,6 +1516,9 @@ fn read_hits(
             (hits[i].snippet, hits[i].highlighted_title) = marked;
             hits[i].doc = doc_out;
             hits[i].explanation = exp;
+            if let (Some(e), Some(parts)) = (&mut hits[i].explanation, of_parts.get_mut(i)) {
+                e.parts = std::mem::take(parts);
+            }
         }
         if keys {
             hits.retain(|h| h.key.is_some());
@@ -1510,6 +1607,7 @@ fn build_hit_explanation(
         proximity_or_phrase_boost: boost,
         matched_fields,
         terms,
+        parts: Vec::new(),
     }
 }
 

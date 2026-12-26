@@ -4,6 +4,7 @@
 //! says which one and why. `strict_syntax` refuses a text with a note.
 
 use crate::analyzer::lowercase;
+use crate::combined::{combine, Lists, MAX_DEPTH};
 use crate::doc::{FieldMask, QueryKind};
 use crate::mapping::closest;
 use rustc_hash::FxHashSet;
@@ -12,9 +13,7 @@ use std::hash::Hash;
 
 const OR_EXCLUDED: &str =
     "OR does not join an excluded word, which is left out of all results; put it at the end";
-/// Trees deeper than this are cut. It is one more than a search can have, so a cut one is refused.
-const CUT_DEPTH: usize = 9;
-/// The same for brackets, of which most do nothing when there are so many.
+/// Brackets inside each other, of which most do nothing when there are so many.
 const MOST_BRACKETS: usize = 32;
 
 /// The fields that a name in a text stands for.
@@ -39,22 +38,6 @@ impl FieldNames for BuiltIn {
     }
 }
 
-/// What a text means.
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) enum Tree {
-    One(QueryKind),
-    Many(Many),
-}
-
-/// What must match, what can, and what must not. `prefer` only raises a document.
-#[derive(Debug, Default, PartialEq, Eq)]
-pub(crate) struct Many {
-    pub(crate) all: Vec<Tree>,
-    pub(crate) any: Vec<Tree>,
-    pub(crate) none: Vec<Tree>,
-    pub(crate) prefer: Vec<Tree>,
-}
-
 /// A sign that was left out, or that is easily misread.
 pub(crate) struct Note<'q> {
     pub(crate) piece: &'q str,
@@ -63,7 +46,7 @@ pub(crate) struct Note<'q> {
 }
 
 pub(crate) struct Read<'q> {
-    pub(crate) tree: Tree,
+    pub(crate) tree: QueryKind,
     /// Words that no result has in any field.
     pub(crate) exclude_terms: Vec<String>,
     /// The first sign that was left out.
@@ -442,7 +425,7 @@ enum Item {
     },
     /// `required` when a phrase or a part of a word is in it.
     Other {
-        tree: Tree,
+        tree: QueryKind,
         required: bool,
     },
 }
@@ -504,46 +487,6 @@ impl<'q> List<'q> {
     }
 }
 
-fn depth(tree: &Tree) -> usize {
-    match tree {
-        Tree::One(_) => 0,
-        Tree::Many(m) => {
-            let parts = m.all.iter().chain(&m.any).chain(&m.none).chain(&m.prefer);
-            1 + parts.map(depth).max().unwrap_or(0)
-        }
-    }
-}
-
-/// The tree with these parts, which is a part itself when nothing else is in it.
-fn combine(mut parts: Many) -> Tree {
-    fn splice(list: &mut Vec<Tree>, inner: impl Fn(&mut Many) -> Option<Vec<Tree>>) {
-        if list.iter().any(|t| matches!(t, Tree::Many(_))) {
-            for mut tree in std::mem::take(list) {
-                match &mut tree {
-                    Tree::Many(m) => match inner(m) {
-                        Some(parts) => list.extend(parts),
-                        None => list.push(tree),
-                    },
-                    Tree::One(_) => list.push(tree),
-                }
-            }
-        }
-    }
-    let alone = |m: &Many| m.none.is_empty() && m.prefer.is_empty();
-    splice(&mut parts.all, |m| (alone(m) && m.any.is_empty()).then(|| std::mem::take(&mut m.all)));
-    splice(&mut parts.any, |m| (alone(m) && m.all.is_empty()).then(|| std::mem::take(&mut m.any)));
-    let one = alone(&parts) && parts.all.len() + parts.any.len() == 1;
-    if let Some(tree) = one.then(|| parts.all.pop().or_else(|| parts.any.pop())).flatten() {
-        return tree;
-    }
-    let mut lists = [&mut parts.all, &mut parts.any, &mut parts.none, &mut parts.prefer];
-    let inner = lists.iter_mut().flat_map(|l| l.iter_mut());
-    if let Some(deep) = inner.into_iter().find(|t| depth(t) >= CUT_DEPTH) {
-        return std::mem::replace(deep, Tree::One(QueryKind::MatchAll));
-    }
-    Tree::Many(parts)
-}
-
 /// Leaves out what is there a second time.
 fn different<T: Clone + Eq + Hash>(list: &mut Vec<T>) {
     let mut seen = FxHashSet::default();
@@ -551,7 +494,7 @@ fn different<T: Clone + Eq + Hash>(list: &mut Vec<T>) {
 }
 
 /// The parts that a list has for `items`. Words of the same fields are one part.
-fn parts_of(items: Vec<Item>, all: bool) -> Vec<Tree> {
+fn parts_of(items: Vec<Item>, all: bool) -> Vec<QueryKind> {
     let terms = |fields, words, require_all| QueryKind::Terms {
         terms: words,
         require_all,
@@ -566,41 +509,37 @@ fn parts_of(items: Vec<Item>, all: bool) -> Vec<Tree> {
             let needle = |i| if let Item::Part { needle, .. } = i { Some(needle) } else { None };
             let mut needles: Vec<String> = items.into_iter().filter_map(needle).collect();
             different(&mut needles);
-            return vec![Tree::One(if needles.len() == 1 {
+            return vec![if needles.len() == 1 {
                 QueryKind::Infix { needle: needles.remove(0), field_mask, highlight: false }
             } else {
                 QueryKind::InfixTerms { needles, require_all: all, field_mask, highlight: false }
-            })];
+            }];
         }
     }
-    let mut out: Vec<Tree> = Vec::new();
+    let mut out: Vec<QueryKind> = Vec::new();
     let mut seen = FxHashSet::default();
     let mut words_at: Vec<(FieldMask, usize)> = Vec::new();
     for item in items {
         let kind = match item {
             Item::Words { fields, words, group } if !(all && group && words.len() > 1) => {
                 if let Some(&(_, at)) = words_at.iter().find(|(f, _)| *f == fields) {
-                    if let Tree::One(QueryKind::Terms { terms, .. }) = &mut out[at] {
+                    if let QueryKind::Terms { terms, .. } = &mut out[at] {
                         terms.extend(words);
                     }
                     continue;
                 }
                 words_at.push((fields, out.len()));
-                out.push(Tree::One(terms(fields, words, all)));
+                out.push(terms(fields, words, all));
                 continue;
             }
             Item::Words { fields, words, .. } => terms(fields, words, false),
             Item::Part { fields, needle } => {
                 QueryKind::Infix { needle, field_mask: fields, highlight: false }
             }
-            Item::Other { tree: Tree::One(kind), .. } => kind,
-            Item::Other { tree, .. } => {
-                out.push(tree);
-                continue;
-            }
+            Item::Other { tree, .. } => tree,
         };
         if seen.insert(kind.clone()) {
-            out.push(Tree::One(kind));
+            out.push(kind);
         }
     }
     out
@@ -739,19 +678,19 @@ impl<'q> Reader<'q> {
                     Item::Words { fields, words: terms, group: false }
                 } else {
                     let kind = QueryKind::Phrase { terms, slop, field_mask: fields, highlight };
-                    Item::Other { tree: Tree::One(kind), required: true }
+                    Item::Other { tree: (kind), required: true }
                 }
             }
             Sign::Part(needle) => Item::Part { fields, needle: lowercase(needle) },
             Sign::Prefix(start) => {
                 let kind =
                     QueryKind::Prefix { prefix: lowercase(start), field_mask: fields, highlight };
-                Item::Other { tree: Tree::One(kind), required: false }
+                Item::Other { tree: (kind), required: false }
             }
             Sign::Typo { word, max_dist } => {
                 let term = lowercase(word);
                 let kind = QueryKind::Fuzzy { term, max_dist, field_mask: fields, highlight };
-                Item::Other { tree: Tree::One(kind), required: false }
+                Item::Other { tree: (kind), required: false }
             }
             _ => return,
         };
@@ -797,12 +736,12 @@ impl<'q> Reader<'q> {
         let required = list.runs.iter().flat_map(|r| &r.items).any(Item::is_required);
         let Some(tree) = finish(list) else { return };
         let item = match tree {
-            Tree::One(QueryKind::Terms { terms, require_all, field_mask, .. })
+            QueryKind::Terms { terms, require_all, field_mask, .. }
                 if !require_all || terms.len() == 1 =>
             {
                 Item::Words { fields: field_mask, words: terms, group: true }
             }
-            Tree::One(QueryKind::Infix { needle, field_mask, .. }) => {
+            QueryKind::Infix { needle, field_mask, .. } => {
                 Item::Part { fields: field_mask, needle }
             }
             tree => Item::Other { tree, required },
@@ -812,16 +751,16 @@ impl<'q> Reader<'q> {
 }
 
 /// What a list means, `None` when it has nothing to look for.
-fn finish(mut list: List<'_>) -> Option<Tree> {
+fn finish(mut list: List<'_>) -> Option<QueryKind> {
     let none = parts_of(list.none, false);
-    let mut parts = Many { none, ..Many::default() };
+    let mut parts = Lists { none, ..Lists::default() };
     if list.runs.len() > 1 {
         let mut items = Vec::new();
         for run in list.runs {
             if run.and && run.items.len() > 1 {
                 let required = run.items.iter().any(Item::is_required);
                 let all = parts_of(run.items, true);
-                let tree = combine(Many { all, ..Many::default() });
+                let tree = combine(Lists { all, ..Lists::default() });
                 items.push(Item::Other { tree, required });
             } else {
                 items.extend(run.items);
@@ -844,7 +783,7 @@ fn finish(mut list: List<'_>) -> Option<Tree> {
         }
     }
     if parts.all.is_empty() && parts.any.is_empty() && parts.none.is_empty() {
-        return list.star.map(|_| Tree::One(QueryKind::MatchAll));
+        return list.star.map(|_| QueryKind::MatchAll);
     }
     Some(combine(parts))
 }
@@ -878,9 +817,9 @@ pub(crate) fn read<'q>(text: &'q str, names: &dyn FieldNames) -> Read<'q> {
     let whole = List::new(FieldMask::All, text, false);
     let mut reader = Reader { lists: vec![whole], first_note, words: Vec::new() };
     if too_deep {
-        let all = Tree::One(QueryKind::MatchAll);
-        let tree = (0..CUT_DEPTH)
-            .fold(all, |inner, _| Tree::Many(Many { all: vec![inner], ..Many::default() }));
+        let all = QueryKind::MatchAll;
+        let tree = (0..=MAX_DEPTH)
+            .fold(all, |inner, _| Lists { all: vec![inner], ..Lists::default() }.into_query(false));
         return Read {
             tree,
             exclude_terms: Vec::new(),
@@ -907,11 +846,11 @@ pub(crate) fn read<'q>(text: &'q str, names: &dyn FieldNames) -> Read<'q> {
     let field_mask = whole.fields;
     let tree = finish(whole).unwrap_or_else(|| {
         if everything {
-            return Tree::One(QueryKind::MatchAll);
+            return QueryKind::MatchAll;
         }
         reader.note(text.trim(), "it has no word to search for");
         let (terms, require_all) = (Vec::new(), false);
-        Tree::One(QueryKind::Terms { terms, require_all, field_mask, highlight: false })
+        QueryKind::Terms { terms, require_all, field_mask, highlight: false }
     });
     let Reader { first_note: note, words, .. } = reader;
     Read { tree, exclude_terms, note, words, simple, pieces: count }
@@ -952,6 +891,7 @@ fn pair_brackets<'q>(pieces: &mut Vec<Piece<'q>>, first_note: &mut Option<Note<'
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::combined::depth;
     use std::time::{Duration, Instant};
 
     /// Signs that open something and never close it must not be looked for again and again.
@@ -986,7 +926,7 @@ mod tests {
             let started = Instant::now();
             let read = read(&text, &BuiltIn);
             assert!(started.elapsed() < Duration::from_secs(5), "{open:?}");
-            assert!(depth(&read.tree) >= CUT_DEPTH, "{open:?}");
+            assert!(depth(&read.tree) > MAX_DEPTH, "{open:?}");
         }
     }
 }

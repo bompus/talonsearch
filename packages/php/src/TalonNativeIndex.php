@@ -349,7 +349,10 @@ final class TalonNativeIndex
     }
 
     /**
-     * @param array<string, mixed> $request
+     * `['kind' => 'combined', 'all' => [...], 'any' => [...], 'none' => [...], 'prefer' => [...]]` puts
+     * queries of any kind together. docs/searching.md lists the kinds.
+     *
+     * @param array<string, mixed> $request Structured SearchRequest with `query: { kind: ... }`
      * @return array<string, mixed>
      */
     public function searchStructured(array $request): array

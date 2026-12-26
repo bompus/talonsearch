@@ -590,6 +590,26 @@ class TalonPythonClientTest(unittest.TestCase):
                             with self.assertRaisesRegex(TalonHttpError, "`filter` must be an object"):
                                 http.sync("articles", [], filter=flt, allow_empty=True)
 
+                        # A phrase, a prefix and an excluded word in one search.
+                        def part(kind: str, **rest: Any) -> dict[str, Any]:
+                            return {"kind": kind, **rest}
+
+                        combined = part(
+                            "combined",
+                            all=[part("prefix", prefix="emb")],
+                            none=[part("phrase", terms=["no", "such", "phrase"])],
+                            prefer=[part("terms", terms=["embedded"])],
+                        )
+                        req = {"query": combined, "explain": True}
+                        hit = emb.search_structured(req)["hits"][0]
+                        parts = [p["part"] for p in hit["explanation"]["parts"]]
+                        self.assertEqual((hit["id"], parts), (10, ["emb*", "embedded"]))
+                        combined["none"] = combined["all"]
+                        self.assertEqual(emb.search_structured(req)["hits"], [])
+                        self.assertEqual(http.search_structured("articles", req)["hits"], [])
+                        with self.assertRaisesRegex(TalonHttpError, "needs something in"):
+                            http.search_structured("articles", {"query": {"kind": "combined"}})
+
                         # A tenant without a value never means every tenant.
                         http.create_index("tenants")
                         http.upsert("tenants", {"id": 1, "title": "embedded"})

@@ -672,7 +672,7 @@ fn rewrite_msearch(mapper: &DocMapper, v: &mut Value) -> Result<(), String> {
 fn bad_search(error: &str) -> String {
     let what = spelling_hint(error).unwrap_or_else(|| {
         format!(
-            "{error}. Expected {{\"q\":\"...\",\"limit\":20}} or {{\"query\":{{\"kind\":\"terms\"|\"phrase\"|\"prefix\"|\"infix\"|\"infix_terms\"|\"fuzzy\"|\"match_all\",...}}}}"
+            "{error}. Expected {{\"q\":\"...\",\"limit\":20}} or {{\"query\":{{\"kind\":\"terms\"|\"phrase\"|\"prefix\"|\"infix\"|\"infix_terms\"|\"fuzzy\"|\"combined\"|\"match_all\",...}}}}"
         )
     });
     format!("invalid search JSON: {what}")

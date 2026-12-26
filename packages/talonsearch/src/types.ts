@@ -179,7 +179,23 @@ export type QueryKind =
       field_mask?: FieldMask;
       highlight?: boolean;
     }
-  | { kind: "match_all" };
+  | { kind: "match_all" }
+  | CombinedQuery;
+
+/** Searches of any kind together: up to 32 parts, 8 deep. A phrase, a pattern or a list of words is one part. */
+export interface CombinedQuery {
+  kind: "combined";
+  /** Each must match. */
+  all?: QueryKind[];
+  /** If there are any, one or more must match. */
+  any?: QueryKind[];
+  /** None may match. */
+  none?: QueryKind[];
+  /** These raise a document that matches, and change nothing else. */
+  prefer?: QueryKind[];
+  /** Marks all parts. Only on the outermost one, not on a part. */
+  highlight?: boolean;
+}
 
 /** Structured search request accepted by `searchStructured` and `POST /indexes/:name/search`. */
 export interface SearchRequest {
@@ -290,6 +306,16 @@ export interface ScoreExplain {
   proximity_or_phrase_boost: number;
   matched_fields: string[];
   terms: TermExplain[];
+  /** For a combined search: what each part added. Together they are `total_score`. */
+  parts?: PartExplain[];
+}
+
+/** One part of a combined search, as it is typed. */
+export interface PartExplain {
+  part: string;
+  /** Whether the document has it. It adds nothing when the group around it does not match. */
+  matched: boolean;
+  score: number;
 }
 
 /** Single ranked search result hit. `D` is your document type and `Id` its ID type. */

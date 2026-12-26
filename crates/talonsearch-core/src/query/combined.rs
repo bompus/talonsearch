@@ -1,0 +1,1143 @@
+//! Finds what a combined search matches, `WINDOW` documents at a time.
+//!
+//! Each part finds its documents of a window among those that are still possible, the rarest
+//! required part first, so that phrases read the places of words in few documents. The same walk
+//! goes over segments and over the documents in memory.
+
+use super::cursor::InternalHit;
+use super::cursor::{drain_heap_sorted, push_top_k, Cutoff, PostingCursor, ScoredDoc, ScoredMeta};
+use super::filter::{filter_doc_bounds, select_sorted_docs, DocCollector};
+use super::plan::{Look, Part, Plan};
+use super::scorers::{ScoreWindow, SlotSet, MAX_BOOSTED_TERMS, WINDOW, WINDOW_LAST};
+use crate::checked::Checked;
+use crate::codec::{bm25f_score_from_qtf, from_whole_score, whole_score, DecodedPosBlock};
+use crate::doc::{FacetCounts, FieldMask, FieldWeights, FilterSpec, SortBy};
+use crate::memtable::{
+    best_weighted_proximity_masked, bm25f_weighted_score, count_field_tfs, has_pair_at_delta,
+    match_exact_phrase, match_phrase_with_slop, FacetCounter, L0Exclude, L0Hit, L0Memtable, L0Part,
+    L0Posting, Page, Wanted,
+};
+use crate::segment::{MmapSegment, SegmentTombstones};
+use bitpacking::{BitPacker, BitPacker4x};
+use roaring::RoaringBitmap;
+use std::cell::Cell;
+use std::collections::BinaryHeap;
+use std::sync::Arc;
+
+/// A part with more words than this reads its lists one after the other, a stretch of documents at
+/// a time, instead of all of them side by side. Each open list takes 1.3 KB.
+const MOST_OPEN: usize = if cfg!(test) { 3 } else { 64 };
+/// Documents in a stretch.
+const STRETCH: u32 = if cfg!(test) { 2 } else { 8 } * WINDOW as u32;
+/// Bounds are sums in another order than scores, and either can round. This is more than a sum of
+/// 1,024 words can round by.
+const SLACK: f64 = 1.000_1;
+
+/// The documents of a word, in rising order.
+trait List {
+    /// `u32::MAX` at the end.
+    fn doc(&self) -> u32;
+    /// Goes to the first document from `doc` on. Only forward.
+    fn seek(&mut self, doc: u32) -> u32;
+    fn next(&mut self) -> u32;
+    /// How often the word is in the document, packed with whether it is in the title or code.
+    fn tf(&mut self) -> u32;
+    fn idf(&self) -> f32;
+    /// Where the word is in the document.
+    fn places(&mut self, out: &mut Vec<u32>);
+    /// The highest score of a document in this window, and where the word can be in one: bit 0 for the
+    /// title or code, bit 1 for the title.
+    fn most(&mut self, base: u32, last: u32) -> (f32, u32);
+    /// The highest score of any document.
+    fn top(&self) -> f32;
+}
+
+const NO_BOUND: (u32, f32, u32) = (u32::MAX, 0.0, 0);
+
+/// A list of a segment.
+struct OnDisk<'a> {
+    cursor: PostingCursor<'a>,
+    bp: BitPacker4x,
+    positions: &'a Checked,
+    /// Made when places are read.
+    cache: Option<Box<DecodedPosBlock>>,
+    /// The window that `most` was asked for last, and its answer. The cursor cannot look back.
+    bound: (u32, f32, u32),
+}
+
+impl List for OnDisk<'_> {
+    #[inline]
+    fn doc(&self) -> u32 {
+        self.cursor.current_doc()
+    }
+
+    #[inline]
+    fn seek(&mut self, doc: u32) -> u32 {
+        self.cursor.advance_to(self.bp, doc)
+    }
+
+    #[inline]
+    fn next(&mut self) -> u32 {
+        self.cursor.next_doc(self.bp)
+    }
+
+    #[inline]
+    fn tf(&mut self) -> u32 {
+        self.cursor.current_packed_tf(self.bp)
+    }
+
+    #[inline]
+    fn idf(&self) -> f32 {
+        self.cursor.term_idf
+    }
+
+    fn places(&mut self, out: &mut Vec<u32>) {
+        let cache = self.cache.get_or_insert_default();
+        self.cursor.current_positions(self.bp, self.positions, cache, out);
+    }
+
+    fn most(&mut self, base: u32, last: u32) -> (f32, u32) {
+        if self.bound.0 == base {
+            return (self.bound.1, self.bound.2);
+        }
+        let (mut most, mut fields, mut at) = (0.0f32, 0, base);
+        while at <= last {
+            let (score, end) = self.cursor.shallow_seek_block_max(at);
+            most = most.max(score);
+            if score > 0.0 {
+                let block = self.cursor.shallow_block(at);
+                fields |= u32::from(block.has_title()) << 1 | u32::from(block.has_title_code());
+            }
+            if end == u32::MAX || (fields == 3 && most >= self.cursor.term_max_score) {
+                break;
+            }
+            at = end + 1;
+        }
+        self.bound = (base, most, fields);
+        (most, fields)
+    }
+
+    fn top(&self) -> f32 {
+        self.cursor.term_max_score
+    }
+}
+
+/// A list of the documents in memory.
+#[derive(Clone)]
+struct InMemory<'a> {
+    part: &'a L0Part<'a>,
+    rest: &'a [L0Posting],
+    idf: f32,
+}
+
+impl List for InMemory<'_> {
+    #[inline]
+    fn doc(&self) -> u32 {
+        self.rest.first().map_or(u32::MAX, |p| p.local_idx())
+    }
+
+    #[inline]
+    fn seek(&mut self, doc: u32) -> u32 {
+        // The next one is near for most.
+        let mut step = 1;
+        while self.rest.get(step).is_some_and(|p| p.local_idx() < doc) {
+            step *= 2;
+        }
+        let near = &self.rest[..self.rest.len().min(step + 1)];
+        self.rest = &self.rest[near.partition_point(|p| p.local_idx() < doc)..];
+        self.doc()
+    }
+
+    #[inline]
+    fn next(&mut self) -> u32 {
+        self.rest = self.rest.get(1..).unwrap_or_default();
+        self.doc()
+    }
+
+    #[inline]
+    fn tf(&mut self) -> u32 {
+        self.rest[0].packed_tf()
+    }
+
+    #[inline]
+    fn idf(&self) -> f32 {
+        self.idf
+    }
+
+    fn places(&mut self, out: &mut Vec<u32>) {
+        out.clear();
+        out.extend_from_slice(self.part.positions_of(&self.rest[0]));
+    }
+
+    fn most(&mut self, _base: u32, _last: u32) -> (f32, u32) {
+        (f32::INFINITY, 3)
+    }
+
+    fn top(&self) -> f32 {
+        f32::INFINITY
+    }
+}
+
+/// Which places of a word count, and how much.
+#[derive(Clone, Copy)]
+struct Weigh {
+    fields: FieldMask,
+    weights: Option<FieldWeights>,
+    scored: bool,
+}
+
+impl Weigh {
+    /// The score of a word in the document of its list, unless it is in no field that counts.
+    #[inline]
+    fn word(self, list: &mut impl List, places: &mut Vec<u32>) -> Option<f32> {
+        let tf = list.tf();
+        let maybe = match self.fields {
+            FieldMask::All | FieldMask::Body => true,
+            FieldMask::TitleAndCode | FieldMask::Code => tf & 1 != 0,
+            FieldMask::Title => tf & 2 != 0,
+        };
+        if !maybe {
+            return None;
+        }
+        if let Some(weights) = self.weights {
+            list.places(places);
+            let (title, code, body) = count_field_tfs(places);
+            let found = places.iter().any(|&p| self.fields.has(p));
+            let score = bm25f_weighted_score(list.idf(), title, code, body, weights);
+            return (found && score > 0.0).then_some(score);
+        }
+        let look = match self.fields {
+            FieldMask::Code => true,
+            // Without the title and the code, only the body is left.
+            FieldMask::Body => tf & 1 != 0,
+            _ => false,
+        };
+        if look {
+            list.places(places);
+            if !places.iter().any(|&p| self.fields.has(p)) {
+                return None;
+            }
+        }
+        Some(if self.scored { bm25f_score_from_qtf(list.idf(), tf) } else { 0.0 })
+    }
+
+    #[inline]
+    fn has(self, place: u32) -> bool {
+        self.fields.has(place) && self.weights.is_none_or(|w| w.has(place))
+    }
+
+    fn all_places(self) -> bool {
+        self.fields == FieldMask::All && self.weights.is_none()
+    }
+}
+
+/// The matches of a part with very many words, a stretch of documents at a time.
+struct Stretches<'a> {
+    bp: BitPacker4x,
+    metas: &'a [ScoredMeta],
+    postings: &'a Checked,
+    positions: &'a Checked,
+    /// For each word its first document after the stretch, and the first of them all.
+    next: Vec<u32>,
+    later: u32,
+    best: bool,
+    /// The highest score of any document.
+    top: f64,
+    /// The first document of the stretch, `u32::MAX` before the first.
+    start: u32,
+    seen: Vec<u64>,
+    scores: Vec<f32>,
+}
+
+impl Stretches<'_> {
+    fn read(&mut self, doc: u32, weigh: Weigh, places: &mut Vec<u32>) {
+        let start = doc / STRETCH * STRETCH;
+        if start == self.start {
+            return;
+        }
+        self.start = start;
+        self.seen.fill(0);
+        self.scores.fill(0.0);
+        let end = start + STRETCH;
+        let mut cache = None;
+        for (meta, next) in self.metas.iter().zip(&mut self.next) {
+            if *next >= end {
+                continue;
+            }
+            let cursor = PostingCursor::new(self.postings, *meta);
+            let (bp, positions) = (self.bp, self.positions);
+            let mut list = OnDisk { cursor, bp, positions, cache: cache.take(), bound: NO_BOUND };
+            let mut doc = list.seek(start.max(*next));
+            while doc < end {
+                if let Some(score) = weigh.word(&mut list, places) {
+                    let slot = (doc - start) as usize;
+                    self.seen[slot / 64] |= 1 << (slot % 64);
+                    let sum = &mut self.scores[slot];
+                    *sum = if self.best { sum.max(score) } else { *sum + score };
+                }
+                doc = list.next();
+            }
+            *next = doc;
+            cache = list.cache;
+        }
+        self.later = self.next.iter().copied().min().unwrap_or(u32::MAX);
+    }
+
+    /// No document before this one, from `from` on, matches.
+    fn next_doc(&self, from: u32) -> u32 {
+        if self.start == u32::MAX || from < self.start || from >= self.start + STRETCH {
+            return from.max(self.later);
+        }
+        let slot = (from - self.start) as usize;
+        let mut mask = u64::MAX << (slot % 64);
+        for (i, word) in self.seen.iter().enumerate().skip(slot / 64) {
+            if word & mask != 0 {
+                return self.start + i as u32 * 64 + (word & mask).trailing_zeros();
+            }
+            mask = u64::MAX;
+        }
+        self.later
+    }
+}
+
+/// The bonus for words close together, as in `scorers::Bonus`.
+struct Near<L> {
+    unit: f32,
+    /// The lists of the words once more, to read places in the few documents that have all.
+    lists: Vec<L>,
+}
+
+/// What is read of a part in one segment, or in one table in memory.
+enum Lists<'a, L> {
+    Open {
+        lists: Vec<L>,
+        best: bool,
+        near: Option<Near<L>>,
+    },
+    Stretches(Stretches<'a>),
+    /// Every word must be there. `order` has the rarest first.
+    Every {
+        lists: Vec<L>,
+        order: Vec<usize>,
+        slop: Option<u32>,
+        near: Option<f32>,
+        places: Vec<Vec<u32>>,
+    },
+}
+
+enum Node<'a, L> {
+    Part {
+        lists: Lists<'a, L>,
+        weigh: Weigh,
+    },
+    Everything,
+    Nothing,
+    Group {
+        all: Vec<Node<'a, L>>,
+        any: Vec<Node<'a, L>>,
+        none: Vec<Node<'a, L>>,
+        prefer: Vec<Node<'a, L>>,
+    },
+}
+
+/// A node and about how many entries of lists it reads.
+type Opened<'a, L> = (Node<'a, L>, u64);
+
+/// Opens the lists of a plan. `open` gives those of one part.
+fn open_plan<'a, L>(
+    plan: &'a Plan,
+    open: &mut impl FnMut(&'a Part) -> Opened<'a, L>,
+) -> Opened<'a, L> {
+    let Plan::Group { all, any, none, prefer } = plan else {
+        return match plan {
+            Plan::Part(part) => open(part),
+            Plan::Everything => (Node::Everything, u64::MAX),
+            _ => (Node::Nothing, 0),
+        };
+    };
+    let many = |list: &'a [Plan], open: &mut _| {
+        let mut out: Vec<Opened<'a, L>> = list.iter().map(|p| open_plan(p, open)).collect();
+        let nothing = out.iter().any(|n| matches!(n.0, Node::Nothing));
+        out.retain(|n| !matches!(n.0, Node::Nothing));
+        out.sort_by_key(|n| n.1);
+        let cost = out.iter().fold(0u64, |sum, n| sum.saturating_add(n.1));
+        let least = out.first().map_or(0, |n| n.1);
+        (out.into_iter().map(|n| n.0).collect::<Vec<_>>(), nothing, least, cost)
+    };
+    let (mut required, nothing, least, _) = many(all, open);
+    if nothing {
+        return (Node::Nothing, 0);
+    }
+    let (mut choice, _, _, sum) = many(any, open);
+    if choice.is_empty() && !any.is_empty() {
+        return (Node::Nothing, 0);
+    }
+    let mut cost = if all.is_empty() { sum } else { least };
+    if !required.is_empty() && !choice.is_empty() {
+        let any = std::mem::take(&mut choice);
+        let choice = Node::Group { all: Vec::new(), any, none: Vec::new(), prefer: Vec::new() };
+        let at = if sum < least { 0 } else { required.len() };
+        required.insert(at, choice);
+        cost = cost.min(sum);
+    }
+    let (none, prefer) = (many(none, open).0, many(prefer, open).0);
+    (Node::Group { all: required, any: choice, none, prefer }, cost)
+}
+
+/// The matches of a node in one window. A sum counts only where `seen` has its bit.
+struct Found {
+    seen: SlotSet,
+    sums: Vec<u128>,
+}
+
+impl Found {
+    fn new() -> Self {
+        Self { seen: SlotSet::default(), sums: vec![0; WINDOW] }
+    }
+
+    #[inline]
+    fn give(&mut self, slot: usize, score: u128) {
+        if self.seen.has(slot) {
+            self.sums[slot] += score;
+        } else {
+            self.seen.insert(slot);
+            self.sums[slot] = score;
+        }
+    }
+}
+
+/// Buffers that are used again for every window.
+#[derive(Default)]
+struct Reader {
+    spare: Vec<Found>,
+    window: ScoreWindow,
+    places: Vec<u32>,
+    all_places: Vec<Vec<u32>>,
+    parts: Vec<f32>,
+}
+
+impl Reader {
+    fn take(&mut self) -> Found {
+        let mut found = self.spare.pop().unwrap_or_else(Found::new);
+        found.seen = SlotSet::default();
+        found
+    }
+
+    /// No document before this one, from `from` on, matches.
+    fn next<L: List>(node: &mut Node<'_, L>, from: u32) -> u32 {
+        match node {
+            Node::Everything => from,
+            Node::Nothing => u32::MAX,
+            Node::Part { lists, .. } => match lists {
+                Lists::Open { lists, .. } => {
+                    lists.iter_mut().map(|l| l.seek(from)).min().unwrap_or(u32::MAX)
+                }
+                Lists::Stretches(s) => s.next_doc(from),
+                Lists::Every { lists, order, .. } => {
+                    let mut at = from;
+                    for &i in &*order {
+                        at = at.max(lists[i].seek(at));
+                    }
+                    at
+                }
+            },
+            Node::Group { all, any, .. } => {
+                if all.is_empty() {
+                    return any.iter_mut().map(|n| Self::next(n, from)).min().unwrap_or(from);
+                }
+                all.iter_mut().fold(from, |at, n| at.max(Self::next(n, at)))
+            }
+        }
+    }
+
+    /// No document of the window scores more than this.
+    fn most<L: List>(node: &mut Node<'_, L>, base: u32, last: u32) -> f64 {
+        match node {
+            Node::Everything | Node::Nothing => 0.0,
+            Node::Part { weigh, .. } if !weigh.scored => 0.0,
+            // The bounds are for the weights that the index was built with.
+            Node::Part { weigh: Weigh { weights: Some(_), .. }, .. } => f64::INFINITY,
+            Node::Part { lists, .. } => match lists {
+                // Reading the bounds of many lists takes longer than it saves.
+                Lists::Open { lists, best: true, .. } if lists.len() > 8 => {
+                    lists.iter().map(|l| f64::from(l.top())).fold(0.0, f64::max)
+                }
+                Lists::Open { lists, best: true, .. } => {
+                    lists.iter_mut().map(|l| f64::from(l.most(base, last).0)).fold(0.0, f64::max)
+                }
+                Lists::Open { lists, near, .. } => {
+                    let (sum, bonus) = most_together(lists, base, last);
+                    sum + near.as_ref().map_or(0.0, |n| f64::from(n.unit) * bonus)
+                }
+                Lists::Stretches(s) => s.top,
+                Lists::Every { lists, slop, near, .. } => {
+                    let (sum, bonus) = most_together(lists, base, last);
+                    match (slop, near) {
+                        // In the title a phrase counts more.
+                        (Some(_), _) if bonus >= 3.0 => sum * 2.5,
+                        (_, Some(unit)) => sum + f64::from(*unit) * bonus,
+                        _ => sum,
+                    }
+                }
+            },
+            Node::Group { all, any, prefer, .. } => {
+                all.iter_mut().chain(any).chain(prefer).map(|n| Self::most(n, base, last)).sum()
+            }
+        }
+    }
+
+    /// Finds the matches among `within`. One that scores `cut` or less may be left out.
+    fn find<L: List>(
+        &mut self,
+        node: &mut Node<'_, L>,
+        base: u32,
+        last: u32,
+        within: &SlotSet,
+        cut: f64,
+    ) -> Found {
+        let mut out = self.take();
+        match node {
+            Node::Nothing => {}
+            Node::Everything => within.each(|slot| out.give(slot, 0)),
+            Node::Part { lists: Lists::Open { lists, best, near }, weigh } => {
+                for list in &mut *lists {
+                    self.scan(list, *weigh, *best, base, last, within);
+                }
+                let (window, all) = (&mut self.window, &mut self.all_places);
+                window.drain(|slot, mut score, words, fields| {
+                    let slot = slot as usize;
+                    if let Some(near) = near.as_mut().filter(|_| words as usize == lists.len()) {
+                        let most = 1.0 + fields.count_ones() as f32;
+                        if f64::from(score + near.unit * most) * SLACK <= cut {
+                            return;
+                        }
+                        for list in &mut near.lists {
+                            list.seek(base + slot as u32);
+                        }
+                        score += near.unit * closeness(&mut near.lists, all);
+                    }
+                    out.give(slot, whole_score(score));
+                });
+            }
+            Node::Part { lists: Lists::Stretches(all), weigh } => {
+                all.read(base, *weigh, &mut self.places);
+                let first = (base - all.start) as usize;
+                within.each(|slot| {
+                    let at = first + slot;
+                    if all.seen[at / 64] >> (at % 64) & 1 != 0 {
+                        out.give(slot, whole_score(all.scores[at]));
+                    }
+                });
+            }
+            Node::Part { lists: Lists::Every { lists, order, slop, near, places }, weigh } => {
+                let mut hit = |lists: &mut [L], slot| {
+                    let score = match slop {
+                        None => self.words(lists, *weigh, *near, places, cut),
+                        Some(slop) => phrase(lists, order, *slop, places, *weigh, cut),
+                    };
+                    if let Some(score) = score {
+                        out.give(slot, whole_score(score));
+                    }
+                };
+                each_with_all(lists, order, base, last, within, &mut hit);
+            }
+            Node::Group { all, any, none, prefer } => {
+                self.group([all, any, none, prefer], base, last, within, cut, &mut out);
+            }
+        }
+        out
+    }
+
+    /// Adds the scores of one list to the window, where `within` has the document.
+    #[inline]
+    fn scan<L: List>(
+        &mut self,
+        list: &mut L,
+        weigh: Weigh,
+        best: bool,
+        base: u32,
+        last: u32,
+        within: &SlotSet,
+    ) {
+        let Some(first) = within.first_from(0) else { return };
+        let mut doc = list.seek(base + first as u32);
+        while doc <= last {
+            let slot = (doc - base) as usize;
+            if within.has(slot) {
+                if let Some(score) = weigh.word(list, &mut self.places) {
+                    if best {
+                        self.window.raise(slot, score);
+                    } else {
+                        let fields = list.tf();
+                        self.window.add(slot, score, fields);
+                    }
+                }
+                doc = list.next();
+            } else {
+                match within.first_from(slot + 1) {
+                    Some(next) => doc = list.seek(base + next as u32),
+                    None => return,
+                }
+            }
+        }
+    }
+
+    /// The score of a document that has every word, if each is in a field that counts.
+    fn words<L: List>(
+        &mut self,
+        lists: &mut [L],
+        weigh: Weigh,
+        near: Option<f32>,
+        places: &mut Vec<Vec<u32>>,
+        cut: f64,
+    ) -> Option<f32> {
+        self.parts.clear();
+        let mut fields = 3;
+        for list in &mut *lists {
+            self.parts.push(weigh.word(list, &mut self.places)?);
+            fields &= list.tf();
+        }
+        let score = self.parts.iter().sum::<f32>();
+        let Some(unit) = near else { return Some(score) };
+        if f64::from(score + unit * (1.0 + fields.count_ones() as f32)) * SLACK <= cut {
+            return None;
+        }
+        Some(score + unit * closeness(lists, places))
+    }
+
+    fn group<L: List>(
+        &mut self,
+        [all, any, none, prefer]: [&mut Vec<Node<'_, L>>; 4],
+        base: u32,
+        last: u32,
+        within: &SlotSet,
+        cut: f64,
+        out: &mut Found,
+    ) {
+        // What the other parts can add to each one.
+        let bounded = cut > 0.0 && !all.is_empty();
+        let mut others: Vec<f64> = Vec::new();
+        let mut raise = 0.0;
+        if cut > 0.0 {
+            raise = prefer.iter_mut().map(|n| Self::most(n, base, last)).sum::<f64>();
+        }
+        if bounded {
+            others.extend(all.iter_mut().map(|n| Self::most(n, base, last)));
+            let sum = others.iter().sum::<f64>() + raise;
+            for most in &mut others {
+                *most = sum - *most;
+            }
+        }
+        out.seen = *within;
+        for (i, node) in all.iter_mut().enumerate() {
+            let cut = if bounded { cut - others[i] } else { f64::MIN };
+            let found = self.find(node, base, last, &out.seen, cut);
+            found.seen.each(|slot| {
+                let before = if i == 0 { 0 } else { out.sums[slot] };
+                out.sums[slot] = before + found.sums[slot];
+            });
+            out.seen = found.seen;
+            self.spare.push(found);
+            if out.seen.is_empty() {
+                return;
+            }
+        }
+        if all.is_empty() {
+            out.seen = SlotSet::default();
+            for node in any {
+                let found = self.find(node, base, last, within, f64::MIN);
+                found.seen.each(|slot| out.give(slot, found.sums[slot]));
+                self.spare.push(found);
+            }
+        }
+        if cut > 0.0 && raise < cut {
+            let seen = out.seen;
+            let least = cut - raise;
+            seen.each(|slot| {
+                if f64::from(from_whole_score(out.sums[slot])) * SLACK <= least {
+                    out.seen.remove(slot);
+                }
+            });
+        }
+        for node in none {
+            if out.seen.is_empty() {
+                return;
+            }
+            let found = self.find(node, base, last, &out.seen, f64::MIN);
+            out.seen.subtract(&found.seen);
+            self.spare.push(found);
+        }
+        for node in prefer {
+            if out.seen.is_empty() {
+                return;
+            }
+            let found = self.find(node, base, last, &out.seen, f64::MIN);
+            found.seen.each(|slot| out.sums[slot] += found.sums[slot]);
+            self.spare.push(found);
+        }
+    }
+
+    /// Finds the score of each node for some documents, which are in order and each with the place of
+    /// its scores.
+    fn score_each<L: List>(
+        &mut self,
+        mut nodes: Vec<Node<'_, L>>,
+        docs: Vec<(u32, usize)>,
+        scores: &mut [Vec<(bool, f32)>],
+    ) {
+        for docs in docs.chunk_by(|a, b| a.0 & !WINDOW_LAST == b.0 & !WINDOW_LAST) {
+            let base = docs[0].0 & !WINDOW_LAST;
+            let within = window_of(docs.iter().map(|d| d.0), base);
+            for (part, node) in nodes.iter_mut().enumerate() {
+                let found = self.find(node, base, base + WINDOW_LAST, &within, f64::MIN);
+                for &(doc, of) in docs {
+                    let slot = (doc - base) as usize;
+                    if found.seen.has(slot) {
+                        scores[of][part] = (true, from_whole_score(found.sums[slot]));
+                    }
+                }
+                self.spare.push(found);
+            }
+        }
+    }
+
+    /// Calls `hit` with each match from `lo` to `hi`. `allowed` gives the documents of a window that
+    /// may match, and `next` the first of them from a document on. `cut` is the score to beat.
+    fn walk<L: List>(
+        &mut self,
+        root: &mut Node<'_, L>,
+        (lo, hi): (u32, u32),
+        next: impl Fn(u32) -> Option<u32>,
+        allowed: impl Fn(u32, u32) -> SlotSet,
+        cut: impl Fn() -> f32,
+        mut hit: impl FnMut(u32, u128),
+    ) {
+        let mut from = lo;
+        while from <= hi {
+            let at = Self::next(root, from);
+            let Some(at) = (at <= hi).then(|| next(at)).flatten().filter(|at| *at <= hi) else {
+                return;
+            };
+            let base = at & !WINDOW_LAST;
+            let last = hi.min(base + WINDOW_LAST);
+            from = last.saturating_add(1);
+            let cut = f64::from(cut());
+            if cut > 0.0 && Self::most(root, base, last) * SLACK <= cut {
+                continue;
+            }
+            let cut = if cut > 0.0 { cut / SLACK } else { f64::MIN };
+            let within = allowed(at, last);
+            let found = self.find(root, base, last, &within, cut);
+            found.seen.each(|slot| hit(base + slot as u32, found.sums[slot]));
+            self.spare.push(found);
+        }
+    }
+}
+
+/// How much closeness counts in the document of all `lists`: up to 3 in the title, 2 in the code and 1
+/// in the body.
+fn closeness<L: List>(lists: &mut [L], places: &mut Vec<Vec<u32>>) -> f32 {
+    places.resize_with(places.len().max(lists.len()), Vec::new);
+    let mut slices = [&[][..]; MAX_BOOSTED_TERMS];
+    for ((list, places), slice) in lists.iter_mut().zip(places).zip(&mut slices) {
+        list.places(places);
+        *slice = places;
+    }
+    best_weighted_proximity_masked(&slices[..lists.len()], 0b111).unwrap_or(0.0)
+}
+
+/// The highest sum that documents of a window have for all `lists`, and the highest closeness.
+fn most_together<L: List>(lists: &mut [L], base: u32, last: u32) -> (f64, f64) {
+    let (mut sum, mut fields, mut all) = (0.0, 3, true);
+    for list in lists {
+        let (most, in_fields) = list.most(base, last);
+        sum += f64::from(most);
+        fields &= in_fields;
+        all &= most > 0.0;
+    }
+    (sum, if all { f64::from(1 + fields.count_ones()) } else { 0.0 })
+}
+
+/// Calls `hit` for each document in `within` that all lists have.
+fn each_with_all<L: List>(
+    lists: &mut [L],
+    order: &[usize],
+    base: u32,
+    last: u32,
+    within: &SlotSet,
+    hit: &mut impl FnMut(&mut [L], usize),
+) {
+    let mut slot = within.first_from(0);
+    'docs: while let Some(at) = slot {
+        let doc = base + at as u32;
+        for &i in order {
+            let next = lists[i].seek(doc);
+            if next > last {
+                return;
+            }
+            if next > doc {
+                slot = within.first_from((next - base) as usize);
+                continue 'docs;
+            }
+        }
+        hit(lists, at);
+        slot = within.first_from(at + 1);
+    }
+}
+
+/// The score of a document that has every word of a phrase, if they stand together there.
+fn phrase<L: List>(
+    lists: &mut [L],
+    order: &[usize],
+    slop: u32,
+    places: &mut [Vec<u32>],
+    weigh: Weigh,
+    cut: f64,
+) -> Option<f32> {
+    let (mut score, mut flags) = (0.0f32, 3u32);
+    for list in lists.iter_mut() {
+        let tf = list.tf();
+        score += bm25f_score_from_qtf(list.idf(), tf);
+        flags &= tf;
+    }
+    let maybe = match weigh.fields {
+        FieldMask::Title => flags & 2 != 0,
+        FieldMask::TitleAndCode | FieldMask::Code => flags & 1 != 0,
+        FieldMask::All | FieldMask::Body => true,
+    };
+    // Bit 1 says that every word is in the title.
+    let most = if flags & 2 != 0 { score * 2.5 } else { score };
+    if !maybe || (weigh.weights.is_none() && f64::from(most) * SLACK <= cut) {
+        return None;
+    }
+    let mut weighted = 0.0f32;
+    if let Some(weights) = weigh.weights {
+        for list in lists.iter_mut() {
+            // Words outside the wanted fields count too.
+            list.places(&mut places[0]);
+            let (title, code, body) = count_field_tfs(&places[0]);
+            weighted += bm25f_weighted_score(list.idf(), title, code, body, weights);
+        }
+        score = weighted;
+    }
+    for (n, &i) in order.iter().enumerate() {
+        lists[i].places(&mut places[i]);
+        if !weigh.all_places() {
+            places[i].retain(|&p| weigh.has(p));
+        }
+        if places[i].is_empty() {
+            return None;
+        }
+        if n == 1 && slop == 0 && order.len() > 2 {
+            let (a, b) = (order[0], order[1]);
+            if !has_pair_at_delta(&places[a], &places[b], b as i32 - a as i32) {
+                return None;
+            }
+        }
+    }
+    let mut few = [&[][..]; 16];
+    let many: Vec<&[u32]>;
+    let found = if let Some(few) = few.get_mut(..places.len()) {
+        few.iter_mut().zip(&*places).for_each(|(to, list)| *to = list);
+        &*few
+    } else {
+        many = places.iter().map(Vec::as_slice).collect();
+        &many
+    };
+    let (in_title, _) =
+        if slop == 0 { match_exact_phrase(found) } else { match_phrase_with_slop(found, slop) }?;
+    Some(if in_title { score * 2.5 } else { score })
+}
+
+/// Opens the lists of a part in one segment.
+fn open_on_disk<'a>(seg: &'a MmapSegment, at: usize, part: &'a Part) -> Opened<'a, OnDisk<'a>> {
+    let bp = BitPacker4x::new();
+    let metas = &part.segments[at];
+    if metas.is_empty() {
+        return (Node::Nothing, 0);
+    }
+    let weigh = Weigh { fields: part.fields, weights: part.weights, scored: part.scored };
+    let cost = metas.iter().map(|m| u64::from(m.meta.df));
+    let open = |m: &ScoredMeta| OnDisk {
+        cursor: PostingCursor::new(&seg.postings, *m),
+        bp,
+        positions: &seg.positions,
+        cache: None,
+        bound: NO_BOUND,
+    };
+    let (lists, cost) = match part.look {
+        Look::Every | Look::Phrase { .. } => {
+            let mut order: Vec<usize> = (0..metas.len()).collect();
+            order.sort_by_key(|&i| metas[i].meta.df);
+            let slop = if let Look::Phrase { slop } = part.look { Some(slop) } else { None };
+            // Reading places takes longer than reading documents.
+            let least = cost.min().unwrap_or(0) * if slop.is_some() { 8 } else { 1 };
+            let places = vec![Vec::new(); if slop.is_some() { metas.len() } else { 0 }];
+            let lists = metas.iter().map(open).collect();
+            (Lists::Every { lists, order, slop, near: part.near, places }, least)
+        }
+        look if metas.len() <= MOST_OPEN || part.near.is_some() => {
+            let lists = metas.iter().map(open).collect();
+            // Only documents with every word get the bonus.
+            let near = part.near.filter(|_| metas.len() == part.stems.len());
+            let near = near.map(|unit| Near { unit, lists: metas.iter().map(open).collect() });
+            (Lists::Open { lists, best: look == Look::Best, near }, cost.sum())
+        }
+        look => {
+            let best = look == Look::Best;
+            let tops = metas.iter().map(|m| f64::from(m.max_score));
+            let stretches = Stretches {
+                bp,
+                metas,
+                postings: &seg.postings,
+                positions: &seg.positions,
+                next: vec![0; metas.len()],
+                later: 0,
+                best,
+                top: if best { tops.fold(0.0, f64::max) } else { tops.sum() },
+                start: u32::MAX,
+                seen: vec![0; STRETCH as usize / 64],
+                scores: vec![0.0; STRETCH as usize],
+            };
+            (Lists::Stretches(stretches), cost.sum())
+        }
+    };
+    (Node::Part { lists, weigh }, cost)
+}
+
+/// The same in one of the tables in memory.
+fn open_in_memory<'a>(table: &'a L0Part<'a>, part: &'a Part) -> Opened<'a, InMemory<'a>> {
+    let weigh = Weigh { fields: part.fields, weights: part.weights, scored: part.scored };
+    let open = |(stem, &idf): (&String, &f32)| {
+        let rest = table.postings.get(stem)?.as_slice();
+        Some(InMemory { part: table, rest, idf })
+    };
+    let lists = part.stems.iter().zip(&part.idfs).map(open);
+    let each = matches!(part.look, Look::Every | Look::Phrase { .. });
+    let lists: Vec<InMemory<'a>> = if each {
+        lists.collect::<Option<_>>().unwrap_or_default()
+    } else {
+        lists.flatten().collect()
+    };
+    if lists.is_empty() {
+        return (Node::Nothing, 0);
+    }
+    let cost = lists.iter().map(|l| l.rest.len() as u64);
+    let (cost, least) = (cost.clone().sum(), cost.min().unwrap_or(0));
+    if !each {
+        let near = part.near.filter(|_| lists.len() == part.stems.len());
+        let near = near.map(|unit| Near { unit, lists: lists.clone() });
+        let lists = Lists::Open { lists, best: part.look == Look::Best, near };
+        return (Node::Part { lists, weigh }, cost);
+    }
+    let mut order: Vec<usize> = (0..lists.len()).collect();
+    order.sort_by_key(|&i| lists[i].rest.len());
+    let slop = if let Look::Phrase { slop } = part.look { Some(slop) } else { None };
+    let places = vec![Vec::new(); if slop.is_some() { lists.len() } else { 0 }];
+    (
+        Node::Part { lists: Lists::Every { lists, order, slop, near: part.near, places }, weigh },
+        least,
+    )
+}
+
+fn window_of(docs: impl Iterator<Item = u32>, base: u32) -> SlotSet {
+    let mut slots = SlotSet::default();
+    docs.for_each(|doc| slots.insert((doc - base) as usize));
+    slots
+}
+
+/// The best matches of one segment, and how many there are.
+#[expect(clippy::too_many_arguments, reason = "as every scorer of a segment")]
+pub(super) fn search_segment(
+    seg: &MmapSegment,
+    at: usize,
+    plan: &Plan,
+    sort_by: SortBy,
+    filter_bm: Option<&RoaringBitmap>,
+    filter_range: Option<(u32, u32)>,
+    tombstones: &SegmentTombstones,
+    limit: usize,
+    start: Cutoff<'_>,
+    count_all: bool,
+    facet_bm_out: Option<&mut Option<RoaringBitmap>>,
+) -> (Vec<ScoredDoc>, u64) {
+    let (lo, hi) = filter_doc_bounds(filter_bm, filter_range).unwrap_or((0, u32::MAX));
+    let hi = hi.min(seg.meta.doc_count - 1);
+    let (mut root, _) = open_plan(plan, &mut |part| open_on_disk(seg, at, part));
+    let mut reader = Reader::default();
+    let by_score = sort_by == SortBy::Relevance;
+    let collect = facet_bm_out.is_some() || !by_score;
+    let mut matched = collect.then(|| DocCollector::new(seg, u64::MAX));
+    let mut heap: BinaryHeap<ScoredDoc> = BinaryHeap::with_capacity(limit + 1);
+    let (threshold, mut total) = (Cell::new(0.0f32), 0);
+    let gone = !tombstones.is_empty();
+    reader.walk(
+        &mut root,
+        (lo, hi),
+        |doc| filter_bm.map_or(Some(doc), |bm| bm.range(doc..).next()),
+        |from, last| {
+            let base = from & !WINDOW_LAST;
+            match filter_bm {
+                Some(bm) => window_of(bm.range(from..=last), base),
+                None => SlotSet::range(from.max(lo) - base, last - base),
+            }
+        },
+        || {
+            threshold.set(threshold.get().max(start.now()));
+            if count_all {
+                0.0
+            } else {
+                threshold.get()
+            }
+        },
+        |doc, sum| {
+            if gone && tombstones.contains(doc) {
+                return;
+            }
+            total += 1;
+            if let Some(matched) = &mut matched {
+                matched.insert(doc);
+            }
+            if by_score {
+                let score = from_whole_score(sum);
+                let mut least = threshold.get();
+                push_top_k(&mut heap, &mut least, limit, doc, score, None, true);
+                threshold.set(least);
+                start.offer(score);
+            }
+        },
+    );
+    let matched = matched.map(DocCollector::into_bitmap);
+    let docs = match &matched {
+        Some(matched) if !by_score => select_sorted_docs(seg, matched, None, sort_by, limit),
+        _ => drain_heap_sorted(heap),
+    };
+    if let (Some(out), Some(matched)) = (facet_bm_out, matched) {
+        *out = Some(matched);
+    }
+    (docs, total)
+}
+
+/// The best matches in memory, and how many there are.
+pub(super) fn search_memory(
+    l0: &L0Memtable,
+    plan: &Plan,
+    filter: &FilterSpec,
+    exclude: L0Exclude<'_>,
+    sort_by: SortBy,
+    limit: usize,
+    facets_out: Option<&mut FacetCounts>,
+) -> (Vec<L0Hit>, u64) {
+    let tables = l0.read();
+    let (mut page, mut total) = (Page::new(sort_by, limit), 0);
+    let mut facets = facets_out.is_some().then(FacetCounter::default);
+    for table in tables.iter() {
+        let Some(hi) = (table.docs.len() as u32).checked_sub(1) else { continue };
+        let wanted = Wanted::new(table, filter, exclude, FieldMask::All, None);
+        let (mut root, _) = open_plan(plan, &mut |part| open_in_memory(table, part));
+        Reader::default().walk(
+            &mut root,
+            (0, hi),
+            Some,
+            |from, last| SlotSet::range(from & WINDOW_LAST, last & WINDOW_LAST),
+            || 0.0,
+            |place, sum| {
+                if !wanted.allows(place) {
+                    return;
+                }
+                total += 1;
+                let doc = &table.docs[place as usize].doc;
+                if let Some(facets) = &mut facets {
+                    facets.add(doc);
+                }
+                page.offer(table.base + place, doc, from_whole_score(sum), None);
+            },
+        );
+    }
+    if let (Some(out), Some(facets)) = (facets_out, facets) {
+        *out = facets.finish();
+    }
+    (page.finish(), total)
+}
+
+/// Every part of a plan, those that are left out as well.
+fn parts_in<'a>(plan: &'a Plan, out: &mut Vec<&'a Part>) {
+    match plan {
+        Plan::Part(part) => out.push(part),
+        Plan::Everything | Plan::Nothing => {}
+        Plan::Group { all, any, none, prefer } => {
+            for plan in all.iter().chain(any).chain(none).chain(prefer) {
+                parts_in(plan, out);
+            }
+        }
+    }
+}
+
+/// Whether a document matches, by what is known of its parts, which `scores` has in the order of
+/// `parts_in`. Parts of a group that does not match give nothing.
+fn credit(plan: &Plan, scores: &mut std::slice::IterMut<'_, (bool, f32)>) -> bool {
+    match plan {
+        Plan::Part(_) => scores.next().is_some_and(|s| s.0),
+        Plan::Everything => true,
+        Plan::Nothing => false,
+        Plan::Group { all, any, none, prefer } => {
+            let mut parts = Vec::new();
+            all.iter().chain(any).chain(none).chain(prefer).for_each(|p| parts_in(p, &mut parts));
+            let (own, rest) = std::mem::take(scores).into_slice().split_at_mut(parts.len());
+            *scores = rest.iter_mut();
+            let mut own_scores = own.iter_mut();
+            // All are asked, because each takes its scores.
+            let mut count = |list: &[Plan]| {
+                list.iter().map(|p| credit(p, &mut own_scores)).filter(|matches| *matches).count()
+            };
+            let (in_all, in_any, in_none) = (count(all), count(any), count(none));
+            count(prefer);
+            let matches = in_all == all.len() && (any.is_empty() || in_any > 0) && in_none == 0;
+            if !matches {
+                for (_, score) in own {
+                    *score = 0.0;
+                }
+            }
+            matches
+        }
+    }
+}
+
+/// For each hit whether it has each part that is not left out, and what the part adds to its score.
+pub(super) fn score_parts(
+    plan: &Plan,
+    segments: &[Arc<MmapSegment>],
+    l0: &L0Memtable,
+    page: &[InternalHit],
+) -> Vec<Vec<(bool, f32)>> {
+    let mut parts = Vec::new();
+    parts_in(plan, &mut parts);
+    let mut scores = vec![vec![(false, 0.0f32); parts.len()]; page.len()];
+    // The hits of each segment in the order of its documents, which lists are read in.
+    let mut order: Vec<usize> = (0..page.len()).collect();
+    order.sort_unstable_by_key(|&i| (page[i].seg_idx, page[i].internal_doc));
+    let mut reader = Reader::default();
+    let tables = l0.read();
+    for hits in order.chunk_by(|&a, &b| page[a].seg_idx == page[b].seg_idx) {
+        let at = page[hits[0]].seg_idx;
+        if let Some(seg) = segments.get(at) {
+            let nodes = parts.iter().map(|p| open_on_disk(seg, at, p).0);
+            let hits = hits.iter().map(|&i| (page[i].internal_doc, i));
+            reader.score_each(nodes.collect(), hits.collect(), &mut scores);
+            continue;
+        }
+        for table in tables.iter() {
+            let places = table.base..table.base + table.docs.len() as u32;
+            let nodes = parts.iter().map(|p| open_in_memory(table, p).0);
+            let here = hits.iter().filter(|&&i| places.contains(&page[i].internal_doc));
+            let hits = here.map(|&i| (page[i].internal_doc - table.base, i));
+            reader.score_each(nodes.collect(), hits.collect(), &mut scores);
+        }
+    }
+    for scores in &mut scores {
+        credit(plan, &mut scores.iter_mut());
+        let mut shown = parts.iter().map(|p| p.scored);
+        scores.retain(|_| shown.next() == Some(true));
+    }
+    scores
+}

@@ -86,7 +86,7 @@ impl L0Posting {
         self.place_and_tf >> 8
     }
 
-    const fn packed_tf(self) -> u32 {
+    pub(crate) const fn packed_tf(self) -> u32 {
         self.place_and_tf & 0xFF
     }
 
@@ -137,7 +137,7 @@ pub struct L0Inner {
 }
 
 impl L0Inner {
-    fn positions_of<'a>(&'a self, p: &'a L0Posting) -> &'a [u32] {
+    pub(crate) fn positions_of<'a>(&'a self, p: &'a L0Posting) -> &'a [u32] {
         if p.at & L0Posting::MANY == 0 {
             return std::slice::from_ref(&p.at);
         }
@@ -1807,7 +1807,7 @@ pub(crate) fn canonical_key(doc: &DocInput) -> CanonicalKey {
 }
 
 /// The best `limit` hits so far, in the order asked for.
-struct Page {
+pub(crate) struct Page {
     sort_by: SortBy,
     limit: usize,
     hits: Vec<(L0Hit, CanonicalKey)>,
@@ -1816,7 +1816,7 @@ struct Page {
 }
 
 impl Page {
-    const fn new(sort_by: SortBy, limit: usize) -> Self {
+    pub(crate) const fn new(sort_by: SortBy, limit: usize) -> Self {
         Self { sort_by, limit, hits: Vec::new(), last: None }
     }
 
@@ -1838,7 +1838,7 @@ impl Page {
     }
 
     #[inline]
-    fn offer(&mut self, slot: u32, doc: &DocInput, score: f32, body_pos: Option<u32>) {
+    pub(crate) fn offer(&mut self, slot: u32, doc: &DocInput, score: f32, body_pos: Option<u32>) {
         if !self.takes(score) {
             return;
         }
@@ -1865,7 +1865,7 @@ impl Page {
         }
     }
 
-    fn finish(mut self) -> Vec<L0Hit> {
+    pub(crate) fn finish(mut self) -> Vec<L0Hit> {
         self.cut();
         let mut hits = std::mem::take(&mut self.hits);
         hits.sort_by(|a, b| self.order(a, b));
@@ -1875,7 +1875,7 @@ impl Page {
 
 /// Counts the documents of each value that a search can be narrowed to.
 #[derive(Default)]
-struct FacetCounter<'a> {
+pub(crate) struct FacetCounter<'a> {
     tenants: FxHashMap<u32, u64>,
     statuses: FxHashMap<&'a str, u64>,
     categories: FxHashMap<&'a str, u64>,
@@ -1883,7 +1883,7 @@ struct FacetCounter<'a> {
 }
 
 impl<'a> FacetCounter<'a> {
-    fn add(&mut self, doc: &'a DocInput) {
+    pub(crate) fn add(&mut self, doc: &'a DocInput) {
         *self.tenants.entry(doc.tenant_id).or_default() += 1;
         *self.statuses.entry(&doc.status).or_default() += 1;
         *self.categories.entry(&doc.category).or_default() += 1;
@@ -1891,7 +1891,7 @@ impl<'a> FacetCounter<'a> {
     }
 
     /// In order, without the documents that have no value.
-    fn finish(self) -> FacetCounts {
+    pub(crate) fn finish(self) -> FacetCounts {
         fn sorted<K: Ord + Default, T>(
             counts: FxHashMap<K, u64>,
             own: impl Fn(K) -> T,
@@ -1911,7 +1911,7 @@ impl<'a> FacetCounter<'a> {
 }
 
 /// What a search asks of each document in one table.
-struct Wanted<'a> {
+pub(crate) struct Wanted<'a> {
     part: &'a L0Part<'a>,
     /// `None` when all are.
     live: Option<Live<'a>>,
@@ -1923,7 +1923,7 @@ struct Wanted<'a> {
 }
 
 impl<'a> Wanted<'a> {
-    fn new(
+    pub(crate) fn new(
         part: &'a L0Part<'a>,
         filter: &'a FilterSpec,
         exclude: L0Exclude<'_>,
@@ -1941,7 +1941,7 @@ impl<'a> Wanted<'a> {
     }
 
     #[inline]
-    fn allows(&self, place: u32) -> bool {
+    pub(crate) fn allows(&self, place: u32) -> bool {
         !self.excluded.get(place as usize).is_some_and(|&excluded| excluded)
             && self.live.as_ref().is_none_or(|live| live.has(place))
             && self.filter.is_none_or(|f| f.matches_doc(&self.part.docs[place as usize].doc))

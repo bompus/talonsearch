@@ -3,7 +3,8 @@
 use super::correct::{corrections, is_of};
 use super::Part;
 use crate::analyzer::lowercase;
-use crate::doc::{FieldMask, QueryKind, SearchRequest};
+use crate::combined::text_of;
+use crate::doc::{QueryKind, SearchRequest};
 use crate::mapping::DocMapper;
 use crate::parser::parse_noting_words;
 use crate::schema::IndexSchema;
@@ -25,7 +26,7 @@ pub(super) fn did_you_mean(
     };
     let typed = match &req.typed {
         Some(text) => Cow::Borrowed(text),
-        None => Cow::Owned(as_text(terms, *require_all, *field_mask)),
+        None => Cow::Owned(text_of(&req.query)),
     };
     let mapper = DocMapper::new(schema);
     let read = mapper.rewrite_query(&typed);
@@ -48,15 +49,4 @@ pub(super) fn did_you_mean(
         }
     }
     Ok(Some(text))
-}
-
-fn as_text(terms: &[String], require_all: bool, fields: FieldMask) -> String {
-    let fields = match fields {
-        FieldMask::All => "",
-        FieldMask::TitleAndCode => "@(title,code) ",
-        FieldMask::Title => "@title ",
-        FieldMask::Code => "@code ",
-        FieldMask::Body => "@body ",
-    };
-    format!("{fields}{}", terms.join(if require_all { " AND " } else { " " }))
 }

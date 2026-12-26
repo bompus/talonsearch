@@ -6,6 +6,7 @@ use super::expand::prefix_within_osa;
 use super::filter::{build_excluded_bitmap, resolve_filter_cached};
 use super::{execute_search_multi_inner, search_parts, Part, PARALLEL_SEG_THRESHOLD};
 use crate::analyzer::{damerau_levenshtein_bounded, lowercase, with_lower, words, Analyzer};
+use crate::combined::{plain_words, Lists};
 use crate::doc::{Correction, FieldMask, FilterSpec, QueryKind, SearchRequest};
 use crate::fold::shown;
 use crate::schema::IndexSchema;
@@ -34,6 +35,9 @@ const MAX_COUNTS: usize = 100;
 /// and how many. The first few nearly always tell.
 const DOCUMENTS_READ: [(usize, usize); 2] = [(0, 3), (3, 27)];
 
+/// A word and the fields that it is looked for in.
+type Word = (String, FieldMask);
+
 /// Most short words are one edit from another, and so are codes and numbers. So a word needs six
 /// letters and nothing but letters. Edits are counted in bytes, so the letters are those of ASCII. An
 /// accent does not matter, because `word` has none.
@@ -54,16 +58,23 @@ pub(super) fn corrections(
     schema: &IndexSchema,
     req: &SearchRequest,
 ) -> io::Result<Vec<Correction>> {
-    let QueryKind::Terms { terms, field_mask, .. } = &req.query else {
-        return Ok(Vec::new());
-    };
     let analyzer = Analyzer::new(schema.stemmer);
     // The stems that no word is taken for, because the search has or excludes them.
     let excluded: Vec<String> = req.exclude_terms.iter().map(|t| analyzer.stem_owned(t)).collect();
     let mut taken: FxHashSet<String> = excluded.iter().cloned().collect();
+    let mut searched: Vec<(&String, FieldMask)> = Vec::new();
+    let mut typed: Vec<&String> = Vec::new();
+    plain_words(&req.query, false, &mut |words, fields, is_excluded| {
+        if is_excluded {
+            taken.extend(words.iter().map(|w| analyzer.stem_owned(w)));
+        } else {
+            typed.extend(words);
+            searched.extend(words.iter().map(|w| (w, fields)));
+        }
+    });
     // The rarest words that some document has, and the words to correct.
-    let (mut others, mut unknown): (Vec<(u32, String)>, Vec<String>) = (Vec::new(), Vec::new());
-    for typed in terms {
+    let (mut others, mut unknown): (Vec<(u32, Word)>, Vec<Word>) = (Vec::new(), Vec::new());
+    for (typed, fields) in searched {
         let word = lowercase(typed);
         let stem = analyzer.stem_owned(&word);
         let in_segments =
@@ -72,17 +83,17 @@ pub(super) fn corrections(
         let docs = in_segments.map(|(_, m)| m.df).chain(in_memory).fold(0, u32::saturating_add);
         if docs > 0 {
             if taken.insert(stem) {
-                others.push((docs, word));
-                others.sort_unstable();
+                others.push((docs, (word, fields)));
+                others.sort_unstable_by(|(n, (a, _)), (m, (b, _))| (n, a).cmp(&(m, b)));
                 others.truncate(MAX_OTHERS);
             }
         } else if unknown.len() < MAX_CORRECTED
             && typed.len() <= MAX_WORD_BYTES
             && can_be_typo(&word)
-            && !unknown.contains(&word)
+            && !unknown.iter().any(|(w, _)| *w == word)
             && schema.expand_synonyms(&word).len() == 1
         {
-            unknown.push(word);
+            unknown.push((word, fields));
         }
     }
     if unknown.is_empty() {
@@ -106,17 +117,25 @@ pub(super) fn corrections(
 
     // One count is for all documents, and one for each of the others.
     let mut counts_left = MAX_COUNTS - 1 - others.len();
-    let documents_with = |words: &[&String]| {
+    let documents_with = |words: &[(&String, FieldMask)]| {
         #[cfg(test)]
         COUNTS.set(COUNTS.get() + 1);
-        let query = QueryKind::Terms {
-            terms: words.iter().map(|w| (*w).clone()).collect(),
+        let of = |words: &[(&String, FieldMask)], field_mask| QueryKind::Terms {
+            terms: words.iter().map(|(w, _)| (*w).clone()).collect(),
             require_all: true,
-            field_mask: *field_mask,
+            field_mask,
             highlight: false,
         };
+        let query = match words {
+            [] => QueryKind::MatchAll,
+            [(_, fields), rest @ ..] if rest.iter().all(|(_, f)| f == fields) => of(words, *fields),
+            _ => {
+                let all = words.iter().map(|w| of(std::slice::from_ref(w), w.1)).collect();
+                Lists { all, ..Lists::default() }.into_query(false)
+            }
+        };
         let all = SearchRequest {
-            query: if words.is_empty() { QueryKind::MatchAll } else { query },
+            query,
             filter: req.filter.clone(),
             field_weights: req.field_weights,
             need_exact_total: true,
@@ -131,10 +150,11 @@ pub(super) fn corrections(
         parts.iter().map(|p| count(*p)).sum::<u64>()
     };
     let documents = documents_with(&[]) as f64;
-    let others: Vec<(u64, &String)> =
-        others.iter().map(|(_, w)| (documents_with(&[w]), w)).filter(|o| o.0 > 0).collect();
+    let others = others.iter().map(|(_, (w, fields))| (w, *fields));
+    let others: Vec<(u64, (&String, FieldMask))> =
+        others.map(|w| (documents_with(&[w]), w)).filter(|o| o.0 > 0).collect();
     // How much more often than by chance, how often at all, and how common the word is.
-    let score = |word: &String| {
+    let score = |word: (&String, FieldMask)| {
         let having = documents_with(&[word]);
         let (mut more, mut shared) = (0.0, 0);
         for &(other, w) in others.iter().filter(|_| having > 0) {
@@ -147,7 +167,7 @@ pub(super) fn corrections(
         }
         (more, shared, having)
     };
-    let mut correct = |word: String| {
+    let mut correct = |(word, fields): Word| {
         let most_edits = if word.len() >= 8 { 2 } else { 1 };
         let taken_for = (1..=most_edits).find_map(|edits| {
             // One word for each stem, because a search for either finds the same.
@@ -157,7 +177,7 @@ pub(super) fn corrections(
             }
             near.retain(|stem, _| !taken.contains(stem));
             counts_left = counts_left.checked_sub(near.len() * (1 + others.len()))?;
-            let scored = near.into_values().map(|w| (score(&w), w));
+            let scored = near.into_values().map(|w| (score((&w, fields)), w));
             let fits = scored.filter(|((_, shared, having), _)| {
                 *shared > 0 || (others.is_empty() && *having > 0)
             });
@@ -177,8 +197,8 @@ pub(super) fn corrections(
         }
     }
     for c in &mut corrected {
-        let typed = terms.iter().find(|t| is_of(c, t));
-        c.word = typed.map_or_else(String::new, |t| t.to_lowercase());
+        let word = typed.iter().find(|t| is_of(c, t));
+        c.word = word.map_or_else(String::new, |t| t.to_lowercase());
     }
     Ok(corrected)
 }

@@ -1,0 +1,379 @@
+//! The shape of a combined search: its limits, and what is no more than a simpler search.
+
+use crate::doc::{FieldMask, QueryKind, SearchRequest, MAX_PHRASE_WORDS};
+use rustc_hash::FxHashSet;
+use std::mem::{replace, take};
+
+/// Phrases, patterns and lists of words in one combined search. Each reads lists of its own.
+pub const MAX_PARTS: usize = 32;
+/// How deep one `combined` can stand inside another, the outermost counted.
+pub const MAX_DEPTH: usize = 8;
+
+/// What must match, what can, and what must not. `prefer` only raises a document.
+#[derive(Default)]
+pub(crate) struct Lists {
+    pub(crate) all: Vec<QueryKind>,
+    pub(crate) any: Vec<QueryKind>,
+    pub(crate) none: Vec<QueryKind>,
+    pub(crate) prefer: Vec<QueryKind>,
+}
+
+impl Lists {
+    pub(crate) fn into_query(self, highlight: bool) -> QueryKind {
+        let Self { all, any, none, prefer } = self;
+        QueryKind::Combined { all, any, none, prefer, highlight }
+    }
+}
+
+#[derive(Default)]
+struct Size {
+    parts: usize,
+    words: usize,
+    phrase_words: usize,
+}
+
+fn add_up(query: &QueryKind, depth: usize, size: &mut Size) -> Result<(), String> {
+    if depth > 0 && query.highlights() {
+        return Err(
+            "invalid search: `highlight` belongs in the outermost `combined`, for all parts"
+                .to_owned(),
+        );
+    }
+    let QueryKind::Combined { all, any, none, prefer, .. } = query else {
+        let words = query.word_count();
+        size.words += words;
+        // Each substring reads lists of its own.
+        size.parts += if let QueryKind::InfixTerms { .. } = query { words.max(1) } else { 1 };
+        if let QueryKind::Phrase { .. } = query {
+            size.phrase_words += words;
+        }
+        return Ok(());
+    };
+    if depth == MAX_DEPTH {
+        return Err(format!(
+            "invalid search: its groups are inside each other more than {MAX_DEPTH} deep"
+        ));
+    }
+    if [all, any, none, prefer].iter().all(|l| l.is_empty()) {
+        return Err(
+            "invalid search: a `combined` needs something in `all`, `any`, `none` or `prefer`"
+                .to_owned(),
+        );
+    }
+    let mut parts = all.iter().chain(any).chain(none).chain(prefer);
+    parts.try_for_each(|p| add_up(p, depth + 1, size))
+}
+
+/// How many words a combined search has, unless it is larger than one can be.
+pub(crate) fn words_in(query: &QueryKind) -> Result<usize, String> {
+    let mut size = Size::default();
+    add_up(query, 0, &mut size)?;
+    let Size { parts, words, phrase_words } = size;
+    if parts > MAX_PARTS {
+        return Err(format!("invalid search: it has {parts} parts; the most is {MAX_PARTS}. A phrase, a pattern or a list of words is one part"));
+    }
+    if phrase_words > MAX_PHRASE_WORDS {
+        return Err(format!(
+            "invalid search: it has {phrase_words} words in phrases; the most is {MAX_PHRASE_WORDS}"
+        ));
+    }
+    Ok(words)
+}
+
+/// How many `combined` are inside each other.
+pub(crate) fn depth(query: &QueryKind) -> usize {
+    match query {
+        QueryKind::Combined { all, any, none, prefer, .. } => {
+            let parts = all.iter().chain(any).chain(none).chain(prefer);
+            1 + parts.map(depth).max().unwrap_or(0)
+        }
+        _ => 0,
+    }
+}
+
+/// Puts what a list inside `list` has in its place, where that means the same.
+fn splice(list: &mut Vec<QueryKind>, in_all: bool) {
+    if !list.iter().any(|q| matches!(q, QueryKind::Combined { .. })) {
+        return;
+    }
+    for mut query in take(list) {
+        match &mut query {
+            QueryKind::Combined { all, any, none, prefer, .. }
+                if none.is_empty() && prefer.is_empty() =>
+            {
+                let (same, other) = if in_all { (all, any) } else { (any, all) };
+                if other.is_empty() {
+                    list.append(same);
+                } else {
+                    list.push(query);
+                }
+            }
+            _ => list.push(query),
+        }
+    }
+}
+
+/// The search with these lists, or its only part.
+pub(crate) fn combine(mut lists: Lists) -> QueryKind {
+    splice(&mut lists.all, true);
+    splice(&mut lists.any, false);
+    let Lists { all, any, none, prefer } = &mut lists;
+    if none.is_empty() && prefer.is_empty() && all.len() + any.len() == 1 {
+        return all.pop().or_else(|| any.pop()).unwrap_or(QueryKind::MatchAll);
+    }
+    let mut parts = all.iter_mut().chain(any).chain(none).chain(prefer);
+    // One group too many is enough to refuse the search, and more could end the stack.
+    if let Some(deep) = parts.find(|q| depth(q) > MAX_DEPTH) {
+        return replace(deep, QueryKind::MatchAll);
+    }
+    lists.into_query(false)
+}
+
+/// Makes one list of the single words in the same fields, and leaves out what is there twice.
+fn join_words(list: &mut Vec<QueryKind>, all: bool) {
+    let mut seen = FxHashSet::default();
+    let mut joined: Vec<QueryKind> = Vec::with_capacity(list.len());
+    for query in take(list) {
+        if let QueryKind::Terms { terms, field_mask, .. } = &query {
+            let same = joined.iter_mut().find_map(|q| match q {
+                QueryKind::Terms { terms, require_all, field_mask: f, .. }
+                    if f == field_mask && (terms.len() == 1 || *require_all == all) =>
+                {
+                    Some((terms, require_all))
+                }
+                _ => None,
+            });
+            if let (Some((into, require_all)), [word]) = (same, &terms[..]) {
+                if !into.contains(word) {
+                    into.push(word.clone());
+                    *require_all = all;
+                }
+                continue;
+            }
+        }
+        if seen.insert(query.clone()) {
+            joined.push(query);
+        }
+    }
+    *list = joined;
+}
+
+fn simplify(query: QueryKind) -> QueryKind {
+    let QueryKind::Combined { all, any, none, prefer, .. } = query else {
+        return query;
+    };
+    let each = |list: Vec<QueryKind>| list.into_iter().map(simplify).collect();
+    let mut lists =
+        Lists { all: each(all), any: each(any), none: each(none), prefer: each(prefer) };
+    join_words(&mut lists.all, true);
+    join_words(&mut lists.any, false);
+    join_words(&mut lists.none, false);
+    join_words(&mut lists.prefer, false);
+    combine(lists)
+}
+
+/// `req` as a search of another kind where it is no more than that, and otherwise without needless
+/// groups. `None` when it is of another kind already.
+pub(crate) fn simplified(req: &SearchRequest) -> Option<SearchRequest> {
+    let QueryKind::Combined { highlight, .. } = &req.query else {
+        return None;
+    };
+    let mut req = SearchRequest { query: simplify(req.query.clone()), ..req.clone() };
+    if let QueryKind::Combined { all, any, none, prefer, .. } = &mut req.query {
+        none.retain_mut(|q| match q {
+            QueryKind::Terms { terms, require_all, field_mask: FieldMask::All, .. }
+                if !*require_all || terms.len() == 1 =>
+            {
+                req.exclude_terms.append(terms);
+                false
+            }
+            _ => true,
+        });
+        if none.is_empty() {
+            let (all, any, prefer) = (take(all), take(any), take(prefer));
+            req.query = if all.is_empty() && any.is_empty() && prefer.is_empty() {
+                QueryKind::MatchAll
+            } else {
+                combine(Lists { all, any, prefer, none: Vec::new() })
+            };
+        }
+    }
+    req.query.set_highlight(*highlight);
+    Some(req)
+}
+
+/// Calls `each` with the plain words of every list, and whether they are left out.
+pub(crate) fn plain_words<'a>(
+    query: &'a QueryKind,
+    excluded: bool,
+    each: &mut impl FnMut(&'a [String], FieldMask, bool),
+) {
+    match query {
+        QueryKind::Terms { terms, field_mask, .. } => each(terms, *field_mask, excluded),
+        QueryKind::Combined { all, any, none, prefer, .. } => {
+            for part in all.iter().chain(any).chain(prefer) {
+                plain_words(part, excluded, each);
+            }
+            for part in none {
+                plain_words(part, true, each);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Changes the plain words that are not left out.
+pub(crate) fn change_words(query: &mut QueryKind, change: &mut impl FnMut(&mut String)) {
+    match query {
+        QueryKind::Terms { terms, .. } => terms.iter_mut().for_each(change),
+        QueryKind::Combined { all, any, prefer, .. } => {
+            for part in all.iter_mut().chain(any).chain(prefer) {
+                change_words(part, change);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// `text` as it is written to look for it in some fields.
+pub(crate) fn in_fields(fields: FieldMask, text: &str) -> String {
+    let fields = match fields {
+        FieldMask::All => "",
+        FieldMask::TitleAndCode => "@(title,code) ",
+        FieldMask::Title => "@title ",
+        FieldMask::Code => "@code ",
+        FieldMask::Body => "@body ",
+    };
+    format!("{fields}{text}")
+}
+
+/// How a part of a search is typed.
+pub(crate) fn text_of(part: &QueryKind) -> String {
+    let join = |words: &[String], all| words.join(if all { " AND " } else { " " });
+    let text = match part {
+        QueryKind::Terms { terms, require_all, .. } => join(terms, *require_all),
+        QueryKind::Phrase { terms, slop: 0, .. } => format!("\"{}\"", terms.join(" ")),
+        QueryKind::Phrase { terms, slop, .. } => format!("\"{}\"~{slop}", terms.join(" ")),
+        QueryKind::Prefix { prefix, .. } => format!("{prefix}*"),
+        QueryKind::Infix { needle, .. } => format!("*{needle}*"),
+        QueryKind::InfixTerms { needles, require_all, .. } => {
+            let parts: Vec<String> = needles.iter().map(|n| format!("*{n}*")).collect();
+            parts.join(if *require_all { " AND " } else { " | " })
+        }
+        QueryKind::Fuzzy { term, max_dist, .. } => format!("{term}~{max_dist}"),
+        QueryKind::MatchAll | QueryKind::Combined { .. } => "*".to_owned(),
+    };
+    in_fields(part.field_mask(), &text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{json, Value};
+
+    fn read(query: Value) -> SearchRequest {
+        serde_json::from_value(json!({ "query": query })).unwrap()
+    }
+
+    fn words(n: usize) -> Vec<String> {
+        (0..n).map(|i| format!("w{i}")).collect()
+    }
+
+    #[test]
+    fn a_search_over_a_limit_is_refused_and_one_at_it_passes() {
+        let start = |n: usize| json!({ "kind": "prefix", "prefix": format!("a{n}") });
+        let starts = |n: usize| (0..n).map(start).collect::<Vec<_>>();
+        let phrase = |n: usize| json!({ "kind": "phrase", "terms": words(n) });
+        let list = |n: usize| json!({ "kind": "terms", "terms": words(n) });
+        let nest = |n: usize| {
+            (0..n)
+                .fold(start(0), |inner, i| json!({ "kind": "combined", "any": [inner, start(i)] }))
+        };
+        let parts = |n: usize| json!({ "kind": "infix_terms", "needles": words(n) });
+        let any = |parts: Vec<Value>| json!({ "kind": "combined", "any": parts });
+        for (query, why) in [
+            (any(starts(32)), ""),
+            (any(starts(33)), "33 parts; the most is 32"),
+            (json!({ "kind": "combined", "all": starts(16), "none": starts(17) }), "33 parts"),
+            (any(vec![parts(31), start(1)]), ""),
+            (any(vec![parts(32), start(1)]), "33 parts"),
+            (any(vec![phrase(128), phrase(128)]), ""),
+            (any(vec![phrase(128), phrase(129)]), "257 words in phrases; the most is 256"),
+            (any(vec![list(1023), start(1)]), ""),
+            (any(vec![list(1024), start(1)]), "1025 words; the most is 1024"),
+            (nest(8), ""),
+            (nest(9), "more than 8 deep"),
+            (nest(60), "more than 8 deep"),
+            (json!({ "kind": "combined" }), "needs something in"),
+            (json!({ "kind": "combined", "all": [{ "kind": "combined" }] }), "needs something in"),
+            (
+                any(vec![json!({ "kind": "prefix", "prefix": "a", "highlight": true })]),
+                "outermost `combined`",
+            ),
+        ] {
+            let error = read(query.clone()).check_size().err().unwrap_or_default();
+            assert!(error.contains(why) && error.is_empty() == why.is_empty(), "{error}: {query}");
+        }
+        let wrong = json!({ "kind": "combined", "al": [] });
+        let error = serde_json::from_value::<QueryKind>(wrong).unwrap_err().to_string();
+        assert!(error.contains("unknown field `al`"), "{error}");
+    }
+
+    #[test]
+    fn a_tree_that_is_no_more_than_another_search_becomes_one() {
+        let word = |w: &str| json!({ "kind": "terms", "terms": [w] });
+        let terms = |w: &[&str], require_all: bool| json!({ "kind": "terms", "terms": w, "require_all": require_all, "field_mask": "all", "highlight": false });
+        let phrase = json!({ "kind": "phrase", "terms": ["a", "b"], "slop": 0, "field_mask": "all", "highlight": false });
+        let combined = |lists: Value| {
+            let mut all = json!({ "kind": "combined", "all": [], "any": [], "none": [], "prefer": [], "highlight": false });
+            all.as_object_mut().unwrap().extend(lists.as_object().unwrap().clone());
+            all
+        };
+        let of = |lists: Value| {
+            let mut lists = lists;
+            lists["kind"] = json!("combined");
+            lists
+        };
+        for (query, simpler, excluded) in [
+            (of(json!({ "all": [phrase] })), phrase.clone(), vec![]),
+            (of(json!({ "any": [of(json!({ "all": [phrase] }))] })), phrase.clone(), vec![]),
+            (
+                of(json!({ "any": [word("a"), word("b"), word("a")] })),
+                terms(&["a", "b"], false),
+                vec![],
+            ),
+            (
+                of(json!({ "all": [word("a"), of(json!({ "all": [word("b"), word("a")] }))] })),
+                combined(json!({ "all": [terms(&["a"], false), terms(&["b", "a"], true)] })),
+                vec![],
+            ),
+            (
+                of(json!({ "all": [word("a"), word("b")], "none": [word("c")] })),
+                terms(&["a", "b"], true),
+                vec!["c"],
+            ),
+            (
+                of(json!({ "none": [word("a"), word("b")] })),
+                json!({ "kind": "match_all" }),
+                vec!["a", "b"],
+            ),
+            (
+                of(json!({ "none": [phrase, word("b")] })),
+                combined(json!({ "none": [phrase] })),
+                vec!["b"],
+            ),
+            (
+                of(json!({ "all": [phrase, phrase], "prefer": [word("a"), word("b")] })),
+                combined(json!({ "all": [phrase], "prefer": [terms(&["a", "b"], false)] })),
+                vec![],
+            ),
+        ] {
+            let read = read(query.clone());
+            read.check_size().unwrap();
+            let found = simplified(&read).unwrap();
+            assert_eq!(serde_json::to_value(&found.query).unwrap(), simpler, "{query}");
+            assert_eq!(found.exclude_terms, excluded, "{query}");
+        }
+        assert!(simplified(&read(phrase)).is_none());
+    }
+}

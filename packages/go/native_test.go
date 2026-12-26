@@ -256,6 +256,43 @@ func TestNativeSearchesOfSeveralIndexes(t *testing.T) {
 	}
 }
 
+func TestCombinedSearch(t *testing.T) {
+	idx, err := OpenOrCreateNative(filepath.Join(t.TempDir(), "combined"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer idx.Close()
+	for id, title := range []string{"paid leave", "paid leave for nurses", "leave paid"} {
+		if _, err := idx.Upsert(map[string]any{"id": id, "title": title}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	phrase := map[string]any{"kind": "phrase", "terms": []string{"paid", "leave"}}
+	nurse := map[string]any{"kind": "prefix", "prefix": "nurs"}
+	for list, want := range map[string][]uint64{"all": {1}, "none": {0}, "prefer": {1, 0}} {
+		query := map[string]any{"kind": "combined", "all": []any{phrase}}
+		if list == "all" {
+			query["all"] = []any{phrase, nurse}
+		} else {
+			query[list] = []any{nurse}
+		}
+		found, err := idx.SearchStructured(map[string]any{"query": query})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var ids []uint64
+		for _, hit := range found.Hits {
+			ids = append(ids, hit.ID)
+		}
+		if !reflect.DeepEqual(ids, want) {
+			t.Errorf("%s: got %v, want %v", list, ids, want)
+		}
+	}
+	if _, err := idx.SearchStructured(map[string]any{"query": map[string]any{"kind": "combined"}}); err == nil {
+		t.Error("an empty combined search passed")
+	}
+}
+
 func TestNativeMappedDocuments(t *testing.T) {
 	idx, err := OpenOrCreateNative(filepath.Join(t.TempDir(), "products"), &NativeOptions{Schema: productSchema})
 	if err != nil {

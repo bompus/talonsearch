@@ -35,6 +35,7 @@ mod block_zstd;
 mod body;
 mod checked;
 pub mod codec;
+pub mod combined;
 pub mod dict;
 pub mod doc;
 mod export;
@@ -108,8 +109,8 @@ pub use crate::body::{CompleteBody, SearchBody};
 pub use crate::checked::is_damaged;
 pub use crate::doc::{
     CompleteRequest, Completions, Correction, DocInput, FacetCounts, FieldMask, FieldWeights,
-    FilterSpec, NoHits, ParsedSearchRequest, QueryKind, ScoreExplain, SearchHit, SearchProfile,
-    SearchRequest, SearchResponse, SegmentProfile, SortBy, TermExplain, WordCount,
+    FilterSpec, NoHits, ParsedSearchRequest, PartExplain, QueryKind, ScoreExplain, SearchHit,
+    SearchProfile, SearchRequest, SearchResponse, SegmentProfile, SortBy, TermExplain, WordCount,
 };
 pub use crate::export::StoredDocs;
 pub use crate::ids_request::IdsRequest;

@@ -169,6 +169,7 @@ Structured `QueryKind` (`kind` is lowercase, NOT `type`):
 - `{ "kind": "infix_terms", "needles": ["health", "care"], "require_all": true, "field_mask": "all", "highlight": false }`
 - `{ "kind": "fuzzy", "term": "reimbursment", "max_dist": 1, "field_mask": "all", "highlight": false }`
 - `{ "kind": "match_all" }`
+- `{ "kind": "combined", "all": [...], "any": [...], "none": [...], "prefer": [...], "highlight": false }`: queries of any kind together, also nested. `all`: each must match; `any`: one or more must; `none`: none may; `prefer`: only raises. Up to `32` parts (a phrase, a pattern or a list of words is one), `256` words in all phrases, `8` deep. `highlight` only on the outermost one
 
 `FilterSpec`: `{ tenant_id?, tenant_ids?, status?, statuses?, exclude_statuses?, category?, categories?, exclude_categories?, year_min?, year_max? }` (unknown keys rejected with `400`). `tenant_id`, `tenant_ids` or your own name for it without a value (`undefined`, `null`, `NaN`, `""`) is an error; leave the key out to search every tenant. Other filters that are `undefined` are left out. In Go, a nil `TenantID` means every tenant.
 `SimpleSearchOptions`: `{ limit?, offset?, filter?, exclude_terms?, field_weights?: { title, code, body }, sort_by?: "relevance" | "year_desc" | "year_asc" | "id_asc" | "id_desc", need_exact_total?, need_facets?, enable_proximity_boost?, highlight?, highlight_pre?, highlight_post?, snippet_chars?, include_docs?, explain?, profile?, correct_typos?, suggest_spelling?, strict_syntax? }`.

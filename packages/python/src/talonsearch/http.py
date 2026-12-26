@@ -176,6 +176,7 @@ class TalonHttpClient:
         )
 
     def search_structured(self, index: str, request: dict[str, Any]) -> dict[str, Any]:
+        """Run a search given as a dict. The one of the native index says what it can have."""
         return self._request_json(
             "POST", f"/indexes/{urllib.parse.quote(index, safe='')}/search", request
         )

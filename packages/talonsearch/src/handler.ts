@@ -2,10 +2,10 @@ import { lacksValue, missingTenant } from "./batch.ts";
 import {
   ALLOWED_GET_PARAMS,
   ALLOWED_POST_KEYS,
-  ALLOWED_QUERY_KINDS,
   BadRequestError,
   checkCompleteKeys,
   checkNames,
+  checkQuery,
   clampLimit,
   clampOffset,
   filterFromParams,
@@ -551,14 +551,9 @@ export function createTalonHandler(
           typeof body["query"] === "object" &&
           !Array.isArray(body["query"])
         ) {
-          const rawQ = body["query"] as Record<string, unknown>;
-          if (typeof rawQ["kind"] !== "string" || !ALLOWED_QUERY_KINDS.has(rawQ["kind"])) {
-            throw new BadRequestError(
-              "invalid_query",
-              'structured `query.kind` must be one of "terms", "phrase", "prefix", "infix", "infix_terms", "fuzzy", or "match_all"',
-            );
-          }
-          const queryCopy = { ...rawQ } as SearchRequest["query"];
+          const rawQ: unknown = body["query"];
+          checkQuery(rawQ);
+          const queryCopy = { ...rawQ };
           if (highlight && queryCopy.kind !== "match_all") {
             queryCopy.highlight = true;
           }
@@ -584,7 +579,7 @@ export function createTalonHandler(
         } else {
           throw new BadRequestError(
             "missing_query",
-            'POST body must include either `"q": "<query>"` or `"query": { "kind": "terms"|"phrase"|"prefix"|"infix"|"infix_terms"|"fuzzy"|"match_all", ... }`',
+            'POST body must include either `"q": "<query>"` or `"query": { "kind": "terms"|"phrase"|"prefix"|"infix"|"infix_terms"|"fuzzy"|"combined"|"match_all", ... }`',
           );
         }
       }

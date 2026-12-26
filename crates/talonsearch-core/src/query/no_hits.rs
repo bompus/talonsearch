@@ -1,6 +1,7 @@
 //! Says why a search found nothing.
 
 use crate::analyzer::lowercase;
+use crate::combined::{in_fields, text_of, Lists};
 use crate::doc::{FieldMask, FieldWeights, NoHits, QueryKind, SearchRequest, WordCount};
 use crate::schema::IndexSchema;
 use rustc_hash::FxHashSet;
@@ -17,14 +18,17 @@ pub(super) fn explain(
     count: impl Fn(SearchRequest) -> io::Result<u64>,
 ) -> io::Result<NoHits> {
     // To mark matches takes the stored documents, and nobody sees them here.
-    let ask = |query: QueryKind| SearchRequest {
-        query: query.with_marks(false),
-        filter: req.filter.clone(),
-        field_weights: req.field_weights,
-        need_exact_total: true,
-        enable_proximity_boost: false,
-        limit: 1,
-        ..SearchRequest::default()
+    let ask = |mut query: QueryKind| {
+        query.set_highlight(false);
+        SearchRequest {
+            query,
+            filter: req.filter.clone(),
+            field_weights: req.field_weights,
+            need_exact_total: true,
+            enable_proximity_boost: false,
+            limit: 1,
+            ..SearchRequest::default()
+        }
     };
     let documents = count(ask(QueryKind::MatchAll))?;
     let (field_mask, words) = one_by_one(&req.query);
@@ -35,9 +39,9 @@ pub(super) fn explain(
         .take(MAX_WORDS)
         .map(|(word, query)| Ok(WordCount { word, documents: count(ask(query))? }))
         .collect::<io::Result<_>>()?;
-    let without_excluded = (!req.exclude_terms.is_empty() && documents > 0)
-        .then(|| count(ask(req.query.clone())))
-        .transpose()?;
+    let (wanted, has_none) = without_none(&req.query);
+    let excludes = has_none || !req.exclude_terms.is_empty();
+    let without_excluded = (excludes && documents > 0).then(|| count(ask(wanted))).transpose()?;
 
     let weights = req.field_weights.map(FieldWeights::sanitized);
     let f = &schema.fields;
@@ -64,14 +68,11 @@ pub(super) fn explain(
     let in_text = |name: &String| [&f.title, &f.code, &f.body].iter().any(|s| s.0.contains(name));
     let not_searched = schema.stored.iter().filter(|name| !in_text(name)).cloned().collect();
 
-    let missing: Vec<String> =
-        words.iter().filter(|w| w.documents == 0).map(|w| format!("`{}`", w.word)).collect();
-    // One word is enough where any will do.
-    let any = matches!(
-        req.query,
-        QueryKind::Terms { require_all: false, .. }
-            | QueryKind::InfixTerms { require_all: false, .. }
-    );
+    let missing: Vec<&str> =
+        words.iter().filter(|w| w.documents == 0).map(|w| w.word.as_str()).collect();
+    let is_missing = |word: &str| missing.contains(&word);
+    let to_blame: Vec<String> =
+        to_blame(&req.query, &is_missing).iter().map(|w| format!("`{w}`")).collect();
     let allowed = if req.filter.is_empty() { "" } else { " that the filter allows" };
     let reason = if documents == 0 && req.filter.is_empty() {
         "the index has no documents".to_owned()
@@ -83,14 +84,87 @@ pub(super) fn explain(
         "the search has no word to look for".to_owned()
     } else if fields.is_empty() {
         "every field to search in has weight 0".to_owned()
-    } else if !missing.is_empty() && (!any || missing.len() == words.len()) {
-        format!("no document{allowed} has {} in {}", missing.join(" or "), fields.join(", "))
+    } else if !to_blame.is_empty() {
+        format!("no document{allowed} has {} in {}", to_blame.join(" or "), fields.join(", "))
     } else if matches!(req.query, QueryKind::Phrase { .. }) {
         format!("no document{allowed} has the words of the phrase next to each other in this order")
+    } else if matches!(req.query, QueryKind::Combined { .. }) {
+        format!("no document{allowed} has all the parts together")
     } else {
         format!("no document{allowed} has all the words together")
     };
     Ok(NoHits { reason, documents, words, without_excluded, fields, not_searched })
+}
+
+/// The search without what its outermost `none` leaves out, and whether that is anything.
+fn without_none(query: &QueryKind) -> (QueryKind, bool) {
+    match query {
+        QueryKind::Combined { all, any, none, prefer, .. } if !none.is_empty() => {
+            let (all, any, prefer) = (all.clone(), any.clone(), prefer.clone());
+            if all.is_empty() && any.is_empty() {
+                return (QueryKind::MatchAll, true);
+            }
+            (Lists { all, any, prefer, none: Vec::new() }.into_query(false), true)
+        }
+        _ => (query.clone(), false),
+    }
+}
+
+/// The words or patterns without which `query` finds nothing, of those that no document has.
+fn to_blame(query: &QueryKind, is_missing: &impl Fn(&str) -> bool) -> Vec<String> {
+    if let QueryKind::Combined { all, any, .. } = query {
+        let of = |part: &QueryKind| match part {
+            QueryKind::Combined { .. } => to_blame(part, is_missing),
+            _ => blame_words(part, words_of_part(part), is_missing),
+        };
+        let mut parts: Vec<Vec<String>> = all.iter().map(of).collect();
+        let any: Vec<Vec<String>> = any.iter().map(of).collect();
+        // One of these is enough, so all must be missing.
+        if any.iter().all(|missing| !missing.is_empty()) {
+            parts.extend(any);
+        }
+        let mut seen = FxHashSet::default();
+        return parts.into_iter().flatten().filter(|w| seen.insert(w.clone())).collect();
+    }
+    blame_words(query, one_by_one(query).1, is_missing)
+}
+
+fn blame_words(
+    part: &QueryKind,
+    words: Vec<(String, QueryKind)>,
+    is_missing: &impl Fn(&str) -> bool,
+) -> Vec<String> {
+    let any = matches!(
+        part,
+        QueryKind::Terms { require_all: false, .. }
+            | QueryKind::InfixTerms { require_all: false, .. }
+    );
+    let count = words.len();
+    let missing: Vec<String> =
+        words.into_iter().map(|(word, _)| word).filter(|w| is_missing(w)).collect();
+    if any && missing.len() < count {
+        return Vec::new();
+    }
+    missing
+}
+
+/// What is counted of a part of a combined search. Each says its fields, which can differ.
+fn words_of_part(part: &QueryKind) -> Vec<(String, QueryKind)> {
+    // The words of a phrase mean little on their own.
+    if let QueryKind::Phrase { .. } = part {
+        return vec![(text_of(part), part.clone())];
+    }
+    let words = one_by_one(part).1.into_iter();
+    words.map(|(word, query)| (in_fields(part.field_mask(), &word), query)).collect()
+}
+
+/// The parts of a combined search that are not left out.
+fn parts_of<'a>(query: &'a QueryKind, out: &mut Vec<&'a QueryKind>) {
+    if let QueryKind::Combined { all, any, prefer, .. } = query {
+        all.iter().chain(any).chain(prefer).for_each(|q| parts_of(q, out));
+    } else {
+        out.push(query);
+    }
 }
 
 /// The fields that `query` searches in, and its words, each as a search of its own.
@@ -134,6 +208,14 @@ fn one_by_one(query: &QueryKind) -> (FieldMask, Vec<(String, QueryKind)>) {
         }
         QueryKind::Fuzzy { term, max_dist, field_mask, .. } => {
             (*field_mask, vec![(format!("{term}~{max_dist}"), query.clone())])
+        }
+        QueryKind::Combined { .. } => {
+            let mut parts = Vec::new();
+            parts_of(query, &mut parts);
+            let fields = parts.first().map_or(FieldMask::All, |q| q.field_mask());
+            let same = parts.iter().all(|q| q.field_mask() == fields);
+            let words = parts.into_iter().flat_map(words_of_part);
+            (if same { fields } else { FieldMask::All }, words.collect())
         }
         QueryKind::MatchAll => (FieldMask::All, Vec::new()),
     }
@@ -221,6 +303,44 @@ mod tests {
                 ("\"lantern\"", "no document has `lantern` in name, code, about, use"),
             ] {
                 assert_eq!(ask(q, json!({}), true)["reason"], reason, "{q}");
+            }
+            let part = |kind: &str, key: &str, value: Value| json!({ "kind": kind, key: value });
+            let terms = |words: Value| part("terms", "terms", words);
+            for (query, reason, without) in [
+                (
+                    json!({ "all": [terms(json!(["mug"])), part("phrase", "terms", json!(["red", "tea"]))] }),
+                    "no document has `\"red tea\"` in name, code, about, use",
+                    Value::Null,
+                ),
+                (
+                    json!({ "all": [part("phrase", "terms", json!(["red", "mug"])), part("prefix", "prefix", json!("te"))] }),
+                    "no document has all the parts together",
+                    Value::Null,
+                ),
+                (
+                    json!({ "any": [terms(json!(["hiking", "tent"])), part("infix", "needle", json!("zz"))] }),
+                    "no document has `hiking` or `tent` or `*zz*` in name, code, about, use",
+                    Value::Null,
+                ),
+                (
+                    json!({ "all": [{ "kind": "terms", "terms": ["coffee"], "field_mask": "title" }, terms(json!(["mug"]))] }),
+                    "no document has `@title coffee` in name, code, about, use",
+                    Value::Null,
+                ),
+                (
+                    json!({ "all": [part("prefix", "prefix", json!("mu"))], "none": [part("prefix", "prefix", json!("m"))] }),
+                    "every document that matches has an excluded word",
+                    json!(2),
+                ),
+            ] {
+                let mut query = query;
+                query["kind"] = json!("combined");
+                let asked = json!({ "query": query, "explain": true });
+                let asked: SearchRequest = serde_json::from_value(asked).unwrap();
+                asked.check_size().unwrap();
+                let why = serde_json::to_value(engine.search(&asked).unwrap().no_hits).unwrap();
+                assert_eq!(why["reason"], reason, "{asked:?}");
+                assert_eq!(why["without_excluded"], without, "{asked:?}");
             }
             let absent = ["absent"; 16].iter().zip(0..).map(|(w, n)| format!("{w}{n}"));
             let absent = absent.collect::<Vec<_>>().join(" ");

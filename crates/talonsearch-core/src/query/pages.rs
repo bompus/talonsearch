@@ -4,6 +4,7 @@
 use super::cursor::InternalHit;
 use super::filter::{resolve_filter_cached, top_k_by_ext_id};
 use super::{documents, execute_search_multi_inner, rank, read_hits, Part, SearchedWords};
+use crate::combined::simplified;
 use crate::doc::{QueryKind, SearchHit, SearchRequest, SortBy};
 use crate::schema::IndexSchema;
 use crate::segment::{CachedFilter, MmapSegment, SegmentTombstones};
@@ -66,6 +67,9 @@ impl HitPages {
         limit: Option<usize>,
     ) -> io::Result<(Vec<SearchHit>, Option<Self>)> {
         let schema = engine.schema();
+        if let Some(simpler) = simplified(&req) {
+            req = simpler;
+        }
         let largest = if req.include_docs && req.only_doc.is_none() { PAGE } else { LARGE_PAGE };
         req.limit = limit.map_or(FIRST_PAGE, |l| l.clamp(1, largest));
         if limit == Some(0) {
@@ -393,6 +397,18 @@ mod tests {
                     let filter = filter.clone();
                     all.push(SearchRequest { filter, sort_by, ..parse_query(q, 20) });
                 }
+            }
+        }
+        let part = |q| parse_query(q, 20).query;
+        for (any, none) in [
+            (vec![part("\"nurse policy\""), part("leave")], vec![]),
+            (vec![part("poli*"), part("nurse")], vec![part("\"nurse policy\"")]),
+            (vec![], vec![part("\"nurse policy\"")]),
+        ] {
+            let (all_of, prefer) = (Vec::new(), Vec::new());
+            let query = QueryKind::Combined { all: all_of, any, none, prefer, highlight: false };
+            for sort_by in [SortBy::Relevance, SortBy::YearDesc] {
+                all.push(SearchRequest { query: query.clone(), sort_by, ..Default::default() });
             }
         }
         all

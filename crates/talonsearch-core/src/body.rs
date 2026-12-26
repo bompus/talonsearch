@@ -110,7 +110,7 @@ impl SearchBody {
             (Some(q), None) | (None, Some(RawQueryField::Text(q))) => Some(q),
             (None, Some(RawQueryField::Structured(mut kind))) => {
                 if self.highlight {
-                    kind = kind.with_marks(true);
+                    kind.set_highlight(true);
                 }
                 if self.strict_syntax {
                     return Err("`strict_syntax` is for a search as text, in `q`; a structured one has no syntax to check".to_owned());
@@ -144,7 +144,7 @@ impl SearchBody {
         };
         let Some(q) = text_q else {
             return Err(
-                "search body must include `\"q\": \"<query>\"` or `\"query\": { \"kind\": \"terms\"|\"phrase\"|\"prefix\"|\"infix\"|\"infix_terms\"|\"fuzzy\"|\"match_all\", ... }`"
+                "search body must include `\"q\": \"<query>\"` or `\"query\": { \"kind\": \"terms\"|\"phrase\"|\"prefix\"|\"infix\"|\"infix_terms\"|\"fuzzy\"|\"combined\"|\"match_all\", ... }`"
                     .to_owned(),
             );
         };

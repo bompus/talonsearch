@@ -59,6 +59,34 @@ fn letter_bit(letter: u8) -> u64 {
     }
 }
 
+/// The best piece of the body, and the whole title, both with the matches that `find` gives, in order,
+/// for the text of a field with this number, of which so many characters are shown at most. Their kinds
+/// are below `kinds`.
+///
+/// Without a match in the body, the piece is its beginning, or the code when only that matches.
+pub(super) fn marked(
+    title: &str,
+    code: &str,
+    body: &str,
+    kinds: usize,
+    opts: SnippetOpts<'_>,
+    find: impl Fn(&str, u32, usize, &mut dyn FnMut(Found)),
+) -> super::Marked {
+    let piece = |text: &str, field: u32| {
+        let mut best = BestPiece::new(text, kinds, opts);
+        find(text, field, opts.max_chars, &mut |found| best.add(found));
+        best.finish()
+    };
+    let mut in_title = Marked::new(opts);
+    find(title, 0, usize::MAX, &mut |(start, end, _)| in_title.add(title, start, end));
+    let whole = (!title.is_empty()).then(|| mark_all(title, &in_title, opts));
+    let mut snippet = piece(body, 2);
+    if snippet.is_none() && in_title.is_empty() {
+        snippet = piece(code, 1);
+    }
+    (snippet.or_else(|| opening(body, opts)), whole)
+}
+
 impl<'a> Marks<'a> {
     pub(super) fn new(
         words: &'a [String],
@@ -98,27 +126,12 @@ impl<'a> Marks<'a> {
         }
     }
 
-    /// The best piece of the body, and the whole title, both with marks. `at` is the word of the body
-    /// where a phrase starts, if that is known.
-    ///
-    /// Without a match in the body, the piece is its beginning, or the code when only that matches.
+    /// The snippet and the title of a document with marks. `at` is the word of the body where a phrase
+    /// starts, if that is known.
     pub(super) fn of(&self, title: &str, code: &str, body: &str, at: Option<u32>) -> super::Marked {
-        let mut in_title = Marked::new(self.opts);
-        self.find(title, 0, None, usize::MAX, &mut |(start, end, _)| {
-            in_title.add(title, start, end);
-        });
-        let marked = (!title.is_empty()).then(|| mark_all(title, &in_title, self.opts));
-        let mut piece = self.piece(body, 2, at);
-        if piece.is_none() && in_title.is_empty() {
-            piece = self.piece(code, 1, None);
-        }
-        (piece.or_else(|| opening(body, self.opts)), marked)
-    }
-
-    fn piece(&self, text: &str, field: u32, at: Option<u32>) -> Option<String> {
-        let mut best = BestPiece::new(text, self.words.len(), self.opts);
-        self.find(text, field, at, self.opts.max_chars, &mut |found| best.add(found));
-        best.finish()
+        marked(title, code, body, self.words.len(), self.opts, |text, field, max, out| {
+            self.find(text, field, at.filter(|_| field == 2), max, &mut |found| out(found));
+        })
     }
 
     /// Calls `out` with each match in the text of a field, in order. `max` characters of the text are
@@ -332,7 +345,7 @@ impl<'a> Marks<'a> {
 }
 
 /// Whether a match in `word` marks all of it, and not only the letters that match.
-fn is_marked_whole(word: &str, max: usize) -> bool {
+pub(super) fn is_marked_whole(word: &str, max: usize) -> bool {
     let alone = !word.is_ascii() && word.chars().any(is_word_alone);
     !alone && (word.len() <= max || word.chars().count() <= max)
 }

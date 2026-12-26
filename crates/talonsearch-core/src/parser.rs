@@ -1,7 +1,7 @@
 use crate::analyzer::{as_typed, lowercase, words};
 use crate::doc::{FieldMask, QueryKind, SearchRequest, MAX_SEARCH_LIMIT};
 use crate::fold::in_word;
-use crate::text_query::{self, BuiltIn, Read, Tree};
+use crate::text_query::{self, BuiltIn, Read};
 use rustc_hash::FxHashSet;
 
 fn parse_field_spec(spec: &str) -> FieldMask {
@@ -263,9 +263,7 @@ fn as_written<'q>(
     on_word: &mut impl FnMut(&'q str),
 ) -> Option<(QueryKind, Vec<String>)> {
     let read = text_query::read(text, &BuiltIn);
-    let Read { tree: Tree::One(query), exclude_terms, note: None, words, simple: true, pieces } =
-        read
-    else {
+    let Read { tree: query, exclude_terms, note: None, words, simple: true, pieces } = read else {
         return None;
     };
     // `* *` finds nothing yet.

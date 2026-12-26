@@ -516,6 +516,38 @@ describe("talonsearch/handler (Fetch + Node adapters)", () => {
     }
   });
 
+  test("takes combined searches and checks every part of them", async () => {
+    const handler = createTalonHandler(index);
+    const ask = async (query: unknown) => {
+      const body = JSON.stringify({ query, highlight: true });
+      return handler(new Request("http://localhost/search", { method: "POST", body }));
+    };
+    const phrase = { kind: "phrase", terms: ["family", "leave"] };
+    const leaf = { kind: "infix", needle: "eav" };
+    const res = await ask({ kind: "combined", all: [phrase, leaf] });
+    const { hits } = (await res.json()) as SearchResponse;
+    expect(hits[0]?.snippet).toContain("<mark>");
+    const nest = (depth: number): unknown =>
+      depth === 0 ? leaf : { kind: "combined", all: [nest(depth - 1), phrase] };
+    expect((await ask(nest(8))).status).toBe(200);
+    const many = Array.from({ length: 33 }, (_, i) => ({ kind: "prefix", prefix: `a${i}` }));
+    for (const [query, why] of [
+      [nest(9), "8 deep"],
+      [nest(100), "8 deep"],
+      [{ kind: "combined", any: [leaf, { kind: "sql", text: "x" }] }, "must be one of"],
+      [{ kind: "combined", any: [leaf, null] }, "must be one of"],
+      [{ kind: "combined", none: leaf }, "`none` must be an array"],
+      [{ kind: "combined", any: many }, "33 parts; the most is 32"],
+      [{ kind: "combined" }, "needs something in"],
+    ] as const) {
+      const refused = await ask(query);
+      expect(refused.status).toBe(400);
+      const { error, code } = (await refused.json()) as { error: string; code: string };
+      expect(error).toContain(why);
+      expect(code).toBe("invalid_query");
+    }
+  });
+
   test("createTalonNodeHandler works over real node:http server", async () => {
     const nodeHandler = createTalonNodeHandler(index, {
       authorize: () => ({ tenant_id: 7 }),

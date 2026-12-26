@@ -1,5 +1,6 @@
 //! Finds the IDs of all documents that a search matches, without ranking them.
 
+use super::combined::{search_memory, search_segment};
 use super::cursor::{PostingCursor, ScoredMeta};
 use super::expand::{expand_everywhere, Expanded, Pattern};
 use super::filter::{
@@ -7,9 +8,11 @@ use super::filter::{
 };
 use super::pages::all_of;
 use super::phrase::search_l1_phrase_scored;
-use super::{correct_words, Cutoff, PARALLEL_SEG_THRESHOLD};
+use super::plan::{Plan, Planner};
+use super::{correct_words, documents, Cutoff, PARALLEL_SEG_THRESHOLD};
 use crate::analyzer::{lowercase, Analyzer};
 use crate::codec::DecodedPosBlock;
+use crate::combined::simplified;
 use crate::doc::{Correction, FieldMask, FieldWeights, QueryKind, SearchRequest, SortBy};
 use crate::memtable::{count_field_tfs, L0Exclude, L0Hit, L0Memtable};
 use crate::schema::IndexSchema;
@@ -19,6 +22,7 @@ use bitpacking::{BitPacker, BitPacker4x};
 use rayon::prelude::*;
 use roaring::RoaringBitmap;
 use serde::Serialize;
+use std::borrow::Cow;
 use std::fmt;
 use std::io;
 use std::sync::Arc;
@@ -85,7 +89,7 @@ impl MatchingIds {
         let snap = engine.snap.load_full();
         let (segments, dead, l0) = (&snap.segments, &snap.tombstones, &snap.l0);
         all_of(&snap).check_filter(req)?;
-        let mut req = std::borrow::Cow::Borrowed(req);
+        let mut req = simplified(req).map_or(Cow::Borrowed(req), Cow::Owned);
         let mut corrected = Vec::new();
         if req.correct_typos {
             corrected = correct_words(&[all_of(&snap)], schema, req.to_mut())?;
@@ -379,6 +383,8 @@ enum Wanted {
     /// The same, with the words that patterns stand for. They are looked up in each segment already.
     Found(Expanded),
     Phrase(Vec<String>, u32),
+    /// The parts of a combined search.
+    Planned(Plan),
 }
 
 impl Wanted {
@@ -396,6 +402,20 @@ impl Wanted {
         };
         match &req.query {
             QueryKind::MatchAll => Self::Everything,
+            QueryKind::Combined { .. } => {
+                let planner = Planner {
+                    segments,
+                    l0,
+                    schema,
+                    analyzer,
+                    documents: documents(segments, l0).max(1) as u32,
+                    customer: None,
+                    weights: req.field_weights,
+                    near: false,
+                    keep: false,
+                };
+                Self::Planned(planner.plan(&req.query, &mut Vec::new()))
+            }
             QueryKind::Phrase { terms, .. } if terms.is_empty() => Self::Nothing,
             QueryKind::Phrase { terms, slop, .. } => {
                 Self::Phrase(terms.iter().map(|t| analyzer.stem_owned(t)).collect(), *slop)
@@ -484,6 +504,7 @@ fn in_memory(
     };
     let hits: Vec<L0Hit> = match wanted {
         Wanted::Nothing => Vec::new(),
+        Wanted::Planned(plan) => search_memory(l0, plan, filter, excluded, order, all, None).0,
         Wanted::Everything => l0.search_match_all(filter, excluded, order, all, None).0,
         Wanted::Phrase(stems, slop) => {
             let idfs = vec![1.0; stems.len()];
@@ -559,6 +580,24 @@ fn matching_docs(
     };
     let mut docs = match wanted {
         Wanted::Nothing => return RoaringBitmap::new(),
+        Wanted::Planned(_) if seg.meta.doc_count == 0 => return RoaringBitmap::new(),
+        Wanted::Planned(plan) => {
+            let mut docs = None;
+            search_segment(
+                seg,
+                seg_idx,
+                plan,
+                SortBy::IdAsc,
+                allowed,
+                range,
+                dead,
+                1,
+                Cutoff::NONE,
+                true,
+                Some(&mut docs),
+            );
+            docs.unwrap_or_default()
+        }
         Wanted::Everything => {
             let all = || {
                 let end = seg.meta.doc_count;
@@ -869,6 +908,12 @@ mod tests {
         }
 
         fn query(&mut self) -> QueryKind {
+            if self.one_in(4) {
+                let mut some = |most| (0..self.below(most)).map(|_| self.query()).collect();
+                let (any, none, prefer) = (some(3), some(2), some(2));
+                let all = vec![self.query()];
+                return QueryKind::Combined { all, any, none, prefer, highlight: false };
+            }
             let (field_mask, highlight, require_all) = (self.mask(), false, self.one_in(2));
             let word = self.word();
             let start = self.below(3);

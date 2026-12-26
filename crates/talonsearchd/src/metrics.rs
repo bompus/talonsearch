@@ -9,8 +9,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use talonsearch_core::{FieldMask, FilterSpec, IndexSizes, QueryKind, SearchRequest, SortBy};
 
-const KINDS: [&str; 7] =
-    ["terms", "phrase", "prefix", "infix", "infix_terms", "fuzzy", "match_all"];
+const KINDS: [&str; 8] =
+    ["terms", "phrase", "prefix", "infix", "infix_terms", "fuzzy", "match_all", "combined"];
 /// Each bucket is twice as wide as the one before. The first ends at 0.01 ms, the last at 5.2 s.
 const BUCKETS: usize = 20;
 const FIRST_BUCKET_NS: u64 = 10_000;
@@ -28,6 +28,7 @@ const fn kind_of(q: &QueryKind) -> usize {
         QueryKind::InfixTerms { .. } => 4,
         QueryKind::Fuzzy { .. } => 5,
         QueryKind::MatchAll => 6,
+        QueryKind::Combined { .. } => 7,
     }
 }
 
@@ -124,27 +125,14 @@ impl SlowLog {
         if self.over.is_none_or(|over| took < over) {
             return;
         }
-        let (words, fields, highlight) = match &req.query {
-            QueryKind::Terms { terms, field_mask, highlight, .. }
-            | QueryKind::Phrase { terms, field_mask, highlight, .. } => {
-                (terms.len(), *field_mask, *highlight)
-            }
-            QueryKind::InfixTerms { needles, field_mask, highlight, .. } => {
-                (needles.len(), *field_mask, *highlight)
-            }
-            QueryKind::Prefix { field_mask, highlight, .. }
-            | QueryKind::Infix { field_mask, highlight, .. }
-            | QueryKind::Fuzzy { field_mask, highlight, .. } => (1, *field_mask, *highlight),
-            QueryKind::MatchAll => (0, FieldMask::All, false),
-        };
         let mut slow = SlowSearch {
             at: 0,
             index: index.to_owned(),
             ms: took.as_secs_f64() * 1e3,
             kind: KINDS[kind_of(&req.query)],
-            words,
+            words: req.query.word_count(),
             query: self.with_words.then(|| query_text(&req.query)),
-            fields,
+            fields: req.query.field_mask(),
             filters: filters_of(&req.filter),
             excluded_words: req.exclude_terms.len(),
             sort_by: req.sort_by,
@@ -153,7 +141,7 @@ impl SlowLog {
             need_exact_total: req.need_exact_total,
             need_facets: req.need_facets,
             include_docs: req.include_docs,
-            highlight,
+            highlight: req.query.highlights(),
             correct_typos: req.correct_typos,
             suggest_spelling: req.suggest_spelling,
             total_hits,

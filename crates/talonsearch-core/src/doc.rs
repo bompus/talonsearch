@@ -1,4 +1,5 @@
 use crate::analyzer::lowercase;
+use crate::combined;
 use crate::mapping::DocMapper;
 use rustc_hash::FxHashSet;
 use serde::de::value::MapAccessDeserializer;
@@ -353,38 +354,30 @@ pub enum QueryKind {
         #[serde(default)]
         highlight: bool,
     },
+    /// Searches of any kind together, also of this one. The strings of a part are read as in a
+    /// search of its own.
+    Combined {
+        /// Each must match.
+        #[serde(default)]
+        all: Vec<Self>,
+        /// If there are any, one or more must match.
+        #[serde(default)]
+        any: Vec<Self>,
+        /// None may match.
+        #[serde(default)]
+        none: Vec<Self>,
+        /// These raise a document that matches, and change nothing else.
+        #[serde(default)]
+        prefer: Vec<Self>,
+        #[serde(default)]
+        highlight: bool,
+    },
     MatchAll,
 }
 
 impl QueryKind {
-    /// Whether the search asks for snippets.
-    pub(crate) const fn marks_matches(&self) -> bool {
-        match self {
-            Self::Terms { highlight: marks, .. }
-            | Self::Phrase { highlight: marks, .. }
-            | Self::Prefix { highlight: marks, .. }
-            | Self::Infix { highlight: marks, .. }
-            | Self::InfixTerms { highlight: marks, .. }
-            | Self::Fuzzy { highlight: marks, .. } => *marks,
-            Self::MatchAll => false,
-        }
-    }
-
-    /// The same search with or without snippets.
-    pub(crate) fn with_marks(mut self, on: bool) -> Self {
-        match &mut self {
-            Self::Terms { highlight: marks, .. }
-            | Self::Phrase { highlight: marks, .. }
-            | Self::Prefix { highlight: marks, .. }
-            | Self::Infix { highlight: marks, .. }
-            | Self::InfixTerms { highlight: marks, .. }
-            | Self::Fuzzy { highlight: marks, .. } => *marks = on,
-            Self::MatchAll => {}
-        }
-        self
-    }
-
-    pub(crate) const fn field_mask(&self) -> FieldMask {
+    /// The fields it looks in. The parts of a combined search each say their own.
+    pub const fn field_mask(&self) -> FieldMask {
         match self {
             Self::Terms { field_mask, .. }
             | Self::Phrase { field_mask, .. }
@@ -392,7 +385,49 @@ impl QueryKind {
             | Self::Infix { field_mask, .. }
             | Self::InfixTerms { field_mask, .. }
             | Self::Fuzzy { field_mask, .. } => *field_mask,
-            Self::MatchAll => FieldMask::All,
+            Self::Combined { .. } | Self::MatchAll => FieldMask::All,
+        }
+    }
+
+    /// Whether it asks for a snippet of the body.
+    pub const fn highlights(&self) -> bool {
+        match self {
+            Self::Terms { highlight, .. }
+            | Self::Phrase { highlight, .. }
+            | Self::Prefix { highlight, .. }
+            | Self::Infix { highlight, .. }
+            | Self::InfixTerms { highlight, .. }
+            | Self::Fuzzy { highlight, .. }
+            | Self::Combined { highlight, .. } => *highlight,
+            Self::MatchAll => false,
+        }
+    }
+
+    /// How many words and patterns it has.
+    pub fn word_count(&self) -> usize {
+        match self {
+            Self::Terms { terms, .. } | Self::Phrase { terms, .. } => terms.len(),
+            Self::InfixTerms { needles, .. } => needles.len(),
+            Self::Prefix { .. } | Self::Infix { .. } | Self::Fuzzy { .. } => 1,
+            Self::MatchAll => 0,
+            Self::Combined { all, any, none, prefer, .. } => {
+                let parts = all.iter().chain(any).chain(none).chain(prefer);
+                parts.map(Self::word_count).sum()
+            }
+        }
+    }
+
+    /// Asks for a snippet of the body.
+    pub fn set_highlight(&mut self, on: bool) {
+        match self {
+            Self::Terms { highlight, .. }
+            | Self::Phrase { highlight, .. }
+            | Self::Prefix { highlight, .. }
+            | Self::Infix { highlight, .. }
+            | Self::InfixTerms { highlight, .. }
+            | Self::Fuzzy { highlight, .. }
+            | Self::Combined { highlight, .. } => *highlight = on,
+            Self::MatchAll => {}
         }
     }
 }
@@ -517,6 +552,9 @@ impl SearchRequest {
             }
             QueryKind::InfixTerms { needles, .. } => {
                 (different(needles), MAX_QUERY_WORDS, "substrings")
+            }
+            QueryKind::Combined { .. } => {
+                (combined::words_in(&self.query)?, MAX_QUERY_WORDS, "words")
             }
             QueryKind::MatchAll => (0, MAX_QUERY_WORDS, "words"),
             _ => (1, MAX_QUERY_WORDS, "words"),
@@ -684,7 +722,7 @@ impl ParsedSearchRequest {
         req.suggest_spelling = self.suggest_spelling;
         req.typed = self.suggest_spelling.then_some(self.query);
         if self.highlight {
-            req.query = req.query.with_marks(true);
+            req.query.set_highlight(true);
         }
         req.check_size()?;
         Ok(req)
@@ -715,6 +753,18 @@ pub struct ScoreExplain {
     pub proximity_or_phrase_boost: f32,
     pub matched_fields: Vec<String>,
     pub terms: Vec<TermExplain>,
+    /// For a combined search: what each part added. Together they are `total_score`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub parts: Vec<PartExplain>,
+}
+
+/// One part of a combined search, as it is typed.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PartExplain {
+    pub part: String,
+    /// Whether the document has it. It adds nothing to the score when the group around it does not match.
+    pub matched: bool,
+    pub score: f32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -1037,7 +1037,9 @@ pub(super) fn search_l1_synonym_and(
 }
 
 /// Queries with more words than this get no bonus for words close together.
-const MAX_BOOSTED_TERMS: usize = 16;
+pub(super) const MAX_BOOSTED_TERMS: usize = 16;
+/// What that bonus is at most in the body, as a share of how much the words count together.
+pub(super) const PROXIMITY_SHARE: f32 = 0.85;
 
 /// The best docs that hold every word, scored with the bonus for words close together, and how many
 /// docs were looked at.
@@ -2548,7 +2550,7 @@ pub(crate) const WINDOW_LAST: u32 = WINDOW as u32 - 1;
 
 /// A bit for each doc of a window.
 #[derive(Clone, Copy)]
-struct SlotSet([u64; WINDOW / 64]);
+pub(super) struct SlotSet([u64; WINDOW / 64]);
 
 impl Default for SlotSet {
     fn default() -> Self {
@@ -2557,19 +2559,57 @@ impl Default for SlotSet {
 }
 
 impl SlotSet {
+    /// The slots from `first` to `last`.
+    pub(super) fn range(first: u32, last: u32) -> Self {
+        let mut slots = Self::default();
+        for (word, start) in slots.0.iter_mut().zip((0..).step_by(64)) {
+            if first < start + 64 && last >= start {
+                let from = first.saturating_sub(start);
+                let to = (last - start).min(63);
+                *word = u64::MAX << from & u64::MAX >> (63 - to);
+            }
+        }
+        slots
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.0.iter().all(|word| *word == 0)
+    }
+
     #[inline]
-    fn insert(&mut self, slot: usize) {
+    pub(super) fn remove(&mut self, slot: usize) {
+        self.0[slot / 64] &= !(1 << (slot % 64));
+    }
+
+    pub(super) fn subtract(&mut self, other: &Self) {
+        self.0.iter_mut().zip(other.0).for_each(|(word, gone)| *word &= !gone);
+    }
+
+    /// Calls `hit` with every slot in the set, in order.
+    #[inline]
+    pub(super) fn each(&self, mut hit: impl FnMut(usize)) {
+        for (i, &word) in self.0.iter().enumerate() {
+            let mut bits = word;
+            while bits != 0 {
+                hit(i * 64 + bits.trailing_zeros() as usize);
+                bits &= bits - 1;
+            }
+        }
+    }
+
+    #[inline]
+    pub(super) fn insert(&mut self, slot: usize) {
         self.0[slot / 64] |= 1 << (slot % 64);
     }
 
     #[inline]
-    fn has(&self, slot: usize) -> bool {
+    pub(super) fn has(&self, slot: usize) -> bool {
         self.0[slot / 64] & (1 << (slot % 64)) != 0
     }
 
     /// The first slot from `from` on that is in the set.
     #[inline]
-    fn first_from(&self, from: usize) -> Option<usize> {
+    pub(super) fn first_from(&self, from: usize) -> Option<usize> {
         let mut i = from / 64;
         let mut bits = self.0.get(i)? & (u64::MAX << (from % 64));
         while bits == 0 {

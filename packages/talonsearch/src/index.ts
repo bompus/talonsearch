@@ -20,6 +20,7 @@ export type {
   MultiSearchItem,
   NativeStatsResponse,
   NoHits,
+  PartExplain,
   QueryKind,
   ScoreExplain,
   SearchProfile,

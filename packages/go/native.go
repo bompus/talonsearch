@@ -566,6 +566,7 @@ func (idx *TalonNativeIndex) Search(query string, opts *SearchOptions) (*SearchR
 }
 
 // SearchStructured executes a structured `SearchRequest` object (`{"query": {"kind": ...}, ...}`).
+// The kind "combined" puts queries of any kind together, in its lists "all", "any", "none" and "prefer".
 func (idx *TalonNativeIndex) SearchStructured(request map[string]any) (*SearchResponse, error) {
 	resp, err := idx.execJSON(map[string]any{"op": "search", "request": request})
 	if err != nil {

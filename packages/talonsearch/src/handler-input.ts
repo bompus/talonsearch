@@ -1,7 +1,7 @@
 /** Reads and checks what a caller sends to a search route: query parameters and JSON bodies. */
 import { missingTenant } from "./batch.ts";
 import { closest } from "./options.ts";
-import type { AnyDoc, FilterSpec, SimpleSearchOptions } from "./types.ts";
+import type { AnyDoc, FilterSpec, QueryKind, SimpleSearchOptions } from "./types.ts";
 
 export class BadRequestError extends Error {
   readonly code: string;
@@ -166,7 +166,7 @@ export const ALLOWED_POST_KEYS = new Set([
 ]);
 /** What a caller can send with `complete`, beside filters. */
 const COMPLETE_KEYS = new Set(["q", "query", "limit", "filter", "complete"]);
-export const ALLOWED_QUERY_KINDS = new Set([
+const QUERY_KINDS = new Set([
   "terms",
   "phrase",
   "prefix",
@@ -174,7 +174,44 @@ export const ALLOWED_QUERY_KINDS = new Set([
   "infix_terms",
   "fuzzy",
   "match_all",
+  "combined",
 ]);
+const MAX_QUERY_DEPTH = 8;
+
+/** Refuses kinds of queries that there are not, anywhere in a combined one. The engine checks the rest. */
+export function checkQuery(query: unknown): asserts query is QueryKind {
+  let level = [query];
+  for (let depth = 0; level.length > 0; depth++) {
+    if (depth > MAX_QUERY_DEPTH) {
+      throw new BadRequestError(
+        "invalid_query",
+        `groups in a query can be ${MAX_QUERY_DEPTH} deep at most`,
+      );
+    }
+    const inner: unknown[] = [];
+    for (const part of level) {
+      const fields = (typeof part === "object" && part !== null ? part : {}) as AnyDoc;
+      if (typeof fields["kind"] !== "string" || !QUERY_KINDS.has(fields["kind"])) {
+        throw new BadRequestError(
+          "invalid_query",
+          'structured `query.kind` must be one of "terms", "phrase", "prefix", "infix", "infix_terms", "fuzzy", "combined", or "match_all"',
+        );
+      }
+      if (fields["kind"] === "combined") {
+        for (const list of ["all", "any", "none", "prefer"]) {
+          const parts = fields[list] ?? [];
+          if (!Array.isArray(parts)) {
+            throw new BadRequestError("invalid_query", `\`${list}\` must be an array of queries`);
+          }
+          for (const p of parts) {
+            inner.push(p);
+          }
+        }
+      }
+    }
+    level = inner;
+  }
+}
 /** Refuses the options of a search, which would do nothing. */
 export function checkCompleteKeys(keys: Iterable<string>, filterFields: ReadonlySet<string>): void {
   for (const key of keys) {

@@ -463,6 +463,11 @@ class TalonNativeIndex:
         return self._exec_json(cmd)["search"]
 
     def search_structured(self, request: dict[str, Any]) -> dict[str, Any]:
+        """Run a search given as a dict, such as ``{"query": {"kind": "phrase", "terms": [...]}}``.
+
+        ``{"kind": "combined", "all": [...], "any": [...], "none": [...], "prefer": [...]}`` puts
+        queries of any kind together. ``docs/searching.md`` lists the kinds.
+        """
         return self._exec_json({"op": "search", "request": request})["search"]
 
     def msearch(self, requests: list[dict[str, Any]]) -> dict[str, Any]:

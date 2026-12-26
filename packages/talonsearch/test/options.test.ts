@@ -151,6 +151,26 @@ test("a structured search for part of a word returns snippets", () => {
   ).toThrow("write it inside `query`");
 });
 
+test("a combined search has phrases, words and patterns together", () => {
+  const query: QueryKind = {
+    kind: "combined",
+    all: [{ kind: "infix", needle: "ackpac" }],
+    none: [{ kind: "phrase", terms: ["no", "such", "phrase"] }],
+    prefer: [{ kind: "combined", any: [{ kind: "prefix", prefix: "zz" }, { kind: "match_all" }] }],
+    highlight: true,
+  };
+  const [hit] = index.searchStructured({ query, explain: true }).hits;
+  expect(hit?.snippet).toContain("<mark>backpack</mark>");
+  const parts = hit?.explanation?.parts?.map((p) => [p.part, p.matched, p.score > 0]);
+  expect(parts).toEqual([
+    ["*ackpac*", true, true],
+    ["zz*", false, false],
+  ]);
+  const left = { ...query, none: query.all ?? [] };
+  expect(index.searchStructured({ query: left }).hits).toEqual([]);
+  expect(() => index.searchStructured({ query: { kind: "combined" } })).toThrow("needs something");
+});
+
 test("objects of a class are refused everywhere, as what they inherit can go unnoticed", async () => {
   class Right {
     q = "mug";

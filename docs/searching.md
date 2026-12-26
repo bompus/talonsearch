@@ -46,7 +46,7 @@ invalid search: `titel` at character 2: no field to search in has this name; did
 
 ## Structured JSON
 
-Structured JSON (`query.kind` is lowercase `"terms" | "phrase" | "prefix" | "infix" | "infix_terms" | "fuzzy" | "match_all"`):
+Structured JSON (`query.kind` is lowercase `"terms" | "phrase" | "prefix" | "infix" | "infix_terms" | "fuzzy" | "combined" | "match_all"`):
 
 ```json
 {
@@ -55,6 +55,39 @@ Structured JSON (`query.kind` is lowercase `"terms" | "phrase" | "prefix" | "inf
   "limit": 20
 }
 ```
+
+### Phrases, words and patterns in one search
+
+The kind `combined` has four lists of queries, of any kind and also of this one:
+
+```json
+{
+  "query": {
+    "kind": "combined",
+    "all": [
+      { "kind": "phrase", "terms": ["paid", "leave"] },
+      {
+        "kind": "combined",
+        "any": [
+          { "kind": "terms", "terms": ["california"], "field_mask": "title" },
+          { "kind": "prefix", "prefix": "calif" }
+        ]
+      }
+    ],
+    "none": [{ "kind": "terms", "terms": ["draft"] }],
+    "prefer": [{ "kind": "terms", "terms": ["nurse", "union"] }],
+    "highlight": true
+  }
+}
+```
+
+- **`all`:** each must match.
+- **`any`:** if there are any, one or more must match, also beside `all`.
+- **`none`:** none may match. Words here find no synonyms, as in `exclude_terms`. With only `none`, every other document is found.
+- **`prefer`:** raises the documents that match, and changes nothing else.
+- **The score** is the sum of the scores of all parts that match. A prefix, a substring or a typo counts with its best matching word here, because one can stand for thousands of words. On its own it counts with their sum.
+- **`highlight`** goes on the outermost `combined` and marks every part. `explain: true` adds `parts`: each part as text, whether the document has it, and what it added.
+- `correct_typos` corrects the plain words of every list but `none`. `suggest_spelling` suggests nothing for a `combined` query.
 
 ## Options
 
@@ -111,7 +144,7 @@ Add `explain: true`. When nothing is found, the response has `no_hits`:
 
 ## Limits
 
-One search can have up to `1,024` words or substrings, excluded words included. A phrase can have up to `256` words, and up to `64` substrings can be required together. A larger search is refused with an error that names the limit: HTTP answers `400` with the code `invalid_query`. A highlight tag can have up to `1,024` bytes.
+One search can have up to `1,024` words or substrings, excluded words included. A phrase can have up to `256` words, and up to `64` substrings can be required together. A `combined` query can have up to `32` parts, `256` words in all its phrases together, and groups `8` deep. A phrase, a pattern, a substring or a list of words is one part. A larger search is refused with an error that names the limit: HTTP answers `400` with the code `invalid_query`. A highlight tag can have up to `1,024` bytes.
 
 ## Correcting misspelled words
 

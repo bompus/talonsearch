@@ -647,6 +647,7 @@ func (c *TalonHttpClient) Search(ctx context.Context, index, query string, opts 
 }
 
 // SearchStructured executes a structured `SearchRequest` object (`{"query": {"kind": ...}, ...}`).
+// The kind "combined" puts queries of any kind together, in its lists "all", "any", "none" and "prefer".
 func (c *TalonHttpClient) SearchStructured(ctx context.Context, index string, request map[string]any) (*SearchResponse, error) {
 	var out SearchResponse
 	if err := c.doJSON(ctx, http.MethodPost, "/indexes/"+url.PathEscape(index)+"/search", request, &out); err != nil {
