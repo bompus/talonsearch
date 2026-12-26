@@ -63,9 +63,14 @@ pub(crate) fn remove_logs_of_copies(root: &Path, keep: &Path) -> io::Result<()> 
 fn sync_files(dir: &Path, files: &[CopyFile]) -> io::Result<()> {
     let sync = |f: &CopyFile| File::options().write(true).open(dir.join(&f.name))?.sync_data();
     std::thread::scope(|s| {
-        let all: Vec<_> = files.iter().map(|f| s.spawn(move || sync(f))).collect();
-        all.into_iter().try_for_each(|one| {
-            one.join().unwrap_or_else(|_| Err(io::Error::other("a file could not be synced")))
+        let start = |f| std::thread::Builder::new().spawn_scoped(s, move || sync(f));
+        let all: Vec<_> = files.iter().map(|f| (f, start(f))).collect();
+        all.into_iter().try_for_each(|(f, one)| match one {
+            Ok(one) => {
+                one.join().unwrap_or_else(|_| Err(io::Error::other("a file could not be synced")))
+            }
+            // There is no thread for it.
+            Err(_) => sync(f),
         })
     })?;
     sync_dir(dir)
