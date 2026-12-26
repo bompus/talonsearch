@@ -264,6 +264,7 @@ impl FilterSpec {
     }
 
     /// The same without the conditions on own fields.
+    #[inline]
     pub(crate) fn matches_built_in(&self, doc: &DocInput) -> bool {
         if let Some(t) = self.tenant_id {
             if doc.tenant_id != t {

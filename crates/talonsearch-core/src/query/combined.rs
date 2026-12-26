@@ -1310,7 +1310,7 @@ pub(super) fn search_memory(
     facets_out: Option<&mut FacetCounts>,
 ) -> (Vec<L0Hit>, u64) {
     let tables = l0.read();
-    let (mut page, mut total) = (Page::new(sort_by, limit), 0);
+    let (mut page, mut total) = (Page::new(&tables, sort_by, limit), 0);
     let mut facets = facets_out.is_some().then(FacetCounter::default);
     for table in tables.iter() {
         let Some(hi) = (table.docs.len() as u32).checked_sub(1) else { continue };
@@ -1331,7 +1331,7 @@ pub(super) fn search_memory(
                 if let Some(facets) = &mut facets {
                     facets.add(doc);
                 }
-                page.offer(table, place, from_whole_score(sum), None);
+                page.offer(table.base + place, doc, from_whole_score(sum), None);
             },
         );
     }
