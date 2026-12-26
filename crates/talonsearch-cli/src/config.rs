@@ -163,10 +163,16 @@ fn read_cluster(v: Value) -> io::Result<ClusterOptions> {
         fail("`cluster` needs a `secret`, and on a server with copies the address of its `leader`, both as text")
     };
     let Value::Object(mut o) = v else { return Err(bad()) };
-    let mut text = |k: &str| match o.remove(k) {
+    let mut text = |k: &str| {
+        match o.remove(k) {
         None | Some(Value::Null) => Ok(None),
+        // Without the name, which is the secret itself when that is written here and starts with a `$`.
+        Some(Value::String(s)) if k == "secret" => expand_env(&s).map(Some).map_err(|_| {
+            fail("the `secret` of `cluster` starts with `$`, so it has to name an environment variable, and that is not set")
+        }),
         Some(Value::String(s)) => expand_env(&s).map(Some),
         Some(_) => Err(bad()),
+    }
     };
     let (secret, leader) = (text("secret")?.ok_or_else(bad)?, text("leader")?);
     if let Some(k) = o.keys().next() {
@@ -816,6 +822,10 @@ mod tests {
             (r#"{"cluster": {"secret": "tooshort"}, "indexes": {}}"#, "at least 16"),
             (r#"{"cluster": {"secret": "0123456789abcdef", "self": "x"}}"#, "no setting `self`"),
             (r#"{"cluster": {"secret": "0123456789abcdef"}}"#, "needs an `indexes` object"),
+            (
+                r#"{"cluster": {"secret": "$uper-secret-value-1"}}"#,
+                "environment variable, and that is",
+            ),
             (r#"{"cluster": {"leader": "http://a:1"}}"#, "needs a `secret`"),
             (
                 r#"{"cluster": {"secret": "0123456789abcdef"}, "http": "none", "indexes": {}}"#,
@@ -834,6 +844,7 @@ mod tests {
         ] {
             let e = parse(json).unwrap_err().to_string();
             assert!(e.contains(want), "{json}: {e}");
+            assert!(!e.contains("uper-secret"), "{e}");
         }
     }
 }
