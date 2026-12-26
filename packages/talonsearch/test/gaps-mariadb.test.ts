@@ -200,4 +200,36 @@ describe.skipIf(!MARIADB_DIR)("MariaDB, rare cases", () => {
       await p.stop();
     }
   }, 30_000);
+
+  test("rows and positions are read only from the server that is followed", async () => {
+    const otherPort = await freePort();
+    const other = await startMariaDb(path.join(tmpDir, "gaps-other"), otherPort, 2);
+    const front = await freePort();
+    // The address leads to the other server for a moment, after the first one has said who it is.
+    let connections = 0;
+    const link = await openLink(front, () => (++connections === 1 ? port : otherPort));
+    const dir = served("placed", []);
+    const url = db.url.replace(`:${port}`, `:${front}`);
+    let p: ReturnType<typeof start> | undefined;
+    try {
+      for (const [s, title] of [
+        [db, "Right"],
+        [other, "Wrong"],
+      ] as const) {
+        s.exec("CREATE TABLE placed (id int PRIMARY KEY, title text)");
+        s.exec(`INSERT INTO placed VALUES (1, '${title}')`);
+      }
+      p = start("talonsearch", ["serve"], dir, url);
+      await p.says("another server took over");
+      link.to = () => port;
+      await p.stop();
+      p = start("talonsearch", ["serve"], dir, url);
+      await p.says("following changes");
+      expect(titles(path.join(dir, "talonsearch-data/placed"))).toEqual(["Right"]);
+    } finally {
+      await p?.stop();
+      link.close();
+      other.process.kill("SIGKILL");
+    }
+  }, 60_000);
 });

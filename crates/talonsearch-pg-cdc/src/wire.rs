@@ -52,7 +52,7 @@ pub struct PgReplConfig {
     pub reconnect_max_ms: u64,
     /// Maximum reconnect attempts (`None` = unlimited bounded backoff, `Some(0)` = fail immediately).
     pub max_reconnects: Option<u32>,
-    /// Stream only from this server state, as `server_identity` returned it. A different one ends the
+    /// Read and stream only from this server state, as `server_identity` returned it. A different one ends the
     /// session as a dropped connection does.
     pub expect_server: Option<ServerIdentity>,
 }
@@ -646,6 +646,9 @@ fn open_session(cfg: &PgReplConfig, writable: bool) -> io::Result<PgStream> {
     let mut stream = connect_pg(cfg, false)?;
     // A query may think for longer than the replication read timeout before its first row.
     stream.set_read_timeout(None)?;
+    if let Some(want) = &cfg.expect_server {
+        expect_server(&mut stream, IDENTIFY_BY_QUERY, want)?;
+    }
     if !writable {
         write_simple_query(&mut stream, "SET default_transaction_read_only = on")?;
         if let (_, Some((code, msg))) = wait_for_query_rows(&mut stream)? {
@@ -1073,7 +1076,14 @@ fn walsender_rows(stream: &mut PgStream, sql: &str) -> io::Result<Vec<PgRow>> {
     }
 }
 
-fn identify(stream: &mut PgStream) -> io::Result<ServerIdentity> {
+/// Gives the system and the timeline on a replication connection.
+const IDENTIFY: &str = "IDENTIFY_SYSTEM";
+/// The same on any other connection.
+const IDENTIFY_BY_QUERY: &str = "SELECT system_identifier, \
+     ('x' || left(pg_walfile_name(pg_current_wal_insert_lsn()), 8))::bit(32)::int \
+     FROM pg_control_system()";
+
+fn identify(stream: &mut PgStream, sql: &str) -> io::Result<ServerIdentity> {
     let standby = walsender_rows(stream, "SELECT pg_is_in_recovery()::text")?;
     if standby.first().and_then(|r| r.first()?.as_deref()) == Some("true") {
         return Err(io::Error::new(
@@ -1081,7 +1091,7 @@ fn identify(stream: &mut PgStream) -> io::Result<ServerIdentity> {
             "this server is a standby; waiting for the primary",
         ));
     }
-    let rows = walsender_rows(stream, "IDENTIFY_SYSTEM")?;
+    let rows = walsender_rows(stream, sql)?;
     let mut cols = rows.into_iter().next().unwrap_or_default().into_iter();
     let system = cols.next().flatten();
     let timeline = cols.next().flatten().and_then(|t| t.parse().ok());
@@ -1089,14 +1099,14 @@ fn identify(stream: &mut PgStream) -> io::Result<ServerIdentity> {
         (Some(system), Some(timeline)) => Ok(ServerIdentity { system, timeline }),
         _ => Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            "IDENTIFY_SYSTEM returned no system or timeline",
+            "the server did not say which system and timeline it is on",
         )),
     }
 }
 
 /// Ends a session that reached another server than the checks before it did.
-fn expect_server(stream: &mut PgStream, want: &ServerIdentity) -> io::Result<()> {
-    if identify(stream)? == *want {
+fn expect_server(stream: &mut PgStream, sql: &str, want: &ServerIdentity) -> io::Result<()> {
+    if identify(stream, sql)? == *want {
         return Ok(());
     }
     Err(io::Error::new(io::ErrorKind::ConnectionAborted, "another server took over"))
@@ -1104,7 +1114,7 @@ fn expect_server(stream: &mut PgStream, want: &ServerIdentity) -> io::Result<()>
 
 /// Identifies the primary. A standby is an error that waiting can fix.
 pub fn server_identity(cfg: &PgReplConfig) -> io::Result<ServerIdentity> {
-    identify(&mut connect_pg(cfg, true)?)
+    identify(&mut connect_pg(cfg, true)?, IDENTIFY)
 }
 
 /// Where the server's history left `timeline`, or `None` when it was never on it. Changes after
@@ -1119,7 +1129,7 @@ pub fn timeline_end(
         return Ok(None);
     }
     let mut stream = connect_pg(cfg, true)?;
-    expect_server(&mut stream, now)?;
+    expect_server(&mut stream, IDENTIFY, now)?;
     let rows = walsender_rows(&mut stream, &format!("TIMELINE_HISTORY {}", now.timeline))?;
     let text = rows.into_iter().next().and_then(|r| r.into_iter().nth(1)?).unwrap_or_default();
     Ok(parse_timeline_end(&text, timeline))
@@ -1138,7 +1148,7 @@ fn parse_timeline_end(history: &str, timeline: u32) -> Option<u64> {
 pub fn log_end(cfg: &PgReplConfig) -> io::Result<u64> {
     let mut stream = connect_pg(cfg, true)?;
     if let Some(want) = &cfg.expect_server {
-        expect_server(&mut stream, want)?;
+        expect_server(&mut stream, IDENTIFY, want)?;
     }
     let rows = walsender_rows(&mut stream, "SELECT pg_current_wal_insert_lsn()::text")?;
     slot_position_of(rows.into_iter().next().unwrap_or_default())
@@ -1176,7 +1186,7 @@ fn run_replication_session(
 ) -> io::Result<()> {
     let mut stream = connect_pg(cfg, true)?;
     if let Some(want) = &cfg.expect_server {
-        expect_server(&mut stream, want)?;
+        expect_server(&mut stream, IDENTIFY, want)?;
     }
     check_slot_kept(&mut stream, cfg, processor.last_lsn(), slot_seen)?;
 

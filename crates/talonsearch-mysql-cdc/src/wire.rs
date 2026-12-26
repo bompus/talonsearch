@@ -69,7 +69,7 @@ pub struct MysqlReplConfig {
     pub print_ready: bool,
     pub reconnect_max_ms: u64,
     pub max_reconnects: Option<u32>,
-    /// Stream only from this server, as `server_identity` named it. Another one ends the session as
+    /// Read and stream only from this server, as `server_identity` named it. Another one ends the session as
     /// a dropped connection does.
     pub expect_server: Option<String>,
 }
@@ -735,9 +735,24 @@ fn identify(conn: &mut MysqlConn) -> io::Result<String> {
     })
 }
 
+/// Connects, and fails when the address leads to another server than `expect_server`. That can be so for
+/// a moment, so every connection checks it.
+fn connect_expected(cfg: &MysqlReplConfig) -> io::Result<MysqlConn> {
+    let mut conn = MysqlConn::connect(cfg)?;
+    if let Some(want) = &cfg.expect_server {
+        if identify(&mut conn)? != *want {
+            return Err(io::Error::new(
+                io::ErrorKind::ConnectionAborted,
+                "another server took over",
+            ));
+        }
+    }
+    Ok(conn)
+}
+
 /// The server's current binlog position.
 pub fn current_position(cfg: &MysqlReplConfig) -> io::Result<BinlogCheckpoint> {
-    MysqlConn::connect(cfg)?.show_master_status()
+    connect_expected(cfg)?.show_master_status()
 }
 
 /// Quotes any identifier for use in SQL.
@@ -751,7 +766,7 @@ pub fn query_rows(
     sql: &str,
     on_row: impl FnMut(&[Column], Vec<Option<String>>) -> io::Result<()>,
 ) -> io::Result<()> {
-    let mut conn = MysqlConn::connect(cfg)?;
+    let mut conn = connect_expected(cfg)?;
     // A query may think for longer than the replication read timeout before its first row.
     conn.stream.set_read_timeout(None)?;
     conn.exec_cmd(SQL_UTC)?;
@@ -885,15 +900,7 @@ fn run_replication_session(
     printed_ready: &mut bool,
     on_stream: &mut dyn FnMut(),
 ) -> io::Result<()> {
-    let mut conn = MysqlConn::connect(cfg)?;
-    if let Some(want) = &cfg.expect_server {
-        if identify(&mut conn)? != *want {
-            return Err(io::Error::new(
-                io::ErrorKind::ConnectionAborted,
-                "another server took over",
-            ));
-        }
-    }
+    let mut conn = connect_expected(cfg)?;
     conn.verify_binlog_settings()?;
     introspect_table_columns(&mut conn, processor)?;
 

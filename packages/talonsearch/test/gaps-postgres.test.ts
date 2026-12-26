@@ -3,7 +3,7 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import fs from "node:fs";
 import path from "node:path";
 import { freePort, project, run, tmpDir, until } from "./cli.ts";
-import { documents, start } from "./link.ts";
+import { documents, openLink, start } from "./link.ts";
 import { PG_BIN, pgCtl, pgInit, pgRun } from "./postgres.ts";
 
 describe.skipIf(!PG_BIN)("PostgreSQL, rare cases", () => {
@@ -89,6 +89,47 @@ describe.skipIf(!PG_BIN)("PostgreSQL, rare cases", () => {
       expect(titles(dir, "again")).toEqual(["Later", "New"]);
     } finally {
       await p.stop();
+    }
+  }, 30_000);
+
+  test("rows are read only from the server whose changes are followed", async () => {
+    const other = await server("other");
+    for (const s of [db, other]) {
+      s.exec("CREATE TABLE placed (id int PRIMARY KEY, title text)");
+    }
+    db.exec("INSERT INTO placed VALUES (1, 'Right')");
+    other.exec("INSERT INTO placed VALUES (1, 'Wrong')");
+    other.exec("CREATE PUBLICATION placed FOR TABLE placed");
+    other.exec("SELECT pg_create_logical_replication_slot('placed', 'pgoutput')");
+    db.exec("CREATE PUBLICATION placed FOR TABLE placed");
+    db.exec("SELECT pg_create_logical_replication_slot('placed', 'pgoutput')");
+    for (const s of [db, other]) {
+      s.exec("CREATE ROLE reader LOGIN REPLICATION");
+      s.exec("GRANT SELECT ON placed TO reader");
+    }
+    const front = await freePort();
+    // The address leads to the other server for a moment, when the rows are read. Before that are four
+    // queries for the publication and the slot.
+    let queries = 0;
+    const link = await openLink(
+      front,
+      (first) => (first?.includes("replication") || ++queries <= 4 ? db.port : other.port),
+      true,
+    );
+    const dir = served("placed", "placed");
+    const url = `postgres://reader@127.0.0.1:${front}/postgres?sslmode=disable`;
+    let p = start("talonsearch", ["serve"], dir, url);
+    try {
+      await until(p.log, async () => /following changes|another server/.test(p.log()));
+      expect(queries).toBeGreaterThan(4);
+      link.to = () => db.port;
+      await p.stop();
+      p = start("talonsearch", ["serve"], dir, url);
+      await p.says("following changes");
+      expect(titles(dir, "placed")).toEqual(["Right"]);
+    } finally {
+      await p.stop();
+      link.close();
     }
   }, 30_000);
 
