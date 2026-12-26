@@ -48,6 +48,8 @@ final class TalonNativeIndex
             uint64_t* out_total
         );
         void* talon_exec_json(TalonEngine* handle, const char* cmd_json);
+        uint64_t* talon_search_ids(TalonEngine* handle, const char* request_json, uint64_t* out_len);
+        void talon_free_ids(uint64_t* ids, uint64_t len);
         void talon_free_str(void* ptr);
         void talon_close(TalonEngine* handle);
         const char* talon_last_error(void);
@@ -359,6 +361,34 @@ final class TalonNativeIndex
             }
         }
         return ['results' => $results];
+    }
+
+    /**
+     * Finds the IDs of all documents that a search matches, for a database that filters, sorts and pages
+     * them itself. They are all there unless you set `limit`. Numbers rise; text IDs have no order.
+     *
+     * @param string|array<string, mixed> $query a search as text, or a structured one: `['kind' => ...]`
+     * @param array<string, mixed> $options filter, exclude_terms, field_weights, correct_typos, strict_syntax, limit
+     * @return array{ids: list<int>|list<string>, total_hits: int, corrected?: list<array{word: string, taken_for: string}>}
+     */
+    public function searchIds(string|array $query, array $options = []): array
+    {
+        $length = $this->ffi->new('uint64_t');
+        $request = JsonBatches::idsRequest($query, $options);
+        $ptr = $this->ffi->talon_search_ids($this->requireHandle(), $request, FFI::addr($length));
+        if ($ptr === null || FFI::isNull($ptr)) {
+            throw new RuntimeException($this->ffi->talon_last_error() ?? 'talon_search_ids returned null');
+        }
+        try {
+            $packed = FFI::string($this->ffi->cast('char*', $ptr), $length->cdata * 8);
+        } finally {
+            $this->ffi->talon_free_ids($ptr, $length->cdata);
+        }
+        $found = JsonBatches::readIds($packed);
+        if (($found['ok'] ?? true) === false) {
+            throw new RuntimeException($found['error']);
+        }
+        return $found;
     }
 
     /**

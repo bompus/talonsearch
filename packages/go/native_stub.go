@@ -49,6 +49,9 @@ func (*TalonNativeIndex) MultiSearch([]MultiSearchItem) (*MultiSearchResponse, e
 func (*TalonNativeIndex) Complete(string, *CompleteOptions) ([]string, error) {
 	return nil, errNativeRequiresCGO
 }
+func (*TalonNativeIndex) SearchIDs(string, *IDsOptions) (*MatchingIDs, error) {
+	return nil, errNativeRequiresCGO
+}
 func (*TalonNativeIndex) Upsert(any) (int, error)       { return 0, errNativeRequiresCGO }
 func (*TalonNativeIndex) Update(any, any) (bool, error) { return false, errNativeRequiresCGO }
 func (*TalonNativeIndex) UpdateMany(any) (*UpdateReport, error) {

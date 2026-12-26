@@ -1,4 +1,4 @@
-import { CString, FFIType, dlopen, ptr } from "bun:ffi";
+import { CString, FFIType, dlopen, ptr, toArrayBuffer } from "bun:ffi";
 import fs from "node:fs";
 import path from "node:path";
 import {
@@ -92,7 +92,7 @@ function loadBackend(libPath?: string): NativeBackend {
   const resolved = resolveNativeLibraryPath(libPath);
   let cached = backendCache.get(resolved);
   if (!cached) {
-    cached = loadBunBackend({ CString, FFIType, dlopen, ptr }, resolved);
+    cached = loadBunBackend({ CString, FFIType, dlopen, ptr, toArrayBuffer }, resolved);
     backendCache.set(resolved, cached);
   }
   return cached;

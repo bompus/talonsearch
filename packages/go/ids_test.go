@@ -1,0 +1,25 @@
+package talonsearch
+
+import (
+	"encoding/binary"
+	"fmt"
+	"testing"
+)
+
+func TestReadIDs(t *testing.T) {
+	head := `{"total_hits":3}`
+	packed := binary.LittleEndian.AppendUint64(nil, uint64(len(head)))
+	packed = append(packed, head...)
+	for _, id := range []uint64{0, 7, 1<<64 - 1} {
+		packed = binary.LittleEndian.AppendUint64(packed, id)
+	}
+	found, err := readIDs(packed)
+	if err != nil || found.TotalHits != 3 || fmt.Sprint(found.IDs) != "[0 7 18446744073709551615]" {
+		t.Fatalf("%+v %v", found, err)
+	}
+	for _, size := range []int{0, 7, 12} {
+		if _, err := readIDs(packed[:size]); err == nil {
+			t.Fatalf("%d bytes are no answer", size)
+		}
+	}
+}

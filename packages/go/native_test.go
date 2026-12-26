@@ -218,7 +218,7 @@ func TestNativeMappedDocuments(t *testing.T) {
 	defer idx.Close()
 	exerciseMapped(t, mappedIndex{
 		upsert: idx.Upsert, update: idx.Update, updateMany: idx.UpdateMany, sync: idx.Sync,
-		getInto: idx.GetInto, search: idx.Search, complete: idx.Complete, delete: idx.Delete,
+		getInto: idx.GetInto, search: idx.Search, complete: idx.Complete, searchIDs: idx.SearchIDs, delete: idx.Delete,
 	})
 }
 

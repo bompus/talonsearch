@@ -104,6 +104,15 @@ async function exercise(idx: TalonIndex<Product, string> | TalonNativeIndex<Prod
     "Enamel mug",
   ]);
   expect(await idx.complete("Enamel mu", { filter: { account_id: 8 } })).toEqual([]);
+  const some = await idx.searchIds("mug | plate", { limit: 1 });
+  expect([some.ids.length, some.total_hits]).toEqual([1, 2]);
+  const both = await idx.searchIds("mug | plate", { filter: { state: "active" } });
+  expect(both.ids.toSorted()).toEqual([MUG.uuid, PLATE.uuid]);
+  expect(await idx.searchIds("enamle", { correct_typos: true })).toEqual({
+    ids: [MUG.uuid],
+    total_hits: 1,
+    corrected: [{ word: "enamle", taken_for: "enamel" }],
+  });
   // The default-options path must not leak the hashed internal ID.
   expect((await idx.search("plate")).hits[0]?.id).toBe(PLATE.uuid);
   expect((await idx.search("plate", { filter: { state: { not: "active" } } })).hits).toEqual([]);

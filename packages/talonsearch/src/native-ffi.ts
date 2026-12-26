@@ -8,14 +8,17 @@ import {
   type NativeBuildInfo,
 } from "./native-core.ts";
 
-export type BunFfi = Pick<typeof BunFfiModule, "CString" | "FFIType" | "dlopen" | "ptr">;
+export type BunFfi = Pick<
+  typeof BunFfiModule,
+  "CString" | "FFIType" | "dlopen" | "ptr" | "toArrayBuffer"
+>;
 
 /**
  * Loads the native library with Bun's FFI. The caller passes `bun:ffi`, because one entry point
  * imports it statically and the other must also load in Node.js, which does not have it.
  */
 export function loadBunBackend(ffi: BunFfi, resolvedPath: string): NativeBackend {
-  const { CString, FFIType, dlopen, ptr } = ffi;
+  const { CString, FFIType, dlopen, ptr, toArrayBuffer } = ffi;
   const lib = dlopen(resolvedPath, {
     talon_version: { args: [], returns: FFIType.ptr },
     talon_build_info: { args: [], returns: FFIType.ptr },
@@ -46,6 +49,11 @@ export function loadBunBackend(ffi: BunFfi, resolvedPath: string): NativeBackend
       returns: FFIType.u32,
     },
     talon_exec_json: { args: [FFIType.ptr, FFIType.cstring], returns: FFIType.ptr },
+    talon_search_ids: {
+      args: [FFIType.ptr, FFIType.cstring, FFIType.ptr],
+      returns: FFIType.ptr,
+    },
+    talon_free_ids: { args: [FFIType.ptr, FFIType.u64], returns: FFIType.void },
     talon_free_str: { args: [FFIType.ptr], returns: FFIType.void },
     talon_close: { args: [FFIType.ptr], returns: FFIType.void },
   });
@@ -153,6 +161,21 @@ export function loadBunBackend(ffi: BunFfi, resolvedPath: string): NativeBackend
       const raw = new CString(resPtr).toString();
       syms.talon_free_str(resPtr);
       return raw;
+    },
+    searchIds(handle, command) {
+      const length = new BigUint64Array(new ArrayBuffer(8));
+      const found = syms.talon_search_ids(handle as Pointer, ptr(command), ptr(length));
+      keepAlive(command);
+      if (!found) {
+        const errPtr = syms.talon_last_error();
+        throw new Error(errPtr ? new CString(errPtr).toString() : "talon_search_ids returned null");
+      }
+      const words = Number(length[0]);
+      try {
+        return toArrayBuffer(found, 0, words * 8).slice(0);
+      } finally {
+        syms.talon_free_ids(found, words);
+      }
     },
     close(handle) {
       syms.talon_close(handle as Pointer);

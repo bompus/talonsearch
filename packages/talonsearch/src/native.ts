@@ -41,6 +41,7 @@ interface NapiAddon {
     outTotal: BigUint64Array,
   ): number;
   execJson(handle: unknown, command: Uint8Array): string | null;
+  searchIds(handle: unknown, command: Uint8Array): ArrayBuffer;
   close(handle: unknown): void;
   lastError(): string | null;
 }
@@ -154,6 +155,7 @@ function loadNapiBackend(resolvedPath: string): NativeBackend {
           outTotal,
         ),
     execJson: (handle, command) => addon.execJson(handle, command),
+    searchIds: (handle, command) => addon.searchIds(handle, command),
     close: (handle) => addon.close(handle),
     lastError: () => addon.lastError(),
   };

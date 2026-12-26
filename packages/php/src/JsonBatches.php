@@ -15,6 +15,7 @@ final class JsonBatches
         'highlight_post', 'snippet_chars', 'explain', 'profile', 'correct_typos',
         'suggest_spelling', 'strict_syntax',
     ];
+    private const IDS_OPTIONS = ['filter', 'exclude_terms', 'field_weights', 'correct_typos', 'strict_syntax', 'limit'];
     private const COMPLETE_OPTIONS = ['limit', 'filter'];
     private const FILTERS = [
         'tenant_id', 'tenant_ids', 'status', 'statuses', 'exclude_statuses', 'category', 'categories',
@@ -70,6 +71,38 @@ final class JsonBatches
     {
         self::check('complete', $options, self::COMPLETE_OPTIONS);
         return self::dropEmptyFilter(['q' => $query] + array_filter($options, static fn(mixed $v): bool => $v !== null));
+    }
+
+    /**
+     * The JSON that asks for the IDs of all documents that a search matches.
+     *
+     * @param string|array<mixed> $query
+     * @param array<mixed> $options
+     */
+    public static function idsRequest(string|array $query, array $options): string
+    {
+        self::check('searchIds', $options, self::IDS_OPTIONS);
+        $search = [is_string($query) ? 'q' : 'query' => $query];
+        $given = array_filter($options, static fn(mixed $v): bool => $v !== null);
+        return json_encode(self::dropEmptyFilter($search + $given), JSON_THROW_ON_ERROR);
+    }
+
+    /**
+     * Reads what the engine packs: how many bytes of JSON follow, the JSON, then 8 bytes for each ID, low
+     * byte first. Text IDs are in the JSON.
+     *
+     * @return array<string, mixed>
+     */
+    public static function readIds(string $packed): array
+    {
+        $jsonBytes = unpack('P', $packed)[1];
+        /** @var array<string, mixed> $found */
+        $found = json_decode(substr($packed, 8, $jsonBytes), true, 512, JSON_THROW_ON_ERROR);
+        if (!isset($found['ids']) && ($found['ok'] ?? true)) {
+            $hasIds = strlen($packed) > 8 + $jsonBytes;
+            $found['ids'] = $hasIds ? array_values(unpack('P*', $packed, 8 + $jsonBytes)) : [];
+        }
+        return $found;
     }
 
     /**

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from array import array
 from collections.abc import Iterable, Iterator, Mapping
 from typing import Any, Union
 
@@ -25,6 +26,44 @@ def id_list(ids: DocId | Iterable[DocId]) -> list[DocId]:
     if isinstance(ids, (int, str)):
         return [validate_doc_id(ids)]
     return [validate_doc_id(i) for i in ids]
+
+
+def ids_request(
+    query: str | Mapping[str, Any],
+    filter: dict[str, Any] | None,
+    exclude_terms: list[str] | None,
+    field_weights: dict[str, float] | None,
+    correct_typos: bool,
+    strict_syntax: bool,
+    limit: int | None,
+) -> str:
+    """The JSON that asks for the IDs of all documents that a search matches."""
+    request = {
+        "q" if isinstance(query, str) else "query": query,
+        "filter": filter,
+        "exclude_terms": exclude_terms,
+        "field_weights": field_weights,
+        "correct_typos": correct_typos,
+        "strict_syntax": strict_syntax,
+        "limit": limit,
+    }
+    given = {k: v for k, v in request.items() if v is not None}
+    return json.dumps(given, default=str, separators=(",", ":"))
+
+
+def read_ids(packed: bytes | memoryview) -> dict[str, Any]:
+    """Read what the engine packs: the length of a JSON head, the head, then 8 bytes for each ID.
+
+    Text IDs are in the head. Numbers become an ``array`` in the byte order of this machine, which is low
+    byte first wherever the engine runs.
+    """
+    packed = memoryview(packed)
+    start = 8 + int.from_bytes(packed[:8], "little")
+    found = json.loads(bytes(packed[8:start]))
+    if "ids" not in found and found.get("ok") is not False:
+        found["ids"] = array("Q")
+        found["ids"].frombytes(packed[start:])
+    return found
 
 
 def json_batches(docs: Doc | Iterable[Doc]) -> Iterator[str]:

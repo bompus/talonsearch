@@ -246,6 +246,30 @@ export interface CompleteOptions {
   filter?: FilterSpec | AnyDoc;
 }
 
+/** Options for `searchIds(q, opts)`: all that decides which documents match, and `limit`. */
+export interface IdsOptions {
+  filter?: FilterSpec | AnyDoc;
+  exclude_terms?: string[];
+  /** A match only in fields of weight 0 does not count, as in a search. */
+  field_weights?: FieldWeights;
+  /** As for a search. See `corrected`. */
+  correct_typos?: boolean;
+  /** As for a search as text. */
+  strict_syntax?: boolean;
+  /** Return no more than this. With fewer IDs than `total_hits`, you do not have all of them. */
+  limit?: number;
+}
+
+/** The IDs of the documents that a search matches, not ranked. */
+export interface MatchingIds<Id extends DocId = number> {
+  /** Numbers in rising order. Text IDs come in no order that means anything. */
+  ids: Id extends string ? string[] : Float64Array;
+  /** How many documents match. As many as there are `ids`, unless you set a `limit`. */
+  total_hits: number;
+  /** With `correct_typos: true`: the words that no document has, and what each was taken for. */
+  corrected?: Correction[];
+}
+
 /** Per-term breakdown returned when `explain: true`. */
 export interface TermExplain {
   term: string;

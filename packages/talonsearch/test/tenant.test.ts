@@ -133,6 +133,8 @@ const completes = (name: string): Record<string, Call> => ({
   "native complete": (filter) => native[name]?.[0]?.complete("no", { filter }),
   "HTTP complete": (filter) => client.complete(name, "no", { filter }),
   "HTTP bound complete": (filter) => client.index(name).complete("no", { filter }),
+  "native searchIds": (filter) => native[name]?.[0]?.searchIds("note", { filter }),
+  "HTTP searchIds": (filter) => client.searchIds(name, "note", { filter }),
 });
 
 const rawCalls = (name: string): Record<string, Call> => ({
@@ -141,6 +143,7 @@ const rawCalls = (name: string): Record<string, Call> => ({
   "raw msearch": (filter) => raw(`${name}/msearch`, { requests: [{ q: "note", filter }] }),
   "raw msearch, list": (filter) => raw(`${name}/msearch`, [{ q: "note", filter }]),
   "raw complete": (filter) => raw(`${name}/complete`, { q: "no", filter }),
+  "raw ids": (filter) => raw(`${name}/ids`, { q: "note", filter }),
   "raw sync": (filter) => raw(`${name}/sync`, { filter }),
 });
 

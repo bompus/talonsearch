@@ -7,6 +7,7 @@ import tempfile
 import threading
 import time
 import unittest
+from array import array
 from pathlib import Path
 from unittest import mock
 
@@ -49,6 +50,20 @@ class _HttpIndex:
 
 
 class TalonPythonClientTest(unittest.TestCase):
+    def exercise_ids(self, idx) -> None:
+        """On an index with text IDs."""
+        found = idx.search_ids("item", limit=3)
+        self.assertEqual((len(found["ids"]), found["total_hits"]), (3, 5))
+        every = idx.search_ids({"kind": "prefix", "prefix": "it"}, filter={"account_id": 0})
+        self.assertEqual(sorted(every["ids"]), [f"p-{i}" for i in range(5)])
+        typo = idx.search_ids("enamle", correct_typos=True)
+        corrected = [{"word": "enamle", "taken_for": "enamel"}]
+        self.assertEqual(typo, {"ids": [MUG["uuid"]], "total_hits": 1, "corrected": corrected})
+        with self.assertRaisesRegex(RuntimeError, "account_id"):
+            idx.search_ids("mug", filter={"account_id": None})
+        with self.assertRaisesRegex(RuntimeError, "did you mean `@name`"):
+            idx.search_ids("@nme mug", strict_syntax=True)
+
     def exercise_mapped(self, idx) -> None:
         self.assertEqual(idx.upsert(MUG), 1)
         self.assertEqual(idx.upsert({"uuid": f"p-{i}", "name": f"Item {i}"} for i in range(5)), 5)
@@ -73,6 +88,7 @@ class TalonPythonClientTest(unittest.TestCase):
         self.assertEqual(idx.complete("mu"), ["mug"])
         with self.assertRaises(RuntimeError):
             idx.complete("mu", filter={"account_id": None})
+        self.exercise_ids(idx)
 
         self.assertEqual(idx.update(MUG["uuid"], {"state": "sold"}), {"count": 1, "missing": []})
         self.assertEqual(idx.get_doc(MUG["uuid"]), {**MUG, "state": "sold"})
@@ -427,6 +443,11 @@ class TalonPythonClientTest(unittest.TestCase):
                             {"id": 10, "title": "Embedded Python", "body": "Zero IPC native search"}
                         )
                         self.assertEqual(emb.search("embedded")["hits"][0]["id"], 10)
+                        emb.upsert({"id": 2**64 - 1, "title": "Embedded too"})
+                        want = {"ids": array("Q", [10, 2**64 - 1]), "total_hits": 2}
+                        self.assertEqual(emb.search_ids("embedded"), want)
+                        self.assertEqual(len(emb.search_ids("nothing")["ids"]), 0)
+                        emb.delete(2**64 - 1)
                         # Copy prohibition + NUL rejection + concurrent thread-safety
                         import concurrent.futures
                         import copy as _copy
@@ -452,6 +473,8 @@ class TalonPythonClientTest(unittest.TestCase):
                         # A tenant without a value never means every tenant.
                         http.create_index("tenants")
                         http.upsert("tenants", {"id": 1, "title": "embedded"})
+                        found = http.search_ids("tenants", "embedded")
+                        self.assertEqual(found, {"ids": array("Q", [1]), "total_hits": 1})
                         for flt in ({"tenant_id": None}, {"tenant_ids": None}, {"tenant_id": ""}):
                             key = next(iter(flt))
                             for call in (

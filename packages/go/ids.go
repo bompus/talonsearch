@@ -1,0 +1,111 @@
+package talonsearch
+
+import (
+	"context"
+	"encoding/binary"
+	"encoding/json"
+	"errors"
+	"net/http"
+)
+
+const packedType = "application/octet-stream"
+
+// IDsOptions configures SearchIDs: all that decides which documents match, and Limit.
+type IDsOptions struct {
+	// Structured is a structured search, such as {"kind": "prefix", "prefix": "mu"}, in place of the text.
+	Structured   any           `json:"query,omitempty"`
+	Filter       *FilterSpec   `json:"filter,omitempty"`
+	ExcludeTerms []string      `json:"exclude_terms,omitempty"`
+	FieldWeights *FieldWeights `json:"field_weights,omitempty"`
+	// CorrectTypos and StrictSyntax do what they do in SearchOptions.
+	CorrectTypos bool `json:"correct_typos,omitempty"`
+	StrictSyntax bool `json:"strict_syntax,omitempty"`
+	// Limit is the most IDs to return, and all when it is 0. When fewer come back than TotalHits, you do
+	// not have all of them.
+	Limit int `json:"limit,omitempty"`
+}
+
+// MatchingIDs has the IDs of the documents that a search matches, not ranked.
+type MatchingIDs struct {
+	// IDs rise. They are nil on an index with string IDs.
+	IDs []uint64
+	// Keys has the IDs on an index with string IDs, in no order that means anything.
+	Keys []string
+	// TotalHits is how many documents match.
+	TotalHits uint64
+	// Corrected is set with IDsOptions.CorrectTypos, when a word was taken for another one.
+	Corrected []Correction
+}
+
+type idsRequest struct {
+	Q *string `json:"q,omitempty"`
+	IDsOptions
+}
+
+func newIDsRequest(query string, opts *IDsOptions) (*idsRequest, error) {
+	var req idsRequest
+	if opts != nil {
+		req.IDsOptions = *opts
+	}
+	if req.Structured == nil {
+		req.Q = &query
+	} else if query != "" {
+		return nil, errors.New("SearchIDs takes a query or IDsOptions.Structured, not both")
+	}
+	return &req, nil
+}
+
+// readIDsJSON reads the JSON of an answer, which has the IDs only when they are strings.
+func readIDsJSON(raw []byte) (*MatchingIDs, error) {
+	var w struct {
+		OK        *bool        `json:"ok"`
+		Error     string       `json:"error"`
+		TotalHits uint64       `json:"total_hits"`
+		Corrected []Correction `json:"corrected"`
+		IDs       []string     `json:"ids"`
+	}
+	if err := json.Unmarshal(raw, &w); err != nil {
+		return nil, err
+	}
+	if w.OK != nil && !*w.OK {
+		return nil, errors.New(w.Error)
+	}
+	return &MatchingIDs{Keys: w.IDs, TotalHits: w.TotalHits, Corrected: w.Corrected}, nil
+}
+
+// readIDs reads what the engine packs: how many bytes of JSON follow, the JSON, then 8 bytes for each
+// ID, low byte first.
+func readIDs(packed []byte) (*MatchingIDs, error) {
+	if len(packed) < 8 || binary.LittleEndian.Uint64(packed) > uint64(len(packed)-8) {
+		return nil, errors.New("the answer with IDs is not whole")
+	}
+	end := 8 + int(binary.LittleEndian.Uint64(packed))
+	found, err := readIDsJSON(packed[8:end])
+	if err != nil || found.Keys != nil {
+		return found, err
+	}
+	packed = packed[end:]
+	found.IDs = make([]uint64, len(packed)/8)
+	for i := range found.IDs {
+		found.IDs[i] = binary.LittleEndian.Uint64(packed[i*8:])
+	}
+	return found, nil
+}
+
+// SearchIDs finds the IDs of all documents that a search matches, for a database that filters, sorts and
+// pages them itself.
+func (c *TalonHttpClient) SearchIDs(ctx context.Context, index, query string, opts *IDsOptions) (*MatchingIDs, error) {
+	req, err := newIDsRequest(query, opts)
+	if err != nil {
+		return nil, err
+	}
+	body, contentType, err := c.send(ctx, http.MethodPost, indexRoute(index, "ids"), req, packedType)
+	if err != nil {
+		return nil, err
+	}
+	// String IDs always come as JSON.
+	if contentType == packedType {
+		return readIDs(body)
+	}
+	return readIDsJSON(body)
+}

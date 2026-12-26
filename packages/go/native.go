@@ -30,6 +30,8 @@ typedef uint32_t (*fn_search_fast)(
 	void*, const char*, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t,
 	const char*, const char*, uint64_t*, float*, uint64_t*);
 typedef char* (*fn_exec_json)(void*, const char*);
+typedef uint64_t* (*fn_search_ids)(void*, const char*, uint64_t*);
+typedef void (*fn_free_ids)(uint64_t*, uint64_t);
 typedef void (*fn_free_str)(char*);
 typedef void (*fn_close)(void*);
 typedef const char* (*fn_last_error)(void);
@@ -43,6 +45,8 @@ typedef struct {
 	fn_open_ro_live open_ro_live;
 	fn_search_fast search_fast;
 	fn_exec_json exec_json;
+	fn_search_ids search_ids;
+	fn_free_ids free_ids;
 	fn_free_str free_str;
 	fn_close close;
 	fn_last_error last_error;
@@ -59,12 +63,14 @@ static int talon_load_api(const char* path, talon_api_t* out) {
 	out->open_ro_live = (fn_open_ro_live)talon_dlsym(dl, "talon_open_read_only_live");
 	out->search_fast = (fn_search_fast)talon_dlsym(dl, "talon_search_fast");
 	out->exec_json = (fn_exec_json)talon_dlsym(dl, "talon_exec_json");
+	out->search_ids = (fn_search_ids)talon_dlsym(dl, "talon_search_ids");
+	out->free_ids = (fn_free_ids)talon_dlsym(dl, "talon_free_ids");
 	out->free_str = (fn_free_str)talon_dlsym(dl, "talon_free_str");
 	out->close = (fn_close)talon_dlsym(dl, "talon_close");
 	out->last_error = (fn_last_error)talon_dlsym(dl, "talon_last_error");
 	if (!out->create_empty || !out->open_or_create || !out->build_and_open ||
 		!out->open || !out->open_ro_live || !out->search_fast ||
-		!out->exec_json || !out->free_str || !out->close || !out->last_error) {
+		!out->search_ids || !out->free_ids || !out->exec_json || !out->free_str || !out->close || !out->last_error) {
 		return -2;
 	}
 	return 0;
@@ -109,6 +115,14 @@ static uint32_t call_search_fast(
 }
 static char* call_exec_json(talon_api_t* api, void* h, const char* cmd) {
 	return api->exec_json(h, cmd);
+}
+static uint64_t* call_search_ids(talon_api_t* api, void* h, const char* request, uint64_t* out_len, char** err_out) {
+	uint64_t* ids = api->search_ids(h, request, out_len);
+	if (!ids) *err_out = talon_strdup(api->last_error());
+	return ids;
+}
+static void call_free_ids(talon_api_t* api, uint64_t* ids, uint64_t len) {
+	api->free_ids(ids, len);
 }
 static void call_free_str(talon_api_t* api, char* ptr) {
 	api->free_str(ptr);
@@ -546,6 +560,35 @@ func (idx *TalonNativeIndex) MultiSearch(items []MultiSearchItem) (*MultiSearchR
 		results[i] = *r
 	}
 	return &MultiSearchResponse{Results: results}, nil
+}
+
+// SearchIDs finds the IDs of all documents that a search matches, for a database that filters, sorts and
+// pages them itself.
+func (idx *TalonNativeIndex) SearchIDs(query string, opts *IDsOptions) (*MatchingIDs, error) {
+	req, err := newIDsRequest(query, opts)
+	if err != nil {
+		return nil, err
+	}
+	raw, err := json.Marshal(req)
+	if err != nil {
+		return nil, err
+	}
+	idx.mu.RLock()
+	defer idx.mu.RUnlock()
+	if idx.handle == nil {
+		return nil, errors.New("TalonNativeIndex has been closed")
+	}
+	cReq := C.CString(string(raw))
+	defer C.free(unsafe.Pointer(cReq))
+	var words C.uint64_t
+	var errPtr *C.char
+	found := C.call_search_ids(idx.api, idx.handle, cReq, &words, &errPtr)
+	if found == nil {
+		defer C.free(unsafe.Pointer(errPtr))
+		return nil, fmt.Errorf("talon_search_ids failed: %s", C.GoString(errPtr))
+	}
+	defer C.call_free_ids(idx.api, found, words)
+	return readIDs(unsafe.Slice((*byte)(unsafe.Pointer(found)), int(words)*8))
 }
 
 // Complete completes the last word of a search while someone types it: "annual le" to

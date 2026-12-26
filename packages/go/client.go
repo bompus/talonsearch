@@ -867,19 +867,28 @@ func (c *TalonHttpClient) maintain(ctx context.Context, route string, threads in
 }
 
 func (c *TalonHttpClient) doJSON(ctx context.Context, method, route string, reqBody, out any) error {
+	body, _, err := c.send(ctx, method, route, reqBody, "application/json")
+	if err == nil && out != nil && len(body) > 0 {
+		return json.Unmarshal(body, out)
+	}
+	return err
+}
+
+// send returns the body of a good answer and its type.
+func (c *TalonHttpClient) send(ctx context.Context, method, route string, reqBody any, accept string) ([]byte, string, error) {
 	var reader io.Reader
 	if reqBody != nil {
 		raw, err := json.Marshal(reqBody)
 		if err != nil {
-			return err
+			return nil, "", err
 		}
 		reader = bytes.NewReader(raw)
 	}
 	req, err := http.NewRequestWithContext(ctx, method, c.baseURL+route, reader)
 	if err != nil {
-		return err
+		return nil, "", err
 	}
-	req.Header.Set("Accept", "application/json")
+	req.Header.Set("Accept", accept)
 	if reqBody != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
@@ -890,12 +899,12 @@ func (c *TalonHttpClient) doJSON(ctx context.Context, method, route string, reqB
 	}
 	resp, err := c.http.Do(req)
 	if err != nil {
-		return err
+		return nil, "", err
 	}
 	defer resp.Body.Close()
 	body, err := io.ReadAll(resp.Body)
 	if err != nil {
-		return err
+		return nil, "", err
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		var errBody struct {
@@ -914,10 +923,7 @@ func (c *TalonHttpClient) doJSON(ctx context.Context, method, route string, reqB
 				msg = msg[:1000]
 			}
 		}
-		return &TalonHttpError{Status: resp.StatusCode, Code: code, Body: string(body), Msg: msg}
+		return nil, "", &TalonHttpError{Status: resp.StatusCode, Code: code, Body: string(body), Msg: msg}
 	}
-	if out != nil && len(body) > 0 {
-		return json.Unmarshal(body, out)
-	}
-	return nil
+	return body, resp.Header.Get("Content-Type"), nil
 }

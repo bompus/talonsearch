@@ -1,10 +1,12 @@
 import { existsSync } from "node:fs";
 import { assertDocId, checkTenant, MAX_BATCH_DOCS, syncFilter, tenantFilters } from "./batch.ts";
 import { readIndexConfig } from "./config.ts";
+import { readIds } from "./ids.ts";
 import { NO_ROOM, writeJson } from "./json-bytes.ts";
 import {
   checkHttpRequest,
   checkCompleteOptions,
+  checkIdsOptions,
   checkIndexOptions,
   checkSearchOptions,
   checkSearchRequest,
@@ -15,9 +17,12 @@ import type {
   DocId,
   DocInput,
   FilterSpec,
+  IdsOptions,
   IndexSchema,
+  MatchingIds,
   MultiSearchItem,
   NativeStatsResponse,
+  QueryKind,
   SearchHit,
   SearchRequest,
   SearchResponse,
@@ -144,6 +149,8 @@ export interface NativeBackend {
   ): FastSearchInvoker;
   /** `command` is JSON as `cstr` makes it: UTF-8 with a zero byte at the end. It is not kept. */
   execJson(handle: unknown, command: Uint8Array): string | null;
+  /** Takes a command in the same form, and returns what `readIds` reads. */
+  searchIds(handle: unknown, command: Uint8Array): ArrayBuffer;
   close(handle: unknown): void;
   lastError(): string | null;
 }
@@ -458,6 +465,23 @@ export class TalonNativeIndexBase<D extends object = DocInput, Id extends DocId 
       return this.searchStructured(item);
     });
     return { results };
+  }
+
+  /**
+   * Finds the IDs of all documents that a search matches, for a database that filters, sorts and pages
+   * them itself. Takes a search as text or a structured one. They are not ranked: numbers rise.
+   */
+  searchIds(query: string | QueryKind, opts: IdsOptions = {}): MatchingIds<Id> {
+    checkIdsOptions(opts);
+    checkTenant(opts.filter, this.tenantKeys);
+    // Refuses values that JSON would drop.
+    isFastFilter(opts.filter);
+    if (!this.handle) {
+      throw new Error("TalonNativeIndex handle is closed");
+    }
+    const search = typeof query === "string" ? { q: query } : { query };
+    const command = cstr(JSON.stringify({ ...search, ...opts }));
+    return readIds<Id>(this.backend.searchIds(this.handle, command));
   }
 
   /**

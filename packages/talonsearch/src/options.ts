@@ -4,6 +4,7 @@ import type {
   AnyDoc,
   CompleteOptions,
   FilterSpec,
+  IdsOptions,
   IndexSchema,
   SearchRequest,
   SimpleSearchOptions,
@@ -84,6 +85,14 @@ const SEARCH = namesOf<SimpleSearchOptions>({
   strict_syntax: true,
 });
 const COMPLETE = namesOf<CompleteOptions>({ limit: true, filter: true });
+const IDS = namesOf<IdsOptions>({
+  filter: true,
+  exclude_terms: true,
+  field_weights: true,
+  correct_typos: true,
+  strict_syntax: true,
+  limit: true,
+});
 const STRUCTURED = namesOf<SearchRequest>({ query: true, ...SHARED });
 const HTTP_REQUEST = namesOf<SearchRequest & SimpleSearchOptions & { q: string }>({
   q: true,
@@ -185,6 +194,11 @@ export function checkSearchOptions(given: object | undefined): void {
 export function checkCompleteOptions(given: object | undefined): void {
   check("complete", given, COMPLETE, inFilter);
   checkFilter("complete", given);
+}
+
+export function checkIdsOptions(given: object | undefined): void {
+  check("searchIds", given, IDS, inFilter);
+  checkFilter("searchIds", given);
 }
 
 export function checkSearchRequest(given: object): void {

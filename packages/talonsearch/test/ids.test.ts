@@ -1,0 +1,179 @@
+import { afterAll, beforeAll, expect, test } from "bun:test";
+import { spawn, type ChildProcess } from "node:child_process";
+import fs from "node:fs";
+import net from "node:net";
+import os from "node:os";
+import path from "node:path";
+import { createTalonHandler } from "../src/handler.ts";
+import { TalonHttpClient } from "../src/http.ts";
+import { TalonNativeIndex } from "../src/native-bun.ts";
+import type { IdsOptions, QueryKind } from "../src/types.ts";
+
+const BIN = path.resolve(import.meta.dir, "../../../target/release/talonsearchd");
+const PORT = 19_700 + (process.pid % 1000);
+const URL = `http://127.0.0.1:${PORT}`;
+const DOCS = 60_000;
+
+let dir = "";
+let daemon: ChildProcess;
+let http: TalonHttpClient;
+let unix: TalonHttpClient;
+let native: TalonNativeIndex;
+
+beforeAll(async () => {
+  dir = fs.mkdtempSync(path.join(os.tmpdir(), "talon_ids_"));
+  const sock = path.join(dir, "s.sock");
+  const args = ["--data-dir", path.join(dir, "data"), "--http", `127.0.0.1:${PORT}`];
+  daemon = spawn(BIN, [...args, "--http-unix", sock], { stdio: ["ignore", "pipe", "inherit"] });
+  await new Promise<void>((resolve, reject) => {
+    daemon.stdout?.on("data", (c: Buffer) => String(c).includes("READY") && resolve());
+    daemon.once("exit", (code) => reject(new Error(`talonsearchd exited with ${code}`)));
+  });
+  http = new TalonHttpClient({ baseUrl: URL });
+  unix = new TalonHttpClient({ unix: sock });
+  await http.createIndex("a");
+  const doc = (i: number) => ({
+    id: i * 100_003,
+    title: i % 3 === 0 ? "red mug" : "mug",
+    code: `c${i}`,
+    tenant_id: i % 2,
+  });
+  await http.upsert(
+    "a",
+    Array.from({ length: DOCS }, (_, i) => doc(i)),
+  );
+  native = TalonNativeIndex.openReadOnlyLive(path.join(dir, "data/a"));
+});
+
+afterAll(() => {
+  native?.close();
+  daemon?.kill("SIGTERM");
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+const idsWhere = (has: (i: number) => boolean): number[] =>
+  Array.from({ length: DOCS }, (_, i) => i)
+    .filter(has)
+    .map((i) => i * 100_003);
+
+test("every client finds all IDs, or as many as it asks for", async () => {
+  const cases: [string | QueryKind, IdsOptions | undefined, number[]][] = [
+    ["mug", undefined, idsWhere(() => true)],
+    ["red", { filter: { tenant_id: 1 } }, idsWhere((i) => i % 3 === 0 && i % 2 === 1)],
+    [{ kind: "prefix", prefix: "re" }, {}, idsWhere((i) => i % 3 === 0)],
+    ["mug", { exclude_terms: ["red"] }, idsWhere((i) => i % 3 !== 0)],
+    ["mug", { field_weights: { title: 0, code: 1, body: 1 } }, []],
+    ["nothing", undefined, []],
+  ];
+  for (const [query, opts, want] of cases) {
+    for (const find of [
+      (o?: IdsOptions) => http.searchIds("a", query, o),
+      (o?: IdsOptions) => unix.searchIds("a", query, o),
+      (o?: IdsOptions) => native.searchIds(query, o),
+    ]) {
+      const all = await find(opts);
+      expect(all.ids).toBeInstanceOf(Float64Array);
+      expect(Array.from(all.ids)).toEqual(want);
+      expect(all.total_hits).toBe(want.length);
+      const few = await find({ ...opts, limit: 5 });
+      expect(Array.from(few.ids)).toEqual(want.slice(0, 5));
+      expect(few.total_hits).toBe(want.length);
+    }
+  }
+});
+
+test("without a client the answer is JSON", async () => {
+  const get = async (query: string) => await fetch(`${URL}/indexes/a/ids?${query}`);
+  const all = (await (await get("q=red&tenant_id=1")).json()) as { ids: number[] };
+  expect(all.ids).toEqual(idsWhere((i) => i % 3 === 0 && i % 2 === 1));
+  expect(await (await get("q=mug&limit=2")).json()).toEqual({
+    total_hits: DOCS,
+    ids: [0, 100_003],
+  });
+  expect(await (await get("q=mug&limit=0")).json()).toEqual({ total_hits: DOCS, ids: [] });
+  for (const [query, said] of [
+    ["q=mug&sort_by=id_desc", "unknown query parameter `sort_by`"],
+    ["q=mug&limit=-1", "invalid `limit`"],
+    ["limit=1", "missing required query parameter `q`"],
+  ]) {
+    const refused = await get(query!);
+    expect(refused.status).toBe(400);
+    expect(await refused.text()).toContain(said!);
+  }
+  const post = await fetch(`${URL}/indexes/a/ids`, {
+    method: "POST",
+    body: JSON.stringify({ q: "mug", offset: 3 }),
+  });
+  expect([post.status, await post.text()]).toEqual([400, expect.stringContaining("`offset`")]);
+});
+
+test("options that would do nothing are refused", async () => {
+  const wrong = { sort_by: "id_asc" } as IdsOptions;
+  expect(() => native.searchIds("mug", wrong)).toThrow("searchIds: unknown option `sort_by`");
+  await expect(http.searchIds("a", "mug", wrong)).rejects.toThrow("unknown option `sort_by`");
+  expect(() => native.searchIds("@titel mug", { strict_syntax: true })).toThrow("`@title`");
+  await expect(http.searchIds("a", "@titel mug", { strict_syntax: true })).rejects.toThrow(
+    "`@title`",
+  );
+});
+
+/** Asks for all IDs and reads nothing of the answer. */
+async function askWithoutReading(): Promise<net.Socket> {
+  const socket = net.connect(PORT, "127.0.0.1");
+  socket.pause();
+  await new Promise<void>((resolve) => socket.once("connect", resolve));
+  socket.write("GET /indexes/big/ids?q=* HTTP/1.1\r\nHost: a\r\n\r\n");
+  return socket;
+}
+
+test("clients that do not read keep nobody else waiting", async () => {
+  await http.createIndex("big");
+  const rows = Array.from({ length: 600_000 }, (_, i) => ({ id: 2 ** 52 + i }));
+  await http.upsert("big", rows);
+  const sockets = await Promise.all(Array.from({ length: 90 }, askWithoutReading));
+  try {
+    // The server has 32 workers at most, and 64 large answers under way.
+    await Bun.sleep(1_500);
+    expect((await http.search("a", "mug")).hits.length).toBe(20);
+    await expect(http.searchIds("big", "*")).rejects.toMatchObject({
+      status: 503,
+      code: "server_busy",
+    });
+    expect((await http.searchIds("big", "*", { limit: 3 })).ids.length).toBe(3);
+  } finally {
+    sockets.forEach((s) => s.destroy());
+  }
+  await Bun.sleep(200);
+  const all = await http.searchIds("big", "*");
+  expect([all.ids.length, all.ids.at(-1)]).toEqual([600_000, 2 ** 52 + 599_999]);
+  // The connection takes further requests after a large answer.
+  expect((await unix.searchIds("big", "*")).ids.length).toBe(600_000);
+}, 30_000);
+
+test("an answer that breaks off is an error", async () => {
+  const raw = Buffer.from(
+    await (
+      await fetch(`${URL}/indexes/a/ids?q=mug`, { headers: { accept: "application/octet-stream" } })
+    ).arrayBuffer(),
+  );
+  const server = net.createServer((socket) => {
+    socket.once("data", () => {
+      const type = "Content-Type: application/octet-stream";
+      socket.write(`HTTP/1.1 200 OK\r\n${type}\r\nContent-Length: ${raw.length}\r\n\r\n`);
+      socket.end(raw.subarray(0, raw.length / 2 - 4));
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address() as net.AddressInfo;
+  const cut = new TalonHttpClient({ baseUrl: `http://127.0.0.1:${port}` });
+  await expect(cut.searchIds("a", "mug")).rejects.toThrow();
+  server.close();
+});
+
+test("a search route does not offer it", async () => {
+  const handler = createTalonHandler(native);
+  const ask = async (url: string) => await handler(new Request(`http://localhost${url}`));
+  const plain = (await (await ask("/search/ids?q=mug")).json()) as object;
+  expect(Object.keys(plain)).toEqual(["hits", "total_hits"]);
+  expect((await ask("/search?q=mug&ids=true")).status).toBe(400);
+});

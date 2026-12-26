@@ -142,6 +142,11 @@ func TestClientTCPAndUnixSocket(t *testing.T) {
 		t.Fatalf("MultiSearch unexpected: %+v err=%v", ms, err)
 	}
 
+	found, err := uds.SearchIDs(ctx, "articles", "family | disciplinary", nil)
+	if err != nil || fmt.Sprint(found.IDs) != "[1 2]" || found.TotalHits != 2 {
+		t.Fatalf("SearchIDs unexpected: %+v err=%v", found, err)
+	}
+
 	doc1, err := tcp.GetDoc(ctx, "articles", 1)
 	if err != nil || doc1 == nil || doc1.Code != "LAW-001" {
 		t.Fatalf("GetDoc(1) got %+v err=%v", doc1, err)
@@ -176,6 +181,9 @@ func TestClientTCPAndUnixSocket(t *testing.T) {
 		},
 		complete: func(q string, o *CompleteOptions) ([]string, error) {
 			return tcp.Complete(ctx, "products", q, o)
+		},
+		searchIDs: func(q string, o *IDsOptions) (*MatchingIDs, error) {
+			return tcp.SearchIDs(ctx, "products", q, o)
 		},
 		delete: func(ids ...any) error { return tcp.Delete(ctx, "products", ids...) },
 	})
@@ -233,6 +241,7 @@ type mappedIndex struct {
 	getInto    func(id, out any) (bool, error)
 	search     func(q string, opts *SearchOptions) (*SearchResponse, error)
 	complete   func(q string, opts *CompleteOptions) ([]string, error)
+	searchIDs  func(q string, opts *IDsOptions) (*MatchingIDs, error)
 	delete     func(ids ...any) error
 }
 
@@ -297,6 +306,21 @@ func exerciseMapped(t *testing.T, idx mappedIndex) {
 	}
 	if _, err := idx.complete("mu", &CompleteOptions{Filter: &FilterSpec{Fields: map[string]any{"account_id": nil}}}); err == nil {
 		t.Fatal("a nil filter value must fail closed in complete")
+	}
+	found, err := idx.searchIDs("item", &IDsOptions{Limit: 2})
+	must(err)
+	if len(found.Keys) != 2 || found.IDs != nil || found.TotalHits != 3 {
+		t.Fatalf("some of the matching IDs: %+v", found)
+	}
+	found, err = idx.searchIDs("", &IDsOptions{Structured: map[string]any{"kind": "prefix", "prefix": "enam"}})
+	if err != nil || fmt.Sprint(found.Keys) != "["+mug.UUID+"]" {
+		t.Fatalf("all matching IDs: %+v %v", found, err)
+	}
+	if found, err = idx.searchIDs("nothing", nil); err != nil || len(found.Keys) != 0 || found.TotalHits != 0 {
+		t.Fatalf("no matching IDs: %+v %v", found, err)
+	}
+	if _, err := idx.searchIDs("mug", &IDsOptions{Filter: &FilterSpec{Fields: map[string]any{"account_id": nil}}}); err == nil {
+		t.Fatal("a nil filter value must fail closed in SearchIDs")
 	}
 	if res, err = idx.search("mug", nil); err != nil || res.Hits[0].Key != mug.UUID {
 		t.Fatalf("default search must return the string ID: %+v %v", res, err)

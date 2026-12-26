@@ -1,8 +1,10 @@
 import { arrayBatches, assertDocId, searchBody, syncFilter, takeBatches } from "./batch.ts";
+import { readIds } from "./ids.ts";
 import {
   checkClientOptions,
   checkCompleteOptions,
   checkHttpRequest,
+  checkIdsOptions,
   checkIndexOptions,
   checkSearchOptions,
 } from "./options.ts";
@@ -10,9 +12,12 @@ import type {
   CompleteOptions,
   DocId,
   DocInput,
+  IdsOptions,
   IndexSchema,
   IndexStatsResponse,
+  MatchingIds,
   MultiSearchItem,
+  QueryKind,
   SearchRequest,
   SearchResponse,
   SegmentMeta,
@@ -392,7 +397,6 @@ export class TalonHttpClient {
   }
 
   private async requestRaw<T>(method: string, route: string, bodyStr?: string): Promise<T> {
-    const hasBody = bodyStr !== undefined;
     if (this.unixPool && (bodyStr === undefined || bodyStr.length <= MAX_POOLED_BODY_BYTES)) {
       const canRetry = method === "GET" || /\/(m?search|complete)$/.test(route);
       const res = await this.unixPool.request(method, route, bodyStr, this.timeoutMs, canRetry);
@@ -415,9 +419,24 @@ export class TalonHttpClient {
       throw new TalonHttpError(res.status, errMsg ?? res.statusText, errCode);
     }
 
+    const headers = bodyStr !== undefined ? this.jsonHeaders : this.getHeaders;
+    const resp = await this.fetchOk(method, route, headers, bodyStr);
+    try {
+      return (await resp.json()) as T;
+    } catch {
+      throw new TalonHttpError(resp.status, "expected JSON response", "invalid_response");
+    }
+  }
+
+  private async fetchOk(
+    method: string,
+    route: string,
+    headers: Record<string, string> | undefined,
+    bodyStr?: string,
+  ): Promise<Response> {
     const init: BunFetchInit = {
       method,
-      headers: hasBody ? this.jsonHeaders : this.getHeaders,
+      headers,
       body: bodyStr,
       signal: this.timeoutMs !== undefined ? AbortSignal.timeout(this.timeoutMs) : undefined,
     };
@@ -426,11 +445,7 @@ export class TalonHttpClient {
     }
     const resp = await this.fetchImpl(`${this.baseUrl}${route}`, init);
     if (resp.ok) {
-      try {
-        return (await resp.json()) as T;
-      } catch {
-        throw new TalonHttpError(resp.status, "expected JSON response", "invalid_response");
-      }
+      return resp;
     }
     const raw = await resp.text();
     let errMsg: string | undefined;
@@ -663,6 +678,30 @@ export class TalonHttpClient {
   }
 
   /**
+   * Finds the IDs of all documents that a search matches, for a database that filters, sorts and pages
+   * them itself. Takes a search as text or a structured one. They are not ranked: numbers rise.
+   */
+  async searchIds<Id extends DocId = number>(
+    index: string,
+    query: string | QueryKind,
+    opts?: IdsOptions,
+  ): Promise<MatchingIds<Id>> {
+    checkIdsOptions(opts);
+    const search = typeof query === "string" ? { q: query } : { query };
+    const resp = await this.fetchOk(
+      "POST",
+      `/indexes/${encodeURIComponent(index)}/ids`,
+      { ...this.jsonHeaders, accept: "application/octet-stream" },
+      JSON.stringify({ ...search, ...searchBody(opts ?? {}) }),
+    );
+    // Text IDs always come as JSON.
+    const isPacked = resp.headers.get("content-type") === "application/octet-stream";
+    return isPacked
+      ? readIds<Id>(await resp.arrayBuffer())
+      : ((await resp.json()) as MatchingIds<Id>);
+  }
+
+  /**
    * Completes the last word of a search while someone types it: `annual le` to `annual leave`.
    * Returns whole searches, the best first.
    */
@@ -794,6 +833,11 @@ export class TalonIndex<D extends object = DocInput, Id extends DocId = number> 
 
   msearch(requests: MultiSearchItem[]): Promise<{ results: SearchResponse<D, Id>[] }> {
     return this.client.msearch<D, Id>(this.name, requests);
+  }
+
+  /** Finds the IDs of all documents that a search matches. See `TalonHttpClient.searchIds`. */
+  searchIds(query: string | QueryKind, opts?: IdsOptions): Promise<MatchingIds<Id>> {
+    return this.client.searchIds<Id>(this.name, query, opts);
   }
 
   /** Completes the last word of a search while someone types it. See `TalonHttpClient.complete`. */

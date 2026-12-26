@@ -66,6 +66,9 @@ try {
   assert.equal(liveRes.hits.length, 1);
   assert.equal(liveRes.hits[0]?.id, 1);
 
+  const matching = reader.searchIds("family");
+  assert.deepEqual([matching.total_hits, ...matching.ids], [1, 1]);
+
   const ms = idx.msearch([{ q: "family", include_docs: true }, { q: "overtime" }]);
   assert.equal(ms.results.length, 2);
   assert.equal(ms.results[0]?.hits[0]?.doc?.title, "Paid Family Leave");
@@ -105,6 +108,7 @@ try {
     openOrCreate: (dir: string, schema: string) => unknown;
     searchFast: (...args: unknown[]) => number;
     execJson: (handle: unknown, command: unknown) => string | null;
+    searchIds: (handle: unknown, command: unknown) => ArrayBuffer;
     close: (handle: unknown) => void;
   }} */ (mod.exports);
   const command = Buffer.from('{"op":"stats"}\0');
@@ -177,6 +181,9 @@ try {
     /"ok":true/,
   );
   assert.match(addon.execJson(ext, command) ?? "", /"ok":true/);
+  assert.throws(() => addon.searchIds(ext, '{"q":"family"}'), TypeError);
+  const unread = new BigUint64Array(addon.searchIds(ext, Buffer.from("{}\0")));
+  assert.equal(unread.length, 1 + Number(unread[0]) / 8);
   addon.close(ext);
   addon.close(ext); // idempotent double-close
   assert.throws(() => addon.execJson(ext, command), /closed/i);

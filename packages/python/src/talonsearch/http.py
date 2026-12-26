@@ -10,7 +10,7 @@ import urllib.parse
 from collections.abc import Iterable, Mapping
 from typing import Any
 
-from ._batch import Doc, DocId, id_list, json_batches, validate_doc_id
+from ._batch import Doc, DocId, id_list, ids_request, json_batches, read_ids, validate_doc_id
 
 
 class TalonHttpError(RuntimeError):
@@ -185,6 +185,33 @@ class TalonHttpClient:
         payload = {k: v for k, v in payload.items() if v is not None}
         return self._request_json("POST", self._index_route(index, "complete"), payload)["completions"]
 
+    def search_ids(
+        self,
+        index: str,
+        query: str | Mapping[str, Any],
+        *,
+        filter: dict[str, Any] | None = None,
+        exclude_terms: list[str] | None = None,
+        field_weights: dict[str, float] | None = None,
+        correct_typos: bool = False,
+        strict_syntax: bool = False,
+        limit: int | None = None,
+    ) -> dict[str, Any]:
+        """Find the IDs of all documents that a search matches.
+
+        For a database that filters, sorts and pages them itself. ``query`` is a search as text, or a
+        structured one as a dict. Returns ``{"ids": ..., "total_hits": n}``: an ``array`` of numbers in
+        rising order, or a list of text IDs. They are all there unless you set ``limit``.
+        """
+        request = ids_request(
+            query, filter, exclude_terms, field_weights, correct_typos, strict_syntax, limit
+        )
+        route = self._index_route(index, "ids")
+        content_type, payload = self._send("POST", route, request, "application/octet-stream")
+        # Text IDs always come as JSON.
+        is_packed = content_type == "application/octet-stream"
+        return read_ids(payload) if is_packed else json.loads(payload)
+
     def _index_route(self, index: str, rest: str) -> str:
         return f"/indexes/{urllib.parse.quote(index, safe='')}/{rest}"
 
@@ -308,14 +335,25 @@ class TalonHttpClient:
         return self._request_raw(method, route, text)
 
     def _request_raw(self, method: str, route: str, body: str | None = None) -> Any:
-        headers = {"Accept": "application/json", **self._headers}
+        _, payload = self._send(method, route, body, "application/json")
+        if not payload:
+            return None
+        try:
+            return json.loads(payload)
+        except json.JSONDecodeError as exc:
+            text = payload.decode("utf-8", errors="replace")
+            raise RuntimeError(f"TalonSearch HTTP returned non-JSON body: {text[:200]!r}") from exc
+
+    def _send(self, method: str, route: str, body: str | None, accept: str) -> tuple[str | None, bytes]:
+        """Send a request and return the type and the bytes of a good answer."""
+        headers = {"Accept": accept, **self._headers}
         raw_body: bytes | None = None
         if body is not None:
             headers["Content-Type"] = "application/json"
             raw_body = body.encode("utf-8")
 
         target = f"{self._prefix}{route}"
-        can_retry = method == "GET" or route.endswith(("/search", "/msearch", "/complete"))
+        can_retry = method == "GET" or route.endswith(("/search", "/msearch", "/complete", "/ids"))
         max_attempts = 2 if can_retry else 1
         last_exc: Exception | None = None
         with self._lock:
@@ -344,28 +382,14 @@ class TalonHttpClient:
             else:  # pragma: no cover
                 raise RuntimeError("unreachable") from last_exc
 
+        if 200 <= status < 300:
+            return resp.getheader("Content-Type"), payload
         text = payload.decode("utf-8", errors="replace")
-        parsed: Any = None
-        if payload:
-            try:
-                parsed = json.loads(payload)
-            except json.JSONDecodeError as exc:
-                if 200 <= status < 300:
-                    raise RuntimeError(
-                        f"TalonSearch HTTP {status} returned non-JSON body: {text[:200]!r}"
-                    ) from exc
-                parsed = None
-
-        if status < 200 or status >= 300:
-            code = (
-                parsed["code"]
-                if isinstance(parsed, dict) and isinstance(parsed.get("code"), str)
-                else f"http_{status}"
-            )
-            err_msg = (
-                parsed["error"]
-                if isinstance(parsed, dict) and isinstance(parsed.get("error"), str)
-                else text[:1000]
-            )
-            raise TalonHttpError(status, code, text, f"TalonSearch HTTP {status} ({code}): {err_msg}")
-        return parsed
+        try:
+            parsed = json.loads(payload)
+        except json.JSONDecodeError:
+            parsed = None
+        found = parsed if isinstance(parsed, dict) else {}
+        code = found["code"] if isinstance(found.get("code"), str) else f"http_{status}"
+        err_msg = found["error"] if isinstance(found.get("error"), str) else text[:1000]
+        raise TalonHttpError(status, code, text, f"TalonSearch HTTP {status} ({code}): {err_msg}")

@@ -59,6 +59,14 @@ function exerciseMapped(callable $call, string $label): void
     assertTrue($call('complete', 'Enamel mu', ['filter' => ['account_id' => 8]]) === [] && $call('complete', 'mu', ['filter' => []]) === ['mug'], "{$label}: complete with a filter");
     assertTrue(str_contains($message(fn() => $call('complete', 'mu', ['limt' => 3])), 'complete: unknown option `limt`; did you mean `limit`?'), "{$label}: unknown option in complete");
     assertTrue(str_contains($message(fn() => $call('complete', 'mu', ['filter' => ['account_id' => null]])), 'filter `account_id` has no value'), "{$label}: null filter in complete fails closed");
+    $some = $call('searchIds', 'item', ['limit' => 3]);
+    assertTrue(count($some['ids']) === 3 && $some['total_hits'] === 5, "{$label}: some of the matching IDs");
+    $all = $call('searchIds', ['kind' => 'prefix', 'prefix' => 'it'], ['filter' => []])['ids'];
+    sort($all);
+    assertTrue($all === ['p-0', 'p-1', 'p-2', 'p-3', 'p-4'], "{$label}: all matching IDs");
+    assertTrue($call('searchIds', 'enamle', ['correct_typos' => true])['corrected'][0]['taken_for'] === 'enamel', "{$label}: matching IDs of a corrected search");
+    assertTrue(str_contains($message(fn() => $call('searchIds', 'mug', ['filter' => ['account_id' => null]])), 'filter `account_id` has no value'), "{$label}: null filter in searchIds fails closed");
+    assertTrue(str_contains($message(fn() => $call('searchIds', 'mug', ['limt' => 1])), 'searchIds: unknown option `limt`; did you mean `limit`?'), "{$label}: unknown option in searchIds");
     assertTrue($call('search', 'mug')['hits'][0]['id'] === $mug['uuid'], "{$label}: default search returns string ID");
     assertTrue($call('search', 'mug', ['filter' => ['account_id' => 8]])['hits'] === [], "{$label}: mapped filter");
     assertTrue(str_contains($message(fn() => $call('search', 'mug', ['filter' => ['account_id' => null]])), 'filter `account_id` has no value'), "{$label}: null filter fails closed");
@@ -211,6 +219,8 @@ try {
     $docs = $http->getDocs('articles', [1, 2, 999999]);
     assertTrue(($docs[0]['id'] ?? 0) === 1 && ($docs[1]['id'] ?? 0) === 2 && $docs[2] === null, 'getDocs batch');
 
+    assertTrue($http->searchIds('articles', 'family | disciplinary') === ['total_hits' => 2, 'ids' => [1, 2]], 'searchIds with numbers');
+
     $http->upsert('articles', [
         [
             'id' => 3,
@@ -242,6 +252,8 @@ try {
     if (extension_loaded('ffi')) {
         $live = TalonNativeIndex::openReadOnlyLive($dataDir . '/articles');
         try {
+            assertTrue($live->searchIds('family') === $http->searchIds('articles', 'family'), 'searchIds in process');
+            assertTrue($live->searchIds('nothing') === ['total_hits' => 0, 'ids' => []], 'searchIds without matches');
             $fast = $live->search('family | leave', [
                 'limit' => 10,
                 'filter' => ['tenant_id' => 7, 'status' => 'active'],

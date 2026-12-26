@@ -11,7 +11,7 @@ from collections.abc import Iterable, Mapping
 from pathlib import Path
 from typing import Any
 
-from ._batch import Doc, DocId, id_list, json_batches, validate_doc_id
+from ._batch import Doc, DocId, id_list, ids_request, json_batches, read_ids, validate_doc_id
 
 _FAST_MAX_LIMIT = 256
 _FLAG_EXACT_TOTAL = 1
@@ -121,6 +121,12 @@ def _load_library(explicit_path: str | None) -> ctypes.CDLL:
     # Keep raw pointer (c_void_p) so talon_free_str always receives the exact heap pointer.
     lib.talon_exec_json.argtypes = [c_void_p, c_char_p]
     lib.talon_exec_json.restype = c_void_p
+
+    lib.talon_search_ids.argtypes = [c_void_p, c_char_p, c_u64_p]
+    lib.talon_search_ids.restype = c_void_p
+
+    lib.talon_free_ids.argtypes = [c_void_p, ctypes.c_uint64]
+    lib.talon_free_ids.restype = None
 
     lib.talon_free_str.argtypes = [c_void_p]
     lib.talon_free_str.restype = None
@@ -437,6 +443,41 @@ class TalonNativeIndex:
         """
         cmd = {"op": "complete", "q": query, "limit": limit, "filter": filter}
         return self._exec_json({k: v for k, v in cmd.items() if v is not None})["completions"]
+
+    def search_ids(
+        self,
+        query: str | Mapping[str, Any],
+        *,
+        filter: dict[str, Any] | None = None,
+        exclude_terms: list[str] | None = None,
+        field_weights: dict[str, float] | None = None,
+        correct_typos: bool = False,
+        strict_syntax: bool = False,
+        limit: int | None = None,
+    ) -> dict[str, Any]:
+        """Find the IDs of all documents that a search matches.
+
+        For a database that filters, sorts and pages them itself. ``query`` is a search as text, or a
+        structured one as a dict. Returns ``{"ids": ..., "total_hits": n}``: an ``array`` of numbers in
+        rising order, or a list of text IDs. They are all there unless you set ``limit``.
+        """
+        request = ids_request(
+            query, filter, exclude_terms, field_weights, correct_typos, strict_syntax, limit
+        )
+        length = ctypes.c_uint64(0)
+        with self._lock:
+            h = self._require_handle()
+            ptr = self._lib.talon_search_ids(h, request.encode("utf-8"), ctypes.byref(length))
+            if not ptr:
+                err = self._lib.talon_last_error() or b"talon_search_ids returned null"
+                raise RuntimeError(err.decode("utf-8", errors="replace"))
+        try:
+            found = read_ids(memoryview((ctypes.c_char * (length.value * 8)).from_address(ptr)).cast("B"))
+        finally:
+            self._lib.talon_free_ids(ptr, length)
+        if found.get("ok") is False:
+            raise RuntimeError(found["error"])
+        return found
 
     def upsert(self, docs: Doc | Iterable[Doc]) -> int:
         """Add or replace documents: one dict, a list, or any iterable. Returns how many.

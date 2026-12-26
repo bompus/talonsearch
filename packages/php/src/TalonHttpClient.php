@@ -138,6 +138,24 @@ final class TalonHttpClient
     }
 
     /**
+     * Finds the IDs of all documents that a search matches, for a database that filters, sorts and pages
+     * them itself. They are all there unless you set `limit`. Numbers rise; text IDs have no order.
+     *
+     * @param string|array<string, mixed> $query a search as text, or a structured one: `['kind' => ...]`
+     * @param array<string, mixed> $options filter, exclude_terms, field_weights, correct_typos, strict_syntax, limit
+     * @return array{ids: list<int>|list<string>, total_hits: int, corrected?: list<array{word: string, taken_for: string}>}
+     */
+    public function searchIds(string $index, string|array $query, array $options = []): array
+    {
+        $request = JsonBatches::idsRequest($query, $options);
+        $raw = $this->send('POST', self::route($index, 'ids'), $request, 'application/octet-stream');
+        // Text IDs always come as JSON.
+        return curl_getinfo($this->curl, CURLINFO_CONTENT_TYPE) === 'application/octet-stream'
+            ? JsonBatches::readIds($raw)
+            : json_decode($raw, true, 512, JSON_THROW_ON_ERROR);
+    }
+
+    /**
      * Completes the last word of a search while someone types it: `annual le` to `annual leave`.
      * Returns whole searches, the best first.
      *
@@ -301,6 +319,25 @@ final class TalonHttpClient
     /** @return array<string, mixed> */
     private function requestJson(string $method, string $path, ?string $body = null): array
     {
+        $raw = $this->send($method, $path, $body, 'application/json');
+        if ($raw === '') {
+            return [];
+        }
+        try {
+            $decoded = json_decode($raw, true, 512, JSON_THROW_ON_ERROR);
+        } catch (\JsonException $e) {
+            throw new RuntimeException('TalonSearch HTTP response was not valid JSON: ' . $e->getMessage(), 0, $e);
+        }
+        if (!is_array($decoded)) {
+            throw new RuntimeException('TalonSearch HTTP response was not a JSON object');
+        }
+        /** @var array<string, mixed> $decoded */
+        return $decoded;
+    }
+
+    /** Sends a request and returns the body of a good answer. */
+    private function send(string $method, string $path, ?string $body, string $accept): string
+    {
         if ($this->curl === null) {
             $ch = curl_init();
             if ($ch === false) {
@@ -311,7 +348,7 @@ final class TalonHttpClient
         $ch = $this->curl;
         curl_reset($ch);
 
-        $headerLines = ['Accept: application/json'];
+        $headerLines = ['Accept: ' . $accept];
         foreach ($this->headers as $k => $v) {
             $headerLines[] = $k . ': ' . $v;
         }
@@ -343,19 +380,8 @@ final class TalonHttpClient
             throw new RuntimeException('TalonSearch HTTP request failed: ' . $err);
         }
         $status = (int) curl_getinfo($ch, CURLINFO_RESPONSE_CODE);
-        $decoded = null;
-        if ($raw === '') {
-            $decoded = [];
-        } else {
-            try {
-                $decoded = json_decode($raw, true, 512, JSON_THROW_ON_ERROR);
-            } catch (\JsonException $e) {
-                if ($status >= 200 && $status < 300) {
-                    throw new RuntimeException('TalonSearch HTTP response was not valid JSON: ' . $e->getMessage(), 0, $e);
-                }
-            }
-        }
         if ($status < 200 || $status >= 300) {
+            $decoded = json_decode($raw, true);
             $code = is_array($decoded) && is_string($decoded['code'] ?? null)
                 ? $decoded['code']
                 : 'http_' . $status;
@@ -369,10 +395,6 @@ final class TalonHttpClient
                 "TalonSearch HTTP {$status} ({$code}): {$errMsg}",
             );
         }
-        if (!is_array($decoded)) {
-            throw new RuntimeException('TalonSearch HTTP response was not a JSON object');
-        }
-        /** @var array<string, mixed> $decoded */
-        return $decoded;
+        return $raw;
     }
 }
