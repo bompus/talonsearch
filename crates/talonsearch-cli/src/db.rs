@@ -674,6 +674,8 @@ fn follow(
                 if resume {
                     remember(u64::MAX)?;
                 }
+                // Changes before the position of the slot are not sent again.
+                pg::wait_for_commits(cfg)?;
                 for (l, oid) in to_fill {
                     fill(&db, group, l, data_dir, *oid)?;
                 }

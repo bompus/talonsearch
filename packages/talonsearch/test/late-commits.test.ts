@@ -213,4 +213,81 @@ describe.skipIf(!PG_BIN)("PostgreSQL, a commit that is not visible yet", () => {
       await p.stop();
     }
   }, 60_000);
+
+  test("is not lost when a table is read again", async () => {
+    exec("CREATE TABLE again (id int PRIMARY KEY, title text)");
+    exec("INSERT INTO again VALUES (1, 'Old')");
+    const at = slot("late_again", "again");
+    let p = start("talonsearch", ["serve"], at, url);
+    try {
+      await p.says("following changes");
+      const release = await hold("INSERT INTO again VALUES (2, 'New')");
+      await until(p.log, async () => titles(at, "again").includes("New"));
+      await p.stop();
+      fs.rmSync(path.join(at, "talonsearch-data/.again.fill"));
+      p = start("talonsearch", ["serve"], at, url);
+      await Bun.sleep(1500);
+      await release();
+      await p.says("following changes");
+      exec("INSERT INTO again VALUES (3, 'Then')");
+      await until(p.log, async () => titles(at, "again").includes("Then"));
+      expect(titles(at, "again")).toEqual(["New", "Old", "Then"]);
+    } finally {
+      await wait(false);
+      await p.stop();
+    }
+  }, 60_000);
+
+  test("is not lost by a first fill", async () => {
+    exec("CREATE TABLE fresh (id int PRIMARY KEY, title text)");
+    exec("INSERT INTO fresh VALUES (1, 'Old')");
+    const at = slot("late_fresh", "fresh");
+    const release = await hold("UPDATE fresh SET title = 'New'");
+    // Its own publication would wait for the standby too.
+    const p = start("talonsearch", ["serve"], at, url);
+    try {
+      await Bun.sleep(1500);
+      await release();
+      await p.says("following changes");
+      exec("INSERT INTO fresh VALUES (2, 'Then')");
+      await until(p.log, async () => titles(at, "fresh").includes("Then"));
+      expect(titles(at, "fresh")).toEqual(["New", "Then"]);
+    } finally {
+      await wait(false);
+      await p.stop();
+    }
+  }, 60_000);
+
+  test("is not lost by the first copy of the program on its own from a slot that is there", async () => {
+    exec("CREATE TABLE alone (id int PRIMARY KEY, title text)");
+    exec("INSERT INTO alone VALUES (1, 'Old')");
+    exec("CREATE PUBLICATION late_alone FOR TABLE alone");
+    exec("SELECT pg_create_logical_replication_slot('late_alone', 'pgoutput')");
+    const at = project("late-alone-pg");
+    const mapping = { schema: "public", table: "alone", id_col: "id", title_col: "title" };
+    fs.writeFileSync(path.join(at, "mapping.json"), JSON.stringify(mapping));
+    const release = await hold("UPDATE alone SET title = 'New'");
+    // Someone has read the slot past the change.
+    exec("SELECT pg_replication_slot_advance('late_alone', pg_current_wal_insert_lsn())");
+    const p = start(
+      "talonsearch-pg-cdc",
+      [
+        ...["--url", url, "--slot", "late_alone", "--publication", "late_alone", "--backfill"],
+        ...["--mapping", "mapping.json", "--index-dir", "data", "--print-ready"],
+      ],
+      at,
+    );
+    const now = () => Object.values(documents(path.join(at, "data"))).map((d) => d["title"]);
+    try {
+      await Bun.sleep(1500);
+      await release();
+      await p.says("READY");
+      exec("INSERT INTO alone VALUES (2, 'Then')");
+      await until(p.log, async () => now().includes("Then"));
+      expect(now().toSorted()).toEqual(["New", "Then"]);
+    } finally {
+      await wait(false);
+      await p.stop();
+    }
+  }, 60_000);
 });

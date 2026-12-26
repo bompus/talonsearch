@@ -774,6 +774,52 @@ fn fetch_row(
     Ok(out)
 }
 
+/// Waits until queries see every commit that is in the server's log now. Call before reading a table
+/// whose changes up to here are not sent again.
+pub fn wait_for_commits(cfg: &PgReplConfig) -> io::Result<()> {
+    wait_for_running(&mut open_session(cfg, false)?)
+}
+
+fn wait_for_running(stream: &mut PgStream) -> io::Result<()> {
+    let mut column = |sql: &str| {
+        write_single_statement(stream, sql, None)?;
+        let mut out: Vec<String> = Vec::new();
+        read_rows(stream, |_, row| {
+            out.extend(row.into_iter().next().flatten());
+            Ok(())
+        })?;
+        io::Result::Ok(out)
+    };
+    // Nothing tells which transactions are being committed, so this waits for all that write. Each has
+    // a lock on its own number until others see it. One that was prepared may stay for days, and is
+    // sent when it is committed.
+    let running = "SELECT transactionid::text FROM pg_locks \
+                   WHERE locktype = 'transactionid' AND mode = 'ExclusiveLock' \
+                   AND granted AND pid IS NOT NULL";
+    let began = column(running)?;
+    if began.is_empty() {
+        return Ok(());
+    }
+    // Only a standby holds a commit up for longer than a moment.
+    let has_standby =
+        column("SHOW synchronous_standby_names")?.first().is_some_and(|names| !names.is_empty());
+    let started = Instant::now();
+    let mut is_said = false;
+    while column(running)?.iter().any(|xid| began.contains(xid)) {
+        if !has_standby && started.elapsed() >= Duration::from_secs(1) {
+            break;
+        }
+        if !is_said && started.elapsed() >= Duration::from_secs(5) {
+            is_said = true;
+            eprintln!(
+                "talonsearch: waiting for open transactions to end before a table is read, as the database may have committed changes that it does not show yet"
+            );
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    Ok(())
+}
+
 /// How long a change that was sent may take to become visible, before the connection for the changes
 /// would end for lack of an answer. The change is then sent again.
 const VISIBLE_WITHIN: Duration = Duration::from_secs(20);
@@ -1052,6 +1098,10 @@ fn run_snapshot_backfill(
     }
     let started = Instant::now();
     let mut sql_stream = connect_pg(cfg, false)?;
+    if snapshot_name.is_none() {
+        // The slot may have been read past a commit that is not visible yet.
+        wait_for_running(&mut sql_stream)?;
+    }
     write_simple_query(
         &mut sql_stream,
         "BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY",
