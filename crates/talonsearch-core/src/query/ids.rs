@@ -22,10 +22,9 @@ use serde::Serialize;
 use std::fmt;
 use std::sync::Arc;
 
-/// IDs that a segment hands out at once.
+/// IDs that a segment reads at once, and that all together hand out at once.
 const BLOCK: usize = 4_096;
-/// Documents whose text IDs one thread reads at once. Each can have 512 bytes, and so many for each
-/// thread are in memory for every answer under way.
+/// Documents whose text IDs one thread reads at once. Each can have 512 bytes.
 const TEXTS: usize = 64;
 /// With fewer matches than one in this many documents, sorting them is faster than going through all
 /// documents in the order of their IDs.
@@ -39,8 +38,13 @@ pub struct MatchingIds {
     total: u64,
     left: u64,
     corrected: Vec<Correction>,
-    /// Whether `write_json` has begun.
+    /// Whether `write_json` has begun, and whether it has written an ID.
     started: bool,
+    follows: bool,
+    /// Numbers that were read and did not fit in the last piece.
+    ready: std::vec::IntoIter<u64>,
+    /// About how many bytes a text ID takes as JSON.
+    text_bytes: usize,
     ids: Ids,
 }
 
@@ -113,7 +117,8 @@ impl MatchingIds {
                 Ids::Numbers(sources)
             }
         };
-        Self { total, left, corrected, started: false, ids }
+        let ready = Vec::new().into_iter();
+        Self { total, left, corrected, started: false, follows: false, ready, text_bytes: 40, ids }
     }
 
     /// How many documents match. More than there are IDs when the caller set a limit.
@@ -147,41 +152,50 @@ impl MatchingIds {
 
     /// Adds the next IDs to `out`, in no order that means anything. None when all were read.
     pub fn read_texts(&mut self, out: &mut Vec<String>) {
-        let Ids::Texts { segments, memory } = &mut self.ids else { return };
-        let start = out.len();
-        while self.left > 0 && out.len() == start {
-            if let Some((l0, slots)) = memory {
-                // Before the others, as they need more memory for as long as they are not read.
-                let next = slots.split_off(slots.len().saturating_sub(16 * TEXTS));
-                out.extend(next.into_iter().filter_map(|slot| l0.key_at(slot)));
-                if slots.is_empty() {
-                    *memory = None;
-                }
-            } else if let Some((seg, docs)) = segments.last_mut() {
-                // In the order they are stored in, so each block of documents is unpacked once.
-                let threads = rayon::current_num_threads().min(self.left as usize / TEXTS + 1);
-                let next: Vec<u32> = docs.iter().take(TEXTS * threads).collect();
-                let Some(&last) = next.last() else {
-                    segments.pop();
-                    continue;
-                };
-                docs.remove_range(..=last);
-                let read = |docs: &[u32]| -> Vec<String> {
-                    docs.iter().filter_map(|&d| seg.key_by_internal_id(d)).collect()
-                };
-                if threads == 1 {
-                    out.extend(read(&next));
-                } else {
-                    let read: Vec<_> = next.par_chunks(TEXTS).map(read).collect();
-                    out.extend(read.into_iter().flatten());
-                }
-            } else {
-                self.left = 0;
-            }
-            let most = usize::try_from(self.left).unwrap_or(usize::MAX);
-            out.truncate(start.saturating_add(most));
+        let next = self.next_texts(usize::MAX);
+        self.pass_texts(next.len());
+        out.extend(next.into_iter().flatten());
+    }
+
+    /// The next text IDs, up to `most` of them and not all. They stay the next ones until `pass_texts`.
+    fn next_texts(&self, most: usize) -> Vec<Option<String>> {
+        let Ids::Texts { segments, memory } = &self.ids else { return Vec::new() };
+        let most = most.min(usize::try_from(self.left).unwrap_or(usize::MAX));
+        if let Some((l0, slots)) = memory {
+            // Before the others, as they need more memory for as long as they are not read.
+            let next = slots.iter().rev().take(most.min(16 * TEXTS));
+            return next.map(|&slot| l0.key_at(slot)).collect();
         }
-        self.left -= (out.len() - start) as u64;
+        let Some((seg, docs)) = segments.last() else { return Vec::new() };
+        // In the order they are stored in, so each block of documents is unpacked once.
+        let threads = rayon::current_num_threads().min(most / TEXTS + 1);
+        let next: Vec<u32> = docs.iter().take(most.min(TEXTS * threads)).collect();
+        if threads == 1 {
+            return next.iter().map(|&d| seg.key_by_internal_id(d)).collect();
+        }
+        next.par_iter().with_min_len(TEXTS).map(|&d| seg.key_by_internal_id(d)).collect()
+    }
+
+    /// Goes past the first `count` of `next_texts`.
+    fn pass_texts(&mut self, count: usize) {
+        let Ids::Texts { segments, memory } = &mut self.ids else { return };
+        if count == 0 {
+            return;
+        }
+        self.left -= count as u64;
+        if let Some((_, slots)) = memory {
+            slots.truncate(slots.len() - count);
+            if slots.is_empty() {
+                *memory = None;
+            }
+        } else if let Some((_, docs)) = segments.last_mut() {
+            if let Some(last) = docs.select(count as u32 - 1) {
+                docs.remove_range(..=last);
+            }
+            if docs.is_empty() {
+                segments.pop();
+            }
+        }
     }
 
     /// What comes before the IDs, as in `{"total_hits":3}`, with the corrected words if there are any.
@@ -190,30 +204,101 @@ impl MatchingIds {
         serde_json::to_vec(&head).unwrap_or_default()
     }
 
-    /// Adds the next piece of `{"total_hits":3,"ids":[1,2,3]}` to `out`. Returns whether there is more.
-    pub fn write_json(&mut self, out: &mut Vec<u8>) -> bool {
-        let mut between = b"," as &[u8];
+    /// Adds the next piece of `{"total_hits":3,"ids":[1,2,3]}` to `out`, which is then no longer than `most`
+    /// bytes. Returns whether there is more. Nothing that did not fit is kept but a few numbers.
+    pub fn write_json(&mut self, out: &mut Vec<u8>, most: usize) -> bool {
         if !std::mem::replace(&mut self.started, true) {
             out.extend(self.head_json());
             out.pop();
             out.extend(b",\"ids\":[");
-            between = b"";
         }
-        let (mut numbers, mut texts) = (Vec::new(), Vec::new());
-        self.read_numbers(&mut numbers);
-        self.read_texts(&mut texts);
-        for n in numbers {
-            out.extend(std::mem::replace(&mut between, b","));
-            push_number(out, n);
-        }
-        for text in texts {
-            out.extend(std::mem::replace(&mut between, b","));
-            let _ = serde_json::to_writer(&mut *out, &text);
-        }
-        if self.left == 0 {
+        // The end needs room, too.
+        let most = most - 2;
+        let has_more = if self.are_texts() {
+            self.write_texts(out, most)
+        } else {
+            self.write_numbers(out, most)
+        };
+        if !has_more {
             out.extend(b"]}");
         }
-        self.left > 0
+        has_more
+    }
+
+    /// Adds an ID as JSON if it fits.
+    fn write_id(&mut self, out: &mut Vec<u8>, most: usize, id: impl FnOnce(&mut Vec<u8>)) -> bool {
+        let before = out.len();
+        if self.follows {
+            out.push(b',');
+        }
+        id(out);
+        if out.len() > most {
+            out.truncate(before);
+            return false;
+        }
+        self.follows = true;
+        true
+    }
+
+    fn write_numbers(&mut self, out: &mut Vec<u8>, most: usize) -> bool {
+        while self.read_ahead() {
+            while let Some(&n) = self.ready.as_slice().first() {
+                if !self.write_id(out, most, |out| push_number(out, n)) {
+                    return true;
+                }
+                self.ready.next();
+            }
+        }
+        false
+    }
+
+    fn write_texts(&mut self, out: &mut Vec<u8>, most: usize) -> bool {
+        while self.left > 0 {
+            // About as many as fit, as those that do not are read again.
+            let next = self.next_texts(most.saturating_sub(out.len()) / self.text_bytes + 1);
+            let (before, mut written) = (out.len(), 0);
+            for text in &next {
+                let fits = text.as_ref().is_none_or(|text| {
+                    self.write_id(out, most, |out| {
+                        let _ = serde_json::to_writer(out, text);
+                    })
+                });
+                if !fits {
+                    break;
+                }
+                written += 1;
+            }
+            if let Some(bytes) = (out.len() - before).checked_div(written) {
+                self.text_bytes = bytes.max(1);
+            }
+            self.pass_texts(written);
+            if written < next.len() {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Whether there are numbers in `ready`, after a look for more.
+    fn read_ahead(&mut self) -> bool {
+        if self.ready.len() == 0 && self.left > 0 {
+            let mut next = Vec::new();
+            self.read_numbers(&mut next);
+            self.ready = next.into_iter();
+        }
+        self.ready.len() > 0
+    }
+
+    /// Adds the next numbers in the packed form, as `write_json` does.
+    pub fn write_packed(&mut self, out: &mut Vec<u8>, most: usize) -> bool {
+        while self.read_ahead() {
+            let room = most.saturating_sub(out.len()) / 8;
+            if room == 0 {
+                return true;
+            }
+            out.extend(self.ready.by_ref().take(room).flat_map(u64::to_le_bytes));
+        }
+        false
     }
 
     /// The start of the packed form, in whole numbers of 8 bytes: how many bytes of JSON follow, then
@@ -233,7 +318,7 @@ impl MatchingIds {
             return all;
         }
         let mut json = Vec::new();
-        while self.write_json(&mut json) {}
+        while self.write_json(&mut json, usize::MAX) {}
         pack_json(json)
     }
 }
@@ -630,9 +715,9 @@ impl Source {
         Self { ahead, at: 0, rest }
     }
 
-    /// Reads the next block once the last one is used up. Returns the last ID to hand out now, or `None` when
-    /// none follow it.
-    fn look_ahead(&mut self) -> Option<u64> {
+    /// Reads the next block once the last one is used up. Returns the last ID to hand out now, so that there
+    /// are `most` at most, or `None` when none follow them.
+    fn look_ahead(&mut self, most: usize) -> Option<u64> {
         if self.at == self.ahead.len() {
             self.at = 0;
             self.ahead.clear();
@@ -658,9 +743,8 @@ impl Source {
         }
         let ahead = &self.ahead[self.at..];
         match self.rest {
-            // A long list is also handed out in blocks.
-            Rest::Nothing if ahead.len() <= BLOCK => None,
-            Rest::Nothing => Some(ahead[BLOCK - 1]),
+            _ if ahead.len() > most => Some(ahead[most - 1]),
+            Rest::Nothing => None,
             _ => ahead.last().copied(),
         }
     }
@@ -670,7 +754,8 @@ impl Source {
 /// has not looked yet.
 fn merge_block(sources: &mut Vec<Source>, out: &mut Vec<u64>) {
     let start = out.len();
-    let upto = sources.iter_mut().filter_map(Source::look_ahead).min().unwrap_or(u64::MAX);
+    let share = (BLOCK / sources.len().max(1)).max(64);
+    let upto = sources.iter_mut().filter_map(|s| s.look_ahead(share)).min().unwrap_or(u64::MAX);
     let mut from = 0;
     for source in sources.iter_mut() {
         let next = &source.ahead[source.at..];
@@ -947,7 +1032,7 @@ mod tests {
             let find = || eng.search_ids(&crate::parser::parse_query(q, 20), limit);
             let (total, want) = (find().total(), numbers(find()));
             let (mut found, mut json) = (find(), Vec::new());
-            while found.write_json(&mut json) {}
+            while found.write_json(&mut json, 64 * 1024) {}
             let read: serde_json::Value = serde_json::from_slice(&json).unwrap();
             assert_eq!(read, serde_json::json!({ "total_hits": total, "ids": want }));
             let packed = find().into_packed();

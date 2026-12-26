@@ -20,15 +20,13 @@ const MOST_AT_ONCE: usize = 64;
 const TIME_TO_READ: Duration = Duration::from_secs(300);
 pub(crate) const PACKED_TYPE: &str = "Content-Type: application/octet-stream";
 
-/// An answer over `PIECE`, of which the first piece is made.
+/// An answer over `PIECE`, of which the first piece is made and others follow.
 pub(crate) struct Answer {
     found: MatchingIds,
     is_packed: bool,
     /// How long the packed form is.
     length: u64,
     piece: Vec<u8>,
-    /// Whether others follow the first piece.
-    more: bool,
     /// Set by the request that asks.
     pub(crate) close: bool,
     pub(crate) is_http_10: bool,
@@ -92,21 +90,13 @@ pub fn parse_http_ids_body(
     IdsRequest::from_json(body, mapper).map_err(|e| bad_search(&e))?.into_search(mapper)
 }
 
-/// Adds the next piece to `out`. Returns whether there is more.
+/// Adds the next piece to `out`, which is then no longer than `PIECE`. Returns whether there is more.
 fn next_piece(found: &mut MatchingIds, is_packed: bool, out: &mut Vec<u8>) -> bool {
-    while out.len() < PIECE {
-        if is_packed {
-            let mut ids = Vec::new();
-            found.read_numbers(&mut ids);
-            out.extend(ids.iter().flat_map(|id| id.to_le_bytes()));
-            if found.left() == 0 {
-                return false;
-            }
-        } else if !found.write_json(out) {
-            return false;
-        }
+    if is_packed {
+        found.write_packed(out, PIECE)
+    } else {
+        found.write_json(out, PIECE)
     }
-    true
 }
 
 /// Finds the IDs and writes a small answer to `out`. A large one comes back in `large`.
@@ -144,8 +134,7 @@ pub(crate) fn dispatch(
         length = 8 * (head.len() as u64 + found.left());
         out.extend(head.iter().flat_map(|word| word.to_ne_bytes()));
     }
-    let more = next_piece(&mut found, is_packed, out);
-    if more || out.len() > PIECE {
+    if next_piece(&mut found, is_packed, out) {
         let before = reg.id_answers.fetch_add(1, Ordering::AcqRel);
         let place = ConnGuard(Arc::clone(&reg.id_answers));
         if before >= MOST_AT_ONCE {
@@ -161,7 +150,6 @@ pub(crate) fn dispatch(
             is_packed,
             length,
             piece: std::mem::take(out),
-            more,
             close: false,
             is_http_10: false,
             _place: place,
@@ -214,7 +202,7 @@ impl Answer {
             }
             Ok(())
         };
-        let mut more = self.more;
+        let mut more = true;
         // In one piece with what goes around it, as TCP can hold small writes back.
         let mut frame = head;
         loop {
@@ -287,17 +275,7 @@ mod tests {
             }
             assert!(next_piece(&mut found, is_packed, &mut piece));
             let place = ConnGuard(Arc::new(AtomicUsize::new(1)));
-            let more = true;
-            Answer {
-                found,
-                is_packed,
-                length,
-                piece,
-                more,
-                close: false,
-                is_http_10,
-                _place: place,
-            }
+            Answer { found, is_packed, length, piece, close: false, is_http_10, _place: place }
         };
         let mut out = Vec::new();
         assert!(answer(false, false).send(&mut out, Some("https://a.test")).unwrap());
@@ -477,6 +455,62 @@ mod tests {
         for limit in ["%3", "%zz", "%2D1", "x"] {
             let (head, _) = server.get(&format!("q=*&limit={limit}"), "");
             assert!(head.contains("400 Bad Request"), "{limit}: {head}");
+        }
+    }
+
+    /// While a client reads slowly, one piece waits in memory for each answer under way.
+    #[test]
+    fn no_piece_is_larger_than_64_kib() {
+        let dir = std::env::temp_dir().join(format!("talon_pieces_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        // Many bytes that JSON escapes, and numbers that lie between those of other segments.
+        let key = |i: u64| format!("{i:0>8}{}", "\u{1}\"".repeat(252));
+        for id_type in [IdType::String, IdType::Integer] {
+            let texts = id_type == IdType::String;
+            let schema = IndexSchema { id_type, ..IndexSchema::default() };
+            let engine = TalonEngine::create_empty(&dir, schema).unwrap();
+            let count = if texts { 700 } else { 9_000 };
+            let doc = |i: u64| DocInput {
+                id: u64::MAX - i,
+                key: if texts { key(i) } else { String::new() },
+                ..DocInput::default()
+            };
+            for part in 0..4 {
+                let docs = (0..count).map(|i| doc(i * 4 + part)).collect();
+                engine.upsert_batch_live(docs).unwrap();
+                if part < 3 {
+                    engine.flush_l0(1).unwrap();
+                }
+            }
+            let (req, limit) = parse_http_ids_body(br#"{"q":"*"}"#, engine.mapper()).unwrap();
+            for is_packed in [false, true].into_iter().filter(|p| !p || !texts) {
+                let mut found = engine.search_ids(&req, limit);
+                let (mut all, mut more) = (Vec::new(), true);
+                while more {
+                    let mut piece = Vec::new();
+                    more = next_piece(&mut found, is_packed, &mut piece);
+                    assert!(piece.len() <= PIECE, "{} bytes", piece.len());
+                    assert!(!more || piece.len() > PIECE / 2, "{} bytes", piece.len());
+                    all.extend(piece);
+                }
+                if is_packed {
+                    let ids = all.chunks(8).map(|w| u64::from_le_bytes(w.try_into().unwrap()));
+                    assert!(ids.eq((0..count * 4).rev().map(|i| u64::MAX - i)));
+                    continue;
+                }
+                let answer: serde_json::Value = serde_json::from_slice(&all).unwrap();
+                let ids = answer["ids"].as_array().unwrap();
+                if texts {
+                    let mut got: Vec<&str> = ids.iter().filter_map(|id| id.as_str()).collect();
+                    got.sort_unstable();
+                    assert!(got.into_iter().map(str::to_owned).eq((0..count * 4).map(key)));
+                } else {
+                    let ids = ids.iter().filter_map(serde_json::Value::as_u64);
+                    assert!(ids.eq((0..count * 4).rev().map(|i| u64::MAX - i)));
+                }
+            }
+            drop(engine);
+            let _ = std::fs::remove_dir_all(&dir);
         }
     }
 }
