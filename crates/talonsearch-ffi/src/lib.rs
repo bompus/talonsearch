@@ -13,7 +13,7 @@ use talonsearch_core::doc::{
     CompleteRequest, Completions, DocInput, FieldWeights, FilterSpec, ParsedSearchRequest,
     SearchRequest, SearchResponse, SortBy,
 };
-use talonsearch_core::parser::parse_query;
+use talonsearch_core::parser::parse_query_for;
 use talonsearch_core::schema::IndexSchema;
 use talonsearch_core::segment::SegmentMeta;
 use talonsearch_core::{
@@ -537,7 +537,7 @@ pub(crate) fn run_search_fast(
         return Ok(0);
     }
     let lim = (limit as usize).clamp(1, FAST_MAX_LIMIT).min(out_ids.len()).min(out_scores.len());
-    let mut req = parse_query(&engine.mapper().rewrite_query(q_str), lim);
+    let mut req = parse_query_for(q_str, lim, engine.mapper());
     req.need_exact_total = (flags & FLAG_EXACT_TOTAL) != 0;
     req.enable_proximity_boost = (flags & FLAG_PROXIMITY_BOOST) != 0;
     req.filter = FilterSpec {

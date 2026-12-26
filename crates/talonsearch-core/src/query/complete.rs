@@ -11,11 +11,13 @@ use crate::analyzer::{
     irregular_singulars, is_irregular_plural, lowercase, with_lower, words, Analyzer,
 };
 use crate::dict::{TermMeta, TermStringCache};
-use crate::doc::{DocInput, FilterSpec};
+use crate::doc::{DocInput, FieldMask, FilterSpec};
 use crate::fold::{in_word, is_mark, shown, with_ending};
+use crate::mapping::DocMapper;
 use crate::memtable::L0Memtable;
 use crate::schema::{IndexSchema, StemmerMode};
 use crate::segment::{CachedFilter, MmapSegment, SegmentTombstones};
+use crate::text_query;
 use bitpacking::{BitPacker, BitPacker4x};
 use rayon::prelude::*;
 use roaring::RoaringBitmap;
@@ -336,10 +338,11 @@ pub(crate) fn complete<'a>(
     }
     let typed = lowercase(written);
     // A word can be missing in the field that `@title` asks for.
-    if typed.chars().nth(1).is_none()
-        || typed.len() > MAX_TYPED
-        || before.trim_start().starts_with('@')
-    {
+    let in_field = || {
+        q.contains('@')
+            && text_query::read(q, &DocMapper::new(schema)).last_fields != FieldMask::All
+    };
+    if typed.chars().nth(1).is_none() || typed.len() > MAX_TYPED || in_field() {
         return Ok(Vec::new());
     }
     let accents = Accents { plain: &typed, typed: shown(written) };

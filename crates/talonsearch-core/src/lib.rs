@@ -57,7 +57,6 @@ mod several;
 pub mod shm;
 mod snippet;
 mod source;
-mod syntax;
 mod text_query;
 mod upgrade;
 #[cfg(test)]
@@ -129,7 +128,7 @@ pub use crate::upgrade::{open_upgraded_aloud, Upgrade};
 use crate::checked::{whole, Damaged};
 use crate::maintenance::{Built, Maintenance, NextSegments, Tail};
 use crate::memtable::{read_wal, L0Memtable};
-use crate::parser::parse_query;
+use crate::parser::parse_query_for;
 use crate::query::execute_search_multi;
 pub use crate::query::{pack_json, push_number, HitPages, MatchingIds};
 use crate::segment::{
@@ -1713,7 +1712,7 @@ impl EngineCore {
     }
 
     pub fn search_parsed(&self, query_str: &str, limit: usize) -> std::io::Result<SearchResponse> {
-        let req = parse_query(&self.mapper.rewrite_query(query_str), limit);
+        let req = parse_query_for(query_str, limit, &self.mapper);
         self.search(&req)
     }
 }
@@ -1722,6 +1721,7 @@ impl EngineCore {
 mod tests {
     use super::*;
     use crate::doc::{FieldMask, FilterSpec, QueryKind};
+    use crate::parser::parse_query;
     use crate::schema::StemmerMode;
     use std::io::Write;
 

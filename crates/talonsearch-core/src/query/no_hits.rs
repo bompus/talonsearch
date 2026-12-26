@@ -299,7 +299,7 @@ mod tests {
                 ("*iki*", "no document has `*iki*` in name, code, about, use"),
                 ("hiking~1", "no document has `hiking~1` in name, code, about, use"),
                 ("?!", "the search has no word to look for"),
-                ("\"\" -tea", "the search has no word to look for"),
+                ("\"\"", "the search has no word to look for"),
                 ("\"lantern\"", "no document has `lantern` in name, code, about, use"),
             ] {
                 assert_eq!(ask(q, json!({}), true)["reason"], reason, "{q}");

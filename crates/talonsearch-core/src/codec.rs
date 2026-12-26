@@ -120,6 +120,12 @@ const WHOLE_SCORE: f64 = (1u128 << 100) as f64;
 /// above 2^-76 convert exactly, and millions of the highest ones still fit in a sum.
 #[inline]
 pub fn whole_score(score: f32) -> u128 {
+    // A float is 24 bits and a power of two, so moving the bits is enough.
+    let bits = score.to_bits();
+    let (power, digits) = (bits >> 23, bits & 0x7F_FFFF | 0x80_0000);
+    if (50..150).contains(&power) {
+        return u128::from(digits) << (power - 50);
+    }
     (f64::from(score) * WHOLE_SCORE) as u128
 }
 
@@ -1321,6 +1327,20 @@ pub fn extract_doc_positions(
 mod tests {
     use super::*;
     use crate::block_zstd::Packer;
+
+    #[test]
+    fn a_whole_score_is_the_score_times_two_to_the_100() {
+        for power in 0..160u32 {
+            for digits in [0, 1, 0x12_3456, 0x7F_FFFF] {
+                let score = f32::from_bits(power << 23 | digits);
+                let whole = (f64::from(score) * WHOLE_SCORE) as u128;
+                assert_eq!(whole_score(score), whole, "{score}");
+            }
+        }
+        for score in [f32::INFINITY, -1.0, f32::NAN] {
+            assert_eq!(whole_score(score), (f64::from(score) * WHOLE_SCORE) as u128);
+        }
+    }
 
     #[test]
     fn a_word_in_every_doc_still_scores() {

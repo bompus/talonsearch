@@ -33,18 +33,20 @@ const STRETCH: u32 = if cfg!(test) { 2 } else { 8 } * WINDOW as u32;
 /// 1,024 words can round by.
 const SLACK: f64 = 1.000_1;
 
-/// The documents of a word, in rising order.
-trait List {
-    /// `u32::MAX` at the end.
-    fn doc(&self) -> u32;
-    /// Goes to the first document from `doc` on. Only forward.
-    fn seek(&mut self, doc: u32) -> u32;
-    fn next(&mut self) -> u32;
+/// A word in the document that its list is at.
+trait Word {
     /// How often the word is in the document, packed with whether it is in the title or code.
     fn tf(&mut self) -> u32;
     fn idf(&self) -> f32;
     /// Where the word is in the document.
     fn places(&mut self, out: &mut Vec<u32>);
+}
+
+/// The documents of a word, in rising order.
+trait List: Word {
+    /// Goes to the first document from `doc` on, only forward. `u32::MAX` at the end.
+    fn seek(&mut self, doc: u32) -> u32;
+    fn next(&mut self) -> u32;
     /// The highest score of a document in this window, and where the word can be in one: bit 0 for the
     /// title or code, bit 1 for the title.
     fn most(&mut self, base: u32, last: u32) -> (f32, u32);
@@ -65,22 +67,7 @@ struct OnDisk<'a> {
     bound: (u32, f32, u32),
 }
 
-impl List for OnDisk<'_> {
-    #[inline]
-    fn doc(&self) -> u32 {
-        self.cursor.current_doc()
-    }
-
-    #[inline]
-    fn seek(&mut self, doc: u32) -> u32 {
-        self.cursor.advance_to(self.bp, doc)
-    }
-
-    #[inline]
-    fn next(&mut self) -> u32 {
-        self.cursor.next_doc(self.bp)
-    }
-
+impl Word for OnDisk<'_> {
     #[inline]
     fn tf(&mut self) -> u32 {
         self.cursor.current_packed_tf(self.bp)
@@ -94,6 +81,18 @@ impl List for OnDisk<'_> {
     fn places(&mut self, out: &mut Vec<u32>) {
         let cache = self.cache.get_or_insert_default();
         self.cursor.current_positions(self.bp, self.positions, cache, out);
+    }
+}
+
+impl List for OnDisk<'_> {
+    #[inline]
+    fn seek(&mut self, doc: u32) -> u32 {
+        self.cursor.advance_to(self.bp, doc)
+    }
+
+    #[inline]
+    fn next(&mut self) -> u32 {
+        self.cursor.next_doc(self.bp)
     }
 
     fn most(&mut self, base: u32, last: u32) -> (f32, u32) {
@@ -122,6 +121,24 @@ impl List for OnDisk<'_> {
     }
 }
 
+/// A word that only one document has.
+struct Once<'a>(&'a ScoredMeta);
+
+impl Word for Once<'_> {
+    fn tf(&mut self) -> u32 {
+        self.0.meta.pulsed_tf()
+    }
+
+    fn idf(&self) -> f32 {
+        self.0.term_idf
+    }
+
+    fn places(&mut self, out: &mut Vec<u32>) {
+        out.clear();
+        out.push(self.0.meta.pulsed_pos());
+    }
+}
+
 /// A list of the documents in memory.
 #[derive(Clone)]
 struct InMemory<'a> {
@@ -130,12 +147,31 @@ struct InMemory<'a> {
     idf: f32,
 }
 
-impl List for InMemory<'_> {
+impl InMemory<'_> {
     #[inline]
     fn doc(&self) -> u32 {
         self.rest.first().map_or(u32::MAX, |p| p.local_idx())
     }
+}
 
+impl Word for InMemory<'_> {
+    #[inline]
+    fn tf(&mut self) -> u32 {
+        self.rest[0].packed_tf()
+    }
+
+    #[inline]
+    fn idf(&self) -> f32 {
+        self.idf
+    }
+
+    fn places(&mut self, out: &mut Vec<u32>) {
+        out.clear();
+        out.extend_from_slice(self.part.positions_of(&self.rest[0]));
+    }
+}
+
+impl List for InMemory<'_> {
     #[inline]
     fn seek(&mut self, doc: u32) -> u32 {
         // The next one is near for most.
@@ -152,21 +188,6 @@ impl List for InMemory<'_> {
     fn next(&mut self) -> u32 {
         self.rest = self.rest.get(1..).unwrap_or_default();
         self.doc()
-    }
-
-    #[inline]
-    fn tf(&mut self) -> u32 {
-        self.rest[0].packed_tf()
-    }
-
-    #[inline]
-    fn idf(&self) -> f32 {
-        self.idf
-    }
-
-    fn places(&mut self, out: &mut Vec<u32>) {
-        out.clear();
-        out.extend_from_slice(self.part.positions_of(&self.rest[0]));
     }
 
     fn most(&mut self, _base: u32, _last: u32) -> (f32, u32) {
@@ -189,7 +210,7 @@ struct Weigh {
 impl Weigh {
     /// The score of a word in the document of its list, unless it is in no field that counts.
     #[inline]
-    fn word(self, list: &mut impl List, places: &mut Vec<u32>) -> Option<f32> {
+    fn word(self, list: &mut impl Word, places: &mut Vec<u32>) -> Option<f32> {
         let tf = list.tf();
         let maybe = match self.fields {
             FieldMask::All | FieldMask::Body => true,
@@ -259,9 +280,22 @@ impl Stretches<'_> {
         self.seen.fill(0);
         self.scores.fill(0.0);
         let end = start + STRETCH;
+        let (seen, scores, best) = (&mut self.seen, &mut self.scores, self.best);
+        let mut give = |slot: usize, score: f32| {
+            seen[slot / 64] |= 1 << (slot % 64);
+            let sum = &mut scores[slot];
+            *sum = if best { sum.max(score) } else { *sum + score };
+        };
         let mut cache = None;
         for (meta, next) in self.metas.iter().zip(&mut self.next) {
             if *next >= end {
+                continue;
+            }
+            if meta.meta.is_pulsed() {
+                if let Some(score) = weigh.word(&mut Once(meta), places) {
+                    give((*next - start) as usize, score);
+                }
+                *next = u32::MAX;
                 continue;
             }
             let cursor = PostingCursor::new(self.postings, *meta);
@@ -270,10 +304,7 @@ impl Stretches<'_> {
             let mut doc = list.seek(start.max(*next));
             while doc < end {
                 if let Some(score) = weigh.word(&mut list, places) {
-                    let slot = (doc - start) as usize;
-                    self.seen[slot / 64] |= 1 << (slot % 64);
-                    let sum = &mut self.scores[slot];
-                    *sum = if self.best { sum.max(score) } else { *sum + score };
+                    give((doc - start) as usize, score);
                 }
                 doc = list.next();
             }
@@ -561,24 +592,37 @@ impl Reader {
     ) {
         let Some(first) = within.first_from(0) else { return };
         let mut doc = list.seek(base + first as u32);
+        // Most searches need only a look at what is packed with the frequency.
+        let bits = match weigh.fields {
+            FieldMask::All => Some(0),
+            FieldMask::TitleAndCode => Some(1),
+            FieldMask::Title => Some(2),
+            FieldMask::Code | FieldMask::Body => None,
+        };
+        let bits = bits.filter(|_| weigh.weights.is_none() && !best);
         while doc <= last {
             let slot = (doc - base) as usize;
-            if within.has(slot) {
-                if let Some(score) = weigh.word(list, &mut self.places) {
-                    if best {
-                        self.window.raise(slot, score);
-                    } else {
-                        let fields = list.tf();
-                        self.window.add(slot, score, fields);
-                    }
-                }
-                doc = list.next();
-            } else {
+            if !within.has(slot) {
                 match within.first_from(slot + 1) {
                     Some(next) => doc = list.seek(base + next as u32),
                     None => return,
                 }
+                continue;
             }
+            if let Some(bits) = bits {
+                let tf = list.tf();
+                if tf & bits == bits {
+                    self.window.add(slot, bm25f_score_from_qtf(list.idf(), tf), tf);
+                }
+            } else if let Some(score) = weigh.word(list, &mut self.places) {
+                if best {
+                    self.window.raise(slot, score);
+                } else {
+                    let fields = list.tf();
+                    self.window.add(slot, score, fields);
+                }
+            }
+            doc = list.next();
         }
     }
 
@@ -886,12 +930,14 @@ fn open_on_disk<'a>(seg: &'a MmapSegment, at: usize, part: &'a Part) -> Opened<'
         look => {
             let best = look == Look::Best;
             let tops = metas.iter().map(|m| f64::from(m.max_score));
+            // Most of very many words are in one document only, which is known without a list.
+            let first = |m: &ScoredMeta| if m.meta.is_pulsed() { m.meta.pulsed_doc() } else { 0 };
             let stretches = Stretches {
                 bp,
                 metas,
                 postings: &seg.postings,
                 positions: &seg.positions,
-                next: vec![0; metas.len()],
+                next: metas.iter().map(first).collect(),
                 later: 0,
                 best,
                 top: if best { tops.fold(0.0, f64::max) } else { tops.sum() },

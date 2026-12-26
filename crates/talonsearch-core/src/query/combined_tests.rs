@@ -4,7 +4,10 @@
 use crate::analyzer::{damerau_levenshtein_bounded, lowercase, Analyzer};
 use crate::codec::{from_whole_score, whole_score};
 use crate::combined::simplified;
-use crate::doc::{DocInput, FieldMask, FieldWeights, FilterSpec, QueryKind, SearchRequest, SortBy};
+use crate::doc::{
+    CompleteRequest, DocInput, FieldMask, FieldWeights, FilterSpec, ParsedSearchRequest, QueryKind,
+    SearchRequest, SearchResponse, SortBy,
+};
 use crate::memtable::canonical_key;
 use crate::schema::{IndexSchema, StemmerMode};
 use crate::TalonEngine;
@@ -730,4 +733,101 @@ fn plain_words_anywhere_in_the_tree_are_corrected() {
     assert_eq!((suggested.hits.len(), suggested.did_you_mean), (0, None));
     drop(engine);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn typed_groups_are_corrected_suggested_and_completed() {
+    let docs = [
+        DocInput {
+            id: 1,
+            title: "attendance policy".into(),
+            body: "paid leave".into(),
+            ..DocInput::default()
+        },
+        DocInput { id: 2, title: "attendance rules".into(), ..DocInput::default() },
+    ];
+    let (dir, engine) = engine_with("combined_typed", &docs, true);
+    let ask = |query: &str, correct_typos, suggest_spelling| {
+        let query = query.to_owned();
+        let typed = ParsedSearchRequest {
+            query,
+            correct_typos,
+            suggest_spelling,
+            ..ParsedSearchRequest::default()
+        };
+        engine.search(&typed.into_search_request(engine.mapper()).unwrap()).unwrap()
+    };
+    let ids = |found: &SearchResponse| found.hits.iter().map(|h| h.id).collect::<Vec<_>>();
+    let text = "\"paid leave\" AND (atendance~1 OR @title Atendance) -(atendance AND x*)";
+    let found = ask(text, true, false);
+    assert_eq!(ids(&found), [1]);
+    assert_eq!(found.corrected[0].taken_for, "attendance");
+    let suggested = ask(text, false, true).did_you_mean.unwrap();
+    assert_eq!(suggested, text.replace("Atendance", "attendance"));
+    // Nothing else is touched, and only letters that were searched are looked at.
+    assert_eq!(ask("é \"atendance\" AND attendance", false, true).did_you_mean, None);
+    let complete = |q: &str| engine.complete(&CompleteRequest::new(q)).unwrap().completions;
+    assert_eq!(complete("\"paid leave\" AND (pol"), ["\"paid leave\" AND (policy"]);
+    assert_eq!(complete("(@title mug) pol"), ["(@title mug) policy"]);
+    for none in ["@title pol", "mug @title pol", "mug AND (red OR @code pol", "@body mug -pol"] {
+        assert_eq!(complete(none), [""; 0], "{none}");
+    }
+    drop(engine);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Whatever people type, a search with any option ends in an answer.
+#[test]
+fn any_typed_text_can_be_searched() {
+    let world = World::new(21, StemmerMode::English, 2, 40, 50);
+    let random = &mut Random(5);
+    let signs = [
+        "(",
+        ")",
+        "\"",
+        "-",
+        "~",
+        "*",
+        "|",
+        " AND ",
+        " OR ",
+        " NOT ",
+        " ",
+        " ",
+        "@title ",
+        "@(",
+        "~2",
+        "é",
+        "\0",
+        "日",
+        ":",
+        "@nope ",
+        "\"red mug\"",
+        "mu*",
+        "*ea*",
+    ];
+    for _ in 0..3_000 {
+        let mut query = String::new();
+        for _ in 0..random.below(16) {
+            query.push_str(random.one(&signs));
+            if random.below(2) == 0 {
+                query.push_str(&random.word());
+            }
+        }
+        let (corrects, suggests) = (random.below(4) == 0, random.below(4) == 0);
+        let typed = ParsedSearchRequest {
+            query: query.clone(),
+            highlight: random.below(2) == 0,
+            explain: random.below(3) == 0,
+            need_facets: random.below(5) == 0,
+            correct_typos: corrects,
+            suggest_spelling: suggests && !corrects,
+            sort_by: random.one(&[SortBy::Relevance, SortBy::Relevance, SortBy::YearDesc]),
+            ..ParsedSearchRequest::default()
+        };
+        let req = typed.into_search_request(world.engine.mapper());
+        let found = world.engine.search(&req.unwrap_or_else(|e| panic!("{query:?}: {e}"))).unwrap();
+        assert!(found.total_hits >= found.hits.len() as u64, "{query:?}");
+        world.engine.complete(&CompleteRequest::new(&query)).unwrap();
+    }
 }

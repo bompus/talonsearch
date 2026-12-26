@@ -1,6 +1,8 @@
 use crate::analyzer::lowercase;
 use crate::combined;
 use crate::mapping::DocMapper;
+use crate::parser::request_of;
+use crate::text_query;
 use rustc_hash::FxHashSet;
 use serde::de::value::MapAccessDeserializer;
 use serde::de::{Error, MapAccess, Visitor};
@@ -691,11 +693,11 @@ impl ParsedSearchRequest {
     /// Reads `query`, which can have the caller's names of fields, as `mapper` says. An error says
     /// why the search is refused.
     pub fn into_search_request(self, mapper: &DocMapper) -> Result<SearchRequest, String> {
-        let query = mapper.rewrite_query(&self.query);
-        let mut req = crate::parser::parse_query(&query, self.limit.clamp(1, MAX_SEARCH_LIMIT));
-        if self.strict_syntax {
-            crate::syntax::check(&self.query, &req, mapper)?;
+        let read = text_query::read(&self.query, mapper);
+        if let Some(note) = read.note.as_ref().filter(|_| self.strict_syntax) {
+            return Err(note.error(&self.query));
         }
+        let mut req = request_of(read, self.limit);
         req.offset = self.offset.min(MAX_SEARCH_OFFSET);
         req.filter = self.filter;
         if !self.exclude_terms.is_empty() {

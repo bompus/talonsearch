@@ -8,6 +8,7 @@ use crate::doc::{missing_tenant, DocInput, FilterSpec, SearchHit, SearchResponse
 use crate::html;
 use crate::json::{read_json, read_json_object};
 use crate::schema::{IdType, IndexSchema, UnknownFields};
+use crate::text_query::{BuiltIn, FieldNames};
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;
 use serde::ser::{SerializeMap, SerializeSeq};
@@ -1154,37 +1155,6 @@ impl DocMapper {
         }
     }
 
-    /// Rewrites `@name` and `@(a, b)` field scopes in a query string to the engine's names.
-    pub fn rewrite_query<'q>(&self, q: &'q str) -> Cow<'q, str> {
-        let t = q.trim_start();
-        if self.plain || !t.starts_with('@') {
-            return Cow::Borrowed(q);
-        }
-        let (names, rest) = if let Some(inner) = t.strip_prefix("@(") {
-            let Some(close) = inner.find(')') else {
-                return Cow::Borrowed(q);
-            };
-            (&inner[..close], &inner[close + 1..])
-        } else {
-            let end = t.find(char::is_whitespace).unwrap_or(t.len());
-            (&t[1..end], &t[end..])
-        };
-        let mut scopes: Vec<&str> = Vec::new();
-        for n in names.split([',', ' ']).filter(|s| !s.is_empty()) {
-            let before = scopes.len();
-            for m in &self.slots {
-                let text = matches!(m.slot, Slot::Title | Slot::Code | Slot::Body);
-                if text && (m.slot.name() == n || m.sources.iter().any(|s| s == n)) {
-                    scopes.push(m.slot.name());
-                }
-            }
-            if scopes.len() == before {
-                return Cow::Borrowed(q);
-            }
-        }
-        Cow::Owned(format!("@({}) {}", scopes.join(","), rest.trim_start()))
-    }
-
     /// Rewrites a JSON search request in place: `filter` and `field_weights`.
     pub fn rewrite_search(&self, req: &mut Value) -> Result<(), String> {
         let Value::Object(o) = req else {
@@ -1210,6 +1180,25 @@ impl DocMapper {
             *w = out;
         }
         Ok(())
+    }
+}
+
+impl FieldNames for DocMapper {
+    fn find(&self, name: &str) -> Option<[bool; 3]> {
+        let own = [Slot::Title, Slot::Code, Slot::Body].map(|slot| {
+            let is_named =
+                |m: &SlotMap| m.slot.name() == name || m.sources.iter().any(|s| s == name);
+            self.slots.iter().any(|m| m.slot == slot && is_named(m))
+        });
+        if own.contains(&true) {
+            Some(own)
+        } else {
+            BuiltIn.find(name)
+        }
+    }
+
+    fn all(&self) -> Vec<&str> {
+        self.text_fields()
     }
 }
 

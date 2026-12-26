@@ -3,9 +3,10 @@
 //! People type anything, so reading never fails: a sign that makes no sense is left out, and a note
 //! says which one and why. `strict_syntax` refuses a text with a note.
 
-use crate::analyzer::lowercase;
+use crate::analyzer::{as_typed, lowercase, words};
 use crate::combined::{combine, Lists, MAX_DEPTH};
 use crate::doc::{FieldMask, QueryKind};
+use crate::fold::in_word;
 use crate::mapping::closest;
 use rustc_hash::FxHashSet;
 use std::borrow::Cow;
@@ -41,7 +42,6 @@ impl FieldNames for BuiltIn {
 /// A sign that was left out, or that is easily misread.
 pub(crate) struct Note<'q> {
     pub(crate) piece: &'q str,
-    #[cfg_attr(not(test), expect(dead_code, reason = "`strict_syntax` has its own words so far"))]
     pub(crate) why: Cow<'static, str>,
 }
 
@@ -53,10 +53,18 @@ pub(crate) struct Read<'q> {
     pub(crate) note: Option<Note<'q>>,
     /// The plain words that are searched for, as they stand in the text.
     pub(crate) words: Vec<&'q str>,
-    /// A search as `is_simple` says, or a single word with a sign.
-    pub(crate) simple: bool,
-    /// How many words and signs there are beside the field at the start.
-    pub(crate) pieces: usize,
+    /// The fields that a word at the end of the text is looked for in.
+    pub(crate) last_fields: FieldMask,
+}
+
+impl Note<'_> {
+    /// The error for the caller of a search with this `text`.
+    pub(crate) fn error(&self, text: &str) -> String {
+        let Self { piece, why } = self;
+        let at = text[..piece.as_ptr().addr() - text.as_ptr().addr()].chars().count() + 1;
+        let shown: String = piece.chars().take(40).collect();
+        format!("invalid search: `{shown}` at character {at}: {why}")
+    }
 }
 
 /// Keeps the note that stands first in the text.
@@ -100,12 +108,8 @@ struct Piece<'q> {
     text: &'q str,
 }
 
-fn words_of(text: &str) -> impl DoubleEndedIterator<Item = &str> {
-    text.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty())
-}
-
 fn is_word(text: &str) -> bool {
-    !text.is_empty() && text.chars().all(char::is_alphanumeric)
+    !text.is_empty() && text.chars().all(in_word)
 }
 
 const fn mask_of([title, code, body]: [bool; 3]) -> FieldMask {
@@ -393,14 +397,14 @@ impl<'q> Lexer<'q, '_> {
         if token.contains('*') {
             let start = token.strip_suffix('*');
             let part = start.and_then(|t| t.strip_prefix('*'));
-            if let Some(part) = part.filter(|p| p.len() >= 2 && is_word(p)) {
+            if let Some(part) = part.filter(|p| is_word(p) && lowercase(p).len() >= 2) {
                 return Sign::Part(part);
             }
             if let Some(start) = start.filter(|p| is_word(p)) {
                 return Sign::Prefix(start);
             }
             let why = match part {
-                Some(p) if p.len() == 1 => "a part of a word needs two letters or more",
+                Some(p) if lowercase(p).len() == 1 => "a part of a word needs two letters or more",
                 Some(_) => "with `*` or `~`, a word has letters and digits only",
                 None => "write `mug*` for the start of a word, and `*mug*` for any part of it",
             };
@@ -656,20 +660,20 @@ impl<'q> Reader<'q> {
                 return;
             }
             Sign::Words(token) => {
-                if excluded && words_of(token).next().is_none() {
+                if excluded && words(token).next().is_none() {
                     self.note(text, "it has no word to exclude");
                 }
                 if !excluded && !self.lists.iter().any(|l| l.excluded) {
-                    self.words.extend(words_of(token));
+                    self.words.extend(words(token));
                 }
-                let words: Vec<String> = words_of(token).map(lowercase).collect();
+                let words: Vec<String> = words(token).map(as_typed).collect();
                 if words.is_empty() {
                     return;
                 }
                 Item::Words { fields, words, group: false }
             }
             Sign::Phrase { inner, slop } => {
-                let terms: Vec<String> = words_of(inner).map(lowercase).collect();
+                let terms: Vec<String> = words(inner).map(as_typed).collect();
                 if terms.is_empty() {
                     return self.note(text, "it has no word to search for");
                 }
@@ -684,11 +688,11 @@ impl<'q> Reader<'q> {
             Sign::Part(needle) => Item::Part { fields, needle: lowercase(needle) },
             Sign::Prefix(start) => {
                 let kind =
-                    QueryKind::Prefix { prefix: lowercase(start), field_mask: fields, highlight };
+                    QueryKind::Prefix { prefix: as_typed(start), field_mask: fields, highlight };
                 Item::Other { tree: (kind), required: false }
             }
             Sign::Typo { word, max_dist } => {
-                let term = lowercase(word);
+                let term = as_typed(word);
                 let kind = QueryKind::Fuzzy { term, max_dist, field_mask: fields, highlight };
                 Item::Other { tree: (kind), required: false }
             }
@@ -807,12 +811,10 @@ pub(crate) fn read<'q>(text: &'q str, names: &dyn FieldNames) -> Read<'q> {
     let phrase_first = rest.starts_with('"') && lexer.phrase(rest);
     lexer.grouped = !is_simple(&text[lexer.at..], phrase_first);
     lexer.run();
-    let Lexer { mut pieces, mut first_note, grouped, .. } = lexer;
+    let Lexer { mut pieces, mut first_note, .. } = lexer;
 
     let is_field = |p: &Piece<'_>| matches!(p.sign, Sign::Fields(_));
     let no_words = pieces.iter().all(is_field);
-    let count = pieces.iter().filter(|p| !is_field(p)).count();
-    let simple = !grouped || count == 1;
     let too_deep = pair_brackets(&mut pieces, &mut first_note) > MOST_BRACKETS;
     let whole = List::new(FieldMask::All, text, false);
     let mut reader = Reader { lists: vec![whole], first_note, words: Vec::new() };
@@ -820,14 +822,8 @@ pub(crate) fn read<'q>(text: &'q str, names: &dyn FieldNames) -> Read<'q> {
         let all = QueryKind::MatchAll;
         let tree = (0..=MAX_DEPTH)
             .fold(all, |inner, _| Lists { all: vec![inner], ..Lists::default() }.into_query(false));
-        return Read {
-            tree,
-            exclude_terms: Vec::new(),
-            note: None,
-            words: Vec::new(),
-            simple,
-            pieces: count,
-        };
+        let (exclude_terms, words) = (Vec::new(), Vec::new());
+        return Read { tree, exclude_terms, note: None, words, last_fields: FieldMask::All };
     }
     for piece in &pieces {
         reader.take(piece);
@@ -853,7 +849,7 @@ pub(crate) fn read<'q>(text: &'q str, names: &dyn FieldNames) -> Read<'q> {
         QueryKind::Terms { terms, require_all, field_mask, highlight: false }
     });
     let Reader { first_note: note, words, .. } = reader;
-    Read { tree, exclude_terms, note, words, simple, pieces: count }
+    Read { tree, exclude_terms, note, words, last_fields: field_mask }
 }
 
 /// Takes out the brackets without a partner, and says how deep the others go.
@@ -891,8 +887,400 @@ fn pair_brackets<'q>(pieces: &mut Vec<Piece<'q>>, first_note: &mut Option<Note<'
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::combined::depth;
+    use crate::combined::{depth, text_of};
+    use crate::doc::ParsedSearchRequest;
+    use crate::{DocMapper, IndexSchema};
     use std::time::{Duration, Instant};
+
+    /// The tree as text: `[a b]` for any of the words, `[a & b]` for all, and for a group
+    /// `(all: ... any: ... none: ... prefer: ...)`.
+    fn show(query: &QueryKind) -> String {
+        let QueryKind::Combined { all, any, none, prefer, .. } = query else {
+            let text = text_of(query).replace(" AND ", " & ");
+            let is_list = matches!(query, QueryKind::Terms { .. });
+            return if is_list { format!("[{text}]") } else { text };
+        };
+        let lists = [("all", all), ("any", any), ("none", none), ("prefer", prefer)];
+        let lists = lists.into_iter().filter(|(_, list)| !list.is_empty()).map(|(name, list)| {
+            format!("{name}: {}", list.iter().map(show).collect::<Vec<_>>().join(", "))
+        });
+        format!("({})", lists.collect::<Vec<_>>().join("; "))
+    }
+
+    /// The tree and the words that are left out of all results.
+    fn shown(text: &str) -> String {
+        let read = read(text, &BuiltIn);
+        let words = read.exclude_terms.iter().flat_map(|w| [" -", w]);
+        words.fold(show(&read.tree), |out, piece| out + piece)
+    }
+
+    fn check(query: &str, mapper: &DocMapper) -> Result<(), String> {
+        let ask = |strict_syntax| {
+            let query = query.to_owned();
+            ParsedSearchRequest { query, strict_syntax, ..ParsedSearchRequest::default() }
+                .into_search_request(mapper)
+        };
+        assert!(ask(false).is_ok(), "{query}: refused without the option");
+        ask(true).map(|_| ())
+    }
+
+    #[test]
+    fn what_the_guide_shows_is_read_as_it_says() {
+        let mapper = DocMapper::new(&IndexSchema::default());
+        for (text, tree) in [
+            ("\"paid leave\" AND california", "(all: \"paid leave\", [california])"),
+            ("\"paid leave\" california", "(all: \"paid leave\"; prefer: [california])"),
+            (
+                "california \"paid leave\" nurse",
+                "(all: \"paid leave\"; prefer: [california nurse])",
+            ),
+            ("\"paid leave\" OR \"sick leave\"", "(any: \"paid leave\", \"sick leave\")"),
+            ("\"paid leave\" \"sick leave\"", "(all: \"paid leave\", \"sick leave\")"),
+            ("(nurse OR doctor) AND california", "(all: [nurse doctor], [california])"),
+            ("nurse OR doctor AND california", "(any: [nurse], [doctor & california])"),
+            (
+                "nurse OR doctor intern AND california",
+                "(any: [nurse], [doctor & intern & california])",
+            ),
+            ("a b OR c AND d", "(any: [a b], [c & d])"),
+            ("\"paid leave\" AND over* AND NOT texas", "(all: \"paid leave\", over*) -texas"),
+            ("handbok~1 AND *ueen*", "(all: handbok~1, *ueen*)"),
+            (
+                "handbook -\"old draft\" -(memo form)",
+                "(any: [handbook]; none: \"old draft\") -memo -form",
+            ),
+            ("handbook -draf* -(memo AND form)", "(any: [handbook]; none: draf*, [memo & form])"),
+            (
+                "@title handbook AND @body california",
+                "(all: [@title handbook], [@body california])",
+            ),
+            ("@title red @body mug", "(any: [@title red], [@body mug])"),
+            ("overtime AND california policy", "[overtime & california & policy]"),
+            ("nurse OR doctor intern", "[nurse doctor intern]"),
+            ("*health* *care*", "*health* & *care*"),
+            ("*health* california", "(all: *health*; prefer: [california])"),
+            ("red mu*", "(any: [red], mu*)"),
+            ("mu* -blue", "mu* -blue"),
+            ("handbok~1 california", "(any: handbok~1, [california])"),
+            (
+                "(\"paid leave\" OR \"sick leave\") california",
+                "(all: (any: \"paid leave\", \"sick leave\"); prefer: [california])",
+            ),
+            ("(red OR blue) mug* tin", "(any: [red blue tin], mug*)"),
+            ("nurse OR (doctor -intern)", "(any: [nurse], (any: [doctor]; none: [intern]))"),
+            (
+                "@title (red OR \"blue mug\") AND @(title,code,body) tin",
+                "(all: (any: [@title red], @title \"blue mug\"), [tin])",
+            ),
+            ("(@title red OR tin*) AND mug", "(all: (any: [@title red], @title tin*), [mug])"),
+            ("mug* AND -(@title draft)", "(all: mug*; none: [@title draft])"),
+            ("@title mug* -draft", "@title mug* -draft"),
+            ("-\"old draft\" -old", "(none: \"old draft\") -old"),
+            ("e-mail AND policy", "[e & mail & policy]"),
+            ("x* AND e-mail", "(all: x*, [e & mail])"),
+            ("x* AND (e-mail)", "(all: x*, [e mail])"),
+            ("(\"a b\"~3), (c* OR d)", "(all: \"a b\"~3; prefer: (any: c*, [d]))"),
+            ("a* OR a* OR b", "(any: a*, [b])"),
+            ("((a* AND ((b))))", "(all: a*, [b])"),
+            ("a* AND (b OR c -(d OR e*))", "(all: a*, (any: [b c]; none: [d], e*))"),
+        ] {
+            assert_eq!(shown(text), tree, "{text}");
+            assert_eq!(check(text, &mapper), Ok(()), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_sign_that_makes_no_sense_is_left_out() {
+        for (text, tree) in [
+            ("\"paid leave\" (nurse", "(all: \"paid leave\"; prefer: [nurse])"),
+            ("a* paid) :)", "(any: a*, [paid])"),
+            ("(paid leave", "[paid leave]"),
+            ("word(s) f(x)", "[word s f x]"),
+            ("5\" pipe 10\" valve", "[5 pipe 10 valve]"),
+            ("AND california", "[california]"),
+            ("paid AND", "[paid]"),
+            ("a AND OR b", "[a b]"),
+            ("a* AND () \"\" b", "(all: a*, [b])"),
+            ("@nosuchfield mug", "[nosuchfield mug]"),
+            ("mug @nosuchfield*", "[mug nosuchfield]"),
+            ("shoes (red blue)", "[shoes red blue]"),
+            ("*a* mug", "[a mug]"),
+            ("mug *", "[mug]"),
+            ("*mug", "[mug]"),
+            ("mug~3", "mug~2"),
+            ("mug~x", "[mug x]"),
+            ("a - b", "[a b]"),
+            ("a -- b* NOT", "(any: [a], b*)"),
+            ("a* --b", "a* -b"),
+            ("\"open quote", "[open quote]"),
+            ("?!", "[]"),
+            ("()", "[]"),
+            ("-", "[]"),
+            ("\"\"", "[]"),
+            ("\"\" -tea", "* -tea"),
+            ("* *", "*"),
+            ("@title", "*"),
+            ("mug* @title", "mug*"),
+            ("a* AND -b OR c", "(any: a*, [c]) -b"),
+            ("“paid leave”", "[paid leave]"),
+        ] {
+            assert_eq!(shown(text), tree, "{text}");
+        }
+    }
+
+    #[test]
+    fn simple_searches_pass() {
+        let mapper = DocMapper::new(&IndexSchema::default());
+        for query in [
+            "",
+            "*",
+            "* -blue",
+            "mug",
+            "enamel mug",
+            "family | leave",
+            "family|leave",
+            "family OR leave",
+            "overtime AND california",
+            "a AND NOT b",
+            "-a AND b",
+            "a OR b -c",
+            "@(title,code,body) mug",
+            "@title body (x)",
+            "family -overtime",
+            "-overtime",
+            "policy NOT draft",
+            "this and that or not",
+            "@title mug",
+            "@Title mug",
+            "@title *",
+            "@title_and_code mug",
+            "@(title,code) mug",
+            "@(title, code) *ueen*",
+            "\"paid family leave\"",
+            "\"family leave\"~3",
+            "\"family leave\"~32 -draft NOT old",
+            "@body \"red mug\" -blue",
+            "pol*",
+            "@title pol*",
+            "*ueen*",
+            "*overtime*|*wage*",
+            "*ab* OR *cd*",
+            "*ab* *cd* -blue",
+            "*ab* AND *cd*",
+            "atendance~1",
+            "atendance~2",
+            "~atendance",
+            "e-mail (draft) 50% me@example.com",
+            "note:mug -e-mail",
+            "(paid leave",
+        ] {
+            assert_eq!(check(query, &mapper), Ok(()), "{query}");
+        }
+    }
+
+    #[test]
+    fn a_sign_without_its_effect_is_refused_with_its_place() {
+        let mapper = DocMapper::new(&IndexSchema::default());
+        for (query, piece, at, why) in [
+            ("@titel backpack", "titel", 2, "did you mean `@title`?"),
+            ("@price mug", "price", 2, "are code, title, body"),
+            ("@(title,cod) mug", "cod", 9, "did you mean `@code`?"),
+            ("mug @(title,cod) red", "cod", 13, "did you mean `@code`?"),
+            ("@(title mug", "@(title mug", 1, "no `)`"),
+            ("@() mug", "@() mug", 1, "needs the name"),
+            ("@title,code mug", "title,code", 2, "in parentheses"),
+            ("@title, mug", "title,", 2, "in parentheses"),
+            ("@(title, body) mug", "title, body", 3, "together, or in all"),
+            ("@(Code,body) mug", "Code,body", 3, "together, or in all"),
+            ("@title", "@title", 1, "nothing to search for"),
+            ("mug @title", "@title", 5, "nothing to search for"),
+            ("(red @title) mug*", "@title", 6, "nothing to search for"),
+            ("red title:mug", "title:mug", 5, "start with `@title`"),
+            ("CODE:123", "CODE:123", 1, "start with `@code`"),
+            ("mug -title:draft", "title:draft", 6, "start with `@title`"),
+            ("(title:draft) mug", "(title:draft)", 1, "start with `@title`"),
+            ("mug -@title red", "@title", 6, "`-(@title draft)`"),
+            ("\"backpack", "\"backpack", 1, "no partner"),
+            ("für 5\" mug", "\"", 6, "no partner"),
+            ("\"red mug\"~40", "~40", 10, "up to 32"),
+            ("\"red mug\" NOT", "NOT", 11, "a word after it"),
+            ("backpack AND", "AND", 10, "a word after it"),
+            ("OR backpack", "OR", 1, "both sides"),
+            ("a AND OR b", "OR", 7, "both sides"),
+            ("a|", "|", 2, "a word after it"),
+            ("a || b", "|", 4, "both sides"),
+            ("a NOT NOT b", "NOT", 7, "two in a row"),
+            ("(a* OR b c", "(", 1, "no partner"),
+            ("a* OR b) c", ")", 8, "no partner"),
+            ("a* AND ()", "(", 8, "nothing in the parentheses"),
+            ("mug - blue", "-", 5, "right before it"),
+            ("\"red mug\" -!", "!", 12, "no word to exclude"),
+            ("backpack~3", "backpack~3", 1, "`word~1` or `word~2`"),
+            ("backpack~", "backpack~", 1, "`word~1` or `word~2`"),
+            ("a|-b", "-", 3, "put it at the end"),
+            ("-a|b", "|", 3, "put it at the end"),
+            ("a OR NOT b", "NOT", 6, "put it at the end"),
+            ("a* OR b AND NOT c", "NOT", 13, "in parentheses"),
+            ("e-mail~1", "e-mail~1", 1, "letters and digits only"),
+            ("*e-ma*", "*e-ma*", 1, "letters and digits only"),
+            ("*a*", "*a*", 1, "two letters or more"),
+            ("*ab* *c*", "*c*", 6, "two letters or more"),
+            ("*mug", "*mug", 1, "`*mug*`"),
+            ("mug *", "*", 5, "before excluded words"),
+            ("\"?\" mug", "\"?\"", 1, "no word to search for"),
+            ("?!", "?!", 1, "no word"),
+        ] {
+            let error = check(query, &mapper).expect_err(query);
+            let start = format!("invalid search: `{piece}` at character {at}: ");
+            assert!(error.starts_with(&start) && error.contains(why), "{query}: {error}");
+        }
+    }
+
+    #[test]
+    fn fields_have_the_names_of_the_caller() {
+        let schema = r#"{"fields":{"title":"name","code":["sku","maker"]}}"#;
+        let mapper = DocMapper::new(&serde_json::from_str(schema).unwrap());
+        for (query, tree) in [
+            ("@name mug", "[@title mug]"),
+            ("@sku mug", "[@code mug]"),
+            ("@(name,maker) mug", "[@(title,code) mug]"),
+            ("@title mug", "[@title mug]"),
+            ("@Body mug", "[@body mug]"),
+            ("mug AND @maker \"red tin\"", "(all: [mug], @code \"red tin\")"),
+        ] {
+            assert_eq!(check(query, &mapper), Ok(()), "{query}");
+            assert_eq!(show(&read(query, &mapper).tree), tree, "{query}");
+        }
+        for (query, near) in [("@nme mug", "@name"), ("mug @(name,makr) red", "@maker")] {
+            let error = check(query, &mapper).expect_err(query);
+            assert!(error.ends_with(&format!("did you mean `{near}`?")), "{error}");
+        }
+        assert!(check("Name:mug", &mapper).unwrap_err().ends_with("start with `@name`"));
+        assert!(check("@(name,body) mug", &mapper).is_err());
+        assert!(check("@(sku,body) mug", &mapper).is_err());
+    }
+
+    /// Searches that need no group are the same requests as before there were groups. The rules here
+    /// are those of that time, written once more.
+    #[test]
+    fn a_search_without_groups_has_a_kind_of_its_own() {
+        const PIECES: [&str; 12] =
+            ["a", "b-c", "-d", "-(e", "-(g)", "NOT", "AND", "OR", "|", "f(x)", "h)", "*hi*"];
+        let mapper = DocMapper::new(&IndexSchema::default());
+        let mut passed = 0;
+        for n in 0..PIECES.len().pow(5) {
+            let mut left = n;
+            let picked = std::iter::repeat_with(|| {
+                let piece = PIECES[left % PIECES.len()];
+                left /= PIECES.len();
+                piece
+            });
+            let text = picked.take(5).collect::<Vec<_>>().join(" ");
+            // Shorter ones too: `a` first is as good as nothing before `AND`, so cut there.
+            let text = text.strip_prefix("a a ").unwrap_or(&text);
+            let signs = |of: &[&str]| text.split(' ').any(|t| of.contains(&t));
+            let (and, or, part) = (signs(&["AND"]), signs(&["OR", "|"]), signs(&["*hi*"]));
+            let words = signs(&["a", "b-c", "f(x)", "h)"]);
+            // These have groups, or two kinds of parts.
+            if (and && or)
+                || (part && (words || text.contains("NOT *")))
+                || ((and || or) && signs(&["h)"]))
+            {
+                continue;
+            }
+            let query = text.to_owned();
+            let asked = ParsedSearchRequest {
+                query,
+                strict_syntax: true,
+                ..ParsedSearchRequest::default()
+            };
+            let Ok(req) = asked.into_search_request(&mapper) else { continue };
+            passed += 1;
+            let (mut found, mut excluded, mut not) = (Vec::new(), Vec::new(), false);
+            for piece in text.split(' ') {
+                match piece {
+                    "NOT" => not = true,
+                    "AND" | "OR" | "|" => assert!(!not, "{text}"),
+                    _ => {
+                        let out = std::mem::take(&mut not) || piece.starts_with('-');
+                        let list = if out { &mut excluded } else { &mut found };
+                        list.extend(crate::analyzer::words(piece).map(str::to_owned));
+                    }
+                }
+            }
+            assert_eq!(req.exclude_terms, excluded, "{text}");
+            match req.query {
+                QueryKind::Terms { terms, require_all, .. } => {
+                    assert_eq!((terms, require_all), (found, and), "{text}");
+                }
+                QueryKind::Infix { needle, .. } => {
+                    assert_eq!((needle.as_str(), part), ("hi", true));
+                }
+                QueryKind::MatchAll => assert_eq!(found, [""; 0], "{text}"),
+                other => panic!("{text}: {other:?}"),
+            }
+        }
+        assert!(passed > 10_000, "{passed}");
+    }
+
+    /// Whatever is typed, reading it ends and gives a search that the engine takes or is too large.
+    #[test]
+    fn any_text_is_a_search() {
+        const PIECES: [&str; 34] = [
+            "a",
+            "é",
+            "日本",
+            "ß",
+            "ﬁ",
+            "\u{301}",
+            "\u{200d}",
+            "👩",
+            "(",
+            ")",
+            "\"",
+            "“",
+            "-",
+            "~",
+            "*",
+            "|",
+            "@",
+            ",",
+            ":",
+            " ",
+            "\t",
+            "\u{a0}",
+            " AND ",
+            " OR ",
+            " NOT ",
+            "@title",
+            "@(",
+            "@(title,",
+            "~1",
+            "~99999999999",
+            "\0",
+            "x*",
+            "*xy*",
+            "\"p q\"",
+        ];
+        let mapper = DocMapper::new(&IndexSchema::default());
+        let mut state = 11u64;
+        let mut next = |n: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 8) as usize % n
+        };
+        for _ in 0..200_000 {
+            let text: String = (0..next(14)).map(|_| PIECES[next(PIECES.len())]).collect();
+            let asked = |strict_syntax| ParsedSearchRequest {
+                query: text.clone(),
+                strict_syntax,
+                ..ParsedSearchRequest::default()
+            };
+            assert!(asked(false).into_search_request(&mapper).is_ok(), "{text:?}");
+            let _ = asked(true).into_search_request(&mapper);
+        }
+    }
 
     /// Signs that open something and never close it must not be looked for again and again.
     #[test]

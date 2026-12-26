@@ -2,7 +2,7 @@
 
 - **Ranked multi-field search:** BM25F scoring with index-time and query-time `field_weights`, `3×` title-weighted proximity, and `2.5×` title-phrase boosts.
 - **Rare words count more:** with a filter on one `tenant_id`, what is rare is counted in that customer's documents alone. A word that every document of one customer has says little there, however rare it is elsewhere. With several customers in `tenant_ids`, or without such a filter, all documents of the index count. Scores of the two kinds of search do not compare.
-- **Query operators:** default OR with proximity, explicit `AND`, exclusion (`-term` / `NOT`), field scopes (`@title`, `@code`, `@body`, `@(title,code)`), and match-all (`""` / `*`).
+- **Query operators:** default OR with proximity, `AND`, `OR`, exclusion (`-term` / `NOT`), parentheses, field scopes (`@title`, `@code`, `@body`, `@(title,code)`), and match-all (an empty text or `*`), also between phrases, prefixes, substrings and typos.
 - **Phrases, prefixes, substrings, and typos:** exact and slop phrases (`"a b"~3`), prefix (`pol*`), single and multi-term infix (`*sub*`, `*ab*|*cd*`, `*ab* *cd*`), edit-distance 1–2 fuzzy (`term~1`), correction of misspelled words (`correct_typos: true`), and "Did you mean" (`suggest_spelling: true`).
 - **18 stemmer languages + synonyms:** Snowball stemmers for European, Arabic, Tamil, and Turkish languages, plus `"none"` for exact SKU/admin matching and query-time synonyms.
 - **Accents make no difference:** `jose` finds `José`, and `josé` finds `Jose`. See [Accents](#accents).
@@ -12,15 +12,47 @@
 
 ## Query syntax
 
-- **Keyword / OR (with title-weighted proximity boost):** `family | leave` or `family OR leave`
-- **Boolean AND & exclusion:** `overtime AND california`, `family -overtime`, `policy NOT draft`
-- **Field scope prefix:** `@title ...`, `@code ...`, `@body ...`, `@(title,code) ...`
-- **Exact & slop phrase:** `"paid family leave"`, `"family leave"~3` (max slop `32`)
-- **Prefix wildcard:** `pol*` or `@title pol*`. It stands for every word that starts with it. One letter can be slow in an index with very many different words, such as codes: about 150 ms for `1*` over 1.1 million codes in 10 million documents
-- **Substring infix (`len >= 2`):** `*ueen*`, `@(title,code) *ueen*`, multi-term infix OR (`*overtime*|*wage*` / `*ab* OR *cd*`), and multi-term infix AND (`*health* *care*` / `*ab* AND *cd*`) with optional `-exclude`
+| Typed                                      | Finds                                                                              |
+| ------------------------------------------ | ---------------------------------------------------------------------------------- |
+| `paid leave`                               | any of the words. Documents with both, close together and in the title, come first |
+| `overtime AND california`                  | both words                                                                         |
+| `overtime OR leave`, `overtime \| leave`   | either word                                                                        |
+| `family -overtime`, `policy NOT draft`     | documents without the word, in any field                                           |
+| `"paid family leave"`                      | the words next to each other, in this order                                        |
+| `"family leave"~3`                         | the same with up to 3 words in between, 32 at most                                 |
+| `pol*`                                     | every word that starts with this                                                   |
+| `*ueen*`                                   | every word with this part, of two letters or more                                  |
+| `atendance~1`, `atendance~2`, `~atendance` | the word with one typo, or with two                                                |
+| `@title mug`, `@(title,code) mug`          | the word in these fields: `title`, `code`, `body`, or your names for them          |
+| `*`, or an empty text                      | everything, to filter, sort or count                                               |
+
+All of these go together:
+
+| Typed                                  | Finds                                                                   |
+| -------------------------------------- | ----------------------------------------------------------------------- |
+| `"paid leave" AND california`          | the phrase, and the word                                                |
+| `"paid leave" california`              | the phrase. Documents with `california` come higher                     |
+| `"paid leave" OR "sick leave"`         | either phrase                                                           |
+| `(nurse OR doctor) AND california`     | `california`, and one of the two                                        |
+| `nurse OR doctor AND california`       | `nurse`, or both `doctor` and `california`                              |
+| `"paid leave" AND over* AND NOT texas` | the phrase and a word that starts with `over`, without `texas`          |
+| `handbook -"old draft" -draf*`         | `handbook`, without the phrase and without words that start with `draf` |
+| `@title handbook AND @body california` | `handbook` in the title, and `california` in the text                   |
+
+- **`NOT` and `-` come first, then `AND`, then `OR`.** Parentheses change that. They open at the start of a word and close at its end, so `f(x)` is two words.
+- **Only `AND`, `OR` and `NOT` in capitals are signs.** `this and that` has three words.
+- **A space means `AND` beside an `AND`, and `OR` beside an `OR`.** `overtime AND california policy` needs all three.
+- **With neither of them,** phrases and parts of words must be there. Words, `start*` and `typo~1` need not be, but they raise a document; without a phrase or a part beside them, one is enough. So `"paid leave" "sick leave"` needs both phrases. A group in parentheses is like a phrase if it has one, and like a word if not.
+- **What is excluded is left out of the whole list it stands in.** For one side of an `OR`, use parentheses: `nurse OR (doctor -intern)`.
+- **`@field` holds until the next `@field` or the closing parenthesis.** `@(title,code,body)` goes back to all fields. Excluded parts are looked for in every field; `-(@title draft)` looks only in the title.
+- **Punctuation inside a word splits it.** `e-mail AND policy` needs `e`, `mail` and `policy`.
+- **In a search of only words,** parentheses are punctuation too: `shoes (red blue)` is three words, and `handbook -(memo form)` leaves out only `memo`. Write `-memo -form`.
+
+More about patterns:
+
 - **Every form of a matching word:** a prefix, substring or typo finds a word with every form of it, as a search without them does: `leavin*`, `*eaving*` and `leavinx~1` match `leaving`, so they also find documents that only have `leave`. One document with `leaving` anywhere in the index is enough for that, also one outside your filter. In a search of `@title` or `@code`, that document must have it in its title or code. `"stemmer": "none"` turns that off. So customers who share an index can sometimes tell that another one uses a certain word, though never see a document outside their filter. Give customers who must not learn even that an index each
-- **Fuzzy edit distance (`1..=2`):** `atendance~1` or `~atendance` (UTF-8 byte distance, max 63 bytes).
-- **Match-all (filter / facet / sort only):** `""` or `*`
+- **One letter can be slow** in an index with very many different words, such as codes: about 150 ms for `1*` over 1.1 million codes in 10 million documents.
+- Typos are counted in UTF-8 bytes, in words of up to 63 bytes.
 
 ## Accents
 
@@ -35,13 +67,14 @@ A word is the same with and without accents, in every language and every kind of
 
 ## Checking the syntax
 
-A search never fails on its text, because people type all kinds of things: a sign that makes no sense is left out, and the words are searched. A program or an agent that writes `@titel mug` or `mug AND` gets results that look right and are not. `strict_syntax: true` refuses such a search and says what is wrong:
+A search never fails on its signs, because people type all kinds of things: a sign that makes no sense is left out, and the words are searched. `(paid leave`, `5" pipe` and `paid AND` search for their words. A program or an agent that writes `@titel mug` or `mug AND` gets results that look right and are not. `strict_syntax: true` refuses such a search and says what is wrong:
 
 ```text
 invalid search: `titel` at character 2: no field to search in has this name; did you mean `@title`?
 ```
 
-- **What it refuses:** fields that do not exist or are not at the start, `title:mug`, quotes without a partner, a phrase next to other words than excluded ones, `AND`, `OR`, `|` or `NOT` without a word, `AND` and `OR` in one search, groups in parentheses, `word~3`, `*a*`, and `*` or `~` where they have no effect.
+- **What it refuses:** fields that do not exist or have nothing after them, `title:mug`, quotes without a partner, `AND`, `OR`, `|` or `NOT` without a word, parentheses without a partner or with nothing in them, `word~3`, `*a*`, `*mug`, and `*` beside words.
+- **What is easy to misread is refused too:** an excluded word right after `OR` or before it, and `a OR b AND NOT c`, which leaves `c` out of all results. Put what belongs together in parentheses.
 - **Where:** in every client and over HTTP, for searches as text. Over HTTP the answer is `400` with the code `invalid_query`. A search route does not take it, as people type there. A structured search has no syntax to check, and is refused with the option.
 
 ## Structured JSON
@@ -87,7 +120,8 @@ The kind `combined` has four lists of queries, of any kind and also of this one:
 - **`prefer`:** raises the documents that match, and changes nothing else.
 - **The score** is the sum of the scores of all parts that match. A prefix, a substring or a typo counts with its best matching word here, because one can stand for thousands of words. On its own it counts with their sum.
 - **`highlight`** goes on the outermost `combined` and marks every part. `explain: true` adds `parts`: each part as text, whether the document has it, and what it added.
-- `correct_typos` corrects the plain words of every list but `none`. `suggest_spelling` suggests nothing for a `combined` query.
+- **Typed text** can say the same: `"paid leave" AND (@title california OR @(title,code,body) calif*) -draft`.
+- `correct_typos` corrects the plain words of every list but `none`. `suggest_spelling` suggests nothing for a `combined` query in JSON.
 
 ## Options
 
@@ -95,7 +129,6 @@ The kind `combined` has four lists of queries, of any kind and also of this one:
 - `sort_by`: `"relevance" | "year_desc" | "year_asc" | "id_asc" | "id_desc"`.
 - `total_hits` defaults to early-terminated counts unless `need_exact_total: true`.
 - Empty inclusion filter arrays (`tenant_ids: []`, `statuses: []`, `categories: []`) fail closed with `0` hits. `tenant_id: 0`, `year: 0`, and empty `status`/`category` match literally in filters and sorts while being omitted from facet buckets.
-- Nested parentheses and mixed compound clauses (e.g. `"phrase" AND term`) are not supported; non-alphanumeric punctuation splits tokens.
 
 ## Snippets and highlighted titles
 
@@ -113,7 +146,7 @@ The kind `combined` has four lists of queries, of any kind and also of this one:
 - **`highlighted_title`** is always the whole title, so a page can show it as it is. Without a match it has no marks. It has this name also when your field is called `name`. A document without a title has none.
 - **`snippet`** is the part of the body with the most different words of the search, and among those with the most matches. It starts and ends with whole words, and with the start of a sentence where one is near. `...` stands where text is left out. In Chinese, Japanese, Thai and other scripts without spaces, it can start and end at any character.
 - **Without a match in the body,** the snippet is how the body begins. When only the `code` matches, such as a product number, the snippet is the code with its marks. A document without a body has no snippet otherwise.
-- **What is marked:** every form of a word that the search finds, words with a synonym or a corrected typo, and a phrase as one piece. A prefix, a part of a word or a typo marks every form of the words it stands for, so `leavin*` can mark `leave`. Marks stand only in fields that were searched: `@title leave` marks nothing in the body, and neither does a search that gives the body a weight of 0. A part of a word (`*ueen*`) marks the whole word, or only its letters in a script without spaces and in a word that is longer than the snippet.
+- **What is marked:** every form of a word that the search finds, words with a synonym or a corrected typo, and a phrase as one piece. A prefix, a part of a word or a typo marks every form of the words it stands for, so `leavin*` can mark `leave`. Marks stand only in fields that were searched: `@title leave` marks nothing in the body, and neither does a search that gives the body a weight of 0. Of `@title handbook AND @body california` each word is marked in its own field. A part of a word (`*ueen*`) marks the whole word, or only its letters in a script without spaces and in a word that is longer than the snippet.
 - **`snippet_chars`** is the most characters of text in a snippet, from 24 to 4,096: 180 when left out. The marks and the dots come on top. The title is never cut.
 - **`highlight_pre` and `highlight_post`** replace `<mark>` and `</mark>`. A title or snippet has at most 32 KiB of them, which ordinary marks never reach. What is found after that has no mark.
 - **Escape both before you put them into a page.** They hold the text as it was stored, which can have HTML of its own. Choose marks that no text has, escape, and then replace them with tags.
@@ -144,11 +177,11 @@ Add `explain: true`. When nothing is found, the response has `no_hits`:
 
 ## Limits
 
-One search can have up to `1,024` words or substrings, excluded words included. A phrase can have up to `256` words, and up to `64` substrings can be required together. A `combined` query can have up to `32` parts, `256` words in all its phrases together, and groups `8` deep. A phrase, a pattern, a substring or a list of words is one part. A larger search is refused with an error that names the limit: HTTP answers `400` with the code `invalid_query`. A highlight tag can have up to `1,024` bytes.
+One search can have up to `1,024` words or substrings, excluded words included. These limits also hold without `strict_syntax`. A phrase can have up to `256` words, and up to `64` substrings can be required together. A search of several parts, typed or as a `combined` query, can have up to `32` of them, `256` words in all its phrases together, and groups `8` deep. A phrase, a pattern, a substring or a list of words is one part. A larger search is refused with an error that names the limit: HTTP answers `400` with the code `invalid_query`. A highlight tag can have up to `1,024` bytes.
 
 ## Correcting misspelled words
 
-`correct_typos: true` corrects misspelled words in a plain search, such as `atendance policy`. It is off unless a search asks for it.
+`correct_typos: true` corrects misspelled words, such as `atendance` in `atendance policy` or `"paid leave" atendance`. It is off unless a search asks for it.
 
 - **Which words:** those that no document in the index has, with at least six letters, all of them from a to z once their accents are gone. Words of more than 256 bytes, words with digits, quoted phrases, excluded words, prefixes, substrings, `word~1` and words with synonyms stay as typed.
 - **What a word is taken for:** a word one edit away, or two for words of eight letters or more, that starts with the same letter. Of several, the other words of the search choose: the one that shares more documents with them than chance would give. If none shares a document with them, the word stays as typed. A word on its own is taken for the most common one. Documents with an excluded word do not count.
@@ -184,7 +217,7 @@ await products.complete("enamel mu", { limit: 5, filter: { account_id: 7 } }); /
 - **Accents:** `cre` and `crè` are both completed to `crème`. When documents have both `creme` and `crème`, `cre` gives the more common one, and `crè` the one with the accent.
 - **Order:** first the words that most documents have, of those that the filter allows. The words before stay as typed and decide nothing, so a completion can find no document that has all of its words.
 - **Filters:** a completion is always a word that stands, in that form, in a document that the filter allows. So nobody is shown a word that only another customer has.
-- **Not completed:** a search that starts with `@field`, and a word with `*` or `~` after it.
+- **Not completed:** a word that is looked for in one field only, after `@field`, and a word with `*` or `~` after it.
 - **Cost:** in our speed test, 99 of 100 calls in process took less than 0.1 ms on 200,000 documents and less than 2 ms on 10,000,000, also those for the first two letters and those for one customer of many. The first call after opening an index took up to 5 ms on 10,000,000 documents. It takes longer when the files of the index have to come from the disk. Very long documents cost more, because the words are read from their texts: with reports of 70 KB each, 4 ms is usual and 9 ms possible.
 - **What it leaves out:** a common word is counted in its first 256 documents, and the rest is estimated from those. In each segment it looks at 65,536 words that start with what was typed, in alphabetical order. Only codes and numbers have more, and one letter more is enough for them. The most common words of all segments together are found, also when a word is not among the first in any of them. The search for these ends after 512 words of each segment, or after segments have counted words of others 4,096 times, those first that can be in the most documents. So among very many words in few documents each, one that is a little more common can be missing.
 
