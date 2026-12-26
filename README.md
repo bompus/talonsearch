@@ -58,7 +58,7 @@ console.log(found.hits[0]?.doc?.name); // Enamel mug
 
 **Not a fit**
 
-- One index split across several machines, or automatic failover for data your app writes straight to TalonSearch. Elasticsearch and Typesense do that. (Fed from a database, [each server keeps its own copy](docs/several-servers.md).)
+- One index split across several machines, or automatic failover for data your app writes straight to TalonSearch. Elasticsearch and Typesense do that. ([Copies on other servers](docs/several-servers.md) go on answering searches, but writes wait for the leader. Fed from a database, each server follows it by itself.)
 - Vector or semantic search.
 - Chinese, Japanese or Korean text, which it does not split into words.
 

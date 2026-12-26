@@ -1,11 +1,11 @@
 // Copies of an index on another server, with real processes and a network that fails.
 import { afterAll, beforeAll, expect, test } from "bun:test";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { TalonNativeIndex } from "../src/native-bun.ts";
-import { BIN, docs, endPair, pair, same, SECRET, until, type Pair } from "./copies.ts";
+import { BIN, docs, endPair, pair, same, SECRET, until, type Pair, type Server } from "./copies.ts";
 
 let tmp = "";
 beforeAll(() => {
@@ -291,6 +291,54 @@ test("a copy started as the leader takes writes, and the old leader becomes its 
     await same(swapped);
     expect((await copy.call("GET", "/health")).role).toBe("leader");
   });
+}, 30_000);
+
+test("the command serves a leader and a copy from their files", async () => {
+  const p = await pair(path.join(tmp, "command"));
+  const bin = process.env["TALONSEARCH"] ?? path.resolve(BIN, "../talonsearch");
+  const config = (dir: string, cluster: unknown, more: object) => {
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, "talonsearch.json"), JSON.stringify({ cluster, ...more }));
+  };
+  const secret = "$THE_SECRET";
+  const env = { ...process.env, THE_SECRET: SECRET };
+  const run = (cwd: string, ...args: string[]) =>
+    spawnSync(bin, args, { cwd, env, encoding: "utf8" });
+  const { leader, copy, network } = p;
+  const at = (s: Server) => ({ http: `127.0.0.1:${s.port}`, data_dir: "data" });
+  const notes = { fields: { title: "name" }, stemmer: "none" };
+  config(leader.dir, { secret }, { ...at(leader), indexes: { notes } });
+  // One that needs no `indexes`, then one whose settings are not the leader's.
+  config(copy.dir, { secret, leader: network.url }, at(copy));
+  for (const s of [leader, copy]) {
+    s.proc = spawn(bin, ["serve"], { cwd: s.dir, env, stdio: "ignore" });
+  }
+  try {
+    const write = () =>
+      leader.call("POST", "/indexes/notes/documents", [{ id: 1, name: "mug round1" }]);
+    await until("the leader answers", async () => (await write()).ok);
+    await same(p, "notes", 3);
+    expect(run(copy.dir, "search", "notes", "mug").stderr).toContain("no index");
+    await copy.stop();
+    config(
+      copy.dir,
+      { secret, leader: network.url },
+      {
+        ...at(copy),
+        indexes: { notes: { ...notes, stemmer: "german" } },
+      },
+    );
+    const refused = run(copy.dir, "import", "notes", "-");
+    expect(refused.stderr).toContain(`run this on the leader, ${network.url}`);
+    expect(refused.status).toBe(1);
+    expect(run(copy.dir, "search", "notes", "mug").stdout).toContain('"total_hits": 1');
+    copy.proc = spawn(bin, ["serve"], { cwd: copy.dir, env, stdio: "ignore" });
+    await until("the copy says so", async () =>
+      (await health(p)).problem?.includes("a different stemmer than the leader"),
+    );
+  } finally {
+    await endPair(p);
+  }
 }, 30_000);
 
 test("settings that cannot work are refused at the start, without the secret", () => {

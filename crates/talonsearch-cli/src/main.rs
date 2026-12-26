@@ -1064,7 +1064,9 @@ fn cmd_serve(cfg: &Config) -> io::Result<()> {
     let mut to_upgrade: BTreeMap<String, Vec<ToUpgrade>> = BTreeMap::new();
     let mut polled = Vec::new();
     let mut locks = Vec::with_capacity(cfg.indexes.len());
-    for idx in &cfg.indexes {
+    // The leader reads the databases, and a copy gets everything from it.
+    let written = if cfg.leader().is_some() { &[][..] } else { &cfg.indexes[..] };
+    for idx in written {
         if only_follows && idx.source.is_none() {
             continue; // Another process may write to it, or make it.
         }
@@ -1128,7 +1130,9 @@ fn cmd_serve(cfg: &Config) -> io::Result<()> {
         }
     }
 
-    db::forget_old_positions(&cfg.data_dir, &live)?;
+    if cfg.leader().is_none() {
+        db::forget_old_positions(&cfg.data_dir, &live)?;
+    }
 
     // Each index with a source says once that it is filled.
     let sources = live.values().map(Vec::len).sum::<usize>() + polled.len();
@@ -1197,6 +1201,7 @@ fn cmd_serve(cfg: &Config) -> io::Result<()> {
         until_open: locks,
         slow_over: cfg.slow_over,
         slow_words: cfg.slow_words,
+        cluster: cfg.cluster.clone(),
         ..ServerOptions::default()
     };
     thread::spawn(move || {

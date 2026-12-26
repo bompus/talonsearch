@@ -10,6 +10,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use talonsearch_core::{delete_index, read_json_object, sync_dir, IndexSchema, TalonEngine};
+use talonsearchd::ClusterOptions;
 
 /// How often a query is read, or compared with what was followed.
 const DEFAULT_EVERY: Duration = Duration::from_mins(15);
@@ -39,6 +40,7 @@ pub(crate) struct Config {
     pub cors_origin: Option<String>,
     pub slow_over: Option<Duration>,
     pub slow_words: bool,
+    pub cluster: Option<ClusterOptions>,
     pub indexes: Vec<IndexConfig>,
 }
 
@@ -156,6 +158,23 @@ impl Source {
     }
 }
 
+fn read_cluster(v: Value) -> io::Result<ClusterOptions> {
+    let bad = || {
+        fail("`cluster` needs a `secret`, and on a server with copies the address of its `leader`, both as text")
+    };
+    let Value::Object(mut o) = v else { return Err(bad()) };
+    let mut text = |k: &str| match o.remove(k) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => expand_env(&s).map(Some),
+        Some(_) => Err(bad()),
+    };
+    let (secret, leader) = (text("secret")?.ok_or_else(bad)?, text("leader")?);
+    if let Some(k) = o.keys().next() {
+        return Err(fail(format!("`cluster` has no setting `{k}`; it has secret and leader")));
+    }
+    ClusterOptions::new(&secret, leader.as_deref()).map_err(|e| fail(format!("`cluster`: {e}")))
+}
+
 pub(crate) fn expand_env(raw: &str) -> io::Result<String> {
     let Some(name) = raw.strip_prefix('$') else {
         return Ok(raw.to_owned());
@@ -224,12 +243,17 @@ impl Config {
             Some(Value::Bool(b)) => b,
             Some(_) => return Err(fail("`slow_words` must be true or false")),
         };
-        let Some(Value::Object(raw_indexes)) = top.remove("indexes") else {
-            return Err(fail("needs an `indexes` object"));
+        let cluster = top.remove("cluster").filter(|v| !v.is_null());
+        let mut cluster = cluster.map(read_cluster).transpose()?;
+        let raw_indexes = match top.remove("indexes") {
+            Some(Value::Object(o)) => o,
+            // A copy gets them all from its leader.
+            None if cluster.as_ref().is_some_and(|c| c.leader().is_some()) => Map::new(),
+            _ => return Err(fail("needs an `indexes` object")),
         };
         if let Some(k) = top.keys().next() {
             return Err(fail(format!(
-                "unknown setting `{k}`; settings are data_dir, http, http_unix, cors_origin, slow_ms, slow_words, indexes"
+                "unknown setting `{k}`; settings are data_dir, http, http_unix, cors_origin, slow_ms, slow_words, cluster, indexes"
             )));
         }
         let mut indexes = Vec::with_capacity(raw_indexes.len());
@@ -256,6 +280,14 @@ impl Config {
             schema.validate().map_err(at)?;
             indexes.push(IndexConfig { name, schema, source });
         }
+        if let Some(c) = &mut cluster {
+            if http == "none" && http_unix.is_none() {
+                return Err(fail(
+                    "`cluster` needs an address to listen on: set `http`, or `http_unix` beside `\"http\": \"none\"`",
+                ));
+            }
+            c.expected = indexes.iter().map(|i| (i.name.clone(), i.schema.clone())).collect();
+        }
         Ok(Self {
             data_dir,
             http: (http != "none").then_some(http),
@@ -263,6 +295,7 @@ impl Config {
             cors_origin,
             slow_over,
             slow_words,
+            cluster,
             indexes,
         })
     }
@@ -272,6 +305,11 @@ impl Config {
             let names: Vec<&str> = self.indexes.iter().map(|i| i.name.as_str()).collect();
             fail(format!("no index `{name}` in the config; it has {}", names.join(", ")))
         })
+    }
+
+    /// The server that takes the writes, when this one has only copies.
+    pub(crate) fn leader(&self) -> Option<&str> {
+        self.cluster.as_ref()?.leader()
     }
 
     pub(crate) fn dir_of(&self, idx: &IndexConfig) -> PathBuf {
@@ -323,6 +361,11 @@ impl Config {
     /// Held while an index is opened for writing, rebuilt or restored, since the last two replace
     /// its directory and with it the lock of its writer.
     pub(crate) fn lock(&self, idx: &IndexConfig) -> io::Result<File> {
+        if let Some(leader) = self.leader() {
+            return Err(fail(format!(
+                "this server has a copy of the index; run this on the leader, {leader}"
+            )));
+        }
         fs::create_dir_all(&self.data_dir)?;
         let path = self.data_dir.join(format!(".{}.lock", idx.name));
         let file = File::options().write(true).create(true).truncate(false).open(&path);
@@ -753,9 +796,31 @@ mod tests {
     }
 
     #[test]
+    fn a_copy_needs_no_indexes_and_changes_none() {
+        let c = parse(r#"{"cluster": {"secret": "0123456789abcdef", "leader": "http://a:7700"}}"#);
+        assert_eq!(c.unwrap().leader(), Some("http://a:7700"));
+        let c = parse(
+            r#"{"cluster": {"secret": "0123456789abcdef", "leader": "http://a:7700"},
+                "indexes": {"notes": {"stemmer": "none"}}}"#,
+        )
+        .unwrap();
+        assert_eq!(c.cluster.as_ref().unwrap().expected[0].0, "notes");
+        let e = c.lock(c.index("notes").unwrap()).unwrap_err().to_string();
+        assert!(e.contains("run this on the leader, http://a:7700"), "{e}");
+    }
+
+    #[test]
     fn errors_name_the_index_and_the_problem() {
         for (json, want) in [
             (r#"{"indexs": {}}"#, "needs an `indexes` object"),
+            (r#"{"cluster": {"secret": "tooshort"}, "indexes": {}}"#, "at least 16"),
+            (r#"{"cluster": {"secret": "0123456789abcdef", "self": "x"}}"#, "no setting `self`"),
+            (r#"{"cluster": {"secret": "0123456789abcdef"}}"#, "needs an `indexes` object"),
+            (r#"{"cluster": {"leader": "http://a:1"}}"#, "needs a `secret`"),
+            (
+                r#"{"cluster": {"secret": "0123456789abcdef"}, "http": "none", "indexes": {}}"#,
+                "needs an address",
+            ),
             (r#"{"port": 1, "indexes": {}}"#, "unknown setting `port`"),
             (r#"{"indexes": {}, "indexes": {}}"#, "duplicate field `indexes` at line 1"),
             (r#"{"indexes": {"a": {"fields": {"id": "x", "id": "y"}}}}"#, "duplicate field `id`"),

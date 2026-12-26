@@ -6,15 +6,17 @@
 
 What people searched for is left out of `GET /slow`, because it can be personal data. `--slow-words` (`TALONSEARCH_SLOW_WORDS=1`) keeps the first 2,048 bytes of each query. Neither route needs a login, like the rest of the server, so do not expose them. Both start empty when the server starts.
 
-| Metric                                                                   | Meaning                                                                                                                   |
-| ------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------- |
-| `talonsearch_search_seconds`                                             | Time per search, as a histogram by `index` and `kind`                                                                     |
-| `talonsearch_refused_searches_total`                                     | Searches answered with `400`: malformed, or over a limit                                                                  |
-| `talonsearch_documents`, `talonsearch_segments`                          | Documents that can be found, and segments on disk                                                                         |
-| `talonsearch_memory_documents`                                           | Documents in memory, not yet in a segment                                                                                 |
-| `talonsearch_background_runs_total`, `_seconds_total`, `_failures_total` | Background flushes and merges, by `index` and `job`. Failures that keep rising mean the disk is full or cannot be written |
-| `talonsearch_index_stale`                                                | `1` while an index filled from a database may be behind it                                                                |
-| `talonsearch_connections`, `talonsearch_build_info`                      | Open connections, and the running version and its `zstd` (`bun` or `c`)                                                   |
+| Metric                                                                   | Meaning                                                                                                                        |
+| ------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------ |
+| `talonsearch_search_seconds`                                             | Time per search, as a histogram by `index` and `kind`                                                                          |
+| `talonsearch_refused_searches_total`                                     | Searches answered with `400`: malformed, or over a limit                                                                       |
+| `talonsearch_documents`, `talonsearch_segments`                          | Documents that can be found, and segments on disk                                                                              |
+| `talonsearch_memory_documents`                                           | Documents in memory, not yet in a segment                                                                                      |
+| `talonsearch_background_runs_total`, `_seconds_total`, `_failures_total` | Background flushes and merges, by `index` and `job`. Failures that keep rising mean the disk is full or cannot be written      |
+| `talonsearch_index_stale`                                                | `1` while an index filled from a database may be behind it                                                                     |
+| `talonsearch_copy_behind_seconds`, `talonsearch_copy_failures_total`     | On a [copy](several-servers.md): it has every write that the leader had taken this long ago, and how often following it failed |
+| `talonsearch_copies`, `talonsearch_kept_for_copies_bytes`                | On a leader: servers that copy an index, and bytes of replaced files that they still need                                      |
+| `talonsearch_connections`, `talonsearch_build_info`                      | Open connections, and the running version and its `zstd` (`bun` or `c`)                                                        |
 
 ## What `profile` shows
 
