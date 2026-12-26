@@ -308,6 +308,7 @@ pub(super) fn search(
     keys: bool,
     unclamped: bool,
 ) -> io::Result<SearchResponse> {
+    parts.iter().try_for_each(|p| p.check_filter(req))?;
     let started = Instant::now();
     let ms = || started.elapsed().as_secs_f64() * 1e3;
     let limit = if unclamped { req.limit.max(1) } else { req.effective_limit() };

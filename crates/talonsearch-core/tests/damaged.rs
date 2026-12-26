@@ -126,6 +126,53 @@ fn everything_that_needs_a_damaged_document_fails() {
     }
 }
 
+/// Without the bitmaps, a filter on a customer would find nothing, and one that leaves out drafts would
+/// show them.
+#[test]
+fn no_filter_is_applied_with_damaged_bitmaps() {
+    let root = std::env::temp_dir().join(format!("talon_bitmaps_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let engine = TalonEngine::create_empty(&root, IndexSchema::default()).unwrap();
+    engine.upsert(docs(&engine, false)).unwrap();
+    engine.flush_l0(1).unwrap();
+    drop(engine);
+    let segments = std::fs::read_dir(&root).unwrap().map(|e| e.unwrap().path().join("roaring.bin"));
+    let file = segments.into_iter().find(|p| p.exists()).unwrap();
+    let mut bytes = std::fs::read(&file).unwrap();
+    bytes[12..].fill(0xff);
+    std::fs::write(&file, bytes).unwrap();
+    let engine = TalonEngine::open(&root).unwrap();
+    let filter = json!({ "tenant_id": 3 });
+    let refused = |got: Option<std::io::Error>, what: &str| {
+        let e = got.unwrap_or_else(|| panic!("{what} has an answer"));
+        assert!(e.to_string().contains("roaring.bin is damaged"), "{what}: {e}");
+    };
+    for more in [
+        json!({ "filter": filter }),
+        json!({ "filter": { "exclude_statuses": ["draft"] } }),
+        json!({ "need_facets": true }),
+        json!({ "sort_by": "year_desc" }),
+    ] {
+        let mut req = more.clone();
+        req["q"] = json!("all");
+        let req = ask(&engine, req);
+        refused(engine.search(&req).err(), &more.to_string());
+        refused(engine.first_hits(req, None).err(), &more.to_string());
+    }
+    let filter: FilterSpec = serde_json::from_value(filter).unwrap();
+    let asked = IdsRequest { q: Some("all".into()), filter: filter.clone(), ..Default::default() };
+    let (req, limit) = asked.into_search(engine.mapper()).unwrap();
+    refused(engine.search_ids(&req, limit).err(), "ids");
+    let typed = CompleteRequest { filter: filter.clone(), ..CompleteRequest::new("sauc") };
+    refused(engine.complete(&typed).err(), "complete");
+    // It would delete nothing of what the source no longer has.
+    let sync = engine.sync_begin(filter).unwrap();
+    refused(engine.sync_commit(&sync, true).err(), "sync");
+    assert_eq!(engine.search(&ask(&engine, json!({ "q": "all" }))).unwrap().hits.len(), 16);
+    drop(engine);
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
 #[test]
 fn writing_the_documents_again_makes_the_index_whole() {
     for texts in [false, true] {

@@ -124,6 +124,10 @@ A file of the index is damaged, for example by a failing disk. A search, a compl
 
 Write the document again, or run the sync again if the index is filled by one without a filter. The message names one document, and up to seven others next to it can be damaged too. If you cannot write them again, [restore a backup](backups.md). With text IDs, the number in the message is not the ID, so sync or restore the whole index.
 
+### `roaring.bin is damaged`
+
+The file that filters, counts of values and the order by year read is damaged, so whatever uses one of them gets this error, with the code `index_damaged`. [Restore a backup](backups.md), or build the index again.
+
 ### A search is slow
 
 See [Finding slow searches](slow-searches.md).

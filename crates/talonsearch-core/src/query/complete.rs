@@ -326,6 +326,9 @@ pub(crate) fn complete<'a>(
     filter: &FilterSpec,
     limit: usize,
 ) -> io::Result<Vec<String>> {
+    if !filter.is_empty() {
+        parts.iter().flat_map(|p| p.segments).try_for_each(|s| s.check_roaring())?;
+    }
     let before = q.trim_end_matches(in_word);
     let typed = lowercase(&q[before.len()..]);
     let accents = Accents { plain: &typed, typed: shown(&q[before.len()..]) };

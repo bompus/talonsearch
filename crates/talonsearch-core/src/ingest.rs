@@ -457,7 +457,7 @@ impl EngineCore {
         self.make_room()?;
         let _w = self.write_lock.lock();
         let scope = self.with_sync(token, |s| s.scope.clone())?;
-        let live = self.live_ids(&scope);
+        let live = self.live_ids(&scope)?;
         let (stale, mut report) = self.with_sync(token, |s| {
             if s.received == 0 && !live.is_empty() && !allow_empty {
                 return Err(invalid_input(format!(
@@ -561,7 +561,7 @@ impl EngineCore {
         self.ensure_writable()?;
         self.make_room()?;
         let _w = self.write_lock.lock();
-        let live = self.live_ids(&FilterSpec::default());
+        let live = self.live_ids(&FilterSpec::default())?;
         for chunk in live.chunks(DELETE_CHUNK) {
             self.delete_batch_locked(chunk)?;
         }
@@ -599,14 +599,17 @@ impl EngineCore {
     }
 
     /// The IDs of the documents that `scope` allows.
-    fn live_ids(&self, scope: &FilterSpec) -> Vec<u64> {
+    fn live_ids(&self, scope: &FilterSpec) -> io::Result<Vec<u64>> {
         let snap = self.snap.load();
         let s: &EngineSnapshot = &snap;
         let mut out: Vec<u64> = s.l0.live_ids(scope);
         for (seg, dead) in s.segments.iter().zip(&s.tombstones) {
+            if !scope.is_empty() {
+                seg.check_roaring()?;
+            }
             add_live_ids(seg, dead, scope, &mut out);
         }
-        out
+        Ok(out)
     }
 
     /// Parses lines of `text` in parallel and appends their documents to `docs` in order.

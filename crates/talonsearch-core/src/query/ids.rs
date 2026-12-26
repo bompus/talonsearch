@@ -83,6 +83,7 @@ impl MatchingIds {
         let texts = engine.mapper().has_string_ids();
         let snap = engine.snap.load_full();
         let (segments, dead, l0) = (&snap.segments, &snap.tombstones, &snap.l0);
+        all_of(&snap).check_filter(req)?;
         let mut req = std::borrow::Cow::Borrowed(req);
         let mut corrected = Vec::new();
         if req.correct_typos {

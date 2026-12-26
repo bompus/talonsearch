@@ -2952,6 +2952,8 @@ pub struct MmapSegment {
     infix: InfixDict,
     roaring_mmap: Mmap,
     roaring_lazy: OnceLock<RoaringMaps>,
+    /// Why `roaring_lazy` is empty, if the file cannot be read.
+    roaring_damage: OnceLock<String>,
     sort_runs: OnceLock<Option<SortRuns>>,
     /// How many sort keys came from stored documents while `sort_runs` was not made.
     keys_unpacked: AtomicU32,
@@ -3071,6 +3073,7 @@ impl MmapSegment {
             infix,
             roaring_mmap,
             roaring_lazy: OnceLock::new(),
+            roaring_damage: OnceLock::new(),
             sort_runs: OnceLock::new(),
             keys_unpacked: AtomicU32::new(0),
             docstore_idx,
@@ -3090,10 +3093,24 @@ impl MmapSegment {
     pub fn roaring(&self) -> &RoaringMaps {
         self.roaring_lazy.get_or_init(|| {
             decode_roaring_slice(&self.roaring_mmap).unwrap_or_else(|err| {
-                eprintln!("talonsearch: failed to decode roaring.bin: {err}");
+                let why = format!(
+                    "{}/roaring.bin is damaged ({err}), so no filter, count of values or order by year can be right; restore the index from a backup, or build it again",
+                    self.name
+                );
+                eprintln!("talonsearch: {why}");
+                let _ = self.roaring_damage.set(why);
                 RoaringMaps::default()
             })
         })
+    }
+
+    /// For whatever needs `roaring`. Without the bitmaps, a filter would find nothing, or leave out nothing.
+    pub(crate) fn check_roaring(&self) -> io::Result<()> {
+        self.roaring();
+        match self.roaring_damage.get() {
+            Some(why) => Err(io::Error::new(io::ErrorKind::InvalidData, why.clone())),
+            None => Ok(()),
+        }
     }
 
     /// The year of a document, for a search that sorts by it and so needs the bitmaps anyway.

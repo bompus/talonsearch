@@ -383,6 +383,15 @@ impl<'a> Part<'a> {
         saved.saturating_add(self.l0.len() as u32)
     }
 
+    /// An error when the search needs the bitmaps of a segment and they cannot be read.
+    fn check_filter(&self, req: &SearchRequest) -> io::Result<()> {
+        let by_year = matches!(req.sort_by, SortBy::YearDesc | SortBy::YearAsc);
+        if req.filter.is_empty() && !req.need_facets && !by_year {
+            return Ok(());
+        }
+        self.segments.iter().try_for_each(|s| s.check_roaring())
+    }
+
     /// Where a hit goes among those with equal scores.
     fn canonical_key(&self, h: &InternalHit) -> CanonicalKey {
         if h.seg_idx == usize::MAX {
@@ -493,6 +502,7 @@ fn execute_search_multi_inner(
     keys: bool,
     unclamped: bool,
 ) -> io::Result<SearchResponse> {
+    part.check_filter(req)?;
     let Part { segments, tombstones, l0, .. } = part;
     let recorder = req.profile.then(Recorder::new);
     if segments.is_empty() {
