@@ -1231,17 +1231,29 @@ pub fn build_segment_from_docs(
     schema: &IndexSchema,
     num_threads: usize,
 ) -> io::Result<SegmentMeta> {
-    build_segment_from_docs_with_fallback_dict(docs, index_dir, schema, num_threads, None)
+    build_segment_from_docs_with_older_dict(docs, index_dir, schema, num_threads, None)
 }
 
-/// Parallel segment builder that optionally inherits an existing segment's `docstore.dict` via
-/// zero-copy hard link when `docs` has fewer than 8 blocks (`< 128` docs) to train its own dict.
-pub fn build_segment_from_docs_with_fallback_dict<D: Borrow<DocInput> + Sync>(
+/// Blocks of documents that a dictionary is learned from.
+pub(crate) const DICT_SAMPLE_BLOCKS: usize = 96;
+
+/// The dictionary of an existing segment.
+#[derive(Debug, Clone, Copy)]
+pub struct OlderDict<'a> {
+    pub path: &'a Path,
+    /// Whether to use it even when there are enough documents to learn a new one from. Learning takes
+    /// as long as packing tens of thousands of documents, and saves little space.
+    pub is_enough: bool,
+}
+
+/// Parallel segment builder that can take over an existing segment's `docstore.dict` by a hard link.
+/// It does so also when `docs` has fewer than the 8 blocks that a new one is learned from.
+pub fn build_segment_from_docs_with_older_dict<D: Borrow<DocInput> + Sync>(
     docs: &[D],
     index_dir: &Path,
     schema: &IndexSchema,
     num_threads: usize,
-    fallback_dict_path: Option<&Path>,
+    older_dict: Option<OlderDict<'_>>,
 ) -> io::Result<SegmentMeta> {
     fs::create_dir_all(index_dir)?;
     if docs.is_empty() {
@@ -1271,7 +1283,7 @@ pub fn build_segment_from_docs_with_fallback_dict<D: Borrow<DocInput> + Sync>(
         schema,
         &pool,
         threads,
-        fallback_dict_path,
+        older_dict,
     )?;
     drop(pool);
     if docs.len() >= 10_000 {
@@ -1291,7 +1303,7 @@ fn build_ordered<'a, I>(
     schema: &IndexSchema,
     pool: &rayon::ThreadPool,
     threads: usize,
-    fallback_dict_path: Option<&Path>,
+    older_dict: Option<OlderDict<'_>>,
 ) -> io::Result<SegmentMeta>
 where
     I: Iterator<Item = io::Result<DocInputBorrowed<'a>>>,
@@ -1301,24 +1313,20 @@ where
     // Unlink any crash-leftover hard-linked dictionary before writing so an older segment's inode
     // can never be overwritten in place.
     let _ = fs::remove_file(&dict_dst);
-    let mut zstd_dict = train_docstore_dict_from_docs(total, &read, block_size)?;
-    if !zstd_dict.is_empty() {
-        fs::write(&dict_dst, &zstd_dict)?;
-    } else if let Some(src_path) = fallback_dict_path {
-        if let Ok(inherited) = fs::read(src_path) {
-            if inherited.is_empty() {
-                fs::write(&dict_dst, [])?;
-            } else {
-                if fs::hard_link(src_path, &dict_dst).is_err() {
-                    fs::write(&dict_dst, &inherited)?;
-                }
-                zstd_dict = inherited;
+    let older = older_dict.and_then(|d| Some((d, fs::read(d.path).ok()?)));
+    let is_enough = older.as_ref().is_some_and(|(d, bytes)| d.is_enough && !bytes.is_empty());
+    let mut zstd_dict = Vec::new();
+    if !is_enough {
+        zstd_dict = train_docstore_dict_from_docs(total, &read, block_size)?;
+    }
+    match older {
+        Some((older, bytes)) if zstd_dict.is_empty() && !bytes.is_empty() => {
+            if fs::hard_link(older.path, &dict_dst).is_err() {
+                fs::write(&dict_dst, &bytes)?;
             }
-        } else {
-            fs::write(&dict_dst, [])?;
+            zstd_dict = bytes;
         }
-    } else {
-        fs::write(&dict_dst, [])?;
+        _ => fs::write(&dict_dst, &zstd_dict)?,
     }
     let docstore_cdict = (!zstd_dict.is_empty()).then(|| PackDict::new(&zstd_dict));
 
@@ -1465,7 +1473,7 @@ pub fn compact_segments_into_waves(
     next_seg_id: &AtomicU64,
     schema: &IndexSchema,
     num_threads: usize,
-    fallback_dict_path: Option<&Path>,
+    older_dict: Option<OlderDict<'_>>,
     stop: &AtomicBool,
 ) -> io::Result<Vec<String>> {
     const DECODE_BATCH_BLOCKS: usize = 256;
@@ -1535,7 +1543,7 @@ pub fn compact_segments_into_waves(
             schema,
             &pool,
             threads,
-            fallback_dict_path,
+            older_dict,
         )?;
         drop(pool);
         if is_large {
@@ -2470,12 +2478,11 @@ fn train_docstore_dict_from_docs<'a, I>(
 where
     I: Iterator<Item = io::Result<DocInputBorrowed<'a>>>,
 {
-    const TARGET_SAMPLES: usize = 96;
     let num_blocks = total / block_size;
     if num_blocks < 8 {
         return Ok(Vec::new());
     }
-    let sample_count = num_blocks.min(TARGET_SAMPLES);
+    let sample_count = num_blocks.min(DICT_SAMPLE_BLOCKS);
     let step = (num_blocks / sample_count).max(1);
     let mut samples: Vec<Vec<u8>> = Vec::with_capacity(sample_count);
     let mut raw_buf = Vec::with_capacity(block_size * 512);
@@ -2490,18 +2497,17 @@ where
 
 /// Trains a 32 KiB docstore Zstd dictionary using up to 96 blocks strided evenly across the file.
 fn train_docstore_dict_from_jsonl(data: &[u8], block_size: usize) -> Vec<u8> {
-    const TARGET_SAMPLES: usize = 96;
-    let mut samples: Vec<Vec<u8>> = Vec::with_capacity(TARGET_SAMPLES);
+    let mut samples: Vec<Vec<u8>> = Vec::with_capacity(DICT_SAMPLE_BLOCKS);
     let len = data.len();
     if len == 0 {
         return Vec::new();
     }
-    let stride = (len / TARGET_SAMPLES).max(1);
+    let stride = (len / DICT_SAMPLE_BLOCKS).max(1);
     let mut raw_buf = Vec::with_capacity(block_size * 512);
     let mut batch: Vec<DocInputBorrowed<'_>> = Vec::with_capacity(block_size);
 
     let mut next_anchor = 0usize;
-    while next_anchor < len && samples.len() < TARGET_SAMPLES {
+    while next_anchor < len && samples.len() < DICT_SAMPLE_BLOCKS {
         let mut pos = next_anchor;
         if pos > 0 {
             if let Some(off) = data[pos..].iter().position(|&b| b == b'\n') {

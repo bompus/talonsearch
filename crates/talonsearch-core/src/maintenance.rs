@@ -9,9 +9,8 @@
 use crate::doc::DocInput;
 use crate::memtable::{L0Memtable, Older, WalLog};
 use crate::segment::{
-    build_segment_from_docs_with_fallback_dict, compact_segments_into_waves,
-    looks_like_segment_dir, remove_segment_dir, reserve_segment, MmapSegment, SegmentMeta,
-    SegmentTombstones,
+    build_segment_from_docs_with_older_dict, compact_segments_into_waves, looks_like_segment_dir,
+    remove_segment_dir, reserve_segment, MmapSegment, OlderDict, SegmentMeta, SegmentTombstones,
 };
 use crate::{
     aggregate_meta, default_threads, sync_dir, write_tombstone_file, EngineCore, EngineSnapshot,
@@ -34,6 +33,9 @@ const FLUSH_AT_DOCS: usize = 32_768;
 const FLUSH_AT_WAL_BYTES: u64 = 32 * 1024 * 1024;
 /// A write waits for the documents in memory to be moved once they pass the limits this many times.
 const FULL_FACTOR: usize = 8;
+/// A segment with more documents learns a dictionary of its own, which then takes little of the time.
+/// Smaller ones are merged sooner or later, and a merge always learns one.
+const KEEP_DICT_MAX_DOCS: usize = 65_536;
 /// A write waits for a merge once this many segments are due for one.
 const MAX_DUE_SEGMENTS: usize = 32;
 /// A background job that failed is tried again after this long, then after twice as long each time.
@@ -479,14 +481,12 @@ impl EngineCore {
             names: vec![name],
             keep: false,
         };
-        let dict = self.newest_docstore_dict_path(cur);
-        build_segment_from_docs_with_fallback_dict(
-            docs,
-            &dir,
-            &self.schema,
-            threads,
-            dict.as_deref(),
-        )?;
+        let dict = self.newest_docstore_dict(cur);
+        let dict = dict.as_ref().map(|(path, is_full)| OlderDict {
+            path,
+            is_enough: *is_full && docs.len() <= KEEP_DICT_MAX_DOCS,
+        });
+        build_segment_from_docs_with_older_dict(docs, &dir, &self.schema, threads, dict)?;
         built.open_segments()?;
         Ok(built)
     }
@@ -566,7 +566,7 @@ impl EngineCore {
             picked.iter().map(|&i| start.tombstones[i].clone()).collect();
         let source_names: Vec<String> =
             picked.iter().map(|&i| start.manifest_segments[i].name.clone()).collect();
-        let dict = self.newest_docstore_dict_path(&start);
+        let dict = self.newest_docstore_dict(&start);
         // A merge can take long, and the snapshot would keep flushed documents in memory.
         drop(start);
         let names = compact_segments_into_waves(
@@ -576,7 +576,7 @@ impl EngineCore {
             &self.maintenance.next_seg_id,
             &self.schema,
             threads,
-            dict.as_deref(),
+            dict.as_ref().map(|(path, _)| OlderDict { path, is_enough: false }),
             &self.maintenance.closing,
         )?;
         let mut built = Built::open(&self.root_dir, names)?;

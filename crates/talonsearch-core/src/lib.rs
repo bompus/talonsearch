@@ -93,7 +93,7 @@ use crate::parser::parse_query;
 use crate::query::execute_search_multi;
 use crate::segment::{
     build_empty_segment, build_segment_from_docs, build_segments_from_jsonl, remove_segment_dir,
-    MmapSegment, SegmentTombstones,
+    MmapSegment, SegmentTombstones, DICT_SAMPLE_BLOCKS,
 };
 use crate::shm::{ShmReader, ShmWriter};
 use arc_swap::ArcSwap;
@@ -1175,14 +1175,25 @@ impl EngineCore {
         Ok(())
     }
 
-    fn newest_docstore_dict_path(&self, cur: &EngineSnapshot) -> Option<PathBuf> {
-        for entry in cur.manifest_segments.iter().rev() {
+    /// The newest dictionary learned from a full sample of documents, else the newest one, and which
+    /// of the two it is.
+    fn newest_docstore_dict(&self, cur: &EngineSnapshot) -> Option<(PathBuf, bool)> {
+        let sample = DICT_SAMPLE_BLOCKS * self.schema.normalized_docstore_block_size();
+        let mut newest = None;
+        for (entry, seg) in cur.manifest_segments.iter().zip(&cur.segments).rev() {
+            let is_full = seg.meta.doc_count as usize >= sample;
+            if newest.is_some() && !is_full {
+                continue;
+            }
             let p = self.root_dir.join(&entry.name).join("docstore.dict");
             if fs::metadata(&p).is_ok_and(|m| m.len() > 0) {
-                return Some(p);
+                if is_full {
+                    return Some((p, true));
+                }
+                newest = Some((p, false));
             }
         }
-        None
+        newest
     }
 
     fn persist_kept_tombstone(
@@ -2177,6 +2188,39 @@ mod tests {
         let csn = code_res.hits[0].snippet.as_deref().unwrap_or("");
         assert!(csn.contains("<mark>zephyr</mark>"), "got snippet: {csn:?}");
 
+        drop(eng);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_segment_keeps_a_dictionary_learned_from_enough_documents_until_a_merge() {
+        let dir = std::env::temp_dir().join(format!("talon_keep_dict_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let docs = |ids: std::ops::Range<u64>, about: &str| -> Vec<DocInput> {
+            let body = |id| format!("{about} number {id} of {}, {}", id % 97, id * 7919);
+            ids.map(|id| DocInput { id, body: body(id), ..DocInput::default() }).collect()
+        };
+        // Too few for a full sample.
+        let few = docs(1..401, "A note on overtime");
+        let (eng, _) =
+            TalonEngine::build_from_docs_with_schema(&few, &dir, IndexSchema::default(), 2)
+                .unwrap();
+        let dict = |seg: usize| {
+            let name = eng.snap.load().manifest_segments[seg].name.clone();
+            fs::read(dir.join(name).join("docstore.dict")).unwrap()
+        };
+        for (from, about) in [(1_000, "An invoice for paper"), (3_000, "A recipe with beans")] {
+            eng.upsert(docs(from..from + 1_000, about)).unwrap();
+            eng.flush_l0(2).unwrap();
+        }
+        assert_eq!(eng.segment_count(), 3);
+        assert_ne!(dict(1), dict(0), "learned, as the first was from too few documents");
+        assert_eq!(dict(2), dict(1), "kept");
+        let kept = dict(2);
+        eng.compact(2).unwrap();
+        assert_eq!(eng.segment_count(), 1);
+        assert_ne!(dict(0), kept, "a merge learns one");
+        assert_eq!(eng.get_doc(3_007), docs(3_007..3_008, "A recipe with beans").pop());
         drop(eng);
         let _ = fs::remove_dir_all(&dir);
     }
