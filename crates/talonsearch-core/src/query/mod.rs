@@ -446,6 +446,8 @@ pub(crate) fn execute_corrected(
     keys: bool,
     unclamped: bool,
 ) -> io::Result<SearchResponse> {
+    // No text says what a combined search in JSON does.
+    let has_text = req.typed.is_some() || !matches!(req.query, QueryKind::Combined { .. });
     let simpler = simplified(req);
     let req = simpler.as_ref().unwrap_or(req);
     let search = |req: &SearchRequest| search_parts(parts, schema, req, keys, unclamped);
@@ -464,7 +466,7 @@ pub(crate) fn execute_corrected(
     let (mut corrected, mut did_you_mean) = (Vec::new(), None);
     if req.correct_typos {
         corrected = correct_words(parts, schema, req.to_mut())?;
-    } else {
+    } else if has_text {
         did_you_mean = suggest::did_you_mean(parts, schema, &req)?;
     }
     let correcting = started.elapsed().as_secs_f64() * 1e3;

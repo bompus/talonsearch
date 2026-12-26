@@ -17,9 +17,6 @@ pub(super) fn did_you_mean(
     schema: &IndexSchema,
     req: &SearchRequest,
 ) -> io::Result<Option<String>> {
-    if req.typed.is_none() && matches!(req.query, QueryKind::Combined { .. }) {
-        return Ok(None);
-    }
     let corrected = corrections(parts, schema, req)?;
     if corrected.is_empty() {
         return Ok(None);

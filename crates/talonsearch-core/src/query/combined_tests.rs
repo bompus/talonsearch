@@ -755,15 +755,10 @@ fn an_explanation_says_what_each_part_added() {
             if req.check_size().is_err() {
                 continue;
             }
-            let simpler = simplified(&req).unwrap().query;
             for hit in world.engine.search(&req).unwrap().hits {
                 let explained = hit.explanation.unwrap();
                 assert_eq!(explained.total_score.to_bits(), hit.score.to_bits());
-                if !matches!(simpler, QueryKind::Combined { .. }) {
-                    assert_eq!(explained.parts, []);
-                    continue;
-                }
-                if super::plan::has_score(&simpler) {
+                if super::plan::has_score(&req.query) {
                     let sum = explained.parts.iter().map(|p| whole_score(p.score)).sum();
                     let off = from_whole_score(sum).to_bits().abs_diff(hit.score.to_bits());
                     assert!(off <= 1, "{explained:?} {req:?}");
@@ -1168,4 +1163,52 @@ fn text_with_too_many_parentheses_does_not_find_everything() {
     }
     drop(engine);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_json_search_keeps_its_scores_parts_and_spelling_when_it_is_made_simpler() {
+    let docs = [
+        DocInput { id: 1, body: "leaving leader attendance".into(), ..DocInput::default() },
+        DocInput { id: 2, body: "leader draft".into(), ..DocInput::default() },
+    ];
+    let (dir, engine) = engine_with("combined_simpler", &docs, true);
+    let start =
+        QueryKind::Prefix { prefix: "lea".into(), field_mask: FieldMask::All, highlight: false };
+    let score = |req: &SearchRequest| {
+        engine.search(req).unwrap().hits.iter().find(|h| h.id == 1).unwrap().score
+    };
+    let one = combined([vec![start.clone()], vec![], vec![], vec![]]);
+    let most = ["leaving", "leader"].map(|w| score(&parse_query(w, 10)));
+    assert_eq!(score(&one), most[0].max(most[1]));
+    let found = engine.search(&SearchRequest { explain: true, ..one }).unwrap();
+    assert_eq!(found.hits[0].explanation.as_ref().unwrap().parts.len(), 1);
+
+    let wrong = combined([
+        vec![terms(&["atendance"], false, FieldMask::All)],
+        vec![],
+        vec![terms(&["draft"], false, FieldMask::All)],
+        vec![],
+    ]);
+    let found = engine.search(&SearchRequest { suggest_spelling: true, ..wrong }).unwrap();
+    assert_eq!(found.did_you_mean, None);
+    drop(engine);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn an_empty_list_that_must_match_finds_nothing_in_any_place() {
+    let docs = [DocInput { id: 1, body: "mug".into(), ..DocInput::default() }];
+    for flush in [false, true] {
+        let (dir, engine) = engine_with("combined_empty", &docs, flush);
+        let (none, mug) =
+            (terms(&[], true, FieldMask::All), terms(&["mug"], false, FieldMask::All));
+        for all in [vec![none.clone(), mug.clone()], vec![mug, none]] {
+            assert_eq!(
+                engine.search(&combined([all, vec![], vec![], vec![]])).unwrap().total_hits,
+                0
+            );
+        }
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

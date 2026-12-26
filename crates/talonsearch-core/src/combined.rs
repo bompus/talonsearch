@@ -2,7 +2,6 @@
 
 use crate::analyzer::lowercase;
 use crate::doc::{FieldMask, QueryKind, SearchRequest, MAX_PHRASE_WORDS};
-use rustc_hash::FxHashSet;
 use std::mem::{replace, take};
 
 /// Phrases, patterns and lists of words in one combined search. Each reads lists of its own.
@@ -148,35 +147,6 @@ pub(crate) fn combine(mut lists: Lists) -> QueryKind {
     lists.into_query(false)
 }
 
-/// Makes one list of the single words in the same fields, and leaves out what is there twice.
-fn join_words(list: &mut Vec<QueryKind>, all: bool) {
-    let mut seen = FxHashSet::default();
-    let mut joined: Vec<QueryKind> = Vec::with_capacity(list.len());
-    for query in take(list) {
-        if let QueryKind::Terms { terms, field_mask, .. } = &query {
-            let same = joined.iter_mut().find_map(|q| match q {
-                QueryKind::Terms { terms, require_all, field_mask: f, .. }
-                    if f == field_mask && (terms.len() == 1 || *require_all == all) =>
-                {
-                    Some((terms, require_all))
-                }
-                _ => None,
-            });
-            if let (Some((into, require_all)), [word]) = (same, &terms[..]) {
-                if !into.contains(word) {
-                    into.push(word.clone());
-                    *require_all = all;
-                }
-                continue;
-            }
-        }
-        if seen.insert(query.clone()) {
-            joined.push(query);
-        }
-    }
-    *list = joined;
-}
-
 /// A phrase of one word that is cut at its end is a search for the start of a word, and one that is cut
 /// at both ends for a part of it.
 fn simpler_phrase(query: QueryKind) -> QueryKind {
@@ -201,17 +171,11 @@ fn simplify(query: QueryKind) -> QueryKind {
         return query;
     };
     let each = |list: Vec<QueryKind>| list.into_iter().map(simplify).collect();
-    let mut lists =
-        Lists { all: each(all), any: each(any), none: each(none), prefer: each(prefer) };
-    join_words(&mut lists.all, true);
-    join_words(&mut lists.any, false);
-    join_words(&mut lists.none, false);
-    join_words(&mut lists.prefer, false);
-    combine(lists)
+    combine(Lists { all: each(all), any: each(any), none: each(none), prefer: each(prefer) })
 }
 
-/// `req` as a search of another kind where it is no more than that, and otherwise without needless
-/// groups. `None` when it is of another kind already.
+/// `req` as a search of another kind where it finds the same with the same scores, and otherwise
+/// without needless groups. `None` when it is of another kind already.
 pub(crate) fn simplified(req: &SearchRequest) -> Option<SearchRequest> {
     let QueryKind::Combined { highlight, .. } = &req.query else {
         let is_cut = matches!(&req.query, QueryKind::Phrase { terms, open_end: true, .. } if terms.len() == 1);
@@ -237,6 +201,17 @@ pub(crate) fn simplified(req: &SearchRequest) -> Option<SearchRequest> {
                 combine(Lists { all, any, prefer, none: Vec::new() })
             };
         }
+    }
+    let changes = match &req.query {
+        QueryKind::Combined { .. } | QueryKind::MatchAll => false,
+        // An explanation has the parts of a combined search.
+        QueryKind::Terms { .. } | QueryKind::Phrase { .. } => req.explain,
+        // Alone, all words that a pattern stands for count, and in a combined search the best.
+        _ => true,
+    };
+    if changes {
+        let all = vec![replace(&mut req.query, QueryKind::MatchAll)];
+        req.query = Lists { all, ..Lists::default() }.into_query(false);
     }
     req.query.set_highlight(*highlight);
     Some(req)
@@ -372,7 +347,9 @@ mod tests {
 
     #[test]
     fn a_tree_that_is_no_more_than_another_search_becomes_one() {
-        let word = |w: &str| json!({ "kind": "terms", "terms": [w] });
+        let word = |w: &str| json!({ "kind": "terms", "terms": [w], "require_all": false, "field_mask": "all", "highlight": false });
+        let start =
+            json!({ "kind": "prefix", "prefix": "a", "field_mask": "all", "highlight": false });
         let terms = |w: &[&str], require_all: bool| json!({ "kind": "terms", "terms": w, "require_all": require_all, "field_mask": "all", "highlight": false });
         let phrase = json!({ "kind": "phrase", "terms": ["a", "b"], "slop": 0, "field_mask": "all", "highlight": false });
         let combined = |lists: Value| {
@@ -390,16 +367,21 @@ mod tests {
             (of(json!({ "any": [of(json!({ "all": [phrase] }))] })), phrase.clone(), vec![]),
             (
                 of(json!({ "any": [word("a"), word("b"), word("a")] })),
-                terms(&["a", "b"], false),
+                combined(json!({ "any": [word("a"), word("b"), word("a")] })),
                 vec![],
             ),
             (
                 of(json!({ "all": [word("a"), of(json!({ "all": [word("b"), word("a")] }))] })),
-                combined(json!({ "all": [terms(&["a"], false), terms(&["b", "a"], true)] })),
+                combined(json!({ "all": [word("a"), word("b"), word("a")] })),
                 vec![],
             ),
             (
-                of(json!({ "all": [word("a"), word("b")], "none": [word("c")] })),
+                of(json!({ "any": [start], "none": [word("c")] })),
+                combined(json!({ "all": [start] })),
+                vec!["c"],
+            ),
+            (
+                of(json!({ "all": [terms(&["a", "b"], true)], "none": [word("c")] })),
                 terms(&["a", "b"], true),
                 vec!["c"],
             ),
@@ -415,7 +397,7 @@ mod tests {
             ),
             (
                 of(json!({ "all": [phrase, phrase], "prefer": [word("a"), word("b")] })),
-                combined(json!({ "all": [phrase], "prefer": [terms(&["a", "b"], false)] })),
+                combined(json!({ "all": [phrase, phrase], "prefer": [word("a"), word("b")] })),
                 vec![],
             ),
         ] {
@@ -424,6 +406,9 @@ mod tests {
             let found = simplified(&read).unwrap();
             assert_eq!(serde_json::to_value(&found.query).unwrap(), simpler, "{query}");
             assert_eq!(found.exclude_terms, excluded, "{query}");
+            let explained = simplified(&SearchRequest { explain: true, ..read }).unwrap();
+            let is_combined = matches!(explained.query, QueryKind::Combined { .. });
+            assert_eq!(is_combined, simpler["kind"] != "match_all", "{query}");
         }
         assert!(simplified(&read(phrase)).is_none());
     }
