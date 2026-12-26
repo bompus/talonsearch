@@ -19,6 +19,12 @@ use talonsearch_core::mapping::DocRef;
 pub type FetchRow =
     Arc<dyn Fn(&TableMapping, &RowReader, &str) -> io::Result<Option<DocInput>> + Send + Sync>;
 
+/// Asks the database for the OID of a table, or `None` when there is none.
+pub type FetchOid = Arc<dyn Fn(&TableMapping) -> io::Result<Option<u32>> + Send + Sync>;
+
+/// How the error starts when the name of a table belongs to another one, whose rows were not all sent.
+pub const READ_AGAIN: &str = "a table must be read again:";
+
 /// A mapped relation: where its rows go and how to read them.
 #[derive(Debug, Clone)]
 struct ResolvedRelation {
@@ -68,6 +74,9 @@ pub struct CdcProcessor {
     /// change leaves out.
     pending_idx: FxHashMap<(usize, u64), usize>,
     fetch_row: Option<FetchRow>,
+    fetch_oid: Option<FetchOid>,
+    /// The OIDs of the tables whose rows the indexes have, by `schema.table`.
+    oids: FxHashMap<String, u32>,
     pub stats: CdcStats,
 }
 
@@ -107,6 +116,8 @@ impl CdcProcessor {
             checkpoint_path,
             pending_idx: FxHashMap::default(),
             fetch_row: None,
+            fetch_oid: None,
+            oids: FxHashMap::default(),
             stats: CdcStats { last_lsn, ..CdcStats::default() },
         })
     }
@@ -114,6 +125,38 @@ impl CdcProcessor {
     /// Sets how to read a row when a change leaves out a large value this index does not hold.
     pub fn set_fetch_row(&mut self, f: FetchRow) {
         self.fetch_row = Some(f);
+    }
+
+    /// Sets how to tell a change of a former table from one of a new table with its name.
+    pub fn set_fetch_oid(&mut self, f: FetchOid) {
+        self.fetch_oid = Some(f);
+    }
+
+    /// Says which table the rows of an index are from. Without it, that is the first one to change.
+    pub fn set_oid(&mut self, schema: &str, table: &str, oid: u32) {
+        self.oids.insert(format!("{schema}.{table}"), oid);
+    }
+
+    /// Whether changes of the relation belong in the index of its name. Another table may have had the
+    /// name before, or has it now, which is an error.
+    fn is_current(&mut self, key: &str, mapping: usize, rel_id: u32) -> io::Result<bool> {
+        let oid = *self.oids.entry(key.to_owned()).or_insert(rel_id);
+        if oid == rel_id {
+            return Ok(true);
+        }
+        let now = match &self.fetch_oid {
+            Some(fetch) => fetch(&self.targets.mappings()[mapping])?,
+            None => None,
+        };
+        if now == Some(oid) {
+            return Ok(false);
+        }
+        Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "{READ_AGAIN} {key} was dropped and made again, or replaced (for talonsearch-pg-cdc, delete its index and checkpoint and start with --backfill)"
+            ),
+        ))
     }
 
     pub const fn last_lsn(&self) -> u64 {
@@ -159,6 +202,14 @@ impl CdcProcessor {
                 // It may be mapped under the name it had until now.
                 self.relations.remove(&rel_id);
                 let key = format!("{namespace}.{name}");
+                let mut mappings = self.targets.mappings().iter();
+                let mapping = mappings.position(|m| m.schema == namespace && m.table == name);
+                let Some(mapping) = mapping else {
+                    return Ok(());
+                };
+                if !self.is_current(&key, mapping, rel_id)? {
+                    return Ok(());
+                }
                 if let Some((reader, engine_idx)) = self.targets.table(&key) {
                     let have: Vec<Column> = columns
                         .iter()
@@ -168,12 +219,7 @@ impl CdcProcessor {
                     self.relations.insert(
                         rel_id,
                         ResolvedRelation {
-                            mapping: self
-                                .targets
-                                .mappings()
-                                .iter()
-                                .position(|m| m.schema == namespace && m.table == name)
-                                .unwrap_or(0),
+                            mapping,
                             engine_idx,
                             reader: Arc::clone(reader),
                             layout,

@@ -60,8 +60,8 @@ describe.skipIf(!PG_BIN)("PostgreSQL, rare cases", () => {
       db.exec("INSERT INTO archive VALUES (4, 'Archived')");
       db.exec("INSERT INTO beside VALUES (1, 'Last')");
       await until(p.log, async () => titles(dir, "beside").length === 1);
-      expect(titles(dir, "live")).toContain("Third");
-      expect(titles(dir, "live")).not.toContain("Archived");
+      await until(p.log, async () => titles(dir, "live").join() === "Third");
+      expect(titles(dir, "live")).toEqual(["Third"]);
     } finally {
       await p.stop();
     }
@@ -214,6 +214,75 @@ describe.skipIf(!PG_BIN)("PostgreSQL, rare cases", () => {
     } finally {
       await p.stop();
       link.close();
+    }
+  }, 60_000);
+
+  test("a table that is replaced while it is followed is read again", async () => {
+    const make = (table: string, rows: string): void => {
+      db.exec(`CREATE TABLE ${table} (id int PRIMARY KEY, title text)`);
+      db.exec(`INSERT INTO ${table} VALUES ${rows}`);
+    };
+    make("shared", "(1, 'Gone')");
+    // Two search servers with a slot each share the publication.
+    const [one, two] = ["shared_one", "shared_two"].map((slot) =>
+      project(`gaps-${slot}`, {
+        ...{ http: "none", http_unix: "s.sock" },
+        indexes: {
+          shared: {
+            source: { url: "$DATABASE_URL", table: "shared", slot, publication: "shared" },
+          },
+        },
+      }),
+    ) as [string, string];
+    let first = start("talonsearch", ["serve"], one, db.url);
+    let second = start("talonsearch", ["serve"], two, db.url);
+    const both = (...wanted: string[]): Promise<unknown> =>
+      Promise.all(
+        [one, two].map((dir) =>
+          until(
+            () => `${wanted.join()}, not ${titles(dir, "shared").join()}: ${second.log()}`,
+            async () => titles(dir, "shared").join() === wanted.join(),
+          ),
+        ),
+      );
+    try {
+      await first.says("following changes");
+      await second.says("following changes");
+      // The new table is not published until a server starts, so no change of these is sent.
+      db.exec("DROP TABLE shared");
+      make("shared", "(2, 'New')");
+      await first.stop();
+      first = start("talonsearch", ["serve"], one, db.url);
+      await first.says("following changes");
+      db.exec("INSERT INTO shared VALUES (3, 'Later')");
+      await both("Later", "New");
+
+      // Swapped, with rows that were never sent under this name. The last change of the old table comes
+      // after the new one has been read by the server that was away, which must not take it.
+      await second.stop();
+      db.exec("INSERT INTO shared VALUES (4, 'Old')");
+      make("shared_new", "(5, 'Swapped')");
+      db.exec("ALTER TABLE shared RENAME TO shared_old");
+      db.exec("ALTER TABLE shared_new RENAME TO shared");
+      db.exec("ALTER PUBLICATION shared ADD TABLE shared");
+      db.exec("INSERT INTO shared VALUES (6, 'Then')");
+      const file = path.join(two, "talonsearch-data/.shared.fill");
+      expect(fs.readFileSync(file, "utf8")).toMatch(/^[0-9a-f]{16} [0-9a-f]{16} [0-9]+$/);
+      second = start("talonsearch", ["serve"], two, db.url);
+      await both("Swapped", "Then");
+      db.exec("INSERT INTO shared VALUES (7, 'Yet more')");
+      await both("Swapped", "Then", "Yet more");
+
+      // A file from before the ID was saved goes on without reading the table.
+      await second.stop();
+      fs.writeFileSync(file, fs.readFileSync(file, "utf8").slice(0, 33));
+      second = start("talonsearch", ["serve"], two, db.url);
+      await second.says("following changes");
+      expect(second.log()).not.toContain("filled from");
+      expect(fs.readFileSync(file, "utf8")).toMatch(/^[0-9a-f]{16} [0-9a-f]{16} [0-9]+$/);
+    } finally {
+      await first.stop();
+      await second.stop();
     }
   }, 60_000);
 });

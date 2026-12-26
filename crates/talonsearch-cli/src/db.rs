@@ -23,7 +23,7 @@ use talonsearch_mysql_cdc::wire::{self as mysql, MysqlReplConfig, SslMode};
 use talonsearch_mysql_cdc::{MysqlCdcProcessor, READ_AGAIN, SCHEMA_DRIFT};
 use talonsearch_pg_cdc::pgoutput::parse_lsn;
 use talonsearch_pg_cdc::wire::{self as pg, PgReplConfig};
-use talonsearch_pg_cdc::CdcProcessor;
+use talonsearch_pg_cdc::{CdcProcessor, READ_AGAIN as PG_READ_AGAIN};
 
 const SYNC_BATCH: usize = 50_000;
 /// MySQL error text when the server has deleted the binlog a checkpoint points into.
@@ -342,7 +342,8 @@ fn table_entry(db: &Database, l: &LiveIndex) -> io::Result<(TableMapping, Arc<Ta
 }
 
 /// This file beside an index names its source and the group whose saved position in the database it is
-/// up to. Without it, or with other names, the table must be read before changes are followed.
+/// up to, and with PostgreSQL the OID of the table. Without it, or with others, the table must be read
+/// before changes are followed.
 fn fill_file(data_dir: &Path, name: &str) -> PathBuf {
     data_dir.join(format!(".{name}.fill"))
 }
@@ -394,12 +395,12 @@ pub(crate) fn forget_old_positions(
         let name = file.to_str().and_then(|f| f.strip_prefix('.')?.strip_suffix(".fill"));
         let Some(name) = name.filter(|n| talonsearchd::is_valid_index_name(n)) else { continue };
         let meta = e.metadata()?;
-        if !meta.is_file() || meta.len() != POSITION_LEN {
+        if !meta.is_file() || !(POSITION_LEN..=POSITION_LEN + 11).contains(&meta.len()) {
             continue;
         }
         let had = fs::read(e.path())
             .map_err(|err| io::Error::new(err.kind(), format!("{}: {err}", e.path().display())))?;
-        if is_position(&had) && now(name).is_none_or(|p| p.as_bytes() != had) {
+        if is_position(&had) && now(name).is_none_or(|p| !had.starts_with(p.as_bytes())) {
             forget_position(data_dir, name)?;
         }
     }
@@ -411,24 +412,38 @@ fn position(group: &str, l: &LiveIndex) -> String {
     format!("{} {:016x}", l.rows_id, xxh64(format!("{group}#{}", l.publication).as_bytes()))
 }
 
+/// Without the OID, which follows after a space.
 const POSITION_LEN: u64 = 33;
 /// In place of a position while a table is read.
 const UNFINISHED: &[u8] = b"unfinished";
 
 /// Whether a file holds what `position` returns. Someone else's file may have such a name too.
 fn is_position(file: &[u8]) -> bool {
-    file.len() as u64 == POSITION_LEN
-        && file.iter().enumerate().all(|(i, b)| match i {
-            16 => *b == b' ',
-            _ => b.is_ascii_hexdigit(),
-        })
+    let Some((position, oid)) = file.split_at_checked(POSITION_LEN as usize) else {
+        return false;
+    };
+    let is_position = position.iter().enumerate().all(|(i, b)| match i {
+        16 => *b == b' ',
+        _ => b.is_ascii_hexdigit(),
+    });
+    is_position && (oid.is_empty() || saved_oid(file).is_some())
 }
 
-fn needs_fill(data_dir: &Path, group: &str, l: &LiveIndex) -> bool {
+/// The OID in the contents of a `fill_file`.
+fn saved_oid(file: &[u8]) -> Option<u32> {
+    std::str::from_utf8(file.get(POSITION_LEN as usize..)?).ok()?.strip_prefix(' ')?.parse().ok()
+}
+
+fn needs_fill(data_dir: &Path, group: &str, l: &LiveIndex, oid: Option<u32>) -> bool {
+    let is_up_to_date = |p: Vec<u8>| {
+        p.starts_with(position(group, l).as_bytes())
+            // One without it is from before this was saved.
+            && saved_oid(&p).is_none_or(|saved| Some(saved) == oid)
+    };
     // An empty one costs nothing to read again, and may be a copy from before the saved position.
     is_empty(&l.engine)
         || !has_copy(l)
-        || !fs::read(fill_file(data_dir, &l.name)).is_ok_and(|p| p == position(group, l).as_bytes())
+        || !fs::read(fill_file(data_dir, &l.name)).is_ok_and(is_up_to_date)
 }
 
 /// Whether the index can answer searches, if perhaps with old results.
@@ -436,7 +451,21 @@ fn has_copy(l: &LiveIndex) -> bool {
     l.engine.is_complete(&l.rows_id)
 }
 
-fn fill(db: &Database, group: &str, l: &LiveIndex, data_dir: &Path) -> io::Result<()> {
+/// Says that an index is up to the saved position of its group.
+fn save_position(data_dir: &Path, group: &str, l: &LiveIndex, oid: Option<u32>) -> io::Result<()> {
+    let oid = oid.map_or(String::new(), |oid| format!(" {oid}"));
+    let text = position(group, l) + &oid;
+    write_atomic_file(&fill_file(data_dir, &l.name), text.as_bytes())
+}
+
+/// `oid` is from before the rows are read, so that a table that is replaced meanwhile is read again.
+fn fill(
+    db: &Database,
+    group: &str,
+    l: &LiveIndex,
+    data_dir: &Path,
+    oid: Option<u32>,
+) -> io::Result<()> {
     let state = fill_file(data_dir, &l.name);
     if matches!(look_at_fill_file(data_dir, &l.name)?, FillFile::Foreign) {
         return Err(fail(format!(
@@ -457,7 +486,7 @@ fn fill(db: &Database, group: &str, l: &LiveIndex, data_dir: &Path) -> io::Resul
         r.unchanged,
         r.deleted
     );
-    write_atomic_file(&state, position(group, l).as_bytes())
+    save_position(data_dir, group, l, oid)
 }
 
 fn is_empty(e: &TalonEngine) -> bool {
@@ -587,6 +616,10 @@ fn follow(
             prepare_publication(&db, &cfg.publication, &tables, &|table| {
                 forget_position(data_dir, &live[table].name)
             })?;
+            let oids = tables
+                .iter()
+                .map(|(schema, table)| pg::table_oid(cfg, schema, table))
+                .collect::<io::Result<Vec<_>>>()?;
             let saved = fs::read_to_string(&ckpt).ok().and_then(|t| parse_lsn(&t).ok());
             // Why the saved position cannot be used, if there is one.
             let mut lost = None;
@@ -629,25 +662,35 @@ fn follow(
                     }
                 }
             }
-            let to_fill: Vec<_> =
-                live.iter().filter(|l| !resume || needs_fill(data_dir, group, l)).collect();
+            let (to_fill, others): (Vec<_>, Vec<_>) = live
+                .iter()
+                .zip(&oids)
+                .partition(|(l, oid)| !resume || needs_fill(data_dir, group, l, **oid));
+            for (l, oid) in others {
+                save_position(data_dir, group, l, *oid)?;
+            }
             if !to_fill.is_empty() {
                 // Until the end is known, any failover means reading the tables again.
                 if resume {
                     remember(u64::MAX)?;
                 }
-                for l in to_fill {
-                    fill(&db, group, l, data_dir)?;
+                for (l, oid) in to_fill {
+                    fill(&db, group, l, data_dir, *oid)?;
                 }
                 read_to = pg::log_end(cfg)?;
             }
             let mut p = CdcProcessor::new_multi(entries, Some(ckpt))?;
+            for ((schema, table), oid) in tables.iter().zip(oids) {
+                if let Some(oid) = oid {
+                    p.set_oid(schema, table, oid);
+                }
+            }
             if let Some(lsn) = start {
                 p.record_checkpoint(lsn)?;
             }
             remember(read_to)?;
             pg::run_replication_stream(cfg, &mut p, &mut ready).map_err(|e| {
-                if pg::is_slot_lost(&e) {
+                if pg::is_slot_lost(&e) || e.to_string().contains(PG_READ_AGAIN) {
                     io::Error::new(io::ErrorKind::ConnectionAborted, e.to_string())
                 } else {
                     e
@@ -675,8 +718,8 @@ fn follow(
             let resume = ckpt.exists();
             // Read the position before the rows, so changes made meanwhile are replayed.
             let start = if resume { None } else { Some(mysql::current_position(&cfg)?) };
-            for l in live.iter().filter(|l| !resume || needs_fill(data_dir, group, l)) {
-                fill(&db, group, l, data_dir)?;
+            for l in live.iter().filter(|l| !resume || needs_fill(data_dir, group, l, None)) {
+                fill(&db, group, l, data_dir, None)?;
             }
             write_atomic_file(&server_file, server.as_bytes())?;
             if let Some(pos) = start {

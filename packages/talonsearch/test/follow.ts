@@ -393,7 +393,7 @@ export function databaseSuite(
       await until("offline delete", async () => (await products.getDoc(uuid(4))) === null);
       expect(log).toContain("`products` filled from");
       expect(fs.readFileSync(path.join(dir, "talonsearch-data", ".products.fill"), "utf8")).toMatch(
-        /^[0-9a-f]{16} [0-9a-f]{16}$/,
+        /^[0-9a-f]{16} [0-9a-f]{16}( [0-9]+)?$/,
       );
 
       // A restored copy is older than the position that the changes are followed from.

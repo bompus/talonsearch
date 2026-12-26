@@ -686,6 +686,22 @@ fn read_rows(
     }
 }
 
+/// The OID of a table, which another one of the same name does not have.
+pub fn table_oid(cfg: &PgReplConfig, schema: &str, table: &str) -> io::Result<Option<u32>> {
+    let sql = format!(
+        "SELECT c.oid::text FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
+         WHERE n.nspname = '{}' AND c.relname = '{}'",
+        schema.replace('\'', "''"),
+        table.replace('\'', "''")
+    );
+    let mut oid = None;
+    query_rows(cfg, &sql, false, |_, row| {
+        oid = row.into_iter().next().flatten().and_then(|v| v.parse().ok());
+        Ok(())
+    })?;
+    Ok(oid)
+}
+
 /// Reads one row by primary key, for changes that leave out a value the index does not hold.
 fn fetch_row(
     stream: &mut PgStream,
@@ -989,6 +1005,8 @@ pub fn run_replication_stream(
     let rows = Arc::new(RowSource { cfg: cfg.clone(), session: Mutex::default() });
     let source = Arc::clone(&rows);
     processor.set_fetch_row(Arc::new(move |m, reader, id| source.fetch(m, reader, id)));
+    let oid_cfg = cfg.clone();
+    processor.set_fetch_oid(Arc::new(move |m| table_oid(&oid_cfg, &m.schema, &m.table)));
 
     let mut backfill_done = processor.last_lsn() > 0;
     let mut commits_total = 0u64;
