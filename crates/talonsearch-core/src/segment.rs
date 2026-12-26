@@ -15,14 +15,14 @@ use rustc_hash::{FxBuildHasher, FxHashMap};
 use serde::{Deserialize, Serialize};
 use std::borrow::{Borrow, Cow};
 use std::cell::RefCell;
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
 use std::fs::{self, File};
 use std::hash::{BuildHasher, Hash};
 use std::io::{self, BufWriter, Seek, SeekFrom, Write};
 use std::ops::Range;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, OnceLock};
 
 pub const DOC_STORE_BLOCK_SIZE: usize = 8;
@@ -997,7 +997,7 @@ fn finalize_chunks_to_segment(
     raw_bytes: u64,
     pool: &rayon::ThreadPool,
     threads: usize,
-    chunks: Vec<ChunkOutput>,
+    mut chunks: Vec<ChunkOutput>,
     docstore_cdict: Option<&PackDict>,
     index_dir: &Path,
     schema: &IndexSchema,
@@ -1032,6 +1032,7 @@ fn finalize_chunks_to_segment(
     let mut terms_res: io::Result<EncodedTermsResult> = Ok((Vec::new(), Vec::new()));
     let mut sorted_surfaces: Vec<(String, Option<String>, bool)> = Vec::new();
 
+    let postings = chunks.iter_mut().map(|ch| std::mem::take(&mut ch.postings)).collect();
     pool.scope(|s| {
         let chunks_ref = &chunks;
         let offsets_ref = &chunk_offsets;
@@ -1173,6 +1174,7 @@ fn finalize_chunks_to_segment(
             *terms_slot = encode_final_sharded(
                 threads,
                 chunks_ref,
+                postings,
                 offsets_ref,
                 schema,
                 avgdl_title,
@@ -1592,6 +1594,7 @@ pub fn compact_segments_into_waves(
 fn encode_final_sharded(
     threads: usize,
     chunks: &[ChunkOutput],
+    postings: Vec<Vec<PackedPostings>>,
     offsets: &[u32],
     schema: &IndexSchema,
     avgdl_title: f32,
@@ -1599,41 +1602,53 @@ fn encode_final_sharded(
     avgdl_body: f32,
     index_dir: &Path,
 ) -> io::Result<EncodedTermsResult> {
-    type TermShardBucket<'a> = Vec<(&'a str, u16, u32)>;
+    type TermShardBucket<'a> = Vec<(&'a str, u16, PackedPostings)>;
     // Fine-grained sharding (4× threads, 64..=128) eliminates Zipfian tail-straggler shards where
     // several top-frequency terms collide onto a single core.
     let num_shards = (threads * 4).clamp(64, 128);
 
-    // Fully parallel hash-partition of `(term, chunk_idx, local_id)` across chunks -> shards.
+    // Fully parallel hash-partition of `(term, chunk_idx, postings)` across chunks -> shards.
     let per_chunk_shards: Vec<Vec<TermShardBucket<'_>>> = chunks
         .par_iter()
+        .zip(postings)
         .enumerate()
-        .map(|(ci, ch)| {
+        .map(|(ci, (ch, postings))| {
             let ci16 = ci as u16;
             let mut b: Vec<TermShardBucket<'_>> = (0..num_shards).map(|_| Vec::new()).collect();
-            for lid in 0..ch.term_spans.len() {
+            for (lid, list) in postings.into_iter().enumerate() {
                 let term = ch.term_str(lid);
                 let h = (FxBuildHasher.hash_one(term) as usize) % num_shards;
-                b[h].push((term, ci16, lid as u32));
+                b[h].push((term, ci16, list));
             }
             b
         })
         .collect();
+    let mut shards: Vec<Mutex<Vec<TermShardBucket<'_>>>> =
+        (0..num_shards).map(|_| Mutex::new(Vec::with_capacity(chunks.len()))).collect();
+    for of_chunk in per_chunk_shards {
+        for (shard, bucket) in shards.iter_mut().zip(of_chunk) {
+            shard.get_mut().push(bucket);
+        }
+    }
 
-    let shard_results: Vec<io::Result<ShardEncoded>> = (0..num_shards)
-        .into_par_iter()
-        .map(|shard_i| {
-            let cap: usize = per_chunk_shards.iter().map(|cb| cb[shard_i].len()).sum();
-            let mut items: Vec<(&str, u16, u32)> = Vec::with_capacity(cap);
-            for cb in &per_chunk_shards {
-                items.extend_from_slice(&cb[shard_i]);
+    // Each worker takes the next shard, so they are ready about in the order they are written in, and
+    // few wait in memory.
+    let next_shard = AtomicUsize::new(0);
+    let writer = Mutex::new(ShardWriter::create(index_dir)?);
+    (0..threads.min(num_shards)).into_par_iter().with_max_len(1).try_for_each(|_| {
+        let mut lists = ListEncoder::default();
+        // The same without what is not in a title, for Pass-1 title-first search.
+        let mut title_lists = ListEncoder::default();
+        let mut positions = Vec::new();
+        loop {
+            let shard_i = next_shard.fetch_add(1, Ordering::Relaxed);
+            if shard_i >= num_shards {
+                return Ok::<_, io::Error>(());
             }
+            let mut items: TermShardBucket<'_> =
+                std::mem::take(&mut *shards[shard_i].lock()).into_iter().flatten().collect();
             items.sort_unstable_by(|a, b| a.0.cmp(b.0).then_with(|| a.1.cmp(&b.1)));
 
-            let mut lists = ListEncoder::default();
-            // The same without what is not in a title, for Pass-1 title-first search.
-            let mut title_lists = ListEncoder::default();
-            let mut positions = Vec::new();
             let mut metas = Vec::with_capacity(items.len());
             let mut title_metas = Vec::new();
             let too_long = |term: &str, len: usize| {
@@ -1641,15 +1656,15 @@ fn encode_final_sharded(
                 io::Error::new(io::ErrorKind::InvalidData, why)
             };
 
-            for of_term in items.chunk_by(|a, b| a.0 == b.0) {
+            for of_term in items.chunk_by_mut(|a, b| a.0 == b.0) {
                 let term = of_term[0].0;
                 let mut max_tf_t = 0u8;
                 let mut max_tf_c = 0u8;
                 let mut max_tf_b = 0u8;
-                for &(_, ci, lid) in of_term {
-                    let ch = &chunks[ci as usize];
-                    let base = offsets[ci as usize];
-                    ch.postings[lid as usize].unpack(&mut positions, |p, positions| {
+                for (_, ci, list) in of_term {
+                    let ch = &chunks[*ci as usize];
+                    let base = offsets[*ci as usize];
+                    std::mem::take(list).unpack(&mut positions, |p, positions| {
                         let li = p.local_doc as usize;
                         let tf_b = p.tf_body();
                         max_tf_t = max_tf_t.max(p.tf_title.min(255) as u8);
@@ -1690,165 +1705,92 @@ fn encode_final_sharded(
             }
             let (postings, positions) = lists.take();
             let (title_postings, title_positions) = title_lists.take();
-            Ok(ShardEncoded {
+            let shard = ShardEncoded {
                 metas,
                 postings,
                 positions,
                 title_metas,
                 title_postings,
                 title_positions,
-            })
-        })
-        .collect();
-    let mut unwrapped = Vec::with_capacity(shard_results.len());
-    for r in shard_results {
-        unwrapped.push(r?);
-    }
-    stream_shards_to_disk(unwrapped, index_dir)
+            };
+            writer.lock().add(shard_i, shard)?;
+        }
+    })?;
+    Ok(writer.into_inner().finish())
 }
 
-fn stream_shards_to_disk(
-    mut shard_results: Vec<ShardEncoded>,
-    index_dir: &Path,
-) -> io::Result<EncodedTermsResult> {
-    let mut p_bases = Vec::with_capacity(shard_results.len());
-    let mut pos_bases = Vec::with_capacity(shard_results.len());
-    let mut tp_bases = Vec::with_capacity(shard_results.len());
-    let mut tpos_bases = Vec::with_capacity(shard_results.len());
-    let mut p_base = 0u64;
-    let mut pos_base = 0u64;
-    let mut tp_base = 0u64;
-    let mut tpos_base = 0u64;
-    let mut total_terms = 0usize;
-    let mut total_title_terms = 0usize;
-    for sh in &shard_results {
-        p_bases.push(p_base);
-        pos_bases.push(pos_base);
-        tp_bases.push(tp_base);
-        tpos_bases.push(tpos_base);
-        p_base += sh.postings.len() as u64;
-        pos_base += sh.positions.len() as u64;
-        tp_base += sh.title_postings.len() as u64;
-        tpos_base += sh.title_positions.len() as u64;
-        total_terms += sh.metas.len();
-        total_title_terms += sh.title_metas.len();
-    }
-    if p_base > u64::from(u32::MAX)
-        || pos_base > u64::from(u32::MAX)
-        || tp_base > u64::from(u32::MAX)
-        || tpos_base > u64::from(u32::MAX)
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "segment postings or positions exceeded 4 GiB u32 offset bound",
-        ));
+/// Writes the shards of a segment one after another, in their order, as soon as each is ready.
+struct ShardWriter {
+    /// `postings.bin`, `positions.bin`, `title_postings.bin` and `title_positions.bin`, and how long
+    /// each is.
+    files: [(File, u64); 4],
+    next: usize,
+    /// Shards that were ready before the one that is next.
+    early: BTreeMap<usize, ShardEncoded>,
+    terms: Vec<(String, TermMeta, [u8; 3])>,
+    title_terms: Vec<(String, TermMeta)>,
+}
+
+impl ShardWriter {
+    fn create(index_dir: &Path) -> io::Result<Self> {
+        let file = |name| io::Result::Ok((File::create(index_dir.join(name))?, 0));
+        Ok(Self {
+            files: [
+                file("postings.bin")?,
+                file("positions.bin")?,
+                file("title_postings.bin")?,
+                file("title_positions.bin")?,
+            ],
+            next: 0,
+            early: BTreeMap::new(),
+            terms: Vec::new(),
+            title_terms: Vec::new(),
+        })
     }
 
-    // Overlap all 4 stream writes and both term-meta merge+sorts concurrently.
-    let mut all_terms: Vec<(String, TermMeta, [u8; 3])> = Vec::with_capacity(total_terms);
-    let mut all_title_terms: Vec<(String, TermMeta)> = Vec::with_capacity(total_title_terms);
-    let mut p_res: io::Result<()> = Ok(());
-    let mut pos_res: io::Result<()> = Ok(());
-    let mut tp_res: io::Result<()> = Ok(());
-    let mut tpos_res: io::Result<()> = Ok(());
-
-    let metas_list: Vec<Vec<(String, TermMeta, [u8; 3])>> =
-        shard_results.iter_mut().map(|sh| std::mem::take(&mut sh.metas)).collect();
-    let title_metas_list: Vec<Vec<(String, TermMeta)>> =
-        shard_results.iter_mut().map(|sh| std::mem::take(&mut sh.title_metas)).collect();
-
-    rayon::scope(|s| {
-        let sr = &shard_results;
-        let p_slot = &mut p_res;
-        let pos_slot = &mut pos_res;
-        let tp_slot = &mut tp_res;
-        let tpos_slot = &mut tpos_res;
-        let terms_slot = &mut all_terms;
-        let title_terms_slot = &mut all_title_terms;
-
-        s.spawn(move |_| {
-            *p_slot = (|| -> io::Result<()> {
-                let mut w = BufWriter::with_capacity(
-                    512 * 1024,
-                    File::create(index_dir.join("postings.bin"))?,
-                );
-                for sh in sr {
-                    w.write_all(&sh.postings)?;
+    fn add(&mut self, at: usize, shard: ShardEncoded) -> io::Result<()> {
+        self.early.insert(at, shard);
+        while let Some(shard) = self.early.remove(&self.next) {
+            self.next += 1;
+            let lists =
+                [&shard.postings, &shard.positions, &shard.title_postings, &shard.title_positions];
+            let mut starts = [0u32; 4];
+            for ((start, (file, len)), bytes) in starts.iter_mut().zip(&mut self.files).zip(lists) {
+                *start = *len as u32;
+                *len += bytes.len() as u64;
+                if *len > u64::from(u32::MAX) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "segment postings or positions exceeded 4 GiB u32 offset bound",
+                    ));
                 }
-                w.flush()
-            })();
-        });
-        s.spawn(move |_| {
-            *pos_slot = (|| -> io::Result<()> {
-                let mut w = BufWriter::with_capacity(
-                    512 * 1024,
-                    File::create(index_dir.join("positions.bin"))?,
-                );
-                for sh in sr {
-                    w.write_all(&sh.positions)?;
-                }
-                w.flush()
-            })();
-        });
-        s.spawn(move |_| {
-            *tp_slot = (|| -> io::Result<()> {
-                let mut w = BufWriter::with_capacity(
-                    256 * 1024,
-                    File::create(index_dir.join("title_postings.bin"))?,
-                );
-                for sh in sr {
-                    w.write_all(&sh.title_postings)?;
-                }
-                w.flush()
-            })();
-        });
-        s.spawn(move |_| {
-            *tpos_slot = (|| -> io::Result<()> {
-                let mut w = BufWriter::with_capacity(
-                    256 * 1024,
-                    File::create(index_dir.join("title_positions.bin"))?,
-                );
-                for sh in sr {
-                    w.write_all(&sh.title_positions)?;
-                }
-                w.flush()
-            })();
-        });
-        s.spawn(move |_| {
-            for (idx, metas) in metas_list.into_iter().enumerate() {
-                let pb = p_bases[idx] as u32;
-                let posb = pos_bases[idx] as u32;
-                for (term, mut meta, mft) in metas {
-                    if !meta.is_pulsed() {
-                        meta.postings_offset += pb;
-                        meta.positions_offset += posb;
-                    }
-                    terms_slot.push((term, meta, mft));
-                }
+                file.write_all(bytes)?;
             }
-            terms_slot.par_sort_unstable_by(|a, b| a.0.cmp(&b.0));
-        });
-        s.spawn(move |_| {
-            for (idx, metas) in title_metas_list.into_iter().enumerate() {
-                let tpb = tp_bases[idx] as u32;
-                let tposb = tpos_bases[idx] as u32;
-                for (term, mut meta) in metas {
-                    if !meta.is_pulsed() {
-                        meta.postings_offset += tpb;
-                        meta.positions_offset += tposb;
-                    }
-                    title_terms_slot.push((term, meta));
+            let moved = |mut meta: TermMeta, postings: u32, positions: u32| {
+                if !meta.is_pulsed() {
+                    meta.postings_offset += postings;
+                    meta.positions_offset += positions;
                 }
-            }
-            title_terms_slot.par_sort_unstable_by(|a, b| a.0.cmp(&b.0));
-        });
-    });
+                meta
+            };
+            self.terms.extend(
+                shard.metas.into_iter().map(|(t, m, tf)| (t, moved(m, starts[0], starts[1]), tf)),
+            );
+            self.title_terms.extend(
+                shard.title_metas.into_iter().map(|(t, m)| (t, moved(m, starts[2], starts[3]))),
+            );
+        }
+        Ok(())
+    }
 
-    p_res?;
-    pos_res?;
-    tp_res?;
-    tpos_res?;
-    Ok((all_terms, all_title_terms))
+    fn finish(self) -> EncodedTermsResult {
+        let (mut terms, mut title_terms) = (self.terms, self.title_terms);
+        rayon::join(
+            || terms.par_sort_unstable_by(|a, b| a.0.cmp(&b.0)),
+            || title_terms.par_sort_unstable_by(|a, b| a.0.cmp(&b.0)),
+        );
+        (terms, title_terms)
+    }
 }
 
 /// Splits `data` into byte ranges of approximately `target_bytes`, aligning every non-final
