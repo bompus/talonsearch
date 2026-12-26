@@ -293,6 +293,12 @@ def main() -> int:
                 end = None if limit < 0 else offset + limit
                 assert got == rows[offset:end], f"{sql} LIMIT {limit} OFFSET {offset}"
         assert con.execute("SELECT rowid FROM docs WHERE rowid = 1 LIMIT 1 OFFSET 1").fetchall() == []
+        for far in (4_000_000_000_000, 2**63 - 1):
+            for where in ("tenant_id = 77", "docs MATCH 'bulkmarker'", "docs MATCH '\"bulkmarker token\"'"):
+                sql = f"SELECT rowid FROM docs WHERE {where}"
+                rows = con.execute(sql).fetchall()
+                assert con.execute(f"{sql} LIMIT 10 OFFSET {far}").fetchall() == []
+                assert con.execute(f"{sql} LIMIT {far} OFFSET 1200").fetchall() == rows[1200:]
         # The parts of a UNION ALL share one OFFSET.
         parts = "SELECT rowid FROM docs WHERE tenant_id = 10 UNION ALL SELECT rowid FROM docs WHERE tenant_id = 77"
         rows = con.execute(parts).fetchall()

@@ -897,7 +897,8 @@ unsafe extern "C" fn x_filter(
                     }
                 }
                 TAG_OFFSET | TAG_OFFSET_OF_SQLITE => {
-                    let v = usize::try_from((a.value_int64)(val)).unwrap_or(0);
+                    // A negative offset means none.
+                    let v = usize::try_from((a.value_int64)(val).max(0)).unwrap_or(usize::MAX);
                     if tag == TAG_OFFSET {
                         pushed_offset = v;
                     } else {

@@ -42,6 +42,7 @@ use crate::doc::{
 use crate::memtable::{bm25f_weighted_score, CanonicalKey, L0Exclude, L0Hit, L0Memtable};
 use crate::schema::IndexSchema;
 use crate::segment::{CachedFilter, MmapSegment, SegmentTombstones};
+use crate::HUGE_BATCH_DOCS;
 use bitpacking::{BitPacker, BitPacker4x};
 use rayon::prelude::*;
 use roaring::RoaringBitmap;
@@ -470,7 +471,7 @@ fn execute_search_multi_inner(
                     terms[0].as_str(),
                     *require_all,
                     *field_mask,
-                    limit,
+                    limit.min(documents(segments, l0)),
                 );
             }
         }
@@ -515,6 +516,11 @@ impl SearchedWords {
     }
 }
 
+/// How many documents there are, deleted ones in segments included.
+fn documents(segments: &[Arc<MmapSegment>], l0: &L0Memtable) -> usize {
+    segments.iter().map(|s| s.meta.doc_count as usize).sum::<usize>() + l0.len()
+}
+
 /// Finds the hits of `req` from `offset` on, `limit` at most. The index has segments.
 #[expect(clippy::too_many_arguments, reason = "the index, the request and which hits of it")]
 fn rank(
@@ -528,7 +534,10 @@ fn rank(
     limit: usize,
     recorder: Option<&Recorder>,
 ) -> Ranked {
-    let fetch_limit = limit.saturating_add(offset);
+    // Scorers make room for this many hits, and a caller can ask for any number. More than all documents,
+    // because writes go on: a batch can come in, and a replaced document is in two places for a moment.
+    let most = documents(segments, l0) + 2 * HUGE_BATCH_DOCS;
+    let fetch_limit = limit.saturating_add(offset).min(most);
     let l0_empty = l0.is_empty();
     let single_clean = segments.len() == 1 && l0_empty;
     let need_sort_year = matches!(req.sort_by, SortBy::YearDesc | SortBy::YearAsc);

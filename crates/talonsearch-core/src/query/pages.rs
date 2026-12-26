@@ -3,7 +3,7 @@
 
 use super::cursor::InternalHit;
 use super::filter::{resolve_filter_cached, top_k_by_ext_id};
-use super::{execute_search_multi_inner, rank, read_hits, SearchedWords};
+use super::{documents, execute_search_multi_inner, rank, read_hits, SearchedWords};
 use crate::doc::{DocInput, FilterSpec, QueryKind, SearchHit, SearchRequest, SortBy};
 use crate::memtable::{L0Memtable, L0Part};
 use crate::schema::IndexSchema;
@@ -66,6 +66,9 @@ impl HitPages {
         let largest = if req.include_docs && req.only_doc.is_none() { PAGE } else { LARGE_PAGE };
         req.limit = limit.map_or(FIRST_PAGE, |l| l.clamp(1, largest));
         let (segments, dead) = (&snap.segments, &snap.tombstones);
+        if req.offset > 0 && req.offset >= documents(segments, &snap.l0) {
+            return (Vec::new(), None);
+        }
         let mut hits =
             execute_search_multi_inner(segments, dead, &snap.l0, None, schema, &req, false, true)
                 .hits;
@@ -497,6 +500,29 @@ mod tests {
             }
         }
         assert!(largest > 4 * PAGE);
+        drop(eng);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_limit_or_offset_past_every_document_takes_no_room() {
+        let (dir, eng) = engine("far");
+        for mut req in requests().into_iter().step_by(2) {
+            req.limit = 10_000;
+            let whole: Vec<Row> = rows(eng.search_unclamped(&req).hits).collect();
+            for far in [6_900, 4_000_000_000_000, usize::MAX] {
+                req.offset = far;
+                for limit in [Some(10), None] {
+                    assert_eq!(all_pages(&eng, &req, limit, || ()), [], "{far} {req:?}");
+                }
+                assert!(eng.search_unclamped(&req).hits.is_empty(), "{far} {req:?}");
+                req.offset = 0;
+                let limited = SearchRequest { limit: far, ..req.clone() };
+                let found: Vec<Row> = rows(eng.search_unclamped(&limited).hits).collect();
+                assert_eq!(found, whole, "{far} {req:?}");
+                assert_eq!(all_pages(&eng, &req, Some(far), || ()), whole, "{far} {req:?}");
+            }
+        }
         drop(eng);
         let _ = std::fs::remove_dir_all(&dir);
     }
