@@ -22,6 +22,7 @@ mod block_zstd;
 pub mod codec;
 pub mod dict;
 pub mod doc;
+mod fold;
 pub mod freeze;
 mod html;
 mod ids_request;
@@ -3248,15 +3249,17 @@ mod tests {
             let (eng, _) =
                 TalonEngine::build_from_docs_with_schema(&docs, &dir, schema, 2).unwrap();
             let four = docs[20].body[..4].to_owned();
-            for needle in ["ab", "abc", four.as_str(), "aaa", "zz", "qxz", "üri", "ü"] {
+            for needle in ["ab", "abc", four.as_str(), "aaa", "zz", "qxz", "üri"] {
                 for title_only in [false, true] {
                     let field = if title_only { "@(title,code) " } else { "" };
                     let want: Vec<u64> = docs
                         .iter()
                         .filter(|d| {
-                            d.title.contains(needle)
-                                || d.code.contains(needle)
-                                || (!title_only && d.body.contains(needle))
+                            let has = |t: &str| {
+                                crate::analyzer::lowercase(t)
+                                    .contains(&crate::analyzer::lowercase(needle))
+                            };
+                            has(&d.title) || has(&d.code) || (!title_only && has(&d.body))
                         })
                         .map(|d| d.id)
                         .collect();

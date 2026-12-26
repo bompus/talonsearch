@@ -1,0 +1,161 @@
+//! Accents make no difference to what a search finds, and what is shown has those of the documents.
+//! `conformance/accents.test.ts` goes through all ways to search and all clients.
+
+use serde_json::json;
+use std::path::PathBuf;
+use talonsearch_core::parser::parse_query;
+use talonsearch_core::{
+    CompleteRequest, DocInput, FilterSpec, IndexSchema, SearchRequest, TalonEngine,
+};
+
+struct TempDir(PathBuf);
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Calls `check` with the documents of these titles, numbered from 1, in memory, for a live reader, in
+/// segments, and merged.
+fn everywhere(
+    name: &str,
+    schema: serde_json::Value,
+    titles: &[&str],
+    check: impl Fn(&TalonEngine),
+) {
+    let dir =
+        TempDir(std::env::temp_dir().join(format!("talon_accents_{name}_{}", std::process::id())));
+    let _ = std::fs::remove_dir_all(&dir.0);
+    let schema: IndexSchema = serde_json::from_value(schema).unwrap();
+    let engine = TalonEngine::create_empty(&dir.0, schema).unwrap();
+    let reader = TalonEngine::open_read_only_live(&dir.0).unwrap();
+    for (id, title) in (1..).zip(titles) {
+        let doc = DocInput { id, title: (*title).to_owned(), ..DocInput::default() };
+        engine.upsert_live(doc).unwrap();
+        if id == 1 {
+            engine.flush_l0(1).unwrap();
+        }
+    }
+    check(&engine);
+    check(&reader);
+    engine.flush_l0(1).unwrap();
+    check(&engine);
+    engine.compact(1).unwrap();
+    assert_eq!(engine.segment_count(), 1);
+    check(&engine);
+    check(&reader);
+}
+
+fn found(engine: &TalonEngine, query: &str) -> Vec<u64> {
+    let mut ids: Vec<u64> =
+        engine.search(&parse_query(query, 100)).hits.iter().map(|h| h.id).collect();
+    ids.sort_unstable();
+    ids
+}
+
+#[test]
+fn a_correction_names_the_word_as_typed_and_as_documents_write_it() {
+    let titles = ["crème brûlée", "crème brûlée", "creme brulee"];
+    everywhere("corrected", json!({}), &titles, |engine| {
+        for typed in ["Brulée", "BRÛLÉE", "bru\u{302}le\u{301}e"] {
+            let query = format!("creme x{typed}");
+            let asked = SearchRequest { correct_typos: true, ..parse_query(&query, 10) };
+            // The first letter has to be right.
+            assert_eq!(engine.search(&asked).corrected, [], "{query}");
+
+            let query = format!("creme {typed}x");
+            let asked = SearchRequest { correct_typos: true, ..parse_query(&query, 10) };
+            let answer = engine.search(&asked);
+            let [c] = answer.corrected.as_slice() else { panic!("{query}: {answer:?}") };
+            assert_eq!(
+                (c.word.clone(), c.taken_for.as_str()),
+                (format!("{typed}x").to_lowercase(), "brûlée")
+            );
+            assert_eq!(answer.hits.len(), 3);
+
+            let asked = SearchRequest { suggest_spelling: true, ..parse_query(&query, 10) };
+            assert_eq!(engine.search(&asked).did_you_mean.as_deref(), Some("creme brûlée"));
+        }
+        let nothing = SearchRequest { explain: true, ..parse_query("fiancée", 10) };
+        let why = engine.search(&nothing).no_hits.unwrap().reason;
+        assert!(why.contains("`fiancée`"), "{why}");
+    });
+}
+
+#[test]
+fn a_completion_has_the_accents_that_were_typed_if_a_document_has_them() {
+    let complete = |engine: &TalonEngine, typed: &str| {
+        let (q, filter) = (typed.to_owned(), FilterSpec::default());
+        engine.complete(&CompleteRequest { q, filter, limit: 5 }).completions
+    };
+    let titles = ["creme creme", "creme", "crème"];
+    everywhere("complete", json!({}), &titles, |engine| {
+        for (typed, want) in
+            [("cre", "creme"), ("crè", "crème"), ("cre\u{300}", "crème"), ("Crê", "crème")]
+        {
+            assert_eq!(complete(engine, typed), [want], "{typed}");
+        }
+        assert_eq!(complete(engine, "crème"), <[String; 0]>::default());
+    });
+    everywhere("completed", json!({}), &["crème", "crème"], |engine| {
+        assert_eq!(complete(engine, "cre"), ["crème"]);
+    });
+}
+
+#[test]
+fn german_vowels_can_be_written_with_an_e() {
+    let titles = ["Müller", "Mueller", "Muller", "Größe", "Groesse", "Bauer", "Quelle", "Neue"];
+    everywhere("german", json!({ "stemmer": "german" }), &titles, |engine| {
+        for same in ["müller", "mueller", "muller", "MÜLLER"] {
+            assert_eq!(found(engine, same), [1, 2, 3], "{same}");
+        }
+        for same in ["größe", "groesse", "grosse"] {
+            assert_eq!(found(engine, same), [4, 5], "{same}");
+        }
+        for (typed, id) in [("bauer", 6), ("quelle", 7), ("neue", 8)] {
+            assert_eq!(found(engine, typed), [id], "{typed}");
+        }
+        for other in ["baur", "qulle", "nue"] {
+            assert!(found(engine, other).is_empty(), "{other}");
+        }
+    });
+    // Elsewhere these are two letters.
+    everywhere("english", json!({}), &titles[..3], |engine| {
+        assert_eq!(found(engine, "müller"), [1, 3]);
+        assert_eq!(found(engine, "mueller"), [2]);
+    });
+}
+
+#[test]
+fn endings_with_accents_are_still_endings() {
+    let cases = [
+        ("hungarian", "házról", ["ház", "hazrol", "haz"]),
+        ("turkish", "kitapları", ["kitaplar", "kitaplari", "kitap"]),
+        ("romanian", "națiune", ["natiune", "națiunea", "natiunea"]),
+        ("russian", "зелёный", ["зеленый", "зелёная", "зеленая"]),
+        ("spanish", "canción", ["cancion", "canciones", "CANCIÓN"]),
+        ("french", "élèves", ["eleves", "élève", "eleve"]),
+    ];
+    for (stemmer, word, forms) in cases {
+        everywhere(stemmer, json!({ "stemmer": stemmer }), &[word], |engine| {
+            for form in forms {
+                assert_eq!(found(engine, form), [1], "{stemmer} {form}");
+            }
+        });
+    }
+}
+
+#[test]
+fn letters_that_are_others_stay_others() {
+    let titles = ["мой", "мои", "か", "が", "мои\u{306}", "か\u{3099}"];
+    everywhere("letters", json!({ "stemmer": "none" }), &titles, |engine| {
+        let same =
+            [("мой", [1, 5]), ("мои\u{306}", [1, 5]), ("が", [4, 6]), ("か\u{3099}", [4, 6])];
+        for (typed, ids) in same {
+            assert_eq!(found(engine, typed), ids, "{typed}");
+        }
+        assert_eq!(found(engine, "мои"), [2]);
+        assert_eq!(found(engine, "か"), [3]);
+    });
+}

@@ -5,6 +5,7 @@
 - **Query operators:** default OR with proximity, explicit `AND`, exclusion (`-term` / `NOT`), field scopes (`@title`, `@code`, `@body`, `@(title,code)`), and match-all (`""` / `*`).
 - **Phrases, prefixes, substrings, and typos:** exact and slop phrases (`"a b"~3`), prefix (`pol*`), single and multi-term infix (`*sub*`, `*ab*|*cd*`, `*ab* *cd*`), edit-distance 1–2 fuzzy (`term~1`), correction of misspelled words (`correct_typos: true`), and "Did you mean" (`suggest_spelling: true`).
 - **18 stemmer languages + synonyms:** Snowball stemmers for European, Arabic, Tamil, and Turkish languages, plus `"none"` for exact SKU/admin matching and query-time synonyms.
+- **Accents make no difference:** `jose` finds `José`, and `josé` finds `Jose`. See [Accents](#accents).
 - **Fast filters, facets, and sorting:** `tenant_id` / `tenant_ids`, `status` / `statuses` / `exclude_statuses`, `category` / `categories` / `exclude_categories`, `year_min` / `year_max`, facet counts, and `relevance` / `year_*` / `id_*` sorting.
 - **Snippets, hydration, and explanations:** [the best part of the body and the whole title with their matches marked](#snippets-and-highlighted-titles) (`highlight: true`), one-round-trip `include_docs: true`, pagination (`offset`, `need_exact_total`), and `explain: true` score breakdowns.
 - **Live durability:** single-writer `writer.lock`, WAL updates, flushes and merges in the background, and zero-IPC shared-memory live reads.
@@ -20,6 +21,17 @@
 - **Every form of a matching word:** a prefix, substring or typo finds a word with every form of it, as a search without them does: `leavin*`, `*eaving*` and `leavinx~1` match `leaving`, so they also find documents that only have `leave`. One document with `leaving` anywhere in the index is enough for that, also one outside your filter. In a search of `@title` or `@code`, that document must have it in its title or code. `"stemmer": "none"` turns that off. So customers who share an index can sometimes tell that another one uses a certain word, though never see a document outside their filter. Give customers who must not learn even that an index each
 - **Fuzzy edit distance (`1..=2`):** `atendance~1` or `~atendance` (UTF-8 byte distance, max 63 bytes).
 - **Match-all (filter / facet / sort only):** `""` or `*`
+
+## Accents
+
+A word is the same with and without accents, in every language and every kind of search: `creme brulee`, `"crème brûlée"`, `cre*`, `*rul*` and `creme~1` all find `Crème brûlée`. There is nothing to set.
+
+- **What is shown stays as written:** documents, snippets, completions and corrected words have the accents of your documents.
+- **Letters without a plain form:** `ø` is read as `o`, `đ` as `d`, `ł` as `l`, `ı` as `i`, `ß` as `ss`, `æ` as `ae`, `œ` as `oe` and `þ` as `th`.
+- **German:** with `"stemmer": "german"`, `mueller` also finds `Müller`. This works for whole words, not for `muell*` or `*uell*`.
+- **Other scripts:** the accents of Greek, the vowel signs of Hebrew and Arabic and the stress marks of Russian do not count either, and `ё` is `е`. Marks that make another letter do count, such as those of `й`, `が` and the scripts of India.
+- **An exact spelling does not come first.** A search for `José` finds `Jose` too, in the order of all results, and a phrase in quotes does the same. Words that differ only in an accent, such as `año` and `ano`, are found together.
+- **Filters compare exactly:** `status` and `category` are keys, not text, so `"José"` and `"Jose"` are two values.
 
 ## Checking the syntax
 
@@ -105,10 +117,10 @@ One search can have up to `1,024` words or substrings, excluded words included. 
 
 `correct_typos: true` corrects misspelled words in a plain search, such as `atendance policy`. It is off unless a search asks for it.
 
-- **Which words:** those that no document in the index has, with at least six letters, all of them from a to z. Words with digits or accents, quoted phrases, excluded words, prefixes, substrings, `word~1` and words with synonyms stay as typed.
+- **Which words:** those that no document in the index has, with at least six letters, all of them from a to z once their accents are gone. Words with digits, quoted phrases, excluded words, prefixes, substrings, `word~1` and words with synonyms stay as typed.
 - **What a word is taken for:** a word one edit away, or two for words of eight letters or more, that starts with the same letter. Of several, the other words of the search choose: the one that shares more documents with them than chance would give. If none shares a document with them, the word stays as typed. A word on its own is taken for the most common one. Documents with an excluded word do not count.
-- **With a filter,** only documents that it allows count, and the word is one that such a document has, spelled as there. So customers who share an index never see a word that only others have.
-- **Show it on the page.** The response names each corrected word: `"corrected": [{ "word": "atendance", "taken_for": "attendance" }]`. Write "Showing results for attendance", and offer the search as typed, without the option. Without a correction there is no `corrected`.
+- **With a filter,** only documents that it allows count, and the word is one that such a document has. So customers who share an index never see a word that only others have.
+- **Show it on the page.** The response names each corrected word: `"corrected": [{ "word": "atendance", "taken_for": "attendance" }]`. `word` is as typed, in lower case, and `taken_for` has the accents that your documents mostly give it. Write "Showing results for attendance", and offer the search as typed, without the option. Without a correction there is no `corrected`.
 - **When not to use it:** where people search for names, product names or product codes. A right name that is missing from the index can be taken for a word that looks like it. In our test with 7,605 questions and claims that people wrote, 80 were corrected, 14 of them wrongly, about 1 in 6. We chose the rules about the first letter and the length of a word on these same searches, so the share can be higher on yours.
 - **Limits:** the first three misspelled words of a search are corrected, and choosing takes at most 100 short searches of one or two words, however long the search is. Where that is not enough, a word stays as typed.
 - **Cost:** a search without the option costs the same as before. A corrected one looks at several words more: on 10,000,000 documents it took 1.5 to 1.7 times as long as the same search spelled right. The first correction for each first letter also reads that part of the word list: 6 ms and 3 to 13 MiB of memory there, and 2 ms and 3 MiB on 290,000 forum posts.
@@ -136,6 +148,7 @@ await products.complete("enamel mu", { limit: 5, filter: { account_id: 7 } }); /
 
 - **Everywhere:** `complete(q, { limit, filter })` in TypeScript, Python, PHP and Go, in process and over HTTP, returns a list of texts. `GET` and `POST /indexes/:name/complete` answer `{ "completions": ["attendance policy", ...] }`. In a route of `talonsearch/handler`, add `complete=true` to a search: `/api/search?q=attendance+pol&complete=true`. Your `authorize` applies to it.
 - **Which words:** only the last word is completed, from two letters on, and the rest stays as typed. After a space there is nothing to complete. `limit` is 5 when left out, and 20 at most. A word that is typed in full is not in the list. Of the forms of a word, such as `policy` and `policies`, one is shown, because a search for either finds the same.
+- **Accents:** `cre` and `crè` are both completed to `crème`. When documents have both `creme` and `crème`, `cre` gives the more common one, and `crè` the one with the accent.
 - **Order:** first the words that most documents have, of those that the filter allows. The words before stay as typed and decide nothing, so a completion can find no document that has all of its words.
 - **Filters:** a completion is always a word that stands, in that form, in a document that the filter allows. So nobody is shown a word that only another customer has.
 - **Not completed:** a search that starts with `@field`, and a word with `*` or `~` after it.

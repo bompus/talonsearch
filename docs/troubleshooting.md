@@ -48,6 +48,10 @@ IDs are whole numbers unless the index is made for text. For IDs such as `a-1`, 
 
 You changed a setting in `talonsearch.json` after the index was made, and the message names the setting. Settings are fixed when an index is created. Delete the folder that the message names and import the data again. For an index with a `source`, run `talonsearch sync <index> --rebuild` instead.
 
+### `the index has format ..., and this version of TalonSearch reads only format ...`
+
+The index was made by an older or a newer version of TalonSearch, which divides texts into words in another way. Searches would miss documents, so it is not opened. Build it again from its documents. With a `source`, run `talonsearch sync --rebuild <index>`. Without one, delete the folder of the index in `data_dir`, or the one that your program opens, and import or write the documents again.
+
 ### `the sync received no documents and would delete all ...`
 
 You asked to replace everything with an empty file or an empty query, which usually means that something went wrong before. Nothing was deleted. If the index should really be empty, add `--allow-empty` ([in your own program](documents.md#making-an-index-match-its-source): `allowEmpty`).

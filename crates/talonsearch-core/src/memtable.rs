@@ -2396,7 +2396,7 @@ mod tests {
                 word("happy", "happi", true),
                 word("leave", "leav", true),
                 word("leaving", "leav", false),
-                word("zürich", "zürich", false),
+                word("zurich", "zurich", false),
                 word("a", "a", false),
             ]
         );

@@ -1,0 +1,275 @@
+//! Takes the accents off letters, so that "Jose" finds "José", and makes one of the two ways to
+//! write such a letter: as one character, or as a letter and a mark.
+//!
+//! A mark goes when a letter without it is read as the same letter, as in Latin and Greek, and so do
+//! the vowel points of Hebrew and Arabic. It stays where it makes another letter: `й`, `が`, and the
+//! scripts of India and South East Asia. The tables are made by `tests/fold_tables.rs`.
+
+use crate::schema::StemmerMode;
+use std::borrow::Cow;
+use tables::{GREEK, GREEK_MORE, HEBREW, LATIN, LATIN_MORE, MARKS, PAIRS};
+
+#[rustfmt::skip]
+mod tables;
+
+/// Whether `c` goes on with a word: a letter, a digit, a mark on one, or a soft hyphen.
+#[inline]
+pub(crate) fn in_word(c: char) -> bool {
+    c.is_alphanumeric() || is_mark(c)
+}
+
+/// Marks, and the two characters that say how to join or break a word and are not seen.
+#[inline]
+pub(crate) fn is_mark(c: char) -> bool {
+    !c.is_ascii() && is_listed(c as u32)
+}
+
+#[cold]
+#[inline(never)]
+fn is_listed(c: u32) -> bool {
+    if c < 0x300 {
+        return c == 0xad;
+    }
+    let after = MARKS.partition_point(|&(_, last)| last < c);
+    c == 0x200d || MARKS.get(after).is_some_and(|&(first, _)| first <= c)
+}
+
+/// Marks that go: accents, and the vowel signs of Hebrew, Arabic and Syriac.
+fn is_dropped(c: char) -> bool {
+    matches!(
+        c as u32,
+        0xad | 0x200d
+            | 0x300..=0x36f
+            | 0x483..=0x487
+            | 0x591..=0x5bd
+            | 0x5bf
+            | 0x5c1..=0x5c2
+            | 0x5c4..=0x5c5
+            | 0x5c7
+            | 0x610..=0x61a
+            | 0x640
+            | 0x64b..=0x65f
+            | 0x670
+            | 0x6d6..=0x6dc
+            | 0x6df..=0x6e4
+            | 0x6e7..=0x6e8
+            | 0x6ea..=0x6ed
+            | 0x730..=0x74a
+            | 0x898..=0x89f
+            | 0x8ca..=0x8e1
+            | 0x8e3..=0x8ff
+            | 0x1ab0..=0x1aff
+            | 0x1dc0..=0x1dff
+            | 0x20d0..=0x20ff
+            | 0xfe00..=0xfe0f
+            | 0xfe20..=0xfe2f
+    )
+}
+
+/// The one character for `letter` with `mark`, if the letter keeps it.
+fn joined(letter: char, mark: char) -> Option<char> {
+    let (l, m) = (letter as u32, mark as u32);
+    // Korean syllables are put together by their number.
+    if (0x1100..0x1113).contains(&l) && (0x1161..0x1176).contains(&m) {
+        return char::from_u32(0xac00 + ((l - 0x1100) * 21 + m - 0x1161) * 28);
+    }
+    if (0xac00..0xd7a4).contains(&l) && (l - 0xac00) % 28 == 0 && (0x11a8..0x11c3).contains(&m) {
+        return char::from_u32(l + m - 0x11a7);
+    }
+    let at = PAIRS.binary_search_by(|p| (p.0, p.1).cmp(&(mark, letter))).ok()?;
+    Some(PAIRS[at].2)
+}
+
+/// The letter `c`, which is in lower case, without its accent.
+fn plain(c: char) -> char {
+    let at = |table: &[u8], from: u32| table[(c as u32 - from) as usize];
+    let latin = |l: u8| if l == b'.' { c } else { char::from(l) };
+    let greek = |l: u8| match l {
+        b'.' => c,
+        _ => char::from_u32(u32::from(l - b'A') + 0x3b1).unwrap_or(c),
+    };
+    match c {
+        'ǯ' => 'ʒ',
+        // The two small forms of sigma become one, because which of them a capital stands for depends
+        // on its place in the word.
+        'ς' => 'σ',
+        '\u{3d3}' | '\u{3d4}' => '\u{3d2}',
+        '\u{1fbe}' => 'ι',
+        'ѐ' | 'ё' => 'е',
+        'آ' | 'أ' | 'إ' => 'ا',
+        '\u{c0}'..'\u{240}' => latin(at(LATIN, 0xc0)),
+        '\u{1e00}'..'\u{1f00}' => latin(at(LATIN_MORE, 0x1e00)),
+        '\u{390}'..'\u{3d0}' => greek(at(GREEK, 0x390)),
+        '\u{1f00}'..'\u{2000}' => greek(at(GREEK_MORE, 0x1f00)),
+        '\u{fb1d}'..'\u{fb4f}' => HEBREW.iter().find(|p| p.0 == c).map_or(c, |p| p.1),
+        _ => c,
+    }
+}
+
+/// Whether `c` can be a mark on the letter before it. Letters of common scripts are not.
+fn may_be_mark(c: char) -> bool {
+    !matches!(c as u32, 0..=0xac | 0xae..=0x2ff | 0x370..0x483 | 0x5d0..0x5eb | 0x1e00..0x2000
+        | 0x3400..0xa000 | 0xac00..0xd7a4)
+}
+
+/// Adds `c`, a character in lower case, to `out`.
+pub(crate) fn push(out: &mut String, c: char) {
+    if may_be_mark(c) {
+        if let Some(whole) = out.chars().next_back().and_then(|last| joined(last, c)) {
+            out.pop();
+            out.push(whole);
+            return;
+        }
+        if is_dropped(c) {
+            return;
+        }
+    }
+    match c {
+        'ß' => out.push_str("ss"),
+        'æ' | 'ǽ' | 'ǣ' => out.push_str("ae"),
+        'œ' => out.push_str("oe"),
+        'þ' => out.push_str("th"),
+        'ĳ' => out.push_str("ij"),
+        _ => out.push(plain(c)),
+    }
+}
+
+/// `word` with `a`, `o` and `u` for `ae`, `oe` and `ue`, which is how `ä`, `ö` and `ü` are written without
+/// their dots. Not where the `u` is part of `au`, `eu` or `qu`, as in `bauen` and `quelle`.
+fn umlauts(word: &str) -> Cow<'_, str> {
+    if !["ae", "oe", "ue"].iter().any(|two| word.contains(two)) {
+        return Cow::Borrowed(word);
+    }
+    let mut out = String::with_capacity(word.len());
+    let mut before = [' '; 2];
+    for c in word.chars() {
+        let is_dots = c == 'e'
+            && (matches!(before[1], 'a' | 'o')
+                || before[1] == 'u' && !matches!(before[0], 'a' | 'e' | 'q'));
+        if !is_dots {
+            out.push(c);
+        }
+        before = [before[1], if is_dots { ' ' } else { c }];
+    }
+    Cow::Owned(out)
+}
+
+/// Endings that the rules for word endings look for with their accents, longer ones first. Only of the
+/// languages where a trial showed that leaving the accents out costs results, and only those that at
+/// least half of the words with such an ending have in ordinary texts.
+const ROMANIAN: [&str; 36] = [
+    "abilităţi",
+    "ivităţi",
+    "aţiune",
+    "ătoare",
+    "abilă",
+    "aseră",
+    "ativă",
+    "ească",
+    "ibilă",
+    "icală",
+    "ităţi",
+    "itivă",
+    "ându",
+    "aţia",
+    "aţie",
+    "eaţi",
+    "ează",
+    "eşte",
+    "eşti",
+    "iaţi",
+    "istă",
+    "işti",
+    "oasă",
+    "seşi",
+    "urăm",
+    "ând",
+    "ară",
+    "aşi",
+    "ată",
+    "aţi",
+    "eţi",
+    "ică",
+    "ită",
+    "iţi",
+    "uşi",
+    "ăm",
+];
+const HUNGARIAN: [&str; 16] = [
+    "ánként", "enként", "képpen", "ájuk", "ként", "képp", "ánk", "ból", "énk", "ért", "nál", "nél",
+    "ról", "tól", "ük", "ül",
+];
+const TURKISH: [&str; 8] = ["ları", "dım", "miş", "muş", "tın", "tün", "nı", "tü"];
+
+/// `word`, which has no accents, with those of its ending that the rules for word endings look for.
+pub(crate) fn with_ending(word: &str, mode: StemmerMode) -> Cow<'_, str> {
+    let endings: &[&str] = match mode {
+        StemmerMode::German => return umlauts(word),
+        StemmerMode::Romanian => &ROMANIAN,
+        StemmerMode::Hungarian => &HUNGARIAN,
+        StemmerMode::Turkish => &TURKISH,
+        _ => return Cow::Borrowed(word),
+    };
+    let found = endings.iter().find_map(|ending| {
+        // Every letter of an ending stands for one byte of the word.
+        let start = word.len().checked_sub(ending.chars().count()).filter(|&at| at > 1)?;
+        let bare = ending.chars().map(plain);
+        let fits = bare.eq(word.as_bytes()[start..].iter().map(|&b| char::from(b)));
+        fits.then(|| [&word[..start], ending].concat())
+    });
+    found.map_or(Cow::Borrowed(word), Cow::Owned)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{in_word, is_dropped};
+    use crate::analyzer::lowercase;
+    use unicode_general_category::{get_general_category, GeneralCategory as G};
+    use unicode_normalization::UnicodeNormalization;
+
+    fn all() -> impl Iterator<Item = char> {
+        (0..=0x10_ffff).filter_map(char::from_u32)
+    }
+
+    #[test]
+    fn a_letter_is_the_same_in_one_character_or_several() {
+        let differs = |c: &char| {
+            let word = format!("x{c}");
+            let folded = lowercase(&word);
+            lowercase(&word.nfd().collect::<String>()) != folded
+                || lowercase(&word.nfc().collect::<String>()) != folded
+                || lowercase(&folded) != folded
+        };
+        // Second numbers for Chinese characters, from old character sets, stay apart.
+        let is_second = |c: char| matches!(c as u32, 0x374 | 0xf900..0xfb00 | 0x2f800..0x2fa20);
+        let letters = all().filter(|&c| c.is_alphanumeric() && !is_second(c));
+        let wrong: String = letters.filter(differs).collect();
+        assert_eq!(wrong, "");
+    }
+
+    #[test]
+    fn latin_and_greek_letters_lose_every_mark() {
+        for c in all().filter(|c| c.is_alphanumeric()) {
+            let mut parts = c.nfd();
+            let first = parts.next().unwrap();
+            if first.is_ascii() || ('α'..='ω').contains(&first) {
+                let want = lowercase(&first.to_string());
+                assert_eq!(lowercase(&c.to_string()), want, "{c:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_word_goes_on_with_every_mark() {
+        for c in all().filter(|&c| c < '\u{e0000}') {
+            let mark = matches!(
+                get_general_category(c),
+                G::NonspacingMark | G::SpacingMark | G::EnclosingMark
+            );
+            let hidden = matches!(c, '\u{ad}' | '\u{200d}');
+            let unassigned = get_general_category(c) == G::Unassigned;
+            assert!(unassigned || in_word(c) == (mark || hidden || c.is_alphanumeric()), "{c:?}");
+            assert!(!is_dropped(c) || mark || hidden || c == '\u{640}' || unassigned, "{c:?}");
+        }
+    }
+}

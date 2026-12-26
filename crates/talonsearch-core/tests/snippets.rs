@@ -1,8 +1,9 @@
 //! The marks in snippets and titles, for every kind of search, in memory and in segments.
 
 use std::path::PathBuf;
+use talonsearch_core::analyzer::{lowercase, words, Analyzer};
 use talonsearch_core::{
-    DocInput, IndexSchema, Mapped, ParsedSearchRequest, SearchHit, TalonEngine,
+    DocInput, IndexSchema, Mapped, ParsedSearchRequest, SearchHit, StemmerMode, TalonEngine,
 };
 
 struct TempDir(PathBuf);
@@ -168,7 +169,7 @@ impl Dice {
     }
 
     fn text(&mut self, words: usize) -> String {
-        const WORDS: [&str; 20] = [
+        const WORDS: [&str; 28] = [
             "leave",
             "leaves",
             "Policy",
@@ -179,6 +180,14 @@ impl Dice {
             "paid",
             "naïve",
             "e\u{301}te\u{301}",
+            "École",
+            "ecole",
+            "E\u{301}cole",
+            "Müller",
+            "Mueller",
+            "Mu\u{308}llers",
+            "हिन्दी",
+            "co\u{ad}op",
             "İstanbul",
             "STRASSE",
             "24.5",
@@ -249,6 +258,11 @@ fn random_searches_mark_pieces_of_the_texts_they_find() {
         "i̇stanbul",
         "straße | strasse",
         "é",
+        "ÉCOLE",
+        "e\u{301}c*",
+        "*çol*",
+        "\"école müller\"",
+        "हिन्दी",
     ];
     let mut before: Vec<Vec<(u64, String, String)>> = Vec::new();
     for merged in [false, true] {
@@ -299,5 +313,133 @@ fn random_searches_mark_pieces_of_the_texts_they_find() {
             let found = before.iter().filter(|hits| hits.len() > 10).count();
             assert!(found > 15, "{found}");
         }
+    }
+}
+
+type Fits<'a> = Box<dyn Fn(&str) -> bool + 'a>;
+
+/// `text` with a mark around every word that `fits`, worked out one word at a time.
+fn with_marks(text: &str, fits: impl Fn(&str) -> bool) -> String {
+    let (mut out, mut at) = (String::new(), 0);
+    for word in words(text).filter(|word| fits(word)) {
+        let start = word.as_ptr().addr() - text.as_ptr().addr();
+        out = out + &text[at..start] + "<mark>" + word + "</mark>";
+        at = start + word.len();
+    }
+    out + &text[at..]
+}
+
+#[test]
+fn every_word_that_matches_is_marked_whole_however_its_accents_are_written() {
+    for stemmer in [StemmerMode::English, StemmerMode::German, StemmerMode::None] {
+        let dir = TempDir::new(&format!("accents_{stemmer:?}"));
+        let schema = IndexSchema { stemmer, ..IndexSchema::default() };
+        let engine = TalonEngine::create_empty(&dir.0, schema).unwrap();
+        let mut dice = Dice(11);
+        let docs: Vec<DocInput> =
+            (1..=200).map(|id| doc(id, &dice.text(12), "", &dice.text(60))).collect();
+        engine.upsert_batch_live(docs[..100].to_vec()).unwrap();
+        engine.flush_l0(1).unwrap();
+        engine.upsert_batch_live(docs[100..].to_vec()).unwrap();
+        let analyzer = Analyzer::new(stemmer);
+        let mut marked = 0;
+        for word in [
+            "école",
+            "E\u{301}COLE",
+            "ecole",
+            "mueller",
+            "müller",
+            "muller",
+            "été",
+            "हिन्दी",
+            "coop",
+        ] {
+            let stem = analyzer.stem_owned(word);
+            let start = lowercase(&word.chars().take(3).collect::<String>());
+            let part = lowercase(&word.chars().skip(1).collect::<String>());
+            let searches: [(String, Fits<'_>); 4] = [
+                (word.to_owned(), Box::new(|w| analyzer.stem_owned(w) == stem)),
+                (
+                    format!("{word} paid"),
+                    Box::new(|w| [&stem, "paid"].contains(&analyzer.stem_owned(w).as_str())),
+                ),
+                (format!("{start}*"), Box::new(|w| lowercase(w).starts_with(&start))),
+                (format!("*{part}*"), Box::new(|w| lowercase(w).contains(&part))),
+            ];
+            for (query, fits) in searches {
+                let all = ParsedSearchRequest { limit: 200, ..ParsedSearchRequest::default() };
+                for hit in search_with(&engine, &query, all) {
+                    let title = hit.highlighted_title.unwrap_or_default();
+                    let whole = &docs[hit.id as usize - 1].title;
+                    // A pattern finds each form of a word, and marks those that fit it.
+                    assert_eq!(title, with_marks(whole, &fits), "{stemmer:?} {query}");
+                    let snippet = hit.snippet.unwrap_or_default();
+                    assert_eq!(snippet, with_marks(&unmarked(&snippet), &fits), "{query}");
+                    marked += title.matches("<mark>").count();
+                }
+            }
+        }
+        assert!(marked > 500, "{marked}");
+    }
+}
+
+#[test]
+fn a_part_of_a_long_word_is_marked_with_all_its_accents() {
+    let dir = TempDir::new("parts");
+    let schema = IndexSchema { stemmer: StemmerMode::None, ..IndexSchema::default() };
+    let engine = TalonEngine::create_empty(&dir.0, schema).unwrap();
+    // Longer than the snippet, or in a script without spaces.
+    let long = "straßenbahnha\u{308}ltestellenüberdachungsträger";
+    let titles = [long, "น้ำดื่มสะอาด", "東京か\u{3099}くせい館", "ÉÉcafé公園", "하\u{11ab}국公"];
+    for (id, title) in (1..).zip(titles) {
+        engine.upsert_live(doc(id, title, "", "")).unwrap();
+    }
+    for flush in [false, true] {
+        if flush {
+            engine.flush_l0(1).unwrap();
+        }
+        for (query, title) in [
+            ("*haltes*", "straßenbahn<mark>ha\u{308}ltes</mark>tellenüberdachungsträger"),
+            ("*sse*", "stra<mark>ße</mark>nbahnha\u{308}ltestellenüberdachungsträger"),
+            ("*trager*", "straßenbahnha\u{308}ltestellenüberdachungs<mark>träger</mark>"),
+            ("strass*", "<mark>straß</mark>enbahnha\u{308}ltestellenüberdachungsträger"),
+            // The marks of a letter stay with it.
+            ("*ดื*", "น้ำ<mark>ดื่</mark>มสะอาด"),
+            ("*ื่ม*", "น้ำ<mark>ดื่ม</mark>สะอาด"),
+            ("*がく*", "東京<mark>か\u{3099}く</mark>せい館"),
+            ("*か\u{3099}く*", "東京<mark>か\u{3099}く</mark>せい館"),
+            ("*cafe*", "ÉÉ<mark>café</mark>公園"),
+            ("*한*", "<mark>하\u{11ab}</mark>국公"),
+        ] {
+            let asked =
+                ParsedSearchRequest { snippet_chars: Some(24), ..ParsedSearchRequest::default() };
+            let hits = search_with(&engine, query, asked);
+            let shown: Vec<_> = hits.into_iter().filter_map(|h| h.highlighted_title).collect();
+            assert_eq!(shown, [title], "{query}");
+        }
+    }
+}
+
+#[test]
+fn a_letter_in_html_is_found_and_marked_however_it_is_written() {
+    let dir = TempDir::new("html");
+    let schema = serde_json::json!({ "html": ["body"] });
+    let engine =
+        TalonEngine::create_empty(&dir.0, serde_json::from_value(schema).unwrap()).unwrap();
+    let body = "<p>cr&egrave;me <b>caf&eacute;</b> cafe&#769; Mu&#x308;sli</p>";
+    engine
+        .upsert_batch_live(
+            engine
+                .mapper()
+                .parse_docs(serde_json::json!([{ "id": 1, "body": body }]).to_string().as_bytes())
+                .unwrap(),
+        )
+        .unwrap();
+    for (query, want) in [
+        ("cafe", "crème <mark>café</mark> <mark>cafe\u{301}</mark> Mu\u{308}sli"),
+        ("\"café müsli\"", "crème café <mark>cafe\u{301} Mu\u{308}sli</mark>"),
+        ("cre*", "<mark>crème</mark> café cafe\u{301} Mu\u{308}sli"),
+    ] {
+        assert_eq!(search(&engine, query)[0].snippet.as_deref(), Some(want), "{query}");
     }
 }

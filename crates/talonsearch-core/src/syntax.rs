@@ -170,7 +170,7 @@ pub(crate) fn check(text: &str, req: &SearchRequest, mapper: &DocMapper) -> Resu
             let inner = token.strip_prefix('*').and_then(|t| t.strip_suffix('*'));
             return wrong(
                 token,
-                if inner.is_some_and(|i| i.len() == 1) {
+                if inner.is_some_and(|i| i.chars().count() == 1) {
                     "a part of a word needs two letters or more"
                 } else {
                     "`mug*` stands alone in a search, and with `*mug*` every word is written so"
@@ -179,7 +179,7 @@ pub(crate) fn check(text: &str, req: &SearchRequest, mapper: &DocMapper) -> Resu
         }
         let word = token.trim_matches(['*', '~']);
         let word = if is_typo { word.split('~').next().unwrap_or(word) } else { word };
-        if !excluded && (is_typo || is_part) && !word.chars().all(char::is_alphanumeric) {
+        if !excluded && (is_typo || is_part) && !word.chars().all(crate::fold::in_word) {
             return wrong(token, "with `*` or `~`, a word has letters and digits only");
         }
         if token == "*" && !matches!(req.query, QueryKind::MatchAll) {

@@ -9,7 +9,7 @@ use super::{
     DocPacker, Lists, MergeKey, MmapSegment, OlderDict, SegmentMeta, SegmentTombstones, WordRef,
     WordTable,
 };
-use crate::analyzer::{Analyzer, WORD_RULES};
+use crate::analyzer::Analyzer;
 use crate::block_zstd::PackDict;
 use crate::codec::{
     decode_block_docs, extract_doc_positions, prepare_block_positions, BlockHeader,
@@ -47,13 +47,10 @@ pub(super) fn build(
     let Some(parts) = Part::all(sources, keys, span) else {
         return Ok(None);
     };
-    let is_current = |part: &Part<'_>| part.segment.meta.word_rules == WORD_RULES;
     let docs: usize = parts.iter().map(|part| part.places.len()).sum();
     // The lists of all documents are read, also of those that go. A `WordRef` counts the parts in 16
     // bits.
-    let can_merge = docs - keys.len() <= keys.len() / 2
-        && u16::try_from(parts.len()).is_ok()
-        && parts.iter().all(is_current);
+    let can_merge = docs - keys.len() <= keys.len() / 2 && u16::try_from(parts.len()).is_ok();
     if !can_merge {
         return Ok(None);
     }

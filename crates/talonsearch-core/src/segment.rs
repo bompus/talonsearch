@@ -2910,6 +2910,13 @@ impl MmapSegment {
     pub fn open(index_dir: &Path) -> io::Result<Self> {
         let meta: SegmentMeta = serde_json::from_slice(&fs::read(index_dir.join("meta.json"))?)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        if meta.word_rules != WORD_RULES {
+            let why = format!(
+                "the index has format {}, and this version of TalonSearch reads only format {WORD_RULES}; build the index again from its documents",
+                meta.word_rules
+            );
+            return Err(io::Error::new(io::ErrorKind::InvalidData, why));
+        }
 
         #[expect(unsafe_code, reason = "read-only mmap of immutable segment files")]
         let (
@@ -3651,17 +3658,20 @@ mod tests {
     }
 
     #[test]
-    fn a_merge_splits_the_texts_of_segments_with_other_words() {
-        let (sources, built) = sources_with("rules", 100..300);
-        let path = sources.dir.join("seg_0/meta.json");
-        let meta = std::fs::read_to_string(&path).unwrap();
-        let of_older = meta.replace("\"word_rules\": 1", "\"word_rules\": 0");
-        assert_ne!(meta, of_older);
-        std::fs::write(&path, of_older).unwrap();
-        // As an older program could have written it: another word in the place of each spelling.
-        std::fs::copy(sources.dir.join("built/dict.zst"), sources.dir.join("seg_0/dict.zst"))
-            .unwrap();
-        assert_same_files(&built, &merge_again(&sources), "older words");
+    fn a_segment_with_the_words_of_another_version_is_refused() {
+        let (sources, _) = sources_with("rules", 0..10);
+        let dir = sources.dir.join("seg_0");
+        let meta = std::fs::read_to_string(dir.join("meta.json")).unwrap();
+        let ours = format!("\"word_rules\": {}", super::WORD_RULES);
+        let newer = format!("\"word_rules\": {}", super::WORD_RULES + 1);
+        // The first versions did not write one.
+        for other in ["\"word_rules\": 1", &newer, "\"word\": 0"] {
+            assert!(meta.contains(&ours));
+            std::fs::write(dir.join("meta.json"), meta.replace(&ours, other)).unwrap();
+            let refused = MmapSegment::open(&dir).unwrap_err();
+            assert_eq!(refused.kind(), std::io::ErrorKind::InvalidData);
+            assert!(refused.to_string().contains("build the index again"), "{refused}");
+        }
     }
 
     #[test]

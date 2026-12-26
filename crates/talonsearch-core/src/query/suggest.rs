@@ -34,13 +34,13 @@ pub(super) fn did_you_mean(
         QueryKind::Terms { terms: t, require_all: all, field_mask: fields, .. }
             if fields == *field_mask
                 && (all == *require_all || terms.len() == 1)
-                && terms.iter().map(|t| lowercase(t)).eq(t.iter().cloned()) => {}
+                && terms.iter().map(|t| lowercase(t)).eq(t.iter().map(|t| lowercase(t))) => {}
         _ => return None,
     }
     let mut text = typed.clone().into_owned();
     for word in words.into_iter().rev() {
         let lower = lowercase(word);
-        if let Some(c) = corrected.iter().find(|c| c.word == lower) {
+        if let Some(c) = corrected.iter().find(|c| lowercase(&c.word) == lower) {
             // Only the names of fields, at the start, can differ between `typed` and `read`.
             let to_end = read.len() - (word.as_ptr().addr() - read.as_ptr().addr());
             let start = typed.len() - to_end;

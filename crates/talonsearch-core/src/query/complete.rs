@@ -7,16 +7,19 @@
 use super::cursor::{PostingCursor, ScoredMeta};
 use super::filter::resolve_filter_cached;
 use super::{Part, PARALLEL_SEG_THRESHOLD};
-use crate::analyzer::{irregular_singulars, is_irregular_plural, lowercase, Analyzer};
+use crate::analyzer::{
+    irregular_singulars, is_irregular_plural, lowercase, with_lower, words, Analyzer,
+};
 use crate::dict::{TermMeta, TermStringCache};
 use crate::doc::{DocInput, FilterSpec};
+use crate::fold::in_word;
 use crate::memtable::L0Memtable;
 use crate::schema::{IndexSchema, StemmerMode};
 use crate::segment::{CachedFilter, MmapSegment, SegmentTombstones};
 use bitpacking::{BitPacker, BitPacker4x};
 use rayon::prelude::*;
 use roaring::RoaringBitmap;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 use std::sync::Arc;
@@ -261,12 +264,31 @@ type Forms = FxHashMap<String, FxHashMap<String, u32>>;
 
 fn read_forms(doc: &DocInput, typed: &str, analyzer: Analyzer, forms: &mut Forms) {
     for text in [&doc.title, &doc.code, &doc.body] {
-        Analyzer::tokenize_raw_lower(text, |word, _| {
-            if word.len() > typed.len() && word.starts_with(typed) {
-                let known = forms.entry(analyzer.stem_lower(word).into_owned()).or_default();
-                *known.entry(word.to_owned()).or_default() += 1;
-            }
-        });
+        for written in words(text) {
+            with_lower(written, |word| {
+                if word.len() > typed.len() && word.starts_with(typed) {
+                    let known = forms.entry(analyzer.stem_lower(word).into_owned()).or_default();
+                    *known.entry(written.to_lowercase()).or_default() += 1;
+                }
+            });
+        }
+    }
+}
+
+/// The start of a word as it was typed, and without its accents.
+struct Accents<'a> {
+    plain: &'a str,
+    typed: String,
+}
+
+impl Accents<'_> {
+    /// 0 for a word that has the accents that were typed, 1 for one that has some there, and 2 for one
+    /// without. Someone who types none can mean any.
+    fn fit(&self, word: &str) -> u8 {
+        if self.typed == self.plain || word.starts_with(&self.typed) {
+            return 0;
+        }
+        1 + u8::from(word.starts_with(self.plain))
     }
 }
 
@@ -278,8 +300,9 @@ pub(crate) fn complete<'a>(
     filter: &FilterSpec,
     limit: usize,
 ) -> Vec<String> {
-    let before = q.trim_end_matches(char::is_alphanumeric);
+    let before = q.trim_end_matches(in_word);
     let typed = lowercase(&q[before.len()..]);
+    let accents = Accents { plain: &typed, typed: q[before.len()..].to_lowercase() };
     // A word can be missing in the field that `@title` asks for.
     if typed.chars().nth(1).is_none()
         || typed.len() > MAX_TYPED
@@ -346,6 +369,8 @@ pub(crate) fn complete<'a>(
     // Each segment names its most common words, and counts those that the others have named. A word
     // that nobody has named can still be more common than these over all, so more are named until none can.
     let (mut forms, mut counts) = (Forms::default(), 0);
+    // Those of which no document that is read has the accents that were typed.
+    let mut others: FxHashSet<String> = FxHashSet::default();
     loop {
         for (i, (stem, n, places)) in
             named.into_iter().enumerate().flat_map(|(i, l)| l.into_iter().map(move |w| (i, w)))
@@ -436,7 +461,9 @@ pub(crate) fn complete<'a>(
             let mut places: Vec<_> = known.places.iter().collect();
             places.sort_by_key(|(nth, _)| *nth);
             for &&(_, (index, segment, doc)) in places.iter().take(PLACES) {
-                if forms.contains_key(stem) {
+                let fits =
+                    |known: &FxHashMap<String, u32>| known.keys().any(|w| accents.fit(w) == 0);
+                if others.contains(stem) || forms.get(stem).is_some_and(fits) {
                     break;
                 }
                 let doc = match parts[index].segments.get(segment) {
@@ -447,9 +474,14 @@ pub(crate) fn complete<'a>(
                     read_forms(&doc, &typed, analyzer, &mut forms);
                 }
             }
-            // The most common form, and of two equally common ones the shorter.
+            // One with the accents that were typed, of those the most common form, and of two equally
+            // common ones the shorter.
             let known = forms.get(stem).into_iter().flatten();
-            let best = known.min_by_key(|(word, n)| (Reverse(**n), word.len(), *word));
+            let best =
+                known.min_by_key(|(word, n)| (accents.fit(word), Reverse(**n), word.len(), *word));
+            if best.is_some_and(|(word, _)| accents.fit(word) > 0) {
+                others.insert(stem.clone());
+            }
             out.extend(best.map(|(word, _)| format!("{before}{word}")));
             if out.len() == limit {
                 break;

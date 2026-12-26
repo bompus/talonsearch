@@ -80,6 +80,14 @@ function licenseFiles(p: Package): string[] {
   return choice && mit.length > 0 ? mit : files;
 }
 
+function readLicense(name: string): string {
+  return fs
+    .readFileSync(name, "utf8")
+    .replaceAll("\r\n", "\n")
+    .replaceAll(/[ \t]+$/gm, "")
+    .replace(/^\n+|\n+$/g, "");
+}
+
 // The standard library is in every program too, and is not a crate that Cargo lists.
 const MIT = `Permission is hereby granted, free of charge, to any
 person obtaining a copy of this software and associated
@@ -135,6 +143,10 @@ const texts = new Map([
     `Copyright (c) WHATWG (Apple, Google, Mozilla, Microsoft)\n\n${WHATWG}`,
     ["The names of signs in the HTML standard"],
   ],
+  [
+    readLicense(path.join(root, "crates/talonsearch-core/src/fold/LICENSE-UNICODE")),
+    ["The Unicode Character Database, from which the tables of accents are made"],
+  ],
 ]);
 const crates = [...linked]
   .map((id) => packages.get(id))
@@ -147,11 +159,7 @@ for (const p of crates) {
     throw new Error(`${name} (${p.license}) has no license file; add its text to this script`);
   }
   for (const f of files) {
-    const text = fs
-      .readFileSync(f, "utf8")
-      .replaceAll("\r\n", "\n")
-      .replaceAll(/[ \t]+$/gm, "")
-      .replace(/^\n+|\n+$/g, "");
+    const text = readLicense(f);
     texts.set(text, [...new Set([...(texts.get(text) ?? []), name])]);
   }
 }

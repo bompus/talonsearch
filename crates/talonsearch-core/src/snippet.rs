@@ -1,5 +1,9 @@
 //! Cuts the best piece out of a text, at whole words, and marks what was found in it.
 
+use crate::analyzer::push_indexed;
+use crate::fold::is_mark;
+use std::ops::Range;
+
 /// The longest and shortest snippet that can be asked for, in characters.
 const MAX_CHARS: usize = 4096;
 const MIN_CHARS: usize = 24;
@@ -251,9 +255,40 @@ fn goes_on(c: char) -> bool {
         | '\u{1038}'
         | '\u{17b6}'
         | '\u{17be}'..='\u{17c8}' => true,
-        // For letters that are not ASCII, this escapes just those that extend others and those that
-        // cannot be seen.
-        _ => c.escape_debug().len() > 1,
+        // For letters that are not ASCII, `escape_debug` escapes just those that extend others and those
+        // that cannot be seen.
+        _ => is_mark(c) || c.escape_debug().len() > 1,
+    }
+}
+
+/// Where each letter of a word starts, as written and in the form that is indexed. That form lacks
+/// accents, so it can be shorter or longer. A letter has all its marks with it.
+pub(crate) struct Letters {
+    starts: Vec<(usize, usize)>,
+    len: usize,
+}
+
+impl Letters {
+    pub(crate) fn of(word: &str) -> Self {
+        let mut starts = Vec::new();
+        let mut indexed = String::with_capacity(word.len());
+        let mut before = None;
+        for (at, c) in word.char_indices() {
+            if before.is_none_or(|before| cut_between(before, c) != Cut::Never) {
+                starts.push((at, indexed.len()));
+            }
+            push_indexed(&mut indexed, c);
+            before = Some(c);
+        }
+        Self { starts, len: word.len() }
+    }
+
+    /// The bytes of the word as written that have the letters of `place`, which is one in the form that
+    /// is indexed.
+    pub(crate) fn as_written(&self, place: &Range<usize>) -> Range<usize> {
+        let first = self.starts.partition_point(|&(_, start)| start <= place.start);
+        let end = self.starts.partition_point(|&(_, start)| start < place.end);
+        self.starts[first.saturating_sub(1)].0..self.starts.get(end).map_or(self.len, |s| s.0)
     }
 }
 

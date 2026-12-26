@@ -1,3 +1,4 @@
+use crate::fold::{self, in_word};
 use crate::schema::StemmerMode;
 use rust_stemmers::{Algorithm, Stemmer};
 use rustc_hash::FxHasher;
@@ -11,10 +12,9 @@ thread_local! {
     static EXTRA_STEMMER: RefCell<Option<(StemmerMode, Stemmer)>> = const { RefCell::new(None) };
 }
 
-/// Which rules made the words of a segment. A merge takes over the word lists of segments with the
-/// same number, and splits the texts of others again. Raise it with every change of the words or stems
-/// that a text gives.
-pub(crate) const WORD_RULES: u32 = 1;
+/// Which rules made the words of a segment. One with another number is not opened, because a search
+/// would miss words in it. Raise it with every change of the words or stems that a text gives.
+pub(crate) const WORD_RULES: u32 = 2;
 
 /// Longest word that `RecentStems` keeps, in bytes.
 const STEM_CACHE_WORD: usize = 23;
@@ -88,13 +88,50 @@ fn snowball_algorithm(mode: StemmerMode) -> Option<Algorithm> {
     }
 }
 
-/// The form of a word that is indexed and searched. The two small forms of the Greek sigma become
-/// one, because which of them a capital stands for depends on its place in the word.
+/// The form of a word that is indexed and searched: in lower case and without accents.
+#[inline]
 pub fn lowercase(text: &str) -> String {
     if text.is_ascii() {
-        return text.to_ascii_lowercase();
+        text.to_ascii_lowercase()
+    } else {
+        without_accents(text)
     }
-    text.chars().flat_map(char::to_lowercase).map(|c| if c == 'ς' { 'σ' } else { c }).collect()
+}
+
+/// Adds `c`, a character of a word as written, to the form of it that is indexed.
+pub(crate) fn push_indexed(out: &mut String, c: char) {
+    if c.is_ascii() {
+        out.push(c.to_ascii_lowercase());
+    } else {
+        c.to_lowercase().for_each(|c| fold::push(out, c));
+    }
+}
+
+/// Apart from the way of plain text, which stays short.
+#[cold]
+#[inline(never)]
+fn without_accents(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    text.chars().for_each(|c| push_indexed(&mut out, c));
+    // Marks alone are kept, so that every word has a text.
+    if out.is_empty() {
+        return text.to_owned();
+    }
+    out
+}
+
+/// `text` in lower case and otherwise as written.
+#[inline]
+pub(crate) fn as_typed(text: &str) -> String {
+    #[cold]
+    fn other(text: &str) -> String {
+        text.to_lowercase()
+    }
+    if text.is_ascii() {
+        text.to_ascii_lowercase()
+    } else {
+        other(text)
+    }
 }
 
 /// How many bytes the first character of `text` takes, or 0 when it belongs to a word.
@@ -103,9 +140,34 @@ fn non_word_len(text: &str) -> usize {
     text.chars().next().filter(|c| !c.is_alphanumeric()).map_or(0, char::len_utf8)
 }
 
+/// Whether the first character of `text` belongs to the word before it.
+#[cold]
+fn word_goes_on(text: &str) -> bool {
+    text.starts_with(in_word)
+}
+
 /// The word that `text` starts with.
 fn first_word(text: &str) -> &str {
-    text.split(|c: char| !c.is_alphanumeric()).next().unwrap_or(text)
+    text.split(|c: char| !in_word(c)).next().unwrap_or(text)
+}
+
+/// The words of `text` as written.
+pub fn words(text: &str) -> impl Iterator<Item = &str> {
+    let mut rest = text;
+    std::iter::from_fn(move || {
+        let bytes = rest.as_bytes();
+        let start = bytes.iter().position(|b| b.is_ascii_alphanumeric() || !b.is_ascii())?;
+        let len = bytes[start..].iter().position(|b| !b.is_ascii_alphanumeric());
+        let end = len.map_or(bytes.len(), |len| start + len);
+        let word = if bytes.get(end).is_none_or(u8::is_ascii) {
+            &rest[start..end]
+        } else {
+            // No word starts with a mark.
+            first_word(rest[start..].trim_start_matches(|c: char| !c.is_alphanumeric()))
+        };
+        rest = &rest[word.as_ptr().addr() - rest.as_ptr().addr() + word.len()..];
+        (!word.is_empty()).then_some(word)
+    })
 }
 
 /// Zero-allocation handle to the thread-local stemmer (or no-op in `StemmerMode::None`).
@@ -163,8 +225,13 @@ impl Analyzer {
             if slot.as_ref().is_none_or(|(m, _)| *m != self.mode) {
                 *slot = Some((self.mode, Stemmer::create(alg)));
             }
-            let stemmed = slot.as_ref().unwrap().1.stem(lower);
-            f(stemmed.as_ref())
+            let word = fold::with_ending(lower, self.mode);
+            let stemmed = slot.as_ref().unwrap().1.stem(&word);
+            if stemmed.is_ascii() {
+                f(stemmed.as_ref())
+            } else {
+                f(&lowercase(&stemmed))
+            }
         })
     }
 
@@ -184,20 +251,7 @@ impl Analyzer {
                 }
             });
         }
-        let Some(alg) = snowball_algorithm(self.mode) else {
-            return Cow::Borrowed(lower);
-        };
-        EXTRA_STEMMER.with(|cell| {
-            let mut slot = cell.borrow_mut();
-            if slot.as_ref().is_none_or(|(m, _)| *m != self.mode) {
-                *slot = Some((self.mode, Stemmer::create(alg)));
-            }
-            match slot.as_ref().unwrap().1.stem(lower) {
-                Cow::Borrowed(s) if s.len() == lower.len() => Cow::Borrowed(lower),
-                Cow::Borrowed(s) => Cow::Owned(s.to_owned()),
-                Cow::Owned(o) => Cow::Owned(o),
-            }
-        })
+        Cow::Owned(self.with_new_stem(lower, str::to_owned))
     }
 
     #[inline]
@@ -237,7 +291,7 @@ impl Analyzer {
             let start = i;
             while i < len {
                 let c = bytes[i];
-                if c >= 0x80 && non_word_len(&text[i..]) == 0 {
+                if c >= 0x80 && word_goes_on(&text[i..]) {
                     let word = first_word(&text[start..]);
                     cb(&lowercase(word), pos);
                     pos += 1;
@@ -495,7 +549,7 @@ pub(crate) fn for_each_token_span(text: &str, mut cb: impl FnMut(usize, usize, u
         let mut in_tok = false;
         let mut s = 0usize;
         for (bi, ch) in text.char_indices() {
-            if ch.is_alphanumeric() {
+            if ch.is_alphanumeric() || (in_tok && in_word(ch)) {
                 if !in_tok {
                     s = bi;
                     in_tok = true;
@@ -514,7 +568,7 @@ pub(crate) fn for_each_token_span(text: &str, mut cb: impl FnMut(usize, usize, u
     }
 }
 
-/// Calls `f` with `token` in lower case. A short ASCII token needs no allocation.
+/// Calls `f` with the form of `token` that is indexed. A short ASCII token needs no allocation.
 #[inline]
 pub(crate) fn with_lower<R>(token: &str, f: impl FnOnce(&str) -> R) -> R {
     let mut buf = [0u8; 64];
@@ -525,7 +579,7 @@ pub(crate) fn with_lower<R>(token: &str, f: impl FnOnce(&str) -> R) -> R {
             #[expect(unsafe_code, reason = "an ASCII token in lower case is valid UTF-8")]
             f(unsafe { std::str::from_utf8_unchecked(buf) })
         }
-        _ => f(&lowercase(token)),
+        _ => f(&without_accents(token)),
     }
 }
 
@@ -549,7 +603,7 @@ mod tests {
             });
         }
         // When this fails, raise `WORD_RULES` and put the new pair here.
-        assert_eq!((WORD_RULES, hasher.finalize()), (1, 2_297_221_400));
+        assert_eq!((WORD_RULES, hasher.finalize()), (2, 2_675_785_430));
     }
 
     #[test]
@@ -562,7 +616,8 @@ mod tests {
                 for c in &pieces {
                     let text = format!("{a}{b}{c}");
                     let want: Vec<String> = text
-                        .split(|c: char| !c.is_alphanumeric())
+                        .split(|c: char| !in_word(c))
+                        .map(|w| w.trim_start_matches(|c: char| !c.is_alphanumeric()))
                         .filter(|w| !w.is_empty())
                         .map(lowercase)
                         .collect();

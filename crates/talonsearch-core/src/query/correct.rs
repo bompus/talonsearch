@@ -5,12 +5,13 @@
 use super::expand::prefix_within_osa;
 use super::filter::{build_excluded_bitmap, resolve_filter_cached};
 use super::{execute_search_multi_inner, search_parts, Part, PARALLEL_SEG_THRESHOLD};
-use crate::analyzer::{damerau_levenshtein_bounded, lowercase, Analyzer};
+use crate::analyzer::{damerau_levenshtein_bounded, lowercase, with_lower, words, Analyzer};
 use crate::doc::{Correction, FieldMask, FilterSpec, QueryKind, SearchRequest};
 use crate::schema::IndexSchema;
 use crate::segment::{CachedFilter, MmapSegment, SegmentTombstones};
 use rayon::prelude::*;
 use rustc_hash::FxHashSet;
+use std::cmp::Reverse;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -29,7 +30,8 @@ const MAX_COUNTS: usize = 100;
 const DOCUMENTS_READ: [(usize, usize); 2] = [(0, 3), (3, 27)];
 
 /// Most short words are one edit from another, and so are codes and numbers. So a word needs six
-/// letters and nothing but letters. Edits are counted in bytes, so the letters are those of ASCII.
+/// letters and nothing but letters. Edits are counted in bytes, so the letters are those of ASCII. An
+/// accent does not matter, because `word` has none.
 fn can_be_typo(word: &str) -> bool {
     word.len() >= 6 && word.bytes().all(|b| b.is_ascii_lowercase())
 }
@@ -152,11 +154,14 @@ pub(super) fn corrections(
         Some(Correction { word, taken_for })
     };
     let mut corrected: Vec<Correction> = unknown.into_iter().filter_map(&mut correct).collect();
-    if !req.filter.is_empty() {
-        corrected.retain_mut(|c| {
-            let seen = as_documents_write_it(&parts, schema, &req.filter, c);
-            seen.map(|w| c.taken_for = w).is_some()
-        });
+    corrected.retain_mut(|c| {
+        let seen = as_documents_write_it(&parts, schema, &req.filter, c);
+        // Without a filter, the word is one that every search may show.
+        seen.map(|w| c.taken_for = w).is_some() || req.filter.is_empty()
+    });
+    for c in &mut corrected {
+        let typed = terms.iter().find(|t| lowercase(t) == c.word);
+        c.word = typed.map_or_else(String::new, |t| t.to_lowercase());
     }
     corrected
 }
@@ -190,8 +195,9 @@ fn without(
 }
 
 /// The form of the word `c` was taken for that is in a document that `filter` lets through, the
-/// nearest to what was typed. The index knows which documents have a word in any of its forms, but
-/// not in which, so `c` can name one that only other documents have.
+/// nearest to what was typed, with the accents that it mostly has there. The index knows which
+/// documents have a word in any of its forms, but not in which, so `c` can name one that only other
+/// documents have, and it knows no accents.
 fn as_documents_write_it(
     parts: &[Part<'_>],
     schema: &IndexSchema,
@@ -216,28 +222,28 @@ fn as_documents_write_it(
     let letter = c.word.as_bytes()[0];
     let edits_to = |w: &str| damerau_levenshtein_bounded(&c.word, w, 2).unwrap_or(u8::MAX);
     let near = edits_to(&c.taken_for);
-    let mut best: Option<(u8, String)> = None;
+    // Of each form how many edits away it is, and how often it was read.
+    let mut forms: BTreeMap<String, (u8, Reverse<u32>)> = BTreeMap::new();
     for (offset, limit) in DOCUMENTS_READ {
         (req.offset, req.limit) = (offset, limit);
         let found = search_parts(parts, &schema, &req, false, false).hits;
         for doc in found.into_iter().filter_map(|h| h.doc) {
             for text in [&doc.title, &doc.code, &doc.body] {
-                Analyzer::tokenize_raw_lower(text, |w, _| {
-                    if w.as_bytes()[0] != letter || !analyzer.with_stem_lower(w, |s| s == stem) {
-                        return;
-                    }
-                    let edits = edits_to(w);
-                    if best.as_ref().is_none_or(|(e, b)| (edits, w) < (*e, b.as_str())) {
-                        best = Some((edits, w.to_owned()));
-                    }
-                });
-            }
-            if best.as_ref().is_some_and(|(edits, _)| *edits <= near) {
-                return best.map(|(_, w)| w);
+                for written in words(text) {
+                    with_lower(written, |w| {
+                        if w.as_bytes()[0] == letter && analyzer.with_stem_lower(w, |s| s == stem) {
+                            let known = forms.entry(written.to_lowercase());
+                            known.or_insert_with(|| (edits_to(w), Reverse(0))).1 .0 += 1;
+                        }
+                    });
+                }
             }
         }
+        if forms.values().any(|(edits, _)| *edits <= near) {
+            break;
+        }
     }
-    best.map(|(_, w)| w)
+    forms.into_iter().min_by_key(|(_, rank)| *rank).map(|(form, _)| form)
 }
 
 /// The words at most `edits` from `word` that start with the same letter, in order.

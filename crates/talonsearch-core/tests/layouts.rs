@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
-use talonsearch_core::analyzer::{damerau_levenshtein_bounded, Analyzer};
+use talonsearch_core::analyzer::{damerau_levenshtein_bounded, lowercase, Analyzer};
 use talonsearch_core::parser::parse_query;
 use talonsearch_core::segment::pack_status_key;
 use talonsearch_core::{
@@ -13,7 +13,7 @@ use talonsearch_core::{
 };
 
 /// Words that share a stem, some of which do not start with it.
-const FAMILIES: [&[&str]; 13] = [
+const FAMILIES: [&[&str]; 15] = [
     &["leave", "leaving", "leaves"],
     &["nurse", "nurses", "nursing", "nursed"],
     &["run", "running", "runs"],
@@ -24,7 +24,10 @@ const FAMILIES: [&[&str]; 13] = [
     &["die", "dying", "dies"],
     &["queen", "queens"],
     &["care", "caring", "cared", "cares"],
-    &["zürich", "zürichs"],
+    // With its accent in one character, without it, and with the accent in a character of its own.
+    &["zürich", "zürichs", "zurich", "zu\u{308}richs"],
+    &["हिन्दी"],
+    &["கல்லூரி"],
     &["schedule", "scheduling", "scheduled"],
     &["queue", "queues", "queued", "queuing"],
 ];
@@ -225,10 +228,17 @@ fn expected(docs: &[Read], req: &SearchRequest) -> BTreeSet<u64> {
     let stems = |matches: &dyn Fn(&str) -> bool| -> BTreeSet<String> {
         listed.iter().filter(|(w, _)| matches(w)).map(|(_, s)| s.clone()).collect()
     };
-    let part = |p: &str| if p.len() < 2 { BTreeSet::new() } else { stems(&|w| w.contains(p)) };
+    let part = |p: &str| {
+        let p = lowercase(p);
+        if p.len() < 2 {
+            BTreeSet::new()
+        } else {
+            stems(&|w| w.contains(&p))
+        }
+    };
     // A document needs a stem of each set.
     let wanted: Vec<BTreeSet<String>> = match &req.query {
-        QueryKind::Prefix { prefix, .. } => vec![stems(&|w| w.starts_with(prefix.as_str()))],
+        QueryKind::Prefix { prefix, .. } => vec![stems(&|w| w.starts_with(&lowercase(prefix)))],
         QueryKind::Infix { needle, .. } => vec![part(needle)],
         QueryKind::InfixTerms { needles, require_all: true, .. } => {
             needles.iter().map(|n| part(n)).collect()
@@ -237,7 +247,8 @@ fn expected(docs: &[Read], req: &SearchRequest) -> BTreeSet<u64> {
             vec![needles.iter().flat_map(|n| part(n)).collect()]
         }
         QueryKind::Fuzzy { term, max_dist, .. } => {
-            let mut s = stems(&|w| damerau_levenshtein_bounded(term, w, *max_dist).is_some());
+            let mut s =
+                stems(&|w| damerau_levenshtein_bounded(&lowercase(term), w, *max_dist).is_some());
             s.insert(analyzer.stem_owned(term));
             vec![s]
         }
@@ -262,9 +273,9 @@ fn expected(docs: &[Read], req: &SearchRequest) -> BTreeSet<u64> {
         .collect()
 }
 
-/// The same documents, spread in five ways.
+/// The same documents, spread in five ways, and read by a second program.
 struct Layouts {
-    engines: [(&'static str, TalonEngine); 5],
+    engines: [(&'static str, TalonEngine); 6],
     _dirs: [TempDir; 5],
 }
 
@@ -277,12 +288,15 @@ impl Layouts {
         let (saved, live) = several.split_at(1 + rng.below(parts - 1));
         let mut reversed = docs.to_vec();
         reversed.reverse();
+        let mixed = index(&dirs[2], saved, &live.concat());
+        let reader = TalonEngine::open_read_only_live(&dirs[2].0).unwrap();
         let engines = [
             ("one segment", index(&dirs[0], &[docs.to_vec()], &[])),
             ("several segments", index(&dirs[1], &several, &[])),
-            ("segments and memory", index(&dirs[2], saved, &live.concat())),
+            ("segments and memory", mixed),
             ("memory", index(&dirs[3], &[], &reversed)),
             ("merged", index(&dirs[4], saved, &live.concat())),
+            ("a live reader", reader),
         ];
         engines[4].1.compact(1).unwrap();
         assert_eq!((engines[4].1.segment_count(), engines[4].1.l0_len()), (1, 0));
@@ -355,6 +369,7 @@ fn near_ones(docs: &[Read], terms: &[String], word: &str, filter: &FilterSpec) -
     let all: BTreeSet<&(String, String)> = docs.iter().flat_map(|d| &d.1).flatten().collect();
     let known = |stem: &String| all.iter().any(|(_, s)| s == stem);
     let stems: Vec<String> = terms.iter().map(|t| analyzer.stem_owned(t)).filter(known).collect();
+    let word = &lowercase(word);
     if !word.is_ascii() || word.len() < 6 || known(&analyzer.stem_owned(word)) {
         return BTreeSet::new();
     }
@@ -429,7 +444,9 @@ fn a_misspelled_word_is_taken_for_the_same_one_everywhere() {
                 let seen = read.iter().filter(|d| filter.matches_doc(&d.0));
                 let mut seen = seen.flat_map(|d| d.1.iter().flatten());
                 assert!(
-                    got.is_none_or(|got| seen.any(|(w, stem)| w == got && near.contains(stem))),
+                    got.is_none_or(
+                        |got| seen.any(|(w, stem)| *w == lowercase(got) && near.contains(stem))
+                    ),
                     "{}",
                     context()
                 );
@@ -845,6 +862,8 @@ fn completes_to_the_words_of_documents_that_count_everywhere() {
                 rng.pick(family)
             };
             let typed = if rng.below(5) == 0 { "w1".to_owned() } else { piece(&mut rng, true) };
+            let shown = typed.clone();
+            let typed = lowercase(&typed);
             // The words before do not matter.
             let before = |_| [rng.pick(&["", "-"]), word(&mut rng), " "].concat();
             let kept: String = (0..2).map(before).collect();
@@ -872,7 +891,7 @@ fn completes_to_the_words_of_documents_that_count_everywhere() {
                 words.into_iter().all(|(w, _)| w.starts_with(&typed) && *w != typed)
             };
 
-            let q = format!("{kept}{typed}");
+            let q = format!("{kept}{shown}");
             for (place, eng) in &layouts.engines {
                 let got = complete(eng, &q, &filter, 20);
                 let context = || format!("seed {seed}, {place}: {q:?} {filter:?} {got:?} {want:?}");
@@ -883,7 +902,7 @@ fn completes_to_the_words_of_documents_that_count_everywhere() {
                         .find(|(stem, _, _)| **stem == analyzer.stem_owned(word) || is_sure(stem));
                     let (stem, _, words) = next.unwrap_or_else(|| panic!("{}", context()));
                     assert_eq!(**stem, analyzer.stem_owned(word), "{}", context());
-                    assert!(words.iter().any(|w| *w == word), "{}", context());
+                    assert!(words.iter().any(|w| **w == lowercase(word)), "{}", context());
                 }
                 let missing = rest.find(|(stem, _, _)| got.len() < 20 && is_sure(stem));
                 assert!(missing.is_none(), "{}", context());
@@ -1379,13 +1398,13 @@ fn a_customer_gets_the_scores_of_an_index_of_their_own() {
     compare(&places, &own("before", &docs));
 
     // Segments count deleted documents until they are merged, memory never does.
-    for (_, eng) in &places[3..] {
+    for (_, eng) in &places[3..5] {
         eng.delete_batch_live(&deleted).unwrap();
         eng.upsert_batch_live(after.iter().filter(|d| moved.contains(&d.id)).cloned().collect())
             .unwrap();
     }
     places[4].1.compact(1).unwrap();
-    compare(&places[3..], &own("after", &after));
+    compare(&places[3..5], &own("after", &after));
 }
 
 /// A sync deletes exactly the documents that its scope allows and that it did not get, wherever

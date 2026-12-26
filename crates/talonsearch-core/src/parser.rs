@@ -1,5 +1,6 @@
-use crate::analyzer::lowercase;
+use crate::analyzer::{as_typed, lowercase, words};
 use crate::doc::{FieldMask, QueryKind, SearchRequest, MAX_SEARCH_LIMIT};
+use crate::fold::in_word;
 use rustc_hash::FxHashSet;
 
 fn parse_field_spec(spec: &str) -> FieldMask {
@@ -118,11 +119,7 @@ pub(crate) fn parse_noting_words<'q>(
                 }
             }
             if tail_ok {
-                let terms: Vec<String> = inner
-                    .split(|c: char| !c.is_alphanumeric())
-                    .filter(|s| !s.is_empty())
-                    .map(lowercase)
-                    .collect();
+                let terms: Vec<String> = words(inner).map(as_typed).collect();
                 return make_req(
                     QueryKind::Phrase { terms, slop, field_mask, highlight: false },
                     exclude_terms,
@@ -142,8 +139,8 @@ pub(crate) fn parse_noting_words<'q>(
         && rest.ends_with('*')
         && rest.len() >= 2
     {
-        let pfx = lowercase(&rest[..rest.len() - 1]);
-        if !pfx.is_empty() && pfx.chars().all(char::is_alphanumeric) {
+        let pfx = as_typed(&rest[..rest.len() - 1]);
+        if !pfx.is_empty() && pfx.chars().all(in_word) {
             return make_req(
                 QueryKind::Prefix { prefix: pfx, field_mask, highlight: false },
                 Vec::new(),
@@ -157,7 +154,7 @@ pub(crate) fn parse_noting_words<'q>(
             if !word.is_empty() && !word.contains('~') {
                 return make_req(
                     QueryKind::Fuzzy {
-                        term: lowercase(word),
+                        term: as_typed(word),
                         max_dist: 1,
                         field_mask,
                         highlight: false,
@@ -172,7 +169,7 @@ pub(crate) fn parse_noting_words<'q>(
                 let max_dist = dist_str.parse::<u8>().unwrap_or(1).clamp(1, 2);
                 return make_req(
                     QueryKind::Fuzzy {
-                        term: lowercase(word),
+                        term: as_typed(word),
                         max_dist,
                         field_mask,
                         highlight: false,
@@ -216,11 +213,9 @@ pub(crate) fn parse_noting_words<'q>(
             }
         }
         for sub in raw_tok.split('|') {
-            for part in sub.split(|c: char| !c.is_alphanumeric()) {
-                if !part.is_empty() {
-                    on_word(part);
-                    terms.push(lowercase(part));
-                }
+            for part in words(sub) {
+                on_word(part);
+                terms.push(as_typed(part));
             }
         }
         if raw_tok.contains('|') {
@@ -244,8 +239,7 @@ pub(crate) fn parse_noting_words<'q>(
 
 /// Adds the words of `token`, which punctuation can separate, to the excluded ones.
 fn exclude(token: &str, exclude_terms: &mut Vec<String>) {
-    let words = token.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty());
-    exclude_terms.extend(words.map(lowercase));
+    exclude_terms.extend(words(token).map(as_typed));
 }
 
 /// Parses single-infix (`*needle*`) and multi-term infix (`*a*|*b*` OR, `*a* *b*` / `*a* AND *b*`
@@ -292,10 +286,10 @@ fn try_parse_infix_query(rest: &str, field_mask: FieldMask) -> Option<(QueryKind
         let mut matched_any = false;
         for sub in raw_tok.split('|').filter(|s| !s.is_empty()) {
             let inner = sub.strip_prefix('*').and_then(|s| s.strip_suffix('*'))?;
-            if inner.len() < 2 || inner.contains('*') {
+            let low = lowercase(inner);
+            if low.len() < 2 || low.contains('*') {
                 return None;
             }
-            let low = lowercase(inner);
             if seen.insert(low.clone()) {
                 needles.push(low);
             }

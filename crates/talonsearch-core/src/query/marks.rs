@@ -1,10 +1,10 @@
 //! Finds what a search matched in the title, code and body of a hit, to mark it.
 
 use super::{HighlightMode, Marked};
-use crate::analyzer::{for_each_token_span, lowercase, with_lower, Analyzer};
+use crate::analyzer::{for_each_token_span, with_lower, Analyzer};
 use crate::doc::{FieldMask, QueryKind};
 use crate::schema::StemmerMode;
-use crate::snippet::{best_piece, is_word_alone, mark_all, opening, Found, SnippetOpts};
+use crate::snippet::{best_piece, is_word_alone, mark_all, opening, Found, Letters, SnippetOpts};
 
 /// The most words that a loose phrase can have between its own, as in `match_phrase_with_slop`.
 const MAX_SLOP: u32 = 32;
@@ -24,7 +24,8 @@ pub(super) struct Marks<'a> {
     opts: SnippetOpts<'a>,
 }
 
-/// The bit of `letter` in `first_letters`, or all of them for one that is not ASCII.
+/// The bit of `letter` in `first_letters`, or all of them for one that is not ASCII. A word that starts
+/// with an accent of its own letter, as `é` does, so gets the closer look that takes the accent off.
 fn letter_bit(letter: u8) -> u64 {
     match letter {
         b'0'..=b'9' => 1 << (letter - b'0'),
@@ -149,6 +150,7 @@ impl<'a> Marks<'a> {
                     found.push((start, end, kind));
                     return;
                 }
+                let written = Letters::of(word);
                 let before = found.len();
                 for (kind, letters) in self.words.iter().enumerate() {
                     if !fits(lower, letters) {
@@ -156,15 +158,9 @@ impl<'a> Marks<'a> {
                     }
                     let places = lower.match_indices(letters.as_str());
                     for (at, _) in places.take(if only_start { 1 } else { usize::MAX }) {
-                        // A letter can have another length in lower case, and then its place is not known.
-                        let to = at + letters.len();
-                        if word.get(at..to).is_some_and(|part| lowercase(part) == *letters) {
-                            found.push((start + at, start + to, kind));
-                        }
+                        let place = written.as_written(&(at..at + letters.len()));
+                        found.push((start + place.start, start + place.end, kind));
                     }
-                }
-                if found.len() == before {
-                    found.push((start, end, kind));
                 }
                 found[before..].sort_unstable();
             });

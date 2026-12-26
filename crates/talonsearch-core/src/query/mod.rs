@@ -463,7 +463,7 @@ fn correct_words(
     let corrected = correct::corrections(parts, schema, req);
     if let QueryKind::Terms { terms, .. } = &mut req.query {
         for term in terms {
-            if let Some(c) = corrected.iter().find(|c| c.word == lowercase(term)) {
+            if let Some(c) = corrected.iter().find(|c| lowercase(&c.word) == lowercase(term)) {
                 term.clone_from(&c.taken_for);
             }
         }
