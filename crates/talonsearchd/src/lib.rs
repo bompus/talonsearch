@@ -16,7 +16,7 @@ use serde_json::{Map, Value};
 #[cfg(unix)]
 use std::collections::VecDeque;
 use std::fs;
-use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
+use std::io::{BufRead, BufReader, ErrorKind, IoSlice, Read, Write};
 use std::net::{TcpListener, TcpStream};
 #[cfg(unix)]
 use std::os::fd::{AsRawFd, RawFd};
@@ -200,12 +200,12 @@ impl IndexRegistry {
         let prev = self.active_conns.fetch_add(1, Ordering::AcqRel);
         if prev >= MAX_CONCURRENT_CONNS {
             self.active_conns.fetch_sub(1, Ordering::AcqRel);
-            let mut resp_buf = Vec::with_capacity(256);
+            let mut head = Vec::with_capacity(256);
             let body =
                 b"{\"ok\":false,\"code\":\"server_busy\",\"error\":\"too many concurrent connections\"}";
             let _ = write_http_response(
                 stream,
-                &mut resp_buf,
+                &mut head,
                 "503 Service Unavailable",
                 body,
                 true,
@@ -1059,47 +1059,66 @@ fn write_search_response_json(
     out.push(b'}');
 }
 
+/// Up to this size, joining an answer to its header costs less than writing two parts.
+const JOINED_BODY_MAX: usize = 16 * 1024;
+
+fn write_both(out: &mut impl Write, head: &mut Vec<u8>, body: &[u8]) -> std::io::Result<()> {
+    if body.len() <= JOINED_BODY_MAX {
+        head.extend_from_slice(body);
+        return out.write_all(head);
+    }
+    let mut parts = [IoSlice::new(head), IoSlice::new(body)];
+    let mut rest = &mut parts[..];
+    while !rest.is_empty() {
+        match out.write_vectored(rest) {
+            Ok(0) => return Err(std::io::ErrorKind::WriteZero.into()),
+            Ok(n) => IoSlice::advance_slices(&mut rest, n),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
 fn write_http_response<W: Write>(
     out: &mut W,
-    resp_buf: &mut Vec<u8>,
+    head: &mut Vec<u8>,
     status: &str,
     body: &[u8],
     close_conn: bool,
     cors_origin: Option<&str>,
     extra_header: Option<&str>,
 ) -> std::io::Result<()> {
-    resp_buf.clear();
+    head.clear();
     if !close_conn && cors_origin.is_none() && extra_header.is_none() && status == "200 OK" {
-        resp_buf.extend_from_slice(
+        head.extend_from_slice(
             b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ",
         );
-        push_u64_ascii(resp_buf, body.len() as u64);
-        resp_buf.extend_from_slice(b"\r\nConnection: keep-alive\r\n\r\n");
-        resp_buf.extend_from_slice(body);
-        return out.write_all(resp_buf);
+        push_u64_ascii(head, body.len() as u64);
+        head.extend_from_slice(b"\r\nConnection: keep-alive\r\n\r\n");
+        return write_both(out, head, body);
     }
     let conn = if close_conn { "close" } else { "keep-alive" };
     let _ = write!(
-        resp_buf,
+        head,
         "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: {conn}\r\n",
         body.len()
     );
     if extra_header != Some(METRICS_TYPE) {
-        resp_buf.extend_from_slice(b"Content-Type: application/json\r\n");
+        head.extend_from_slice(b"Content-Type: application/json\r\n");
     }
     if let Some(origin) = cors_origin {
         let _ = write!(
-            resp_buf,
+            head,
             "Access-Control-Allow-Origin: {origin}\r\nAccess-Control-Allow-Methods: GET, POST, PUT, PATCH, DELETE, OPTIONS\r\nAccess-Control-Allow-Headers: content-type, authorization\r\n"
         );
     }
     if let Some(h) = extra_header {
-        resp_buf.extend_from_slice(h.as_bytes());
-        resp_buf.extend_from_slice(b"\r\n");
+        head.extend_from_slice(h.as_bytes());
+        head.extend_from_slice(b"\r\n");
     }
-    resp_buf.extend_from_slice(b"\r\n");
-    resp_buf.extend_from_slice(body);
-    out.write_all(resp_buf)
+    head.extend_from_slice(b"\r\n");
+    write_both(out, head, body)
 }
 
 enum ConnStream {
@@ -1161,6 +1180,14 @@ impl Write for ConnStream {
         }
     }
 
+    fn write_vectored(&mut self, parts: &[IoSlice<'_>]) -> std::io::Result<usize> {
+        match self {
+            Self::Tcp(s) => s.write_vectored(parts),
+            #[cfg(unix)]
+            Self::Unix(s) => s.write_vectored(parts),
+        }
+    }
+
     fn flush(&mut self) -> std::io::Result<()> {
         match self {
             Self::Tcp(s) => s.flush(),
@@ -1187,7 +1214,7 @@ struct WorkerScratch {
     hline: Vec<u8>,
     body: Vec<u8>,
     json_buf: Vec<u8>,
-    resp_buf: Vec<u8>,
+    head: Vec<u8>,
 }
 
 impl WorkerScratch {
@@ -1197,17 +1224,15 @@ impl WorkerScratch {
             hline: Vec::with_capacity(256),
             body: Vec::with_capacity(4096),
             json_buf: Vec::with_capacity(4096),
-            resp_buf: Vec::with_capacity(4352),
+            head: Vec::with_capacity(4352),
         }
     }
 
     /// Gives back what one large request needed. Runs after every request, however it ended.
     fn trim(&mut self) {
-        for (buf, usual) in
-            [(&mut self.body, 4096), (&mut self.json_buf, 4096), (&mut self.resp_buf, 4352)]
-        {
+        for buf in [&mut self.body, &mut self.json_buf] {
             if buf.capacity() > 64 * 1024 {
-                *buf = Vec::with_capacity(usual);
+                *buf = Vec::with_capacity(4096);
             }
         }
     }
@@ -1627,14 +1652,14 @@ fn read_bounded_line<R: BufRead>(
 fn send_err_close<W: Write>(
     w: &mut W,
     json_buf: &mut Vec<u8>,
-    resp_buf: &mut Vec<u8>,
+    head: &mut Vec<u8>,
     cors: Option<&str>,
     status: &str,
     code: &str,
     msg: &str,
 ) {
     write_json_err(json_buf, code, msg);
-    let _ = write_http_response(w, resp_buf, status, json_buf, true, cors, None);
+    let _ = write_http_response(w, head, status, json_buf, true, cors, None);
 }
 
 #[cfg(unix)]
@@ -1689,7 +1714,7 @@ fn serve_one_http_request(
                 send_err_close(
                     reader.get_mut(),
                     &mut s.json_buf,
-                    &mut s.resp_buf,
+                    &mut s.head,
                     cors,
                     "431 Request Header Fields Too Large",
                     "header_too_large",
@@ -1701,7 +1726,7 @@ fn serve_one_http_request(
                 send_err_close(
                     reader.get_mut(),
                     &mut s.json_buf,
-                    &mut s.resp_buf,
+                    &mut s.head,
                     cors,
                     "400 Bad Request",
                     "invalid_request_line",
@@ -1761,7 +1786,7 @@ fn serve_one_http_request(
                     send_err_close(
                         reader.get_mut(),
                         &mut s.json_buf,
-                        &mut s.resp_buf,
+                        &mut s.head,
                         cors,
                         "431 Request Header Fields Too Large",
                         "header_too_large",
@@ -1773,7 +1798,7 @@ fn serve_one_http_request(
                     send_err_close(
                         reader.get_mut(),
                         &mut s.json_buf,
-                        &mut s.resp_buf,
+                        &mut s.head,
                         cors,
                         "400 Bad Request",
                         "invalid_header",
@@ -1788,7 +1813,7 @@ fn serve_one_http_request(
                 send_err_close(
                     reader.get_mut(),
                     &mut s.json_buf,
-                    &mut s.resp_buf,
+                    &mut s.head,
                     cors,
                     "431 Request Header Fields Too Large",
                     "header_too_large",
@@ -1837,7 +1862,7 @@ fn serve_one_http_request(
             send_err_close(
                 reader.get_mut(),
                 &mut s.json_buf,
-                &mut s.resp_buf,
+                &mut s.head,
                 cors,
                 "400 Bad Request",
                 "invalid_content_length",
@@ -1849,7 +1874,7 @@ fn serve_one_http_request(
             send_err_close(
                 reader.get_mut(),
                 &mut s.json_buf,
-                &mut s.resp_buf,
+                &mut s.head,
                 cors,
                 "501 Not Implemented",
                 "unsupported_transfer_encoding",
@@ -1862,7 +1887,7 @@ fn serve_one_http_request(
             send_err_close(
                 reader.get_mut(),
                 &mut s.json_buf,
-                &mut s.resp_buf,
+                &mut s.head,
                 cors,
                 "413 Payload Too Large",
                 "payload_too_large",
@@ -1892,7 +1917,7 @@ fn serve_one_http_request(
             dispatch_http(method, path_only, query_str, &s.body, js_numbers, reg, &mut s.json_buf);
         if write_http_response(
             reader.get_mut(),
-            &mut s.resp_buf,
+            &mut s.head,
             status,
             &s.json_buf,
             close_conn,
@@ -2872,4 +2897,52 @@ pub fn serve(opts: ServerOptions) -> std::io::Result<()> {
         let _ = j.join();
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A socket that takes at most 1000 bytes at once, and is interrupted every third time.
+    #[derive(Default)]
+    struct Slow {
+        got: Vec<u8>,
+        calls: usize,
+    }
+
+    impl Write for Slow {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.write_vectored(&[IoSlice::new(buf)])
+        }
+
+        fn write_vectored(&mut self, parts: &[IoSlice<'_>]) -> std::io::Result<usize> {
+            self.calls += 1;
+            if self.calls.is_multiple_of(3) {
+                return Err(ErrorKind::Interrupted.into());
+            }
+            let before = self.got.len();
+            self.got.extend(parts.iter().flat_map(|p| p.iter()).take(1000));
+            Ok(self.got.len() - before)
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn an_answer_of_any_size_arrives_whole() {
+        for size in [0, 1, JOINED_BODY_MAX, JOINED_BODY_MAX + 1, 100_000] {
+            let body: Vec<u8> = (0..size).map(|i| (i % 251) as u8).collect();
+            for close in [false, true] {
+                let (mut out, mut head) = (Slow::default(), Vec::new());
+                write_http_response(&mut out, &mut head, "200 OK", &body, close, None, None)
+                    .unwrap();
+                let end = out.got.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+                let head = String::from_utf8(out.got[..end].to_vec()).unwrap();
+                assert!(head.contains(&format!("Content-Length: {size}\r\n")), "{head}");
+                assert_eq!(out.got[end..], body);
+            }
+        }
+    }
 }
