@@ -1,7 +1,9 @@
 //! `fields.bin`, the values of the own fields of a segment. An index without such fields has no such file.
 //!
 //! ```text
-//! "TLF1", documents, fields, parts, checksum of all up to the first part   5 x u32
+//! "TLF1", documents, fields, parts                                         4 x u32
+//! the place of each field in `disk_order`, or 65,535                       2 x u16
+//! checksum of all up to the first part                                    u32
 //! the kind of each field                                                   u8 each
 //! of each part its field, what it is, its checksum and its length          u16, u16, u32, u64
 //! the parts, one after another
@@ -14,8 +16,9 @@
 //! has the set of documents of each, which answers a filter or a count without the column.
 
 use super::table::{Field, Table};
-use super::{FieldKind, OwnFields};
+use super::{DiskOrder, FieldKind};
 use crate::column::{self, Column, Reader, BLOCK};
+use crate::schema::IndexSchema;
 use memmap2::Mmap;
 use rayon::prelude::*;
 use roaring::RoaringBitmap;
@@ -28,7 +31,8 @@ use std::sync::OnceLock;
 
 pub(crate) const FILE: &str = "fields.bin";
 const MAGIC: &[u8; 4] = b"TLF1";
-const HEAD: usize = 20;
+const HEAD: usize = 24;
+const NO_FIELD: u16 = u16::MAX;
 const PART: usize = 16;
 
 /// A field with at most so many different values has a set of documents for each. A set takes about
@@ -71,11 +75,11 @@ fn damaged(why: &str) -> io::Error {
 /// Writes the values of all documents of a segment, which are in `tables`, in order.
 pub(crate) fn write(
     dir: &Path,
-    fields: &OwnFields,
+    schema: &IndexSchema,
     docs: u32,
     tables: Vec<Table>,
 ) -> io::Result<()> {
-    let kinds: Vec<FieldKind> = fields.iter().map(|(_, kind)| kind).collect();
+    let kinds: Vec<FieldKind> = schema.filters.iter().map(|(_, kind)| kind).collect();
     let mut of_fields: Vec<Vec<Field>> = kinds.iter().map(|_| Vec::new()).collect();
     for table in tables {
         for (all, field) in of_fields.iter_mut().zip(table.fields) {
@@ -88,9 +92,13 @@ pub(crate) fn write(
     let count: usize = packed.iter().map(Vec::len).sum();
     let mut head = Vec::with_capacity(HEAD + kinds.len() + count * PART);
     head.extend_from_slice(MAGIC);
-    for number in [docs, kinds.len() as u32, count as u32, 0] {
+    for number in [docs, kinds.len() as u32, count as u32] {
         head.extend_from_slice(&number.to_le_bytes());
     }
+    for at in schema.disk_places() {
+        head.extend_from_slice(&at.map_or(NO_FIELD, |at| at as u16).to_le_bytes());
+    }
+    head.extend_from_slice(&[0; 4]);
     head.extend(kinds.iter().map(|&kind| kind as u8));
     for (field, parts) in (0u16..).zip(&packed) {
         for (is, bytes) in parts {
@@ -245,6 +253,7 @@ struct Part {
 pub(crate) struct OwnFile {
     map: Mmap,
     docs: u32,
+    pub(super) order: DiskOrder,
     kinds: Vec<u8>,
     /// The parts of each field, by what they are.
     parts: Vec<[Option<Part>; PARTS]>,
@@ -297,12 +306,11 @@ impl OwnFile {
         }
         let kinds = head[HEAD..kinds_end].to_vec();
         let is_whole = kinds.iter().map(|_| OnceLock::new()).collect();
-        Ok(Self { map, docs, kinds, parts, is_whole })
-    }
-
-    pub(crate) fn kinds(&self) -> impl Iterator<Item = FieldKind> + Clone + '_ {
-        let kind = |&kind: &u8| FieldKind::ALL.iter().find(|(_, k)| *k as u8 == kind);
-        self.kinds.iter().map(move |k| kind(k).map_or(FieldKind::Text, |(_, kind)| *kind))
+        let order = [16, 18].map(|at| {
+            let at = u16::from_le_bytes([head[at], head[at + 1]]);
+            (at != NO_FIELD).then_some(usize::from(at))
+        });
+        Ok(Self { map, docs, order, kinds, parts, is_whole })
     }
 
     /// Reads all of it, to know whether it is as it was written.
@@ -408,6 +416,11 @@ impl<'a> OwnColumn<'a> {
                 rises_to(ends, self.sets.len())
                     && self.text_ends.or(self.set_values).is_some_and(|of| of.len() == ends.len())
             })
+    }
+
+    pub(super) fn kind(&self) -> FieldKind {
+        let known = FieldKind::ALL.iter().find(|(_, kind)| *kind as u8 == self.kind);
+        known.map_or(FieldKind::Number, |(_, kind)| *kind)
     }
 
     /// How many different texts there are, in a field of texts.
@@ -534,7 +547,7 @@ mod tests {
 
     /// The file of 300 documents, as bytes.
     fn written(dir: &Path) -> Vec<u8> {
-        let fields = OwnFields::from(KINDS);
+        let schema = IndexSchema { filters: KINDS.into(), ..IndexSchema::default() };
         let mut tables = [Table::default(), Table::default()];
         for doc in 0..300 {
             let tag = doc % 5;
@@ -543,9 +556,9 @@ mod tests {
                 r#"{{"one": {one}, "several": ["a{tag}", "b"], "few": {tag}, "many": {}}}"#,
                 f64::from(doc) / 8.0
             );
-            tables[usize::from(doc > 170)].push(&fields, &extra).unwrap();
+            tables[usize::from(doc > 170)].push(&schema, &extra).unwrap();
         }
-        write(dir, &fields, 300, tables.into()).unwrap();
+        write(dir, &schema, 300, tables.into()).unwrap();
         std::fs::read(dir.join(FILE)).unwrap()
     }
 

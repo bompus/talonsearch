@@ -661,7 +661,7 @@ impl TalonEngine {
             let eng = Self::open(root_dir)?;
             if !schema.is_plain() && !schema.same_document_shape(&eng.schema) {
                 return Err(invalid_input(format!(
-                    "index '{}' was created with a different `fields`, `stored`, `html`, `filters`, `id_type` or `unknown_fields`; rebuild it to change them",
+                    "index '{}' was created with a different `fields`, `stored`, `html`, `filters`, `disk_order`, `id_type` or `unknown_fields`; rebuild it to change them",
                     root_dir.display()
                 )));
             }

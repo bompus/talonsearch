@@ -28,8 +28,11 @@ pub const MAX_TEXT_VALUE_BYTES: usize = 4096;
 /// Different values that one document can have in one field.
 pub const MAX_VALUES_PER_FIELD: usize = 4096;
 
-/// How many fields of the settings, from the first on, order the documents in a segment.
+/// How many fields `disk_order` can name.
 pub(crate) const SORTED_BY: usize = 2;
+
+/// The places in `filters` of the fields in `disk_order`.
+pub(crate) type DiskOrder = [Option<usize>; SORTED_BY];
 
 /// What the values of a field are.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -58,9 +61,6 @@ impl FieldKind {
 
 /// The caller's fields to filter by, in the order of the settings:
 /// `{ "brand": "text", "price": "number", "created_at": "date", "in_stock": "boolean" }`.
-///
-/// Documents of one customer are stored in the order of the first two, which makes filters on them the
-/// fastest.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct OwnFields(Vec<(String, FieldKind)>);
 
@@ -110,6 +110,30 @@ impl OwnFields {
             }
             if let Some(why) = is_taken(name) {
                 return Err(format!("`filters.{name}`: {why}"));
+            }
+        }
+        Ok(())
+    }
+
+    /// Checks the setting `disk_order`.
+    pub(crate) fn validate_order(&self, order: &[String]) -> Result<(), String> {
+        if order.len() > SORTED_BY {
+            return Err(format!("`disk_order` has {} names; the most is {SORTED_BY}", order.len()));
+        }
+        for (at, name) in order.iter().enumerate() {
+            if self.find(name).is_none() {
+                let names: Vec<&str> = self.iter().map(|(name, _)| name).collect();
+                return Err(if names.is_empty() {
+                    format!("`disk_order` names `{name}`, but the index has no `filters`")
+                } else {
+                    format!(
+                        "`disk_order` names `{name}`, which is not in `filters`; it takes up to {SORTED_BY} of {}",
+                        names.join(", ")
+                    )
+                });
+            }
+            if order[..at].contains(name) {
+                return Err(format!("`disk_order` names `{name}` twice"));
             }
         }
         Ok(())

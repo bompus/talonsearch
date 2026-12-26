@@ -1,6 +1,6 @@
 use crate::analyzer::lowercase;
 use crate::mapping::FILTER_KEYS;
-use crate::own::OwnFields;
+use crate::own::{DiskOrder, OwnFields};
 use serde::{Deserialize, Serialize};
 
 /// Per-index stemming configuration (18 Snowball languages + `none`).
@@ -158,6 +158,12 @@ pub struct IndexSchema {
     /// Fields of your own that a search can filter by, with their kinds.
     #[serde(default, skip_serializing_if = "OwnFields::is_empty")]
     pub filters: OwnFields,
+    /// Up to two names of `filters`. Documents of one customer are then stored next to each other when
+    /// they have the same value there. It is worth it for fields with few different values that most
+    /// searches filter by, such as a status and then a year. It costs about 8 bytes for each document
+    /// of an index whose IDs are consecutive.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub disk_order: Vec<String>,
     #[serde(default, skip_serializing_if = "is_default")]
     pub id_type: IdType,
     #[serde(default, skip_serializing_if = "is_default")]
@@ -190,6 +196,7 @@ impl Default for IndexSchema {
             stored: Vec::new(),
             html: Vec::new(),
             filters: OwnFields::default(),
+            disk_order: Vec::new(),
             id_type: IdType::Integer,
             unknown_fields: UnknownFields::Error,
         }
@@ -213,6 +220,7 @@ impl IndexSchema {
             && self.stored == other.stored
             && self.html == other.html
             && self.filters == other.filters
+            && self.disk_order == other.disk_order
             && self.id_type == other.id_type
             && self.unknown_fields == other.unknown_fields
     }
@@ -231,6 +239,7 @@ impl IndexSchema {
             fields,
             stored,
             filters,
+            disk_order,
             id_type,
             unknown_fields,
         } = self;
@@ -244,6 +253,8 @@ impl IndexSchema {
             ("fields", *fields == other.fields),
             ("stored", *stored == other.stored),
             ("filters", *filters == other.filters),
+            // Equal scores come in this order.
+            ("disk_order", *disk_order == other.disk_order),
             ("id_type", *id_type == other.id_type),
             ("unknown_fields", *unknown_fields == other.unknown_fields),
         ];
@@ -321,7 +332,14 @@ impl IndexSchema {
             }
             let is_known = FILTER_KEYS.contains(&name) || filters.iter().any(known);
             is_known.then(|| format!("searches can filter by `{name}` already; leave it out here"))
-        })
+        })?;
+        self.filters.validate_order(&self.disk_order)
+    }
+
+    /// Where the fields of `disk_order` are in `filters`.
+    pub(crate) fn disk_places(&self) -> DiskOrder {
+        let mut names = self.disk_order.iter();
+        std::array::from_fn(|_| names.next().and_then(|name| Some(self.filters.find(name)?.0)))
     }
 
     /// Returns the normalized docstore Zstd block size (`4`, `8`, or `16`; defaults to `8`).

@@ -393,6 +393,7 @@ fn check(seed: u64) -> [usize; 3] {
         } else {
             OwnFields::default()
         },
+        disk_order: if seed % 4 == 0 { vec!["price".into(), "color".into()] } else { Vec::new() },
         ..IndexSchema::default()
     };
     let count = 1 + seed as usize % NAMES.len();
@@ -751,6 +752,14 @@ fn refuses_indexes_that_cannot_be_searched_together() {
             format!("indexes 'a' and 'b' cannot be searched together: their `{setting}` differs")
         );
     }
+    let ordered = |order: Value| -> IndexSchema {
+        let filters = json!({ "size": "number", "color": "text" });
+        serde_json::from_value(json!({ "filters": filters, "disk_order": order })).unwrap()
+    };
+    let by_size = dir.create("by_size", &ordered(json!(["size"])));
+    let by_color = dir.create("by_color", &ordered(json!(["color"])));
+    let order = refused(vec![("a", &by_size), ("b", &by_color)]);
+    assert!(order.contains("their `disk_order` differs"), "{order}");
     let blocks = dir.create("blocks", &IndexSchema { docstore_block_size: 16, ..plain });
     assert!(SeveralIndexes::new(vec![("a", &a), ("blocks", &blocks)]).is_ok());
 }

@@ -14,7 +14,7 @@ use std::sync::Arc;
 /// With own fields, which have to be read as of the same moment.
 fn schema() -> IndexSchema {
     let filters = [("color", FieldKind::Text), ("price", FieldKind::Number)].into();
-    IndexSchema { filters, ..IndexSchema::default() }
+    IndexSchema { filters, disk_order: vec!["color".into()], ..IndexSchema::default() }
 }
 
 struct Dir(PathBuf);
