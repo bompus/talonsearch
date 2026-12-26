@@ -48,40 +48,7 @@ fn print_usage() {
 }
 
 fn main() -> std::io::Result<()> {
-    let args: Vec<String> = env::args().skip(1).collect();
-
-    for arg in &args {
-        match arg.as_str() {
-            "--version" | "-V" => {
-                println!(
-                    "talonsearch-mysql-cdc {} ({})",
-                    talonsearch_core::VERSION,
-                    talonsearch_core::GIT_SHA
-                );
-                return Ok(());
-            }
-            "--help" | "-h" => {
-                print_usage();
-                return Ok(());
-            }
-            _ => {}
-        }
-    }
-
     let mut conn = ParsedDbUrl::default();
-    if let Some(url) = env_value("MYSQL_URL") {
-        conn = parse_mysql_url(&url)?;
-    }
-    conn = db_env([
-        "MYSQL_HOST",
-        "MYSQL_PORT",
-        "MYSQL_USER",
-        "MYSQL_PWD",
-        "MYSQL_DATABASE",
-        "MYSQL_SSLMODE",
-    ])?
-    .or(conn);
-
     let mut server_id: u32 = 947_201;
     let mut binlog_file: Option<String> = None;
     let mut binlog_pos: Option<u64> = None;
@@ -97,7 +64,7 @@ fn main() -> std::io::Result<()> {
     let mut max_commits: Option<u64> = None;
     let mut print_ready = false;
 
-    let mut flags = Flags::new(args);
+    let mut flags = Flags::new(env::args().skip(1).collect());
     while let Some(flag) = flags.next_flag() {
         match flag.as_str() {
             "--url" => conn = parse_mysql_url(&flags.value())?.or(conn),
@@ -122,6 +89,18 @@ fn main() -> std::io::Result<()> {
             "--checkpoint" => checkpoint_path = Some(PathBuf::from(flags.value())),
             "--max-commits" => max_commits = Some(flags.number()),
             "--print-ready" => print_ready = flags.is_on(),
+            "--version" | "-V" => {
+                println!(
+                    "talonsearch-mysql-cdc {} ({})",
+                    talonsearch_core::VERSION,
+                    talonsearch_core::GIT_SHA
+                );
+                return Ok(());
+            }
+            "--help" | "-h" => {
+                print_usage();
+                return Ok(());
+            }
             other => {
                 eprintln!(
                     "unknown argument: {other}\nRun `talonsearch-mysql-cdc --help` for usage."
@@ -129,6 +108,20 @@ fn main() -> std::io::Result<()> {
                 std::process::exit(2);
             }
         }
+    }
+
+    // After the flags, so that a broken variable never blocks --help. Flags win over MYSQL_*
+    // variables, and those over MYSQL_URL.
+    conn = conn.or(db_env([
+        "MYSQL_HOST",
+        "MYSQL_PORT",
+        "MYSQL_USER",
+        "MYSQL_PWD",
+        "MYSQL_DATABASE",
+        "MYSQL_SSLMODE",
+    ])?);
+    if let Some(url) = env_value("MYSQL_URL") {
+        conn = conn.or(parse_mysql_url(&url)?);
     }
 
     let (Some(idx_dir), Some(map_path)) = (index_dir, mapping_path) else {

@@ -47,38 +47,7 @@ fn print_usage() {
 }
 
 fn main() -> std::io::Result<()> {
-    let args: Vec<String> = env::args().skip(1).collect();
-
-    // Handle --help / --version before inspecting environment variables so broken DATABASE_URL/PGSSLMODE never block help.
-    for arg in &args {
-        match arg.as_str() {
-            "--version" | "-V" => {
-                println!(
-                    "talonsearch-pg-cdc {} ({})",
-                    talonsearch_core::VERSION,
-                    talonsearch_core::GIT_SHA
-                );
-                return Ok(());
-            }
-            "--help" | "-h" => {
-                print_usage();
-                return Ok(());
-            }
-            _ => {}
-        }
-    }
-
     let mut conn = ParsedDbUrl::default();
-    // Precedence: defaults < DATABASE_URL < explicit PG* env vars < CLI flags.
-    if let Some(url) = env_value("DATABASE_URL") {
-        conn = parse_pg_url(&url)?;
-    }
-    conn =
-        db_env(["PGHOST", "PGPORT", "PGUSER", "PGPASSWORD", "PGDATABASE", "PGSSLMODE"])?.or(conn);
-    if let Some(pem) = env_value("PGSSLROOTCERT") {
-        conn.ssl_root_cert = Some(PathBuf::from(pem));
-    }
-
     let mut slot = String::new();
     let mut publication = String::new();
     let mut create_slot = false;
@@ -95,7 +64,7 @@ fn main() -> std::io::Result<()> {
     let mut max_commits: Option<u64> = None;
     let mut print_ready = false;
 
-    let mut flags = Flags::new(args);
+    let mut flags = Flags::new(env::args().skip(1).collect());
     while let Some(flag) = flags.next_flag() {
         match flag.as_str() {
             "--url" => conn = parse_pg_url(&flags.value())?.or(conn),
@@ -121,11 +90,33 @@ fn main() -> std::io::Result<()> {
             "--checkpoint" => checkpoint_path = Some(PathBuf::from(flags.value())),
             "--max-commits" => max_commits = Some(flags.number()),
             "--print-ready" => print_ready = flags.is_on(),
+            "--version" | "-V" => {
+                println!(
+                    "talonsearch-pg-cdc {} ({})",
+                    talonsearch_core::VERSION,
+                    talonsearch_core::GIT_SHA
+                );
+                return Ok(());
+            }
+            "--help" | "-h" => {
+                print_usage();
+                return Ok(());
+            }
             other => {
                 eprintln!("unknown argument: {other}\nRun `talonsearch-pg-cdc --help` for usage.");
                 std::process::exit(2);
             }
         }
+    }
+
+    // After the flags, so that a broken variable never blocks --help. Flags win over PG* variables,
+    // and those over DATABASE_URL.
+    let mut vars =
+        db_env(["PGHOST", "PGPORT", "PGUSER", "PGPASSWORD", "PGDATABASE", "PGSSLMODE"])?;
+    vars.ssl_root_cert = env_value("PGSSLROOTCERT").map(PathBuf::from);
+    conn = conn.or(vars);
+    if let Some(url) = env_value("DATABASE_URL") {
+        conn = conn.or(parse_pg_url(&url)?);
     }
 
     let (Some(idx_dir), Some(map_path)) = (index_dir, mapping_path) else {
