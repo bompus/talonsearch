@@ -78,8 +78,8 @@ impl StoredFile {
         format!("{}{}", self.sha256, if self.packed.is_some() { PACKED } else { "" })
     }
 
-    fn key(&self) -> String {
-        format!("files/{}/{}", &self.sha256[..2], self.name())
+    fn path(&self, root: &Path) -> PathBuf {
+        root.join("files").join(&self.sha256[..2]).join(self.name())
     }
 
     fn stored(&self) -> u64 {
@@ -102,25 +102,10 @@ impl Backup {
     }
 }
 
-/// Where backups are. A key names a file in it, such as `files/3f/3f9a...`.
+/// Where backups are.
 pub(crate) struct Store {
     /// May be on another disk or a network mount.
     root: PathBuf,
-}
-
-/// Of a key in a directory, or of the directory itself when the key is empty.
-fn path_of(root: &Path, key: &str) -> PathBuf {
-    let mut path = root.to_path_buf();
-    path.extend(Path::new(key));
-    path
-}
-
-fn lists_key(index: &str) -> String {
-    format!("indexes/{index}")
-}
-
-fn list_key(index: &str, at: &str) -> String {
-    format!("indexes/{index}/{at}.json")
 }
 
 impl Store {
@@ -165,9 +150,13 @@ impl Store {
         Ok(Some(file))
     }
 
-    /// The names right under a key, or none when nothing is there.
-    fn names(&self, key: &str) -> io::Result<Vec<String>> {
-        names_in(&path_of(&self.root, key))
+    /// The directory with the lists of an index.
+    fn lists(&self, index: &str) -> PathBuf {
+        self.root.join("indexes").join(index)
+    }
+
+    fn list(&self, index: &str, at: &str) -> PathBuf {
+        self.lists(index).join(format!("{at}.json"))
     }
 
     /// Creates the file that `keep` gives its name.
@@ -213,9 +202,8 @@ impl Store {
         Ok(StoredFile { size, sha256, packed })
     }
 
-    /// Gives the new file its key. A power loss can undo that until its directory is synced.
-    fn keep(&self, key: &str) -> io::Result<()> {
-        let path = path_of(&self.root, key);
+    /// Gives the new file its name. A power loss can undo that until its directory is synced.
+    fn keep(&self, path: &Path) -> io::Result<()> {
         make_dir(path.parent().unwrap_or(&self.root))?;
         fs::rename(self.root.join("new"), path)
     }
@@ -235,8 +223,8 @@ impl Store {
         let mut new = self.create_new()?;
         new.write_all(&serde_json::to_vec(list).map_err(io::Error::other)?)?;
         new.sync_all()?;
-        self.keep(&list_key(&backup.index, &backup.at))?;
-        sync_dir(&path_of(root, &lists_key(&backup.index)))?;
+        self.keep(&self.list(&backup.index, &backup.at))?;
+        sync_dir(&self.lists(&backup.index))?;
         sync_dir(&root.join("indexes"))?;
         sync_dir(root)
     }
@@ -252,7 +240,7 @@ impl Store {
         for is_packed in [true, false] {
             let mut file =
                 StoredFile { size, sha256: sha256.to_owned(), packed: is_packed.then_some(0) };
-            let path = path_of(&self.root, &file.key());
+            let path = file.path(&self.root);
             let Ok(m) = fs::metadata(&path) else {
                 continue;
             };
@@ -276,7 +264,7 @@ impl Store {
     /// When the backups of `index` were taken, oldest first.
     fn times(&self, index: &str) -> io::Result<Vec<String>> {
         let mut times = Vec::new();
-        for name in self.names(&lists_key(index))? {
+        for name in names_in(&self.lists(index))? {
             if let Some(at) = name.strip_suffix(".json").filter(|at| is_time_name(at)) {
                 times.push(at.to_owned());
             }
@@ -286,13 +274,13 @@ impl Store {
     }
 
     fn read(&self, index: &str, at: &str) -> io::Result<Backup> {
-        let key = list_key(index, at);
+        let path = self.list(index, at);
         let bad = |e: String| {
             // It can have a name from the list in it, of any length.
             let e: String = e.chars().take(200).collect();
-            fail(format!("{} is not a usable backup: {e}", path_of(&self.root, &key).display()))
+            fail(format!("{} is not a usable backup: {e}", path.display()))
         };
-        let raw = fs::read(path_of(&self.root, &key))?;
+        let raw = fs::read(&path)?;
         let raw: serde_json::Value =
             serde_json::from_slice(&raw).map_err(|e| bad(e.to_string()))?;
         if raw["format"].as_u64().is_some_and(|f| f > u64::from(FORMAT)) {
@@ -348,7 +336,7 @@ impl Store {
 
     pub(crate) fn indexes(&self) -> io::Result<Vec<String>> {
         self.refuse_unreadable()?;
-        let mut names = self.names("indexes")?;
+        let mut names = names_in(&self.root.join("indexes"))?;
         names.retain(|n| talonsearchd::is_valid_index_name(n));
         names.sort_unstable();
         Ok(names)
@@ -380,10 +368,10 @@ impl Store {
         let used: HashSet<_> =
             kept.into_iter().flat_map(|b| b.files.into_values()).map(|f| f.name()).collect();
         for b in &old {
-            fs::remove_file(path_of(root, &list_key(index, &b.at)))?;
+            fs::remove_file(self.list(index, &b.at))?;
         }
         // Before the files go, or a power loss could bring back a list without them.
-        sync_dir(&path_of(root, &lists_key(index)))?;
+        sync_dir(&self.lists(index))?;
         let files = root.join("files");
         for start in names_in(&files)? {
             for name in names_in(&files.join(&start))? {
@@ -681,7 +669,7 @@ fn copy_to_store(
             if let Some(same) = store.find(&stored_file.sha256, size, like)? {
                 stored_file = same;
             } else {
-                store.keep(&stored_file.key())?;
+                store.keep(&stored_file.path(&store.root))?;
                 stored += stored_file.stored();
             }
         }
@@ -805,8 +793,8 @@ fn copy_all(next: &Path, store: &Store, backup: &Backup) -> io::Result<()> {
 }
 
 fn copy(to: &Path, name: &str, file: &StoredFile, root: &Path) -> io::Result<()> {
-    let from = File::open(path_of(root, &file.key()))
-        .map_err(|e| fail(format!("the backup lacks {name}: {e}")))?;
+    let from =
+        File::open(file.path(root)).map_err(|e| fail(format!("the backup lacks {name}: {e}")))?;
     let mut out = File::create_new(to)?;
     if !unpack(from, file, &mut out)? {
         return Err(fail(format!("{name} is damaged in the backup")));
