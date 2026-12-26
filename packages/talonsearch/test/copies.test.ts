@@ -131,6 +131,25 @@ test("a network that fails at any request costs only time", async () => {
   });
 }, 90_000);
 
+test("a copy goes on when nobody reads what it logs", async () => {
+  await withPair("log", async (p) => {
+    const { leader, copy, network } = p;
+    await copy.start();
+    await same(p);
+    copy.proc?.stderr?.destroy();
+    network.rule = () => "cut";
+    network.cut();
+    await until("the copy has a problem", async () => (await health(p)).problem !== undefined);
+    await Bun.sleep(300);
+    network.rule = () => undefined;
+    await leader.call("POST", "/indexes/docs/documents", docs(1, 20, 11));
+    await same(p);
+    await leader.call("POST", "/indexes/later");
+    await leader.call("POST", "/indexes/later/documents", docs(1, 9, 1));
+    await same(p, "later", 20);
+  });
+}, 60_000);
+
 test("the leader loses its last writes, is built again, or gets other settings", async () => {
   await withPair("again", async (p) => {
     const { leader, copy } = p;

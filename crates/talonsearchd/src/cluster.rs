@@ -12,7 +12,7 @@
 //! for a disk or for a copy that reads slowly, and must not take the threads of searches.
 
 use crate::copy::{CopyHealth, Copying};
-use crate::{write_json_err, IndexRegistry, ServeOutcome, Served, WorkerScratch};
+use crate::{log, write_json_err, IndexRegistry, ServeOutcome, Served, WorkerScratch};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::hash::{BuildHasher, RandomState};
@@ -314,7 +314,7 @@ fn route(reg: &IndexRegistry, req: &Request, out: &mut Vec<u8>) -> Status {
             return fail(out, "410 Gone", "gone", why);
         }
         // Its text can have a path in it, which is for this server's own log.
-        eprintln!("talonsearchd: cannot send index '{name}' to a copy: {e}");
+        log!("cannot send index '{name}' to a copy: {e}");
         let why = "the leader could not read the index; see its log";
         fail(out, "500 Internal Server Error", "copy_failed", why)
     })

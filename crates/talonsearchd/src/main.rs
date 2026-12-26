@@ -181,14 +181,14 @@ fn main() {
     let cluster = match (secret, leader) {
         (None, None) => None,
         (None, Some(_)) => {
-            eprintln!("talonsearchd: --leader needs the secret of the leader in TALONSEARCH_CLUSTER_SECRET");
+            talonsearch_core::log!("talonsearchd: --leader needs the secret of the leader in TALONSEARCH_CLUSTER_SECRET");
             std::process::exit(2);
         }
         (Some(secret), leader) => {
             match talonsearchd::ClusterOptions::new(&secret, leader.as_deref()) {
                 Ok(options) => Some(options),
                 Err(e) => {
-                    eprintln!("talonsearchd: {e}");
+                    talonsearch_core::log!("talonsearchd: {e}");
                     std::process::exit(2);
                 }
             }

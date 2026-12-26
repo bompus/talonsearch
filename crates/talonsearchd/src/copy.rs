@@ -6,7 +6,7 @@
 
 use crate::cluster::{ClusterOptions, Names, LOG_HEAD, MAX_INDEXES, PART};
 use crate::fetch::{again, is_again, shown, Client};
-use crate::{is_valid_index_name, IndexRegistry, Served};
+use crate::{is_valid_index_name, log, IndexRegistry, Served};
 use parking_lot::Mutex;
 use serde::Serialize;
 use std::collections::BTreeMap;
@@ -112,7 +112,7 @@ pub(crate) fn recover(data_dir: &Path) -> io::Result<()> {
         let moved = name.strip_prefix('.').and_then(|n| n.strip_suffix(".copied"));
         if let Some(name) = moved.filter(|n| is_valid_index_name(n)) {
             if let Err(e) = CopyDir::recover(&data_dir.join(name)) {
-                eprintln!("talonsearchd: cannot clean up after copy '{name}' was replaced: {e}");
+                log!("cannot clean up after copy '{name}' was replaced: {e}");
             }
         }
     }
@@ -133,7 +133,7 @@ pub(crate) fn open_local(data_dir: &Path) -> io::Result<Vec<(String, CopyDir)>> 
     for name in names {
         match CopyDir::open(&data_dir.join(&name)) {
             Ok(dir) => dirs.push((name, dir)),
-            Err(e) => eprintln!("talonsearchd: skipping copy '{name}': {e}"),
+            Err(e) => log!("skipping copy '{name}': {e}"),
         }
     }
     Ok(dirs)
@@ -167,7 +167,7 @@ pub(crate) fn start(reg: &Arc<IndexRegistry>, dirs: Vec<(String, CopyDir)>) -> i
                         )));
                     }
                     if let Some(why) = cluster.copying.refusal(&name, cfg!(windows), FOLDS_CASE) {
-                        eprintln!("talonsearchd: index '{name}' cannot be copied: {why}");
+                        log!("index '{name}' cannot be copied: {why}");
                         let problem = Mutex::new(Some(why));
                         let refused = Progress { problem, is_refused: true, ..Progress::default() };
                         cluster.copying.0.lock().insert(name, Arc::new(refused));
@@ -179,9 +179,10 @@ pub(crate) fn start(reg: &Arc<IndexRegistry>, dirs: Vec<(String, CopyDir)>) -> i
             });
             let now = names.as_ref().err().map(ToString::to_string);
             if now != problem {
-                match &now {
-                    Some(e) => eprintln!("talonsearchd: {e}"),
-                    None => eprintln!("talonsearchd: {leader} answers again"),
+                if let Some(e) = &now {
+                    log!("{e}");
+                } else {
+                    log!("{leader} answers again");
                 }
                 problem = now;
             }
@@ -210,7 +211,7 @@ fn follow(reg: &Arc<IndexRegistry>, name: String, dir: Option<CopyDir>) {
         let problem = Some(format!("not followed yet: {e}"));
         let mut last = progress.problem.lock();
         if *last != problem {
-            eprintln!("talonsearchd: copy '{name}': not followed yet: {e}");
+            log!("copy '{name}': not followed yet: {e}");
             *last = problem;
         }
     }
@@ -330,7 +331,7 @@ impl Copy {
                 Ok(()) => {
                     pause = FIRST_PAUSE;
                     if self.progress.problem.lock().take().is_some() {
-                        eprintln!("talonsearchd: copy '{}' follows again", self.name);
+                        log!("copy '{}' follows again", self.name);
                     }
                 }
                 Err(e) if is_again(&e) => {
@@ -343,7 +344,7 @@ impl Copy {
                     let problem = Some(e.to_string());
                     let mut last = self.progress.problem.lock();
                     if *last != problem {
-                        eprintln!("talonsearchd: copy '{}': {e}", self.name);
+                        log!("copy '{}': {e}", self.name);
                         *last = problem;
                     }
                     drop(last);
