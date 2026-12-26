@@ -264,7 +264,7 @@ func loadNativeAPI(explicitPath string) (*C.talon_api_t, error) {
 	rc := C.talon_load_api(cPath, api)
 	if rc != 0 {
 		C.free(unsafe.Pointer(api))
-		return nil, fmt.Errorf("failed to load %q (code=%d); set TALONSEARCH_LIB_PATH or NativeOptions.LibPath", resolved, int(rc))
+		return nil, fmt.Errorf("failed to load %q (code=%d); to install it, see https://github.com/bompus/talonsearch/blob/main/docs/install.md, or name it in TALONSEARCH_LIB_PATH or NativeOptions.LibPath", resolved, int(rc))
 	}
 	loadedLibs[resolved] = api
 	return api, nil

@@ -77,7 +77,7 @@ The chart shows TalonSearch as a server, measured on 2026-12-22 and 2026-12-23. 
 
 ## Quick start
 
-Releases come with prebuilt packages and programs, so you won't need Rust. The first release is not out yet; until then, [build from source](#build-from-source).
+The first release is not out yet. Until then, build TalonSearch once with Rust and [add it to your project](docs/install.md).
 
 ### Inside your app
 
@@ -174,7 +174,7 @@ No database? Leave out `source`, then load a file with `talonsearch import produ
 
 ### Build from source
 
-Needs Rust 1.100 or later. The in-process library alone needs 1.90. The programs and libraries land in `target/release`:
+Needs Rust 1.100 or later. The programs and libraries land in `target/release`, and [Install](docs/install.md) says how each language finds them:
 
 ```bash
 cargo build --release --workspace

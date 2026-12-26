@@ -6,6 +6,10 @@ Zero-dependency TypeScript client and framework handlers for [TalonSearch](https
 - **`createTalonHandler` / `createTalonNodeHandler`** (`talonsearch/handler`) — zero-dependency standard Web Fetch handler (Hono, Elysia, `Bun.serve`, Deno, Workers, Next.js, SvelteKit, Remix, Astro, Nitro) and Node.js HTTP wrapper (Express, Fastify, Koa, `node:http`) with server-enforced multi-tenant `authorize` ACL injection
 - **`TalonNativeIndex`** (`talonsearch/native`, **Bun + Node.js**) — in-process embedded mode and hybrid zero-IPC `openReadOnlyLive` shared-memory mode (`state.shm`) running over `bun:ffi` on Bun and zero-dependency Node-API (`process.dlopen`) on Node.js (`openOrCreate`, `createEmpty`, `buildAndOpen`, `open`, `openReadOnlyLive`, `search`, `msearch`, `complete`, `getDoc`, `getDocs`, `upsert`, `update`, `sync`, `delete`, `fromConfig`), auto-resolving precompiled `@talonsearch/<os>-<arch>` binaries
 
+## Install
+
+The first release is not out yet. Until then, [install it from source](https://github.com/bompus/talonsearch/blob/main/docs/install.md).
+
 ```ts
 import { TalonHttpClient } from "talonsearch";
 

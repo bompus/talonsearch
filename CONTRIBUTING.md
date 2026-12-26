@@ -81,11 +81,15 @@ The maintainer lands pull requests, and your commits keep you as their author.
 
 ## Releasing
 
-Tagging `vX.Y.Z` on `main` triggers `.github/workflows/publish.yml`, which verifies version parity across `Cargo.toml`, `packages/talonsearch/package.json` (including `@talonsearch/*` optional dependencies), and `packages/python/pyproject.toml`, builds the 5 native targets and Python wheel, publishes to npm via OIDC trusted publishing, and creates the GitHub Release with `SHA256SUMS.txt`.
+Tagging `vX.Y.Z` on `main` triggers `.github/workflows/publish.yml`, which verifies version parity across `Cargo.toml`, `packages/talonsearch/package.json` (including `@talonsearch/*` optional dependencies), and `packages/python/pyproject.toml`, builds the 5 native targets and the Python wheels, publishes to npm and PyPI via OIDC trusted publishing, pushes the server's image to `ghcr.io`, and creates the GitHub Release with `SHA256SUMS.txt` and the changelog section of the version.
 
 The jobs that can publish install no packages. They run `scripts/take-built.ts`, which makes each package folder from the tagged commit and takes only named files from the build jobs. Keep it that way: a dependency that runs in those jobs could publish under our name.
 
-No development dependency makes code that a release ships. `scripts/build-js.ts` turns `packages/talonsearch/src` into JavaScript with Node alone, in the job that publishes it; the tests compare its output with that of `tsc`, which makes only the `.d.ts` files. The job `build-wheel` builds the Python wheel with the one `setuptools` in `.github/wheel-requirements.txt`, checked by hash. To update it, change the version and the hash there together, from the file list on PyPI.
+No development dependency makes code that a release ships. `scripts/build-js.ts` turns `packages/talonsearch/src` into JavaScript with Node alone, in the job that publishes it; the tests compare its output with that of `tsc`, which makes only the `.d.ts` files. The job `build-wheels` builds the Python wheels with the one `setuptools` in `.github/wheel-requirements.txt`, checked by hash. To update it, change the version and the hash there together, from the file list on PyPI.
+
+A Python wheel has the native library in it: one wheel for each platform, and one without the library for the others (`scripts/build-wheels.sh`). `docker/Dockerfile` makes the image from the Linux archives of the release (`scripts/make-archive.sh`), so nothing is compiled twice. Packagist reads the PHP package from the version tag, and reads `composer.json` only from the root of a repository, so it is there and not in `packages/php`.
+
+A program of the release runs on Linux with glibc 2.34 or later, and the workflow stops when a build needs a newer one. The names of the wheels say the same.
 
 For the Go submodule (`packages/go/go.mod`), also push the submodule tag `packages/go/vX.Y.Z` pointing to the same commit so `go get github.com/bompus/talonsearch/packages/go@vX.Y.Z` resolves cleanly.
 

@@ -594,7 +594,8 @@ final class TalonNativeIndex
             } catch (\Throwable $e) {
                 throw new RuntimeException(
                     "Failed to load TalonSearch native library '{$resolved}': {$e->getMessage()}. "
-                    . 'Set TALONSEARCH_LIB_PATH or pass $libPath to libtalonsearch_ffi.{so,dylib,dll}.',
+                    . 'To install it, see https://github.com/bompus/talonsearch/blob/main/docs/install.md, '
+                    . 'or name it in TALONSEARCH_LIB_PATH or $libPath.',
                     0,
                     $e,
                 );

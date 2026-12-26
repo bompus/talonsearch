@@ -1,6 +1,6 @@
 # Make a first search
 
-Put three products in an index, search them from the command line, then over HTTP and from your own code. This page starts where the [install steps](../README.md#quick-start) end. If you built from source, the `talonsearch` command is `target/release/talonsearch`.
+Put three products in an index, search them from the command line, then over HTTP and from your own code. This page starts where [Install](install.md) ends. The `talonsearch` command is `target/release/talonsearch` in the folder where you built it.
 
 Work in a new, empty folder.
 

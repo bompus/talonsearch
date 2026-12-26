@@ -2,7 +2,7 @@
 
 New to TalonSearch? Do these two in order:
 
-1. [Install it](../README.md#quick-start), or build it from source.
+1. [Install it](install.md) for your language.
 2. [Make a first search](first-search.md): put three products in an index, search them, then do the same over HTTP and from your own code.
 
 ## Fill an index

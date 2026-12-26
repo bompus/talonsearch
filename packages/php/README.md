@@ -5,6 +5,10 @@ Zero-dependency PHP 8.1+ client for [TalonSearch](https://github.com/bompus/talo
 - **`TalonHttpClient`** (`ext-curl`) — persistent keep-alive HTTP/1.1 client supporting both TCP and Unix domain sockets (`CURLOPT_UNIX_SOCKET_PATH`), ideal for PHP-FPM or shared hosts where `ext-ffi` is disabled.
 - **`TalonNativeIndex`** (`ext-ffi`) — in-process search and zero-IPC `openReadOnlyLive` (`state.shm`) reader calling `libtalonsearch_ffi` directly via preallocated zero-JSON C buffers (`talon_search_fast`), ideal for FrankenPHP, Laravel Octane, Swoole, or CLI workers.
 
+## Install
+
+The first release is not out yet. Until then, [install it from source](https://github.com/bompus/talonsearch/blob/main/docs/install.md). `TalonNativeIndex` needs the library from that page; `TalonHttpClient` does not.
+
 ## Quick start
 
 ### HTTP / Unix socket (`ext-curl`)
@@ -50,4 +54,4 @@ $client->sync('products', $allRows);              // the index now matches exact
 $client->delete('products', [4, 5]);
 ```
 
-Create the index with [`fields`](https://github.com/bompus/talonsearch/blob/main/docs/fields.md) to use your own field names. Without Composer, load every file in `src/`.
+Create the index with [`fields`](https://github.com/bompus/talonsearch/blob/main/docs/fields.md) to use your own field names. Without Composer, load every file in `packages/php/src/`.
