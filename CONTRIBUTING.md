@@ -67,7 +67,7 @@ TALONSEARCH_BUN_ZSTD="$(bun native/bun-zstd/build.ts)" cargo test --workspace --
 ## Pull requests
 
 - Keep changes focused on one topic with tests covering new behavior and edge cases.
-- Add a user-visible line under `## Unreleased` in `CHANGELOG.md`.
+- Keep `## Unreleased` in `CHANGELOG.md` right for users: what is different from the last release, or, before the first one, what TalonSearch does.
 - Never commit private credentials, customer data, or hardcoded home paths.
 - Keep `unsafe` blocks minimal and annotated with `#[expect(unsafe_code, reason = "...")]`.
 

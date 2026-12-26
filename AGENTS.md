@@ -22,8 +22,12 @@ there, close the pull request with a comment naming the landing commit.
 
 ## Releases
 
-A change users will notice gets a `CHANGELOG.md` entry under `Unreleased` in
-the same commit. Changelog entries describe completed changes.
+`CHANGELOG.md` tells users what is different from the last release they could
+get. Until the first release it only lists what TalonSearch does, under
+`### Added`: a new feature gets a line in the same commit, or changes the line
+it belongs to, and a fix or a speed-up gets none. After that, a change users
+will notice since the last release gets an entry under `Unreleased` in the same
+commit. Figures of a speed-up belong in its pull request.
 
 Before every version bump, re-run the benchmarks on the code being released
 (`bun run bench:quick` or the full isolated benchmark protocol), regenerate the

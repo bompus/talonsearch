@@ -45,6 +45,8 @@ echo '{"q":"mug","filter":{"status":"active"},"limit":5}' | talonsearch search p
 
 **Settings:** `data_dir` (relative to the file), `http` (`"none"` for no TCP), `http_unix`, `cors_origin`, `slow_ms` and `slow_words` ([slow searches](slow-searches.md)), and `indexes`. Each index takes any [schema setting](fields.md#index-settings-schemajson) and an optional `source`. A text setting or a source `url` starting with `$` is read from the environment, so passwords stay out of the file.
 
+**Memory:** a server keeps freed memory for a second, so that writes that follow each other are fast. To give it back sooner, start it with `MIMALLOC_PURGE_DELAY=100` (milliseconds) in its environment.
+
 **Sources:**
 
 | Setting               | Meaning                                                                                      |
