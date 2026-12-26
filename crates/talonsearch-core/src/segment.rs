@@ -472,11 +472,6 @@ impl<V> ArenaStrMap<V> {
         idx
     }
 
-    fn word(&self, at: usize) -> &str {
-        let (start, end, _) = self.entries[at];
-        std::str::from_utf8(&self.bytes[start as usize..end as usize]).unwrap_or_default()
-    }
-
     fn into_flat(self) -> (Vec<u8>, Vec<(u32, u32, V)>) {
         (self.bytes, self.entries)
     }
@@ -1111,6 +1106,50 @@ fn finalize_chunks_to_segment(
     write_segment(raw_bytes, pool, threads, docs, &lens, tables, lists, index_dir, schema)
 }
 
+/// Spellings in order, each with its term if that is another word, and whether it is in a title or
+/// code.
+type SortedSpellings<'a> = Vec<(&'a str, Option<&'a str>, bool)>;
+
+/// The spellings of all tables in order, each once, with its term if that is another word, and whether
+/// it is in a title or code. `in_title` tells that of one in a table, or `None` when it goes. It is
+/// asked after `meanwhile` has run, beside the sorting.
+fn sort_surfaces<T: Send>(
+    tables: &[WordTable],
+    num_s: usize,
+    meanwhile: impl FnOnce() -> T + Send,
+    in_title: impl Fn(WordRef) -> Option<bool> + Sync,
+) -> (T, SortedSpellings<'_>) {
+    let sort = || {
+        let shards =
+            WordShards::new(tables, num_s, |table| table.surf_entries.len(), WordTable::surf_bytes);
+        let sorted: Vec<_> = (0..num_s).into_par_iter().map(|shard| shards.sorted(shard)).collect();
+        (shards, sorted)
+    };
+    let (done, (shards, sorted)) = rayon::join(meanwhile, sort);
+    let dedupe = |words: Vec<WordRef>| {
+        let mut out = Vec::new();
+        for same in words.chunk_by(|a, b| shards.cmp(*a, *b).is_eq()) {
+            let Some(in_title) = same.iter().filter_map(|&w| in_title(w)).reduce(|a, b| a | b)
+            else {
+                continue;
+            };
+            let surf = text(shards.word(same[0]));
+            let table = &tables[usize::from(same[0].chunk)];
+            let stem = table.term_bytes(table.surf_entries[same[0].at as usize].2 .0 as usize);
+            let stem = (stem != surf.as_bytes()).then(|| text(stem));
+            out.push((surf, stem, in_title));
+        }
+        out
+    };
+    let deduped: Vec<Vec<_>> = sorted.into_par_iter().map(dedupe).collect();
+    let mut merged = Vec::with_capacity(deduped.iter().map(Vec::len).sum());
+    for shard in deduped {
+        merged.extend(shard);
+    }
+    merged.par_sort_unstable_by(|a, b| a.0.cmp(b.0));
+    (done, merged)
+}
+
 /// Writes a segment. `lens` has the word counts of the fields of each document, `tables` the words,
 /// and `lists` their postings.
 #[expect(clippy::too_many_arguments, reason = "the parts of a segment")]
@@ -1140,15 +1179,16 @@ fn write_segment(
     let avgdl_code = (sum_c as f32) / (global_docs.max(1) as f32);
     let avgdl_body = (sum_b as f32) / (global_docs.max(1) as f32);
 
-    // Run two independent finalization tracks concurrently on `pool`:
+    // Run two finalization tracks concurrently on `pool`:
     // Track A: Roaring filter merge + `docids.bin` + `docstore.bin`/`.idx` + `roaring.bin` I/O
-    // Track B: Parallel surface hash-partition, dedup, and sort (zero serial string clones), then
-    // parallel sharded postings/positions encoding (`postings.bin`, `positions.bin`)
+    // Track B: the spellings, and the sharded postings and positions (`postings.bin`,
+    // `positions.bin`). A build does one after the other, so that only one of the two tables of
+    // sorted words is in memory. In a merge of lists, reading them tells which spellings stay.
     let num_s = (threads * 2).clamp(16, 64);
     let block_size = schema.normalized_docstore_block_size();
     let mut io_res: io::Result<()> = Ok(());
     let mut terms_res: io::Result<EncodedTermsResult<'_>> = Ok((Vec::new(), Vec::new()));
-    let mut sorted_surfaces: Vec<(&str, Option<&str>, bool)> = Vec::new();
+    let mut sorted_surfaces = SortedSpellings::new();
 
     pool.scope(|s| {
         let tables_ref = &tables;
@@ -1208,54 +1248,30 @@ fn write_segment(
             })();
         });
 
-        // Track B: Fully parallel surface partition + dedup + sort (borrows `&str` until deduped!)
         s.spawn(move |_| {
-            let shards = WordShards::new(
-                tables_ref,
-                num_s,
-                |table| table.surf_entries.len(),
-                WordTable::surf_bytes,
-            );
-            let deduped: Vec<Vec<(&str, Option<&str>, bool)>> = (0..num_s)
-                .into_par_iter()
-                .map(|shard_i| {
-                    let mut out = Vec::new();
-                    for same in shards.sorted(shard_i).chunk_by(|a, b| shards.cmp(*a, *b).is_eq()) {
-                        let entry = |w: &WordRef| {
-                            tables_ref[usize::from(w.chunk)].surf_entries[w.at as usize].2
-                        };
-                        let surf = text(shards.word(same[0]));
-                        let stem = tables_ref[usize::from(same[0].chunk)]
-                            .term_bytes(entry(&same[0]).0 as usize);
-                        let stem = (stem != surf.as_bytes()).then(|| text(stem));
-                        out.push((surf, stem, same.iter().any(|w| entry(w).1)));
-                    }
-                    out
-                })
-                .collect();
-
-            drop(shards);
-            let total_deduped: usize = deduped.iter().map(Vec::len).sum();
-            let mut merged = Vec::with_capacity(total_deduped);
-            for shard in deduped {
-                merged.extend(shard);
+            let encode = || {
+                encode_final_sharded(
+                    threads,
+                    tables_ref,
+                    lists_ref,
+                    lens,
+                    schema,
+                    avgdl_title,
+                    avgdl_code,
+                    avgdl_body,
+                    index_dir,
+                )
+            };
+            if let Lists::Segments(lists) = lists_ref {
+                let in_title = |w| lists.in_title(tables_ref, w);
+                (*terms_slot, *surf_slot) = sort_surfaces(tables_ref, num_s, encode, in_title);
+            } else {
+                let in_title = |w: WordRef| {
+                    Some(tables_ref[usize::from(w.chunk)].surf_entries[w.at as usize].2 .1)
+                };
+                *surf_slot = sort_surfaces(tables_ref, num_s, || (), in_title).1;
+                *terms_slot = encode();
             }
-            merged.par_sort_unstable_by(|a, b| a.0.cmp(b.0));
-            *surf_slot = merged;
-
-            // Then the sharded postings and positions, so that only one of the two tables of sorted
-            // words is in memory.
-            *terms_slot = encode_final_sharded(
-                threads,
-                tables_ref,
-                lists_ref,
-                lens,
-                schema,
-                avgdl_title,
-                avgdl_code,
-                avgdl_body,
-                index_dir,
-            );
         });
     });
 
@@ -1542,8 +1558,8 @@ fn read_for_merge<'a>(
 }
 
 /// Streaming wave-bounded compaction: reads the order of the documents from docstore blocks in
-/// parallel batches, and each document again when it is written. A merge into one segment takes the
-/// words from the lists of the old ones, one into several splits the texts again. Writes each
+/// parallel batches, and each document again when it is written. The words come from the lists of the
+/// old segments, or from the texts when those lists cannot be used. Writes each
 /// compacted segment once a wave reaches `COMPACT_WAVE_MAX_DOCS` (~400K docs) or `WAVE_TARGET_BYTES`
 /// (256 MiB raw). Keeps peak compaction RAM bounded at O(1 wave) even at 10M+ docs, while
 /// compacting <= 400K-doc indexes into a single optimal segment. Returns the new segments' names,
@@ -1592,7 +1608,7 @@ pub fn compact_segments_into_waves(
     let flush_wave = |wave: &mut Vec<MergeKey>,
                       wave_bytes: &mut usize,
                       emitted: &mut Vec<String>,
-                      is_last: bool|
+                      span: Range<(usize, u32)>|
      -> io::Result<()> {
         if wave.is_empty() {
             return Ok(());
@@ -1613,19 +1629,17 @@ pub fn compact_segments_into_waves(
         pool.install(|| {
             keys.par_sort_unstable_by_key(|k| (k.tenant_id, k.status_key, k.year_rev, k.ext_id));
         });
-        // A merge into several segments would read all lists for each of them.
-        let mut is_built = false;
-        if is_last && emitted.len() == 1 {
-            let merge = || {
-                merge_lists::build(
-                    segments, tombstones, &keys, &seg_dir, schema, &pool, threads, older_dict,
-                )
-            };
-            match catch_unwind(AssertUnwindSafe(merge)) {
-                Ok(built) => is_built = built?.is_some(),
-                Err(_) => merge_lists::report("a list is damaged"),
-            }
-        }
+        let merge = || {
+            merge_lists::build(
+                segments, tombstones, &keys, span, &seg_dir, schema, &pool, threads, older_dict,
+            )
+        };
+        let is_built = if let Ok(built) = catch_unwind(AssertUnwindSafe(merge)) {
+            built?.is_some()
+        } else {
+            merge_lists::report("a list is damaged");
+            false
+        };
         if !is_built {
             build_ordered(
                 keys.len(),
@@ -1646,6 +1660,8 @@ pub fn compact_segments_into_waves(
     };
 
     let run = (|| -> io::Result<()> {
+        // Where the wave begins: a source and a document there.
+        let mut start = (0, 0);
         for (seg_idx, seg) in segments.iter().enumerate() {
             let dead = tombstones.get(seg_idx);
             let total_blks = seg.docstore_block_count();
@@ -1662,13 +1678,15 @@ pub fn compact_segments_into_waves(
                     wave_bytes += key.raw_bytes as usize;
                     wave.push(key);
                     if wave.len() >= COMPACT_WAVE_MAX_DOCS || wave_bytes >= WAVE_TARGET_BYTES {
-                        flush_wave(&mut wave, &mut wave_bytes, &mut emitted, false)?;
+                        let end = (seg_idx, key.doc + 1);
+                        flush_wave(&mut wave, &mut wave_bytes, &mut emitted, start..end)?;
+                        start = end;
                     }
                 }
                 b = end_b;
             }
         }
-        flush_wave(&mut wave, &mut wave_bytes, &mut emitted, true)?;
+        flush_wave(&mut wave, &mut wave_bytes, &mut emitted, start..(segments.len(), 0))?;
         Ok(())
     })();
 
@@ -3416,7 +3434,7 @@ impl MmapSegment {
 mod tests {
     use super::{
         build_segment_from_docs, compact_segments_into_waves, merge_lists, read_merge_keys,
-        MmapSegment, SegmentTombstones, DOC_DECODE_CACHE, KEPT_ROOM,
+        MergeKey, MmapSegment, SegmentTombstones, DOC_DECODE_CACHE, KEPT_ROOM,
     };
     use crate::{DocInput, IndexSchema};
     use roaring::RoaringBitmap;
@@ -3541,8 +3559,15 @@ mod tests {
                         let start = ["run", "Running", "runs", "runner", "équipé", "x"];
                         let word = start[below(6) as usize];
                         // Some are in every document, others in one.
-                        match below(4) {
+                        match below(5) {
                             0 => word.to_owned(),
+                            // Two spellings of one term.
+                            1 => {
+                                let number = below(words).to_string();
+                                let letters = number.bytes().map(|n| char::from(n - b'0' + b'j'));
+                                let end = ["", "s"][below(2) as usize];
+                                format!("ta{}k{end}", letters.collect::<String>())
+                            }
                             _ => format!("{word}{}", below(words)),
                         }
                     };
@@ -3587,21 +3612,43 @@ mod tests {
     /// The files of a build from the documents that stay, and of a merge from the word lists if that
     /// is possible.
     fn build_and_merge(sources: &Sources) -> (Files, Option<Files>) {
+        build_and_merge_each(sources, &[]).remove(0)
+    }
+
+    /// The same for each new segment, when one ends before each of `ends`, places among the documents
+    /// that stay.
+    fn build_and_merge_each(sources: &Sources, ends: &[usize]) -> Vec<(Files, Option<Files>)> {
         let schema = IndexSchema::default();
         let (built, merged) = (sources.dir.join("built"), sources.dir.join("merged"));
-        build_segment_from_docs(&sources.live, &built, &schema, 1).unwrap();
+        let (segments, dead) = (&sources.segments, &sources.dead);
         let pool = rayon::ThreadPoolBuilder::new().num_threads(3).build().unwrap();
         let mut keys = Vec::new();
-        for (at, segment) in sources.segments.iter().enumerate() {
+        for (at, segment) in segments.iter().enumerate() {
             let blocks = 0..segment.docstore_block_count();
-            let dead = Some(&sources.dead[at]);
-            keys.extend(read_merge_keys(&pool, &sources.segments, at, dead, blocks).unwrap());
+            keys.extend(read_merge_keys(&pool, segments, at, Some(&dead[at]), blocks).unwrap());
         }
-        keys.sort_unstable_by_key(|k| (k.tenant_id, k.status_key, k.year_rev, k.ext_id));
-        std::fs::create_dir_all(&merged).unwrap();
-        let (segments, dead) = (&sources.segments, &sources.dead);
-        let meta = merge_lists::build(segments, dead, &keys, &merged, &schema, &pool, 3, None);
-        (files_of(&built), meta.unwrap().map(|_| files_of(&merged)))
+        assert_eq!(keys.len(), sources.live.len());
+        let (mut first, mut start) = (0, (0, 0));
+        let new_segment = |&end: &usize| {
+            let mut keys = keys[std::mem::replace(&mut first, end)..end].to_vec();
+            let next = |key: &MergeKey| (key.source as usize, key.doc + 1);
+            let is_last = end == sources.live.len();
+            let to = if is_last { (segments.len(), 0) } else { keys.last().map_or(start, next) };
+            let span = std::mem::replace(&mut start, to)..to;
+            let live = &sources.live;
+            let at = |key: &MergeKey| live.binary_search_by_key(&key.ext_id, |d| d.id).unwrap();
+            let docs: Vec<_> = keys.iter().map(|key| live[at(key)].clone()).collect();
+            for dir in [&built, &merged] {
+                let _ = std::fs::remove_dir_all(dir);
+                std::fs::create_dir_all(dir).unwrap();
+            }
+            build_segment_from_docs(&docs, &built, &schema, 1).unwrap();
+            keys.sort_unstable_by_key(|k| (k.tenant_id, k.status_key, k.year_rev, k.ext_id));
+            let meta =
+                merge_lists::build(segments, dead, &keys, span, &merged, &schema, &pool, 3, None);
+            (files_of(&built), meta.unwrap().map(|_| files_of(&merged)))
+        };
+        ends.iter().chain([&sources.live.len()]).map(new_segment).collect()
     }
 
     #[test]
@@ -3610,10 +3657,21 @@ mod tests {
             let sources = random_sources("merge", seed);
             let mut is_from_lists = false;
             if !sources.live.is_empty() {
-                let (built, merged) = build_and_merge(&sources);
-                is_from_lists = merged.is_some();
-                if let Some(merged) = merged {
-                    assert_same_files(&built, &merged, &format!("seed {seed}"));
+                // Every other time into three segments.
+                let docs = sources.live.len();
+                let mut ends = Vec::new();
+                if seed % 2 == 0 && docs > 2 {
+                    let first = 1 + seed as usize * 7 % (docs - 2);
+                    ends = vec![first, first + 1 + seed as usize % (docs - first - 1)];
+                }
+                let all: u32 = sources.segments.iter().map(|segment| segment.meta.doc_count).sum();
+                for (built, merged) in build_and_merge_each(&sources, &ends) {
+                    is_from_lists = merged.is_some();
+                    let few_go = all as usize - docs <= docs / 2;
+                    assert!(!ends.is_empty() || is_from_lists == few_go, "seed {seed}");
+                    if let Some(merged) = merged {
+                        assert_same_files(&built, &merged, &format!("seed {seed}, {ends:?}"));
+                    }
                 }
             }
             is_from_lists

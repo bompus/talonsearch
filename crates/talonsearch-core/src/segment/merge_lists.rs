@@ -1,8 +1,8 @@
 //! Merges segments from their word lists, without splitting the texts of the documents again.
 //!
 //! The result has the files, byte for byte, that a build from the texts has. What the lists do not
-//! say comes from the texts: how many words each field has, counted when a document is packed, and
-//! which spellings only the documents had that are left out.
+//! say comes from the texts when a document is packed: how many words each field has, and which of
+//! the spellings of a word its documents have, when some documents of a segment go elsewhere.
 
 use super::{
     learn_dict, partition_count, read_for_merge, write_segment, ArenaStrMap, ChunkDocs, Counts,
@@ -16,12 +16,12 @@ use crate::codec::{
     DecodedPosBlock, BLOCK_LEN,
 };
 use crate::dict::TermMeta;
-use crate::doc::DocInput;
 use crate::schema::IndexSchema;
 use bitpacking::{BitPacker, BitPacker4x};
 use rayon::prelude::*;
 use std::fmt::Display;
 use std::io;
+use std::ops::Range;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -29,44 +29,48 @@ use std::sync::Arc;
 /// The new place of a document that is left out.
 const GONE: u32 = u32::MAX;
 
-/// Builds a segment from the documents of `keys`, which are in their final order. `None` when it has
-/// to be built from the texts.
+/// Builds a segment from the documents of `keys`, which are in their final order. They are those
+/// that stay of `span`, from a source and a document there to another. `None` when it has to be built
+/// from the texts.
 #[expect(clippy::too_many_arguments, reason = "what to build, where and with what")]
 pub(super) fn build(
     sources: &[Arc<MmapSegment>],
     dead: &[SegmentTombstones],
     keys: &[MergeKey],
+    span: Range<(usize, u32)>,
     index_dir: &Path,
     schema: &IndexSchema,
     pool: &rayon::ThreadPool,
     threads: usize,
     older_dict: Option<OlderDict<'_>>,
 ) -> io::Result<Option<SegmentMeta>> {
-    let docs: usize = sources.iter().map(|s| s.meta.doc_count as usize).sum();
-    let is_current = |s: &Arc<MmapSegment>| s.meta.word_rules == WORD_RULES;
-    // The texts of the documents that go are split. A `WordRef` counts the sources in 16 bits.
+    let Some(parts) = Part::all(sources, keys, span) else {
+        return Ok(None);
+    };
+    let is_current = |part: &Part<'_>| part.segment.meta.word_rules == WORD_RULES;
+    let docs: usize = parts.iter().map(|part| part.places.len()).sum();
+    // The lists of all documents are read, also of those that go. A `WordRef` counts the parts in 16
+    // bits.
     let can_merge = docs - keys.len() <= keys.len() / 2
-        && u16::try_from(sources.len()).is_ok()
-        && sources.iter().all(is_current);
+        && u16::try_from(parts.len()).is_ok()
+        && parts.iter().all(is_current);
     if !can_merge {
         return Ok(None);
     }
-    let Some(places) = new_places(sources, keys) else {
-        return Ok(None);
-    };
     let read = |places| read_for_merge(sources, dead, &keys[places]);
     let block_size = schema.normalized_docstore_block_size();
     let (words, dict) = pool.join(
         || {
-            let words: io::Result<Vec<_>> = sources.par_iter().map(|s| read_words(s)).collect();
+            let words: io::Result<Vec<_>> =
+                parts.par_iter().map(|part| read_words(part.segment)).collect();
             let (tables, metas): (Vec<_>, Vec<_>) = words?.into_iter().unzip();
-            let spellings = Spellings::new(sources, &places, &tables)?;
+            let spellings = Spellings::new(&parts, &tables);
             io::Result::Ok((tables, metas, spellings))
         },
         || learn_dict(keys.len(), read, index_dir, block_size, older_dict),
     );
     let dict = dict?;
-    let (mut tables, metas, spellings) = match words {
+    let (tables, metas, spellings) = match words {
         Ok(words) => words,
         Err(e) => {
             report(e);
@@ -74,7 +78,9 @@ pub(super) fn build(
         }
     };
     let (in_lists, in_texts) = (AtomicU64::new(0), AtomicU64::new(0));
-    let lists = SegmentLists { sources, metas, places, sum: &in_lists };
+    let found = |metas: &Vec<TermMeta>| metas.iter().map(|_| AtomicU8::new(0)).collect();
+    let found = metas.iter().map(found).collect();
+    let lists = SegmentLists { parts, metas, found, spellings: &spellings, sum: &in_lists };
     let dict = (!dict.is_empty()).then(|| PackDict::new(&dict));
     let pack = |&(start, end): &(usize, usize)| {
         let mut packer = DocPacker::new(end - start, schema, dict.as_ref());
@@ -110,7 +116,6 @@ pub(super) fn build(
         docs.push(of_part);
         lens.extend_from_slice(&of_lens);
     }
-    spellings.remove_gone(&mut tables);
     let raw_bytes = keys.iter().map(|k| u64::from(k.raw_bytes)).sum();
     let lists = Lists::Segments(lists);
     let meta =
@@ -139,51 +144,86 @@ pub(super) fn report(why: impl Display) {
     );
 }
 
-/// Where the documents of each source go. `None` when the order of a source would change.
-fn new_places(sources: &[Arc<MmapSegment>], keys: &[MergeKey]) -> Option<Vec<Vec<u32>>> {
-    let mut places: Vec<_> =
-        sources.iter().map(|s| vec![GONE; s.meta.doc_count as usize]).collect();
-    let mut next = vec![0; sources.len()];
-    for (new, key) in keys.iter().enumerate() {
-        let source = key.source as usize;
-        if key.doc < next[source] {
-            return None;
+/// The documents of a source in the `span` of a new segment.
+struct Part<'a> {
+    segment: &'a MmapSegment,
+    /// The first of them, and the new place of each.
+    first: u32,
+    places: Vec<u32>,
+}
+
+impl<'a> Part<'a> {
+    /// `None` when the order of a source would change.
+    fn all(
+        sources: &'a [Arc<MmapSegment>],
+        keys: &[MergeKey],
+        span: Range<(usize, u32)>,
+    ) -> Option<Vec<Self>> {
+        let part = |(at, segment): (usize, &'a Arc<MmapSegment>)| {
+            let first = if at == span.start.0 { span.start.1 } else { 0 };
+            let end = if at == span.end.0 { span.end.1 } else { segment.meta.doc_count };
+            Self { segment, first, places: vec![GONE; end.saturating_sub(first) as usize] }
+        };
+        let some = sources.iter().enumerate().take(span.end.0 + 1).skip(span.start.0);
+        let mut parts: Vec<_> = some.map(part).collect();
+        let mut next: Vec<_> = parts.iter().map(|part| part.first).collect();
+        for (new, key) in keys.iter().enumerate() {
+            let at = key.source as usize - span.start.0;
+            if key.doc < next[at] {
+                return None;
+            }
+            next[at] = key.doc + 1;
+            let part = &mut parts[at];
+            part.places[(key.doc - part.first) as usize] = new as u32;
         }
-        next[source] = key.doc + 1;
-        places[source][key.doc as usize] = new as u32;
+        parts.retain(|part| !part.places.is_empty());
+        Some(parts)
     }
-    Some(places)
+
+    /// Whether no document of the source is left out.
+    fn has_all(&self) -> bool {
+        self.places.len() == self.segment.meta.doc_count as usize && !self.places.contains(&GONE)
+    }
 }
 
 /// The words of a segment, and where their lists are.
 fn read_words(source: &MmapSegment) -> io::Result<(WordTable, Vec<TermMeta>)> {
-    let (mut table, mut metas) = (WordTable::default(), Vec::new());
     let add = |bytes: &mut Vec<u8>, word: &[u8]| {
         let start = bytes.len() as u32;
         bytes.extend_from_slice(word);
         (start, bytes.len() as u32)
     };
-    source.dict.for_each_chunk(|terms, of_terms| {
-        terms.for_each_bytes_in_blocks(0, usize::MAX, 0, usize::MAX, |_, word| {
-            let (start, end) = add(&mut table.term_bytes, word);
-            table.term_spans.push((start, end, ()));
-        });
-        metas.extend_from_slice(of_terms);
-    })?;
-    source.infix().for_each(|word, spelling| {
-        let (start, end) = add(&mut table.surf_bytes, word);
-        table.surf_entries.push((start, end, (spelling.term(), spelling.in_title_code())));
-    })?;
-    Ok((table, metas))
+    let read_terms = || {
+        let (mut bytes, mut spans, mut metas) = (Vec::new(), Vec::new(), Vec::new());
+        source.dict.for_each_chunk(|terms, of_terms| {
+            terms.for_each_bytes_in_blocks(0, usize::MAX, 0, usize::MAX, |_, word| {
+                let (start, end) = add(&mut bytes, word);
+                spans.push((start, end, ()));
+            });
+            metas.extend_from_slice(of_terms);
+        })?;
+        io::Result::Ok((bytes, spans, metas))
+    };
+    let read_spellings = || {
+        let (mut bytes, mut entries) = (Vec::new(), Vec::new());
+        source.infix().for_each(|word, spelling| {
+            let (start, end) = add(&mut bytes, word);
+            entries.push((start, end, (spelling.term(), spelling.in_title_code())));
+        })?;
+        io::Result::Ok((bytes, entries))
+    };
+    let (terms, spellings) = rayon::join(read_terms, read_spellings);
+    let ((term_bytes, term_spans, metas), (surf_bytes, surf_entries)) = (terms?, spellings?);
+    Ok((WordTable { term_bytes, term_spans, surf_bytes, surf_entries }, metas))
 }
 
 /// The lists of the segments that are merged.
 pub(super) struct SegmentLists<'a> {
-    sources: &'a [Arc<MmapSegment>],
-    /// For each source, where the list of each word is.
+    parts: Vec<Part<'a>>,
+    /// For each part, where the list of each word is, and what it says of the documents that stay.
     metas: Vec<Vec<TermMeta>>,
-    /// For each source, the new place of each document.
-    places: Vec<Vec<u32>>,
+    found: Vec<Vec<AtomicU8>>,
+    spellings: &'a Spellings,
     /// The `checksum` of all that was read.
     sum: &'a AtomicU64,
 }
@@ -203,6 +243,9 @@ struct ListReader {
     /// How many documents the block has, and the current one.
     len: usize,
     slot: usize,
+    /// The term, and what is known of it.
+    term: u32,
+    found: u8,
 }
 
 impl Default for ListReader {
@@ -218,6 +261,8 @@ impl Default for ListReader {
             single: None,
             len: 0,
             slot: 0,
+            term: 0,
+            found: 0,
         }
     }
 }
@@ -237,7 +282,8 @@ impl ListReader {
         }
     }
 
-    fn next_block(&mut self, source: &MmapSegment) -> bool {
+    /// Unpacks the next block, unless all its documents are before `first`.
+    fn next_block(&mut self, source: &MmapSegment, first: u32) -> bool {
         if self.blocks == 0 {
             return false;
         }
@@ -250,15 +296,18 @@ impl ListReader {
         let block = &source.postings_mmap[self.at..];
         let header = BlockHeader::read_from(block, self.last_doc, self.is_first);
         let payload = &block[header.header_bytes()..];
-        decode_block_docs(BitPacker4x::new(), &header, payload, &mut self.docs);
-        self.len = header.count();
-        prepare_block_positions(
-            &source.positions_mmap,
-            self.positions_at,
-            header.pos_byte_len,
-            self.len,
-            &mut self.positions,
-        );
+        self.len = 0;
+        if header.last_doc >= first {
+            decode_block_docs(BitPacker4x::new(), &header, payload, &mut self.docs);
+            self.len = header.count();
+            prepare_block_positions(
+                &source.positions_mmap,
+                self.positions_at,
+                header.pos_byte_len,
+                self.len,
+                &mut self.positions,
+            );
+        }
         self.at += header.total_bytes(payload);
         self.positions_at += header.pos_payload_len() as u64;
         (self.last_doc, self.is_first) = (header.last_doc, false);
@@ -266,16 +315,20 @@ impl ListReader {
     }
 
     /// Goes on from `slot` to a document that stays, and gives its new place, or `GONE` at the end.
-    fn find(&mut self, source: &MmapSegment, places: &[u32]) -> u32 {
+    fn find(&mut self, part: &Part<'_>) -> u32 {
         loop {
             while self.slot < self.len {
-                let place = places[self.docs[self.slot] as usize];
-                if place != GONE {
-                    return place;
+                let doc = self.docs[self.slot];
+                if doc >= part.first {
+                    match part.places.get((doc - part.first) as usize) {
+                        Some(&GONE) => {}
+                        Some(&place) => return place,
+                        None => return GONE,
+                    }
                 }
                 self.slot += 1;
             }
-            if !self.next_block(source) {
+            if !self.next_block(part.segment, part.first) {
                 return GONE;
             }
         }
@@ -320,6 +373,22 @@ impl SegmentLists<'_> {
         self.sum.fetch_add(room.sum, Ordering::Relaxed);
     }
 
+    /// Whether a spelling is in a title or code, or `None` when no document that stays has it. To
+    /// ask once all lists were read.
+    pub(super) fn in_title(&self, tables: &[WordTable], w: WordRef) -> Option<bool> {
+        let (part, at) = (usize::from(w.chunk), w.at as usize);
+        let (_, _, (term, in_title)) = tables[part].surf_entries[at];
+        let Some(places) = &self.spellings.of_parts[part] else {
+            return Some(in_title);
+        };
+        let found = match places[at] {
+            ONLY => &self.found[part][term as usize],
+            id => &self.spellings.found[id as usize],
+        };
+        let found = found.load(Ordering::Relaxed);
+        (found != 0).then_some(found & IN_TITLE != 0)
+    }
+
     /// As `Lists::read`.
     #[inline]
     pub(super) fn read(
@@ -328,13 +397,14 @@ impl SegmentLists<'_> {
         room: &mut MergeRoom,
         mut each: impl FnMut(u32, Counts, &[u32]),
     ) {
-        room.readers.resize_with(self.sources.len(), ListReader::default);
+        room.readers.resize_with(self.parts.len(), ListReader::default);
         room.next.clear();
         for w in of_term {
             let source = usize::from(w.chunk);
             let reader = &mut room.readers[source];
             reader.begin(self.metas[source][w.at as usize]);
-            let place = reader.find(&self.sources[source], &self.places[source]);
+            (reader.term, reader.found) = (w.at, 0);
+            let place = reader.find(&self.parts[source]);
             if place != GONE {
                 room.next.push((place, source));
             }
@@ -343,88 +413,81 @@ impl SegmentLists<'_> {
             let (mut place, source) = room.next.swap_remove(first);
             // Up to here no other source has the next document.
             let until = room.next.iter().map(|&(place, _)| place).min().unwrap_or(GONE);
-            let (reader, places) = (&mut room.readers[source], &self.places[source]);
-            let source_segment = &self.sources[source];
+            let (reader, part) = (&mut room.readers[source], &self.parts[source]);
             loop {
-                reader.read_positions(source_segment, &mut room.positions);
+                reader.read_positions(part.segment, &mut room.positions);
                 for &position in &room.positions {
                     room.sum = room.sum.wrapping_add(checksum(place, position));
                 }
                 let [title, code, body] = count_fields(&room.positions).map(|n| n as u16);
+                reader.found |= if title | code != 0 { IS_THERE | IN_TITLE } else { IS_THERE };
                 each(place, Counts { title, code, body }, &room.positions);
                 reader.slot += 1;
-                place = reader.find(source_segment, places);
+                place = reader.find(part);
                 if place >= until {
                     break;
                 }
             }
-            if place != GONE {
+            if place == GONE {
+                self.found[source][reader.term as usize].store(reader.found, Ordering::Relaxed);
+            } else {
                 room.next.push((place, source));
             }
         }
     }
 }
 
-/// The spelling is in a document that stays.
+/// The word is in a document that stays.
 const IS_THERE: u8 = 1;
 /// The same, in a title or code.
 const IN_TITLE: u8 = 2;
 
-/// The spellings in documents that are left out. Each stays only if another document has it.
+/// Stands for a spelling that is the only one of its term in a source.
+const ONLY: u32 = u32::MAX;
+
+/// The spellings of the sources that have documents that are left out, or in other new segments.
+/// Each stays only if a document of this one has it. For the only spelling of a term, the list of
+/// the term says that. The others are looked for in the texts.
 struct Spellings {
     words: ArenaStrMap<()>,
-    /// What is known of each, and what the sources say that can still be true.
+    /// For each part, the place in `words` of each spelling, or `ONLY`. `None` when all stay.
+    of_parts: Vec<Option<Vec<u32>>>,
+    /// What the texts say of each, and what the sources say that can still be true.
     found: Vec<AtomicU8>,
-    wanted: Vec<AtomicU8>,
+    wanted: Vec<u8>,
     /// How many of them still have to be looked for in the documents.
     left: AtomicUsize,
 }
 
 impl Spellings {
-    fn new(
-        sources: &[Arc<MmapSegment>],
-        places: &[Vec<u32>],
-        tables: &[WordTable],
-    ) -> io::Result<Self> {
-        let of_source =
-            |(source, places): (&Arc<MmapSegment>, &Vec<u32>)| gone_spellings(source, places);
-        let gone: Vec<io::Result<ArenaStrMap<bool>>> =
-            sources.par_iter().zip(places).map(of_source).collect();
-        let gone = gone.into_iter().collect::<io::Result<Vec<_>>>()?;
-        let mut words = ArenaStrMap::with_capacity(64);
-        for of_source in &gone {
-            for at in 0..of_source.entries.len() {
-                let word = of_source.word(at);
-                if words.get_idx(word).is_none() {
-                    words.insert(word, ());
-                }
+    fn new(parts: &[Part<'_>], tables: &[WordTable]) -> Self {
+        let (mut words, mut wanted) = (ArenaStrMap::with_capacity(64), Vec::new());
+        let mut of_part = |(part, table): (&Part<'_>, &WordTable)| {
+            if part.has_all() {
+                return None;
             }
-        }
-        let bits = || (0..words.entries.len()).map(|_| AtomicU8::new(0)).collect::<Vec<_>>();
-        let (found, wanted) = (bits(), bits());
-        tables.par_iter().zip(&gone).for_each(|(table, gone)| {
-            (0..table.surf_entries.len()).into_par_iter().with_min_len(1024).for_each(|at| {
+            let mut counts = vec![0u8; table.term_spans.len()];
+            for (_, _, (term, _)) in &table.surf_entries {
+                counts[*term as usize] = counts[*term as usize].saturating_add(1);
+            }
+            let place = |(at, &(_, _, (term, in_title))): (usize, &(u32, u32, (u32, bool)))| {
+                if counts[term as usize] == 1 {
+                    return ONLY;
+                }
                 let word = std::str::from_utf8(table.surf_bytes(at)).unwrap_or_default();
-                let Some(id) = words.get_idx(word) else {
-                    return;
-                };
-                let in_title = table.surf_entries[at].2 .1;
-                let all = if in_title { IS_THERE | IN_TITLE } else { IS_THERE };
-                wanted[id].fetch_or(all, Ordering::Relaxed);
-                // What no document says that is left out, one that stays must say.
-                let sure = match gone.get_idx(word).map(|at| gone.entries[at].2) {
-                    None => all,
-                    Some(false) if in_title => all,
-                    Some(_) => 0,
-                };
-                found[id].fetch_or(sure, Ordering::Relaxed);
-            });
-        });
-        let is_open = |(found, wanted): &(&AtomicU8, &AtomicU8)| {
-            found.load(Ordering::Relaxed) != wanted.load(Ordering::Relaxed)
+                let id = words.get_idx(word).unwrap_or_else(|| {
+                    wanted.push(IS_THERE);
+                    words.insert(word, ())
+                });
+                wanted[id] |= if in_title { IN_TITLE } else { 0 };
+                id as u32
+            };
+            Some(table.surf_entries.iter().enumerate().map(place).collect())
         };
-        let left = AtomicUsize::new(found.iter().zip(&wanted).filter(is_open).count());
-        Ok(Self { words, found, wanted, left })
+        let of_parts = parts.iter().zip(tables).map(&mut of_part).collect();
+        let found = wanted.iter().map(|_| AtomicU8::new(0)).collect();
+        let left = AtomicUsize::new(wanted.len());
+        Self { words, of_parts, found, wanted, left }
     }
 
     /// Notes the spellings that are in the title, code and body of a document that stays.
@@ -434,77 +497,15 @@ impl Spellings {
                 let Some(id) = self.words.get_idx(word) else {
                     return;
                 };
-                let wanted = self.wanted[id].load(Ordering::Relaxed);
-                let before = self.found[id].load(Ordering::Relaxed);
-                if before & bits == bits & wanted {
+                let new = bits & self.wanted[id];
+                if self.found[id].load(Ordering::Relaxed) & new == new {
                     return;
                 }
-                let before = self.found[id].fetch_or(bits & wanted, Ordering::Relaxed);
-                if before != wanted && before | (bits & wanted) == wanted {
+                let before = self.found[id].fetch_or(new, Ordering::Relaxed);
+                if before != self.wanted[id] && before | new == self.wanted[id] {
                     self.left.fetch_sub(1, Ordering::Relaxed);
                 }
             });
-        }
-    }
-
-    /// Takes the spellings that no document has any more out of the tables.
-    fn remove_gone(&self, tables: &mut [WordTable]) {
-        for table in tables {
-            let mut entries = std::mem::take(&mut table.surf_entries);
-            entries.retain_mut(|(start, end, (_, in_title))| {
-                let word = &table.surf_bytes[*start as usize..*end as usize];
-                let id = self.words.get_idx(std::str::from_utf8(word).unwrap_or_default());
-                let Some(found) = id.map(|id| self.found[id].load(Ordering::Relaxed)) else {
-                    return true;
-                };
-                *in_title = found & IN_TITLE != 0;
-                found != 0
-            });
-            table.surf_entries = entries;
-        }
-    }
-}
-
-/// The spellings in the documents of a source that are left out, and whether one is in a title or
-/// code.
-fn gone_spellings(source: &MmapSegment, places: &[u32]) -> io::Result<ArenaStrMap<bool>> {
-    let size = source.docstore_block_size();
-    let is_gone = |block: usize, slot: usize| places.get(block * size + slot) == Some(&GONE);
-    let read = |block: usize| -> io::Result<Vec<DocInput>> {
-        if !(0..size).any(|slot| is_gone(block, slot)) {
-            return Ok(Vec::new());
-        }
-        source
-            .decode_stored_block(block, |slot| is_gone(block, slot))
-            .ok_or_else(|| super::corrupt_block(block))
-    };
-    let add = |mut words: ArenaStrMap<bool>, block| {
-        for doc in read(block)? {
-            for (field, in_title) in [(&doc.title, true), (&doc.code, true), (&doc.body, false)] {
-                Analyzer::tokenize_raw_lower(field, |word, _| add_word(&mut words, word, in_title));
-            }
-        }
-        Ok(words)
-    };
-    let new = || ArenaStrMap::with_capacity(64);
-    let join = |mut a: ArenaStrMap<bool>, b: ArenaStrMap<bool>| {
-        for at in 0..b.entries.len() {
-            add_word(&mut a, b.word(at), b.entries[at].2);
-        }
-        Ok(a)
-    };
-    (0..source.docstore_block_count())
-        .into_par_iter()
-        .with_min_len(256)
-        .try_fold(new, add)
-        .try_reduce(new, join)
-}
-
-fn add_word(words: &mut ArenaStrMap<bool>, word: &str, in_title: bool) {
-    match words.get_mut(word) {
-        Some(was_in_title) => *was_in_title |= in_title,
-        None => {
-            words.insert(word, in_title);
         }
     }
 }
