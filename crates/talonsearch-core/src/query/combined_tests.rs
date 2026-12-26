@@ -1212,3 +1212,18 @@ fn an_empty_list_that_must_match_finds_nothing_in_any_place() {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+#[test]
+fn an_exclusion_in_a_group_is_named_as_the_reason() {
+    let docs = [DocInput { id: 1, body: "doctor intern".into(), ..DocInput::default() }];
+    let (dir, engine) = engine_with("combined_reason", &docs, true);
+    for query in ["nurse OR (doctor -intern)", "doctor AND (doct* AND (doctor -\"intern\"))"] {
+        let found =
+            engine.search(&SearchRequest { explain: true, ..parse_query(query, 10) }).unwrap();
+        let why = found.no_hits.unwrap();
+        assert_eq!(why.without_excluded, Some(1), "{query}: {why:?}");
+        assert!(why.reason.ends_with("has an excluded word"), "{why:?}");
+    }
+    drop(engine);
+    let _ = std::fs::remove_dir_all(&dir);
+}

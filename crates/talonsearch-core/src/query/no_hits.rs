@@ -96,18 +96,27 @@ pub(super) fn explain(
     Ok(NoHits { reason, documents, words, without_excluded, fields, not_searched })
 }
 
-/// The search without what its outermost `none` leaves out, and whether that is anything.
+/// The search without its exclusions at any depth, and whether it has some.
 fn without_none(query: &QueryKind) -> (QueryKind, bool) {
-    match query {
-        QueryKind::Combined { all, any, none, prefer, .. } if !none.is_empty() => {
-            let (all, any, prefer) = (all.clone(), any.clone(), prefer.clone());
-            if all.is_empty() && any.is_empty() {
-                return (QueryKind::MatchAll, true);
-            }
-            (Lists { all, any, prefer, none: Vec::new() }.into_query(false), true)
-        }
-        _ => (query.clone(), false),
+    let QueryKind::Combined { all, any, none, prefer, .. } = query else {
+        return (query.clone(), false);
+    };
+    let mut found = !none.is_empty();
+    let mut each = |list: &[QueryKind]| -> Vec<QueryKind> {
+        let of = list.iter().map(without_none);
+        of.map(|(query, has_none)| {
+            found |= has_none;
+            query
+        })
+        .collect()
+    };
+    let (all, any) = (each(all), each(any));
+    if all.is_empty() && any.is_empty() {
+        return (QueryKind::MatchAll, found);
     }
+    // What only raises a document can have any exclusion.
+    let query = Lists { all, any, prefer: prefer.clone(), none: Vec::new() }.into_query(false);
+    (query, found)
 }
 
 /// The words or patterns without which `query` finds nothing, of those that no document has.
