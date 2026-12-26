@@ -235,17 +235,24 @@ impl Config {
     /// Fails when another program created the index while the old one was set aside, since either can
     /// have documents that the other lacks.
     fn refuse_two(&self, idx: &IndexConfig) -> io::Result<()> {
-        let (dir, prev) = (self.dir_of(idx), self.previous_of(idx));
-        // In this order, a swap that goes on meanwhile is not taken for one that was stopped.
-        if prev.exists() && dir.join("manifest.json").exists() && self.next_of(idx).exists() {
-            return Err(fail(format!(
-                "another program created `{}` while a rebuild or restore was replacing it, so there are two. The one from before is in {}, and the one that was created in {}. Delete the one that you do not want, or move it to another place, and run this again",
-                idx.name,
-                prev.display(),
-                dir.display()
-            )));
+        // In this order, a swap that goes on meanwhile is not taken for one that was stopped. Any file
+        // counts, since a copy of an index can begin with any of them.
+        if self.previous_of(idx).exists()
+            && !names_in(&self.dir_of(idx))?.is_empty()
+            && self.next_of(idx).exists()
+        {
+            return Err(self.two(idx));
         }
         Ok(())
+    }
+
+    fn two(&self, idx: &IndexConfig) -> io::Error {
+        fail(format!(
+            "another program created `{}` while a rebuild or restore was replacing it, so there are two. The one from before is in {}, and the one that was created in {}. Delete the one that you do not want, or move it to another place, and run this again",
+            idx.name,
+            self.previous_of(idx).display(),
+            self.dir_of(idx).display()
+        ))
     }
 
     /// Held while an index is opened for writing, rebuilt or restored, since the last two replace
@@ -277,8 +284,11 @@ impl Config {
         } else {
             refuse_foreign(&dir)?;
             if prev.join("manifest.json").exists() {
+                if !names_in(&dir)?.is_empty() {
+                    return Err(self.two(idx));
+                }
                 if dir.exists() {
-                    fs::remove_dir_all(&dir)?;
+                    fs::remove_dir(&dir)?;
                 }
                 fs::rename(&prev, &dir)?;
                 eprintln!("talonsearch: restored `{}` after an interrupted rebuild", idx.name);
@@ -527,7 +537,23 @@ mod tests {
 
             let whole = if at <= 3 { 1 } else { 2 };
             if let Some(keep_theirs) = keep_theirs {
-                // Such as a copy of the files, which nothing can refuse.
+                // Such as a copy of the files, which nothing can refuse. It may have only begun.
+                let next = cfg.next_of(idx);
+                let aside = root.join("next");
+                fs::create_dir(&dir).unwrap();
+                fs::write(dir.join("l0.wal"), "").unwrap();
+                for next_is_there in [true, false] {
+                    if !next_is_there {
+                        fs::rename(&next, &aside).unwrap();
+                    }
+                    for e in [cfg.open(idx).map(|_| ()), cfg.built(idx).map(|_| ())] {
+                        let e = e.expect_err(&case).to_string();
+                        assert!(e.contains("so there are two"), "{case}: {e}");
+                    }
+                    assert!(dir.join("l0.wal").exists() && prev.exists(), "{case}");
+                }
+                fs::rename(&aside, &next).unwrap();
+                fs::remove_dir_all(&dir).unwrap();
                 drop(
                     TalonEngine::create_empty(&root.join("theirs"), IndexSchema::default())
                         .unwrap(),

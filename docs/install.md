@@ -125,12 +125,12 @@ The indexes are in the volume `talonsearch`.
 
 1. Remove the package with the tool that added it.
 2. Delete `~/.local/lib/libtalonsearch_ffi.so`.
-3. Look for your own data in `~/talonsearch`. This prints the folder of each index and each `talonsearch.json`:
+3. Look for your own data in `~/talonsearch`. This prints the folder of each index and each [backup store](backups.md), and each `talonsearch.json`:
 
    ```bash
-   find ~/talonsearch -name node_modules -prune -o -name schema.json -exec dirname {} \; -o -name talonsearch.json -print
+   find ~/talonsearch -name node_modules -prune -o \( -name schema.json -o -name talonsearch-backups \) -exec dirname {} \; -o -name talonsearch.json -print
    ```
 
-   Stop the programs that use them, and move each one somewhere else, an index as the whole folder.
+   Stop the programs that use them, and move each one somewhere else, a folder as a whole.
 
 4. Delete `~/talonsearch`. Indexes in other folders stay, and so does the Docker volume.
