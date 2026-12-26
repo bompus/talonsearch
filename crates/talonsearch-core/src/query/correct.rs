@@ -2,6 +2,7 @@
 //! away. The other words of the search say which: the one that shares more documents with them than
 //! chance would give.
 
+use super::combined::left_out;
 use super::expand::prefix_within_osa;
 use super::filter::{build_excluded_bitmap, resolve_filter_cached};
 use super::{execute_search_multi_inner, search_parts, Part, PARALLEL_SEG_THRESHOLD};
@@ -35,8 +36,15 @@ const MAX_COUNTS: usize = 100;
 /// and how many. The first few nearly always tell.
 const DOCUMENTS_READ: [(usize, usize); 2] = [(0, 3), (3, 27)];
 
-/// A word and the fields that it is looked for in.
-type Word = (String, FieldMask);
+/// A word, the fields that it is looked for in, and what the groups that it stands in leave out.
+#[derive(Clone)]
+struct Word<'a> {
+    text: String,
+    /// As typed, it has at most `MAX_WORD_BYTES`.
+    is_short: bool,
+    fields: FieldMask,
+    none: Vec<&'a QueryKind>,
+}
 
 /// Most short words are one edit from another, and so are codes and numbers. So a word needs six
 /// letters and nothing but letters. Edits are counted in bytes, so the letters are those of ASCII. An
@@ -51,7 +59,7 @@ pub(super) fn is_of(c: &Correction, typed: &str) -> bool {
 }
 
 /// The corrections for the words of a plain search. All counts are those of searches with the filter
-/// and the excluded words of `req`, so only documents that the search may find decide, and each word
+/// and the exclusions of `req`, so only documents that the search may find decide, and each word
 /// is one that they have.
 pub(super) fn corrections(
     parts: &[Part<'_>],
@@ -62,38 +70,49 @@ pub(super) fn corrections(
     // The stems that no word is taken for, because the search has or excludes them.
     let excluded: Vec<String> = req.exclude_terms.iter().map(|t| analyzer.stem_owned(t)).collect();
     let mut taken: FxHashSet<String> = excluded.iter().cloned().collect();
-    let mut searched: Vec<(&String, FieldMask)> = Vec::new();
+    // What the whole search leaves out is found once, and what a group leaves out with each count.
+    let outermost: &[QueryKind] =
+        if let QueryKind::Combined { none, .. } = &req.query { none } else { &[] };
+    let mut searched: Vec<Word<'_>> = Vec::new();
     let mut typed: Vec<&String> = Vec::new();
-    plain_words(&req.query, false, &mut |words, fields, is_excluded| {
+    plain_words(&req.query, false, &mut Vec::new(), &mut |words, fields, is_excluded, none| {
         if is_excluded {
             taken.extend(words.iter().map(|w| analyzer.stem_owned(w)));
         } else {
+            let none = none[outermost.len()..].to_vec();
+            let of = |w: &String| Word {
+                text: lowercase(w),
+                is_short: w.len() <= MAX_WORD_BYTES,
+                fields,
+                none: none.clone(),
+            };
             typed.extend(words);
-            searched.extend(words.iter().map(|w| (w, fields)));
+            searched.extend(words.iter().map(of));
         }
     });
+    let in_groups: FxHashSet<&QueryKind> = searched.iter().flat_map(|w| &w.none).copied().collect();
+    let cost = 1 + in_groups.len();
     // The rarest words that some document has, and the words to correct.
-    let (mut others, mut unknown): (Vec<(u32, Word)>, Vec<Word>) = (Vec::new(), Vec::new());
-    for (typed, fields) in searched {
-        let word = lowercase(typed);
-        let stem = analyzer.stem_owned(&word);
+    let (mut others, mut unknown): (Vec<(u32, Word<'_>)>, Vec<Word<'_>>) = (Vec::new(), Vec::new());
+    for word in searched {
+        let stem = analyzer.stem_owned(&word.text);
         let in_segments =
             parts.iter().flat_map(|p| p.segments).filter_map(|s| s.dict().lookup_term(&stem));
         let in_memory = parts.iter().map(|p| p.l0.term_df(&stem));
         let docs = in_segments.map(|(_, m)| m.df).chain(in_memory).fold(0, u32::saturating_add);
         if docs > 0 {
             if taken.insert(stem) {
-                others.push((docs, (word, fields)));
-                others.sort_unstable_by(|(n, (a, _)), (m, (b, _))| (n, a).cmp(&(m, b)));
+                others.push((docs, word));
+                others.sort_unstable_by(|(n, a), (m, b)| (n, &a.text).cmp(&(m, &b.text)));
                 others.truncate(MAX_OTHERS);
             }
         } else if unknown.len() < MAX_CORRECTED
-            && typed.len() <= MAX_WORD_BYTES
-            && can_be_typo(&word)
-            && !unknown.iter().any(|(w, _)| *w == word)
-            && schema.expand_synonyms(&word).len() == 1
+            && word.is_short
+            && can_be_typo(&word.text)
+            && !unknown.iter().any(|w| w.text == word.text)
+            && schema.expand_synonyms(&word.text).len() == 1
         {
-            unknown.push((word, fields));
+            unknown.push(word);
         }
     }
     if unknown.is_empty() {
@@ -103,7 +122,19 @@ pub(super) fn corrections(
     // Found once here, not again for each count.
     let without_excluded: Vec<_> = parts
         .iter()
-        .map(|p| (p.l0.slots_with_any(&excluded), without(*p, &req.filter, &excluded)))
+        .map(|p| {
+            let mut slots = p.l0.slots_with_any(&excluded);
+            let mut tombstones = without(*p, &req.filter, &excluded);
+            if !outermost.is_empty() {
+                let (in_segments, in_memory) = left_out(*p, schema, outermost);
+
+                slots.extend(in_memory);
+                let before = tombstones.as_deref().unwrap_or(p.tombstones);
+                let both = before.iter().zip(&in_segments).map(|(t, bm)| t.with_union_bitmap(bm));
+                tombstones = Some(both.collect());
+            }
+            (slots, tombstones)
+        })
         .collect();
     let parts: Vec<Part<'_>> = parts
         .iter()
@@ -115,23 +146,31 @@ pub(super) fn corrections(
         })
         .collect();
 
-    // One count is for all documents, and one for each of the others.
-    let mut counts_left = MAX_COUNTS - 1 - others.len();
-    let documents_with = |words: &[(&String, FieldMask)]| {
+    // One count is for all documents, and one for each of the others. What groups leave out is looked
+    // for in each count, and so uses up more of them.
+    let mut counts_left = (MAX_COUNTS - 1).saturating_sub(others.len() * cost);
+    let documents_with = |words: &[&Word<'_>]| {
         #[cfg(test)]
         COUNTS.set(COUNTS.get() + 1);
-        let of = |words: &[(&String, FieldMask)], field_mask| QueryKind::Terms {
-            terms: words.iter().map(|(w, _)| (*w).clone()).collect(),
+        let of = |words: &[&Word<'_>], field_mask| QueryKind::Terms {
+            terms: words.iter().map(|w| w.text.clone()).collect(),
             require_all: true,
             field_mask,
             highlight: false,
         };
+        let mut seen = FxHashSet::default();
+        let none = words.iter().flat_map(|w| &w.none).filter(|q| seen.insert(**q));
+        let none: Vec<QueryKind> = none.map(|q| (*q).clone()).collect();
         let query = match words {
             [] => QueryKind::MatchAll,
-            [(_, fields), rest @ ..] if rest.iter().all(|(_, f)| f == fields) => of(words, *fields),
+            [first, rest @ ..]
+                if none.is_empty() && rest.iter().all(|w| w.fields == first.fields) =>
+            {
+                of(words, first.fields)
+            }
             _ => {
-                let all = words.iter().map(|w| of(std::slice::from_ref(w), w.1)).collect();
-                Lists { all, ..Lists::default() }.into_query(false)
+                let all = words.iter().map(|w| of(&[*w], w.fields)).collect();
+                Lists { all, none, ..Lists::default() }.into_query(false)
             }
         };
         let all = SearchRequest {
@@ -150,11 +189,10 @@ pub(super) fn corrections(
         parts.iter().map(|p| count(*p)).sum::<u64>()
     };
     let documents = documents_with(&[]) as f64;
-    let others = others.iter().map(|(_, (w, fields))| (w, *fields));
-    let others: Vec<(u64, (&String, FieldMask))> =
-        others.map(|w| (documents_with(&[w]), w)).filter(|o| o.0 > 0).collect();
+    let others: Vec<(u64, &Word<'_>)> =
+        others.iter().map(|(_, w)| (documents_with(&[w]), w)).filter(|o| o.0 > 0).collect();
     // How much more often than by chance, how often at all, and how common the word is.
-    let score = |word: (&String, FieldMask)| {
+    let score = |word: &Word<'_>| {
         let having = documents_with(&[word]);
         let (mut more, mut shared) = (0.0, 0);
         for &(other, w) in others.iter().filter(|_| having > 0) {
@@ -167,17 +205,19 @@ pub(super) fn corrections(
         }
         (more, shared, having)
     };
-    let mut correct = |(word, fields): Word| {
+    let mut correct = |asked: &Word<'_>| {
+        let word = &asked.text;
         let most_edits = if word.len() >= 8 { 2 } else { 1 };
         let taken_for = (1..=most_edits).find_map(|edits| {
             // One word for each stem, because a search for either finds the same.
             let mut near = BTreeMap::new();
-            for w in near_words(&parts, &word, edits) {
+            for w in near_words(&parts, word, edits) {
                 near.entry(analyzer.stem_owned(&w)).or_insert(w);
             }
             near.retain(|stem, _| !taken.contains(stem));
-            counts_left = counts_left.checked_sub(near.len() * (1 + others.len()))?;
-            let scored = near.into_values().map(|w| (score((&w, fields)), w));
+            counts_left = counts_left.checked_sub(near.len() * (1 + others.len()) * cost)?;
+            let scored =
+                near.into_values().map(|w| (score(&Word { text: w.clone(), ..asked.clone() }), w));
             let fits = scored.filter(|((_, shared, having), _)| {
                 *shared > 0 || (others.is_empty() && *having > 0)
             });
@@ -186,11 +226,12 @@ pub(super) fn corrections(
             });
             best.map(|(_, w)| w)
         })?;
-        Some(Correction { word, taken_for })
+        Some(Correction { word: word.clone(), taken_for })
     };
     let mut corrected = Vec::new();
-    for mut c in unknown.into_iter().filter_map(&mut correct) {
-        let seen = as_documents_write_it(&parts, schema, &req.filter, &c)?;
+    for mut c in unknown.iter().filter_map(&mut correct) {
+        let none = unknown.iter().find(|w| w.text == c.word).map_or(&[][..], |w| &w.none);
+        let seen = as_documents_write_it(&parts, schema, &req.filter, none, &c)?;
         // Without a filter, the word is one that every search may show.
         if seen.map(|w| c.taken_for = w).is_some() || req.filter.is_empty() {
             corrected.push(c);
@@ -239,17 +280,23 @@ fn as_documents_write_it(
     parts: &[Part<'_>],
     schema: &IndexSchema,
     filter: &FilterSpec,
+    none: &[&QueryKind],
     c: &Correction,
 ) -> io::Result<Option<String>> {
     // A document that only has a synonym does not have the word.
     let schema = IndexSchema { synonyms: Vec::new(), ..schema.clone() };
+    let mut query = QueryKind::Terms {
+        terms: vec![c.taken_for.clone()],
+        require_all: false,
+        field_mask: FieldMask::All,
+        highlight: false,
+    };
+    if !none.is_empty() {
+        let none = none.iter().map(|q| (*q).clone()).collect();
+        query = Lists { all: vec![query], none, ..Lists::default() }.into_query(false);
+    }
     let mut req = SearchRequest {
-        query: QueryKind::Terms {
-            terms: vec![c.taken_for.clone()],
-            require_all: false,
-            field_mask: FieldMask::All,
-            highlight: false,
-        },
+        query,
         filter: filter.clone(),
         include_docs: true,
         ..SearchRequest::default()

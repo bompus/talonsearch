@@ -7,19 +7,24 @@
 use super::cursor::InternalHit;
 use super::cursor::{drain_heap_sorted, push_top_k, Cutoff, PostingCursor, ScoredDoc, ScoredMeta};
 use super::cut_phrase::{CutPhrase, Slot};
+use super::documents;
 use super::filter::{filter_doc_bounds, select_sorted_docs, DocCollector};
-use super::plan::{Look, Part, Plan};
+use super::plan::{Look, Part, Plan, Planner};
 use super::scorers::{ScoreWindow, SlotSet, MAX_BOOSTED_TERMS, WINDOW, WINDOW_LAST};
+use crate::analyzer::Analyzer;
 use crate::checked::Checked;
 use crate::codec::{bm25f_score_from_qtf, from_whole_score, whole_score, DecodedPosBlock};
-use crate::doc::{FacetCounts, FieldMask, FieldWeights, FilterSpec, SortBy};
+use crate::combined::Lists as Excluding;
+use crate::doc::{FacetCounts, FieldMask, FieldWeights, FilterSpec, QueryKind, SortBy};
 use crate::memtable::{
     best_weighted_proximity_masked, bm25f_weighted_score, count_field_tfs, has_pair_at_delta,
     match_exact_phrase, match_phrase_with_slop, FacetCounter, L0Exclude, L0Hit, L0Memtable, L0Part,
     L0Posting, Page, Wanted,
 };
+use crate::schema::IndexSchema;
 use crate::segment::{MmapSegment, SegmentTombstones};
 use bitpacking::{BitPacker, BitPacker4x};
+use rayon::prelude::*;
 use roaring::RoaringBitmap;
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::cell::Cell;
@@ -1263,6 +1268,62 @@ pub(super) fn search_memory(
         *out = facets.finish();
     }
     (page.finish(), total)
+}
+
+/// The documents of each segment, and the places in memory, that `none` of a search leaves out.
+pub(super) fn left_out(
+    part: super::Part<'_>,
+    schema: &IndexSchema,
+    none: &[QueryKind],
+) -> (Vec<RoaringBitmap>, FxHashSet<u32>) {
+    let super::Part { segments, l0, .. } = part;
+    let planner = Planner {
+        segments,
+        l0,
+        schema,
+        analyzer: Analyzer::new(schema.stemmer),
+        documents: documents(segments, l0).max(1) as u32,
+        customer: None,
+        weights: None,
+        near: false,
+        counted: None,
+        keep: false,
+    };
+    let others = Excluding { none: none.to_vec(), ..Excluding::default() }.into_query(false);
+    let plan = planner.plan(&others, &mut Vec::new());
+    let of_segment = |(at, seg): (usize, &Arc<MmapSegment>)| {
+        if seg.meta.doc_count == 0 {
+            return RoaringBitmap::new();
+        }
+        let (start, mut left) = (Cutoff::NONE, None);
+        let all = SegmentTombstones::default();
+        search_segment(
+            seg,
+            at,
+            &plan,
+            SortBy::IdAsc,
+            None,
+            None,
+            &all,
+            1,
+            start,
+            true,
+            Some(&mut left),
+        );
+        let mut out = RoaringBitmap::new();
+        out.insert_range(0..seg.meta.doc_count);
+        out - left.unwrap_or_default()
+    };
+    let in_segments = segments.par_iter().enumerate().map(of_segment).collect();
+    let of_table = |t: &L0Part<'_>| t.base..t.base + t.docs.len() as u32;
+    let mut in_memory: FxHashSet<u32> = l0.read().iter().flat_map(of_table).collect();
+    let (filter, nothing) = (FilterSpec::default(), L0Exclude::Stems(&[]));
+    let most = in_memory.len().max(1);
+    let (left, _) = search_memory(l0, &plan, &filter, nothing, SortBy::IdAsc, most, None);
+    for hit in left {
+        in_memory.remove(&hit.slot);
+    }
+    (in_segments, in_memory)
 }
 
 /// Every part of a plan, those that are left out as well.

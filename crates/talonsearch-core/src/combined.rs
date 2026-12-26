@@ -217,20 +217,25 @@ pub(crate) fn simplified(req: &SearchRequest) -> Option<SearchRequest> {
     Some(req)
 }
 
-/// Calls `each` with the plain words of every list, and whether they are left out.
+/// Calls `each` with the plain words of every list, whether they are left out, and what `none` of the
+/// lists around them, the outermost first, leaves out beside them.
 pub(crate) fn plain_words<'a>(
     query: &'a QueryKind,
     excluded: bool,
-    each: &mut impl FnMut(&'a [String], FieldMask, bool),
+    beside: &mut Vec<&'a QueryKind>,
+    each: &mut impl FnMut(&'a [String], FieldMask, bool, &[&'a QueryKind]),
 ) {
     match query {
-        QueryKind::Terms { terms, field_mask, .. } => each(terms, *field_mask, excluded),
+        QueryKind::Terms { terms, field_mask, .. } => each(terms, *field_mask, excluded, beside),
         QueryKind::Combined { all, any, none, prefer, .. } => {
+            let before = beside.len();
+            beside.extend(none);
             for part in all.iter().chain(any).chain(prefer) {
-                plain_words(part, excluded, each);
+                plain_words(part, excluded, beside, each);
             }
+            beside.truncate(before);
             for part in none {
-                plain_words(part, true, each);
+                plain_words(part, true, beside, each);
             }
         }
         _ => {}

@@ -1267,3 +1267,42 @@ fn an_explanation_adds_up_in_every_order() {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+#[test]
+fn an_excluded_document_corrects_no_word() {
+    let doc = |id, title: &str, body: &str| DocInput {
+        id,
+        title: title.into(),
+        body: body.into(),
+        ..DocInput::default()
+    };
+    let docs =
+        [doc(1, "attendance", "old draft"), doc(2, "other", "policy"), doc(3, "draft", "manager")];
+    for flush in [false, true] {
+        let (dir, engine) = engine_with("combined_excluded_typos", &docs, flush);
+        for (query, want) in [
+            ("atendance", Some("attendance")),
+            ("atendance -\"old draft\"", None),
+            ("atendance -\"old policy\"", Some("attendance -\"old policy\"")),
+            ("zz OR (atendance -\"old draft\")", None),
+            ("(zz -\"old draft\") OR atendance", Some("(zz -\"old draft\") OR attendance")),
+            ("manadger -(@title draft)", None),
+            ("manadger -(@body draft)", Some("manager -(@body draft)")),
+            ("zz OR (manadger -(@title draft))", None),
+        ] {
+            let ask = |correct_typos| ParsedSearchRequest {
+                query: query.into(),
+                correct_typos,
+                suggest_spelling: !correct_typos,
+                ..ParsedSearchRequest::default()
+            };
+            let run = |ask: ParsedSearchRequest| {
+                engine.search(&ask.into_search_request(engine.mapper()).unwrap()).unwrap()
+            };
+            assert_eq!(run(ask(false)).did_you_mean.as_deref(), want, "{query}");
+            assert_eq!(run(ask(true)).corrected.is_empty(), want.is_none(), "{query}");
+        }
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
