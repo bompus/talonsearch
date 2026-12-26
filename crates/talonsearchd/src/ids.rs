@@ -281,4 +281,50 @@ mod tests {
         drop(engine);
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    /// Neither the thread nor the documents of an answer wait for a client that is gone.
+    #[cfg(unix)]
+    #[test]
+    fn a_client_that_gives_up_ends_its_answer_at_once() {
+        use crate::{metrics::SlowLog, ConnStream, ServerRuntime};
+        use std::io::Read;
+        use std::os::unix::net::UnixStream;
+        let dir = std::env::temp_dir().join(format!("talon_gives_up_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let slow = SlowLog::new(None, false);
+        let reg = IndexRegistry::open(dir.clone(), false, false, Vec::new(), None, slow).unwrap();
+        let reg = Arc::new(reg);
+        let docs = reg.create_or_build("a", IndexSchema::default(), None, 1).unwrap();
+        // More than the buffers of a connection hold.
+        for part in 0..6 {
+            let doc = |i| DocInput { id: u64::MAX - part * 100_000 - i, ..DocInput::default() };
+            docs.upsert_batch_live((0..100_000).map(doc).collect()).unwrap();
+        }
+        let runtime = ServerRuntime::start(Arc::clone(&reg)).unwrap();
+        let under_way = || reg.id_answers.load(Ordering::Relaxed);
+        for reads in [0, 1_000_000] {
+            let clients: Vec<UnixStream> = (0..8)
+                .map(|_| {
+                    let (mut client, server) = UnixStream::pair().unwrap();
+                    runtime.accept_stream(ConnStream::Unix(server));
+                    client.write_all(b"GET /indexes/a/ids?q=* HTTP/1.1\r\n\r\n").unwrap();
+                    client.read_exact(&mut vec![0; reads]).unwrap();
+                    client
+                })
+                .collect();
+            let started = Instant::now();
+            while under_way() < 8 && started.elapsed() < Duration::from_secs(20) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            std::thread::sleep(Duration::from_millis(100));
+            assert_eq!(under_way(), 8, "they wait for their clients");
+            let gave_up = Instant::now();
+            drop(clients);
+            while under_way() > 0 && gave_up.elapsed() < Duration::from_secs(20) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert!(gave_up.elapsed() < Duration::from_secs(2), "{:?}", gave_up.elapsed());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
