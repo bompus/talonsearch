@@ -446,7 +446,7 @@ export interface BulkWrite {
   /** From the first write until the last document is found. */
   readonly ms: number;
   readonly slowestMs: number;
-  /** The engine's own memory before, at most, and five seconds later. */
+  /** The engine's own memory before, at most until five seconds after the writes, and then. */
   readonly beforeMB: number;
   readonly peakMB: number;
   readonly afterMB: number;
@@ -523,13 +523,15 @@ async function bulkWrite(): Promise<BulkWrite> {
     }
     const found = await find(token);
     const ms = performance.now() - start;
-    const peakMB = Math.max(beforeMB, await watch.peak());
+    const writeMB = await watch.peak();
     if (found.length !== 1 || Number(found[0]) !== last.id) {
       throw new Error(`the last document is ${last.id}, found: ${JSON.stringify(found)}`);
     }
     await check?.();
     Bun.gc(true);
     await Bun.sleep(5000);
+    // An engine can still merge what was written, and need more memory for that than for the writes.
+    const peakMB = Math.max(beforeMB, writeMB, await watch.peak());
     return { ms, slowestMs, beforeMB, peakMB, afterMB: readTreeRssMB(pid).ownMB };
   } finally {
     watch.end();
