@@ -136,6 +136,8 @@ fn try_freeze(root: &Path, to: &Path) -> io::Result<Option<Frozen>> {
     // The end of a write that was cut off, which the next writer drops too.
     log.truncate(whole);
     fs::write(to.join("l0.wal"), &log)?;
+    // It is read twice more, and can be large.
+    drop(log);
     let documents = inspect(to)?.documents;
     Ok(Some(Frozen { generation: manifest.generation, documents, files }))
 }
@@ -157,6 +159,7 @@ pub fn inspect(frozen: &Path) -> io::Result<Contents> {
     if whole_frames(&log) != log.len() {
         return Err(io::Error::new(ErrorKind::InvalidData, "l0.wal is damaged"));
     }
+    drop(log);
     drop(ShmWriter::open_or_create(&frozen.join("state.shm"), generation, length)?);
     let opened = TalonEngine::open_read_only_live(frozen)?;
     let (documents, schema) = (opened.sizes().documents, opened.schema().clone());
