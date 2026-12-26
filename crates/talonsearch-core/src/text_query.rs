@@ -187,8 +187,6 @@ struct Lexer<'q, 'f> {
     first_note: Option<Note<'q>>,
     /// Brackets, and quotes after the first phrase, are signs.
     grouped: bool,
-    /// No `)` comes after this place, so nothing has to look for one again.
-    last_close: usize,
 }
 
 impl<'q> Lexer<'q, '_> {
@@ -276,9 +274,10 @@ impl<'q> Lexer<'q, '_> {
     fn fields(&mut self, rest: &'q str) -> bool {
         let grouped = rest.starts_with("@(");
         let (names, len) = if grouped {
-            let close = if self.at < self.last_close { rest.find(')') } else { None };
+            // No list goes on past the next `(`. So nothing is read twice when many are wrong.
+            let end = rest[2..].find(['(', ')']).map(|end| end + 2);
+            let close = end.filter(|&end| rest[end..].starts_with(')'));
             let Some(close) = close else {
-                self.last_close = self.last_close.min(self.at);
                 self.note(rest, "the list of fields has no `)`");
                 return false;
             };
@@ -831,15 +830,8 @@ fn finish(mut list: List<'_>) -> Option<QueryKind> {
 }
 
 pub(crate) fn read<'q>(text: &'q str, names: &dyn FieldNames) -> Read<'q> {
-    let mut lexer = Lexer {
-        text,
-        at: 0,
-        names,
-        pieces: Vec::new(),
-        first_note: None,
-        grouped: false,
-        last_close: text.len(),
-    };
+    let mut lexer =
+        Lexer { text, at: 0, names, pieces: Vec::new(), first_note: None, grouped: false };
     let start_of = |at: usize| text.len() - text[at..].trim_start().len();
     lexer.at = start_of(0);
     if text[lexer.at..].starts_with('@') && lexer.fields(&text[lexer.at..]) {
@@ -1359,6 +1351,9 @@ mod tests {
             ("", "\" ", ""),
             ("x ", "@( ", ""),
             ("x ", "@nope ", ""),
+            ("x ", "@(", ")"),
+            ("x ", "@(nope ", ")"),
+            ("x ", "@(nope,", ") mug"),
             ("x OR ", "(a* OR ", ""),
             ("", "-(", ""),
             ("a* ", "(b* ) ", ""),
