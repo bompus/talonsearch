@@ -209,6 +209,9 @@ pub struct CopyDir {
     published: u64,
     /// The checksums of segments that are here.
     sums: FxHashMap<String, Vec<CopyFile>>,
+    /// A manifest may be on disk that the fields above do not know. Nothing may be deleted, planned or
+    /// published before `load` has read it.
+    unsure: bool,
 }
 
 impl std::fmt::Debug for CopyDir {
@@ -240,6 +243,7 @@ impl CopyDir {
             log: None,
             published: 0,
             sums: FxHashMap::default(),
+            unsure: true,
         };
         dir.load()?;
         Ok(dir)
@@ -254,11 +258,16 @@ impl CopyDir {
         }
     }
 
-    /// Takes up what is on disk. Call it after an error of `finish`, which can come before or after the
-    /// new state was in place.
-    pub fn load(&mut self) -> io::Result<()> {
+    /// Takes up what is on disk, unless that is known.
+    fn load(&mut self) -> io::Result<()> {
+        if !self.unsure {
+            return Ok(());
+        }
         let manifest = match EngineCore::read_manifest(&self.root) {
-            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                self.unsure = false;
+                return Ok(());
+            }
             m => m?,
         };
         let path = log_path(&self.root, manifest.generation);
@@ -287,6 +296,7 @@ impl CopyDir {
             manifest.effective_next_seg_id().max(self.next_seg_id.load(Ordering::Relaxed)),
         );
         self.entries = manifest.segments;
+        self.unsure = false;
         Ok(())
     }
 
@@ -305,7 +315,7 @@ impl CopyDir {
 
     /// The leader's number of the log that is followed, and how much of it is here.
     pub fn log_position(&self) -> Option<(u64, u64)> {
-        let log = self.log.as_ref()?;
+        let log = self.log.as_ref().filter(|_| !self.unsure)?;
         Some((log.id?, log.received()))
     }
 
@@ -387,6 +397,7 @@ impl CopyDir {
     /// Finds out what is missing for `state`. Nothing that readers use changes.
     pub fn plan(&mut self, state: CopyState) -> io::Result<CopyPlan> {
         state.check()?;
+        self.load()?;
         let mut here = Vec::new();
         for e in fs::read_dir(&self.root)? {
             here.extend(e?.file_name().into_string().ok().filter(|n| is_segment_name(n)));
@@ -524,6 +535,8 @@ impl CopyDir {
             None => ShmWriter::open_or_create(&self.root.join("state.shm"), 0, 0)?,
         };
         let shm = self.shm.insert(shm);
+        // An error can come before or after the new manifest is in place.
+        self.unsure = true;
         EngineCore::write_manifest_atomic(
             &self.root,
             &EngineManifest {
@@ -541,6 +554,7 @@ impl CopyDir {
         self.published = len;
         self.generation = generation;
         self.entries = plan.entries;
+        self.unsure = false;
         self.remove_unused();
         Ok(())
     }
@@ -552,8 +566,12 @@ impl CopyDir {
         }
     }
 
-    /// Deletes what the state in place does not need.
+    /// Deletes what the state in place does not need, or nothing when the disk does not say which state
+    /// that is.
     pub fn remove_unused(&mut self) {
+        if self.load().is_err() {
+            return;
+        }
         let mut used: FxHashSet<&str> = FxHashSet::default();
         for e in &self.entries {
             used.extend([e.name.as_str()]);
@@ -847,9 +865,16 @@ mod tests {
                     break;
                 }
                 failures += 1;
-                copy.load().unwrap();
-                let got = content(&reader);
-                assert!(got == before || got == wanted, "round {round}, sync {n}");
+                // The disk goes on failing, and what is not needed is deleted for its space.
+                for again in [Some(0), None] {
+                    fail_sync_after(again);
+                    copy.remove_unused();
+                    fail_sync_after(None);
+                    for reader in [&reader, &TalonEngine::open_read_only_live(&to).unwrap()] {
+                        let got = content(reader);
+                        assert!(got == before || got == wanted, "round {round}, sync {n}");
+                    }
+                }
             }
             assert_eq!(content(&reader), wanted, "round {round}");
             before = wanted;
@@ -1135,7 +1160,6 @@ mod tests {
             // Another process of the leader, which reads its files anew.
             leader.copies_forget_sums();
             pull(&leader, &mut copy, &mut { usize::MAX }).unwrap_err();
-            copy.load().unwrap();
             copy.remove_unused();
             assert_eq!(content(&reader), before, "{}", file.display());
             let new = TalonEngine::open_read_only_live(&to).unwrap();

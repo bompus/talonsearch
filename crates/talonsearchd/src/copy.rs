@@ -529,7 +529,7 @@ impl Copy {
         let done = self.fetch_all(plan, new.as_deref().map(|d| d.root().to_path_buf()));
         let done = done.and_then(|plan| {
             let dir = new.as_deref_mut().or(self.dir.as_mut());
-            dir.map_or(Ok(()), |dir| dir.finish(plan).inspect_err(|_| drop(dir.load())))
+            dir.map_or(Ok(()), |dir| dir.finish(plan))
         });
         if let Err(e) = &done {
             if no_space(e) {
