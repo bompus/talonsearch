@@ -473,7 +473,7 @@ fn an_html_field_is_searched_as_it_is_seen_and_a_stored_one_returned_as_it_came(
         let got = get(e, "1");
         assert_eq!((&got["notes"], &got["size"]), (&doc["notes"], &doc["size"]));
         assert_eq!(got["name"], "Tom & Co", "not in `stored`");
-        let hit = |q: &str| search(e, json!({"q": q, "highlight_body": true})).unwrap();
+        let hit = |q: &str| search(e, json!({"q": q, "highlight": true})).unwrap();
         assert_eq!(hit("lead")["total_hits"], 0);
         assert_eq!(hit("period")["total_hits"], 0);
         assert!(hit("cost")["hits"][0]["snippet"]
