@@ -58,6 +58,10 @@ A copy fetches the leader's indexes to its own disk, follows every write, and an
 
 **When the disk of a copy is full,** it goes on with the documents it had, says so in `problem`, and tries again. While it takes a new state, it needs space for the old files and the new ones.
 
+**After a power cut,** a copy can lack the last moments that it had already shown, as the leader can. It answers with what it has, and gets the rest again from the leader.
+
+**When you restore an older backup on the leader,** its copies go back to it too. They always become what the leader is.
+
 **Updates:** install the same version on all servers, the copies first. A copy that cannot read the files of its leader says so in `problem` and goes on with what it has.
 
 **If the leader is lost for good,** stop a copy, remove `leader` from its `cluster` setting, list the indexes in `indexes`, and start it: it has all that it had received, and takes writes. Do not start the old leader again as a leader: two would take different writes. Give it the `leader` setting, and it becomes a copy.

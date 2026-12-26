@@ -613,6 +613,9 @@ mod tests {
 
     type Change = Box<dyn Fn(&mut CopyState)>;
 
+    /// What happened, the log, the header's generation and length, and what is there then if that is certain.
+    type Cut<'a> = (&'a str, &'a [u8], Option<(u64, u64)>, Option<&'a str>);
+
     struct Dir(PathBuf);
 
     impl Drop for Dir {
@@ -1101,6 +1104,102 @@ mod tests {
         drop(copy);
         CopyDir::recover(&to, &aside).unwrap();
         assert!(!aside.exists());
+    }
+
+    /// A power cut can take the end of the log, what `state.shm` says about it, or a part of either.
+    #[test]
+    fn a_copy_that_lost_its_last_moments_starts_and_gets_them_again() {
+        let dir = scratch("power_cut");
+        let (at, to) = (dir.0.join("leader"), dir.0.join("copy"));
+        let leader = TalonEngine::create_empty(&at, IndexSchema::default()).unwrap();
+        leader.ingest_segment_from_docs(&docs(0..20, 1), 1).unwrap();
+        leader.upsert_batch_live(docs(10..30, 2)).unwrap();
+        let mut copy = CopyDir::open(&to).unwrap();
+        pull(&leader, &mut copy, &mut { usize::MAX }).unwrap();
+        let (generation, earlier) = (copy.generation, copy.published());
+        let then = content(&leader);
+        leader.upsert_batch_live(docs(25..40, 3)).unwrap();
+        pull(&leader, &mut copy, &mut { usize::MAX }).unwrap();
+        // The log goes on, in the next generation.
+        assert_eq!((copy.generation, copy.published() > earlier), (generation + 1, true));
+        let (last, now) = (copy.published(), content(&leader));
+        drop(copy);
+        let (log, shm) = (log_path(&to, generation + 1), to.join("state.shm"));
+        let (whole, header) = (fs::read(&log).unwrap(), fs::read(&shm).unwrap());
+        let half = (last - 9) as usize;
+        let zeros = [&whole[..half], &vec![0; whole.len() - half][..]].concat();
+        let cuts: [Cut<'_>; 7] = [
+            (
+                "the header is older than the log",
+                &whole,
+                Some((generation + 1, earlier)),
+                Some(&then),
+            ),
+            ("it is of the state before", &whole, Some((generation, earlier)), Some(&now)),
+            ("it is empty", &whole, None, Some(&now)),
+            (
+                "the log is shorter",
+                &whole[..earlier as usize],
+                Some((generation + 1, last)),
+                Some(&then),
+            ),
+            // Whole entries, as a leader has them after a power cut, but not all of the last write.
+            ("the log ends in an entry", &whole[..half], Some((generation + 1, last)), None),
+            ("its end was never written", &zeros, Some((generation + 1, last)), None),
+            ("the log is gone", &[], Some((generation + 1, last)), None),
+        ];
+        for (what, log_bytes, versions, want) in cuts {
+            fs::write(&log, log_bytes).unwrap();
+            fs::write(&shm, &header).unwrap();
+            match versions {
+                Some((g, n)) => drop(ShmWriter::open_or_create(&shm, g, n).unwrap()),
+                None => fs::write(&shm, [0; 64]).unwrap(),
+            }
+            let mut copy = CopyDir::open(&to).unwrap();
+            let reader = TalonEngine::open_read_only_live(&to).unwrap();
+            let shown = content(&reader);
+            assert!(want.is_none_or(|want| shown == want), "{what}");
+            assert!(reader.get_doc(5).unwrap().is_some(), "{what}");
+            // The leader has all of it. Only the log comes again.
+            let state = leader.copy_state(COPY, KEEP_FOR).unwrap().unwrap();
+            assert!(copy.plan(state).unwrap().missing.is_empty(), "{what}");
+            pull(&leader, &mut copy, &mut { usize::MAX }).unwrap();
+            assert_eq!(content(&reader), now, "{what}");
+            // Back to the files from before.
+            drop((reader, copy));
+            let left = EngineCore::read_manifest(&to).unwrap();
+            fs::remove_file(log_path(&to, left.generation)).unwrap();
+            let back = EngineManifest { generation: generation + 1, ..left };
+            EngineCore::write_manifest_atomic(&to, &back).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_leader_that_goes_back_to_a_backup_is_followed_there() {
+        let dir = scratch("restored");
+        let (at, to, saved) = (dir.0.join("leader"), dir.0.join("copy"), dir.0.join("saved"));
+        let leader = TalonEngine::create_empty(&at, IndexSchema::default()).unwrap();
+        leader.ingest_segment_from_docs(&docs(0..20, 1), 1).unwrap();
+        leader.upsert_batch_live(docs(15..30, 2)).unwrap();
+        crate::freeze::freeze(&at, &saved).unwrap();
+        let then = content(&leader);
+        leader.upsert_batch_live(docs(0..40, 3)).unwrap();
+        leader.compact(1).unwrap();
+        leader.delete_live(3).unwrap();
+        let mut copy = CopyDir::open(&to).unwrap();
+        pull(&leader, &mut copy, &mut { usize::MAX }).unwrap();
+        let reader = TalonEngine::open_read_only_live(&to).unwrap();
+        assert_eq!(content(&reader), content(&leader));
+        drop(leader);
+        fs::remove_dir_all(&at).unwrap();
+        fs::rename(&saved, &at).unwrap();
+        let leader = TalonEngine::open(&at).unwrap();
+        pull(&leader, &mut copy, &mut { usize::MAX }).unwrap();
+        assert_eq!(content(&reader), then);
+        assert_eq!(content(&leader), then);
+        leader.upsert_batch_live(docs(28..45, 4)).unwrap();
+        pull(&leader, &mut copy, &mut { usize::MAX }).unwrap();
+        assert_eq!(content(&reader), content(&leader));
     }
 
     /// A power cut can take the last writes of a leader, but not of its copy.
