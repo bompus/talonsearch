@@ -12,6 +12,7 @@
 //! What goes from one step to the next in 1 to 3 names no segment or document, so an index could
 //! also be on another server.
 
+use super::counts::rank_and_match;
 use super::expand::{stems_of, Pattern, Searched};
 use super::filter::merge_into_opt_facets;
 use super::plan;
@@ -453,12 +454,18 @@ pub(super) fn search(
     let parallel = is_pattern
         || matching >= PARALLEL_DOCS
         || req.need_facets
+        || !req.facets.is_empty()
         || !req.filter.is_empty()
         || matches!(req.query, QueryKind::MatchAll);
     let fetch_limit = limit.saturating_add(offset);
     let mut ranked = in_each(parts, parallel, |p| {
         let recorder = req.profile.then(Recorder::new);
-        let ranked = rank(p, schema, req, Some(&weights), 0, fetch_limit, recorder.as_ref());
+        let (mut ranked, matched) = rank_and_match(
+            req,
+            |req| rank(p, schema, req, Some(&weights), 0, fetch_limit, recorder.as_ref()),
+            |req| rank(p, schema, req, Some(&weights), 0, 1, None),
+        );
+        ranked.matched = matched;
         (ranked, recorder.map(|r| r.finish(p.l0.len())))
     });
     let searched = ms();
@@ -483,6 +490,8 @@ pub(super) fn search(
     }
 
     let (mut total_hits, mut facets, mut own) = (0, None::<FacetCounts>, Vec::new());
+    let matched: Vec<_> = ranked.iter_mut().map(|(r, _)| std::mem::take(&mut r.matched)).collect();
+    let counts = super::counts::count(parts, &matched, req);
     let mut profiles = Vec::new();
     for (index, (ranked, profile)) in ranked.into_iter().enumerate() {
         let here: Vec<InternalHit> =
@@ -514,5 +523,5 @@ pub(super) fn search(
             segments: profiles.into_iter().flat_map(|p| p.segments).collect(),
         })
     });
-    Ok(SearchResponse { hits, total_hits, facets, profile, ..SearchResponse::default() })
+    Ok(SearchResponse { hits, total_hits, facets, counts, profile, ..SearchResponse::default() })
 }

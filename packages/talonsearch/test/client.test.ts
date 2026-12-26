@@ -300,7 +300,7 @@ describe("talonsearch client transports + hybrid state.shm sync", () => {
       expect(found.facets).toBeDefined();
       for (const [other, name] of [
         ["exact_total", "need_exact_total"],
-        ["facets", "need_facets"],
+        ["need_facet", "need_facets"],
         ["proximity", "enable_proximity_boost"],
         ["snippets", "highlight"],
       ] as const) {
@@ -477,7 +477,7 @@ describe("talonsearch client transports + hybrid state.shm sync", () => {
         for (const [slip, right] of [
           ["ofset", "offset"],
           ["exact_total", "need_exact_total"],
-          ["facets", "need_facets"],
+          ["need_facet", "need_facets"],
           ["proximity", "enable_proximity_boost"],
           ["snippets", "highlight"],
           ["query", "q"],

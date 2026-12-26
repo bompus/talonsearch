@@ -1,7 +1,8 @@
 use crate::analyzer::{damerau_levenshtein_bounded, Analyzer};
 use crate::codec::{bm25f_score_from_qtf, from_whole_score, idf, pack_bm25f_tf, whole_score};
 use crate::doc::{DocInput, FacetCounts, FieldMask, FieldWeights, FilterSpec, SortBy};
-use crate::own::{Check, SortKey, Table};
+use crate::own::tally::Tally;
+use crate::own::{Check, OwnCount, SortKey, Table};
 use crate::query::{ScoreWindow, WINDOW, WINDOW_LAST};
 use crate::schema::IndexSchema;
 use crate::segment::pack_status_key;
@@ -1435,6 +1436,29 @@ impl L0Memtable {
         ids
     }
 
+    /// Those of `slots`, which a search found, whose own fields pass `filter`.
+    pub(crate) fn passing(&self, slots: &[u32], filter: &FilterSpec) -> Vec<u32> {
+        let parts = self.read();
+        let checks: Vec<_> = parts.iter().map(|part| (part, part.own.checks(filter))).collect();
+        let passes = |&slot: &u32| {
+            let at = checks.iter().rev().find(|(part, _)| part.base <= slot);
+            at.is_some_and(|(part, checks)| part.own.passes(slot - part.base, checks))
+        };
+        slots.iter().copied().filter(passes).collect()
+    }
+
+    /// Counts an own field in the documents in `slots`, once for each table.
+    pub(crate) fn tally(&self, slots: &[u32], wanted: &OwnCount) -> Vec<Tally<'static>> {
+        let parts = self.read();
+        let of_part = |(at, part): (usize, &L0Part<'_>)| {
+            let end = parts.iter().nth(at + 1).map_or(u32::MAX, |next| next.base);
+            let here = slots.iter().filter(|slot| (part.base..end).contains(slot));
+            let places: Vec<u32> = here.map(|slot| slot - part.base).collect();
+            Tally::of_table(&part.own, &places, wanted)
+        };
+        parts.iter().enumerate().map(of_part).collect()
+    }
+
     pub(crate) fn live_docs(&self) -> Vec<Arc<DocInput>> {
         let mut docs = Vec::new();
         for part in self.read().iter() {
@@ -1471,7 +1495,7 @@ impl L0Memtable {
         total_corpus_docs: u32,
         sort_by: SortBy,
         limit: usize,
-        facets_out: Option<&mut FacetCounts>,
+        facets_out: Option<&mut L0Counts>,
     ) -> (Vec<L0Hit>, u64) {
         if self.is_empty() || stems.is_empty() {
             return (Vec::new(), 0);
@@ -1479,7 +1503,7 @@ impl L0Memtable {
         let parts = self.read();
         let do_prox = enable_proximity_boost && (2..=16).contains(&stems.len());
         let (mut page, mut total) = (Page::new(&parts, sort_by, limit), 0u64);
-        let mut facets = facets_out.is_some().then(FacetCounter::default);
+        let mut facets = facets_out.as_deref().map(FacetCounter::new);
         for part in parts.iter() {
             let wanted = Wanted::new(part, filter, exclude, field_mask, field_weights);
             let list = |(i, stem): (usize, &String)| {
@@ -1503,7 +1527,7 @@ impl L0Memtable {
                 total += 1;
                 let doc = &part.docs[place as usize].doc;
                 if let Some(facets) = &mut facets {
-                    facets.add(doc);
+                    facets.add(doc, part.base + place);
                 }
                 if can_prox && matched == stems.len() && page.takes(score + near * 3.0) {
                     positions.clear();
@@ -1554,7 +1578,7 @@ impl L0Memtable {
             }
         }
         if let (Some(out), Some(facets)) = (facets_out, facets) {
-            *out = facets.finish();
+            facets.finish(out);
         }
         (page.finish(), total)
     }
@@ -1577,14 +1601,14 @@ impl L0Memtable {
         total_corpus_docs: u32,
         sort_by: SortBy,
         limit: usize,
-        facets_out: Option<&mut FacetCounts>,
+        facets_out: Option<&mut L0Counts>,
     ) -> (Vec<L0Hit>, u64) {
         if self.is_empty() || groups.is_empty() {
             return (Vec::new(), 0);
         }
         let parts = self.read();
         let (mut page, mut total) = (Page::new(&parts, sort_by, limit), 0u64);
-        let mut facets = facets_out.is_some().then(FacetCounter::default);
+        let mut facets = facets_out.as_deref().map(FacetCounter::new);
         for part in parts.iter() {
             let wanted = Wanted::new(part, filter, exclude, field_mask, field_weights);
             let list = |&i: &usize| {
@@ -1626,7 +1650,7 @@ impl L0Memtable {
                         total += 1;
                         let doc = &part.docs[place as usize].doc;
                         if let Some(facets) = &mut facets {
-                            facets.add(doc);
+                            facets.add(doc, part.base + place);
                         }
                         page.offer(part.base + place, doc, from_whole_score(score), None);
                     }
@@ -1634,7 +1658,7 @@ impl L0Memtable {
             }
         }
         if let (Some(out), Some(facets)) = (facets_out, facets) {
-            *out = facets.finish();
+            facets.finish(out);
         }
         (page.finish(), total)
     }
@@ -1652,7 +1676,7 @@ impl L0Memtable {
         total_corpus_docs: u32,
         sort_by: SortBy,
         limit: usize,
-        facets_out: Option<&mut FacetCounts>,
+        facets_out: Option<&mut L0Counts>,
     ) -> (Vec<L0Hit>, u64) {
         if self.is_empty() || stems.is_empty() {
             return (Vec::new(), 0);
@@ -1660,7 +1684,7 @@ impl L0Memtable {
         let field_weights = field_weights.map(FieldWeights::sanitized);
         let parts = self.read();
         let (mut page, mut total) = (Page::new(&parts, sort_by, limit), 0u64);
-        let mut facets = facets_out.is_some().then(FacetCounter::default);
+        let mut facets = facets_out.as_deref().map(FacetCounter::new);
         'parts: for guard in parts.iter() {
             let score_of = |idf: f32, p: &L0Posting| match field_weights {
                 Some(fw) => {
@@ -1728,7 +1752,7 @@ impl L0Memtable {
                         total += 1;
                         let doc = &guard.docs[target as usize].doc;
                         if let Some(facets) = &mut facets {
-                            facets.add(doc);
+                            facets.add(doc, guard.base + target);
                         }
                         let boost = if in_title { 2.5 } else { 1.0 };
                         page.offer(guard.base + target, doc, score * boost, first_body_pos);
@@ -1737,7 +1761,7 @@ impl L0Memtable {
             }
         }
         if let (Some(out), Some(facets)) = (facets_out, facets) {
-            *out = facets.finish();
+            facets.finish(out);
         }
         (page.finish(), total)
     }
@@ -1748,7 +1772,7 @@ impl L0Memtable {
         exclude: L0Exclude<'_>,
         sort_by: SortBy,
         limit: usize,
-        facets_out: Option<&mut FacetCounts>,
+        facets_out: Option<&mut L0Counts>,
     ) -> (Vec<L0Hit>, u64) {
         if self.is_empty() {
             return (Vec::new(), 0);
@@ -1756,21 +1780,21 @@ impl L0Memtable {
         let parts = self.read();
         let sort_by = if sort_by == SortBy::Relevance { SortBy::IdAsc } else { sort_by };
         let (mut page, mut total) = (Page::new(&parts, sort_by, limit), 0u64);
-        let mut facets = facets_out.is_some().then(FacetCounter::default);
+        let mut facets = facets_out.as_deref().map(FacetCounter::new);
         for part in parts.iter() {
             let wanted = Wanted::new(part, filter, exclude, FieldMask::All, None);
             for (place, entry) in (0..).zip(&part.docs) {
                 if wanted.allows(place) {
                     total += 1;
                     if let Some(facets) = &mut facets {
-                        facets.add(&entry.doc);
+                        facets.add(&entry.doc, part.base + place);
                     }
                     page.offer(part.base + place, &entry.doc, 1.0, None);
                 }
             }
         }
         if let (Some(out), Some(facets)) = (facets_out, facets) {
-            *out = facets.finish();
+            facets.finish(out);
         }
         (page.finish(), total)
     }
@@ -2043,25 +2067,44 @@ impl<'a> Page<'a> {
     }
 }
 
+/// What a search of the documents in memory gathers of all that it finds, as far as it is `Some`.
+#[derive(Debug, Default)]
+pub struct L0Counts {
+    pub built_in: Option<FacetCounts>,
+    pub slots: Option<Vec<u32>>,
+}
+
 /// Counts the documents of each value that a search can be narrowed to.
 #[derive(Default)]
 pub(crate) struct FacetCounter<'a> {
+    built_in: bool,
     tenants: FxHashMap<u32, u64>,
     statuses: FxHashMap<&'a str, u64>,
     categories: FxHashMap<&'a str, u64>,
     years: FxHashMap<u32, u64>,
+    slots: Option<Vec<u32>>,
 }
 
 impl<'a> FacetCounter<'a> {
-    pub(crate) fn add(&mut self, doc: &'a DocInput) {
-        *self.tenants.entry(doc.tenant_id).or_default() += 1;
-        *self.statuses.entry(&doc.status).or_default() += 1;
-        *self.categories.entry(&doc.category).or_default() += 1;
-        *self.years.entry(doc.year).or_default() += 1;
+    pub(crate) fn new(wanted: &L0Counts) -> Self {
+        let slots = wanted.slots.is_some().then(Vec::new);
+        Self { built_in: wanted.built_in.is_some(), slots, ..Self::default() }
+    }
+
+    pub(crate) fn add(&mut self, doc: &'a DocInput, slot: u32) {
+        if let Some(slots) = &mut self.slots {
+            slots.push(slot);
+        }
+        if self.built_in {
+            *self.tenants.entry(doc.tenant_id).or_default() += 1;
+            *self.statuses.entry(&doc.status).or_default() += 1;
+            *self.categories.entry(&doc.category).or_default() += 1;
+            *self.years.entry(doc.year).or_default() += 1;
+        }
     }
 
     /// In order, without the documents that have no value.
-    pub(crate) fn finish(self) -> FacetCounts {
+    pub(crate) fn finish(self, out: &mut L0Counts) {
         fn sorted<K: Ord + Default, T>(
             counts: FxHashMap<K, u64>,
             own: impl Fn(K) -> T,
@@ -2071,12 +2114,13 @@ impl<'a> FacetCounter<'a> {
             counts.sort_unstable_by(|a, b| a.0.cmp(&b.0));
             counts.into_iter().map(|(k, n)| (own(k), n)).collect()
         }
-        FacetCounts {
+        out.slots = self.slots;
+        out.built_in = self.built_in.then(|| FacetCounts {
             tenants: sorted(self.tenants, |k| k),
             statuses: sorted(self.statuses, str::to_owned),
             categories: sorted(self.categories, str::to_owned),
             years: sorted(self.years, |k| k),
-        }
+        });
     }
 }
 

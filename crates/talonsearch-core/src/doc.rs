@@ -1,13 +1,14 @@
 use crate::analyzer::lowercase;
 use crate::combined;
 use crate::mapping::{try_parse_extra, DocMapper};
-use crate::own::{Few, OwnFilter};
+use crate::own::{Few, FieldCounts, OwnCount, OwnFilter};
 use crate::parser::request_of;
 use crate::text_query;
 use rustc_hash::FxHashSet;
 use serde::de::value::MapAccessDeserializer;
 use serde::de::{Error, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use std::collections::BTreeMap;
 use std::fmt;
 
 pub const MAX_SEARCH_LIMIT: usize = 1000;
@@ -485,6 +486,9 @@ pub struct SearchRequest {
     pub need_exact_total: bool,
     #[serde(default)]
     pub need_facets: bool,
+    /// Own fields whose values are counted. [`DocMapper::rewrite_search`] makes them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub facets: Vec<OwnCount>,
     #[serde(default = "default_proximity_boost")]
     pub enable_proximity_boost: bool,
     #[serde(default)]
@@ -538,6 +542,7 @@ impl Default for SearchRequest {
             offset: 0,
             need_exact_total: false,
             need_facets: false,
+            facets: Vec::new(),
             enable_proximity_boost: default_proximity_boost(),
             include_docs: false,
             highlight_pre: None,
@@ -667,6 +672,9 @@ pub struct ParsedSearchRequest {
     pub need_exact_total: bool,
     #[serde(default)]
     pub need_facets: bool,
+    /// Own fields whose values are counted. [`DocMapper::rewrite_search`] makes them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub facets: Vec<OwnCount>,
     #[serde(default = "default_proximity_boost")]
     pub enable_proximity_boost: bool,
     #[serde(default)]
@@ -709,6 +717,7 @@ impl Default for ParsedSearchRequest {
             sort_by: SortBy::Relevance,
             need_exact_total: false,
             need_facets: false,
+            facets: Vec::new(),
             enable_proximity_boost: default_proximity_boost(),
             highlight: false,
             include_docs: false,
@@ -748,6 +757,7 @@ impl ParsedSearchRequest {
         req.sort_by = self.sort_by;
         req.need_exact_total = self.need_exact_total;
         req.need_facets = self.need_facets;
+        req.facets = self.facets;
         req.enable_proximity_boost = self.enable_proximity_boost;
         req.include_docs = self.include_docs;
         req.highlight_pre = self.highlight_pre;
@@ -840,6 +850,9 @@ pub struct SearchResponse {
     pub total_hits: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub facets: Option<FacetCounts>,
+    /// The counts that the request asked for in `facets`, by field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub counts: Option<BTreeMap<String, FieldCounts>>,
     /// Present when the request set `profile`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile: Option<Box<SearchProfile>>,

@@ -15,11 +15,11 @@ use super::scorers::{ScoreWindow, SlotSet, MAX_BOOSTED_TERMS, WINDOW, WINDOW_LAS
 use crate::analyzer::Analyzer;
 use crate::checked::Checked;
 use crate::codec::{bm25f_score_from_qtf, from_whole_score, whole_score, DecodedPosBlock};
-use crate::doc::{FacetCounts, FieldMask, FieldWeights, FilterSpec, QueryKind, SortBy};
+use crate::doc::{FieldMask, FieldWeights, FilterSpec, QueryKind, SortBy};
 use crate::memtable::{
     best_weighted_proximity_masked, bm25f_weighted_score, count_field_tfs, has_pair_at_delta,
-    match_exact_phrase, match_phrase_with_slop, FacetCounter, L0Exclude, L0Hit, L0Memtable, L0Part,
-    L0Posting, Page, Wanted,
+    match_exact_phrase, match_phrase_with_slop, FacetCounter, L0Counts, L0Exclude, L0Hit,
+    L0Memtable, L0Part, L0Posting, Page, Wanted,
 };
 use crate::schema::IndexSchema;
 use crate::segment::{MmapSegment, SegmentTombstones};
@@ -1307,11 +1307,11 @@ pub(super) fn search_memory(
     exclude: L0Exclude<'_>,
     sort_by: SortBy,
     limit: usize,
-    facets_out: Option<&mut FacetCounts>,
+    facets_out: Option<&mut L0Counts>,
 ) -> (Vec<L0Hit>, u64) {
     let tables = l0.read();
     let (mut page, mut total) = (Page::new(&tables, sort_by, limit), 0);
-    let mut facets = facets_out.is_some().then(FacetCounter::default);
+    let mut facets = facets_out.as_deref().map(FacetCounter::new);
     for table in tables.iter() {
         let Some(hi) = (table.docs.len() as u32).checked_sub(1) else { continue };
         let wanted = Wanted::new(table, filter, exclude, FieldMask::All, None);
@@ -1329,14 +1329,14 @@ pub(super) fn search_memory(
                 total += 1;
                 let doc = &table.docs[place as usize].doc;
                 if let Some(facets) = &mut facets {
-                    facets.add(doc);
+                    facets.add(doc, table.base + place);
                 }
                 page.offer(table.base + place, doc, from_whole_score(sum), None);
             },
         );
     }
     if let (Some(out), Some(facets)) = (facets_out, facets) {
-        *out = facets.finish();
+        facets.finish(out);
     }
     (page.finish(), total)
 }

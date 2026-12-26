@@ -1,6 +1,7 @@
 //! Tests that a search sees an index as it was at one moment, whatever is written while it runs.
 
 use crate::doc::{CompleteRequest, DocInput, FilterSpec, SortBy};
+use crate::own::OwnCount;
 use crate::parser::parse_query;
 use crate::query::{complete, execute_search_multi, Part};
 use crate::{
@@ -71,6 +72,9 @@ fn everything(s: &EngineSnapshot) -> Vec<String> {
         "*ettl* AND *ound*",
         "",
     ];
+    let mut counts = json!({ "facets": ["color", { "field": "price", "buckets": [5, 20] }] });
+    DocMapper::new(&schema).rewrite_search(&mut counts).unwrap();
+    let facets: Vec<OwnCount> = serde_json::from_value(counts["facets"].take()).unwrap();
     let mut out = Vec::new();
     for q in typed.iter().chain(&more) {
         for (filter, sort_by) in [
@@ -85,6 +89,7 @@ fn everything(s: &EngineSnapshot) -> Vec<String> {
                 sort_by,
                 need_exact_total: true,
                 need_facets: true,
+                facets: facets.clone(),
                 include_docs: true,
                 correct_typos: true,
                 suggest_spelling: true,

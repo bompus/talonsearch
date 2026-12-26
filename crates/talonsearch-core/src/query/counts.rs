@@ -1,0 +1,184 @@
+//! Counts of own fields for a search.
+//!
+//! A count ignores the filter on its own field, so that a page can offer the other brands next to the
+//! chosen one. So when a counted field has a filter, a second search finds the documents that pass
+//! without the filters on any counted field, in no order and without scores. For each field these are
+//! then narrowed by the filters on the other counted ones.
+
+use super::filter::resolve_filter_cached;
+use super::{Gathered, Part, Ranked};
+use crate::doc::{FacetCounts, FilterSpec, SearchRequest, SortBy};
+use crate::own::tally::{finish, having, Tally};
+use crate::own::{FieldCounts, OwnCount, OwnFilter};
+use crate::segment::CachedFilter;
+use rayon::prelude::*;
+use roaring::RoaringBitmap;
+use std::borrow::Cow;
+use std::collections::BTreeMap;
+
+/// Below this many documents, waking other threads takes longer than counting.
+const PARALLEL_DOCS: u64 = 20_000;
+
+/// Which documents a search found in one index.
+#[derive(Debug, Default)]
+pub(super) struct Matched {
+    /// Of a segment, given by its number.
+    pub(super) segments: Vec<(usize, RoaringBitmap)>,
+    /// The slots of those in memory.
+    pub(super) slots: Vec<u32>,
+}
+
+impl Matched {
+    fn len(&self) -> u64 {
+        self.segments.iter().map(|(_, docs)| docs.len()).sum::<u64>() + self.slots.len() as u64
+    }
+}
+
+/// The searches to run for one that counts own fields: the one for the hits, and one for the documents to
+/// count when they are not those of the first.
+pub(super) fn searches(req: &SearchRequest) -> (Cow<'_, SearchRequest>, Option<SearchRequest>) {
+    let is_counted = |filter: &OwnFilter| req.facets.iter().any(|c| c.name == filter.field().0);
+    if !req.filter.own.iter().any(is_counted) {
+        return (Cow::Borrowed(req), None);
+    }
+    let own = req.filter.own.iter().filter(|filter| !is_counted(filter)).cloned().collect();
+    let wide = SearchRequest {
+        filter: FilterSpec { own, ..req.filter.clone() },
+        sort_by: SortBy::IdAsc,
+        limit: 1,
+        offset: 0,
+        need_exact_total: false,
+        need_facets: false,
+        enable_proximity_boost: false,
+        explain: false,
+        ..req.clone()
+    };
+    (Cow::Owned(SearchRequest { facets: Vec::new(), ..req.clone() }), Some(wide))
+}
+
+/// Runs the searches for one index: `first` finds the hits, and `second`, if it is needed, only the
+/// documents to count, beside it. Gives the documents that the search counts.
+pub(super) fn rank_and_match(
+    req: &SearchRequest,
+    first: impl FnOnce(&SearchRequest) -> Ranked,
+    second: impl FnOnce(&SearchRequest) -> Ranked + Send,
+) -> (Ranked, Matched) {
+    if req.facets.is_empty() {
+        return (first(req), Matched::default());
+    }
+    let (hits, wide) = searches(req);
+    let Some(wide) = wide else {
+        let mut ranked = first(&hits);
+        let matched = std::mem::take(&mut ranked.matched);
+        return (ranked, matched);
+    };
+    let mut matched = Matched::default();
+    let ranked = rayon::in_place_scope(|scope| {
+        scope.spawn(|_| matched = second(&wide).matched);
+        first(&hits)
+    });
+    (ranked, matched)
+}
+
+/// What the search found of one field in one segment or in memory.
+enum Source<'a> {
+    Segment(&'a Part<'a>, usize, Cow<'a, RoaringBitmap>),
+    Memory(&'a Part<'a>, Cow<'a, [u32]>),
+}
+
+fn tally<'a>(source: &Source<'a>, wanted: &OwnCount) -> Vec<Tally<'a>> {
+    match source {
+        Source::Segment(part, at, docs) => {
+            vec![Tally::of_segment(&part.segments[*at], docs, wanted)]
+        }
+        Source::Memory(part, slots) => part.l0.tally(slots, wanted),
+    }
+}
+
+/// The documents that also pass the filters on the other counted fields.
+fn sources<'a>(
+    parts: &'a [Part<'a>],
+    found: &'a [Matched],
+    others: &FilterSpec,
+) -> Vec<Source<'a>> {
+    let mut all = Vec::new();
+    for (part, matched) in parts.iter().zip(found) {
+        for (at, docs) in &matched.segments {
+            let seg = &part.segments[*at];
+            let docs = match resolve_filter_cached(seg, others) {
+                None => Cow::Borrowed(docs),
+                Some(CachedFilter::Empty) => continue,
+                Some(CachedFilter::Range(first, last)) => {
+                    let mut range = RoaringBitmap::new();
+                    range.insert_range(first..=last);
+                    Cow::Owned(docs & range)
+                }
+                Some(CachedFilter::Bitmap(allowed)) => Cow::Owned(docs & &*allowed),
+                Some(CachedFilter::Exclude(excluded)) => Cow::Owned(docs - &*excluded),
+            };
+            all.push(Source::Segment(part, *at, docs));
+        }
+        if !matched.slots.is_empty() {
+            let slots = if others.is_empty() {
+                Cow::Borrowed(&matched.slots[..])
+            } else {
+                Cow::Owned(part.l0.passing(&matched.slots, others))
+            };
+            all.push(Source::Memory(part, slots));
+        }
+    }
+    all
+}
+
+/// The counts that a search asks for, of all its indexes together.
+pub(super) fn count(
+    parts: &[Part<'_>],
+    found: &[Matched],
+    req: &SearchRequest,
+) -> Option<BTreeMap<String, FieldCounts>> {
+    if req.facets.is_empty() {
+        return None;
+    }
+    let is_counted = |filter: &&OwnFilter| req.facets.iter().any(|c| c.name == filter.field().0);
+    let filtered: Vec<&OwnFilter> = req.filter.own.iter().filter(is_counted).collect();
+    let of_field = |wanted: &OwnCount| {
+        let others = filtered.iter().filter(|filter| filter.field().0 != wanted.name);
+        let own = others.map(|&filter| filter.clone()).collect();
+        let sources = sources(parts, found, &FilterSpec { own, ..FilterSpec::default() });
+        let tally = |source| tally(source, wanted);
+        let tallies: Vec<Tally<'_>> = if found.iter().map(Matched::len).sum::<u64>() < PARALLEL_DOCS
+        {
+            sources.iter().flat_map(tally).collect()
+        } else {
+            sources.par_iter().flat_map_iter(tally).collect()
+        };
+        let counts = finish(wanted, &tallies, |shown| {
+            let filter = FilterSpec { own: vec![shown.clone()].into(), ..FilterSpec::default() };
+            let having = |source: &Source<'_>| match source {
+                Source::Segment(part, at, docs) => having(&part.segments[*at], docs, shown),
+                Source::Memory(part, slots) => part.l0.passing(slots, &filter).len() as u64,
+            };
+            sources.par_iter().map(having).sum()
+        });
+        (wanted.name.clone(), counts)
+    };
+    Some(if req.facets.len() == 1 || found.iter().map(Matched::len).sum::<u64>() < PARALLEL_DOCS {
+        req.facets.iter().map(of_field).collect()
+    } else {
+        req.facets.par_iter().map(of_field).collect()
+    })
+}
+
+impl Gathered {
+    /// For a search that wants the counts of the built-in fields, the documents it finds, or neither.
+    pub(super) fn new(req: &SearchRequest) -> Self {
+        Self {
+            built_in: req.need_facets.then(FacetCounts::default),
+            matched: (!req.facets.is_empty()).then(Matched::default),
+        }
+    }
+
+    pub(super) const fn is_wanted(&self) -> bool {
+        self.built_in.is_some() || self.matched.is_some()
+    }
+}

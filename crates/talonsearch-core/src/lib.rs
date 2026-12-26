@@ -125,7 +125,7 @@ pub use crate::maintenance::{set_memory_sweep, JobStats};
 pub use crate::mapping::{
     closest, meant_option, spelling_hint, DocMapper, DocPatch, DocRef, Mapped,
 };
-pub use crate::own::{FieldKind, OwnFields};
+pub use crate::own::{FieldCounts, FieldKind, LeftOut, OwnFields, RangeCount, ValueCount};
 pub use crate::schema::{FieldMap, IdType, IndexSchema, Sources, StemmerMode, UnknownFields};
 pub use crate::segment::SegmentMeta;
 pub use crate::several::{SeveralIndexes, MAX_INDEXES};

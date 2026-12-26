@@ -50,7 +50,7 @@ enum Is {
     Values = 1,
     /// The column of where the values of each document end, if any has several.
     Ends = 2,
-    /// A bit for each document that says whether it has a value, if some have none and none has several.
+    /// A bit for each document that says whether it has a value, if some have none or some have several.
     Present = 3,
     /// The different texts in order, and the column of where each ends.
     Texts = 4,
@@ -166,12 +166,13 @@ fn pack_field(kind: FieldKind, docs: u32, tables: Vec<Field>) -> io::Result<Part
                 values.extend_from_slice(field.of(place));
             }
             values[start..].iter().for_each(|&value| sets.add(value, doc));
+            if values.len() > start {
+                present[doc as usize / 8] |= 1 << (doc % 8);
+            } else if !has_several {
+                values.push(f64::NAN);
+            }
             if has_several {
                 ends.push(values.len() as f64);
-            } else if values.len() == start {
-                values.push(f64::NAN);
-            } else {
-                present[doc as usize / 8] |= 1 << (doc % 8);
             }
             doc += 1;
         }
@@ -181,6 +182,7 @@ fn pack_field(kind: FieldKind, docs: u32, tables: Vec<Field>) -> io::Result<Part
     }
     if has_several {
         parts.push((Is::Ends, column::pack(&ends)?));
+        parts.push((Is::Present, present));
     } else if count < docs as usize {
         // What is missing takes a value of its block, so that it needs no room there.
         for block in values.chunks_mut(BLOCK) {
@@ -241,6 +243,7 @@ fn to_bytes(docs: &mut RoaringBitmap) -> io::Result<Vec<u8>> {
 /// The opened file of a segment.
 pub(crate) struct OwnFile {
     file: Checked,
+    docs: u32,
     pub(super) order: DiskOrder,
     kinds: Vec<u8>,
     names: Vec<String>,
@@ -282,7 +285,7 @@ impl OwnFile {
             at = end;
         }
         let is_right = kinds.iter().map(|_| OnceLock::new()).collect();
-        Ok(Self { file, order, kinds, names, parts, is_right })
+        Ok(Self { file, docs, order, kinds, names, parts, is_right })
     }
 
     /// Reads all of it, to know whether it is as it was written.
@@ -305,6 +308,7 @@ impl OwnFile {
         let part = |is: Is| self.parts[at][is as usize].clone().map(|at| &self.file.raw()[at]);
         let column = |is| part(is).and_then(Column::open);
         Some(OwnColumn {
+            docs: self.docs,
             kind: self.kinds[at],
             values: column(Is::Values)?,
             ends: column(Is::Ends),
@@ -326,6 +330,7 @@ impl OwnFile {
 /// The values of one field in a segment.
 #[derive(Clone, Copy)]
 pub(crate) struct OwnColumn<'a> {
+    pub(super) docs: u32,
     kind: u8,
     pub(super) values: Column<'a>,
     pub(super) ends: Option<Column<'a>>,
@@ -374,9 +379,21 @@ impl<'a> OwnColumn<'a> {
         None
     }
 
-    /// The bits of the documents that have a value, unless all have one or `ends` says it.
+    /// The bits of the documents that have a value, unless all have one.
     pub(super) const fn present(&self) -> Option<&'a [u8]> {
         self.present
+    }
+
+    /// Those of the documents of one block.
+    pub(super) fn present_in(&self, block: usize) -> u128 {
+        let Some(bits) = self.present else {
+            return u128::MAX;
+        };
+        let mut bytes = [0; BLOCK / 8];
+        let of_block = bits.get(block * bytes.len()..).unwrap_or_default();
+        let len = of_block.len().min(bytes.len());
+        bytes[..len].copy_from_slice(&of_block[..len]);
+        u128::from_le_bytes(bytes)
     }
 
     fn has_value(&self, doc: usize) -> bool {
@@ -385,6 +402,19 @@ impl<'a> OwnColumn<'a> {
 
     pub(super) const fn has_sets(&self) -> bool {
         self.set_ends.is_some()
+    }
+
+    pub(super) fn set_count(&self) -> Option<usize> {
+        self.set_ends.map(|ends| ends.len())
+    }
+
+    /// Calls `each` with every value that has a stored set of documents, in order, and the bytes of it.
+    pub(super) fn for_each_set(&self, mut each: impl FnMut(f64, &'a [u8])) {
+        for at in 0..self.set_count().unwrap_or(0) {
+            let set = self.set_ends.and_then(|ends| self.sets.get(part_of(ends, at)));
+            let value = self.set_values.map_or(at as f64, |values| values.get(at));
+            each(value, set.unwrap_or_default());
+        }
     }
 
     /// The documents of each value that is from `from` up to and including `to`, one set after another.

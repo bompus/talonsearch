@@ -368,6 +368,203 @@ fn assert_sync(
     assert_eq!((report.deleted, engine.sizes().documents), (gone.len(), docs.len()), "{filter}");
 }
 
+/// The text of a moment, by counting the days of whole years and months.
+fn iso(ms: f64) -> String {
+    let (ms, day_ms) = (ms.round() as i64, 86_400_000);
+    let day = ms.div_euclid(day_ms);
+    let year = (1970..10_000).take_while(|&y| days_before(y, 1, 1) <= day).last().unwrap();
+    let month = (1..=12).take_while(|&m| days_before(year, m, 1) <= day).last().unwrap();
+    let of_month = day - days_before(year, month, 1) + 1;
+    let s = ms.rem_euclid(day_ms) / 1000;
+    let rest = ms.rem_euclid(1000);
+    let rest = if rest == 0 { String::new() } else { format!(".{rest:03}") };
+    let (h, m, s) = (s / 3600, s / 60 % 60, s % 60);
+    format!("{year:04}-{month:02}-{of_month:02}T{h:02}:{m:02}:{s:02}{rest}Z")
+}
+
+fn shown(kind: &str, value: &Plain) -> Value {
+    match value {
+        Plain::Text(text) => json!(text),
+        Plain::Number(n) if kind == "boolean" => json!(*n > 0.0),
+        Plain::Number(n) if kind == "date" => json!(iso(*n)),
+        Plain::Number(n) if n.fract() == 0.0 && n.abs() < 9_007_199_254_740_992.0 => {
+            json!(*n as i64)
+        }
+        Plain::Number(n) => json!(n),
+    }
+}
+
+/// The first moment of the period that a moment is in, from the letters of its text.
+fn period_start(every: &str, ms: f64) -> f64 {
+    let day = 86_400_000.0;
+    let text = iso(ms);
+    let first = |m: i64| days_before(text[..4].parse().unwrap(), m, 1) as f64 * day;
+    let month: i64 = text[5..7].parse().unwrap();
+    match every {
+        "hour" => ms - ms % 3_600_000.0,
+        "day" => ms - ms % day,
+        // 1970-01-05 was a Monday.
+        "week" => ms - (ms - 4.0 * day).rem_euclid(7.0 * day),
+        "month" => first(month),
+        "quarter" => first((month - 1) / 3 * 3 + 1),
+        _ => first(1),
+    }
+}
+
+fn next_period(every: &str, start: f64) -> f64 {
+    let days = match every {
+        "hour" => return start + 3_600_000.0,
+        "day" => 1.0,
+        "week" => 7.0,
+        "month" => 32.0,
+        "quarter" => 95.0,
+        _ => 367.0,
+    };
+    period_start(every, start + days * 86_400_000.0)
+}
+
+fn random_facet(rng: &mut Rng, field: &Field) -> Value {
+    let ranges = matches!(field.kind, "number" | "date");
+    match rng.below(5) {
+        0 => json!(field.name),
+        1 | 2 if ranges => {
+            let mut edges: Vec<Value> = (0..=rng.below(6)).map(|_| field.end(rng)).collect();
+            let order = |v: &Value| plain(field.kind, v).unwrap().0;
+            edges.sort_by(|a, b| order(a).partial_cmp(&order(b)).unwrap());
+            edges.dedup_by(|a, b| order(a) == order(b));
+            json!({ "field": field.name, "buckets": edges })
+        }
+        3 if field.kind == "date" => {
+            let every = ["hour", "day", "week", "month", "quarter", "year"][rng.below(6)];
+            let mut facet = json!({ "field": field.name, "every": every });
+            if rng.one_in(2) {
+                facet["limit"] = json!(1 + rng.below(20));
+            }
+            facet
+        }
+        _ => json!({ "field": field.name, "limit": ([1, 3, 1000][rng.below(3)]) }),
+    }
+}
+
+/// The counts of one field, by a look at every document of `docs`.
+fn plain_counts<'a>(
+    field: &Field,
+    facet: &Value,
+    docs: impl Iterator<Item = &'a Map<String, Value>>,
+) -> Value {
+    let kind = field.kind;
+    let values = |doc: &Map<String, Value>| -> Vec<Plain> {
+        let has = list_of(doc.get(&field.name).unwrap_or(&Value::Null));
+        let mut has: Vec<Plain> = has.iter().filter_map(|v| Some(plain(kind, v)?.0)).collect();
+        has.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        has.dedup();
+        has
+    };
+    let docs: Vec<Vec<Plain>> = docs.map(values).collect();
+    let with: Vec<&Vec<Plain>> = docs.iter().filter(|has| !has.is_empty()).collect();
+    let mut out = json!({ "without_value": docs.len() - with.len() });
+    let mut all: Vec<&Plain> = with.iter().flat_map(|has| has.iter()).collect();
+    all.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    if let (true, Some(first), Some(last)) =
+        (matches!(kind, "number" | "date"), all.first(), all.last())
+    {
+        (out["lowest"], out["highest"]) = (shown(kind, first), shown(kind, last));
+    }
+    let limit = facet["limit"].as_u64().map(|l| l as usize);
+    let ms = |v: &Plain| if let Plain::Number(n) = v { *n } else { f64::NAN };
+    let left_out = |values: usize, is_listed: &dyn Fn(&Plain) -> bool| {
+        let without = with.iter().filter(|has| !has.iter().any(is_listed)).count();
+        json!({ "values": values, "documents": without })
+    };
+    if let Some(edges) = facet["buckets"].as_array() {
+        let edges: Vec<Plain> = edges.iter().map(|e| plain(kind, e).unwrap().0).collect();
+        let range = |at: usize| {
+            let (from, to) = (at.checked_sub(1).map(|at| &edges[at]), edges.get(at));
+            let is_in = |v: &&Plain| from.is_none_or(|f| f <= *v) && to.is_none_or(|t| *v < t);
+            let count = with.iter().filter(|has| has.iter().any(|v| is_in(&v))).count();
+            let mut range = json!({ "count": count });
+            if let Some(v) = from {
+                range["from"] = shown(kind, v);
+            }
+            if let Some(v) = to {
+                range["to"] = shown(kind, v);
+            }
+            range
+        };
+        out["ranges"] = (0..=edges.len()).map(range).collect();
+        out["left_out"] = json!({ "values": 0, "documents": 0 });
+    } else if let Some(every) = facet["every"].as_str() {
+        let mut periods: BTreeMap<i64, usize> = BTreeMap::new();
+        for has in &with {
+            let of_doc: BTreeSet<i64> =
+                has.iter().map(|v| period_start(every, ms(v)) as i64).collect();
+            for start in of_doc {
+                *periods.entry(start).or_default() += 1;
+            }
+        }
+        let more = periods.len().saturating_sub(limit.unwrap_or(1000));
+        let listed: Vec<(i64, usize)> = periods.into_iter().skip(more).collect();
+        let first = listed.first().map_or(0.0, |l| l.0 as f64);
+        let range = |&(from, count): &(i64, usize)| {
+            let to = next_period(every, from as f64);
+            json!({ "from": iso(from as f64), "to": iso(to), "count": count })
+        };
+        out["ranges"] = listed.iter().map(range).collect();
+        out["left_out"] = left_out(more, &|v| ms(v) >= first);
+        if more == 0 {
+            out["left_out"]["documents"] = json!(0);
+        }
+    } else {
+        let mut values: Vec<(&Plain, usize)> =
+            all.chunk_by(|a, b| a == b).map(|same| (same[0], same.len())).collect();
+        // Keeps the order of equally common ones.
+        values.sort_by_key(|(_, count)| std::cmp::Reverse(*count));
+        let more = values.len().saturating_sub(limit.unwrap_or(10));
+        values.truncate(limit.unwrap_or(10));
+        let one = |(v, count): &(&Plain, usize)| json!({ "value": shown(kind, v), "count": count });
+        out["values"] = values.iter().map(one).collect();
+        out["left_out"] = left_out(more, &|v| values.iter().any(|(listed, _)| *listed == v));
+    }
+    out
+}
+
+/// The counts of random fields must be those of a plain look at every document, without the filter on
+/// the counted field itself.
+fn assert_counts(
+    rng: &mut Rng,
+    engine: &TalonEngine,
+    docs: &Docs,
+    fields: &[Field],
+    filter: &Map<String, Value>,
+) {
+    let mut facets = Vec::new();
+    let mut counted: Vec<&Field> = Vec::new();
+    for _ in 0..=rng.below(3) {
+        let field = &fields[rng.below(fields.len())];
+        if !counted.iter().any(|f| f.name == field.name) {
+            facets.push(random_facet(rng, field));
+            counted.push(field);
+        }
+    }
+    let word = ["*", "common", "rare"][rng.below(3)];
+    let mut wanted = json!({ "query": word, "filter": filter, "facets": facets, "limit": 5, "need_facets": rng.one_in(3), "sort_by": (["relevance", "id_asc", "year_desc"][rng.below(3)]) });
+    let asked = wanted.clone();
+    engine.mapper().rewrite_search(&mut wanted).unwrap();
+    let parsed: talonsearch_core::ParsedSearchRequest = serde_json::from_value(wanted).unwrap();
+    let found = engine.search(&parsed.into_search_request(engine.mapper()).unwrap()).unwrap();
+    let found = serde_json::to_value(&found).unwrap();
+    for (field, facet) in counted.iter().zip(&facets) {
+        let mut others = filter.clone();
+        others.remove(&field.name);
+        let is_found = |doc: &&Map<String, Value>| {
+            (word == "*" || doc["title"].as_str().unwrap().contains(word))
+                && has_all(doc, fields, &others)
+        };
+        let right = plain_counts(field, facet, docs.values().map(|(doc, _)| doc).filter(is_found));
+        assert_eq!(found["counts"][&field.name], right, "{asked}");
+    }
+}
+
 /// `order` says which fields order the documents on disk.
 fn schema(fields: &[Field], order: &[usize]) -> IndexSchema {
     let filters: Vec<String> =
@@ -494,12 +691,14 @@ fn round_of_changes(root: &Path, seed: u64) {
         for _ in 0..12 {
             let filter = random_filter(&mut rng, &fields);
             assert_finds(&engine, &docs, &fields, &filter);
+            assert_counts(&mut rng, &engine, &docs, &fields, &filter);
         }
         let mut scope = random_filter(&mut rng, &fields);
         for field in fields.iter().filter(|field| field.kind == "number") {
             let range = field.range(&mut rng);
             let filter = Map::from_iter([(field.name.clone(), range)]);
             assert_finds(&engine, &docs, &fields, &filter);
+            assert_counts(&mut rng, &engine, &docs, &fields, &filter);
             if rng.one_in(2) {
                 scope = filter;
             }
@@ -528,6 +727,7 @@ fn round_of_changes(root: &Path, seed: u64) {
     let filter = random_filter(&mut rng, &fields);
     assert_finds(&reader, &docs, &fields, &filter);
     assert_finds(&copy, &docs, &fields, &filter);
+    assert_counts(&mut rng, &reader, &docs, &fields, &filter);
 }
 
 const PRODUCTS: &str = r#"{"filters": {"brand": "text", "tags": "text", "price": "number", "created_at": "date", "in_stock": "boolean"}}"#;
@@ -697,6 +897,62 @@ fn a_field_that_is_named_twice_leaves_no_index_behind() {
     let twice = create([("price", FieldKind::Number), ("price", FieldKind::Text)]).unwrap_err();
     assert!(twice.to_string().contains("`filters` has `price` twice"), "{twice}");
     create([("price", FieldKind::Number), ("brand", FieldKind::Text)]).unwrap();
+}
+
+/// Many different texts, of which one is so common that its documents fill whole blocks on disk.
+#[test]
+fn counts_of_texts_that_are_stored_together() {
+    let dir = TempDir::new("together");
+    let field =
+        Field { name: "brand".into(), kind: "text", none_in: 9, ..Field::random(&mut Rng(1), 0) };
+    let fields = [field];
+    let engine = TalonEngine::create_empty(&dir.at("index"), schema(&fields, &[0])).unwrap();
+    let mut rng = Rng(3);
+    let mut docs = Docs::new();
+    for id in 0..5_000 {
+        let brand =
+            if rng.one_in(2) { "the common one".into() } else { rng.below(200).to_string() };
+        let title = if rng.one_in(3) { "common" } else { "other" };
+        let doc = json!({ "id": id, "title": title, "brand": brand, "tenant_id": 1, "status": "", "year": 1 });
+        let doc = doc.as_object().unwrap().clone();
+        let read = engine.mapper().read_doc(&doc).unwrap();
+        docs.insert(id, (doc, read));
+    }
+    let read = docs.values().map(|(_, read)| read.clone()).collect();
+    engine.upsert(read).unwrap();
+    engine.compact(1).unwrap();
+    for _ in 0..40 {
+        assert_counts(&mut rng, &engine, &docs, &fields, &Map::new());
+    }
+}
+
+#[test]
+fn facets_that_do_not_fit_are_refused_by_name() {
+    let dir = TempDir::new("facets");
+    let engine = products(&dir.at("index"), 3);
+    let refused = |engine: &TalonEngine, facets: Value| {
+        engine.mapper().rewrite_search(&mut json!({ "facets": facets })).unwrap_err()
+    };
+    for (facets, wanted) in [
+        (json!("brand"), "`facets` must be an array of fields, not a string"),
+        (json!(["title"]), "facet `title` is not in `filters`; the fields to count are brand, tags, price, created_at, in_stock"),
+        (json!([7]), "a facet is the name of a field or an object with `field`"),
+        (json!([{ "limit": 3 }]), "a facet needs the name of a field in `field`"),
+        (json!(["brand", { "field": "brand" }]), "`facets` has `brand` twice"),
+        (json!([{ "field": "brand", "limit": 0 }]), "facet `brand`: `limit` must be 1 to 1000, got 0"),
+        (json!([{ "field": "brand", "buckets": [1] }]), "facet `brand` takes `field`, `limit`, not `buckets`"),
+        (json!([{ "field": "price", "every": "month" }]), "facet `price` takes `field`, `limit` or `buckets`, not `every`"),
+        (json!([{ "field": "price", "buckets": [5, 1] }]), "facet `price`: `buckets` must rise"),
+        (json!([{ "field": "price", "buckets": ["x"] }]), "facet `price` must be a number, got \"x\""),
+        (json!([{ "field": "price", "buckets": [] }]), "facet `price`: `buckets` must be an array of 1 to 999"),
+        (json!([{ "field": "created_at", "every": "decade" }]), "facet `created_at`: `every` takes \"hour\""),
+        (json!([{ "field": "created_at", "every": "day", "buckets": ["2024"] }]), "has both"),
+    ] {
+        let error = refused(&engine, facets.clone());
+        assert!(error.contains(wanted), "{facets}: {error}");
+    }
+    let plain = TalonEngine::create_empty(&dir.at("plain"), IndexSchema::default()).unwrap();
+    assert!(refused(&plain, json!(["brand"])).contains("this index has no fields in `filters`"));
 }
 
 #[test]

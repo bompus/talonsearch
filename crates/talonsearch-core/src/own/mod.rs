@@ -5,14 +5,20 @@
 //! segment (`file`). There every value is a number: a text is its place in a list of texts, a date its
 //! seconds since 1970, and yes and no are 1 and 0. So all filters end as ranges of numbers (`filter`).
 
+mod bits;
+mod counts;
 mod few;
 pub(crate) mod file;
 mod filter;
 pub(crate) mod inner;
 pub(crate) mod segment;
 mod table;
+pub(crate) mod tally;
 mod values;
 
+pub(crate) use counts::read_counts;
+pub use counts::{FieldCounts, LeftOut, OwnCount, RangeCount, ValueCount};
+pub use counts::{MAX_COUNTED_FIELDS, MAX_COUNTS};
 pub use few::Few;
 pub use filter::OwnFilter;
 pub(crate) use filter::{read_filter, Check};

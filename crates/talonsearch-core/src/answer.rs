@@ -9,8 +9,16 @@ use serde::Serialize;
 /// Appends `answer` with the field names of `mapper`, as [`crate::Mapped`] has them.
 pub fn write_answer(out: &mut Vec<u8>, answer: &SearchResponse, mapper: &DocMapper) {
     // Without `..`, so that a new field cannot be forgotten here.
-    let SearchResponse { hits, total_hits, facets, profile, corrected, did_you_mean, no_hits } =
-        answer;
+    let SearchResponse {
+        hits,
+        total_hits,
+        facets,
+        counts,
+        profile,
+        corrected,
+        did_you_mean,
+        no_hits,
+    } = answer;
     out.reserve(128 + hits.iter().map(room).sum::<usize>());
     out.extend_from_slice(b"{\"hits\":[");
     for (i, hit) in hits.iter().enumerate() {
@@ -21,6 +29,7 @@ pub fn write_answer(out: &mut Vec<u8>, answer: &SearchResponse, mapper: &DocMapp
     }
     write_number(out, "],\"total_hits\":", *total_hits);
     write_some(out, ",\"facets\":", facets.as_ref());
+    write_some(out, ",\"counts\":", counts.as_ref());
     write_some(out, ",\"profile\":", profile.as_ref());
     write_some(out, ",\"corrected\":", Some(corrected).filter(|words| !words.is_empty()));
     write_some(out, ",\"did_you_mean\":", did_you_mean.as_ref());
@@ -188,6 +197,8 @@ mod tests {
             "matched_fields": [text], "terms": []});
         let profile = json!({"total_ms": 0.25, "prepare_ms": 0.0, "segments_ms": 0.0, "memory_ms": 0.0,
             "finish_ms": 0.0, "parallel": true, "memory_docs": 0, "segments": []});
+        let counts = json!({"values": [{"value": text, "count": 2}, {"value": 0.1, "count": 1}], "lowest": -1.5e-9,
+            "left_out": {"values": 1, "documents": 2}, "without_value": 3});
         let hit = SearchHit {
             index: some(0),
             id: parts as u64,
@@ -203,6 +214,7 @@ mod tests {
             hits: vec![hit; hits],
             total_hits: parts as u64 * 1_000_000_007,
             facets: has(6).then(FacetCounts::default),
+            counts: has(11).then(|| [(text.to_owned(), from_value(counts).unwrap())].into()),
             profile: has(7).then(|| from_value(profile).unwrap()),
             corrected: if has(8) { vec![correction] } else { Vec::new() },
             did_you_mean: some(9),
@@ -221,7 +233,7 @@ mod tests {
 
     #[test]
     fn an_answer_is_written_as_serde_writes_it() {
-        const PARTS: usize = 1 << 11;
+        const PARTS: usize = 1 << 12;
         let mappers = [
             "{}",
             r#"{"id_type":"string"}"#,

@@ -1207,7 +1207,7 @@ impl DocMapper {
         }
     }
 
-    /// Rewrites a JSON search request in place: `filter` and `field_weights`.
+    /// Rewrites a JSON search request in place: `filter`, `facets` and `field_weights`.
     pub fn rewrite_search(&self, req: &mut Value) -> Result<(), String> {
         let Value::Object(o) = req else {
             return Ok(());
@@ -1215,6 +1215,10 @@ impl DocMapper {
         if let Some(f) = o.get_mut("filter").filter(|f| !f.is_null()) {
             let spec = self.read_filter(f.take())?;
             *f = serde_json::to_value(spec).map_err(|e| e.to_string())?;
+        }
+        if let Some(facets) = o.get_mut("facets") {
+            let counts = own::read_counts(&self.own, facets, self.js_numbers)?;
+            *facets = serde_json::to_value(counts).map_err(|e| e.to_string())?;
         }
         if let Some(Value::Object(w)) = o.get_mut("field_weights") {
             let mut out = Map::new();
@@ -1404,6 +1408,9 @@ impl Serialize for Mapped<SearchResponse> {
         m.serialize_entry("total_hits", &self.inner.total_hits)?;
         if let Some(f) = &self.inner.facets {
             m.serialize_entry("facets", f)?;
+        }
+        if let Some(counts) = &self.inner.counts {
+            m.serialize_entry("counts", counts)?;
         }
         if let Some(p) = &self.inner.profile {
             m.serialize_entry("profile", p)?;

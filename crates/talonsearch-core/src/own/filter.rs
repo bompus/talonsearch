@@ -1,7 +1,7 @@
 //! What a search asks of the caller's own fields.
 
 use super::values::{self, span, text_of, Values};
-use super::{FieldKind, OwnFields, MAX_VALUES_PER_FIELD};
+use super::{FieldKind, OwnCount, OwnFields, MAX_VALUES_PER_FIELD};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::borrow::Cow;
@@ -41,6 +41,20 @@ pub struct OwnFilter {
 const ANY_VALUE: (f64, f64) = (f64::NEG_INFINITY, f64::INFINITY);
 
 impl OwnFilter {
+    /// Lets through the documents with one of the values that were counted.
+    pub(super) fn any_text(of: &OwnCount, texts: impl Iterator<Item = String>) -> Self {
+        Self::any(of, Wanted::Texts(texts.collect()))
+    }
+
+    /// As `any_text`, for numbers from one up to and including another.
+    pub(super) fn any_number(of: &OwnCount, spans: impl Iterator<Item = (f64, f64)>) -> Self {
+        Self::any(of, numbers(spans))
+    }
+
+    fn any(of: &OwnCount, wanted: Wanted) -> Self {
+        Self { name: of.name.clone(), kind: of.kind, how: How::Any, wanted }
+    }
+
     /// Whether it lets through all but some documents.
     pub(crate) const fn is_exclusion(&self) -> bool {
         matches!(self.how, How::None)

@@ -55,6 +55,10 @@ impl Table {
         }
     }
 
+    pub(super) fn field(&self, at: usize) -> Option<&Field> {
+        self.fields.get(at)
+    }
+
     /// Whether own fields decide where a document goes among equal ones.
     pub(crate) const fn is_ordered(&self) -> bool {
         self.order[0].is_some()

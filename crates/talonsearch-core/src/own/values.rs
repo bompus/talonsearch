@@ -8,7 +8,7 @@ use crate::mapping::{kind_of, MAX_JS_INTEGER};
 use crate::number::{self, Read};
 use crate::segment::pack_status_key;
 use serde::de::{DeserializeSeed, Error, MapAccess, SeqAccess, Visitor};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::borrow::Cow;
 use std::fmt;
@@ -170,6 +170,80 @@ fn iso(text: &str) -> Option<(i64, i64)> {
     let ahead = (hours * 60 + minutes) * 60_000;
     at += if is_west { ahead } else { -ahead };
     Some((at, at))
+}
+
+/// The year, the month and the day of a number of days since 1970, the other way round than `days`.
+const fn civil(day: i64) -> (i64, i64, i64) {
+    let day = day + 719_468;
+    let of_era = day.rem_euclid(146_097);
+    let year = (of_era - of_era / 1460 + of_era / 36_524 - of_era / 146_096) / 365;
+    let of_year = of_era - (365 * year + year / 4 - year / 100);
+    let month = (5 * of_year + 2) / 153;
+    let first = (153 * month + 2) / 5;
+    let year = year + day.div_euclid(146_097) * 400;
+    if month < 10 {
+        (year, month + 3, of_year - first + 1)
+    } else {
+        (year + 1, month - 9, of_year - first + 1)
+    }
+}
+
+/// A date as text, in UTC: `2026-03-01T09:30:00Z`, with thousandths if it has some.
+pub(super) fn iso_text(seconds: f64) -> String {
+    let ms = (seconds * 1000.0).round() as i64;
+    let ((year, month, day), of_day) = (civil(ms.div_euclid(DAY)), ms.rem_euclid(DAY));
+    let (hour, minute) = (of_day / 3_600_000, of_day / 60_000 % 60);
+    let (second, thousandths) = (of_day / 1000 % 60, of_day % 1000);
+    let rest = if thousandths == 0 { String::new() } else { format!(".{thousandths:03}") };
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}{rest}Z")
+}
+
+/// A stretch of the calendar in UTC.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Period {
+    Hour,
+    Day,
+    /// From Monday on.
+    Week,
+    Month,
+    Quarter,
+    Year,
+}
+
+impl Period {
+    /// The number of the period that a moment is in. They follow each other.
+    pub(super) fn of(self, seconds: f64) -> i64 {
+        let hours = (seconds / 3600.0).floor() as i64;
+        let day = hours.div_euclid(24);
+        let months = || {
+            let (year, month, _) = civil(day);
+            year * 12 + month - 1
+        };
+        match self {
+            Self::Hour => hours,
+            Self::Day => day,
+            // 1970 began on a Thursday.
+            Self::Week => (day + 3).div_euclid(7),
+            Self::Month => months(),
+            Self::Quarter => months().div_euclid(3),
+            Self::Year => civil(day).0,
+        }
+    }
+
+    /// When the period with a number begins.
+    pub(crate) fn start(self, number: i64) -> f64 {
+        let month = |n: i64| days(n.div_euclid(12), n.rem_euclid(12) + 1, 1) * 24;
+        let hours = match self {
+            Self::Hour => number,
+            Self::Day => number * 24,
+            Self::Week => (number * 7 - 3) * 24,
+            Self::Month => month(number),
+            Self::Quarter => month(number * 3),
+            Self::Year => month(number * 12),
+        };
+        hours as f64 * 3600.0
+    }
 }
 
 /// A date in seconds since 1970, to the millisecond.
@@ -407,7 +481,7 @@ pub(crate) fn read_extra(
             Ok(done)
         }
     }
-    #[derive(serde::Deserialize)]
+    #[derive(Deserialize)]
     struct Name<'a>(#[serde(borrow)] Cow<'a, str>);
 
     if fields.is_empty() || extra.is_empty() {
@@ -570,6 +644,36 @@ mod tests {
             }
         }
         assert_eq!(days(1970, 1, 1), 0);
+        for day in (-719_000..2_900_000).step_by(17) {
+            let (year, month, of_month) = civil(day);
+            assert_eq!(days(year, month, of_month), day);
+        }
+    }
+
+    #[test]
+    fn periods_begin_where_the_calendar_says() {
+        use Period::{Day, Hour, Month, Quarter, Week, Year};
+        let at = |text: &str| iso(text).unwrap().0 as f64 / 1000.0;
+        for (period, moment, start) in [
+            (Hour, "2026-03-01T09:59:59.9", "2026-03-01T09:00:00Z"),
+            (Day, "2026-03-01T23:59", "2026-03-01T00:00:00Z"),
+            (Week, "2026-03-01T23:59", "2026-02-23T00:00:00Z"),
+            (Week, "2026-03-02", "2026-03-02T00:00:00Z"),
+            (Month, "2024-02-29T12:00", "2024-02-01T00:00:00Z"),
+            (Quarter, "2024-12-31", "2024-10-01T00:00:00Z"),
+            (Year, "1969-12-31", "1969-01-01T00:00:00Z"),
+            (Week, "1969-12-31", "1969-12-29T00:00:00Z"),
+        ] {
+            assert_eq!(iso_text(period.start(period.of(at(moment)))), start, "{moment}");
+        }
+        assert_eq!(iso_text(at("2026-03-01T09:30:00.120Z")), "2026-03-01T09:30:00.120Z");
+        for period in [Hour, Day, Week, Month, Quarter, Year] {
+            for number in (period.of(at("1899-11-05"))..).take(3_000) {
+                let (start, next) = (period.start(number), period.start(number + 1));
+                assert_eq!((period.of(start), period.of(next - 0.001)), (number, number));
+                assert_eq!(period.of(next), number + 1);
+            }
+        }
     }
 
     #[test]
