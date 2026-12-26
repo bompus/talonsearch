@@ -9,8 +9,10 @@ use crate::segment::MmapSegment;
 use roaring::RoaringBitmap;
 use std::ops::Range;
 
-/// A document at a time costs about as much as so many in a row.
-const ALONE: u64 = 16;
+/// One document by itself costs about as much as so many in a row of a column.
+const ALONE: u64 = 32;
+/// So few documents are looked at one by one also when there are sets, which are read whole.
+const FEW: u64 = 512;
 /// With more ranges than this, each value is looked up among them.
 const RANGES_APART: usize = 4;
 
@@ -44,9 +46,9 @@ pub(crate) fn narrow(
             (Some(first), Some(last)) => first..last + 1,
             _ => 0..0,
         });
-        let looked_at = if column.has_sets() { docs } else { span.end - span.start };
+        let few = if column.has_sets() { FEW } else { u64::from(span.end - span.start) / ALONE };
         left = Some(match left {
-            Some(left) if left.len() * ALONE <= u64::from(looked_at) => {
+            Some(left) if left.len() <= few => {
                 let mut reader = column.reader();
                 let passes = left.iter().filter(|&doc| check.passes(reader.read(doc)));
                 RoaringBitmap::from_sorted_iter(passes).unwrap_or_default()
@@ -64,7 +66,10 @@ pub(crate) fn narrow(
             break;
         }
     }
-    left.unwrap_or_default()
+    let mut left = left.unwrap_or_default();
+    // Searches read it faster so, and it is kept in memory.
+    left.optimize();
+    left
 }
 
 /// The documents that the conditions leave out, when all conditions only leave out some. `None` when one
@@ -95,11 +100,28 @@ fn with_any(column: &OwnColumn<'_>, check: &Check, span: Range<u32>) -> RoaringB
         return in_ranges(column, &check.spans, span);
     }
     let mut found = Found::new(column, &span);
+    // The places of texts are few enough for a table with one byte for each.
+    let table = column.text_count().map(|texts| {
+        let mut table = vec![0u8; texts];
+        for &(from, to) in &check.spans {
+            table[from as usize..=to as usize].fill(1);
+        }
+        table
+    });
+    let (first, last) = (check.spans[0].0, check.spans[check.spans.len() - 1].1);
     let mut values = [0.0; BLOCK];
     for (block, words) in found.blocks.clone().zip(found.words.as_chunks_mut::<2>().0) {
+        let (least, most) = column.values.bounds(block);
+        if most < first || least > last {
+            continue;
+        }
         let count = column.values.read_block(block, &mut values);
         for (at, &value) in values[..count].iter().enumerate() {
-            words[at / 64] |= u64::from(check.wants(value)) << (at % 64);
+            let is_wanted = match &table {
+                Some(table) => u64::from(table[value as usize]),
+                None => u64::from(check.wants(value)),
+            };
+            words[at / 64] |= is_wanted << (at % 64);
         }
     }
     found.docs(column, span)

@@ -31,8 +31,13 @@ const MAGIC: &[u8; 4] = b"TLF1";
 const HEAD: usize = 20;
 const PART: usize = 16;
 
-/// A field with at most so many different values has a set of documents for each.
-const MOST_SETS: usize = 1024;
+/// A field with at most so many different values has a set of documents for each. A set takes about
+/// two bytes for each of its documents, and answers a filter without a look at all the others.
+const MOST_SETS: usize = 4096;
+/// Unless so few documents share a value that the sets themselves take the most room.
+const DOCS_FOR_A_SET: usize = 16;
+/// So many are always worth it.
+const FEW_SETS: usize = 64;
 
 /// What a part of a field is.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -142,7 +147,10 @@ fn pack_field(kind: FieldKind, docs: u32, tables: Vec<Field>) -> io::Result<Part
     let mut values = Vec::with_capacity(if has_several { count } else { docs as usize });
     let mut ends = Vec::with_capacity(if has_several { docs as usize } else { 0 });
     let mut present = vec![0u8; (docs as usize).div_ceil(8)];
-    let mut sets = Sets::default();
+    let mut sets = Sets {
+        most: (docs as usize / DOCS_FOR_A_SET).clamp(FEW_SETS, MOST_SETS),
+        found: Some(FxHashMap::default()),
+    };
     let mut doc = 0u32;
     for (field, places) in tables.into_iter().zip(places) {
         for place in 0..field.ends.len() {
@@ -195,27 +203,24 @@ fn pack_field(kind: FieldKind, docs: u32, tables: Vec<Field>) -> io::Result<Part
     Ok(parts)
 }
 
-/// The documents of each different value, until there are too many.
-struct Sets(Option<FxHashMap<u64, Vec<u32>>>);
-
-impl Default for Sets {
-    fn default() -> Self {
-        Self(Some(FxHashMap::default()))
-    }
+/// The documents of each different value, or `None` once there are more than `most`.
+struct Sets {
+    most: usize,
+    found: Option<FxHashMap<u64, Vec<u32>>>,
 }
 
 impl Sets {
     fn add(&mut self, value: f64, doc: u32) {
-        let Some(sets) = &mut self.0 else { return };
+        let Some(sets) = &mut self.found else { return };
         sets.entry(value.to_bits()).or_default().push(doc);
-        if sets.len() > MOST_SETS {
-            self.0 = None;
+        if sets.len() > self.most {
+            self.found = None;
         }
     }
 
     /// In the order of the values.
     fn finish(self) -> Option<Vec<(f64, Vec<u32>)>> {
-        let sets = self.0?.into_iter().map(|(value, docs)| (f64::from_bits(value), docs));
+        let sets = self.found?.into_iter().map(|(value, docs)| (f64::from_bits(value), docs));
         let mut sets: Vec<_> = sets.collect();
         sets.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
         Some(sets)
@@ -405,6 +410,11 @@ impl<'a> OwnColumn<'a> {
             })
     }
 
+    /// How many different texts there are, in a field of texts.
+    pub(super) fn text_count(&self) -> Option<usize> {
+        self.text_ends.map(|ends| ends.len())
+    }
+
     /// The bytes of the text at a place in the sorted list.
     pub(super) fn text(&self, at: usize) -> &'a [u8] {
         let ends = self.text_ends.filter(|ends| at < ends.len());
@@ -520,6 +530,8 @@ mod tests {
         ("none", FieldKind::Date),
     ];
 
+    const THREADS: usize = 12;
+
     /// The file of 300 documents, as bytes.
     fn written(dir: &Path) -> Vec<u8> {
         let fields = OwnFields::from(KINDS);
@@ -556,18 +568,29 @@ mod tests {
         assert_eq!(file.field(3).unwrap().first_and_last(9), Some((1.125, 1.125)));
         assert_eq!(file.field(4).unwrap().first_and_last(9), None);
         drop(file);
-        for at in 0..right.len() {
-            let mut bytes = right.clone();
-            bytes[at] ^= 1 << (at % 8);
-            // A wrong head keeps the segment from being opened.
-            let Ok(file) = open(&bytes) else { continue };
-            file.check().unwrap_err();
-            let whole = (0..KINDS.len()).filter(|&field| file.field(field).is_some()).count();
-            assert_eq!(whole, KINDS.len() - 1, "at {at}");
-        }
-        for len in 0..right.len() {
-            assert!(open(&right[..len]).is_err(), "{len} bytes");
-        }
+        let try_from = &|first: usize| {
+            let dir = dir.join(first.to_string());
+            std::fs::create_dir_all(&dir).unwrap();
+            let open = |bytes: &[u8]| {
+                std::fs::write(dir.join(FILE), bytes).unwrap();
+                OwnFile::open(&dir, KINDS.len(), 300)
+            };
+            for at in (first..right.len()).step_by(THREADS) {
+                assert!(open(&right[..at]).is_err(), "{at} bytes");
+                let mut bytes = right.clone();
+                bytes[at] ^= 1 << (at % 8);
+                // A wrong head keeps the segment from being opened.
+                let Ok(file) = open(&bytes) else { continue };
+                file.check().unwrap_err();
+                let whole = (0..KINDS.len()).filter(|&field| file.field(field).is_some()).count();
+                assert_eq!(whole, KINDS.len() - 1, "at {at}");
+            }
+        };
+        std::thread::scope(|threads| {
+            for first in 0..THREADS {
+                threads.spawn(move || try_from(first));
+            }
+        });
         assert!(open(&[&right[..], &[0]].concat()).is_err());
         assert!(open(&right).is_ok() && OwnFile::open(&dir, KINDS.len(), 299).is_err());
         assert!(OwnFile::open(&dir, 4, 300).is_err());

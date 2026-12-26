@@ -14,6 +14,11 @@ pub(crate) const BLOCK: usize = BitPacker4x::BLOCK_LEN;
 const ENTRY: usize = 8 + 8 + 4 + 1 + 1;
 /// More decimals than this, or whole numbers from 2^53 on, are kept as they are.
 const MOST_DECIMALS: u8 = 6;
+/// Distances with more bits than this are packed in two parts: the lowest 32 bits, then the rest.
+/// Moments of several years to the millisecond are such ones.
+const NARROW: u8 = 32;
+/// The most bits of a distance that is packed, as `WHOLE` is the end of the whole numbers.
+const WIDEST: u8 = 53;
 /// Stands for the bits of a block whose values are not packed.
 const RAW: u8 = 64;
 /// Largest whole number up to which every one has an `f64` of its own.
@@ -41,10 +46,10 @@ struct Entry {
 }
 
 impl Entry {
-    fn value(&self, distance: u32) -> f64 {
-        // Both were whole numbers that `scaled` took.
+    fn value(&self, distance: u64) -> f64 {
+        // Both were whole numbers that `scaled` took, and so is their sum.
         let least = (self.least * tens(self.decimals)).round();
-        (least + f64::from(distance)) / tens(self.decimals)
+        (least + distance as f64) / tens(self.decimals)
     }
 
     /// The distances of the values from `from` up to and including `to`. For a packed block that has
@@ -55,13 +60,13 @@ impl Entry {
             ((bound.clamp(self.least, self.most)) * tens(self.decimals)).round() - least
         };
         let (mut start, mut end) = (near(from).max(0.0) as u64, near(to).max(0.0) as u64);
-        // Rounding can be one off on each side.
-        start = start.saturating_sub(1);
-        while self.value(start as u32) < from {
+        // Rounding can be some off on each side.
+        start = start.saturating_sub(2);
+        while self.value(start) < from {
             start += 1;
         }
-        end += 1;
-        while end > 0 && self.value(end as u32) > to {
+        end += 2;
+        while end > 0 && self.value(end) > to {
             end -= 1;
         }
         start..(end + 1).max(start)
@@ -79,22 +84,35 @@ pub(crate) fn pack(values: &[f64]) -> io::Result<Vec<u8>> {
     for block in values.chunks(BLOCK) {
         let least = block.iter().copied().fold(f64::INFINITY, f64::min);
         let most = block.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-        let distances = |decimals: u8| -> Option<[u32; BLOCK]> {
+        let distances = |decimals: u8| -> Option<[u64; BLOCK]> {
             let least = scaled(least, decimals)?;
             let mut distances = [0; BLOCK];
             for (to, &value) in distances.iter_mut().zip(block) {
-                *to = u32::try_from(scaled(value, decimals)? - least).ok()?;
+                *to = (scaled(value, decimals)? - least) as u64;
             }
-            Some(distances)
+            distances.iter().all(|&distance| distance < 1 << WIDEST).then_some(distances)
         };
         let packed =
             (0..=MOST_DECIMALS).find_map(|decimals| Some((decimals, distances(decimals)?)));
         let at = u32::try_from(data.len()).map_err(too_many)?;
         let (bits, decimals) = if let Some((decimals, distances)) = packed {
-            let bits = packer.num_bits(&distances);
-            data.resize(data.len() + BLOCK / 8 * usize::from(bits), 0);
-            packer.compress(&distances, &mut data[at as usize..], bits);
-            (bits, decimals)
+            let mut add = |part: [u32; BLOCK], bits: u8| {
+                let start = data.len();
+                data.resize(start + BLOCK / 8 * usize::from(bits), 0);
+                packer.compress(&part, &mut data[start..], bits);
+            };
+            let low = distances.map(|distance| distance as u32);
+            let high = distances.map(|distance| (distance >> NARROW) as u32);
+            let bits = packer.num_bits(&high);
+            if bits == 0 {
+                let bits = packer.num_bits(&low);
+                add(low, bits);
+                (bits, decimals)
+            } else {
+                add(low, NARROW);
+                add(high, bits);
+                (NARROW + bits, decimals)
+            }
         } else {
             for value in block {
                 data.extend_from_slice(&value.to_le_bytes());
@@ -138,7 +156,7 @@ impl<'a> Column<'a> {
         for block in 0..column.block_count() {
             let entry = column.entry(block);
             let bytes = match entry.bits {
-                0..=32 => BLOCK / 8 * usize::from(entry.bits),
+                0..=WIDEST => BLOCK / 8 * usize::from(entry.bits),
                 RAW => 8 * column.block_len(block),
                 _ => return Err(damaged()),
             };
@@ -193,12 +211,19 @@ impl<'a> Column<'a> {
                 *to = f64::from_le_bytes(*value);
             }
         } else {
-            let mut distances = [0; BLOCK];
-            BitPacker4x::new().decompress(data, &mut distances, entry.bits);
+            let mut low = [0; BLOCK];
+            BitPacker4x::new().decompress(data, &mut low, entry.bits.min(NARROW));
             let (least, tens) =
                 ((entry.least * tens(entry.decimals)).round(), tens(entry.decimals));
-            for (to, distance) in out[..len].iter_mut().zip(distances) {
-                *to = (least + f64::from(distance)) / tens;
+            if entry.bits > NARROW {
+                let distances = widened(&low, data, entry.bits);
+                for (to, distance) in out[..len].iter_mut().zip(distances) {
+                    *to = (least + distance as f64) / tens;
+                }
+            } else {
+                for (to, distance) in out[..len].iter_mut().zip(low) {
+                    *to = (least + f64::from(distance)) / tens;
+                }
             }
         }
         len
@@ -211,22 +236,16 @@ impl<'a> Column<'a> {
         if entry.bits == RAW {
             return f64::from_le_bytes(data[slot * 8..slot * 8 + 8].try_into().unwrap());
         }
-        let bits = usize::from(entry.bits);
-        if bits == 0 {
+        if entry.bits == 0 {
             return entry.least;
         }
-        // `BitPacker4x` packs four values side by side, each into every fourth word.
-        let (lane, first) = (slot % 4, slot / 4 * bits);
-        let word = |word: usize| {
-            let at = (word * 4 + lane) * 4;
-            u64::from(u32::from_le_bytes(data[at..at + 4].try_into().unwrap()))
+        let low = one_of(data, entry.bits.min(NARROW), slot);
+        let high = if entry.bits > NARROW {
+            one_of(&data[BLOCK / 8 * usize::from(NARROW)..], entry.bits - NARROW, slot)
+        } else {
+            0
         };
-        let (at, shift) = (first / 32, first % 32);
-        let mut distance = word(at) >> shift;
-        if shift + bits > 32 {
-            distance |= word(at + 1) << (32 - shift);
-        }
-        entry.value((distance & ((1 << bits) - 1)) as u32)
+        entry.value(high << NARROW | low)
     }
 
     /// Sets the bit of each value of some blocks that is from `from` up to and including `to`. `found`
@@ -244,22 +263,62 @@ impl<'a> Column<'a> {
             let bits = if entry.least >= from && entry.most <= to {
                 all
             } else if entry.bits == RAW {
-                let values = self.data[entry.at..].as_chunks().0.iter().take(len);
-                let is_in = |value: &[u8; 8]| (from..=to).contains(&f64::from_le_bytes(*value));
-                values.enumerate().fold(0, |bits, (at, v)| bits | u128::from(is_in(v)) << at)
+                let mut is_in = [0; BLOCK];
+                for (is_in, value) in is_in.iter_mut().zip(self.data[entry.at..].as_chunks().0) {
+                    let value = f64::from_le_bytes(*value);
+                    *is_in = u8::from(from <= value) & u8::from(value <= to);
+                }
+                bits_of(&is_in) & all
             } else {
                 let Range { start, end } = entry.distances(from, to);
                 if start >= end {
                     continue;
                 }
-                BitPacker4x::new().decompress(&self.data[entry.at..], &mut distances, entry.bits);
-                let (first, last) = (start as u32, (end - 1 - start) as u32);
-                bits_of(&distances.map(|d| u8::from(d.wrapping_sub(first) <= last))) & all
+                let data = &self.data[entry.at..];
+                BitPacker4x::new().decompress(data, &mut distances, entry.bits.min(NARROW));
+                let last = end - 1 - start;
+                let is_in = if entry.bits > NARROW {
+                    let distances = widened(&distances, data, entry.bits);
+                    distances.map(|d| u8::from(d.wrapping_sub(start) <= last))
+                } else {
+                    let (first, last) = (start as u32, last.min(u64::from(u32::MAX)) as u32);
+                    distances.map(|d| u8::from(d.wrapping_sub(first) <= last))
+                };
+                bits_of(&is_in) & all
             };
             words[0] |= bits as u64;
             words[1] |= (bits >> 64) as u64;
         }
     }
+}
+
+/// One number that `BitPacker4x` packed, without the others of its block.
+fn one_of(data: &[u8], bits: u8, slot: usize) -> u64 {
+    let bits = usize::from(bits);
+    // Four numbers are side by side, each in every fourth word.
+    let (lane, first) = (slot % 4, slot / 4 * bits);
+    let word = |word: usize| {
+        let at = (word * 4 + lane) * 4;
+        u64::from(u32::from_le_bytes(data[at..at + 4].try_into().unwrap()))
+    };
+    let (at, shift) = (first / 32, first % 32);
+    let mut number = word(at) >> shift;
+    if shift + bits > 32 {
+        number |= word(at + 1) << (32 - shift);
+    }
+    number & ((1 << bits) - 1)
+}
+
+/// The distances of a block with more than `NARROW` bits, of which `low` has the lowest.
+fn widened(low: &[u32; BLOCK], data: &[u8], bits: u8) -> [u64; BLOCK] {
+    let mut high = [0; BLOCK];
+    let data = &data[BLOCK / 8 * usize::from(NARROW)..];
+    BitPacker4x::new().decompress(data, &mut high, bits - NARROW);
+    let mut distances = [0; BLOCK];
+    for ((to, &low), high) in distances.iter_mut().zip(low).zip(high) {
+        *to = u64::from(high) << NARROW | u64::from(low);
+    }
+    distances
 }
 
 /// One bit for each byte, which is 0 or 1.
@@ -325,6 +384,12 @@ mod tests {
             some("huge", Box::new(|n| n(1000) as f64 * 1e300)),
             some("tiny", Box::new(|n| n(1000) as f64 * f64::MIN_POSITIVE)),
             some("one odd", Box::new(|n| if n(200) == 0 { 1.0 / 3.0 } else { n(50) as f64 })),
+            some("moments", Box::new(|n| (1_600_000_000_000 + n(1 << 33) * 23) as f64 / 1000.0)),
+            some(
+                "far apart",
+                Box::new(|n| (n(1 << 26) << 26 | n(1 << 26)) as f64 * (1.0 - 2.0 * n(2) as f64)),
+            ),
+            some("too far apart", Box::new(|n| (n(1 << 27) << 26 | n(1 << 26)) as f64 - 4.6e15)),
             some("whole and large", Box::new(|n| 9_007_199_254_740_991.0 - n(1 << 31) as f64)),
         ]
     }
@@ -399,6 +464,7 @@ mod tests {
                 / 1000.0
         };
         assert!(size("prices") < 2.6 && size("dates") < 3.7 && size("yes or no") < 0.2);
+        assert!(size("moments") < 5.0);
         assert!(size("one value") == 0.0 && size("thirds") <= 8.1);
     }
 
