@@ -244,13 +244,15 @@ impl State {
         self.holders.iter().filter_map(|h| h.kept.as_ref())
     }
 
-    /// What is kept on disk only for copies.
+    /// What is kept on disk only for copies. A log that was replaced is there with all it got until then,
+    /// however much of it a copy has asked for.
     fn kept_bytes(&self) -> u64 {
         let now = self.log.as_ref().map(|l| l.id);
-        let mut logs: Vec<(u64, u64)> = self.kept().map(|k| (k.log.id, k.log_len)).collect();
-        logs.sort_unstable();
-        logs.dedup_by_key(|l| l.0);
-        let logs = logs.iter().filter(|l| Some(l.0) != now).map(|l| l.1);
+        let mut logs: Vec<&Log> =
+            self.kept().map(|k| &k.log).filter(|l| Some(l.id) != now).collect();
+        logs.sort_unstable_by_key(|l| l.id);
+        logs.dedup_by_key(|l| l.id);
+        let logs = logs.iter().map(|l| l.file.metadata().map_or(0, |m| m.len()));
         self.replaced.iter().map(|r| r.bytes).chain(logs).sum()
     }
 
@@ -303,10 +305,17 @@ pub(crate) struct Copies {
 
 impl Copies {
     /// Deletes what a commit has replaced, now or once no copy needs it. The snapshot without these files
-    /// is in place, so a copy that asks from now on does not get them.
-    pub(crate) fn discard(&self, generation: u64, files: Vec<PathBuf>, dirs: Vec<PathBuf>) {
+    /// is in place, so a copy that asks from now on does not get them. `log` is the one that goes on.
+    pub(crate) fn discard(
+        &self,
+        generation: u64,
+        log: u64,
+        files: Vec<PathBuf>,
+        dirs: Vec<PathBuf>,
+    ) {
         let mut replaced = Replaced { generation, files, dirs, bytes: 0 };
         let mut state = self.state.lock();
+        state.log.take_if(|l| l.id != log);
         if state.kept().next().is_none() {
             drop(state);
             return replaced.remove();

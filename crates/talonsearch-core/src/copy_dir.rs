@@ -866,6 +866,42 @@ mod tests {
         assert!(leader.copies().1 <= 64 * 1024);
     }
 
+    /// The log goes on after a copy has asked, and its file is kept whole.
+    #[test]
+    fn a_replaced_log_counts_once_and_with_all_it_has() {
+        let dir = scratch("keep_log");
+        let at = dir.0.join("leader");
+        let leader = TalonEngine::create_empty(&at, IndexSchema::default()).unwrap();
+        let len = || fs::metadata(at.join("l0.wal")).unwrap().len();
+        // The first copy asks while the log is empty.
+        leader.copy_state(1, KEEP_FOR).unwrap().unwrap();
+        leader.upsert_batch_live(docs(0..50, 1)).unwrap();
+        leader.copy_state(2, KEEP_FOR).unwrap().unwrap();
+        leader.upsert_batch_live(docs(50..99, 1)).unwrap();
+        // This log is still that of the index.
+        assert_eq!(leader.copies(), (2, 0));
+        let log = len();
+        assert!(log > 10_000);
+        leader.flush_l0(1).unwrap();
+        // With it the files of the first, empty segment.
+        let kept = leader.copies().1;
+        assert!((log..log + 2_000).contains(&kept), "{log}, {kept}");
+
+        // One log alone can be too much, and then nothing stays of it.
+        leader.copy_done(1).unwrap();
+        leader.copy_done(2).unwrap();
+        let state = leader.copy_state(1, KEEP_FOR).unwrap().unwrap();
+        assert_eq!(state.log_len, 0);
+        for round in 0..9 {
+            leader.upsert_batch_live(docs(0..99, round)).unwrap();
+        }
+        assert!(len() > 64 * 1024 && state.bytes().unwrap() < 64 * 1024);
+        leader.flush_l0(1).unwrap();
+        assert_eq!(leader.copies().1, 0);
+        let gone = leader.copy_log(1, state.log, 0, 10, &mut Vec::new()).unwrap();
+        assert_eq!(gone.0, None);
+    }
+
     #[test]
     fn what_no_leader_has_is_refused_before_anything_is_written() {
         let dir = scratch("untrusted");
