@@ -529,6 +529,10 @@ fn settings_that_cannot_work_are_refused_by_name() {
     }
     let alone: IndexSchema = serde_json::from_str(r#"{"disk_order": ["price"]}"#).unwrap();
     assert!(alone.validate().unwrap_err().contains("the index has no `filters`"));
+    // A filter would compare the tags, which no reader sees.
+    let html = r#"{"fields": {"body": "about"}, "html": ["about"], "filters": {"about": "text"}}"#;
+    let html = serde_json::from_str::<IndexSchema>(html).unwrap().validate().unwrap_err();
+    assert!(html.starts_with("`filters.about`: a field in `html` cannot be"), "{html}");
     // A field that is searched can also be one to filter by.
     assert_eq!(read(r#"{"title": "text", "brand": "text"}"#), Ok(()));
 }
