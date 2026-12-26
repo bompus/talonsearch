@@ -201,6 +201,17 @@ fn both_ways_to_write_an_accent_are_one_word_in_what_is_shown() {
 }
 
 #[test]
+fn a_word_typed_with_and_without_its_accents_is_counted_once_when_nothing_is_found() {
+    everywhere("counted", json!({}), &["soup"], |engine| {
+        let query = "fiancé fiance fiance\u{301} Fiancé the\u{301}";
+        let asked = SearchRequest { explain: true, ..parse_query(query, 10) };
+        let why = engine.search(&asked).no_hits.unwrap();
+        let words: Vec<&str> = why.words.iter().map(|w| w.word.as_str()).collect();
+        assert_eq!(words, ["fiancé", "the\u{301}"]);
+    });
+}
+
+#[test]
 fn german_vowels_can_be_written_with_an_e() {
     let titles = ["Müller", "Mueller", "Muller", "Größe", "Groesse", "Bauer", "Quelle", "Neue"];
     everywhere("german", json!({ "stemmer": "german" }), &titles, |engine| {

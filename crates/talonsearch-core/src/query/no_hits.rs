@@ -1,5 +1,6 @@
 //! Says why a search found nothing.
 
+use crate::analyzer::lowercase;
 use crate::doc::{FieldMask, FieldWeights, NoHits, QueryKind, SearchRequest, WordCount};
 use crate::schema::IndexSchema;
 use rustc_hash::FxHashSet;
@@ -28,7 +29,7 @@ pub(super) fn explain(
     let mut seen = FxHashSet::default();
     let words: Vec<WordCount> = words
         .into_iter()
-        .filter(|(word, _)| seen.insert(word.clone()))
+        .filter(|(word, _)| seen.insert(lowercase(word)))
         .take(MAX_WORDS)
         .map(|(word, query)| WordCount { word, documents: count(ask(query)) })
         .collect();
