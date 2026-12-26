@@ -94,6 +94,16 @@ fn link_bun_zstd() {
     let dir = std::env::var("TALONSEARCH_BUN_ZSTD").unwrap_or_default();
     if dir.is_empty() {
         println!("cargo:rustc-env=TALONSEARCH_ZSTD=c");
+        let is = |name: &str, value: &str| std::env::var(name).is_ok_and(|v| v == value);
+        // Empty means that C is wanted. Unset is easily an oversight, and shows in no test.
+        if std::env::var_os("TALONSEARCH_BUN_ZSTD").is_none()
+            && is("PROFILE", "release")
+            && is("TARGET", "x86_64-unknown-linux-gnu")
+        {
+            println!(
+                "cargo:warning=a release build with the C zstd, which packs documents more slowly. `bun scripts/ensure-native.mjs` builds with Bun's; TALONSEARCH_BUN_ZSTD= says that C is wanted"
+            );
+        }
         return;
     }
     let file = Path::new(&dir).join(format!("lib{LIBRARY}.a"));
