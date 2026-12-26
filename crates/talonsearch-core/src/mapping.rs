@@ -447,11 +447,6 @@ impl DocMapper {
         })
     }
 
-    /// Parses the ID of a URL path segment or other plain-text source.
-    pub fn parse_id_text(&self, s: &str) -> Result<u64, String> {
-        self.parse_id(&Value::String(s.to_owned())).map(|(id, _)| id)
-    }
-
     pub fn parse_ref(&self, v: &Value) -> Result<DocRef, String> {
         self.parse_id(v).map(|(id, key)| DocRef { id, key })
     }

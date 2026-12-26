@@ -59,9 +59,12 @@ fn search(eng: &TalonEngine, req: Value) -> Result<Value, String> {
     Ok(serde_json::to_value(Mapped { mapper: Arc::clone(eng.mapper()), inner: resp }).unwrap())
 }
 
+fn id_of(eng: &TalonEngine, id: &str) -> u64 {
+    eng.mapper().parse_id(&id.into()).unwrap().0
+}
+
 fn get(eng: &TalonEngine, id: &str) -> Value {
-    let id = eng.mapper().parse_id_text(id).unwrap();
-    let doc = eng.get_doc(id);
+    let doc = eng.get_doc(id_of(eng, id));
     doc.map_or(Value::Null, |d| {
         serde_json::to_value(Mapped { mapper: Arc::clone(eng.mapper()), inner: d }).unwrap()
     })
@@ -136,7 +139,7 @@ fn string_ids_belong_to_their_hits_wherever_documents_are() {
             eng.flush_l0(1).unwrap();
         }
     }
-    eng.delete_live(eng.mapper().parse_id_text("sku-5").unwrap()).unwrap();
+    eng.delete_live(id_of(&eng, "sku-5")).unwrap();
     for sort_by in ["relevance", "id_desc"] {
         for extra in [
             json!({}),
