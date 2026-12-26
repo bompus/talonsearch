@@ -21,6 +21,8 @@ final class TalonNativeIndex
     private const FLAG_HAS_TENANT = 4;
     private const FLAG_HAS_YEAR_MIN = 8;
     private const FLAG_HAS_YEAR_MAX = 16;
+    /** In the bits above the flags. */
+    private const FAST_SORTS = ['relevance' => 0, 'id_asc' => 32, 'id_desc' => 64, 'year_desc' => 96, 'year_asc' => 128];
     private const FAST_FILTER_KEYS = ['tenant_id', 'status', 'category', 'year_min', 'year_max'];
 
     private const CDEF = <<<'C'
@@ -233,7 +235,7 @@ final class TalonNativeIndex
         $correctTypos = (bool) ($options['correct_typos'] ?? false);
         $suggestSpelling = (bool) ($options['suggest_spelling'] ?? false);
         $strictSyntax = (bool) ($options['strict_syntax'] ?? false);
-        $sortBy = isset($options['sort_by']) ? (string) $options['sort_by'] : null;
+        $sort = self::FAST_SORTS[(string) ($options['sort_by'] ?? 'relevance')] ?? null;
         // The binary fast path takes only these keys and returns only integer IDs; the engine reads
         // (and checks) every other filter, and refuses a tenant that is null.
         $hasTenant = array_key_exists('tenant_id', $filter);
@@ -246,7 +248,7 @@ final class TalonNativeIndex
             || $suggestSpelling
             || $strictSyntax
             || isset($options['field_weights'])
-            || ($sortBy !== null && $sortBy !== 'relevance')
+            || $sort === null
             || !empty($options['exclude_terms'])
             || isset($options['highlight_pre'])
             || isset($options['highlight_post'])
@@ -256,7 +258,8 @@ final class TalonNativeIndex
         if ($limit <= self::FAST_MAX_LIMIT && $offset === 0 && !$needFacets && !$highlight && !$includeDocs && !$hasExtendedOpts) {
             $hasYearMin = array_key_exists('year_min', $filter) && $filter['year_min'] !== null;
             $hasYearMax = array_key_exists('year_max', $filter) && $filter['year_max'] !== null;
-            $flags = ($needExact ? self::FLAG_EXACT_TOTAL : 0)
+            $flags = $sort
+                | ($needExact ? self::FLAG_EXACT_TOTAL : 0)
                 | ($proximity ? self::FLAG_PROXIMITY : 0)
                 | ($hasTenant ? self::FLAG_HAS_TENANT : 0)
                 | ($hasYearMin ? self::FLAG_HAS_YEAR_MIN : 0)

@@ -19,6 +19,8 @@ _FLAG_PROXIMITY = 2
 _FLAG_HAS_TENANT = 4
 _FLAG_HAS_YEAR_MIN = 8
 _FLAG_HAS_YEAR_MAX = 16
+# In the bits above the flags.
+_FAST_SORTS = {"relevance": 0, "id_asc": 32, "id_desc": 64, "year_desc": 96, "year_asc": 128}
 _FAST_FILTER_KEYS = frozenset({"tenant_id", "status", "category", "year_min", "year_max"})
 
 _LIB_CACHE: dict[str, ctypes.CDLL] = {}
@@ -310,6 +312,7 @@ class TalonNativeIndex:
             and _FAST_FILTER_KEYS.issuperset(flt)
             and flt.get("tenant_id", 0) is not None
         )
+        sort = _FAST_SORTS.get("relevance" if sort_by is None else sort_by)
         if (
             lim <= _FAST_MAX_LIMIT
             and off == 0
@@ -323,7 +326,7 @@ class TalonNativeIndex:
             and not strict_syntax
             and not exclude_terms
             and field_weights is None
-            and (sort_by is None or sort_by == "relevance")
+            and sort is not None
             and highlight_pre is None
             and highlight_post is None
             and snippet_chars is None
@@ -333,7 +336,8 @@ class TalonNativeIndex:
             has_year_min = flt.get("year_min") is not None
             has_year_max = flt.get("year_max") is not None
             flags = (
-                (_FLAG_EXACT_TOTAL if need_exact_total else 0)
+                sort
+                | (_FLAG_EXACT_TOTAL if need_exact_total else 0)
                 | (_FLAG_PROXIMITY if enable_proximity_boost else 0)
                 | (_FLAG_HAS_TENANT if has_tenant else 0)
                 | (_FLAG_HAS_YEAR_MIN if has_year_min else 0)

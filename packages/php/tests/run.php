@@ -311,6 +311,21 @@ try {
             $emb->upsert(['id' => 10, 'title' => 'Embedded PHP', 'body' => 'Zero IPC native search']);
             assertTrue(($emb->search('embedded')['hits'][0]['id'] ?? 0) === 10, 'embedded upsert+search');
 
+            // Up to 256 hits come without JSON.
+            $emb->upsert(array_map(static fn(int $i): array => ['id' => $i, 'title' => 'alpha', 'year' => 2000 + $i * 7 % 5], range(1, 39)));
+            foreach (['id_asc' => 1, 'id_desc' => 39, 'year_desc' => 2, 'year_asc' => 5] as $order => $first) {
+                $fast = $emb->search('alpha', ['sort_by' => $order, 'limit' => 256]);
+                assertTrue($fast === $emb->search('alpha', ['sort_by' => $order, 'limit' => 257]), "FFI {$order} is the same without JSON");
+                assertTrue(count($fast['hits']) === 39 && $fast['hits'][0]['id'] === $first, "FFI {$order}");
+            }
+            $refusal = '';
+            try {
+                $emb->search('alpha', ['sort_by' => 'newest']);
+            } catch (RuntimeException $e) {
+                $refusal = $e->getMessage();
+            }
+            assertTrue(str_contains($refusal, 'unknown variant `newest`'), 'FFI refuses an unknown order');
+
             // Clone must be prohibited (prevents double-free), non-array filter must fail closed, NUL rejected
             $cloneBlocked = false;
             try {

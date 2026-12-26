@@ -140,6 +140,11 @@ const (
 	flagHasYearMax = 16
 )
 
+// fastSorts holds each order in the bits above the flags.
+var fastSorts = map[string]uint32{
+	"": 0, "relevance": 0, "id_asc": 32, "id_desc": 64, "year_desc": 96, "year_asc": 128,
+}
+
 var (
 	libMu      sync.Mutex
 	loadedLibs = map[string]*C.talon_api_t{}
@@ -401,14 +406,15 @@ func (idx *TalonNativeIndex) Search(query string, opts *SearchOptions) (*SearchR
 	}
 
 	hasExtendedFilter := o.Filter != nil && (o.Filter.TenantIDs != nil || o.Filter.Statuses != nil || o.Filter.ExcludeStatuses != nil || o.Filter.Categories != nil || o.Filter.ExcludeCategories != nil || len(o.Filter.Fields) > 0)
-	hasExtendedOpts := o.Explain || o.Profile || o.CorrectTypos || o.SuggestSpelling || o.StrictSyntax || o.FieldWeights != nil || (o.SortBy != "" && o.SortBy != "relevance") || len(o.ExcludeTerms) > 0 || o.HighlightPre != "" || o.HighlightPost != "" || o.SnippetChars > 0 || hasExtendedFilter || idx.stringIDs
+	sort, canSort := fastSorts[o.SortBy]
+	hasExtendedOpts := o.Explain || o.Profile || o.CorrectTypos || o.SuggestSpelling || o.StrictSyntax || o.FieldWeights != nil || !canSort || len(o.ExcludeTerms) > 0 || o.HighlightPre != "" || o.HighlightPost != "" || o.SnippetChars > 0 || hasExtendedFilter || idx.stringIDs
 	if lim <= fastMaxLimit && off == 0 && !o.NeedFacets && !o.HighlightBody && !o.IncludeDocs && !hasExtendedOpts {
 		idx.mu.RLock()
 		defer idx.mu.RUnlock()
 		if idx.handle == nil {
 			return nil, errors.New("TalonNativeIndex has been closed")
 		}
-		var flags uint32
+		flags := sort
 		if o.NeedExactTotal {
 			flags |= flagExactTotal
 		}

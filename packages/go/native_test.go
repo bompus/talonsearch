@@ -5,6 +5,7 @@ package talonsearch
 import (
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 )
@@ -116,6 +117,38 @@ func TestNativeIndexAndLiveShmSync(t *testing.T) {
 	// Idempotent double-close
 	live.Close()
 	live.Close()
+}
+
+func TestSortedSearchesAreTheSameWithoutJSON(t *testing.T) {
+	idx, err := OpenOrCreateNative(filepath.Join(t.TempDir(), "sorted"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer idx.Close()
+	var docs []map[string]any
+	for i := 1; i < 40; i++ {
+		docs = append(docs, map[string]any{"id": i, "title": "alpha", "year": 2000 + i*7%5})
+	}
+	if _, err := idx.Upsert(docs); err != nil {
+		t.Fatal(err)
+	}
+	for order, first := range map[string]uint64{"id_asc": 1, "id_desc": 39, "year_desc": 2, "year_asc": 5} {
+		// Up to 256 hits come without JSON.
+		fast, err := idx.Search("alpha", &SearchOptions{SortBy: order, Limit: 256})
+		if err != nil {
+			t.Fatal(err)
+		}
+		slow, err := idx.Search("alpha", &SearchOptions{SortBy: order, Limit: 257})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !reflect.DeepEqual(fast, slow) || len(fast.Hits) != 39 || fast.Hits[0].ID != first {
+			t.Fatalf("%s: got %+v, want %+v", order, fast, slow)
+		}
+	}
+	if _, err := idx.Search("alpha", &SearchOptions{SortBy: "newest"}); err == nil || !strings.Contains(err.Error(), "unknown variant `newest`") {
+		t.Fatalf("unknown order: %v", err)
+	}
 }
 
 func TestNativeMappedDocuments(t *testing.T) {

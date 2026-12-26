@@ -145,6 +145,20 @@ class TalonPythonClientTest(unittest.TestCase):
             ):
                 self.assertEqual(Path(native._resolve_library_path(None)).parent, lib)
 
+    def test_sorted_searches_are_the_same_without_json(self) -> None:
+        with (
+            tempfile.TemporaryDirectory(prefix="talon_py_sort_") as tmp,
+            TalonNativeIndex.open_or_create(Path(tmp) / "idx") as idx,
+        ):
+            idx.upsert([{"id": i, "title": "alpha", "year": 2000 + i * 7 % 5} for i in range(1, 40)])
+            for order, first in {"id_asc": 1, "id_desc": 39, "year_desc": 2, "year_asc": 5}.items():
+                with mock.patch.object(idx, "_exec_json", side_effect=AssertionError("used JSON")):
+                    fast = idx.search("alpha", sort_by=order, limit=256)
+                self.assertEqual(fast, idx.search("alpha", sort_by=order, limit=257))
+                self.assertEqual((len(fast["hits"]), fast["hits"][0]["id"]), (39, first))
+            with self.assertRaisesRegex(RuntimeError, "unknown variant `newest`"):
+                idx.search("alpha", sort_by="newest")
+
     def test_mapped_native(self) -> None:
         with (
             tempfile.TemporaryDirectory(prefix="talon_py_map_") as tmp,
