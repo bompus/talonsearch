@@ -297,6 +297,42 @@ fn a_write_that_was_stopped_halfway_is_gone_as_a_whole() {
     });
 }
 
+/// A power loss can take the end of the log, and `state.shm` still has the longer length. A reader that is
+/// opened before the writer has seen that length, and the log can reach it again with other writes.
+#[test]
+fn a_reader_from_before_the_writer_sees_what_replaces_lost_writes() {
+    let dir = TempDir::new("shorter");
+    let log = dir.0.join("l0.wal");
+    for (kept, later) in [(1, 1), (1, 2), (0, 2), (0, 3)] {
+        let _ = fs::remove_dir_all(&dir.0);
+        let eng = open(&dir.0);
+        let mut ends = vec![0];
+        for id in 1..=2 {
+            eng.upsert_live(doc(id, 1)).unwrap();
+            ends.push(fs::metadata(&log).unwrap().len());
+        }
+        drop(eng);
+        fs::File::options().write(true).open(&log).unwrap().set_len(ends[kept]).unwrap();
+        let live = TalonEngine::open_read_only_live(&dir.0).unwrap();
+        let eng = open(&dir.0);
+        // They take as much of the log as the lost ones.
+        for id in 5..5 + later {
+            eng.upsert_live(doc(id, 1)).unwrap();
+        }
+        for id in 1..9 {
+            let found = |eng: &TalonEngine| eng.get_doc(id).unwrap().is_some();
+            assert_eq!(found(&live), found(&eng), "{kept} kept, {later} later, document {id}");
+        }
+        assert_eq!(count(&live), kept + later as usize);
+        // The next start changes nothing.
+        let manifest = || fs::read(dir.0.join("manifest.json")).unwrap();
+        let before = manifest();
+        drop(eng);
+        drop(open(&dir.0));
+        assert_eq!(manifest(), before);
+    }
+}
+
 /// A reader opened between the new WAL and its publication must not take the old WAL's length for
 /// a position in the new one.
 #[test]

@@ -686,11 +686,20 @@ impl TalonEngine {
         }
         let shm_path = root_dir.join("state.shm");
         let (snapshot, shm_writer, shm_reader) = if writable {
-            let s =
+            let mut s =
                 EngineCore::load_snapshot_from_manifest(root_dir, &schema, Access::Write, None)?;
             // The WAL may be new, or may have replaced another just before a failure. Its name must
             // be on disk before a write is acknowledged or an unused file is deleted.
             sync_dir(root_dir)?;
+            // A power loss has taken the end of the WAL. A reader may know the length from before, and could
+            // not tell what follows now from what was there. In a new generation it reads all of it.
+            let before = ShmReader::open(&shm_path).ok().map(|shm| shm.snapshot_versions());
+            if before.is_some_and(|(g, offset)| g == s.generation && offset > s.wal_offset) {
+                s.generation += 1;
+                let manifest = EngineCore::read_manifest(root_dir)?;
+                let next = EngineManifest { generation: s.generation, ..manifest };
+                EngineCore::write_manifest_atomic(root_dir, &next)?;
+            }
             let shm = ShmWriter::open_or_create(&shm_path, s.generation, s.wal_offset)?;
             (s, Some(shm), None)
         } else {
