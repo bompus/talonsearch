@@ -26,11 +26,12 @@ bun run check
 3. `bun --check --tsconfig-override tsconfig.json` (strict TypeScript type check)
 4. Shell key check, `shfmt -i 2 -bn -ci -d`, and `shellcheck` on tracked shell scripts
 5. `scripts/check-rust.sh` (`cargo fmt --check`, `cargo clippy --all-targets --locked -- -D warnings`, `cargo test --locked`)
-6. `scripts/ensure-native.mjs` (verifies `target/release` binaries match current `crates/` source stamp before TS tests)
-7. `scripts/check-clients.sh` (PHP, Python and Go clients, SQLite extension and Node-API package)
-8. `bench/check-benchmarked.mjs --docs` (figures in the README and docs match the recorded benchmark)
-9. `bench/render-charts.ts --check` (charts match it too)
-10. `bun test --parallel packages/talonsearch/test/ conformance/` (TypeScript client, hybrid sync, and conformance tests)
+6. `scripts/third-party-licenses.ts --check` (the licenses of the crates match `Cargo.lock`)
+7. `scripts/ensure-native.mjs` (verifies `target/release` binaries match current `crates/` source stamp before TS tests)
+8. `scripts/check-clients.sh` (PHP, Python and Go clients, SQLite extension and Node-API package)
+9. `bench/check-benchmarked.mjs --docs` (figures in the README and docs match the recorded benchmark)
+10. `bench/render-charts.ts --check` (charts match it too)
+11. `bun test --parallel packages/talonsearch/test/ conformance/` (TypeScript client, hybrid sync, and conformance tests)
 
 These run separately:
 
@@ -87,7 +88,9 @@ The jobs that can publish install no packages. They run `scripts/take-built.ts`,
 
 No development dependency makes code that a release ships. `scripts/build-js.ts` turns `packages/talonsearch/src` into JavaScript with Node alone, in the job that publishes it; the tests compare its output with that of `tsc`, which makes only the `.d.ts` files. The job `build-wheels` builds the Python wheels with the one `setuptools` in `.github/wheel-requirements.txt`, checked by hash. To update it, change the version and the hash there together, from the file list on PyPI.
 
-A Python wheel has the native library in it: one wheel for each platform, and one without the library for the others (`scripts/build-wheels.sh`). `docker/Dockerfile` makes the image from the Linux archives of the release (`scripts/make-archive.sh`), so nothing is compiled twice. Packagist reads the PHP package from the version tag, and reads `composer.json` only from the root of a repository, so it is there and not in `packages/php`.
+A Python wheel has the native library in it: one wheel for each platform, and one without the library for the others (`scripts/build-wheels.sh`). `docker/Dockerfile` makes the image from the Linux archives of the release (`scripts/make-archive.sh`), so nothing is compiled twice. A job that publishes takes a file only with the digest that the job which built it gave as an output. Packagist reads the PHP package from the version tag, and reads `composer.json` only from the root of a repository, so it is there and not in `packages/php`.
+
+Every package with a program or library in it also has `packages/LICENSE-third-party.txt`, the licenses of the Rust crates inside. `bun run check` fails when it does not match `Cargo.lock`; `bun scripts/third-party-licenses.ts` makes it again.
 
 A program of the release runs on Linux with glibc 2.34 or later, and the workflow stops when a build needs a newer one. The names of the wheels say the same.
 

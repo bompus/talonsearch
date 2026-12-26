@@ -16,6 +16,10 @@ python="$1"
 built="$2"
 mkdir -p "$3"
 out="$(cd -- "$3" && pwd)"
+# The same files give the same wheels, however often they are made: PyPI takes a wheel again only
+# when it has not changed.
+export SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH:-$(git -C "$root" log -1 --format=%ct)}"
+umask 022
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 
@@ -28,7 +32,8 @@ wheel() {
   cp -R "$root"/packages/python/{pyproject.toml,README.md,LICENSE,src} "$work/python/"
   rm -rf "$work"/python/src/*.egg-info
   if [[ "$tag" != any ]]; then
-    cp "$1" "$work/python/src/talonsearch/"
+    install -m 644 "$1" "$work/python/src/talonsearch/"
+    cp "$root/packages/LICENSE-third-party.txt" "$work/python/"
     shift
     args=("--config-settings=--build-option=--plat-name=$tag")
   fi

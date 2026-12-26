@@ -52,14 +52,27 @@ function setup() {
   for (const wheel of WHEELS) {
     add(`release-python/${wheel}`);
   }
+  // Also what the script must not take, so that only the names keep that out.
+  const digests = (): string => {
+    const files = [...new Bun.Glob("*/*").scanSync(path.join(dir, "built"))];
+    const lines = files.map((file) => {
+      const [artifact = "", name = ""] = file.split(path.sep);
+      const text = fs.readFileSync(path.join(dir, "built", file));
+      return `${new Bun.CryptoHasher("sha256").update(text).digest("hex")}  ${artifact}/${name}`;
+    });
+    // As toJSON writes the outputs of a job.
+    return JSON.stringify({ a: lines.slice(0, 9).join(" "), b: lines.slice(9).join(" ") }, null, 2);
+  };
   return {
     dir,
     add,
-    run: (what: string) => {
+    digests,
+    run: (what: string, sha256s = digests()) => {
       // The release has no Bun in the jobs that run this.
       const r = spawnSync("node", [SCRIPT, what, "built", "out"], {
         cwd: dir,
         encoding: "utf8",
+        env: { ...process.env, SHA256S: sha256s },
       });
       const out = path.join(dir, "out");
       const files = fs.existsSync(out)
@@ -86,7 +99,9 @@ test("makes the npm packages from the checkout and the named files only", () => 
   const { code, files } = run("npm");
   expect(code).toBe(0);
   const native = Object.entries(PLATFORMS).flatMap(([platform, library]) =>
-    ["LICENSE", "README.md", library, "package.json"].map((f) => `@talonsearch/${platform}/${f}`),
+    ["LICENSE", "LICENSE-third-party.txt", "README.md", library, "package.json"].map(
+      (f) => `@talonsearch/${platform}/${f}`,
+    ),
   );
   const js = MODULES.flatMap((name) => [`dist/${name}.d.ts`, `dist/${name}.js`]);
   const main = ["LICENSE", "README.md", "package.json", ...js].map((f) => `talonsearch/${f}`);
@@ -106,7 +121,7 @@ test("makes the npm packages from the checkout and the named files only", () => 
     version: pkg.version,
     os: ["win32"],
     cpu: ["x64"],
-    files: ["talonsearch_ffi.dll", "LICENSE", "README.md"],
+    files: ["talonsearch_ffi.dll", "LICENSE", "README.md", "LICENSE-third-party.txt"],
   });
   expect(read("@talonsearch/linux-x64/README.md")).toContain("Precompiled native FFI binary");
 });
@@ -178,6 +193,44 @@ test("takes the wheels by name", () => {
   expect(run("wheels")).toMatchObject({ code: 0, files: WHEELS });
 });
 
+test("takes the libraries for the wheels, and the Linux archives for the image", () => {
+  const { dir, run } = setup();
+  expect(run("libraries")).toMatchObject({
+    code: 0,
+    files: Object.entries(PLATFORMS).map(([platform, library]) => `npm-${platform}/${library}`),
+  });
+  fs.rmSync(path.join(dir, "out"), { recursive: true });
+  expect(run("image")).toMatchObject({
+    code: 0,
+    files: ["arm64", "x64"].map((cpu) => `talonsearch-v${pkg.version}-linux-${cpu}.tar.gz`),
+  });
+});
+
+test("refuses a file that is not the one its job made", () => {
+  for (const [what, file] of [
+    ["npm", "npm-types/index.d.ts"],
+    ["npm", "npm-win32-x64/talonsearch_ffi.dll"],
+    ["libraries", "npm-win32-x64/talonsearch_ffi.dll"],
+    ["image", `release-linux-arm64/talonsearch-v${pkg.version}-linux-arm64.tar.gz`],
+    ["wheels", `release-python/${WHEELS[0]}`],
+    ["release", `release-darwin-x64/talonsearch-v${pkg.version}-darwin-x64.tar.gz`],
+  ] as const) {
+    const { dir, add, digests, run } = setup();
+    const made = digests();
+    add(file, "of another job");
+    const refused = { code: 1, err: expect.stringContaining("not the file that its job made") };
+    expect(run(what, made)).toMatchObject(refused);
+    fs.rmSync(path.join(dir, "out"), { recursive: true });
+    expect(run(what, made.replace(file, "other/name"))).toMatchObject(refused);
+    fs.rmSync(path.join(dir, "out"), { recursive: true });
+    // An output of another job that names the file too.
+    expect(run(what, `${made} ${digests()}`)).toMatchObject({
+      code: 1,
+      err: expect.stringContaining("two digests"),
+    });
+  }
+});
+
 test("Bun finds the library of the installed package from any folder", () => {
   const { dir, run } = setup();
   expect(run("npm").code).toBe(0);
@@ -203,12 +256,16 @@ test.skipIf(process.platform === "win32")("refuses a link and a missing file", (
     ["wheels", `release-python/${WHEELS[0]}`],
     ["release", `release-python/${WHEELS[0]}`],
   ] as const) {
-    const { dir, run } = setup();
+    const { dir, digests, run } = setup();
+    const made = digests();
     const at = path.join(dir, "built", file);
     fs.renameSync(at, path.join(dir, "elsewhere"));
-    expect(run(what)).toMatchObject({ code: 1, err: expect.stringContaining("ENOENT") });
+    expect(run(what, made)).toMatchObject({ code: 1, err: expect.stringContaining("ENOENT") });
     fs.rmSync(path.join(dir, "out"), { recursive: true });
     fs.symlinkSync(path.join(dir, "elsewhere"), at);
-    expect(run(what)).toMatchObject({ code: 1, err: expect.stringContaining("not a plain file") });
+    expect(run(what, made)).toMatchObject({
+      code: 1,
+      err: expect.stringContaining("not a plain file"),
+    });
   }
 });

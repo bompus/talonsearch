@@ -3,12 +3,18 @@
 // It runs where a token can publish, so it uses no packages and takes built files by name only.
 // Among them, a link could lead to that token, and a `package.json`, `.npmrc` or `.git` would change
 // what npm does.
+// Any job of a run can also replace an artifact that another one uploaded. So each job gives the
+// digests of its files as an output, which no other job can set, and SHA256S has all of these, as
+// scripts/sha256s.sh prints them. A file with another digest, or with none, stops the release.
 //
-//   take-built.ts npm <built> <out>       a folder for each npm package
-//   take-built.ts wheels <built> <out>    the Python wheels
-//   take-built.ts release <built> <out>   the files of the GitHub release, those wheels included
+//   take-built.ts npm <built> <out>         a folder for each npm package
+//   take-built.ts libraries <built> <out>   the libraries, for scripts/build-wheels.sh
+//   take-built.ts image <built> <out>       the archives, for docker/Dockerfile
+//   take-built.ts wheels <built> <out>      the Python wheels
+//   take-built.ts release <built> <out>     the files of the GitHub release, those wheels included
 //
 // <built> has a folder for each artifact of .github/workflows/publish.yml.
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { toJavaScript } from "./build-js.ts";
@@ -39,9 +45,20 @@ const WHEELS = [
 ];
 
 const [what, built, out] = process.argv.slice(2);
-if ((what !== "npm" && what !== "wheels" && what !== "release") || !built || !out) {
-  console.error("usage: take-built.ts npm|wheels|release <built> <out>");
+const KINDS = ["npm", "libraries", "image", "wheels", "release"];
+if (!what || !KINDS.includes(what) || !built || !out) {
+  console.error(`usage: take-built.ts ${KINDS.join("|")} <built> <out>`);
   process.exit(2);
+}
+
+const digests = new Map<string, string>();
+for (const [, digest = "", file = ""] of (process.env["SHA256S"] ?? "").matchAll(
+  /([0-9a-f]{64})\s+([\w./+-]+)/g,
+)) {
+  if ((digests.get(file) ?? digest) !== digest) {
+    throw new Error(`SHA256S has two digests for ${file}`);
+  }
+  digests.set(file, digest);
 }
 
 function folder(name: string): string {
@@ -57,7 +74,11 @@ function take(artifact: string, file: string, to: string): void {
   if (!folders || !fs.lstatSync(from).isFile()) {
     throw new Error(`${from} is not a plain file`);
   }
-  fs.copyFileSync(from, path.join(to, file));
+  const bytes = fs.readFileSync(from);
+  if (digests.get(`${artifact}/${file}`) !== createHash("sha256").update(bytes).digest("hex")) {
+    throw new Error(`${from} is not the file that its job made, going by SHA256S`);
+  }
+  fs.writeFileSync(path.join(to, file), bytes);
 }
 
 const natives = Object.keys(pkg.optionalDependencies).map((name) => {
@@ -82,6 +103,7 @@ if (what === "npm") {
       fs.copyFileSync(path.join(root, from), path.join(dir, file));
       files.push(file);
     };
+    notice("LICENSE-third-party.txt", "packages/LICENSE-third-party.txt");
     // The libraries with Bun's allocator in them.
     if (os === "linux") {
       notice("LICENSE-bun-malloc", "crates/bun-malloc/LICENSE");
@@ -117,12 +139,18 @@ if (what === "npm") {
     fs.writeFileSync(path.join(dist, `${name}.js`), js);
     take("npm-types", `${name}.d.ts`, dist);
   }
+} else if (what === "libraries") {
+  for (const { platform, library } of natives) {
+    take(`npm-${platform}`, library, folder(`npm-${platform}`));
+  }
 } else {
   const dir = folder("");
-  for (const { platform } of what === "release" ? natives : []) {
-    take(`release-${platform}`, `talonsearch-v${pkg.version}-${platform}.tar.gz`, dir);
+  for (const { platform, os } of natives) {
+    if (what === "release" || (what === "image" && os === "linux")) {
+      take(`release-${platform}`, `talonsearch-v${pkg.version}-${platform}.tar.gz`, dir);
+    }
   }
-  for (const platform of WHEELS) {
+  for (const platform of what === "image" ? [] : WHEELS) {
     take("release-python", `talonsearch-${pkg.version}-py3-none-${platform}.whl`, dir);
   }
 }
