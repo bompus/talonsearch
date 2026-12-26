@@ -560,3 +560,12 @@ fn matches_that_overlap_have_one_mark() {
         assert_eq!(found, [("<mark>東京都</mark>".into(), Some(snippet.into()))]);
     });
 }
+
+#[test]
+fn letters_are_marked_behind_one_that_is_longer_in_lower_case() {
+    let docs = [doc(1, "İ東京", "", "Ⱥİ東京都")];
+    in_memory_and_saved("longer", &docs, |engine| {
+        let found = shown(engine, typed("*東京*"), SearchRequest::default());
+        assert_eq!(found, [("İ<mark>東京</mark>".into(), Some("Ⱥİ<mark>東京</mark>都".into()))]);
+    });
+}
