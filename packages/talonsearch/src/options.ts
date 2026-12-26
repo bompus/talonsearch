@@ -196,8 +196,15 @@ export function checkCompleteOptions(given: object | undefined): void {
   checkFilter("complete", given);
 }
 
-export function checkIdsOptions(given: object | undefined): void {
+export function checkIdsOptions(given: IdsOptions | undefined): void {
   check("searchIds", given, IDS, inFilter);
+  const limit = given?.limit;
+  if (limit !== undefined && (!Number.isSafeInteger(limit) || limit < 0)) {
+    // JSON makes null of NaN, and that means no limit.
+    throw new RangeError(
+      `searchIds: \`limit\` must be a whole number, not ${String(limit)}; leave it out for all IDs`,
+    );
+  }
   checkFilter("searchIds", given);
 }
 

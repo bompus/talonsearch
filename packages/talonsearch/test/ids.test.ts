@@ -117,6 +117,19 @@ test("options that would do nothing are refused", async () => {
   );
 });
 
+test("a limit that is not a number is refused, as JSON would make it no limit", async () => {
+  for (const limit of [NaN, Infinity, -Infinity, -1, 1.5, null as unknown as number]) {
+    expect(() => native.searchIds("mug", { limit })).toThrow("`limit` must be a whole number");
+    await expect(http.searchIds("a", "mug", { limit })).rejects.toThrow("must be a whole number");
+  }
+  for (const found of [
+    native.searchIds("mug", { limit: 0 }),
+    await http.searchIds("a", "mug", { limit: 0 }),
+  ]) {
+    expect([found.ids.length, found.total_hits]).toEqual([0, DOCS]);
+  }
+});
+
 /** Asks for all IDs and reads nothing of the answer. */
 async function askWithoutReading(): Promise<net.Socket> {
   const socket = net.connect(PORT, "127.0.0.1");
