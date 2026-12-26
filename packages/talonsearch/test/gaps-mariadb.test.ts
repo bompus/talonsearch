@@ -161,4 +161,26 @@ describe.skipIf(!MARIADB_DIR)("MariaDB, rare cases", () => {
       await p.stop();
     }
   }, 30_000);
+
+  test("a bit column that marks deleted rows reads the same in a copy", async () => {
+    db.exec("CREATE TABLE flagged (id int PRIMARY KEY, title text, deleted bit(1))");
+    db.exec("INSERT INTO flagged VALUES (1, 'Kept', b'0'), (2, 'Hidden', b'1')");
+    const dir = project("gaps-flagged", {
+      ...{ http: "none", http_unix: "s.sock" },
+      indexes: {
+        flagged: { source: { url: "$DATABASE_URL", table: "flagged", soft_delete: "deleted" } },
+      },
+    });
+    const p = start("talonsearch", ["serve"], dir, db.url);
+    try {
+      await p.says("following changes");
+      const index = path.join(dir, "talonsearch-data/flagged");
+      expect(titles(index)).toEqual(["Kept"]);
+      db.exec("INSERT INTO flagged VALUES (3, 'Later', b'0'), (4, 'Hidden', b'1')");
+      await until(p.log, async () => titles(index).length > 1);
+      expect(titles(index)).toEqual(["Kept", "Later"]);
+    } finally {
+      await p.stop();
+    }
+  }, 30_000);
 });

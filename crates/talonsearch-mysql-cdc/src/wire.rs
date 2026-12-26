@@ -3,6 +3,7 @@
 //! `INFORMATION_SCHEMA` column introspection, consistent-snapshot `SELECT` backfill, and
 //! `COM_REGISTER_SLAVE` + `COM_BINLOG_DUMP` row-based CDC streaming.
 
+use crate::binlog::MYSQL_TYPE_BIT;
 use crate::{mysql_kind, BinlogCheckpoint, MysqlCdcProcessor, TableMapping};
 use ring::digest;
 use std::borrow::Cow;
@@ -469,9 +470,12 @@ impl MysqlConn {
         let (col_count, _) = read_lenenc_slice(&first)?;
         let col_count = col_count as usize;
         let mut cols = Vec::with_capacity(col_count);
+        let mut is_bit = Vec::with_capacity(col_count);
         for _ in 0..col_count {
             let (col_pkt, _) = self.read_packet()?;
-            cols.push(parse_column_def(&col_pkt)?);
+            let (col, col_type) = parse_column_def(&col_pkt)?;
+            cols.push(col);
+            is_bit.push(col_type == MYSQL_TYPE_BIT);
         }
         if !self.deprecate_eof {
             let (eof, _) = self.read_packet()?;
@@ -491,7 +495,7 @@ impl MysqlConn {
             if rpkt[0] == 0xFE && rpkt.len() < 9 {
                 break;
             }
-            on_row(&cols, parse_text_row(&rpkt, col_count)?)?;
+            on_row(&cols, parse_text_row(&rpkt, &is_bit)?)?;
         }
         Ok(cols)
     }
@@ -608,7 +612,8 @@ fn read_lenenc_slice(buf: &[u8]) -> io::Result<(u64, usize)> {
     }
 }
 
-fn parse_column_def(pkt: &[u8]) -> io::Result<Column> {
+/// Returns the column and its type byte.
+fn parse_column_def(pkt: &[u8]) -> io::Result<(Column, u8)> {
     // ColumnDefinition41: catalog, schema, table, org_table, name (5th lenenc string).
     let mut pos = 0usize;
     let mut name = String::new();
@@ -627,13 +632,14 @@ fn parse_column_def(pkt: &[u8]) -> io::Result<Column> {
     // org_name (lenenc), then 0x0c, charset (2), length (4) and the type byte.
     let (len, consumed) = read_lenenc_slice(&pkt[pos..])?;
     let type_byte = pkt.get(pos + consumed + len as usize + 7).copied().unwrap_or(253);
-    Ok(Column { name, kind: mysql_kind(type_byte) })
+    Ok((Column { name, kind: mysql_kind(type_byte) }, type_byte))
 }
 
-fn parse_text_row(pkt: &[u8], col_count: usize) -> io::Result<Vec<Option<String>>> {
+/// A `BIT` comes as bytes, and becomes the number that the binlog has for it.
+fn parse_text_row(pkt: &[u8], is_bit: &[bool]) -> io::Result<Vec<Option<String>>> {
     let mut pos = 0usize;
-    let mut out = Vec::with_capacity(col_count);
-    for _ in 0..col_count {
+    let mut out = Vec::with_capacity(is_bit.len());
+    for is_bit in is_bit {
         if pos >= pkt.len() {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "truncated text row"));
         }
@@ -647,7 +653,12 @@ fn parse_text_row(pkt: &[u8], col_count: usize) -> io::Result<Vec<Option<String>
             if pos + len > pkt.len() {
                 return Err(io::Error::new(io::ErrorKind::InvalidData, "truncated text cell"));
             }
-            out.push(Some(String::from_utf8_lossy(&pkt[pos..pos + len]).into_owned()));
+            let raw = &pkt[pos..pos + len];
+            out.push(Some(if *is_bit {
+                raw.iter().fold(0u64, |v, b| (v << 8) | u64::from(*b)).to_string()
+            } else {
+                String::from_utf8_lossy(raw).into_owned()
+            }));
             pos += len;
         }
     }
