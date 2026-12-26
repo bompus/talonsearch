@@ -449,7 +449,9 @@ pub fn write_atomic_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
             fs::create_dir_all(parent)?;
         }
     }
-    let tmp = path.with_extension("checkpoint.tmp");
+    // Added to the whole name: `a.fill` and `a.checkpoint` may be written at the same time.
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(".tmp");
     {
         let mut f = File::create(&tmp)?;
         f.write_all(bytes)?;
@@ -566,6 +568,17 @@ mod tests {
         for bad in ["", "   ", "a = 0; DROP TABLE x", "a = 0 --", "a /*", "a */ b", "a\0"] {
             assert!(validate_backfill_where(bad).is_err(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn files_that_differ_in_extension_have_their_own_temporary_file() {
+        let dir = std::env::temp_dir().join(format!("talon_atomic_{}", std::process::id()));
+        // A folder in the way of the temporary file of `a.fill`.
+        fs::create_dir_all(dir.join("a.fill.tmp")).unwrap();
+        assert!(write_atomic_file(&dir.join("a.fill"), b"1").is_err());
+        write_atomic_file(&dir.join("a.checkpoint"), b"2").unwrap();
+        assert_eq!(fs::read(dir.join("a.checkpoint")).unwrap(), b"2");
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
