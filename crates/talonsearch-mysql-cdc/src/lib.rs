@@ -10,13 +10,12 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use talonsearch_cdc_common::ops::{apply_in_order, DocOp, PendingOp};
-use talonsearch_cdc_common::write_atomic_file;
+use talonsearch_cdc_common::ops::{DocOp, Targets};
 pub use talonsearch_cdc_common::TableMapping;
+use talonsearch_cdc_common::{write_atomic_file, TableEngines};
 use talonsearch_cdc_common::{Column, ColumnKind, RowLayout, RowReader};
 use talonsearch_core::doc::DocInput;
 use talonsearch_core::mapping::DocRef;
-use talonsearch_core::TalonEngine;
 
 /// Durable binlog replication checkpoint persisted atomically after WAL fsync.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -108,9 +107,7 @@ pub struct CdcStats {
 /// `TalonEngine` instances, with per-transaction batching, soft-delete handling, and atomic
 /// WAL-synced binlog checkpoint persistence.
 pub struct MysqlCdcProcessor {
-    engines: Vec<Arc<TalonEngine>>,
-    mappings: FxHashMap<String, (Arc<RowReader>, usize)>,
-    mapping_list: Vec<TableMapping>,
+    pub(crate) targets: Targets,
     /// External column lists (`schema.table` -> ordered column names) populated from `INFORMATION_SCHEMA`.
     table_columns: FxHashMap<String, Vec<String>>,
     /// The `COLUMN_TYPE` of each of those columns, when the server gave it, and its `binlog_types`.
@@ -121,71 +118,30 @@ pub struct MysqlCdcProcessor {
     checkpoint: BinlogCheckpoint,
     current_file: String,
     current_gtid: Option<String>,
-    in_tx: bool,
-    pending: Vec<PendingOp>,
-    wal_dirty: Vec<bool>,
     pub stats: CdcStats,
 }
 
 impl std::fmt::Debug for MysqlCdcProcessor {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("MysqlCdcProcessor")
-            .field("engines", &self.engines.len())
+            .field("tables", &self.targets.mappings().len())
+            .field("idle", &self.targets.is_idle())
             .field("checkpoint", &self.checkpoint)
-            .field("in_tx", &self.in_tx)
-            .field("pending", &self.pending.len())
             .field("stats", &self.stats)
             .finish_non_exhaustive()
     }
 }
 
 impl MysqlCdcProcessor {
-    /// Creates a processor routing all `mappings` to a single shared `TalonEngine`.
-    pub fn new(
-        engine: Arc<TalonEngine>,
-        mappings: Vec<TableMapping>,
-        checkpoint_path: Option<PathBuf>,
-    ) -> io::Result<Self> {
-        let pairs: Vec<(TableMapping, Arc<TalonEngine>)> =
-            mappings.into_iter().map(|m| (m, Arc::clone(&engine))).collect();
-        Self::new_multi_with_default(Some(engine), pairs, checkpoint_path)
-    }
-
-    /// Creates a multi-table processor where each `TableMapping` routes to its own `TalonEngine`.
-    pub fn new_multi(
-        entries: Vec<(TableMapping, Arc<TalonEngine>)>,
-        checkpoint_path: Option<PathBuf>,
-    ) -> io::Result<Self> {
-        Self::new_multi_with_default(None, entries, checkpoint_path)
-    }
-
-    fn new_multi_with_default(
-        default_engine: Option<Arc<TalonEngine>>,
-        entries: Vec<(TableMapping, Arc<TalonEngine>)>,
-        checkpoint_path: Option<PathBuf>,
-    ) -> io::Result<Self> {
-        let mut engines: Vec<Arc<TalonEngine>> = Vec::new();
-        if let Some(def) = default_engine {
-            engines.push(def);
-        }
-        let mut map = FxHashMap::default();
-        let mut mapping_list = Vec::with_capacity(entries.len());
+    /// Creates a processor where each table goes to its own index, or to one that it shares with
+    /// others.
+    pub fn new_multi(entries: TableEngines, checkpoint_path: Option<PathBuf>) -> io::Result<Self> {
+        let targets = Targets::new(entries, "1")?;
         let mut table_columns = FxHashMap::default();
-        for (m, eng) in entries {
-            let engine_idx = if let Some(idx) = engines.iter().position(|e| Arc::ptr_eq(e, &eng)) {
-                idx
-            } else {
-                let idx = engines.len();
-                engines.push(eng);
-                idx
-            };
-            let key = format!("{}.{}", m.schema, m.table);
-            if let Some(ref cols) = m.columns {
-                table_columns.insert(key.clone(), cols.clone());
+        for m in targets.mappings() {
+            if let Some(cols) = &m.columns {
+                table_columns.insert(format!("{}.{}", m.schema, m.table), cols.clone());
             }
-            let reader = Arc::new(RowReader::for_table(&m, &engines[engine_idx], "1")?);
-            map.insert(key, (reader, engine_idx));
-            mapping_list.push(m);
         }
         let checkpoint = if let Some(ref p) = checkpoint_path {
             if p.exists() {
@@ -204,14 +160,11 @@ impl MysqlCdcProcessor {
         };
         let current_file = checkpoint.file.clone();
         let current_gtid = checkpoint.gtid.clone();
-        let wal_dirty = vec![false; engines.len()];
         let mut decoder = BinlogDecoder::new();
-        let tracked: FxHashSet<String> = map.keys().cloned().collect();
+        let tracked: FxHashSet<String> = targets.tables().cloned().collect();
         decoder.set_tracked_tables(tracked);
         Ok(Self {
-            engines,
-            mappings: map,
-            mapping_list,
+            targets,
             table_columns,
             table_types: FxHashMap::default(),
             resolved: FxHashMap::default(),
@@ -220,9 +173,6 @@ impl MysqlCdcProcessor {
             checkpoint,
             current_file,
             current_gtid,
-            in_tx: false,
-            pending: Vec::new(),
-            wal_dirty,
             stats: CdcStats::default(),
         })
     }
@@ -231,34 +181,9 @@ impl MysqlCdcProcessor {
         &self.checkpoint
     }
 
-    pub const fn is_idle(&self) -> bool {
-        !self.in_tx && self.pending.is_empty()
-    }
-
-    pub fn engine(&self) -> &Arc<TalonEngine> {
-        &self.engines[0]
-    }
-
-    pub fn engine_for_table(&self, schema: &str, table: &str) -> Option<&Arc<TalonEngine>> {
-        let key = format!("{schema}.{table}");
-        self.mappings.get(&key).map(|(_, idx)| &self.engines[*idx])
-    }
-
-    pub(crate) fn reader_for_table(&self, schema: &str, table: &str) -> Option<Arc<RowReader>> {
-        self.mappings.get(&format!("{schema}.{table}")).map(|(r, _)| Arc::clone(r))
-    }
-
     /// Column names of a table, once read from the server or given in its mapping.
     pub(crate) fn columns_of(&self, schema: &str, table: &str) -> Option<&[String]> {
         self.table_columns.get(&format!("{schema}.{table}")).map(Vec::as_slice)
-    }
-
-    pub fn engines(&self) -> &[Arc<TalonEngine>] {
-        &self.engines
-    }
-
-    pub fn mappings(&self) -> &[TableMapping] {
-        &self.mapping_list
     }
 
     /// Registers ordered column names and types (`COLUMN_TYPE`), unsigned flags, and optional ENUM labels for `schema.table`.
@@ -281,33 +206,12 @@ impl MysqlCdcProcessor {
         self.decoder.set_table_enums(schema, table, enum_labels);
     }
 
-    pub fn compact_all(&self, threads: usize) -> io::Result<()> {
-        for eng in &self.engines {
-            if eng.segment_count() > 1 {
-                eng.compact(threads)?;
-            }
-        }
-        Ok(())
-    }
-
-    pub fn compact_all_tiered(&self, threads: usize) -> io::Result<()> {
-        for eng in &self.engines {
-            let _ = eng.compact_tiered(threads)?;
-        }
-        Ok(())
-    }
-
     /// Fsyncs every dirty engine's WAL before atomically persisting the new binlog checkpoint.
     pub fn record_checkpoint(&mut self, ckpt: BinlogCheckpoint) -> io::Result<()> {
         if ckpt.file.is_empty() || ckpt.pos == 0 {
             return Ok(());
         }
-        for (idx, dirty) in self.wal_dirty.iter_mut().enumerate() {
-            if *dirty {
-                self.engines[idx].sync_wal()?;
-                *dirty = false;
-            }
-        }
+        self.targets.sync()?;
         self.current_file.clone_from(&ckpt.file);
         self.current_gtid.clone_from(&ckpt.gtid);
         self.checkpoint = ckpt;
@@ -334,7 +238,7 @@ impl MysqlCdcProcessor {
                     self.current_file.clone_from(&next_file);
                     self.stats.rotates += 1;
                     // Real rotation (non-zero timestamp) outside an active transaction advances checkpoint.
-                    if header.timestamp != 0 && self.is_idle() && next_position > 0 {
+                    if header.timestamp != 0 && self.targets.is_idle() && next_position > 0 {
                         let ckpt = BinlogCheckpoint {
                             file: next_file,
                             pos: next_position,
@@ -347,27 +251,24 @@ impl MysqlCdcProcessor {
             BinlogEvent::Gtid { gtid, starts_tx } => {
                 self.current_gtid = Some(gtid);
                 if starts_tx {
-                    self.in_tx = true;
-                    self.pending.clear();
+                    self.targets.begin();
                 }
             }
             BinlogEvent::Query { schema, query } => {
                 let trimmed = query.trim();
                 if trimmed.eq_ignore_ascii_case("BEGIN") {
-                    self.in_tx = true;
-                    self.pending.clear();
+                    self.targets.begin();
                 } else if trimmed.eq_ignore_ascii_case("COMMIT") {
-                    self.commit_tx(u64::from(header.next_position))?;
+                    self.commit_tx(header.next_position)?;
                 } else if trimmed.eq_ignore_ascii_case("ROLLBACK") {
-                    self.in_tx = false;
-                    self.pending.clear();
+                    self.targets.roll_back();
                 } else if trimmed.get(..8).is_some_and(|p| p.eq_ignore_ascii_case("TRUNCATE")) {
                     self.stats.truncates += 1;
                     self.apply_truncate(&schema, trimmed)?;
                 }
             }
             BinlogEvent::Xid { .. } => {
-                self.commit_tx(u64::from(header.next_position))?;
+                self.commit_tx(header.next_position)?;
             }
             BinlogEvent::TableMap(tm) => {
                 self.resolve_table_map(&tm)?;
@@ -377,19 +278,13 @@ impl MysqlCdcProcessor {
                     if let Some((engine_idx, is_del)) = self.check_soft_delete(table_id, row) {
                         if !is_del {
                             if let Some(doc) = self.row_to_doc(table_id, row)? {
-                                self.apply_or_queue(engine_idx, DocOp::Upsert(doc))?;
+                                self.targets.write(engine_idx, DocOp::Upsert(doc))?;
                                 self.stats.inserts += 1;
                             }
                         }
                     }
                 }
-                if !self.in_tx && header.next_position > 0 && !self.current_file.is_empty() {
-                    self.record_checkpoint(BinlogCheckpoint {
-                        file: self.current_file.clone(),
-                        pos: u64::from(header.next_position),
-                        gtid: self.current_gtid.clone(),
-                    })?;
-                }
+                self.reached(header.next_position)?;
             }
             BinlogEvent::UpdateRows { table_id, rows } => {
                 for (before, after) in &rows {
@@ -401,52 +296,34 @@ impl MysqlCdcProcessor {
                             self.check_soft_delete(table_id, after).is_some_and(|(_, d)| d);
                         if is_del {
                             if pk_changed {
-                                self.apply_or_queue(engine_idx, DocOp::Delete(old_id.unwrap()))?;
+                                self.targets.write(engine_idx, DocOp::Delete(old_id.unwrap()))?;
                             }
-                            self.apply_or_queue(engine_idx, DocOp::Delete(new_id))?;
+                            self.targets.write(engine_idx, DocOp::Delete(new_id))?;
                             self.stats.deletes += 1;
                         } else {
                             if pk_changed {
-                                self.apply_or_queue(engine_idx, DocOp::Delete(old_id.unwrap()))?;
+                                self.targets.write(engine_idx, DocOp::Delete(old_id.unwrap()))?;
                             }
                             if let Some(doc) = self.row_to_doc(table_id, after)? {
-                                self.apply_or_queue(engine_idx, DocOp::Upsert(doc))?;
+                                self.targets.write(engine_idx, DocOp::Upsert(doc))?;
                                 self.stats.updates += 1;
                             }
                         }
                     }
                 }
-                if !self.in_tx && header.next_position > 0 && !self.current_file.is_empty() {
-                    self.record_checkpoint(BinlogCheckpoint {
-                        file: self.current_file.clone(),
-                        pos: u64::from(header.next_position),
-                        gtid: self.current_gtid.clone(),
-                    })?;
-                }
+                self.reached(header.next_position)?;
             }
             BinlogEvent::DeleteRows { table_id, rows } => {
                 for row in &rows {
                     if let Some((engine_idx, id)) = self.extract_engine_and_id(table_id, row)? {
-                        self.apply_or_queue(engine_idx, DocOp::Delete(id))?;
+                        self.targets.write(engine_idx, DocOp::Delete(id))?;
                         self.stats.deletes += 1;
                     }
                 }
-                if !self.in_tx && header.next_position > 0 && !self.current_file.is_empty() {
-                    self.record_checkpoint(BinlogCheckpoint {
-                        file: self.current_file.clone(),
-                        pos: u64::from(header.next_position),
-                        gtid: self.current_gtid.clone(),
-                    })?;
-                }
+                self.reached(header.next_position)?;
             }
             BinlogEvent::Heartbeat => {
-                if self.is_idle() && header.next_position > 0 && !self.current_file.is_empty() {
-                    self.record_checkpoint(BinlogCheckpoint {
-                        file: self.current_file.clone(),
-                        pos: u64::from(header.next_position),
-                        gtid: self.current_gtid.clone(),
-                    })?;
-                }
+                self.reached(header.next_position)?;
             }
         }
         Ok(())
@@ -460,44 +337,42 @@ impl MysqlCdcProcessor {
             ));
         };
         let key = format!("{}.{name}", db.as_deref().unwrap_or(schema));
-        let Some(engine_idx) = self.mappings.get(&key).map(|(_, e)| *e) else {
+        let Some((_, engine_idx)) = self.targets.table(&key) else {
             return Ok(());
         };
-        if self.mappings.values().filter(|(_, e)| *e == engine_idx).count() > 1 {
+        if !self.targets.clear(engine_idx)? {
             eprintln!(
                 "talonsearch-mysql-cdc: TRUNCATE on {key} is not mirrored, because its index also holds other tables; rebuild the index"
             );
-            return Ok(());
         }
-        self.flush_pending()?;
-        self.engines[engine_idx].clear()?;
-        self.wal_dirty[engine_idx] = true;
         Ok(())
     }
 
-    fn commit_tx(&mut self, next_pos: u64) -> io::Result<()> {
-        self.flush_pending()?;
-        self.in_tx = false;
+    fn commit_tx(&mut self, next_position: u32) -> io::Result<()> {
+        self.targets.commit()?;
         self.stats.commits += 1;
-        if next_pos > 0 && !self.current_file.is_empty() {
-            let ckpt = BinlogCheckpoint {
-                file: self.current_file.clone(),
-                pos: next_pos,
-                gtid: self.current_gtid.clone(),
-            };
-            self.record_checkpoint(ckpt)?;
+        self.reached(next_position)
+    }
+
+    /// Saves a position in the current file, unless a transaction is open.
+    fn reached(&mut self, next_position: u32) -> io::Result<()> {
+        if !self.targets.is_idle() || next_position == 0 {
+            return Ok(());
         }
-        Ok(())
+        self.record_checkpoint(BinlogCheckpoint {
+            file: self.current_file.clone(),
+            pos: u64::from(next_position),
+            gtid: self.current_gtid.clone(),
+        })
     }
 
     fn resolve_table_map(&mut self, tm: &TableMapInfo) -> io::Result<()> {
         // Always drop any stale resolution for a reused table_id before checking mappings.
         self.resolved.remove(&tm.table_id);
         let key = format!("{}.{}", tm.schema, tm.table);
-        let Some((reader, engine_idx)) = self.mappings.get(&key) else {
+        let Some((reader, engine_idx)) = self.targets.table(&key) else {
             return Ok(());
         };
-        let engine_idx = *engine_idx;
         let cols_slice: &[String] = if let Some(ref names) = tm.column_names {
             names.as_slice()
         } else if let Some(names) = self.table_columns.get(&key) {
@@ -543,25 +418,6 @@ impl MysqlCdcProcessor {
         let layout = reader.layout(&format!("table {key}"), &have, true)?;
         self.resolved
             .insert(tm.table_id, ResolvedTable { engine_idx, reader: Arc::clone(reader), layout });
-        Ok(())
-    }
-
-    fn flush_pending(&mut self) -> io::Result<()> {
-        apply_in_order(&self.engines, &mut self.wal_dirty, self.pending.drain(..))
-    }
-
-    fn apply_or_queue(&mut self, engine_idx: usize, op: DocOp) -> io::Result<()> {
-        if self.in_tx {
-            self.pending.push(PendingOp { engine_idx, op });
-            return Ok(());
-        }
-        match op {
-            DocOp::Upsert(doc) => self.engines[engine_idx].upsert_live(doc)?,
-            DocOp::Delete(id) => {
-                self.engines[engine_idx].delete_refs(&[id])?;
-            }
-        }
-        self.wal_dirty[engine_idx] = true;
         Ok(())
     }
 
@@ -667,6 +523,7 @@ mod tests {
     };
     use talonsearch_core::parser::parse_query;
     use talonsearch_core::schema::IndexSchema;
+    use talonsearch_core::TalonEngine;
 
     fn make_frame(
         event_type: u8,
@@ -973,7 +830,7 @@ mod tests {
         let gtid_frame =
             make_frame(crate::binlog::EVENT_MARIADB_GTID, 1_700_000_002, 860, &gtid_payload, true);
         proc.apply_raw_event(&gtid_frame).unwrap();
-        assert!(!proc.is_idle(), "MARIADB_GTID_EVENT with FL_STANDALONE=0 must open tx");
+        assert!(!proc.targets.is_idle(), "MARIADB_GTID_EVENT with FL_STANDALONE=0 must open tx");
         proc.apply_raw_event(&write_rows_frame(
             101,
             &[encode_row(50, "MariaDB GTID Tx Doc", "Buffered until XID", 7, 0)],

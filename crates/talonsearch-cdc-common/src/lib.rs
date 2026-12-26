@@ -1,6 +1,8 @@
 //! Shared TLS, URL parsing, atomic checkpoint persistence, and multi-table `TalonEngine`
 //! bootstrap helpers used by both `talonsearch-pg-cdc` and `talonsearch-mysql-cdc`.
 
+pub mod args;
+pub mod net;
 pub mod ops;
 pub mod rows;
 
@@ -17,6 +19,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use talonsearch_core::schema::IndexSchema;
 use talonsearch_core::{default_threads, TalonEngine};
+
+/// Tables, each with the index it goes to. Tables with the same engine share one.
+pub type TableEngines = Vec<(TableMapping, Arc<TalonEngine>)>;
 
 /// Bounded default worker thread count for long-lived CDC daemons (`min(vCPUs, 2)`).
 /// Keeps steady RSS low on multi-core hosts and small VPSs; pass `--threads N` to override.
@@ -225,67 +230,6 @@ pub fn parse_db_url(
     Ok(parsed)
 }
 
-/// Parses an optional `--flag[=true|false|1|0]` CLI boolean value.
-pub fn parse_bool_flag(inline_val: Option<&str>, flag_name: &str) -> bool {
-    match inline_val {
-        None => true,
-        Some(v) if v.eq_ignore_ascii_case("true") || v == "1" => true,
-        Some(v) if v.eq_ignore_ascii_case("false") || v == "0" => false,
-        Some(other) => {
-            eprintln!("invalid boolean value for {flag_name}: {other}");
-            std::process::exit(2);
-        }
-    }
-}
-
-/// The flags of a command line, read one at a time as `--flag value` or `--flag=value`. A value that
-/// is missing or malformed ends the program with status 2.
-#[derive(Debug)]
-pub struct Flags {
-    args: std::vec::IntoIter<String>,
-    flag: String,
-    inline: Option<String>,
-}
-
-impl Flags {
-    /// `args` starts after the program's name.
-    pub fn new(args: Vec<String>) -> Self {
-        Self { args: args.into_iter(), flag: String::new(), inline: None }
-    }
-
-    /// Moves to the next flag and returns its name.
-    pub fn next_flag(&mut self) -> Option<String> {
-        let arg = self.args.next()?;
-        (self.flag, self.inline) = match arg.split_once('=') {
-            Some((flag, value)) => (flag.to_owned(), Some(value.to_owned())),
-            None => (arg, None),
-        };
-        Some(self.flag.clone())
-    }
-
-    /// The current flag's value.
-    pub fn value(&mut self) -> String {
-        self.inline.take().or_else(|| self.args.next()).unwrap_or_else(|| {
-            eprintln!("missing value for {}", self.flag);
-            std::process::exit(2);
-        })
-    }
-
-    /// The current flag's value as a number.
-    pub fn number<T: std::str::FromStr>(&mut self) -> T {
-        let v = self.value();
-        v.parse().unwrap_or_else(|_| {
-            eprintln!("invalid {}: {v}", self.flag);
-            std::process::exit(2);
-        })
-    }
-
-    /// Whether the current flag is on; see `parse_bool_flag`.
-    pub fn is_on(&self) -> bool {
-        parse_bool_flag(self.inline.as_deref(), &self.flag)
-    }
-}
-
 #[derive(Debug)]
 struct NoCertVerifier;
 
@@ -480,7 +424,7 @@ pub fn open_mapping_file(
     base_dir: &Path,
     mapping_path: &Path,
     schema_path: Option<&Path>,
-) -> io::Result<Vec<(TableMapping, Arc<TalonEngine>)>> {
+) -> io::Result<TableEngines> {
     let raw = fs::read_to_string(mapping_path)?;
     let mappings: Vec<TableMapping> =
         if raw.trim_start().starts_with('[') { parse_json(&raw)? } else { vec![parse_json(&raw)?] };

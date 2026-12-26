@@ -5,17 +5,14 @@
 
 use crate::{mysql_kind, BinlogCheckpoint, MysqlCdcProcessor, TableMapping};
 use ring::digest;
-use rustls::pki_types::ServerName;
-use rustls::{ClientConnection, StreamOwned};
 use std::borrow::Cow;
-use std::io::{self, BufReader, Read, Write};
-use std::net::TcpStream;
+use std::io::{self, Read, Write};
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::time::Duration;
+use talonsearch_cdc_common::net::{keep_connected, DbStream};
 use talonsearch_cdc_common::{
-    build_tls_config, connect_tcp, is_connection_error, parse_db_url, validate_backfill_where,
-    Column, ColumnKind, RowLayout,
+    connect_tcp, is_connection_error, parse_db_url, validate_backfill_where, Column, ColumnKind,
+    RowLayout,
 };
 pub use talonsearch_cdc_common::{ParsedDbUrl as ParsedMysqlUrl, SslMode};
 use talonsearch_core::doc::DocInput;
@@ -108,40 +105,6 @@ pub fn caching_sha2_password_token(password: &str, scramble: &[u8]) -> Vec<u8> {
     ctx.update(scramble);
     let mask = ctx.finish();
     stage1.as_ref().iter().zip(mask.as_ref()).map(|(&a, &b)| a ^ b).collect()
-}
-
-enum Transport {
-    Plain(TcpStream),
-    Tls(Box<StreamOwned<ClientConnection, TcpStream>>),
-    Closed,
-}
-
-impl Read for Transport {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        match self {
-            Self::Plain(s) => s.read(buf),
-            Self::Tls(s) => s.read(buf),
-            Self::Closed => Err(io::Error::new(io::ErrorKind::NotConnected, "closed transport")),
-        }
-    }
-}
-
-impl Write for Transport {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        match self {
-            Self::Plain(s) => s.write(buf),
-            Self::Tls(s) => s.write(buf),
-            Self::Closed => Err(io::Error::new(io::ErrorKind::NotConnected, "closed transport")),
-        }
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        match self {
-            Self::Plain(s) => s.flush(),
-            Self::Tls(s) => s.flush(),
-            Self::Closed => Ok(()),
-        }
-    }
 }
 
 struct HandshakeV10 {
@@ -240,7 +203,7 @@ fn parse_err_packet(pkt: &[u8]) -> io::Error {
 }
 
 struct MysqlConn {
-    reader: BufReader<Transport>,
+    stream: DbStream,
     is_tls: bool,
     deprecate_eof: bool,
     server_version: String,
@@ -254,7 +217,7 @@ impl MysqlConn {
         tcp.set_write_timeout(Some(Duration::from_secs(30)))?;
 
         let mut conn = Self {
-            reader: BufReader::with_capacity(64 * 1024, Transport::Plain(tcp)),
+            stream: DbStream::plain(tcp),
             is_tls: false,
             deprecate_eof: false,
             server_version: String::new(),
@@ -303,23 +266,8 @@ impl MysqlConn {
             seq = seq.wrapping_add(1);
             conn.write_packet(seq, &ssl_req)?;
 
-            let tls_cfg = build_tls_config(cfg.ssl_mode, cfg.ssl_root_cert.as_deref())?;
-            let server_name = ServerName::try_from(cfg.host.clone()).map_err(|_| {
-                io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    format!("invalid TLS host {}", cfg.host),
-                )
-            })?;
-            let plain = match std::mem::replace(conn.reader.get_mut(), Transport::Closed) {
-                Transport::Plain(s) => s,
-                Transport::Tls(_) | Transport::Closed => unreachable!(),
-            };
-            let client_conn = ClientConnection::new(tls_cfg, server_name)
-                .map_err(|e| io::Error::other(e.to_string()))?;
-            conn.reader = BufReader::with_capacity(
-                64 * 1024,
-                Transport::Tls(Box::new(StreamOwned::new(client_conn, plain))),
-            );
+            let root_cert = cfg.ssl_root_cert.as_deref();
+            conn.stream = conn.stream.start_tls(&cfg.host, cfg.ssl_mode, root_cert)?;
             conn.is_tls = true;
         }
 
@@ -415,7 +363,7 @@ impl MysqlConn {
             let mut hdr = [0u8; 4];
             if first_chunk && allow_idle_timeout {
                 loop {
-                    match self.reader.read(&mut hdr[..1]) {
+                    match self.stream.read(&mut hdr[..1]) {
                         Ok(0) => {
                             return Err(io::Error::new(
                                 io::ErrorKind::UnexpectedEof,
@@ -433,9 +381,9 @@ impl MysqlConn {
                         Err(e) => return Err(e),
                     }
                 }
-                self.reader.read_exact(&mut hdr[1..])?;
+                self.stream.read_exact(&mut hdr[1..])?;
             } else {
-                self.reader.read_exact(&mut hdr)?;
+                self.stream.read_exact(&mut hdr)?;
             }
             first_chunk = false;
             let len =
@@ -444,7 +392,7 @@ impl MysqlConn {
             let start = assembled.len();
             assembled.resize(start + len, 0);
             if len > 0 {
-                self.reader.read_exact(&mut assembled[start..])?;
+                self.stream.read_exact(&mut assembled[start..])?;
             }
             if len < MAX_PACKET_PAYLOAD {
                 break;
@@ -460,7 +408,7 @@ impl MysqlConn {
 
     fn write_packet(&mut self, mut seq: u8, payload: &[u8]) -> io::Result<()> {
         let mut offset = 0usize;
-        let stream = self.reader.get_mut();
+        let stream = &mut self.stream;
         loop {
             let chunk_len = (payload.len() - offset).min(MAX_PACKET_PAYLOAD);
             let hdr = [
@@ -797,11 +745,7 @@ pub fn query_rows(
 ) -> io::Result<()> {
     let mut conn = MysqlConn::connect(cfg)?;
     // A query may think for longer than the replication read timeout before its first row.
-    match conn.reader.get_ref() {
-        Transport::Plain(s) => s.set_read_timeout(None)?,
-        Transport::Tls(s) => s.get_ref().set_read_timeout(None)?,
-        Transport::Closed => {}
-    }
+    conn.stream.set_read_timeout(None)?;
     conn.exec_cmd(SQL_UTC)?;
     conn.exec_cmd("SET SESSION TRANSACTION READ ONLY")?;
     conn.query_text_stream(sql, on_row).map(|_| ())
@@ -812,7 +756,7 @@ fn introspect_table_columns(
     processor: &mut MysqlCdcProcessor,
 ) -> io::Result<()> {
     let mappings: Vec<(String, String)> =
-        processor.mappings().iter().map(|m| (m.schema.clone(), m.table.clone())).collect();
+        processor.targets.mappings().iter().map(|m| (m.schema.clone(), m.table.clone())).collect();
     for (schema, table) in mappings {
         validate_sql_ident(&schema, "schema")?;
         validate_sql_ident(&table, "table")?;
@@ -856,12 +800,12 @@ fn run_consistent_backfill(
     conn.exec_cmd("SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ")?;
     conn.exec_cmd("START TRANSACTION WITH CONSISTENT SNAPSHOT")?;
 
-    let mappings: Vec<TableMapping> = processor.mappings().to_vec();
+    let mappings: Vec<TableMapping> = processor.targets.mappings().to_vec();
     for m in &mappings {
         validate_sql_ident(&m.schema, "schema")?;
         validate_sql_ident(&m.table, "table")?;
         let label = format!("{}.{}", m.schema, m.table);
-        let reader = processor.reader_for_table(&m.schema, &m.table).ok_or_else(|| {
+        let (reader, engine_idx) = processor.targets.table(&label).ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::InvalidInput,
                 format!("no mapping registered for {label}"),
@@ -891,10 +835,7 @@ fn run_consistent_backfill(
         let names: Vec<String> = select.iter().map(|c| quote_mysql_ident(&c.name)).collect();
         let sql =
             format!("SELECT {} FROM `{}`.`{}`{where_sql}", names.join(", "), m.schema, m.table);
-        let target_eng = processor
-            .engine_for_table(&m.schema, &m.table)
-            .cloned()
-            .unwrap_or_else(|| Arc::clone(processor.engine()));
+        let target_eng = &processor.targets.engines()[engine_idx];
 
         let mut batch: Vec<DocInput> = Vec::with_capacity(BACKFILL_SEGMENT_BATCH);
         let mut backfilled_here: u64 = 0;
@@ -923,7 +864,7 @@ fn run_consistent_backfill(
     }
 
     conn.exec_cmd("COMMIT")?;
-    processor.compact_all(threads)?;
+    processor.targets.compact_all(threads)?;
     processor.record_checkpoint(snap_ckpt.clone())?;
     Ok(snap_ckpt)
 }
@@ -1001,7 +942,7 @@ fn run_replication_session(
                         && processor.stats.commits > last_compacted_commit
                         && processor.stats.commits.is_multiple_of(every)
                     {
-                        processor.compact_all_tiered(cfg.threads)?;
+                        processor.targets.compact_all_tiered(cfg.threads)?;
                         last_compacted_commit = processor.stats.commits;
                     }
                 }
@@ -1027,41 +968,24 @@ pub fn run_replication_stream(
 ) -> io::Result<()> {
     let mut did_backfill = false;
     let mut printed_ready = false;
-    let mut attempts: u32 = 0;
-    let max_backoff = cfg.reconnect_max_ms.max(250);
-
-    loop {
-        let commits_before = processor.stats.commits;
-        match run_replication_session(
-            cfg,
-            processor,
-            &mut did_backfill,
-            &mut printed_ready,
-            on_stream,
-        ) {
-            Ok(()) => return Ok(()),
-            Err(e) => {
-                if !is_connection_error(&e) || cfg.max_reconnects == Some(0) {
-                    return Err(e);
-                }
-                if processor.stats.commits > commits_before {
-                    attempts = 0;
-                }
-                attempts = attempts.saturating_add(1);
-                if let Some(limit) = cfg.max_reconnects {
-                    if attempts > limit {
-                        return Err(e);
-                    }
-                }
-                let exp = attempts.saturating_sub(1).min(10);
-                let delay_ms = (500u64.saturating_mul(1u64 << exp)).min(max_backoff);
-                eprintln!(
-                    "talonsearch-mysql-cdc: transient error ({e}); reconnecting in {delay_ms} ms (attempt {attempts})..."
-                );
-                std::thread::sleep(Duration::from_millis(delay_ms));
-            }
-        }
-    }
+    keep_connected(
+        "talonsearch-mysql-cdc",
+        cfg.reconnect_max_ms,
+        cfg.max_reconnects,
+        is_connection_error,
+        |got_somewhere| {
+            let before = processor.stats.commits;
+            let ended = run_replication_session(
+                cfg,
+                processor,
+                &mut did_backfill,
+                &mut printed_ready,
+                on_stream,
+            );
+            *got_somewhere = processor.stats.commits > before;
+            ended
+        },
+    )
 }
 
 #[cfg(test)]
@@ -1072,7 +996,8 @@ mod tests {
         EVENT_XID, MYSQL_TYPE_LONG, MYSQL_TYPE_VARCHAR,
     };
     use std::fs;
-    use std::net::TcpListener;
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::Arc;
     use talonsearch_core::parser::parse_query;
     use talonsearch_core::schema::IndexSchema;
     use talonsearch_core::TalonEngine;
@@ -1322,9 +1247,8 @@ mod tests {
             soft_delete_col: None,
             soft_delete_value: None,
         };
-        let mut proc = MysqlCdcProcessor::new(
-            Arc::clone(&eng),
-            vec![map],
+        let mut proc = MysqlCdcProcessor::new_multi(
+            vec![(map, Arc::clone(&eng))],
             Some(root.join("binlog.checkpoint")),
         )
         .unwrap();

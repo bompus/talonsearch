@@ -7,18 +7,15 @@ use crate::{pg_kind, CdcProcessor, TableMapping};
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
 use ring::{digest, hmac, pbkdf2};
-use rustls::pki_types::ServerName;
-use rustls::{ClientConnection, StreamOwned};
 use std::borrow::Cow;
-use std::io::{self, BufReader, Read, Write};
-use std::net::TcpStream;
+use std::io::{self, Read, Write};
 use std::num::NonZeroU32;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use talonsearch_cdc_common::net::{keep_connected, DbStream as PgStream};
 use talonsearch_cdc_common::{
-    build_tls_config, connect_tcp, is_connection_error, parse_db_url, validate_backfill_where,
-    Column, RowReader,
+    connect_tcp, is_connection_error, parse_db_url, validate_backfill_where, Column, RowReader,
 };
 pub use talonsearch_cdc_common::{ParsedDbUrl as ParsedPgUrl, SslMode};
 use talonsearch_core::doc::DocInput;
@@ -66,65 +63,6 @@ pub struct PgReplConfig {
 pub struct ServerIdentity {
     pub system: String,
     pub timeline: u32,
-}
-
-enum PgTransport {
-    Plain(TcpStream),
-    Tls(Box<StreamOwned<ClientConnection, TcpStream>>),
-}
-
-impl Read for PgTransport {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        match self {
-            Self::Plain(s) => s.read(buf),
-            Self::Tls(s) => s.read(buf),
-        }
-    }
-}
-
-impl Write for PgTransport {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        match self {
-            Self::Plain(s) => s.write(buf),
-            Self::Tls(s) => s.write(buf),
-        }
-    }
-    fn flush(&mut self) -> io::Result<()> {
-        match self {
-            Self::Plain(s) => s.flush(),
-            Self::Tls(s) => s.flush(),
-        }
-    }
-}
-
-struct PgStream(BufReader<PgTransport>);
-
-impl PgStream {
-    fn new(transport: PgTransport) -> Self {
-        Self(BufReader::with_capacity(64 * 1024, transport))
-    }
-
-    fn set_read_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
-        match self.0.get_ref() {
-            PgTransport::Plain(s) => s.set_read_timeout(timeout),
-            PgTransport::Tls(s) => s.get_ref().set_read_timeout(timeout),
-        }
-    }
-}
-
-impl Read for PgStream {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        self.0.read(buf)
-    }
-}
-
-impl Write for PgStream {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.0.get_mut().write(buf)
-    }
-    fn flush(&mut self) -> io::Result<()> {
-        self.0.get_mut().flush()
-    }
 }
 
 /// Validates a PostgreSQL identifier used in SQL/replication commands (`slot`, `publication`, table/column).
@@ -507,31 +445,21 @@ fn connect_pg(cfg: &PgReplConfig, replication: bool) -> io::Result<PgStream> {
     tcp.set_nodelay(true)?;
     tcp.set_read_timeout(Some(Duration::from_secs(30)))?;
 
-    let mut stream = match cfg.ssl_mode {
-        SslMode::Disable => PgStream::new(PgTransport::Plain(tcp)),
-        SslMode::Prefer | SslMode::Require | SslMode::NoVerify => {
-            let mut tcp = tcp;
-            tcp.write_all(&PG_SSL_REQUEST)?;
-            tcp.flush()?;
-            let mut resp = [0u8; 1];
-            tcp.read_exact(&mut resp)?;
-            if resp[0] == b'S' {
-                let tls_cfg = build_tls_config(cfg.ssl_mode, cfg.ssl_root_cert.as_deref())?;
-                let server_name = ServerName::try_from(cfg.host.clone()).map_err(|e| {
-                    io::Error::new(io::ErrorKind::InvalidInput, format!("invalid TLS host: {e}"))
-                })?;
-                let conn = ClientConnection::new(tls_cfg, server_name).map_err(io::Error::other)?;
-                PgStream::new(PgTransport::Tls(Box::new(StreamOwned::new(conn, tcp))))
-            } else if matches!(cfg.ssl_mode, SslMode::Require | SslMode::NoVerify) {
-                return Err(io::Error::new(
-                    io::ErrorKind::ConnectionRefused,
-                    "PostgreSQL server rejected TLS",
-                ));
-            } else {
-                PgStream::new(PgTransport::Plain(tcp))
-            }
+    let mut stream = PgStream::plain(tcp);
+    if cfg.ssl_mode != SslMode::Disable {
+        stream.write_all(&PG_SSL_REQUEST)?;
+        stream.flush()?;
+        let mut resp = [0u8; 1];
+        stream.read_exact(&mut resp)?;
+        if resp[0] == b'S' {
+            stream = stream.start_tls(&cfg.host, cfg.ssl_mode, cfg.ssl_root_cert.as_deref())?;
+        } else if cfg.ssl_mode != SslMode::Prefer {
+            return Err(io::Error::new(
+                io::ErrorKind::ConnectionRefused,
+                "PostgreSQL server rejected TLS",
+            ));
         }
-    };
+    }
 
     let startup = encode_startup_message(&cfg.user, &cfg.database, replication);
     stream.write_all(&startup)?;
@@ -814,11 +742,6 @@ pub fn is_retryable_stream_error(err: &io::Error) -> bool {
     false
 }
 
-fn next_backoff_ms(cur_ms: u64, max_ms: u64) -> u64 {
-    let cap = max_ms.max(500);
-    cur_ms.saturating_mul(2).min(cap)
-}
-
 fn backfill_table(
     sql_stream: &mut PgStream,
     m: &TableMapping,
@@ -826,20 +749,14 @@ fn backfill_table(
     processor: &mut CdcProcessor,
 ) -> io::Result<u64> {
     let label = format!("{}.{}", m.schema, m.table);
-    let reader = processor.reader_for_table(&m.schema, &m.table).ok_or_else(|| {
+    let (reader, engine_idx) = processor.targets.table(&label).ok_or_else(|| {
         io::Error::new(io::ErrorKind::InvalidInput, format!("no mapping registered for {label}"))
     })?;
     let have = query_table_columns(sql_stream, m)?;
     let select = reader.select_list(&label, &have, false)?;
     let layout = reader.layout(&label, &select, false)?;
     let copy_sql = build_backfill_copy_sql(m, &select)?;
-    let target_engine =
-        Arc::clone(processor.engine_for_table(&m.schema, &m.table).ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("no TalonEngine registered for {}.{}", m.schema, m.table),
-            )
-        })?);
+    let target_engine = &processor.targets.engines()[engine_idx];
     write_simple_query(sql_stream, &copy_sql)?;
 
     // Stream directly into immutable sorted L1 segments (zero WAL write, zero L0 memtable, zero JSONL).
@@ -954,7 +871,7 @@ fn run_snapshot_backfill(
         }
     }
 
-    let mappings = processor.mappings().to_vec();
+    let mappings = processor.targets.mappings().to_vec();
     let threads = cfg.threads.max(1);
     let mut total_loaded = 0u64;
     for m in &mappings {
@@ -967,11 +884,11 @@ fn run_snapshot_backfill(
     let _ = sql_stream.flush();
 
     if total_loaded > 0 {
-        processor.compact_all(threads)?;
+        processor.targets.compact_all(threads)?;
         processor.stats.backfilled += total_loaded;
         eprintln!(
             "talonsearch-pg-cdc: backfilled {total_loaded} docs across {} engine(s) in {:.1} ms",
-            processor.engines().len(),
+            processor.targets.engines().len(),
             started.elapsed().as_secs_f64() * 1000.0,
         );
     }
@@ -1003,46 +920,26 @@ pub fn run_replication_stream(
 
     let mut backfill_done = processor.last_lsn() > 0;
     let mut commits_total = 0u64;
-    let mut backoff_ms = 500u64;
-    let mut reconnects = 0u32;
     let mut slot_seen = None;
-
-    loop {
-        let session_started = Instant::now();
-        let commits_before = commits_total;
-        match run_replication_session(
-            cfg,
-            processor,
-            &mut backfill_done,
-            &mut commits_total,
-            &mut slot_seen,
-            on_stream,
-        ) {
-            Ok(()) => return Ok(()),
-            Err(e) => {
-                if !is_retryable_stream_error(&e) {
-                    return Err(e);
-                }
-                if let Some(max_r) = cfg.max_reconnects {
-                    if reconnects >= max_r {
-                        return Err(e);
-                    }
-                }
-                if commits_total > commits_before
-                    || session_started.elapsed() >= Duration::from_secs(5)
-                {
-                    backoff_ms = 500;
-                    reconnects = 0;
-                }
-                reconnects = reconnects.saturating_add(1);
-                eprintln!(
-                    "talonsearch-pg-cdc: transient stream disconnect ({e}); reconnecting in {backoff_ms} ms (attempt {reconnects})"
-                );
-                std::thread::sleep(Duration::from_millis(backoff_ms));
-                backoff_ms = next_backoff_ms(backoff_ms, cfg.reconnect_max_ms);
-            }
-        }
-    }
+    keep_connected(
+        "talonsearch-pg-cdc",
+        cfg.reconnect_max_ms,
+        cfg.max_reconnects,
+        is_retryable_stream_error,
+        |got_somewhere| {
+            let before = commits_total;
+            let ended = run_replication_session(
+                cfg,
+                processor,
+                &mut backfill_done,
+                &mut commits_total,
+                &mut slot_seen,
+                on_stream,
+            );
+            *got_somewhere = commits_total > before;
+            ended
+        },
+    )
 }
 
 /// Fails when the slot was dropped or recreated since `saved`, or since this process first saw it
@@ -1314,7 +1211,7 @@ fn run_replication_session(
                             *commits_total += processor.stats.commits - prev_commits;
                             if let Some(every) = cfg.compact_every {
                                 if every > 0 && (*commits_total).is_multiple_of(every) {
-                                    processor.compact_all_tiered(cfg.threads.max(1))?;
+                                    processor.targets.compact_all_tiered(cfg.threads.max(1))?;
                                 }
                             }
                             send_standby_ack(&mut stream, written_lsn, processor.last_lsn())?;
@@ -1339,7 +1236,7 @@ fn run_replication_session(
                         // When no transaction is open and no ops are buffered, advance the durable
                         // checkpoint to `wal_end` so PostgreSQL can recycle WAL even while mapped
                         // tables are idle on a busy primary.
-                        if processor.is_idle() && wal_end > processor.last_lsn() {
+                        if processor.targets.is_idle() && wal_end > processor.last_lsn() {
                             processor.record_checkpoint(wal_end)?;
                         }
                         written_lsn = written_lsn.max(processor.last_lsn());
@@ -1415,8 +1312,6 @@ mod tests {
         ] {
             assert_eq!(is_slot_lost(&io::Error::other(msg)), lost, "{msg}");
         }
-        assert_eq!(next_backoff_ms(500, 30_000), 1_000);
-        assert_eq!(next_backoff_ms(20_000, 30_000), 30_000);
 
         // G2: backfill_where + soft_delete_col COPY SQL generation & validation
         let sample_map = TableMapping {
