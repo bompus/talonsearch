@@ -647,7 +647,7 @@ fn open_session(cfg: &PgReplConfig, writable: bool) -> io::Result<PgStream> {
     // A query may think for longer than the replication read timeout before its first row.
     stream.set_read_timeout(None)?;
     if let Some(want) = &cfg.expect_server {
-        expect_server(&mut stream, IDENTIFY_BY_QUERY, want)?;
+        expect_server(&mut stream, IDENTIFY_BY_QUERY, want).map_err(|e| missing_right(cfg, e))?;
     }
     if !writable {
         write_simple_query(&mut stream, "SET default_transaction_read_only = on")?;
@@ -684,6 +684,28 @@ fn read_rows(
             _ => {}
         }
     }
+}
+
+/// Says how to give back the right to a function that everyone has by default (42501: no permission).
+fn missing_right(cfg: &PgReplConfig, e: io::Error) -> io::Error {
+    let text = e.to_string();
+    if !text.contains("(42501)") {
+        return e;
+    }
+    let after = text.rsplit_once("function ").map_or("", |(_, name)| name);
+    let function = after.split(|c: char| !c.is_ascii_alphanumeric() && c != '_').next();
+    let function = function.filter(|f| !f.is_empty()).unwrap_or("pg_control_system");
+    // The arguments are part of the name.
+    let args = if function == "pg_walfile_name" { "pg_lsn" } else { "" };
+    io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        format!(
+            "the role {} may not run {function}(), which tells whether a connection reached the server that is followed. As a superuser in the database {}, run: GRANT EXECUTE ON FUNCTION {function}({args}) TO {}",
+            cfg.user,
+            cfg.database,
+            quote_pg_ident(&cfg.user)
+        ),
+    )
 }
 
 /// The OID of a table, which another one of the same name does not have.

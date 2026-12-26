@@ -257,6 +257,12 @@ describe.skipIf(!PG_BIN)("PostgreSQL, rare cases", () => {
       db.exec("INSERT INTO shared VALUES (3, 'Later')");
       await both("Later", "New");
 
+      // Until the read table is noted, a stop would only make it read once more.
+      const file = path.join(two, "talonsearch-data/.shared.fill");
+      const isNoted = async (): Promise<boolean> =>
+        /^[0-9a-f]{16} [0-9a-f]{16} [0-9]+$/.test(fs.readFileSync(file, "utf8"));
+      await until("the position", isNoted);
+
       // Swapped, with rows that were never sent under this name. The last change of the old table comes
       // after the new one has been read by the server that was away, which must not take it.
       await second.stop();
@@ -266,12 +272,11 @@ describe.skipIf(!PG_BIN)("PostgreSQL, rare cases", () => {
       db.exec("ALTER TABLE shared_new RENAME TO shared");
       db.exec("ALTER PUBLICATION shared ADD TABLE shared");
       db.exec("INSERT INTO shared VALUES (6, 'Then')");
-      const file = path.join(two, "talonsearch-data/.shared.fill");
-      expect(fs.readFileSync(file, "utf8")).toMatch(/^[0-9a-f]{16} [0-9a-f]{16} [0-9]+$/);
       second = start("talonsearch", ["serve"], two, db.url);
       await both("Swapped", "Then");
       db.exec("INSERT INTO shared VALUES (7, 'Yet more')");
       await both("Swapped", "Then", "Yet more");
+      await until("the position", isNoted);
 
       // A file from before the ID was saved goes on without reading the table.
       await second.stop();
@@ -279,10 +284,39 @@ describe.skipIf(!PG_BIN)("PostgreSQL, rare cases", () => {
       second = start("talonsearch", ["serve"], two, db.url);
       await second.says("following changes");
       expect(second.log()).not.toContain("filled from");
-      expect(fs.readFileSync(file, "utf8")).toMatch(/^[0-9a-f]{16} [0-9a-f]{16} [0-9]+$/);
+      expect(await isNoted()).toBe(true);
     } finally {
       await first.stop();
       await second.stop();
     }
   }, 60_000);
+
+  test("a missing right is named, with the statement that gives it", async () => {
+    db.exec("CREATE DATABASE strict");
+    const url = db.url.replace(/postgres$/, "strict");
+    const exec = (sql: string) => pgRun("psql", [url, "-qAtv", "ON_ERROR_STOP=1", "-c", sql]);
+    exec("CREATE TABLE guarded (id int PRIMARY KEY, title text)");
+    exec("INSERT INTO guarded VALUES (1, 'Row')");
+    exec('CREATE ROLE "search-reader" LOGIN REPLICATION');
+    exec('GRANT SELECT ON guarded TO "search-reader"');
+    exec("CREATE PUBLICATION guarded FOR TABLE guarded");
+    exec("REVOKE EXECUTE ON FUNCTION pg_control_system() FROM PUBLIC");
+    exec("REVOKE EXECUTE ON FUNCTION pg_walfile_name(pg_lsn) FROM PUBLIC");
+    const dir = served("guarded", "guarded");
+    const reader = url.replace("//app", "//search-reader");
+    let p = start("talonsearch", ["serve"], dir, reader);
+    try {
+      for (const name of ["pg_control_system", "pg_walfile_name"]) {
+        await until(p.log, async () => p.process.exitCode !== null);
+        const [grant] = /GRANT EXECUTE ON FUNCTION .* TO "search-reader"/.exec(p.log()) ?? [];
+        expect(grant).toContain(name);
+        exec(grant ?? "");
+        p = start("talonsearch", ["serve"], dir, reader);
+      }
+      await p.says("following changes");
+      expect(titles(dir, "guarded")).toEqual(["Row"]);
+    } finally {
+      await p.stop();
+    }
+  }, 30_000);
 });
