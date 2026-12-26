@@ -794,10 +794,22 @@ fn introspect_table_columns(
                 let mut types = Vec::with_capacity(rows.len());
                 let mut unsigned = Vec::with_capacity(rows.len());
                 let mut labels = Vec::with_capacity(rows.len());
+                let label = format!("{schema}.{table}");
+                let id_name = processor.targets.table(&label).map(|(r, _)| r.id_name().to_owned());
                 for r in rows {
                     let cname = r.first().and_then(Clone::clone).unwrap_or_default();
                     let raw_type = r.get(1).and_then(|o| o.as_deref()).unwrap_or("");
                     let ctype_low = raw_type.to_ascii_lowercase();
+                    let is_id = id_name.as_ref().is_some_and(|id| id.eq_ignore_ascii_case(&cname));
+                    if is_id && ctype_low.starts_with("binary") {
+                        // The binlog leaves zero bytes at the end out, and a query does not.
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            format!(
+                                "{label}: the ID column {cname} is {raw_type}, whose values differ between a copy and a change; use a column of another type, such as varbinary or varchar"
+                            ),
+                        ));
+                    }
                     cols.push(cname);
                     unsigned.push(ctype_low.contains("unsigned"));
                     labels.push(parse_labels(raw_type));

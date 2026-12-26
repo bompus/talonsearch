@@ -42,6 +42,8 @@ Example `mapping.json` (single object or array; leave out every `*_col` to use t
 
 Like the PostgreSQL program above, this is what `talonsearch serve` does for you, as a separate process with the same `mapping.json`.
 
+The ID cannot be a `BINARY(n)` column: the binlog leaves out zero bytes at the end of a value and a query does not, so a delete could miss its row. The program refuses such a table; `VARBINARY` and text work.
+
 `talonsearch-mysql-cdc` streams MySQL 5.7/8.x and MariaDB 10.x/11.x row-based binlogs (`binlog_format = ROW`, `binlog_row_image = FULL`) in pure Rust with `mysql_native_password` + `caching_sha2_password` auth, `rustls` TLS, automatic `INFORMATION_SCHEMA` column and `ENUM` label introspection, consistent-snapshot `--backfill`, per-table `index_dir` isolation, soft-delete rules, bounded reconnect backoff, `min(vCPUs, 2)` default threads, and WAL-synced `binlog.checkpoint` resume (`MYSQL_URL` and `MYSQL_*` env vars supported):
 
 ```bash

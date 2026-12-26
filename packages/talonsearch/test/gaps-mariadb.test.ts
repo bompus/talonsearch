@@ -354,4 +354,15 @@ describe.skipIf(!MARIADB_DIR)("MariaDB, rare cases", () => {
       await p.stop();
     }
   }, 60_000);
+
+  test("a BINARY column is refused as the ID", async () => {
+    db.exec("CREATE TABLE padded (id binary(4) PRIMARY KEY, title text)");
+    db.exec("INSERT INTO padded VALUES ('ab', 'Row')");
+    const dir = project("gaps-padded");
+    const args = [...follower(dir, db.url, "padded"), "--backfill"];
+    const p = start("talonsearch-mysql-cdc", args, dir);
+    await until("the end", async () => p.process.exitCode !== null);
+    expect(p.process.exitCode).not.toBe(0);
+    expect(p.log()).toContain("shop.padded: the ID column id is binary(4)");
+  }, 30_000);
 });
