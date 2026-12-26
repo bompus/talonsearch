@@ -296,7 +296,7 @@ final class TalonNativeIndex
             $hits = [];
             for ($i = 0; $i < $n; $i++) {
                 $hits[] = [
-                    'id' => (int) $this->fastIds[$i],
+                    'id' => JsonBatches::unsigned((int) $this->fastIds[$i]),
                     'score' => (float) $this->fastScores[$i],
                 ];
             }
@@ -366,10 +366,11 @@ final class TalonNativeIndex
     /**
      * Finds the IDs of all documents that a search matches, for a database that filters, sorts and pages
      * them itself. They are all there unless you set `limit`. Numbers rise; text IDs have no order.
+     * A number above PHP_INT_MAX comes as text.
      *
      * @param string|array<string, mixed> $query a search as text, or a structured one: `['kind' => ...]`
      * @param array<string, mixed> $options filter, exclude_terms, field_weights, correct_typos, strict_syntax, limit
-     * @return array{ids: list<int>|list<string>, total_hits: int, corrected?: list<array{word: string, taken_for: string}>}
+     * @return array{ids: list<int|string>, total_hits: int, corrected?: list<array{word: string, taken_for: string}>}
      */
     public function searchIds(string|array $query, array $options = []): array
     {
@@ -566,7 +567,7 @@ final class TalonNativeIndex
             $this->ffi->talon_free_str($ptr);
         }
         /** @var array<string, mixed> $decoded */
-        $decoded = json_decode($raw, true, 512, JSON_THROW_ON_ERROR);
+        $decoded = JsonBatches::decode($raw);
         if (!($decoded['ok'] ?? false)) {
             $err = is_string($decoded['error'] ?? null) ? $decoded['error'] : 'unknown TalonSearch error';
             throw new RuntimeException($err);

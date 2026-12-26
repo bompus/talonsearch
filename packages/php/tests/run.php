@@ -324,6 +324,27 @@ try {
             $emb->upsert(['id' => 10, 'title' => 'Embedded PHP', 'body' => 'Zero IPC native search']);
             assertTrue(($emb->search('embedded')['hits'][0]['id'] ?? 0) === 10, 'embedded upsert+search');
 
+            // PHP has no integer for the upper half of the IDs, which come as exact text.
+            $large = [PHP_INT_MAX, '9223372036854775808', '18446744073709551615'];
+            foreach ($large as $id) {
+                $emb->upsert(['id' => $id, 'title' => 'gigantic']);
+                $http->upsert('articles', ['id' => $id, 'title' => 'gigantic']);
+            }
+            $hitIds = static fn(array $found): array => array_column($found['hits'], 'id');
+            foreach ([
+                'FFI' => $emb->searchIds('gigantic')['ids'],
+                'HTTP' => $http->searchIds('articles', 'gigantic')['ids'],
+                'FFI hits without JSON' => $hitIds($emb->search('gigantic', ['sort_by' => 'id_asc'])),
+                'FFI hits with JSON' => $hitIds($emb->search('gigantic', ['sort_by' => 'id_asc', 'limit' => 257])),
+                'HTTP hits' => $hitIds($http->search('articles', 'gigantic', ['sort_by' => 'id_asc'])),
+                'FFI documents' => array_column($emb->getDocs($large), 'id'),
+                'HTTP documents' => array_column($http->getDocs('articles', $large), 'id'),
+            ] as $where => $got) {
+                assertTrue($got === $large, "{$where}: large IDs " . json_encode($got));
+            }
+            $emb->delete($large);
+            $http->delete('articles', $large);
+
             // Up to 256 hits come without JSON.
             $emb->upsert(array_map(static fn(int $i): array => ['id' => $i, 'title' => 'alpha', 'year' => 2000 + $i * 7 % 5], range(1, 39)));
             foreach (['id_asc' => 1, 'id_desc' => 39, 'year_desc' => 2, 'year_asc' => 5] as $order => $first) {

@@ -54,7 +54,7 @@ $rows = $pdo->prepare('SELECT * FROM articles WHERE id = ANY(?::bigint[]) ORDER 
 $rows->execute(['{' . implode(',', $found['ids']) . '}']);
 ```
 
-PHP takes 16 bytes or more for each ID: with millions, set a `limit` or raise `memory_limit`. [More about it](https://github.com/bompus/talonsearch/blob/main/docs/searching.md#all-matching-ids-for-your-database).
+A numeric ID above `PHP_INT_MAX` comes as text, such as `'18446744073709551615'`, here and in hits and documents, and every method takes it like that. PHP takes 16 bytes or more for each ID: with millions, set a `limit` or raise `memory_limit`. [More about it](https://github.com/bompus/talonsearch/blob/main/docs/searching.md#all-matching-ids-for-your-database).
 
 ## Adding and changing documents
 

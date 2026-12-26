@@ -87,6 +87,18 @@ final class JsonBatches
         return json_encode(self::dropEmptyFilter($search + $given), JSON_THROW_ON_ERROR);
     }
 
+    /** An ID above PHP_INT_MAX, which PHP reads as a negative number, becomes its exact text. */
+    public static function unsigned(int $id): int|string
+    {
+        return $id < 0 ? sprintf('%u', $id) : $id;
+    }
+
+    /** Reads JSON from the engine. A whole number above PHP_INT_MAX becomes text, not a rounded float. */
+    public static function decode(string $json): mixed
+    {
+        return json_decode($json, true, 512, JSON_THROW_ON_ERROR | JSON_BIGINT_AS_STRING);
+    }
+
     /**
      * Reads what the engine packs: how many bytes of JSON follow, the JSON, then 8 bytes for each ID, low
      * byte first. Text IDs are in the JSON.
@@ -97,10 +109,12 @@ final class JsonBatches
     {
         $jsonBytes = unpack('P', $packed)[1];
         /** @var array<string, mixed> $found */
-        $found = json_decode(substr($packed, 8, $jsonBytes), true, 512, JSON_THROW_ON_ERROR);
+        $found = self::decode(substr($packed, 8, $jsonBytes));
         if (!isset($found['ids']) && ($found['ok'] ?? true)) {
             $hasIds = strlen($packed) > 8 + $jsonBytes;
-            $found['ids'] = $hasIds ? array_values(unpack('P*', $packed, 8 + $jsonBytes)) : [];
+            $ids = $hasIds ? array_values(unpack('P*', $packed, 8 + $jsonBytes)) : [];
+            // They rise, so when there are negative ones, the last is.
+            $found['ids'] = $hasIds && end($ids) < 0 ? array_map(self::unsigned(...), $ids) : $ids;
         }
         return $found;
     }

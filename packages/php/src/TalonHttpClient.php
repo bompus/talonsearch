@@ -140,10 +140,11 @@ final class TalonHttpClient
     /**
      * Finds the IDs of all documents that a search matches, for a database that filters, sorts and pages
      * them itself. They are all there unless you set `limit`. Numbers rise; text IDs have no order.
+     * A number above PHP_INT_MAX comes as text.
      *
      * @param string|array<string, mixed> $query a search as text, or a structured one: `['kind' => ...]`
      * @param array<string, mixed> $options filter, exclude_terms, field_weights, correct_typos, strict_syntax, limit
-     * @return array{ids: list<int>|list<string>, total_hits: int, corrected?: list<array{word: string, taken_for: string}>}
+     * @return array{ids: list<int|string>, total_hits: int, corrected?: list<array{word: string, taken_for: string}>}
      */
     public function searchIds(string $index, string|array $query, array $options = []): array
     {
@@ -152,7 +153,7 @@ final class TalonHttpClient
         // Text IDs always come as JSON.
         return curl_getinfo($this->curl, CURLINFO_CONTENT_TYPE) === 'application/octet-stream'
             ? JsonBatches::readIds($raw)
-            : json_decode($raw, true, 512, JSON_THROW_ON_ERROR);
+            : JsonBatches::decode($raw);
     }
 
     /**
@@ -324,7 +325,7 @@ final class TalonHttpClient
             return [];
         }
         try {
-            $decoded = json_decode($raw, true, 512, JSON_THROW_ON_ERROR);
+            $decoded = JsonBatches::decode($raw);
         } catch (\JsonException $e) {
             throw new RuntimeException('TalonSearch HTTP response was not valid JSON: ' . $e->getMessage(), 0, $e);
         }
