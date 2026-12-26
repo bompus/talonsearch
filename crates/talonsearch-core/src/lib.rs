@@ -23,6 +23,7 @@ pub mod codec;
 pub mod dict;
 pub mod doc;
 pub mod freeze;
+mod html;
 pub mod infix;
 mod ingest;
 mod maintenance;
@@ -522,7 +523,7 @@ impl TalonEngine {
             let eng = Self::open(root_dir)?;
             if !schema.is_plain() && !schema.same_document_shape(&eng.schema) {
                 return Err(invalid_input(format!(
-                    "index '{}' was created with a different `fields`, `stored`, `id_type` or `unknown_fields`; rebuild it to change them",
+                    "index '{}' was created with a different `fields`, `stored`, `html`, `id_type` or `unknown_fields`; rebuild it to change them",
                     root_dir.display()
                 )));
             }

@@ -26,6 +26,7 @@ const SCHEMA = namesOf<IndexSchema>({
   synonyms: true,
   fields: true,
   stored: true,
+  html: true,
   id_type: true,
   unknown_fields: true,
 });

@@ -44,11 +44,30 @@ products.search("@name mug", { filter: { account_id: 7, state: ["active", "new"]
 - **Large integer IDs:** an ID can be any whole number up to 2^64 - 1, but JavaScript rounds those above 9007199254740991, and two documents could then get the same one. The TypeScript clients therefore refuse larger numbers: use `id_type: "string"` and send text. `TalonHttpClient` tells the server with `Content-Type: application/json; numbers=javascript`, and the server makes the check. Send the same from your own JavaScript. Other clients can use all 64 bits, but JavaScript still rounds such IDs when it reads them in results.
 - **`id_type: "string"`:** IDs up to 512 bytes. The index keeps a 64-bit hash of each and checks for clashes; two different IDs with the same hash are refused, never mixed up. Sorting by `id_asc` or `id_desc` is not meaningful for these.
 - **Text identifiers for customers:** `tenant_id` holds whole numbers. If your account IDs are text, map them to `category` or `status`.
+- **`html`:** fields that hold HTML, see [Fields that hold HTML](#fields-that-hold-html).
 - **Loose types:** digit strings are accepted for numbers, and numbers or booleans for text, because database drivers return both.
 
 - **Clear names:** a filter field cannot read a name the engine uses for a different filter, such as `category` from `tenant_id`. Creating that index is an error.
 
 These settings are fixed when an index is created. Opening it with different ones is an error, so rebuild the index to change them.
+
+## Fields that hold HTML
+
+Texts from an editor, such as a blog post, hold tags and signs written as names: `<p class="lead">Fish &amp; chips</p>`. Without help, a search for `lead` or `amp` finds this post. Name such fields in `html`, and the index has the text that a reader sees, `Fish & chips`:
+
+```json
+{
+  "fields": { "title": "post_title", "body": "post_content" },
+  "html": ["post_title", "post_content"]
+}
+```
+
+- **Tags, comments, scripts and styles** are left out. A tag that begins a new line or block, such as `<br>`, `<p>` or `<td>`, parts the words around it. One inside a line, such as `<b>`, does not, so `<b>H</b>ello` is one word.
+- **Signs** written as a name or number, such as `&period;`, `&euro;` or `&#8217;`, become the sign.
+- **Broken HTML** is no error. What cannot be a tag stays as text: `5 < 6`.
+- **Which fields:** any of `title`, `code` and `body`, or of your fields that feed them. It works for every way in: writes, `sync`, files, databases and HTTP.
+- **What you get back:** snippets show the text without tags. Documents return it too, unless the field is also in `stored`: then you get your own HTML back. Do that if you write documents back that you read from the index, because a text that is cleaned twice loses what looked like a tag the second time, such as `<b>` in a page about HTML.
+- **Escape it like any text before you put it in a page.** `&lt;script&gt;` in a field is `<script>` in the index and in a snippet.
 
 ## Searching tags
 
@@ -101,6 +120,6 @@ In `authorize`, a missing value for any field is an error too, and so is returni
 }
 ```
 
-- `fields`, `stored`, `id_type`, `unknown_fields`: see [Your fields](#your-fields).
+- `fields`, `stored`, `html`, `id_type`, `unknown_fields`: see [Your fields](#your-fields).
 - `"stemmer"`: `"english"` (default), `"none"` (recommended for exact SKU/username/admin indexes), or any of 18 Snowball languages (`arabic`, `danish`, `dutch`, `english`, `finnish`, `french`, `german`, `greek`, `hungarian`, `italian`, `norwegian`, `portuguese`, `romanian`, `russian`, `spanish`, `swedish`, `tamil`, `turkish`). English also knows 46 irregular plurals, such as `children`, `women`, `mice` and `indices`, but not irregular verbs, such as `wrote`: use `synonyms` for those you need.
 - `"docstore_block_size"`: `4`, `8` (default), or `16` docs per compressed Zstd block to trade snippet/`getDoc` decode latency against disk size.

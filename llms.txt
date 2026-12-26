@@ -123,10 +123,11 @@ An empty source is refused unless you allow it. `filter` limits what may be dele
 - Searched: `title`, `code`, `body`. Each can join several of your fields, lists of texts included.
 - Filtered, counted in facets: `tenant_id` (whole number), `category`, `status` (text), `year` (number or ISO date). One value each, and no others. Sorting is by relevance, `year` or `id`.
 - `stored` fields are returned, never searched or filtered. Joined fields come back as `body` unless all are `stored`.
+- `"html": ["post_content"]`: searched fields that hold HTML. The index and snippets have the text a reader sees; a field also in `stored` is returned as it came. Escape snippets all the same.
 - `"id_type": "string"` accepts UUIDs. `"unknown_fields"`: `"error"` (default), `"ignore"` or `"store"`.
 - Without `fields`, documents use the engine's names; only `id` is required. Filters, `@name` queries and results use your names.
 - Filter forms: value, array, `{"not": ...}`, `{"min": .., "max": ..}` (year).
-- CSV has no types: `stored` values come back as text. Fields, `stored` and `id_type` cannot change later; rebuild.
+- CSV has no types: `stored` values come back as text. Fields, `stored`, `html` and `id_type` cannot change later; rebuild.
 
 ## Nothing Found?
 1. `search("*", { limit: 1, include_docs: true })`: are there documents, and does the word stand in a field you expect?

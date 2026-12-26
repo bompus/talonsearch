@@ -14,7 +14,7 @@ The first release.
 - **Filters:** by customer, status, category and year. A search by one customer ranks by that customer's documents alone, and one whose customer has no value is refused. Go cannot tell a nil `TenantID` from one that was left out, and then searches every customer: check it first.
 - **Spelling:** `correct_typos` searches for the nearest word when nothing has the one typed, `suggest_spelling` gives a "Did you mean", and `complete` finishes the word that someone is typing.
 - **Answers about a search:** `explain` says why it found nothing, `profile` where its time went, and `strict_syntax` what is wrong with how it was written.
-- **Your own fields:** name them as you like, store and return extra ones, and use whole numbers or text such as UUIDs as IDs.
+- **Your own fields:** name them as you like, store and return extra ones, and use whole numbers or text such as UUIDs as IDs. A field that holds HTML is searched as a reader sees it.
 - **Writes:** `upsert`, `update`, `delete`, and `sync`, which makes an index match its source. `persist` waits until earlier writes survive a power loss. A rejected document is named by position and ID.
 - **In your process:** libraries for TypeScript (Bun and Node.js), Python, PHP and Go, without other dependencies. Other processes can read an index while one writes to it.
 - **As a server:** the same over HTTP, on TCP or a Unix socket, with several indexes, batches of searches, `GET /health`, `GET /metrics` for Prometheus and `GET /slow` for slow searches.

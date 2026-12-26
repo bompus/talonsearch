@@ -150,6 +150,10 @@ pub struct IndexSchema {
     /// Extra fields kept with each document and returned with it, but not searched or filtered.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub stored: Vec<String>,
+    /// Your fields that hold HTML. The index has the text that a reader sees: no tags, and the sign
+    /// for each name such as `&amp;`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub html: Vec<String>,
     #[serde(default, skip_serializing_if = "is_default")]
     pub id_type: IdType,
     #[serde(default, skip_serializing_if = "is_default")]
@@ -180,6 +184,7 @@ impl Default for IndexSchema {
             synonyms: Vec::new(),
             fields: FieldMap::default(),
             stored: Vec::new(),
+            html: Vec::new(),
             id_type: IdType::Integer,
             unknown_fields: UnknownFields::Error,
         }
@@ -187,18 +192,20 @@ impl Default for IndexSchema {
 }
 
 impl IndexSchema {
-    /// `true` when documents use the engine's own field names and integer IDs.
+    /// `true` when documents use the engine's own field names and integer IDs, and go in as they are.
     pub fn is_plain(&self) -> bool {
         self.fields.is_empty()
             && self.stored.is_empty()
+            && self.html.is_empty()
             && self.id_type == IdType::Integer
             && self.unknown_fields == UnknownFields::Error
     }
 
-    /// `true` when `other` reads documents the same way (same mapping, IDs and stored fields).
+    /// `true` when `other` reads documents the same way (same mapping, IDs, stored and HTML fields).
     pub fn same_document_shape(&self, other: &Self) -> bool {
         self.fields == other.fields
             && self.stored == other.stored
+            && self.html == other.html
             && self.id_type == other.id_type
             && self.unknown_fields == other.unknown_fields
     }
@@ -212,6 +219,7 @@ impl IndexSchema {
             weight_code,
             weight_body,
             docstore_block_size: _,
+            html: _,
             synonyms,
             fields,
             stored,
@@ -274,6 +282,20 @@ impl IndexSchema {
             [&f.id, &f.title, &f.code, &f.body, &f.tenant_id, &f.category, &f.status, &f.year];
         if all.iter().flat_map(|s| &s.0).chain(&self.stored).any(String::is_empty) {
             return Err("field names in `fields` and `stored` cannot be empty".to_owned());
+        }
+        let searched = [("title", &f.title), ("code", &f.code), ("body", &f.body)];
+        let searched: Vec<&str> = searched
+            .iter()
+            .flat_map(|(own, src)| match src.0.as_slice() {
+                [] => vec![*own],
+                named => named.iter().map(String::as_str).collect(),
+            })
+            .collect();
+        if let Some(bad) = self.html.iter().find(|h| !searched.contains(&h.as_str())) {
+            return Err(format!(
+                "`html` names `{bad}`, which is not a searched field; those of this index are {}",
+                searched.join(", ")
+            ));
         }
         Ok(())
     }

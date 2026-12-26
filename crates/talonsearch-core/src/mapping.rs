@@ -5,6 +5,7 @@
 
 use crate::analyzer::damerau_levenshtein_bounded;
 use crate::doc::{missing_tenant, DocInput, FilterSpec, SearchHit, SearchResponse};
+use crate::html;
 use crate::schema::{IdType, IndexSchema, UnknownFields};
 use rayon::prelude::*;
 use serde::ser::{SerializeMap, SerializeSeq};
@@ -120,6 +121,8 @@ pub struct DocMapper {
     /// Ordered as `SLOTS`.
     slots: Vec<SlotMap>,
     stored: Vec<String>,
+    /// Fields that hold HTML.
+    html: Vec<String>,
     /// The caller's numbers come from JavaScript.
     js_numbers: bool,
 }
@@ -187,15 +190,17 @@ const fn kind_of(v: &Value) -> &'static str {
     }
 }
 
-fn text_of(name: &str, v: &Value) -> Result<String, String> {
+/// `clean` turns a text into the one that `html` shows. Each text of a list is a page of its own.
+fn text_of(name: &str, v: &Value, clean: bool) -> Result<String, String> {
     match v {
         Value::Null => Ok(String::new()),
+        Value::String(s) if clean => Ok(html::to_text(s).into_owned()),
         Value::String(s) => Ok(s.clone()),
         Value::Bool(b) => Ok(b.to_string()),
         Value::Number(n) => Ok(n.to_string()),
         Value::Array(items) => {
             let parts: Vec<String> =
-                items.iter().map(|i| text_of(name, i)).collect::<Result<_, _>>()?;
+                items.iter().map(|i| text_of(name, i, clean)).collect::<Result<_, _>>()?;
             Ok(parts
                 .iter()
                 .filter(|p| !p.is_empty())
@@ -323,6 +328,7 @@ impl DocMapper {
             unknown: schema.unknown_fields,
             slots,
             stored: schema.stored.clone(),
+            html: schema.html.clone(),
             js_numbers: false,
         }
     }
@@ -459,16 +465,26 @@ impl DocMapper {
         items.iter().map(|i| self.parse_ref(i)).collect()
     }
 
-    fn set_slot(doc: &mut DocInput, slot: Slot, name: &str, v: &Value) -> Result<(), String> {
+    fn text(&self, name: &str, v: &Value) -> Result<String, String> {
+        text_of(name, v, self.html.iter().any(|h| h == name))
+    }
+
+    fn set_slot(
+        &self,
+        doc: &mut DocInput,
+        slot: Slot,
+        name: &str,
+        v: &Value,
+    ) -> Result<(), String> {
         match slot {
             Slot::Id => {}
             Slot::Tenant => doc.tenant_id = u32_of(name, v)?,
             Slot::Year => doc.year = year_of(name, v)?,
-            Slot::Category => doc.category = text_of(name, v)?,
-            Slot::Status => doc.status = text_of(name, v)?,
-            Slot::Code => doc.code = text_of(name, v)?,
-            Slot::Title => doc.title = text_of(name, v)?,
-            Slot::Body => doc.body = text_of(name, v)?,
+            Slot::Category => doc.category = text_of(name, v, false)?,
+            Slot::Status => doc.status = text_of(name, v, false)?,
+            Slot::Code => doc.code = self.text(name, v)?,
+            Slot::Title => doc.title = self.text(name, v)?,
+            Slot::Body => doc.body = self.text(name, v)?,
         }
         Ok(())
     }
@@ -504,7 +520,7 @@ impl DocMapper {
         for m in &self.slots {
             if let Some(name) = m.single() {
                 if let Some(v) = src.get(name) {
-                    Self::set_slot(&mut doc, m.slot, name, v)?;
+                    self.set_slot(&mut doc, m.slot, name, v)?;
                     if m.slot == Slot::Year && !self.plain && iso_year(v).is_some() {
                         extra.insert(name.to_owned(), v.clone());
                     }
@@ -513,7 +529,7 @@ impl DocMapper {
                 let parts: Vec<String> = m
                     .sources
                     .iter()
-                    .filter_map(|s| src.get(s).map(|v| text_of(s, v)))
+                    .filter_map(|s| src.get(s).map(|v| self.text(s, v)))
                     .collect::<Result<_, _>>()?;
                 Self::set_joined(&mut doc, m.slot, join_sources(parts.iter().map(String::as_str)));
             }
@@ -541,7 +557,7 @@ impl DocMapper {
             }
             if let Some(name) = m.single() {
                 if let Some(v) = patch.get(name) {
-                    Self::set_slot(doc, m.slot, name, v)?;
+                    self.set_slot(doc, m.slot, name, v)?;
                     if m.slot == Slot::Year {
                         if !self.plain && iso_year(v).is_some() {
                             extra.insert(name.to_owned(), v.clone());
@@ -568,7 +584,7 @@ impl DocMapper {
                 });
                 // A source listed in `stored` but absent from the document was never set.
                 match v {
-                    Ok(v) => parts.push(text_of(s, v)?),
+                    Ok(v) => parts.push(self.text(s, v)?),
                     Err(_) if self.keeps(s) => {}
                     Err(e) => return Err(e),
                 }
@@ -830,7 +846,7 @@ impl DocMapper {
                 Slot::Tenant => blank(v).and_then(|()| u32_of(k, v)).map(Value::from),
                 Slot::Year => blank(v).and_then(|()| year_of(k, v)).map(Value::from),
                 _ if v.is_null() => Err(format!("filter `{k}` cannot be null")),
-                _ => text_of(k, v).map(Value::from),
+                _ => text_of(k, v, false).map(Value::from),
             }
         };
         let many = |v: &Value| -> Result<Value, String> {

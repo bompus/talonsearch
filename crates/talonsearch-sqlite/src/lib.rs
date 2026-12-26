@@ -1116,7 +1116,7 @@ unsafe extern "C" fn x_update(
             set_vtab_err(
                 a,
                 vtab,
-                "this index maps its own field names; write to it over HTTP or with a client library",
+                "this index maps its own field names or holds HTML; write to it over HTTP or with a client library",
             );
             return SQLITE_CONSTRAINT;
         }

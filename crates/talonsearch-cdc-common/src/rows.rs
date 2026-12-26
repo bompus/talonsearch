@@ -173,8 +173,19 @@ impl RowReader {
                 }
             }
         }
-        let schema =
-            IndexSchema { fields, id_type: engine.schema().id_type, ..IndexSchema::default() };
+        let own = engine.schema();
+        let html = [
+            ("title", &own.fields.title, &fields.title),
+            ("code", &own.fields.code, &fields.code),
+            ("body", &own.fields.body, &fields.body),
+        ]
+        .into_iter()
+        .filter(|(name, src, _)| {
+            own.html.iter().any(|h| src.0.contains(h) || (src.is_empty() && h == name))
+        })
+        .flat_map(|(_, _, columns)| columns.0.clone())
+        .collect();
+        let schema = IndexSchema { fields, html, id_type: own.id_type, ..IndexSchema::default() };
         reader.mapper = Arc::new(DocMapper::new(&schema));
         reader.wanted = wanted;
         reader.text_only = true;
@@ -319,5 +330,34 @@ impl RowReader {
         doc.id = patch.id;
         doc.key = patch.key;
         Ok(doc)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_column_named_in_the_mapping_is_html_when_its_field_is() {
+        let dir = std::env::temp_dir().join(format!("talon_cdc_html_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let schema = serde_json::from_str(r#"{"html": ["body"]}"#).unwrap();
+        let engine = TalonEngine::create_empty(&dir, schema).unwrap();
+        let name = |n: &str| Some(n.to_owned());
+        let table = TableMapping {
+            id_col: name("post_id"),
+            title_col: name("post_title"),
+            body_col: name("post_content"),
+            ..TableMapping::default()
+        };
+        let column = |name: &str| Column { name: name.to_owned(), kind: ColumnKind::Text };
+        let columns = ["post_id", "post_title", "post_content"].map(column);
+        let reader = RowReader::for_table(&table, &engine, "t").unwrap();
+        let layout = reader.layout("posts", &columns, false).unwrap();
+        let row = ["7", "<b>", "<p>a</p>b"];
+        let doc = reader.read_doc(&layout, |i| Some(Cow::Borrowed(row[i]))).unwrap();
+        assert_eq!((doc.id, doc.title.as_str(), doc.body.as_str()), (7, "<b>", "a b"));
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

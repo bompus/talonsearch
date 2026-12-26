@@ -109,6 +109,11 @@ export interface IndexSchema {
   fields?: FieldMap;
   /** Extra fields kept with each document and returned with it, but not searched or filtered. */
   stored?: string[];
+  /**
+   * Your fields that hold HTML. The index has the text a reader sees: no tags, and the sign for each
+   * name such as `&amp;`.
+   */
+  html?: string[];
   /** `"string"` accepts UUIDs and other text IDs (default `"integer"`). */
   id_type?: "integer" | "string";
   /** What to do with a field that is neither mapped nor stored (default `"error"`). */

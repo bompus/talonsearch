@@ -55,6 +55,9 @@ type Schema struct {
 	Fields *FieldMap `json:"fields,omitempty"`
 	// Stored lists extra fields kept with each document but not searched or filtered.
 	Stored []string `json:"stored,omitempty"`
+	// HTML lists your fields that hold HTML. The index has the text a reader sees: no tags, and
+	// the sign for each name such as &amp;.
+	HTML []string `json:"html,omitempty"`
 	// IDType is "integer" (default) or "string", which accepts UUIDs and other text IDs.
 	IDType string `json:"id_type,omitempty"`
 	// UnknownFields is "error" (default), "ignore" or "store".

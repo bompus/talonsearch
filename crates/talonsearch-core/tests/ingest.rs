@@ -443,9 +443,84 @@ fn schema_changes_and_invalid_maps_are_refused() {
 }
 
 #[test]
+fn an_html_field_is_searched_as_it_is_seen_and_a_stored_one_returned_as_it_came() {
+    let schema = |v: Value| serde_json::from_value::<IndexSchema>(v).unwrap();
+    let dir = TempDir::new("html");
+    let shape = schema(json!({
+        "fields": {"title": "name", "body": ["notes", "size"], "status": "state"},
+        "stored": ["notes", "size"],
+        "html": ["name", "notes"]
+    }));
+    let doc = json!({
+        "id": 1,
+        "name": "Tom &amp; Co",
+        "notes": ["<p class=\"lead\">cost</p>5&period;50 <b>bo", "</b>ld</p><script>x()</script>"],
+        "size": "5 < 6 &amp; <b>",
+        "state": "<b>"
+    });
+    // Once written, once from a file.
+    let eng = TalonEngine::open_or_create(&dir.0.join("a"), shape.clone()).unwrap();
+    upsert(&eng, &doc).unwrap();
+    let file = dir.0.join("in.jsonl");
+    std::fs::write(&file, doc.to_string()).unwrap();
+    let (built, _) =
+        TalonEngine::build_and_open_with_schema(&file, &dir.0.join("b"), shape, 1).unwrap();
+    for e in [&eng, &built] {
+        let kept = e.get_doc(1).unwrap();
+        assert_eq!(kept.title, "Tom & Co");
+        assert_eq!(kept.body, "cost 5.50 bo ld\n5 < 6 &amp; <b>");
+        assert_eq!(kept.status, "<b>");
+        let got = get(e, "1");
+        assert_eq!((&got["notes"], &got["size"]), (&doc["notes"], &doc["size"]));
+        assert_eq!(got["name"], "Tom & Co", "not in `stored`");
+        let hit = |q: &str| search(e, json!({"q": q, "highlight_body": true})).unwrap();
+        assert_eq!(hit("lead")["total_hits"], 0);
+        assert_eq!(hit("period")["total_hits"], 0);
+        assert!(hit("cost")["hits"][0]["snippet"]
+            .as_str()
+            .unwrap()
+            .contains("<mark>cost</mark> 5.50"));
+    }
+    // The same document again is no change, and an update reads HTML too.
+    let token = eng.sync_begin(FilterSpec::default()).unwrap();
+    let docs = eng.mapper().parse_docs(doc.to_string().as_bytes()).unwrap();
+    assert_eq!(eng.sync_put(&token, docs).unwrap().unchanged, 1);
+    eng.sync_commit(&token, false).unwrap();
+    update(&eng, &json!({"id": 1, "notes": "<i>n</i>ew", "size": "<b>"})).unwrap();
+    update(&eng, &json!({"id": 1, "name": "<i>n</i>ew"})).unwrap();
+    let kept = eng.get_doc(1).unwrap();
+    assert_eq!((kept.title.as_str(), kept.body.as_str()), ("new", "new\n<b>"));
+
+    // With the engine's own names.
+    let own =
+        TalonEngine::open_or_create(&dir.0.join("c"), schema(json!({"html": ["body"]}))).unwrap();
+    upsert(&own, &json!([{"id": 1, "title": "<b>", "body": "<b>x</b>"}])).unwrap();
+    let kept = own.get_doc(1).unwrap();
+    assert_eq!((kept.title.as_str(), kept.body.as_str()), ("<b>", "x"));
+    drop(own);
+    let other = TalonEngine::open_or_create(&dir.0.join("c"), schema(json!({"html": ["title"]})));
+    assert!(other.unwrap_err().to_string().contains("rebuild"));
+
+    for (bad, why) in [
+        (
+            json!({"html": ["notes"]}),
+            "`notes`, which is not a searched field; those of this index are title, code, body",
+        ),
+        (
+            json!({"html": ["body"], "fields": {"body": ["a", "b"]}}),
+            "those of this index are title, code, a, b",
+        ),
+        (json!({"html": ["state"], "fields": {"status": "state"}, "stored": ["state"]}), "`state`"),
+    ] {
+        let e = TalonEngine::create_empty(&dir.0.join("bad"), schema(bad)).unwrap_err();
+        assert!(e.to_string().contains(why), "{e}");
+    }
+}
+
+#[test]
 fn plain_schema_json_is_unchanged() {
     let v = serde_json::to_value(IndexSchema::default()).unwrap();
-    for k in ["fields", "stored", "id_type", "unknown_fields"] {
+    for k in ["fields", "stored", "html", "id_type", "unknown_fields"] {
         assert!(v.get(k).is_none(), "{k} must stay out of plain schema.json");
     }
 }
