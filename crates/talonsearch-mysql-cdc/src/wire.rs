@@ -899,6 +899,8 @@ fn run_replication_session(
         (f.clone(), cfg.binlog_pos.unwrap_or(4).max(4))
     } else {
         let tip = conn.show_master_status()?;
+        // Or a connection lost before the first commit would go on from a later tip.
+        processor.record_checkpoint(tip.clone())?;
         (tip.file, tip.pos.max(4))
     };
 
