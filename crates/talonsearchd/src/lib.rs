@@ -38,8 +38,8 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 use talonsearch_core::doc::{
-    missing_tenant, CompleteRequest, DocInput, FieldWeights, FilterSpec, ParsedSearchRequest,
-    QueryKind, SearchRequest, SortBy, MAX_SEARCH_LIMIT, MAX_SEARCH_OFFSET,
+    missing_tenant, CompleteRequest, FieldWeights, FilterSpec, ParsedSearchRequest, QueryKind,
+    SearchRequest, SortBy, MAX_SEARCH_LIMIT, MAX_SEARCH_OFFSET,
 };
 use talonsearch_core::schema::IndexSchema;
 use talonsearch_core::segment::SegmentMeta;
@@ -54,7 +54,7 @@ const MAX_HTTP_BODY_BYTES: usize = 64 * 1024 * 1024;
 const MAX_QUESTION_BYTES: usize = 4 * 1024 * 1024;
 const MAX_HTTP_HEADER_BYTES: usize = 16 * 1024;
 const MAX_MSEARCH_BATCH: usize = 128;
-/// Documents that one call gets by their IDs, and bytes of their texts together.
+/// Documents that one call gets by their IDs, and bytes of their JSON together.
 const MAX_GET_DOCS: usize = 1000;
 const MAX_GET_BYTES: usize = 16 * 1024 * 1024;
 const GET_OPTIONS: &str = "q, tenant_id, status, category, year_min, year_max, sort_by, limit, offset, need_exact_total, need_facets, enable_proximity_boost, highlight, highlight_pre, highlight_post, snippet_chars, include_docs, explain, profile, correct_typos, suggest_spelling, strict_syntax, w_title, w_code, w_body";
@@ -405,12 +405,6 @@ struct SyncResp {
     ok: bool,
     #[serde(flatten)]
     report: SyncReport,
-}
-
-#[derive(Debug, Serialize)]
-struct DocsResp {
-    ok: bool,
-    docs: Mapped<Vec<Option<DocInput>>>,
 }
 
 #[derive(Debug, Serialize)]
@@ -2786,20 +2780,17 @@ fn dispatch_http(
                     return ("400 Bad Request", None);
                 }
             };
-            let Some(docs) = eng.get_refs_within(&ids, MAX_GET_BYTES) else {
+            json_buf.extend_from_slice(b"{\"ok\":true,\"docs\":");
+            if !eng.write_refs(&ids, MAX_GET_BYTES, json_buf) {
                 let most = MAX_GET_BYTES >> 20;
                 write_json_err(
                     json_buf,
                     "answer_too_large",
-                    &format!("these documents have more than {most} MiB of text together; get fewer of them in one call"),
+                    &format!("the JSON of these documents has more than {most} MiB; get fewer of them in one call"),
                 );
                 return ("413 Payload Too Large", None);
-            };
-            let resp = DocsResp {
-                ok: true,
-                docs: Mapped { mapper: Arc::clone(eng.mapper()), inner: docs },
-            };
-            let _ = serde_json::to_writer(&mut *json_buf, &resp);
+            }
+            json_buf.push(b'}');
             ("200 OK", None)
         }
         ("GET", Some("documents"), Some(id_str)) => {
@@ -3243,8 +3234,11 @@ mod tests {
         // On a thread of its own, so that the test ends also when the searches hang.
         thread::spawn(move || {
             for n in 0..40u64 {
-                let doc =
-                    |i| DocInput { id: n * 500 + i, title: "mug".to_owned(), ..Default::default() };
+                let doc = |i| talonsearch_core::doc::DocInput {
+                    id: n * 500 + i,
+                    title: "mug".to_owned(),
+                    ..Default::default()
+                };
                 writer.upsert_batch_live((0..500).map(doc).collect()).unwrap();
                 thread::sleep(Duration::from_millis(5));
             }

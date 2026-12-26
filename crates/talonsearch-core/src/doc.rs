@@ -68,14 +68,6 @@ pub struct DocInput {
     pub extra: String,
 }
 
-impl DocInput {
-    /// Bytes of all its texts.
-    pub(crate) fn text_bytes(&self) -> usize {
-        let Self { category, status, code, title, body, key, extra, .. } = self;
-        [category, status, code, title, body, key, extra].map(String::len).iter().sum()
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FieldMask {

@@ -620,6 +620,24 @@ describe("talonsearch client transports + hybrid state.shm sync", () => {
         expect(await res.text()).toContain(text);
       }
       expect((await raw([2])).status).toBe(200);
+      // The limit is on the answer: a stored field is in it once, and a quotation mark is two bytes.
+      await http.upsert(
+        "large",
+        [3, 4].map((id) => ({ id, body: '"'.repeat(5 << 20) })),
+      );
+      expect((await raw([3, 4])).status).toBe(413);
+      expect((await raw([3])).status).toBe(200);
+      const parts = ["summary", "description"];
+      await http.createIndex("kept", { schema: { fields: { body: parts }, stored: parts } });
+      const kept = [1, 2].map((id) => ({ id, summary: "short", description: "a".repeat(5 << 20) }));
+      await http.upsert("kept", kept);
+      const both = await fetch(`http://127.0.0.1:${httpPort}/indexes/kept/documents/get`, {
+        method: "POST",
+        body: '{"ids":[2,7,1]}',
+      });
+      expect(both.status).toBe(200);
+      expect(await both.json()).toEqual({ ok: true, docs: [kept[1], null, kept[0]] });
+      await http.deleteIndex("kept");
       const tooLong = http.search("large", "a".repeat(5 << 20));
       await expect(tooLong).rejects.toMatchObject({ status: 413, code: "payload_too_large" });
       await expect(tooLong).rejects.toThrow("4 MiB at most");

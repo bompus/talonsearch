@@ -1,7 +1,7 @@
 //! Write operations that pick the storage path themselves: upsert, partial update, and sync.
 
 use crate::doc::{DocInput, FilterSpec};
-use crate::mapping::{DocPatch, DocRef};
+use crate::mapping::{DocPatch, DocRef, Mapped};
 use crate::query::add_live_ids;
 use crate::{
     default_threads, invalid_input, EngineCore, EngineManifest, EngineSnapshot, SegmentMeta,
@@ -12,6 +12,7 @@ use serde::Serialize;
 use std::io::{self, BufRead};
 use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 
 /// Batches at least this large skip the WAL and become a segment directly.
 const DIRECT_SEGMENT_MIN_DOCS: usize = 4_096;
@@ -28,6 +29,26 @@ const DELETE_CHUNK: usize = 50_000;
 const HELD_MAX_BYTES: usize = 512 * 1024 * 1024;
 
 static NEXT_SYNC: AtomicU64 = AtomicU64::new(1);
+
+/// Fails instead of making `out` longer than `most` bytes.
+struct UpTo<'a> {
+    most: usize,
+    out: &'a mut Vec<u8>,
+}
+
+impl io::Write for UpTo<'_> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if self.out.len().saturating_add(bytes.len()) > self.most {
+            return Err(io::ErrorKind::FileTooLarge.into());
+        }
+        self.out.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
 
 fn key_clash(a: &str, b: &str) -> io::Error {
     invalid_input(format!("IDs {a:?} and {b:?} have the same hash; change one of them"))
@@ -462,20 +483,47 @@ impl EngineCore {
 
     /// Fetches documents by reference, checking the original ID on string-ID indexes.
     pub fn get_refs(&self, refs: &[DocRef]) -> Vec<Option<DocInput>> {
-        self.get_refs_within(refs, usize::MAX).unwrap_or_default()
-    }
-
-    /// The same, or `None` when the texts of these documents have more than `most` bytes together. A
-    /// single document is returned however large it is.
-    pub fn get_refs_within(&self, refs: &[DocRef], most: usize) -> Option<Vec<Option<DocInput>>> {
         let ids: Vec<u64> = refs.iter().map(|r| r.id).collect();
-        let mut docs = self.get_docs_within(&ids, most)?;
+        let mut docs = self.get_docs(&ids);
         for (doc, r) in docs.iter_mut().zip(refs) {
             if doc.as_ref().is_some_and(|d| !r.names(d)) {
                 *doc = None;
             }
         }
-        Some(docs)
+        docs
+    }
+
+    /// Adds the documents of [`Self::get_refs`] to `out` as a JSON array, with the caller's field names.
+    /// Returns false, and adds nothing, when they have more than `most` bytes of JSON together. A single
+    /// document is written however large it is. Holds one document at a time besides the JSON.
+    pub fn write_refs(&self, refs: &[DocRef], most: usize, out: &mut Vec<u8>) -> bool {
+        let ids: Vec<u64> = refs.iter().map(|r| r.id).collect();
+        let most = if refs.len() == 1 { usize::MAX } else { most };
+        let mut json = Vec::new();
+        let mut places = vec![0..0; refs.len()];
+        let mut fits = true;
+        self.each_doc(&ids, |place, doc| {
+            let doc = doc.filter(|d| refs[place].names(d));
+            let mapped =
+                doc.as_ref().map(|inner| Mapped { mapper: Arc::clone(self.mapper()), inner });
+            let start = json.len();
+            fits = serde_json::to_writer(UpTo { most, out: &mut json }, &mapped).is_ok();
+            places[place] = start..json.len();
+            fits
+        });
+        if !fits {
+            return false;
+        }
+        out.reserve(json.len() + refs.len() + 2);
+        out.push(b'[');
+        for (i, place) in places.into_iter().enumerate() {
+            if i > 0 {
+                out.push(b',');
+            }
+            out.extend_from_slice(&json[place]);
+        }
+        out.push(b']');
+        true
     }
 
     /// Deletes documents by reference and returns how many references were accepted.
