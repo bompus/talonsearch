@@ -183,15 +183,18 @@ impl<'a> TableFilter<'a> {
     #[inline]
     pub(crate) fn allows(&self, table: &L0Inner, place: u32) -> bool {
         self.filter.is_none_or(|filter| {
-            filter.matches_built_in(&table.docs[place as usize].doc)
-                && (self.own.is_empty() || self.allows_own(table, place))
+            // Most searches are for one customer, and this leaves out most documents of others.
+            let customer = table.docs[place as usize].doc.tenant_id;
+            filter.tenant_id.is_none_or(|wanted| wanted == customer)
+                && self.passes(filter, table, place)
         })
     }
 
-    /// Apart, so that the loops over documents stay small without it.
+    /// A call of its own, or `allows` gets too large to be inlined into the loops over documents.
     #[inline(never)]
-    fn allows_own(&self, table: &L0Inner, place: u32) -> bool {
-        table.own.passes(place, &self.own)
+    fn passes(&self, filter: &FilterSpec, table: &L0Inner, place: u32) -> bool {
+        filter.matches_built_in(&table.docs[place as usize].doc)
+            && table.own.passes(place, &self.own)
     }
 }
 
@@ -1870,11 +1873,6 @@ pub(crate) fn canonical_key(doc: &DocInput, own: SortKey) -> CanonicalKey {
 /// than it needs.
 type PageKey = (u32, u64, u32, u64);
 
-/// One number, because years that differ at random make two comparisons slow.
-fn year_and_id(year: u32, id: u64) -> u128 {
-    u128::from(year) << 64 | u128::from(id)
-}
-
 #[inline]
 fn page_key(doc: &DocInput) -> PageKey {
     (doc.tenant_id, pack_status_key(&doc.status), u32::MAX - doc.year, doc.id)
@@ -1958,8 +1956,8 @@ impl<'a> Page<'a> {
                 }
                 Some(parts) => comes_after(parts, slot, doc, last),
             },
-            SortBy::YearDesc => year_and_id(!doc.year, doc.id) > year_and_id(!hit.year, hit.id),
-            SortBy::YearAsc => year_and_id(doc.year, doc.id) > year_and_id(hit.year, hit.id),
+            SortBy::YearDesc => (hit.year, doc.id) > (doc.year, hit.id),
+            SortBy::YearAsc => (doc.year, doc.id) > (hit.year, hit.id),
             SortBy::IdAsc => doc.id > hit.id,
             SortBy::IdDesc => doc.id < hit.id,
         }
@@ -2067,7 +2065,8 @@ impl<'a> Wanted<'a> {
         }
     }
 
-    #[inline]
+    #[expect(clippy::inline_always, reason = "a call for each document costs a tenth of a search")]
+    #[inline(always)]
     pub(crate) fn allows(&self, place: u32) -> bool {
         !self.excluded.get(place as usize).is_some_and(|&excluded| excluded)
             && self.live.as_ref().is_none_or(|live| live.has(place))
