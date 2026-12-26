@@ -569,3 +569,16 @@ fn letters_are_marked_behind_one_that_is_longer_in_lower_case() {
         assert_eq!(found, [("İ<mark>東京</mark>".into(), Some("Ⱥİ<mark>東京</mark>都".into()))]);
     });
 }
+
+#[test]
+fn a_snippet_has_the_place_with_the_most_phrases() {
+    let body = format!("Paid leave. {} paid leave paid leave", "Unrelated words. ".repeat(20));
+    let docs = [doc(1, "", "", &body)];
+    in_memory_and_saved("dense", &docs, |engine| {
+        for query in ["\"paid leave\"", "\"paid leave\"~1"] {
+            let req = SearchRequest { snippet_chars: Some(24), ..SearchRequest::default() };
+            let snippet = shown(engine, typed(query), req).remove(0).1.unwrap();
+            assert_eq!(snippet.matches("<mark>").count(), 2, "{query}: {snippet}");
+        }
+    });
+}

@@ -89,14 +89,12 @@ impl<'a> Marks<'a> {
     ///
     /// Without a match in the body, the piece is its beginning, or the code when only that matches.
     pub(super) fn of(&self, title: &str, code: &str, body: &str, at: Option<u32>) -> Marked {
-        let in_title = self.find(title, 0, None, usize::MAX);
+        let in_title = self.find(title, 0, None);
         let marked = (!title.is_empty()).then(|| mark_all(title, &in_title, self.opts));
-        // Once a phrase is found, only the text beside it can be in the piece with it. A character has
-        // four bytes at most.
-        let in_body = self.find(body, 2, at, self.opts.max_chars * 4);
+        let in_body = self.find(body, 2, at);
         let mut piece = self.piece(body, &in_body);
         if piece.is_none() && in_title.is_empty() {
-            piece = self.piece(code, &self.find(code, 1, None, usize::MAX));
+            piece = self.piece(code, &self.find(code, 1, None));
         }
         (piece.or_else(|| opening(body, self.opts)), marked)
     }
@@ -105,9 +103,8 @@ impl<'a> Marks<'a> {
         (!found.is_empty()).then(|| best_piece(text, found, self.words.len(), self.opts))
     }
 
-    /// The matches in the text of a field. Of a phrase, only those that start in the `reach` bytes
-    /// behind the first one.
-    fn find(&self, text: &str, field: u32, at: Option<u32>, reach: usize) -> Vec<Found> {
+    /// The matches in the text of a field. No phrase starts before the word `at`.
+    fn find(&self, text: &str, field: u32, at: Option<u32>) -> Vec<Found> {
         let searched = self.fields.has(field) && self.weights.is_none_or(|w| w.has(field));
         if text.is_empty() || self.words.is_empty() || !searched {
             return Vec::new();
@@ -127,9 +124,9 @@ impl<'a> Marks<'a> {
             HighlightMode::Phrase => {
                 let phrases = |from| {
                     if self.slop == 0 {
-                        self.exact_phrases(text, from, reach)
+                        self.exact_phrases(text, from)
                     } else {
-                        self.loose_phrases(text, from, reach)
+                        self.loose_phrases(text, from)
                     }
                 };
                 match at.map(|at| phrases(at as usize)) {
@@ -211,7 +208,7 @@ impl<'a> Marks<'a> {
     }
 
     /// Every place with the words of the phrase one after another, from the word `from` on.
-    fn exact_phrases(&self, text: &str, from: usize, reach: usize) -> Vec<Found> {
+    fn exact_phrases(&self, text: &str, from: usize) -> Vec<Found> {
         // A word whose first letter does not fit needs no stem.
         let by_letter = self.first_letters != u64::MAX;
         let mut phrase = PhraseFinder::new(self.words);
@@ -219,9 +216,6 @@ impl<'a> Marks<'a> {
         for_each_token_span(text, |at, start, end| {
             if at < from {
                 return true;
-            }
-            if found.first().is_some_and(|first| start - first.0 > reach) {
-                return false;
             }
             let word = &text[start..end];
             phrase.word_at(start);
@@ -240,51 +234,36 @@ impl<'a> Marks<'a> {
     }
 
     /// Every place with the words of the phrase in order and few others between them.
-    fn loose_phrases(&self, text: &str, from: usize, reach: usize) -> Vec<Found> {
+    fn loose_phrases(&self, text: &str, from: usize) -> Vec<Found> {
         // The words that the phrase has, each with its number, and its stem as a place in the phrase.
         let mut words: Vec<(usize, usize, usize, usize)> = Vec::new();
         let number = |stem: &str| self.words.iter().position(|word| word == stem);
+        for_each_token_span(text, |at, start, end| {
+            if at >= from && self.first_letters & letter_bit(text.as_bytes()[start]) != 0 {
+                let known = with_lower(&text[start..end], |lower| {
+                    self.analyzer.with_stem_lower(lower, number)
+                });
+                words.extend(known.map(|kind| (at, start, end, kind)));
+            }
+            true
+        });
+        let wanted: Vec<_> = self.words.iter().map(|word| number(word)).collect();
         let most = self.words.len() - 1 + self.slop as usize;
         let mut found: Vec<Found> = Vec::new();
-        let mut open = 0;
-        let mut check = |words: &[(usize, usize, usize, usize)], at: usize| {
-            // A phrase can be complete once no more words of it can come.
-            while let Some(&(first, start, end, kind)) = words.get(open) {
-                if first + most >= at {
-                    break;
-                }
-                open += 1;
-                if number(&self.words[0]) != Some(kind)
-                    || found.last().is_some_and(|before| start < before.1)
-                {
-                    continue;
-                }
-                let mut last = (open, end);
-                let complete = self.words[1..].iter().all(|word| {
-                    let want = number(word);
-                    let near = words[last.0..].iter().take_while(|w| w.0 <= first + most);
-                    let next = near.enumerate().find(|(_, w)| Some(w.3) == want);
-                    next.map(|(i, w)| last = (last.0 + i + 1, w.2)).is_some()
-                });
-                if complete {
-                    found.push((start, last.1, 0));
-                }
+        for (i, &(first, start, end, kind)) in words.iter().enumerate() {
+            if wanted[0] != Some(kind) || found.last().is_some_and(|before| start < before.1) {
+                continue;
             }
-            found.first().is_none_or(|first| words.last().is_none_or(|w| w.1 - first.0 <= reach))
-        };
-        for_each_token_span(text, |at, start, end| {
-            if at < from {
-                return true;
+            let mut rest = words[i + 1..].iter().take_while(|word| word.0 <= first + most);
+            let mut end = end;
+            let complete = wanted[1..].iter().all(|want| {
+                let next = rest.find(|word| Some(word.3) == *want);
+                next.map(|word| end = word.2).is_some()
+            });
+            if complete {
+                found.push((start, end, 0));
             }
-            if self.first_letters & letter_bit(text.as_bytes()[start]) == 0 {
-                return check(&words, at);
-            }
-            let known =
-                with_lower(&text[start..end], |lower| self.analyzer.with_stem_lower(lower, number));
-            words.extend(known.map(|kind| (at, start, end, kind)));
-            check(&words, at)
-        });
-        check(&words, usize::MAX);
+        }
         found
     }
 }
