@@ -202,8 +202,18 @@ impl IndexRegistry {
     }
 
     fn search(&self, name: &str, index: &Served, req: &SearchRequest) -> SearchResponse {
+        self.search_with(|req| index.search(req), name, index, req)
+    }
+
+    fn search_with(
+        &self,
+        search: impl Fn(&SearchRequest) -> SearchResponse,
+        name: &str,
+        index: &Served,
+        req: &SearchRequest,
+    ) -> SearchResponse {
         let started = Instant::now();
-        let resp = index.search(req);
+        let resp = search(req);
         let took = started.elapsed();
         index.times.add(&req.query, took);
         self.slow.add(name, req, took, resp.total_hits);
@@ -2440,9 +2450,10 @@ fn dispatch_http(
                     }
                 }
             }
+            let search = eng.search_now();
             let run = |r: &SearchRequest| Mapped {
                 mapper: Arc::clone(mapper),
-                inner: reg.search(idx_name, &eng, r),
+                inner: reg.search_with(&search, idx_name, &eng, r),
             };
             let results: Vec<_> = if reqs.len() >= 4 {
                 reqs.par_iter().map(run).collect()
@@ -3047,5 +3058,63 @@ mod tests {
                 assert_eq!(out.got[end..], body);
             }
         }
+    }
+
+    /// While a live reader takes up new documents, too. The batches must not wait for each other then.
+    #[test]
+    fn all_answers_of_a_batch_come_from_one_moment() {
+        let dir = std::env::temp_dir().join(format!("talon_one_batch_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let writer = TalonEngine::create_empty(&dir.join("a"), IndexSchema::default()).unwrap();
+        let open = |live| {
+            IndexRegistry::open(
+                dir.clone(),
+                false,
+                live,
+                Vec::new(),
+                None,
+                SlowLog::new(None, false),
+            )
+        };
+        let reader = Arc::new(open(true).unwrap());
+        let (done, ended) = std::sync::mpsc::channel();
+        for _ in 0..4 {
+            let (reader, done) = (Arc::clone(&reader), done.clone());
+            thread::spawn(move || {
+                let body = serde_json::to_vec(&vec![
+                    serde_json::json!({ "q": "mug", "need_exact_total": true });
+                    64
+                ])
+                .unwrap();
+                let mut out = Vec::new();
+                let mut seen = 0;
+                while seen < 40 {
+                    let path = "/indexes/a/msearch";
+                    dispatch_http("POST", path, "", &body, false, &reader, &mut out);
+                    let found: Value = serde_json::from_slice(&out).unwrap();
+                    let total = |r: &Value| r["total_hits"].as_u64().unwrap();
+                    let totals: Vec<u64> =
+                        found["results"].as_array().unwrap().iter().map(total).collect();
+                    // All of one moment, and never of an earlier one than before.
+                    assert!(totals.iter().all(|t| *t == totals[0]), "{totals:?}");
+                    assert!(totals[0] % 500 == 0 && totals[0] >= seen * 500, "{totals:?}");
+                    seen = totals[0] / 500;
+                }
+                done.send(()).unwrap();
+            });
+        }
+        // On a thread of its own, so that the test ends also when the searches hang.
+        thread::spawn(move || {
+            for n in 0..40u64 {
+                let doc =
+                    |i| DocInput { id: n * 500 + i, title: "mug".to_owned(), ..Default::default() };
+                writer.upsert_batch_live((0..500).map(doc).collect()).unwrap();
+                thread::sleep(Duration::from_millis(5));
+            }
+        });
+        for _ in 0..4 {
+            ended.recv_timeout(Duration::from_secs(20)).expect("the searches hang");
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 }

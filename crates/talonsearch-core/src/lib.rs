@@ -1385,6 +1385,15 @@ impl EngineCore {
         execute_search_multi(&s.segments, &s.tombstones, &s.l0, &self.schema, req, keys)
     }
 
+    /// Searches the index as it is now, any number of times, also from several threads. All answers come
+    /// from one moment, and a live reader looks for new documents once, not for each search.
+    pub fn search_now(&self) -> impl Fn(&SearchRequest) -> SearchResponse + Sync + '_ {
+        self.maybe_refresh_reader();
+        let s = self.snap.load_full();
+        let keys = self.mapper.has_string_ids();
+        move |req| execute_search_multi(&s.segments, &s.tombstones, &s.l0, &self.schema, req, keys)
+    }
+
     /// Search without clamping `limit`/`offset` to HTTP/API DoS caps.
     pub fn search_unclamped(&self, req: &SearchRequest) -> SearchResponse {
         self.maybe_refresh_reader();
