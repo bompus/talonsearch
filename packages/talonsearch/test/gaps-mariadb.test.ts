@@ -51,4 +51,27 @@ describe.skipIf(!MARIADB_DIR)("MariaDB, rare cases", () => {
       link.close();
     }
   }, 30_000);
+
+  test("a first copy that is started again keeps no row deleted meanwhile", async () => {
+    db.exec("CREATE TABLE one (id int PRIMARY KEY, title text)");
+    db.exec("CREATE TABLE two (id int PRIMARY KEY, name text)");
+    db.exec("INSERT INTO one VALUES (1, 'Kept'), (2, 'Deleted')");
+    const dir = project("gaps-copy");
+    const args = [...follower(dir, db.url, "one", "two"), "--backfill"];
+    const failed = start("talonsearch-mysql-cdc", args, dir);
+    await until("the end", async () => failed.process.exitCode !== null);
+    expect(failed.log()).toContain("has no column `title`");
+    db.exec("DELETE FROM one WHERE id = 2");
+    db.exec("ALTER TABLE two CHANGE name title text");
+    const p = start("talonsearch-mysql-cdc", args, dir);
+    try {
+      await p.says("READY");
+      db.exec("INSERT INTO one VALUES (3, 'Later')");
+      const index = path.join(dir, "data/one");
+      await until("the later row", async () => titles(index).includes("Later"));
+      expect(titles(index)).toEqual(["Kept", "Later"]);
+    } finally {
+      await p.stop();
+    }
+  }, 30_000);
 });

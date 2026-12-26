@@ -16,6 +16,7 @@ use talonsearch_cdc_common::{write_atomic_file, TableEngines};
 use talonsearch_cdc_common::{Column, ColumnKind, RowLayout, RowReader};
 use talonsearch_core::doc::DocInput;
 use talonsearch_core::mapping::DocRef;
+use talonsearch_core::TalonEngine;
 
 /// Durable binlog replication checkpoint persisted atomically after WAL fsync.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -143,21 +144,8 @@ impl MysqlCdcProcessor {
                 table_columns.insert(format!("{}.{}", m.schema, m.table), cols.clone());
             }
         }
-        let checkpoint = if let Some(ref p) = checkpoint_path {
-            if p.exists() {
-                let raw = fs::read_to_string(p)?;
-                serde_json::from_str::<BinlogCheckpoint>(&raw).map_err(|e| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        format!("corrupt binlog checkpoint in {}: {e}", p.display()),
-                    )
-                })?
-            } else {
-                BinlogCheckpoint::default()
-            }
-        } else {
-            BinlogCheckpoint::default()
-        };
+        let saved = checkpoint_path.as_deref().map(read_checkpoint).transpose()?.flatten();
+        let checkpoint = saved.unwrap_or_default();
         let current_file = checkpoint.file.clone();
         let current_gtid = checkpoint.gtid.clone();
         let mut decoder = BinlogDecoder::new();
@@ -179,6 +167,34 @@ impl MysqlCdcProcessor {
 
     pub fn checkpoint(&self) -> &BinlogCheckpoint {
         &self.checkpoint
+    }
+
+    /// Where a first copy that has not ended yet began.
+    fn copy_file(&self) -> Option<PathBuf> {
+        let mut name = self.checkpoint_path.as_ref()?.as_os_str().to_owned();
+        name.push(".copy");
+        Some(PathBuf::from(name))
+    }
+
+    /// Starts a first copy at `now` and returns the position to follow the changes from. When an earlier
+    /// copy was not finished, that is where it began: rows that it wrote may be deleted since.
+    pub(crate) fn copy_from(&self, now: BinlogCheckpoint) -> io::Result<BinlogCheckpoint> {
+        let Some(file) = self.copy_file() else {
+            return Ok(now);
+        };
+        let has_rows = |e: &Arc<TalonEngine>| e.meta().doc_count > 0 || e.l0_len() > 0;
+        if self.targets.engines().iter().any(has_rows) {
+            if let Some(began) = read_checkpoint(&file)? {
+                return Ok(began);
+            }
+        }
+        write_checkpoint_atomic(&file, &now)?;
+        Ok(now)
+    }
+
+    /// Call once the position of the copy is saved.
+    pub(crate) fn end_copy(&self) -> io::Result<()> {
+        self.copy_file().map_or(Ok(()), fs::remove_file)
     }
 
     /// Column names of a table, once read from the server or given in its mapping.
@@ -505,6 +521,19 @@ fn truncate_target(sql: &str) -> Option<(Option<String>, String)> {
     whole.then_some((db, table))
 }
 
+fn read_checkpoint(path: &Path) -> io::Result<Option<BinlogCheckpoint>> {
+    let raw = match fs::read(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        raw => raw?,
+    };
+    serde_json::from_slice(&raw).map(Some).map_err(|e| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("corrupt binlog checkpoint in {}: {e}", path.display()),
+        )
+    })
+}
+
 /// Saves a checkpoint so that a stream resumes from it.
 pub fn write_checkpoint_atomic(path: &Path, ckpt: &BinlogCheckpoint) -> io::Result<()> {
     let mut json = serde_json::to_vec_pretty(ckpt)
@@ -523,7 +552,6 @@ mod tests {
     };
     use talonsearch_core::parser::parse_query;
     use talonsearch_core::schema::IndexSchema;
-    use talonsearch_core::TalonEngine;
 
     fn make_frame(
         event_type: u8,
@@ -883,5 +911,29 @@ mod tests {
 
         drop((reloaded, proc, laws_reader, guides_reader, laws_eng, guides_eng));
         let _ = fs::remove_dir_all(&root);
+    }
+    #[test]
+    fn a_copy_that_is_started_again_goes_on_from_where_it_began() {
+        let dir = std::env::temp_dir().join(format!("talon_mysql_copy_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let engine =
+            Arc::new(TalonEngine::create_empty(&dir.join("i"), IndexSchema::default()).unwrap());
+        let map =
+            TableMapping { schema: "app".into(), table: "t".into(), ..TableMapping::default() };
+        let proc = MysqlCdcProcessor::new_multi(
+            vec![(map, Arc::clone(&engine))],
+            Some(dir.join("binlog.checkpoint")),
+        )
+        .unwrap();
+        let at = |pos| BinlogCheckpoint { file: "bin.1".into(), pos, gtid: None };
+        assert_eq!(proc.copy_from(at(10)).unwrap(), at(10));
+        // Nothing was copied, so nothing can be out of date.
+        assert_eq!(proc.copy_from(at(20)).unwrap(), at(20));
+        engine.upsert_live(DocInput { id: 1, ..DocInput::default() }).unwrap();
+        assert_eq!(proc.copy_from(at(30)).unwrap(), at(20));
+        proc.end_copy().unwrap();
+        assert_eq!(proc.copy_from(at(40)).unwrap(), at(40));
+        drop((proc, engine));
+        let _ = fs::remove_dir_all(&dir);
     }
 }

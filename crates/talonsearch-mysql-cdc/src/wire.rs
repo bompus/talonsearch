@@ -795,7 +795,7 @@ fn run_consistent_backfill(
     // Capture binlog position BEFORE starting the REPEATABLE READ snapshot so any concurrent
     // commits between capture and snapshot start are replayed idempotently (at-least-once)
     // instead of being silently skipped.
-    let snap_ckpt = conn.show_master_status()?;
+    let snap_ckpt = processor.copy_from(conn.show_master_status()?)?;
     conn.exec_cmd(SQL_UTC)?;
     conn.exec_cmd("SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ")?;
     conn.exec_cmd("START TRANSACTION WITH CONSISTENT SNAPSHOT")?;
@@ -866,6 +866,7 @@ fn run_consistent_backfill(
     conn.exec_cmd("COMMIT")?;
     processor.targets.compact_all(threads)?;
     processor.record_checkpoint(snap_ckpt.clone())?;
+    processor.end_copy()?;
     Ok(snap_ckpt)
 }
 
