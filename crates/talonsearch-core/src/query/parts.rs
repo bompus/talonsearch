@@ -222,6 +222,18 @@ impl Combined {
         words.map(|w| Searched { stem: w.stem.clone(), idf: w.idf, patterns: 1 }).collect()
     }
 
+    /// For each stem the fields where a part looked for it that adds to the score of a hit.
+    pub(super) fn fields_of(&self, parts: &[PartExplain]) -> FxHashMap<&str, [bool; 3]> {
+        let mut fields: FxHashMap<&str, [bool; 3]> = FxHashMap::default();
+        for (shown, _) in self.shown.iter().zip(parts).filter(|(_, p)| p.score > 0.0) {
+            for word in &shown.words {
+                let of = fields.entry(&word.stem).or_default();
+                of.iter_mut().zip(0..).for_each(|(has, f)| *has |= shown.fields.has(f));
+            }
+        }
+        fields
+    }
+
     /// What each part gave to each hit of a page.
     pub(super) fn explain(
         &self,

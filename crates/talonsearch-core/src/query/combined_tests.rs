@@ -1227,3 +1227,25 @@ fn an_exclusion_in_a_group_is_named_as_the_reason() {
     drop(engine);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn an_explanation_names_a_word_only_where_its_part_looked() {
+    let docs = [DocInput {
+        id: 1,
+        title: "paid leave".into(),
+        code: "nurse".into(),
+        ..DocInput::default()
+    }];
+    for flush in [false, true] {
+        let (dir, engine) = engine_with("combined_fields", &docs, flush);
+        let req =
+            SearchRequest { explain: true, ..parse_query("@title \"paid leave\" @body nurse", 10) };
+        let found = engine.search(&req).unwrap();
+        let explained = found.hits[0].explanation.as_ref().unwrap();
+        assert_eq!(explained.matched_fields, ["title"]);
+        let words: Vec<&str> = explained.terms.iter().map(|t| t.term.as_str()).collect();
+        assert_eq!(words, ["paid", "leav"]);
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

@@ -1453,11 +1453,12 @@ fn read_hits(
             Some(marker) => marker.of(title, code, body),
             None => marks.of(title, code, body, at),
         };
-        let mut of_parts = combined
+        let of_parts = combined
             .as_ref()
             .filter(|_| req.explain)
             .map_or_else(Vec::new, |c| c.explain(segments, l0, page));
-        let hydrate_one = |h: &InternalHit| -> io::Result<ReadDoc> {
+        let hydrate_one = |i: usize| -> io::Result<ReadDoc> {
+            let h = &page[i];
             let include_doc = req.include_docs && req.only_doc.is_none_or(|id| id == h.ext_id);
             let seg = segments.get(h.seg_idx);
             // The marks alone need only part of a document on disk.
@@ -1487,12 +1488,17 @@ fn read_hits(
                 Marked::default()
             };
             let explanation = req.explain.then(|| {
+                let of_words = combined.as_ref().map(|c| c.fields_of(&of_parts[i]));
+                let everywhere = [0, 1, 2].map(|f| req.query.field_mask().has(f));
                 build_hit_explanation(
                     &doc,
                     h.score,
                     explained,
                     &explained_at,
-                    req.query.field_mask(),
+                    |stem| match &of_words {
+                        Some(fields) => fields.get(stem).copied().unwrap_or_default(),
+                        None => everywhere,
+                    },
                     schema,
                     req.field_weights,
                     averages,
@@ -1510,7 +1516,7 @@ fn read_hits(
         };
         order.sort_unstable_by_key(|&i| (page[i].seg_idx, page[i].internal_doc));
         for i in order {
-            let (marked, doc_out, exp) = hydrate_one(&page[i])?;
+            let (marked, doc_out, exp) = hydrate_one(i)?;
             if keys {
                 let InternalHit { seg_idx, internal_doc, .. } = page[i];
                 hits[i].key = match &doc_out {
@@ -1522,8 +1528,8 @@ fn read_hits(
             (hits[i].snippet, hits[i].highlighted_title) = marked;
             hits[i].doc = doc_out;
             hits[i].explanation = exp;
-            if let (Some(e), Some(parts)) = (&mut hits[i].explanation, of_parts.get_mut(i)) {
-                e.parts = std::mem::take(parts);
+            if let (Some(e), Some(parts)) = (&mut hits[i].explanation, of_parts.get(i)) {
+                e.parts.clone_from(parts);
             }
         }
         if keys {
@@ -1539,7 +1545,7 @@ fn build_hit_explanation(
     total_score: f32,
     searched: &[Searched],
     searched_at: &FxHashMap<&str, usize>,
-    field_mask: FieldMask,
+    fields_of: impl Fn(&str) -> [bool; 3],
     schema: &IndexSchema,
     field_weights: Option<FieldWeights>,
     [avgdl_title, avgdl_code, avgdl_body]: [f32; 3],
@@ -1559,7 +1565,8 @@ fn build_hit_explanation(
         let [tf_title, tf_code, tf_body] = counts[searched_at[s.stem.as_str()]];
         let tfs = [tf_title, tf_code, tf_body];
         // A word counts with all its places, once one of them is in a field that is searched.
-        let score = if !(0..3).any(|f| tfs[f as usize] > 0 && field_mask.has(f)) {
+        let wanted = fields_of(&s.stem);
+        let score = if !(0..3).any(|f| tfs[f] > 0 && wanted[f]) {
             0.0
         } else if let Some(custom_fw) = field_weights {
             bm25f_weighted_score(s.idf, tf_title, tf_code, tf_body, custom_fw.sanitized())
@@ -1601,8 +1608,8 @@ fn build_hit_explanation(
         .into_iter()
         .zip(0..)
         .filter(|&(_, f)| {
-            field_mask.has(f)
-                && terms.iter().any(|t| [t.tf_title, t.tf_code, t.tf_body][f as usize] > 0)
+            let has = |t: &TermExplain| [t.tf_title, t.tf_code, t.tf_body][f] > 0;
+            terms.iter().any(|t| has(t) && fields_of(&t.term)[f])
         })
         .map(|(name, _)| name.to_owned())
         .collect();
