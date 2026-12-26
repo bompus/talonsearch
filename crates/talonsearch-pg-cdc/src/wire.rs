@@ -926,7 +926,7 @@ pub fn run_replication_stream(
         cfg.reconnect_max_ms,
         cfg.max_reconnects,
         is_retryable_stream_error,
-        |got_somewhere| {
+        |progress| {
             let before = commits_total;
             let ended = run_replication_session(
                 cfg,
@@ -934,9 +934,12 @@ pub fn run_replication_stream(
                 &mut backfill_done,
                 &mut commits_total,
                 &mut slot_seen,
-                on_stream,
+                &mut || {
+                    progress.accepted();
+                    on_stream();
+                },
             );
-            *got_somewhere = commits_total > before;
+            progress.applied = commits_total > before;
             ended
         },
     )

@@ -973,16 +973,19 @@ pub fn run_replication_stream(
         cfg.reconnect_max_ms,
         cfg.max_reconnects,
         is_connection_error,
-        |got_somewhere| {
+        |progress| {
             let before = processor.stats.commits;
             let ended = run_replication_session(
                 cfg,
                 processor,
                 &mut did_backfill,
                 &mut printed_ready,
-                on_stream,
+                &mut || {
+                    progress.accepted();
+                    on_stream();
+                },
             );
-            *got_somewhere = processor.stats.commits > before;
+            progress.applied = processor.stats.commits > before;
             ended
         },
     )

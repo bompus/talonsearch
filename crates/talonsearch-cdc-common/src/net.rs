@@ -11,6 +11,8 @@ use std::time::{Duration, Instant};
 const READ_BUFFER: usize = 64 * 1024;
 /// The first wait before connecting again. Each one after it is twice as long.
 const FIRST_WAIT_MS: u64 = if cfg!(test) { 1 } else { 500 };
+/// A stream that lasts this long is worth connecting for again.
+const STEADY: Duration = Duration::from_millis(if cfg!(test) { 50 } else { 5_000 });
 
 #[derive(Debug)]
 enum Transport {
@@ -87,26 +89,39 @@ impl Write for DbStream {
     }
 }
 
+/// What a session tells `keep_connected`. It got somewhere if it applied changes, or if its stream
+/// lasted. The time that it took to connect says nothing, as a firewall can let that hang.
+#[derive(Debug, Default)]
+pub struct Progress {
+    pub applied: bool,
+    accepted: Option<Instant>,
+}
+
+impl Progress {
+    /// Call when the server has accepted the stream.
+    pub fn accepted(&mut self) {
+        self.accepted = Some(Instant::now());
+    }
+}
+
 /// Runs `session` until it ends well, or with an error that waiting cannot fix. After any other error it
-/// waits up to `max_wait_ms` and starts again, at most `max_tries` times in a row. `session` sets its
-/// flag when it has got somewhere, and a session that lasts five seconds has too: both start the count
-/// and the waits from the beginning.
+/// waits up to `max_wait_ms` and starts again, at most `max_tries` times in a row. A session that got
+/// somewhere starts the count and the waits from the beginning.
 pub fn keep_connected(
     program: &str,
     max_wait_ms: u64,
     max_tries: Option<u32>,
     can_retry: impl Fn(&io::Error) -> bool,
-    mut session: impl FnMut(&mut bool) -> io::Result<()>,
+    mut session: impl FnMut(&mut Progress) -> io::Result<()>,
 ) -> io::Result<()> {
     let mut wait_ms = FIRST_WAIT_MS;
     let mut tries = 0u32;
     loop {
-        let started = Instant::now();
-        let mut got_somewhere = false;
-        let Err(e) = session(&mut got_somewhere) else {
+        let mut progress = Progress::default();
+        let Err(e) = session(&mut progress) else {
             return Ok(());
         };
-        if got_somewhere || started.elapsed() >= Duration::from_secs(5) {
+        if progress.applied || progress.accepted.is_some_and(|at| at.elapsed() >= STEADY) {
             wait_ms = FIRST_WAIT_MS;
             tries = 0;
         }
@@ -132,9 +147,9 @@ mod tests {
             0,
             Some(max_tries),
             |e| e.kind() == io::ErrorKind::ConnectionReset,
-            |got_somewhere| {
+            |progress| {
                 n += 1;
-                *got_somewhere = good.contains(&n);
+                progress.applied = good.contains(&n);
                 Err(io::Error::from(if n == 2 { last } else { io::ErrorKind::ConnectionReset }))
             },
         );
@@ -151,5 +166,31 @@ mod tests {
         assert_eq!(sessions(1, &[2], lost), 3);
         assert_eq!(sessions(9, &[], io::ErrorKind::PermissionDenied), 2);
         assert!(keep_connected("test", 0, None, |_| true, |_| Ok(())).is_ok());
+    }
+
+    #[test]
+    fn only_a_stream_that_lasts_starts_the_count_again() {
+        for (accepts, sessions) in [(false, 2), (true, 3)] {
+            let mut n = 0;
+            let ended = keep_connected(
+                "test",
+                0,
+                Some(1),
+                |_| true,
+                |progress| {
+                    n += 1;
+                    if accepts && n == 2 {
+                        progress.accepted();
+                    }
+                    // The first and second take long, perhaps only to find that nobody answers.
+                    if n <= 2 {
+                        std::thread::sleep(STEADY);
+                    }
+                    Err(io::Error::from(io::ErrorKind::TimedOut))
+                },
+            );
+            assert!(ended.is_err());
+            assert_eq!(n, sessions, "accepts: {accepts}");
+        }
     }
 }
