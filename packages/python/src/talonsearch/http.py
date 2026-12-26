@@ -336,6 +336,11 @@ class TalonHttpClient:
                     self._close_unlocked()
                     if attempt == max_attempts - 1:
                         raise
+                except BaseException:
+                    # Refused, too slow or interrupted. A connection with an unread answer takes no
+                    # further request, so the next one needs a new connection.
+                    self._close_unlocked()
+                    raise
             else:  # pragma: no cover
                 raise RuntimeError("unreachable") from last_exc
 

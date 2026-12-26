@@ -1,8 +1,10 @@
 import os
 import re
+import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -217,6 +219,33 @@ class TalonPythonClientTest(unittest.TestCase):
                 if fields:
                     with self.assertRaisesRegex(RuntimeError, "`category` cannot be null"):
                         idx.search("alpha", filter={"category": None})
+
+    def test_requests_go_on_after_a_refused_and_a_late_answer(self) -> None:
+        with socket.socket() as server:
+            server.bind(("127.0.0.1", 0))
+            client = TalonHttpClient(f"http://127.0.0.1:{server.getsockname()[1]}", timeout=0.3)
+            with self.assertRaises(ConnectionRefusedError):
+                client.list_indexes()
+
+            server.listen()
+            silent = threading.Event()
+
+            def serve() -> None:
+                late, _ = server.accept()
+                silent.wait(10)
+                ready, _ = server.accept()
+                with late, ready:
+                    ready.recv(65536)
+                    ready.sendall(b'HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n[]')
+
+            thread = threading.Thread(target=serve, daemon=True)
+            thread.start()
+            with self.assertRaises(TimeoutError):
+                client.list_indexes()
+            silent.set()
+            self.assertEqual(client.list_indexes(), [])
+            thread.join(10)
+            client.close()
 
     def test_mapped_native(self) -> None:
         with (
