@@ -29,7 +29,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 /// Documents in memory start moving to a segment at this many, or at this many WAL bytes.
-const FLUSH_AT_DOCS: usize = 32_768;
+const FLUSH_AT_DOCS: usize = 20_480;
 const FLUSH_AT_WAL_BYTES: u64 = 32 * 1024 * 1024;
 /// A write waits for the documents in memory to be moved once they pass the limits this many times.
 const FULL_FACTOR: usize = 8;
