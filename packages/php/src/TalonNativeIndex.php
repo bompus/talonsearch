@@ -96,26 +96,17 @@ final class TalonNativeIndex
      */
     public static function version(?string $libPath = null): string
     {
-        $ffi = self::loadLibrary($libPath);
-        $raw = $ffi->talon_version();
-        return is_string($raw) && $raw !== '' ? $raw : 'unknown';
+        return self::loadLibrary($libPath)->talon_version();
     }
 
     /**
-     * Return structured native library build metadata (`version`, `git_sha`, `build_version`).
+     * Return structured native library build metadata (`version`, `git_sha`, `build_version`, `zstd`).
      *
-     * @return array{version: string, git_sha: string, build_version: string}
+     * @return array{version: string, git_sha: string, build_version: string, zstd: string}
      */
     public static function buildInfo(?string $libPath = null): array
     {
-        $ffi = self::loadLibrary($libPath);
-        $raw = $ffi->talon_build_info();
-        if (is_string($raw) && $raw !== '') {
-            /** @var array{version: string, git_sha: string, build_version: string} */
-            return json_decode($raw, true, 16, JSON_THROW_ON_ERROR);
-        }
-        $v = self::version($libPath);
-        return ['version' => $v, 'git_sha' => 'unknown', 'build_version' => $v];
+        return json_decode(self::loadLibrary($libPath)->talon_build_info(), true, 16, JSON_THROW_ON_ERROR);
     }
 
     /**

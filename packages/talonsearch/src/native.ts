@@ -20,7 +20,7 @@ export type { DocInput } from "./types.ts";
 
 interface NapiAddon {
   version(): string;
-  buildInfo?: () => string;
+  buildInfo(): string;
   createEmpty(indexDir: string, schemaJson: string): unknown;
   openOrCreate(indexDir: string, schemaJson: string): unknown;
   buildAndOpen(jsonlPath: string, indexDir: string, schemaJson: string, threads: number): unknown;
@@ -128,15 +128,8 @@ function loadNapiBackend(resolvedPath: string): NativeBackend {
     );
   }
   return {
-    version: () => (typeof addon.version === "function" ? addon.version() : "unknown"),
-    buildInfo: () => {
-      if (typeof addon.buildInfo === "function") {
-        return JSON.parse(addon.buildInfo()) as NativeBuildInfo;
-      }
-      const v = typeof addon.version === "function" ? addon.version() : "unknown";
-      const [ver = "unknown", sha = "unknown"] = v.split("+");
-      return { version: ver, git_sha: sha, build_version: v };
-    },
+    version: () => addon.version(),
+    buildInfo: () => JSON.parse(addon.buildInfo()) as NativeBuildInfo,
     createEmpty: (indexDir, schemaJson) => addon.createEmpty(indexDir, schemaJson) ?? null,
     openOrCreate: (indexDir, schemaJson) => addon.openOrCreate(indexDir, schemaJson) ?? null,
     buildAndOpen: (jsonlPath, indexDir, schemaJson, threads) =>

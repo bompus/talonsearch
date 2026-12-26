@@ -53,19 +53,8 @@ export function loadBunBackend(ffi: BunFfi, resolvedPath: string): NativeBackend
   const syms = lib.symbols;
 
   return {
-    version() {
-      const p = syms.talon_version();
-      return p ? new CString(p).toString() : "unknown";
-    },
-    buildInfo() {
-      const p = syms.talon_build_info();
-      if (p) {
-        return JSON.parse(new CString(p).toString()) as NativeBuildInfo;
-      }
-      const v = this.version();
-      const [ver = "unknown", sha = "unknown"] = v.split("+");
-      return { version: ver, git_sha: sha, build_version: v };
-    },
+    version: () => new CString(syms.talon_version()).toString(),
+    buildInfo: () => JSON.parse(new CString(syms.talon_build_info()).toString()) as NativeBuildInfo,
     createEmpty(indexDir, schemaJson) {
       const d = cstr(indexDir);
       const s = cstr(schemaJson);

@@ -119,9 +119,8 @@ export interface NativeBuildInfo {
   version: string;
   git_sha: string;
   build_version: string;
-  fast_sort?: boolean;
   /** The zstd that packs stored documents. Each reads what the other wrote. */
-  zstd?: "bun" | "c";
+  zstd: "bun" | "c";
 }
 
 export interface NativeBackend {
@@ -270,8 +269,6 @@ export class TalonNativeIndexBase<D extends object = DocInput, Id extends DocId 
   /** The same memory as 32-bit halves, because creating a BigInt for each hit is slow. */
   private readonly fastIdHalves = new Uint32Array(this.fastIds.buffer);
   private readonly fastTotalHalves = new Uint32Array(this.fastTotal.buffer);
-  /** Whether the loaded library reads the sort flags. Older ones would ignore them. */
-  private readonly fastSort: boolean;
   private fastSearch: FastSearchInvoker | null;
   /** The binary fast path returns integer IDs, so string-ID indexes always use JSON. */
   private readonly stringIds: boolean;
@@ -284,7 +281,6 @@ export class TalonNativeIndexBase<D extends object = DocInput, Id extends DocId 
     this.backend = backend;
     this.handle = handle;
     this.fastSearch = backend.bindFastSearch(handle, this.fastIds, this.fastScores, this.fastTotal);
-    this.fastSort = backend.buildInfo().fast_sort === true;
     const schema = this.exec({ op: "stats" }).schema;
     this.stringIds = schema?.id_type === "string";
     this.idField = schema?.fields?.id ?? "id";
@@ -365,7 +361,7 @@ export class TalonNativeIndexBase<D extends object = DocInput, Id extends DocId 
       !opts.suggest_spelling &&
       !opts.strict_syntax &&
       !opts.field_weights &&
-      (sort === 0 || (sort !== undefined && this.fastSort)) &&
+      sort !== undefined &&
       (!opts.exclude_terms || opts.exclude_terms.length === 0) &&
       !opts.highlight_pre &&
       !opts.highlight_post &&
