@@ -1290,8 +1290,10 @@ struct PreparedL0Doc {
     text: String,
     /// Each different word, its stem, and whether it is in the title or code.
     surfaces: Vec<PreparedWord>,
-    /// Each different stem, with its packed count and its positions.
-    postings: Vec<(Range<usize>, u32, Vec<u32>)>,
+    /// Each different stem, with its posting for the first document of an empty table.
+    postings: Vec<(Range<usize>, L0Posting)>,
+    /// The positions of the postings that have several, one after another.
+    positions: Vec<u32>,
     /// How many words the title, the code and the body have.
     lengths: [u16; 3],
 }
@@ -1343,7 +1345,10 @@ fn prepare_l0_doc(
     let words = size / 8;
     let mut text = String::with_capacity(size);
     let mut surfaces: Vec<PreparedWord> = Vec::with_capacity(words);
-    let mut counted: Vec<(Range<usize>, [u16; 3], Vec<u32>)> = Vec::with_capacity(words);
+    let mut counted: Vec<(Range<usize>, [u16; 3])> = Vec::with_capacity(words);
+    // Of each word, the number of its stem above its position. One list, because one for each stem
+    // would take many small pieces of memory.
+    let mut found: Vec<u64> = Vec::with_capacity(size / 6);
     let mut word_numbers: FxHashMap<u64, usize> =
         FxHashMap::with_capacity_and_hasher(words, FxBuildHasher);
     let mut stem_numbers = word_numbers.clone();
@@ -1367,7 +1372,7 @@ fn prepare_l0_doc(
                             word_range.end..text.len()
                         };
                         stem_numbers.insert(key, counted.len());
-                        counted.push((range, [0; 3], Vec::new()));
+                        counted.push((range, [0; 3]));
                         counted.len() - 1
                     })
                 });
@@ -1377,16 +1382,17 @@ fn prepare_l0_doc(
             });
             let surface = &mut surfaces[number];
             surface.in_title_code |= field_idx != 2;
-            let (_, tfs, positions) = &mut counted[surface.stem];
-            tfs[field_idx] = tfs[field_idx].saturating_add(1);
-            positions.push((p << 2) | (field_idx as u32));
+            let tf = &mut counted[surface.stem].1[field_idx];
+            *tf = tf.saturating_add(1);
+            found.push((surface.stem as u64) << 32 | u64::from((p << 2) | (field_idx as u32)));
         });
     }
 
-    let postings = counted
-        .into_iter()
-        .map(|(stem, tfs, mut positions)| {
-            positions.sort_unstable();
+    found.sort_unstable();
+    let mut positions = Vec::with_capacity(found.len());
+    // Every stem has a position.
+    let postings = std::iter::zip(counted, found.chunk_by(|a, b| a >> 32 == b >> 32))
+        .map(|((stem, tfs), found)| {
             let packed_tf = pack_bm25f_tf(
                 schema,
                 u32::from(tfs[0]),
@@ -1399,15 +1405,24 @@ fn prepare_l0_doc(
                 avgdl_code,
                 avgdl_body,
             );
-            (stem, packed_tf, positions)
+            let found = &found[..found.len().min(L0Posting::MAX_POSITIONS)];
+            let at = if let [only] = found {
+                *only as u32
+            } else {
+                let at = positions.len() as u32;
+                positions.extend(found.iter().map(|&f| f as u32));
+                at
+            };
+            let tf_and_count = (found.len() as u32) << 8 | packed_tf;
+            (stem, L0Posting { local_idx: 0, tf_and_count, at })
         })
         .collect();
-    PreparedL0Doc { doc: Arc::new(doc), text, surfaces, postings, lengths: field_lens }
+    PreparedL0Doc { doc: Arc::new(doc), text, surfaces, postings, positions, lengths: field_lens }
 }
 
 /// Inserts a prepared doc under `L0Inner` lock; returns `true` iff live doc count increased by 1.
 fn apply_prepared_locked(guard: &mut L0Inner, prepared: PreparedL0Doc) -> bool {
-    let PreparedL0Doc { doc, text, surfaces, postings, lengths } = prepared;
+    let PreparedL0Doc { doc, text, surfaces, postings, positions, lengths } = prepared;
     let doc_id = doc.id;
     let was_live = if let Some(prev_idx) = guard.id_to_local.get(&doc_id).copied() {
         guard.retire(prev_idx)
@@ -1433,18 +1448,14 @@ fn apply_prepared_locked(guard: &mut L0Inner, prepared: PreparedL0Doc) -> bool {
             guard.surfaces.insert(word.to_owned(), (stem, in_title_code));
         }
     }
-    for (stem, packed_tf, positions) in postings {
+    let base = guard.positions.len() as u32;
+    guard.positions.extend_from_slice(&positions);
+    for (stem, posting) in postings {
         let stem = &text[stem];
-        let positions = &positions[..positions.len().min(L0Posting::MAX_POSITIONS)];
-        let at = if let [only] = positions {
-            *only
-        } else {
-            let at = guard.positions.len() as u32;
-            guard.positions.extend_from_slice(positions);
-            at
-        };
-        let tf_and_count = (positions.len() as u32) << 8 | packed_tf;
-        let posting = L0Posting { local_idx, tf_and_count, at };
+        let mut posting = L0Posting { local_idx, ..posting };
+        if posting.tf_and_count >> 8 != 1 {
+            posting.at += base;
+        }
         if let Some(list) = guard.postings.get_mut(stem) {
             list.push(posting);
         } else {
@@ -1932,11 +1943,13 @@ mod tests {
             ]
         );
         let (title, code, body) = (0, 1, 2);
-        let positions: Vec<_> = p.postings.iter().map(|(s, _, at)| (of(s), at.len())).collect();
-        assert_eq!(p.postings[0].2, [title, code, body, (2 << 2) | body]);
-        assert_eq!(p.postings[1].2, [(1 << 2) | title, (3 << 2) | body]);
+        let positions: Vec<_> =
+            p.postings.iter().map(|(s, at)| (of(s), at.tf_and_count >> 8)).collect();
+        assert_eq!(p.positions[..4], [title, code, body, (2 << 2) | body]);
+        assert_eq!(p.positions[4..6], [(1 << 2) | title, (3 << 2) | body]);
         assert_eq!(positions[3], ("a".to_owned(), 70_000));
-        assert_eq!(count_field_tfs(&p.postings[0].2), (1, 1, 2));
+        assert_eq!(p.positions.len(), 70_006);
+        assert_eq!(count_field_tfs(&p.positions[..4]), (1, 1, 2));
     }
 
     #[test]
