@@ -18,7 +18,7 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
 use std::fs::{self, File};
-use std::hash::{BuildHasher, Hash};
+use std::hash::{BuildHasher, Hash, Hasher};
 use std::io::{self, BufWriter, Seek, SeekFrom, Write};
 use std::ops::Range;
 use std::path::Path;
@@ -360,23 +360,24 @@ impl PackedPostings {
         }
     }
 
-    /// Calls `each` for every posting, in order, with its positions, which it unpacks to `positions`.
-    fn unpack(&self, positions: &mut Vec<u32>, mut each: impl FnMut(ChunkPosting, &[u32])) {
+    /// Calls `each` for every posting in the `bytes` of a list, in order, with its positions, which it
+    /// unpacks to `positions`.
+    fn unpack(bytes: &[u8], positions: &mut Vec<u32>, mut each: impl FnMut(ChunkPosting, &[u32])) {
         let mut cur = 0usize;
         let mut local_doc = 0u32;
-        while cur < self.bytes.len() {
-            let head = read_varint(&self.bytes, &mut cur);
+        while cur < bytes.len() {
+            let head = read_varint(bytes, &mut cur);
             local_doc += head >> 2;
             let (mut tf_title, mut tf_code) = (0u16, 0u16);
             if head & 2 != 0 {
-                tf_title = read_varint(&self.bytes, &mut cur) as u16;
-                tf_code = read_varint(&self.bytes, &mut cur) as u16;
+                tf_title = read_varint(bytes, &mut cur) as u16;
+                tf_code = read_varint(bytes, &mut cur) as u16;
             }
-            let pos_len = if head & 1 != 0 { 1 } else { read_varint(&self.bytes, &mut cur) as u16 };
+            let pos_len = if head & 1 != 0 { 1 } else { read_varint(bytes, &mut cur) as u16 };
             positions.clear();
             let mut pos = 0u32;
             for _ in 0..pos_len {
-                pos += read_varint(&self.bytes, &mut cur);
+                pos += read_varint(bytes, &mut cur);
                 positions.push(pos);
             }
             each(ChunkPosting { local_doc, pos_len, tf_title, tf_code }, positions);
@@ -537,7 +538,9 @@ struct ChunkOutput {
     docstore_blocks: Vec<(u64, u32)>,
     term_bytes: Vec<u8>,
     term_spans: Vec<(u32, u32, ())>,
-    postings: Vec<PackedPostings>,
+    /// The lists of the terms, one after another, and where each ends.
+    postings: Vec<u8>,
+    postings_ends: Vec<u32>,
     surf_bytes: Vec<u8>,
     surf_entries: Vec<(u32, u32, (u32, bool))>,
     tenants: FxHashMap<u32, Vec<u32>>,
@@ -547,10 +550,121 @@ struct ChunkOutput {
 }
 
 impl ChunkOutput {
-    #[inline]
-    fn term_str(&self, lid: usize) -> &str {
+    /// The postings of a term.
+    fn list(&self, lid: usize) -> &[u8] {
+        let start = if lid == 0 { 0 } else { self.postings_ends[lid - 1] };
+        &self.postings[start as usize..self.postings_ends[lid] as usize]
+    }
+
+    fn term_bytes(&self, lid: usize) -> &[u8] {
         let (st, en, ()) = self.term_spans[lid];
-        std::str::from_utf8(&self.term_bytes[st as usize..en as usize]).unwrap_or("")
+        &self.term_bytes[st as usize..en as usize]
+    }
+
+    fn surf_bytes(&self, at: usize) -> &[u8] {
+        let (st, en, _) = self.surf_entries[at];
+        &self.surf_bytes[st as usize..en as usize]
+    }
+}
+
+/// The text of a word, whose bytes come from a `str`.
+fn text(word: &[u8]) -> String {
+    std::str::from_utf8(word).unwrap_or_default().to_owned()
+}
+
+/// A term or spelling of a chunk, in few bytes, because a merge sorts millions of them.
+#[derive(Clone, Copy, Default)]
+struct WordRef {
+    /// Its first 8 bytes. With the length, they are all of most words.
+    prefix: u64,
+    /// Its place in the chunk.
+    at: u32,
+    chunk: u16,
+    /// At most 65,535 for longer ones.
+    len: u16,
+}
+
+/// The words of all chunks, split by their hash, so that threads can take a part each.
+struct WordShards<'a, F> {
+    chunks: &'a [ChunkOutput],
+    /// The word at a place of a chunk.
+    word: F,
+    /// Of each chunk, its words by shard, and where each shard ends.
+    split: Vec<(Vec<WordRef>, Vec<u32>)>,
+}
+
+impl<'a, F: Fn(&'a ChunkOutput, usize) -> &'a [u8] + Sync> WordShards<'a, F> {
+    fn new(
+        chunks: &'a [ChunkOutput],
+        num_shards: usize,
+        count: impl Fn(&ChunkOutput) -> usize + Sync,
+        word: F,
+    ) -> Self {
+        let split = |(chunk, ch): (usize, &'a ChunkOutput)| {
+            let shard_of = |at| {
+                // The hash of a `str` of these bytes.
+                let mut hasher = FxBuildHasher.build_hasher();
+                hasher.write(word(ch, at));
+                hasher.write_u8(0xff);
+                (hasher.finish() as usize % num_shards) as u8
+            };
+            let shards: Vec<u8> = (0..count(ch)).map(shard_of).collect();
+            let mut next = vec![0u32; num_shards];
+            for &shard in &shards {
+                next[usize::from(shard)] += 1;
+            }
+            let mut start = 0;
+            for n in &mut next {
+                start += std::mem::replace(n, start);
+            }
+            let mut words = vec![WordRef::default(); shards.len()];
+            for (at, &shard) in shards.iter().enumerate() {
+                let bytes = word(ch, at);
+                let mut prefix = [0; 8];
+                let start = bytes.len().min(8);
+                prefix[..start].copy_from_slice(&bytes[..start]);
+                let place = &mut next[usize::from(shard)];
+                words[*place as usize] = WordRef {
+                    prefix: u64::from_be_bytes(prefix),
+                    at: at as u32,
+                    chunk: chunk as u16,
+                    len: bytes.len().min(0xffff) as u16,
+                };
+                *place += 1;
+            }
+            (words, next)
+        };
+        let split = chunks.par_iter().enumerate().map(split).collect();
+        Self { chunks, word, split }
+    }
+
+    fn word(&self, w: WordRef) -> &'a [u8] {
+        (self.word)(&self.chunks[usize::from(w.chunk)], w.at as usize)
+    }
+
+    /// In the order of their bytes.
+    fn cmp(&self, a: WordRef, b: WordRef) -> std::cmp::Ordering {
+        a.prefix.cmp(&b.prefix).then_with(|| {
+            if a.len <= 8 && b.len <= 8 {
+                a.len.cmp(&b.len)
+            } else {
+                self.word(a).cmp(self.word(b))
+            }
+        })
+    }
+
+    /// The words of a shard in order. Equal ones are in the order of their chunks.
+    fn sorted(&self, shard: usize) -> Vec<WordRef> {
+        let part = |ends: &[u32]| {
+            let start = if shard == 0 { 0 } else { ends[shard - 1] };
+            start as usize..ends[shard] as usize
+        };
+        let mut all = Vec::with_capacity(self.split.iter().map(|(_, ends)| part(ends).len()).sum());
+        for (words, ends) in &self.split {
+            all.extend_from_slice(&words[part(ends)]);
+        }
+        all.sort_unstable_by(|a, b| self.cmp(*a, *b).then_with(|| a.chunk.cmp(&b.chunk)));
+        all
     }
 }
 
@@ -977,7 +1091,7 @@ fn finalize_chunks_to_segment(
     raw_bytes: u64,
     pool: &rayon::ThreadPool,
     threads: usize,
-    mut chunks: Vec<ChunkOutput>,
+    chunks: Vec<ChunkOutput>,
     index_dir: &Path,
     schema: &IndexSchema,
 ) -> io::Result<SegmentMeta> {
@@ -1011,7 +1125,6 @@ fn finalize_chunks_to_segment(
     let mut terms_res: io::Result<EncodedTermsResult> = Ok((Vec::new(), Vec::new()));
     let mut sorted_surfaces: Vec<(String, Option<String>, bool)> = Vec::new();
 
-    let postings = chunks.iter_mut().map(|ch| std::mem::take(&mut ch.postings)).collect();
     pool.scope(|s| {
         let chunks_ref = &chunks;
         let offsets_ref = &chunk_offsets;
@@ -1070,42 +1183,25 @@ fn finalize_chunks_to_segment(
 
         // Track B: Fully parallel surface partition + dedup + sort (borrows `&str` until deduped!)
         s.spawn(move |_| {
-            type SurfaceBucket<'a> = Vec<(&'a str, &'a str, bool)>;
-            let per_chunk_buckets: Vec<Vec<SurfaceBucket<'_>>> = chunks_ref
-                .par_iter()
-                .map(|ch| {
-                    let mut b: Vec<SurfaceBucket<'_>> = (0..num_s).map(|_| Vec::new()).collect();
-                    for &(st, en, (lid, in_tc)) in &ch.surf_entries {
-                        let surf = std::str::from_utf8(&ch.surf_bytes[st as usize..en as usize])
-                            .unwrap_or("");
-                        let h = (FxBuildHasher.hash_one(surf) as usize) % num_s;
-                        b[h].push((surf, ch.term_str(lid as usize), in_tc));
-                    }
-                    b
-                })
-                .collect();
-
+            let shards = WordShards::new(
+                chunks_ref,
+                num_s,
+                |ch| ch.surf_entries.len(),
+                ChunkOutput::surf_bytes,
+            );
             let deduped: Vec<Vec<(String, Option<String>, bool)>> = (0..num_s)
                 .into_par_iter()
                 .map(|shard_i| {
-                    let total_in: usize =
-                        per_chunk_buckets.iter().map(|cb| cb[shard_i].len()).sum();
-                    let mut items: Vec<(&str, &str, bool)> = Vec::with_capacity(total_in);
-                    for cb in &per_chunk_buckets {
-                        items.extend_from_slice(&cb[shard_i]);
-                    }
-                    items.sort_unstable_by(|a, b| a.0.cmp(b.0));
-                    let mut out: Vec<(String, Option<String>, bool)> =
-                        Vec::with_capacity(items.len());
-                    for (surf, stem, in_tc) in items {
-                        if let Some(last) = out.last_mut() {
-                            if last.0 == surf {
-                                last.2 |= in_tc;
-                                continue;
-                            }
-                        }
-                        let stem_opt = (stem != surf).then(|| stem.to_owned());
-                        out.push((surf.to_owned(), stem_opt, in_tc));
+                    let mut out = Vec::new();
+                    for same in shards.sorted(shard_i).chunk_by(|a, b| shards.cmp(*a, *b).is_eq()) {
+                        let entry = |w: &WordRef| {
+                            chunks_ref[usize::from(w.chunk)].surf_entries[w.at as usize].2
+                        };
+                        let surf = text(shards.word(same[0]));
+                        let stem = chunks_ref[usize::from(same[0].chunk)]
+                            .term_bytes(entry(&same[0]).0 as usize);
+                        let stem = (stem != surf.as_bytes()).then(|| text(stem));
+                        out.push((surf, stem, same.iter().any(|w| entry(w).1)));
                     }
                     out
                 })
@@ -1125,7 +1221,6 @@ fn finalize_chunks_to_segment(
             *terms_slot = encode_final_sharded(
                 threads,
                 chunks_ref,
-                postings,
                 offsets_ref,
                 schema,
                 avgdl_title,
@@ -1530,7 +1625,6 @@ pub fn compact_segments_into_waves(
 fn encode_final_sharded(
     threads: usize,
     chunks: &[ChunkOutput],
-    postings: Vec<Vec<PackedPostings>>,
     offsets: &[u32],
     schema: &IndexSchema,
     avgdl_title: f32,
@@ -1538,34 +1632,12 @@ fn encode_final_sharded(
     avgdl_body: f32,
     index_dir: &Path,
 ) -> io::Result<EncodedTermsResult> {
-    type TermShardBucket<'a> = Vec<(&'a str, u16, PackedPostings)>;
     // Fine-grained sharding (4× threads, 64..=128) eliminates Zipfian tail-straggler shards where
     // several top-frequency terms collide onto a single core.
     let num_shards = (threads * 4).clamp(64, 128);
 
-    // Fully parallel hash-partition of `(term, chunk_idx, postings)` across chunks -> shards.
-    let per_chunk_shards: Vec<Vec<TermShardBucket<'_>>> = chunks
-        .par_iter()
-        .zip(postings)
-        .enumerate()
-        .map(|(ci, (ch, postings))| {
-            let ci16 = ci as u16;
-            let mut b: Vec<TermShardBucket<'_>> = (0..num_shards).map(|_| Vec::new()).collect();
-            for (lid, list) in postings.into_iter().enumerate() {
-                let term = ch.term_str(lid);
-                let h = (FxBuildHasher.hash_one(term) as usize) % num_shards;
-                b[h].push((term, ci16, list));
-            }
-            b
-        })
-        .collect();
-    let mut shards: Vec<Mutex<Vec<TermShardBucket<'_>>>> =
-        (0..num_shards).map(|_| Mutex::new(Vec::with_capacity(chunks.len()))).collect();
-    for of_chunk in per_chunk_shards {
-        for (shard, bucket) in shards.iter_mut().zip(of_chunk) {
-            shard.get_mut().push(bucket);
-        }
-    }
+    let shards =
+        WordShards::new(chunks, num_shards, |ch| ch.term_spans.len(), ChunkOutput::term_bytes);
 
     // Each worker takes the next shard, so they are ready about in the order they are written in, and
     // few wait in memory.
@@ -1581,51 +1653,51 @@ fn encode_final_sharded(
             if shard_i >= num_shards {
                 return Ok::<_, io::Error>(());
             }
-            let mut items: TermShardBucket<'_> =
-                std::mem::take(&mut *shards[shard_i].lock()).into_iter().flatten().collect();
-            items.sort_unstable_by(|a, b| a.0.cmp(b.0).then_with(|| a.1.cmp(&b.1)));
-
-            let mut metas = Vec::with_capacity(items.len());
+            let mut metas = Vec::new();
             let mut title_metas = Vec::new();
             let too_long = |term: &str, len: usize| {
                 let why = format!("term '{term}' postings ({len} B) exceeds 32 MiB segment limit");
                 io::Error::new(io::ErrorKind::InvalidData, why)
             };
 
-            for of_term in items.chunk_by_mut(|a, b| a.0 == b.0) {
-                let term = of_term[0].0;
+            for of_term in shards.sorted(shard_i).chunk_by(|a, b| shards.cmp(*a, *b).is_eq()) {
+                let term = &text(shards.word(of_term[0]));
                 let mut max_tf_t = 0u8;
                 let mut max_tf_c = 0u8;
                 let mut max_tf_b = 0u8;
-                for (_, ci, list) in of_term {
-                    let ch = &chunks[*ci as usize];
-                    let base = offsets[*ci as usize];
-                    std::mem::take(list).unpack(&mut positions, |p, positions| {
-                        let li = p.local_doc as usize;
-                        let tf_b = p.tf_body();
-                        max_tf_t = max_tf_t.max(p.tf_title.min(255) as u8);
-                        max_tf_c = max_tf_c.max(p.tf_code.min(255) as u8);
-                        max_tf_b = max_tf_b.max(tf_b.min(255) as u8);
-                        let qtf = pack_bm25f_tf(
-                            schema,
-                            u32::from(p.tf_title),
-                            u32::from(p.tf_code),
-                            u32::from(tf_b),
-                            f32::from(ch.dl_title[li]),
-                            f32::from(ch.dl_code[li]),
-                            f32::from(ch.dl_body[li]),
-                            avgdl_title,
-                            avgdl_code,
-                            avgdl_body,
-                        );
-                        let doc = base + p.local_doc;
-                        lists.push(doc, qtf, positions.iter().copied());
-                        if p.tf_title != 0 {
-                            let in_title =
-                                positions.iter().copied().filter(|p| p.trailing_zeros() >= 2);
-                            title_lists.push(doc, qtf, in_title);
-                        }
-                    });
+                for w in of_term {
+                    let ch = &chunks[usize::from(w.chunk)];
+                    let base = offsets[usize::from(w.chunk)];
+                    PackedPostings::unpack(
+                        ch.list(w.at as usize),
+                        &mut positions,
+                        |p, positions| {
+                            let li = p.local_doc as usize;
+                            let tf_b = p.tf_body();
+                            max_tf_t = max_tf_t.max(p.tf_title.min(255) as u8);
+                            max_tf_c = max_tf_c.max(p.tf_code.min(255) as u8);
+                            max_tf_b = max_tf_b.max(tf_b.min(255) as u8);
+                            let qtf = pack_bm25f_tf(
+                                schema,
+                                u32::from(p.tf_title),
+                                u32::from(p.tf_code),
+                                u32::from(tf_b),
+                                f32::from(ch.dl_title[li]),
+                                f32::from(ch.dl_code[li]),
+                                f32::from(ch.dl_body[li]),
+                                avgdl_title,
+                                avgdl_code,
+                                avgdl_body,
+                            );
+                            let doc = base + p.local_doc;
+                            lists.push(doc, qtf, positions.iter().copied());
+                            if p.tf_title != 0 {
+                                let in_title =
+                                    positions.iter().copied().filter(|p| p.trailing_zeros() >= 2);
+                                title_lists.push(doc, qtf, in_title);
+                            }
+                        },
+                    );
                 }
                 // A search reads a word of one place from its own entry, and never looks here.
                 let mut in_one_place = false;
@@ -2139,6 +2211,15 @@ where
         }
     }
 
+    let mut lists = Vec::with_capacity(postings.iter().map(|list| list.bytes.len()).sum());
+    let mut postings_ends = Vec::with_capacity(postings.len());
+    for list in postings {
+        lists.extend_from_slice(&list.bytes);
+        let end = u32::try_from(lists.len());
+        postings_ends.push(end.map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidData, "the postings of one thread exceed 4 GiB")
+        })?);
+    }
     let (term_bytes, term_spans) = term_map.into_flat();
     let (surf_bytes, surf_entries) = surface_cache.into_flat();
 
@@ -2151,7 +2232,8 @@ where
         docstore_blocks,
         term_bytes,
         term_spans,
-        postings,
+        postings: lists,
+        postings_ends,
         surf_bytes,
         surf_entries,
         tenants,
@@ -3351,6 +3433,43 @@ mod tests {
     }
 
     #[test]
+    fn the_number_of_threads_does_not_change_the_files() {
+        // Many words are equal in their first 8 bytes, or as long as that, or cut there in a letter.
+        let word = |n: u64| {
+            let start = ["equallyy", "running", "éééé", "aéééé", "a"][(n % 5) as usize];
+            let end = char::from_digit((n / 5 % 36) as u32, 36).unwrap();
+            let number = if n % 3 == 0 { (n * n % 5003).to_string() } else { String::new() };
+            format!("{start}{end}{number}")
+        };
+        let words = |from: u64| (from..from + 9).map(word).collect::<Vec<_>>().join(" ");
+        let docs: Vec<DocInput> = (1..=2500)
+            .map(|id| DocInput {
+                id,
+                title: word(id * 7),
+                body: words(id * 5),
+                ..Default::default()
+            })
+            .collect();
+        let build = |threads| {
+            let name = format!("talon_threads_{threads}_{}", std::process::id());
+            let dir = std::env::temp_dir().join(name);
+            let _ = std::fs::remove_dir_all(&dir);
+            build_segment_from_docs(&docs, &dir, &IndexSchema::default(), threads).unwrap();
+            let files = std::fs::read_dir(&dir).unwrap().map(|f| f.unwrap().path());
+            let read = |f: PathBuf| (f.file_name().unwrap().to_owned(), std::fs::read(f).unwrap());
+            let files: std::collections::BTreeMap<_, _> = files.map(read).collect();
+            std::fs::remove_dir_all(&dir).unwrap();
+            files
+        };
+        let (one, four) = (build(1), build(4));
+        assert!(one.len() > 8);
+        assert_eq!(one.keys().collect::<Vec<_>>(), four.keys().collect::<Vec<_>>());
+        for (name, bytes) in &one {
+            assert!(*bytes == four[name], "{} differs", name.display());
+        }
+    }
+
+    #[test]
     fn threads_that_load_words_at_the_same_time_all_get_them() {
         let (dir, _) = segment_with_many_words("words_at_once");
         // None stands for all words.
@@ -3413,7 +3532,9 @@ mod tests {
         }
         let mut positions = vec![7];
         let mut got = Vec::new();
-        packed.unpack(&mut positions, |p, kept| got.push((p, kept.to_vec())));
+        PackedPostings::unpack(&packed.bytes, &mut positions, |p, kept| {
+            got.push((p, kept.to_vec()));
+        });
         assert_eq!(got.len(), docs.len());
         for ((p, kept), (doc, entries)) in got.iter().zip(&docs) {
             let count = |field| entries.iter().filter(|&e| e & 3 == field).count();
