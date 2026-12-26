@@ -39,6 +39,14 @@ type Filter = Record<string, unknown> | undefined;
 type Call = (filter: Filter) => unknown;
 type Found = SearchResponse<object, string | number>;
 
+/** One document of tenant 7 and one of tenant 8. */
+const docsOf = (schema: IndexSchema, tenant: string) =>
+  [7, 8].map((t) => ({
+    id: schema.id_type === "string" ? `${t}` : t,
+    title: "note",
+    [tenant]: t,
+  })) as { id: number }[];
+
 let dir = "";
 let daemon: ChildProcess;
 let base = "";
@@ -62,21 +70,22 @@ beforeAll(async () => {
     daemon.once("exit", (code) => reject(new Error(`talonsearchd exited with ${code}`)));
   });
   client = new TalonHttpClient({ baseUrl: base });
-  for (const [name, { schema, tenant }] of Object.entries(INDEXES)) {
-    const docs = [7, 8].map((t) => ({
-      id: schema.id_type === "string" ? `${t}` : t,
-      title: "note",
-      [tenant]: t,
-    })) as { id: number }[];
+  // Making an index waits for the disk many times, which a busy one makes long: the server makes its own
+  // at once, and in the process the second is a copy of the first.
+  const served = Object.entries(INDEXES).map(async ([name, { schema, tenant }]) => {
     await client.createIndex(name, { schema });
-    await client.upsert(name, docs);
-    native[name] = [BunNativeIndex, TalonNativeIndex].map((open, i) => {
-      const index = open.openOrCreate(path.join(dir, `${name}-${i}`), { schema });
-      index.upsert(docs);
-      return index;
-    });
+    await client.upsert(name, docsOf(schema, tenant));
+  });
+  for (const [name, { schema, tenant }] of Object.entries(INDEXES)) {
+    const [first, second] = [0, 1].map((i) => path.join(dir, `${name}-${i}`)) as [string, string];
+    const made = BunNativeIndex.openOrCreate(first, { schema });
+    made.upsert(docsOf(schema, tenant));
+    made.close();
+    fs.cpSync(first, second, { recursive: true });
+    native[name] = [BunNativeIndex.open(first), TalonNativeIndex.open(second)];
   }
-});
+  await Promise.all(served);
+}, 30_000);
 
 afterAll(() => {
   for (const index of Object.values(native).flat()) {
