@@ -15,6 +15,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use talonsearch_cdc_common::net::{keep_connected, DbStream as PgStream};
+use talonsearch_cdc_common::ops::SAVE_EVERY;
 use talonsearch_cdc_common::{
     connect_tcp, is_connection_error, parse_db_url, validate_backfill_where, Column, RowReader,
 };
@@ -452,7 +453,7 @@ fn scram_sha256_auth(stream: &mut PgStream, password: &str, mechanisms: &[u8]) -
 fn connect_pg(cfg: &PgReplConfig, replication: bool) -> io::Result<PgStream> {
     let tcp = connect_tcp(&cfg.host, cfg.port)?;
     tcp.set_nodelay(true)?;
-    tcp.set_read_timeout(Some(Duration::from_secs(30)))?;
+    tcp.set_read_timeout(Some(READ_TIMEOUT))?;
 
     let mut stream = PgStream::plain(tcp);
     if cfg.ssl_mode != SslMode::Disable {
@@ -780,34 +781,90 @@ pub fn wait_for_commits(cfg: &PgReplConfig) -> io::Result<()> {
     wait_for_running(&mut open_session(cfg, false)?)
 }
 
-fn wait_for_running(stream: &mut PgStream) -> io::Result<()> {
-    let mut column = |sql: &str| {
-        write_single_statement(stream, sql, None)?;
-        let mut out: Vec<String> = Vec::new();
-        read_rows(stream, |_, row| {
-            out.extend(row.into_iter().next().flatten());
-            Ok(())
-        })?;
-        io::Result::Ok(out)
+/// The first column of what a query returns.
+fn column(stream: &mut PgStream, sql: &str) -> io::Result<Vec<String>> {
+    let rows = walsender_rows(stream, sql)?;
+    Ok(rows.into_iter().filter_map(|row| row.into_iter().next().flatten()).collect())
+}
+
+const OWN_STANDBY: &str = "the database takes this program for one of its standbys";
+
+/// `true` when the server has commits wait for the follower, until its settings are changed.
+pub fn is_own_standby(err: &io::Error) -> bool {
+    err.to_string().starts_with(OWN_STANDBY)
+}
+
+/// Fails when `synchronous_standby_names` includes this program. The server would have commits wait for
+/// it, which waits for these to become visible, and would count it as a copy of the data. The server
+/// compares the names with that of the connection, and every role may see both.
+fn check_not_standby(stream: &mut PgStream) -> io::Result<()> {
+    let mut setting = |name: &str| {
+        Ok::<_, io::Error>(column(stream, &format!("SHOW {name}"))?.pop().unwrap_or_default())
     };
+    let names = setting("synchronous_standby_names")?;
+    if names.is_empty() || !includes_standby(&names, &setting("application_name")?) {
+        return Ok(());
+    }
+    Err(io::Error::new(
+        io::ErrorKind::InvalidInput,
+        format!(
+            "{OWN_STANDBY}, so its commits would wait for an index: synchronous_standby_names is `{names}`. Name only the real standbys there, without `*`, and run SELECT pg_reload_conf()"
+        ),
+    ))
+}
+
+/// Reads `a, "b c"`, `2 (a, b)`, `FIRST 2 (a, b)` or `ANY 2 (a, b)`, in which `*` is every name.
+fn includes_standby(names: &str, name: &str) -> bool {
+    let list = match names.find(['(', '"']) {
+        Some(at) if names[at..].starts_with('(') => &names[at + 1..],
+        _ => names,
+    };
+    let is_it = |found: &str| found == "*" || found.eq_ignore_ascii_case(name);
+    let (mut found, mut is_quoted) = (String::new(), false);
+    for c in list.chars() {
+        match c {
+            // A quote in a name is doubled, which leaves a name without it. Such a one is not ours.
+            '"' => is_quoted = !is_quoted,
+            ',' | ')' if !is_quoted => {
+                if is_it(&found) {
+                    return true;
+                }
+                found.clear();
+            }
+            c if c.is_whitespace() && !is_quoted => {}
+            c => found.push(c),
+        }
+    }
+    !found.is_empty() && is_it(&found)
+}
+
+/// How often a wait looks whether the settings of the server have changed, so that it would not end.
+const LOOK_AGAIN: Duration = Duration::from_secs(1);
+
+fn wait_for_running(stream: &mut PgStream) -> io::Result<()> {
     // Nothing tells which transactions are being committed, so this waits for all that write. Each has
     // a lock on its own number until others see it. One that was prepared may stay for days, and is
     // sent when it is committed.
     let running = "SELECT transactionid::text FROM pg_locks \
                    WHERE locktype = 'transactionid' AND mode = 'ExclusiveLock' \
                    AND granted AND pid IS NOT NULL";
-    let began = column(running)?;
+    let began = column(stream, running)?;
     if began.is_empty() {
         return Ok(());
     }
     // Only a standby holds a commit up for longer than a moment.
     let has_standby =
-        column("SHOW synchronous_standby_names")?.first().is_some_and(|names| !names.is_empty());
+        column(stream, "SHOW synchronous_standby_names")?.first().is_some_and(|n| !n.is_empty());
     let started = Instant::now();
+    let mut looked = started;
     let mut is_said = false;
-    while column(running)?.iter().any(|xid| began.contains(xid)) {
+    while column(stream, running)?.iter().any(|xid| began.contains(xid)) {
         if !has_standby && started.elapsed() >= Duration::from_secs(1) {
             break;
+        }
+        if looked.elapsed() >= LOOK_AGAIN {
+            check_not_standby(stream)?;
+            looked = Instant::now();
         }
         if !is_said && started.elapsed() >= Duration::from_secs(5) {
             is_said = true;
@@ -819,6 +876,8 @@ fn wait_for_running(stream: &mut PgStream) -> io::Result<()> {
     }
     Ok(())
 }
+
+const READ_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// How long a change that was sent may take to become visible, before the connection for the changes
 /// would end for lack of an answer. The change is then sent again.
@@ -832,6 +891,7 @@ fn wait_until_visible(stream: &mut PgStream, xid: u32) -> io::Result<()> {
     // Of the 64 bits, a change has the lower half.
     let low = |text: Option<&str>| text.unwrap_or("").parse::<u64>().unwrap_or(0) as u32;
     let started = Instant::now();
+    let mut looked = started;
     loop {
         write_single_statement(stream, sql, None)?;
         let mut is_visible = false;
@@ -845,6 +905,10 @@ fn wait_until_visible(stream: &mut PgStream, xid: u32) -> io::Result<()> {
         })?;
         if is_visible {
             return Ok(());
+        }
+        if looked.elapsed() >= LOOK_AGAIN {
+            check_not_standby(stream)?;
+            looked = Instant::now();
         }
         if started.elapsed() > VISIBLE_WITHIN {
             return Err(io::Error::new(
@@ -909,7 +973,9 @@ impl RowSource {
                     *session = Some((stream, Instant::now()));
                     return Ok(found);
                 }
-                Err(e) if e.kind() == io::ErrorKind::TimedOut => return Err(e),
+                Err(e) if e.kind() == io::ErrorKind::TimedOut || is_own_standby(&e) => {
+                    return Err(e)
+                }
                 Err(_) => {}
             }
         }
@@ -1296,9 +1362,13 @@ fn expect_server(stream: &mut PgStream, sql: &str, want: &ServerIdentity) -> io:
     Err(io::Error::new(io::ErrorKind::ConnectionAborted, "another server took over"))
 }
 
-/// Identifies the primary. A standby is an error that waiting can fix.
+/// Identifies the primary. A standby is an error that waiting can fix. Fails too when the primary would
+/// take the follower for a standby.
 pub fn server_identity(cfg: &PgReplConfig) -> io::Result<ServerIdentity> {
-    identify(&mut connect_pg(cfg, true)?, IDENTIFY)
+    let mut stream = connect_pg(cfg, true)?;
+    let identity = identify(&mut stream, IDENTIFY)?;
+    check_not_standby(&mut stream)?;
+    Ok(identity)
 }
 
 /// Where the server's history left `timeline`, or `None` when it was never on it. Changes after
@@ -1372,6 +1442,7 @@ fn run_replication_session(
     if let Some(want) = &cfg.expect_server {
         expect_server(&mut stream, IDENTIFY, want)?;
     }
+    check_not_standby(&mut stream)?;
     check_slot_kept(&mut stream, cfg, processor.last_lsn(), slot_seen)?;
 
     // 1. Optionally create logical replication slot (keeping exported snapshot alive for exact backfill).
@@ -1455,8 +1526,19 @@ fn run_replication_session(
 
     // 3. Consume CopyData ('d') XLogData + PrimaryKeepalive loop
     let mut written_lsn = processor.last_lsn();
+    let mut told = written_lsn;
+    // A position that is not saved yet.
+    let mut waiting = 0;
 
     loop {
+        if waiting > processor.last_lsn() && !stream.is_ready_within(SAVE_EVERY, READ_TIMEOUT)? {
+            processor.record_checkpoint(waiting)?;
+        }
+        // At once. The settings can change so that commits wait for this one.
+        if processor.last_lsn() > told {
+            told = processor.last_lsn();
+            send_standby_ack(&mut stream, written_lsn.max(told), told)?;
+        }
         let Some((tag, payload)) = read_pg_frame_opt(&mut stream, true)? else {
             rows.close_idle();
             send_standby_ack(&mut stream, written_lsn, processor.last_lsn())?;
@@ -1484,6 +1566,7 @@ fn run_replication_session(
                         let prev_commits = processor.stats.commits;
                         processor.apply_raw_message(&payload[25..])?;
                         if processor.stats.commits > prev_commits {
+                            waiting = written_lsn;
                             *commits_total += processor.stats.commits - prev_commits;
                             if let Some(every) = cfg.compact_every {
                                 if every > 0 && (*commits_total).is_multiple_of(every) {
@@ -1514,6 +1597,7 @@ fn run_replication_session(
                         // checkpoint to `wal_end` so PostgreSQL can recycle WAL even while mapped
                         // tables are idle on a busy primary.
                         if processor.targets.is_idle() && wal_end > processor.last_lsn() {
+                            waiting = wal_end;
                             processor.record_checkpoint(wal_end)?;
                         }
                         written_lsn = written_lsn.max(processor.last_lsn());
@@ -1544,6 +1628,24 @@ fn run_replication_session(
 mod tests {
     use super::*;
     use std::path::Path;
+
+    #[test]
+    fn standby_names_are_read_as_the_server_does() {
+        for (names, is_in) in [
+            ("*", true),
+            ("one, *", true),
+            ("ANY 1 (one, \"*\")", true),
+            ("FIRST 2 (one, Search)", true),
+            ("2(one,\"search\")", true),
+            ("one, two", false),
+            ("\"search, too\", \"(search)\"", false),
+            ("ANY 1 (search_2)", false),
+        ] {
+            assert_eq!(includes_standby(names, "search"), is_in, "{names}");
+        }
+        // Most connections have no name.
+        assert!(!includes_standby("ANY 1 (one, two)", "") && includes_standby("*", ""));
+    }
 
     #[test]
     fn a_history_file_tells_where_a_timeline_ended() {

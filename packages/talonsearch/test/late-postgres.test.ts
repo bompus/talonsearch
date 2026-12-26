@@ -168,4 +168,90 @@ describe.skipIf(!PG_BIN)("PostgreSQL, a commit that is not visible yet", () => {
       await p.stop();
     }
   }, 60_000);
+
+  const standbys = async (names: string): Promise<void> => {
+    exec(`ALTER SYSTEM SET synchronous_standby_names = '${names}'`);
+    exec("SELECT pg_reload_conf()");
+    await Bun.sleep(300);
+  };
+  const refused = "the database takes this program for one of its standbys";
+
+  test("does not start where commits would wait for it", async () => {
+    exec("CREATE TABLE own (id int PRIMARY KEY, title text)");
+    exec("INSERT INTO own VALUES (1, 'Row')");
+    exec("CREATE PUBLICATION late_own FOR TABLE own");
+    // With no more rights than it needs.
+    exec("CREATE ROLE follower LOGIN REPLICATION");
+    exec("GRANT SELECT ON own TO follower");
+    const at = slot("late_own", "own");
+    const mapping = { schema: "public", table: "own", id_col: "id", title_col: "title" };
+    fs.writeFileSync(path.join(at, "mapping.json"), JSON.stringify(mapping));
+    const as = url.replace("//app", "//follower");
+    const alone = [
+      ...["--url", as, "--slot", "late_own_2", "--publication", "late_own", "--create-slot"],
+      ...["--backfill", "--mapping", "mapping.json", "--index-dir", "data", "--print-ready"],
+    ];
+    try {
+      await standbys("ANY 1 (elsewhere, *)");
+      for (const p of [
+        start("talonsearch", ["serve"], at, as),
+        start("talonsearch-pg-cdc", alone, at),
+      ]) {
+        try {
+          await until(p.log, async () => p.process.exitCode !== null);
+        } finally {
+          await p.stop();
+        }
+        expect(p.log()).toContain(refused);
+        expect(p.log()).toContain("`ANY 1 (elsewhere, *)`. Name only the real standbys there");
+      }
+      await standbys("");
+      const p = start("talonsearch", ["serve"], at, as);
+      await p.says("following changes");
+      expect(titles(at, "own")).toEqual(["Row"]);
+      await p.stop();
+    } finally {
+      await standbys("");
+    }
+  }, 60_000);
+
+  test("holds no commit up when it becomes a standby, and says so", async () => {
+    exec("CREATE TABLE turned (id int PRIMARY KEY, title text, intro text, body text)");
+    exec("CREATE TABLE unfollowed (n int)");
+    exec("ALTER TABLE turned ALTER body SET STORAGE EXTERNAL");
+    exec("INSERT INTO turned VALUES (1, 'Row', 'before', repeat('long ', 2000))");
+    const at = slot("late_turned", "turned", {
+      fields: { title: "title", body: ["intro", "body"] },
+    });
+    const p = start("talonsearch", ["serve"], at, url);
+    const sql = new Bun.SQL(url, { max: 1 });
+    const soon = (what: Promise<unknown>, ms = 5000) =>
+      Promise.race([what.then(() => "done"), Bun.sleep(ms).then(() => "waits")]);
+    try {
+      await p.says("following changes");
+      exec("INSERT INTO turned VALUES (2, 'Two', '', '')");
+      await until(p.log, async () => titles(at, "turned").includes("Two"));
+      await standbys("*");
+      const commits = async (): Promise<void> => {
+        for (let i = 3; i < 8; i++) {
+          await sql.unsafe("INSERT INTO unfollowed VALUES (1)");
+          await sql.unsafe(`INSERT INTO turned VALUES (${i}, 'More', '', '')`);
+        }
+      };
+      expect(await soon(commits())).toBe("done");
+      // This one needs the row itself, which nobody sees before the commit has ended.
+      const update = sql.unsafe("UPDATE turned SET intro = 'after' WHERE id = 1");
+      const ended = soon(update, 30_000);
+      await p.says(refused);
+      expect(p.process.exitCode).toBeNull();
+      await standbys("");
+      expect(await ended).toBe("done");
+      const body = () => documents(path.join(at, "talonsearch-data/turned"))["1"]?.["body"];
+      await until(p.log, async () => String(body()).startsWith("after"));
+    } finally {
+      await standbys("");
+      await p.stop();
+      await sql.close({ timeout: 0 });
+    }
+  }, 90_000);
 });

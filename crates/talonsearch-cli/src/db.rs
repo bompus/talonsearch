@@ -535,7 +535,8 @@ pub(crate) fn keep_following(
         });
         mark(true);
         let can_wait = if url.starts_with("postgres") {
-            pg::is_retryable_stream_error(&e)
+            // Answers go on until someone changes the settings of the database.
+            pg::is_retryable_stream_error(&e) || pg::is_own_standby(&e)
         } else {
             is_connection_error(&e)
         };
