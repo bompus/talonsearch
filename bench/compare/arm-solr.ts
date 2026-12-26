@@ -4,8 +4,6 @@ import {
   CORPUS_JSONL,
   ENGINES,
   TYPO,
-  dirSizeBytes,
-  dropFromCache,
   forBulk,
   measureQueryTask,
   readFreshDoc,
@@ -19,6 +17,7 @@ import {
   startServer,
   type QueryTiming,
 } from "./common.ts";
+import { dirSizeBytes, dropFromCache } from "../measure.ts";
 import { corpusBatches } from "./lines.ts";
 import { load, save } from "./finish.ts";
 const [round, port, out] = [Number(process.argv[2]), Number(process.argv[3]), process.argv[4]!];

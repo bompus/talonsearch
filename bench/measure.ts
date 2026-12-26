@@ -1,4 +1,4 @@
-// Build, disk-size and median-latency helpers shared by bench/run.ts and bench/scaling.ts.
+// Build, disk-size and median-latency helpers shared by the benchmarks.
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
@@ -14,13 +14,42 @@ export function ensureReleaseNative(): void {
   }
 }
 
-export function dirSizeBytes(dir: string): number {
+export function dirSizeBytes(dirPath: string): number {
   let total = 0;
-  for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
-    const fp = path.join(dir, e.name);
-    total += e.isDirectory() ? dirSizeBytes(fp) : fs.statSync(fp).size;
-  }
+  const walk = (p: string) => {
+    let st: fs.Stats;
+    try {
+      st = fs.lstatSync(p);
+    } catch {
+      return;
+    }
+    if (st.isDirectory()) {
+      for (const name of fs.readdirSync(p)) {
+        walk(path.join(p, name));
+      }
+    } else if (st.isFile()) {
+      total += st.size;
+    }
+  };
+  walk(dirPath);
   return total;
+}
+
+/** Takes files out of the system's cache. How much of a cached file counts towards a process depends
+ * on how it was written, which made the server's memory at 10 million documents read 205 MB in one
+ * run and 357 MB in the next. */
+export function dropFromCache(dir: string): void {
+  spawnSync("sync", ["-f", dir]);
+  for (const e of fs.readdirSync(dir, { withFileTypes: true, recursive: true })) {
+    if (e.isFile()) {
+      const of = `of=${path.join(e.parentPath, e.name)}`;
+      const r = spawnSync("dd", [of, "oflag=nocache", "conv=notrunc,fdatasync", "count=0"]);
+      // A file of an engine that still runs may have gone meanwhile.
+      if (r.status !== 0 && fs.existsSync(path.join(e.parentPath, e.name))) {
+        throw new Error(`cannot drop ${of} from the cache: ${r.stderr}`);
+      }
+    }
+  }
 }
 
 /** Exactly `runs` timed calls after `warmups` untimed ones. */

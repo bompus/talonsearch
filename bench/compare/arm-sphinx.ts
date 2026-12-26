@@ -6,7 +6,6 @@ import path from "node:path";
 import {
   ENGINES,
   WORK_DIR,
-  dirSizeBytes,
   loadCorpusMeta,
   localDate,
   forBulk,
@@ -23,9 +22,9 @@ import {
   stopProc,
   type ArmResult,
   type QueryTiming,
-  dropFromCache,
   DOCS,
 } from "./common.ts";
+import { dirSizeBytes, dropFromCache } from "../measure.ts";
 
 const SPHINX_BIN = path.join(ENGINES, "sphinx", "bin");
 

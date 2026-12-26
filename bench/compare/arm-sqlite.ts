@@ -17,9 +17,9 @@ import {
   timeOnceSec,
   type ArmResult,
   type QueryTiming,
-  dropFromCache,
   runDirectory,
 } from "./common.ts";
+import { dropFromCache } from "../measure.ts";
 import { corpusLines } from "./lines.ts";
 
 export async function runSqliteArm(round: number, outFile: string): Promise<ArmResult> {

@@ -8,8 +8,6 @@ import {
   CORPUS_JSONL,
   TYPO,
   WORK_DIR,
-  dirSizeBytes,
-  dropFromCache,
   forBulk,
   measureQueryTask,
   readFreshDoc,
@@ -23,6 +21,7 @@ import {
   timeOnceSec,
   type QueryTiming,
 } from "./common.ts";
+import { dirSizeBytes, dropFromCache } from "../measure.ts";
 import { save } from "./finish.ts";
 const RELEASE = path.resolve(import.meta.dir, "../../target/release");
 const DAEMON = path.join(RELEASE, "talonsearchd");

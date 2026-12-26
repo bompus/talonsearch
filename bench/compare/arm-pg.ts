@@ -20,11 +20,11 @@ import {
   timeOnceSec,
   type ArmResult,
   type QueryTiming,
-  dropFromCache,
   runDirectory,
   socketDirectory,
   whenDone,
 } from "./common.ts";
+import { dropFromCache } from "../measure.ts";
 
 type PgArmKind = "pg_native" | "pg_textsearch" | "pg_search" | "pgroonga";
 

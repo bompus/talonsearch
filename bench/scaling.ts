@@ -11,7 +11,13 @@ import path from "node:path";
 import { TalonHttpClient } from "../packages/talonsearch/src/http.ts";
 import { TalonNativeIndex } from "../packages/talonsearch/src/native-bun.ts";
 import { generateProtocolV2Corpus } from "./corpus.ts";
-import { dirSizeBytes, ensureReleaseNative, measureAsyncP50, measureP50 } from "./measure.ts";
+import {
+  dirSizeBytes,
+  dropFromCache,
+  ensureReleaseNative,
+  measureAsyncP50,
+  measureP50,
+} from "./measure.ts";
 
 const REPO_ROOT = path.resolve(import.meta.dir, "..");
 const DAEMON_BIN = path.join(REPO_ROOT, "target/release/talonsearchd");
@@ -111,21 +117,6 @@ function searchRound(idxDir: string, docs: number) {
   // The documents written above must not count towards the server's memory.
   fs.rmSync(path.join(idxDir, "l0.wal"), { force: true });
   return embeddedUs;
-}
-
-/** Takes files out of the system's cache. How much of a cached file counts towards a process depends
- * on how it was written, which made the server's memory at 10 million documents read 205 MB in one
- * run and 357 MB in the next. */
-function dropFromCache(dir: string): void {
-  for (const e of fs.readdirSync(dir, { withFileTypes: true, recursive: true })) {
-    if (e.isFile()) {
-      const of = `of=${path.join(e.parentPath, e.name)}`;
-      const r = spawnSync("dd", [of, "oflag=nocache", "conv=notrunc,fdatasync", "count=0"]);
-      if (r.status !== 0) {
-        throw new Error(`cannot drop ${of} from the cache: ${r.stderr}`);
-      }
-    }
-  }
 }
 
 /** One round against a server of its own, and the memory it holds at the end. */

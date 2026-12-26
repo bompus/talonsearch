@@ -5,7 +5,6 @@ import {
   CORPUS_JSONL,
   ENGINES,
   WORK_DIR,
-  dirSizeBytes,
   loadCorpusMeta,
   localDate,
   forBulk,
@@ -24,9 +23,9 @@ import {
   type ArmResult,
   type QueryTiming,
   stopProc,
-  dropFromCache,
   DOCS,
 } from "./common.ts";
+import { dirSizeBytes, dropFromCache } from "../measure.ts";
 import { corpusBatches, corpusLines } from "./lines.ts";
 
 const TYPESENSE_BIN = path.join(ENGINES, "typesense/typesense-server");

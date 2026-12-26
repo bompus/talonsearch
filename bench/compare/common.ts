@@ -1,5 +1,5 @@
 // Timing, memory and process helpers that every engine's script shares.
-import { spawn, spawnSync, type ChildProcess, type SpawnOptions } from "node:child_process";
+import { spawn, type ChildProcess, type SpawnOptions } from "node:child_process";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
@@ -148,27 +148,6 @@ export function readTreeRssMB(rootPid: number): {
     ownMB: Math.round(ownMB * 10) / 10,
     pids: visited,
   };
-}
-
-export function dirSizeBytes(dirPath: string): number {
-  let total = 0;
-  const walk = (p: string) => {
-    let st: fs.Stats;
-    try {
-      st = fs.lstatSync(p);
-    } catch {
-      return;
-    }
-    if (st.isDirectory()) {
-      for (const name of fs.readdirSync(p)) {
-        walk(path.join(p, name));
-      }
-    } else if (st.isFile()) {
-      total += st.size;
-    }
-  };
-  walk(dirPath);
-  return total;
 }
 
 export async function timeOnceSec(name: string, fn: () => Promise<void> | void): Promise<number> {
@@ -381,21 +360,6 @@ export function requireAllDocuments(found: number): void {
 
 export function loadCorpusMeta(): { docCount: number; jsonlSha256: string } {
   return { docCount: DOCS, jsonlSha256: `${fs.statSync(CORPUS_JSONL).size} bytes, seed 20261220` };
-}
-
-/** Takes an index's files out of the system's cache, so that memory counts what searches read. */
-export function dropFromCache(dir: string): void {
-  spawnSync("sync", ["-f", dir]);
-  for (const e of fs.readdirSync(dir, { withFileTypes: true, recursive: true })) {
-    if (e.isFile()) {
-      spawnSync("dd", [
-        `of=${path.join(e.parentPath, e.name)}`,
-        "oflag=nocache",
-        "conv=notrunc,fdatasync",
-        "count=0",
-      ]);
-    }
-  }
 }
 
 /** Ends a server and what it has started, by force after `graceMs`. */

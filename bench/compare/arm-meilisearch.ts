@@ -4,7 +4,6 @@ import path from "node:path";
 import {
   CORPUS_JSONL,
   ENGINES,
-  dirSizeBytes,
   loadCorpusMeta,
   localDate,
   forBulk,
@@ -21,8 +20,8 @@ import {
   type ArmResult,
   type QueryTiming,
   stopProc,
-  dropFromCache,
 } from "./common.ts";
+import { dirSizeBytes, dropFromCache } from "../measure.ts";
 import { corpusBatches } from "./lines.ts";
 
 const MEILI_BIN = path.join(ENGINES, "meilisearch/meilisearch");
