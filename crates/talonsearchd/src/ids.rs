@@ -327,7 +327,8 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("talon_gives_up_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let slow = SlowLog::new(None, false);
-        let reg = IndexRegistry::open(dir.clone(), false, false, Vec::new(), None, slow).unwrap();
+        let reg =
+            IndexRegistry::open(dir.clone(), false, false, Vec::new(), None, slow, None).unwrap();
         let reg = Arc::new(reg);
         let docs = reg.create_or_build("a", IndexSchema::default(), None, 1).unwrap();
         // More than the buffers of a connection hold.
@@ -377,7 +378,7 @@ mod tests {
             let dir = std::env::temp_dir().join(format!("talon_{name}_{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&dir);
             let slow = crate::metrics::SlowLog::new(None, false);
-            let reg = IndexRegistry::open(dir.clone(), false, false, Vec::new(), None, slow);
+            let reg = IndexRegistry::open(dir.clone(), false, false, Vec::new(), None, slow, None);
             let reg = Arc::new(reg.unwrap());
             let index = reg.create_or_build("a", schema, None, 1).unwrap();
             index.upsert_batch_live(docs).unwrap();

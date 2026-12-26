@@ -15,16 +15,6 @@ use crate::lists::TooLong;
 
 pub use crate::cluster::ClusterOptions;
 
-/// Writes a line to stderr. `eprintln!` would end the thread when that fails, as on a full disk, and
-/// what the thread does for a copy would never be done again.
-macro_rules! log {
-    ($($what:tt)*) => {{
-        let text = format!("talonsearchd: {}\n", format_args!($($what)*));
-        let _ = std::io::Write::write_all(&mut std::io::stderr(), text.as_bytes());
-    }};
-}
-pub(crate) use log;
-
 use crate::cluster::{Cluster, ClusterHealth};
 use crate::metrics::{SearchTimes, SlowLog};
 use arc_swap::ArcSwap;
@@ -3490,7 +3480,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         let open = || {
             let slow = SlowLog::new(None, false);
-            IndexRegistry::open(dir.clone(), false, false, Vec::new(), None, slow).unwrap()
+            IndexRegistry::open(dir.clone(), false, false, Vec::new(), None, slow, None).unwrap()
         };
         let schema = IndexSchema {
             stemmer: talonsearch_core::StemmerMode::German,

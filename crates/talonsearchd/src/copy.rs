@@ -6,7 +6,7 @@
 
 use crate::cluster::{ClusterOptions, Names, LOG_HEAD, MAX_INDEXES, PART};
 use crate::fetch::{again, is_again, shown, Client};
-use crate::{is_valid_index_name, log, IndexRegistry, Served};
+use crate::{is_valid_index_name, IndexRegistry, Served};
 use parking_lot::Mutex;
 use serde::Serialize;
 use std::collections::BTreeMap;
@@ -112,7 +112,9 @@ pub(crate) fn recover(data_dir: &Path) -> io::Result<()> {
         let moved = name.strip_prefix('.').and_then(|n| n.strip_suffix(".copied"));
         if let Some(name) = moved.filter(|n| is_valid_index_name(n)) {
             if let Err(e) = CopyDir::recover(&data_dir.join(name)) {
-                log!("cannot clean up after copy '{name}' was replaced: {e}");
+                talonsearch_core::log!(
+                    "talonsearchd: cannot clean up after copy '{name}' was replaced: {e}"
+                );
             }
         }
     }
@@ -133,7 +135,7 @@ pub(crate) fn open_local(data_dir: &Path) -> io::Result<Vec<(String, CopyDir)>> 
     for name in names {
         match CopyDir::open(&data_dir.join(&name)) {
             Ok(dir) => dirs.push((name, dir)),
-            Err(e) => log!("skipping copy '{name}': {e}"),
+            Err(e) => talonsearch_core::log!("talonsearchd: skipping copy '{name}': {e}"),
         }
     }
     Ok(dirs)
@@ -167,7 +169,9 @@ pub(crate) fn start(reg: &Arc<IndexRegistry>, dirs: Vec<(String, CopyDir)>) -> i
                         )));
                     }
                     if let Some(why) = cluster.copying.refusal(&name, cfg!(windows), FOLDS_CASE) {
-                        log!("index '{name}' cannot be copied: {why}");
+                        talonsearch_core::log!(
+                            "talonsearchd: index '{name}' cannot be copied: {why}"
+                        );
                         let problem = Mutex::new(Some(why));
                         let refused = Progress { problem, is_refused: true, ..Progress::default() };
                         cluster.copying.0.lock().insert(name, Arc::new(refused));
@@ -180,9 +184,9 @@ pub(crate) fn start(reg: &Arc<IndexRegistry>, dirs: Vec<(String, CopyDir)>) -> i
             let now = names.as_ref().err().map(ToString::to_string);
             if now != problem {
                 if let Some(e) = &now {
-                    log!("{e}");
+                    talonsearch_core::log!("talonsearchd: {e}");
                 } else {
-                    log!("{leader} answers again");
+                    talonsearch_core::log!("talonsearchd: {leader} answers again");
                 }
                 problem = now;
             }
@@ -211,7 +215,7 @@ fn follow(reg: &Arc<IndexRegistry>, name: String, dir: Option<CopyDir>) {
         let problem = Some(format!("not followed yet: {e}"));
         let mut last = progress.problem.lock();
         if *last != problem {
-            log!("copy '{name}': not followed yet: {e}");
+            talonsearch_core::log!("talonsearchd: copy '{name}': not followed yet: {e}");
             *last = problem;
         }
     }
@@ -331,7 +335,7 @@ impl Copy {
                 Ok(()) => {
                     pause = FIRST_PAUSE;
                     if self.progress.problem.lock().take().is_some() {
-                        log!("copy '{}' follows again", self.name);
+                        talonsearch_core::log!("talonsearchd: copy '{}' follows again", self.name);
                     }
                 }
                 Err(e) if is_again(&e) => {
@@ -344,7 +348,7 @@ impl Copy {
                     let problem = Some(e.to_string());
                     let mut last = self.progress.problem.lock();
                     if *last != problem {
-                        log!("copy '{}': {e}", self.name);
+                        talonsearch_core::log!("talonsearchd: copy '{}': {e}", self.name);
                         *last = problem;
                     }
                     drop(last);
@@ -697,6 +701,17 @@ mod tests {
         (leader, copy, Dir(dir))
     }
 
+    /// Again when the server has closed the connection, as `Copy::run` does. In a test it does so after
+    /// 0.3 seconds without a request, which can pass at any point on a busy machine.
+    fn connected<T>(copy: &mut Copy, step: impl Fn(&mut Copy) -> io::Result<T>) -> io::Result<T> {
+        loop {
+            match step(copy) {
+                Err(e) if e.kind() == ErrorKind::NotConnected => copy.at = None,
+                done => return done,
+            }
+        }
+    }
+
     fn doc(id: u64, title: &str) -> DocInput {
         DocInput { id, title: title.into(), ..DocInput::default() }
     }
@@ -707,11 +722,14 @@ mod tests {
         let docs = leader.create_or_build("docs", IndexSchema::default(), None, 1).unwrap();
         docs.upsert_live(doc(1, "one")).unwrap();
         PANIC_TO_SERVE.set(true);
-        assert!(copy.guarded_round().unwrap_err().to_string().contains("see the log"));
+        assert!(connected(&mut copy, Copy::guarded_round)
+            .unwrap_err()
+            .to_string()
+            .contains("see the log"));
         copy.at = None;
-        copy.guarded_round().unwrap();
+        connected(&mut copy, Copy::guarded_round).unwrap();
         docs.upsert_live(doc(2, "two")).unwrap();
-        copy.guarded_round().unwrap();
+        connected(&mut copy, Copy::guarded_round).unwrap();
         assert_eq!(copy.reg.get("docs").unwrap().get_doc(2).unwrap().unwrap().title, "two");
     }
 
@@ -746,11 +764,14 @@ mod tests {
             // Of the first copy, or of one with other settings than the one before.
             copy.at = None;
             FAIL_TO_SERVE.set(true);
-            assert!(copy.round().unwrap_err().to_string().contains("injected"));
+            assert!(connected(&mut copy, Copy::round)
+                .unwrap_err()
+                .to_string()
+                .contains("injected"));
             copy.at = None;
-            copy.round().unwrap();
+            connected(&mut copy, Copy::round).unwrap();
             docs.upsert_live(doc(2, &format!("later{round}"))).unwrap();
-            copy.round().unwrap();
+            connected(&mut copy, Copy::round).unwrap();
             let served = copy.reg.get("docs").unwrap();
             assert_eq!(served.schema().docstore_block_size, block);
             assert_eq!(served.get_doc(1).unwrap().unwrap().title, format!("round{round}"));
@@ -772,8 +793,16 @@ mod tests {
             let several = ("/search".to_owned(), format!(r#"{{"q":"mug","indexes":["{name}"]}}"#));
             for (path, body) in [one, several] {
                 let mut out = Vec::new();
-                let reply =
-                    dispatch_http("POST", &path, "", body.as_bytes(), false, &copy.reg, &mut out);
+                let reply = dispatch_http(
+                    "POST",
+                    &path,
+                    "",
+                    body.as_bytes(),
+                    Default::default(),
+                    &copy.reg,
+                    &mut out,
+                    &mut None,
+                );
                 assert_eq!(reply, (status, None), "{path}");
                 assert!(String::from_utf8(out).unwrap().contains(code), "{path}");
             }
@@ -792,14 +821,14 @@ mod tests {
             docs.flush_l0(1).unwrap();
         };
         build(StemmerMode::English, "one");
-        copy.round().unwrap();
+        connected(&mut copy, Copy::round).unwrap();
         build(StemmerMode::None, "two");
         copy.at = None;
         FAIL_TO_MOVE.set(true);
-        copy.round().unwrap_err();
+        connected(&mut copy, Copy::round).unwrap_err();
         build(StemmerMode::Spanish, "gatos");
         copy.at = None;
-        copy.round().unwrap();
+        connected(&mut copy, Copy::round).unwrap();
         let served = copy.reg.get("docs").unwrap();
         assert_eq!(served.schema().stemmer, StemmerMode::Spanish);
         assert_eq!(served.search_parsed("gato", 9).unwrap().total_hits, 1);
@@ -814,7 +843,7 @@ mod tests {
             // Otherwise the batch replaces the log.
             docs.flush_l0(1).unwrap();
             copy.at = None;
-            copy.round().unwrap();
+            connected(&mut copy, Copy::round).unwrap();
             let batch: Vec<_> = (100..200).map(|i| doc(round * 1000 + i, "batch")).collect();
             docs.ingest_segment_from_docs(&batch, 1).unwrap();
             docs.upsert_live(doc(round + 2, "later")).unwrap();
@@ -827,10 +856,10 @@ mod tests {
             };
             let current = *copy.progress.current.lock();
             // As it is while files arrive, and between two rounds.
-            assert!(!copy.take_log(round % 2 == 0).unwrap());
+            assert!(!connected(&mut copy, |c| c.take_log(round % 2 == 0)).unwrap());
             assert_eq!(seen(), (false, None), "{round}");
             assert_eq!(*copy.progress.current.lock(), current);
-            copy.round().unwrap();
+            connected(&mut copy, Copy::round).unwrap();
             assert!(matches!(seen(), (true, Some(_))), "{round}");
         }
     }
@@ -884,12 +913,12 @@ mod tests {
         let (leader, mut copy, dir) = leader_and_copy("place");
         let docs = leader.create_or_build("docs", IndexSchema::default(), None, 1).unwrap();
         docs.upsert_live(doc(1, "one")).unwrap();
-        copy.round().unwrap();
+        connected(&mut copy, Copy::round).unwrap();
         let root = dir.0.join("copy/docs");
         fs::rename(&root, CopyDir::beside(&root).unwrap().1).unwrap();
         copy.at = None;
         docs.upsert_live(doc(2, "two")).unwrap();
-        copy.round().unwrap();
+        connected(&mut copy, Copy::round).unwrap();
         assert!(copy.reg.get("docs").unwrap().get_doc(2).unwrap().is_some());
         assert!(TalonEngine::open_read_only_live(&root).unwrap().get_doc(2).unwrap().is_some());
     }
