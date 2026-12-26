@@ -462,8 +462,17 @@ impl Copy {
         } else {
             // Readers keep the settings that they were opened with, so they need a new directory.
             let mut new = CopyDir::open_private(&next)?;
+            if new.has_state() && !new.schema()?.differences(&state.schema).is_empty() {
+                // Of an attempt before the leader changed the settings again.
+                new.delete()?;
+                new = CopyDir::open_private(&next)?;
+            }
             let plan = new.plan(state)?;
             self.fetch_and_finish(plan, Some(&mut new))?;
+            #[cfg(test)]
+            if tests::FAIL_TO_MOVE.replace(false) {
+                return Err(io::Error::other("injected"));
+            }
             new.move_to(&root, &aside)?;
             self.dir = Some(new);
             self.needs_reader = true;
@@ -592,13 +601,15 @@ mod tests {
     use crate::{dispatch_http, ConnStream, ServerRuntime};
     use std::cell::Cell;
     use std::net::TcpListener;
-    use talonsearch_core::{DocInput, IndexSchema};
+    use talonsearch_core::{DocInput, IndexSchema, StemmerMode};
 
     thread_local! {
         /// The next attempt on this thread to open a copy for searches fails.
         pub(super) static FAIL_TO_SERVE: Cell<bool> = const { Cell::new(false) };
         /// The same, with a panic.
         pub(super) static PANIC_TO_SERVE: Cell<bool> = const { Cell::new(false) };
+        /// The next copy with other settings is not put in place once it is whole.
+        pub(super) static FAIL_TO_MOVE: Cell<bool> = const { Cell::new(false) };
     }
 
     struct Dir(PathBuf);
@@ -718,5 +729,30 @@ mod tests {
                 assert!(String::from_utf8(out).unwrap().contains(code), "{path}");
             }
         }
+    }
+
+    /// The leader was built again twice, and the first of those copies was never put in place.
+    #[test]
+    fn a_copy_that_was_left_beside_takes_no_documents_of_other_settings() {
+        let (leader, mut copy, _dir) = leader_and_copy("beside");
+        let build = |stemmer: StemmerMode, title: &str| {
+            let _ = leader.delete("docs");
+            let schema = IndexSchema { stemmer, ..IndexSchema::default() };
+            let docs = leader.create_or_build("docs", schema, None, 1).unwrap();
+            docs.upsert_live(doc(1, title)).unwrap();
+            docs.flush_l0(1).unwrap();
+        };
+        build(StemmerMode::English, "one");
+        copy.round().unwrap();
+        build(StemmerMode::None, "two");
+        copy.at = None;
+        FAIL_TO_MOVE.set(true);
+        copy.round().unwrap_err();
+        build(StemmerMode::Spanish, "gatos");
+        copy.at = None;
+        copy.round().unwrap();
+        let served = copy.reg.get("docs").unwrap();
+        assert_eq!(served.schema().stemmer, StemmerMode::Spanish);
+        assert_eq!(served.search_parsed("gato", 9).unwrap().total_hits, 1);
     }
 }

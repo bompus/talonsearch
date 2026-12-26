@@ -19,8 +19,8 @@ use crate::memtable::whole_writes;
 use crate::segment::{looks_like_segment_dir, remove_segment_dir, reserve_segment, MmapSegment};
 use crate::shm::{ShmReader, ShmWriter};
 use crate::{
-    foreign_file, is_index_file, is_segment_name, load_tombstone_file, log_path, sync_dir,
-    EngineCore, EngineManifest, IndexSchema, ManifestSegment,
+    delete_index, foreign_file, is_index_file, is_segment_name, load_tombstone_file, log_path,
+    sync_dir, EngineCore, EngineManifest, IndexSchema, ManifestSegment,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::fs::{self, File, OpenOptions};
@@ -615,7 +615,7 @@ impl CopyDir {
     pub fn delete(self) -> io::Result<()> {
         let root = self.root.clone();
         drop(self);
-        fs::remove_dir_all(root)
+        delete_index(&root)
     }
 }
 
