@@ -1,6 +1,7 @@
 // Throwaway MariaDB servers. The tests that need one run when TALONSEARCH_TEST_MARIADB_DIR names an
 // installation.
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
+import fs from "node:fs";
 import path from "node:path";
 import { until } from "./cli.ts";
 
@@ -15,7 +16,13 @@ export interface MariaDb {
 /** Starts a server with the database `shop` and the user `app`. The caller kills it. */
 export async function startMariaDb(dir: string, port: number, serverId = 1): Promise<MariaDb> {
   const home = MARIADB_DIR ?? "";
-  const place = ["--no-defaults", `--basedir=${home}`, `--datadir=${dir}`];
+  // Its own folder for temporary tables, as a server that starts deletes those of others there.
+  const temporary = `${dir}.tmp`;
+  fs.mkdirSync(temporary);
+  const place = [
+    ...["--no-defaults", `--basedir=${home}`],
+    ...[`--datadir=${dir}`, `--tmpdir=${temporary}`],
+  ];
   const install = spawnSync(
     path.join(home, "scripts/mariadb-install-db"),
     [...place, "--auth-root-authentication-method=normal"],
