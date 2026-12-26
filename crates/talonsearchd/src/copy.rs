@@ -14,7 +14,7 @@ use std::fs;
 use std::io::{self, ErrorKind, Write};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -36,6 +36,10 @@ struct Progress {
     current: Mutex<Option<Instant>>,
     problem: Mutex<Option<String>>,
     failures: AtomicU64,
+    /// It has a thread, which never ends.
+    is_followed: AtomicBool,
+    /// It cannot have a directory here.
+    is_refused: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -75,7 +79,15 @@ impl Copying {
     }
 
     fn is_full(&self) -> bool {
-        self.0.lock().len() >= MAX_INDEXES
+        let all = self.0.lock();
+        all.values().filter(|p| p.is_followed.load(Ordering::Relaxed)).count() >= MAX_INDEXES
+    }
+
+    /// The indexes that still need a thread.
+    fn waiting(&self) -> Vec<String> {
+        let all = self.0.lock();
+        let waits = |p: &Progress| !p.is_refused && !p.is_followed.load(Ordering::Relaxed);
+        all.iter().filter(|(_, p)| waits(p)).map(|(name, _)| name.clone()).collect()
     }
 
     pub(crate) fn health(&self) -> Vec<CopyHealth> {
@@ -128,17 +140,20 @@ pub(crate) fn open_local(data_dir: &Path) -> io::Result<Vec<(String, CopyDir)>> 
 }
 
 /// Starts to follow the leader, for the copies in `dirs` and every index that it has or gets.
-pub(crate) fn start(reg: &Arc<IndexRegistry>, dirs: Vec<(String, CopyDir)>) {
+pub(crate) fn start(reg: &Arc<IndexRegistry>, dirs: Vec<(String, CopyDir)>) -> io::Result<()> {
     for (name, dir) in dirs {
         follow(reg, name, Some(dir));
     }
     let reg = Arc::clone(reg);
-    thread::spawn(move || {
+    let look = move || {
         let Some(cluster) = &reg.cluster else { return };
         let Some(leader) = cluster.options.leader().map(str::to_owned) else { return };
         let mut client = Client::new(leader.clone(), cluster.options.secret.clone());
         let mut problem = None;
         loop {
+            for name in cluster.copying.waiting() {
+                follow(&reg, name, None);
+            }
             let names = client.get("/cluster/indexes", MAX_NAMES_BYTES).and_then(|raw| {
                 check_format(&raw)?;
                 let names: Names = serde_json::from_slice(&raw)?;
@@ -153,8 +168,8 @@ pub(crate) fn start(reg: &Arc<IndexRegistry>, dirs: Vec<(String, CopyDir)>) {
                     }
                     if let Some(why) = cluster.copying.refusal(&name, cfg!(windows), FOLDS_CASE) {
                         eprintln!("talonsearchd: index '{name}' cannot be copied: {why}");
-                        let refused =
-                            Progress { problem: Mutex::new(Some(why)), ..Progress::default() };
+                        let problem = Mutex::new(Some(why));
+                        let refused = Progress { problem, is_refused: true, ..Progress::default() };
                         cluster.copying.0.lock().insert(name, Arc::new(refused));
                         continue;
                     }
@@ -172,17 +187,45 @@ pub(crate) fn start(reg: &Arc<IndexRegistry>, dirs: Vec<(String, CopyDir)>) {
             }
             thread::sleep(LOOK_FOR_INDEXES);
         }
-    });
+    };
+    thread::Builder::new().name("talon-look".into()).spawn(look).map(drop)
 }
 
+/// Gives an index a thread that follows the leader. When there is none to have, it gets one later.
 fn follow(reg: &Arc<IndexRegistry>, name: String, dir: Option<CopyDir>) {
     let Some(cluster) = &reg.cluster else { return };
     let Some(leader) = cluster.options.leader().map(str::to_owned) else { return };
-    let progress = Arc::new(Progress::default());
-    cluster.copying.0.lock().insert(name.clone(), Arc::clone(&progress));
+    let progress = Arc::clone(cluster.copying.0.lock().entry(name.clone()).or_default());
     let client = Client::new(leader, cluster.options.secret.clone());
-    let copy = Copy::new(client, Arc::clone(reg), name, dir, progress);
-    thread::spawn(move || copy.run());
+    let copy = Copy::new(client, Arc::clone(reg), name.clone(), dir, Arc::clone(&progress));
+    let started = if cluster.copying.is_full() {
+        Err(io::Error::other(format!("copies work for up to {MAX_INDEXES} indexes")))
+    } else {
+        // Before the thread, which takes back the problem.
+        progress.is_followed.store(true, Ordering::Relaxed);
+        start_thread(copy)
+    };
+    if let Err(e) = started {
+        progress.is_followed.store(false, Ordering::Relaxed);
+        let problem = Some(format!("not followed yet: {e}"));
+        let mut last = progress.problem.lock();
+        if *last != problem {
+            eprintln!("talonsearchd: copy '{name}': not followed yet: {e}");
+            *last = problem;
+        }
+    }
+}
+
+fn start_thread(copy: Copy) -> io::Result<()> {
+    #[cfg(test)]
+    {
+        let mut none = tests::NO_THREAD.lock();
+        if let Some(at) = none.iter().position(|n| *n == copy.name) {
+            none.remove(at);
+            return Err(io::Error::other("injected"));
+        }
+    }
+    thread::Builder::new().name("talon-follow".into()).spawn(move || copy.run()).map(drop)
 }
 
 /// The number of the format is read first, as nothing else may mean the same in another one.
@@ -612,6 +655,9 @@ mod tests {
         pub(super) static FAIL_TO_MOVE: Cell<bool> = const { Cell::new(false) };
     }
 
+    /// The next thread for each of these indexes cannot be had.
+    pub(super) static NO_THREAD: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
     struct Dir(PathBuf);
 
     impl Drop for Dir {
@@ -784,5 +830,48 @@ mod tests {
             copy.round().unwrap();
             assert!(matches!(seen(), (true, Some(_))), "{round}");
         }
+    }
+
+    /// As many as one copy can have, two of which get no thread at first, one that is new and one
+    /// that was here.
+    #[test]
+    fn a_copy_follows_as_many_indexes_as_it_says() {
+        let (leader, copy, _dir) = leader_and_copy("many");
+        let make = |name: &str| {
+            let index = leader.create_or_build(name, IndexSchema::default(), None, 1).unwrap();
+            index.upsert_live(doc(1, name)).unwrap();
+        };
+        let until = |what: &str, done: &dyn Fn() -> bool| {
+            let end = Instant::now() + Duration::from_secs(20);
+            while !done() {
+                assert!(
+                    Instant::now() < end,
+                    "{what}: {:?}",
+                    copy.reg.cluster.as_ref().unwrap().copying.health()
+                );
+                thread::sleep(Duration::from_millis(20));
+            }
+        };
+        let name = |i: usize| format!("i{i}");
+        let has = |i| copy.reg.get(&name(i)).is_some_and(|x| x.get_doc(1).unwrap().is_some());
+        (0..MAX_INDEXES - 1).for_each(|i| make(&name(i)));
+        *NO_THREAD.lock() = vec![name(3), name(5)];
+        let here = CopyDir::open(&copy.reg.data_dir.join(name(5))).unwrap();
+        start(&copy.reg, vec![(name(5), here)]).unwrap();
+        until("all but one", &|| (0..MAX_INDEXES - 1).all(has));
+        make(&name(MAX_INDEXES - 1));
+        until("the last one", &|| has(MAX_INDEXES - 1));
+        make("one-more");
+        thread::sleep(LOOK_FOR_INDEXES + Duration::from_millis(500));
+        assert!(copy.reg.get("one-more").is_none());
+        // All of them still follow.
+        for name in ["i0", "i3", "i5"] {
+            leader.get(name).unwrap().upsert_live(doc(2, "new")).unwrap();
+        }
+        until("new writes", &|| {
+            ["i0", "i3", "i5"]
+                .iter()
+                .all(|n| copy.reg.get(n).unwrap().get_doc(2).unwrap().is_some())
+        });
     }
 }

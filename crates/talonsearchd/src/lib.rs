@@ -3244,7 +3244,7 @@ pub fn serve(opts: ServerOptions) -> std::io::Result<()> {
     listeners_desc.extend(http_unix.map(|path| format!("unix://{}", path.display())));
 
     if is_copy {
-        copy::start(&reg, copies);
+        copy::start(&reg, copies)?;
     } else if reg.cluster.is_some() {
         cluster::tend(&reg);
     }
