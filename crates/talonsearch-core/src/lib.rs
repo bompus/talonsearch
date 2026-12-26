@@ -625,7 +625,8 @@ impl TalonEngine {
         refuse_set_aside(root_dir)?;
         fs::create_dir_all(root_dir)?;
         let writer_flock = EngineCore::acquire_writer_lock(root_dir)?;
-        if root_dir.join("manifest.json").exists() {
+        // An error is no answer: below, the log is deleted.
+        if root_dir.join("manifest.json").try_exists()? {
             return Err(std::io::Error::new(
                 ErrorKind::AlreadyExists,
                 format!(

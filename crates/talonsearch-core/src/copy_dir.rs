@@ -31,16 +31,18 @@ use std::sync::atomic::{AtomicU64, Ordering};
 /// Gives the log of a copy the name that a writer uses, when the directory of a copy is opened to write
 /// to it. The caller holds the writer's lock.
 pub(crate) fn take_over(root: &Path) -> io::Result<()> {
-    let Ok(manifest) = EngineCore::read_manifest(root) else {
-        return Ok(()); // Opening it says why.
-    };
-    let (own, usual) = (log_path(root, manifest.generation), root.join("l0.wal"));
+    let own = own_log(root, EngineCore::read_manifest(root)?.generation);
     remove_logs_of_copies(root, &own)?;
-    if own == usual {
-        Ok(())
-    } else {
-        fs::rename(own, usual)
+    // Not `log_path`, for which a log that cannot be looked at is none.
+    if own.try_exists()? {
+        fs::rename(own, root.join("l0.wal"))?;
     }
+    Ok(())
+}
+
+/// The log of a copy with this generation.
+fn own_log(root: &Path, generation: u64) -> PathBuf {
+    root.join(format!("l0_{generation}.wal"))
 }
 
 /// Deletes the logs that are named after a generation, except `keep`. One that a copy had only begun
@@ -494,7 +496,7 @@ impl CopyDir {
         let log = if same_log {
             None
         } else {
-            let path = self.root.join(format!("l0_{}.wal", self.generation + 1));
+            let path = own_log(&self.root, self.generation + 1);
             // Not emptied: it can be a link to the log that readers use, from a `finish` that failed.
             remove_if_there(&path)?;
             Some(CopyLog::open(&path, Some(state.log), 0)?)
@@ -521,7 +523,7 @@ impl CopyDir {
                 File::options().write(true).open(self.root.join(name))?.sync_data()?;
             }
         }
-        let path = self.root.join(format!("l0_{generation}.wal"));
+        let path = own_log(&self.root, generation);
         let mut new_log = plan.log.take();
         let len = if let Some(log) = &mut new_log {
             log.is_whole(plan.state.log_len)?;
@@ -602,7 +604,8 @@ impl CopyDir {
             used.extend(e.tombstone_file.as_deref());
         }
         self.sums.retain(|name, _| used.contains(name.as_str()));
-        let log = log_path(&self.root, self.generation);
+        // Both, when it is not certain which of them is there.
+        let logs = [own_log(&self.root, self.generation), log_path(&self.root, self.generation)];
         for f in fs::read_dir(&self.root).into_iter().flatten().flatten() {
             let (name, path) = (f.file_name(), f.path());
             let Some(name) = name.to_str().filter(|n| is_index_file(n) && !used.contains(n)) else {
@@ -612,7 +615,7 @@ impl CopyDir {
                 if f.file_type().is_ok_and(|t| t.is_dir()) && looks_like_segment_dir(&path) {
                     remove_segment_dir(&path);
                 }
-            } else if name.starts_with("tomb_") || name.starts_with("l0") && path != log {
+            } else if name.starts_with("tomb_") || name.starts_with("l0") && !logs.contains(&path) {
                 let _ = fs::remove_file(path);
             }
         }
