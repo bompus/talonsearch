@@ -710,18 +710,35 @@ fn missing_right(cfg: &PgReplConfig, e: io::Error) -> io::Error {
 
 /// The OID of a table, which another one of the same name does not have.
 pub fn table_oid(cfg: &PgReplConfig, schema: &str, table: &str) -> io::Result<Option<u32>> {
-    let sql = format!(
-        "SELECT c.oid::text FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
-         WHERE n.nspname = '{}' AND c.relname = '{}'",
-        schema.replace('\'', "''"),
-        table.replace('\'', "''")
-    );
     let mut oid = None;
-    query_rows(cfg, &sql, false, |_, row| {
+    query_rows(cfg, &table_oid_sql(schema, table), false, |_, row| {
         oid = row.into_iter().next().flatten().and_then(|v| v.parse().ok());
         Ok(())
     })?;
     Ok(oid)
+}
+
+/// Looks up the mapped tables whose OID is not known yet, on a connection that is open.
+fn unknown_oids(
+    stream: &mut PgStream,
+    processor: &CdcProcessor,
+) -> io::Result<Vec<(TableMapping, u32)>> {
+    let mut found = Vec::new();
+    for m in processor.tables_without_oid() {
+        let rows = walsender_rows(stream, &table_oid_sql(&m.schema, &m.table))?;
+        let oid = rows.first().and_then(|r| r.first()?.as_deref()?.parse().ok());
+        found.extend(oid.map(|oid| (m, oid)));
+    }
+    Ok(found)
+}
+
+fn table_oid_sql(schema: &str, table: &str) -> String {
+    format!(
+        "SELECT c.oid::text FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
+         WHERE n.nspname = '{}' AND c.relname = '{}'",
+        schema.replace('\'', "''"),
+        table.replace('\'', "''")
+    )
 }
 
 /// Reads one row by primary key, for changes that leave out a value the index does not hold.
@@ -980,6 +997,10 @@ fn run_snapshot_backfill(
         }
     }
 
+    // Of the same moment as the rows, so that a table that is replaced while they are read is noticed.
+    for (m, oid) in unknown_oids(&mut sql_stream, processor)? {
+        processor.set_oid(&m.schema, &m.table, oid);
+    }
     let mappings = processor.targets.mappings().to_vec();
     let threads = cfg.threads.max(1);
     let mut total_loaded = 0u64;
@@ -1272,6 +1293,11 @@ fn run_replication_session(
     if cfg.backfill && !*backfill_done && processor.last_lsn() == 0 {
         run_snapshot_backfill(cfg, None, None, processor)?;
         *backfill_done = true;
+    }
+
+    // Before streaming, so that a table that is replaced from now on is noticed.
+    for (m, oid) in unknown_oids(&mut stream, processor)? {
+        processor.assume_oid(&m.schema, &m.table, oid);
     }
 
     // 2. Start streaming from persisted/backfilled checkpoint LSN (or 0/0 for pre-created slot)

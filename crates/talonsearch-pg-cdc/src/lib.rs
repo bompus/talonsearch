@@ -2,7 +2,7 @@ pub mod pgoutput;
 pub mod wire;
 
 use crate::pgoutput::{decode_pgoutput, format_lsn, parse_lsn, PgOutputMsg, TupleValue};
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use std::borrow::Cow;
 use std::fs;
 use std::io;
@@ -77,6 +77,9 @@ pub struct CdcProcessor {
     fetch_oid: Option<FetchOid>,
     /// The OIDs of the tables whose rows the indexes have, by `schema.table`.
     oids: FxHashMap<String, u32>,
+    /// Those of `oids` that a table had when streaming started. Its index may have the rows of a former
+    /// table, which a change of that one shows.
+    assumed: FxHashSet<String>,
     pub stats: CdcStats,
 }
 
@@ -118,6 +121,7 @@ impl CdcProcessor {
             fetch_row: None,
             fetch_oid: None,
             oids: FxHashMap::default(),
+            assumed: FxHashSet::default(),
             stats: CdcStats { last_lsn, ..CdcStats::default() },
         })
     }
@@ -137,14 +141,30 @@ impl CdcProcessor {
         self.oids.insert(format!("{schema}.{table}"), oid);
     }
 
+    /// The mapped tables whose OID is not known.
+    pub(crate) fn tables_without_oid(&self) -> Vec<TableMapping> {
+        let is_known =
+            |m: &TableMapping| self.oids.contains_key(&format!("{}.{}", m.schema, m.table));
+        self.targets.mappings().iter().filter(|m| !is_known(m)).cloned().collect()
+    }
+
+    /// Like `set_oid`, for the table that has the name now, whatever the index was made from.
+    pub(crate) fn assume_oid(&mut self, schema: &str, table: &str, oid: u32) {
+        self.set_oid(schema, table, oid);
+        self.assumed.insert(format!("{schema}.{table}"));
+    }
+
     /// Whether changes of the relation belong in the index of its name. Another table may have had the
     /// name before, or has it now, which is an error.
     fn is_current(&mut self, key: &str, mapping: usize, rel_id: u32) -> io::Result<bool> {
         let oid = *self.oids.entry(key.to_owned()).or_insert(rel_id);
+        let was_assumed = self.assumed.remove(key);
         if oid == rel_id {
             return Ok(true);
         }
         let now = match &self.fetch_oid {
+            // The changes of a former table are still to come, so the index has its rows.
+            _ if was_assumed => None,
             Some(fetch) => fetch(&self.targets.mappings()[mapping])?,
             None => None,
         };
