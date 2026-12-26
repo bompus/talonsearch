@@ -633,6 +633,7 @@ mod tests {
                 None,
                 true,
                 100,
+                SortBy::Relevance,
                 usize::MAX,
                 None,
             );
