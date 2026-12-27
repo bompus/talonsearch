@@ -912,6 +912,38 @@ describe("export", () => {
     expect(lines(fs.readFileSync(path.join(dir, "all.jsonl"), "utf8"))).toHaveLength(30_000 - lost);
     expect(run(dir, ["export", "nothing"]).err).toContain("no index `nothing` in the config");
   });
+
+  test("leaves files alone that it did not make, and of two at once one wins", async () => {
+    const dir = project("export-files", { data_dir: "data", indexes: { notes: {} } });
+    const docs = Array.from({ length: 20_000 }, (_, i) => ({ id: i + 1, body: `text ${i}` }));
+    fs.writeFileSync(path.join(dir, "a.jsonl"), docs.map((d) => JSON.stringify(d)).join("\n"));
+    expect(run(dir, ["import", "notes", "a.jsonl"]).code).toBe(0);
+    fs.writeFileSync(path.join(dir, "o.jsonl.part"), "half of a download");
+    expect(run(dir, ["export", "notes", "o.jsonl"]).code).toBe(0);
+    expect(fs.readFileSync(path.join(dir, "o.jsonl.part"), "utf8")).toBe("half of a download");
+
+    const all = fs.readFileSync(path.join(dir, "o.jsonl"));
+    for (let round = 0; round < 5; round++) {
+      const codes = await Promise.all(
+        [1, 2, 3].map(
+          () =>
+            new Promise((done) =>
+              spawn(BIN, ["export", "notes", `r${round}.jsonl`], {
+                cwd: dir,
+                stdio: "ignore",
+              }).once("exit", done),
+            ),
+        ),
+      );
+      expect(codes.toSorted()).toEqual([0, 1, 1]);
+      expect(fs.readFileSync(path.join(dir, `r${round}.jsonl`)).equals(all)).toBe(true);
+    }
+    const left = fs.readdirSync(dir).filter((name) => name.includes("part"));
+    expect(left).toEqual(["o.jsonl.part"]);
+    fs.mkdirSync(path.join(dir, "folder"));
+    const folder = run(dir, ["export", "notes", "folder", "--force"]);
+    expect([folder.code, folder.err]).toEqual([1, expect.stringContaining("folder is not a file")]);
+  });
 });
 
 test("an ID with a line break is refused, as two lines would look like two IDs", () => {

@@ -530,8 +530,14 @@ fn cmd_export(args: &Args, config: &Path, words: &[String]) -> io::Result<()> {
         _ => return Err(fail("usage: talonsearch export <index> [file]")),
     };
     let to = Path::new(file);
-    if file != "-" && to.exists() && !args.force {
-        return Err(fail(format!("{file} already exists; use --force to replace it")));
+    let exists = || fail(format!("{file} already exists; use --force to replace it"));
+    if file != "-" && to.exists() {
+        if !to.is_file() {
+            return Err(fail(format!("{file} is not a file")));
+        }
+        if !args.force {
+            return Err(exists());
+        }
     }
     let docs = StoredDocs::open(&index_dir(args, config, name)?)?;
     let mut lost = 0;
@@ -551,24 +557,35 @@ fn cmd_export(args: &Args, config: &Path, words: &[String]) -> io::Result<()> {
         talonsearch_core::log!("talonsearch: {written} documents");
         written
     } else {
-        // Under another name until it is whole and on the disk, since the index may be deleted next.
-        let mut part = to.as_os_str().to_owned();
-        part.push(".part");
-        let part = PathBuf::from(part);
         let cannot = |e: io::Error| io::Error::new(e.kind(), format!("cannot write {file}: {e}"));
-        let mut out = fs::File::create(&part).map_err(cannot)?;
+        // The file that a link names, and not the link.
+        let to = if to.exists() { fs::canonicalize(to).map_err(cannot)? } else { to.to_owned() };
+        // Under another name until it is whole and on the disk, since the index may be deleted next.
+        let (part, mut out) = create_beside(&to).map_err(cannot)?;
         let written = if to.extension().is_some_and(|e| e.eq_ignore_ascii_case("zst")) {
             packed(&mut out, &mut write)
         } else {
             write(&mut out)
         };
-        let written = written.and_then(|n| out.sync_all().map(|()| n)).and_then(|n| {
+        let written = written.and_then(|n| out.sync_all().map(|()| n)).map_err(cannot);
+        let placed = written.and_then(|n| {
             drop(out);
-            fs::rename(&part, to)?;
-            let dir = to.parent().filter(|dir| !dir.as_os_str().is_empty());
-            talonsearch_core::sync_dir(dir.unwrap_or(Path::new("."))).map(|()| n)
+            // An empty file holds the name, so that no other program's file is replaced.
+            let claimed = !args.force;
+            if claimed {
+                fs::File::create_new(&to).map_err(|e| match e.kind() {
+                    io::ErrorKind::AlreadyExists => exists(),
+                    _ => cannot(e),
+                })?;
+            }
+            fs::rename(&part, &to).map_err(cannot).inspect_err(|_| {
+                if claimed {
+                    let _ = fs::remove_file(&to);
+                }
+            })?;
+            talonsearch_core::sync_dir(folder_of(&to)).map(|()| n).map_err(cannot)
         });
-        let written = written.map_err(cannot).inspect_err(|_| {
+        let written = placed.inspect_err(|_| {
             let _ = fs::remove_file(&part);
         })?;
         print_json(&json!({"documents": written, "file": file, "settings": docs.schema()}));
@@ -580,6 +597,23 @@ fn cmd_export(args: &Args, config: &Path, words: &[String]) -> io::Result<()> {
     Err(fail(format!(
         "not everything could be read, as said above: {written} documents were written, and {lost} are damaged. A backup may have the rest"
     )))
+}
+
+fn folder_of(file: &Path) -> &Path {
+    file.parent().filter(|dir| !dir.as_os_str().is_empty()).unwrap_or(Path::new("."))
+}
+
+/// Creates a file in the folder of `to`, under a name that nothing had.
+fn create_beside(to: &Path) -> io::Result<(PathBuf, fs::File)> {
+    let name = to.file_name().unwrap_or_default().to_string_lossy();
+    let mut n = 0;
+    loop {
+        let part = folder_of(to).join(format!(".{name}.{}-{n}.part", std::process::id()));
+        match fs::File::create_new(&part) {
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => n += 1,
+            file => return Ok((part, file?)),
+        }
+    }
 }
 
 /// Packs what `write` writes with zstd.
