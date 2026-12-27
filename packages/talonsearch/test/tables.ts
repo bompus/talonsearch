@@ -611,6 +611,62 @@ export function tablesSuite(label: string, open: () => Promise<Database>, close:
       }
     }, 60_000);
 
+    test("an ID with zeros in front of it keeps its document", async () => {
+      db.exec("CREATE TABLE padded (id varchar(10) PRIMARY KEY, title varchar(200))");
+      db.exec("INSERT INTO padded VALUES ('0007', 'First'), ('8', 'Other')");
+      const source = { query: "SELECT id, title FROM padded", follow: { padded: "id" } };
+      let dir = served("padded", source, {});
+      if (pg) {
+        // As a number it would be another text than the one that the table has.
+        for (const command of ["check", "serve"]) {
+          const r = run(dir, [command], { DATABASE_URL: db.url });
+          expect([r.code, r.out + r.err]).toEqual([1, expect.stringContaining("0007")]);
+          expect(r.out + r.err).toMatch(/id_type[^a-z]+string/);
+        }
+        dir = served("padded-text", source, { id_type: "string" });
+      }
+      const key = pg ? "0007" : "7";
+      const checked = run(dir, ["check"], { DATABASE_URL: db.url }).json;
+      expect(checked.ok, JSON.stringify(checked)).toBe(true);
+      const p = start("talonsearch", ["serve"], dir, db.url);
+      try {
+        await p.says("following changes");
+        db.exec("UPDATE padded SET title = 'Second' WHERE id = '0007'");
+        await arrives(p, dir, key, "Second: ");
+        db.exec("DELETE FROM padded WHERE id = '0007'");
+        await arrives(p, dir, key, undefined);
+        expect(Object.keys(indexed(dir))).toEqual(["8"]);
+      } finally {
+        await p.stop();
+      }
+    }, 60_000);
+
+    test.skipIf(!pg)(
+      "an ID that comes with zeros later does not delete another",
+      async () => {
+        db.exec("CREATE TABLE later (id varchar(10) PRIMARY KEY, title varchar(200))");
+        db.exec("INSERT INTO later VALUES ('7', 'First')");
+        const dir = served(
+          "later",
+          { query: "SELECT id, title FROM later", follow: { later: "id" } },
+          {},
+        );
+        const p = start("talonsearch", ["serve"], dir, db.url);
+        try {
+          await p.says("following changes");
+          db.exec("INSERT INTO later VALUES ('0007', 'Other')");
+          await until(p.log, async () => (await stale(dir)).includes("posts"));
+          expect(p.log()).toContain("0007");
+          expect(indexed(dir)["7"]).toBe("First: ");
+          db.exec("DELETE FROM later WHERE id = '0007'");
+          await until(p.log, async () => (await stale(dir)).length === 0);
+        } finally {
+          await p.stop();
+        }
+      },
+      60_000,
+    );
+
     test("`check` tells beforehand what is missing", () => {
       fill();
       const check = (source: object): Record<string, any> => {

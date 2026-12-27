@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
-use talonsearch_cdc_common::followed::inner_query;
+use talonsearch_cdc_common::followed::{inner_query, require_same_text};
 use talonsearch_cdc_common::{
     default_cdc_threads, is_connection_error, write_atomic_file, Column, RowLayout, RowReader,
     TableMapping,
@@ -267,6 +267,9 @@ impl Database {
                 return Ok(());
             }
             let doc = reader.read_doc(layout, cell)?;
+            if src.follow.is_some() {
+                require_same_text(&doc, cell(layout.id_index()).as_deref(), self.dialect())?;
+            }
             if !has_unique_ids && !ids.insert(doc.id) {
                 let id = if doc.key.is_empty() { doc.id.to_string() } else { doc.key };
                 return Err(fail(format!(

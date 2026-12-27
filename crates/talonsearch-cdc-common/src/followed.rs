@@ -116,9 +116,13 @@ struct Changed {
 }
 
 impl Changed {
-    fn note(&mut self, engine: &TalonEngine, id: &str) {
-        if let Ok(DocRef { id, key }) = engine.mapper().parse_ref(&Value::from(id)) {
-            self.ids.insert(id, key);
+    fn note(&mut self, engine: &TalonEngine, dialect: Dialect, id: &str) {
+        if let Ok(r) = engine.mapper().parse_ref(&Value::from(id)) {
+            if is_other_text(&r, id, dialect) {
+                self.all = true;
+            } else {
+                self.ids.insert(r.id, r.key);
+            }
         }
     }
 
@@ -184,7 +188,7 @@ impl Followed {
             }
             return;
         }
-        self.open.note(&self.of.engine, value);
+        self.open.note(&self.of.engine, self.of.dialect, value);
     }
 
     pub(crate) fn note_all(&mut self) {
@@ -274,6 +278,14 @@ impl Followed {
         Ok(wrote)
     }
 
+    /// Has everything compared, unless that was tried for the same reason and waits to be tried again.
+    fn compare_soon(&mut self) {
+        if !self.changed.all {
+            self.changed.all = true;
+            self.compare_at = Instant::now();
+        }
+    }
+
     /// Finds the documents of the changed rows that do not name them.
     fn look_up(&mut self, db: &mut dyn ReadRows) -> io::Result<()> {
         for (table, keys) in &self.changed.keys {
@@ -282,14 +294,18 @@ impl Followed {
             for some in keys.chunks(AT_ONCE) {
                 db.rows(&lookup_for(lookup, some, self.of.dialect), &mut |_, row| {
                     if let Some(id) = row.first().and_then(|v| v.as_deref()) {
-                        self.found.note(&self.of.engine, id);
+                        self.found.note(&self.of.engine, self.of.dialect, id);
                     }
                     Ok(())
                 })?;
             }
         }
         self.changed.keys.clear();
-        self.changed.ids.extend(std::mem::take(&mut self.found.ids));
+        let found = std::mem::take(&mut self.found);
+        if found.all {
+            self.compare_soon();
+        }
+        self.changed.ids.extend(found.ids);
         Ok(())
     }
 
@@ -306,6 +322,7 @@ impl Followed {
             };
             let cell = |i: usize| row.get(i).and_then(|v| v.as_deref()).map(Cow::Borrowed);
             let doc = self.reader.read_doc(layout, cell)?;
+            require_same_text(&doc, cell(layout.id_index()).as_deref(), self.of.dialect)?;
             if let Some(other) = found.insert(doc.id, doc) {
                 twice.insert(other.id, other.key);
             }
@@ -317,10 +334,7 @@ impl Followed {
                 "talonsearch: the query returns the ID {id} more than once, so its document stays as it was; put the rows of an ID together with GROUP BY"
             );
             // Which row is right is not known. The index counts as stale until all can be compared.
-            if !self.changed.all {
-                self.changed.all = true;
-                self.compare_at = Instant::now();
-            }
+            self.compare_soon();
         }
         found.retain(|id, _| !twice.contains_key(id));
         db.before_write()?;
@@ -369,6 +383,27 @@ pub fn rows_with_ids(query: &str, id_name: &str, ids: &[DocRef], dialect: Dialec
         "SELECT * FROM (\n{query}\n) AS talonsearch_rows WHERE talonsearch_rows.{id_name} IN ({})",
         list.join(", ")
     )
+}
+
+/// Whether PostgreSQL would not find the number that an ID stands for, as with the text `0007`. MySQL
+/// makes a number of the text, and PostgreSQL fills up a `char(n)` with spaces.
+fn is_other_text(r: &DocRef, text: &str, dialect: Dialect) -> bool {
+    dialect == Dialect::Postgres && r.key.is_empty() && text.trim_end() != r.id.to_string()
+}
+
+/// Fails when the row of a document could not be found again by its ID, `text` in the database.
+pub fn require_same_text(doc: &DocInput, text: Option<&str>, dialect: Dialect) -> io::Result<()> {
+    let r = DocRef { id: doc.id, key: doc.key.clone() };
+    match text.filter(|text| is_other_text(&r, text, dialect)) {
+        None => Ok(()),
+        Some(text) => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "the ID '{text}' is a text that differs from the number {}; set `\"id_type\": \"string\"` on the index",
+                r.id
+            ),
+        )),
+    }
 }
 
 /// A query without the `;` that may end it, which has no place inside another one. Comments after the
