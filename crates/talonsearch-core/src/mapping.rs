@@ -284,6 +284,30 @@ pub fn closest<'a>(name: &str, known: impl Iterator<Item = &'a str>) -> Option<&
         .map(|(_, k)| k)
 }
 
+/// The known option that a wrong name stands for: the nearest one, or what it means elsewhere.
+pub fn meant_option<'a>(
+    bad: &str,
+    known: impl Iterator<Item = &'a str> + Clone,
+) -> Option<&'a str> {
+    let same = match bad {
+        "query" => "q",
+        "snippets" => "highlight",
+        _ => bad,
+    };
+    known
+        .clone()
+        .find(|k| *k == same)
+        .or_else(|| closest(bad, known.clone()))
+        .or_else(|| known.clone().find(|k| bad.len() >= 4 && k.contains(bad)))
+}
+
+/// Names the nearest option instead of all of them, for an unknown one that looks like a slip.
+pub fn spelling_hint(error: &str) -> Option<String> {
+    let (bad, known) = error.strip_prefix("unknown field `")?.split_once('`')?;
+    let near = meant_option(bad, known.split('`').skip(1).step_by(2))?;
+    Some(format!("unknown field `{bad}`; did you mean `{near}`?"))
+}
+
 fn parse_extra(extra: &str) -> Map<String, Value> {
     if extra.is_empty() {
         return Map::new();

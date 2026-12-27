@@ -43,9 +43,9 @@ use talonsearch_core::freeze::lock_out_writers;
 use talonsearch_core::schema::IndexSchema;
 use talonsearch_core::segment::SegmentMeta;
 use talonsearch_core::{
-    closest, default_threads, delete_index, is_damaged, push_number, read_json, read_json_object,
-    ArrivingBatch, CompleteBody, DocMapper, DocPatch, DocRef, Mapped, SearchBody, SearchResponse,
-    SyncReport, TalonEngine, UniqueFields,
+    closest, default_threads, delete_index, is_damaged, meant_option, push_number, read_json,
+    read_json_object, spelling_hint, ArrivingBatch, CompleteBody, DocMapper, DocPatch, DocRef,
+    Mapped, SearchBody, SearchResponse, SyncReport, TalonEngine, UniqueFields,
 };
 
 const MAX_HTTP_BODY_BYTES: usize = 64 * 1024 * 1024;
@@ -64,19 +64,6 @@ fn has_option(options: &str, name: &str) -> bool {
     options.split(", ").any(|o| o == name)
 }
 
-/// The known option that a wrong name stands for: the nearest one, or what it means elsewhere.
-fn meant_option<'a>(bad: &str, known: impl Iterator<Item = &'a str> + Clone) -> Option<&'a str> {
-    let same = match bad {
-        "query" => "q",
-        "snippets" => "highlight",
-        _ => bad,
-    };
-    known
-        .clone()
-        .find(|k| *k == same)
-        .or_else(|| closest(bad, known.clone()))
-        .or_else(|| known.clone().find(|k| bad.len() >= 4 && k.contains(bad)))
-}
 const METRICS_TYPE: &str = "Content-Type: text/plain; version=0.0.4; charset=utf-8";
 #[cfg(unix)]
 const MAX_CONCURRENT_CONNS: usize = 10_000;
@@ -537,13 +524,6 @@ fn rewrite_msearch(mapper: &DocMapper, v: &mut Value) -> Result<(), String> {
         mapper.rewrite_search(item).map_err(|e| format!("msearch requests[{i}]: {e}"))?;
     }
     Ok(())
-}
-
-/// Names the nearest option instead of all of them, for an unknown one that looks like a slip.
-fn spelling_hint(error: &str) -> Option<String> {
-    let (bad, known) = error.strip_prefix("unknown field `")?.split_once('`')?;
-    let near = meant_option(bad, known.split('`').skip(1).step_by(2))?;
-    Some(format!("unknown field `{bad}`; did you mean `{near}`?"))
 }
 
 fn bad_search(error: &str) -> String {

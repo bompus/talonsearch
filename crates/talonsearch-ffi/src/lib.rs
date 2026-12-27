@@ -17,9 +17,9 @@ use talonsearch_core::parser::parse_query;
 use talonsearch_core::schema::IndexSchema;
 use talonsearch_core::segment::SegmentMeta;
 use talonsearch_core::{
-    default_threads, is_damaged, pack_json, read_json, CompleteBody, DocMapper, DocPatch, DocRef,
-    IdsRequest, IndexSizes, Mapped, MatchingIds, SearchBody, SeveralIndexes, SyncReport,
-    TalonEngine,
+    default_threads, is_damaged, pack_json, read_json, spelling_hint, CompleteBody, DocMapper,
+    DocPatch, DocRef, IdsRequest, IndexSizes, Mapped, MatchingIds, SearchBody, SeveralIndexes,
+    SyncReport, TalonEngine,
 };
 
 #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
@@ -269,9 +269,44 @@ fn ok_sync(report: SyncReport) -> FfiResponse {
     FfiResponse { sync: Some(report), ..FfiResponse::empty_ok() }
 }
 
+/// The fields of the commands that `read_mapped_command` takes apart. Serde knows those of the others.
+fn fields_of(op: &str) -> Option<&'static [&'static str]> {
+    Some(match op {
+        "upsert" => &["doc", "docs"],
+        "update" => &["id", "changes", "docs"],
+        "sync_begin" => &["filter"],
+        "sync_put" => &["sync_id", "docs"],
+        "delete" => &["id", "ids"],
+        "get_doc" => &["id"],
+        "get_docs" => &["ids"],
+        _ => return None,
+    })
+}
+
+fn both(op: &str, one: &str, many: &str) -> String {
+    format!("command `{op}` takes `{one}` or `{many}`, not both")
+}
+
+/// Refuses a field that the command would not read. A sync whose `filter` has another name would be one of
+/// the whole index, and delete what it was not meant for.
+fn check_fields(op: &str, command: &Value) -> Result<(), String> {
+    let (Some(known), Some(given)) = (fields_of(op), command.as_object()) else { return Ok(()) };
+    let has = |name: &str| given.contains_key(name);
+    if let Some(bad) = given.keys().find(|name| *name != "op" && !known.contains(&name.as_str())) {
+        return Err(format!("unknown field `{bad}`, expected `{}`", known.join("`, `")));
+    }
+    for (one, many) in [("doc", "docs"), ("id", "ids"), ("id", "docs"), ("changes", "docs")] {
+        if has(one) && has(many) {
+            return Err(both(op, one, many));
+        }
+    }
+    Ok(())
+}
+
 /// Reads a command whose documents, IDs or filters need translating (or explaining).
 fn read_mapped_command(mapper: &DocMapper, mut v: Value) -> Result<FfiCommand, String> {
     let op = v.get("op").and_then(Value::as_str).unwrap_or("").to_owned();
+    check_fields(&op, &v)?;
     let mut take = |k: &str| {
         v.as_object_mut()
             .and_then(|o| o.remove(k))
@@ -337,6 +372,12 @@ pub fn execute_ffi_command(engine: &TalonEngine, cmd: FfiCommand) -> FfiResponse
             answer_search(engine.mapper(), request, |r| engine.search(r))
         }
         FfiCommand::Complete(req) => answer_complete(engine.complete(&req)),
+        FfiCommand::Upsert { doc: Some(_), docs: Some(_) } => {
+            FfiResponse::err_code("invalid_request", both("upsert", "doc", "docs"))
+        }
+        FfiCommand::Delete { id: Some(_), ids: Some(_) } => {
+            FfiResponse::err_code("invalid_request", both("delete", "id", "ids"))
+        }
         FfiCommand::Upsert { doc, docs } => {
             let Some(docs) = docs.or_else(|| doc.map(|d| vec![d])) else {
                 return FfiResponse::err("command `upsert` needs `doc` or `docs`");
@@ -432,7 +473,7 @@ pub(crate) fn exec_json_str(engine: &TalonEngine, raw: &str) -> String {
     );
     let resp = match cmd {
         Ok(cmd) => execute_ffi_command(engine, cmd),
-        Err(e) => FfiResponse::err_code("invalid_request", e),
+        Err(e) => FfiResponse::err_code("invalid_request", spelling_hint(&e).unwrap_or(e)),
     };
     serde_json::to_string(&resp).unwrap_or_else(|_| "{\"ok\":false}".to_owned())
 }
@@ -449,7 +490,7 @@ pub(crate) fn search_ids_packed(engine: &TalonEngine, raw: &str) -> Vec<u64> {
                 Err(e) => FfiResponse::err_code("index_damaged", e),
             }
         }
-        Err(e) => FfiResponse::err_code("invalid_request", e),
+        Err(e) => FfiResponse::err_code("invalid_request", spelling_hint(&e).unwrap_or(e)),
     };
     pack_json(serde_json::to_vec(&error).unwrap_or_default())
 }
@@ -818,7 +859,9 @@ pub(crate) fn exec_several_str<'a>(
             _ => Err("several indexes take only `search` and `complete`".to_owned()),
         }
     })();
-    let resp = answer.unwrap_or_else(|e: String| FfiResponse::err_code("invalid_request", e));
+    let resp = answer.unwrap_or_else(|e: String| {
+        FfiResponse::err_code("invalid_request", spelling_hint(&e).unwrap_or(e))
+    });
     serde_json::to_string(&resp).unwrap_or_else(|_| "{\"ok\":false}".to_owned())
 }
 
@@ -965,6 +1008,84 @@ pub unsafe extern "C" fn talon_close(handle: *mut TalonEngine) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every command, on an index without settings and on one with them, which are read in two ways.
+    #[test]
+    fn a_command_with_a_field_that_it_does_not_know_does_nothing() {
+        let dir = std::env::temp_dir().join(format!("talon_ffi_unknown_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        for (name, schema) in [("plain", "{}"), ("own", r#"{"fields":{"status":"state"}}"#)] {
+            let schema = parse_schema_str(Some(schema)).unwrap();
+            let engine = TalonEngine::create_empty(&dir.join(name), schema).unwrap();
+            let ask = |command: &str| -> Value {
+                serde_json::from_str(&exec_json_str(&engine, command)).unwrap()
+            };
+            let docs = r#"{"op":"upsert","docs":[{"id":1,"title":"mug"},{"id":2,"title":"mug"}]}"#;
+            assert_eq!(ask(docs)["count"], 2);
+            let begun = ask(r#"{"op":"sync_begin"}"#);
+            let id = begun["sync_id"].as_str().unwrap();
+            let commands: Vec<(&str, String, &str, &str)> = vec![
+                (
+                    "search",
+                    r#""request":{"query":{"kind":"match_all"}}"#.into(),
+                    "requst",
+                    "request",
+                ),
+                ("search_parsed", r#""q":"mug""#.into(), "filtr", "filter"),
+                ("complete", r#""q":"mu""#.into(), "filtr", "filter"),
+                ("upsert", r#""docs":[{"id":3}]"#.into(), "dosc", "doc"),
+                ("update", r#""docs":[{"id":1,"title":"cup"}]"#.into(), "chnges", "changes"),
+                ("update", r#""id":1,"changes":{"title":"cup"}"#.into(), "change", "changes"),
+                ("sync_begin", r#""filter":{}"#.into(), "fitler", "filter"),
+                ("sync_begin", String::new(), "scope", ""),
+                ("sync_put", format!(r#""sync_id":"{id}","docs":[{{"id":1}}]"#), "sync", ""),
+                ("sync_commit", format!(r#""sync_id":"{id}""#), "allow_emtpy", "allow_empty"),
+                ("sync_abort", format!(r#""sync_id":"{id}""#), "sync_ids", "sync_id"),
+                ("delete", r#""ids":[1]"#.into(), "idz", ""),
+                ("get_doc", r#""id":1"#.into(), "document", ""),
+                ("get_docs", r#""ids":[1]"#.into(), "documents", ""),
+                ("persist", String::new(), "threads", ""),
+                ("flush_l0", String::new(), "thread", "threads"),
+                ("compact", String::new(), "thread", "threads"),
+                ("stats", String::new(), "full", ""),
+            ];
+            for (op, rest, bad, near) in &commands {
+                let comma = if rest.is_empty() { "" } else { "," };
+                let said = ask(&format!(r#"{{"op":"{op}"{comma}{rest},"{bad}":true}}"#));
+                assert_eq!(said["code"], "invalid_request", "{name}, {op}: {said}");
+                let why = said["error"].as_str().unwrap();
+                assert!(why.starts_with(&format!("unknown field `{bad}`")), "{name}, {op}: {why}");
+                assert!(
+                    near.is_empty() || why.contains(&format!("did you mean `{near}`?")),
+                    "{name}, {op}: {why}"
+                );
+            }
+            // The variants of the enum, so that a new command has to be in the table.
+            let all = ask(r#"{"op":"none"}"#)["error"].as_str().unwrap().to_owned();
+            let known = all.split('`').skip(3).step_by(2).chain(["update", "sync_begin"]);
+            for op in known {
+                assert!(commands.iter().any(|c| c.0 == op), "{op} is not tested");
+            }
+            assert!(all.contains("sync_put"), "{all}");
+            for (op, rest) in [
+                ("upsert", r#""doc":{"id":3},"docs":[{"id":4}]"#),
+                ("delete", r#""id":1,"ids":[2]"#),
+                ("update", r#""id":1,"changes":{},"docs":[]"#),
+            ] {
+                let why = ask(&format!(r#"{{"op":"{op}",{rest}}}"#));
+                assert!(why["error"].as_str().unwrap().contains("not both"), "{name}, {op}: {why}");
+            }
+            let found: Vec<u64> = search_ids_packed(&engine, r#"{"q":"mug","filtr":{}}"#);
+            let bytes: Vec<u8> = found.iter().flat_map(|w| w.to_le_bytes()).collect();
+            assert!(String::from_utf8_lossy(&bytes).contains("did you mean `filter`?"));
+            // The sync that was open is still that one, and nothing was written or deleted.
+            assert_eq!(ask(&format!(r#"{{"op":"sync_abort","sync_id":"{id}"}}"#))["ok"], true);
+            let left = ask(r#"{"op":"get_docs","ids":[1,2,3,4]}"#)["docs"].to_string();
+            assert_eq!(left.matches("mug").count(), 2, "{left}");
+            assert_eq!(engine.sizes().documents, 2);
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     /// The clients build this JSON from objects, but a program in C writes it itself.
     #[test]
