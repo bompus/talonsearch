@@ -284,7 +284,7 @@ In `find`, `{ids}` stands for the values of `column` in the rows that changed.
 Run `talonsearch check` first. It names the setting, right or table that is missing.
 
 - **A change is not found.** Is its table in `follow`? Does `talonsearch serve` still run, and is the index missing from `stale` in `curl http://127.0.0.1:7700/health`?
-- **`the query returns the ID ... more than once`.** A join without `GROUP BY` gives a row for each variant or field. Use a subquery for each field, as above.
+- **`the query returns the ID ... more than once`.** A join without `GROUP BY` gives a row for each variant or field. Use a subquery for each field, as above. Until then that document stays as it was, and `/health` lists the index as stale.
 - **`MySQL must run with GTIDs`.** Set `gtid_mode` and `enforce_gtid_consistency` as in step 1. Without them, MySQL does not tell when others can see a change, and `serve` could keep an old text.
 - **`this server's binlog has only what is written here`.** The database is a replica, or a node of a Galera cluster. Set `log_slave_updates = ON` there, or connect to the server that takes the writes.
 - **You cannot change the database's settings.** Remove `follow`. The query then runs every 15 minutes, or as `every` says.

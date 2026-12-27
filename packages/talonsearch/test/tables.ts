@@ -561,6 +561,36 @@ export function tablesSuite(label: string, open: () => Promise<Database>, close:
       }
     }, 60_000);
 
+    test("an ID that comes twice keeps its last good document, and says that it is stale", async () => {
+      db.exec("DROP TABLE IF EXISTS variants");
+      db.exec(`CREATE TABLE variants (id ${id}, post_id bigint, sku varchar(40))`);
+      if (pg) {
+        db.exec("ALTER TABLE variants REPLICA IDENTITY FULL");
+      }
+      fill();
+      db.exec("INSERT INTO variants (post_id, sku) VALUES (1, 'one'), (2, 'two')");
+      const joined =
+        "SELECT p.id, p.title, v.sku AS body FROM posts p JOIN variants v ON v.post_id = p.id";
+      const dir = served(
+        "twice",
+        { query: joined, follow: { posts: "id", variants: "post_id" } },
+        {},
+      );
+      const p = start("talonsearch", ["serve"], dir, db.url);
+      try {
+        await p.says("following changes");
+        db.exec("INSERT INTO variants (post_id, sku) VALUES (1, 'uno')");
+        await p.says("the ID 1 more than once");
+        await until(p.log, async () => (await stale(dir)).includes("posts"));
+        expect(indexed(dir)["1"]).toBe("Mug: one");
+        // The others go on.
+        db.exec("UPDATE variants SET sku = 'dos' WHERE sku = 'two'");
+        await arrives(p, dir, "2", "Pot: dos");
+      } finally {
+        await p.stop();
+      }
+    }, 60_000);
+
     test("`check` tells beforehand what is missing", () => {
       fill();
       const check = (source: object): Record<string, any> => {

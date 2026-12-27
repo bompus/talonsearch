@@ -269,12 +269,12 @@ impl Followed {
         Ok(())
     }
 
-    fn read_some(&self, asked: &[DocRef], db: &mut dyn ReadRows) -> io::Result<bool> {
+    fn read_some(&mut self, asked: &[DocRef], db: &mut dyn ReadRows) -> io::Result<bool> {
         let mut found: HashMap<u64, DocInput> = HashMap::with_capacity(asked.len());
         let mut layout: Option<RowLayout> = None;
         let ignore_case = self.of.dialect == Dialect::MySql;
         let sql = rows_with_ids(&self.of.query, self.reader.id_name(), asked, self.of.dialect);
-        let mut twice = None;
+        let mut twice: HashMap<u64, String> = HashMap::new();
         db.rows(&sql, &mut |columns, row| {
             let layout = match &layout {
                 Some(l) => l,
@@ -283,22 +283,31 @@ impl Followed {
             let cell = |i: usize| row.get(i).and_then(|v| v.as_deref()).map(Cow::Borrowed);
             let doc = self.reader.read_doc(layout, cell)?;
             if let Some(other) = found.insert(doc.id, doc) {
-                twice = Some(other);
+                twice.insert(other.id, other.key);
             }
             Ok(())
         })?;
-        if let Some(d) = twice {
-            let id = if d.key.is_empty() { d.id.to_string() } else { d.key };
+        if let Some((id, key)) = twice.iter().next() {
+            let id = if key.is_empty() { &id.to_string() } else { key };
             talonsearch_core::log!(
-                "talonsearch: the query returns the ID {id} more than once, and only one of the rows is in the index; put the rows of an ID together with GROUP BY"
+                "talonsearch: the query returns the ID {id} more than once, so its document stays as it was; put the rows of an ID together with GROUP BY"
             );
+            // Which row is right is not known. The index counts as stale until all can be compared.
+            if !self.changed.all {
+                self.changed.all = true;
+                self.compare_at = Instant::now();
+            }
         }
+        found.retain(|id, _| !twice.contains_key(id));
         db.before_write()?;
         let engine = &self.of.engine;
         let mut gone = Vec::new();
         // Where a document that the index has is damaged, all are written, which makes it whole again.
         let had = engine.get_refs(asked).ok();
         for (i, asked) in asked.iter().enumerate() {
+            if twice.contains_key(&asked.id) {
+                continue;
+            }
             let had = had.as_ref().map(|had| had[i].as_ref());
             // An ID in other letters can be the same one to the database, which returns its own.
             match (found.get(&asked.id), had) {
