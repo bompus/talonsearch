@@ -913,6 +913,11 @@ fn plain_words(text: &str) -> Option<Vec<&str>> {
 }
 
 pub(crate) fn read<'q>(text: &'q str, names: &dyn FieldNames) -> Read<'q> {
+    read_by(text, names, true)
+}
+
+/// `read`, which goes the long way with every text unless it can be `direct`. Both ways read the same.
+fn read_by<'q>(text: &'q str, names: &dyn FieldNames, direct: bool) -> Read<'q> {
     if text.len() > MAX_QUERY_BYTES {
         return Read::refused(format!(
             "invalid search: its text has {} bytes; the most is {MAX_QUERY_BYTES}",
@@ -920,7 +925,7 @@ pub(crate) fn read<'q>(text: &'q str, names: &dyn FieldNames) -> Read<'q> {
         ));
     }
     // Most texts are words alone or one pattern, and the lists would take longer than a small search.
-    if let Some(words) = plain_words(text) {
+    if let Some(words) = direct.then(|| plain_words(text)).flatten() {
         let terms = words.iter().map(|w| as_typed(w)).collect();
         let (require_all, field_mask) = (false, FieldMask::All);
         let tree = QueryKind::Terms { terms, require_all, field_mask, highlight: false };
@@ -943,7 +948,7 @@ pub(crate) fn read<'q>(text: &'q str, names: &dyn FieldNames) -> Read<'q> {
         first_note,
         words: Vec::new(),
     };
-    if let [piece] = &pieces[..] {
+    if let ([piece], true) = (&pieces[..], direct) {
         if let Some(tree) = reader.single(piece) {
             let Reader { first_note: note, words, .. } = reader;
             return Read { note, words, ..Read::without(tree, None) };
@@ -1057,6 +1062,85 @@ mod tests {
         };
         assert!(ask(false).is_ok(), "{query}: refused without the option");
         ask(true).map(|_| ())
+    }
+
+    /// The note is what `strict_syntax` refuses a text with.
+    #[test]
+    fn a_text_that_is_read_directly_is_read_as_with_the_lists() {
+        let plain = [
+            "mug",
+            "Red",
+            "e.g",
+            "caf\u{e9}",
+            "cafe\u{301}",
+            "\u{301}",
+            "\u{4e2d}\u{6587}",
+            "and",
+            "title",
+            ",",
+            "...",
+            "'",
+            "f/x",
+            "10",
+            " ",
+            " ",
+            "\u{a0}",
+        ];
+        let signs = [
+            "AND",
+            "OR",
+            "NOT",
+            "*",
+            "*",
+            "~",
+            "~1",
+            "~3",
+            "\"",
+            "\"",
+            "\"red mug\"",
+            "\"*ed mu*\"",
+            "-",
+            "|",
+            "(",
+            ")",
+            "@",
+            "@title ",
+            "@name ",
+            "@(title,code) ",
+            "title:",
+            "name:",
+            "()",
+        ];
+        let schema = r#"{"fields":{"title":"name","code":["sku","maker"]}}"#;
+        let own = DocMapper::new(&serde_json::from_str(schema).unwrap());
+        let mut seed = std::env::var("SEED").map_or(7, |s| s.parse::<u64>().unwrap());
+        let mut below = |n: usize| {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_889);
+            (seed >> 33) as usize % n
+        };
+        let (mut of_words, mut single) = (0, 0);
+        for _ in 0..200_000 {
+            let odds = [0, 4, 2][below(3)];
+            let mut text = String::new();
+            for _ in 0..=below(6) {
+                let from = if odds > 0 && below(odds) == 0 { &signs[..] } else { &plain[..] };
+                text += from[below(from.len())];
+            }
+            let names: &dyn FieldNames = if below(2) == 0 { &BuiltIn } else { &own };
+            let said = |direct| {
+                let Read { tree, exclude_terms, note, words, last_fields, refused } =
+                    read_by(&text, names, direct);
+                let note = note.map(|note| note.error(&text));
+                format!("{tree:?} {exclude_terms:?} {note:?} {words:?} {last_fields:?} {refused:?}")
+            };
+            assert_eq!(said(true), said(false), "{text}");
+            if plain_words(&text).is_some() {
+                of_words += 1;
+            } else if !text.trim().contains(' ') {
+                single += 1;
+            }
+        }
+        assert!(of_words > 60_000 && single > 30_000, "{of_words} {single}");
     }
 
     #[test]
