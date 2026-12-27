@@ -371,17 +371,42 @@ fn answers(engine: &TalonEngine) -> Vec<Answer> {
         json!({ "q": "spoon", "exclude_terms": ["mug"], "field_weights": { "title": 3, "code": 0, "body": 1 } }),
         json!({ "q": "number123", "explain": true, "include_docs": true }),
         json!({ "q": "nothingatall" }),
+        // Several parts, and phrases with cut ends.
+        json!({ "q": "\"mug and a\" OR sauc* OR kettel~1", "need_exact_total": true }),
+        json!({ "q": "(teapot OR *umbe*) AND version -(\"a cup\" -sugar)", "highlight": true }),
+        json!({ "q": "@title (spoon AND ke*) @body \"a sugar\"~2", "sort_by": "year_desc" }),
+        json!({ "q": "\"*ettle and a sau*\"", "highlight": true, "explain": true }),
+        json!({ "q": "\"*ar and\" AND NOT te*", "filter": { "tenant_id": 1 }, "need_facets": true }),
+        json!({ "q": "(kettel AND cup) OR \"nothing at all\"", "correct_typos": true }),
     ] {
         let mut asked = req.clone();
         asked["limit"] = json!(30);
         let found = engine.search(&ask_as(engine, asked));
         add(req.to_string(), found.map(|r| json(serde_json::to_string(&r))));
     }
+    for query in [
+        json!({ "kind": "combined",
+            "all": [{ "kind": "phrase", "terms": ["mug", "and", "a"] }],
+            "any": [{ "kind": "prefix", "prefix": "su" }, { "kind": "infix", "needle": "ettl" }],
+            "none": [{ "kind": "combined",
+                "all": [{ "kind": "terms", "terms": ["cup"], "field_mask": "title" }],
+                "none": [{ "kind": "fuzzy", "term": "spon", "max_dist": 1 }] }],
+            "prefer": [{ "kind": "terms", "terms": ["version", "3"], "require_all": true }],
+            "highlight": true }),
+        json!({ "kind": "phrase", "terms": ["up", "and", "a", "s"], "open_start": true, "open_end": true,
+            "field_mask": "body" }),
+    ] {
+        let req = json!({ "query": query, "limit": 30, "explain": true });
+        let found = engine.search(&serde_json::from_value(req).unwrap());
+        add(query.to_string(), found.map(|r| json(serde_json::to_string(&r))));
+    }
     let typed = |q: &str| engine.complete(&CompleteRequest::new(q));
     for q in ["sp", "number1", "version t"] {
         add(format!("complete {q}"), typed(q).map(|r| json(serde_json::to_string(&r))));
     }
-    for q in ["and", "mug", "\"a cup\"", "nu*"] {
+    for q in
+        ["and", "mug", "\"a cup\"", "nu*", "\"*up and\"", "(mug OR te*) AND \"a sugar\" -spoon"]
+    {
         let asked = IdsRequest { q: Some(q.into()), ..IdsRequest::default() };
         let (req, limit) = asked.into_search(engine.mapper()).unwrap();
         let found = engine.search_ids(&req, limit).and_then(|found| {
@@ -589,6 +614,45 @@ fn a_segment_that_lost_its_checksums_is_damaged_and_an_older_one_is_not() {
     assert!(newest_segment(&root).join("sums.bin").exists());
     drop(engine);
     std::fs::remove_dir_all(&root).unwrap();
+}
+
+/// A search asks only for what it needs, so all others go on.
+#[test]
+fn a_missing_file_ends_no_search_that_does_not_need_it() {
+    // Words and phrases need no table of all words, and no search in the body needs the lists of titles.
+    let words = [
+        "mug",
+        "mug AND saucers",
+        "\"all saucers\"",
+        "\"mug 3\" OR (cup -saucers)",
+        "(mug OR cup) AND \"all saucers\" -(cup saucers)",
+        "saucers -mug",
+        "*",
+    ];
+    let in_body = ["saucers", "sauc* AND all", "\"*ll sauc*\" OR zz*", "@body saucers -(*zz* mug)"];
+    for (name, asked) in [
+        ("infix.zst", &words[..]),
+        ("title_positions.bin", &in_body[..]),
+        ("title_postings.bin", &in_body[..]),
+        ("positions.bin", &["mug", "mug AND saucers", "sauc* AND (mug OR zz*)", "*"][..]),
+        ("postings.bin", &["*", "zz* OR nothing"][..]),
+    ] {
+        let (root, segment, _) = undamaged("others");
+        let ask_all = |engine: &TalonEngine| -> Vec<Vec<(u64, f32)>> {
+            let ask_one = |q: &&str| {
+                let asked = json!({ "q": q, "limit": 30, "enable_proximity_boost": false });
+                let found = engine.search(&ask(engine, asked));
+                let hits = found.unwrap_or_else(|e| panic!("{name}, {q}: {e}")).hits;
+                hits.iter().map(|hit| (hit.id, hit.score)).collect()
+            };
+            asked.iter().map(ask_one).collect()
+        };
+        let right = ask_all(&TalonEngine::open(&root).unwrap());
+        assert!(right.iter().flatten().count() > 0, "{name}");
+        std::fs::remove_file(segment.join(name)).unwrap();
+        assert_eq!(ask_all(&TalonEngine::open(&root).unwrap()), right, "{name}");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
 }
 
 #[test]
