@@ -1458,3 +1458,24 @@ fn a_word_in_memory_does_not_make_the_ends_of_a_phrase_the_same_on_disk() {
     drop(engine);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn groups_that_are_too_deep_leave_out_no_part_of_the_search() {
+    let docs = [DocInput { id: 1, body: "hit".into(), ..DocInput::default() }];
+    let (dir, engine) = engine_with("combined_depth", &docs, true);
+    // `(hit* OR b1 AND (b2* OR b3 AND (...)))`, where no group can be joined with the one around it.
+    let nested = |deep: usize| {
+        (0..deep).rev().fold("x".to_owned(), |inner, i| format!("(hit* OR b{i} AND {inner})"))
+    };
+    let mut refused = 0;
+    for deep in 1..12 {
+        for query in [format!("absent AND {}", nested(deep)), format!("hit -{}", nested(deep))] {
+            assert!(engine.search_parsed(&query, 10).unwrap().hits.is_empty(), "{query}");
+            let typed = ParsedSearchRequest { query, ..ParsedSearchRequest::default() };
+            refused += usize::from(typed.into_search_request(engine.mapper()).is_err());
+        }
+    }
+    assert!((4..20).contains(&refused), "{refused}");
+    drop(engine);
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -131,6 +131,19 @@ fn splice(list: &mut Vec<QueryKind>, in_all: bool) {
     }
 }
 
+/// Stands for a whole search with groups that are too deep: `check_size` refuses it, and without that
+/// it finds nothing.
+pub(crate) fn too_deep() -> QueryKind {
+    let nothing = QueryKind::Terms {
+        terms: Vec::new(),
+        require_all: false,
+        field_mask: FieldMask::All,
+        highlight: false,
+    };
+    (0..=MAX_DEPTH)
+        .fold(nothing, |inner, _| Lists { all: vec![inner], ..Lists::default() }.into_query(false))
+}
+
 /// The search with these lists, or its only part.
 pub(crate) fn combine(mut lists: Lists) -> QueryKind {
     splice(&mut lists.all, true);
@@ -139,10 +152,9 @@ pub(crate) fn combine(mut lists: Lists) -> QueryKind {
     if none.is_empty() && prefer.is_empty() && all.len() + any.len() == 1 {
         return all.pop().or_else(|| any.pop()).unwrap_or(QueryKind::MatchAll);
     }
-    let mut parts = all.iter_mut().chain(any).chain(none).chain(prefer);
     // One group too many is enough to refuse the search, and more could end the stack.
-    if let Some(deep) = parts.find(|q| depth(q) > MAX_DEPTH) {
-        return replace(deep, QueryKind::MatchAll);
+    if all.iter().chain(&*any).chain(&*none).chain(&*prefer).any(|q| depth(q) >= MAX_DEPTH) {
+        return too_deep();
     }
     lists.into_query(false)
 }

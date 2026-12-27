@@ -4,7 +4,7 @@
 //! says which one and why. `strict_syntax` refuses a text with a note.
 
 use crate::analyzer::{as_typed, lowercase, words};
-use crate::combined::{combine, Lists, MAX_DEPTH};
+use crate::combined::{combine, too_deep, Lists};
 use crate::doc::{FieldMask, QueryKind};
 use crate::fold::in_word;
 use crate::mapping::closest;
@@ -846,20 +846,11 @@ pub(crate) fn read<'q>(text: &'q str, names: &dyn FieldNames) -> Read<'q> {
 
     let is_field = |p: &Piece<'_>| matches!(p.sign, Sign::Fields(_));
     let no_words = pieces.iter().all(is_field);
-    let too_deep = pair_brackets(&mut pieces, &mut first_note) > MOST_BRACKETS;
+    let is_too_deep = pair_brackets(&mut pieces, &mut first_note) > MOST_BRACKETS;
     let whole = List::new(FieldMask::All, text, false);
     let mut reader = Reader { lists: vec![whole], first_note, words: Vec::new() };
-    if too_deep {
-        // `check_size` refuses it, and without that it finds nothing.
-        let nothing = QueryKind::Terms {
-            terms: Vec::new(),
-            require_all: false,
-            field_mask: FieldMask::All,
-            highlight: false,
-        };
-        let tree = (0..=MAX_DEPTH).fold(nothing, |inner, _| {
-            Lists { all: vec![inner], ..Lists::default() }.into_query(false)
-        });
+    if is_too_deep {
+        let tree = too_deep();
         let (exclude_terms, words) = (Vec::new(), Vec::new());
         return Read { tree, exclude_terms, note: None, words, last_fields: FieldMask::All };
     }
@@ -1386,7 +1377,7 @@ mod tests {
             let started = Instant::now();
             let read = read(&text, &BuiltIn);
             assert!(started.elapsed() < Duration::from_secs(5), "{open:?}");
-            assert!(depth(&read.tree) > MAX_DEPTH, "{open:?}");
+            assert!(depth(&read.tree) > crate::combined::MAX_DEPTH, "{open:?}");
         }
     }
 }
