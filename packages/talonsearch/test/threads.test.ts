@@ -1,4 +1,4 @@
-// What `serve` does when nothing is asked: its threads end, and what is in memory goes to disk.
+// The threads that answer, and what is in memory when the server is killed.
 import { expect, test } from "bun:test";
 import fs from "node:fs";
 import { TalonHttpClient } from "../src/http.ts";
@@ -6,7 +6,7 @@ import { freePort, project, until } from "./cli.ts";
 import { start } from "./link.ts";
 
 test.skipIf(process.platform !== "linux")(
-  "threads come with the requests, and end after them",
+  "threads come with the requests",
   async () => {
     const port = await freePort();
     const dir = project("threads", { http: `127.0.0.1:${port}`, indexes: { docs: {} } });
@@ -23,17 +23,12 @@ test.skipIf(process.platform !== "linux")(
       const answers = await Promise.all(Array.from({ length: 200 }, ask));
       expect(answers).toEqual(answers.map(() => 1));
       expect(threads()).toBeGreaterThan(atRest);
-      await until(
-        () => `${threads()} threads`,
-        async () => threads() <= atRest,
-        25,
-      );
       expect(await ask()).toBe(1);
     } finally {
       await p.stop();
     }
   },
-  60_000,
+  30_000,
 );
 
 test("a kill while documents go to disk loses none", async () => {

@@ -1260,7 +1260,7 @@ impl WorkerScratch {
 
 /// How long a worker waits for its next request before it ends, with the memory that it has.
 #[cfg(unix)]
-const WORKER_WAITS: Duration = Duration::from_secs(10);
+const WORKER_WAITS: Duration = Duration::from_secs(90);
 /// So many always stay, so that the first requests after a quiet time do not wait for a thread.
 #[cfg(unix)]
 const WORKERS_KEPT: usize = 4;
@@ -1283,6 +1283,8 @@ struct Work {
 struct ServerRuntime {
     reg: Arc<IndexRegistry>,
     worker_count: usize,
+    /// `WORKER_WAITS`, but for tests.
+    worker_waits: Duration,
     busy_workers: AtomicUsize,
     work: Mutex<Work>,
     work_cv: Condvar,
@@ -1375,11 +1377,16 @@ impl ServerRuntime {
 #[cfg(unix)]
 impl ServerRuntime {
     fn start(reg: Arc<IndexRegistry>) -> std::io::Result<Arc<Self>> {
+        Self::start_with(reg, WORKER_WAITS)
+    }
+
+    fn start_with(reg: Arc<IndexRegistry>, worker_waits: Duration) -> std::io::Result<Arc<Self>> {
         let worker_count = default_threads().clamp(8, 32);
         let (wake_rd, wake_wr) = create_nonblocking_pipe()?;
         let rt = Arc::new(Self {
             reg,
             worker_count,
+            worker_waits,
             busy_workers: AtomicUsize::new(0),
             work: Mutex::new(Work { workers: WORKERS_KEPT, ..Work::default() }),
             work_cv: Condvar::new(),
@@ -1456,7 +1463,7 @@ impl ServerRuntime {
                         break conn;
                     }
                     work.waiting += 1;
-                    let waited = self.work_cv.wait_for(&mut work, WORKER_WAITS);
+                    let waited = self.work_cv.wait_for(&mut work, self.worker_waits);
                     work.waiting -= 1;
                     if waited.timed_out() && work.conns.is_empty() {
                         if work.workers > WORKERS_KEPT {
@@ -3587,8 +3594,6 @@ mod tests {
         }
     }
 
-    /// A server that is killed, or an error, can leave some of the files. They must not become an index
-    /// again, whose settings may be gone already.
     #[test]
     fn documents_go_to_disk_when_nothing_is_written() {
         let dir = std::env::temp_dir().join(format!("talond_rest_{}", std::process::id()));
@@ -3636,6 +3641,53 @@ mod tests {
         fs::remove_dir_all(&dir).unwrap();
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn threads_that_answer_end_after_the_requests_but_for_a_few() {
+        let dir = std::env::temp_dir().join(format!("talond_workers_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let slow = SlowLog::new(None, false);
+        let reg = IndexRegistry::open(dir.clone(), false, false, Vec::new(), None, slow).unwrap();
+        let rt = ServerRuntime::start_with(Arc::new(reg), Duration::from_millis(100)).unwrap();
+        let workers = || rt.work.lock().workers;
+        let becomes = |is_it: &dyn Fn(usize) -> bool| {
+            let started = Instant::now();
+            while !is_it(workers()) {
+                assert!(started.elapsed() < Duration::from_secs(20), "{} threads", workers());
+                thread::sleep(Duration::from_millis(5));
+            }
+        };
+        let ask = |many: usize| {
+            let mut clients: Vec<UnixStream> = Vec::new();
+            for _ in 0..many {
+                let (client, server) = UnixStream::pair().unwrap();
+                // It has a worker until the rest comes.
+                (&client).write_all(b"GET /health HTTP/1.1\r\n").unwrap();
+                rt.accept_stream(ConnStream::Unix(server));
+                clients.push(client);
+            }
+            becomes(&|now| now >= many);
+            for mut client in clients {
+                client.write_all(b"host: x\r\nconnection: close\r\n\r\n").unwrap();
+                let mut answer = String::new();
+                client.read_to_string(&mut answer).unwrap();
+                assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+            }
+        };
+        assert_eq!(workers(), WORKERS_KEPT);
+        for _ in 0..3 {
+            ask(WORKERS_KEPT + 2);
+            becomes(&|now| now == WORKERS_KEPT);
+        }
+        // Those that stay wait more than once.
+        thread::sleep(Duration::from_millis(300));
+        assert_eq!(workers(), WORKERS_KEPT);
+        ask(1);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A server that is killed, or an error, can leave some of the files. They must not become an index
+    /// again, whose settings may be gone already.
     #[cfg(unix)]
     #[test]
     fn what_is_left_of_a_deleted_index_is_no_index() {
