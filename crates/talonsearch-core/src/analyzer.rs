@@ -602,8 +602,33 @@ mod tests {
                 analyzer.with_stem_lower(word, |stem| hasher.update(stem.as_bytes()));
             });
         }
+        // Words with endings of every language, and those that `fold` changes for the rules of one.
+        for (mode, text) in [
+            (StemmerMode::Arabic, "المدينة الكتب كِتَاب أحمد والعالم"),
+            (StemmerMode::Danish, "hænderne størrelser venlighed"),
+            (StemmerMode::Dutch, "mogelijkheden goede geïnteresseerd"),
+            (StemmerMode::Finnish, "taloissamme järvellä kysymyksiä"),
+            (StemmerMode::French, "élèves généralement chevaux nationalité"),
+            (
+                StemmerMode::German,
+                "ausgeuebt Baeuerin Europaeer Mueller Häuser neuer Quelle treuebonus",
+            ),
+            (StemmerMode::Greek, "ανθρώπους θάλασσες καλύτερος"),
+            (StemmerMode::Hungarian, "könyvként házból emberekért asztalánál"),
+            (StemmerMode::Italian, "città velocemente nazionali"),
+            (StemmerMode::Norwegian, "bøkene hyggelige størrelser"),
+            (StemmerMode::Portuguese, "informações rapidamente cidadãos"),
+            (StemmerMode::Romanian, "posibilităţi lucrează română frumoşi"),
+            (StemmerMode::Russian, "ёлками книгами красивейший"),
+            (StemmerMode::Swedish, "möjligheter flickorna vänlighet"),
+            (StemmerMode::Tamil, "புத்தகங்கள் வீடுகளில்"),
+            (StemmerMode::Turkish, "kitapları gelmiş evlerimizden aldım"),
+        ] {
+            let analyzer = Analyzer::new(mode);
+            words(text).for_each(|word| hasher.update(analyzer.stem_owned(word).as_bytes()));
+        }
         // When this fails, raise `WORD_RULES` and put the new pair here.
-        assert_eq!((WORD_RULES, hasher.finalize()), (2, 2_675_785_430));
+        assert_eq!((WORD_RULES, hasher.finalize()), (2, 371_405_739));
     }
 
     #[test]
