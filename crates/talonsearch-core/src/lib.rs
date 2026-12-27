@@ -457,6 +457,13 @@ pub fn delete_index(root_dir: &Path) -> std::io::Result<()> {
         Err(e) if e.kind() != ErrorKind::NotFound => return Err(e),
         _ => sync_dir(root_dir)?,
     }
+    for f in fs::read_dir(root_dir)?.flatten() {
+        // Not through a link, whose target is someone else's.
+        let is_dir = f.file_type().is_ok_and(|t| t.is_dir());
+        if is_dir && f.file_name().to_str().is_some_and(is_segment_name) {
+            segment::remove_segment_dir(&f.path());
+        }
+    }
     fs::remove_dir_all(root_dir)
 }
 
@@ -530,6 +537,14 @@ impl TalonEngine {
             ));
         }
         refuse_set_aside(root_dir)?;
+        // What is left of a deleted index: texts of its documents, and the state by which its readers
+        // would take the new index for theirs. Windows keeps a file that a reader has open.
+        let first = root_dir.join("seg_1");
+        let is_dir = fs::symlink_metadata(&first).is_ok_and(|m| m.is_dir());
+        if is_dir && segment::looks_like_segment_dir(&first) {
+            segment::remove_segment_dir(&first);
+        }
+        let _ = fs::remove_file(root_dir.join("state.shm"));
         match fs::remove_file(root_dir.join("l0.wal")) {
             Err(e) if e.kind() != ErrorKind::NotFound => Err(e),
             _ => Ok(writer_flock),

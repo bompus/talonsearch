@@ -979,6 +979,33 @@ pub(crate) mod tests {
         eng.get_doc(id).unwrap().map(|d| d.year)
     }
 
+    /// Its files hold texts of the old documents, and a reader would take the new index for its own.
+    #[test]
+    fn a_new_index_has_nothing_of_a_deleted_one_whose_files_are_left() {
+        let (old, dir) = setup("remains");
+        let docs: Vec<DocInput> = (1..500)
+            .map(|id| DocInput { body: format!("secret number {id}"), ..doc(id, 1) })
+            .collect();
+        old.ingest_segment_from_docs(&docs, 1).unwrap();
+        let reader = TalonEngine::open_read_only_live(&dir.0).unwrap();
+        old.close();
+        drop(old);
+        let dict = dir.0.join("seg_1/docstore.dict");
+        fs::create_dir_all(dir.0.join("seg_1")).unwrap();
+        let learned =
+            fs::read_dir(&dir.0).unwrap().flatten().map(|f| f.path().join("docstore.dict"));
+        fs::copy(learned.into_iter().find(|f| f.exists()).unwrap(), &dict).unwrap();
+        // A deletion that was stopped right after its first step.
+        fs::remove_file(dir.0.join("manifest.json")).unwrap();
+
+        let new = TalonEngine::create_empty(&dir.0, IndexSchema::default()).unwrap();
+        assert!(!dict.exists());
+        assert_eq!(segment_dirs(&dir.0), 1);
+        new.upsert_live(doc(1, 7)).unwrap();
+        assert_ne!(year(&reader, 1), Some(7));
+        assert_eq!(year(&new, 1), Some(7));
+    }
+
     fn segment_dirs(dir: &Path) -> usize {
         fs::read_dir(dir)
             .unwrap()
