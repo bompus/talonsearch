@@ -1,8 +1,12 @@
 //! The one place where the text of a number becomes a float. Each comes out as what was written, or not at
 //! all: a filter with another number can be the one of another customer's sync.
 
+use serde_json::Number;
+
 /// Whole numbers from here on can have no float of their own.
 const EXACT: f64 = 9_007_199_254_740_992.0;
+/// 2^63, the first number after those of an `i64`.
+const I64_END: f64 = 9_223_372_036_854_775_808.0;
 /// Smaller floats are what was written, and too small for a moment.
 const DOUBTFUL: f64 = 1e8;
 
@@ -15,25 +19,28 @@ pub(crate) enum Read {
     NoNumber,
 }
 
-/// Reads a whole number, or one with decimals or an exponent. Decimals are rounded to the nearest float,
-/// as everywhere, but no number becomes another whole one.
+/// Reads a whole number, or one with decimals or an exponent. Below 2^53, decimals are rounded to the
+/// nearest float, as everywhere. From there on every float is a whole number, and only that number is
+/// read as it, however it is spelled. It also has to fit in 64 bits: JSON writes a larger one in fewer digits
+/// than it has, and what the engine writes must be the same number when it is read again.
 pub(crate) fn read(text: &str) -> Read {
     let Some(float) = float_of(text) else { return Read::NoNumber };
-    if float.abs() < EXACT {
-        return Read::Is(float);
-    }
-    let written = digits_of(text);
-    let is_whole = !text.contains(['.', 'e', 'E']);
-    // Programs write a float with an exponent or a decimal in its fewest digits, or with 17.
-    let is_same = written == digits_of(&format!("{float:.0}"))
-        || (!is_whole
-            && (written == digits_of(&float.to_string())
-                || written == digits_of(&format!("{float:.16e}"))));
-    if is_same {
+    let fits = (-I64_END..2.0 * I64_END).contains(&float);
+    if float.abs() < EXACT || (fits && is_exactly(float, text)) {
         Read::Is(float)
     } else {
         Read::Changes
     }
+}
+
+fn is_exactly(float: f64, text: &str) -> bool {
+    digits_of(text) == digits_of(&format!("{float:.0}"))
+}
+
+/// Whether a number is itself, now that JSON was read. A large one with decimals or an exponent can have
+/// been another.
+pub(crate) fn is_kept(number: &Number) -> bool {
+    !number.is_f64() || read(&number.to_string()) != Read::Changes
 }
 
 fn float_of(text: &str) -> Option<f64> {
@@ -76,17 +83,24 @@ pub(crate) fn is_doubtful(float: f64) -> bool {
     float.abs() >= DOUBTFUL
 }
 
-/// Whether a number in JSON becomes another number, or another moment, once it is read.
+/// Whether a number in JSON becomes another number, or another moment, once it is read. A field that is only
+/// stored can have any float in the digits that programs write: its fewest, or 17.
 pub(crate) fn changes(number: &str) -> bool {
     // These are kept as they are.
     if number.parse::<i64>().is_ok() || number.parse::<u64>().is_ok() {
         return false;
     }
-    match read(number) {
-        Read::Is(float) => is_doubtful(float) && epoch_ms(number) != epoch_ms(&float.to_string()),
-        Read::Changes => true,
-        Read::NoNumber => false,
+    let Some(float) = float_of(number) else { return false };
+    if float.abs() < EXACT {
+        return is_doubtful(float) && epoch_ms(number) != epoch_ms(&float.to_string());
     }
+    let is_float = || {
+        let written = digits_of(number);
+        number.contains(['.', 'e', 'E'])
+            && (written == digits_of(&float.to_string())
+                || written == digits_of(&format!("{float:.16e}")))
+    };
+    !is_exactly(float, number) && !is_float()
 }
 
 #[cfg(test)]
@@ -101,14 +115,31 @@ mod tests {
             ("9007199254740991", 9_007_199_254_740_991.0),
             ("9007199254740992.0", EXACT),
             ("-9223372036854775808", -(2f64.powi(63))),
-            ("18446744073709551616", 2f64.powi(64)),
-            ("170141183460469231731687303715884105728", 2f64.powi(127)),
-            ("1.7014118346046923e38", 2f64.powi(127)),
-            ("1.8446744073709552e+19", 2f64.powi(64)),
-            ("18446744073709552000.0", 2f64.powi(64)),
-            ("1e300", 1e300),
+            ("9223372036854775808.0", I64_END),
+            ("9.223372036854775808e18", I64_END),
+            ("18446744073709549568", 2f64.powi(64) - 2048.0),
+            ("1e19", 1e19),
+            ("4.9999999999999999999", 5.0),
         ] {
             assert_eq!(read(text), Read::Is(wanted), "{text}");
+            assert!(!changes(text), "{text}");
+        }
+        // As the digits of a float in a field that is only stored they are fine.
+        for (text, is_float) in [
+            ("18446744073709552000.0", true),
+            ("1.8446744073709552e+19", true),
+            ("1.8446744073709551616e19", true),
+            ("18446744073709551616", true),
+            ("18446744073709552000", false),
+            ("9223372036854776000.0", true),
+            ("9223372036854775000.0", true),
+            ("9223372036854775808e1", true),
+            ("-9223372036854777856", true),
+            ("170141183460469231731687303715884105728", true),
+            ("1e20", true),
+            ("1e300", true),
+        ] {
+            assert_eq!((read(text), changes(text)), (Read::Changes, !is_float), "{text}");
         }
         for text in [
             "9007199254740993",

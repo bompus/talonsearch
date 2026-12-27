@@ -38,6 +38,12 @@ fn rounded(value: &Value) -> String {
     )
 }
 
+fn too_long(written: &str) -> String {
+    format!(
+        "is {written}, which has more digits than a number keeps exactly; send it as text to a field of the kind \"text\""
+    )
+}
+
 /// A number, or a text of one, as database drivers send decimals.
 fn number(value: &Value) -> Moment {
     let wrong = || format!("must be a number, got {value}");
@@ -53,11 +59,7 @@ fn number(value: &Value) -> Moment {
         Read::Is(read) => read,
         Read::NoNumber => return Err(wrong()),
         // Others next to it would become the same one.
-        Read::Changes => {
-            return Err(format!(
-                "is {written}, which has more digits than a number keeps exactly; use a field of the kind \"text\""
-            ))
-        }
+        Read::Changes => return Err(too_long(&written)),
     };
     // -0 is 0.
     let read = read + 0.0;
@@ -193,6 +195,7 @@ fn date(value: &Value) -> Moment {
 fn text(value: &Value) -> Result<Cow<'_, str>, String> {
     let text = match value {
         Value::String(s) => Cow::Borrowed(s.as_str()),
+        Value::Number(n) if !number::is_kept(n) => return Err(too_long(&n.to_string())),
         Value::Number(_) | Value::Bool(_) => Cow::Owned(value.to_string()),
         _ => return Err(format!("must be text, not {}", kind_of(value))),
     };

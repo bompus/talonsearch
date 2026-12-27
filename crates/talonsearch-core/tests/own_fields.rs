@@ -122,12 +122,13 @@ impl Field {
             },
             "number" if n % 3 > 0 => json!(self.number(rng)),
             "number" if n % 41 == 40 => {
-                let odd = [f64::MIN, f64::MAX, f64::MIN_POSITIVE, -5e-324, -0.0, 4_294_967_296.0];
-                json!(odd[rng.below(odd.len())])
+                let odd = [f64::MIN_POSITIVE, -5e-324, -0.0, 4_294_967_296.0].map(Value::from);
+                let ends = [json!(i64::MIN), json!(u64::MAX - 2047)];
+                odd.iter().chain(&ends).nth(rng.below(6)).unwrap().clone()
             }
             "number" => match rng.below(4) {
                 0 => json!((n as f64 / 100.0).to_string()),
-                1 if n % 7 == 0 => json!(n as f64 * 1.7e200),
+                1 if n % 7 == 0 => json!((n as i64 % 1000) << 53),
                 2 if n % 11 == 0 => json!(-(n as i64)),
                 _ => json!(n as f64 / 100.0),
             },
@@ -1103,31 +1104,80 @@ fn a_filter_on_own_fields_goes_on_without_the_bitmaps() {
     assert!(engine.search(&request(&engine, "*", &filter, "relevance")).is_err());
 }
 
-/// As floats, which JSON readers make of whole numbers above 64 bits, both are the same.
+/// As floats, which JSON readers make of whole numbers above 64 bits, these are all the same.
 #[test]
 fn a_sync_for_a_number_that_no_float_has_deletes_nothing() {
     let dir = TempDir::new("beyond");
     let schema = serde_json::from_str(r#"{"filters": {"n": "number"}}"#).unwrap();
     let engine = TalonEngine::create_empty(&dir.at("index"), schema).unwrap();
-    let doc = br#"[{"id": 1, "title": "x", "n": 18446744073709551616}]"#;
+    let doc = br#"[{"id": 1, "title": "x", "n": 9223372036854775808}]"#;
     engine.upsert(engine.mapper().parse_docs(doc).unwrap()).unwrap();
     for place in ["in memory", "in a segment"] {
         let filter = |n: &str| {
             let read = talonsearch_core::read_json(format!(r#"{{"n": {n}}}"#).as_bytes());
             read.map_err(|e| e.to_string()).and_then(|filter| engine.mapper().read_filter(filter))
         };
-        for wrong in ["18446744073709551617", "-18446744073709551617", "[1, 18446744073709551617]"]
-        {
+        for wrong in [
+            "9223372036854775809",
+            "-9223372036854775809",
+            "[1, 9223372036854775809]",
+            "9223372036854775000.0",
+            r#"{"min": "9223372036854776000.0"}"#,
+            r#"{"min": 9223372036854776000.0}"#,
+            r#"{"min": "9.223372036854776e18"}"#,
+            r#"{"min": 9.223372036854776e18}"#,
+            r#"{"min": "9223372036854776000"}"#,
+            r#"{"min": 18446744073709551616}"#,
+            r#"{"min": "1e300"}"#,
+        ] {
             let why = filter(wrong).unwrap_err();
-            assert!(why.contains("18446744073709551617 has more digits"), "{why}");
+            assert!(why.contains("has more digits"), "{wrong}: {why}");
         }
-        let sync = engine.sync_begin(filter("18446744073709551616").unwrap()).unwrap();
+        let sync = engine.sync_begin(filter("9223372036854775808").unwrap()).unwrap();
         engine.sync_put(&sync, engine.mapper().parse_docs(doc).unwrap()).unwrap();
         assert_eq!(engine.sync_commit(&sync, false).unwrap().deleted, 0, "{place}");
         engine.flush_l0(1).unwrap();
     }
-    let wrong = br#"[{"id": 1, "n": 18446744073709551617}]"#;
-    assert!(engine.mapper().parse_docs(wrong).unwrap_err().contains("more digits"));
+    for wrong in ["18446744073709551617", "18446744073709552000.0", "\"18446744073709552000.0\""] {
+        let docs = format!(r#"[{{"id": 1, "n": {wrong}}}]"#);
+        let why = engine.mapper().parse_docs(docs.as_bytes()).unwrap_err();
+        assert!(why.contains("has more digits"), "{why}");
+    }
+}
+
+/// In a text field the digits count, and those of a large float are not the ones that were sent.
+#[test]
+fn a_large_number_with_a_point_is_no_text_of_another() {
+    let schema = serde_json::from_str(r#"{"filters": {"sku": "text"}}"#).unwrap();
+    let mapper = DocMapper::new(&schema);
+    for (sku, is_right) in [
+        ("18446744073709551615", true),
+        ("9007199254740992.0", true),
+        ("12.50", true),
+        ("18446744073709551616", false),
+        ("18446744073709552000.0", false),
+        ("1.8446744073709552e19", false),
+        ("\"18446744073709551616\"", true),
+    ] {
+        let json = talonsearch_core::read_json(format!(r#"{{"sku": {sku}}}"#).as_bytes()).unwrap();
+        assert_eq!(mapper.read_filter(json).is_ok(), is_right, "{sku}");
+        let docs = mapper.parse_docs(format!(r#"[{{"id": 1, "sku": {sku}}}]"#).as_bytes());
+        assert_eq!(docs.is_ok(), is_right, "{sku}: {docs:?}");
+    }
+}
+
+/// A field that is only stored takes any float, and comes out with it.
+#[test]
+fn a_field_that_is_only_stored_takes_large_floats() {
+    let schema =
+        serde_json::from_str(r#"{"stored": ["mass"], "filters": {"n": "number"}}"#).unwrap();
+    let mapper = DocMapper::new(&schema);
+    for mass in ["1e300", "1.8446744073709552e19", "18446744073709551616", "6.02214076e23"] {
+        let docs = format!(r#"[{{"id": 1, "mass": {mass}}}]"#);
+        let doc = mapper.parse_docs(docs.as_bytes()).unwrap().remove(0);
+        let stored: Value = serde_json::from_str(&doc.extra).unwrap();
+        assert_eq!(stored["mass"].as_f64(), mass.parse().ok(), "{mass}");
+    }
 }
 
 /// A program that uses the Rust library makes its documents without the reader of JSON.
@@ -1143,6 +1193,8 @@ fn a_document_that_a_program_made_is_refused_when_a_number_would_change() {
         r#"{"n": 18446744073709551617}"#,
         r#"{"n": [1, 170141183460469231731687303715884105727]}"#,
         r#"{"at": 1704067199.999999999}"#,
+        r#"{"n": 18446744073709552000.0}"#,
+        r#"{"n": "18446744073709552000.0"}"#,
     ] {
         let sync = engine.sync_begin(FilterSpec::default()).unwrap();
         for done in [
@@ -1152,11 +1204,15 @@ fn a_document_that_a_program_made_is_refused_when_a_number_would_change() {
             engine.sync_put(&sync, docs(1, wrong)).map(drop),
         ] {
             let why = done.unwrap_err().to_string();
-            assert!(why.contains("has more digits"), "{wrong}: {why}");
+            assert!(
+                why.contains("more digits") || why.contains("cannot be read"),
+                "{wrong}: {why}"
+            );
         }
         engine.sync_abort(&sync).unwrap();
+        assert_eq!(engine.sizes().documents, 0, "{wrong}");
     }
-    engine.upsert(docs(1, r#"{"n": 18446744073709551616, "at": 1704067199.9999}"#)).unwrap();
+    engine.upsert(docs(1, r#"{"n": 9223372036854775808, "at": 1704067199.9999} "#)).unwrap();
     for (filter, found) in [("2023-12-31", 1), ("2024-01-01", 0)] {
         for _ in ["in memory", "in a segment"] {
             let request = request(&engine, "x", &json!({ "at": filter }), "relevance");
@@ -1174,7 +1230,8 @@ fn around_the_limits() -> Vec<(String, Option<f64>)> {
         for whole in [limit - 1, limit, limit + 1] {
             let digits = whole.to_string();
             let float = whole as f64;
-            let exact = (format!("{float:.0}") == digits).then_some(float);
+            let exact = format!("{float:.0}") == digits && whole < 1 << 64;
+            let exact = exact.then_some(float);
             let exponent = format!("{}.{}e{}", &digits[..1], &digits[1..], digits.len() - 1);
             for text in [format!("{digits}.0"), format!("{digits}0e-1"), exponent, digits] {
                 out.push((format!("-{text}"), exact.map(|float| -float)));
@@ -1183,6 +1240,12 @@ fn around_the_limits() -> Vec<(String, Option<f64>)> {
         }
     }
     out
+}
+
+/// Whether JSON makes a float of a number and gives it in fewer digits than it has, so that it is refused
+/// although it is exact.
+fn is_shortened(text: &str) -> bool {
+    text.contains(['.', 'e']) && text.parse::<f64>().unwrap().abs() >= 2f64.powi(63)
 }
 
 /// However a number comes in, it is the one that was written, or refused.
@@ -1225,12 +1288,15 @@ fn no_way_in_makes_another_number_of_one() {
         for (text, exact) in &numbers {
             let id = exact.map_or(1_000, id_of);
             let done = write(way, text, id);
-            assert_eq!(done.is_ok(), exact.is_some(), "{way}: {text}: {done:?}");
+            let is_text = way.starts_with("a text");
+            let is_refused = exact.is_none() || (!is_text && is_shortened(text));
+            assert_eq!(done.is_err(), is_refused, "{way}: {text}: {done:?}");
         }
         for round in ["in memory", "in a segment"] {
             for (text, exact) in &numbers {
                 for value in [text.clone(), format!("\"{text}\""), format!("[1,{text}]")] {
                     let ids = filter(&value).ok().map(found);
+                    let exact = exact.filter(|_| value.starts_with('"') || !is_shortened(text));
                     assert_eq!(
                         ids,
                         exact.map(|float| vec![id_of(float)]),
