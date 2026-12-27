@@ -556,16 +556,29 @@ export function databaseSuite(
     test("follows without a server, and is ready when every index is filled", async () => {
       db.exec("CREATE TABLE quiet (id int PRIMARY KEY, title varchar(50))");
       db.exec("INSERT INTO quiet VALUES (1, 'One'), (2, 'Two')");
+      db.exec("CREATE VIEW quiet_view AS SELECT id, title FROM quiet");
       // Nothing listens at the address yet.
       const front = await freePort();
       const target = Number(new URL(db.url).port);
       const url = db.url.replace(`:${target}/`, `:${front}/`);
       const names = pg ? { slot: "quiet", publication: "quiet" } : {};
+      // `follow` needs a server that tells when others see a change, as MySQL does only with GTIDs.
+      const tellsVisibility = label !== "MySQL";
       const dir = project(`quiet-${label}`, {
         http: "none",
         indexes: {
           followed: { source: { url: "$DATABASE_URL", table: "quiet", ...names } },
           timed: { source: { url: "$DATABASE_URL", query: "SELECT * FROM quiet", every: "1h" } },
+          // Only the database can tell that this one is read on a timer.
+          viewed: { source: { url: "$DATABASE_URL", table: "quiet_view", ...names } },
+          ...(tellsVisibility && {
+            joined: {
+              source: {
+                ...{ url: "$DATABASE_URL", table: "quiet_view", ...names },
+                follow: { quiet: "id" },
+              },
+            },
+          }),
           own: {},
           later: {},
         },
@@ -584,9 +597,15 @@ export function databaseSuite(
         writer.upsert([{ id: 7, title: "Mine" }]);
         opened = await openLink(front, () => target);
         await until(p.log, async () => isReady(), 45);
-        expect([count("followed"), count("timed"), count("own")]).toEqual([2, 2, 1]);
+        const filled = ["followed", "timed", "viewed", ...(tellsVisibility ? ["joined"] : [])];
+        expect(filled.map(count)).toEqual(filled.map(() => 2));
+        expect(count("own")).toBe(1);
+        expect(p.log()).toContain("`viewed` is read from table quiet_view every 60s");
         db.exec("INSERT INTO quiet VALUES (3, 'Three')");
         await until(p.log, async () => count("followed") === 3);
+        if (tellsVisibility) {
+          await until(p.log, async () => count("joined") === 3);
+        }
         expect(p.log()).not.toContain("listening on");
         expect(fs.readdirSync(data).filter((f) => /own|later/.test(f))).toEqual(["own"]);
 
@@ -602,17 +621,23 @@ export function databaseSuite(
 
     test("without a server, ends at a timed source that waiting cannot help", async () => {
       db.exec("CREATE TABLE timed (id int PRIMARY KEY, title varchar(50))");
+      db.exec("CREATE VIEW timed_view AS SELECT id, title FROM timed");
       const timed = (name: string, table: string): string =>
         project(`timed-${name}-${label}`, {
           http: "none",
           indexes: { timed: { source: { url: "$DATABASE_URL", table, every: "1s" } } },
         });
+      const view = project(`timed-view-${label}`, {
+        http: "none",
+        indexes: { timed: { source: { url: "$DATABASE_URL", table: "timed_view" } } },
+      });
       const stranger = new URL(db.url);
       stranger.username = "stranger";
       stranger.password = "wrong";
       for (const [dir, url, why] of [
         [timed("login", "timed"), stranger.href, "stranger"],
         [timed("missing", "nowhere"), db.url, "nowhere"],
+        [view, stranger.href, "stranger"],
       ] as const) {
         const p = startProgram("talonsearch", ["serve"], dir, url);
         try {
