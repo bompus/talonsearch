@@ -1057,6 +1057,27 @@ fn equal_hits_have_no_order_without_the_field_that_decides_it() {
     assert_eq!(first(&engine, "id_asc").unwrap(), 1);
 }
 
+/// Hits with the same score need the file of the own fields only when those order the disk.
+#[test]
+fn equal_hits_do_without_the_file_of_the_fields_when_it_orders_nothing() {
+    let dir = TempDir::new("no_order");
+    let root = dir.at("index");
+    let schema = serde_json::from_str(r#"{"filters": {"price": "number"}}"#).unwrap();
+    let engine = TalonEngine::create_empty(&root, schema).unwrap();
+    for id in [2, 1] {
+        let doc = json!([{ "id": id, "title": "mug", "price": 1 }]).to_string();
+        engine.upsert(engine.mapper().parse_docs(doc.as_bytes()).unwrap()).unwrap();
+        engine.flush_l0(1).unwrap();
+    }
+    drop(engine);
+    for segment in std::fs::read_dir(&root).unwrap() {
+        let _ = std::fs::remove_file(segment.unwrap().path().join("fields.bin"));
+    }
+    let engine = TalonEngine::open(&root).unwrap();
+    let found = engine.search(&request(&engine, "mug", &json!({}), "relevance")).unwrap();
+    assert_eq!(found.hits.iter().map(|hit| hit.id).collect::<Vec<_>>(), [1, 2]);
+}
+
 /// As floats, which JSON readers make of whole numbers above 64 bits, both are the same.
 #[test]
 fn a_sync_for_a_number_that_no_float_has_deletes_nothing() {

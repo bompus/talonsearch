@@ -315,6 +315,7 @@ fn aggregate_meta(segments: &[Arc<MmapSegment>], tombstones: &[SegmentTombstones
         word_rules: 0,
         has_sums: false,
         own_fields: segments.first().map_or(0, |s| s.meta.own_fields),
+        own_order: false,
     }
 }
 

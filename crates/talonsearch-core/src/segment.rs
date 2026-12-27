@@ -318,6 +318,9 @@ pub struct SegmentMeta {
     /// How many own fields the segment has, which are in `fields.bin`.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub own_fields: u32,
+    /// Whether some of them order the documents on disk.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) own_order: bool,
 }
 
 #[expect(clippy::trivially_copy_pass_by_ref, reason = "serde passes a reference")]
@@ -905,6 +908,7 @@ pub fn build_empty_segment(index_dir: &Path, schema: &IndexSchema) -> io::Result
         word_rules: WORD_RULES,
         has_sums: true,
         own_fields: schema.filters.len() as u32,
+        own_order: !schema.disk_order.is_empty(),
     };
     fs::write(
         index_dir.join("meta.json"),
@@ -1281,6 +1285,7 @@ fn write_segment(
         word_rules: WORD_RULES,
         has_sums: true,
         own_fields: schema.filters.len() as u32,
+        own_order: !schema.disk_order.is_empty(),
     };
     fs::write(
         index_dir.join("meta.json"),
@@ -3346,8 +3351,9 @@ impl MmapSegment {
                 .as_ref(),
         };
         let own = || {
-            self.own()
-                .map_or_else(SortKey::default, |own| own::segment::sort_key(own, internal_doc))
+            // Without an order, the hits do not depend on that file.
+            let own = self.meta.own_order.then(|| self.own()).flatten();
+            own.map_or_else(SortKey::default, |own| own::segment::sort_key(own, internal_doc))
         };
         let ext_id = self.external_id(internal_doc);
         if let Some(runs) = runs {
