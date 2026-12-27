@@ -195,4 +195,93 @@ describe.skipIf(!PG_BIN)("PostgreSQL, saves of the position", () => {
       }
     }, 120_000);
   }
+
+  test.concurrent("reading, saving, telling the server and settling do not wait for each other", async () => {
+    const db = await primary("four");
+    db.exec("CREATE TABLE names (id int PRIMARY KEY, t_id int, name text)");
+    db.exec("ALTER TABLE names REPLICA IDENTITY FULL");
+    const url = "$DATABASE_URL";
+    const query =
+      "SELECT t.id, t.title, (SELECT string_agg(n.name, ' ') FROM names n WHERE n.t_id = t.id) AS body FROM t";
+    const dir = project("saves-four", {
+      ...{ http: "none", http_unix: "s.sock" },
+      indexes: {
+        t: { source: { url, table: "t" } },
+        q: { source: { url, query, follow: { t: "id", names: "t_id" } } },
+      },
+    });
+    const data = path.join(dir, "talonsearch-data");
+    const p = start("talonsearch", ["serve"], dir, db.url);
+    const sql = new Bun.SQL(db.url, { max: 5 });
+    const within = async (what: string, seconds: number, is: () => Promise<boolean>) => {
+      const began = performance.now();
+      await until(() => `${what}: ${p.log()}`, is, 40);
+      const took = (performance.now() - began) / 1000;
+      expect(`${what} ${took < seconds ? "in time" : `after ${took.toFixed(1)} s`}`).toBe(
+        `${what} in time`,
+      );
+    };
+    const isPast = async (lsn: string, at: string): Promise<boolean> =>
+      (await sql.unsafe(`SELECT '${lsn}'::pg_lsn >= '${at}'::pg_lsn AS past`))[0].past;
+    try {
+      await p.says("following changes");
+      const files = fs.readdirSync(data);
+      const file = (end: string): string =>
+        fs.readFileSync(path.join(data, files.find((f) => f.endsWith(end)) ?? ""), "utf8");
+      for (const [round, commits, hasTraffic] of [
+        [1, 1, false],
+        [2, 200, false],
+        [3, 200, true],
+      ] as const) {
+        let isOver = !hasTraffic;
+        const traffic = (async (): Promise<void> => {
+          while (!isOver) {
+            await sql.unsafe("UPDATE other SET n = n + 1");
+            await Bun.sleep(10);
+          }
+        })();
+        try {
+          const ids = Array.from({ length: commits }, (_, i) => round * 1000 + i);
+          await Promise.all(
+            ids.map((id) =>
+              sql.begin(async (tx) => {
+                await tx.unsafe(`INSERT INTO t VALUES (${id}, 'title')`);
+                await tx.unsafe(`INSERT INTO names VALUES (${id}, ${id}, 'name${round}')`);
+              }),
+            ),
+          );
+          const [{ at }] = await sql.unsafe("SELECT pg_current_wal_insert_lsn()::text AS at");
+          const last = String(ids.at(-1));
+          await within(`${round}: the row`, 3, async () => last in rowsIn(dir));
+          await within(`${round}: the document`, 3, async () => {
+            const docs = documents(path.join(data, "q"));
+            return ids.every((id) => docs[String(id)]?.["body"] === `name${round}`);
+          });
+          // The next keepalive of the server names a position past the commit only when something else
+          // is written, so what counts is that of the last commit.
+          const slot = "SELECT confirmed_flush_lsn::text AS at FROM pg_replication_slots";
+          const near = `SELECT ('${at}'::pg_lsn - 300)::text AS at`;
+          const [{ at: commit }] = await sql.unsafe(near);
+          await within(`${round}: the position`, 2, async () =>
+            isPast(file(".checkpoint"), commit),
+          );
+          await within(`${round}: the report`, 3, async () =>
+            isPast((await sql.unsafe(slot))[0].at, commit),
+          );
+          await within(`${round}: the limit`, 9, async () => {
+            const [{ now }] = await sql.unsafe("SELECT pg_current_wal_insert_lsn()::text AS now");
+            const limit = Number(file(".server").split(" ")[2]);
+            const [{ n }] = await sql.unsafe(`SELECT ('${now}'::pg_lsn - '0/0')::text AS n`);
+            return limit <= Number(n);
+          });
+        } finally {
+          isOver = true;
+          await traffic;
+        }
+      }
+    } finally {
+      await p.stop();
+      await sql.close({ timeout: 0 });
+    }
+  }, 150_000);
 });

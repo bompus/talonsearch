@@ -1613,32 +1613,48 @@ fn run_replication_session(
     // 3. Consume CopyData ('d') XLogData + PrimaryKeepalive loop
     let mut told = processor.last_lsn();
     let mut told_at = None;
-    let tells_in = |at: Option<Instant>| {
-        at.map_or(Duration::ZERO, |at| TELL_EVERY.saturating_sub(at.elapsed()))
+    let tells_in = |saved: u64, told: u64, at: Option<Instant>| {
+        let rest = at.map_or(Duration::ZERO, |at| TELL_EVERY.saturating_sub(at.elapsed()));
+        (saved > told).then_some(rest)
     };
 
     loop {
-        if processor.targets.read_in().is_some_and(|wait| wait.is_zero()) {
-            processor.read_followed(rows)?;
-        }
-        let read_in = processor.targets.read_in().filter(|wait| *wait < READ_TIMEOUT);
-        let save_in = processor.saves_in();
-        let to_tell = (processor.last_lsn() > told).then(|| tells_in(told_at));
-        let mut is_time = false;
-        if let Some(wait) = save_in.into_iter().chain(read_in).chain(to_tell).min() {
-            is_time = wait.is_zero() || !stream.is_ready_within(wait, READ_TIMEOUT)?;
-            if is_time && save_in == Some(wait) {
-                processor.save_waiting()?;
+        // Between two messages there are four things to do, each at its own time. Each round does all that
+        // are due, the long one last, and then waits for the next one or a message. So none waits for
+        // the time of another, and messages have their turn between two readings.
+        let mut quiet = Duration::ZERO;
+        loop {
+            let is_due = |wait: Option<Duration>| wait.is_some_and(|wait| wait.is_zero());
+            if is_due(processor.saves_in(quiet)) {
+                processor.save()?;
             }
-        }
-        if processor.last_lsn() > told && tells_in(told_at).is_zero() {
-            told = processor.last_lsn();
-            told_at = Some(Instant::now());
-            tell(&mut stream, told)?;
-        }
-        // Not on to a read without an end while documents are still to be read.
-        if is_time && read_in.is_some() {
-            continue;
+            if is_due(processor.settles_in()) {
+                processor.settle()?;
+            }
+            if is_due(tells_in(processor.last_lsn(), told, told_at)) {
+                told = processor.last_lsn();
+                told_at = Some(Instant::now());
+                tell(&mut stream, told)?;
+            }
+            if is_due(processor.targets.read_in()) {
+                processor.read_followed(rows)?;
+            }
+            let waits = [
+                processor.saves_in(quiet),
+                processor.settles_in(),
+                tells_in(processor.last_lsn(), told, told_at),
+                processor.targets.read_in(),
+            ];
+            // The read below waits no longer than its timeout, and then all this comes again.
+            let Some(next) = waits.into_iter().flatten().min().filter(|w| *w < READ_TIMEOUT) else {
+                break;
+            };
+            // A socket takes no wait of zero.
+            let next = next.max(Duration::from_millis(1));
+            if stream.is_ready_within(next, READ_TIMEOUT)? {
+                break;
+            }
+            quiet += next;
         }
         let Some((tag, payload)) = read_pg_frame_opt(&mut stream, true)? else {
             rows.close_idle();

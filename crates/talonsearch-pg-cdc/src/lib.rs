@@ -254,7 +254,7 @@ impl CdcProcessor {
         self.save()
     }
 
-    fn save(&mut self) -> io::Result<()> {
+    pub(crate) fn save(&mut self) -> io::Result<()> {
         if self.applied > self.stats.last_lsn {
             self.targets.sync()?;
             self.limit.as_mut().map_or(Ok(()), Limit::cover_reads)?;
@@ -267,39 +267,35 @@ impl CdcProcessor {
         Ok(())
     }
 
-    /// How long to wait for the next message before `save_waiting`, if there is something to save.
-    pub(crate) fn saves_in(&self) -> Option<Duration> {
+    /// How long until `save`, when no message has come for the time `quiet`.
+    pub(crate) fn saves_in(&self, quiet: Duration) -> Option<Duration> {
         const QUIET: Duration = Duration::from_millis(1);
-        if !self.targets.is_idle() {
+        if !self.targets.is_idle() || self.applied <= self.stats.last_lsn {
             return None;
         }
-        if self.applied > self.stats.last_lsn {
-            // A restart repeats what is not saved, which shows only in the indexes.
-            let since = self.last_save.map_or(SAVE_EVERY, |at| at.elapsed());
-            let rest = SAVE_EVERY.saturating_sub(since).max(QUIET);
-            return Some(if self.targets.is_dirty() { QUIET } else { rest });
-        }
-        self.limit.as_ref()?.settles_in(self.applied).map(|wait| wait.max(QUIET))
+        let since = self.last_save.map_or(SAVE_EVERY, |at| at.elapsed());
+        let rest = SAVE_EVERY.saturating_sub(since);
+        // A restart repeats what is not saved, which shows only in the indexes.
+        Some(if self.targets.is_dirty() { rest.min(QUIET.saturating_sub(quiet)) } else { rest })
     }
 
-    pub(crate) fn save_waiting(&mut self) -> io::Result<()> {
-        self.save()?;
-        match &mut self.limit {
-            Some(l) if l.settles_in(self.applied).is_some_and(|wait| wait.is_zero()) => {
-                l.settle(self.applied)
-            }
-            _ => Ok(()),
-        }
+    /// How long until `settle`, if the limit is ahead of the indexes.
+    pub(crate) fn settles_in(&self) -> Option<Duration> {
+        self.limit.as_ref().filter(|_| self.targets.is_idle())?.settles_in(self.applied)
+    }
+
+    pub(crate) fn settle(&mut self) -> io::Result<()> {
+        self.limit.as_mut().map_or(Ok(()), |l| l.settle(self.applied))
     }
 
     /// Saves all there is when a session ends.
     pub(crate) fn end_session(&mut self) -> io::Result<()> {
         self.save()?;
         // A transaction that was cut off may have emptied an index.
-        match &mut self.limit {
-            Some(l) if self.targets.is_idle() => l.settle(self.applied),
-            _ => Ok(()),
+        if self.targets.is_idle() {
+            self.settle()?;
         }
+        Ok(())
     }
 
     /// Call before the indexes get changes from before `lsn`.
