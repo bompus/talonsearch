@@ -1115,6 +1115,30 @@ fn a_count_that_was_read_for_another_index_looks_at_its_own_field() {
     }
 }
 
+/// So many digits that a number and its hundredfold are rounded in different ways.
+#[test]
+fn large_numbers_with_decimals_are_counted_as_in_memory() {
+    let dir = TempDir::new("large_numbers");
+    let schema = serde_json::from_str(r#"{"filters": {"n": "number"}}"#).unwrap();
+    let engine = TalonEngine::create_empty(&dir.at("index"), schema).unwrap();
+    let number = |id: u32| match id % 65 {
+        64 => -37_843_850_976_242.16,
+        i => -37_843_850_976_243.0 - f64::from(i) / 4.0,
+    };
+    let docs = (0..260).map(|id| json!({ "id": id, "title": "x", "n": number(id) }));
+    let docs = Value::from_iter(docs).to_string();
+    engine.upsert(engine.mapper().parse_docs(docs.as_bytes()).unwrap()).unwrap();
+    let count = || {
+        let asked = json!({ "query": "*", "facets": [{ "field": "n", "limit": 100 }] });
+        let counts = engine.search(&request_of(&engine, asked)).unwrap().counts.unwrap();
+        serde_json::to_value(&counts["n"]).unwrap()
+    };
+    let in_memory = count();
+    assert_eq!(in_memory["values"].as_array().unwrap().len(), 65);
+    engine.flush_l0(1).unwrap();
+    assert_eq!(count(), in_memory);
+}
+
 /// The inner form of a count is no form for a caller, on any index.
 #[test]
 fn a_caller_cannot_write_what_the_mapper_makes() {

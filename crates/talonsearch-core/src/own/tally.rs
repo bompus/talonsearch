@@ -324,7 +324,7 @@ impl<'a> Tally<'a> {
             column.values.read_block(block, &mut values);
             while wanted != 0 {
                 let value = values[wanted.trailing_zeros() as usize];
-                counts[(value * tens - least).round() as usize] += 1;
+                counts[((value * tens).round() - least) as usize] += 1;
                 wanted &= wanted - 1;
             }
         });
