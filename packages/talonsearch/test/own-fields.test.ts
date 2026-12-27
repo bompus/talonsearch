@@ -79,10 +79,7 @@ describe("fields of one's own", () => {
       facets: ["brand", { field: "price", buckets: [10, 30] }, { field: "made", every: "month" }],
       filter: { brand: "Acme" },
     });
-    expect(found.hits.map((hit) => [hit.id, hit.sort])).toEqual([
-      [1, [12.5]],
-      [2, [5]],
-    ]);
+    expect(ids(found)).toEqual([1, 2]);
     // Also of the brands that the filter leaves out.
     expect(found.counts?.["brand"]).toEqual({
       values: [
@@ -104,12 +101,32 @@ describe("fields of one's own", () => {
     for (;;) {
       const page = await search("*", { sort: ["price", "id"], limit: 3, ...(after && { after }) });
       seen.push(...ids(page));
-      after = page.hits.at(-1)?.sort;
-      if (page.hits.length < 3) {
+      after = page.next;
+      if (!after) {
         break;
       }
     }
     expect(seen).toEqual([2, 1, 3, 4]);
+
+    // Each answer of several searches says it, and none that has no such order.
+    const asked = [
+      { q: "*", sort: ["price", "id"], limit: 3 },
+      { q: "*", sort: ["-id"], limit: 1 },
+      { q: "*", limit: 1 },
+    ];
+    const { results } = index.msearch(asked);
+    expect(results.map((found) => found.next)).toEqual([[40, 3], [4], undefined]);
+    expect(await client.msearch<AnyDoc>("goods", asked)).toEqual({ results });
+    for (const found of [
+      index.searchStructured({ query: { kind: "match_all" }, sort: ["id"], limit: 1 }),
+      await client.searchStructured("goods", {
+        query: { kind: "match_all" },
+        sort: ["id"],
+        limit: 1,
+      }),
+    ]) {
+      expect(found.next).toEqual([1]);
+    }
   });
 
   test("refuse what does not fit, and numbers that JavaScript has rounded", async () => {
@@ -169,11 +186,11 @@ describe("fields of one's own", () => {
         limit: 1,
         ...(last && { after: last }),
       });
-      if (page.hits.length === 0) {
+      pages.push(...page.hits.map((hit) => [hit.index, hit.id]));
+      last = page.next;
+      if (!last) {
         break;
       }
-      pages.push(...page.hits.map((hit) => [hit.index, hit.id]));
-      last = page.hits[0]!.sort;
     }
     expect(pages).toEqual(found.hits.map((hit) => [hit.index, hit.id]));
     const after = [1, Number.MAX_SAFE_INTEGER + 1];
@@ -221,8 +238,9 @@ describe("fields of one's own", () => {
     const { body } = await ask(open, asked);
     expect(ids(body)).toEqual([1, 3]);
     expect(body.counts?.["brand"]?.values?.map((v) => v.value)).toEqual(["Acme", "Bolt"]);
-    const next = await ask(open, { ...asked, after: body.hits[0]?.sort });
-    expect(ids(next.body)).toEqual([3]);
+    const first = (await ask(open, { ...asked, limit: 1 })).body;
+    const next = await ask(open, { ...asked, after: first.next });
+    expect([ids(first), ids(next.body)]).toEqual([[1], [3]]);
     expect(ids((await ask(open, "sort=price&facets=brand")).body)).toEqual([1, 3]);
     // A count ignores the filter on its own field, so it would name the other teams.
     for (const request of [{ facets: ["team"] }, "facets=team", { facets: [{ field: "team" }] }]) {

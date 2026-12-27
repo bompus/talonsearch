@@ -96,7 +96,8 @@ final class TalonHttpClient
     /**
      * `facets` counts the values of fields in `filters` of the index, such as `['brand', ['field' => 'price',
      * 'buckets' => [10, 50]]]`, answered in `counts`. `sort` orders the hits by them: `['-price', 'id']`,
-     * with `-` for the largest first. `after` takes `sort` of the last hit for the page after it.
+     * with `-` for the largest first. A full page has `next` when `sort` ends
+     * with `id`: `after` takes it for the page after it, which can be empty.
      *
      * @param array<string, mixed> $options limit, offset, filter, need_exact_total, need_facets, facets, sort, after, enable_proximity_boost, highlight, include_docs, correct_typos, suggest_spelling, strict_syntax
      * @return array<string, mixed>

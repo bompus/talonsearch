@@ -194,7 +194,7 @@ type SearchOptions struct {
 	// Sort orders the hits by fields in Schema.Filters: "price", or "-price" for the largest first. Documents
 	// without a value come last. "id" and "relevance" can only be the last one.
 	Sort []string `json:"sort,omitempty"`
-	// After is SearchHit.Sort of the last hit you have, for the page after it. Sort must end with "id".
+	// After is SearchResponse.Next of a page, for the page after it. Sort must end with "id".
 	After                []json.RawMessage `json:"after,omitempty"`
 	EnableProximityBoost *bool             `json:"enable_proximity_boost,omitempty"`
 	// Highlight adds Snippet and HighlightedTitle to each hit.
@@ -298,26 +298,23 @@ type SearchHit struct {
 	Doc         *Doc
 	RawDoc      json.RawMessage
 	Explanation json.RawMessage
-	// Sort has the values that SearchOptions.Sort took, as JSON. SearchOptions.After takes them.
-	Sort []json.RawMessage
 }
 
 // UnmarshalJSON accepts integer and string IDs.
 func (h *SearchHit) UnmarshalJSON(b []byte) error {
 	var w struct {
-		Index       string            `json:"index"`
-		ID          json.RawMessage   `json:"id"`
-		Score       float32           `json:"score"`
-		Snippet     string            `json:"snippet"`
-		Title       string            `json:"highlighted_title"`
-		Doc         json.RawMessage   `json:"doc"`
-		Explanation json.RawMessage   `json:"explanation"`
-		Sort        []json.RawMessage `json:"sort"`
+		Index       string          `json:"index"`
+		ID          json.RawMessage `json:"id"`
+		Score       float32         `json:"score"`
+		Snippet     string          `json:"snippet"`
+		Title       string          `json:"highlighted_title"`
+		Doc         json.RawMessage `json:"doc"`
+		Explanation json.RawMessage `json:"explanation"`
 	}
 	if err := json.Unmarshal(b, &w); err != nil {
 		return err
 	}
-	*h = SearchHit{Index: w.Index, Score: w.Score, Snippet: w.Snippet, HighlightedTitle: w.Title, RawDoc: w.Doc, Explanation: w.Explanation, Sort: w.Sort}
+	*h = SearchHit{Index: w.Index, Score: w.Score, Snippet: w.Snippet, HighlightedTitle: w.Title, RawDoc: w.Doc, Explanation: w.Explanation}
 	if len(w.ID) > 0 && w.ID[0] == '"' {
 		if err := json.Unmarshal(w.ID, &h.Key); err != nil {
 			return err
@@ -337,15 +334,14 @@ func (h *SearchHit) UnmarshalJSON(b []byte) error {
 // MarshalJSON writes the hit in the shape the server sends.
 func (h SearchHit) MarshalJSON() ([]byte, error) {
 	w := struct {
-		Index       string            `json:"index,omitempty"`
-		ID          any               `json:"id"`
-		Score       float32           `json:"score"`
-		Snippet     string            `json:"snippet,omitempty"`
-		Title       string            `json:"highlighted_title,omitempty"`
-		Doc         any               `json:"doc,omitempty"`
-		Explanation json.RawMessage   `json:"explanation,omitempty"`
-		Sort        []json.RawMessage `json:"sort,omitempty"`
-	}{Index: h.Index, ID: h.ID, Score: h.Score, Snippet: h.Snippet, Title: h.HighlightedTitle, Explanation: h.Explanation, Sort: h.Sort}
+		Index       string          `json:"index,omitempty"`
+		ID          any             `json:"id"`
+		Score       float32         `json:"score"`
+		Snippet     string          `json:"snippet,omitempty"`
+		Title       string          `json:"highlighted_title,omitempty"`
+		Doc         any             `json:"doc,omitempty"`
+		Explanation json.RawMessage `json:"explanation,omitempty"`
+	}{Index: h.Index, ID: h.ID, Score: h.Score, Snippet: h.Snippet, Title: h.HighlightedTitle, Explanation: h.Explanation}
 	if h.Key != "" {
 		w.ID = h.Key
 	}
@@ -468,6 +464,9 @@ type SearchResponse struct {
 	Facets    json.RawMessage `json:"facets,omitempty"`
 	// Counts is set with SearchOptions.Facets: what was counted, by the names of the fields.
 	Counts map[string]FieldCounts `json:"counts,omitempty"`
+	// Next is set after a full page of a SearchOptions.Sort that ends with "id". SearchOptions.After takes it for
+	// the next page, which can be empty. Without it no page follows.
+	Next []json.RawMessage `json:"next,omitempty"`
 	// Profile is set with SearchOptions.Profile.
 	Profile json.RawMessage `json:"profile,omitempty"`
 	// Corrected is set with SearchOptions.CorrectTypos, when a word was taken for another one.

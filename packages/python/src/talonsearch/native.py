@@ -366,8 +366,9 @@ class TalonNativeIndex:
 
         ``facets`` counts the values of fields in ``filters`` of the index: ``["brand", {"field": "price",
         "buckets": [10, 50]}]``, answered in ``counts``. ``sort`` orders the hits by them: ``["-price",
-        "id"]``, with ``-`` for the largest first. ``after`` takes ``sort`` of the last hit for the page
-        after it.
+        "id"]``, with ``-`` for the largest first. A full page
+        has ``next`` when ``sort`` ends with ``id``: ``after`` takes it for the page after it, which can be
+        empty.
         """
         h = self._require_handle()
         if "\x00" in query:

@@ -45,10 +45,10 @@ function exerciseMapped(callable $call, string $label): void
     assertTrue($hit['id'] === $mug['uuid'] && $hit['doc']['price'] === 12.5, "{$label}: mapped search");
     $asked = ['sort' => ['-price', 'id'], 'facets' => [['field' => 'price', 'buckets' => [10]]], 'limit' => 1];
     $found = $call('search', 'mug | item', $asked);
-    assertTrue($found['hits'][0]['sort'] === [12.5, $mug['uuid']], "{$label}: sort");
+    assertTrue($found['next'] === [12.5, $mug['uuid']], "{$label}: sort");
     assertTrue(array_column($found['counts']['price']['ranges'], 'count') === [0, 1] && $found['counts']['price']['without_value'] === 5, "{$label}: facets");
-    $next = $call('search', 'mug | item', ['after' => $found['hits'][0]['sort']] + $asked);
-    assertTrue($next['hits'][0]['sort'][0] === null, "{$label}: after");
+    $next = $call('search', 'mug | item', ['after' => $found['next']] + $asked);
+    assertTrue($next['next'][0] === null, "{$label}: after");
     assertTrue($call('search', 'mug', ['filter' => ['price' => ['min' => 13]]])['hits'] === [], "{$label}: range");
     $typo = $call('search', 'enamle mug', ['correct_typos' => true]);
     assertTrue($typo['corrected'] === [['word' => 'enamle', 'taken_for' => 'enamel']] && $typo['hits'][0]['id'] === $mug['uuid'], "{$label}: corrected search");

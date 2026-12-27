@@ -273,7 +273,7 @@ export interface SearchRequest {
    * first. Documents without a value come last. Equal ones come by relevance, or end with `"id"`.
    */
   sort?: string | string[];
-  /** The `sort` of the last hit you have, for the page after it. Needs a `sort` that ends with `"id"`. */
+  /** The `next` of a page, for the page after it. Needs a `sort` that ends with `"id"`. */
   after?: SortValue[];
   enable_proximity_boost?: boolean;
   include_docs?: boolean;
@@ -311,7 +311,7 @@ export interface SimpleSearchOptions {
    * first. Documents without a value come last. Equal ones come by relevance, or end with `"id"`.
    */
   sort?: string | string[];
-  /** The `sort` of the last hit you have, for the page after it. Needs a `sort` that ends with `"id"`. */
+  /** The `next` of a page, for the page after it. Needs a `sort` that ends with `"id"`. */
   after?: SortValue[];
   enable_proximity_boost?: boolean;
   /** Adds `snippet` and `highlighted_title` to each hit. */
@@ -409,8 +409,6 @@ export interface SearchHit<D = DocInput, Id extends DocId = number> {
   doc?: D;
   /** Populated when `explain: true` is requested. */
   explanation?: ScoreExplain;
-  /** With `sort`: its values of this document. `after` takes them. */
-  sort?: SortValue[];
 }
 
 /** What a search counted of one field in `facets`. */
@@ -443,6 +441,11 @@ export interface SearchResponse<D = DocInput, Id extends DocId = number> {
   facets?: FacetCounts;
   /** With `facets`: what was counted, by the names of the fields. */
   counts?: Record<string, FieldCounts>;
+  /**
+   * After a full page of a `sort` that ends with `"id"`: what `after` takes for the next one, which can be
+   * empty. Without `next` no page follows.
+   */
+  next?: SortValue[];
   /** Populated when `profile: true` is requested. */
   profile?: SearchProfile;
   /** With `correct_typos: true`: the words that no document has, and what each was taken for. */

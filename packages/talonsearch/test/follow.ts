@@ -323,8 +323,8 @@ export function databaseSuite(
       expect((await products.search("mug", { filter: own })).total_hits).toBe(1);
       db.exec(`UPDATE products SET tags = '${list("tin")}', price = 30 WHERE id = '${uuid(1)}'`);
       await until("the new tag", async () => {
-        const found = await products.search("mug", { filter: { tags: "tin" }, sort: ["-price"] });
-        return found.hits[0]?.sort?.[0] === 30;
+        const filter = { tags: "tin", price: 30 };
+        return (await products.search("mug", { filter })).total_hits === 1;
       });
       expect((await products.search("mug", { filter: own })).total_hits).toBe(0);
       for (const extra of [[], ["--rebuild"]]) {

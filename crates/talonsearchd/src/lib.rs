@@ -3420,7 +3420,6 @@ mod tests {
         ];
         for found in found {
             assert_eq!(order(&found), [3, 2, 1]);
-            assert_eq!(found["hits"][0]["sort"], serde_json::json!([30]));
             let odd = serde_json::json!({ "value": "odd", "count": 2 });
             assert_eq!(found["counts"]["brand"]["values"][0], odd);
         }
@@ -3443,9 +3442,13 @@ mod tests {
             (both, ask("POST", "/indexes/a/search", "", &format!("{{{after}}}")))
         };
         let (mut all, mut last) = (Vec::new(), Value::Null);
-        while let Some(hit) = after(&last).0["hits"].get(0) {
-            all.push(hit["id"].as_u64().unwrap());
-            last = hit["sort"].clone();
+        loop {
+            let found = after(&last).0;
+            all.extend(order(&found));
+            last = found["next"].clone();
+            if last.is_null() {
+                break;
+            }
         }
         assert_eq!(all, [1, 2, 3, 4, 5, 6]);
         for (refused, why) in [

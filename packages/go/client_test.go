@@ -365,11 +365,11 @@ func exerciseMapped(t *testing.T, idx mappedIndex) {
 	res, err = idx.search("mug | item", &sorted)
 	must(err)
 	price := res.Counts["price"]
-	if string(res.Hits[0].Sort[0]) != "12.5" || len(price.Ranges) != 2 || price.Ranges[1].Count != 1 || price.WithoutValue != 3 {
+	if string(res.Next[0]) != "12.5" || len(price.Ranges) != 2 || price.Ranges[1].Count != 1 || price.WithoutValue != 3 {
 		t.Fatalf("sorted and counted: %+v", res)
 	}
-	sorted.After = res.Hits[0].Sort
-	if res, err = idx.search("mug | item", &sorted); err != nil || string(res.Hits[0].Sort[0]) != "null" {
+	sorted.After = res.Next
+	if res, err = idx.search("mug | item", &sorted); err != nil || string(res.Next[0]) != "null" {
 		t.Fatalf("the page after a hit: %+v %v", res, err)
 	}
 	dear := &FilterSpec{Fields: map[string]any{"price": map[string]any{"min": 13}}}
