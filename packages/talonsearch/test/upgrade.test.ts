@@ -342,6 +342,32 @@ test("an old index whose log cannot be read keeps `serve` from none of the other
   }
 });
 
+test("a server that only reads tries again until it can open the index", async () => {
+  const dir = old("up-reader", "one");
+  const one = path.join(dir, "data/one");
+  const upgraded = path.join(dir, "upgraded");
+  fs.cpSync(one, upgraded, { recursive: true });
+  expect(run(dir, ["upgrade", "upgraded"]).code).toBe(0);
+  await serving(dir, DAEMON, ["--data-dir", "data", "--read-only-live"], async (reader, log) => {
+    expect(await answer(reader, "one")).toBe("503 index_outdated");
+    // The writer has put its manifest in place, and has not opened the index yet.
+    fs.rmSync(path.join(one, "state.shm"));
+    for (const file of fs.readdirSync(upgraded).filter((name) => name !== "state.shm")) {
+      if (file !== "manifest.json") {
+        fs.cpSync(path.join(upgraded, file), path.join(one, file), { recursive: true });
+      }
+    }
+    fs.cpSync(path.join(upgraded, "manifest.json"), path.join(one, "manifest.json"));
+    await until(log, async () => log().includes("index 'one' cannot be opened yet"));
+    await Bun.sleep(2500);
+    // Said once, and not every second.
+    expect(log().split("cannot be opened yet")).toHaveLength(2);
+    expect(await answer(reader, "one")).toBe("503 index_outdated");
+    fs.cpSync(path.join(upgraded, "state.shm"), path.join(one, "state.shm"));
+    await until(log, async () => (await answer(reader, "one")) === "70");
+  });
+});
+
 test("`upgrade` does it by hand, for all indexes, some, or a folder", () => {
   const dir = old("up-command", "one", "two");
   const done = { documents: 71, from_format: 1, format: expect.any(Number), upgraded: true };

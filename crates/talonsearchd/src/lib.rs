@@ -347,6 +347,7 @@ impl IndexRegistry {
     /// One that this server could not build again is not tried a second time.
     fn bring_in_outdated(&self) {
         let mut waiting: Vec<String> = self.outdated.lock().keys().cloned().collect();
+        let mut said: FxHashMap<String, String> = FxHashMap::default();
         loop {
             waiting.retain(|name| match self.open_outdated(name) {
                 _ if !self.outdated.lock().contains_key(name) => false,
@@ -359,6 +360,17 @@ impl IndexRegistry {
                     false
                 }
                 Ok(None) => true,
+                // Its writer can be at it still, as it puts one file after another in place.
+                Err(e) if self.read_only_live => {
+                    let e = e.to_string();
+                    if said.get(name) != Some(&e) {
+                        talonsearch_core::log!(
+                            "talonsearchd: index '{name}' cannot be opened yet, and is tried again every second: {e}"
+                        );
+                        said.insert(name.clone(), e);
+                    }
+                    true
+                }
                 Err(e) => {
                     talonsearch_core::log!("talonsearchd: index '{name}' cannot be searched: {e}");
                     self.outdated.lock().insert(name.clone(), Outdated::Failed);
