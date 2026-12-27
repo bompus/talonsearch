@@ -277,12 +277,12 @@ fn a_damaged_file_costs_only_its_own_documents() {
             fs::remove_file(hurt.join(name).join(file)).unwrap();
         }
     }
-    let (docs, errors) = read(&hurt);
-    assert_eq!(docs, want);
-    assert_eq!(errors.len(), segments.len(), "{errors:?}");
-    for (name, error) in segments.iter().zip(&errors) {
-        assert!(errors.iter().any(|e| e.contains(name.as_str())), "{errors:?}");
-        assert!(error.contains("no document is missing by that"), "{error}");
+    assert_eq!(read(&hurt), (want.clone(), vec![]));
+    let lists = StoredDocs::open(&hurt).unwrap().damaged_lists().to_vec();
+    assert_eq!(lists.len(), segments.len(), "{lists:?}");
+    for name in &segments {
+        let named = format!("damaged in {name}: ");
+        assert!(lists.iter().any(|said| said.starts_with(&named)), "{lists:?}");
     }
 
     fresh();
@@ -341,10 +341,11 @@ fn one_wrong_byte_in_any_file_is_named_and_no_wrong_document_comes_out() {
                 wrong[(bytes.len() - 1) * part / 4] ^= 4;
                 fs::write(&there, wrong).unwrap();
                 let (docs, errors) = read(&hurt);
-                let what = format!("{part} of {}: {errors:?}", file.display());
+                let lists = StoredDocs::open(&hurt).unwrap().damaged_lists().to_vec();
+                let what = format!("{part} of {}: {errors:?} {lists:?}", file.display());
                 // Nothing is lost with a block whose documents were all deleted or written again.
                 let is_deleted = file.ends_with("docstore.bin") && docs == want;
-                assert!(!errors.is_empty() || is_deleted, "{what}");
+                assert!(!errors.is_empty() || !lists.is_empty() || is_deleted, "{what}");
                 assert!(docs.iter().all(|doc| want.contains(doc)), "{what}");
                 let name = file.file_name().unwrap().to_str().unwrap();
                 if name == "docstore.dict" {
@@ -356,7 +357,10 @@ fn one_wrong_byte_in_any_file_is_named_and_no_wrong_document_comes_out() {
                 if !["docstore.bin", "docids.bin", "docstore.idx", "docstore.dict", "meta.json"]
                     .contains(&name)
                 {
-                    assert_eq!((docs.len(), errors.len()), (want.len(), 1), "{what}");
+                    // Without its checksums, nobody knows whether a text is right.
+                    let named = if name == "sums.bin" { &errors } else { &lists };
+                    assert_eq!((docs.len(), errors.len() + lists.len()), (want.len(), 1), "{what}");
+                    assert!(named.len() == 1 && named[0].contains(name), "{what}");
                 }
             }
             fs::write(&there, bytes).unwrap();

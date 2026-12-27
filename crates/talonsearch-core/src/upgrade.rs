@@ -46,8 +46,9 @@ impl TalonEngine {
     /// meanwhile. Does nothing to an index that this version can open already.
     ///
     /// Until the new index is whole, the old one stays as it is, also when this is stopped or the disk is
-    /// full. A damaged document is an error that names it, and nothing is changed. Fails with `WouldBlock`
-    /// while another program has the index open for writing. Programs that read it keep what they have.
+    /// full. A damaged document is an error that names it, and nothing is changed. Lists for searches are made
+    /// again, so damage in them is only said on stderr. Fails with `WouldBlock` while another program has the
+    /// index open for writing. Programs that read it keep what they have.
     pub fn upgrade(root_dir: &Path) -> io::Result<Upgrade> {
         Self::open_upgraded(root_dir, |_| ()).map(|(_, upgrade)| upgrade)
     }
@@ -116,6 +117,9 @@ fn build_again(root_dir: &Path, manifest: EngineManifest, stored: &StoredDocs) -
     remove_unused(root_dir, |name| is_named(&manifest.segments, name));
     refuse_without_room(root_dir, &manifest, free_space(root_dir))?;
     refuse_damage(stored)?;
+    for damaged in stored.damaged_lists() {
+        crate::log!("talonsearch: {damaged}; the upgrade makes them again from the texts");
+    }
     // Some old segments have an earlier version of what is in the log. They are not taken over, so the
     // log has to be on the disk before those segments go.
     let log = root_dir.join("l0.wal");
@@ -522,7 +526,7 @@ mod tests {
     }
 
     #[test]
-    fn a_wrong_byte_in_any_file_of_a_segment_refuses_the_upgrade() {
+    fn a_wrong_byte_refuses_the_upgrade_unless_the_file_is_made_anew() {
         let dir = TempDir::new("sums");
         let eng = TalonEngine::create_empty(&dir.0, IndexSchema::default()).unwrap();
         let doc = |id| DocInput {
@@ -536,7 +540,8 @@ mod tests {
         drop(eng);
         make_old(&dir.0);
         let segment = dir.0.join(&files(&dir.0)[0]);
-        let mut tried = 0;
+        let want = documents(&dir.0);
+        let (mut tried, mut remade) = (0, 0);
         for file in fs::read_dir(&segment).unwrap().map(|e| e.unwrap().path()) {
             let whole = fs::read(&file).unwrap();
             if whole.is_empty() {
@@ -545,8 +550,21 @@ mod tests {
             let mut wrong = whole.clone();
             wrong[whole.len() / 2] ^= 1;
             fs::write(&file, wrong).unwrap();
-            let error = TalonEngine::upgrade(&dir.0).unwrap_err().to_string();
             let name = file.file_name().unwrap().to_str().unwrap();
+            let is_read = name.starts_with("doc") || ["meta.json", "sums.bin"].contains(&name);
+            if !is_read {
+                // The new lists are those of an index without damage.
+                let other = TempDir::new("lists");
+                copy(&dir.0, &other.0);
+                let eng = TalonEngine::open_upgraded(&other.0, |_| ()).unwrap().0;
+                assert_eq!(documents(&other.0), want, "{name}");
+                assert_eq!(eng.search_parsed("have", 5).unwrap().total_hits, 500, "{name}");
+                assert_eq!(eng.search_parsed("\"title 77\"", 5).unwrap().total_hits, 1, "{name}");
+                fs::write(&file, whole).unwrap();
+                remade += 1;
+                continue;
+            }
+            let error = TalonEngine::upgrade(&dir.0).unwrap_err().to_string();
             // Without these two, nobody knows that the index is old, and opening it says why.
             let is_known = !["meta.json", "sums.bin"].contains(&name);
             assert!(error.contains(name), "{name}: {error}");
@@ -554,7 +572,7 @@ mod tests {
             fs::write(&file, whole).unwrap();
             tried += 1;
         }
-        assert!(tried > 8, "{tried}");
+        assert!(tried >= 5 && remade >= 5, "{tried} {remade}");
         assert_eq!(TalonEngine::upgrade(&dir.0).unwrap().documents, 500);
     }
 

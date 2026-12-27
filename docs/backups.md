@@ -43,7 +43,7 @@ Most versions open the indexes of the one before. When one divides texts into wo
 - **To do it yourself,** before you start the server or without one, run `talonsearch upgrade` for all indexes in `talonsearch.json`, or name some of them. It also takes the folder of an index that only your program uses.
 - **Disk:** the old index stays until the new one is whole. There has to be room for a second one, a quarter more and 64 MB. When there is not, it says how much is missing before it begins.
 - **When it is stopped,** by a power cut, a full disk or you, the old index is as it was. The next start does it again.
-- **When the index is damaged,** the old one stays, and the message names each document or file. Restore a backup. An index with a `source` is made anew with `talonsearch sync --rebuild <index>`; until then, `serve` does not start.
+- **When a text, an ID or the checksums are damaged,** the old index stays, and the message names each document or file. A damaged file that only searches need is named too, but does not stop it, as it is made again from the texts. Restore a backup. An index with a `source` is made anew with `talonsearch sync --rebuild <index>`; until then, `serve` does not start.
 - **An index with a `source`** goes on with the changes since the last one it had. Its tables are not read again.
 - **In your own program,** `open` fails and names the function that does it: `TalonNativeIndex.upgrade(dir)` in place of `open(dir)`, `UpgradeNative` in Go and `TalonEngine::upgrade` in Rust. It opens the index too, except in Rust.
 - **Programs that only read,** such as `talonsearchd --read-only-live`, never do it. That server lists the index under `outdated` in `/health` and opens it once the program that writes it has built it again.

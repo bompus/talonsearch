@@ -569,7 +569,8 @@ fn cmd_export(args: &Args, config: &Path, words: &[String]) -> io::Result<()> {
     }
     let docs = StoredDocs::open(&index_dir(args, config, name)?)?;
     let mut lost = 0;
-    for problem in docs.problems() {
+    // Nothing is lost by these, so they do not make the export fail.
+    for problem in docs.damaged_lists().iter().chain(docs.problems()) {
         talonsearch_core::log!("talonsearch: {problem}");
     }
     let mut write = |out: &mut dyn Write| {

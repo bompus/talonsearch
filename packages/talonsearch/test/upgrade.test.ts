@@ -336,6 +336,19 @@ test("`upgrade` does it by hand, for all indexes, some, or a folder", () => {
   expect(run(hurt, ["export", "one"]).out.split("\n").length).toBeGreaterThan(50);
 });
 
+test("a damaged list for searches is named, and stops neither export nor upgrade", () => {
+  const dir = project("up-lists", { data_dir: "data", indexes: { notes: {} } });
+  fs.writeFileSync(path.join(dir, "a.jsonl"), '{"id":1,"title":"red mug"}\n{"id":2,"title":"cup"}');
+  expect(run(dir, ["import", "notes", "a.jsonl"]).code).toBe(0);
+  const index = path.join(dir, "data/notes");
+  const segment = fs.readdirSync(index).find((name) => name.startsWith("seg_"))!;
+  fs.rmSync(path.join(index, segment, "roaring.bin"));
+  const named = `damaged in ${segment}: roaring.bin; no document is missing by that`;
+  const exported = run(dir, ["export", "notes", "b.jsonl"]);
+  expect([exported.code, exported.json.documents]).toEqual([0, 2]);
+  expect(exported.err).toContain(named);
+});
+
 test("a backup of an earlier version is built again when it is restored", () => {
   const dir = old("up-restore", "one");
   expect(run(dir, ["backup", "saved"]).json.backups[0].documents).toBe(71);

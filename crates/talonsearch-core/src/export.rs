@@ -50,6 +50,7 @@ pub struct StoredDocs {
     /// Those that are only in the log.
     logged: Vec<DocInput>,
     problems: Vec<String>,
+    damaged_lists: Vec<String>,
 }
 
 impl std::fmt::Debug for StoredDocs {
@@ -109,30 +110,30 @@ impl StoredDocs {
         let schema = EngineCore::read_schema(root_dir)?;
         // A copy of an index can lack it. Then no program has the index open for writing.
         let shm = ShmReader::open(&root_dir.join("state.shm")).ok();
-        let Loaded { segments, logged, mut problems, others } =
-            EngineCore::until_one_moment(|| {
-                let Some(shm) = &shm else {
-                    let (generation, loaded) = Self::load(root_dir, Access::Write)?;
-                    let now = EngineCore::read_manifest(root_dir)?.generation;
-                    return Ok((now == generation).then_some(loaded));
-                };
-                let loaded = EngineCore::load_at_one_moment(root_dir, shm, |access| {
-                    Self::load(root_dir, access)
-                })?;
-                Ok(loaded.map(|(_, loaded)| loaded))
+        let Loaded { segments, logged, problems, others } = EngineCore::until_one_moment(|| {
+            let Some(shm) = &shm else {
+                let (generation, loaded) = Self::load(root_dir, Access::Write)?;
+                let now = EngineCore::read_manifest(root_dir)?.generation;
+                return Ok((now == generation).then_some(loaded));
+            };
+            let loaded = EngineCore::load_at_one_moment(root_dir, shm, |access| {
+                Self::load(root_dir, access)
             })?;
+            Ok(loaded.map(|(_, loaded)| loaded))
+        })?;
+        let mut damaged_lists = Vec::new();
         for (name, files) in others {
             let is_wrong = |file: &&Checked| file.all().is_err();
             let wrong: Vec<_> = files.par_iter().filter(is_wrong).map(Checked::name).collect();
             if !wrong.is_empty() {
-                problems.push(format!(
+                damaged_lists.push(format!(
                     "damaged in {name}: {}; no document is missing by that, but searches need it",
                     wrong.join(", ")
                 ));
             }
         }
         let mapper = Arc::new(DocMapper::new(&schema));
-        Ok(Self { schema, mapper, segments, logged, problems })
+        Ok(Self { schema, mapper, segments, logged, problems, damaged_lists })
     }
 
     /// With the generation that it read.
@@ -225,6 +226,12 @@ impl StoredDocs {
     /// What is missing, or can be wrong, beside the documents for which `each` gives an error.
     pub fn problems(&self) -> &[String] {
         &self.problems
+    }
+
+    /// Names damaged files that only searches need. No document is missing by them, and `upgrade` and
+    /// `compact` make them again.
+    pub fn damaged_lists(&self) -> &[String] {
+        &self.damaged_lists
     }
 
     /// Hands over every document, or an error that names one which cannot be read. Ends with the first
