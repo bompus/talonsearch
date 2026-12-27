@@ -108,6 +108,9 @@ def _load_library(explicit_path: str | None) -> ctypes.CDLL:
     lib.talon_open.argtypes = [c_char_p]
     lib.talon_open.restype = c_void_p
 
+    lib.talon_upgrade.argtypes = [c_char_p]
+    lib.talon_upgrade.restype = c_void_p
+
     lib.talon_open_read_only_live.argtypes = [c_char_p]
     lib.talon_open_read_only_live.restype = c_void_p
 
@@ -300,6 +303,19 @@ class TalonNativeIndex:
         lib = _load_library(lib_path)
         h = lib.talon_open(os.fspath(index_dir).encode("utf-8"))
         return cls._from_handle(lib, h, f"open({index_dir!r})")
+
+    @classmethod
+    def upgrade(
+        cls, index_dir: str | os.PathLike[str], *, lib_path: str | None = None
+    ) -> TalonNativeIndex:
+        """Open an index that an earlier version of TalonSearch may have made.
+
+        It is built again from its own texts then, which takes about as long as adding its documents.
+        Until it is whole, the old one stays as it is.
+        """
+        lib = _load_library(lib_path)
+        h = lib.talon_upgrade(os.fspath(index_dir).encode("utf-8"))
+        return cls._from_handle(lib, h, f"upgrade({index_dir!r})")
 
     @classmethod
     def open_read_only_live(

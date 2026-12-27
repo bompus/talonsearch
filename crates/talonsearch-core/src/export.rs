@@ -205,6 +205,11 @@ impl StoredDocs {
         self.segments.iter().any(|(segment, _)| segment.meta.word_rules < WORD_RULES)
     }
 
+    /// The segments with their deleted documents, among which are those that are in the log.
+    pub(crate) fn segments(&self) -> &[(StoredSegment, RoaringBitmap)] {
+        &self.segments
+    }
+
     /// How many documents there are, with those that turn out to be damaged.
     pub fn len(&self) -> usize {
         let live = |(segment, dead): &(StoredSegment, RoaringBitmap)| {

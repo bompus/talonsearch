@@ -9,7 +9,9 @@ use std::fs::{self, File, TryLockError};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
-use talonsearch_core::{delete_index, read_json_object, sync_dir, IndexSchema, TalonEngine};
+use talonsearch_core::{
+    delete_index, read_json_object, sync_dir, IndexSchema, StoredDocs, TalonEngine,
+};
 
 /// How often a query is read, or compared with what was followed.
 const DEFAULT_EVERY: Duration = Duration::from_mins(15);
@@ -448,28 +450,47 @@ impl Config {
         Ok(())
     }
 
-    /// Opens an index for writing, creating it on first use. An existing index must have been
-    /// built with the settings the config has now.
+    /// Opens an index for writing, creating it on first use, or building it again if an earlier version
+    /// made it. An existing index must have been built with the settings the config has now.
     pub(crate) fn open(&self, idx: &IndexConfig) -> io::Result<TalonEngine> {
         let lock = self.lock(idx)?;
         self.open_locked(idx, &lock)
     }
 
     /// `open` for a caller that holds the lock.
-    pub(crate) fn open_locked(&self, idx: &IndexConfig, _: &File) -> io::Result<TalonEngine> {
-        self.recover(idx)?;
+    pub(crate) fn open_locked(&self, idx: &IndexConfig, lock: &File) -> io::Result<TalonEngine> {
+        self.is_outdated(idx, lock)?;
         let dir = self.dir_of(idx);
         let fresh = !dir.join("manifest.json").exists();
         let eng = if fresh {
             TalonEngine::create_empty(&dir, idx.schema.clone())
         } else {
-            TalonEngine::open(&dir)
+            let who = format!("talonsearch: `{}`", idx.name);
+            talonsearch_core::open_upgraded_aloud(&dir, &who)
         };
         let eng = eng.map_err(|e| in_use(&dir, e))?;
-        let changed = changed_settings(eng.schema(), &idx.schema);
-        if changed.is_empty() {
-            return Ok(eng);
+        self.refuse_changed_settings(idx, eng.schema())?;
+        Ok(eng)
+    }
+
+    /// Whether an earlier version made the index, so that it is built again when it is opened. Fails when the
+    /// config has other settings than that one, before that work. The caller holds the lock.
+    pub(crate) fn is_outdated(&self, idx: &IndexConfig, _: &File) -> io::Result<bool> {
+        self.recover(idx)?;
+        let dir = self.dir_of(idx);
+        if !dir.join("manifest.json").exists() || !TalonEngine::is_outdated(&dir)? {
+            return Ok(false);
         }
+        self.refuse_changed_settings(idx, StoredDocs::open(&dir)?.schema())?;
+        Ok(true)
+    }
+
+    fn refuse_changed_settings(&self, idx: &IndexConfig, built: &IndexSchema) -> io::Result<()> {
+        let changed = changed_settings(built, &idx.schema);
+        if changed.is_empty() {
+            return Ok(());
+        }
+        let dir = self.dir_of(idx);
         let fix = if idx.source.is_some() {
             format!("run `talonsearch sync {} --rebuild` to apply it", idx.name)
         } else {

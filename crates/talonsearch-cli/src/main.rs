@@ -19,12 +19,12 @@ use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::{mpsc, Arc, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 use talonsearch_core::{
     default_threads, DocInput, DocMapper, DocRef, FramePacker, IdsRequest, Mapped,
-    ParsedSearchRequest, StoredDocs, SyncReport, TalonEngine,
+    ParsedSearchRequest, StoredDocs, SyncReport, TalonEngine, Upgrade,
 };
 use talonsearchd::{ManagedIndex, ServerOptions};
 
@@ -53,6 +53,8 @@ COMMANDS:
   serve                      Create the indexes, keep sources in sync, and serve HTTP
   search <index> <query>     Run one search and print the result
   ids <index> <query>        Print the IDs of all documents that a search matches, one on each line
+  upgrade [index...]         Build indexes that an earlier version made again from their own texts, as
+                             `serve` does when it starts. Takes the folder of an index too
   backup <dir> [index...]    Save the indexes to a directory, also while they are being served.
                              Files it has already are not copied again
   list-backups <dir> [index...]
@@ -94,6 +96,7 @@ const EXAMPLES: &[(&str, &str)] = &[
         r#"echo '{"q":"mug","filter":{"status":"active"},"limit":5}' | talonsearch search products --request -"#,
     ),
     ("ids", "talonsearch ids products mug"),
+    ("upgrade", "talonsearch upgrade"),
     ("backup", "talonsearch backup ./backups --keep 48"),
     ("list-backups", "talonsearch list-backups ./backups"),
     ("restore", "talonsearch restore products ./backups --force"),
@@ -287,6 +290,7 @@ fn main() -> ExitCode {
             Some("serve") => cmd_serve(&Config::load(&path)?),
             Some("search") => cmd_search(&args, &Config::load(&path)?, rest),
             Some("ids") => cmd_ids(&args, &Config::load(&path)?, rest),
+            Some("upgrade") => cmd_upgrade(&args, &path, rest),
             Some("backup") => cmd_backup(&args, &Config::load(&path)?, rest),
             Some("list-backups") => cmd_list_backups(rest),
             Some("restore") => cmd_restore(&args, &Config::load(&path)?, rest),
@@ -885,6 +889,64 @@ fn cmd_ids(args: &Args, cfg: &Config, words: &[String]) -> io::Result<()> {
     Ok(())
 }
 
+/// An index in the config, or the folder of another one.
+enum Target<'a> {
+    Index(&'a Config, &'a IndexConfig),
+    Folder(PathBuf),
+}
+
+impl Target<'_> {
+    /// Nothing for an index that was never built.
+    fn upgrade(&self) -> io::Result<Option<Upgrade>> {
+        let (dir, _lock) = match self {
+            Self::Index(cfg, idx) => {
+                let lock = cfg.lock(idx)?;
+                cfg.recover(idx)?;
+                (cfg.dir_of(idx), Some(lock))
+            }
+            Self::Folder(dir) => (dir.clone(), None),
+        };
+        if !dir.join("manifest.json").exists() {
+            return Ok(None);
+        }
+        TalonEngine::upgrade(&dir).map(Some).map_err(|e| config::in_use(&dir, e))
+    }
+}
+
+fn cmd_upgrade(args: &Args, config: &Path, words: &[String]) -> io::Result<()> {
+    let is_folder = |name: &String| Path::new(name).join("manifest.json").exists();
+    let cfg = match Config::load(config) {
+        // Folders need none.
+        Err(_) if args.config.is_none() && !words.is_empty() && words.iter().all(is_folder) => None,
+        cfg => Some(cfg?),
+    };
+    let target = |name: &String| match (&cfg, cfg.as_ref().map(|cfg| cfg.index(name))) {
+        (Some(cfg), Some(Ok(idx))) => Ok((name.clone(), Target::Index(cfg, idx))),
+        (_, Some(Err(e))) if !is_folder(name) => Err(e),
+        _ => Ok((name.clone(), Target::Folder(PathBuf::from(name)))),
+    };
+    let all: Vec<String> = cfg.iter().flat_map(|c| &c.indexes).map(|i| i.name.clone()).collect();
+    let names = if words.is_empty() { &all } else { words };
+    let targets: Vec<(String, Target<'_>)> = names.iter().map(target).collect::<io::Result<_>>()?;
+    let (mut out, mut failed) = (Vec::new(), Vec::new());
+    for (name, target) in targets {
+        match target.upgrade() {
+            Ok(Some(done)) => out.push(json!({
+                "index": name, "upgraded": done.was_needed(), "documents": done.documents,
+                "from_format": done.from, "format": done.to,
+            })),
+            Ok(None) => {}
+            // The others can still be upgraded.
+            Err(e) => failed.push(format!("index `{name}`: {e}")),
+        }
+    }
+    print_json(&json!({"indexes": out}));
+    if failed.is_empty() {
+        return Ok(());
+    }
+    Err(fail(failed.join("\n")))
+}
+
 fn cmd_backup(args: &Args, cfg: &Config, words: &[String]) -> io::Result<()> {
     let [to, names @ ..] = words else {
         return Err(fail("usage: talonsearch backup <dir> [index...]"));
@@ -971,6 +1033,34 @@ fn cmd_restore(args: &Args, cfg: &Config, words: &[String]) -> io::Result<()> {
     Ok(())
 }
 
+/// An index with a source that an earlier version made. It is built again while the server answers for the
+/// others.
+struct ToUpgrade {
+    name: String,
+    dir: PathBuf,
+    rows_id: String,
+    engine: Arc<OnceLock<Arc<TalonEngine>>>,
+    /// Of the index, so that no command changes it meanwhile.
+    _lock: fs::File,
+}
+
+impl ToUpgrade {
+    fn open(self) -> io::Result<()> {
+        let who = format!("talonsearch: `{}`", self.name);
+        let engine = talonsearch_core::open_upgraded_aloud(&self.dir, &who).map_err(|e| {
+            let e = config::in_use(&self.dir, e);
+            let why = format!(
+                "index `{0}`: {e}\n`talonsearch sync {0} --rebuild` makes it anew from its source",
+                self.name
+            );
+            io::Error::new(e.kind(), why)
+        })?;
+        engine.write_from(&self.rows_id);
+        let _ = self.engine.set(Arc::new(engine));
+        Ok(())
+    }
+}
+
 fn cmd_serve(cfg: &Config) -> io::Result<()> {
     // Without a listener this only follows, and is ready when the indexes are.
     let only_follows = cfg.http.is_none() && cfg.http_unix.is_none();
@@ -982,6 +1072,7 @@ fn cmd_serve(cfg: &Config) -> io::Result<()> {
     fs::create_dir_all(&cfg.data_dir)?;
     let mut managed: Vec<ManagedIndex> = Vec::new();
     let mut live: BTreeMap<String, Vec<LiveIndex>> = BTreeMap::new();
+    let mut to_upgrade: BTreeMap<String, Vec<ToUpgrade>> = BTreeMap::new();
     let mut polled = Vec::new();
     let mut locks = Vec::with_capacity(cfg.indexes.len());
     for idx in &cfg.indexes {
@@ -989,32 +1080,49 @@ fn cmd_serve(cfg: &Config) -> io::Result<()> {
             continue; // Another process may write to it, or make it.
         }
         let lock = cfg.lock(idx).map_err(|e| at(idx, &e))?;
-        let eng = cfg.open_locked(idx, &lock)?;
-        locks.push(Arc::new(lock));
+        let is_outdated = cfg.is_outdated(idx, &lock).map_err(|e| at(idx, &e))?;
+        let engine = Arc::new(OnceLock::new());
+        let eng = if is_outdated { None } else { Some(cfg.open_locked(idx, &lock)?) };
         let Some(src) = &idx.source else {
-            drop(eng); // The server opens it again as an ordinary writable index.
+            // The server opens it again as an ordinary writable index.
+            drop(eng);
+            locks.push(Arc::new(lock));
             continue;
         };
         let db = src.resolved_url().and_then(|u| Database::connect_info(&u));
         let db = db.map_err(|e| at(idx, &e))?;
-        eng.write_from(&db.rows_id(src));
-        let eng = Arc::new(eng);
+        let group = db::group_key(src).map_err(|e| at(idx, &e))?;
+        // Either an index of a group, or one that is read again on a timer.
+        let turn = group.clone().unwrap_or_else(|| format!("polled {}", idx.name));
+        if let Some(eng) = eng {
+            eng.write_from(&db.rows_id(src));
+            let _ = engine.set(Arc::new(eng));
+            locks.push(Arc::new(lock));
+        } else {
+            to_upgrade.entry(turn).or_default().push(ToUpgrade {
+                name: idx.name.clone(),
+                dir: cfg.dir_of(idx),
+                rows_id: db.rows_id(src),
+                engine: Arc::clone(&engine),
+                _lock: lock,
+            });
+        }
         let stale = Arc::new(AtomicBool::new(true));
         managed.push(ManagedIndex {
             name: idx.name.clone(),
-            engine: Arc::clone(&eng),
+            engine: Arc::clone(&engine),
             source: db.rows_id(src),
             stale: Arc::clone(&stale),
         });
         let item = LiveIndex {
             name: idx.name.clone(),
             source: src.clone(),
-            engine: eng,
+            engine,
             rows_id: db.rows_id(src),
             publication: db.publication(src).to_owned(),
             stale,
         };
-        match (db::group_key(src).map_err(|e| at(idx, &e))?, src.mode()?) {
+        match (group, src.mode()?) {
             (Some(key), _) => {
                 if src.follow.is_some() {
                     talonsearch_core::log!(
@@ -1058,16 +1166,26 @@ fn cmd_serve(cfg: &Config) -> io::Result<()> {
             .collect();
         let dir = cfg.data_dir.clone();
         let tell = tell.clone();
+        let to_upgrade = to_upgrade.remove(&key).unwrap_or_default();
         thread::spawn(move || {
             let names = names_of(&group);
-            if let Err(e) = keep_in_step(&key, group, &beside, &dir, &tell) {
-                let e = io::Error::new(e.kind(), format!("live sync for {names}: {e}"));
+            let upgraded = to_upgrade.into_iter().try_for_each(ToUpgrade::open);
+            let ended = upgraded.and_then(|()| {
+                keep_in_step(&key, group, &beside, &dir, &tell)
+                    .map_err(|e| io::Error::new(e.kind(), format!("live sync for {names}: {e}")))
+            });
+            if let Err(e) = ended {
                 let _ = tell.stop.send(e);
             }
         });
     }
     for (item, db, every) in polled {
-        read_on_a_timer(item, db, every, tell.clone());
+        let tell = tell.clone();
+        let to_upgrade = to_upgrade.remove(&format!("polled {}", item.name)).unwrap_or_default();
+        thread::spawn(move || match to_upgrade.into_iter().try_for_each(ToUpgrade::open) {
+            Ok(()) => read_on_a_timer(item, db, every, tell),
+            Err(e) => drop(tell.stop.send(e)),
+        });
     }
     let Tell { stop, .. } = tell;
 
@@ -1154,7 +1272,8 @@ fn read_on_a_timer(item: LiveIndex, db: Database, every: Duration, tell: Tell) {
     let mut is_filled = false;
     thread::spawn(move || loop {
         // One that has held its whole source also follows it to empty.
-        let res = db::sync_index(&db, &item.source, &item.engine, db::has_copy(&item));
+        let read = |engine| db::sync_index(&db, &item.source, engine, db::has_copy(&item));
+        let res = item.engine().and_then(|engine| read(engine));
         item.stale.store(res.is_err(), Ordering::Relaxed);
         if res.is_ok() && !std::mem::replace(&mut is_filled, true) {
             let _ = tell.filled.send(());

@@ -54,7 +54,8 @@ pub(super) fn build(
     if !can_merge {
         return Ok(None);
     }
-    let read = |places| read_for_merge(sources, dead, &keys[places]);
+    let texts = super::texts_of(sources);
+    let read = |places| read_for_merge(&texts, dead, &keys[places]);
     let block_size = schema.normalized_docstore_block_size();
     let (words, dict) = pool.join(
         || {

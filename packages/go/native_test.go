@@ -3,6 +3,7 @@
 package talonsearch
 
 import (
+	"io/fs"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -332,5 +333,39 @@ func TestLibraryPathFromTheEnvironment(t *testing.T) {
 	t.Setenv("TALONSEARCH_LIB_PATH", "")
 	if path, err := resolveLibPath(""); err != nil || !strings.Contains(path, "talonsearch_ffi") {
 		t.Fatalf("got %q, %v", path, err)
+	}
+}
+
+func TestUpgradeOfAnEarlierVersion(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "old")
+	from := filepath.FromSlash("../../crates/talonsearch-core/tests/formats/1/index")
+	err := filepath.WalkDir(from, func(path string, entry fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		to := filepath.Join(dir, strings.TrimPrefix(path, from))
+		if entry.IsDir() {
+			return os.MkdirAll(to, 0o755)
+		}
+		bytes, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		return os.WriteFile(to, bytes, 0o644)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := OpenNative(dir, nil); err == nil || !strings.Contains(err.Error(), "`upgrade`") {
+		t.Fatalf("expected an error that names `upgrade`, got %v", err)
+	}
+	index, err := UpgradeNative(dir, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer index.Close()
+	found, err := index.Search("creme jose", &SearchOptions{NeedExactTotal: true})
+	if err != nil || found.TotalHits != 70 {
+		t.Fatalf("got %+v, %v", found, err)
 	}
 }

@@ -25,6 +25,7 @@ interface NapiAddon {
   openOrCreate(indexDir: string, schemaJson: string): unknown;
   buildAndOpen(jsonlPath: string, indexDir: string, schemaJson: string, threads: number): unknown;
   open(indexDir: string): unknown;
+  upgrade(indexDir: string): unknown;
   openReadOnlyLive(indexDir: string): unknown;
   searchFast(
     handle: unknown,
@@ -137,6 +138,7 @@ function loadNapiBackend(resolvedPath: string): NativeBackend {
     buildAndOpen: (jsonlPath, indexDir, schemaJson, threads) =>
       addon.buildAndOpen(jsonlPath, indexDir, schemaJson, threads) ?? null,
     open: (indexDir) => addon.open(indexDir) ?? null,
+    upgrade: (indexDir) => addon.upgrade(indexDir) ?? null,
     openReadOnlyLive: (indexDir) => addon.openReadOnlyLive(indexDir) ?? null,
     bindFastSearch:
       (handle, outIds, outScores, outTotal) =>

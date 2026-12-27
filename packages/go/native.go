@@ -43,6 +43,7 @@ typedef struct {
 	fn_open_or_create open_or_create;
 	fn_build_and_open build_and_open;
 	fn_open open;
+	fn_open upgrade;
 	fn_open_ro_live open_ro_live;
 	fn_search_fast search_fast;
 	fn_exec_json exec_json;
@@ -62,6 +63,7 @@ static int talon_load_api(const char* path, talon_api_t* out) {
 	out->open_or_create = (fn_open_or_create)talon_dlsym(dl, "talon_open_or_create");
 	out->build_and_open = (fn_build_and_open)talon_dlsym(dl, "talon_build_and_open");
 	out->open = (fn_open)talon_dlsym(dl, "talon_open");
+	out->upgrade = (fn_open)talon_dlsym(dl, "talon_upgrade");
 	out->open_ro_live = (fn_open_ro_live)talon_dlsym(dl, "talon_open_read_only_live");
 	out->search_fast = (fn_search_fast)talon_dlsym(dl, "talon_search_fast");
 	out->exec_json = (fn_exec_json)talon_dlsym(dl, "talon_exec_json");
@@ -72,7 +74,7 @@ static int talon_load_api(const char* path, talon_api_t* out) {
 	out->close = (fn_close)talon_dlsym(dl, "talon_close");
 	out->last_error = (fn_last_error)talon_dlsym(dl, "talon_last_error");
 	if (!out->create_empty || !out->open_or_create || !out->build_and_open ||
-		!out->open || !out->open_ro_live || !out->search_fast ||
+		!out->open || !out->upgrade || !out->open_ro_live || !out->search_fast ||
 		!out->exec_json_several || !out->search_ids || !out->free_ids || !out->exec_json || !out->free_str || !out->close || !out->last_error) {
 		return -2;
 	}
@@ -97,6 +99,11 @@ static void* call_build_and_open(talon_api_t* api, const char* jsonl, const char
 }
 static void* call_open(talon_api_t* api, const char* dir, char** err_out) {
 	void* h = api->open(dir);
+	if (!h && err_out) *err_out = talon_strdup(api->last_error());
+	return h;
+}
+static void* call_upgrade(talon_api_t* api, const char* dir, char** err_out) {
+	void* h = api->upgrade(dir);
 	if (!h && err_out) *err_out = talon_strdup(api->last_error());
 	return h;
 }
@@ -388,6 +395,16 @@ func OpenNative(indexDir string, opts *NativeOptions) (*TalonNativeIndex, error)
 	return openNative("OpenNative", indexDir, NativeOptions{LibPath: orDefaults(opts).LibPath},
 		func(api *C.talon_api_t, dir, _ *C.char, errOut **C.char) unsafe.Pointer {
 			return C.call_open(api, dir, errOut)
+		})
+}
+
+// UpgradeNative opens an index that an earlier version of TalonSearch may have made. It is built again from
+// its own texts then, which takes about as long as adding its documents. Until it is whole, the old one stays
+// as it is.
+func UpgradeNative(indexDir string, opts *NativeOptions) (*TalonNativeIndex, error) {
+	return openNative("UpgradeNative", indexDir, NativeOptions{LibPath: orDefaults(opts).LibPath},
+		func(api *C.talon_api_t, dir, _ *C.char, errOut **C.char) unsafe.Pointer {
+			return C.call_upgrade(api, dir, errOut)
 		})
 }
 

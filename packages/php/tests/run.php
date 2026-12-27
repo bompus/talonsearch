@@ -516,6 +516,25 @@ try {
             }
             assertTrue($nulBlocked, 'FFI rejects embedded NUL');
 
+            // An index of an earlier version: `open` names the function, which builds it again.
+            $oldDir = $tmpDir . '/old';
+            $format1 = __DIR__ . '/../../../crates/talonsearch-core/tests/formats/1/index';
+            foreach (new RecursiveIteratorIterator(new RecursiveDirectoryIterator($format1, FilesystemIterator::SKIP_DOTS)) as $file) {
+                $to = $oldDir . substr($file->getPathname(), strlen($format1));
+                @mkdir(dirname($to), 0777, true);
+                copy($file->getPathname(), $to);
+            }
+            $refused = '';
+            try {
+                TalonNativeIndex::open($oldDir);
+            } catch (RuntimeException $e) {
+                $refused = $e->getMessage();
+            }
+            assertTrue(str_contains($refused, '`upgrade`'), "open of an old index names `upgrade`: {$refused}");
+            $upgraded = TalonNativeIndex::upgrade($oldDir);
+            assertTrue($upgraded->search('creme jose', ['need_exact_total' => true])['total_hits'] === 70, 'upgrade of an old index');
+            $upgraded->close();
+
             $products = TalonNativeIndex::openOrCreate($tmpDir . '/products', PRODUCTS);
             exerciseMapped(fn(string $m, mixed ...$a): mixed => $products->{$m}(...$a), 'FFI');
             $opened = [];

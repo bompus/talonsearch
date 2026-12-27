@@ -48,17 +48,19 @@ IDs are whole numbers unless the index is made for text. For IDs such as `a-1`, 
 
 You changed a setting in `talonsearch.json` after the index was made, and the message names the setting. Settings are fixed when an index is created. Delete the folder that the message names and import the data again. For an index with a `source`, run `talonsearch sync <index> --rebuild` instead.
 
-### `the index has format ..., and this version of TalonSearch reads only format ...`
+### `the index has format ..., and this version of TalonSearch searches only format ...`
 
-The index was made by an earlier version of TalonSearch, which divides texts into words in another way. Searches would miss documents, so it is not opened. Build it again from its documents. With a `source`, run `talonsearch sync --rebuild <index>`. Without one, the index still has them:
+The index was made by an earlier version of TalonSearch, which divides texts into words in another way. Searches would miss documents, so it is not opened. `talonsearch serve` and `talonsearchd` build it again when they start. By hand:
 
 ```bash
-talonsearch export products products.jsonl.zst     # or the folder of an index that your program opens
-mv talonsearch-data/products products-old          # delete it when the new one is right
-talonsearch import products products.jsonl.zst
+talonsearch upgrade products     # or the folder of an index that your program opens
 ```
 
-For an index that only your own program uses, the output of `export` has its `settings`, which the new one needs too. In Rust, `StoredDocs::open` reads such a folder without the command.
+It needs nothing but the index. [Moving to a new version](backups.md#moving-to-a-new-version) says how long it takes, what room it needs, and what a program calls.
+
+### `was made by an earlier version of TalonSearch and is being built again`
+
+The server does what the message above says. Searches of that index get `503` with the code `index_upgrading` until it is done, and the others answer. With the code `index_outdated`, this server does not do it: it only reads (`--read-only-live`), or it failed and its log says why.
 
 ### `the index was made by a later version of TalonSearch ...`
 

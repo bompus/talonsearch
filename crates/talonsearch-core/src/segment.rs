@@ -1416,10 +1416,14 @@ struct MergeKey {
     doc: u32,
 }
 
+fn texts_of(segments: &[Arc<MmapSegment>]) -> Vec<&StoredSegment> {
+    segments.iter().map(|segment| &***segment).collect()
+}
+
 /// The live documents of some blocks, in their order.
 fn read_merge_keys(
     pool: &rayon::ThreadPool,
-    sources: &[Arc<MmapSegment>],
+    sources: &[&StoredSegment],
     source: usize,
     dead: Option<&SegmentTombstones>,
     blocks: Range<usize>,
@@ -1466,7 +1470,7 @@ fn corrupt_block(block: usize) -> io::Error {
 /// one unpacked block of each is enough. Of a block, it keeps the live documents between the first
 /// and the last one that `keys` has of the source, so no other part of the merge holds them too.
 fn read_for_merge<'a>(
-    sources: &'a [Arc<MmapSegment>],
+    sources: &'a [&'a StoredSegment],
     dead: &'a [SegmentTombstones],
     keys: &'a [MergeKey],
 ) -> impl Iterator<Item = io::Result<DocInputBorrowed<'static>>> + 'a {
@@ -1516,6 +1520,35 @@ pub fn compact_segments_into_waves(
     tombstones: &[SegmentTombstones],
     root_dir: &Path,
     next_seg_id: &AtomicU64,
+    schema: &IndexSchema,
+    num_threads: usize,
+    older_dict: Option<OlderDict<'_>>,
+    stop: &AtomicBool,
+) -> io::Result<Vec<String>> {
+    let texts = texts_of(segments);
+    let (lists, out) = (Some(segments), (root_dir, next_seg_id));
+    into_waves(&texts, lists, tombstones, out, schema, num_threads, older_dict, stop)
+}
+
+/// The same with all words taken from the texts, for segments of any format.
+pub(crate) fn rebuild_segments_into_waves(
+    segments: &[&StoredSegment],
+    tombstones: &[SegmentTombstones],
+    root_dir: &Path,
+    next_seg_id: &AtomicU64,
+    schema: &IndexSchema,
+    num_threads: usize,
+) -> io::Result<Vec<String>> {
+    let (out, never) = ((root_dir, next_seg_id), AtomicBool::new(false));
+    into_waves(segments, None, tombstones, out, schema, num_threads, None, &never)
+}
+
+#[expect(clippy::too_many_arguments, reason = "the two functions above, for both kinds of source")]
+fn into_waves(
+    segments: &[&StoredSegment],
+    lists: Option<&[Arc<MmapSegment>]>,
+    tombstones: &[SegmentTombstones],
+    (root_dir, next_seg_id): (&Path, &AtomicU64),
     schema: &IndexSchema,
     num_threads: usize,
     older_dict: Option<OlderDict<'_>>,
@@ -1578,8 +1611,9 @@ pub fn compact_segments_into_waves(
             keys.par_sort_unstable_by_key(|k| (k.tenant_id, k.status_key, k.year_rev, k.ext_id));
         });
         let merge = || {
+            let Some(lists) = lists else { return Ok(None) };
             merge_lists::build(
-                segments, tombstones, &keys, span, &seg_dir, schema, &pool, threads, older_dict,
+                lists, tombstones, &keys, span, &seg_dir, schema, &pool, threads, older_dict,
             )
         };
         let is_built = if let Ok(built) = catch_unwind(AssertUnwindSafe(merge)) {
@@ -3074,7 +3108,7 @@ impl MmapSegment {
             // `StoredSegment::open` has refused a newer one.
             let index = crate::quoted(index_dir.parent().unwrap_or(index_dir));
             let why = format!(
-                "the index has format {format}, and this version of TalonSearch reads only format {WORD_RULES}; build the index again from its documents. If you do not have them any more, `talonsearch export {index} documents.jsonl.zst` gets them out of it"
+                "the index has format {format}, and this version of TalonSearch searches only format {WORD_RULES}; `talonsearch upgrade {index}` builds it again from its own texts, and so does `upgrade` in the library of a program"
             );
             return Err(io::Error::new(io::ErrorKind::InvalidData, why));
         }
@@ -3268,16 +3302,20 @@ impl MmapSegment {
     }
 }
 
-/// Whether the segment says that its format came after this program.
-pub(crate) fn is_of_later_version(index_dir: &Path) -> bool {
+/// The format of a segment, if it can be read.
+pub(crate) fn format_of(index_dir: &Path) -> Option<u32> {
     #[derive(Deserialize)]
     struct Format {
         #[serde(default)]
         word_rules: u32,
     }
     let format = fs::read(index_dir.join("meta.json")).ok();
-    let format = format.and_then(|meta| serde_json::from_slice::<Format>(&meta).ok());
-    format.is_some_and(|format| format.word_rules > WORD_RULES)
+    format.and_then(|meta| serde_json::from_slice::<Format>(&meta).ok()).map(|f| f.word_rules)
+}
+
+/// Whether the segment says that its format came after this program.
+pub(crate) fn is_of_later_version(index_dir: &Path) -> bool {
+    format_of(index_dir).is_some_and(|format| format > WORD_RULES)
 }
 
 impl StoredSegment {
@@ -3862,7 +3900,8 @@ mod tests {
         let mut keys = Vec::new();
         for (at, segment) in segments.iter().enumerate() {
             let blocks = 0..segment.docstore_block_count();
-            keys.extend(read_merge_keys(&pool, segments, at, Some(&dead[at]), blocks).unwrap());
+            let texts = super::texts_of(segments);
+            keys.extend(read_merge_keys(&pool, &texts, at, Some(&dead[at]), blocks).unwrap());
         }
         assert_eq!(keys.len(), sources.live.len());
         let (mut first, mut start) = (0, (0, 0));
@@ -4022,7 +4061,7 @@ mod tests {
             std::fs::write(dir.join("meta.json"), meta.replace(&ours, other)).unwrap();
             let refused = MmapSegment::open(&dir).unwrap_err();
             assert_eq!(refused.kind(), std::io::ErrorKind::InvalidData);
-            let way = if other == newer { "or a later one" } else { "`talonsearch export '" };
+            let way = if other == newer { "or a later one" } else { "`talonsearch upgrade '" };
             assert!(refused.to_string().contains(way), "{refused}");
         }
     }

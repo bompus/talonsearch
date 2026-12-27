@@ -413,6 +413,19 @@ unsafe extern "C" fn cb_open(env: NapiEnv, info: NapiCallbackInfo) -> NapiValue 
     })
 }
 
+unsafe extern "C" fn cb_upgrade(env: NapiEnv, info: NapiCallbackInfo) -> NapiValue {
+    guard_napi(env, || {
+        let Some((argv, argc)) = get_args::<1>(env, info) else {
+            return throw_msg(env, "upgrade: invalid arguments");
+        };
+        let Some(dir) = (argc >= 1).then(|| read_string(env, argv[0])).flatten() else {
+            return throw_msg(env, "upgrade: indexDir must be a string");
+        };
+        let opened = TalonEngine::open_upgraded(Path::new(&dir), |_| ());
+        wrap_engine_result(env, opened.map(|(engine, _)| engine))
+    })
+}
+
 unsafe extern "C" fn cb_open_read_only_live(env: NapiEnv, info: NapiCallbackInfo) -> NapiValue {
     guard_napi(env, || {
         let Some((argv, argc)) = get_args::<1>(env, info) else {
@@ -703,13 +716,14 @@ pub unsafe extern "C" fn napi_register_module_v1(env: NapiEnv, exports: NapiValu
     let Some(f) = init_napi_fns() else {
         return ptr::null_mut();
     };
-    let methods: [(&CStr, NapiCallback); 13] = [
+    let methods: [(&CStr, NapiCallback); 14] = [
         (c"version", cb_version),
         (c"buildInfo", cb_build_info),
         (c"createEmpty", cb_create_empty),
         (c"openOrCreate", cb_open_or_create),
         (c"buildAndOpen", cb_build_and_open),
         (c"open", cb_open),
+        (c"upgrade", cb_upgrade),
         (c"openReadOnlyLive", cb_open_read_only_live),
         (c"searchFast", cb_search_fast),
         (c"execJson", cb_exec_json),

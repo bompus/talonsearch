@@ -472,6 +472,10 @@ export class TalonHttpClient {
     indexes: string[];
     /** Indexes that may be behind the database they follow. Left out when there are none. */
     stale?: string[];
+    /** Indexes of an earlier version that are being built again. Left out when there are none. */
+    upgrading?: string[];
+    /** Those that this server does not build again, as it only reads, or could not. */
+    outdated?: string[];
   }> {
     return this.requestJson("GET", "/health");
   }

@@ -143,6 +143,7 @@ export interface NativeBackend {
   openOrCreate(indexDir: string, schemaJson: string): unknown;
   buildAndOpen(jsonlPath: string, indexDir: string, schemaJson: string, threads: number): unknown;
   open(indexDir: string): unknown;
+  upgrade(indexDir: string): unknown;
   openReadOnlyLive(indexDir: string): unknown;
   /** Prebinds handle + typed-array pointers once per instance so hot queries do zero WeakMap lookups. */
   bindFastSearch(
@@ -715,6 +716,15 @@ export interface NativeIndexClass {
     opts?: { libPath?: string },
   ): TalonNativeIndexBase<D, Id>;
   /**
+   * `open`, for an index that an earlier version of TalonSearch may have made. It is built again from its
+   * own texts then, which takes about as long as adding its documents, and until it is whole the old one
+   * stays as it is.
+   */
+  upgrade<D extends object = DocInput, Id extends DocId = number>(
+    indexDir: string,
+    opts?: { libPath?: string },
+  ): TalonNativeIndexBase<D, Id>;
+  /**
    * Open a writer's index directory in zero-IPC `read_only_live` mode.
    * Automatically reflects live L0 WAL writes, flushes, and L1 compactions via `state.shm`.
    */
@@ -825,6 +835,16 @@ export function nativeIndexClass(
       checkIndexOptions("open", opts, ["libPath"]);
       return TalonNativeIndex.openWith<D, Id>(opts?.libPath, `talon_open(${indexDir})`, (b) =>
         b.open(indexDir),
+      );
+    }
+
+    static upgrade<D extends object = DocInput, Id extends DocId = number>(
+      indexDir: string,
+      opts?: { libPath?: string },
+    ): TalonNativeIndex<D, Id> {
+      checkIndexOptions("upgrade", opts, ["libPath"]);
+      return TalonNativeIndex.openWith<D, Id>(opts?.libPath, `talon_upgrade(${indexDir})`, (b) =>
+        b.upgrade(indexDir),
       );
     }
 

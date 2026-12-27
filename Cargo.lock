@@ -491,6 +491,7 @@ dependencies = [
  "arc-swap",
  "bitpacking",
  "crc32fast",
+ "libc",
  "memchr",
  "memmap2",
  "parking_lot",

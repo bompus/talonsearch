@@ -12,7 +12,7 @@ use std::hash::BuildHasher as _;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::thread;
 use std::time::Duration;
 use talonsearch_cdc_common::followed::{inner_query, require_same_text, Gate};
@@ -463,13 +463,21 @@ pub(crate) fn sync_rows(
 pub(crate) struct LiveIndex {
     pub name: String,
     pub source: Source,
-    pub engine: Arc<TalonEngine>,
+    /// Set before anything follows the source.
+    pub engine: Arc<OnceLock<Arc<TalonEngine>>>,
     /// `Database::rows_id` of the source.
     pub rows_id: String,
     /// `Database::publication` of the source.
     pub publication: String,
     /// Set while the index may lag its database.
     pub stale: Arc<AtomicBool>,
+}
+
+impl LiveIndex {
+    pub(crate) fn engine(&self) -> io::Result<&Arc<TalonEngine>> {
+        let missing = || io::Error::other(format!("index `{}` is not open", self.name));
+        self.engine.get().ok_or_else(missing)
+    }
 }
 
 fn table_entry(db: &Database, l: &LiveIndex) -> io::Result<(TableMapping, Arc<TalonEngine>)> {
@@ -480,7 +488,7 @@ fn table_entry(db: &Database, l: &LiveIndex) -> io::Result<(TableMapping, Arc<Ta
         soft_delete_col: l.source.soft_delete.clone(),
         ..TableMapping::default()
     };
-    Ok((m, Arc::clone(&l.engine)))
+    Ok((m, Arc::clone(l.engine()?)))
 }
 
 /// This file beside an index names its source and the group whose saved position in the database it is
@@ -583,7 +591,9 @@ fn saved_oid(file: &[u8]) -> Option<u32> {
 
 fn needs_fill(data_dir: &Path, group: &str, l: &LiveIndex, oid: Option<u32>) -> bool {
     // An empty one costs nothing to read again, and may be a copy from before the saved position.
-    is_empty(&l.engine) || !has_copy(l) || !is_up_to_date(data_dir, group, l, oid)
+    l.engine().is_ok_and(|engine| is_empty(engine))
+        || !has_copy(l)
+        || !is_up_to_date(data_dir, group, l, oid)
 }
 
 /// Whether an index is up to the saved position of its group, by its file.
@@ -616,7 +626,7 @@ pub(crate) fn forget_group(data_dir: &Path, group: &str) -> io::Result<()> {
 
 /// Whether the index can answer searches, if perhaps with old results.
 pub(crate) fn has_copy(l: &LiveIndex) -> bool {
-    l.engine.is_complete(&l.rows_id)
+    l.engine().is_ok_and(|engine| engine.is_complete(&l.rows_id))
 }
 
 /// Says that an index is up to the saved position of its group.
@@ -649,7 +659,7 @@ fn fill(
     }
     write_atomic_file(&state, UNFINISHED)?;
     // An index that has held its whole table also follows it to empty.
-    let r = sync_index(db, &l.source, &l.engine, has_copy(l))
+    let r = sync_index(db, &l.source, l.engine()?, has_copy(l))
         .map_err(|e| io::Error::new(e.kind(), format!("index `{}`: {e}", l.name)))?;
     talonsearch_core::log!(
         "talonsearch: `{}` filled from {}: {} written, {} unchanged, {} deleted",

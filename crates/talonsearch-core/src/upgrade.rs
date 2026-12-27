@@ -1,0 +1,521 @@
+//! Builds an index of an earlier format again, from the texts that it has itself.
+//!
+//! New segments are written beside the old ones, and one rename of the manifest puts them in their place,
+//! as when segments are merged. So a stop at any point leaves the old index or the new one. The log and
+//! what else is known of the index stay as they are.
+
+use crate::analyzer::WORD_RULES;
+use crate::maintenance::{is_named, remove_unused, Built};
+use crate::segment::{format_of, rebuild_segments_into_waves, SegmentTombstones, StoredSegment};
+use crate::{
+    default_threads, EngineCore, EngineManifest, ManifestSegment, StoredDocs, TalonEngine,
+};
+use parking_lot::Mutex;
+use std::fs::{self, File};
+use std::io::{self, ErrorKind};
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Instant;
+
+/// Has to stay free besides the room for the new index.
+const SPARE_BYTES: u64 = 64_000_000;
+/// So many damaged documents are named in an error.
+const MOST_NAMED: usize = 20;
+
+/// What `TalonEngine::upgrade` found and did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Upgrade {
+    /// The format that the index had. The one of this version when there was nothing to do.
+    pub from: u32,
+    pub to: u32,
+    pub documents: usize,
+}
+
+impl Upgrade {
+    /// Whether the index was built again.
+    pub const fn was_needed(&self) -> bool {
+        self.from != self.to
+    }
+}
+
+impl TalonEngine {
+    /// Builds an index of an earlier format again from the texts that it has itself, so that this version
+    /// can open it. Takes about as long as to import the documents, and needs room for a second index
+    /// meanwhile. Does nothing to an index that this version can open already.
+    ///
+    /// Until the new index is whole, the old one stays as it is, also when this is stopped or the disk is
+    /// full. A damaged document is an error that names it, and nothing is changed. Fails with `WouldBlock`
+    /// while another program has the index open for writing. Programs that read it keep what they have.
+    pub fn upgrade(root_dir: &Path) -> io::Result<Upgrade> {
+        Self::open_upgraded(root_dir, |_| ()).map(|(_, upgrade)| upgrade)
+    }
+
+    /// Whether an earlier version made the index, so that it has to be built again before it can be opened.
+    pub fn is_outdated(root_dir: &Path) -> io::Result<bool> {
+        let manifest = EngineCore::read_manifest(root_dir)?;
+        Ok(oldest_format(root_dir, &manifest) < WORD_RULES)
+    }
+
+    /// `upgrade`, and `open` in the same step. Calls `begins` before it builds the index again.
+    pub fn open_upgraded(
+        root_dir: &Path,
+        begins: impl FnOnce(&Upgrade),
+    ) -> io::Result<(Self, Upgrade)> {
+        if !root_dir.join("manifest.json").exists() {
+            let why = format!("there is no index in '{}'", root_dir.display());
+            return Err(io::Error::new(ErrorKind::NotFound, why));
+        }
+        let lock = EngineCore::acquire_writer_lock(root_dir)?;
+        let manifest = EngineCore::read_manifest(root_dir)?;
+        let from = oldest_format(root_dir, &manifest);
+        let mut upgrade = Upgrade { from: from.min(WORD_RULES), to: WORD_RULES, documents: 0 };
+        if upgrade.was_needed() {
+            let stored = StoredDocs::open(root_dir)?;
+            upgrade.documents = stored.len();
+            begins(&upgrade);
+            build_again(root_dir, manifest, &stored)?;
+        }
+        let engine = Self::open_with_held_lock(root_dir, Some(lock))?;
+        upgrade.documents = engine.sizes().documents;
+        Ok((engine, upgrade))
+    }
+}
+
+fn oldest_format(root_dir: &Path, manifest: &EngineManifest) -> u32 {
+    let formats = manifest.segments.iter().filter_map(|s| format_of(&root_dir.join(&s.name)));
+    formats.min().unwrap_or(WORD_RULES)
+}
+
+/// `TalonEngine::open_upgraded` for a server or a command, which says on stderr what it does. `who` begins
+/// each line, such as `talonsearchd: index 'notes'`. Builds one index at a time, as each takes much memory
+/// and all processors.
+pub fn open_upgraded_aloud(root_dir: &Path, who: &str) -> io::Result<TalonEngine> {
+    static ONE: Mutex<()> = Mutex::new(());
+    let _one = ONE.lock();
+    let begun = std::cell::Cell::new(None);
+    let begins = |upgrade: &Upgrade| {
+        crate::log!(
+            "{who} was made by an earlier version (format {}); building it again from its own texts, {} documents. It can be searched after that",
+            upgrade.from,
+            upgrade.documents
+        );
+        begun.set(Some(Instant::now()));
+    };
+    let (engine, _) = TalonEngine::open_upgraded(root_dir, begins)?;
+    if let Some(begun) = begun.get() {
+        crate::log!("{who} was built again in {:.1} seconds", begun.elapsed().as_secs_f64());
+    }
+    Ok(engine)
+}
+
+/// The caller holds the lock of the index.
+fn build_again(root_dir: &Path, manifest: EngineManifest, stored: &StoredDocs) -> io::Result<()> {
+    // Of an attempt that was stopped, which can take as much room as the index.
+    remove_unused(root_dir, |name| is_named(&manifest.segments, name));
+    refuse_without_room(root_dir, &manifest, free_space(root_dir))?;
+    refuse_damage(stored)?;
+    // Some old segments have an earlier version of what is in the log. They are not taken over, so the
+    // log has to be on the disk before those segments go.
+    match File::open(root_dir.join("l0.wal")) {
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        log => log?.sync_all()?,
+    }
+    at_step("ready", root_dir);
+    let segments: Vec<&StoredSegment> = stored.segments().iter().map(|(s, _)| s).collect();
+    let dead: Vec<SegmentTombstones> =
+        stored.segments().iter().map(|(_, d)| SegmentTombstones::from_bitmap(d.clone())).collect();
+    let live: usize =
+        segments.iter().zip(&dead).map(|(s, d)| s.meta.doc_count as usize - d.len() as usize).sum();
+    let next_seg_id = AtomicU64::new(manifest.effective_next_seg_id());
+    let (schema, threads) = (stored.schema(), default_threads());
+    let names =
+        rebuild_segments_into_waves(&segments, &dead, root_dir, &next_seg_id, schema, threads)
+            .map_err(|e| {
+                let why = format!("the index could not be built again and stays as it is: {e}");
+                io::Error::new(e.kind(), why)
+            })?;
+    let mut built = Built::open(root_dir, names)?;
+    let has: usize = built.segments.iter().map(|(_, s)| s.meta.doc_count as usize).sum();
+    if has != live {
+        let why =
+            format!("the new index has {has} documents in place of {live}, so the old one stays");
+        return Err(io::Error::other(why));
+    }
+    at_step("built", root_dir);
+    let segments = built.segments.iter().map(|(name, _)| name.clone());
+    let segments = segments.map(|name| ManifestSegment { name, tombstone_file: None }).collect();
+    let generation = manifest.generation + 1;
+    let next = EngineManifest {
+        generation,
+        segments,
+        next_seg_id: next_seg_id.load(Ordering::Relaxed),
+        // Words can be counted otherwise now. Without this, the averages of the segments apply.
+        wal_avgdl: None,
+        ..manifest
+    };
+    let written = EngineCore::write_manifest_atomic(root_dir, &next);
+    // It may be in place all the same, if only the sync after it failed.
+    if written.is_ok()
+        || !EngineCore::read_manifest(root_dir).is_ok_and(|m| m.generation != generation)
+    {
+        built.keep();
+    }
+    written?;
+    at_step("placed", root_dir);
+    Ok(())
+}
+
+/// The new segments take about as much room as the old ones, which stay until those are whole.
+fn refuse_without_room(
+    root_dir: &Path,
+    manifest: &EngineManifest,
+    free: Option<u64>,
+) -> io::Result<()> {
+    let mut takes = 0;
+    for segment in &manifest.segments {
+        for file in fs::read_dir(root_dir.join(&segment.name))? {
+            takes += file?.metadata()?.len();
+        }
+    }
+    let needs = takes + takes / 4 + SPARE_BYTES;
+    // Where the system does not say how much is free, a full disk stops it later, and the old index stays.
+    let Some(free) = free.filter(|free| *free < needs) else { return Ok(()) };
+    let mb = |bytes: u64| bytes.div_ceil(1_000_000);
+    let why = format!(
+        "there is not enough room on the disk to build the index again: it needs {} MB, as the old index of {} MB stays until the new one is whole, and {} MB are free in {}. Nothing was changed",
+        mb(needs),
+        mb(takes),
+        free / 1_000_000,
+        root_dir.display()
+    );
+    Err(io::Error::new(ErrorKind::StorageFull, why))
+}
+
+/// The bytes that this user can still write to the disk with this directory.
+#[cfg(unix)]
+#[expect(unsafe_code, reason = "the standard library cannot tell how much of a disk is free")]
+fn free_space(dir: &Path) -> Option<u64> {
+    use std::os::unix::ffi::OsStrExt;
+    fn wide(n: impl Into<u64>) -> u64 {
+        n.into()
+    }
+    let dir = std::ffi::CString::new(dir.as_os_str().as_bytes()).ok()?;
+    let mut disk = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+    // SAFETY: the path ends with a zero, and `disk` is only read when the system has filled it.
+    let disk = unsafe {
+        if libc::statvfs(dir.as_ptr(), disk.as_mut_ptr()) != 0 {
+            return None;
+        }
+        disk.assume_init()
+    };
+    wide(disk.f_bavail).checked_mul(wide(disk.f_frsize))
+}
+
+#[cfg(windows)]
+#[expect(unsafe_code, reason = "the standard library cannot tell how much of a disk is free")]
+fn free_space(dir: &Path) -> Option<u64> {
+    use std::os::windows::ffi::OsStrExt;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetDiskFreeSpaceExW(
+            dir: *const u16,
+            to_user: *mut u64,
+            total: *mut u64,
+            free: *mut u64,
+        ) -> i32;
+    }
+    let dir: Vec<u16> = dir.as_os_str().encode_wide().chain([0]).collect();
+    let mut free = 0;
+    // SAFETY: the path ends with a zero, and the system takes null for what is not asked for.
+    let is_known = unsafe {
+        GetDiskFreeSpaceExW(dir.as_ptr(), &mut free, std::ptr::null_mut(), std::ptr::null_mut())
+    };
+    (is_known != 0).then_some(free)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn free_space(_: &Path) -> Option<u64> {
+    None
+}
+
+/// Reads all documents, and names those that cannot be read.
+fn refuse_damage(stored: &StoredDocs) -> io::Result<()> {
+    let mut damage = stored.problems().to_vec();
+    let mut more = 0;
+    stored.each(|doc| {
+        if let Err(e) = doc {
+            if damage.len() < MOST_NAMED {
+                damage.push(e.to_string());
+            } else {
+                more += 1;
+            }
+        }
+        Ok(())
+    })?;
+    if damage.is_empty() {
+        return Ok(());
+    }
+    if more > 0 {
+        damage.push(format!("and {more} more"));
+    }
+    let why = format!(
+        "the index is damaged, or may be, so it was not built again and stays as it is:\n  {}\nRestore a backup, or get the documents that are whole with `talonsearch export` and make a new index of them",
+        damage.join("\n  ")
+    );
+    Err(io::Error::new(ErrorKind::InvalidData, why))
+}
+
+/// Lets a test look at the files here, as a power cut would leave them.
+#[cfg_attr(not(test), expect(clippy::missing_const_for_fn, reason = "only tests use it"))]
+fn at_step(step: &str, root_dir: &Path) {
+    #[cfg(test)]
+    tests::AT_STEP.with_borrow(|look| look(step, root_dir));
+    #[cfg(not(test))]
+    let _ = (step, root_dir);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{DocInput, IndexSchema};
+    use std::cell::RefCell;
+    use std::path::PathBuf;
+    use std::rc::Rc;
+
+    type Look = Box<dyn Fn(&str, &Path)>;
+    thread_local! {
+        pub(super) static AT_STEP: RefCell<Look> = RefCell::new(Box::new(|_, _| ()));
+    }
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(name: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("talon_up_{name}_{}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn copy(from: &Path, to: &Path) {
+        fs::create_dir_all(to).unwrap();
+        for entry in fs::read_dir(from).unwrap() {
+            let entry = entry.unwrap();
+            let to = to.join(entry.file_name());
+            if entry.path().is_dir() {
+                copy(&entry.path(), &to);
+            } else {
+                fs::copy(entry.path(), to).unwrap();
+            }
+        }
+    }
+
+    fn formats() -> Vec<PathBuf> {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/formats");
+        let found = fs::read_dir(dir).unwrap().map(|e| e.unwrap().path());
+        found.filter(|path| path.is_dir()).collect()
+    }
+
+    fn documents(dir: &Path) -> Vec<DocInput> {
+        let stored = StoredDocs::open(dir).unwrap();
+        assert_eq!(stored.problems(), [""; 0]);
+        let mut docs = Vec::new();
+        stored
+            .each(|doc| {
+                docs.push(doc?);
+                Ok(())
+            })
+            .unwrap();
+        docs.sort_by_key(|doc| doc.id);
+        docs
+    }
+
+    /// The names of all files, without those that only a running program needs.
+    fn files(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .filter(|n| n.starts_with("seg_") || n.starts_with("tomb_"))
+            .collect();
+        names.sort_unstable();
+        names
+    }
+
+    #[test]
+    fn an_index_of_every_earlier_format_is_built_again_with_all_it_had() {
+        for format in formats() {
+            let dir = TempDir::new("formats");
+            let old = dir.0.join("old");
+            copy(&format.join("index"), &old);
+            // What a followed table has given it, which must not be read again.
+            let manifest = fs::read_to_string(old.join("manifest.json")).unwrap();
+            let manifest = manifest.replacen('{', "{\"complete\": \"rows of a table\",", 1);
+            fs::write(old.join("manifest.json"), manifest).unwrap();
+            let want = documents(&old);
+            assert!(want.len() > 50);
+            let refused = TalonEngine::open(&old).unwrap_err().to_string();
+            assert!(refused.contains("`talonsearch upgrade '"), "{refused}");
+
+            let mut told = None;
+            let (eng, upgrade) = TalonEngine::open_upgraded(&old, |u| told = Some(*u)).unwrap();
+            assert_eq!(told, Some(upgrade));
+            assert!(upgrade.was_needed() && upgrade.documents == want.len(), "{upgrade:?}");
+            assert!(eng.is_complete("rows of a table"));
+            assert_eq!(documents(&old), want);
+            // The same as an index that gets these documents now.
+            let fresh =
+                TalonEngine::create_empty(&dir.0.join("new"), eng.schema().clone()).unwrap();
+            fresh.upsert(want.clone()).unwrap();
+            fresh.compact(2).unwrap();
+            eng.compact(2).unwrap();
+            for query in
+                ["creme jose", "\"creme brulee\"", "bru*", "*ûlé*", "creme -journal", "œuf"]
+            {
+                let [a, b] = [&eng, &fresh].map(|e| {
+                    let found = e.search_parsed(query, 100).unwrap();
+                    let hits = found.hits.into_iter().map(|h| (h.id, h.score.to_bits()));
+                    (found.total_hits, hits.collect::<Vec<_>>())
+                });
+                assert_eq!(a, b, "{query}");
+                assert!(a.0 > 0, "{query}");
+            }
+            drop(eng);
+            let again = TalonEngine::upgrade(&old).unwrap();
+            assert!(!again.was_needed() && again.documents == want.len(), "{again:?}");
+        }
+    }
+
+    /// Looks at the files as they are at each step, also with half of the new ones, and goes on from
+    /// there as the next start would.
+    #[test]
+    fn a_stop_at_any_step_leaves_the_old_index_or_the_new_one() {
+        for format in formats() {
+            let dir = TempDir::new("stops");
+            let old = dir.0.join("old");
+            copy(&format.join("index"), &old);
+            let want = documents(&old);
+            let had = files(&old);
+            let stops = Rc::new(RefCell::new(Vec::new()));
+            let (seen, at) = (Rc::clone(&stops), dir.0.clone());
+            AT_STEP.set(Box::new(move |step, root| {
+                let to = at.join(format!("at_{step}"));
+                copy(root, &to);
+                seen.borrow_mut().push((step.to_owned(), to));
+            }));
+            TalonEngine::upgrade(&old).unwrap();
+            AT_STEP.set(Box::new(|_, _| ()));
+            let mut stops = stops.take();
+            assert_eq!(stops.len(), 3);
+            // A segment is written file by file, and each of them from its start.
+            let built = stops[1].1.clone();
+            let new = files(&built).into_iter().find(|name| !had.contains(name)).unwrap();
+            for n in 0..8 {
+                let to = dir.0.join(format!("part_{n}"));
+                copy(&built, &to);
+                let parts = fs::read_dir(to.join(&new)).unwrap().map(|e| e.unwrap().path());
+                for (i, file) in parts.enumerate() {
+                    // The one that says that the segment is whole is written last.
+                    if file.ends_with("meta.json") || i % 8 > n {
+                        fs::remove_file(file).unwrap();
+                    } else if i % 8 == n {
+                        let bytes = fs::read(&file).unwrap();
+                        fs::write(&file, &bytes[..bytes.len() / 2]).unwrap();
+                    }
+                }
+                stops.push(("built".to_owned(), to));
+            }
+            for (step, stopped) in stops {
+                assert_eq!(documents(&stopped), want, "{step}");
+                let upgrade = TalonEngine::upgrade(&stopped).unwrap();
+                assert_eq!(upgrade.was_needed(), step != "placed", "{step}");
+                assert_eq!(documents(&stopped), want, "{step}");
+                // Nothing of the attempt is left, and nothing of the old index.
+                assert_eq!(files(&stopped).len(), 1, "{step} {:?}", files(&stopped));
+            }
+        }
+    }
+
+    #[test]
+    fn a_damaged_index_or_one_in_use_stays_as_it_is() {
+        for format in formats() {
+            let dir = TempDir::new("damaged");
+            let old = dir.0.join("old");
+            copy(&format.join("index"), &old);
+            let (had, manifest) = (files(&old), fs::read(old.join("manifest.json")).unwrap());
+
+            let lock = EngineCore::acquire_writer_lock(&old).unwrap();
+            assert_eq!(TalonEngine::upgrade(&old).unwrap_err().kind(), ErrorKind::WouldBlock);
+            drop(lock);
+
+            let segment = old.join(&had[0]).join("docstore.bin");
+            let whole = fs::read(&segment).unwrap();
+            let mut bytes = whole.clone();
+            let middle = bytes.len() / 2;
+            bytes[middle..middle + 9].fill(0xff);
+            fs::write(&segment, bytes).unwrap();
+            let error = TalonEngine::upgrade(&old).unwrap_err().to_string();
+            assert!(error.contains("cannot be read: block") && error.contains("stays"), "{error}");
+            assert_eq!(
+                (files(&old), fs::read(old.join("manifest.json")).unwrap()),
+                (had, manifest)
+            );
+
+            fs::write(&segment, whole).unwrap();
+            // Without `state.shm`, a broken end of the log can be a loss.
+            let (state, log) = (old.join("state.shm"), old.join("l0.wal"));
+            let (had_state, had_log) = (fs::read(&state).unwrap(), fs::read(&log).unwrap());
+            fs::remove_file(&state).unwrap();
+            fs::write(&log, &had_log[..had_log.len() - 3]).unwrap();
+            let error = TalonEngine::upgrade(&old).unwrap_err().to_string();
+            assert!(error.contains("cannot be told") && error.contains("stays"), "{error}");
+            fs::write(&log, had_log).unwrap();
+            fs::write(&state, had_state).unwrap();
+
+            assert!(TalonEngine::upgrade(&old).unwrap().was_needed());
+        }
+    }
+
+    #[test]
+    fn a_full_disk_is_found_out_before_anything_is_written() {
+        let dir = TempDir::new("room");
+        copy(&formats()[0].join("index"), &dir.0);
+        let manifest = EngineCore::read_manifest(&dir.0).unwrap();
+        assert!(free_space(&dir.0).is_some_and(|free| free > 0));
+        let error = refuse_without_room(&dir.0, &manifest, Some(50_000_000)).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::StorageFull);
+        assert!(error.to_string().contains("needs 65 MB"), "{error}");
+        assert!(error.to_string().contains("50 MB are free"), "{error}");
+        for enough in [Some(1 << 30), None] {
+            refuse_without_room(&dir.0, &manifest, enough).unwrap();
+        }
+    }
+
+    /// The text of a field with HTML is what a reader saw, and can look like HTML itself.
+    #[test]
+    fn a_text_that_looks_like_html_is_not_cleaned_again() {
+        let dir = TempDir::new("html");
+        let schema = IndexSchema { html: vec!["body".into()], ..IndexSchema::default() };
+        let eng = TalonEngine::create_empty(&dir.0, schema).unwrap();
+        let page = br#"{"id": 1, "body": "<p>write &lt;b&gt;bold&lt;/b&gt; &amp;amp; go</p>"}"#;
+        eng.upsert(eng.mapper().parse_docs(page).unwrap()).unwrap();
+        eng.flush_l0(1).unwrap();
+        drop(eng);
+        let want = documents(&dir.0);
+        assert_eq!(want[0].body, "write <b>bold</b> &amp; go");
+        for name in files(&dir.0) {
+            let meta = dir.0.join(name).join("meta.json");
+            let text = fs::read_to_string(&meta).unwrap();
+            let ours = format!("\"word_rules\": {WORD_RULES}");
+            fs::write(meta, text.replace(&ours, "\"word_rules\": 1")).unwrap();
+        }
+        assert!(TalonEngine::upgrade(&dir.0).unwrap().was_needed());
+        assert_eq!(documents(&dir.0), want);
+    }
+}

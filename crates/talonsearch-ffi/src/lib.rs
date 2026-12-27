@@ -717,6 +717,24 @@ pub unsafe extern "C" fn talon_open(index_dir: *const c_char) -> *mut TalonEngin
     })
 }
 
+/// Build an index of an earlier format again from its own texts, if it has one, and open it as `talon_open`
+/// does. This can take minutes for a large index.
+///
+/// # Safety
+/// `index_dir` must be a valid NUL-terminated UTF-8 string.
+#[no_mangle]
+#[expect(unsafe_code, reason = "C-ABI FFI entry point")]
+pub unsafe extern "C" fn talon_upgrade(index_dir: *const c_char) -> *mut TalonEngine {
+    catch_ptr(|| {
+        let Some(dir) = cstr_non_empty(index_dir) else {
+            set_last_error("index_dir must be a non-empty UTF-8 string");
+            return std::ptr::null_mut();
+        };
+        let opened = TalonEngine::open_upgraded(Path::new(dir), |_| ());
+        box_or_null(opened.map(|(engine, _)| engine))
+    })
+}
+
 /// Open an existing index at `index_dir` in zero-IPC `read_only_live` shared-memory mode.
 ///
 /// # Safety

@@ -583,10 +583,10 @@ pub(crate) fn followed_query(
     // Also from before this program was started, or one that is started each day would never compare.
     let compared = std::fs::metadata(db::fill_file(data_dir, &l.name)).and_then(|m| m.modified());
     let age = compared.ok().and_then(|at| SystemTime::now().duration_since(at).ok());
-    let (of, source, mapper) = (db.clone(), l.source.clone(), Arc::clone(l.engine.mapper()));
+    let (of, source, mapper) = (db.clone(), l.source.clone(), Arc::clone(l.engine()?.mapper()));
     let read = move |on_doc: &mut db::OnDoc<'_>| of.read_docs(&source, &mapper, None, on_doc);
     Ok(FollowedQuery {
-        engine: Arc::clone(&l.engine),
+        engine: Arc::clone(l.engine()?),
         query: db.query_of(&l.source)?,
         dialect: db.dialect(),
         tables: db.followed(&l.source)?,
@@ -605,7 +605,8 @@ fn compare(
     read: impl Fn(&mut db::OnDoc<'_>) -> io::Result<()> + Send + Sync + 'static,
 ) -> Compare {
     Arc::new(move |gate| {
-        let res = db::sync_rows(&l.engine, &l.rows_id, true, gate, &read).and_then(|report| {
+        let run = |engine| db::sync_rows(engine, &l.rows_id, true, gate, &read);
+        let res = l.engine().and_then(|engine| run(engine)).and_then(|report| {
             gate.pass(|| db::save_position(&data_dir, &group, &l, oid))?;
             Ok(report)
         });
@@ -687,7 +688,7 @@ mod tests {
             let l = LiveIndex {
                 name: "p".into(),
                 source: serde_json::from_value(source).unwrap(),
-                engine: Arc::clone(&engine),
+                engine: Arc::new(std::sync::OnceLock::from(Arc::clone(&engine))),
                 rows_id: "rows".into(),
                 publication: String::new(),
                 stale: Arc::new(AtomicBool::new(false)),

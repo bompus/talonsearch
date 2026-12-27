@@ -32,6 +32,7 @@ final class TalonNativeIndex
         TalonEngine* talon_open_or_create(const char* index_dir, const char* schema_json);
         TalonEngine* talon_build_and_open(const char* jsonl_path, const char* index_dir, const char* schema_json, uint32_t threads);
         TalonEngine* talon_open(const char* index_dir);
+        TalonEngine* talon_upgrade(const char* index_dir);
         TalonEngine* talon_open_read_only_live(const char* index_dir);
         uint32_t talon_search_fast(
             TalonEngine* handle,
@@ -192,6 +193,18 @@ final class TalonNativeIndex
         $ffi = self::loadLibrary($libPath);
         $handle = $ffi->talon_open($indexDir);
         return self::fromHandle($ffi, $handle, "open('{$indexDir}')");
+    }
+
+    /**
+     * Opens an index that an earlier version of TalonSearch may have made. It is built again from its own
+     * texts then, which takes about as long as adding its documents. Until it is whole, the old one stays
+     * as it is.
+     */
+    public static function upgrade(string $indexDir, ?string $libPath = null): self
+    {
+        $ffi = self::loadLibrary($libPath);
+        $handle = $ffi->talon_upgrade($indexDir);
+        return self::fromHandle($ffi, $handle, "upgrade('{$indexDir}')");
     }
 
     /**

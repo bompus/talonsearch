@@ -33,6 +33,9 @@ func BuildAndOpenNative(string, string, *NativeOptions) (*TalonNativeIndex, erro
 	return nil, errNativeRequiresCGO
 }
 func OpenNative(string, *NativeOptions) (*TalonNativeIndex, error) { return nil, errNativeRequiresCGO }
+func UpgradeNative(string, *NativeOptions) (*TalonNativeIndex, error) {
+	return nil, errNativeRequiresCGO
+}
 func OpenReadOnlyLive(string, *NativeOptions) (*TalonNativeIndex, error) {
 	return nil, errNativeRequiresCGO
 }

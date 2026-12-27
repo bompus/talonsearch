@@ -70,6 +70,39 @@ fn sweep_memory() {
     }
 }
 
+/// Whether a manifest with these segments names the file or directory `name`.
+pub(crate) fn is_named(segments: &[ManifestSegment], name: &str) -> bool {
+    segments.iter().any(|e| e.name == name || e.tombstone_file.as_deref() == Some(name))
+}
+
+/// Deletes what a stopped flush, merge or upgrade has left: segments, deletions and logs that are not
+/// `used`. Only for the one that holds the lock of the index.
+pub(crate) fn remove_unused(root_dir: &std::path::Path, used: impl Fn(&str) -> bool) {
+    let Ok(files) = fs::read_dir(root_dir) else {
+        return;
+    };
+    for f in files.flatten() {
+        let name = f.file_name();
+        let Some(name) = name.to_str().filter(|n| crate::is_index_file(n)) else {
+            continue;
+        };
+        let ours =
+            name.starts_with("seg_") || name.starts_with("tomb_") || NEXT_WAL.contains(&name);
+        if ours && !used(name) {
+            // Only the files a segment is made of, in case the name is someone else's.
+            if name.starts_with("seg_") {
+                // Not through a link, whose target is someone else's.
+                let real = f.file_type().is_ok_and(|t| t.is_dir());
+                if real && looks_like_segment_dir(&f.path()) {
+                    remove_segment_dir(&f.path());
+                }
+            } else {
+                let _ = fs::remove_file(f.path());
+            }
+        }
+    }
+}
+
 /// A background job that runs at most once at a time.
 #[derive(Default)]
 struct Worker {
@@ -141,7 +174,7 @@ pub(crate) struct Built {
 }
 
 impl Built {
-    fn open(root: &std::path::Path, names: Vec<String>) -> io::Result<Self> {
+    pub(crate) fn open(root: &std::path::Path, names: Vec<String>) -> io::Result<Self> {
         let mut built = Self { root: root.to_path_buf(), segments: Vec::new(), names, keep: false };
         built.open_segments()?;
         Ok(built)
@@ -889,34 +922,7 @@ impl EngineCore {
     /// index's writer lock.
     pub(crate) fn remove_leftovers(&self) {
         let cur = self.snap.load();
-        let used = |name: &str| {
-            cur.manifest_segments
-                .iter()
-                .any(|e| e.name == name || e.tombstone_file.as_deref() == Some(name))
-        };
-        let Ok(files) = fs::read_dir(&self.root_dir) else {
-            return;
-        };
-        for f in files.flatten() {
-            let name = f.file_name();
-            let Some(name) = name.to_str().filter(|n| crate::is_index_file(n)) else {
-                continue;
-            };
-            let ours =
-                name.starts_with("seg_") || name.starts_with("tomb_") || NEXT_WAL.contains(&name);
-            if ours && !used(name) {
-                // Only the files a segment is made of, in case the name is someone else's.
-                if name.starts_with("seg_") {
-                    // Not through a link, whose target is someone else's.
-                    let real = f.file_type().is_ok_and(|t| t.is_dir());
-                    if real && looks_like_segment_dir(&f.path()) {
-                        remove_segment_dir(&f.path());
-                    }
-                } else {
-                    let _ = fs::remove_file(f.path());
-                }
-            }
-        }
+        remove_unused(&self.root_dir, |name| is_named(&cur.manifest_segments, name));
     }
 }
 

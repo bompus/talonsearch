@@ -20,7 +20,7 @@ use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 #[cfg(unix)]
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::fs;
 use std::io::{BufRead, BufReader, ErrorKind, IoSlice, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -32,7 +32,7 @@ use std::os::unix::fs::FileTypeExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 use talonsearch_core::doc::{
@@ -105,9 +105,10 @@ impl Served {
         Arc::new(Self { engine, times: SearchTimes::default(), source: None })
     }
 
-    fn managed(m: &ManagedIndex) -> Arc<Self> {
-        let (engine, source) = (Arc::clone(&m.engine), Some(m.source.clone()));
-        Arc::new(Self { engine, times: SearchTimes::default(), source })
+    /// Nothing while the index is built again.
+    fn managed(m: &ManagedIndex) -> Option<Arc<Self>> {
+        let (engine, source) = (Arc::clone(m.engine.get()?), Some(m.source.clone()));
+        Some(Arc::new(Self { engine, times: SearchTimes::default(), source }))
     }
 
     /// Whether the index still has to get all that its source has. Until then it may hold part of
@@ -125,6 +126,16 @@ impl std::ops::Deref for Served {
     }
 }
 
+/// Why an index that is there cannot be searched: an earlier version made it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Outdated {
+    /// It is built again now, or after another one.
+    Upgrading,
+    /// This server only reads, and the program that writes it has not built it again yet.
+    WaitsForWriter,
+    Failed,
+}
+
 struct IndexRegistry {
     data_dir: PathBuf,
     allow_local_import: bool,
@@ -134,6 +145,7 @@ struct IndexRegistry {
     indexes: ArcSwap<FxHashMap<String, Arc<Served>>>,
     /// Why some of the indexes are not served: a file that opening them needs is damaged.
     damaged: Mutex<FxHashMap<String, String>>,
+    outdated: Mutex<BTreeMap<String, Outdated>>,
     /// Of searches over several indexes together.
     several: SearchTimes,
     slow: SlowLog,
@@ -156,9 +168,13 @@ impl IndexRegistry {
         fs::create_dir_all(&data_dir)?;
         let mut map: FxHashMap<String, Arc<Served>> = FxHashMap::default();
         let mut damaged = FxHashMap::default();
+        let mut outdated = BTreeMap::new();
         for m in &managed {
-            let served = Served::managed(m);
-            if !is_valid_index_name(&m.name) || map.insert(m.name.clone(), served).is_some() {
+            let is_twice = Served::managed(m).map_or_else(
+                || outdated.insert(m.name.clone(), Outdated::Upgrading).is_some(),
+                |served| map.insert(m.name.clone(), served).is_some(),
+            );
+            if !is_valid_index_name(&m.name) || is_twice {
                 return Err(std::io::Error::new(
                     ErrorKind::InvalidInput,
                     format!("index name '{}' is invalid or used twice", m.name),
@@ -170,7 +186,21 @@ impl IndexRegistry {
             let path = entry.path();
             if path.is_dir() && path.join("manifest.json").exists() {
                 if let Some(name) = path.file_name().and_then(|s| s.to_str()) {
-                    if map.contains_key(name) || !is_valid_index_name(name) {
+                    let is_known = map.contains_key(name) || outdated.contains_key(name);
+                    if is_known || !is_valid_index_name(name) {
+                        continue;
+                    }
+                    if TalonEngine::is_outdated(&path).unwrap_or(false) {
+                        let why = if read_only_live {
+                            talonsearch_core::log!(
+                                "talonsearchd: index '{name}' was made by an earlier version, and this server only reads. The program that writes it has to build it again, or `talonsearch upgrade {}`; it can be searched here after that",
+                                talonsearch_core::quoted(&path)
+                            );
+                            Outdated::WaitsForWriter
+                        } else {
+                            Outdated::Upgrading
+                        };
+                        outdated.insert(name.to_owned(), why);
                         continue;
                     }
                     let res = if read_only_live {
@@ -200,6 +230,7 @@ impl IndexRegistry {
             cors_origin,
             indexes: ArcSwap::from_pointee(map),
             damaged: Mutex::new(damaged),
+            outdated: Mutex::new(outdated),
             several: SearchTimes::default(),
             slow,
             refused: AtomicU64::new(0),
@@ -276,18 +307,89 @@ impl IndexRegistry {
         self.indexes.load().get(name).cloned()
     }
 
-    /// The answer for an index that is not served.
-    fn write_missing(&self, json_buf: &mut Vec<u8>, name: &str, hint: &str) -> HttpReply {
+    /// The answer when `get` has found nothing.
+    fn write_missing(&self, out: &mut Vec<u8>, name: &str, hint: &str) -> HttpReply {
         if let Some(why) = self.damaged.lock().get(name) {
-            write_json_err(
-                json_buf,
-                INDEX_DAMAGED,
-                &format!("index '{name}' cannot be opened: {why}"),
-            );
+            write_json_err(out, INDEX_DAMAGED, &format!("index '{name}' cannot be opened: {why}"));
             return ("500 Internal Server Error", None);
         }
-        write_json_err(json_buf, "index_not_found", &format!("index '{name}' not found{hint}"));
-        ("404 Not Found", None)
+        let outdated = self.outdated.lock().get(name).copied();
+        // It may have come in since.
+        let is_in = || self.indexes.load().contains_key(name);
+        let (code, why) = match outdated.or_else(|| is_in().then_some(Outdated::Upgrading)) {
+            None => {
+                write_json_err(out, "index_not_found", &format!("index '{name}' not found{hint}"));
+                return ("404 Not Found", None);
+            }
+            Some(Outdated::Upgrading) => ("index_upgrading", "is being built again; try again later"),
+            Some(Outdated::WaitsForWriter) => (
+                "index_outdated",
+                "has to be built again by the program that writes it; this server only reads, and opens it after that",
+            ),
+            Some(Outdated::Failed) => {
+                ("index_outdated", "could not be built again; the log of the server says why")
+            }
+        };
+        let msg = format!("index '{name}' was made by an earlier version of TalonSearch and {why}");
+        write_json_err(out, code, &msg);
+        ("503 Service Unavailable", None)
+    }
+
+    fn outdated(&self, is_upgrading: bool) -> Vec<String> {
+        let outdated = self.outdated.lock();
+        let of_kind =
+            outdated.iter().filter(|(_, why)| (**why == Outdated::Upgrading) == is_upgrading);
+        of_kind.map(|(name, _)| name.clone()).collect()
+    }
+
+    /// Opens the indexes that an earlier version made, once they are built again here or by their writer.
+    fn bring_in_outdated(&self) {
+        let mut waiting: Vec<String> = self.outdated.lock().keys().cloned().collect();
+        loop {
+            waiting.retain(|name| match self.open_outdated(name) {
+                Ok(Some(served)) => {
+                    let _guard = self.mutate_lock.lock();
+                    let mut next = (**self.indexes.load()).clone();
+                    next.insert(name.clone(), served);
+                    self.indexes.store(Arc::new(next));
+                    self.outdated.lock().remove(name);
+                    false
+                }
+                Ok(None) => true,
+                Err(e) => {
+                    talonsearch_core::log!("talonsearchd: index '{name}' cannot be searched: {e}");
+                    self.outdated.lock().insert(name.clone(), Outdated::Failed);
+                    false
+                }
+            });
+            if waiting.is_empty() {
+                return;
+            }
+            thread::sleep(Duration::from_secs(1));
+        }
+    }
+
+    /// Nothing when it has to be tried again.
+    fn open_outdated(&self, name: &str) -> std::io::Result<Option<Arc<Served>>> {
+        if let Some(managed) = self.managed.iter().find(|m| m.name == name) {
+            return Ok(Served::managed(managed));
+        }
+        let dir = self.data_dir.join(name);
+        let opened = if self.read_only_live {
+            if TalonEngine::is_outdated(&dir)? {
+                return Ok(None);
+            }
+            TalonEngine::open_read_only_live(&dir)
+        } else {
+            let who = format!("talonsearchd: index '{name}'");
+            talonsearch_core::open_upgraded_aloud(&dir, &who)
+        };
+        match opened {
+            Ok(engine) => Ok(Some(Served::new(Arc::new(engine)))),
+            // `talonsearch upgrade` may be at it.
+            Err(e) if e.kind() == ErrorKind::WouldBlock => Ok(None),
+            Err(e) => Err(e),
+        }
     }
 
     fn create_or_build(
@@ -314,7 +416,7 @@ impl IndexRegistry {
         }
         let _guard = self.mutate_lock.lock();
         let cur = self.indexes.load();
-        if cur.contains_key(name) {
+        if cur.contains_key(name) || self.outdated.lock().contains_key(name) {
             return Err((
                 "409 Conflict",
                 "index_exists",
@@ -354,20 +456,24 @@ impl IndexRegistry {
             ));
         }
         let _guard = self.mutate_lock.lock();
+        let busy = |why: &str| {
+            std::io::Error::new(ErrorKind::ResourceBusy, format!("index '{name}' {why}"))
+        };
+        let outdated = self.outdated.lock().get(name).copied();
+        if outdated.is_some_and(|why| why != Outdated::Failed) {
+            return Err(busy("is being built again; delete it after that"));
+        }
         let cur = self.indexes.load();
         let dir = self.data_dir.join(name);
         let mut lock = None;
         if !cur.contains_key(name) {
-            if !self.damaged.lock().contains_key(name) {
+            if outdated.is_none() && !self.damaged.lock().contains_key(name) {
                 return Ok(false);
             }
             // Another program may have repaired it since, and write to it now.
             if dir.exists() {
                 lock = Some(lock_out_writers(&dir).map_err(|e| match e.kind() {
-                    ErrorKind::WouldBlock => std::io::Error::new(
-                        ErrorKind::ResourceBusy,
-                        format!("index '{name}' is open in another program now; close it there"),
-                    ),
+                    ErrorKind::WouldBlock => busy("is open in another program now; close it there"),
                     _ => e,
                 })?);
             }
@@ -385,6 +491,7 @@ impl IndexRegistry {
         drop(lock);
         // Only now, so that it can be deleted again after an error.
         self.damaged.lock().remove(name);
+        self.outdated.lock().remove(name);
         Ok(true)
     }
 }
@@ -448,6 +555,12 @@ struct HealthResp<'a> {
     indexes: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     stale: Vec<&'a str>,
+    /// Made by an earlier version, and built again now.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    upgrading: Vec<String>,
+    /// Made by an earlier version, and not built again: this server only reads, or it failed.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    outdated: Vec<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -2114,6 +2227,8 @@ fn dispatch_http(
             git_sha: talonsearch_core::GIT_SHA,
             indexes: reg.list(),
             stale: reg.stale(),
+            upgrading: reg.outdated(true),
+            outdated: reg.outdated(false),
         };
         let _ = serde_json::to_writer(&mut *json_buf, &resp);
         return ("200 OK", None);
@@ -2761,7 +2876,8 @@ fn dispatch_http(
 #[derive(Debug, Clone)]
 pub struct ManagedIndex {
     pub name: String,
-    pub engine: Arc<TalonEngine>,
+    /// Empty while the caller builds the index again, which an earlier version made.
+    pub engine: Arc<OnceLock<Arc<TalonEngine>>>,
     /// What fills it, as given to `mark_complete`. Searches are refused until the index is complete.
     pub source: String,
     /// Set while the index may lag its database. `GET /health` lists such indexes.
@@ -2941,6 +3057,7 @@ pub fn serve(opts: ServerOptions) -> std::io::Result<()> {
     )?);
     drop(until_open);
     let runtime = ServerRuntime::start(Arc::clone(&reg))?;
+    let to_upgrade = Arc::clone(&reg);
     let mut joins = Vec::new();
     let mut listeners_desc = Vec::new();
 
@@ -3004,6 +3121,9 @@ pub fn serve(opts: ServerOptions) -> std::io::Result<()> {
     );
     let _ = writeln!(std::io::stdout(), "READY");
     let _ = std::io::stdout().flush();
+    // The other indexes are searched meanwhile. Not before the addresses are taken, as a server that cannot
+    // start should not begin this.
+    joins.push(thread::spawn(move || to_upgrade.bring_in_outdated()));
 
     for j in joins {
         let _ = j.join();
@@ -3061,9 +3181,9 @@ mod tests {
         let slow = SlowLog::new(None, false);
         let managed = vec![ManagedIndex {
             name: "from_db".to_owned(),
-            engine: Arc::new(
+            engine: Arc::new(OnceLock::from(Arc::new(
                 TalonEngine::create_empty(&dir.join("from_db"), IndexSchema::default()).unwrap(),
-            ),
+            ))),
             source: "table".to_owned(),
             stale: Arc::default(),
         }];

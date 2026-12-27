@@ -89,7 +89,7 @@ fn an_index_of_every_earlier_format_gives_its_documents_to_a_new_one() {
         assert!(want.len() > 50);
 
         let refused = TalonEngine::open_read_only_live(&old).unwrap_err().to_string();
-        let way = format!("`talonsearch export '{}' ", old.display());
+        let way = format!("`talonsearch upgrade '{}'`", old.display());
         assert!(refused.contains(&way), "{refused}");
 
         assert_eq!(read(&old), (want.clone(), vec![]));

@@ -57,6 +57,7 @@ pub mod shm;
 mod snippet;
 mod source;
 mod syntax;
+mod upgrade;
 #[cfg(test)]
 mod views;
 
@@ -121,6 +122,7 @@ pub use crate::schema::{FieldMap, IdType, IndexSchema, Sources, StemmerMode, Unk
 pub use crate::segment::SegmentMeta;
 pub use crate::several::{SeveralIndexes, MAX_INDEXES};
 pub use crate::source::{open_unpacked, unpacked};
+pub use crate::upgrade::{open_upgraded_aloud, Upgrade};
 
 use crate::checked::{whole, Damaged};
 use crate::maintenance::{Built, Maintenance, NextSegments, Tail};

@@ -467,7 +467,8 @@ pub fn open_mapping_file(
                         target_dir.display()
                     );
                 }
-                Arc::new(TalonEngine::open(&target_dir)?)
+                let who = format!("index {}", target_dir.display());
+                Arc::new(talonsearch_core::open_upgraded_aloud(&target_dir, &who)?)
             } else {
                 let sc = m.index_schema.as_ref().unwrap_or(&default_schema).clone();
                 Arc::new(TalonEngine::create_empty(&target_dir, sc)?)

@@ -30,12 +30,22 @@ An interrupted backup is not listed, and the next run continues with what it had
 
 ## Moving to a new version
 
-Most versions open the indexes of the one before. When one does not, because it divides texts into words in another way, it says so and changes nothing. An index with a `source` is then built again with `talonsearch sync --rebuild <index>`. For any other, get the documents out with the new version, and import them:
+Make a backup first: an earlier version cannot open an index any more that a later one has written to. Then install the new version and start it.
 
-```bash
-talonsearch export products products.jsonl.zst
-mv talonsearch-data/products products-old
-talonsearch import products products.jsonl.zst
-```
+Most versions open the indexes of the one before. When one divides texts into words in another way, `talonsearch serve` and `talonsearchd` build those indexes again when they start, from the texts that are in them, and say so on stderr. Until an index is done, searches of it get `503` with the code `index_upgrading`, and `GET /health` lists it under `upgrading`. The other indexes answer meanwhile.
 
-`export` reads the indexes of every earlier version. `restore` puts a backup of one in place too, but only where no index is, as nothing can search it before these three steps.
+|                     | 1,000,000 short texts | 292,404 forum posts | 1,000,000 longer texts |
+| ------------------- | --------------------- | ------------------- | ---------------------- |
+| Size of the index   | 181 MB                | 209 MB              | 1.4 GB                 |
+| Time, on 24 threads | 1.6 seconds           | 1.4 to 3.3 seconds  | 20 seconds             |
+| Memory              | 0.4 GB                | 0.6 GB              | 1.5 GB                 |
+
+- **To do it yourself,** before you start the server or without one, run `talonsearch upgrade` for all indexes in `talonsearch.json`, or name some of them. It also takes the folder of an index that only your program uses.
+- **Disk:** the old index stays until the new one is whole. There has to be room for a second one, a quarter more and 64 MB. When there is not, it says how much is missing before it begins.
+- **When it is stopped,** by a power cut, a full disk or you, the old index is as it was. The next start does it again.
+- **When a document is damaged,** the old index stays, and the message names the document. Restore a backup. An index with a `source` is made anew with `talonsearch sync --rebuild <index>`; until then, `serve` does not start.
+- **An index with a `source`** goes on with the changes since the last one it had. Its tables are not read again.
+- **In your own program,** `open` fails and names the function that does it: `TalonNativeIndex.upgrade(dir)` in place of `open(dir)`, `UpgradeNative` in Go and `TalonEngine::upgrade` in Rust. It opens the index too, except in Rust.
+- **Programs that only read,** such as `talonsearchd --read-only-live`, never do it. That server lists the index under `outdated` in `/health` and opens it once the program that writes it has built it again.
+
+`restore` builds a backup of an earlier version again too.

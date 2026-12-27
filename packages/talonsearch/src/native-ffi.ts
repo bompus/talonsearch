@@ -30,6 +30,7 @@ export function loadBunBackend(ffi: BunFfi, resolvedPath: string): NativeBackend
       returns: FFIType.ptr,
     },
     talon_open: { args: [FFIType.cstring], returns: FFIType.ptr },
+    talon_upgrade: { args: [FFIType.cstring], returns: FFIType.ptr },
     talon_open_read_only_live: { args: [FFIType.cstring], returns: FFIType.ptr },
     talon_search_fast: {
       args: [
@@ -100,6 +101,12 @@ export function loadBunBackend(ffi: BunFfi, resolvedPath: string): NativeBackend
     open(indexDir) {
       const d = cstr(indexDir);
       const index = syms.talon_open(ptr(d));
+      keepAlive(d);
+      return index;
+    },
+    upgrade(indexDir) {
+      const d = cstr(indexDir);
+      const index = syms.talon_upgrade(ptr(d));
       keepAlive(d);
       return index;
     },

@@ -752,16 +752,7 @@ pub(crate) fn restore(
     if next.exists() {
         fs::remove_dir_all(&next)?;
     }
-    let filled = fill(&next, store, &backup, idx).and_then(|is_outdated| {
-        if is_outdated && old.is_some() {
-            return Err(fail(format!(
-                "the backup is of an earlier version of TalonSearch, and this one could only export its documents, so {} is left as it is; to get at the backup, move that folder to another place first",
-                dir.display()
-            )));
-        }
-        Ok(is_outdated)
-    });
-    let is_outdated = filled.inspect_err(|_| {
+    fill(&next, store, &backup, idx).inspect_err(|_| {
         let _ = fs::remove_dir_all(&next);
     })?;
     forget_position(&cfg.data_dir, &idx.name)?;
@@ -772,13 +763,6 @@ pub(crate) fn restore(
             "talonsearch: only you can read the restored `{}` now; other users could read the one before. To let them in, change the access rights of {}",
             idx.name,
             dir.display()
-        );
-    }
-    if is_outdated {
-        talonsearch_core::log!(
-            "talonsearch: the backup is of an earlier version, and this one cannot search it. Its documents are safe: run `talonsearch export {1} {0}.jsonl.zst`, delete that folder, and import the file with the config that you used here",
-            idx.name,
-            talonsearch_core::quoted(&dir)
         );
     }
     Ok(backup)
@@ -826,9 +810,9 @@ fn copy(to: &Path, name: &str, file: &StoredFile, root: &Path) -> io::Result<()>
     out.sync_all()
 }
 
-/// Fills a directory that only this user can enter, and that stays so. Returns whether the index has an
-/// earlier format.
-fn fill(next: &Path, store: &Store, backup: &Backup, idx: &IndexConfig) -> io::Result<bool> {
+/// Fills a directory that only this user can enter, and that stays so. An index of an earlier format is
+/// built again there.
+fn fill(next: &Path, store: &Store, backup: &Backup, idx: &IndexConfig) -> io::Result<()> {
     create_private_dir(next)?;
     let mut dirs = HashSet::from([next.to_path_buf()]);
     for name in backup.files.keys() {
@@ -858,7 +842,11 @@ fn fill(next: &Path, store: &Store, backup: &Backup, idx: &IndexConfig) -> io::R
         )));
     }
     dirs.iter().try_for_each(|d| sync_dir(d))?;
-    Ok(found.is_outdated)
+    if found.is_outdated {
+        let who = format!("talonsearch: the backup of `{}`", idx.name);
+        talonsearch_core::open_upgraded_aloud(next, &who)?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
