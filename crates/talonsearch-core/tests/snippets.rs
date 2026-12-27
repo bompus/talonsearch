@@ -822,11 +822,20 @@ fn a_form_found_by_another_part_counts_as_that_part() {
     let far = "nothing of note here ".repeat(20);
     let docs = [doc(1, "", "", &format!("lamp lamp lamp {far} lamp leave {far}"))];
     let other = doc(2, "Leaving", "", "");
+    // Any number of parts, most of which no word has.
+    let many = |n: usize| {
+        let others = (2..n).map(|i| format!("|*zz{i}zz*")).collect::<Vec<_>>().concat();
+        format!("*lamp*|*eaving*{others}")
+    };
     let snippet = |engine: &dyn Fn(&SearchRequest) -> Vec<SearchHit>| {
         for (query, want) in [
             ("*lamp*|*eaving*", "<mark>lamp</mark> <mark>leave</mark>"),
             ("*eaving*|*lamp*", "<mark>lamp</mark> <mark>leave</mark>"),
             ("*zebra*|*lamp*|*eaving*", "<mark>lamp</mark> <mark>leave</mark>"),
+            (&many(63), "<mark>lamp</mark> <mark>leave</mark>"),
+            (&many(64), "<mark>lamp</mark> <mark>leave</mark>"),
+            (&many(65), "<mark>lamp</mark> <mark>leave</mark>"),
+            (&many(1024), "<mark>lamp</mark> <mark>leave</mark>"),
         ] {
             let req = SearchRequest { query: typed(query), ..SearchRequest::default() };
             let req = SearchRequest { snippet_chars: Some(30), explain: true, ..req };

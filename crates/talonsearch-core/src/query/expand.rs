@@ -54,7 +54,7 @@ impl Pattern<'_> {
     }
 
     /// `tids_in` for every segment, and the stems of the words in memory that match.
-    fn matches(
+    pub(super) fn matches(
         self,
         segments: &[Arc<MmapSegment>],
         l0: &L0Memtable,

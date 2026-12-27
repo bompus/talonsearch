@@ -568,7 +568,7 @@ struct SearchedWords {
     /// The words that a prefix, a part or a typo stands for.
     pattern_stems: Vec<Searched>,
     /// See `many::parts_of_stems`.
-    parts_of_stems: Vec<u64>,
+    parts_of_stems: Vec<usize>,
     /// The weights of `highlight_stems`, when they do not follow from this index alone.
     idfs: Option<Vec<f32>>,
     total_corpus_docs: u32,

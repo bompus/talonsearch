@@ -21,6 +21,7 @@ use super::{
 };
 use crate::analyzer::{lowercase, Analyzer};
 use crate::codec::idf;
+use crate::dict::TermStringCache;
 use crate::doc::{
     FacetCounts, QueryKind, SearchHit, SearchProfile, SearchRequest, SearchResponse, SortBy,
 };
@@ -222,28 +223,40 @@ fn stems_of_patterns(parts: &[Part<'_>], schema: &IndexSchema, query: &QueryKind
     Stems::join(&found, patterns.len())
 }
 
-/// For a search for any one of several parts of words, a bit for each part that a stem of `searched` is
-/// of, or nothing for other searches. The search itself takes the parts as one pattern.
+/// For a search for any one of several parts of words, the first of them that each stem of `searched`
+/// is of, or nothing for other searches. The search itself takes the parts as one pattern.
 pub(super) fn parts_of_stems(
     parts: &[Part<'_>],
     req: &SearchRequest,
     needles: &[String],
     searched: &[Searched],
-) -> Vec<u64> {
+) -> Vec<usize> {
     let QueryKind::InfixTerms { require_all: false, highlight: true, field_mask, .. } = req.query
     else {
         return Vec::new();
     };
-    if !(2..=64).contains(&needles.len()) || searched.is_empty() {
+    if needles.len() < 2 || searched.is_empty() {
         return Vec::new();
     }
-    let each: Vec<_> = needles.iter().map(|n| Pattern::Parts(std::slice::from_ref(n))).collect();
-    let found = in_each(parts, true, |p| stems_of(p.segments, p.l0, &each, field_mask));
-    let mut of = vec![0u64; searched.len()];
-    for (needle, list) in found.iter().flat_map(|lists| lists.iter().enumerate()) {
-        for stem in list.iter() {
+    let mut of = vec![usize::MAX; searched.len()];
+    // One after another, because each can stand for very many stems.
+    for (number, needle) in needles.iter().enumerate() {
+        let mut add = |stem: &str| {
             if let Ok(at) = searched.binary_search_by(|s| s.stem.as_str().cmp(stem)) {
-                of[at] |= 1 << needle;
+                of[at] = of[at].min(number);
+            }
+        };
+        for part in parts {
+            let pattern = Pattern::Parts(std::slice::from_ref(needle));
+            let (tids, in_memory) = pattern.matches(part.segments, part.l0, field_mask);
+            for (seg, tids) in part.segments.iter().zip(tids) {
+                let mut cache = TermStringCache::default();
+                for tid in tids {
+                    add(seg.dict.get_term_cached(tid, &mut cache));
+                }
+            }
+            for stem in &in_memory {
+                add(stem);
             }
         }
     }
