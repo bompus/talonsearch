@@ -307,8 +307,11 @@ impl Stretches<'_> {
             return;
         }
         self.start = start;
-        self.seen.fill(0);
-        self.scores.fill(0.0);
+        // Made when a document is asked for: many parts are never read in a segment.
+        self.seen.clear();
+        self.seen.resize(STRETCH as usize / 64, 0);
+        self.scores.clear();
+        self.scores.resize(STRETCH as usize, 0.0);
         let end = start + STRETCH;
         let (seen, scores, best) = (&mut self.seen, &mut self.scores, self.best);
         let mut give = |slot: usize, score: f32| {
@@ -1116,8 +1119,8 @@ fn open_on_disk<'a>(
                 best,
                 top: if best { tops.fold(0.0, f64::max) } else { tops.sum() },
                 start: u32::MAX,
-                seen: vec![0; STRETCH as usize / 64],
-                scores: vec![0.0; STRETCH as usize],
+                seen: Vec::new(),
+                scores: Vec::new(),
             };
             (Lists::Stretches(stretches), cost.sum())
         }
