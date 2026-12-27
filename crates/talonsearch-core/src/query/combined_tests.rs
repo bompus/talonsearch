@@ -1479,3 +1479,32 @@ fn groups_that_are_too_deep_leave_out_no_part_of_the_search() {
     drop(engine);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn a_word_in_two_places_is_corrected_whichever_comes_first() {
+    let doc = |id, title: &str, body: &str| DocInput {
+        id,
+        title: title.into(),
+        body: body.into(),
+        ..DocInput::default()
+    };
+    let docs = [doc(1, "other", "attendance"), doc(2, "old draft", "manager")];
+    for flush in [false, true] {
+        let (dir, engine) = engine_with("combined_two_places", &docs, flush);
+        for (query, corrected, ids) in [
+            ("@title atendance OR @body atendance", true, &[1][..]),
+            ("@body atendance OR @title atendance", true, &[1]),
+            ("(manadger -\"old draft\") OR (@body manadger)", true, &[2]),
+            ("(@body manadger) OR (manadger -\"old draft\")", true, &[2]),
+            ("(manadger -\"old draft\") OR (@body manadger -(@title draft))", false, &[]),
+            ("(@body manadger -(@title draft)) OR (manadger -\"old draft\")", false, &[]),
+        ] {
+            let req = SearchRequest { correct_typos: true, ..parse_query(query, 10) };
+            let found = engine.search(&req).unwrap();
+            assert_eq!(!found.corrected.is_empty(), corrected, "{query}");
+            assert_eq!(found.hits.iter().map(|h| h.id).collect::<Vec<_>>(), ids, "{query}");
+        }
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

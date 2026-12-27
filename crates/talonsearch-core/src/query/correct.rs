@@ -13,7 +13,7 @@ use crate::fold::shown;
 use crate::schema::IndexSchema;
 use crate::segment::{CachedFilter, MmapSegment, SegmentTombstones};
 use rayon::prelude::*;
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashMap, FxHashSet};
 use std::cmp::Reverse;
 use std::collections::BTreeMap;
 use std::io;
@@ -36,14 +36,46 @@ const MAX_COUNTS: usize = 100;
 /// and how many. The first few nearly always tell.
 const DOCUMENTS_READ: [(usize, usize); 2] = [(0, 3), (3, 27)];
 
-/// A word, the fields that it is looked for in, and what the groups that it stands in leave out.
+/// Fields that a word is looked for in, and what the groups that it stands in leave out.
+type Scope<'a> = (FieldMask, Vec<&'a QueryKind>);
+
+/// A word, and each place in the search that has it.
 #[derive(Clone)]
 struct Word<'a> {
     text: String,
-    /// As typed, it has at most `MAX_WORD_BYTES`.
+    /// As typed in one place at least, it has at most `MAX_WORD_BYTES`.
     is_short: bool,
-    fields: FieldMask,
-    none: Vec<&'a QueryKind>,
+    scopes: Vec<Scope<'a>>,
+}
+
+impl<'a> Word<'a> {
+    fn add(&mut self, scopes: Vec<Scope<'a>>) {
+        for scope in scopes {
+            if !self.scopes.contains(&scope) {
+                self.scopes.push(scope);
+            }
+        }
+    }
+
+    /// The search for it in any of its places.
+    fn query(&self) -> QueryKind {
+        let of = |(fields, none): &Scope<'_>| {
+            let word = all_of_words(vec![self.text.clone()], *fields);
+            if none.is_empty() {
+                return word;
+            }
+            let none = none.iter().map(|q| (*q).clone()).collect();
+            Lists { all: vec![word], none, ..Lists::default() }.into_query(false)
+        };
+        if let [scope] = &self.scopes[..] {
+            return of(scope);
+        }
+        Lists { any: self.scopes.iter().map(of).collect(), ..Lists::default() }.into_query(false)
+    }
+}
+
+const fn all_of_words(terms: Vec<String>, field_mask: FieldMask) -> QueryKind {
+    QueryKind::Terms { terms, require_all: true, field_mask, highlight: false }
 }
 
 /// Most short words are one edit from another, and so are codes and numbers. So a word needs six
@@ -74,26 +106,30 @@ pub(super) fn corrections(
     let outermost: &[QueryKind] =
         if let QueryKind::Combined { none, .. } = &req.query { none } else { &[] };
     let mut searched: Vec<Word<'_>> = Vec::new();
+    let mut places: FxHashMap<String, usize> = FxHashMap::default();
     let mut typed: Vec<&String> = Vec::new();
     plain_words(&req.query, false, &mut Vec::new(), &mut |words, fields, is_excluded, none| {
         if is_excluded {
             taken.extend(words.iter().map(|w| analyzer.stem_owned(w)));
         } else {
-            let none = none[outermost.len()..].to_vec();
-            let of = |w: &String| Word {
-                text: lowercase(w),
-                is_short: w.len() <= MAX_WORD_BYTES,
-                fields,
-                none: none.clone(),
-            };
             typed.extend(words);
-            searched.extend(words.iter().map(of));
+            for word in words {
+                let (text, scope) = (lowercase(word), (fields, none[outermost.len()..].to_vec()));
+                let at = *places.entry(text.clone()).or_insert(searched.len());
+                if at == searched.len() {
+                    searched.push(Word { text, is_short: false, scopes: Vec::new() });
+                }
+                searched[at].is_short |= word.len() <= MAX_WORD_BYTES;
+                searched[at].add(vec![scope]);
+            }
         }
     });
-    let in_groups: FxHashSet<&QueryKind> = searched.iter().flat_map(|w| &w.none).copied().collect();
-    let cost = 1 + in_groups.len();
+    let scopes = searched.iter().flat_map(|w| &w.scopes);
+    let in_groups: FxHashSet<&QueryKind> = scopes.flat_map(|(_, none)| none).copied().collect();
+    let cost = searched.iter().map(|w| w.scopes.len()).max().unwrap_or(1) + in_groups.len();
     // The rarest words that some document has, and the words to correct.
-    let (mut others, mut unknown): (Vec<(u32, Word<'_>)>, Vec<Word<'_>>) = (Vec::new(), Vec::new());
+    let (mut others, mut unknown): (Vec<(u32, String, Word<'_>)>, Vec<Word<'_>>) =
+        (Vec::new(), Vec::new());
     for word in searched {
         let stem = analyzer.stem_owned(&word.text);
         let in_segments =
@@ -101,15 +137,16 @@ pub(super) fn corrections(
         let in_memory = parts.iter().map(|p| p.l0.term_df(&stem));
         let docs = in_segments.map(|(_, m)| m.df).chain(in_memory).fold(0, u32::saturating_add);
         if docs > 0 {
-            if taken.insert(stem) {
-                others.push((docs, word));
-                others.sort_unstable_by(|(n, a), (m, b)| (n, &a.text).cmp(&(m, &b.text)));
+            if taken.insert(stem.clone()) {
+                others.push((docs, stem, word));
+                others.sort_unstable_by(|(n, _, a), (m, _, b)| (n, &a.text).cmp(&(m, &b.text)));
                 others.truncate(MAX_OTHERS);
+            } else if let Some((.., known)) = others.iter_mut().find(|(_, s, _)| *s == stem) {
+                known.add(word.scopes);
             }
         } else if unknown.len() < MAX_CORRECTED
             && word.is_short
             && can_be_typo(&word.text)
-            && !unknown.iter().any(|w| w.text == word.text)
             && schema.expand_synonyms(&word.text).len() == 1
         {
             unknown.push(word);
@@ -152,25 +189,21 @@ pub(super) fn corrections(
     let documents_with = |words: &[&Word<'_>]| {
         #[cfg(test)]
         COUNTS.set(COUNTS.get() + 1);
-        let of = |words: &[&Word<'_>], field_mask| QueryKind::Terms {
-            terms: words.iter().map(|w| w.text.clone()).collect(),
-            require_all: true,
-            field_mask,
-            highlight: false,
+        // Words in the same fields and in no group are one list.
+        let fields = |w: &Word<'_>| match &w.scopes[..] {
+            [(fields, none)] if none.is_empty() => Some(*fields),
+            _ => None,
         };
-        let mut seen = FxHashSet::default();
-        let none = words.iter().flat_map(|w| &w.none).filter(|q| seen.insert(**q));
-        let none: Vec<QueryKind> = none.map(|q| (*q).clone()).collect();
-        let query = match words {
-            [] => QueryKind::MatchAll,
-            [first, rest @ ..]
-                if none.is_empty() && rest.iter().all(|w| w.fields == first.fields) =>
-            {
-                of(words, first.fields)
+        let same = words.first().and_then(|w| fields(w));
+        let query = match (words, same) {
+            ([], _) => QueryKind::MatchAll,
+            (_, Some(same)) if words.iter().all(|w| fields(w) == Some(same)) => {
+                all_of_words(words.iter().map(|w| w.text.clone()).collect(), same)
             }
+            ([word], _) => word.query(),
             _ => {
-                let all = words.iter().map(|w| of(&[*w], w.fields)).collect();
-                Lists { all, none, ..Lists::default() }.into_query(false)
+                let all = words.iter().map(|w| w.query()).collect();
+                Lists { all, ..Lists::default() }.into_query(false)
             }
         };
         let all = SearchRequest {
@@ -190,7 +223,7 @@ pub(super) fn corrections(
     };
     let documents = documents_with(&[]) as f64;
     let others: Vec<(u64, &Word<'_>)> =
-        others.iter().map(|(_, w)| (documents_with(&[w]), w)).filter(|o| o.0 > 0).collect();
+        others.iter().map(|(.., w)| (documents_with(&[w]), w)).filter(|o| o.0 > 0).collect();
     // How much more often than by chance, how often at all, and how common the word is.
     let score = |word: &Word<'_>| {
         let having = documents_with(&[word]);
@@ -230,8 +263,9 @@ pub(super) fn corrections(
     };
     let mut corrected = Vec::new();
     for mut c in unknown.iter().filter_map(&mut correct) {
-        let none = unknown.iter().find(|w| w.text == c.word).map_or(&[][..], |w| &w.none);
-        let seen = as_documents_write_it(&parts, schema, &req.filter, none, &c)?;
+        let scopes = unknown.iter().find(|w| w.text == c.word).map(|w| &w.scopes[..]);
+        let query = in_any_field(&c.taken_for, scopes.unwrap_or_default());
+        let seen = as_documents_write_it(&parts, schema, &req.filter, query, &c)?;
         // Without a filter, the word is one that every search may show.
         if seen.map(|w| c.taken_for = w).is_some() || req.filter.is_empty() {
             corrected.push(c);
@@ -272,7 +306,19 @@ fn without(
     })
 }
 
-/// The form of the word `c` was taken for that is in a document that `filter` lets through, the
+/// The search for a word in any field, of documents that a place in the search with these `scopes` allows.
+fn in_any_field(word: &str, scopes: &[Scope<'_>]) -> QueryKind {
+    let mut anywhere = Word { text: word.to_owned(), is_short: true, scopes: Vec::new() };
+    if scopes.iter().all(|(_, none)| !none.is_empty()) {
+        anywhere.add(scopes.iter().map(|(_, none)| (FieldMask::All, none.clone())).collect());
+    }
+    if anywhere.scopes.is_empty() {
+        anywhere.scopes.push((FieldMask::All, Vec::new()));
+    }
+    anywhere.query()
+}
+
+/// The form of the word `c` was taken for that is in a document of `query` that `filter` lets through, the
 /// nearest to what was typed, with the accents that it mostly has there. The index knows which
 /// documents have a word in any of its forms, but not in which, so `c` can name one that only other
 /// documents have, and it knows no accents.
@@ -280,21 +326,11 @@ fn as_documents_write_it(
     parts: &[Part<'_>],
     schema: &IndexSchema,
     filter: &FilterSpec,
-    none: &[&QueryKind],
+    query: QueryKind,
     c: &Correction,
 ) -> io::Result<Option<String>> {
     // A document that only has a synonym does not have the word.
     let schema = IndexSchema { synonyms: Vec::new(), ..schema.clone() };
-    let mut query = QueryKind::Terms {
-        terms: vec![c.taken_for.clone()],
-        require_all: false,
-        field_mask: FieldMask::All,
-        highlight: false,
-    };
-    if !none.is_empty() {
-        let none = none.iter().map(|q| (*q).clone()).collect();
-        query = Lists { all: vec![query], none, ..Lists::default() }.into_query(false);
-    }
     let mut req = SearchRequest {
         query,
         filter: filter.clone(),
