@@ -7,9 +7,11 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"runtime"
 	"strings"
@@ -452,5 +454,23 @@ func TestSyncRefusesAnEmptyFilter(t *testing.T) {
 	tenant := uint32(0)
 	if err := checkSyncFilter(&FilterSpec{TenantID: &tenant}); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestHealthNamesTheIndexesThatAreNotServed(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"ok":true,"version":"1","indexes":["a"],"stale":["a"],"upgrading":["b"],"outdated":["c","d"]}`))
+	}))
+	defer server.Close()
+	client := NewTalonHttpClient(server.URL)
+	defer client.Close()
+	health, err := client.Health(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := [][]string{health.Indexes, health.Stale, health.Upgrading, health.Outdated}
+	if want := [][]string{{"a"}, {"a"}, {"b"}, {"c", "d"}}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("got %v", got)
 	}
 }

@@ -464,6 +464,12 @@ type HealthResponse struct {
 	OK      bool     `json:"ok"`
 	Version string   `json:"version"`
 	Indexes []string `json:"indexes"`
+	// Stale names indexes that may be behind the database they follow.
+	Stale []string `json:"stale,omitempty"`
+	// Upgrading names indexes of an earlier version that are being built again.
+	Upgrading []string `json:"upgrading,omitempty"`
+	// Outdated names those that this server does not build again, as it only reads, or could not.
+	Outdated []string `json:"outdated,omitempty"`
 }
 
 // StatsResponse is returned by GET /indexes/:name/stats.
