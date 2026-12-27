@@ -15,6 +15,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
+use talonsearch_cdc_common::followed::inner_query;
 use talonsearch_cdc_common::{
     default_cdc_threads, is_connection_error, write_atomic_file, Column, RowLayout, RowReader,
     TableMapping,
@@ -224,7 +225,7 @@ impl Database {
             limit = None;
         }
         let sql = match (&src.query, &src.table) {
-            (Some(q), _) => q.trim().trim_end_matches(';').to_owned(),
+            (Some(q), _) => inner_query(q, self.dialect()).to_owned(),
             (None, Some(t)) => {
                 let (schema, table) = self.table_parts(t)?;
                 let from = format!("{}.{}", self.quote(&schema), self.quote(&table));

@@ -338,9 +338,105 @@ pub fn rows_with_ids(query: &str, id_name: &str, ids: &[DocRef], dialect: Dialec
     )
 }
 
-/// A query without the `;` that may end it, which has no place inside another one.
-pub fn inner_query(query: &str) -> &str {
-    query.trim().trim_end_matches(';').trim_end()
+/// A query without the `;` that may end it, which has no place inside another one. Comments after the
+/// `;` go too.
+pub fn inner_query(query: &str, dialect: Dialect) -> &str {
+    let query = query.trim();
+    let s = query.as_bytes();
+    let is_mysql = dialect == Dialect::MySql;
+    // The end of the query's own text, and whether a `;` comes after that.
+    let (mut end, mut is_ended) = (0, false);
+    let mut i = 0;
+    while let Some(&c) = s.get(i) {
+        let rest = &s[i..];
+        if let Some(len) = comment(rest, is_mysql) {
+            i += len;
+            continue;
+        }
+        let len = match c {
+            _ if c.is_ascii_whitespace() => {
+                i += 1;
+                continue;
+            }
+            b';' => {
+                is_ended = true;
+                i += 1;
+                continue;
+            }
+            b'\'' | b'"' | b'`' => {
+                let is_word = |b: &u8| b.is_ascii_alphanumeric() || *b == b'_' || *b >= 0x80;
+                let is_escape = i > 0
+                    && matches!(s[i - 1], b'e' | b'E')
+                    && !s[..i - 1].last().is_some_and(is_word);
+                quoted(rest, c, c != b'`' && (is_mysql || (c == b'\'' && is_escape)))
+            }
+            b'$' if !is_mysql => dollar_quoted(rest),
+            _ => 1,
+        };
+        i += len;
+        (end, is_ended) = (i, false);
+    }
+    if is_ended {
+        &query[..end]
+    } else {
+        query
+    }
+}
+
+/// The length of the comment that `s` begins with.
+fn comment(s: &[u8], is_mysql: bool) -> Option<usize> {
+    let is_line = if is_mysql {
+        s[0] == b'#' || (s.starts_with(b"--") && s.get(2).is_none_or(|b| *b <= b' '))
+    } else {
+        s.starts_with(b"--")
+    };
+    if is_line {
+        return Some(s.iter().position(|b| *b == b'\n').unwrap_or(s.len()));
+    }
+    // MySQL runs what is in `/*! */`, and MariaDB also what is in `/*M! */`.
+    let is_run = is_mysql && (s.starts_with(b"/*!") || s.starts_with(b"/*M!"));
+    if !s.starts_with(b"/*") || is_run {
+        return None;
+    }
+    let (mut i, mut depth) = (2, 1);
+    while depth > 0 && i < s.len() {
+        if s[i..].starts_with(b"*/") {
+            depth -= 1;
+            i += 2;
+        } else if !is_mysql && s[i..].starts_with(b"/*") {
+            depth += 1;
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+    Some(i)
+}
+
+/// The length of the text in quotes that `s` begins with. Two quotes in it, which stand for one, count
+/// as the end and a new beginning.
+fn quoted(s: &[u8], quote: u8, has_escapes: bool) -> usize {
+    let mut i = 1;
+    while i < s.len() {
+        match s[i] {
+            b'\\' if has_escapes => i += 2,
+            b if b == quote => return i + 1,
+            _ => i += 1,
+        }
+    }
+    s.len()
+}
+
+/// The length of the `$tag$text$tag$` that `s` begins with, or 1 when that is something else.
+fn dollar_quoted(s: &[u8]) -> usize {
+    let is_tag = |b: &u8| b.is_ascii_alphanumeric() || *b == b'_' || *b >= 0x80;
+    let tag = 1 + s[1..].iter().take_while(|b| is_tag(b)).count();
+    if s.get(tag) != Some(&b'$') || s[1].is_ascii_digit() {
+        return 1;
+    }
+    let tag = &s[..=tag];
+    let end = s[tag.len()..].windows(tag.len()).position(|w| w == tag);
+    end.map_or(s.len(), |at| at + 2 * tag.len())
 }
 
 /// Where the IDs go in a `lookup`.
@@ -350,7 +446,7 @@ pub const IDS: &str = "{ids}";
 pub fn lookup_for(lookup: &str, keys: &[&str], dialect: Dialect) -> String {
     // Databases make a number of a text that they compare with one.
     let list: Vec<String> = keys.iter().map(|key| text(key, dialect)).collect();
-    inner_query(lookup).replace(IDS, &list.join(", "))
+    inner_query(lookup, dialect).replace(IDS, &list.join(", "))
 }
 
 fn number(n: u64, dialect: Dialect) -> String {
@@ -502,6 +598,33 @@ mod tests {
         assert!(!targets.is_unread());
         drop((targets, engine));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_query_loses_only_the_semicolon_at_its_end() {
+        use Dialect::{MySql, Postgres};
+        for (query, inner, dialect) in [
+            (" SELECT 1 ", "SELECT 1", MySql),
+            ("SELECT 1 ;; ", "SELECT 1", MySql),
+            ("SELECT 1; -- it's; the end", "SELECT 1", Postgres),
+            ("SELECT 1 /* one */\n; # it's", "SELECT 1", MySql),
+            ("SELECT 1; /* a /* b */ c */", "SELECT 1", Postgres),
+            // Nothing is taken from what has no `;` at its end, nor from two statements.
+            ("SELECT 1 -- a;", "SELECT 1 -- a;", Postgres),
+            ("SELECT 1; SELECT 2", "SELECT 1; SELECT 2", MySql),
+            ("SELECT 5--1", "SELECT 5--1", MySql),
+            ("SELECT 1 /*! ;*/", "SELECT 1 /*! ;*/", MySql),
+            ("SELECT ';--' ;", "SELECT ';--'", MySql),
+            ("SELECT 'it''s; -- ' ;", "SELECT 'it''s; -- '", Postgres),
+            (r"SELECT '\'; -- ' ;", r"SELECT '\'; -- '", MySql),
+            (r"SELECT '\' ; -- '", r"SELECT '\'", Postgres),
+            (r"SELECT E'\'; -- ' ;", r"SELECT E'\'; -- '", Postgres),
+            ("SELECT \"a;--\", `b;#` ;", "SELECT \"a;--\", `b;#`", MySql),
+            ("SELECT $é$; -- $é$ , $1 ; --", "SELECT $é$; -- $é$ , $1", Postgres),
+            ("SELECT a #> b; -- é", "SELECT a #> b", Postgres),
+        ] {
+            assert_eq!(inner_query(query, dialect), inner, "{query}");
+        }
     }
 
     #[test]

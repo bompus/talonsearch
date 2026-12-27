@@ -85,12 +85,16 @@ export function tablesSuite(label: string, open: () => Promise<Database>, close:
         db.exec("ALTER TABLE posts AUTO_INCREMENT = 1000");
       }
     };
-    const served = (name: string, source: object = {}): string =>
+    const served = (
+      name: string,
+      source: object = {},
+      extra: object = { fields: { body: ["body", "tags"] } },
+    ): string =>
       project(`tables-${label}-${name}`, {
         ...{ http: "none", http_unix: "s.sock" },
         indexes: {
           posts: {
-            fields: { body: ["body", "tags"] },
+            ...extra,
             source: { url: "$DATABASE_URL", query, follow, ...source },
           },
         },
@@ -468,6 +472,88 @@ export function tablesSuite(label: string, open: () => Promise<Database>, close:
       }
     }, 60_000);
 
+    test("a query can end in a semicolon and a comment", async () => {
+      fill();
+      const ends = [
+        "; -- the end; really",
+        ";\n/* the end; */ -- it's",
+        " AND p.title <> ';--';",
+        ` AND p.title <> 'it''s; --' ${pg ? "AND p.title <> $x$;$x$" : "# that's; it"}\n;`,
+      ];
+      for (const [i, end] of ends.entries()) {
+        const dir = served(
+          `end-${i}`,
+          {
+            query: `SELECT p.id, p.title FROM posts p WHERE p.status = 'publish'${end}`,
+            follow: { posts: "id" },
+          },
+          {},
+        );
+        const checked = run(dir, ["check"], { DATABASE_URL: db.url }).json;
+        expect(checked.ok, end + JSON.stringify(checked)).toBe(true);
+        expect(checked.indexes[0].follow.problems).toEqual([]);
+      }
+    }, 60_000);
+
+    test("`check` tells beforehand what is missing", () => {
+      fill();
+      const check = (source: object): Record<string, any> => {
+        const dir = served(`check-${Bun.hash(JSON.stringify(source))}`, source);
+        const r = run(dir, ["check"], { DATABASE_URL: db.url });
+        expect(r.json, r.err).toBeDefined();
+        return { ...r.json.indexes[0], ok: r.json.ok };
+      };
+      const good = check({});
+      expect(good["ok"], JSON.stringify(good)).toBe(true);
+      expect(good["mode"]).toBe("live");
+      expect(good["follow"].problems).toEqual([]);
+      expect(good["follow"].compared_every_seconds).toBe(86_400);
+      expect(good["follow"].one_document_ms).toBeGreaterThan(0);
+      expect(good["follow"].hints).toEqual([expect.stringContaining("terms")]);
+      const problem = (source: object): string => {
+        const got = check(source);
+        expect(got["ok"]).toBe(false);
+        return got["error"] ?? got["follow"].problems.join("\n");
+      };
+      expect(problem({ follow: { ...follow, metas: "post_id" } })).toContain(
+        "metas, which does not exist",
+      );
+      expect(problem({ follow: { ...follow, meta: "id" } })).toContain("the column `id` of");
+      expect(problem({ follow: { meta: "meta_value" } })).toContain(
+        "name the columns that hold `id`",
+      );
+      const broken = { column: "id", find: "SELECT nothing FROM links WHERE term_id IN ({ids})" };
+      expect(problem({ follow: { ...follow, terms: broken } })).toContain("nothing");
+      db.exec("CREATE VIEW seen AS SELECT id FROM posts");
+      expect(problem({ follow: { ...follow, seen: "id" } })).toContain("is a view");
+      const text = pg ? "'post-' || p.id" : "CONCAT('post-', p.id)";
+      const made = query.replace("SELECT p.id,", `SELECT ${text} AS id,`);
+      expect(problem({ query: made })).toMatch(/whole number|name the columns that hold/);
+      if (pg) {
+        db.exec("ALTER TABLE meta REPLICA IDENTITY DEFAULT");
+        try {
+          const why = 'ALTER TABLE "public"."meta" REPLICA IDENTITY FULL';
+          expect(problem({})).toContain(why);
+          const dir = served("blind");
+          expect(run(dir, ["serve"], { DATABASE_URL: db.url }).err).toContain(why);
+        } finally {
+          db.exec("ALTER TABLE meta REPLICA IDENTITY FULL");
+        }
+      }
+      for (const [source, why] of [
+        [{ query: undefined, table: "posts" }, "`follow` works with `query`"],
+        [{ follow: {} }, "`follow` is empty"],
+        [{ follow: { posts: [] } }, "names no column of posts"],
+        [{ follow: { terms: { column: "id", find: "SELECT 1" } } }, "needs {ids}"],
+        [{ query: "missing.sql" }, "cannot read the query in"],
+        [{ follow: { terms: 7 } }, "`follow` needs for each table"],
+      ] as const) {
+        expect(run(served("wrong", source), ["check"], { DATABASE_URL: db.url }).err).toContain(
+          why,
+        );
+      }
+    }, 60_000);
+
     test("the steps of docs/several-tables.md work", async () => {
       const page = fs.readFileSync(
         path.join(import.meta.dir, "../../../docs/several-tables.md"),
@@ -590,64 +676,5 @@ export function tablesSuite(label: string, open: () => Promise<Database>, close:
         ["UPDATE wordpress.wp_terms SET name = 'Cups' WHERE term_id = 6", "Mugs", "Cups"],
       ]);
     }, 90_000);
-
-    test("`check` tells beforehand what is missing", () => {
-      fill();
-      const check = (source: object): Record<string, any> => {
-        const dir = served(`check-${Bun.hash(JSON.stringify(source))}`, source);
-        const r = run(dir, ["check"], { DATABASE_URL: db.url });
-        expect(r.json, r.err).toBeDefined();
-        return { ...r.json.indexes[0], ok: r.json.ok };
-      };
-      const good = check({});
-      expect(good["ok"], JSON.stringify(good)).toBe(true);
-      expect(good["mode"]).toBe("live");
-      expect(good["follow"].problems).toEqual([]);
-      expect(good["follow"].compared_every_seconds).toBe(86_400);
-      expect(good["follow"].one_document_ms).toBeGreaterThan(0);
-      expect(good["follow"].hints).toEqual([expect.stringContaining("terms")]);
-      const problem = (source: object): string => {
-        const got = check(source);
-        expect(got["ok"]).toBe(false);
-        return got["error"] ?? got["follow"].problems.join("\n");
-      };
-      expect(problem({ follow: { ...follow, metas: "post_id" } })).toContain(
-        "metas, which does not exist",
-      );
-      expect(problem({ follow: { ...follow, meta: "id" } })).toContain("the column `id` of");
-      expect(problem({ follow: { meta: "meta_value" } })).toContain(
-        "name the columns that hold `id`",
-      );
-      const broken = { column: "id", find: "SELECT nothing FROM links WHERE term_id IN ({ids})" };
-      expect(problem({ follow: { ...follow, terms: broken } })).toContain("nothing");
-      db.exec("CREATE VIEW seen AS SELECT id FROM posts");
-      expect(problem({ follow: { ...follow, seen: "id" } })).toContain("is a view");
-      const text = pg ? "'post-' || p.id" : "CONCAT('post-', p.id)";
-      const made = query.replace("SELECT p.id,", `SELECT ${text} AS id,`);
-      expect(problem({ query: made })).toMatch(/whole number|name the columns that hold/);
-      if (pg) {
-        db.exec("ALTER TABLE meta REPLICA IDENTITY DEFAULT");
-        try {
-          const why = 'ALTER TABLE "public"."meta" REPLICA IDENTITY FULL';
-          expect(problem({})).toContain(why);
-          const dir = served("blind");
-          expect(run(dir, ["serve"], { DATABASE_URL: db.url }).err).toContain(why);
-        } finally {
-          db.exec("ALTER TABLE meta REPLICA IDENTITY FULL");
-        }
-      }
-      for (const [source, why] of [
-        [{ query: undefined, table: "posts" }, "`follow` works with `query`"],
-        [{ follow: {} }, "`follow` is empty"],
-        [{ follow: { posts: [] } }, "names no column of posts"],
-        [{ follow: { terms: { column: "id", find: "SELECT 1" } } }, "needs {ids}"],
-        [{ query: "missing.sql" }, "cannot read the query in"],
-        [{ follow: { terms: 7 } }, "`follow` needs for each table"],
-      ] as const) {
-        expect(run(served("wrong", source), ["check"], { DATABASE_URL: db.url }).err).toContain(
-          why,
-        );
-      }
-    }, 60_000);
   });
 }

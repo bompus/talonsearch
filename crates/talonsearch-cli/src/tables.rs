@@ -256,7 +256,7 @@ impl Database {
         let can_ask = problems.is_empty();
         problems.extend(self.missing_rights(&tables)?);
         let mut hints = Vec::new();
-        let query = inner_query(src.query.as_deref().unwrap_or_default());
+        let query = inner_query(src.query.as_deref().unwrap_or_default(), self.dialect());
         let words = |c: char| !(c.is_alphanumeric() || c == '_' || c == '$');
         let named: Vec<String> = query.split(words).map(str::to_lowercase).collect();
         for (schema, table) in self.list_tables()?.into_keys() {
@@ -404,7 +404,7 @@ pub(crate) fn followed_query(
     let age = compared.ok().and_then(|at| SystemTime::now().duration_since(at).ok());
     Ok(FollowedQuery {
         engine: Arc::clone(&l.engine),
-        query: inner_query(l.source.query.as_deref().unwrap_or_default()).to_owned(),
+        query: inner_query(l.source.query.as_deref().unwrap_or_default(), db.dialect()).to_owned(),
         dialect: db.dialect(),
         tables: db.followed(&l.source)?,
         compare: compare(db.clone(), l.clone(), data_dir.to_owned(), group.to_owned(), oid),
