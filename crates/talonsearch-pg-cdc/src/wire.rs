@@ -590,10 +590,22 @@ fn ask<T>(
     Ok(answer)
 }
 
+/// The same for what a server knows at once, so that one that says nothing more is not waited for.
+fn ask_soon<T>(
+    cfg: &PgReplConfig,
+    within: Duration,
+    question: impl FnOnce(&mut PgStream) -> io::Result<T>,
+) -> io::Result<T> {
+    ask(cfg, |stream| {
+        stream.set_read_timeout(Some(within))?;
+        let answer = question(stream)?;
+        stream.set_read_timeout(None)?;
+        Ok(answer)
+    })
+}
+
 fn open_session(cfg: &PgReplConfig, writable: bool) -> io::Result<PgStream> {
     let mut stream = connect_pg(cfg, false)?;
-    // A query may think for longer than the replication read timeout before its first row.
-    stream.set_read_timeout(None)?;
     if let Some(want) = &cfg.expect_server {
         expect_server(&mut stream, IDENTIFY_BY_QUERY, want).map_err(|e| missing_right(cfg, e))?;
     }
@@ -605,6 +617,8 @@ fn open_session(cfg: &PgReplConfig, writable: bool) -> io::Result<PgStream> {
             )));
         }
     }
+    // A query may think for longer than that before its first row.
+    stream.set_read_timeout(None)?;
     Ok(stream)
 }
 
@@ -1169,7 +1183,7 @@ fn expect_server(stream: &mut PgStream, sql: &str, want: &ServerIdentity) -> io:
 /// Fails when the kept session is with another server than the one that is expected now.
 pub fn check_kept_session(cfg: &PgReplConfig) -> io::Result<()> {
     let Some(want) = &cfg.expect_server else { return Ok(()) };
-    ask(cfg, |stream| expect_server(stream, IDENTIFY_BY_QUERY, want))
+    ask_soon(cfg, READ_TIMEOUT, |stream| expect_server(stream, IDENTIFY_BY_QUERY, want))
         .map_err(|e| missing_right(cfg, e))
 }
 
@@ -1213,12 +1227,14 @@ const LOG_END: &str = "SELECT pg_current_wal_insert_lsn()::text";
 
 /// The end of the server's change log. Everything a query could have read lies before it.
 pub fn log_end(cfg: &PgReplConfig) -> io::Result<u64> {
-    let mut end = 0;
-    query_rows(cfg, LOG_END, false, |_, row| {
-        end = slot_position_of(row)?;
-        Ok(())
-    })?;
-    Ok(end)
+    log_end_within(cfg, READ_TIMEOUT)
+}
+
+fn log_end_within(cfg: &PgReplConfig, within: Duration) -> io::Result<u64> {
+    ask_soon(cfg, within, |stream| {
+        let rows = walsender_rows(stream, LOG_END)?;
+        slot_position_of(rows.into_iter().next().unwrap_or_default())
+    })
 }
 
 /// `true` when the slot was dropped, recreated or invalidated, so the tables must be read again.
@@ -1415,6 +1431,67 @@ fn run_replication_session(
 mod tests {
     use super::*;
     use std::path::Path;
+
+    /// A server that answers so many questions and then says nothing more, with its connections still open.
+    fn silent_after(answers: usize) -> PgReplConfig {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let mut left = answers;
+            let mut open = Vec::new();
+            for client in listener.incoming() {
+                let mut client = client.unwrap();
+                let mut len = [0; 4];
+                client.read_exact(&mut len).unwrap();
+                let mut startup = vec![0; u32::from_be_bytes(len) as usize - 4];
+                client.read_exact(&mut startup).unwrap();
+                let ready = b"Z\0\0\0\x05I";
+                client.write_all(b"R\0\0\0\x08\0\0\0\0").unwrap();
+                client.write_all(ready).unwrap();
+                let mut head = [0; 5];
+                while left > 0 && client.read_exact(&mut head).is_ok() {
+                    let len = u32::from_be_bytes(head[1..].try_into().unwrap());
+                    let mut text = vec![0; len as usize - 4];
+                    client.read_exact(&mut text).unwrap();
+                    left -= 1;
+                    if text.starts_with(b"SELECT") {
+                        client.write_all(b"D\0\0\0\x0e\0\x01\0\0\0\x040/1F").unwrap();
+                    }
+                    client.write_all(ready).unwrap();
+                }
+                open.push(client);
+            }
+        });
+        PgReplConfig {
+            host: "127.0.0.1".into(),
+            port,
+            user: "u".into(),
+            password: None,
+            database: "d".into(),
+            slot: "s".into(),
+            publication: "p".into(),
+            ssl_mode: SslMode::Disable,
+            ssl_root_cert: None,
+            expect_server: None,
+            kept: Some(Arc::default()),
+        }
+    }
+
+    #[test]
+    fn a_server_that_says_nothing_more_is_not_waited_for() {
+        // It has answered the start of a session, and in the second round one question more.
+        for answered in [0, 1] {
+            let cfg = silent_after(1 + answered);
+            let ask = || log_end_within(&cfg, Duration::from_millis(200));
+            for _ in 0..answered {
+                assert_eq!(ask().unwrap(), 0x1F);
+            }
+            let started = Instant::now();
+            let e = ask().unwrap_err();
+            assert!(is_retryable_stream_error(&e), "{e}");
+            assert!(started.elapsed() < Duration::from_secs(5));
+        }
+    }
 
     #[test]
     fn standby_names_are_read_as_the_server_does() {
