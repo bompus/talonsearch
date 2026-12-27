@@ -4,7 +4,7 @@ use crate::checked::{whole, Checked};
 use crate::memtable::{read_logged, read_wal, Logged};
 use crate::segment::{is_of_later_version, StoredSegment};
 use crate::shm::ShmReader;
-use crate::{load_tombstone_file, Access, DocInput, DocMapper, EngineCore, IndexSchema};
+use crate::{load_tombstone_file, log_path, Access, DocInput, DocMapper, EngineCore, IndexSchema};
 use rayon::prelude::*;
 use roaring::RoaringBitmap;
 use std::io::{self, ErrorKind, Write};
@@ -190,12 +190,13 @@ impl StoredDocs {
         } else {
             EngineCore::wal_end(root_dir, manifest.generation, access)
         };
-        let raw = read_wal(&root_dir.join("l0.wal"), 0, end)?;
+        let log = log_path(root_dir, manifest.generation);
+        let raw = read_wal(&log, 0, end)?;
         let sure = access.published(manifest.generation);
         let Logged { docs, problems: more } = read_logged(&raw, sure);
         problems.extend(more);
         // With that number, `read_logged` knows.
-        if sure.is_none() && !root_dir.join("l0.wal").exists() {
+        if sure.is_none() && !log.exists() {
             problems.push("there is no l0.wal, which every index has; if it had documents, they are missing here, or are the version before".to_owned());
         }
         for (segment, dead) in &mut segments {

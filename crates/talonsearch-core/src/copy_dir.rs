@@ -710,7 +710,7 @@ mod tests {
     use crate::maintenance::tests::fail_sync_after;
     use crate::parser::parse_query;
     use crate::segment::SEGMENT_FILES;
-    use crate::{DocInput, TalonEngine, KEEP_FOR};
+    use crate::{DocInput, StoredDocs, TalonEngine, KEEP_FOR};
     use std::time::Duration;
 
     const COPY: u64 = 7;
@@ -1579,6 +1579,30 @@ mod tests {
                 assert_eq!(copy.log_position().unwrap().0, position.0, "it is another log");
             }
         }
+    }
+
+    /// A copy has a log with a name of its own.
+    #[test]
+    fn an_export_of_a_copy_has_what_is_only_in_its_log() {
+        let dir = scratch("exported");
+        let (at, to) = (dir.0.join("leader"), dir.0.join("copy"));
+        let leader = TalonEngine::create_empty(&at, IndexSchema::default()).unwrap();
+        leader.ingest_segment_from_docs(&docs(0..20, 1), 1).unwrap();
+        leader.upsert_batch_live(docs(10..30, 2)).unwrap();
+        let mut copy = CopyDir::open(&to).unwrap();
+        pull(&leader, &mut copy, &mut { usize::MAX }).unwrap();
+        let exported = |dir: &Path| {
+            let stored = StoredDocs::open(dir).unwrap();
+            assert_eq!(stored.problems(), [""; 0]);
+            let mut all = Vec::new();
+            stored.each(|doc| doc.map(|doc| all.push(doc))).unwrap();
+            all.sort_unstable_by_key(|doc| doc.id);
+            all
+        };
+        assert_eq!(exported(&to), exported(&at));
+        assert_eq!(exported(&to)[25], doc(25, 2));
+        drop(copy);
+        assert_eq!(exported(&to).len(), 30);
     }
 
     /// Stopped after each step of the first copy, before there is anything to search.
