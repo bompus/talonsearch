@@ -15,7 +15,7 @@ use crate::mapping::xxh64;
 use crate::segment::SEGMENT_FILES;
 #[cfg(unix)]
 use memmap2::Advice;
-use memmap2::Mmap;
+use memmap2::{Mmap, MmapMut};
 use rayon::prelude::*;
 use std::fmt;
 use std::fs::{self, File};
@@ -171,15 +171,26 @@ impl SegmentSums {
         Arc::clone(&self.damaged)
     }
 
-    /// Opens a file of the segment. One with a wrong length opens too if a merge makes it again without
+    /// Opens a file of the segment. One that is missing or has a wrong length opens too if a merge makes it again without
     /// reading it, and then every read of it fails. So does `docstore.bin`, whose blocks fail one by one.
     pub(crate) fn file(&self, dir: &Path, name: &'static str) -> io::Result<Checked> {
         let at = SEGMENT_FILES.iter().position(|&n| n == name);
         let known = self.files.as_ref().and_then(|files| files.get(at?));
         let path = dir.join(name);
+        // Segments of earlier versions do not say whether they had a dictionary for the documents.
+        let was_there = known.map_or(name != "docstore.dict", |known| known.len != NO_FILE);
+        let mut missing = None;
         let mmap = match File::open(&path) {
             #[expect(unsafe_code, reason = "read-only mmap of an immutable segment file")]
             Ok(file) => unsafe { Mmap::map(&file)? },
+            Err(e) if e.kind() == io::ErrorKind::NotFound && was_there => {
+                let why = said(&self.segment, name, &self.damaged, "it is missing");
+                if name != DOCUMENTS && !comes_from_documents(name) {
+                    return Err(why.into());
+                }
+                missing = Some(why);
+                MmapMut::map_anon(0)?.make_read_only()?
+            }
             Err(e) => return Err(io::Error::new(e.kind(), format!("{}: {e}", path.display()))),
         };
         let mut file = Checked {
@@ -193,9 +204,9 @@ impl SegmentSums {
             segment: self.segment.clone(),
             name,
             damaged: Arc::clone(&self.damaged),
-            broken: None,
+            broken: missing,
         };
-        if known.is_some_and(|known| known.len != file.mmap.len() as u64) {
+        if file.broken.is_none() && known.is_some_and(|known| known.len != file.mmap.len() as u64) {
             let why = file.why("it has another length than was written");
             // Each block of documents is found and checked by itself.
             if name != DOCUMENTS {
@@ -211,12 +222,6 @@ impl SegmentSums {
     /// Whether there are checksums. Segments of earlier versions have none.
     pub(crate) const fn are_there(&self) -> bool {
         self.files.is_some()
-    }
-
-    /// Whether the segment has this file, as far as its checksums say.
-    pub(crate) fn has(&self, name: &str) -> Option<bool> {
-        let at = SEGMENT_FILES.iter().position(|&n| n == name)?;
-        self.files.as_ref()?.get(at).map(|file| file.len != NO_FILE)
     }
 }
 
@@ -406,6 +411,9 @@ impl Checked {
 
     /// The whole file.
     pub(crate) fn all(&self) -> Result<&[u8], Damaged> {
+        if let Some(why) = &self.broken {
+            return Err(why.clone());
+        }
         self.try_slice(0, self.len())
     }
 

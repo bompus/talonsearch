@@ -590,3 +590,49 @@ fn a_segment_that_lost_its_checksums_is_damaged_and_an_older_one_is_not() {
     drop(engine);
     std::fs::remove_dir_all(&root).unwrap();
 }
+
+#[test]
+fn a_missing_file_is_damage_and_a_merge_makes_it_again() {
+    // Each with a search that needs it.
+    for (name, q, hits) in [
+        ("dict.zst", "mug", 8),
+        ("infix.zst", "*auce*", 16),
+        ("postings.bin", "saucers", 16),
+        ("title_positions.bin", "\"mug 3\"", 1),
+        ("roaring.bin", "tenants", 1),
+    ] {
+        let (root, segment, docs) = undamaged("missing");
+        std::fs::remove_file(segment.join(name)).unwrap();
+        let engine = TalonEngine::open(&root).unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert_eq!(engine.get_doc(3).unwrap().unwrap().title, "mug 3", "{name}");
+        let asked = match q {
+            "tenants" => json!({ "q": "*", "filter": { "tenant_id": 3 } }),
+            _ => json!({ "q": q }),
+        };
+        let said = damage(engine.search(&ask(&engine, asked.clone())), name);
+        assert!(said.contains(name) && said.contains("compact the index"), "{said}");
+        engine.compact(1).unwrap();
+        assert_eq!(engine.search(&ask(&engine, asked)).unwrap().total_hits, hits, "{name}");
+        assert_eq!(engine.get_doc(16).unwrap().unwrap().title, docs[15].title);
+        drop(engine);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+    for name in ["meta.json", "docids.bin", "docstore.idx", "docstore.dict", "deleted"] {
+        let (root, segment, docs) = undamaged("missing");
+        let mut file = segment.join(name);
+        if name == "deleted" {
+            let engine = TalonEngine::open(&root).unwrap();
+            engine.upsert(docs[..1].to_vec()).unwrap();
+            engine.flush_l0(1).unwrap();
+            let all = std::fs::read_dir(&root).unwrap().map(|e| e.unwrap().path());
+            let is_it = |p: &PathBuf| p.file_name().unwrap().to_str().unwrap().starts_with("tomb_");
+            file = all.into_iter().find(is_it).unwrap();
+        }
+        if name != "docstore.dict" || file.exists() {
+            std::fs::remove_file(&file).unwrap();
+            let said = damage(TalonEngine::open(&root), name);
+            assert!(said.contains("it is missing"), "{said}");
+        }
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+}

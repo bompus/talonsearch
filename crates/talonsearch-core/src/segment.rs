@@ -3102,12 +3102,7 @@ impl MmapSegment {
         let roaring_file = open("roaring.bin")?;
         let docstore_dict_file = match open("docstore.dict") {
             Ok(file) => (!file.is_empty()).then_some(file),
-            Err(e)
-                if e.kind() == io::ErrorKind::NotFound
-                    && sums.has("docstore.dict") != Some(true) =>
-            {
-                None
-            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
             Err(e) => return Err(e),
         };
         let docstore_idx = MmapDocstoreIndex::open(open("docstore.idx")?)?;

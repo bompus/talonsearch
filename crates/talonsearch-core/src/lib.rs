@@ -351,11 +351,14 @@ fn load_tombstone_file(root_dir: &Path, rel: Option<&str>) -> std::io::Result<Ro
     let Some(name) = rel else {
         return Ok(RoaringBitmap::new());
     };
-    let bytes = fs::read(root_dir.join(name))?;
     let wrong = |e: &dyn std::fmt::Display| {
         Damaged::new(format!(
             "{name} is damaged ({e}), so deleted documents would be found again; restore the index from a backup, or build it again"
         ))
+    };
+    let bytes = match fs::read(root_dir.join(name)) {
+        Err(e) if e.kind() == ErrorKind::NotFound => return Err(wrong(&"it is missing").into()),
+        read => read?,
     };
     if let Some((rest, sum)) = bytes.split_last_chunk::<4>() {
         let docs = rest.strip_suffix(&TOMBSTONE_SUM);
