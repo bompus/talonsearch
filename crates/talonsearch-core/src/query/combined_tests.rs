@@ -1502,6 +1502,9 @@ fn a_word_in_two_places_is_corrected_whichever_comes_first() {
             ("(@body manadger) OR (manadger -\"old draft\")", true, &[2]),
             ("(manadger -\"old draft\") OR (@body manadger -(@title draft))", false, &[]),
             ("(@body manadger -(@title draft)) OR (manadger -\"old draft\")", false, &[]),
+            ("(zz -(attendance)) OR @body atendance", true, &[1]),
+            ("@body atendance -(@title attendance)", true, &[1]),
+            ("atendance -attendance", false, &[]),
         ] {
             let req = SearchRequest { correct_typos: true, ..parse_query(query, 10) };
             let found = engine.search(&req).unwrap();

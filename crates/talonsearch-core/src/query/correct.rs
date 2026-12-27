@@ -110,9 +110,9 @@ pub(super) fn corrections(
     let mut places: FxHashMap<String, usize> = FxHashMap::default();
     let mut typed: Vec<&String> = Vec::new();
     plain_words(&req.query, false, &mut Vec::new(), &mut |words, fields, is_excluded, none| {
-        if is_excluded {
-            taken.extend(words.iter().map(|w| analyzer.stem_owned(w)));
-        } else {
+        // An exclusion in some fields or in one group forbids no word elsewhere: the documents it leaves out
+        // do not count.
+        if !is_excluded {
             typed.extend(words);
             for word in words {
                 let (text, scope) = (lowercase(word), (fields, none[outermost.len()..].to_vec()));
