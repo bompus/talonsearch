@@ -123,15 +123,27 @@ const fn mask_of([title, code, body]: [bool; 3]) -> FieldMask {
     }
 }
 
-/// Whether `text` is a search as people have always typed it: words, or a phrase, or `*parts*`, and
-/// excluded words. Brackets are punctuation there, as in `f(x)`, and so are quotes inside a word after
-/// a phrase. A group or a phrase that is left out makes a text more than that.
-fn is_simple(text: &str, phrase_first: bool) -> bool {
+/// What the brackets of a text are.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Brackets {
+    /// Punctuation, as in `f(x)`.
+    Marks,
+    /// Groups, if each has a partner. If not, all are punctuation, as in `overtime|(paid`.
+    Paired,
+    /// The same, but only those right after a minus are groups, as in `(paid) -(leave)`.
+    Excluded,
+    Groups,
+}
+
+/// How to read `text`. A search as people have always typed it is words, or a phrase, or `*parts*`, and
+/// excluded words, and quotes inside a word after a phrase are punctuation there. Its brackets are groups
+/// only beside `AND` and `OR` and right after a minus. In a text that is more than that they always are.
+fn brackets_of(text: &str, phrase_first: bool) -> Brackets {
     if text.matches('"').count() % 2 == 1 {
-        return false;
+        return Brackets::Groups;
     }
     let (mut and, mut or, mut brackets, mut not) = (false, false, false, false);
-    let mut in_group = false;
+    let mut excludes_group = false;
     let (mut words, mut signs, mut parts, mut stars) = (false, false, false, false);
     for token in text.split_whitespace() {
         and |= token == "AND";
@@ -148,35 +160,73 @@ fn is_simple(text: &str, phrase_first: bool) -> bool {
             || token.contains('~')
             || (!phrase_first && token.contains('"'))
         {
-            return false;
-        }
-        let (opened, closed) = (token.matches('(').count(), token.matches(')').count());
-        if in_group && closed > opened {
-            return false;
+            return Brackets::Groups;
         }
         if excluded {
             let bare = token.trim_start_matches('-');
             if token.contains('*') || bare.starts_with('"') {
-                return false;
+                return Brackets::Groups;
             }
-            in_group |= bare.starts_with('(') && opened > closed;
+            // `-(memo form)`, and `-(draft|memo)`, however they are spaced.
+            excludes_group |= bare.starts_with('(');
         } else if phrase_first {
-            return false;
+            return Brackets::Groups;
         } else {
             for piece in token.split('|').filter(|t| !t.is_empty()) {
                 match piece.strip_prefix('*').map(|t| t.strip_suffix('*')) {
                     Some(Some(_)) => parts = true,
                     Some(None) if piece == "*" => stars = true,
-                    _ if piece.contains('*') => return false,
+                    _ if piece.contains('*') => return Brackets::Groups,
                     _ if piece.contains(char::is_alphanumeric) => words = true,
                     _ => signs = true,
                 }
             }
         }
-        brackets |= token.starts_with('(') || (token.ends_with(')') && !token.contains('('));
+        let has_bracket = |t: &str| t.starts_with('(') || (t.ends_with(')') && !t.contains('('));
+        brackets |= token.split('|').any(has_bracket);
     }
     let mixed = and && or || words && stars || parts && (words || signs || stars);
-    !(mixed || (and || or) && (brackets || phrase_first))
+    if mixed || (and || or) && phrase_first {
+        Brackets::Groups
+    } else if (and || or) && (brackets || excludes_group) {
+        Brackets::Paired
+    } else if excludes_group {
+        Brackets::Excluded
+    } else {
+        Brackets::Marks
+    }
+}
+
+/// Takes out the brackets that are not right after a minus or `NOT`. All have partners.
+fn keep_excluded(pieces: &mut Vec<Piece<'_>>) {
+    let mut kept = Vec::new();
+    let mut after_not = false;
+    pieces.retain(|piece| {
+        let stays = match piece.sign {
+            Sign::Open => {
+                kept.push(after_not);
+                after_not
+            }
+            Sign::Close => kept.pop().unwrap_or(false),
+            _ => true,
+        };
+        after_not = matches!(piece.sign, Sign::Not { .. });
+        stays
+    });
+}
+
+/// Whether a bracket has no partner.
+fn has_lone_bracket(pieces: &[Piece<'_>]) -> bool {
+    let mut open = 0;
+    for piece in pieces {
+        match piece.sign {
+            Sign::Open => open += 1,
+            Sign::Close if open == 0 => return true,
+            Sign::Close => open -= 1,
+            _ => {}
+        }
+    }
+    open > 0
 }
 
 struct Lexer<'q, 'f> {
@@ -840,8 +890,20 @@ pub(crate) fn read<'q>(text: &'q str, names: &dyn FieldNames) -> Read<'q> {
     }
     let rest = &text[lexer.at..];
     let phrase_first = rest.starts_with('"') && lexer.phrase(rest);
-    lexer.grouped = !is_simple(&text[lexer.at..], phrase_first);
+    let brackets = brackets_of(&text[lexer.at..], phrase_first);
+    lexer.grouped = brackets != Brackets::Marks;
+    let (start, first) = (lexer.at, lexer.pieces.len());
+    let note = lexer.first_note.take();
     lexer.run();
+    let needs_pairs = matches!(brackets, Brackets::Paired | Brackets::Excluded);
+    if needs_pairs && has_lone_bracket(&lexer.pieces) {
+        lexer.pieces.truncate(first);
+        (lexer.at, lexer.first_note, lexer.grouped) = (start, None, false);
+        lexer.run();
+    } else if brackets == Brackets::Excluded {
+        keep_excluded(&mut lexer.pieces);
+    }
+    lexer.first_note = note.or(lexer.first_note);
     let Lexer { mut pieces, mut first_note, .. } = lexer;
 
     let is_field = |p: &Piece<'_>| matches!(p.sign, Sign::Fields(_));
@@ -1123,6 +1185,12 @@ mod tests {
             "e-mail (draft) 50% me@example.com",
             "note:mug -e-mail",
             "(paid leave",
+            "handbook -(staff",
+            "-(old draft policy",
+            "overtime|(paid",
+            "a|(paid|x",
+            "@title red -(blue)) mug",
+            "-(old) -(draft  or",
         ] {
             assert_eq!(check(query, &mapper), Ok(()), "{query}");
         }
@@ -1379,5 +1447,127 @@ mod tests {
             assert!(started.elapsed() < Duration::from_secs(5), "{open:?}");
             assert!(depth(&read.tree) > crate::combined::MAX_DEPTH, "{open:?}");
         }
+    }
+
+    /// A random search with its spaces as `gap` gives them, where a space makes no difference: around `|`
+    /// and inside brackets. Between them stand words, patterns and phrases, some left out.
+    fn typed(
+        next: &mut impl FnMut(usize) -> usize,
+        gap: &mut dyn FnMut() -> bool,
+        deep: usize,
+    ) -> String {
+        const PARTS: [&str; 9] =
+            ["red", "mug", "red", "blue", "mu*", "*lu*", "\"red mug\"", "mgu~1", "tin"];
+        const JOINS: [&str; 5] = [" ", " ", "|", " AND ", " OR "];
+        let space = |yes: bool| if yes { " " } else { "" };
+        let join = JOINS[next(JOINS.len())];
+        let mut out = String::new();
+        for i in 0..=next(3) {
+            if i > 0 && join == "|" {
+                let (before, after) = (gap(), gap());
+                out = out + space(before) + "|" + space(after);
+            } else if i > 0 {
+                out += join;
+            }
+            if deep < 2 && next(3) == 0 {
+                let inner = typed(next, gap, deep + 1);
+                let (first, last) = (gap(), gap());
+                out = out + "(" + space(first) + &inner + space(last) + ")";
+            } else {
+                out += PARTS[next(PARTS.len())];
+            }
+        }
+        for _ in 0..next(3).saturating_sub(1) {
+            let sign = ["-", "NOT "][next(2)];
+            out = out + [" ", " AND "][usize::from(join == " AND ")] + sign;
+            if deep < 2 && next(2) == 0 {
+                let inner = typed(next, gap, deep + 1);
+                let (first, last) = (gap(), gap());
+                out = out + "(" + space(first) + &inner + space(last) + ")";
+            } else {
+                out += PARTS[next(PARTS.len())];
+            }
+        }
+        out
+    }
+
+    /// Whether a search made of the parts of `typed` finds a document with these of `red`, `mug`, `blue`,
+    /// `tin` and `"red mug"`.
+    fn finds(query: &QueryKind, has: &impl Fn(&str) -> bool) -> bool {
+        let is = |q: &QueryKind| finds(q, has);
+        match query {
+            QueryKind::MatchAll => true,
+            QueryKind::Terms { terms, require_all: true, .. } => {
+                !terms.is_empty() && terms.iter().all(|t| has(t))
+            }
+            QueryKind::Terms { terms, .. } => terms.iter().any(|t| has(t)),
+            QueryKind::Phrase { .. } => has("red mug"),
+            QueryKind::Prefix { .. } | QueryKind::Fuzzy { .. } => has("mug"),
+            QueryKind::Infix { .. } | QueryKind::InfixTerms { .. } => has("blue"),
+            QueryKind::Combined { all, any, none, .. } => {
+                all.iter().all(is) && (any.is_empty() || any.iter().any(is)) && !none.iter().any(is)
+            }
+        }
+    }
+
+    /// Which of all such documents a text finds.
+    fn found(text: &str) -> Vec<usize> {
+        let read = read(text, &BuiltIn);
+        let words = ["red", "mug", "blue", "tin", "red mug"];
+        let is_found = |doc: &usize| {
+            let has =
+                |w: &str| words.iter().zip(0..).any(|(have, i)| *have == w && doc >> i & 1 == 1);
+            finds(&read.tree, &has) && !read.exclude_terms.iter().any(|t| has(t))
+        };
+        (0..1 << words.len()).filter(is_found).collect()
+    }
+
+    #[test]
+    fn spaces_around_a_sign_change_nothing() {
+        let mapper = DocMapper::new(&IndexSchema::default());
+        for same in [
+            ["handbook -(draft|memo)", "handbook -(draft | memo)", "handbook -(draft OR memo)"],
+            ["a NOT (b|c)", "a NOT ( b |c )", "a -(b OR c)"],
+            ["(a|b) c*", "( a | b ) c*", "(a OR b) c*"],
+            ["a (b -(c))", "a ( b -( c ) )", "a b -c"],
+            ["(a -(b c)) d", "( a NOT ( b c ) ) d", "a d -b -c"],
+        ] {
+            for text in same {
+                assert_eq!(shown(text), shown(same[2]), "{text}");
+                assert_eq!(check(text, &mapper), Ok(()), "{text}");
+            }
+        }
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut compared = 0;
+        for _ in 0..60_000 {
+            let seed = state;
+            let mut texts = Vec::new();
+            // The same search with all spaces, with none, and with some.
+            for kind in 0..3 {
+                state = seed;
+                let mut next = |n: usize| {
+                    state ^= state << 13;
+                    state ^= state >> 7;
+                    state ^= state << 17;
+                    (state >> 8) as usize % n
+                };
+                let mut some = seed;
+                let mut gap = || {
+                    some = some.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                    kind == 0 || kind == 2 && some >> 40 & 1 == 1
+                };
+                texts.push(typed(&mut next, &mut gap, 0));
+            }
+            if check(&texts[0], &mapper).is_err() {
+                assert!(texts.iter().all(|t| check(t, &mapper).is_err()), "{texts:?}");
+                continue;
+            }
+            compared += 1;
+            for text in &texts[1..] {
+                assert_eq!(found(text), found(&texts[0]), "{text} {}", texts[0]);
+                assert_eq!(check(text, &mapper), Ok(()), "{text}");
+            }
+        }
+        assert!(compared > 20_000, "{compared}");
     }
 }
