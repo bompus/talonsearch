@@ -230,6 +230,8 @@ func newCompleteRequest(op, query string, opts *CompleteOptions) completeRequest
 
 // SearchHit is one ranked result returned by Search or MultiSearch.
 type SearchHit struct {
+	// Index is the name of the index that the hit is from. It is set by a search of several indexes.
+	Index string
 	// ID is the document's integer ID, or 0 on an index with string IDs.
 	ID uint64
 	// Key is the document's ID on an index with string IDs.
@@ -248,6 +250,7 @@ type SearchHit struct {
 // UnmarshalJSON accepts integer and string IDs.
 func (h *SearchHit) UnmarshalJSON(b []byte) error {
 	var w struct {
+		Index       string          `json:"index"`
 		ID          json.RawMessage `json:"id"`
 		Score       float32         `json:"score"`
 		Snippet     string          `json:"snippet"`
@@ -258,7 +261,7 @@ func (h *SearchHit) UnmarshalJSON(b []byte) error {
 	if err := json.Unmarshal(b, &w); err != nil {
 		return err
 	}
-	*h = SearchHit{Score: w.Score, Snippet: w.Snippet, HighlightedTitle: w.Title, RawDoc: w.Doc, Explanation: w.Explanation}
+	*h = SearchHit{Index: w.Index, Score: w.Score, Snippet: w.Snippet, HighlightedTitle: w.Title, RawDoc: w.Doc, Explanation: w.Explanation}
 	if len(w.ID) > 0 && w.ID[0] == '"' {
 		if err := json.Unmarshal(w.ID, &h.Key); err != nil {
 			return err
@@ -278,13 +281,14 @@ func (h *SearchHit) UnmarshalJSON(b []byte) error {
 // MarshalJSON writes the hit in the shape the server sends.
 func (h SearchHit) MarshalJSON() ([]byte, error) {
 	w := struct {
+		Index       string          `json:"index,omitempty"`
 		ID          any             `json:"id"`
 		Score       float32         `json:"score"`
 		Snippet     string          `json:"snippet,omitempty"`
 		Title       string          `json:"highlighted_title,omitempty"`
 		Doc         any             `json:"doc,omitempty"`
 		Explanation json.RawMessage `json:"explanation,omitempty"`
-	}{ID: h.ID, Score: h.Score, Snippet: h.Snippet, Title: h.HighlightedTitle, Explanation: h.Explanation}
+	}{Index: h.Index, ID: h.ID, Score: h.Score, Snippet: h.Snippet, Title: h.HighlightedTitle, Explanation: h.Explanation}
 	if h.Key != "" {
 		w.ID = h.Key
 	}

@@ -1,3 +1,4 @@
+import json
 import os
 import re
 import socket
@@ -10,6 +11,7 @@ import unittest
 from array import array
 from pathlib import Path
 from types import MappingProxyType
+from typing import Any
 from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -18,6 +20,7 @@ sys.path.insert(0, str(REPO_ROOT / "packages" / "python" / "src"))
 from talonsearch import TalonHttpClient, TalonHttpError, TalonNativeIndex, native  # noqa: E402
 
 
+SEVERAL = json.loads((REPO_ROOT / "conformance" / "several-indexes.json").read_text("utf-8"))
 PRODUCTS = {
     "fields": {
         "id": "uuid",
@@ -302,6 +305,56 @@ class TalonPythonClientTest(unittest.TestCase):
                 client.health()
             thread.join(5)
 
+    def exercise_several(self, search: Any, complete: Any, is_http: bool) -> None:
+        """Runs the table of tests that all clients share."""
+
+        def error_of(call: Any, *args: Any, **kwargs: Any) -> str:
+            with self.assertRaises((RuntimeError, ValueError)) as caught:
+                call(*args, **kwargs)
+            return str(caught.exception)
+
+        for case in SEVERAL["searches"] + SEVERAL["completions"]:
+            names, options = case["indexes"], case.get("options", {})
+            if not is_http and "gone" in names:
+                continue
+            with self.subTest(case=case, is_http=is_http):
+                is_search = case in SEVERAL["searches"]
+                query = case.get("query") or case["q"]
+                call = search if is_search else complete
+                if "error" in case:
+                    self.assertIn(case["error"], error_of(call, names, query, **options))
+                    continue
+                found = call(names, query, **options)
+                if not is_search:
+                    self.assertEqual(found, case["completions"])
+                    continue
+                hits = found["hits"]
+                self.assertEqual([[h["index"], h["id"]] for h in hits], case["hits"])
+                self.assertEqual(found["total_hits"], case.get("total", len(hits)))
+                self.assertEqual(found.get("corrected"), case.get("corrected"))
+                self.assertEqual(hits[0].get("highlighted_title"), case.get("title"))
+        self.assertIn("limt", error_of(search, ["y2025"], "overtime", limt=3))
+
+    def test_several_native(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="talon_py_several_") as tmp:
+            opened = {}
+            for name, index in SEVERAL["indexes"].items():
+                opened[name] = TalonNativeIndex.create_empty(Path(tmp) / name, schema=index["schema"])
+                opened[name].upsert(index["docs"])
+
+            def named(names: list[str]) -> dict[str, TalonNativeIndex]:
+                return {name: opened[name] for name in names}
+
+            self.exercise_several(
+                lambda names, q, **o: TalonNativeIndex.search_indexes(named(names), q, **o),
+                lambda names, q, **o: TalonNativeIndex.complete_indexes(named(names), q, **o),
+                is_http=False,
+            )
+            for index in opened.values():
+                index.close()
+            with self.assertRaisesRegex(RuntimeError, "index 'y2025' has been closed"):
+                TalonNativeIndex.search_indexes(named(["y2025"]), "overtime")
+
     def test_mapped_native(self) -> None:
         with (
             tempfile.TemporaryDirectory(prefix="talon_py_map_") as tmp,
@@ -365,6 +418,17 @@ class TalonPythonClientTest(unittest.TestCase):
                     http.create_index("products", schema=PRODUCTS)
                     self.exercise_mapped(_HttpIndex(http, "products"))
                     http.delete_index("products")
+                    for name, index in SEVERAL["indexes"].items():
+                        http.create_index(name, schema=index["schema"])
+                        http.upsert(name, index["docs"])
+                    for client in (http, uds):
+                        self.exercise_several(
+                            client.search_indexes, client.complete_indexes, is_http=True
+                        )
+                    with self.assertRaises(TypeError):
+                        http.search_indexes("y2025", "overtime")
+                    for name in SEVERAL["indexes"]:
+                        http.delete_index(name)
 
                     up = http.upsert(
                         "articles",

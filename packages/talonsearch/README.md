@@ -2,9 +2,9 @@
 
 Zero-dependency TypeScript client and framework handlers for [TalonSearch](https://github.com/bompus/talonsearch):
 
-- **`TalonHttpClient`** (`talonsearch`) — universal `fetch` over HTTP/1.1 or Bun Unix Domain Sockets (`search`, `searchIds`, `msearch`, `complete`, `getDoc`, `getDocs`, `upsert`, `update`, `sync`, `delete`, `stats`, and `index(name)` to bind one index, typed `TalonHttpError`) with zero native dependencies
+- **`TalonHttpClient`** (`talonsearch`) — universal `fetch` over HTTP/1.1 or Bun Unix Domain Sockets (`search`, `searchIds`, `searchIndexes`, `msearch`, `complete`, `completeIndexes`, `getDoc`, `getDocs`, `upsert`, `update`, `sync`, `delete`, `stats`, and `index(name)` to bind one index, typed `TalonHttpError`) with zero native dependencies
 - **`createTalonHandler` / `createTalonNodeHandler`** (`talonsearch/handler`) — zero-dependency standard Web Fetch handler (Hono, Elysia, `Bun.serve`, Deno, Workers, Next.js, SvelteKit, Remix, Astro, Nitro) and Node.js HTTP wrapper (Express, Fastify, Koa, `node:http`) with server-enforced multi-tenant `authorize` ACL injection
-- **`TalonNativeIndex`** (`talonsearch/native`, **Bun + Node.js**) — in-process embedded mode and hybrid zero-IPC `openReadOnlyLive` shared-memory mode (`state.shm`) running over `bun:ffi` on Bun and zero-dependency Node-API (`process.dlopen`) on Node.js (`openOrCreate`, `createEmpty`, `buildAndOpen`, `open`, `openReadOnlyLive`, `search`, `searchIds`, `msearch`, `complete`, `getDoc`, `getDocs`, `upsert`, `update`, `sync`, `delete`, `fromConfig`), auto-resolving precompiled `@talonsearch/<os>-<arch>` binaries
+- **`TalonNativeIndex`** (`talonsearch/native`, **Bun + Node.js**) — in-process embedded mode and hybrid zero-IPC `openReadOnlyLive` shared-memory mode (`state.shm`) running over `bun:ffi` on Bun and zero-dependency Node-API (`process.dlopen`) on Node.js (`openOrCreate`, `createEmpty`, `buildAndOpen`, `open`, `openReadOnlyLive`, `search`, `searchIds`, `searchIndexes`, `msearch`, `complete`, `completeIndexes`, `getDoc`, `getDocs`, `upsert`, `update`, `sync`, `delete`, `fromConfig`), auto-resolving precompiled `@talonsearch/<os>-<arch>` binaries
 
 ## Install
 

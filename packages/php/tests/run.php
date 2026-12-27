@@ -102,6 +102,36 @@ const PRODUCTS = [
 ];
 
 $repoRoot = dirname(__DIR__, 3);
+$several = json_decode(file_get_contents($repoRoot . '/conformance/several-indexes.json'), true, 32, JSON_THROW_ON_ERROR);
+
+/** Runs the table of tests that all clients share. */
+function exerciseSeveral(array $table, callable $search, callable $complete, string $label): void
+{
+    foreach (['searches' => $search, 'completions' => $complete] as $kind => $call) {
+        foreach ($table[$kind] as $case) {
+            if ($label !== 'HTTP' && in_array('gone', $case['indexes'], true)) {
+                continue;
+            }
+            $what = "{$label}: " . json_encode($case);
+            try {
+                $found = $call($case['indexes'], $case['query'] ?? $case['q'], $case['options'] ?? []);
+            } catch (\RuntimeException | \InvalidArgumentException $e) {
+                assertTrue(isset($case['error']) && str_contains($e->getMessage(), $case['error']), "{$what}: {$e->getMessage()}");
+                continue;
+            }
+            assertTrue(!isset($case['error']), "{$what} is refused");
+            if ($kind === 'completions') {
+                assertTrue($found === $case['completions'], $what);
+                continue;
+            }
+            $hits = $found['hits'];
+            assertTrue(array_map(static fn(array $h): array => [$h['index'], $h['id']], $hits) === $case['hits'], $what);
+            assertTrue($found['total_hits'] === ($case['total'] ?? count($hits)), "{$what}: total");
+            assertTrue(($found['corrected'] ?? null) === ($case['corrected'] ?? null), "{$what}: corrected");
+            assertTrue(($hits[0]['highlighted_title'] ?? null) === ($case['title'] ?? null), "{$what}: title");
+        }
+    }
+}
 $daemonBin = $repoRoot . '/target/release/talonsearchd' . (PHP_OS_FAMILY === 'Windows' ? '.exe' : '');
 $tmpDir = sys_get_temp_dir() . '/talon_php_test_' . getmypid() . '_' . bin2hex(random_bytes(4));
 mkdir($tmpDir, 0777, true);
@@ -264,6 +294,16 @@ try {
 
     $http->createIndex('products', ['schema' => PRODUCTS]);
     exerciseMapped(fn(string $m, mixed ...$a): mixed => $http->{$m}('products', ...$a), 'HTTP');
+    foreach ($several['indexes'] as $name => $index) {
+        $http->createIndex($name, ['schema' => $index['schema']]);
+        $http->upsert($name, $index['docs']);
+    }
+    foreach ([$http, $uds] as $client) {
+        exerciseSeveral($several, $client->searchIndexes(...), $client->completeIndexes(...), 'HTTP');
+    }
+    foreach (array_keys($several['indexes']) as $name) {
+        $http->deleteIndex($name);
+    }
     $http->deleteIndex('products');
 
     // 2. Native ext-ffi live reader synced via state.shm + embedded standalone index
@@ -478,6 +518,22 @@ try {
 
             $products = TalonNativeIndex::openOrCreate($tmpDir . '/products', PRODUCTS);
             exerciseMapped(fn(string $m, mixed ...$a): mixed => $products->{$m}(...$a), 'FFI');
+            $opened = [];
+            foreach ($several['indexes'] as $name => $index) {
+                $opened[$name] = TalonNativeIndex::createEmpty("{$tmpDir}/several-{$name}", $index['schema']);
+                $opened[$name]->upsert($index['docs']);
+            }
+            $named = static fn(array $names): array => array_combine($names, array_map(static fn(string $name): TalonNativeIndex => $opened[$name], $names));
+            exerciseSeveral(
+                $several,
+                static fn(array $names, mixed ...$a): array => TalonNativeIndex::searchIndexes($named($names), ...$a),
+                static fn(array $names, mixed ...$a): array => TalonNativeIndex::completeIndexes($named($names), ...$a),
+                'FFI',
+            );
+            // PHP makes a number of this key.
+            $found = TalonNativeIndex::searchIndexes(['2025' => $opened['y2025']], 'policy');
+            assertTrue($found['hits'][0]['index'] === '2025', 'a name of digits stays a text');
+            array_map(static fn(TalonNativeIndex $index) => $index->close(), $opened);
             $products->close();
 
             $config = $tmpDir . '/talonsearch.json';

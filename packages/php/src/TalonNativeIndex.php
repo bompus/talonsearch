@@ -48,6 +48,7 @@ final class TalonNativeIndex
             uint64_t* out_total
         );
         void* talon_exec_json(TalonEngine* handle, const char* cmd_json);
+        void* talon_exec_json_several(TalonEngine** handles, uint32_t count, const char* cmd_json);
         uint64_t* talon_search_ids(TalonEngine* handle, const char* request_json, uint64_t* out_len);
         void talon_free_ids(uint64_t* ids, uint64_t len);
         void talon_free_str(void* ptr);
@@ -405,6 +406,62 @@ final class TalonNativeIndex
     }
 
     /**
+     * Searches several open indexes as if they were one, for example one for each year. Each hit says which
+     * `index` it is from, by its key in `$indexes`. A filter holds in all of them.
+     *
+     * @param array<string, self> $indexes
+     * @param string|array<string, mixed> $query a search as text, or a structured one: `['kind' => ...]`
+     * @param array<string, mixed> $options those of `search`
+     * @return array<string, mixed>
+     */
+    public static function searchIndexes(array $indexes, string|array $query, array $options = []): array
+    {
+        $request = JsonBatches::severalRequest($query, $options);
+        return self::execSeveral($indexes, ['op' => 'search'] + $request)['search'];
+    }
+
+    /**
+     * Completes the last word of a search from several open indexes. See `complete`.
+     *
+     * @param array<string, self> $indexes
+     * @param array<string, mixed> $options limit (5 when left out, 20 at most), filter
+     * @return list<string>
+     */
+    public static function completeIndexes(array $indexes, string $query, array $options = []): array
+    {
+        $request = JsonBatches::completeRequest($query, $options);
+        return self::execSeveral($indexes, ['op' => 'complete'] + $request)['completions'];
+    }
+
+    /**
+     * @param array<self> $indexes
+     * @param array<string, mixed> $cmd
+     * @return array<string, mixed>
+     */
+    private static function execSeveral(array $indexes, array $cmd): array
+    {
+        if ($indexes === []) {
+            throw new InvalidArgumentException('a search takes 1 to 64 indexes; this one names 0');
+        }
+        $ffi = $indexes[array_key_first($indexes)]->ffi;
+        $handles = $ffi->new('TalonEngine*[' . count($indexes) . ']');
+        $at = 0;
+        foreach ($indexes as $name => $index) {
+            if ($index->handle === null) {
+                throw new RuntimeException("index '{$name}' has been closed");
+            }
+            if ($index->ffi !== $ffi) {
+                throw new InvalidArgumentException("index '{$name}' was opened with another native library");
+            }
+            $handles[$at++] = $index->handle;
+        }
+        // PHP makes numbers of keys such as '2025'.
+        $cmd['indexes'] = array_map(strval(...), array_keys($indexes));
+        $json = json_encode($cmd, JSON_THROW_ON_ERROR);
+        return self::takeAnswer($ffi, $ffi->talon_exec_json_several($handles, $at, $json));
+    }
+
+    /**
      * Adds or replaces documents: one array with string keys, a list, or any iterable such as a
      * generator. Large inputs are written in batches, so an error partway leaves earlier batches
      * written. Returns how many were written.
@@ -556,15 +613,19 @@ final class TalonNativeIndex
     /** @return array<string, mixed> */
     private function execRaw(string $json): array
     {
-        $h = $this->requireHandle();
-        $ptr = $this->ffi->talon_exec_json($h, $json);
+        return self::takeAnswer($this->ffi, $this->ffi->talon_exec_json($this->requireHandle(), $json));
+    }
+
+    /** @return array<string, mixed> */
+    private static function takeAnswer(FFI $ffi, ?CData $ptr): array
+    {
         if ($ptr === null || FFI::isNull($ptr)) {
-            throw new RuntimeException('talon_exec_json returned null');
+            throw new RuntimeException('the native library returned nothing');
         }
         try {
-            $raw = FFI::string($this->ffi->cast('char*', $ptr));
+            $raw = FFI::string($ffi->cast('char*', $ptr));
         } finally {
-            $this->ffi->talon_free_str($ptr);
+            $ffi->talon_free_str($ptr);
         }
         /** @var array<string, mixed> $decoded */
         $decoded = JsonBatches::decode($raw);

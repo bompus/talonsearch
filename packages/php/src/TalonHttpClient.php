@@ -176,6 +176,34 @@ final class TalonHttpClient
     }
 
     /**
+     * Searches several indexes as if they were one, for example one for each year. Each hit says which
+     * `index` it is from. A filter holds in all of them.
+     *
+     * @param list<string> $indexes
+     * @param string|array<string, mixed> $query a search as text, or a structured one: `['kind' => ...]`
+     * @param array<string, mixed> $options those of `search`
+     * @return array<string, mixed>
+     */
+    public function searchIndexes(array $indexes, string|array $query, array $options = []): array
+    {
+        $body = ['indexes' => array_values($indexes)] + JsonBatches::severalRequest($query, $options);
+        return $this->requestJson('POST', '/search', json_encode($body, JSON_THROW_ON_ERROR));
+    }
+
+    /**
+     * Completes the last word of a search from several indexes. See `complete`.
+     *
+     * @param list<string> $indexes
+     * @param array<string, mixed> $options limit (5 when left out, 20 at most), filter
+     * @return list<string>
+     */
+    public function completeIndexes(array $indexes, string $query, array $options = []): array
+    {
+        $body = ['indexes' => array_values($indexes)] + JsonBatches::completeRequest($query, $options);
+        return $this->requestJson('POST', '/complete', json_encode($body, JSON_THROW_ON_ERROR))['completions'];
+    }
+
+    /**
      * Adds or replaces documents: one array with string keys, a list, or any iterable such as a
      * generator. Large inputs are written in batches, so an error partway leaves earlier batches
      * written. Returns how many were written.

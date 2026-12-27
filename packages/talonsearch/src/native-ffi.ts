@@ -49,6 +49,10 @@ export function loadBunBackend(ffi: BunFfi, resolvedPath: string): NativeBackend
       returns: FFIType.u32,
     },
     talon_exec_json: { args: [FFIType.ptr, FFIType.cstring], returns: FFIType.ptr },
+    talon_exec_json_several: {
+      args: [FFIType.ptr, FFIType.u32, FFIType.cstring],
+      returns: FFIType.ptr,
+    },
     talon_search_ids: {
       args: [FFIType.ptr, FFIType.cstring, FFIType.ptr],
       returns: FFIType.ptr,
@@ -59,6 +63,14 @@ export function loadBunBackend(ffi: BunFfi, resolvedPath: string): NativeBackend
   });
 
   const syms = lib.symbols;
+  const takeText = (text: Pointer | bigint | null): string | null => {
+    if (!text) {
+      return null;
+    }
+    const raw = new CString(text).toString();
+    syms.talon_free_str(text);
+    return raw;
+  };
 
   return {
     version: () => new CString(syms.talon_version()).toString(),
@@ -155,12 +167,14 @@ export function loadBunBackend(ffi: BunFfi, resolvedPath: string): NativeBackend
     execJson(handle, command) {
       const resPtr = syms.talon_exec_json(handle as Pointer, ptr(command));
       keepAlive(command);
-      if (!resPtr) {
-        return null;
-      }
-      const raw = new CString(resPtr).toString();
-      syms.talon_free_str(resPtr);
-      return raw;
+      return takeText(resPtr);
+    },
+    execJsonSeveral(handles, command) {
+      const list = new BigUint64Array(new ArrayBuffer(handles.length * 8));
+      list.set(handles.map((handle) => BigInt(handle as Pointer)));
+      const resPtr = syms.talon_exec_json_several(ptr(list), handles.length, ptr(command));
+      keepAlive(command, new Uint8Array(list.buffer));
+      return takeText(resPtr);
     },
     searchIds(handle, command) {
       const length = new BigUint64Array(new ArrayBuffer(8));

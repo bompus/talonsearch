@@ -10,15 +10,15 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::Path;
 use std::sync::Arc;
 use talonsearch_core::doc::{
-    CompleteRequest, DocInput, FilterSpec, ParsedSearchRequest, SearchRequest, SearchResponse,
-    SortBy,
+    CompleteRequest, Completions, DocInput, FieldWeights, FilterSpec, ParsedSearchRequest,
+    SearchRequest, SearchResponse, SortBy,
 };
 use talonsearch_core::parser::parse_query;
 use talonsearch_core::schema::IndexSchema;
 use talonsearch_core::segment::SegmentMeta;
 use talonsearch_core::{
     default_threads, is_damaged, pack_json, read_json, DocMapper, DocPatch, DocRef, IdsRequest,
-    IndexSizes, Mapped, MatchingIds, SyncReport, TalonEngine,
+    IndexSizes, Mapped, MatchingIds, SeveralIndexes, SyncReport, TalonEngine,
 };
 
 #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
@@ -234,6 +234,31 @@ fn mapped<T>(engine: &TalonEngine, inner: T) -> Mapped<T> {
     Mapped { mapper: Arc::clone(engine.mapper()), inner }
 }
 
+/// Answers a search of one index or of several.
+fn answer_search(
+    mapper: &Arc<DocMapper>,
+    request: Result<SearchRequest, String>,
+    search: impl FnOnce(&SearchRequest) -> std::io::Result<SearchResponse>,
+) -> FfiResponse {
+    let request = match request.and_then(|r| r.check_size().map(|()| r)) {
+        Ok(request) => request,
+        Err(msg) => return FfiResponse::err_code("invalid_request", msg),
+    };
+    if let Some(Err(msg)) = request.field_weights.as_ref().map(FieldWeights::validate) {
+        return FfiResponse::err_code("invalid_field_weights", msg);
+    }
+    found(search(&request), |r| {
+        FfiResponse::ok_search(Mapped { mapper: Arc::clone(mapper), inner: r })
+    })
+}
+
+fn answer_complete(completed: std::io::Result<Completions>) -> FfiResponse {
+    found(completed, |found| FfiResponse {
+        completions: Some(found.completions),
+        ..FfiResponse::empty_ok()
+    })
+}
+
 /// The answer with what was read, or the error of a stored document that cannot be read.
 fn found<T>(read: std::io::Result<T>, answer: impl FnOnce(T) -> FfiResponse) -> FfiResponse {
     read.map_or_else(|e| FfiResponse::err_code("index_damaged", e), answer)
@@ -304,32 +329,13 @@ fn read_mapped_command(mapper: &DocMapper, mut v: Value) -> Result<FfiCommand, S
 pub fn execute_ffi_command(engine: &TalonEngine, cmd: FfiCommand) -> FfiResponse {
     match cmd {
         FfiCommand::Search { request } => {
-            if let Some(ref fw) = request.field_weights {
-                if let Err(msg) = fw.validate() {
-                    return FfiResponse::err_code("invalid_field_weights", msg);
-                }
-            }
-            if let Err(msg) = request.check_size() {
-                return FfiResponse::err_code("invalid_request", msg);
-            }
-            found(engine.search(&request), |r| FfiResponse::ok_search(mapped(engine, r)))
+            answer_search(engine.mapper(), Ok(request), |r| engine.search(r))
         }
         FfiCommand::SearchParsed(req) => {
-            if let Some(ref fw) = req.field_weights {
-                if let Err(msg) = fw.validate() {
-                    return FfiResponse::err_code("invalid_field_weights", msg);
-                }
-            }
-            let request = match req.into_search_request(engine.mapper()) {
-                Ok(request) => request,
-                Err(msg) => return FfiResponse::err_code("invalid_request", msg),
-            };
-            found(engine.search(&request), |r| FfiResponse::ok_search(mapped(engine, r)))
+            let request = req.into_search_request(engine.mapper());
+            answer_search(engine.mapper(), request, |r| engine.search(r))
         }
-        FfiCommand::Complete(req) => found(engine.complete(&req), |found| FfiResponse {
-            completions: Some(found.completions),
-            ..FfiResponse::empty_ok()
-        }),
+        FfiCommand::Complete(req) => answer_complete(engine.complete(&req)),
         FfiCommand::Upsert { doc, docs } => {
             let Some(docs) = docs.or_else(|| doc.map(|d| vec![d])) else {
                 return FfiResponse::err("command `upsert` needs `doc` or `docs`");
@@ -772,6 +778,84 @@ pub unsafe extern "C" fn talon_search_fast(
         set_last_error("internal panic inside talon_search_fast");
         0
     }
+}
+
+/// Reads a search or completion of several indexes. Its body is that of `POST /search` or `/complete`, with
+/// `op` to say which.
+fn read_several(mut v: Value) -> Result<(Vec<String>, Value), String> {
+    let o = v.as_object_mut().ok_or("the command must be an object")?;
+    let names = o.remove("indexes").ok_or("missing `indexes`")?;
+    let names = serde_json::from_value(names).map_err(|e| format!("`indexes`: {e}"))?;
+    if o.get("op").is_some_and(|op| op == "search") {
+        if o.contains_key("q") {
+            o.insert("op".into(), "search_parsed".into());
+        } else {
+            o.remove("op");
+            if let (Some(highlight), Some(Value::Object(query))) =
+                (o.remove("highlight"), o.get_mut("query"))
+            {
+                query.insert("highlight".into(), highlight);
+            }
+            v = serde_json::json!({ "op": "search", "request": v });
+        }
+    }
+    Ok((names, v))
+}
+
+pub(crate) fn exec_several_str(engines: Vec<&TalonEngine>, raw: &str) -> String {
+    let answer = (|| {
+        let (names, command) = read_several(read_json(raw.as_bytes()).map_err(|e| e.to_string())?)?;
+        if names.len() != engines.len() {
+            return Err(format!("{} names for {} indexes", names.len(), engines.len()));
+        }
+        let named = names.iter().map(String::as_str).zip(engines).collect();
+        let indexes = SeveralIndexes::new(named)?;
+        let mapper = indexes.mapper();
+        let request = match read_mapped_command(mapper, command)? {
+            FfiCommand::Search { request } => Ok(request),
+            FfiCommand::SearchParsed(req) => req.into_search_request(mapper),
+            FfiCommand::Complete(req) => return Ok(answer_complete(indexes.complete(&req))),
+            _ => return Err("several indexes take only `search` and `complete`".to_owned()),
+        };
+        Ok(answer_search(mapper, request, |r| indexes.search(r)))
+    })();
+    let resp = answer.unwrap_or_else(|e: String| FfiResponse::err_code("invalid_request", e));
+    serde_json::to_string(&resp).unwrap_or_else(|_| "{\"ok\":false}".to_owned())
+}
+
+/// Searches several indexes as if they were one, or completes a word from all of them. `cmd_json` is an
+/// object with `op`, which is `search` or `complete`, `indexes`, a list with a name for each of the
+/// `count` handles in their order, and the other fields of `POST /search` or `POST /complete`. Returns
+/// what `talon_exec_json` returns. Each hit has the name of its index in `index`.
+///
+/// # Safety
+/// `handles` must be valid for reading `count` live pointers returned by `talon_*`, and `cmd_json` a valid
+/// NUL-terminated UTF-8 string. Free the returned pointer with `talon_free_str`.
+#[no_mangle]
+#[expect(unsafe_code, reason = "C-ABI FFI entry point")]
+pub unsafe extern "C" fn talon_exec_json_several(
+    handles: *const *mut TalonEngine,
+    count: u32,
+    cmd_json: *const c_char,
+) -> *mut c_char {
+    if handles.is_null() || cmd_json.is_null() {
+        set_last_error("null pointer passed to talon_exec_json_several");
+        return std::ptr::null_mut();
+    }
+    let answer = catch_unwind(AssertUnwindSafe(|| {
+        let handles = std::slice::from_raw_parts(handles, count as usize);
+        let engines = handles.iter().map(|h| h.as_ref()).collect::<Option<Vec<_>>>();
+        let error = |e: &str| serde_json::to_string(&FfiResponse::err(e)).unwrap_or_default();
+        match (engines, cstr_strict(cmd_json)) {
+            (Some(engines), Ok(raw)) => exec_several_str(engines, raw.unwrap_or("")),
+            (None, _) => error("one of the handles is null"),
+            (_, Err(e)) => error(e),
+        }
+    }));
+    let s = answer.unwrap_or_else(|_| {
+        r#"{"ok":false,"error":"internal panic inside talon_exec_json_several"}"#.to_owned()
+    });
+    CString::new(s).unwrap_or_else(|_| c"{\"ok\":false}".to_owned()).into_raw()
 }
 
 /// Execute a JSON `FfiCommand` against `handle` and return a heap-allocated NUL-terminated JSON string.

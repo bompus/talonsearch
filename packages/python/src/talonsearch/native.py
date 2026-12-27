@@ -11,7 +11,16 @@ from collections.abc import Iterable, Mapping
 from pathlib import Path
 from typing import Any
 
-from ._batch import Doc, DocId, id_list, ids_request, json_batches, read_ids, validate_doc_id
+from ._batch import (
+    Doc,
+    DocId,
+    id_list,
+    ids_request,
+    json_batches,
+    read_ids,
+    several_request,
+    validate_doc_id,
+)
 
 _FAST_MAX_LIMIT = 256
 _FLAG_EXACT_TOTAL = 1
@@ -122,6 +131,9 @@ def _load_library(explicit_path: str | None) -> ctypes.CDLL:
     lib.talon_exec_json.argtypes = [c_void_p, c_char_p]
     lib.talon_exec_json.restype = c_void_p
 
+    lib.talon_exec_json_several.argtypes = [ctypes.POINTER(c_void_p), c_u32, c_char_p]
+    lib.talon_exec_json_several.restype = c_void_p
+
     lib.talon_search_ids.argtypes = [c_void_p, c_char_p, c_u64_p]
     lib.talon_search_ids.restype = c_void_p
 
@@ -155,6 +167,20 @@ def _is_fast_filter(flt: Any) -> bool:
         elif key not in _FAST_TEXTS or type(val) is not str or "\x00" in val:
             return False
     return True
+
+
+def _take_answer(lib: ctypes.CDLL, ptr: int | None) -> dict[str, Any]:
+    if not ptr:
+        err = lib.talon_last_error() or b"the native library returned nothing"
+        raise RuntimeError(err.decode("utf-8", errors="replace"))
+    try:
+        raw = ctypes.string_at(ptr).decode("utf-8")
+    finally:
+        lib.talon_free_str(ptr)
+    decoded = json.loads(raw)
+    if not decoded.get("ok"):
+        raise RuntimeError(decoded.get("error") or "unknown TalonSearch error")
+    return decoded
 
 
 class TalonNativeIndex:
@@ -444,6 +470,60 @@ class TalonNativeIndex:
         cmd = {"op": "complete", "q": query, "limit": limit, "filter": filter}
         return self._exec_json({k: v for k, v in cmd.items() if v is not None})["completions"]
 
+    @staticmethod
+    def search_indexes(
+        indexes: Mapping[str, TalonNativeIndex], query: str | Mapping[str, Any], **options: Any
+    ) -> dict[str, Any]:
+        """Search several open indexes as if they were one, for example one for each year.
+
+        ``indexes`` gives each a name, and each hit says which ``index`` it is from. ``query`` is a
+        search as text, or a structured one as a dict. The options are those of ``search``, and a
+        filter holds in every index.
+        """
+        command = {**several_request(query, options), "op": "search"}
+        return TalonNativeIndex._exec_several(indexes, command)["search"]
+
+    @staticmethod
+    def complete_indexes(
+        indexes: Mapping[str, TalonNativeIndex],
+        query: str,
+        *,
+        limit: int | None = None,
+        filter: dict[str, Any] | None = None,
+    ) -> list[str]:
+        """Complete the last word of a search from several open indexes. See ``complete``."""
+        request = several_request(query, {"limit": limit, "filter": filter})
+        return TalonNativeIndex._exec_several(indexes, {"op": "complete", **request})["completions"]
+
+    @staticmethod
+    def _exec_several(
+        indexes: Mapping[str, TalonNativeIndex], command: dict[str, Any]
+    ) -> dict[str, Any]:
+        named = dict(indexes)
+        if not named:
+            raise ValueError("a search takes 1 to 64 indexes; this one names 0")
+        payload = json.dumps(
+            {**command, "indexes": list(named)}, default=str, separators=(",", ":")
+        ).encode("utf-8")
+        lib = next(iter(named.values()))._lib
+        # Always in the same order, so that two searches never wait for each other.
+        locks = [index._lock for index in sorted(named.values(), key=id)]
+        held = []
+        try:
+            for lock in locks:
+                lock.acquire()
+                held.append(lock)
+            for name, index in named.items():
+                if not index._handle:
+                    raise RuntimeError(f"index {name!r} has been closed")
+                if index._lib is not lib:
+                    raise ValueError(f"index {name!r} was opened with another native library")
+            handles = (ctypes.c_void_p * len(named))(*(i._handle for i in named.values()))
+            return _take_answer(lib, lib.talon_exec_json_several(handles, len(named), payload))
+        finally:
+            for lock in held:
+                lock.release()
+
     def search_ids(
         self,
         query: str | Mapping[str, Any],
@@ -580,19 +660,7 @@ class TalonNativeIndex:
         payload = cmd_json.encode("utf-8")
         with self._lock:
             h = self._require_handle()
-            ptr = self._lib.talon_exec_json(h, payload)
-            if not ptr:
-                err = self._lib.talon_last_error()
-                msg = err.decode("utf-8", errors="replace") if err else "talon_exec_json returned null"
-                raise RuntimeError(msg)
-            try:
-                raw = ctypes.string_at(ptr).decode("utf-8")
-            finally:
-                self._lib.talon_free_str(ptr)
-        decoded = json.loads(raw)
-        if not decoded.get("ok"):
-            raise RuntimeError(decoded.get("error") or "unknown TalonSearch error")
-        return decoded
+            return _take_answer(self._lib, self._lib.talon_exec_json(h, payload))
 
     def _require_handle(self) -> int:
         if not self._handle:

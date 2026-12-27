@@ -330,6 +330,14 @@ export interface SearchResponse<D = DocInput, Id extends DocId = number> {
   no_hits?: NoHits;
 }
 
+/** What a search of several indexes finds. Each hit says which index it is from. */
+export interface IndexesSearchResponse<
+  D = DocInput,
+  Id extends DocId = number,
+> extends SearchResponse<D, Id> {
+  hits: (SearchHit<D, Id> & { index: string })[];
+}
+
 /** Why a search found nothing. All counts are of documents that its filter allows. */
 export interface NoHits {
   /** The likely reason, in a sentence. */

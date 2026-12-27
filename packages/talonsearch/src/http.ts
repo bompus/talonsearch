@@ -14,10 +14,12 @@ import type {
   DocInput,
   IdsOptions,
   IdsQuery,
+  IndexesSearchResponse,
   IndexSchema,
   IndexStatsResponse,
   MatchingIds,
   MultiSearchItem,
+  QueryKind,
   SearchRequest,
   SearchResponse,
   SegmentMeta,
@@ -401,7 +403,7 @@ export class TalonHttpClient {
   private async requestRaw<T>(method: string, route: string, bodyStr?: string): Promise<T> {
     if (this.unixPool && (bodyStr === undefined || bodyStr.length <= MAX_POOLED_BODY_BYTES)) {
       // Not only the end of the route, as an index can be called `search`.
-      const canRetry = method === "GET" || /^\/indexes\/[^/]+\/(m?search|complete)$/.test(route);
+      const canRetry = method === "GET" || /^(\/indexes\/[^/]+)?\/(m?search|complete)$/.test(route);
       const res = await this.unixPool.request(method, route, bodyStr, this.timeoutMs, canRetry);
       if (res.status >= 200 && res.status < 300) {
         try {
@@ -732,6 +734,32 @@ export class TalonHttpClient {
     const route = `/indexes/${encodeURIComponent(index)}/complete`;
     const body = { q: query, ...searchBody(opts ?? {}) };
     return (await this.requestJson<{ completions: string[] }>("POST", route, body)).completions;
+  }
+
+  /**
+   * Searches several indexes as if they were one, for example one for each year. Takes a search as text or
+   * a structured one. Each hit says which `index` it is from. A filter holds in all of them.
+   */
+  async searchIndexes<D = DocInput, Id extends DocId = number>(
+    indexes: readonly string[],
+    query: string | QueryKind,
+    opts?: SimpleSearchOptions,
+  ): Promise<IndexesSearchResponse<D, Id>> {
+    checkSearchOptions(opts);
+    const search = typeof query === "string" ? { q: query } : { query };
+    return this.requestJson("POST", "/search", { indexes, ...search, ...searchBody(opts ?? {}) });
+  }
+
+  /** Completes the last word of a search from several indexes. See `complete`. */
+  async completeIndexes(
+    indexes: readonly string[],
+    query: string,
+    opts?: CompleteOptions,
+  ): Promise<string[]> {
+    checkCompleteOptions(opts);
+    const body = { indexes, q: query, ...searchBody(opts ?? {}) };
+    return (await this.requestJson<{ completions: string[] }>("POST", "/complete", body))
+      .completions;
   }
 }
 

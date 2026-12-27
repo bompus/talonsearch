@@ -16,8 +16,8 @@
 #![expect(clippy::borrow_as_ptr, reason = "Node-API C-ABI out-parameters take raw pointers")]
 
 use crate::{
-    clear_last_error, exec_json_str, parse_schema_str, run_search_fast, search_ids_packed,
-    set_last_error, set_memory_sweep, take_last_error_string, FAST_MAX_LIMIT,
+    clear_last_error, exec_json_str, exec_several_str, parse_schema_str, run_search_fast,
+    search_ids_packed, set_last_error, set_memory_sweep, take_last_error_string, FAST_MAX_LIMIT,
 };
 use parking_lot::RwLock;
 use std::ffi::{CStr, CString};
@@ -26,7 +26,7 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::Path;
 use std::ptr;
 use std::sync::OnceLock;
-use talonsearch_core::{default_threads, TalonEngine};
+use talonsearch_core::{default_threads, TalonEngine, MAX_INDEXES};
 
 type NapiEnv = *mut c_void;
 type NapiValue = *mut c_void;
@@ -555,12 +555,20 @@ unsafe fn with_command(
     let Some(engine) = guard.as_ref() else {
         return throw_msg(env, &format!("{name}: TalonNativeIndex has been closed"));
     };
+    match read_command(env, argv[1], name) {
+        Ok(raw) => answer(engine, raw),
+        Err(thrown) => thrown,
+    }
+}
+
+/// The text of a `Uint8Array` with a zero at the end, or what is left after an exception was thrown.
+unsafe fn read_command<'a>(env: NapiEnv, val: NapiValue, name: &str) -> Result<&'a str, NapiValue> {
     let mut ty = 0;
     let mut len = 0usize;
     let mut data = ptr::null_mut();
     if (fns().get_typedarray_info)(
         env,
-        argv[1],
+        val,
         &mut ty,
         &mut len,
         &mut data,
@@ -571,31 +579,54 @@ unsafe fn with_command(
         || len == 0
     {
         let what = format!("{name}: command must be a Uint8Array with a zero at the end");
-        return throw_type_msg(env, &what);
+        return Err(throw_type_msg(env, &what));
     }
     // JavaScript waits for this call, so the bytes stay as they are.
     let command = std::slice::from_raw_parts(data.cast::<u8>(), len);
     let text = CStr::from_bytes_with_nul(command).map(CStr::to_str);
     let Ok(Ok(raw)) = text else {
         let what = format!("{name}: command must be UTF-8 with one zero, at the end");
-        return throw_msg(env, &what);
+        return Err(throw_msg(env, &what));
     };
-    answer(engine, raw)
+    Ok(raw)
 }
 
 unsafe extern "C" fn cb_exec_json(env: NapiEnv, info: NapiCallbackInfo) -> NapiValue {
     guard_napi(env, || {
         with_command(env, info, "execJson", |engine, raw| {
-            let resp_json = exec_json_str(engine, raw);
-            let mut out = ptr::null_mut();
-            let _ = (fns().create_string_utf8)(
-                env,
-                resp_json.as_ptr().cast::<c_char>(),
-                resp_json.len(),
-                &mut out,
-            );
-            out
+            text_value(env, &exec_json_str(engine, raw))
         })
+    })
+}
+
+unsafe fn text_value(env: NapiEnv, text: &str) -> NapiValue {
+    let mut out = ptr::null_mut();
+    let _ = (fns().create_string_utf8)(env, text.as_ptr().cast::<c_char>(), text.len(), &mut out);
+    out
+}
+
+/// `(command, handle, handle, ...)`: what `talon_exec_json_several` does.
+unsafe extern "C" fn cb_exec_json_several(env: NapiEnv, info: NapiCallbackInfo) -> NapiValue {
+    let name = "execJsonSeveral";
+    guard_napi(env, || {
+        // One more than a search takes, so that the engine can say that there are too many.
+        let Some((argv, argc)) = get_args::<{ MAX_INDEXES + 2 }>(env, info) else {
+            return throw_msg(env, &format!("{name}: invalid arguments"));
+        };
+        let raw = match read_command(env, argv[0], name) {
+            Ok(raw) => raw,
+            Err(thrown) => return thrown,
+        };
+        let handles = argv.iter().take(argc).skip(1);
+        let Some(opened) = handles.map(|&h| read_external(env, h)).collect::<Option<Vec<_>>>()
+        else {
+            return throw_type_msg(env, &format!("{name}: invalid or forged index handle"));
+        };
+        let guards: Vec<_> = opened.iter().map(|ext| ext.slot.read()).collect();
+        let Some(engines) = guards.iter().map(|g| g.as_ref()).collect::<Option<Vec<_>>>() else {
+            return throw_msg(env, &format!("{name}: TalonNativeIndex has been closed"));
+        };
+        text_value(env, &exec_several_str(engines, raw))
     })
 }
 
@@ -668,7 +699,7 @@ pub unsafe extern "C" fn napi_register_module_v1(env: NapiEnv, exports: NapiValu
     let Some(f) = init_napi_fns() else {
         return ptr::null_mut();
     };
-    let methods: [(&CStr, NapiCallback); 12] = [
+    let methods: [(&CStr, NapiCallback); 13] = [
         (c"version", cb_version),
         (c"buildInfo", cb_build_info),
         (c"createEmpty", cb_create_empty),
@@ -678,6 +709,7 @@ pub unsafe extern "C" fn napi_register_module_v1(env: NapiEnv, exports: NapiValu
         (c"openReadOnlyLive", cb_open_read_only_live),
         (c"searchFast", cb_search_fast),
         (c"execJson", cb_exec_json),
+        (c"execJsonSeveral", cb_exec_json_several),
         (c"searchIds", cb_search_ids),
         (c"close", cb_close),
         (c"lastError", cb_last_error),

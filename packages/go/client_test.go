@@ -226,6 +226,28 @@ func TestClientTCPAndUnixSocket(t *testing.T) {
 		},
 		delete: func(ids ...any) error { return tcp.Delete(ctx, "products", ids...) },
 	})
+	several := readSeveralTable(t)
+	for name, index := range several.Indexes {
+		if _, err := tcp.CreateIndex(ctx, name, &CreateIndexOptions{Schema: &index.Schema}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tcp.Upsert(ctx, name, index.Docs); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, c := range []*TalonHttpClient{tcp, uds} {
+		exerciseSeveral(t, several, severalCalls{
+			search: func(indexes []string, q string, o *SearchOptions) (*SearchResponse, error) {
+				return c.SearchIndexes(ctx, indexes, q, o)
+			},
+			structured: func(indexes []string, r map[string]any) (*SearchResponse, error) {
+				return c.SearchIndexesStructured(ctx, indexes, r)
+			},
+			complete: func(indexes []string, q string, o *CompleteOptions) ([]string, error) {
+				return c.CompleteIndexes(ctx, indexes, q, o)
+			},
+		}, true)
+	}
 	if err := tcp.Delete(ctx, "articles", 2, 3); err != nil {
 		t.Fatalf("Delete failed: %v", err)
 	}

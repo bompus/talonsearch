@@ -30,6 +30,7 @@ typedef uint32_t (*fn_search_fast)(
 	void*, const char*, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t,
 	const char*, const char*, uint64_t*, float*, uint64_t*);
 typedef char* (*fn_exec_json)(void*, const char*);
+typedef char* (*fn_exec_json_several)(void* const*, uint32_t, const char*);
 typedef uint64_t* (*fn_search_ids)(void*, const char*, uint64_t*);
 typedef void (*fn_free_ids)(uint64_t*, uint64_t);
 typedef void (*fn_free_str)(char*);
@@ -45,6 +46,7 @@ typedef struct {
 	fn_open_ro_live open_ro_live;
 	fn_search_fast search_fast;
 	fn_exec_json exec_json;
+	fn_exec_json_several exec_json_several;
 	fn_search_ids search_ids;
 	fn_free_ids free_ids;
 	fn_free_str free_str;
@@ -63,6 +65,7 @@ static int talon_load_api(const char* path, talon_api_t* out) {
 	out->open_ro_live = (fn_open_ro_live)talon_dlsym(dl, "talon_open_read_only_live");
 	out->search_fast = (fn_search_fast)talon_dlsym(dl, "talon_search_fast");
 	out->exec_json = (fn_exec_json)talon_dlsym(dl, "talon_exec_json");
+	out->exec_json_several = (fn_exec_json_several)talon_dlsym(dl, "talon_exec_json_several");
 	out->search_ids = (fn_search_ids)talon_dlsym(dl, "talon_search_ids");
 	out->free_ids = (fn_free_ids)talon_dlsym(dl, "talon_free_ids");
 	out->free_str = (fn_free_str)talon_dlsym(dl, "talon_free_str");
@@ -70,7 +73,7 @@ static int talon_load_api(const char* path, talon_api_t* out) {
 	out->last_error = (fn_last_error)talon_dlsym(dl, "talon_last_error");
 	if (!out->create_empty || !out->open_or_create || !out->build_and_open ||
 		!out->open || !out->open_ro_live || !out->search_fast ||
-		!out->search_ids || !out->free_ids || !out->exec_json || !out->free_str || !out->close || !out->last_error) {
+		!out->exec_json_several || !out->search_ids || !out->free_ids || !out->exec_json || !out->free_str || !out->close || !out->last_error) {
 		return -2;
 	}
 	return 0;
@@ -116,6 +119,9 @@ static uint32_t call_search_fast(
 static char* call_exec_json(talon_api_t* api, void* h, const char* cmd) {
 	return api->exec_json(h, cmd);
 }
+static char* call_exec_json_several(talon_api_t* api, void* const* handles, uint32_t count, const char* cmd) {
+	return api->exec_json_several(handles, count, cmd);
+}
 static uint64_t* call_search_ids(talon_api_t* api, void* h, const char* request, uint64_t* out_len, char** err_out) {
 	uint64_t* ids = api->search_ids(h, request, out_len);
 	if (!ids) *err_out = talon_strdup(api->last_error());
@@ -134,12 +140,14 @@ static void call_close(talon_api_t* api, void* h) {
 import "C"
 
 import (
+	"cmp"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"unsafe"
@@ -601,6 +609,83 @@ func (idx *TalonNativeIndex) Complete(query string, opts *CompleteOptions) ([]st
 	return resp.Completions, nil
 }
 
+// SearchIndexesNative searches several open indexes as if they were one, for example one for each year.
+// Each hit names its Index. A filter holds in all of them.
+func SearchIndexesNative(indexes []NamedIndex, query string, opts *SearchOptions) (*SearchResponse, error) {
+	req := newSeveralSearch(namesOf(indexes), query, opts)
+	req.Op = "search"
+	return searchSeveralNative(indexes, req)
+}
+
+// SearchIndexesStructuredNative is SearchIndexesNative for a structured `SearchRequest`, as in SearchStructured.
+func SearchIndexesStructuredNative(indexes []NamedIndex, request map[string]any) (*SearchResponse, error) {
+	req := severalStructured(namesOf(indexes), request)
+	req["op"] = "search"
+	return searchSeveralNative(indexes, req)
+}
+
+func searchSeveralNative(indexes []NamedIndex, request any) (*SearchResponse, error) {
+	resp, err := execSeveral(indexes, request)
+	if err != nil {
+		return nil, err
+	}
+	return resp.Search, nil
+}
+
+// CompleteIndexesNative completes the last word of a search from several open indexes. See Complete.
+func CompleteIndexesNative(indexes []NamedIndex, query string, opts *CompleteOptions) ([]string, error) {
+	resp, err := execSeveral(indexes, severalCompletion{namesOf(indexes), newCompleteRequest("complete", query, opts)})
+	if err != nil {
+		return nil, err
+	}
+	return resp.Completions, nil
+}
+
+func namesOf(indexes []NamedIndex) []string {
+	names := make([]string, len(indexes))
+	for i, index := range indexes {
+		names[i] = index.Name
+	}
+	return names
+}
+
+func execSeveral(indexes []NamedIndex, cmd any) (*ffiResponse, error) {
+	if len(indexes) == 0 {
+		return nil, errors.New("a search takes 1 to 64 indexes; this one names 0")
+	}
+	rawCmd, err := json.Marshal(cmd)
+	if err != nil {
+		return nil, err
+	}
+	toLock := make([]*TalonNativeIndex, len(indexes))
+	for i, index := range indexes {
+		if index.Index == nil {
+			return nil, fmt.Errorf("index '%s' is nil", index.Name)
+		}
+		toLock[i] = index.Index
+	}
+	// Each once and always in the same order, so that this never waits for a Close that waits for it.
+	address := func(idx *TalonNativeIndex) uintptr { return uintptr(unsafe.Pointer(idx)) }
+	slices.SortFunc(toLock, func(a, b *TalonNativeIndex) int { return cmp.Compare(address(a), address(b)) })
+	for _, idx := range slices.Compact(toLock) {
+		idx.mu.RLock()
+		defer idx.mu.RUnlock()
+	}
+	api := indexes[0].Index.api
+	handles := make([]unsafe.Pointer, len(indexes))
+	for i, index := range indexes {
+		if handles[i] = index.Index.handle; handles[i] == nil {
+			return nil, fmt.Errorf("index '%s' has been closed", index.Name)
+		}
+		if index.Index.api != api {
+			return nil, fmt.Errorf("index '%s' was opened with another native library", index.Name)
+		}
+	}
+	cCmd := C.CString(string(rawCmd))
+	defer C.free(unsafe.Pointer(cCmd))
+	return takeAnswer(api, C.call_exec_json_several(api, &handles[0], C.uint32_t(len(handles)), cCmd))
+}
+
 // Upsert adds or replaces documents: one struct or map, or a slice of them. It returns how many
 // were written. Large slices are written in batches, so an error partway leaves earlier batches written.
 func (idx *TalonNativeIndex) Upsert(docs any) (int, error) {
@@ -809,11 +894,14 @@ func (idx *TalonNativeIndex) execJSON(cmd any) (*ffiResponse, error) {
 	}
 	cCmd := C.CString(string(rawCmd))
 	defer C.free(unsafe.Pointer(cCmd))
-	cResp := C.call_exec_json(idx.api, idx.handle, cCmd)
+	return takeAnswer(idx.api, C.call_exec_json(idx.api, idx.handle, cCmd))
+}
+
+func takeAnswer(api *C.talon_api_t, cResp *C.char) (*ffiResponse, error) {
 	if cResp == nil {
-		return nil, errors.New("talon_exec_json returned null")
+		return nil, errors.New("the native library returned nothing")
 	}
-	defer C.call_free_str(idx.api, cResp)
+	defer C.call_free_str(api, cResp)
 	var resp ffiResponse
 	if err := json.Unmarshal([]byte(C.GoString(cResp)), &resp); err != nil {
 		return nil, err

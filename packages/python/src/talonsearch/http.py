@@ -11,11 +11,21 @@ import urllib.parse
 from collections.abc import Iterable, Mapping
 from typing import Any
 
-from ._batch import Doc, DocId, id_list, ids_request, json_batches, read_ids, validate_doc_id
+from ._batch import (
+    Doc,
+    DocId,
+    id_list,
+    ids_request,
+    json_batches,
+    names_of,
+    read_ids,
+    several_request,
+    validate_doc_id,
+)
 
 
 # Not only its end, as an index or a document can be called `search`.
-_READ_ROUTE = re.compile(r"/indexes/[^/]+/(search|msearch|complete|ids)")
+_READ_ROUTE = re.compile(r"(/indexes/[^/]+)?/(search|msearch|complete|ids)")
 
 # The most that the server takes in one `documents/get`.
 _MAX_GET_DOCS = 1000
@@ -192,6 +202,30 @@ class TalonHttpClient:
         payload = {"q": query, "limit": limit, "filter": filter}
         payload = {k: v for k, v in payload.items() if v is not None}
         return self._request_json("POST", self._index_route(index, "complete"), payload)["completions"]
+
+    def search_indexes(
+        self, indexes: Iterable[str], query: str | Mapping[str, Any], **options: Any
+    ) -> dict[str, Any]:
+        """Search several indexes as if they were one, for example one for each year.
+
+        ``query`` is a search as text, or a structured one as a dict. The options are those of
+        ``search``, and a filter holds in every index. Each hit says which ``index`` it is from.
+        """
+        body = {"indexes": names_of(indexes), **several_request(query, options)}
+        return self._request_json("POST", "/search", body)
+
+    def complete_indexes(
+        self,
+        indexes: Iterable[str],
+        query: str,
+        *,
+        limit: int | None = None,
+        filter: dict[str, Any] | None = None,
+    ) -> list[str]:
+        """Complete the last word of a search from several indexes. See ``complete``."""
+        request = several_request(query, {"limit": limit, "filter": filter})
+        body = {"indexes": names_of(indexes), **request}
+        return self._request_json("POST", "/complete", body)["completions"]
 
     def search_ids(
         self,

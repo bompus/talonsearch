@@ -87,6 +87,20 @@ final class JsonBatches
         return json_encode(self::dropEmptyFilter($search + $given), JSON_THROW_ON_ERROR);
     }
 
+    /**
+     * What a search of several indexes asks for, without their names.
+     *
+     * @param string|array<mixed> $query
+     * @param array<mixed> $options
+     * @return array<mixed>
+     */
+    public static function severalRequest(string|array $query, array $options): array
+    {
+        self::check('searchIndexes', $options, self::SEARCH_OPTIONS);
+        $search = [is_string($query) ? 'q' : 'query' => $query];
+        return self::dropEmptyFilter($search + array_filter($options, static fn(mixed $v): bool => $v !== null));
+    }
+
     /** An ID above PHP_INT_MAX, which PHP reads as a negative number, becomes its exact text. */
     public static function unsigned(int $id): int|string
     {

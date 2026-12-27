@@ -108,6 +108,7 @@ try {
     openOrCreate: (dir: string, schema: string) => unknown;
     searchFast: (...args: unknown[]) => number;
     execJson: (handle: unknown, command: unknown) => string | null;
+    execJsonSeveral: (command: unknown, ...handles: unknown[]) => string | null;
     searchIds: (handle: unknown, command: unknown) => ArrayBuffer;
     close: (handle: unknown) => void;
   }} */ (mod.exports);
@@ -187,6 +188,17 @@ try {
   addon.close(ext);
   addon.close(ext); // idempotent double-close
   assert.throws(() => addon.execJson(ext, command), /closed/i);
+
+  const both = { now: idx, 2025: reader };
+  /** @type {{ hits: { index: string, id: number }[] }} */
+  const several = TalonNativeIndex.searchIndexes(both, "family");
+  assert.deepEqual(several.hits.map((h) => `${h.index} ${h.id}`).toSorted(), ["2025 1", "now 1"]);
+  assert.deepEqual(TalonNativeIndex.completeIndexes(both, "fami"), ["family"]);
+  const names = Array.from({ length: 65 }, (_, i) => `i${i}`);
+  const many = Object.fromEntries(names.map((name) => [name, idx]));
+  assert.throws(() => TalonNativeIndex.searchIndexes(many, "family"), /1 to 64 indexes/);
+  assert.throws(() => addon.execJsonSeveral(command, ext), /closed/i);
+  assert.throws(() => addon.execJsonSeveral(command, {}), TypeError);
 
   reader.close();
   idx.close();

@@ -157,7 +157,26 @@ await products.complete("enamel mu", { limit: 5, filter: { account_id: 7 } }); /
 
 ## Searching several indexes
 
-`POST /search` searches several indexes of a server as if they were one, for example one index for each year or region. It is only there over HTTP. The body is that of a search in one index, with the names in `indexes`:
+`searchIndexes` searches several indexes as if they were one, for example one index for each year or region. The query and the options are those of a search in one index:
+
+```ts
+const found = await client.searchIndexes(["tickets-2025", "tickets-2026"], "invoice", {
+  limit: 10,
+});
+found.hits[0]; // { index: "tickets-2026", id: 7, score: 9.1 }
+await client.completeIndexes(["tickets-2025", "tickets-2026"], "invo"); // ["invoice"]
+
+// In process, each open index gets its name here:
+TalonNativeIndex.searchIndexes({ "tickets-2025": last, "tickets-2026": current }, "invoice");
+```
+
+|                 | Over HTTP or a socket                              | In process                                                       |
+| --------------- | -------------------------------------------------- | ---------------------------------------------------------------- |
+| TypeScript, PHP | `client.searchIndexes`, `client.completeIndexes`   | `TalonNativeIndex.searchIndexes`, `.completeIndexes` (PHP: `::`) |
+| Python          | `client.search_indexes`, `client.complete_indexes` | `TalonNativeIndex.search_indexes`, `.complete_indexes`           |
+| Go              | `client.SearchIndexes`, `client.CompleteIndexes`   | `SearchIndexesNative`, `CompleteIndexesNative`                   |
+
+A structured search can take the place of the text; in Go it goes to `SearchIndexesStructured`. The server's route is `POST /search`, whose body is that of a search in one index, with the names in `indexes`:
 
 ```bash
 curl http://127.0.0.1:7700/search \
@@ -167,10 +186,10 @@ curl http://127.0.0.1:7700/search \
 
 - **What it finds:** what one index with all these documents finds: the same hits, counts and facets. How rare a word is, which words a prefix or typo stands for, a corrected word and a "Did you mean" are decided by all of them together. All options work.
 - **Order:** scores can be compared across the indexes. How long a text is for its kind is measured within each index, or within each part of one, so two results with nearly the same score can change places against one index.
-- **IDs:** each hit says its `index`. An ID that two of the indexes have is two documents, and both are found.
+- **IDs:** each hit says its `index` (Go: `Index`). An ID that two of the indexes have is two documents, and both are found.
 - **Which indexes:** 1 to `64`, each by its full name. They need the same settings, except for `docstore_block_size`. When one is missing, still being filled or has other settings, the whole search is refused, and the error names it.
-- **Customers:** a filter applies in every index. The caller chooses the indexes, so do not let a visitor's browser reach these two routes. A proxy's rules for `/indexes/...` do not apply to them. `talonsearch/handler` always searches the one index that it was given.
-- **Completing words:** `POST /complete` with `indexes` and `q` does the same for [completions](#completing-words-while-someone-types).
+- **Customers:** a filter applies in every index. The caller chooses the indexes, so do not take their names from a visitor, and do not let a visitor's browser reach these two routes. A proxy's rules for `/indexes/...` do not apply to them. `talonsearch/handler` always searches the one index that it was given.
+- **Completing words:** `completeIndexes`, or `POST /complete` with `indexes` and `q`, does the same for [completions](#completing-words-while-someone-types).
 - **Not possible:** several such searches in one `msearch`.
 - **Cost:** about that of one index with as many segments. The words are counted in all indexes first, which took 0.001 to 0.04 ms with 1,000,000 documents in up to 16 indexes. It takes longer for a prefix or part that stands for tens of thousands of words: 10 ms for `a*` in 400,000 documents of random words.
 

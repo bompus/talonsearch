@@ -51,6 +51,21 @@ def ids_request(
     return json.dumps(given, default=str, separators=(",", ":"))
 
 
+def names_of(indexes: Iterable[str]) -> list[str]:
+    """The names of several indexes. One text would be taken for a list of its letters."""
+    if isinstance(indexes, str):
+        raise TypeError(f"`indexes` must be a list of names, not {indexes!r}")
+    return list(indexes)
+
+
+def several_request(
+    query: str | Mapping[str, Any], options: Mapping[str, Any]
+) -> dict[str, Any]:
+    """What a search of several indexes asks for. Its options are those of a search in one."""
+    search = {"q": query} if isinstance(query, str) else {"query": dict(query)}
+    return {**search, **{k: v for k, v in options.items() if v is not None}}
+
+
 def read_ids(packed: bytes | memoryview) -> dict[str, Any]:
     """Read what the engine packs: the length of a JSON head, the head, then 8 bytes for each ID.
 

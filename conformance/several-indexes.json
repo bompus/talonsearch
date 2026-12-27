@@ -1,0 +1,92 @@
+{
+  "about": "Searches of several indexes, which every client runs over HTTP and in its own process. `error` is a part of the message. In a process, an index that is not in `indexes` cannot be named, so those cases are for HTTP only.",
+  "indexes": {
+    "y2025": {
+      "schema": { "fields": { "tenant_id": "shop", "title": "name" } },
+      "docs": [
+        { "id": 1, "name": "overtime report", "shop": 1 },
+        { "id": 2, "name": "overtime policy", "shop": 2 }
+      ]
+    },
+    "y2026": {
+      "schema": { "fields": { "tenant_id": "shop", "title": "name" } },
+      "docs": [
+        { "id": 1, "name": "overtime rules", "shop": 1 },
+        { "id": 3, "name": "holiday plan", "shop": 2 }
+      ]
+    },
+    "other": {
+      "schema": { "id_type": "string" },
+      "docs": [{ "id": "a", "title": "overtime" }]
+    }
+  },
+  "searches": [
+    {
+      "indexes": ["y2026", "y2025"],
+      "q": "overtime",
+      "hits": [
+        ["y2026", 1],
+        ["y2025", 1],
+        ["y2025", 2]
+      ]
+    },
+    { "indexes": ["y2026"], "q": "overtime", "hits": [["y2026", 1]] },
+    {
+      "indexes": ["y2025", "y2026"],
+      "q": "overtime",
+      "options": { "filter": { "shop": 1 }, "need_exact_total": true },
+      "hits": [
+        ["y2025", 1],
+        ["y2026", 1]
+      ]
+    },
+    {
+      "indexes": ["y2025", "y2026"],
+      "q": "*",
+      "options": { "offset": 1, "limit": 2, "sort_by": "id_desc" },
+      "total": 4,
+      "hits": [
+        ["y2025", 2],
+        ["y2025", 1]
+      ]
+    },
+    {
+      "indexes": ["y2025", "y2026"],
+      "query": { "kind": "prefix", "prefix": "holi" },
+      "options": { "highlight": true },
+      "title": "<mark>holiday</mark> plan",
+      "hits": [["y2026", 3]]
+    },
+    {
+      "indexes": ["y2025", "y2026"],
+      "q": "holidya",
+      "options": { "correct_typos": true },
+      "corrected": [{ "word": "holidya", "taken_for": "holiday" }],
+      "hits": [["y2026", 3]]
+    },
+    { "indexes": [], "q": "overtime", "error": "a search takes 1 to 64 indexes" },
+    { "indexes": ["y2025", "gone"], "q": "overtime", "error": "index 'gone' not found" },
+    {
+      "indexes": ["y2025", "other"],
+      "q": "overtime",
+      "error": "'y2025' and 'other' cannot be searched together"
+    },
+    {
+      "indexes": ["y2025", "y2026"],
+      "q": "@titel overtime",
+      "options": { "strict_syntax": true },
+      "error": "did you mean `@title`?"
+    }
+  ],
+  "completions": [
+    { "indexes": ["y2025", "y2026"], "q": "holi", "completions": ["holiday"] },
+    { "indexes": ["y2025"], "q": "holi", "completions": [] },
+    {
+      "indexes": ["y2025", "y2026"],
+      "q": "holi",
+      "options": { "filter": { "shop": 1 } },
+      "completions": []
+    },
+    { "indexes": ["y2025", "other"], "q": "over", "error": "cannot be searched together" }
+  ]
+}

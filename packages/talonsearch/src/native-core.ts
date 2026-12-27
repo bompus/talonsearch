@@ -19,10 +19,12 @@ import type {
   FilterSpec,
   IdsOptions,
   IdsQuery,
+  IndexesSearchResponse,
   IndexSchema,
   MatchingIds,
   MultiSearchItem,
   NativeStatsResponse,
+  QueryKind,
   SearchHit,
   SearchRequest,
   SearchResponse,
@@ -149,6 +151,8 @@ export interface NativeBackend {
   ): FastSearchInvoker;
   /** `command` is JSON as `cstr` makes it: UTF-8 with a zero byte at the end. It is not kept. */
   execJson(handle: unknown, command: Uint8Array): string | null;
+  /** The same for several indexes, which `command` names in the order of `handles`. */
+  execJsonSeveral(handles: unknown[], command: Uint8Array): string | null;
   /** Takes a command in the same form, and returns what `readIds` reads. */
   searchIds(handle: unknown, command: Uint8Array): ArrayBuffer;
   close(handle: unknown): void;
@@ -265,6 +269,18 @@ export function sendDocs(
   }
 }
 
+function readAnswer(raw: string | null): FfiResponse {
+  if (!raw) {
+    throw new Error("the native library returned nothing");
+  }
+  const parsed = JSON.parse(raw) as FfiResponse;
+  if (!parsed.ok) {
+    const { code, error } = parsed;
+    throw Object.assign(new Error(error ?? "talonsearch native error"), { code });
+  }
+  return parsed;
+}
+
 /**
  * Shared in-process native client core used by both the universal (`talonsearch/native` default)
  * and zero-dynamic-require Bun AOT (`talonsearch/native` `"bun"` condition) entry points.
@@ -319,16 +335,32 @@ export class TalonNativeIndexBase<D extends object = DocInput, Id extends DocId 
     if (!this.handle) {
       throw new Error("TalonNativeIndex handle is closed");
     }
-    const raw = this.backend.execJson(this.handle, command);
-    if (!raw) {
-      throw new Error("talon_exec_json returned null");
+    return readAnswer(this.backend.execJson(this.handle, command));
+  }
+
+  /** Searches several indexes as one, or completes a word from all of them. */
+  protected static execSeveral<D extends object, Id extends DocId>(
+    indexes: Record<string, TalonNativeIndexBase<D, Id>>,
+    command: { op: string; filter?: object | null | undefined },
+  ): FfiResponse {
+    // Refuses values that JSON would drop.
+    isFastFilter(command.filter);
+    const [first] = Object.values(indexes);
+    for (const [name, index] of Object.entries(indexes)) {
+      if (!index.handle) {
+        throw new Error(`index '${name}' is closed`);
+      }
+      if (index.backend !== first?.backend) {
+        throw new Error(`index '${name}' was opened with another native library`);
+      }
+      checkTenant(command.filter, index.tenantKeys);
     }
-    const parsed = JSON.parse(raw) as FfiResponse;
-    if (!parsed.ok) {
-      const { code, error } = parsed;
-      throw Object.assign(new Error(error ?? "talonsearch native error"), { code });
+    if (!first) {
+      throw new Error("a search takes 1 to 64 indexes; this one names 0");
     }
-    return parsed;
+    const handles = Object.values(indexes).map((index) => index.handle);
+    const named = cstr(JSON.stringify({ ...command, indexes: Object.keys(indexes) }));
+    return readAnswer(first.backend.execJsonSeveral(handles, named));
   }
 
   private fastResponse(count: number): SearchResponse<D, Id> {
@@ -684,6 +716,22 @@ export interface NativeIndexClass {
     indexDir: string,
     opts?: { libPath?: string },
   ): TalonNativeIndexBase<D, Id>;
+  /**
+   * Searches several open indexes as if they were one, for example one for each year. Takes a search as
+   * text or a structured one. Each hit says which `index` it is from, by the name it has in `indexes`. A
+   * filter holds in all of them.
+   */
+  searchIndexes<D extends object = DocInput, Id extends DocId = number>(
+    indexes: Record<string, TalonNativeIndexBase<D, Id>>,
+    query: string | QueryKind,
+    opts?: SimpleSearchOptions,
+  ): IndexesSearchResponse<D, Id>;
+  /** Completes the last word of a search from several open indexes. See `complete`. */
+  completeIndexes<D extends object = DocInput, Id extends DocId = number>(
+    indexes: Record<string, TalonNativeIndexBase<D, Id>>,
+    query: string,
+    opts?: CompleteOptions,
+  ): string[];
 }
 
 /** Makes an entry point's `TalonNativeIndex` from its way of loading the native library. */
@@ -784,6 +832,27 @@ export function nativeIndexClass(
         `talon_open_read_only_live(${indexDir})`,
         (b) => b.openReadOnlyLive(indexDir),
       );
+    }
+
+    static searchIndexes<D extends object = DocInput, Id extends DocId = number>(
+      indexes: Record<string, TalonNativeIndexBase<D, Id>>,
+      query: string | QueryKind,
+      opts: SimpleSearchOptions = {},
+    ): IndexesSearchResponse<D, Id> {
+      checkSearchOptions(opts);
+      const search = typeof query === "string" ? { q: query } : { query };
+      const command = { op: "search", ...search, ...opts };
+      return this.execSeveral(indexes, command).search as IndexesSearchResponse<D, Id>;
+    }
+
+    static completeIndexes<D extends object = DocInput, Id extends DocId = number>(
+      indexes: Record<string, TalonNativeIndexBase<D, Id>>,
+      query: string,
+      opts: CompleteOptions = {},
+    ): string[] {
+      checkCompleteOptions(opts);
+      const command = { op: "complete", q: query, ...opts };
+      return this.execSeveral(indexes, command).completions ?? [];
     }
   }
 

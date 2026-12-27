@@ -13,6 +13,7 @@ export type {
   FilterSpec,
   IdsOptions,
   IdsQuery,
+  IndexesSearchResponse,
   IndexSchema,
   IndexStatsResponse,
   MatchingIds,

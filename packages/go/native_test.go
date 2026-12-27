@@ -210,6 +210,51 @@ func TestAFilterMeansTheSameWithoutJSON(t *testing.T) {
 	}
 }
 
+func TestNativeSearchesOfSeveralIndexes(t *testing.T) {
+	table := readSeveralTable(t)
+	opened := map[string]*TalonNativeIndex{}
+	for name, index := range table.Indexes {
+		idx, err := CreateEmptyNative(filepath.Join(t.TempDir(), name), &NativeOptions{Schema: &index.Schema})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer idx.Close()
+		if _, err := idx.Upsert(index.Docs); err != nil {
+			t.Fatal(err)
+		}
+		opened[name] = idx
+	}
+	named := func(names []string) []NamedIndex {
+		indexes := []NamedIndex{}
+		for _, name := range names {
+			indexes = append(indexes, NamedIndex{Name: name, Index: opened[name]})
+		}
+		return indexes
+	}
+	exerciseSeveral(t, table, severalCalls{
+		search: func(indexes []string, q string, o *SearchOptions) (*SearchResponse, error) {
+			return SearchIndexesNative(named(indexes), q, o)
+		},
+		structured: func(indexes []string, r map[string]any) (*SearchResponse, error) {
+			return SearchIndexesStructuredNative(named(indexes), r)
+		},
+		complete: func(indexes []string, q string, o *CompleteOptions) ([]string, error) {
+			return CompleteIndexesNative(named(indexes), q, o)
+		},
+	}, false)
+
+	// One index under two names is two indexes, as the engine cannot tell.
+	same := opened["y2025"]
+	twice, err := SearchIndexesNative([]NamedIndex{{"a", same}, {"b", same}}, "policy", nil)
+	if err != nil || len(twice.Hits) != 2 {
+		t.Fatalf("%+v, %v", twice, err)
+	}
+	same.Close()
+	if _, err := SearchIndexesNative(named([]string{"y2026", "y2025"}), "policy", nil); err == nil || !strings.Contains(err.Error(), "'y2025' has been closed") {
+		t.Fatal(err)
+	}
+}
+
 func TestNativeMappedDocuments(t *testing.T) {
 	idx, err := OpenOrCreateNative(filepath.Join(t.TempDir(), "products"), &NativeOptions{Schema: productSchema})
 	if err != nil {
