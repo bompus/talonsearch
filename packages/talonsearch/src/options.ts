@@ -129,7 +129,9 @@ function check(
 /** A misspelled getter of a class would go unnoticed, and JSON leaves out also the right ones. */
 function checkPlain(call: string, given: unknown, what = "the options"): void {
   if (!isPlainObject(given)) {
-    throw new TypeError(`${call}: ${what} must be a plain object, such as { ... }`);
+    throw new TypeError(
+      `${call}: ${what} must be a plain object, such as { ... }, with enumerable members`,
+    );
   }
 }
 
@@ -165,9 +167,15 @@ export function isPlainObject(value: unknown): value is AnyDoc {
   if (typeof value !== "object" || value === null) {
     return false;
   }
+  // Neither a loop, a spread nor JSON sees a member that is not enumerable, and a customer lost that way
+  // would widen a search or a sync.
+  if (Object.getOwnPropertyNames(value).length !== Object.keys(value).length) {
+    return false;
+  }
   const proto = Object.getPrototypeOf(value) as object | null;
   // `Object.prototype` differs between realms, but it is always the end of the chain and has this.
   return (
+    proto === Object.prototype ||
     proto === null ||
     (Object.getPrototypeOf(proto) === null && Object.hasOwn(proto, "isPrototypeOf"))
   );

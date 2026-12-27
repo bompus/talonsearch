@@ -11,9 +11,10 @@ export function readIndexConfig(
     data_dir?: string;
     indexes?: Record<string, IndexSchema & { source?: unknown }>;
   };
-  const entry = config.indexes?.[name];
+  const indexes = config.indexes ?? {};
+  const entry = Object.hasOwn(indexes, name) ? indexes[name] : undefined;
   if (!entry) {
-    const known = Object.keys(config.indexes ?? {}).join(", ");
+    const known = Object.keys(indexes).join(", ");
     throw new Error(`no index "${name}" in ${configPath}; it has ${known || "none"}`);
   }
   const { source: _source, ...schema } = entry;

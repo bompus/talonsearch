@@ -145,11 +145,50 @@ test("an option that is null counts as left out", () => {
   expect(hits).toEqual(index.search("backpack", opts).hits);
 });
 
-test("a filter that is not enumerable is not left out", () => {
-  for (const include_docs of [false, true]) {
-    const opts = Object.defineProperty({ include_docs }, "filter", { value: { tenant_id: 7 } });
-    expect(index.search("backpack OR mug", opts).hits.map((h) => h.id)).toEqual([1]);
+test("a member that is not enumerable is refused, as JSON and a spread would lose it", async () => {
+  const hide = (key: string, value: unknown, others = {}): object =>
+    Object.defineProperty(others, key, { value });
+  const query = { kind: "infix", needle: "ackpac" } as const;
+  const client = new TalonHttpClient({ baseUrl: "http://127.0.0.1:1" });
+  const plain = "must be a plain object";
+  // Both the filter among the options, and the customer in the filter.
+  const all = [
+    hide("filter", { tenant_id: 7 }),
+    { filter: hide("tenant_id", 7, { status: "open" }) },
+  ] as { filter?: object }[];
+  for (const opts of all) {
+    expect(() => index.search("mug", opts)).toThrow(plain);
+    expect(() => index.search("mug", hide("filter", opts.filter, { include_docs: true }))).toThrow(
+      plain,
+    );
+    const { filter } = opts;
+    const isInside = Object.keys(opts).length > 0;
+    const item = isInside ? { filter } : hide("filter", filter);
+    expect(() => index.searchIds("mug", item)).toThrow(plain);
+    expect(() => index.complete("mu", item)).toThrow(plain);
+    expect(() => index.sync([], item)).toThrow(plain);
+    const structured = Object.defineProperty({ query }, "filter", {
+      value: filter,
+      enumerable: isInside,
+    });
+    expect(() => index.searchStructured(structured)).toThrow(plain);
+    const typed = Object.defineProperty({ q: "mug" }, "filter", {
+      value: filter,
+      enumerable: isInside,
+    });
+    expect(() => index.msearch([typed])).toThrow(plain);
+    await expect(client.search("docs", "mug", item)).rejects.toThrow(plain);
   }
+  expect(index.search("mug").hits).toHaveLength(1);
+});
+
+test("a config has only the indexes that it names", () => {
+  const config = path.join(dir, "talonsearch.json");
+  fs.writeFileSync(config, JSON.stringify({ data_dir: "data", indexes: { products: {} } }));
+  expect(() => TalonNativeIndex.fromConfig("constructor", { config })).toThrow(
+    'no index "constructor"',
+  );
+  expect(fs.existsSync(path.join(dir, "data"))).toBe(false);
 });
 
 test("a structured search for part of a word returns snippets", () => {

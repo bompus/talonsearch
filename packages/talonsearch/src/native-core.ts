@@ -461,8 +461,7 @@ export class TalonNativeIndexBase<D extends object = DocInput, Id extends DocId 
       return this.fastResponse(count);
     }
 
-    // Only what the caller gave, as reading each option takes time. `null` is the same as none. By name, as
-    // a list of the members lacks those that are not enumerable, and without its filter a search widens.
+    // Only what the caller gave, as reading each option takes time. `null` is the same as none.
     const given: Record<string, unknown> = {};
     for (const name of SEARCH_OPTIONS) {
       const value: unknown = opts[name];
