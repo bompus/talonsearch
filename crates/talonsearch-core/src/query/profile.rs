@@ -19,14 +19,21 @@ thread_local! {
 #[inline]
 pub(crate) fn count_doc_block() {
     if PROFILED_SEARCHES.load(Ordering::Relaxed) != 0 {
-        DOC_BLOCKS.set(DOC_BLOCKS.get() + 1);
+        add_one(&DOC_BLOCKS);
     }
+}
+
+/// Apart from the searches, which otherwise look up where the thread has its counts before they are asked.
+#[cold]
+#[inline(never)]
+fn add_one(count: &'static std::thread::LocalKey<Cell<u64>>) {
+    count.set(count.get() + 1);
 }
 
 #[inline]
 pub(crate) fn count_position_block() {
     if PROFILED_SEARCHES.load(Ordering::Relaxed) != 0 {
-        POSITION_BLOCKS.set(POSITION_BLOCKS.get() + 1);
+        add_one(&POSITION_BLOCKS);
     }
 }
 

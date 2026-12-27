@@ -2091,12 +2091,15 @@ pub(super) fn run_title_pair_pass1(
     // The word counts that cannot beat `applied`.
     let (mut min_q0, mut min_q1, mut applied) = (0, 0, 0.0f32);
     let mut had_ambiguous_title = false;
+    // The blocks of both words can win up to this doc, as long as `applied` stays.
+    let mut open_to = None;
 
     loop {
         *threshold = threshold.max(start.now());
         let has_cutoff = *threshold > 0.0;
         if threshold.to_bits() != applied.to_bits() {
             applied = *threshold;
+            open_to = None;
             min_q0 = max_noncompetitive_q6_with(c0.term_idf, applied, |s| {
                 s + c1.term_max_score + max_prox_3
             });
@@ -2122,7 +2125,7 @@ pub(super) fn run_title_pair_pass1(
                 }
             }
         }
-        if has_cutoff {
+        if has_cutoff && open_to.is_none_or(|to| target > to) {
             let (bm1, end1) = c1.shallow_seek_block_max(target);
             if end1 == u32::MAX {
                 break;
@@ -2133,6 +2136,7 @@ pub(super) fn run_title_pair_pass1(
                 c0.advance_to(bp, jump);
                 continue;
             }
+            open_to = Some(c0.hdr.last_doc.min(end1));
         }
         let mut d1 = c1.advance_to(bp, target);
         if d1 == u32::MAX || d1 > hi_bound {
