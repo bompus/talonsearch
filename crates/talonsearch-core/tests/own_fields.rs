@@ -1078,6 +1078,31 @@ fn equal_hits_do_without_the_file_of_the_fields_when_it_orders_nothing() {
     assert_eq!(found.hits.iter().map(|hit| hit.id).collect::<Vec<_>>(), [1, 2]);
 }
 
+/// A filter on own fields does not need the bitmaps of the built-in ones.
+#[test]
+fn a_filter_on_own_fields_goes_on_without_the_bitmaps() {
+    let dir = TempDir::new("no_bitmaps");
+    let root = dir.at("index");
+    let engine = products(&root, 4_200);
+    engine.flush_l0(1).unwrap();
+    let filters = [
+        json!({ "in_stock": true }),
+        json!({ "in_stock": { "not": true } }),
+        json!({ "price": { "min": 5 }, "tags": { "not": "sale" } }),
+    ];
+    let counts = |engine: &TalonEngine| filters.clone().map(|filter| count(engine, filter));
+    let right = counts(&engine);
+    drop(engine);
+    let path = file_of(&root, "roaring.bin");
+    let mut bytes = std::fs::read(&path).unwrap();
+    bytes.fill(0);
+    std::fs::write(&path, bytes).unwrap();
+    let engine = TalonEngine::open(&root).unwrap();
+    assert_eq!(counts(&engine), right);
+    let filter = json!({ "in_stock": true, "tenant_id": 1 });
+    assert!(engine.search(&request(&engine, "*", &filter, "relevance")).is_err());
+}
+
 /// As floats, which JSON readers make of whole numbers above 64 bits, both are the same.
 #[test]
 fn a_sync_for_a_number_that_no_float_has_deletes_nothing() {

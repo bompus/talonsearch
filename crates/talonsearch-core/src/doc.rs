@@ -241,6 +241,11 @@ impl FilterSpec {
 
     #[inline]
     pub fn is_empty(&self) -> bool {
+        self.has_only_own() && self.own.is_empty()
+    }
+
+    /// Whether it has no conditions but those on own fields.
+    pub(crate) const fn has_only_own(&self) -> bool {
         self.tenant_id.is_none()
             && self.tenant_ids.is_none()
             && self.status.is_none()
@@ -251,7 +256,6 @@ impl FilterSpec {
             && self.exclude_categories.is_none()
             && self.year_min.is_none()
             && self.year_max.is_none()
-            && self.own.is_empty()
     }
 
     /// Evaluates every predicate in this `FilterSpec` against a single document.

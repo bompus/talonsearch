@@ -36,7 +36,7 @@ fn build_built_in_bitmap<'a>(
     seg: &'a MmapSegment,
     filter: &FilterSpec,
 ) -> Option<Cow<'a, RoaringBitmap>> {
-    if filter.is_empty() {
+    if filter.has_only_own() {
         return None;
     }
     let rm = seg.roaring();
@@ -392,6 +392,9 @@ fn build_pure_exclusion_bitmap(seg: &MmapSegment, filter: &FilterSpec) -> Option
         return None;
     }
     let mut excl = own::segment::excluded(seg, &filter.own)?;
+    if filter.has_only_own() {
+        return Some(excl);
+    }
     let rm = seg.roaring();
     if let Some(ref ex_s) = filter.exclude_statuses {
         for s in ex_s {
