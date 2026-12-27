@@ -65,7 +65,8 @@ impl Entry {
         while self.value(start) < from {
             start += 1;
         }
-        end += 2;
+        // A block has none after its largest. A search without an end would take those before the first.
+        end = (end + 2).min(near(self.most) as u64);
         while end > 0 && self.value(end) > to {
             end -= 1;
         }
@@ -454,6 +455,73 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Every pair of `bounds` finds in a block what a plain comparison finds.
+    fn assert_ranges(values: &[f64], bounds: &[f64]) {
+        let bytes = pack(values).unwrap();
+        let column = Column::open(&bytes).unwrap();
+        for &from in bounds {
+            for &to in bounds {
+                let mut found = [0; 2];
+                column.find_range(from, to, 0..1, &mut found);
+                let found = u128::from(found[0]) | u128::from(found[1]) << 64;
+                for (at, &value) in values.iter().enumerate() {
+                    let is_found = found >> at & 1 == 1;
+                    assert_eq!(is_found, from <= value && value <= to, "{from} {to}: {value}");
+                }
+            }
+        }
+    }
+
+    /// Bounds at each value and just beside it, and those that no value reaches.
+    fn bounds_of(values: &[f64]) -> Vec<f64> {
+        let near = |&value: &f64| [value.next_down(), value, value.next_up()];
+        let mut bounds: Vec<f64> = values.iter().flat_map(near).collect();
+        bounds.extend([f64::NEG_INFINITY, f64::MIN, -0.0, 0.0, f64::MAX, f64::INFINITY, f64::NAN]);
+        bounds
+    }
+
+    /// Every width that packed distances can have, with the first and last distances and one between.
+    #[test]
+    fn ranges_are_right_for_every_width_of_a_block() {
+        for bits in 0..=53u32 {
+            let largest = (1u64 << bits) - 1;
+            for least in [0.0, 1.0, -7.0, -1_000_003.0] {
+                for tens in [1.0, 100.0] {
+                    let distances = [0, 1, 2, largest / 2, largest.saturating_sub(1), largest];
+                    let mut values: Vec<f64> = distances
+                        .iter()
+                        .filter(|&&distance| distance <= largest)
+                        .map(|&distance| (least + distance as f64) / tens)
+                        .collect();
+                    values.dedup();
+                    assert_ranges(&values, &bounds_of(&values));
+                    // The same in a full block, whose places after the last value are not empty.
+                    let full: Vec<f64> = values.iter().copied().cycle().take(BLOCK).collect();
+                    assert_ranges(&full, &bounds_of(&values));
+                }
+            }
+        }
+    }
+
+    /// Every value and every range of blocks that need up to five bits.
+    #[test]
+    fn ranges_are_right_for_every_value_of_small_widths() {
+        for bits in 0..=5 {
+            for least in [-3.0, 0.0] {
+                let values: Vec<f64> = (0..1 << bits).map(|n| least + f64::from(n)).collect();
+                assert_ranges(&values, &bounds_of(&values));
+            }
+        }
+    }
+
+    /// Those that cannot be packed.
+    #[test]
+    fn ranges_are_right_for_numbers_as_they_are() {
+        let values = [f64::MIN, -1e300, -f64::MIN_POSITIVE, 0.0, 5e-324, 1.0 / 3.0, 1e16, f64::MAX];
+        assert_ranges(&values, &bounds_of(&values));
+        assert_ranges(&values[3..4], &bounds_of(&values));
     }
 
     #[test]

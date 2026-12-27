@@ -631,6 +631,30 @@ fn a_sync_deletes_only_what_its_filter_allows() {
     );
 }
 
+/// A sync deletes what its range has and was not sent. Here a block needs all 32 bits.
+#[test]
+fn a_range_without_an_end_leaves_out_what_is_below_it() {
+    let dir = TempDir::new("open_end");
+    let schema = r#"{"filters": {"n": "number"}}"#;
+    let engine =
+        TalonEngine::create_empty(&dir.at("index"), serde_json::from_str(schema).unwrap()).unwrap();
+    let docs: Vec<Value> = (0..128u64)
+        .map(|id| json!({ "id": id, "title": "x", "n": if id == 127 { u64::from(u32::MAX) } else { id } }))
+        .collect();
+    let read =
+        |docs: &[Value]| engine.mapper().parse_docs(&serde_json::to_vec(docs).unwrap()).unwrap();
+    engine.upsert(read(&docs)).unwrap();
+    let from_one = json!({ "n": { "min": 1 } });
+    for place in ["in memory", "in a segment"] {
+        assert_eq!(count(&engine, from_one.clone()), 127, "{place}");
+        engine.flush_l0(1).unwrap();
+    }
+    let token = engine.sync_begin(engine.mapper().read_filter(from_one).unwrap()).unwrap();
+    engine.sync_put(&token, read(&docs[1..])).unwrap();
+    assert_eq!(engine.sync_commit(&token, false).unwrap().deleted, 0);
+    assert!(engine.get_doc(0).unwrap().is_some());
+}
+
 /// Documents with the same score come in the order of the disk, wherever they are.
 #[test]
 fn equal_documents_keep_their_order_in_memory_and_in_segments() {
