@@ -460,28 +460,14 @@ export class TalonNativeIndexBase<D extends object = DocInput, Id extends DocId 
       return this.fastResponse(count);
     }
 
+    // Only what the caller gave, as reading each option takes time. `null` is the same as none.
+    const given = Object.entries(opts).filter(([, value]) => value !== undefined && value !== null);
     const r = this.exec({
       op: "search_parsed",
       query,
+      ...Object.fromEntries(given),
       limit,
       offset,
-      filter: opts.filter ?? {},
-      ...(opts.exclude_terms ? { exclude_terms: opts.exclude_terms } : {}),
-      ...(opts.field_weights ? { field_weights: opts.field_weights } : {}),
-      ...(opts.sort_by ? { sort_by: opts.sort_by } : {}),
-      need_exact_total: opts.need_exact_total ?? false,
-      need_facets: opts.need_facets ?? false,
-      enable_proximity_boost: opts.enable_proximity_boost ?? true,
-      highlight: opts.highlight ?? false,
-      include_docs: opts.include_docs ?? false,
-      ...(opts.highlight_pre !== undefined ? { highlight_pre: opts.highlight_pre } : {}),
-      ...(opts.highlight_post !== undefined ? { highlight_post: opts.highlight_post } : {}),
-      ...(opts.snippet_chars !== undefined ? { snippet_chars: opts.snippet_chars } : {}),
-      explain: opts.explain ?? false,
-      profile: opts.profile ?? false,
-      correct_typos: opts.correct_typos ?? false,
-      suggest_spelling: opts.suggest_spelling ?? false,
-      strict_syntax: opts.strict_syntax ?? false,
     });
     return (r.search as SearchResponse<D, Id> | undefined) ?? { hits: [], total_hits: 0 };
   }

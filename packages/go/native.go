@@ -521,44 +521,12 @@ func (idx *TalonNativeIndex) Search(query string, opts *SearchOptions) (*SearchR
 		return &SearchResponse{Hits: hits, TotalHits: uint64(total)}, nil
 	}
 
-	cmd := map[string]any{
-		"op":                     "search_parsed",
-		"q":                      query,
-		"limit":                  lim,
-		"offset":                 off,
-		"need_exact_total":       o.NeedExactTotal,
-		"need_facets":            o.NeedFacets,
-		"enable_proximity_boost": prox,
-		"highlight":              o.Highlight,
-		"include_docs":           o.IncludeDocs,
-		"explain":                o.Explain,
-		"profile":                o.Profile,
-		"correct_typos":          o.CorrectTypos,
-		"suggest_spelling":       o.SuggestSpelling,
-		"strict_syntax":          o.StrictSyntax,
-	}
-	if o.Filter != nil {
-		cmd["filter"] = o.Filter
-	}
-	if len(o.ExcludeTerms) > 0 {
-		cmd["exclude_terms"] = o.ExcludeTerms
-	}
-	if o.FieldWeights != nil {
-		cmd["field_weights"] = o.FieldWeights
-	}
-	if o.SortBy != "" {
-		cmd["sort_by"] = o.SortBy
-	}
-	if o.HighlightPre != "" {
-		cmd["highlight_pre"] = o.HighlightPre
-	}
-	if o.HighlightPost != "" {
-		cmd["highlight_post"] = o.HighlightPost
-	}
-	if o.SnippetChars > 0 {
-		cmd["snippet_chars"] = o.SnippetChars
-	}
-	resp, err := idx.execJSON(cmd)
+	o.Limit, o.Offset, o.SnippetChars = lim, off, max(o.SnippetChars, 0)
+	resp, err := idx.execJSON(struct {
+		Op string `json:"op"`
+		Q  string `json:"q"`
+		SearchOptions
+	}{"search_parsed", query, o})
 	if err != nil {
 		return nil, err
 	}

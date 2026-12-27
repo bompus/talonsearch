@@ -137,6 +137,14 @@ test("the HTTP client refuses unknown options before it sends anything", async (
   expect(sent).toEqual([{ requests }, { q: "mug", limit: 1 }]);
 });
 
+test("an option that is null counts as left out", () => {
+  const none = { filter: null, sort_by: null, highlight: null, snippet_chars: null };
+  const opts = { include_docs: true };
+  const { hits } = index.search("backpack", { ...none, ...opts } as object);
+  expect(hits).toHaveLength(1);
+  expect(hits).toEqual(index.search("backpack", opts).hits);
+});
+
 test("a structured search for part of a word returns snippets", () => {
   const queries: QueryKind[] = [
     { kind: "infix", needle: "ackpac", highlight: true },

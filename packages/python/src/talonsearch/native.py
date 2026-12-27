@@ -435,9 +435,11 @@ class TalonNativeIndex:
             "q": query,
             "limit": lim,
             "offset": off,
+        }
+        # Only what the caller turned on, as reading each option takes time.
+        flags = {
             "need_exact_total": need_exact_total,
             "need_facets": need_facets,
-            "enable_proximity_boost": enable_proximity_boost,
             "highlight": highlight,
             "include_docs": include_docs,
             "explain": explain,
@@ -446,6 +448,9 @@ class TalonNativeIndex:
             "suggest_spelling": suggest_spelling,
             "strict_syntax": strict_syntax,
         }
+        cmd.update((name, value) for name, value in flags.items() if value)
+        if not enable_proximity_boost:
+            cmd["enable_proximity_boost"] = enable_proximity_boost
         if filter is not None:
             cmd["filter"] = flt
         if exclude_terms:

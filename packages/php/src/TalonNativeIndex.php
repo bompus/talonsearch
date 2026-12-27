@@ -325,9 +325,11 @@ final class TalonNativeIndex
             'q' => $query,
             'limit' => $limit,
             'offset' => $offset,
+        ];
+        // Only what the caller turned on, as reading each option takes time.
+        $cmd += array_filter([
             'need_exact_total' => $needExact,
             'need_facets' => $needFacets,
-            'enable_proximity_boost' => $proximity,
             'highlight' => $highlight,
             'include_docs' => $includeDocs,
             'explain' => $explain,
@@ -335,7 +337,10 @@ final class TalonNativeIndex
             'correct_typos' => $correctTypos,
             'suggest_spelling' => $suggestSpelling,
             'strict_syntax' => $strictSyntax,
-        ];
+        ]);
+        if (!$proximity) {
+            $cmd['enable_proximity_boost'] = false;
+        }
         if ($filter !== []) {
             $cmd['filter'] = $filter;
         }
