@@ -66,7 +66,7 @@ OPTIONS:
   --url <url>                init: database to read tables from
   --force                    init: replace an existing config file
                              restore: replace an existing index
-                             export: replace an existing file
+                             export: replace an existing file, by one that only you can read
   --keep <n>                 backup: of each index, delete those older than the newest n
   --at <time>                restore: the newest backup up to this time in UTC, such as 2026-12-22
                              or 2026-12-22T17:00
@@ -598,9 +598,6 @@ fn cmd_export(args: &Args, config: &Path, words: &[String]) -> io::Result<()> {
         };
         let written = written.and_then(|n| out.sync_all().map(|()| n)).map_err(cannot);
         let placed = written.and_then(|n| {
-            if args.force {
-                keep_rights(&out, &to).map_err(cannot)?;
-            }
             drop(out);
             // An empty file holds the name, so that no other program's file is replaced.
             let claimed = !args.force;
@@ -633,23 +630,6 @@ fn cmd_export(args: &Args, config: &Path, words: &[String]) -> io::Result<()> {
 
 fn folder_of(file: &Path) -> &Path {
     file.parent().filter(|dir| !dir.as_os_str().is_empty()).unwrap_or(Path::new("."))
-}
-
-/// Gives `new` the owner and the access rights of the file `old` that it replaces, if there is one. Where
-/// it cannot have the owner or the group, only its own owner can read it.
-fn keep_rights(new: &fs::File, old: &Path) -> io::Result<()> {
-    #[cfg(unix)]
-    if let Ok(old) = fs::metadata(old) {
-        use std::os::unix::fs::{fchown, MetadataExt, PermissionsExt};
-        let now = new.metadata()?;
-        let is_same = (now.uid(), now.gid()) == (old.uid(), old.gid())
-            || fchown(new, Some(old.uid()), Some(old.gid())).is_ok();
-        let mode = old.mode() & if is_same { 0o777 } else { 0o700 };
-        new.set_permissions(fs::Permissions::from_mode(mode))?;
-    }
-    #[cfg(not(unix))]
-    let _ = (new, old);
-    Ok(())
 }
 
 /// Creates a file in the folder of `to`, under a name that nothing had. Only this user can read it.

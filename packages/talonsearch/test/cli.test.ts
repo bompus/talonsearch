@@ -932,7 +932,7 @@ describe("export", () => {
   });
 
   test.skipIf(process.platform === "win32")(
-    "only you can read a new file, and one that is replaced keeps its access rights",
+    "only you can read an export, also in place of a file that others could read",
     async () => {
       const dir = project("export-rights", { data_dir: "data", indexes: { notes: {} } });
       const docs = Array.from({ length: 200_000 }, (_, i) => ({ id: i + 1, body: `text ${i}` }));
@@ -959,11 +959,10 @@ describe("export", () => {
       expect(await end).toBe(0);
       expect([...seen]).toEqual([0o600]);
       expect(rights("new.jsonl")).toBe(0o600);
-      for (const mode of [0o600, 0o640, 0o644]) {
-        fs.chmodSync(path.join(dir, "new.jsonl"), mode);
-        expect(run(dir, ["export", "notes", "new.jsonl", "--force"]).code).toBe(0);
-        expect(rights("new.jsonl")).toBe(mode);
-      }
+      // Rights can say less than they do, as with an access list.
+      fs.chmodSync(path.join(dir, "new.jsonl"), 0o644);
+      expect(run(dir, ["export", "notes", "new.jsonl", "--force"]).code).toBe(0);
+      expect(rights("new.jsonl")).toBe(0o600);
       // The file that a link names is replaced, and not the link.
       fs.symlinkSync("new.jsonl", path.join(dir, "link.jsonl"));
       expect(run(dir, ["export", "notes", "link.jsonl", "--force"]).code).toBe(0);
