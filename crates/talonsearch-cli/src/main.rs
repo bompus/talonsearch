@@ -943,7 +943,8 @@ fn read_on_a_timer(item: LiveIndex, db: Database, every: Duration, tell: Tell) {
     );
     let mut is_filled = false;
     thread::spawn(move || loop {
-        let res = db::sync_index(&db, &item.source, &item.engine, false);
+        // One that has held its whole source also follows it to empty.
+        let res = db::sync_index(&db, &item.source, &item.engine, db::has_copy(&item));
         item.stale.store(res.is_err(), Ordering::Relaxed);
         if res.is_ok() && !std::mem::replace(&mut is_filled, true) {
             let _ = tell.filled.send(());

@@ -275,6 +275,15 @@ export function tablesSuite(label: string, open: () => Promise<Database>, close:
         await arrives(p, timed, "2", "Pot: Bolt\nGarden");
         db.exec("UPDATE meta SET meta_value = 'Bold' WHERE meta_value = 'Bolt'");
         await arrives(p, timed, "2", "Pot: Bold\nGarden");
+        // The last ones leave the view, and come back.
+        db.exec("UPDATE posts SET status = 'private' WHERE id IN (1, 2)");
+        await arrives(p, timed, "1", undefined);
+        expect(indexed(timed)).toEqual({});
+        await p.stop();
+        p = start("talonsearch", ["serve"], timed, db.url);
+        db.exec("UPDATE posts SET status = 'publish' WHERE id IN (1, 2)");
+        await arrives(p, timed, "2", "Pot: Bold\nGarden");
+        expect(p.log()).not.toContain("could not sync");
       } finally {
         await p.stop();
       }

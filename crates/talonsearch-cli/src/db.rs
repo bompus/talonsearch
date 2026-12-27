@@ -594,7 +594,7 @@ fn needs_fill(data_dir: &Path, group: &str, l: &LiveIndex, oid: Option<u32>) -> 
 }
 
 /// Whether the index can answer searches, if perhaps with old results.
-fn has_copy(l: &LiveIndex) -> bool {
+pub(crate) fn has_copy(l: &LiveIndex) -> bool {
     l.engine.is_complete(&l.rows_id)
 }
 
