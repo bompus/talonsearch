@@ -131,6 +131,12 @@ impl Counts {
 }
 
 impl Weights {
+    /// The words of a combined search over several indexes, which all count the same.
+    pub(super) fn alike(parts: &[Part<'_>], schema: &IndexSchema, query: &QueryKind) -> Self {
+        let stems = stems_of_tree(parts, schema, query);
+        Self { idfs: vec![1.0; stems.all.len()], stems }
+    }
+
     fn new(stems: Stems, counts: &Counts) -> Self {
         let small = |n: u64| u32::try_from(n).unwrap_or(u32::MAX);
         let documents = small(counts.documents).max(1);

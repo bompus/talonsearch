@@ -5,10 +5,11 @@
 use super::combined::left_out;
 use super::expand::prefix_within_osa;
 use super::filter::{build_excluded_bitmap, resolve_filter_cached};
+use super::many::Weights;
 use super::{execute_search_multi_inner, search_parts, Part, PARALLEL_SEG_THRESHOLD};
 use crate::analyzer::{damerau_levenshtein_bounded, lowercase, with_lower, words, Analyzer};
 use crate::combined::{plain_words, Lists};
-use crate::doc::{Correction, FieldMask, FilterSpec, QueryKind, SearchRequest};
+use crate::doc::{Correction, FieldMask, FilterSpec, QueryKind, SearchRequest, SearchResponse};
 use crate::fold::shown;
 use crate::schema::IndexSchema;
 use crate::segment::{CachedFilter, MmapSegment, SegmentTombstones};
@@ -156,6 +157,10 @@ pub(super) fn corrections(
         return Ok(Vec::new());
     }
 
+    // A pattern stands for the words of all indexes together, also where it says what is left out.
+    let left = Lists { none: outermost.to_vec(), ..Lists::default() }.into_query(false);
+    let is_one = parts.len() == 1;
+    let counted = (!outermost.is_empty() && !is_one).then(|| Weights::alike(parts, schema, &left));
     // Found once here, not again for each count.
     let without_excluded: Vec<_> = parts
         .iter()
@@ -163,7 +168,7 @@ pub(super) fn corrections(
             let mut slots = p.l0.slots_with_any(&excluded);
             let mut tombstones = without(*p, &req.filter, &excluded);
             if !outermost.is_empty() {
-                let (in_segments, in_memory) = left_out(*p, schema, outermost);
+                let (in_segments, in_memory) = left_out(*p, schema, &left, counted.as_ref());
 
                 slots.extend(in_memory);
                 let before = tombstones.as_deref().unwrap_or(p.tombstones);
@@ -216,9 +221,11 @@ pub(super) fn corrections(
             ..SearchRequest::default()
         };
         // Cannot fail, as it reads no document.
-        let count = |p| {
-            execute_search_multi_inner(p, schema, &all, false, false).map_or(0, |r| r.total_hits)
-        };
+        let total = |found: io::Result<SearchResponse>| found.map_or(0, |found| found.total_hits);
+        if !is_one && matches!(all.query, QueryKind::Combined { .. }) {
+            return total(search_parts(&parts, schema, &all, false, false));
+        }
+        let count = |p| total(execute_search_multi_inner(p, schema, &all, false, false));
         parts.iter().map(|p| count(*p)).sum::<u64>()
     };
     let documents = documents_with(&[]) as f64;

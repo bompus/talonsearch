@@ -8,6 +8,7 @@ use crate::doc::{
     SearchRequest, SearchResponse, SortBy, MAX_COMPLETIONS,
 };
 use crate::memtable::L0Memtable;
+use crate::parser::parse_query;
 use crate::query::{execute_corrected, Part};
 use crate::{IdType, IndexSchema, StemmerMode, TalonEngine};
 use serde_json::{json, Value};
@@ -720,4 +721,46 @@ fn refuses_indexes_that_cannot_be_searched_together() {
     }
     let blocks = dir.create("blocks", &IndexSchema { docstore_block_size: 16, ..plain });
     assert!(SeveralIndexes::new(vec![("a", &a), ("blocks", &blocks)]).is_ok());
+}
+
+/// `leavin*` stands for every form of `leaving`, which only one index has.
+#[test]
+fn what_is_left_out_in_all_indexes_corrects_no_word_in_one() {
+    let dir = TempDir::new("left_out");
+    let schema = IndexSchema::default();
+    let doc = |id, body: &str| DocInput { id, body: body.into(), ..DocInput::default() };
+    let docs = [doc(1, "leaving"), doc(2, "attendance leave"), doc(3, "manager")];
+    for flush in [false, true] {
+        let make = |name: &str, docs: &[DocInput]| {
+            let engine = dir.create(&format!("{name}{flush}"), &schema);
+            engine.upsert_batch_live(docs.to_vec()).unwrap();
+            if flush {
+                engine.flush_l0(1).unwrap();
+            }
+            engine
+        };
+        let (a, b, one) = (make("a", &docs[..1]), make("b", &docs[1..]), make("one", &docs));
+        let several = SeveralIndexes::new(vec![("a", &a), ("b", &b)]).unwrap();
+        for (query, corrected) in [
+            ("atendance -leavin*", false),
+            ("zz OR (atendance -leavin*)", false),
+            ("atendance -leavinx*", true),
+            ("manadger -leavin*", true),
+            ("zz OR (manadger -leavin*)", true),
+        ] {
+            for suggest in [false, true] {
+                let req = SearchRequest { correct_typos: true, ..parse_query(query, 10) };
+                let req = if suggest {
+                    let typed = Some(query.to_owned());
+                    SearchRequest { correct_typos: false, suggest_spelling: true, typed, ..req }
+                } else {
+                    req
+                };
+                for found in [several.search(&req).unwrap(), one.search(&req).unwrap()] {
+                    let changed = found.did_you_mean.is_some() || !found.corrected.is_empty();
+                    assert_eq!(changed, corrected, "{query} {suggest}");
+                }
+            }
+        }
+    }
 }
