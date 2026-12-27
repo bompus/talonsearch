@@ -695,3 +695,26 @@ fn a_live_reader_does_not_count_what_was_there_before_damaged_files() {
     drop((live, writer));
     std::fs::remove_dir_all(&root).unwrap();
 }
+
+/// It would have the damage too, and nobody would know until it is needed.
+#[test]
+fn an_index_with_a_file_that_is_cut_or_missing_is_not_copied_for_a_backup() {
+    let (root, segment, _) = undamaged("copied");
+    let to = root.with_extension("copy");
+    let copy = || talonsearch_core::freeze::freeze(&root, &to);
+    assert_eq!(copy().unwrap().documents, 16);
+    std::fs::remove_dir_all(&to).unwrap();
+    for name in ["docstore.bin", "dict.zst", "positions.bin"] {
+        let path = segment.join(name);
+        let right = std::fs::read(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert!(damage(copy(), name).contains(name));
+        std::fs::write(&path, &right[..right.len() - 1]).unwrap();
+        assert!(damage(copy(), name).contains(name));
+        std::fs::remove_file(&path).unwrap();
+        std::fs::write(&path, right).unwrap();
+    }
+    assert_eq!(copy().unwrap().documents, 16);
+    std::fs::remove_dir_all(&to).unwrap();
+    std::fs::remove_dir_all(&root).unwrap();
+}

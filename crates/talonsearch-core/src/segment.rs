@@ -3031,7 +3031,7 @@ pub struct MmapSegment {
     docstore_ddict_lazy: OnceLock<Option<UnpackDict>>,
     filter_cache: RwLock<FilterMapCache>,
     /// Set once a damaged part was read.
-    damaged: Arc<AtomicBool>,
+    damaged: Arc<OnceLock<Damaged>>,
     /// Segments of earlier versions have no checksums.
     has_sums: bool,
 }
@@ -3148,6 +3148,11 @@ impl MmapSegment {
         self.dict.as_ref().unwrap_or_else(|why| why.clone().stop())
     }
 
+    /// An error if a file was found to be damaged, at the latest when the segment was opened.
+    pub(crate) fn check_found(&self) -> io::Result<()> {
+        self.damaged.get().map_or(Ok(()), |why| Err(why.clone().into()))
+    }
+
     /// Whether a merge would make files again that are damaged, or that nothing can check. Reads all of
     /// those which it can make.
     pub(crate) fn wants_merge(&self) -> bool {
@@ -3159,7 +3164,7 @@ impl MmapSegment {
             &self.roaring_file,
         ];
         !self.has_sums
-            || self.damaged.load(Ordering::Relaxed)
+            || self.damaged.get().is_some()
             || self.dict.as_ref().map_or(true, |d| !d.is_whole())
             || self.infix.as_ref().map_or(true, |i| !i.is_whole())
             || lists.into_iter().any(|file| file.all().is_err())

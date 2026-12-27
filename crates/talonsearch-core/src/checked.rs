@@ -24,7 +24,7 @@ use std::ops::Range;
 use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 /// Bytes that one checksum is for: four pages of memory. `docstore.bin` has one for each block, so that a
 /// wrong one does not take the documents beside it along.
@@ -103,7 +103,7 @@ pub(crate) struct SegmentSums {
     /// `None` in a segment of an earlier version, which has no checksums.
     files: Option<Vec<Recorded>>,
     segment: String,
-    damaged: Arc<AtomicBool>,
+    damaged: Arc<OnceLock<Damaged>>,
 }
 
 /// Whether a merge can make the file again when it is damaged.
@@ -128,13 +128,19 @@ fn known(e: &io::Error) -> Option<Damaged> {
     e.get_ref()?.downcast_ref::<Damaged>().cloned()
 }
 
-fn said(segment: &str, file: &str, damaged: &AtomicBool, what: impl fmt::Display) -> Damaged {
+fn said(
+    segment: &str,
+    file: &str,
+    damaged: &OnceLock<Damaged>,
+    what: impl fmt::Display,
+) -> Damaged {
     let why = format!("{segment}/{file} is damaged ({what}); {}", remedy(file));
+    let why = Damaged(why);
     // Once, as every request that needs it gets the error.
-    if !damaged.swap(true, Ordering::Relaxed) {
+    if damaged.set(why.clone()).is_ok() {
         crate::log!("talonsearch: {why}");
     }
-    Damaged(why)
+    why
 }
 
 impl SegmentSums {
@@ -166,8 +172,8 @@ impl SegmentSums {
         said(&self.segment, SUMS, &self.damaged, "it is missing")
     }
 
-    /// Set once a file of the segment was found to be damaged.
-    pub(crate) fn damaged(&self) -> Arc<AtomicBool> {
+    /// The first error of a file of the segment, once there is one.
+    pub(crate) fn damaged(&self) -> Arc<OnceLock<Damaged>> {
         Arc::clone(&self.damaged)
     }
 
@@ -322,7 +328,7 @@ pub(crate) struct Checked {
     sums: Option<Sums>,
     segment: String,
     name: &'static str,
-    damaged: Arc<AtomicBool>,
+    damaged: Arc<OnceLock<Damaged>>,
     /// Why nothing of it can be read.
     broken: Option<Damaged>,
 }

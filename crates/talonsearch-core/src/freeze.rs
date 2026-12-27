@@ -162,6 +162,8 @@ pub fn inspect(frozen: &Path) -> io::Result<Contents> {
     drop(log);
     drop(ShmWriter::open_or_create(&frozen.join("state.shm"), generation, length)?);
     let opened = TalonEngine::open_read_only_live(frozen)?;
+    // One that is cut or missing does not keep an index from being opened.
+    opened.snap.load().segments.iter().try_for_each(|seg| seg.check_found())?;
     let (documents, schema) = (opened.sizes().documents, opened.schema().clone());
     Ok(Contents { generation, documents, schema })
 }
