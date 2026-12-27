@@ -1,0 +1,5 @@
+# The C zstd takes its memory from the allocator of the program, as all else does. See
+# crates/talonsearch-core/src/block_zstd/memory.rs, whose test fails without this.
+[env]
+CFLAGS_x86_64-unknown-linux-gnu = "-Dmalloc=talonsearch_c_malloc -Dcalloc=talonsearch_c_calloc -Dfree=talonsearch_c_free"
+CFLAGS_aarch64-unknown-linux-gnu = "-Dmalloc=talonsearch_c_malloc -Dcalloc=talonsearch_c_calloc -Dfree=talonsearch_c_free"

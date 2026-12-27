@@ -47,7 +47,7 @@ Publishing, tagging and announcing wait for the maintainer's go. So does making 
 ## Rust invariants
 
 - Keep `unsafe_code = "deny"` at the workspace level; every justified `unsafe`
-  block (`memmap2::Mmap`, C-ABI FFI boundaries, `malloc_trim`) carries
+  block (`memmap2::Mmap`, C-ABI FFI boundaries, the memory of zstd) carries
   `#[expect(unsafe_code, reason = "...")]`.
 - Do not add `panic = "abort"` or `-C target-cpu=native` to `Cargo.toml`
   release profiles so prebuilt shared libraries stay portable and panic-safe.

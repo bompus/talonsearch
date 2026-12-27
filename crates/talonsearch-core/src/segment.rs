@@ -268,20 +268,6 @@ pub enum CachedFilter {
     Exclude(Arc<RoaringBitmap>),
 }
 
-#[cfg(target_env = "gnu")]
-#[expect(unsafe_code, reason = "glibc malloc_trim returns temporary build arenas to the OS")]
-pub(crate) fn trim_allocator() {
-    extern "C" {
-        fn malloc_trim(pad: usize) -> i32;
-    }
-    unsafe {
-        malloc_trim(0);
-    }
-}
-
-#[cfg(not(target_env = "gnu"))]
-pub(crate) fn trim_allocator() {}
-
 struct DocBlockCache {
     seg_id: u64,
     block_idx: usize,
@@ -990,7 +976,6 @@ pub fn build_segments_from_jsonl(
         };
         out.push((name, meta?));
         keys = next?;
-        trim_allocator();
         if is_last {
             return Ok(out);
         }
@@ -1374,9 +1359,6 @@ pub fn build_segment_from_docs_with_older_dict<D: Borrow<DocInput> + Sync>(
         older_dict,
     )?;
     drop(pool);
-    if docs.len() >= 10_000 {
-        trim_allocator();
-    }
     Ok(meta)
 }
 
@@ -1680,7 +1662,7 @@ fn into_waves(
         }
         drop(seen);
         let threads = (wave.len() / 512).clamp(1, threads);
-        let is_large = wave.len() >= 10_000;
+
         (*wave, *wave_own) = (Vec::new(), Vec::new());
         pool.install(|| {
             keys.par_sort_unstable_by_key(|k: &MergeKey| {
@@ -1714,9 +1696,6 @@ fn into_waves(
                 threads,
                 older_dict,
             )?;
-        }
-        if is_large {
-            trim_allocator();
         }
         *wave_bytes = 0;
         Ok(())

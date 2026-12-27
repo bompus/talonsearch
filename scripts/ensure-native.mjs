@@ -49,7 +49,7 @@ const daemonPath = path.join(releaseDir, daemonName);
 const cliPath = path.join(releaseDir, cliName);
 const stampFile = path.join(releaseDir, ".talonsearch-native.stamp");
 
-const sources = ["crates", "native", "Cargo.toml", "Cargo.lock"];
+const sources = [".cargo", "crates", "native", "Cargo.toml", "Cargo.lock"];
 
 /** @param {string[]} args */
 function git(args, rejectStderr = false) {

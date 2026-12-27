@@ -45,6 +45,14 @@ extern "C" {
 // The library allocates through these, so its memory is that of the program's allocator.
 // SAFETY of all: the sizes and alignments are those of a `Layout` on the other side.
 
+// Not for other programs that load ours as a library.
+std::arch::global_asm!(
+    ".hidden talon_host_alloc",
+    ".hidden talon_host_alloc_zeroed",
+    ".hidden talon_host_realloc",
+    ".hidden talon_host_free"
+);
+
 #[no_mangle]
 unsafe extern "C" fn talon_host_alloc(size: usize, align: usize) -> *mut u8 {
     alloc(Layout::from_size_align_unchecked(size, align))

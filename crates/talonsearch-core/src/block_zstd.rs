@@ -8,6 +8,10 @@ mod c;
 #[cfg(bun_zstd)]
 mod bun;
 
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[expect(unsafe_code, reason = "malloc, calloc and free for the C zstd")]
+mod memory;
+
 pub(crate) mod frames;
 
 #[cfg(bun_zstd)]
