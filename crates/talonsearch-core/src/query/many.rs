@@ -483,7 +483,7 @@ pub(super) fn search(
         sorted = super::sorted::page(parts, &matched, req, offset, limit, &|only, count| {
             let restricted: Vec<(Part<'_>, &Only)> = parts.iter().copied().zip(only).collect();
             let ranked = in_each(&restricted, parallel, |(part, only)| {
-                let (segments, slots) = (Some(&only.segments[..]), Some(&only.not_slots));
+                let (segments, slots) = (Some(&only.segments[..]), Some(only.in_memory()));
                 let part = Part { only: segments, l0_excluded: slots, ..part };
                 (rank(part, schema, &scored, Some(&weights), 0, count, None), None)
             });

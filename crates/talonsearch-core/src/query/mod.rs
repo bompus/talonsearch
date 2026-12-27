@@ -383,7 +383,7 @@ pub(crate) struct Part<'a> {
     pub(crate) tombstones: &'a [SegmentTombstones],
     pub(crate) l0: &'a L0Memtable,
     /// The documents in memory that a search leaves out, in place of those with its excluded words.
-    pub(crate) l0_excluded: Option<&'a FxHashSet<u32>>,
+    pub(crate) l0_excluded: Option<L0Exclude<'a>>,
     /// For each segment, the only documents that a search looks at. They have to pass its filter.
     pub(crate) only: Option<&'a [RoaringBitmap]>,
 }
@@ -621,7 +621,7 @@ fn sort_one(
     let scored = sorted::scored(req);
     sorted::page(&[part], matched, req, offset, limit, &|only, count| {
         let part =
-            Part { only: Some(&only[0].segments), l0_excluded: Some(&only[0].not_slots), ..part };
+            Part { only: Some(&only[0].segments), l0_excluded: Some(only[0].in_memory()), ..part };
         let ranked = rank(part, schema, &scored, None, 0, count, None);
         ranked.hits.into_iter().map(|hit| (0, hit)).collect()
     })
@@ -756,7 +756,7 @@ fn rank(
     } else {
         req.exclude_terms.iter().map(|t| analyzer.stem_owned(t)).collect()
     };
-    let l0_exclude = l0_excluded.map_or(L0Exclude::Stems(&exclude_stems), L0Exclude::Slots);
+    let l0_exclude = l0_excluded.unwrap_or(L0Exclude::Stems(&exclude_stems));
     let room = fetch_limit.min(MAX_SEARCH_LIMIT) * segments.len().min(4);
     let mut all_hits: Vec<InternalHit> = Vec::with_capacity(room);
     let mut total_hits = 0u64;

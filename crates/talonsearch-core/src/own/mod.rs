@@ -16,6 +16,8 @@ pub(crate) mod segment;
 mod sort;
 mod table;
 pub(crate) mod tally;
+#[cfg(test)]
+mod tests;
 mod values;
 
 pub(crate) use counts::{read_counts, to_value};

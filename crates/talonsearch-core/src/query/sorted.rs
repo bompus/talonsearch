@@ -11,6 +11,7 @@ use super::cursor::InternalHit;
 use super::plan::has_score;
 use super::{Matched, Part};
 use crate::doc::{SearchRequest, SortBy};
+use crate::memtable::L0Exclude;
 use crate::own::order::{Order, SegmentOrder, SortValue};
 use crate::own::tally::Found;
 use crate::own::{to_value, Few, OwnSort, SortBy as By};
@@ -30,8 +31,14 @@ const PARALLEL_DOCS: u64 = 200_000;
 pub(super) struct Only {
     /// For each segment.
     pub(super) segments: Vec<RoaringBitmap>,
-    /// The slots in memory that it leaves out, which are all others that were found.
-    pub(super) not_slots: FxHashSet<u32>,
+    /// The slots in memory.
+    slots: FxHashSet<u32>,
+}
+
+impl Only {
+    pub(super) const fn in_memory(&self) -> L0Exclude<'_> {
+        L0Exclude::AllBut(&self.slots)
+    }
 }
 
 /// A hit with the values that it is sorted by, and the number of its index.
@@ -163,10 +170,10 @@ fn order_equal_ones(
     // More documents than were asked for can be equal to the last one.
     let last = groups.pop_if(|group| group.end == hits.len() && hits.len() > page.end);
     if !groups.is_empty() {
-        let mut only = only_none(parts, found);
+        let mut only = only_none(parts);
         for hit in groups.iter().flat_map(|group| &hits[group.clone()]) {
             if hit.hit.seg_idx == MEMORY {
-                only[hit.index].not_slots.remove(&hit.hit.internal_doc);
+                only[hit.index].slots.insert(hit.hit.internal_doc);
             } else {
                 only[hit.index].segments[hit.hit.seg_idx].insert(hit.hit.internal_doc);
             }
@@ -186,16 +193,14 @@ fn order_equal_ones(
     }
     if let Some(last) = last {
         let values = hits[last.start].values.clone();
-        let mut only = only_none(parts, found);
+        let mut only = only_none(parts);
         for ((part, matched), only) in parts.iter().zip(found).zip(&mut only) {
             for (at, docs) in &matched.segments {
                 if let Some(in_order) = SegmentOrder::new(&part.segments[*at], order) {
                     only.segments[*at] = in_order.equal(&values, docs);
                 }
             }
-            for slot in part.l0.equal_in_order(&matched.slots, order, &values) {
-                only.not_slots.remove(&slot);
-            }
+            only.slots.extend(part.l0.equal_in_order(&matched.slots, order, &values));
         }
         let best = by_relevance(&only, page.end - last.start);
         hits.truncate(last.start);
@@ -217,12 +222,12 @@ fn order_equal_ones(
 }
 
 /// For each index, no document at all.
-fn only_none(parts: &[Part<'_>], found: &[Matched]) -> Vec<Only> {
-    let none = |(part, matched): (&Part<'_>, &Matched)| Only {
+fn only_none(parts: &[Part<'_>]) -> Vec<Only> {
+    let none = |part: &Part<'_>| Only {
         segments: vec![RoaringBitmap::new(); part.segments.len()],
-        not_slots: matched.slots.iter().copied().collect(),
+        slots: FxHashSet::default(),
     };
-    parts.iter().zip(found).map(none).collect()
+    parts.iter().map(none).collect()
 }
 
 /// The search that finds the documents to sort.

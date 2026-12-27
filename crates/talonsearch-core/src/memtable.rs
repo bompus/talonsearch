@@ -372,17 +372,18 @@ impl L0Part<'_> {
 
     /// Whether a search leaves out the document at each place. Empty when it leaves out none.
     fn excluded(&self, exclude: L0Exclude<'_>) -> Vec<bool> {
-        let mut out = Vec::new();
+        let is_all_but = matches!(exclude, L0Exclude::AllBut(_));
+        let mut out = if is_all_but { vec![true; self.docs.len()] } else { Vec::new() };
         let mut add = |place: u32| {
             if out.is_empty() {
                 out.resize(self.docs.len(), false);
             }
             if let Some(excluded) = out.get_mut(place as usize) {
-                *excluded = true;
+                *excluded = !is_all_but;
             }
         };
         match exclude {
-            L0Exclude::Slots(slots) => {
+            L0Exclude::Slots(slots) | L0Exclude::AllBut(slots) => {
                 slots.iter().filter_map(|slot| slot.checked_sub(self.base)).for_each(add);
             }
             L0Exclude::Stems(stems) => {
@@ -422,6 +423,8 @@ pub enum L0Exclude<'a> {
     Stems(&'a [String]),
     /// Those in these slots, found before with `slots_with_any`, for many searches in a row.
     Slots(&'a FxHashSet<u32>),
+    /// All but those in these slots.
+    AllBut(&'a FxHashSet<u32>),
 }
 
 /// Bytes of the log that are read while writes wait.

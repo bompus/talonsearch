@@ -1,14 +1,14 @@
 //! Filters on the caller's own fields find what a plain look at every document finds, however the
 //! documents are spread over segments and memory.
 
+use crate::{
+    freeze, CompleteRequest, DocInput, DocMapper, FieldKind, FilterSpec, IndexSchema,
+    ParsedSearchRequest, SearchHit, SearchRequest, SeveralIndexes, TalonEngine,
+};
 use serde_json::{json, Map, Value};
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use talonsearch_core::{
-    freeze, CompleteRequest, DocInput, DocMapper, FieldKind, FilterSpec, IndexSchema,
-    ParsedSearchRequest, SearchHit, SearchRequest, SeveralIndexes, TalonEngine,
-};
 
 struct TempDir(PathBuf);
 
@@ -296,6 +296,36 @@ fn random_filter(rng: &mut Rng, fields: &[Field]) -> Map<String, Value> {
     filter
 }
 
+/// What a search can ask for beside its text, its filter, `facets` and `sort`. None of it changes which
+/// documents are found, except `exclude_terms`.
+fn random_options(rng: &mut Rng) -> Map<String, Value> {
+    let words = [json!(["rare"]), json!(["other", "absent"]), json!(["common"])];
+    let spelling = ["correct_typos", "suggest_spelling"][rng.below(2)];
+    let options = [
+        ("exclude_terms", words[rng.below(3)].clone()),
+        ("field_weights", json!({ "title": 1 + rng.below(9), "body": 0 })),
+        ("enable_proximity_boost", json!(false)),
+        ("snippet_chars", json!(24 + rng.below(100))),
+        ("highlight_pre", json!("[")),
+        ("highlight", json!(true)),
+        ("include_docs", json!(true)),
+        ("explain", json!(true)),
+        ("profile", json!(true)),
+        (spelling, json!(true)),
+    ];
+    let picked = options.into_iter().filter(|_| rng.one_in(4));
+    picked.map(|(name, value)| (name.to_owned(), value)).collect()
+}
+
+/// Whether a document has the words of the search and none that its options leave out.
+fn has_words(doc: &Map<String, Value>, query: &str, options: &Map<String, Value>) -> bool {
+    let title = doc["title"].as_str().unwrap();
+    let without = options.get("exclude_terms").and_then(Value::as_array).into_iter().flatten();
+    let is_out = |word: &Value| title.contains(word.as_str().unwrap());
+    (query == "*" || query.split(" | ").any(|word| title.contains(word)))
+        && !without.into_iter().any(is_out)
+}
+
 fn request(engine: &TalonEngine, query: &str, filter: &Value, sort: &str) -> SearchRequest {
     let wanted = json!({
         "query": query, "filter": filter, "limit": 1000, "need_exact_total": true, "sort_by": sort,
@@ -305,12 +335,18 @@ fn request(engine: &TalonEngine, query: &str, filter: &Value, sort: &str) -> Sea
 
 fn request_of(engine: &TalonEngine, mut wanted: Value) -> SearchRequest {
     engine.mapper().rewrite_search(&mut wanted).unwrap();
-    let parsed: talonsearch_core::ParsedSearchRequest = serde_json::from_value(wanted).unwrap();
+    let parsed: crate::ParsedSearchRequest = serde_json::from_value(wanted).unwrap();
     parsed.into_search_request(engine.mapper()).unwrap()
 }
 
 /// What a search finds must be the documents that pass, for every way that a search takes.
-fn assert_finds(engine: &TalonEngine, docs: &Docs, fields: &[Field], filter: &Map<String, Value>) {
+fn assert_finds(
+    rng: &mut Rng,
+    engine: &TalonEngine,
+    docs: &Docs,
+    fields: &[Field],
+    filter: &Map<String, Value>,
+) {
     let given = Value::Object(filter.clone());
     let read: FilterSpec = engine.mapper().read_filter(given.clone()).unwrap();
     let mut right: BTreeSet<u64> = BTreeSet::new();
@@ -324,7 +360,6 @@ fn assert_finds(engine: &TalonEngine, docs: &Docs, fields: &[Field], filter: &Ma
             right.insert(id);
         }
     }
-    let has = |id: &&u64, word: &str| docs[*id].0["title"].as_str().unwrap().contains(word);
     for (query, sort) in [
         ("*", "relevance"),
         ("common", "relevance"),
@@ -332,18 +367,19 @@ fn assert_finds(engine: &TalonEngine, docs: &Docs, fields: &[Field], filter: &Ma
         ("*", "id_asc"),
         ("common | rare", "id_desc"),
     ] {
-        let found = engine.search(&request(engine, query, &given, sort)).unwrap();
-        let wanted: Vec<u64> = match query {
-            "*" => right.iter().copied().collect(),
-            "common | rare" => {
-                right.iter().filter(|id| has(id, "common") || has(id, "rare")).copied().collect()
-            }
-            word => right.iter().filter(|id| has(id, word)).copied().collect(),
-        };
-        assert_eq!(found.total_hits as usize, wanted.len(), "{query} {sort} {given}");
+        let options = random_options(rng);
+        let mut asked = json!({
+            "query": query, "filter": given, "limit": 1000, "need_exact_total": true, "sort_by": sort,
+        });
+        asked.as_object_mut().unwrap().extend(options.clone());
+        let what = asked.to_string();
+        let found = engine.search(&request_of(engine, asked)).unwrap();
+        let has = |id: &&u64| has_words(&docs[*id].0, query, &options);
+        let wanted: Vec<u64> = right.iter().filter(has).copied().collect();
+        assert_eq!(found.total_hits as usize, wanted.len(), "{what}");
         let ids: BTreeSet<u64> = found.hits.iter().map(|hit| hit.id).collect();
         assert_eq!(ids.len(), wanted.len().min(1000));
-        assert!(ids.iter().all(|id| wanted.binary_search(id).is_ok()), "{query} {sort} {given}");
+        assert!(ids.iter().all(|id| wanted.binary_search(id).is_ok()), "{what}");
     }
 }
 
@@ -554,17 +590,18 @@ fn assert_counts(
     }
     let word = ["*", "common", "rare"][rng.below(3)];
     let mut wanted = json!({ "query": word, "filter": filter, "facets": facets, "limit": 5, "need_facets": rng.one_in(3), "sort_by": (["relevance", "id_asc", "year_desc"][rng.below(3)]) });
+    let options = random_options(rng);
+    wanted.as_object_mut().unwrap().extend(options.clone());
     let asked = wanted.clone();
     engine.mapper().rewrite_search(&mut wanted).unwrap();
-    let parsed: talonsearch_core::ParsedSearchRequest = serde_json::from_value(wanted).unwrap();
+    let parsed: crate::ParsedSearchRequest = serde_json::from_value(wanted).unwrap();
     let found = engine.search(&parsed.into_search_request(engine.mapper()).unwrap()).unwrap();
     let found = serde_json::to_value(&found).unwrap();
     for (field, facet) in counted.iter().zip(&facets) {
         let mut others = filter.clone();
         others.remove(&field.name);
         let is_found = |doc: &&Map<String, Value>| {
-            (word == "*" || doc["title"].as_str().unwrap().contains(word))
-                && has_all(doc, fields, &others)
+            has_words(doc, word, &options) && has_all(doc, fields, &others)
         };
         let right = plain_counts(field, facet, docs.values().map(|(doc, _)| doc).filter(is_found));
         assert_eq!(found["counts"][&field.name], right, "{asked}");
@@ -574,7 +611,7 @@ fn assert_counts(
 /// A search with its own way of asking, read as a server reads it.
 fn read(engine: &TalonEngine, mut asked: Value) -> SearchRequest {
     engine.mapper().rewrite_search(&mut asked).unwrap();
-    let parsed: talonsearch_core::ParsedSearchRequest = serde_json::from_value(asked).unwrap();
+    let parsed: crate::ParsedSearchRequest = serde_json::from_value(asked).unwrap();
     parsed.into_search_request(engine.mapper()).unwrap()
 }
 
@@ -602,7 +639,12 @@ fn assert_sorted(
     let end = if by.is_empty() { ["id", "-id"][rng.below(2)] } else { end };
     sort.extend((!end.is_empty()).then(|| end.to_owned()));
     let word = ["*", "common", "rare | common"][rng.below(3)];
-    let asked = json!({ "query": word, "filter": filter, "sort": sort });
+    let options = Value::Object(random_options(rng));
+    let with_options = |mut asked: Value| {
+        asked.as_object_mut().unwrap().extend(options.as_object().unwrap().clone());
+        asked
+    };
+    let asked = with_options(json!({ "query": word, "filter": filter, "sort": sort }));
     let with = |more: Value| {
         let mut asked = asked.clone();
         for (key, value) in more.as_object().unwrap() {
@@ -612,7 +654,7 @@ fn assert_sorted(
     };
 
     // Equal ones come as in a search by relevance.
-    let relevance = json!({ "query": word, "filter": filter, "limit": 1000 });
+    let relevance = with_options(json!({ "query": word, "filter": filter, "limit": 1000 }));
     let by_relevance = SearchRequest { limit: 100_000, ..read(engine, relevance) };
     let ranked = engine.search_unclamped(&by_relevance).unwrap().hits;
     // The value that decides: the lowest, or the highest the other way round.
@@ -795,24 +837,30 @@ fn round_of_changes(root: &Path, seed: u64) {
     let path = root.join("index");
     let built = TalonEngine::build_and_open_with_schema(&file, &path, schema, 3);
     let mut engine = built.unwrap().0;
-    for step in 0..9 {
+    for step in 0..11 {
         match step {
             0 => {}
             // In memory.
-            1 | 5 => {
+            1 | 6 => {
                 let count = 1 + rng.below(900);
                 let docs = new(&mut rng, &mut docs, count);
                 engine.upsert(engine.mapper().parse_docs(&docs).unwrap()).unwrap();
             }
-            2 | 6 => {
+            // A flush that is under way: older documents in one table, new ones in another.
+            2 | 7 => {
+                let count = 1 + rng.below(300);
+                let docs = new(&mut rng, &mut docs, count);
+                engine.upsert(engine.mapper().parse_docs(&docs).unwrap()).unwrap();
+            }
+            3 | 8 => {
                 engine.flush_l0(3).unwrap();
             }
-            3 => {
+            4 => {
                 let gone: Vec<u64> = (0..rng.below(800)).map(|_| rng.below(6_000) as u64).collect();
                 engine.delete_batch_live(&gone).unwrap();
                 docs.retain(|id, _| !gone.contains(id));
             }
-            4 => {
+            5 => {
                 let mut changes = Vec::new();
                 for _ in 0..rng.below(300) {
                     let id = rng.below(6_000) as u64;
@@ -828,7 +876,7 @@ fn round_of_changes(root: &Path, seed: u64) {
                     engine.update(&engine.mapper().parse_patches(&changes).unwrap()).unwrap();
                 }
             }
-            7 => {
+            9 => {
                 engine.compact(3).unwrap();
             }
             _ => {
@@ -840,7 +888,7 @@ fn round_of_changes(root: &Path, seed: u64) {
         }
         for _ in 0..12 {
             let filter = random_filter(&mut rng, &fields);
-            assert_finds(&engine, &docs, &fields, &filter);
+            assert_finds(&mut rng, &engine, &docs, &fields, &filter);
             assert_counts(&mut rng, &engine, &docs, &fields, &filter);
         }
         for _ in 0..6 {
@@ -851,7 +899,7 @@ fn round_of_changes(root: &Path, seed: u64) {
         for field in fields.iter().filter(|field| field.kind == "number") {
             let range = field.range(&mut rng);
             let filter = Map::from_iter([(field.name.clone(), range)]);
-            assert_finds(&engine, &docs, &fields, &filter);
+            assert_finds(&mut rng, &engine, &docs, &fields, &filter);
             assert_counts(&mut rng, &engine, &docs, &fields, &filter);
             assert_sorted(&mut rng, &engine, &docs, &fields, &filter);
             if rng.one_in(2) {
@@ -865,7 +913,7 @@ fn round_of_changes(root: &Path, seed: u64) {
             .search(&request(&engine, "*", &json!({ "tenant_id": doc["tenant_id"] }), "id_asc"))
             .unwrap();
         assert!(hit.total_hits > 0);
-        let stored = talonsearch_core::Mapped {
+        let stored = crate::Mapped {
             mapper: engine.mapper().clone(),
             inner: engine.get_doc(*id).unwrap().unwrap(),
         };
@@ -880,8 +928,8 @@ fn round_of_changes(root: &Path, seed: u64) {
     assert_eq!(frozen.documents, docs.len());
     let copy = TalonEngine::open(&root.join("copy")).unwrap();
     let filter = random_filter(&mut rng, &fields);
-    assert_finds(&reader, &docs, &fields, &filter);
-    assert_finds(&copy, &docs, &fields, &filter);
+    assert_finds(&mut rng, &reader, &docs, &fields, &filter);
+    assert_finds(&mut rng, &copy, &docs, &fields, &filter);
     assert_counts(&mut rng, &reader, &docs, &fields, &filter);
     assert_sorted(&mut rng, &reader, &docs, &fields, &filter);
 }
@@ -1807,7 +1855,7 @@ fn equal_hits_have_no_order_without_the_field_that_decides_it() {
     std::fs::write(&path, bytes).unwrap();
     let engine = TalonEngine::open(&root).unwrap();
     let error = first(&engine, "relevance").unwrap_err();
-    assert!(talonsearch_core::is_damaged(&error), "{error}");
+    assert!(crate::is_damaged(&error), "{error}");
     assert_eq!(first(&engine, "id_asc").unwrap(), 1);
 }
 
@@ -1964,7 +2012,7 @@ fn a_sync_for_a_number_that_no_float_has_deletes_nothing() {
     engine.upsert(engine.mapper().parse_docs(doc).unwrap()).unwrap();
     for place in ["in memory", "in a segment"] {
         let filter = |n: &str| {
-            let read = talonsearch_core::read_json(format!(r#"{{"n": {n}}}"#).as_bytes());
+            let read = crate::read_json(format!(r#"{{"n": {n}}}"#).as_bytes());
             read.map_err(|e| e.to_string()).and_then(|filter| engine.mapper().read_filter(filter))
         };
         for wrong in [
@@ -2009,7 +2057,7 @@ fn a_large_number_with_a_point_is_no_text_of_another() {
         ("1.8446744073709552e19", false),
         ("\"18446744073709551616\"", true),
     ] {
-        let json = talonsearch_core::read_json(format!(r#"{{"sku": {sku}}}"#).as_bytes()).unwrap();
+        let json = crate::read_json(format!(r#"{{"sku": {sku}}}"#).as_bytes()).unwrap();
         assert_eq!(mapper.read_filter(json).is_ok(), is_right, "{sku}");
         let docs = mapper.parse_docs(format!(r#"[{{"id": 1, "sku": {sku}}}]"#).as_bytes());
         assert_eq!(docs.is_ok(), is_right, "{sku}: {docs:?}");
