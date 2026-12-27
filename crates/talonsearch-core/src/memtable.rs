@@ -481,22 +481,21 @@ struct OnDisk {
     /// A second handle on the file, so waiting for the disk needs no lock a write uses.
     file: Option<File>,
     bytes: u64,
-    /// A sync of the file failed. The system may have dropped what it could not write, and would say
-    /// of the next sync that it worked. So this file is never synced again.
-    has_failed: bool,
+    /// A sync of the file failed, or may have failed before the index was opened. The system may have
+    /// dropped what it could not write, and would say of the next sync that it worked. So the log has to
+    /// be written to a new file.
+    needs_new_file: bool,
 }
 
-/// Is there from a failed sync until the log is on disk, for whoever opens the index next: what it reads
-/// can be in memory only. After a power loss it does not matter whether it is there.
-pub(crate) const UNSYNCED: &str = "l0.wal.unsynced";
-/// The log while it is written again after a failed sync.
+/// The log while it is written to a new file.
 pub(crate) const LOG_AGAIN: &str = "l0.wal.again.tmp";
 
 impl WalLog {
     /// The log of an index. It goes on after the first `len` bytes of `path`, and drops what follows them.
+    /// Nothing tells whether those are on disk, as a disk that failed may have taken no note of it either.
     pub(crate) fn open(path: &Path, len: u64) -> std::io::Result<Self> {
         let mut log = Self::create(path, len)?;
-        log.synced.get_mut().has_failed = path.with_file_name(UNSYNCED).exists();
+        log.synced.get_mut().needs_new_file = len > 0;
         log.wal.get_mut().iter_mut().for_each(|w| w.place = Some(path.to_owned()));
         Ok(log)
     }
@@ -562,7 +561,7 @@ impl WalLog {
         let Some(file) = synced.file.as_ref().filter(|_| synced.bytes < wanted) else {
             return Ok(());
         };
-        if !synced.has_failed {
+        if !synced.needs_new_file {
             let upto = self.written.load(Ordering::Acquire);
             match sync_log(file) {
                 Ok(()) => {
@@ -570,7 +569,7 @@ impl WalLog {
                     return Ok(());
                 }
                 Err(e) => {
-                    synced.has_failed = true;
+                    synced.needs_new_file = true;
                     if let Some(place) = self
                         .wal
                         .lock()
@@ -578,7 +577,6 @@ impl WalLog {
                         .filter(|w| !w.is_replaced)
                         .and_then(|w| w.place.as_ref())
                     {
-                        let _ = File::create(place.with_file_name(UNSYNCED));
                         crate::log!(
                             "talonsearch: the disk could not save {}: {e}; writing it again to a new file",
                             place.display()
@@ -630,8 +628,7 @@ impl WalLog {
         (w.file, synced.file) = (file, Some(second));
         let dir = place.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
         crate::sync_dir(dir)?;
-        (synced.bytes, synced.has_failed) = (w.len, false);
-        let _ = std::fs::remove_file(place.with_file_name(UNSYNCED));
+        (synced.bytes, synced.needs_new_file) = (w.len, false);
         Ok(())
     }
 
@@ -651,7 +648,6 @@ impl WalLog {
         if let Some(new) = self.wal.lock().as_mut() {
             new.place = Some(place.to_owned());
         }
-        let _ = std::fs::remove_file(place.with_file_name(UNSYNCED));
         Ok(())
     }
 }

@@ -1024,6 +1024,8 @@ pub(crate) mod tests {
             let (mut eng, dir) = setup(&format!("fsync_{failures}_{reopened}"));
             eng.upsert_live(doc(2, 1)).unwrap();
             eng.sync_wal().unwrap();
+            let files = || fs::read_dir(&dir.0).unwrap().map(|f| f.unwrap().path());
+            let before: Vec<_> = files().collect();
             eng.upsert_live(doc(3, 1)).unwrap();
             eng.delete_live(2).unwrap();
             FSYNCS_FAIL.set(failures);
@@ -1035,6 +1037,8 @@ pub(crate) mod tests {
             eng.upsert_live(doc(4, 1)).unwrap();
             if reopened {
                 drop(eng);
+                // A full disk takes no new file, so none can tell of the failure.
+                files().filter(|f| !before.contains(f)).for_each(|f| fs::remove_file(f).unwrap());
                 eng = TalonEngine::open(&dir.0).unwrap();
             }
             eng.sync_wal().unwrap();
@@ -1051,20 +1055,18 @@ pub(crate) mod tests {
     fn a_disk_that_keeps_failing_is_told_until_it_works() {
         let (eng, dir) = setup("fsync_told");
         let live = TalonEngine::open_read_only_live(&dir.0).unwrap();
-        let unsynced = dir.0.join(crate::memtable::UNSYNCED);
         for round in 0..3 {
             eng.upsert_live(doc(10 + round, 1)).unwrap();
             // The first sync of the log, and that of the new file.
             FSYNCS_FAIL.set(if round == 0 { 2 } else { 1 });
             let e = eng.sync_wal().unwrap_err().to_string();
             assert!(e.contains("could not save the log") && e.contains("tries again"), "{e}");
-            assert!(unsynced.exists() && !dir.0.join(LOG_AGAIN).exists());
+            assert!(!dir.0.join(LOG_AGAIN).exists());
             assert_eq!((year(&eng, 10 + round), year(&live, 10 + round)), (Some(1), Some(1)));
         }
         // A flush needs the log on disk too. It works again with the disk, and so do readers.
         FSYNCS_FAIL.set(0);
         eng.flush_l0(1).unwrap();
-        assert!(!unsynced.exists());
         eng.upsert_live(doc(20, 1)).unwrap();
         eng.sync_wal().unwrap();
         let after = TalonEngine::open(&after_power_loss(&dir.0).0).unwrap();
