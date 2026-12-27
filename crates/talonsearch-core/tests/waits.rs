@@ -7,11 +7,11 @@ use std::sync::{mpsc, Arc};
 use std::time::Duration;
 use talonsearch_core::{ParsedSearchRequest, TalonEngine};
 
-/// Counts of many values in memory, beside writes, while every thread of the pool searches too. A count that
-/// waits for the pool while it holds the table stops all of them: the writer waits for the count, and the
-/// pool for the writer.
+/// Counts, filters and orders of many values in memory, beside writes, while every thread of the pool searches too. One that
+/// waits for the pool while it holds the table stops all of them: the writer waits for it, and the pool for
+/// the writer.
 #[test]
-fn counts_in_memory_go_on_beside_writes_and_other_searches() {
+fn searches_in_memory_go_on_beside_writes_and_other_searches() {
     let dir = std::env::temp_dir().join(format!("talon_waits_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let schema = serde_json::from_value(json!({ "filters": { "tags": "text" } })).unwrap();
@@ -23,7 +23,9 @@ fn counts_in_memory_go_on_beside_writes_and_other_searches() {
         engine.mapper().docs_from_value(docs).unwrap()
     };
     engine.upsert(docs(0..3_000)).unwrap();
-    let mut asked = json!({ "query": "mug", "facets": ["tags"] });
+    let mut asked = json!({
+        "query": "mug", "facets": ["tags"], "sort": ["-tags"], "filter": { "tags": { "not": 1 } },
+    });
     engine.mapper().rewrite_search(&mut asked).unwrap();
     let asked: ParsedSearchRequest = serde_json::from_value(asked).unwrap();
     let asked = asked.into_search_request(engine.mapper()).unwrap();
