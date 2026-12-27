@@ -805,6 +805,20 @@ impl<'q> Reader<'q> {
         })
     }
 
+    /// The search for one phrase, pattern or word alone, as the lists would have it.
+    fn single(&mut self, piece: &Piece<'q>) -> Option<QueryKind> {
+        let highlight = false;
+        Some(match self.item(piece.sign, piece.text, FieldMask::All, false)? {
+            Item::Words { fields: field_mask, words: terms, .. } => {
+                QueryKind::Terms { terms, require_all: false, field_mask, highlight }
+            }
+            Item::Part { fields: field_mask, needle } => {
+                QueryKind::Infix { needle, field_mask, highlight }
+            }
+            Item::Other { tree, .. } => tree,
+        })
+    }
+
     /// Notes what has had no effect at the end of a list.
     fn end(&mut self) {
         let list = self.list();
@@ -887,12 +901,30 @@ fn finish(mut list: List<'_>) -> Option<QueryKind> {
     Some(combine(parts))
 }
 
+/// The words of a text that has no signs.
+fn plain_words(text: &str) -> Option<Vec<&str>> {
+    let is_sign = |b: u8| matches!(b, b'|' | b'(' | b')' | b'-' | b'"' | b'@' | b'*' | b'~' | b':');
+    if text.len() > MOST_PIECES || text.bytes().any(is_sign) {
+        return None;
+    }
+    let found: Vec<&str> = words(text).collect();
+    let is_plain = !found.is_empty() && !found.iter().any(|w| matches!(*w, "AND" | "OR" | "NOT"));
+    is_plain.then_some(found)
+}
+
 pub(crate) fn read<'q>(text: &'q str, names: &dyn FieldNames) -> Read<'q> {
     if text.len() > MAX_QUERY_BYTES {
         return Read::refused(format!(
             "invalid search: its text has {} bytes; the most is {MAX_QUERY_BYTES}",
             text.len()
         ));
+    }
+    // Most texts are words alone or one pattern, and the lists would take longer than a small search.
+    if let Some(words) = plain_words(text) {
+        let terms = words.iter().map(|w| as_typed(w)).collect();
+        let (require_all, field_mask) = (false, FieldMask::All);
+        let tree = QueryKind::Terms { terms, require_all, field_mask, highlight: false };
+        return Read { words, ..Read::without(tree, None) };
     }
     let mut lexer =
         Lexer { text, at: 0, names, pieces: Vec::new(), has_more: false, first_note: None };
@@ -902,21 +934,29 @@ pub(crate) fn read<'q>(text: &'q str, names: &dyn FieldNames) -> Read<'q> {
             "invalid search: its text has more than {MOST_PIECES} words and signs"
         ));
     }
-    let Lexer { mut pieces, mut first_note, .. } = lexer;
+    let Lexer { mut pieces, first_note, .. } = lexer;
 
-    let is_field = |p: &Piece<'_>| matches!(p.sign, Sign::Fields(_));
-    let no_words = pieces.iter().all(is_field);
-    let is_too_deep = pair_brackets(&mut pieces, &mut first_note) > MOST_BRACKETS;
     let mut reader = Reader {
-        lists: vec![List::new(FieldMask::All, None, text)],
+        lists: Vec::new(),
         excluded: None,
         fields: Vec::new(),
         first_note,
         words: Vec::new(),
     };
+    if let [piece] = &pieces[..] {
+        if let Some(tree) = reader.single(piece) {
+            let Reader { first_note: note, words, .. } = reader;
+            return Read { note, words, ..Read::without(tree, None) };
+        }
+    }
+
+    let is_field = |p: &Piece<'_>| matches!(p.sign, Sign::Fields(_));
+    let no_words = pieces.iter().all(is_field);
+    let is_too_deep = pair_brackets(&mut pieces, &mut reader.first_note) > MOST_BRACKETS;
     if is_too_deep {
         return Read::without(too_deep(), None);
     }
+    reader.lists.push(List::new(FieldMask::All, None, text));
     for piece in &pieces {
         reader.take(piece);
     }
