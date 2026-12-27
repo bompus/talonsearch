@@ -956,6 +956,11 @@ fn a_word_of_any_length_is_marked_in_every_place_of_a_search() {
             for needle in [end.clone(), huge.clone()] {
                 parts.push((QueryKind::Infix { needle, field_mask: mask, highlight }, true));
             }
+            for max_dist in [1, 2] {
+                let term = huge.clone();
+                parts
+                    .push((QueryKind::Fuzzy { term, max_dist, field_mask: mask, highlight }, true));
+            }
             let text = format!("Paid {huge} leave");
             let docs = [doc(1, &text, "", &text), doc(2, "Paid leave", "", "nothing")];
             let name = format!("huge_{bytes}_{}", letters.len());

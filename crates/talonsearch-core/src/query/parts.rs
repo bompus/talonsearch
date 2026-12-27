@@ -148,10 +148,15 @@ impl<'a> Marker<'a> {
                 }
             }
         }
-        let longest = shown.iter().flat_map(Shown::places).flat_map(|words| words.iter());
-        let longest = longest.filter(|w| w.patterns == 0 || w.stem.len() <= STRETCH);
+        // Of a word that a pattern found, only pieces are looked at when it is huge. A list has what was
+        // typed, and a typo has no other word of that size.
+        let longest = shown.iter().flat_map(|s| s.places().iter().map(move |words| (s, words)));
+        let longest = longest.flat_map(|(s, words)| words.iter().map(move |w| (s, w)));
+        let longest = longest.filter(|(s, w)| {
+            matches!(s.mark, Mark::Stems) || w.patterns == 0 || w.stem.len() <= STRETCH
+        });
         Self {
-            longest: longest.map(|w| w.stem.len()).max().unwrap_or(0),
+            longest: longest.map(|(_, w)| w.stem.len()).max().unwrap_or(0),
             shown,
             opts,
             weights,
