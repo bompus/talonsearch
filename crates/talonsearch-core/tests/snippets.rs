@@ -654,7 +654,9 @@ fn marks_of_parts(
 
 #[test]
 fn random_patterns_and_weights_mark_what_a_plain_look_at_each_word_finds() {
-    const TEXTS: [&str; 16] = [
+    const TEXTS: [&str; 18] = [
+        "人人人",
+        "大人人人人",
         "leaving",
         "Leave",
         "leaves",
@@ -690,6 +692,8 @@ fn random_patterns_and_weights_mark_what_a_plain_look_at_each_word_finds() {
             (vec!["eaving"], false),
             (vec!["ouse"], false),
             (vec!["東京"], false),
+            (vec!["人人"], false),
+            (vec!["人人", "大人"], false),
             (vec!["東京", "京都"], false),
             (vec!["京都", "都庁", "olicie"], false),
             (vec!["agilis", "leave"], false),
@@ -798,5 +802,17 @@ fn random_texts_are_shown_where_most_phrases_stand_together() {
                 }
             }
         }
+    });
+}
+
+#[test]
+fn places_of_one_part_that_overlap_are_all_marked() {
+    let docs = [doc(1, "人人人", "", "大人人人人口 和 人人"), doc(2, "ฮาฮาฮา", "", "")];
+    in_memory_and_saved("itself", &docs, |engine| {
+        let found = shown(engine, typed("*人人*"), SearchRequest::default());
+        let snippet = "大<mark>人人人人</mark>口 和 <mark>人人</mark>";
+        assert_eq!(found, [("<mark>人人人</mark>".into(), Some(snippet.into()))]);
+        let found = shown(engine, typed("*ฮาฮา*"), SearchRequest::default());
+        assert_eq!(found, [("<mark>ฮาฮาฮา</mark>".into(), None)]);
     });
 }

@@ -184,10 +184,16 @@ impl<'a> Marks<'a> {
                     if !fits(lower, letters) {
                         continue;
                     }
-                    let places = lower.match_indices(letters.as_str());
-                    for (at, _) in places.take(if only_start { 1 } else { usize::MAX }) {
+                    let mut from = 0;
+                    while let Some(next) = lower[from..].find(letters.as_str()) {
+                        let at = from + next;
                         let place = written.as_written(&(at..at + letters.len()));
                         found.push((start + place.start, start + place.end, kind));
+                        if only_start {
+                            break;
+                        }
+                        // The next place can start in this one.
+                        from = at + letters.chars().next().map_or(1, char::len_utf8);
                     }
                 }
                 found[before..].sort_unstable();
