@@ -51,6 +51,11 @@ struct Field {
     different: usize,
     none_in: usize,
     several_in: usize,
+    /// Its numbers are whole ones, this one and those up to `2^bits - 1` more, divided by ten to the
+    /// power of `decimals`. Blocks of them need every number of bits that there is.
+    from: f64,
+    bits: u32,
+    decimals: i32,
 }
 
 impl Field {
@@ -63,7 +68,45 @@ impl Field {
             different: [1, 3, 40, 1_500, 1_000_000][rng.below(5)],
             none_in: often[rng.below(4)] + 1,
             several_in: often[rng.below(4)] + 1,
+            from: [0.0, 1.0, -5.0, -1e6][rng.below(4)],
+            // Those around 32 bits are packed in another way than the others.
+            bits: [rng.below(54), 31 + rng.below(3), 32][rng.below(3)] as u32,
+            decimals: [0, 2][rng.below(2)],
         }
+    }
+
+    /// One of the numbers of this field, often the first or the last.
+    fn number(&self, rng: &mut Rng) -> f64 {
+        let last = (1u64 << self.bits) - 1;
+        let more = match rng.below(6) {
+            0 => 0,
+            1 => last,
+            2 => last / 2 + 1,
+            _ => ((rng.below(1 << 31) as u64) << 31 | rng.below(1 << 31) as u64) & last,
+        };
+        (self.from + more as f64) / 10f64.powi(self.decimals)
+    }
+
+    /// The end of a range: a value, or a number right beside one. Often the first or the last.
+    fn end(&self, rng: &mut Rng) -> Value {
+        if self.kind != "number" || rng.one_in(3) {
+            return self.value(rng);
+        }
+        let near = [0, 1, (1u64 << self.bits) - 1][rng.below(3)];
+        let n = (self.from + near as f64) / 10f64.powi(self.decimals);
+        json!([n.next_down(), n, n.next_up()][rng.below(3)])
+    }
+
+    /// A range that is mostly open at one end.
+    fn range(&self, rng: &mut Rng) -> Value {
+        let mut range = json!({});
+        if !rng.one_in(3) {
+            range["min"] = self.end(rng);
+        }
+        if range == json!({}) || rng.one_in(3) {
+            range["max"] = self.end(rng);
+        }
+        range
     }
 
     /// A value as a program could send it.
@@ -76,6 +119,11 @@ impl Field {
                 2 => json!(format!("Ä{n}")),
                 _ => json!(format!("{n:x}")),
             },
+            "number" if n % 3 > 0 => json!(self.number(rng)),
+            "number" if n % 41 == 40 => {
+                let odd = [f64::MIN, f64::MAX, f64::MIN_POSITIVE, -5e-324, -0.0, 4_294_967_296.0];
+                json!(odd[rng.below(odd.len())])
+            }
             "number" => match rng.below(4) {
                 0 => json!((n as f64 / 100.0).to_string()),
                 1 if n % 7 == 0 => json!(n as f64 * 1.7e200),
@@ -121,16 +169,7 @@ impl Field {
             2 => json!({ "not": list(rng) }),
             3 => json!({ "all": [self.value(rng), self.value(rng)] }),
             4 => json!({ "all": [self.value(rng)], "not": [self.value(rng)] }),
-            5 | 6 if ranges => {
-                let mut range = json!({});
-                if !rng.one_in(3) {
-                    range["min"] = self.value(rng);
-                }
-                if range == json!({}) || !rng.one_in(3) {
-                    range["max"] = self.value(rng);
-                }
-                range
-            }
+            5 | 6 if ranges => self.range(rng),
             7 if self.kind == "date" => json!(["2020-09", "2021", "2020-09-13"][rng.below(3)]),
             _ => self.value(rng),
         }
@@ -299,6 +338,34 @@ fn assert_finds(engine: &TalonEngine, docs: &Docs, fields: &[Field], filter: &Ma
     }
 }
 
+/// A sync with this filter deletes the documents that pass and were not sent, and no other.
+fn assert_sync(
+    engine: &TalonEngine,
+    rng: &mut Rng,
+    docs: &mut Docs,
+    fields: &[Field],
+    filter: Map<String, Value>,
+) {
+    let scope = engine.mapper().read_filter(Value::Object(filter.clone())).unwrap();
+    let is_in =
+        |(_, (doc, _)): &(&u64, &(Map<String, Value>, DocInput))| has_all(doc, fields, &filter);
+    let scoped: Vec<u64> = docs.iter().filter(is_in).map(|(&id, _)| id).collect();
+    let (sent, gone): (Vec<u64>, Vec<u64>) = scoped.into_iter().partition(|_| !rng.one_in(6));
+    let token = engine.sync_begin(scope).unwrap();
+    for ids in sent.chunks(500) {
+        let part: Vec<_> = ids.iter().map(|id| &docs[id].0).collect();
+        let part = engine.mapper().parse_docs(&serde_json::to_vec(&part).unwrap()).unwrap();
+        engine.sync_put(&token, part).unwrap();
+    }
+    let report = engine.sync_commit(&token, true).unwrap();
+    docs.retain(|id, _| !gone.contains(id));
+    let filter = Value::Object(filter);
+    assert_eq!((report.written, report.unchanged), (0, sent.len()), "{filter}");
+    let lost: Vec<_> = docs.keys().filter(|&&id| engine.get_doc(id).unwrap().is_none()).collect();
+    assert!(lost.is_empty(), "{filter} deleted {lost:?}");
+    assert_eq!((report.deleted, engine.sizes().documents), (gone.len(), docs.len()), "{filter}");
+}
+
 /// `order` says which fields order the documents on disk.
 fn schema(fields: &[Field], order: &[usize]) -> IndexSchema {
     let filters: Vec<String> =
@@ -426,6 +493,16 @@ fn round_of_changes(root: &Path, seed: u64) {
             let filter = random_filter(&mut rng, &fields);
             assert_finds(&engine, &docs, &fields, &filter);
         }
+        let mut scope = random_filter(&mut rng, &fields);
+        for field in fields.iter().filter(|field| field.kind == "number") {
+            let range = field.range(&mut rng);
+            let filter = Map::from_iter([(field.name.clone(), range)]);
+            assert_finds(&engine, &docs, &fields, &filter);
+            if rng.one_in(2) {
+                scope = filter;
+            }
+        }
+        assert_sync(&engine, &mut rng, &mut docs, &fields, scope);
     }
     for (id, (doc, _)) in docs.iter().take(50) {
         let hit = engine
