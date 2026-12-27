@@ -445,12 +445,14 @@ pub(crate) fn followed_query(
     // Also from before this program was started, or one that is started each day would never compare.
     let compared = std::fs::metadata(db::fill_file(data_dir, &l.name)).and_then(|m| m.modified());
     let age = compared.ok().and_then(|at| SystemTime::now().duration_since(at).ok());
+    let (of, source, mapper) = (db.clone(), l.source.clone(), Arc::clone(l.engine.mapper()));
+    let read = move |on_doc: &mut db::OnDoc<'_>| of.read_docs(&source, &mapper, None, on_doc);
     Ok(FollowedQuery {
         engine: Arc::clone(&l.engine),
         query: db.query_of(&l.source)?,
         dialect: db.dialect(),
         tables: db.followed(&l.source)?,
-        compare: compare(db.clone(), l.clone(), data_dir.to_owned(), group.to_owned(), oid),
+        compare: compare(db.clone(), l.clone(), data_dir.to_owned(), group.to_owned(), oid, read),
         compare_every: every,
         compare_in: every.saturating_sub(age.unwrap_or_default()),
     })
@@ -462,19 +464,18 @@ fn compare(
     data_dir: PathBuf,
     group: String,
     oid: Option<u32>,
+    read: impl Fn(&mut db::OnDoc<'_>) -> io::Result<()> + Send + Sync + 'static,
 ) -> Compare {
-    Arc::new(move |stop| {
-        let run = || {
-            let report = db::sync_index(&db, &l.source, &l.engine, true, stop)?;
-            db::save_position(&data_dir, &group, &l, oid)?;
-            io::Result::Ok(report)
-        };
-        let res = run();
-        if stop.load(Ordering::Relaxed) {
-            return Ok(false);
-        }
+    Arc::new(move |gate| {
+        let res = db::sync_rows(&l.engine, &l.rows_id, true, gate, &read).and_then(|report| {
+            gate.pass(|| db::save_position(&data_dir, &group, &l, oid))?;
+            Ok(report)
+        });
         // Until it succeeds, the index may lack what only a comparison finds.
-        l.stale.store(res.is_err(), Ordering::Relaxed);
+        gate.pass(|| {
+            l.stale.store(res.is_err(), Ordering::Relaxed);
+            Ok(())
+        })?;
         match res {
             Ok(r) => {
                 if r.written + r.deleted > 0 {
@@ -503,6 +504,118 @@ impl Database {
         match self {
             Self::Pg(_) => pg::is_retryable_stream_error(e),
             Self::Mysql(_) => is_connection_error(e),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::{mpsc, Mutex};
+    use talonsearch_cdc_common::followed::{Gate, OnRow, ReadRows};
+    use talonsearch_cdc_common::ops::Targets;
+    use talonsearch_core::{DocInput, FilterSpec, TalonEngine};
+
+    struct NoRows;
+
+    impl ReadRows for NoRows {
+        fn wait_until_visible(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+        fn rows(&mut self, _: &str, _: &mut OnRow<'_>) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Pause {
+        BeforeIt,
+        WithoutRows,
+        AfterTheLastRow,
+    }
+
+    #[test]
+    fn a_comparison_changes_nothing_once_its_session_has_ended() {
+        let doc = |id, title: &str| DocInput { id, title: title.into(), ..DocInput::default() };
+        for pause in [Pause::BeforeIt, Pause::WithoutRows, Pause::AfterTheLastRow] {
+            let name = format!("talon_cli_ended_{pause:?}_{}", std::process::id());
+            let dir = std::env::temp_dir().join(name);
+            let _ = std::fs::remove_dir_all(&dir);
+            let schema = serde_json::from_value(json!({})).unwrap();
+            let engine = Arc::new(TalonEngine::create_empty(&dir.join("p"), schema).unwrap());
+            engine.upsert(vec![doc(1, "one"), doc(2, "two")]).unwrap();
+            let source = json!({ "url": "mysql://u@127.0.0.1:1/d", "query": "SELECT 1", "follow": { "t": "id" } });
+            let l = LiveIndex {
+                name: "p".into(),
+                source: serde_json::from_value(source).unwrap(),
+                engine: Arc::clone(&engine),
+                rows_id: "rows".into(),
+                publication: String::new(),
+                stale: Arc::new(AtomicBool::new(false)),
+            };
+            let fill = db::fill_file(&dir, "p");
+            std::fs::write(&fill, "of the next session").unwrap();
+
+            // Each stop says that it is there, and waits for a word to go on.
+            let (there, is_there) = mpsc::channel();
+            let (go, goes) = mpsc::channel::<()>();
+            let goes = Mutex::new(goes);
+            let stop = Arc::new(move |at| {
+                if at == pause {
+                    there.send(()).unwrap();
+                    goes.lock().unwrap().recv().unwrap();
+                }
+            });
+            let in_read = Arc::clone(&stop);
+            let read = move |on_doc: &mut db::OnDoc<'_>| {
+                in_read(Pause::WithoutRows);
+                if pause == Pause::AfterTheLastRow {
+                    on_doc(DocInput { id: 3, ..DocInput::default() })?;
+                }
+                in_read(Pause::AfterTheLastRow);
+                Ok(())
+            };
+            let db = Database::connect_info("mysql://u@127.0.0.1:1/d").unwrap();
+            let inner = compare(db, l.clone(), dir.clone(), "group".into(), None, read);
+            let (ended, has_ended) = mpsc::channel();
+            let mut targets = Targets::new(Vec::new(), "t").unwrap();
+            targets.follow_query(FollowedQuery {
+                engine: Arc::clone(&engine),
+                query: String::new(),
+                dialect: Dialect::MySql,
+                tables: Vec::new(),
+                compare: Arc::new(move |gate: &Gate| {
+                    stop(Pause::BeforeIt);
+                    let res = inner(gate);
+                    ended.send(()).unwrap();
+                    res
+                }),
+                compare_every: Duration::from_secs(3600),
+                compare_in: Duration::ZERO,
+            });
+            targets.read_followed(&mut NoRows).unwrap();
+            is_there.recv().unwrap();
+            // This does not wait for the database, which has not answered.
+            drop(targets);
+
+            let next = engine.sync_begin_held(FilterSpec::default()).unwrap();
+            go.send(()).unwrap();
+            has_ended.recv().unwrap();
+            let titles = || [1, 2, 3, 4].map(|id| engine.get_doc(id).unwrap().map(|d| d.title));
+            let had = [Some("one".to_owned()), Some("two".to_owned()), None, None];
+            assert_eq!(titles(), had, "{pause:?}");
+            assert_eq!(std::fs::read_to_string(&fill).unwrap(), "of the next session");
+            assert!(!engine.is_complete("rows") && !l.stale.load(Ordering::Relaxed));
+            engine.sync_put(&next, vec![doc(1, "one"), doc(4, "four")]).unwrap();
+            engine.sync_commit(&next, false).unwrap();
+            assert_eq!(
+                titles(),
+                [Some("one".into()), None, None, Some("four".into())],
+                "{pause:?}"
+            );
+            drop((l, engine));
+            std::fs::remove_dir_all(&dir).unwrap();
         }
     }
 }

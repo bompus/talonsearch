@@ -515,7 +515,7 @@ fn cmd_sync(args: &Args, cfg: &Config, names: &[String]) -> io::Result<()> {
         // `serve` saved, and a failover could lose them after it, so `serve` reads the table again.
         let sync = |eng: &TalonEngine| {
             db::forget_position(&cfg.data_dir, &idx.name)?;
-            db::sync_index(&db, src, eng, args.allow_empty, &AtomicBool::new(false))
+            db::sync_index(&db, src, eng, args.allow_empty)
         };
         let r = if args.rebuild {
             rebuild(cfg, idx, args.allow_empty, sync)
@@ -943,7 +943,7 @@ fn read_on_a_timer(item: LiveIndex, db: Database, every: Duration, tell: Tell) {
     );
     let mut is_filled = false;
     thread::spawn(move || loop {
-        let res = db::sync_index(&db, &item.source, &item.engine, false, &AtomicBool::new(false));
+        let res = db::sync_index(&db, &item.source, &item.engine, false);
         item.stale.store(res.is_err(), Ordering::Relaxed);
         if res.is_ok() && !std::mem::replace(&mut is_filled, true) {
             let _ = tell.filled.send(());

@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
-use talonsearch_cdc_common::followed::{inner_query, require_same_text};
+use talonsearch_cdc_common::followed::{inner_query, require_same_text, Gate};
 use talonsearch_cdc_common::{
     default_cdc_threads, write_atomic_file, Column, RowLayout, RowReader, TableMapping,
 };
@@ -408,38 +408,54 @@ pub(crate) fn sync_index(
     src: &Source,
     eng: &TalonEngine,
     allow_empty: bool,
-    stop: &AtomicBool,
 ) -> io::Result<SyncReport> {
-    let rows = db.rows_id(src);
-    // The first fill has nothing to protect, so it writes as it reads. Later ones wait until the
-    // whole source has been read, so a failure leaves the last good copy in place.
-    let id = if !eng.is_complete(&rows) && is_empty(eng) {
-        eng.sync_begin(FilterSpec::default())?
-    } else {
-        eng.sync_begin_held(FilterSpec::default())?
-    };
-    // If this one stops halfway, the index may hold rows of two sources.
-    eng.write_from(&rows);
+    let read = |on_doc: &mut OnDoc<'_>| db.read_docs(src, eng.mapper(), None, on_doc);
+    sync_rows(eng, &db.rows_id(src), allow_empty, &Gate::default(), read)
+}
+
+pub(crate) type OnDoc<'a> = dyn FnMut(DocInput) -> io::Result<()> + 'a;
+
+/// The same with the documents of `read`, from the source `rows`, for as long as the gate is open.
+pub(crate) fn sync_rows(
+    eng: &TalonEngine,
+    rows: &str,
+    allow_empty: bool,
+    gate: &Gate,
+    read: impl FnOnce(&mut OnDoc<'_>) -> io::Result<()>,
+) -> io::Result<SyncReport> {
+    let id = gate.pass(|| {
+        // The first fill has nothing to protect, so it writes as it reads. Later ones wait until the
+        // whole source has been read, so a failure leaves the last good copy in place.
+        let id = if !eng.is_complete(rows) && is_empty(eng) {
+            eng.sync_begin(FilterSpec::default())?
+        } else {
+            eng.sync_begin_held(FilterSpec::default())?
+        };
+        // If this one stops halfway, the index may hold rows of two sources.
+        eng.write_from(rows);
+        Ok(id)
+    })?;
     let run = || {
         let mut batch: Vec<DocInput> = Vec::new();
-        db.read_docs(src, eng.mapper(), None, |d| {
-            if stop.load(Ordering::Relaxed) {
-                return Err(io::Error::new(io::ErrorKind::Interrupted, "stopped"));
-            }
+        read(&mut |d| {
             batch.push(d);
             if batch.len() >= SYNC_BATCH {
-                eng.sync_put(&id, std::mem::take(&mut batch))?;
+                let batch = std::mem::take(&mut batch);
+                gate.pass(|| eng.sync_put(&id, batch))?;
             }
             Ok(())
         })?;
-        eng.sync_put(&id, batch)?;
-        eng.sync_commit(&id, allow_empty)
+        gate.pass(|| {
+            eng.sync_put(&id, batch)?;
+            let report = eng.sync_commit(&id, allow_empty)?;
+            eng.mark_complete(rows)?;
+            Ok(report)
+        })
     };
-    let report = run().inspect_err(|_| {
+    // Does nothing to a newer one.
+    run().inspect_err(|_| {
         let _ = eng.sync_abort(&id);
-    })?;
-    eng.mark_complete(&rows)?;
-    Ok(report)
+    })
 }
 
 /// One index kept in step with one table, or with a query that follows several.
@@ -612,7 +628,7 @@ fn fill(
     }
     write_atomic_file(&state, UNFINISHED)?;
     // An index that has held its whole table also follows it to empty.
-    let r = sync_index(db, &l.source, &l.engine, has_copy(l), &AtomicBool::new(false))
+    let r = sync_index(db, &l.source, &l.engine, has_copy(l))
         .map_err(|e| io::Error::new(e.kind(), format!("index `{}`: {e}", l.name)))?;
     talonsearch_core::log!(
         "talonsearch: `{}` filled from {}: {} written, {} unchanged, {} deleted",

@@ -8,8 +8,7 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt::{self, Write as _};
 use std::io;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use talonsearch_core::{DocInput, DocRef, TalonEngine};
@@ -30,9 +29,31 @@ pub enum Dialect {
     MySql,
 }
 
-/// Makes an index equal to all rows of its query, unless the flag says to stop. `false` when it could not
+/// Makes an index equal to all rows of its query, for as long as the gate is open. `false` when it could not
 /// for a reason that may go away, and has said so. An error ends the session with the database.
-pub type Compare = Arc<dyn Fn(&AtomicBool) -> io::Result<bool> + Send + Sync>;
+pub type Compare = Arc<dyn Fn(&Gate) -> io::Result<bool> + Send + Sync>;
+
+/// What a comparison passes for each step that changes an index or its files, and never while it waits
+/// for the database. Once it is closed, nothing of the old session changes anything any more.
+#[derive(Debug, Default)]
+pub struct Gate {
+    is_closed: Mutex<bool>,
+}
+
+impl Gate {
+    pub fn pass<T>(&self, step: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
+        let is_closed = self.is_closed.lock().unwrap_or_else(PoisonError::into_inner);
+        if *is_closed {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "the session has ended"));
+        }
+        step()
+    }
+
+    /// Waits for a step that has begun.
+    fn close(&self) {
+        *self.is_closed.lock().unwrap_or_else(PoisonError::into_inner) = true;
+    }
+}
 
 /// A table whose changed rows tell which documents to read again.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -130,7 +151,7 @@ impl Changed {
 /// index, for which no single change should wait. The engine keeps the two apart: see `newer_than_sync`.
 struct Comparison {
     thread: JoinHandle<io::Result<bool>>,
-    stop: Arc<AtomicBool>,
+    gate: Arc<Gate>,
     /// A change asked for it, whose position may be saved only after it.
     is_owed: bool,
     look_at: Instant,
@@ -139,7 +160,7 @@ struct Comparison {
 impl Drop for Followed {
     fn drop(&mut self) {
         if let Some(c) = &self.comparison {
-            c.stop.store(true, Ordering::Relaxed);
+            c.gate.close();
         }
     }
 }
@@ -265,12 +286,12 @@ impl Followed {
 
     fn begin_comparison(&mut self, db: &mut dyn ReadRows) -> io::Result<()> {
         db.before_compare()?;
-        let stop = Arc::new(AtomicBool::new(false));
-        let (compare, stopped) = (Arc::clone(&self.of.compare), Arc::clone(&stop));
-        let thread = std::thread::Builder::new().spawn(move || compare(&stopped))?;
+        let gate = Arc::new(Gate::default());
+        let (compare, passed) = (Arc::clone(&self.of.compare), Arc::clone(&gate));
+        let thread = std::thread::Builder::new().spawn(move || compare(&passed))?;
         let is_owed = std::mem::take(&mut self.changed.all);
         self.comparison =
-            Some(Comparison { thread, stop, is_owed, look_at: Instant::now() + LOOK_EVERY });
+            Some(Comparison { thread, gate, is_owed, look_at: Instant::now() + LOOK_EVERY });
         Ok(())
     }
 
@@ -701,10 +722,9 @@ mod tests {
                 table: "posts".into(),
                 column: "id".into(),
             }],
-            compare: Arc::new(move |stop| {
+            compare: Arc::new(move |_| {
                 began.send(()).unwrap();
-                let is_equal = ends.lock().unwrap().recv().unwrap_or(false);
-                Ok(is_equal && !stop.load(Ordering::Relaxed))
+                Ok(ends.lock().unwrap().recv().unwrap_or(false))
             }),
             compare_every: Duration::from_secs(3600),
             compare_in: Duration::ZERO,
